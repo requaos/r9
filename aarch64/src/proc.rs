@@ -675,7 +675,7 @@ fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
 /// family: the caller then waits out the arms in flight
 /// (`rfmem_wait_arms`) before it touches the address space the family
 /// shares.
-fn rfmem_leave(proc: &mut Proc) -> bool {
+pub(crate) fn rfmem_leave(proc: &mut Proc) -> bool {
     let Some(family) = proc.rfmem_family.take() else { return false };
     let node = LockNode::new();
     let mut families = RFMEM_FAMILIES.lock(&node);
@@ -784,7 +784,7 @@ pub fn rfmem_join_enter() -> FamilyJoin {
 /// and an arm's frame allocation runs the evictor, whose shootdown waits
 /// for every CPU's ack; a spinner that never acked would hold the arm it
 /// is waiting for.
-fn rfmem_wait_arms() {
+pub(crate) fn rfmem_wait_arms() {
     while FAMILY_ARMS.load(Ordering::Acquire) != 0 {
         port::smp::poll_shootdown_if_pending();
         core::hint::spin_loop();
@@ -1457,6 +1457,18 @@ pub struct Proc {
     /// freeze (thaw wakes), 2 already blocked, 3 running (the preemption
     /// release parks it).
     pub frozen: AtomicU8,
+    /// A frozen process parked with `blocked_in_kernel == false`.
+    pub freeze_interrupt: AtomicBool,
+    /// Remaining sleep time recorded when a freeze interrupt wakes `sleep`.
+    pub sleep_rem_ms: u64,
+    /// True while blocked inside `sys_sleep`.
+    pub in_sleep: bool,
+    /// Migration target container: frozen before `commit_mig_container`.
+    pub is_mig_container: bool,
+    /// Sealed lazy-decrypt pages staged for a migration container.
+    pub mig_aead_stage: Option<Arc<Lock<crate::proc_mig::MigAeadStageTable>>>,
+    /// Dirty segment descriptors installed for a migration container.
+    pub mig_segments: Option<Vec<port::migration_wire::DirtySegmentDesc>>,
     /// An `rfork(RFSTACK)` made this proc's stack-segment
     /// pages one frame in two tables — its child's, or its parent's: the
     /// pager never swaps a `Stack` page of this proc while the flag
@@ -1564,6 +1576,12 @@ impl Proc {
             dirty_generation: AtomicU32::new(0),
             mm_epoch: AtomicU64::new(1),
             frozen: AtomicU8::new(0),
+            freeze_interrupt: AtomicBool::new(false),
+            sleep_rem_ms: 0,
+            in_sleep: false,
+            is_mig_container: false,
+            mig_aead_stage: None,
+            mig_segments: None,
             stack_shared: false,
             private_space: None,
             shared_data_space: None,
@@ -2414,6 +2432,22 @@ fn unwind_new_proc(root_pa: PhysAddr, live_kstack_pas: &[u64], context: &'static
 /// preopens console fds) and [`kproc_create`] (`is_kproc = true`, no fds, no
 /// user mappings/segments).
 fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
+    alloc_proc_mode(name, is_kproc, !is_kproc, false)
+}
+
+/// Allocate a frozen migration-target container: fresh root table and
+/// kstack, empty groups, never enqueued and blocked before execution.
+pub(crate) fn new_mig_container() -> Result<u64> {
+    let proc = alloc_proc_mode("mig-container", false, false, true)?;
+    Ok(proc.pid)
+}
+
+fn alloc_proc_mode(
+    name: &str,
+    is_kproc: bool,
+    preopen_cons: bool,
+    mig_container: bool,
+) -> Result<ProcGuard> {
     // Allocate the per-process root page table first (BEFORE taking the
     // table lock — the lock is never held across a pagealloc call): one
     // pagealloc'd page, mapped at KZERO+PA in the kernel table (the
@@ -2502,8 +2536,15 @@ fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
     let mut proc = Proc::new(pid, at as u16, name, kstack::top_va(at as u16), kstack_pas, root_ptr);
     proc.is_kproc = is_kproc;
     proc.private_space = private_space;
-    if !is_kproc {
+    if preopen_cons {
         proc.preopen_cons_fds();
+    }
+    if mig_container {
+        proc.state = ProcState::Blocked;
+        proc.frozen.store(crate::proc_mig::FROZEN_PARKED, Ordering::Release);
+        proc.is_mig_container = true;
+        proc.blocked_in_kernel = false;
+        proc.on_cpu.store(false, Ordering::Release);
     }
     table.procs[at] = Some(proc);
     BUILDING[at].store(false, Ordering::Release);
@@ -2859,8 +2900,9 @@ fn release_left_proc() {
     if p.state == ProcState::Running {
         if p.frozen.load(Ordering::Acquire) != 0 {
             // `trackdirty freeze` marked this proc while it ran: park it
-            // instead of re-publishing it (thaw wakes it).
+            // instead of re-publishing it (thaw wakes it through its frame).
             p.state = ProcState::Blocked;
+            p.blocked_in_kernel = false;
         } else {
             // Preempted (reschedule parks a Running proc).  Publish it now —
             // the CPU is off its stack — and remember the switch's source for
@@ -2974,6 +3016,37 @@ pub fn block_for(ticks: u64) {
         let node = LockNode::new();
         let _table = PROC_TABLE.lock(&node);
         cur.sleep_until = 0;
+    }
+}
+
+/// EL0 return boundary: a frozen thread parks off-CPU with
+/// `blocked_in_kernel == false`, so thaw resumes through its trap frame.
+pub fn park_if_frozen_el0() {
+    #[cfg(not(test))]
+    {
+        let Some(mut cur) = current() else { return };
+        if cur.is_kproc || cur.frozen.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        {
+            let node = LockNode::new();
+            let _table = PROC_TABLE.lock(&node);
+            if cur.frozen.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let cf = read_curframe();
+            if !cf.is_null() {
+                cur.frame = cf;
+            }
+            cur.state = ProcState::Blocked;
+            cur.blocked_in_kernel = false;
+            crate::fpu::leave(&mut cur.fpsave);
+        }
+        // SAFETY: `sched_context()` is seeded per CPU; `cur`'s context is
+        // PROC_TABLE-resident and no lock is held across the swtch.  The
+        // frozen proc resumes through `Resume::Return(cur.frame)` after
+        // thaw because `blocked_in_kernel` is false.
+        unsafe { swtch::swtch(&mut cur.context, &*sched_context()) };
     }
 }
 

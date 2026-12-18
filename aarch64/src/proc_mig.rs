@@ -19,28 +19,32 @@
 //! the x86_64 sibling does.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use port::Result;
-use port::attach::{round_down_page, round_up_page};
-use port::mcslock::LockNode;
-use port::mem::PAGE_SIZE_2M;
+use port::attach::{AttachedSeg, round_down_page, round_up_page};
+use port::image::{Image, ImageSeg};
+use port::mcslock::{Lock, LockNode};
+use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtRange};
 use port::migration_wire::{
     DirtySegmentDesc, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, PROC_SEC_RFNOLEGACY,
-    SEG_FLAG_EXEC, SEG_FLAG_READ, SEG_FLAG_SHARED, SEG_FLAG_WRITE, SnapFdPayload, SnapFdRecord,
-    VolatilityClass,
+    SEG_FLAG_EXEC, SEG_FLAG_KNOWN_MASK, SEG_FLAG_READ, SEG_FLAG_SHARED, SEG_FLAG_WRITE,
+    SnapFdPayload, SnapFdRecord, VolatilityClass, validate_dirty_segment_set,
 };
 use port::proc_mig::{
-    NON_MIGRATABLE, NsMountEntry, ProcDirtyData, ProcMigHooks, ProcSnapData, ProcSnapThread,
-    SNAP_NOT_FROZEN,
+    AeadStageRecord, MigSegmentsLayout, NON_MIGRATABLE, NsMountEntry, ProcDirtyData,
+    ProcMigHooks, ProcSnapData, ProcSnapThread, SNAP_NOT_FROZEN,
 };
 
 use crate::fpu::FpState;
 use crate::proc::{MappingRecord, PROC_TABLE, Proc, ProcState, SegKind, Segments};
 use crate::trap::UREG_SIZE;
-use crate::vm::{Entry, PageSize};
+use crate::vm::{
+    Entry, PageSize, PhysPageAllocator, RootPageTable, RootPageTableType, VmTraitImpl,
+};
 
 /// A valid translation descriptor (`valid` + `page_or_table`): the two
 /// low bits of an L2 block or L3 page.
@@ -294,6 +298,233 @@ fn in_dirty_segment(segments: &[DirtySegmentDesc], vpage: u64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Migration staging helpers
+// ---------------------------------------------------------------------------
+
+const QUIESCE_SPIN_BUDGET: u64 = 10_000_000;
+
+/// One sealed page staged for lazy materialization on the target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedAeadPage {
+    pub pfn: u32,
+    pub session_id: u32,
+    pub key_gen: u32,
+    pub seq_nonce: u64,
+    pub pkt_page_idx: u16,
+    pub round: u16,
+}
+
+impl StagedAeadPage {
+    fn from_record(pfn: u32, rec: &AeadStageRecord) -> Self {
+        Self {
+            pfn,
+            session_id: rec.session_id,
+            key_gen: rec.key_gen,
+            seq_nonce: rec.seq_nonce,
+            pkt_page_idx: rec.pkt_page_idx,
+            round: rec.round,
+        }
+    }
+}
+
+/// A migration container's sealed-page staging table, keyed by VPN.
+pub struct MigAeadStageTable {
+    pages: BTreeMap<u64, StagedAeadPage>,
+}
+
+impl MigAeadStageTable {
+    pub fn new() -> Self {
+        Self { pages: BTreeMap::new() }
+    }
+
+    pub fn insert(&mut self, vpage: u64, page: StagedAeadPage) -> Option<StagedAeadPage> {
+        self.pages.insert(vpage, page)
+    }
+
+    pub fn get(&self, vpage: u64) -> Option<StagedAeadPage> {
+        self.pages.get(&vpage).copied()
+    }
+
+    pub fn remove(&mut self, vpage: u64) -> Option<StagedAeadPage> {
+        self.pages.remove(&vpage)
+    }
+
+    pub fn drain_all(&mut self) -> Vec<StagedAeadPage> {
+        core::mem::take(&mut self.pages).into_values().collect()
+    }
+}
+
+impl Default for MigAeadStageTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// W^X leaf for a dirty segment's flags.
+pub(crate) fn leaf_for_seg_flags(seg_flags: u16) -> core::result::Result<Entry, &'static str> {
+    if (seg_flags & !SEG_FLAG_KNOWN_MASK) != 0 || (seg_flags & SEG_FLAG_READ) == 0 {
+        return Err("proc_mig: invalid segment permissions");
+    }
+    if (seg_flags & SEG_FLAG_EXEC) != 0 && (seg_flags & SEG_FLAG_WRITE) != 0 {
+        return Err("proc_mig: writable and executable segment");
+    }
+    if (seg_flags & SEG_FLAG_EXEC) != 0 {
+        return Ok(Entry::ro_user_text());
+    }
+    if (seg_flags & SEG_FLAG_WRITE) != 0 {
+        return Ok(Entry::rw_user_data());
+    }
+    Ok(Entry::ro_user_data())
+}
+
+/// Whether a segment page needs the ARMv8 I-cache maintenance sequence.
+pub(crate) fn needs_icache_sync(seg_flags: u16) -> bool {
+    (seg_flags & (SEG_FLAG_READ | SEG_FLAG_EXEC)) == (SEG_FLAG_READ | SEG_FLAG_EXEC)
+        && (seg_flags & SEG_FLAG_WRITE) == 0
+}
+
+fn leaf_for_kind(kind: SegKind) -> Entry {
+    match kind {
+        SegKind::Text => Entry::ro_user_text(),
+        SegKind::Rodata | SegKind::AttachedReadOnly => Entry::ro_user_data(),
+        SegKind::Data
+        | SegKind::Bss
+        | SegKind::Stack
+        | SegKind::Tos
+        | SegKind::Attached => Entry::rw_user_data(),
+    }
+}
+
+fn desc_for_vpage<'a>(descs: &'a [DirtySegmentDesc], vpage: u64) -> Option<&'a DirtySegmentDesc> {
+    descs.iter().find(|d| vpage >= d.base_page && vpage - d.base_page < d.page_count)
+}
+
+/// The old frame a newer mapping overwrites, if it differs from the new one.
+pub(crate) fn superseded_pa(old: Option<MappingRecord>, new_phys: usize) -> Option<u64> {
+    old.filter(|rec| rec.phys != new_phys).map(|rec| rec.phys as u64)
+}
+
+fn subtract_range(start: u64, end: u64, cut: (u64, u64)) -> Vec<(u64, u64)> {
+    if cut.1 <= start || cut.0 >= end {
+        return vec![(start, end)];
+    }
+    let mut out = Vec::new();
+    if cut.0 > start {
+        out.push((start, cut.0.min(end)));
+    }
+    if cut.1 < end {
+        out.push((cut.1.max(start), end));
+    }
+    out
+}
+
+fn page_span(bounds: (u64, u64)) -> Option<(u64, u64)> {
+    if bounds.1 <= bounds.0 {
+        return None;
+    }
+    let start = bounds.0.div_ceil(PAGE_SIZE_4K as u64);
+    let end = round_up_page(bounds.1 as usize) as u64 >> 12;
+    (end > start).then_some((start, end))
+}
+
+/// Build the runtime `Segments` map from a validated `R9SEGS01` layout.
+pub(crate) fn segments_from_layout(layout: &MigSegmentsLayout) -> Result<Segments> {
+    layout.validate()?;
+    validate_dirty_segment_set(&layout.segments)
+        .map_err(|_| "proc_mig: invalid dirty segment table")?;
+    let ustacktop = crate::exec::USTACKTOP as u64;
+    if layout.heap.0 > layout.heap.1
+        || layout.stack.0 > layout.stack.1
+        || layout.tos.0 > layout.tos.1
+        || layout.heap.1 > ustacktop
+        || layout.stack.1 > ustacktop
+        || layout.tos.1 > ustacktop
+        || layout.entry >= ustacktop
+    {
+        return Err("proc_mig: segments exceed USTACKTOP");
+    }
+    for d in &layout.segments {
+        let end_page = d
+            .base_page
+            .checked_add(d.page_count)
+            .ok_or("proc_mig: segments exceed USTACKTOP")?;
+        let end_va = end_page.checked_mul(PAGE_SIZE_4K as u64).ok_or("proc_mig: segments exceed USTACKTOP")?;
+        if end_va > ustacktop {
+            return Err("proc_mig: segments exceed USTACKTOP");
+        }
+        leaf_for_seg_flags(d.seg_flags)?;
+    }
+
+    let cuts: Vec<(u64, u64)> =
+        [page_span(layout.heap), page_span(layout.stack), page_span(layout.tos)]
+            .into_iter()
+            .flatten()
+            .collect();
+    let mut image_segs: Vec<ImageSeg> = Vec::new();
+    let mut attached: Vec<AttachedSeg> = Vec::new();
+    for d in &layout.segments {
+        let desc_end = d
+            .base_page
+            .checked_add(d.page_count)
+            .ok_or("proc_mig: segments exceed USTACKTOP")?;
+        let mut pieces = vec![(d.base_page, desc_end)];
+        for &cut in &cuts {
+            let mut next = Vec::new();
+            for (s, e) in pieces {
+                next.extend(subtract_range(s, e, cut));
+            }
+            pieces = next;
+        }
+        let flags = d.seg_flags;
+        let is_attached = (flags & SEG_FLAG_SHARED) != 0
+            || ((flags & SEG_FLAG_READ) != 0
+                && (flags & SEG_FLAG_WRITE) == 0
+                && (flags & SEG_FLAG_EXEC) == 0
+                && d.volatility == VolatilityClass::Volatile);
+        for (s, e) in pieces {
+            if e <= s {
+                continue;
+            }
+            let base = (s << 12) as usize;
+            let len = ((e - s) << 12) as usize;
+            if is_attached {
+                attached.push(AttachedSeg {
+                    base,
+                    top: base + len,
+                    shared: (flags & SEG_FLAG_SHARED) != 0,
+                    ronly: (flags & SEG_FLAG_WRITE) == 0,
+                    cexec: false,
+                    segment: None,
+                });
+            } else {
+                let exec = (flags & SEG_FLAG_EXEC) != 0;
+                let write = (flags & SEG_FLAG_WRITE) != 0 && !exec;
+                image_segs.push(ImageSeg {
+                    va: base,
+                    mem_len: len,
+                    file_off: 0,
+                    file_len: if write { len } else { 0 },
+                    exec,
+                    write,
+                });
+            }
+        }
+    }
+    let max_file = image_segs.iter().map(|s| s.file_len as u64).max().unwrap_or(0);
+    if image_segs.is_empty() {
+        return Err("proc_mig: layout has no image segments");
+    }
+    let image = Image::new(&image_segs, layout.entry as usize, max_file, crate::exec::USTACKTOP)?;
+    Ok(Segments {
+        image,
+        heap: VirtRange::with_end(layout.heap.0 as usize, layout.heap.1 as usize),
+        stack: VirtRange::with_end(layout.stack.0 as usize, layout.stack.1 as usize),
+        tos: VirtRange::with_end(layout.tos.0 as usize, layout.tos.1 as usize),
+        attached,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The hook implementation
 // ---------------------------------------------------------------------------
 
@@ -353,6 +584,25 @@ impl ProcMigHooks for Hooks {
             if state == ProcState::Moribund {
                 return Err("proc_mig: no such process");
             }
+            let target = table
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| p.pid == pid)
+                .expect("target was just found");
+            if target.is_kproc {
+                return Err("proc_mig: kernel process cannot be frozen");
+            }
+            if target.privatemem {
+                return Err(NON_MIGRATABLE);
+            }
+            if table.procs.iter().flatten().any(|p| {
+                (p.pid == pid || (family.is_some() && p.rfmem_family == family))
+                    && p.state != ProcState::Moribund
+                    && (p.is_kproc || p.privatemem)
+            }) {
+                return Err(NON_MIGRATABLE);
+            }
             for p in table.procs.iter_mut().flatten() {
                 let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
                 if !member || p.state == ProcState::Moribund {
@@ -364,7 +614,16 @@ impl ProcMigHooks for Hooks {
                         p.state = ProcState::Blocked;
                         p.frozen.store(FROZEN_PARKED, Ordering::Release);
                     }
-                    ProcState::Blocked => p.frozen.store(FROZEN_IDLE, Ordering::Release),
+                    ProcState::Blocked => {
+                        p.frozen.store(FROZEN_IDLE, Ordering::Release);
+                        if p.blocked_in_kernel && p.in_sleep {
+                            let wake_pid = p.pid;
+                            p.freeze_interrupt.store(true, Ordering::Release);
+                            p.wake_pending.store(true, Ordering::Release);
+                            p.state = ProcState::Ready;
+                            crate::proc::enqueue_ready(wake_pid);
+                        }
+                    }
                     ProcState::Moribund => {}
                 }
             }
@@ -374,25 +633,7 @@ impl ProcMigHooks for Hooks {
     }
 
     fn thaw_group(&self, pid: u64) -> Result<()> {
-        let node = LockNode::new();
-        let mut table = PROC_TABLE.lock(&node);
-        let family = match table.procs.iter().flatten().find(|p| p.pid == pid) {
-            Some(target) => target.rfmem_family,
-            None => return Err("proc_mig: no such process"),
-        };
-        for p in table.procs.iter_mut().flatten() {
-            let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
-            if !member || p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
-                continue;
-            }
-            p.frozen.store(FROZEN_NONE, Ordering::Release);
-            if p.state == ProcState::Blocked {
-                p.wake_pending.store(true, Ordering::Release);
-                p.state = ProcState::Ready;
-                crate::proc::enqueue_ready(p.pid);
-            }
-        }
-        Ok(())
+        do_thaw_group(pid)
     }
 
     fn harvest_dirty_mm(&self, pid: u64, clear: bool) -> Result<ProcDirtyData> {
@@ -532,6 +773,637 @@ impl ProcMigHooks for Hooks {
             ext: None,
         })
     }
+
+    fn read_mig_segments(&self, pid: u64) -> Result<MigSegmentsLayout> {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let proc = table.procs.iter().flatten().find(|p| p.pid == pid).ok_or("proc_mig: no such process")?;
+        if proc.state == ProcState::Moribund {
+            return Err("proc_mig: no such process");
+        }
+        if proc.is_kproc {
+            return Err("proc_mig: kernel process has no segments");
+        }
+        if proc.privatemem {
+            return Err(NON_MIGRATABLE);
+        }
+        let segments = proc.segments.as_ref().ok_or("proc_mig: process has no segments")?;
+        let layout = MigSegmentsLayout {
+            segments: build_segment_descs(Some(segments)),
+            heap: (segments.heap.start() as u64, segments.heap.end() as u64),
+            stack: (segments.stack.start() as u64, segments.stack.end() as u64),
+            tos: (segments.tos.start() as u64, segments.tos.end() as u64),
+            entry: segments.image.entry() as u64,
+        };
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    fn read_proc_mem(&self, pid: u64, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if offset % PAGE_SIZE_4K as u64 != 0 {
+            return Err("proc_mig: mem offset must be 4096-aligned");
+        }
+        if dst.is_empty() || dst.len() % PAGE_SIZE_4K != 0 {
+            return Err("proc_mig: mem buffer must be a non-zero 4096-multiple");
+        }
+        enum Src {
+            Resident(u64),
+            File(crate::proc::ByteSource, port::image::PageRead),
+            Zero,
+        }
+        let pages = dst.len() / PAGE_SIZE_4K;
+        for i in 0..pages {
+            let va_u64 = offset
+                .checked_add((i * PAGE_SIZE_4K) as u64)
+                .ok_or("proc_mig: mem offset overflow")?;
+            let va = usize::try_from(va_u64).map_err(|_| "proc_mig: mem offset out of range")?;
+            if va >= crate::exec::USTACKTOP {
+                return Err("proc_mig: address outside process segments");
+            }
+            let src = {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                let proc = table
+                    .procs
+                    .iter()
+                    .flatten()
+                    .find(|p| p.pid == pid)
+                    .ok_or("proc_mig: no such process")?;
+                if proc.state == ProcState::Moribund {
+                    return Err("proc_mig: no such process");
+                }
+                if proc.is_kproc {
+                    return Err("proc_mig: kernel process has no memory");
+                }
+                if proc.privatemem {
+                    return Err(NON_MIGRATABLE);
+                }
+                let segments =
+                    proc.segments.as_ref().ok_or("proc_mig: process has no segments")?;
+                let kind = segments
+                    .classify(va)
+                    .ok_or("proc_mig: address outside process segments")?;
+                let resident = with_leaf(proc, va, |entry, size| {
+                    if entry.0 & ENTRY_VALID != ENTRY_VALID {
+                        return None;
+                    }
+                    let base = entry.phys_addr().addr();
+                    let inside =
+                        if size == PageSize::Page2M { (va & (PAGE_SIZE_2M - 1)) as u64 } else { 0 };
+                    Some(base + inside)
+                })
+                .flatten();
+                if let Some(pa) = resident {
+                    Src::Resident(pa)
+                } else if matches!(kind, SegKind::Text | SegKind::Rodata | SegKind::Data) {
+                    match proc.text_source.as_ref() {
+                        Some(source) => {
+                            let read = segments
+                                .image
+                                .page(va)
+                                .map(|p| p.read)
+                                .unwrap_or(port::image::PageRead::ZERO);
+                            Src::File(source.clone(), read)
+                        }
+                        None => Src::Zero,
+                    }
+                } else {
+                    Src::Zero
+                }
+            };
+            let page = &mut dst[i * PAGE_SIZE_4K..(i + 1) * PAGE_SIZE_4K];
+            match src {
+                Src::Resident(pa) => {
+                    let alias = crate::fault::map_kernel_alias(PhysAddr::new(pa))
+                        .map_err(|_| "proc_mig: kernel alias map failed")?;
+                    // SAFETY: `alias` maps the resident 4 KiB frame at the
+                    // kernel physical alias read/write; the source slice is
+                    // exactly one page and the destination page is disjoint.
+                    let bytes = unsafe { core::slice::from_raw_parts(alias, PAGE_SIZE_4K) };
+                    page.copy_from_slice(bytes);
+                }
+                Src::File(source, read) => {
+                    page.fill(0);
+                    if read.len > 0 {
+                        let end = read
+                            .into
+                            .checked_add(read.len)
+                            .filter(|&e| e <= PAGE_SIZE_4K)
+                            .ok_or("proc_mig: invalid image page read")?;
+                        let n = source
+                            .read_at(read.file_off, &mut page[read.into..end])
+                            .map_err(|_| "proc_mig: byte-source read_at failed")?;
+                        if n < read.len {
+                            page[read.into + n..end].fill(0);
+                        }
+                    }
+                }
+                Src::Zero => page.fill(0),
+            }
+        }
+        Ok(dst.len())
+    }
+
+    fn create_mig_container(&self) -> Result<u64> {
+        crate::proc::new_mig_container()
+    }
+
+    fn install_mig_segments(&self, pid: u64, layout: &MigSegmentsLayout) -> Result<()> {
+        let segments = segments_from_layout(layout)?;
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let proc = table
+            .procs
+            .iter_mut()
+            .flatten()
+            .find(|p| p.pid == pid)
+            .ok_or("proc_mig: no such process")?;
+        if proc.state == ProcState::Moribund {
+            return Err("proc_mig: no such process");
+        }
+        if !proc.is_mig_container {
+            return Err("proc_mig: not a migration container");
+        }
+        if proc.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+            return Err(SNAP_NOT_FROZEN);
+        }
+        if !proc.mapping_log.is_empty() {
+            return Err("proc_mig: container already has mappings");
+        }
+        proc.segments = Some(segments);
+        proc.mig_segments = Some(layout.segments.clone());
+        proc.text_source = None;
+        Ok(())
+    }
+
+    fn write_proc_mem(&self, pid: u64, offset: u64, src: &[u8]) -> Result<usize> {
+        if offset % PAGE_SIZE_4K as u64 != 0 {
+            return Err("proc_mig: mem offset must be 4096-aligned");
+        }
+        if src.is_empty() || src.len() % PAGE_SIZE_4K != 0 {
+            return Err("proc_mig: mem buffer must be a non-zero 4096-multiple");
+        }
+        let pages = src.len() / PAGE_SIZE_4K;
+        let root_table: *mut RootPageTable;
+        let proc_ptr: *mut Proc;
+        let mut plans = Vec::with_capacity(pages);
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let proc = table
+                .procs
+                .iter_mut()
+                .flatten()
+                .find(|p| p.pid == pid)
+                .ok_or("proc_mig: no such process")?;
+            if proc.state == ProcState::Moribund {
+                return Err("proc_mig: no such process");
+            }
+            if !proc.is_mig_container {
+                return Err("proc_mig: not a migration container");
+            }
+            if proc.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+                return Err(SNAP_NOT_FROZEN);
+            }
+            if proc.root_table.is_null() {
+                return Err("proc_mig: container has no address space");
+            }
+            {
+                let segments =
+                    proc.segments.as_ref().ok_or("proc_mig: container has no segments")?;
+                let descs = proc
+                    .mig_segments
+                    .as_deref()
+                    .ok_or("proc_mig: container has no segment table")?;
+                for i in 0..pages {
+                    let va_u64 = offset
+                        .checked_add((i * PAGE_SIZE_4K) as u64)
+                        .ok_or("proc_mig: mem offset overflow")?;
+                    let va =
+                        usize::try_from(va_u64).map_err(|_| "proc_mig: mem offset out of range")?;
+                    if va >= crate::exec::USTACKTOP {
+                        return Err("proc_mig: address outside process segments");
+                    }
+                    let desc = desc_for_vpage(descs, (va >> 12) as u64)
+                        .ok_or("proc_mig: address outside process segments")?;
+                    let kind = segments
+                        .classify(va)
+                        .ok_or("proc_mig: address outside process segments")?;
+                    let _ = leaf_for_seg_flags(desc.seg_flags)?;
+                    plans.push((va, desc.seg_flags, kind));
+                }
+            }
+            root_table = proc.root_table;
+            proc_ptr = proc as *mut Proc;
+        }
+        let mut sync_icache = false;
+        for (i, (va, flags, kind)) in plans.into_iter().enumerate() {
+            let entry = leaf_for_seg_flags(flags)?;
+            let pa = crate::pagealloc::allocate_physpage()
+                .map_err(|_| "proc_mig: frame allocation failed")?;
+            let pa_addr = pa.addr();
+            let alias = match crate::fault::map_kernel_alias(pa) {
+                Ok(ptr) => ptr,
+                Err(reason) => {
+                    let _ = crate::pagealloc::deallocate_physpage(pa);
+                    return Err(reason);
+                }
+            };
+            // SAFETY: `alias` is the freshly mapped KZERO+PA r/w alias of the
+            // exclusively owned frame; the copy is exactly one 4 KiB page.
+            unsafe {
+                core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K)
+                    .copy_from_slice(&src[i * PAGE_SIZE_4K..(i + 1) * PAGE_SIZE_4K]);
+            }
+            let text = needs_icache_sync(flags) || kind == SegKind::Text;
+            if text {
+                crate::vm::clean_dcache_to_pou(alias as usize, PAGE_SIZE_4K);
+            }
+            if let Err(reason) = map_proc_user(root_table, va, entry.with_phys_addr(pa)) {
+                let _ = crate::pagealloc::deallocate_physpage(pa);
+                return Err(reason);
+            }
+            let record = MappingRecord::at(va, pa_addr as usize, kind);
+            let old = {
+                // SAFETY: `proc_ptr` names the frozen migration container in
+                // PROC_TABLE; it is off-CPU and cannot be reaped while a
+                // serialized container write holds this path.
+                let p = unsafe { &mut *proc_ptr };
+                let old = p.mapping_log.remove(va);
+                if p.mapping_log.insert(record).is_err() {
+                    crate::proc::unmap_user(root_table, va);
+                    let _ = crate::pagealloc::deallocate_physpage(pa);
+                    if let Some(old_rec) = old {
+                        let _ = map_proc_user(
+                            root_table,
+                            va,
+                            leaf_for_kind(old_rec.kind).with_phys_addr(PhysAddr::new(old_rec.phys as u64)),
+                        );
+                        let _ = p.mapping_log.insert(old_rec);
+                    }
+                    return Err("proc_mig: mapping record failed");
+                }
+                old
+            };
+            if let Some(old_pa) = superseded_pa(old, pa_addr as usize) {
+                zeroize_and_release_frame(old_pa);
+            }
+            if text {
+                sync_icache = true;
+            }
+        }
+        if sync_icache {
+            crate::vm::invalidate_icache_all();
+        }
+        Ok(src.len())
+    }
+
+    fn stage_aead_page(&self, pid: u64, rec: &AeadStageRecord) -> Result<()> {
+        let va_u64 = rec
+            .vpage
+            .checked_mul(PAGE_SIZE_4K as u64)
+            .ok_or("proc_mig: aead stage vaddr overflow")?;
+        let va = usize::try_from(va_u64).map_err(|_| "proc_mig: aead stage vaddr out of range")?;
+        if va >= crate::exec::USTACKTOP {
+            return Err("proc_mig: address outside process segments");
+        }
+        let candidate = Arc::new(Lock::new("mig-aead-stage", MigAeadStageTable::new()));
+        let stage = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let proc = table
+                .procs
+                .iter_mut()
+                .flatten()
+                .find(|p| p.pid == pid)
+                .ok_or("proc_mig: no such process")?;
+            if proc.state == ProcState::Moribund {
+                return Err("proc_mig: no such process");
+            }
+            if !proc.is_mig_container {
+                return Err("proc_mig: not a migration container");
+            }
+            if proc.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+                return Err(SNAP_NOT_FROZEN);
+            }
+            let segments = proc.segments.as_ref().ok_or("proc_mig: container has no segments")?;
+            let descs =
+                proc.mig_segments.as_deref().ok_or("proc_mig: container has no segment table")?;
+            let desc = desc_for_vpage(descs, rec.vpage)
+                .ok_or("proc_mig: address outside process segments")?;
+            let _ = leaf_for_seg_flags(desc.seg_flags)?;
+            let _ = segments
+                .classify(va)
+                .ok_or("proc_mig: address outside process segments")?;
+            if proc.mig_aead_stage.is_none() {
+                proc.mig_aead_stage = Some(candidate);
+            }
+            proc.mig_aead_stage.as_ref().expect("stage table installed").clone()
+        };
+        let pa = crate::pagealloc::allocate_physpage()
+            .map_err(|_| "proc_mig: frame allocation failed")?;
+        let alias = match crate::fault::map_kernel_alias(pa) {
+            Ok(ptr) => ptr,
+            Err(reason) => {
+                let _ = crate::pagealloc::deallocate_physpage(pa);
+                return Err(reason);
+            }
+        };
+        // SAFETY: `alias` is the KZERO+PA r/w alias of the freshly allocated,
+        // exclusively owned frame; `rec.ciphertext` is exactly one 4 KiB page.
+        unsafe {
+            core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K).copy_from_slice(&rec.ciphertext);
+        }
+        let pfn = (pa.addr() / PAGE_SIZE_4K as u64) as u32;
+        let old = {
+            let node = LockNode::new();
+            let mut guard = stage.lock(&node);
+            guard.insert(rec.vpage, StagedAeadPage::from_record(pfn, rec))
+        };
+        if let Some(old) = old
+            && old.pfn != pfn
+        {
+            zeroize_and_release_frame(u64::from(old.pfn) * PAGE_SIZE_4K as u64);
+        }
+        Ok(())
+    }
+
+    fn commit_mig_container(&self, pid: u64) -> Result<()> {
+        let mut ready = Vec::with_capacity(16);
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let target = table
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| p.pid == pid)
+                .ok_or("proc_mig: no such process")?;
+            if target.state == ProcState::Moribund {
+                return Err("proc_mig: no such process");
+            }
+            if !target.is_mig_container {
+                return Err("proc_mig: not a migration container");
+            }
+            if target.segments.is_none() {
+                return Err("proc_mig: container has no segments");
+            }
+            let family = target.rfmem_family;
+            for p in table.procs.iter().flatten() {
+                let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
+                if !member || p.state == ProcState::Moribund {
+                    continue;
+                }
+                if p.frame.is_null() {
+                    return Err("proc_mig: container thread has no frame");
+                }
+                if p.blocked_in_kernel {
+                    return Err("proc_mig: container thread blocked in kernel");
+                }
+            }
+            for p in table.procs.iter_mut().flatten() {
+                let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
+                if !member || p.state == ProcState::Moribund {
+                    continue;
+                }
+                p.is_mig_container = false;
+                p.frozen.store(FROZEN_NONE, Ordering::Release);
+                p.freeze_interrupt.store(false, Ordering::Release);
+                if p.state == ProcState::Blocked {
+                    p.state = ProcState::Ready;
+                    ready.push(p.pid);
+                }
+            }
+        }
+        for pid in ready {
+            crate::proc::enqueue_ready(pid);
+        }
+        Ok(())
+    }
+
+    fn reap_frozen_group(&self, pid: u64) -> Result<()> {
+        let members = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let target = table
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| p.pid == pid)
+                .ok_or("proc_mig: no such process")?;
+            if target.state == ProcState::Moribund {
+                return Err("proc_mig: no such process");
+            }
+            let family = target.rfmem_family;
+            for p in table.procs.iter().flatten() {
+                let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
+                if !member || p.state == ProcState::Moribund {
+                    continue;
+                }
+                if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+                    return Err("proc_mig: process must be frozen before reap");
+                }
+                if p.on_cpu.load(Ordering::Acquire) {
+                    return Err("proc_mig: process is running on a cpu");
+                }
+            }
+            let mut members = Vec::with_capacity(8);
+            for p in table.procs.iter_mut().flatten() {
+                let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
+                if !member || p.state == ProcState::Moribund {
+                    continue;
+                }
+                p.state = ProcState::Moribund;
+                members.push((p.pid, p.table_slot, p as *mut Proc));
+            }
+            members
+        };
+        for (pid, slot, ptr) in members {
+            {
+                // SAFETY: each pointer names a PROC_TABLE-resident Proc that
+                // was frozen, off-CPU and just marked Moribund under the
+                // table lock; the slot is not reused until free_dead_slot.
+                let p = unsafe { &mut *ptr };
+                unwind_frozen_member(p);
+            }
+            crate::proc::free_dead_slot(slot, pid);
+        }
+        Ok(())
+    }
+}
+
+fn do_thaw_group(pid: u64) -> Result<()> {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let family = match table.procs.iter().flatten().find(|p| p.pid == pid) {
+        Some(target) => target.rfmem_family,
+        None => return Err("proc_mig: no such process"),
+    };
+    for p in table.procs.iter_mut().flatten() {
+        let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
+        if !member || p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+            continue;
+        }
+        p.frozen.store(FROZEN_NONE, Ordering::Release);
+        p.freeze_interrupt.store(false, Ordering::Release);
+        if p.state == ProcState::Blocked {
+            p.wake_pending.store(true, Ordering::Release);
+            p.state = ProcState::Ready;
+            crate::proc::enqueue_ready(p.pid);
+        }
+    }
+    Ok(())
+}
+
+fn map_proc_user(root_table: *mut RootPageTable, va: usize, entry: Entry) -> Result<()> {
+    let mut physalloc = PhysPageAllocator {};
+    let mut vmt = VmTraitImpl {};
+    // SAFETY: `root_table` names a migration container's pagealloc'd root
+    // table (the construction invariant); the container is frozen and off
+    // CPU, and `map_to` uses the temp-recursive dance for inactive tables.
+    unsafe {
+        (*root_table)
+            .map_to(&mut physalloc, &mut vmt, entry, va, PageSize::Page4K, RootPageTableType::User)
+            .map_err(|_| "proc_mig: user map failed")
+    }
+}
+
+fn zeroize_and_release_frame(pa: u64) {
+    let phys = PhysAddr::new(pa);
+    if let Ok(alias) = crate::fault::map_kernel_alias(phys) {
+        // SAFETY: `alias` is the KZERO+PA r/w alias of the frame being
+        // retired; volatile zero stores scrub it before returning it.
+        unsafe {
+            for off in (0..PAGE_SIZE_4K).step_by(8) {
+                core::ptr::write_volatile(alias.add(off).cast::<u64>(), 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+    if let Err(err) = crate::pagealloc::deallocate_physpage(phys) {
+        port::println!("proc_mig: deallocate frame {pa:#x}: {err:?}");
+    }
+}
+
+fn unwind_frozen_member(p: &mut Proc) {
+    if crate::proc::rfmem_leave(p) {
+        crate::proc::rfmem_wait_arms();
+    }
+    if let Some(cache) = crate::pagealloc::page_cache() {
+        cache.remove_proc_rmaps(p.rmap_slot());
+    }
+    port::pager_bridge::unregister_process(p.pid);
+    if let Some(stage) = p.mig_aead_stage.take() {
+        let pages = {
+            let node = LockNode::new();
+            let mut guard = stage.lock(&node);
+            guard.drain_all()
+        };
+        for page in pages {
+            zeroize_and_release_frame(u64::from(page.pfn) * PAGE_SIZE_4K as u64);
+        }
+    }
+    let shared: Vec<port::attach::SharedId> = p
+        .segments
+        .iter()
+        .flat_map(|segments| segments.attached.iter())
+        .filter_map(|seg| seg.segment)
+        .collect();
+    let records = p.mapping_log.take();
+    records.for_each(|rec| {
+        if rec.size == PAGE_SIZE_2M {
+            crate::proc::unmap_user_2m(p.root_table, rec.va);
+            if crate::proc::release_user_page(rec.phys as u64) {
+                if let Err(err) =
+                    crate::pagealloc::deallocate_physblock(PhysAddr::new(rec.phys as u64))
+                {
+                    port::println!("proc_mig: deallocate user block {:#x}: {err:?}", rec.phys);
+                }
+            }
+            return;
+        }
+        crate::proc::unmap_user(p.root_table, rec.va);
+        if crate::proc::release_user_page(rec.phys as u64) {
+            if let Err(err) =
+                crate::pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
+            {
+                port::println!("proc_mig: deallocate user page {:#x}: {err:?}", rec.phys);
+            }
+        }
+    });
+    drop(records);
+    for id in shared {
+        crate::sharedseg::release(id);
+    }
+    if !p.root_table.is_null() {
+        // SAFETY: `root_table` names this container's pagealloc'd root table;
+        // leaves were cleared above, and the intermediate tables are freed.
+        unsafe {
+            (*p.root_table).free_user_tables(&mut |pa| {
+                if let Err(err) = crate::pagealloc::deallocate_physpage(pa) {
+                    port::println!("proc_mig: deallocate user table {:#x}: {err:?}", pa.addr());
+                }
+            });
+        }
+    }
+    p.segments = None;
+    p.text_source = None;
+    p.mig_segments = None;
+    let empty_fd = crate::proc::empty_fdgroup();
+    crate::proc::release_fd_group(&mut p.fd_group, empty_fd, port::namec::close_chan);
+    crate::proc::rendez_remove(p);
+    crate::proc::sweep_husk_payloads(p);
+    p.argv = Vec::new();
+    p.wait_records.clear();
+    p.note_queue.clear();
+    port::principal::exit(p.pid);
+    crate::swap_arch::release_proc_spaces(p);
+    if !p.root_table.is_null() {
+        p.free_root_table_and_kstack();
+    }
+}
+
+/// A staged migration page for `page_va`, if the container has one.
+pub(crate) fn staged_aead_for(proc: &Proc, page_va: usize) -> Option<StagedAeadPage> {
+    let stage = proc.mig_aead_stage.as_ref()?;
+    let node = LockNode::new();
+    stage.lock(&node).get((page_va >> 12) as u64)
+}
+
+/// Materialize one staged migration page into `proc`'s active user table,
+/// with the container's exact W^X leaf and the ARMv8 I-cache sync for text.
+pub(crate) fn page_in_staged_aead(
+    proc: &mut Proc,
+    page_va: usize,
+    kind: Option<SegKind>,
+    staged: StagedAeadPage,
+) -> Result<()> {
+    let kind = proc
+        .segments
+        .as_ref()
+        .and_then(|s| s.classify(page_va))
+        .or(kind)
+        .ok_or("proc_mig: staged page outside process segments")?;
+    let vpage = (page_va >> 12) as u64;
+    let entry = match proc.mig_segments.as_deref().and_then(|d| desc_for_vpage(d, vpage)) {
+        Some(desc) => leaf_for_seg_flags(desc.seg_flags)?,
+        None => leaf_for_kind(kind),
+    };
+    let pa = PhysAddr::new(u64::from(staged.pfn) * PAGE_SIZE_4K as u64);
+    crate::fault::map_active_user(page_va, entry.with_phys_addr(pa))?;
+    if kind == SegKind::Text {
+        crate::aead_fault::sync_icache_user(page_va, PAGE_SIZE_4K);
+    }
+    if let Err(reason) = crate::fault::record_mapping(proc, page_va, pa, kind) {
+        let _ = crate::fault::map_active_user(page_va, Entry::empty());
+        return Err(reason);
+    }
+    if let Some(stage) = proc.mig_aead_stage.as_ref() {
+        let node = LockNode::new();
+        let mut guard = stage.lock(&node);
+        let _ = guard.remove(vpage);
+    }
+    Ok(())
 }
 
 /// The parked thread images: the saved `Ureg` (the trap frame's 280
@@ -627,25 +1499,40 @@ fn wait_for_group_off_cpu(pid: u64) -> Result<()> {
     loop {
         {
             let node = LockNode::new();
-            let table = PROC_TABLE.lock(&node);
+            let mut table = PROC_TABLE.lock(&node);
             let Some(target) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
                 return Err("proc_mig: no such process");
             };
             let family = target.rfmem_family;
             let mut parked = true;
-            for p in table.procs.iter().flatten() {
+            for p in table.procs.iter_mut().flatten() {
                 let member = p.pid == pid || (family.is_some() && p.rfmem_family == family);
                 if !member || p.state == ProcState::Moribund {
                     continue;
                 }
                 if p.state == ProcState::Running || p.on_cpu.load(Ordering::Acquire) {
                     parked = false;
-                    break;
+                }
+                if p.blocked_in_kernel {
+                    parked = false;
+                    if p.in_sleep {
+                        let wake_pid = p.pid;
+                        p.freeze_interrupt.store(true, Ordering::Release);
+                        p.wake_pending.store(true, Ordering::Release);
+                        if p.state == ProcState::Blocked {
+                            p.state = ProcState::Ready;
+                            crate::proc::enqueue_ready(wake_pid);
+                        }
+                    }
                 }
             }
             if parked {
                 return Ok(());
             }
+        }
+        if spins >= QUIESCE_SPIN_BUDGET {
+            let _ = do_thaw_group(pid);
+            return Err("proc_mig: thread blocked in non-quiesceable kernel syscall");
         }
         if spins & 0x3f == 0 {
             let _ = kick_frozen_group(pid);
@@ -814,5 +1701,243 @@ mod tests {
         }
         assert!(descs.iter().any(|d| d.base_page == ((base as u64 + 0x2000) >> 12)
             && d.seg_flags == SEG_FLAG_READ | SEG_FLAG_WRITE));
+    }
+
+    fn tiny_layout() -> MigSegmentsLayout {
+        let base = 0x40_0000u64;
+        let ustacktop = crate::exec::USTACKTOP as u64;
+        MigSegmentsLayout {
+            segments: vec![
+                DirtySegmentDesc {
+                    base_page: base >> 12,
+                    page_count: 1,
+                    seg_flags: SEG_FLAG_READ | SEG_FLAG_EXEC,
+                    volatility: VolatilityClass::Immutable,
+                    backing_score: [0; 32],
+                },
+                DirtySegmentDesc {
+                    base_page: (base + 0x1000) >> 12,
+                    page_count: 1,
+                    seg_flags: SEG_FLAG_READ | SEG_FLAG_WRITE,
+                    volatility: VolatilityClass::Volatile,
+                    backing_score: [0; 32],
+                },
+            ],
+            heap: (base + 0x1000, base + 0x1000),
+            stack: (ustacktop - 0x20_0000, ustacktop - 0x1000),
+            tos: (ustacktop - 0x1000, ustacktop),
+            entry: base,
+        }
+    }
+
+    fn mock_container(slot: u16, pid: u64) {
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let p = table.procs[usize::from(slot)]
+            .as_mut()
+            .filter(|p| p.pid == pid)
+            .expect("mock in slot");
+        p.state = ProcState::Blocked;
+        p.is_mig_container = true;
+        p.frozen.store(FROZEN_PARKED, Ordering::Release);
+        p.blocked_in_kernel = false;
+    }
+
+    fn drop_mock(slot: u16, pid: u64) {
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)]
+                .as_mut()
+                .filter(|p| p.pid == pid)
+                .expect("mock in slot");
+            p.state = ProcState::Moribund;
+        }
+        crate::proc::free_dead_slot(slot, pid);
+    }
+
+    #[test]
+    fn wx_leaf_selection_is_exact_and_refuses_wx() {
+        let text = leaf_for_seg_flags(SEG_FLAG_READ | SEG_FLAG_EXEC).unwrap();
+        assert_eq!(text, Entry::ro_user_text());
+        assert!(!text.uxn());
+        assert!(text.pxn());
+        assert_eq!(text.access_permission(), crate::vm::AccessPermission::AllRo);
+
+        let ro = leaf_for_seg_flags(SEG_FLAG_READ).unwrap();
+        assert_eq!(ro, Entry::ro_user_data());
+        assert!(ro.uxn());
+        assert_eq!(ro.access_permission(), crate::vm::AccessPermission::AllRo);
+
+        let rw = leaf_for_seg_flags(SEG_FLAG_READ | SEG_FLAG_WRITE).unwrap();
+        assert_eq!(rw, Entry::rw_user_data());
+        assert!(rw.uxn());
+        assert_eq!(rw.access_permission(), crate::vm::AccessPermission::AllRw);
+
+        assert!(leaf_for_seg_flags(SEG_FLAG_READ | SEG_FLAG_WRITE | SEG_FLAG_EXEC).is_err());
+        assert!(leaf_for_seg_flags(SEG_FLAG_EXEC).is_err());
+        assert!(leaf_for_seg_flags(0).is_err());
+    }
+
+    #[test]
+    fn icache_sync_triggers_on_text_flags_only() {
+        assert!(needs_icache_sync(SEG_FLAG_READ | SEG_FLAG_EXEC));
+        assert!(!needs_icache_sync(SEG_FLAG_READ | SEG_FLAG_WRITE));
+        assert!(!needs_icache_sync(SEG_FLAG_READ));
+        assert!(!needs_icache_sync(SEG_FLAG_READ | SEG_FLAG_WRITE | SEG_FLAG_EXEC));
+    }
+
+    #[test]
+    fn overwrite_frame_release_accounting_releases_superseded_frame_once() {
+        use crate::maplog::MappingLog;
+        let old = MappingRecord::at(0x40_0000, 0x1000_0000, SegKind::Data);
+        let new = MappingRecord::at(0x40_0000, 0x1000_1000, SegKind::Data);
+        let mut log = MappingLog::new();
+        log.insert(old).unwrap();
+        let taken = log.remove(old.va);
+        let mut released = Vec::new();
+        if let Some(pa) = superseded_pa(taken, new.phys) {
+            released.push(pa);
+        }
+        log.insert(new).unwrap();
+        assert_eq!(log.get(new.va), Some(new));
+        assert_eq!(released, vec![old.phys as u64]);
+        assert_eq!(superseded_pa(None, new.phys), None);
+        assert_eq!(superseded_pa(Some(new), new.phys), None);
+        let taken2 = log.remove(new.va);
+        assert_eq!(superseded_pa(taken2, new.phys), None);
+    }
+
+    #[test]
+    fn aead_stage_overwrite_returns_superseded_pfn_and_drains_once() {
+        let mut stage = MigAeadStageTable::new();
+        let first = StagedAeadPageForTest::new(10, 1);
+        let second = StagedAeadPageForTest::new(11, 2);
+        assert_eq!(stage.insert(4, first), None);
+        let old = stage.insert(4, second).expect("overwrite returns old frame");
+        assert_eq!(old.pfn, 10);
+        let mut released = Vec::new();
+        if old.pfn != second.pfn {
+            released.push(old.pfn);
+        }
+        assert_eq!(released, vec![10]);
+        assert_eq!(stage.get(4), Some(second));
+        assert_eq!(stage.drain_all(), vec![second]);
+        assert!(stage.drain_all().is_empty());
+    }
+
+    #[test]
+    fn layout_roundtrip_preserves_segment_classification() {
+        let base = 0x40_0000;
+        let original = crate::proc::aout_shaped(
+            port::mem::VirtRange::with_end(base, base + 0x1000),
+            port::mem::VirtRange::with_end(base + 0x2000, base + 0x2100),
+            port::mem::VirtRange::with_end(base + 0x2100, base + 0x5000),
+            port::mem::VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            port::mem::VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        );
+        let layout = MigSegmentsLayout {
+            segments: build_segment_descs(Some(&original)),
+            heap: (original.heap.start() as u64, original.heap.end() as u64),
+            stack: (original.stack.start() as u64, original.stack.end() as u64),
+            tos: (original.tos.start() as u64, original.tos.end() as u64),
+            entry: original.image.entry() as u64,
+        };
+        let rebuilt = segments_from_layout(&layout).expect("layout rebuilds");
+        for va in [
+            base,
+            base + 0x1000,
+            base + 0x2000,
+            base + 0x2100,
+            base + 0x3000,
+            0x7f00_0000_0000 - 0x3000,
+            0x7f00_0000_0000 - 0x1000,
+        ] {
+            assert_eq!(rebuilt.classify(va), original.classify(va), "classification at {va:#x}");
+        }
+    }
+
+    struct StagedAeadPageForTest;
+    impl StagedAeadPageForTest {
+        fn new(pfn: u32, round: u16) -> StagedAeadPage {
+            StagedAeadPage {
+                pfn,
+                session_id: 1,
+                key_gen: 0,
+                seq_nonce: 9,
+                pkt_page_idx: 0,
+                round,
+            }
+        }
+    }
+
+    #[test]
+    fn commit_guard_rejects_non_container_missing_segments_and_no_frame() {
+        let hooks = Hooks;
+        let (slot, pid) = crate::proc::test_support::mock_in_table("mig-commit");
+        assert_eq!(
+            hooks.commit_mig_container(pid).unwrap_err(),
+            "proc_mig: not a migration container"
+        );
+        mock_container(slot, pid);
+        assert_eq!(
+            hooks.commit_mig_container(pid).unwrap_err(),
+            "proc_mig: container has no segments"
+        );
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().unwrap();
+            let layout = tiny_layout();
+            p.segments = Some(segments_from_layout(&layout).unwrap());
+            p.mig_segments = Some(layout.segments);
+        }
+        assert_eq!(
+            hooks.commit_mig_container(pid).unwrap_err(),
+            "proc_mig: container thread has no frame"
+        );
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().unwrap();
+            p.frame = 0x1000 as *mut crate::trap::TrapFrame;
+            p.blocked_in_kernel = true;
+        }
+        assert_eq!(
+            hooks.commit_mig_container(pid).unwrap_err(),
+            "proc_mig: container thread blocked in kernel"
+        );
+        drop_mock(slot, pid);
+    }
+
+    #[test]
+    fn reap_guard_requires_frozen_and_off_cpu_and_reaps_frozen_mock() {
+        let hooks = Hooks;
+        let (slot, pid) = crate::proc::test_support::mock_in_table("mig-reap");
+        assert_eq!(
+            hooks.reap_frozen_group(pid).unwrap_err(),
+            "proc_mig: process must be frozen before reap"
+        );
+        mock_container(slot, pid);
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().unwrap();
+            p.on_cpu.store(true, Ordering::Release);
+        }
+        assert_eq!(
+            hooks.reap_frozen_group(pid).unwrap_err(),
+            "proc_mig: process is running on a cpu"
+        );
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().unwrap();
+            p.on_cpu.store(false, Ordering::Release);
+        }
+        hooks.reap_frozen_group(pid).expect("frozen off-cpu mock reaps");
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        assert!(table.procs[usize::from(slot)].is_none(), "reap freed the slot");
     }
 }
