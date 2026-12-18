@@ -361,6 +361,26 @@ source = "rust"
 from = "target/std/x86_64/coreutils.elf"
 mode = "0755"
 
+# The Fossil root gate (STOR-13) drives /adm/ctl through dd, filters its
+# stats line, and hashes the written files with sha1sum.
+[[file]]
+path = "/amd64/bin/dd"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/grep"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/sha1sum"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/factotumtest"
 source = "rust"

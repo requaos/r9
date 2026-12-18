@@ -190,6 +190,27 @@ impl SizingPlan {
             self.index.rule,
         )
     }
+
+    /// Like [`SizingPlan::mount_report`], plus the disk index's buckets,
+    /// overflow capacity and bounded RAM cache.
+    pub fn mount_report_with_disk_index(&self, disk: &crate::disk_index::DiskIndexPlan) -> String {
+        let base = self.mount_report();
+        format!(
+            "{base}\n\
+             venti: disk index {} buckets x {} B ({} primary entries; {} buckets total = {} primary + {} overflow, {} overflow capacity entries)\n\
+             venti: disk index RAM cache {} entries ({} B; budget/64, floor {})",
+            disk.bucket_count,
+            disk.bucket_bytes,
+            disk.primary_capacity_entries,
+            disk.total_buckets,
+            disk.bucket_count,
+            disk.overflow_buckets,
+            disk.overflow_capacity_entries,
+            disk.cache_entries,
+            disk.cache_bytes,
+            crate::disk_index::MIN_CACHE_ENTRIES,
+        )
+    }
 }
 
 /// Data super-block count after accounting for the header and tag region.

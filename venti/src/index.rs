@@ -19,7 +19,35 @@ use ds::tpht::chained::{BANK_NODES, ChainedTphtOverflow};
 use ds::tpht::feistel;
 use ds::tpht::store::{TphtStore, bank_layout};
 
+use crate::blockdev::DevError;
+use crate::disk_index::DiskIndexStats;
 use crate::score::{Score, chain_fold, head_fold, score_words};
+
+/// The score index contract shared by RAM and disk-backed indexes.
+pub trait ScoreIndex {
+    /// The entry offset indexed for `score`, if any.
+    fn lookup(&mut self, score: &Score) -> Result<Option<u64>, IndexError>;
+    /// Index `score` at `entry_offset`.
+    fn insert(&mut self, score: &Score, entry_offset: u64) -> Result<Insert, IndexError>;
+    /// Remove `score`, reporting whether an entry was removed.
+    fn remove(&mut self, score: &Score) -> Result<bool, IndexError>;
+    /// Persist any pending index state.
+    fn flush(&mut self) -> Result<(), IndexError> {
+        Ok(())
+    }
+    /// The highest contiguous arena super-block committed to the index.
+    fn indexed_next_block(&self) -> Option<u64> {
+        None
+    }
+    /// Record the highest contiguous arena super-block committed to the index.
+    fn set_indexed_next_block(&mut self, _next_block: u64) -> Result<(), IndexError> {
+        Ok(())
+    }
+    /// Disk-index counters, for an index that lives on a device.
+    fn disk_stats(&self) -> Option<DiskIndexStats> {
+        None
+    }
+}
 
 /// The value's word count: four score words and the entry offset.
 pub const WORDS: usize = 5;
@@ -80,6 +108,16 @@ pub enum IndexError {
     HintCollision,
     /// The head slot count is zero, not a power of two, or above `1 << 32`.
     BadSlots,
+    /// The index device refused a read, write or flush.
+    Device(DevError),
+    /// The index image's header, geometry or bucket is malformed.
+    BadFormat(&'static str),
+}
+
+impl From<DevError> for IndexError {
+    fn from(error: DevError) -> IndexError {
+        IndexError::Device(error)
+    }
 }
 
 /// The result of an insert.
@@ -231,6 +269,20 @@ impl<S: TphtStore<WORDS>> VentiTphtIndex<S> {
             return None;
         }
         if self.chained.remove(block, key) { Some(stored[4]) } else { None }
+    }
+}
+
+impl<S: TphtStore<WORDS>> ScoreIndex for VentiTphtIndex<S> {
+    fn lookup(&mut self, score: &Score) -> Result<Option<u64>, IndexError> {
+        Ok(VentiTphtIndex::lookup(self, score))
+    }
+
+    fn insert(&mut self, score: &Score, entry_offset: u64) -> Result<Insert, IndexError> {
+        VentiTphtIndex::insert(self, score, entry_offset)
+    }
+
+    fn remove(&mut self, score: &Score) -> Result<bool, IndexError> {
+        Ok(VentiTphtIndex::remove(self, score).is_some())
     }
 }
 

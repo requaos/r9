@@ -1,0 +1,48 @@
+# Minimal arm64 boot-fossil initrd: no init, no rc — the OS must come from #S Fossil.
+
+schema = 1
+arch = "arm64"
+image = "boot-fossil"
+
+[[dir]]
+path = "/bin"
+
+[[dir]]
+path = "/boot"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/env"
+
+# Empty mount targets the initrd must carry for newns's device and bin binds.
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/proc"
+
+[[dir]]
+path = "/root"
+
+[[dir]]
+path = "/srv"
+
+[[file]]
+path = "/boot/boot"
+source = "rust"
+from = "target/std/aarch64/boot.elf"
+mode = "0755"
+
+[[file]]
+path = "/boot/fossilsrv"
+source = "rust"
+from = "target/std/aarch64/fossilsrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/boot/paqfs"
+source = "rust"
+from = "target/std/aarch64/paqfs.elf"
+mode = "0755"

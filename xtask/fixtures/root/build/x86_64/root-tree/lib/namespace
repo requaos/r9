@@ -13,8 +13,9 @@
 # this pair, the bin binds below fail soft and init's exec of /bin/rc
 # stalls.
 
-# re-mount the root server (the wiped table's reconstruction)
-mount -a #s/boot /root
+# re-mount the root server (the wiped table's reconstruction): MREPL so
+# /root resolves to the server's tree even over a minimal initrd.
+mount #s/boot /root
 bind -a /root /
 
 # kernel devices

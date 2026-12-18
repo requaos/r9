@@ -481,8 +481,28 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             ),
             Err(_) => ("-".to_string(), 0, "none".to_string()),
         };
+        let index = match self.fs_ref() {
+            Ok(fs) => match fs.disk_index_stats() {
+                Some(disk) => format!(
+                    "index=disk hits={} misses={} evictions={} overflow={} overflow_capacity={} \
+                     buckets={} cache_entries={} cache_used={} cache_bytes={} replay={}\n",
+                    disk.cache_hits,
+                    disk.cache_misses,
+                    disk.cache_evictions,
+                    disk.overflow_allocated,
+                    disk.overflow_capacity_entries,
+                    disk.buckets,
+                    disk.cache_capacity,
+                    disk.cache_used,
+                    disk.cache_bytes,
+                    fs.replay_blocks(),
+                ),
+                None => format!("index=mem replay={}\n", fs.replay_blocks()),
+            },
+            Err(_) => "index=mem replay=0\n".to_string(),
+        };
         format!(
-            "root {root}\nsnapshots {snapshots}\nrbac seq {seq}\n\
+            "root {root}\nsnapshots {snapshots}\nrbac seq {seq}\n{index}\
              attaches {} walks {} opens {} creates {} reads {} writes {} removes {} stats {} wstats {}\n\
              snaps {} gcs {} reloads {} denied {}\n",
             stats.attaches,
@@ -920,7 +940,9 @@ fn requested_perms(mode: u8) -> Result<PermMask> {
         OREAD => PermMask::READ,
         OWRITE => PermMask::WRITE,
         ORDWR => PermMask::READ.union(PermMask::WRITE),
-        _ => PermMask::EXEC,
+        // The kernel executes through OEXEC and reads the staged image
+        // through the same open handle, so EXEC carries READ.
+        _ => PermMask::EXEC.union(PermMask::READ),
     })
 }
 

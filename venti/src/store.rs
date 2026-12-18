@@ -11,6 +11,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::marker::PhantomData;
 
 use ds::roaring::RoaringBitmap;
 use ds::tpht::store::TphtStore;
@@ -25,7 +27,7 @@ use crate::gc::{
     ArenaId, ArenaPresence, GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of,
     plan_purge, presence, runs_of,
 };
-use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS};
+use crate::index::{IndexError, IndexPlan, Insert, ScoreIndex, VentiTphtIndex, WORDS};
 use crate::plan::SizingPlan;
 use crate::score::{Score, score_of};
 use crate::tag::{
@@ -125,7 +127,8 @@ pub struct VentiStore<D: BlockDevice, S: TphtStore<WORDS>> {
     dev: D,
     geometry: Geometry,
     header: Header,
-    index: VentiTphtIndex<S>,
+    index: RefCell<Box<dyn ScoreIndex>>,
+    _marker: PhantomData<S>,
     open_super: Option<OpenSuper>,
     compressor: Box<dyn Compressor>,
     scratch: Vec<u8>,
@@ -133,7 +136,29 @@ pub struct VentiStore<D: BlockDevice, S: TphtStore<WORDS>> {
     replay_blocks: u64,
 }
 
-impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
+fn resolve_sizing<D: BlockDevice>(
+    dev: &D,
+    geometry: &Geometry,
+    options: OpenOptions,
+) -> Result<SizingPlan, VentiError> {
+    match options.sizing {
+        Some(plan) => {
+            if plan.store_bytes != dev.size()
+                || plan.store_blocks != geometry.block_count
+                || plan.arena_shift != geometry.arena_shift
+            {
+                return Err(VentiError::Plan(crate::plan::PlanError::PlanMismatch {
+                    planned: plan.store_bytes,
+                    store: dev.size(),
+                }));
+            }
+            Ok(plan)
+        }
+        None => SizingPlan::for_store(dev.size(), geometry.arena_shift, options.budget_bytes),
+    }
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS> + 'static> VentiStore<D, S> {
     /// Open a formatted device: plan the index, replay every tag slab below
     /// `next_block`, and report what was built.
     pub fn open(
@@ -141,35 +166,52 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         options: OpenOptions,
     ) -> Result<(VentiStore<D, S>, OpenReport), VentiError> {
         let (geometry, header) = format::open(&dev)?;
-        let sizing = match options.sizing {
-            Some(plan) => {
-                if plan.store_bytes != dev.size()
-                    || plan.store_blocks != geometry.block_count
-                    || plan.arena_shift != geometry.arena_shift
-                {
-                    return Err(VentiError::Plan(crate::plan::PlanError::PlanMismatch {
-                        planned: plan.store_bytes,
-                        store: dev.size(),
-                    }));
-                }
-                plan
-            }
-            None => SizingPlan::for_store(dev.size(), geometry.arena_shift, options.budget_bytes)?,
-        };
-        let index = VentiTphtIndex::new(sizing.index.slots, sizing.index.banks)?;
-        let replay_blocks = header.next_block;
+        let sizing = resolve_sizing(&dev, &geometry, options)?;
+        let index = VentiTphtIndex::<S>::new(sizing.index.slots, sizing.index.banks)?;
+        Self::open_parts(dev, geometry, header, sizing, Box::new(index))
+    }
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
+    /// Open a formatted device over a caller-supplied score index.
+    pub fn open_with_index<I: ScoreIndex + 'static>(
+        dev: D,
+        index: I,
+        options: OpenOptions,
+    ) -> Result<(VentiStore<D, S>, OpenReport), VentiError> {
+        let (geometry, header) = format::open(&dev)?;
+        let sizing = resolve_sizing(&dev, &geometry, options)?;
+        Self::open_parts(dev, geometry, header, sizing, Box::new(index))
+    }
+
+    fn open_parts(
+        dev: D,
+        geometry: Geometry,
+        header: Header,
+        sizing: SizingPlan,
+        index: Box<dyn ScoreIndex>,
+    ) -> Result<(VentiStore<D, S>, OpenReport), VentiError> {
+        let start_block = index.indexed_next_block().unwrap_or(0).min(header.next_block);
+        let replay_blocks = header.next_block - start_block;
         let mut store = VentiStore {
             dev,
             geometry,
             header,
-            index,
+            index: RefCell::new(index),
+            _marker: PhantomData,
             open_super: None,
             compressor: Box::new(NoCompressor),
             scratch: vec![0u8; BLOCK_SIZE],
             sizing: sizing.clone(),
             replay_blocks,
         };
-        store.replay()?;
+        store.replay(start_block)?;
+        let next_block = store.header.next_block;
+        {
+            let mut index = store.index.borrow_mut();
+            index.set_indexed_next_block(next_block)?;
+            index.flush()?;
+        }
         let report = OpenReport {
             store_blocks: geometry.block_count,
             index: sizing.index.clone(),
@@ -180,13 +222,13 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok((store, report))
     }
 
-    /// Replay the tag slabs below `next_block` into the index.
+    /// Replay the tag slabs `start_block..next_block` into the index.
     ///
     /// Invalid tags, index exhaustion and hint collisions fail the open as
     /// `Corrupt` rather than exposing an incomplete index.
-    fn replay(&mut self) -> Result<(), VentiError> {
+    fn replay(&mut self, start_block: u64) -> Result<(), VentiError> {
         let mut slab = [0u8; TAG_SLAB_SIZE];
-        for block in 0..self.header.next_block {
+        for block in start_block..self.header.next_block {
             let base = self.geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
             self.dev.read_at(base, &mut slab)?;
             let table = TagTable::new(&mut slab)?;
@@ -199,7 +241,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
                 let tag = table.entry(slot).map_err(|_| VentiError::Corrupt("replayed tag"))?;
                 let offset = tag_addr(self.geometry.tag_start, block, slot)
                     .ok_or(VentiError::Corrupt("replayed tag address"))?;
-                match self.index.insert(&tag.blake3_tag, offset) {
+                match self.index.borrow_mut().insert(&tag.blake3_tag, offset) {
                     Ok(_) => {}
                     Err(IndexError::IndexFull) => {
                         return Err(VentiError::Corrupt("index full during replay"));
@@ -216,6 +258,25 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
                 && slots < TAGS_PER_SLAB as u32
                 && (used as usize) < BLOCK_SIZE
             {
+                self.open_super = Some(OpenSuper { block, used, slots });
+            }
+        }
+        if start_block == self.header.next_block && self.header.next_block > 0 {
+            let block = self.header.next_block - 1;
+            let base = self.geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
+            self.dev.read_at(base, &mut slab)?;
+            let table = TagTable::new(&mut slab)?;
+            let mut used = 0u32;
+            let mut slots = 0u32;
+            for slot in 0..TAGS_PER_SLAB as u8 {
+                if table.is_empty(slot).map_err(|_| VentiError::Corrupt("replayed tag"))? {
+                    continue;
+                }
+                let tag = table.entry(slot).map_err(|_| VentiError::Corrupt("replayed tag"))?;
+                used = used.max((tag.offset + tag.compressed_size) as u32);
+                slots = slots.max(slot as u32 + 1);
+            }
+            if slots < TAGS_PER_SLAB as u32 && (used as usize) < BLOCK_SIZE {
                 self.open_super = Some(OpenSuper { block, used, slots });
             }
         }
@@ -243,7 +304,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             return Err(VentiError::BlockTooLarge);
         }
         let score = score_of(plaintext);
-        if let Some(entry_offset) = self.index.lookup(&score) {
+        if let Some(entry_offset) = self.index.borrow_mut().lookup(&score)? {
             return Ok(PutOutcome { score, entry_offset, already_present: true, stored_raw: None });
         }
 
@@ -314,7 +375,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             None
         };
 
-        match self.index.insert(&score, tag_at) {
+        let inserted = self.index.borrow_mut().insert(&score, tag_at);
+        match inserted {
             Ok(Insert::Inserted) => {
                 Ok(PutOutcome { score, entry_offset: tag_at, already_present: false, stored_raw })
             }
@@ -336,7 +398,18 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// protocol's `Tsync` edge.
     pub fn flush(&mut self) -> Result<(), VentiError> {
         self.dev.flush()?;
+        let next_block = self.header.next_block;
+        {
+            let mut index = self.index.borrow_mut();
+            index.set_indexed_next_block(next_block)?;
+            index.flush()?;
+        }
         Ok(())
+    }
+
+    /// Commit the current arena watermark to the index; an alias for [`VentiStore::flush`].
+    pub fn commit(&mut self) -> Result<(), VentiError> {
+        self.flush()
     }
 
     /// Reserve `len` bytes in the open super-block, or open a new one.
@@ -412,7 +485,10 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// Return the entry and payload location, or `None` for a missing index
     /// entry, unreadable tag or score mismatch.
     pub fn entry_of(&self, score: &Score) -> Option<Entry> {
-        let entry_offset = self.index.lookup(score)?;
+        let entry_offset = match self.index.borrow_mut().lookup(score) {
+            Ok(Some(offset)) => offset,
+            _ => return None,
+        };
         let (block, _slot) = self.geometry.block_slot_of_tag_addr(entry_offset)?;
         let mut tag_bytes = [0u8; TAG_ENTRY_SIZE];
         self.dev.read_at(entry_offset, &mut tag_bytes).ok()?;
@@ -487,7 +563,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
 
     /// The tag's address and record, with the tag's score checked.
     fn find_tag(&self, score: &Score) -> Result<(u64, TagEntry), VentiError> {
-        let entry_offset = self.index.lookup(score).ok_or(VentiError::NotFound)?;
+        let entry_offset = self.index.borrow_mut().lookup(score)?.ok_or(VentiError::NotFound)?;
         self.geometry
             .block_slot_of_tag_addr(entry_offset)
             .ok_or(VentiError::Corrupt("index names no tag slot"))?;
@@ -503,13 +579,13 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     /// Flush the cleared tag before dropping the index entry. Payload bytes
     /// are neither overwritten nor trimmed by this operation.
     pub fn remove(&mut self, score: &Score) -> Result<bool, VentiError> {
-        let Some(entry_offset) = self.index.lookup(score) else {
+        let Some(entry_offset) = self.index.borrow_mut().lookup(score)? else {
             return Ok(false);
         };
         let zeros = [0u8; TAG_ENTRY_SIZE];
         self.dev.write_at(entry_offset, &zeros)?;
         self.dev.flush()?;
-        self.index.remove(score);
+        let _ = self.index.borrow_mut().remove(score)?;
         Ok(true)
     }
 
@@ -570,9 +646,19 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             None
         };
 
-        let old = self.index.remove(score).ok_or(VentiError::NotFound)?;
-        if let Err(error) = self.index.insert(score, tag_at) {
-            let _ = self.index.insert(score, old);
+        let old = self
+            .index
+            .borrow_mut()
+            .lookup(score)
+            .map_err(VentiError::Index)?
+            .ok_or(VentiError::NotFound)?;
+        let removed = self.index.borrow_mut().remove(score).map_err(VentiError::Index)?;
+        if !removed {
+            return Err(VentiError::NotFound.into());
+        }
+        let inserted = self.index.borrow_mut().insert(score, tag_at);
+        if let Err(error) = inserted {
+            let _ = self.index.borrow_mut().insert(score, old);
             return Err(VentiError::Index(error).into());
         }
         let zeros = [0u8; TAG_ENTRY_SIZE];
@@ -739,7 +825,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
                     }
                     let tag = table.entry(slot)?;
                     if tag.blake3_tag != [0u8; 32] {
-                        self.index.remove(&tag.blake3_tag);
+                        let _ = self
+                            .index
+                            .borrow_mut()
+                            .remove(&tag.blake3_tag)
+                            .map_err(VentiError::Index)?;
                     }
                     table.clear(slot)?;
                 }
@@ -820,6 +910,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             replay_blocks: self.replay_blocks,
             next_block: self.header.next_block,
         }
+    }
+
+    /// Disk-index counters, when this store uses a disk index.
+    pub fn index_stats(&self) -> Option<crate::disk_index::DiskIndexStats> {
+        self.index.borrow().disk_stats()
     }
 
     /// The device, for a test's corruption or inspection.
