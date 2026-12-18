@@ -2,7 +2,7 @@
 //! viewers, system statistics, window and mail watchers, screen lock,
 //! keyboard maps, window placement, plotting and the HTML layout core.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::canvas::{Draw, text_width};
 use crate::pixel::{Image, Rgba};
@@ -91,11 +91,13 @@ pub struct Lens {
     pub zoom: u32,
     pub center: (i32, i32),
     pub size: (u32, u32),
+    pub grid: bool,
+    pub frozen: bool,
 }
 
 impl Lens {
     pub fn new(zoom: u32) -> Self {
-        Self { zoom: zoom.clamp(1, 16), center: (0, 0), size: (96, 96) }
+        Self { zoom: zoom.clamp(1, 16), center: (0, 0), size: (96, 96), grid: true, frozen: false }
     }
 
     pub fn track(&mut self, x: i32, y: i32) {
@@ -104,9 +106,13 @@ impl Lens {
 
     /// Magnify `source` around the tracked point.
     pub fn magnify(&self, source: &Image) -> Image {
+        self.magnify_with_grid(source, self.grid)
+    }
+
+    pub fn magnify_with_grid(&self, source: &Image, grid: bool) -> Image {
         let (width, height) = self.size;
         let mut out = Image::new(width, height);
-        let zoom = self.zoom as i32;
+        let zoom = self.zoom.max(1) as i32;
         for y in 0..height as i32 {
             for x in 0..width as i32 {
                 let sx = self.center.0 + (x - width as i32 / 2) / zoom;
@@ -116,13 +122,15 @@ impl Lens {
                 }
             }
         }
+        if grid {
+            for x in (0..width as i32).step_by(zoom as usize) {
+                out.fill_rect(x, 0, 1, height as i32, Rgba::new(0, 0, 0).with_alpha(40));
+            }
+            for y in (0..height as i32).step_by(zoom as usize) {
+                out.fill_rect(0, y, width as i32, 1, Rgba::new(0, 0, 0).with_alpha(40));
+            }
+        }
         use crate::canvas::Draw;
-        for x in (0..width as i32).step_by(zoom as usize) {
-            out.fill_rect(x, 0, 1, height as i32, Rgba::new(0, 0, 0).with_alpha(40));
-        }
-        for y in (0..height as i32).step_by(zoom as usize) {
-            out.fill_rect(0, y, width as i32, 1, Rgba::new(0, 0, 0).with_alpha(40));
-        }
         out.frame_rect(0, 0, width as i32, height as i32, 1, Rgba::new(220, 220, 220));
         out
     }
@@ -237,6 +245,15 @@ pub struct SysStat {
     pub cpus: Vec<[u64; 10]>,
 }
 
+/// Cumulative kernel counters from two `/dev/sysstat` samples.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SysStatDelta {
+    pub context_switches: u64,
+    pub interrupts: u64,
+    pub syscalls: u64,
+    pub faults: u64,
+}
+
 impl SysStat {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut cpus = Vec::new();
@@ -274,47 +291,775 @@ impl SysStat {
         self.cpus.iter().enumerate().filter_map(|(index, _)| self.busy(index)).sum::<f32>()
             / self.cpus.len() as f32
     }
+
+    /// Live r9 line: id, csw, intr, syscall, fault, tlb, tlbpurge,
+    /// load_milli, idle_pct, irq_pct.  Busy is `100 - idle_pct`.
+    pub fn live_busy_cpu(&self, cpu: usize) -> Option<f32> {
+        let values = self.cpus.get(cpu)?;
+        if values[8] <= 100 {
+            Some((100 - values[8]) as f32 / 100.0)
+        } else {
+            Some(values[7].min(1000) as f32 / 1000.0)
+        }
+    }
+
+    pub fn live_busy(&self) -> f32 {
+        if self.cpus.is_empty() {
+            return 0.0;
+        }
+        self.cpus.iter().enumerate().filter_map(|(index, _)| self.live_busy_cpu(index)).sum::<f32>()
+            / self.cpus.len() as f32
+    }
+
+    /// Differences of the cumulative counters between two samples.
+    pub fn delta(&self, prev: &SysStat) -> SysStatDelta {
+        let mut delta = SysStatDelta::default();
+        for (current, previous) in self.cpus.iter().zip(prev.cpus.iter()) {
+            delta.context_switches += current[1].saturating_sub(previous[1]);
+            delta.interrupts += current[2].saturating_sub(previous[2]);
+            delta.syscalls += current[3].saturating_sub(previous[3]);
+            delta.faults += current[4].saturating_sub(previous[4]);
+        }
+        delta
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SwapStat {
     pub used: u64,
     pub total: u64,
+    pub mem_total_bytes: u64,
+    pub pagesize: u64,
+    pub kernel_pages: u64,
+    pub user_used: u64,
+    pub user_total: u64,
+    pub zram_bytes: u64,
+    pub pager_passes: u64,
+    pub pages_out: u64,
+    pub pages_in: u64,
+}
+
+fn parse_kv_pairs(text: &str) -> Vec<(&str, u64)> {
+    text.split_whitespace()
+        .filter_map(|token| token.split_once('='))
+        .filter_map(|(key, value)| value.parse::<u64>().ok().map(|value| (key, value)))
+        .collect()
 }
 
 impl SwapStat {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut swap = Self::default();
-        for line in text.lines() {
-            let line = line.trim();
+        let mut recognized = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
             if let Some(rest) = line.strip_prefix("used") {
-                swap.used = rest
-                    .trim_start_matches([' ', '='])
-                    .trim()
+                let value = rest.trim_start_matches([' ', '=']).trim();
+                swap.used = value
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
                     .parse()
                     .map_err(|_| "bad swap used")?;
-            } else if let Some(rest) = line.strip_prefix("total") {
-                swap.total = rest
-                    .trim_start_matches([' ', '='])
-                    .trim()
+                recognized = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("total") {
+                let value = rest.trim_start_matches([' ', '=']).trim();
+                swap.total = value
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
                     .parse()
                     .map_err(|_| "bad swap total")?;
-            } else if let Ok(value) = line.parse::<u64>() {
+                recognized = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("zram:") {
+                for (key, value) in parse_kv_pairs(rest) {
+                    if key == "bytes" {
+                        swap.zram_bytes = value;
+                    }
+                }
+                recognized = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("pager:") {
+                for (key, value) in parse_kv_pairs(rest) {
+                    match key {
+                        "passes" => swap.pager_passes = value,
+                        "out" => swap.pages_out = value,
+                        "in" => swap.pages_in = value,
+                        _ => {}
+                    }
+                }
+                recognized = true;
+                continue;
+            }
+            if line.starts_with("tier2:")
+                || line.starts_with("evictor:")
+                || line.starts_with("palloc.")
+                || line.starts_with("blocks ")
+            {
+                recognized = true;
+                continue;
+            }
+            if let Some((left, rest)) = line.split_once('/') {
+                let mut parts = rest.split_whitespace();
+                if let (Some(right), Ok(left_value)) =
+                    (parts.next(), left.trim().parse::<u64>())
+                    && let Ok(right_value) = right.parse::<u64>()
+                {
+                    let kind = parts.collect::<Vec<_>>().join(" ");
+                    if kind == "swap" {
+                        swap.used = left_value;
+                        swap.total = right_value;
+                        recognized = true;
+                        continue;
+                    }
+                    if kind.starts_with("user") {
+                        swap.user_used = left_value;
+                        swap.user_total = right_value;
+                        recognized = true;
+                        continue;
+                    }
+                    if kind.starts_with("kernel") {
+                        recognized = true;
+                        continue;
+                    }
+                }
+            }
+            let mut tokens = line.split_whitespace();
+            if let (Some(first), Some(second)) = (tokens.next(), tokens.next())
+                && let Ok(value) = first.parse::<u64>()
+            {
+                match second {
+                    "memory" => {
+                        swap.mem_total_bytes = value;
+                        recognized = true;
+                        continue;
+                    }
+                    "pagesize" => {
+                        swap.pagesize = value;
+                        recognized = true;
+                        continue;
+                    }
+                    "kernel" => {
+                        swap.kernel_pages = value;
+                        recognized = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(value) = line.parse::<u64>() {
                 if swap.total == 0 {
                     swap.total = value;
                 } else {
                     swap.used = value;
                 }
+                recognized = true;
             }
         }
-        if swap.total == 0 {
-            return Err("no swap total".into());
+        if !recognized {
+            return Err("no swap stat".into());
         }
         Ok(swap)
     }
 
     pub fn fraction(&self) -> f32 {
         if self.total == 0 { 0.0 } else { self.used as f32 / self.total as f32 }
+    }
+
+    pub fn memory_fraction(&self) -> f32 {
+        if self.mem_total_bytes > 0 && self.pagesize > 0 {
+            let total_pages = self.mem_total_bytes / self.pagesize;
+            if total_pages > 0 {
+                let used_pages = self.user_used.saturating_add(self.kernel_pages);
+                return (used_pages as f32 / total_pages as f32).clamp(0.0, 1.0);
+            }
+        }
+        if self.user_total > 0 {
+            return (self.user_used as f32 / self.user_total as f32).clamp(0.0, 1.0);
+        }
+        self.fraction().clamp(0.0, 1.0)
+    }
+
+    /// Pages paged out plus in between two `#c/swap` samples.
+    pub fn pager_delta(&self, prev: &SwapStat) -> u64 {
+        let out = self.pages_out.saturating_sub(prev.pages_out);
+        let input = self.pages_in.saturating_sub(prev.pages_in);
+        out.saturating_add(input)
+    }
+}
+
+/// `/net/ether0/stats` (`#I/ether0/stats`) packet and byte counters.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EtherStat {
+    pub in_packets: u64,
+    pub in_bytes: u64,
+    pub out_packets: u64,
+    pub out_bytes: u64,
+}
+
+fn first_two_numbers(line: &str) -> (u64, u64) {
+    let mut numbers = line
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok());
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+}
+
+impl EtherStat {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut stat = Self::default();
+        let mut recognized = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("in:") || lower.starts_with("in ") || lower.starts_with("rx") {
+                let (packets, bytes) = first_two_numbers(line);
+                stat.in_packets = packets;
+                stat.in_bytes = bytes;
+                recognized = true;
+            } else if lower.starts_with("out:") || lower.starts_with("out ") || lower.starts_with("tx")
+            {
+                let (packets, bytes) = first_two_numbers(line);
+                stat.out_packets = packets;
+                stat.out_bytes = bytes;
+                recognized = true;
+            }
+        }
+        if !recognized {
+            return Err("no ether stats".into());
+        }
+        Ok(stat)
+    }
+
+    pub fn packet_delta(&self, prev: &EtherStat) -> u64 {
+        self.in_packets
+            .saturating_sub(prev.in_packets)
+            .saturating_add(self.out_packets.saturating_sub(prev.out_packets))
+    }
+
+    pub fn byte_delta(&self, prev: &EtherStat) -> u64 {
+        self.in_bytes
+            .saturating_sub(prev.in_bytes)
+            .saturating_add(self.out_bytes.saturating_sub(prev.out_bytes))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub enum Metric {
+    Load,
+    Mem,
+    Swap,
+    Syscall,
+    Intr,
+    Fault,
+    Ctx,
+    Ether,
+}
+
+pub const STATS_HISTORY_CAP: usize = 1024;
+
+pub const STATS_MENU: [&str; 8] =
+    ["load", "mem", "swap", "syscall", "intr", "fault", "ether", "exit"];
+
+impl Metric {
+    pub const ALL: [Metric; 8] = [
+        Metric::Load,
+        Metric::Mem,
+        Metric::Swap,
+        Metric::Syscall,
+        Metric::Intr,
+        Metric::Fault,
+        Metric::Ctx,
+        Metric::Ether,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Metric::Load => 0,
+            Metric::Mem => 1,
+            Metric::Swap => 2,
+            Metric::Syscall => 3,
+            Metric::Intr => 4,
+            Metric::Fault => 5,
+            Metric::Ctx => 6,
+            Metric::Ether => 7,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Metric::Load => "load",
+            Metric::Mem => "mem",
+            Metric::Swap => "swap",
+            Metric::Syscall => "syscall",
+            Metric::Intr => "intr",
+            Metric::Fault => "fault",
+            Metric::Ctx => "ctx",
+            Metric::Ether => "ether",
+        }
+    }
+
+    pub fn color(self) -> Rgba {
+        match self {
+            Metric::Load => Rgba::new(80, 200, 120),
+            Metric::Mem => Rgba::new(80, 180, 220),
+            Metric::Swap => Rgba::new(220, 140, 80),
+            Metric::Syscall => Rgba::new(220, 200, 80),
+            Metric::Intr => Rgba::new(200, 100, 220),
+            Metric::Fault => Rgba::new(220, 80, 80),
+            Metric::Ctx => Rgba::new(90, 140, 230),
+            Metric::Ether => Rgba::new(80, 220, 200),
+        }
+    }
+
+    pub fn is_fraction(self) -> bool {
+        matches!(self, Metric::Load | Metric::Mem)
+    }
+
+    fn value(self, rates: &StatsRates) -> f32 {
+        match self {
+            Metric::Load => rates.load,
+            Metric::Mem => rates.mem,
+            Metric::Swap => rates.swap,
+            Metric::Syscall => rates.syscall,
+            Metric::Intr => rates.intr,
+            Metric::Fault => rates.fault,
+            Metric::Ctx => rates.ctx,
+            Metric::Ether => rates.ether,
+        }
+    }
+
+    fn format_value(self, value: f32, swap_used: f32) -> String {
+        match self {
+            Metric::Load | Metric::Mem => format!("{:.0}%", value * 100.0),
+            Metric::Swap => format!("{:.0}/s {:.0}% used", value, swap_used * 100.0),
+            Metric::Syscall | Metric::Intr | Metric::Fault | Metric::Ctx => {
+                format!("{:.0}/s", value)
+            }
+            Metric::Ether => format!("{:.0} pkt/s", value),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatsFlags {
+    pub load: bool,
+    pub mem: bool,
+    pub swap: bool,
+    pub syscall: bool,
+    pub intr: bool,
+    pub fault: bool,
+    pub ctx: bool,
+    pub ether: bool,
+    pub scale: f32,
+    pub duration_secs: Option<u64>,
+}
+
+impl Default for StatsFlags {
+    fn default() -> Self {
+        Self {
+            load: true,
+            mem: true,
+            swap: false,
+            syscall: false,
+            intr: false,
+            fault: false,
+            ctx: false,
+            ether: false,
+            scale: 1.0,
+            duration_secs: None,
+        }
+    }
+}
+
+impl StatsFlags {
+    pub fn parse_args(args: &[String]) -> Result<Self, String> {
+        let mut flags = StatsFlags {
+            load: false,
+            mem: false,
+            swap: false,
+            syscall: false,
+            intr: false,
+            fault: false,
+            ctx: false,
+            ether: false,
+            scale: 1.0,
+            duration_secs: None,
+        };
+        let mut selected = false;
+        let mut index = 0;
+        while index < args.len() {
+            let arg = &args[index];
+            index += 1;
+            let Some(body) = arg.strip_prefix('-').filter(|body| !body.is_empty()) else {
+                continue;
+            };
+            let chars: Vec<char> = body.chars().collect();
+            let mut position = 0;
+            while position < chars.len() {
+                let flag = chars[position];
+                position += 1;
+                match flag {
+                    'l' => {
+                        flags.load = true;
+                        selected = true;
+                    }
+                    'm' => {
+                        flags.mem = true;
+                        selected = true;
+                    }
+                    'e' => {
+                        flags.ether = true;
+                        selected = true;
+                    }
+                    's' => {
+                        flags.syscall = true;
+                        selected = true;
+                    }
+                    'i' => {
+                        flags.intr = true;
+                        selected = true;
+                    }
+                    'c' => {
+                        flags.ctx = true;
+                        selected = true;
+                    }
+                    'f' => {
+                        flags.fault = true;
+                        selected = true;
+                    }
+                    'w' => {
+                        flags.swap = true;
+                        selected = true;
+                    }
+                    '8' => {
+                        flags.load = true;
+                        flags.mem = true;
+                        selected = true;
+                    }
+                    'S' | 'T' => {
+                        let tail: String = chars[position..].iter().collect();
+                        position = chars.len();
+                        let value = if !tail.is_empty() {
+                            tail
+                        } else if index < args.len() {
+                            let value = args[index].clone();
+                            index += 1;
+                            value
+                        } else {
+                            return Err(format!("stats: -{flag} needs a value"));
+                        };
+                        if flag == 'S' {
+                            let scale: f32 = value
+                                .parse()
+                                .map_err(|_| format!("stats: bad scale {value}"))?;
+                            if !(scale.is_finite() && scale > 0.0) {
+                                return Err(format!("stats: bad scale {value}"));
+                            }
+                            flags.scale = scale;
+                        } else {
+                            let secs: u64 =
+                                value.parse().map_err(|_| format!("stats: bad time {value}"))?;
+                            flags.duration_secs = Some(secs);
+                        }
+                    }
+                    _ => return Err(format!("stats: unknown flag -{flag}")),
+                }
+            }
+        }
+        if !selected {
+            flags.load = true;
+            flags.mem = true;
+        }
+        Ok(flags)
+    }
+
+    pub fn enabled(&self, metric: Metric) -> bool {
+        match metric {
+            Metric::Load => self.load,
+            Metric::Mem => self.mem,
+            Metric::Swap => self.swap,
+            Metric::Syscall => self.syscall,
+            Metric::Intr => self.intr,
+            Metric::Fault => self.fault,
+            Metric::Ctx => self.ctx,
+            Metric::Ether => self.ether,
+        }
+    }
+
+    pub fn set(&mut self, metric: Metric, on: bool) {
+        match metric {
+            Metric::Load => self.load = on,
+            Metric::Mem => self.mem = on,
+            Metric::Swap => self.swap = on,
+            Metric::Syscall => self.syscall = on,
+            Metric::Intr => self.intr = on,
+            Metric::Fault => self.fault = on,
+            Metric::Ctx => self.ctx = on,
+            Metric::Ether => self.ether = on,
+        }
+    }
+
+    pub fn toggle(&mut self, metric: Metric) {
+        self.set(metric, !self.enabled(metric));
+    }
+
+    pub fn visible(&self) -> Vec<Metric> {
+        Metric::ALL.iter().copied().filter(|metric| self.enabled(*metric)).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StatsRates {
+    pub load: f32,
+    pub mem: f32,
+    pub swap: f32,
+    pub swap_used: f32,
+    pub syscall: f32,
+    pub intr: f32,
+    pub fault: f32,
+    pub ctx: f32,
+    pub ether: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatsHistory {
+    pub flags: StatsFlags,
+    pub cap: usize,
+    histories: [VecDeque<f32>; 8],
+    pub last: StatsRates,
+    pub total_samples: usize,
+    prev_sys: Option<SysStat>,
+    prev_swap: Option<SwapStat>,
+    prev_ether: Option<EtherStat>,
+}
+
+impl StatsHistory {
+    pub fn new(flags: StatsFlags) -> Self {
+        Self {
+            flags,
+            cap: STATS_HISTORY_CAP,
+            histories: std::array::from_fn(|_| VecDeque::new()),
+            last: StatsRates::default(),
+            total_samples: 0,
+            prev_sys: None,
+            prev_swap: None,
+            prev_ether: None,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        sys: &SysStat,
+        swap: &SwapStat,
+        ether: Option<&EtherStat>,
+        dt_secs: f32,
+    ) -> StatsRates {
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 { dt_secs } else { 1.0 };
+        let delta = match &self.prev_sys {
+            Some(prev) => sys.delta(prev),
+            None => SysStatDelta::default(),
+        };
+        let swap_pages = match &self.prev_swap {
+            Some(prev) => swap.pager_delta(prev),
+            None => 0,
+        };
+        let ether_packets = match (&self.prev_ether, ether) {
+            (Some(prev), Some(current)) => current.packet_delta(prev),
+            _ => 0,
+        };
+        let rates = StatsRates {
+            load: sys.live_busy(),
+            mem: swap.memory_fraction(),
+            swap: swap_pages as f32 / dt,
+            swap_used: swap.fraction(),
+            syscall: delta.syscalls as f32 / dt,
+            intr: delta.interrupts as f32 / dt,
+            fault: delta.faults as f32 / dt,
+            ctx: delta.context_switches as f32 / dt,
+            ether: ether_packets as f32 / dt,
+        };
+        let cap = self.cap.max(1);
+        for metric in Metric::ALL {
+            let history = &mut self.histories[metric.index()];
+            if history.len() >= cap {
+                history.pop_front();
+            }
+            history.push_back(metric.value(&rates));
+        }
+        self.last = rates;
+        self.total_samples += 1;
+        self.prev_sys = Some(sys.clone());
+        self.prev_swap = Some(swap.clone());
+        if let Some(ether) = ether {
+            self.prev_ether = Some(ether.clone());
+        }
+        rates
+    }
+
+    pub fn history(&self, metric: Metric) -> &VecDeque<f32> {
+        &self.histories[metric.index()]
+    }
+
+    pub fn latest(&self, metric: Metric) -> Option<f32> {
+        self.histories[metric.index()].back().copied()
+    }
+
+    pub fn visible(&self) -> Vec<Metric> {
+        self.flags.visible()
+    }
+
+    pub fn toggle_metric(&mut self, metric: Metric) {
+        self.flags.toggle(metric);
+    }
+
+    /// Apply a choice from [`STATS_MENU`]; returns true for `exit`.
+    pub fn apply_menu_item(&mut self, item: usize) -> bool {
+        match item {
+            0 => {
+                self.flags.toggle(Metric::Load);
+                false
+            }
+            1 => {
+                self.flags.toggle(Metric::Mem);
+                false
+            }
+            2 => {
+                self.flags.toggle(Metric::Swap);
+                false
+            }
+            3 => {
+                self.flags.toggle(Metric::Syscall);
+                false
+            }
+            4 => {
+                self.flags.toggle(Metric::Intr);
+                false
+            }
+            5 => {
+                self.flags.toggle(Metric::Fault);
+                false
+            }
+            6 => {
+                self.flags.toggle(Metric::Ether);
+                false
+            }
+            7 => true,
+            _ => false,
+        }
+    }
+
+    pub fn chart_rects(&self, width: u32, height: u32) -> Vec<(Metric, (i32, i32, u32, u32))> {
+        let metrics = self.flags.visible();
+        if metrics.is_empty() || width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let header_height = if height > 32 { 16u32 } else { 0 };
+        let content_height = height.saturating_sub(header_height).max(1);
+        let count = metrics.len() as u32;
+        let base_height = (content_height / count).max(1);
+        let mut rects = Vec::with_capacity(metrics.len());
+        let mut y = header_height as i32;
+        for (index, metric) in metrics.iter().enumerate() {
+            let remaining = height as i32 - y;
+            if remaining <= 0 {
+                break;
+            }
+            let cell_height = if index + 1 == metrics.len() {
+                remaining.max(1)
+            } else {
+                (base_height as i32).min(remaining)
+            };
+            let x = 4i32;
+            let w = width.saturating_sub(8).max(1);
+            let h = (cell_height as u32).saturating_sub(2).max(1);
+            rects.push((*metric, (x, y, w, h)));
+            y += cell_height;
+        }
+        rects
+    }
+
+    pub fn render(&self, width: u32, height: u32) -> Image {
+        let width = width.max(1);
+        let height = height.max(1);
+        let mut image = Image::filled(width, height, Rgba::new(12, 14, 18));
+        let rects = self.chart_rects(width, height);
+        if rects.is_empty() {
+            image.text(6, 6, "stats: no metrics (button 3)", 1, Rgba::new(180, 190, 200));
+            return image;
+        }
+        if height > 32 {
+            let header = format!("stats {} samples  S={:.1}", self.total_samples, self.flags.scale);
+            image.text(4, 3, &header, 1, Rgba::new(160, 180, 210));
+        }
+        let grid = Rgba::new(42, 50, 62);
+        for (metric, (rx, ry, rw, rh)) in rects {
+            image.fill_rect(rx, ry, rw as i32, rh as i32, Rgba::new(20, 24, 30));
+            for quarter in 1..4 {
+                let gy = ry + (rh as i32 * quarter) / 4;
+                image.fill_rect(rx, gy, rw as i32, 1, grid);
+            }
+            let mut gx = rx + 20;
+            while gx < rx + rw as i32 {
+                image.fill_rect(gx, ry, 1, rh as i32, grid);
+                gx += 20;
+            }
+            image.frame_rect(rx, ry, rw as i32, rh as i32, 1, Rgba::new(70, 82, 100));
+            let color = metric.color();
+            let values = &self.histories[metric.index()];
+            if values.is_empty() {
+                image.text(rx + 4, ry + 2, metric.name(), 1, color);
+                continue;
+            }
+            let scale = self.flags.scale.max(0.0001);
+            let max_value = if metric.is_fraction() {
+                1.0
+            } else {
+                let peak = values.iter().copied().fold(0.0f32, f32::max) * scale;
+                peak.max(1.0)
+            };
+            let plot_x = rx + 2;
+            let plot_w = (rw as i32 - 4).max(1);
+            let plot_bottom = ry + rh as i32 - 2;
+            let plot_top = ry + 2;
+            let plot_h = (plot_bottom - plot_top).max(1);
+            let n = values.len().min(plot_w as usize);
+            let start = values.len() - n;
+            for index in 0..n {
+                let value = values[start + index] * scale;
+                let norm = if max_value > 0.0 {
+                    (value / max_value).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let bar_h = (norm * plot_h as f32).round() as i32;
+                if bar_h > 0 {
+                    let x = plot_x + (index as i32 * plot_w / n as i32).min(plot_w - 1);
+                    let next_x = plot_x + ((index as i32 + 1) * plot_w / n as i32);
+                    let column_w = (next_x - x).max(1);
+                    image.fill_rect(x, plot_bottom - bar_h, column_w, bar_h, color);
+                }
+            }
+            let latest = values.back().copied().unwrap_or(0.0);
+            let label = format!(
+                "{} {}",
+                metric.name(),
+                metric.format_value(latest, self.last.swap_used)
+            );
+            image.fill_rect(rx + 2, ry + 1, crate::canvas::text_width(&label, 1) + 4, 9, Rgba::new(20, 24, 30));
+            image.text(rx + 4, ry + 2, &label, 1, color);
+        }
+        image
     }
 }
 
@@ -389,6 +1134,82 @@ impl WinWatch {
             }
             image.text(8, y, &format!("{id} {label}"), 1, Rgba::WHITE);
             y += 14;
+        }
+        image
+    }
+
+    pub fn wctl_command() -> &'static str {
+        "unhide\ntop\n"
+    }
+
+    pub fn wctl_path(id: u32) -> String {
+        format!("/dev/wsys/{id}/wctl")
+    }
+
+    /// Screen rectangles of the clickable window tiles, in label order.
+    pub fn tile_rects(&self, width: u32, height: u32) -> Vec<(u32, i32, i32, u32, u32)> {
+        if width == 0 || height == 0 || self.labels.is_empty() {
+            return Vec::new();
+        }
+        let margin = 6i32;
+        let gap = 4i32;
+        let header = if height >= 40 { 16i32 } else { 0i32 };
+        let usable_width = (width as i32 - margin * 2).max(1);
+        let min_tile_width = 110i32;
+        let cols = (((usable_width + gap) / (min_tile_width + gap)).max(1)) as usize;
+        let tile_width = ((usable_width - gap * (cols as i32 - 1)) / cols as i32).max(1);
+        let tile_height = 34i32;
+        let mut tiles = Vec::new();
+        for (index, (id, _)) in self.labels.iter().enumerate() {
+            let col = index % cols;
+            let row = index / cols;
+            let x = margin + col as i32 * (tile_width + gap);
+            let y = header + margin + row as i32 * (tile_height + gap);
+            if y + tile_height > height as i32 {
+                break;
+            }
+            tiles.push((*id, x, y, tile_width as u32, tile_height as u32));
+        }
+        tiles
+    }
+
+    pub fn hit_test(&self, x: i32, y: i32, width: u32, height: u32) -> Option<u32> {
+        self.tile_rects(width, height).into_iter().find_map(
+            |(id, tx, ty, tw, th)| {
+                if x >= tx && y >= ty && x < tx + tw as i32 && y < ty + th as i32 {
+                    Some(id)
+                } else {
+                    None
+                }
+            },
+        )
+    }
+
+    pub fn render_tiles(&self, width: u32, height: u32, active: Option<u32>) -> Image {
+        let width = width.max(1);
+        let height = height.max(1);
+        let mut image = Image::filled(width, height, Rgba::new(22, 26, 32));
+        if height >= 40 {
+            image.text(6, 4, "WINDOWS", 1, Rgba::new(160, 180, 210));
+        }
+        let tiles = self.tile_rects(width, height);
+        for (index, (id, x, y, w, h)) in tiles.into_iter().enumerate() {
+            let is_active = active == Some(id);
+            let background = if is_active { Rgba::new(66, 104, 160) } else { Rgba::new(40, 46, 56) };
+            image.fill_rect(x, y, w as i32, h as i32, background);
+            let border = if is_active { Rgba::new(160, 200, 250) } else { Rgba::new(84, 94, 110) };
+            image.frame_rect(x, y, w as i32, h as i32, 1, border);
+            let label = self.labels.get(index).map(|(_, label)| label.as_str()).unwrap_or("");
+            let max_chars = ((w as i32 - 12) / 6).max(1) as usize;
+            let title: String = format!("{id} {label}").chars().take(max_chars).collect();
+            image.text(x + 6, y + 6, &title, 1, Rgba::WHITE);
+            if h >= 34 {
+                let sub: String = label.chars().take(max_chars).collect();
+                image.text(x + 6, y + 20, &sub, 1, Rgba::new(170, 186, 208));
+            }
+        }
+        if self.labels.is_empty() && height >= 40 {
+            image.text(6, 24, "no windows", 1, Rgba::new(150, 160, 175));
         }
         image
     }

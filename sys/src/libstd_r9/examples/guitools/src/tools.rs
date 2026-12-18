@@ -75,8 +75,9 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter().position(|arg| arg == flag).and_then(|index| args.get(index + 1)).map(String::as_str)
 }
 
-const VALUE_FLAGS: &[&str] =
-    &["-o", "-w", "-h", "-f", "-b", "-c", "-s", "-g", "-z", "-p", "-k", "-n", "-d", "-q"];
+const VALUE_FLAGS: &[&str] = &[
+    "-o", "-w", "-h", "-f", "-b", "-c", "-s", "-g", "-z", "-p", "-k", "-n", "-d", "-q", "-S", "-T",
+];
 
 fn operand(args: &[String]) -> Option<&str> {
     let mut skip = false;
@@ -210,6 +211,9 @@ fn mug_tool(args: &[String], _stdin: &mut dyn Read, stdout: &mut dyn Write) -> R
 }
 
 fn vt_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
+    if should_run_windowed(args) {
+        return run_vt_window(args);
+    }
     let cols = flag_value(args, "-s").and_then(|value| value.split_once('x')).map_or(80, |(cols, _)| cols.parse().unwrap_or(80));
     let rows = flag_value(args, "-s").and_then(|value| value.split_once('x')).map_or(24, |(_, rows)| rows.parse().unwrap_or(24));
     let text = read_text(args, stdin)?;
@@ -224,6 +228,9 @@ fn vt_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Res
 }
 
 fn page_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
+    if should_run_windowed(args) {
+        return run_page_window(args);
+    }
     let text = read_text(args, stdin)?;
     let pages: Vec<viewers::Page> = text
         .split('\u{c}')
@@ -293,18 +300,26 @@ fn mclock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
 }
 
 fn lens_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
+    let zoom = flag_value(args, "-z").and_then(|value| value.parse().ok()).unwrap_or(4);
+    if should_run_windowed(args) {
+        return run_lens_window(args, zoom);
+    }
     let data = read_input(args, stdin)?;
     let image = decode_any(&data)?;
-    let zoom = flag_value(args, "-z").and_then(|value| value.parse().ok()).unwrap_or(4);
     let mut lens = viewers::Lens::new(zoom);
     lens.track((image.width / 2) as i32, (image.height / 2) as i32);
     write_output(args, stdout, &codec::encode(&lens.magnify(&image), Format::Ppm))
 }
 
 fn stats_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
+    let flags = viewers::StatsFlags::parse_args(args)?;
+    if should_run_windowed(args) {
+        return run_stats_window(flags);
+    }
     let text = read_text(args, stdin)?;
     let stat = viewers::SysStat::parse(&text)?;
-    let swap = viewers::SwapStat::parse(&text).unwrap_or(viewers::SwapStat { used: 0, total: 1 });
+    let swap = viewers::SwapStat::parse(&text)
+        .unwrap_or(viewers::SwapStat { used: 0, total: 1, ..Default::default() });
     if let Some(path) = flag_value(args, "-o") {
         std::fs::write(path, codec::encode(&viewers::stats_image(&stat, &swap, 320, 140), Format::Ppm)).map_err(|err| err.to_string())
     } else {
@@ -314,6 +329,9 @@ fn stats_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> 
 }
 
 fn winwatch_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
+    if should_run_windowed(args) {
+        return run_winwatch_window();
+    }
     let text = read_text(args, stdin)?;
     let watch = viewers::WinWatch::parse(&text);
     if let Some(path) = flag_value(args, "-o") {
@@ -592,5 +610,972 @@ fn run_win_gui(
             paint(&mut display, tick)?;
         }
     }
+    Ok(())
+}
+
+enum GuiEvent {
+    Mouse(r9_draw::input::MouseEvent),
+    Key(char),
+    Tick,
+    Output(Vec<u8>),
+}
+
+fn spawn_gui_inputs(tx: std::sync::mpsc::Sender<GuiEvent>) {
+    use r9_draw::input::{Keyboardctl, Mousectl};
+    let mouse_tx = tx.clone();
+    let _ = std::thread::Builder::new().name("guitools-mouse".into()).spawn(move || {
+        if let Ok(mut mouse) = Mousectl::open() {
+            while let Ok(event) = mouse.read() {
+                if mouse_tx.send(GuiEvent::Mouse(event)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let key_tx = tx;
+    let _ = std::thread::Builder::new().name("guitools-kbd".into()).spawn(move || {
+        if let Ok(mut keyboard) = Keyboardctl::open() {
+            while let Ok(ch) = keyboard.read_rune() {
+                if key_tx.send(GuiEvent::Key(ch)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_tick(tx: std::sync::mpsc::Sender<GuiEvent>, ms: u64) {
+    let _ = std::thread::Builder::new().name("guitools-tick".into()).spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        if tx.send(GuiEvent::Tick).is_err() {
+            break;
+        }
+    });
+}
+
+fn paint_menu_hit(
+    image: &mut Image,
+    hit: &r9_draw::menu::MenuHit,
+    menu: &r9_draw::menu::Menu,
+    screen: r9_draw::geom::Rectangle,
+) {
+    use r9_draw::menu::MenuPaint;
+    let rgb = |value: u32| Rgba::new((value >> 16) as u8, (value >> 8) as u8, value as u8);
+    for op in hit.paint(menu, |text| crate::canvas::text_width(text, 2)) {
+        match op {
+            MenuPaint::Fill { r, rgb: c } => {
+                let r = r.sub_pt(screen.min);
+                image.fill_rect(r.min.x, r.min.y, r.dx(), r.dy(), rgb(c));
+            }
+            MenuPaint::Border { r, rgb: c, .. } => {
+                let f = r.sub_pt(screen.min);
+                image.fill_rect(f.min.x, f.min.y, f.dx(), 2, rgb(c));
+                image.fill_rect(f.min.x, f.max.y - 2, f.dx(), 2, rgb(c));
+                image.fill_rect(f.min.x, f.min.y, 2, f.dy(), rgb(c));
+                image.fill_rect(f.max.x - 2, f.min.y, 2, f.dy(), rgb(c));
+            }
+            MenuPaint::Text { at, text, rgb: c } => {
+                let at = at.sub(screen.min);
+                image.text(at.x, at.y + 1, &text, 2, rgb(c));
+            }
+        }
+    }
+}
+
+fn present_image(
+    display: &mut r9_draw::display::Display<r9_draw::display::FsDrawTransport>,
+    image: &Image,
+) -> Result<(), String> {
+    let rect = display.screen_rect();
+    if rect.dx() <= 0 || rect.dy() <= 0 {
+        return Ok(());
+    }
+    display.screen.load_rgba(rect, &image.wire_rgba()).map_err(|e| e.to_string())?;
+    display.flush().map_err(|e| e.to_string())
+}
+
+fn read_live_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn read_live_ether() -> Option<viewers::EtherStat> {
+    for path in ["#I/ether0/stats", "/net/ether0/stats", "/net/ether/stats"] {
+        if let Some(text) = read_live_file(path)
+            && let Ok(stat) = viewers::EtherStat::parse(&text)
+        {
+            return Some(stat);
+        }
+    }
+    None
+}
+
+fn sample_live_stats(history: &mut viewers::StatsHistory) {
+    let sys = viewers::SysStat::parse(&read_live_file("/dev/sysstat").unwrap_or_default())
+        .unwrap_or_default();
+    let swap = viewers::SwapStat::parse(&read_live_file("/dev/swap").unwrap_or_default())
+        .unwrap_or_default();
+    let ether = read_live_ether();
+    history.observe(&sys, &swap, ether.as_ref(), 1.0);
+}
+
+fn paint_stats_window(
+    display: &mut r9_draw::display::Display<r9_draw::display::FsDrawTransport>,
+    history: &viewers::StatsHistory,
+    open: &Option<r9_draw::menu::MenuHit>,
+    menu: &r9_draw::menu::Menu,
+) -> Result<(), String> {
+    let rect = display.screen_rect();
+    if rect.dx() <= 0 || rect.dy() <= 0 {
+        return Ok(());
+    }
+    let mut image = history.render(rect.dx() as u32, rect.dy() as u32);
+    if let Some(hit) = open {
+        paint_menu_hit(&mut image, hit, menu, rect);
+    }
+    present_image(display, &image)
+}
+
+fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::BUTTON_3;
+    use r9_draw::menu::{Menu, MenuEvent, MenuHit};
+    use std::sync::mpsc;
+
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let duration = flags.duration_secs;
+    let mut history = viewers::StatsHistory::new(flags);
+    sample_live_stats(&mut history);
+    let mut menu = Menu::new(&viewers::STATS_MENU);
+    let mut open: Option<MenuHit> = None;
+    let mut ticks: u64 = 0;
+    paint_stats_window(&mut display, &history, &open, &menu)?;
+
+    let (tx, rx) = mpsc::channel::<GuiEvent>();
+    spawn_gui_inputs(tx.clone());
+    spawn_tick(tx.clone(), 1000);
+    drop(tx);
+
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        let mut dirty = false;
+        let mut exit = false;
+        for event in batch {
+            match event {
+                GuiEvent::Key('q' | 'Q' | '\x1b' | '\u{03}' | '\u{04}') => exit = true,
+                GuiEvent::Key(ch) => {
+                    match ch {
+                        'l' => history.toggle_metric(viewers::Metric::Load),
+                        'm' => history.toggle_metric(viewers::Metric::Mem),
+                        'w' => history.toggle_metric(viewers::Metric::Swap),
+                        's' => history.toggle_metric(viewers::Metric::Syscall),
+                        'i' => history.toggle_metric(viewers::Metric::Intr),
+                        'f' => history.toggle_metric(viewers::Metric::Fault),
+                        'e' => history.toggle_metric(viewers::Metric::Ether),
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) => {
+                    if let Some(mut hit) = open.take() {
+                        match hit.track(&mut menu, &m) {
+                            MenuEvent::Tracking => open = Some(hit),
+                            MenuEvent::Chosen(item) => {
+                                if history.apply_menu_item(item) {
+                                    exit = true;
+                                }
+                                dirty = true;
+                            }
+                            MenuEvent::Cancelled => {}
+                        }
+                    } else if (m.buttons & BUTTON_3) != 0 {
+                        let rect = display.screen_rect();
+                        open = Some(MenuHit::start(
+                            3,
+                            &mut menu,
+                            |text| crate::canvas::text_width(text, 2),
+                            16,
+                            &m,
+                            rect,
+                        ));
+                        dirty = true;
+                    }
+                }
+                GuiEvent::Tick => {
+                    sample_live_stats(&mut history);
+                    ticks = ticks.saturating_add(1);
+                    if duration.is_some_and(|secs| ticks >= secs) {
+                        exit = true;
+                    }
+                    dirty = true;
+                }
+                _ => {}
+            }
+        }
+        if exit {
+            break;
+        }
+        if dirty {
+            paint_stats_window(&mut display, &history, &open, &menu)?;
+        }
+    }
+    Ok(())
+}
+
+fn poll_wsys() -> viewers::WinWatch {
+    let mut labels = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/wsys") {
+        let mut ids: Vec<u32> = entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+            .collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Ok(label) = std::fs::read_to_string(format!("/dev/wsys/{id}/label")) {
+                labels.push((id, label.trim().to_string()));
+            }
+        }
+    }
+    viewers::WinWatch { labels }
+}
+
+fn run_winwatch_window() -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::{BUTTON_1, BUTTON_3};
+    use std::sync::mpsc;
+
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let mut watch = poll_wsys();
+    let mut active: Option<u32> = None;
+    let mut prev_buttons = 0i32;
+    let mut dirty = true;
+    let mut exit = false;
+    let (tx, rx) = mpsc::channel::<GuiEvent>();
+    spawn_gui_inputs(tx.clone());
+    spawn_tick(tx.clone(), 500);
+    drop(tx);
+
+    while !exit {
+        if dirty {
+            let rect = display.screen_rect();
+            if rect.dx() > 0 && rect.dy() > 0 {
+                let image =
+                    watch.render_tiles(rect.dx() as u32, rect.dy() as u32, active);
+                present_image(&mut display, &image)?;
+            }
+            dirty = false;
+        }
+        let Ok(first) = rx.recv() else { break };
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for event in batch {
+            match event {
+                GuiEvent::Key('q' | 'Q' | '\x1b' | '\u{03}' | '\u{04}') => exit = true,
+                GuiEvent::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) => {
+                    if (m.buttons & BUTTON_3) != 0 && (prev_buttons & BUTTON_3) == 0 {
+                        exit = true;
+                    }
+                    if (m.buttons & BUTTON_1) != 0
+                        && (prev_buttons & BUTTON_1) == 0
+                        && let Some(id) = watch.hit_test(
+                            m.xy.x,
+                            m.xy.y,
+                            display.screen_rect().dx().max(1) as u32,
+                            display.screen_rect().dy().max(1) as u32,
+                        )
+                    {
+                        let _ = std::fs::write(
+                            viewers::WinWatch::wctl_path(id),
+                            viewers::WinWatch::wctl_command(),
+                        );
+                        active = Some(id);
+                        dirty = true;
+                    }
+                    prev_buttons = m.buttons;
+                }
+                GuiEvent::Tick => {
+                    watch = poll_wsys();
+                    dirty = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+const LENS_MENU: [&str; 4] = ["zoom", "grid", "freeze", "exit"];
+
+fn lens_source(path: Option<&str>) -> Image {
+    if let Some(path) = path
+        && let Ok(data) = std::fs::read(path)
+        && let Ok(image) = decode_any(&data)
+    {
+        return image;
+    }
+    if let Ok(data) = std::fs::read("/dev/screen")
+        && let Ok(image) = decode_any(&data)
+    {
+        return image;
+    }
+    let mut image = Image::new(640, 480);
+    for y in 0..480 {
+        for x in 0..640 {
+            image.set(x, y, Rgba::new((x / 3) as u8, (y / 2) as u8, ((x + y) / 5) as u8));
+        }
+    }
+    image
+}
+
+fn render_lens_window(lens: &viewers::Lens, source: &Image, width: u32, height: u32) -> Image {
+    let mut lens = lens.clone();
+    lens.size = (width.max(1), height.max(1));
+    let mut image = lens.magnify_with_grid(source, lens.grid);
+    let status = format!(
+        "lens z={} grid={} {}",
+        lens.zoom,
+        if lens.grid { "on" } else { "off" },
+        if lens.frozen { "frozen" } else { "live" }
+    );
+    image.fill_rect(
+        0,
+        0,
+        crate::canvas::text_width(&status, 1) + 8,
+        11,
+        Rgba::new(0, 0, 0),
+    );
+    image.text(4, 2, &status, 1, Rgba::new(220, 230, 240));
+    image
+}
+
+fn run_lens_window(args: &[String], zoom: u32) -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::BUTTON_3;
+    use r9_draw::menu::{Menu, MenuEvent, MenuHit};
+    use std::sync::mpsc;
+
+    let path = operand(args).map(|path| path.to_string());
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let mut lens = viewers::Lens::new(zoom);
+    let mut source = lens_source(path.as_deref());
+    if path.is_some() {
+        lens.track((source.width / 2) as i32, (source.height / 2) as i32);
+    } else {
+        let rect = display.screen_rect();
+        lens.track(rect.min.x + rect.dx() / 2, rect.min.y + rect.dy() / 2);
+    }
+    let mut menu = Menu::new(&LENS_MENU);
+    let mut open: Option<MenuHit> = None;
+    let mut prev_buttons = 0i32;
+    let mut dirty = true;
+    let mut exit = false;
+    let (tx, rx) = mpsc::channel::<GuiEvent>();
+    spawn_gui_inputs(tx.clone());
+    spawn_tick(tx.clone(), 250);
+    drop(tx);
+
+    while !exit {
+        if dirty {
+            let rect = display.screen_rect();
+            if rect.dx() > 0 && rect.dy() > 0 {
+                let mut image = render_lens_window(
+                    &lens,
+                    &source,
+                    rect.dx() as u32,
+                    rect.dy() as u32,
+                );
+                if let Some(hit) = &open {
+                    paint_menu_hit(&mut image, hit, &menu, rect);
+                }
+                present_image(&mut display, &image)?;
+            }
+            dirty = false;
+        }
+        let Ok(first) = rx.recv() else { break };
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for event in batch {
+            match event {
+                GuiEvent::Key('q' | 'Q' | '\x1b' | '\u{03}' | '\u{04}') => exit = true,
+                GuiEvent::Key('+' | '=') => {
+                    lens.zoom = (lens.zoom + 1).min(16);
+                    dirty = true;
+                }
+                GuiEvent::Key('-') => {
+                    lens.zoom = lens.zoom.saturating_sub(1).max(1);
+                    dirty = true;
+                }
+                GuiEvent::Key(ch @ '1'..='9') => {
+                    lens.zoom = ch.to_digit(10).unwrap_or(1).clamp(1, 16);
+                    dirty = true;
+                }
+                GuiEvent::Key('g' | 'G') => {
+                    lens.grid = !lens.grid;
+                    dirty = true;
+                }
+                GuiEvent::Key('f' | 'F') => {
+                    lens.frozen = !lens.frozen;
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) => {
+                    if let Some(mut hit) = open.take() {
+                        match hit.track(&mut menu, &m) {
+                            MenuEvent::Tracking => open = Some(hit),
+                            MenuEvent::Chosen(item) => {
+                                match item {
+                                    0 => lens.zoom = if lens.zoom >= 16 { 1 } else { lens.zoom + 1 },
+                                    1 => lens.grid = !lens.grid,
+                                    2 => lens.frozen = !lens.frozen,
+                                    3 => exit = true,
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            MenuEvent::Cancelled => {}
+                        }
+                    } else if (m.buttons & BUTTON_3) != 0 && (prev_buttons & BUTTON_3) == 0 {
+                        let rect = display.screen_rect();
+                        open = Some(MenuHit::start(
+                            3,
+                            &mut menu,
+                            |text| crate::canvas::text_width(text, 2),
+                            16,
+                            &m,
+                            rect,
+                        ));
+                        dirty = true;
+                    } else if !lens.frozen && !m.resized {
+                        if lens.center != (m.xy.x, m.xy.y) {
+                            lens.track(m.xy.x, m.xy.y);
+                            dirty = true;
+                        }
+                    }
+                    prev_buttons = m.buttons;
+                }
+                GuiEvent::Tick => {
+                    if !lens.frozen && path.is_none() {
+                        source = lens_source(None);
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+enum PageContent {
+    Text(String),
+    Image(Image),
+}
+
+struct LivePage {
+    title: String,
+    content: PageContent,
+}
+
+const PAGE_MENU: [&str; 6] = ["next", "prev", "zoom +", "zoom -", "fit", "exit"];
+
+fn operands(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            skip = VALUE_FLAGS.contains(&arg.as_str());
+            continue;
+        }
+        out.push(arg.as_str());
+    }
+    out
+}
+
+fn load_live_pages(args: &[String]) -> Vec<LivePage> {
+    let mut pages = Vec::new();
+    for path in operands(args) {
+        let Ok(data) = std::fs::read(path) else { continue };
+        if let Ok(image) = decode_any(&data) {
+            let title = path.rsplit('/').next().unwrap_or(path).to_string();
+            pages.push(LivePage { title, content: PageContent::Image(image) });
+            continue;
+        }
+        let text = String::from_utf8_lossy(&data);
+        for (index, body) in text.split('\u{c}').enumerate() {
+            pages.push(LivePage {
+                title: format!("{path} page {}", index + 1),
+                content: PageContent::Text(body.to_string()),
+            });
+        }
+    }
+    if pages.is_empty() {
+        pages.push(LivePage {
+            title: "page".into(),
+            content: PageContent::Text(String::new()),
+        });
+    }
+    pages
+}
+
+fn render_live_page(
+    page: &LivePage,
+    index: usize,
+    total: usize,
+    zoom: u32,
+    pan: (i32, i32),
+    mode: viewers::PageMode,
+    width: u32,
+    height: u32,
+) -> Image {
+    let width = width.max(1);
+    let height = height.max(1);
+    let status_h = 16i32;
+    match &page.content {
+        PageContent::Text(body) => {
+            let mut viewer = viewers::PageViewer::new(vec![viewers::Page {
+                title: page.title.clone(),
+                body: body.clone(),
+            }]);
+            viewer.zoom = zoom;
+            viewer.pan = pan;
+            viewer.mode = mode;
+            let mut image = viewer.render(width, height);
+            image.fill_rect(
+                0,
+                height as i32 - status_h,
+                width as i32,
+                status_h,
+                Rgba::new(20, 22, 28),
+            );
+            image.text(
+                8,
+                height as i32 - 13,
+                &format!("{}/{}  {}%  {:?}", index + 1, total, zoom, mode),
+                1,
+                Rgba::WHITE,
+            );
+            image
+        }
+        PageContent::Image(source) => {
+            let mut image = Image::filled(width, height, Rgba::new(40, 44, 52));
+            let avail_w = (width as f32 - 16.0).max(1.0);
+            let avail_h = (height as f32 - status_h as f32 - 24.0).max(1.0);
+            let fit = (avail_w / source.width.max(1) as f32)
+                .min(avail_h / source.height.max(1) as f32)
+                .max(0.01);
+            let scale = match mode {
+                viewers::PageMode::Fit => fit,
+                viewers::PageMode::Actual => 1.0,
+                viewers::PageMode::Zoomed => fit * zoom as f32 / 100.0,
+            };
+            let draw_w = (source.width as f32 * scale).round().max(1.0);
+            let draw_h = (source.height as f32 * scale).round().max(1.0);
+            let ox = ((width as f32 - draw_w) / 2.0) as i32 + pan.0;
+            let oy = 8 + ((height as f32 - status_h as f32 - 8.0 - draw_h) / 2.0) as i32 + pan.1;
+            let bottom = height as i32 - status_h;
+            for py in 0..bottom {
+                let sy = ((py - oy) as f32 / scale).floor() as i32;
+                if sy < 0 || sy >= source.height as i32 {
+                    continue;
+                }
+                for px in 0..width as i32 {
+                    let sx = ((px - ox) as f32 / scale).floor() as i32;
+                    if sx < 0 || sx >= source.width as i32 {
+                        continue;
+                    }
+                    image.set(px as u32, py as u32, source.pixel(sx as u32, sy as u32));
+                }
+            }
+            image.text(6, 2, &page.title, 1, Rgba::new(220, 228, 238));
+            image.fill_rect(
+                0,
+                height as i32 - status_h,
+                width as i32,
+                status_h,
+                Rgba::new(20, 22, 28),
+            );
+            image.text(
+                8,
+                height as i32 - 13,
+                &format!("{}/{}  {}%  {:?}", index + 1, total, zoom, mode),
+                1,
+                Rgba::WHITE,
+            );
+            image
+        }
+    }
+}
+
+fn run_page_window(args: &[String]) -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::{BUTTON_1, BUTTON_3, SCROLL_DOWN, SCROLL_UP};
+    use r9_draw::menu::{Menu, MenuEvent, MenuHit};
+    use std::sync::mpsc;
+
+    let pages = load_live_pages(args);
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let mut current = 0usize;
+    let mut zoom = 100u32;
+    let mut pan = (0i32, 0i32);
+    let mut mode = viewers::PageMode::Fit;
+    let mut menu = Menu::new(&PAGE_MENU);
+    let mut open: Option<MenuHit> = None;
+    let mut prev_buttons = 0i32;
+    let mut last_mouse: Option<(i32, i32)> = None;
+    let mut dirty = true;
+    let mut exit = false;
+    let (tx, rx) = mpsc::channel::<GuiEvent>();
+    spawn_gui_inputs(tx);
+    let next_page = |current: &mut usize, pan: &mut (i32, i32)| -> bool {
+        if *current + 1 < pages.len() {
+            *current += 1;
+            *pan = (0, 0);
+            true
+        } else {
+            false
+        }
+    };
+    let prev_page = |current: &mut usize, pan: &mut (i32, i32)| -> bool {
+        if *current > 0 {
+            *current -= 1;
+            *pan = (0, 0);
+            true
+        } else {
+            false
+        }
+    };
+
+    while !exit {
+        if dirty {
+            let rect = display.screen_rect();
+            if rect.dx() > 0 && rect.dy() > 0 {
+                let mut image = render_live_page(
+                    &pages[current],
+                    current,
+                    pages.len(),
+                    zoom,
+                    pan,
+                    mode,
+                    rect.dx() as u32,
+                    rect.dy() as u32,
+                );
+                if let Some(hit) = &open {
+                    paint_menu_hit(&mut image, hit, &menu, rect);
+                }
+                present_image(&mut display, &image)?;
+            }
+            dirty = false;
+        }
+        let Ok(first) = rx.recv() else { break };
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for event in batch {
+            match event {
+                GuiEvent::Key('q' | 'Q' | '\x1b' | '\u{03}' | '\u{04}') => exit = true,
+                GuiEvent::Key(' ' | 'n' | 'N') => {
+                    if next_page(&mut current, &mut pan) {
+                        dirty = true;
+                    }
+                }
+                GuiEvent::Key('b' | 'B' | 'p' | 'P') => {
+                    if prev_page(&mut current, &mut pan) {
+                        dirty = true;
+                    }
+                }
+                GuiEvent::Key('+' | '=') => {
+                    zoom = (zoom + 25).min(800);
+                    mode = viewers::PageMode::Zoomed;
+                    dirty = true;
+                }
+                GuiEvent::Key('-') => {
+                    zoom = zoom.saturating_sub(25).max(25);
+                    mode = if zoom == 100 {
+                        viewers::PageMode::Actual
+                    } else {
+                        viewers::PageMode::Zoomed
+                    };
+                    dirty = true;
+                }
+                GuiEvent::Key('0' | 'f' | 'F') => {
+                    zoom = 100;
+                    mode = viewers::PageMode::Fit;
+                    pan = (0, 0);
+                    dirty = true;
+                }
+                GuiEvent::Key('h') => {
+                    pan.0 += 20;
+                    dirty = true;
+                }
+                GuiEvent::Key('l') => {
+                    pan.0 -= 20;
+                    dirty = true;
+                }
+                GuiEvent::Key('k') => {
+                    pan.1 += 20;
+                    dirty = true;
+                }
+                GuiEvent::Key('j') => {
+                    pan.1 -= 20;
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) => {
+                    if let Some(mut hit) = open.take() {
+                        match hit.track(&mut menu, &m) {
+                            MenuEvent::Tracking => open = Some(hit),
+                            MenuEvent::Chosen(item) => {
+                                match item {
+                                    0 => {
+                                        next_page(&mut current, &mut pan);
+                                    }
+                                    1 => {
+                                        prev_page(&mut current, &mut pan);
+                                    }
+                                    2 => {
+                                        zoom = (zoom + 25).min(800);
+                                        mode = viewers::PageMode::Zoomed;
+                                    }
+                                    3 => {
+                                        zoom = zoom.saturating_sub(25).max(25);
+                                        mode = if zoom == 100 {
+                                            viewers::PageMode::Actual
+                                        } else {
+                                            viewers::PageMode::Zoomed
+                                        };
+                                    }
+                                    4 => {
+                                        zoom = 100;
+                                        mode = viewers::PageMode::Fit;
+                                        pan = (0, 0);
+                                    }
+                                    5 => exit = true,
+                                    _ => {}
+                                }
+                                dirty = true;
+                            }
+                            MenuEvent::Cancelled => {}
+                        }
+                    } else if (m.buttons & BUTTON_3) != 0 && (prev_buttons & BUTTON_3) == 0 {
+                        let rect = display.screen_rect();
+                        open = Some(MenuHit::start(
+                            3,
+                            &mut menu,
+                            |text| crate::canvas::text_width(text, 2),
+                            16,
+                            &m,
+                            rect,
+                        ));
+                        dirty = true;
+                    } else {
+                        let up = (m.buttons & SCROLL_UP) != 0;
+                        let down = (m.buttons & SCROLL_DOWN) != 0;
+                        if up && (prev_buttons & SCROLL_UP) == 0 {
+                            zoom = (zoom + 25).min(800);
+                            mode = viewers::PageMode::Zoomed;
+                            dirty = true;
+                        }
+                        if down && (prev_buttons & SCROLL_DOWN) == 0 {
+                            zoom = zoom.saturating_sub(25).max(25);
+                            mode = if zoom == 100 {
+                                viewers::PageMode::Actual
+                            } else {
+                                viewers::PageMode::Zoomed
+                            };
+                            dirty = true;
+                        }
+                        if (m.buttons & BUTTON_1) != 0 && (prev_buttons & BUTTON_1) != 0
+                            && let Some((lx, ly)) = last_mouse
+                        {
+                            pan = (pan.0 + m.xy.x - lx, pan.1 + m.xy.y - ly);
+                            dirty = true;
+                        }
+                        last_mouse = if (m.buttons & BUTTON_1) != 0 {
+                            Some((m.xy.x, m.xy.y))
+                        } else {
+                            None
+                        };
+                        prev_buttons = m.buttons;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_vt_window(terminal: &crate::vt::Terminal, width: u32, height: u32) -> Image {
+    let frame = crate::vt::render(terminal);
+    center_on_canvas(&frame, width, height, Rgba::BLACK)
+}
+
+fn run_vt_window(args: &[String]) -> Result<(), String> {
+    use r9_draw::display::{Display, FsDrawTransport};
+    use r9_draw::input::BUTTON_3;
+    use r9_draw::menu::{Menu, MenuEvent, MenuHit};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let words = operands(args);
+    let program = words
+        .first()
+        .map(|word| (*word).to_string())
+        .unwrap_or_else(|| "/bin/rc".to_string());
+    let rest: Vec<String> = words.iter().skip(1).map(|word| (*word).to_string()).collect();
+    let mut child = Command::new(&program)
+        .args(&rest)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("vt: cannot start {program}: {err}"))?;
+    let child_stdin = Arc::new(Mutex::new(child.stdin.take()));
+    let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
+    let rect = display.screen_rect();
+    let mut cols = ((rect.dx().max(1) / 8) as usize).max(1);
+    let mut rows = ((rect.dy().max(1) / 14) as usize).max(1);
+    let mut terminal = crate::vt::Terminal::new(cols, rows);
+    let (tx, rx) = mpsc::channel::<GuiEvent>();
+    spawn_gui_inputs(tx.clone());
+    if let Some(stdout) = child.stdout.take() {
+        let out_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("vt-out".into()).spawn(move || {
+            let mut reader = stdout;
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out_tx.send(GuiEvent::Output(buffer[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let err_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("vt-err".into()).spawn(move || {
+            let mut reader = stderr;
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if err_tx.send(GuiEvent::Output(buffer[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut menu = Menu::new(&["exit"]);
+    let mut open: Option<MenuHit> = None;
+    let mut dirty = true;
+    let mut exit = false;
+
+    while !exit {
+        if dirty {
+            let rect = display.screen_rect();
+            if rect.dx() > 0 && rect.dy() > 0 {
+                let mut image = render_vt_window(&terminal, rect.dx() as u32, rect.dy() as u32);
+                if let Some(hit) = &open {
+                    paint_menu_hit(&mut image, hit, &menu, rect);
+                }
+                present_image(&mut display, &image)?;
+            }
+            dirty = false;
+        }
+        let Ok(first) = rx.recv() else { break };
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for event in batch {
+            match event {
+                GuiEvent::Output(bytes) => {
+                    if !bytes.is_empty() {
+                        terminal.feed(&bytes);
+                        dirty = true;
+                    }
+                }
+                GuiEvent::Key(ch) => {
+                    if let Ok(mut guard) = child_stdin.lock()
+                        && let Some(writer) = guard.as_mut()
+                    {
+                        if ch == '\r' {
+                            let _ = writer.write_all(b"\r");
+                        } else {
+                            let mut encoded = [0u8; 4];
+                            let text = ch.encode_utf8(&mut encoded);
+                            let _ = writer.write_all(text.as_bytes());
+                        }
+                        let _ = writer.flush();
+                    }
+                }
+                GuiEvent::Mouse(m) if m.resized => {
+                    let _ = display.reattach_winname();
+                    let rect = display.screen_rect();
+                    cols = ((rect.dx().max(1) / 8) as usize).max(1);
+                    rows = ((rect.dy().max(1) / 14) as usize).max(1);
+                    terminal.resize(cols, rows);
+                    dirty = true;
+                }
+                GuiEvent::Mouse(m) => {
+                    if let Some(mut hit) = open.take() {
+                        match hit.track(&mut menu, &m) {
+                            MenuEvent::Tracking => open = Some(hit),
+                            MenuEvent::Chosen(_) => exit = true,
+                            MenuEvent::Cancelled => {}
+                        }
+                    } else if (m.buttons & BUTTON_3) != 0 {
+                        let rect = display.screen_rect();
+                        open = Some(MenuHit::start(
+                            3,
+                            &mut menu,
+                            |text| crate::canvas::text_width(text, 2),
+                            16,
+                            &m,
+                            rect,
+                        ));
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(child_stdin);
     Ok(())
 }
