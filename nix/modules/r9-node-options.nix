@@ -9,6 +9,71 @@ let
     types
     ;
 
+  r9pkgs = import ../pkgs/r9pkgs.nix;
+
+  normalizePackages = xs: lib.sort (a: b: a < b) (lib.unique xs);
+
+  roleSystemPackages =
+    lib.optionals config.services.cpu.migration.enable [ "migd" "migctl" ]
+    ++ lib.optionals config.services.venti.enable [ "ventisrv" ]
+    ++ lib.optionals config.services.fossil.enable [ "fossilsrv" ]
+    ++ lib.optionals config.services.desktop.enable r9pkgs.desktop_system_packages;
+
+  roleInitrdPackages =
+    lib.optionals config.services.fossil.enable [ "fossilsrv" ];
+
+  roleSourceTrees =
+    lib.optionals config.services.desktop.enable r9pkgs.desktop_source_trees;
+
+  normalizedInitrdPackages =
+    normalizePackages (config.boot.initrd.packages ++ roleInitrdPackages);
+  normalizedSystemPackages =
+    normalizePackages (config.environment.systemPackages ++ roleSystemPackages);
+  normalizedSourceTrees =
+    normalizePackages (config.environment.sourceTrees ++ roleSourceTrees);
+
+  packageAssertions = [
+    {
+      code = "E_UNKNOWN_PKG";
+      assertion =
+        builtins.all r9pkgs.has_package (
+          config.boot.initrd.packages
+          ++ config.environment.systemPackages
+          ++ config.environment.sourceTrees
+        );
+      message = "package name not found in r9pkgs catalog";
+    }
+    {
+      code = "E_INITRD_FORBIDDEN_PKG";
+      assertion =
+        builtins.all
+          (name:
+            !(r9pkgs.has_package name)
+            || r9pkgs.allowed_in_layer "initrd" name
+            || (config.boot.initrd.profile == "install" && name == "r9-rebuild"))
+          config.boot.initrd.packages;
+      message = "boot.initrd.packages entry is not permitted in the initrd layer";
+    }
+    {
+      code = "E_SOURCE_TREE_INVALID_PKG";
+      assertion =
+        builtins.all
+          (name: !(r9pkgs.has_package name) || r9pkgs.allowed_in_layer "source" name)
+          config.environment.sourceTrees;
+      message = "environment.sourceTrees entry is not a source-layer package";
+    }
+    {
+      code = "E_INITRD_MISSING_BOOT";
+      assertion =
+        builtins.elem "boot" config.boot.initrd.packages
+        && (
+          !(config.services.fossil.enable && config.boot.initrd.profile == "local")
+          || builtins.elem "fossilsrv" config.boot.initrd.packages
+        );
+      message = "boot.initrd.packages must include boot and, for the local profile with fossil enabled, fossilsrv";
+    }
+  ];
+
   isHexString = len: s:
     (builtins.stringLength s == len)
     && (builtins.match "[0-9a-fA-F]{${toString len}}" s != null);
@@ -304,6 +369,13 @@ in
         description = "Optional 64-hex BLAKE3 Venti vac rootfs score.";
       };
 
+      pkgIndex = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/cfg/r9/pkgs.idx";
+        description = "Signed R9PKG01 package index path, local or /n/dom/<dom>/pkgs/<arch>.idx.";
+      };
+
       autoUpgrade = {
         enable = mkEnableOption "QTLEASED centralized fleet pull watcher";
         allowReboot = mkOption {
@@ -350,6 +422,18 @@ in
               nvramPartition = config.boot.nvram.partition;
               unlockPolicy = config.boot.nvram.unlockPolicy;
               kernelParams = config.boot.kernelParams;
+
+              boot.initrd = {
+                profile = config.boot.initrd.profile;
+                packages = normalizedInitrdPackages;
+              };
+
+              environment = {
+                systemPackages = normalizedSystemPackages;
+                sourceTrees = normalizedSourceTrees;
+              };
+
+              pkgIndex = config.system.pkgIndex;
 
               authority = {
                 enable = config.mesh.authority.enable;
@@ -430,6 +514,19 @@ in
     };
 
     boot = {
+      initrd = {
+        profile = mkOption {
+          type = types.enum [ "local" "net" "install" ];
+          default = "local";
+          description = "Initrd package profile; selects the default boot.initrd.packages set.";
+        };
+        packages = mkOption {
+          type = types.listOf types.str;
+          default = r9pkgs.profile_packages config.boot.initrd.profile;
+          description = "r9pkgs names staged into the initial ramdisk (initrd allowlist validated).";
+        };
+      };
+
       loader = {
         partition = mkOption {
           type = types.str;
@@ -472,6 +569,19 @@ in
         type = types.attrsOf (types.attrsOf diskPartitionSubmodule);
         default = { };
         description = "Declarative 8 KiB-aligned disk partition geometry.";
+      };
+    };
+
+    environment = {
+      systemPackages = mkOption {
+        type = types.listOf types.str;
+        default = r9pkgs.base_system_packages ++ roleSystemPackages;
+        description = "r9pkgs names realized in the Fossil generation sw/ tree.";
+      };
+      sourceTrees = mkOption {
+        type = types.listOf types.str;
+        default = roleSourceTrees;
+        description = "r9pkgs source/asset bundles realized on Fossil.";
       };
     };
 
@@ -842,6 +952,8 @@ in
   };
 
   config = {
+    _module.args.pkgs = r9pkgs.pkgs;
+
     system.assertions = [
       {
         code = "E_INVALID_SYSNAME";
@@ -923,6 +1035,6 @@ in
         assertion = builtins.all (kp: builtins.stringLength kp <= 96) config.boot.kernelParams;
         message = "boot.kernelParams entry exceeds 96-byte safe Plan r9 exec argv ceiling";
       }
-    ] ++ desktopAssertions;
+    ] ++ desktopAssertions ++ packageAssertions;
   };
 }

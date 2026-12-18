@@ -114,6 +114,65 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     if !spec.kernel_params.is_empty() {
         out.push_str(&format!("  boot.kernelParams = {};\n", string_list(&spec.kernel_params)));
     }
+    if spec.initrd.profile.as_str() != "local" {
+        out.push_str(&format!(
+            "  boot.initrd.profile = {};\n",
+            escape_nix_string(spec.initrd.profile.as_str())
+        ));
+    }
+
+    let mut default_initrd: Vec<String> =
+        crate::pkgs::initrd_profile_packages(spec.initrd.profile.as_str()).unwrap_or_default();
+    if spec.services.fossil.enable {
+        default_initrd.push("fossilsrv".to_owned());
+    }
+    normalize_package_list(&mut default_initrd);
+    if spec.initrd.packages != default_initrd {
+        out.push_str(&format!(
+            "  boot.initrd.packages = {};\n",
+            string_list(&spec.initrd.packages)
+        ));
+    }
+
+    let mut default_system: Vec<String> =
+        crate::pkgs::BASE_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect();
+    if spec.services.cpu.migration_enable {
+        default_system.push("migd".to_owned());
+        default_system.push("migctl".to_owned());
+    }
+    if spec.services.venti.enable {
+        default_system.push("ventisrv".to_owned());
+    }
+    if spec.services.fossil.enable {
+        default_system.push("fossilsrv".to_owned());
+    }
+    if spec.services.desktop.enable {
+        default_system
+            .extend(crate::pkgs::DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()));
+    }
+    normalize_package_list(&mut default_system);
+    if spec.environment.system_packages != default_system {
+        out.push_str(&format!(
+            "  environment.systemPackages = {};\n",
+            string_list(&spec.environment.system_packages)
+        ));
+    }
+
+    let mut default_sources: Vec<String> = if spec.services.desktop.enable {
+        crate::pkgs::DESKTOP_SOURCE_TREES.iter().map(|name| (*name).to_owned()).collect()
+    } else {
+        Vec::new()
+    };
+    normalize_package_list(&mut default_sources);
+    if spec.environment.source_trees != default_sources {
+        out.push_str(&format!(
+            "  environment.sourceTrees = {};\n",
+            string_list(&spec.environment.source_trees)
+        ));
+    }
+    if let Some(pkg_index) = &spec.pkg_index {
+        out.push_str(&format!("  system.pkgIndex = {};\n", escape_nix_string(pkg_index)));
+    }
     out.push('\n');
 
     if spec.authority.enable {
@@ -679,6 +738,11 @@ fn escape_nix_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn normalize_package_list(items: &mut Vec<String>) {
+    items.sort();
+    items.dedup();
 }
 
 fn string_list(items: &[String]) -> String {

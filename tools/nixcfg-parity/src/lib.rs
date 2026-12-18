@@ -38,6 +38,8 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-desktop-bindings-112.nix",
     "valid-desktop-merge.nix",
     "valid-desktop-wheel-off.nix",
+    "valid-pkgs-layers.nix",
+    "valid-desktop-mig-autowire.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
@@ -126,6 +128,9 @@ pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
     ("invalid-desktop-first-syntax-duplicate.nix", "E_DESKTOP_BINDING"),
     ("invalid-desktop-first-conflict-chord.nix", "E_DESKTOP_BINDING_CONFLICT"),
     ("invalid-desktop-first-chord-scroll.nix", "E_DESKTOP_CHORD_TIMING"),
+    ("invalid-pkg-unknown.nix", "E_UNKNOWN_PKG"),
+    ("invalid-initrd-forbidden-pkg.nix", "E_INITRD_FORBIDDEN_PKG"),
+    ("invalid-source-tree-pkg.nix", "E_SOURCE_TREE_INVALID_PKG"),
 ];
 
 /// Native type / unknown-option rejections, kept out of the coded negative corpus.
@@ -382,6 +387,32 @@ pub fn run_parity_gate() -> Result<ParityReport, String> {
     }
 
     Ok(report)
+}
+
+pub fn check_pkg_catalog_parity() -> Result<(), String> {
+    let _guard = lock_nix_gate();
+    let root = repo_root();
+    let path = root.join("nix/pkgs/r9pkgs.nix");
+    let expr = format!("(import {}).catalog", path.display());
+    let nix = nix_eval_expr(&root, &expr)?;
+
+    let mut rust_map = serde_json::Map::new();
+    for record in r9_nixcfg::pkgs::CATALOG {
+        rust_map.insert(
+            record.name.to_owned(),
+            serde_json::json!({
+                "name": record.name,
+                "binary_crate": record.binary_crate,
+                "allowed_layers": record.allowed_layers,
+                "bins": record.bins,
+            }),
+        );
+    }
+    let rust = Value::Object(rust_map);
+    if rust != nix {
+        return Err(format!("r9pkgs catalog drift:\n  r9-nixcfg: {rust}\n  nix/import: {nix}"));
+    }
+    Ok(())
 }
 
 pub fn run_flake_check() -> Result<(), String> {

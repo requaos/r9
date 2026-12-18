@@ -31,6 +31,8 @@ let
     "valid-desktop-bindings-112.nix"
     "valid-desktop-merge.nix"
     "valid-desktop-wheel-off.nix"
+    "valid-pkgs-layers.nix"
+    "valid-desktop-mig-autowire.nix"
   ];
 
   negative = {
@@ -119,6 +121,9 @@ let
     "invalid-desktop-first-syntax-duplicate.nix" = "E_DESKTOP_BINDING";
     "invalid-desktop-first-conflict-chord.nix" = "E_DESKTOP_BINDING_CONFLICT";
     "invalid-desktop-first-chord-scroll.nix" = "E_DESKTOP_CHORD_TIMING";
+    "invalid-pkg-unknown.nix" = "E_UNKNOWN_PKG";
+    "invalid-initrd-forbidden-pkg.nix" = "E_INITRD_FORBIDDEN_PKG";
+    "invalid-source-tree-pkg.nix" = "E_SOURCE_TREE_INVALID_PKG";
   };
 
   # Native type / unknown-option rejections: never coded, never in `negative`.

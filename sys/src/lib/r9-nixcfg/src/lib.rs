@@ -15,6 +15,7 @@ pub mod eval;
 pub mod imports;
 pub mod merge;
 pub mod parser;
+pub mod pkgs;
 pub mod schema;
 pub mod value;
 
@@ -32,9 +33,9 @@ pub use imports::{
 pub use merge::ModuleFixpoint;
 pub use parser::{parse_nix_source, span_of_offset};
 pub use schema::{
-    Arch, AudioRole, AuthorityMode, AuthoritySpec, CpuRole, DesktopRole, DmzRoles,
-    EnrollmentMethod, FossilRole, GpuRole, JoinSpec, NodeSpec, R9SlRole, ServiceRoles,
-    UnlockPolicy, VentiRole,
+    Arch, AudioRole, AuthorityMode, AuthoritySpec, BootInitrdSpec, CpuRole, DesktopRole, DmzRoles,
+    EnrollmentMethod, EnvironmentSpec, FossilRole, GpuRole, InitrdProfile, JoinSpec, NodeSpec,
+    R9SlRole, ServiceRoles, UnlockPolicy, VentiRole,
 };
 pub use value::{
     AnnotatedValue, AttrPath, Combinator, NixCallable, NixValue, ParsedFile, Priority,

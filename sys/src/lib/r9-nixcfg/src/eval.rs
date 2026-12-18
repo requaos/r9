@@ -118,7 +118,7 @@ impl Env {
         base.insert("builtins".to_owned(), build_builtins_attrset());
         base.insert("nodes".to_owned(), empty_attrs("<nodes>"));
         base.insert("domProfiles".to_owned(), empty_attrs("<domProfiles>"));
-        base.insert("pkgs".to_owned(), empty_attrs("<pkgs>"));
+        base.insert("pkgs".to_owned(), NixValue::Attrs(crate::pkgs::pkgs_attrset()));
         base.insert("toString".to_owned(), callable("toString", builtin_to_string));
         Self { scopes: vec![base] }
     }

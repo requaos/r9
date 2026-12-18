@@ -51,6 +51,9 @@ pub enum DefaultRule {
     AudioEnable,
     AudioInstance,
     R9slKernel,
+    InitrdPackages,
+    SystemPackages,
+    SourceTrees,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +315,18 @@ const SYSTEM: OptionNode = group(&[
     ("stateVersion", leaf(LeafType::Str, DefaultRule::None)),
     ("arch", leaf(LeafType::Enum(&["x86_64", "amd64", "aarch64", "arm64"]), DefaultRule::Arch)),
     ("rootfsScore", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("pkgIndex", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("autoUpgrade", SYSTEM_AUTO_UPGRADE),
+]);
+
+const BOOT_INITRD: OptionNode = group(&[
+    ("profile", leaf(LeafType::Enum(&["local", "net", "install"]), DefaultRule::Str("local"))),
+    ("packages", leaf(LeafType::ListOfStr, DefaultRule::InitrdPackages)),
+]);
+
+const ENVIRONMENT: OptionNode = group(&[
+    ("systemPackages", leaf(LeafType::ListOfStr, DefaultRule::SystemPackages)),
+    ("sourceTrees", leaf(LeafType::ListOfStr, DefaultRule::SourceTrees)),
 ]);
 
 const BOOT_LOADER: OptionNode = group(&[
@@ -337,6 +351,7 @@ const BOOT_DISKS: OptionNode =
     group(&[("devices", leaf(LeafType::AttrsOfAttrs, DefaultRule::EmptyAttrs))]);
 
 const BOOT: OptionNode = group(&[
+    ("initrd", BOOT_INITRD),
     ("loader", BOOT_LOADER),
     ("kernelParams", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("nvram", BOOT_NVRAM),
@@ -400,6 +415,7 @@ const USERS: OptionNode = group(&[("principals", leaf(LeafType::Attrs, DefaultRu
 pub const OPTION_ROOT: OptionNode = group(&[
     ("system", SYSTEM),
     ("boot", BOOT),
+    ("environment", ENVIRONMENT),
     ("networking", NETWORKING),
     ("mesh", MESH),
     ("services", SERVICES),
@@ -510,7 +526,10 @@ pub fn default_value(
         | DefaultRule::GpuHeadless
         | DefaultRule::AudioEnable
         | DefaultRule::AudioInstance
-        | DefaultRule::R9slKernel => None,
+        | DefaultRule::R9slKernel
+        | DefaultRule::InitrdPackages
+        | DefaultRule::SystemPackages
+        | DefaultRule::SourceTrees => None,
     };
     if let Some(value) = static_value {
         return Ok(value);
@@ -562,6 +581,47 @@ pub fn default_value(
             Ok(NixValue::Str(
                 if normalized == "aarch64" { "/boot/linux/Image" } else { "/boot/linux/bzImage" }
                     .to_owned(),
+            ))
+        }
+        DefaultRule::InitrdPackages => {
+            let profile = resolve_str(fixpoint, budget, &["boot", "initrd", "profile"], &span)?;
+            let packages = crate::pkgs::initrd_profile_packages(&profile).ok_or_else(|| {
+                NixCfgError::TypeMismatch {
+                    attr_path: "boot.initrd.profile".to_owned(),
+                    expected: "enum string (local, net, install)",
+                    found: format!("string({profile})"),
+                    span: Some(span.clone()),
+                }
+            })?;
+            Ok(NixValue::List(packages.into_iter().map(NixValue::Str).collect()))
+        }
+        DefaultRule::SystemPackages => {
+            let mut packages: Vec<String> =
+                crate::pkgs::BASE_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect();
+            if resolve_bool(fixpoint, budget, &["services", "cpu", "migration", "enable"], &span)? {
+                packages.push("migd".to_owned());
+                packages.push("migctl".to_owned());
+            }
+            if resolve_bool(fixpoint, budget, &["services", "venti", "enable"], &span)? {
+                packages.push("ventisrv".to_owned());
+            }
+            if resolve_bool(fixpoint, budget, &["services", "fossil", "enable"], &span)? {
+                packages.push("fossilsrv".to_owned());
+            }
+            if resolve_bool(fixpoint, budget, &["services", "desktop", "enable"], &span)? {
+                packages.extend(
+                    crate::pkgs::DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()),
+                );
+            }
+            Ok(NixValue::List(packages.into_iter().map(NixValue::Str).collect()))
+        }
+        DefaultRule::SourceTrees => {
+            let desktop =
+                resolve_bool(fixpoint, budget, &["services", "desktop", "enable"], &span)?;
+            let trees: Vec<&str> =
+                if desktop { crate::pkgs::DESKTOP_SOURCE_TREES.to_vec() } else { Vec::new() };
+            Ok(NixValue::List(
+                trees.into_iter().map(|name| NixValue::Str(name.to_owned())).collect(),
             ))
         }
         _ => unreachable!(),
@@ -757,6 +817,44 @@ impl EnrollmentMethod {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitrdProfile {
+    Local,
+    Net,
+    Install,
+}
+
+impl InitrdProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Net => "net",
+            Self::Install => "install",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(Self::Local),
+            "net" => Some(Self::Net),
+            "install" => Some(Self::Install),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootInitrdSpec {
+    pub profile: InitrdProfile,
+    pub packages: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentSpec {
+    pub system_packages: Vec<String>,
+    pub source_trees: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthoritySpec {
     pub enable: bool,
@@ -871,6 +969,9 @@ pub struct NodeSpec {
     pub nvram_partition: String,
     pub unlock_policy: UnlockPolicy,
     pub kernel_params: Vec<String>,
+    pub initrd: BootInitrdSpec,
+    pub environment: EnvironmentSpec,
+    pub pkg_index: Option<String>,
     pub authority: AuthoritySpec,
     pub join: JoinSpec,
     pub services: ServiceRoles,
@@ -889,6 +990,7 @@ impl NodeSpec {
 
         let system = get_submap(top, "system")?;
         let boot = get_submap(top, "boot")?;
+        let environment = get_submap(top, "environment")?;
         let networking = get_submap(top, "networking")?;
         let mesh = get_submap(top, "mesh")?;
         let services = get_submap(top, "services")?;
@@ -901,6 +1003,7 @@ impl NodeSpec {
             message: format!("unsupported system.arch '{arch_str}' (expected x86_64 or aarch64)"),
         })?;
         let rootfs_score = opt_str(&system, "system.rootfsScore", "rootfsScore")?;
+        let pkg_index = opt_str(&system, "system.pkgIndex", "pkgIndex")?;
         let auto_upgrade_map = get_submap(&system, "autoUpgrade")?;
         let auto_upgrade =
             opt_bool(&auto_upgrade_map, "system.autoUpgrade.enable", "enable")?.unwrap_or(false);
@@ -991,6 +1094,32 @@ impl NodeSpec {
         };
         let kernel_params =
             opt_str_list(&boot, "boot.kernelParams", "kernelParams")?.unwrap_or_default();
+
+        let initrd_map = get_submap(&boot, "initrd")?;
+        let initrd_profile_str = opt_str(&initrd_map, "boot.initrd.profile", "profile")?
+            .unwrap_or_else(|| "local".to_owned());
+        let initrd_profile =
+            InitrdProfile::parse(&initrd_profile_str).ok_or_else(|| NixCfgError::TypeMismatch {
+                attr_path: "boot.initrd.profile".to_owned(),
+                expected: "enum string (local, net, install)",
+                found: format!("string({initrd_profile_str})"),
+                span: None,
+            })?;
+        let raw_initrd_packages = opt_str_list(&initrd_map, "boot.initrd.packages", "packages")?
+            .unwrap_or_else(|| {
+                crate::pkgs::initrd_profile_packages(initrd_profile.as_str()).unwrap_or_default()
+            });
+        let raw_system_packages =
+            opt_str_list(&environment, "environment.systemPackages", "systemPackages")?
+                .unwrap_or_else(|| {
+                    crate::pkgs::BASE_SYSTEM_PACKAGES
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect()
+                });
+        let raw_source_trees =
+            opt_str_list(&environment, "environment.sourceTrees", "sourceTrees")?
+                .unwrap_or_default();
 
         let venti_map = get_submap(&services, "venti")?;
         let venti_enable =
@@ -1122,6 +1251,34 @@ impl NodeSpec {
                 .unwrap_or(false),
         };
 
+        let mut effective_initrd = raw_initrd_packages.clone();
+        if fossil.enable {
+            effective_initrd.push("fossilsrv".to_owned());
+        }
+        let mut effective_system = raw_system_packages.clone();
+        if cpu.migration_enable {
+            effective_system.push("migd".to_owned());
+            effective_system.push("migctl".to_owned());
+        }
+        if venti.enable {
+            effective_system.push("ventisrv".to_owned());
+        }
+        if fossil.enable {
+            effective_system.push("fossilsrv".to_owned());
+        }
+        if desktop.enable {
+            effective_system
+                .extend(crate::pkgs::DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()));
+        }
+        let mut effective_source_trees = raw_source_trees.clone();
+        if desktop.enable {
+            effective_source_trees
+                .extend(crate::pkgs::DESKTOP_SOURCE_TREES.iter().map(|name| (*name).to_owned()));
+        }
+        normalize_packages(&mut effective_initrd);
+        normalize_packages(&mut effective_system);
+        normalize_packages(&mut effective_source_trees);
+
         let spec = Self {
             state_version,
             arch,
@@ -1133,6 +1290,12 @@ impl NodeSpec {
             nvram_partition,
             unlock_policy,
             kernel_params,
+            initrd: BootInitrdSpec { profile: initrd_profile, packages: effective_initrd },
+            environment: EnvironmentSpec {
+                system_packages: effective_system,
+                source_trees: effective_source_trees,
+            },
+            pkg_index,
             authority: AuthoritySpec {
                 enable: authority_enable,
                 mode,
@@ -1154,6 +1317,13 @@ impl NodeSpec {
             },
             services: ServiceRoles { venti, fossil, cpu, gpu, desktop, audio, r9sl, dmz },
         };
+        validate_package_invariants(
+            &raw_initrd_packages,
+            &raw_system_packages,
+            &raw_source_trees,
+            initrd_profile,
+            spec.services.fossil.enable,
+        )?;
         spec.validate_invariants()?;
         desktop_checked.map_err(desktop_invariant)?;
         Ok(spec)
@@ -1286,6 +1456,14 @@ impl NodeSpec {
             }
         }
 
+        validate_package_invariants(
+            &self.initrd.packages,
+            &self.environment.system_packages,
+            &self.environment.source_trees,
+            self.initrd.profile,
+            self.services.fossil.enable,
+        )?;
+
         r9_desktop_config::validate(&self.services.desktop.settings.to_raw())
             .map_err(desktop_invariant)?;
 
@@ -1379,14 +1557,25 @@ impl NodeSpec {
         let services_json = format!(
             "{{\"audio\":{audio_json},\"cpu\":{cpu_json},\"desktop\":{desktop_json},\"dmz\":{dmz_json},\"fossil\":{fossil_json},\"gpu\":{gpu_json},\"r9sl\":{r9sl_json},\"venti\":{venti_json}}}"
         );
+        let boot_json = format!(
+            "{{\"initrd\":{{\"packages\":{},\"profile\":{}}}}}",
+            json_str_list(&self.initrd.packages),
+            json_str(self.initrd.profile.as_str()),
+        );
+        let environment_json = format!(
+            "{{\"sourceTrees\":{},\"systemPackages\":{}}}",
+            json_str_list(&self.environment.source_trees),
+            json_str_list(&self.environment.system_packages),
+        );
 
         format!(
-            "{{\"arch\":{},\"authority\":{authority_json},\"autoUpgrade\":{},\"domain\":{},\"join\":{join_json},\"kernelParams\":{},\"nvramPartition\":{},\"requireNoLegacy\":{},\"rootfsScore\":{},\"services\":{services_json},\"stateVersion\":{},\"sysname\":{},\"unlockPolicy\":{}}}",
+            "{{\"arch\":{},\"authority\":{authority_json},\"autoUpgrade\":{},\"boot\":{boot_json},\"domain\":{},\"environment\":{environment_json},\"join\":{join_json},\"kernelParams\":{},\"nvramPartition\":{},\"pkgIndex\":{},\"requireNoLegacy\":{},\"rootfsScore\":{},\"services\":{services_json},\"stateVersion\":{},\"sysname\":{},\"unlockPolicy\":{}}}",
             json_str(self.arch.as_str()),
             self.auto_upgrade,
             json_str(&self.domain),
             json_str_list(&self.kernel_params),
             json_str(&self.nvram_partition),
+            json_opt_str(&self.pkg_index),
             self.require_no_legacy,
             json_opt_str(&self.rootfs_score),
             json_str(&self.state_version),
@@ -1394,6 +1583,55 @@ impl NodeSpec {
             json_str(self.unlock_policy.as_str()),
         )
     }
+}
+
+fn normalize_packages(values: &mut Vec<String>) {
+    values.sort();
+    values.dedup();
+}
+
+fn validate_package_invariants(
+    initrd: &[String],
+    system_packages: &[String],
+    source_trees: &[String],
+    profile: InitrdProfile,
+    fossil_enable: bool,
+) -> Result<(), NixCfgError> {
+    if initrd
+        .iter()
+        .chain(system_packages)
+        .chain(source_trees)
+        .any(|name| !crate::pkgs::has_package(name))
+    {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_UNKNOWN_PKG",
+            message: "package name not found in r9pkgs catalog".to_owned(),
+        });
+    }
+    if initrd.iter().any(|name| {
+        !crate::pkgs::allowed_in_layer(name, "initrd")
+            && !(profile == InitrdProfile::Install && name == "r9-rebuild")
+    }) {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_INITRD_FORBIDDEN_PKG",
+            message: "boot.initrd.packages entry is not permitted in the initrd layer".to_owned(),
+        });
+    }
+    if source_trees.iter().any(|name| !crate::pkgs::allowed_in_layer(name, "source")) {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_SOURCE_TREE_INVALID_PKG",
+            message: "environment.sourceTrees entry is not a source-layer package".to_owned(),
+        });
+    }
+    let has_boot = initrd.iter().any(|name| name == "boot");
+    let has_fossilsrv = initrd.iter().any(|name| name == "fossilsrv");
+    if !has_boot || (fossil_enable && profile == InitrdProfile::Local && !has_fossilsrv) {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_INITRD_MISSING_BOOT",
+            message: "boot.initrd.packages must include boot and, for the local profile with fossil enabled, fossilsrv".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn parse_groups(

@@ -1,0 +1,204 @@
+# Canonical r9pkgs catalog shared by the host Nix module and mirrored 1:1 by
+# sys/src/lib/r9-nixcfg/src/pkgs.rs.
+let
+  binFor = name: [ "/<objtype>/bin/${name}" ];
+
+  mkPkg = { name, binary_crate ? name, allowed_layers, bins ? binFor name }: {
+    inherit name binary_crate allowed_layers bins;
+  };
+
+  guitoolsAliases = [
+    "stats"
+    "clock"
+    "mclock"
+    "colors"
+    "winwatch"
+    "faces"
+    "lens"
+    "page"
+    "vt"
+    "gview"
+    "abaco"
+    "png"
+    "jpg"
+    "gif"
+    "bmp"
+    "tga"
+    "ico"
+    "ppm"
+    "topng"
+    "toppm"
+    "togif"
+    "toico"
+    "awd"
+    "vncs"
+    "vncv"
+  ];
+
+  initrdNames = [
+    "boot"
+    "fossilsrv"
+    "ventisrv"
+    "paqfs"
+    "factotum"
+    "ipconfig"
+    "mount"
+    "bind"
+    "rc"
+    "cat"
+    "ramfs"
+    "inst"
+  ];
+
+  systemNames = [
+    "coreutils"
+    "archivetools"
+    "auxtools"
+    "devtools"
+    "doctools"
+    "fstools"
+    "nettools"
+    "cpusrv"
+    "exportfs"
+    "migd"
+    "migctl"
+    "r9-cc"
+    "r9-rebuild"
+    "beacon"
+    "discover"
+    "domctl"
+    "enroll"
+    "enrollsrv"
+    "roadssrv"
+    "crlsync"
+    "upas"
+    "upas-tools"
+    "audiomux"
+    "r9sl"
+    "r9-infer"
+    "rio"
+    "acme"
+    "sam"
+    "plumber"
+    "plumb"
+    "fbcons"
+    "chat-rs"
+    "games"
+    "bar"
+    "paint"
+    "vwhois"
+    "webfs"
+  ];
+
+  sourceNames = [
+    "r9-src"
+    "libstd-r9-src"
+    "r9-man"
+    "r9-fonts"
+    "r9-wallpapers"
+  ];
+
+  initrdPackages = map
+    (name: mkPkg { inherit name; allowed_layers = [ "initrd" "system" ]; })
+    initrdNames;
+
+  systemPackages = map
+    (name: mkPkg { inherit name; allowed_layers = [ "system" ]; })
+    systemNames;
+
+  guitoolsPackage = mkPkg {
+    name = "guitools";
+    binary_crate = "guitools";
+    allowed_layers = [ "system" ];
+    bins = map (alias: "/<objtype>/bin/${alias}") guitoolsAliases;
+  };
+
+  guitoolsAliasPackages = map
+    (name: mkPkg {
+      inherit name;
+      binary_crate = "guitools";
+      allowed_layers = [ "system" ];
+    })
+    guitoolsAliases;
+
+  sourcePackages = map
+    (name: mkPkg {
+      inherit name;
+      binary_crate = null;
+      allowed_layers = [ "source" ];
+      bins = [ ];
+    })
+    sourceNames;
+
+  allPackages =
+    initrdPackages
+    ++ systemPackages
+    ++ [ guitoolsPackage ]
+    ++ guitoolsAliasPackages
+    ++ sourcePackages;
+
+  catalog = builtins.listToAttrs
+    (map (pkg: { name = pkg.name; value = pkg; }) allPackages);
+
+  names = map (pkg: pkg.name) allPackages;
+
+  pkgs = builtins.listToAttrs
+    (map (name: { inherit name; value = name; }) names);
+
+  has_package = name: builtins.hasAttr name catalog;
+
+  allowed_in_layer = layer: name:
+    has_package name && builtins.elem layer catalog.${name}.allowed_layers;
+
+  initrdProfileBase = [
+    "boot"
+    "fossilsrv"
+    "paqfs"
+    "mount"
+    "bind"
+    "rc"
+    "cat"
+  ];
+
+  profile_packages = profile:
+    if profile == "local" then
+      initrdProfileBase
+    else if profile == "net" then
+      initrdProfileBase ++ [ "factotum" "ipconfig" ]
+    else if profile == "install" then
+      initrdProfileBase ++ [ "inst" "r9-rebuild" "ramfs" "ventisrv" ]
+    else
+      throw "unknown boot.initrd.profile '${profile}'";
+
+  base_system_packages = [
+    "coreutils"
+    "archivetools"
+    "auxtools"
+    "devtools"
+    "doctools"
+    "fstools"
+    "nettools"
+  ];
+
+  desktop_system_packages = [
+    "rio"
+    "acme"
+    "sam"
+    "plumber"
+    "stats"
+    "clock"
+    "winwatch"
+    "colors"
+    "bar"
+    "paint"
+    "vwhois"
+    "webfs"
+  ];
+
+  desktop_source_trees = [ "r9-fonts" ];
+in
+{
+  inherit catalog names pkgs profile_packages base_system_packages
+    desktop_system_packages desktop_source_trees;
+  inherit has_package allowed_in_layer;
+}

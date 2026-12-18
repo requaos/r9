@@ -11,6 +11,11 @@ fn nix_and_rust_registries_match_exactly() {
 }
 
 #[test]
+fn nix_and_rust_pkg_catalogs_match_exactly() {
+    nixcfg_parity::check_pkg_catalog_parity().expect("r9pkgs catalog parity");
+}
+
+#[test]
 fn wrong_type_and_unknown_key_inputs_fail_natively() {
     let checked = nixcfg_parity::run_isolated_gate().expect("isolated type/unknown-key gate");
     assert_eq!(checked, 2 * nixcfg_parity::ISOLATED_FIXTURES.len());
