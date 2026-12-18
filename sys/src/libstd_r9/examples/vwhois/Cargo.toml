@@ -1,0 +1,28 @@
+[package]
+name = "vwhois"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan 9 vwhois: resolve identities/faces and dispatch seeemail plumb messages"
+
+# A workspace of its own: a std crate must never be a member of the
+# kernel's workspace (cargo xtask std builds this one).
+[workspace]
+
+[dependencies]
+blake3 = { version = "=1.8.7", default-features = false, features = [
+    "std",
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+    "no_neon",
+] }
+r9-plumb = { path = "../r9-plumb" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
