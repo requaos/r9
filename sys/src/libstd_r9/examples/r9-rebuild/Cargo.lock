@@ -356,12 +356,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-pkgstore"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-nixcfg",
+]
+
+[[package]]
 name = "r9-rebuild"
 version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-desktop-config",
  "r9-nixcfg",
+ "r9-pkgstore",
  "zeroize",
 ]
 

@@ -13,6 +13,7 @@ description = "Plan r9 declarative generation realizer, r9nvram sealer and servi
 [dependencies]
 r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
+r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
 crypto = { path = "../../../../../crypto" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 

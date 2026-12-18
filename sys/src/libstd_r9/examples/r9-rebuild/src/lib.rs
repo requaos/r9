@@ -31,7 +31,7 @@ usage: r9-rebuild <command> [options]
   build       --config <path> [--root <dir>] [--generations <n>] [--arch <arch>]
   switch      --config <path> [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
   install     --config <path> [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
-  rollback    [--root <dir>] [--to gen-NNNN]
+  rollback    [--root <dir>] [--to gen-NNNN] [--apply]
   generations [--root <dir>]
   nvram-seal  --device <path> --secret-file <path> --payload <file>
               [--operator] [--policy passphrase|platform-seed|ephemeral|dual-operator]
@@ -45,7 +45,7 @@ pub enum CliCommand {
     Build { config: String, root: String, generations: usize, arch: String },
     Switch { config: String, root: String, generations: usize, apply: bool, arch: String },
     Install { config: String, root: String, generations: usize, yes: bool, arch: String },
-    Rollback { root: String, to: Option<String> },
+    Rollback { root: String, to: Option<String>, apply: bool },
     Generations { root: String },
     NvramSeal { device: String, secret_file: String, payload: String, operator: bool, policy: UnlockPolicy },
     NvramVerify { device: String, secret_file: String, operator: bool },
@@ -155,7 +155,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
         "install" => {
             Ok(CliCommand::Install { config: need_config(command)?, root, generations, yes, arch })
         }
-        "rollback" => Ok(CliCommand::Rollback { root, to }),
+        "rollback" => Ok(CliCommand::Rollback { root, to, apply }),
         "generations" => Ok(CliCommand::Generations { root }),
         "nvram-seal" => Ok(CliCommand::NvramSeal {
             device: need("--device", &device)?,
@@ -261,12 +261,16 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 .write_generation(&evaluated, true, generations)
                 .map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
-            Ok(vec![format!(
+            let mut lines = vec![format!(
                 "Staged {} digest={} units={}",
                 compiled.gen_id,
                 compiled.blake3_digest,
                 compiled.units.len()
-            )])
+            )];
+            if compiled.initrd_rebuild_required {
+                lines.push(format!("initrd-rebuild-required {}", compiled.gen_id));
+            }
+            Ok(lines)
         }
         CliCommand::Switch { config, root, generations, apply, arch } => {
             let evaluated = evaluate(&config, &arch)?;
@@ -287,6 +291,9 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 plan.reloaded.len(),
                 plan.started.len()
             )];
+            if compiled.initrd_rebuild_required {
+                lines.push(format!("initrd-rebuild-required {}", compiled.gen_id));
+            }
             lines.extend(desktop_notes(&root, previous, compiled.gen_num, &plan.session_pending));
             if apply {
                 let launcher = HostProcessLauncher::new(root.root().join("sys/log"));
@@ -323,15 +330,19 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 .map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
-            Ok(vec![format!(
+            let mut lines = vec![format!(
                 "Installed {} sysname={} digest={} units={}",
                 compiled.gen_id,
                 evaluated.spec.sysname,
                 compiled.blake3_digest,
                 compiled.units.len()
-            )])
+            )];
+            if compiled.initrd_rebuild_required {
+                lines.push(format!("initrd-rebuild-required {}", compiled.gen_id));
+            }
+            Ok(lines)
         }
-        CliCommand::Rollback { root, to } => {
+        CliCommand::Rollback { root, to, apply } => {
             let root = root_for(&root);
             let current = root.read_current();
             let target = root.rollback_target(to.as_deref()).map_err(|e| e.to_string())?;
@@ -347,6 +358,27 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 plan.started.len()
             )];
             lines.extend(desktop_notes(&root, current, target, &plan.session_pending));
+            if apply {
+                let launcher = HostProcessLauncher::new(root.root().join("sys/log"));
+                let mut supervisor = match current {
+                    Some(num) => {
+                        SupervisorState::seeded(launcher, &format!("gen-{num:04}"), &active)
+                    }
+                    None => SupervisorState::new(launcher),
+                };
+                let report = supervisor
+                    .switch(&format!("gen-{target:04}"), &desired)
+                    .map_err(|e| e.to_string())?;
+                lines.push(format!(
+                    "APPLIED kept={} stopped={} reloaded={} started={} session_pending={}",
+                    report.kept.len(),
+                    report.stopped.len(),
+                    report.reloaded.len(),
+                    report.started.len(),
+                    report.session_pending.len()
+                ));
+                lines.push(format!("STATUS {}", supervisor.status(0)));
+            }
             Ok(lines)
         }
         CliCommand::Generations { root } => {
@@ -359,12 +391,14 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 .into_iter()
                 .map(|entry| {
                     format!(
-                        "{}{} sysname={} arch={} digest={}",
+                        "{}{} sysname={} arch={} digest={} packages={} initrd={}",
                         if entry.current { "* " } else { "  " },
                         entry.gen_id,
                         entry.manifest.sysname,
                         entry.manifest.arch.as_str(),
-                        entry.manifest.digest
+                        entry.manifest.digest,
+                        entry.package_count,
+                        entry.initrd_digest.as_deref().unwrap_or("none")
                     )
                 })
                 .collect())

@@ -47,19 +47,27 @@ const MULTICALL: &[MultiCall] = &[
 
 /// ELFs that run the same program whatever name they are staged under.
 const SINGLE: &[&str] = &[
+    "bar",
     "cat",
     "echo",
     "exportfs",
     "factotum",
+    "fossilsrv",
     "ls",
     "markerinit",
+    "migd",
+    "migctl",
+    "paint",
     "ramfs",
     "rc",
     // sam's own argv[0] check makes `aux/samterm` the terminal half.
     "sam",
     "smokeinit",
     "substrateinit",
+    "ventisrv",
+    "vwhois",
     "wc",
+    "webfs",
 ];
 
 /// Tools that dispatch but are not the Harvey program, so no image may stage

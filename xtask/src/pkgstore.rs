@@ -1,0 +1,346 @@
+//! `R9PKG01` package publishing and the initrd manifest allowlist gate.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use r9_pkgstore::{PkgArch, encode_hex};
+use r9_pkgstore::{
+    PkgIndex, PkgRecord, blake3_hash, catalog, is_initrd_package, is_source_package,
+};
+
+use crate::{Arch, Result, std_build};
+
+/// Early-boot-only package allowlist (locked contract, docs/r9pkgs/README.md).
+pub const INITRD_ALLOWLIST: &[&str] = &[
+    "boot",
+    "fossilsrv",
+    "ventisrv",
+    "paqfs",
+    "factotum",
+    "ipconfig",
+    "mount",
+    "bind",
+    "rc",
+    "cat",
+    "ramfs",
+    "inst",
+];
+
+/// Verify every `initrd-*.toml` / `boot-fossil.toml` manifest stages only
+/// early-boot allowlisted packages and no `/sys/src` source bloat.
+pub fn check_initrd_allowlists(workspace: &Path) -> Result<()> {
+    let root = workspace.join("xtask/manifests");
+    let mut paths = Vec::new();
+    collect_toml(&root, &mut paths);
+    paths.sort();
+    let mut problems = Vec::new();
+    for path in paths {
+        let rel = path
+            .strip_prefix(workspace)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let manifest = match crate::image::parse_manifest(&text) {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                problems.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let is_initrd = (file_name.starts_with("initrd-") && file_name.ends_with(".toml"))
+            || file_name == "boot-fossil.toml"
+            || manifest.image.starts_with("initrd-")
+            || manifest.image == "boot-fossil";
+        if !is_initrd {
+            continue;
+        }
+        for file in &manifest.file {
+            if file.path == "/sys/src" || file.path.starts_with("/sys/src/") {
+                problems.push(format!(
+                    "initrd allowlist: {rel}: {} is source bloat in an initrd image",
+                    file.path
+                ));
+            }
+            if matches!(file.source, crate::image::Source::Rust) {
+                let staged = file.path.rsplit('/').next().unwrap_or(&file.path);
+                if !INITRD_ALLOWLIST.contains(&staged) {
+                    problems.push(format!(
+                        "initrd allowlist: {rel}: stages '{staged}' ({}) — not an early-boot \
+                         allowlisted package",
+                        file.from.as_deref().unwrap_or("unknown")
+                    ));
+                }
+            }
+        }
+        for tree in &manifest.tree {
+            if tree.path == "/sys/src" || tree.path.starts_with("/sys/src/") {
+                problems.push(format!(
+                    "initrd allowlist: {rel}: {} source tree is bloat in an initrd image",
+                    tree.path
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "initrd allowlist: {} problem(s):\n{}",
+        problems.len(),
+        problems.join("\n")
+    )
+    .into())
+}
+
+pub struct PublishReport {
+    pub entries: usize,
+    pub pubkey: [u8; 32],
+    pub out: PathBuf,
+}
+
+pub fn resolve_signing_seed(explicit: Option<&str>) -> Result<[u8; 32]> {
+    if let Some(value) = explicit {
+        return r9_pkgstore::decode_hex32(value.trim())
+            .map_err(|e| format!("pkg-publish: --signing-seed: {e}").into());
+    }
+    if let Ok(value) = std::env::var("R9_PKG_SIGNING_SEED") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return r9_pkgstore::decode_hex32(trimmed)
+                .map_err(|e| format!("pkg-publish: R9_PKG_SIGNING_SEED: {e}").into());
+        }
+    }
+    Ok(blake3_hash(b"r9pkgs local development signing seed"))
+}
+
+/// Build and hash every catalog binary into `venti_dir`, then write a signed
+/// `R9PKG01` index to `out`.
+pub fn publish_index(
+    workspace: &Path,
+    arch: PkgArch,
+    out: &Path,
+    venti_dir: &Path,
+    seed: &[u8; 32],
+    verbose: bool,
+) -> Result<PublishReport> {
+    let build_arch = match arch {
+        PkgArch::Amd64 => Arch::X86_64,
+        PkgArch::Arm64 => Arch::Aarch64,
+    };
+    fs::create_dir_all(venti_dir)
+        .map_err(|e| format!("pkg-publish: {}: {e}", venti_dir.display()))?;
+    let mut cache: BTreeMap<String, (String, [u8; 32])> = BTreeMap::new();
+    let mut entries = Vec::new();
+    for record in catalog() {
+        let layer = if is_initrd_package(record.name) {
+            "initrd"
+        } else if is_source_package(record.name) {
+            "source"
+        } else {
+            "system"
+        };
+        let (version, score, tree_root) = match record.binary_crate {
+            None => (
+                "0.0.0".to_owned(),
+                blake3_hash(format!("source-tree:{}", record.name).as_bytes()),
+                String::new(),
+            ),
+            Some(krate) => {
+                if !cache.contains_key(krate) {
+                    let example = std_build::example_dir(workspace, krate);
+                    if !example.join("Cargo.toml").is_file() {
+                        return Err(format!(
+                            "pkg-publish: package {} needs example crate {krate} at {}",
+                            record.name,
+                            example.display()
+                        )
+                        .into());
+                    }
+                    let elf = std_build::build(workspace, build_arch, krate, verbose)?;
+                    let bytes = fs::read(&elf)
+                        .map_err(|e| format!("pkg-publish: {}: {e}", elf.display()))?;
+                    let score = blake3_hash(&bytes);
+                    let score_hex = encode_hex(&score);
+                    let blob = venti_dir.join(&score_hex);
+                    if !blob.is_file() {
+                        fs::write(&blob, &bytes)
+                            .map_err(|e| format!("pkg-publish: {}: {e}", blob.display()))?;
+                    }
+                    let version = read_cargo_version(&example.join("Cargo.toml"))?;
+                    cache.insert(krate.to_owned(), (version, score));
+                }
+                let (version, score) = cache[krate].clone();
+                (version, score, String::new())
+            }
+        };
+        entries.push(PkgRecord::new(
+            record.name,
+            version,
+            arch,
+            score,
+            layer,
+            record.bins.iter().map(|bin| (*bin).to_owned()).collect(),
+            tree_root,
+        ));
+    }
+    let created_unix = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0)
+        });
+    let index = PkgIndex::new(arch, created_unix, entries)?.signed(seed)?;
+    let text = index.encode()?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("pkg-publish: {}: {e}", parent.display()))?;
+    }
+    fs::write(out, text).map_err(|e| format!("pkg-publish: {}: {e}", out.display()))?;
+    Ok(PublishReport {
+        entries: index.entries.len(),
+        pubkey: r9_pkgstore::public_key_from_seed(seed),
+        out: out.to_path_buf(),
+    })
+}
+
+fn read_cargo_version(path: &Path) -> Result<String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("pkg-publish: {}: {e}", path.display()))?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("version = ") {
+            let version = rest.trim().trim_matches('"');
+            if !version.is_empty() {
+                return Ok(version.to_owned());
+            }
+        }
+    }
+    Err(format!("pkg-publish: {} has no package version", path.display()).into())
+}
+
+fn collect_toml(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_toml(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "toml") {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "r9-xtask-pkgstore-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(path.join("xtask/manifests/arm64")).unwrap();
+        path
+    }
+
+    fn manifest(name: &str, files: &[(&str, &str)]) -> String {
+        let mut out = format!(
+            "schema = 1\narch = \"arm64\"\nimage = \"{name}\"\n"
+        );
+        for (path, from) in files {
+            out.push_str(&format!(
+                "[[file]]\npath = \"{path}\"\nsource = \"rust\"\nfrom = \"{from}\"\nmode = \"0755\"\n\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn initrd_allowlist_accepts_early_boot_and_rejects_desktop_and_source_bloat() {
+        let root = scratch("allow");
+        let dir = root.join("xtask/manifests/arm64");
+        fs::write(
+            dir.join("initrd-net.toml"),
+            manifest(
+                "initrd-net",
+                &[
+                    ("/bin/boot", "target/std/aarch64/boot.elf"),
+                    ("/bin/factotum", "target/std/aarch64/factotum.elf"),
+                ],
+            ),
+        )
+        .unwrap();
+        check_initrd_allowlists(&root).expect("allowlisted initrd");
+
+        fs::write(
+            dir.join("initrd-bad.toml"),
+            manifest(
+                "initrd-bad",
+                &[
+                    ("/bin/boot", "target/std/aarch64/boot.elf"),
+                    ("/bin/rio", "target/std/aarch64/rio.elf"),
+                ],
+            ),
+        )
+        .unwrap();
+        let err = check_initrd_allowlists(&root).unwrap_err().to_string();
+        assert!(err.contains("rio"), "{err}");
+
+        fs::remove_file(dir.join("initrd-bad.toml")).unwrap();
+        fs::create_dir_all(root.join("xtask/manifests")).ok();
+        let mut source_bloat = manifest(
+            "boot-fossil",
+            &[("/bin/boot", "target/std/aarch64/boot.elf")],
+        );
+        source_bloat.push_str(
+            "[[file]]\npath = \"/sys/src/foo.rs\"\nsource = \"workspace\"\n\
+             from = \"xtask/fixtures/root/README.md\"\n",
+        );
+        fs::write(dir.join("boot-fossil.toml"), source_bloat).unwrap();
+        let err = check_initrd_allowlists(&root).unwrap_err().to_string();
+        assert!(err.contains("source bloat"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn signing_seed_requires_strict_32_byte_hex() {
+        let seed = resolve_signing_seed(Some(&"ab".repeat(32))).unwrap();
+        assert_eq!(seed, [0xabu8; 32]);
+        assert!(resolve_signing_seed(Some("not-hex")).is_err());
+        assert!(resolve_signing_seed(Some("abcd")).is_err());
+    }
+
+    #[test]
+    fn initrd_allowlist_is_the_locked_twelve_package_set() {
+        assert_eq!(INITRD_ALLOWLIST.len(), 12);
+        for name in ["boot", "fossilsrv", "ventisrv", "paqfs", "inst"] {
+            assert!(INITRD_ALLOWLIST.contains(&name), "{name}");
+        }
+        assert!(!INITRD_ALLOWLIST.contains(&"rio"));
+        assert!(!INITRD_ALLOWLIST.contains(&"r9-src"));
+    }
+}

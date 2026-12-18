@@ -317,6 +317,27 @@ fn main() {
                     clap::arg!(--verbose "Print commands"),
                 ]),
         )
+        .subcommand(
+            clap::Command::new("pkg-publish")
+                .about("Build and hash every r9pkgs binary into a Venti CAS directory \
+                        and emit a signed R9PKG01 package index")
+                .args(&[
+                    clap::arg!(--arch <arch> "Target architecture")
+                        .value_parser(clap::builder::EnumValueParser::<Arch>::new())
+                        .required(true),
+                    clap::arg!(--out <pkgs_idx> "Signed R9PKG01 index output path (pkgs.idx)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .required(true),
+                    clap::arg!(--"venti-dir" <dir> "Venti CAS content-addressed blob directory")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .required(true),
+                    clap::arg!(--"signing-seed" <hex> "32-byte Ed25519 signing seed (64 hex; \
+                                                       defaults to R9_PKG_SIGNING_SEED or a \
+                                                       documented local development seed)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                    clap::arg!(--verbose "Print commands"),
+                ]),
+        )
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .subcommand(
             clap::Command::new("symbolize")
@@ -433,6 +454,7 @@ fn main() {
         Some(("suite-check", m)) => SuiteCheckStep::new(m).run(),
         Some(("std-upstream-report", m)) => StdUpstreamReportStep::new(m).run(),
         Some(("initrd", m)) => InitrdStep::new(m).run(),
+        Some(("pkg-publish", m)) => PkgPublishStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
         Some(("gate", m)) => gate::GateStep::new(m).run(),
         Some(("symbolize", m)) => SymbolizeStep::new(m).run(),
@@ -3303,6 +3325,7 @@ impl CheckStep {
 
     fn run(self) -> Result<()> {
         xtask::multicall::check(&workspace())?;
+        xtask::pkgstore::check_initrd_allowlists(&workspace())?;
         // To run check for bins and lib we use the default toolchain, which has
         // been set to the OS-independent arch toolchain in each Cargo.toml file.
         // The same applies to tests and benches for non-arch-specific lib packages.
@@ -3618,6 +3641,55 @@ impl InitrdStep {
 
     fn run(self) -> Result<()> {
         assemble_initrd(self.verbose, self.mkpaqfs.as_deref())
+    }
+}
+
+struct PkgPublishStep {
+    arch: Arch,
+    out: PathBuf,
+    venti_dir: PathBuf,
+    signing_seed: Option<String>,
+    verbose: bool,
+}
+
+impl PkgPublishStep {
+    fn new(matches: &clap::ArgMatches) -> Self {
+        Self {
+            arch: Arch::from(matches),
+            out: PathBuf::from(matches.get_one::<String>("out").cloned().unwrap_or_default()),
+            venti_dir: PathBuf::from(
+                matches.get_one::<String>("venti-dir").cloned().unwrap_or_default(),
+            ),
+            signing_seed: matches.get_one::<String>("signing-seed").cloned(),
+            verbose: verbose(matches),
+        }
+    }
+
+    fn run(self) -> Result<()> {
+        let arch = match self.arch {
+            Arch::X86_64 => xtask::pkgstore::PkgArch::Amd64,
+            Arch::Aarch64 => xtask::pkgstore::PkgArch::Arm64,
+            Arch::Riscv64 => {
+                return Err("pkg-publish: riscv64 has no r9pkgs architecture (amd64 or arm64)".into());
+            }
+        };
+        let seed = xtask::pkgstore::resolve_signing_seed(self.signing_seed.as_deref())?;
+        let report = xtask::pkgstore::publish_index(
+            &workspace(),
+            arch,
+            &self.out,
+            &self.venti_dir,
+            &seed,
+            self.verbose,
+        )?;
+        println!(
+            "pkg-publish: {} entries -> {} (venti {}), pubkey={}",
+            report.entries,
+            report.out.display(),
+            self.venti_dir.display(),
+            xtask::pkgstore::encode_hex(&report.pubkey),
+        );
+        Ok(())
     }
 }
 

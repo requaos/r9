@@ -1,0 +1,17 @@
+[package]
+name = "r9-pkgstore"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Signed Venti R9PKG01 package store codec and deterministic generation package resolver"
+
+# Standalone workspace — shared by xtask and the r9-rebuild realizer.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../crypto" }
+r9-nixcfg = { path = "../r9-nixcfg" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

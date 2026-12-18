@@ -9,6 +9,7 @@ pub mod miri;
 pub mod mkpaqfs;
 pub mod multicall;
 pub mod overlay_lints;
+pub mod pkgstore;
 pub mod rforkh;
 pub mod std_build;
 pub mod std_overlay;

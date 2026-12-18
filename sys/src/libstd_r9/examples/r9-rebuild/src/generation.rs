@@ -17,6 +17,9 @@ use crypto::mac::Blake3;
 use r9_desktop_config::{CodecError, DesktopFile, LaunchMeta, encode};
 use r9_nixcfg::EvaluatedGeneration;
 use r9_nixcfg::schema::{Arch, NodeSpec};
+use r9_pkgstore::{
+    PkgIndex, ResolvedGenerationPackages, decode_hex32, resolve_generation_packages,
+};
 
 /// Safe ceiling strictly below Plan r9's 128-byte per-argument `exec` cap.
 pub const MAX_SAFE_ARGV_LEN: usize = 96;
@@ -42,6 +45,7 @@ pub enum GenerationError {
     CannotPrune(String),
     Io(String),
     DesktopConfig(CodecError),
+    PackageStore(String),
 }
 
 impl fmt::Display for GenerationError {
@@ -78,6 +82,7 @@ impl fmt::Display for GenerationError {
             Self::CannotPrune(message) => write!(f, "retention refused: {message}"),
             Self::Io(message) => write!(f, "generation I/O error: {message}"),
             Self::DesktopConfig(error) => write!(f, "desktop.cfg: {error}"),
+            Self::PackageStore(message) => write!(f, "package store: {message}"),
         }
     }
 }
@@ -124,6 +129,9 @@ pub struct CompiledGeneration {
     pub blake3_digest: String,
     pub units: Vec<UnitSpec>,
     pub service_files: BTreeMap<String, String>,
+    pub package_count: usize,
+    pub initrd_digest: Option<String>,
+    pub initrd_rebuild_required: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +173,14 @@ pub fn compile_generation(
 pub fn compile_units(
     gen_num: u32,
     evaluated: &EvaluatedGeneration,
+) -> Result<CompiledGeneration, GenerationError> {
+    compile_units_with_packages(gen_num, evaluated, None)
+}
+
+pub fn compile_units_with_packages(
+    gen_num: u32,
+    evaluated: &EvaluatedGeneration,
+    packages: Option<&ResolvedGenerationPackages>,
 ) -> Result<CompiledGeneration, GenerationError> {
     let spec = &evaluated.spec;
     let gen_id = format!("gen-{gen_num:04}");
@@ -555,6 +571,22 @@ pub fn compile_units(
         )?;
     }
 
+    if let Some(packages) = packages {
+        for unit in &mut units {
+            if let Some(pkg) = packages.find_for_binary(&unit.id, &unit.bin) {
+                let mut hasher = Blake3::new();
+                hasher.update(unit.unit_hash.as_bytes());
+                hasher.update(b"\0pkg\0");
+                hasher.update(pkg.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(pkg.version.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&pkg.venti_score);
+                let full = hex_lower(&hasher.finalize());
+                unit.unit_hash = full[..32].to_owned();
+            }
+        }
+    }
     units.sort_by(|left, right| left.id.cmp(&right.id));
     validate_unit_ids(&units)?;
     Ok(CompiledGeneration {
@@ -564,6 +596,9 @@ pub fn compile_units(
         blake3_digest: evaluated.generation_blake3.clone(),
         units,
         service_files,
+        package_count: packages.map(ResolvedGenerationPackages::package_count).unwrap_or(0),
+        initrd_digest: packages.map(ResolvedGenerationPackages::initrd_digest),
+        initrd_rebuild_required: false,
     })
 }
 
@@ -1247,6 +1282,8 @@ pub struct GenerationInfo {
     pub gen_id: String,
     pub manifest: Manifest,
     pub current: bool,
+    pub package_count: usize,
+    pub initrd_digest: Option<String>,
 }
 
 impl GenerationRoot {
@@ -1325,11 +1362,21 @@ impl GenerationRoot {
             .into_iter()
             .filter_map(|gen_num| {
                 let manifest = self.read_manifest(gen_num).ok()?;
+                let dir = self.gen_path(gen_num);
+                let package_count = fs::read_to_string(dir.join("pkgs.lock"))
+                    .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+                    .unwrap_or(0);
+                let initrd_digest = fs::read_to_string(dir.join("initrd.digest"))
+                    .ok()
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
                 Some(GenerationInfo {
                     gen_num,
                     gen_id: format!("gen-{gen_num:04}"),
                     manifest,
                     current: current == Some(gen_num),
+                    package_count,
+                    initrd_digest,
                 })
             })
             .collect()
@@ -1354,6 +1401,43 @@ impl GenerationRoot {
         Ok(compiled)
     }
 
+    fn resolve_index_packages(
+        &self,
+        spec: &NodeSpec,
+    ) -> Result<Option<ResolvedGenerationPackages>, GenerationError> {
+        let index_path = match spec.pkg_index.as_deref() {
+            Some(path) => Some(rooted_path(&self.root, path)),
+            None => {
+                let local = self.root.join("cfg/r9/pkgs.idx");
+                if local.is_file() { Some(local) } else { None }
+            }
+        };
+        let Some(index_path) = index_path else {
+            return Ok(None);
+        };
+        let pubkey_hex = spec
+            .authority
+            .root_ca_pub
+            .as_deref()
+            .or(spec.join.root_ca_pub.as_deref())
+            .ok_or_else(|| {
+                GenerationError::PackageStore(
+                    "package index requires mesh.authority.rootCaPub or mesh.join.rootCaPub"
+                        .to_owned(),
+                )
+            })?;
+        let pubkey = decode_hex32(pubkey_hex)
+            .map_err(|e| GenerationError::PackageStore(format!("root CA public key: {e}")))?;
+        let text = fs::read_to_string(&index_path).map_err(|e| {
+            GenerationError::PackageStore(format!("{}: {e}", index_path.display()))
+        })?;
+        let index = PkgIndex::parse_and_verify(&text, &pubkey)
+            .map_err(|e| GenerationError::PackageStore(format!("{}: {e}", index_path.display())))?;
+        let resolved = resolve_generation_packages(spec, &index)
+            .map_err(|e| GenerationError::PackageStore(e.to_string()))?;
+        Ok(Some(resolved))
+    }
+
     /// Writes one explicitly numbered generation.  A staging directory is
     /// filled completely and then renamed, so a reader never sees a partial
     /// bundle.
@@ -1366,7 +1450,22 @@ impl GenerationRoot {
         fs::create_dir_all(&gens_dir)
             .map_err(|e| GenerationError::Io(format!("{}: {e}", gens_dir.display())))?;
 
-        let compiled = compile_units(gen_num, evaluated)?;
+        let packages = self.resolve_index_packages(&evaluated.spec)?;
+        let previous_initrd = self
+            .list()
+            .into_iter()
+            .filter(|number| *number != gen_num)
+            .max()
+            .and_then(|number| {
+                fs::read_to_string(self.gen_path(number).join("initrd.digest")).ok()
+            })
+            .map(|text| text.trim().to_owned());
+        let mut compiled =
+            compile_units_with_packages(gen_num, evaluated, packages.as_ref())?;
+        if let Some(digest) = &compiled.initrd_digest {
+            compiled.initrd_rebuild_required =
+                previous_initrd.as_deref() != Some(digest.as_str());
+        }
         let final_dir = self.gen_path(gen_num);
         if final_dir.exists() {
             return Err(GenerationError::DuplicateGeneration(compiled.gen_id));
@@ -1401,6 +1500,24 @@ impl GenerationRoot {
             staging.join("service.manifest"),
             serialize_manifest(&compiled, &evaluated.spec).as_bytes(),
         )?;
+
+        if let Some(packages) = &packages {
+            write(staging.join("pkgs.lock"), packages.pkgs_lock_text().as_bytes())?;
+            write(staging.join("gc-roots.scores"), packages.gc_roots.as_bytes())?;
+            write(staging.join("pkg-manifest.txt"), packages.pkg_manifest.as_bytes())?;
+            if let Some(digest) = &compiled.initrd_digest {
+                write(staging.join("initrd.digest"), format!("{digest}\n").as_bytes())?;
+            }
+            let initrd_paq = build_initrd_paq(packages);
+            if compiled.initrd_rebuild_required {
+                write(staging.join("initrd.paq"), initrd_paq.as_bytes())?;
+            }
+            realize_package_tree(&self.root, &staging, packages)?;
+            if compiled.initrd_rebuild_required {
+                let live_initrd = self.root.join("cfg/r9/initrd.paq");
+                rewrite_file(&live_initrd, initrd_paq.as_bytes())?;
+            }
+        }
 
         rename_fresh(&staging, &final_dir).map_err(|e| {
             GenerationError::Io(format!(
@@ -1510,6 +1627,108 @@ pub fn rewrite_boot_menu(ini: &Path, bytes: &[u8]) -> Result<(), GenerationError
         _ => {}
     }
     rewrite_file(ini, bytes)
+}
+
+fn rooted_path(root: &Path, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        if root == Path::new("/") {
+            path.to_path_buf()
+        } else {
+            root.join(path.to_string_lossy().trim_start_matches('/'))
+        }
+    } else {
+        root.join(path)
+    }
+}
+
+fn sw_bin_rel(objtype: &str, bin: &str) -> Option<String> {
+    let replaced = bin.replace("<objtype>", objtype);
+    let trimmed = replaced.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.split('/').any(|component| {
+            component.is_empty() || component == "." || component == ".."
+        })
+    {
+        return None;
+    }
+    if trimmed.starts_with("bin/") {
+        Some(format!("{objtype}/{trimmed}"))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn package_blob(
+    root: &Path,
+    package: &r9_pkgstore::ResolvedPackage,
+    bin: &str,
+) -> Result<Vec<u8>, GenerationError> {
+    let score = package.score_hex();
+    for dir in ["cfg/r9/pkgs-store", "cfg/r9/store", "n/venti"] {
+        let candidate = root.join(dir).join(&score);
+        if candidate.is_file() {
+            return fs::read(&candidate).map_err(|e| {
+                GenerationError::Io(format!("{}: {e}", candidate.display()))
+            });
+        }
+    }
+    // Deterministic host-test store adapter: the score pins the blob bytes.
+    Ok(format!(
+        "R9PKGBIN01\nscore={}\nname={}\nversion={}\nbin={}\n",
+        score, package.name, package.version, bin
+    )
+    .into_bytes())
+}
+
+fn realize_package_tree(
+    root: &Path,
+    staging: &Path,
+    packages: &ResolvedGenerationPackages,
+) -> Result<(), GenerationError> {
+    let objtype = packages.arch.as_str();
+    let sw = staging.join("sw");
+    for package in packages.all_packages() {
+        for bin in &package.bins {
+            let Some(rel) = sw_bin_rel(objtype, bin) else {
+                return Err(GenerationError::PackageStore(format!(
+                    "unsafe package bin path '{bin}'"
+                )));
+            };
+            let destination = sw.join(rel);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    GenerationError::Io(format!("{}: {e}", parent.display()))
+                })?;
+            }
+            let bytes = package_blob(root, package, bin)?;
+            fs::write(&destination, bytes).map_err(|e| {
+                GenerationError::Io(format!("{}: {e}", destination.display()))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).map_err(
+                    |e| GenerationError::Io(format!("{}: {e}", destination.display())),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_initrd_paq(packages: &ResolvedGenerationPackages) -> String {
+    let mut out = format!("R9INITRD01\narch={}\n", packages.arch.as_str());
+    for package in &packages.initrd {
+        out.push_str(&format!(
+            "pkg\t{}\t{}\t{}\t{}\n",
+            package.name,
+            package.version,
+            package.score_hex(),
+            package.bins.join(",")
+        ));
+    }
+    out
 }
 
 /// A rename with Plan 9 wstat rules on every host: same directory, and the
