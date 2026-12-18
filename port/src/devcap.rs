@@ -61,16 +61,18 @@ const QHASH: u64 = 1;
 const QUSE: u64 = 2;
 const QREVOKE: u64 = 3;
 const QSESSIONS: u64 = 4;
+const QVIEW: u64 = 5;
 const PRINCIPAL_POST: &[u8] = b"principal";
 const EREVOKEPERM: &str = "devcap: revoke requires self logout or an unbound hostowner";
 
 /// The dirtab (donor capdir — caphash MUST be last for capremove's
 /// shrink): "." DMDIR|0500, capuse 0222, caphash 0200.
-const DIRTAB: [(&[u8], u64, u32); 5] = [
+const DIRTAB: [(&[u8], u64, u32); 6] = [
     (b".", QDIR, 0x8000_0000 | 0o500),
     (b"capuse", QUSE, 0o222),
     (b"revoke", QREVOKE, 0o222),
     (b"sessions", QSESSIONS, 0o666),
+    (b"view", QVIEW, 0o666),
     (b"caphash", QHASH, 0o200),
 ];
 
@@ -237,7 +239,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         }
     } else if c.qid.path == QHASH && !crate::devcons::iseve()? {
         return Err("devcap: caphash requires the hostowner");
-    } else if c.qid.path == QSESSIONS {
+    } else if matches!(c.qid.path,QSESSIONS|QVIEW) {
         if !matches!(mode, OREAD | crate::dat::OWRITE) {return Err("devcap: invalid sessions mode")}
         principal::self_logout()?;
     } else if c.qid.path == QREVOKE {
@@ -307,6 +309,10 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
                 principal::posted(bytes).map_err(CapErr::Static)?;
             }
             addcap(hash, block.map(Arc::from));
+            Ok(buf.len() as u64)
+        }
+        QVIEW => {
+            principal::write_view(buf).map_err(CapErr::Static)?;
             Ok(buf.len() as u64)
         }
         QSESSIONS => {
@@ -390,6 +396,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
 /// only the caller's own sessions are readable. Hashes are never returned.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     match c.qid.path {
+        QVIEW => principal::read_view(buf),
         QSESSIONS => {
             let data=principal::listing()?;
             let off=if offset == u64::MAX { c.offset } else { offset };

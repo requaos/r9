@@ -13,6 +13,10 @@ use ds::slab::chunked::ChunkedSlab;
 
 use crate::Result;
 mod resume;
+mod view;
+pub(crate) use view::{read_view, write_view};
+#[cfg(test)]
+pub(crate) use view::write_for;
 pub use resume::{ChecksumResume, checksum_resume, take_resume};
 pub(crate) use resume::posted;
 use crate::mcslock::{Lock, LockNode};
@@ -88,6 +92,7 @@ pub struct SessionInfo {
 }
 
 struct Instance {
+    view: view::Port,
     resume: Option<ChecksumResume>,
     principal: Principal,
     block: Arc<[u8]>,
@@ -142,6 +147,7 @@ impl Table {
         let mut pids = RoaringBitmap::new();
         pids.insert(pid);
         let instance = Instance {
+            view: view::Port::default(),
             principal: p,
             block,
             pids,
@@ -162,6 +168,7 @@ impl Table {
         while let Some(parent) = pending.pop() {
             for (_, inst) in self.instances.iter_mut() {
                 if inst.viewer == Some(parent) {
+                    inst.view.clear();
                     pending.push(inst.principal.sid);
                     inst.viewer = None;
                     inst.display = None;
@@ -174,10 +181,19 @@ impl Table {
     fn leave(&mut self, pid: u32) {
         let Some(i) = self.find(pid) else { return };
         self.members.remove(pid);
+        let mut lost=None;
         let empty = self.instances.get_mut(i).is_some_and(|inst| {
+            if inst.view.owner == Some(pid) {
+                inst.view = view::Port::default();
+                inst.viewer = None;
+                inst.display = None;
+                inst.generation = inst.generation.saturating_add(1);
+                lost=Some(inst.principal.sid);
+            }
             inst.pids.remove(pid);
             inst.pids.is_empty()
         });
+        if let Some(sid)=lost {self.detach_tree(sid);}
         if empty {
             let inst = self.instances.take(i).expect("last session member");
             self.detach_tree(inst.principal.sid);
@@ -308,6 +324,7 @@ pub fn set_display(expected: SessionInfo, display: Option<DisplayMode>) -> Resul
         _ => (),
     }
     target.generation = target.generation.checked_add(1).ok_or(ESTALE)?;
+    target.view.clear();
     target.display = display;
     target.viewer = display.map(|_| owner.sid);
     let next = target.info();
@@ -378,6 +395,7 @@ pub(crate) fn revoke(sel: &Selector, mut kill: impl FnMut(u64) -> Result<()>) ->
         for (_, inst) in t.instances.iter_mut() {
             if !inst.revoked && sel.matches(&inst.principal) {
                 inst.revoked = true;
+                inst.view.clear();
                 inst.display = None;
                 inst.viewer = None;
                 closed.push(inst.principal.sid);

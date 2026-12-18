@@ -271,6 +271,43 @@ fn session_id_is_mandatory_and_cannot_join_an_existing_login() {
 }
 
 #[test]
+fn view_mailbox_requires_the_owning_compositor_and_current_generation() {
+    let _guard = ready();
+    let mut buf = [0; 512];
+    assert!(write_view(b"serve").is_err());
+    grant(42, first()).unwrap();
+    write_view(b"serve").unwrap();
+    assert!(write_view(b"serve").is_err());
+    assert!(write_view(b"publish 1 00112233445566778899aabbccddeeff").is_err());
+    let original = sessions().unwrap()[0];
+    let detached = set_display(original, None).unwrap();
+    fork(42, 43).unwrap();
+    exit(42);
+    grant(42, second()).unwrap();
+    assert!(read_view(&mut buf).is_err());
+    write_view(b"serve").unwrap();
+    let sid = "01010101010101010101010101010101";
+    let guest = sessions().unwrap().into_iter().find(|s| s.sid == detached.sid).unwrap();
+    let window = set_display(guest, Some(DisplayMode::Window)).unwrap();
+    let send = format!("send {sid} {} key 65", window.generation);
+    assert!(write_view(send.as_bytes()).is_err());
+    write_for(43, b"serve").unwrap();
+    let offer = format!("offer {sid} {} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", window.generation);
+    assert!(write_for(43, offer.as_bytes()).is_err());
+    write_view(offer.as_bytes()).unwrap();
+    assert!(write_view(send.as_bytes()).is_err());
+    write_for(43, format!("ready {}", window.generation).as_bytes()).unwrap();
+    write_view(send.as_bytes()).unwrap();
+    let len = read_view(&mut buf).unwrap() as usize;
+    assert!(std::str::from_utf8(&buf[..len]).unwrap().contains("window ready"));
+    set_display(window, None).unwrap();
+    assert!(write_view(send.as_bytes()).is_err());
+    let len = read_view(&mut buf).unwrap() as usize;
+    assert_eq!(&buf[..len], b"self 1 local -\n");
+    reset();
+}
+
+#[test]
 fn two_logins_share_a_cert_but_not_lifetime_or_display() {
     let _g = ready();
     grant(42, first()).unwrap();
