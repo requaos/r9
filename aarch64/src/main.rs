@@ -538,7 +538,10 @@ pub extern "C" fn main9(dtb_va: usize) {
         // DIST-16: the sealed-frame demand pager on two real kernel frames —
         // stage two sealed BulkPage pages, fault one (ChaCha20 counter
         // 1 + 64i, hot line + non-temporal stream, NEON scrub), then drain
-        // the other under its retiring generation.
+        // the other under its retiring generation.  Exec profiles only, as
+        // on x86_64: a non-exec boot unmasks IRQs just above, and the
+        // commit's kernel SIMD section must not run interruptible.
+        #[cfg(dev_exec)]
         {
             let c0 = crate::pagealloc::allocate_physpage()
                 .expect("bulkpage: no frame for the pager self-test");
