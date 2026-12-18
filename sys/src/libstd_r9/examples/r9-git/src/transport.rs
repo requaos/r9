@@ -346,10 +346,10 @@ fn http_upload_pack(
         if len < 4 {
             pos += 4;
             if len == 0 {
-                if lines.is_empty() {
-                    continue;
+                if lines.iter().any(|l: &Vec<u8>| !l.starts_with(b"#")) {
+                    break;
                 }
-                break;
+                continue;
             }
             continue;
         }

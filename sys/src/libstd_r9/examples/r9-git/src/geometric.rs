@@ -63,7 +63,6 @@ pub fn plan_geometric_repack(
     packs: &[PackSummary],
     factor: u64,
 ) -> GeometricPlan {
-    let factor = factor.max(2);
     let mut sorted: Vec<PackSummary> = packs.to_vec();
     sorted.sort_by(|a, b| {
         a.object_count

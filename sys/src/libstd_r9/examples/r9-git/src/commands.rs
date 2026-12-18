@@ -1300,13 +1300,28 @@ pub fn cmd_gc(repo: &Repository, args: &[String], is_repack: bool) -> Result<(),
     let mut aggressive = false;
     let mut full = false;
     let mut stats = false;
-    for a in args {
+    let mut ai = 0usize;
+    while ai < args.len() {
+        let a = &args[ai];
         match a.as_str() {
             "--stats" => stats = true,
             "--force-full-repack" => force = true,
             "--aggressive" => aggressive = true,
             "--full" | "--all" => full = true,
-            "--geometric" => factor = 2,
+            "--geometric" => {
+                factor = 2;
+                if let Some(next) = args.get(ai + 1) {
+                    if next.chars().all(|c| c.is_ascii_digit()) && !next.is_empty() {
+                        factor = next
+                            .parse()
+                            .map_err(|_| format!("invalid --geometric factor {next:?}"))?;
+                        ai += 1;
+                    }
+                }
+                if factor < 2 {
+                    return Err("geometric factor must be at least 2".to_string());
+                }
+            }
             s if s.starts_with("--geometric=") => {
                 let v = &s["--geometric=".len()..];
                 factor = v.parse().map_err(|_| format!("invalid --geometric factor {v:?}"))?;
@@ -1315,8 +1330,14 @@ pub fn cmd_gc(repo: &Repository, args: &[String], is_repack: bool) -> Result<(),
                 }
             }
             "--quiet" | "-q" => {}
-            other => return Err(format!("unknown {} option {other}", if is_repack { "repack" } else { "gc" })),
+            other => {
+                return Err(format!(
+                    "unknown {} option {other}",
+                    if is_repack { "repack" } else { "gc" }
+                ))
+            }
         }
+        ai += 1;
     }
     if (aggressive || full) && !force {
         return Err(
@@ -1614,8 +1635,8 @@ pub fn cmd_worktree(repo: &Repository, args: &[String]) -> Result<(), String> {
                     let p = ent.path();
                     let gitfile = p.join("gitdir");
                     if let Ok(text) = fs::read_to_string(&gitfile) {
-                        let path = text.trim().trim_end_matches("/.git").to_string();
-                        println!("{path}");
+                        let path = text.trim().trim_end_matches("/.git");
+                        println!("{}", normalize_path(Path::new(path)).display());
                     }
                 }
             }

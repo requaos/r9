@@ -2,7 +2,7 @@
 //!
 //! Every base pack access goes through [`PagedFile::read_exact_at`], which
 //! positions the descriptor explicitly and reads whole 64 KiB pages into a
-//! bounded LRU cache. No `mmap` is used and no pack is slurped into memory.
+//! bounded LRU cache. No memory mapping is used and no pack is slurped into memory.
 
 #![forbid(unsafe_code)]
 
@@ -51,6 +51,21 @@ impl PagedFile {
     /// Open with the default 16 MiB (256 page) cache.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::open_with_cache_mib(path, DEFAULT_CACHE_MIB)
+    }
+
+    /// Alias for [`open_with_cache_mib`](Self::open_with_cache_mib).
+    pub fn new(path: impl AsRef<Path>, cache_mib: u64) -> io::Result<Self> {
+        Self::open_with_cache_mib(path, cache_mib)
+    }
+
+    /// Alias for [`open_with_cache_mib`](Self::open_with_cache_mib).
+    pub fn with_cache_mib(path: impl AsRef<Path>, cache_mib: u64) -> io::Result<Self> {
+        Self::open_with_cache_mib(path, cache_mib)
+    }
+
+    /// Alias for [`open_with_cache_bytes`](Self::open_with_cache_bytes).
+    pub fn with_cache_bytes(path: impl AsRef<Path>, cache_bytes: usize) -> io::Result<Self> {
+        Self::open_with_cache_bytes(path, cache_bytes)
     }
 
     /// Open with a cache bounded to `cache_mib` MiB (at least one 64 KiB page).

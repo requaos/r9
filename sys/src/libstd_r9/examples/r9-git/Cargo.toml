@@ -42,6 +42,7 @@ blake3 = { version = "=1.8.7", default-features = false, features = [
 # bindings for non-r9 targets into the lockfile.
 [patch.crates-io]
 cpufeatures = { path = "vendor/cpufeatures" }
+cpufeatures-0-3 = { path = "vendor/cpufeatures-0.3", package = "cpufeatures" }
 
 [profile.dev]
 panic = "abort"
