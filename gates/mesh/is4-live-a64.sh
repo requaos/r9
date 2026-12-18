@@ -54,6 +54,10 @@ fdtput -t x "$R9_DTB" /chosen linux,initrd-end 0 "$(printf '%x' "$((0x48000000 +
 fdtput -t s "$R9_DTB" /chosen bootargs debug=proc
 boots=(1 2)
 if [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then boots+=(3 4); fi
+if [ "${R9_IS4_NATIVE:-0}" = 1 ]; then
+    [ "${R9_IS4_DEPLOY:-0}" = 1 ] || { echo 'native requires R9_IS4_DEPLOY=1' >&2; exit 1; }
+    boots+=(5)
+fi
 for boot in "${boots[@]}"; do
     R9_BOOT=$boot R9_LOG="$out/boot-$boot.log" expect gates/mesh/is4-live.expect
 done

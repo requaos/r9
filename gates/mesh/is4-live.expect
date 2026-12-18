@@ -71,6 +71,18 @@ if {$env(R9_BOOT) >= 3} {
     send "/arm64/bin/is4live deploy setup\r"
     stage publication {is4deploy: publication ready}
     stage setup {\n% }
+    if {$env(R9_BOOT) == 5} {
+        send "/arm64/bin/is4live deploy listen native &\r"
+        stage native-listener {mesh: announce ok}
+        send "/arm64/bin/is4live deploy dial native &\r"
+        stage native-read {is4deploy: native sealed read ok}
+        publish
+        stage native-close {is4deploy: native export stopped}
+        stage native-server {is4deploy: native server done}
+        stage native-revoke {is4deploy: native revoked read refused}
+        stage native-client {is4deploy: native client done}
+        finish 0
+    }
     if {$env(R9_BOOT) == 4} {
         publish
         stage cold-publication {\n% }

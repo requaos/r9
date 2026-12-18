@@ -33,7 +33,7 @@ fn service_account() {
 }
 
 fn launch(service: &str, server: bool) {
-    assert!(matches!(service, "cpu" | "import"));
+    assert!(matches!(service, "cpu" | "import" | "native"));
     let role = if server { "server" } else { "client" };
     let mut child = Command::new("/bin/rc")
         .arg(format!("/is4/{service}-{role}.rc"))
@@ -112,6 +112,30 @@ fn read_export(user: &str, tree: &str, refusal: Option<&str>) {
 pub fn run(args: &[String]) {
     match args[0].as_str() {
         "setup" => setup(),
+        "native-server" => {
+            let mut ctl = fs::OpenOptions::new().write(true).open("#m/ctl").unwrap();
+            let cmd = format!(
+                "export-v2 17012 import /mnt/factotum/rpc ada {WIDE} 1 /tmp/public /tmp/current /is4/witness.pub"
+            );
+            assert!(ctl.write_all(cmd.as_bytes()).is_err());
+            assert_ne!(fs::read("/tmp/current").unwrap(), fs::read("/is4/old.ack").unwrap());
+            println!("is4deploy: native export stopped");
+        }
+        "native-client" => {
+            service_account();
+            let mut ctl = fs::OpenOptions::new().write(true).open("#m/ctl").unwrap();
+            ctl.write_all(b"mount-v2 17012 import /mnt/factotum/rpc ada 127.0.0.1 /n").unwrap();
+            assert_eq!(fs::read("/n/probe").unwrap(), b"is4-export\n");
+            assert!(fs::read("/n/lib/namespace").is_err());
+            println!("is4deploy: native sealed read ok");
+            let old = fs::read("/is4/old.ack").unwrap();
+            while fs::read("/tmp/current").unwrap() == old {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert!(fs::read("/n/probe").is_err());
+            println!("is4deploy: native revoked read refused");
+        }
         "seat" => {
             let service = &args[1];
             assert!(matches!(service.as_str(), "cpu" | "import"));

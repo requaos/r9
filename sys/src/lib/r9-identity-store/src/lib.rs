@@ -2,6 +2,10 @@
 //! See IS4-PUBLICATION.md for the trusted clock, checkpoint and filesystem contract.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "host"), no_std)]
+
+extern crate alloc;
+use alloc::vec;
 
 mod current;
 pub use current::{Authorized, Current, Source};
@@ -31,10 +35,11 @@ use std::{
 use storage::{CRL, Directory, PAIR};
 
 pub type Digest = [u8; 32];
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Debug)]
 pub enum Error {
+    #[cfg(feature = "host")]
     Io(std::io::Error),
     Busy,
     Corrupt,
@@ -51,6 +56,7 @@ pub enum Error {
     Crl(CrlError),
 }
 
+#[cfg(feature = "host")]
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -458,7 +464,7 @@ impl PinHistory {
             if pin.domain != first.domain
                 || pin.key.issuer_id != first.key.issuer_id
                 || pin.key.ed25519_pub == [0; 32]
-                || std::mem::replace(&mut seen[usize::from(pin.key.kid.get())], true)
+                || core::mem::replace(&mut seen[usize::from(pin.key.kid.get())], true)
             {
                 return Err(Error::Pin);
             }

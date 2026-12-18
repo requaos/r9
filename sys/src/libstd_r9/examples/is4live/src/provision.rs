@@ -36,7 +36,15 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
         ParsedCredential::new(BundledCertificate::sign(fields, grants, &signing).unwrap(), None)
             .unwrap()
     };
-    let user = cert(WIDE, Subject::User(uid), CLIENT, &groups);
+    let mut granted = groups.clone();
+    if std::env::var("R9_IS4_NATIVE").as_deref() == Ok("1") {
+        // Force multiple auth-fid and agent transfers without expanding the local allowlist.
+        let mut ids = vec![64, IMPORT];
+        ids.extend((1..=5000).map(|i| IMPORT + i * 32));
+        granted = IdSet64::from_sorted_unique(&ids).unwrap();
+        assert!(granted.encoded_len().unwrap() > 8192);
+    }
+    let user = cert(WIDE, Subject::User(uid), CLIENT, &granted);
     save("user.cred", &user.to_bytes().unwrap());
     let node = cert(1, Subject::Node, SERVER, &IdSet64::new()).to_bytes().unwrap();
     save("node.cred", &node);
@@ -66,6 +74,12 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
                 "{service} {role} {service} {DOMAIN} 1 {view} /is4/witness.pub /is4/node.digest\n"
             );
             save(&format!("{name}.conf"), config.as_bytes());
+            if service == "import" {
+                let native = format!(
+                    "/bin/factotum -2 /is4/{name}.conf -m /mnt && exec /bin/is4live deploy native-{role}\n"
+                );
+                save(&format!("native-{role}.rc"), native.as_bytes());
+            }
             save(
                 &format!("{name}.rc"),
                 format!("/bin/factotum -2 /is4/{name}.conf -m /mnt && exec {cmd}\n").as_bytes(),
