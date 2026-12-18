@@ -1,0 +1,901 @@
+# r9 Stage-0B rustc patch 0002: r9 pipe proc-macros (no dlopen, no .so).
+#
+# Pinned upstream: rust-lang/rust @ 842bd5be253e17831e318fdbd9d01d716557cc75
+#                  (rustc 1.95.0-nightly, 2026-01-29; tag-equivalent nightly-2026-01-29)
+# Apply after 0001-host-triples-r9.patch from a rustc checkout root:
+#   git apply -p1 tools/r9-toolchain/patches/rustc/0002-pipe-procmacro-r9.patch
+#
+# On target_os = "r9" rustc_metadata no longer dlopens a proc-macro dylib and
+# no longer compiles or links libloading.  Instead it locates a static ELF64
+# proc-macro server beside the proc-macro crate's metadata/dylib path
+# (`<artifact>.r9pm`, e.g. libfoo-HASH.rmeta -> libfoo-HASH.r9pm, or the same
+# stem without its extension) and rustc_expand drives it over stdin/stdout
+# pipes using the r9-procmacro-srv protocol in
+# tools/r9-toolchain/crates/r9-procmacro-srv/:
+#   4-byte big-endian payload length + payload of big-endian tags, integers
+#   and u32-length-prefixed UTF-8 strings; VersionCheck/ListMacros/
+#   ExpandDerive/ExpandAttr/ExpandFnLike/Shutdown and their responses.
+# Macro names/kinds/helper attributes come from the proc-macro crate's rmeta,
+# token streams are rendered with pprust and re-lexed with source_str_to_stream,
+# and expansions return full source items/code as the protocol specifies.
+# `load_symbol_from_dylib` is a no-dlopen stub on r9; codegen backends are
+# expected to be linked statically rather than hot-plugged from a dylib.
+diff --git a/compiler/rustc_expand/src/lib.rs b/compiler/rustc_expand/src/lib.rs
+index 89540a9a..cde76e45 100644
+--- a/compiler/rustc_expand/src/lib.rs
++++ b/compiler/rustc_expand/src/lib.rs
+@@ -13,6 +13,8 @@
+ mod errors;
+ mod mbe;
+ mod placeholders;
++#[cfg(target_os = "r9")]
++mod proc_macro_pipe;
+ mod proc_macro_server;
+ mod stats;
+ 
+diff --git a/compiler/rustc_expand/src/proc_macro.rs b/compiler/rustc_expand/src/proc_macro.rs
+index ea63ff7b..e05aa1cc 100644
+--- a/compiler/rustc_expand/src/proc_macro.rs
++++ b/compiler/rustc_expand/src/proc_macro.rs
+@@ -285,3 +285,168 @@ fn with<F, R>(f: F) -> R
+ // When we invoke a query to expand a derive proc macro, we need to provide it with the expansion
+ // context and derive Client. We do that using a thread-local.
+ scoped_tls::scoped_thread_local!(static DERIVE_EXPAND_CTX: QueryDeriveExpandCtx);
++
++#[cfg(target_os = "r9")]
++pub use r9::{AttrPipeProcMacro, BangPipeProcMacro, DerivePipeProcMacro};
++#[cfg(target_os = "r9")]
++pub use crate::proc_macro_pipe::PipeProcMacroServer;
++
++#[cfg(target_os = "r9")]
++mod r9 {
++    use std::sync::Arc;
++
++    use rustc_ast as ast;
++    use rustc_ast::tokenstream::TokenStream;
++    use rustc_ast_pretty::pprust;
++    use rustc_errors::ErrorGuaranteed;
++    use rustc_parse::parser::{AllowConstBlockItems, ForceCollect, Parser};
++    use rustc_parse::{source_str_to_stream, unwrap_or_emit_fatal};
++    use rustc_span::{FileName, Span};
++
++    use crate::base::{self, Annotatable, ExpandResult, ExtCtxt, MultiItemModifier};
++    use crate::errors;
++    use crate::proc_macro_pipe::PipeProcMacroServer;
++
++    fn parse_stream(ecx: &ExtCtxt<'_>, code: String, span: Span) -> TokenStream {
++        let file_name = FileName::proc_macro_source_code(&code);
++        unwrap_or_emit_fatal(source_str_to_stream(
++            &ecx.sess.psess,
++            file_name,
++            code,
++            Some(span),
++        ))
++    }
++
++    pub struct BangPipeProcMacro {
++        server: Arc<PipeProcMacroServer>,
++        name: String,
++    }
++
++    impl BangPipeProcMacro {
++        pub fn new(server: Arc<PipeProcMacroServer>, name: impl Into<String>) -> Self {
++            BangPipeProcMacro { server, name: name.into() }
++        }
++    }
++
++    impl base::BangProcMacro for BangPipeProcMacro {
++        fn expand(
++            &self,
++            ecx: &mut ExtCtxt<'_>,
++            span: Span,
++            input: TokenStream,
++        ) -> Result<TokenStream, ErrorGuaranteed> {
++            let input = pprust::tts_to_string(&input);
++            let code = match self.server.expand_fn_like(&self.name, &input) {
++                Ok(code) => code,
++                Err(message) => {
++                    return Err(ecx.dcx().span_err(
++                        span,
++                        format!("proc-macro server `{}` failed: {message}", self.name),
++                    ));
++                }
++            };
++            Ok(parse_stream(ecx, code, span))
++        }
++    }
++
++    pub struct AttrPipeProcMacro {
++        server: Arc<PipeProcMacroServer>,
++        name: String,
++    }
++
++    impl AttrPipeProcMacro {
++        pub fn new(server: Arc<PipeProcMacroServer>, name: impl Into<String>) -> Self {
++            AttrPipeProcMacro { server, name: name.into() }
++        }
++    }
++
++    impl base::AttrProcMacro for AttrPipeProcMacro {
++        fn expand(
++            &self,
++            ecx: &mut ExtCtxt<'_>,
++            span: Span,
++            annotation: TokenStream,
++            annotated: TokenStream,
++        ) -> Result<TokenStream, ErrorGuaranteed> {
++            let attribute = pprust::tts_to_string(&annotation);
++            let item = pprust::tts_to_string(&annotated);
++            let code = match self.server.expand_attr(&self.name, &attribute, &item) {
++                Ok(code) => code,
++                Err(message) => {
++                    return Err(ecx.dcx().span_err(
++                        span,
++                        format!("proc-macro server `{}` failed: {message}", self.name),
++                    ));
++                }
++            };
++            Ok(parse_stream(ecx, code, span))
++        }
++    }
++
++    pub struct DerivePipeProcMacro {
++        server: Arc<PipeProcMacroServer>,
++        name: String,
++    }
++
++    impl DerivePipeProcMacro {
++        pub fn new(server: Arc<PipeProcMacroServer>, name: impl Into<String>) -> Self {
++            DerivePipeProcMacro { server, name: name.into() }
++        }
++    }
++
++    impl MultiItemModifier for DerivePipeProcMacro {
++        fn expand(
++            &self,
++            ecx: &mut ExtCtxt<'_>,
++            span: Span,
++            _meta_item: &ast::MetaItem,
++            item: Annotatable,
++            _is_derive_const: bool,
++        ) -> ExpandResult<Vec<Annotatable>, Annotatable> {
++            let is_stmt = matches!(item, Annotatable::Stmt(..));
++            crate::base::ann_pretty_printing_compatibility_hack(&item, &ecx.sess.psess);
++            let input = pprust::tts_to_string(&item.to_tokens());
++            let code = match self.server.expand_derive(&self.name, &input) {
++                Ok(code) => code,
++                Err(message) => {
++                    let _ = ecx.dcx().span_err(
++                        span,
++                        format!("proc-macro server `{}` failed: {message}", self.name),
++                    );
++                    return ExpandResult::Ready(vec![]);
++                }
++            };
++            let output = parse_stream(ecx, code, span);
++
++            let error_count_before = ecx.dcx().err_count();
++            let mut parser = Parser::new(&ecx.sess.psess, output, Some("proc-macro derive"));
++            let mut items = vec![];
++
++            loop {
++                match parser.parse_item(
++                    ForceCollect::No,
++                    if is_stmt { AllowConstBlockItems::No } else { AllowConstBlockItems::Yes },
++                ) {
++                    Ok(None) => break,
++                    Ok(Some(item)) => {
++                        if is_stmt {
++                            items.push(Annotatable::Stmt(Box::new(ecx.stmt_item(span, item))));
++                        } else {
++                            items.push(Annotatable::Item(item));
++                        }
++                    }
++                    Err(err) => {
++                        err.emit();
++                        break;
++                    }
++                }
++            }
++
++            if ecx.dcx().err_count() > error_count_before {
++                ecx.dcx().emit_err(errors::ProcMacroDeriveTokens { span });
++            }
++
++            ExpandResult::Ready(items)
++        }
++    }
++}
+diff --git a/compiler/rustc_expand/src/proc_macro_pipe.rs b/compiler/rustc_expand/src/proc_macro_pipe.rs
+new file mode 100644
+index 00000000..d9fef709
+--- /dev/null
++++ b/compiler/rustc_expand/src/proc_macro_pipe.rs
+@@ -0,0 +1,339 @@
++//! Client for the r9 out-of-process proc-macro server protocol
++//! (`tools/r9-toolchain/crates/r9-procmacro-srv`).
++//!
++//! r9 has no dynamic loader, so a proc-macro crate is compiled as a static
++//! ELF64 executable and spoken to over its stdin/stdout pipes.  Frames are a
++//! 4-byte big-endian payload length followed by the payload; payload fields
++//! are big-endian integers and length-prefixed UTF-8 strings.
++#![forbid(unsafe_code)]
++
++use std::io::{Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
++use std::sync::Mutex;
++
++const PROTOCOL_VERSION: u16 = 1;
++const MAX_FRAME_LEN: usize = 1 << 20;
++
++const TAG_VERSION_CHECK: u8 = 1;
++const TAG_LIST_MACROS: u8 = 2;
++const TAG_EXPAND_DERIVE: u8 = 3;
++const TAG_EXPAND_ATTR: u8 = 4;
++const TAG_EXPAND_FN_LIKE: u8 = 5;
++const TAG_SHUTDOWN: u8 = 6;
++
++const TAG_VERSION: u8 = 1;
++const TAG_MACRO_LIST: u8 = 2;
++const TAG_EXPANDED: u8 = 3;
++const TAG_ERROR: u8 = 4;
++const TAG_SHUTDOWN_ACK: u8 = 5;
++
++const MIN_MACRO_INFO_LEN: usize = 5;
++
++/// A proc-macro crate's static server binary, spawned on demand.
++pub struct PipeProcMacroServer {
++    program: PathBuf,
++    connection: Mutex<Option<Connection>>,
++}
++
++impl PipeProcMacroServer {
++    pub fn new(program: PathBuf) -> Self {
++        PipeProcMacroServer { program, connection: Mutex::new(None) }
++    }
++
++    fn request(&self, request: &Request<'_>) -> Result<Response, String> {
++        let mut guard = self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        if guard.is_none() {
++            *guard = Some(Connection::spawn(&self.program)?);
++        }
++        let result = guard.as_mut().expect("connection was just initialized").request(request);
++        if result.is_err() {
++            *guard = None;
++        }
++        result
++    }
++
++    fn expanded(&self, request: Request<'_>, operation: &str) -> Result<String, String> {
++        match self.request(&request)? {
++            Response::Expanded { code } => Ok(code),
++            Response::Error { code, message } => Err(format!("server error {code}: {message}")),
++            _ => Err(format!("unexpected response to {operation}")),
++        }
++    }
++
++    pub fn expand_derive(&self, macro_name: &str, item: &str) -> Result<String, String> {
++        self.expanded(Request::ExpandDerive { macro_name, item }, "derive expansion")
++    }
++
++    pub fn expand_attr(
++        &self,
++        macro_name: &str,
++        attribute: &str,
++        item: &str,
++    ) -> Result<String, String> {
++        self.expanded(
++            Request::ExpandAttr { macro_name, attribute, item },
++            "attribute expansion",
++        )
++    }
++
++    pub fn expand_fn_like(&self, macro_name: &str, input: &str) -> Result<String, String> {
++        self.expanded(Request::ExpandFnLike { macro_name, input }, "function-like expansion")
++    }
++}
++
++struct Connection {
++    child: Child,
++    stdin: ChildStdin,
++    stdout: ChildStdout,
++}
++
++impl Connection {
++    fn spawn(program: &Path) -> Result<Connection, String> {
++        let mut child = Command::new(program)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::inherit())
++            .spawn()
++            .map_err(|err| format!("failed to spawn `{}`: {err}", program.display()))?;
++        let Some(stdin) = child.stdin.take() else {
++            let _ = child.kill();
++            let _ = child.wait();
++            return Err(format!("`{}` did not expose piped stdin", program.display()));
++        };
++        let Some(stdout) = child.stdout.take() else {
++            let _ = child.kill();
++            let _ = child.wait();
++            return Err(format!("`{}` did not expose piped stdout", program.display()));
++        };
++        let mut connection = Connection { child, stdin, stdout };
++        match connection.request(&Request::VersionCheck { protocol: PROTOCOL_VERSION })? {
++            Response::Version { protocol, implementation } => {
++                let _ = implementation;
++                if protocol != PROTOCOL_VERSION {
++                    return Err(format!(
++                        "proc-macro server `{}` speaks protocol {protocol}, expected {PROTOCOL_VERSION}",
++                        program.display()
++                    ));
++                }
++            }
++            Response::Error { code, message } => {
++                return Err(format!("version check failed ({code}): {message}"));
++            }
++            _ => return Err(String::from("unexpected response to version check")),
++        }
++        match connection.request(&Request::ListMacros)? {
++            Response::MacroList { macros } => {
++                let _ = macros;
++            }
++            Response::Error { code, message } => {
++                return Err(format!("macro listing failed ({code}): {message}"));
++            }
++            _ => return Err(String::from("unexpected response to macro listing")),
++        }
++        Ok(connection)
++    }
++
++    fn request(&mut self, request: &Request<'_>) -> Result<Response, String> {
++        let payload = encode_request(request)?;
++        write_frame(&mut self.stdin, &payload)?;
++        let frame = read_frame(&mut self.stdout)?;
++        decode_response(&frame)
++    }
++}
++
++impl Drop for Connection {
++    fn drop(&mut self) {
++        if let Ok(payload) = encode_request(&Request::Shutdown) {
++            let _ = write_frame(&mut self.stdin, &payload);
++        }
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++    }
++}
++
++enum Request<'a> {
++    VersionCheck { protocol: u16 },
++    ListMacros,
++    ExpandDerive { macro_name: &'a str, item: &'a str },
++    ExpandAttr { macro_name: &'a str, attribute: &'a str, item: &'a str },
++    ExpandFnLike { macro_name: &'a str, input: &'a str },
++    Shutdown,
++}
++
++enum Response {
++    Version { protocol: u16, implementation: String },
++    MacroList { macros: Vec<(String, u8)> },
++    Expanded { code: String },
++    Error { code: u8, message: String },
++    ShutdownAck,
++}
++
++fn encode_request(request: &Request<'_>) -> Result<Vec<u8>, String> {
++    let mut buf = Vec::new();
++    match request {
++        Request::VersionCheck { protocol } => {
++            buf.push(TAG_VERSION_CHECK);
++            buf.extend_from_slice(&protocol.to_be_bytes());
++        }
++        Request::ListMacros => {
++            buf.push(TAG_LIST_MACROS);
++        }
++        Request::ExpandDerive { macro_name, item } => {
++            buf.push(TAG_EXPAND_DERIVE);
++            encode_str(&mut buf, macro_name)?;
++            encode_str(&mut buf, item)?;
++        }
++        Request::ExpandAttr { macro_name, attribute, item } => {
++            buf.push(TAG_EXPAND_ATTR);
++            encode_str(&mut buf, macro_name)?;
++            encode_str(&mut buf, attribute)?;
++            encode_str(&mut buf, item)?;
++        }
++        Request::ExpandFnLike { macro_name, input } => {
++            buf.push(TAG_EXPAND_FN_LIKE);
++            encode_str(&mut buf, macro_name)?;
++            encode_str(&mut buf, input)?;
++        }
++        Request::Shutdown => {
++            buf.push(TAG_SHUTDOWN);
++        }
++    }
++    if buf.len() > MAX_FRAME_LEN {
++        return Err(format!("request frame length {} exceeds limit {MAX_FRAME_LEN}", buf.len()));
++    }
++    Ok(buf)
++}
++
++fn encode_str(buf: &mut Vec<u8>, value: &str) -> Result<(), String> {
++    let bytes = value.as_bytes();
++    if bytes.len() > MAX_FRAME_LEN {
++        return Err(format!("string length {} exceeds limit {MAX_FRAME_LEN}", bytes.len()));
++    }
++    let len = u32::try_from(bytes.len())
++        .map_err(|_| format!("string length {} out of range", bytes.len()))?;
++    buf.extend_from_slice(&len.to_be_bytes());
++    buf.extend_from_slice(bytes);
++    Ok(())
++}
++
++struct Decoder<'a> {
++    buf: &'a [u8],
++    pos: usize,
++}
++
++impl<'a> Decoder<'a> {
++    fn new(buf: &'a [u8]) -> Self {
++        Decoder { buf, pos: 0 }
++    }
++
++    fn remaining(&self) -> usize {
++        self.buf.len().saturating_sub(self.pos)
++    }
++
++    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
++        let end = self.pos.checked_add(len).ok_or_else(|| String::from("payload length overflow"))?;
++        let bytes =
++            self.buf.get(self.pos..end).ok_or_else(|| String::from("truncated payload"))?;
++        self.pos = end;
++        Ok(bytes)
++    }
++
++    fn u8(&mut self) -> Result<u8, String> {
++        Ok(self.take(1)?[0])
++    }
++
++    fn u16(&mut self) -> Result<u16, String> {
++        let bytes = self.take(2)?;
++        let array: [u8; 2] =
++            bytes.try_into().map_err(|_| String::from("truncated u16 field"))?;
++        Ok(u16::from_be_bytes(array))
++    }
++
++    fn u32(&mut self) -> Result<u32, String> {
++        let bytes = self.take(4)?;
++        let array: [u8; 4] =
++            bytes.try_into().map_err(|_| String::from("truncated u32 field"))?;
++        Ok(u32::from_be_bytes(array))
++    }
++
++    fn string(&mut self) -> Result<String, String> {
++        let len = usize::try_from(self.u32()?)
++            .map_err(|_| String::from("string length out of range"))?;
++        let bytes = self.take(len)?;
++        let text =
++            std::str::from_utf8(bytes).map_err(|_| String::from("invalid utf-8 in string"))?;
++        Ok(String::from(text))
++    }
++
++    fn finish(self) -> Result<(), String> {
++        if self.pos == self.buf.len() {
++            Ok(())
++        } else {
++            Err(format!(
++                "trailing bytes after message: {}",
++                self.buf.len().saturating_sub(self.pos)
++            ))
++        }
++    }
++}
++
++fn decode_response(payload: &[u8]) -> Result<Response, String> {
++    let mut dec = Decoder::new(payload);
++    let tag = dec.u8()?;
++    let response = match tag {
++        TAG_VERSION => Response::Version { protocol: dec.u16()?, implementation: dec.string()? },
++        TAG_MACRO_LIST => {
++            let raw_count = dec.u32()?;
++            let count = usize::try_from(raw_count)
++                .map_err(|_| String::from("macro count out of range"))?;
++            if count > dec.remaining() / MIN_MACRO_INFO_LEN {
++                return Err(format!("macro count {count} exceeds payload capacity"));
++            }
++            let mut macros = Vec::with_capacity(count);
++            for _ in 0..count {
++                let name = dec.string()?;
++                let kind = dec.u8()?;
++                if !(1..=3).contains(&kind) {
++                    return Err(format!("unknown macro kind: {kind}"));
++                }
++                macros.push((name, kind));
++            }
++            Response::MacroList { macros }
++        }
++        TAG_EXPANDED => Response::Expanded { code: dec.string()? },
++        TAG_ERROR => {
++            let code = dec.u8()?;
++            let message = dec.string()?;
++            Response::Error { code, message }
++        }
++        TAG_SHUTDOWN_ACK => Response::ShutdownAck,
++        other => return Err(format!("unknown response tag: {other}")),
++    };
++    dec.finish()?;
++    Ok(response)
++}
++
++fn write_frame(writer: &mut impl Write, payload: &[u8]) -> Result<(), String> {
++    if payload.len() > MAX_FRAME_LEN {
++        return Err(format!("frame length {} exceeds limit {MAX_FRAME_LEN}", payload.len()));
++    }
++    let len = u32::try_from(payload.len())
++        .map_err(|_| format!("frame length {} out of range", payload.len()))?;
++    writer.write_all(&len.to_be_bytes()).map_err(|err| format!("write error: {err}"))?;
++    writer.write_all(payload).map_err(|err| format!("write error: {err}"))?;
++    writer.flush().map_err(|err| format!("flush error: {err}"))
++}
++
++fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>, String> {
++    let mut header = [0u8; 4];
++    reader.read_exact(&mut header).map_err(|err| format!("read error: {err}"))?;
++    let len = usize::try_from(u32::from_be_bytes(header))
++        .map_err(|_| String::from("frame length out of range"))?;
++    if len > MAX_FRAME_LEN {
++        return Err(format!("frame length {len} exceeds limit {MAX_FRAME_LEN}"));
++    }
++    let mut payload = vec![0u8; len];
++    reader.read_exact(&mut payload).map_err(|err| format!("read error: {err}"))?;
++    Ok(payload)
++}
+diff --git a/compiler/rustc_metadata/Cargo.toml b/compiler/rustc_metadata/Cargo.toml
+index 1b40d9f6..49d92dcc 100644
+--- a/compiler/rustc_metadata/Cargo.toml
++++ b/compiler/rustc_metadata/Cargo.toml
+@@ -6,7 +6,6 @@ edition = "2024"
+ [dependencies]
+ # tidy-alphabetical-start
+ bitflags = "2.4.1"
+-libloading = "0.8.0"
+ odht = { version = "0.3.1", features = ["nightly"] }
+ rustc_abi = { path = "../rustc_abi" }
+ rustc_ast = { path = "../rustc_ast" }
+@@ -34,6 +33,11 @@ tempfile = "3.7.1"
+ tracing = "0.1"
+ # tidy-alphabetical-end
+ 
++[target.'cfg(not(target_os = "r9"))'.dependencies]
++# tidy-alphabetical-start
++libloading = "0.8.0"
++# tidy-alphabetical-end
++
+ [target.'cfg(target_os = "aix")'.dependencies]
+ # tidy-alphabetical-start
+ libc = "0.2"
+diff --git a/compiler/rustc_metadata/src/creader.rs b/compiler/rustc_metadata/src/creader.rs
+index 4000f124..e71bac67 100644
+--- a/compiler/rustc_metadata/src/creader.rs
++++ b/compiler/rustc_metadata/src/creader.rs
+@@ -1,8 +1,12 @@
+ //! Validates all used crates and extern libraries and loads their metadata
+ 
++#[cfg(not(target_os = "r9"))]
+ use std::error::Error;
+ use std::path::Path;
+ use std::str::FromStr;
++#[cfg(target_os = "r9")]
++use std::sync::Arc;
++#[cfg(not(target_os = "r9"))]
+ use std::time::Duration;
+ use std::{cmp, env, iter};
+ 
+@@ -14,14 +18,20 @@
+ use rustc_data_structures::sync::{self, FreezeReadGuard, FreezeWriteGuard};
+ use rustc_data_structures::unord::UnordMap;
+ use rustc_expand::base::SyntaxExtension;
++#[cfg(target_os = "r9")]
++use rustc_expand::proc_macro::PipeProcMacroServer;
++#[cfg(not(target_os = "r9"))]
+ use rustc_fs_util::try_canonicalize;
+ use rustc_hir as hir;
+-use rustc_hir::def_id::{CrateNum, LOCAL_CRATE, LocalDefId, StableCrateId};
++use rustc_hir::def_id::{CrateNum, LOCAL_CRATE, LocalDefId};
++#[cfg(not(target_os = "r9"))]
++use rustc_hir::def_id::StableCrateId;
+ use rustc_hir::definitions::Definitions;
+ use rustc_index::IndexVec;
+ use rustc_middle::bug;
+ use rustc_middle::ty::data_structures::IndexSet;
+ use rustc_middle::ty::{TyCtxt, TyCtxtFeed};
++#[cfg(not(target_os = "r9"))]
+ use rustc_proc_macro::bridge::client::ProcMacro;
+ use rustc_session::Session;
+ use rustc_session::config::{
+@@ -607,6 +617,7 @@ fn register_crate<'tcx>(
+             private_dep,
+         )?;
+ 
++        #[cfg(not(target_os = "r9"))]
+         let raw_proc_macros = if crate_root.is_proc_macro_crate() {
+             let temp_root;
+             let (dlsym_source, dlsym_root) = match &host_lib {
+@@ -622,6 +633,34 @@ fn register_crate<'tcx>(
+             None
+         };
+ 
++        #[cfg(target_os = "r9")]
++        let raw_proc_macros = if crate_root.is_proc_macro_crate() {
++            let dlsym_source = match &host_lib {
++                Some(host_lib) => &host_lib.source,
++                None => &source,
++            };
++            let server_path = r9_proc_macro_server_path(dlsym_source);
++            if !server_path.is_file() {
++                let artifact = dlsym_source
++                    .dylib
++                    .as_ref()
++                    .or(dlsym_source.rmeta.as_ref())
++                    .or(dlsym_source.rlib.as_ref())
++                    .map(|path| path.display().to_string())
++                    .unwrap_or_else(|| String::from("<proc-macro crate>"));
++                return Err(CrateError::DlOpen(
++                    artifact,
++                    format!(
++                        "r9 proc-macro server binary not found at {} (build the proc-macro crate as a static ELF64 server speaking the r9-procmacro-srv pipe protocol; the loader looks for `<artifact>.r9pm` or the same stem without its extension)",
++                        server_path.display()
++                    ),
++                ));
++            }
++            Some(Arc::new(PipeProcMacroServer::new(server_path)))
++        } else {
++            None
++        };
++
+         let crate_metadata = CrateMetadata::new(
+             tcx,
+             self,
+@@ -904,6 +943,7 @@ fn resolve_crate_deps(
+         Ok(crate_num_map)
+     }
+ 
++    #[cfg(not(target_os = "r9"))]
+     fn dlsym_proc_macros(
+         &self,
+         sess: &Session,
+@@ -1360,10 +1400,31 @@ fn visit_item(&mut self, item: &'ast ast::Item) {
+     f.spans
+ }
+ 
++#[cfg(target_os = "r9")]
++fn r9_proc_macro_server_path(source: &CrateSource) -> std::path::PathBuf {
++    let mut fallback = None;
++    for path in source.dylib.iter().chain(source.rmeta.iter()).chain(source.rlib.iter()) {
++        let r9pm = path.with_extension("r9pm");
++        if r9pm.is_file() {
++            return r9pm;
++        }
++        if fallback.is_none() {
++            fallback = Some(r9pm.clone());
++        }
++        let no_ext = path.with_extension("");
++        if no_ext.as_path() != path.as_path() && no_ext.is_file() {
++            return no_ext;
++        }
++    }
++    fallback.unwrap_or_else(|| std::path::PathBuf::from("<proc-macro>.r9pm"))
++}
++
++#[cfg(not(target_os = "r9"))]
+ fn format_dlopen_err(e: &(dyn std::error::Error + 'static)) -> String {
+     e.sources().map(|e| format!(": {e}")).collect()
+ }
+ 
++#[cfg(not(target_os = "r9"))]
+ fn attempt_load_dylib(path: &Path) -> Result<libloading::Library, libloading::Error> {
+     #[cfg(target_os = "aix")]
+     if let Some(ext) = path.extension()
+@@ -1391,6 +1452,7 @@ fn attempt_load_dylib(path: &Path) -> Result<libloading::Library, libloading::Er
+ // proc-macro DLL with `Error::LoadLibraryExW`. It is suspected that something in the
+ // system still holds a lock on the file, so we retry a few times before calling it
+ // an error.
++#[cfg(not(target_os = "r9"))]
+ fn load_dylib(path: &Path, max_attempts: usize) -> Result<libloading::Library, String> {
+     assert!(max_attempts > 0);
+ 
+@@ -1454,6 +1516,7 @@ fn from(err: DylibError) -> CrateError {
+     }
+ }
+ 
++#[cfg(not(target_os = "r9"))]
+ pub unsafe fn load_symbol_from_dylib<T: Copy>(
+     path: &Path,
+     sym_name: &str,
+@@ -1473,3 +1536,14 @@ pub unsafe fn load_symbol_from_dylib<T: Copy>(
+ 
+     Ok(*sym)
+ }
++
++#[cfg(target_os = "r9")]
++pub unsafe fn load_symbol_from_dylib<T: Copy>(
++    path: &Path,
++    _sym_name: &str,
++) -> Result<T, DylibError> {
++    Err(DylibError::DlOpen(
++        path.display().to_string(),
++        String::from(": dynamic library loading is unavailable on r9 (no dlopen)"),
++    ))
++}
+diff --git a/compiler/rustc_metadata/src/rmeta/decoder.rs b/compiler/rustc_metadata/src/rmeta/decoder.rs
+index c7423386..fdf11539 100644
+--- a/compiler/rustc_metadata/src/rmeta/decoder.rs
++++ b/compiler/rustc_metadata/src/rmeta/decoder.rs
+@@ -14,7 +14,10 @@
+ use rustc_data_structures::sync::Lock;
+ use rustc_data_structures::unhash::UnhashMap;
+ use rustc_expand::base::{SyntaxExtension, SyntaxExtensionKind};
++#[cfg(not(target_os = "r9"))]
+ use rustc_expand::proc_macro::{AttrProcMacro, BangProcMacro, DeriveProcMacro};
++#[cfg(target_os = "r9")]
++use rustc_expand::proc_macro::{AttrPipeProcMacro, BangPipeProcMacro, DerivePipeProcMacro};
+ use rustc_hir::Safety;
+ use rustc_hir::def::Res;
+ use rustc_hir::def_id::{CRATE_DEF_INDEX, LOCAL_CRATE};
+@@ -26,6 +29,7 @@
+ use rustc_middle::ty::Visibility;
+ use rustc_middle::ty::codec::TyDecoder;
+ use rustc_middle::{bug, implement_ty_decoder};
++#[cfg(not(target_os = "r9"))]
+ use rustc_proc_macro::bridge::client::ProcMacro;
+ use rustc_serialize::opaque::MemDecoder;
+ use rustc_serialize::{Decodable, Decoder};
+@@ -42,6 +46,7 @@
+ use crate::eii::EiiMapEncodedKeyValue;
+ use crate::rmeta::table::IsDefault;
+ use crate::rmeta::*;
++use crate::rmeta::RawProcMacros;
+ 
+ mod cstore_impl;
+ 
+@@ -98,7 +103,7 @@ pub(crate) struct CrateMetadata {
+     /// or `#[rustc_allow_incoherent_impl]`.
+     incoherent_impls: FxIndexMap<SimplifiedType, LazyArray<DefIndex>>,
+     /// Proc macro descriptions for this crate, if it's a proc macro crate.
+-    raw_proc_macros: Option<&'static [ProcMacro]>,
++    raw_proc_macros: RawProcMacros,
+     /// Source maps for code from the crate.
+     source_map_import_info: Lock<Vec<Option<ImportedSourceFile>>>,
+     /// For every definition in this crate, maps its `DefPathHash` to its `DefIndex`.
+@@ -966,6 +971,7 @@ fn missing(self, descr: &str, id: DefIndex) -> ! {
+         bug!("missing `{descr}` for {:?}", self.local_def_id(id))
+     }
+ 
++    #[cfg(not(target_os = "r9"))]
+     fn raw_proc_macro(self, tcx: TyCtxt<'_>, id: DefIndex) -> &'a ProcMacro {
+         // DefIndex's in root.proc_macro_data have a one-to-one correspondence
+         // with items in 'raw_proc_macros'.
+@@ -1036,33 +1042,77 @@ fn get_span(self, tcx: TyCtxt<'_>, index: DefIndex) -> Span {
+     }
+ 
+     fn load_proc_macro<'tcx>(self, tcx: TyCtxt<'tcx>, id: DefIndex) -> SyntaxExtension {
+-        let (name, kind, helper_attrs) = match *self.raw_proc_macro(tcx, id) {
+-            ProcMacro::CustomDerive { trait_name, attributes, client } => {
+-                let helper_attrs =
+-                    attributes.iter().cloned().map(Symbol::intern).collect::<Vec<_>>();
+-                (
+-                    trait_name,
+-                    SyntaxExtensionKind::Derive(Arc::new(DeriveProcMacro { client })),
+-                    helper_attrs,
+-                )
+-            }
+-            ProcMacro::Attr { name, client } => {
+-                (name, SyntaxExtensionKind::Attr(Arc::new(AttrProcMacro { client })), Vec::new())
+-            }
+-            ProcMacro::Bang { name, client } => {
+-                (name, SyntaxExtensionKind::Bang(Arc::new(BangProcMacro { client })), Vec::new())
+-            }
++        let attrs: Vec<_> = self.get_item_attrs(tcx, id).collect();
++
++        #[cfg(not(target_os = "r9"))]
++        let (name, kind, helper_attrs) = {
++            let (name, kind, helper_attrs) = match *self.raw_proc_macro(tcx, id) {
++                ProcMacro::CustomDerive { trait_name, attributes, client } => {
++                    let helper_attrs =
++                        attributes.iter().cloned().map(Symbol::intern).collect::<Vec<_>>();
++                    (
++                        trait_name,
++                        SyntaxExtensionKind::Derive(Arc::new(DeriveProcMacro { client })),
++                        helper_attrs,
++                    )
++                }
++                ProcMacro::Attr { name, client } => {
++                    (name, SyntaxExtensionKind::Attr(Arc::new(AttrProcMacro { client })), Vec::new())
++                }
++                ProcMacro::Bang { name, client } => {
++                    (name, SyntaxExtensionKind::Bang(Arc::new(BangProcMacro { client })), Vec::new())
++                }
++            };
++            (Symbol::intern(name), kind, helper_attrs)
++        };
++
++        #[cfg(target_os = "r9")]
++        let (name, kind, helper_attrs) = {
++            use rustc_hir::attrs::AttributeKind;
++            use rustc_hir::def::{DefKind, MacroKinds};
++            use rustc_hir::find_attr;
++
++            let server = self
++                .raw_proc_macros
++                .as_ref()
++                .expect("no proc-macro server for a proc-macro crate")
++                .clone();
++            let name = self.item_name(tcx, id);
++            let macro_kind = match self.def_kind(tcx, id) {
++                DefKind::Macro(kind) => kind,
++                other => bug!("missing proc-macro kind for {id:?}: {other:?}"),
++            };
++            let helper_attrs = find_attr!(
++                &attrs,
++                AttributeKind::ProcMacroDerive { helper_attrs, .. } => helper_attrs
++            )
++            .map(|helper_attrs| helper_attrs.iter().copied().collect::<Vec<_>>())
++            .unwrap_or_default();
++            let kind = match macro_kind {
++                MacroKinds::DERIVE => SyntaxExtensionKind::Derive(Arc::new(
++                    DerivePipeProcMacro::new(server, name.as_str()),
++                )),
++                MacroKinds::ATTR => SyntaxExtensionKind::Attr(Arc::new(AttrPipeProcMacro::new(
++                    server,
++                    name.as_str(),
++                ))),
++                MacroKinds::BANG => SyntaxExtensionKind::Bang(Arc::new(BangPipeProcMacro::new(
++                    server,
++                    name.as_str(),
++                ))),
++                _ => bug!("unexpected proc-macro kind for {id:?}: {macro_kind:?}"),
++            };
++            (name, kind, helper_attrs)
+         };
+ 
+         let sess = tcx.sess;
+-        let attrs: Vec<_> = self.get_item_attrs(tcx, id).collect();
+         SyntaxExtension::new(
+             sess,
+             kind,
+             self.get_span(tcx, id),
+             helper_attrs,
+             self.root.edition,
+-            Symbol::intern(name),
++            name,
+             &attrs,
+             false,
+         )
+@@ -1879,7 +1929,7 @@ pub(crate) fn new(
+         cstore: &CStore,
+         blob: MetadataBlob,
+         root: CrateRoot,
+-        raw_proc_macros: Option<&'static [ProcMacro]>,
++        raw_proc_macros: RawProcMacros,
+         cnum: CrateNum,
+         cnum_map: CrateNumMap,
+         dep_kind: CrateDepKind,
+diff --git a/compiler/rustc_metadata/src/rmeta/mod.rs b/compiler/rustc_metadata/src/rmeta/mod.rs
+index af6df0cd..bd2d5d65 100644
+--- a/compiler/rustc_metadata/src/rmeta/mod.rs
++++ b/compiler/rustc_metadata/src/rmeta/mod.rs
+@@ -52,6 +52,13 @@
+ mod parameterized;
+ mod table;
+ 
++#[cfg(not(target_os = "r9"))]
++pub(crate) type RawProcMacros =
++    Option<&'static [rustc_proc_macro::bridge::client::ProcMacro]>;
++#[cfg(target_os = "r9")]
++pub(crate) type RawProcMacros =
++    Option<std::sync::Arc<rustc_expand::proc_macro::PipeProcMacroServer>>;
++
+ pub(crate) fn rustc_version(cfg_version: &'static str) -> String {
+     format!("rustc {cfg_version}")
+ }
