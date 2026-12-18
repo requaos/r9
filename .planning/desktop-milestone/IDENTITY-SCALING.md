@@ -1,6 +1,6 @@
 # ID-SCALE — mesh identity scaling before K-L2
 
-**Status:** IS-0 draft 1, IS-DS and IS-1/2/3 libraries through `5c3447cc`; IS-4 reached [ARM64 guest revocation and restart](IS4-GUEST.md) on 2026-12-17. Default producer and consumer cutover remains pending. See [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). **Blocks:** final K-L2 identity ABI, identified snapshot v3 layout, kernel integration and live migration. The session lifecycle decisions in [LOGIN-MESH-DESIGN.md §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) stand. `proposal/kl2-principal` at `76137fc2` is a behavioural prototype; do not apply its kernel patch as the final layout.
+**Status:** IS-4/IS-5 and the approved K-L2 login, v3 snapshot, ARM64 register-only restore and viewer changes are integrated on the feature branch. See [the handoff and measured scope](IS5-HANDOFF.md), [identity envelopes and operating limits](IDENTITY-WIRE.md) and [set contract](../../ds/IDSET64.md). The deployment remains isolated. `proposal/kl2-principal` at `76137fc2` is superseded; its 32-bit layout must not be installed.
 
 ## Required outcome
 
@@ -69,6 +69,10 @@ IS-DS and IS-1 can proceed in parallel. IS-2 and IS-3 can then share those found
 - [Identity wire draft](IDENTITY-WIRE.md) §§1–7 covers issuance and rotation, typed callers, certificate and CRL signatures, grant and RPC framing, offline enrollment, RBAC, migration and narrowing boundaries. [Reference vectors](../../crypto/tests/identity_envelopes.rs) pin certificate, CRL and offline file/QR bytes.
 - [Budget evidence](IDENTITY-WIRE.md#8-budgets-and-evidence) includes the largest serialized envelopes and a reproducible `ds/` storage baseline. Validate peak decode cost and concurrent publication on actual targets before enabling new writers. Transport segmentation and the offline file path are implementation requirements, not delivered by these fixtures.
 
+## IS-5 handoff and K-L2 integration
+
+The [handoff record](IS5-HANDOFF.md) supersedes the early prototype and historical status below. It covers the approved native adapter, v3 vectors, target-side checks, host client interoperability, live SID lifecycle and a real two-guest register-only continuation. Default cutover, actual managed-device validation and general process restore are outside this isolated exercise.
+
 ## IS-4 consumer checkpoint — 2026-12-17
 
 The [activation runbook](IS4-ACTIVATION.md) covers the independent witness operator `a16eaa76`, resident Factotum profiles `3354417d`, the explicit listener and clients `1553bc4e`, and the mounted guest TCP check `3e14886b`. The approved [kernel binding](IS4-EXPORT.md) landed at `5fe2ee40`. The [guest gate](IS4-GUEST.md) exercises the actual dedicated loopback services. Production activation, operator-controlled custody and witness distribution, device interoperability and the native kernel adapter remain outstanding. No IS-5 cutover yet.
@@ -99,8 +103,8 @@ The [offline integration test](../../sys/src/libstd_r9/examples/enroll/tests/off
 
 - [ ] Golden vectors cover zero/reserved values, `2^31`, `2^32−1`, `2^32`, `2^32+1`, the chosen 64-bit endpoints and overflow. Two identities or serials sharing their low 32 bits stay distinct through login, lookup, authorization, reclaim and revocation. Test restart at an allocation boundary.
 - [x] Differential-test the shared set against `BTreeSet<u64>` and the host Roaring oracle. Cover 4→5 entries, high-32 bucket boundaries, sparse IDs, dense chunks, runs, removals and set algebra. [Host tests](../../ds/tests/idset64.rs) and [measurements](IDENTITY-WIRE.md#is-ds-decoder-measurement).
-- [ ] Same UID in two domains and same serial under two issuers stay distinct. Revoke only issuer A's serial 42; B's 42 remains valid. Rotate A's signing key, restart and confirm A's counter advances and its revoked 42 stays revoked. Reject the old encodings.
+- [x] Same UID in two domains and same serial under two issuers stay distinct. Revoke only issuer A's serial 42; B's 42 remains valid. Rotate A's signing key, restart and confirm A's counter advances and its revoked 42 stays revoked. Reject the old encodings. See the issuer restart/rotation suite and `serials_stay_issuer_local_across_rotation_and_restart`.
 - [ ] Groups 0, 63, 64 and a GID above `2^32` work through the same API across issuance, delegated restriction, policy and import. Missing, altered or substituted bundles never enable exports. A verified empty set grants no group membership. Audit every interface for remaining mask-only paths.
-- [ ] Sparse and dense CRLs revoke the intended UID or serial across the 32-bit boundary; malformed, duplicate, oversized and stale data are refused. Record actual memory, wire and timing results alongside the agreed bounds.
+- [x] Sparse and dense CRLs revoke the intended UID or serial across the 32-bit boundary; malformed, duplicate, oversized and stale data are refused. [Measure wire size, memory and timing](IS5-HANDOFF.md#crl-measurement).
 - [ ] Re-run host tests, regenerate fixtures and check architecture builds. Record serial QEMU evidence for desktop login, CPU/import and revocation, plus x64 CI for kernel changes. Exercise every supported client on the new formats.
-- [ ] Revised K-L2 prototype proves two SIDs on one wide identity survive detach/reattach independently, logout affects only one, and domain revocation covers both. Snapshot v3 preserves full identity and SID, rejects anonymous/`none` and mismatched membership, and requires destination chain verification and a one-use migration grant before installation. Record the revised diff and evidence; the earlier 91 tests are a baseline only.
+- [x] Revised K-L2 prototype proves two SIDs on one wide identity survive detach/reattach independently, logout affects only one, and domain revocation covers both. Snapshot v3 preserves full identity and SID, rejects anonymous/`none` and mismatched membership, and requires destination chain verification and a one-use migration grant before installation. [Diff and evidence](IS5-HANDOFF.md).

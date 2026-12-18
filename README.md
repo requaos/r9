@@ -104,6 +104,8 @@ flowchart LR
 
 ### Identity and permissions
 
+The [isolated session guide](docs/certified-sessions.md) covers opt-in certified mounts, wide identities, persistent rio logins, and live two-guest ARM64 migration. Ordinary sessions still use raw transfers; sparse and LZ4 modes require explicit selection.
+
 `MeshCert` identifies a peer. [Role-based access control](docs/r9-rbac-stacked-acl-spec.md) determines what that peer can do. `domctl rbac` compiles a signed `R9RBAC01` policy. Roles can inherit grants, narrow access and impose non-overridable denies. A provider ceiling limits the permissions a federated identity can receive.
 
 [Roads](docs/r9-roads-federated-identity-spec.md) lets domains share an identity issuer while retaining local policy. The [server](sys/src/libstd_r9/examples/roadssrv/) supports threshold signing with FROST. The federation suite exercises a two-of-three ceremony, mapped user IDs and revocation.

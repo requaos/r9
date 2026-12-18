@@ -99,6 +99,29 @@ fn delegated(groups: &IdSet64, ceiling: &IdSet64) -> ParsedCredential {
 }
 
 #[test]
+fn login_v3_uid_and_serial_boundaries_do_not_share_low_bits() {
+    use crypto::identity::login::{ParsedLogin, SessionId};
+    let groups = set(&[0, 63, 64, 1u64 << 32, (1u64 << 32) + 1, u64::MAX]);
+    let mut readbacks = std::collections::BTreeSet::new();
+    for n in [1, 1 << 31, (1 << 32) - 1, 1 << 32, (1 << 32) + 1, (1 << 63), u64::MAX] {
+        let mut fields = fields(root().key, Subject::User(Uid::new(n).unwrap()));
+        fields.reference.serial = Serial::new(n).unwrap();
+        let leaf = BundledCertificate::sign(fields, &groups, &TEST_SEED).unwrap();
+        let credential = ParsedCredential::new(leaf, None).unwrap();
+        let bytes =
+            ParsedLogin::encode(&credential, SessionId([7; 16]), domain(), &groups).unwrap();
+        let parsed = ParsedLogin::decode(&bytes).unwrap();
+        assert_eq!(parsed.login.uid.get(), n);
+        assert_eq!(parsed.login.leaf.serial.get(), n);
+        assert!(readbacks.insert(parsed.login.to_text()));
+    }
+    for invalid in ["0", "-1", "18446744073709551616"] {
+        assert!(invalid.parse::<Uid>().is_err());
+        assert!(invalid.parse::<Serial>().is_err());
+    }
+}
+
+#[test]
 fn login_v3_exact_vectors_and_issuer_qualified_bindings() {
     use crypto::identity::login::{ParsedLogin, SessionId};
     use crypto::mac::Blake3;

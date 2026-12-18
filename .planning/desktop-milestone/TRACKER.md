@@ -13,6 +13,7 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | WC-5/6 combined kernel diff | APPROVED 2026-12-17: “I approve the combined WC-5/6 kernel diff, retaining explicit opt-in for sparse transfers and LZ4 compression” — reviewed `61ad487e`, integrated `5c41eff2` | [Review](WC5-SPARSE.md), [approved patch](WC5-SPARSE-kernel.diff) |
 | IS-4 kernel export binding | APPROVED 2026-12-17, integrated `5fe2ee40` after the separate userspace submission. All five reviewed files match. | [Review](IS4-EXPORT.md), [approved patch](IS4-EXPORT-kernel.diff) |
 | IS-4 native segmented adapter | APPROVED, integrated locally `a52a3ab1`. Five-boot guest gate passed. | [Review](IS4-EXPORT.md), [approved patch](IS4-NATIVE-kernel.diff) |
+| IS-5 and K-L2 | APPROVED kernel identity `b2153ac5`, bounded ARM64 restore `8e817aa9`, rio view channel `edbb0b89`. | [Handoff and evidence](IS5-HANDOFF.md), [identity](IS5-KL2-kernel.diff), [restore](IS5-RESTORE-kernel.diff), [views](IS5-VIEW-kernel.diff) |
 
 ## Work packages
 | WP | Status | Ref |
@@ -53,9 +54,11 @@ Baseline: `BASELINE.md` (603c25e1). Pre-existing failures: guitools `tests/wire.
 | WC-5/6 — sparse and compressed bulk | Owner approved `61ad487e`; integrated `5c41eff2`. Raw by default; sparse and sparse + LZ4 require explicit opt-in. 2,040/2,040 paired cases passed. | [Combined review](WC5-SPARSE.md), [wire contract](WIRE-COMPACT.md), [LZ4 evidence](WC6-LZ4.md) |
 | WC-7 — integrated verification | Complete for the wire workstream. Hosted default ARM64 mount/rekey/CRL and x64 mesh/auth/SMP passed. Isolated ARM64 probe verified raw, sparse and LZ4 transfers before and after a fresh Noise connection. | [Measurements, limits and reproducer](WC7-VERIFICATION.md) |
 | IS-DS — shared adaptive 64-bit sets | Implemented in `ds/`. 11 reference vectors, cumulative limits, differential tests; `cargo test -p ds` 151 passed, 3 ignored. Both bare-metal targets checked. Consumers pending IS-2 and IS-3. | [Wire specification](../../ds/IDSET64.md), [decoder measurements](IDENTITY-WIRE.md#is-ds-decoder-measurement) |
-| K-L2 — per-login principal and session lifecycle | Prototype only; final ABI, snapshot v3 layout and integration blocked on ID-SCALE through IS-5 | `proposal/kl2-principal` at `76137fc2`, [login design §10](LOGIN-MESH-DESIGN.md#10-kernel-needs-portsrc-owner-approval-required) |
+| K-L2 — per-login principal and session lifecycle | Full-width login, SID-scoped teardown, generation-checked views and v3 handoff integrated. Real two-guest ARM64 checksum continuation passed logout and administrative revocation. | [Verified scope, limits and commands](IS5-HANDOFF.md) |
 
 ## Hosted gate follow-up — 2026-12-17
+
+`d740c7bb` passed [34/36](https://github.com/requaos/r9/actions/runs/50174500380). `ee7507ad` supplied the x64 discovery mount point and missing tools, synchronized beacon changes on guest acknowledgements instead of elapsed time, required real reads and service presence, matched the close-on-exec OS diagnostic and removed the retired Harvey inputs from PR CI. Both discovery targets passed locally and in the [35/36 follow-up](https://github.com/requaos/r9/actions/runs/50206761052); the std job then reached its final scan and rejected 13 sync checks despite requiring 13 in the live stages. `ba4b9356` fixes that independent count. The [count-correction run](https://github.com/requaos/r9/actions/runs/50207497987) predates native integration. Replay accepted exactly 13, rejected 12 and 14. Local x64 TCG passed the service and Factotum legs; a separate complete run hit a 150.2 ms clock sample against the 133 ms upper bound. The clock threshold was retained.
 
 The [combined userspace run](https://github.com/requaos/r9/actions/runs/50156294443) on `73f6a23c` passed **33/36**. Both discovery jobs failed at node B. The x64 std sweep reached 2,176/2,176 and timed out later at `srv-ns-close-on-exec-line`. The SD job recovered. The [x64 venue](https://github.com/requaos/r9/actions/runs/50156326208) passed **8/8** across KVM and TCG. These results predate `5fe2ee40` and the deployment gate.
 

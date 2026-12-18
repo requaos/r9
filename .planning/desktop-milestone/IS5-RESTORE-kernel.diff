@@ -1,0 +1,279 @@
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index ca081a48f09cb3d2ee36649b4eb7c3767cd49df5..550a8f1ed0dded45ee7ce17ea39aeaa0b475007c 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -1646,6 +1646,14 @@ fn sys_exec(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         Ok(b) => b,
+         Err(msg) => return err(proc, msg),
+     };
++    let resume = match port::principal::take_resume(proc.pid) {
++        Ok(value) => value,
++        Err(e) => return err(proc, e),
++    };
++    if resume.is_some() && (proc.user == b"none" || path != b"/bin/migsum"
++        || !port::devcap::boot_image(b"arm64", b"migsum", backing.file_len(), |offset, dst| backing.read_at(offset, dst)).unwrap_or(false)) {
++        return err(proc, "restore: mismatched image");
++    }
+     let leaf = path.split(|&b| b == b'/').filter(|c| !c.is_empty()).last().unwrap_or(&path[..]);
+     let name = core::str::from_utf8(leaf).unwrap_or("?");
+     let arg_slices: Vec<&[u8]> = argv.iter().map(|a| a.as_slice()).collect();
+@@ -1661,7 +1669,12 @@ fn sys_exec(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         // dispatch writes frame.x0 = tos_va — the same value exec_replace
+         // seeded into the frame's x0, so the writeback agrees by
+         // construction and the eret enters the new image with R0 = tos.
+-        Ok(tos_va) => tos_va,
++        Ok(tos_va) => {
++            if let Some(state) = resume {
++                frame.resume_checksum(state);
++            }
++            tos_va
++        }
+         Err(msg) => err(proc, msg),
+     }
+ }
+diff --git a/aarch64/src/trap.rs b/aarch64/src/trap.rs
+index 18f32a334b31525acda0de252dfa9266bd5f5c3f..7891ab22764471a14dfed68a83c67a278733c2e7 100644
+--- a/aarch64/src/trap.rs
++++ b/aarch64/src/trap.rs
+@@ -337,6 +337,14 @@ impl TrapFrame {
+         self.pc
+     }
+ 
++    pub(crate) fn resume_checksum(&mut self, state: port::principal::ChecksumResume) {
++        self.x19 = state.count;
++        self.x20 = state.sum;
++        self.x21 = state.count;
++        self.x22 = if matches!(state.step, 20 | 24) { u64::MAX } else { 0 };
++        self.pc += state.step as u64;
++    }
++
+     /// The interrupted context's stack pointer (SP_EL0 on EL0 traps) — the
+     /// exec entry-evidence print mirrors pc().
+     #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
+diff --git a/port/src/devcap.rs b/port/src/devcap.rs
+index 2c09d6b0db60624baa1bbc73693ef073c0ceb7a1..885eaee8bea9c74513980c3f773cefa5a482ea9a 100644
+--- a/port/src/devcap.rs
++++ b/port/src/devcap.rs
+@@ -34,7 +34,7 @@ use alloc::vec::Vec;
+ 
+ use crate::dat::{Chan, Qid, DEV_CAP, OREAD, QTDIR, QTFILE};
+ use crate::mcslock::{Lock, LockNode};
+-use crate::principal::{self, ParsedLogin, Selector};
++use crate::principal::{self, Selector};
+ use alloc::sync::Arc;
+ use crate::{hmacsha1, Result};
+ 
+@@ -111,10 +111,14 @@ static TICK_HOOK: Lock<Option<fn() -> u64>> = Lock::new("captick", None);
+ static ISSUER_HOOK: Lock<Option<fn() -> bool>> = Lock::new("principal_issuer", None);
+ 
+ /// Compare the actual exec backing to the immutable boot image, never argv[0] or a namespace path.
+-pub fn issuer_image(arch: &[u8], size: u64, mut read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
++pub fn issuer_image(arch: &[u8], size: u64, read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
++    boot_image(arch, b"factotum", size, read)
++}
++
++pub fn boot_image(arch: &[u8], name: &[u8], size: u64, mut read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
+     let root = crate::devroot::root().ok_or("no root")?;
+     let mut c = root.attach_root()?;
+-    for name in [arch,b"bin",b"factotum"] { c = root.walk(&c,name)?; }
++    for name in [arch,b"bin",name] { c = root.walk(&c,name)?; }
+     if size == 0 || size != u64::from(root.entry(&c)?.length) { return Ok(false); }
+     let mut c = root.open(&c,OREAD)?;
+     let mut actual = alloc::vec![0;4096];
+@@ -300,7 +304,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+                 if !unbound_hostowner().map_err(CapErr::Static)? || !trusted_issuer() {
+                     return Err(CapErr::Static("devcap: principal post requires trusted issuer"));
+                 }
+-                ParsedLogin::decode(bytes).map_err(|_| CapErr::Static(principal::EBADTEXT))?;
++                principal::posted(bytes).map_err(CapErr::Static)?;
+             }
+             addcap(hash, block.map(Arc::from));
+             Ok(buf.len() as u64)
+diff --git a/port/src/principal.rs b/port/src/principal.rs
+index fbef822198f83e99af9c73e8bada1efba9ccbf49..2e9c5eba1b5d86528ecc447b350460a4c34c44e2 100644
+--- a/port/src/principal.rs
++++ b/port/src/principal.rs
+@@ -12,6 +12,9 @@ use ds::roaring::RoaringBitmap;
+ use ds::slab::chunked::ChunkedSlab;
+ 
+ use crate::Result;
++mod resume;
++pub use resume::{ChecksumResume, checksum_resume, take_resume};
++pub(crate) use resume::posted;
+ use crate::mcslock::{Lock, LockNode};
+ 
+ pub const EALREADY: &str = "devcap: principal already set";
+@@ -85,6 +88,7 @@ pub struct SessionInfo {
+ }
+ 
+ struct Instance {
++    resume: Option<ChecksumResume>,
+     principal: Principal,
+     block: Arc<[u8]>,
+     pids: RoaringBitmap,
+@@ -129,7 +133,7 @@ impl Table {
+         Ok(inst.principal)
+     }
+ 
+-    fn login(&mut self, pid: u32, p: Principal, block: Arc<[u8]>) -> Result<()> {
++    fn login(&mut self, pid: u32, p: Principal, block: Arc<[u8]>, resume: Option<ChecksumResume>) -> Result<()> {
+         if self.instances.iter().any(|(_, inst)| inst.principal.sid == p.sid) {
+             return Err(EDUPSESSION);
+         }
+@@ -142,7 +146,8 @@ impl Table {
+             block,
+             pids,
+             revoked: false,
+-            display: Some(DisplayMode::Fullscreen),
++            display: resume.is_none().then_some(DisplayMode::Fullscreen),
++            resume,
+             viewer: None,
+             generation: 1,
+         };
+@@ -199,7 +204,10 @@ pub fn of(pid: u64) -> Option<Principal> {
+ 
+ /// Give `pid` its principal; refused if it already has one.
+ pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
+-    let p = ParsedLogin::decode(&block).map_err(|_| EBADTEXT)?.login;
++    let (p, resume) = posted(&block)?;
++    let block = if resume.is_some() {
++        Arc::from(crate::proc_mig::snapshot_login(&block)?.ok_or(EANONYMOUS)?)
++    } else { block };
+     if p.to_text() != text {
+         return Err(EBADTEXT);
+     }
+@@ -209,7 +217,7 @@ pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
+     if t.members.contains(pid) {
+         return Err(EALREADY);
+     }
+-    t.login(pid, p, block)
++    t.login(pid, p, block, resume)
+ }
+ 
+ fn caller() -> Result<u32> {
+@@ -326,7 +334,7 @@ pub fn fork(parent: u64, child: u64) -> Result<()> {
+         return Err(EALREADY);
+     }
+     let inst = t.instances.get_mut(i).expect("parent instance");
+-    if inst.revoked {
++    if inst.revoked || inst.resume.is_some() {
+         return Err(EFORKREVOKED);
+     }
+     inst.pids.insert(child);
+diff --git a/port/src/principal/resume.rs b/port/src/principal/resume.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d2b4832fb78e0d9c82dadecd131be41b8f4e5a0
+--- /dev/null
++++ b/port/src/principal/resume.rs
+@@ -0,0 +1,74 @@
++use super::*;
++use crate::migration_wire::{MigArch, ProcSnapHeader};
++use crate::proc_mig::{ProcSnapThread, snapshot_login};
++
++/// Only the two live integer registers and one of four fixed continuation points cross nodes.
++#[derive(Debug, PartialEq, Eq)]
++pub struct ChecksumResume {
++    pub count: u64,
++    pub sum: u64,
++    pub step: usize,
++}
++
++pub fn checksum_resume(bytes: &[u8]) -> Result<ChecksumResume> {
++    let (header, _, _) = ProcSnapHeader::decode_envelope(bytes).map_err(|_| EBADTEXT)?;
++    if header.arch != MigArch::Aarch64
++        || header.thread_count != 1
++        || snapshot_login(bytes)?.is_none()
++    {
++        return Err(EBADTEXT);
++    }
++    let payload = bytes.get(64..64 + header.ureg_blob_bytes as usize).ok_or(EBADTEXT)?;
++    let thread = ProcSnapThread::decode(payload)?;
++    if thread.slot != 0
++        || thread.wire_len() != payload.len()
++        || thread.regs.len() != 808
++        || thread.stack.len() != 16
++    {
++        return Err(EBADTEXT);
++    }
++    let reg = |n: usize| u64::from_le_bytes(thread.regs[n * 8..n * 8 + 8].try_into().unwrap());
++    let step = match reg(32) {
++        0x10010 => 16,
++        0x10014 => 20,
++        0x10018 => 24,
++        0x1001c => 28,
++        _ => return Err(EBADTEXT),
++    };
++    let count = reg(19);
++    let sum = reg(20);
++    let n = u128::from(count.checked_sub(u64::from(step == 20)).ok_or(EBADTEXT)?);
++    let delta = reg(22).wrapping_add(u64::from(matches!(step, 20 | 24)));
++    if count.checked_sub(reg(21)) != Some(delta) {
++        return Err(EBADTEXT);
++    }
++    if count == 0 || sum != (n * (n + 1) / 2) as u64 {
++        return Err(EBADTEXT);
++    }
++    Ok(ChecksumResume { count, sum, step })
++}
++
++pub(crate) fn posted(bytes: &[u8]) -> Result<(Principal, Option<ChecksumResume>)> {
++    if bytes.starts_with(b"R9PSNAP1") {
++        if !cfg!(target_arch = "aarch64") {
++            return Err(EBADTEXT);
++        }
++        return Ok((
++            crate::proc_mig::snapshot_principal(bytes)?.ok_or(EANONYMOUS)?,
++            Some(checksum_resume(bytes)?),
++        ));
++    }
++    Ok((ParsedLogin::decode(bytes).map_err(|_| EBADTEXT)?.login, None))
++}
++
++pub fn take_resume(pid: u64) -> Result<Option<ChecksumResume>> {
++    let pid = key(pid)?;
++    let node = LockNode::new();
++    let mut t = TABLE.lock(&node);
++    let Some(i) = t.find(pid) else { return Ok(None) };
++    let s = t.instances.get_mut(i).ok_or(ENOSESSION)?;
++    if s.revoked {
++        return Err(EREVOKED);
++    }
++    Ok(s.resume.take())
++}
+diff --git a/port/src/principal_tests.rs b/port/src/principal_tests.rs
+index 7b74efb5560934bc7854032c75b756cf6b41a58a..88d03ba6c03b908b0c241a6eb6f1ae78c668db6f 100644
+--- a/port/src/principal_tests.rs
++++ b/port/src/principal_tests.rs
+@@ -466,3 +466,32 @@ fn trailer_is_exact_bounded_and_never_silently_downgraded() {
+     assert_eq!(proc_mig::encode_proc_snap(&d).unwrap().len(), MAX_SNAP_BYTES as usize);
+     assert_eq!(proc_mig::encode_identified(&d, 3, Some(first())), Err(proc_mig::ESNAPTOOBIG));
+ }
++
++#[test]
++fn continuation_requires_single_arm64_thread_and_consistent_progress() {
++    let _guard = ready();
++    grant(42, first()).unwrap();
++    let mut job = snapshot();
++    job.arch = MigArch::Aarch64;
++    let mut regs = vec![0; 808];
++    let count = (1u64 << 32) + 7;
++    let sum = ((count as u128) * (count as u128 + 1) / 2) as u64;
++    for (index, value) in [(19, count), (20, sum), (21, count - 7), (22, 7), (32, 0x10010)] {
++        regs[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
++    }
++    job.threads[0].regs = regs;
++    let encode = |job: &ProcSnapData| proc_mig::encode_identified(job, 3, Some(first())).unwrap();
++    let bytes = encode(&job);
++    assert_eq!(checksum_resume(&bytes).unwrap(), ChecksumResume { count, sum, step: 16 });
++    for word in [19, 20, 21, 22, 32] {
++        let mut bad = bytes.clone();
++        bad[80 + 8 * word] ^= 1;
++        assert!(checksum_resume(&bad).is_err());
++    }
++    job.arch = MigArch::X86_64;
++    assert!(checksum_resume(&encode(&job)).is_err());
++    job.arch = MigArch::Aarch64;
++    job.threads.push(ProcSnapThread { slot: 1, ..job.threads[0].clone() });
++    assert!(checksum_resume(&encode(&job)).is_err());
++    reset();
++}

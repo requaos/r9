@@ -309,7 +309,7 @@ None of these is required for the minimum path (§11 steps 1-5). The existing `#
   A fresh 128-bit SID distinguishes concurrent logins with the same certificate. The binding
   survives rfork, exec and migration and is readable as `#c/principal`. Ordinary `capuse`
   cannot replace it. Neither unbound processes nor processes dropped to `none` may migrate.
-  See `proposal/kl2-principal`, `KL2-PRINCIPAL-PROPOSAL.md` §§6–7 for the review design.
+  See [the approved v3 handoff, lifecycle and live restore scope](IS5-HANDOFF.md).
   - A supervisor keeps rio and jobs alive independently of a display. `session list` shows
     the user's attached and detached logins. `session detach` leaves the desktop running.
     `session attach -f SID` temporarily fills the original display; `-w` opens nested rio.

@@ -1,0 +1,1782 @@
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index f286b3eaa1e1e2859bb6a90ec215952013ed2017..21aacd956708a10682539f515cbd1e5118e147a3 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -1065,6 +1065,8 @@ pub(crate) fn exec_prologue_with_bootargs(
+     // and an unregistered hook is harmless (devcap records 0 ticks).
+     #[cfg(dev_cap)]
+     port::devcap::set_tick_hook(crate::platform::timer::ticks);
++    #[cfg(dev_cap)]
++    port::devcap::set_principal_issuer(proc::principal_issuer);
+ 
+     // devpipe's block/wake hooks — a read on an empty pipe
+     // parks the caller via the sched machinery; a write or close
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 52f9de4ca7ea9af39fed5687f5c6427f8cec1b08..16ae0eac33657566f82c15bdbe328903a9db1ee7 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -3965,6 +3965,15 @@ pub fn current_user() -> Vec<u8> {
+     current().expect("user read with no current process").user.clone()
+ }
+ 
++#[cfg(dev_cap)]
++pub fn principal_issuer() -> bool {
++    let Some(p) = current() else { return false };
++    if !p.privatemem || !p.no_legacy {return false}
++    let Some(source) = p.text_source.clone() else {return false};
++    drop(p);
++    port::devcap::issuer_image(b"arm64",source.backing.file_len(),|off,buf|source.read_at(off,buf)).unwrap_or(false)
++}
++
+ /// Mutate the calling proc's user (devcons's UserHooks.set — devcap
+ /// capuse's success path, the donor's `kstrdup(&up->user, to)`).
+ pub fn set_current_user(user: Vec<u8>) {
+@@ -4002,7 +4011,8 @@ fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
+         let need = {
+             let node = LockNode::new();
+             let table = PROC_TABLE.lock(&node);
+-            table.procs.iter().flatten().filter(|p| p.user.as_slice() == old).count()
++            table.procs.iter().flatten()
++                .filter(|p| p.user.as_slice() == old && port::principal::of(p.pid).is_none()).count()
+         };
+         while spare.len() < need {
+             spare.push(new.to_vec());
+@@ -4014,7 +4024,7 @@ fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
+             let mut table = PROC_TABLE.lock(&node);
+             let mut short = false;
+             for p in table.procs.iter_mut().flatten() {
+-                if p.user.as_slice() != old {
++                if p.user.as_slice() != old || port::principal::of(p.pid).is_some() {
+                     continue;
+                 }
+                 let Some(name) = spare.pop() else {
+@@ -4970,6 +4980,7 @@ fn rfork_copy(
+ 
+     // Fork: alias parent's swapped private pages into child.
+     crate::swap_arch::fork_alias_swapped(parent, child, rfmem)?;
++    port::principal::fork(parent.pid, child.pid)?;
+ 
+     // A shared-class attached segment is one segment object
+     // with one page map (plan 09-05b, `sharedseg.rs`): the child's list
+diff --git a/aarch64/src/proc_mig.rs b/aarch64/src/proc_mig.rs
+index 32de6094e0eaa4d23142846d15668cb9c8e7fa5e..774840f446f97c07832369ddb91b06d406d02104 100644
+--- a/aarch64/src/proc_mig.rs
++++ b/aarch64/src/proc_mig.rs
+@@ -471,6 +471,13 @@ impl ProcMigHooks for Hooks {
+                 })
+                 .collect();
+             members.sort_unstable_by_key(|p| p.pid);
++            let identity = port::principal::for_snapshot(pid)?;
++            for p in &members {
++                if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
++                    return Err(SNAP_NOT_FROZEN);
++                }
++                port::principal::check_member(identity, p.pid, &p.user)?;
++            }
+             let threads = capture_threads(&members);
+             let Some(proc) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
+                 return Err("proc_mig: no such process");
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index 71a4eb31ce9f85be1d6f82097618e748a0378021..ca081a48f09cb3d2ee36649b4eb7c3767cd49df5 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -2771,6 +2771,7 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
+     proc.wait_records = VecDeque::new();
+     proc.note_queue = VecDeque::new();
+     proc.state = ProcState::Moribund;
++    port::principal::exit(proc.pid);
+     let pid = proc.pid;
+     if crate::debugflags::proc_trace() {
+         println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
+diff --git a/port/src/devcap.rs b/port/src/devcap.rs
+index 36891f47dac885b8497c950639407626771272f5..2c09d6b0db60624baa1bbc73693ef073c0ceb7a1 100644
+--- a/port/src/devcap.rs
++++ b/port/src/devcap.rs
+@@ -34,6 +34,8 @@ use alloc::vec::Vec;
+ 
+ use crate::dat::{Chan, Qid, DEV_CAP, OREAD, QTDIR, QTFILE};
+ use crate::mcslock::{Lock, LockNode};
++use crate::principal::{self, ParsedLogin, Selector};
++use alloc::sync::Arc;
+ use crate::{hmacsha1, Result};
+ 
+ /// The device-registry rune (namec.rs's '#¤' arm — cfg-gated on the
+@@ -57,12 +59,18 @@ const MAXHASH: usize = 256;
+ const QDIR: u64 = 0;
+ const QHASH: u64 = 1;
+ const QUSE: u64 = 2;
++const QREVOKE: u64 = 3;
++const QSESSIONS: u64 = 4;
++const PRINCIPAL_POST: &[u8] = b"principal";
++const EREVOKEPERM: &str = "devcap: revoke requires self logout or an unbound hostowner";
+ 
+ /// The dirtab (donor capdir — caphash MUST be last for capremove's
+ /// shrink): "." DMDIR|0500, capuse 0222, caphash 0200.
+-const DIRTAB: [(&[u8], u64, u32); 3] = [
++const DIRTAB: [(&[u8], u64, u32); 5] = [
+     (b".", QDIR, 0x8000_0000 | 0o500),
+     (b"capuse", QUSE, 0o222),
++    (b"revoke", QREVOKE, 0o222),
++    (b"sessions", QSESSIONS, 0o666),
+     (b"caphash", QHASH, 0o200),
+ ];
+ 
+@@ -73,6 +81,7 @@ const ROOT_NAME: &[u8] = "#¤".as_bytes();
+ /// One posted capability hash (donor struct Caphash).
+ struct Caphash {
+     hash: [u8; HASHLEN],
++    principal: Option<Arc<[u8]>>,
+     /// Donor `p->ticks = m->ticks` — recorded, NEVER read: the donor
+     /// has no time-based expiry (devcap.c addcap writes it, nothing
+     /// consults it).  The value comes from the arch tick hook when one
+@@ -99,6 +108,39 @@ static CAPALLOC: Lock<CapState> =
+ /// main — the value is dead state either way, kept honest rather than
+ /// invented).
+ static TICK_HOOK: Lock<Option<fn() -> u64>> = Lock::new("captick", None);
++static ISSUER_HOOK: Lock<Option<fn() -> bool>> = Lock::new("principal_issuer", None);
++
++/// Compare the actual exec backing to the immutable boot image, never argv[0] or a namespace path.
++pub fn issuer_image(arch: &[u8], size: u64, mut read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
++    let root = crate::devroot::root().ok_or("no root")?;
++    let mut c = root.attach_root()?;
++    for name in [arch,b"bin",b"factotum"] { c = root.walk(&c,name)?; }
++    if size == 0 || size != u64::from(root.entry(&c)?.length) { return Ok(false); }
++    let mut c = root.open(&c,OREAD)?;
++    let mut actual = alloc::vec![0;4096];
++    let mut expected = alloc::vec![0;4096];
++    let mut offset = 0;
++    while offset < size {
++        let n = root.read(&mut c,&mut expected,offset)? as usize;
++        if n == 0 || read(offset,&mut actual[..n])? != n || actual[..n] != expected[..n] {return Ok(false)}
++        offset += n as u64;
++    }
++    Ok(offset == size)
++}
++
++/// The arch must identify the isolated issuer, not just its username.
++pub fn set_principal_issuer(check: fn() -> bool) {
++    let node = LockNode::new();
++    let mut hook = ISSUER_HOOK.lock(&node);
++    assert!(hook.is_none(), "principal issuer hook registered twice");
++    *hook = Some(check);
++}
++
++fn trusted_issuer() -> bool {
++    let node = LockNode::new();
++    let check = *ISSUER_HOOK.lock(&node);
++    check.is_some_and(|f| f())
++}
+ 
+ /// Register the arch-side tick source.  A second registration is a boot
+ /// bug.
+@@ -119,6 +161,7 @@ fn ticks_now() -> u64 {
+ /// lock and each gets a fresh FIFO).
+ #[cfg(test)]
+ pub(crate) fn install_test_state() {
++    *ISSUER_HOOK.lock(&LockNode::new()) = None;
+     let node = LockNode::new();
+     let mut guard = CAPALLOC.lock(&node);
+     guard.entries.clear();
+@@ -190,6 +233,13 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+         }
+     } else if c.qid.path == QHASH && !crate::devcons::iseve()? {
+         return Err("devcap: caphash requires the hostowner");
++    } else if c.qid.path == QSESSIONS {
++        if !matches!(mode, OREAD | crate::dat::OWRITE) {return Err("devcap: invalid sessions mode")}
++        principal::self_logout()?;
++    } else if c.qid.path == QREVOKE {
++        if mode != crate::dat::OWRITE || (!unbound_hostowner()? && principal::self_logout().is_err()) {
++            return Err(EREVOKEPERM);
++        }
+     }
+     let mut nc = Chan::new(c.dev, c.qid, mode);
+     nc.path = c.path.clone();
+@@ -199,26 +249,27 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+ /// addcap (donor addcap:146-175): append at the TAIL under the device
+ /// lock, first trimming the OLDEST head entries while the table holds
+ /// >= Maxhash — the FIFO capacity rule, the only aging the donor knows.
+-fn addcap(hash: [u8; HASHLEN]) {
++fn addcap(hash: [u8; HASHLEN], principal: Option<Arc<[u8]>>) {
+     let node = LockNode::new();
+     let mut guard = CAPALLOC.lock(&node);
+     while guard.entries.len() >= MAXHASH {
+         guard.entries.remove(0);
+     }
+-    guard.entries.push(Caphash { hash, ticks: ticks_now() });
++    guard.entries.push(Caphash { hash, principal, ticks: ticks_now() });
+ }
+ 
+ /// remcap (donor remcap:121-143): find and UNLINK the matching entry —
+-/// consume-on-match, the one-shot rule.  Returns false when no posted
++/// consume-on-match, the one-shot rule.  Returns None when no posted
+ /// hash matches.
+-fn remcap(hash: &[u8; HASHLEN]) -> bool {
++fn remcap(hash: &[u8; HASHLEN], principal: bool) -> Option<Caphash> {
+     let node = LockNode::new();
+     let mut guard = CAPALLOC.lock(&node);
+-    let Some(i) = guard.entries.iter().position(|e| &e.hash == hash) else {
+-        return false;
+-    };
+-    guard.entries.remove(i);
+-    true
++    let i = guard.entries.iter().position(|e| &e.hash == hash && e.principal.is_some() == principal)?;
++    Some(guard.entries.remove(i))
++}
++
++fn unbound_hostowner() -> Result<bool> {
++    Ok(crate::devcons::iseve()? && principal::of(crate::devcons::current_pid()?).is_none())
+ }
+ 
+ /// Write (donor capwrite:196-265).  caphash: eve-gated, >= Hashlen
+@@ -243,7 +294,30 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+             }
+             let mut hash = [0u8; HASHLEN];
+             hash.copy_from_slice(&buf[..HASHLEN]);
+-            addcap(hash);
++            // A legacy grant with an '@' in the destination cannot mint an identity.
++            let block = buf[HASHLEN..].strip_prefix(PRINCIPAL_POST);
++            if let Some(bytes) = block {
++                if !unbound_hostowner().map_err(CapErr::Static)? || !trusted_issuer() {
++                    return Err(CapErr::Static("devcap: principal post requires trusted issuer"));
++                }
++                ParsedLogin::decode(bytes).map_err(|_| CapErr::Static(principal::EBADTEXT))?;
++            }
++            addcap(hash, block.map(Arc::from));
++            Ok(buf.len() as u64)
++        }
++        QSESSIONS => {
++            principal::presentation(buf).map_err(CapErr::Static)?;
++            Ok(buf.len() as u64)
++        }
++        QREVOKE => {
++            let sel = if matches!(buf, b"self" | b"self\n") {
++                principal::self_logout().map_err(CapErr::Static)?
++            } else if unbound_hostowner().map_err(CapErr::Static)? {
++                Selector::parse(buf).map_err(CapErr::Static)?
++            } else {
++                return Err(CapErr::Static(EREVOKEPERM));
++            };
++            crate::devproc::revoke(&sel).map_err(CapErr::Static)?;
+             Ok(buf.len() as u64)
+         }
+         QUSE => {
+@@ -255,13 +329,19 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+             let from_to = &buf[..at];
+             let key = &buf[at + 1..];
+             let hash = hmacsha1::hmac_sha1(from_to, key);
+-            if !remcap(&hash) {
++            let field = from_to.splitn(3, |b| *b == b'@').nth(2)
++                .and_then(|tail| tail.strip_prefix(b"principal "));
++            let tagged = field.is_some();
++            let Some(post) = remcap(&hash, tagged) else {
++                if tagged {
++                    return Err(CapErr::Static("devcap: invalid principal capability"));
++                }
+                 let mut msg = b"invalid capability ".to_vec();
+                 msg.extend_from_slice(from_to);
+                 msg.push(b'@');
+                 msg.extend_from_slice(key);
+                 return Err(CapErr::InvalidCapability(msg));
+-            }
++            };
+             // from/to at the FIRST '@'; the single-user form (no '@')
+             // speaks for the same user (donor `to = from`).
+             let to: &[u8] = match from_to.iter().position(|&b| b == b'@') {
+@@ -275,7 +355,26 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+                     to
+                 }
+             };
+-            crate::devcons::set_current_user(to.to_vec()).map_err(CapErr::Static)?;
++            let pid = crate::devcons::current_pid().map_err(CapErr::Static)?;
++            if principal::of(pid).is_some() {
++                return Err(CapErr::Static(principal::EALREADY));
++            }
++            let user = if let Some(text) = field {
++                let at = to.iter().position(|&b| b == b'@').ok_or(CapErr::Static(principal::EBADTEXT))?;
++                if at == 0 || from_to.starts_with(b"@") || key.is_empty() || to[..at].contains(&0) {
++                    return Err(CapErr::Static(principal::EBADTEXT));
++                }
++                let user = to[..at].to_vec();
++                if matches!(user.as_slice(), b"none" | b"root") || user == crate::devcons::hostowner() {
++                    return Err(CapErr::Static(principal::EBADTEXT));
++                }
++                let block = post.principal.ok_or(CapErr::Static(principal::EBADTEXT))?;
++                principal::grant(pid, block, text).map_err(CapErr::Static)?;
++                user
++            } else {
++                to.to_vec()
++            };
++            crate::devcons::set_current_user(user).map_err(CapErr::Static)?;
+             Ok(buf.len() as u64)
+         }
+         QDIR => Err(CapErr::Static("devcap: directory is not writable")),
+@@ -284,10 +383,18 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+ }
+ 
+ /// Read (donor capread:182-194): the dir serves the dirtab listing;
+-/// every file read errors Eperm (capuse is write-only 0222, caphash
+-/// 0200 — the hashes are never readable back).
++/// only the caller's own sessions are readable. Hashes are never returned.
+ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+     match c.qid.path {
++        QSESSIONS => {
++            let data=principal::listing()?;
++            let off=if offset == u64::MAX { c.offset } else { offset };
++            let bytes=data.get(off as usize..).unwrap_or_default();
++            let n=bytes.len().min(buf.len());
++            buf[..n].copy_from_slice(&bytes[..n]);
++            if offset==u64::MAX {c.offset+=n as u64;}
++            Ok(n as u64)
++        }
+         QDIR => {
+             let off = if offset == u64::MAX { c.offset } else { offset };
+             let mut listing = Vec::new();
+diff --git a/port/src/devcap_tests.rs b/port/src/devcap_tests.rs
+index 4a4a88bde8588d47f0d6cee3d7989347c8da98b7..71a93327a3d120c8a3ac4319d7c644818d1742e7 100644
+--- a/port/src/devcap_tests.rs
++++ b/port/src/devcap_tests.rs
+@@ -42,12 +42,13 @@ use crate::hmacsha1;
+ // registration for this binary (its Once); devcap pins borrow it.
+ // ---------------------------------------------------------------------------
+ 
+-fn ready() -> std::sync::MutexGuard<'static, ()> {
++pub(crate) fn ready() -> std::sync::MutexGuard<'static, ()> {
+     let g = devcons::tests::seam_guard();
+     devcons::tests::install_user_hooks_once();
+     devcons::tests::set_stub_user(b"glenda");
+     devcons::tests::clear_stub_hostowner();
+     devcap::install_test_state();
++    crate::principal::reset();
+     g
+ }
+ 
+diff --git a/port/src/devcons.rs b/port/src/devcons.rs
+index fc1cd2f37a9c3598f18e6538c57df695d7c05539..9ba9274f70048ca5d666368d32ead8d3aaed67d7 100644
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ -62,6 +62,7 @@ const BINTIME_LEN: u64 = 24;
+ pub(crate) const QID_SWAP: u64 = 12;
+ /// System name, empty until written. A write strips one trailing newline.
+ pub(crate) const QID_SYSNAME: u64 = 13;
++const QID_PRINCIPAL: u64 = 15;
+ 
+ /// attach: the devcons root chan (one console tree this era — the attach
+ /// spec is empty, the devroot attach precedent).
+@@ -94,7 +95,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
+ 
+ /// The per-file static metadata (name, qid, mode) — the walk table and the
+ /// directory listing share it. Dynamic lengths are computed at read/stat time.
+-const FILES: [(&[u8], u64, u32); 14] = [
++const FILES: [(&[u8], u64, u32); 15] = [
+     (b"cons", QID_CONS, 0o666),
+     (b"null", QID_NULL, 0o666),
+     (b"user", QID_USER, 0o666),
+@@ -109,6 +110,7 @@ const FILES: [(&[u8], u64, u32); 14] = [
+     (b"swap", QID_SWAP, 0o664),
+     (b"sysname", QID_SYSNAME, 0o664),
+     (b"mnt", QID_MNT, 0o555),
++    (b"principal", QID_PRINCIPAL, 0o444),
+ ];
+ 
+ /// The arch-side current-pid hook for the pid file (the devproc
+@@ -469,10 +471,7 @@ pub fn iseve() -> crate::Result<bool> {
+     Ok(current_user()? == base)
+ }
+ 
+-/// The pid file's content: the operating proc's pid as decimal ASCII
+-/// (getpid's atol parses it; the donor's fixed-width readnum padding is
+-/// cosmetic and omitted).
+-fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
++pub(crate) fn current_pid() -> crate::Result<u64> {
+     let hook = {
+         let node = LockNode::new();
+         *PID_HOOK.lock(&node)
+@@ -480,7 +479,15 @@ fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
+     let Some(hook) = hook else {
+         return Err("devcons: pid hook not registered");
+     };
+-    let mut pid = hook();
++    Ok(hook())
++}
++
++fn principal_content() -> crate::Result<alloc::vec::Vec<u8>> {
++    Ok(crate::principal::of(current_pid()?).map(|p| p.to_text()).unwrap_or_default())
++}
++
++fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
++    let mut pid = current_pid()?;
+     let mut out = alloc::vec::Vec::new();
+     if pid == 0 {
+         out.push(b'0');
+@@ -759,6 +766,9 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
+ /// time, bintime and sysname require eve. The hostowner file checks eve
+ /// at write time.
+ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
++    if c.qid.path == QID_PRINCIPAL && mode != crate::dat::OREAD {
++        return Err("devcons: principal is read-only");
++    }
+     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
+         return Err("devcons: directory opens OREAD only");
+     }
+@@ -880,6 +890,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
+         pid_len()
+     } else if *qid == QID_USER {
+         user_len()
++    } else if *qid == QID_PRINCIPAL {
++        principal_content().map_or(0, |s| s.len() as u64)
+     } else if *qid == QID_SYSSTAT {
+         sysstat_len()
+     } else if *qid == QID_BINTIME {
+@@ -923,6 +935,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
+                     pid_len()
+                 } else if qid == QID_USER {
+                     user_len()
++                } else if qid == QID_PRINCIPAL {
++                    principal_content().map_or(0, |s| s.len() as u64)
+                 } else if qid == QID_SYSSTAT {
+                     sysstat_len()
+                 } else if qid == QID_BINTIME {
+@@ -958,8 +972,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
+         }
+         QID_CONS => return cons_read(buf),
+         QID_NULL => 0, // null reads EOF
+-        QID_USER => {
+-            let content = user_content()?;
++        QID_USER | QID_PRINCIPAL => {
++            let content = if c.qid.path == QID_USER { user_content()? } else { principal_content()? };
+             let start = (off as usize).min(content.len());
+             let avail = &content[start..];
+             let n = avail.len().min(buf.len());
+@@ -1076,7 +1090,7 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
+         QID_RANDOM | QID_URANDOM => Err("devcons: random/urandom are read-only"),
+         QID_HOSTOWNER => {
+             // `iseve` takes HOSTOWNER itself; check before locking the store.
+-            if !iseve()? {
++            if !iseve()? || crate::principal::of(current_pid()?).is_some() {
+                 return Err("devcons: hostowner write requires the hostowner");
+             }
+             if buf.is_empty() || buf.len() >= 128 {
+@@ -1809,6 +1823,7 @@ pub(crate) mod tests {
+     pub(crate) fn install_user_hooks_once() {
+         static ONCE: Once = Once::new();
+         ONCE.call_once(|| {
++            super::set_pid_hook(|| 42);
+             super::set_user_hooks(super::UserHooks {
+                 current: stub_current_user,
+                 set: stub_set_user,
+diff --git a/port/src/devproc.rs b/port/src/devproc.rs
+index ffe8cbfeb5be5bab628ef82a12af8c80afcebe1c..08a507377c15be7e28d1e51a10e3a56657fc9a2c 100644
+--- a/port/src/devproc.rs
++++ b/port/src/devproc.rs
+@@ -255,6 +255,10 @@ fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
+     if (hooks.info)(pid, lend) { Ok(()) } else { Err("devproc: no such process") }
+ }
+ 
++pub(crate) fn revoke(sel: &crate::principal::Selector) -> Result<()> {
++    crate::principal::revoke(sel, proc_hooks()?.kill)
++}
++
+ /// The Qid path encoding (the module header's scheme): the root is 0; a
+ /// pid's directory is `pid*16`; a pid's file is `pid*16 + slot`.  The
+ /// donor stamps qid.vers with the pid (`PID(q)`/`procgen`'s coherence
+@@ -624,8 +628,19 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+             }
+             SLOT_SNAP => {
+                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+-                let data = hooks.capture_proc_snap(c.qid.path / SLOTS)?;
+-                let blob = proc_mig::encode_proc_snap(&data)?;
++                let pid = c.qid.path / SLOTS;
++                let identity = crate::principal::for_snapshot(pid)?;
++                let data = hooks.capture_proc_snap(pid)?;
++                if u64::from(data.pid) != pid {
++                    return Err("devproc: wrong snapshot pid");
++                }
++                let blob = match identity {
++                    Some(_) => proc_mig::encode_identified(&data, crate::migration_wire::PSNAP_WIRE_V3, identity)?,
++                    None => proc_mig::encode_proc_snap(&data)?,
++                };
++                if crate::principal::for_snapshot(pid)? != identity {
++                    return Err("devproc: snapshot principal changed");
++                }
+                 serve_at(&blob, buf, off)
+             }
+             SLOT_NS => serve_at(&ns_text(c.qid.path / SLOTS)?, buf, off),
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index a2fc50ffe5e675df98b6989b0ffe8ba97f88c943..1eb901ec70f48c9e8ce86608fd646fd0b11a2e94 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -52,6 +52,7 @@ pub mod devpipe;
+ pub mod devproc;
+ #[forbid(unsafe_code)]
+ pub mod proc_mig;
++#[forbid(unsafe_code)] pub mod principal;
+ #[forbid(unsafe_code)]
+ pub mod devsrv;
+ #[forbid(unsafe_code)]
+@@ -185,6 +186,8 @@ mod namec_tests;
+ #[cfg(test)]
+ mod devcap_tests;
+ #[cfg(test)]
++mod principal_tests;
++#[cfg(test)]
+ mod devssl_tests;
+ #[cfg(test)]
+ mod console_tests;
+diff --git a/port/src/migration_wire.rs b/port/src/migration_wire.rs
+index c290e5aa9d046fd718bcd11434f618a9f58c74da..4bfde2d5f4b5b748e6ed5c414cc26f445902b7ec 100644
+--- a/port/src/migration_wire.rs
++++ b/port/src/migration_wire.rs
+@@ -529,6 +529,20 @@ impl RoaringContainerHdr {
+ /// reserved as zero, so every v1 record is a v2 record.
+ pub const PSNAP_WIRE_V1: u16 = 1;
+ pub const PSNAP_WIRE_VERSION: u16 = 2;
++/// Only identity-aware consumers can account for the mandatory v3 trailer.
++pub const PSNAP_WIRE_V3: u16 = 3;
++
++fn check_login_size(version: u16, len: u32) -> Result<(), MigWireError> {
++    use crypto::identity::login::{HEADER, MAX_BYTES};
++    if version == PSNAP_WIRE_V3 {
++        if !(HEADER..=MAX_BYTES).contains(&(len as usize)) {
++            return Err(MigWireError::CountExceedsCeiling { count: len, max: MAX_BYTES as u32 });
++        }
++    } else if len != 0 {
++        return Err(MigWireError::NonZeroReserved);
++    }
++    Ok(())
++}
+ 
+ #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+ pub struct ProcSnapHeader {
+@@ -552,6 +566,14 @@ impl ProcSnapHeader {
+     /// Encode as `version` (a v1 header for an older peer refuses counts
+     /// past u16).
+     pub fn encode_as(&self, out: &mut [u8], version: u16) -> Result<usize, MigWireError> {
++        if version == PSNAP_WIRE_V3 {
++            return Err(MigWireError::UnsupportedVersion(version));
++        }
++        self.encode_envelope(out, version, 0)
++    }
++
++    pub(crate) fn encode_envelope(&self, out: &mut [u8], version: u16, login_bytes: u32) -> Result<usize, MigWireError> {
++        check_login_size(version, login_bytes)?;
+         if out.len() < Self::LEN {
+             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: out.len() });
+         }
+@@ -572,9 +594,12 @@ impl ProcSnapHeader {
+                 out[22..24].copy_from_slice(&narrow(self.fd_count)?.to_le_bytes());
+                 out[24..26].copy_from_slice(&narrow(self.ns_mount_count)?.to_le_bytes());
+             }
+-            PSNAP_WIRE_VERSION => {
++            PSNAP_WIRE_VERSION | PSNAP_WIRE_V3 => {
+                 out[36..40].copy_from_slice(&self.fd_count.to_le_bytes());
+                 out[40..44].copy_from_slice(&self.ns_mount_count.to_le_bytes());
++                if version == PSNAP_WIRE_V3 {
++                    out[44..48].copy_from_slice(&login_bytes.to_le_bytes());
++                }
+             }
+             v => return Err(MigWireError::UnsupportedVersion(v)),
+         }
+@@ -597,6 +622,15 @@ impl ProcSnapHeader {
+ 
+     /// The header and the version it was written as (1 or 2).
+     pub fn decode_versioned(buf: &[u8]) -> Result<(Self, u16), MigWireError> {
++        // Header-only consumers (including migd) must not discard an identity.
++        if buf.len() >= Self::LEN && buf[..8] == R9_PSNAP_MAGIC && read_u16_le(buf, 8) == PSNAP_WIRE_V3 {
++            return Err(MigWireError::UnsupportedVersion(PSNAP_WIRE_V3));
++        }
++        let (hdr, ver, _) = Self::decode_envelope(buf)?;
++        Ok((hdr, ver))
++    }
++
++    pub(crate) fn decode_envelope(buf: &[u8]) -> Result<(Self, u16, u32), MigWireError> {
+         if buf.len() < Self::LEN {
+             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
+         }
+@@ -610,9 +644,10 @@ impl ProcSnapHeader {
+                 check_all_zero(&buf[36..64])?;
+                 (read_u16_le(buf, 22) as u32, read_u16_le(buf, 24) as u32)
+             }
+-            PSNAP_WIRE_VERSION => {
++            PSNAP_WIRE_VERSION | PSNAP_WIRE_V3 => {
+                 check_all_zero(&buf[22..28])?;
+-                check_all_zero(&buf[44..64])?;
++                check_all_zero(&buf[48..64])?;
++                check_login_size(ver, read_u32_le(buf, 44))?;
+                 (read_u32_le(buf, 36), read_u32_le(buf, 40))
+             }
+             v => return Err(MigWireError::UnsupportedVersion(v)),
+@@ -629,7 +664,7 @@ impl ProcSnapHeader {
+             ns_blob_bytes: read_u32_le(buf, 32),
+         };
+         hdr.validate()?;
+-        Ok((hdr, ver))
++        Ok((hdr, ver, read_u32_le(buf, 44)))
+     }
+ 
+     pub fn validate(&self) -> Result<(), MigWireError> {
+diff --git a/port/src/principal.rs b/port/src/principal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbef822198f83e99af9c73e8bada1efba9ccbf49
+--- /dev/null
++++ b/port/src/principal.rs
+@@ -0,0 +1,433 @@
++//! principal — the per-process mesh principal (K-L2).
++//!
++//! Each login binds a fresh session ID to a verified certificate tuple.
++//! Display ownership can change without changing process membership.
++
++use alloc::vec::Vec;
++
++use alloc::sync::Arc;
++pub use crypto::identity::login::{Login as Principal, ParsedLogin, SessionId};
++use crypto::identity::{CertificateRef, Domain, Uid};
++use ds::roaring::RoaringBitmap;
++use ds::slab::chunked::ChunkedSlab;
++
++use crate::Result;
++use crate::mcslock::{Lock, LockNode};
++
++pub const EALREADY: &str = "devcap: principal already set";
++pub const EREVOKED: &str = "principal: revoked";
++pub const EFORKREVOKED: &str = "rfork: principal revoked";
++pub const EPID: &str = "principal: pid out of range";
++pub const EBADTEXT: &str = "principal: malformed principal";
++pub const EBADSEL: &str = "devcap: revoke needs domain and uid or serial";
++pub const EDUPSESSION: &str = "principal: session already exists";
++pub const ENOSESSION: &str = "principal: no active session";
++pub const EATTACHED: &str = "principal: session already attached";
++pub const ESTALE: &str = "principal: stale attachment";
++
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++pub(crate) enum Selector {
++    Logout(Principal),
++    User(Domain, Uid),
++    Certificate(CertificateRef),
++}
++
++impl Selector {
++    pub fn parse(text: &[u8]) -> Result<Self> {
++        let text =
++            core::str::from_utf8(text.strip_suffix(b"\n").unwrap_or(text)).map_err(|_| EBADSEL)?;
++        let mut domain = None;
++        let mut uid = None;
++        let mut issuer = None;
++        let mut serial = None;
++        for word in text.split(' ') {
++            let (name, value) = word.split_once('=').ok_or(EBADSEL)?;
++            match name {
++                "dom" if domain.is_none() => {
++                    domain = Some(value.parse::<Domain>().map_err(|_| EBADSEL)?)
++                }
++                "uid" if uid.is_none() => uid = Some(value.parse().map_err(|_| EBADSEL)?),
++                "issuer" if issuer.is_none() => issuer = Some(value.parse().map_err(|_| EBADSEL)?),
++                "serial" if serial.is_none() => serial = Some(value.parse().map_err(|_| EBADSEL)?),
++                _ => return Err(EBADSEL),
++            }
++        }
++        let domain = domain.filter(|d| d.0 != [0; 16]).ok_or(EBADSEL)?;
++        match (uid, issuer, serial) {
++            (Some(user), None, None) => Ok(Self::User(domain, user)),
++            (None, Some(issuer_id), Some(serial)) => {
++                Ok(Self::Certificate(CertificateRef { domain, issuer_id, serial }))
++            }
++            _ => Err(EBADSEL),
++        }
++    }
++
++    pub fn matches(&self, p: &Principal) -> bool {
++        match *self {
++            Self::Logout(login) => login == *p,
++            Self::User(domain, uid) => domain == p.leaf.domain && p.uid == uid,
++            Self::Certificate(cert) => p.leaf == cert || p.parent == Some(cert),
++        }
++    }
++}
++
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++pub enum DisplayMode {
++    Fullscreen,
++    Window,
++}
++
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++pub struct SessionInfo {
++    pub sid: SessionId,
++    pub display: Option<DisplayMode>,
++    pub generation: u64,
++}
++
++struct Instance {
++    principal: Principal,
++    block: Arc<[u8]>,
++    pids: RoaringBitmap,
++    revoked: bool,
++    display: Option<DisplayMode>,
++    viewer: Option<SessionId>,
++    generation: u64,
++}
++
++impl Instance {
++    fn info(&self) -> SessionInfo {
++        SessionInfo { sid: self.principal.sid, display: self.display, generation: self.generation }
++    }
++
++    fn visible_to(&self, p: Principal) -> bool {
++        !self.revoked && self.principal.leaf.domain == p.leaf.domain && self.principal.uid == p.uid
++    }
++}
++
++struct Table {
++    instances: ChunkedSlab<Instance, 8>,
++    members: RoaringBitmap,
++}
++
++impl Table {
++    const fn new() -> Self {
++        Self { instances: ChunkedSlab::new(), members: RoaringBitmap::new() }
++    }
++
++    fn find(&self, pid: u32) -> Option<usize> {
++        if !self.members.contains(pid) {
++            return None;
++        }
++        self.instances.iter().find(|(_, inst)| inst.pids.contains(pid)).map(|(i, _)| i)
++    }
++
++    fn active(&self, pid: u32) -> Result<Principal> {
++        let inst = self.find(pid).and_then(|i| self.instances.get(i)).ok_or(ENOSESSION)?;
++        if inst.revoked {
++            return Err(EREVOKED);
++        }
++        Ok(inst.principal)
++    }
++
++    fn login(&mut self, pid: u32, p: Principal, block: Arc<[u8]>) -> Result<()> {
++        if self.instances.iter().any(|(_, inst)| inst.principal.sid == p.sid) {
++            return Err(EDUPSESSION);
++        }
++        let i = self.instances.lowest_free();
++        self.instances.grow_to_cover(i);
++        let mut pids = RoaringBitmap::new();
++        pids.insert(pid);
++        let instance = Instance {
++            principal: p,
++            block,
++            pids,
++            revoked: false,
++            display: Some(DisplayMode::Fullscreen),
++            viewer: None,
++            generation: 1,
++        };
++        assert!(matches!(self.instances.replace(i, instance), Ok(None)));
++        self.members.insert(pid);
++        Ok(())
++    }
++
++    /// Losing a display closes its nested views, not their jobs.
++    fn detach_tree(&mut self, sid: SessionId) {
++        let mut pending = alloc::vec![sid];
++        while let Some(parent) = pending.pop() {
++            for (_, inst) in self.instances.iter_mut() {
++                if inst.viewer == Some(parent) {
++                    pending.push(inst.principal.sid);
++                    inst.viewer = None;
++                    inst.display = None;
++                    inst.generation = inst.generation.saturating_add(1);
++                }
++            }
++        }
++    }
++
++    fn leave(&mut self, pid: u32) {
++        let Some(i) = self.find(pid) else { return };
++        self.members.remove(pid);
++        let empty = self.instances.get_mut(i).is_some_and(|inst| {
++            inst.pids.remove(pid);
++            inst.pids.is_empty()
++        });
++        if empty {
++            let inst = self.instances.take(i).expect("last session member");
++            self.detach_tree(inst.principal.sid);
++        }
++    }
++}
++
++static TABLE: Lock<Table> = Lock::new("principal", Table::new());
++
++fn key(pid: u64) -> Result<u32> {
++    if pid == 0 {
++        return Err(EPID);
++    }
++    u32::try_from(pid).map_err(|_| EPID)
++}
++
++/// The principal of `pid`, revoked or not (a dying process stays accountable).
++pub fn of(pid: u64) -> Option<Principal> {
++    let pid = u32::try_from(pid).ok()?;
++    let node = LockNode::new();
++    let t = TABLE.lock(&node);
++    t.find(pid).and_then(|i| t.instances.get(i)).map(|inst| inst.principal)
++}
++
++/// Give `pid` its principal; refused if it already has one.
++pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
++    let p = ParsedLogin::decode(&block).map_err(|_| EBADTEXT)?.login;
++    if p.to_text() != text {
++        return Err(EBADTEXT);
++    }
++    let pid = key(pid)?;
++    let node = LockNode::new();
++    let mut t = TABLE.lock(&node);
++    if t.members.contains(pid) {
++        return Err(EALREADY);
++    }
++    t.login(pid, p, block)
++}
++
++fn caller() -> Result<u32> {
++    if crate::devcons::current_user()? == b"none" {
++        return Err(ENOSESSION);
++    }
++    key(crate::devcons::current_pid()?)
++}
++
++pub fn sessions() -> Result<Vec<SessionInfo>> {
++    let pid = caller()?;
++    let node = LockNode::new();
++    let t = TABLE.lock(&node);
++    let owner = t.active(pid)?;
++    Ok(t.instances.iter().filter(|(_, s)| s.visible_to(owner)).map(|(_, s)| s.info()).collect())
++}
++
++pub(crate) fn listing() -> Result<Vec<u8>> {
++    let mut text = alloc::string::String::new();
++    use core::fmt::Write;
++    for s in sessions()? {
++        let mode = match s.display {
++            None => "detached",
++            Some(DisplayMode::Window) => "window",
++            Some(DisplayMode::Fullscreen) => "fullscreen",
++        };
++        for b in s.sid.0 {
++            write!(text, "{b:02x}").unwrap();
++        }
++        writeln!(text, " {} {mode}", s.generation).unwrap();
++    }
++    Ok(text.into_bytes())
++}
++
++pub(crate) fn presentation(line: &[u8]) -> Result<()> {
++    let mut args = core::str::from_utf8(line).map_err(|_| EBADTEXT)?.split_ascii_whitespace();
++    let mode = match args.next() {
++        Some("detach") => None,
++        Some("window") => Some(DisplayMode::Window),
++        Some("fullscreen") => Some(DisplayMode::Fullscreen),
++        _ => return Err(EBADTEXT),
++    };
++    let sid = args.next().ok_or(EBADTEXT)?.parse::<SessionId>().map_err(|_| EBADTEXT)?;
++    let generation = args.next().ok_or(EBADTEXT)?.parse::<u64>().map_err(|_| EBADTEXT)?;
++    if args.next().is_some() {
++        return Err(EBADTEXT);
++    }
++    let view = sessions()?.into_iter().find(|s| s.sid == sid).ok_or(ENOSESSION)?;
++    if view.generation != generation {
++        return Err(ESTALE);
++    }
++    set_display(view, mode).map(|_| ())
++}
++
++/// Compare-and-swap the presentation only. A late disconnect cannot close a newer view.
++pub fn set_display(expected: SessionInfo, display: Option<DisplayMode>) -> Result<SessionInfo> {
++    let pid = caller()?;
++    let node = LockNode::new();
++    let mut t = TABLE.lock(&node);
++    let owner = t.active(pid)?;
++    let viewer = t.instances.get(t.find(pid).ok_or(ENOSESSION)?).ok_or(ENOSESSION)?;
++    if viewer.display.is_none() {
++        return Err(ENOSESSION);
++    }
++    if display == Some(DisplayMode::Fullscreen)
++        && t.instances
++            .iter()
++            .any(|(_, s)| s.viewer == Some(owner.sid) && s.display == Some(DisplayMode::Fullscreen))
++    {
++        return Err(EATTACHED);
++    }
++    let i = t
++        .instances
++        .iter()
++        .find(|(_, s)| s.principal.sid == expected.sid && s.visible_to(owner))
++        .map(|(i, _)| i)
++        .ok_or(ENOSESSION)?;
++    let target = t.instances.get_mut(i).expect("visible session");
++    if target.info() != expected {
++        return Err(ESTALE);
++    }
++    match (target.display, display) {
++        (Some(_), Some(_)) => return Err(EATTACHED),
++        (None, None) => return Err(ESTALE),
++        (Some(_), None) if owner.sid != expected.sid && target.viewer != Some(owner.sid) => {
++            return Err(ENOSESSION);
++        }
++        _ => (),
++    }
++    target.generation = target.generation.checked_add(1).ok_or(ESTALE)?;
++    target.display = display;
++    target.viewer = display.map(|_| owner.sid);
++    let next = target.info();
++    if display.is_none() {
++        t.detach_tree(expected.sid);
++    }
++    Ok(next)
++}
++
++pub(crate) fn self_logout() -> Result<Selector> {
++    let pid = caller()?;
++    let node = LockNode::new();
++    TABLE.lock(&node).active(pid).map(Selector::Logout)
++}
++
++/// The rfork child joins its parent's instance; refused from a revoked one.
++pub fn fork(parent: u64, child: u64) -> Result<()> {
++    let Ok(parent) = u32::try_from(parent) else { return Ok(()) };
++    let node = LockNode::new();
++    let mut t = TABLE.lock(&node);
++    let Some(i) = t.find(parent) else { return Ok(()) };
++    let child = key(child)?;
++    if t.members.contains(child) {
++        return Err(EALREADY);
++    }
++    let inst = t.instances.get_mut(i).expect("parent instance");
++    if inst.revoked {
++        return Err(EFORKREVOKED);
++    }
++    inst.pids.insert(child);
++    t.members.insert(child);
++    Ok(())
++}
++
++pub fn exit(pid: u64) {
++    let Ok(pid) = u32::try_from(pid) else { return };
++    let node = LockNode::new();
++    TABLE.lock(&node).leave(pid);
++}
++
++/// The principal a `/proc/<pid>/snap` carries; a revoked one refuses.
++pub fn for_snapshot(pid: u64) -> Result<Option<Principal>> {
++    let pid = key(pid)?;
++    let node = LockNode::new();
++    let t = TABLE.lock(&node);
++    match t.find(pid).and_then(|i| t.instances.get(i)) {
++        Some(inst) if inst.revoked => Err(EREVOKED),
++        Some(inst) => Ok(Some(inst.principal)),
++        None => Ok(None),
++    }
++}
++
++/// A single trailer cannot describe a mixed family or a drop to `none`.
++pub fn check_member(identity: Option<Principal>, pid: u64, user: &[u8]) -> Result<()> {
++    if for_snapshot(pid)? != identity || (identity.is_some() && user == b"none") {
++        return Err("principal: unrepresentable snapshot identity");
++    }
++    Ok(())
++}
++
++/// Fork and revoke serialize on TABLE. Never sweep a subsequent login into this batch.
++pub(crate) fn revoke(sel: &Selector, mut kill: impl FnMut(u64) -> Result<()>) -> Result<()> {
++    let mut batch = Vec::new();
++    {
++        let node = LockNode::new();
++        let mut t = TABLE.lock(&node);
++        let mut closed = Vec::new();
++        for (_, inst) in t.instances.iter_mut() {
++            if !inst.revoked && sel.matches(&inst.principal) {
++                inst.revoked = true;
++                inst.display = None;
++                inst.viewer = None;
++                closed.push(inst.principal.sid);
++                batch.extend(inst.pids.iter());
++            }
++        }
++        for sid in closed {
++            t.detach_tree(sid);
++        }
++    }
++    let mut result = Ok(());
++    for pid in batch {
++        match kill(u64::from(pid)) {
++            Ok(()) | Err("devproc: no such process") => (),
++            Err(e) => result = Err(e),
++        }
++    }
++    result
++}
++
++// ---------------------------------------------------------------------------
++// The migration target's check
++// ---------------------------------------------------------------------------
++
++pub const EANONYMOUS: &str = "principal: snapshot carries no principal";
++pub const EUNVERIFIED: &str = "principal: missing or mismatched verified login";
++
++/// Preflight is not an installation permit. The destination agent must authorize the commit.
++pub fn check_target(
++    stream: &[u8],
++    current: &r9_identity_store::Current<'_>,
++    live: Option<Principal>,
++    peer: &[u8; 32],
++    floor: u16,
++) -> Result<Vec<u8>> {
++    let block = crate::proc_mig::snapshot_login(stream)?.ok_or(EANONYMOUS)?;
++    let live = live.ok_or(ENOSESSION)?;
++    let groups = current.verify_login(block, &live, peer, floor).map_err(|_| EUNVERIFIED)?;
++    if !groups.allows_named(live.policy_domain, "cpu_access") {
++        return Err(EUNVERIFIED);
++    }
++    Ok(groups.user_name().as_bytes().to_vec())
++}
++
++pub(crate) fn snapshot_block(p: Principal) -> Result<Arc<[u8]>> {
++    let node = LockNode::new();
++    let t = TABLE.lock(&node);
++    t.instances
++        .iter()
++        .find(|(_, s)| !s.revoked && s.principal == p)
++        .map(|(_, s)| s.block.clone())
++        .ok_or(EREVOKED)
++}
++
++#[cfg(test)]
++pub(crate) fn reset() {
++    let node = LockNode::new();
++    let mut t = TABLE.lock(&node);
++    t.instances.take_all();
++    t.members = RoaringBitmap::new();
++}
+diff --git a/port/src/principal_tests.rs b/port/src/principal_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b74efb5560934bc7854032c75b756cf6b41a58a
+--- /dev/null
++++ b/port/src/principal_tests.rs
+@@ -0,0 +1,468 @@
++use crate::dat::{Chan, OREAD, OWRITE};
++use crate::devcap::CapErr;
++use crate::devcap_tests::ready;
++use crate::migration_wire::{MAX_SNAP_BYTES, MigArch, MigWireError, ProcSnapHeader};
++use crate::principal::*;
++use crate::proc_mig::{self, NsMountEntry, ProcMigHooks, ProcSnapData, ProcSnapThread};
++use crate::{Result, devcap, devcons, devproc, hmacsha1};
++use crypto::identity::{
++    BundledCertificate, CertificateFields, CertificateRef, Domain, IssuerId, KeyId,
++    ParsedCredential, Serial, Subject, Uid,
++};
++use ds::idset64::IdSet64;
++const WIDE: u64 = 9007199254740993;
++const SERIAL: u64 = 4294967298;
++const ADMIN: &[u8] = b"dom=abababababababababababababababab uid=9007199254740993";
++
++fn block_for(
++    domain: Domain,
++    uid: Uid,
++    serial: Serial,
++    sid: SessionId,
++    issuer: IssuerId,
++) -> Vec<u8> {
++    let fields = CertificateFields {
++        reference: CertificateRef { domain, issuer_id: issuer, serial },
++        subject: Subject::User(uid),
++        issuer_kid: KeyId::new(1).unwrap(),
++        valid_from: 1,
++        expires: 12,
++        static_x25519_pub: [11; 32],
++    };
++    let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
++    let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
++    let credential = ParsedCredential::new(leaf, None).unwrap();
++    ParsedLogin::encode(&credential, sid, domain, &groups).unwrap()
++}
++fn first() -> Principal {
++    let block = block_for(
++        Domain([0xab; 16]),
++        Uid::new(WIDE).unwrap(),
++        Serial::new(SERIAL).unwrap(),
++        SessionId([1; 16]),
++        IssuerId::new([4; 16]).unwrap(),
++    );
++    ParsedLogin::decode(&block).unwrap().login
++}
++fn second() -> Principal {
++    Principal { sid: SessionId([2; 16]), ..first() }
++}
++fn bytes(p: Principal) -> Vec<u8> {
++    block_for(p.leaf.domain, p.uid, p.leaf.serial, p.sid, p.leaf.issuer_id)
++}
++fn grant(pid: u64, p: Principal) -> Result<()> {
++    p.validate().map_err(|_| EBADTEXT)?;
++    crate::principal::grant(pid, bytes(p).into(), &p.to_text())
++}
++
++fn cap(name: &[u8]) -> Chan {
++    devcap::walk(&devcap::attach(), name).unwrap()
++}
++
++fn post(data: &[u8], tagged: bool) -> Vec<u8> {
++    let mut hash = hmacsha1::hmac_sha1(data, b"test-key").to_vec();
++    if tagged {
++        hash.extend_from_slice(b"principal");
++        hash.extend_from_slice(&bytes(first()));
++    }
++    devcap::write(&mut cap(b"caphash"), &hash).unwrap();
++    [data, b"@test-key"].concat()
++}
++
++#[test]
++fn grant_is_explicit_authenticated_single_use_and_immutable() {
++    let _g = ready();
++    let tagged = [&[1; 20][..], b"principal"].concat();
++    assert!(devcap::write(&mut cap(b"caphash"), &tagged).is_err());
++    devcap::set_principal_issuer(|| true);
++    let mut read = devcons::walk(&devcons::attach(), b"principal").unwrap();
++    let mut text = [0; 512];
++    assert_eq!(devcons::read(&mut read, &mut text, 0), Ok(0));
++    assert!(devcons::open(&read, OWRITE).is_err());
++    assert!(devcons::write(&mut read, b"none").is_err());
++    let data = [b"glenda@alice@principal ".as_slice(), &first().to_text()].concat();
++    let present = |s: &[u8]| devcap::write(&mut cap(b"capuse"), s);
++    assert!(present(&post(&data, false)).is_err());
++    assert!(present(&post(b"glenda@alice@principal uid=7", true)).is_err());
++    let issued = post(&data, true);
++    let mut wrong = issued.clone();
++    wrong[data.len() - 1] = b'0';
++    assert!(present(&wrong).is_err());
++    assert_eq!(of(42), None);
++    assert_eq!(devcons::current_user().unwrap(), b"glenda");
++    let second = post(&[b"alice@bob@principal ".as_slice(), &first().to_text()].concat(), true);
++    let plain = post(b"alice@bob", false);
++    present(&issued).unwrap();
++    assert!(present(&issued).is_err());
++    for s in [&second, &plain] {
++        assert!(matches!(present(s), Err(CapErr::Static(EALREADY))));
++        assert!(present(s).is_err());
++    }
++    assert_eq!(devcons::current_user().unwrap(), b"alice");
++    let n = devcons::read(&mut read, &mut text, 0).unwrap() as usize;
++    assert_eq!(&text[..n], first().to_text());
++    assert_eq!(devcons::read(&mut read, &mut text, 4), Ok((n - 4) as u64));
++    assert_eq!(&text[..n - 4], &first().to_text()[4..]);
++    let mut user = devcons::walk(&devcons::attach(), b"user").unwrap();
++    devcons::write(&mut user, b"none").unwrap();
++    assert_eq!(devcons::current_user().unwrap(), b"none");
++    assert_eq!(of(42), Some(first()));
++    assert_eq!(sessions(), Err(ENOSESSION));
++    assert_eq!(self_logout(), Err(ENOSESSION));
++    exit(42);
++}
++
++#[test]
++fn bound_hostowner_cannot_mint_or_rename_and_admin_revoke_is_domain_scoped() {
++    let _g = ready();
++    devcap::set_principal_issuer(|| true);
++    grant(42, first()).unwrap();
++    grant(
++        43,
++        ParsedLogin::decode(&block_for(
++            Domain([1; 16]),
++            first().uid,
++            first().leaf.serial,
++            second().sid,
++            first().leaf.issuer_id,
++        ))
++        .unwrap()
++        .login,
++    )
++    .unwrap();
++    let hash = [&[1; 20][..], b"principal"].concat();
++    assert!(devcap::write(&mut cap(b"caphash"), &hash).is_err());
++    let mut owner = devcons::walk(&devcons::attach(), b"hostowner").unwrap();
++    assert!(devcons::write(&mut owner, b"bob").is_err());
++    assert_eq!(devcons::hostowner(), b"glenda");
++    assert_eq!(Selector::parse(b"uid=7"), Err(EBADSEL));
++    assert_eq!(sessions().unwrap().len(), 1);
++    revoke(&Selector::parse(ADMIN).unwrap(), |pid| {
++        assert_eq!(pid, 42);
++        Ok(())
++    })
++    .unwrap();
++    assert_eq!(for_snapshot(42), Err(EREVOKED));
++    assert!(for_snapshot(43).is_ok());
++    reset();
++}
++
++#[test]
++fn inherited_identity_cannot_be_replaced_or_outlive_exit() {
++    let _g = ready();
++    assert_eq!(grant(0, first()), Err(EPID));
++    assert_eq!(grant(1 << 32, first()), Err(EPID));
++    assert_eq!(
++        grant(
++            1,
++            Principal {
++                leaf: CertificateRef { domain: Domain([0; 16]), ..first().leaf },
++                ..first()
++            }
++        ),
++        Err(EBADTEXT)
++    );
++    fork(1, 2).unwrap();
++    assert_eq!(of(2), None);
++    grant(1, first()).unwrap();
++    assert_eq!(fork(1, 1 << 32), Err(EPID));
++    fork(1, 2).unwrap();
++    fork(2, 3).unwrap();
++    let other = Principal { uid: Uid::new(9).unwrap(), ..second() };
++    grant(4, other).unwrap();
++    assert_eq!(fork(4, 2), Err(EALREADY));
++    assert_eq!(grant(2, other), Err(EALREADY));
++    assert!(check_member(Some(first()), 4, b"bob").is_err());
++    assert!(check_member(Some(first()), 3, b"none").is_err());
++    assert!(check_member(Some(first()), 99, b"alice").is_err());
++    exit(1);
++    assert_eq!(of(2), Some(first()));
++    assert_eq!(of(3), Some(first()));
++    exit(2);
++    exit(3);
++    assert_eq!(grant(2, other), Err(EDUPSESSION));
++    grant(2, Principal { sid: SessionId([3; 16]), ..other }).unwrap();
++    assert_eq!(of(2).unwrap().uid.get(), 9);
++    reset();
++}
++
++#[test]
++fn revoke_serializes_with_fork_and_does_not_sweep_a_new_login() {
++    let _g = ready();
++    for bad in ["", "uid=", "serial=-1", "uid=4294967296", "uid=1 uid=2", "foo=7"] {
++        assert_eq!(Selector::parse(bad.as_bytes()), Err(EBADSEL));
++    }
++    grant(10, first()).unwrap();
++    fork(10, 11).unwrap();
++    grant(
++        12,
++        Principal {
++            uid: Uid::new(8).unwrap(),
++            leaf: CertificateRef { issuer_id: IssuerId::new([9; 16]).unwrap(), ..first().leaf },
++            sid: SessionId([3; 16]),
++            ..first()
++        },
++    )
++    .unwrap();
++    grant(
++        13,
++        Principal {
++            leaf: CertificateRef { serial: Serial::new(2).unwrap(), ..first().leaf },
++            sid: SessionId([4; 16]),
++            ..first()
++        },
++    )
++    .unwrap();
++    let both = Selector::parse(b"dom=abababababababababababababababab issuer=04040404040404040404040404040404 serial=4294967298").unwrap();
++    assert!(Selector::parse(b"dom=abababababababababababababababab serial=4294967298").is_err());
++    assert!(!both.matches(&Principal {
++        leaf: CertificateRef { issuer_id: IssuerId::new([9; 16]).unwrap(), ..first().leaf },
++        ..first()
++    }));
++    let mut killed = vec![];
++    revoke(&both, |pid| {
++        assert_eq!(for_snapshot(pid), Err(EREVOKED));
++        assert_eq!(of(pid), Some(first()));
++        assert_eq!(fork(pid, 15), Err(EFORKREVOKED));
++        if killed.is_empty() {
++            assert_eq!(grant(14, first()), Err(EDUPSESSION));
++            grant(14, second())?;
++        }
++        killed.push(pid);
++        Ok(())
++    })
++    .unwrap();
++    assert_eq!(killed, [10, 11]);
++    assert_eq!(for_snapshot(14), Ok(Some(second())));
++    assert_eq!(for_snapshot(12).unwrap().unwrap().uid.get(), 8);
++    assert_eq!(for_snapshot(13).unwrap().unwrap().leaf.serial.get(), 2);
++    let serial = Selector::parse(
++        b"dom=abababababababababababababababab issuer=04040404040404040404040404040404 serial=2",
++    )
++    .unwrap();
++    revoke(&serial, |pid| {
++        assert_eq!(pid, 13);
++        exit(pid);
++        Err("devproc: no such process")
++    })
++    .unwrap();
++    revoke(&serial, |_| panic!("duplicate kill")).unwrap();
++    reset();
++}
++
++#[test]
++fn session_id_is_mandatory_and_cannot_join_an_existing_login() {
++    let _g = ready();
++    let text = first().to_text();
++    assert_eq!(
++        crate::principal::grant(42, bytes(first()).into(), &text[..text.len() - 37]),
++        Err(EBADTEXT)
++    );
++    assert_eq!(
++        crate::principal::grant(42, bytes(first()).into(), &second().to_text()),
++        Err(EBADTEXT)
++    );
++    assert_eq!(grant(42, Principal { sid: SessionId([0; 16]), ..first() }), Err(EBADTEXT));
++    grant(42, first()).unwrap();
++    assert_eq!(grant(43, first()), Err(EDUPSESSION));
++    assert_eq!(grant(43, Principal { uid: Uid::new(9).unwrap(), ..first() }), Err(EDUPSESSION));
++    assert_eq!(of(43), None);
++    reset();
++}
++
++#[test]
++fn two_logins_share_a_cert_but_not_lifetime_or_display() {
++    let _g = ready();
++    grant(42, first()).unwrap();
++    fork(42, 43).unwrap();
++    let original_view = sessions().unwrap()[0];
++    let detached = set_display(original_view, None).unwrap();
++    assert_eq!(detached.display, None);
++    assert_eq!(for_snapshot(43), Ok(Some(first())));
++    fork(43, 44).unwrap();
++    exit(42);
++    grant(42, second()).unwrap();
++    let visible = sessions().unwrap();
++    assert_eq!(visible.len(), 2);
++    assert!(visible.contains(&detached));
++    let original = visible.into_iter().find(|s| s.sid == second().sid).unwrap();
++    let window = set_display(detached, Some(DisplayMode::Window)).unwrap();
++    assert_eq!(set_display(detached, Some(DisplayMode::Fullscreen)), Err(ESTALE));
++    assert_eq!(set_display(window, Some(DisplayMode::Fullscreen)), Err(EATTACHED));
++    let closed = set_display(window, None).unwrap();
++    let full = set_display(closed, Some(DisplayMode::Fullscreen)).unwrap();
++    assert_eq!(set_display(window, None), Err(ESTALE));
++    assert!(sessions().unwrap().contains(&original));
++    assert!(sessions().unwrap().contains(&full));
++    assert!(check_member(Some(second()), 43, b"alice").is_err());
++    let mut killed = Vec::new();
++    revoke(&self_logout().unwrap(), |pid| {
++        killed.push(pid);
++        Ok(())
++    })
++    .unwrap();
++    assert_eq!(killed, [42]);
++    assert_eq!(sessions(), Err(EREVOKED));
++    assert_eq!(for_snapshot(43), Ok(Some(first())));
++    assert_eq!(for_snapshot(44), Ok(Some(first())));
++    exit(42);
++    grant(42, Principal { sid: SessionId([3; 16]), ..first() }).unwrap();
++    let survivor = sessions().unwrap().into_iter().find(|s| s.sid == first().sid).unwrap();
++    assert_eq!(survivor.display, None);
++    assert!(survivor.generation > full.generation);
++    set_display(survivor, Some(DisplayMode::Window)).unwrap();
++    reset();
++}
++
++#[test]
++fn logout_ends_only_its_tree_and_admin_revocation_also_reaches_detached_jobs() {
++    let _g = ready();
++    grant(42, first()).unwrap();
++    fork(42, 43).unwrap();
++    fork(43, 44).unwrap();
++    grant(45, second()).unwrap();
++    grant(46, Principal { uid: Uid::new(8).unwrap(), sid: SessionId([3; 16]), ..first() }).unwrap();
++    assert_eq!(sessions().unwrap().len(), 2);
++    let mine = sessions().unwrap().into_iter().find(|s| s.sid == first().sid).unwrap();
++    let other = sessions().unwrap().into_iter().find(|s| s.sid == second().sid).unwrap();
++    assert_eq!(set_display(other, None), Err(ENOSESSION));
++    let mut killed = Vec::new();
++    set_display(mine, None).unwrap();
++    revoke(&self_logout().unwrap(), |pid| {
++        killed.push(pid);
++        Ok(())
++    })
++    .unwrap();
++    assert_eq!(killed, [42, 43, 44]);
++    assert_eq!(for_snapshot(45), Ok(Some(second())));
++    assert_eq!(fork(43, 47), Err(EFORKREVOKED));
++    exit(42);
++    grant(42, Principal { sid: SessionId([4; 16]), ..first() }).unwrap();
++    let more = sessions().unwrap().into_iter().find(|s| s.sid == SessionId([4; 16])).unwrap();
++    set_display(more, None).unwrap();
++    revoke(&Selector::parse(ADMIN).unwrap(), |pid| {
++        killed.push(pid);
++        Ok(())
++    })
++    .unwrap();
++    assert_eq!(&killed[3..], &[45, 42]);
++    assert_eq!(for_snapshot(46).unwrap().unwrap().uid.get(), 8);
++    reset();
++}
++
++fn snapshot() -> ProcSnapData {
++    ProcSnapData {
++        arch: MigArch::X86_64,
++        pid: 17,
++        sec_flags: 0,
++        frozen: true,
++        threads: vec![ProcSnapThread { slot: 0, regs: vec![1; 9], stack: vec![2; 16] }],
++        fds: vec![],
++        ns_mounts: vec![NsMountEntry {
++            mount_slot: 1,
++            flags: 0,
++            spec: b"srv".to_vec(),
++            mount_point: b"/n".to_vec(),
++        }],
++    }
++}
++
++struct Frozen;
++impl ProcMigHooks for Frozen {
++    fn capture_proc_snap(&self, pid: u64) -> Result<ProcSnapData> {
++        assert_eq!(pid, 17);
++        Ok(snapshot())
++    }
++    fn set_dirty_tracking(&self, _: u64, _: bool) -> Result<()> {
++        unreachable!()
++    }
++    fn freeze_group(&self, _: u64) -> Result<()> {
++        unreachable!()
++    }
++    fn thaw_group(&self, _: u64) -> Result<()> {
++        unreachable!()
++    }
++    fn harvest_dirty_mm(&self, _: u64, _: bool) -> Result<proc_mig::ProcDirtyData> {
++        unreachable!()
++    }
++}
++
++#[test]
++fn device_rechecks_writer_and_blocks_snapshot_after_revoke() {
++    let _g = ready();
++    static KILLED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
++    devproc::set_proc_hooks(devproc::ProcHooks {
++        list: Vec::new,
++        info: |_, _| false,
++        set_pri: |_, _| unreachable!(),
++        set_private: |_| unreachable!(),
++        waitstop: |_| unreachable!(),
++        ns: |_, _| false,
++        kill: |pid| {
++            KILLED.lock().unwrap().push(pid);
++            Ok(())
++        },
++    });
++    proc_mig::set_hooks(&Frozen);
++    grant(17, first()).unwrap();
++    fork(17, 18).unwrap();
++    grant(19, Principal { uid: Uid::new(8).unwrap(), sid: SessionId([3; 16]), ..first() }).unwrap();
++    let dir = devproc::walk(&devproc::attach(), b"17").unwrap();
++    let mut snap = devproc::open(&devproc::walk(&dir, b"snap").unwrap(), OREAD).unwrap();
++    let mut buf = [0; 4096];
++    let n = devproc::read(&mut snap, &mut buf, 0).unwrap() as usize;
++    assert_eq!(proc_mig::snapshot_principal(&buf[..n]), Ok(Some(first())));
++    devcap::remove(&cap(b"caphash")).unwrap();
++    let mut ctl = devcap::open(&cap(b"revoke"), OWRITE).unwrap();
++    devcons::tests::set_stub_user(b"alice");
++    assert!(devcap::open(&ctl, OWRITE).is_err());
++    assert!(devcap::write(&mut ctl, ADMIN).is_err());
++    devcons::tests::set_stub_user(b"glenda");
++    grant(42, second()).unwrap();
++    assert!(devcap::write(&mut ctl, ADMIN).is_err());
++    assert!(devcap::write(&mut ctl, b"self uid=7").is_err());
++    let mut mine = devcap::open(&cap(b"revoke"), OWRITE).unwrap();
++    devcap::write(&mut mine, b"self\n").unwrap();
++    assert_eq!(*KILLED.lock().unwrap(), [42]);
++    assert_eq!(for_snapshot(17), Ok(Some(first())));
++    exit(42);
++    devcap::write(&mut ctl, ADMIN).unwrap();
++    devcap::write(&mut ctl, ADMIN).unwrap();
++    assert_eq!(*KILLED.lock().unwrap(), [42, 17, 18]);
++    assert_eq!(devproc::read(&mut snap, &mut buf, 64), Err(EREVOKED));
++    reset();
++}
++
++#[test]
++fn trailer_is_exact_bounded_and_never_silently_downgraded() {
++    let _g = ready();
++    grant(42, first()).unwrap();
++    let mut d = snapshot();
++    let plain = proc_mig::encode_proc_snap(&d).unwrap();
++    let v3 = proc_mig::encode_identified(&d, 3, Some(first())).unwrap();
++    assert_eq!(proc_mig::snapshot_principal(&plain), Ok(None));
++    assert_eq!(proc_mig::snapshot_principal(&v3), Ok(Some(first())));
++    assert_eq!(ProcSnapHeader::decode(&v3), Err(MigWireError::UnsupportedVersion(3)));
++    assert!(proc_mig::encode_identified(&d, 1, Some(first())).is_err());
++    assert!(proc_mig::encode_identified(&d, 2, Some(first())).is_err());
++    assert!(proc_mig::encode_identified(&d, 3, None).is_err());
++    assert_eq!(v3.len(), plain.len() + bytes(first()).len());
++    assert_eq!(&v3[48..plain.len()], &plain[48..]);
++    assert_eq!(&v3[plain.len() + 64..plain.len() + 80], &first().sid.0);
++    for (i, value) in [(8, 1), (8, 2), (44, 0), (44, 63), (45, 255), (48, 1), (v3.len() - 1, 255)] {
++        let mut bad = v3.clone();
++        bad[i] = value;
++        assert!(proc_mig::snapshot_principal(&bad).is_err());
++    }
++    let mut bad = v3.clone();
++    bad[plain.len() + 64..plain.len() + 80].fill(0);
++    assert!(proc_mig::snapshot_principal(&bad).is_err());
++    let mut bad = v3.clone();
++    bad[plain.len()..plain.len() + 16].fill(0);
++    assert!(proc_mig::snapshot_principal(&bad).is_err());
++    assert!(proc_mig::snapshot_principal(&v3[..v3.len() - 1]).is_err());
++    assert!(proc_mig::snapshot_principal(&[v3.as_slice(), &[0]].concat()).is_err());
++    d.threads[0].stack.resize(MAX_SNAP_BYTES as usize - plain.len() + 16, 0);
++    assert_eq!(proc_mig::encode_proc_snap(&d).unwrap().len(), MAX_SNAP_BYTES as usize);
++    assert_eq!(proc_mig::encode_identified(&d, 3, Some(first())), Err(proc_mig::ESNAPTOOBIG));
++}
+diff --git a/port/src/proc_mig.rs b/port/src/proc_mig.rs
+index da5a47ed35f5cbc9b50dccf79b8116fc2b4c92e1..f0b50cab52c108f37faa82eb0a1bc258c347a8c4 100644
+--- a/port/src/proc_mig.rs
++++ b/port/src/proc_mig.rs
+@@ -34,7 +34,9 @@ use ds::roaring::ARRAY_MAX;
+ 
+ use crate::Result;
+ use crate::mcslock::{Lock, LockNode};
++use crate::principal::Principal;
+ use crate::migration_wire::{
++    PSNAP_WIRE_V3,
+     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
+     DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
+     MAX_SNAP_THREADS, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
+@@ -457,6 +459,14 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
+ /// [`encode_proc_snap`] as header `version`; a v1 stream (for an older
+ /// peer) refuses counts and mount slots past u16.
+ pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>> {
++    encode_identified(data, version, None)
++}
++
++pub(crate) fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Principal>) -> Result<Vec<u8>> {
++    if principal.is_some() != (version == PSNAP_WIRE_V3) {
++        return Err("proc_mig: snapshot v3 requires a session; older formats forbid it");
++    }
++    let identity = principal.map(crate::principal::snapshot_block).transpose()?;
+     if version == crate::migration_wire::PSNAP_WIRE_V1
+         && (data.ns_mounts.iter().any(|m| m.mount_slot > u16::MAX as u32)
+             || data.fds.iter().any(|f| f.mount_slot > u16::MAX as u32))
+@@ -525,17 +535,44 @@ pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>>
+     };
+ 
+     let mut out = vec![0u8; ProcSnapHeader::LEN];
+-    hdr.encode_as(&mut out[..ProcSnapHeader::LEN], version)
++    let size = identity.as_ref().map_or(0, |block| block.len());
++    if hdr.stream_len() + size as u64 > u64::from(MAX_SNAP_BYTES) { return Err(ESNAPTOOBIG); }
++    hdr.encode_envelope(&mut out[..ProcSnapHeader::LEN], version, size as u32)
+         .map_err(|_| "proc_mig: invalid snapshot header")?;
+     out.extend_from_slice(&ureg_blob);
+     out.extend_from_slice(&fd_records);
+     out.extend_from_slice(&ns_blob);
++    if let Some(block) = identity {
++        out.extend_from_slice(&block);
++    }
+     if out.len() > MAX_SNAP_BYTES as usize {
+         return Err(ESNAPTOOBIG);
+     }
+     Ok(out)
+ }
+ 
++/// Check envelope framing, not thread/fd/namespace semantics or provenance.
++pub fn snapshot_principal(stream: &[u8]) -> Result<Option<Principal>> {
++    snapshot_login(stream)?.map(|bytes| crypto::identity::login::ParsedLogin::decode(bytes)
++        .map(|decoded| decoded.login).map_err(|_| "proc_mig: invalid login block")).transpose()
++}
++
++pub fn snapshot_login(stream: &[u8]) -> Result<Option<&[u8]>> {
++    let (header, _, len) = ProcSnapHeader::decode_envelope(stream)
++        .map_err(|_| "proc_mig: invalid snapshot header")?;
++    let total = header.stream_len() + u64::from(len);
++    if total > u64::from(MAX_SNAP_BYTES) {
++        return Err(ESNAPTOOBIG);
++    }
++    if total != stream.len() as u64 || header.pid == 0 {
++        return Err("proc_mig: invalid snapshot envelope");
++    }
++    if len == 0 {
++        return Ok(None);
++    }
++    Ok(Some(&stream[header.stream_len() as usize..]))
++}
++
+ /// A snapshot too long for the one write a target installs it from.
+ pub const ESNAPTOOBIG: &str = "proc_mig: snapshot over 1048552 bytes, one 1 MiB 9P write";
+ const _: () = assert!(MAX_SNAP_BYTES == 1_048_552, "ESNAPTOOBIG names the limit");
+diff --git a/port/tests/devcons_test.rs b/port/tests/devcons_test.rs
+index 12b0f19e7dc4ca87ccffb178025ed353d6858cdc..beb4f32ee5268557c99b0705bb94f923df4bbaa3 100644
+--- a/port/tests/devcons_test.rs
++++ b/port/tests/devcons_test.rs
+@@ -264,6 +264,19 @@ fn cons_read_path_cooked_raw_del_and_consctl() {
+     assert!(echoed[..1024].iter().all(|b| *b == b'a') && &echoed[1024..] == b"\r\n");
+ }
+ 
++fn root_listing() -> Vec<u8> {
++    let mut rd = devcons::open(&devcons::attach(), OREAD).expect("open root dir");
++    let mut listing = Vec::new();
++    let mut chunk = [0u8; 1024];
++    loop {
++        let n = devcons::read(&mut rd, &mut chunk, u64::MAX).expect("dir read") as usize;
++        if n == 0 {
++            return listing;
++        }
++        listing.extend_from_slice(&chunk[..n]);
++    }
++}
++
+ /// CR-01: the stat(5) wire record is FOUR length-prefixed strings (name,
+ /// uid, gid, muid — libc's statcheck walks four and rejects a record that
+ /// ends early, convM2D.c).  Pin the shape devproc_test's parse_dir way:
+@@ -298,9 +311,8 @@ fn stat_records_carry_four_strings() {
+ 
+     // The root directory listing's records are the same 4-string shape
+     // (libc dirread's statcheck runs per record).
+-    let mut rd = devcons::open(&root, OREAD).expect("open root dir");
+-    let mut listing = [0u8; 1024];
+-    let n = devcons::read(&mut rd, &mut listing, u64::MAX).expect("dir read") as usize;
++    let listing = root_listing();
++    let n = listing.len();
+     let mut i = 0usize;
+     let mut recs = 0;
+     while i + 2 <= n {
+@@ -365,9 +377,8 @@ fn pid_file_serves_the_callers_pid() {
+     assert_eq!(length, 4, "stat length tracks the pid content length");
+ 
+     // The root-dir listing's pid record carries the same length.
+-    let mut rd = devcons::open(&root, OREAD).expect("open root dir");
+-    let mut listing = [0u8; 1024];
+-    let n = devcons::read(&mut rd, &mut listing, u64::MAX).expect("dir read") as usize;
++    let listing = root_listing();
++    let n = listing.len();
+     let mut i = 0usize;
+     let mut found = false;
+     while i + 2 <= n {
+diff --git a/port/tests/kdev_parity.rs b/port/tests/kdev_parity.rs
+index 880353fab9c67af21f8b27b812ce93746f2545fb..c451af3e2bdeff999666c2c21461e7deea25ad75 100644
+--- a/port/tests/kdev_parity.rs
++++ b/port/tests/kdev_parity.rs
+@@ -393,11 +393,13 @@ fn devcons_parity_time_hostowner_user_pid_swap() {
+             "bintime",
+             "swap",
+             "sysname",
+-            "mnt"
++            "mnt",
++            "principal"
+         ],
+         "#c's file table"
+     );
+     let user = files.iter().find(|e| e.name == "user").unwrap();
++    assert_eq!(files.iter().find(|e| e.name == "principal").unwrap().mode, 0o444);
+     assert_eq!(user.mode, 0o666, "the donor's #c/user is 0666 (userwrite)");
+     assert!(
+         files.iter().all(|e| e.dev == DEV_CONS as u32
+diff --git a/port/tests/namespace_test.rs b/port/tests/namespace_test.rs
+index 36fe10030a47e12bca7090f4668182ab64241235..1c8bc44b7a2bd228caaed605a2191cead87d909c 100644
+--- a/port/tests/namespace_test.rs
++++ b/port/tests/namespace_test.rs
+@@ -398,7 +398,7 @@ fn union_walk_order_mbefore_underlying_mafter() {
+ // ---------------------------------------------------------------------------
+ 
+ /// `#c`'s files, its table's order.
+-const CONS_FILES: [&str; 14] = [
++const CONS_FILES: [&str; 15] = [
+     "cons",
+     "null",
+     "user",
+@@ -413,6 +413,7 @@ const CONS_FILES: [&str; 14] = [
+     "swap",
+     "sysname",
+     "mnt",
++    "principal",
+ ];
+ 
+ /// The image's own /dev.
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index 209b1bf60b96900350f3fa78a200ff008f948993..fcebea1f7385d84fe48def545524b5a6efb578ae 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -920,6 +920,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+     // ever reads it, and even there the value is dead state kept honest.
+     #[cfg(dev_cap)]
+     port::devcap::set_tick_hook(platform::timer::ticks);
++    #[cfg(dev_cap)]
++    port::devcap::set_principal_issuer(proc::principal_issuer);
+     // Unified kproc + block/wake hook registry:
+     // kernel workers (pager) and devpipe share this single arch registration.
+     port::kproc::set_hooks(port::kproc::KprocHooks {
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index ad1a823b7ac424d3abf8c6cf8124216ce81bf971..a132c364388ff5ba0b827f29c9179f260c006e87 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -4747,6 +4747,15 @@ pub fn current_user() -> Vec<u8> {
+     current().expect("user read with no current process").user.clone()
+ }
+ 
++#[cfg(dev_cap)]
++pub fn principal_issuer() -> bool {
++    let Some(p) = current() else { return false };
++    if !p.privatemem || !p.no_legacy {return false}
++    let Some(source) = p.text_source.clone() else {return false};
++    drop(p);
++    port::devcap::issuer_image(b"amd64",source.backing.file_len(),|off,buf|source.read_at(off,buf)).unwrap_or(false)
++}
++
+ /// Mutate the calling proc's user (devcons's UserHooks.set — devcap
+ /// capuse's success path, the donor's `kstrdup(&up->user, to)`).
+ pub fn set_current_user(user: Vec<u8>) {
+@@ -4784,7 +4793,8 @@ fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
+         let need = {
+             let node = LockNode::new();
+             let table = PROC_TABLE.lock(&node);
+-            table.procs.iter().flatten().filter(|p| p.user.as_slice() == old).count()
++            table.procs.iter().flatten()
++                .filter(|p| p.user.as_slice() == old && port::principal::of(p.pid).is_none()).count()
+         };
+         while spare.len() < need {
+             spare.push(new.to_vec());
+@@ -4796,7 +4806,7 @@ fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
+             let mut table = PROC_TABLE.lock(&node);
+             let mut short = false;
+             for p in table.procs.iter_mut().flatten() {
+-                if p.user.as_slice() != old {
++                if p.user.as_slice() != old || port::principal::of(p.pid).is_some() {
+                     continue;
+                 }
+                 let Some(name) = spare.pop() else {
+@@ -5608,6 +5618,7 @@ fn rfork_copy(
+     // Fork: alias parent's swapped private pages into
+     // `child.private_space` (copy semantics on first touch, zero frames now).
+     crate::swap_arch::fork_alias_swapped(parent, child, rfmem)?;
++    port::principal::fork(parent.pid, child.pid)?;
+ 
+     // A shared-class attached segment is one segment object
+     // with one page map (plan 09-05b, `sharedseg.rs`): the child's list
+diff --git a/x86_64/src/proc_mig.rs b/x86_64/src/proc_mig.rs
+index 1ccfc7fe740a953020fc5386830c5b741e5ab73a..6c0bdb92ce9c370c285354cc4a2fbe05c5d791dd 100644
+--- a/x86_64/src/proc_mig.rs
++++ b/x86_64/src/proc_mig.rs
+@@ -464,6 +464,13 @@ impl ProcMigHooks for Hooks {
+                 })
+                 .collect();
+             members.sort_unstable_by_key(|p| p.pid);
++            let identity = port::principal::for_snapshot(pid)?;
++            for p in &members {
++                if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
++                    return Err(SNAP_NOT_FROZEN);
++                }
++                port::principal::check_member(identity, p.pid, &p.user)?;
++            }
+             let threads = capture_threads(&members);
+             let Some(proc) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
+                 return Err("proc_mig: no such process");
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index 6e24b4c239124c9bb066f2766b6a37fe694d0d70..f1e46c0ded7b8606520e12389fd5ed2610ae71a8 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -2624,6 +2624,7 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
+     proc.note_queue = VecDeque::new();
+     proc::sweep_husk_payloads(proc);
+     proc.state = ProcState::Moribund;
++    port::principal::exit(proc.pid);
+     let pid = proc.pid;
+     if crate::debugflags::proc_trace() {
+         println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));
