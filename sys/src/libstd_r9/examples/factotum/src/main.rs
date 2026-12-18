@@ -474,6 +474,90 @@ mod r9_shell {
         post("#¤/sessions", cmd.as_bytes())
     }
 
+    fn restore_job() -> Result<ExitCode, String> {
+        use r9_cmdlib::auth::{Identity, live::LiveIdentity};
+        use std::os::r9::process::CommandExt;
+        let mut cap = Vec::new();
+        io::stdin().take(1024).read_to_end(&mut cap).map_err(|e| e.to_string())?;
+        if cap.len() >= 1024 || !cap.windows(11).any(|w| w == b"@principal ") {
+            return Err("invalid transfer post".into());
+        }
+        post("#¤/capuse", &cap).map_err(|_| "transfer refused")?;
+        let user = read_user();
+        LiveIdentity.newns(&user, None)?;
+        Err(Command::new(factotum::migration::IMAGE).env("user", &user).exec().to_string())
+    }
+
+    fn receive_job(args: &[String]) -> Result<ExitCode, String> {
+        use factotum::migration::{Job, Link, image_digest, progress, snapshot_login};
+        use std::net::{SocketAddr, TcpListener};
+        use std::time::Duration;
+        let [endpoint, config] = args else { return Err("expected IP:PORT /profile".into()) };
+        let addr = endpoint.parse::<SocketAddr>().map_err(|_| "invalid listen address")?;
+        if !cfg!(target_arch = "aarch64") || addr.ip().is_unspecified() || addr.port() == 0 {
+            return Err("invalid destination".into());
+        }
+        rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG | Rfork::RFNOLEGACY)
+            .map_err(|e| e.to_string())?;
+        if !mark_private("factotum") {
+            return Err("isolation required".into());
+        }
+        let agent = Resident::load(config.as_ref(), io::stdin().lock())?;
+        let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
+        println!("factotum: migration listener ready");
+        let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+        drop(listener);
+        let mut link = Link::open(tcp, &agent, meshsession::Role::Server)?;
+        link.expect(&image_digest()?)?;
+        let text = link.receive(512)?;
+        let snapshot = link.receive(1_048_552)?;
+        let count = progress(&snapshot, 0)?;
+        let id = snapshot_login(&snapshot)?;
+        if text != id.to_text() {
+            return Err("source principal mismatch".into());
+        }
+        let mut grant = link.authorize(&agent, &snapshot, id)?;
+        link.send(b"prepared")?;
+        link.expect(b"commit")?;
+        let job = grant.install(&snapshot, Some(id), |user, _| {
+            let mut once = [0; 20];
+            File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut once))
+                .map_err(|e| e.to_string())?;
+            let to = format!(
+                "{user}@principal {}",
+                std::str::from_utf8(&text).map_err(|_| "invalid login")?
+            );
+            let (cap, hash) = factotum::cap::mkcap_with_random(&read_user(), &to, &once);
+            post("#¤/caphash", &[hash.as_slice(), b"principal", &snapshot].concat())?;
+            let mut job = Job(Command::new("/bin/factotum")
+                .arg("restore-v3")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?);
+            job.0.stdin.take().unwrap().write_all(cap.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(job)
+        })?;
+        std::thread::sleep(Duration::from_millis(900));
+        let resumed = job.snapshot()?;
+        let advanced = progress(&resumed, count)?;
+        if snapshot_login(&resumed)? != id || advanced <= count {
+            return Err("restored job did not advance".into());
+        }
+        job.thaw()?;
+        println!("factotum: resumed pid={} count={count} advanced={advanced}", job.0.id());
+        link.send(&[id.sid.0.as_slice(), &advanced.to_le_bytes()].concat())?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        std::thread::spawn(move || {
+            while link.expect(b"alive").is_ok() && tx.send(()).is_ok() && link.send(b"ok").is_ok() {
+            }
+        });
+        while agent.current() && rx.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        job.stop()?;
+        println!("factotum: remote job reaped");
+        Ok(ExitCode::SUCCESS)
+    }
+
     fn post(path: &str, bytes: &[u8]) -> Result<(), String> {
         let mut file = OpenOptions::new().write(true).open(path).map_err(|e| e.to_string())?;
         if file.write(bytes).map_err(|e| e.to_string())? != bytes.len() {
@@ -623,6 +707,18 @@ mod r9_shell {
         let mut raw_args = std::env::args();
         let argv0 = raw_args.next().unwrap_or_else(|| "factotum".to_string());
         let rest: Vec<String> = raw_args.collect();
+        if rest.first().is_some_and(|s| s == "receive-v3") {
+            return receive_job(&rest[1..]).unwrap_or_else(|e| {
+                eprintln!("receive-v3: {e}");
+                ExitCode::FAILURE
+            });
+        }
+        if rest.as_slice() == ["restore-v3"] {
+            return restore_job().unwrap_or_else(|e| {
+                eprintln!("restore-v3: {e}");
+                ExitCode::FAILURE
+            });
+        }
         if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("session") {
             return session_command(&rest).map(|_| ExitCode::SUCCESS).unwrap_or_else(|e| {
                 eprintln!("session: {e}");

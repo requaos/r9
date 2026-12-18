@@ -19,7 +19,7 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
     save("witness.pub", &public);
     save("root.pub", &key.ed25519_pub);
     let uid = Uid::new(WIDE).unwrap();
-    let groups = IdSet64::from_sorted_unique(&[64, IMPORT]).unwrap();
+    let groups = IdSet64::from_sorted_unique(&[64, 65, IMPORT]).unwrap();
     let cert = |serial, subject, secret, grants: &IdSet64| {
         let fields = CertificateFields {
             reference: CertificateRef {
@@ -39,7 +39,7 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
     let mut granted = groups.clone();
     if std::env::var("R9_IS4_NATIVE").as_deref() == Ok("1") {
         // Force multiple auth-fid and agent transfers without expanding the local allowlist.
-        let mut ids = vec![64, IMPORT];
+        let mut ids = vec![64, 65, IMPORT];
         ids.extend((1..=5000).map(|i| IMPORT + i * 32));
         granted = IdSet64::from_sorted_unique(&ids).unwrap();
         assert!(granted.encoded_len().unwrap() > 8192);
@@ -90,7 +90,13 @@ pub fn create(output: &Path, cache: &Path, witness: &Path) {
         "agent.conf",
         b"cpu server cpu is4.test 1 /is4 /tmp/current /is4/witness.pub /is4/node.digest\n",
     );
-    let users = format!("{WIDE}:ada::\ng64:cpu_access::\ng{IMPORT}:import::\n");
+    for role in ["server", "client"] {
+        let config = format!(
+            "move {role} migration {DOMAIN} 1 /is4 /is4/old.ack /is4/witness.pub /is4/node.digest\n"
+        );
+        save(&format!("move-{role}.conf"), config.as_bytes());
+    }
+    let users = format!("{WIDE}:ada::\ng64:cpu_access::\ng65:migrate::\ng{IMPORT}:import::\n");
     let signature = directory::sign(&pin, 1, users.as_bytes(), &signing).unwrap();
     let labels =
         VerifiedLabels::verify_users(&pin, DOMAIN, &signature, users.as_bytes(), 1).unwrap();

@@ -112,6 +112,41 @@ fn read_export(user: &str, tree: &str, refusal: Option<&str>) {
 
 pub fn run(args: &[String]) {
     match args[0].as_str() {
+        "sibling" => sessions::sibling(),
+        "revoke" => sessions::revoke(),
+        "move" | "moving" | "receive" => {
+            let dst = "169.254.9.2:17123";
+            let role = args[0].as_str();
+            let mut cmd = if role == "move" {
+                let mut cmd = Command::new("/bin/factotum");
+                cmd.args(["login-v3", "/is4/cpu-client.conf", "/bin/is4live", "deploy", "moving"]);
+                cmd
+            } else {
+                let mut cmd = Command::new("/bin/migd");
+                if role == "moving" {
+                    cmd.args(["--send-v3", dst, "/is4/move-client.conf"]);
+                } else {
+                    cmd.args(["--receive-v3", dst, "/is4/move-server.conf"]);
+                }
+                cmd
+            };
+            let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(if role == "receive" { &SERVER } else { &CLIENT }).unwrap();
+            pipe.write_all(&PSK).unwrap();
+            drop(pipe);
+            if role == "moving" {
+                use std::os::r9::process::CommandExt;
+                while !Path::new("/tmp/end-move").exists() {
+                    assert!(child.try_wait().unwrap().is_none(), "migration stopped early");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                panic!("logout: {}", Command::new("/bin/session").arg("logout").exec());
+            }
+            let status = child.wait().unwrap();
+            assert_eq!(status.success(), role == "receive");
+            println!("is5: {role} supervisor reaped");
+        }
         "sessions" => sessions::run(),
         "member" => sessions::member(&args[1]),
         "setup" => setup(),

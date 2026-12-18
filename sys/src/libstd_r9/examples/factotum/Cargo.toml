@@ -15,6 +15,7 @@ r9-identity-transport = { path = "../../../lib/r9-identity-transport" }
 r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
 r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 crypto = { path = "../../../../../crypto" }
+meshsession = { path = "../meshsession" }
 ds = { path = "../../../../../ds" }
 
 # Argon2id (RFC 9106), the memory-hard KDF that turns a passphrase into the
@@ -28,7 +29,6 @@ argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "z
 
 [dev-dependencies]
 # Exercise certified segmented RPCs with the real caller and signed group policy.
-meshsession = { path = "../meshsession" }
 r9-rbac = { path = "../../../lib/r9-rbac" }
 
 [profile.dev]

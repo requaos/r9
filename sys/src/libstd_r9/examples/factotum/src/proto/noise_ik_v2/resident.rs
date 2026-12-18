@@ -110,6 +110,7 @@ impl Resident {
         let group = match *service {
             "cpu" => "cpu_access",
             "import" => "import",
+            "migration" => "migrate",
             _ => return Err(REFUSED.into()),
         };
         let base = Path::new(base);
@@ -215,6 +216,14 @@ impl Resident {
         self.role == role && self.name == name
     }
 
+    pub(crate) fn is_migration(&self) -> bool {
+        self.group == "migrate"
+    }
+
+    pub fn current(&self) -> bool {
+        self.list.fresh(self.now_unix()).is_ok()
+    }
+
     fn verify_transfer(
         &self,
         block: &[u8],
@@ -222,14 +231,16 @@ impl Resident {
         peer: &[u8; 32],
         now: u64,
     ) -> Result<String, String> {
-        if self.role != SegmentRole::Server || self.group != "cpu_access" {
+        if self.role != SegmentRole::Server || !self.is_migration() {
             return Err(REFUSED.into());
         }
         let view = self.verified(now).map_err(|_| REFUSED)?;
         view.with_current(self.checkpoint, now, |current| {
             let groups =
                 current.verify_login(block, live, peer, self.floor).map_err(|_| REFUSED)?;
-            if !groups.allows_named(self.pin.domain, self.group) {
+            if !groups.allows_named(self.pin.domain, self.group)
+                || !groups.allows_named(self.pin.domain, "cpu_access")
+            {
                 return Err(REFUSED.into());
             }
             Ok(groups.user_name().to_owned())

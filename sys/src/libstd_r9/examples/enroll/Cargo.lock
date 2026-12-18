@@ -324,6 +324,7 @@ dependencies = [
  "argon2",
  "crypto",
  "ds",
+ "meshsession",
  "r9-9p",
  "r9-cmdlib",
  "r9-identity-store",

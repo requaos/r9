@@ -73,7 +73,9 @@ fn prepare(
         now,
     )
     .unwrap();
-    let image = Image::sign(&USERS.replace("ada", "glenda"), 1, policy());
+    let labels =
+        USERS.replace("ada", "glenda").replace("g64:cpu_access", "g0:migrate::\ng64:cpu_access");
+    let image = Image::sign(&labels, 1, policy());
     store.publish_pair(image.pair(), now).unwrap();
     let signer = &[49; 32];
     let witness =
@@ -262,6 +264,11 @@ fn destination_grant_is_single_use_and_rechecks_witness_and_live_sid() {
     bytes[44..48].copy_from_slice(&(block.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&block);
     let never = |_: &str, _| -> Result<(), String> { panic!("unverified install") };
+    assert!(server.grant_transfer(&bytes, live, peer).is_err());
+    let file = fixture.path.join("server.config");
+    let config = fs::read_to_string(&file).unwrap().replace("server cpu ", "server migration ");
+    fs::write(&file, config).unwrap();
+    let server = Resident::load(&file, [SERVER.as_slice(), &PSK].concat().as_slice()).unwrap();
     let mint = || server.grant_transfer(&bytes, live, peer).unwrap();
     assert!(client.grant_transfer(&bytes, live, peer).is_err());
     assert!(server.grant_transfer(&bytes, live, [2; 32]).is_err());

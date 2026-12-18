@@ -1,0 +1,70 @@
+#!/usr/bin/env expect -f
+# Private, point-to-point QEMU stream. Neither guest has a host-facing NIC.
+set timeout 120
+set children {}
+proc finish {status} {
+    global children
+    foreach id $children { catch { send -i $id -- "\001x" } }
+    foreach id $children {
+        catch { expect -i $id -timeout 5 eof }
+        catch { wait -i $id -nowait }
+    }
+    exit $status
+}
+proc need {id label re} {
+    expect -i $id \
+        -re {panic|unresolvable fault|Unhandled interrupt|rust: abort} { puts stderr "is5: guest fault at $label"; finish 1 } \
+        -re $re { puts stderr "is5: ok $label"; return $expect_out(0,string) } \
+        timeout { puts stderr "is5: timeout $label"; finish 1 } \
+        eof { puts stderr "is5: EOF $label"; finish 1 }
+}
+log_file $env(R9_LOG)
+foreach {role n server} {a 1 on b 2 off} {
+    spawn $env(R9_QEMU) -M virt,gic-version=3 -cpu $env(R9_CPU) -smp 2 -m 1024M \
+        -accel $env(R9_ACCEL) -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+        -netdev stream,id=mesh,server=$server,addr.type=unix,addr.path=$env(R9_MESH_SOCK) \
+        -device virtio-net-pci-non-transitional,netdev=mesh,mac=52:54:00:09:00:0$n -nographic
+    lappend children $spawn_id
+    set $role $spawn_id
+    match_max 1048576
+    need $spawn_id boot-$role {\n% }
+}
+foreach {id n} [list $a 1 $b 2] {
+    send -i $id "/bin/ramfs -S is4-state -m /tmp\r"
+    need $id ramfs-$n {\n% }
+    send -i $id "bind -a '#l' /net && bind -a '#I0' /net && /bin/hipconfig ether /net/ether0 add 169.254.9.$n 255.255.0.0 && echo READY\r"
+    need $id network-$n {\nREADY\r}
+    need $id prompt-$n {\n% }
+}
+send -i $a "/bin/is4live deploy sibling &\r"
+need $a sibling {is5: detached sibling ready}
+send -i $b "/bin/is4live deploy receive\r"
+need $b receiver {factotum: migration listener ready}
+send -i $a "/bin/is4live deploy move &\r"
+regexp {count=([0-9]+)} [need $a frozen {migd: frozen pid=[0-9]+ count=[0-9]+\r}] -> count
+need $a cutover {migd: source reaped before commit}
+regexp {advanced=([0-9]+)} [need $b resumed "factotum: resumed pid=\[0-9\]+ count=$count advanced=\[0-9\]+\r"] -> next
+if {$count <= 0 || $next <= $count} { finish 1 }
+need $a ack {migd: remote progress and SID confirmed}
+if {$env(R9_MOVE_STOP) eq "admin"} {
+    send -i $a "/bin/is4live deploy revoke\r"
+    set pending {domain sibling move}
+    while {[llength $pending]} {
+        set line [need $a admin {is5: (domain revoke committed|sibling reaped|move supervisor reaped)}]
+        set index [lsearch -exact $pending [lindex $line 1]]
+        if {$index < 0} { finish 1 }
+        set pending [lreplace $pending $index $index]
+    }
+} else {
+    send -i $a "echo done >/tmp/end-move\r"
+    need $a logout {is5: move supervisor reaped}
+    send -i $a "echo check >/tmp/sibling-check\r"
+    need $a survivor {is5: independent sibling survived remote logout}
+    send -i $a "/bin/is4live deploy revoke\r"
+    need $a sibling-stop {is5: sibling reaped}
+}
+need $b stopped {factotum: remote job reaped}
+need $b exit {is5: receive supervisor reaped}
+puts stderr "is5: migration PASS $env(R9_MOVE_STOP) ($count -> $next)"
+finish 0

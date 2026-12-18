@@ -67,10 +67,33 @@ pub fn member(role: &str) {
             assert!(session(&["list"]));
             fs::write("/tmp/other", b"ok").unwrap();
         }
+        "sibling" => {
+            assert!(session(&["detach"]));
+            fs::write("/tmp/other-ready", sid).unwrap();
+            wait_for("/tmp/sibling-check");
+            assert_eq!(listing(), format!("{sid} 2 detached\n"));
+            println!("is5: independent sibling survived remote logout");
+            fs::write("/tmp/other-alive", b"ok").unwrap();
+        }
         _ => panic!("unknown role"),
     }
     std::thread::sleep(Duration::from_secs(60));
     panic!("login survived revoke");
+}
+
+pub fn sibling() {
+    let mut other = start("sibling");
+    wait_for("/tmp/other-ready");
+    println!("is5: detached sibling ready");
+    assert!(!other.wait().unwrap().success());
+    println!("is5: sibling reaped");
+}
+
+pub fn revoke() {
+    let mut ctl = fs::OpenOptions::new().write(true).open("#¤/revoke").unwrap();
+    let domain = Domain::from_name(DOMAIN);
+    ctl.write_all(format!("dom={domain} uid={WIDE}").as_bytes()).unwrap();
+    println!("is5: domain revoke committed");
 }
 
 pub fn run() {

@@ -37,6 +37,13 @@ if [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then
     echo is4-export > "$out/stage/usr/ada/probe"
     chmod u+w "$out/stage/lib/namespace"
     echo 'mount #s/is4-state /tmp' >> "$out/stage/lib/namespace"
+    if [ "${R9_IS5_MIGRATE:-0}" = 1 ]; then
+        for program in migsum migd; do
+            cargo xtask std --arch aarch64 --program "$program"
+            install -m 755 "target/std/aarch64/$program.elf" "$out/stage/arm64/bin/$program"
+        done
+        echo 'bind -a #I0 /net' >> "$out/stage/lib/namespace"
+    fi
 fi
 cp target/std/aarch64/is4live.elf "$out/stage/arm64/bin/is4live"
 chmod 755 "$out/stage/arm64/bin/is4live"
@@ -66,4 +73,11 @@ fi
 for boot in "${boots[@]}"; do
     R9_BOOT=$boot R9_LOG="$out/boot-$boot.log" expect gates/mesh/is4-live.expect
 done
+if [ "${R9_IS5_MIGRATE:-0}" = 1 ]; then
+    [ "${R9_IS4_DEPLOY:-0}" = 1 ] || { echo 'migration requires R9_IS4_DEPLOY=1' >&2; exit 1; }
+    for stop in logout admin; do
+        R9_MOVE_STOP=$stop R9_LOG="$out/migration-$stop.log" R9_MESH_SOCK="$out/$stop.sock" \
+            expect gates/mesh/is5-migrate.expect
+    done
+fi
 echo "is4: PASS ($R9_ACCEL)"

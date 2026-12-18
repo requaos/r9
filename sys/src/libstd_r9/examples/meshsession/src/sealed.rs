@@ -112,7 +112,7 @@ impl<R: Read, W: Write> SealedStream<R, W> {
     /// Packets a direction sends before it re-keys.
     pub const REKEY_AFTER: u64 = 1 << 32;
 
-    pub(crate) fn new(
+    pub fn new(
         role: Role,
         secret: &[u8; 32],
         h0: &[u8; 32],
