@@ -6,17 +6,18 @@
 
 ## Hard Rules
 - Edit ONLY files inside `aarch64/src/`. Do NOT touch `port/`, `x86_64/`, `sys/`, `gates/`, or `UNSAFE-AUDIT.md` (record every new `unsafe` site `file:line` + invariant in your closing summary so Wave 3 reconciles `UNSAFE-AUDIT.md` with zero merge conflicts).
-- ZERO new syscalls.
-- NEVER hold `PROC_TABLE` across `pagealloc::allocate_*`, `pagealloc::deallocate_*`, `port::smp::request_shootdown`, or `namec::close_chan`.
+- ZERO new syscalls. Preserve existing `ChecksumResume` (`principal::take_resume`) path in `aarch64/src/syscall.rs` untouched!
+- NEVER hold `PROC_TABLE` across `pagealloc::allocate_*`, `pagealloc::deallocate_*`, `port::smp::request_shootdown`, `ChunkReserve` allocation, or `namec::close_chan`.
 - Do NOT implement `restore_proc_snap` or full FD/NS capture in this session — that is `P2A` on this same branch.
 - NEVER add AI/Claude attribution lines to commit messages.
 
-## Read First (Context Budget: ~55k Tokens)
+## Read First (Context Budget: ~55k Tokens — Locate by Symbol Name)
 1. `port/src/proc_mig.rs` (`ProcMigHooks`, `MigSegmentsLayout`, `AeadStageRecord`)
-2. `aarch64/src/proc_mig.rs`
-3. `aarch64/src/proc.rs`: lines 185-320 (`Segments`), 1214-1570 (`Proc`), 1820-1920 (exit teardown), 2850-2960 (`release_prev_proc`/`block`), 4085-4200 (`rfork_clone` unwind order)
-4. `aarch64/src/fault.rs`: lines 155-430 (user fault + `sync_icache_user`)
-5. `aarch64/src/syscall.rs`: `fn sys_sleep` only
+2. `port/src/pager_bridge.rs` (`BulkPageSegment`, `register_segment`, `unregister_process`, `pager_for`)
+3. `aarch64/src/proc_mig.rs`
+4. `aarch64/src/proc.rs`: grep & read `pub struct Segments`, `pub struct Proc`, `fn release_prev_proc`, `fn block`, `pub fn rfork_clone` (unwind order), and `exit` teardown
+5. `aarch64/src/fault.rs`: grep `pager_for` / `sync_icache_user` to inspect the existing user `#PF` + `BulkPage` fault path
+6. `aarch64/src/syscall.rs`: `fn sys_sleep` only
 
 ---
 
@@ -26,7 +27,7 @@
 1. Add to `Proc`:
    - `pub is_mig_container: bool` (init `false`)
    - `pub freeze_interrupt: AtomicBool` (init `false`)
-   - `pub mig_aead_stage: Option<Arc<Lock<ds::aead_pager::AeadStageTable>>>` (check exact `ds/src/aead_pager.rs` struct name before importing).
+   - `pub mig_aead_stage: Option<Arc<Lock<ds::aead_pager::AeadStageTable>>>` (check exact `ds/src/aead_pager.rs` struct name — or integrate directly via `port::pager_bridge::BulkPageSegment` if cleaner!).
 2. In `sys_sleep` (`aarch64/src/syscall.rs`): if woken while `proc.freeze_interrupt.swap(false, Ordering::AcqRel)` is true, record remaining ms (`sleep_until.saturating_sub(now)`) and exit cleanly to the EL0 return boundary where the `frozen != 0` check parks the thread with `blocked_in_kernel == false`.
 3. Update `freeze_group` in `aarch64/src/proc_mig.rs`:
    - Reject `is_kproc`, `privatemem`, `Moribund`, `current_pid()`.
@@ -45,7 +46,7 @@
      - Else (`Bss`/`Stack`/`Tos` unmapped): zero-fill.
 
 ### Task 3: `create_mig_container`, `install_mig_segments`, `write_proc_mem`, `stage_aead_page`
-1. `create_mig_container()`: allocate a new user `Proc` ("mig-container") with `state = ProcState::Blocked`, `frozen = FROZEN_PARKED`, `is_mig_container = true`, `blocked_in_kernel = false`, `on_cpu = false`, empty `FdGroup`/`Pgrp`/`EnvGroup`, fresh `root_table` + `kstack`. **NEVER call `enqueue_ready`!**
+1. `create_mig_container()`: allocate a new user `Proc` ("mig-container") with `state = ProcState::Blocked`, `frozen = FROZEN_PARKED`, `is_mig_container = true`, `blocked_in_kernel = false`, `on_cpu = false`, empty growable `FdGroup`/`Pgrp`/`EnvGroup`, fresh `root_table` + `kstack`. **NEVER call `enqueue_ready`!**
 2. `install_mig_segments(pid, layout)`: require `is_mig_container && frozen != 0`; validate `validate_dirty_segment_set(&layout.segments)` and `end <= USTACKTOP`; construct `Segments` (`image`, `heap`, `stack`, `tos`, `attached`).
 3. `write_proc_mem(pid, offset, src)`:
    - Require `is_mig_container && frozen != 0 && segments.is_some()`.
@@ -57,17 +58,18 @@
    - Record every mapping in `proc.mapping_log`.
 4. `stage_aead_page(pid, rec)` + `aarch64/src/fault.rs` hook:
    - Allocate frame OUTSIDE `PROC_TABLE`, write `rec.ciphertext`, insert into `mig_aead_stage` (zeroizing + freeing any overwritten pre-copy frame).
-   - In `aarch64/src/fault.rs`: on translation fault for a `va` present in `proc.mig_aead_stage`, claim & decrypt (calling `aead_fault::sync_icache_user` if `Text`), map with exact W^X leaf, record in `mapping_log`, and resume EL0.
+   - In `aarch64/src/fault.rs`: on translation fault for a `va` present in `proc.mig_aead_stage` (alongside existing `pager_bridge::pager_for`), claim & decrypt (calling `aead_fault::sync_icache_user` if `Text`), map with exact W^X leaf, record in `mapping_log`, and resume EL0.
 
 ### Task 4: `commit_mig_container` & Zero-Leak `reap_frozen_group`
 1. `commit_mig_container(pid)`: verify `is_mig_container`, `segments.is_some()`, and every family member has `!frame.is_null() && !blocked_in_kernel`. Under `PROC_TABLE`: clear `is_mig_container`, store `FROZEN_NONE`, `Blocked -> Ready`, drop `PROC_TABLE`, then `enqueue_ready` each member PID.
 2. `reap_frozen_group(pid)`: refuse if any member has `frozen == FROZEN_NONE` or `on_cpu == true`. For each member, follow `rfork_clone`'s exact unwind order:
    1. `rfmem_leave`
    2. `page_cache().remove_proc_rmaps(p.rmap_slot())`
-   3. Drain `mig_aead_stage`, zeroize & deallocate frames OUTSIDE `PROC_TABLE`
+   3. `port::pager_bridge::unregister_process(p.pid)` + drain `mig_aead_stage`, zeroize & deallocate frames OUTSIDE `PROC_TABLE`
    4. Drain `mapping_log`, unmap leaves, release frames via `release_user_page` / `deallocate_phys*` OUTSIDE `PROC_TABLE`
    5. Drain `fd_group` + `pgrp.take_mount_chans()`, `close_chan` OUTSIDE all locks
-   6. `release_proc_spaces`, `free_root_table_and_kstack`, `free_dead_slot`.
+   6. `port::principal::exit(p.pid)` (cleans up any bound `PSNAP_WIRE_V3` principal!)
+   7. `release_proc_spaces`, `free_root_table_and_kstack`, `free_dead_slot`.
 
 ---
 

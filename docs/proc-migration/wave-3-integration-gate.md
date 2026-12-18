@@ -7,7 +7,7 @@
 ## Hard Rules
 - Preserve `#![forbid(unsafe_code)]` in `port/`, `ds/`, `crypto/`, `migd/`, `migctl/`, `migwork/`.
 - ZERO new syscalls.
-- NEVER weaken assertions in `gates/mig/mig_orchestrator.py` or `migwork` to make a failure pass — fix the root cause!
+- NEVER weaken assertions in `gates/mig/mig_orchestrator.py`, `migwork`, `migd/tests/vfs.rs` (`MAX_SNAP_BYTES`), or `gates/mesh/is5-migrate.expect` — fix root causes!
 - Every `unsafe` block added in `aarch64/` and `x86_64/` MUST match `UNSAFE-AUDIT.md` 1:1 (file, line, invariant).
 - NEVER add AI/Claude attribution lines to commit messages.
 
@@ -35,7 +35,7 @@ cargo xtask test
 cargo xtask test-user
 cargo xtask test-user
 ```
-Fix any compile, clippy, or test failures before running live QEMU.
+Verify all existing tests remain green (including `port/tests/proc_snap_wire_v2_test.rs`, `port/src/principal_tests.rs`, `port/tests/devproc_notepg_test.rs`, `port/tests/pgrp_table_test.rs`, `port/tests/fdgrp_growth_test.rs`, and `migd/tests/vfs.rs`).
 
 ## Step 4: Live Two-Guest QEMU Verification (`2x GREEN`)
 Run TWICE consecutively:
@@ -49,6 +49,8 @@ Both runs MUST print `MIG-TWO-VM PASS` with ALL 5 live scenarios green:
 3. `migwork nsfd` (`Pgrp` bind/mount + `EnvGroup` + `cwd` + intra-group `Pipe` buffered bytes + seeked FD)
 4. Rollback fault-injection (`--fail-before-commit`: source survives & passes, Node B leaks 0 PIDs/frames)
 5. Security fail-closed (`private+noswap` + corrupt `R9PSNAP1` refusal)
+
+Also confirm the existing IS-5 register-only migration regression remains unbroken (`migd --send-v3/--receive-v3` compiles & `gates/mesh/is4-live-a64.sh` if venue supports it).
 
 If a live QEMU failure occurs:
 - Inspect `target/gates/mig-two-vm-a64/run-*/node-{a,b}-serial.log` and guest `migd` logs.
