@@ -912,6 +912,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         }
     }
 
+    /// Disk-index counters, when this store uses a disk index.
+    pub fn index_stats(&self) -> Option<crate::disk_index::DiskIndexStats> {
+        self.index.borrow().disk_stats()
+    }
+
     /// The device, for a test's corruption or inspection.
     pub fn into_device(self) -> D {
         self.dev

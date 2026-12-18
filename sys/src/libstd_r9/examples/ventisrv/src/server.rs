@@ -14,6 +14,7 @@ use ds::tpht::store::BoxedStore;
 use venti::VentiError;
 use venti::blockdev::BlockDevice;
 use venti::compress::Compressor;
+use venti::disk_index::DiskIndex;
 use venti::index::WORDS;
 use venti::store::{OpenOptions, OpenReport, VentiStore};
 use venti::tag::BlockType;
@@ -22,6 +23,9 @@ use crate::proto::{MAX_FRAME, Message, Type, VERSION, read_message, write_messag
 
 /// The store's memory budget when the caller names none: 64 MiB.
 pub const DEFAULT_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The disk index's hot RAM cache budget: half the store budget, 32 MiB.
+pub const DEFAULT_INDEX_BUDGET: u64 = DEFAULT_BUDGET / 2;
 
 /// A server's counters, cumulative over its conversations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +64,20 @@ impl<D: BlockDevice> VentiServer<D> {
     pub fn open(dev: D, budget_bytes: u64) -> Result<(VentiServer<D>, OpenReport), VentiError> {
         let (store, report) =
             VentiStore::open_heap(dev, OpenOptions { budget_bytes, sizing: None })?;
+        Ok((VentiServer::new(store), report))
+    }
+
+    /// Open the store on `dev` over a disk-backed score index.
+    pub fn open_with_disk_index<I: BlockDevice + 'static>(
+        dev: D,
+        index: DiskIndex<I>,
+        budget_bytes: u64,
+    ) -> Result<(VentiServer<D>, OpenReport), VentiError> {
+        let (store, report) = VentiStore::<D, BoxedStore<WORDS>>::open_with_index(
+            dev,
+            index,
+            OpenOptions { budget_bytes, sizing: None },
+        )?;
         Ok((VentiServer::new(store), report))
     }
 

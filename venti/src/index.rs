@@ -20,6 +20,7 @@ use ds::tpht::feistel;
 use ds::tpht::store::{TphtStore, bank_layout};
 
 use crate::blockdev::DevError;
+use crate::disk_index::DiskIndexStats;
 use crate::score::{Score, chain_fold, head_fold, score_words};
 
 /// The score index contract shared by RAM and disk-backed indexes.
@@ -41,6 +42,10 @@ pub trait ScoreIndex {
     /// Record the highest contiguous arena super-block committed to the index.
     fn set_indexed_next_block(&mut self, _next_block: u64) -> Result<(), IndexError> {
         Ok(())
+    }
+    /// Disk-index counters, for an index that lives on a device.
+    fn disk_stats(&self) -> Option<DiskIndexStats> {
+        None
     }
 }
 

@@ -8,10 +8,12 @@
 use alloc::vec::Vec;
 
 use ds::tpht::store::{BoxedStore, TphtStore};
+use venti::VentiError;
 use venti::blockdev::BlockDevice;
+use venti::disk_index::{DiskIndex, DiskIndexStats, format_index};
 use venti::format as venti_format;
-use venti::index::WORDS;
-use venti::plan::SizingPlan;
+use venti::index::{IndexError, WORDS};
+use venti::plan::{PlanError, SizingPlan};
 use venti::score::Score;
 use venti::store::{OpenOptions, PutOptions, VentiStore};
 
@@ -41,6 +43,19 @@ pub struct FsOptions {
 impl FsOptions {
     pub const fn new(budget_bytes: u64, cache_bytes: usize) -> FsOptions {
         FsOptions { budget_bytes, cache_bytes }
+    }
+}
+
+/// A valid sizing plan for a disk-index store, whose in-memory index budget
+/// is not spent; retry with the plan's own minimum when the RAM budget is
+/// below the in-memory floors.
+fn disk_sizing(dev_size: u64, arena_shift: u8, budget_bytes: u64) -> Result<SizingPlan> {
+    match SizingPlan::for_store(dev_size, arena_shift, budget_bytes) {
+        Ok(plan) => Ok(plan),
+        Err(VentiError::Plan(PlanError::NoMemory { needed, .. })) => {
+            Ok(SizingPlan::for_store(dev_size, arena_shift, needed)?)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -111,6 +126,56 @@ impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
         )?;
         Fs::from_store(store, options)
     }
+
+    /// Format both devices (`R9VENTI1` and `R9VIDX01`) and create an empty
+    /// root over a disk-backed score index.
+    pub fn format_with_disk_index<I: BlockDevice + 'static>(
+        mut dev: D,
+        mut index_dev: I,
+        options: FsOptions,
+    ) -> Result<Fs<D, BoxedStore<WORDS>>> {
+        let geometry = venti_format::format(&mut dev)?;
+        format_index(&mut index_dev, geometry.block_count).map_err(VentiError::from)?;
+        let index = DiskIndex::open(index_dev, options.budget_bytes).map_err(VentiError::from)?;
+        let sizing = disk_sizing(dev.size(), geometry.arena_shift, options.budget_bytes)?;
+        let (mut store, _) = VentiStore::open_with_index(
+            dev,
+            index,
+            OpenOptions { budget_bytes: options.budget_bytes, sizing: Some(sizing) },
+        )?;
+        let mut dir = Dir::new();
+        let (score, size) = tree::write(&mut store, &ZERO_SCORE, 0, 0, dir.bytes())?;
+        store.set_user_root(&score)?;
+        store.flush()?;
+        dir.mark_saved();
+        Ok(Fs {
+            store,
+            cache: BlockCache::new(options.cache_bytes),
+            root: Loaded { dir, score, size },
+            mtime: 0,
+            rbac: None,
+        })
+    }
+
+    /// Open a formatted filesystem over a disk-backed score index.
+    pub fn open_with_disk_index<I: BlockDevice + 'static>(
+        dev: D,
+        index_dev: I,
+        options: FsOptions,
+    ) -> Result<Fs<D, BoxedStore<WORDS>>> {
+        let (geometry, _) = venti_format::open(&dev)?;
+        let index = DiskIndex::open(index_dev, options.budget_bytes).map_err(VentiError::from)?;
+        if index.store_block_count() != geometry.block_count {
+            return Err(VentiError::Index(IndexError::BadFormat("disk index store blocks")).into());
+        }
+        let sizing = disk_sizing(dev.size(), geometry.arena_shift, options.budget_bytes)?;
+        let (store, _) = VentiStore::open_with_index(
+            dev,
+            index,
+            OpenOptions { budget_bytes: options.budget_bytes, sizing: Some(sizing) },
+        )?;
+        Fs::from_store(store, options)
+    }
 }
 
 impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
@@ -144,7 +209,34 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         let bytes = table.encode()?;
         let outcome = self.store.put_with(PutOptions::new(BlockType::Meta, level), &bytes)?;
         self.store.set_aux_root(&outcome.score)?;
+        self.store.flush()?;
         Ok(live)
+    }
+
+    /// Alias for [`Fs::commit`]: snapshot the live root and flush both devices.
+    pub fn snapshot(&mut self, name: &[u8], epoch: u64, level: CompressLevel) -> Result<Score> {
+        self.commit(name, epoch, level)
+    }
+
+    /// Flush the data device and any backing index device.
+    pub fn flush(&mut self) -> Result<()> {
+        self.store.flush()?;
+        Ok(())
+    }
+
+    /// Super-blocks replayed from the tail when this filesystem was opened.
+    pub fn replay_blocks(&self) -> u64 {
+        self.store.report().replay_blocks
+    }
+
+    /// `"disk"` for a disk-backed index, `"mem"` for the in-memory index.
+    pub fn index_mode(&self) -> &'static str {
+        if self.store.index_stats().is_some() { "disk" } else { "mem" }
+    }
+
+    /// Disk-index counters, when this filesystem uses a disk index.
+    pub fn disk_index_stats(&self) -> Option<DiskIndexStats> {
+        self.store.index_stats()
     }
 
     /// The roots GC must mark: the live root, the snapshot table's own block

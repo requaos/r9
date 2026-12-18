@@ -234,6 +234,33 @@ pub struct DiskIndexPlan {
     pub cache_bytes: u64,
 }
 
+/// A snapshot of a disk index's counters and geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskIndexStats {
+    /// The RAM cache's fixed capacity in entries.
+    pub cache_capacity: usize,
+    /// The RAM cache's current entry count.
+    pub cache_used: usize,
+    /// The RAM cache's charged bytes.
+    pub cache_bytes: u64,
+    /// Lookups answered from the RAM cache.
+    pub cache_hits: u64,
+    /// Lookups that missed the RAM cache.
+    pub cache_misses: u64,
+    /// Cached entries displaced by new inserts.
+    pub cache_evictions: u64,
+    /// Primary hash buckets.
+    pub buckets: u64,
+    /// Total 4 KiB buckets on the index device.
+    pub total_buckets: u64,
+    /// Overflow buckets available beyond the primaries.
+    pub overflow_buckets: u64,
+    /// Overflow buckets allocated so far.
+    pub overflow_allocated: u64,
+    /// Entry capacity of the overflow buckets.
+    pub overflow_capacity_entries: u64,
+}
+
 /// The bounded RAM-cache entry count for `ram_budget_bytes`.
 pub fn cache_entries_for_budget(ram_budget_bytes: u64) -> usize {
     let entries = (ram_budget_bytes / CACHE_ENTRY_BYTES).max(MIN_CACHE_ENTRIES as u64);
@@ -418,6 +445,9 @@ pub struct DiskIndex<D: BlockDevice> {
     header: DiskIndexHeader,
     cache: Box<[Option<CacheEntry>]>,
     cache_next: usize,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_evictions: u64,
 }
 
 impl<D: BlockDevice> DiskIndex<D> {
@@ -428,7 +458,15 @@ impl<D: BlockDevice> DiskIndex<D> {
         let header = DiskIndexHeader::decode(&bytes, dev.size())?;
         let cache_entries = cache_entries_for_budget(ram_budget_bytes);
         let cache = vec![None; cache_entries];
-        Ok(DiskIndex { dev, header, cache: cache.into_boxed_slice(), cache_next: 0 })
+        Ok(DiskIndex {
+            dev,
+            header,
+            cache: cache.into_boxed_slice(),
+            cache_next: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_evictions: 0,
+        })
     }
 
     /// The on-disk header.
@@ -471,6 +509,39 @@ impl<D: BlockDevice> DiskIndex<D> {
         self.cache.iter().filter(|slot| slot.is_some()).count()
     }
 
+    /// Lookups answered from the RAM cache.
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    /// Lookups that missed the RAM cache.
+    pub fn cache_misses(&self) -> u64 {
+        self.cache_misses
+    }
+
+    /// Cached entries displaced by new inserts.
+    pub fn cache_evictions(&self) -> u64 {
+        self.cache_evictions
+    }
+
+    /// A snapshot of this index's counters and geometry.
+    pub fn stats(&self) -> DiskIndexStats {
+        let plan = self.plan();
+        DiskIndexStats {
+            cache_capacity: self.cache.len(),
+            cache_used: self.cache_len(),
+            cache_bytes: plan.cache_bytes,
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            cache_evictions: self.cache_evictions,
+            buckets: plan.bucket_count,
+            total_buckets: plan.total_buckets,
+            overflow_buckets: plan.overflow_buckets,
+            overflow_allocated: self.overflow_allocated(),
+            overflow_capacity_entries: plan.overflow_capacity_entries,
+        }
+    }
+
     fn primary_bucket(&self, score: &Score) -> u64 {
         let mask = self.header.bucket_count - 1;
         1 + (head_fold(score) & mask)
@@ -500,6 +571,9 @@ impl<D: BlockDevice> DiskIndex<D> {
             return;
         }
         let at = self.cache_next % self.cache.len();
+        if self.cache[at].is_some() {
+            self.cache_evictions += 1;
+        }
         self.cache[at] = Some(CacheEntry { score: *score, entry_offset });
         self.cache_next = (at + 1) % self.cache.len();
     }
@@ -564,8 +638,10 @@ impl<D: BlockDevice> DiskIndex<D> {
 impl<D: BlockDevice> ScoreIndex for DiskIndex<D> {
     fn lookup(&mut self, score: &Score) -> Result<Option<u64>, IndexError> {
         if let Some(entry_offset) = self.cache_lookup(score) {
+            self.cache_hits += 1;
             return Ok(Some(entry_offset));
         }
+        self.cache_misses += 1;
         let mut current = self.primary_bucket(score);
         let mut hops = 0u64;
         loop {
@@ -685,5 +761,9 @@ impl<D: BlockDevice> ScoreIndex for DiskIndex<D> {
         }
         self.header.indexed_next_block = next_block;
         Ok(())
+    }
+
+    fn disk_stats(&self) -> Option<DiskIndexStats> {
+        Some(self.stats())
     }
 }

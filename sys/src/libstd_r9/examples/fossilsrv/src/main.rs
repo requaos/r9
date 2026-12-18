@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! fossilsrv --dev <path> (--listen <addr> | --stdio | --post-srv <name>)
-//!           [--rbac <policy>] [--rbac-key <hex|path>] [--ctl <path>]
+//!           [--index <path>] [--rbac <policy>] [--rbac-key <hex|path>] [--ctl <path>]
 //!           [--format] [--stats] [--budget <MiB>]
 //! ```
 //!
 //! `--dev` is a regular file on the host or `#S`'s data file on r9.
+//! `--index` names an `R9VIDX01` disk index device; `--budget` bounds the
+//! hot RAM index cache and the Fossil block cache together.
 //! `--format` writes a fresh Venti image and an empty Fossil root.
 //! `--rbac` attaches a signed `R9RBAC01` policy whose trust key comes from
 //! `--rbac-key` or the sidecar `<policy>.pub`.  `--ctl` names the synthetic
@@ -39,7 +41,7 @@ const DEFAULT_CACHE: usize = 4 * 1024 * 1024;
 fn usage() -> ! {
     eprintln!(
         "usage: fossilsrv --dev <path> (--listen <host:port> | --stdio | --post-srv <name>)\n\
-         \x20           [--rbac <policy>] [--rbac-key <hex|path>] [--ctl <path>]\n\
+         \x20           [--index <path>] [--rbac <policy>] [--rbac-key <hex|path>] [--ctl <path>]\n\
          \x20           [--format] [--stats] [--budget <MiB>]"
     );
     std::process::exit(2);
@@ -56,6 +58,7 @@ fn main() {
 
 fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let mut dev_path = None;
+    let mut index_path = None;
     let mut listen = None;
     let mut stdio = false;
     let mut post_srv = None;
@@ -71,6 +74,10 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
             "--dev" => {
                 index += 1;
                 dev_path = Some(args.get(index).ok_or("--dev needs a path")?.clone());
+            }
+            "--index" => {
+                index += 1;
+                index_path = Some(args.get(index).ok_or("--index needs a path")?.clone());
             }
             "--listen" => {
                 index += 1;
@@ -104,15 +111,18 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "bad budget")?;
                 budget = mib.checked_mul(1024 * 1024).ok_or("budget is too large")?;
-                if budget < 32 * 1024 * 1024 {
-                    return Err("budget must be at least 32 MiB".to_string());
-                }
             }
             other => return Err(format!("unknown argument {other}")),
         }
         index += 1;
     }
     let dev_path = dev_path.ok_or("missing --dev")?;
+    if index_path.is_none() && budget < 32 * 1024 * 1024 {
+        return Err("budget must be at least 32 MiB".to_string());
+    }
+    if index_path.is_some() && budget < 1024 * 1024 {
+        return Err("budget must be at least 1 MiB".to_string());
+    }
     if ctl.is_empty() || ctl == b"/" {
         return Err("--ctl must name a file, not the root".to_string());
     }
@@ -128,11 +138,38 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     };
 
     let dev = FileBlockDev::open(&dev_path).map_err(|error| format!("{dev_path}: {error}"))?;
-    let options = FsOptions::new(budget, DEFAULT_CACHE);
-    let mut fs = if do_format {
-        FileFs::format(dev, options).map_err(|error| format!("format {dev_path}: {error}"))?
+    let options = if index_path.is_some() {
+        // Split the one RAM budget: the disk index's hot cache keeps at least
+        // its floor and the Fossil block cache gets the rest up to its default.
+        let min_index = (venti::disk_index::MIN_CACHE_ENTRIES as u64)
+            * venti::disk_index::CACHE_ENTRY_BYTES;
+        let max_block = budget.saturating_sub(min_index);
+        let block_cache =
+            usize::try_from((budget / 8).min(DEFAULT_CACHE as u64).min(max_block))
+                .unwrap_or(DEFAULT_CACHE);
+        FsOptions::new(budget - block_cache as u64, block_cache)
     } else {
-        FileFs::open(dev, options).map_err(|error| format!("open {dev_path}: {error}"))?
+        FsOptions::new(budget, DEFAULT_CACHE)
+    };
+    let mut fs = match index_path.as_deref() {
+        Some(index_path) => {
+            let index_dev = FileBlockDev::open(index_path)
+                .map_err(|error| format!("{index_path}: {error}"))?;
+            if do_format {
+                FileFs::format_with_disk_index(dev, index_dev, options)
+                    .map_err(|error| format!("format {dev_path}: {error}"))?
+            } else {
+                FileFs::open_with_disk_index(dev, index_dev, options)
+                    .map_err(|error| format!("open {dev_path}: {error}"))?
+            }
+        }
+        None => {
+            if do_format {
+                FileFs::format(dev, options).map_err(|error| format!("format {dev_path}: {error}"))?
+            } else {
+                FileFs::open(dev, options).map_err(|error| format!("open {dev_path}: {error}"))?
+            }
+        }
     };
     if let Some(path) = &rbac {
         let policy = policy::load_policy(path, rbac_key)?;
