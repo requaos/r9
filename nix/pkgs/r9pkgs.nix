@@ -76,6 +76,7 @@ let
     "audiomux"
     "r9sl"
     "r9-infer"
+    "r9-git"
     "rio"
     "acme"
     "sam"
@@ -103,7 +104,11 @@ let
     initrdNames;
 
   systemPackages = map
-    (name: mkPkg { inherit name; allowed_layers = [ "system" ]; })
+    (name: mkPkg {
+      inherit name;
+      allowed_layers = [ "system" ];
+      bins = if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ] else binFor name;
+    })
     systemNames;
 
   guitoolsPackage = mkPkg {

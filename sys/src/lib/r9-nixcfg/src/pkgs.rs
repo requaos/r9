@@ -124,6 +124,12 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("audiomux"),
     sys_pkg!("r9sl"),
     sys_pkg!("r9-infer"),
+    pkg(
+        "r9-git",
+        Some("r9-git"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/r9-git", "/bin/git"],
+    ),
     sys_pkg!("rio"),
     sys_pkg!("acme"),
     sys_pkg!("sam"),
@@ -252,6 +258,7 @@ mod tests {
             "inst",
             "migd",
             "migctl",
+            "r9-git",
             "stats",
             "bar",
             "paint",
@@ -279,6 +286,14 @@ mod tests {
             assert_eq!(record.bins.len(), 1);
             assert!(record.bins[0].ends_with(alias));
         }
+    }
+
+    #[test]
+    fn r9_git_exposes_git_alias_in_system_layer() {
+        let record = lookup("r9-git").unwrap();
+        assert_eq!(record.binary_crate, Some("r9-git"));
+        assert_eq!(record.allowed_layers, SYSTEM_LAYERS);
+        assert_eq!(record.bins, &["/<objtype>/bin/r9-git", "/bin/git"]);
     }
 
     #[test]

@@ -47,6 +47,7 @@ fn catalog_has_required_names_and_guitools_aliases() {
         "migctl",
         "fossilsrv",
         "ventisrv",
+        "r9-git",
         "stats",
         "bar",
         "paint",
@@ -68,6 +69,10 @@ fn catalog_has_required_names_and_guitools_aliases() {
         assert_eq!(pkgs::lookup(alias).unwrap().binary_crate, Some("guitools"));
     }
     assert_eq!(pkgs::lookup("migd").unwrap().binary_crate, Some("migd"));
+    let git = pkgs::lookup("r9-git").unwrap();
+    assert_eq!(git.binary_crate, Some("r9-git"));
+    assert_eq!(git.allowed_layers, &["system"]);
+    assert_eq!(git.bins, &["/<objtype>/bin/r9-git", "/bin/git"]);
     assert!(pkgs::is_initrd_package("boot"));
     assert!(!pkgs::is_initrd_package("r9-src"));
     assert!(!pkgs::is_initrd_package("r9-rebuild"));

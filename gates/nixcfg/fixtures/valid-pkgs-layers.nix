@@ -26,6 +26,7 @@
   environment.systemPackages = with pkgs; [
     migd
     migctl
+    r9-git
     stats
     bar
     paint
