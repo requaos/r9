@@ -23,8 +23,25 @@ const DESKTOP_VDBAR: OptionNode = group(&[
     ("localWorkspaces", leaf(LeafType::Int, DefaultRule::Int(4))),
 ]);
 
-const DESKTOP_PLUMBER: OptionNode =
-    group(&[("enableR9Enroll", leaf(LeafType::Bool, DefaultRule::Bool(true)))]);
+const DESKTOP_BAR: OptionNode = group(&[
+    ("enable", bool_leaf(false)),
+    ("position", str_leaf("br")),
+    ("separator", str_leaf(" | ")),
+    ("width", int(0)),
+    ("dateFormat", str_leaf("%Y-%m-%d %H:%M")),
+    ("showSysstat", bool_leaf(true)),
+    ("showSwap", bool_leaf(true)),
+]);
+
+const DESKTOP_PLUMBER: OptionNode = group(&[
+    ("enableR9Enroll", leaf(LeafType::Bool, DefaultRule::Bool(true))),
+    // Resolves config.services.desktop.enable, matching the Nix default.
+    ("enable", leaf(LeafType::Bool, DefaultRule::AudioEnable)),
+    ("rulesFiles", leaf(LeafType::ListOfStr, DefaultRule::List(&["/sys/lib/plumb/basic"]))),
+    ("extraRules", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
+]);
+
+const DESKTOP_FBCONS: OptionNode = group(&[("enable", bool_leaf(false)), ("font", NULL_STR)]);
 
 const DESKTOP_BACKGROUND: OptionNode =
     group(&[("image", NULL_STR), ("fit", str_leaf("cover")), ("color", NULL_STR)]);
@@ -124,7 +141,9 @@ pub(super) const DESKTOP: OptionNode = group(&[
     ("vdbar", DESKTOP_VDBAR),
     ("autoLaunch", leaf(LeafType::ListOfStr, DefaultRule::List(&["acme"]))),
     ("exportRemoteRio", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("bar", DESKTOP_BAR),
     ("plumber", DESKTOP_PLUMBER),
+    ("fbcons", DESKTOP_FBCONS),
     ("background", DESKTOP_BACKGROUND),
     ("theme", DESKTOP_THEME),
     ("effects", DESKTOP_EFFECTS),
@@ -132,12 +151,52 @@ pub(super) const DESKTOP: OptionNode = group(&[
     ("input", DESKTOP_INPUT),
 ]);
 
+const AUDIO_MUX: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::AudioEnable)),
+    ("sampleRate", int(48000)),
+    ("channels", int(2)),
+    ("bufferMs", int(20)),
+]);
+
 pub(super) const AUDIO: OptionNode = group(&[
     ("enable", leaf(LeafType::Bool, DefaultRule::AudioEnable)),
     ("exportSink", leaf(LeafType::Bool, DefaultRule::Bool(false))),
     ("instance", leaf(LeafType::Str, DefaultRule::AudioInstance)),
     ("hwDelayMs", leaf(LeafType::Int, DefaultRule::Int(12))),
+    ("mux", AUDIO_MUX),
 ]);
+
+#[allow(dead_code)]
+const WEBFS_SRVNAME: OptionNode = leaf(LeafType::NullOrStr, DefaultRule::Str("webfs"));
+
+#[allow(dead_code)]
+pub const WEBFS: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::AudioEnable)),
+    ("mountPoint", str_leaf("/mnt/web")),
+    ("srvName", WEBFS_SRVNAME),
+    ("userAgent", str_leaf("r9-webfs/1.0")),
+    ("timeoutMs", int(30000)),
+    ("maxRedirects", int(10)),
+]);
+
+#[allow(dead_code)]
+const UPAS_IMAP: OptionNode =
+    group(&[("enable", bool_leaf(false)), ("listenAddr", str_leaf("tcp!*!143"))]);
+
+#[allow(dead_code)]
+const UPAS_SMTP: OptionNode = group(&[("enable", bool_leaf(false))]);
+
+#[allow(dead_code)]
+pub const UPAS: OptionNode = group(&[
+    ("enable", bool_leaf(false)),
+    ("maildir", str_leaf("/mail/box")),
+    ("faceDict", str_leaf("/lib/face/.dict")),
+    ("imap", UPAS_IMAP),
+    ("smtp", UPAS_SMTP),
+]);
+
+#[allow(dead_code)]
+pub const CHAT: OptionNode = group(&[("enable", bool_leaf(false)), ("srvName", str_leaf("chat"))]);
 
 pub(super) const R9SL: OptionNode = group(&[
     ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
@@ -291,11 +350,18 @@ pub(super) fn desktop_normalized(desktop: &DesktopRole) -> NixValue {
     NixValue::Attrs(map)
 }
 
-struct DesktopReader<'a>(&'a BTreeMap<String, AnnotatedValue>);
+struct DesktopReader<'a> {
+    map: &'a BTreeMap<String, AnnotatedValue>,
+    prefix: &'static str,
+}
 
-impl DesktopReader<'_> {
+impl<'a> DesktopReader<'a> {
+    fn new(map: &'a BTreeMap<String, AnnotatedValue>, prefix: &'static str) -> Self {
+        Self { map, prefix }
+    }
+
     fn get(&self, path: &str) -> Result<Option<&AnnotatedValue>, NixCfgError> {
-        let mut map = self.0;
+        let mut map = self.map;
         let segments: Vec<&str> = path.split('.').collect();
         for (index, segment) in segments.iter().enumerate() {
             let Some(annotated) = map.get(*segment) else { return Ok(None) };
@@ -306,6 +372,7 @@ impl DesktopReader<'_> {
                 NixValue::Attrs(child) => map = child,
                 other => {
                     return Err(desktop_type_error(
+                        self.prefix,
                         &segments[..=index].join("."),
                         "attrset",
                         other,
@@ -326,8 +393,9 @@ impl DesktopReader<'_> {
     ) -> Result<T, NixCfgError> {
         match self.get(path)? {
             None => Ok(default),
-            Some(annotated) => convert(&annotated.value)
-                .ok_or_else(|| desktop_type_error(path, expected, &annotated.value, annotated)),
+            Some(annotated) => convert(&annotated.value).ok_or_else(|| {
+                desktop_type_error(self.prefix, path, expected, &annotated.value, annotated)
+            }),
         }
     }
 
@@ -387,17 +455,89 @@ impl DesktopReader<'_> {
 }
 
 fn desktop_type_error(
+    prefix: &str,
     path: &str,
     expected: &'static str,
     found: &NixValue,
     annotated: &AnnotatedValue,
 ) -> NixCfgError {
     NixCfgError::TypeMismatch {
-        attr_path: format!("services.desktop.{path}"),
+        attr_path: format!("{prefix}.{path}"),
         expected,
         found: found.type_name().to_owned(),
         span: Some(annotated.span.clone()),
     }
+}
+
+fn app_invariant(code: &'static str, message: impl Into<String>) -> NixCfgError {
+    NixCfgError::SchemaInvariant { code, message: message.into() }
+}
+
+fn validate_desktop_subservices(d: &DesktopReader<'_>) -> Result<(), NixCfgError> {
+    let _ = d.boolean("bar.enable", false)?;
+    let position = d.string("bar.position", "br")?;
+    if !matches!(position.as_str(), "tl" | "tr" | "bl" | "br" | "t" | "b") {
+        return Err(app_invariant(
+            "E_DESKTOP_BAR_POS",
+            format!(
+                "services.desktop.bar.position '{position}' must be one of tl, tr, bl, br, t, b"
+            ),
+        ));
+    }
+    let _ = d.string("bar.separator", " | ")?;
+    let _ = d.int("bar.width", 0)?;
+    let _ = d.string("bar.dateFormat", "%Y-%m-%d %H:%M")?;
+    let _ = d.boolean("bar.showSysstat", true)?;
+    let _ = d.boolean("bar.showSwap", true)?;
+
+    let _ = d.boolean("plumber.enableR9Enroll", true)?;
+    let _ = d.boolean("plumber.enable", false)?;
+    let _ = d.string_list("plumber.rulesFiles")?;
+    let _ = d.string_list("plumber.extraRules")?;
+
+    let _ = d.boolean("fbcons.enable", false)?;
+    let _ = d.null_or_string("fbcons.font")?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn validate_audio_mux(audio: &BTreeMap<String, AnnotatedValue>) -> Result<(), NixCfgError> {
+    let r = DesktopReader::new(audio, "services.audio");
+    let sample_rate = r.int("mux.sampleRate", 48000)?;
+    if !(8000..=192000).contains(&sample_rate) {
+        return Err(app_invariant(
+            "E_AUDIO_SAMPLE_RATE",
+            format!("services.audio.mux.sampleRate {sample_rate} must be 8000..192000"),
+        ));
+    }
+    let channels = r.int("mux.channels", 2)?;
+    if !(1..=8).contains(&channels) {
+        return Err(app_invariant(
+            "E_AUDIO_CHANNELS",
+            format!("services.audio.mux.channels {channels} must be 1..8"),
+        ));
+    }
+    let _ = r.int("mux.bufferMs", 20)?;
+    let _ = r.boolean("mux.enable", false)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn validate_webfs(webfs: &BTreeMap<String, AnnotatedValue>) -> Result<(), NixCfgError> {
+    let r = DesktopReader::new(webfs, "services.webfs");
+    let _ = r.boolean("enable", false)?;
+    let _ = r.string("mountPoint", "/mnt/web")?;
+    let _ = r.null_or_string("srvName")?;
+    let _ = r.string("userAgent", "r9-webfs/1.0")?;
+    let _ = r.int("timeoutMs", 30000)?;
+    let max_redirects = r.int("maxRedirects", 10)?;
+    if !(0..=32).contains(&max_redirects) {
+        return Err(app_invariant(
+            "E_WEBFS_REDIRECTS",
+            format!("services.webfs.maxRedirects {max_redirects} must be 0..32"),
+        ));
+    }
+    Ok(())
 }
 
 /// Typed projection of the evaluated customization tree.  Every type is
@@ -405,7 +545,8 @@ fn desktop_type_error(
 pub fn project_desktop_settings(
     desktop: &BTreeMap<String, AnnotatedValue>,
 ) -> Result<RawDesktopSettings, NixCfgError> {
-    let d = DesktopReader(desktop);
+    let d = DesktopReader::new(desktop, "services.desktop");
+    validate_desktop_subservices(&d)?;
     let def = RawDesktopSettings::default();
     let mut theme_colors = BTreeMap::new();
     for role in ColorRole::ALL {
@@ -448,4 +589,177 @@ pub fn project_desktop_settings(
             .boolean("input.scroll.followsPointer", def.scroll_follows_pointer)?,
         scroll_wheel_enable: d.boolean("input.scroll.wheel.enable", def.scroll_wheel_enable)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use crate::imports::{MemoryLoader, StdFsLoader};
+    use crate::merge::ModuleFixpoint;
+
+    use super::*;
+
+    const ENTRY: &str = "/cfg/r9/configuration.nix";
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).expect("repo root").to_path_buf()
+    }
+
+    fn fixture_root(name: &str) -> BTreeMap<String, AnnotatedValue> {
+        let path = repo_root().join("gates/nixcfg/fixtures").join(name);
+        let mut fixpoint = ModuleFixpoint::load_closure(
+            &StdFsLoader,
+            path.to_str().expect("fixture path"),
+            "x86_64",
+        )
+        .expect("load fixture");
+        match fixpoint.evaluate_all().expect("evaluate fixture") {
+            NixValue::Attrs(map) => map,
+            other => panic!("expected attrset, got {other:?}"),
+        }
+    }
+
+    fn submap<'a>(
+        map: &'a BTreeMap<String, AnnotatedValue>,
+        key: &str,
+    ) -> &'a BTreeMap<String, AnnotatedValue> {
+        match &map.get(key).unwrap_or_else(|| panic!("missing {key}")).value {
+            NixValue::Attrs(child) => child,
+            other => panic!("expected attrset at {key}, got {other:?}"),
+        }
+    }
+
+    fn memory_root(body: &str) -> BTreeMap<String, AnnotatedValue> {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            ENTRY,
+            &format!(
+                r#"
+                {{ ... }}:
+                {{
+                  networking = {{ sysname = "desk"; domain = "glenda.r9"; }};
+                  mesh.authority = {{ enable = true; mode = "standalone"; }};
+                  system.stateVersion = "2026.12";
+                  {body}
+                }}
+                "#
+            ),
+        );
+        let mut fixpoint = ModuleFixpoint::load_closure(&loader, ENTRY, "x86_64").expect("load");
+        match fixpoint.evaluate_all().expect("evaluate") {
+            NixValue::Attrs(map) => map,
+            other => panic!("expected attrset, got {other:?}"),
+        }
+    }
+
+    fn child<'a>(node: &'a OptionNode, name: &str) -> &'a OptionNode {
+        &node
+            .children
+            .iter()
+            .find(|(key, _)| *key == name)
+            .unwrap_or_else(|| panic!("missing child {name}"))
+            .1
+    }
+
+    #[test]
+    fn desktop_subservice_option_defaults_match_contract() {
+        let bar = child(&DESKTOP, "bar");
+        assert_eq!(child(bar, "enable").default, DefaultRule::Bool(false));
+        assert_eq!(child(bar, "position").default, DefaultRule::Str("br"));
+        assert_eq!(child(bar, "separator").default, DefaultRule::Str(" | "));
+        assert_eq!(child(bar, "width").default, DefaultRule::Int(0));
+        assert_eq!(child(bar, "dateFormat").default, DefaultRule::Str("%Y-%m-%d %H:%M"));
+        assert_eq!(child(bar, "showSysstat").default, DefaultRule::Bool(true));
+        assert_eq!(child(bar, "showSwap").default, DefaultRule::Bool(true));
+
+        let plumber = child(&DESKTOP, "plumber");
+        assert_eq!(child(plumber, "enableR9Enroll").default, DefaultRule::Bool(true));
+        assert_eq!(child(plumber, "enable").default, DefaultRule::AudioEnable);
+        assert_eq!(
+            child(plumber, "rulesFiles").default,
+            DefaultRule::List(&["/sys/lib/plumb/basic"])
+        );
+        assert_eq!(child(plumber, "extraRules").default, DefaultRule::List(&[]));
+
+        let fbcons = child(&DESKTOP, "fbcons");
+        assert_eq!(child(fbcons, "enable").default, DefaultRule::Bool(false));
+        assert_eq!(child(fbcons, "font").default, DefaultRule::Null);
+
+        let mux = child(&AUDIO, "mux");
+        assert_eq!(child(mux, "enable").default, DefaultRule::AudioEnable);
+        assert_eq!(child(mux, "sampleRate").default, DefaultRule::Int(48000));
+        assert_eq!(child(mux, "channels").default, DefaultRule::Int(2));
+        assert_eq!(child(mux, "bufferMs").default, DefaultRule::Int(20));
+
+        assert_eq!(child(&WEBFS, "enable").default, DefaultRule::AudioEnable);
+        assert_eq!(child(&WEBFS, "mountPoint").default, DefaultRule::Str("/mnt/web"));
+        assert_eq!(child(&WEBFS, "srvName").default, DefaultRule::Str("webfs"));
+        assert_eq!(child(&WEBFS, "userAgent").default, DefaultRule::Str("r9-webfs/1.0"));
+        assert_eq!(child(&WEBFS, "timeoutMs").default, DefaultRule::Int(30000));
+        assert_eq!(child(&WEBFS, "maxRedirects").default, DefaultRule::Int(10));
+
+        assert_eq!(child(&UPAS, "enable").default, DefaultRule::Bool(false));
+        assert_eq!(child(&UPAS, "maildir").default, DefaultRule::Str("/mail/box"));
+        assert_eq!(child(&UPAS, "faceDict").default, DefaultRule::Str("/lib/face/.dict"));
+        let imap = child(&UPAS, "imap");
+        assert_eq!(child(imap, "enable").default, DefaultRule::Bool(false));
+        assert_eq!(child(imap, "listenAddr").default, DefaultRule::Str("tcp!*!143"));
+        let smtp = child(&UPAS, "smtp");
+        assert_eq!(child(smtp, "enable").default, DefaultRule::Bool(false));
+
+        assert_eq!(child(&CHAT, "enable").default, DefaultRule::Bool(false));
+        assert_eq!(child(&CHAT, "srvName").default, DefaultRule::Str("chat"));
+    }
+
+    #[test]
+    fn valid_bar_webfs_upas_fixture_evaluates_and_validates() {
+        let path = repo_root().join("gates/nixcfg/fixtures/valid-bar-webfs-upas.nix");
+        crate::evaluate_node_config(&StdFsLoader, path.to_str().expect("fixture path"), "x86_64")
+            .expect("valid fixture");
+        let root = fixture_root("valid-bar-webfs-upas.nix");
+        let webfs = submap(submap(&root, "services"), "webfs");
+        validate_webfs(webfs).expect("valid webfs");
+        let audio = submap(submap(&root, "services"), "audio");
+        validate_audio_mux(audio).expect("valid audio.mux");
+    }
+
+    #[test]
+    fn invalid_bar_pos_fixture_reports_documented_code() {
+        let path = repo_root().join("gates/nixcfg/fixtures/invalid-bar-pos.nix");
+        let err = crate::evaluate_node_config(
+            &StdFsLoader,
+            path.to_str().expect("fixture path"),
+            "x86_64",
+        )
+        .expect_err("invalid bar position must fail");
+        assert_eq!(err.schema_code(), Some("E_DESKTOP_BAR_POS"), "{err}");
+    }
+
+    #[test]
+    fn invalid_webfs_redirects_fixture_reports_documented_code() {
+        let root = fixture_root("invalid-webfs-redirects.nix");
+        let webfs = submap(submap(&root, "services"), "webfs");
+        let err = validate_webfs(webfs).expect_err("invalid maxRedirects must fail");
+        assert_eq!(err.schema_code(), Some("E_WEBFS_REDIRECTS"), "{err}");
+    }
+
+    #[test]
+    fn audio_mux_sample_rate_and_channels_ranges_are_checked() {
+        let root = memory_root("services.audio.mux = { sampleRate = 7999; };");
+        let audio = submap(submap(&root, "services"), "audio");
+        let err = validate_audio_mux(audio).expect_err("sampleRate below 8000");
+        assert_eq!(err.schema_code(), Some("E_AUDIO_SAMPLE_RATE"), "{err}");
+
+        let root = memory_root("services.audio.mux = { sampleRate = 192001; };");
+        let audio = submap(submap(&root, "services"), "audio");
+        let err = validate_audio_mux(audio).expect_err("sampleRate above 192000");
+        assert_eq!(err.schema_code(), Some("E_AUDIO_SAMPLE_RATE"), "{err}");
+
+        let root = memory_root("services.audio.mux = { channels = 9; };");
+        let audio = submap(submap(&root, "services"), "audio");
+        let err = validate_audio_mux(audio).expect_err("channels above 8");
+        assert_eq!(err.schema_code(), Some("E_AUDIO_CHANNELS"), "{err}");
+    }
 }

@@ -150,6 +150,31 @@ let
     })
     desktopChecks;
 
+  appCheck = code: path: ok: message: { inherit code path ok message; };
+
+  appChecks = [
+    (appCheck "E_DESKTOP_BAR_POS" "services.desktop.bar.position"
+      (builtins.elem config.services.desktop.bar.position [ "tl" "tr" "bl" "br" "t" "b" ])
+      "must be one of tl, tr, bl, br, t, b")
+    (appCheck "E_AUDIO_SAMPLE_RATE" "services.audio.mux.sampleRate"
+      (inRange 8000 192000 config.services.audio.mux.sampleRate)
+      "must be 8000..192000")
+    (appCheck "E_AUDIO_CHANNELS" "services.audio.mux.channels"
+      (inRange 1 8 config.services.audio.mux.channels)
+      "must be 1..8")
+    (appCheck "E_WEBFS_REDIRECTS" "services.webfs.maxRedirects"
+      (inRange 0 32 config.services.webfs.maxRedirects)
+      "must be 0..32")
+  ];
+
+  appAssertions = map
+    (c: {
+      inherit (c) code;
+      assertion = c.ok;
+      message = "${c.path} ${c.message}";
+    })
+    appChecks;
+
   intOption = default: mkOption { type = types.int; inherit default; };
   strOption = default: mkOption { type = types.str; inherit default; };
   boolOption = default: mkOption { type = types.bool; inherit default; };
@@ -198,9 +223,39 @@ in
           default = [ "acme" ];
         };
         exportRemoteRio = mkEnableOption "Export desktop over 9P2000.aead RRF1/RRI1";
-        plumber.enableR9Enroll = mkOption {
-          type = types.bool;
-          default = true;
+        bar = {
+          enable = boolOption false;
+          position = strOption "br";
+          separator = strOption " | ";
+          width = mkOption {
+            type = types.ints.unsigned;
+            default = 0;
+          };
+          dateFormat = strOption "%Y-%m-%d %H:%M";
+          showSysstat = boolOption true;
+          showSwap = boolOption true;
+        };
+        plumber = {
+          enableR9Enroll = mkOption {
+            type = types.bool;
+            default = true;
+          };
+          enable = mkOption {
+            type = types.bool;
+            default = config.services.desktop.enable;
+          };
+          rulesFiles = mkOption {
+            type = types.listOf types.str;
+            default = [ "/sys/lib/plumb/basic" ];
+          };
+          extraRules = mkOption {
+            type = types.listOf types.str;
+            default = [ ];
+          };
+        };
+        fbcons = {
+          enable = boolOption false;
+          font = nullOrStrOption;
         };
 
         background = {
@@ -275,6 +330,61 @@ in
           type = types.ints.unsigned;
           default = 12;
         };
+        mux = {
+          enable = mkOption {
+            type = types.bool;
+            default = config.services.audio.enable;
+          };
+          sampleRate = mkOption {
+            type = types.ints.positive;
+            default = 48000;
+          };
+          channels = mkOption {
+            type = types.ints.positive;
+            default = 2;
+          };
+          bufferMs = mkOption {
+            type = types.ints.positive;
+            default = 20;
+          };
+        };
+      };
+
+      webfs = {
+        enable = mkOption {
+          type = types.bool;
+          default = config.services.desktop.enable;
+        };
+        mountPoint = strOption "/mnt/web";
+        srvName = mkOption {
+          type = types.nullOr types.str;
+          default = "webfs";
+        };
+        userAgent = strOption "r9-webfs/1.0";
+        timeoutMs = mkOption {
+          type = types.ints.positive;
+          default = 30000;
+        };
+        maxRedirects = mkOption {
+          type = types.ints.unsigned;
+          default = 10;
+        };
+      };
+
+      upas = {
+        enable = boolOption false;
+        maildir = strOption "/mail/box";
+        faceDict = strOption "/lib/face/.dict";
+        imap = {
+          enable = boolOption false;
+          listenAddr = strOption "tcp!*!143";
+        };
+        smtp.enable = boolOption false;
+      };
+
+      chat = {
+        enable = boolOption false;
+        srvName = strOption "chat";
       };
 
       r9sl = {
@@ -310,5 +420,5 @@ in
     };
   };
 
-  config.system.assertions = desktopAssertions;
+  config.system.assertions = desktopAssertions ++ appAssertions;
 }
