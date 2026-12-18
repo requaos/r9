@@ -2505,6 +2505,8 @@ impl ProcMigHooks for Hooks {
                     // sibling, both frozen off-CPU containers owned by this
                     // restore; the table lock is not held.
                     let leader = unsafe { &mut *leader_ptr };
+                    // SAFETY: as above; the sibling's own slot, a distinct
+                    // frozen container this restore owns.
                     let sib = unsafe { &mut *sib_ptr };
                     crate::proc::rfmem_join(leader, sib);
                 }
