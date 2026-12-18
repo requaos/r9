@@ -21,12 +21,25 @@ const TOS_SIZE: usize = 88;
 /// aligned structure are reserved for thread-local storage.
 const TOS_CYCLEFREQ: usize = 40;
 
-/// Eager stack depth, including the top Tos page. The seed accommodates a
-/// large argument block and early frames; the full growth limit is USTKSIZE.
-const STACK_EAGER_PAGES: usize = 64;
-/// Byte budget below Tos for argument strings, terminators and pointer slots.
-/// `check_seed_fit` also accounts for frame alignment.
+/// Eager stack depth, including the top Tos page. The seed accommodates
+/// compiler-grade argv blocks (rustc/rust-lld/cargo flag lists) and early
+/// frames; the full growth limit is USTKSIZE (16 MiB).
+const STACK_EAGER_PAGES: usize = 128;
+/// Byte budget below Tos for argument strings, terminators and pointer slots:
+/// the 127 eager stack pages under the private Tos page,
+/// `(STACK_EAGER_PAGES - 1) * PAGE_SIZE_4K` = 508 KiB. `check_seed_fit` also
+/// accounts for the pointer-array alignment; `seed_args_va` stays fixed at
+/// `USTACKTOP - PAGE_SIZE_4K` so no argument or frame enters the Tos page.
 pub(crate) const EXEC_ARGS_BYTES: usize = (STACK_EAGER_PAGES - 1) * PAGE_SIZE_4K;
+/// Per-argument byte ceiling (excluding its NUL): the whole argv budget
+/// leaves no room for a larger single string. The fit check trims the actual
+/// maximum to `EXEC_ARGS_BYTES - 33` (NUL, pointer slots, alignment).
+pub(crate) const MAX_EXEC_ARG_BYTES: usize = EXEC_ARGS_BYTES;
+/// Maximum argv entries accepted by exec. The byte budget above is the real
+/// fit bound; this ceiling caps the per-argument Vec overhead and keeps the
+/// pointer array (8*(argc+2) = 32 KiB at the ceiling) well inside the 508 KiB
+/// eager stack seed.
+pub(crate) const MAX_EXEC_ARGS: usize = 4096;
 
 /// The lowest address the eager stack reaches: the floor of the initial
 /// frame.
@@ -488,6 +501,8 @@ fn install_image(
     args: &[&[u8]],
     segments: Segments,
 ) -> Result<(usize, usize)> {
+    // Validate the seed before touching the proc or mapping/using any page.
+    check_seed_fit(args)?;
     // Record the segment map and the byte source.
     proc.segments = Some(segments);
     proc.set_name(name);
@@ -530,15 +545,29 @@ const fn seed_tos_va() -> usize {
 /// image is freed (post-free ALLOCATION failures kill via the exit
 /// tail).
 fn check_seed_fit(args: &[&[u8]]) -> Result<()> {
-    let strings: usize = args.iter().map(|a| a.len() + 1).sum();
+    if args.len() > MAX_EXEC_ARGS {
+        return Err("exec: too many args");
+    }
+    let mut strings = 0usize;
+    for a in args {
+        strings = strings
+            .checked_add(a.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or("exec: args overflow the initial stack")?;
+    }
     // The seed's EXACT arithmetic (14-REVIEW CR-01): the strings grow
     // down from seed_args_va (the foot of the Tos page) through the
     // eager stack pages, then the [argc][argv…]…[nil] array loses up to
     // 15 bytes to the !0xf alignment before its 8*(argc+2) bytes must fit
     // below them.  Nothing is left to a count.
     let usable = seed_args_va() - stack_floor();
+    let slots = args
+        .len()
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or("exec: args overflow the initial stack")?;
     match usable.checked_sub(strings).map(|room| room & !0xf) {
-        Some(aligned) if 8 * (args.len() + 2) <= aligned => Ok(()),
+        Some(aligned) if slots <= aligned => Ok(()),
         _ => Err("exec: args overflow the initial stack"),
     }
 }
@@ -575,22 +604,33 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     let mut cursor = seed_args_va(); // the Tos page's foot caps the args
     let mut arg_ptrs = Vec::with_capacity(args.len());
     for arg in args {
-        if cursor - arg.len() - 1 < floor {
-            return Err("exec: args overflow the initial stack");
-        }
-        cursor -= arg.len() + 1;
+        let next = cursor
+            .checked_sub(arg.len())
+            .and_then(|at| at.checked_sub(1))
+            .filter(|&at| at >= floor)
+            .ok_or("exec: args overflow the initial stack")?;
+        cursor = next;
         write_stack_bytes(proc, cursor, arg)?;
         write_stack_bytes(proc, cursor + arg.len(), &[0])?;
         arg_ptrs.push(cursor);
     }
     cursor &= !0xf; // align the pointer array
     let argc = args.len();
-    let slots = argc + 2; // argc slot + argv pointers + nil terminator
-    if 8 * slots > cursor - floor {
+    // argc slot + argv pointers + nil terminator.
+    let slots = argc
+        .checked_add(2)
+        .ok_or("exec: args overflow the initial stack")?;
+    let bytes = slots
+        .checked_mul(8)
+        .ok_or("exec: args overflow the initial stack")?;
+    let room = cursor
+        .checked_sub(floor)
+        .ok_or("exec: args overflow the initial stack")?;
+    if bytes > room {
         return Err("exec: args overflow the initial stack");
     }
-    cursor -= 8 * slots;
-    let mut block = Vec::with_capacity(8 * slots);
+    cursor -= bytes;
+    let mut block = Vec::with_capacity(bytes);
     block.extend_from_slice(&(argc as u64).to_le_bytes());
     for p in &arg_ptrs {
         block.extend_from_slice(&(*p as u64).to_le_bytes());
@@ -1608,6 +1648,43 @@ mod tests {
         let many = alloc::vec![alloc::vec![b'a'; 3]; 1000];
         let slices: alloc::vec::Vec<&[u8]> = many.iter().map(|a| a.as_slice()).collect();
         check_seed_fit(&slices).expect("1000 arguments fit");
+    }
+
+    /// The compiler-grade argv target: >= 256 KiB of strings and >= 1024
+    /// arguments fit the eager stack seed below the private Tos page, with
+    /// a 2 KiB argument and hundreds of smaller ones in the same block.
+    #[test]
+    fn check_seed_fit_accepts_compiler_grade_argv() {
+        assert_eq!(seed_args_va(), USTACKTOP - PAGE_SIZE_4K, "arguments end at the Tos page's foot");
+        assert_eq!(STACK_EAGER_PAGES, 128, "packed eager stack depth");
+        assert_eq!(EXEC_ARGS_BYTES, 508 * 1024, "the argv budget is 127 pages = 508 KiB");
+        assert_eq!(MAX_EXEC_ARG_BYTES, EXEC_ARGS_BYTES, "single-arg ceiling is the whole budget");
+        assert_eq!(MAX_EXEC_ARGS, 4096, "argv count ceiling");
+        assert!(EXEC_ARGS_BYTES >= 256 * 1024, "the argv budget is at least 256 KiB");
+        assert!(MAX_EXEC_ARG_BYTES >= 4 * 1024, "a single arg is at least 4 KiB");
+        assert!(MAX_EXEC_ARGS >= 1024, "argv count ceiling is at least 1024");
+        // 1024 arguments of 300 bytes: 307,200 bytes of strings plus slots.
+        let big = alloc::vec![alloc::vec![b'a'; 300]; 1024];
+        let slices: alloc::vec::Vec<&[u8]> = big.iter().map(|a| a.as_slice()).collect();
+        check_seed_fit(&slices).expect("1024 args over 256 KiB fit");
+        // 256 arguments including a 2 KiB one.
+        let mut mixed = alloc::vec![alloc::vec![b'm'; 2048]];
+        for i in 0..255u32 {
+            mixed.push(alloc::format!("arg-{i:03}").into_bytes());
+        }
+        let slices: alloc::vec::Vec<&[u8]> = mixed.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(slices.len(), 256);
+        check_seed_fit(&slices).expect("256 args with a 2 KiB arg fit");
+    }
+
+    /// More arguments than the exec ceiling is a loud refusal, never a
+    /// silent truncation; the ceiling itself fits.
+    #[test]
+    fn check_seed_fit_refuses_excess_args() {
+        let at_cap = alloc::vec![b"a".as_slice(); MAX_EXEC_ARGS];
+        check_seed_fit(&at_cap).expect("the ceiling itself fits");
+        let over = alloc::vec![b"a".as_slice(); MAX_EXEC_ARGS + 1];
+        assert_eq!(check_seed_fit(&over), Err("exec: too many args"));
     }
 
     /// A synthetic 6l-shaped a.out for the interpreter-re-exec pins.

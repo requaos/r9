@@ -313,11 +313,18 @@ pub(crate) fn copy_exec_args(
     let path = UserString::copy_from(proc, path_va, PATHMAX)?;
     let mut argv: Vec<Vec<u8>> = Vec::new();
     // Bound kernel staging by the same total byte budget as the initial user
-    // stack, including pointer slots and terminators.
+    // stack, including pointer slots and terminators, and by the argv count
+    // ceiling.  Checks use checked arithmetic; refusal is loud, never a
+    // truncation.
     let mut staged = 0usize;
     if argv_va != 0 {
         loop {
-            let slot_va = argv_va + 8 * argv.len() as u64;
+            let slot_off = 8usize
+                .checked_mul(argv.len())
+                .ok_or("exec: bad argv slot")?;
+            let slot_va = argv_va
+                .checked_add(slot_off as u64)
+                .ok_or("exec: bad argv slot")?;
             // Force resident + pin the argv slot (stack/data
             // pages may have paged out before EXEC).
             let slot = UserSlice::new(proc, slot_va, 8)?;
@@ -325,8 +332,15 @@ pub(crate) fn copy_exec_args(
             if ptr == 0 {
                 break;
             }
-            let arg = UserString::copy_from(proc, ptr, exec::EXEC_ARGS_BYTES)?;
-            staged += arg.len() + 1 + 8;
+            if argv.len() >= exec::MAX_EXEC_ARGS {
+                return Err("exec: too many args");
+            }
+            let arg = UserString::copy_from(proc, ptr, exec::MAX_EXEC_ARG_BYTES)?;
+            staged = staged
+                .checked_add(arg.len())
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_add(8))
+                .ok_or("exec: args overflow the initial stack")?;
             if staged > exec::EXEC_ARGS_BYTES {
                 return Err("exec: args overflow the initial stack");
             }
@@ -3787,6 +3801,94 @@ mod tests {
         assert_eq!(got, vec![b"one".as_slice(), b"two".as_slice(), b"three".as_slice()]);
     }
 
+    /// A leaked page-aligned mock user memory whose pages are all recorded
+    /// in the proc's mapping log, for the large-argv staging tests.
+    #[repr(align(4096))]
+    struct AlignedBuf([u8; 36864]);
+
+    fn aligned_mock(name: &'static str) -> (ProcGuard, &'static mut [u8]) {
+        let mut guard = crate::proc::new_user_proc(name).expect("construction succeeds");
+        let buf: &'static mut AlignedBuf =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(AlignedBuf([0u8; 36864])));
+        let base = buf.0.as_ptr() as usize;
+        let empty = || VirtRange::with_len(0x1000_0000, 0);
+        guard.segments = Some(crate::proc::aout_shaped(
+            empty(),
+            empty(),
+            empty(),
+            VirtRange::with_end(base, base + buf.0.len()),
+            empty(),
+        ));
+        let mut page = base;
+        while page < base + buf.0.len() {
+            guard
+                .mapping_log
+                .insert(crate::proc::MappingRecord::at(page, page, SegKind::Stack))
+                .expect("a mock user page");
+            page += PAGE_SIZE_4K;
+        }
+        (guard, &mut buf.0)
+    }
+
+    /// copy_exec_args stages 256 arguments including a 2 KiB argument
+    /// through the syscall boundary, byte-verbatim and in order.
+    #[test]
+    fn copy_exec_args_stages_256_args_and_a_2kib_arg() {
+        let (mut guard, buf) = aligned_mock("t-copy-256");
+        let mut expected: Vec<Vec<u8>> = alloc::vec![alloc::vec![b'k'; 2048]];
+        for i in 0..255u32 {
+            expected.push(alloc::format!("arg-{i:03}").into_bytes());
+        }
+        assert_eq!(expected.len(), 256);
+        let base = buf.as_ptr() as usize;
+        let path = b"/amd64/init";
+        let mut off = 8 * (expected.len() + 1);
+        buf[off..off + path.len() + 1].copy_from_slice(b"/amd64/init\0");
+        let path_va = (base + off) as u64;
+        off += path.len() + 1;
+        for (i, arg) in expected.iter().enumerate() {
+            let at = base + off;
+            buf[off..off + arg.len()].copy_from_slice(arg);
+            buf[off + arg.len()] = 0;
+            buf[8 * i..8 * i + 8].copy_from_slice(&(at as u64).to_le_bytes());
+            off += arg.len() + 1;
+        }
+        buf[8 * expected.len()..8 * expected.len() + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert!(off <= buf.len());
+        let (path_got, argv) = copy_exec_args(&mut *guard, path_va, base as u64).expect("staging");
+        assert_eq!(path_got, path);
+        assert_eq!(argv, expected);
+    }
+
+    /// The arg-count ceiling is enforced at staging: the ceiling itself is
+    /// accepted, one more refuses loudly rather than truncating.
+    #[test]
+    fn copy_exec_args_refuses_excess_args() {
+        let (mut guard, buf) = aligned_mock("t-copy-excess");
+        let base = buf.as_ptr() as usize;
+        let path_va = (base + 32784) as u64;
+        let empty_va = (base + 32790) as u64;
+        buf[32784..32790].copy_from_slice(b"pth\0aa");
+        let at_cap = crate::exec::MAX_EXEC_ARGS;
+        assert!(at_cap <= 4096, "fits the mock buffer");
+        for i in 0..at_cap {
+            buf[8 * i..8 * i + 8].copy_from_slice(&empty_va.to_le_bytes());
+        }
+        buf[8 * at_cap..8 * at_cap + 8].copy_from_slice(&0u64.to_le_bytes());
+        let (path, argv) =
+            copy_exec_args(&mut *guard, path_va, base as u64).expect("ceiling args stage");
+        assert_eq!(path, b"pth");
+        assert_eq!(argv.len(), at_cap);
+        assert!(argv.iter().all(|a| a.is_empty()));
+        // One more arg before the nil: refused at the ceiling.
+        buf[8 * at_cap..8 * at_cap + 8].copy_from_slice(&empty_va.to_le_bytes());
+        buf[8 * at_cap + 8..8 * at_cap + 16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            copy_exec_args(&mut *guard, path_va, base as u64),
+            Err("exec: too many args")
+        );
+    }
+
     /// The EXEC engine seeds the user stack with the argv block
     /// ORDER-STABLE: [argc][argv0..N][nil] with the pointers naming the
     /// strings in argument order, byte-verbatim (the ordering edge the
@@ -3949,6 +4051,90 @@ mod tests {
             crate::exec::exec_replace(mock.proc(), backing, "init", &args, &mut frame),
             Err("exec: args overflow the initial stack")
         );
+    }
+
+    /// The full exec seed carries 1024 arguments whose strings exceed
+    /// 256 KiB on the eager stack below the Tos page.
+    #[test]
+    fn exec_seeds_compiler_grade_argv_over_256kib() {
+        use crate::exec::{EXEC_ARGS_BYTES, USTACKTOP};
+
+        let (mut mock, backing) = seed_fixture("t-args-1024");
+        let owned: Vec<Vec<u8>> = alloc::vec![alloc::vec![b'c'; 300]; 1024];
+        let total: usize = owned.iter().map(|a| a.len() + 1).sum();
+        assert!(total >= 256 * 1024, "more than 256 KiB of argument strings");
+        let args: Vec<&[u8]> = owned.iter().map(|a| a.as_slice()).collect();
+        let mut frame = Ureg::zeroed();
+        crate::exec::exec_replace(mock.proc(), backing, "init", &args, &mut frame)
+            .expect("1024 args over 256 KiB seed");
+        let user_sp = frame.sp as usize;
+        let top = USTACKTOP - PAGE_SIZE_4K;
+        assert!(user_sp < top, "the pointer array sits below the Tos page");
+        assert!(user_sp >= top - EXEC_ARGS_BYTES, "the seeded block stays inside the budget");
+        let words = read_user(mock.proc(), user_sp, 8 * (owned.len() + 2));
+        let word = |i: usize| -> u64 {
+            u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().expect("a word"))
+        };
+        assert_eq!(word(0), 1024);
+        assert_eq!(word(1025), 0);
+        let first = word(1) as usize;
+        let last = word(1024) as usize;
+        assert!(first < top && last < top, "every string is below the Tos page");
+        let head = read_user(mock.proc(), first, 301);
+        assert!(head[..300].iter().all(|&b| b == b'c') && head[300] == 0);
+        let tail = read_user(mock.proc(), last, 301);
+        assert!(tail[..300].iter().all(|&b| b == b'c') && tail[300] == 0);
+    }
+
+    /// exec_replace seeds 256 arguments including a 2 KiB one below the Tos
+    /// page, byte-verbatim, and leaves the Tos page untouched apart from
+    /// cyclefreq.
+    #[test]
+    fn exec_seeds_256_args_and_2kib_arg_below_tos() {
+        use crate::exec::{EXEC_ARGS_BYTES, USTACKTOP};
+
+        let (mut mock, backing) = seed_fixture("t-args-256-2k");
+        let mut owned: Vec<Vec<u8>> = alloc::vec![alloc::vec![b'q'; 2048]];
+        for i in 0..255u32 {
+            owned.push(alloc::format!("arg-{i:03}").into_bytes());
+        }
+        let args: Vec<&[u8]> = owned.iter().map(|a| a.as_slice()).collect();
+        let mut frame = Ureg::zeroed();
+        let tos = crate::exec::exec_replace(mock.proc(), backing, "init", &args, &mut frame)
+            .expect("256 args with a 2 KiB arg seed");
+        let top = USTACKTOP - PAGE_SIZE_4K;
+        let user_sp = frame.sp as usize;
+        assert!(user_sp < top);
+        assert!(user_sp >= top - EXEC_ARGS_BYTES);
+        let words = read_user(mock.proc(), user_sp, 8 * (owned.len() + 2));
+        let word = |i: usize| -> u64 {
+            u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().expect("a word"))
+        };
+        assert_eq!(word(0), owned.len() as u64);
+        assert_eq!(word(owned.len() + 1), 0);
+        for (i, want) in owned.iter().enumerate() {
+            let at = word(1 + i) as usize;
+            assert!(at >= top - EXEC_ARGS_BYTES, "arg {i} inside the budget");
+            assert!(at + want.len() + 1 <= top, "arg {i} ends at or below the Tos page foot");
+            let got = read_user(mock.proc(), at, want.len() + 1);
+            assert_eq!(&got[..want.len()], want.as_slice(), "arg {i}");
+            assert_eq!(got[want.len()], 0, "arg {i} NUL");
+        }
+        // The Tos page itself: only cyclefreq may be nonzero; no argument
+        // or frame byte lives in it (the RFSTACK separation invariant).
+        let tos_page = read_user(mock.proc(), top, PAGE_SIZE_4K);
+        let tos_va = tos as usize;
+        assert!(tos_va >= top && tos_va + 88 <= USTACKTOP);
+        let at = tos_va - top;
+        let cf = at + 40;
+        for (i, &b) in tos_page.iter().enumerate() {
+            if (cf..cf + 8).contains(&i) {
+                continue;
+            }
+            assert_eq!(b, 0, "the seed wrote Tos-page byte {i}");
+        }
+        let freq = u64::from_le_bytes(tos_page[cf..cf + 8].try_into().unwrap());
+        assert_eq!(freq, crate::platform::q35::timer::tsc_hz().unwrap_or(0));
     }
 
     // --- create(.., OCEXEC): the new-file arm records the mark ---
