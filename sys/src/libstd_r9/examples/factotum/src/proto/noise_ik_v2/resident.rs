@@ -1,6 +1,7 @@
 //! Single-role profile supplied by a protected launcher after the agent is isolated.
 
 use super::{Client, Decision, Error, Profile, REFUSED, Request, Secret, SegmentRole, Server, v2};
+use crypto::identity::login::Login;
 use crypto::identity::{
     CrlState, Domain, GROUP_LIMITS, MAX_CREDENTIAL_LEN, MAX_CRL_LEN, ParsedCredential, RootPin,
     Subject, VerifiedCrl, directory,
@@ -16,6 +17,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMITS: PolicyLimits =
     PolicyLimits { image_bytes: 16 << 20, referenced_bytes: 64 << 20, sets: GROUP_LIMITS };
+
+/// Destination-local capability. The transfer owner must supply a live authenticated source.
+pub struct DestinationGrant<'a> {
+    agent: &'a Resident,
+    login: Login,
+    peer: [u8; 32],
+    issued: u64,
+    digest: Option<[u8; 32]>,
+    identity_len: usize,
+}
+
+impl DestinationGrant<'_> {
+    /// Burn the permit even on a failed attempt. Recheck before invoking the installer.
+    pub fn install<T>(
+        &mut self,
+        snapshot: &[u8],
+        live: Option<Login>,
+        install: impl FnOnce(&str, Login) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let digest = self.digest.take().ok_or(REFUSED)?;
+        let now = self.agent.now_unix();
+        if live != Some(self.login)
+            || now < self.issued
+            || now - self.issued > 30
+            || snapshot.len() > 1_048_552
+            || crypto::mac::blake3_hash(snapshot) != digest
+        {
+            return Err(REFUSED.into());
+        }
+        let block = &snapshot[snapshot.len() - self.identity_len..];
+        let user = self.agent.verify_transfer(block, &self.login, &self.peer, now)?;
+        install(&user, self.login)
+    }
+}
 
 pub struct Resident {
     role: SegmentRole,
@@ -178,6 +213,98 @@ impl Resident {
 
     pub fn matches(&self, role: SegmentRole, name: &str) -> bool {
         self.role == role && self.name == name
+    }
+
+    fn verify_transfer(
+        &self,
+        block: &[u8],
+        live: &Login,
+        peer: &[u8; 32],
+        now: u64,
+    ) -> Result<String, String> {
+        if self.role != SegmentRole::Server || self.group != "cpu_access" {
+            return Err(REFUSED.into());
+        }
+        let view = self.verified(now).map_err(|_| REFUSED)?;
+        view.with_current(self.checkpoint, now, |current| {
+            let groups =
+                current.verify_login(block, live, peer, self.floor).map_err(|_| REFUSED)?;
+            if !groups.allows_named(self.pin.domain, self.group) {
+                return Err(REFUSED.into());
+            }
+            Ok(groups.user_name().to_owned())
+        })
+        .map_err(|_| REFUSED)?
+    }
+
+    pub fn grant_transfer(
+        &self,
+        snapshot: &[u8],
+        live: Login,
+        peer: [u8; 32],
+    ) -> Result<DestinationGrant<'_>, String> {
+        if !(64..=1_048_552).contains(&snapshot.len())
+            || &snapshot[..8] != b"R9PSNAP1"
+            || snapshot[8..10] != 3u16.to_le_bytes()
+            || snapshot[48..64] != [0; 16]
+        {
+            return Err(REFUSED.into());
+        }
+        let word = |at| u32::from_le_bytes(snapshot[at..at + 4].try_into().unwrap());
+        let identity_len = word(44) as usize;
+        let at = snapshot.len().checked_sub(identity_len).filter(|n| *n >= 64).ok_or(REFUSED)?;
+        let declared = 64 + u64::from(word(28)) + 64 * u64::from(word(36)) + u64::from(word(32));
+        if declared != at as u64
+            || word(16) == 0
+            || word(12) & !3 != 0
+            || snapshot[22..28] != [0; 6]
+            || !matches!(u16::from_le_bytes(snapshot[10..12].try_into().unwrap()), 1 | 2)
+            || snapshot[20..22] == [0; 2]
+            || word(28) == 0
+        {
+            return Err(REFUSED.into());
+        }
+        let issued = self.now_unix();
+        self.verify_transfer(&snapshot[at..], &live, &peer, issued)?;
+        Ok(DestinationGrant {
+            agent: self,
+            login: live,
+            peer,
+            issued,
+            digest: Some(crypto::mac::blake3_hash(snapshot)),
+            identity_len,
+        })
+    }
+
+    /// Use the local verified client key and the witnessed CPU policy for a login.
+    pub fn login_block(
+        &self,
+        sid: crypto::identity::login::SessionId,
+    ) -> Result<(String, Vec<u8>), String> {
+        if self.role != SegmentRole::Client || self.group != "cpu_access" {
+            return Err(REFUSED.into());
+        }
+        let now = self.now_unix();
+        let credential = ParsedCredential::from_bytes(&self.credential).map_err(|_| REFUSED)?;
+        let key = X25519.pubkey_from_secret(&self.secret);
+        let view = self.verified(now).map_err(|_| REFUSED)?;
+        view.with_current(self.checkpoint, now, |current| {
+            let groups =
+                current.resolve_local(&credential, &key, self.floor).map_err(|_| REFUSED)?;
+            let (domain, effective) = groups.effective();
+            let user = groups.user_name();
+            if !groups.allows_named(domain, self.group)
+                || matches!(user, "" | "none" | "root")
+                || user.contains(['@', '/'])
+            {
+                return Err(REFUSED.into());
+            }
+            let block =
+                crypto::identity::login::ParsedLogin::encode(&credential, sid, domain, effective)
+                    .map_err(|_| REFUSED)?;
+            Ok((user.to_owned(), block))
+        })
+        .map_err(|_| REFUSED)?
     }
 }
 

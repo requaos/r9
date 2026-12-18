@@ -13,7 +13,7 @@ publish = false
 r9-9p = { path = "../r9-9p" }
 r9-identity-transport = { path = "../../../lib/r9-identity-transport" }
 r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
-r9-cmdlib = { path = "../cmdlib" }
+r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 crypto = { path = "../../../../../crypto" }
 ds = { path = "../../../../../ds" }
 

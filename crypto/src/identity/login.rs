@@ -13,6 +13,14 @@ const MAGIC: &[u8; 8] = b"R9LOGIN3";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub [u8; 16]);
 
+impl core::str::FromStr for SessionId {
+    type Err = super::IdError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let value = super::hex_id(text)?;
+        if value == [0; 16] { Err(super::IdError::Zero) } else { Ok(Self(value)) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Login {
     pub sid: SessionId,

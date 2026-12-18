@@ -241,6 +241,72 @@ fn tcp_import_serves_only_the_configured_tree_and_mapped_uid() {
 }
 
 #[test]
+fn destination_grant_is_single_use_and_rechecks_witness_and_live_sid() {
+    use crypto::identity::login::{ParsedLogin, SessionId};
+    let fixture = Fixture::new();
+    let (_, client, server, store, mut witness) = prepare(&fixture, Service::Cpu);
+    let sid = SessionId([41; 16]);
+    let (user, block) = client.login_block(sid).unwrap();
+    let live = ParsedLogin::decode(&block).unwrap().login;
+    assert_eq!(live.uid.get(), WIDE);
+    assert_eq!(live.leaf.serial.get(), WIDE);
+    assert!(live.parent.is_some());
+    let peer = X25519.pubkey_from_secret(&CLIENT);
+    let mut bytes = vec![0; 80];
+    bytes[..8].copy_from_slice(b"R9PSNAP1");
+    bytes[8] = 3;
+    bytes[10] = 2;
+    bytes[16] = 7;
+    bytes[20] = 1;
+    bytes[28] = 16;
+    bytes[44..48].copy_from_slice(&(block.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&block);
+    let never = |_: &str, _| -> Result<(), String> { panic!("unverified install") };
+    let mint = || server.grant_transfer(&bytes, live, peer).unwrap();
+    assert!(client.grant_transfer(&bytes, live, peer).is_err());
+    assert!(server.grant_transfer(&bytes, live, [2; 32]).is_err());
+    let mut wrong = bytes.clone();
+    wrong[8] = 2;
+    assert!(server.grant_transfer(&wrong, live, peer).is_err());
+    let mut ticket = mint();
+    let mut changed = bytes.clone();
+    changed[64] ^= 1;
+    assert!(ticket.install(&changed, Some(live), never).is_err());
+    assert!(ticket.install(&bytes, Some(live), never).is_err());
+    assert!(mint().install(&bytes, None, never).is_err());
+    let mut other = live;
+    other.sid = SessionId([42; 16]);
+    assert!(mint().install(&bytes, Some(other), never).is_err());
+    let mut ticket = mint();
+    ticket
+        .install(&bytes, Some(live), |name, id| {
+            assert_eq!(name, user);
+            assert_eq!(id, live);
+            Ok(())
+        })
+        .unwrap();
+    assert!(ticket.install(&bytes, Some(live), never).is_err());
+    let mut pending = mint();
+    let before = store.checkpoint().unwrap();
+    let (_, list) = store
+        .revoke_certificates(
+            before.crl,
+            &[live.parent.unwrap()],
+            &[ROOT; 32],
+            before.crl.published_unix,
+        )
+        .unwrap();
+    fs::write(fixture.path.join("current.crl"), list).unwrap();
+    fs::write(
+        fixture.path.join("current.ack"),
+        witness.acknowledge(before, &store, &[49; 32]).unwrap(),
+    )
+    .unwrap();
+    assert!(pending.install(&bytes, Some(live), never).is_err());
+    assert!(server.grant_transfer(&bytes, live, peer).is_err());
+}
+
+#[test]
 fn tcp_profiles_reach_sealed_clone_and_revocation_closes_idle_call() {
     cpu_peer(None);
 }

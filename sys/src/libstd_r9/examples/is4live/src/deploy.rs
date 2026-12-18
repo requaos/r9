@@ -1,6 +1,7 @@
 //! Dedicated loopback-only guest fixture for the installed listener and client binaries.
 
 use super::*;
+mod sessions;
 use crypto::lane::{Direction, MeshLane};
 use meshsession::segmented::{file_rpc, terminal};
 use r9_9p::{Msg, NOFID};
@@ -111,6 +112,8 @@ fn read_export(user: &str, tree: &str, refusal: Option<&str>) {
 
 pub fn run(args: &[String]) {
     match args[0].as_str() {
+        "sessions" => sessions::run(),
+        "member" => sessions::member(&args[1]),
         "setup" => setup(),
         "native-server" => {
             let mut ctl = fs::OpenOptions::new().write(true).open("#m/ctl").unwrap();

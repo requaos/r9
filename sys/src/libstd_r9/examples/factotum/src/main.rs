@@ -430,6 +430,104 @@ mod r9_shell {
         }
     }
 
+    fn session_command(args: &[String]) -> Result<(), String> {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let current = |mode: &str, sid: &str| -> Result<String, String> {
+            let listing = std::fs::read_to_string("#¤/sessions").map_err(|e| e.to_string())?;
+            for line in listing.lines() {
+                let mut fields = line.split_ascii_whitespace();
+                if fields.next() == Some(sid) {
+                    let generation = fields.next().ok_or("invalid session listing")?;
+                    return Ok(format!("{mode} {sid} {generation}"));
+                }
+            }
+            Err("no live session".into())
+        };
+        let cmd = match args.as_slice() {
+            [] | ["list"] => {
+                let listing = std::fs::read_to_string("#¤/sessions").map_err(|e| e.to_string())?;
+                print!("{listing}");
+                return Ok(());
+            }
+            ["logout"] => return post("#¤/revoke", b"self"),
+            ["detach"] => {
+                let binding = std::fs::read_to_string("#c/principal").map_err(|e| e.to_string())?;
+                let sid = binding
+                    .split_ascii_whitespace()
+                    .find_map(|v| v.strip_prefix("sid="))
+                    .ok_or("no principal")?;
+                current("detach", sid)?
+            }
+            ["attach", "-w", sid] => current("window", sid)?,
+            ["attach", "-f", sid] => current("fullscreen", sid)?,
+            ["detach", sid, generation] => format!("detach {sid} {generation}"),
+            ["attach", sid, generation, mode @ ("window" | "fullscreen")] => {
+                format!("{mode} {sid} {generation}")
+            }
+            _ => {
+                return Err(
+                    "usage: session list | detach [SID GENERATION] | attach -w|-f SID | logout"
+                        .into(),
+                );
+            }
+        };
+        post("#¤/sessions", cmd.as_bytes())
+    }
+
+    fn post(path: &str, bytes: &[u8]) -> Result<(), String> {
+        let mut file = OpenOptions::new().write(true).open(path).map_err(|e| e.to_string())?;
+        if file.write(bytes).map_err(|e| e.to_string())? != bytes.len() {
+            return Err("short principal write".into());
+        }
+        Ok(())
+    }
+
+    fn certified_login(args: &[String]) -> Result<ExitCode, String> {
+        use crypto::identity::login::{ParsedLogin, SessionId};
+        use r9_cmdlib::auth::{Identity, live::LiveIdentity};
+        let [config, cmd, argv @ ..] = args else {
+            return Err("usage: factotum login-v3 /profile /command [args...]".into());
+        };
+        if !Path::new(config).is_absolute() || !Path::new(cmd).is_absolute() {
+            return Err("absolute paths required".into());
+        }
+        rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG | Rfork::RFENVG | Rfork::RFNOLEGACY)
+            .map_err(|e| e.to_string())?;
+        if !mark_private("factotum") {
+            return Err("isolation required".into());
+        }
+        let from = read_user();
+        let mut rand = File::open("/dev/urandom").map_err(|e| e.to_string())?;
+        let mut sid = [0; 16];
+        let mut once = [0; 20];
+        rand.read_exact(&mut sid)
+            .and_then(|_| rand.read_exact(&mut once))
+            .map_err(|e| e.to_string())?;
+        let input = io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
+        let profile = Resident::load(Path::new(config), File::from(input))?;
+        let (user, block) = profile.login_block(SessionId(sid))?;
+        drop(profile);
+        let text = ParsedLogin::decode(&block).map_err(|_| "invalid login")?.login.to_text();
+        let to = format!(
+            "{user}@principal {}",
+            std::str::from_utf8(&text).map_err(|_| "invalid tuple")?
+        );
+        let (cap, hash) = factotum::cap::mkcap_with_random(&from, &to, &once);
+        post("#¤/caphash", &[hash.as_slice(), b"principal", &block].concat())?;
+        post("#¤/capuse", cap.as_bytes()).map_err(|_| "login refused")?;
+        if read_user() != user {
+            return Err("login user mismatch".into());
+        }
+        LiveIdentity.newns(&user, None)?;
+        use std::os::r9::process::CommandExt;
+        Err(Command::new(cmd)
+            .args(argv)
+            .env("user", &user)
+            .env("home", format!("/usr/{user}"))
+            .exec()
+            .to_string())
+    }
+
     fn read_user() -> String {
         match std::fs::read("/dev/user") {
             Ok(bytes) => {
@@ -525,6 +623,18 @@ mod r9_shell {
         let mut raw_args = std::env::args();
         let argv0 = raw_args.next().unwrap_or_else(|| "factotum".to_string());
         let rest: Vec<String> = raw_args.collect();
+        if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("session") {
+            return session_command(&rest).map(|_| ExitCode::SUCCESS).unwrap_or_else(|e| {
+                eprintln!("session: {e}");
+                ExitCode::FAILURE
+            });
+        }
+        if rest.first().map(String::as_str) == Some("login-v3") {
+            return certified_login(&rest[1..]).unwrap_or_else(|e| {
+                eprintln!("login-v3: {e}");
+                ExitCode::FAILURE
+            });
+        }
         if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("login") {
             return login_shell(&rest);
         }

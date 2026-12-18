@@ -12,7 +12,7 @@ use crate::rpc::{
 
 const REFUSED: &str = "certified noise_ik refused";
 mod resident;
-pub use resident::Resident;
+pub use resident::{DestinationGrant, Resident};
 const _: () = assert!(v2::MAX_MSG1 == segments::MAX_MSG1 && v2::MAX_MSG2 == segments::MAX_MSG2);
 
 /// An authorized local selection, with updates and logout serialized against completion.

@@ -27,6 +27,7 @@ if [ "${R9_IS4_TCP:-0}" = 1 ] || [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then
     chmod 755 "$out/stage/arm64/bin/factotum"
 fi
 if [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then
+    install -m 755 target/std/aarch64/factotum.elf "$out/stage/arm64/bin/session"
     for program in cpusrv exportfs; do
         cargo xtask std --arch aarch64 --program "$program"
         install -m 755 "target/std/aarch64/$program.elf" "$out/stage/arm64/bin/$program"
@@ -57,6 +58,10 @@ if [ "${R9_IS4_DEPLOY:-0}" = 1 ]; then boots+=(3 4); fi
 if [ "${R9_IS4_NATIVE:-0}" = 1 ]; then
     [ "${R9_IS4_DEPLOY:-0}" = 1 ] || { echo 'native requires R9_IS4_DEPLOY=1' >&2; exit 1; }
     boots+=(5)
+fi
+if [ "${R9_IS5_SESSIONS:-0}" = 1 ]; then
+    [ "${R9_IS4_DEPLOY:-0}" = 1 ] || { echo 'sessions require R9_IS4_DEPLOY=1' >&2; exit 1; }
+    boots+=(6)
 fi
 for boot in "${boots[@]}"; do
     R9_BOOT=$boot R9_LOG="$out/boot-$boot.log" expect gates/mesh/is4-live.expect
