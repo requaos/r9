@@ -1,4 +1,5 @@
 use super::*;
+use crypto::identity::login::{Login, ParsedLogin};
 use crypto::identity::{CredentialError, Gid, ParsedCredential, Principal, Revocations};
 use membership::EffectiveGroups;
 
@@ -154,6 +155,32 @@ impl Current<'_> {
 
     pub fn group_id(&self, name: &str) -> Option<Gid> {
         self.policy.group_id(self.active.domain, name)
+    }
+
+    /// Bind the snapshot to a distinct authenticated live handoff and recompute local admission.
+    pub fn verify_login(
+        &self,
+        block: &[u8],
+        live: &Login,
+        peer: &[u8; 32],
+        min_valid_epoch: u16,
+    ) -> Result<EffectiveGroups<'_>> {
+        let parsed = ParsedLogin::decode(block).map_err(Error::Credential)?;
+        if parsed.login != *live
+            || min_valid_epoch == 0
+            || parsed.login.policy_domain != self.active.domain
+        {
+            return Err(Error::Unwitnessed);
+        }
+        let groups = self.resolve_local(&parsed.credential, peer, min_valid_epoch)?;
+        let (domain, set) = groups.effective();
+        if domain != live.policy_domain
+            || !set.iter().eq(parsed.effective.iter())
+            || matches!(groups.user_name(), "" | "none")
+        {
+            return Err(Error::Unwitnessed);
+        }
+        Ok(groups)
     }
 
     /// Local slot only. The peer key must come from the authenticated exchange.

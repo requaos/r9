@@ -99,6 +99,57 @@ fn delegated(groups: &IdSet64, ceiling: &IdSet64) -> ParsedCredential {
 }
 
 #[test]
+fn login_v3_exact_vectors_and_issuer_qualified_bindings() {
+    use crypto::identity::login::{ParsedLogin, SessionId};
+    use crypto::mac::Blake3;
+    let sid = SessionId([0x92; 16]);
+    for case in idset64::vectors() {
+        let credential = direct_credential(&case.wire, WIDE, Some(USER));
+        let mut hash = Blake3::new();
+        hash.update(b"r9 mesh groups\0");
+        hash.update(&domain().0);
+        hash.update(&case.wire);
+        let mut golden = b"R9LOGIN3".to_vec();
+        golden
+            .extend_from_slice(&((128 + credential.len() + case.wire.len()) as u32).to_le_bytes());
+        golden.extend_from_slice(&(credential.len() as u32).to_le_bytes());
+        golden.extend_from_slice(&domain().0);
+        golden.extend_from_slice(&ISSUER);
+        golden.extend_from_slice(&WIDE.to_le_bytes());
+        golden.extend_from_slice(&USER.to_le_bytes());
+        golden.extend_from_slice(&sid.0);
+        golden.extend_from_slice(&hash.finalize());
+        golden.extend_from_slice(&domain().0);
+        golden.extend_from_slice(&credential);
+        golden.extend_from_slice(&case.wire);
+        let groups = set(&case.ids);
+        let encoded = ParsedLogin::encode(&direct(&groups), sid, domain(), &groups).unwrap();
+        assert_eq!(encoded, golden, "{}", case.name);
+        let parsed = ParsedLogin::decode(&golden).unwrap();
+        assert_eq!(parsed.login.sid, sid);
+        assert_eq!(parsed.login.uid.get(), USER);
+        assert_eq!(parsed.login.leaf.serial.get(), WIDE);
+        assert!(parsed.effective.iter().eq(case.ids));
+        for at in [0, 8, 12, 16, 32, 52, 60, 80, 112, golden.len() - 1] {
+            golden[at] ^= 1;
+            assert!(ParsedLogin::decode(&golden).is_err());
+            golden[at] ^= 1;
+        }
+        golden[64..80].fill(0);
+        assert!(ParsedLogin::decode(&golden).is_err());
+    }
+    let granted = set(&[0, 63, 64, WIDE, u64::MAX]);
+    let effective = set(&[64, WIDE]);
+    let bytes =
+        ParsedLogin::encode(&delegated(&granted, &granted), sid, domain(), &effective).unwrap();
+    let parsed = ParsedLogin::decode(&bytes).unwrap();
+    let ca = parsed.login.parent.unwrap();
+    assert_eq!(ca.serial, parsed.login.leaf.serial);
+    assert_ne!(ca.issuer_id, parsed.login.leaf.issuer_id);
+    assert!(parsed.effective.iter().eq([64, WIDE]));
+}
+
+#[test]
 fn direct_matches_independent_signed_vectors() {
     for case in idset64::vectors() {
         let bytes = direct_credential(&case.wire, WIDE, Some(USER));

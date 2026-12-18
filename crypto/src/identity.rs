@@ -14,6 +14,7 @@ use core::{fmt, str::FromStr};
 
 mod credential;
 pub mod directory;
+pub mod login;
 mod revocation;
 pub use credential::*;
 pub use revocation::*;

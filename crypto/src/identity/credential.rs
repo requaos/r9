@@ -226,7 +226,7 @@ impl Certificate {
     }
 }
 
-fn digest_frame(domain: Domain, frame: &[u8]) -> [u8; 32] {
+pub(super) fn digest_frame(domain: Domain, frame: &[u8]) -> [u8; 32] {
     let mut hash = Blake3::new();
     hash.update(b"r9 mesh groups\0");
     hash.update(&domain.0);

@@ -255,10 +255,32 @@ fn verified_local_decision_observes_independent_revocation() {
         Ok(groups.allows_import(root.domain))
     };
     assert_eq!(store.with_snapshot(NOW, decide).unwrap(), Ok(true));
+    use crypto::identity::login::{ParsedLogin, SessionId};
+    let block = ParsedLogin::encode(&credential, SessionId([19; 16]), root.domain, &set(&[IMPORT]))
+        .unwrap();
+    let live = ParsedLogin::decode(&block).unwrap().login;
+    let recheck = |block: &[u8], live, peer: &[u8; 32], floor| {
+        store
+            .with_current(store.checkpoint().unwrap(), NOW, |view| {
+                view.verify_login(block, &live, peer, floor).is_ok_and(|g| g.user_name() == "wide")
+            })
+            .unwrap()
+    };
+    let peer = fields.static_x25519_pub;
+    assert!(recheck(&block, live, &peer, 3));
+    assert!(!recheck(&block, live, &peer, 4));
+    assert!(!recheck(&block, live, &[56; 32], 3));
+    let mut another = live;
+    another.sid = SessionId([20; 16]);
+    assert!(!recheck(&block, another, &peer, 3));
+    let expanded =
+        ParsedLogin::encode(&credential, live.sid, root.domain, &set(&[1, IMPORT])).unwrap();
+    assert!(!recheck(&expanded, ParsedLogin::decode(&expanded).unwrap().login, &peer, 3));
     let revoked = crl(ROOT, CrlFields { seq: 10, ..FIELDS }, &[WIDE]);
     let _compiling = store.pair.write().unwrap();
     store.publish_crl(publication(&revoked, NOW), NOW).unwrap();
     drop(_compiling);
+    assert!(!recheck(&block, live, &peer, 3));
     assert_eq!(
         store.with_snapshot(NOW, decide).unwrap(),
         Err(CredentialError::RevokedUser(root.domain, Uid::new(WIDE).unwrap()))
