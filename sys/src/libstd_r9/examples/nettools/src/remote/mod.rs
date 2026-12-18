@@ -10,6 +10,7 @@ pub mod ninep;
 pub mod rlogin;
 pub mod ssh2;
 pub mod telnet;
+pub mod telnetd;
 pub mod tls;
 
 use std::io::{BufRead, Write};
@@ -25,14 +26,13 @@ pub fn run(
     let mut source = stdin;
     Some(match tool {
         "listen" => listen::cmd_listen(args, stderr),
-        "listen1" => listen::cmd_listen1(args, stderr),
+        "listen1" => listen::cmd_listen1(args, stdout, stderr),
         "aan" => aan::cmd_aan(args, stdout, stderr),
-        "import" => exec::cmd_import(args, stdout, stderr),
         "rx" => exec::cmd_rx(args, &mut source, stdout, stderr),
         "rexexec" => exec::cmd_rexexec(args, stderr),
         "telnet" => telnet::cmd_telnet(args, &mut source, stdout, stderr),
-        "telnetd" => telnet::cmd_telnetd(args, stderr),
-        "rlogind" => rlogin::cmd_rlogind(args, stderr),
+        "telnetd" => telnetd::cmd_telnetd(args, stderr),
+        "rlogind" => telnetd::cmd_rlogind(args, stderr),
         "con" => con::cmd_con(args, &mut source, stdout, stderr),
         "hayes" => con::cmd_hayes(args, stdout, stderr),
         "xms" => con::cmd_xms(args, &mut source, stdout, stderr),
@@ -50,6 +50,6 @@ pub fn run(
 
 /// The names this family answers to, for `-l`.
 pub const TOOLS: &[&str] = &[
-    "listen", "listen1", "aan", "import", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
+    "listen", "listen1", "aan", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
     "hayes", "xms", "xmr", "at", "drain", "expect", "pass", "tlsclient", "tlssrv", "ssh2",
 ];

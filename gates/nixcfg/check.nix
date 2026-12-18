@@ -36,6 +36,21 @@ let
       (name: expectFailure arch name parity.negative.${name})
       (builtins.attrNames parity.negative));
 
+  isolatedSummary = arch:
+    let
+      results = parity.isolatedFor arch;
+      checkCase = name:
+        let result = results.${name};
+        in
+        if result.success then
+          throw "isolated fixture ${name} (${arch}) unexpectedly passed"
+        else if result.codes != null && result.codes != [ ] then
+          throw "isolated fixture ${name} (${arch}) misreported as coded ${builtins.toJSON result.codes}"
+        else
+          "ok:${name}";
+    in
+    builtins.concatStringsSep "," (map checkCase parity.isolated);
+
   fleetNegatives = arch:
     let
       cases = parity.fleetNegativeFor arch;
@@ -65,6 +80,8 @@ pkgs.runCommand "r9-nixcfg-module-schema-check"
     positiveNodesArm64 = positiveSummary "aarch64";
     negativesX64 = negativeSummary "x86_64";
     negativesArm64 = negativeSummary "aarch64";
+    isolatedX64 = isolatedSummary "x86_64";
+    isolatedArm64 = isolatedSummary "aarch64";
     fleetNegativesX64 = fleetNegatives "x86_64";
     fleetNegativesArm64 = fleetNegatives "aarch64";
   }
@@ -73,6 +90,8 @@ pkgs.runCommand "r9-nixcfg-module-schema-check"
     echo "positive aarch64: $positiveNodesArm64"
     echo "negative x86_64:  $negativesX64"
     echo "negative aarch64: $negativesArm64"
+    echo "isolated x86_64:  $isolatedX64"
+    echo "isolated aarch64: $isolatedArm64"
     echo "fleet traps x86_64:  $fleetNegativesX64"
     echo "fleet traps aarch64: $fleetNegativesArm64"
     mkdir -p "$out"

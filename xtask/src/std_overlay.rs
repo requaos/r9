@@ -500,6 +500,7 @@ mod tests {
             "std/src/sys/stdio/r9.rs",
             "std/src/sys/args/r9.rs",
             "std/src/sys/fs/r9.rs",
+            "std/src/sys/fs/r9/nulldir.rs",
             "std/src/sys/pal/r9/futex.rs",
             "std/src/sys/pal/r9/waiters.rs",
             "std/src/sys/pal/r9/family.rs",
@@ -509,6 +510,7 @@ mod tests {
             "std/src/sys/pipe/r9.rs",
             "std/src/sys/env/r9.rs",
             "std/src/sys/net/connection/r9.rs",
+            "std/src/sys/net/connection/r9/cs.rs",
             "std/src/sys/net/hostname/r9.rs",
         ] {
             assert!(files.join(rel).is_file(), "the overlay lacks {rel}");

@@ -1,0 +1,147 @@
+diff --git a/port/src/devip/conv.rs b/port/src/devip/conv.rs
+index c5492c06..c8080136 100644
+--- a/port/src/devip/conv.rs
++++ b/port/src/devip/conv.rs
+@@ -282,6 +282,11 @@ pub(crate) struct Conv {
+     /// tcp's `checksum <n>` record (tcpsetchecksum: n==0 → nochecksum).
+     /// smoltcp computes checksums regardless of the recorded value.
+     pub(crate) nochecksum: bool,
++    /// The proto's own `inuse` hook (Fsprotoclone's `p->inuse`): an ipifc
++    /// conv that bound a medium (ipifcinuse, ipifc.c:272-278) stays in
++    /// use after its last close, so a clone never hands it out.  Set by
++    /// `ipifc::bind`, cleared by `ipifc::unbind`; a close keeps it.
++    pub(crate) bound: bool,
+ }
+ 
+ impl Conv {
+@@ -313,28 +318,33 @@ impl Conv {
+             pool: None,
+             estab: false,
+             nochecksum: false,
++            bound: false,
+         }
+     }
+ 
+     /// The clone-time reset (Fsprotoclone, devip.c:1324-1339): every
+     /// field back to its freshly-allocated value, queues reopened
+     /// (drained) for the next cloner.  The `allocated` mark survives
+-    /// (the donor's conv slots are permanent once allocated).
++    /// (the donor's conv slots are permanent once allocated), and so does
++    /// `bound`: conv_open's revival of a bound ipifc conv is still bound.
+     /// (pub(crate) for proto.rs's tcp_gc — the gc steals the slot by
+     /// the same reset.)
+     pub(crate) fn reset(&mut self) {
+-        let was = self.allocated;
++        let (was, bound) = (self.allocated, self.bound);
+         *self = Conv::new();
+         self.allocated = was;
++        self.bound = bound;
+         self.inuse = 1;
+     }
+ 
+     /// The close-time reset (closeconv): same surface, inuse stays 0,
+-    /// the allocated mark survives.
++    /// the allocated mark and a medium binding survive (unbindonclose is
++    /// 0 for both mediums).
+     fn close_reset(&mut self) {
+-        let was = self.allocated;
++        let (was, bound) = (self.allocated, self.bound);
+         *self = Conv::new();
+         self.allocated = was;
++        self.bound = bound;
+     }
+ }
+ 
+@@ -420,12 +430,13 @@ pub(crate) fn conv_alloc(p: Proto) -> Result<usize> {
+     r
+ }
+ 
+-/// The first-free-slot scan (Fsprotoclone's walk): the slot resets to
++/// The first-free-slot scan (Fsprotoclone's walk): a slot no process
++/// holds (`inuse == 0`) and its proto no longer uses (`!bound`) resets to
+ /// the clone-time surface and returns its id.
+ fn first_free(t: &mut ConvTables, p: Proto) -> Option<usize> {
+     let table = t.table_mut(p);
+     for (id, c) in table.iter_mut().enumerate() {
+-        if c.inuse == 0 {
++        if c.inuse == 0 && !c.bound {
+             c.reset();
+             c.allocated = true;
+             return Some(id);
+diff --git a/port/src/devip/ipifc.rs b/port/src/devip/ipifc.rs
+index 264352cd..81fe6596 100644
+--- a/port/src/devip/ipifc.rs
++++ b/port/src/devip/ipifc.rs
+@@ -238,6 +238,10 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
+         errin: 0,
+         errout: 0,
+     });
++    {
++        let node = LockNode::new();
++        conv::TABLES.lock(&node).table_mut(Proto::Ipifc)[id].bound = true;
++    }
+     // Replay default routes recorded before this core existed.
+     super::route::replay_default_routes();
+     if kind == medium::MediumKind::Ether {
+@@ -292,6 +296,8 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
+     {
+         let node = LockNode::new();
+         let mut t = conv::TABLES.lock(&node);
++        // ipifcinuse goes false: the slot is free once no file holds it.
++        t.table_mut(Proto::Ipifc)[id].bound = false;
+         for p in Proto::ALL {
+             for c in t.table_mut(p).iter_mut() {
+                 if c.sel == sel && (c.sock.is_some() || c.pool.is_some()) {
+diff --git a/port/src/devip_tests.rs b/port/src/devip_tests.rs
+index 2ac54b24..87320c18 100644
+--- a/port/src/devip_tests.rs
++++ b/port/src/devip_tests.rs
+@@ -3446,6 +3446,48 @@ fn ipifc_bind_rejects_a_conv_already_bound_to_another_medium() {
+     conv::conv_close(conv::Proto::Ipifc, id);
+ }
+ 
++/// Fsprotoclone's `p->inuse` (ipifcinuse): an ipifc conv that bound a
++/// medium is in use after its last close, so the next clone gets another
++/// slot; an unbind frees it for the clone after.
++#[test]
++fn ipifc_clone_never_reissues_a_bound_conv() {
++    let _serial = SEAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    ensure_hooks();
++    set_ticks(0);
++    take_wake_log();
++    {
++        let mut g = stack::enter_stack();
++        g.core = None;
++        g.ether = None;
++    }
++    crate::devip::arp::test_flush();
++    use crate::devip::{conv, ipifc};
++    let bound = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): ipifc clone");
++    ipifc::ctl(bound, b"bind", &[b"loopback"]).expect("pin (inuse): bind loopback");
++    ipifc::ctl(bound, b"add", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (inuse): add");
++    conv::conv_close(conv::Proto::Ipifc, bound);
++
++    let next = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): second clone");
++    assert_ne!(next, bound, "pin (inuse): a bound conv is not handed out again");
++    let e = ipifc::ctl(next, b"bind", &[b"loopback"]).expect_err("pin (inuse): the medium stays bound");
++    assert_eq!(e, "interface already bound");
++    conv::conv_close(conv::Proto::Ipifc, next);
++
++    // Reopening the bound conv's ctl (conv_open's revival) keeps it bound.
++    conv::conv_open(conv::Proto::Ipifc, bound).expect("pin (inuse): reopen ctl");
++    conv::conv_close(conv::Proto::Ipifc, bound);
++    let again = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after reopen");
++    assert_ne!(again, bound, "pin (inuse): a revived conv is still bound");
++    conv::conv_close(conv::Proto::Ipifc, again);
++
++    // The unbind ends ipifcinuse: the slot is the first free one again.
++    ipifc::ctl(bound, b"remove", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (inuse): remove");
++    ipifc::ctl(bound, b"unbind", &[]).expect("pin (inuse): unbind");
++    let reused = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after unbind");
++    assert_eq!(reused, bound, "pin (inuse): an unbound, closed conv is free");
++    conv::conv_close(conv::Proto::Ipifc, reused);
++}
++
+ /// Two IPv4 logical interfaces on the same subnet
+ /// share the net/bcast/defmask/255.255.255.255 self-cache entries (the
+ /// adds collapse duplicates), so removing ONE address must keep the

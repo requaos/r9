@@ -2,9 +2,7 @@
 
 use std::io;
 
-use r9_draw::color::{
-    CMAP8, Channel, Color, GREY8, InputByteOrder, PixelFormat, RGB24, RGBA32, XRGB32,
-};
+use r9_draw::color::{ARGB32, CMAP8, Channel, Color, GREY8, RGB24, RGBA32, XRGB32};
 use r9_draw::frame::Frame;
 use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::{
@@ -31,18 +29,25 @@ fn geometry_canonicalizes_clips_and_checks_overflow() {
 
 #[test]
 fn channel_descriptors_match_the_server_mapping() {
+    assert_eq!(RGBA32, Channel(0x0818_2848));
+    assert_eq!(RGB24, Channel(0x0008_1828));
+    assert_eq!(XRGB32, Channel(0x6808_1828));
+    assert_eq!(GREY8, Channel(0x38));
+    assert_eq!(CMAP8, Channel(0x58));
     assert_eq!(RGBA32.ctl_name(), "r8g8b8a8");
-    assert_eq!(RGB24.ctl_name(), "x8r8g8b8");
-    assert_eq!(XRGB32, RGB24);
+    assert_eq!(RGB24.ctl_name(), "r8g8b8");
+    assert_eq!(XRGB32.ctl_name(), "x8r8g8b8");
     assert_eq!(GREY8.ctl_name(), "k8");
-    assert_eq!(CMAP8, GREY8);
-    assert_eq!(RGBA32.pixel_format(), PixelFormat::Rgba8);
-    assert_eq!(RGBA32.input_order(), InputByteOrder::BgraLe);
+    assert_eq!(CMAP8.ctl_name(), "m8");
     assert_eq!(Channel::from_ctl_name("r8g8b8a8"), Some(RGBA32));
-    assert_eq!(Channel::from_ctl_name("0x4444"), Some(RGBA32));
+    assert_eq!(Channel::from_ctl_name("4444"), None);
+    assert_eq!((RGBA32.bytes_per_pixel(), RGB24.bytes_per_pixel()), (4, 3));
     let red = Color::rgba(0xFF, 0, 0, 0xFF);
     assert_eq!(red, Color::RED);
-    assert_eq!(Color::from_bgra_bytes(red.to_bgra_bytes()), red);
+    let one = r9_draw::Rectangle::from_coords(0, 0, 1, 1);
+    assert_eq!(RGBA32.pack_rgba(one, &[0xFF, 0, 0, 0xFF]).unwrap(), [0xFF, 0, 0, 0xFF]);
+    assert_eq!(ARGB32.pack_rgba(one, &[0xFF, 0, 0, 0xFF]).unwrap(), [0, 0, 0xFF, 0xFF]);
+    assert_eq!(RGBA32.decode(RGBA32.encode(red)), red);
 }
 
 #[test]

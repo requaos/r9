@@ -340,7 +340,7 @@ pub(crate) fn read_sealed_mnt_backing(
                 ) && info.read.len > 0
                     && info.read.file_page().is_some()
                 {
-                    sealed.push((va, info.read.file_off));
+                    sealed.push((va, info.read.file_off, info.read.len));
                 }
             }
             va += PAGE_SIZE_4K;
@@ -356,8 +356,7 @@ pub(crate) fn read_sealed_mnt_backing(
     let arch = Arc::new(crate::aead_fault::KernelFrames);
     let mut pages = Vec::with_capacity(sealed.len());
     let mut holes = Vec::with_capacity(sealed.len());
-    let mut file_len_hint = None;
-    for (va, file_off) in sealed {
+    for (va, file_off, len) in sealed {
         let pager: Arc<dyn port::pager_bridge::BulkPagePager> = Arc::new(
             port::pager_bridge::SealedSegmentPager::<1, crate::aead_fault::KernelFrames>::new(
                 mount_id,
@@ -368,16 +367,13 @@ pub(crate) fn read_sealed_mnt_backing(
                 keys.clone(),
                 Arc::clone(&arch),
                 true,
-            ),
+            ).for_image_page(len)?,
         );
         let staged = port::devmnt::read_sealed_pages(c, file_off, 1, Arc::clone(&pager))?;
-        if staged.pages != 1 || staged.data_len() == 0 {
-            return Err("exec: a sealed text page did not stage");
+        if staged.pages != 1 || (staged.data_len() as usize) < len {
+            return Err("exec: short sealed text page");
         }
-        let end = file_off + staged.data_len() as u64;
-        if (staged.data_len() as usize) < PAGE_SIZE_4K {
-            file_len_hint = Some(end);
-        }
+        let end = file_off.checked_add(len as u64).ok_or("exec: image offset overflow")?;
         holes.push((file_off, end));
         pages.push(port::pager_bridge::SealedImagePage { va, pager, mount_id });
     }
@@ -385,11 +381,6 @@ pub(crate) fn read_sealed_mnt_backing(
 
     // Every byte outside the sealed pages is ordinary plaintext at exec time.
     let mut file = port::devmnt::read_all_except_quiet(c, cap, &holes)?;
-    if let Some(len) = file_len_hint
-        && file.len() as u64 > len
-    {
-        file.truncate(len as usize);
-    }
     let keep = keep.min(file.len());
     file[..keep].copy_from_slice(&head[..keep]);
     Ok(ByteBacking::MntSealed { file: Arc::new(file), pages, mnt })
@@ -812,7 +803,7 @@ pub fn exec_replace(
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
     segments.attached = kept;
-    if !released.is_empty() {
+    if !released.is_empty() && crate::debugflags::proc_trace() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",
             released.len(),

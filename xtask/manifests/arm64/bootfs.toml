@@ -38,13 +38,6 @@ path = "/arm64"
 [[dir]]
 path = "/arm64/bin"
 
-[[file]]
-path = "/arm64/bin/aan"
-source = "rust"
-from = "target/std/aarch64/nettools.elf"
-replaces = "arm64/bin/aan"
-mode = "0755"
-
 [[dir]]
 path = "/arm64/bin/auth"
 
@@ -54,6 +47,14 @@ path = "/arm64/bin/auth/factotum"
 source = "rust"
 from = "target/std/aarch64/factotum.elf"
 replaces = "arm64/bin/auth/factotum"
+mode = "0755"
+
+# Login step 6: claim a domain MeshCert for a key factotum makes, prove
+# possession to the gateway, and seal it in the vault.  No Harvey donor.
+[[file]]
+path = "/arm64/bin/auth/enroll"
+source = "rust"
+from = "target/std/aarch64/enroll.elf"
 mode = "0755"
 
 # Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
@@ -1071,6 +1072,12 @@ from = "target/std/aarch64/elftest.elf"
 path = "/arm64/bin/factotum"
 source = "rust"
 from = "target/std/aarch64/factotum.elf"
+
+[[file]]
+path = "/arm64/bin/session"
+source = "rust"
+from = "target/std/aarch64/factotum.elf"
+mode = "0755"
 
 # Plan 06-05 (DIST-14): the Domain Authority CLI.
 [[file]]

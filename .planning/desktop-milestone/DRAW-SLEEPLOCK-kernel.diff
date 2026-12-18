@@ -1,0 +1,677 @@
+diff --git a/port/src/devdraw.rs b/port/src/devdraw.rs
+index 1dc362ec..d9d1c9e4 100644
+--- a/port/src/devdraw.rs
++++ b/port/src/devdraw.rs
+@@ -33,6 +33,7 @@ use alloc::vec::Vec;
+ use crate::Result;
+ use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+ use crate::mcslock::{IrqSpinLock, Lock, LockNode};
++use crate::qlock::QLock;
+ use crate::smp::LockRank;
+ 
+ /// The device-table index this core takes in namec's `#i` arm.
+@@ -1456,6 +1457,9 @@ impl DrawDevice {
+             };
+             let Some(len) = len else { break };
+             let end = consumed + len;
++            // One write can hold IRQs masked for seconds; ack remote TLB
++            // shootdowns between packets.
++            crate::smp::poll_shootdown_if_pending();
+             result = self.apply_packet(id, &pending[consumed..end]);
+             consumed = end;
+             if result.is_err() {
+@@ -3668,7 +3672,15 @@ fn note_screen_size(width: u32, height: u32) {
+ }
+ 
+ static EARLY_CONS: Lock<Vec<u8>> = Lock::new("earlycons", Vec::new());
+-static DRAW: Lock<Option<DrawDevice>> = Lock::new("devdraw", None);
++/// Process context only: `with` parks a contender, so no interrupt path,
++/// spin-lock holder or proc-less boot code may take it that way.
++static DRAW: QLock<Option<DrawDevice>> = QLock::new("devdraw", None);
++/// Console text waiting for DRAW: a print may hold any spin lock.
++static CONS_DEFERRED: Lock<Vec<u8>> = Lock::new("drawcons", Vec::new());
++/// `Chan::dup` refs taken under the fd-group spin lock, applied at the
++/// next DRAW acquire (before any close can be applied).
++static DEFERRED_REFS: Lock<Vec<u64>> = Lock::new("drawrefs", Vec::new());
++const CONS_DEFERRED_MAX: usize = 64 * 1024;
+ type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
+ static SCANOUT_HOOK: Lock<Option<ScanoutHook>> = Lock::new("drawscanout", None);
+ 
+@@ -3687,32 +3699,60 @@ fn scanout_hook() -> Option<ScanoutHook> {
+     *SCANOUT_HOOK.lock(&node)
+ }
+ 
++fn append_bounded(buf: &mut Vec<u8>, bytes: &[u8]) {
++    let excess = buf.len().saturating_add(bytes.len()).saturating_sub(CONS_DEFERRED_MAX);
++    if excess > 0 {
++        buf.drain(..excess.min(buf.len()));
++    }
++    buf.extend_from_slice(&bytes[bytes.len().saturating_sub(CONS_DEFERRED_MAX)..]);
++}
++
++/// The print mirror: never blocks (Harvey's screenputs `canqlock`); a
++/// busy DRAW leaves the text for its holder's release to draw.
+ pub fn console_write(bytes: &[u8]) {
+     let Some(hook) = scanout_hook() else {
+         let node = LockNode::new();
+-        let mut early = EARLY_CONS.lock(&node);
+-        let excess = early.len().saturating_add(bytes.len()).saturating_sub(64 * 1024);
+-        if excess > 0 {
+-            early.drain(..excess);
+-        }
+-        early.extend_from_slice(bytes);
++        append_bounded(&mut EARLY_CONS.lock(&node), bytes);
+         return;
+     };
+-    let pending = with_device(|device| {
+-        device.console_write(bytes);
+-        Ok(device.pending_flush.take())
+-    });
+-    if let Ok(Some((fb, dirty))) = pending {
+-        let _ = hook(&fb, dirty);
++    if !bytes.is_empty() {
++        let node = LockNode::new();
++        append_bounded(&mut CONS_DEFERRED.lock(&node), bytes);
++    }
++    while cons_deferred_pending() {
++        let Some(pending) = DRAW.try_with(|slot| {
++            let device = device_of(slot);
++            let text = core::mem::take(&mut *CONS_DEFERRED.lock(&LockNode::new()));
++            device.console_write(&text);
++            device.pending_flush.take()
++        }) else {
++            return;
++        };
++        if let Some((fb, dirty)) = pending {
++            let _ = hook(&fb, dirty);
++        }
+     }
+ }
+ 
++fn cons_deferred_pending() -> bool {
++    let node = LockNode::new();
++    !CONS_DEFERRED.lock(&node).is_empty()
++}
++
+ /// Publish the live screen: its size and the host scanout resource every
+ /// client's screen binds to.  Boot context, once (a soft `#i` came first
+ /// only when no GPU was bound).
+ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
+-    let node = LockNode::new();
+-    let mut guard = DRAW.lock(&node);
++    DRAW.with_spin(|guard| publish_screen_locked(guard, width, height, res));
++    after_release();
++}
++
++fn publish_screen_locked(
++    guard: &mut Option<DrawDevice>,
++    width: u32,
++    height: u32,
++    res: Option<u32>,
++) {
+     match guard.as_mut() {
+         Some(device) => {
+             if let Some(res) = res {
+@@ -3736,12 +3776,13 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
+ }
+ 
+ pub fn resize_live_screen(width: u32, height: u32, res: u32) {
+-    let node = LockNode::new();
+-    let mut guard = DRAW.lock(&node);
+-    let device = guard.get_or_insert_with(|| DrawDevice::with_screen(width, height));
+-    device.resize_screen(width, height, res);
+-    note_screen_size(device.width, device.height);
+-    drop(guard);
++    DRAW.with(|guard| {
++        let device = guard.get_or_insert_with(|| DrawDevice::with_screen(width, height));
++        apply_deferred_refs(device);
++        device.resize_screen(width, height, res);
++        note_screen_size(device.width, device.height);
++    });
++    after_release();
+     push_resize_mouse(width, height);
+ }
+ 
+@@ -3753,15 +3794,40 @@ pub fn live_screen_size() -> (u32, u32) {
+ 
+ /// Install the host-blit hook.
+ pub fn install_host_blit(hook: Box<dyn HostBlit>) {
+-    let node = LockNode::new();
+-    let mut guard = DRAW.lock(&node);
+-    guard.get_or_insert_with(DrawDevice::new).set_host_blit(hook);
++    DRAW.with_spin(|guard| device_of(guard).set_host_blit(hook));
++    after_release();
++}
++
++fn apply_deferred_refs(device: &mut DrawDevice) {
++    let refs = core::mem::take(&mut *DEFERRED_REFS.lock(&LockNode::new()));
++    for path in refs {
++        device.ref_open(path);
++    }
++}
++
++fn device_of(slot: &mut Option<DrawDevice>) -> &mut DrawDevice {
++    let device = slot.get_or_insert_with(DrawDevice::new);
++    apply_deferred_refs(device);
++    device
++}
++
++/// Draw console text a print deferred while this holder had DRAW.
++fn after_release() {
++    if cons_deferred_pending() {
++        console_write(&[]);
++    }
+ }
+ 
+ fn with_device<R>(f: impl FnOnce(&mut DrawDevice) -> Result<R>) -> Result<R> {
+-    let node = LockNode::new();
+-    let mut guard = DRAW.lock(&node);
+-    f(guard.get_or_insert_with(DrawDevice::new))
++    let out = DRAW.with(|slot| f(device_of(slot)));
++    after_release();
++    out
++}
++
++fn with_device_spin<R>(f: impl FnOnce(&mut DrawDevice) -> Result<R>) -> Result<R> {
++    let out = DRAW.with_spin(|slot| f(device_of(slot)));
++    after_release();
++    out
+ }
+ 
+ /// `#i`'s attach (namec's registry arm).
+@@ -3835,11 +3901,16 @@ fn read_refresh(id: u32, buf: &mut [u8]) -> Result<u64> {
+ /// Write a node at an offset.
+ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+     let _ = crate::devgpu::poll_resize();
+-    let written = with_device(|device| device.write(c, buf, offset))?;
+-    let pending = with_device(|device| Ok(device.pending_flush.take()))?;
+-    if let (Some(hook), Some((fb, dirty))) = (scanout_hook(), pending) {
+-        hook(&fb, dirty)?;
+-    }
++    let (written, pending) = with_device(|device| {
++        let written = device.write(c, buf, offset);
++        Ok((written, device.pending_flush.take()))
++    })?;
++    let flushed = match (scanout_hook(), pending) {
++        (Some(hook), Some((fb, dirty))) => hook(&fb, dirty),
++        _ => Ok(()),
++    };
++    let written = written?;
++    flushed?;
+     Ok(written)
+ }
+ 
+@@ -3854,15 +3925,13 @@ pub fn close(c: &Chan) {
+     });
+ }
+ 
+-/// Bump a client's open count for a dup'd chan.
++/// Bump a client's open count for a dup'd chan.  `Chan::dup` runs under
++/// the fd-group spin lock, so the bump is queued, not taken under DRAW.
+ pub fn ref_open(path: u64) {
+     if qid_node(path) == NODE_MOUSEX {
+         return MOUSEX.lock(&LockNode::new()).dup();
+     }
+-    let _ = with_device(|device| {
+-        device.ref_open(path);
+-        Ok(())
+-    });
++    DEFERRED_REFS.lock(&LockNode::new()).push(path);
+ }
+ 
+ /// Stat a node.
+@@ -3934,7 +4003,7 @@ impl DrawDevice {
+ /// screen, the `'v'` flush (which reaches the live 2D scanout when one is
+ /// published), and an `'r'` readback of the drawn rect.  Boot context, once.
+ pub fn boot_check() -> Result<()> {
+-    let (client, width, height, pending) = with_device(|device| {
++    let (client, width, height, pending) = with_device_spin(|device| {
+         let root = device.attach();
+         let new = device.walk(&root, b"new")?;
+         let opened = device.open(&new, ORDWR)?;
+@@ -5659,3 +5728,52 @@ mod h8b_tests {
+         fx.send(&init(25, 4095, 1)).expect("re-init replaces, not adds");
+     }
+ }
++
++#[cfg(test)]
++mod hold_probe;
++
++#[cfg(test)]
++mod sleeplock_tests {
++    use super::*;
++
++    static FLUSHES: AtomicUsize = AtomicUsize::new(0);
++
++    fn count_flush(_: &Framebuffer2D, _: Option<Rect>) -> Result<()> {
++        FLUSHES.fetch_add(1, Ordering::Relaxed);
++        Ok(())
++    }
++
++    fn lit(device: &DrawDevice) -> bool {
++        let fb = device.clients.get(&0).expect("console client").framebuffer();
++        (0..8).any(|y| (0..6).any(|x| fb.pixel(x, y).is_some_and(|p| p != 0x0000_00FF)))
++    }
++
++    /// The two acquirers that may run under a spin lock defer instead of
++    /// waiting: a print's text is drawn by the holder's release, and a
++    /// dup's ref lands before the next close.
++    #[test]
++    fn print_and_dup_under_a_held_draw_defer_to_the_release() {
++        set_scanout_hook(count_flush);
++        DRAW.try_with(|_| {
++            console_write(b"A\n");
++            assert!(cons_deferred_pending(), "the print did not wait for DRAW");
++        })
++        .expect("DRAW free");
++        let before = FLUSHES.load(Ordering::Relaxed);
++        after_release();
++        assert!(!cons_deferred_pending());
++        assert!(FLUSHES.load(Ordering::Relaxed) > before, "the deferred text was presented");
++        assert!(DRAW.with_spin(|slot| lit(device_of(slot))), "the deferred text was drawn");
++
++        let root = attach().expect("attach");
++        let new = walk(&root, b"new").expect("walk new");
++        let ctl = open(&new, ORDWR).expect("open new");
++        let id = qid_client(ctl.qid.path);
++        DRAW.try_with(|_| ref_open(ctl.qid.path)).expect("DRAW free");
++        let exists = || DRAW.with_spin(|slot| device_of(slot).clients.contains_key(&id));
++        close(&ctl);
++        assert!(exists(), "the deferred dup kept the client");
++        close(&ctl);
++        assert!(!exists(), "the last close freed it");
++    }
++}
+diff --git a/port/src/devdraw/hold_probe.rs b/port/src/devdraw/hold_probe.rs
+new file mode 100644
+index 00000000..227acc11
+--- /dev/null
++++ b/port/src/devdraw/hold_probe.rs
+@@ -0,0 +1,82 @@
++//! DRAW hold-time probe: `cargo test -p port --lib --release hold_probe -- --ignored --nocapture`.
++use super::*;
++extern crate std;
++use std::time::Instant;
++
++fn alloc(id: u32, rect: Rect, clipr: Rect, repl: bool, color: u32) -> Vec<u8> {
++    let mut p = alloc::vec![0u8; 51];
++    p[0] = b'b';
++    p[1..5].copy_from_slice(&id.to_le_bytes());
++    p[10..14].copy_from_slice(&CHAN_RGBA32.to_le_bytes());
++    p[14] = u8::from(repl);
++    p[15..31].copy_from_slice(&rect_bytes(rect));
++    p[31..47].copy_from_slice(&rect_bytes(clipr));
++    p[47..51].copy_from_slice(&color.to_le_bytes());
++    p
++}
++
++fn words(op: u8, w: &[i32]) -> Vec<u8> {
++    let mut a = alloc::vec![op];
++    for v in w {
++        a.extend_from_slice(&v.to_le_bytes());
++    }
++    a
++}
++
++fn draw(dst: u32, src: u32, r: Rect) -> Vec<u8> {
++    let mut p = alloc::vec![b'd'];
++    p.extend_from_slice(&dst.to_le_bytes());
++    p.extend_from_slice(&src.to_le_bytes());
++    p.extend_from_slice(&0u32.to_le_bytes());
++    p.extend_from_slice(&rect_bytes(r));
++    for _ in 0..4 {
++        p.extend_from_slice(&0i32.to_le_bytes());
++    }
++    p
++}
++
++#[test]
++#[ignore]
++fn probe() {
++    let (w, h) = (1920, 1080);
++    let mut dev = DrawDevice::with_screen(w as u32, h as u32);
++    let root = dev.attach();
++    let new = dev.walk(&root, b"new").unwrap();
++    let new = dev.open(&new, ORDWR).unwrap();
++    let id = qid_client(new.qid.path);
++    let dir = dev.walk(&root, id.to_string().as_bytes()).unwrap();
++    let data = dev.walk(&dir, b"data").unwrap();
++    let mut data = dev.open(&data, OWRITE).unwrap();
++    let full = Rect::from_coords(0, 0, w, h);
++    let big = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
++    dev.write(&mut data, &alloc(1, full, full, false, 0x000000FF), 0).unwrap();
++    dev.write(&mut data, &alloc(2, Rect::from_coords(0, 0, 1, 1), big, true, 0xFF000080), 0)
++        .unwrap();
++    dev.write(&mut data, &alloc(3, full, full, false, 0x00FF0080), 0).unwrap();
++    let mut t = |name: &str, bytes: &[u8], n: usize| {
++        let s = Instant::now();
++        let r = dev.write(&mut data, bytes, 0);
++        let e = s.elapsed();
++        std::println!(
++            "{name}: {:?} total, {:?}/msg, {n} msgs, {} bytes, {:?}",
++            e,
++            e / n as u32,
++            bytes.len(),
++            r.map(|_| ())
++        );
++    };
++    let d1 = draw(1, 3, full);
++    t("d full-screen alpha image", &d1, 1);
++    t("d full-screen repl alpha tile", &draw(1, 2, full), 1);
++    let many: Vec<u8> = (0..100).flat_map(|_| d1.clone()).collect();
++    t("d x100", &many, 100);
++    for radius in [100, 400, 1000] {
++        let l = words(b'L', &[1, 0, 0, w, h, 0, 0, radius, 2, 0, 0]);
++        t(&std::format!("L diag radius {radius}"), &l, 1);
++    }
++    let l = words(b'L', &[1, 0, 0, w, h, 0, 0, 400, 2, 0, 0]);
++    let many: Vec<u8> = (0..20).flat_map(|_| l.clone()).collect();
++    t("L r400 x20", &many, 20);
++    t("E filled 900", &words(b'E', &[1, 2, w / 2, h / 2, 900, 900, 0, 0, 0, 0, 0]), 1);
++    t("e thick 200", &words(b'e', &[1, 2, w / 2, h / 2, 900, 900, 200, 0, 0, 0, 0]), 1);
++}
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index 44a8d06e..e7a355b7 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -117,6 +117,8 @@ pub mod paqfs;
+ #[forbid(unsafe_code)]
+ pub mod pgrp;
+ #[forbid(unsafe_code)]
++pub mod qlock;
++#[forbid(unsafe_code)]
+ pub mod rendez;
+ #[forbid(unsafe_code)]
+ pub mod rfork;
+diff --git a/port/src/qlock.rs b/port/src/qlock.rs
+new file mode 100644
+index 00000000..b940cb8f
+--- /dev/null
++++ b/port/src/qlock.rs
+@@ -0,0 +1,286 @@
++//! QLock: a sleeping mutex for process-context device state (Harvey's
++//! `qlock`), built on the kproc block/wake hooks and the SMP-03
++//! `prepare_block` seam that devpipe uses.
++//!
++//! A gate (a short MCS critical section) records the holder and the
++//! parked pids; the payload sits in its own `Lock` that only the gate
++//! holder ever takes, so it is never contended.  A contender parks
++//! instead of spinning with IRQs masked.  Release clears the gate and
++//! wakes every parked pid; each re-competes (no handoff, so a stale or
++//! exited pid can never strand the lock).  Not FIFO: a woken waiter can
++//! lose to a newcomer.
++//!
++//! Rules: [`QLock::with`] may block, so it must not run in interrupt
++//! context, under any spin lock, or without a current process (boot code
++//! uses [`QLock::with_spin`]).  [`QLock::try_with`] never blocks.  The
++//! closure must not block or re-enter the same QLock.
++
++use crate::kproc::KprocHooks;
++use crate::mcslock::{Lock, LockNode};
++use ds::clientset::ClientSet;
++
++struct Gate {
++    held: bool,
++    owner: u64,
++    waiters: ClientSet,
++}
++
++pub struct QLock<T> {
++    gate: Lock<Gate>,
++    data: Lock<T>,
++}
++
++/// How a contender parks and a releaser wakes; the kernel's is the kproc
++/// hooks, host tests inject threads.
++pub(crate) trait Park {
++    fn current(&self) -> u64;
++    fn prepare(&self);
++    fn block(&self);
++    fn wake(&self, pids: &[u64]);
++}
++
++impl Park for KprocHooks {
++    fn current(&self) -> u64 {
++        (self.current)()
++    }
++    fn prepare(&self) {
++        crate::smp::prepare_block();
++    }
++    fn block(&self) {
++        (self.block)()
++    }
++    fn wake(&self, pids: &[u64]) {
++        (self.wake)(pids)
++    }
++}
++
++impl<T> QLock<T> {
++    pub const fn new(name: &'static str, data: T) -> QLock<T> {
++        QLock {
++            gate: Lock::new(name, Gate { held: false, owner: 0, waiters: ClientSet::new() }),
++            data: Lock::new(name, data),
++        }
++    }
++
++    /// Run `f` holding the lock, parking while another process holds it.
++    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
++        match crate::kproc::hooks() {
++            Some(hooks) => self.with_park(&hooks, f),
++            None => self.with_spin(f),
++        }
++    }
++
++    /// Run `f` if the lock is free now; never blocks.
++    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
++        self.try_with_in(None::<&KprocHooks>, f)
++    }
++
++    pub(crate) fn try_with_in<R>(
++        &self,
++        park: Option<&impl Park>,
++        f: impl FnOnce(&mut T) -> R,
++    ) -> Option<R> {
++        {
++            let node = LockNode::new();
++            let mut g = self.gate.try_lock(&node)?;
++            if g.held {
++                return None;
++            }
++            g.held = true;
++            g.owner = 0;
++        }
++        Some(self.run_and_release(park, f))
++    }
++
++    /// Run `f` holding the lock, spinning while it is held (boot context,
++    /// no current process).
++    pub fn with_spin<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
++        loop {
++            {
++                let node = LockNode::new();
++                let mut g = self.gate.lock(&node);
++                if !g.held {
++                    g.held = true;
++                    g.owner = 0;
++                    break;
++                }
++            }
++            crate::smp::poll_shootdown_if_pending();
++            core::hint::spin_loop();
++        }
++        self.run_and_release(None::<&KprocHooks>, f)
++    }
++
++    pub(crate) fn with_park<R>(&self, park: &impl Park, f: impl FnOnce(&mut T) -> R) -> R {
++        let me = park.current();
++        loop {
++            let node = LockNode::new();
++            let mut g = self.gate.lock(&node);
++            if !g.held {
++                g.held = true;
++                g.owner = me;
++                if let Ok(id) = u32::try_from(me) {
++                    g.waiters.remove(id);
++                }
++                break;
++            }
++            assert!(g.owner != me || me == 0, "qlock: recursive acquire");
++            match u32::try_from(me) {
++                Ok(id) => {
++                    park.prepare();
++                    g.waiters.insert(id);
++                    drop(g);
++                    park.block();
++                }
++                Err(_) => {
++                    drop(g);
++                    crate::smp::poll_shootdown_if_pending();
++                    core::hint::spin_loop();
++                }
++            }
++        }
++        self.run_and_release(Some(park), f)
++    }
++
++    fn run_and_release<R>(&self, park: Option<&impl Park>, f: impl FnOnce(&mut T) -> R) -> R {
++        let out = {
++            let node = LockNode::new();
++            let mut data = self.data.lock(&node);
++            f(&mut data)
++        };
++        let waiters = {
++            let node = LockNode::new();
++            let mut g = self.gate.lock(&node);
++            g.held = false;
++            g.owner = 0;
++            core::mem::replace(&mut g.waiters, ClientSet::new())
++        };
++        if !waiters.is_empty() {
++            let pids: alloc::vec::Vec<u64> = waiters.iter().map(u64::from).collect();
++            match park {
++                Some(p) => p.wake(&pids),
++                None => {
++                    if let Some(h) = crate::kproc::hooks() {
++                        h.wake(&pids);
++                    }
++                }
++            }
++        }
++        out
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++
++    use super::*;
++    use std::collections::HashMap;
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use std::sync::{Arc, Condvar, Mutex};
++    use std::vec::Vec;
++
++    /// Thread parking with the kernel's wake_pending shape: a wake before
++    /// the block is consumed by it.
++    #[derive(Clone, Default)]
++    struct Threads {
++        flags: Arc<(Mutex<HashMap<u64, bool>>, Condvar)>,
++        blocks: Arc<AtomicUsize>,
++    }
++
++    std::thread_local! {
++        static PID: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
++    }
++
++    impl Park for Threads {
++        fn current(&self) -> u64 {
++            PID.with(|p| p.get())
++        }
++        fn prepare(&self) {
++            self.flags.0.lock().unwrap().insert(self.current(), false);
++        }
++        fn block(&self) {
++            self.blocks.fetch_add(1, Ordering::Relaxed);
++            let me = self.current();
++            let (m, cv) = &*self.flags;
++            let mut g = m.lock().unwrap();
++            while !g.get(&me).copied().unwrap_or(false) {
++                g = cv.wait(g).unwrap();
++            }
++            g.insert(me, false);
++        }
++        fn wake(&self, pids: &[u64]) {
++            let (m, cv) = &*self.flags;
++            let mut g = m.lock().unwrap();
++            for &p in pids {
++                g.insert(p, true);
++            }
++            cv.notify_all();
++        }
++    }
++
++    #[test]
++    fn contenders_park_and_every_increment_lands() {
++        static Q: QLock<u64> = QLock::new("qtest", 0);
++        let park = Threads::default();
++        let inside = Arc::new(AtomicBool::new(false));
++        let threads: Vec<_> = (1..=4u64)
++            .map(|pid| {
++                let park = park.clone();
++                let inside = inside.clone();
++                std::thread::spawn(move || {
++                    PID.with(|p| p.set(pid));
++                    for _ in 0..200 {
++                        Q.with_park(&park, |n| {
++                            assert!(!inside.swap(true, Ordering::AcqRel), "two holders");
++                            *n += 1;
++                            std::thread::yield_now();
++                            inside.store(false, Ordering::Release);
++                        });
++                    }
++                })
++            })
++            .collect();
++        for t in threads {
++            t.join().unwrap();
++        }
++        assert_eq!(Q.with_spin(|n| *n), 800);
++        assert!(park.blocks.load(Ordering::Relaxed) > 0, "some contender parked");
++    }
++
++    #[test]
++    fn try_with_fails_while_held_and_never_parks() {
++        static Q: QLock<u32> = QLock::new("qtry", 7);
++        let park = Threads::default();
++        PID.with(|p| p.set(9));
++        Q.with_park(&park, |n| {
++            assert!(Q.try_with(|_| ()).is_none());
++            *n += 1;
++        });
++        assert_eq!(Q.try_with(|n| *n), Some(8));
++        assert_eq!(park.blocks.load(Ordering::Relaxed), 0);
++    }
++
++    #[test]
++    fn a_waiter_parked_behind_try_with_is_woken_on_release() {
++        static Q: QLock<u32> = QLock::new("qwake", 0);
++        let park = Threads::default();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let p2 = park.clone();
++        let waiter = Mutex::new(None);
++        Q.try_with_in(Some(&park), |_| {
++            *waiter.lock().unwrap() = Some(std::thread::spawn(move || {
++                PID.with(|p| p.set(5));
++                Q.with_park(&p2, |n| *n = 1);
++                tx.send(()).unwrap();
++            }));
++            while park.blocks.load(Ordering::Relaxed) == 0 {
++                std::thread::yield_now();
++            }
++        })
++        .expect("free");
++        rx.recv().unwrap();
++        waiter.lock().unwrap().take().unwrap().join().unwrap();
++        assert_eq!(Q.with_spin(|n| *n), 1);
++    }
++}

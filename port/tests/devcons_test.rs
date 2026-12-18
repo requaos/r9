@@ -264,6 +264,19 @@ fn cons_read_path_cooked_raw_del_and_consctl() {
     assert!(echoed[..1024].iter().all(|b| *b == b'a') && &echoed[1024..] == b"\r\n");
 }
 
+fn root_listing() -> Vec<u8> {
+    let mut rd = devcons::open(&devcons::attach(), OREAD).expect("open root dir");
+    let mut listing = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = devcons::read(&mut rd, &mut chunk, u64::MAX).expect("dir read") as usize;
+        if n == 0 {
+            return listing;
+        }
+        listing.extend_from_slice(&chunk[..n]);
+    }
+}
+
 /// CR-01: the stat(5) wire record is FOUR length-prefixed strings (name,
 /// uid, gid, muid — libc's statcheck walks four and rejects a record that
 /// ends early, convM2D.c).  Pin the shape devproc_test's parse_dir way:
@@ -298,9 +311,8 @@ fn stat_records_carry_four_strings() {
 
     // The root directory listing's records are the same 4-string shape
     // (libc dirread's statcheck runs per record).
-    let mut rd = devcons::open(&root, OREAD).expect("open root dir");
-    let mut listing = [0u8; 1024];
-    let n = devcons::read(&mut rd, &mut listing, u64::MAX).expect("dir read") as usize;
+    let listing = root_listing();
+    let n = listing.len();
     let mut i = 0usize;
     let mut recs = 0;
     while i + 2 <= n {
@@ -365,9 +377,8 @@ fn pid_file_serves_the_callers_pid() {
     assert_eq!(length, 4, "stat length tracks the pid content length");
 
     // The root-dir listing's pid record carries the same length.
-    let mut rd = devcons::open(&root, OREAD).expect("open root dir");
-    let mut listing = [0u8; 1024];
-    let n = devcons::read(&mut rd, &mut listing, u64::MAX).expect("dir read") as usize;
+    let listing = root_listing();
+    let n = listing.len();
     let mut i = 0usize;
     let mut found = false;
     while i + 2 <= n {

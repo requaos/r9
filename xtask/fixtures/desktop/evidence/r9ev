@@ -1,0 +1,382 @@
+#!/bin/rc
+# r9ev: guest half of the opt-in desktop evidence venue (nix/gates/desktop-evidence.sh).
+# usage: r9ev <tag> <command> [args]; output is framed on the kernel console as
+#   R9EV-BEGIN <tag> <command...> / body / R9EV-END <tag> status=<status>
+# so the host can cut it out of the serial log. Only the evidence image stages it.
+#
+# The guest r9-rebuild installs, builds, switches and rolls back generations from
+# /cfg/r9/configuration.nix. Only the rio-side fallback cases (corrupt, missing
+# asset or font) are staged by `cat` of a host-encoded /lib/r9ev/cfg case plus one
+# rc write of `current`. Every body writes straight to the console device.
+cons='#c/cons'
+ev=/tmp/r9ev
+cfg=/cfg/r9
+lib=/lib/r9ev
+
+fn cu { coreutils $* }
+
+fn ev_gens {
+	echo '--- generations'
+	ls $cfg/generations
+	echo -n 'current='
+	cat $cfg/current || echo missing
+	cur=`{cat $cfg/current}
+	if(! ~ $#cur 0){
+		echo '--- current svc/desktop.cfg'
+		cat $cfg/generations/$cur/svc/desktop.cfg
+	}
+}
+
+# stage <case> <gen-NNNN>: a rio-side case, one reader and one writer, no r9-rebuild.
+fn ev_stage {
+	if(! ~ $#* 2){
+		echo 'usage: stage <case> <gen-NNNN>'
+		cu test -n ''
+	}
+	if not {
+		cu mkdir -p $cfg/generations/$2/svc
+		cat $lib/cfg/$1.cfg >$cfg/generations/$2/svc/desktop.cfg
+		echo 'staged='$1 $2
+		ls -l $cfg/generations/$2/svc/desktop.cfg
+	}
+}
+
+# point <gen-NNNN>: the single `current` write that switch and rollback reduce to.
+fn ev_point {
+	echo $1 >$cfg/current
+	echo -n 'pointed='
+	cat $cfg/current
+}
+
+# H21 (bootarg r9ev_nomousex=1, before rio starts): a mode-000 file bound over
+# /dev/draw/mousex, so rio's open is refused as on a kernel without #i/mousex.
+fn refuse_mousex {
+	cu mkdir -p $ev/nomousex
+	echo -n >$ev/nomousex/mousex
+	if(bind $ev/nomousex/mousex /dev/draw/mousex && cu chmod 000 $ev/nomousex/mousex)
+		echo 'nomousex=bound' /dev/draw/mousex
+	if not echo 'nomousex=bind-failed' /dev/draw/mousex
+}
+
+# H21 (bootarg r9ev_nowheel=1, with r9ev_nomousex=1, before rio): wheelstrip serves a
+# /dev/mouse copy without wheel pulses over 9P on a pipe, mounted on $ev/nowheel; its
+# server keeps the name space from before the bind, so it reads the real device.
+fn strip_wheel {
+	cu mkdir -p $ev/nowheel
+	if(wheelstrip $ev/nowheel /dev/mouse && bind $ev/nowheel/mouse /dev/mouse)
+		echo 'nowheel=bound' /dev/mouse
+	if not echo 'nowheel=bind-failed' /dev/mouse
+}
+
+# From the desktop: the name space's /dev/mouse entries (no stat of /dev/mouse:
+# wheelstrip answers one message at a time and rio's read is outstanding).
+fn ev_nowheel {
+	echo 'r9ev_nowheel='$"r9ev_nowheel
+	cu ns >$ev/ns.txt
+	if(cu grep mouse $ev/ns.txt) echo 'ns_mouse=listed'
+	if not echo 'ns_mouse=none'
+}
+
+# From the desktop: the open rio made at startup, repeated (never blocks: the stub
+# refuses with permission denied, a live mousex held by rio answers "in use").
+fn ev_nomousex {
+	echo 'r9ev_nomousex='$"r9ev_nomousex
+	ls -l /dev/draw/mousex
+	if(cat /dev/draw/mousex >[2=1] >$ev/mousex.read) echo 'mousex_open=opened'
+	if not echo 'mousex_open=refused'
+}
+
+# A fresh writable tree gets the classic configuration and `r9-rebuild install`;
+# if install fails the classic case is staged by rc so rio still has a generation.
+fn ev_provision {
+	cu mkdir -p $ev
+	if(~ $r9ev_nomousex 1) refuse_mousex
+	if(~ $r9ev_nowheel 1) strip_wheel
+	if(! cu test -d $cfg/generations){
+		ramfs -m /cfg
+		cu mkdir -p $cfg
+		ev_useconfig classic
+		r9-rebuild install --yes --config $cfg/configuration.nix --arch aarch64 --root /
+		if(! ~ $status ''){
+			echo 'provision=install-failed; rc-staged classic fallback'
+			ev_stage classic gen-0001
+			ev_point gen-0001
+		}
+		if not echo 'provision=r9-rebuild-install'
+	}
+	ev_gens
+}
+
+# useconfig <name>: the operator's edit of /cfg/r9/configuration.nix.
+fn ev_useconfig {
+	cat $lib/config/$1.nix >$cfg/configuration.nix
+	echo 'configuration.nix='$1
+}
+
+# rebuild <args>: the real guest r9-rebuild against the writable /cfg/r9 tree.
+fn ev_rebuild {
+	r9-rebuild $*
+	st=$status
+	echo 'r9-rebuild status='$"st
+	echo 'current='^`{cat $cfg/current || echo missing}
+	~ $"st ''
+}
+
+# Plan 9 rename semantics on the ramfs-backed tree: a rename within the directory
+# works; a rename onto an existing name is refused and leaves both files.
+fn ev_mvcheck {
+	d=$cfg/mvcheck
+	cu rm -rf $d
+	cu mkdir -p $d
+	echo one >$d/a
+	echo two >$d/c
+	cu mv $d/a $d/b
+	echo 'mv_a_b status='$status
+	ls $d
+	cu mv $d/b $d/c
+	echo 'mv_b_onto_c status='$status
+	ls $d
+	echo 'c='^`{cat $d/c || echo missing}
+	echo 'b='^`{cat $d/b || echo missing}
+}
+
+# Two forked writers on one redirected fd must share its offset (K4).
+fn ev_offset {
+	{echo aaaa; echo bb} >/tmp/x
+	echo '--- cat /tmp/x'
+	cat /tmp/x
+	echo '--- end'
+	ls -l /tmp/x
+}
+
+# The missing-wall case's image, written once by one `cat` (menu Reload retries it).
+fn ev_putasset {
+	cu mkdir -p $cfg/assets
+	cat /lib/wall/test-shore.png >$cfg/assets/late-wall.png
+	ls -l $cfg/assets
+}
+
+fn ev_probe {
+	if(cu test -e /dev/draw/mousex) echo 'extended_input=present' /dev/draw/mousex
+	if not echo 'extended_input=absent' /dev/draw/mousex
+	n=0
+	for(i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16){
+		if(cu test -e '#i'/$i/damage){
+			echo 'damage=present' '#i'/$i/damage
+			n=1
+		}
+	}
+	if(~ $n 0) echo 'damage=absent' '#i/<id>/damage'
+	echo '--- ls #G'
+	ls '#G' || echo 'gpu_device=unlistable'
+	echo '--- ls /dev/draw'
+	ls /dev/draw
+}
+
+# self= names this script's own process so the host can drop it from PID sets.
+fn ev_ps {
+	echo 'self='^$pid
+	cu ps
+}
+
+fn ev_cat { cat $cfg/generations/$1/svc/desktop.cfg }
+
+# Runs in its own rio window: one open of that window's /dev/mouse, read until
+# killed. mousetrace reads 1,7,48,49,50,97,13 bytes in turn, reassembles whole
+# records and writes one decoded line each (`!` lines flag malformed or duplicate bytes).
+fn ev_reader {
+	cu mkdir -p $ev
+	echo 'reader=mousetrace' 'irregular_chunks=1,7,48,49,50,97,13'
+	mousetrace /dev/mouse >$ev/mouse.trace >[2]$ev/mouse.err
+}
+
+fn ev_dumpreader {
+	ls -l $ev/mouse.trace $ev/mouse.err
+	echo R9EV-MOUSE-BEGIN
+	cat $ev/mouse.trace
+	echo R9EV-MOUSE-END
+	cat $ev/mouse.err
+}
+
+fn ev_snarf { cat /dev/snarf || echo 'snarf=unavailable' }
+
+fn ev_clock { catclock }
+
+# The acme case (R9_EVIDENCE_CASE=acme): every rio window's label and wctl rectangle.
+# One echo per window, so kernel console lines cannot split a record.
+fn ev_wins {
+	for(d in /mnt/wsys/wsys/*){
+		l=`{cat $d/label}
+		w=`{cat $d/wctl}
+		echo 'win='$d' label='$"l' wctl='$"w
+	}
+	n=`{cat /dev/winname}
+	echo 'self_winname='$"n
+}
+
+# What the commands acme ran (evidence/r9evacme) recorded.
+fn ev_acmeexec {
+	for(f in $ev/acme-word.txt $ev/acme-sel.txt $ev/acme-long.txt){
+		echo '--- '$f
+		cat $f || echo 'missing='$f
+	}
+}
+
+# The relaunched acme's redirected stdio: nothing on stdout, only text on stderr.
+fn ev_acmestdio {
+	for(f in $ev/acme-stdio.out $ev/acme-stdio.err){
+		s=missing
+		if(cu test -e $f) s=empty
+		if(cu test -s $f) s=nonempty
+		echo 'stdio '$f'='$s
+	}
+	echo R9EV-STDIO-OUT-BEGIN
+	cu xd -c $ev/acme-stdio.out
+	echo R9EV-STDIO-OUT-END
+	echo R9EV-STDIO-ERR-BEGIN
+	cat $ev/acme-stdio.err
+	echo R9EV-STDIO-ERR-END
+}
+
+# The samplumb case (R9_EVIDENCE_CASE=samplumb): the plumber's post, $plumbsrv and /mnt/plumb.
+fn ev_plumbinfo {
+	n=0
+	for(f in /srv/plumb.*){
+		if(cu test -e $f){
+			echo 'srv_post='$f
+			n=1
+		}
+	}
+	if(~ $n 0) echo 'srv_post=absent'
+	echo 'plumbsrv='$"plumbsrv
+	p=`{cat /env/plumbsrv}
+	echo 'env_plumbsrv='$"p
+	for(f in rules send edit){
+		if(cu test -e /mnt/plumb/$f) echo 'mnt_plumb_'$f'=present'
+		if not echo 'mnt_plumb_'$f'=absent'
+	}
+	l=`{ls /mnt/plumb}
+	echo 'mnt_plumb_entries='$#l
+	echo 'mnt_plumb_ls='$"l
+}
+
+fn ev_plumbrules {
+	f=$ev/plumb-rules.txt
+	cat /mnt/plumb/rules >$f
+	echo 'rules_read_status='$status
+	if(cu test -s $f) echo 'rules_nonempty=yes'
+	if not echo 'rules_nonempty=no'
+	if(cu grep 'plumb to edit' $f >/dev/null) echo 'rules_edit_port=yes'
+	if not echo 'rules_edit_port=no'
+	if(cu grep 'Local' $f >/dev/null) echo 'rules_local=yes'
+	if not echo 'rules_local=no'
+	echo R9EV-RULES-BEGIN
+	cat $f
+	echo R9EV-RULES-END
+}
+
+# plumbedit <file>: a background reader of the edit port gets `plumb -d edit <file>`.
+fn ev_plumbedit {
+	f=$ev/plumb-edit.txt
+	cu rm -f $f
+	cat /mnt/plumb/edit >$f &
+	reader=$apid
+	cu sleep 1
+	plumb -d edit $1
+	echo 'plumb_status='$status
+	cu sleep 2
+	echo kill >/proc/$reader/ctl || echo 'reader_kill=failed'
+	if(cu grep '^plumb$' $f >/dev/null) echo 'edit_src=yes'
+	if not echo 'edit_src=no'
+	if(cu grep '^edit$' $f >/dev/null) echo 'edit_dst=yes'
+	if not echo 'edit_dst=no'
+	if(cu grep $1 $f >/dev/null) echo 'edit_data=yes'
+	if not echo 'edit_data=no'
+	echo R9EV-EDIT-BEGIN
+	cat $f
+	echo
+	echo R9EV-EDIT-END
+}
+
+# The basic rules' `Local (.*)` runs `rc -c $1` from the plumber.
+fn ev_plumblocal {
+	f=$ev/plumb-local.txt
+	cu rm -f $f
+	plumb 'Local echo r9ev-plumb-local >'$f
+	echo 'plumb_status='$status
+	cu sleep 2
+	l=`{cat $f}
+	echo 'local_out='$"l
+}
+
+fn ev_samprep {
+	f=$ev/sam.txt
+	echo 'r9ev sam line one' >$f
+	echo 'r9ev sam line two' >>$f
+	ls -l $f
+}
+
+fn ev_samfile {
+	f=$ev/sam.txt
+	ls -l $f
+	if(cu grep r9evsamtyped $f >/dev/null) echo 'sam_written=yes'
+	if not echo 'sam_written=no'
+	if(cu grep 'r9ev sam line one' $f >/dev/null) echo 'sam_original=kept'
+	if not echo 'sam_original=lost'
+	echo R9EV-SAM-BEGIN
+	cat $f
+	echo R9EV-SAM-END
+}
+
+# samplumb <secs> <file>: `plumb -d edit <file>` after <secs>, so it lands while samterm has the focus.
+fn ev_samplumb {
+	cu rm -f $ev/samplumb.txt
+	{
+		cu sleep $1
+		plumb -d edit $2
+		echo 'plumb_status='$status
+	} >$ev/samplumb.txt >[2=1] &
+	echo 'samplumb=scheduled' $1 $2
+}
+
+fn ev_samplumbed { cat $ev/samplumb.txt || echo 'samplumb=missing' }
+
+# Cleanup only, when `q` left sam or samterm running.
+fn ev_samkill {
+	for(p in `{cu ps | cu awk '$NF == "sam" || $NF == "samterm" { print $2 }'}){
+		echo kill >/proc/$p/ctl
+		echo 'killed='$p
+	}
+}
+
+# The drawstress case: drawstress <secs> <cap> runs two #i clients, one on a screen-sized
+# off-screen image and one on this window, while a fork job prints from /bin/echo
+# until both clients are done (at most <cap> s). All output goes to #c/cons.
+fn ev_drawstress {
+	s=$1
+	cu rm -f $ev/ds-off.done $ev/ds-win.done $ev/off.ready $ev/win.ready
+	{drawstress draw -t $s -n off -c 4080c080 -s $ev/off.ready $ev/win.ready; echo 'drawstress-exit off status='$status; echo >$ev/ds-off.done} >[2=1] &
+	{drawstress draw -t $s -n win -w -c c0804080 -s $ev/win.ready $ev/off.ready; echo 'drawstress-exit win status='$status; echo >$ev/ds-win.done} >[2=1] &
+	drawstress fork -t $2 -u $ev/ds-off.done -u $ev/ds-win.done >[2=1]
+	echo 'drawstress-exit fork status='$status
+	wait
+	echo 'drawstress=finished'
+}
+
+if(~ $#* 0 1){
+	echo 'usage: r9ev <tag> <command> [args]' >[1=2]
+	exit usage
+}
+tag=$1
+cmd=$2
+shift 2
+if(! ~ $cmd provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex nowheel wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill drawstress){
+	echo r9ev: unknown command $cmd >[1=2]
+	exit usage
+}
+cu mkdir -p $ev
+echo R9EV-BEGIN $tag $cmd $* >$cons
+ev_^$cmd $* >$cons >[2=1]
+st=$status
+if(~ $"st '') st=ok
+echo R9EV-END $tag 'status='$"st >$cons

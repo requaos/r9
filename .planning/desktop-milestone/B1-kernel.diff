@@ -1,0 +1,1546 @@
+diff --git a/aarch64/src/platform/virt/pci.rs b/aarch64/src/platform/virt/pci.rs
+index fe412a22..aca487be 100644
+--- a/aarch64/src/platform/virt/pci.rs
++++ b/aarch64/src/platform/virt/pci.rs
+@@ -32,8 +32,6 @@ use crate::vm::{Entry, RootPageTableType, VaMapping};
+ use core::cell::SyncUnsafeCell;
+ #[cfg(any(dev_ether, dev_sd, dev_gpu))]
+ use port::mcslock::{IrqSpinLock, LockNode};
+-#[cfg(dev_gpu)]
+-use port::mcslock::Lock;
+ #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+ use port::mem::{PAGE_SIZE_4K, VirtRange};
+ #[cfg(any(dev_ether, dev_sd, dev_gpu))]
+@@ -47,7 +45,7 @@ use port::virtio::Ring;
+ #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
+ use port::virtio::{self, CommonCfg, PciCfg, RingMem};
+ 
+-#[cfg(any(dev_ether, dev_sd))]
++#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+ use port::iprintln;
+ #[cfg(not(test))]
+ use port::println;
+@@ -2693,24 +2691,33 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// VirtIO-input: two polled event queues, keyboard to #c/cons and tablet to
+-// #i/mouse.  No statusq is needed for the release desktop's input-only path.
++// VirtIO-input: two polled event queues behind one pump, keyboard runes to
++// #c/cons and tablet samples to #i/mouse and #i/mousex.  Lock order:
++// consin -> virtio_input (92) -> devmouse, then devmousex (93, never nested).
+ // ---------------------------------------------------------------------------
+ 
++#[cfg(dev_gpu)]
++const INPUT_KEYBOARD: usize = 0;
++#[cfg(dev_gpu)]
++const INPUT_TABLET: usize = 1;
++
+ #[cfg(dev_gpu)]
+ struct VirtioInputState {
+     queues: port::virtio::InputQueues<VolatileMem>,
+ }
+ 
+ #[cfg(dev_gpu)]
+-static VIRTIO_INPUT: IrqSpinLock<[Option<VirtioInputState>; MAX_INPUT_DEVICES]> =
+-    IrqSpinLock::new("virtio_input", LockRank::InputIrq, [None, None]);
+-#[cfg(all(dev_gpu, dev_exec))]
+-static INPUT_KEYMAP: Lock<port::virtio::EvdevKeymap> =
+-    Lock::new("input_keymap", port::virtio::EvdevKeymap::new());
++struct VirtioInput {
++    devices: [Option<VirtioInputState>; MAX_INPUT_DEVICES],
++    pump: port::virtio::InputPump,
++}
++
+ #[cfg(dev_gpu)]
+-static INPUT_TABLET: Lock<port::virtio::TabletState> =
+-    Lock::new("input_tablet", port::virtio::TabletState::new());
++static VIRTIO_INPUT: IrqSpinLock<VirtioInput> = IrqSpinLock::new(
++    "virtio_input",
++    LockRank::InputIrq,
++    VirtioInput { devices: [None, None], pump: port::virtio::InputPump::new() },
++);
+ 
+ #[cfg(dev_gpu)]
+ fn input_bar_at(index: usize, win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
+@@ -2793,6 +2800,17 @@ fn bind_input_inner(
+     let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
+     let negotiated = virtio::negotiate_input(&common)?;
+     let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
++    let role = caps.device.map_or(port::virtio::InputRole::Unknown, |device| {
++        port::virtio::input_role(&Regs { range: at(device.offset, device.length) })
++    });
++    let slot = match role {
++        port::virtio::InputRole::Keyboard => INPUT_KEYBOARD,
++        port::virtio::InputRole::Pointer => INPUT_TABLET,
++        port::virtio::InputRole::Unknown => index,
++    };
++    if VIRTIO_INPUT.lock(&LockNode::new()).devices[slot].is_some() {
++        return Err("virtio-input: a device already serves this role");
++    }
+     let qsize = virtio::queue_size(&common, virtio::VIRTIO_INPUT_QUEUE_EVENT);
+     if qsize == 0 {
+         return Err("virtio-input: event queue absent");
+@@ -2829,80 +2847,56 @@ fn bind_input_inner(
+     let mut queues = port::virtio::InputQueues::new(event, buffers, notify, notify_off)?;
+     queues.post_all()?;
+     let node = LockNode::new();
+-    VIRTIO_INPUT.lock(&node)[index] = Some(VirtioInputState { queues });
++    VIRTIO_INPUT.lock(&node).devices[slot] = Some(VirtioInputState { queues });
+     println!(
+-        "virtio-input: {} at 00:{:02x}.0 eventq {} entries up features {neg:#x}",
+-        if index == 0 { "keyboard" } else { "tablet" },
++        "virtio-input: {} ({role:?}) at 00:{:02x}.0 eventq {} entries up features {neg:#x}",
++        if slot == INPUT_KEYBOARD { "keyboard" } else { "tablet" },
+         found.dev,
+         qsize
+     );
+-    if index == 1 {
+-        port::devdraw::set_mouse_poll_hook(poll_virtio_tablet);
++    if slot == INPUT_TABLET {
++        port::devdraw::set_mouse_poll_hook(pump_virtio_input);
+     }
+     Ok(())
+ }
+ 
+-#[cfg(all(dev_gpu, dev_exec))]
+-pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
+-    let keymap_node = LockNode::new();
+-    let mut keymap = INPUT_KEYMAP.lock(&keymap_node);
+-    let input_node = LockNode::new();
+-    let mut guard = VIRTIO_INPUT.lock(&input_node);
+-    let Some(input) = guard[0].as_mut() else { return 0 };
+-    let mut used = 0;
+-    while used < out.len() {
+-        let event = match input.queues.poll() {
+-            Ok(Some(event)) => event,
+-            Ok(None) => break,
+-            Err(error) => {
+-                iprintln!("virtio-input: poll failed: {error}");
+-                break;
+-            }
+-        };
+-        let Some(ch) = keymap.map(event) else { continue };
+-        let mut encoded = [0u8; 4];
+-        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+-        if used + bytes.len() > out.len() {
+-            break;
+-        }
+-        out[used..used + bytes.len()].copy_from_slice(bytes);
+-        used += bytes.len();
+-    }
+-    used
++/// One bounded pump round (keyboard first); safe from the CPU0 tick.
++#[cfg(dev_gpu)]
++pub fn pump_virtio_input() {
++    let node = LockNode::new();
++    pump_locked(&mut VIRTIO_INPUT.lock(&node));
+ }
+ 
+ #[cfg(dev_gpu)]
+-pub fn poll_virtio_tablet() {
++fn pump_locked(input: &mut VirtioInput) {
+     let (width, height) = port::devdraw::live_screen_size();
+-    let tablet_node = LockNode::new();
+-    let mut tablet = INPUT_TABLET.lock(&tablet_node);
+-    let input_node = LockNode::new();
+-    let mut guard = VIRTIO_INPUT.lock(&input_node);
+-    let Some(input) = guard[1].as_mut() else { return };
+-    let mut moved = false;
+-    let mut last_buttons = tablet.buttons;
+-    while let Ok(Some(event)) = input.queues.poll() {
+-        if tablet.apply(event, width, height) {
+-            if tablet.buttons != last_buttons {
+-                port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
+-                last_buttons = tablet.buttons;
+-                moved = false;
+-            } else {
+-                moved = true;
+-            }
+-        }
+-    }
+-    if moved {
+-        port::devdraw::push_mouse(tablet.x, tablet.y, tablet.buttons);
++    input.pump.set_screen(width, height);
++    let [keyboard, tablet] = &mut input.devices;
++    let result = input.pump.round(
++        keyboard.as_mut().map(|device| &mut device.queues),
++        tablet.as_mut().map(|device| &mut device.queues),
++        &mut |sample| port::devdraw::push_mouse(sample.x, sample.y, sample.buttons, sample.mods),
++    );
++    if let Err(error) = result {
++        iprintln!("virtio-input: poll failed: {error}");
+     }
+ }
+ 
++#[cfg(all(dev_gpu, dev_exec))]
++pub fn virtio_input_read_cons(out: &mut [u8]) -> usize {
++    let node = LockNode::new();
++    let mut input = VIRTIO_INPUT.lock(&node);
++    pump_locked(&mut input);
++    input.pump.pop_utf8(out)
++}
++
+ #[cfg(all(dev_gpu, dev_exec))]
+ pub fn virtio_input_pending() -> bool {
+     let input_pending = {
+         let node = LockNode::new();
+-        let guard = VIRTIO_INPUT.lock(&node);
+-        guard.iter().flatten().any(|input| input.queues.pending())
++        let input = VIRTIO_INPUT.lock(&node);
++        input.pump.runes_pending()
++            || input.devices.iter().flatten().any(|device| device.queues.pending())
+     };
+     input_pending || gpu_display_event_pending()
+ }
+diff --git a/aarch64/src/platform/virt/timer.rs b/aarch64/src/platform/virt/timer.rs
+index 7fd64798..9515f1ad 100644
+--- a/aarch64/src/platform/virt/timer.rs
++++ b/aarch64/src/platform/virt/timer.rs
+@@ -166,6 +166,9 @@ pub fn tick() {
+         // — a byte that misses its RX/RT interrupt is collected here
+         // within one tick, never lost until the next byte arrives.
+         crate::platform::pl011::cons_rx_poll();
++        // Sample input at ingestion so modifiers pair with the right click.
++        #[cfg(dev_gpu)]
++        crate::platform::pci::pump_virtio_input();
+         #[cfg(dev_gpu)]
+         let input_pending = crate::platform::pci::virtio_input_pending();
+         #[cfg(not(dev_gpu))]
+diff --git a/port/src/devdraw.rs b/port/src/devdraw.rs
+index 15c28361..546d8676 100644
+--- a/port/src/devdraw.rs
++++ b/port/src/devdraw.rs
+@@ -34,6 +34,7 @@ use crate::smp::LockRank;
+ /// The device-table index this core takes in namec's `#i` arm.
+ pub use crate::dat::DEV_DRAW;
+ use alloc::sync::Arc;
++use core::sync::atomic::{AtomicU64, Ordering};
+ 
+ const QTDIR: u8 = 0x80;
+ const QTFILE: u8 = 0x00;
+@@ -46,6 +47,7 @@ pub const NODE_DATA: u8 = 0x04;
+ pub const NODE_COLORMAP: u8 = 0x05;
+ pub const NODE_REFRESH: u8 = 0x06;
+ pub const NODE_MOUSE: u8 = 0x07;
++pub const NODE_MOUSEX: u8 = 0x08;
+ 
+ /// The qid packing shared with the other synthetic devices.
+ pub const fn qid_path(client_id: u32, node_type: u8) -> u64 {
+@@ -740,6 +742,8 @@ impl DrawDevice {
+                     (qid_path(0, NODE_NEW), QTFILE)
+                 } else if name == b"mouse" {
+                     (qid_path(0, NODE_MOUSE), QTFILE)
++                } else if name == b"mousex" {
++                    (qid_path(0, NODE_MOUSEX), QTFILE)
+                 } else {
+                     let Some(id) = parse_dec_u32(name) else {
+                         return Err("devdraw: no such file");
+@@ -802,7 +806,7 @@ impl DrawDevice {
+             nc.mode = mode;
+             return Ok(nc);
+         }
+-        if node == NODE_MOUSE {
++        if node == NODE_MOUSE || node == NODE_MOUSEX {
+             if access != OREAD {
+                 return Err("devdraw: mouse opens read-only");
+             }
+@@ -1943,16 +1947,20 @@ fn draw_ctl(client: &DrawClient) -> Vec<u8> {
+ // The live device: namec's `#i` arms and the 2D scanout hook.
+ // ---------------------------------------------------------------------------
+ 
+-struct MouseStream {
+-    records: [[u8; 49]; 256],
++struct MouseStream<const N: usize> {
++    records: [[u8; N]; 256],
+     head: usize,
+     len: usize,
+-    partial: Option<([u8; 49], usize)>,
++    partial: Option<([u8; N], usize)>,
+     msec: u32,
+ }
+ 
+-impl MouseStream {
+-    fn push(&mut self, record: [u8; 49]) {
++impl<const N: usize> MouseStream<N> {
++    const fn new() -> Self {
++        Self { records: [[b' '; N]; 256], head: 0, len: 0, partial: None, msec: 0 }
++    }
++
++    fn push(&mut self, record: [u8; N]) {
+         if self.len == self.records.len() {
+             self.head = (self.head + 1) % self.records.len();
+             self.len -= 1;
+@@ -1962,7 +1970,7 @@ impl MouseStream {
+         self.len += 1;
+     }
+ 
+-    fn pop(&mut self) -> Option<[u8; 49]> {
++    fn pop(&mut self) -> Option<[u8; N]> {
+         if self.len == 0 {
+             return None;
+         }
+@@ -1971,13 +1979,124 @@ impl MouseStream {
+         self.len -= 1;
+         Some(record)
+     }
++
++    fn pending(&self) -> bool {
++        self.partial.is_some() || self.len != 0
++    }
++
++    fn read_into(&mut self, buf: &mut [u8]) -> Option<usize> {
++        let (record, mut at) = match self.partial.take() {
++            Some(partial) => partial,
++            None => (self.pop()?, 0),
++        };
++        let n = core::cmp::min(buf.len(), N - at);
++        buf[..n].copy_from_slice(&record[at..at + n]);
++        at += n;
++        if at < N {
++            self.partial = Some((record, at));
++        }
++        Some(n)
++    }
++}
++
++pub const MOUSEX_RECORD: usize = 54;
++pub const MOUSEX_RESET: u8 = 0x10;
++
++/// `#i/mousex`: one opener; the 49-byte record with real wrapping ms, then
++/// the modifier byte and a little-endian `u32` sequence number.
++struct MouseX {
++    ring: MouseStream<MOUSEX_RECORD>,
++    opens: u32,
++    x: i32,
++    y: i32,
++    mods: u8,
++}
++
++impl MouseX {
++    const fn new() -> Self {
++        Self { ring: MouseStream::new(), opens: 0, x: 0, y: 0, mods: 0 }
++    }
++
++    fn open(&mut self, ms: u32) -> Result<()> {
++        if self.opens != 0 {
++            return Err("devdraw: mousex in use");
++        }
++        self.opens = 1;
++        self.discard();
++        self.push_reset(ms);
++        Ok(())
++    }
++
++    fn dup(&mut self) {
++        if self.opens != 0 {
++            self.opens += 1;
++        }
++    }
++
++    fn close(&mut self) {
++        self.opens = self.opens.saturating_sub(1);
++        if self.opens == 0 {
++            self.discard();
++        }
++    }
++
++    fn discard(&mut self) {
++        self.ring.head = 0;
++        self.ring.len = 0;
++        self.ring.partial = None;
++    }
++
++    fn encode(&mut self, opcode: u8, x: i32, y: i32, buttons: i32, ms: u32, mods: u8) -> [u8; 54] {
++        let mut record = [0u8; MOUSEX_RECORD];
++        record[..49].copy_from_slice(&mouse_record(opcode, x, y, buttons, i64::from(ms)));
++        record[49] = mods;
++        record[50..].copy_from_slice(&self.ring.msec.to_le_bytes());
++        self.ring.msec = self.ring.msec.wrapping_add(1);
++        record
++    }
++
++    fn push_reset(&mut self, ms: u32) {
++        let record = self.encode(b'm', self.x, self.y, 0, ms, self.mods | MOUSEX_RESET);
++        self.ring.push(record);
++    }
++
++    fn record(&mut self, opcode: u8, x: i32, y: i32, buttons: i32, mods: u8, ms: u32) {
++        if opcode == b'm' {
++            (self.x, self.y, self.mods) = (x, y, mods & 0x0F);
++        }
++        if self.opens == 0 {
++            return;
++        }
++        if self.ring.len == self.ring.records.len() {
++            self.overflow(ms);
++        }
++        let record = self.encode(opcode, x, y, buttons, ms, self.mods);
++        self.ring.push(record);
++    }
++
++    // Overflow drops the queued records (a sequence gap) behind one reset,
++    // keeping the newest unread resize.
++    fn overflow(&mut self, ms: u32) {
++        let resize = (0..self.ring.len)
++            .map(|i| self.ring.records[(self.ring.head + i) % self.ring.records.len()])
++            .rfind(|record| record[0] == b'r');
++        self.ring.head = 0;
++        self.ring.len = 0;
++        self.push_reset(ms);
++        if let Some(mut record) = resize {
++            record[50..].copy_from_slice(&self.ring.msec.to_le_bytes());
++            self.ring.msec = self.ring.msec.wrapping_add(1);
++            self.ring.push(record);
++        }
++    }
+ }
+ 
+-static MOUSE: IrqSpinLock<MouseStream> = IrqSpinLock::new(
+-    "devmouse",
+-    LockRank::MouseIrq,
+-    MouseStream { records: [[b' '; 49]; 256], head: 0, len: 0, partial: None, msec: 0 },
+-);
++static MOUSE: IrqSpinLock<MouseStream<49>> =
++    IrqSpinLock::new("devmouse", LockRank::MouseIrq, MouseStream::new());
++static MOUSEX: IrqSpinLock<MouseX> =
++    IrqSpinLock::new("devmousex", LockRank::MouseIrq, MouseX::new());
++// The live screen size, readable from the input pump's IRQ path.
++static SCREEN_SIZE: AtomicU64 = AtomicU64::new((1024 << 32) | 768);
+ type MousePollHook = fn();
+ static MOUSE_POLL_HOOK: Lock<Option<MousePollHook>> = Lock::new("devmousepoll", None);
+ 
+@@ -1986,11 +2105,11 @@ pub fn set_mouse_poll_hook(hook: MousePollHook) {
+     *MOUSE_POLL_HOOK.lock(&node) = Some(hook);
+ }
+ 
+-fn mouse_field(out: &mut [u8], value: i32) {
++fn mouse_field(out: &mut [u8], value: i64) {
+     out.fill(b' ');
+     let negative = value < 0;
+     let mut magnitude = value.unsigned_abs();
+-    let mut digits = [0u8; 12];
++    let mut digits = [0u8; 20];
+     let mut len = 0;
+     loop {
+         digits[len] = b'0' + (magnitude % 10) as u8;
+@@ -2012,34 +2131,48 @@ fn mouse_field(out: &mut [u8], value: i32) {
+     }
+ }
+ 
+-fn queue_mouse(opcode: u8, x: i32, y: i32, buttons: i32) {
+-    let node = LockNode::new();
+-    let mut mouse = MOUSE.lock(&node);
+-    mouse.msec = mouse.msec.wrapping_add(1);
++fn mouse_record(opcode: u8, x: i32, y: i32, buttons: i32, msec: i64) -> [u8; 49] {
+     let mut record = [b' '; 49];
+     record[0] = opcode;
+-    mouse_field(&mut record[1..13], x);
+-    mouse_field(&mut record[13..25], y);
+-    mouse_field(&mut record[25..37], buttons);
+-    mouse_field(&mut record[37..49], mouse.msec as i32);
+-    mouse.push(record);
++    mouse_field(&mut record[1..13], i64::from(x));
++    mouse_field(&mut record[13..25], i64::from(y));
++    mouse_field(&mut record[25..37], i64::from(buttons));
++    mouse_field(&mut record[37..49], msec);
++    record
+ }
+ 
+-pub fn push_mouse(x: i32, y: i32, buttons: i32) {
+-    queue_mouse(b'm', x, y, buttons);
++fn queue_mouse(opcode: u8, x: i32, y: i32, buttons: i32, mods: u8) {
++    {
++        let node = LockNode::new();
++        let mut mouse = MOUSE.lock(&node);
++        mouse.msec = mouse.msec.wrapping_add(1);
++        let record = mouse_record(opcode, x, y, buttons, i64::from(mouse.msec as i32));
++        mouse.push(record);
++    }
++    let ms = crate::smp::ticks() as u32;
++    let node = LockNode::new();
++    MOUSEX.lock(&node).record(opcode, x, y, buttons, mods, ms);
++}
++
++/// One pointer sample to `#i/mouse` and, while open, `#i/mousex`.
++pub fn push_mouse(x: i32, y: i32, buttons: i32, mods: u8) {
++    queue_mouse(b'm', x, y, buttons, mods);
+ }
+ 
+ pub fn mouse_pending() -> bool {
++    let pending = {
++        let node = LockNode::new();
++        MOUSE.lock(&node).pending()
++    };
+     let node = LockNode::new();
+-    let mouse = MOUSE.lock(&node);
+-    mouse.partial.is_some() || mouse.len != 0
++    pending || MOUSEX.lock(&node).ring.pending()
+ }
+ 
+ fn push_resize_mouse(width: u32, height: u32) {
+-    queue_mouse(b'r', width as i32, height as i32, 0);
++    queue_mouse(b'r', width as i32, height as i32, 0, 0);
+ }
+ 
+-fn read_mouse(buf: &mut [u8]) -> u64 {
++fn read_stream(buf: &mut [u8], take: fn(&mut [u8]) -> Option<usize>) -> u64 {
+     loop {
+         // The timer wakes blocked readers on a display event; the controlq
+         // transaction runs here in process context, outside the DRAW lock.
+@@ -2051,29 +2184,25 @@ fn read_mouse(buf: &mut [u8]) -> u64 {
+             hook();
+         }
+         crate::smp::prepare_block();
+-        let node = LockNode::new();
+-        let mut mouse = MOUSE.lock(&node);
+-        let (record, mut at) = match mouse.partial.take() {
+-            Some(partial) => partial,
+-            None => match mouse.pop() {
+-                Some(record) => (record, 0),
+-                None => {
+-                    drop(mouse);
+-                    crate::devcons::block_current();
+-                    continue;
+-                }
+-            },
+-        };
+-        let n = core::cmp::min(buf.len(), 49 - at);
+-        buf[..n].copy_from_slice(&record[at..at + n]);
+-        at += n;
+-        if at < 49 {
+-            mouse.partial = Some((record, at));
++        if let Some(n) = take(buf) {
++            return n as u64;
+         }
+-        return n as u64;
++        crate::devcons::block_current();
+     }
+ }
+ 
++fn read_mouse(buf: &mut [u8]) -> u64 {
++    read_stream(buf, |buf| MOUSE.lock(&LockNode::new()).read_into(buf))
++}
++
++fn read_mousex(buf: &mut [u8]) -> u64 {
++    read_stream(buf, |buf| MOUSEX.lock(&LockNode::new()).ring.read_into(buf))
++}
++
++fn note_screen_size(width: u32, height: u32) {
++    SCREEN_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
++}
++
+ static EARLY_CONS: Lock<Vec<u8>> = Lock::new("earlycons", Vec::new());
+ static DRAW: Lock<Option<DrawDevice>> = Lock::new("devdraw", None);
+ type ScanoutHook = fn(&Framebuffer2D, Option<Rect>) -> Result<()>;
+@@ -2137,22 +2266,25 @@ pub fn publish_screen(width: u32, height: u32, res: Option<u32>) {
+             *guard = Some(device);
+         }
+     }
++    if let Some(device) = guard.as_ref() {
++        note_screen_size(device.width, device.height);
++    }
+ }
+ 
+ pub fn resize_live_screen(width: u32, height: u32, res: u32) {
+     let node = LockNode::new();
+     let mut guard = DRAW.lock(&node);
+-    guard
+-        .get_or_insert_with(|| DrawDevice::with_screen(width, height))
+-        .resize_screen(width, height, res);
++    let device = guard.get_or_insert_with(|| DrawDevice::with_screen(width, height));
++    device.resize_screen(width, height, res);
++    note_screen_size(device.width, device.height);
+     drop(guard);
+     push_resize_mouse(width, height);
+ }
+ 
++/// Lock-free, so the input pump may read it from the timer tick.
+ pub fn live_screen_size() -> (u32, u32) {
+-    let node = LockNode::new();
+-    let guard = DRAW.lock(&node);
+-    guard.as_ref().map_or((1024, 768), |device| (device.width, device.height))
++    let size = SCREEN_SIZE.load(Ordering::Relaxed);
++    ((size >> 32) as u32, size as u32)
+ }
+ 
+ /// Install the host-blit hook.
+@@ -2181,6 +2313,10 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+ /// Open a walked node.
+ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+     let opened = with_device(|device| device.open(c, mode))?;
++    if qid_node(opened.qid.path) == NODE_MOUSEX {
++        let ms = crate::smp::ticks() as u32;
++        MOUSEX.lock(&LockNode::new()).open(ms)?;
++    }
+     if qid_node(opened.qid.path) == NODE_NEW {
+         let _ = with_device(|device| {
+             device.clients.remove(&0);
+@@ -2198,6 +2334,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+     if qid_node(c.qid.path) == NODE_MOUSE {
+         return Ok(read_mouse(buf));
+     }
++    if qid_node(c.qid.path) == NODE_MOUSEX {
++        return Ok(read_mousex(buf));
++    }
+     let _ = crate::devgpu::poll_resize();
+     with_device(|device| device.read(c, buf, offset))
+ }
+@@ -2215,6 +2354,9 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+ 
+ /// Close one open reference.
+ pub fn close(c: &Chan) {
++    if qid_node(c.qid.path) == NODE_MOUSEX {
++        return MOUSEX.lock(&LockNode::new()).close();
++    }
+     let _ = with_device(|device| {
+         device.close(c);
+         Ok(())
+@@ -2223,6 +2365,9 @@ pub fn close(c: &Chan) {
+ 
+ /// Bump a client's open count for a dup'd chan.
+ pub fn ref_open(path: u64) {
++    if qid_node(path) == NODE_MOUSEX {
++        return MOUSEX.lock(&LockNode::new()).dup();
++    }
+     let _ = with_device(|device| {
+         device.ref_open(path);
+         Ok(())
+@@ -2256,6 +2401,7 @@ impl DrawDevice {
+             NODE_COLORMAP => b"colormap",
+             NODE_REFRESH => b"refresh",
+             NODE_MOUSE => b"mouse",
++            NODE_MOUSEX => b"mousex",
+             _ => return Err("devdraw: stat of unknown file"),
+         };
+         let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+@@ -2442,6 +2588,136 @@ mod resize_tests {
+         assert_eq!(stream.pop().expect("oldest live record")[0], 1);
+     }
+ 
++    fn read_all<const N: usize>(ring: &mut MouseStream<N>) -> Vec<[u8; N]> {
++        let mut out = Vec::new();
++        let mut record = [0u8; N];
++        while ring.read_into(&mut record) == Some(N) {
++            out.push(record);
++        }
++        out
++    }
++
++    fn seq(record: &[u8; MOUSEX_RECORD]) -> u32 {
++        u32::from_le_bytes(record[50..54].try_into().expect("4"))
++    }
++
++    #[test]
++    fn legacy_mouse_record_bytes_are_unchanged() {
++        assert_eq!(
++            &mouse_record(b'm', 12, -3, 5, 7),
++            b"m         12          -3           5           7 "
++        );
++        assert_eq!(
++            &mouse_record(b'r', 1024, 768, 0, i64::from(-2i32)),
++            b"r       1024         768           0          -2 "
++        );
++    }
++
++    #[test]
++    fn mousex_record_golden_vector() {
++        let mut x = MouseX::new();
++        x.ring.msec = 0x0102_0304;
++        let record = x.encode(b'm', 640, 480, 9, u32::MAX, MOD_TEST_CTRL_META);
++        let mut want = [0u8; MOUSEX_RECORD];
++        want[..49].copy_from_slice(b"m        640         480           9  4294967295 ");
++        want[49] = 0x09;
++        want[50..].copy_from_slice(&[0x04, 0x03, 0x02, 0x01]);
++        assert_eq!(record, want);
++        assert_eq!(x.ring.msec, 0x0102_0305);
++    }
++
++    const MOD_TEST_CTRL_META: u8 = 0x01 | 0x08;
++
++    #[test]
++    fn mousex_has_one_opener_counted_across_dups() {
++        let mut x = MouseX::new();
++        x.record(b'm', 1, 2, 0, 0x04, 10);
++        assert!(!x.ring.pending());
++        x.open(11).expect("first open");
++        assert_eq!(x.open(12), Err("devdraw: mousex in use"));
++        x.dup();
++        x.close();
++        x.record(b'm', 3, 4, 1, 0x01, 13);
++        assert_eq!(read_all(&mut x.ring).len(), 2);
++        x.close();
++        x.record(b'm', 5, 6, 0, 0, 14);
++        assert!(!x.ring.pending());
++        x.dup();
++        assert_eq!(x.opens, 0);
++        x.open(15).expect("reopen after the last close");
++    }
++
++    #[test]
++    fn mousex_open_discards_stale_records_and_queues_a_reset() {
++        let mut x = MouseX::new();
++        x.open(0).expect("open");
++        x.record(b'm', 7, 8, 4, 0x02, 1);
++        let mut head = [0u8; 10];
++        assert_eq!(x.ring.read_into(&mut head), Some(10));
++        x.close();
++        x.open(2).expect("reopen");
++        let records = read_all(&mut x.ring);
++        assert_eq!(records.len(), 1);
++        assert_eq!(&records[0][..49], &mouse_record(b'm', 7, 8, 0, 2));
++        assert_eq!(records[0][49], 0x02 | MOUSEX_RESET);
++    }
++
++    #[test]
++    fn mousex_short_reads_resume_mid_record() {
++        let mut x = MouseX::new();
++        x.open(0).expect("open");
++        read_all(&mut x.ring);
++        x.record(b'm', 1, 2, 1, 0x01, 3);
++        let mut bytes = Vec::new();
++        for size in [1usize, 48, 4, 100] {
++            let mut chunk = vec![0u8; size];
++            let n = x.ring.read_into(&mut chunk).expect("partial record");
++            bytes.extend_from_slice(&chunk[..n]);
++        }
++        assert_eq!(bytes.len(), MOUSEX_RECORD);
++        assert_eq!(&bytes[..49], &mouse_record(b'm', 1, 2, 1, 3));
++        assert_eq!(bytes[49], 0x01);
++        assert_eq!(x.ring.read_into(&mut [0u8; 8]), None);
++    }
++
++    #[test]
++    fn mousex_sequence_wraps_and_overflow_resets_with_a_gap() {
++        let mut x = MouseX::new();
++        x.ring.msec = u32::MAX;
++        x.open(0).expect("open");
++        x.record(b'm', 0, 0, 0, 0, 1);
++        let seqs: Vec<u32> = read_all(&mut x.ring).iter().map(seq).collect();
++        assert_eq!(seqs, [u32::MAX, 0]);
++        x.record(b'r', 800, 600, 0, 0, 2);
++        for n in 0..300 {
++            x.record(b'm', n, n, 1, 0x04, 3);
++        }
++        let records = read_all(&mut x.ring);
++        let reset = records.iter().rposition(|r| r[49] & MOUSEX_RESET != 0).expect("reset");
++        assert_eq!(seq(&records[reset]), 1 + 256);
++        assert_eq!(&records[reset][..49], &mouse_record(b'm', 255, 255, 0, 3));
++        assert_eq!(records[reset + 1][0], b'r');
++        assert_eq!(seq(&records[reset + 1]), 258);
++        assert_eq!(seq(records.last().expect("newest")), 1 + 300 + 2);
++        assert!(records.windows(2).skip(reset + 1).all(|w| seq(&w[1]) == seq(&w[0]) + 1));
++    }
++
++    #[test]
++    fn resize_reaches_both_mouse_rings() {
++        MOUSEX.lock(&LockNode::new()).open(0).expect("open");
++        read_mousex_all();
++        push_resize_mouse(800, 600);
++        let legacy = read_all(&mut MOUSE.lock(&LockNode::new()));
++        assert_eq!(&legacy.last().expect("legacy r")[..25], &mouse_record(b'r', 800, 600, 0, 0)[..25]);
++        let ext = read_mousex_all();
++        assert_eq!(&ext[0][..25], &legacy.last().expect("legacy r")[..25]);
++        MOUSEX.lock(&LockNode::new()).close();
++    }
++
++    fn read_mousex_all() -> Vec<[u8; MOUSEX_RECORD]> {
++        read_all(&mut MOUSEX.lock(&LockNode::new()).ring)
++    }
++
+     #[test]
+     fn new_control_record_is_144_bytes_and_new_accepts_draw_writes() {
+         let mut device = DrawDevice::with_screen(1024, 768);
+diff --git a/port/src/virtio.rs b/port/src/virtio.rs
+index 25812556..04877a72 100644
+--- a/port/src/virtio.rs
++++ b/port/src/virtio.rs
+@@ -1919,30 +1919,54 @@ impl<M: RingMem> InputQueues<M> {
+     }
+ }
+ 
++pub const MOD_CTRL: u8 = 1 << 0;
++pub const MOD_ALT: u8 = 1 << 1;
++pub const MOD_SHIFT: u8 = 1 << 2;
++pub const MOD_META: u8 = 1 << 3;
++
++// Down-mask bit per physical modifier: L/R Ctrl, Alt, Shift, Meta.
++const MODIFIER_KEYS: [u16; 8] = [29, 97, 56, 100, 42, 54, 125, 126];
++
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct EvdevKeymap {
+-    shift: bool,
+-    ctrl: bool,
+-    alt: bool,
++    down: u8,
+ }
+ 
+ impl EvdevKeymap {
+     pub const fn new() -> Self {
+-        Self { shift: false, ctrl: false, alt: false }
++        Self { down: 0 }
++    }
++
++    pub fn reset(&mut self) {
++        self.down = 0;
++    }
++
++    /// The modifier snapshot: bit 0 Ctrl, 1 Alt, 2 Shift, 3 Meta.
++    pub fn mods(&self) -> u8 {
++        (0..4).fold(0, |mods, pair| {
++            if self.down & (0b11 << (2 * pair)) != 0 { mods | (1 << pair) } else { mods }
++        })
+     }
+ 
+     pub fn map(&mut self, event: InputEvent) -> Option<char> {
++        if event.typ == 0 && event.code == SYN_DROPPED {
++            self.reset();
++        }
+         if event.typ != 1 {
+             return None;
+         }
+         let down = event.value != 0;
+-        match event.code {
+-            42 | 54 => self.shift = down,
+-            29 | 97 => self.ctrl = down,
+-            56 | 100 => self.alt = down,
+-            _ => {}
++        if let Some(bit) = MODIFIER_KEYS.iter().position(|&code| code == event.code) {
++            match event.value {
++                0 => self.down &= !(1 << bit),
++                1 => self.down |= 1 << bit,
++                _ => {}
++            }
+         }
+-        if !down || self.alt {
++        let mods = self.mods();
++        let shift = mods & MOD_SHIFT != 0;
++        let ctrl = mods & MOD_CTRL != 0;
++        if !down || mods & MOD_ALT != 0 {
+             return None;
+         }
+         let ordinary = match event.code {
+@@ -1956,22 +1980,22 @@ impl EvdevKeymap {
+                 const PLAIN: &[u8; 10] = b"1234567890";
+                 const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
+                 let at = usize::from(event.code - 2);
+-                (if self.shift { SHIFTED[at] } else { PLAIN[at] }) as char
++                (if shift { SHIFTED[at] } else { PLAIN[at] }) as char
+             }
+             16..=25 => {
+                 const PLAIN: &[u8; 10] = b"qwertyuiop";
+                 let ch = PLAIN[usize::from(event.code - 16)] as char;
+-                if self.shift { ch.to_ascii_uppercase() } else { ch }
++                if shift { ch.to_ascii_uppercase() } else { ch }
+             }
+             30..=38 => {
+                 const PLAIN: &[u8; 9] = b"asdfghjkl";
+                 let ch = PLAIN[usize::from(event.code - 30)] as char;
+-                if self.shift { ch.to_ascii_uppercase() } else { ch }
++                if shift { ch.to_ascii_uppercase() } else { ch }
+             }
+             46 => {
+-                if self.ctrl {
++                if ctrl {
+                     '\x03'
+-                } else if self.shift {
++                } else if shift {
+                     'C'
+                 } else {
+                     'c'
+@@ -1980,80 +2004,80 @@ impl EvdevKeymap {
+             44..=50 => {
+                 const PLAIN: &[u8; 7] = b"zxcvbnm";
+                 let ch = PLAIN[usize::from(event.code - 44)] as char;
+-                if self.shift { ch.to_ascii_uppercase() } else { ch }
++                if shift { ch.to_ascii_uppercase() } else { ch }
+             }
+             12 => {
+-                if self.shift {
++                if shift {
+                     '_'
+                 } else {
+                     '-'
+                 }
+             }
+             13 => {
+-                if self.shift {
++                if shift {
+                     '+'
+                 } else {
+                     '='
+                 }
+             }
+             26 => {
+-                if self.shift {
++                if shift {
+                     '{'
+                 } else {
+                     '['
+                 }
+             }
+             27 => {
+-                if self.shift {
++                if shift {
+                     '}'
+                 } else {
+                     ']'
+                 }
+             }
+             39 => {
+-                if self.shift {
++                if shift {
+                     ':'
+                 } else {
+                     ';'
+                 }
+             }
+             40 => {
+-                if self.shift {
++                if shift {
+                     '"'
+                 } else {
+                     '\''
+                 }
+             }
+             41 => {
+-                if self.shift {
++                if shift {
+                     '~'
+                 } else {
+                     '`'
+                 }
+             }
+             43 => {
+-                if self.shift {
++                if shift {
+                     '|'
+                 } else {
+                     '\\'
+                 }
+             }
+             51 => {
+-                if self.shift {
++                if shift {
+                     '<'
+                 } else {
+                     ','
+                 }
+             }
+             52 => {
+-                if self.shift {
++                if shift {
+                     '>'
+                 } else {
+                     '.'
+                 }
+             }
+             53 => {
+-                if self.shift {
++                if shift {
+                     '?'
+                 } else {
+                     '/'
+@@ -2061,40 +2085,296 @@ impl EvdevKeymap {
+             }
+             _ => return None,
+         };
+-        if self.ctrl && ordinary.is_ascii_alphabetic() {
++        if ctrl && ordinary.is_ascii_alphabetic() {
+             return Some(((ordinary as u8) & 0x1f) as char);
+         }
+         Some(ordinary)
+     }
+ }
+ 
++const EV_SYN: u16 = 0;
++const EV_KEY: u16 = 1;
++const EV_REL: u16 = 2;
++const EV_ABS: u16 = 3;
++const SYN_REPORT: u16 = 0;
++const SYN_DROPPED: u16 = 3;
++const REL_WHEEL: u16 = 8;
++const REL_WHEEL_HI_RES: u16 = 11;
++const WHEEL_UNITS: i64 = 120;
++/// Detents emitted per SYN frame; any excess is discarded, not replayed.
++pub const MAX_WHEEL_DETENTS: i64 = 16;
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct TabletState {
+     pub x: i32,
+     pub y: i32,
+     pub buttons: i32,
++    moved: bool,
++    wheel: i64,
++    frame_coarse: i64,
++    frame_hires: i64,
++    frame_has_hires: bool,
+ }
+ 
+ impl TabletState {
+     pub const fn new() -> Self {
+-        Self { x: 0, y: 0, buttons: 0 }
++        Self {
++            x: 0,
++            y: 0,
++            buttons: 0,
++            moved: false,
++            wheel: 0,
++            frame_coarse: 0,
++            frame_hires: 0,
++            frame_has_hires: false,
++        }
+     }
+ 
+-    pub fn apply(&mut self, event: InputEvent, width: u32, height: u32) -> bool {
++    /// Apply one event; button changes and wheel detents (at `SYN_REPORT`)
++    /// emit `(x, y, buttons)` at once, motion waits for `flush_motion`.
++    pub fn apply(
++        &mut self,
++        event: InputEvent,
++        width: u32,
++        height: u32,
++        emit: &mut impl FnMut(i32, i32, i32),
++    ) {
+         let scale = |value: i32, extent: u32| {
+             let value = value.clamp(0, 32767) as i64;
+             ((value * i64::from(extent.saturating_sub(1)) + 16383) / 32767) as i32
+         };
+-        match (event.typ, event.code) {
+-            (3, 0) => self.x = scale(event.value, width),
+-            (3, 1) => self.y = scale(event.value, height),
+-            (1, 0x110) => self.buttons = (self.buttons & !1) | i32::from(event.value != 0),
+-            (1, 0x111) => self.buttons = (self.buttons & !4) | if event.value != 0 { 4 } else { 0 },
+-            (1, 0x112) => self.buttons = (self.buttons & !2) | if event.value != 0 { 2 } else { 0 },
+-            _ => return false,
++        let bit = match (event.typ, event.code) {
++            (EV_ABS, 0) => {
++                self.x = scale(event.value, width);
++                self.moved = true;
++                return;
++            }
++            (EV_ABS, 1) => {
++                self.y = scale(event.value, height);
++                self.moved = true;
++                return;
++            }
++            (EV_REL, REL_WHEEL) => {
++                self.frame_coarse = self.frame_coarse.saturating_add(i64::from(event.value));
++                return;
++            }
++            (EV_REL, REL_WHEEL_HI_RES) => {
++                self.frame_hires = self.frame_hires.saturating_add(i64::from(event.value));
++                self.frame_has_hires = true;
++                return;
++            }
++            (EV_SYN, SYN_REPORT) => return self.end_frame(emit),
++            (EV_SYN, SYN_DROPPED) => return self.drop_frame(),
++            (EV_KEY, 0x110) => 1,
++            (EV_KEY, 0x111) => 4,
++            (EV_KEY, 0x112) => 2,
++            _ => return,
++        };
++        let buttons = if event.value != 0 { self.buttons | bit } else { self.buttons & !bit };
++        if buttons == self.buttons {
++            self.moved = true;
++            return;
++        }
++        self.buttons = buttons;
++        self.moved = false;
++        emit(self.x, self.y, self.buttons);
++    }
++
++    pub fn flush_motion(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
++        if core::mem::take(&mut self.moved) {
++            emit(self.x, self.y, self.buttons);
+         }
+-        true
+     }
++
++    fn drop_frame(&mut self) {
++        self.frame_coarse = 0;
++        self.frame_hires = 0;
++        self.frame_has_hires = false;
++    }
++
++    // Hi-res units win over coarse ticks in the same frame; residue carries.
++    fn end_frame(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
++        let units = if self.frame_has_hires {
++            self.frame_hires
++        } else {
++            self.frame_coarse.saturating_mul(WHEEL_UNITS)
++        };
++        self.drop_frame();
++        let limit = MAX_WHEEL_DETENTS * WHEEL_UNITS;
++        self.wheel = self.wheel.saturating_add(units).clamp(-limit, limit);
++        let detents = self.wheel / WHEEL_UNITS;
++        self.wheel -= detents * WHEEL_UNITS;
++        let pulse = if detents > 0 { 8 } else { 16 };
++        for _ in 0..detents.unsigned_abs() {
++            emit(self.x, self.y, self.buttons | pulse);
++            emit(self.x, self.y, self.buttons);
++            self.moved = false;
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct MouseSample {
++    pub x: i32,
++    pub y: i32,
++    pub buttons: i32,
++    pub mods: u8,
++}
++
++pub trait InputSource {
++    fn next_event(&mut self) -> Result<Option<InputEvent>>;
++}
++
++impl<M: RingMem> InputSource for InputQueues<M> {
++    fn next_event(&mut self) -> Result<Option<InputEvent>> {
++        self.poll()
++    }
++}
++
++/// Events taken from each queue per pump round.
++pub const PUMP_ROUND_EVENTS: usize = 64;
++const RUNE_FIFO: usize = 256;
++
++/// The serialized keyboard+tablet pump: per round the keyboard drains
++/// first, so every tablet sample carries the modifiers known at that point.
++pub struct InputPump {
++    pub keymap: EvdevKeymap,
++    pub tablet: TabletState,
++    runes: [char; RUNE_FIFO],
++    head: usize,
++    len: usize,
++    pub dropped_runes: u64,
++    width: u32,
++    height: u32,
++}
++
++impl Default for InputPump {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl InputPump {
++    pub const fn new() -> Self {
++        Self {
++            keymap: EvdevKeymap::new(),
++            tablet: TabletState::new(),
++            runes: ['\0'; RUNE_FIFO],
++            head: 0,
++            len: 0,
++            dropped_runes: 0,
++            width: 1024,
++            height: 768,
++        }
++    }
++
++    pub fn set_screen(&mut self, width: u32, height: u32) {
++        (self.width, self.height) = (width, height);
++    }
++
++    pub fn runes_pending(&self) -> bool {
++        self.len != 0
++    }
++
++    fn push_rune(&mut self, ch: char) {
++        if self.len == RUNE_FIFO {
++            self.head = (self.head + 1) % RUNE_FIFO;
++            self.len -= 1;
++            self.dropped_runes += 1;
++        }
++        self.runes[(self.head + self.len) % RUNE_FIFO] = ch;
++        self.len += 1;
++    }
++
++    /// Pop whole UTF-8 runes into `out`; returns the bytes written.
++    pub fn pop_utf8(&mut self, out: &mut [u8]) -> usize {
++        let mut used = 0;
++        while self.len != 0 {
++            let mut encoded = [0u8; 4];
++            let bytes = self.runes[self.head].encode_utf8(&mut encoded).as_bytes();
++            if used + bytes.len() > out.len() {
++                break;
++            }
++            out[used..used + bytes.len()].copy_from_slice(bytes);
++            used += bytes.len();
++            self.head = (self.head + 1) % RUNE_FIFO;
++            self.len -= 1;
++        }
++        used
++    }
++
++    /// One bounded round: keyboard first, then the tablet.  No allocation.
++    pub fn round(
++        &mut self,
++        keyboard: Option<&mut impl InputSource>,
++        tablet: Option<&mut impl InputSource>,
++        emit: &mut impl FnMut(MouseSample),
++    ) -> Result<()> {
++        let mut result = Ok(());
++        if let Some(keyboard) = keyboard {
++            for _ in 0..PUMP_ROUND_EVENTS {
++                match keyboard.next_event() {
++                    Ok(Some(event)) => {
++                        if let Some(ch) = self.keymap.map(event) {
++                            self.push_rune(ch);
++                        }
++                    }
++                    Ok(None) => break,
++                    Err(error) => {
++                        self.keymap.reset();
++                        result = Err(error);
++                        break;
++                    }
++                }
++            }
++        }
++        if let Some(source) = tablet {
++            let mods = self.keymap.mods();
++            let (width, height) = (self.width, self.height);
++            let mut out = |x, y, buttons| emit(MouseSample { x, y, buttons, mods });
++            for _ in 0..PUMP_ROUND_EVENTS {
++                match source.next_event() {
++                    Ok(Some(event)) => self.tablet.apply(event, width, height, &mut out),
++                    Ok(None) => break,
++                    Err(error) => {
++                        result = result.and(Err(error));
++                        break;
++                    }
++                }
++            }
++            self.tablet.flush_motion(&mut out);
++        }
++        result
++    }
++}
++
++pub const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
++const KEY_A: usize = 30;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InputRole {
++    Keyboard,
++    Pointer,
++    Unknown,
++}
++
++/// Classify a virtio-input device from its config-space `EV_BITS`.
++pub fn input_role(cfg: &impl CommonCfg) -> InputRole {
++    let select = |ev: u16| {
++        cfg.write8(0, VIRTIO_INPUT_CFG_EV_BITS);
++        cfg.write8(1, ev as u8);
++        usize::from(cfg.read8(2))
++    };
++    let role = if select(EV_ABS) != 0 || select(EV_REL) != 0 {
++        InputRole::Pointer
++    } else if KEY_A / 8 < select(EV_KEY) && cfg.read8(8 + KEY_A / 8) & (1 << (KEY_A % 8)) != 0 {
++        InputRole::Keyboard
++    } else {
++        InputRole::Unknown
++    };
++    cfg.write8(0, 0);
++    cfg.write8(1, 0);
++    role
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/port/src/virtio_input_tests.rs b/port/src/virtio_input_tests.rs
+index 10b285ca..2f44e2a2 100644
+--- a/port/src/virtio_input_tests.rs
++++ b/port/src/virtio_input_tests.rs
+@@ -1,8 +1,13 @@
+ use core::sync::atomic::Ordering;
+ use std::cell::RefCell;
++use std::collections::VecDeque;
+ use std::rc::Rc;
+ 
+-use crate::virtio::{EvdevKeymap, InputEvent, InputQueue, InputQueues, RingMem, TabletState};
++use crate::virtio::{
++    CommonCfg, EvdevKeymap, InputEvent, InputPump, InputQueue, InputQueues, InputRole, InputSource,
++    MAX_WHEEL_DETENTS, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, MouseSample, RingMem, TabletState,
++    input_role,
++};
+ 
+ #[derive(Clone)]
+ struct Mem(Rc<RefCell<Vec<u8>>>);
+@@ -64,7 +69,6 @@ fn event_queue_reaps_decodes_and_reposts() {
+ #[test]
+ fn evdev_keys_honor_shift_control_and_release() {
+     let mut map = EvdevKeymap::default();
+-    let key = |code, value| InputEvent { typ: 1, code, value };
+     assert_eq!(map.map(key(30, 1)), Some('a'));
+     assert_eq!(map.map(key(30, 0)), None);
+     map.map(key(42, 1));
+@@ -86,13 +90,261 @@ fn evdev_keys_honor_shift_control_and_release() {
+ #[test]
+ fn tablet_scales_absolute_axes_and_plan9_buttons() {
+     let mut tablet = TabletState::default();
+-    assert!(tablet.apply(InputEvent { typ: 3, code: 0, value: 32767 }, 1280, 800));
+-    assert!(tablet.apply(InputEvent { typ: 3, code: 1, value: 16384 }, 1280, 800));
+-    assert!(tablet.apply(InputEvent { typ: 1, code: 0x110, value: 1 }, 1280, 800));
+-    assert!(tablet.apply(InputEvent { typ: 1, code: 0x111, value: 1 }, 1280, 800));
++    let mut out = Vec::new();
++    let mut emit = |x, y, b| out.push((x, y, b));
++    tablet.apply(InputEvent { typ: 3, code: 0, value: 32767 }, 1280, 800, &mut emit);
++    tablet.apply(InputEvent { typ: 3, code: 1, value: 16384 }, 1280, 800, &mut emit);
++    tablet.apply(InputEvent { typ: 1, code: 0x110, value: 1 }, 1280, 800, &mut emit);
++    tablet.apply(InputEvent { typ: 1, code: 0x111, value: 1 }, 1280, 800, &mut emit);
+     assert_eq!((tablet.x, tablet.y, tablet.buttons), (1279, 400, 5));
+-    tablet.apply(InputEvent { typ: 1, code: 0x110, value: 0 }, 1280, 800);
++    tablet.apply(InputEvent { typ: 1, code: 0x110, value: 0 }, 1280, 800, &mut emit);
+     assert_eq!(tablet.buttons, 4);
+-    tablet.apply(InputEvent { typ: 3, code: 0, value: -1 }, 1280, 800);
++    tablet.apply(InputEvent { typ: 3, code: 0, value: -1 }, 1280, 800, &mut emit);
+     assert_eq!(tablet.x, 0);
++    assert_eq!(out, [(1279, 400, 1), (1279, 400, 5), (1279, 400, 4)]);
++}
++
++fn key(code: u16, value: i32) -> InputEvent {
++    InputEvent { typ: 1, code, value }
++}
++
++const SYN: InputEvent = InputEvent { typ: 0, code: 0, value: 0 };
++
++fn wheel(value: i32) -> InputEvent {
++    InputEvent { typ: 2, code: 8, value }
++}
++
++fn hires(value: i32) -> InputEvent {
++    InputEvent { typ: 2, code: 11, value }
++}
++
++fn run_tablet(tablet: &mut TabletState, events: &[InputEvent]) -> Vec<(i32, i32, i32)> {
++    let mut out = Vec::new();
++    let mut emit = |x, y, b| out.push((x, y, b));
++    for &event in events {
++        tablet.apply(event, 1024, 768, &mut emit);
++    }
++    tablet.flush_motion(&mut emit);
++    out
++}
++
++#[test]
++fn evdev_left_right_modifiers_release_independently() {
++    let mut map = EvdevKeymap::default();
++    map.map(key(42, 1));
++    map.map(key(54, 1));
++    map.map(key(54, 0));
++    assert_eq!(map.map(key(30, 1)), Some('A'));
++    map.map(key(29, 1));
++    map.map(key(97, 1));
++    map.map(key(29, 0));
++    assert_eq!(map.map(key(46, 1)), Some('\x03'));
++    assert_eq!(map.mods(), MOD_CTRL | MOD_SHIFT);
++    map.map(key(97, 0));
++    map.map(key(42, 0));
++    assert_eq!(map.mods(), 0);
++    assert_eq!(map.map(key(30, 1)), Some('a'));
++}
++
++#[test]
++fn evdev_meta_alt_repeats_and_reset() {
++    let mut map = EvdevKeymap::default();
++    assert_eq!(map.map(key(125, 1)), None);
++    assert_eq!(map.mods(), MOD_META);
++    assert_eq!(map.map(key(30, 1)), Some('a'));
++    map.map(key(126, 1));
++    map.map(key(125, 0));
++    assert_eq!(map.mods(), MOD_META);
++    map.map(key(100, 1));
++    assert_eq!(map.mods(), MOD_META | MOD_ALT);
++    assert_eq!(map.map(key(30, 1)), None);
++    // A repeat neither presses nor releases a modifier, but still repeats a rune.
++    map.map(key(100, 0));
++    map.map(key(42, 2));
++    assert_eq!(map.mods(), MOD_META);
++    assert_eq!(map.map(key(30, 2)), Some('a'));
++    map.map(key(42, 1));
++    map.map(key(42, 2));
++    assert_eq!(map.mods(), MOD_META | MOD_SHIFT);
++    map.reset();
++    assert_eq!(map.mods(), 0);
++    map.map(key(29, 1));
++    map.map(InputEvent { typ: 0, code: 3, value: 0 });
++    assert_eq!(map.mods(), 0);
++}
++
++#[test]
++fn wheel_detents_pulse_up_and_down_around_the_held_mask() {
++    let mut tablet = TabletState::default();
++    assert_eq!(run_tablet(&mut tablet, &[wheel(1), SYN]), [(0, 0, 8), (0, 0, 0)]);
++    assert_eq!(run_tablet(&mut tablet, &[wheel(-1), SYN]), [(0, 0, 16), (0, 0, 0)]);
++    run_tablet(&mut tablet, &[key(0x110, 1), SYN]);
++    let three = run_tablet(&mut tablet, &[wheel(-3), SYN]);
++    assert_eq!(three, [(0, 0, 17), (0, 0, 1), (0, 0, 17), (0, 0, 1), (0, 0, 17), (0, 0, 1)]);
++    let up = run_tablet(&mut tablet, &[wheel(3), SYN]);
++    assert_eq!(up, [(0, 0, 9), (0, 0, 1), (0, 0, 9), (0, 0, 1), (0, 0, 9), (0, 0, 1)]);
++}
++
++#[test]
++fn wheel_waits_for_syn_and_drops_a_dropped_frame() {
++    let mut tablet = TabletState::default();
++    assert!(run_tablet(&mut tablet, &[wheel(1)]).is_empty());
++    assert_eq!(run_tablet(&mut tablet, &[SYN]), [(0, 0, 8), (0, 0, 0)]);
++    let dropped = [wheel(2), InputEvent { typ: 0, code: 3, value: 0 }, SYN];
++    assert!(run_tablet(&mut tablet, &dropped).is_empty());
++}
++
++#[test]
++fn wheel_hi_res_carries_residue_and_suppresses_coarse_ticks() {
++    let mut tablet = TabletState::default();
++    assert!(run_tablet(&mut tablet, &[hires(60), SYN]).is_empty());
++    assert_eq!(run_tablet(&mut tablet, &[hires(60), SYN]), [(0, 0, 8), (0, 0, 0)]);
++    assert_eq!(run_tablet(&mut tablet, &[hires(120), wheel(1), SYN]).len(), 2);
++    assert_eq!(run_tablet(&mut tablet, &[wheel(1), hires(-120), SYN]), [(0, 0, 16), (0, 0, 0)]);
++    assert!(run_tablet(&mut tablet, &[hires(-90), SYN]).is_empty());
++    assert!(run_tablet(&mut tablet, &[hires(60), SYN]).is_empty());
++    assert_eq!(run_tablet(&mut tablet, &[hires(-90), SYN]), [(0, 0, 16), (0, 0, 0)]);
++}
++
++#[test]
++fn wheel_extremes_are_bounded_without_overflow() {
++    let mut tablet = TabletState::default();
++    let down = run_tablet(&mut tablet, &[wheel(i32::MIN), SYN]);
++    assert_eq!(down.len() as i64, 2 * MAX_WHEEL_DETENTS);
++    assert!(down.iter().step_by(2).all(|&(_, _, b)| b == 16));
++    let up = run_tablet(&mut tablet, &[wheel(i32::MAX), wheel(i32::MAX), SYN]);
++    assert_eq!(up.len() as i64, 2 * MAX_WHEEL_DETENTS);
++    assert!(run_tablet(&mut tablet, &[SYN]).is_empty());
++    let hi = run_tablet(&mut tablet, &[hires(i32::MIN), SYN]);
++    assert_eq!(hi.len() as i64, 2 * MAX_WHEEL_DETENTS);
++}
++
++#[test]
++fn legacy_qemu_trace_is_unchanged() {
++    // Motion, click and release frames as QEMU's tablet sends them.
++    let abs = |code, value| InputEvent { typ: 3, code, value };
++    let mut tablet = TabletState::default();
++    let trace = [
++        abs(0, 16384),
++        abs(1, 16384),
++        SYN,
++        abs(0, 32767),
++        SYN,
++        key(0x110, 1),
++        SYN,
++        abs(1, 0),
++        SYN,
++        key(0x110, 0),
++        SYN,
++        abs(0, 0),
++        SYN,
++    ];
++    assert_eq!(run_tablet(&mut tablet, &trace), [(1023, 384, 1), (1023, 0, 0), (0, 0, 0)]);
++    assert!(run_tablet(&mut tablet, &[]).is_empty());
++}
++
++struct Fake(VecDeque<InputEvent>);
++
++impl InputSource for Fake {
++    fn next_event(&mut self) -> crate::Result<Option<InputEvent>> {
++        Ok(self.0.pop_front())
++    }
++}
++
++fn pump(p: &mut InputPump, kbd: &mut Fake, tab: &mut Fake) -> Vec<MouseSample> {
++    let mut out = Vec::new();
++    p.round(Some(kbd), Some(tab), &mut |s| out.push(s)).expect("round");
++    out
++}
++
++#[test]
++fn pump_samples_modifiers_keyboard_first_per_round() {
++    let mut p = InputPump::new();
++    let mut kbd = Fake(VecDeque::from([key(29, 1)]));
++    let mut tab = Fake(VecDeque::from([key(0x110, 1), SYN]));
++    let down = pump(&mut p, &mut kbd, &mut tab);
++    assert_eq!(down, [MouseSample { x: 0, y: 0, buttons: 1, mods: MOD_CTRL }]);
++    kbd.0.push_back(key(29, 0));
++    tab.0.extend([key(0x110, 0), SYN]);
++    assert_eq!(pump(&mut p, &mut kbd, &mut tab)[0].mods, 0);
++    // A whole Ctrl cycle queued before the click is sampled cannot be reordered.
++    kbd.0.extend([key(29, 1), key(29, 0)]);
++    tab.0.extend([key(0x110, 1), SYN]);
++    assert_eq!(pump(&mut p, &mut kbd, &mut tab)[0].mods, 0);
++}
++
++#[test]
++fn pump_bounds_each_round_and_keeps_runes_whole() {
++    let mut p = InputPump::new();
++    let mut kbd = Fake((0..100).map(|_| key(30, 1)).collect());
++    let mut tab = Fake((0..100).map(|_| InputEvent { typ: 3, code: 0, value: 1 }).collect());
++    assert_eq!(pump(&mut p, &mut kbd, &mut tab).len(), 1);
++    assert_eq!((kbd.0.len(), tab.0.len()), (36, 36));
++    let mut out = [0u8; 70];
++    assert_eq!(p.pop_utf8(&mut out), 64);
++    assert!(!p.runes_pending());
++    for _ in 0..5 {
++        let mut digits = Fake((0..64).map(|_| key(2, 1)).collect());
++        p.round(Some(&mut digits), None::<&mut Fake>, &mut |_| {}).expect("round");
++    }
++    assert_eq!(p.dropped_runes, 64);
++    assert_eq!(p.pop_utf8(&mut [0u8; 1024]), 256);
++}
++
++#[test]
++fn pump_runs_with_only_a_tablet() {
++    let mut p = InputPump::new();
++    let mut tab = Fake(VecDeque::from([InputEvent { typ: 3, code: 1, value: 32767 }]));
++    let mut out = Vec::new();
++    p.set_screen(640, 480);
++    p.round(None::<&mut Fake>, Some(&mut tab), &mut |s| out.push(s)).expect("round");
++    assert_eq!(out, [MouseSample { x: 0, y: 479, buttons: 0, mods: 0 }]);
++}
++
++struct FakeCfg {
++    regs: RefCell<[u8; 2]>,
++    abs: bool,
++    rel: bool,
++    keys: bool,
++}
++
++impl CommonCfg for FakeCfg {
++    fn read8(&self, off: usize) -> u8 {
++        let [select, subsel] = *self.regs.borrow();
++        let bits: &[u8] = match (select, subsel) {
++            (0x11, 1) if self.keys => &[0xff; 5],
++            (0x11, 1) => &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07],
++            (0x11, 2) if self.rel => &[0x00, 0x01],
++            (0x11, 3) if self.abs => &[0x03],
++            _ => &[],
++        };
++        match off {
++            2 => bits.len() as u8,
++            8.. => bits.get(off - 8).copied().unwrap_or(0),
++            _ => 0,
++        }
++    }
++    fn read16(&self, _: usize) -> u16 {
++        0
++    }
++    fn read32(&self, _: usize) -> u32 {
++        0
++    }
++    fn write8(&self, off: usize, v: u8) {
++        self.regs.borrow_mut()[off] = v;
++    }
++    fn write16(&self, _: usize, _: u16) {}
++    fn write32(&self, _: usize, _: u32) {}
++}
++
++#[test]
++fn ev_bits_probe_classifies_keyboard_and_tablet() {
++    let cfg = |abs, rel, keys| FakeCfg { regs: RefCell::new([0; 2]), abs, rel, keys };
++    assert_eq!(input_role(&cfg(false, false, true)), InputRole::Keyboard);
++    assert_eq!(input_role(&cfg(true, true, false)), InputRole::Pointer);
++    assert_eq!(input_role(&cfg(false, true, false)), InputRole::Pointer);
++    assert_eq!(input_role(&cfg(false, false, false)), InputRole::Unknown);
++    let probed = cfg(true, false, false);
++    input_role(&probed);
++    assert_eq!(*probed.regs.borrow(), [0, 0]);
+ }

@@ -1,0 +1,3588 @@
+case L.k2.s0.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s0.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv f88fab191d94918d
+end
+case L.k2.s0.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s1.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv b54c7d70001bbc01
+end
+case L.k2.s1.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s1.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 3e027a0e01de6f15
+end
+case L.k2.s2.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s2.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 2df8fa6e5ad122da
+end
+case L.k2.s3.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s3.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 6ebbe0bc3c924cc1
+end
+case L.k2.s3.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s4.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 587cbd24a9acf651
+end
+case L.k2.s4.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s4.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 0a98b4bece822f79
+end
+case L.k2.s5.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s5.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 9ac06c58b0c6c1f9
+end
+case L.k2.s6.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s6.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 53d5adef90b12968
+end
+case L.k2.s6.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s7.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 15bc4382b075b1be
+end
+case L.k2.s7.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case L.k2.s7.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv c7933ed21db41206
+end
+case L.clip.s0.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 1d0fbeecbd492b50
+end
+case L.clip.s0.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv c249a5e134358771
+end
+case L.clip.s1.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 228adfec7d54790d
+end
+case L.clip.s1.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 9955bde5c3b35648
+end
+case L.clip.s1.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv e7708b31b1e129e5
+end
+case L.clip.s2.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv f94e979817e6c69b
+end
+case L.clip.s2.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv da3083d9942d8ec0
+end
+case L.clip.s2.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv d3f0be55eb5bae65
+end
+case L.clip.s3.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 5532ea26ea627989
+end
+case L.clip.s3.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 5da92679c2d5a89e
+end
+case L.clip.s4.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 8b855021e0f0f230
+end
+case L.clip.s4.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3e788ec0ddf83962
+end
+case L.clip.s4.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv f13c94280dbc9985
+end
+case L.clip.s5.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case L.clip.s5.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 336c68cdfccf802d
+end
+case L.clip.s5.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 27222a2ac338ce5c
+end
+case L.clip.s6.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 7709513e0a959a3d
+end
+case L.clip.s6.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 506caa42990bd4b0
+end
+case L.clip.s7.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case L.clip.s7.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv be97572fccb8fd65
+end
+case L.clip.s7.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv d35de8c4de2fb5a8
+end
+case L.repl.s0.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 12070f1bb99bfdd9
+end
+case L.repl.s0.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv b35f0e46269b4e0c
+end
+case L.repl.s0.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv bea2dc73ab6151ac
+end
+case L.repl.s1.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv f913a2643013541d
+end
+case L.repl.s1.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv a6b7a0bb94adc9c9
+end
+case L.repl.s2.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv f440668ed7735374
+end
+case L.repl.s2.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv c9aaadfc676f13ab
+end
+case L.repl.s2.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv f061e1054d1a3e91
+end
+case L.repl.s3.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 8e661dac8c6fdd0b
+end
+case L.repl.s3.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv cf2143fef92489b9
+end
+case L.repl.s3.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv ba8ed573555260d2
+end
+case L.repl.s4.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 0486707acb9ebdc8
+end
+case L.repl.s4.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 2e18ed411be05bdc
+end
+case L.repl.s5.r0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 38e19d836161f2fd
+end
+case L.repl.s5.r1.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 9fe531c8dd05e72d
+end
+case L.repl.s5.r7.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv b819974edc274891
+end
+case L.repl.s6.r0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 12d92ea2fb8fdbe5
+end
+case L.repl.s6.r3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv f05b6690912d766d
+end
+case L.repl.s6.r7.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv eb173785339a515b
+end
+case L.repl.s7.r1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 77cf7f78c1524174
+end
+case L.repl.s7.r3.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv a0a6a04029fac0da
+end
+case P.k2.k0.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k0.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k0.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k0.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k1.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k1.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k1.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k2.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv de33e7aaebda410f
+end
+case P.k2.k2.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 08964c924fe81037
+end
+case p.k2.k2.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k3.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k3.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k3.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k3.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k4.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k4.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k4.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k5.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k5.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k5.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k6.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k6.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k6.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k6.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k7.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.k2.k7.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case p.k2.k7.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case P.clip.k0.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 85487cb6b9b65c23
+end
+case P.clip.k0.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 85487cb6b9b65c23
+end
+case p.clip.k0.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv b088ca8c814a68a8
+end
+case P.clip.k1.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 04c42c47893fbca5
+end
+case P.clip.k1.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 04c42c47893fbca5
+end
+case p.clip.k1.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 1dc656ff63eca15c
+end
+case p.clip.k1.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 2211dc54aec86c61
+end
+case P.clip.k2.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv bc64a7f8b686d785
+end
+case P.clip.k2.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 20095d6b0c3feea5
+end
+case p.clip.k2.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv e51b3a9247417274
+end
+case P.clip.k3.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case P.clip.k3.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case p.clip.k3.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case P.clip.k4.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case P.clip.k4.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case p.clip.k4.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 0d9595a0731e1e19
+end
+case p.clip.k4.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 0f15b4ef4670c548
+end
+case P.clip.k5.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case P.clip.k5.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case p.clip.k5.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 5c9bf91c2035e80c
+end
+case P.clip.k6.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 386b1c8d178a8dbd
+end
+case P.clip.k6.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 386b1c8d178a8dbd
+end
+case p.clip.k6.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 6ddcdf9738be57c5
+end
+case P.clip.k7.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case P.clip.k7.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case p.clip.k7.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 9cee9007c0309a9c
+end
+case p.clip.k7.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 583721814bb215e4
+end
+case P.repl.k0.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 24efb221ea8f9d85
+end
+case P.repl.k0.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 24efb221ea8f9d85
+end
+case p.repl.k0.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 459681c940a49bd8
+end
+case P.repl.k1.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv fa9352d4491b4595
+end
+case P.repl.k1.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv fa9352d4491b4595
+end
+case p.repl.k1.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 950fbdbec80f4c01
+end
+case P.repl.k2.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 653c67bb9ec4ec3c
+end
+case P.repl.k2.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv cc09a93e40698d29
+end
+case p.repl.k2.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv c7713b232acef155
+end
+case p.repl.k2.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 1663d7c403efa8d1
+end
+case P.repl.k3.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case P.repl.k3.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case p.repl.k3.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case P.repl.k4.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case P.repl.k4.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case p.repl.k4.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 40f07b391a0a1298
+end
+case P.repl.k5.w255.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case P.repl.k5.w0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case p.repl.k5.r0.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv d5a227ce36f15e74
+end
+case p.repl.k5.r6.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3c11cb8aac9c9895
+end
+case P.repl.k6.w1.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 68d0f43af0356cc5
+end
+case P.repl.k6.w3.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 68d0f43af0356cc5
+end
+case p.repl.k6.r3.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv fae1e98eb1869d95
+end
+case P.repl.k7.w255.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case P.repl.k7.w0.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case p.repl.k7.r1.src2
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 7c8368dedd14e261
+end
+case e.k2.c32_30.a25.b14.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c32_30.a25.b14.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case E.k2.c32_30.a25.b14.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c10_10.a0.b0.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case E.k2.c10_10.a0.b0.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c32_32.a1.b1.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c32_32.a1.b1.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case E.k2.c32_32.a1.b1.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c5_60.a40.b3.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case E.k2.c5_60.a40.b3.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c32_32.a0.b20.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c32_32.a0.b20.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case E.k2.c32_32.a0.b20.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.k2.c32_32.a200.b200.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case E.k2.c32_32.a200.b200.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case arc.e.k2.a0.p90.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case arc.e.k2.a-45.p90.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case arc.e.k2.a0.p360.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case arc.e.k2.a10.p0.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case e.clip.c32_30.a25.b14.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv c49c23bb4b05f110
+end
+case E.clip.c32_30.a25.b14.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv f791c952cecee634
+end
+case e.clip.c10_10.a0.b0.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 0694240ae90421dc
+end
+case e.clip.c10_10.a0.b0.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 5bd43ef5a637ca6d
+end
+case E.clip.c10_10.a0.b0.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 0694240ae90421dc
+end
+case e.clip.c32_32.a1.b1.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 533e561819c34724
+end
+case E.clip.c32_32.a1.b1.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv bbfa798e3427c244
+end
+case e.clip.c5_60.a40.b3.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case e.clip.c5_60.a40.b3.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv dfc5e237f790dabd
+end
+case E.clip.c5_60.a40.b3.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case e.clip.c32_32.a0.b20.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv e97ae873f6b1e844
+end
+case E.clip.c32_32.a0.b20.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 45659595fe52979c
+end
+case e.clip.c32_32.a200.b200.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case e.clip.c32_32.a200.b200.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 3a488ca6bd3da325
+end
+case E.clip.c32_32.a200.b200.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv b684d344d0aee325
+end
+case arc.e.clip.a30.p200.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 0e76f370f8523ae5
+end
+case arc.e.clip.a350.p400.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv a2063658a02a0e45
+end
+case arc.e.clip.a90.p-90.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv b361349c1d1d8025
+end
+case e.repl.c32_30.a25.b14.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 088f5785d75e3488
+end
+case e.repl.c32_30.a25.b14.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 63864eda44bf1778
+end
+case E.repl.c32_30.a25.b14.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 65e82b1816f17478
+end
+case e.repl.c10_10.a0.b0.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 8180afeb16991f84
+end
+case E.repl.c10_10.a0.b0.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 0694240ae90421dc
+end
+case e.repl.c32_32.a1.b1.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv ab2cf034aefd2ae5
+end
+case e.repl.c32_32.a1.b1.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv cd937747af5f46a4
+end
+case E.repl.c32_32.a1.b1.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv bbfa798e3427c244
+end
+case e.repl.c5_60.a40.b3.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 382c7d85571710f5
+end
+case E.repl.c5_60.a40.b3.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3b49a0d5285f98ad
+end
+case e.repl.c32_32.a0.b20.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 45659595fe52979c
+end
+case e.repl.c32_32.a0.b20.t4.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv a9645ca1ed010d3c
+end
+case E.repl.c32_32.a0.b20.t3.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 45659595fe52979c
+end
+case e.repl.c32_32.a200.b200.t1.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case E.repl.c32_32.a200.b200.t0.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 6d7c8df0bcf79295
+end
+case arc.e.repl.a0.p90.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 610c83fe27ec0025
+end
+case arc.e.repl.a-45.p90.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case arc.e.repl.a0.p360.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 7aa2d411f9c52c45
+end
+case arc.e.repl.a10.p0.t0
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 3a488ca6bd3da325
+end
+case s.k2.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case x.k2.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv e3938fde235c6129
+end
+case s.k2.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv fa0cad9ad57fb725
+end
+case x.k2.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv e3938fde235c6129
+end
+case s.k2.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 31157101b3e8dc31
+end
+case x.k2.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 82eb0a508a25cb09
+end
+case s.k2.src3.op8
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv 8e5fb59e8b9412a1
+end
+case x.k2.src3.op8
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 k2 r 0 0 64 64 clipr 0 0 64 64 repl 0 n 1024 fnv e3938fde235c6129
+end
+case s.clip.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 2221e435220cfb05
+end
+case x.clip.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv b0a1c726728ab285
+end
+case s.clip.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 4bacf9fb35e3bc6d
+end
+case x.clip.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv e5eb761a3d08c925
+end
+case s.clip.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 6aafa39f4e79b52d
+end
+case x.clip.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv d2909edee8b55a79
+end
+case s.clip.src3.op8
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv e62ae173cd3530e5
+end
+case x.clip.src3.op8
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr 5 7 50 55 repl 0 n 16384 fnv 7f528cc111bafd5d
+end
+case s.repl.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 2221e435220cfb05
+end
+case x.repl.src2.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv b0a1c726728ab285
+end
+case s.repl.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 4bacf9fb35e3bc6d
+end
+case x.repl.src3.op11
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv e5eb761a3d08c925
+end
+case s.repl.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 6aafa39f4e79b52d
+end
+case x.repl.src5.op10
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv d2909edee8b55a79
+end
+case s.repl.src3.op8
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv e62ae173cd3530e5
+end
+case x.repl.src3.op8
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+r OK
+img 9 r8g8b8a8 r 0 0 64 64 clipr -9 3 40 60 repl 1 n 16384 fnv 7f528cc111bafd5d
+end

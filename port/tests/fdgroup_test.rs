@@ -347,3 +347,79 @@ fn fd_group_drain_all_empties_every_slot() {
     // alloc lands at slot 0).
     assert_eq!(g.alloc_lowest(cons_chan()), Some(0), "the drained group is reusable");
 }
+
+/// An open (COPEN) plain chan — the shape a funnel open installs.
+fn open_cons_chan() -> Chan {
+    let mut c = cons_chan();
+    c.mark_open();
+    c
+}
+
+/// Advance `fd`'s offset through an op-reference, as a streaming read does.
+fn advance(g: &mut FdGroup<N>, fd: u64, by: u64) {
+    let mut c = g.op_ref(fd).expect("op reference");
+    c.offset += by;
+    g.op_done(fd, c);
+}
+
+fn offset_of(g: &FdGroup<N>, fd: u64) -> u64 {
+    let c = g.op_ref(fd).expect("op reference");
+    let off = c.offset;
+    c.drop_op_ref();
+    off
+}
+
+/// K4: a forked (RFFDG) table's fd shares the parent's offset — one chan,
+/// one offset — so `{echo aaaa; echo bb} >f` appends rather than overwrites.
+#[test]
+fn fd_group_deep_copy_shares_the_offset() {
+    let mut parent = FdGroup::<N>::new();
+    assert_eq!(parent.alloc_lowest(open_cons_chan()), Some(0));
+    let mut child = parent.deep_copy();
+
+    advance(&mut child, 0, 5);
+    assert_eq!(offset_of(&parent, 0), 5, "the child's advance is the parent's");
+    advance(&mut parent, 0, 3);
+    assert_eq!(offset_of(&child, 0), 8, "and the parent's is the child's");
+}
+
+/// K4: an explicit-offset pread leaves c.offset alone, so its write-back
+/// must not clobber a sibling's advance made while it ran.
+#[test]
+fn fd_group_explicit_offset_op_does_not_clobber_a_sibling() {
+    let mut parent = FdGroup::<N>::new();
+    assert_eq!(parent.alloc_lowest(open_cons_chan()), Some(0));
+    let mut child = parent.deep_copy();
+
+    let pread = parent.op_ref(0).expect("the pread's reference");
+    advance(&mut child, 0, 7);
+    parent.op_done(0, pread);
+    assert_eq!(offset_of(&child, 0), 7, "the pread's write-back kept the sibling's advance");
+    assert_eq!(offset_of(&parent, 0), 7);
+}
+
+/// K4: dup(2) shares the offset; separate opens, and an open made from a
+/// walk-style dup of an unopened chan, each get their own.
+#[test]
+fn fd_group_dup_shares_and_opens_do_not() {
+    let mut g = FdGroup::<N>::new();
+    assert_eq!(g.alloc_lowest(open_cons_chan()), Some(0));
+    let d = g.ref_clone(0).expect("dup");
+    assert_eq!(g.alloc_lowest(d), Some(1));
+    advance(&mut g, 1, 4);
+    assert_eq!(offset_of(&g, 0), 4, "dup'd fds share one offset");
+
+    assert_eq!(g.alloc_lowest(open_cons_chan()), Some(2));
+    assert_eq!(offset_of(&g, 2), 0, "a separate open has its own offset");
+
+    let walked = cons_chan();
+    let mut a = walked.dup();
+    a.mark_open();
+    let mut b = walked.dup();
+    b.mark_open();
+    assert_eq!(g.alloc_lowest(a), Some(3));
+    assert_eq!(g.alloc_lowest(b), Some(4));
+    advance(&mut g, 3, 9);
+    assert_eq!(offset_of(&g, 4), 0, "two opens of one walked chan do not share");
+    assert_eq!(offset_of(&g, 0), 4);
+}

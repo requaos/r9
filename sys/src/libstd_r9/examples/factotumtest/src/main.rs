@@ -3,8 +3,9 @@
 //! Twelve checks, each printing `factotumtest: ok <name>` and ending with
 //! `factotumtest: PASS 12 checks`:
 //!   1. `rc-mounted-factotum` — `/bin/factotum -s factotum` started by `rc`
-//!      is already mounted on `/mnt/factotum` with `/srv/factotum` mode `0666`.
-//!   2. `spawn-and-srv-mount` — `/bin/factotum -s factotest -a 127.0.0.1!<p>`
+//!      is already mounted on `/mnt/factotum` with `/srv/factotum` mode `0666`
+//!      and lists only `pass` (the ticket line is fenced behind `-L`).
+//!   2. `spawn-and-srv-mount` — `/bin/factotum -L -s factotest -a 127.0.0.1!<p>`
 //!      posts `/srv/factotest` (mode `0666`) and mounts cleanly.
 //!   3. `ctl-masking-and-delkey` — `ctl` loads keys, masks `!password?`
 //!      without leaking secrets, rejects multiline/`!private=` writes, deletes.
@@ -24,7 +25,9 @@
 //!      hostid` fails loudly.
 //!  10. `dmexcl-lock` — `/mnt/factotum/log` enforces `DMEXCL` (`file in use`)
 //!      and releases on close.
-//!  11. `g-flag-refused` — `/bin/factotum -g` exits non-zero loudly.
+//!  11. `g-getkey-agent` — `/bin/factotum -g` (Harvey `askuser`) prompts for
+//!      a `pass` key's `?` fields, sends it to `ctl` masked and usable, and
+//!      a cancelled prompt exits non-zero without adding a key.
 //!  12. `caphash-capuse-uid-transition` — capability minted by `/bin/factotum`
 //!      transitions `/dev/user` from `glenda` to `norbert` via `#¤/capuse`,
 //!      and a second write of the same capability is refused (one-shot).
@@ -37,9 +40,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::AsFd;
 use std::os::r9::fs::PermissionsExt;
-use std::os::r9::{MountFlags, Rfork, mount, rfork_self, unmount};
+use std::os::r9::{MountFlags, Rfork, bind, mount, rfork_self, unmount};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -200,14 +203,14 @@ fn check_rc_mounted() -> R {
         "factotumtest: rc-mounted /mnt/factotum/proto={:?}; /srv/factotum mode={mode:o}",
         proto.replace('\n', ",")
     );
-    want(proto == "p9any\np9sk1\npass\n", format!("unexpected proto: {proto:?}"))?;
+    want(proto == "pass\n", format!("unexpected proto: {proto:?}"))?;
     want(mode == 0o666, format!("expected /srv/factotum mode 666, got {mode:o}"))
 }
 
 fn check_spawn_and_srv_mount(port: u16) -> R {
     let addr = format!("127.0.0.1!{port}");
     let status = Command::new("/bin/factotum")
-        .args(["-s", "factotest", "-m", "/mnt", "-a", &addr])
+        .args(["-L", "-s", "factotest", "-m", "/mnt", "-a", &addr])
         .status()
         .map_err(|e| format!("spawn /bin/factotum: {e}"))?;
     want(status.success(), format!("/bin/factotum exited {status}"))?;
@@ -434,15 +437,76 @@ fn check_dmexcl_lock() -> R {
     Ok(())
 }
 
-fn check_g_flag_refused() -> R {
-    let out = Command::new("/bin/factotum")
-        .args(["-g", "proto=p9sk1"])
-        .output()
-        .map_err(|e| format!("run factotum -g: {e}"))?;
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    println!("factotumtest: factotum -g status={} stderr={err:?}", out.status);
-    want(!out.status.success(), "factotum -g must exit non-zero")?;
-    want(err.contains("not supported"), format!("unexpected -g stderr: {err:?}"))
+/// Run `factotum -g params` with `input` as its console: a re-exec of this
+/// program binds `#e` over `/dev` in a private namespace, so `/dev/cons` is
+/// absent and the prompt falls back to stdin and stderr.
+fn run_getkey(params: &str, input: &[u8]) -> R<(bool, String)> {
+    let me = std::env::args().next().unwrap_or_else(|| "/bin/factotumtest".into());
+    let mut child = Command::new(me)
+        .args(["--getkey-child", params])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn getkey child: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("getkey child has no stdin")?;
+    stdin.write_all(input).map_err(|e| format!("write getkey input: {e}"))?;
+    drop(stdin);
+    let out = child.wait_with_output().map_err(|e| format!("wait getkey child: {e}"))?;
+    Ok((out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+fn getkey_child(params: &str) -> ExitCode {
+    let ran = (|| -> R<bool> {
+        rfork_self(Rfork::RFNAMEG).map_err(|e| format!("rfork_self(RFNAMEG): {e}"))?;
+        bind(Path::new("#e"), Path::new("/dev"), MountFlags::MREPL)
+            .map_err(|e| format!("bind #e /dev: {e}"))?;
+        let status = Command::new("/bin/factotum")
+            .args(["-g", params])
+            .status()
+            .map_err(|e| format!("run factotum -g: {e}"))?;
+        Ok(status.success())
+    })();
+    match ran {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("factotumtest getkey child: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn check_g_getkey_agent() -> R {
+    let (ok, err) =
+        run_getkey("proto=pass service=getkey user? !password?", b"gina\ngk-secret-11\n")?;
+    println!("factotumtest: factotum -g pass ok={ok} stderr={:?}", err.trim());
+    want(ok, format!("factotum -g pass failed: {err:?}"))?;
+    want(
+        err.contains("!Adding key: proto=pass service=getkey"),
+        format!("missing !Adding key prompt: {err:?}"),
+    )?;
+    want(err.contains("password: "), format!("missing password prompt: {err:?}"))?;
+    want(!err.contains("gk-secret-11"), "SECRET LEAKED in -g prompt")?;
+
+    let listing = ctl_read()?;
+    want(
+        listing.contains("proto=pass service=getkey user=gina !password?"),
+        format!("-g key missing from ctl: {listing:?}"),
+    )?;
+    want(!listing.contains("gk-secret-11"), "SECRET LEAKED in ctl")?;
+    let mut rpc = RpcClient::open()?;
+    want(rpc.call_str("start proto=pass service=getkey")? == "ok", "pass start for -g key")?;
+    let val = rpc.call_str("read")?;
+    want(val == "ok gina gk-secret-11", format!("unexpected -g key read: {val:?}"))?;
+    ctl_write("delkey service=getkey")?;
+
+    let (ok, err) = run_getkey("proto=pass service=getkey2 user? !password?", b"")?;
+    want(!ok, "cancelled factotum -g must exit non-zero")?;
+    want(err.contains("user terminated key input"), format!("unexpected cancel stderr: {err:?}"))?;
+    want(!ctl_read()?.contains("service=getkey2"), "cancelled -g still added a key")?;
+    println!("factotumtest: -g key loaded masked and read back; cancelled prompt added nothing");
+    Ok(())
 }
 
 fn check_caphash_capuse(cap: &str) -> R {
@@ -525,8 +589,8 @@ fn run() -> R {
     println!("factotumtest: ok dmexcl-lock");
     passed += 1;
 
-    check_g_flag_refused().map_err(|e| format!("g-flag-refused: {e}"))?;
-    println!("factotumtest: ok g-flag-refused");
+    check_g_getkey_agent().map_err(|e| format!("g-getkey-agent: {e}"))?;
+    println!("factotumtest: ok g-getkey-agent");
     passed += 1;
 
     // Clean up our mount before switching uid and exiting.
@@ -552,6 +616,12 @@ fn probe_rfno_legacy() -> R {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, params] = args.as_slice()
+        && flag == "--getkey-child"
+    {
+        return getkey_child(params);
+    }
     if std::env::args().any(|arg| arg == "--probe-rfno-legacy") {
         return match probe_rfno_legacy() {
             Ok(()) => ExitCode::SUCCESS,

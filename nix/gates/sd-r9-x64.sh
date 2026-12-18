@@ -41,7 +41,8 @@ fi
 [ -x "$R9_ISO_BUILDER" ] || err "R9_ISO_BUILDER not executable"
 
 R9_MEM="${R9_MEM:-256M}"
-R9_ISO_APPEND="${R9_ISO_APPEND:-}"
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+R9_ISO_APPEND="${R9_ISO_APPEND:+$R9_ISO_APPEND }debug=proc"
 R9_SD_REQUIRE="${R9_SD_REQUIRE:-}"
 export R9_MEM R9_SD_REQUIRE
 

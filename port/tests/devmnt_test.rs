@@ -134,6 +134,8 @@ const TSTAT: u8 = 124;
 const RSTAT: u8 = 125;
 const TREMOVE: u8 = 122;
 const RREMOVE: u8 = 123;
+const TWSTAT: u8 = 126;
+const RWSTAT: u8 = 127;
 
 const QID_ROOT: u64 = 100;
 const QID_ADIR: u64 = 101;
@@ -197,6 +199,8 @@ struct FakeServer {
     /// 20-14: EVERY Tremove the server accepted, as (fid, removed qid)
     /// — the remove pins read which fid carried the remove.
     removed: Rc<RefCell<Vec<(u32, u64)>>>,
+    /// Every inbound Twstat, as (fid, the whole raw T-message).
+    wstats: Rc<RefCell<Vec<(u32, Vec<u8>)>>>,
     /// The server's msize answer cap (rversion: min(offer, this)).
     server_msize: u32,
     /// Malformation knobs (T-05-13's rejection proofs):
@@ -239,6 +243,7 @@ impl FakeServer {
                 clunked: Rc::clone(&clunked),
                 writes: Rc::clone(&writes),
                 removed: Rc::new(RefCell::new(Vec::new())),
+                wstats: Rc::new(RefCell::new(Vec::new())),
                 server_msize: 8192,
                 inflate_msize: false,
                 size_boost: 0,
@@ -465,6 +470,28 @@ impl FakeServer {
                 }
                 self.removed.borrow_mut().push((fid, node));
                 self.finish(RREMOVE, tag, &[])
+            }
+            TWSTAT => {
+                // wstat(5): the fid stays live.  A rename onto an existing
+                // name is refused (ramfs's EEXIST shape).
+                let fid = c.u32();
+                let nstat = c.u16() as usize;
+                let stat = &msg[c.p..c.p + nstat];
+                self.wstats.borrow_mut().push((fid, msg.to_vec()));
+                let found = { self.fids.borrow().get(&fid).copied() };
+                let Some(node) = found else {
+                    return self.rerror(tag, b"fid not found");
+                };
+                let mut sc = Cur::new(stat);
+                sc.p = 41;
+                let name = sc.string();
+                let parent = t[&node].parent;
+                if t.iter()
+                    .any(|(q, n)| *q != node && n.parent == parent && n.name == name.as_slice())
+                {
+                    return self.rerror(tag, b"file already exists");
+                }
+                self.finish(RWSTAT, tag, &[])
             }
             TCLUNK => {
                 let fid = c.u32();
@@ -1740,8 +1767,8 @@ fn devmnt_remove_rides_a_clone_and_close_clunks_the_walked_fid_once() {
     assert!(fids.borrow().contains_key(&attach_fid));
 }
 
-/// A remove the server refuses is the loud error (devmnt's Rerror arm),
-/// never a silent 0, and still leaks no fid: the server clunked the
+/// A remove the server refuses is the server's own words (devmnt's Rerror
+/// arm), never a silent 0, and still leaks no fid: the server clunked the
 /// clone, and close_chan clunks the walked fid.
 #[test]
 fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
@@ -1749,7 +1776,7 @@ fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
     let adir = namec::namec(b"/dir/adir", &slash, &slash, &pg, NamecMode::Open)
         .expect("the crossed directory resolves");
     let before = fids.borrow().len();
-    assert_eq!(namec::remove_chan(&adir), Err("devmnt: server error"));
+    assert_eq!(namec::remove_chan(&adir), Err("permission denied"));
     assert!(removed.borrow().is_empty(), "the server accepted nothing");
     assert_eq!(fids.borrow().len(), before, "the refused Tremove's clone is gone server-side");
     namec::close_chan(&adir);
@@ -1818,4 +1845,263 @@ fn walk_through_a_mount_carries_the_servers_words_and_the_path() {
         .expect("refused")
         .to_string();
     assert_eq!(err, "'/dir/nowhere' devroot: name not found");
+}
+
+// ---------------------------------------------------------------------------
+// K3: the DEV_MNT wstat leg (devmnt::wstat via namec::wstat_chan)
+// ---------------------------------------------------------------------------
+
+/// A mounted fake with the clunk and Twstat logs exposed, bound at /dir.
+#[allow(clippy::type_complexity)]
+fn mounted_with_wstat_log() -> (
+    Chan,
+    Lock<Pgrp>,
+    Rc<RefCell<HashMap<u32, u64>>>,
+    Rc<RefCell<Vec<u32>>>,
+    Rc<RefCell<Vec<(u32, Vec<u8>)>>>,
+) {
+    let slash = fixture_slash();
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let (fake, fids, clunked) = FakeServer::new();
+    let wstats = Rc::clone(&fake.wstats);
+    let (r, w) = fake.split();
+    let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
+    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MREPL).expect("the mount inserts");
+    (slash, pg, fids, clunked, wstats)
+}
+
+fn leaf_renamed(name: &'static [u8]) -> Vec<u8> {
+    pack_stat(&Node { name, parent: QID_ADIR, typ: QTFILE, content: LEAF_CONTENT }, QID_LEAF)
+}
+
+/// A rename through a mount is one Twstat on the walked chan's OWN fid
+/// (wstat does not consume it), carrying `fid[4] nstat[2] stat[nstat]`;
+/// close_chan then Tclunks that fid exactly once.
+#[test]
+fn devmnt_wstat_sends_twstat_on_the_chans_own_fid() {
+    let (slash, pg, fids, clunked, wstats) = mounted_with_wstat_log();
+    let leaf = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("the crossed file resolves");
+    let leaf_fid = fid_for(&fids, QID_LEAF).expect("the walked fid lives server-side");
+    let stat = leaf_renamed(b"moved.txt");
+
+    namec::wstat_chan(&leaf, &stat).expect("the server accepts the Twstat");
+    let log = wstats.borrow().clone();
+    assert_eq!(log.len(), 1, "exactly one Twstat");
+    let (fid, raw) = &log[0];
+    assert_eq!(*fid, leaf_fid, "the Twstat rode the chan's own fid");
+    let tag = u16::from_le_bytes([raw[5], raw[6]]);
+    let mut body = Vec::new();
+    pu32(&mut body, leaf_fid);
+    pu16(&mut body, stat.len() as u16);
+    body.extend_from_slice(&stat);
+    assert_eq!(raw, &frame(TWSTAT, tag, &body), "the Twstat wire bytes");
+    assert!(fids.borrow().contains_key(&leaf_fid), "the fid survives the wstat");
+
+    namec::close_chan(&leaf);
+    drop(leaf);
+    assert_eq!(clunked.borrow().iter().filter(|f| **f == leaf_fid).count(), 1);
+    assert_eq!(fids.borrow().len(), 1, "only the mount table's attach fid remains");
+}
+
+/// A Twstat the server refuses (a rename onto an existing name) is the
+/// server's own words, and leaks no fid.
+#[test]
+fn devmnt_wstat_refused_is_loud_and_leaks_no_fid() {
+    let (slash, pg, fids, _clunked, wstats) = mounted_with_wstat_log();
+    let top = namec::namec(b"/dir/top.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("the crossed file resolves");
+    let onto = Node { name: b"adir", parent: QID_ROOT, typ: QTFILE, content: b"" };
+    let stat = pack_stat(&onto, QID_TOP);
+    assert_eq!(namec::wstat_chan(&top, &stat), Err("file already exists"));
+    assert_eq!(wstats.borrow().len(), 1, "the refusal came from the server");
+    let huge = vec![0u8; 8192];
+    assert_eq!(namec::wstat_chan(&top, &huge), Err("devmnt: wstat record exceeds msize"));
+    assert_eq!(wstats.borrow().len(), 1, "an over-msize record is never sent");
+    namec::close_chan(&top);
+    drop(top);
+    assert_eq!(fids.borrow().len(), 1, "only the mount table's attach fid remains");
+}
+
+/// A chan on a device without a wstat arm keeps the loud refusal.
+#[test]
+fn wstat_chan_refuses_a_non_mount_chan() {
+    let slash = fixture_slash();
+    assert_eq!(slash.dev, DEV_ROOT);
+    assert_eq!(
+        namec::wstat_chan(&slash, &leaf_renamed(b"x")),
+        Err("wstat: device does not implement wstat")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// RFNOLEGACY over a mount: the legacy mark rides every chan derived from a
+// marked mount root, and a flagged caller is refused at walk, open, bind,
+// create and in a union listing.  The hook reads a per-thread flag so the
+// other tests in this binary run unflagged.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static FLAGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flagged_here() -> bool {
+    FLAGGED.with(|f| f.get())
+}
+
+fn as_flagged<T>(f: impl FnOnce() -> T) -> T {
+    namec::set_no_legacy_hook(flagged_here);
+    FLAGGED.with(|c| c.set(true));
+    let out = f();
+    FLAGGED.with(|c| c.set(false));
+    out
+}
+
+fn refused<T, E: std::fmt::Display>(r: core::result::Result<T, E>) -> bool {
+    matches!(r, Err(e) if e.to_string().contains("RFNOLEGACY"))
+}
+
+fn words_refused<T>(r: core::result::Result<T, port::errstr::Words>) -> bool {
+    matches!(r, Err(e) if String::from_utf8_lossy(e.as_bytes()).contains("RFNOLEGACY"))
+}
+
+/// The fake's root bound after the fixture's /dir, marked legacy as
+/// sys_mount marks a `#D` session's root.
+fn legacy_union(marked: bool) -> (Lock<Pgrp>, Chan) {
+    let slash = fixture_slash();
+    let (mnt, _fids) = session();
+    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    root.untrusted_wire = marked;
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MAFTER).expect("the mount inserts");
+    (pg, slash)
+}
+
+#[test]
+fn a_legacy_mark_survives_walk_clone_open_and_the_namespace_walk() {
+    let (mnt, _fids) = session();
+    let mut root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    let plain = devmnt::walk(&root, b"top.txt").expect("walk");
+    assert!(!root.untrusted_wire && !plain.untrusted_wire, "an attach (the aead path's too) is unmarked");
+    assert!(!devmnt::open(&plain, OREAD).expect("open").untrusted_wire);
+    root.untrusted_wire = true;
+    let leaf = devmnt::walk(&root, b"top.txt").expect("walk top.txt");
+    assert!(leaf.untrusted_wire, "the walk carries the mark");
+    assert!(devmnt::clone_chan(&root).expect("clone").untrusted_wire, "the clone carries it");
+    assert!(devmnt::open(&leaf, OREAD).expect("open").untrusted_wire, "the open carries it");
+    assert!(leaf.dup().untrusted_wire && leaf.op_clone().untrusted_wire, "dup and op_clone carry it");
+
+    let (pg, slash) = legacy_union(true);
+    let deep = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("an unflagged caller reaches the legacy member");
+    assert!(deep.untrusted_wire, "two walks below the mount point the chan is still legacy");
+    let opened = namec::open_chan(&deep, OREAD).expect("an unflagged open");
+    assert!(opened.untrusted_wire, "the funnel-opened chan is legacy");
+}
+
+#[test]
+fn a_flagged_caller_is_refused_a_legacy_mount_at_walk_open_bind_and_create() {
+    let (pg, slash) = legacy_union(true);
+    let held = namec::namec(b"/dir/adir", &slash, &slash, &pg, NamecMode::Open)
+        .expect("walked before the flag");
+    as_flagged(|| {
+        assert!(
+            words_refused(namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)),
+            "the union walk skips the legacy member and says why"
+        );
+        let local = namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
+            .expect("the local member still answers");
+        assert!(!local.untrusted_wire);
+        assert!(words_refused(namec::walk_one(&held, b"leaf.txt")), "walk from a held chan");
+        assert!(refused(namec::open_chan(&held, OREAD)), "open of a held chan");
+        assert!(refused(namec::create_chan(&held, b"new", ORDWR, 0o644)), "create in it");
+        let mut other = Pgrp::new();
+        assert!(refused(other.bind(held.dup(), &slash, pgrp::MREPL)), "bind of it");
+    });
+}
+
+#[test]
+fn a_flagged_callers_union_listing_skips_the_legacy_member() {
+    let (pg, slash) = legacy_union(true);
+    let everyone = union_listing(&pg, &slash, 4096);
+    let flagged = as_flagged(|| {
+        let c = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::Open).expect("/dir resolves");
+        assert!(!c.is_union_dir(), "one trusted member left: no union");
+        let mut dir = namec::open_chan(&c, OREAD).expect("/dir opens");
+        namec::close_chan(&c);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a read");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        namec::close_chan(&dir);
+        out
+    });
+    let local_only = plain_listing(&Lock::new("pgrp-test", Pgrp::new()), &slash, 4096);
+    assert_eq!(flagged, local_only, "the flagged listing is the local member's alone");
+    assert_ne!(everyone, local_only, "an unflagged listing still reads both");
+}
+
+#[test]
+fn a_flagged_caller_keeps_an_unmarked_mount() {
+    let (pg, slash) = legacy_union(false);
+    as_flagged(|| {
+        let leaf = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+            .expect("a local server's mount stays reachable");
+        let mut opened = namec::open_chan(&leaf, OREAD).expect("and opens");
+        let mut buf = [0u8; 64];
+        let n = devmnt::read(&mut opened, &mut buf, 0).expect("and reads");
+        assert_eq!(&buf[..n as usize], LEAF_CONTENT);
+    });
+}
+
+#[test]
+fn a_real_pipe_mount_is_trusted_and_stays_unmarked() {
+    ensure_pipe_hooks();
+    let (client, server) = pipe_pair();
+    let (fake, _fids, _clunked) = FakeServer::new();
+    PEER.with(|slot| *slot.borrow_mut() = Some((server, fake)));
+    assert_eq!(port::legacy_9p::mount_gate(&client, true, false), Ok(false), "a flagged caller may mount a pipe");
+    let mut fd = client.dup();
+    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
+    let root = devmnt::attach(&fd.mnt_session().expect("session"), b"").expect("attach");
+    let walked = devmnt::walk(&root, b"top.txt").expect("walk");
+    assert!(!root.untrusted_wire && !walked.untrusted_wire);
+    namec::close_chan(&walked);
+    namec::close_chan(&root);
+    let _ = take_peer();
+}
+
+/// Harvey's mountrpc: an Rerror is the caller's error in the server's words
+/// (no console line).  Words a `&'static str` cannot carry are the generic
+/// error; a walk's refusal keeps any words whole.
+#[test]
+fn an_rerror_is_the_server_s_words() {
+    assert_eq!(devmnt::server_words(b"directory not empty"), "directory not empty");
+    assert_eq!(devmnt::server_words(b"file does not exist"), "file does not exist");
+    assert_eq!(devmnt::server_words(b"directory busy"), devmnt::ESERVER);
+    assert_eq!(devmnt::server_words(b"file does not exist\0junk"), devmnt::ESERVER);
+    assert_eq!(devmnt::server_words(b""), devmnt::ESERVER);
+    let mut seen = std::collections::HashSet::new();
+    for words in devmnt::SERVER_WORDS {
+        assert!(seen.insert(*words), "{words} listed twice");
+        assert!(words.len() < port::errstr::ERRMAX, "{words} outgrows ERRMAX");
+    }
+
+    let (mnt, _fids, _clunked) = session_with_dir_knobs(true, false);
+    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+    assert_eq!(devmnt::open(&root, OREAD).err(), Some(devmnt::ESERVER), "unlisted words");
+    let refused = devmnt::walk(&root, b"no-such").err().expect("the walk is refused");
+    assert_eq!(refused, "file does not exist");
 }

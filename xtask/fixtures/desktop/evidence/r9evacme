@@ -1,0 +1,60 @@
+#!/bin/rc
+# r9evacme: the command the acme evidence case (R9_EVIDENCE_CASE=acme) has acme run
+# with button 2. It records the name space acme gave it in /tmp/r9ev/acme-<mode>.txt,
+# which `r9ev acmeexec` in rio's startup rc window cats onto the console.
+#   r9evacme             mode=word (B2 click on the word, direct exec)
+#   r9evacme sel b1;     mode=sel (B1 double-click line, B2 in it, via rc -c)
+#   r9evacme long        mode=long, also fills a new acme window with 300 lines over /mnt/acme
+mode=word
+if(! ~ $#* 0) mode=$1
+out=/tmp/r9ev/acme-$mode.txt
+fn cu { coreutils $* }
+cu mkdir -p /tmp/r9ev
+{
+	echo 'mode='$mode 'args='$"*
+	echo 'pid='$pid
+	echo -n 'winname='
+	cat /dev/winname
+	echo
+	if(cu test -e /mnt/acme/index) echo 'mnt_acme=served'
+	if not echo 'mnt_acme=absent'
+	if(cu test -e /dev/index) echo 'dev_union_has_acme=yes'
+	if not echo 'dev_union_has_acme=no'
+	if(cu test -e /mnt/wsys/index) echo 'mnt_wsys_is_acme=yes'
+	if not echo 'mnt_wsys_is_acme=no'
+	if(cu test -e /mnt/wsys/wsys) echo 'mnt_wsys_rio_visible=yes'
+	if not echo 'mnt_wsys_rio_visible=no'
+	# /dev/cons is acme's (+Errors) only when /mnt/acme is bound before /dev.
+	marker='r9evacme-cons-'$mode
+	echo $marker >/dev/cons
+	errs=`{cu awk '$6 == "+Errors" { print $1 }' /mnt/acme/index}
+	if(~ $#errs 0) echo 'errors_window=absent'
+	if not {
+		echo 'errors_window='$errs(1)
+		if(cu grep $marker /mnt/acme/$errs(1)^/body >/tmp/r9ev/acme-grep.txt) echo 'dev_cons=acme-before-dev'
+		if not echo 'dev_cons=not-acme'
+	}
+	# Listings first: a stat-walk of `new` would add a window, and the long one must be last.
+	if(! ~ $mode long){
+		echo '--- ls /mnt/acme'
+		ls /mnt/acme
+		echo '--- ls /dev'
+		ls /dev
+		echo '--- ns'
+		cu ns || echo 'ns=unavailable'
+	}
+	echo '--- /mnt/acme/index'
+	cat /mnt/acme/index
+	if(~ $mode long){
+		ctl=`{cat /mnt/acme/new/ctl}
+		if(~ $#ctl 0) echo 'long_window=failed'
+		if not {
+			id=$ctl(1)
+			echo 'name /tmp/r9ev/long' >/mnt/acme/$id/ctl
+			cu seq 1 300 >/mnt/acme/$id/body
+			echo clean >/mnt/acme/$id/ctl
+			echo 'long_window='$id
+		}
+	}
+	echo 'r9evacme=done'
+} >$out >[2=1]

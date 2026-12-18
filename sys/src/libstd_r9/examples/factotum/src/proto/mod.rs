@@ -2,6 +2,7 @@
 
 pub mod mesh_beacon;
 pub mod noise_ik;
+pub mod noise_ik_v2;
 pub mod p9any;
 pub mod p9sk1;
 pub mod pass;
@@ -27,6 +28,21 @@ pub const ALL_PROTOS: &[ProtoKind] = &[ProtoKind::P9Any, ProtoKind::P9Sk1, Proto
 /// Protocols advertised and negotiated by `p9any` (`p9any.c:15-17`).
 pub const NEGOTIABLE_PROTOS: &[ProtoKind] = &[ProtoKind::P9Sk1];
 
+/// The refusal for a legacy ticket protocol started without `factotum -L`.
+pub fn legacy_refusal(proto: ProtoKind) -> String {
+    format!("proto {} is the legacy ticket line; start factotum with -L", proto.name())
+}
+
+/// The refusal for a ticket-line use of a domain the mesh authority owns.
+pub fn mesh_dom_refusal(dom: &str) -> String {
+    format!("dom {} is a mesh domain; the p9sk1 ticket line cannot serve it", quote(dom))
+}
+
+/// The protocols `/mnt/factotum/proto` lists: the ticket line only under `-L`.
+pub fn listed_protos(legacy: bool) -> impl Iterator<Item = ProtoKind> {
+    ALL_PROTOS.iter().copied().filter(move |p| legacy || !p.is_legacy())
+}
+
 /// Protocol identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtoKind {
@@ -38,6 +54,7 @@ pub enum ProtoKind {
     MeshId,
     MeshPeer,
     MeshCrl,
+    MeshUsers,
     MeshBeaconSign,
     MeshBeaconVerify,
 }
@@ -53,6 +70,7 @@ impl ProtoKind {
             "mesh_id" => Some(Self::MeshId),
             "mesh_peer" => Some(Self::MeshPeer),
             "mesh_crl" => Some(Self::MeshCrl),
+            "mesh_users" => Some(Self::MeshUsers),
             "mesh_beacon_sign" => Some(Self::MeshBeaconSign),
             "mesh_beacon_verify" => Some(Self::MeshBeaconVerify),
             _ => None,
@@ -69,9 +87,24 @@ impl ProtoKind {
             Self::MeshId => "mesh_id",
             Self::MeshPeer => "mesh_peer",
             Self::MeshCrl => "mesh_crl",
+            Self::MeshUsers => "mesh_users",
             Self::MeshBeaconSign => "mesh_beacon_sign",
             Self::MeshBeaconVerify => "mesh_beacon_verify",
         }
+    }
+
+    /// The p9sk1 ticket line (`p9any` negotiates only `p9sk1`), fenced behind
+    /// `factotum -L`: the mesh domain authority is r9's only identity root.
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::P9Any | Self::P9Sk1)
+    }
+
+    /// The mesh domain authority's key types; their `dom=` names a mesh domain.
+    pub fn is_mesh_key(self) -> bool {
+        matches!(
+            self,
+            Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl | Self::MeshUsers
+        )
     }
 
     pub fn key_prompt(self) -> &'static str {
@@ -84,6 +117,7 @@ impl ProtoKind {
             | Self::MeshId
             | Self::MeshPeer
             | Self::MeshCrl
+            | Self::MeshUsers
             | Self::MeshBeaconSign
             | Self::MeshBeaconVerify => "",
         }
@@ -98,6 +132,7 @@ impl ProtoKind {
                 | Self::MeshId
                 | Self::MeshPeer
                 | Self::MeshCrl
+                | Self::MeshUsers
         )
     }
 
@@ -109,13 +144,27 @@ impl ProtoKind {
         privattr: AttrList,
         before: bool,
     ) -> Result<KeyId, String> {
+        // A domain belongs to one authority: a p9sk1 key may not name a mesh
+        // domain, and a mesh key may not name a ticket domain.
+        if let Some(dom) = attr.find_val("dom") {
+            if self == Self::P9Sk1 && ring.is_mesh_dom(dom) {
+                return Err(mesh_dom_refusal(dom));
+            }
+            if self.is_mesh_key() && ring.is_ticket_dom(dom) {
+                return Err(format!(
+                    "dom {} carries legacy p9sk1 keys; delete them before adding {} keys",
+                    quote(dom),
+                    self.name()
+                ));
+            }
+        }
         match self {
             Self::P9Any => Err(format!("proto {} doesn't take keys", self.name())),
             Self::Pass => Ok(ring.replace_key(self, attr, privattr, None, before)),
             Self::NoiseIk | Self::MeshBeaconSign | Self::MeshBeaconVerify => {
                 Err(format!("proto {} doesn't take keys", self.name()))
             }
-            Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl => {
+            Self::MeshCa | Self::MeshId | Self::MeshPeer | Self::MeshCrl | Self::MeshUsers => {
                 Ok(ring.replace_key(self, attr, privattr, None, before))
             }
             Self::P9Sk1 => {
@@ -212,7 +261,11 @@ pub fn proto_init<E: Env>(
         ProtoKind::MeshBeaconSign | ProtoKind::MeshBeaconVerify => {
             mesh_beacon::init(fss, ctx)
         }
-        ProtoKind::MeshCa | ProtoKind::MeshId | ProtoKind::MeshPeer | ProtoKind::MeshCrl => {
+        ProtoKind::MeshCa
+        | ProtoKind::MeshId
+        | ProtoKind::MeshPeer
+        | ProtoKind::MeshCrl
+        | ProtoKind::MeshUsers => {
             fss.fail(ctx, "mesh key types are not protocol instances")
         }
     }

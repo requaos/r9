@@ -34,9 +34,11 @@ use ds::roaring::ARRAY_MAX;
 
 use crate::Result;
 use crate::mcslock::{Lock, LockNode};
+use crate::principal::Principal;
 use crate::migration_wire::{
+    PSNAP_WIRE_V3,
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
-    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
+    DirtyMapHeader, DirtySegmentDesc, MAX_ROARING_STREAM_BYTES, MAX_SNAP_BYTES, MAX_SNAP_FDS, MAX_SNAP_NS_MOUNTS,
     MAX_SNAP_THREADS, MigArch, PROC_SEC_NOSWAP, PROC_SEC_PRIVATE, ProcSnapHeader,
     RoaringContainerHdr, RoaringContainerKind, SEG_FLAG_SHARED, SEG_FLAG_VENTI_BACKED,
     SnapFdRecord, validate_dirty_segment_set,
@@ -148,7 +150,7 @@ impl ProcSnapThread {
 /// canonical spec (server/device path) and the mount point.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NsMountEntry {
-    pub mount_slot: u16,
+    pub mount_slot: u32,
     /// Reserved for mount flags; zero until a flag is defined.
     pub flags: u16,
     pub spec: Vec<u8>,
@@ -156,8 +158,9 @@ pub struct NsMountEntry {
 }
 
 impl NsMountEntry {
-    /// `slot[2] flags[2] spec_len[4] point_len[4] reserved[4]`, then the two
-    /// payloads each padded with zeros to an 8-byte boundary.
+    /// `slot_lo[2] flags[2] spec_len[4] point_len[4] slot_hi[2] reserved[2]`,
+    /// then the two payloads each padded with zeros to an 8-byte boundary
+    /// (`slot_hi` was reserved zero in wire v1).
     pub const HDR_LEN: usize = 16;
 
     pub fn wire_len(&self) -> usize {
@@ -178,10 +181,11 @@ impl NsMountEntry {
 
         let start = out.len();
         out.resize(start + Self::HDR_LEN, 0);
-        out[start..start + 2].copy_from_slice(&self.mount_slot.to_le_bytes());
+        out[start..start + 2].copy_from_slice(&(self.mount_slot as u16).to_le_bytes());
         out[start + 2..start + 4].copy_from_slice(&self.flags.to_le_bytes());
         out[start + 4..start + 8].copy_from_slice(&spec_len.to_le_bytes());
         out[start + 8..start + 12].copy_from_slice(&point_len.to_le_bytes());
+        out[start + 12..start + 14].copy_from_slice(&((self.mount_slot >> 16) as u16).to_le_bytes());
         push_padded(out, &self.spec);
         push_padded(out, &self.mount_point);
         Ok(())
@@ -191,10 +195,11 @@ impl NsMountEntry {
         if buf.len() < Self::HDR_LEN {
             return Err("proc_mig: truncated mount record");
         }
-        if buf[12..16].iter().any(|&b| b != 0) {
+        if buf[14..16].iter().any(|&b| b != 0) {
             return Err("proc_mig: malformed mount record");
         }
-        let mount_slot = u16::from_le_bytes(buf[0..2].try_into().unwrap());
+        let mount_slot = u16::from_le_bytes(buf[0..2].try_into().unwrap()) as u32
+            | (u16::from_le_bytes(buf[12..14].try_into().unwrap()) as u32) << 16;
         let flags = u16::from_le_bytes(buf[2..4].try_into().unwrap());
         if flags != 0 {
             return Err("proc_mig: unknown mount-namespace flags");
@@ -448,6 +453,26 @@ fn encode_container(out: &mut Vec<u8>, high_key: u32, lows: &[u16]) -> Result<()
 /// Fails closed before any record is built for a private/non-swappable
 /// process (`factotum`) and for a process that is not frozen.
 pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
+    encode_proc_snap_as(data, crate::migration_wire::PSNAP_WIRE_VERSION)
+}
+
+/// [`encode_proc_snap`] as header `version`; a v1 stream (for an older
+/// peer) refuses counts and mount slots past u16.
+pub fn encode_proc_snap_as(data: &ProcSnapData, version: u16) -> Result<Vec<u8>> {
+    encode_identified(data, version, None)
+}
+
+pub(crate) fn encode_identified(data: &ProcSnapData, version: u16, principal: Option<Principal>) -> Result<Vec<u8>> {
+    if principal.is_some() != (version == PSNAP_WIRE_V3) {
+        return Err("proc_mig: snapshot v3 requires a session; older formats forbid it");
+    }
+    let identity = principal.map(crate::principal::snapshot_block).transpose()?;
+    if version == crate::migration_wire::PSNAP_WIRE_V1
+        && (data.ns_mounts.iter().any(|m| m.mount_slot > u16::MAX as u32)
+            || data.fds.iter().any(|f| f.mount_slot > u16::MAX as u32))
+    {
+        return Err("proc_mig: a mount slot past u16 needs snapshot wire v2");
+    }
     if (data.sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
         return Err(NON_MIGRATABLE);
     }
@@ -501,8 +526,8 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
         proc_sec_flags: data.sec_flags,
         pid: data.pid,
         thread_count: data.threads.len() as u16,
-        fd_count: data.fds.len() as u16,
-        ns_mount_count: data.ns_mounts.len() as u16,
+        fd_count: data.fds.len() as u32,
+        ns_mount_count: data.ns_mounts.len() as u32,
         ureg_blob_bytes: u32::try_from(ureg_blob.len())
             .map_err(|_| "proc_mig: thread blob too big")?,
         ns_blob_bytes: u32::try_from(ns_blob.len())
@@ -510,12 +535,47 @@ pub fn encode_proc_snap(data: &ProcSnapData) -> Result<Vec<u8>> {
     };
 
     let mut out = vec![0u8; ProcSnapHeader::LEN];
-    hdr.encode(&mut out[..ProcSnapHeader::LEN]).map_err(|_| "proc_mig: invalid snapshot header")?;
+    let size = identity.as_ref().map_or(0, |block| block.len());
+    if hdr.stream_len() + size as u64 > u64::from(MAX_SNAP_BYTES) { return Err(ESNAPTOOBIG); }
+    hdr.encode_envelope(&mut out[..ProcSnapHeader::LEN], version, size as u32)
+        .map_err(|_| "proc_mig: invalid snapshot header")?;
     out.extend_from_slice(&ureg_blob);
     out.extend_from_slice(&fd_records);
     out.extend_from_slice(&ns_blob);
+    if let Some(block) = identity {
+        out.extend_from_slice(&block);
+    }
+    if out.len() > MAX_SNAP_BYTES as usize {
+        return Err(ESNAPTOOBIG);
+    }
     Ok(out)
 }
+
+/// Check envelope framing, not thread/fd/namespace semantics or provenance.
+pub fn snapshot_principal(stream: &[u8]) -> Result<Option<Principal>> {
+    snapshot_login(stream)?.map(|bytes| crypto::identity::login::ParsedLogin::decode(bytes)
+        .map(|decoded| decoded.login).map_err(|_| "proc_mig: invalid login block")).transpose()
+}
+
+pub fn snapshot_login(stream: &[u8]) -> Result<Option<&[u8]>> {
+    let (header, _, len) = ProcSnapHeader::decode_envelope(stream)
+        .map_err(|_| "proc_mig: invalid snapshot header")?;
+    let total = header.stream_len() + u64::from(len);
+    if total > u64::from(MAX_SNAP_BYTES) {
+        return Err(ESNAPTOOBIG);
+    }
+    if total != stream.len() as u64 || header.pid == 0 {
+        return Err("proc_mig: invalid snapshot envelope");
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(&stream[header.stream_len() as usize..]))
+}
+
+/// A snapshot too long for the one write a target installs it from.
+pub const ESNAPTOOBIG: &str = "proc_mig: snapshot over 1048552 bytes, one 1 MiB 9P write";
+const _: () = assert!(MAX_SNAP_BYTES == 1_048_552, "ESNAPTOOBIG names the limit");
 
 // ---------------------------------------------------------------------------
 // 8-byte padding

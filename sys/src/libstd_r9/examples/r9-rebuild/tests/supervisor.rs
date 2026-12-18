@@ -1,7 +1,8 @@
 use r9_rebuild::generation::{UnitKind, UnitSpec};
 use r9_rebuild::supervisor::{
-    MockProcessLauncher, SupervisorError, SupervisorState, compute_reconcile_plan,
-    is_stateful_unit, validate_argv_bound,
+    HostProcessLauncher, MockProcessLauncher, ProcessLauncher, SessionChange, SessionPending,
+    SupervisorError, SupervisorState, compute_reconcile_plan, is_session_owned, is_stateful_unit,
+    validate_argv_bound,
 };
 
 fn unit(id: &str, kind: UnitKind, hash: &str) -> UnitSpec {
@@ -198,4 +199,92 @@ fn rollback_and_double_test_guards_are_enforced() {
         supervisor.switch("gen-0003", &[daemon("venti", "v3")]).unwrap_err(),
         SupervisorError::TestPending
     ));
+}
+
+fn pending_ids(pending: &[SessionPending]) -> Vec<(&str, SessionChange)> {
+    pending.iter().map(|entry| (entry.id.as_str(), entry.change)).collect()
+}
+
+#[test]
+fn rio_is_session_owned_and_never_planned_as_a_process_action() {
+    assert!(is_session_owned("rio"));
+    assert!(!is_session_owned("beacon.rio"));
+    let active = vec![daemon("venti", "v1"), daemon("rio", "r1")];
+    let changed = compute_reconcile_plan(&active, &[daemon("venti", "v1"), daemon("rio", "r2")])
+        .unwrap();
+    assert_eq!(changed.kept, vec!["venti"]);
+    assert!(changed.stopped.is_empty() && changed.started.is_empty());
+    assert!(changed.reloaded.is_empty());
+    assert_eq!(pending_ids(&changed.session_pending), vec![("rio", SessionChange::Changed)]);
+
+    let removed = compute_reconcile_plan(&active, &[daemon("venti", "v1")]).unwrap();
+    assert!(removed.stopped.is_empty());
+    assert_eq!(pending_ids(&removed.session_pending), vec![("rio", SessionChange::Removed)]);
+
+    let added = compute_reconcile_plan(&[daemon("venti", "v1")], &active).unwrap();
+    assert!(added.started.is_empty());
+    assert_eq!(pending_ids(&added.session_pending), vec![("rio", SessionChange::Added)]);
+
+    let same = compute_reconcile_plan(&active, &active).unwrap();
+    assert_eq!(same.kept, vec!["rio", "venti"]);
+    assert!(same.session_pending.is_empty());
+}
+
+#[test]
+fn seeded_switch_with_only_a_desktop_change_touches_no_process() {
+    let gen1 = vec![daemon("venti", "v1"), daemon("discover", "d1"), daemon("rio", "r1")];
+    let mut supervisor = SupervisorState::seeded(MockProcessLauncher::new(), "gen-0001", &gen1);
+    assert_eq!(supervisor.current_generation(), Some("gen-0001"));
+    assert_eq!(supervisor.desired_generation(), Some("gen-0001"));
+
+    let gen2 = vec![daemon("venti", "v1"), daemon("discover", "d1"), daemon("rio", "r2")];
+    let report = supervisor.switch("gen-0002", &gen2).unwrap();
+    assert_eq!(report.kept, vec!["discover", "venti"]);
+    assert!(report.stopped.is_empty() && report.started.is_empty() && report.reloaded.is_empty());
+    assert_eq!(pending_ids(&report.session_pending), vec![("rio", SessionChange::Changed)]);
+    assert!(supervisor.backend().start_order().is_empty());
+    assert!(supervisor.backend().stop_order().is_empty());
+    assert!(supervisor.backend().reload_order().is_empty());
+
+    let status = supervisor.status(0);
+    assert_eq!(status.desired.as_deref(), Some("gen-0002"));
+    assert_eq!(status.current.as_deref(), Some("gen-0002"));
+    assert_eq!(status.session_pending.as_deref(), Some("gen-0002"));
+    assert!(status.to_string().contains("session=pending(gen-0002)"), "{status}");
+
+    assert!(!supervisor.acknowledge_session("gen-0001"));
+    assert!(supervisor.acknowledge_session("gen-0002"));
+    assert!(supervisor.status(0).to_string().contains("session=synced"));
+}
+
+#[test]
+fn tick_never_respawns_a_crashed_session_desktop() {
+    let mut supervisor = SupervisorState::new(MockProcessLauncher::new());
+    supervisor.switch("gen-0001", &[daemon("venti", "v1"), daemon("rio", "r1")]).unwrap();
+    assert!(!supervisor.backend().is_running("rio"));
+    supervisor.backend_mut().crash("rio");
+    supervisor.backend_mut().crash("venti");
+    let outcome = supervisor.tick(1).unwrap();
+    assert_eq!(outcome.restarted, vec!["venti"]);
+    assert!(!supervisor.backend().start_order().contains(&"rio".to_owned()));
+}
+
+#[test]
+fn failed_apply_leaves_desired_ahead_of_acknowledged_and_never_starts_rio() {
+    let gen1 = vec![daemon("venti", "v1"), daemon("rio", "r1")];
+    let mut supervisor = SupervisorState::seeded(MockProcessLauncher::new(), "gen-0001", &gen1);
+    supervisor.backend_mut().fail_next_start("beacon.gpu");
+    let gen2 = vec![daemon("venti", "v1"), daemon("rio", "r2"), beacon("beacon.gpu", "g1")];
+    assert!(supervisor.switch("gen-0002", &gen2).is_err());
+    assert_eq!(supervisor.desired_generation(), Some("gen-0002"));
+    assert_eq!(supervisor.current_generation(), Some("gen-0001"));
+    assert!(!supervisor.backend().start_order().contains(&"rio".to_owned()));
+}
+
+#[test]
+fn host_launcher_refuses_to_spawn_or_reload_the_session_desktop() {
+    let mut launcher = HostProcessLauncher::new(std::env::temp_dir());
+    let rio = daemon("rio", "r1");
+    assert!(launcher.start(&rio).is_err());
+    assert!(launcher.reload(&rio).is_err());
 }

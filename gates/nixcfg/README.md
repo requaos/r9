@@ -42,6 +42,28 @@ with the same `[E_*]` code.
 | `invalid-dmz-mode.nix` | `E_DMZ_REQUIRES_SUBORDINATE_MODE` |
 | `invalid-argv-limit.nix` | `E_ARGV_LIMIT_128B` |
 
+### Desktop customization (`services.desktop`, design §2)
+
+`valid-desktop-*.nix` cover defaults, a disabled-but-customized desktop, each
+preset, all 29 colour roles, every fit spelling, min/max bounds (including
+`linesPerStep = 9223372036854775807` and `"page"`), 1024-byte UTF-8 paths, a
+Plan 9 font, every binding alias, all 112 triggers, and list merging with
+`mkDefault`/`mkForce`/`mkIf` (`profiles/desktop-common.nix`), and
+`input.scroll.wheel.enable = false` (`valid-desktop-wheel-off.nix`, the
+2026-12-17 contract amendment).
+`invalid-desktop-*.nix` carry at least one fixture per `E_DESKTOP_*` code,
+boundary values, and `invalid-desktop-first-*.nix` first-failure-order cases.
+Desktop checks are chained: only the first failing one is false, in the
+order of `CONTRACT.md` in `sys/src/lib/r9-desktop-config`. The count check
+(`> 112`) is unreachable because only 112 distinct triggers exist, so
+`invalid-desktop-binding-113.nix` reports `E_DESKTOP_BINDING_CONFLICT`.
+
+`fixtures/isolated/` holds wrong-type and unknown-key inputs. They are not in
+the coded negative registry: both evaluators must reject them natively, with
+no `[E_*]` code (`isolated` in `parity-fixtures.nix`, `ISOLATED_FIXTURES` in
+`tools/nixcfg-parity`). The Rust runner also checks that the Nix and Rust
+registries have exactly the same keys, counts and codes.
+
 Only invariants implemented by `r9-nixcfg` are in the negative corpus. Port and
 CIDR syntax are not validated by `r9-nixcfg`, so they are not host-only
 assertions here. The draft `E_DISK_ALIGNMENT_8K` assertion is likewise omitted:

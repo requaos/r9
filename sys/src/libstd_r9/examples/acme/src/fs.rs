@@ -7,7 +7,8 @@ use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
 use r9_draw::geom::Rectangle;
 
 use crate::addr::{RuneRange, TextBuf, eval_address};
-use crate::layout::{AcmeLayout, ColId, WinId};
+use crate::layout::{AcmeLayout, ColId, TextId, WinId};
+use crate::look::Action;
 use crate::plumb::{PlumbAction, PlumbMessage, RuleSet, resolve_path, split_file_line};
 
 /// A file inside a window directory.
@@ -135,6 +136,10 @@ pub struct Document {
     pub errors: String,
     /// Queued acme event lines.
     pub events: VecDeque<String>,
+    /// The tag's selection.
+    pub tag_sel: RuneRange,
+    /// Open `event` fids: Harvey's `nopen[QWevent]`.
+    pub event_open: usize,
 }
 
 impl Document {
@@ -142,13 +147,15 @@ impl Document {
         Self {
             id,
             col,
-            tag,
             path: path.to_owned(),
             body: TextBuf::from_text(body),
             sel: RuneRange::caret(0),
             dirty: false,
             errors: String::new(),
             events: VecDeque::new(),
+            tag_sel: RuneRange::caret(tag.chars().count()),
+            tag,
+            event_open: 0,
         }
     }
 }
@@ -176,6 +183,20 @@ pub struct AcmeFs {
     pub log: String,
     /// The plumbing rules used by `Look`.
     pub plumber: RuleSet,
+    /// Commands the 9P side asked to run, for the GUI to start.
+    pub pending_runs: VecDeque<(Option<WinId>, String)>,
+    /// An `Exit` arrived through an event write.
+    pub exit_requested: bool,
+    /// Wakes the server when an event is queued.
+    pub event_waker: Option<Box<dyn Fn() + Send>>,
+    /// The plumber's `send` (`plumbsendfd`), when acme found a plumber.
+    pub plumbsend: Option<crate::plumbing::PlumbSend>,
+    /// Messages from the plumber's `edit` port, for the GUI to show.
+    pub pending_plumb: VecDeque<r9_plumb::Plumbmsg>,
+    /// acme's working directory (`wdir`), the plumb messages' fallback.
+    pub wdir: String,
+    /// `nuntitled`: windows `plumbshow` named `Untitled-n`.
+    pub nuntitled: usize,
     next_id: WinId,
 }
 
@@ -188,6 +209,13 @@ impl AcmeFs {
             snarf: Vec::new(),
             log: String::new(),
             plumber: RuleSet::plan9_default(),
+            pending_runs: VecDeque::new(),
+            exit_requested: false,
+            event_waker: None,
+            plumbsend: None,
+            pending_plumb: VecDeque::new(),
+            wdir: String::from("/"),
+            nuntitled: 0,
             next_id: 1,
         }
     }
@@ -245,6 +273,20 @@ impl AcmeFs {
         &self.log
     }
 
+    /// Append command output to the `+Errors` window, making it if needed.
+    pub fn append_errors(&mut self, text: &str) {
+        let id = match self.docs.values().find(|doc| doc.path == "+Errors") {
+            Some(doc) => doc.id,
+            None => self.alloc_window("+Errors", "", None),
+        };
+        if let Some(doc) = self.docs.get_mut(&id) {
+            let at = doc.body.len_chars();
+            doc.body.insert_chars(at, text);
+            doc.sel = RuneRange::caret(at + text.chars().count());
+        }
+        self.sync_layout(id);
+    }
+
     /// Queue one acme event line for a window.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_event(
@@ -258,8 +300,14 @@ impl AcmeFs {
         text: &str,
     ) {
         let Some(doc) = self.docs.get_mut(&id) else { return };
-        if doc.events.len() < 256 {
+        if doc.event_open == 0 {
+            return;
+        }
+        if doc.events.len() < MAX_EVENTS {
             doc.events.push_back(format_event_line(origin, action, q0, q1, flag, text));
+        }
+        if let Some(wake) = &self.event_waker {
+            wake();
         }
     }
 
@@ -274,6 +322,8 @@ impl AcmeFs {
         let rest = words.next().unwrap_or("").trim();
         match verb {
             "Del" | "Delete" | "del" | "delete" => {
+                let path = self.docs.get(&id).map(|doc| doc.path.clone()).unwrap_or_default();
+                self.plumb_notify("close", &path);
                 self.close_window(id);
                 true
             }
@@ -339,6 +389,7 @@ impl AcmeFs {
         doc.dirty = false;
         let path = doc.path.clone();
         self.log.push_str(&format!("{id} put {path}\n"));
+        self.plumb_notify("put", &path);
     }
 
     fn get_window(&mut self, id: WinId) {
@@ -450,37 +501,48 @@ impl AcmeFs {
         }
     }
 
-    /// Execute an acme event line written to `event`.
-    pub fn apply_event_line(&mut self, id: WinId, line: &str) -> bool {
-        let Some((origin, action, q0, q1, _flag, text)) = parse_event_line(line) else {
-            return false;
-        };
-        match action {
-            'x' | 'X' => {
-                self.apply_tag_command(id, &text);
+    /// Harvey `xfideventwrite`: each `cxq0 q1\n` line has acme run
+    /// (`x`/`X`) or look up (`l`/`L`) that range of the tag or body.
+    pub fn write_event(&mut self, id: WinId, data: &str) -> P9Result<()> {
+        for line in data.split_inclusive('\n') {
+            let (action, q0, q1) =
+                parse_event_write(line).ok_or_else(|| String::from(EBADEVENT))?;
+            let t = if action.is_ascii_lowercase() { TextId::Tag(id) } else { TextId::Body(id) };
+            let len = self.text_of(t).map_or(0, |s| s.chars().count());
+            if q0 > len || q1 > len || q0 > q1 {
+                return Err(String::from(EBADEVENT));
             }
-            'l' | 'L' => self.look(id, &text),
-            'd' | 'D' => {
-                self.close_window(id);
+            let done = match action {
+                'x' | 'X' => self.execute(t, q0, q1, true),
+                'l' | 'L' => self.look3(t, q0, q1, true),
+                _ => return Err(String::from(EBADEVENT)),
+            };
+            match done {
+                Action::Run { win, command } => self.pending_runs.push_back((win, command)),
+                Action::Exit => self.exit_requested = true,
+                _ => {}
             }
-            'i' | 'I' => {
-                if let Some(doc) = self.docs.get_mut(&id) {
-                    doc.body.insert_chars(q0, &text);
-                    doc.sel = RuneRange::new(q0, q0 + text.chars().count());
-                    doc.dirty = true;
-                }
-                self.sync_layout(id);
-            }
-            _ => {
-                if let Some(doc) = self.docs.get_mut(&id) {
-                    doc.errors.push_str(&format!("unknown event action {origin}{action}\n"));
-                }
+            if !self.docs.contains_key(&id) {
+                break;
             }
         }
-        if self.docs.contains_key(&id) {
-            self.emit_event(id, origin, action, q0, q1, 0, &text);
+        Ok(())
+    }
+
+    /// Select an address in a window's body.
+    pub fn goto_address(&mut self, id: WinId, addr: &str) -> bool {
+        let Some(doc) = self.docs.get_mut(&id) else { return false };
+        match eval_address(&doc.body, doc.sel, addr) {
+            Ok(range) => {
+                doc.sel = range;
+                self.layout.show(id, range.q0);
+                true
+            }
+            Err(err) => {
+                doc.errors = format!("{err}\n");
+                false
+            }
         }
-        true
     }
 
     fn sync_layout(&mut self, id: WinId) {
@@ -573,6 +635,9 @@ impl AcmeFs {
         let Some(doc) = self.docs.get_mut(&id) else {
             return Err(String::from("window closed"));
         };
+        if file == AcmeFile::Event {
+            return take_events(&mut doc.events, count);
+        }
         let bytes = match file {
             AcmeFile::Ctl => format!(
                 "{:11} {:11} {:11} {:11} {:11} r9-mono\n",
@@ -597,7 +662,7 @@ impl AcmeFs {
                 let range = fid.aux.as_ref().map(|aux| aux.addr).unwrap_or(doc.sel);
                 doc.body.slice_chars(range).into_bytes()
             }
-            AcmeFile::Event => doc.events.pop_front().unwrap_or_default().into_bytes(),
+            AcmeFile::Event => Vec::new(),
             AcmeFile::Errors => doc.errors.clone().into_bytes(),
         };
         Ok(slice_at(&bytes, offset, count))
@@ -606,6 +671,10 @@ impl AcmeFs {
     fn write_node(&mut self, fid: &mut Fid<AcmeAux>, node: AcmeNode, data: &[u8]) -> P9Result<u32> {
         let (id, file) = match node {
             AcmeNode::WinFile(id, file) => (id, file),
+            AcmeNode::Cons => {
+                self.append_errors(&String::from_utf8_lossy(data));
+                return Ok(data.len() as u32);
+            }
             _ => return Err(String::from("is a directory")),
         };
         let text = String::from_utf8_lossy(data).into_owned();
@@ -629,33 +698,19 @@ impl AcmeFs {
             }
             AcmeFile::Data | AcmeFile::Xdata => {
                 let range = fid.aux.as_ref().map(|aux| aux.addr).unwrap_or_default();
-                let added = text.chars().count();
-                if let Some(doc) = self.docs.get_mut(&id) {
-                    doc.body.replace_chars(range, &text);
-                    doc.sel = RuneRange::new(range.q0, range.q0 + added);
-                    doc.dirty = true;
-                }
+                let at = self.replace_text(TextId::Body(id), range, &text, 'F');
+                self.set_sel(TextId::Body(id), at);
                 if let Some(aux) = &mut fid.aux {
-                    aux.addr = RuneRange::new(range.q0, range.q0 + added);
+                    aux.addr = at;
                 }
-                self.sync_layout(id);
-                self.emit_event(id, 'M', 'i', range.q0, range.q1, 0, &text.replace('\n', " "));
             }
             AcmeFile::Body => {
-                let (at, added) = {
-                    let doc = &self.docs[&id];
-                    (doc.body.len_chars(), text.chars().count())
-                };
-                if let Some(doc) = self.docs.get_mut(&id) {
-                    doc.body.insert_chars(at, &text);
-                    doc.sel = RuneRange::new(at, at + added);
-                    doc.dirty = true;
-                }
+                let end = self.docs[&id].body.len_chars();
+                let at = self.replace_text(TextId::Body(id), RuneRange::caret(end), &text, 'F');
+                self.set_sel(TextId::Body(id), at);
                 if let Some(aux) = &mut fid.aux {
-                    aux.addr = RuneRange::new(at, at + added);
+                    aux.addr = at;
                 }
-                self.sync_layout(id);
-                self.emit_event(id, 'M', 'i', at, at, 0, &text.replace('\n', " "));
             }
             AcmeFile::Tag => {
                 for line in text.split_inclusive('\n') {
@@ -695,11 +750,7 @@ impl AcmeFs {
                     aux.addr = fid_addr;
                 }
             }
-            AcmeFile::Event => {
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    let _ = self.apply_event_line(id, line);
-                }
-            }
+            AcmeFile::Event => self.write_event(id, &text)?,
             AcmeFile::Errors => return Err(String::from("permission denied")),
         }
         Ok(count)
@@ -741,6 +792,48 @@ impl AcmeFs {
         }
         Ok(())
     }
+}
+
+/// Harvey's `Ebadevent`.
+pub const EBADEVENT: &str = "bad event syntax";
+/// A read of an empty `event` file: the server holds the request until an
+/// event arrives, as Harvey's `xfideventread` sleeps.
+pub const EVENT_WAIT: &str = "acme: event read waits";
+const MAX_EVENTS: usize = 4096;
+
+// Up to `count` bytes of queued events; a split line keeps its tail.
+fn take_events(events: &mut VecDeque<String>, count: usize) -> P9Result<Vec<u8>> {
+    if events.is_empty() {
+        return Err(String::from(EVENT_WAIT));
+    }
+    let mut out = Vec::new();
+    while let Some(line) = events.pop_front() {
+        let room = count - out.len();
+        if line.len() <= room {
+            out.extend_from_slice(line.as_bytes());
+            continue;
+        }
+        let mut cut = room;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.extend_from_slice(&line.as_bytes()[..cut]);
+        events.push_front(line[cut..].to_owned());
+        break;
+    }
+    Ok(out)
+}
+
+// `c1 c2 q0 q1\n`, spaces allowed before each number.
+fn parse_event_write(line: &str) -> Option<(char, usize, usize)> {
+    let mut chars = line.chars();
+    let _owner = chars.next()?;
+    let action = chars.next()?;
+    let rest = chars.as_str().strip_suffix('\n')?;
+    let mut fields = rest.split(' ').filter(|f| !f.is_empty());
+    let q0 = fields.next()?.parse().ok()?;
+    let q1 = fields.next()?.parse().ok()?;
+    fields.next().is_none().then_some((action, q0, q1))
 }
 
 fn slice_at(bytes: &[u8], offset: i64, count: usize) -> Vec<u8> {
@@ -878,14 +971,30 @@ impl Handler for AcmeFs {
             {
                 return Err(String::from("permission denied"));
             }
-            if matches!(node, AcmeNode::Index | AcmeNode::Log | AcmeNode::Cons) {
+            if matches!(node, AcmeNode::Index | AcmeNode::Log) {
                 return Err(String::from("permission denied"));
             }
+        }
+        if let AcmeNode::WinFile(id, AcmeFile::Event) = node {
+            let doc = self.docs.get_mut(&id).ok_or_else(|| String::from("window closed"))?;
+            doc.event_open += 1;
         }
         if let Some(aux) = &mut fid.aux {
             aux.opened = true;
         }
         Ok((self.qid(node), 0))
+    }
+
+    fn clunked(&mut self, fid: Fid<Self::Aux>) {
+        let Some(aux) = fid.aux else { return };
+        if let (true, Some(AcmeNode::WinFile(id, AcmeFile::Event))) = (aux.opened, aux.node)
+            && let Some(doc) = self.docs.get_mut(&id)
+        {
+            doc.event_open = doc.event_open.saturating_sub(1);
+            if doc.event_open == 0 {
+                doc.events.clear();
+            }
+        }
     }
 
     fn read(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, buf: &mut [u8]) -> P9Result<usize> {

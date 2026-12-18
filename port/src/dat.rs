@@ -3,6 +3,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::result::Result;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::attach::SharedId;
 use crate::mcslock::Lock;
@@ -101,6 +102,9 @@ pub const MCREATE: u32 = 0x0004;
 pub const MCACHE: u32 = 0x0010;
 /// `MNT_MESH_SOFT`: bypass a degraded mesh peer instead of wedging.
 pub const MNT_MESH_SOFT: u32 = 0x0020;
+/// `MAEAD`: mount(2) only — run the `9P2000.aead` client bootstrap over the
+/// fd through the caller's `/mnt/factotum/rpc`; never stored on an entry.
+pub const MAEAD: u32 = 0x0040;
 pub const MORDER: u32 = 0x0003;
 pub const MMASK: u32 = 0x0037;
 
@@ -116,6 +120,17 @@ pub struct MountEntry {
     pub mflag: u32,
     /// Monotonic mount id.
     pub mountid: u64,
+    /// What `#p/N/ns` names a `mount(2)` entry by (the donor's
+    /// `srvname(mchan)` and `cm->spec`); shared by the RFNAMEG copy, never
+    /// carried into a resolution snapshot.
+    pub label: Option<alloc::sync::Arc<MountLabel>>,
+}
+
+/// A mount's `ns` words: the service file it was mounted from, and its spec.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MountLabel {
+    pub source: Vec<u8>,
+    pub spec: Vec<u8>,
 }
 
 /// A kernel channel — an open-file handle bound to a device.  Grown from
@@ -133,8 +148,18 @@ pub struct Chan {
     /// convention).
     pub mode: u32,
     /// Channel offset — the streaming read/write position (pread/pwrite
-    /// with offset -1 use and advance this).
+    /// with offset -1 use and advance this). For an fd op this is the
+    /// working copy of `shared_off`, loaded by op_clone, stored by op_done.
     pub offset: u64,
+    /// The one offset of an open file (Plan 9's one chan, one offset):
+    /// dup/fork of an OPEN chan and op_clone share it; Chan::new and the
+    /// dup of an unopened (walked) chan mint a fresh one, so each open has
+    /// its own.
+    pub(crate) shared_off: Arc<AtomicU64>,
+    /// `offset` as last synced with `shared_off`: op_done stores back only
+    /// if the op moved off it (an explicit-offset pread is a no-op), and
+    /// dup publishes a direct advance past it.
+    pub(crate) op_base: u64,
     /// Device-table index of the serving device.
     pub dev: usize,
     /// The donor's `c->devno` (chan.c): the DEVICE-INSTANCE discriminator
@@ -196,6 +221,9 @@ pub struct Chan {
     /// `segattach_fd` maps this exact segment, and the close path releases
     /// the fd's reference.
     pub(crate) ring: Option<SharedId>,
+    /// The note group a `/proc/n/notepg` open latched (the donor's
+    /// `c->pgrpid.vers`); 0 for every other chan.
+    pub(crate) noteid: u64,
 }
 
 impl Chan {
@@ -205,6 +233,8 @@ impl Chan {
             untrusted_wire: false,
             mode,
             offset: 0,
+            shared_off: Arc::new(AtomicU64::new(0)),
+            op_base: 0,
             dev,
             devno: 0,
             path: Vec::new(),
@@ -218,6 +248,7 @@ impl Chan {
             iounit: 0,
             union_dir: None,
             ring: None,
+            noteid: 0,
         }
     }
 
@@ -244,6 +275,11 @@ impl Chan {
         self.mnt_fid.as_ref().map(|fid| **fid)
     }
 
+    /// The open file's current offset, as every fd sharing it sees it.
+    pub fn shared_offset(&self) -> u64 {
+        self.shared_off.load(Ordering::Relaxed)
+    }
+
     /// The devmnt 9P session on this chan (sys_mount's lookup).
     /// Set only by devmnt::fversion (in-crate); read cross-crate here.
     pub fn mnt_session(&self) -> Option<Arc<crate::devmnt::Mnt>> {
@@ -252,9 +288,9 @@ impl Chan {
 
     /// Value-dup for rfork's fd-table copy: a fresh Chan naming the
     /// same file/device (same dev/qid/mode; the paqfs entry handle is
-    /// cloned).  Plan 9's shared-Chan semantics (one offset, refcounted)
-    /// are approximated by a value copy — the streaming offset diverges
-    /// after the fork, which the measured smoke does not depend on.
+    /// cloned).  An OPEN chan's copy shares its offset (Plan 9's one
+    /// chan, one offset across dup and fork); an unopened chan's copy is
+    /// a walk result headed for its own open and gets a fresh one.
     ///
     /// THE PIPE EXCEPTION: an OPEN PIPE END chan's
     /// value copy is a NEW OPEN REFERENCE to the shared queue (the donor's
@@ -315,11 +351,22 @@ impl Chan {
         {
             crate::attach::retain_ring(id);
         }
+        let (offset, shared_off) = if self.copen {
+            // A chan advanced directly (outside an fd table) publishes it.
+            if self.offset != self.op_base {
+                self.shared_off.store(self.offset, Ordering::Relaxed);
+            }
+            (self.shared_offset(), self.shared_off.clone())
+        } else {
+            (self.offset, Arc::new(AtomicU64::new(self.offset)))
+        };
         Chan {
             qid: self.qid,
             untrusted_wire: self.untrusted_wire,
             mode: self.mode,
-            offset: self.offset,
+            offset,
+            shared_off,
+            op_base: offset,
             dev: self.dev,
             devno: self.devno,
             path: self.path.clone(),
@@ -333,6 +380,7 @@ impl Chan {
             iounit: self.iounit,
             union_dir: self.union_dir.clone(),
             ring: self.ring,
+            noteid: self.noteid,
         }
     }
 
@@ -351,6 +399,8 @@ impl Chan {
             untrusted_wire: self.untrusted_wire,
             mode: self.mode,
             offset: self.offset,
+            shared_off: self.shared_off.clone(),
+            op_base: self.op_base,
             dev: self.dev,
             devno: self.devno,
             path: self.path.clone(),
@@ -364,18 +414,67 @@ impl Chan {
             iounit: self.iounit,
             union_dir: self.union_dir.clone(),
             ring: self.ring,
+            noteid: self.noteid,
         }
     }
 
     /// A concurrent close can leave the operation holding the last fid or
     /// ORCLOSE token. Check both without decrementing device open counts:
     /// `op_clone` never incremented those counts.
-    pub fn drop_op_ref(self) {
+    pub fn drop_op_ref(&self) {
         if self.dev == DEV_MNT {
-            crate::devmnt::clunk_if_last(&self);
+            crate::devmnt::clunk_if_last(self);
         }
         // `FdGroup::op_done` can reach removal under the fd-group lock.
-        crate::namec::remove_if_last_rclose(&self);
+        crate::namec::remove_if_last_rclose(self);
+    }
+
+    /// The device open reference an fd op holds while it runs (Harvey's
+    /// fdtochan incref), so a sibling's close cannot run the device close
+    /// under it.  Covers the devip, devether and devssl conversation files,
+    /// pipe ends, devdraw clients, devgpu contexts, devvm VMs and
+    /// devvirtioport ports: every open count `Chan::dup` moves.  Runs under
+    /// the fd-group spin lock, so each arm is short and never sleeps (the
+    /// draw, gpu, vm and port bumps are queued).
+    pub(crate) fn hold_op_open(&self) {
+        if !self.copen {
+            return;
+        }
+        match self.dev {
+            DEV_IP => crate::devip::ref_open(self.qid.path),
+            DEV_ETHER => crate::devether::ref_open(self.qid.path),
+            DEV_PIPE => {
+                if let Some(pipe) = &self.pipe {
+                    crate::devpipe::ref_open_end(pipe, self.qid.path);
+                }
+            }
+            DEV_SSL => crate::devssl::ref_open(self.qid.path),
+            DEV_DRAW => crate::devdraw::ref_open(self.qid.path),
+            DEV_GPU => crate::devgpu::ref_open(self.qid.path),
+            DEV_VM => crate::devvm::ref_open(self.qid.path),
+            DEV_VIRTIO_PORT => crate::devvirtioport::ref_open(self.qid.path),
+            _ => {}
+        }
+    }
+
+    /// Drop the reference `hold_op_open` took; the last one runs the
+    /// device close (Harvey's cclose after the op).  Never under the
+    /// fd-group lock.
+    pub fn release_op_open(self) {
+        if !self.copen {
+            return;
+        }
+        match self.dev {
+            DEV_IP => crate::devip::close(&self),
+            DEV_ETHER => crate::devether::close(&self),
+            DEV_PIPE => crate::devpipe::close(&self),
+            DEV_SSL => crate::devssl::close(&self),
+            DEV_DRAW => crate::devdraw::close(&self),
+            DEV_GPU => crate::devgpu::close(&self),
+            DEV_VM => crate::devvm::close(&self),
+            DEV_VIRTIO_PORT => crate::devvirtioport::close(&self),
+            _ => {}
+        }
     }
 }
 

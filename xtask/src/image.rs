@@ -39,6 +39,12 @@ use crate::Result;
 /// `IMAGE-GENERATOR`, so a typo can never stage a file from nothing.
 const GENERATORS: &[&str] = &["authdomain", "ndb-template"];
 
+/// The p9sk1 ticket line's image members: keyfs's key file and the nvram
+/// machine key.  Only a `legacy_auth = true` image may carry them (the mesh
+/// domain authority is r9's only identity root; `/adm/keys/` as a directory
+/// is the mesh tools' key store and stays open).
+const LEGACY_AUTH_PATHS: &[&str] = &["/adm/keys", "/adm/nvram"];
+
 /// One image's declarative manifest.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +55,10 @@ pub struct Manifest {
     pub arch: String,
     /// The image name (used in error text and the member-list record).
     pub image: String,
+    /// The image explicitly opts into the legacy p9sk1 ticket line: the
+    /// `authdomain` generator and the `/adm/keys` / `/adm/nvram` members.
+    #[serde(default)]
+    pub legacy_auth: bool,
     /// The image's files.
     #[serde(default)]
     pub file: Vec<FileEntry>,
@@ -350,6 +360,29 @@ pub fn validate(manifest: &Manifest) -> Result<()> {
                  image path — libraries are an audit table (HARN-03), and image members are \
                  [[file]] entries",
                 manifest.image, library.name
+            )
+            .into());
+        }
+    }
+    validate_legacy_auth(manifest)
+}
+
+/// The ticket line is fenced: an `authdomain` entry or a `/adm/keys` /
+/// `/adm/nvram` member needs `legacy_auth = true` (`IMAGE-LEGACY-AUTH`).
+fn validate_legacy_auth(manifest: &Manifest) -> Result<()> {
+    if manifest.legacy_auth {
+        return Ok(());
+    }
+    for file in &manifest.file {
+        let generated = file.generator.as_deref() == Some("authdomain");
+        if generated || LEGACY_AUTH_PATHS.contains(&file.path.as_str()) {
+            return Err(format!(
+                "IMAGE-LEGACY-AUTH: image manifest for \"{}\": entry {} belongs to the legacy \
+                 p9sk1 ticket line ({}); the mesh domain authority is the only identity root, so \
+                 only a manifest that sets legacy_auth = true may carry it",
+                manifest.image,
+                file.path,
+                if generated { "generator = \"authdomain\"" } else { "keyfs/nvram key material" }
             )
             .into());
         }
@@ -930,7 +963,7 @@ fn stage_full_with(
                     )
                     .into());
                 }
-                copy_with_mode(
+                copy_stripped_with_mode(
                     &canonical_src,
                     &dest,
                     parse_mode(file.mode.as_deref().unwrap_or("0755"), &manifest.image, &file.path)?,
@@ -1205,6 +1238,61 @@ fn copy_with_mode(src: &Path, dest: &Path, mode: u32) -> Result<()> {
     fs::copy(src, dest)?;
     fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+/// Stage a `rust` member without its symbol table: the host ELF under
+/// `target/std/` keeps the symbols `cargo xtask symbolize` reads, and the
+/// image (bounded by the kernel's boot-module stash) carries code only.
+fn copy_stripped_with_mode(src: &Path, dest: &Path, mode: u32) -> Result<()> {
+    let mut magic = [0u8; 4];
+    let is_elf = fs::File::open(src)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF";
+    if !is_elf {
+        return copy_with_mode(src, dest, mode);
+    }
+    let objcopy = objcopy();
+    let status = Command::new(&objcopy)
+        .arg("--strip-all")
+        .arg(src)
+        .arg(dest)
+        .status()
+        .map_err(|e| -> crate::DynError {
+            format!("cannot run {} to strip {}: {e}", objcopy.display(), src.display()).into()
+        })?;
+    if !status.success() {
+        return Err(format!("{} --strip-all {} failed: {status}", objcopy.display(), src.display())
+            .into());
+    }
+    fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// `$OBJCOPY`, else the toolchain's llvm-tools `llvm-objcopy`, else the
+/// one on `PATH`.
+fn objcopy() -> PathBuf {
+    if let Some(path) = std::env::var_os("OBJCOPY").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let sysroot = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()));
+    if let Some(rustlib) = sysroot.map(|root| root.join("lib/rustlib")) {
+        if let Ok(entries) = fs::read_dir(&rustlib) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("bin/llvm-objcopy");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("llvm-objcopy")
 }
 
 /// The image path without its leading or trailing `/` (the staging-tree
@@ -3530,6 +3618,109 @@ from = \"target/std/x86_64/stale.aout\"
         }
     }
 
+    /// The ticket line's members and generator need `legacy_auth = true`;
+    /// the mesh tools' `/adm/keys/` directory does not.
+    #[test]
+    fn legacy_auth_fences_the_ticket_line_members() {
+        let with_member = |path: &str| {
+            workspace_manifest().replace("/lib/THIRD_PARTY_LICENSES.md", path)
+        };
+        for path in LEGACY_AUTH_PATHS {
+            let err = parse_manifest(&with_member(path)).unwrap_err().to_string();
+            assert!(err.contains("IMAGE-LEGACY-AUTH") && err.contains(path), "{err}");
+            let opted = with_member(path).replace("image = \"chain\"", "image = \"chain\"\nlegacy_auth = true");
+            parse_manifest(&opted).unwrap();
+        }
+        parse_manifest(&with_member("/adm/keys/da.sign")).unwrap();
+        let text = generator_manifest(None).replace("legacy_auth = true\n", "");
+        let err = parse_manifest(&text).unwrap_err().to_string();
+        assert!(err.contains("IMAGE-LEGACY-AUTH"), "{err}");
+    }
+
+    /// Mesh-only: no shipped image opts into the ticket line.
+    #[test]
+    fn no_shipped_image_opts_into_the_ticket_line() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+        let mut opted = Vec::new();
+        for arch in ["amd64", "arm64"] {
+            for entry in fs::read_dir(root.join(arch)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "toml") {
+                    let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+                    if manifest.legacy_auth {
+                        opted.push(format!("{arch}/{}", manifest.image));
+                    }
+                }
+            }
+        }
+        opted.sort();
+        assert!(opted.is_empty(), "{opted:?}");
+    }
+
+    /// acme mounts its pipe on /mnt/acme and rio's window shells mount on /mnt/wsys
+    /// (Harvey fsys.c / rio filsysmount); a missing directory fails every acme command.
+    #[test]
+    fn arm64_manifests_with_acme_or_rio_carry_their_mount_points() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/arm64");
+        let mut checked = 0;
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+            let ships = |bin: &str| manifest.file.iter().any(|f| f.path == format!("/arm64/bin/{bin}"));
+            let has_dir = |dir: &str| manifest.dir.iter().any(|d| d.path == dir);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if ships("acme") {
+                assert!(has_dir("/mnt/acme"), "{name} ships acme without /mnt/acme");
+                checked += 1;
+            }
+            if ships("rio") {
+                assert!(has_dir("/mnt/wsys"), "{name} ships rio without /mnt/wsys");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4, "desktop and desktop-evidence ship acme and rio");
+    }
+
+    /// The plumber mounts on /mnt/plumb and reads $home/lib/plumbing, which
+    /// includes /sys/lib/plumb/basic and fileaddr (Harvey plumber.c, fsys.c);
+    /// an image shipping it ships plumb, the mount point and the rules.
+    #[test]
+    fn manifests_with_the_plumber_carry_its_mount_point_and_rules() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+        let mut checked = Vec::new();
+        for arch in ["amd64", "arm64"] {
+            for entry in fs::read_dir(root.join(arch)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "toml") {
+                    continue;
+                }
+                let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+                let file = |p: &str| manifest.file.iter().find(|f| f.path == p);
+                let Some(plumber) = file(&format!("/{arch}/bin/plumber")) else { continue };
+                let name = format!("{arch}/{}", manifest.image);
+                let elf = |tool: &str| {
+                    let dir = if arch == "amd64" { "x86_64" } else { "aarch64" };
+                    Some(format!("target/std/{dir}/{tool}.elf"))
+                };
+                assert_eq!(plumber.from, elf("plumber"), "{name}: plumber is plumber.elf");
+                let plumb = file(&format!("/{arch}/bin/plumb"));
+                assert_eq!(plumb.and_then(|f| f.from.clone()), elf("plumb"), "{name}: plumb");
+                assert!(manifest.dir.iter().any(|d| d.path == "/mnt/plumb"), "{name}: /mnt/plumb");
+                for rules in
+                    ["/usr/glenda/lib/plumbing", "/sys/lib/plumb/basic", "/sys/lib/plumb/fileaddr"]
+                {
+                    assert!(file(rules).is_some(), "{name} ships the plumber without {rules}");
+                }
+                checked.push(name);
+            }
+        }
+        checked.sort();
+        assert_eq!(checked, ["amd64/cpu", "arm64/desktop", "arm64/desktop-evidence"]);
+    }
+
     /// The reference comparison reports an r9-built member and does not
     /// differ over it; a member nothing declares is still `added`.
     #[test]
@@ -3956,6 +4147,7 @@ esac
             r#"schema = 1
 arch = "amd64"
 image = "cpu"
+legacy_auth = true
 
 [[file]]
 path = "/adm/nvram"
@@ -4343,8 +4535,8 @@ tokens = ["@GUESTV4@", "@MASKV4@", "@GWV4@", "@ETHER@"]
     fn the_migrated_amd64_manifests_carry_no_harvey_sources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/amd64");
         for name in [
-            "auth", "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net",
-            "services", "smpstress", "substrate", "suite", "tier",
+            "chain", "churn", "cpu", "largemem", "marker", "mempressure", "net", "services",
+            "smpstress", "substrate", "suite", "tier",
         ] {
             let text = fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
             let manifest = parse_manifest(&text).unwrap();

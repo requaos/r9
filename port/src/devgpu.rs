@@ -2366,6 +2366,9 @@ fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
 type LiveBackend = alloc::boxed::Box<dyn GpuBackend>;
 
 static LIVE_GPU: Lock<Option<GpuDevice<LiveBackend>>> = Lock::new("devgpu", None);
+/// Context bumps from under the fd-group lock: LIVE_GPU is held across
+/// backend round trips, so they are queued, not taken under it.
+static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("gpurefs");
 
 /// Publish the arch's bound backend as the live `#G` (and `#i` scanout)
 /// device.  Boot context, once; a second publication is a boot bug.
@@ -2415,6 +2418,7 @@ fn live_device<R>(f: impl FnOnce(&mut GpuDevice<LiveBackend>) -> Result<R>) -> R
     let Some(device) = guard.as_mut() else {
         return Err("devgpu: no GPU bound (#G)");
     };
+    DEFERRED_REFS.apply(|path| device.ref_open(path));
     f(device)
 }
 
@@ -2465,12 +2469,10 @@ pub fn close(c: &Chan) {
     });
 }
 
-/// Bump a context's open count for a dup'd chan.
+/// Bump a context's open count for a dup'd chan or an fd op's hold
+/// (queued: both run under the fd-group spin lock).
 pub fn ref_open(path: u64) {
-    let _ = live_device(|device| {
-        device.ref_open(path);
-        Ok(())
-    });
+    DEFERRED_REFS.push(path);
 }
 
 /// Stat a node.

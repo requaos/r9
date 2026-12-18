@@ -58,6 +58,10 @@ object NativeBridge {
         psk: ByteArray?,
     ): Int
 
+    @JvmStatic external fun nativeConnectProfile(
+        endpoint: String, domain: String, uname: String, profile: String, rpc: String,
+    ): Int
+
     @JvmStatic external fun nativeDisconnect(id: Int): Boolean
 
     @JvmStatic external fun nativeLastError(): String?

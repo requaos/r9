@@ -21,6 +21,12 @@ pub const R9_QR_MAGIC: [u8; 5] = *b"R9QR1";
 pub const QR_KIND_TICKET: u8 = 0x01;
 /// A pre-signed air-gapped bundle.
 pub const QR_KIND_OFFLINE_BUNDLE: u8 = 0x02;
+/// `R9EB1` flag: the sub-authority certificate and key follow.
+pub const BUNDLE_FLAG_HAS_SUBCA: u8 = 0x01;
+/// `R9EB1` flag: the domain PSK follows, wrapped under the invite token.
+pub const BUNDLE_FLAG_HAS_PSK: u8 = 0x02;
+/// The label of the pad that wraps the domain PSK in a bundle.
+pub const PSK_WRAP_LABEL: &[u8] = b"r9 enroll psk";
 
 /// A parsed scan.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,6 +52,8 @@ pub enum QrEnrollmentInvite {
         edge_cert: MeshCert,
         edge_dial: String,
         sas_digits: u32,
+        /// The domain PSK, when the authority put it in the QR.
+        domain_psk: Option<[u8; 32]>,
     },
 }
 
@@ -127,6 +135,9 @@ pub fn parse_qr_uri(uri: &str) -> Result<QrEnrollmentInvite, QrError> {
     if raw.len() < 6 || raw[0..5] != R9_QR_MAGIC {
         return Err(QrError::BadMagic);
     }
+    if raw.len() < 41 {
+        return Err(QrError::Truncated);
+    }
     let kind = raw[5];
     let ca_kid = u16::from_le_bytes([raw[6], raw[7]]);
     let mut ca_ed25519_pub = [0u8; 32];
@@ -170,9 +181,15 @@ pub fn parse_qr_uri(uri: &str) -> Result<QrEnrollmentInvite, QrError> {
             let mut edge_cert = [0u8; MESH_CERT_LEN];
             edge_cert.copy_from_slice(take(&raw, &mut cursor, MESH_CERT_LEN)?);
             let (edge_dial, end) = read_lp_str(&raw, cursor)?;
-            if end != raw.len() {
-                return Err(QrError::BadLength);
-            }
+            let domain_psk = match raw.len() - end {
+                0 => None,
+                32 => {
+                    let mut psk = [0u8; 32];
+                    psk.copy_from_slice(&raw[end..]);
+                    Some(psk)
+                }
+                _ => return Err(QrError::BadLength),
+            };
             let user_cert = MeshCert::from_bytes(&user_cert)?;
             let edge_cert = MeshCert::from_bytes(&edge_cert)?;
             if user_cert.version != MESH_CERT_VERSION
@@ -196,6 +213,7 @@ pub fn parse_qr_uri(uri: &str) -> Result<QrEnrollmentInvite, QrError> {
                 edge_cert,
                 edge_dial: edge_dial.to_string(),
                 sas_digits,
+                domain_psk,
             })
         }
         _ => Err(QrError::UnsupportedKind),
@@ -237,7 +255,28 @@ pub fn compute_six_digit_sas(payload: &[u8]) -> u32 {
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000
 }
 
-/// The 500/532-byte `R9EB1` response.
+/// The pad a bundle's domain PSK is XORed with:
+/// `Keyed_BLAKE3(one_time_token, "r9 enroll psk" || static_x25519_pub)`, so
+/// only the invite's holder can read it, and only for the key it claimed.
+pub fn psk_wrap_pad(one_time_token: &[u8; 32], static_x25519_pub: &[u8; 32]) -> [u8; 32] {
+    let mut msg = [0u8; 13 + 32];
+    msg[..PSK_WRAP_LABEL.len()].copy_from_slice(PSK_WRAP_LABEL);
+    msg[PSK_WRAP_LABEL.len()..].copy_from_slice(static_x25519_pub);
+    blake3_keyed(one_time_token, &msg)
+}
+
+/// XOR a domain PSK with [`psk_wrap_pad`]; it both wraps and unwraps.
+pub fn wrap_psk(psk: &[u8; 32], one_time_token: &[u8; 32], pub_key: &[u8; 32]) -> [u8; 32] {
+    let pad = psk_wrap_pad(one_time_token, pub_key);
+    let mut out = [0u8; 32];
+    for (o, (a, b)) in out.iter_mut().zip(psk.iter().zip(pad.iter())) {
+        *o = a ^ b;
+    }
+    out
+}
+
+/// The `R9EB1` response: 500 bytes, +32 with a sub-authority (its signing
+/// key), +32 with the wrapped domain PSK, in that order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EnrollBundle {
     pub has_subca: bool,
@@ -249,6 +288,8 @@ pub struct EnrollBundle {
     pub subca_cert: MeshCert,
     pub subca_ed25519_pub: [u8; 32],
     pub edge_cert: MeshCert,
+    /// The domain PSK under [`wrap_psk`], when the authority sends one.
+    pub wrapped_psk: Option<[u8; 32]>,
 }
 
 impl EnrollBundle {
@@ -257,8 +298,13 @@ impl EnrollBundle {
         if buf.len() < 6 || buf[0..5] != *b"R9EB1" {
             return Err(QrError::BadMagic);
         }
-        let has_subca = (buf[5] & 1) != 0;
-        let expected = if has_subca { 532 } else { 500 };
+        if buf[5] & !(BUNDLE_FLAG_HAS_SUBCA | BUNDLE_FLAG_HAS_PSK) != 0 {
+            return Err(QrError::UnsupportedKind);
+        }
+        let has_subca = (buf[5] & BUNDLE_FLAG_HAS_SUBCA) != 0;
+        let has_psk = (buf[5] & BUNDLE_FLAG_HAS_PSK) != 0;
+        let psk_at = if has_subca { 532 } else { 500 };
+        let expected = psk_at + if has_psk { 32 } else { 0 };
         if buf.len() != expected {
             return Err(QrError::Truncated);
         }
@@ -275,6 +321,11 @@ impl EnrollBundle {
         if has_subca {
             subca_ed25519_pub.copy_from_slice(&buf[500..532]);
         }
+        let wrapped_psk = has_psk.then(|| {
+            let mut psk = [0u8; 32];
+            psk.copy_from_slice(&buf[psk_at..psk_at + 32]);
+            psk
+        });
         Ok(Self {
             has_subca,
             ca_kid,
@@ -285,14 +336,17 @@ impl EnrollBundle {
             subca_cert,
             subca_ed25519_pub,
             edge_cert,
+            wrapped_psk,
         })
     }
 
     /// Encode the bundle.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0u8; if self.has_subca { 532 } else { 500 }];
+        let psk_at = if self.has_subca { 532 } else { 500 };
+        let mut out = vec![0u8; psk_at + if self.wrapped_psk.is_some() { 32 } else { 0 }];
         out[0..5].copy_from_slice(b"R9EB1");
-        out[5] = if self.has_subca { 1 } else { 0 };
+        out[5] = if self.has_subca { BUNDLE_FLAG_HAS_SUBCA } else { 0 }
+            | if self.wrapped_psk.is_some() { BUNDLE_FLAG_HAS_PSK } else { 0 };
         out[6..8].copy_from_slice(&self.ca_kid.to_le_bytes());
         out[8..10].copy_from_slice(&self.current_epoch.to_le_bytes());
         out[10..12].copy_from_slice(&self.pop_ttl_secs.to_le_bytes());
@@ -302,6 +356,9 @@ impl EnrollBundle {
         out[348..500].copy_from_slice(&self.edge_cert.to_bytes());
         if self.has_subca {
             out[500..532].copy_from_slice(&self.subca_ed25519_pub);
+        }
+        if let Some(psk) = &self.wrapped_psk {
+            out[psk_at..].copy_from_slice(psk);
         }
         out
     }
@@ -326,6 +383,31 @@ pub fn verify_enroll_bundle(
     current_epoch: u16,
     expected_peer_pub: Option<&[u8; 32]>,
 ) -> Result<VerifiedEnrollment, QrError> {
+    verify_enroll_bundle_as(
+        bundle,
+        domain,
+        expected_ca_kid,
+        expected_ca_pub,
+        crl,
+        current_epoch,
+        expected_peer_pub,
+        CertFlags::NODE | CertFlags::USER,
+    )
+}
+
+/// [`verify_enroll_bundle`] with the leaf roles to require: `NODE | USER`
+/// for a person, `NODE` for a machine.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_enroll_bundle_as(
+    bundle: &EnrollBundle,
+    domain: &str,
+    expected_ca_kid: u16,
+    expected_ca_pub: &[u8; 32],
+    crl: &impl CrlChecker,
+    current_epoch: u16,
+    expected_peer_pub: Option<&[u8; 32]>,
+    leaf_roles: u8,
+) -> Result<VerifiedEnrollment, QrError> {
     if bundle.ca_kid != expected_ca_kid || bundle.ca_ed25519_pub != *expected_ca_pub {
         return Err(QrError::RootAuthorityMismatch);
     }
@@ -345,7 +427,7 @@ pub fn verify_enroll_bundle(
         crl,
         &dir,
         &domain_hash,
-        CertFlags::NODE | CertFlags::USER,
+        leaf_roles,
         current_epoch,
         expected_peer_pub,
     )?;
@@ -654,6 +736,7 @@ mod tests {
             subca_cert: subca,
             subca_ed25519_pub: sub_pub,
             edge_cert: edge,
+            wrapped_psk: None,
         };
         let bytes = bundle.to_bytes();
         assert_eq!(bytes.len(), 532);
@@ -690,5 +773,49 @@ mod tests {
         raw[5] = 0x7F;
         let bad = format!("{R9_QR_URI_PREFIX}{}", b64(&raw));
         assert_eq!(parse_qr_uri(&bad), Err(QrError::UnsupportedKind));
+        let short = format!("{R9_QR_URI_PREFIX}{}", b64(&raw[..20]));
+        assert_eq!(parse_qr_uri(&short), Err(QrError::Truncated), "no out-of-bounds read");
+    }
+
+    #[test]
+    fn a_wrapped_psk_rides_after_the_subca_and_only_the_token_opens_it() {
+        let edge = mint(&ROOT_SEED, 1, 8, 0, CertFlags::NODE, 0, x25519(0x42), None);
+        let user = mint(&ROOT_SEED, 1, 7, 1001, CertFlags::NODE, 0, x25519(0x41), None);
+        let token = [0xA5; 32];
+        let psk = [0x41; 32];
+        let wrapped = wrap_psk(&psk, &token, &x25519(0x41));
+        assert_ne!(wrapped, psk);
+        let bundle = EnrollBundle {
+            has_subca: false,
+            ca_kid: 1,
+            current_epoch: 1,
+            pop_ttl_secs: 120,
+            ca_ed25519_pub: root_pub(),
+            user_cert: user,
+            subca_cert: MeshCert::empty(),
+            subca_ed25519_pub: [0; 32],
+            edge_cert: edge,
+            wrapped_psk: Some(wrapped),
+        };
+        let bytes = bundle.to_bytes();
+        assert_eq!((bytes.len(), bytes[5]), (532, BUNDLE_FLAG_HAS_PSK));
+        let back = EnrollBundle::from_bytes(&bytes).expect("decode");
+        assert_eq!(back, bundle);
+        assert_eq!(wrap_psk(&back.wrapped_psk.unwrap(), &token, &x25519(0x41)), psk);
+        assert_ne!(wrap_psk(&back.wrapped_psk.unwrap(), &[0xA6; 32], &x25519(0x41)), psk);
+        let node = verify_enroll_bundle_as(
+            &back,
+            DOMAIN,
+            1,
+            &root_pub(),
+            &NoRevocations,
+            2,
+            Some(&x25519(0x41)),
+            CertFlags::NODE,
+        );
+        assert!(node.is_ok(), "{node:?}");
+        assert!(
+            verify_enroll_bundle(&back, DOMAIN, 1, &root_pub(), &NoRevocations, 2, None).is_err()
+        );
     }
 }

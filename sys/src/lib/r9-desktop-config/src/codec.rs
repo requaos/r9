@@ -1,0 +1,463 @@
+//! Versioned `svc/desktop.cfg` text codec (design §3.2, `CONTRACT.md`).
+
+use crate::color::ColorRole;
+use crate::settings::{DesktopSettings, RawDesktopSettings, RawScrollStep, validate};
+use core::fmt;
+
+pub const WIRE_VERSION: u32 = 1;
+pub const MAX_FILE_BYTES: usize = 64 * 1024;
+
+/// Pre-existing launch metadata; reload never replays launches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchMeta {
+    pub vdbar: bool,
+    pub workspaces: u32,
+    pub autolaunch: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopFile {
+    pub launch: LaunchMeta,
+    pub settings: DesktopSettings,
+    /// True when decoded from a headerless pre-v1 file.
+    pub legacy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodecError {
+    TooLarge,
+    InvalidUtf8,
+    CarriageReturn,
+    UnsupportedVersion(String),
+    MissingEquals {
+        line: usize,
+    },
+    BadEscape {
+        line: usize,
+    },
+    UnknownKey {
+        line: usize,
+        key: String,
+    },
+    DuplicateKey {
+        line: usize,
+        key: String,
+    },
+    MissingKey(&'static str),
+    BadValue {
+        line: usize,
+        key: String,
+    },
+    /// Decoded values failed `settings::validate`.
+    Invalid(crate::DesktopError),
+    /// `legacy: true` on encode with non-default settings.
+    LegacyCustomized,
+}
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CodecError::TooLarge => write!(f, "desktop.cfg exceeds {MAX_FILE_BYTES} bytes"),
+            CodecError::InvalidUtf8 => f.write_str("desktop.cfg is not UTF-8"),
+            CodecError::CarriageReturn => f.write_str("desktop.cfg contains CR"),
+            CodecError::UnsupportedVersion(v) => write!(f, "unsupported desktop.cfg version {v:?}"),
+            CodecError::MissingEquals { line } => write!(f, "line {line}: expected key=value"),
+            CodecError::BadEscape { line } => write!(f, "line {line}: malformed %HH escape"),
+            CodecError::UnknownKey { line, key } => write!(f, "line {line}: unknown key {key:?}"),
+            CodecError::DuplicateKey { line, key } => {
+                write!(f, "line {line}: duplicate key {key:?}")
+            }
+            CodecError::MissingKey(key) => write!(f, "missing key {key:?}"),
+            CodecError::BadValue { line, key } => write!(f, "line {line}: bad value for {key:?}"),
+            CodecError::Invalid(e) => write!(f, "{e}"),
+            CodecError::LegacyCustomized => {
+                f.write_str("a legacy desktop.cfg cannot carry customization")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+/// Dotted wire keys of the fixed scalar leaves, bytewise sorted, and whether
+/// each may be omitted (null, or the 2026-12-17 optional key at its default).
+const FIXED_KEYS: [(&str, bool); 29] = [
+    ("background.color", true),
+    ("background.fit", false),
+    ("background.image", true),
+    ("effects.dropShadow.color", false),
+    ("effects.dropShadow.enable", false),
+    ("effects.dropShadow.offsetX", false),
+    ("effects.dropShadow.offsetY", false),
+    ("effects.dropShadow.opacity", false),
+    ("effects.dropShadow.radius", false),
+    ("effects.dropShadow.spread", false),
+    ("effects.windowOpacity.focused", false),
+    ("effects.windowOpacity.unfocused", false),
+    ("input.mouse.chordSlopPx", false),
+    ("input.mouse.chordWindowMs", false),
+    ("input.scroll.followsPointer", false),
+    ("input.scroll.invert", false),
+    ("input.scroll.linesPerStep", false),
+    ("input.scroll.wheel.enable", true),
+    ("shell.font.antialias", false),
+    ("shell.font.family", false),
+    ("shell.font.lineSpacing", false),
+    ("shell.font.padding", false),
+    ("shell.font.path", true),
+    ("shell.font.scale", false),
+    ("shell.font.size", false),
+    ("shell.font.source", false),
+    ("shell.font.weight", false),
+    ("theme.borderWidth", false),
+    ("theme.preset", false),
+];
+
+/// `theme.colors.<key>` in `ColorRole::ALL` order.
+const COLOR_KEYS: [&str; ColorRole::COUNT] = [
+    "theme.colors.desktop",
+    "theme.colors.windowBg",
+    "theme.colors.windowBgUnfocused",
+    "theme.colors.windowFg",
+    "theme.colors.cursor",
+    "theme.colors.focusBorder",
+    "theme.colors.idleBorder",
+    "theme.colors.scrollBg",
+    "theme.colors.scrollThumb",
+    "theme.colors.scrollRule",
+    "theme.colors.menuBg",
+    "theme.colors.menuBorder",
+    "theme.colors.menuHover",
+    "theme.colors.menuText",
+    "theme.colors.menuHoverText",
+    "theme.colors.sweep",
+    "theme.colors.selectionBg",
+    "theme.colors.selectionFg",
+    "theme.colors.pointerFill",
+    "theme.colors.pointerOutline",
+    "theme.colors.titleBg",
+    "theme.colors.titleFocused",
+    "theme.colors.titleIdle",
+    "theme.colors.gpuPlaceholder",
+    "theme.colors.vdbarBg",
+    "theme.colors.vdbarActive",
+    "theme.colors.vdbarTab",
+    "theme.colors.vdbarText",
+    "theme.colors.vdbarBadge",
+];
+
+const BINDINGS_KEY: &str = "input.mouse.bindings";
+
+fn needs_escape(b: u8) -> bool {
+    b == b'%' || b < 0x20 || b == 0x7F
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() && needs_escape(c as u8) {
+            out.push_str(&format!("%{:02X}", c as u8));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+// Only canonical escapes (uppercase, of a byte that must be escaped) are accepted.
+fn unescape(v: &str, line: usize, key: &str) -> Result<String, CodecError> {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let hi = bytes.get(i + 1).copied().and_then(hex_digit);
+            let lo = bytes.get(i + 2).copied().and_then(hex_digit);
+            match (hi, lo) {
+                (Some(hi), Some(lo)) if needs_escape(hi << 4 | lo) => out.push(hi << 4 | lo),
+                _ => return Err(CodecError::BadEscape { line }),
+            }
+            i += 3;
+        } else if needs_escape(b) {
+            return Err(CodecError::BadValue { line, key: key.to_string() });
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    // Escapes only produce ASCII, so the result stays valid UTF-8.
+    String::from_utf8(out).map_err(|_| CodecError::InvalidUtf8)
+}
+
+fn parse_int(v: &str) -> Option<i64> {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    let canonical = v == "0"
+        || (!digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !digits.starts_with('0'));
+    if canonical { v.parse().ok() } else { None }
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+enum Wire {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+fn scalars(r: &RawDesktopSettings) -> Vec<(&'static str, Wire)> {
+    use Wire::{Bool, Int, Str};
+    let mut out = Vec::new();
+    let mut opt = |key: &'static str, v: &Option<String>| {
+        if let Some(v) = v {
+            out.push((key, Str(v.clone())));
+        }
+    };
+    opt("background.color", &r.background_color);
+    opt("background.image", &r.background_image);
+    opt("shell.font.path", &r.font_path);
+    if !r.scroll_wheel_enable {
+        out.push(("input.scroll.wheel.enable", Bool(false)));
+    }
+    out.extend([
+        ("background.fit", Str(r.background_fit.clone())),
+        ("effects.dropShadow.color", Str(r.shadow_color.clone())),
+        ("effects.dropShadow.enable", Bool(r.shadow_enable)),
+        ("effects.dropShadow.offsetX", Int(r.shadow_offset_x)),
+        ("effects.dropShadow.offsetY", Int(r.shadow_offset_y)),
+        ("effects.dropShadow.opacity", Int(r.shadow_opacity)),
+        ("effects.dropShadow.radius", Int(r.shadow_radius)),
+        ("effects.dropShadow.spread", Int(r.shadow_spread)),
+        ("effects.windowOpacity.focused", Int(r.opacity_focused)),
+        ("effects.windowOpacity.unfocused", Int(r.opacity_unfocused)),
+        ("input.mouse.chordSlopPx", Int(r.chord_slop_px)),
+        ("input.mouse.chordWindowMs", Int(r.chord_window_ms)),
+        ("input.scroll.followsPointer", Bool(r.scroll_follows_pointer)),
+        ("input.scroll.invert", Bool(r.scroll_invert)),
+        (
+            "input.scroll.linesPerStep",
+            match &r.scroll_lines_per_step {
+                RawScrollStep::Int(n) => Int(*n),
+                RawScrollStep::Str(s) => Str(s.clone()),
+            },
+        ),
+        ("shell.font.antialias", Bool(r.font_antialias)),
+        ("shell.font.family", Str(r.font_family.clone())),
+        ("shell.font.lineSpacing", Int(r.font_line_spacing)),
+        ("shell.font.padding", Int(r.font_padding)),
+        ("shell.font.scale", Int(r.font_scale)),
+        ("shell.font.size", Int(r.font_size)),
+        ("shell.font.source", Str(r.font_source.clone())),
+        ("shell.font.weight", Str(r.font_weight.clone())),
+        ("theme.borderWidth", Int(r.theme_border_width)),
+        ("theme.preset", Str(r.theme_preset.clone())),
+    ]);
+    for (role, v) in &r.theme_colors {
+        out.push((COLOR_KEYS[*role as usize], Str(v.clone())));
+    }
+    out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    out
+}
+
+fn finish(text: String) -> Result<Vec<u8>, CodecError> {
+    if text.len() > MAX_FILE_BYTES {
+        return Err(CodecError::TooLarge);
+    }
+    Ok(text.into_bytes())
+}
+
+fn launch_header(launch: &LaunchMeta) -> String {
+    format!("vdbar={}\nworkspaces={}\n", launch.vdbar, launch.workspaces)
+}
+
+/// Deterministic bytes; same input → same output on every host.  A
+/// `legacy` file is written in the exact headerless pre-v1 form.
+pub fn encode(file: &DesktopFile) -> Result<Vec<u8>, CodecError> {
+    if file.legacy {
+        if file.settings != DesktopSettings::default() {
+            return Err(CodecError::LegacyCustomized);
+        }
+        let mut text = launch_header(&file.launch);
+        for (i, app) in file.launch.autolaunch.iter().enumerate() {
+            if app.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(CodecError::BadValue { line: 3 + i, key: "autolaunch".into() });
+            }
+            text.push_str(&format!("autolaunch={app}\n"));
+        }
+        return finish(text);
+    }
+    let raw = file.settings.to_raw();
+    validate(&raw).map_err(CodecError::Invalid)?;
+    let mut text = format!("version={WIRE_VERSION}\n");
+    text.push_str(&launch_header(&file.launch));
+    for app in &file.launch.autolaunch {
+        text.push_str(&format!("autolaunch={}\n", escape(app)));
+    }
+    for (key, value) in scalars(&raw) {
+        let value = match value {
+            Wire::Bool(b) => b.to_string(),
+            Wire::Int(n) => n.to_string(),
+            Wire::Str(s) => escape(&s),
+        };
+        text.push_str(&format!("{key}={value}\n"));
+    }
+    for b in &raw.mouse_bindings {
+        text.push_str(&format!("{BINDINGS_KEY}={}\n", escape(b)));
+    }
+    finish(text)
+}
+
+fn static_key(key: &str) -> Option<&'static str> {
+    FIXED_KEYS.iter().map(|(k, _)| *k).chain(COLOR_KEYS).find(|k| *k == key)
+}
+
+fn apply(
+    r: &mut RawDesktopSettings,
+    key: &'static str,
+    v: &str,
+    line: usize,
+) -> Result<(), CodecError> {
+    let bad = || CodecError::BadValue { line, key: key.to_string() };
+    let string = || unescape(v, line, key);
+    let int = || parse_int(v).ok_or_else(bad);
+    let boolean = || parse_bool(v).ok_or_else(bad);
+    match key {
+        "background.color" => r.background_color = Some(string()?),
+        "background.fit" => r.background_fit = string()?,
+        "background.image" => r.background_image = Some(string()?),
+        "effects.dropShadow.color" => r.shadow_color = string()?,
+        "effects.dropShadow.enable" => r.shadow_enable = boolean()?,
+        "effects.dropShadow.offsetX" => r.shadow_offset_x = int()?,
+        "effects.dropShadow.offsetY" => r.shadow_offset_y = int()?,
+        "effects.dropShadow.opacity" => r.shadow_opacity = int()?,
+        "effects.dropShadow.radius" => r.shadow_radius = int()?,
+        "effects.dropShadow.spread" => r.shadow_spread = int()?,
+        "effects.windowOpacity.focused" => r.opacity_focused = int()?,
+        "effects.windowOpacity.unfocused" => r.opacity_unfocused = int()?,
+        "input.mouse.chordSlopPx" => r.chord_slop_px = int()?,
+        "input.mouse.chordWindowMs" => r.chord_window_ms = int()?,
+        "input.scroll.followsPointer" => r.scroll_follows_pointer = boolean()?,
+        "input.scroll.invert" => r.scroll_invert = boolean()?,
+        "input.scroll.linesPerStep" => {
+            r.scroll_lines_per_step = match parse_int(v) {
+                Some(n) => RawScrollStep::Int(n),
+                None => RawScrollStep::Str(string()?),
+            }
+        }
+        "input.scroll.wheel.enable" => r.scroll_wheel_enable = boolean()?,
+        "shell.font.antialias" => r.font_antialias = boolean()?,
+        "shell.font.family" => r.font_family = string()?,
+        "shell.font.lineSpacing" => r.font_line_spacing = int()?,
+        "shell.font.padding" => r.font_padding = int()?,
+        "shell.font.path" => r.font_path = Some(string()?),
+        "shell.font.scale" => r.font_scale = int()?,
+        "shell.font.size" => r.font_size = int()?,
+        "shell.font.source" => r.font_source = string()?,
+        "shell.font.weight" => r.font_weight = string()?,
+        "theme.borderWidth" => r.theme_border_width = int()?,
+        "theme.preset" => r.theme_preset = string()?,
+        color => {
+            let i = COLOR_KEYS
+                .iter()
+                .position(|k| *k == color)
+                .expect("static_key returned a colour key");
+            r.theme_colors.insert(ColorRole::ALL[i], string()?);
+        }
+    }
+    Ok(())
+}
+
+pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(CodecError::TooLarge);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8)?;
+    if text.contains('\r') {
+        return Err(CodecError::CarriageReturn);
+    }
+    let lines: Vec<&str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.strip_suffix('\n').unwrap_or(text).split('\n').collect()
+    };
+    let legacy = match lines.first().and_then(|l| l.strip_prefix("version=")) {
+        Some(v) if v == WIRE_VERSION.to_string() => false,
+        Some(v) => return Err(CodecError::UnsupportedVersion(v.to_string())),
+        None => true,
+    };
+
+    let mut vdbar = None;
+    let mut workspaces = None;
+    let mut autolaunch = Vec::new();
+    // Omittable leaves start at their defaults (null, wheel on), bindings empty; required scalars are checked below.
+    let mut raw = RawDesktopSettings::default();
+    let mut seen = std::collections::BTreeSet::new();
+
+    for (idx, l) in lines.iter().enumerate().skip(usize::from(!legacy)) {
+        let line = idx + 1;
+        let (key, v) = l.split_once('=').ok_or(CodecError::MissingEquals { line })?;
+        let bad = || CodecError::BadValue { line, key: key.to_string() };
+        let dup = || CodecError::DuplicateKey { line, key: key.to_string() };
+        match key {
+            "vdbar" => {
+                if vdbar.replace(parse_bool(v).ok_or_else(bad)?).is_some() {
+                    return Err(dup());
+                }
+            }
+            "workspaces" => {
+                let n = parse_int(v).and_then(|n| u32::try_from(n).ok()).ok_or_else(bad)?;
+                if workspaces.replace(n).is_some() {
+                    return Err(dup());
+                }
+            }
+            "autolaunch" if legacy => {
+                if v.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                    return Err(bad());
+                }
+                autolaunch.push(v.to_string());
+            }
+            "autolaunch" => autolaunch.push(unescape(v, line, key)?),
+            "version" if !legacy => return Err(dup()),
+            _ if legacy => return Err(CodecError::UnknownKey { line, key: key.to_string() }),
+            BINDINGS_KEY => raw.mouse_bindings.push(unescape(v, line, key)?),
+            _ => {
+                let key = static_key(key)
+                    .ok_or_else(|| CodecError::UnknownKey { line, key: key.to_string() })?;
+                if !seen.insert(key) {
+                    return Err(dup());
+                }
+                apply(&mut raw, key, v, line)?;
+            }
+        }
+    }
+
+    let vdbar = vdbar.ok_or(CodecError::MissingKey("vdbar"))?;
+    let workspaces = workspaces.ok_or(CodecError::MissingKey("workspaces"))?;
+    if let Some((key, _)) =
+        FIXED_KEYS.iter().find(|(k, omittable)| !omittable && !legacy && !seen.contains(k))
+    {
+        return Err(CodecError::MissingKey(key));
+    }
+    let settings = if legacy {
+        DesktopSettings::default()
+    } else {
+        validate(&raw).map_err(CodecError::Invalid)?
+    };
+    Ok(DesktopFile { launch: LaunchMeta { vdbar, workspaces, autolaunch }, settings, legacy })
+}

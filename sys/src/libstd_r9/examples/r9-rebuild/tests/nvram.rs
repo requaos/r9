@@ -377,3 +377,137 @@ fn deterministic_entropy_is_stable_and_advances() {
     assert_ne!(a, c);
     assert_eq!(first.counter(), 2);
 }
+
+#[test]
+fn truncation_and_trailing_bytes_are_rejected() {
+    let (salt, nonce) = deterministic_salt_nonce(b"trunc");
+    let params = platform_params();
+    let record = seal_vault_record_with_params(
+        VaultKind::PrimaryNodeKeys,
+        1,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        salt,
+        nonce,
+        CTL,
+        &params,
+    )
+    .unwrap();
+
+    for cut in [0usize, 7, HEADER_LEN - 1, record.len() - 1] {
+        assert!(
+            unseal_vault_record_with_params(
+                VaultKind::PrimaryNodeKeys,
+                &record[..cut],
+                SECRET,
+                &params,
+            )
+            .is_err(),
+            "truncated record at {cut} bytes must fail"
+        );
+    }
+
+    let mut extended = record.clone();
+    extended.push(0x00);
+    assert!(
+        unseal_vault_record_with_params(
+            VaultKind::PrimaryNodeKeys,
+            &extended,
+            SECRET,
+            &params,
+        )
+        .is_err(),
+        "trailing bytes past payload_len must fail"
+    );
+}
+
+#[test]
+fn forged_higher_sequence_cannot_displace_valid_record() {
+    use r9_rebuild::nvram::BlockStore;
+
+    let mut store = MemoryBlockStore::new(4 * 1024 * 1024);
+    let mut entropy = DeterministicEntropy::from_label(b"forge-seq");
+    let params = platform_params();
+
+    commit_vault_record(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"authentic\n",
+        &mut entropy,
+        &params,
+    )
+    .unwrap();
+
+    let (salt, nonce) = deterministic_salt_nonce(b"forged-slot-b");
+    let forged = seal_vault_record_with_params(
+        VaultKind::PrimaryNodeKeys,
+        999,
+        UnlockPolicy::PlatformSeed,
+        b"wrong-secret",
+        salt,
+        nonce,
+        b"forged\n",
+        &params,
+    )
+    .unwrap();
+    store.write_at(0x0020_0000, &forged).unwrap();
+
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &params,
+    )
+    .expect("authentic slot A must survive forged slot B");
+    assert_eq!(seq, 1);
+    assert_eq!(plaintext.as_slice(), b"authentic\n");
+}
+
+#[test]
+fn primary_and_operator_regions_are_independent() {
+    let mut store = MemoryBlockStore::new(4 * 1024 * 1024);
+    let mut entropy = DeterministicEntropy::from_label(b"regions");
+    let platform = platform_params();
+    let passphrase = passphrase_params();
+
+    let p_seq = commit_vault_record(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"primary-keys\n",
+        &mut entropy,
+        &platform,
+    )
+    .unwrap();
+    let o_seq = commit_vault_record(
+        &mut store,
+        VaultKind::OperatorAuthorityKeys,
+        UnlockPolicy::DualOperator,
+        b"operator-secret",
+        b"operator-keys\n",
+        &mut entropy,
+        &passphrase,
+    )
+    .unwrap();
+    assert_eq!((p_seq, o_seq), (1, 1));
+
+    let (_, p_plain) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &platform,
+    )
+    .unwrap();
+    let (_, o_plain) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::OperatorAuthorityKeys,
+        b"operator-secret",
+        &passphrase,
+    )
+    .unwrap();
+    assert_eq!(p_plain.as_slice(), b"primary-keys\n");
+    assert_eq!(o_plain.as_slice(), b"operator-keys\n");
+}

@@ -1,0 +1,17 @@
+[package]
+name = "r9-desktop-config"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Typed declarative desktop customization contract and versioned desktop.cfg codec for Plan r9"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.  Shared by
+# r9-nixcfg, r9-rebuild and rio; it has no dependencies of its own.
+[workspace]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

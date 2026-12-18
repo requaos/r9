@@ -20,7 +20,9 @@ use nvram::{
     DevRandomEntropy, FileBlockStore, KdfParams, VaultKind, commit_vault_record,
     read_latest_vault_record,
 };
-use supervisor::{HostProcessLauncher, SupervisorState, compute_reconcile_plan};
+use supervisor::{
+    HostProcessLauncher, SessionChange, SessionPending, SupervisorState, compute_reconcile_plan,
+};
 
 pub const USAGE: &str = "\
 usage: r9-rebuild <command> [options]
@@ -190,6 +192,50 @@ fn units_of(root: &GenerationRoot, gen_num: u32) -> Vec<generation::UnitSpec> {
     root.read_manifest(gen_num).map(|manifest| manifest.units).unwrap_or_default()
 }
 
+fn launch_list(root: &GenerationRoot, gen_num: u32) -> Vec<String> {
+    std::fs::read_to_string(root.gen_path(gen_num).join("svc/desktop.cfg"))
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("autolaunch="))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Describes how the logged-in desktop session picks up generation `to`; the
+/// supervisor never kills or spawns `rio` for these.
+fn desktop_notes(
+    root: &GenerationRoot,
+    from: Option<u32>,
+    to: u32,
+    pending: &[SessionPending],
+) -> Vec<String> {
+    let gen_id = format!("gen-{to:04}");
+    let reload = format!("desktop: session reload pending ({gen_id})");
+    let mut lines = Vec::new();
+    for entry in pending {
+        match entry.change {
+            SessionChange::Added => {
+                lines.push(format!("desktop: enable takes effect at next login ({gen_id})"));
+            }
+            SessionChange::Removed => {
+                lines.push(reload.clone());
+                lines.push(format!("desktop: disable takes effect at next login ({gen_id})"));
+            }
+            SessionChange::Changed => {
+                lines.push(reload.clone());
+                if from.is_some_and(|from| launch_list(root, from) != launch_list(root, to)) {
+                    lines.push(format!(
+                        "desktop: launch-list change takes effect at next login ({gen_id})"
+                    ));
+                }
+            }
+        }
+    }
+    lines
+}
+
 /// Runs one CLI command and returns the lines it would print.
 pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
     let command = parse_cli(raw)?;
@@ -241,19 +287,28 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 plan.reloaded.len(),
                 plan.started.len()
             )];
+            lines.extend(desktop_notes(&root, previous, compiled.gen_num, &plan.session_pending));
             if apply {
                 let launcher = HostProcessLauncher::new(root.root().join("sys/log"));
-                let mut supervisor = SupervisorState::new(launcher);
+                // Adopt the previous generation as already running so unchanged units stay put.
+                let mut supervisor = match previous {
+                    Some(num) => {
+                        SupervisorState::seeded(launcher, &format!("gen-{num:04}"), &active)
+                    }
+                    None => SupervisorState::new(launcher),
+                };
                 let report = supervisor
                     .switch(&compiled.gen_id, &compiled.units)
                     .map_err(|e| e.to_string())?;
                 lines.push(format!(
-                    "APPLIED kept={} stopped={} reloaded={} started={}",
+                    "APPLIED kept={} stopped={} reloaded={} started={} session_pending={}",
                     report.kept.len(),
                     report.stopped.len(),
                     report.reloaded.len(),
-                    report.started.len()
+                    report.started.len(),
+                    report.session_pending.len()
                 ));
+                lines.push(format!("STATUS {}", supervisor.status(0)));
             }
             Ok(lines)
         }
@@ -284,13 +339,15 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             let desired = units_of(&root, target);
             let plan = compute_reconcile_plan(&active, &desired).map_err(|e| e.to_string())?;
             root.write_current(target).map_err(|e| e.to_string())?;
-            Ok(vec![format!(
+            let mut lines = vec![format!(
                 "Rolled back to gen-{target:04} kept={} stopped={} reloaded={} started={}",
                 plan.kept.len(),
                 plan.stopped.len(),
                 plan.reloaded.len(),
                 plan.started.len()
-            )])
+            )];
+            lines.extend(desktop_notes(&root, current, target, &plan.session_pending));
+            Ok(lines)
         }
         CliCommand::Generations { root } => {
             let root = root_for(&root);
@@ -351,4 +408,174 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
 
 fn vault_kind(operator: bool) -> VaultKind {
     if operator { VaultKind::OperatorAuthorityKeys } else { VaultKind::PrimaryNodeKeys }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generation::{MAX_SAFE_ARGV_LEN, UnitKind, UnitSpec};
+    use crate::supervisor::{compute_reconcile_plan, validate_argv_bound};
+
+    #[test]
+    fn cli_help_and_unknown_command_smoke() {
+        let help = parse_cli(&["--help".to_owned()]).expect("--help parses");
+        assert!(matches!(help, CliCommand::Help));
+        assert!(parse_cli(&["bogus-subcommand".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn vault_kind_selects_primary_or_operator_region() {
+        assert_eq!(vault_kind(false), VaultKind::PrimaryNodeKeys);
+        assert_eq!(vault_kind(true), VaultKind::OperatorAuthorityKeys);
+        assert_eq!(VaultKind::PrimaryNodeKeys.relative_offset(), 0);
+        assert_eq!(VaultKind::OperatorAuthorityKeys.relative_offset(), 0x0010_0000);
+    }
+
+    #[test]
+    fn reconcile_and_argv_bound_enforce_invariants() {
+        let unit = UnitSpec {
+            id: "discover".to_owned(),
+            kind: UnitKind::Daemon,
+            unit_hash: "a".repeat(32),
+            bin: "/bin/discover".to_owned(),
+            args: vec!["-c".to_owned(), "/cfg/discover.cfg".to_owned()],
+        };
+        validate_argv_bound(&unit).expect("within bound");
+        let plan = compute_reconcile_plan(&[], &[unit]).expect("plan");
+        assert_eq!(plan.started.len(), 1);
+        assert!(plan.stopped.is_empty());
+
+        let oversized = UnitSpec {
+            id: "bad".to_owned(),
+            kind: UnitKind::Daemon,
+            unit_hash: "b".repeat(32),
+            bin: "/bin/bad".to_owned(),
+            args: vec!["z".repeat(MAX_SAFE_ARGV_LEN + 1)],
+        };
+        assert!(validate_argv_bound(&oversized).is_err());
+    }
+
+    fn desktop_config(desktop: Option<(u32, &str)>) -> String {
+        let block = desktop
+            .map(|(workspaces, launch)| {
+                format!(
+                    "services.desktop = {{ enable = true; vdbar.localWorkspaces = {workspaces}; \
+                     autoLaunch = [ {launch} ]; }};"
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            r#"{{ ... }}:
+            {{
+              networking = {{ sysname = "desk01"; domain = "acme.r9"; }};
+              mesh.join = {{
+                enable = true;
+                authorityEndpoints = [ "10.20.0.2:564" ];
+                rootCaPub = "8f1c4d902b7e61a3c5d8091f2a4b6c8d0e1f2a4b6c8d0e1f2a3b4c5d6e7f8091";
+                enrollmentMethod = "interactive-sas";
+              }};
+              services.venti = {{
+                enable = true;
+                arenas = [ "/dev/sd0/arenas" ];
+                index = [ "/dev/sd0/isect" ];
+              }};
+              services.cpu.enable = true;
+              {block}
+              system.stateVersion = "2026.12";
+            }}"#
+        )
+    }
+
+    struct Tree {
+        dir: std::path::PathBuf,
+    }
+
+    impl Tree {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("r9-rebuild-lib-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(dir.join("root")).unwrap();
+            Self { dir }
+        }
+
+        fn root(&self) -> String {
+            self.dir.join("root").to_str().unwrap().to_owned()
+        }
+
+        fn run(&self, command: &str, desktop: Option<(u32, &str)>, apply: bool) -> Vec<String> {
+            let config = self.dir.join("configuration.nix");
+            std::fs::write(&config, desktop_config(desktop)).unwrap();
+            let mut argv: Vec<String> = [command, "--config", config.to_str().unwrap()]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            argv.extend(["--root".to_owned(), self.root()]);
+            if apply {
+                argv.push("--apply".to_owned());
+            }
+            run_cli(&argv).unwrap()
+        }
+
+        fn current(&self) -> Option<u32> {
+            GenerationRoot::new(self.root()).read_current()
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn has(lines: &[String], needle: &str) -> bool {
+        lines.iter().any(|line| line.contains(needle))
+    }
+
+    #[test]
+    fn apply_desktop_only_change_is_session_pending_and_spawns_nothing() {
+        let tree = Tree::new("payload");
+        tree.run("switch", Some((4, "\"acme\"")), false);
+        let out = tree.run("switch", Some((6, "\"acme\"")), true);
+        assert!(has(&out, "desktop: session reload pending (gen-0002)"), "{out:?}");
+        assert!(has(&out, "stopped=0 reloaded=0 started=0 session_pending=1"), "{out:?}");
+        assert!(has(&out, "desired=gen-0002"), "{out:?}");
+        assert!(!has(&out, "next login"), "{out:?}");
+    }
+
+    #[test]
+    fn apply_desktop_toggle_defers_to_next_login_without_spawning_rio() {
+        let tree = Tree::new("toggle");
+        tree.run("switch", None, false);
+        let enabled = tree.run("switch", Some((4, "\"acme\"")), true);
+        assert!(has(&enabled, "desktop: enable takes effect at next login (gen-0002)"));
+        let disabled = tree.run("switch", None, true);
+        assert!(has(&disabled, "desktop: session reload pending (gen-0003)"), "{disabled:?}");
+        assert!(has(&disabled, "desktop: disable takes effect at next login (gen-0003)"));
+    }
+
+    #[test]
+    fn rollback_reports_pending_reload_and_build_never_activates() {
+        let tree = Tree::new("rollback");
+        tree.run("switch", Some((4, "\"acme\"")), false);
+        let built = tree.run("build", Some((6, "\"acme\" \"stats\"")), false);
+        assert!(built[0].starts_with("Staged gen-0002"));
+        assert_eq!(tree.current(), Some(1));
+        let switched = tree.run("switch", Some((6, "\"acme\" \"stats\"")), false);
+        assert!(has(&switched, "launch-list change takes effect at next login (gen-0003)"));
+        assert_eq!(tree.current(), Some(3));
+        let rolled = run_cli(&[
+            "rollback".to_owned(),
+            "--root".to_owned(),
+            tree.root(),
+            "--to".to_owned(),
+            "gen-0001".to_owned(),
+        ])
+        .unwrap();
+        assert!(has(&rolled, "desktop: session reload pending (gen-0001)"), "{rolled:?}");
+        assert_eq!(tree.current(), Some(1));
+    }
 }

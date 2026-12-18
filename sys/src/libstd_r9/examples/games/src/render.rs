@@ -36,7 +36,7 @@ pub fn paint<T: DrawTransport + 'static>(
         ));
     }
     let mut image = display.alloc_image(rect, RGBA32, false, Color::BLACK)?;
-    image.load_pixels(rect, &canvas.wire_bgra(), 4)?;
+    image.load_rgba(rect, &canvas.wire_rgba())?;
     display.draw_screen(rect, &image, None, ZP)?;
     display.flush()
 }
@@ -57,10 +57,15 @@ const BLOCK_COLORS: [Rgba; 13] = [
     Rgba::new(220, 220, 120),
 ];
 
+/// The block games' cell size in pixels.
+pub fn block_cell(game: &BlockGame, width: i32, height: i32) -> i32 {
+    ((height - 80) / game.rows).max(8).min((width - 160) / game.cols)
+}
+
 pub fn render_blocks(game: &BlockGame, width: i32, height: i32) -> Canvas {
     let mut canvas = Canvas::new(width, height);
     canvas.clear(Rgba::new(18, 18, 26));
-    let cell = ((height - 80) / game.rows).max(8).min((width - 160) / game.cols);
+    let cell = block_cell(game, width, height);
     let board_w = cell * game.cols;
     let board_h = cell * game.rows;
     let left = 12;
@@ -161,12 +166,16 @@ pub fn render_life(life: &Life, width: i32, height: i32) -> Canvas {
     canvas
 }
 
+/// Sokoban cell size and board origin inside a `width` x `height` window.
+pub fn sokoban_geometry(level: &Sokoban, width: i32, height: i32) -> (i32, i32, i32) {
+    let cell = (width / level.width.max(1)).min(height / level.height.max(1)).max(4);
+    (cell, (width - cell * level.width) / 2, (height - cell * level.height) / 2)
+}
+
 pub fn render_sokoban(level: &Sokoban, width: i32, height: i32) -> Canvas {
     let mut canvas = Canvas::new(width, height);
     canvas.clear(Rgba::new(26, 20, 16));
-    let cell = (width / level.width.max(1)).min(height / level.height.max(1)).max(4);
-    let offset_x = (width - cell * level.width) / 2;
-    let offset_y = (height - cell * level.height) / 2;
+    let (cell, offset_x, offset_y) = sokoban_geometry(level, width, height);
     for y in 0..level.height {
         for x in 0..level.width {
             let px = offset_x + x * cell;
@@ -261,9 +270,8 @@ fn tile_color(tile: Tile) -> Rgba {
     }
 }
 
-pub fn render_mahjongg(board: &Board, width: i32, height: i32) -> Canvas {
-    let mut canvas = Canvas::new(width, height);
-    canvas.clear(Rgba::new(18, 50, 28));
+/// Each live tile's rectangle `(index, x, y, w, h)`, bottom layer first.
+pub fn mahjongg_rects(board: &Board, width: i32, height: i32) -> Vec<(usize, i32, i32, i32, i32)> {
     let tile_w = 34;
     let tile_h = 24;
     let layer_dx = 4;
@@ -274,23 +282,45 @@ pub fn render_mahjongg(board: &Board, width: i32, height: i32) -> Canvas {
     let scale_y = ((height - 60) / max_y.max(1)).clamp(5, tile_h);
     let offset_x = (width - max_x * scale_x) / 2;
     let offset_y = (height - max_y * scale_y) / 2;
-    let mut order: Vec<usize> = (0..board.len()).collect();
+    let mut order: Vec<usize> = (0..board.len()).filter(|i| board.tile(*i).is_some()).collect();
     order.sort_by_key(|index| board.slots[*index].layer);
-    for index in order {
+    order
+        .into_iter()
+        .map(|index| {
+            let slot = board.slots[index];
+            let x = offset_x + slot.x * scale_x / 2 + slot.layer * layer_dx;
+            let y = offset_y + slot.y * scale_y / 2 + slot.layer * layer_dy;
+            (index, x, y, scale_x + 2, scale_y + 2)
+        })
+        .collect()
+}
+
+/// Harvey's `findclick`: the topmost live tile under window point (x, y).
+pub fn mahjongg_hit(board: &Board, width: i32, height: i32, x: i32, y: i32) -> Option<usize> {
+    mahjongg_rects(board, width, height)
+        .into_iter()
+        .rev()
+        .find(|&(_, tx, ty, w, h)| x >= tx && x < tx + w && y >= ty && y < ty + h)
+        .map(|(index, ..)| index)
+}
+
+pub fn render_mahjongg(board: &Board, width: i32, height: i32) -> Canvas {
+    render_mahjongg_lit(board, width, height, &[])
+}
+
+/// Mahjongg with the tiles in `lit` outlined, as Harvey marks a hint.
+pub fn render_mahjongg_lit(board: &Board, width: i32, height: i32, lit: &[usize]) -> Canvas {
+    let mut canvas = Canvas::new(width, height);
+    canvas.clear(Rgba::new(18, 50, 28));
+    for (index, x, y, w, h) in mahjongg_rects(board, width, height) {
         let Some(tile) = board.tile(index) else { continue };
-        let slot = board.slots[index];
-        let x = offset_x + slot.x * scale_x / 2 + slot.layer * layer_dx;
-        let y = offset_y + slot.y * scale_y / 2 + slot.layer * layer_dy;
-        let w = scale_x + 2;
-        let h = scale_y + 2;
         let base = tile_color(tile);
         canvas.fill_rect(x + 2, y + 2, w, h, Rgba::new(0, 0, 0).with_alpha(90));
         canvas.fill_rect(x, y, w, h, Rgba::new(245, 240, 225));
         canvas.frame_rect(x, y, w, h, 1, Rgba::new(140, 130, 110));
         canvas.fill_rect(x + 3, y + 3, (w - 6).max(1), (h - 6).max(1), base);
-        let label = tile.label();
-        canvas.text(x + 4, y + (h - 7) / 2, &label, 1, Rgba::BLACK);
-        if board.selected == Some(index) {
+        canvas.text(x + 4, y + (h - 7) / 2, &tile.label(), 1, Rgba::BLACK);
+        if board.selected == Some(index) || lit.contains(&index) {
             canvas.frame_rect(x - 1, y - 1, w + 2, h + 2, 2, Rgba::new(255, 230, 80));
         }
     }

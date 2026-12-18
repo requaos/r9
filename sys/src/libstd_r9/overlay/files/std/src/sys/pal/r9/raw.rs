@@ -118,6 +118,8 @@ pub const MCREATE: usize = 4;
 /// A mount's cache is kept (the donor's flag for a disk; what the kernel
 /// makes of it is the kernel's).
 pub const MCACHE: usize = 0x10;
+/// mount(2) only: seal the session with 9P2000.aead through factotum.
+pub const MAEAD: usize = 0x40;
 
 // `segattach(2)`'s and `rfork(2)`'s words (`port/src/attach.rs`,
 // `port/src/rfork.rs`; the donor's libc.h).

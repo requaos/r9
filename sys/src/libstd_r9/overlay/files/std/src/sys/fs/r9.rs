@@ -23,6 +23,8 @@
 
 #![forbid(unsafe_code)]
 
+mod nulldir;
+
 use crate::ffi::{OsStr, OsString};
 use crate::fmt;
 use crate::fs::TryLockError;
@@ -47,7 +49,7 @@ pub use crate::sys::fs::common::{Dir, exists, remove_dir_all};
 #[expect(dead_code, unused_imports)]
 #[path = "unsupported.rs"]
 mod unsupported_fs;
-pub use unsupported_fs::{FileTimes, link, readlink, symlink};
+pub use unsupported_fs::{link, readlink, symlink};
 
 /// The fixed part of a stat(5) record: `size[2] type[2] dev[4] qid.type[1]
 /// qid.vers[4] qid.path[8] mode[4] atime[4] mtime[4] length[8]`, all
@@ -383,6 +385,51 @@ impl FromInner<u32> for FilePermissions {
     fn from_inner(mode: u32) -> FilePermissions {
         FilePermissions { mode }
     }
+}
+
+/// The access and modification times a `wstat(2)` sets; one not given is
+/// sent as ~0, "don't touch".  stat(5)'s times are whole seconds since the
+/// epoch in a u32 whose ~0 means "don't touch", so a time is truncated to
+/// its second, and one before the epoch or past 0xfffffffe seconds is
+/// refused before anything is sent.  A server may refuse an atime change
+/// (stat(5) names only the mtime as changeable); that refusal is the answer.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl FileTimes {
+    pub fn set_accessed(&mut self, t: SystemTime) {
+        self.accessed = Some(t);
+    }
+
+    pub fn set_modified(&mut self, t: SystemTime) {
+        self.modified = Some(t);
+    }
+
+    fn record(&self) -> io::Result<Vec<u8>> {
+        let record = nulldir::Nulldir {
+            atime: plan9_time(self.accessed)?,
+            mtime: plan9_time(self.modified)?,
+            ..Default::default()
+        };
+        Ok(record.record().expect("an empty name fits a record"))
+    }
+}
+
+/// `t` as stat(5)'s seconds, or the refusal of a time it cannot hold.
+fn plan9_time(t: Option<SystemTime>) -> io::Result<Option<u32>> {
+    let Some(t) = t else { return Ok(None) };
+    t.sub_time(&UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u32::try_from(since.as_secs()).ok())
+        .filter(|&seconds| seconds != u32::MAX)
+        .map(Some)
+        .ok_or(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "a file time before the epoch or past a Plan 9 file time's range"
+        ))
 }
 
 /// One flag of an `OpenOptions`'s mode word, set or cleared.
@@ -756,10 +803,8 @@ impl File {
         self.seek(SeekFrom::Current(0))
     }
 
-    /// `dup(2)`: another descriptor for the same open file, its offset as
-    /// it stood at the dup — on r9 a channel is a value (`port/src/dat.rs`,
-    /// `Chan::dup`), so the two offsets part after it, where Plan 9 would
-    /// keep the one.
+    /// `dup(2)`: another descriptor for the same open file, sharing its
+    /// one offset as Plan 9 has it (K4).
     pub fn duplicate(&self) -> io::Result<File> {
         cvt(raw::dup(self.fd, -1)).map(|fd| File { fd, append: self.append })
     }
@@ -768,13 +813,14 @@ impl File {
     pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
         let mut buf = [0u8; STAT_MAX];
         let n = cvt(raw::fstat(self.fd, &mut buf))?;
-        record(&buf[..n])?;
-        buf[MODE..MODE + 4].copy_from_slice(&perm.mode.to_le_bytes());
-        cvt(raw::fwstat(self.fd, &buf[..n])).map(|_| ())
+        let edited = mode_record(&buf[..n], perm)?;
+        cvt(raw::fwstat(self.fd, &edited)).map(|_| ())
     }
 
-    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
-        unsupported()
+    /// The times of this file's record, changed through `fwstat(2)`.
+    pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        let edited = times.record()?;
+        cvt(raw::fwstat(self.fd, &edited)).map(|_| ())
     }
 
     /// The descriptor itself: `IsTerminal` asks `fd2path(2)` its name.
@@ -848,19 +894,35 @@ impl FromInner<OwnedFd> for File {
 /// A directory made by `create(2)`, DMDIR in the permission word.  Asked
 /// for exclusively: `create(2)` alone opens a directory that exists, where
 /// a `mkdir` refuses it.
-#[derive(Debug, Default)]
-pub struct DirBuilder {}
+#[derive(Debug)]
+pub struct DirBuilder {
+    mode: u32,
+}
+
+impl Default for DirBuilder {
+    fn default() -> DirBuilder {
+        DirBuilder::new()
+    }
+}
 
 impl DirBuilder {
     pub fn new() -> DirBuilder {
-        DirBuilder {}
+        DirBuilder { mode: 0o755 }
+    }
+
+    /// The permission word `create(2)` is given with DMDIR
+    /// (`std::os::r9::fs::DirBuilderExt`); the server masks it by the
+    /// parent's, as the donor's `mkdir -m` relies on.
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode = mode;
     }
 
     /// `create(2)` also opens the new directory. Close its descriptor here
     /// so creating a deep tree cannot exhaust the descriptor table.
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
+        let perm = raw::DMDIR | self.mode as usize;
         named(p, &|name| {
-            cvt(raw::create(name, raw::OREAD | raw::OEXCL, raw::DMDIR | 0o755)).map(|fd| {
+            cvt(raw::create(name, raw::OREAD | raw::OEXCL, perm)).map(|fd| {
                 raw::close(fd);
             })
         })
@@ -901,14 +963,15 @@ pub fn readdir(p: &Path) -> io::Result<ReadDir> {
     })
 }
 
-/// The record `stat(2)` gives `name`, with `edit` applied to it in place,
-/// back through `wstat(2)`.
-fn wstat(name: &[u8], edit: impl FnOnce(&mut [u8])) -> io::Result<()> {
-    let mut buf = [0u8; STAT_MAX];
-    let n = cvt(raw::stat(name, &mut buf))?;
-    record(&buf[..n])?;
-    edit(&mut buf[..n]);
-    cvt(raw::wstat(name, &buf[..n])).map(|_| ())
+/// The nulldir record that sets `perm`'s mode word on the file `current`
+/// describes, DMDIR kept as the file has it: no wstat may change it.
+fn mode_record(current: &[u8], perm: FilePermissions) -> io::Result<Vec<u8>> {
+    let fixed = record(current)?.fixed;
+    let was = u32::from_le_bytes(fixed[MODE..MODE + 4].try_into().unwrap());
+    let mode = (perm.mode & !DMDIR) | (was & DMDIR);
+    Ok(nulldir::Nulldir { mode: Some(mode), ..Default::default() }
+        .record()
+        .expect("an empty name fits a record"))
 }
 
 /// `remove(2)`: a file.
@@ -926,10 +989,11 @@ fn remove(p: &Path) -> io::Result<()> {
     named(p, &|name| cvt(raw::remove(name)).map(|_| ()))
 }
 
-/// A rename is `wstat(2)` with the new name in the record's name slot: the
-/// rest of the record as it was, and the size said again.  r9's kernel
-/// refuses `wstat` for every device today — the refusal is the answer, and
-/// the kind `Unsupported`.
+/// A rename is `wstat(2)` of a nulldir record with the new name in its
+/// name slot, as the donor's `mv` sends it.  r9's kernel forwards `wstat`
+/// to mounted 9P servers; every other device refuses it, and that refusal
+/// is the answer, of kind `Unsupported`.  A name already taken in the
+/// directory is the server's refusal too: Plan 9 renames onto no file.
 pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
     let Some(last) = new.file_name() else {
         return Err(io::const_error!(
@@ -938,37 +1002,31 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
         ));
     };
     let last = last.as_encoded_bytes();
-    named(old, &|old| {
-        let mut buf = [0u8; STAT_MAX];
-        let n = cvt(raw::stat(old, &mut buf))?;
-        let record = record(&buf[..n])?;
-        let (was, whole) = (record.name, record.whole);
-        let mut edited = Vec::with_capacity(whole - was.len() + last.len());
-        edited.extend_from_slice(&buf[..FIXED]);
-        edited.extend_from_slice(&(last.len() as u16).to_le_bytes());
-        edited.extend_from_slice(last);
-        // uid, gid and muid, as they were.
-        edited.extend_from_slice(&buf[FIXED + 2 + was.len()..whole]);
-        let size = u16::try_from(edited.len() - 2)
-            .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "the new name is too long"))?;
-        edited[..2].copy_from_slice(&size.to_le_bytes());
-        cvt(raw::wstat(old, &edited)).map(|_| ())
-    })
+    let edited = nulldir::Nulldir { name: last, ..Default::default() }
+        .record()
+        .ok_or(io::const_error!(io::ErrorKind::InvalidInput, "the new name is too long"))?;
+    named(old, &|old| cvt(raw::wstat(old, &edited)).map(|_| ()))
 }
 
 /// The mode word of `p`'s record, changed through `wstat(2)`.
 pub fn set_perm(p: &Path, perm: FilePermissions) -> io::Result<()> {
     named(p, &|name| {
-        wstat(name, |record| record[MODE..MODE + 4].copy_from_slice(&perm.mode.to_le_bytes()))
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::stat(name, &mut buf))?;
+        let edited = mode_record(&buf[..n], perm)?;
+        cvt(raw::wstat(name, &edited)).map(|_| ())
     })
 }
 
-pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
-    unsupported()
+/// The times of `p`'s record, changed through `wstat(2)`.
+pub fn set_times(p: &Path, times: FileTimes) -> io::Result<()> {
+    let edited = times.record()?;
+    named(p, &|name| cvt(raw::wstat(name, &edited)).map(|_| ()))
 }
 
-pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
-    unsupported()
+/// Plan 9 has no symbolic links: the file itself.
+pub fn set_times_nofollow(p: &Path, times: FileTimes) -> io::Result<()> {
+    set_times(p, times)
 }
 
 pub fn stat(p: &Path) -> io::Result<FileAttr> {

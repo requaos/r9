@@ -1,0 +1,44 @@
+#!/usr/bin/env expect -f
+# Server half of the x86_64 cpusrv session gate: the cpu image booted with
+# init -c, so cpurc brings up the ether, factotum and cpusrv on tcp 17010.
+# The driver then loads A's mesh server identity into the running factotum
+# and holds the guest until the wrapper touches R9_STOP.
+source [file join [file dirname [info script]] two-vm-l2-common.tcl]
+set timeout 600
+set amac [expr {[info exists env(R9_A_MAC)] ? $env(R9_A_MAC) : "52:54:00:09:00:01"}]
+
+eval spawn $env(R9_QEMU) {*}[qemu_args "cpu-session-a" $amac on ""]
+set spawn_pid [exp_pid]
+match_max 524288
+log_file $env(R9_A_LOG)
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+expect_before {
+    -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "A: panic or UART RX loss"; cleanup; exit 1 }
+    -re {cpurc: FAIL [a-z-]+} { puts stderr "A: cpurc FAIL $expect_out(0,string)"; cleanup; exit 1 }
+}
+stage A banner {r9 from the Internet}
+stage A bootconf {devenv: bootconf init=/amd64/init -c}
+stage A ether {cpurc: ETHER-OK}
+stage A factotum {cpurc: FACTOTUM-OK}
+stage A cpusrv {cpurc: CPUSRV-LISTEN}
+stage A cpurc-done {cpurc: DONE}
+stage A prompt {\n% }
+send "$env(R9_RAMFS)\r"
+stage A ramfs-prompt {\n% }
+send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+stage A ramfs-mounted {\nramfs-ok\r}
+load_feed A $env(R9_A_FEED) A
+exec touch $env(R9_READY)
+puts stderr "A: cpusrv serving with the mesh server identity loaded"
+while {![file exists $env(R9_STOP)]} {
+    after 500
+    catch { expect -timeout 0 -re {.+} }
+}
+catch { expect -timeout 2 -re {.+} }
+cleanup
+exit 0

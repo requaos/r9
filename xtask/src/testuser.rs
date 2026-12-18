@@ -36,13 +36,21 @@ pub const USER_CORES: &[&str] = &[
     MOUNT,
     RC,
     "r9-9p",
+    "exportfs",
     "factotum",
     "domctl",
     "beacon",
     "discover",
     "enrollsrv",
+    "enroll",
+    "meshsession",
     "cpusrv",
     "roadssrv",
+    "r9-rebuild",
+    "crlsync",
+    "r9-plumb",
+    "plumber",
+    "plumb",
 ];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
@@ -50,21 +58,39 @@ pub const TRACK_M_CORES: &[&str] =
     &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"];
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
-/// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
+/// libraries (`cmdlib`, `r9-9p`, `meshsession`, `r9-plumb`, the `r9term-*` crates) have
+/// none, and
 /// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
 /// r9 via `cargo xtask std`.
-pub const USER_SHELLS: &[&str] =
-    &["rhello", "wc", "domctl", "beacon", "discover", "enrollsrv", "cpusrv", "roadssrv"];
+pub const USER_SHELLS: &[&str] = &[
+    "rhello",
+    "wc",
+    "exportfs",
+    "domctl",
+    "beacon",
+    "discover",
+    "enrollsrv",
+    "enroll",
+    "cpusrv",
+    "roadssrv",
+    "r9-rebuild",
+    "crlsync",
+    "plumber",
+    "plumb",
+];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
 pub const CORE_SECONDS_LIMIT: f64 = 1.0;
+const E2E_SECONDS_LIMIT: f64 = 30.0;
 
 /// What one command of the leg is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// The core's unit tests: judged by their result lines.
     Tests,
+    /// Real TCP, witness fsyncs and the production one-second idle poll.
+    EndToEnd,
     /// The shell, built for the host: judged by its status alone.
     Shell,
 }
@@ -109,7 +135,8 @@ pub fn target_dir(workspace: &Path) -> PathBuf {
 /// The commands the leg runs (a pure function: no environment, no spawn):
 /// a core's tests, then its shell if it has one, a core at a time.
 pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
-    let mut specs = Vec::with_capacity(USER_CORES.len() + TRACK_M_CORES.len() + USER_SHELLS.len());
+    let mut specs =
+        Vec::with_capacity(USER_CORES.len() + TRACK_M_CORES.len() + USER_SHELLS.len() + 1);
     let mut leg = |manifest: PathBuf, core: &'static str, args: &[&str], kind| {
         let mut args = args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
         args.extend([
@@ -118,7 +145,20 @@ pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
             "--target-dir".to_string(),
             target_dir(workspace).display().to_string(),
         ]);
-        specs.push(CommandSpec { program: cargo.to_path_buf(), args, core, kind });
+        if core == "cpusrv" && kind == Kind::Tests {
+            let mut integration = args.clone();
+            integration.extend(["--".into(), "e2e::".into()]);
+            args.extend(["--".into(), "--skip".into(), "e2e::".into()]);
+            specs.push(CommandSpec { program: cargo.to_path_buf(), args, core, kind });
+            specs.push(CommandSpec {
+                program: cargo.to_path_buf(),
+                args: integration,
+                core,
+                kind: Kind::EndToEnd,
+            });
+        } else {
+            specs.push(CommandSpec { program: cargo.to_path_buf(), args, core, kind });
+        }
     };
     for core in USER_CORES {
         leg(
@@ -206,12 +246,12 @@ pub fn check_leg_output(spec: &CommandSpec, stdout: &str) -> Result<LegReport> {
     if lines == 0 {
         return Err(format!("{leg}: ran no tests").into());
     }
-    if report.seconds > CORE_SECONDS_LIMIT {
+    let limit = if spec.kind == Kind::EndToEnd { E2E_SECONDS_LIMIT } else { CORE_SECONDS_LIMIT };
+    if report.seconds > limit {
         let core = spec.core;
         let LegReport { passed, seconds } = report;
         return Err(format!(
-            "test-user: {core}: {passed} tests in {seconds:.2}s, over the {CORE_SECONDS_LIMIT}s a \
-             core's tests may take"
+            "test-user: {core}: {passed} tests in {seconds:.2}s, over the {limit}s limit"
         )
         .into());
     }
@@ -234,10 +274,11 @@ pub fn run_specs(
             .into());
         }
         match spec.kind {
-            Kind::Tests => {
+            Kind::Tests | Kind::EndToEnd => {
                 let report = check_leg_output(spec, &outcome.stdout)?;
+                let suffix = if spec.kind == Kind::EndToEnd { " e2e" } else { "" };
                 println!(
-                    "test-user: {}: {} tests in {:.2}s",
+                    "test-user: {}{suffix}: {} tests in {:.2}s",
                     spec.core, report.passed, report.seconds
                 );
             }
@@ -311,7 +352,7 @@ mod tests {
         let specs = command_specs(cargo, ws);
         assert_eq!(
             specs.len(),
-            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len(),
+            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len() + 1,
             "a command a core and a shell: {specs:?}"
         );
         assert!(specs.len() >= 3, "the two pilots and the port at least: {USER_CORES:?}");
@@ -336,8 +377,9 @@ mod tests {
             }
             .display()
             .to_string();
+            let cargo_args = spec.args.split(|s| s == "--").next().unwrap();
             assert_eq!(
-                &spec.args[spec.args.len() - 4..],
+                &cargo_args[cargo_args.len() - 4..],
                 [
                     "--manifest-path",
                     manifest.as_str(),
@@ -356,7 +398,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core)
+                    ["cmdlib", "r9-9p", "r9-plumb", "factotum", "meshsession"].contains(core)
                         || [CAT, ECHO, LS, BIND, MOUNT, RC].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
@@ -381,18 +423,41 @@ mod tests {
                 MOUNT,
                 RC,
                 "r9-9p",
+                "exportfs",
                 "factotum",
                 "domctl",
                 "beacon",
                 "discover",
                 "enrollsrv",
+                "enroll",
+                "meshsession",
                 "cpusrv",
-                "roadssrv"
+                "roadssrv",
+                "r9-rebuild",
+                "crlsync",
+                "r9-plumb",
+                "plumber",
+                "plumb"
             ][..]
         );
         assert_eq!(
             USER_SHELLS,
-            &["rhello", "wc", "domctl", "beacon", "discover", "enrollsrv", "cpusrv", "roadssrv"][..]
+            &[
+                "rhello",
+                "wc",
+                "exportfs",
+                "domctl",
+                "beacon",
+                "discover",
+                "enrollsrv",
+                "enroll",
+                "cpusrv",
+                "roadssrv",
+                "r9-rebuild",
+                "crlsync",
+                "plumber",
+                "plumb"
+            ][..]
         );
         assert_eq!(
             TRACK_M_CORES,
@@ -453,7 +518,7 @@ mod tests {
         run_specs(&specs, &mut |spec| {
             Ok(LegOutcome {
                 status_ok: true,
-                stdout: if spec.kind == Kind::Tests {
+                stdout: if spec.kind != Kind::Shell {
                     report(3, "0.00")
                 } else {
                     built.to_string()
@@ -561,12 +626,26 @@ mod tests {
     }
 
     #[test]
+    fn tcp_and_durable_admission_tests_are_bounded_and_not_skipped() {
+        let specs = command_specs(Path::new("cargo"), Path::new("/w"));
+        let core = specs.iter().find(|s| s.core == "cpusrv" && s.kind == Kind::Tests).unwrap();
+        let e2e = specs.iter().find(|s| s.kind == Kind::EndToEnd).unwrap();
+        assert_eq!(e2e.core, "cpusrv");
+        assert_eq!(&core.args[core.args.len() - 3..], ["--", "--skip", "e2e::"]);
+        assert_eq!(&e2e.args[e2e.args.len() - 2..], ["--", "e2e::"]);
+        assert!(check_leg_output(core, &report(5, "2.06")).is_err());
+        assert!(check_leg_output(e2e, &report(5, "2.06")).is_ok());
+        assert!(check_leg_output(e2e, &report(0, "0.01")).is_err());
+        assert!(check_leg_output(e2e, &report(5, "30.01")).is_err());
+    }
+
+    #[test]
     fn testuser_uses_the_program_it_is_given() {
         let cargo = PathBuf::from("/nix/store/abc-cargo/bin/cargo");
         let specs = command_specs(&cargo, Path::new("/w"));
         assert_eq!(
             specs.len(),
-            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len(),
+            USER_CORES.len() + USER_SHELLS.len() + TRACK_M_CORES.len() + 1,
             "a spec a core and a shell: {specs:?}"
         );
         for spec in &specs {

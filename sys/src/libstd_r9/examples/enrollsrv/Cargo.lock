@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "autocfg"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -90,6 +96,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "countme"
+version = "3.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,6 +126,7 @@ dependencies = [
  "blake3",
  "chacha20",
  "curve25519-dalek",
+ "ds",
  "ed25519-dalek",
  "hkdf",
  "hmac",
@@ -200,6 +213,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "domctl"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-draw",
+ "r9-enroll-v2",
+ "r9-issuer",
+ "r9-rbac",
+ "r9term-proto",
+ "rnix",
+ "rowan",
+]
+
+[[package]]
+name = "ds"
+version = "0.1.0"
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -226,7 +257,12 @@ name = "enrollsrv"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "domctl",
  "r9-9p",
+ "r9-enroll-v2",
+ "r9-identity-store",
+ "r9term-proto",
+ "zeroize",
 ]
 
 [[package]]
@@ -250,6 +286,12 @@ dependencies = [
  "typenum",
  "version_check",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hkdf"
@@ -294,6 +336,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "platforms"
 version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -322,10 +373,83 @@ name = "r9-9p"
 version = "0.1.0"
 
 [[package]]
+name = "r9-draw"
+version = "0.1.0"
+
+[[package]]
+name = "r9-enroll-v2"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9term-proto",
+]
+
+[[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
+]
+
+[[package]]
+name = "r9-issuer"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "r9-rbac"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+]
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "zeroize",
+]
+
+[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "rnix"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb35cedbeb70e0ccabef2a31bcff0aebd114f19566086300b8f42c725fc2cb5f"
+dependencies = [
+ "rowan",
+]
+
+[[package]]
+name = "rowan"
+version = "0.15.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2441aaccb50f4267d4f0f58b21e0138e96a449f361ed57a2673a83c9bca0772"
+dependencies = [
+ "countme",
+ "hashbrown",
+ "memoffset",
+ "rustc-hash",
+ "text-size",
+]
+
+[[package]]
+name = "rustc-hash"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc_version"
@@ -392,6 +516,12 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "text-size"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f18aa187839b2bdb1ad2fa35ead8c4c2976b64e4363c386d45ac0f7ee85c9233"
 
 [[package]]
 name = "typenum"

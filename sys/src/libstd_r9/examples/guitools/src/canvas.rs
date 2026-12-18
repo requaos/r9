@@ -132,8 +132,13 @@ pub fn paint<T: DrawTransport + 'static>(
     if rect.dx() != image.width as i32 || rect.dy() != image.height as i32 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "image and screen sizes differ"));
     }
-    display.screen.load_pixels(rect, &image.wire_bgra(), 4)?;
+    display.screen.load_rgba(rect, &image.wire_rgba())?;
     display.flush()
+}
+
+/// Builtin 5×7 rows (bit 4 = leftmost column); all zero when the rune has no glyph.
+pub fn glyph_rows(ch: char) -> [u8; 7] {
+    glyph(ch)
 }
 
 fn glyph(ch: char) -> [u8; 7] {
@@ -275,6 +280,23 @@ mod tests {
 
     fn assert_eq_text(image: Image) {
         assert!(image.pixels.contains(&Rgba::WHITE));
+    }
+
+    #[test]
+    fn glyph_rows_match_the_bitmap_text_path() {
+        assert_eq!(super::glyph_rows('A'), [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]);
+        assert_eq!(super::glyph_rows('\u{2603}'), [0; 7]);
+        for ch in ['k', 'Q', '7', '@'] {
+            let mut image = Image::new(5, 7);
+            image.char(0, 0, ch, 1, Rgba::WHITE);
+            let rows = super::glyph_rows(ch);
+            for y in 0..7 {
+                for x in 0..5 {
+                    let ink = rows[y as usize] & (1 << (4 - x)) != 0;
+                    assert_eq!(image.pixel(x, y) == Rgba::WHITE, ink, "{ch} at {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@
 //! material across the scrub.
 //!
 //! Every byte of this module is safe Rust: the state is atomics and the
-//! ticket travels as three `AtomicU64` words, never a transmuted struct.
+//! ticket travels as atomic fields, never a transmuted struct.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -57,6 +57,8 @@ pub struct SealedPageTicket {
     pub packet_seq: u64,
     /// The page's index inside the packet's data area.
     pub pkt_page_idx: u32,
+    /// Authenticated prefix to decrypt for this mapping (1..=PAGE_SIZE).
+    pub valid_len: u16,
     /// The physical frame holding the verified ciphertext.
     pub cipher_pfn: u32,
 }
@@ -144,12 +146,12 @@ pub enum FaultResolution {
     },
 }
 
-/// A ticket's three 64-bit atomic words (`spin_cell::TicketCell`).
+/// Atomic ticket fields published under the slot's sequence word.
 mod spin_cell {
     #![forbid(unsafe_code)]
 
     use super::SealedPageTicket;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
     pub struct TicketCell {
         // mount_id(16) | lane_id(8) | flags(8) | key_gen(32)
@@ -158,6 +160,7 @@ mod spin_cell {
         word1: AtomicU64,
         // pkt_page_idx(32) | pfn(32)  (cipher while SEALED, plain while RESIDENT)
         word2: AtomicU64,
+        valid_len: AtomicU16,
     }
 
     impl TicketCell {
@@ -166,6 +169,7 @@ mod spin_cell {
                 word0: AtomicU64::new(0),
                 word1: AtomicU64::new(0),
                 word2: AtomicU64::new(0),
+                valid_len: AtomicU16::new(0),
             }
         }
 
@@ -178,6 +182,7 @@ mod spin_cell {
             self.word0.store(w0, Ordering::Relaxed);
             self.word1.store(t.packet_seq, Ordering::Relaxed);
             self.word2.store(w2, Ordering::Relaxed);
+            self.valid_len.store(t.valid_len, Ordering::Relaxed);
         }
 
         pub fn load_ticket(&self) -> SealedPageTicket {
@@ -191,6 +196,7 @@ mod spin_cell {
                 key_gen: (w0 >> 32) as u32,
                 packet_seq: w1,
                 pkt_page_idx: (w2 & 0xFFFF_FFFF) as u32,
+                valid_len: self.valid_len.load(Ordering::Relaxed),
                 cipher_pfn: (w2 >> 32) as u32,
             }
         }
@@ -238,12 +244,12 @@ impl AtomicPageSlot {
         }
     }
 
-    /// Claim a non-`DECRYPTING` slot (and optionally skip `EMPTY` slots).
-    fn claim_non_decrypting(&self, skip_empty: bool) -> Option<u64> {
+    /// The state predicate and claim must cover the same slot generation.
+    fn claim_if(&self, accept: impl Fn(u8) -> bool) -> Option<(u64, u8)> {
         let mut observed = self.state.load(Ordering::Acquire);
         loop {
             let tag = (observed & STATE_MASK) as u8;
-            if tag == STATE_DECRYPTING || (skip_empty && tag == STATE_EMPTY) {
+            if tag == STATE_DECRYPTING || !accept(tag) {
                 return None;
             }
             let next = Self::next_state(observed, STATE_DECRYPTING);
@@ -255,7 +261,7 @@ impl AtomicPageSlot {
             ) {
                 Ok(_) => {
                     fence(Ordering::Release);
-                    return Some(next);
+                    return Some((next, tag));
                 }
                 Err(now) => observed = now,
             }
@@ -345,18 +351,31 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
     /// owns the release of any superseded frame).  A slot another CPU is
     /// decrypting is not disturbed: staging refuses and the caller retries.
     pub fn stage_verified_ciphertext(&self, vpage_idx: usize, ticket: SealedPageTicket) -> bool {
-        let Some(slot) = self.slots.get(vpage_idx) else {
-            return false;
-        };
-        let Ok(_in_flight) = self.enter_in_flight() else {
-            return false;
-        };
-        let Some(decrypt_word) = slot.claim_non_decrypting(false) else {
-            return false;
-        };
+        self.replace_ticket(vpage_idx, ticket, true).is_ok()
+    }
+
+    /// Return the superseded sealed frame under the same claim. A resident
+    /// frame may already be entering a user page table, even before note_mapped.
+    pub fn stage_before_mapping(
+        &self, vpage_idx: usize, ticket: SealedPageTicket,
+    ) -> Result<Option<u32>, PagerFaultError> {
+        self.replace_ticket(vpage_idx, ticket, false)
+    }
+
+    fn replace_ticket(
+        &self, vpage_idx: usize, ticket: SealedPageTicket, allow_resident: bool,
+    ) -> Result<Option<u32>, PagerFaultError> {
+        if !(1..=PAGE_SIZE).contains(&usize::from(ticket.valid_len)) {
+            return Err(PagerFaultError::UnmappedSlot);
+        }
+        let slot = self.slots.get(vpage_idx).ok_or(PagerFaultError::UnmappedSlot)?;
+        let _in_flight = self.enter_in_flight()?;
+        let (decrypt_word, prior) = slot.claim_if(|tag| allow_resident || tag != STATE_RESIDENT)
+            .ok_or(PagerFaultError::ContendedRetry)?;
+        let old = (prior != STATE_EMPTY).then(|| slot.ticket.load_ticket().cipher_pfn);
         slot.ticket.store_ticket(&ticket);
         slot.finish_claim(decrypt_word, STATE_SEALED);
-        true
+        Ok(old)
     }
 
     /// Resolve one page fault.  `fault_va` selects the cache-hot line;
@@ -543,7 +562,7 @@ impl<const PAGES: usize> AeadBackingTable<PAGES> {
         }
         let mut drained = 0usize;
         for slot in &self.slots {
-            let Some(decrypt_word) = slot.claim_non_decrypting(true) else {
+            let Some((decrypt_word, _)) = slot.claim_if(|tag| tag != STATE_EMPTY) else {
                 continue;
             };
             let pfn = slot.ticket.load_ticket().cipher_pfn;
@@ -595,6 +614,7 @@ mod tests {
             key_gen: 0,
             packet_seq: 5,
             pkt_page_idx: page,
+            valid_len: PAGE_SIZE as u16,
             cipher_pfn: 20 + page,
         }
     }
@@ -625,6 +645,23 @@ mod tests {
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         assert_eq!(table.sealed_count(1, 0), 0);
         assert_eq!(table.sealed_count(1, 1), 1);
+    }
+
+    #[test]
+    fn partial_ticket_publication_cannot_replace_a_faulted_mapping() {
+        let table = AeadBackingTable::<1>::new();
+        let mut tail = ticket(1);
+        for bad in [0, PAGE_SIZE as u16 + 1] {
+            tail.valid_len = bad;
+            assert!(!table.stage_verified_ciphertext(0, tail));
+        }
+        assert_eq!(table.stage_before_mapping(0, ticket(0)), Ok(None));
+        tail.valid_len = 7;
+        assert_eq!(table.stage_before_mapping(0, tail), Ok(Some(20)));
+        assert_eq!(table.sealed_ticket(0), Some(tail));
+        table.resolve_page_fault_in_place(0, 0, &Count(AtomicUsize::new(0))).unwrap();
+        assert!(table.stage_before_mapping(0, ticket(2)).is_err());
+        assert_eq!(table.resident_pfn(0), Some(21));
     }
 
     #[test]

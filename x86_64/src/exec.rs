@@ -307,7 +307,7 @@ pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result
                 ) && info.read.len > 0
                     && info.read.file_page().is_some()
                 {
-                    sealed.push((va, info.read.file_off));
+                    sealed.push((va, info.read.file_off, info.read.len));
                 }
             }
             va += PAGE_SIZE_4K;
@@ -323,8 +323,7 @@ pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result
     let arch = Arc::new(crate::aead_fault::KernelFrames);
     let mut pages = Vec::with_capacity(sealed.len());
     let mut holes = Vec::with_capacity(sealed.len());
-    let mut file_len_hint = None;
-    for (va, file_off) in sealed {
+    for (va, file_off, len) in sealed {
         let pager: Arc<dyn port::pager_bridge::BulkPagePager> = Arc::new(
             port::pager_bridge::SealedSegmentPager::<1, crate::aead_fault::KernelFrames>::new(
                 mount_id,
@@ -335,27 +334,19 @@ pub(crate) fn read_sealed_mnt_backing(c: &port::dat::Chan, cap: usize) -> Result
                 keys.clone(),
                 Arc::clone(&arch),
                 true,
-            ),
+            ).for_image_page(len)?,
         );
         let staged = port::devmnt::read_sealed_pages(c, file_off, 1, Arc::clone(&pager))?;
-        if staged.pages != 1 || staged.data_len() == 0 {
-            return Err("exec: a sealed text page did not stage");
+        if staged.pages != 1 || (staged.data_len() as usize) < len {
+            return Err("exec: short sealed text page");
         }
-        let end = file_off + staged.data_len() as u64;
-        if (staged.data_len() as usize) < PAGE_SIZE_4K {
-            file_len_hint = Some(end);
-        }
+        let end = file_off.checked_add(len as u64).ok_or("exec: image offset overflow")?;
         holes.push((file_off, end));
         pages.push(port::pager_bridge::SealedImagePage { va, pager, mount_id });
     }
     holes.sort_unstable();
 
     let mut file = port::devmnt::read_all_except_quiet(c, cap, &holes)?;
-    if let Some(len) = file_len_hint
-        && file.len() as u64 > len
-    {
-        file.truncate(len as usize);
-    }
     let keep = keep.min(file.len());
     file[..keep].copy_from_slice(&head[..keep]);
     Ok(ByteBacking::MntSealed { file: Arc::new(file), pages, mnt })
@@ -463,9 +454,16 @@ fn aout_loaded(aout: &AoutHeader, file_len: u64) -> Result<Loaded> {
 /// The segment map a loaded image makes: its table, its heap, the stack
 /// window and its Tos, and the attached segments an exec leaves in place.
 fn segments_for(loaded: Loaded, attached: Vec<port::attach::AttachedSeg>) -> Segments {
-    let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP);
-    let tos = VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K);
+    let (stack, tos) = stack_windows();
     Segments { image: loaded.image, heap: loaded.heap, stack, tos, attached }
+}
+
+/// The stack window and its Tos page, the top page `seed_tos_va` writes.
+pub(crate) fn stack_windows() -> (VirtRange, VirtRange) {
+    (
+        VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP),
+        VirtRange::with_end(USTACKTOP - PAGE_SIZE_4K, USTACKTOP),
+    )
 }
 
 /// The segment map an a.out header states alone — what the tests build.
@@ -748,7 +746,7 @@ pub fn exec_replace(
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
     segments.attached = kept;
-    if !released.is_empty() {
+    if !released.is_empty() && crate::debugflags::proc_trace() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",
             released.len(),

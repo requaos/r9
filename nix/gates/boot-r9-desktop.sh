@@ -22,7 +22,7 @@
 #   R9_AUDIODEV    the -audiodev backend (default coreaudio on Darwin, none
 #                  on any other host or when R9_DISPLAY=none).
 #   R9_CPU_HOST_PORT   host loopback port forwarded to the guest cpusrv
-#                  :564 (default 1564, user-mode NAT only).
+#                  :17010, the cpu port (default 1564, user-mode NAT only).
 #   R9_R9CPU_HOST_PORT host loopback port forwarded to the guest r9cpu
 #                  :17019 (default 17019, user-mode NAT only).
 #   R9_VMNET       =1 selects socket_vmnet instead of user/slirp.  QEMU is
@@ -35,6 +35,8 @@
 #                  override its components).  CLI: --resolution WxH,
 #                  --xres W, --yres H.  Forwarded to QEMU and gpu_res=.
 #   R9_SERIAL_STDIO=1 keeps -serial mon:stdio for an interactive GUI run.
+#   R9_DESKTOP_IMAGE  image manifest name (default desktop; the opt-in
+#                  nix/gates/desktop-evidence.sh selects desktop-evidence).
 #
 # Connect recipe — guest serial console first, then the macOS host:
 #
@@ -42,7 +44,7 @@
 #     bind -a '#l' /net; bind -a '#I' /net
 #     ipconfig ether /net/ether0 add 10.0.2.15 255.255.255.0 10.0.2.2
 #     factotum -s factotum -m /mnt
-#     /bin/cpusrv serve 'addr=0.0.0.0:564' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc'
+#     /bin/cpusrv serve 'addr=0.0.0.0:17010' 'dom=r9' 'factotum_rpc=/mnt/factotum/rpc'
 #
 #   Under R9_VMNET=1 substitute the vmnet lease for the static line, e.g.
 #     ipconfig ether /net/ether0 add 192.168.105.2 255.255.255.0 192.168.105.1
@@ -53,8 +55,8 @@
 #       --psk <64-hex> --server-pub <64-hex>
 #
 #   Under R9_VMNET=1 use the guest's vmnet lease instead of the forward:
-#     r9term-desktop -h 192.168.105.x -p 564 ...   # shared daemon
-#     r9term-desktop -h 192.168.106.x -p 564 ...   # host daemon
+#     r9term-desktop -h 192.168.105.x -p 17010 ...   # shared daemon
+#     r9term-desktop -h 192.168.106.x -p 17010 ...   # host daemon
 #
 #   The --psk and --server-pub pins must match the guest factotum ring:
 #   `mesh_peer !psk=<psk>` and the `mesh_id role=server !priv=<seed>` public
@@ -71,6 +73,7 @@ set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/boot-r9-desktop}"
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
+R9_DESKTOP_IMAGE="${R9_DESKTOP_IMAGE:-desktop}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
@@ -169,8 +172,8 @@ done
 
 [ -f "$R9_ROOT/Cargo.toml" ] \
 	|| err "R9_ROOT=$R9_ROOT is not an r9 checkout (missing Cargo.toml) — run the app from the r9 repo root"
-[ -f "$R9_ROOT/xtask/manifests/arm64/desktop.toml" ] \
-	|| err "$R9_ROOT/xtask/manifests/arm64/desktop.toml is missing — the desktop image manifest is part of this checkout"
+[ -f "$R9_ROOT/xtask/manifests/arm64/$R9_DESKTOP_IMAGE.toml" ] \
+	|| err "$R9_ROOT/xtask/manifests/arm64/$R9_DESKTOP_IMAGE.toml is missing — the desktop image manifest is part of this checkout"
 
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset — run via the flake app (nix run .#boot-r9-desktop), which exports the desktop kernel store path"
 [ -d "$R9_KERNEL_PKG" ] || err "R9_KERNEL_PKG $R9_KERNEL_PKG: not a directory (unrealised store path?)"
@@ -223,10 +226,10 @@ echo "== audio:       -audiodev $R9_AUDIODEV,id=snd0 -device virtio-sound-pci"
 # --- step 1: the desktop image ----------------------------------------
 
 mkdir -p "$R9_GATE_OUT"
-echo "== step 1/3: assembling image desktop (cargo xtask image --arch aarch64 --image desktop)"
-( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image desktop ) \
-	|| err "desktop image assembly failed (the engine's diagnostics are above)"
-R9_INITRD="$R9_ROOT/target/images/aarch64/desktop.paq"
+echo "== step 1/3: assembling image $R9_DESKTOP_IMAGE (cargo xtask image --arch aarch64 --image $R9_DESKTOP_IMAGE)"
+( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image "$R9_DESKTOP_IMAGE" ) \
+	|| err "$R9_DESKTOP_IMAGE image assembly failed (the engine's diagnostics are above)"
+R9_INITRD="$R9_ROOT/target/images/aarch64/$R9_DESKTOP_IMAGE.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty after assembly (the desktop manifest bakes it)"
 echo "== image ok: $R9_INITRD"
 
@@ -277,13 +280,13 @@ if [ "${R9_VMNET:-0}" = "1" ]; then
 	NET=( -netdev socket,id=n0,fd=3 \
 		-device virtio-net-pci-non-transitional,netdev=n0 )
 	echo "== net:         socket_vmnet $R9_VMNET_SOCKET via $R9_SOCKET_VMNET_CLIENT"
-	echo "== connect:     r9term-desktop -h <guest 192.168.105.x|192.168.106.x> -p 564 ..."
+	echo "== connect:     r9term-desktop -h <guest 192.168.105.x|192.168.106.x> -p 17010 ..."
 else
 	# Strictly loopback: nothing on the LAN reaches the guest CPU service.
 	# shellcheck disable=SC2054  # the commas are qemu's key=value syntax
-	NET=( -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${R9_CPU_HOST_PORT}-:564,hostfwd=tcp:127.0.0.1:${R9_R9CPU_HOST_PORT}-:17019" \
+	NET=( -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${R9_CPU_HOST_PORT}-:17010,hostfwd=tcp:127.0.0.1:${R9_R9CPU_HOST_PORT}-:17019" \
 		-device virtio-net-pci-non-transitional,netdev=n0 )
-	echo "== net:         user (slirp) hostfwd tcp:127.0.0.1:$R9_CPU_HOST_PORT -> guest :564 (cpusrv)"
+	echo "== net:         user (slirp) hostfwd tcp:127.0.0.1:$R9_CPU_HOST_PORT -> guest :17010 (cpusrv)"
 	echo "==               hostfwd tcp:127.0.0.1:$R9_R9CPU_HOST_PORT -> guest :17019 (r9cpu)"
 	echo "== connect:     r9term-desktop -h 127.0.0.1 -p $R9_CPU_HOST_PORT ..."
 fi

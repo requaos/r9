@@ -275,7 +275,7 @@ impl Canvas {
         text.chars().count() as i32 * 6 * scale.max(1)
     }
 
-    /// The raster in `/dev/draw` RGBA32 input order: BGRA.
+    /// The raster as B,G,R,A bytes, Plan 9 `a8r8g8b8` memory order.
     pub fn wire_bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len() * 4);
         for pixel in &self.pixels {
@@ -287,7 +287,7 @@ impl Canvas {
         out
     }
 
-    /// The raster in r9 `devdraw` RGBA32 `[r, g, b, a]` byte order.
+    /// The raster as straight R,G,B,A bytes, the raster `Image::load_rgba` packs.
     pub fn wire_rgba(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len() * 4);
         for pixel in &self.pixels {

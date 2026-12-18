@@ -78,23 +78,34 @@ impl MockMem {
     fn peek_bytes(&self, off: usize, len: usize) -> Vec<u8> {
         self.bytes.borrow()[off..off + len].to_vec()
     }
+
+    /// A timed-out wait polls `SOUND_POLL_SPINS` times; only the head of a
+    /// log is ever asserted, so the tail is not kept.
+    fn record(&self, op: Op) {
+        let mut log = self.log.borrow_mut();
+        if log.len() < LOG_CAP {
+            log.push(op);
+        }
+    }
 }
+
+const LOG_CAP: usize = 1 << 16;
 
 impl RingMem for MockMem {
     fn read_u16(&self, off: usize) -> u16 {
-        self.log.borrow_mut().push(Op::Read(self.id, off, 2));
+        self.record(Op::Read(self.id, off, 2));
         u16::from_le_bytes(self.bytes.borrow()[off..off + 2].try_into().expect("2"))
     }
     fn read_u32(&self, off: usize) -> u32 {
-        self.log.borrow_mut().push(Op::Read(self.id, off, 4));
+        self.record(Op::Read(self.id, off, 4));
         u32::from_le_bytes(self.bytes.borrow()[off..off + 4].try_into().expect("4"))
     }
     fn read_u64(&self, off: usize) -> u64 {
-        self.log.borrow_mut().push(Op::Read(self.id, off, 8));
+        self.record(Op::Read(self.id, off, 8));
         u64::from_le_bytes(self.bytes.borrow()[off..off + 8].try_into().expect("8"))
     }
     fn write_u16(&self, off: usize, v: u16) {
-        self.log.borrow_mut().push(Op::Write(self.id, off, u64::from(v), 2));
+        self.record(Op::Write(self.id, off, u64::from(v), 2));
         self.poke_u16(off, v);
         if off == AVAIL_OFF_IDX
             && let Some(hook) = self.hook.borrow().as_ref()
@@ -103,15 +114,15 @@ impl RingMem for MockMem {
         }
     }
     fn write_u32(&self, off: usize, v: u32) {
-        self.log.borrow_mut().push(Op::Write(self.id, off, u64::from(v), 4));
+        self.record(Op::Write(self.id, off, u64::from(v), 4));
         self.poke_u32(off, v);
     }
     fn write_u64(&self, off: usize, v: u64) {
-        self.log.borrow_mut().push(Op::Write(self.id, off, v, 8));
+        self.record(Op::Write(self.id, off, v, 8));
         self.bytes.borrow_mut()[off..off + 8].copy_from_slice(&v.to_le_bytes());
     }
     fn fence(&self, order: Ordering) {
-        self.log.borrow_mut().push(Op::Fence(order));
+        self.record(Op::Fence(order));
     }
 }
 
@@ -451,4 +462,359 @@ fn namec_routes_audio_and_vm_to_their_device_indices() {
     assert_eq!(text.trim().parse::<u32>().expect("vm id"), 1);
     assert!(port::namec::stat_chan(&clone, &mut sb).expect("#V stat") > 0);
     port::namec::close_chan(&clone);
+}
+
+/// H26b: a slow control device.  A request whose code is `slow_code` is only
+/// noted on publish; `complete_late` answers it.  The stream state is
+/// modelled as far as qemu's virtio-snd refuses START on a started stream.
+#[derive(Clone)]
+struct SlowControl {
+    request: MockMem,
+    response: MockMem,
+    model: Rc<DeviceModel>,
+    slow_code: Rc<Cell<Option<u32>>>,
+    late: Rc<RefCell<Vec<u32>>>,
+    seen: Rc<RefCell<Vec<u32>>>,
+    started: Rc<Cell<bool>>,
+}
+
+impl SlowControl {
+    fn published(&self) {
+        let code = u32::from_le_bytes(self.request.peek_bytes(0, 4).try_into().expect("4"));
+        if self.slow_code.get() == Some(code) {
+            self.late.borrow_mut().push(code);
+        } else {
+            self.answer(code);
+        }
+    }
+
+    fn complete_late(&self) {
+        let code = self.late.borrow_mut().pop().expect("no late request to answer");
+        self.answer(code);
+    }
+
+    fn answer(&self, code: u32) {
+        self.seen.borrow_mut().push(code);
+        let mut len = 4;
+        let status = match code {
+            virtio::VIRTIO_SND_R_PCM_INFO => {
+                let mut info = [0u8; 32];
+                info[24] = virtio::VIRTIO_SND_D_OUTPUT;
+                self.response.poke_bytes(4, &info);
+                len += 32;
+                VIRTIO_SND_S_OK
+            }
+            virtio::VIRTIO_SND_R_PCM_START | virtio::VIRTIO_SND_R_PCM_SET_PARAMS
+                if self.started.get() =>
+            {
+                virtio::VIRTIO_SND_S_BAD_MSG
+            }
+            virtio::VIRTIO_SND_R_PCM_START => {
+                self.started.set(true);
+                VIRTIO_SND_S_OK
+            }
+            virtio::VIRTIO_SND_R_PCM_STOP => {
+                self.started.set(false);
+                VIRTIO_SND_S_OK
+            }
+            _ => VIRTIO_SND_S_OK,
+        };
+        self.response.poke_u32(0, status);
+        self.model.complete(0, len);
+    }
+}
+
+fn build_slow_control_queue(log: &Log) -> (SoundControlQueue<MockMem>, SlowControl) {
+    let qsize = 2u16;
+    let desc = MockMem::new("ctl.desc", DESC_STRIDE * qsize as usize, log);
+    let avail = MockMem::new("ctl.avail", 6 + 2 * qsize as usize, log);
+    let used = MockMem::new("ctl.used", 6 + 8 * qsize as usize, log);
+    let request = MockMem::new("ctl.request", SOUND_CONTROL_BUF as usize, log);
+    let response = MockMem::new("ctl.response", SOUND_CONTROL_BUF as usize, log);
+    let device = SlowControl {
+        request: request.clone(),
+        response: response.clone(),
+        model: Rc::new(DeviceModel { used: used.clone(), qsize, completed: Rc::new(Cell::new(0)) }),
+        slow_code: Rc::new(Cell::new(None)),
+        late: Rc::new(RefCell::new(Vec::new())),
+        seen: Rc::new(RefCell::new(Vec::new())),
+        started: Rc::new(Cell::new(false)),
+    };
+    let hook = device.clone();
+    avail.set_hook(Rc::new(move |_idx| hook.published()));
+    let queue = SoundControlQueue::new(
+        desc,
+        avail,
+        used,
+        request,
+        0x1000,
+        SOUND_CONTROL_BUF,
+        response,
+        0x2000,
+        SOUND_CONTROL_BUF,
+        qsize,
+    )
+    .expect("control queue");
+    (queue, device)
+}
+
+fn build_queues_with(
+    log: &Log,
+    control: SoundControlQueue<MockMem>,
+    tx: SoundPcmQueue<MockMem>,
+) -> SoundQueues<MockMem> {
+    let events = build_event_queue(log);
+    let rx = build_pcm_queue(log, Dir::Rx);
+    let notify = MockMem::new("notify", 64, log);
+    SoundQueues::new(control, events, tx, rx, notify, 0, 0, 1).expect("sound queues")
+}
+
+/// H26b: a control reply that misses the poll budget must not wedge the
+/// queue.  The late used entry is drained before the chain is reused.
+#[test]
+fn a_late_control_reply_is_drained_instead_of_wedging_the_queue() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (control, device) = build_slow_control_queue(&log);
+    let mut queues = build_queues_with(&log, control, build_pcm_queue(&log, Dir::Tx));
+
+    device.slow_code.set(Some(virtio::VIRTIO_SND_R_PCM_INFO));
+    assert_eq!(queues.pcm_info(1).err(), Some("virtio-sound: control reply did not arrive"));
+    // Still in flight: the chain belongs to the device, so nothing is posted.
+    assert_eq!(
+        queues.configure(port::devaudio::PcmFormat::default()).err(),
+        Some("virtio-sound: an earlier control request is still in flight")
+    );
+    assert_eq!(device.late.borrow().len(), 1, "the chain was reposted while the device owned it");
+
+    device.complete_late();
+    device.slow_code.set(None);
+    queues.configure(port::devaudio::PcmFormat::default()).expect("the control queue recovers");
+    assert!(queues.configured());
+    assert_eq!(
+        *device.seen.borrow(),
+        [
+            virtio::VIRTIO_SND_R_PCM_INFO,
+            virtio::VIRTIO_SND_R_PCM_SET_PARAMS,
+            virtio::VIRTIO_SND_R_PCM_PREPARE,
+            virtio::VIRTIO_SND_R_PCM_START,
+        ]
+    );
+}
+
+/// H26b: the boot configure's START reply comes late.  The first `#A`
+/// write settles it and plays, without a second START (which the device
+/// refuses on a started stream).
+#[test]
+fn a_boot_configure_that_timed_out_is_resumed_by_the_first_write() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (control, device) = build_slow_control_queue(&log);
+    let mut queues = build_queues_with(&log, control, build_pcm_queue(&log, Dir::Tx));
+    queues.post_initial().expect("event post");
+
+    device.slow_code.set(Some(virtio::VIRTIO_SND_R_PCM_START));
+    assert_eq!(
+        queues.configure(port::devaudio::PcmFormat::default()).err(),
+        Some("virtio-sound: control reply did not arrive")
+    );
+    device.complete_late();
+    device.slow_code.set(None);
+
+    let backend = VirtioSoundBackend::new(queues, || 1);
+    let mut dev = AudioDevice::new(Box::new(backend));
+    let mut audio = {
+        let root = dev.attach();
+        let file = dev.walk(&root, b"audio").expect("walk audio");
+        dev.open(&file, OWRITE).expect("open audio")
+    };
+    let pcm = vec![0u8; 4 * 40];
+    assert_eq!(dev.write(&mut audio, &pcm, 0).expect("write"), pcm.len() as u64);
+    assert_eq!(dev.pump().expect("the write resumes the stream").consumed_frames, 40);
+    assert_eq!(
+        *device.seen.borrow(),
+        [
+            virtio::VIRTIO_SND_R_PCM_SET_PARAMS,
+            virtio::VIRTIO_SND_R_PCM_PREPARE,
+            virtio::VIRTIO_SND_R_PCM_START,
+        ]
+    );
+}
+
+/// A slow TX device with several slots: a publish is only noted while
+/// `slow` is set; `complete_late` returns the oldest with `status`.
+#[derive(Clone)]
+struct SlowTx {
+    avail: MockMem,
+    model: Rc<DeviceModel>,
+    statuses: Vec<MockMem>,
+    slow: Rc<Cell<bool>>,
+    late: Rc<RefCell<Vec<u32>>>,
+}
+
+impl SlowTx {
+    fn published(&self, idx: u16) {
+        let p = idx.wrapping_sub(1) & (self.model.qsize - 1);
+        let head = u32::from(u16::from_le_bytes(
+            self.avail.peek_bytes(AVAIL_OFF_RING + 2 * p as usize, 2).try_into().expect("2"),
+        ));
+        if self.slow.get() {
+            self.late.borrow_mut().push(head);
+        } else {
+            self.retire(head, VIRTIO_SND_S_OK);
+        }
+    }
+
+    fn complete_late(&self, status: u32) {
+        let head = self.late.borrow_mut().remove(0);
+        self.retire(head, status);
+    }
+
+    fn retire(&self, head: u32, status: u32) {
+        let slot = &self.statuses[head as usize / 3];
+        slot.poke_u32(0, status);
+        slot.poke_u32(4, 0);
+        self.model.complete(head, 8);
+    }
+}
+
+fn build_slow_tx_queue(log: &Log) -> (SoundPcmQueue<MockMem>, SlowTx) {
+    let qsize = 16u16;
+    let desc = MockMem::new("pcm.desc", DESC_STRIDE * qsize as usize, log);
+    let avail = MockMem::new("pcm.avail", 6 + 2 * qsize as usize, log);
+    let used = MockMem::new("pcm.used", 6 + 8 * qsize as usize, log);
+    let mut slots = Vec::new();
+    let mut statuses = Vec::new();
+    for slot in 0..4u64 {
+        let status = MockMem::new("pcm.status", 8, log);
+        statuses.push(status.clone());
+        slots.push(SoundPcmSlot {
+            xfer: MockMem::new("pcm.xfer", 4, log),
+            xfer_pa: 0x1000 + slot * 0x3000,
+            data: MockMem::new("pcm.data", SOUND_PCM_BUF as usize, log),
+            data_pa: 0x2000 + slot * 0x3000,
+            data_cap: SOUND_PCM_BUF,
+            status,
+            status_pa: 0x3000 + slot * 0x3000,
+        });
+    }
+    let device = SlowTx {
+        avail: avail.clone(),
+        model: Rc::new(DeviceModel { used: used.clone(), qsize, completed: Rc::new(Cell::new(0)) }),
+        statuses,
+        slow: Rc::new(Cell::new(false)),
+        late: Rc::new(RefCell::new(Vec::new())),
+    };
+    let hook = device.clone();
+    avail.set_hook(Rc::new(move |idx| hook.published(idx)));
+    let queue = SoundPcmQueue::new(
+        desc,
+        avail,
+        used,
+        virtio::VIRTIO_SND_QUEUE_TX,
+        0,
+        Dir::Tx,
+        qsize,
+        slots,
+    )
+    .expect("PCM queue");
+    (queue, device)
+}
+
+/// H26b: late TX completions are retired before the next transfer and are
+/// never taken for it (here they carry an error status the new write must
+/// not inherit).
+#[test]
+fn a_late_tx_completion_is_not_taken_for_the_next_transfer() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (tx, device) = build_slow_tx_queue(&log);
+    let mut queues = build_queues_with(&log, build_control_queue(&log), tx);
+    queues.configure(port::devaudio::PcmFormat::default()).expect("configure");
+
+    device.slow.set(true);
+    let pcm = vec![0u8; 160];
+    for _ in 0..2 {
+        assert_eq!(queues.play(&pcm).err(), Some("virtio-sound: TX transfer did not complete"));
+    }
+    device.complete_late(virtio::VIRTIO_SND_S_IO_ERR);
+    device.complete_late(virtio::VIRTIO_SND_S_IO_ERR);
+    device.slow.set(false);
+    assert_eq!(queues.play(&pcm).expect("the next transfer stands alone"), 160);
+    assert!(!queues.tx_queue().is_outstanding(), "every late slot was retired");
+}
+
+std::thread_local! {
+    static FAKE_NOW: Cell<u64> = const { Cell::new(0) };
+    static FAKE_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A clock that advances 1 ms on every read.
+fn fake_clock() -> Option<u64> {
+    FAKE_READS.with(|reads| reads.set(reads.get() + 1));
+    FAKE_NOW.with(|now| {
+        let at = now.get();
+        now.set(at + 1_000);
+        Some(at)
+    })
+}
+
+fn fake_clock_reads() -> u64 {
+    FAKE_READS.with(|reads| reads.replace(0))
+}
+
+/// The control waits end at `SOUND_CONTROL_DEADLINE_US` of clock time; the
+/// late reply is drained by the next call and the queue is not latched.
+#[test]
+fn a_control_reply_deadline_is_clock_time_and_the_late_reply_is_drained() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (control, device) = build_slow_control_queue(&log);
+    let mut queues = build_queues_with(&log, control, build_pcm_queue(&log, Dir::Tx))
+        .with_poll_clock(fake_clock);
+    let reads_per_wait = virtio::SOUND_CONTROL_DEADLINE_US / 1_000 + 1;
+    fake_clock_reads();
+
+    device.slow_code.set(Some(virtio::VIRTIO_SND_R_PCM_PREPARE));
+    assert_eq!(
+        queues.configure(port::devaudio::PcmFormat::default()).err(),
+        Some("virtio-sound: control reply did not arrive")
+    );
+    // SET_PARAMS answered at once (one start read each), PREPARE ran out.
+    assert_eq!(fake_clock_reads(), 1 + reads_per_wait);
+    assert_eq!(
+        queues.configure(port::devaudio::PcmFormat::default()).err(),
+        Some("virtio-sound: an earlier control request is still in flight")
+    );
+    assert_eq!(fake_clock_reads(), reads_per_wait);
+    assert_eq!(device.late.borrow().len(), 1, "the chain was reposted while the device owned it");
+
+    device.complete_late();
+    device.slow_code.set(None);
+    queues.configure(port::devaudio::PcmFormat::default()).expect("the control queue recovers");
+    assert!(queues.configured());
+    assert_eq!(
+        *device.seen.borrow(),
+        [
+            virtio::VIRTIO_SND_R_PCM_SET_PARAMS,
+            virtio::VIRTIO_SND_R_PCM_PREPARE,
+            virtio::VIRTIO_SND_R_PCM_START,
+        ]
+    );
+}
+
+/// A PCM transfer waits `SOUND_PCM_DEADLINE_US` of clock time.
+#[test]
+fn a_pcm_transfer_deadline_is_clock_time() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (tx, device) = build_slow_tx_queue(&log);
+    let mut queues =
+        build_queues_with(&log, build_control_queue(&log), tx).with_poll_clock(fake_clock);
+    queues.configure(port::devaudio::PcmFormat::default()).expect("configure");
+    fake_clock_reads();
+
+    device.slow.set(true);
+    let pcm = vec![0u8; 160];
+    assert_eq!(queues.play(&pcm).err(), Some("virtio-sound: TX transfer did not complete"));
+    assert_eq!(fake_clock_reads(), virtio::SOUND_PCM_DEADLINE_US / 1_000 + 1);
+    device.complete_late(VIRTIO_SND_S_OK);
+    device.slow.set(false);
+    assert_eq!(queues.play(&pcm).expect("the late slot is retired first"), 160);
+    assert!(!queues.tx_queue().is_outstanding());
 }

@@ -13,6 +13,8 @@
 extern crate alloc;
 
 pub mod cert;
+pub mod crl;
+pub mod identity;
 pub mod kdf;
 pub mod key;
 pub mod lane;
@@ -20,6 +22,7 @@ pub mod noise_ik;
 pub mod mac;
 pub mod page;
 pub mod session;
+pub mod userdir;
 
 /// Errors returned by crypto's fallible operations.
 ///

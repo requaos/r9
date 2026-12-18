@@ -59,9 +59,9 @@ The active transport channel file descriptor is posted to `/srv` using the node'
 
 $$\mathtt{/srv/\{node\_hex\}\_\{res\_class\}\_\{res\_instance\}}$$
 
-A companion status file tracks real-time health and link telemetry:
+A companion status file beside the `/n/dom` projection tracks real-time health and link telemetry (devsrv accepts only an fd number, so text cannot be written under `/srv`):
 
-$$\mathtt{/srv/\{node\_hex\}\_\{res\_class\}\_\{res\_instance\}.status}$$
+$$\mathtt{/n/dom/\{dom\}/services/\{res\_class\}/\{res\_instance\}/\{node\_hex\}.status}$$
 
 #### Domain Hierarchy (`/n/dom`)
 For cluster-wide orchestration, services are projected into the domain's synthetic directory tree:
@@ -209,14 +209,14 @@ In distributed wireless and cloud meshes, momentary packet loss, node migration,
    * **Operational Status:** Normal operating condition. Heartbeats arrive within the expected interval (default: 5,000 ms).
    * **System Integration:**
      * The channel descriptor `/srv/<name>` is active.
-     * `/srv/<name>.status` contains `healthy route=direct latency=12ms\n`.
+     * The status file contains `healthy route=direct latency=12ms\n`.
      * The node's replica index is asserted in the `#M` client-side mount driver's `healthy_replicas` Roaring Bitmap.
      * Speculative parallel walks, hedged reads, and new mounts dispatch to this node normally.
 2. **`Unhealthy` State (30 to 330 Seconds of Silence):**
    * **Trigger:** Exactly 30 seconds elapse without a valid signed beacon from the node.
    * **Traffic Shielding:**
      * Status transitions to `Unhealthy`.
-     * `/srv/<name>.status` updates to `unhealthy silence=30s\n`.
+     * The status file updates to `unhealthy silence=30s\n`.
      * The discovery daemon immediately clears the node's bit in `#M`'s `healthy_replicas` Roaring Bitmap. The kernel stops routing new speculative reads or load-balanced requests to this channel.
    * **Socket & Channel Preservation:**
      * The underlying network channel in `/srv/<name>` is deliberately kept open.
@@ -229,7 +229,7 @@ In distributed wireless and cloud meshes, momentary packet loss, node migration,
    * **Eviction Actions:**
      * Status transitions to `Dead`.
      * The active transport channel is closed (`close(chan_fd)`).
-     * The files `/srv/<name>` and `/srv/<name>.status` are unlinked via `remove()`.
+     * `/srv/<name>` and the status file are unlinked via `remove()`.
      * The service is pruned from `/n/dom/<dom>/services/...`.
      * The peer is removed from the in-memory routing table, and cached capability grants are zeroized.
 
@@ -667,7 +667,7 @@ Client terminals launch `cmd/discover` to dynamically populate `/srv` and bind r
 discover &
 
 # 2. Inspect active discovered services
-lc /srv/*_status
+lc /n/dom/*/services/*/*
 
 # 3. Mount compute GPU directly into private namespace
 rfork n
@@ -713,7 +713,7 @@ rfork e
 fn assert_status {
     srv = $1
     expected = $2
-    actual = `{cat /srv/$srv.status | awk '{print $1}'}
+    actual = `{cat /n/dom/*/services/*/*/*.status | awk '{print $1}'}
     if(! ~ $actual $expected) {
         echo 'FAIL:' $srv 'expected' $expected 'got' $actual >[1=2]
         exit 'assertion failure'

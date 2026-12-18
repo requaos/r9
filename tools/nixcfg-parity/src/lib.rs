@@ -24,6 +24,20 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "fleet-acme/venti01.nix",
     "fleet-acme/cpu01.nix",
     "fleet-acme/enroll01.nix",
+    "valid-desktop-explicit-defaults.nix",
+    "valid-desktop-disabled-custom.nix",
+    "valid-desktop-preset-dark.nix",
+    "valid-desktop-preset-light.nix",
+    "valid-desktop-colors-all.nix",
+    "valid-desktop-bounds-min.nix",
+    "valid-desktop-bounds-max.nix",
+    "valid-desktop-font-size-min.nix",
+    "valid-desktop-long-paths.nix",
+    "valid-desktop-plan9-font.nix",
+    "valid-desktop-bindings-aliases.nix",
+    "valid-desktop-bindings-112.nix",
+    "valid-desktop-merge.nix",
+    "valid-desktop-wheel-off.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
@@ -39,6 +53,103 @@ pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
     ("invalid-fossil-partition.nix", "E_FOSSIL_MISSING_PARTITION"),
     ("invalid-dmz-mode.nix", "E_DMZ_REQUIRES_SUBORDINATE_MODE"),
     ("invalid-argv-limit.nix", "E_ARGV_LIMIT_128B"),
+    ("invalid-desktop-image-relative.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-root.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-dotdot.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-dot.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-empty-component.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-trailing-slash.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-control.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-image-1025.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-fit.nix", "E_DESKTOP_FIT"),
+    ("invalid-desktop-fit-case.nix", "E_DESKTOP_FIT"),
+    ("invalid-desktop-bg-color.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-preset.nix", "E_DESKTOP_PRESET"),
+    ("invalid-desktop-role-color-7.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-role-color-name.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-role-color-nonhex.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-border-17.nix", "E_DESKTOP_BORDER"),
+    ("invalid-desktop-border-negative.nix", "E_DESKTOP_BORDER"),
+    ("invalid-desktop-shadow-offset-129.nix", "E_DESKTOP_SHADOW"),
+    ("invalid-desktop-shadow-offset-y-129.nix", "E_DESKTOP_SHADOW"),
+    ("invalid-desktop-shadow-radius-65.nix", "E_DESKTOP_SHADOW"),
+    ("invalid-desktop-shadow-spread-33.nix", "E_DESKTOP_SHADOW"),
+    ("invalid-desktop-shadow-color.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-shadow-opacity-101.nix", "E_DESKTOP_OPACITY"),
+    ("invalid-desktop-window-opacity.nix", "E_DESKTOP_OPACITY"),
+    ("invalid-desktop-font-source.nix", "E_DESKTOP_FONT_SOURCE"),
+    ("invalid-desktop-font-family.nix", "E_DESKTOP_FONT_SOURCE"),
+    ("invalid-desktop-font-builtin-path.nix", "E_DESKTOP_FONT_SOURCE"),
+    ("invalid-desktop-font-plan9-null.nix", "E_DESKTOP_FONT_SOURCE"),
+    ("invalid-desktop-font-plan9-suffix.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-font-size-5.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-font-size-97.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-font-scale-0.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-font-scale-7.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-font-line-spacing-33.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-font-padding-negative.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-font-weight.nix", "E_DESKTOP_FONT_WEIGHT"),
+    ("invalid-desktop-binding-order.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-wheel.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-repeat.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-target-order.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-uppercase.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-no-equals.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-no-button.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-empty-target.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-whitespace.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-double-equals.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-binding-duplicate.nix", "E_DESKTOP_BINDING_CONFLICT"),
+    ("invalid-desktop-binding-conflict.nix", "E_DESKTOP_BINDING_CONFLICT"),
+    ("invalid-desktop-binding-113.nix", "E_DESKTOP_BINDING_CONFLICT"),
+    ("invalid-desktop-chord-window-251.nix", "E_DESKTOP_CHORD_TIMING"),
+    ("invalid-desktop-chord-slop-33.nix", "E_DESKTOP_CHORD_TIMING"),
+    ("invalid-desktop-scroll-zero.nix", "E_DESKTOP_SCROLL"),
+    ("invalid-desktop-scroll-negative.nix", "E_DESKTOP_SCROLL"),
+    ("invalid-desktop-scroll-string.nix", "E_DESKTOP_SCROLL"),
+    ("invalid-desktop-disabled.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-first-all.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-first-fit-color.nix", "E_DESKTOP_FIT"),
+    ("invalid-desktop-first-bgcolor-preset.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-first-preset-role.nix", "E_DESKTOP_PRESET"),
+    ("invalid-desktop-first-role-border.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-first-border-shadow.nix", "E_DESKTOP_BORDER"),
+    ("invalid-desktop-first-shadow-color.nix", "E_DESKTOP_SHADOW"),
+    ("invalid-desktop-first-shadow-color-opacity.nix", "E_DESKTOP_COLOR"),
+    ("invalid-desktop-first-opacity-font.nix", "E_DESKTOP_OPACITY"),
+    ("invalid-desktop-first-family-path.nix", "E_DESKTOP_FONT_SOURCE"),
+    ("invalid-desktop-first-path-builtin.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-first-plan9-null-metrics.nix", "E_DESKTOP_FONT_SOURCE"),
+    ("invalid-desktop-first-suffix-metrics.nix", "E_DESKTOP_PATH"),
+    ("invalid-desktop-first-metrics-weight.nix", "E_DESKTOP_FONT_METRICS"),
+    ("invalid-desktop-first-weight-binding.nix", "E_DESKTOP_FONT_WEIGHT"),
+    ("invalid-desktop-first-syntax-duplicate.nix", "E_DESKTOP_BINDING"),
+    ("invalid-desktop-first-conflict-chord.nix", "E_DESKTOP_BINDING_CONFLICT"),
+    ("invalid-desktop-first-chord-scroll.nix", "E_DESKTOP_CHORD_TIMING"),
+];
+
+/// Native type / unknown-option rejections, kept out of the coded negative corpus.
+pub const ISOLATED_FIXTURES: &[&str] = &[
+    "isolated/type-border-string.nix",
+    "isolated/type-color-int.nix",
+    "isolated/type-bindings-string.nix",
+    "isolated/type-scroll-bool.nix",
+    "isolated/type-wheel-enable-string.nix",
+    "isolated/type-shadow-enable-string.nix",
+    "isolated/type-image-path-literal.nix",
+    "isolated/unknown-background-key.nix",
+    "isolated/unknown-theme-key.nix",
+    "isolated/unknown-color-role.nix",
+    "isolated/unknown-shadow-key.nix",
+    "isolated/unknown-font-key.nix",
+    "isolated/unknown-input-key.nix",
+    "isolated/unknown-scroll-key.nix",
+    "isolated/unknown-wheel-key.nix",
+    "isolated/unknown-desktop-key.nix",
+    "isolated/unknown-shadow-key-false-mkif.nix",
+    "isolated/unknown-theme-key-false-mkif.nix",
+    "isolated/unknown-color-role-false-mkif.nix",
+    "isolated/unknown-theme-key-false-ancestor-mkif.nix",
 ];
 
 pub const FLEET_NODES: &[&str] = &["cpu01", "da01", "enroll01", "fossil01", "venti01"];
@@ -87,7 +198,7 @@ pub fn run_parity_gate() -> Result<ParityReport, String> {
     let loader = StdFsLoader;
 
     let matrix_start = Instant::now();
-    let parity = nix_eval(&root)?;
+    let parity = nix_eval(&root, "")?;
     let matrix_elapsed_ms = matrix_start.elapsed().as_millis();
 
     let matrix = parity.get("matrix").ok_or_else(|| "parity.matrix: missing output".to_owned())?;
@@ -117,6 +228,17 @@ pub fn run_parity_gate() -> Result<ParityReport, String> {
             .get("negative")
             .and_then(Value::as_object)
             .ok_or_else(|| format!("matrix.{arch}.negative: missing object"))?;
+
+        exact_keys(
+            &format!("matrix.{arch}.positive"),
+            nix_positive.keys().map(String::as_str),
+            POSITIVE_FIXTURES.iter().copied(),
+        )?;
+        exact_keys(
+            &format!("matrix.{arch}.negative"),
+            nix_negative.keys().map(String::as_str),
+            NEGATIVE_FIXTURES.iter().map(|(name, _)| *name),
+        )?;
 
         for name in POSITIVE_FIXTURES {
             let fixture = fixtures_dir.join(name);
@@ -268,6 +390,132 @@ pub fn run_flake_check() -> Result<(), String> {
     nix_flake_check(&root.join("gates/nixcfg"), &root)
 }
 
+/// Exact key, count and code equality between the Nix and Rust registries.
+pub fn check_registry_parity() -> Result<(), String> {
+    let _guard = lock_nix_gate();
+    let root = repo_root();
+    let expr = format!(
+        "(import {} {{ fleetLib = null; }}).registry",
+        root.join("gates/nixcfg/parity-fixtures.nix").display()
+    );
+    let registry = nix_eval_expr(&root, &expr)?;
+
+    let names = |key: &str| -> Result<Vec<String>, String> {
+        registry
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("registry.{key}: missing list"))?
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_owned).ok_or_else(|| format!("registry.{key}: non-string"))
+            })
+            .collect()
+    };
+    let positive = names("positive")?;
+    let isolated = names("isolated")?;
+    let negative = registry
+        .get("negative")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "registry.negative: missing object".to_owned())?;
+
+    exact_list("positive", &positive, POSITIVE_FIXTURES)?;
+    exact_list("isolated", &isolated, ISOLATED_FIXTURES)?;
+    exact_keys(
+        "negative",
+        negative.keys().map(String::as_str),
+        NEGATIVE_FIXTURES.iter().map(|(name, _)| *name),
+    )?;
+    for (name, code) in NEGATIVE_FIXTURES {
+        let nix_code = negative.get(*name).and_then(Value::as_str);
+        if nix_code != Some(*code) {
+            return Err(format!("registry code drift on {name}: rust={code} nix={nix_code:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Wrong-type and unknown-key inputs must fail natively on both sides, never
+/// as a coded `[E_*]` invariant.
+pub fn run_isolated_gate() -> Result<usize, String> {
+    let _guard = lock_nix_gate();
+    let root = repo_root();
+    let fixtures_dir = root.join("gates/nixcfg/fixtures");
+    let isolated = nix_eval(&root, ".isolated")?;
+    let loader = StdFsLoader;
+    let mut failures = Vec::new();
+    let mut checked = 0;
+
+    for arch in ARCHES {
+        let results = isolated
+            .get(*arch)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("isolated.{arch}: missing object"))?;
+        exact_keys(
+            &format!("isolated.{arch}"),
+            results.keys().map(String::as_str),
+            ISOLATED_FIXTURES.iter().copied(),
+        )?;
+
+        for name in ISOLATED_FIXTURES {
+            let entry = &results[*name];
+            if entry.get("success").and_then(Value::as_bool) != Some(false) {
+                failures.push(format!("[NIX FALSE PASS] {name} ({arch})"));
+            }
+            match entry.get("codes") {
+                Some(Value::Null) => {}
+                Some(Value::Array(codes)) if codes.is_empty() => {}
+                other => failures.push(format!("[NIX CODED] {name} ({arch}): {other:?}")),
+            }
+
+            let fixture = fixtures_dir.join(name);
+            let fixture_str = fixture
+                .to_str()
+                .ok_or_else(|| format!("fixture path is not UTF-8: {}", fixture.display()))?;
+            match evaluate_node_config(&loader, fixture_str, arch) {
+                Ok(_) => failures.push(format!("[RUST FALSE PASS] {name} ({arch})")),
+                Err(error) if error.schema_code().is_some() => {
+                    failures.push(format!("[RUST CODED] {name} ({arch}): {error}"));
+                }
+                Err(_) => {}
+            }
+            checked += 1;
+        }
+    }
+
+    if failures.is_empty() { Ok(checked) } else { Err(failures.join("\n")) }
+}
+
+fn exact_list(what: &str, nix: &[String], rust: &[&str]) -> Result<(), String> {
+    if nix.len() != rust.len() {
+        return Err(format!(
+            "registry {what}: nix has {} entries, rust has {}",
+            nix.len(),
+            rust.len()
+        ));
+    }
+    exact_keys(what, nix.iter().map(String::as_str), rust.iter().copied())
+}
+
+fn exact_keys<'a>(
+    what: &str,
+    nix: impl Iterator<Item = &'a str>,
+    rust: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let nix: Vec<&str> = nix.collect();
+    let rust: Vec<&str> = rust.collect();
+    let nix_set: BTreeSet<&str> = nix.iter().copied().collect();
+    let rust_set: BTreeSet<&str> = rust.iter().copied().collect();
+    if nix.len() != nix_set.len() || rust.len() != rust_set.len() {
+        return Err(format!("{what}: duplicate registry entries"));
+    }
+    if nix_set != rust_set {
+        let only_nix: Vec<_> = nix_set.difference(&rust_set).collect();
+        let only_rust: Vec<_> = rust_set.difference(&nix_set).collect();
+        return Err(format!("{what}: only nix {only_nix:?}, only rust {only_rust:?}"));
+    }
+    Ok(())
+}
+
 pub fn check_fixture_corpus() -> Result<(), String> {
     let fixtures_dir = repo_root().join("gates/nixcfg/fixtures");
 
@@ -287,6 +535,18 @@ pub fn check_fixture_corpus() -> Result<(), String> {
         let path = fixtures_dir.join(format!("fleet-acme/{node}.nix"));
         if !path.is_file() {
             return Err(format!("listed fleet node fixture is missing: fleet-acme/{node}.nix"));
+        }
+    }
+
+    for name in ISOLATED_FIXTURES {
+        if !fixtures_dir.join(name).is_file() {
+            return Err(format!("listed isolated fixture is missing: {name}"));
+        }
+    }
+    for name in scan_fixtures(&fixtures_dir.join("isolated"), "")? {
+        let listed = format!("isolated/{name}");
+        if !ISOLATED_FIXTURES.contains(&listed.as_str()) {
+            return Err(format!("unlisted isolated fixture: {listed}"));
         }
     }
 
@@ -321,9 +581,14 @@ fn scan_fixtures(dir: &Path, prefix: &str) -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
-fn nix_eval(root: &Path) -> Result<Value, String> {
+fn nix_eval(root: &Path, select: &str) -> Result<Value, String> {
     let eval_file = root.join("gates/nixcfg/eval-parity.nix");
-    let expr = format!("import {} {{ repoRoot = {}; }}", eval_file.display(), root.display());
+    let expr =
+        format!("(import {} {{ repoRoot = {}; }}){select}", eval_file.display(), root.display());
+    nix_eval_expr(root, &expr)
+}
+
+fn nix_eval_expr(root: &Path, expr: &str) -> Result<Value, String> {
     let output = Command::new("nix")
         .args([
             "eval",
@@ -333,7 +598,7 @@ fn nix_eval(root: &Path) -> Result<Value, String> {
             "--extra-experimental-features",
             "nix-command flakes",
             "--expr",
-            &expr,
+            expr,
         ])
         .current_dir(root)
         .output()

@@ -123,20 +123,12 @@ jobs:
   # flag > R9_ACCEL > TOML chain; the KVM-native default is exercised
   # on the dev host).
   #
-  # 01-25 (HARN-07): the leg runs on the same flake supply as the
-  # devshell — install nix, build both read-only Harvey trees from the
-  # pinned flake input, then run boot-test inside `nix develop`, whose
-  # shellHook points the xtask resolver at those trees.  The tree
-  # derivation builds through the proot venue, which also works on
-  # AppArmor-restricted runners (A16).  The Linux devshell carries the
-  # boot chain (grub2, xorriso, qemu), so the job needs no apt step, and
-  # the ISO is BIOS-only (no EFI image), so it needs no mtools either.
-  # Nothing here checks another repository out.
+  # The in-tree bootstrap and Linux devshell supply the entire boot chain.
   boot-test-x86-64:
     runs-on: ubuntu-latest
     # Three sequential TCG boot tests, each legitimately capped by
     # its own 1800 s overall budget (300 s x TCG_OVERALL_MULT 6),
-    # plus the two tree builds and three kernel+ISO builds: 120 min
+    # plus three kernel+ISO builds: 120 min
     # bounds the worst legitimate case while keeping a wedged qemu
     # or grub-mkrescue stall far below GitHub's 360-min default.
     timeout-minutes: 120
@@ -147,8 +139,6 @@ jobs:
       uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       with:
         extra-conf: experimental-features = nix-command flakes
-    - name: Build the read-only Harvey trees from the flake
-      run: nix build --no-link .#harvey-tree-amd64 .#harvey-tree-arm64
     # CORR-02 (D-05): boot-iso is a pure derivation — no fixed-output
     # outputHash — so its buildability is enforced on every CI run as the
     # per-commit x86_64 kernel byte-change check.

@@ -461,21 +461,23 @@ fn copy() -> R {
     go(fs::remove_file(COPY))
 }
 
-/// `rename` is a `wstat(2)` with a new name, and r9's kernel refuses
-/// `wstat` for every device: refused with the kernel's words, the kind
-/// `Unsupported`, and the file is where it was.
+/// `rename` is a nulldir `wstat(2)` with a new name, forwarded to ramfs:
+/// the file moves within its directory, and a name already taken is refused.
 fn rename() -> R {
-    let err = match fs::rename(FILE, RENAMED) {
+    go(fs::rename(FILE, RENAMED))?;
+    want(fs::metadata(FILE).is_err(), "the old name still walks after rename")?;
+    let text = go(fs::read_to_string(RENAMED))?;
+    want(text == WHOLE, "the renamed file lost its contents")?;
+    go(fs::write(FILE, b"taken"))?;
+    let err = match fs::rename(RENAMED, FILE) {
         Err(err) => err,
-        Ok(()) => return Err("rename was accepted".into()),
+        Ok(()) => return Err("rename onto an existing name was accepted".into()),
     };
-    println!("fstest: rename {FILE}: {err}");
-    want(
-        err.kind() == io::ErrorKind::Unsupported,
-        format!("kind {:?}, want Unsupported", err.kind()),
-    )?;
+    println!("fstest: rename onto {FILE}: {err}");
+    go(fs::remove_file(FILE))?;
+    go(fs::rename(RENAMED, FILE))?;
     let text = go(fs::read_to_string(FILE))?;
-    want(text == WHOLE, "a refused rename moved the file")
+    want(text == WHOLE, "renaming back lost the contents")
 }
 
 /// `canonicalize` is the name `fd2path(2)` gives the opened file.

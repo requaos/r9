@@ -11,9 +11,25 @@ publish = false
 
 [dependencies]
 r9-9p = { path = "../r9-9p" }
-r9-cmdlib = { path = "../cmdlib" }
+r9-identity-transport = { path = "../../../lib/r9-identity-transport" }
+r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
+r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 crypto = { path = "../../../../../crypto" }
+meshsession = { path = "../meshsession" }
 ds = { path = "../../../../../ds" }
+
+# Argon2id (RFC 9106), the memory-hard KDF that turns a passphrase into the
+# key vault's key (owner decision Q2, LOGIN-STEPS-2-4).  MIT OR Apache-2.0,
+# pure Rust.  default-features = false drops password-hash and getrandom;
+# "alloc" gives hash_password_into, "zeroize" wipes its working memory.
+# 0.6.0 was released
+# 2026-08-27 and uses blake2 0.11 on digest 0.11, which crypto's sha2
+# already pins.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+
+[dev-dependencies]
+# Exercise certified segmented RPCs with the real caller and signed group policy.
+r9-rbac = { path = "../../../lib/r9-rbac" }
 
 [profile.dev]
 panic = "abort"

@@ -285,7 +285,12 @@ fn parse_v4_list(b: &[u8]) -> Vec<Ip> {
     b.chunks_exact(4).map(ip4).collect()
 }
 
-/// Run the four DORA messages, in order, on a blocking transport.
+/// Sends per DORA step; the donor resends every 4 s within a 10 s window.
+pub const DHCP_TRIES: usize = 3;
+pub const DHCP_WAIT_MS: u64 = 3000;
+
+/// Run the four DORA messages, in order, on a blocking transport,
+/// resending a message whose reply does not arrive in time.
 pub fn dora(
     transport: &mut dyn DhcpTransport,
     mac: Mac,
@@ -293,9 +298,7 @@ pub fn dora(
     xid: u32,
 ) -> Result<(DhcpMessage, Lease), String> {
     let discover = DhcpMessage::client(DHCPDISCOVER, xid, mac, host);
-    transport.send(&discover.encode())?;
-
-    let offer = recv_matching(transport, xid, DHCPOFFER)?;
+    let offer = exchange(transport, &discover.encode(), xid, DHCPOFFER)?;
     let offered = offer.yiaddr;
     if offered.is_unspecified() {
         return Err("dhcp offer has no address".into());
@@ -305,17 +308,30 @@ pub fn dora(
     if let Some(server) = offer.server_id() {
         request.push_ip(OPT_SERVER_ID, server);
     }
-    transport.send(&request.encode())?;
-
-    let ack = recv_matching(transport, xid, DHCPACK)?;
+    let ack = exchange(transport, &request.encode(), xid, DHCPACK)?;
     let lease = Lease::from_ack(&ack)?;
     Ok((ack, lease))
 }
 
+fn exchange(transport: &mut dyn DhcpTransport, packet: &[u8], xid: u32, kind: u8) -> Result<DhcpMessage, String> {
+    let mut last = String::new();
+    for _ in 0..DHCP_TRIES {
+        transport.send(packet)?;
+        match recv_matching(transport, xid, kind) {
+            Ok(msg) => return Ok(msg),
+            Err(e) if e == DHCP_TIMEOUT => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+pub const DHCP_TIMEOUT: &str = "dhcp recv: timeout";
+
 fn recv_matching(transport: &mut dyn DhcpTransport, xid: u32, kind: u8) -> Result<DhcpMessage, String> {
     for _ in 0..8 {
-        let bytes = transport.recv(3000)?;
-        let msg = DhcpMessage::decode(&bytes)?;
+        let bytes = transport.recv(DHCP_WAIT_MS)?;
+        let Ok(msg) = DhcpMessage::decode(&bytes) else { continue };
         if msg.op != BOOTREPLY || msg.xid != xid {
             continue;
         }
@@ -360,53 +376,94 @@ impl DhcpTransport for UdpDhcpTransport {
             .set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms)))
             .map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 1500];
-        let n = self.sock.recv(&mut buf).map_err(|e| format!("dhcp recv: {e}"))?;
+        let n = self.sock.recv(&mut buf).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => DHCP_TIMEOUT.to_string(),
+            _ => format!("dhcp recv: {e}"),
+        })?;
         buf.truncate(n);
         Ok(buf)
     }
 }
 
-/// A transport over r9's own `/net`: one conversation announces the DHCP
-/// client port for the replies, another sends the requests to the server.
-/// A conversation has no SO_BROADCAST and no read timeout, so the send
-/// rides the route table's broadcast entry and the waiting is ours (a
-/// reader thread and a bounded poll, as ping's).
+/// The udp `headers` prefix (man 3 ip): raddr, laddr, ifcaddr (16 bytes
+/// each), rport, lport.
+pub const UDP_HDR: usize = 52;
+
+/// A headers-mode prefix to `raddr!rport`; laddr and ifcaddr stay
+/// unspecified so the kernel picks them (the donor's dhcpsend).
+pub fn udp_header(raddr: Ip, rport: u16) -> [u8; UDP_HDR] {
+    let mut h = [0u8; UDP_HDR];
+    match raddr {
+        Ip::V4(a) => {
+            h[10] = 0xff;
+            h[11] = 0xff;
+            h[12..16].copy_from_slice(&a);
+        }
+        Ip::V6(a) => h[..16].copy_from_slice(&a),
+    }
+    h[48..50].copy_from_slice(&rport.to_be_bytes());
+    h
+}
+
+/// The payload of a headers-mode read, or None when it is short.
+pub fn strip_udp_header(buf: &[u8]) -> Option<&[u8]> {
+    buf.get(UDP_HDR..)
+}
+
+/// A transport over r9's own `/net`, the donor's openlisten: ONE udp
+/// conversation announced on `*!68` in headers mode carries both the
+/// broadcast requests and the replies, and its clone fd stays held so
+/// devip does not free it.  The waiting is ours (a reader thread and a
+/// bounded poll, as ping's).
 pub struct NetDhcpTransport {
     net: crate::netio::RealNet,
-    broadcast: String,
+    conv: String,
+    server: Ip,
     replies: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl NetDhcpTransport {
     pub fn new(server: &str) -> Result<NetDhcpTransport, String> {
+        NetDhcpTransport::on(crate::netio::RealNet::net(), server)
+    }
+
+    pub fn on(mut net: crate::netio::RealNet, server: &str) -> Result<NetDhcpTransport, String> {
         use crate::netio::NetFs as _;
-        let mut net = crate::netio::RealNet::net();
-        let broadcast = net
-            .connect("udp", &format!("{server}!{DHCP_SERVER_PORT}"))
-            .map_err(|e| format!("dhcp send socket: {e}"))?;
-        let listening = net
+        let server: Ip = server.parse().map_err(|_| format!("dhcp: bad server address {server}"))?;
+        let conv = net
             .announce("udp", &format!("*!{DHCP_CLIENT_PORT}"))
             .map_err(|e| format!("dhcp announce: {e}"))?;
+        net.write_str(&format!("{conv}/ctl"), "headers")
+            .map_err(|e| format!("dhcp headers: {e}"))?;
         let replies =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<Vec<u8>>::new()));
         let queue = replies.clone();
-        let data = format!("{listening}/data");
+        let data = net.root.join(format!("{conv}/data"));
+        let reader = std::fs::File::open(&data).map_err(|e| format!("dhcp open {}: {e}", data.display()))?;
         let _ = std::thread::spawn(move || {
-            let mut net = crate::netio::RealNet::net();
-            while let Ok(bytes) = net.read(&data) {
+            use std::io::Read as _;
+            let mut reader = reader;
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    return;
+                }
+                let Some(payload) = strip_udp_header(&buf[..n]) else { continue };
                 let Ok(mut queue) = queue.lock() else { return };
-                queue.push_back(bytes);
+                queue.push_back(payload.to_vec());
             }
         });
-        Ok(NetDhcpTransport { net, broadcast, replies })
+        Ok(NetDhcpTransport { net, conv, server, replies })
     }
 }
 
 impl DhcpTransport for NetDhcpTransport {
     fn send(&mut self, packet: &[u8]) -> Result<(), String> {
         use crate::netio::NetFs as _;
-        let path = format!("{}/data", self.broadcast);
-        self.net.write(&path, packet).map_err(|e| format!("dhcp send: {e}"))
+        let mut msg = udp_header(self.server, DHCP_SERVER_PORT).to_vec();
+        msg.extend_from_slice(packet);
+        let path = format!("{}/data", self.conv);
+        self.net.write(&path, &msg).map_err(|e| format!("dhcp send: {e}"))
     }
 
     fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
@@ -420,7 +477,7 @@ impl DhcpTransport for NetDhcpTransport {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Err("dhcp recv: timeout".into());
+                return Err(DHCP_TIMEOUT.into());
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -690,6 +747,57 @@ mod tests {
         assert_eq!(lease.routers[0].to_string(), "10.0.0.1");
         assert_eq!(lease.dns[0].to_string(), "10.0.0.53");
         assert_eq!(lease.lease_secs, 1200);
+    }
+
+    /// Loses the first `drop` sends, as a DISCOVER sent before the
+    /// interface could carry it.
+    struct Lossy {
+        inner: Script,
+        drop: usize,
+        sends: usize,
+    }
+
+    impl DhcpTransport for Lossy {
+        fn send(&mut self, packet: &[u8]) -> Result<(), String> {
+            self.sends += 1;
+            if self.sends <= self.drop {
+                return Ok(());
+            }
+            self.inner.send(packet)
+        }
+
+        fn recv(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
+            self.inner.recv(timeout_ms).map_err(|_| DHCP_TIMEOUT.to_string())
+        }
+    }
+
+    #[test]
+    fn a_lost_discover_is_resent() {
+        let mut t = Lossy { inner: Script { replies: Vec::new() }, drop: 1, sends: 0 };
+        let (_, lease) = dora(&mut t, mac(), "host", 9).unwrap();
+        assert_eq!(lease.ip.to_string(), "10.0.0.50");
+        assert_eq!(t.sends, 3, "discover, discover again, request");
+    }
+
+    #[test]
+    fn dora_gives_up_after_the_tries() {
+        let mut t = Lossy { inner: Script { replies: Vec::new() }, drop: usize::MAX, sends: 0 };
+        assert_eq!(dora(&mut t, mac(), "host", 9).unwrap_err(), DHCP_TIMEOUT);
+        assert_eq!(t.sends, DHCP_TRIES);
+    }
+
+    #[test]
+    fn the_headers_prefix_names_the_broadcast_server() {
+        let h = udp_header("255.255.255.255".parse().unwrap(), DHCP_SERVER_PORT);
+        let mut raddr = [0u8; 16];
+        raddr[10..].copy_from_slice(&[0xff; 6]);
+        assert_eq!(h[..16], raddr);
+        assert_eq!(h[16..48], [0u8; 32], "laddr and ifcaddr left to the kernel");
+        assert_eq!(u16::from_be_bytes([h[48], h[49]]), 67);
+        let mut read = h.to_vec();
+        read.extend_from_slice(b"offer");
+        assert_eq!(strip_udp_header(&read), Some(&b"offer"[..]));
+        assert_eq!(strip_udp_header(&h[..40]), None);
     }
 
     #[test]

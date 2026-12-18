@@ -176,14 +176,36 @@ pub unsafe fn commit_page(
 /// The kernel's [`port::pager_bridge::ArchFaultCommit`] implementation.
 pub struct KernelFrames;
 
+fn read_frame_at<'a>(
+    pfn: u32,
+    out: &mut [u8; PAGE_SIZE_4K],
+    map: impl FnOnce(u64) -> &'a [u8],
+) {
+    out.copy_from_slice(map(u64::from(pfn) * PAGE_SIZE_4K as u64));
+}
+
 impl port::pager_bridge::ArchFaultCommit for KernelFrames {
+    fn supports_ingress(&self) -> bool {
+        true
+    }
+
+    fn receive_private(
+        &self,
+        frame: &mut port::pager_bridge::PrivateFrame<'_, Self>,
+        fill: &mut port::pager_bridge::PageReceiver<'_>,
+    ) -> port::Result<port::chan::transport::VerifiedPage> {
+        let pa = u64::from(frame.pfn()) * PAGE_SIZE_4K as u64;
+        let dst = crate::proc::phys_ptr_mut(pa);
+        // SAFETY: the guard exclusively owns this clean page and outlives the borrow.
+        fill(unsafe { &mut *dst.cast::<[u8; PAGE_SIZE_4K]>() })
+    }
+
     fn read_cipher_frame(&self, cipher_pfn: u32, out_4k: &mut [u8; PAGE_SIZE_4K]) {
-        let pa = u64::from(cipher_pfn) * PAGE_SIZE_4K as u64;
-        let src = crate::proc::phys_ptr_mut(pa);
-        // SAFETY: `cipher_pfn` names a frame the ingress path staged; the
-        // kernel alias covers one whole page and `out_4k` is local.
-        let frame = unsafe { core::slice::from_raw_parts(src, PAGE_SIZE_4K) };
-        out_4k.copy_from_slice(frame);
+        read_frame_at(cipher_pfn, out_4k, |pa| {
+            let src = crate::proc::phys_ptr_mut(pa);
+            // SAFETY: the staged frame's kernel alias covers one whole page.
+            unsafe { core::slice::from_raw_parts(src, PAGE_SIZE_4K) }
+        });
     }
 
     fn write_cipher_frame(&self, cipher_pfn: u32, page: &[u8; PAGE_SIZE_4K]) {
@@ -266,13 +288,14 @@ mod tests {
 
     #[test]
     fn kernel_frames_round_trip_uses_pfn_times_page_size() {
-        let mut src = pattern();
-        let pa = src.0.as_mut_ptr() as u64;
-        assert_eq!(pa % PAGE_SIZE_4K as u64, 0);
-        let pfn = (pa / PAGE_SIZE_4K as u64) as u32;
-        let kernel = KernelFrames;
+        // Host pointers need not fit in a u32 PFN. Map the last two physical pages locally.
+        let frames = [[0; PAGE_SIZE_4K], pattern().0];
+        let base = (1u64 << 44) - 2 * PAGE_SIZE_4K as u64;
         let mut out = [0u8; PAGE_SIZE_4K];
-        port::pager_bridge::ArchFaultCommit::read_cipher_frame(&kernel, pfn, &mut out);
-        assert_eq!(out, src.0);
+        read_frame_at(u32::MAX, &mut out, |pa| {
+            let offset = usize::try_from(pa.checked_sub(base).unwrap()).unwrap();
+            &frames.as_flattened()[offset..offset + PAGE_SIZE_4K]
+        });
+        assert_eq!(out, frames[1]);
     }
 }

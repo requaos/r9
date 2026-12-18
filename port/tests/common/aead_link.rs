@@ -833,7 +833,7 @@ pub struct E2eOpened {
     pub handle: [u8; 8],
     /// The capability TLV, when the packet carried one.
     pub cap: Option<[u8; 36]>,
-    /// The decrypted body length (the padded page for a data message).
+    /// The decrypted body length, including the parameter prefix.
     pub body_len: usize,
 }
 

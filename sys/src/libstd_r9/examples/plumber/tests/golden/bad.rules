@@ -1,0 +1,2 @@
+# an error inside an include reports both files' lines
+include ./badinc.rules

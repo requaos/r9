@@ -157,7 +157,13 @@ fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
     let Some(p) = procs.iter().find(|p| p.pid == pid) else {
         return false;
     };
-    lend(ProcInfo { name: p.name.as_bytes(), state: p.state, args: &p.argv, pri: p.pri });
+    lend(ProcInfo {
+        name: p.name.as_bytes(),
+        user: b"glenda",
+        state: p.state,
+        args: &p.argv,
+        pri: p.pri,
+    });
     true
 }
 
@@ -195,6 +201,8 @@ fn install_proc_hooks() {
             set_pri: hook_set_pri,
             set_private: hook_set_private,
             waitstop: hook_wait_stop,
+            kill: hook_wait_stop,
+            ns: |_, _| false,
         });
         devproc::set_post_hook(hook_post);
     });
@@ -385,11 +393,13 @@ fn devcons_parity_time_hostowner_user_pid_swap() {
             "bintime",
             "swap",
             "sysname",
-            "mnt"
+            "mnt",
+            "principal"
         ],
         "#c's file table"
     );
     let user = files.iter().find(|e| e.name == "user").unwrap();
+    assert_eq!(files.iter().find(|e| e.name == "principal").unwrap().mode, 0o444);
     assert_eq!(user.mode, 0o666, "the donor's #c/user is 0666 (userwrite)");
     assert!(
         files.iter().all(|e| e.dev == DEV_CONS as u32
@@ -842,7 +852,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
     assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
     for e in &entries {
         let pid = e.name.parse::<u64>().unwrap();
-        assert_eq!(e.path, pid * 8);
+        assert_eq!(e.path, pid * 16);
         assert_eq!(e.vers, pid as u32, "the donor stamps qid.vers with the pid");
     }
     assert_eq!(stat_of(&root, devproc::stat).name, "#p");
@@ -855,7 +865,7 @@ fn devproc_parity_qids_ctl_pri_and_note_bound() {
     let files = listing(&lb[..n]);
     assert_eq!(
         files.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
-        ["args", "ctl", "note", "status"]
+        ["args", "ctl", "note", "notepg", "ns", "status"]
     );
     for f in &files {
         assert_eq!(f.vers, 2, "every per-pid file carries the pid in qid.vers");

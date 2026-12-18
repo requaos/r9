@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compose the packaged x86_64 kernel with one image. Terminal mode boots chain.paq; CPU
-# mode boots cpu.paq with `init=/amd64/init -c` so cpurc starts networking, authentication
-# and the CPU listener.
+# mode boots cpu.paq with `init=/amd64/init -c` so cpurc starts networking, factotum
+# and the cpusrv (mesh noise_ik) listener.
 # The --system and --net flags override R9_SYSTEM and R9_NET. Defaults are terminal and
 # slirp. Tap requires a successful net-doctor preflight. Select TCG explicitly on hosts
 # without KVM.
@@ -22,9 +22,6 @@
 #                       D-04 hostfwd remap and the NixOS tap helper path
 #                       are pinned TOML data, never script text).
 #   R9_NET_DOCTOR       Required for tap; checks host setup without modifying it.
-#   R9_AUTHDOMAIN_GEN   REQUIRED when the selected image's manifest
-#                       carries an authdomain entry (cpu); ignored
-#                       otherwise.
 #   R9_GATE_OUT         output dir (default target/gates/boot-r9-x64);
 #                       the compose scratch dir lives under it.
 #   R9_ACCEL            kvm (default) | tcg — no auto, no silent
@@ -46,7 +43,7 @@
 # bootR9X64RuntimeInputs — the Rust toolchain (`cargo xtask image`),
 # qemu, expect, procps, iproute2 and the text tools.
 #
-# usage: nix run .#boot-r9-x64 [-- --net=slirp|tap|vmnet] [-- --system=terminal|cpu]   (from the r9 repo root; defaults slirp/terminal — cpu is the full system: net + auth + cpu listener)
+# usage: nix run .#boot-r9-x64 [-- --net=slirp|tap|vmnet] [-- --system=terminal|cpu]   (from the r9 repo root; defaults slirp/terminal — cpu is the full system: net + factotum + cpusrv)
 
 set -euo pipefail
 
@@ -192,7 +189,7 @@ echo "   netdev argv ($NET_MODE): $NETDEV_ARGV"
 echo "   shape:         q35 accel=$R9_ACCEL cpu=$R9_CPU"
 echo "   system:        $SYSTEM_MODE"
 if [ "$SYSTEM_MODE" = cpu ]; then
-	echo "   full system: net + auth + cpu listener together (the §15 cpu image + the bootconf append; cpurc's ladder brings the listeners up — D-07's session recipe can dial 127.0.0.1:17010/5670 once LISTEN-17010 prints)"
+	echo "   full system: net + factotum + cpusrv together (the §15 cpu image + the bootconf append; cpurc's ladder announces cpusrv on 17010 — load mesh keys into /mnt/factotum/ctl before dialing 127.0.0.1:17010)"
 else
 	echo "   terminal:   the chain image, no append (the existing gates' path)"
 fi
@@ -205,13 +202,6 @@ mkdir -p "$R9_GATE_OUT"
 
 if [ "$SYSTEM_MODE" = cpu ]; then
 	IMAGE=cpu
-	# the §15 cpu manifest carries authdomain entries: the engine runs
-	# the host p9sk1 generator and writes target/images/x86_64/cpu.creds
-	# (0600).  The chain manifest carries none, so the terminal path
-	# does not require the generator.
-	[ -n "${R9_AUTHDOMAIN_GEN:-}" ] || err "R9_AUTHDOMAIN_GEN unset — the cpu image's manifest carries a bake-time authdomain generator; run via the flake app (nix run .#boot-r9-x64)"
-	[ -f "$R9_AUTHDOMAIN_GEN" ] && [ -x "$R9_AUTHDOMAIN_GEN" ] \
-		|| err "R9_AUTHDOMAIN_GEN $R9_AUTHDOMAIN_GEN: not an executable file (want <pkg>/bin/authdomain-gen)"
 else
 	IMAGE=chain
 fi

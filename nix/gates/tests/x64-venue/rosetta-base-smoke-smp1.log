@@ -1,0 +1,75 @@
+  /nix/store/qfqz1niw8rdhcpkpvhwf5paj3zbyvikf-libmad-0.15.1b
+copying path '/nix/store/qfqz1niw8rdhcpkpvhwf5paj3zbyvikf-libmad-0.15.1b' from 'https://cache.nixos.org'...
+smoke-r9-x64: stage ok — banner
+smoke-r9-x64: stage ok — fpu-format
+paqfs...smoke-r9-x64: stage ok — paqfs
+version...smoke-r9-x64: stage ok — version
+% smoke-r9-x64: stage ok — prompt
+smoke-r9-x64: stage ok — echo-echoed
+smoke-r9-x64: stage ok — echo-response
+% smoke-r9-x64: stage ok — echo-prompt
+r9echo1r9echo2smoke-r9-x64: stage ok — echo-n-flush
+% smoke-r9-x64: stage ok — echo-n-prompt
+smoke-r9-x64: stage ok — echo -n flush (the two words on one line)
+% smoke-r9-x64: stage ok — emptyline-prompt
+% smoke-r9-x64: stage ok — ls-prompt
+smoke-r9-x64: stage ok — ls /bin subset (rc ls cat echo ps present)
+smoke-r9-x64: stage ok — ls-long-mode
+smoke-r9-x64: stage ok — ls-long-name
+% smoke-r9-x64: stage ok — ls-long-prompt
+smoke-r9-x64: stage ok — ls -l /bin/rc (the donor's mode string and name)
+smoke-r9-x64: stage ok — clitest-bind-pass
+% smoke-r9-x64: stage ok — clitest-bind-prompt
+smoke-r9-x64: stage ok — clitest bind and mount legs (sixteen checks in a private name space)
+% smoke-r9-x64: stage ok — ps-prompt
+smoke-r9-x64: stage ok — ps (7 process lines, rc present)
+% smoke-r9-x64: stage ok — cat-prompt
+smoke-r9-x64: stage ok — cat /lib/namespace (known line present)
+cat: can't open /no/such: '/no' devroot: name not found (os error 1)smoke-r9-x64: stage ok — cat-missing-file
+% smoke-r9-x64: stage ok — cat-missing-file-prompt
+smoke-r9-x64: stage ok — cat-missing-status
+% smoke-r9-x64: stage ok — cat-missing-status-prompt
+smoke-r9-x64: stage ok — cat missing-file status (the message is $status)
+smoke-r9-x64: stage ok — sysname-unset
+smoke-r9-x64: stage ok — sysname-written
+smoke-r9-x64: stage ok — sysname-read
+% smoke-r9-x64: stage ok — del-reprompt
+smoke-r9-x64: stage ok — del-echoed
+smoke-r9-x64: stage ok — del-answer
+% smoke-r9-x64: stage ok — del-prompt
+% smoke-r9-x64: stage ok — rc-export
+smoke-r9-x64: stage ok — rc-cflag
+% smoke-r9-x64: stage ok — rc-cflag-prompt
+smoke-r9-x64: stage ok — rc-whatis-sigexit
+% smoke-r9-x64: stage ok — rc-whatis-sigexit-prompt
+smoke-r9-x64: stage ok — rc-whatis-prompt
+% smoke-r9-x64: stage ok — rc-whatis-prompt-prompt
+smoke-r9-x64: stage ok — rc-prompt-count
+% smoke-r9-x64: stage ok — rc-prompt-count-prompt
+smoke-r9-x64: stage ok — rc (/bin/rc -c runs rcmain's cflag branch; whatis sigexit's removal, its own $prompt and $#prompt)
+smoke-r9-x64: stage ok — restart-print
+% smoke-r9-x64: stage ok — restart-prompt
+smoke-r9-x64: stage ok — pid-warning-absent (no #p/0/ctl in the capture)
+smoke-r9-x64: stage ok — sysname-boot-line-absent (no `init: can't open #c/sysname` in the capture)
+smoke-r9-x64: stage ok — nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)
+smoke-r9-x64: stage ok — cpu-fpu-format
+devenv: bootconf init=/amd64/init -csmoke-r9-x64: stage ok — cpu-bootconf
+paqfs...smoke-r9-x64: stage ok — cpu-paqfs
+version...smoke-r9-x64: stage ok — cpu-version
+smoke-r9-x64: stage ok — hostfwd-17010-listening (127.0.0.1:17010 present in the host listening table)
+smoke-r9-x64: stage ok — hostfwd-5670-listening (127.0.0.1:5670 present in the host listening table)
+smoke-r9-x64: stage ok — cpu-pair-ok
+smoke-r9-x64: stage ok — cpu-ether-ok
+wedgedbg: fully idle — dumping (pipe-RPC wedge shape)
+wedgedbg: pid=1 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=init parent=0 (slot 0) argv=/amd64/init-c
+wedgedbg: pid=2 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=pager parent=0 (slot 0) argv=
+wedgedbg: pid=3 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=boot parent=1 (slot 0) argv=
+wedgedbg: pid=4 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=paqfs parent=3 (slot 2) argv=/boot/paqfs-iv/rootfs.img
+wedgedbg: pid=5 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=init parent=1 (slot 0) argv=
+wedgedbg: pid=6 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=rc parent=5 (slot 4) argv=/bin/rc-c/rc/bin/cpurc
+wedgedbg: pid=7 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=cpurc parent=6 (slot 5) argv=cpurc/rc/bin/cpurc
+wedgedbg: pid=19 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=hmntgen parent=7 (slot 6) argv=/bin/hmntgen/mnt
+wedgedbg: pid=17 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=devip-poll parent=0 (slot 0) argv=
+wedgedbg: pid=20 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=hmntgen parent=19 (slot 7) argv=
+smoke-r9-x64: TIMEOUT at stage: cpu-keyfs-ok
+error: smoke FAILED (the driver named the stage on stderr; captures: /home/user/r9/target/gates/smoke-r9-x64/smoke-r9.log + /home/user/r9/target/gates/smoke-r9-x64/smoke-r9-cpu.log)

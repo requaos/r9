@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use r9_desktop_config::{
+    CodecError, ColorRole, DesktopFile, LaunchMeta, RawDesktopSettings, decode, encode, validate,
+};
 use r9_nixcfg::schema::Arch;
 use r9_nixcfg::{MemoryLoader, evaluate_node_config};
 use r9_rebuild::generation::{
@@ -257,4 +260,137 @@ fn generation_root_normalises_an_empty_prefix_to_the_live_root() {
     let gens = GenerationRoot::new("");
     assert_eq!(gens.current_path(), Path::new("/cfg/r9/current"));
     assert_eq!(gens.generations_dir(), Path::new("/cfg/r9/generations"));
+}
+
+#[test]
+fn argv_length_boundary_accepts_96_and_rejects_97() {
+    use r9_rebuild::generation::{UnitKind, UnitSpec};
+    use r9_rebuild::supervisor::validate_argv_bound;
+
+    let ok_unit = UnitSpec {
+        id: "ok".to_owned(),
+        kind: UnitKind::Daemon,
+        unit_hash: "0".repeat(32),
+        bin: "/bin/ok".to_owned(),
+        args: vec!["x".repeat(MAX_SAFE_ARGV_LEN)],
+    };
+    validate_argv_bound(&ok_unit).expect("96-byte arg is accepted");
+
+    let bad_unit = UnitSpec {
+        id: "too-long".to_owned(),
+        kind: UnitKind::Daemon,
+        unit_hash: "0".repeat(32),
+        bin: "/bin/bad".to_owned(),
+        args: vec!["x".repeat(MAX_SAFE_ARGV_LEN + 1)],
+    };
+    assert!(validate_argv_bound(&bad_unit).is_err(), "97-byte arg must be rejected");
+}
+
+fn desktop_evaluation() -> r9_nixcfg::EvaluatedGeneration {
+    let mut loader = MemoryLoader::new();
+    loader.insert(
+        "/cfg/r9/configuration.nix",
+        configuration(false).replace(
+            "services.cpu.enable = true;",
+            "services.cpu.enable = true; services.desktop.enable = true;",
+        ),
+    );
+    let mut evaluated =
+        evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "x86_64").expect("valid config");
+    let raw = RawDesktopSettings {
+        theme_preset: "dark".into(),
+        theme_colors: [(ColorRole::FocusBorder, "#65D9BF".into())].into(),
+        mouse_bindings: vec!["ctrl+right=button2".into(), "alt+left=button3".into()],
+        background_image: Some("/lib/wall/100%.png".into()),
+        ..RawDesktopSettings::default()
+    };
+    evaluated.spec.services.desktop.settings = validate(&raw).expect("valid settings");
+    evaluated
+}
+
+fn desktop_file(evaluated: &r9_nixcfg::EvaluatedGeneration) -> DesktopFile {
+    let desktop = &evaluated.spec.services.desktop;
+    DesktopFile {
+        launch: LaunchMeta {
+            vdbar: desktop.vdbar_enable,
+            workspaces: desktop.local_workspaces,
+            autolaunch: desktop.auto_launch.clone(),
+        },
+        settings: desktop.settings.clone(),
+        legacy: false,
+    }
+}
+
+#[test]
+fn staged_desktop_cfg_is_the_encoded_v1_file() {
+    let root = temp_root("desktop");
+    let gens = GenerationRoot::new(&root);
+    let evaluated = desktop_evaluation();
+    let compiled = gens.write_generation_numbered(9_999, &evaluated).unwrap();
+    let on_disk = fs::read(gens.gen_path(9_999).join("svc/desktop.cfg")).unwrap();
+    let expected = encode(&desktop_file(&evaluated)).unwrap();
+    assert_eq!(on_disk, expected);
+    assert!(on_disk.starts_with(b"version=1\n"));
+    assert!(String::from_utf8_lossy(&on_disk).contains("background.image=/lib/wall/100%25.png\n"));
+    assert_eq!(decode(&on_disk).unwrap(), desktop_file(&evaluated));
+    assert_eq!(compiled.service_files["desktop.cfg"].as_bytes(), expected.as_slice());
+
+    let next = gens.write_generation_numbered(10_000, &evaluated).unwrap();
+    let rio = |c: &r9_rebuild::generation::CompiledGeneration| {
+        c.units.iter().find(|unit| unit.id == "rio").cloned().expect("rio unit")
+    };
+    assert_eq!(rio(&compiled).unit_hash, rio(&next).unit_hash);
+    assert_eq!(rio(&next).args, ["-c", "/cfg/r9/generations/gen-10000/svc/desktop.cfg"]);
+    assert_eq!(fs::read(gens.gen_path(10_000).join("svc/desktop.cfg")).unwrap(), on_disk);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wheel_off_from_configuration_nix_reaches_desktop_cfg() {
+    let staged = |extra: &str| {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/configuration.nix",
+            configuration(false).replace(
+                "services.cpu.enable = true;",
+                &format!("services.cpu.enable = true; services.desktop.enable = true; {extra}"),
+            ),
+        );
+        let evaluated = evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "x86_64")
+            .expect("valid config");
+        compile_units(1, &evaluated).unwrap().service_files["desktop.cfg"].clone()
+    };
+    let on = staged("");
+    let off = staged("services.desktop.input.scroll.wheel.enable = false;");
+    assert!(!on.contains("wheel"), "{on}");
+    assert_eq!(
+        off,
+        on.replace(
+            "input.scroll.linesPerStep=1\n",
+            "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=false\n"
+        )
+    );
+    assert!(!decode(off.as_bytes()).unwrap().settings.scroll.wheel_enable);
+}
+
+#[test]
+fn oversized_desktop_cfg_is_a_generation_error() {
+    let mut evaluated = desktop_evaluation();
+    evaluated.spec.services.desktop.auto_launch = vec!["a".repeat(1024); 64];
+    assert_eq!(
+        compile_units(1, &evaluated).unwrap_err(),
+        GenerationError::DesktopConfig(CodecError::TooLarge)
+    );
+}
+
+#[test]
+fn disabled_desktop_stages_no_desktop_cfg() {
+    let root = temp_root("nodesktop");
+    let gens = GenerationRoot::new(&root);
+    let mut evaluated = desktop_evaluation();
+    evaluated.spec.services.desktop.enable = false;
+    let compiled = gens.write_generation_numbered(1, &evaluated).unwrap();
+    assert!(!compiled.units.iter().any(|unit| unit.id == "rio"));
+    assert!(!gens.gen_path(1).join("svc/desktop.cfg").exists());
+    fs::remove_dir_all(root).unwrap();
 }

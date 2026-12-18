@@ -1584,7 +1584,48 @@ pub fn bind_scanout_resource<B: crate::devgpu::GpuBackend + ?Sized>(
     Ok(())
 }
 
-/// How many used-ring polls one synchronous control request makes.
+/// Monotonic microseconds for a polled wait's deadline; `None`: no clock.
+pub type PollClock = fn() -> Option<u64>;
+
+/// Reaps between two clock reads.
+const POLL_CLOCK_STRIDE: u64 = 64;
+/// Reaps a timed wait makes at most, should the clock stop advancing.
+pub const POLL_BACKSTOP_SPINS: u64 = 1 << 32;
+
+/// Poll `reap` until it yields or `budget_us` passes on `clock`; without a
+/// clock, `fallback_spins` polls.  None when the wait runs out.
+pub fn poll_deadline<T>(
+    clock: PollClock,
+    budget_us: u64,
+    fallback_spins: u32,
+    mut reap: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let Some(start) = clock() else {
+        for _ in 0..fallback_spins {
+            if let Some(done) = reap() {
+                return Some(done);
+            }
+            core::hint::spin_loop();
+        }
+        return None;
+    };
+    for spin in 1..=POLL_BACKSTOP_SPINS {
+        if let Some(done) = reap() {
+            return Some(done);
+        }
+        if spin % POLL_CLOCK_STRIDE == 0
+            && clock().is_none_or(|now| now.saturating_sub(start) >= budget_us)
+        {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// One synchronous controlq reply's deadline (and the late-reply drain's).
+pub const GPU_POLL_DEADLINE_US: u64 = 1_000_000;
+/// The controlq's poll count when no clock is registered (host tests).
 pub const GPU_POLL_SPINS: u32 = 2_000_000;
 /// The response page's capacity: the largest command reply (16 scanout
 /// modes = 24 + 384 bytes) fits with room.
@@ -1604,6 +1645,10 @@ pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
     /// The fence watermark per context (the synchronous controlq retires
     /// every fence at the response, so the watermark is the max seen).
     completed: alloc::collections::BTreeMap<u32, u64>,
+    /// The header of a request whose reply missed the poll budget: the
+    /// device still owns its chain until the late used entry is drained.
+    in_flight: Option<Vec<u8>>,
+    clock: PollClock,
 }
 
 impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
@@ -1627,21 +1672,49 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
             height,
             scanout_res: None,
             completed: alloc::collections::BTreeMap::new(),
+            in_flight: None,
+            clock: crate::console::now_us,
         }
+    }
+
+    /// Time the controlq waits on `clock` instead of the console's.
+    pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Post one control packet and return the raw reply (device error
     /// types included).  The submission is synchronous: the used ring is
     /// polled until the response page is ours again.
     fn transact(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
-        self.queue.post(packet, GPU_RESPONSE_CAP, &self.notify, self.notify_off)?;
-        for _ in 0..GPU_POLL_SPINS {
-            if let Some(reply) = self.queue.reap() {
-                return reply;
+        if let Some(request) = self.in_flight.take() {
+            match self.wait_reply() {
+                // The late reply's only effect worth keeping is its fence.
+                Some(Ok(reply)) => {
+                    let _ = self.reply_hdr(&request, &reply);
+                }
+                Some(Err(_)) => {}
+                None => {
+                    self.in_flight = Some(request);
+                    return Err("virtio-gpu: an earlier controlq request is still in flight");
+                }
             }
-            core::hint::spin_loop();
         }
-        Err("virtio-gpu: controlq response did not arrive")
+        self.queue.post(packet, GPU_RESPONSE_CAP, &self.notify, self.notify_off)?;
+        match self.wait_reply() {
+            Some(reply) => reply,
+            None => {
+                let hdr_len = packet.len().min(crate::devgpu::CTRL_HDR_LEN);
+                self.in_flight = Some(packet[..hdr_len].to_vec());
+                Err("virtio-gpu: controlq response did not arrive")
+            }
+        }
+    }
+
+    /// Poll the used ring for the outstanding reply until `GPU_POLL_DEADLINE_US`.
+    fn wait_reply(&mut self) -> Option<Result<Vec<u8>>> {
+        let queue = &mut self.queue;
+        poll_deadline(self.clock, GPU_POLL_DEADLINE_US, GPU_POLL_SPINS, || queue.reap())
     }
 
     /// The reply's header, validated, with the command's own fence
@@ -1919,30 +1992,54 @@ impl<M: RingMem> InputQueues<M> {
     }
 }
 
+pub const MOD_CTRL: u8 = 1 << 0;
+pub const MOD_ALT: u8 = 1 << 1;
+pub const MOD_SHIFT: u8 = 1 << 2;
+pub const MOD_META: u8 = 1 << 3;
+
+// Down-mask bit per physical modifier: L/R Ctrl, Alt, Shift, Meta.
+const MODIFIER_KEYS: [u16; 8] = [29, 97, 56, 100, 42, 54, 125, 126];
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EvdevKeymap {
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
+    down: u8,
 }
 
 impl EvdevKeymap {
     pub const fn new() -> Self {
-        Self { shift: false, ctrl: false, alt: false }
+        Self { down: 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.down = 0;
+    }
+
+    /// The modifier snapshot: bit 0 Ctrl, 1 Alt, 2 Shift, 3 Meta.
+    pub fn mods(&self) -> u8 {
+        (0..4).fold(0, |mods, pair| {
+            if self.down & (0b11 << (2 * pair)) != 0 { mods | (1 << pair) } else { mods }
+        })
     }
 
     pub fn map(&mut self, event: InputEvent) -> Option<char> {
+        if event.typ == 0 && event.code == SYN_DROPPED {
+            self.reset();
+        }
         if event.typ != 1 {
             return None;
         }
         let down = event.value != 0;
-        match event.code {
-            42 | 54 => self.shift = down,
-            29 | 97 => self.ctrl = down,
-            56 | 100 => self.alt = down,
-            _ => {}
+        if let Some(bit) = MODIFIER_KEYS.iter().position(|&code| code == event.code) {
+            match event.value {
+                0 => self.down &= !(1 << bit),
+                1 => self.down |= 1 << bit,
+                _ => {}
+            }
         }
-        if !down || self.alt {
+        let mods = self.mods();
+        let shift = mods & MOD_SHIFT != 0;
+        let ctrl = mods & MOD_CTRL != 0;
+        if !down || mods & MOD_ALT != 0 {
             return None;
         }
         let ordinary = match event.code {
@@ -1956,22 +2053,22 @@ impl EvdevKeymap {
                 const PLAIN: &[u8; 10] = b"1234567890";
                 const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
                 let at = usize::from(event.code - 2);
-                (if self.shift { SHIFTED[at] } else { PLAIN[at] }) as char
+                (if shift { SHIFTED[at] } else { PLAIN[at] }) as char
             }
             16..=25 => {
                 const PLAIN: &[u8; 10] = b"qwertyuiop";
                 let ch = PLAIN[usize::from(event.code - 16)] as char;
-                if self.shift { ch.to_ascii_uppercase() } else { ch }
+                if shift { ch.to_ascii_uppercase() } else { ch }
             }
             30..=38 => {
                 const PLAIN: &[u8; 9] = b"asdfghjkl";
                 let ch = PLAIN[usize::from(event.code - 30)] as char;
-                if self.shift { ch.to_ascii_uppercase() } else { ch }
+                if shift { ch.to_ascii_uppercase() } else { ch }
             }
             46 => {
-                if self.ctrl {
+                if ctrl {
                     '\x03'
-                } else if self.shift {
+                } else if shift {
                     'C'
                 } else {
                     'c'
@@ -1980,80 +2077,80 @@ impl EvdevKeymap {
             44..=50 => {
                 const PLAIN: &[u8; 7] = b"zxcvbnm";
                 let ch = PLAIN[usize::from(event.code - 44)] as char;
-                if self.shift { ch.to_ascii_uppercase() } else { ch }
+                if shift { ch.to_ascii_uppercase() } else { ch }
             }
             12 => {
-                if self.shift {
+                if shift {
                     '_'
                 } else {
                     '-'
                 }
             }
             13 => {
-                if self.shift {
+                if shift {
                     '+'
                 } else {
                     '='
                 }
             }
             26 => {
-                if self.shift {
+                if shift {
                     '{'
                 } else {
                     '['
                 }
             }
             27 => {
-                if self.shift {
+                if shift {
                     '}'
                 } else {
                     ']'
                 }
             }
             39 => {
-                if self.shift {
+                if shift {
                     ':'
                 } else {
                     ';'
                 }
             }
             40 => {
-                if self.shift {
+                if shift {
                     '"'
                 } else {
                     '\''
                 }
             }
             41 => {
-                if self.shift {
+                if shift {
                     '~'
                 } else {
                     '`'
                 }
             }
             43 => {
-                if self.shift {
+                if shift {
                     '|'
                 } else {
                     '\\'
                 }
             }
             51 => {
-                if self.shift {
+                if shift {
                     '<'
                 } else {
                     ','
                 }
             }
             52 => {
-                if self.shift {
+                if shift {
                     '>'
                 } else {
                     '.'
                 }
             }
             53 => {
-                if self.shift {
+                if shift {
                     '?'
                 } else {
                     '/'
@@ -2061,40 +2158,331 @@ impl EvdevKeymap {
             }
             _ => return None,
         };
-        if self.ctrl && ordinary.is_ascii_alphabetic() {
+        if ctrl && ordinary.is_ascii_alphabetic() {
             return Some(((ordinary as u8) & 0x1f) as char);
         }
         Some(ordinary)
     }
 }
 
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const REL_WHEEL: u16 = 8;
+const REL_WHEEL_HI_RES: u16 = 11;
+const WHEEL_UNITS: i64 = 120;
+/// Detents emitted per pump round; the excess carries to later rounds.
+pub const MAX_WHEEL_DETENTS: i64 = 16;
+/// Saturation bound on carried detents, so draining stays within 16 rounds.
+pub const MAX_WHEEL_CARRY: i64 = 16 * MAX_WHEEL_DETENTS;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TabletState {
     pub x: i32,
     pub y: i32,
     pub buttons: i32,
+    moved: bool,
+    wheel: i64,
+    carry: i64,
+    spent: i64,
+    frame_coarse: i64,
+    frame_hires: i64,
+    frame_has_hires: bool,
 }
 
 impl TabletState {
     pub const fn new() -> Self {
-        Self { x: 0, y: 0, buttons: 0 }
+        Self {
+            x: 0,
+            y: 0,
+            buttons: 0,
+            moved: false,
+            wheel: 0,
+            carry: 0,
+            spent: 0,
+            frame_coarse: 0,
+            frame_hires: 0,
+            frame_has_hires: false,
+        }
     }
 
-    pub fn apply(&mut self, event: InputEvent, width: u32, height: u32) -> bool {
+    /// Apply one event; button changes and wheel detents (at `SYN_REPORT`)
+    /// emit `(x, y, buttons)` at once, motion waits for `flush_motion`.
+    pub fn apply(
+        &mut self,
+        event: InputEvent,
+        width: u32,
+        height: u32,
+        emit: &mut impl FnMut(i32, i32, i32),
+    ) {
         let scale = |value: i32, extent: u32| {
             let value = value.clamp(0, 32767) as i64;
             ((value * i64::from(extent.saturating_sub(1)) + 16383) / 32767) as i32
         };
-        match (event.typ, event.code) {
-            (3, 0) => self.x = scale(event.value, width),
-            (3, 1) => self.y = scale(event.value, height),
-            (1, 0x110) => self.buttons = (self.buttons & !1) | i32::from(event.value != 0),
-            (1, 0x111) => self.buttons = (self.buttons & !4) | if event.value != 0 { 4 } else { 0 },
-            (1, 0x112) => self.buttons = (self.buttons & !2) | if event.value != 0 { 2 } else { 0 },
-            _ => return false,
+        let bit = match (event.typ, event.code) {
+            (EV_ABS, 0) => {
+                self.x = scale(event.value, width);
+                self.moved = true;
+                return;
+            }
+            (EV_ABS, 1) => {
+                self.y = scale(event.value, height);
+                self.moved = true;
+                return;
+            }
+            (EV_REL, REL_WHEEL) => {
+                self.frame_coarse = self.frame_coarse.saturating_add(i64::from(event.value));
+                return;
+            }
+            (EV_REL, REL_WHEEL_HI_RES) => {
+                self.frame_hires = self.frame_hires.saturating_add(i64::from(event.value));
+                self.frame_has_hires = true;
+                return;
+            }
+            (EV_SYN, SYN_REPORT) => return self.end_frame(emit),
+            (EV_SYN, SYN_DROPPED) => return self.drop_frame(),
+            (EV_KEY, 0x110) => 1,
+            (EV_KEY, 0x111) => 4,
+            (EV_KEY, 0x112) => 2,
+            _ => return,
+        };
+        let buttons = if event.value != 0 { self.buttons | bit } else { self.buttons & !bit };
+        if buttons == self.buttons {
+            self.moved = true;
+            return;
         }
-        true
+        self.buttons = buttons;
+        self.moved = false;
+        emit(self.x, self.y, self.buttons);
     }
+
+    /// Refill the per-round detent budget and emit carried detents first.
+    pub fn begin_round(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        self.spent = 0;
+        self.emit_carry(emit);
+    }
+
+    /// Carried detents remain; newer events must wait to keep their order.
+    pub fn wheel_pending(&self) -> bool {
+        self.carry != 0
+    }
+
+    pub fn reset(&mut self) {
+        self.drop_frame();
+        self.wheel = 0;
+    }
+
+    pub fn flush_motion(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        if core::mem::take(&mut self.moved) {
+            emit(self.x, self.y, self.buttons);
+        }
+    }
+
+    fn drop_frame(&mut self) {
+        self.frame_coarse = 0;
+        self.frame_hires = 0;
+        self.frame_has_hires = false;
+        self.carry = 0;
+    }
+
+    // Hi-res units win over coarse ticks in the same frame; residue carries.
+    fn end_frame(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        let units = if self.frame_has_hires {
+            self.frame_hires
+        } else {
+            self.frame_coarse.saturating_mul(WHEEL_UNITS)
+        };
+        (self.frame_coarse, self.frame_hires, self.frame_has_hires) = (0, 0, false);
+        self.wheel = self.wheel.saturating_add(units);
+        let detents = self.wheel / WHEEL_UNITS;
+        self.wheel -= detents * WHEEL_UNITS;
+        self.carry = self.carry.saturating_add(detents).clamp(-MAX_WHEEL_CARRY, MAX_WHEEL_CARRY);
+        self.emit_carry(emit);
+    }
+
+    fn emit_carry(&mut self, emit: &mut impl FnMut(i32, i32, i32)) {
+        let count = self.carry.abs().min(MAX_WHEEL_DETENTS - self.spent);
+        let pulse = if self.carry > 0 { 8 } else { 16 };
+        for _ in 0..count {
+            emit(self.x, self.y, self.buttons | pulse);
+            emit(self.x, self.y, self.buttons);
+            self.moved = false;
+        }
+        self.spent += count;
+        self.carry -= count * self.carry.signum();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseSample {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: i32,
+    pub mods: u8,
+}
+
+pub trait InputSource {
+    fn next_event(&mut self) -> Result<Option<InputEvent>>;
+}
+
+impl<M: RingMem> InputSource for InputQueues<M> {
+    fn next_event(&mut self) -> Result<Option<InputEvent>> {
+        self.poll()
+    }
+}
+
+/// Events taken from each queue per pump round.
+pub const PUMP_ROUND_EVENTS: usize = 64;
+const RUNE_FIFO: usize = 256;
+
+/// The serialized keyboard+tablet pump: per round the keyboard drains
+/// first, so every tablet sample carries the modifiers known at that point.
+pub struct InputPump {
+    pub keymap: EvdevKeymap,
+    pub tablet: TabletState,
+    runes: [char; RUNE_FIFO],
+    head: usize,
+    len: usize,
+    pub dropped_runes: u64,
+    width: u32,
+    height: u32,
+}
+
+impl Default for InputPump {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputPump {
+    pub const fn new() -> Self {
+        Self {
+            keymap: EvdevKeymap::new(),
+            tablet: TabletState::new(),
+            runes: ['\0'; RUNE_FIFO],
+            head: 0,
+            len: 0,
+            dropped_runes: 0,
+            width: 1024,
+            height: 768,
+        }
+    }
+
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        (self.width, self.height) = (width, height);
+    }
+
+    pub fn runes_pending(&self) -> bool {
+        self.len != 0
+    }
+
+    fn push_rune(&mut self, ch: char) {
+        if self.len == RUNE_FIFO {
+            self.head = (self.head + 1) % RUNE_FIFO;
+            self.len -= 1;
+            self.dropped_runes += 1;
+        }
+        self.runes[(self.head + self.len) % RUNE_FIFO] = ch;
+        self.len += 1;
+    }
+
+    /// Pop whole UTF-8 runes into `out`; returns the bytes written.
+    pub fn pop_utf8(&mut self, out: &mut [u8]) -> usize {
+        let mut used = 0;
+        while self.len != 0 {
+            let mut encoded = [0u8; 4];
+            let bytes = self.runes[self.head].encode_utf8(&mut encoded).as_bytes();
+            if used + bytes.len() > out.len() {
+                break;
+            }
+            out[used..used + bytes.len()].copy_from_slice(bytes);
+            used += bytes.len();
+            self.head = (self.head + 1) % RUNE_FIFO;
+            self.len -= 1;
+        }
+        used
+    }
+
+    /// One bounded round: keyboard first, then the tablet.  No allocation.
+    pub fn round(
+        &mut self,
+        keyboard: Option<&mut impl InputSource>,
+        tablet: Option<&mut impl InputSource>,
+        emit: &mut impl FnMut(MouseSample),
+    ) -> Result<()> {
+        let mut result = Ok(());
+        if let Some(keyboard) = keyboard {
+            for _ in 0..PUMP_ROUND_EVENTS {
+                match keyboard.next_event() {
+                    Ok(Some(event)) => {
+                        if let Some(ch) = self.keymap.map(event) {
+                            self.push_rune(ch);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.keymap.reset();
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(source) = tablet {
+            let mods = self.keymap.mods();
+            let (width, height) = (self.width, self.height);
+            let mut out = |x, y, buttons| emit(MouseSample { x, y, buttons, mods });
+            self.tablet.begin_round(&mut out);
+            for _ in 0..PUMP_ROUND_EVENTS {
+                if self.tablet.wheel_pending() {
+                    break;
+                }
+                match source.next_event() {
+                    Ok(Some(event)) => self.tablet.apply(event, width, height, &mut out),
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.tablet.reset();
+                        result = result.and(Err(error));
+                        break;
+                    }
+                }
+            }
+            self.tablet.flush_motion(&mut out);
+        }
+        result
+    }
+}
+
+pub const VIRTIO_INPUT_CFG_EV_BITS: u8 = 0x11;
+const KEY_A: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRole {
+    Keyboard,
+    Pointer,
+    Unknown,
+}
+
+/// Classify a virtio-input device from its config-space `EV_BITS`.
+pub fn input_role(cfg: &impl CommonCfg) -> InputRole {
+    let select = |ev: u16| {
+        cfg.write8(0, VIRTIO_INPUT_CFG_EV_BITS);
+        cfg.write8(1, ev as u8);
+        usize::from(cfg.read8(2))
+    };
+    let role = if select(EV_ABS) != 0 || select(EV_REL) != 0 {
+        InputRole::Pointer
+    } else if KEY_A / 8 < select(EV_KEY) && cfg.read8(8 + KEY_A / 8) & (1 << (KEY_A % 8)) != 0 {
+        InputRole::Keyboard
+    } else {
+        InputRole::Unknown
+    };
+    cfg.write8(0, 0);
+    cfg.write8(1, 0);
+    role
 }
 
 // ---------------------------------------------------------------------------
@@ -2723,8 +3111,20 @@ pub const SOUND_PCM_BUF: u32 = 4096;
 pub const SOUND_EVENT_BUFFERS: usize = 8;
 /// PCM queue slots per direction (each slot is three descriptors).
 pub const SOUND_PCM_BUFFERS: usize = 4;
-/// Used-ring poll bound for one synchronous control or PCM transfer.
+/// One control reply's deadline: PREPARE opens the host voice synchronously.
+pub const SOUND_CONTROL_DEADLINE_US: u64 = 2_000_000;
+/// One PCM transfer's deadline: the device returns it at the backend's pace.
+pub const SOUND_PCM_DEADLINE_US: u64 = 500_000;
+/// The poll count for either wait when no clock is registered (host tests).
 pub const SOUND_POLL_SPINS: u32 = 2_000_000;
+
+/// SET_PARAMS, PREPARE and START.
+const CONFIGURE_STEPS: usize = 3;
+
+/// Poll `reap` until `budget_us` on `clock`; None when the wait runs out.
+fn sound_poll<T>(clock: PollClock, budget_us: u64, reap: impl FnMut() -> Option<T>) -> Option<T> {
+    poll_deadline(clock, budget_us, SOUND_POLL_SPINS, reap)
+}
 
 /// `virtio_snd_config` (§5.14.4).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2893,8 +3293,12 @@ pub struct SoundControlQueue<M: RingMem> {
     response_cap: u32,
     qsize: u16,
     outstanding: Option<u32>,
+    /// A `transact` reply missed the poll budget: the device still owns
+    /// the chain until the late used entry is drained.
+    in_flight: bool,
     avail_idx: u16,
     last_used: u16,
+    clock: PollClock,
 }
 
 impl<M: RingMem> SoundControlQueue<M> {
@@ -2929,8 +3333,10 @@ impl<M: RingMem> SoundControlQueue<M> {
             response_cap,
             qsize,
             outstanding: None,
+            in_flight: false,
             avail_idx: 0,
             last_used: 0,
+            clock: crate::console::now_us,
         };
         queue.desc.write_u64(DESC_OFF_ADDR, request_pa);
         queue.desc.write_u32(DESC_OFF_LEN, request_cap);
@@ -3018,16 +3424,32 @@ impl<M: RingMem> SoundControlQueue<M> {
         Some(Ok(reply))
     }
 
-    /// One synchronous control request.
-    pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
-        self.post_at(request, notify, notify_off)?;
-        for _ in 0..SOUND_POLL_SPINS {
-            if let Some(reply) = self.reap() {
-                return reply;
-            }
-            core::hint::spin_loop();
+    /// Did a `transact` reply miss its budget and not yet arrive?
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Wait for the reply whose `transact` timed out: None when nothing is
+    /// in flight, an error while the device still owns the chain.
+    pub fn drain_late(&mut self) -> Result<Option<Result<Vec<u8>>>> {
+        if !self.in_flight {
+            return Ok(None);
         }
-        Err("virtio-sound: control reply did not arrive")
+        let late = sound_poll(self.clock, SOUND_CONTROL_DEADLINE_US, || self.reap())
+            .ok_or("virtio-sound: an earlier control request is still in flight")?;
+        self.in_flight = false;
+        Ok(Some(late))
+    }
+
+    /// One synchronous control request.  A reply that missed an earlier
+    /// call's budget is drained (and dropped) before the chain is reused.
+    pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
+        self.drain_late()?;
+        self.post_at(request, notify, notify_off)?;
+        sound_poll(self.clock, SOUND_CONTROL_DEADLINE_US, || self.reap()).unwrap_or_else(|| {
+            self.in_flight = true;
+            Err("virtio-sound: control reply did not arrive")
+        })
     }
 }
 
@@ -3189,6 +3611,7 @@ pub struct SoundPcmQueue<M: RingMem> {
     posted_len: Vec<u32>,
     avail_idx: u16,
     last_used: u16,
+    clock: PollClock,
 }
 
 impl<M: RingMem> SoundPcmQueue<M> {
@@ -3226,6 +3649,7 @@ impl<M: RingMem> SoundPcmQueue<M> {
             posted_len: alloc::vec![0; qsize as usize],
             avail_idx: 0,
             last_used: 0,
+            clock: crate::console::now_us,
         };
         for (slot, spec) in queue.slots.iter().enumerate() {
             let head = (slot * 3) as u16;
@@ -3356,6 +3780,25 @@ impl<M: RingMem> SoundPcmQueue<M> {
         let latency_bytes = spec.status.read_u32(4);
         Some(Ok(SoundPcmStatus { slot: slot as u16, status, latency_bytes }))
     }
+
+    /// Retire every transfer the device has already returned.  Their
+    /// statuses are dropped: those callers already saw a timeout.
+    fn reap_ready(&mut self) -> Result<()> {
+        while let Some(done) = self.reap() {
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Poll until `slot` retires; a late earlier transfer is retired on the
+    /// way instead of standing in for this one.
+    fn wait_slot(&mut self, slot: usize) -> Option<Result<SoundPcmStatus>> {
+        let clock = self.clock;
+        sound_poll(clock, SOUND_PCM_DEADLINE_US, || match self.reap() {
+            Some(Ok(done)) if done.slot as usize != slot => None,
+            other => other,
+        })
+    }
 }
 
 /// One retired PCM transfer.
@@ -3378,7 +3821,13 @@ pub struct SoundQueues<M: RingMem> {
     features: u64,
     streams: u32,
     stream_id: u32,
-    configured: bool,
+    /// The configure steps (SET_PARAMS, PREPARE, START) the device has
+    /// acknowledged; 3 is a running stream.
+    stage: usize,
+    /// The configure step whose reply missed the poll budget.
+    pending_step: Option<usize>,
+    /// The format `stage` was reached with.
+    format: Option<crate::devaudio::PcmFormat>,
 }
 
 impl<M: RingMem> SoundQueues<M> {
@@ -3408,8 +3857,18 @@ impl<M: RingMem> SoundQueues<M> {
             features,
             streams,
             stream_id: 0,
-            configured: false,
+            stage: 0,
+            pending_step: None,
+            format: None,
         })
+    }
+
+    /// Time the control and PCM waits on `clock` instead of the console's.
+    pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
+        self.control.clock = clock;
+        self.tx.clock = clock;
+        self.rx.clock = clock;
+        self
     }
 
     pub fn features(&self) -> u64 {
@@ -3422,6 +3881,11 @@ impl<M: RingMem> SoundQueues<M> {
 
     pub fn stream_id(&self) -> u32 {
         self.stream_id
+    }
+
+    /// Did the last configure complete (SET_PARAMS, PREPARE, START)?
+    pub fn configured(&self) -> bool {
+        self.stage == CONFIGURE_STEPS
     }
 
     pub fn control(&self) -> &SoundControlQueue<M> {
@@ -3446,14 +3910,38 @@ impl<M: RingMem> SoundQueues<M> {
     pub fn pcm_info(&mut self, count: u32) -> Result<SoundPcmInfo> {
         let request =
             encode_sound_query_info(VIRTIO_SND_R_PCM_INFO, 0, count, SOUND_PCM_INFO_LEN as u32);
-        let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+        let reply = self.transact(&request)?;
         decode_sound_pcm_info(&reply, 0)
     }
 
-    /// Configure the output stream: SET_PARAMS, PREPARE, START.
+    /// One control request, after settling a configure step whose reply
+    /// came late: an acknowledged step is not sent again.
+    fn transact(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        self.settle()?;
+        self.control.transact(request, &self.notify, self.control_notify_off)
+    }
+
+    /// Drain a late control reply; a late acknowledgement of a configure
+    /// step advances `stage`.
+    fn settle(&mut self) -> Result<()> {
+        if let Some(late) = self.control.drain_late()?
+            && let Some(step) = self.pending_step.take()
+            && late.and_then(|reply| expect_sound_ok(&reply)).is_ok()
+        {
+            self.stage = step + 1;
+        }
+        Ok(())
+    }
+
+    /// Configure the output stream: SET_PARAMS, PREPARE, START.  A retry
+    /// after a timeout resumes at the first step the device has not
+    /// acknowledged (§5.14.6.6.1: START is refused on a started stream).
     pub fn configure(&mut self, format: crate::devaudio::PcmFormat) -> Result<()> {
         if self.streams == 0 {
             return Err("virtio-sound: device offers no PCM stream");
+        }
+        if self.configured() {
+            self.release()?;
         }
         self.stream_id = 0;
         let frame = format.frame_bytes() as u32;
@@ -3471,25 +3959,41 @@ impl<M: RingMem> SoundQueues<M> {
             vfmt,
             vrate,
         );
-        let reply = self.control.transact(&set, &self.notify, self.control_notify_off)?;
-        expect_sound_ok(&reply)?;
-        for code in [VIRTIO_SND_R_PCM_PREPARE, VIRTIO_SND_R_PCM_START] {
-            let request = encode_sound_pcm_hdr(code, self.stream_id);
-            let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
-            expect_sound_ok(&reply)?;
+        if self.format != Some(format) {
+            // SET_PARAMS is accepted from PARAMS_SET and PREPARED too.
+            self.stage = 0;
+            self.pending_step = None;
+            self.format = Some(format);
         }
-        self.configured = true;
-        Ok(())
+        let prepare = encode_sound_pcm_hdr(VIRTIO_SND_R_PCM_PREPARE, self.stream_id);
+        let start = encode_sound_pcm_hdr(VIRTIO_SND_R_PCM_START, self.stream_id);
+        loop {
+            self.settle()?;
+            let step = self.stage;
+            let request: &[u8] = match step {
+                0 => &set,
+                1 => &prepare,
+                2 => &start,
+                CONFIGURE_STEPS => return Ok(()),
+                _ => return Err("virtio-sound: configure stage out of range"),
+            };
+            let reply = self.control.transact(request, &self.notify, self.control_notify_off);
+            if self.control.is_in_flight() {
+                self.pending_step = Some(step);
+            }
+            expect_sound_ok(&reply?)?;
+            self.stage = step + 1;
+        }
     }
 
     /// Stop and release the stream.
     pub fn release(&mut self) -> Result<()> {
         for code in [VIRTIO_SND_R_PCM_STOP, VIRTIO_SND_R_PCM_RELEASE] {
             let request = encode_sound_pcm_hdr(code, self.stream_id);
-            let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+            let reply = self.transact(&request)?;
             expect_sound_ok(&reply)?;
         }
-        self.configured = false;
+        self.stage = 0;
         Ok(())
     }
 
@@ -3497,12 +4001,10 @@ impl<M: RingMem> SoundQueues<M> {
     /// and poll each to completion.  Returns the device-accepted byte
     /// count.
     pub fn play(&mut self, pcm: &[u8]) -> Result<u32> {
-        if !self.configured {
+        if !self.configured() {
             return Err("virtio-sound: output stream is not configured");
         }
-        if let Some(done) = self.tx.reap() {
-            done?;
-        }
+        self.tx.reap_ready()?;
         let cap = self.tx.data_cap() as usize;
         let mut done = 0usize;
         while done < pcm.len() {
@@ -3510,20 +4012,13 @@ impl<M: RingMem> SoundQueues<M> {
             let slot = self.tx.free_slot().ok_or("virtio-sound: TX ring full")?;
             self.tx.write_data(slot, &pcm[done..done + n]);
             self.tx.post(slot, self.stream_id, n as u32, &self.notify)?;
-            let mut completed = false;
-            for _ in 0..SOUND_POLL_SPINS {
-                if let Some(done) = self.tx.reap() {
-                    let done = done?;
-                    if done.status != VIRTIO_SND_S_OK {
+            match self.tx.wait_slot(slot) {
+                Some(retired) => {
+                    if retired?.status != VIRTIO_SND_S_OK {
                         return Err("virtio-sound: TX transfer failed");
                     }
-                    completed = true;
-                    break;
                 }
-                core::hint::spin_loop();
-            }
-            if !completed {
-                return Err("virtio-sound: TX transfer did not complete");
+                None => return Err("virtio-sound: TX transfer did not complete"),
             }
             done += n;
         }
@@ -3535,25 +4030,19 @@ impl<M: RingMem> SoundQueues<M> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Some(done) = self.rx.reap() {
-            done?;
-        }
+        self.rx.reap_ready()?;
         let slot = self.rx.free_slot().ok_or("virtio-sound: RX ring full")?;
         let cap = self.rx.data_cap() as usize;
         let n = core::cmp::min(buf.len(), cap);
         self.rx.post(slot, self.stream_id, self.rx.data_cap(), &self.notify)?;
-        for _ in 0..SOUND_POLL_SPINS {
-            if let Some(done) = self.rx.reap() {
-                let done = done?;
-                if done.status != VIRTIO_SND_S_OK {
-                    return Err("virtio-sound: RX transfer failed");
-                }
-                self.rx.read_data(done.slot as usize, &mut buf[..n]);
-                return Ok(n);
-            }
-            core::hint::spin_loop();
+        let Some(retired) = self.rx.wait_slot(slot) else {
+            return Err("virtio-sound: RX transfer did not complete");
+        };
+        if retired?.status != VIRTIO_SND_S_OK {
+            return Err("virtio-sound: RX transfer failed");
         }
-        Err("virtio-sound: RX transfer did not complete")
+        self.rx.read_data(slot, &mut buf[..n]);
+        Ok(n)
     }
 
     /// Drain up to `max` events, re-posting each slot.
@@ -3603,6 +4092,10 @@ impl<M: RingMem> crate::devaudio::AudioDmaBackend for VirtioSoundBackend<M> {
                 hw_time_ns: (self.now_ns)(),
                 drift_ppb: 0,
             });
+        }
+        if !self.queues.configured() {
+            // The boot configure (or a later retry) failed: try again now.
+            self.queues.configure(format)?;
         }
         let mut data = Vec::with_capacity(pcm.head.len() + pcm.tail.len());
         data.extend_from_slice(pcm.head);

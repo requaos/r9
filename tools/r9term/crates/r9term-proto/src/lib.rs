@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compound;
+pub mod enrollment_v2;
 pub mod handshake;
 pub mod mux;
 pub mod qr_enroll;

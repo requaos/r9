@@ -6,14 +6,24 @@ version = 4
 name = "acme"
 version = "0.1.0"
 dependencies = [
+ "plumber",
  "r9-9p",
  "r9-draw",
  "r9-gpui",
+ "r9-plumb",
 ]
 
 [[package]]
 name = "notify-r9"
 version = "0.1.0"
+
+[[package]]
+name = "plumber"
+version = "0.1.0"
+dependencies = [
+ "r9-9p",
+ "r9-plumb",
+]
 
 [[package]]
 name = "r9-9p"
@@ -31,6 +41,10 @@ dependencies = [
  "r9-draw",
  "r9-venus",
 ]
+
+[[package]]
+name = "r9-plumb"
+version = "0.1.0"
 
 [[package]]
 name = "r9-venus"

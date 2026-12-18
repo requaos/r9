@@ -1,8 +1,12 @@
 //! `factotum` — Plan 9 authentication agent for r9:
 //! the thin r9 shell over `factotum`'s `#![forbid(unsafe_code)]` core.
 //!
-//! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`), opens
-//! `#¤/caphash`, optionally loads `-S` NVRAM and posts `/srv/<service>`
+//! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`) plus r9's
+//! `-L` (run the legacy p9sk1/p9any ticket line; off by default, since the
+//! mesh domain authority is r9's only identity root) and `-v vault` (unlock
+//! a passphrase vault of mesh keys at start; `-g params` prompts for a key on
+//! `/dev/cons` and sends it to `<mtpt>/factotum/ctl`), opens
+//! `#¤/caphash`, loads `-S` NVRAM only under `-L` and posts `/srv/<service>`
 //! (`0666 | OCEXEC | ORCLOSE`), forks the daemon child (`std::os::r9::fork`,
 //! the single `unsafe` block in this crate), isolates the child with
 //! `RFNAMEG | RFNOTEG | RFNOLEGACY` and `#p/<pid>/ctl`
@@ -25,14 +29,23 @@ mod r9_shell {
     use factotum::cap::SHA1_LEN;
     use factotum::env::Env;
     use factotum::fs::{FactotumConfig, FactotumFs};
+    use factotum::getkey::{Cons, prompt_for_key, readcons, unlock_prompt};
+    use factotum::login::{
+        FileFactotum, LOGIN_KEYS, STALE_CRL_WARNING, console_login, load_public_keys, session_env,
+    };
     use factotum::ndb;
+    use factotum::proto::noise_ik_v2::{Provider, Resident};
+    use factotum::rpc::SegmentRole;
     use factotum::wire::{AERRLEN, AUTH_ERR, AUTH_OK, NVRSAFE_LEN, Nvrsafe, TICKETLEN, TICKREQLEN};
     use r9_cmdlib::{ArgParser, quote};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex, Weak};
 
     const AUTH_OKVAR: u8 = 9;
     const PB_MSG: &str = "AS protocol botch";
 
     struct R9Env {
+        profile: Option<Arc<Mutex<Resident>>>,
         caphash: Option<File>,
         urandom: Option<File>,
         authaddr: Option<String>,
@@ -41,7 +54,7 @@ mod r9_shell {
     impl R9Env {
         fn new(caphash: Option<File>, authaddr: Option<String>) -> Self {
             let urandom = File::open("#c/urandom").ok();
-            Self { caphash, urandom, authaddr }
+            Self { caphash, urandom, authaddr, profile: None }
         }
 
         fn ensure_net_cs() -> bool {
@@ -121,6 +134,21 @@ mod r9_shell {
                 return Some(sa);
             }
             None
+        }
+    }
+
+    impl Provider for R9Env {
+        type Profile = Resident;
+        fn select(&self, _: &str, role: SegmentRole, name: &str) -> Option<Weak<Mutex<Resident>>> {
+            let profile = self.profile.as_ref()?;
+            profile.lock().ok()?.matches(role, name).then(|| Arc::downgrade(profile))
+        }
+        fn random(&mut self, dst: &mut [u8]) -> Result<(), String> {
+            self.urandom
+                .as_mut()
+                .ok_or("entropy unavailable")?
+                .read_exact(dst)
+                .map_err(|_| "entropy unavailable".into())
         }
     }
 
@@ -205,9 +233,383 @@ mod r9_shell {
             std::fs::read(path).map_err(|e| format!("{path}: {e}"))
         }
 
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+            std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))
+        }
+
+        fn now_unix(&self) -> u64 {
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+        }
+
+        fn file_mtime(&mut self, path: &str) -> Option<u64> {
+            let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+            modified.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+        }
+
         fn debug_log(&mut self, line: &str) {
             eprintln!("{line}");
         }
+    }
+
+    /// `/dev/cons` with `rawon`/`rawoff` on `/dev/consctl` (Harvey `readcons`).
+    struct R9Cons {
+        cons: Option<File>,
+        ctl: Option<File>,
+    }
+
+    impl R9Cons {
+        fn open() -> Self {
+            Self {
+                cons: OpenOptions::new().read(true).write(true).open("/dev/cons").ok(),
+                ctl: None,
+            }
+        }
+    }
+
+    impl Cons for R9Cons {
+        fn write(&mut self, text: &str) {
+            match self.cons {
+                Some(ref mut f) => {
+                    let _ = f.write_all(text.as_bytes());
+                }
+                None => eprint!("{text}"),
+            }
+        }
+
+        fn read_byte(&mut self) -> Option<u8> {
+            let mut b = [0u8; 1];
+            match self.cons {
+                Some(ref mut f) => (f.read(&mut b).ok()? == 1).then_some(b[0]),
+                None => (io::stdin().read(&mut b).ok()? == 1).then_some(b[0]),
+            }
+        }
+
+        fn set_raw(&mut self, raw: bool) {
+            if raw {
+                self.ctl = OpenOptions::new().write(true).open("/dev/consctl").ok();
+                if let Some(ref mut c) = self.ctl {
+                    let _ = c.write_all(b"rawon");
+                }
+            } else if let Some(mut c) = self.ctl.take() {
+                let _ = c.write_all(b"rawoff");
+            }
+        }
+    }
+
+    /// `factotum -g params` (Harvey `askuser`): prompt on the console and
+    /// send the key to the mounted factotum's ctl.
+    fn askuser(argv0: &str, params: &str, mtpt: &str) -> ExitCode {
+        let mut cons = R9Cons::open();
+        let mut line = match prompt_for_key(&mut cons, params, &read_user()) {
+            Ok(line) => line,
+            Err(e) => {
+                eprintln!("{argv0}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ctl = format!("{mtpt}/factotum/ctl");
+        let sent = OpenOptions::new()
+            .write(true)
+            .open(&ctl)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        line.replace_range(.., &"\0".repeat(line.len()));
+        match sent {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{argv0}: sending key to factotum ({ctl}): {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// `auth/login user` for a multi-user CPU console (Harvey `login.c`):
+    /// a per-user factotum unlocks the user's vault, the hostowner's
+    /// factotum mints `hostowner@user` through a loopback `noise_ik`, and
+    /// the cap goes to `#¤/capuse`.  The hostowner stays the machine.
+    fn login_shell(rest: &[String]) -> ExitCode {
+        let [user] = rest else {
+            eprintln!("usage: login username");
+            return ExitCode::FAILURE;
+        };
+        let fatal = |e: &dyn std::fmt::Display| {
+            eprintln!("login: {e}");
+            ExitCode::FAILURE
+        };
+        if let Err(e) = rfork_self(Rfork::RFNAMEG | Rfork::RFENVG) {
+            return fatal(&e);
+        }
+        let mut cons = R9Cons::open();
+        let Some(mut pass) = readcons(&mut cons, "Passphrase", None, true) else {
+            return fatal(&"can't read cons");
+        };
+        let srv = format!("factotum.{user}.{}", std::process::id());
+        let started = Command::new("/bin/factotum")
+            .args(["-s", &srv, "-m", "/n"])
+            .status()
+            .map_err(|e| e.to_string())
+            .and_then(|s| if s.success() { Ok(()) } else { Err(format!("factotum: {s}")) });
+        if let Err(e) = started {
+            return fatal(&format!("can't start factotum: {e}"));
+        }
+        // A spawned child gets a copy of the name space (RFNAMEG), so its
+        // own mount is not ours: mount its /srv post here, as Harvey does.
+        let mount_srv = |on: &str| -> Result<(), String> {
+            let fd = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("/srv/{srv}"))
+                .map_err(|e| format!("opening factotum: {e}"))?;
+            mount(fd.as_fd(), None, Path::new(on), MountFlags::MBEFORE, "")
+                .map_err(|e| format!("mount factotum on {on}: {e}"))
+        };
+        if let Err(e) = mount_srv("/n") {
+            return fatal(&e);
+        }
+        let mut user_io = FileFactotum::new("/n");
+        let mut host_io = FileFactotum::new("/mnt");
+        let keys = std::fs::read_to_string(LOGIN_KEYS).map_err(|e| format!("{LOGIN_KEYS}: {e}"));
+        if let Err(e) = keys.and_then(|k| load_public_keys(&mut user_io, &k)) {
+            return fatal(&e);
+        }
+        let result = console_login(&mut user_io, &mut host_io, user, &pass);
+        pass.replace_range(.., &"\0".repeat(pass.len()));
+        let login = match result {
+            Ok(login) => login,
+            Err(e) => return fatal(&e),
+        };
+        if login.ok.crl_stale {
+            eprintln!("login: {STALE_CRL_WARNING}");
+        }
+        let chuid = OpenOptions::new()
+            .write(true)
+            .open("#¤/capuse")
+            .and_then(|mut f| f.write_all(login.cap.as_bytes()));
+        if let Err(e) = chuid {
+            return fatal(&format!("can't change uid: {e}"));
+        }
+        // Remount the user's factotum over the machine's (Harvey's
+        // mountfactotum), so the session's keys are its own.
+        if let Err(e) = mount_srv("/mnt") {
+            return fatal(&e);
+        }
+        // newns's RFCNAMEG drops that mount; $factotum has it hold the post
+        // and mount it before the namespace file's mesh lines.
+        let home = format!("/usr/{user}");
+        let mut rc = Command::new("/bin/auxtools");
+        rc.args(["newns", "/bin/rc", "-li"])
+            .envs(session_env(user, &srv))
+            .current_dir(if Path::new(&home).is_dir() { home.as_str() } else { "/" });
+        // The shell runs in its own note group (std's spawn takes RFNOTEG);
+        // the login-session supervisor ends it if the user's certificate is
+        // revoked or expires (login step 9).
+        let mut child = match rc.spawn() {
+            Ok(child) => child,
+            Err(e) => return fatal(&format!("rc: {e}")),
+        };
+        let pid = child.id();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = {
+            let (done, user) = (std::sync::Arc::clone(&done), user.clone());
+            std::thread::spawn(move || {
+                let stop = || done.load(std::sync::atomic::Ordering::SeqCst);
+                let mut io = FileFactotum::new("/n");
+                if let Err(e) =
+                    factotum::supervise::supervise_login(&mut io, &user, pid, stop, "login")
+                {
+                    eprintln!("login: not supervising {}: {e}", quote(&user));
+                }
+            })
+        };
+        let status = child.wait();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = watch.join();
+        match status {
+            Ok(s) if s.success() => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(e) => fatal(&format!("rc: {e}")),
+        }
+    }
+
+    fn session_command(args: &[String]) -> Result<(), String> {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let current = |mode: &str, sid: &str| -> Result<String, String> {
+            let listing = std::fs::read_to_string("#¤/sessions").map_err(|e| e.to_string())?;
+            for line in listing.lines() {
+                let mut fields = line.split_ascii_whitespace();
+                if fields.next() == Some(sid) {
+                    let generation = fields.next().ok_or("invalid session listing")?;
+                    return Ok(format!("{mode} {sid} {generation}"));
+                }
+            }
+            Err("no live session".into())
+        };
+        let cmd = match args.as_slice() {
+            [] | ["list"] => {
+                let listing = std::fs::read_to_string("#¤/sessions").map_err(|e| e.to_string())?;
+                print!("{listing}");
+                return Ok(());
+            }
+            ["logout"] => return post("#¤/revoke", b"self"),
+            ["detach"] => {
+                let binding = std::fs::read_to_string("#c/principal").map_err(|e| e.to_string())?;
+                let sid = binding
+                    .split_ascii_whitespace()
+                    .find_map(|v| v.strip_prefix("sid="))
+                    .ok_or("no principal")?;
+                current("detach", sid)?
+            }
+            ["attach", "-w", sid] => current("window", sid)?,
+            ["attach", "-f", sid] => current("fullscreen", sid)?,
+            ["detach", sid, generation] => format!("detach {sid} {generation}"),
+            ["attach", sid, generation, mode @ ("window" | "fullscreen")] => {
+                format!("{mode} {sid} {generation}")
+            }
+            _ => {
+                return Err(
+                    "usage: session list | detach [SID GENERATION] | attach -w|-f SID | logout"
+                        .into(),
+                );
+            }
+        };
+        post("#¤/sessions", cmd.as_bytes())
+    }
+
+    fn restore_job() -> Result<ExitCode, String> {
+        use r9_cmdlib::auth::{Identity, live::LiveIdentity};
+        use std::os::r9::process::CommandExt;
+        let mut cap = Vec::new();
+        io::stdin().take(1024).read_to_end(&mut cap).map_err(|e| e.to_string())?;
+        if cap.len() >= 1024 || !cap.windows(11).any(|w| w == b"@principal ") {
+            return Err("invalid transfer post".into());
+        }
+        post("#¤/capuse", &cap).map_err(|_| "transfer refused")?;
+        let user = read_user();
+        LiveIdentity.newns(&user, None)?;
+        Err(Command::new(factotum::migration::IMAGE).env("user", &user).exec().to_string())
+    }
+
+    fn receive_job(args: &[String]) -> Result<ExitCode, String> {
+        use factotum::migration::{Job, Link, image_digest, progress, snapshot_login};
+        use std::net::{SocketAddr, TcpListener};
+        use std::time::Duration;
+        let [endpoint, config] = args else { return Err("expected IP:PORT /profile".into()) };
+        let addr = endpoint.parse::<SocketAddr>().map_err(|_| "invalid listen address")?;
+        if !cfg!(target_arch = "aarch64") || addr.ip().is_unspecified() || addr.port() == 0 {
+            return Err("invalid destination".into());
+        }
+        rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG | Rfork::RFNOLEGACY)
+            .map_err(|e| e.to_string())?;
+        if !mark_private("factotum") {
+            return Err("isolation required".into());
+        }
+        let agent = Resident::load(config.as_ref(), io::stdin().lock())?;
+        let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
+        println!("factotum: migration listener ready");
+        let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+        drop(listener);
+        let mut link = Link::open(tcp, &agent, meshsession::Role::Server)?;
+        link.expect(&image_digest()?)?;
+        let text = link.receive(512)?;
+        let snapshot = link.receive(1_048_552)?;
+        let count = progress(&snapshot, 0)?;
+        let id = snapshot_login(&snapshot)?;
+        if text != id.to_text() {
+            return Err("source principal mismatch".into());
+        }
+        let mut grant = link.authorize(&agent, &snapshot, id)?;
+        link.send(b"prepared")?;
+        link.expect(b"commit")?;
+        let job = grant.install(&snapshot, Some(id), |user, _| {
+            let mut once = [0; 20];
+            File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut once))
+                .map_err(|e| e.to_string())?;
+            let to = format!(
+                "{user}@principal {}",
+                std::str::from_utf8(&text).map_err(|_| "invalid login")?
+            );
+            let (cap, hash) = factotum::cap::mkcap_with_random(&read_user(), &to, &once);
+            post("#¤/caphash", &[hash.as_slice(), b"principal", &snapshot].concat())?;
+            let mut job = Job(Command::new("/bin/factotum")
+                .arg("restore-v3")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?);
+            job.0.stdin.take().unwrap().write_all(cap.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(job)
+        })?;
+        std::thread::sleep(Duration::from_millis(900));
+        let resumed = job.snapshot()?;
+        let advanced = progress(&resumed, count)?;
+        if snapshot_login(&resumed)? != id || advanced <= count {
+            return Err("restored job did not advance".into());
+        }
+        job.thaw()?;
+        println!("factotum: resumed pid={} count={count} advanced={advanced}", job.0.id());
+        link.send(&[id.sid.0.as_slice(), &advanced.to_le_bytes()].concat())?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        std::thread::spawn(move || {
+            while link.expect(b"alive").is_ok() && tx.send(()).is_ok() && link.send(b"ok").is_ok() {
+            }
+        });
+        while agent.current() && rx.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        job.stop()?;
+        println!("factotum: remote job reaped");
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn post(path: &str, bytes: &[u8]) -> Result<(), String> {
+        let mut file = OpenOptions::new().write(true).open(path).map_err(|e| e.to_string())?;
+        if file.write(bytes).map_err(|e| e.to_string())? != bytes.len() {
+            return Err("short principal write".into());
+        }
+        Ok(())
+    }
+
+    fn certified_login(args: &[String]) -> Result<ExitCode, String> {
+        use crypto::identity::login::{ParsedLogin, SessionId};
+        use r9_cmdlib::auth::{Identity, live::LiveIdentity};
+        let [config, cmd, argv @ ..] = args else {
+            return Err("usage: factotum login-v3 /profile /command [args...]".into());
+        };
+        if !Path::new(config).is_absolute() || !Path::new(cmd).is_absolute() {
+            return Err("absolute paths required".into());
+        }
+        rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG | Rfork::RFENVG | Rfork::RFNOLEGACY)
+            .map_err(|e| e.to_string())?;
+        if !mark_private("factotum") {
+            return Err("isolation required".into());
+        }
+        let from = read_user();
+        let mut rand = File::open("/dev/urandom").map_err(|e| e.to_string())?;
+        let mut sid = [0; 16];
+        let mut once = [0; 20];
+        rand.read_exact(&mut sid)
+            .and_then(|_| rand.read_exact(&mut once))
+            .map_err(|e| e.to_string())?;
+        let input = io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
+        let profile = Resident::load(Path::new(config), File::from(input))?;
+        let (user, block) = profile.login_block(SessionId(sid))?;
+        drop(profile);
+        let text = ParsedLogin::decode(&block).map_err(|_| "invalid login")?.login.to_text();
+        let to = format!(
+            "{user}@principal {}",
+            std::str::from_utf8(&text).map_err(|_| "invalid tuple")?
+        );
+        let (cap, hash) = factotum::cap::mkcap_with_random(&from, &to, &once);
+        post("#¤/caphash", &[hash.as_slice(), b"principal", &block].concat())?;
+        post("#¤/capuse", cap.as_bytes()).map_err(|_| "login refused")?;
+        if read_user() != user {
+            return Err("login user mismatch".into());
+        }
+        LiveIdentity.newns(&user, None)?;
+        use std::os::r9::process::CommandExt;
+        Err(Command::new(cmd)
+            .args(argv)
+            .env("user", &user)
+            .env("home", format!("/usr/{user}"))
+            .exec()
+            .to_string())
     }
 
     fn read_user() -> String {
@@ -254,21 +656,25 @@ mod r9_shell {
         ))
     }
 
-    fn mark_private(argv0: &str) {
+    fn mark_private(argv0: &str) -> bool {
         let path = format!("#p/{}/ctl", std::process::id());
         let mut f = match OpenOptions::new().write(true).open(&path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("Warning! {argv0} can't protect itself from debugging: {e}");
-                return;
+                return false;
             }
         };
+        let mut protected = true;
         if let Err(e) = f.write_all(b"private") {
             eprintln!("Warning! {argv0} can't protect itself from debugging: {e}");
+            protected = false;
         }
         if let Err(e) = f.write_all(b"noswap") {
             eprintln!("Warning! {argv0} can't turn off swapping: {e}");
+            return false;
         }
+        protected
     }
 
     fn post_factotum_service(name: &str, fd: &impl AsRawFd) -> io::Result<File> {
@@ -290,7 +696,9 @@ mod r9_shell {
     }
 
     fn usage(argv0: &str) -> ExitCode {
-        eprintln!("usage: {argv0} [-DSdknpu] [-a authaddr] [-m mtpt] [-s service]");
+        eprintln!(
+            "usage: {argv0} [-DLSdknpu] [-a authaddr] [-m mtpt] [-s service] [-v vault] [-2 config]"
+        );
         eprintln!("or    {argv0} -g 'params'");
         ExitCode::FAILURE
     }
@@ -299,21 +707,56 @@ mod r9_shell {
         let mut raw_args = std::env::args();
         let argv0 = raw_args.next().unwrap_or_else(|| "factotum".to_string());
         let rest: Vec<String> = raw_args.collect();
+        if rest.first().is_some_and(|s| s == "receive-v3") {
+            return receive_job(&rest[1..]).unwrap_or_else(|e| {
+                eprintln!("receive-v3: {e}");
+                ExitCode::FAILURE
+            });
+        }
+        if rest.as_slice() == ["restore-v3"] {
+            return restore_job().unwrap_or_else(|e| {
+                eprintln!("restore-v3: {e}");
+                ExitCode::FAILURE
+            });
+        }
+        if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("session") {
+            return session_command(&rest).map(|_| ExitCode::SUCCESS).unwrap_or_else(|e| {
+                eprintln!("session: {e}");
+                ExitCode::FAILURE
+            });
+        }
+        if rest.first().map(String::as_str) == Some("login-v3") {
+            return certified_login(&rest[1..]).unwrap_or_else(|e| {
+                eprintln!("login-v3: {e}");
+                ExitCode::FAILURE
+            });
+        }
+        if Path::new(&argv0).file_name().and_then(|n| n.to_str()) == Some("login") {
+            return login_shell(&rest);
+        }
 
         let mut askforkeys = true;
         let mut authaddr: Option<String> = None;
         let mut debug = false;
         let mut dopriv = true;
         let mut gflag = false;
+        let mut legacy = false;
         let mut mtpt = "/mnt".to_string();
         let mut service: Option<String> = None;
         let mut sflag = false;
         let mut uflag = false;
+        let mut vault: Option<String> = None;
+        let mut profile = None;
 
         let mut parser = ArgParser::new(&rest);
         while let Some(opt) = parser.next_flag() {
             match opt {
                 'D' => {}
+                '2' if profile.is_none() => match parser.earg() {
+                    Ok(v) if Path::new(v).is_absolute() => profile = Some(v.to_string()),
+                    _ => return usage(&argv0),
+                },
+                'L' => legacy = true,
                 'S' => {
                     askforkeys = false;
                     sflag = true;
@@ -338,13 +781,30 @@ mod r9_shell {
                     Err(_) => return usage(&argv0),
                 },
                 'u' => uflag = true,
+                'v' => match parser.earg() {
+                    Ok(v) => vault = Some(v.to_string()),
+                    Err(_) => return usage(&argv0),
+                },
                 _ => return usage(&argv0),
             }
         }
         let operands = parser.operands();
+        if profile.is_some()
+            && (!dopriv
+                || legacy
+                || vault.is_some()
+                || sflag
+                || uflag
+                || gflag
+                || service.is_some())
+        {
+            return usage(&argv0);
+        }
         if gflag {
-            eprintln!("{argv0}: -g interactive key prompting is not supported in plan 06-01");
-            return ExitCode::FAILURE;
+            if operands.len() != 1 {
+                return usage(&argv0);
+            }
+            return askuser(&argv0, &operands[0], &mtpt);
         }
         if !operands.is_empty() {
             return usage(&argv0);
@@ -352,7 +812,14 @@ mod r9_shell {
 
         let caphash = OpenOptions::new().write(true).open("#¤/caphash").ok();
 
-        let nvram_line = if sflag {
+        // The nvram machine key is the p9sk1 ticket line's: without -L it is
+        // neither read nor allowed to set #c/hostowner.
+        let nvram_line = if sflag && !legacy {
+            eprintln!(
+                "factotum warning: -S nvram key is the legacy ticket line; ignored without -L"
+            );
+            None
+        } else if sflag {
             match load_nvram_key() {
                 Ok(line) => Some(line),
                 Err(e) => {
@@ -372,11 +839,21 @@ mod r9_shell {
         config.askforkeys = askforkeys;
         config.sflag = sflag;
         config.debug = debug;
+        config.legacy = legacy;
         let mut fs = FactotumFs::new(config, R9Env::new(caphash, authaddr));
         if let Some(line) = nvram_line
             && let Err(e) = fs.ctl_write(&line)
         {
             eprintln!("factotum warning: cannot add nvram key: {e}");
+        }
+        // Harvey's secstore start-up loop, for the local vault: an empty
+        // passphrase starts factotum without the vault's keys.
+        if let Some(ref path) = vault {
+            let mut cons = R9Cons::open();
+            match unlock_prompt(&mut cons, path, |pass| fs.unlock_vault(path, pass).map(|_| ())) {
+                Ok(()) => {}
+                Err(e) => eprintln!("factotum warning: vault {path} not unlocked: {e}"),
+            }
         }
 
         let (server_end, client_end) = match io::pipe() {
@@ -417,11 +894,22 @@ mod r9_shell {
                     eprintln!("{argv0}: rfork_self(RFNOLEGACY): {e}");
                     std::process::exit(1);
                 }
-                if dopriv {
-                    mark_private(&argv0);
+                if dopriv && !mark_private(&argv0) && profile.is_some() {
+                    std::process::exit(1);
                 }
                 let mut child_conn = conn_opt.take().expect("server pipe end");
                 let mut child_fs = fs_opt.take().expect("factotum fs");
+                if let Some(path) = profile.as_deref() {
+                    let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
+                        std::process::exit(1);
+                    };
+                    let Ok(resident) = Resident::load(Path::new(path), File::from(input)) else {
+                        eprintln!("factotum: certified profile refused");
+                        std::process::exit(1);
+                    };
+                    child_fs.env_mut().profile = Some(Arc::new(Mutex::new(resident)));
+                    child_fs = child_fs.with_noise_v2();
+                }
                 let child_posting = posting_opt.take();
                 let code = match r9_9p::serve(&mut child_conn, &mut child_fs) {
                     Ok(()) => 0,

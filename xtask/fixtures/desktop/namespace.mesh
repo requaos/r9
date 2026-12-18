@@ -1,0 +1,20 @@
+# Mesh mounts for the logged-in user's session (login step 10).
+#
+# Inert unless configured: termrc applies this file (newns -a) only when
+# $meshfs names the domain file server (bootargs `meshfs=<host> [dom=<d>]`).
+# A CPU image's /lib/namespace may include it (`. /lib/namespace.mesh`) for
+# auth/login sessions, whose newns mounts the user's factotum first.
+#
+# `mount -k 'dom=<d> [node=<hex>]' tcp!host[!port] mtpt [aname]` is a sealed
+# 9P2000.aead mount made through /mnt/factotum/rpc with the user's key.  The
+# node comes from /n/dom/$dom when -k names none.  A stale CRL, an unknown
+# node or the server's refusal skips the line with a warning; it is never
+# retried as a plain mount.
+#
+# The home directory from the domain file server's mesh export (the kernel
+# responder, `#m/ctl export 564`, serving its fossil/venti-backed root):
+mount -k dom=$dom tcp!$meshfs!564 /n/fs
+bind -b /n/fs/usr/$user /usr/$user
+
+# A per-user addition, skipped when the file is not there:
+. /usr/$user/lib/namespace.mesh

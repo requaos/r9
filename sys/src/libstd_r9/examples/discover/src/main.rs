@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beacon::{hex16, node_id_from_ctl};
 use discover::{
-    parse_linkgen, parse_selftab, Action, Auth, Discovery, Endpoint, PeerKey, Policy, Verifier,
-    DISCOVERY_PORT,
+    parse_linkgen, parse_selftab, status_path, Action, Auth, Discovery, Endpoint, PeerKey, Policy,
+    Verifier, DISCOVERY_PORT,
 };
 use r9_9p::{read_message, write_message, Msg, NOTAG};
 
@@ -149,7 +149,7 @@ fn run() -> Result<(), String> {
 }
 
 fn read_ctl(path: &str) -> String {
-    match fs::read_to_string(path) {
+    match fs::File::open(path).and_then(beacon::read_ctl_rows) {
         Ok(text) => text,
         Err(e) => {
             eprintln!("discover: {path}: {e}");
@@ -298,10 +298,13 @@ impl Shell {
                         ),
                     }
                 }
-                Action::Status { srv_name, text } => {
+                Action::Status { srv_name, path, text } => {
                     let word = text.split_whitespace().next().unwrap_or("unknown");
                     println!("discover: status {srv_name} {word}");
-                    if let Err(e) = fs::write(format!("/srv/{srv_name}.status"), text) {
+                    if let Some(parent) = Path::new(&path).parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = fs::write(&path, text) {
                         eprintln!("discover: status {srv_name}: {e}");
                     }
                 }
@@ -315,11 +318,11 @@ impl Shell {
                 }
                 Action::PruneSrv { srv_name } => {
                     let _ = fs::remove_file(format!("#s/{srv_name}"));
-                    let _ = fs::remove_file(format!("/srv/{srv_name}.status"));
                     println!("discover: pruned srv {srv_name}");
                 }
                 Action::PruneProject { path } => {
                     let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(status_path(&path));
                     println!("discover: pruned {path}");
                 }
                 Action::SetHealth { replica, up } => {
@@ -413,8 +416,6 @@ const VERSION_AEAD: &[u8] = b"9P2000.aead";
 const AFID: u32 = 7;
 /// `Rversion`'s type byte (9P2000 fcall.h).
 const RVERSION: u8 = 101;
-/// `Rread`'s type byte; its payload is page-padded to 4096 bytes.
-const RREAD: u8 = 117;
 
 /// One plain 9P bootstrap round: the server's cleartext half runs
 /// `Tversion`/`Tauth`/`Twrite`/`Tread` before the sealed session starts
@@ -428,30 +429,22 @@ fn nine_rpc<S: Read + Write>(stream: &mut S, request: Msg, step: &str) -> Result
     decode_reply(&reply).map_err(|e| format!("{step}: {e}"))
 }
 
-/// Decode one bootstrap reply.  The kernel's 9P encoder pads volatile
-/// `Rread` data to a 4096-byte page while `count` keeps the true length,
-/// and `9P2000.aead`'s Rversion carries the server epoch as a two-byte
-/// tail; the donor decoder is strict about the size field, so both shapes
-/// are read here.
+/// The only bootstrap tail is `9P2000.aead`'s two-byte Rversion epoch.
 fn decode_reply(reply: &[u8]) -> Result<Msg, String> {
-    if let Some((msg, _)) = Msg::decode(reply) {
+    if let Some((msg, used)) = Msg::decode(reply)
+        && used == reply.len()
+    {
         return Ok(msg);
     }
-    if reply.len() >= 11 && reply.get(4) == Some(&RREAD) {
-        let tag = u16::from_le_bytes([reply[5], reply[6]]);
-        let count = u32::from_le_bytes([reply[7], reply[8], reply[9], reply[10]]) as usize;
-        if let Some(end) = 11usize.checked_add(count)
-            && end <= reply.len()
-        {
-            return Ok(Msg::Rread { tag, data: reply[11..end].to_vec() });
-        }
-    }
-    if reply.len() >= 13 && reply.get(4) == Some(&RVERSION) {
+    if reply.len() >= 15
+        && reply[4] == RVERSION
+        && u32::from_le_bytes(reply[..4].try_into().expect("size")) as usize == reply.len()
+    {
         let tag = u16::from_le_bytes([reply[5], reply[6]]);
         let msize = u32::from_le_bytes([reply[7], reply[8], reply[9], reply[10]]);
         let len = u16::from_le_bytes([reply[11], reply[12]]) as usize;
         if let Some(end) = 13usize.checked_add(len)
-            && end <= reply.len()
+            && end == reply.len() - 2
         {
             return Ok(Msg::Rversion { tag, msize, version: reply[13..end].to_vec() });
         }
@@ -758,27 +751,19 @@ mod tests {
     }
 
     #[test]
-    fn decode_reply_accepts_page_padded_rread_data() {
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&(7 + 4 + 4096u32).to_le_bytes());
-        frame.push(RREAD);
-        frame.extend_from_slice(&3u16.to_le_bytes());
-        frame.extend_from_slice(&112u32.to_le_bytes());
-        frame.extend((0..112).map(|i| i as u8));
+    fn decode_reply_requires_exact_rread_data() {
+        let reply = Msg::Rread { tag: 3, data: vec![0; 112] };
+        let mut frame = reply.to_vec().unwrap();
+        assert_eq!(decode_reply(&frame), Ok(reply));
         frame.resize(7 + 4 + 4096, 0);
-        assert!(
-            Msg::decode(&frame).is_none(),
-            "the strict decoder stops on the page padding"
-        );
-        let msg = decode_reply(&frame).expect("the padded reply decodes");
-        let Msg::Rread { data, .. } = msg else { panic!("not an Rread") };
-        assert_eq!(data.len(), 112);
-        assert_eq!(data[111], 111);
+        assert!(decode_reply(&frame).is_err());
+        frame[..4].copy_from_slice(&(7 + 4 + 4096u32).to_le_bytes());
+        assert!(decode_reply(&frame).is_err());
 
         // Oversized count = u32::MAX must return Err, never overflow 11 + count.
         let mut overflow = Vec::new();
         overflow.extend_from_slice(&11u32.to_le_bytes());
-        overflow.push(RREAD);
+        overflow.push(117);
         overflow.extend_from_slice(&3u16.to_le_bytes());
         overflow.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_reply(&overflow).is_err());

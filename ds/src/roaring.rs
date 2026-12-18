@@ -34,6 +34,8 @@ use core::ops::{Range, RangeInclusive};
 
 use crate::setops;
 
+pub mod idset64;
+
 /// The cardinality at which an array container becomes a bitmap container.
 pub const ARRAY_MAX: usize = 4096;
 
@@ -211,6 +213,38 @@ impl RoaringBitmap {
         Some((u32::from(chunk.key) << CHUNK_BITS) | u32::from(chunk.container.last_low()?))
     }
 
+    /// The smallest value, or `None` when the bitmap is empty: a lookup in
+    /// the first chunk's container, the mirror of [`Self::last`].
+    pub fn first(&self) -> Option<u32> {
+        let chunk = self.chunks.first()?;
+        Some((u32::from(chunk.key) << CHUNK_BITS) | u32::from(chunk.container.first_low()?))
+    }
+
+    /// The smallest value at or above `from` that is NOT in the bitmap, or
+    /// `None` when every value in `from..=u32::MAX` is present.  A slot
+    /// allocator keeping its occupied set here finds its lowest free slot
+    /// as `next_absent(0)`.  A chunk the bitmap does not hold answers at
+    /// once; a held one is asked of its container, and only a container
+    /// full from the query point to its top passes the query on.
+    pub fn next_absent(&self, from: u32) -> Option<u32> {
+        let mut key = from >> CHUNK_BITS;
+        let mut low = (from & CHUNK_LOW_MASK) as u16;
+        let mut at = self.chunks.partition_point(|chunk| u32::from(chunk.key) < key);
+        loop {
+            let held = self.chunks.get(at).filter(|chunk| u32::from(chunk.key) == key);
+            let Some(chunk) = held else {
+                return Some((key << CHUNK_BITS) | u32::from(low));
+            };
+            if let Some(free) = chunk.container.next_absent_low(low) {
+                return Some((key << CHUNK_BITS) | u32::from(free));
+            }
+            if key == u32::from(u16::MAX) {
+                return None;
+            }
+            (key, low, at) = (key + 1, 0, at + 1);
+        }
+    }
+
     /// Remove and return the largest value, or `None` when the bitmap is
     /// empty.
     pub fn pop_last(&mut self) -> Option<u32> {
@@ -301,6 +335,15 @@ impl RoaringBitmap {
 
     /// Chunk-wise merge of the two sorted chunk lists.
     fn combine(&self, other: &Self, op: SetOp) -> Self {
+        self.combine_with(other, op, combine_containers)
+    }
+
+    fn combine_with(
+        &self,
+        other: &Self,
+        op: SetOp,
+        combine_pair: impl Fn(&Container, &Container, SetOp) -> Option<Container>,
+    ) -> Self {
         let mut chunks = Vec::new();
         let mut left = 0usize;
         let mut right = 0usize;
@@ -326,7 +369,7 @@ impl RoaringBitmap {
                 None
             };
             let container = match (a, b) {
-                (Some(a), Some(b)) => combine_containers(&a.container, &b.container, op),
+                (Some(a), Some(b)) => combine_pair(&a.container, &b.container, op),
                 (Some(a), None) => match op {
                     SetOp::Union | SetOp::Difference => Some(a.container.clone()),
                     SetOp::Intersection => None,
@@ -641,6 +684,69 @@ impl Container {
             }),
             Self::Run(runs) => runs.last().map(|&(start, length)| start + length),
         }
+    }
+
+    /// The smallest low value, `None` when the container is empty.
+    fn first_low(&self) -> Option<u16> {
+        match self {
+            Self::Array(values) => values.first().copied(),
+            Self::Bitmap(words, _) => words
+                .iter()
+                .position(|&word| word != 0)
+                .map(|at| (at * 64) as u16 + words[at].trailing_zeros() as u16),
+            Self::Run(runs) => runs.first().map(|&(start, _)| start),
+        }
+    }
+
+    /// The smallest low value at or above `from` that the container does
+    /// not hold; `None` when it holds every value from `from` to 0xFFFF.
+    fn next_absent_low(&self, from: u16) -> Option<u16> {
+        let mut want = u32::from(from);
+        match self {
+            Self::Array(values) => {
+                // Sorted and distinct: past `from`'s position, a value
+                // equal to the candidate pushes it up by one.
+                let at = values.partition_point(|&value| value < from);
+                for &value in &values[at..] {
+                    if u32::from(value) != want {
+                        break;
+                    }
+                    want += 1;
+                }
+            }
+            Self::Bitmap(words, _) => {
+                let mut word = from as usize / 64;
+                let mut free = !words[word] & (u64::MAX << (from as usize % 64));
+                while free == 0 {
+                    word += 1;
+                    if word == words.len() {
+                        return None;
+                    }
+                    free = !words[word];
+                }
+                want = (word * 64) as u32 + free.trailing_zeros();
+            }
+            Self::Run(runs) => {
+                let mut at = runs.partition_point(|&(start, _)| u32::from(start) <= want);
+                // A run covering the candidate moves it past its end; the
+                // list is non-adjacent, but a following run that starts
+                // exactly there is stepped over all the same.
+                if at > 0 {
+                    let (start, length) = runs[at - 1];
+                    let end = u32::from(start) + u32::from(length);
+                    if want <= end {
+                        want = end + 1;
+                        while let Some(&(start, length)) = runs.get(at)
+                            && u32::from(start) == want
+                        {
+                            want = u32::from(start) + u32::from(length) + 1;
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+        u16::try_from(want).ok()
     }
 
     fn contains_low(&self, low: u16) -> bool {
@@ -1156,6 +1262,102 @@ mod tests {
         assert_eq!(small.pop_last(), Some(5));
         assert_eq!(small.pop_last(), None);
         assert!(small.is_empty());
+    }
+
+    /// The model's lowest value at or above `from` that it does not hold.
+    fn model_next_absent(model: &BTreeSet<u32>, from: u32) -> Option<u32> {
+        let mut want = from;
+        for &value in model.range(from..) {
+            if value != want {
+                return Some(want);
+            }
+            want = want.checked_add(1)?;
+        }
+        Some(want)
+    }
+
+    /// `first` and `next_absent` agree with the model after every edit,
+    /// in every container form the five distributions reach; the
+    /// absent-query starts at a held value, beside one and at random.
+    #[test]
+    fn first_and_next_absent_match_the_model() {
+        for seed in SEEDS {
+            for which in 0..5usize {
+                let mut rng = SplitMix64::new(seed ^ (0x51ED_270B_2F0C_1D4Bu64.wrapping_mul(which as u64 + 1)));
+                let mut bitmap = RoaringBitmap::new();
+                let mut model: BTreeSet<u32> = BTreeSet::new();
+                for step in 0..300 + which * 25 {
+                    let value = value_for(&mut rng, which);
+                    if !rng.next_u64().is_multiple_of(5) {
+                        bitmap.insert(value);
+                        model.insert(value);
+                    } else {
+                        bitmap.remove(value);
+                        model.remove(&value);
+                    }
+                    if step % 7 == 0 {
+                        bitmap.run_optimize();
+                    }
+                    assert_eq!(bitmap.first(), model.iter().next().copied(), "first (seed {seed:#018x}, {which}, {step})");
+                    for from in [value, value.wrapping_add(1), value.wrapping_sub(1), value_for(&mut rng, which), 0] {
+                        assert_eq!(
+                            bitmap.next_absent(from),
+                            model_next_absent(&model, from),
+                            "next_absent({from:#x}) (seed {seed:#018x}, distribution {which}, step {step})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The lowest-free walk in each container form, across chunk
+    /// boundaries and at the top of the range.
+    #[test]
+    fn next_absent_in_each_container_form() {
+        let mut bitmap = RoaringBitmap::new();
+        assert_eq!(bitmap.first(), None);
+        assert_eq!(bitmap.next_absent(0), Some(0));
+        assert_eq!(bitmap.next_absent(u32::MAX), Some(u32::MAX));
+
+        // Array: 0..=9 held, 11 held.
+        for value in (0..10).chain([11]) {
+            bitmap.insert(value);
+        }
+        assert_eq!(bitmap.container_kinds(), [ContainerKind::Array]);
+        assert_eq!(bitmap.first(), Some(0));
+        assert_eq!(bitmap.next_absent(0), Some(10));
+        assert_eq!(bitmap.next_absent(11), Some(12));
+        assert_eq!(bitmap.next_absent(12), Some(12));
+
+        // Run: a whole chunk is held, so the walk passes into the next.
+        bitmap.insert_run(0x1_0000..0x2_0000);
+        bitmap.insert(0x2_0000);
+        assert_eq!(bitmap.container_kinds()[1], ContainerKind::Run);
+        assert_eq!(bitmap.next_absent(0x1_0000), Some(0x2_0001));
+        assert_eq!(bitmap.next_absent(0x1_FFFF), Some(0x2_0001));
+
+        // Bitmap: past ARRAY_MAX values, with one hole high in a word.
+        let mut dense = RoaringBitmap::new();
+        for value in 0..5000u32 {
+            if value != 4321 {
+                dense.insert((3 << 16) | value);
+            }
+        }
+        assert_eq!(dense.container_kinds(), [ContainerKind::Bitmap]);
+        assert_eq!(dense.first(), Some(3 << 16));
+        assert_eq!(dense.next_absent(3 << 16), Some((3 << 16) | 4321));
+        assert_eq!(dense.next_absent((3 << 16) | 4322), Some((3 << 16) | 5000));
+        assert_eq!(dense.next_absent(0), Some(0), "a chunk it does not hold answers at once");
+
+        // The top of the range: full to u32::MAX answers None.
+        let mut top = RoaringBitmap::new();
+        top.insert_run(0xFFFF_0000..u32::MAX);
+        top.insert(u32::MAX);
+        assert_eq!(top.next_absent(0xFFFF_0000), None);
+        assert_eq!(top.next_absent(0xFFFE_FFFF), Some(0xFFFE_FFFF));
+        top.remove(0xFFFF_1234);
+        assert_eq!(top.next_absent(0xFFFF_0000), Some(0xFFFF_1234));
     }
 
     /// The first run of a given length with nothing of two other sets in

@@ -62,6 +62,7 @@ const BINTIME_LEN: u64 = 24;
 pub(crate) const QID_SWAP: u64 = 12;
 /// System name, empty until written. A write strips one trailing newline.
 pub(crate) const QID_SYSNAME: u64 = 13;
+const QID_PRINCIPAL: u64 = 15;
 
 /// attach: the devcons root chan (one console tree this era — the attach
 /// spec is empty, the devroot attach precedent).
@@ -94,7 +95,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
 
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it. Dynamic lengths are computed at read/stat time.
-const FILES: [(&[u8], u64, u32); 14] = [
+const FILES: [(&[u8], u64, u32); 15] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o666),
@@ -109,6 +110,7 @@ const FILES: [(&[u8], u64, u32); 14] = [
     (b"swap", QID_SWAP, 0o664),
     (b"sysname", QID_SYSNAME, 0o664),
     (b"mnt", QID_MNT, 0o555),
+    (b"principal", QID_PRINCIPAL, 0o444),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -124,6 +126,21 @@ pub fn set_pid_hook(hook: fn() -> u64) {
     let node = LockNode::new();
     let mut guard = PID_HOOK.lock(&node);
     assert!(guard.is_none(), "devcons: pid hook registered twice");
+    *guard = Some(hook);
+}
+
+/// The arch's `renameuser(old, new)` (Harvey port/proc.c): every proc whose
+/// user is `old` becomes `new`.  The hostowner write calls it.
+pub type RenameUserHook = fn(&[u8], &[u8]);
+
+static RENAME_USER_HOOK: Lock<Option<RenameUserHook>> = Lock::new("consrename", None);
+
+/// Register the arch-side `renameuser` hook.  A second registration is a
+/// boot bug.
+pub fn set_rename_user_hook(hook: RenameUserHook) {
+    let node = LockNode::new();
+    let mut guard = RENAME_USER_HOOK.lock(&node);
+    assert!(guard.is_none(), "devcons: rename hook registered twice");
     *guard = Some(hook);
 }
 
@@ -198,6 +215,11 @@ pub struct BinTime {
 pub type ClockHook = fn() -> Option<BinTime>;
 
 static CLOCK_HOOK: Lock<Option<ClockHook>> = Lock::new("consclock", None);
+
+pub(crate) fn unix_seconds() -> crate::Result<u64> {
+    let clock = (*CLOCK_HOOK.lock(&LockNode::new())).ok_or("no clock")?;
+    Ok(clock().ok_or("no wall time")?.nsec / 1_000_000_000)
+}
 
 /// Register the arch-side clock hook.  A second registration is a boot
 /// bug.
@@ -449,10 +471,7 @@ pub fn iseve() -> crate::Result<bool> {
     Ok(current_user()? == base)
 }
 
-/// The pid file's content: the operating proc's pid as decimal ASCII
-/// (getpid's atol parses it; the donor's fixed-width readnum padding is
-/// cosmetic and omitted).
-fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
+pub(crate) fn current_pid() -> crate::Result<u64> {
     let hook = {
         let node = LockNode::new();
         *PID_HOOK.lock(&node)
@@ -460,7 +479,15 @@ fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
     let Some(hook) = hook else {
         return Err("devcons: pid hook not registered");
     };
-    let mut pid = hook();
+    Ok(hook())
+}
+
+fn principal_content() -> crate::Result<alloc::vec::Vec<u8>> {
+    Ok(crate::principal::of(current_pid()?).map(|p| p.to_text()).unwrap_or_default())
+}
+
+fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
+    let mut pid = current_pid()?;
     let mut out = alloc::vec::Vec::new();
     if pid == 0 {
         out.push(b'0');
@@ -739,6 +766,9 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
 /// time, bintime and sysname require eve. The hostowner file checks eve
 /// at write time.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
+    if c.qid.path == QID_PRINCIPAL && mode != crate::dat::OREAD {
+        return Err("devcons: principal is read-only");
+    }
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
     }
@@ -860,6 +890,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
         pid_len()
     } else if *qid == QID_USER {
         user_len()
+    } else if *qid == QID_PRINCIPAL {
+        principal_content().map_or(0, |s| s.len() as u64)
     } else if *qid == QID_SYSSTAT {
         sysstat_len()
     } else if *qid == QID_BINTIME {
@@ -903,6 +935,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
                     pid_len()
                 } else if qid == QID_USER {
                     user_len()
+                } else if qid == QID_PRINCIPAL {
+                    principal_content().map_or(0, |s| s.len() as u64)
                 } else if qid == QID_SYSSTAT {
                     sysstat_len()
                 } else if qid == QID_BINTIME {
@@ -938,8 +972,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
         }
         QID_CONS => return cons_read(buf),
         QID_NULL => 0, // null reads EOF
-        QID_USER => {
-            let content = user_content()?;
+        QID_USER | QID_PRINCIPAL => {
+            let content = if c.qid.path == QID_USER { user_content()? } else { principal_content()? };
             let start = (off as usize).min(content.len());
             let avail = &content[start..];
             let n = avail.len().min(buf.len());
@@ -1056,16 +1090,30 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
         QID_RANDOM | QID_URANDOM => Err("devcons: random/urandom are read-only"),
         QID_HOSTOWNER => {
             // `iseve` takes HOSTOWNER itself; check before locking the store.
-            if !iseve()? {
+            if !iseve()? || crate::principal::of(current_pid()?).is_some() {
                 return Err("devcons: hostowner write requires the hostowner");
             }
             if buf.is_empty() || buf.len() >= 128 {
                 return Err("devcons: bad arg to hostowner write");
             }
-            let node = LockNode::new();
-            let mut stored = HOSTOWNER.lock(&node);
-            stored.clear();
-            stored.extend_from_slice(buf);
+            // Harvey hostownerwrite: renameuser(eve, buf); kstrdup(&eve,
+            // buf); kstrdup(&up->user, buf).  Every proc the old eve owned,
+            // the writer included, becomes the new hostowner.
+            let old = hostowner();
+            {
+                let node = LockNode::new();
+                let mut stored = HOSTOWNER.lock(&node);
+                stored.clear();
+                stored.extend_from_slice(buf);
+            }
+            let rename = {
+                let node = LockNode::new();
+                *RENAME_USER_HOOK.lock(&node)
+            };
+            if let Some(rename) = rename {
+                rename(&old, buf);
+            }
+            set_current_user(buf.to_vec())?;
             Ok(buf.len() as u64)
         }
         QID_TIME => time_write(buf),
@@ -1775,6 +1823,7 @@ pub(crate) mod tests {
     pub(crate) fn install_user_hooks_once() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
+            super::set_pid_hook(|| 42);
             super::set_user_hooks(super::UserHooks {
                 current: stub_current_user,
                 set: stub_set_user,
@@ -2271,31 +2320,67 @@ pub(crate) mod tests {
         set_stub_user(b"glenda");
     }
 
-    /// The gate preserves the
-    /// boot-default arm — an eve writer's write stores (replace
-    /// semantics) and returns the byte count.  Documented divergence
-    /// from the donor: hostownerwrite also RENAMES the writer
-    /// (`kstrdup(&up->user, buf)`); no in-tree writer exists, so the
-    /// rename is NOT ported — an eve writing a foreign name makes the
-    /// base foreign, and iseve() flips FALSE for the writer
-    /// (fail-closed; the donor's rename semantics arrive with the first
-    /// real hostowner-write consumer).
+    /// The stub arch proc table the rename hook walks: `(pid, user)` rows.
+    static TEST_PROCS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    fn stub_rename_user(old: &[u8], new: &[u8]) {
+        for (_, user) in TEST_PROCS.lock().unwrap().iter_mut() {
+            if user.as_slice() == old {
+                *user = new.to_vec();
+            }
+        }
+    }
+
+    fn install_rename_hook_once() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| super::set_rename_user_hook(stub_rename_user));
+    }
+
+    /// Harvey's hostownerwrite: an eve writer's write stores (replace
+    /// semantics), renames every proc the old hostowner owned (Harvey
+    /// `renameuser(eve, buf)`), leaves other users' procs alone, and
+    /// renames the writer (`kstrdup(&up->user, buf)`), so the writer is
+    /// still eve under the new name.  A non-hostowner's write renames
+    /// nothing.
     #[test]
-    fn hostowner_write_stores_for_eve() {
+    fn hostowner_write_stores_for_eve_and_renames_its_procs() {
         let _g = seam_guard();
         install_user_hooks_once();
+        install_rename_hook_once();
         set_stub_user(b"glenda");
         clear_stub_hostowner(); // the empty static defaults the base to glenda -> eve
-        assert_eq!(super::write(&mut hostowner_chan(), b"bootes\n").expect("the eve write"), 7);
+        *TEST_PROCS.lock().unwrap() = vec![
+            (1, b"glenda".to_vec()),
+            (2, b"norbert".to_vec()),
+            (3, b"glenda".to_vec()),
+            (4, b"glendas".to_vec()),
+        ];
+        assert_eq!(super::write(&mut hostowner_chan(), b"alice").expect("the eve write"), 5);
         {
             let node = crate::mcslock::LockNode::new();
             let stored = super::HOSTOWNER.lock(&node);
-            assert_eq!(stored.as_slice(), b"bootes\n".as_slice(), "replace-store semantics");
+            assert_eq!(stored.as_slice(), b"alice".as_slice(), "replace-store semantics");
         }
-        assert!(
-            !super::iseve().expect("iseve"),
-            "glenda is no longer eve after writing bootes — fail-closed (no donor rename this era)"
+        assert_eq!(
+            *TEST_PROCS.lock().unwrap(),
+            vec![
+                (1, b"alice".to_vec()),
+                (2, b"norbert".to_vec()),
+                (3, b"alice".to_vec()),
+                (4, b"glendas".to_vec()),
+            ],
+            "the old hostowner's procs are renamed, exact matches only"
         );
+        assert_eq!(stub_current_user(), b"alice".to_vec(), "the writer is renamed");
+        assert!(super::iseve().expect("iseve"), "the renamed writer is still eve");
+
+        set_stub_user(b"norbert");
+        let err = super::write(&mut hostowner_chan(), b"norbert").expect_err("not the hostowner");
+        assert!(err.contains("requires the hostowner"), "{err:?}");
+        assert_eq!(TEST_PROCS.lock().unwrap()[0].1, b"alice".to_vec(), "a refusal renames nothing");
+        assert_eq!(stub_current_user(), b"norbert".to_vec());
+
+        TEST_PROCS.lock().unwrap().clear();
         clear_stub_hostowner();
         set_stub_user(b"glenda");
     }

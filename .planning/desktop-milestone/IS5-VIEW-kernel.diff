@@ -1,0 +1,318 @@
+diff --git a/port/src/devcap.rs b/port/src/devcap.rs
+index 885eaee8bea9c74513980c3f773cefa5a482ea9a..d5d36cc8fc86871626b97a8a86e0e5882bd9c85a 100644
+--- a/port/src/devcap.rs
++++ b/port/src/devcap.rs
+@@ -61,16 +61,18 @@ const QHASH: u64 = 1;
+ const QUSE: u64 = 2;
+ const QREVOKE: u64 = 3;
+ const QSESSIONS: u64 = 4;
++const QVIEW: u64 = 5;
+ const PRINCIPAL_POST: &[u8] = b"principal";
+ const EREVOKEPERM: &str = "devcap: revoke requires self logout or an unbound hostowner";
+ 
+ /// The dirtab (donor capdir — caphash MUST be last for capremove's
+ /// shrink): "." DMDIR|0500, capuse 0222, caphash 0200.
+-const DIRTAB: [(&[u8], u64, u32); 5] = [
++const DIRTAB: [(&[u8], u64, u32); 6] = [
+     (b".", QDIR, 0x8000_0000 | 0o500),
+     (b"capuse", QUSE, 0o222),
+     (b"revoke", QREVOKE, 0o222),
+     (b"sessions", QSESSIONS, 0o666),
++    (b"view", QVIEW, 0o666),
+     (b"caphash", QHASH, 0o200),
+ ];
+ 
+@@ -237,7 +239,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+         }
+     } else if c.qid.path == QHASH && !crate::devcons::iseve()? {
+         return Err("devcap: caphash requires the hostowner");
+-    } else if c.qid.path == QSESSIONS {
++    } else if matches!(c.qid.path,QSESSIONS|QVIEW) {
+         if !matches!(mode, OREAD | crate::dat::OWRITE) {return Err("devcap: invalid sessions mode")}
+         principal::self_logout()?;
+     } else if c.qid.path == QREVOKE {
+@@ -309,6 +311,10 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+             addcap(hash, block.map(Arc::from));
+             Ok(buf.len() as u64)
+         }
++        QVIEW => {
++            principal::write_view(buf).map_err(CapErr::Static)?;
++            Ok(buf.len() as u64)
++        }
+         QSESSIONS => {
+             principal::presentation(buf).map_err(CapErr::Static)?;
+             Ok(buf.len() as u64)
+@@ -390,6 +396,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
+ /// only the caller's own sessions are readable. Hashes are never returned.
+ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+     match c.qid.path {
++        QVIEW => principal::read_view(buf),
+         QSESSIONS => {
+             let data=principal::listing()?;
+             let off=if offset == u64::MAX { c.offset } else { offset };
+diff --git a/port/src/principal.rs b/port/src/principal.rs
+index 2e9c5eba1b5d86528ecc447b350460a4c34c44e2..6ab503d361354599a320259a4254fb92cf80eaf3 100644
+--- a/port/src/principal.rs
++++ b/port/src/principal.rs
+@@ -13,6 +13,10 @@ use ds::slab::chunked::ChunkedSlab;
+ 
+ use crate::Result;
+ mod resume;
++mod view;
++pub(crate) use view::{read_view, write_view};
++#[cfg(test)]
++pub(crate) use view::write_for;
+ pub use resume::{ChecksumResume, checksum_resume, take_resume};
+ pub(crate) use resume::posted;
+ use crate::mcslock::{Lock, LockNode};
+@@ -88,6 +92,7 @@ pub struct SessionInfo {
+ }
+ 
+ struct Instance {
++    view: view::Port,
+     resume: Option<ChecksumResume>,
+     principal: Principal,
+     block: Arc<[u8]>,
+@@ -142,6 +147,7 @@ impl Table {
+         let mut pids = RoaringBitmap::new();
+         pids.insert(pid);
+         let instance = Instance {
++            view: view::Port::default(),
+             principal: p,
+             block,
+             pids,
+@@ -162,6 +168,7 @@ impl Table {
+         while let Some(parent) = pending.pop() {
+             for (_, inst) in self.instances.iter_mut() {
+                 if inst.viewer == Some(parent) {
++                    inst.view.clear();
+                     pending.push(inst.principal.sid);
+                     inst.viewer = None;
+                     inst.display = None;
+@@ -174,10 +181,19 @@ impl Table {
+     fn leave(&mut self, pid: u32) {
+         let Some(i) = self.find(pid) else { return };
+         self.members.remove(pid);
++        let mut lost=None;
+         let empty = self.instances.get_mut(i).is_some_and(|inst| {
++            if inst.view.owner == Some(pid) {
++                inst.view = view::Port::default();
++                inst.viewer = None;
++                inst.display = None;
++                inst.generation = inst.generation.saturating_add(1);
++                lost=Some(inst.principal.sid);
++            }
+             inst.pids.remove(pid);
+             inst.pids.is_empty()
+         });
++        if let Some(sid)=lost {self.detach_tree(sid);}
+         if empty {
+             let inst = self.instances.take(i).expect("last session member");
+             self.detach_tree(inst.principal.sid);
+@@ -308,6 +324,7 @@ pub fn set_display(expected: SessionInfo, display: Option<DisplayMode>) -> Resul
+         _ => (),
+     }
+     target.generation = target.generation.checked_add(1).ok_or(ESTALE)?;
++    target.view.clear();
+     target.display = display;
+     target.viewer = display.map(|_| owner.sid);
+     let next = target.info();
+@@ -378,6 +395,7 @@ pub(crate) fn revoke(sel: &Selector, mut kill: impl FnMut(u64) -> Result<()>) ->
+         for (_, inst) in t.instances.iter_mut() {
+             if !inst.revoked && sel.matches(&inst.principal) {
+                 inst.revoked = true;
++                inst.view.clear();
+                 inst.display = None;
+                 inst.viewer = None;
+                 closed.push(inst.principal.sid);
+diff --git a/port/src/principal/view.rs b/port/src/principal/view.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8de2fc19ac9bfe6d6f0befb471bbc7a21abc5c08
+--- /dev/null
++++ b/port/src/principal/view.rs
+@@ -0,0 +1,137 @@
++//! Per-login rendezvous for rio. A view is scoped to the viewer's SID and a single generation.
++use super::*;
++use alloc::string::String;
++use core::fmt::Write;
++
++#[derive(Default)]
++pub(super) struct Port {
++    pub(super) owner: Option<u32>,
++    name: Option<[u8; 32]>,
++    ready: bool,
++    events: Vec<u8>,
++}
++
++impl Port {
++    pub(super) fn clear(&mut self) {
++        self.name = None;
++        self.ready = false;
++        self.events.clear();
++    }
++}
++
++fn mode(s: &Instance) -> &'static str {
++    match (s.display, s.viewer) {
++        (None, _) => "detached",
++        (Some(_), None) => "local",
++        (Some(DisplayMode::Window), _) => "window",
++        (Some(DisplayMode::Fullscreen), _) => "fullscreen",
++    }
++}
++
++pub(crate) fn read_view(buf: &mut [u8]) -> Result<u64> {
++    let pid = caller()?;
++    let node = LockNode::new();
++    let mut table = TABLE.lock(&node);
++    let login = table.active(pid)?;
++    let i = table.find(pid).ok_or(ENOSESSION)?;
++    let me = table.instances.get(i).ok_or(ENOSESSION)?;
++    if me.view.owner != Some(pid) {
++        return Err(ENOSESSION);
++    }
++    let mut out = String::new();
++    let name = me.view.name.as_ref().map(|n| core::str::from_utf8(n).unwrap()).unwrap_or("-");
++    writeln!(out, "self {} {} {name}", me.generation, mode(me)).unwrap();
++    for (_, s) in table.instances.iter() {
++        if s.viewer != Some(login.sid) || !s.visible_to(login) {
++            continue;
++        }
++        if s.view.owner.is_none() {
++            continue;
++        }
++        if out.len() + 128 > buf.len() {
++            return Err("view buffer too small");
++        }
++        out.push_str("child ");
++        for b in s.principal.sid.0 {
++            write!(out, "{b:02x}").unwrap();
++        }
++        writeln!(
++            out,
++            " {} {} {}",
++            s.generation,
++            mode(s),
++            if s.view.ready { "ready" } else { "pending" }
++        )
++        .unwrap();
++    }
++    if out.len() + me.view.events.len() > buf.len() {
++        return Err("view buffer too small");
++    }
++    let n = out.len() + me.view.events.len();
++    buf[..out.len()].copy_from_slice(out.as_bytes());
++    buf[out.len()..n].copy_from_slice(&me.view.events);
++    table.instances.get_mut(i).unwrap().view.events.clear();
++    Ok(n as u64)
++}
++
++pub(crate) fn write_view(data: &[u8]) -> Result<()> {
++    write_for(caller()?, data)
++}
++
++pub(crate) fn write_for(pid: u32, data: &[u8]) -> Result<()> {
++    if data.len() > 160 || data.iter().any(|b| !matches!(b, 32..=126)) {
++        return Err(EBADTEXT);
++    }
++    let line = core::str::from_utf8(data).map_err(|_| EBADTEXT)?;
++    let node = LockNode::new();
++    let mut table = TABLE.lock(&node);
++    let login = table.active(pid)?;
++    let i = table.find(pid).ok_or(ENOSESSION)?;
++    let me = table.instances.get_mut(i).ok_or(ENOSESSION)?;
++    if line == "serve" && me.view.owner.is_none() {
++        me.view.owner = Some(pid);
++        return Ok(());
++    }
++    if me.view.owner != Some(pid) {
++        return Err(ENOSESSION);
++    }
++    if let Some(generation) = line.strip_prefix("ready ") {
++        if me.view.name.is_none()
++            || me.viewer.is_none()
++            || generation.parse::<u64>() != Ok(me.generation)
++        {
++            return Err(ESTALE);
++        }
++        me.view.ready = true;
++        return Ok(());
++    }
++    let mut parts = line.splitn(4, ' ');
++    let action = parts.next().ok_or(EBADTEXT)?;
++    let sid = parts.next().ok_or(EBADTEXT)?.parse::<SessionId>().map_err(|_| EBADTEXT)?;
++    let generation = parts.next().ok_or(EBADTEXT)?.parse::<u64>().map_err(|_| EBADTEXT)?;
++    let event = parts.next().ok_or(EBADTEXT)?;
++    let (_, s) = table
++        .instances
++        .iter_mut()
++        .find(|(_, s)| s.principal.sid == sid && s.visible_to(login))
++        .ok_or(ENOSESSION)?;
++    if s.viewer != Some(login.sid) || s.generation != generation || s.view.owner.is_none() {
++        return Err(ESTALE);
++    }
++    if action == "offer" && s.view.name.is_none() && event.bytes().all(|c| c.is_ascii_hexdigit()) {
++        s.view.name = Some(event.as_bytes().try_into().map_err(|_| EBADTEXT)?);
++        return Ok(());
++    }
++    if action != "send"
++        || !s.view.ready
++        || !(event.starts_with("key ") || event.starts_with("mouse "))
++    {
++        return Err(EBADTEXT);
++    }
++    if s.view.events.len() + event.len() + 1 > 8192 {
++        return Err("view input full");
++    }
++    s.view.events.extend_from_slice(event.as_bytes());
++    s.view.events.push(b'\n');
++    Ok(())
++}
+diff --git a/port/src/principal_tests.rs b/port/src/principal_tests.rs
+index 88d03ba6c03b908b0c241a6eb6f1ae78c668db6f..0451404dd39d6e5c58f4c76b2ebb93fe1bd63530 100644
+--- a/port/src/principal_tests.rs
++++ b/port/src/principal_tests.rs
+@@ -270,6 +270,43 @@ fn session_id_is_mandatory_and_cannot_join_an_existing_login() {
+     reset();
+ }
+ 
++#[test]
++fn view_mailbox_requires_the_owning_compositor_and_current_generation() {
++    let _guard = ready();
++    let mut buf = [0; 512];
++    assert!(write_view(b"serve").is_err());
++    grant(42, first()).unwrap();
++    write_view(b"serve").unwrap();
++    assert!(write_view(b"serve").is_err());
++    assert!(write_view(b"publish 1 00112233445566778899aabbccddeeff").is_err());
++    let original = sessions().unwrap()[0];
++    let detached = set_display(original, None).unwrap();
++    fork(42, 43).unwrap();
++    exit(42);
++    grant(42, second()).unwrap();
++    assert!(read_view(&mut buf).is_err());
++    write_view(b"serve").unwrap();
++    let sid = "01010101010101010101010101010101";
++    let guest = sessions().unwrap().into_iter().find(|s| s.sid == detached.sid).unwrap();
++    let window = set_display(guest, Some(DisplayMode::Window)).unwrap();
++    let send = format!("send {sid} {} key 65", window.generation);
++    assert!(write_view(send.as_bytes()).is_err());
++    write_for(43, b"serve").unwrap();
++    let offer = format!("offer {sid} {} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", window.generation);
++    assert!(write_for(43, offer.as_bytes()).is_err());
++    write_view(offer.as_bytes()).unwrap();
++    assert!(write_view(send.as_bytes()).is_err());
++    write_for(43, format!("ready {}", window.generation).as_bytes()).unwrap();
++    write_view(send.as_bytes()).unwrap();
++    let len = read_view(&mut buf).unwrap() as usize;
++    assert!(std::str::from_utf8(&buf[..len]).unwrap().contains("window ready"));
++    set_display(window, None).unwrap();
++    assert!(write_view(send.as_bytes()).is_err());
++    let len = read_view(&mut buf).unwrap() as usize;
++    assert_eq!(&buf[..len], b"self 1 local -\n");
++    reset();
++}
++
+ #[test]
+ fn two_logins_share_a_cert_but_not_lifetime_or_display() {
+     let _g = ready();

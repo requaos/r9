@@ -9,6 +9,7 @@
 
 mod allocator;
 mod cache;
+mod debugflags;
 mod deviceutil;
 mod io;
 mod kmem;
@@ -380,8 +381,6 @@ pub extern "C" fn main9(dtb_va: usize) {
     // vmdebug::print_recursive_tables(RootPageTableType::Kernel);
     // vmdebug::print_recursive_tables(RootPageTableType::User);
 
-    vmdebug::print_recursive_tables(RootPageTableType::Kernel);
-
     let _b = Box::new("ddododo");
 
     println!("looping now");
@@ -584,6 +583,10 @@ pub extern "C" fn main9(dtb_va: usize) {
         #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
         {
             let bootargs = platform::bootconf::read_bootargs(&dt);
+            debugflags::arm(bootargs.as_bytes());
+            if debugflags::vm_dump() {
+                vmdebug::print_recursive_tables(RootPageTableType::Kernel);
+            }
             if port::aead_loop::maybe_start_from_cmdline(
                 core::str::from_utf8(bootargs.as_bytes()).unwrap_or(""),
             ) {
@@ -960,6 +963,11 @@ pub(crate) fn exec_prologue_with_bootargs(
     // inversion as devcons's Console::set_uart).  Before the first exec so
     // a /proc/N/note write from the very first process resolves.
     port::devproc::set_post_hook(proc::post_note);
+    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
+        noteid: proc::proc_noteid,
+        post: proc::post_note_group,
+        current: proc::current_pid,
+    });
     // devproc's proc-table hooks — the ps(1) data source
     // (the /proc root's live-pid listing + the per-pid status/args) and
     // init's #p/N/ctl "pri 10" record — and devcons's #c/pid hook (libc
@@ -972,6 +980,8 @@ pub(crate) fn exec_prologue_with_bootargs(
         set_pri: proc::proc_set_pri,
         set_private: proc::proc_set_private,
         waitstop: proc::proc_wait_stop,
+        kill: proc::proc_kill,
+        ns: proc::proc_ns,
     });
     port::devcons::set_pid_hook(proc::current_pid);
     // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
@@ -996,6 +1006,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         current: proc::current_user,
         set: proc::set_current_user,
     });
+    port::devcons::set_rename_user_hook(proc::rename_user);
     // RFNOLEGACY containment: namec asks the arch
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.
@@ -1054,6 +1065,8 @@ pub(crate) fn exec_prologue_with_bootargs(
     // and an unregistered hook is harmless (devcap records 0 ticks).
     #[cfg(dev_cap)]
     port::devcap::set_tick_hook(crate::platform::timer::ticks);
+    #[cfg(dev_cap)]
+    port::devcap::set_principal_issuer(proc::principal_issuer);
 
     // devpipe's block/wake hooks — a read on an empty pipe
     // parks the caller via the sched machinery; a write or close
@@ -1065,9 +1078,11 @@ pub(crate) fn exec_prologue_with_bootargs(
     port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
+        block_for: proc::block_for,
         wake: proc::pipe_wake,
         note_pending: proc::note_pending,
         sleep_ms: proc::kproc_sleep_ms,
+        yield_now: proc::kproc_yield,
         create: proc::kproc_create,
     });
     // Hardware CRC32C hook for swap units: enabled

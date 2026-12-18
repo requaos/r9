@@ -52,6 +52,7 @@ pub mod devpipe;
 pub mod devproc;
 #[forbid(unsafe_code)]
 pub mod proc_mig;
+#[forbid(unsafe_code)] pub mod principal;
 #[forbid(unsafe_code)]
 pub mod devsrv;
 #[forbid(unsafe_code)]
@@ -117,6 +118,8 @@ pub mod paqfs;
 #[forbid(unsafe_code)]
 pub mod pgrp;
 #[forbid(unsafe_code)]
+pub mod qlock;
+#[forbid(unsafe_code)]
 pub mod rendez;
 #[forbid(unsafe_code)]
 pub mod rfork;
@@ -173,6 +176,8 @@ mod virtio_console_tests;
 #[cfg(test)]
 mod devether_tests;
 #[cfg(test)]
+mod close_inflight_tests;
+#[cfg(test)]
 mod rx_chain_tests;
 #[cfg(test)]
 mod devip_tests;
@@ -180,6 +185,8 @@ mod devip_tests;
 mod namec_tests;
 #[cfg(test)]
 mod devcap_tests;
+#[cfg(test)]
+mod principal_tests;
 #[cfg(test)]
 mod devssl_tests;
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! `discover`'s pure core: frame validation, anti-replay, relay flooding,
 //! the 30 s / 330 s staged health machine, the Roaring CRL view, endpoint
-//! roaming and the `/srv` + `/n/dom` projections.  The shell in `main.rs`
+//! roaming and the `/srv` posting, the `/n/dom` projection and its status file.  The shell in `main.rs`
 //! owns the `#I` conversations, factotum's RPC files and `/dev/mnt/ctl`.
 //!
 //! `docs/r9-mesh-service-discovery.md` §§2–6, 8, 10.
@@ -356,6 +356,7 @@ pub enum Action {
     },
     Status {
         srv_name: String,
+        path: String,
         text: String,
     },
     Project {
@@ -489,6 +490,7 @@ impl Discovery {
                 peer.health = Health::Healthy;
                 actions.push(Action::Status {
                     srv_name: peer.srv_name.clone(),
+                    path: status_path(&peer.project_path),
                     text: status_text(Health::Healthy, 0),
                 });
                 actions.push(Action::Project {
@@ -546,6 +548,7 @@ impl Discovery {
         vec![
             Action::Status {
                 srv_name: peer.srv_name.clone(),
+                path: status_path(&peer.project_path),
                 text: status_text(Health::Healthy, 0),
             },
             Action::Project { path: peer.project_path.clone(), text: project_text(peer) },
@@ -569,6 +572,7 @@ impl Discovery {
                     peer.health = Health::Unhealthy;
                     actions.push(Action::Status {
                         srv_name: peer.srv_name.clone(),
+                        path: status_path(&peer.project_path),
                         text: status_text(Health::Unhealthy, silence),
                     });
                     actions.push(Action::SetHealth { replica: peer.replica, up: false });
@@ -648,6 +652,12 @@ pub fn srv_name(node_id: &[u8; 16], class: &str, instance: &str) -> String {
 /// The `/n/dom` projection.
 pub fn project_path(dom: &str, class: &str, instance: &str, node_id: &[u8; 16]) -> String {
     format!("/n/dom/{dom}/services/{class}/{instance}/{}", hex16(node_id))
+}
+
+/// The status file beside the projection: devsrv takes only fd numbers,
+/// so status text cannot live in `/srv`.
+pub fn status_path(project_path: &str) -> String {
+    format!("{project_path}.status")
 }
 
 /// `healthy route=…` / `unhealthy silence=…s`.
@@ -969,7 +979,12 @@ mod tests {
             instance: "compute".to_string(),
         };
         let confirmed = d.confirm_authenticated(&key, now, [0x22; 32]);
-        assert!(confirmed.iter().any(|a| matches!(a, Action::Status { .. })));
+        let project = project_path(DOM, "gpu", "compute", &NODE_A);
+        assert!(confirmed.iter().any(|a| matches!(
+            a,
+            Action::Status { path, .. }
+                if *path == format!("{project}.status") && !path.starts_with("/srv")
+        )), "{confirmed:?}");
         (d, verifier(key_from_frame()), key)
     }
 

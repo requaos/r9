@@ -427,7 +427,6 @@ use common::aead_link::{
     Stage, TestExchange, body_of as fixture_body, config_with_rekey, connect_aead,
     connect_aead_shared, connect_aead_with,
 };
-use port::chan::PAGE_LEN;
 use port::chan::msg::Msg;
 use port::chan::tlv::Exts;
 use port::chan::transport::{RekeyIncoming, is_rekey_traffic};
@@ -543,8 +542,8 @@ fn aead_negotiate_end_to_end_session() {
     assert_eq!(data, E2E_FILE_BYTES, "the sealed read returns the canned file's bytes");
     assert_eq!(
         read.body_len,
-        4 + PAGE_LEN,
-        "Rread is one padded page with the true count in its parameters (D-09, P5)"
+        4 + E2E_FILE_BYTES.len(),
+        "Rread carries only the count and useful bytes"
     );
 
     let clunked = request(

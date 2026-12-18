@@ -1,0 +1,468 @@
+use r9_desktop_config::{
+    CodecError, ColorRole, DesktopFile, DesktopSettings, ErrorCode, LaunchMeta, MAX_FILE_BYTES,
+    RawDesktopSettings, RawScrollStep, Trigger, decode, encode, validate,
+};
+
+const CLASSIC: &[u8] = include_bytes!("../fixtures/classic-default.cfg");
+const EXAMPLE: &[u8] = include_bytes!("../fixtures/example-dark.cfg");
+const LEGACY: &[u8] = include_bytes!("../fixtures/legacy.cfg");
+
+fn launch() -> LaunchMeta {
+    LaunchMeta { vdbar: true, workspaces: 4, autolaunch: vec!["acme".into()] }
+}
+
+fn file(settings: DesktopSettings) -> DesktopFile {
+    DesktopFile { launch: launch(), settings, legacy: false }
+}
+
+fn example_raw() -> RawDesktopSettings {
+    let mut r = RawDesktopSettings {
+        background_image: Some("/lib/wall/shore.png".into()),
+        background_fit: "fill".into(),
+        background_color: Some("#18252D".into()),
+        theme_preset: "dark".into(),
+        theme_border_width: 3,
+        shadow_enable: true,
+        shadow_offset_x: -3,
+        shadow_offset_y: 6,
+        shadow_radius: 10,
+        shadow_spread: 1,
+        shadow_color: "#051020CC".into(),
+        shadow_opacity: 40,
+        opacity_focused: 100,
+        opacity_unfocused: 85,
+        font_scale: 2,
+        font_line_spacing: 3,
+        font_padding: 8,
+        mouse_bindings: [
+            "ctrl+right=button2",
+            "alt+left=button3",
+            "shift+right=cut",
+            "meta+left=paste",
+            "left+right=middle",
+            "ctrl+alt+middle=button1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        scroll_lines_per_step: RawScrollStep::Int(5),
+        scroll_invert: true,
+        scroll_follows_pointer: false,
+        ..Default::default()
+    };
+    r.theme_colors.insert(ColorRole::FocusBorder, "#65D9BF".into());
+    r.theme_colors.insert(ColorRole::Cursor, "#FFCA68".into());
+    r.theme_colors.insert(ColorRole::WindowBgUnfocused, "#232830F0".into());
+    r
+}
+
+fn every_key_raw() -> RawDesktopSettings {
+    let mut r = RawDesktopSettings {
+        background_image: Some(format!("/{}", "w".repeat(1023))),
+        background_fit: "tile".into(),
+        background_color: Some("#abcdef80".into()),
+        theme_preset: "light".into(),
+        theme_border_width: 16,
+        shadow_enable: true,
+        shadow_offset_x: -128,
+        shadow_offset_y: 128,
+        shadow_radius: 64,
+        shadow_spread: 32,
+        shadow_color: "#AbCdEf80".into(),
+        shadow_opacity: 0,
+        opacity_focused: 0,
+        opacity_unfocused: 1,
+        font_source: "plan9".into(),
+        font_family: "mono".into(),
+        font_path: Some(format!("/{}.font", "f".repeat(1018))),
+        font_scale: 6,
+        font_size: 96,
+        font_line_spacing: 32,
+        font_padding: 32,
+        font_weight: "bold".into(),
+        font_antialias: true,
+        mouse_bindings: Trigger::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{t}=button{}", i % 3 + 1))
+            .collect(),
+        chord_window_ms: 250,
+        chord_slop_px: 32,
+        scroll_lines_per_step: RawScrollStep::Int(i64::MAX),
+        scroll_invert: true,
+        scroll_follows_pointer: false,
+        scroll_wheel_enable: false,
+        ..Default::default()
+    };
+    for (i, role) in ColorRole::ALL.iter().enumerate() {
+        r.theme_colors
+            .insert(*role, format!("#{:02x}{:02X}{:02x}{:02X}", i, i * 3, i * 5, 255 - i));
+    }
+    r
+}
+
+fn roundtrip(f: &DesktopFile) -> Vec<u8> {
+    let bytes = encode(f).unwrap();
+    assert_eq!(encode(f).unwrap(), bytes);
+    assert_eq!(&decode(&bytes).unwrap(), f);
+    bytes
+}
+
+fn text(f: &DesktopFile) -> String {
+    String::from_utf8(encode(f).unwrap()).unwrap()
+}
+
+#[test]
+fn defaults_match_fixture() {
+    assert_eq!(roundtrip(&file(DesktopSettings::default())), CLASSIC);
+}
+
+#[test]
+fn design_example_matches_fixture() {
+    let settings = validate(&example_raw()).unwrap();
+    assert_eq!(roundtrip(&file(settings)), EXAMPLE);
+}
+
+#[test]
+fn legacy_fixture_round_trips() {
+    let f = decode(LEGACY).unwrap();
+    assert!(f.legacy);
+    assert_eq!(f.settings, DesktopSettings::default());
+    assert_eq!(
+        f.launch,
+        LaunchMeta { vdbar: false, workspaces: 2, autolaunch: vec!["acme".into(), "stats".into()] }
+    );
+    assert_eq!(encode(&f).unwrap(), LEGACY);
+}
+
+#[test]
+fn legacy_matches_old_generator_format() {
+    let old = format!("vdbar={}\nworkspaces={}\n", true, 4u32);
+    let f = decode(old.as_bytes()).unwrap();
+    assert!(f.legacy);
+    assert!(f.launch.autolaunch.is_empty());
+    let f = decode(b"vdbar=true\nworkspaces=4\nautolaunch=100%#x\n").unwrap();
+    assert_eq!(f.launch.autolaunch, ["100%#x"]);
+    assert_eq!(encode(&f).unwrap(), b"vdbar=true\nworkspaces=4\nautolaunch=100%#x\n");
+}
+
+#[test]
+fn every_key_non_default() {
+    let settings = validate(&every_key_raw()).unwrap();
+    let f = DesktopFile {
+        launch: LaunchMeta {
+            vdbar: false,
+            workspaces: u32::MAX,
+            autolaunch: vec!["acme".into(), "".into(), "a=b".into()],
+        },
+        settings,
+        legacy: false,
+    };
+    let bytes = roundtrip(&f);
+    let s = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = s.lines().collect();
+    assert_eq!(lines.len(), 1 + 2 + 3 + 29 + 29 + 112);
+    assert!(s.contains("\ninput.scroll.linesPerStep=9223372036854775807\n"));
+    assert!(s.contains("\neffects.dropShadow.offsetX=-128\n"));
+    assert!(s.contains("\nworkspaces=4294967295\n"));
+    assert!(s.contains("\ninput.scroll.wheel.enable=false\n"));
+    assert!(s.contains("\nautolaunch=\n"));
+    assert!(s.contains("\nautolaunch=a=b\n"));
+    let keys: Vec<&str> = lines[6..6 + 58].iter().map(|l| l.split_once('=').unwrap().0).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted);
+    assert!(lines[64..].iter().all(|l| l.starts_with("input.mouse.bindings=")));
+}
+
+// 2026-12-17 amendment: optional, omitted at its default, so pre-amendment files stay valid.
+#[test]
+fn wheel_enable_is_optional_and_omitted_when_on() {
+    let on = decode(CLASSIC).unwrap();
+    assert!(on.settings.scroll.wheel_enable);
+    assert!(!text(&on).contains("wheel"));
+
+    let raw = RawDesktopSettings { scroll_wheel_enable: false, ..Default::default() };
+    let off = file(validate(&raw).unwrap());
+    let bytes = roundtrip(&off);
+    assert_eq!(
+        bytes,
+        classic_with(
+            "input.scroll.linesPerStep=1\n",
+            "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=false\n"
+        )
+    );
+    assert!(!decode(&bytes).unwrap().settings.scroll.wheel_enable);
+
+    let explicit = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=true\n",
+    );
+    let decoded = decode(&explicit).unwrap();
+    assert_eq!(decoded, on);
+    assert_eq!(encode(&decoded).unwrap(), CLASSIC);
+
+    let k = |s: &str| s.to_string();
+    let twice = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=false\ninput.scroll.wheel.enable=false\n",
+    );
+    assert_eq!(
+        decode(&twice),
+        Err(CodecError::DuplicateKey { line: 21, key: k("input.scroll.wheel.enable") })
+    );
+    let bad = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel.enable=off\n",
+    );
+    assert_eq!(
+        decode(&bad),
+        Err(CodecError::BadValue { line: 20, key: k("input.scroll.wheel.enable") })
+    );
+    let group = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\ninput.scroll.wheel=false\n",
+    );
+    assert_eq!(
+        decode(&group),
+        Err(CodecError::UnknownKey { line: 20, key: k("input.scroll.wheel") })
+    );
+}
+
+#[test]
+fn page_and_signed_offsets() {
+    let raw = RawDesktopSettings {
+        scroll_lines_per_step: RawScrollStep::Str("page".into()),
+        shadow_offset_x: -128,
+        shadow_offset_y: 0,
+        ..Default::default()
+    };
+    let f = file(validate(&raw).unwrap());
+    roundtrip(&f);
+    let t = text(&f);
+    assert!(t.contains("\ninput.scroll.linesPerStep=page\n"));
+    assert!(t.contains("\neffects.dropShadow.offsetX=-128\n"));
+    assert!(t.contains("\neffects.dropShadow.offsetY=0\n"));
+}
+
+#[test]
+fn escapes() {
+    let raw = RawDesktopSettings {
+        background_image: Some("/w/100%#=x.png".into()),
+        ..Default::default()
+    };
+    let mut f = file(validate(&raw).unwrap());
+    f.launch.autolaunch = vec![
+        "a%b".into(),
+        "t\tab".into(),
+        "l\nf".into(),
+        "c\rr".into(),
+        "d\x7fe".into(),
+        "\x01#=".into(),
+    ];
+    roundtrip(&f);
+    let t = text(&f);
+    assert!(t.contains("\nbackground.image=/w/100%25#=x.png\n"));
+    for want in ["a%25b", "t%09ab", "l%0Af", "c%0Dr", "d%7Fe", "%01#="] {
+        assert!(t.contains(&format!("\nautolaunch={want}\n")), "{want}");
+    }
+}
+
+#[test]
+fn size_boundary() {
+    let mut f = file(DesktopSettings::default());
+    f.launch.autolaunch.clear();
+    let base = encode(&f).unwrap().len();
+    let fill = MAX_FILE_BYTES - base - "autolaunch=\n".len();
+    f.launch.autolaunch = vec!["x".repeat(fill)];
+    let bytes = roundtrip(&f);
+    assert_eq!(bytes.len(), MAX_FILE_BYTES);
+    f.launch.autolaunch = vec!["x".repeat(fill + 1)];
+    assert_eq!(encode(&f), Err(CodecError::TooLarge));
+    let mut over = bytes.clone();
+    over.insert(over.len() - 1, b'x');
+    assert_eq!(over.len(), MAX_FILE_BYTES + 1);
+    assert_eq!(decode(&over), Err(CodecError::TooLarge));
+    f.launch.autolaunch = vec!["%".repeat(fill / 3 + 1)];
+    assert_eq!(encode(&f), Err(CodecError::TooLarge));
+}
+
+fn classic_with(find: &str, replace: &str) -> Vec<u8> {
+    let s = std::str::from_utf8(CLASSIC).unwrap();
+    assert!(s.contains(find), "{find}");
+    s.replacen(find, replace, 1).into_bytes()
+}
+
+#[test]
+fn decode_rejections() {
+    let k = |s: &str| s.to_string();
+    let cases: Vec<(Vec<u8>, CodecError)> = vec![
+        (
+            classic_with("acme", "ac\u{0}me")
+                .iter()
+                .map(|b| if *b == 0 { 0xFF } else { *b })
+                .collect(),
+            CodecError::InvalidUtf8,
+        ),
+        (classic_with("vdbar=true\n", "vdbar=true\r\n"), CodecError::CarriageReturn),
+        (classic_with("version=1", "version=2"), CodecError::UnsupportedVersion(k("2"))),
+        (classic_with("version=1", "version=01"), CodecError::UnsupportedVersion(k("01"))),
+        (classic_with("version=1", "version="), CodecError::UnsupportedVersion(k(""))),
+        (
+            classic_with("autolaunch=acme\n", "autolaunch=acme\n\n"),
+            CodecError::MissingEquals { line: 5 },
+        ),
+        (classic_with("autolaunch=acme\n", "autolaunch\n"), CodecError::MissingEquals { line: 4 }),
+        (classic_with("autolaunch=acme", "autolaunch=a%"), CodecError::BadEscape { line: 4 }),
+        (classic_with("autolaunch=acme", "autolaunch=a%2"), CodecError::BadEscape { line: 4 }),
+        (classic_with("autolaunch=acme", "autolaunch=a%zz"), CodecError::BadEscape { line: 4 }),
+        (classic_with("autolaunch=acme", "autolaunch=a%0a"), CodecError::BadEscape { line: 4 }),
+        (classic_with("autolaunch=acme", "autolaunch=a%41"), CodecError::BadEscape { line: 4 }),
+        (
+            classic_with("theme.preset=plan9-classic", "theme.preset=dark%"),
+            CodecError::BadEscape { line: 29 },
+        ),
+        (
+            classic_with("autolaunch=acme", "autolaunch=a\tb"),
+            CodecError::BadValue { line: 4, key: k("autolaunch") },
+        ),
+        (
+            classic_with("autolaunch=acme\n", "bogus=1\n"),
+            CodecError::UnknownKey { line: 4, key: k("bogus") },
+        ),
+        (
+            classic_with("theme.preset", "theme.colors.nope=#000000\ntheme.preset"),
+            CodecError::UnknownKey { line: 29, key: k("theme.colors.nope") },
+        ),
+        (
+            classic_with("theme.preset", "Theme.preset"),
+            CodecError::UnknownKey { line: 29, key: k("Theme.preset") },
+        ),
+        (
+            classic_with(
+                "theme.preset=plan9-classic",
+                "theme.preset=plan9-classic\ntheme.preset=dark",
+            ),
+            CodecError::DuplicateKey { line: 30, key: k("theme.preset") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=4\nvdbar=true"),
+            CodecError::DuplicateKey { line: 4, key: k("vdbar") },
+        ),
+        (
+            classic_with("autolaunch=acme", "version=1"),
+            CodecError::DuplicateKey { line: 4, key: k("version") },
+        ),
+        (b"version=1\n".to_vec(), CodecError::MissingKey("vdbar")),
+        (classic_with("theme.preset=plan9-classic\n", ""), CodecError::MissingKey("theme.preset")),
+        (classic_with("background.fit=cover\n", ""), CodecError::MissingKey("background.fit")),
+        (classic_with("workspaces=4\n", ""), CodecError::MissingKey("workspaces")),
+        (
+            classic_with("vdbar=true", "vdbar=yes"),
+            CodecError::BadValue { line: 2, key: k("vdbar") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=-1"),
+            CodecError::BadValue { line: 3, key: k("workspaces") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=04"),
+            CodecError::BadValue { line: 3, key: k("workspaces") },
+        ),
+        (
+            classic_with("workspaces=4", "workspaces=4294967296"),
+            CodecError::BadValue { line: 3, key: k("workspaces") },
+        ),
+        (
+            classic_with("offsetX=4", "offsetX=+4"),
+            CodecError::BadValue { line: 8, key: k("effects.dropShadow.offsetX") },
+        ),
+        (
+            classic_with("offsetX=4", "offsetX=-0"),
+            CodecError::BadValue { line: 8, key: k("effects.dropShadow.offsetX") },
+        ),
+        (
+            classic_with("offsetX=4", "offsetX=99999999999999999999"),
+            CodecError::BadValue { line: 8, key: k("effects.dropShadow.offsetX") },
+        ),
+        (
+            classic_with("enable=false", "enable=FALSE"),
+            CodecError::BadValue { line: 7, key: k("effects.dropShadow.enable") },
+        ),
+    ];
+    for (i, (bytes, want)) in cases.into_iter().enumerate() {
+        assert_eq!(decode(&bytes), Err(want), "case {i}: {:?}", String::from_utf8_lossy(&bytes));
+    }
+}
+
+#[test]
+fn decoded_values_are_validated() {
+    let invalid = |find: &str, replace: &str, code: ErrorCode, path: &str| match decode(
+        &classic_with(find, replace),
+    ) {
+        Err(CodecError::Invalid(e)) => assert_eq!((e.code, e.path.as_str()), (code, path)),
+        other => panic!("{other:?}"),
+    };
+    invalid("borderWidth=4", "borderWidth=17", ErrorCode::Border, "theme.borderWidth");
+    invalid("linesPerStep=1", "linesPerStep=0", ErrorCode::Scroll, "input.scroll.linesPerStep");
+    invalid("linesPerStep=1", "linesPerStep=Page", ErrorCode::Scroll, "input.scroll.linesPerStep");
+    invalid("fit=cover", "fit=zoom", ErrorCode::Fit, "background.fit");
+    invalid(
+        "theme.preset=plan9-classic",
+        "theme.preset=plan9-classic\ninput.mouse.bindings=left=button1\ninput.mouse.bindings=left=button2",
+        ErrorCode::BindingConflict,
+        "input.mouse.bindings[1]",
+    );
+    invalid(
+        "background.fit=cover",
+        "background.fit=cover\nbackground.image=/a/%0A",
+        ErrorCode::Path,
+        "background.image",
+    );
+}
+
+#[test]
+fn legacy_rejections() {
+    assert_eq!(
+        decode(b"vdbar=true\nworkspaces=4\nbackground.fit=cover\n"),
+        Err(CodecError::UnknownKey { line: 3, key: "background.fit".into() })
+    );
+    assert_eq!(
+        decode(b"vdbar=true\nworkspaces=4\nversion=1\n"),
+        Err(CodecError::UnknownKey { line: 3, key: "version".into() })
+    );
+    assert_eq!(decode(b"vdbar=true\n"), Err(CodecError::MissingKey("workspaces")));
+    assert_eq!(decode(b""), Err(CodecError::MissingKey("vdbar")));
+    assert_eq!(
+        decode(b"vdbar=true\nvdbar=false\nworkspaces=4\n"),
+        Err(CodecError::DuplicateKey { line: 2, key: "vdbar".into() })
+    );
+}
+
+#[test]
+fn encode_rejections() {
+    let mut bad = DesktopSettings::default();
+    bad.theme.border_width = 99;
+    match encode(&file(bad)) {
+        Err(CodecError::Invalid(e)) => assert_eq!(e.path, "theme.borderWidth"),
+        other => panic!("{other:?}"),
+    }
+    let customized = DesktopFile { legacy: true, ..file(validate(&example_raw()).unwrap()) };
+    assert_eq!(encode(&customized), Err(CodecError::LegacyCustomized));
+    let mut ctl = DesktopFile { legacy: true, ..file(DesktopSettings::default()) };
+    ctl.launch.autolaunch = vec!["ok".into(), "a\nb".into()];
+    assert_eq!(encode(&ctl), Err(CodecError::BadValue { line: 4, key: "autolaunch".into() }));
+}
+
+#[test]
+fn missing_final_newline_is_accepted() {
+    let f = decode(&CLASSIC[..CLASSIC.len() - 1]).unwrap();
+    assert_eq!(encode(&f).unwrap(), CLASSIC);
+}
+
+#[test]
+fn errors_display() {
+    for e in [CodecError::TooLarge, CodecError::MissingKey("vdbar"), CodecError::LegacyCustomized] {
+        assert!(!e.to_string().is_empty());
+    }
+}

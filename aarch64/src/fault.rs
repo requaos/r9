@@ -422,8 +422,11 @@ fn page_in_bulkpage(
     Ok(())
 }
 
-/// A page-in's evidence marker (exec-profile proof of demand paging).
+/// A page-in's trace line, printed only under `debug=fault`.
 fn mark_page_in(kind: SegKind, page_va: usize) {
+    if !crate::debugflags::fault_trace() {
+        return;
+    }
     match kind {
         SegKind::Text => println!("fault: text page-in va={page_va:#x}"),
         SegKind::Rodata => println!("fault: rodata page-in va={page_va:#x}"),
@@ -679,6 +682,7 @@ fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), 
         map_active_user(page_va, entry.with_phys_addr(pa))?;
     }
     match kind {
+        _ if !crate::debugflags::fault_trace() => {}
         SegKind::Stack => println!("fault: stack growth va={page_va:#x}"),
         SegKind::Bss => println!("fault: bss page-in va={page_va:#x}"),
         _ => println!("fault: zero page-in va={page_va:#x}"),

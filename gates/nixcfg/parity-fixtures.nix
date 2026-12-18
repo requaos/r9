@@ -17,6 +17,20 @@ let
     "fleet-acme/venti01.nix"
     "fleet-acme/cpu01.nix"
     "fleet-acme/enroll01.nix"
+    "valid-desktop-explicit-defaults.nix"
+    "valid-desktop-disabled-custom.nix"
+    "valid-desktop-preset-dark.nix"
+    "valid-desktop-preset-light.nix"
+    "valid-desktop-colors-all.nix"
+    "valid-desktop-bounds-min.nix"
+    "valid-desktop-bounds-max.nix"
+    "valid-desktop-font-size-min.nix"
+    "valid-desktop-long-paths.nix"
+    "valid-desktop-plan9-font.nix"
+    "valid-desktop-bindings-aliases.nix"
+    "valid-desktop-bindings-112.nix"
+    "valid-desktop-merge.nix"
+    "valid-desktop-wheel-off.nix"
   ];
 
   negative = {
@@ -32,7 +46,104 @@ let
     "invalid-fossil-partition.nix" = "E_FOSSIL_MISSING_PARTITION";
     "invalid-dmz-mode.nix" = "E_DMZ_REQUIRES_SUBORDINATE_MODE";
     "invalid-argv-limit.nix" = "E_ARGV_LIMIT_128B";
+    "invalid-desktop-image-relative.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-root.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-dotdot.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-dot.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-empty-component.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-trailing-slash.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-control.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-image-1025.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-fit.nix" = "E_DESKTOP_FIT";
+    "invalid-desktop-fit-case.nix" = "E_DESKTOP_FIT";
+    "invalid-desktop-bg-color.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-preset.nix" = "E_DESKTOP_PRESET";
+    "invalid-desktop-role-color-7.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-role-color-name.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-role-color-nonhex.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-border-17.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-border-negative.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-shadow-offset-129.nix" = "E_DESKTOP_SHADOW";
+    "invalid-desktop-shadow-offset-y-129.nix" = "E_DESKTOP_SHADOW";
+    "invalid-desktop-shadow-radius-65.nix" = "E_DESKTOP_SHADOW";
+    "invalid-desktop-shadow-spread-33.nix" = "E_DESKTOP_SHADOW";
+    "invalid-desktop-shadow-color.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-shadow-opacity-101.nix" = "E_DESKTOP_OPACITY";
+    "invalid-desktop-window-opacity.nix" = "E_DESKTOP_OPACITY";
+    "invalid-desktop-font-source.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-font-family.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-font-builtin-path.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-font-plan9-null.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-font-plan9-suffix.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-font-size-5.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-font-size-97.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-font-scale-0.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-font-scale-7.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-font-line-spacing-33.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-font-padding-negative.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-font-weight.nix" = "E_DESKTOP_FONT_WEIGHT";
+    "invalid-desktop-binding-order.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-wheel.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-repeat.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-target-order.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-uppercase.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-no-equals.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-no-button.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-empty-target.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-whitespace.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-double-equals.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-binding-duplicate.nix" = "E_DESKTOP_BINDING_CONFLICT";
+    "invalid-desktop-binding-conflict.nix" = "E_DESKTOP_BINDING_CONFLICT";
+    "invalid-desktop-binding-113.nix" = "E_DESKTOP_BINDING_CONFLICT";
+    "invalid-desktop-chord-window-251.nix" = "E_DESKTOP_CHORD_TIMING";
+    "invalid-desktop-chord-slop-33.nix" = "E_DESKTOP_CHORD_TIMING";
+    "invalid-desktop-scroll-zero.nix" = "E_DESKTOP_SCROLL";
+    "invalid-desktop-scroll-negative.nix" = "E_DESKTOP_SCROLL";
+    "invalid-desktop-scroll-string.nix" = "E_DESKTOP_SCROLL";
+    "invalid-desktop-disabled.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-first-all.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-first-fit-color.nix" = "E_DESKTOP_FIT";
+    "invalid-desktop-first-bgcolor-preset.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-first-preset-role.nix" = "E_DESKTOP_PRESET";
+    "invalid-desktop-first-role-border.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-first-border-shadow.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-first-shadow-color.nix" = "E_DESKTOP_SHADOW";
+    "invalid-desktop-first-shadow-color-opacity.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-first-opacity-font.nix" = "E_DESKTOP_OPACITY";
+    "invalid-desktop-first-family-path.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-first-path-builtin.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-first-plan9-null-metrics.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-first-suffix-metrics.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-first-metrics-weight.nix" = "E_DESKTOP_FONT_METRICS";
+    "invalid-desktop-first-weight-binding.nix" = "E_DESKTOP_FONT_WEIGHT";
+    "invalid-desktop-first-syntax-duplicate.nix" = "E_DESKTOP_BINDING";
+    "invalid-desktop-first-conflict-chord.nix" = "E_DESKTOP_BINDING_CONFLICT";
+    "invalid-desktop-first-chord-scroll.nix" = "E_DESKTOP_CHORD_TIMING";
   };
+
+  # Native type / unknown-option rejections: never coded, never in `negative`.
+  isolated = [
+    "isolated/type-border-string.nix"
+    "isolated/type-color-int.nix"
+    "isolated/type-bindings-string.nix"
+    "isolated/type-scroll-bool.nix"
+    "isolated/type-wheel-enable-string.nix"
+    "isolated/type-shadow-enable-string.nix"
+    "isolated/type-image-path-literal.nix"
+    "isolated/unknown-background-key.nix"
+    "isolated/unknown-theme-key.nix"
+    "isolated/unknown-color-role.nix"
+    "isolated/unknown-shadow-key.nix"
+    "isolated/unknown-font-key.nix"
+    "isolated/unknown-input-key.nix"
+    "isolated/unknown-scroll-key.nix"
+    "isolated/unknown-wheel-key.nix"
+    "isolated/unknown-desktop-key.nix"
+    "isolated/unknown-shadow-key-false-mkif.nix"
+    "isolated/unknown-theme-key-false-mkif.nix"
+    "isolated/unknown-color-role-false-mkif.nix"
+    "isolated/unknown-theme-key-false-ancestor-mkif.nix"
+  ];
 
   fleetNodes = import ./fixtures/fleet-acme;
 
@@ -67,6 +178,23 @@ let
       })
       (builtins.attrNames negative));
   };
+
+  # `codes` is null when the assertions themselves cannot be forced.
+  isolatedFor = arch: builtins.listToAttrs (map
+    (name: {
+      inherit name;
+      value =
+        let
+          spec = builtins.tryEval (builtins.deepSeq (evalNode arch name).spec true);
+          codes = builtins.tryEval
+            (let value = negativeCodes arch name; in builtins.deepSeq value value);
+        in
+        {
+          inherit (spec) success;
+          codes = if codes.success then codes.value else null;
+        };
+    })
+    isolated);
 
   fleetFor = arch: fleetLib.evalR9Fleet {
     domain = "acme.r9";
@@ -223,5 +351,7 @@ let
 
 in
 {
-  inherit positive negative fleetNodes evalNode negativeCodes matrixFor fleetFor fleetNegativeFor;
+  inherit positive negative isolated fleetNodes evalNode negativeCodes matrixFor isolatedFor
+    fleetFor fleetNegativeFor;
+  registry = { inherit positive negative isolated; };
 }

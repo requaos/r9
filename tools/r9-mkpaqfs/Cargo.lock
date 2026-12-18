@@ -138,6 +138,7 @@ dependencies = [
  "blake3",
  "chacha20",
  "curve25519-dalek",
+ "ds",
  "ed25519-dalek",
  "hkdf",
  "hmac",
@@ -401,6 +402,8 @@ dependencies = [
  "crypto",
  "ds",
  "miniz_oxide",
+ "r9-identity-store",
+ "r9-identity-transport",
  "r9-rbac",
  "smoltcp",
  "zeroize",
@@ -429,6 +432,18 @@ name = "r9-9p"
 version = "0.1.0"
 
 [[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
+]
+
+[[package]]
+name = "r9-identity-transport"
+version = "0.1.0"
+
+[[package]]
 name = "r9-mkpaqfs"
 version = "0.1.0"
 dependencies = [
@@ -446,6 +461,7 @@ name = "r9-rbac"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
 ]
 
 [[package]]

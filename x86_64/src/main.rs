@@ -10,6 +10,7 @@ mod allocator;
 mod cache;
 mod cpu;
 mod dat;
+mod debugflags;
 mod directmap;
 mod entropy;
 mod kstack;
@@ -244,8 +245,10 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     print_directmap_info();
     #[cfg(not(test))]
     print_kstack_info();
-    // The demand pager's per-fault trace, only when asked for.
-    proc::fault::set_trace(boot_token(facts.cmdline(), b"faulttrace"));
+    // The demand pager's per-fault trace, the idle autopsy and the process trace, only when asked for.
+    let debug = debugflags::parse(facts.cmdline());
+    proc::fault::set_trace(debug.fault || boot_token(facts.cmdline(), b"faulttrace"));
+    debugflags::arm(debug);
 
     // Select the FP save format before self-test and AP startup. Each AP applies
     // the BSP's XSAVE/XCR0 selection, with FXSAVE as the fallback.
@@ -821,6 +824,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // device (port can't see PROC_TABLE; the devcons set_uart
     // dependency-inversion shape).
     port::devproc::set_post_hook(proc::post_note);
+    port::devproc::set_note_group_hooks(port::devproc::NoteGroupHooks {
+        noteid: proc::proc_noteid,
+        post: proc::post_note_group,
+        current: proc::current_pid,
+    });
     // devproc's proc-table hooks (ps(1)'s data source + init's
     // #p/N/ctl "pri" record) and devcons's #c/pid hook (getpid).
     port::devproc::set_proc_hooks(port::devproc::ProcHooks {
@@ -829,6 +837,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         set_pri: proc::proc_set_pri,
         set_private: proc::proc_set_private,
         waitstop: proc::proc_wait_stop,
+        kill: proc::proc_kill,
+        ns: proc::proc_ns,
     });
     port::devcons::set_pid_hook(proc::current_pid);
     // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
@@ -851,6 +861,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         current: proc::current_user,
         set: proc::set_current_user,
     });
+    port::devcons::set_rename_user_hook(proc::rename_user);
     // RFNOLEGACY containment: namec asks the arch
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.
@@ -909,14 +920,18 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // ever reads it, and even there the value is dead state kept honest.
     #[cfg(dev_cap)]
     port::devcap::set_tick_hook(platform::timer::ticks);
+    #[cfg(dev_cap)]
+    port::devcap::set_principal_issuer(proc::principal_issuer);
     // Unified kproc + block/wake hook registry:
     // kernel workers (pager) and devpipe share this single arch registration.
     port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
+        block_for: proc::block_for,
         wake: proc::pipe_wake,
         note_pending: proc::note_pending,
         sleep_ms: proc::kproc_sleep_ms,
+        yield_now: proc::kproc_yield,
         create: proc::kproc_create,
     });
     // Hardware CRC32C hook for swap units: enabled

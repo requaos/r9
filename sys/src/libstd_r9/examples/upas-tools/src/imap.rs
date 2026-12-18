@@ -56,11 +56,42 @@ pub enum ImapState {
     Logout,
 }
 
+/// A refused LOGIN: an optional untagged `* NO [ALERT]` line and the
+/// tagged NO text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub alert: Option<String>,
+    pub text: String,
+}
+
+impl Refusal {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { alert: None, text: text.into() }
+    }
+}
+
+/// The mailboxes of a logged-in user.
+pub type Mailboxes = BTreeMap<String, Vec<ImapMessage>>;
+
+/// How LOGIN is checked (Harvey imap4d loginCmd).  On success the process
+/// has become the user and their mailboxes come back.
+pub trait ImapAuth {
+    fn login(&mut self, user: &str, password: &str) -> Result<Mailboxes, Refusal>;
+}
+
+/// Harvey's default: LOGIN is refused without -c or -p.
+#[derive(Debug, Default)]
+pub struct NoPlaintext;
+
+impl ImapAuth for NoPlaintext {
+    fn login(&mut self, _user: &str, _password: &str) -> Result<Mailboxes, Refusal> {
+        Err(Refusal::new("LOGIN plaintext passwords disallowed"))
+    }
+}
+
 /// An IMAP server conversation.
-#[derive(Clone, Debug)]
 pub struct ImapServer {
-    user: String,
-    password: String,
+    auth: Box<dyn ImapAuth>,
     state: ImapState,
     mailboxes: BTreeMap<String, Vec<ImapMessage>>,
     selected: Option<String>,
@@ -77,17 +108,12 @@ struct PendingAppend {
 }
 
 impl ImapServer {
-    /// A server with an account and a set of mailboxes.  The inbox always
-    /// exists.
-    pub fn new(
-        user: impl Into<String>,
-        password: impl Into<String>,
-        mut mailboxes: BTreeMap<String, Vec<ImapMessage>>,
-    ) -> Self {
-        mailboxes.entry(String::from("INBOX")).or_default();
+    /// A server that has not logged anyone in; `auth` checks LOGIN.
+    pub fn new(auth: Box<dyn ImapAuth>) -> Self {
+        let mut mailboxes = BTreeMap::new();
+        mailboxes.insert(String::from("INBOX"), Vec::new());
         Self {
-            user: user.into(),
-            password: password.into(),
+            auth,
             state: ImapState::NotAuthenticated,
             mailboxes,
             selected: None,
@@ -96,31 +122,31 @@ impl ImapServer {
         }
     }
 
-    /// Load the account's mailboxes from a store.
-    pub fn from_store<S: MailStore>(
-        user: impl Into<String>,
-        password: impl Into<String>,
-        store: &mut S,
-    ) -> io::Result<Self> {
+    /// `-a`: the caller is already authenticated (imap4d.c preauth).
+    pub fn preauth(mut mailboxes: Mailboxes) -> Self {
+        let mut server = Self::new(Box::new(NoPlaintext));
+        mailboxes.entry(String::from("INBOX")).or_default();
+        server.mailboxes = mailboxes;
+        server.state = ImapState::Authenticated;
+        server
+    }
+
+    /// Load every mailbox of a store.
+    pub fn load_store<S: MailStore>(store: &mut S) -> io::Result<Mailboxes> {
         let mut mailboxes = BTreeMap::new();
         for mailbox in store.mailboxes()? {
             let messages = store.messages(&mailbox)?.iter().map(ImapMessage::from_stored).collect();
             mailboxes.insert(mailbox, messages);
         }
-        Ok(Self::new(user, password, mailboxes))
+        Ok(mailboxes)
     }
 
     /// Load one mailbox as INBOX.
-    pub fn from_store_inbox<S: MailStore>(
-        user: impl Into<String>,
-        password: impl Into<String>,
-        store: &mut S,
-        mailbox: &str,
-    ) -> io::Result<Self> {
+    pub fn load_inbox<S: MailStore>(store: &mut S, mailbox: &str) -> io::Result<Mailboxes> {
         let mut mailboxes = BTreeMap::new();
         let messages = store.messages(mailbox)?.iter().map(ImapMessage::from_stored).collect();
         mailboxes.insert(String::from("INBOX"), messages);
-        Ok(Self::new(user, password, mailboxes))
+        Ok(mailboxes)
     }
 
     /// The current state.
@@ -213,7 +239,7 @@ impl ImapServer {
                 self.state = ImapState::Logout;
                 ImapStatus::Ok(String::from("LOGOUT completed"))
             }
-            (ImapState::NotAuthenticated, "LOGIN") => self.login(args),
+            (ImapState::NotAuthenticated, "LOGIN") => self.login(args, replies),
             (ImapState::NotAuthenticated, _) => ImapStatus::Bad(String::from("authenticate first")),
             (_, "SELECT") => self.select(args, false, replies),
             (_, "EXAMINE") => self.select(args, true, replies),
@@ -253,16 +279,24 @@ impl ImapServer {
         }
     }
 
-    fn login(&mut self, args: &str) -> ImapStatus {
+    fn login(&mut self, args: &str, replies: &mut Vec<String>) -> ImapStatus {
         let fields = split_args(args);
         if fields.len() < 2 {
             return ImapStatus::Bad(String::from("LOGIN needs a user and a password"));
         }
-        if fields[0].eq_ignore_ascii_case(&self.user) && fields[1] == self.password {
-            self.state = ImapState::Authenticated;
-            ImapStatus::Ok(String::from("LOGIN completed"))
-        } else {
-            ImapStatus::No(String::from("authentication failed"))
+        match self.auth.login(&fields[0], &fields[1]) {
+            Ok(mut mailboxes) => {
+                mailboxes.entry(String::from("INBOX")).or_default();
+                self.mailboxes = mailboxes;
+                self.state = ImapState::Authenticated;
+                ImapStatus::Ok(String::from("LOGIN succeeded"))
+            }
+            Err(refusal) => {
+                if let Some(alert) = refusal.alert {
+                    replies.push(format!("* NO [ALERT] {alert}"));
+                }
+                ImapStatus::No(refusal.text)
+            }
         }
     }
 
@@ -926,7 +960,11 @@ pub fn serve<R: BufRead, W: Write, S: MailStore>(
     _store: &mut S,
     _mailbox: &str,
 ) -> io::Result<()> {
-    writeln!(writer, "* OK r9 IMAP4rev1 ready\r")?;
+    if server.state() == ImapState::Authenticated {
+        writeln!(writer, "* PREAUTH r9 IMAP4rev1 server ready, user authenticated\r")?;
+    } else {
+        writeln!(writer, "* OK r9 IMAP4rev1 ready\r")?;
+    }
     writer.flush()?;
     loop {
         if let Some(length) = server.pending_literal() {
@@ -959,6 +997,29 @@ pub fn serve<R: BufRead, W: Write, S: MailStore>(
 mod tests {
     use super::*;
 
+    /// A test-only account; imap4d itself never checks a fixed password.
+    struct OneAccount {
+        user: &'static str,
+        password: &'static str,
+        boxes: Option<Mailboxes>,
+    }
+
+    impl OneAccount {
+        fn new(user: &'static str, password: &'static str, boxes: Mailboxes) -> Self {
+            Self { user, password, boxes: Some(boxes) }
+        }
+    }
+
+    impl ImapAuth for OneAccount {
+        fn login(&mut self, user: &str, password: &str) -> Result<Mailboxes, Refusal> {
+            if user == self.user && password == self.password {
+                self.boxes.take().ok_or_else(|| Refusal::new("used"))
+            } else {
+                Err(Refusal::new("LOGIN failed check"))
+            }
+        }
+    }
+
     fn server() -> ImapServer {
         let inbox = vec![
             ImapMessage {
@@ -977,7 +1038,7 @@ mod tests {
         let mut boxes = BTreeMap::new();
         boxes.insert(String::from("INBOX"), inbox);
         boxes.insert(String::from("Archive"), Vec::new());
-        ImapServer::new("glenda", "secret", boxes)
+        ImapServer::new(Box::new(OneAccount::new("glenda", "secret", boxes)))
     }
 
     fn login(server: &mut ImapServer) {
@@ -1102,7 +1163,7 @@ mod tests {
             .collect();
         let mut boxes = BTreeMap::new();
         boxes.insert(String::from("INBOX"), inbox);
-        let mut server = ImapServer::new("glenda", "secret", boxes);
+        let mut server = ImapServer::new(Box::new(OneAccount::new("glenda", "secret", boxes)));
         login(&mut server);
 
         // 1. EXAMINE is read-only: STORE and EXPUNGE must be refused.

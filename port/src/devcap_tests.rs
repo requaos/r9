@@ -42,12 +42,13 @@ use crate::hmacsha1;
 // registration for this binary (its Once); devcap pins borrow it.
 // ---------------------------------------------------------------------------
 
-fn ready() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn ready() -> std::sync::MutexGuard<'static, ()> {
     let g = devcons::tests::seam_guard();
     devcons::tests::install_user_hooks_once();
     devcons::tests::set_stub_user(b"glenda");
     devcons::tests::clear_stub_hostowner();
     devcap::install_test_state();
+    crate::principal::reset();
     g
 }
 

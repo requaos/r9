@@ -42,7 +42,7 @@ fn parse_packets(buf: &[u8]) -> Vec<Packet> {
         let len = match op {
             b'b' => 51,
             b'f' => 5,
-            b'd' => 37,
+            b'd' => 45,
             b'v' => 1,
             b'y' => {
                 let x0 = i32::from_le_bytes(buf[pos + 5..pos + 9].try_into().unwrap());
@@ -105,6 +105,7 @@ fn qr_draw_paints_a_real_r9qr1_invite_with_b_y_d_v() {
         domain: "lab.r9",
         user: "larry-phone",
         principal_uid: 1001,
+        role: "user",
         groups_mask: 0x05,
         issuer_allowed_groups: 0x2F,
         ttl_secs: 300,
@@ -138,12 +139,12 @@ fn qr_draw_paints_a_real_r9qr1_invite_with_b_y_d_v() {
     let qr_alloc = packets
         .iter()
         .find(|packet| {
-            packet.op == b'b' && rect_at(&bytes[packet.start..packet.end], 19) == layout.image_rect
+            packet.op == b'b' && rect_at(&bytes[packet.start..packet.end], 15) == layout.image_rect
         })
         .expect("QR allocation");
     let alloc = &bytes[qr_alloc.start..qr_alloc.end];
-    assert_eq!(u32_from(&alloc[14..18]), 0x4444);
-    assert_eq!(alloc[18], 0);
+    assert_eq!(u32_from(&alloc[10..14]), 0x0818_2848, "r8g8b8a8");
+    assert_eq!(alloc[14], 0);
     assert_eq!(u32_from(&alloc[47..51]), Color::WHITE.0);
     let image_id = u32_from(&alloc[1..5]);
     let first_y = packets
@@ -179,7 +180,7 @@ fn qr_draw_paints_a_real_r9qr1_invite_with_b_y_d_v() {
         let r = layout.image_module_rect(mx, my);
         let index = ((r.min.y * side + r.min.x) * 4) as usize;
         let expected =
-            if qr.get(mx, my) { [0x00, 0x00, 0x00, 0xFF] } else { [0xFF, 0xFF, 0xFF, 0xFF] };
+            if qr.get(mx, my) { [0xFF, 0x00, 0x00, 0x00] } else { [0xFF, 0xFF, 0xFF, 0xFF] };
         assert_eq!(&pixels[index..index + 4], &expected, "module ({mx},{my})");
         assert_eq!(layout.module_rect(mx, my).dx(), layout.scale);
     }

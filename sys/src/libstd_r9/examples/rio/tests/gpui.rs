@@ -50,6 +50,45 @@ fn scene_draws_windows_borders_focus_and_the_vdbar() {
 }
 
 #[test]
+fn unconfigured_constructor_keeps_the_legacy_fixture() {
+    type Row = ((i32, i32, i32, i32), u32, u32, f32, f32);
+    const FIXTURE: [Row; 9] = [
+        ((0, 0, 1280, 800), 0x5B6E8CFF, 0x00000000, 0.0, 0.0),
+        ((40, 40, 640, 500), 0x2E7D32FF, 0x2E7D32FF, 4.0, 0.0),
+        ((44, 44, 636, 66), 0xD6D6D6FF, 0x00000000, 0.0, 0.0),
+        ((44, 66, 636, 496), 0xFFFFFFFF, 0x00000000, 0.0, 0.0),
+        ((52, 52, 628, 56), 0x0F766EFF, 0x00000000, 0.0, 0.0),
+        ((0, 774, 1280, 800), 0x1F2938FF, 0x00000000, 0.0, 0.0),
+        ((4, 778, 1276, 796), 0x2E7D32FF, 0x00000000, 0.0, 4.0),
+        ((12, 786, 36, 790), 0xFFFFFFFF, 0x00000000, 0.0, 0.0),
+        ((1260, 784, 1270, 794), 0x0B1220FF, 0x00000000, 0.0, 0.0),
+    ];
+    let mut wm = WindowManager::new(Rectangle::from_coords(0, 0, 1280, 800));
+    wm.alloc_window("acme", "-r 40 40 640 500");
+    let compositor = GpuiCompositor::new(wm.screen());
+    assert_eq!(compositor.capabilities(), r9_gpui::presenter::PresenterCapabilities::NONE);
+    let frame = compositor.build_frame(&wm);
+    let rows: Vec<Row> = frame
+        .scene
+        .primitives()
+        .iter()
+        .map(|p| match p {
+            ScenePrimitive::Quad(q) => (
+                (q.bounds.min.x, q.bounds.min.y, q.bounds.max.x, q.bounds.max.y),
+                q.background.0,
+                q.border.0,
+                q.border_widths[0],
+                q.corner_radii[0],
+            ),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(rows, FIXTURE);
+    assert!(frame.diagnostics.is_empty());
+    assert!(!frame.alpha_capable);
+}
+
+#[test]
 fn external_venus_surfaces_keep_their_gpu_resource_id() {
     let mut wm = manager();
     wm.window_mut(2).unwrap().bind_gpu(0xDEAD_BEEF, 640, 480);

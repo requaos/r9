@@ -11,11 +11,9 @@
 //! (T-04-14).
 //!
 //! This module handles body layout, leaving dispatch to the endpoints.
-//! The three data messages
-//! (`Twrite`, `Rread`, `Rstream`) carry the D-09 two-part body: a parameter
-//! block, then file data padded with zeros to a whole number of
-//! [`PAGE_LEN`](super::PAGE_LEN)-byte pages, with the true length in the
-//! parameters.  Parameters encrypt from ChaCha20 block counter 0 and data page
+//! `Rread`, `Twrite`, `Tstream` and `Rstream` carry a parameter block
+//! followed by exactly the useful data. A read request has no data tail.
+//! Parameters encrypt from ChaCha20 block counter 0 and data chunk
 //! `i` from `1 + 64 * i` (P5); every parameter block fits one 64-byte block.
 
 use alloc::vec::Vec;
@@ -489,9 +487,9 @@ fn qid_eq(a: &Qid, b: &Qid) -> bool {
 /// The parameter/data split of a D-09 data-message body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataLayout {
-    /// The number of leading parameter bytes before the page-aligned data.
+    /// The number of leading parameter bytes before the data.
     pub params_len: usize,
-    /// The number of whole [`PAGE_LEN`](super::PAGE_LEN)-byte data pages.
+    /// Local pages required, including a possible short last chunk.
     pub pages: usize,
 }
 
@@ -501,27 +499,35 @@ pub struct DataLayout {
 /// The transport uses this to place the keystream (parameters from block
 /// counter 0, page `i` from `1 + 64 * i`).
 pub fn data_layout(typ: u8, body: &[u8]) -> Option<DataLayout> {
-    let params_len = match typ {
+    let params_len = prefix_len(typ)?;
+    let data_len = body.len().saturating_sub(params_len);
+    Some(DataLayout { params_len, pages: data_len.div_ceil(PAGE_LEN) })
+}
+
+pub(super) fn prefix_len(typ: u8) -> Option<usize> {
+    Some(match typ {
         wire::TWRITE => 16,
+        wire::TSTREAM => 28,
         wire::RREAD => 4,
         wire::RSTREAM => 16,
         _ => return None,
-    };
-    let data_len = body.len().saturating_sub(params_len);
-    Some(DataLayout {
-        params_len,
-        pages: data_len / PAGE_LEN,
     })
 }
 
-/// Whether a sealed body uses the `PAGE_ALIGNED` data layout.  A volatile
-/// `EXT_QID_VOLATILITY` class forces the unpadded form even when the body
-/// carries data (RFC §6.2, §7).
+/// Layout eligibility only: independent of lane, file offset and tail length.
 pub fn page_aligned(typ: u8, body: &[u8], exts: &crate::chan::tlv::Exts<'_>) -> bool {
-    if exts.qid_volatility.is_some_and(|value| value.class == 0x80) {
-        return false;
-    }
-    data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len())
+    eligible(typ, body.len(), exts)
+}
+
+fn eligible(typ: u8, len: usize, exts: &crate::chan::tlv::Exts<'_>) -> bool {
+    exts.qid_volatility.is_none_or(|value| value.class != 0x80)
+        && prefix_len(typ).is_some_and(|prefix| prefix < len)
+}
+
+pub(super) fn layout_matches(
+    header: &wire::Header, body_len: usize, exts: &crate::chan::tlv::Exts<'_>,
+) -> bool {
+    wire::FrameFlags::is_page_aligned(header.flags) == eligible(header.typ, body_len, exts)
 }
 
 /// The registry opcode for a message.
@@ -682,13 +688,13 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
         }
         Msg::Rread { data } => {
             p32(out, data_count(data.len())?);
-            write_padded(out, data);
+            out.extend_from_slice(data);
         }
         Msg::Twrite { fid, offset, data } => {
             p32(out, *fid);
             p64(out, *offset);
             p32(out, data_count(data.len())?);
-            write_padded(out, data);
+            out.extend_from_slice(data);
         }
         Msg::Rwrite { count } => p32(out, *count),
         Msg::Tclunk { fid } => p32(out, *fid),
@@ -723,13 +729,16 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             count,
             data,
         } => {
+            if !data.is_empty() && data_count(data.len())? != *count {
+                return Err("chan: stream write count does not match data");
+            }
             out.extend_from_slice(fid_handle);
             p32(out, *stream_id);
             p64(out, *offset);
             p32(out, *count);
             p16(out, *flags);
             p16(out, 0);
-            write_padded(out, data);
+            out.extend_from_slice(data);
         }
         Msg::Rstream {
             stream_id,
@@ -739,7 +748,7 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             p32(out, *stream_id);
             p64(out, *chunk_seq);
             p32(out, data_count(data.len())?);
-            write_padded(out, data);
+            out.extend_from_slice(data);
         }
         Msg::TleaseRevoke {
             qid_path,
@@ -791,18 +800,6 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
         } => encode_rekey(out, *kind, *generation, confirm)?,
     }
     Ok(())
-}
-
-/// Append zero padding so the data area is a whole number of 4096-byte pages.
-///
-/// The padding is written as zeros before encryption, never left stale
-/// (T-04-15).
-fn write_padded(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(data);
-    let rem = data.len() % PAGE_LEN;
-    if rem != 0 {
-        out.resize(out.len() + (PAGE_LEN - rem), 0);
-    }
 }
 
 /// The 37-byte re-key body: `kind[1] generation[4] confirm[32]` (P3).
@@ -903,65 +900,10 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// `count[4]`, then the D-09 page-aligned data area.
-///
-/// The receiver requires `data_len` to be a whole number of pages,
-/// `count <= data_len < count + PAGE_LEN`, and every padding byte to be zero
-/// (T-04-15, T-04-16).  The true bytes are returned; the padding is dropped.
+/// The caller's final `cur.done()` rejects even zero trailing bytes.
 fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
     let count = usize::try_from(cur.u32()?).map_err(|_| "chan: data count too large")?;
-    let data = cur.rest();
-    if data.len() == count {
-        // The volatile/small-body form: count bytes, no page padding.
-        return Ok(data.to_vec());
-    }
-    if !data.len().is_multiple_of(PAGE_LEN) {
-        return Err("chan: data area is not a whole number of pages");
-    }
-    if count > data.len() {
-        return Err("chan: count exceeds the data area");
-    }
-    let bound = count
-        .checked_add(PAGE_LEN)
-        .ok_or("chan: data count overflows")?;
-    if data.len() >= bound {
-        return Err("chan: data area is more than one page beyond the count");
-    }
-    if data[count..].iter().any(|&b| b != 0) {
-        return Err("chan: nonzero data padding");
-    }
-    Ok(data[..count].to_vec())
-}
-
-/// Consume a `Tstream`'s padded data tail.  The block's `count` is the read
-/// count for a read request and the true data length for a write, so the
-/// padding bound is derived from it instead of the last nonzero byte.
-fn take_stream_tail(cur: &mut Cur<'_>, count: usize) -> crate::Result<Vec<u8>> {
-    let data = cur.rest();
-    if data.is_empty() {
-        // A read request carries no payload; `count` is the requested length.
-        return Ok(Vec::new());
-    }
-    if data.len() == count {
-        // The volatile/small-body form: count bytes, no page padding.
-        return Ok(data.to_vec());
-    }
-    if !data.len().is_multiple_of(PAGE_LEN) {
-        return Err("chan: stream data area is not a whole number of pages");
-    }
-    if count > data.len() {
-        return Err("chan: stream count exceeds the data area");
-    }
-    let bound = count
-        .checked_add(PAGE_LEN)
-        .ok_or("chan: stream count overflows")?;
-    if data.len() >= bound {
-        return Err("chan: stream data area is more than one page beyond the count");
-    }
-    if data[count..].iter().any(|&b| b != 0) {
-        return Err("chan: nonzero stream data padding");
-    }
-    Ok(data[..count].to_vec())
+    Ok(cur.bytes(count)?.to_vec())
 }
 
 /// Decode one message body of type `typ` (no `size[4] type tag[2]`).
@@ -1082,7 +1024,12 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
             let count = cur.u32()?;
             let flags = cur.u16()?;
             let _reserved = cur.u16()?;
-            let data = take_stream_tail(&mut cur, count as usize)?;
+            // With no tail, count is the read request length or control credit.
+            let data = if cur.done().is_ok() {
+                Vec::new()
+            } else {
+                cur.bytes(count as usize)?.to_vec()
+            };
             Msg::Tstream { fid_handle, stream_id, flags, offset, count, data }
         }
         wire::RSTREAM => Msg::Rstream {

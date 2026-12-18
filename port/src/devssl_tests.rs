@@ -457,3 +457,31 @@ fn audit_t2a_rc4_ssl_max_edge_inputs_do_not_panic() {
     assert_eq!(crate::rc4::ssl_max(8, 40_000), 0);
     assert_eq!(crate::rc4::ssl_maxpad(8, 40_000), 0);
 }
+
+/// A sibling's close of every fd under an in-flight data write leaves the
+/// conversation to the writer (Harvey sslclose at the last cclose): a new
+/// clone gets another slot, and the write still reaches its own wire.
+#[test]
+fn a_close_under_an_inflight_write_keeps_the_conversation() {
+    let _g = ready();
+    let (e0, mut e1) = pipe_pair();
+    devssl::test_fd_put(7, e0);
+    let (mut ctl, data, id) = new_conv();
+    arm(&mut ctl, 7, None, None, b"clear");
+    let mut g: crate::fdgrp::FdGroup = crate::fdgrp::FdGroup::new();
+    g.alloc_lowest(ctl).expect("the ctl fd");
+    let data_fd = g.alloc_lowest(data).expect("the data fd");
+    let mut op = g.op_ref(data_fd).expect("the op ref");
+    for c in g.drain_all() {
+        namec::close_chan(&c);
+    }
+    let (_ctl2, _data2, id2) = new_conv();
+    assert_ne!(id2, id, "a clone never gets the slot an in-flight op holds");
+    assert_eq!(devssl::write(&mut op, b"held"), Ok(4), "the in-flight write keeps its conversation");
+    let mut wire = [0u8; 16];
+    let n = devpipe::read(&mut e1, &mut wire, u64::MAX).expect("the wire read") as usize;
+    assert_eq!(&wire[n - 4..n], b"held", "the record reaches the conversation's own fd");
+    g.op_done(data_fd, op);
+    let (_ctl3, _data3, id3) = new_conv();
+    assert_eq!(id3, id, "the op's release is the last close: the slot is free again");
+}

@@ -77,8 +77,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "== step 2/3: composing ISO (--append=\"palloc_max_frames=${R9_PALLOC_MAX_FRAMES} zram=${R9_ZRAM}\")"
-"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" --append="palloc_max_frames=${R9_PALLOC_MAX_FRAMES} zram=${R9_ZRAM}" "$IMAGE_PAQ" bootfs.paq \
+echo "== step 2/3: composing ISO (--append=\"palloc_max_frames=${R9_PALLOC_MAX_FRAMES} zram=${R9_ZRAM} debug=proc\")"
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" --append="palloc_max_frames=${R9_PALLOC_MAX_FRAMES} zram=${R9_ZRAM} debug=proc" "$IMAGE_PAQ" bootfs.paq \
 	|| err "iso-builder failed"
 R9_ISO="$TMPD/boot.iso"
 [ -s "$R9_ISO" ] || err "$R9_ISO missing/empty"

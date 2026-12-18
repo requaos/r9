@@ -48,8 +48,26 @@ proc qemu_args {tag mac server append} {
     return $args
 }
 
+# Only emit driver labels to CI. The serial stream includes the echoed feed.
+proc start_progress {who path} {
+    global startup_log startup_ms startup_who
+    set startup_who $who
+    set startup_ms [clock milliseconds]
+    set startup_log [open $path w]
+    fconfigure $startup_log -buffering line
+    startup_progress spawning
+}
+
+proc startup_progress {name} {
+    global startup_log startup_ms startup_who
+    if {[info exists startup_log]} {
+        puts $startup_log "$startup_who: +[expr {[clock milliseconds] - $startup_ms}]ms $name"
+    }
+}
+
 proc stage {who name re} {
     global expect_out
+    startup_progress "waiting for $name"
     expect -re $re { puts stderr "$who: ok $name" } \
         timeout { puts stderr "$who: TIMEOUT $name"; exit 1 } \
         eof { puts stderr "$who: EOF $name"; exit 1 }
@@ -86,6 +104,7 @@ proc load_feed {who feed tag} {
             # after each chunk instead of firing an unpaced 120 ms burst
             # that overruns the console RX ring while a prior command is
             # still running (the review §5 12/12 pacing proof).
+            startup_progress "waiting for feed $n chunk [expr {$i / 91}] prompt"
             expect -re {\n% } { } \
                 timeout { puts stderr "$who: feed chunk $tag-$n timeout"; exit 1 }
             incr i 91
@@ -93,8 +112,10 @@ proc load_feed {who feed tag} {
         # `&&` makes the key load's exit status part of the gate: a local
         # factotum refusal must never be mistaken for a clean load.
         send "cat /tmp/k > /mnt/factotum/ctl && echo $tag-$n\r"
+        startup_progress "waiting for feed $n acknowledgement"
         expect -re "\n$tag-$n\r" { } \
             timeout { puts stderr "$who: feed $tag-$n write refused"; exit 1 }
+        startup_progress "waiting for feed $n prompt"
         expect -re {\n% } { } \
             timeout { puts stderr "$who: feed prompt $tag-$n timeout"; exit 1 }
         incr n
@@ -105,6 +126,7 @@ proc load_feed {who feed tag} {
     # server-side CRL refusal.  Count the `key ` lines from `cat` rather
     # than grep: the x86 chain image carries no grep, the bootfs does.
     send "cat /mnt/factotum/ctl\r"
+    startup_progress "waiting for feed readback"
     set got 0
     expect {
         -re {\nkey } {
@@ -151,6 +173,7 @@ proc wait_log {path re who what} {
 # console from blocking.
 proc wait_marker {path re who what} {
     global log_pos
+    startup_progress "waiting for marker $what"
     if {![info exists log_pos]} {
         set log_pos 0
     }
@@ -177,4 +200,26 @@ proc wait_marker {path re who what} {
     }
 }
 
-
+# Copy one line of host text (a hex MeshCert) into a guest file through the
+# console, in prompt-paced chunks: the console line buffer is 128 bytes.
+proc load_file {who src dst} {
+    set fh [open $src r]
+    set line [string trim [read $fh]]
+    close $fh
+    set len [string length $line]
+    set i 0
+    set first 1
+    while {$i < $len} {
+        set chunk [string range $line $i [expr {$i + 90}]]
+        if {$first} {
+            send "echo -n '$chunk' > $dst\r"
+            set first 0
+        } else {
+            send "echo -n '$chunk' >> $dst\r"
+        }
+        expect -re {\n% } { } \
+            timeout { puts stderr "$who: file chunk $dst timeout"; exit 1 }
+        incr i 91
+    }
+    puts stderr "$who: file $dst loaded ($len bytes)"
+}

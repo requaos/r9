@@ -5,6 +5,7 @@
 pub mod atlas;
 pub mod chord;
 pub mod devdraw_srv;
+pub mod memgeom;
 
 /// A device-space point.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]

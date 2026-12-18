@@ -123,11 +123,8 @@ slot of the process's table: `OwnedFd` closes it at its drop, its
 and a child's three streams; `AsFd` and `AsRawFd` besides for the standard
 streams and their locks and the three socket types — a socket is a
 conversation that keeps more than its descriptor, so no conversion — and
-`IsTerminal` reaches the two descriptor types.  One fact of the kernel,
-pinned as it has it and named in the leg: a dup is a value copy of the
-channel (`port/src/dat.rs`, `Chan::dup`), so the copy begins where the
-original stood and the two offsets part after it, where Plan 9 keeps the
-one; `#d/N` is that same dup, as the donor's dup(3) says.  The example
+`IsTerminal` reaches the two descriptor types.  A dup shares the open
+file's one offset, as Plan 9 has it (K4); `#d/N` is that same dup, as the donor's dup(3) says.  The example
 `srvtest` is the gate's leg (leg 4k of the x86_64 std gate, 28 checks):
 the fork's two checks open it, these ten come next, the name space's ten
 after, and six for a Rust 9P server over `r9-9p` posted at `/srv/srvtest`
@@ -349,9 +346,9 @@ ticks from the one running, where the donor's timer counts nanoseconds
 from now; std promises a sleep is never short), a note pulls no process
 out of `rendezvous(2)` (so `Child::kill` does not end a child parked on
 a mutex, a channel or a condvar; the donor's `postnote` pulls it out),
-and through a mount a file server's error is `devmnt: server error`
-(the server's own words go to the console, so the kind is none the std
-can read).  A test named `not_built_…` is what the std does not build
+and through a mount a file server's error was `devmnt: server error`
+(the server's own words went to the console; since 2026-12-17 devmnt
+returns them, as Harvey's does, and the kind is the std's to read).  A test named `not_built_…` is what the std does not build
 (`Command` searches no `PATH`, `home_dir` is `None`), `limit_…` what the
 kernel keeps as it has it.
 

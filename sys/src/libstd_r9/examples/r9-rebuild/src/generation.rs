@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crypto::mac::Blake3;
+use r9_desktop_config::{CodecError, DesktopFile, LaunchMeta, encode};
 use r9_nixcfg::EvaluatedGeneration;
 use r9_nixcfg::schema::{Arch, NodeSpec};
 
@@ -40,6 +41,7 @@ pub enum GenerationError {
     AlreadyCurrent(String),
     CannotPrune(String),
     Io(String),
+    DesktopConfig(CodecError),
 }
 
 impl fmt::Display for GenerationError {
@@ -75,6 +77,7 @@ impl fmt::Display for GenerationError {
             Self::AlreadyCurrent(id) => write!(f, "generation '{id}' is already current"),
             Self::CannotPrune(message) => write!(f, "retention refused: {message}"),
             Self::Io(message) => write!(f, "generation I/O error: {message}"),
+            Self::DesktopConfig(error) => write!(f, "desktop.cfg: {error}"),
         }
     }
 }
@@ -413,13 +416,19 @@ pub fn compile_units(
     }
 
     if spec.services.desktop.enable {
-        let mut config = format!(
-            "vdbar={}\nworkspaces={}\n",
-            spec.services.desktop.vdbar_enable, spec.services.desktop.local_workspaces
-        );
-        for application in &spec.services.desktop.auto_launch {
-            config.push_str(&format!("autolaunch={application}\n"));
-        }
+        let desktop = &spec.services.desktop;
+        let file = DesktopFile {
+            launch: LaunchMeta {
+                vdbar: desktop.vdbar_enable,
+                workspaces: desktop.local_workspaces,
+                autolaunch: desktop.auto_launch.clone(),
+            },
+            settings: desktop.settings.clone(),
+            legacy: false,
+        };
+        let bytes = encode(&file).map_err(GenerationError::DesktopConfig)?;
+        let config = String::from_utf8(bytes)
+            .map_err(|_| GenerationError::DesktopConfig(CodecError::InvalidUtf8))?;
         let config_path = format!("{svc_dir}/desktop.cfg");
         service_files.insert("desktop.cfg".to_owned(), config.clone());
         push_unit(
@@ -625,12 +634,13 @@ fn push_unit(
 }
 
 fn normalize_generation_path(arg: &str, gen_dir: &str) -> String {
+    const MARKER: &str = "/generations/gen-";
     let masked = arg.replace(gen_dir, "<generation>");
-    if let Some(index) = masked.find("/generations/gen-") {
-        let prefix = &masked[..index + "/generations/gen-".len()];
-        let rest = &masked[index + "/generations/gen-".len()..];
-        if rest.len() >= 4 && rest.as_bytes()[0..4].iter().all(|b| b.is_ascii_digit()) {
-            return format!("{prefix}XXXX{}", &rest[4..]);
+    if let Some(index) = masked.find(MARKER) {
+        let (prefix, rest) = masked.split_at(index + MARKER.len());
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if (4..=10).contains(&digits) {
+            return format!("{prefix}XXXX{}", &rest[digits..]);
         }
     }
     masked
@@ -1296,6 +1306,7 @@ impl GenerationRoot {
         parse_manifest(&text)
     }
 
+    /// An empty or torn pointer (a crash inside `write_current`) reads as none.
     pub fn read_current(&self) -> Option<u32> {
         let raw = fs::read_to_string(self.current_path()).ok()?;
         gen_number(raw.trim())
@@ -1305,7 +1316,7 @@ impl GenerationRoot {
         if !self.gen_path(gen_num).is_dir() {
             return Err(GenerationError::UnknownGeneration(format!("gen-{gen_num:04}")));
         }
-        atomic_write_file(&self.current_path(), format!("gen-{gen_num:04}\n").as_bytes())
+        rewrite_file(&self.current_path(), format!("gen-{gen_num:04}\n").as_bytes())
     }
 
     pub fn info(&self) -> Vec<GenerationInfo> {
@@ -1391,7 +1402,7 @@ impl GenerationRoot {
             serialize_manifest(&compiled, &evaluated.spec).as_bytes(),
         )?;
 
-        fs::rename(&staging, &final_dir).map_err(|e| {
+        rename_fresh(&staging, &final_dir).map_err(|e| {
             GenerationError::Io(format!(
                 "rename {} -> {}: {e}",
                 staging.display(),
@@ -1417,7 +1428,7 @@ impl GenerationRoot {
             return Err(GenerationError::UnknownGeneration(format!("gen-{default_gen:04}")));
         }
         let ini = synthesize_plan9_ini(&entries, default_gen, max_generations);
-        atomic_write_file(&self.plan9_ini_path(), ini.as_bytes())
+        rewrite_boot_menu(&self.plan9_ini_path(), ini.as_bytes())
     }
 
     /// Removes all but the newest `retention` generations, always keeping the
@@ -1468,23 +1479,50 @@ impl GenerationRoot {
     }
 }
 
-/// Write-then-rename over a temporary sibling, synced before the swap.
-pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+/// Rewrites `path` in place: Plan 9 wstat cannot rename onto an existing
+/// name.  A same-or-longer rewrite is one write over the old bytes, so a
+/// reader sees old or new contents; only a shrink truncates first.
+pub fn rewrite_file(path: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+    let io = |e: std::io::Error| GenerationError::Io(format!("{}: {e}", path.display()));
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut file = fs::File::create(&tmp)
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", tmp.display())))?;
-        file.write_all(bytes)
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", tmp.display())))?;
-        file.sync_all()
-            .map_err(|e| GenerationError::Io(format!("{}: {e}", tmp.display())))?;
+    let mut file =
+        fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).map_err(io)?;
+    if file.metadata().map_err(io)?.len() > bytes.len() as u64 {
+        file = fs::OpenOptions::new().write(true).truncate(true).open(path).map_err(io)?;
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        GenerationError::Io(format!("rename {} -> {}: {e}", tmp.display(), path.display()))
-    })
+    file.write_all(bytes).map_err(io)?;
+    file.sync_all().map_err(io)
+}
+
+/// The recovery copy of the previous boot menu, kept 8.3 for 9fat.
+pub fn boot_menu_backup_path(ini: &Path) -> PathBuf {
+    ini.with_file_name("plan9.old")
+}
+
+/// Rewrites the boot menu with the previous one saved whole to `plan9.old`
+/// first, so a crash mid-rewrite always leaves one complete menu on 9fat.
+pub fn rewrite_boot_menu(ini: &Path, bytes: &[u8]) -> Result<(), GenerationError> {
+    match fs::read(ini) {
+        Ok(old) if old == bytes => return Ok(()),
+        Ok(old) if !old.is_empty() => rewrite_file(&boot_menu_backup_path(ini), &old)?,
+        _ => {}
+    }
+    rewrite_file(ini, bytes)
+}
+
+/// A rename with Plan 9 wstat rules on every host: same directory, and the
+/// new name must not exist.
+pub fn rename_fresh(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if from.parent() != to.parent() {
+        return Err(Error::new(ErrorKind::InvalidInput, "rename across directories"));
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(Error::new(ErrorKind::AlreadyExists, "file already exists"));
+    }
+    fs::rename(from, to)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1495,4 +1533,317 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use r9_desktop_config::{
+        ColorRole, DesktopFile, DesktopSettings, LaunchMeta, RawDesktopSettings, decode, encode,
+        validate,
+    };
+    use r9_nixcfg::{MemoryLoader, evaluate_node_config};
+
+    fn evaluate(desktop: bool) -> EvaluatedGeneration {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/configuration.nix",
+            format!(
+                r#"
+                {{ ... }}:
+                {{
+                  networking = {{ sysname = "desk"; domain = "glenda.r9"; }};
+                  mesh.authority = {{
+                    enable = true;
+                    mode = "standalone";
+                    rootCaPub = "3a92b10c44e87d12f009a8b7c6d5e4f312233445566778899aabbccddeeff001";
+                  }};
+                  services.desktop.enable = {desktop};
+                  services.desktop.autoLaunch = [ "acme" "stats" ];
+                  system.stateVersion = "2026.12";
+                }}
+                "#
+            ),
+        );
+        evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "x86_64").expect("valid config")
+    }
+
+    fn with_settings(raw: &RawDesktopSettings) -> EvaluatedGeneration {
+        let mut evaluated = evaluate(true);
+        evaluated.spec.services.desktop.settings = validate(raw).expect("valid settings");
+        evaluated
+    }
+
+    fn customized() -> RawDesktopSettings {
+        RawDesktopSettings {
+            theme_preset: "dark".into(),
+            background_image: Some("/lib/wall/shore.png".into()),
+            theme_colors: [(ColorRole::Cursor, "#FFCA68".into())].into(),
+            mouse_bindings: vec!["ctrl+right=button2".into()],
+            shadow_enable: true,
+            shadow_offset_x: -3,
+            ..RawDesktopSettings::default()
+        }
+    }
+
+    fn expected_file(evaluated: &EvaluatedGeneration) -> DesktopFile {
+        let desktop = &evaluated.spec.services.desktop;
+        DesktopFile {
+            launch: LaunchMeta {
+                vdbar: desktop.vdbar_enable,
+                workspaces: desktop.local_workspaces,
+                autolaunch: desktop.auto_launch.clone(),
+            },
+            settings: desktop.settings.clone(),
+            legacy: false,
+        }
+    }
+
+    fn rio(compiled: &CompiledGeneration) -> &UnitSpec {
+        compiled.units.iter().find(|unit| unit.id == "rio").expect("rio unit")
+    }
+
+    #[test]
+    fn desktop_cfg_is_the_v1_codec_encoding() {
+        let evaluated = with_settings(&customized());
+        let compiled = compile_units(7, &evaluated).unwrap();
+        let bytes = compiled.service_files["desktop.cfg"].as_bytes();
+        let file = expected_file(&evaluated);
+        assert_eq!(bytes, encode(&file).unwrap().as_slice());
+        assert!(bytes.starts_with(b"version=1\nvdbar=true\nworkspaces=4\nautolaunch=acme\n"));
+        assert_eq!(decode(bytes).unwrap(), file);
+        assert_eq!(rio(&compiled).args, ["-c", "/cfg/r9/generations/gen-0007/svc/desktop.cfg"]);
+    }
+
+    #[test]
+    fn rio_hash_ignores_the_generation_number_at_every_width() {
+        let evaluated = with_settings(&customized());
+        for (a, b) in [(41, 42), (9_999, 10_000), (99_999, 1_000_000), (1, u32::MAX)] {
+            let first = compile_units(a, &evaluated).unwrap();
+            let second = compile_units(b, &evaluated).unwrap();
+            assert_eq!(rio(&first).unit_hash, rio(&second).unit_hash, "gen {a} vs {b}");
+            assert_eq!(first.service_files, second.service_files);
+        }
+    }
+
+    #[test]
+    fn foreign_generation_paths_are_masked_for_four_to_ten_digits() {
+        let gen_dir = "/cfg/r9/generations/gen-9999";
+        assert_eq!(
+            normalize_generation_path("/cfg/r9/generations/gen-10000/x", gen_dir),
+            normalize_generation_path("/cfg/r9/generations/gen-0042/x", gen_dir),
+        );
+        assert_eq!(
+            normalize_generation_path("/cfg/r9/generations/gen-4294967295/x", gen_dir),
+            "/cfg/r9/generations/gen-XXXX/x"
+        );
+        assert_eq!(
+            normalize_generation_path("/cfg/r9/generations/gen-123/x", gen_dir),
+            "/cfg/r9/generations/gen-123/x"
+        );
+        assert_eq!(
+            normalize_generation_path("/cfg/r9/generations/gen-12345678901/x", gen_dir),
+            "/cfg/r9/generations/gen-12345678901/x"
+        );
+    }
+
+    #[test]
+    fn every_sampled_customization_leaf_changes_payload_and_hash() {
+        let base_raw = customized();
+        let base = compile_units(3, &with_settings(&base_raw)).unwrap();
+        let mutations: Vec<fn(&mut RawDesktopSettings)> = vec![
+            |raw| raw.mouse_bindings = vec!["alt+left=button3".into()],
+            |raw| raw.mouse_bindings.push("shift+right=cut".into()),
+            |raw| {
+                raw.theme_colors.insert(ColorRole::Cursor, "#FFCA69".into());
+            },
+            |raw| {
+                raw.theme_colors.insert(ColorRole::FocusBorder, "#65D9BF".into());
+            },
+            |raw| raw.background_color = Some("#18252D".into()),
+            |raw| raw.background_image = Some("/lib/wall/other.png".into()),
+            |raw| raw.shadow_offset_x = 3,
+            |raw| raw.theme_border_width = 3,
+            |raw| raw.scroll_invert = true,
+            |raw| raw.scroll_wheel_enable = false,
+            |raw| raw.font_antialias = true,
+        ];
+        for (index, mutate) in mutations.into_iter().enumerate() {
+            let mut raw = base_raw.clone();
+            mutate(&mut raw);
+            let changed = compile_units(3, &with_settings(&raw)).unwrap();
+            assert_ne!(
+                base.service_files["desktop.cfg"], changed.service_files["desktop.cfg"],
+                "mutation {index} payload"
+            );
+            assert_ne!(rio(&base).unit_hash, rio(&changed).unit_hash, "mutation {index} hash");
+        }
+    }
+
+    #[test]
+    fn long_asset_paths_stay_out_of_argv() {
+        let image = format!("/{}", "w".repeat(1023));
+        let font = format!("/{}.font", "f".repeat(1018));
+        assert_eq!((image.len(), font.len()), (1024, 1024));
+        let mut raw = customized();
+        raw.background_image = Some(image.clone());
+        raw.font_source = "plan9".into();
+        raw.font_path = Some(font.clone());
+        let compiled = compile_units(4_000_000_000, &with_settings(&raw)).unwrap();
+        let unit = rio(&compiled);
+        assert_eq!(unit.args.len(), 2);
+        assert!(unit.args.iter().all(|arg| arg.len() <= MAX_SAFE_ARGV_LEN));
+        let text = &compiled.service_files["desktop.cfg"];
+        assert!(text.contains(&format!("background.image={image}\n")));
+        assert!(text.contains(&format!("shell.font.path={font}\n")));
+    }
+
+    #[test]
+    fn disabled_desktop_emits_no_unit_and_no_file() {
+        let mut evaluated = evaluate(false);
+        evaluated.spec.services.desktop.settings = validate(&customized()).unwrap();
+        let compiled = compile_units(5, &evaluated).unwrap();
+        assert!(!compiled.units.iter().any(|unit| unit.id == "rio" || unit.id == "beacon.rio"));
+        assert!(!compiled.service_files.contains_key("desktop.cfg"));
+    }
+
+    #[test]
+    fn default_settings_encode_deterministically() {
+        let evaluated = evaluate(true);
+        assert_eq!(evaluated.spec.services.desktop.settings, DesktopSettings::default());
+        let first = compile_units(8, &evaluated).unwrap();
+        let second = compile_units(8, &evaluated).unwrap();
+        assert_eq!(first.service_files, second.service_files);
+        assert_eq!(first.units, second.units);
+        assert_eq!(first.blake3_digest, second.blake3_digest);
+        let decoded = decode(first.service_files["desktop.cfg"].as_bytes()).unwrap();
+        assert_eq!(decoded, expected_file(&evaluated));
+    }
+}
+
+#[cfg(test)]
+mod plan9_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn scratch(tag: &str) -> GenerationRoot {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "r9-rebuild-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cfg/r9/generations")).unwrap();
+        GenerationRoot::new(dir)
+    }
+
+    fn fake_gen(gens: &GenerationRoot, n: u32) {
+        fs::create_dir_all(gens.gen_path(n)).unwrap();
+    }
+
+    fn cfg_names(gens: &GenerationRoot) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(gens.root().join("cfg/r9"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn rename_fresh_refuses_an_existing_target_like_plan9_wstat() {
+        let gens = scratch("rename");
+        let dir = gens.root().join("cfg/r9");
+        fs::write(dir.join("a"), "a").unwrap();
+        fs::write(dir.join("b"), "b").unwrap();
+        let err = rename_fresh(&dir.join("a"), &dir.join("b")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("b")).unwrap(), "b");
+        let err = rename_fresh(&dir.join("a"), &dir.join("generations/a")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        rename_fresh(&dir.join("a"), &dir.join("c")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("c")).unwrap(), "a");
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn write_current_replaces_an_existing_pointer_without_siblings() {
+        let gens = scratch("current");
+        for n in 1..=3 {
+            fake_gen(&gens, n);
+        }
+        for n in [1, 2, 3, 1] {
+            gens.write_current(n).unwrap();
+        }
+        assert_eq!(fs::read(gens.current_path()).unwrap(), b"gen-0001\n");
+        assert_eq!(gens.read_current(), Some(1));
+        assert_eq!(cfg_names(&gens), ["current", "generations"]);
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn write_current_truncates_a_longer_hand_written_pointer() {
+        let gens = scratch("shrink");
+        fake_gen(&gens, 2);
+        fs::write(gens.current_path(), "gen-10000\n\n# hand edited\n").unwrap();
+        gens.write_current(2).unwrap();
+        assert_eq!(fs::read(gens.current_path()).unwrap(), b"gen-0002\n");
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn torn_or_empty_pointer_reads_as_no_current() {
+        let gens = scratch("torn");
+        for torn in ["", "gen-", "gen-00x", "\n"] {
+            fs::write(gens.current_path(), torn).unwrap();
+            assert_eq!(gens.read_current(), None, "{torn:?}");
+        }
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_current_rewrites_the_same_file_and_needs_no_directory_write() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let gens = scratch("inplace");
+        fake_gen(&gens, 1);
+        fake_gen(&gens, 2);
+        gens.write_current(1).unwrap();
+        let ino = fs::metadata(gens.current_path()).unwrap().ino();
+        let dir = gens.root().join("cfg/r9");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.join("probe");
+        let enforced = fs::write(&probe, "").is_err();
+        let _ = fs::remove_file(&probe);
+        let result = gens.write_current(2);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if enforced {
+            result.expect("an in-place rewrite needs no write permission on cfg/r9");
+        }
+        assert_eq!(fs::metadata(gens.current_path()).unwrap().ino(), ino);
+        assert_eq!(gens.read_current(), Some(2));
+        let _ = fs::remove_dir_all(gens.root());
+    }
+
+    #[test]
+    fn boot_menu_rewrite_keeps_the_previous_menu_whole() {
+        let gens = scratch("ini");
+        let ini = gens.plan9_ini_path();
+        let backup = boot_menu_backup_path(&ini);
+        let first: &[u8] = b"[menu]\nmenuitem=gen0001 a long first menu\n";
+        let second: &[u8] = b"[menu]\nmenuitem=gen0002\n";
+        rewrite_boot_menu(&ini, first).unwrap();
+        assert!(!backup.exists(), "no previous menu, no backup");
+        rewrite_boot_menu(&ini, second).unwrap();
+        assert_eq!(fs::read(&ini).unwrap(), second);
+        assert_eq!(fs::read(&backup).unwrap(), first);
+        rewrite_boot_menu(&ini, second).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), first, "an unchanged menu keeps the backup");
+        rewrite_boot_menu(&ini, first).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), second);
+        assert_eq!(fs::read_dir(ini.parent().unwrap()).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(gens.root());
+    }
 }

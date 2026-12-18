@@ -2,9 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use r9_draw::Rectangle;
+use r9_draw::scroll::{DEV_SCROLL, ScrollLines, read_scroll};
 
 use crate::display::R9Display;
 use crate::event::{EventLoop, PlatformEvent};
@@ -45,6 +47,8 @@ pub struct R9Window {
     input: RefCell<EventLoop>,
     last_frame: RefCell<Option<PresentedFrame>>,
     render_path: Cell<WindowRenderPath>,
+    line_height: Cell<Option<f32>>,
+    scroll_file: RefCell<PathBuf>,
 }
 
 impl R9Window {
@@ -88,6 +92,8 @@ impl R9Window {
             input: RefCell::new(input),
             last_frame: RefCell::new(None),
             render_path: Cell::new(render_path),
+            line_height: Cell::new(None),
+            scroll_file: RefCell::new(PathBuf::from(DEV_SCROLL)),
         }
     }
 
@@ -110,6 +116,7 @@ impl R9Window {
         let device = self.display.borrow().device_size();
         let resize_result = self.presenter.borrow_mut().resize(device.width, device.height);
         self.input.borrow_mut().set_window_rect(rect, self.scale_factor);
+        self.sync_viewport_rows();
         if let Err(err) = resize_result {
             if self.presenter.borrow().uses_gpu() {
                 self.render_path.set(WindowRenderPath::SoftwareFallback);
@@ -165,7 +172,28 @@ impl R9Window {
     }
 
     pub fn handle_mouse(&self, packet: r9_draw::input::MouseEvent) -> Vec<PlatformEvent> {
-        self.input.borrow_mut().push_mouse(packet)
+        let mut input = self.input.borrow_mut();
+        if packet.buttons & 0x18 != 0 {
+            let lines = read_scroll(&*self.scroll_file.borrow()).ok().flatten();
+            input.set_scroll_lines(lines.unwrap_or(ScrollLines::STANDALONE));
+        }
+        input.push_mouse(packet)
+    }
+
+    /// Client viewport height in text rows, for `page` wheel steps.
+    pub fn set_viewport_rows(&self, rows: u64) {
+        self.input.borrow_mut().set_viewport_rows(rows);
+    }
+
+    /// The app's text line height; viewport rows then follow the window height.
+    pub fn set_line_height(&self, line_height: Pixels) {
+        self.line_height.set((line_height.0 > 0.0).then_some(line_height.0));
+        self.sync_viewport_rows();
+    }
+
+    /// Where the wheel step is read; `/dev/scroll` unless overridden.
+    pub fn set_scroll_file(&self, path: impl AsRef<Path>) {
+        self.scroll_file.replace(path.as_ref().to_path_buf());
     }
 
     pub fn handle_key(&self, event: r9_draw::input::KeyEvent) -> PlatformEvent {
@@ -174,6 +202,11 @@ impl R9Window {
 
     pub fn handle_rune(&self, rune: char) -> PlatformEvent {
         self.input.borrow_mut().push_rune(rune)
+    }
+
+    /// A device point in the window-local pixels its events use.
+    pub fn local_position(&self, xy: r9_draw::Point) -> Point<Pixels> {
+        self.input.borrow().local_position(xy)
     }
 
     pub fn mouse_position(&self) -> Point<Pixels> {
@@ -218,6 +251,13 @@ impl R9Window {
         }
         self.last_frame.replace(Some(frame.clone()));
         Ok(())
+    }
+
+    fn sync_viewport_rows(&self) {
+        if let Some(line_height) = self.line_height.get() {
+            let rows = (self.bounds().size.height.0 / line_height).floor().max(0.0) as u64;
+            self.set_viewport_rows(rows);
+        }
     }
 
     fn device_rect(&self, bounds: Bounds<Pixels>) -> Rectangle {

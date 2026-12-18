@@ -21,6 +21,8 @@ use winit::window::{Window, WindowId};
 fn main() -> ExitCode {
     let mut args = std::env::args();
     let program = args.next().unwrap_or_else(|| "r9term-desktop".to_string());
+    // Finder and bare `nix run` launches have no connection arguments.
+    let args = (args.len() == 0).then(|| "--demo".to_string()).into_iter().chain(args);
     let invocation = match cli::parse(args) {
         Ok(invocation) => invocation,
         Err(error) => {

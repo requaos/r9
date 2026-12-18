@@ -12,8 +12,8 @@ use std::rc::Rc;
 use port::Result;
 use port::dat::{ORDWR, OREAD, OWRITE};
 use port::devdraw::{
-    BlitCmd, DrawDevice, HostBlit, Image, NODE_CLIENTDIR, NODE_CTL, NODE_DATA, NODE_REFRESH,
-    OP_SOVERD, Rect, qid_path,
+    BlitCmd, CHAN_RGBA32, CHAN_XRGB32, DrawDevice, HostBlit, Image, NODE_CLIENTDIR, NODE_CTL,
+    NODE_DATA, NODE_REFRESH, OP_SOVERD, Rect, qid_path,
 };
 
 const RED: u32 = 0xFF00_00FF;
@@ -25,7 +25,7 @@ fn new_client(dev: &mut DrawDevice) -> (u32, port::dat::Chan) {
     let root = dev.attach();
     let new = dev.walk(&root, b"new").expect("walk new");
     let mut new = dev.open(&new, ORDWR).expect("open new");
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 144];
     let n = dev.read(&mut new, &mut buf, 0).expect("read client info");
     let text = String::from_utf8_lossy(&buf[..n as usize]);
     let id: u32 = text.split_ascii_whitespace().next().unwrap().parse().unwrap();
@@ -70,8 +70,8 @@ fn load_packet(id: u32, x: i32, y: i32, w: i32, h: i32, pixels: &[u8]) -> Vec<u8
     p
 }
 
-fn draw_packet(dst: u32, src: u32, mask: u32, r: Rect, p0: (i32, i32), _p1: (i32, i32)) -> Vec<u8> {
-    let mut p = vec![0u8; 37];
+fn draw_packet(dst: u32, src: u32, mask: u32, r: Rect, p0: (i32, i32), p1: (i32, i32)) -> Vec<u8> {
+    let mut p = vec![0u8; 45];
     p[0] = b'd';
     p[1..5].copy_from_slice(&dst.to_le_bytes());
     p[5..9].copy_from_slice(&src.to_le_bytes());
@@ -82,13 +82,8 @@ fn draw_packet(dst: u32, src: u32, mask: u32, r: Rect, p0: (i32, i32), _p1: (i32
     p[25..29].copy_from_slice(&r.max.y.to_le_bytes());
     p[29..33].copy_from_slice(&p0.0.to_le_bytes());
     p[33..37].copy_from_slice(&p0.1.to_le_bytes());
-    p
-}
-
-fn draw_packet_ext(dst: u32, src: u32, r: Rect) -> Vec<u8> {
-    let mut p = draw_packet(dst, src, 0, r, (0, 0), (0, 0));
-    p[0] = b'D';
-    p.resize(45, 0);
+    p[37..41].copy_from_slice(&p1.0.to_le_bytes());
+    p[41..45].copy_from_slice(&p1.1.to_le_bytes());
     p
 }
 
@@ -104,8 +99,9 @@ fn clip_packet(id: u32, repl: bool, clip: Rect) -> Vec<u8> {
     p
 }
 
+/// One r8g8b8a8 pixel in Plan 9 memory order: the little-endian word, A,B,G,R.
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
-    [r, g, b, a]
+    [a, b, g, r]
 }
 
 #[derive(Default)]
@@ -155,8 +151,10 @@ fn alloc_load_draw_and_flush_are_pixel_exact() {
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 2);
 
-    dev.write(&mut data, &alloc_packet(1, 2, 2, 0x4444, false, full, RED), 0).expect("alloc src");
-    dev.write(&mut data, &alloc_packet(2, 2, 2, 0x4444, false, full, BLUE), 0).expect("alloc dst");
+    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_RGBA32, false, full, RED), 0)
+        .expect("alloc src");
+    dev.write(&mut data, &alloc_packet(2, 2, 2, CHAN_RGBA32, false, full, BLUE), 0)
+        .expect("alloc dst");
     let green: Vec<u8> = [rgba(0, 255, 0, 255); 4].concat();
     dev.write(&mut data, &load_packet(1, 0, 0, 2, 2, &green), 0).expect("load green");
 
@@ -170,7 +168,7 @@ fn alloc_load_draw_and_flush_are_pixel_exact() {
     }
 
     dev.write(&mut data, &draw_packet(0, 2, 0, src, (0, 0), (0, 0)), 0).expect("draw to screen");
-    dev.write(&mut data, &draw_packet_ext(0, 2, src), 0).expect("45-byte D draw");
+    dev.write(&mut data, &[b'D', 1], 0).expect("2-byte D debug toggle");
     {
         let client = dev.client(id).unwrap();
         assert_eq!(client.framebuffer().pixel(0, 0), Some(GREEN));
@@ -181,11 +179,8 @@ fn alloc_load_draw_and_flush_are_pixel_exact() {
     dev.write(&mut data, b"v", 0).expect("flush");
     assert!(dev.client_mut(id).unwrap().take_dirty().is_empty());
     let mut refresh = open_file(&mut dev, id, b"refresh", OREAD);
-    let mut rects = [0u8; 16];
-    let n = dev.read(&mut refresh, &mut rects, 0).expect("refresh");
-    assert_eq!(n, 16);
-    assert_eq!(i32::from_le_bytes(rects[0..4].try_into().unwrap()), 0);
-    assert_eq!(i32::from_le_bytes(rects[8..12].try_into().unwrap()), 2);
+    let mut rects = [0u8; 20];
+    assert!(dev.read(&mut refresh, &mut rects, 0).is_err(), "a flush queues no refresh record");
 
     dev.close(&new);
     dev.close(&data);
@@ -217,8 +212,9 @@ fn clip_and_repl_limit_the_drawn_rectangle() {
     let mut dev = DrawDevice::with_screen(4, 4);
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
-    let one = Rect::from_coords(0, 0, 1, 1);
-    dev.write(&mut data, &alloc_packet(1, 1, 1, 0x4444, true, one, RED), 0)
+    // libdraw allocimage gives a replicated image this clipr.
+    let big = Rect::from_coords(-0x3FFF_FFFF, -0x3FFF_FFFF, 0x3FFF_FFFF, 0x3FFF_FFFF);
+    dev.write(&mut data, &alloc_packet(1, 1, 1, CHAN_RGBA32, true, big, RED), 0)
         .expect("alloc replicated tile");
     let clip = Rect::from_coords(1, 1, 3, 3);
     dev.write(&mut data, &clip_packet(0, false, clip), 0).expect("clip screen");
@@ -237,8 +233,9 @@ fn gfx04_host_blit_is_zero_cpu_copy_and_falls_back_cleanly() {
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 2);
-    dev.write(&mut data, &alloc_packet(1, 2, 2, 0x4444, false, full, GREEN), 0).unwrap();
-    dev.write(&mut data, &alloc_packet(2, 2, 2, 0x4444, false, full, BLUE), 0).unwrap();
+    // An opaque (alpha-free) source, so SoverD reduces to the host copy.
+    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_XRGB32, false, full, GREEN), 0).unwrap();
+    dev.write(&mut data, &alloc_packet(2, 2, 2, CHAN_RGBA32, false, full, BLUE), 0).unwrap();
     dev.bind_gpu_resource(id, 1, 7).expect("bind src");
     dev.bind_gpu_resource(id, 2, 9).expect("bind dst");
     assert_eq!(dev.client(id).unwrap().image(1).unwrap().gpu_res_id, Some(7));
@@ -277,7 +274,7 @@ fn compressed_y_stream_loads_pixels() {
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 2);
-    dev.write(&mut data, &alloc_packet(1, 2, 2, 0x4444, false, full, BLACK), 0).unwrap();
+    dev.write(&mut data, &alloc_packet(1, 2, 2, CHAN_RGBA32, false, full, BLACK), 0).unwrap();
 
     let mut compressed = Vec::new();
     compressed.push(128 + 7);
@@ -299,7 +296,7 @@ fn compressed_y_stream_loads_pixels() {
 
     // A match run copies the preceding pixel (offset 4, length 4).
     let one = Rect::from_coords(0, 0, 2, 1);
-    dev.write(&mut data, &alloc_packet(2, 2, 1, 0x4444, false, one, BLACK), 0).unwrap();
+    dev.write(&mut data, &alloc_packet(2, 2, 1, CHAN_RGBA32, false, one, BLACK), 0).unwrap();
     let mut compressed = Vec::new();
     compressed.push(128 + 3);
     compressed.extend_from_slice(&rgba(255, 0, 0, 255));
@@ -323,7 +320,7 @@ fn a_packet_split_across_writes_still_applies() {
     let mut dev = DrawDevice::with_screen(4, 4);
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
-    let packet = alloc_packet(1, 2, 2, 0x4444, false, Rect::from_coords(0, 0, 2, 2), RED);
+    let packet = alloc_packet(1, 2, 2, CHAN_RGBA32, false, Rect::from_coords(0, 0, 2, 2), RED);
     dev.write(&mut data, &packet[..10], 0).unwrap();
     assert!(dev.client(id).unwrap().image(1).is_none());
     dev.write(&mut data, &packet[10..], 0).unwrap();
@@ -336,7 +333,7 @@ fn named_images_publish_and_attach() {
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let one = Rect::from_coords(0, 0, 1, 1);
-    dev.write(&mut data, &alloc_packet(1, 1, 1, 0x4444, false, one, RED), 0).unwrap();
+    dev.write(&mut data, &alloc_packet(1, 1, 1, CHAN_RGBA32, false, one, RED), 0).unwrap();
     let mut publish = vec![b'N', 0, 0, 0, 0, 1, 3];
     publish[1..5].copy_from_slice(&1u32.to_le_bytes());
     publish.extend_from_slice(b"win");
@@ -367,7 +364,8 @@ fn malformed_packets_are_refused() {
         )
         .is_err()
     );
-    assert!(dev.write(&mut data, &[b'O', 12], 0).is_err());
+    // devdraw.c:1845 keeps any op byte; memimagedraw:121 skips the draw.
+    assert!(dev.write(&mut data, &[b'O', 12], 0).is_ok());
     assert!(
         dev.write(
             &mut data,
@@ -379,7 +377,7 @@ fn malformed_packets_are_refused() {
     assert!(
         dev.write(
             &mut data,
-            &alloc_packet(1, 2, 2, 0x4444, false, Rect::from_coords(0, 0, 2, 2), RED),
+            &alloc_packet(1, 2, 2, CHAN_RGBA32, false, Rect::from_coords(0, 0, 2, 2), RED),
             0,
         )
         .is_ok()
@@ -387,7 +385,7 @@ fn malformed_packets_are_refused() {
     assert!(
         dev.write(
             &mut data,
-            &alloc_packet(1, 2, 2, 0x4444, false, Rect::from_coords(0, 0, 2, 2), RED),
+            &alloc_packet(1, 2, 2, CHAN_RGBA32, false, Rect::from_coords(0, 0, 2, 2), RED),
             0,
         )
         .is_err()
@@ -400,8 +398,8 @@ fn image_geometry_and_bind_api() {
     let (id, _new) = new_client(&mut dev);
     let mut data = open_file(&mut dev, id, b"data", OWRITE);
     let full = Rect::from_coords(0, 0, 2, 3);
-    dev.write(&mut data, &alloc_packet(4, 2, 3, 0x4444, false, full, RED), 0).expect("alloc");
-    let client = dev.client_mut(id).unwrap();
+    dev.write(&mut data, &alloc_packet(4, 2, 3, CHAN_RGBA32, false, full, RED), 0).expect("alloc");
+    let mut client = dev.client_mut(id).unwrap();
     assert_eq!(client.image(4).unwrap().rect.dx(), 2);
     assert_eq!(client.image(4).unwrap().rect.dy(), 3);
     assert!(client.bind_gpu_resource(4, 42).is_ok());
@@ -419,8 +417,8 @@ fn image_struct_carries_an_optional_host_resource() {
         clipr: Rect::from_coords(0, 0, 1, 1),
         repl: false,
         origin: port::devdraw::Point::new(0, 0),
-        chan: 0x4444,
-        format: port::devdraw::PixelFormat::Rgba32,
+        chan: CHAN_RGBA32,
+        format: port::devdraw::PixelFormat::RGBA32,
         gpu_res_id: Some(5),
         pixels: vec![RED],
     };

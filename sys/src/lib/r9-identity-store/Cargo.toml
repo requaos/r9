@@ -1,0 +1,22 @@
+[package]
+name = "r9-identity-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Host publication of signed r9 membership and revocation snapshots"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[features]
+default = ["host"]
+host = []
+
+[dependencies]
+crypto = { path = "../../../../crypto" }
+r9-rbac = { path = "../r9-rbac" }
+
+[[bin]]
+name = "r9-witness"
+path = "src/bin/witness.rs"
+required-features = ["host"]

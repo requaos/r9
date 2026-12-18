@@ -14,13 +14,18 @@ pub mod tpht;
 mod setops_simd;
 #[forbid(unsafe_code)]
 pub mod roaring;
+pub use roaring::idset64;
 #[forbid(unsafe_code)]
 pub mod setops;
 #[forbid(unsafe_code)]
 pub mod clientset;
 #[forbid(unsafe_code)]
+pub mod waitqueue;
+#[forbid(unsafe_code)]
 pub mod slab;
 #[forbid(unsafe_code)]
 pub mod lz4;
+#[forbid(unsafe_code)]
+pub mod bulk;
 #[forbid(unsafe_code)]
 pub mod aead_pager;

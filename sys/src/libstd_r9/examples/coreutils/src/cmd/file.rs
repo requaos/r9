@@ -1,25 +1,101 @@
 //! `file` — guess a file's type from its first bytes (`file(1)`).
 
-use std::io::Write;
+use std::io::{Read, Write};
+
+/// file.c reads no more than this of a file to judge it.
+const SAMPLE: usize = 6000;
 
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if args.is_empty() {
-        let _ = writeln!(err, "usage: file file ...");
-        return 2;
-    }
-    let mut failed = false;
-    for name in args {
-        match std::fs::read(name) {
-            Ok(data) => {
-                let _ = writeln!(out, "{}", identify(&data));
-            }
-            Err(error) => {
-                let _ = writeln!(err, "file: {name}: {error}");
-                failed = true;
-            }
+    let mut mime = false;
+    let mut names: Vec<&str> = Vec::new();
+    let mut options = true;
+    for argument in args {
+        if options && argument == "--" {
+            options = false;
+        } else if options && argument == "-m" {
+            mime = true;
+        } else if options && argument.starts_with('-') && argument != "-" {
+            let _ = writeln!(err, "usage: file [-m] [file...]");
+            return 2;
+        } else {
+            names.push(argument);
         }
     }
-    if failed { 1 } else { 0 }
+    if names.is_empty() {
+        if !mime {
+            let _ = write!(out, "stdin: ");
+        }
+        let answer = match crate::text::raw_stdin() {
+            Ok(mut stdin) => file_type(&mut stdin, mime),
+            Err(error) => format!("cannot stat: {error}"),
+        };
+        let _ = writeln!(out, "{answer}");
+        return 0;
+    }
+    // file.c pads every name to the longest, except for one name under -m.
+    let width = if !mime || names.len() > 1 {
+        names.iter().map(|name| name.chars().count()).max().unwrap_or(0)
+    } else {
+        0
+    };
+    for name in names {
+        if width > 0 {
+            let _ = write!(out, "{name}:{:pad$}", "", pad = width - name.chars().count() + 1);
+        }
+        let answer = match std::fs::File::open(name) {
+            Ok(mut file) => file_type(&mut file, mime),
+            Err(error) => format!("cannot open: {error}"),
+        };
+        let _ = writeln!(out, "{answer}");
+    }
+    0
+}
+
+/// file.c's `filetype`: the stat first, so a directory or a device is
+/// named without a read, then a bounded read of the contents.
+fn file_type(file: &mut std::fs::File, mime: bool) -> String {
+    const OCTET: &str = "application/octet-stream";
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return format!("cannot stat: {error}"),
+    };
+    if metadata.is_dir() {
+        return if mime { OCTET } else { "directory" }.into();
+    }
+    if let Some(special) = special_file(&metadata) {
+        return if mime { OCTET.into() } else { special };
+    }
+    let mut data = Vec::with_capacity(SAMPLE);
+    if let Err(error) = file.take(SAMPLE as u64).read_to_end(&mut data) {
+        return format!("cannot read: {error}");
+    }
+    if mime {
+        return match identify(&data).as_str() {
+            "empty file" | "English text" | "Ascii" | "UTF-8 text" => "text/plain".into(),
+            _ => OCTET.into(),
+        };
+    }
+    identify(&data)
+}
+
+/// A file no file server keeps: on Plan 9 a stat whose type is neither
+/// `M` (a mount) nor `|` (a pipe), named `#type/name`.  r9's devices
+/// leave the type word zero, so there only a non-zero type is judged.
+#[cfg(target_os = "r9")]
+fn special_file(metadata: &std::fs::Metadata) -> Option<String> {
+    use std::os::r9::fs::MetadataExt;
+    let kind = metadata.type_();
+    if kind == 0 || kind == u16::from(b'M') || kind == u16::from(b'|') {
+        return None;
+    }
+    let kind = char::from_u32(u32::from(kind)).unwrap_or('?');
+    Some(format!("special file #{kind}"))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn special_file(metadata: &std::fs::Metadata) -> Option<String> {
+    let kind = metadata.file_type();
+    (!kind.is_file() && !kind.is_dir()).then(|| "special file".into())
 }
 
 pub fn identify(data: &[u8]) -> String {
@@ -113,14 +189,33 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_named_by_its_type_alone() {
+    fn each_name_is_padded_to_the_longest() {
         let dir = crate::text::scratch("file");
         let file = dir.join("f");
         std::fs::write(&file, b"hello there\n").unwrap();
+        let file = file.to_str().unwrap().to_string();
+        let directory = dir.to_str().unwrap().to_string();
         let mut out = Vec::new();
-        assert_eq!(run(&[file.to_str().unwrap().into()], &mut out, &mut Vec::new()), 0);
-        assert_eq!(String::from_utf8(out).unwrap(), "English text\n");
-        assert_eq!(run(&[], &mut Vec::new(), &mut Vec::new()), 2);
+        assert_eq!(run(&[file.clone(), directory.clone()], &mut out, &mut Vec::new()), 0);
+        let pad = " ".repeat(file.len() - directory.len() + 1);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{file}: English text\n{directory}:{pad}directory\n")
+        );
+        let mut out = Vec::new();
+        assert_eq!(run(&["-m".into(), file.clone()], &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"text/plain\n", "one name under -m is not labelled");
+        assert_eq!(run(&["-z".into()], &mut Vec::new(), &mut Vec::new()), 2);
         crate::text::remove_scratch(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_is_judged_by_its_stat_and_an_endless_one_is_not_read_to_the_end() {
+        let mut out = Vec::new();
+        assert_eq!(run(&["/dev/null".into()], &mut out, &mut Vec::new()), 0);
+        assert_eq!(out, b"/dev/null: special file\n");
+        let mut zero = std::fs::File::open("/dev/zero").unwrap();
+        assert_eq!(file_type(&mut zero, true), "application/octet-stream");
     }
 }

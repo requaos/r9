@@ -464,6 +464,13 @@ impl ProcMigHooks for Hooks {
                 })
                 .collect();
             members.sort_unstable_by_key(|p| p.pid);
+            let identity = port::principal::for_snapshot(pid)?;
+            for p in &members {
+                if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+                    return Err(SNAP_NOT_FROZEN);
+                }
+                port::principal::check_member(identity, p.pid, &p.user)?;
+            }
             let threads = capture_threads(&members);
             let Some(proc) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
                 return Err("proc_mig: no such process");
@@ -488,7 +495,7 @@ impl ProcMigHooks for Hooks {
                     fd,
                     open_mode: (mode & 0xff) as u8,
                     mount_slot: 0,
-                    offset: chan.offset,
+                    offset: chan.shared_offset(),
                     payload: SnapFdPayload::LocalSynthetic {
                         dev_letter: dev_letter(chan.dev),
                         sub_kind: chan.dev as u8,
@@ -502,7 +509,7 @@ impl ProcMigHooks for Hooks {
             let node = LockNode::new();
             let guard = pgrp.lock(&node);
             for (slot, (spec, mount_point)) in guard.mount_snapshot().into_iter().enumerate() {
-                let Ok(mount_slot) = u16::try_from(slot) else { break };
+                let Ok(mount_slot) = u32::try_from(slot) else { break };
                 ns_mounts.push(NsMountEntry { mount_slot, flags: 0, spec, mount_point });
             }
         }

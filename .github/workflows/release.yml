@@ -1,0 +1,142 @@
+name: release
+
+on:
+  push:
+    tags: ['**']
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  images:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Compose release kernel and userspace
+        run: |
+          mkdir dist
+          iso=dist/r9-${{ matrix.arch }}.iso
+          if [[ '${{ matrix.arch }}' == x86_64 ]]; then
+            kernel=$(nix build --no-link --print-out-paths .#kernel-x64-release)
+            builder=$(nix build --no-link --print-out-paths .#iso-builder)
+            nix develop -c cargo xtask image --arch x86-64 --image chain
+            "$builder/bin/r9-iso-builder" "$kernel/kernel-x64.elf" dist --efi \
+              target/images/x86_64/chain.paq bootfs.paq
+            mv dist/boot.iso "$iso"
+          else
+            kernel=$(nix build --no-link --print-out-paths .#kernel-virt-release)
+            nix develop -c cargo xtask image --arch aarch64 --image bootfs
+            nix develop .#release-iso -c bash nix/build-r9-aarch64-iso.sh "$kernel" target/images/aarch64/bootfs.paq "$iso"
+          fi
+          nix develop -c expect nix/release-boot.expect ${{ matrix.arch }} "$iso"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iso-${{ matrix.arch }}
+          path: dist/*.iso
+          if-no-files-found: error
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux window system headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev
+      - name: Build native release with the repository toolchain
+        run: |
+          rustup show active-toolchain
+          cargo build --release --locked --manifest-path tools/r9term/Cargo.toml -p r9term-desktop
+          bin=tools/r9term/target/release/r9term-desktop
+          "$bin" --help
+          mkdir dist
+          if [[ $RUNNER_OS == macOS ]]; then
+            lipo -verify_arch arm64 "$bin"
+            bash tools/r9term/packaging/macos-dmg.sh "$bin" dist/r9term-macos-aarch64.dmg "$TAG"
+            hdiutil verify dist/*.dmg
+          else
+            bash tools/r9term/packaging/linux-tgz.sh "$bin" dist/r9term-linux-x86_64.tgz "${TAG//[^a-zA-Z0-9.+_-]/-}"
+            tar -tzf dist/*.tgz
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Build and check both native ABIs
+        run: |
+          nix develop ./tools/r9term -c gradle --no-daemon --max-workers=2 \
+            -p tools/r9term/android-app :app:assembleRelease -Pr9term.buildNative=true \
+            -Pr9term.versionCode="$GITHUB_RUN_NUMBER" -Pr9term.versionName="$TAG"
+          mkdir dist
+          cp tools/r9term/android-app/app/build/outputs/apk/release/app-release-unsigned.apk dist/r9term-android-unsigned.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -t dist/*.apk "lib/$abi/libr9term_android_ffi.so"
+          done
+      - name: Sign with the release keystore when configured
+        env:
+          KEYSTORE: ${{ secrets.R9TERM_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.R9TERM_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.R9TERM_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.R9TERM_KEY_PASSWORD }}
+        run: |
+          if [[ -z $KEYSTORE ]]; then
+            echo '::notice::No release keystore configured; publishing the unsigned release APK.'
+            exit 0
+          fi
+          store="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$store"' EXIT
+          umask 077
+          printf '%s' "$KEYSTORE" | base64 --decode > "$store"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" sign --ks "$store" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD --out dist/r9term-android.apk dist/r9term-android-unsigned.apk
+          "$signer" verify dist/r9term-android.apk
+          rm dist/r9term-android-unsigned.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [images, desktop, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish all five assets and checksums together
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          assets=(r9-x86_64.iso r9-aarch64.iso r9term-android*.apk r9term-macos-aarch64.dmg r9term-linux-x86_64.tgz)
+          [[ ${#assets[@]} == 5 ]]
+          for file in "${assets[@]}"; do test -s "$file"; done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          gh release create --verify-tag --generate-notes --title "$TAG" -- "$TAG" "${assets[@]}" SHA256SUMS

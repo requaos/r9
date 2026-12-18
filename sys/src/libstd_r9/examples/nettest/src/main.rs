@@ -33,7 +33,7 @@
 //!   * a short read truncates the datagram, and the next one is whole;
 //!   * eight datagrams in flight all arrive in order, and a burst of 32
 //!     is measured;
-//!   * a name is refused — there is no resolver in the kernel — and a
+//!   * a name is refused as `NotFound` — the gate runs no /net/cs — and a
 //!     literal address is not.
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -536,14 +536,15 @@ fn udp_refuses_what_has_no_verb() -> R {
 // Names
 // ---------------------------------------------------------------------------
 
-/// There is no resolver in the kernel: a name is refused, in the kind; a
-/// literal address never needs one.
+/// The gate runs no /net/cs, so a name is untranslated and refused as
+/// `NotFound` (lookup is supported, the name was not found); a literal
+/// address never needs cs.
 fn lookup_refuses_names() -> R {
     fn refused_name(what: &str, answer: io::Result<impl Sized>) -> R {
         match answer {
-            Ok(_) => Err(format!("{what} was resolved: the kernel has no resolver")),
-            Err(err) if err.kind() == ErrorKind::Unsupported => Ok(()),
-            Err(err) => Err(format!("{what} came back as {err:?}, not Unsupported")),
+            Ok(_) => Err(format!("{what} was resolved with no /net/cs")),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("{what} came back as {err:?}, not NotFound")),
         }
     }
     for name in ["localhost", "nonexistent.invalid"] {

@@ -61,6 +61,10 @@ struct SimDevice {
     rsp: Rc<RefCell<Vec<u8>>>,
     used: Rc<RefCell<Vec<u8>>>,
     packets: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// A slow device: an avail publish is only noted, and `complete_late`
+    /// answers it after the driver has given up polling.
+    slow: Rc<RefCell<bool>>,
+    late: Rc<RefCell<usize>>,
 }
 
 impl SimDevice {
@@ -70,7 +74,25 @@ impl SimDevice {
             rsp: Rc::new(RefCell::new(vec![0u8; PAGE])),
             used: Rc::new(RefCell::new(vec![0u8; 6 + 8 * QSIZE as usize])),
             packets: Rc::new(RefCell::new(Vec::new())),
+            slow: Rc::new(RefCell::new(false)),
+            late: Rc::new(RefCell::new(0)),
         }
+    }
+
+    fn published(&self) {
+        if *self.slow.borrow() {
+            *self.late.borrow_mut() += 1;
+        } else {
+            self.complete();
+        }
+    }
+
+    fn complete_late(&self) {
+        let mut late = self.late.borrow_mut();
+        assert!(*late > 0, "no late request to answer");
+        *late -= 1;
+        drop(late);
+        self.complete();
     }
 
     fn complete(&self) {
@@ -235,7 +257,7 @@ impl RingMem for Mem {
             && off == AVAIL_OFF_IDX
             && let Some(sim) = &self.sim
         {
-            sim.complete();
+            sim.published();
         }
     }
     fn write_u32(&self, off: usize, v: u32) {
@@ -741,4 +763,199 @@ fn display_resize_retires_and_recreates_resources_repeatedly() {
         .map(|packet| devgpu::decode_resource_create_2d(packet).expect("create").resource_id)
         .collect();
     assert_eq!(creates, [2, 3, 4]);
+}
+
+fn sim_backend(sim: &SimDevice) -> VirtioGpuBackend<Mem, MockDma> {
+    let queue = GpuQueue::new(
+        Mem::plain("desc", 16 * QSIZE as usize),
+        Mem::avail(sim),
+        Mem::used(sim),
+        vec![(Mem::request_page(0, sim), 0x4000_0000), (Mem::request_page(1, sim), 0x4000_1000)],
+        Mem::response(sim),
+        0x5000_0000,
+        PAGE as u32,
+        QSIZE,
+    )
+    .expect("queue");
+    VirtioGpuBackend::new(queue, Mem::plain("notify", 64), 8, 0, MockDma::new(64, 64), 64, 64)
+}
+
+/// H26: a reply that misses the poll budget must not wedge the controlq.
+/// The late used entry is drained before the next request reuses the chain.
+#[test]
+fn a_late_controlq_reply_is_drained_instead_of_wedging_the_queue() {
+    let sim = SimDevice::new(2);
+    let mut backend = sim_backend(&sim);
+    let rect = GpuRect::new(0, 0, 64, 64);
+
+    *sim.slow.borrow_mut() = true;
+    let transfer = devgpu::encode_transfer_to_host_2d(0, 1, 0, rect);
+    assert_eq!(
+        backend.submit_control(&transfer).err(),
+        Some("virtio-gpu: controlq response did not arrive")
+    );
+    // Still in flight: the chain belongs to the device, so nothing is posted.
+    let flush = devgpu::encode_resource_flush(0, 1, rect);
+    assert_eq!(
+        backend.submit_control(&flush).err(),
+        Some("virtio-gpu: an earlier controlq request is still in flight")
+    );
+    assert_eq!(*sim.late.borrow(), 1, "the chain was reposted while the device owned it");
+
+    sim.complete_late();
+    *sim.slow.borrow_mut() = false;
+    for _ in 0..4 {
+        backend.submit_control(&flush).expect("the controlq recovers after the late reply");
+    }
+    let packets = sim.packets.borrow();
+    let types: Vec<u32> = packets.iter().map(|p| decode_ctrl_hdr(p).expect("hdr").typ).collect();
+    assert_eq!(types[0], VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
+    assert!(types[1..].iter().all(|&t| t == VIRTIO_GPU_CMD_RESOURCE_FLUSH), "{types:#x?}");
+    assert_eq!(types.len(), 5);
+}
+
+/// A timed-out SUBMIT_3D still retires its fence when its reply is drained.
+#[test]
+fn a_drained_late_submit_retires_its_fence() {
+    let sim = SimDevice::new(2);
+    let mut backend = sim_backend(&sim);
+    *sim.slow.borrow_mut() = true;
+    let submit = devgpu::encode_submit_3d(7, 9, &[0u8; 4]).expect("submit");
+    assert!(backend.submit_control(&submit).is_err());
+    assert!(!backend.fence_completed(7, 9).expect("fence"));
+    sim.complete_late();
+    *sim.slow.borrow_mut() = false;
+    backend.display_info().expect("the next request drains the late reply first");
+    assert!(backend.fence_completed(7, 9).expect("fence"));
+}
+
+// ---------------------------------------------------------------------------
+// Time-based poll deadlines.
+// ---------------------------------------------------------------------------
+
+std::thread_local! {
+    static FAKE_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FAKE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A clock that advances 1 ms on every read.
+fn fake_clock() -> Option<u64> {
+    FAKE_READS.with(|reads| reads.set(reads.get() + 1));
+    FAKE_NOW.with(|now| {
+        let at = now.get();
+        now.set(at + 1_000);
+        Some(at)
+    })
+}
+
+fn fake_clock_reset() {
+    FAKE_NOW.with(|now| now.set(0));
+    FAKE_READS.with(|reads| reads.set(0));
+}
+
+fn fake_clock_reads() -> u64 {
+    FAKE_READS.with(|reads| reads.get())
+}
+
+#[test]
+fn a_timed_wait_ends_at_its_deadline_not_a_spin_count() {
+    fake_clock_reset();
+    let mut reaps = 0u64;
+    let got: Option<()> = virtio::poll_deadline(fake_clock, 50_000, 7, || {
+        reaps += 1;
+        None
+    });
+    assert!(got.is_none());
+    // The start read, then one read per 64 reaps until 50 ms have passed.
+    assert_eq!(fake_clock_reads(), 51);
+    assert_eq!(reaps, 50 * 64);
+}
+
+#[test]
+fn a_timed_wait_returns_the_reply_that_lands_before_the_deadline() {
+    fake_clock_reset();
+    let mut reaps = 0u64;
+    let got = virtio::poll_deadline(fake_clock, 50_000, 7, || {
+        reaps += 1;
+        (reaps == 1_000).then_some(reaps)
+    });
+    assert_eq!(got, Some(1_000));
+}
+
+#[test]
+fn without_a_clock_the_wait_falls_back_to_the_spin_count() {
+    fn no_clock() -> Option<u64> {
+        None
+    }
+    let mut reaps = 0u32;
+    let got: Option<()> = virtio::poll_deadline(no_clock, 1, 7, || {
+        reaps += 1;
+        None
+    });
+    assert!(got.is_none());
+    assert_eq!(reaps, 7);
+}
+
+#[test]
+fn a_clock_that_disappears_ends_the_wait() {
+    fn vanishing() -> Option<u64> {
+        let first = FAKE_READS.with(|reads| {
+            reads.set(reads.get() + 1);
+            reads.get() == 1
+        });
+        first.then_some(0)
+    }
+    fake_clock_reset();
+    let mut reaps = 0u64;
+    let got: Option<()> = virtio::poll_deadline(vanishing, u64::MAX, 7, || {
+        reaps += 1;
+        None
+    });
+    assert!(got.is_none());
+    assert_eq!(reaps, 64);
+}
+
+/// The controlq gives up after `GPU_POLL_DEADLINE_US` of clock time, then
+/// drains the late reply on the next call and does not stay latched.
+#[test]
+fn the_controlq_times_out_by_clock_and_drains_the_late_reply() {
+    let sim = SimDevice::new(2);
+    let mut backend = sim_backend(&sim).with_poll_clock(fake_clock);
+    let rect = GpuRect::new(0, 0, 64, 64);
+
+    fake_clock_reset();
+    *sim.slow.borrow_mut() = true;
+    let transfer = devgpu::encode_transfer_to_host_2d(0, 1, 0, rect);
+    assert_eq!(
+        backend.submit_control(&transfer).err(),
+        Some("virtio-gpu: controlq response did not arrive")
+    );
+    assert_eq!(fake_clock_reads(), virtio::GPU_POLL_DEADLINE_US / 1_000 + 1);
+
+    // The drain waits one more deadline, then refuses without reposting.
+    fake_clock_reset();
+    let flush = devgpu::encode_resource_flush(0, 1, rect);
+    assert_eq!(
+        backend.submit_control(&flush).err(),
+        Some("virtio-gpu: an earlier controlq request is still in flight")
+    );
+    assert_eq!(fake_clock_reads(), virtio::GPU_POLL_DEADLINE_US / 1_000 + 1);
+    assert_eq!(*sim.late.borrow(), 1, "the chain was reposted while the device owned it");
+
+    sim.complete_late();
+    *sim.slow.borrow_mut() = false;
+    for _ in 0..3 {
+        backend.submit_control(&flush).expect("the late reply is drained and the queue is free");
+    }
+    let types: Vec<u32> =
+        sim.packets.borrow().iter().map(|p| decode_ctrl_hdr(p).expect("hdr").typ).collect();
+    assert_eq!(
+        types,
+        [
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH
+        ]
+    );
 }

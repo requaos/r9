@@ -1,0 +1,148 @@
+# x64-venue.yml — H16's venue check, manual only.  It runs the four x64 composed gates
+# (boot-r9-smoke-x64 with R9_SMP=1, boot-r9-net-smoke-x64, boot-r9-auth-x64,
+# boot-r9-tier1-x64) at the given refs on a native amd64 Linux runner, one QEMU at a time
+# per job, and classifies each failure as venue vs code against the Rosetta/Docker
+# signatures in nix/gates/x64-venue-baseline.json.  One job per ref; the work is
+# nix/gates/x64-venue-check.sh, which runs the same way on an owner amd64 host.
+#
+# Triggers: workflow_dispatch (inputs below), or a push to a branch named ci/x64-venue*
+# (the defaults).  Nothing else here changes how gates.yml or xtask.yml run.
+#
+# Supply chain (T-01-80): actions pinned by full commit sha, no secrets.  The uploaded logs
+# are the same stdout the gates.yml jobs already print to the public job log.
+
+name: x64-venue
+
+on:
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: "refs, space separated; BASE+PICK cherry-picks PICK onto BASE; HEAD = the dispatched commit"
+        type: string
+        default: "9fe5bde4+1c0334ce HEAD"
+      accel:
+        description: "auto = kvm and tcg if the runner has usable KVM, else tcg; all = kvm, kvm-qemu64 and tcg"
+        type: choice
+        default: auto
+        options: [auto, kvm, tcg, kvm-qemu64, all]
+      gates:
+        description: "comma list of smoke-smp1, net-smoke, auth, tier1"
+        type: string
+        default: "smoke-smp1,net-smoke,auth,tier1"
+      runner:
+        description: "runner label (amd64 Linux)"
+        type: string
+        default: ubuntu-latest
+  push:
+    branches: ["ci/x64-venue*"]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.plan.outputs.refs }}
+    steps:
+      - id: plan
+        env:
+          REFS: ${{ inputs.refs || '9fe5bde4+1c0334ce HEAD' }}
+        run: |
+          python3 -I - <<'EOF'
+          import json, os, re, sys
+          refs = [r for r in re.split(r"[\s,]+", os.environ["REFS"]) if r]
+          bad = [r for r in refs if not re.fullmatch(r"[A-Za-z0-9._/+-]{1,100}", r)]
+          if bad or not refs:
+              sys.exit(f"bad refs: {bad or refs}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("refs=" + json.dumps(refs) + "\n")
+          print(refs)
+          EOF
+
+  venue:
+    needs: plan
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 345 # build + four gates per accel; hosted jobs stop at 360
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+    env:
+      REF: ${{ matrix.ref }}
+      ACCEL: ${{ inputs.accel || 'auto' }}
+      GATES: ${{ inputs.gates || 'smoke-smp1,net-smoke,auth,tier1' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # BASE+PICK refs and the fix-ancestry flags need history
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: The host, for the record
+        run: |
+          uname -a
+          nproc
+          free -g | head -2
+          grep -m1 'model name' /proc/cpuinfo || true
+          grep -cwE 'vmx|svm' /proc/cpuinfo || true
+      # Hosted Linux runners expose /dev/kvm root-only; open it to the job user, then probe
+      # with KVM_GET_API_VERSION.  No usable KVM: every requested KVM accel falls back to tcg.
+      - name: Enable and probe KVM
+        id: kvm
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sleep 1
+          fi
+          if python3 -I -c 'import fcntl, os, sys; fd = os.open("/dev/kvm", os.O_RDWR); v = fcntl.ioctl(fd, 0xAE00); print("KVM API", v); sys.exit(v != 12)'; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "usable=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::no usable /dev/kvm on this runner: TCG only"
+          fi
+      - name: Choose accels
+        id: accel
+        env:
+          KVM: ${{ steps.kvm.outputs.usable }}
+        run: |
+          case "$ACCEL" in
+            auto) a=$([ "$KVM" = true ] && echo kvm,tcg || echo tcg) ;;
+            all) a=$([ "$KVM" = true ] && echo kvm,kvm-qemu64,tcg || echo tcg) ;;
+            kvm|kvm-qemu64) a=$([ "$KVM" = true ] && echo "$ACCEL" || echo tcg) ;;
+            tcg) a=tcg ;;
+            *) echo "accel $ACCEL?"; exit 1 ;;
+          esac
+          [ "$KVM" = true ] || [ "$ACCEL" = tcg ] || [ "$ACCEL" = auto ] || echo "::warning::accel $ACCEL requested without usable KVM: fell back to tcg"
+          echo "list=$a" >> "$GITHUB_OUTPUT"
+          echo "accels: $a"
+      - name: x64 venue check (${{ matrix.ref }})
+        env:
+          ACCELS: ${{ steps.accel.outputs.list }}
+        run: bash nix/gates/x64-venue-check.sh --accel "$ACCELS" --gates "$GATES" --out target/gates/x64-venue "$REF"
+      - name: Report
+        if: always()
+        run: |
+          if [ -d target/gates/x64-venue ]; then
+            bash nix/gates/x64-venue-check.sh --report-only --out target/gates/x64-venue >/dev/null || true
+            cat target/gates/x64-venue/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+            cat target/gates/x64-venue/summary.tsv >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+      - name: Artifact name
+        if: always()
+        id: name
+        run: echo "name=x64-venue-$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '_')-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: |
+            target/gates/x64-venue/**/*.log
+            target/gates/x64-venue/**/*.rc
+            target/gates/x64-venue/**/meta.json
+            target/gates/x64-venue/summary.*
+          if-no-files-found: warn

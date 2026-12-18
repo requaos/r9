@@ -16,6 +16,15 @@ cargo build --release --manifest-path tools/r9term/Cargo.toml -p r9term-desktop
 
 ## Run
 
+From the repository root with Nix:
+
+```sh
+nix run .#r9term-aarch64-darwin
+nix run .#r9term-x86_64-linux
+```
+
+Without arguments the app opens the local demo, including from Finder. Use `--` before connection arguments in `nix run`.
+
 Local smoke test with no server:
 
 ```sh
@@ -26,7 +35,7 @@ Pinned drawterm session to an r9 CPU server:
 
 ```sh
 tools/r9term/target/release/r9term-desktop \
-  -h cpu.lab.r9 -p 564 -u glenda -d lab.r9 \
+  -h cpu.lab.r9 -p 17010 -u glenda -d lab.r9 \
   --psk "$(printf '11%.0s' {1..32})" \
   --server-pub "$(printf '22%.0s' {1..32})"
 ```

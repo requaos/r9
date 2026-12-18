@@ -38,21 +38,20 @@
 #       (banner → devenv: bootconf init=/amd64/init -c → paqfs →
 #       version — the bootconf line streams between banner and paqfs,
 #       never staged after) →
-#     the hostfwd pair observed HOST-side while the guest boots
-#       (ss/netstat loopback entries 127.0.0.1:17010 + 127.0.0.1:5670 —
-#       the emitter's slirp argv carries the D-04 pair) →
-#     the cpurc ladder in EMISSION order through the END:
-#       cpurc: PAIR-OK → ETHER-OK → KEYFS-OK → AUTHSRV-LISTEN →
-#       FACTOTUM-OK → LISTEN-17010 → DONE →
+#     the cpu hostfwd observed HOST-side while the guest boots
+#       (the ss/netstat loopback entry 127.0.0.1:17010 — the emitter's
+#       slirp argv carries it) →
+#     the cpurc ladder in EMISSION order through the END (mesh-only,
+#       2026-12-16: the Harvey pairing/keyfs/authsrv/p9sk1 legs are
+#       retired): ETHER-OK → FACTOTUM-OK → CPUSRV-LISTEN → DONE →
 #     the post-cpurc % prompt →
 #     the whole-capture post-passes: zero cpurc: FAIL, zero panic,
 #     and ZERO desktop font-line markers (latin1.8.font — DESK-02's
 #     backstop living in the standing gate: the desktop starts ONLY
 #     in-session) + the bootconf and DONE lines present.
-#   HONEST SCOPE: the leg proves BRING-UP (the listeners standing),
-#   not an interactive session — the scripted login → shell-marker
-#   round-trip is 19-08's drawterm-gate-x64 (one gate one concern;
-#   the two compose).  expect_before fast-fails on the panic AND
+#   HONEST SCOPE: the leg proves BRING-UP (cpusrv announced on 17010),
+#   not a session — the noise_ik session round-trip is
+#   boot-r9-cpu-session-x64 (guarded until cpusrv Phases 2-3 land).  expect_before fast-fails on the panic AND
 #   cpurc: FAIL vocabularies for the whole run.
 #
 #   The aarch64 gate's stacksmoke stage maps to boot(8)'s own
@@ -569,8 +568,9 @@ puts stderr "smoke-r9-x64: stage ok — nic-bind (#l0: virtio: 1000Mbps: bind li
 #    same composed gate.  The chain leg is DONE — kill its qemu first
 #    (one live guest at a time; the cpu leg owns the wire from here).
 #    The spawn argv is the SPLIT R9_NETDEV_ARGV: the emitter's slirp
-#    tokens carrying the D-04 hostfwd pair (127.0.0.1:17010 cpu +
-#    127.0.0.1:5670 auth) — NO netdev literal here (the 16-06 rule).
+#    tokens carrying the D-04 hostfwd pair (127.0.0.1:17010 cpu; the
+#    5670 auth forward is vestigial since mesh-only) — NO netdev
+#    literal here (the 16-06 rule).
 #    The ISO already carries the bootconf append (the caller composed
 #    it with --append=init=/amd64/init -c): NOTHING is typed on this
 #    leg — every marker is boot-flow output (the direct-run
@@ -619,25 +619,18 @@ stage cpu-bootconf {devenv: bootconf init=/amd64/init -c}
 stage cpu-paqfs    {paqfs\.\.\.}
 stage cpu-version  {version\.\.\.}
 
-# 8b. the hostfwd pair observed host-side while the guest boots (the
-#     committed TOML pair rides the emitter's argv; qemu's eager bind
-#     aborts on failure — this makes BOTH loopback entries explicit;
-#     the exec does not consume the pty buffer)
+# 8b. the cpu hostfwd observed host-side while the guest boots (qemu's
+#     eager bind aborts on failure; the exec does not consume the pty
+#     buffer)
 hostfwd_stage 17010
-hostfwd_stage 5670
 
 # 8c. the cpurc ladder in EMISSION order (the ordered stages ARE the
-#     order assertion — expect consumes the buffer to each match):
-#     pairing → the ether reception seam (the hostfwd pair's guest
-#     side, 19-08) → keyfs → the listen1 -t authsrv announce →
-#     factotum's key write → the aux/listen tcp17010 announce → DONE.
-#     A cpurc: FAIL marker anywhere fast-aborts via expect_before.
-stage cpu-pair-ok        {cpurc: PAIR-OK}
+#     order assertion): the ether reception seam → factotum up → cpusrv
+#     announced on tcp 17010 → DONE.  A cpurc: FAIL marker anywhere
+#     fast-aborts via expect_before.
 stage cpu-ether-ok       {cpurc: ETHER-OK}
-stage cpu-keyfs-ok       {cpurc: KEYFS-OK}
-stage cpu-authsrv-listen {cpurc: AUTHSRV-LISTEN}
 stage cpu-factotum-ok    {cpurc: FACTOTUM-OK}
-stage cpu-listen-17010   {cpurc: LISTEN-17010}
+stage cpu-cpusrv-listen  {cpurc: CPUSRV-LISTEN}
 stage cpu-ladder-done    {cpurc: DONE}
 
 # 8d. the post-cpurc % prompt — init's own loop after cpurc returns
@@ -684,8 +677,13 @@ if {[string first "cpurc: DONE" $cpuwhole] < 0} {
     cleanup
     exit 1
 }
-puts stderr "smoke-r9-x64: cpu post-pass ok — the bootconf line + DONE present whole-capture"
+if {[string first "cpusrv: listening on 0.0.0.0:17010" $cpuwhole] < 0} {
+    puts stderr "smoke-r9-x64: cpusrv's listener line is absent from the cpu capture (cpurc announced 17010 but cpusrv never said so)"
+    cleanup
+    exit 1
+}
+puts stderr "smoke-r9-x64: cpu post-pass ok — the bootconf line, cpusrv's listener line and DONE present whole-capture"
 
-puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, rc's -c and rcmain legs, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the hostfwd pair observed host-side (17010 + 5670), the cpurc ladder in order (PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
+puts stderr "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, rc's -c and rcmain legs, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the cpu hostfwd observed host-side (17010), the cpurc ladder in order (ETHER-OK, FACTOTUM-OK, CPUSRV-LISTEN, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers"
 cleanup
 exit 0

@@ -16,6 +16,7 @@ dependencies = [
  "crypto",
  "html5gum",
  "init",
+ "meshsession",
  "r9-9p",
  "zeroize",
 ]
@@ -127,6 +128,7 @@ dependencies = [
  "blake3",
  "chacha20",
  "curve25519-dalek",
+ "ds",
  "ed25519-dalek",
  "hkdf",
  "hmac",
@@ -211,6 +213,10 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "ds"
+version = "0.1.0"
 
 [[package]]
 name = "ed25519"
@@ -338,6 +344,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshsession"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-9p",
+ "r9-identity-transport",
+ "r9term-proto",
+ "zeroize",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -370,6 +387,20 @@ dependencies = [
 [[package]]
 name = "r9-9p"
 version = "0.1.0"
+
+[[package]]
+name = "r9-identity-transport"
+version = "0.1.0"
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "zeroize",
+]
 
 [[package]]
 name = "rand_core"

@@ -1,4 +1,4 @@
-//! A small 9P2000 client: enough for `import` and `rx` to read a remote
+//! A small 9P2000 client: enough for `rx` to read a remote
 //! file and run a remote command.
 
 use std::io::{Read, Write};

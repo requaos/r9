@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Native winit + wgpu frontend for r9term"
 
 [dependencies]
+meshsession = { path = "../../../../sys/src/libstd_r9/examples/meshsession" }
 crypto = { workspace = true }
 r9-9p = { workspace = true }
 r9term-proto = { workspace = true }
@@ -21,6 +22,9 @@ wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 wgpu = { workspace = true }
+
+[dev-dependencies]
+r9term-android-ffi = { path = "../r9term-android-ffi" }
 
 [[bin]]
 name = "r9term-desktop"

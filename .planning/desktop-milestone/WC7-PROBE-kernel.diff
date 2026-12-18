@@ -1,0 +1,253 @@
+diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
+index a9ab29dd369d791e0cb6559862ec20064745894b..f73c0018e013dd709848254f95202ccef3b8ae37 100644
+--- a/port/src/aead_loop.rs
++++ b/port/src/aead_loop.rs
+@@ -1958,5 +1958,6 @@ pub(crate) fn finish_mount_noise(
+     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
+     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
+-    let session = handshake.finish(secret);
++    let mut session = handshake.finish(secret);
++    crate::mesh::wc7_configure(&mut session)?;
+     Ok(wrap_sealed(session, Some(factotum), raw_r, raw_w, msize))
+ }
+@@ -2028,5 +2029,6 @@ pub(crate) fn rebind_mount_noise(
+     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
+     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
+-    let session = handshake.finish(secret);
++    let mut session = handshake.finish(secret);
++    crate::mesh::wc7_configure(&mut session)?;
+     let raw_w = Arc::new(Lock::new("aeadloop-rebind-raw-w", raw_w));
+     let raw_r = Arc::new(Lock::new("aeadloop-rebind-raw-r", raw_r));
+diff --git a/port/src/chan/transport.rs b/port/src/chan/transport.rs
+index b36e881aead61e22cb4675b308b26115d93547ef..d7cba56b6f2a95712468ab58e791467cc681af45 100644
+--- a/port/src/chan/transport.rs
++++ b/port/src/chan/transport.rs
+@@ -383,4 +383,5 @@ static REKEY_AFTER_OVERRIDE: core::sync::atomic::AtomicU64 =
+ /// prologue; the default stays `REKEY_AFTER_PACKETS`.
+ pub fn set_rekey_after_from_cmdline(cmdline: &str) {
++    crate::mesh::wc7_boot(cmdline);
+     if let Some(value) = parse_rekey_after(cmdline) {
+         REKEY_AFTER_OVERRIDE.store(value, core::sync::atomic::Ordering::Relaxed);
+diff --git a/port/src/globalalloc.rs b/port/src/globalalloc.rs
+index 54c36d589a20e6acd76cf54fdb70ecddb6536f60..df8dafc21e9a1ffc573d381c3dd91c3ba13e7249 100644
+--- a/port/src/globalalloc.rs
++++ b/port/src/globalalloc.rs
+@@ -340,4 +340,5 @@ mod global {
+     unsafe impl GlobalAlloc for GlobalQuickAlloc {
+         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            crate::mesh::wc7_alloc(layout.size());
+             let (p, low) = self.with_allocator(|quick| {
+                 let p = quick.malloc(layout);
+@@ -354,4 +355,5 @@ mod global {
+         }
+         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++            crate::mesh::wc7_alloc(new_size);
+             let (grown, low) = self.with_allocator(|quick| {
+                 // SAFETY: QuickFit::realloc's caller contract is met
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+index bae7580ce81ef9a8b6ef9e31390b022b3b5e880c..d0c02e5f10fc650c834a990972abbc8ceb080a8b 100644
+--- a/port/src/mesh.rs
++++ b/port/src/mesh.rs
+@@ -1169,4 +1169,6 @@ fn serve_with(
+             let Some(session) = session else { continue };
+             let mut session = *session;
++            wc7_configure(session.session_mut())?;
++            let mut sample = Sample::default();
+             let peer = factotum.peer_node().filter(|peer| *peer != [0u8; 16]);
+             let cap = factotum.cap_token();
+@@ -1206,4 +1208,8 @@ fn serve_with(
+                 };
+                 crate::exportfs::stage(12);
++                let op = packet[4];
++                sample.observe(&packet);
++                let before = wc7_counts();
++                let start = crate::smp::cycles();
+                 let replies = {
+                     let node = LockNode::new();
+@@ -1214,5 +1220,12 @@ fn serve_with(
+                 };
+                 crate::exportfs::stage(13);
++                if op == crate::chan::wire::TSTREAM {
++                    sample.service += crate::smp::cycles().wrapping_sub(start);
++                    let after = wc7_counts();
++                    sample.allocs += after.0 - before.0;
++                    sample.requested += after.1 - before.1;
++                }
+                 for reply in &replies {
++                    sample.observe(reply);
+                     let node = LockNode::new();
+                     let mut writer = io_w.lock(&node);
+@@ -1220,4 +1233,8 @@ fn serve_with(
+                 }
+                 crate::exportfs::stage(14);
++                if op == crate::chan::wire::TCLUNK && sample.bytes != 0 {
++                    crate::println!("wc7: frames={} bytes={} zeros={} lz4={} service={} allocs={} requested={}", sample.frames, sample.bytes, sample.zeros, sample.lz4, sample.service, sample.allocs, sample.requested);
++                    sample = Sample::default();
++                }
+             }
+         }
+@@ -1266,4 +1283,5 @@ const MAX_ROOT_VFS_READ: usize = 64 * 1024;
+ /// The exported tree: the boot paqfs root, with refcounted chans per walked qid.
+ struct RootVfs {
++    fixture: Vec<u8>,
+     root: Chan,
+     chans: BTreeMap<u64, (Chan, usize)>,
+@@ -1275,5 +1293,5 @@ impl RootVfs {
+             .ok_or("mesh: devroot not mounted")?
+             .attach_root()?;
+-        Ok(RootVfs { root, chans: BTreeMap::new() })
++        Ok(RootVfs { root, chans: BTreeMap::new(), fixture: Vec::new() })
+     }
+
+@@ -1303,4 +1321,7 @@ impl ExportVfs for RootVfs {
+
+     fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
++        if WC7.load(Ordering::Relaxed) != 0 && from.path == self.root.qid.path && name == b"wc7-fixture" {
++            return Ok(Qid { path: u64::MAX, vers: 0, typ: 0 });
++        }
+         let nc = if let Some((base, _)) = self.chans.get(&from.path) {
+             crate::namec::walk_one(base, name).map_err(|_| "mesh: no such file")?
+@@ -1326,4 +1347,7 @@ impl ExportVfs for RootVfs {
+         count: u32,
+     ) -> core::result::Result<Vec<u8>, &'static str> {
++        if WC7.load(Ordering::Relaxed) != 0 && qid.path == u64::MAX {
++            return Ok(self.fixture.get(offset as usize..).unwrap_or_default().iter().take(count as usize).copied().collect());
++        }
+         let c = self.opened(qid, OREAD)?;
+         let cap = (count as usize).min(MAX_ROOT_VFS_READ);
+@@ -1340,4 +1364,10 @@ impl ExportVfs for RootVfs {
+         _data: &[u8],
+     ) -> core::result::Result<u32, &'static str> {
++        if WC7.load(Ordering::Relaxed) != 0 && _qid.path == u64::MAX && _offset == self.fixture.len() as u64 {
++            let n = if _offset == 0 { _data.len().min(2049) } else { _data.len() };
++            if self.fixture.len() + n > 65536 { return Err("wc7: fixture limit"); }
++            self.fixture.extend_from_slice(&_data[..n]);
++            return Ok(n as u32);
++        }
+         Err("mesh: the boot tree is read-only")
+     }
+@@ -1700,4 +1730,110 @@ pub(crate) fn registered_count(mnt: &Arc<Mnt>) -> usize {
+ }
+
++static WC7: AtomicUsize = AtomicUsize::new(0);
++static ALLOCS: AtomicUsize = AtomicUsize::new(0);
++static REQUESTED: AtomicUsize = AtomicUsize::new(0);
++
++pub(crate) fn wc7_alloc(size: usize) {
++    ALLOCS.fetch_add(1, Ordering::Relaxed);
++    REQUESTED.fetch_add(size, Ordering::Relaxed);
++}
++
++fn wc7_counts() -> (usize, usize) {
++    (ALLOCS.load(Ordering::Relaxed), REQUESTED.load(Ordering::Relaxed))
++}
++
++pub(crate) fn wc7_boot(cmdline: &str) {
++    for arg in cmdline.split_whitespace() {
++        let mode = match arg {
++            "wc7=raw" => 1,
++            "wc7=sparse" => 2,
++            "wc7=lz4" => 3,
++            _ => continue,
++        };
++        WC7.store(mode, Ordering::Relaxed);
++    }
++}
++
++pub(crate) fn wc7_configure(session: &mut crate::chan::transport::Session) -> Result<()> {
++    match WC7.load(Ordering::Relaxed) {
++        2 => session.enable_sparse_bulk(),
++        3 => session.enable_lz4_bulk_for_non_sensitive_single_principal().map_err(|_| "wc7: scratch")?,
++        _ => (),
++    }
++    Ok(())
++}
++
++#[derive(Default)]
++struct Sample { frames: usize, bytes: usize, zeros: usize, lz4: usize, service: u64, allocs: usize, requested: usize }
++
++impl Sample {
++    fn observe(&mut self, packet: &[u8]) {
++        use crate::chan::{wire, tlv};
++        if !matches!(packet[4], wire::TSTREAM | wire::RSTREAM) || packet.len() < 28 { return; }
++        self.frames += 1;
++        self.bytes += packet.len();
++        let h = wire::Header::decode(packet[..28].try_into().unwrap());
++        if let Some(ext) = packet.get(28..28 + h.ext_len as usize)
++            && let Ok(parsed) = tlv::parse(h.ext_mask, ext)
++            && let Some(layout) = parsed.bulk_layout {
++            self.zeros += usize::from(layout.flags() & ds::bulk::ZERO != 0);
++            self.lz4 += usize::from(layout.flags() & ds::bulk::LZ4 != 0);
++        }
++    }
++}
++
++#[inline(never)]
++fn wc7_probe(mnt: &Mnt, root: u32) -> Result<()> {
++    use crate::chan::msg::{STREAM_OPEN_READ, STREAM_OPEN_WRITE};
++    use crate::smp::cycles;
++    let fixture = mnt.walk(root, b"wc7-fixture").map_err(|_| "wc7: fixture walk")?.0;
++    let mut bytes = vec![0; 3 * 4096 + 7];
++    bytes[8192..12288].fill(0x53);
++    bytes[12288] = 9;
++    mnt.stream_open(fixture, 11, STREAM_OPEN_WRITE)?;
++    if mnt.stream_write(fixture, 11, 0, &bytes)? != 2049 { return Err("wc7: short commit"); }
++    mnt.stream_fin(fixture, 11)?;
++    mnt.stream_open_at(fixture, 11, STREAM_OPEN_WRITE, 2049)?;
++    if mnt.stream_write(fixture, 11, 0, &bytes)? as usize != bytes.len()-2049 { return Err("wc7: resume"); }
++    mnt.stream_fin(fixture, 11)?;
++    mnt.stream_open(fixture, 12, STREAM_OPEN_READ)?;
++    for (i, expected) in bytes.chunks(4096).enumerate() {
++        if mnt.stream_read(fixture, 12, (i * 4096) as u64, 4096)? != expected { return Err("wc7: fixture mismatch"); }
++    }
++    mnt.stream_fin(fixture, 12)?;
++    mnt.clunk(fixture)?;
++    crate::println!("wc7: fixture ok");
++    let arch = mnt.walk(root, b"arm64").map_err(|_| "wc7: arch")?.0;
++    let bin = mnt.walk(arch, b"bin").map_err(|_| "wc7: bin")?.0;
++    let fid = mnt.walk(bin, b"rhello").map_err(|_| "wc7: rhello")?.0;
++    let mut logical = 0;
++    let mut data_time = 0;
++    let mut small = Vec::new();
++    let mut allocs = 0;
++    let mut requested = 0;
++    mnt.stream_open(fid, 13, STREAM_OPEN_READ)?;
++    loop {
++        let before = wc7_counts();
++        let start = cycles();
++        let data = mnt.stream_read(fid, 13, logical, 4096)?;
++        data_time += cycles().wrapping_sub(start);
++        let after = wc7_counts();
++        allocs += after.0 - before.0;
++        requested += after.1 - before.1;
++        if data.is_empty() { break; }
++        let start = cycles();
++        let head = mnt.read(fid, logical, 16)?;
++        small.push(cycles().wrapping_sub(start));
++        if !data.starts_with(&head) || data != mnt.read(fid, logical, 4096)? { return Err("wc7: read mismatch"); }
++        logical += data.len() as u64;
++    }
++    if logical == 0 || mnt.stream_committed(fid, 13) != logical { return Err("wc7: cursor"); }
++    mnt.stream_fin(fid, 13)?;
++    for f in [fid, bin, arch] { mnt.clunk(f)?; }
++    small.sort_unstable();
++    crate::println!("wc7: mode={} rhello={} read={} p95={} max={} allocs={} requested={}", WC7.load(Ordering::Relaxed), logical, data_time, small[small.len()*95/100], small[small.len()-1], allocs, requested);
++    Ok(())
++}
++
+ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
+     let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
+@@ -1713,4 +1849,13 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
+     let mut root = crate::devmnt::attach(&mnt, b"")?;
+     let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
++    if WC7.load(Ordering::Relaxed) != 0 {
++        wc7_probe(&mnt, root_fid)?;
++        let AuthMode::Factotum { path, dom, node } = &auth else { return Err("wc7: require factotum"); };
++        let rpc = FactotumRpc::open(path, dom, node)?;
++        let (r, w) = dial(ip, port)?;
++        crate::aead_loop::rebind_mount_noise(&mnt, r, w, 0, Box::new(rpc))?;
++        wc7_probe(&mnt, root_fid)?;
++        crate::println!("wc7: rebound ok");
++    }
+     // The ring target: the mount root, opened once for the consumer.
+     let _ = mnt.open(root_fid, crate::dat::ORDWR as u8);

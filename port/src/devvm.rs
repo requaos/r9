@@ -2187,6 +2187,9 @@ fn parse_dec_u32(bytes: &[u8]) -> Option<u32> {
 type LiveBackend = Box<dyn VmHypervisor>;
 
 static LIVE_VM: Lock<Option<VmDevice<LiveBackend>>> = Lock::new("devvm", None);
+/// VM bumps from under the fd-group lock: LIVE_VM is held across a vcpu
+/// run, so they are queued, not taken under it.
+static DEFERRED_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("vmrefs");
 
 /// Publish the arch's hypervisor backend as the live `#V` device.  Boot
 /// context, once; a second publication is a boot bug.
@@ -2213,6 +2216,7 @@ fn live_device<R>(f: impl FnOnce(&mut VmDevice<LiveBackend>) -> Result<R>) -> Re
     let Some(device) = guard.as_mut() else {
         return Err("devvm: no hypervisor bound (#V)");
     };
+    DEFERRED_REFS.apply(|path| device.ref_open(path));
     f(device)
 }
 
@@ -2254,12 +2258,10 @@ pub fn close(c: &Chan) {
     });
 }
 
-/// Bump a VM context's open count for a dup'd chan.
+/// Bump a VM context's open count for a dup'd chan or an fd op's hold
+/// (queued: both run under the fd-group spin lock).
 pub fn ref_open(path: u64) {
-    let _ = live_device(|device| {
-        device.ref_open(path);
-        Ok(())
-    });
+    DEFERRED_REFS.push(path);
 }
 
 /// The boot self-check the VM gate asserts: `#V/clone` allocates a VM.

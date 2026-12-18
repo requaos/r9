@@ -487,6 +487,21 @@ pub fn hex16(bytes: &[u8; 16]) -> String {
     out
 }
 
+/// Factotum returns whole rows only. A small initial read can look like EOF.
+pub fn read_ctl_rows(mut input: impl std::io::Read) -> std::io::Result<String> {
+    let mut buf = vec![0; 8192];
+    let mut bytes = Vec::new();
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
 /// The local node id from factotum's `ctl` key list: the `mesh_id` line's
 /// `cert=` (the certificate carries its node id) or a `node=` attribute.
 pub fn node_id_from_ctl(dom: &str, text: &str) -> Option<[u8; 16]> {
@@ -741,6 +756,22 @@ fe80::5254:ff:fe09:1                          1 6u
         let stats = "link: 1\nlinkgen: 42\nvq0: avail=0 used=0 lastused=0 nintr=0 nnote=0\n";
         assert_eq!(parse_linkgen(stats), Some(42));
         assert_eq!(parse_linkgen("link: 1\n"), None);
+    }
+
+    #[test]
+    fn ctl_reads_make_room_for_whole_rows_even_after_short_reads() {
+        struct Rows(Vec<Vec<u8>>);
+        impl std::io::Read for Rows {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(row) = self.0.last() else { return Ok(0) };
+                if row.len() >= buf.len() { return Ok(0); }
+                let row = self.0.pop().unwrap();
+                buf[..row.len()].copy_from_slice(&row);
+                Ok(row.len())
+            }
+        }
+        let rows = Rows(vec![vec![b'b'; 4000], vec![b'a'; 300]]);
+        assert_eq!(read_ctl_rows(rows).unwrap(), "a".repeat(300) + &"b".repeat(4000));
     }
 
     #[test]

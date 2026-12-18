@@ -337,6 +337,38 @@ mod tests {
         );
     }
 
+    /// fpprobe's note-sync sp, ~0xd00 under the arguments, is stack; the Tos page is not.
+    #[test]
+    fn the_exec_stack_takes_a_note_below_the_tos_page() {
+        use crate::exec::{USTACKTOP, USTKSIZE, stack_windows};
+        let (stack, tos) = stack_windows();
+        let mut segments = segments();
+        segments.stack = stack;
+        segments.tos = tos;
+        segments.attached.clear();
+        let set = StackSet::of(&segments);
+        let top = USTACKTOP as u64;
+        let tos_foot = top - K as u64;
+
+        let sp = tos_foot - 0xd00;
+        let frame = plan_delivery(sp, FRAME_SIZE, 128, true, &set)
+            .expect("main's first frames take a note");
+        assert_eq!(frame.final_sp, 0x7fff_ffff_d0a8);
+        assert_eq!(frame.window_end, 0x7fff_ffff_d200);
+        assert_eq!(frame.stack, StackRange::new((USTACKTOP - USTKSIZE) as u64, tos_foot));
+
+        for sp in [tos_foot - 0x20, tos_foot - 2 * K as u64 + 0x10] {
+            assert!(plan_delivery(sp, FRAME_SIZE, 128, true, &set).is_ok(), "sp {sp:#x}");
+        }
+        for sp in [top - 0x100, tos_foot + 0x100, top] {
+            assert_eq!(
+                plan_delivery(sp, FRAME_SIZE, 128, true, &set),
+                Err(NoteError::BadStack),
+                "sp {sp:#x} writes into the Tos page"
+            );
+        }
+    }
+
     #[test]
     fn a_spoofed_handler_is_refused() {
         let segments = segments();

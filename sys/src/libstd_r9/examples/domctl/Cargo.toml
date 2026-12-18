@@ -9,8 +9,16 @@ publish = false
 # builds via `cargo xtask std --arch <arch> --program domctl`.
 [workspace]
 
+[features]
+invite-v2 = ["dep:r9-enroll-v2", "dep:r9term-proto", "dep:zeroize"]
+issue-v2 = ["dep:r9-issuer", "dep:r9-enroll-v2", "dep:r9term-proto"]
+
 [dependencies]
 crypto = { path = "../../../../../crypto" }
+r9-issuer = { path = "../../../lib/r9-issuer", optional = true }
+r9-enroll-v2 = { path = "../enroll/v2", optional = true }
+r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto", optional = true }
+zeroize = { version = "1", optional = true }
 r9-draw = { path = "../../../lib/r9-draw" }
 r9-rbac = { path = "../../../lib/r9-rbac" }
 # Lossless Nix CST surgery for `domctl rbac` (same parser as r9-nixcfg).

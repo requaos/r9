@@ -47,6 +47,9 @@ use crate::reclaim_batch::{
     process_live_swap_batch,
 };
 
+mod certified;
+pub use certified::{CertifiedExport, ExportAuthority};
+
 /// A non-console boot-stage marker: the
 /// live kernel cannot print once the console path is suspect, so each
 /// bootstrap step publishes a number that `#m/status` serves.
@@ -257,14 +260,17 @@ impl StreamEngine {
                 committed: *offset,
             });
         }
+        let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+        if stream.qid.path != qid.path {
+            return Err("stream file mismatch");
+        }
         if flags & msg::STREAM_CREDIT != 0 {
-            let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
             // An empty credit frame replenishes the full window; a nonzero
             // count extends it by that many bytes.
             stream.credit = if *count == 0 {
                 self.ceiling
             } else {
-                stream.credit.saturating_add(*count)
+                stream.credit.saturating_add(*count).min(self.ceiling)
             };
             return Ok(StreamReply {
                 data: Vec::new(),
@@ -283,33 +289,51 @@ impl StreamEngine {
         if flags & msg::STREAM_DATA == 0 {
             return Err("stream flag has no data");
         }
-        let stream = *self.streams.get(stream_id).ok_or("stream is not open")?;
         if *count > stream.credit {
             return Err("stream credit exceeded");
         }
-        if !data.is_empty() {
+        offset.checked_add(*count as u64).ok_or("stream offset overflow")?;
+        let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
+        let batch = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile)
+            .min(crate::devmnt::BULK_BATCH_BYTES);
+        let (data, accepted) = if !data.is_empty() {
             if !stream.writable {
                 return Err("stream is not open for writing");
             }
-            if data.len() as u32 != *count {
+            if *offset != stream.committed {
+                return Err("stream write cursor mismatch");
+            }
+            if data.len() != *count as usize {
                 return Err("stream write count does not match the payload");
             }
-            let written = vfs.write(&stream.qid, *offset, data)?;
-            let credit = stream.credit.saturating_sub(written);
-            let committed = offset.saturating_add(written as u64);
-            let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
-            state.credit = credit;
-            state.committed = committed;
-            return Ok(StreamReply { data: Vec::new(), credit, committed });
+            let chunk = &data[..data.len().min(crate::devmnt::BULK_BATCH_BYTES as usize)];
+            let written = vfs.write(&stream.qid, *offset, chunk)?;
+            if written as usize > chunk.len() {
+                return Err("stream write exceeds requested count");
+            }
+            stream.committed += written as u64;
+            (Vec::new(), written)
+        } else {
+            if !stream.readable {
+                return Err("stream is not open for reading");
+            }
+            let want = (*count).min(batch);
+            let data = vfs.read(&stream.qid, *offset, want)?;
+            if data.len() > want as usize {
+                return Err("stream read exceeds requested count");
+            }
+            let read = data.len() as u32;
+            if !stream.writable && read != 0 {
+                stream.committed = *offset + read as u64;
+            }
+            (data, read)
+        };
+        stream.credit -= accepted;
+        // Piggyback a fresh window when the next full batch would no longer fit.
+        if accepted != 0 && stream.credit < batch {
+            stream.credit = self.ceiling;
         }
-        if !stream.readable {
-            return Err("stream is not open for reading");
-        }
-        let data = vfs.read(&stream.qid, *offset, *count)?;
-        let credit = stream.credit.saturating_sub(data.len() as u32);
-        let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
-        state.credit = credit;
-        Ok(StreamReply { data, credit, committed: stream.committed })
+        Ok(StreamReply { data, credit: stream.credit, committed: stream.committed })
     }
 }
 
@@ -458,8 +482,12 @@ impl ExportVfs for SimpleVfs {
     fn clunk(&mut self, _qid: &Qid) {}
 }
 
+mod segments;
+
 /// The cleartext bootstrap for one server connection.
 pub struct ServerBootstrapDriver {
+    segments: Option<segments::Auth>,
+    require_certified: bool,
     handshake: Handshake,
     epoch: u16,
     msize: u32,
@@ -471,12 +499,22 @@ impl ServerBootstrapDriver {
     /// A fresh server driver whose `Rversion` names `epoch`.
     pub fn new(epoch: u16, config: TransportConfig) -> ServerBootstrapDriver {
         ServerBootstrapDriver {
+            segments: None,
+            require_certified: false,
             handshake: Handshake::new(Role::Server, config),
             epoch,
             msize: config.msize,
             session: None,
             server_exchange: Vec::new(),
         }
+    }
+
+    pub fn certified(epoch: u16, config: TransportConfig) -> Self {
+        Self { require_certified: true, ..Self::new(epoch, config) }
+    }
+
+    pub fn segmented(epoch: u16, config: TransportConfig, user: &[u8]) -> Self {
+        Self { segments: Some(segments::Auth::new(user)), ..Self::certified(epoch, config) }
     }
 
     /// The epoch this driver answers with.
@@ -500,6 +538,17 @@ impl ServerBootstrapDriver {
         }
         let typ = frame[4];
         let tag = u16::from_le_bytes([frame[5], frame[6]]);
+        if let Some(auth) = &mut self.segments {
+            match auth.step(frame, self.msize, factotum)? {
+                segments::Step::Version => (),
+                segments::Step::Reply(reply) => {
+                    self.handshake.absorb_plain(frame);
+                    self.handshake.absorb_plain(&reply);
+                    return Ok((reply, None, None));
+                }
+                segments::Step::Finish(last) => self.server_exchange = last,
+            }
+        }
         stage(1);
         match typ {
             wire::TVERSION => {
@@ -509,6 +558,9 @@ impl ServerBootstrapDriver {
                     return Err(MntAuthError::Protocol);
                 };
                 if version != crate::chan::VERSION_AEAD {
+                    if self.require_certified {
+                        return Err(MntAuthError::Protocol);
+                    }
                     let reply = plain_frame(
                         wire::RVERSION,
                         tag,
@@ -520,6 +572,7 @@ impl ServerBootstrapDriver {
                 }
                 let answer = msize.min(self.msize);
                 self.msize = answer;
+                self.handshake.limit_msize(answer);
                 let reply = plain_aead_rversion(tag, answer, self.epoch)?;
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
@@ -568,7 +621,7 @@ impl ServerBootstrapDriver {
                 let cap = factotum.cap_token().unwrap_or([0u8; 32]);
                 stage(9);
                 self.session = Some(self.handshake.finish(secret));
-                let session = self.session.take().map(|session| {
+                let mut session = self.session.take().map(|session| {
                     alloc::boxed::Box::new(ExportSession {
                         session,
                         msize: self.msize,
@@ -582,6 +635,7 @@ impl ServerBootstrapDriver {
                         lease_now: zero_now,
                         rbac: None,
                         principal_uid: ANON_UID,
+                        certified: None,
                         leases: BTreeMap::new(),
                         reclaim_caller: None,
                         reclaim_crl: Arc::new(NoRevocations),
@@ -591,6 +645,13 @@ impl ServerBootstrapDriver {
                         cap_token: cap,
                     })
                 });
+                if self.require_certified {
+                    let export = session.as_deref_mut().ok_or(MntAuthError::Protocol)?;
+                    factotum.certify_export(export)?;
+                    if !export.certified.as_ref().is_some_and(|s| s.binding.epoch == self.epoch) {
+                        return Err(MntAuthError::Protocol);
+                    }
+                }
                 Ok((reply, session, None))
             }
             _ => Err(MntAuthError::Protocol),
@@ -600,6 +661,7 @@ impl ServerBootstrapDriver {
 
 /// One sealed server session.
 pub struct ExportSession {
+    certified: Option<certified::Scope>,
     session: Session,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
@@ -650,11 +712,16 @@ impl ExportSession {
     /// Adopt a fresh Noise transport from a reconnecting peer, keeping this
     /// session's fids, handles and grants (the `rebind` seam).
     #[doc(hidden)]
-    pub fn adopt_transport(&mut self, other: ExportSession) {
+    pub fn adopt_transport(&mut self, other: ExportSession) -> crate::Result<()> {
+        if self.certified.is_some() || other.certified.is_some() {
+            return Err("exportfs: v2 requires a fresh authenticated attach");
+        }
         let ExportSession { session, msize, .. } = other;
         self.session = session;
         self.msize = msize;
+        self.streams.ceiling = msize;
         self.generation = 0;
+        Ok(())
     }
 
     /// Attach the shared lease broker and this connection's client id.
@@ -675,13 +742,16 @@ impl ExportSession {
     /// unauthenticated peers stay [`ANON_UID`].
     #[doc(hidden)]
     pub fn set_principal_uid(&mut self, principal_uid: u32) {
+        if self.principal_uid != principal_uid && !self.fid_meta.is_empty() {
+            self.session.disable_lz4_bulk();
+        }
         self.principal_uid = principal_uid;
     }
 
     /// Bind the principal carried by the Noise `CapGrant`.
     #[doc(hidden)]
     pub fn set_cap_grant(&mut self, grant: &crypto::noise_ik::CapGrant) {
-        self.principal_uid = u32::from_le_bytes(grant.principal_uid_le);
+        self.set_principal_uid(u32::from_le_bytes(grant.principal_uid_le));
     }
 
     /// Attach the authenticated caller context for `Treclaim(LIVE_SWAP)`.
@@ -812,6 +882,7 @@ impl ExportSession {
     }
 
     fn rbac_action(&self, message: &Msg) -> core::result::Result<FidAction, &'static str> {
+        self.check_certified(message)?;
         match message {
             Msg::Tattach { fid, aname, .. } => {
                 let path = attach_path(aname);
@@ -1171,29 +1242,50 @@ impl ExportSession {
     }
 
     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
-    /// The request's `fid_handle` names a qid path; the live export session
-    /// has no separate handle table in this seam, so the test tree uses the
-    /// qid path as the handle and the kernel path uses the same translation.
     fn handle_stream(
         &mut self,
         message: &Msg,
-        _exts: &Exts<'_>,
+        exts: &Exts<'_>,
         tag: u16,
-        _header_handle: [u8; 8],
+        header_handle: [u8; 8],
         vfs: &mut dyn ExportVfs,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        let Msg::Tstream { fid_handle, stream_id, .. } = message else {
+        let Msg::Tstream { fid_handle, stream_id, flags, data, .. } = message else {
             return Err(MntAuthError::Protocol);
         };
-        let path = u64::from_le_bytes(*fid_handle);
-        let qid = self
-            .fids
-            .values()
-            .copied()
-            .find(|q| q.path == path)
-            .unwrap_or(Qid { path, vers: 0, typ: 0 });
+        self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
+        let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
+            // The unmounted test seam names the qid directly.
+            Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
+        } else {
+            let Some(fid) = StatefulHandle::from_wire(fid_handle).ok()
+                .filter(|_| *fid_handle == header_handle)
+                .and_then(|handle| meta_fid(&self.fid_meta, handle))
+            else {
+                return self.stream_error(tag, "bad stream handle", now);
+            };
+            let meta = &self.fid_meta[&fid];
+            if meta.principal_uid != self.principal_uid || meta.owner_client_id != self.client_id {
+                self.session.disable_lz4_bulk();
+                if exts.bulk_layout.is_some_and(|layout| layout.flags() & ds::bulk::LZ4 != 0) {
+                    return Err(MntAuthError::Protocol);
+                }
+            }
+            if flags & msg::STREAM_DATA != 0 {
+                let access = if data.is_empty() { PermMask::READ } else { PermMask::WRITE };
+                if (self.rbac.is_some() && meta.opened && !meta.open_req_perms.contains(access))
+                    || self.check_fid_perm(meta, meta.open_req_perms.union(access)).is_err()
+                {
+                    return self.stream_error(tag, "permission denied", now);
+                }
+            }
+            meta.qid
+        };
         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
+        if volatile && exts.bulk_layout.is_some() {
+            return Err(MntAuthError::Protocol);
+        }
         match self.streams.serve(message, qid, vfs) {
             Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
             Err(ename) => self.stream_error(tag, ename, now),
@@ -1214,7 +1306,7 @@ impl ExportSession {
             chunk_seq: reply.committed,
             data: reply.data,
         };
-        let body = if volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
+        let body = msg_body(&reply)?;
         let exts = Exts {
             stream_prio: Some((2u32 << 30) | credit),
             qid_volatility: volatile.then_some(QidVolatility {
@@ -1428,6 +1520,17 @@ impl ExportSession {
         let ext_mask = verified.header().ext_mask;
         let tlvs = verified.tlvs().to_vec();
         let body = verified.body();
+        if let Some(scope) = &self.certified {
+            if typ == wire::TRECLAIM || !scope.authority.current(&scope.binding) {
+                return Err(MntAuthError::Protocol);
+            }
+            let extensions = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
+            if (typ == wire::TATTACH && extensions.cap_token.is_none())
+                || extensions.cap_token.is_some_and(|token| !certified::same(token, &self.cap_token))
+            {
+                return Err(MntAuthError::Protocol);
+            }
+        }
         if typ == wire::TRECLAIM && body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC {
             let flags = u16::from_le_bytes([body[10], body[11]]);
             if flags & RECLAIM_FLAG_LIVE_SWAP != 0 {
@@ -1490,9 +1593,7 @@ impl ExportSession {
                 .is_some_and(|qid| vfs.volatility(qid) == VolatilityClass::Volatile),
             _ => false,
         };
-        // A whole-page OEXEC read is eligible for the bulk lane: its offset is
-        // page-aligned and it asks for at least one full page.  The exec ingress
-        // opens it with `decrypt_inline = false` and stages the sealed pages.
+        // Select the lane by request; a short nonempty response stays on it.
         let bulk_read = match &message {
             Msg::Tread { offset, count, .. } => *offset % crate::chan::PAGE_LEN as u64 == 0
                 && *count >= crate::chan::PAGE_LEN as u32,
@@ -1547,6 +1648,10 @@ impl ExportSession {
             Ok(action) => action,
             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
+        let mut message = message;
+        if let Msg::Tread { count, .. } = &mut message {
+            *count = (*count).min(wire::data_capacity(self.msize, wire::RREAD, read_volatile));
+        }
         let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
             Ok(pair) => pair,
             Err(ename) => {
@@ -1624,13 +1729,14 @@ impl ExportSession {
             && !read_volatile
             && reply_type == wire::RREAD
             && matches!(&reply, Msg::Rread { data } if !data.is_empty());
-        let body = if read_volatile {
-            msg_body_unpadded(&reply)?
-        } else {
-            msg_body(&reply)?
-        };
+        let body = msg_body(&reply)?;
         let cap_token = self.cap_token;
-        let exts = reply_volatility(&reply, vfs, &cap_token);
+        let mut exts = reply_volatility(&reply, vfs, &cap_token);
+        if read_volatile {
+            exts.qid_volatility = Some(QidVolatility {
+                class: VolatilityClass::Volatile.as_byte(), lease_gen: 0, granted_mode: 0,
+            });
+        }
         let reply_handle = match &reply {
             Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => {
                 new_fid.map(|fid| self.peek_handle(fid).to_wire()).unwrap_or(handle)
@@ -1733,7 +1839,11 @@ pub(crate) fn dispatch_base(
                 let Some(qid) = fids.get(&fid).copied() else {
                     return Err("bad fid");
                 };
-                let data = vfs.read(&qid, offset, count.min(msize))?;
+                let want = count.min(msize);
+                let data = vfs.read(&qid, offset, want)?;
+                if data.len() > want as usize {
+                    return Err("read exceeds requested count");
+                }
                 (wire::RREAD, Msg::Rread { data })
             }
             Msg::Twrite { fid, offset, data } => {
@@ -1996,26 +2106,6 @@ fn msg_body(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
     Ok(out)
 }
 
-/// The unpadded body of a volatile data reply (RFC §6.2/§7): no page
-/// padding, with `count` still recording the true length.
-fn msg_body_unpadded(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
-    let mut out = Vec::new();
-    match message {
-        Msg::Rread { data } => {
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(data);
-        }
-        Msg::Rstream { stream_id, chunk_seq, data } => {
-            out.extend_from_slice(&stream_id.to_le_bytes());
-            out.extend_from_slice(&chunk_seq.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(data);
-        }
-        _ => return msg_body(message),
-    }
-    Ok(out)
-}
-
 /// Frame one cleartext message.
 fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + body.len());
@@ -2065,7 +2155,7 @@ pub fn serve_connection(
         write_frame(&mut *io_w, &reply)?;
         if let Some(mut session) = session {
             loop {
-                let mut packet = match read_frame(&mut *io_r, msize) {
+                let mut packet = match read_frame(&mut *io_r, session.msize()) {
                     Ok(packet) => packet,
                     Err(_) => return Ok(()),
                 };
@@ -2165,4 +2255,3 @@ mod tests {
         assert_eq!(status, 0, "a seam session with no capability accepts its handle");
     }
 }
-

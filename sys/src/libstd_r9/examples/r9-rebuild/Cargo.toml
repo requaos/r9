@@ -11,6 +11,7 @@ description = "Plan r9 declarative generation realizer, r9nvram sealer and servi
 [workspace]
 
 [dependencies]
+r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
 crypto = { path = "../../../../../crypto" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
@@ -18,3 +19,5 @@ zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 [profile.dev]
 panic = "abort"
 opt-level = 1
+debug = 0
+strip = "none"

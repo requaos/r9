@@ -115,5 +115,7 @@ pub const EXT_STREAM_PRIO: u16 = 1 << 3;
 pub const EXT_OBINARY: u16 = 1 << 4;
 /// `EXT_STATELESS_CAP` (RFC §4.5): the capability TLV bit; value 36 bytes.
 pub const EXT_STATELESS_CAP: u16 = 1 << 5;
-/// Every `ExtMask` bit this dialect knows (P1): the OR of the six above.
-pub const EXT_KNOWN: u16 = 0x003F;
+/// Mandatory explicit chunk lengths for opted-in bulk streams.
+pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// Every mandatory `ExtMask` bit this dialect knows.
+pub const EXT_KNOWN: u16 = 0x007F;

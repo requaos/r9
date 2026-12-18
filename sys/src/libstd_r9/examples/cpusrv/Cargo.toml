@@ -11,13 +11,22 @@ publish = false
 
 [dependencies]
 r9-9p = { path = "../r9-9p" }
+meshsession = { path = "../meshsession" }
+r9-identity-store = { path = "../../../lib/r9-identity-store", default-features = false }
+r9-cmdlib = { path = "../cmdlib", features = ["live"] }
 crypto = { path = "../../../../../crypto" }
 r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
 zeroize = { version = "1", features = ["alloc"] }
 
 [dev-dependencies]
+factotum = { path = "../factotum" }
+r9-identity-store = { path = "../../../lib/r9-identity-store" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
 r9term-draw = { path = "../../../../../tools/r9term/crates/r9term-draw" }
 r9term-vfs = { path = "../../../../../tools/r9term/crates/r9term-vfs" }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["pty", "termios"] }
 
 # The paq format caps a file at 4 MiB; the daemon's debug info is 10 MB
 # of it.  The examples' profiles drop it and keep the symbols.

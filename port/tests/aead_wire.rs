@@ -9,7 +9,7 @@
 use port::chan::msg::{self, Msg};
 use port::chan::wire::{self, Header};
 use port::chan::{
-    EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
+    EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
     EXT_STREAM_PRIO, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE,
     OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE, PAGE_LEN,
 };
@@ -225,8 +225,8 @@ fn aead_wire_registry_table_is_pinned() {
     assert_eq!(
         EXT_KNOWN,
         EXT_DEADLINE | EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY
-            | EXT_STATELESS_CAP,
-        "EXT_KNOWN is exactly the OR of the six mask constants (P1)"
+            | EXT_STATELESS_CAP | EXT_BULK_LAYOUT,
+        "EXT_KNOWN is exactly the OR of the seven mask constants"
     );
 }
 
@@ -283,7 +283,7 @@ fn aead_wire_header_rules_after_verification() {
     assert!(wire::check_header(&h(140, 0, 0, 0, [0; 8]), 44).is_err(), "opcode 140 is rejected");
     // Rejected: an unknown mandatory mask bit; allowed: an advisory one.
     assert!(
-        wire::check_header(&h(118, 0, 1 << 6, 8, [0; 8]), 52).is_err(),
+        wire::check_header(&h(118, 0, 1 << 7, 8, [0; 8]), 52).is_err(),
         "an unknown mandatory ExtMask bit fails closed"
     );
     // Rejected: the capability bit with a nonzero handle.
@@ -353,11 +353,11 @@ fn round_trip(msg: &Msg) -> Msg {
     msg::decode_body(msg::opcode(msg), &body).expect("the message decodes")
 }
 
-/// The D-09 `Rread` body: `count[4]` then the page-aligned data area.
+/// The D-09 `Rread` body: `count[4]` then the exact data.
 fn rread_body(data: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
     pu32(&mut v, data.len() as u32);
-    v.extend_from_slice(&padded(data));
+    v.extend_from_slice(data);
     v
 }
 
@@ -367,7 +367,7 @@ fn twrite_body(fid: u32, offset: u64, data: &[u8]) -> Vec<u8> {
     pu32(&mut v, fid);
     pu64(&mut v, offset);
     pu32(&mut v, data.len() as u32);
-    v.extend_from_slice(&padded(data));
+    v.extend_from_slice(data);
     v
 }
 
@@ -552,12 +552,12 @@ fn base_cases() -> Vec<(u8, Msg, Vec<u8>)> {
             b,
         ));
     }
-    // Rread 117 (D-09 page-aligned data)
+    // Rread 117 (exact-count data)
     {
         let data = b"hello".to_vec();
         cases.push((wire::RREAD, Msg::Rread { data: data.clone() }, rread_body(&data)));
     }
-    // Twrite 118 (D-09 page-aligned data)
+    // Twrite 118 (exact-count data)
     {
         let data = b"hello".to_vec();
         cases.push((
@@ -791,18 +791,8 @@ fn aead_wire_messages_reject_truncated_and_trailing() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 2 pins: the new pairs 130 to 139 and the D-09 page-aligned data bodies
+// Task 2 pins: the new pairs 130 to 139 and the exact-count data bodies
 // ---------------------------------------------------------------------------
-
-/// A buffer padded with zeros to a whole number of 4096-byte pages.
-fn padded(data: &[u8]) -> Vec<u8> {
-    let mut v = data.to_vec();
-    let rem = v.len() % PAGE_LEN;
-    if rem != 0 {
-        v.resize(v.len() + (PAGE_LEN - rem), 0);
-    }
-    v
-}
 
 /// One sample message for every registry opcode, so a missing decoder arm is
 /// a failing round trip rather than a silent wildcard.
@@ -952,6 +942,10 @@ fn data_msg(typ: u8, data: Vec<u8>) -> Msg {
             data,
         },
         wire::RREAD => Msg::Rread { data },
+        wire::TSTREAM => Msg::Tstream {
+            fid_handle: [1; 8], stream_id: 9, flags: msg::STREAM_DATA,
+            offset: 3, count: data.len() as u32, data,
+        },
         wire::RSTREAM => Msg::Rstream {
             stream_id: 9,
             chunk_seq: 11,
@@ -966,6 +960,7 @@ fn params_len(typ: u8) -> usize {
     match typ {
         wire::TWRITE => 16,
         wire::RREAD => 4,
+        wire::TSTREAM => 28,
         wire::RSTREAM => 16,
         _ => panic!("opcode {typ} is not a data message"),
     }
@@ -976,6 +971,7 @@ fn count_offset(typ: u8) -> usize {
     match typ {
         wire::TWRITE => 12,
         wire::RREAD => 0,
+        wire::TSTREAM => 20,
         wire::RSTREAM => 12,
         _ => panic!("opcode {typ} is not a data message"),
     }
@@ -1060,7 +1056,7 @@ fn aead_wire_messages_new_pairs_roundtrip() {
         pu32(&mut b, 0x0a0b_0c0d);
         pu64(&mut b, 0x1122_3344_5566_7788);
         pu32(&mut b, data.len() as u32);
-        b.extend_from_slice(&padded(&data));
+        b.extend_from_slice(&data);
         cases.push((
             wire::RSTREAM,
             Msg::Rstream {
@@ -1228,37 +1224,43 @@ fn aead_wire_messages_rekey_body() {
 }
 
 #[test]
-fn aead_wire_messages_data_bodies_are_whole_pages() {
-    for typ in [wire::TWRITE, wire::RREAD, wire::RSTREAM] {
+fn aead_wire_messages_data_bodies_are_exact() {
+    for typ in [wire::TWRITE, wire::RREAD, wire::TSTREAM, wire::RSTREAM] {
         for count in [0usize, 1, 4095, 4096, 4097] {
             let data: Vec<u8> = (0..count).map(|i| (i % 251) as u8).collect();
             let m = data_msg(typ, data.clone());
             let body = encode(&m);
 
-            let pages = count.div_ceil(PAGE_LEN);
-            assert_eq!(
-                body.len() - params_len(typ),
-                pages * PAGE_LEN,
-                "{count} bytes of {typ} data occupy {pages} whole pages"
-            );
+            assert_eq!(body.len(), params_len(typ) + count);
+            assert_eq!(&body[params_len(typ)..], data);
+            let layout = msg::data_layout(typ, &body).unwrap();
+            assert_eq!(layout.params_len, params_len(typ));
+            assert_eq!(layout.pages, count.div_ceil(PAGE_LEN));
+            assert_eq!(msg::page_aligned(typ, &body, &Default::default()), count > 0);
             let off = count_offset(typ);
             let wire_count = u32::from_le_bytes(
                 body[off..off + 4].try_into().expect("four count bytes"),
             );
             assert_eq!(wire_count as usize, count, "the parameters carry the true count");
-            assert!(
-                body[params_len(typ) + count..].iter().all(|&b| b == 0),
-                "the data padding is zero"
-            );
-
-            let got = msg::decode_body(typ, &body).expect("a whole-page data body decodes");
-            let got_data = match got {
-                Msg::Twrite { data, .. } | Msg::Rread { data } | Msg::Rstream { data, .. } => data,
-                other => panic!("{typ} decoded to {other:?}"),
-            };
-            assert_eq!(got_data, data, "decode returns exactly the {count} true bytes");
+            assert_eq!(msg::decode_body(typ, &body), Ok(m));
+            let mut extra = body.clone();
+            extra.resize(params_len(typ) + (count + 1).next_multiple_of(PAGE_LEN), 0);
+            assert!(msg::decode_body(typ, &extra).is_err(), "reject zero padding");
+            if count > 0 {
+                let mut wrong = body;
+                for n in [count as u32 - 1, count as u32 + 1, u32::MAX] {
+                    wrong[off..off + 4].copy_from_slice(&n.to_le_bytes());
+                    assert!(msg::decode_body(typ, &wrong).is_err(), "{typ}: invalid count {n}");
+                }
+            }
         }
     }
+    let mut read = data_msg(wire::TSTREAM, Vec::new());
+    if let Msg::Tstream { count, .. } = &mut read { *count = 4097; }
+    assert_eq!(encode(&read).len(), 28);
+    assert_eq!(round_trip(&read), read);
+    if let Msg::Tstream { data, .. } = &mut read { data.push(1); }
+    assert!(msg::encode_body(&read, &mut Vec::new()).is_err());
 }
 
 #[test]
@@ -1269,12 +1271,12 @@ fn aead_wire_messages_data_bounds() {
         data: vec![1, 2, 3, 4, 5],
     });
 
-    // A data area that is not a whole number of pages.
+    // A truncated data area.
     let mut a = body.clone();
     a.pop();
     assert!(
         msg::decode_body(wire::TWRITE, &a).is_err(),
-        "a data area that is not a multiple of 4096 is a decode error"
+        "a missing byte is a decode error"
     );
 
     // A count greater than the data area.
@@ -1301,7 +1303,7 @@ fn aead_wire_messages_data_bounds() {
 
     // A non-zero padding byte.
     let mut d = body.clone();
-    d[params_len(wire::TWRITE) + 5] = 1;
+    d.push(1);
     assert!(
         msg::decode_body(wire::TWRITE, &d).is_err(),
         "a non-zero padding byte is a decode error"
@@ -1329,7 +1331,7 @@ fn aead_wire_messages_data_bounds() {
     r.extend_from_slice(&vec![0u8; 100]);
     assert!(
         msg::decode_body(wire::RREAD, &r).is_err(),
-        "a non-page Rread data area is a decode error"
+        "an overlong Rread data area is a decode error"
     );
     let mut s = Vec::new();
     pu32(&mut s, 1);
@@ -1338,7 +1340,7 @@ fn aead_wire_messages_data_bounds() {
     s.extend_from_slice(&vec![0u8; 100]);
     assert!(
         msg::decode_body(wire::RSTREAM, &s).is_err(),
-        "a non-page Rstream data area is a decode error"
+        "an overlong Rstream data area is a decode error"
     );
 }
 
@@ -1372,10 +1374,10 @@ fn aead_wire_messages_data_split_matches_layout() {
         "Rstream: 16 parameter bytes then zero pages"
     );
 
-    // Exactly the three data opcodes return Some.
+    // Exactly the four data opcodes return Some.
     let mut some = 0;
     for &(typ, _name) in REGISTRY.iter() {
-        let is_data = [wire::TWRITE, wire::RREAD, wire::RSTREAM].contains(&typ);
+        let is_data = [wire::TWRITE, wire::RREAD, wire::TSTREAM, wire::RSTREAM].contains(&typ);
         let layout = msg::data_layout(typ, &[]);
         if is_data {
             assert!(layout.is_some(), "opcode {typ} is a data message");
@@ -1384,10 +1386,10 @@ fn aead_wire_messages_data_split_matches_layout() {
             assert!(layout.is_none(), "opcode {typ} is not a data message");
         }
     }
-    assert_eq!(some, 3, "data_layout returns Some for exactly three opcodes");
+    assert_eq!(some, 4, "data_layout returns Some for exactly four opcodes");
 
     assert_eq!(msg::MAX_PARAMS_LEN, 64, "a parameter block is at most one ChaCha20 block");
-    for typ in [wire::TWRITE, wire::RREAD, wire::RSTREAM] {
+    for typ in [wire::TWRITE, wire::RREAD, wire::TSTREAM, wire::RSTREAM] {
         let layout = msg::data_layout(typ, &[]).expect("a data opcode");
         assert!(
             layout.params_len <= msg::MAX_PARAMS_LEN,

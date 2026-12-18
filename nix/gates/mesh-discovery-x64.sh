@@ -121,7 +121,6 @@ export R9_MESH_VENUE=stream R9_MESH_SOCK
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/amd64/bin/hipconfig"
 export R9_RAMFS="/amd64/bin/ramfs"
-export R9_HSLEEP="/amd64/bin/hsleep"
 export R9_FACTOTUM="/amd64/bin/factotum"
 export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed"
 export R9_A_NODE="$ANODE" R9_B_NODE="$BNODE"
@@ -144,13 +143,20 @@ while ! grep -q "mesh: announce ok" "$A_LOG" 2>/dev/null; do
     waited=$((waited + 1))
     [ "$waited" -lt 600 ] || err "Node A never announced (capture: $A_LOG)"
 done
+: > "$B_LOG.stages"
 R9_ROLE=b expect "$R9_ROOT/gates/mesh/two-vm-discovery.expect" \
     > "$R9_GATE_OUT/node-b.out" 2>&1 || RC_B=$?
 RC_B=${RC_B:-0}
 touch "$R9_STOP"
 wait "$A_PID" || RC_A=$?
 RC_A=${RC_A:-0}
+if [ "$RC_A" -ne 0 ] || [ "$RC_B" -ne 0 ]; then
+    cat "$A_LOG.stages" >&2
+fi
 [ "$RC_A" -eq 0 ] || err "mesh-discovery-x64: Node A failed (capture: $A_LOG)"
-[ "$RC_B" -eq 0 ] || err "mesh-discovery-x64: Node B failed (capture: $B_LOG, driver: $R9_GATE_OUT/node-b.out)"
+if [ "$RC_B" -ne 0 ]; then
+    cat "$B_LOG.stages" >&2
+    err "mesh-discovery-x64: Node B failed (capture: $B_LOG, driver: $R9_GATE_OUT/node-b.out)"
+fi
 echo "== mesh-discovery-x64 PASS ($R9_ACCEL) — captures: $A_LOG / $B_LOG"
 exit 0

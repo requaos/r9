@@ -13,10 +13,15 @@ pub struct Glyph {
     pub left: i32,
 }
 
-/// A Plan 9 `Fontchar`: the left edge of one glyph in the subfont image.
+/// A Plan 9 `Fontchar`: one glyph's column in the subfont image plus its
+/// ink rows, left bearing and advance.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Fontchar {
     pub x: i32,
+    pub top: u8,
+    pub bottom: u8,
+    pub left: i8,
+    pub width: u8,
 }
 
 /// A uniformly spaced set of glyphs at one size.
@@ -35,11 +40,13 @@ impl Subfont {
     pub fn new(name: impl Into<String>, height: i32, ascent: i32, advances: &[i32]) -> Self {
         let mut chars = Vec::with_capacity(advances.len() + 1);
         let mut x = 0;
-        chars.push(Fontchar { x: 0 });
+        let bottom = height.clamp(0, u8::MAX as i32) as u8;
         for advance in advances {
+            let width = (*advance).clamp(0, u8::MAX as i32) as u8;
+            chars.push(Fontchar { x, top: 0, bottom, left: 0, width });
             x += *advance;
-            chars.push(Fontchar { x });
         }
+        chars.push(Fontchar { x, ..Fontchar::default() });
         let glyphs = advances
             .iter()
             .map(|advance| Glyph {
@@ -189,10 +196,10 @@ mod tests {
         assert_eq!(sub.advance(0), 4);
         assert_eq!(sub.advance(1), 6);
         assert_eq!(sub.advance(99), 8);
-        assert_eq!(
-            sub.chars,
-            vec![Fontchar { x: 0 }, Fontchar { x: 4 }, Fontchar { x: 10 }, Fontchar { x: 18 }]
-        );
+        let xs: Vec<i32> = sub.chars.iter().map(|c| c.x).collect();
+        assert_eq!(xs, vec![0, 4, 10, 18]);
+        assert_eq!(sub.chars[1], Fontchar { x: 4, top: 0, bottom: 13, left: 0, width: 6 });
+        assert_eq!(sub.chars[3], Fontchar { x: 18, ..Fontchar::default() });
         assert_eq!(sub.glyph(1).bounds, Rectangle::from_coords(0, 0, 6, 13));
     }
 }

@@ -34,6 +34,8 @@ use alloc::vec::Vec;
 
 use crate::dat::{Chan, Qid, DEV_CAP, OREAD, QTDIR, QTFILE};
 use crate::mcslock::{Lock, LockNode};
+use crate::principal::{self, Selector};
+use alloc::sync::Arc;
 use crate::{hmacsha1, Result};
 
 /// The device-registry rune (namec.rs's '#¤' arm — cfg-gated on the
@@ -57,12 +59,20 @@ const MAXHASH: usize = 256;
 const QDIR: u64 = 0;
 const QHASH: u64 = 1;
 const QUSE: u64 = 2;
+const QREVOKE: u64 = 3;
+const QSESSIONS: u64 = 4;
+const QVIEW: u64 = 5;
+const PRINCIPAL_POST: &[u8] = b"principal";
+const EREVOKEPERM: &str = "devcap: revoke requires self logout or an unbound hostowner";
 
 /// The dirtab (donor capdir — caphash MUST be last for capremove's
 /// shrink): "." DMDIR|0500, capuse 0222, caphash 0200.
-const DIRTAB: [(&[u8], u64, u32); 3] = [
+const DIRTAB: [(&[u8], u64, u32); 6] = [
     (b".", QDIR, 0x8000_0000 | 0o500),
     (b"capuse", QUSE, 0o222),
+    (b"revoke", QREVOKE, 0o222),
+    (b"sessions", QSESSIONS, 0o666),
+    (b"view", QVIEW, 0o666),
     (b"caphash", QHASH, 0o200),
 ];
 
@@ -73,6 +83,7 @@ const ROOT_NAME: &[u8] = "#¤".as_bytes();
 /// One posted capability hash (donor struct Caphash).
 struct Caphash {
     hash: [u8; HASHLEN],
+    principal: Option<Arc<[u8]>>,
     /// Donor `p->ticks = m->ticks` — recorded, NEVER read: the donor
     /// has no time-based expiry (devcap.c addcap writes it, nothing
     /// consults it).  The value comes from the arch tick hook when one
@@ -99,6 +110,43 @@ static CAPALLOC: Lock<CapState> =
 /// main — the value is dead state either way, kept honest rather than
 /// invented).
 static TICK_HOOK: Lock<Option<fn() -> u64>> = Lock::new("captick", None);
+static ISSUER_HOOK: Lock<Option<fn() -> bool>> = Lock::new("principal_issuer", None);
+
+/// Compare the actual exec backing to the immutable boot image, never argv[0] or a namespace path.
+pub fn issuer_image(arch: &[u8], size: u64, read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
+    boot_image(arch, b"factotum", size, read)
+}
+
+pub fn boot_image(arch: &[u8], name: &[u8], size: u64, mut read: impl FnMut(u64,&mut [u8])->Result<usize>) -> Result<bool> {
+    let root = crate::devroot::root().ok_or("no root")?;
+    let mut c = root.attach_root()?;
+    for name in [arch,b"bin",name] { c = root.walk(&c,name)?; }
+    if size == 0 || size != u64::from(root.entry(&c)?.length) { return Ok(false); }
+    let mut c = root.open(&c,OREAD)?;
+    let mut actual = alloc::vec![0;4096];
+    let mut expected = alloc::vec![0;4096];
+    let mut offset = 0;
+    while offset < size {
+        let n = root.read(&mut c,&mut expected,offset)? as usize;
+        if n == 0 || read(offset,&mut actual[..n])? != n || actual[..n] != expected[..n] {return Ok(false)}
+        offset += n as u64;
+    }
+    Ok(offset == size)
+}
+
+/// The arch must identify the isolated issuer, not just its username.
+pub fn set_principal_issuer(check: fn() -> bool) {
+    let node = LockNode::new();
+    let mut hook = ISSUER_HOOK.lock(&node);
+    assert!(hook.is_none(), "principal issuer hook registered twice");
+    *hook = Some(check);
+}
+
+fn trusted_issuer() -> bool {
+    let node = LockNode::new();
+    let check = *ISSUER_HOOK.lock(&node);
+    check.is_some_and(|f| f())
+}
 
 /// Register the arch-side tick source.  A second registration is a boot
 /// bug.
@@ -119,6 +167,7 @@ fn ticks_now() -> u64 {
 /// lock and each gets a fresh FIFO).
 #[cfg(test)]
 pub(crate) fn install_test_state() {
+    *ISSUER_HOOK.lock(&LockNode::new()) = None;
     let node = LockNode::new();
     let mut guard = CAPALLOC.lock(&node);
     guard.entries.clear();
@@ -190,6 +239,13 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         }
     } else if c.qid.path == QHASH && !crate::devcons::iseve()? {
         return Err("devcap: caphash requires the hostowner");
+    } else if matches!(c.qid.path,QSESSIONS|QVIEW) {
+        if !matches!(mode, OREAD | crate::dat::OWRITE) {return Err("devcap: invalid sessions mode")}
+        principal::self_logout()?;
+    } else if c.qid.path == QREVOKE {
+        if mode != crate::dat::OWRITE || (!unbound_hostowner()? && principal::self_logout().is_err()) {
+            return Err(EREVOKEPERM);
+        }
     }
     let mut nc = Chan::new(c.dev, c.qid, mode);
     nc.path = c.path.clone();
@@ -199,26 +255,27 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// addcap (donor addcap:146-175): append at the TAIL under the device
 /// lock, first trimming the OLDEST head entries while the table holds
 /// >= Maxhash — the FIFO capacity rule, the only aging the donor knows.
-fn addcap(hash: [u8; HASHLEN]) {
+fn addcap(hash: [u8; HASHLEN], principal: Option<Arc<[u8]>>) {
     let node = LockNode::new();
     let mut guard = CAPALLOC.lock(&node);
     while guard.entries.len() >= MAXHASH {
         guard.entries.remove(0);
     }
-    guard.entries.push(Caphash { hash, ticks: ticks_now() });
+    guard.entries.push(Caphash { hash, principal, ticks: ticks_now() });
 }
 
 /// remcap (donor remcap:121-143): find and UNLINK the matching entry —
-/// consume-on-match, the one-shot rule.  Returns false when no posted
+/// consume-on-match, the one-shot rule.  Returns None when no posted
 /// hash matches.
-fn remcap(hash: &[u8; HASHLEN]) -> bool {
+fn remcap(hash: &[u8; HASHLEN], principal: bool) -> Option<Caphash> {
     let node = LockNode::new();
     let mut guard = CAPALLOC.lock(&node);
-    let Some(i) = guard.entries.iter().position(|e| &e.hash == hash) else {
-        return false;
-    };
-    guard.entries.remove(i);
-    true
+    let i = guard.entries.iter().position(|e| &e.hash == hash && e.principal.is_some() == principal)?;
+    Some(guard.entries.remove(i))
+}
+
+fn unbound_hostowner() -> Result<bool> {
+    Ok(crate::devcons::iseve()? && principal::of(crate::devcons::current_pid()?).is_none())
 }
 
 /// Write (donor capwrite:196-265).  caphash: eve-gated, >= Hashlen
@@ -243,7 +300,34 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
             }
             let mut hash = [0u8; HASHLEN];
             hash.copy_from_slice(&buf[..HASHLEN]);
-            addcap(hash);
+            // A legacy grant with an '@' in the destination cannot mint an identity.
+            let block = buf[HASHLEN..].strip_prefix(PRINCIPAL_POST);
+            if let Some(bytes) = block {
+                if !unbound_hostowner().map_err(CapErr::Static)? || !trusted_issuer() {
+                    return Err(CapErr::Static("devcap: principal post requires trusted issuer"));
+                }
+                principal::posted(bytes).map_err(CapErr::Static)?;
+            }
+            addcap(hash, block.map(Arc::from));
+            Ok(buf.len() as u64)
+        }
+        QVIEW => {
+            principal::write_view(buf).map_err(CapErr::Static)?;
+            Ok(buf.len() as u64)
+        }
+        QSESSIONS => {
+            principal::presentation(buf).map_err(CapErr::Static)?;
+            Ok(buf.len() as u64)
+        }
+        QREVOKE => {
+            let sel = if matches!(buf, b"self" | b"self\n") {
+                principal::self_logout().map_err(CapErr::Static)?
+            } else if unbound_hostowner().map_err(CapErr::Static)? {
+                Selector::parse(buf).map_err(CapErr::Static)?
+            } else {
+                return Err(CapErr::Static(EREVOKEPERM));
+            };
+            crate::devproc::revoke(&sel).map_err(CapErr::Static)?;
             Ok(buf.len() as u64)
         }
         QUSE => {
@@ -255,13 +339,19 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
             let from_to = &buf[..at];
             let key = &buf[at + 1..];
             let hash = hmacsha1::hmac_sha1(from_to, key);
-            if !remcap(&hash) {
+            let field = from_to.splitn(3, |b| *b == b'@').nth(2)
+                .and_then(|tail| tail.strip_prefix(b"principal "));
+            let tagged = field.is_some();
+            let Some(post) = remcap(&hash, tagged) else {
+                if tagged {
+                    return Err(CapErr::Static("devcap: invalid principal capability"));
+                }
                 let mut msg = b"invalid capability ".to_vec();
                 msg.extend_from_slice(from_to);
                 msg.push(b'@');
                 msg.extend_from_slice(key);
                 return Err(CapErr::InvalidCapability(msg));
-            }
+            };
             // from/to at the FIRST '@'; the single-user form (no '@')
             // speaks for the same user (donor `to = from`).
             let to: &[u8] = match from_to.iter().position(|&b| b == b'@') {
@@ -275,7 +365,26 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
                     to
                 }
             };
-            crate::devcons::set_current_user(to.to_vec()).map_err(CapErr::Static)?;
+            let pid = crate::devcons::current_pid().map_err(CapErr::Static)?;
+            if principal::of(pid).is_some() {
+                return Err(CapErr::Static(principal::EALREADY));
+            }
+            let user = if let Some(text) = field {
+                let at = to.iter().position(|&b| b == b'@').ok_or(CapErr::Static(principal::EBADTEXT))?;
+                if at == 0 || from_to.starts_with(b"@") || key.is_empty() || to[..at].contains(&0) {
+                    return Err(CapErr::Static(principal::EBADTEXT));
+                }
+                let user = to[..at].to_vec();
+                if matches!(user.as_slice(), b"none" | b"root") || user == crate::devcons::hostowner() {
+                    return Err(CapErr::Static(principal::EBADTEXT));
+                }
+                let block = post.principal.ok_or(CapErr::Static(principal::EBADTEXT))?;
+                principal::grant(pid, block, text).map_err(CapErr::Static)?;
+                user
+            } else {
+                to.to_vec()
+            };
+            crate::devcons::set_current_user(user).map_err(CapErr::Static)?;
             Ok(buf.len() as u64)
         }
         QDIR => Err(CapErr::Static("devcap: directory is not writable")),
@@ -284,10 +393,19 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> core::result::Result<u64, CapErr> {
 }
 
 /// Read (donor capread:182-194): the dir serves the dirtab listing;
-/// every file read errors Eperm (capuse is write-only 0222, caphash
-/// 0200 — the hashes are never readable back).
+/// only the caller's own sessions are readable. Hashes are never returned.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     match c.qid.path {
+        QVIEW => principal::read_view(buf),
+        QSESSIONS => {
+            let data=principal::listing()?;
+            let off=if offset == u64::MAX { c.offset } else { offset };
+            let bytes=data.get(off as usize..).unwrap_or_default();
+            let n=bytes.len().min(buf.len());
+            buf[..n].copy_from_slice(&bytes[..n]);
+            if offset==u64::MAX {c.offset+=n as u64;}
+            Ok(n as u64)
+        }
         QDIR => {
             let off = if offset == u64::MAX { c.offset } else { offset };
             let mut listing = Vec::new();

@@ -267,7 +267,7 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
     let mut got = 0usize;
     while got < buf.len() {
         let n = link_or_io.read_deadline(&mut buf[got..], timeout_ms)? as usize;
-        if n == 0 {
+        if n == 0 || n > buf.len() - got {
             return Err("aeadloop: loopback eof before a message completed");
         }
         got += n;
@@ -275,11 +275,23 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
     Ok(())
 }
 
-fn reply_data_len(message: &Msg) -> usize {
-    match message {
-        Msg::Rstream { data, .. } => data.len(),
-        _ => 0,
+fn readv_exact(io: &mut dyn MntIo, mut bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<()> {
+    while !bufs.is_empty() {
+        let mut n = io.readv_deadline(bufs, timeout_ms)? as usize;
+        if n == 0 {
+            return Err("aeadloop: eof in sealed page");
+        }
+        while n > 0 {
+            let dst = bufs.first_mut().ok_or("aeadloop: invalid readv count")?;
+            if n < dst.len() {
+                *dst = &mut core::mem::take(dst)[n..];
+                break;
+            }
+            n -= dst.len();
+            bufs = &mut bufs[1..];
+        }
     }
+    Ok(())
 }
 
 fn read_link_exact(link: &LoopLink, from_server: bool, buf: &mut [u8]) -> Result<()> {
@@ -353,8 +365,7 @@ pub(crate) fn read_plain_reply(io: &mut dyn MntIo, max_msize: u32) -> Result<Vec
     if size < 7 {
         return Err("aeadloop: runt plain reply");
     }
-    let max_frame = (max_msize as usize).saturating_add(PAGE_LEN);
-    if size > max_frame {
+    if size > max_msize as usize {
         return Err("aeadloop: plain reply exceeds msize");
     }
     let mut frame = Vec::with_capacity(size);
@@ -375,6 +386,9 @@ pub(crate) fn plain_step(
 ) -> Result<Vec<u8>> {
     if frame.len() < 7 {
         return Err("aeadloop: runt plain request");
+    }
+    if frame.len() > max_msize as usize {
+        return Err("aeadloop: plain request exceeds msize");
     }
     handshake.absorb_plain(frame);
     let n = io_w.write_msg(frame)? as usize;
@@ -400,6 +414,7 @@ struct Opened {
     msg: Msg,
     tag: u16,
     handle: [u8; 8],
+    sparse: bool,
 }
 
 /// The loopback server's `ExportVfs`: the deterministic synthetic tree with
@@ -429,6 +444,10 @@ impl LoopVfs {
 }
 
 impl ExportVfs for LoopVfs {
+    fn volatility(&self, qid: &Qid) -> VolatilityClass {
+        LoopServer::class_for(qid.path)
+    }
+
     fn root_qid(&self) -> Qid {
         qid_for(ROOT_PATH)
     }
@@ -525,6 +544,7 @@ impl LoopServer {
             };
             let answer = offer.min(MSIZE);
             self.config.msize = answer;
+            self.streams = StreamEngine::new(answer);
             self.handshake = Some(Handshake::new(Role::Server, self.config));
             self.absorb(frame);
             let mut body = encoded_body(&Msg::Rversion {
@@ -596,7 +616,7 @@ impl LoopServer {
         let mut packet = alloc::vec![0u8; len];
         packet[..4].copy_from_slice(&prefix);
         read_link_exact(&link, false, &mut packet[4..])?;
-        let (typ, tag, handle, body) = {
+        let (typ, tag, handle, sparse, body) = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             let lane = if packet.len() >= 5 && packet[4] == wire::TSTREAM {
                 MeshLane::BulkPage
@@ -607,9 +627,10 @@ impl LoopServer {
                 .receive_lane(&mut packet, NOW, lane)
                 .map_err(|_| "aeadloop: server receive failed")?;
             let header = *verified.header();
-            (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
+            (header.typ, header.tag, header.fid_handle, header.ext_mask & chan::EXT_BULK_LAYOUT != 0,
+                verified.body().to_vec())
         };
-        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle })
+        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle, sparse })
     }
 
     fn resolve(&self, handle: &[u8; 8]) -> Result<FidEntry> {
@@ -664,6 +685,9 @@ impl LoopServer {
                 data: data.clone(),
             };
             let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
+            if volatile && opened.sparse {
+                return Err("aeadloop: sparse write to volatile stream");
+            }
             return match self.streams.serve(&message, qid_for(source.qid_path), &mut self.vfs) {
                 Ok(reply) => self.reply_stream(opened.tag, *stream_id, reply, volatile),
                 Err(_) => self.rerror(opened.tag),
@@ -741,11 +765,20 @@ impl LoopServer {
             },
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
+                    let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
+                    let cap = wire::data_capacity(self.config.msize, wire::RREAD, volatile);
                     let data = self
                         .vfs
-                        .read(&qid_for(source.qid_path), offset, count)
+                        .read(&qid_for(source.qid_path), offset, count.min(cap))
                         .unwrap_or_default();
-                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path)
+                    let lane = if !volatile && !data.is_empty()
+                        && offset.is_multiple_of(PAGE_LEN as u64) && count >= PAGE_LEN as u32
+                    {
+                        MeshLane::BulkPage
+                    } else {
+                        MeshLane::Control
+                    };
+                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path, lane)
                 }
                 Err(_) => self.rerror(opened.tag),
             },
@@ -800,23 +833,10 @@ impl LoopServer {
         }
     }
 
-    /// Seal a data reply: a volatile qid carries the unpadded body and its
-    /// class, so `PAGE_ALIGNED` is clear (RFC §6.2/§7).
-    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64) -> Result<()> {
+    /// Volatile replies carry the class TLV and are never staging candidates.
+    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64, lane: MeshLane) -> Result<()> {
         let volatile = Self::class_for(path) == VolatilityClass::Volatile;
-        let body = if volatile {
-            match message {
-                Msg::Rread { data } => {
-                    let mut out = Vec::with_capacity(4 + data.len());
-                    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                    out.extend_from_slice(data);
-                    out
-                }
-                _ => encoded_body(message)?,
-            }
-        } else {
-            encoded_body(message)?
-        };
+        let body = encoded_body(message)?;
         let exts = if volatile {
             Self::vol_exts(path, 1)
         } else {
@@ -826,7 +846,7 @@ impl LoopServer {
         let packet = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             session
-                .seal(typ, tag, handle, &exts, &body, NOW)
+                .seal_lane(lane, typ, tag, handle, &exts, &body, NOW)
                 .map_err(|_| "aeadloop: server seal failed")?
         };
         self.link.push(false, &packet);
@@ -842,18 +862,7 @@ impl LoopServer {
             chunk_seq: reply.committed,
             data: reply.data,
         };
-        let body = if volatile {
-            let mut out = Vec::with_capacity(16 + reply_data_len(&message));
-            if let Msg::Rstream { stream_id, chunk_seq, data } = &message {
-                out.extend_from_slice(&stream_id.to_le_bytes());
-                out.extend_from_slice(&chunk_seq.to_le_bytes());
-                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                out.extend_from_slice(data);
-            }
-            out
-        } else {
-            encoded_body(&message)?
-        };
+        let body = encoded_body(&message)?;
         let exts = crate::chan::tlv::Exts {
             stream_prio: Some((2u32 << 30) | credit),
             qid_volatility: volatile.then_some(QidVolatility {
@@ -919,6 +928,26 @@ struct LoopMntIo {
 }
 
 impl MntIo for LoopMntIo {
+    fn supports_readv(&self) -> bool {
+        true
+    }
+
+    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], _timeout_ms: u64) -> Result<u64> {
+        let node = LockNode::new();
+        let mut queue = self.link.s2c.lock(&node);
+        let before = queue.len();
+        for dst in bufs {
+            let n = dst.len().min(queue.len());
+            for (byte, src) in dst.iter_mut().zip(queue.drain(..n)) {
+                *byte = src;
+            }
+            if queue.is_empty() {
+                break;
+            }
+        }
+        Ok((before - queue.len()) as u64)
+    }
+
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
         let node = LockNode::new();
         let mut server = self.server.lock(&node);
@@ -961,10 +990,47 @@ impl PendingNewFid {
     }
 }
 
+#[derive(Clone)]
+struct PendingPage {
+    tag: u16,
+    generation: u32,
+    handle: Option<[u8; 8]>,
+    first: usize,
+    pager: Arc<dyn BulkPagePager>,
+    done: Arc<SealedReadDone>,
+}
+
+enum Reply {
+    Plain(Vec<u8>),
+    Rekey(u16, Msg),
+    Cancelled,
+}
+
+enum ReplySession<'a> {
+    Reader(&'a Lock<Session>),
+    Pump(&'a mut Session),
+}
+
+impl ReplySession<'_> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
+        match self {
+            Self::Reader(lock) => f(&mut lock.lock(&LockNode::new())),
+            Self::Pump(session) => f(session),
+        }
+    }
+}
+
+struct PendingStreamRead {
+    fid: u32,
+    id: u32,
+    count: usize,
+}
+
 /// The client's sealed state: the real `Session`, the client-fid to
 /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
 /// the live re-key pump drives, and the factotum seam for each exchange.
 pub(crate) struct ClientSealed {
+    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
     session: Lock<Session>,
     handles: Lock<Vec<(u32, [u8; 8])>>,
     pending: Lock<Vec<(u16, PendingNewFid)>>,
@@ -973,12 +1039,11 @@ pub(crate) struct ClientSealed {
     exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
     plain: Lock<VecDeque<u8>>,
     stream_credit: Lock<BTreeMap<u32, u32>>,
+    stream_reads: Lock<BTreeMap<u16, PendingStreamRead>>,
     volatility: Option<Arc<Volatility>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
     tokens: Lock<Vec<(u32, [u8; 32])>>,
-    /// Page-aligned reads awaiting sealed staging: tag, first vpage, pager,
-    /// completion slot.
-    sealed_reads: Lock<Vec<(u16, usize, Arc<dyn BulkPagePager>, Arc<SealedReadDone>)>>,
+    sealed_reads: Lock<Vec<PendingPage>>,
     me: Lock<Weak<ClientSealed>>,
 }
 
@@ -991,6 +1056,7 @@ impl ClientSealed {
         volatility: Option<Arc<Volatility>>,
     ) -> ClientSealed {
         ClientSealed {
+            attach_cap: None,
             session: Lock::new("aeadloop-client-session", session),
             handles: Lock::new("aeadloop-client-handles", Vec::new()),
             pending: Lock::new("aeadloop-client-pending", Vec::new()),
@@ -999,6 +1065,7 @@ impl ClientSealed {
             exchange: Lock::new("aeadloop-client-exchange", exchange),
             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
+            stream_reads: Lock::new("aeadloop-client-stream-reads", BTreeMap::new()),
             volatility,
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
@@ -1063,23 +1130,19 @@ impl ClientSealed {
         Some(guard.remove(pos).1)
     }
 
-    fn has_sealed_read(&self, tag: u16) -> bool {
+    fn pending_page(&self, tag: u16) -> Option<PendingPage> {
         let node = LockNode::new();
-        self.sealed_reads
-            .lock(&node)
-            .iter()
-            .any(|(pending, ..)| *pending == tag)
+        self.sealed_reads.lock(&node).iter().find(|read| read.tag == tag).cloned()
     }
 
-    fn take_sealed_read(
-        &self,
-        tag: u16,
-    ) -> Option<(usize, Arc<dyn BulkPagePager>, Arc<SealedReadDone>)> {
+    fn claim_page(&self, read: &PendingPage) -> bool {
         let node = LockNode::new();
         let mut guard = self.sealed_reads.lock(&node);
-        let pos = guard.iter().position(|(pending, ..)| *pending == tag)?;
-        let (_, first, pager, done) = guard.remove(pos);
-        Some((first, pager, done))
+        let Some(pos) = guard.iter().position(|r| Arc::ptr_eq(&r.done, &read.done)) else {
+            return false;
+        };
+        guard.swap_remove(pos);
+        true
     }
 
     /// Record a reply's qid, `EXT_QID_VOLATILITY` class, and `EXT_CAP_TOKEN`
@@ -1157,10 +1220,14 @@ impl ClientSealed {
             return;
         }
         let Ok(exts) = tlv::parse(ext_mask, tlvs) else { return };
-        let Some(prio) = exts.stream_prio else { return };
         let stream_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let node = LockNode::new();
-        self.stream_credit.lock(&node).insert(stream_id, prio & 0x3fff_ffff);
+        let mut windows = self.stream_credit.lock(&node);
+        if let Some(prio) = exts.stream_prio {
+            windows.insert(stream_id, prio & 0x3fff_ffff);
+        } else {
+            windows.remove(&stream_id);
+        }
     }
 
     /// Reconstruct the plaintext frame a base `Mnt` expects and record a
@@ -1175,13 +1242,137 @@ impl ClientSealed {
         {
             self.set_handle(entry.fid, handle);
         }
-        let plain_body = plain_reply_body(&message)?;
-        let mut frame = Vec::with_capacity(7 + plain_body.len());
-        frame.extend_from_slice(&((7 + plain_body.len()) as u32).to_le_bytes());
-        frame.push(typ);
-        frame.extend_from_slice(&tag.to_le_bytes());
-        frame.extend_from_slice(&plain_body);
-        Ok(frame)
+        Ok(plain_frame(typ, tag, body))
+    }
+
+    fn read_reply(&self, io: &mut dyn MntIo, mut rx: ReplySession<'_>, timeout: u64) -> Result<Reply> {
+        let mut fixed = [0u8; chan::MIN_PACKET_LEN];
+        // A timeout before byte zero leaves the stream at a message boundary.
+        let got = io.read_deadline(&mut fixed[..4], timeout)? as usize;
+        let result = if (1..=4).contains(&got) {
+            read_exact_deadline(io, &mut fixed[got..4], timeout)
+                .and_then(|()| self.receive_reply(io, &mut rx, timeout, fixed))
+        } else {
+            Err("aeadloop: invalid sealed read or EOF")
+        };
+        if result.is_err() {
+            rx.with(Session::teardown);
+        }
+        result
+    }
+
+    fn receive_reply(
+        &self, io: &mut dyn MntIo, rx: &mut ReplySession<'_>, timeout: u64,
+        mut fixed: [u8; chan::MIN_PACKET_LEN],
+    ) -> Result<Reply> {
+        let size = rx.with(|s| s.frame_len(fixed[..4].try_into().unwrap()))
+            .map_err(|_| "aeadloop: bad sealed reply length")?;
+        read_exact_deadline(io, &mut fixed[4..chan::HEADER_LEN], timeout)?;
+        let raw = wire::Header::decode(fixed[..chan::HEADER_LEN].try_into().unwrap());
+        wire::check_header(&raw, size)?;
+        let mut extended;
+        let control = if raw.ext_len == 0 {
+            &mut fixed[..]
+        } else {
+            extended = alloc::vec![0; chan::MIN_PACKET_LEN + usize::from(raw.ext_len)];
+            #[cfg(test)]
+            crate::pager_bridge::ingress_meter::record(extended.capacity(), 0);
+            extended[..chan::HEADER_LEN].copy_from_slice(&fixed[..chan::HEADER_LEN]);
+            &mut extended[..]
+        };
+        read_exact_deadline(io, &mut control[chan::HEADER_LEN..], timeout)?;
+        let (lane, header, body_len) = rx.with(|s| s.reply_header(control, NOW))
+            .map_err(|_| "aeadloop: bad sealed reply header")?;
+        let tag = header.tag;
+        let pending = self.pending_page(tag);
+        let stage = pending.is_some() && header.typ == wire::RREAD
+            && wire::FrameFlags::is_page_aligned(header.flags);
+        let staged_reply = || Reply::Plain(plain_frame(wire::RREAD, tag, &0u32.to_le_bytes()));
+        if let Some(read) = &pending && stage {
+            let len = body_len.checked_sub(4).ok_or("aeadloop: missing Rread prefix")?;
+            if lane != MeshLane::BulkPage || !read.done.accepts(len)
+                || header.flags & wire::FrameFlags::REKEY_EXCHANGE != 0
+                || read.handle != Some(header.fid_handle) || read.generation != rx.with(|s| s.recv_generation())
+            {
+                return Err("aeadloop: sealed Rread outside registered batch");
+            }
+            // Only a single page has a private receive slot; larger batches use stage_bulk.
+            if read.done.requested_bytes() == PAGE_LEN && io.supports_readv() {
+                let mut claimed = None;
+                let result = read.pager.receive_page(read.first, &mut |frame| {
+                    let mut count = [0; 4];
+                    let mut trailer = [0; chan::PAYLOAD_MAC_LEN];
+                    let data = &mut frame[..len];
+                    readv_exact(io, &mut [&mut count, data, &mut trailer], timeout)?;
+                    rx.with(|session| {
+                        let page = session.open_page(control, count, data, &trailer, NOW)
+                            .map_err(|_| "aeadloop: bad sealed page")?;
+                        claimed = Some(self.claim_page(read));
+                        if claimed == Some(false) || page.generation != read.generation {
+                            return Err("aeadloop: sealed read cancelled");
+                        }
+                        Ok(page)
+                    })
+                });
+                if let Some(result) = result {
+                    match claimed {
+                        None => return Err(result.err().unwrap_or("aeadloop: incomplete page ingress")),
+                        Some(false) => return Ok(Reply::Cancelled),
+                        Some(true) => read.done.complete(result),
+                    }
+                    return Ok(staged_reply());
+                }
+            }
+        }
+
+        let mut packet = alloc::vec![0; size];
+        #[cfg(test)]
+        crate::pager_bridge::ingress_meter::record(packet.capacity(), 0);
+        packet[..control.len()].copy_from_slice(control);
+        read_exact_deadline(io, &mut packet[control.len()..], timeout)?;
+        let verified = rx.with(|session| {
+            let packet = wire::Unverified::new(&mut packet, session.msize())?;
+            let verified = session.open_lane(lane, packet, NOW, !stage)
+                .map_err(|_| "aeadloop: client receive failed")?;
+            if session.sparse_bulk_enabled() && matches!(header.typ, wire::RSTREAM | wire::RERROR) {
+                let read = self.stream_reads.lock(&LockNode::new()).remove(&tag);
+                if header.ext_mask & chan::EXT_BULK_LAYOUT != 0 {
+                    let read = read.ok_or("aeadloop: sparse data without a stream read")?;
+                    let body = verified.body();
+                    if body[..4] != read.id.to_le_bytes() || body.len() - 16 > read.count
+                        || !self.page_aligned(read.fid)
+                    {
+                        return Err("aeadloop: sparse reply outside requested stream");
+                    }
+                }
+            }
+            if let Some(read) = pending {
+                if !self.claim_page(&read) {
+                    return Ok(None);
+                }
+                let result = if stage && session.recv_generation() == read.generation {
+                    read.pager.stage_bulk(session, &verified, verified.body(), read.first)
+                } else {
+                    Err("aeadloop: expected a matching sealed Rread")
+                };
+                read.done.complete(result);
+            }
+            Ok(Some(verified))
+        })?;
+        let Some(verified) = verified else { return Ok(Reply::Cancelled) };
+        if stage {
+            return Ok(staged_reply());
+        }
+        let body = verified.body();
+        self.record_credit(header.typ, body, header.ext_mask, verified.tlvs());
+        self.record_meta(header.typ, tag, body, header.ext_mask, verified.tlvs());
+        if matches!(rx, ReplySession::Pump(_)) {
+            let message = msg::decode_body(header.typ, body)?;
+            if is_rekey_traffic(tag, &message) {
+                return Ok(Reply::Rekey(tag, message));
+            }
+        }
+        self.absorb_frame(header.typ, tag, header.fid_handle, body).map(Reply::Plain)
     }
 
     /// Read one sealed frame.  Re-key traffic is returned to the pump; an
@@ -1193,45 +1384,11 @@ impl ClientSealed {
         on_plain: &mut dyn FnMut(Vec<u8>),
     ) -> Result<(u16, Msg)> {
         loop {
-            let mut prefix = [0u8; 4];
-            read_exact(io, &mut prefix)?;
-            let len = session
-                .frame_len(&prefix)
-                .map_err(|_| "aeadloop: bad re-key reply length")?;
-            let mut packet = alloc::vec![0u8; len];
-            packet[..4].copy_from_slice(&prefix);
-            read_exact(io, &mut packet[4..])?;
-            let (typ, tag, handle, body, ext_mask, tlvs) = {
-                let lane = if packet.len() >= 5 && packet[4] == wire::RSTREAM {
-                    MeshLane::BulkPage
-                } else {
-                    MeshLane::Control
-                };
-                let verified = match session.receive_lane(&mut packet, NOW, lane) {
-                    Ok(verified) => verified,
-                    Err(_) => {
-                        crate::println!("mesh: rekey client receive failed len={len}");
-                        return Err("aeadloop: re-key receive failed");
-                    }
-                };
-                let header = *verified.header();
-                (
-                    header.typ,
-                    header.tag,
-                    header.fid_handle,
-                    verified.body().to_vec(),
-                    header.ext_mask,
-                    verified.tlvs().to_vec(),
-                )
-            };
-            self.record_credit(typ, &body, ext_mask, &tlvs);
-            self.record_meta(typ, tag, &body, ext_mask, &tlvs);
-            let message = msg::decode_body(typ, &body)?;
-            if is_rekey_traffic(tag, &message) {
-                return Ok((tag, message));
+            match self.read_reply(io, ReplySession::Pump(session), 0)? {
+                Reply::Plain(frame) => on_plain(frame),
+                Reply::Rekey(tag, message) => return Ok((tag, message)),
+                Reply::Cancelled => continue,
             }
-            let frame = self.absorb_frame(typ, tag, handle, &body)?;
-            on_plain(frame);
         }
     }
 }
@@ -1258,6 +1415,9 @@ impl SealedTransport for ClientSealed {
         {
             let node = LockNode::new();
             let mut current = self.session.lock(&node);
+            if session.msize() != current.msize() {
+                return Err("aeadloop: rebind changed negotiated msize");
+            }
             *current = session;
         }
         {
@@ -1282,6 +1442,7 @@ impl SealedTransport for ClientSealed {
             let node = LockNode::new();
             self.pending_fid.lock(&node).clear();
         }
+        self.stream_reads.lock(&LockNode::new()).clear();
         {
             let node = LockNode::new();
             self.sealed_reads.lock(&node).clear();
@@ -1309,18 +1470,35 @@ impl SealedTransport for ClientSealed {
         first_vpage: usize,
         pager: Arc<dyn BulkPagePager>,
     ) -> Result<Arc<SealedReadDone>> {
-        let done = Arc::new(SealedReadDone::new());
+        self.begin_sealed_batch(tag, first_vpage, pager, 1, true)
+    }
+
+    fn begin_sealed_batch(
+        &self,
+        tag: u16,
+        first_vpage: usize,
+        pager: Arc<dyn BulkPagePager>,
+        pages: u32,
+        allow_tail: bool,
+    ) -> Result<Arc<SealedReadDone>> {
+        if pages == 0 || pages > crate::devmnt::BULK_BATCH_BYTES / PAGE_LEN as u32 {
+            return Err("aeadloop: invalid sealed page count");
+        }
+        let done = Arc::new(SealedReadDone::batch(pages, allow_tail));
         let node = LockNode::new();
+        let generation = self.session.lock(&node).recv_generation();
         let mut reads = self.sealed_reads.lock(&node);
-        if reads.iter().any(|(pending, ..)| *pending == tag) {
+        if reads.iter().any(|r| r.tag == tag) {
             return Err("aeadloop: tag already awaits a sealed read");
         }
-        reads.push((tag, first_vpage, pager, Arc::clone(&done)));
+        reads.push(PendingPage {
+            tag, generation, handle: None, first: first_vpage, pager, done: Arc::clone(&done),
+        });
         Ok(done)
     }
 
     fn cancel_sealed_read(&self, tag: u16) {
-        let _ = self.take_sealed_read(tag);
+        self.sealed_reads.lock(&LockNode::new()).retain(|r| r.tag != tag);
     }
 
     fn bulkpage_mount(&self) -> Option<(u16, u32, [crypto::lane::LaneKeys; MeshLane::COUNT])> {
@@ -1328,7 +1506,7 @@ impl SealedTransport for ClientSealed {
         let session = self.session.lock(&node);
         Some((
             crate::pager_bridge::DEFAULT_MOUNT_ID,
-            session.generation(),
+            session.recv_generation(),
             session.recv_keys_snapshot(),
         ))
     }
@@ -1407,10 +1585,13 @@ impl RekeyPump for ClientSealed {
             let guard = self.raw_r.lock(&node);
             Arc::clone(&*guard)
         };
+        let read_node = LockNode::new();
+        let session_node = LockNode::new();
+        let exchange_node = LockNode::new();
         let mut raw_w = raw_w.lock(&node);
-        let mut raw_r = raw_r.lock(&node);
-        let mut session = self.session.lock(&node);
-        let mut exchange_guard = self.exchange.lock(&node);
+        let mut raw_r = raw_r.lock(&read_node);
+        let mut session = self.session.lock(&session_node);
+        let mut exchange_guard = self.exchange.lock(&exchange_node);
         let Some(rpc) = exchange_guard.as_mut() else {
             return Err("aeadloop: re-key without a factotum exchange");
         };
@@ -1453,46 +1634,6 @@ impl RekeyPump for ClientSealed {
     }
 }
 
-/// Rebuild the plaintext `9P2000` body a base client expects from a decoded
-/// message.  The sealed wire pads a data message's data area to whole pages
-/// (`msg::write_padded`), but `devmnt::Mnt` is a *plain* client and requires
-/// `Rread.count == the remaining body` exactly, so an `Rread` is re-emitted
-/// with just `count[4] data[count]`.  Every other reply encodes unpadded.
-fn plain_reply_body(message: &Msg) -> Result<Vec<u8>> {
-    match message {
-        Msg::Rread { data } => {
-            let mut body = Vec::with_capacity(4 + data.len());
-            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            body.extend_from_slice(data);
-            Ok(body)
-        }
-        _ => encoded_body(message),
-    }
-}
-
-/// Pad a client plaintext data body to the whole-page shape the sealed wire
-/// carries (the mirror of `msg::write_padded` for `Twrite`/`Tstream`).
-fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
-    let params_len = match typ {
-        wire::TWRITE => 16,
-        // Tstream: the 8-byte handle slot plus the 20-byte StreamParamBlock.
-        wire::TSTREAM => 28,
-        _ => return body.to_vec(),
-    };
-    if body.len() < params_len {
-        return body.to_vec();
-    }
-    let mut out = Vec::with_capacity(body.len() + PAGE_LEN);
-    out.extend_from_slice(&body[..params_len]);
-    let data = &body[params_len..];
-    out.extend_from_slice(data);
-    let rem = data.len() % PAGE_LEN;
-    if rem != 0 {
-        out.resize(out.len() + (PAGE_LEN - rem), 0);
-    }
-    out
-}
-
 /// The plaintext-to-sealed write half the client `Mnt` sends through.
 pub(crate) struct SealedWriteIo {
     inner: Arc<Lock<Box<dyn MntIo>>>,
@@ -1522,7 +1663,7 @@ impl MntIo for SealedWriteIo {
         let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
         let volatile = matches!(typ, wire::TWRITE | wire::TSTREAM)
             && fid.is_some_and(|f| !self.sealed.page_aligned(f));
-        let mut wire_body = if volatile { body.to_vec() } else { pad_client_body(typ, body) };
+        let mut wire_body = body.to_vec();
         if typ == wire::TSTREAM && wire_body.len() >= 8 {
             // The plaintext body carries the client fid in its 8-byte handle
             // slot; the sealed header carries the server-assigned handle, and
@@ -1530,6 +1671,7 @@ impl MntIo for SealedWriteIo {
             wire_body[0..8].copy_from_slice(&handle);
         }
         let exts = crate::chan::tlv::Exts {
+            cap_token: if typ == wire::TATTACH { self.sealed.attach_cap.as_deref() } else { None },
             qid_volatility: volatile.then_some(QidVolatility {
                 class: 0x80,
                 lease_gen: 0,
@@ -1540,6 +1682,32 @@ impl MntIo for SealedWriteIo {
         let packet = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
+            if typ == wire::TREAD
+                && let Some(read) = self.sealed.sealed_reads.lock(&LockNode::new()).iter_mut().find(|r| r.tag == tag)
+            {
+                let Msg::Tread { fid, offset, count } = msg::decode_body(typ, body)? else {
+                    return Err("aeadloop: malformed sealed read");
+                };
+                if !offset.is_multiple_of(PAGE_LEN as u64) || count as usize != read.done.requested_bytes()
+                    || !self.sealed.page_aligned(fid) || read.generation != session.recv_generation()
+                    || read.handle.is_some()
+                {
+                    return Err("aeadloop: invalid sealed read context");
+                }
+                read.handle = Some(handle);
+            }
+            if session.sparse_bulk_enabled() {
+                let node = LockNode::new();
+                let mut reads = self.sealed.stream_reads.lock(&node);
+                reads.remove(&tag);
+                if typ == wire::TSTREAM && !volatile && body.len() == 28
+                    && let Msg::Tstream { stream_id, flags: msg::STREAM_DATA, count, .. } = msg::decode_body(typ, body)?
+                {
+                    reads.insert(tag, PendingStreamRead {
+                        fid: fid.ok_or("aeadloop: stream missing fid")?, id: stream_id, count: count as usize,
+                    });
+                }
+            }
             let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
             session
                 .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
@@ -1570,12 +1738,14 @@ impl MntIo for SealedWriteIo {
             Err(e) => {
                 let _ = self.sealed.take_pending(tag);
                 let _ = self.sealed.take_pending_fid(tag);
+                self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
                 return Err(e);
             }
         };
         if written != packet.len() {
             let _ = self.sealed.take_pending(tag);
             let _ = self.sealed.take_pending_fid(tag);
+            self.sealed.stream_reads.lock(&LockNode::new()).remove(&tag);
             return Err("aeadloop: short sealed write on the loopback");
         }
         Ok(buf.len() as u64)
@@ -1603,69 +1773,12 @@ impl SealedReadIo {
     /// (`0` = the transport's own), open it, and enqueue the reconstructed
     /// plaintext 9P frame (recording a new-fid reply's handle).
     fn pull_one_deadline(&mut self, timeout_ms: u64) -> Result<()> {
-        let mut prefix = [0u8; 4];
-        let len = {
-            let node = LockNode::new();
-            let mut inner = self.inner.lock(&node);
-            read_exact_deadline(&mut **inner, &mut prefix, timeout_ms)?;
-            let mut session = self.sealed.session.lock(&node);
-            session.frame_len(&prefix).map_err(|_| "aeadloop: bad sealed reply length")?
-        };
-        let mut packet = alloc::vec![0u8; len];
-        packet[..4].copy_from_slice(&prefix);
-        {
-            let node = LockNode::new();
-            let mut inner = self.inner.lock(&node);
-            read_exact_deadline(&mut **inner, &mut packet[4..], timeout_ms)?;
-        }
-        let peek_tag = u16::from_le_bytes([packet[5], packet[6]]);
-        let wants_staged = self.sealed.has_sealed_read(peek_tag)
-            && packet[4] == wire::RREAD
-            && wire::FrameFlags::is_page_aligned(packet[7]);
-        let (typ, tag, handle, body, ext_mask, tlvs) = {
-            let node = LockNode::new();
-            let mut session = self.sealed.session.lock(&node);
-            let verified = if wants_staged {
-                let unverified = wire::Unverified::new(&mut packet, session.msize())
-                    .map_err(|_| "aeadloop: bad sealed bulk reply")?;
-                session
-                    .open_lane(MeshLane::BulkPage, unverified, NOW, false)
-                    .map_err(|_| "aeadloop: client bulk receive failed")?
-            } else if packet.len() >= 5 && packet[4] == wire::RSTREAM {
-                session
-                    .receive_lane(&mut packet, NOW, MeshLane::BulkPage)
-                    .map_err(|_| "aeadloop: client receive failed")?
-            } else {
-                session
-                    .receive(&mut packet, NOW)
-                    .map_err(|_| "aeadloop: client receive failed")?
-            };
-            let header = *verified.header();
-            if let Some((first, pager, done)) = self.sealed.take_sealed_read(header.tag) {
-                if wants_staged {
-                    let ciphertext = verified.body().to_vec();
-                    let result = pager.stage_bulk(&session, &verified, &ciphertext, first);
-                    done.complete(result);
-                    let frame = plain_frame(wire::RREAD, header.tag, &0u32.to_le_bytes());
-                    self.sealed.plain.lock(&node).extend(frame);
-                    return Ok(());
-                }
-                done.complete(Err("aeadloop: not a page-aligned Rread"));
-            }
-            (
-                header.typ,
-                header.tag,
-                header.fid_handle,
-                verified.body().to_vec(),
-                header.ext_mask,
-                verified.tlvs().to_vec(),
-            )
-        };
-        self.sealed.record_credit(typ, &body, ext_mask, &tlvs);
-        self.sealed.record_meta(typ, tag, &body, ext_mask, &tlvs);
-        let frame = self.sealed.absorb_frame(typ, tag, handle, &body)?;
         let node = LockNode::new();
-        self.sealed.plain.lock(&node).extend(frame);
+        let mut inner = self.inner.lock(&node);
+        let rx = ReplySession::Reader(&self.sealed.session);
+        if let Reply::Plain(frame) = self.sealed.read_reply(&mut **inner, rx, timeout_ms)? {
+            self.sealed.plain.lock(&LockNode::new()).extend(frame);
+        }
         Ok(())
     }
 }
@@ -1759,6 +1872,7 @@ impl Loopback {
 fn wrap_sealed(
     session: Session,
     exchange: Option<Box<dyn FactotumRpcChan>>,
+    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
     raw_r: Box<dyn MntIo>,
     raw_w: Box<dyn MntIo>,
     msize: u32,
@@ -1766,13 +1880,15 @@ fn wrap_sealed(
     let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
     let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
     let volatility = Arc::new(Volatility::new());
-    let sealed = Arc::new(ClientSealed::new(
+    let mut client = ClientSealed::new(
         session,
         exchange,
         Arc::clone(&raw_w),
         Arc::clone(&raw_r),
         Some(Arc::clone(&volatility)),
-    ));
+    );
+    client.attach_cap = attach_cap;
+    let sealed = Arc::new(client);
     sealed.settle_self();
     let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
         inner: Arc::clone(&raw_r),
@@ -1819,7 +1935,7 @@ pub(crate) fn finish_mount(
     )?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed(session, None, raw_r, raw_w, msize))
+    Ok(wrap_sealed(session, None, None, raw_r, raw_w, msize))
 }
 
 /// Finish a live `9P2000.aead` client mount whose session secret comes from
@@ -1848,13 +1964,16 @@ pub(crate) fn finish_mount_noise(
     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed(session, Some(factotum), raw_r, raw_w, msize))
+    Ok(wrap_sealed(session, Some(factotum), None, raw_r, raw_w, msize))
 }
+
+mod certified;
+pub(crate) use certified::finish_certified;
 
 /// The fresh SealRebind: negotiate, finish the plain afid exchange and the
 /// Noise handshake over new halves, swap the live mount's transport in place,
 /// replay `Treclaim` for every active handle, and resume every open
-/// `Tstream` at its last committed 4 KiB cursor.
+/// `Tstream` at its last committed byte cursor.
 pub(crate) fn rebind_mount(
     mnt: &Mnt,
     io_r: alloc::boxed::Box<dyn MntIo>,
@@ -2028,6 +2147,12 @@ pub fn attach_root(spec: &[u8]) -> Result<Chan> {
 }
 
 #[cfg(test)]
+mod batching;
+
+#[cfg(test)]
+mod ingress_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dat::OREAD;
@@ -2179,6 +2304,49 @@ mod tests {
     }
 
     #[test]
+    fn small_msize_accounts_for_macs_and_volatile_and_credit_records() {
+        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
+        let (r, w) = rebind_link(&table);
+        let mnt = finish_mount(r, w, 512, test_secret()).unwrap();
+        let root = crate::devmnt::attach(&mnt, b"").unwrap();
+        let root_fid = **root.mnt_fid.as_ref().unwrap();
+        let (fid, _) = mnt.walk(root_fid, b"data7").unwrap();
+        let bytes: Vec<_> = (0..4097).map(|n| (n % 251) as u8).collect();
+        assert!(mnt.write(fid, 0, &bytes[..405]).is_err());
+        assert_eq!(mnt.write(fid, 0, &bytes[..404]).unwrap(), 404);
+        assert_eq!(mnt.read(fid, 0, 4096).unwrap().len(), 512 - 76 - 16 - 4);
+        mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
+        assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
+        assert_eq!(mnt.stream_read(fid, 1, 0, 4096).unwrap(), bytes[..512 - 76 - 16 - 8 - 16]);
+        assert_eq!(mnt.stream_read(fid, 1, 4096, 4096).unwrap(), bytes[4096..]);
+        mnt.stream_fin(fid, 1).unwrap();
+    }
+
+    #[test]
+    fn compact_reads_and_streams_keep_control_and_bulk_lanes_distinct() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"));
+        let root = attach_root(b"").unwrap();
+        let mnt = root.mnt.as_ref().unwrap();
+        let root_fid = **root.mnt_fid.as_ref().unwrap();
+        let bytes: Vec<_> = (0..4097).map(|n| (n % 251) as u8).collect();
+        for name in [b"data0", b"data7"] {
+            let (fid, _) = mnt.walk(root_fid, name).unwrap();
+            mnt.stream_open(fid, 1, msg::STREAM_OPEN_WRITE | msg::STREAM_OPEN_READ).unwrap();
+            assert_eq!(mnt.stream_write(fid, 1, 0, &bytes).unwrap(), 4097);
+            assert_eq!(mnt.stream_read(fid, 1, 4096, 4096).unwrap(), bytes[4096..]);
+            mnt.stream_fin(fid, 1).unwrap();
+            for (off, count) in [(1, 4096), (0, 1), (4096, 4096), (0, 4097), (8192, 4096)] {
+                let expected = &bytes[off.min(bytes.len())..(off + count).min(bytes.len())];
+                assert_eq!(mnt.read_quiet(fid, off as u64, count as u32).unwrap(), expected);
+            }
+        }
+        drop(root);
+        reset_global();
+    }
+
+    #[test]
     fn aead_loop_stream_write_read_and_credit_replenish_use_real_handles() {
         let _g = global_guard();
         reset_global();
@@ -2322,6 +2490,138 @@ mod tests {
             Box::new(LoopMntIo { link: Arc::clone(&link), server: Arc::clone(&server) }),
             Box::new(LoopMntIo { link, server }),
         )
+    }
+
+    /// A client factotum that answers the loopback's exchange with the
+    /// loopback's secret; `begins` counts `start`s, `dropped` its release.
+    struct FakeClientFactotum {
+        begins: Arc<core::sync::atomic::AtomicUsize>,
+        dropped: Arc<core::sync::atomic::AtomicBool>,
+    }
+
+    impl FactotumRpcChan for FakeClientFactotum {
+        fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, crate::devmnt::MntAuthError> {
+            Err(crate::devmnt::MntAuthError::Protocol)
+        }
+        fn begin(&mut self, _role: Role) -> core::result::Result<Vec<u8>, crate::devmnt::MntAuthError> {
+            self.begins.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            Ok(b"fake noise msg1".to_vec())
+        }
+        fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, crate::devmnt::MntAuthError> {
+            assert_eq!(inbound, SERVER_EXCHANGE, "Msg2 is the server's Rread");
+            Ok(Vec::new())
+        }
+        fn session_secret(&mut self) -> core::result::Result<Key, crate::devmnt::MntAuthError> {
+            Ok(test_secret())
+        }
+    }
+
+    impl Drop for FakeClientFactotum {
+        fn drop(&mut self) {
+            self.dropped.store(true, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    type FakeFactotum = (
+        Box<dyn FactotumRpcChan>,
+        Arc<core::sync::atomic::AtomicUsize>,
+        Arc<core::sync::atomic::AtomicBool>,
+    );
+
+    fn fake_factotum() -> FakeFactotum {
+        let begins = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let fake = FakeClientFactotum { begins: Arc::clone(&begins), dropped: Arc::clone(&dropped) };
+        (Box::new(fake), begins, dropped)
+    }
+
+    /// A plain 9P2000 server: every Tversion is answered `9P2000`.
+    struct PlainVersionIo {
+        rx: Arc<Lock<VecDeque<u8>>>,
+    }
+
+    impl MntIo for PlainVersionIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            if buf.get(4) == Some(&wire::TVERSION) {
+                let body = encoded_body(&Msg::Rversion { msize: 8192, version: b"9P2000".to_vec() })?;
+                let reply = plain_frame(wire::RVERSION, chan::NOTAG, &body);
+                let node = LockNode::new();
+                self.rx.lock(&node).extend(reply.iter().copied());
+            }
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+            let node = LockNode::new();
+            let mut rx = self.rx.lock(&node);
+            let n = rx.len().min(buf.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = rx.pop_front().unwrap_or(0);
+            }
+            Ok(n as u64)
+        }
+    }
+
+    fn plain_link() -> (Box<dyn MntIo>, Box<dyn MntIo>) {
+        let rx = Arc::new(Lock::new("plain-version-rx", VecDeque::new()));
+        (Box::new(PlainVersionIo { rx: Arc::clone(&rx) }), Box::new(PlainVersionIo { rx }))
+    }
+
+    /// `mount(2)`'s `MAEAD` leg end to end: spec, Noise bootstrap through a
+    /// (fake) factotum, sealed Tattach and read, `#m` registration, session
+    /// reuse, plain-session refusal, and the factotum kept for re-keys.
+    #[test]
+    fn maead_mount_seals_attaches_registers_reuses_and_refuses_plain() {
+        use core::sync::atomic::Ordering::SeqCst;
+        let _g = global_guard();
+        reset_global();
+        assert_eq!(
+            crate::mesh::parse_aead_spec(b"dom=mesh role=server").err(),
+            Some("mount: unknown aead spec attribute"),
+            "the spec takes dom, node and aname only"
+        );
+        let spec = crate::mesh::parse_aead_spec(b"dom=mesh node=0a").expect("spec");
+        let table = Arc::new(FidTable::synthetic(domain_key(), 1));
+        let (io_r, io_w) = rebind_link(&table);
+        let (factotum, begins, dropped) = fake_factotum();
+        let mnt = crate::mesh::aead_session(None, false, || Ok((io_r, io_w, factotum)))
+            .expect("the MAEAD bootstrap seals the session");
+        assert!(mnt.sealed_transport().is_some(), "the session is 9P2000.aead");
+        assert_eq!(begins.load(SeqCst), 1, "one Noise start");
+
+        let root = crate::mesh::aead_attach(&mnt, &spec).expect("the sealed Tattach");
+        assert_eq!(read_file(&root, 0), expected_file(0), "the sealed mount serves the file");
+        assert_eq!(crate::mesh::registered_count(&mnt), 1, "the mount joined #m");
+        let second = crate::mesh::aead_attach(&mnt, &spec).expect("a second attach");
+        assert_eq!(crate::mesh::registered_count(&mnt), 1, "one record per session");
+
+        let reused = crate::mesh::aead_session(Some(Arc::clone(&mnt)), false, || {
+            panic!("a sealed session is reused, never re-negotiated")
+        })
+        .expect("reuse");
+        assert!(Arc::ptr_eq(&reused, &mnt));
+        assert!(!dropped.load(SeqCst), "the mount keeps its factotum conversation for the re-key");
+
+        let (plain_r, plain_w) = plain_link();
+        let plain = Arc::new(Mnt::negotiate(plain_r, plain_w, 8192).expect("a plain session"));
+        assert_eq!(
+            crate::mesh::aead_session(Some(plain), false, || panic!("no bootstrap over a plain session"))
+                .err(),
+            Some("mount: fd already carries a plain 9P session")
+        );
+        let (plain_r, plain_w) = plain_link();
+        let (factotum, begins, dropped) = fake_factotum();
+        assert_eq!(
+            crate::mesh::aead_session(None, false, || Ok((plain_r, plain_w, factotum))).err(),
+            Some("devmnt: server answered plain 9P2000 to a 9P2000.aead offer"),
+            "a plain server fails closed"
+        );
+        assert_eq!(begins.load(SeqCst), 0, "no Noise start before the dialect is agreed");
+        assert!(dropped.load(SeqCst), "a failed bootstrap keeps no factotum");
+
+        crate::namec::close_chan(&second);
+        crate::namec::close_chan(&root);
+        drop((second, root, reused));
+        reset_global();
     }
 
     #[test]
@@ -2816,6 +3116,8 @@ mod tests {
             Some(sealed.clone()),
         );
         mnt.set_read_timeout(10);
+        assert_eq!(mnt.read_sealed_page(1, 1, 0, pager.clone()).unwrap_err(),
+            "devmnt: a sealed page read starts on a 4 KiB boundary");
         assert!(mnt.read_sealed_page(1, 0, 0, pager).is_err());
         assert!(
             sealed.sealed_reads.lock(&LockNode::new()).is_empty(),

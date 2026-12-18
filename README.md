@@ -10,6 +10,17 @@ r9 combines an SMP kernel, a native Rust userland and an authenticated `9P2000.a
 
 > **Harvey is retired and archived read-only (Phase 16).** Harvey provided the original 64-bit reference and bootstrap userland. Builds now use this checkout. [The bootstrap inventory](sys/bootstrap/README.md) records the six Plan 9 compiler tools, headers, runtime archives and fixtures carried from the final pin, `c697666`.
 
+## Releases
+
+Each pushed tag runs the [release workflow](.github/workflows/release.yml). It boots both release ISOs in QEMU and publishes them alongside the Android APK, Apple silicon DMG, Linux x86-64 `.tgz` and `SHA256SUMS` on [GitHub Releases](https://github.com/requaos/r9/releases). See [release builds and signing](docs/releases.md) for the machine profiles and packaging details.
+
+Run the native r9term client from this checkout on the matching host:
+
+```sh
+nix run .#r9term-aarch64-darwin
+nix run .#r9term-x86_64-linux
+```
+
 ## Quick start
 
 From the checkout root, use Nix with flakes enabled. The [flake](flake.nix) defines development shells for `aarch64-darwin`, `aarch64-linux` and `x86_64-linux`, with the pinned Rust nightly, `rust-src`, LLVM tools, QEMU and device-tree tools.
@@ -59,7 +70,9 @@ Choose an app with `nix run .#<app>` from the checkout root. The [project status
 | x86_64 `q35` | `boot-r9-smoke-x64`, `boot-r9-std-x64`, `boot-r9-std-suite-x64` | Boot and native `std` on an `x86_64-linux` host |
 | x86_64 `q35` | `boot-r9-smp-stress-x64`, `boot-r9-mem-pressure-x64` | Scheduler stress and page reclaim on an `x86_64-linux` host |
 
-On `x86_64-linux`, `cargo xtask gate --arch x86-64` uses GRUB and nixpkgs `drawterm` to compare a `rio` session with a negative control. It defaults to KVM; pass `--accel tcg` for software emulation. [r9term](tools/r9term/) is the project's own terminal client. The `riscv64` port remains a [workspace member](Cargo.toml) outside the kernel gates.
+For where to run the x86_64 composed gates (KVM, TCG, CI, or an amd64 container on macOS) and their known failures, see [x64 composed gates: venues](docs/r9-x64-gate-venues.md).
+
+Identity is mesh-only: `boot-r9-auth-x64` checks domctl-issued MeshCerts, factotum's noise_ik and a sealed 9P2000.aead mount between two `x86_64` guests, and `boot-r9-cpu-session-x64` (pending the cpusrv `cpu -h` client) replaces the retired drawterm session gate. `cargo xtask gate --full` runs the moved gate apps in sequence. [r9term](tools/r9term/) is the project's own terminal client. The `riscv64` port remains a [workspace member](Cargo.toml) outside the kernel gates.
 
 ## How it works
 
@@ -91,6 +104,8 @@ flowchart LR
 
 ### Identity and permissions
 
+The [isolated session guide](docs/certified-sessions.md) covers opt-in certified mounts, wide identities, persistent rio logins, and live two-guest ARM64 migration. Ordinary sessions still use raw transfers; sparse and LZ4 modes require explicit selection.
+
 `MeshCert` identifies a peer. [Role-based access control](docs/r9-rbac-stacked-acl-spec.md) determines what that peer can do. `domctl rbac` compiles a signed `R9RBAC01` policy. Roles can inherit grants, narrow access and impose non-overridable denies. A provider ceiling limits the permissions a federated identity can receive.
 
 [Roads](docs/r9-roads-federated-identity-spec.md) lets domains share an identity issuer while retaining local policy. The [server](sys/src/libstd_r9/examples/roadssrv/) supports threshold signing with FROST. The federation suite exercises a two-of-three ceremony, mapped user IDs and revocation.
@@ -110,6 +125,7 @@ At that checkpoint on **Darwin arm64**, `cargo xtask check`, `cargo xtask clippy
 | Devices and userland (Phases 10–12) | Phase 12 completed the [image manifest](xtask/manifests/) swaps at `5ec783d0`. The boot chain, `rc`, base commands and desktop programs are built from [Rust sources](sys/src/libstd_r9/examples/). |
 | Storage and graphics (Phases 13–14) | Fossil and Venti servers, permission suites, VirtIO GPU, drawing and input. The native ARM64 `rio` desktop gained per-window devices at `ad074146`. The 2D desktop is separate from the [Venus graphics library](sys/src/lib/r9-venus/). |
 | Toolchain and retirement (Phases 15–16) | [APEX](vendor/apex/) and [stage-0 tooling](tools/r9-toolchain/STAGE0-SELFHOST.md) support cross-building. **r9 is not self-hosting yet.** Phase 16 removed the external Harvey flake input and build dependency; the [retirement checks](tools/retire-check/README.md) cover the remaining bootstrap boundary. |
+| Desktop customization | The [operator guide](docs/r9-desktop-customization.md) covers `services.desktop` themes, wallpaper, effects, shell font, mouse bindings, scrolling and live reload. |
 | Related work | [Desktop and Android terminal](tools/r9term/), [two-VM migration harness](gates/mig/README.md) using `#P/cc`, [network audio](docs/r9-network-audio.md) and [virtualization](docs/r9-virtual-machines-and-linux-subsystem.md). |
 
 ## Developer reference

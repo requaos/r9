@@ -36,7 +36,8 @@ pub struct Modifiers {
     pub function: bool,
 }
 
-/// A key identity plus the modifiers Plan 9 encoded in the rune.
+/// A key identity plus the modifiers Plan 9 encoded in the rune; these
+/// describe this key only and never reach pointer events.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Keystroke {
     pub modifiers: Modifiers,

@@ -39,6 +39,12 @@ pub const AUTHKEY_BIND_DOMAIN: &[u8] = b"r9 mesh auth key";
 pub const DELEGATED_AUTH_RECORD_LEN: usize = MESH_CERT_LEN + 32;
 /// The hard upper bound on certificate chain hops.
 pub const MAX_CERT_CHAIN_DEPTH: usize = 3;
+/// The most delegated authorities a peer may present above its leaf.
+pub const MAX_PRESENTED_AUTHORITIES: usize = MAX_CERT_CHAIN_DEPTH - 1;
+
+/// A delegated authority as a peer presents it: its AUTHORITY certificate
+/// and the Ed25519 signing key that certificate's NodeId binds.
+pub type PresentedAuthority = (MeshCert, [u8; 32]);
 
 /// Certificate role flags.
 pub struct CertFlags;
@@ -136,6 +142,8 @@ pub enum CertError {
     ChainDepthExceeded { max_depth: u8 },
     /// The chain revisits an issuer key id.
     ChainCycleDetected(u16),
+    /// A presented authority is not on the leaf's path to the root.
+    UnusedIntermediate,
     /// The certificate serial is revoked.
     RevokedSerial(u32),
     /// The principal UID is revoked.
@@ -230,6 +238,26 @@ impl AuthorityDirectory for InlineAuthorityDir {
             return Some(IssuerTrustAnchor::DelegatedAuthority { cert, ed25519_pub: sign_pub });
         }
         None
+    }
+}
+
+/// The pinned root plus the authorities a peer presented, each answering
+/// for the key id the certificate below it names.
+struct PresentedDir<'a> {
+    root_kid: Option<u16>,
+    root_ed25519_pub: [u8; 32],
+    kids: [u16; MAX_PRESENTED_AUTHORITIES],
+    hops: &'a [PresentedAuthority],
+}
+
+impl AuthorityDirectory for PresentedDir<'_> {
+    fn resolve_issuer(&self, issuer_key_id: u16) -> Option<IssuerTrustAnchor> {
+        if self.hops.is_empty() || self.root_kid == Some(issuer_key_id) {
+            return Some(IssuerTrustAnchor::RootAuthority { ed25519_pub: self.root_ed25519_pub });
+        }
+        let at = self.kids[..self.hops.len()].iter().position(|&k| k == issuer_key_id)?;
+        let (cert, ed25519_pub) = self.hops[at];
+        Some(IssuerTrustAnchor::DelegatedAuthority { cert, ed25519_pub })
     }
 }
 
@@ -578,6 +606,57 @@ impl MeshCert {
         )
         .map(|_| ())
     }
+
+    /// Verify a leaf with the delegated authorities its holder presented,
+    /// nearest issuer first, up to the pinned root.
+    ///
+    /// Every presented authority must be on the path and passes
+    /// [`MeshCert::verify_chain`]'s checks (signature, AUTHORITY role and
+    /// key binding, domain, epochs, CRL serial and principal, group
+    /// attenuation, the sub-delegation lock).  With nothing presented, any
+    /// issuer key id names the root, as [`MeshCert::verify`] does; a chain
+    /// needs the root's key id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_presented<V: Ed25519Verifier, R: CrlChecker>(
+        &self,
+        ed25519: &V,
+        crl: &R,
+        root_kid: Option<u16>,
+        root_ed25519_pub: &[u8; 32],
+        presented: &[PresentedAuthority],
+        expected_domain_hash: &[u8; 16],
+        required_leaf_role_mask: u8,
+        current_epoch: u16,
+        expected_leaf_x25519_pub: Option<&[u8; 32]>,
+    ) -> Result<VerifiedChainOutcome, CertError> {
+        if presented.len() > MAX_PRESENTED_AUTHORITIES {
+            return Err(CertError::ChainDepthExceeded { max_depth: MAX_CERT_CHAIN_DEPTH as u8 });
+        }
+        if !presented.is_empty() && root_kid.is_none() {
+            return Err(CertError::UnknownIssuerKey(self.issuer_key_id()));
+        }
+        let mut kids = [0u16; MAX_PRESENTED_AUTHORITIES];
+        let mut issuer = self.issuer_key_id();
+        for (slot, (cert, _)) in kids.iter_mut().zip(presented) {
+            *slot = issuer;
+            issuer = cert.issuer_key_id();
+        }
+        let dir =
+            PresentedDir { root_kid, root_ed25519_pub: *root_ed25519_pub, kids, hops: presented };
+        let outcome = self.verify_chain(
+            ed25519,
+            crl,
+            &dir,
+            expected_domain_hash,
+            required_leaf_role_mask,
+            current_epoch,
+            expected_leaf_x25519_pub,
+        )?;
+        if usize::from(outcome.chain_depth) != presented.len() + 1 {
+            return Err(CertError::UnusedIntermediate);
+        }
+        Ok(outcome)
+    }
 }
 
 /// Encode a delegated authority as `[MeshCert 152][ed25519_sign_pub 32]`.
@@ -621,8 +700,11 @@ pub struct SignedCrlHeader {
     pub crl_seq_le: [u8; 8],
     /// 16..18: emergency domain-wide epoch floor.
     pub min_valid_epoch_le: [u8; 2],
-    /// 18..24: zero.
-    pub reserved: [u8; 6],
+    /// 18..20: the domain's current epoch (1 epoch = 1 day), monotonic
+    /// across CRLs; 0 in a CRL that predates it.
+    pub current_epoch_le: [u8; 2],
+    /// 20..24: zero.
+    pub reserved: [u8; 4],
     /// 24..40: the auth-domain hash.
     pub domain_hash: [u8; 16],
     /// 40..44: the serials Roaring bitmap's byte length.
@@ -651,6 +733,10 @@ impl SignedCrlHeader {
     pub fn min_valid_epoch(&self) -> u16 {
         u16::from_le_bytes(self.min_valid_epoch_le)
     }
+    /// The domain's current epoch the authority published (0: none).
+    pub fn current_epoch(&self) -> u16 {
+        u16::from_le_bytes(self.current_epoch_le)
+    }
     /// The serials bitmap's byte length.
     pub fn serials_roar_len(&self) -> usize {
         u32::from_le_bytes(self.serials_roar_len_le) as usize
@@ -669,7 +755,8 @@ impl SignedCrlHeader {
         out[6..8].copy_from_slice(&self.issuer_key_id_le);
         out[8..16].copy_from_slice(&self.crl_seq_le);
         out[16..18].copy_from_slice(&self.min_valid_epoch_le);
-        out[18..24].copy_from_slice(&self.reserved);
+        out[18..20].copy_from_slice(&self.current_epoch_le);
+        out[20..24].copy_from_slice(&self.reserved);
         out[24..40].copy_from_slice(&self.domain_hash);
         out[40..44].copy_from_slice(&self.serials_roar_len_le);
         out[44..48].copy_from_slice(&self.uids_roar_len_le);
@@ -685,7 +772,8 @@ impl SignedCrlHeader {
         out
     }
 
-    /// Build and sign a header for a body with the authority seed.
+    /// Build and sign a header for a body with the authority seed, with no
+    /// current epoch (see [`SignedCrlHeader::sign_at_epoch`]).
     #[allow(clippy::too_many_arguments)]
     pub fn sign<S: Ed25519Signer>(
         signer: &S,
@@ -693,6 +781,32 @@ impl SignedCrlHeader {
         issuer_key_id: u16,
         crl_seq: u64,
         min_valid_epoch: u16,
+        domain_hash: &[u8; 16],
+        serials_roar: &[u8],
+        uids_roar: &[u8],
+    ) -> SignedCrlHeader {
+        Self::sign_at_epoch(
+            signer,
+            seed,
+            issuer_key_id,
+            crl_seq,
+            min_valid_epoch,
+            0,
+            domain_hash,
+            serials_roar,
+            uids_roar,
+        )
+    }
+
+    /// Build and sign a header that publishes the domain's `current_epoch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_at_epoch<S: Ed25519Signer>(
+        signer: &S,
+        seed: &[u8; 32],
+        issuer_key_id: u16,
+        crl_seq: u64,
+        min_valid_epoch: u16,
+        current_epoch: u16,
         domain_hash: &[u8; 16],
         serials_roar: &[u8],
         uids_roar: &[u8],
@@ -708,7 +822,8 @@ impl SignedCrlHeader {
             issuer_key_id_le: issuer_key_id.to_le_bytes(),
             crl_seq_le: crl_seq.to_le_bytes(),
             min_valid_epoch_le: min_valid_epoch.to_le_bytes(),
-            reserved: [0; 6],
+            current_epoch_le: current_epoch.to_le_bytes(),
+            reserved: [0; 4],
             domain_hash: *domain_hash,
             serials_roar_len_le: (serials_roar.len() as u32).to_le_bytes(),
             uids_roar_len_le: (uids_roar.len() as u32).to_le_bytes(),
@@ -737,7 +852,7 @@ impl SignedCrlHeader {
         {
             return Err(CertError::CrlMagicOrVersionInvalid);
         }
-        if raw_file[18..24] != [0u8; 6] {
+        if raw_file[20..24] != [0u8; 4] {
             return Err(CertError::CrlMagicOrVersionInvalid);
         }
         let mut header = SignedCrlHeader {
@@ -747,7 +862,8 @@ impl SignedCrlHeader {
             issuer_key_id_le: [raw_file[6], raw_file[7]],
             crl_seq_le: [0; 8],
             min_valid_epoch_le: [raw_file[16], raw_file[17]],
-            reserved: [0; 6],
+            current_epoch_le: [raw_file[18], raw_file[19]],
+            reserved: [0; 4],
             domain_hash: [0; 16],
             serials_roar_len_le: [0; 4],
             uids_roar_len_le: [0; 4],

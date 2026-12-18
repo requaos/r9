@@ -132,9 +132,63 @@ pub fn exit_with_message(message: &[u8]) -> ! {
 /// one: a note interrupts `await(2)` and the `kill` is delivered on return.
 const END_LIMIT: Duration = Duration::from_millis(250);
 
-/// The kernel's descriptor table, as `sys::process::r9` closes at an exec
-/// (`x86_64/src/proc.rs`: `MAX_FDS`).
-const MAX_FDS: usize = 32;
+/// The kernel's descriptor-table hard limit (`port/src/fdgrp.rs`:
+/// `FD_LIMIT`), the sweeps' bound when `#d` cannot be read.
+const MAX_FDS: usize = 4096;
+
+/// The size of the `#d` read buffer, and the longest `#d` record kept.
+const DUP_BUF: usize = 1024;
+const DUP_RECORD: usize = 128;
+
+/// One past the highest open descriptor, from the kernel's `#d` listing
+/// (each record's qid path is `2*fd+1` or `2*fd+2`, devdup's scheme); the
+/// table's limit when the listing cannot be read.  The table grows to
+/// what a process opens, so a sweep to its limit would be thousands of
+/// closes of nothing.  Stack only, and only the floor's calls: a child
+/// between its fork and its exec runs this.
+pub(crate) fn fd_end() -> usize {
+    let dir = raw::open(b"#d\0", raw::OREAD);
+    if dir < 0 {
+        return MAX_FDS;
+    }
+    let dir = dir as usize;
+    let (mut buf, mut record) = ([0u8; DUP_BUF], [0u8; DUP_RECORD]);
+    let (mut at, mut have, mut end) = (0, 0, dir + 1);
+    // devdup slices its listing at any byte, so records are put back
+    // together across reads.
+    let whole = loop {
+        let n = raw::pread(dir, &mut buf, at);
+        if n <= 0 {
+            break n == 0 && have == 0;
+        }
+        at += n as usize;
+        let mut torn = false;
+        for &b in &buf[..n as usize] {
+            record[have] = b;
+            have += 1;
+            if have < 2 {
+                continue;
+            }
+            let size = 2 + u16::from_le_bytes([record[0], record[1]]) as usize;
+            if size > DUP_RECORD || size < 21 {
+                torn = true;
+                break;
+            }
+            if have == size {
+                let mut path = [0u8; 8];
+                path.copy_from_slice(&record[13..21]);
+                let fd = (u64::from_le_bytes(path).saturating_sub(1) / 2) as usize;
+                end = end.max(fd + 1);
+                have = 0;
+            }
+        }
+        if torn {
+            break false;
+        }
+    };
+    raw::close(dir);
+    if whole { end.min(MAX_FDS) } else { MAX_FDS }
+}
 
 /// "/proc/", ten digits, the longest of `/status`, and the NUL.
 const PROC_NAME: usize = 6 + 10 + 7 + 1;
@@ -203,7 +257,7 @@ fn end_from(me: u32) -> bool {
 /// go too, after what was written to them (the caller flushed); a refusal
 /// — a descriptor not open — is not this exit's to report.
 pub(super) fn release() {
-    for fd in 0..MAX_FDS {
+    for fd in 0..fd_end() {
         raw::close(fd);
     }
 }

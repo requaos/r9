@@ -576,3 +576,96 @@ fn link_state_updates_the_generation_and_ifstats() {
     assert!(netif::link_up());
     assert_eq!(netif::link_generation(), before + 2);
 }
+
+static INFLIGHT_FDS: Mutex<Option<crate::fdgrp::FdGroup>> = Mutex::new(None);
+static INFLIGHT_ID: AtomicUsize = AtomicUsize::new(0);
+static INFLIGHT_ARMED: AtomicBool = AtomicBool::new(false);
+static INFLIGHT_SEEN: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+fn ether_inuse(id: usize) -> usize {
+    let node = LockNode::new();
+    netif::NETIF.lock(&node).as_ref().expect("published").convs[id].inuse
+}
+
+/// The sibling thread, inside the reader's park: close every fd
+/// (closefgrp), clone a new conversation for IPv4, and deliver one ARP
+/// and one IPv4 frame.
+fn sibling_closes_and_reclones() {
+    if !INFLIGHT_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let chans = INFLIGHT_FDS.lock().unwrap().as_mut().expect("the table").drain_all();
+    for c in chans {
+        crate::namec::close_chan(&c);
+    }
+    let inuse = ether_inuse(INFLIGHT_ID.load(Ordering::SeqCst));
+    let nid = netif::conv_alloc().expect("the second clone");
+    netif::conv_connect(nid, 2048).expect("the second connect");
+    *INFLIGHT_SEEN.lock().unwrap() = Some((inuse, nid));
+    let mut ip = arp_frame();
+    ip[13] = 0x00;
+    netif::rx_ingress(&ip);
+    ingress_arp();
+}
+
+/// A sibling's close of every fd under a blocked data read leaves the
+/// conversation to the reader (Harvey: fdtochan's incref, netifclose at
+/// the last cclose).  A new clone gets another slot, and the reader takes
+/// its own conversation's frame, never the new owner's.
+#[test]
+fn a_close_under_an_inflight_read_keeps_the_conversation() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    netif::set_hooks_if_absent(netif::EtherHooks {
+        current: stub_current,
+        block: stub_block,
+        wake: stub_wake,
+    });
+    devether::publish_driver_if_absent(EtherDriverOps {
+        mac: MAC,
+        tx_post: stub_tx_post,
+        ifstats: stub_ifstats,
+    });
+    reset();
+    let root = devether::attach(b"").expect("attach");
+    let dir = devether::walk(&root, b"ether0").expect("the interface dir");
+    let clone = devether::walk(&dir, b"clone").expect("clone");
+    let mut ctl = devether::open(&clone, ORDWR).expect("the clone open allocates");
+    ctl.mark_open();
+    let id = netif::netid(ctl.qid.path) as usize;
+    netif::conv_connect(id, 2054).expect("connect 2054");
+    let conv = devether::walk(&dir, id.to_string().as_bytes()).expect("the conversation dir");
+    let data = devether::walk(&conv, b"data").expect("data");
+    let mut data = devether::open(&data, ORDWR).expect("the data open");
+    data.mark_open();
+    let mut g = crate::fdgrp::FdGroup::new();
+    g.alloc_lowest(ctl).expect("the ctl fd");
+    let data_fd = g.alloc_lowest(data).expect("the data fd");
+    assert_eq!(ether_inuse(id), 2, "the ctl and data opens");
+    let mut op = g.op_ref(data_fd).expect("the op ref");
+    *INFLIGHT_FDS.lock().unwrap() = Some(g);
+    INFLIGHT_ID.store(id, Ordering::SeqCst);
+    INFLIGHT_ARMED.store(true, Ordering::SeqCst);
+    *INJECT_AT_BLOCK.lock().unwrap() = Some(sibling_closes_and_reclones);
+
+    let mut buf = [0u8; 1514];
+    let r = devether::read(&mut op, &mut buf, 0);
+    disarm();
+    let (inuse, nid) = INFLIGHT_SEEN.lock().unwrap().take().expect("the sibling ran");
+    let mut fresh = [0u8; 1514];
+    let new_owner = netif::pop_frame(nid, &mut fresh);
+    if nid != id {
+        netif::conv_close(nid);
+    }
+    assert_ne!(nid, id, "a clone never gets the slot an in-flight reader holds");
+    assert_eq!(inuse, 1, "the reader's op holds the last reference");
+    assert_eq!(r, Ok(60), "the reader returns a frame");
+    assert_eq!(buf[12..14], [0x08, 0x06], "the reader takes its own conversation's frame");
+    assert!(matches!(new_owner, Pop::Frame(60)), "the new owner keeps its frame");
+    assert_eq!(fresh[12..14], [0x08, 0x00], "the new owner's frame is its own type");
+
+    let mut g = INFLIGHT_FDS.lock().unwrap().take().expect("the table");
+    g.op_done(data_fd, op);
+    assert_eq!(ether_inuse(id), 0, "the reader's release is the last close");
+    assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Closed), "netifclose ran at the last close");
+    reset();
+}

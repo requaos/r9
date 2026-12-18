@@ -9,15 +9,15 @@
 //! `paqfs`, or the name after it), `-m` mounts at a mount point (default
 //! `/n/paq`), and `-p` both posts and mounts.  `-v` verifies the
 //! trailer's SHA-1, `-d` traces, and `-q` is accepted for the donor's
-//! quiet archive banner (this server prints none).
+//! quiet archive banner (this server prints none).  As the donor, the
+//! caller starts a detached server, mounts or posts it, and exits.
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
-use std::io::{self, Read, Write};
-
 use paqfs::PaqFs;
 use paqfs::image::Archive;
+use r9_9p::postmount::{self, Post, Posting};
 
 fn usage() -> ! {
     eprintln!(
@@ -38,14 +38,15 @@ struct Options {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(error) = run(&args) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (child, args) = postmount::split_child(&argv);
+    if let Err(error) = run(child, args) {
         eprintln!("paqfs: {error}");
         usage();
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
     let path = options.archive.as_deref().ok_or("missing archive")?;
     let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -57,10 +58,23 @@ fn run(args: &[String]) -> Result<(), String> {
     fs.set_debug(options.debug);
 
     if options.stdio {
-        let mut conn = Stdio::default();
-        return r9_9p::serve(&mut conn, &mut fs).map_err(|e| format!("stdio: {e}"));
+        return postmount::serve_stdio(|conn| r9_9p::serve(conn, &mut fs));
     }
-    serve_target(options, fs)
+    if let Some(child) = child {
+        return postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
+    }
+    drop(fs);
+    postmount::start(&options.post(), &[], args)
+}
+
+impl Options {
+    /// paqfs.c: mounted `MREPL|MCREATE`, posted `create(OWRITE, 0666)` by
+    /// the caller and closed, so the entry outlives the server.
+    fn post(&self) -> Post {
+        let flags = postmount::MREPL | postmount::MCREATE;
+        Post::new(self.srvname.as_deref(), self.mtpt.as_deref(), flags)
+            .posting(Posting::Lasting(0o666))
+    }
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -145,70 +159,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-struct Stdio {
-    input: io::Stdin,
-    output: io::Stdout,
-}
-
-impl Default for Stdio {
-    fn default() -> Stdio {
-        Stdio { input: io::stdin(), output: io::stdout() }
-    }
-}
-
-impl Read for Stdio {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.input.read(buf)
-    }
-}
-
-impl Write for Stdio {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.output.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.output.flush()
-    }
-}
-
-#[cfg(target_os = "r9")]
-fn serve_target(options: Options, fs: PaqFs) -> Result<(), String> {
-    use std::fs::File;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::os::r9::{MountFlags, mount, post_service};
-    use std::thread;
-
-    let (server_end, speaker) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let server = thread::spawn(move || {
-        let mut conn = File::from(OwnedFd::from(server_end));
-        let mut fs = fs;
-        r9_9p::serve(&mut conn, &mut fs)
-    });
-    let _posting = if let Some(name) = &options.srvname {
-        Some(post_service(name, speaker.as_fd()).map_err(|e| format!("post /srv/{name}: {e}"))?)
-    } else {
-        None
-    };
-    if let Some(mtpt) = &options.mtpt {
-        mount(speaker.as_fd(), None, std::path::Path::new(mtpt), MountFlags::MREPL, "")
-            .map_err(|e| format!("mount {mtpt}: {e}"))?;
-        eprintln!("paqfs: mounted on {mtpt}");
-    }
-    drop(speaker);
-
-    match server.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(format!("session: {error}")),
-        Err(_) => Err("the server thread panicked".into()),
-    }
-}
-
-#[cfg(not(target_os = "r9"))]
-fn serve_target(_options: Options, _fs: PaqFs) -> Result<(), String> {
-    Err("mounting or posting is an r9 target's; use -i for stdio".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +188,8 @@ mod tests {
         assert!(parse(&args(&["-z", "a.paq"])).is_err());
         assert!(parse(&args(&["a.paq", "b.paq"])).is_err());
         assert!(parse(&args(&["-m"])).is_err());
+        let post = parse(&args(&["-p", "a.paq"])).unwrap().post();
+        assert_eq!(post.posting, Posting::Lasting(0o666));
+        assert_eq!(post.child().marker(), "--child");
     }
 }

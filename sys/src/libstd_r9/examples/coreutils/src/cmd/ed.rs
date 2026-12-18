@@ -5,7 +5,7 @@
 //! `m`, `t`, `j`, `k`, `r`, `w`, `e`, `f`, `q`.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Write};
 
 use crate::regex::Regex;
 
@@ -40,12 +40,21 @@ impl Editor {
 
     /// Run a script, as a reader would type it.
     pub fn script(&mut self, source: &str, out: &mut dyn Write) -> bool {
-        let source = source.strip_suffix('\n').unwrap_or(source);
-        let lines: Vec<&str> = source.split('\n').collect();
-        let mut index = 0;
-        while index < lines.len() {
-            let line = lines[index];
-            index += 1;
+        self.session(&mut source.as_bytes(), out)
+    }
+
+    /// Read and run one command at a time, its answer written (and
+    /// flushed) before the next is read, as ed.c's `commands` loop does.
+    pub fn session(&mut self, input: &mut dyn BufRead, out: &mut dyn Write) -> bool {
+        let mut buffer = Vec::new();
+        loop {
+            let _ = out.flush();
+            match crate::text::next_line(input, &mut buffer) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+            let owned = String::from_utf8_lossy(&buffer).into_owned();
+            let line = owned.as_str();
             if line.is_empty() {
                 if self.current < self.lines.len() {
                     self.current += 1;
@@ -80,15 +89,18 @@ impl Editor {
                         }
                     };
                     let mut text = Vec::new();
-                    while index < lines.len() && lines[index] != "." {
-                        text.push(lines[index].to_string());
-                        index += 1;
+                    let mut ended = false;
+                    while let Ok(Some(_)) = crate::text::next_line(input, &mut buffer) {
+                        if buffer == b"." {
+                            ended = true;
+                            break;
+                        }
+                        text.push(String::from_utf8_lossy(&buffer).into_owned());
                     }
-                    if index >= lines.len() {
+                    if !ended {
                         self.fail(out);
                         continue;
                     }
-                    index += 1;
                     self.insert(command, from, to, text);
                 }
                 'd' => match self.range(&address) {
@@ -232,10 +244,23 @@ impl Editor {
                         None => self.fail(out),
                     }
                 }
-                'q' | 'Q' => return !self.error,
+                'q' | 'Q' => {
+                    let _ = out.flush();
+                    return !self.error;
+                }
+                '!' if address.trim().is_empty() => {
+                    let _ = out.flush();
+                    match shell(rest) {
+                        Ok(()) => {
+                            let _ = writeln!(out, "!");
+                        }
+                        Err(_) => self.fail(out),
+                    }
+                }
                 _ => self.fail(out),
             }
         }
+        let _ = out.flush();
         !self.error
     }
 
@@ -522,6 +547,13 @@ impl Editor {
     }
 }
 
+/// ed.c's `callunix`: the rest of the line run by `rc -c`, the editor
+/// waiting for it.
+fn shell(command: &str) -> std::io::Result<()> {
+    let shell = if cfg!(target_os = "r9") { "/bin/rc" } else { "sh" };
+    std::process::Command::new(shell).arg("-c").arg(command).status().map(|_| ())
+}
+
 fn parts_len_fix(_index: usize, _last: usize) -> bool {
     true
 }
@@ -569,7 +601,12 @@ fn split(line: &str) -> (String, Option<char>, &str) {
     (address_text, Some(command), &line[rest_start..])
 }
 
-pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn run(
+    args: &[String],
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let mut names = Vec::new();
     for argument in args {
         if argument.starts_with('-') && argument != "-" {
@@ -599,12 +636,7 @@ pub fn run(args: &[String], stdin: &mut dyn Read, out: &mut dyn Write, err: &mut
             }
         }
     }
-    let mut source = String::new();
-    if let Err(error) = stdin.read_to_string(&mut source) {
-        let _ = writeln!(err, "ed: {error}");
-        return 1;
-    }
-    if editor.script(&source, out) { 0 } else { 1 }
+    if editor.session(stdin, out) { 0 } else { 1 }
 }
 
 #[cfg(test)]
@@ -662,6 +694,25 @@ mod tests {
         let (out, _) = edit(&script);
         assert_eq!(out, "hello\n");
         crate::text::remove_scratch(&dir);
+    }
+
+    #[test]
+    fn each_command_is_answered_before_the_next_is_read() {
+        let out = crate::text::feed::Shared::default();
+        let mut stdin =
+            crate::text::feed::Feed::new(&[b"a\n", b"one\n", b".\n", b"p\n", b"q\n"], &out);
+        assert_eq!(run(&[], &mut stdin, &mut out.clone(), &mut Vec::new()), 0);
+        let seen = stdin.seen.borrow();
+        assert_eq!(seen[4], "one\n", "p answered before q was read");
+        assert_eq!(seen.len(), 5, "nothing is read after q");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bang_runs_a_command_and_says_so() {
+        let (out, ok) = edit("!true\n");
+        assert!(ok);
+        assert_eq!(out, "!\n");
     }
 
     #[test]

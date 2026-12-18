@@ -6,9 +6,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
+pub mod console_layout;
 pub mod desktop;
+pub mod effects;
+pub mod geometry;
 pub mod gpui_compositor;
+pub mod mousequeue;
+pub mod plumb;
+pub mod pointer;
+pub mod scroll;
+pub mod shell_edit;
+pub mod shellfont;
+pub mod theme;
 pub mod vdesk;
+pub mod wallpaper;
 pub mod wctl;
 pub mod windev;
 pub mod window;
@@ -16,9 +28,14 @@ pub mod wsys;
 
 use std::io::{self, Read, Write};
 
+use r9_desktop_config::ResolvedDesktop;
+
+/// Where a window shell mounts its window's tree before binding it on `/dev`.
+pub const WSYS_MOUNT: &str = "/mnt/wsys";
+
 pub use gpui_compositor::{
-    GPU_SURFACE_BG, GpuSurface, GpuiCompositor, GpuiFrame, VDBAR_ACTIVE, VDBAR_BG, VDBAR_H,
-    VDBAR_TAB, VdbarSlot,
+    GPU_SURFACE_BG, GpuSurface, GpuiCompositor, GpuiDiagnostic, GpuiFrame, GpuiStyle,
+    VDBAR_ACTIVE, VDBAR_BG, VDBAR_H, VDBAR_TAB, VdbarSlot,
 };
 pub use vdesk::{VdeskEffect, VdeskId, VdeskManager};
 pub use wctl::{WctlOutcome, WctlVerb, parse_rect_flags, parse_wctl};
@@ -34,10 +51,20 @@ pub use wsys::{
 ///
 /// This is the shape a `#|` file descriptor takes in a Plan 9 namespace;
 /// on a host it makes the server drivable by any 9P client over a pipe.
-pub fn serve_stdio() -> io::Result<()> {
-    let mut fs = WsysFs::new(1280, 800);
+pub fn serve_stdio(resolved: &ResolvedDesktop) -> io::Result<()> {
+    let mut fs = WsysFs::with_style(1280, 800, resolved);
     let mut conn = Stdio;
     r9_9p::serve(&mut conn, &mut fs)
+}
+
+/// Load the selected configuration once (missing or bad sources give classic), logging to stderr.
+pub fn load_resolved(selection: config::Selection) -> ResolvedDesktop {
+    let (mut watcher, ()) =
+        config::ConfigWatcher::start(&config::StdFs, config::CfgRoot::default(), selection, 0, |_| ());
+    for line in watcher.take_diagnostics() {
+        eprintln!("rio: {line}");
+    }
+    watcher.active().resolved.clone()
 }
 
 /// The standard streams as one duplex connection.

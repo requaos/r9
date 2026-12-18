@@ -661,6 +661,7 @@ impl WizardCore {
                     local_workspaces: 4,
                     auto_launch: vec!["acme".to_owned()],
                     export_remote_rio: false,
+                    settings: r9_nixcfg::r9_desktop_config::DesktopSettings::default(),
                 },
                 audio: AudioRole {
                     enable: self.roles.desktop || self.roles.audio_export,

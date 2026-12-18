@@ -1,0 +1,31 @@
+#!/usr/bin/env expect -f
+set timeout 300
+lassign $argv arch iso
+switch -- $arch {
+    x86_64 {
+        spawn qemu-system-x86_64 -M q35 -cpu qemu64 -accel tcg -smp 1 -m 1024 \
+            -cdrom $iso -nic none -nographic
+    }
+    aarch64 {
+        set qemu [auto_execok qemu-system-aarch64]
+        set bios [file join [file dirname $qemu] .. share qemu edk2-aarch64-code.fd]
+        spawn $qemu -M virt,gic-version=3 -cpu cortex-a72 -accel tcg -smp 2 -m 1024 \
+            -bios $bios -device virtio-scsi-pci -drive file=$iso,media=cdrom,if=none,id=cd \
+            -device scsi-cd,drive=cd -nic none -nographic
+    }
+    default { exit 2 }
+}
+expect {
+    -re {\n% } { send "echo r9-release-^ok\r" }
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+expect {
+    -re {\nr9-release-ok\r} { send -- "\001x" }
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+expect {
+    eof { exit 0 }
+    timeout { exit 1 }
+}

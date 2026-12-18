@@ -35,8 +35,9 @@
 //!   * [`fs`]: [`OpenOptionsExt`](fs::OpenOptionsExt) — a new file's
 //!     permission bits, `open(2)`'s close-on-exec and remove-on-close —
 //!     [`PermissionsExt`](fs::PermissionsExt), the mode word read back,
-//!     and [`MetadataExt`](fs::MetadataExt), the stat(5) record's fields
-//!     with its owners.
+//!     [`DirBuilderExt`](fs::DirBuilderExt), a new directory's permission
+//!     bits, and [`MetadataExt`](fs::MetadataExt), the stat(5) record's
+//!     fields with its owners.
 //!   * [`exit`] is `exits(2)`: the message is the process's status, where
 //!     `std::process::exit` spells a code into one — the donor's `exits`,
 //!     which a tool whose status is its words calls.
@@ -100,6 +101,10 @@ impl MountFlags {
     /// kernel takes it.
     #[stable(feature = "r9_ext", since = "1.95.0")]
     pub const MCACHE: Self = Self::from_bits(raw::MCACHE as u32);
+    /// mount(2) only: the kernel runs the 9P2000.aead bootstrap through the
+    /// caller's `/mnt/factotum/rpc`; the aname is `[dom=<d>] [node=<n>] [aname=<a>]`.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub const MAEAD: Self = Self::from_bits(raw::MAEAD as u32);
 
     /// The kernel's word: these flags as the kernel's bits.
     #[inline]

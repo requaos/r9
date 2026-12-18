@@ -4,14 +4,18 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use r9_draw::geom::{Point, Rectangle};
-use r9_draw::input::{MOUSE_PACKET_LEN, MouseEvent};
+use r9_draw::input::MouseEvent;
 
+use r9_desktop_config::ResolvedDesktop;
+
+use crate::geometry::WindowGeometry;
+use crate::mousequeue::{MouseQueue, PushOutcome, ReaderId};
 use crate::vdesk::VdeskManager;
 
 /// A window identifier: the name of its `/dev/wsys` directory.
 pub type WinId = u32;
 
-/// The border drawn around a window.
+/// The classic border width; a resolved style may change it per manager.
 pub const BORDER_PX: i32 = 4;
 /// The title bar's height.
 pub const TITLEBAR_PX: i32 = 22;
@@ -86,6 +90,26 @@ impl ConsoleRing {
     }
 }
 
+/// Who reads a window's mouse records.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MouseDelivery {
+    /// The `/dev/wsys` model: records queue in [`Window::mouse`].
+    #[default]
+    Wsys,
+    /// The native desktop: records go through `WinDevShared::push_mouse`, never [`Window::mouse`].
+    Native,
+}
+
+pub use r9_desktop_config::ScrollStep;
+
+/// The read-only `scroll` file text: `N\n` or `page\n`.
+pub fn scroll_file_text(step: ScrollStep) -> String {
+    match step {
+        ScrollStep::Lines(n) => format!("{}\n", n.max(1)),
+        ScrollStep::Page => String::from("page\n"),
+    }
+}
+
 /// One managed window.
 #[derive(Clone, Debug)]
 pub struct Window {
@@ -99,12 +123,14 @@ pub struct Window {
     pub hidden: bool,
     /// Whether this window is the keyboard focus.
     pub current: bool,
-    /// Whether wheel events scroll the console instead of the client.
+    /// `wctl scroll` / `noscroll`; parsed and stored but not yet consulted.
     pub scrolling: bool,
     /// Console output.
     pub console: ConsoleRing,
-    /// Queued 49-byte mouse records.
-    pub mouse: VecDeque<[u8; MOUSE_PACKET_LEN]>,
+    /// Queued 49-byte mouse records (wsys model only).
+    pub mouse: MouseQueue,
+    /// Open `mouse` fids; the last close clears the queue.
+    pub mouse_opens: u32,
     /// `consctl rawon` / `rawoff`.
     pub cons_raw: bool,
     /// `consctl holdon` / `holdoff`.
@@ -123,10 +149,11 @@ pub struct Window {
     pub focusable: bool,
     /// Set when the compositor must redraw it.
     pub dirty: bool,
+    border_width: u32,
 }
 
 impl Window {
-    fn new(id: WinId, label: String, rect: Rectangle, vdesk_id: u32) -> Self {
+    fn new(id: WinId, label: String, rect: Rectangle, vdesk_id: u32, border_width: u32) -> Self {
         Self {
             id,
             label,
@@ -135,7 +162,8 @@ impl Window {
             current: false,
             scrolling: false,
             console: ConsoleRing::default(),
-            mouse: VecDeque::new(),
+            mouse: MouseQueue::new(),
+            mouse_opens: 0,
             cons_raw: false,
             cons_hold: false,
             gpu_res_id: None,
@@ -145,43 +173,29 @@ impl Window {
             sticky: false,
             focusable: true,
             dirty: true,
+            border_width,
         }
+    }
+
+    /// The border width the manager laid this window out with.
+    pub fn border_width(&self) -> u32 {
+        self.border_width
+    }
+
+    /// The window's geometry under its manager's border width.
+    pub fn geometry(&self) -> WindowGeometry {
+        WindowGeometry::new(self.rect, self.border_width, true)
     }
 
     /// The title bar rectangle.
     pub fn titlebar_rect(&self) -> Rectangle {
-        let x0 = self.rect.min.x.saturating_add(BORDER_PX);
-        let y0 = self.rect.min.y.saturating_add(BORDER_PX);
-        let x1 = self.rect.max.x.saturating_sub(BORDER_PX);
-        let y1 = y0.saturating_add(TITLEBAR_PX).min(self.rect.max.y.saturating_sub(BORDER_PX));
-        if x0 >= x1 || y0 >= y1 {
-            Rectangle::from_coords(
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-            )
-        } else {
-            Rectangle::from_coords(x0, y0, x1, y1)
-        }
+        let g = self.geometry();
+        g.titlebar().unwrap_or(g.inner())
     }
 
-    /// The client content rectangle.
+    /// The client content rectangle, published as the window's image.
     pub fn content_rect(&self) -> Rectangle {
-        let x0 = self.rect.min.x.saturating_add(BORDER_PX);
-        let y0 = self.rect.min.y.saturating_add(BORDER_PX).saturating_add(TITLEBAR_PX);
-        let x1 = self.rect.max.x.saturating_sub(BORDER_PX);
-        let y1 = self.rect.max.y.saturating_sub(BORDER_PX);
-        if x0 >= x1 || y0 >= y1 {
-            Rectangle::from_coords(
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-                x0.min(self.rect.max.x),
-                y0.min(self.rect.max.y),
-            )
-        } else {
-            Rectangle::from_coords(x0, y0, x1, y1)
-        }
+        self.geometry().content()
     }
 
     /// Whether the window is an external `#G` surface.
@@ -197,26 +211,35 @@ impl Window {
         self.dirty = true;
     }
 
-    /// Queue a mouse event for readers of `mouse`.
-    pub fn push_mouse(&mut self, event: &MouseEvent) {
-        self.mouse.push_back(event.encode_49b());
+    /// Queue a mouse event for readers of `mouse`; with no opener only track held state.
+    pub fn push_mouse(&mut self, event: &MouseEvent) -> PushOutcome {
+        if self.mouse_opens == 0 {
+            self.mouse.observe(event);
+            return PushOutcome::Suppressed;
+        }
+        self.mouse.push(event)
     }
 
-    /// Take up to `count` bytes of queued mouse records.
-    pub fn read_mouse(&mut self, count: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count.min(self.mouse.len() * MOUSE_PACKET_LEN));
-        while out.len() < count {
-            let Some(packet) = self.mouse.pop_front() else { break };
-            let room = count - out.len();
-            let take = room.min(packet.len());
-            out.extend_from_slice(&packet[..take]);
-            if take < packet.len() {
-                // A short read leaves the rest for the next one.
-                self.mouse.push_front(packet);
-                break;
-            }
+    /// Take at most the rest of one record for `reader`.
+    pub fn read_mouse(&mut self, reader: ReaderId, count: usize) -> Vec<u8> {
+        self.mouse.read(reader, count)
+    }
+
+    /// Note one more open of `mouse`; the first open starts from an empty queue.
+    pub fn open_mouse(&mut self) {
+        if self.mouse_opens == 0 {
+            self.mouse.clear();
         }
-        out
+        self.mouse_opens = self.mouse_opens.saturating_add(1);
+    }
+
+    /// Forget `reader`'s partial record; the last close clears the queue.
+    pub fn close_mouse(&mut self, reader: ReaderId) {
+        self.mouse.close_reader(reader);
+        self.mouse_opens = self.mouse_opens.saturating_sub(1);
+        if self.mouse_opens == 0 {
+            self.mouse.clear();
+        }
     }
 }
 
@@ -230,6 +253,9 @@ pub struct WindowManager {
     focused: Option<WinId>,
     snarf: Vec<u8>,
     snarf_version: u64,
+    mouse_delivery: MouseDelivery,
+    scroll_step: ScrollStep,
+    border_width: u32,
     pub vdesk: VdeskManager,
 }
 
@@ -244,8 +270,90 @@ impl WindowManager {
             focused: None,
             snarf: Vec::new(),
             snarf_version: 1,
+            mouse_delivery: MouseDelivery::Wsys,
+            scroll_step: ScrollStep::Lines(1),
+            border_width: BORDER_PX as u32,
             vdesk: VdeskManager::new(screen.dx().max(1) as u32, screen.dy().max(1) as u32),
         }
+    }
+
+    /// A manager for the native desktop, which never queues into [`Window::mouse`].
+    pub fn native(screen: Rectangle) -> Self {
+        let mut wm = Self::new(screen);
+        wm.mouse_delivery = MouseDelivery::Native;
+        wm
+    }
+
+    /// Who reads window mouse records.
+    pub fn mouse_delivery(&self) -> MouseDelivery {
+        self.mouse_delivery
+    }
+
+    /// Choose who reads window mouse records.
+    pub fn set_mouse_delivery(&mut self, delivery: MouseDelivery) {
+        self.mouse_delivery = delivery;
+    }
+
+    /// The wheel step every window's `scroll` file reports.
+    pub fn scroll_step(&self) -> ScrollStep {
+        self.scroll_step
+    }
+
+    /// Set the wheel step every window's `scroll` file reports.
+    pub fn set_scroll_step(&mut self, step: ScrollStep) {
+        self.scroll_step = step;
+    }
+
+    /// The border width every window is laid out with.
+    pub fn border_width(&self) -> u32 {
+        self.border_width
+    }
+
+    /// The smallest outer size a window may take under the border width.
+    pub fn min_size(&self) -> (i32, i32) {
+        WindowGeometry::new(Rectangle::default(), self.border_width, true).min_size()
+    }
+
+    /// Re-lay every window out under `border_width`, keeping focus, Z-order
+    /// and ids; returns the windows whose client rect changed, each of which
+    /// gets one resize record in the wsys model.
+    pub fn set_border_width(&mut self, border_width: u32) -> Vec<WinId> {
+        self.border_width = border_width;
+        let ids: Vec<WinId> = self.windows.keys().copied().collect();
+        let mut changed = Vec::new();
+        for id in ids {
+            let Some((rect, content)) = self.windows.get(&id).map(|w| (w.rect, w.content_rect()))
+            else {
+                continue;
+            };
+            let rect = self.clamp_outer(rect);
+            let wsys = self.mouse_delivery == MouseDelivery::Wsys;
+            let Some(window) = self.windows.get_mut(&id) else { continue };
+            window.border_width = border_width;
+            window.rect = rect;
+            if window.content_rect() == content {
+                continue;
+            }
+            window.dirty = true;
+            changed.push(id);
+            if wsys {
+                let event = MouseEvent {
+                    xy: window.content_rect().min,
+                    resized: true,
+                    ..MouseEvent::default()
+                };
+                window.push_mouse(&event);
+            }
+        }
+        changed
+    }
+
+    /// Apply a resolved style once: border width, scroll step and damage.
+    pub fn apply_style(&mut self, resolved: &ResolvedDesktop) -> Vec<WinId> {
+        self.scroll_step = resolved.input.lines_per_step;
+        let changed = self.set_border_width(resolved.border_width);
+        self.damage_all();
+        changed
     }
 
     /// The screen rectangle.
@@ -315,7 +423,8 @@ impl WindowManager {
         let fallback = self.cascade_rect(id);
         let rect = self.clamp_outer(crate::wctl::parse_rect_flags(spec).unwrap_or(fallback));
         let vdesk_id = self.vdesk.attach_new_window(id);
-        self.windows.insert(id, Window::new(id, label.to_owned(), rect, vdesk_id));
+        self.windows
+            .insert(id, Window::new(id, label.to_owned(), rect, vdesk_id, self.border_width));
         self.focus_and_raise(id);
         id
     }
@@ -402,7 +511,7 @@ impl WindowManager {
         let resized = window.rect.dx() != clamped.dx() || window.rect.dy() != clamped.dy();
         window.rect = clamped;
         window.dirty = true;
-        if resized {
+        if resized && self.mouse_delivery == MouseDelivery::Wsys {
             let event = MouseEvent {
                 xy: window.content_rect().min,
                 resized: true,
@@ -416,10 +525,11 @@ impl WindowManager {
     pub fn clamp_outer(&self, rect: Rectangle) -> Rectangle {
         let rect = rect.canonical();
         let work = self.vdesk.work_area();
-        let max_w = (work.w as i32).max(MIN_WIN_W);
-        let max_h = (work.h as i32).max(MIN_WIN_H);
-        let w = rect.dx().max(MIN_WIN_W).min(max_w);
-        let h = rect.dy().max(MIN_WIN_H).min(max_h);
+        let (min_w, min_h) = self.min_size();
+        let max_w = (work.w as i32).max(min_w);
+        let max_h = (work.h as i32).max(min_h);
+        let w = rect.dx().max(min_w).min(max_w);
+        let h = rect.dy().max(min_h).min(max_h);
         let left = work.x;
         let top = work.y;
         let right = (left + work.w as i32 - w).max(left);
@@ -519,11 +629,12 @@ impl WindowManager {
         self.windows.get_mut(&id).map(|w| w.console.read(count)).unwrap_or_default()
     }
 
-    /// Queue a mouse event.
-    pub fn mouse_event(&mut self, id: WinId, event: &MouseEvent) {
-        if let Some(window) = self.windows.get_mut(&id) {
-            window.push_mouse(event);
+    /// Queue a mouse event for the wsys model; a no-op in native mode.
+    pub fn mouse_event(&mut self, id: WinId, event: &MouseEvent) -> Option<PushOutcome> {
+        if self.mouse_delivery != MouseDelivery::Wsys {
+            return None;
         }
+        self.windows.get_mut(&id).map(|window| window.push_mouse(event))
     }
 
     /// Mark every window dirty for the next compositor pass.
@@ -551,14 +662,13 @@ mod tests {
 
     #[test]
     fn tiny_and_zero_windows_keep_content_rect_inside_outer_rect() {
-        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0);
+        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0, 4);
         let cr = win.content_rect();
         assert!(cr.min.x >= win.rect.min.x);
         assert!(cr.max.x <= win.rect.max.x);
         assert!(cr.min.y >= win.rect.min.y);
         assert!(cr.max.y <= win.rect.max.y);
-        assert_eq!(cr.dx(), 0);
-        assert_eq!(cr.dy(), 0);
+        assert!(cr.is_empty());
 
         let tb = win.titlebar_rect();
         assert!(tb.min.x >= win.rect.min.x);
@@ -566,11 +676,10 @@ mod tests {
         assert!(tb.min.y >= win.rect.min.y);
         assert!(tb.max.y <= win.rect.max.y);
 
-        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0);
+        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0, 4);
         let cr_zero = win_zero.content_rect();
         assert_eq!(cr_zero.dx(), 0);
         assert_eq!(cr_zero.dy(), 0);
         assert!(cr_zero.max.y <= win_zero.rect.max.y);
     }
 }
-

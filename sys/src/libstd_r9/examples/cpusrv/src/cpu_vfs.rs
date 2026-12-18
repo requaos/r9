@@ -4,6 +4,8 @@
 
 use std::fmt::Write as _;
 
+use crate::session_spec::SessionSpec;
+
 /// The qid path of `/mnt/cpu/clone`.
 pub const QCLONE: u64 = 1;
 /// The status qid path.
@@ -15,13 +17,16 @@ pub const QSESSION: u64 = 0x1000;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CpuSession {
     pub sid: u64,
-    pub principal_uid: u32,
+    pub principal_uid: u64,
     pub uname: String,
     pub peer_node_id: [u8; 16],
     pub epoch: u16,
     pub created_unix: u64,
     pub msize: u32,
-    pub cmd: String,
+    /// The `!cmd` string; `None` runs an interactive login shell.
+    pub cmd: Option<String>,
+    /// The dialer's working directory; `None` is Harvey's `NO`.
+    pub dir: Option<String>,
     pub term_cap_nonce: [u8; 16],
     pub configured: bool,
     pub last_note: Option<String>,
@@ -44,7 +49,7 @@ impl CpuVfs {
     /// Allocate a clone session and return its id.
     pub fn open_clone(
         &mut self,
-        principal_uid: u32,
+        principal_uid: u64,
         uname: &str,
         peer_node_id: [u8; 16],
         created_unix: u64,
@@ -60,7 +65,8 @@ impl CpuVfs {
             epoch: self.epoch,
             created_unix,
             msize: 65_536,
-            cmd: "rio".to_string(),
+            cmd: None,
+            dir: None,
             term_cap_nonce: nonce,
             configured: false,
             last_note: None,
@@ -68,7 +74,8 @@ impl CpuVfs {
         sid
     }
 
-    /// Handle `write <sid>/ctl`: `reverse-aead msize=<M> cmd=<C>\n`.
+    /// Handle `write <sid>/ctl`: `reverse-aead msize=<M> [cmd=<C>] [dir=<D>]\n`
+    /// ([`SessionSpec`]).
     pub fn write_ctl(&mut self, sid: u64, text: &str) -> Result<String, String> {
         let session = self
             .sessions
@@ -78,37 +85,10 @@ impl CpuVfs {
         if session.configured {
             return Err("session ctl already configured".to_string());
         }
-        let line = text.trim();
-        let mut parts = line.split_whitespace();
-        if parts.next() != Some("reverse-aead") {
-            return Err("expected reverse-aead ctl".to_string());
-        }
-        let mut msize = session.msize;
-        let mut cmd = session.cmd.clone();
-        for part in parts {
-            if let Some(value) = part.strip_prefix("msize=") {
-                msize = value.parse().map_err(|_| "bad msize".to_string())?;
-            } else if let Some(value) = part.strip_prefix("cmd=") {
-                if value.is_empty()
-                    || value.len() > 64
-                    || value.starts_with('-')
-                    || value.contains("..")
-                    || !value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
-                {
-                    return Err("bad cmd".to_string());
-                }
-                cmd = value.to_string();
-            } else {
-                return Err("unknown ctl option".to_string());
-            }
-        }
-        if !(16_384..=1_048_576).contains(&msize) {
-            return Err("msize out of range".to_string());
-        }
-        session.msize = msize;
-        session.cmd = cmd;
+        let spec = SessionSpec::parse(text.trim(), session.msize)?;
+        session.msize = spec.msize;
+        session.cmd = spec.cmd;
+        session.dir = spec.dir;
         session.configured = true;
         Ok(format!(
             "OK R9CPU1 sid={} epoch={} nonce={}\n",
@@ -185,7 +165,7 @@ mod tests {
         let session = vfs.session(sid).expect("session");
         assert!(session.configured);
         assert_eq!(session.msize, 65_536);
-        assert_eq!(session.cmd, "rio");
+        assert_eq!(session.cmd.as_deref(), Some("rio"));
         assert_eq!(vfs.status(1_120), "1 1001 alice 11111111111111111111111111111111 120\n");
 
         assert_eq!(
@@ -207,10 +187,7 @@ mod tests {
             Err("msize out of range".to_string())
         );
         assert_eq!(vfs.write_ctl(sid, "no\n"), Err("expected reverse-aead ctl".to_string()));
-        assert_eq!(
-            vfs.write_ctl(sid, "reverse-aead cmd=rio;rm\n"),
-            Err("bad cmd".to_string())
-        );
+        assert_eq!(vfs.write_ctl(sid, "reverse-aead 'cmd=rio\rrm'\n"), Err("bad cmd".to_string()));
         assert_eq!(
             vfs.write_ctl(sid, "reverse-aead unknown=1\n"),
             Err("unknown ctl option".to_string())

@@ -94,9 +94,16 @@ private fun R9TermApp(
     enrollment: EnrollmentCoordinator,
 ) {
     val context = LocalContext.current
+    val managed = context.getSystemService(android.content.RestrictionsManager::class.java)
+        ?.applicationRestrictions
+    val certified = managed?.keySet()?.any { it.startsWith("r9_") } == true
     val scope = rememberCoroutineScope()
     var sessionId by remember { mutableIntStateOf(0) }
-    var status by remember { mutableStateOf(if (nativeReady) "scan a QR to enroll" else "JNI library missing") }
+    var status by remember { mutableStateOf(when {
+        !nativeReady -> "JNI library missing"
+        certified -> "managed profile"
+        else -> "scan a QR to enroll"
+    }) }
     var scanner by remember { mutableStateOf(false) }
     var enrollmentState by remember { mutableStateOf(enrollment.load()) }
     var userName by remember { mutableStateOf(enrollmentState?.uname ?: "glenn") }
@@ -122,11 +129,11 @@ private fun R9TermApp(
         ) {
             Text("r9term", fontSize = 18.sp, color = RioTeal)
             Text(
-                text = "| ${enrollmentState?.domain ?: "local"} | $status",
+                text = "| ${if (certified) managed?.getString("r9_domain") ?: "unconfigured" else enrollmentState?.domain ?: "local"} | $status",
                 fontSize = 12.sp,
                 modifier = Modifier.weight(1f),
             )
-            Button(onClick = { scanner = true }) { Text("QR") }
+            if (!certified) Button(onClick = { scanner = true }) { Text("QR") }
         }
 
         Row(
@@ -142,9 +149,9 @@ private fun R9TermApp(
                 modifier = Modifier.weight(1f),
             )
             Button(
-                enabled = nativeReady && enrollmentState != null && sessionId == 0,
+                enabled = nativeReady && (certified || enrollmentState != null) && sessionId == 0,
                 onClick = {
-                    val record = enrollmentState ?: return@Button
+                    val record = enrollmentState
                     status = "connecting..."
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(
@@ -157,6 +164,17 @@ private fun R9TermApp(
                     scope.launch {
                         val outcome = withContext(Dispatchers.IO) {
                             runCatching {
+                                if (certified) {
+                                    val config = requireNotNull(managed)
+                                    return@runCatching NativeBridge.nativeConnectProfile(
+                                        requireNotNull(config.getString("r9_endpoint")),
+                                        requireNotNull(config.getString("r9_domain")),
+                                        userName,
+                                        requireNotNull(config.getString("r9_profile_v2")),
+                                        requireNotNull(config.getString("r9_factotum_rpc")),
+                                    )
+                                }
+                                requireNotNull(record)
                                 val key = enrollment.privateKey(record)
                                     ?: error("no sealed domain key")
                                 try {

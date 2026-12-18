@@ -655,6 +655,7 @@ fn orclose_env_key_goes_at_the_last_close() {
 
 #[test]
 fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
+    let _draw = crate::devdraw::GLOBAL_DRAW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     let root = resolve(&pg, &slash, "#i").expect("#i attach");
@@ -664,16 +665,22 @@ fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
     let mut buf = [0u8; 144];
     let n = namec::pread(&mut opened, &mut buf, u64::MAX).expect("read new");
     assert_eq!(n, 144);
-    assert_eq!(&buf[24..36], b"       4444 ");
+    assert_eq!(&buf[24..36], b"   r8g8b8a8 ");
     namec::close_chan(&opened);
 }
 
 /// A 2D-only backend for the `#G` dispatch test: no Venus features, and
 /// a display-info reply so the ctl read answers.
-#[cfg(dev_gpu)]
 struct MockGpu;
 
-#[cfg(dev_gpu)]
+/// Publish `MockGpu` as the live `#G` once per test process.
+pub(crate) fn publish_mock_gpu() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
+    });
+}
+
 impl crate::devgpu::GpuBackend for MockGpu {
     fn features(&self) -> u64 {
         0
@@ -700,7 +707,7 @@ impl crate::devgpu::GpuBackend for MockGpu {
 #[cfg(dev_gpu)]
 #[test]
 fn gpu_attaches_walks_opens_reads_and_closes_through_namec() {
-    crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
+    publish_mock_gpu();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     let root = resolve(&pg, &slash, "#G").expect("#G attach");
@@ -820,4 +827,91 @@ fn audit_t2a_mount_snapshots_balance_open_chan_refs_across_walks_and_redirects()
         "union snapshots in namec/walk_one_union/create_chan_union must not leak Chan::dup() refs"
     );
     namec::close_chan(&peer);
+}
+
+/// RFNOMNT (the donor's `pg->noattach`): `#` attaches other than
+/// `| d e c p` are refused with Enoattach, and the bit survives the
+/// RFNAMEG copy and the RFCNAMEG wipe.
+#[test]
+fn noattach_refuses_sharp_attaches_but_the_sandbox_set_and_is_inherited() {
+    let slash = slash();
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let open = |path: &[u8]| namec::namec(path, &slash, &slash, &pg, NamecMode::Open);
+    let srv = open(b"#s").expect("#s attaches before RFNOMNT");
+    namec::close_chan(&srv);
+    {
+        let node = LockNode::new();
+        pg.lock(&node).set_noattach();
+    }
+    let refused = open(b"#s").err().expect("#s refused under RFNOMNT");
+    assert_eq!(refused.as_bytes(), namec::ENOATTACH.as_bytes());
+    for allowed in [b"#p".as_slice(), b"#e", b"#c"] {
+        let c = open(allowed).expect("the sandbox set still attaches");
+        namec::close_chan(&c);
+    }
+    let node = LockNode::new();
+    let g = pg.lock(&node);
+    assert!(g.deep_copy().noattach(), "RFNAMEG keeps it");
+    assert!(g.new_inheriting().noattach(), "RFCNAMEG keeps it");
+    assert!(!Pgrp::new().noattach());
+}
+
+/// `#p/N/ns` order and flags: a replaced point's member has none, later
+/// MBEFORE/MAFTER members are -b/-a, MCREATE is c, lines go in mount-id
+/// order and the dot closes it.
+#[test]
+fn ns_text_is_the_donors_lines_in_mount_order() {
+    let dir = |dev, path: u64, name: &[u8]| {
+        let mut c = Chan::new(dev, crate::dat::Qid { path, vers: 0, typ: 0x80 }, 0);
+        c.path = name.to_vec();
+        c
+    };
+    let mut pg = Pgrp::new();
+    let n = dir(DEV_ROOT, 9, b"/n");
+    pg.bind(dir(DEV_ROOT, 1, b"/a"), &n, pgrp::MREPL).unwrap();
+    pg.bind(dir(DEV_ENV, 0, b""), &n, pgrp::MBEFORE | pgrp::MCREATE).unwrap();
+    pg.bind(dir(DEV_PROC, 0, b""), &n, pgrp::MAFTER).unwrap();
+    let text = String::from_utf8(pg.ns_text(b"")).unwrap();
+    assert_eq!(text, "bind  /a /n\nbind -bc #e /n\nbind -a #p /n\ncd /\n");
+}
+
+/// A mount's `ns` label lives on its mount entry: the newest entry with the
+/// mounted root's identity takes it, an RFNAMEG copy shares it, and it goes
+/// with the entry on unmount or an MREPL over the point.
+#[test]
+fn mount_labels_live_and_die_with_their_entries() {
+    let chan = |dev, devno: u32, path: u64, name: &[u8]| {
+        let mut c = Chan::new(dev, crate::dat::Qid { path, vers: 0, typ: 0x80 }, 0);
+        c.devno = devno;
+        c.path = name.to_vec();
+        c
+    };
+    let mut pg = Pgrp::new();
+    let n = chan(DEV_ROOT, 0, 9, b"/n");
+    let m = chan(DEV_ROOT, 0, 10, b"/m");
+    assert!(!pg.label_mount(7, 1, b"/srv/x", b""), "no entry, no label");
+    pg.bind(chan(DEV_ROOT, 7, 1, b""), &n, pgrp::MREPL).unwrap();
+    pg.bind(chan(DEV_ROOT, 7, 1, b""), &m, pgrp::MREPL).unwrap();
+    assert!(pg.label_mount(7, 1, b"/srv/x", b"spec"), "the newest entry (/m) takes it");
+    let text = String::from_utf8(pg.ns_text(b"/")).unwrap();
+    assert_eq!(text, "bind  #/ /n\nmount  /srv/x /m spec\ncd /\n");
+
+    let copy = pg.deep_copy();
+    assert_eq!(copy.ns_text(b"/"), pg.ns_text(b"/"), "RFNAMEG shares the label");
+    assert!(!pg.new_inheriting().ns_text(b"/").starts_with(b"mount"));
+
+    // Latest mount wins: a later mount of the same root at /m is labelled anew.
+    pg.bind(chan(DEV_ROOT, 7, 1, b""), &m, pgrp::MREPL).unwrap();
+    assert!(pg.label_mount(7, 1, b"/srv/y", b""));
+    assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #/ /n\nmount  /srv/y /m \ncd /\n");
+
+    // An MREPL bind over /m evicts the entry, and its label with it.
+    pg.bind(chan(DEV_ENV, 0, 0, b""), &m, pgrp::MREPL).unwrap();
+    assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #/ /n\nbind  #e /m\ncd /\n");
+    // Unmounting /n leaves nothing behind for a later root of that identity.
+    pg.unmount(&n, None, None).unwrap();
+    pg.bind(chan(DEV_ROOT, 7, 1, b""), &n, pgrp::MREPL).unwrap();
+    assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #e /m\nbind  #/ /n\ncd /\n");
+    // The copy still names its own mount: the label is not shared state.
+    assert!(String::from_utf8(copy.ns_text(b"/")).unwrap().contains("mount  /srv/x /m spec"));
 }

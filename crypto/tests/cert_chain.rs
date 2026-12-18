@@ -506,3 +506,150 @@ fn chained_crl_accepts_root_and_active_delegates_only() {
         Some(CertError::UnknownIssuerKey(501))
     );
 }
+
+fn worker_under_dan(groups: u64) -> MeshCert {
+    mint(
+        &DAN_SEED,
+        501,
+        701,
+        1099,
+        CertFlags::NODE | CertFlags::USER,
+        groups,
+        (2, 50),
+        x25519_pub(0x99),
+        None,
+    )
+}
+
+fn presented(
+    leaf: &MeshCert,
+    crl: &Crl,
+    root_kid: Option<u16>,
+    chain: &[(MeshCert, [u8; 32])],
+    dom: &str,
+) -> Result<VerifiedChainOutcome, CertError> {
+    leaf.verify_presented(
+        &DalekEd25519,
+        crl,
+        root_kid,
+        &root_pub(),
+        chain,
+        &hash_auth_domain(dom),
+        CertFlags::NODE,
+        10,
+        Some(&leaf.static_x25519_pub),
+    )
+}
+
+#[test]
+fn presented_chain_verifies_direct_and_one_level() {
+    let direct =
+        mint(&ROOT_SEED, 1, 7, 1001, CertFlags::NODE, 0x03, (1, 100), x25519_pub(0x33), None);
+    let out = presented(&direct, &Crl::empty(), Some(1), &[], DOMAIN).expect("direct");
+    assert_eq!((out.chain_depth, out.delegated_parent_serial), (1, 0));
+    let out = presented(&direct, &Crl::empty(), None, &[], DOMAIN).expect("no kid pinned");
+    assert_eq!(out.chain_depth, 1);
+
+    let worker = worker_under_dan(0x01);
+    let chain = [(dan_cert(0x2F, 100), dan_pub())];
+    let out = presented(&worker, &Crl::empty(), Some(1), &chain, DOMAIN).expect("delegated");
+    assert_eq!(
+        (out.chain_depth, out.delegated_parent_serial, out.delegated_parent_uid),
+        (2, 501, 1006)
+    );
+    assert_eq!(
+        presented(&worker, &Crl::empty(), Some(1), &[], DOMAIN),
+        Err(CertError::SignatureInvalid),
+        "without the presented authority the root does not sign it"
+    );
+    assert_eq!(
+        presented(&worker, &Crl::empty(), None, &chain, DOMAIN),
+        Err(CertError::UnknownIssuerKey(501)),
+        "a chain needs the root's key id"
+    );
+}
+
+#[test]
+fn presented_chain_checks_every_link() {
+    let worker = worker_under_dan(0x01);
+    let chain = [(dan_cert(0x2F, 100), dan_pub())];
+
+    let revoked = Crl { floor: 0, serials: vec![501], uids: Vec::new() };
+    assert_eq!(
+        presented(&worker, &revoked, Some(1), &chain, DOMAIN),
+        Err(CertError::RevokedSerial(501))
+    );
+    let revoked_uid = Crl { floor: 0, serials: Vec::new(), uids: vec![1006] };
+    assert_eq!(
+        presented(&worker, &revoked_uid, Some(1), &chain, DOMAIN),
+        Err(CertError::RevokedPrincipal(1006))
+    );
+    let expired = [(dan_cert(0x2F, 9), dan_pub())];
+    assert_eq!(
+        presented(&worker, &Crl::empty(), Some(1), &expired, DOMAIN),
+        Err(CertError::Expired { current: 10, expires: 9 })
+    );
+    assert_eq!(
+        presented(&worker, &Crl::empty(), Some(1), &chain, "other.r9"),
+        Err(CertError::DomainMismatch)
+    );
+    let substituted = [(dan_cert(0x2F, 100), DalekEd25519.pubkey_from_seed(&MOE_SEED))];
+    assert_eq!(
+        presented(&worker, &Crl::empty(), Some(1), &substituted, DOMAIN),
+        Err(CertError::AuthoritySigningKeyBindingMismatch)
+    );
+}
+
+#[test]
+fn presented_chain_refuses_a_non_authority_issuer() {
+    let moe_pub = DalekEd25519.pubkey_from_seed(&MOE_SEED);
+    let moe =
+        mint(&ROOT_SEED, 1, 103, 1003, CertFlags::NODE, 0x03, (1, 100), x25519_pub(0x32), None);
+    let eve =
+        mint(&MOE_SEED, 103, 999, 1005, CertFlags::NODE, 0x01, (1, 100), x25519_pub(0x55), None);
+    assert_eq!(
+        presented(&eve, &Crl::empty(), Some(1), &[(moe, moe_pub)], DOMAIN),
+        Err(CertError::MissingRequiredRole(CertFlags::AUTHORITY))
+    );
+}
+
+#[test]
+fn presented_chain_holds_the_sub_delegation_lock_and_the_length_bound() {
+    let sub2_seed = [0x61; 32];
+    let sub2_pub = DalekEd25519.pubkey_from_seed(&sub2_seed);
+    let sub2 = mint(
+        &DAN_SEED,
+        501,
+        601,
+        1201,
+        CertFlags::AUTHORITY,
+        0x0F,
+        (1, 100),
+        x25519_pub(0x62),
+        Some(&sub2_pub),
+    );
+    let leaf =
+        mint(&sub2_seed, 601, 801, 1301, CertFlags::NODE, 0x01, (1, 100), x25519_pub(0x63), None);
+    let two = [(sub2, sub2_pub), (dan_cert(0x2F, 100), dan_pub())];
+    assert_eq!(
+        presented(&leaf, &Crl::empty(), Some(1), &two, DOMAIN),
+        Err(CertError::SubDelegationForbidden { depth: 2 }),
+        "a delegate may not mint a delegate"
+    );
+    let three = [two[0], two[1], two[1]];
+    assert_eq!(
+        presented(&leaf, &Crl::empty(), Some(1), &three, DOMAIN),
+        Err(CertError::ChainDepthExceeded { max_depth: 3 })
+    );
+}
+
+#[test]
+fn presented_chain_refuses_an_unused_authority() {
+    let direct =
+        mint(&ROOT_SEED, 1, 7, 1001, CertFlags::NODE, 0x03, (1, 100), x25519_pub(0x33), None);
+    let chain = [(dan_cert(0x2F, 100), dan_pub())];
+    assert_eq!(
+        presented(&direct, &Crl::empty(), Some(1), &chain, DOMAIN),
+        Err(CertError::UnusedIntermediate)
+    );
+}

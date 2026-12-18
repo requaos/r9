@@ -2,6 +2,7 @@
 
 use r9_draw::Rectangle;
 use r9_draw::input::{BUTTON_1, BUTTON_2, BUTTON_3, KeyEvent, MouseEvent};
+pub use r9_draw::scroll::ScrollLines;
 
 use crate::geometry::{Pixels, Point, px};
 use crate::keymap::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, key_event_to_keystroke};
@@ -212,7 +213,10 @@ pub struct EventLoop {
     origin: Point<i32>,
     scale_factor: f32,
     position: Point<Pixels>,
-    modifiers: Modifiers,
+    // Pointer modifiers come only from a real modifier source, never key runes.
+    pointer_modifiers: Modifiers,
+    scroll_lines: ScrollLines,
+    viewport_rows: u64,
 }
 
 impl Default for EventLoop {
@@ -229,7 +233,9 @@ impl EventLoop {
             origin: Point::new(0, 0),
             scale_factor: 1.0,
             position: Point::new(px(0.0), px(0.0)),
-            modifiers: Modifiers::default(),
+            pointer_modifiers: Modifiers::default(),
+            scroll_lines: ScrollLines::STANDALONE,
+            viewport_rows: 0,
         }
     }
 
@@ -247,41 +253,56 @@ impl EventLoop {
         self.position
     }
 
+    /// The modifiers attached to pointer events.
     pub fn modifiers(&self) -> Modifiers {
-        self.modifiers
+        self.pointer_modifiers
+    }
+
+    /// Replace pointer modifiers from a real modifier source (e.g. `#i/mousex`).
+    pub fn set_pointer_modifiers(&mut self, modifiers: Modifiers) {
+        self.pointer_modifiers = modifiers;
+    }
+
+    /// Lines per wheel detent; `rio` publishes it as `/dev/scroll`.
+    pub fn set_scroll_lines(&mut self, lines: ScrollLines) {
+        self.scroll_lines = lines;
+    }
+
+    pub fn scroll_lines(&self) -> ScrollLines {
+        self.scroll_lines
+    }
+
+    /// Client viewport height in text rows, used by [`ScrollLines::Page`].
+    pub fn set_viewport_rows(&mut self, rows: u64) {
+        self.viewport_rows = rows;
     }
 
     pub fn chord_tracker(&self) -> &ChordTracker {
         &self.tracker
     }
 
+    /// A device point in window-local pixels, as events report it.
+    pub fn local_position(&self, xy: r9_draw::Point) -> Point<Pixels> {
+        let scale = self.scale_factor;
+        Point::new(
+            px((xy.x - self.origin.x) as f32 / scale),
+            px((xy.y - self.origin.y) as f32 / scale),
+        )
+    }
+
     /// Translate one 49-byte `/dev/mouse` record.
     pub fn push_mouse(&mut self, packet: MouseEvent) -> Vec<PlatformEvent> {
-        let scale = self.scale_factor;
-        let position = Point::new(
-            px((packet.xy.x - self.origin.x) as f32 / scale),
-            px((packet.xy.y - self.origin.y) as f32 / scale),
-        );
+        let position = self.local_position(packet.xy);
         let mut events = Vec::with_capacity(6);
+        let modifiers = self.pointer_modifiers;
 
         if position != self.position {
             self.position = position;
             events.push(PlatformEvent::MouseMove(MouseMoveEvent {
                 position,
                 pressed_button: pressed_button(packet.buttons),
-                modifiers: self.modifiers,
+                modifiers,
             }));
-        }
-
-        if packet.scroll_direction() != 0 {
-            let y = 3.0 * packet.scroll_direction() as f32;
-            events.push(PlatformEvent::ScrollWheel(ScrollWheelEvent {
-                position,
-                delta: ScrollDelta::Lines { x: 0.0, y },
-                modifiers: self.modifiers,
-                touch_phase: TouchPhase::Moved,
-            }));
-            return events;
         }
 
         let transition = self.tracker.update(packet.buttons, packet.msec);
@@ -295,7 +316,7 @@ impl EventLoop {
                 events.push(PlatformEvent::MouseDown(MouseDownEvent {
                     button,
                     position,
-                    modifiers: self.modifiers,
+                    modifiers,
                     click_count,
                     first_mouse: false,
                 }));
@@ -304,10 +325,22 @@ impl EventLoop {
                 events.push(PlatformEvent::MouseUp(MouseUpEvent {
                     button,
                     position,
-                    modifiers: self.modifiers,
+                    modifiers,
                     click_count: self.clicks.count(),
                 }));
             }
+        }
+
+        // Button edges first, then exactly one wheel step for the pulse.
+        let direction = packet.scroll_direction();
+        if direction != 0 {
+            let y = self.scroll_lines.lines_for(self.viewport_rows) as f32 * direction as f32;
+            events.push(PlatformEvent::ScrollWheel(ScrollWheelEvent {
+                position,
+                delta: ScrollDelta::Lines { x: 0.0, y },
+                modifiers,
+                touch_phase: TouchPhase::Moved,
+            }));
         }
 
         events
@@ -316,7 +349,6 @@ impl EventLoop {
     /// Translate one raw `/dev/cons` key event.
     pub fn push_key(&mut self, event: KeyEvent) -> PlatformEvent {
         let keystroke = key_event_to_keystroke(event);
-        self.modifiers = keystroke.modifiers;
         if event.pressed {
             PlatformEvent::KeyDown(KeyDownEvent {
                 text: keystroke.key_char.clone(),

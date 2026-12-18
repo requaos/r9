@@ -17,6 +17,10 @@ use enrollsrv::service::EnrollmentService;
 use enrollsrv::ticket_store::TicketStore;
 
 fn usage() {
+    #[cfg(all(feature = "issue-v2", any(target_os = "macos", target_os = "linux")))]
+    eprintln!(
+        "usage: enrollsrv provision-route-v2 TRUST CRL RECEIPT WITNESS_PUB_HEX GATEWAY_CRED GATEWAY_PUB_HEX NEW_GATEWAY_DIR NEW_AUTHORITY_DIR"
+    );
     eprintln!(
         "usage:
   enrollsrv serve addr=<host:port> dom=<name> ca_priv=<seed path>
@@ -26,7 +30,8 @@ fn usage() {
                     [epoch=<u16>] [lifetime=<u16>]
                     [serial_start=<u32>] [serial_ceiling=<u32>]
                     [crl_path=<revoked.roar>]
-                    pop_notify_key=<64hex> [pop_ttl=<u16>]"
+                    pop_notify_key=<64hex> [pop_ttl=<u16>]
+                    [psk=<64hex|path>]   the domain PSK each bundle carries, wrapped"
     );
 }
 
@@ -82,15 +87,59 @@ fn read_cert(path: &str) -> Result<MeshCert, String> {
     MeshCert::from_bytes(&bytes).map_err(|e| format!("{path}: {e:?}"))
 }
 
+#[cfg(all(feature = "issue-v2", any(target_os = "macos", target_os = "linux")))]
+fn provision_route(args: &[String]) -> Result<(), String> {
+    use crypto::identity::{MAX_CREDENTIAL_LEN, ParsedCredential};
+    use enrollsrv::issue_v2::durable::ExpiryRoute;
+    use r9_identity_store::{RECEIPT_LEN, verify_receipt};
+    use std::io::Read;
+
+    let [trust, crl, receipt, witness, credential, peer, sender, receiver] = args else {
+        usage();
+        return Err("wrong argument count".into());
+    };
+    let file = |path: &str| fs::File::open(path).map_err(|e| format!("{path}: {e}"));
+    let snapshot =
+        r9_enroll_v2::Snapshot::read(file(trust)?, file(crl)?).map_err(|e| e.to_string())?;
+    let public = r9_enroll_v2::hex32(witness).map_err(|e| e.to_string())?;
+    let mut ack = Vec::new();
+    file(receipt)?.take(RECEIPT_LEN as u64 + 1).read_to_end(&mut ack).map_err(|e| e.to_string())?;
+    let floor = verify_receipt(&ack, &public).map_err(|_| "invalid witness receipt")?.crl;
+    if snapshot.publication() != (floor.signer, floor.digest, floor.published_unix) {
+        return Err("publication differs from witness".into());
+    }
+    let mut bytes = Vec::new();
+    file(credential)?
+        .take(MAX_CREDENTIAL_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let gateway = ParsedCredential::from_bytes(&bytes).map_err(|_| "invalid gateway credential")?;
+    let peer = r9_enroll_v2::hex32(peer).map_err(|e| e.to_string())?;
+    let state = snapshot.trust(&peer).map_err(|e| e.to_string())?;
+    let fresh = state.crl.fresh(state.now_unix).map_err(|_| "stale publication")?;
+    let epoch = crypto::crl::current_epoch(fresh.fields().current_epoch, state.epoch_floor);
+    let verified =
+        gateway.verify(state.pin, &peer, epoch, &fresh).map_err(|_| "gateway refused")?;
+    let commitment = ExpiryRoute::provision(&verified, sender.as_ref(), receiver.as_ref())
+        .map_err(|e| format!("provisioning failed: {e:?}"))?;
+    println!("commitment={}", domctl::hex_encode(&commitment));
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let sub = args.first().map(String::as_str).unwrap_or("serve");
-    if sub != "serve" {
-        usage();
-        std::process::exit(1);
-    }
-    let rest = &args[1..];
-    if let Err(e) = serve(rest) {
+    let rest = args.get(1..).unwrap_or_default();
+    let result = match sub {
+        "serve" => serve(rest),
+        #[cfg(all(feature = "issue-v2", any(target_os = "macos", target_os = "linux")))]
+        "provision-route-v2" => provision_route(rest),
+        _ => {
+            usage();
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = result {
         eprintln!("enrollsrv {sub}: {e}");
         std::process::exit(1);
     }
@@ -152,6 +201,15 @@ fn serve(args: &[String]) -> Result<(), String> {
     );
     pop_notify_key.fill(0);
     core::hint::black_box(&pop_notify_key);
+    let service = match arg(args, "psk") {
+        Some(v) => {
+            let mut psk = read_hex32(v)?;
+            let service = service.with_domain_psk(psk);
+            psk.fill(0);
+            service
+        }
+        None => service,
+    };
     let mut handler = EnrollHandler::new(service);
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;

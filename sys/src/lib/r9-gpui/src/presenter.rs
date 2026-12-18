@@ -26,11 +26,40 @@ impl PresentedFrame {
     }
 }
 
+/// Scene features a backend is verified to render faithfully.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct PresenterCapabilities {
+    /// Blurred, clipped [`crate::scene::Shadow`] rather than a solid fill.
+    pub shadows: bool,
+    /// Sampled [`crate::scene::PolychromeSprite`] texels.
+    pub polychrome: bool,
+    /// Source-over blending of translucent colours.
+    pub alpha: bool,
+}
+
+impl PresenterCapabilities {
+    pub const NONE: Self = Self { shadows: false, polychrome: false, alpha: false };
+    pub const ALL: Self = Self { shadows: true, polychrome: true, alpha: true };
+
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            shadows: self.shadows && other.shadows,
+            polychrome: self.polychrome && other.polychrome,
+            alpha: self.alpha && other.alpha,
+        }
+    }
+}
+
 /// A per-window scene sink.
 pub trait ScenePresenter {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), PresenterError>;
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError>;
     fn uses_gpu(&self) -> bool;
+
+    /// Conservative by default: a backend opts in only once verified.
+    fn capabilities(&self) -> PresenterCapabilities {
+        PresenterCapabilities::NONE
+    }
 }
 
 /// A failure before the window manager sees a frame.

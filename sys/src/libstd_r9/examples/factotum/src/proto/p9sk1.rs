@@ -14,7 +14,7 @@ use crate::attr::AttrList;
 use crate::des::{self, DES_KEY_LEN};
 use crate::env::Env;
 use crate::keyring::{FindKeyResult, Key, KeyQuery, zeroize_bytes};
-use crate::proto::{E_ASPROTO, E_BADKEY, ProtoKind, ProtoState, is_client};
+use crate::proto::{E_ASPROTO, E_BADKEY, ProtoKind, ProtoState, is_client, mesh_dom_refusal};
 use crate::rpc::{CoreCtx, FsState, Phase, RpcOutcome};
 use crate::wire::{
     ANAMELEN, AUTH_AC, AUTH_AS, AUTH_TC, AUTH_TREQ, AUTH_TS, AUTHENTLEN, AuthInfo, Authenticator,
@@ -120,6 +120,11 @@ pub fn init<E: Env>(fss: &mut FsState, ctx: &mut CoreCtx<'_, E>) -> RpcOutcome {
             }
             FindKeyResult::Failure(err) => return fss.fail(ctx, &err),
         };
+        if let Some(dom) = key.attr.find_val("dom")
+            && ctx.ring.is_mesh_dom(dom)
+        {
+            return fss.fail(ctx, &mesh_dom_refusal(dom));
+        }
         s.tr.authid = truncate_field(key.attr.find_val("user").unwrap_or(""), ANAMELEN);
         s.tr.authdom = truncate_field(key.attr.find_val("dom").unwrap_or(""), DOMLEN);
         s.key = Some(key);
@@ -279,6 +284,11 @@ fn write_c_need_treq<E: Env>(
     let wire: [u8; TICKREQLEN] = data[..TICKREQLEN].try_into().expect("checked length");
     let mut tr = Ticketreq::decode(&wire);
     let authdom_str = String::from_utf8_lossy(&tr.authdom).into_owned();
+    // The server names the domain; a mesh one never reaches a ticket server
+    // or the self-minted ticket.
+    if ctx.ring.is_mesh_dom(&authdom_str) {
+        return fss.fail(ctx, &mesh_dom_refusal(&authdom_str));
+    }
 
     // Build key queries matching `p9sk1.c:219-256`.
     let mut attr = fss.attr.clone();

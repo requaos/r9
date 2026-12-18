@@ -45,6 +45,11 @@ pub fn write_qr_utf8<W: Write>(
     }
     writeln!(out, "└──────────────────────────────────────────────────────────────┘")?;
 
+    write_matrix(out, qr, dark_terminal_bg)
+}
+
+/// Render just the modules and quiet zone, independently of the invitation format.
+pub fn write_matrix<W: Write>(out: &mut W, qr: &QrMatrix, dark_terminal_bg: bool) -> io::Result<()> {
     let min_coord = -QUIET_ZONE;
     let max_coord = qr.size as isize + QUIET_ZONE;
 

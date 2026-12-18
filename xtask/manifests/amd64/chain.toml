@@ -324,6 +324,12 @@ path = "/amd64/bin/factotum"
 source = "rust"
 from = "target/std/x86_64/factotum.elf"
 
+[[file]]
+path = "/amd64/bin/session"
+source = "rust"
+from = "target/std/x86_64/factotum.elf"
+mode = "0755"
+
 # Plan 06-05 (DIST-14): the Domain Authority CLI.
 [[file]]
 path = "/amd64/bin/domctl"
@@ -341,6 +347,19 @@ from = "target/std/x86_64/beacon.elf"
 path = "/amd64/bin/discover"
 source = "rust"
 from = "target/std/x86_64/discover.elf"
+
+# Discovery creates the projection tree and checks service publication and removal.
+[[file]]
+path = "/amd64/bin/mkdir"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/test"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+mode = "0755"
 
 [[file]]
 path = "/amd64/bin/factotumtest"
@@ -380,15 +399,6 @@ mode = "0755"
 
 [[dir]]
 path = "/bin"
-
-[[dir]]
-path = "/bin/service"
-
-[[file]]
-path = "/bin/service/tcp17010"
-source = "workspace"
-from = "xtask/fixtures/root/build/x86_64/root-tree/bin/service/tcp17010"
-mode = "0755"
 
 [[dir]]
 path = "/boot"
@@ -517,6 +527,9 @@ mode = "0644"
 
 [[dir]]
 path = "/mnt"
+
+[[dir]]
+path = "/n"
 
 [[dir]]
 path = "/net"

@@ -1,0 +1,378 @@
+use r9_desktop_config::{
+    ColorRole, ColorValue, DesktopSettings, ErrorCode, ErrorCode as C, Fit, FontSource, FontWeight,
+    Preset, RawDesktopSettings, RawScrollStep, Rgba, ScrollStep, validate, validate_guest_path,
+};
+
+type Breaker = (fn(&mut RawDesktopSettings), ErrorCode, &'static str, &'static str);
+
+fn role_breakers() -> Vec<(ColorRole, String)> {
+    ColorRole::ALL.iter().map(|r| (*r, format!("theme.colors.{}", r.key()))).collect()
+}
+
+fn head() -> Vec<Breaker> {
+    vec![
+        (|r| r.background_image = Some("rel/a.png".into()), C::Path, "background.image", ""),
+        (|r| r.background_fit = "zoom".into(), C::Fit, "background.fit", ""),
+        (|r| r.background_color = Some("red".into()), C::Color, "background.color", ""),
+        (|r| r.theme_preset = "solarized".into(), C::Preset, "theme.preset", ""),
+    ]
+}
+
+fn tail() -> Vec<Breaker> {
+    vec![
+        (|r| r.theme_border_width = 17, C::Border, "theme.borderWidth", ""),
+        (|r| r.shadow_offset_x = 129, C::Shadow, "effects.dropShadow.offsetX", ""),
+        (|r| r.shadow_offset_y = -129, C::Shadow, "effects.dropShadow.offsetY", ""),
+        (|r| r.shadow_radius = 65, C::Shadow, "effects.dropShadow.radius", ""),
+        (|r| r.shadow_spread = 33, C::Shadow, "effects.dropShadow.spread", ""),
+        (|r| r.shadow_color = "#0000".into(), C::Color, "effects.dropShadow.color", ""),
+        (|r| r.shadow_opacity = 101, C::Opacity, "effects.dropShadow.opacity", ""),
+        (|r| r.opacity_focused = -1, C::Opacity, "effects.windowOpacity.focused", ""),
+        (|r| r.opacity_unfocused = 101, C::Opacity, "effects.windowOpacity.unfocused", ""),
+        (|r| r.font_source = "ttf".into(), C::FontSource, "shell.font.source", "font"),
+        (|r| r.font_family = "sans".into(), C::FontSource, "shell.font.family", "font"),
+        (|r| r.font_path = Some("/a/../b.font".into()), C::Path, "shell.font.path", "font"),
+        (
+            |r| r.font_path = Some("/lib/font/x.font".into()),
+            C::FontSource,
+            "shell.font.path",
+            "font",
+        ),
+        (
+            |r| {
+                r.font_source = "plan9".into();
+                r.font_path = None;
+            },
+            C::FontSource,
+            "shell.font.path",
+            "font",
+        ),
+        (
+            |r| {
+                r.font_source = "plan9".into();
+                r.font_path = Some("/lib/font/x.otf".into());
+            },
+            C::Path,
+            "shell.font.path",
+            "font",
+        ),
+        (|r| r.font_scale = 0, C::FontMetrics, "shell.font.scale", ""),
+        (|r| r.font_size = 5, C::FontMetrics, "shell.font.size", ""),
+        (|r| r.font_line_spacing = 33, C::FontMetrics, "shell.font.lineSpacing", ""),
+        (|r| r.font_padding = -1, C::FontMetrics, "shell.font.padding", ""),
+        (|r| r.font_weight = "light".into(), C::FontWeight, "shell.font.weight", ""),
+        (
+            |r| r.mouse_bindings = vec!["bogus".into()],
+            C::Binding,
+            "input.mouse.bindings[0]",
+            "bind",
+        ),
+        (
+            |r| r.mouse_bindings = vec!["left=button1".into(), "left=button2".into()],
+            C::BindingConflict,
+            "input.mouse.bindings[1]",
+            "bind",
+        ),
+        (|r| r.chord_window_ms = 251, C::ChordTiming, "input.mouse.chordWindowMs", ""),
+        (|r| r.chord_slop_px = 33, C::ChordTiming, "input.mouse.chordSlopPx", ""),
+        (
+            |r| r.scroll_lines_per_step = RawScrollStep::Int(0),
+            C::Scroll,
+            "input.scroll.linesPerStep",
+            "",
+        ),
+    ]
+}
+
+// Ordered list of independent single-field breakers; colour roles sit between head and tail.
+enum Step {
+    Plain(Breaker),
+    Role(ColorRole, String),
+}
+
+fn steps() -> Vec<Step> {
+    let mut out: Vec<Step> = head().into_iter().map(Step::Plain).collect();
+    out.extend(role_breakers().into_iter().map(|(r, p)| Step::Role(r, p)));
+    out.extend(tail().into_iter().map(Step::Plain));
+    out
+}
+
+fn apply(step: &Step, raw: &mut RawDesktopSettings) {
+    match step {
+        Step::Plain((f, ..)) => f(raw),
+        Step::Role(role, _) => {
+            raw.theme_colors.insert(*role, "#12345".into());
+        }
+    }
+}
+
+fn expect(step: &Step) -> (ErrorCode, String, &'static str) {
+    match step {
+        Step::Plain((_, c, p, g)) => (*c, p.to_string(), g),
+        Step::Role(_, p) => (C::Color, p.clone(), ""),
+    }
+}
+
+#[test]
+fn defaults_are_valid_and_match_design() {
+    let s = DesktopSettings::default();
+    assert_eq!(s.background.image, None);
+    assert_eq!(s.background.fit, Fit::Cover);
+    assert_eq!(s.theme.preset, Preset::Plan9Classic);
+    assert_eq!(s.theme.border_width, 4);
+    assert!(!s.effects.drop_shadow.enable);
+    assert_eq!((s.effects.drop_shadow.offset_x, s.effects.drop_shadow.offset_y), (4, 6));
+    assert_eq!((s.effects.drop_shadow.radius, s.effects.drop_shadow.spread), (8, 0));
+    assert_eq!(s.effects.drop_shadow.color.rgba, Rgba::rgb(0, 0, 0));
+    assert_eq!(s.effects.drop_shadow.opacity, 35);
+    assert_eq!((s.effects.opacity_focused, s.effects.opacity_unfocused), (100, 100));
+    assert_eq!(s.shell.font.source, FontSource::Builtin);
+    assert_eq!(s.shell.font.family, "mono");
+    assert_eq!((s.shell.font.scale, s.shell.font.size), (2, 0));
+    assert_eq!((s.shell.font.line_spacing, s.shell.font.padding), (2, 6));
+    assert_eq!(s.shell.font.weight, FontWeight::Normal);
+    assert!(s.mouse.bindings.is_empty());
+    assert_eq!((s.mouse.chord_window_ms, s.mouse.chord_slop_px), (55, 4));
+    assert_eq!(s.scroll.lines_per_step, ScrollStep::Lines(1));
+    assert!(!s.scroll.invert && s.scroll.follows_pointer && s.scroll.wheel_enable);
+    assert_eq!(s.to_raw(), RawDesktopSettings::default());
+}
+
+#[test]
+fn every_error_code_with_its_path() {
+    let mut codes = std::collections::BTreeSet::new();
+    for step in steps() {
+        let mut raw = RawDesktopSettings::default();
+        apply(&step, &mut raw);
+        let (code, path, _) = expect(&step);
+        let err = validate(&raw).unwrap_err();
+        assert_eq!((err.code, err.path.as_str()), (code, path.as_str()), "{err}");
+        assert_eq!(err.code(), code.as_str());
+        assert!(
+            err.to_string().starts_with(&format!("[{}] services.desktop.{path}: ", code.as_str()))
+        );
+        codes.insert(code.as_str());
+    }
+    assert_eq!(codes.len(), 14);
+}
+
+#[test]
+fn first_failure_order_is_pairwise_stable() {
+    let steps = steps();
+    for i in 0..steps.len() {
+        for j in i + 1..steps.len() {
+            let (gi, gj) = (expect(&steps[i]).2, expect(&steps[j]).2);
+            if !gi.is_empty() && gi == gj {
+                continue;
+            }
+            let mut raw = RawDesktopSettings::default();
+            apply(&steps[j], &mut raw);
+            apply(&steps[i], &mut raw);
+            let err = validate(&raw).unwrap_err();
+            let (code, path, _) = expect(&steps[i]);
+            assert_eq!((err.code, err.path), (code, path), "pair {i},{j}");
+        }
+    }
+}
+
+#[test]
+fn font_group_order() {
+    let mut raw = RawDesktopSettings {
+        font_source: "ttf".into(),
+        font_family: "sans".into(),
+        font_path: Some("bad".into()),
+        ..Default::default()
+    };
+    assert_eq!(validate(&raw).unwrap_err().path, "shell.font.source");
+    raw.font_source = "plan9".into();
+    assert_eq!(validate(&raw).unwrap_err().path, "shell.font.family");
+    raw.font_family = "mono".into();
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::Path, "shell.font.path"));
+    raw.font_path = Some("/lib/font/a.otf".into());
+    raw.font_source = "builtin".into();
+    assert_eq!(validate(&raw).unwrap_err().code, C::FontSource);
+    raw.font_source = "plan9".into();
+    assert_eq!(validate(&raw).unwrap_err().code, C::Path);
+    raw.font_path = Some("/lib/font/mono/regular.font".into());
+    raw.font_size = 18;
+    raw.font_antialias = true;
+    let s = validate(&raw).unwrap();
+    assert_eq!(s.shell.font.source, FontSource::Plan9);
+    assert_eq!(s.shell.font.path.as_deref(), Some("/lib/font/mono/regular.font"));
+    assert_eq!(s.to_raw(), raw);
+}
+
+#[test]
+fn range_boundaries() {
+    type Set = fn(&mut RawDesktopSettings, i64);
+    let cases: &[(Set, i64, i64)] = &[
+        (|r, v| r.theme_border_width = v, 0, 16),
+        (|r, v| r.shadow_offset_x = v, -128, 128),
+        (|r, v| r.shadow_offset_y = v, -128, 128),
+        (|r, v| r.shadow_radius = v, 0, 64),
+        (|r, v| r.shadow_spread = v, 0, 32),
+        (|r, v| r.shadow_opacity = v, 0, 100),
+        (|r, v| r.opacity_focused = v, 0, 100),
+        (|r, v| r.opacity_unfocused = v, 0, 100),
+        (|r, v| r.font_scale = v, 1, 6),
+        (|r, v| r.font_line_spacing = v, 0, 32),
+        (|r, v| r.font_padding = v, 0, 32),
+        (|r, v| r.chord_window_ms = v, 0, 250),
+        (|r, v| r.chord_slop_px = v, 0, 32),
+    ];
+    for (i, (set, lo, hi)) in cases.iter().enumerate() {
+        for (v, ok) in [
+            (*lo, true),
+            (*hi, true),
+            (lo - 1, false),
+            (hi + 1, false),
+            (i64::MIN, false),
+            (i64::MAX, false),
+        ] {
+            let mut raw = RawDesktopSettings::default();
+            set(&mut raw, v);
+            assert_eq!(validate(&raw).is_ok(), ok, "case {i} value {v}");
+        }
+    }
+    for (v, ok) in
+        [(0, true), (1, false), (5, false), (6, true), (96, true), (97, false), (-1, false)]
+    {
+        let raw = RawDesktopSettings { font_size: v, ..Default::default() };
+        assert_eq!(validate(&raw).is_ok(), ok, "size {v}");
+    }
+}
+
+#[test]
+fn scroll_step_union() {
+    let cases = [
+        (RawScrollStep::Int(1), Some(ScrollStep::Lines(1))),
+        (RawScrollStep::Int(i64::MAX), Some(ScrollStep::Lines(i64::MAX as u64))),
+        (RawScrollStep::Int(0), None),
+        (RawScrollStep::Int(-1), None),
+        (RawScrollStep::Int(i64::MIN), None),
+        (RawScrollStep::Str("page".into()), Some(ScrollStep::Page)),
+        (RawScrollStep::Str("Page".into()), None),
+        (RawScrollStep::Str("1".into()), None),
+        (RawScrollStep::Str("".into()), None),
+    ];
+    for (step, want) in cases {
+        let raw = RawDesktopSettings { scroll_lines_per_step: step.clone(), ..Default::default() };
+        match want {
+            Some(w) => {
+                let s = validate(&raw).unwrap();
+                assert_eq!(s.scroll.lines_per_step, w);
+                assert_eq!(s.to_raw().scroll_lines_per_step, step);
+            }
+            None => assert_eq!(validate(&raw).unwrap_err().code, C::Scroll),
+        }
+    }
+}
+
+#[test]
+fn fit_and_preset_spellings() {
+    for fit in ["cover", "fill", "contain", "fit", "stretch", "center", "tile"] {
+        let raw = RawDesktopSettings { background_fit: fit.into(), ..Default::default() };
+        assert_eq!(validate(&raw).unwrap().to_raw().background_fit, fit);
+    }
+    for bad in ["Cover", "", "centre"] {
+        let raw = RawDesktopSettings { background_fit: bad.into(), ..Default::default() };
+        assert_eq!(validate(&raw).unwrap_err().code, C::Fit);
+    }
+    for preset in ["plan9-classic", "dark", "light"] {
+        let raw = RawDesktopSettings { theme_preset: preset.into(), ..Default::default() };
+        assert_eq!(validate(&raw).unwrap().to_raw().theme_preset, preset);
+    }
+    for w in ["normal", "bold"] {
+        let raw = RawDesktopSettings { font_weight: w.into(), ..Default::default() };
+        assert!(validate(&raw).is_ok());
+    }
+}
+
+#[test]
+fn colour_parse_edges() {
+    let ok = [
+        ("#abcdef", Rgba { r: 0xAB, g: 0xCD, b: 0xEF, a: 0xFF }),
+        ("#ABCDEF", Rgba { r: 0xAB, g: 0xCD, b: 0xEF, a: 0xFF }),
+        ("#AbCdEf12", Rgba { r: 0xAB, g: 0xCD, b: 0xEF, a: 0x12 }),
+        ("#00000000", Rgba { r: 0, g: 0, b: 0, a: 0 }),
+        ("#ffffffff", Rgba { r: 255, g: 255, b: 255, a: 255 }),
+    ];
+    for (s, want) in ok {
+        let v = ColorValue::parse(s).unwrap();
+        assert_eq!((v.raw.as_str(), v.rgba), (s, want));
+        assert_eq!(Rgba::parse(s).unwrap(), want);
+    }
+    for bad in [
+        "",
+        "#",
+        "abcdef",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        "#12345g",
+        "##12345",
+        "#+12345",
+        "# 12345",
+        " #123456",
+        "#123456 ",
+        "#ａbcd",
+        "0x123456",
+        "#-1234567",
+    ] {
+        assert!(ColorValue::parse(bad).is_err(), "{bad:?}");
+        let raw = RawDesktopSettings { background_color: Some(bad.into()), ..Default::default() };
+        assert_eq!(validate(&raw).unwrap_err().code, C::Color, "{bad:?}");
+    }
+}
+
+#[test]
+fn colour_spelling_survives() {
+    let mut raw = RawDesktopSettings::default();
+    raw.theme_colors.insert(ColorRole::Cursor, "#ffCA68".into());
+    raw.background_color = Some("#18252d".into());
+    let s = validate(&raw).unwrap();
+    assert_eq!(s.theme.colors[&ColorRole::Cursor].raw, "#ffCA68");
+    assert_eq!(s.to_raw(), raw);
+}
+
+#[test]
+fn guest_paths() {
+    let long_ok = format!("/{}", "a".repeat(1023));
+    let long_bad = format!("/{}", "a".repeat(1024));
+    for p in
+        ["/a", "/lib/wall/shore.png", "/a/.b", "/a/..b", "/a/b.", "/é", "/a#b", "/100%/x", &long_ok]
+    {
+        assert!(validate_guest_path(p), "{p:?}");
+    }
+    for p in [
+        "", "/", "a", "a/b", "//a", "/a/", "/a//b", "/./a", "/a/.", "/a/..", "/../a", "/a\tb",
+        "/a\x7f", "/a\nb", "/a\x00", &long_bad,
+    ] {
+        assert!(!validate_guest_path(p), "{p:?}");
+        let raw =
+            RawDesktopSettings { background_image: Some(p.to_string()), ..Default::default() };
+        assert_eq!(validate(&raw).unwrap_err().code, C::Path, "{p:?}");
+    }
+    let mut font = format!("/{}", "f".repeat(1018));
+    font.push_str(".font");
+    assert_eq!(font.len(), 1024);
+    let raw = RawDesktopSettings {
+        font_source: "plan9".into(),
+        font_path: Some(font),
+        ..Default::default()
+    };
+    assert!(validate(&raw).is_ok());
+}
+
+#[test]
+fn bindings_validate_into_settings() {
+    let raw = RawDesktopSettings {
+        mouse_bindings: vec!["ctrl+right=button2".into(), "left+right=middle".into()],
+        ..Default::default()
+    };
+    let s = validate(&raw).unwrap();
+    assert_eq!(s.mouse.bindings.len(), 2);
+    assert_eq!(s.mouse.bindings[1].raw, "left+right=middle");
+    assert_eq!(s.to_raw(), raw);
+}

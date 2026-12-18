@@ -1,0 +1,18 @@
+[package]
+name = "r9-plumb"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Harvey libplumb in safe Rust: the plumb message format, plumbopen, send and receive"
+
+# A workspace of its own, like r9-9p beside it: the plumber, the plumb
+# command, acme and samterm depend on it by path, and `cargo xtask test`'s
+# test-user leg runs its host tests.
+[workspace]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0

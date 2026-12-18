@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ds = { path = "../ds" }
+
 # SHA-256, the hash under HMAC (RFC 2104) and HKDF (RFC 5869) (CRYP-01).
 # default-features = false keeps the build no_std and free of the std-only
 # conveniences; no feature is enabled by name.  The host build selects the

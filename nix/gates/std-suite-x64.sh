@@ -115,7 +115,8 @@ echo "== programs:     $(grep -c . "$R9_SUITE_PROGRAMS") binaries; the first $(h
 # --- step 3: compose the ISO --------------------------------------------
 
 echo "== step 3/4: composing the ISO (r9's iso-builder: kernel + suite.paq as /boot/bootfs.paq)"
-"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" "$IMAGE_PAQ" bootfs.paq \
+# The expect reads `process N exited: "<status>"`, printed only under debug=proc.
+"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" --append="debug=proc" "$IMAGE_PAQ" bootfs.paq \
 	|| err "iso-builder failed (the kernel/builder contract is r9's; R9_KERNEL_X64_PKG/R9_ISO_BUILDER name this run's inputs)"
 R9_ISO="$TMPD/boot.iso"
 [ -s "$R9_ISO" ] || err "$R9_ISO missing/empty after the iso-builder"

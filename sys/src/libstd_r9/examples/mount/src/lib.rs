@@ -21,11 +21,18 @@
 //! * `-n` mounts with no authentication descriptor; a failure is
 //!   `mount: mount DIR: ERRSTR` with the status `mount`, or `-q`'s
 //!   silence;
-//! * without `-n` the donor calls `fauth(2)`, and r9 has no such syscall:
-//!   the tool reports the kernel's own auth-descriptor refusal, the one
-//!   recorded in [`AUTH_REFUSAL`] — with the status `mount`, or `-q`'s
-//!   silence.  `-k`'s value is held for that call and never printed,
-//!   logged or otherwise used.
+//! * without `-n` the donor's `amount0` tries `fauth(2)` + p9any and falls
+//!   back to no auth for a server that needs none.  r9 has one identity
+//!   authority, the mesh domain: authenticated 9P is `9P2000.aead`, whose
+//!   Noise_IKpsk2 exchange through `/mnt/factotum/rpc` the kernel drives
+//!   itself.  So without `-n` the tool asks for a sealed mount (`MAEAD`,
+//!   `-k`'s value as the key spec `[dom=<d>] [node=<n>]`, the spec operand
+//!   as `aname=`), and falls back to the no-afd mount only on the answers
+//!   in [`PLAIN_FALLBACK`] — the conversation is not a `9P2000.aead`
+//!   server, there is no factotum, or the kernel has no `MAEAD`.  An aead
+//!   server's own refusal (a revoked certificate) is never downgraded, and
+//!   the kernel refuses a plain mount of a network conversation anyway.
+//!   `-k`'s value is never printed or logged.
 //!
 //! The names and the spec are bytes (`OsStr`): a command line that is
 //! not UTF-8 reaches the kernel unchanged and is said back as it came.
@@ -39,8 +46,15 @@ use r9_cmdlib::OsArgParser;
 /// on the error stream before `exits("usage")`.
 pub const USAGE: &str = "usage: mount [-a|-b] [-cnq] [-k keypattern] /srv/service dir [spec]\n";
 
-/// Without `-n`, report the kernel's auth-fd refusal in place of `fauth(2)`.
-pub const AUTH_REFUSAL: &str = "mount: auth fd unsupported this era (D-02)\n";
+/// The kernel's sealed-mount answers that mean the conversation (or the
+/// kernel) is not `9P2000.aead`: the donor's no-auth fallback applies.
+pub const PLAIN_FALLBACK: &[&str] = &[
+    "server answered plain 9P2000",
+    "bad 9P version returned",
+    "already carries a plain 9P session",
+    "no factotum at /mnt/factotum/rpc",
+    "mount: bad flags",
+];
 
 /// The mount flags of the command line, before the kernel's `MountFlags`:
 /// `-b` before, `-a` after, `-c` create, `-C` cache.  A word with none is
@@ -96,6 +110,16 @@ pub trait Sys {
     /// kernel's reason.
     fn open_service(&mut self, service: &OsStr) -> Result<Self::Service, String>;
 
+    /// `mount(2)` with `MAEAD`: the kernel's `9P2000.aead` mount of
+    /// `service` at `dir`, `spec` the key spec and `aname=`.
+    fn mount_sealed(
+        &mut self,
+        service: &Self::Service,
+        dir: &OsStr,
+        flags: Flags,
+        spec: &[u8],
+    ) -> Result<(), String>;
+
     /// `mount(2)` of `service` at `dir`, with no authentication
     /// descriptor and `aname` as the spec; the kernel's or the server's
     /// reason on failure.
@@ -136,7 +160,7 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
     let mut quiet = false;
     let mut noauth = false;
     // Never include the key specification in diagnostics.
-    let mut keyspec: Option<&[u8]> = None;
+    let mut keyspec: &[u8] = b"";
     let mut parser = OsArgParser::new(args);
     while let Some(letter) = parser.next_flag() {
         match letter {
@@ -145,7 +169,7 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
             b'c' => flags.create = true,
             b'C' => flags.cache = true,
             b'k' => match parser.earg() {
-                Ok(value) => keyspec = Some(value),
+                Ok(value) => keyspec = value,
                 Err(_) => return usage(err),
             },
             b'n' => noauth = true,
@@ -172,18 +196,21 @@ pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Sta
             return Status::Open;
         }
     };
-    if !noauth {
-        // The donor's `fauth(2)` has no r9 syscall: the kernel's
-        // own refusal is the recorded answer, and the key stays unused.
-        let _ = keyspec;
-        sys.close(opened);
-        if quiet {
-            return Status::Ok;
+    let mounted = if noauth {
+        sys.mount(&opened, dir, flags, spec)
+    } else {
+        let mut sealed = keyspec.to_vec();
+        if !spec.is_empty() {
+            sealed.extend_from_slice(b" aname=");
+            sealed.extend_from_slice(spec.as_encoded_bytes());
         }
-        let _ = err.write_all(AUTH_REFUSAL.as_bytes());
-        return Status::Mount;
-    }
-    let mounted = sys.mount(&opened, dir, flags, spec);
+        match sys.mount_sealed(&opened, dir, flags, &sealed) {
+            Err(why) if PLAIN_FALLBACK.iter().any(|plain| why.contains(plain)) => {
+                sys.mount(&opened, dir, flags, spec)
+            }
+            other => other,
+        }
+    };
     sys.close(opened);
     match mounted {
         Ok(()) => Status::Ok,
@@ -213,6 +240,13 @@ mod tests {
         opened: Vec<Vec<u8>>,
         /// Every mount the core made: the directory, the flags, the spec.
         mounted: Vec<(Vec<u8>, Flags, Vec<u8>)>,
+        /// Whether the service is a 9P2000.aead server.
+        sealed_accepts: bool,
+        /// What the sealed mount answers when it does not accept: `None` is
+        /// a plain server's answer.
+        sealed_refusal: Option<&'static str>,
+        /// Every sealed mount the core asked for: the directory and spec.
+        sealed: Vec<(Vec<u8>, Vec<u8>)>,
         /// Every service the core closed.
         closed: Vec<Vec<u8>>,
     }
@@ -247,6 +281,23 @@ mod tests {
                 Some(why) => Err(why.to_string()),
                 None => Ok(()),
             }
+        }
+
+        fn mount_sealed(
+            &mut self,
+            _service: &Vec<u8>,
+            dir: &OsStr,
+            _flags: Flags,
+            spec: &[u8],
+        ) -> Result<(), String> {
+            self.sealed.push((dir.as_encoded_bytes().to_vec(), spec.to_vec()));
+            if self.sealed_accepts {
+                return Ok(());
+            }
+            Err(self
+                .sealed_refusal
+                .unwrap_or("devmnt: server answered plain 9P2000 to a 9P2000.aead offer")
+                .to_string())
         }
 
         fn close(&mut self, service: Vec<u8>) {
@@ -312,12 +363,12 @@ mod tests {
             assert_eq!(sys.mounted.len(), 1, "{args:?}");
         }
 
-        // `-n` was the key, not a flag: the auth refusal answers.
+        // `-n` was the key, not a flag: the same no-afd mount is made.
         let mut sys = succeeding();
         let (status, said) = run(&["-k", "-n", "/srv/service", "/mnt"], &mut sys);
-        assert_eq!(status, Status::Mount);
-        assert_eq!(said, AUTH_REFUSAL);
-        assert!(sys.mounted.is_empty());
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.mounted.len(), 1);
 
         // The last argument is a key with nothing to give: the usage.
         let mut sys = succeeding();
@@ -393,18 +444,27 @@ mod tests {
         assert_eq!(said.as_bytes(), USAGE.as_bytes());
     }
 
-    /// Without `-n` the one line is the kernel's own refusal: the service
-    /// opened and nothing mounted.
+    /// Without `-n` the mount is the same no-afd mount (Harvey's fallback for
+    /// a server that needs no auth); no Plan 9 auth protocol is run.
     #[test]
-    fn the_auth_refusal_is_one_line_with_the_kernels_words() {
+    fn without_n_the_mount_is_made_with_no_auth_descriptor() {
         let mut sys = succeeding();
-        let (status, said) = run(&["/srv/service", "/mnt"], &mut sys);
-        assert_eq!(status, Status::Mount);
-        assert_eq!(status.message(), b"mount");
-        assert_eq!(said, AUTH_REFUSAL);
-        assert_eq!(sys.opened, [b"/srv/service".to_vec()], "the service was opened");
-        assert!(sys.mounted.is_empty(), "no mount was attempted");
+        let (status, said) = run(&["/srv/service", "/mnt", "spec"], &mut sys);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(said, "");
+        assert_eq!(sys.mounted, [(b"/mnt".to_vec(), Flags::default(), b"spec".to_vec())]);
         assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
+    }
+
+    /// The kernel's refusal of such a mount (RFNOLEGACY over a legacy
+    /// conversation, a server that wants auth) is the donor's mount line.
+    #[test]
+    fn a_kernel_refusal_without_n_is_the_mount_wording() {
+        let mut sys =
+            Mock { mount_refusal: Some("mount: permission denied: RFNOLEGACY"), ..Mock::default() };
+        let (status, said) = run(&["/srv/legacy", "/mnt"], &mut sys);
+        assert_eq!(status, Status::Mount);
+        assert_eq!(said, "mount: mount /mnt: mount: permission denied: RFNOLEGACY\n");
     }
 
     /// `-k`'s value never reaches any stream: no wording names it, and the
@@ -428,15 +488,14 @@ mod tests {
         assert!(!said.contains(KEY), "`{said}` carries the key");
     }
 
-    /// `-q` swallows the auth refusal: nothing written, empty status.
+    /// `-q` swallows a refused mount without `-n`: nothing written, empty status.
     #[test]
-    fn quiet_silences_the_auth_refusal() {
-        let mut sys = succeeding();
+    fn quiet_silences_a_refused_mount_without_n() {
+        let mut sys = Mock { mount_refusal: Some("authentication required"), ..Mock::default() };
         let (status, said) = run(&["-q", "/srv/service", "/mnt"], &mut sys);
         assert_eq!(status, Status::Ok);
         assert_eq!(status.message(), b"");
         assert_eq!(said, "");
-        assert!(sys.mounted.is_empty());
         assert_eq!(sys.closed, [b"/srv/service".to_vec()]);
     }
 
@@ -531,5 +590,49 @@ mod tests {
         let status = super::run(&[service.clone(), dir], &mut sys, &mut err);
         assert_eq!(status, Status::Open);
         assert_eq!(err, b"mount: can't open /srv/s\xffrvic\xfe: does not exist\n");
+    }
+
+    /// Without `-n` the sealed mount is tried first: the key spec, then the
+    /// spec operand as `aname=`; a sealed success makes no plain mount.
+    #[test]
+    fn without_n_the_sealed_mount_comes_first() {
+        let mut sys = Mock { sealed_accepts: true, ..Mock::default() };
+        let args = ["-k", "dom=mesh node=0a1b", "/srv/service", "/mnt", "/usr"];
+        assert_eq!(run(&args, &mut sys).0, Status::Ok);
+        assert_eq!(sys.sealed, [(b"/mnt".to_vec(), b"dom=mesh node=0a1b aname=/usr".to_vec())]);
+        assert!(sys.mounted.is_empty(), "no plain mount after a sealed one");
+
+        let mut sys = Mock::default();
+        assert_eq!(run(&["-n", "-k", "dom=mesh", "/srv/service", "/mnt"], &mut sys).0, Status::Ok);
+        assert!(sys.sealed.is_empty(), "-n never tries the sealed mount");
+        assert_eq!(sys.mounted.len(), 1);
+    }
+
+    /// A conversation that is not 9P2000.aead (or a kernel without
+    /// `MAEAD`) falls back to the no-afd mount, the donor's `amount0`.
+    #[test]
+    fn a_plain_server_or_old_kernel_falls_back_to_the_no_afd_mount() {
+        for why in [
+            "devmnt: server answered plain 9P2000 to a 9P2000.aead offer",
+            "mount: no factotum at /mnt/factotum/rpc",
+            "mount: fd already carries a plain 9P session",
+            "mount: bad flags",
+        ] {
+            let mut sys = Mock { sealed_refusal: Some(why), ..Mock::default() };
+            let (status, said) = run(&["/srv/service", "/mnt", "spec"], &mut sys);
+            assert_eq!((status, said.as_str()), (Status::Ok, ""), "{why}");
+            assert_eq!(sys.sealed.len(), 1, "{why}");
+            assert_eq!(sys.mounted, [(b"/mnt".to_vec(), Flags::default(), b"spec".to_vec())], "{why}");
+        }
+    }
+
+    /// An aead server's own refusal is never downgraded to a plain mount.
+    #[test]
+    fn an_aead_refusal_is_not_downgraded() {
+        let mut sys = Mock { sealed_refusal: Some("aead: factotum exchange refused"), ..Mock::default() };
+        let (status, said) = run(&["/srv/service", "/mnt"], &mut sys);
+        assert_eq!(status, Status::Mount);
+        assert_eq!(said, "mount: mount /mnt: aead: factotum exchange refused\n");
+        assert!(sys.mounted.is_empty(), "no plain mount after an aead refusal");
     }
 }

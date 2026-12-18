@@ -40,6 +40,8 @@ use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
 use crate::Result;
 
+mod certified;
+
 /// Default shared secret for the fixed test exchange.
 const SEAM_SECRET: [u8; 32] = [0x5a; 32];
 
@@ -294,6 +296,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let mut words = text.split_whitespace();
     let verb = words.next().ok_or("mesh: empty ctl")?;
     match verb {
+        "export-v2" | "mount-v2" => certified::control(verb, words)?,
         "export" => {
             let port = parse_u16(words.next().ok_or("mesh: export needs a port")?)?;
             let auth = match words.next() {
@@ -638,6 +641,14 @@ impl Drop for ChanRead {
 }
 
 impl MntIo for ChanRead {
+    fn supports_readv(&self) -> bool {
+        crate::devip::is_tcp_data(&self.c)
+    }
+
+    fn readv_deadline(&mut self, bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<u64> {
+        crate::devip::readv_deadline(&self.c, bufs, timeout_ms)
+    }
+
     fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
         Err("mesh: the read half never writes")
     }
@@ -720,7 +731,10 @@ static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 /// One live outbound mount, addressable by the `rebind` ctl verb.
 struct MountRecord {
     id: u32,
-    mnt: Arc<Mnt>,
+    mnt: alloc::sync::Weak<Mnt>,
+    /// The `#m/ctl mount` record owns its session; an `MAEAD` mount's lives
+    /// with its name-space entries and its fd.
+    _held: Option<Arc<Mnt>>,
     root_fid: u32,
     auth: AuthMode,
     ip: Vec<u8>,
@@ -944,8 +958,26 @@ impl FactotumRpc {
         })
     }
 
+    /// The `start` line; an empty `dom` is left out so factotum chooses its
+    /// one `mesh_id` domain (or refuses).
+    fn start_line(&self, role: Role) -> Vec<u8> {
+        let mut start = b"start proto=noise_ik role=".to_vec();
+        start.extend_from_slice(if role == Role::Client { b"client" } else { b"server" });
+        if !self.dom.is_empty() {
+            start.extend_from_slice(b" dom=");
+            start.extend_from_slice(&self.dom);
+        }
+        if role == Role::Client && !self.node.is_empty() {
+            start.extend_from_slice(b" node=");
+            start.extend_from_slice(&self.node);
+        }
+        start
+    }
+
     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
-        crate::devmnt::write(&mut self.chan, line, 0)?;
+        if crate::devmnt::write(&mut self.chan, line, 0)? != line.len() as u64 {
+            return Err("mesh: short factotum request");
+        }
         // Heap, not stack: the factotum begin/exchange runs on the deep
         // ctl-write and mount call chains, where 4 KiB more kstack overruns.
         let mut buf = alloc::vec![0u8; 4096];
@@ -987,14 +1019,7 @@ impl FactotumRpcChan for FactotumRpc {
         // A second `start` is a new exchange: the cached secret belongs to
         // the previous one and must never be returned for the new transcript.
         self.secret = None;
-        let mut start = b"start proto=noise_ik role=".to_vec();
-        start.extend_from_slice(if role == Role::Client { b"client" } else { b"server" });
-        start.extend_from_slice(b" dom=");
-        start.extend_from_slice(&self.dom);
-        if role == Role::Client && !self.node.is_empty() {
-            start.extend_from_slice(b" node=");
-            start.extend_from_slice(&self.node);
-        }
+        let start = self.start_line(role);
         let reply = self.req(&start).map_err(|_| MntAuthError::Protocol)?;
         if reply != b"ok" {
             return Err(MntAuthError::Protocol);
@@ -1155,7 +1180,7 @@ fn serve_with(
                 let mut peers = PEER_SESSIONS.lock(&node);
                 if let Some(existing) = peers.get(&peer).cloned() {
                     let node = LockNode::new();
-                    existing.lock(&node).adopt_transport(session);
+                    existing.lock(&node).adopt_transport(session)?;
                     existing
                 } else {
                     session.set_peer(Some(peer), cap);
@@ -1387,7 +1412,8 @@ fn rebind_transport(id: u32, auth: AuthMode, io_r: Box<dyn MntIo>, io_w: Box<dyn
     let mnt = {
         let node = LockNode::new();
         let mounts = MOUNTS.lock(&node);
-        Arc::clone(&mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?.mnt)
+        let record = mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?;
+        record.mnt.upgrade().ok_or("mesh: mount is gone")?
     };
     match auth {
         AuthMode::Seam(secret) => crate::aead_loop::rebind_mount(&mnt, io_r, io_w, 0, secret)?,
@@ -1489,7 +1515,7 @@ fn mount_endpoint(conn: u32) -> Option<(Arc<Mnt>, u32)> {
         .lock(&node)
         .iter()
         .find(|record| record.id == conn)
-        .map(|record| (Arc::clone(&record.mnt), record.root_fid))
+        .and_then(|record| Some((record.mnt.upgrade()?, record.root_fid)))
 }
 
 /// The ring's connection data path: the mount root's 9P reads/writes.
@@ -1525,6 +1551,159 @@ impl RingIo for MountRingIo {
     }
 }
 
+// ---------------------------------------------------------------------------
+// mount(2) with MAEAD: the same client bootstrap over a caller's fd
+// ---------------------------------------------------------------------------
+
+/// The factotum RPC file an `MAEAD` mount speaks to, in the caller's name space.
+pub const FACTOTUM_RPC: &[u8] = b"/mnt/factotum/rpc";
+
+/// An `MAEAD` mount's spec: `[dom=<d>] [node=<n>] [aname=<a>]`.  An empty
+/// `dom` leaves the choice to factotum (its one `mesh_id` domain, or refusal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AeadSpec {
+    /// The mesh domain factotum selects the `mesh_id` key by.
+    pub dom: Vec<u8>,
+    /// The responder's node id, selecting its `mesh_peer` key.
+    pub node: Vec<u8>,
+    /// The Tattach aname sent once the session is sealed.
+    pub aname: Vec<u8>,
+}
+
+fn attr_value_ok(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Parse an `MAEAD` spec; only `dom`, `node` and `aname` are accepted.
+pub fn parse_aead_spec(spec: &[u8]) -> Result<AeadSpec> {
+    let text = core::str::from_utf8(spec).map_err(|_| "mount: aead spec is not utf-8")?;
+    let mut dom = None;
+    let mut node = None;
+    let mut aname = None;
+    for word in text.split_whitespace() {
+        let (key, value) = word.split_once('=').ok_or("mount: aead spec wants attr=value")?;
+        let slot = match key {
+            "dom" => &mut dom,
+            "node" => &mut node,
+            "aname" => &mut aname,
+            _ => return Err("mount: unknown aead spec attribute"),
+        };
+        if slot.is_some() {
+            return Err("mount: repeated aead spec attribute");
+        }
+        if key != "aname" && !attr_value_ok(value) {
+            return Err("mount: bad aead spec value");
+        }
+        *slot = Some(value.as_bytes().to_vec());
+    }
+    Ok(AeadSpec {
+        dom: dom.unwrap_or_default(),
+        node: node.unwrap_or_default(),
+        aname: aname.unwrap_or_default(),
+    })
+}
+
+/// Open the caller's factotum RPC file for an `MAEAD` mount.
+pub fn open_factotum_rpc(slash: &Chan, dot: &Chan, pg: &Arc<Lock<Pgrp>>) -> Result<Chan> {
+    let c = crate::namec::namec(FACTOTUM_RPC, slash, dot, pg, NamecMode::Open)
+        .map_err(|_| "mount: no factotum at /mnt/factotum/rpc")?;
+    crate::namec::open_chan(&c, ORDWR)
+}
+
+/// The raw halves and factotum conversation a fresh `MAEAD` bootstrap runs on.
+pub(crate) type AeadConnect = (Box<dyn MntIo>, Box<dyn MntIo>, Box<dyn FactotumRpcChan>);
+
+/// `mount(2)`'s `MAEAD` leg: the sealed session for `chan` (reused when the
+/// fd already carries one, refused when it carries a plain one, otherwise
+/// a Noise bootstrap with a kernel-held factotum conversation, parked on the
+/// fd), then the sealed Tattach, registered in `#m`'s mount table.
+pub fn aead_mount<F>(chan: &mut Chan, spec: &AeadSpec, open_rpc: F) -> Result<Chan>
+where
+    F: FnOnce() -> Result<Chan>,
+{
+    if chan.mnt.is_none() && chan.dev == crate::dat::DEV_PIPE && let Some(pipe) = &chan.pipe {
+        chan.mnt = crate::devpipe::shared_mnt_session(pipe, chan.qid.path);
+    }
+    if chan.mnt.is_none() {
+        if !matches!(chan.dev, crate::dat::DEV_PIPE | crate::dat::DEV_SSL | crate::dat::DEV_IP) {
+            return Err("mount: fd is not a 9P connection");
+        }
+        if chan.mode & OMASK != ORDWR {
+            return Err("mount: fd is not open for read+write");
+        }
+    }
+    let is_ip = chan.dev == crate::dat::DEV_IP;
+    let mnt = aead_session(chan.mnt.clone(), is_ip, || {
+        let rpc = FactotumRpc::from_chan(open_rpc()?, spec.dom.clone(), spec.node.clone())?;
+        let io_r: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
+        let io_w: Box<dyn MntIo> = Box::new(ChanIo { chan: chan.dup() });
+        Ok((io_r, io_w, Box::new(rpc) as Box<dyn FactotumRpcChan>))
+    })?;
+    if chan.mnt.is_none() {
+        if let Some(pipe) = &chan.pipe {
+            crate::devpipe::set_shared_mnt_session(pipe, chan.qid.path, Arc::clone(&mnt));
+        }
+        chan.mnt = Some(Arc::clone(&mnt));
+    }
+    aead_attach(&mnt, spec)
+}
+
+/// The session step of [`aead_mount`], over any transport (the host tests'
+/// in-memory link).
+pub(crate) fn aead_session<F>(parked: Option<Arc<Mnt>>, is_ip: bool, connect: F) -> Result<Arc<Mnt>>
+where
+    F: FnOnce() -> Result<AeadConnect>,
+{
+    if let Some(mnt) = parked {
+        if mnt.sealed_transport().is_none() {
+            return Err("mount: fd already carries a plain 9P session");
+        }
+        return Ok(mnt);
+    }
+    let (io_r, io_w, factotum) = connect()?;
+    let mnt = crate::aead_loop::finish_mount_noise(io_r, io_w, 0, factotum)?;
+    if is_ip {
+        mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
+    }
+    Ok(mnt)
+}
+
+/// The sealed Tattach of [`aead_mount`]; the session joins `MOUNTS` once,
+/// weakly held, so `#m/status` counts it and `rebind <id> <fd>` can move it.
+pub(crate) fn aead_attach(mnt: &Arc<Mnt>, spec: &AeadSpec) -> Result<Chan> {
+    let root = crate::devmnt::attach(mnt, &spec.aname)?;
+    let root_fid = root.mnt_fid_value().unwrap_or(0);
+    let node = LockNode::new();
+    let mut mounts = MOUNTS.lock(&node);
+    mounts.retain(|record| record.mnt.strong_count() > 0);
+    if mounts.iter().any(|record| core::ptr::eq(record.mnt.as_ptr(), Arc::as_ptr(mnt))) {
+        return Ok(root);
+    }
+    mounts.push(MountRecord {
+        id: NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel),
+        mnt: Arc::downgrade(mnt),
+        _held: None,
+        root_fid,
+        auth: AuthMode::Factotum {
+            path: FACTOTUM_RPC.to_vec(),
+            dom: spec.dom.clone(),
+            node: spec.node.clone(),
+        },
+        ip: Vec::new(),
+        port: 0,
+    });
+    drop(mounts);
+    let node = LockNode::new();
+    STATUS.lock(&node).mounts += 1;
+    Ok(root)
+}
+
+#[cfg(test)]
+pub(crate) fn registered_count(mnt: &Arc<Mnt>) -> usize {
+    let node = LockNode::new();
+    MOUNTS.lock(&node).iter().filter(|record| core::ptr::eq(record.mnt.as_ptr(), Arc::as_ptr(mnt))).count()
+}
+
 fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
     let (io_r, io_w) = dial(ip, port)?;
@@ -1536,11 +1715,16 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         }
     };
     mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
-    let mut root = crate::devmnt::attach(&mnt, b"")?;
+    let root = crate::devmnt::attach(&mnt, b"")?;
     let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
     // The ring target: the mount root, opened once for the consumer.
     let _ = mnt.open(root_fid, crate::dat::ORDWR as u8);
+    bind_root(root, at)?;
+    record_mount(mnt, root_fid, auth, ip, port);
+    Ok(())
+}
 
+fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
     let hooks = ns_hooks()?;
     let pg = (hooks.pgrp)().ok_or("mesh: mount from a context with no pgrp")?;
     let slash = (hooks.slash)().ok_or("mesh: mount from a context with no namespace")?;
@@ -1570,12 +1754,17 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         let node = LockNode::new();
         STATUS.lock(&node).mounts += 1;
     }
+    Ok(())
+}
+
+fn record_mount(mnt: Arc<Mnt>, root_fid: u32, auth: AuthMode, ip: &str, port: u16) {
     let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel);
     {
         let node = LockNode::new();
         MOUNTS.lock(&node).push(MountRecord {
             id,
-            mnt,
+            mnt: Arc::downgrade(&mnt),
+            _held: Some(mnt),
             root_fid,
             auth,
             ip: ip.as_bytes().to_vec(),
@@ -1583,7 +1772,6 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         });
     }
     note("mounted", "sealed mount bound");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1635,6 +1823,74 @@ mod tests {
             rebind_connection_fd(1, 3).err().as_deref(),
             Some("mesh: rebind fd must be open ORDWR")
         );
+    }
+
+    #[test]
+    fn aead_spec_takes_dom_node_and_aname_only() {
+        let spec = parse_aead_spec(b"dom=mesh node=0a1b aname=/usr/glenda").expect("parses");
+        assert_eq!(spec.dom, b"mesh");
+        assert_eq!(spec.node, b"0a1b");
+        assert_eq!(spec.aname, b"/usr/glenda");
+        let spec = parse_aead_spec(b"  dom=r9.example  ").expect("dom alone");
+        assert!(spec.node.is_empty() && spec.aname.is_empty());
+        let spec = parse_aead_spec(b"node=0a").expect("no dom: factotum chooses");
+        assert!(spec.dom.is_empty());
+        assert_eq!(parse_aead_spec(b"").expect("empty spec").dom, b"");
+        for (bad, why) in [
+            (&b"dom=mesh role=server"[..], "mount: unknown aead spec attribute"),
+            (b"dom=mesh !priv=00", "mount: unknown aead spec attribute"),
+            (b"dom=mesh dom=other", "mount: repeated aead spec attribute"),
+            (b"dom=me'sh", "mount: bad aead spec value"),
+            (b"dom=", "mount: bad aead spec value"),
+            (b"mesh", "mount: aead spec wants attr=value"),
+        ] {
+            assert_eq!(parse_aead_spec(bad).err(), Some(why), "{:?}", core::str::from_utf8(bad));
+        }
+    }
+
+    #[test]
+    fn aead_mount_refuses_a_non_stream_or_unopened_fd_before_factotum() {
+        let qid = Qid { path: 1, vers: 0, typ: 0 };
+        let spec = parse_aead_spec(b"dom=mesh").expect("spec");
+        let asked = core::cell::Cell::new(false);
+        let mut root = Chan::new(crate::dat::DEV_ROOT, qid, ORDWR);
+        let refused = aead_mount(&mut root, &spec, || {
+            asked.set(true);
+            Err("factotum asked")
+        });
+        assert_eq!(refused.err(), Some("mount: fd is not a 9P connection"));
+        let mut ip = Chan::new(crate::dat::DEV_IP, qid, OREAD);
+        let refused = aead_mount(&mut ip, &spec, || {
+            asked.set(true);
+            Err("factotum asked")
+        });
+        assert_eq!(refused.err(), Some("mount: fd is not open for read+write"));
+        assert!(!asked.get(), "factotum is not opened for a refused fd");
+    }
+
+    #[test]
+    fn aead_mount_surfaces_a_missing_factotum_and_parks_nothing() {
+        let qid = Qid { path: 1, vers: 0, typ: 0 };
+        let spec = parse_aead_spec(b"").expect("spec");
+        let mut ip = Chan::new(crate::dat::DEV_IP, qid, ORDWR);
+        let refused = aead_mount(&mut ip, &spec, || Err("mount: no factotum at /mnt/factotum/rpc"));
+        assert_eq!(refused.err(), Some("mount: no factotum at /mnt/factotum/rpc"));
+        assert!(ip.mnt_session().is_none());
+    }
+
+    #[test]
+    fn factotum_start_omits_an_empty_domain_for_factotum_to_choose() {
+        let qid = Qid { path: 1, vers: 0, typ: 0 };
+        let rpc = |dom: &[u8], node: &[u8]| {
+            FactotumRpc::from_chan(Chan::new(DEV_MNT, qid, ORDWR), dom.to_vec(), node.to_vec())
+                .expect("rpc")
+        };
+        assert_eq!(rpc(b"", b"").start_line(Role::Client), b"start proto=noise_ik role=client");
+        assert_eq!(
+            rpc(b"mesh", b"0a").start_line(Role::Client),
+            b"start proto=noise_ik role=client dom=mesh node=0a"
+        );
+        assert_eq!(rpc(b"mesh", b"0a").start_line(Role::Server), b"start proto=noise_ik role=server dom=mesh");
     }
 
     #[test]

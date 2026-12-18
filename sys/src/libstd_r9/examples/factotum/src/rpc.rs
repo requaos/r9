@@ -1,6 +1,11 @@
 //! Factotum RPC and `ctl` command handlers (`factotum/rpc.c` and `log.c`).
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+// Shared with meshsession and the in-process login driver.
+pub use r9_identity_transport as segments;
+use segments::{Body, Kind, Part, Parts};
 
 use r9_cmdlib::quote;
 
@@ -9,13 +14,12 @@ use crate::cap;
 use crate::env::Env;
 use crate::keyring::{FindKeyResult, KeyQuery, KeyRing, zeroize_bytes};
 use crate::proto::{
-    ALL_PROTOS, E_TOOLARGE, ProtoKind, ProtoState, proto_init, proto_read, proto_write,
-    with_proto_prefix,
+    E_TOOLARGE, ProtoKind, ProtoState, proto_init, proto_read, proto_write, with_proto_prefix,
 };
 use crate::wire::AuthInfo;
 
 /// Maximum single write to `/mnt/factotum/rpc` (`Maxrpc`, `dat.h:17`).
-pub const MAX_RPC: usize = 4096;
+pub const MAX_RPC: usize = segments::MAX_RPC;
 
 /// Minimum read size on `/mnt/factotum/rpc` (`rpc.c:248`).
 pub const MIN_RPC_READ: usize = 64;
@@ -56,6 +60,7 @@ impl RpcOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RpcVerb {
     Unknown,
+    Segmented,
     Authinfo,
     Read,
     Start,
@@ -130,6 +135,8 @@ pub struct CoreCtx<'a, E: Env> {
     pub owner: &'a str,
     pub askforkeys: bool,
     pub sflag: bool,
+    /// `factotum -L`: the p9sk1/p9any ticket line may run.
+    pub legacy: bool,
     pub debug: &'a mut bool,
     pub seqnum: &'a mut u32,
     pub log: &'a mut LogBuf,
@@ -193,6 +200,130 @@ impl<E: Env> CoreCtx<'_, E> {
     }
 }
 
+/// Explicit protocol installation. Only a verifier may supply a successful
+/// result. The callback runs once, after the complete peer message arrives.
+pub type SegmentStart<E> =
+    fn(&mut CoreCtx<'_, E>, &str, SegmentRole, &str) -> Result<Protocol, String>;
+pub type ClientFinish = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, String> + Send>;
+pub type ServerFinish = Box<dyn FnOnce(&[u8]) -> Result<(Vec<u8>, Vec<u8>), String> + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SegmentRole {
+    Client,
+    Server,
+}
+
+pub enum Protocol {
+    Client { msg1: Vec<u8>, finish: ClientFinish },
+    Server(ServerFinish),
+}
+
+struct Transfer {
+    deadline: Instant,
+    input: Parts,
+    protocol: Option<Protocol>,
+    output: VecDeque<Body>,
+    sent: usize,
+}
+
+impl core::fmt::Debug for Transfer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Transfer(..)")
+    }
+}
+
+impl Transfer {
+    fn start<E: Env>(
+        ctx: &mut CoreCtx<'_, E>,
+        user: &str,
+        request: &[u8],
+        start: Option<SegmentStart<E>>,
+    ) -> Result<Self, String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let line = std::str::from_utf8(request).map_err(|_| "invalid start2")?;
+        let args = line.strip_prefix("start2 proto=noise_ik role=").ok_or("expected start2")?;
+        let (role, params) = args.split_once(' ').ok_or("missing start2 parameters")?;
+        let role = match role {
+            "client" => SegmentRole::Client,
+            "server" => SegmentRole::Server,
+            _ => return Err("invalid start2 role".into()),
+        };
+        if params.bytes().any(|b| b.is_ascii_control()) {
+            return Err("invalid start2 parameters".into());
+        }
+        let mut protocol = start.ok_or("segmented noise_ik unavailable")?(ctx, user, role, params)?;
+        let mut output = VecDeque::new();
+        let kind = match (&mut protocol, role) {
+            (Protocol::Client { msg1, .. }, SegmentRole::Client) => {
+                output.push_back(Body::new(Kind::Msg1, std::mem::take(msg1))?);
+                Kind::Msg2
+            }
+            (Protocol::Server(_), SegmentRole::Server) => Kind::Msg1,
+            _ => return Err("wrong start2 role".into()),
+        };
+        Ok(Self {
+            deadline,
+            input: Parts::new(Part::Request, kind),
+            protocol: Some(protocol),
+            output,
+            sent: 0,
+        })
+    }
+
+    fn step(&mut self, request: &[u8], out: &mut [u8]) -> Result<usize, String> {
+        if Instant::now() >= self.deadline {
+            return Err("segmented RPC expired".into());
+        }
+        if let Some(body) = self.output.front() {
+            if request != b"read" {
+                return Err("expected segmented read".into());
+            }
+            let (size, n) = Part::Reply.encode(body, self.sent, out)?;
+            self.sent += n;
+            if self.sent == body.len() {
+                self.sent = 0;
+                self.output.pop_front();
+            }
+            return Ok(size);
+        }
+        if let Some(peer) = self.input.push(request)? {
+            match self.protocol.take().ok_or("closed segmented RPC")? {
+                Protocol::Client { finish, .. } => {
+                    self.output.push_back(Body::new(Kind::ClientDone, finish(&peer)?)?);
+                }
+                Protocol::Server(finish) => {
+                    let (msg2, done) = finish(&peer)?;
+                    let done = Body::new(Kind::ServerDone, done)?;
+                    self.output.push_back(Body::new(Kind::Msg2, msg2)?);
+                    self.output.push_back(done);
+                }
+            }
+        }
+        out[..2].copy_from_slice(b"ok");
+        Ok(2)
+    }
+}
+
+#[test]
+fn expired_partial_rpc_drops_state_and_forbids_restart() {
+    let mut state = FsState::new("test".into());
+    state.rpc_verb = RpcVerb::Segmented;
+    state.phase = Phase::Proto(0);
+    let mut input = Parts::new(Part::Request, Kind::Msg1);
+    assert!(input.push(b"part \xc0\x01\0\0\0\0\0\0a").unwrap().is_none());
+    state.transfer = Some(Box::new(Transfer {
+        deadline: Instant::now(),
+        input,
+        protocol: Some(Protocol::Server(Box::new(|_| panic!()))),
+        output: VecDeque::new(),
+        sent: 0,
+    }));
+    assert!(rpc_write(&mut state, b"part \xc0\x01\0\0\x01\0\0\0b").is_err());
+    assert!(state.transfer.is_none());
+    assert_eq!(state.phase, Phase::Broken);
+    assert!(rpc_write(&mut state, b"start proto=noise_ik").is_err());
+}
+
 /// Per-open-fid state (`struct Fsstate`, `factotum/dat.h:46-75`).
 #[derive(Debug)]
 pub struct FsState {
@@ -202,6 +333,7 @@ pub struct FsState {
     pending: bool,
     rpc_verb: RpcVerb,
     rpc_arg: Vec<u8>,
+    transfer: Option<Box<Transfer>>,
     pub err: String,
     pub keyinfo: String,
     pub phase: Phase,
@@ -222,6 +354,7 @@ impl FsState {
             pending: false,
             rpc_verb: RpcVerb::Unknown,
             rpc_arg: Vec::new(),
+            transfer: None,
             err: "factotum/fs.c no error".to_string(),
             keyinfo: String::new(),
             phase: Phase::Notstarted,
@@ -247,6 +380,16 @@ impl FsState {
                 .as_ref()
                 .and_then(|p| p.phase_name(n))
                 .map_or_else(|| n.to_string(), str::to_string),
+        }
+    }
+
+    pub fn abort_segments(&mut self) {
+        if self.rpc_verb == RpcVerb::Segmented {
+            self.phase = Phase::Broken;
+            self.transfer = None;
+            self.pending = false;
+            zeroize_bytes(&mut self.rpc_arg);
+            self.rpc_arg.clear();
         }
     }
 
@@ -280,10 +423,27 @@ impl FsState {
 /// Handle a `Twrite` to `/mnt/factotum/rpc` (`rpc.c:70-98`).
 pub fn rpc_write(fss: &mut FsState, data: &[u8]) -> Result<u32, String> {
     if data.len() >= MAX_RPC {
+        fss.abort_segments();
         return Err(E_TOOLARGE.to_string());
     }
     if fss.pending {
+        fss.abort_segments();
         return Err("rpc already pending; read to clear".to_string());
+    }
+    if fss.rpc_verb == RpcVerb::Segmented || data.starts_with(b"start2 ") {
+        if fss.rpc_verb != RpcVerb::Segmented && fss.phase != Phase::Notstarted {
+            return Err("start2 requires a fresh fid".into());
+        }
+        fss.rpc_verb = RpcVerb::Segmented;
+        if matches!(fss.phase, Phase::Broken | Phase::Established)
+            || fss.transfer.as_ref().is_some_and(|t| Instant::now() >= t.deadline)
+        {
+            fss.abort_segments();
+            return Err("closed segmented RPC".into());
+        }
+        fss.rpc_arg = data.to_vec();
+        fss.pending = true;
+        return Ok(data.len() as u32);
     }
     match data.iter().position(|&b| b == b' ') {
         Some(sp) => {
@@ -356,19 +516,84 @@ fn rdwr_check(fss: &mut FsState, out: &mut [u8]) -> Option<Result<usize, String>
     }
 }
 
+/// In-process certified Noise, using the same explicit callback as `FactotumFs::with_noise_v2`.
+pub fn local_noise_v2<E: crate::proto::noise_ik_v2::Provider>(
+    ctx: &mut CoreCtx<'_, E>,
+    user: String,
+) -> segments::Rpc<impl FnMut(&[u8]) -> Result<Vec<u8>, String>> {
+    local_segments(ctx, user, crate::proto::noise_ik_v2::start)
+}
+
+/// In-process login uses the same write/read path as a mounted RPC file.
+pub fn local_segments<E: Env>(
+    ctx: &mut CoreCtx<'_, E>,
+    user: String,
+    start: SegmentStart<E>,
+) -> segments::Rpc<impl FnMut(&[u8]) -> Result<Vec<u8>, String>> {
+    let mut state = FsState::new(user);
+    segments::Rpc::new(
+        move |request: &[u8]| {
+            rpc_write(&mut state, request)?;
+            let mut reply = vec![0; MAX_RPC];
+            let n = rpc_read_with(&mut state, ctx, &mut reply, Some(start))?;
+            reply.truncate(n);
+            Ok(reply)
+        },
+        MAX_RPC,
+    )
+    .expect("MAX_RPC fits the minimum read")
+}
+
 /// Handle a `Tread` from `/mnt/factotum/rpc` (`rpc.c:238-359`).
 pub fn rpc_read<E: Env>(
     fss: &mut FsState,
     ctx: &mut CoreCtx<'_, E>,
     out: &mut [u8],
 ) -> Result<usize, String> {
+    rpc_read_with(fss, ctx, out, None)
+}
+
+pub fn rpc_read_with<E: Env>(
+    fss: &mut FsState,
+    ctx: &mut CoreCtx<'_, E>,
+    out: &mut [u8],
+    start: Option<SegmentStart<E>>,
+) -> Result<usize, String> {
     if out.len() < MIN_RPC_READ {
+        fss.abort_segments();
         return Err("rpc read too small".to_string());
     }
     if !fss.pending {
+        fss.abort_segments();
         return Err("no rpc pending".to_string());
     }
     match fss.rpc_verb {
+        RpcVerb::Segmented => {
+            fss.pending = false;
+            let result = if let Some(t) = &mut fss.transfer {
+                t.step(&fss.rpc_arg, out)
+            } else {
+                Transfer::start(ctx, &fss.sysuser, &fss.rpc_arg, start).map(|t| {
+                    fss.phase = Phase::Proto(0);
+                    fss.transfer = Some(Box::new(t));
+                    out[..2].copy_from_slice(b"ok");
+                    2
+                })
+            };
+            zeroize_bytes(&mut fss.rpc_arg);
+            fss.rpc_arg.clear();
+            if result.is_err() || fss.transfer.as_ref().is_none_or(|t| Instant::now() >= t.deadline)
+            {
+                fss.abort_segments();
+                zeroize_bytes(out);
+                return Err("segmented RPC failed".into());
+            }
+            if fss.transfer.as_ref().is_some_and(|t| t.protocol.is_none() && t.output.is_empty()) {
+                fss.transfer = None;
+                fss.phase = Phase::Established;
+            }
+            result
+        }
         RpcVerb::Unknown => ret_string(fss, out, "error unknown verb"),
         RpcVerb::Start => {
             if fss.phase != Phase::Notstarted {
@@ -393,6 +618,10 @@ pub fn rpc_read<E: Env>(
                 let msg = format!("error unknown protocol {}", quote(&proto_name));
                 return ret_string(fss, out, &msg);
             };
+            if proto.is_legacy() && !ctx.legacy {
+                let msg = format!("error {}", crate::proto::legacy_refusal(proto));
+                return ret_string(fss, out, &msg);
+            }
             fss.attr = attr;
             fss.proto = Some(proto);
             *ctx.seqnum = ctx.seqnum.wrapping_add(1);
@@ -540,6 +769,11 @@ pub fn ctl_write<E: Env>(
             if protos.is_empty() {
                 return Err("key without protos".to_string());
             }
+            if let [only] = protos.as_slice()
+                && crate::meshkey::wants(&only.val, &pubattr, &privattr)
+            {
+                return crate::meshkey::ctl_key(ctx, pubattr, privattr);
+            }
             let mut last_err: Option<String> = None;
             for pa in protos {
                 let Some(proto) = ProtoKind::from_name(&pa.val) else {
@@ -560,6 +794,22 @@ pub fn ctl_write<E: Env>(
                 None => Ok(()),
             }
         }
+        "unlock" => {
+            let mut attr = AttrList::parse(rest);
+            let path = attr.find_val("vault").ok_or("unlock: no vault=")?.to_string();
+            let result = match attr.find_val("!passphrase") {
+                Some(pass) => {
+                    let user = attr.find_val("user").map(str::to_string);
+                    crate::vault::unlock(ctx, &path, pass.as_bytes(), user.as_deref()).map(|_| ())
+                }
+                None => Err("unlock: no !passphrase=".to_string()),
+            };
+            for a in attr.0.iter_mut() {
+                crate::keyring::zeroize_string(&mut a.val);
+            }
+            result
+        }
+        "seal" => crate::meshkey::ctl_seal(ctx, rest),
         _ => Err("unknown verb".to_string()),
     }
 }
@@ -602,10 +852,12 @@ pub fn read_key_list(
 }
 
 /// Fill `out` with protocol names starting at `fss.listoff` (`fs.c:484-496`).
-pub fn read_proto_list(fss: &mut FsState, out: &mut [u8]) -> usize {
+/// Without `legacy` the ticket line is not listed.
+pub fn read_proto_list(fss: &mut FsState, out: &mut [u8], legacy: bool) -> usize {
+    let protos: Vec<ProtoKind> = crate::proto::listed_protos(legacy).collect();
     let mut written = 0usize;
-    while fss.listoff < ALL_PROTOS.len() {
-        let name = ALL_PROTOS[fss.listoff].name().as_bytes();
+    while fss.listoff < protos.len() {
+        let name = protos[fss.listoff].name().as_bytes();
         let need = name.len() + 1;
         if need > out.len() - written {
             break;

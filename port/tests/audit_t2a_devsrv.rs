@@ -66,8 +66,8 @@ fn devsrv_write_fd_overflow_returns_err() {
     // 20 digits == 2^64 < 32-byte limit: wraps to fd 0 without checked arithmetic
     // (or panics with overflow checks enabled).
     let res = devsrv::write(&mut svc, b"18446744073709551616", u64::MAX);
-    let old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
-    for c in old_table.fds.into_iter().flatten() {
+    let mut old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
+    for c in old_table.drain_all() {
         namec::close_chan(&c);
     }
     let _ = devsrv::remove(&svc);
@@ -176,8 +176,8 @@ fn devsrv_failed_write_and_open_do_not_leak_chan_refs() {
     namec::close_chan(&svc);
 
     // Tear down all fds in FAKE_TABLE and close original `e0`.
-    let old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
-    for c in old_table.fds.into_iter().flatten() {
+    let mut old_table = FAKE_TABLE.lock().unwrap().take().unwrap();
+    for c in old_table.drain_all() {
         namec::close_chan(&c);
     }
     namec::close_chan(&e0);

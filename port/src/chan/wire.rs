@@ -128,6 +128,20 @@ pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<
     Ok(size)
 }
 
+/// Useful bytes remaining after the sealed envelope, padded TLVs and fixed fields.
+pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
+    let Some(prefix) = super::msg::prefix_len(typ) else { return 0 };
+    let exts = super::tlv::Exts {
+        qid_volatility: volatile.then_some(super::tlv::QidVolatility {
+            class: 0x80, lease_gen: 0, granted_mode: 0,
+        }),
+        stream_prio: (typ == RSTREAM).then_some(0),
+        ..Default::default()
+    };
+    let overhead = packet_len(exts.encoded_len(), prefix, u32::MAX).unwrap_or(u32::MAX);
+    msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
+}
+
 // ---------------------------------------------------------------------------
 // The opcode registry (WIRE-06, D-28; fcall.h and RFC section 6.1)
 // ---------------------------------------------------------------------------
@@ -310,8 +324,9 @@ impl<'a> Unverified<'a> {
 /// defers decryption.
 pub struct Verified<'a> {
     header: Header,
+    deferred_bulk: bool,
     tlvs: &'a [u8],
-    body: &'a [u8],
+    body: alloc::borrow::Cow<'a, [u8]>,
 }
 
 impl<'a> Verified<'a> {
@@ -321,7 +336,9 @@ impl<'a> Verified<'a> {
     /// The header's `ext_len` splits the cleartext TLV area from the
     /// body, skipping the Header MAC. Both slices are bounds-checked against a
     /// packet whose length the transport already validated.
-    pub(crate) fn new_verified(header: Header, packet: &'a [u8]) -> crate::Result<Verified<'a>> {
+    pub(crate) fn new_verified(
+        header: Header, packet: &'a [u8], deferred_bulk: bool, expanded: Option<alloc::vec::Vec<u8>>,
+    ) -> crate::Result<Verified<'a>> {
         let size = header.size as usize;
         if size < HEADER_LEN + HEADER_MAC_LEN {
             return Err("chan: verified packet length below the header MAC");
@@ -344,7 +361,16 @@ impl<'a> Verified<'a> {
         let Some(body) = packet.get(body_start..body_end) else {
             return Err("chan: body runs past the packet");
         };
-        Ok(Verified { header, tlvs, body })
+        let body = match expanded {
+            Some(bytes) => alloc::borrow::Cow::Owned(bytes),
+            None => alloc::borrow::Cow::Borrowed(body),
+        };
+        Ok(Verified { header, tlvs, body, deferred_bulk })
+    }
+
+    /// Only authenticated BulkPage ciphertext can back a lazy fault.
+    pub(crate) fn deferred_bulk(&self) -> bool {
+        self.deferred_bulk
     }
 
     /// The verified header.
@@ -357,9 +383,9 @@ impl<'a> Verified<'a> {
         self.tlvs
     }
 
-    /// The authenticated body, still sealed if inline decryption was disabled.
-    pub fn body(&self) -> &'a [u8] {
-        self.body
+    /// Logical body for inline opens; deferred bodies remain sealed and borrowed.
+    pub fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -417,6 +443,9 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
     if packet_len < min_len {
         return Err("chan: packet below its structural length");
     }
+    if has_payload != (packet_len > min_len) {
+        return Err("chan: HAS_PAYLOAD disagrees with body length");
+    }
     // D-12: the capability bit is the discriminator between the two handle
     // kinds, and a stateful handle is never all zero because its generation
     // is never zero.
@@ -431,7 +460,8 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
 pub struct FrameFlags(pub u8);
 
 impl FrameFlags {
-    /// The ciphertext body is a parameter block plus whole 4 KiB pages.
+    /// Nonvolatile data follows the prefix, in chunks up to 4 KiB. No lane
+    /// or physical/file alignment is implied.
     pub const PAGE_ALIGNED: u8 = 1 << 0;
     /// The frame carries a non-empty ciphertext body and a Payload MAC.
     pub const HAS_PAYLOAD: u8 = 1 << 1;
@@ -461,7 +491,7 @@ impl FrameFlags {
         flags & Self::HAS_PAYLOAD != 0
     }
 
-    /// Whether the payload is page-aligned.
+    /// Whether the payload is eligible for page-chunk staging.
     pub const fn is_page_aligned(flags: u8) -> bool {
         flags & Self::PAGE_ALIGNED != 0
     }

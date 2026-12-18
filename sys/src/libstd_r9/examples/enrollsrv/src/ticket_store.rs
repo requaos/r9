@@ -26,6 +26,28 @@ pub struct StagedTicket {
     pub groups_mask: u64,
     /// The Unix expiry.
     pub expires_unix: u64,
+    /// What the certificate makes its holder (`role=`, user when absent).
+    pub role: TicketRole,
+}
+
+/// The kind of certificate a ticket redeems for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TicketRole {
+    /// `NODE | USER`: a person, `principal_uid` naming them.
+    User,
+    /// `NODE` alone: a machine, unattended at boot.
+    Node,
+}
+
+impl TicketRole {
+    /// Parse a ticket's `role=` value.
+    pub fn parse(s: &str) -> Option<TicketRole> {
+        match s {
+            "user" => Some(TicketRole::User),
+            "node" => Some(TicketRole::Node),
+            _ => None,
+        }
+    }
 }
 
 /// A directory of staged one-time tickets.
@@ -51,6 +73,16 @@ impl TicketStore {
         req: &ClaimRequest,
         now_unix: u64,
     ) -> Result<StagedTicket, &'static str> {
+        self.redeem_with_psk_pad(req, now_unix).map(|(ticket, _)| ticket)
+    }
+
+    /// [`Self::redeem_ticket_once`], also answering the pad that wraps the
+    /// domain PSK for this claim (`r9term_proto::qr_enroll::psk_wrap_pad`).
+    pub fn redeem_with_psk_pad(
+        &self,
+        req: &ClaimRequest,
+        now_unix: u64,
+    ) -> Result<(StagedTicket, [u8; 32]), &'static str> {
         let id_hex = hex_encode(&req.ticket_id);
         let src_path = self.invites_dir.join(format!("{id_hex}.ticket"));
         let lock_path = self.invites_dir.join(format!("{id_hex}.claiming"));
@@ -73,7 +105,7 @@ impl TicketStore {
         lock_path: &Path,
         req: &ClaimRequest,
         now_unix: u64,
-    ) -> Result<StagedTicket, &'static str> {
+    ) -> Result<(StagedTicket, [u8; 32]), &'static str> {
         let mut content =
             fs::read_to_string(lock_path).map_err(|_| "failed reading locked ticket")?;
 
@@ -82,6 +114,7 @@ impl TicketStore {
         let mut uid = None;
         let mut groups = None;
         let mut expires_unix = None;
+        let mut role = Some(TicketRole::User);
         let mut raw_token = [0u8; 32];
         let mut has_token = false;
         let mut parse_err = None;
@@ -94,6 +127,7 @@ impl TicketStore {
                 "uid" => uid = v.trim().parse::<u32>().ok(),
                 "groups" => groups = parse_u64(v.trim()),
                 "expires_unix" => expires_unix = v.trim().parse::<u64>().ok(),
+                "role" => role = TicketRole::parse(v.trim()),
                 "token_blake3_key" => match decode_hex_32(v.trim()) {
                     Ok(tok) => {
                         raw_token = tok;
@@ -142,13 +176,16 @@ impl TicketStore {
                 return Err("claim MAC verification failed");
             }
 
-            Ok(StagedTicket {
+            let pad = r9term_proto::qr_enroll::psk_wrap_pad(&raw_token, &req.static_x25519_pub);
+            let ticket = StagedTicket {
                 domain: domain.ok_or("missing domain")?,
                 user: user.ok_or("missing user")?,
                 principal_uid: uid.ok_or("missing uid")?,
                 groups_mask: groups.ok_or("missing groups")?,
                 expires_unix: exp,
-            })
+                role: role.ok_or("corrupt ticket: unknown role")?,
+            };
+            Ok((ticket, pad))
         })();
 
         raw_token.fill(0);

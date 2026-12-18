@@ -196,6 +196,10 @@ name = "r9-9p"
 version = "0.1.0"
 
 [[package]]
+name = "r9-desktop-config"
+version = "0.1.0"
+
+[[package]]
 name = "r9-draw"
 version = "0.1.0"
 
@@ -209,7 +213,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-plumb"
+version = "0.1.0"
+
+[[package]]
 name = "r9-venus"
+version = "0.1.0"
+
+[[package]]
+name = "r9term-draw"
 version = "0.1.0"
 
 [[package]]
@@ -218,8 +230,11 @@ version = "0.1.0"
 dependencies = [
  "guitools",
  "r9-9p",
+ "r9-desktop-config",
  "r9-draw",
  "r9-gpui",
+ "r9-plumb",
+ "r9term-draw",
 ]
 
 [[package]]

@@ -31,7 +31,7 @@ pub const TOOLS: &[&str] = &[
     "query", "ipquery", "mkdb", "mkhash", "mkhosts", "inform", "csquery", "dnsquery", "dnsdebug",
     "cs", "dns", "dnstcp",
     // remote/
-    "listen", "listen1", "aan", "import", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
+    "listen", "listen1", "aan", "rx", "rexexec", "telnet", "telnetd", "rlogind", "con",
     "hayes", "xms", "xmr", "at", "drain", "expect", "pass", "tlsclient", "tlssrv", "ssh2",
     // web/
     "hget", "httpfile", "webfs", "webfsget", "webcookies", "httpd", "imagemap", "man2html",

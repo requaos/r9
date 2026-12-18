@@ -337,6 +337,14 @@ impl TrapFrame {
         self.pc
     }
 
+    pub(crate) fn resume_checksum(&mut self, state: port::principal::ChecksumResume) {
+        self.x19 = state.count;
+        self.x20 = state.sum;
+        self.x21 = state.count;
+        self.x22 = if matches!(state.step, 20 | 24) { u64::MAX } else { 0 };
+        self.pc += state.step as u64;
+    }
+
     /// The interrupted context's stack pointer (SP_EL0 on EL0 traps) — the
     /// exec entry-evidence print mirrors pc().
     #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
@@ -545,6 +553,10 @@ pub(crate) fn deliver_notes(frame: &mut TrapFrame) {
     let Some(mut proc) = proc::current() else {
         return;
     };
+    // A `kill` ctl is the donor's Proc_exitme: no handler sees it.
+    if proc.killed {
+        syscall::exit_tail(&mut proc, b"sys: killed");
+    }
     // Leave the note queued while a handler is active.
     if proc.notified {
         return;

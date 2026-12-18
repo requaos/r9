@@ -126,6 +126,7 @@ dependencies = [
  "blake3",
  "chacha20",
  "curve25519-dalek",
+ "ds",
  "ed25519-dalek",
  "hkdf",
  "hmac",
@@ -217,10 +218,18 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-draw",
+ "r9-enroll-v2",
+ "r9-issuer",
  "r9-rbac",
+ "r9term-proto",
  "rnix",
  "rowan",
+ "zeroize",
 ]
+
+[[package]]
+name = "ds"
+version = "0.1.0"
 
 [[package]]
 name = "ed25519"
@@ -348,14 +357,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-9p"
+version = "0.1.0"
+
+[[package]]
 name = "r9-draw"
 version = "0.1.0"
+
+[[package]]
+name = "r9-enroll-v2"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9term-proto",
+]
+
+[[package]]
+name = "r9-issuer"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "r9-rbac"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "ds",
+]
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "zeroize",
 ]
 
 [[package]]

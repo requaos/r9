@@ -52,14 +52,15 @@ impl From<io::Error> for SessionError {
 }
 
 /// Everything the generation-1 bridge needs from Phase 2.
-pub struct ReverseCutover {
+pub struct ReverseCutover<C = ActiveCapEntry> {
     pub mux: SealedAeadMux,
-    pub cap: ActiveCapEntry,
+    pub cap: C,
     pub expected_term_cap: [u8; 32],
     pub cpu_session_id: u32,
     pub server_epoch: u16,
     pub term_msize: u32,
-    pub remote_cmd: String,
+    pub cmd: Option<String>,
+    pub dir: Option<String>,
     pub uname: String,
     pub term_cap_nonce: [u8; 16],
 }
@@ -75,10 +76,18 @@ impl Drop for ZeroizedIdentity {
 
 /// The Phase 2 responder over one connected stream.
 pub struct SealedCpuSession {
+    inner: CloneState,
+    identity: ZeroizedIdentity,
+}
+
+pub(crate) struct CloneState {
     mux: SealedAeadMux,
     h0: [u8; 32],
     session_secret: Zeroizing<[u8; 32]>,
-    identity: ZeroizedIdentity,
+    token: Zeroizing<[u8; 32]>,
+    uid: u64,
+    peer: [u8; 16],
+    epoch: u16,
     uname: String,
     vfs: CpuVfs,
     root_handle: [u8; 8],
@@ -87,48 +96,88 @@ pub struct SealedCpuSession {
 impl SealedCpuSession {
     /// Build the generation-0 mux and the `/mnt/cpu` namespace.
     pub fn new(outcome: Phase1Outcome) -> Self {
+        let id = outcome.identity;
+        Self {
+            inner: CloneState::new(
+                Zeroizing::new(outcome.session_secret),
+                outcome.h0,
+                outcome.negotiated_msize,
+                outcome.uname.clone(),
+                Zeroizing::new(id.cap_token),
+                u64::from(id.principal_uid),
+                id.peer_node_id,
+                id.server_epoch,
+            ),
+            identity: ZeroizedIdentity(id),
+        }
+    }
+
+    pub fn identity(&self) -> &AuthenticatedClientIdentity {
+        &self.identity.0
+    }
+
+    pub fn mux(&self) -> &SealedAeadMux {
+        &self.inner.mux
+    }
+
+    pub fn run_phase2<RW: Read + Write, R: CrlChecker>(
+        self,
+        conn: &mut RW,
+        crl: &R,
+        now_unix: u64,
+    ) -> Result<ReverseCutover, SessionError> {
+        let cap = ActiveCapEntry::from(&self.identity.0);
+        self.inner.run(conn, now_unix, cap, || verify_active_cap_entry(crl, &cap).is_some())
+    }
+}
+
+impl CloneState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        session_secret: Zeroizing<[u8; 32]>,
+        h0: [u8; 32],
+        msize: u32,
+        uname: String,
+        token: Zeroizing<[u8; 32]>,
+        uid: u64,
+        peer: [u8; 16],
+        epoch: u16,
+    ) -> Self {
         let mux = SealedAeadMux::bootstrap(
-            &outcome.session_secret,
-            &outcome.h0,
+            &session_secret,
+            &h0,
             Direction::ServerToClient,
             Direction::ClientToServer,
-            outcome.negotiated_msize,
+            msize,
             false,
         );
-        let epoch = outcome.identity.server_epoch;
         let mut root_handle = [0u8; 8];
         root_handle[0..4].copy_from_slice(&1u32.to_le_bytes());
         root_handle[4] = 1;
         root_handle[5] = 1;
         root_handle[6..8].copy_from_slice(&epoch.to_le_bytes());
-        SealedCpuSession {
+        Self {
             mux,
-            h0: outcome.h0,
-            session_secret: Zeroizing::new(outcome.session_secret),
-            identity: ZeroizedIdentity(outcome.identity),
-            uname: outcome.uname.clone(),
+            h0,
+            session_secret,
+            token,
+            uid,
+            peer,
+            epoch,
+            uname,
             vfs: CpuVfs::new(epoch),
             root_handle,
         }
     }
 
-    /// The identity factotum authenticated.
-    pub fn identity(&self) -> &AuthenticatedClientIdentity {
-        &self.identity.0
-    }
-
-    /// The generation-0 mux, for diagnostics.
-    pub fn mux(&self) -> &SealedAeadMux {
-        &self.mux
-    }
-
     /// Run the sealed attach and clone, enforce the live CRL, and cut over.
-    pub fn run_phase2<RW: Read + Write, R: CrlChecker>(
+    pub(crate) fn run<RW: Read + Write, C>(
         mut self,
         conn: &mut RW,
-        crl: &R,
         now_unix: u64,
-    ) -> Result<ReverseCutover, SessionError> {
+        cap: C,
+        admitted: impl Fn() -> bool,
+    ) -> Result<ReverseCutover<C>, SessionError> {
         let msize = self.mux.negotiated_msize();
         let mut buf = vec![0u8; msize as usize];
 
@@ -139,7 +188,10 @@ impl SealedCpuSession {
             if frame.header.typ != 104 {
                 return Err(SessionError::Protocol("expected Tattach"));
             }
-            let (fid, aname) = parse_attach(frame.body)?;
+            let (fid, name, aname) = parse_attach(frame.body)?;
+            if name != self.uname {
+                return Err(SessionError::Eperm);
+            }
             (frame.header.tag, fid, aname, frame.extensions.cap_token.copied())
         };
         if aname != "/mnt/cpu" && aname != "cpu" {
@@ -148,7 +200,7 @@ impl SealedCpuSession {
         let Some(presented_cap) = presented_cap else {
             return Err(SessionError::Eperm);
         };
-        if !ct_eq(&presented_cap, &self.identity.0.cap_token) {
+        if !ct_eq(&presented_cap, &*self.token) {
             return Err(SessionError::Eperm);
         }
         let _ = fid;
@@ -176,13 +228,7 @@ impl SealedCpuSession {
         };
 
         let nonce = random_16()?;
-        let sid = self.vfs.open_clone(
-            self.identity.0.principal_uid,
-            &self.uname,
-            self.identity.0.peer_node_id,
-            now_unix,
-            nonce,
-        );
+        let sid = self.vfs.open_clone(self.uid, &self.uname, self.peer, now_unix, nonce);
         let ack = self
             .vfs
             .write_ctl(sid, &compound.ctl)
@@ -193,9 +239,10 @@ impl SealedCpuSession {
         let cpu_session_id = u32::try_from(sid).map_err(|_| SessionError::SessionId)?;
         let session = self.vfs.session(sid).ok_or(SessionError::SessionId)?;
         let term_msize = session.msize;
-        let remote_cmd = session.cmd.clone();
+        let cmd = session.cmd.clone();
+        let dir = session.dir.clone();
         let term_cap_nonce = session.term_cap_nonce;
-        let epoch = self.identity.0.server_epoch;
+        let epoch = self.epoch;
 
         let next_handle_id = cpu_session_id.checked_add(1).ok_or(SessionError::SessionId)?;
         let write_count_u32 = u32::try_from(compound.write_count)
@@ -226,8 +273,7 @@ impl SealedCpuSession {
         buf.fill(0);
         core::hint::black_box(&buf);
 
-        let cap = ActiveCapEntry::from(&self.identity.0);
-        if verify_active_cap_entry(crl, &cap).is_none() {
+        if !admitted() {
             self.mux.zeroize_all();
             return Err(SessionError::Revoked);
         }
@@ -245,28 +291,28 @@ impl SealedCpuSession {
             cpu_session_id,
             server_epoch: epoch,
             term_msize,
-            remote_cmd,
+            cmd,
+            dir,
             uname: self.uname,
             term_cap_nonce,
         })
     }
 }
 
-fn parse_attach(body: &[u8]) -> Result<(u32, &str), SessionError> {
+fn parse_attach(body: &[u8]) -> Result<(u32, &str, &str), SessionError> {
     if body.len() < 12 {
         return Err(SessionError::Protocol("short Tattach"));
     }
     let fid = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
     let mut pos = 8usize;
     let (uname, tail) = read_string(body, pos)?;
-    let _ = uname;
     pos += tail;
     let (aname, aname_tail) = read_string(body, pos)?;
     pos += aname_tail;
     if pos != body.len() {
         return Err(SessionError::Protocol("trailing Tattach bytes"));
     }
-    Ok((fid, aname))
+    Ok((fid, uname, aname))
 }
 
 fn read_string(body: &[u8], at: usize) -> Result<(&str, usize), SessionError> {

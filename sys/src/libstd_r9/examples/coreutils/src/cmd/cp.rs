@@ -1,10 +1,12 @@
 //! `cp` — copy files (`cp(1)`).
 //!
-//! `cp [-gux] file1 file2` and `cp [-gux] file… directory`.  The mode of
-//! an existing target is kept; `-x` copies the source's mode and mtime as
-//! well.  `-g` and `-u` ask for a group or owner change, which this
-//! implementation cannot make and does not pretend to: it warns once and
-//! copies the bytes, as the donor does when its `wstat` is refused.
+//! `cp [-gux] file1 file2` and `cp [-gux] file… directory`, after Harvey's
+//! `cp.c`.  A new target is created with the source's permission bits and
+//! an existing one keeps its own; `-x` then sends the source's mtime and
+//! whole mode word (DMAPPEND, DMEXCL…) by `fwstat`, warning, not failing,
+//! when that is refused.  `-g` and `-u` ask for a group or owner change,
+//! which std cannot send: it warns once and copies the bytes, as the donor
+//! does when its `wstat` is refused.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -36,7 +38,7 @@ pub fn run(args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut failed = false;
     for from in &operands[..operands.len() - 1] {
         let to = if to_dir { last.join(text::basename(from)) } else { PathBuf::from(last) };
-        if let Err(error) = copy_one(Path::new(from), &to, flags) {
+        if let Err(error) = copy_one(Path::new(from), &to, flags, err) {
             let _ = writeln!(err, "cp: {error}");
             failed = true;
         }
@@ -75,7 +77,12 @@ fn parse<'a>(args: &'a [String], err: &mut dyn Write) -> Result<(Flags, Vec<&'a 
     Ok((flags, operands))
 }
 
-fn copy_one(from: &Path, to: &Path, flags: Flags) -> io::Result<()> {
+fn copy_one(from: &Path, to: &Path, flags: Flags, err: &mut dyn Write) -> io::Result<()> {
+    #[cfg(target_os = "r9")]
+    use std::os::r9::fs::OpenOptionsExt;
+    #[cfg(all(unix, not(target_os = "r9")))]
+    use std::os::unix::fs::OpenOptionsExt;
+
     let metadata = fs::metadata(from)?;
     if metadata.is_dir() {
         return Err(io::Error::new(
@@ -91,9 +98,10 @@ fn copy_one(from: &Path, to: &Path, flags: Flags) -> io::Result<()> {
             format!("{} and {} are the same file", from.display(), to.display()),
         ));
     }
-    let existed = fs::metadata(to).is_ok();
+    let mode = text::mode_word(&metadata);
     let mut reader = File::open(from)?;
-    let mut writer = OpenOptions::new().write(true).create(true).truncate(true).open(to)?;
+    let mut writer =
+        OpenOptions::new().write(true).create(true).truncate(true).mode(mode & 0o777).open(to)?;
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let n = reader.read(&mut buffer)?;
@@ -102,17 +110,10 @@ fn copy_one(from: &Path, to: &Path, flags: Flags) -> io::Result<()> {
         }
         writer.write_all(&buffer[..n])?;
     }
-    drop(writer);
-    if flags.x {
-        text::set_permission_mode(to, text::permission_mode(&metadata))?;
-        if let Ok(modified) = metadata.modified() {
-            let _ = OpenOptions::new()
-                .write(true)
-                .open(to)
-                .and_then(|file| file.set_modified(modified));
-        }
-    } else if !existed {
-        text::set_permission_mode(to, text::permission_mode(&metadata))?;
+    if flags.x
+        && let Err(error) = text::stamp(&writer, mode, metadata.modified().ok())
+    {
+        let _ = writeln!(err, "cp: warning: can't wstat {}: {error}", to.display());
     }
     Ok(())
 }
@@ -166,19 +167,31 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_keeps_the_mode_and_x_takes_the_mtime() {
+    fn a_new_copy_takes_the_mode_and_x_takes_mode_and_mtime() {
         let dir = text::scratch("cp-mode");
         let from = dir.join("from");
         fs::write(&from, b"x").unwrap();
         text::set_permission_mode(&from, 0o640).unwrap();
+        let mtime = text::epoch_time(1_000_000);
+        File::options().write(true).open(&from).unwrap().set_modified(mtime).unwrap();
         let to = dir.join("to");
         let (code, _) = run_it(&dir, &[from.to_str().unwrap(), to.to_str().unwrap()]);
         assert_eq!(code, 0);
-        assert_eq!(text::permission_mode(&fs::metadata(&to).unwrap()), 0o640);
-        let xed = dir.join("xed");
-        let (code, _) = run_it(&dir, &["-x", from.to_str().unwrap(), xed.to_str().unwrap()]);
+        let meta = fs::metadata(&to).unwrap();
+        assert_eq!(text::permission_mode(&meta), 0o640);
+        assert_ne!(meta.modified().unwrap(), mtime, "no -x: the copy's own mtime");
+
+        text::set_permission_mode(&to, 0o600).unwrap();
+        let (code, _) = run_it(&dir, &[from.to_str().unwrap(), to.to_str().unwrap()]);
         assert_eq!(code, 0);
-        assert_eq!(text::permission_mode(&fs::metadata(&xed).unwrap()), 0o640);
+        assert_eq!(text::permission_mode(&fs::metadata(&to).unwrap()), 0o600, "kept");
+
+        let (code, err) = run_it(&dir, &["-x", from.to_str().unwrap(), to.to_str().unwrap()]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let meta = fs::metadata(&to).unwrap();
+        assert_eq!(text::permission_mode(&meta), 0o640);
+        assert_eq!(meta.modified().unwrap(), mtime);
+        assert_eq!(fs::read(&to).unwrap(), b"x");
         text::remove_scratch(&dir);
     }
 }

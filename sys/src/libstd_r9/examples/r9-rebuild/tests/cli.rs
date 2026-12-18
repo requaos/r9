@@ -268,6 +268,121 @@ fn install_with_yes_stages_and_promotes_the_first_generation() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+fn desktop_config(desktop: Option<(u32, &str)>) -> String {
+    let block = match desktop {
+        Some((workspaces, launch)) => format!(
+            "services.desktop = {{ enable = true; vdbar.localWorkspaces = {workspaces}; \
+             autoLaunch = [ {launch} ]; }};"
+        ),
+        None => String::new(),
+    };
+    config(false).replacen(
+        "system.stateVersion",
+        &format!("{block}\n          system.stateVersion"),
+        1,
+    )
+}
+
+struct Tree {
+    dir: PathBuf,
+    root: String,
+    config: PathBuf,
+}
+
+impl Tree {
+    fn new(label: &str) -> Self {
+        let dir = temp_dir(label);
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let config = dir.join("configuration.nix");
+        Self { root: root.to_str().unwrap().to_owned(), dir, config }
+    }
+
+    fn run(&self, command: &str, desktop: Option<(u32, &str)>, extra: &[&str]) -> Vec<String> {
+        fs::write(&self.config, desktop_config(desktop)).unwrap();
+        let mut argv =
+            args(&[command, "--config", self.config.to_str().unwrap(), "--root", &self.root]);
+        argv.extend(args(extra));
+        run_cli(&argv).unwrap()
+    }
+
+    fn current(&self) -> String {
+        fs::read_to_string(PathBuf::from(&self.root).join("cfg/r9/current"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn has(lines: &[String], needle: &str) -> bool {
+    lines.iter().any(|line| line.contains(needle))
+}
+
+#[test]
+fn apply_with_only_a_desktop_payload_change_spawns_nothing_and_reports_pending() {
+    let tree = Tree::new("desktop-payload");
+    tree.run("switch", Some((4, "\"acme\"")), &[]);
+    // A host spawn of any changed or "fresh" unit would fail, so success proves no process action.
+    let out = tree.run("switch", Some((6, "\"acme\"")), &["--apply"]);
+    assert!(has(&out, "desktop: session reload pending (gen-0002)"), "{out:?}");
+    assert!(!has(&out, "next login"), "{out:?}");
+    assert!(has(&out, "APPLIED kept="), "{out:?}");
+    assert!(has(&out, "stopped=0 reloaded=0 started=0 session_pending=1"), "{out:?}");
+    assert!(has(&out, "desired=gen-0002"), "{out:?}");
+    assert!(has(&out, "session=pending(gen-0002)"), "{out:?}");
+    assert_eq!(tree.current(), "gen-0002");
+}
+
+#[test]
+fn enabling_or_disabling_the_desktop_defers_to_next_login_without_spawning_rio() {
+    let tree = Tree::new("desktop-toggle");
+    tree.run("switch", None, &[]);
+    let enabled = tree.run("switch", Some((4, "\"acme\"")), &["--apply"]);
+    assert!(has(&enabled, "desktop: enable takes effect at next login (gen-0002)"), "{enabled:?}");
+    assert!(has(&enabled, "started=0"), "{enabled:?}");
+
+    let disabled = tree.run("switch", None, &["--apply"]);
+    assert!(has(&disabled, "desktop: session reload pending (gen-0003)"), "{disabled:?}");
+    assert!(has(&disabled, "desktop: disable takes effect at next login (gen-0003)"));
+    assert!(has(&disabled, "stopped=0"), "{disabled:?}");
+}
+
+#[test]
+fn launch_list_changes_are_reported_for_next_login() {
+    let tree = Tree::new("desktop-launch");
+    tree.run("switch", Some((4, "\"acme\"")), &[]);
+    let out = tree.run("switch", Some((4, "\"acme\" \"stats\"")), &[]);
+    assert!(has(&out, "desktop: session reload pending (gen-0002)"), "{out:?}");
+    assert!(has(&out, "desktop: launch-list change takes effect at next login (gen-0002)"));
+}
+
+#[test]
+fn rollback_restores_current_and_reports_a_pending_session_reload() {
+    let tree = Tree::new("desktop-rollback");
+    tree.run("switch", Some((4, "\"acme\"")), &[]);
+    tree.run("switch", Some((6, "\"acme\"")), &[]);
+    let rolled = run_cli(&args(&["rollback", "--root", &tree.root])).unwrap();
+    assert!(rolled[0].starts_with("Rolled back to gen-0001"), "{rolled:?}");
+    assert!(has(&rolled, "desktop: session reload pending (gen-0001)"), "{rolled:?}");
+    assert_eq!(tree.current(), "gen-0001");
+}
+
+#[test]
+fn build_never_moves_current() {
+    let tree = Tree::new("desktop-build");
+    tree.run("switch", Some((4, "\"acme\"")), &[]);
+    let built = tree.run("build", Some((6, "\"acme\"")), &[]);
+    assert!(built[0].starts_with("Staged gen-0002"), "{built:?}");
+    assert!(!has(&built, "desktop:"), "{built:?}");
+    assert_eq!(tree.current(), "gen-0001");
+}
+
 #[test]
 fn help_lists_every_command() {
     let output = run_cli(&args(&["help"])).unwrap();

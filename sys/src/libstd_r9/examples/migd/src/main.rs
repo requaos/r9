@@ -11,10 +11,15 @@ use migd::vfs::MigFs;
 
 const DEFAULT_LISTEN: &str = "0.0.0.0:564";
 
+#[cfg(target_os = "r9")]
+mod live;
+
 fn usage() {
     eprintln!(
         "usage:
   migd --serve [--listen <addr:port>]
+  migd --send-v3 IP:PORT /client-profile       (r9 ARM64 migsum)
+  migd --receive-v3 IP:PORT /server-profile    (r9 ARM64 migsum)
   migd --version
 
 The daemon exports the synthetic migration tree /mnt/mig:
@@ -32,6 +37,16 @@ fn local_arch() -> MigArch {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "r9")]
+    if matches!(args.first().map(String::as_str), Some("--send-v3" | "--receive-v3")) {
+        return match live::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("migd: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--version") {
         println!("migd 0.1.0");
         return ExitCode::SUCCESS;

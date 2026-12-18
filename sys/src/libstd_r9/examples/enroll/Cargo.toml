@@ -1,0 +1,37 @@
+[package]
+name = "enroll"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "auth/enroll: claim a domain MeshCert for a key factotum generates (login step 6)"
+
+# Standalone workspace — never a member of the kernel workspace.  Host tests
+# run in `cargo xtask test-user`; the r9 ELF64 builds with
+# `cargo xtask std --arch <arch> --program enroll`.
+[workspace]
+members = ["v2"]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+r9-enroll-v2 = { path = "v2" }
+# The factotum client half (FactotumIo, FileFactotum), its attr parser and
+# its console prompt; keys stay inside the factotum process.
+factotum = { path = "../factotum" }
+# The proof-of-possession record enrollsrv's /mnt/enroll/pop takes.
+enrollsrv = { path = "../enrollsrv" }
+meshsession = { path = "../meshsession" }
+r9-9p = { path = "../r9-9p" }
+# The R9QR1 invite parser, the claim body, the R9EB1 codec and PSK wrap.
+r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
+
+[dev-dependencies]
+# The real invite builder stages the tests' tickets.
+domctl = { path = "../domctl", features = ["invite-v2"] }
+ds = { path = "../../../../../ds" }
+rqrr = { version = "0.8", default-features = false }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

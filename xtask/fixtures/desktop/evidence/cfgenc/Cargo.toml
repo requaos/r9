@@ -1,0 +1,13 @@
+[package]
+name = "r9ev-cfgenc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Host encoder for the desktop evidence venue's pre-staged desktop.cfg files"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace, never a kernel workspace member.
+[workspace]
+
+[dependencies]
+r9-desktop-config = { path = "../../../../../sys/src/lib/r9-desktop-config" }

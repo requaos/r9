@@ -1,0 +1,65 @@
+#!/usr/bin/env expect -f
+set timeout 70
+spawn $env(R9_QEMU) -M virt,gic-version=3 -cpu $env(R9_CPU) -smp 2 -m 1024M \
+    -accel $env(R9_ACCEL) -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 -nic none -nographic \
+    -device virtio-gpu-pci,xres=1024,yres=768 -device virtio-keyboard-pci,disable-legacy=on \
+    -device virtio-tablet-pci,disable-legacy=on
+log_file $env(R9_LOG)
+proc finish {status} {
+    catch {send -- "\001x"}
+    catch {expect -timeout 5 eof}
+    catch {wait -nowait}
+    exit $status
+}
+proc stage {label re} {
+    expect {
+        -re {panic|unresolvable fault|Unhandled interrupt|rust: abort} { puts stderr "is5: fault at $label"; finish 1 }
+        -re $re { puts stderr "is5: ok $label" }
+        timeout { puts stderr "is5: timeout $label"; finish 1 }
+        eof { finish 1 }
+    }
+}
+proc capture {label} {
+    global env frames
+    set path [file join [file dirname $env(R9_LOG)] "$label.ppm"]
+    after 400
+    send -- "\001c"
+    stage monitor {\(qemu\) }
+    send -- "screendump \"$path\"\r"
+    stage frame {\(qemu\) }
+    send -- "\001c"
+    if {![file exists $path] || [file size $path] < 2359296} {finish 1}
+    set file [open $path rb]
+    set pixels [string range [read $file] end-2359295 end]
+    close $file
+    set closebox [string repeat [binary format H* b83030] 16]
+    if {([string first $closebox $pixels] >= 0) != ($label eq "nested")} {
+        puts stderr "is5: unexpected window chrome in $label"
+        finish 1
+    }
+    foreach prior [array names frames] {
+        if {$frames($prior) eq $pixels} {puts stderr "is5: identical frames: $prior and $label"; finish 1}
+    }
+    set frames($label) $pixels
+}
+stage boot {\n% }
+send "/bin/ramfs -S is4-state -m /tmp\r"
+stage ramfs {\n% }
+send "/bin/is4live deploy graphics\r"
+stage nested {rio: linked window generation=3 768x576}
+stage window-frame {rio: presented session view}
+send "resume=window\r"
+capture nested
+send "session detach\r"
+stage full {rio: linked fullscreen generation=5 1024x768}
+stage full-frame {rio: presented session view}
+send "echo \$resume >/tmp/view-state\r"
+capture fullscreen
+send "session detach\r"
+stage return {rio: original view restored}
+capture restored
+send "echo ok >/tmp/view-back\r"
+stage original {is5: physical seat regained its shell}
+stage cleanup {is5: compositors reaped}
+finish 0

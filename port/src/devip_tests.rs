@@ -69,6 +69,10 @@ static TEST_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Serializes the stateful pins (process-global seam statics).
 static SEAM_TEST_LOCK: Mutex<()> = Mutex::new(());
 static HOOKS_ONCE: Once = Once::new();
+/// The note probe's answer (a pin posts a note by setting it).
+static NOTE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Post the note at the next park (a fallback that ends a read which parks again).
+static NOTE_ON_NEXT_BLOCK: AtomicBool = AtomicBool::new(false);
 
 /// The wakee slots the pins register from (statics — the waker bridge's
 /// never-outlives-the-conv invariant made mechanical).
@@ -87,6 +91,10 @@ fn stub_block() {
     // complete inside the real blocking paths).  Both run with no seam
     // locks held (the block paths drop everything before blocking).
     BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+    assert!(!NOTE_PENDING.load(Ordering::Relaxed), "blocked with a note pending");
+    if NOTE_ON_NEXT_BLOCK.swap(false, Ordering::Relaxed) {
+        NOTE_PENDING.store(true, Ordering::Relaxed);
+    }
     if let Some(act) = ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         act();
     }
@@ -131,7 +139,7 @@ fn ensure_hooks() {
             block: stub_block,
             block_timeout: stub_block_timeout,
             wake: stub_wake,
-            note_pending: || false,
+            note_pending: || NOTE_PENDING.load(Ordering::Relaxed),
         });
     });
 }
@@ -147,6 +155,8 @@ fn fresh_scripted_stack() -> std::sync::MutexGuard<'static, ()> {
     take_wake_log();
     RELAYED.store(0, Ordering::Relaxed);
     BLOCK_RELAY.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
     // Clear unused one-shot actions so a later test cannot inherit them.
     *ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     stack::install_test_stack(StackCore::new_scripted(ScriptedDev::new()));
@@ -1317,6 +1327,206 @@ fn udp_conv_isolation_distinct_ids_and_ctl_isolation() {
     assert_eq!(udp_conv_ttl_tos(b), (255, 5), "pin (isolation): B never sees A's write");
 }
 
+/// A note interrupts a blocked udp read, as it does icmp and tcp reads.
+/// ipconfig's DHCP reader thread blocks on its headers-mode `*!68` conv. If
+/// the exit's `kill` note does not end that read, the thread outlives the
+/// closes, keeps reading the reset slot, and takes the datagrams meant for
+/// the slot's next owner (net-smoke's v6-udp-echo).
+#[test]
+fn udp_blocked_read_is_interrupted_by_a_note() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(crate::devip::conv::Proto::Udp, id, b"announce *!68")
+        .expect("udp note: announce");
+    crate::devip::proto::ctl_write(crate::devip::conv::Proto::Udp, id, b"headers")
+        .expect("udp note: headers");
+    // The note lands while the reader is parked; stub_block asserts that
+    // the reader never parks again with it pending.
+    *ON_BLOCK.lock().unwrap() = Some(Box::new(|| NOTE_PENDING.store(true, Ordering::Relaxed)));
+    let mut buf = [0u8; 128];
+    let r = crate::devip::proto::udp_read_data(id, &mut buf);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    assert_eq!(r, Err("interrupted"), "udp note: the note ends the blocked read");
+}
+
+/// The conv's open reference count.
+fn udp_inuse(id: usize) -> usize {
+    let node = crate::mcslock::LockNode::new();
+    let t = crate::devip::conv::TABLES.lock(&node);
+    t.table(Proto::Udp)[id].inuse
+}
+
+type SharedFds = std::sync::Arc<Mutex<crate::fdgrp::FdGroup>>;
+
+/// ipconfig's DHCP shape in one shared fd table: a clone's ctl fd and the
+/// opened data fd of a headers-mode `*!68` conv.  Returns the table, the
+/// conv id and the data fd.
+fn udp_reader_fds() -> (SharedFds, usize, u64) {
+    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("inflight: clone");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce *!68").expect("inflight: announce");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"headers").expect("inflight: headers");
+    let file = |q| {
+        let path = crate::devip::qid(Proto::Udp.index(), id as u64, q);
+        let qid = crate::dat::Qid { path, vers: 0, typ: crate::dat::QTFILE };
+        crate::dat::Chan::new(crate::dat::DEV_IP, qid, crate::dat::ORDWR)
+    };
+    let mut ctl = file(crate::devip::QCTL);
+    ctl.mark_open();
+    let mut data =
+        crate::devip::open(&file(crate::devip::QDATA), crate::dat::ORDWR).expect("inflight: data open");
+    data.mark_open();
+    let mut g = crate::fdgrp::FdGroup::new();
+    g.alloc_lowest(ctl).expect("inflight: ctl fd");
+    let data_fd = g.alloc_lowest(data).expect("inflight: data fd");
+    assert_eq!(udp_inuse(id), 2, "inflight: the ctl and data opens");
+    (std::sync::Arc::new(Mutex::new(g)), id, data_fd)
+}
+
+/// The exit's close of every fd (closefgrp), run by a sibling thread.
+fn close_all(fds: &SharedFds) {
+    let chans = fds.lock().unwrap().drain_all();
+    for c in chans {
+        crate::namec::close_chan(&c);
+    }
+}
+
+/// A sibling's close of every fd while a read is blocked on the data fd
+/// does not run closeconv: the read's op reference keeps the conv, so a
+/// new clone gets another slot.  The reader stays blocked until its note,
+/// and its own release is the last close (Harvey: fdtochan's incref,
+/// cclose's decref, closeconv only at the last reference).
+#[test]
+fn udp_close_under_an_inflight_read_keeps_the_slot() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (fds, id, data_fd) = udp_reader_fds();
+    let mut op = fds.lock().unwrap().op_ref(data_fd).expect("inflight: op ref");
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let (closer, record) = (fds.clone(), seen.clone());
+    *ON_BLOCK.lock().unwrap() = Some(Box::new(move || {
+        close_all(&closer);
+        let inuse = udp_inuse(id);
+        let nid = crate::devip::conv::conv_alloc(Proto::Udp).expect("inflight: second clone");
+        *record.lock().unwrap() = Some((inuse, nid));
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    }));
+    let mut buf = [0u8; 128];
+    let r = crate::devip::read(&mut op, &mut buf, 0);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let (inuse, nid) = seen.lock().unwrap().take().expect("inflight: the closer ran");
+    let _second = ConvGuard(Proto::Udp, nid);
+    assert_ne!(nid, id, "inflight: a clone never gets a slot an in-flight reader holds");
+    assert_eq!(inuse, 1, "inflight: the reader's op holds the last reference");
+    assert_eq!(r, Err("interrupted"), "inflight: the reader stays blocked until its note");
+    assert_eq!(udp_conv_snapshot(id).3, 68, "inflight: the conv is intact while the reader holds it");
+    fds.lock().unwrap().op_done(data_fd, op);
+    assert_eq!(udp_inuse(id), 0, "inflight: the reader's release is the last close");
+    assert_eq!(udp_conv_snapshot(id).0, ConvState::Idle, "inflight: closeconv ran at the last close");
+    assert_eq!(udp_conv_snapshot(id).3, 0, "inflight: the slot is reset");
+}
+
+/// The reader of a conv whose fds a sibling closed still receives that
+/// conv's datagrams (Plan 9: the close is invisible to the in-flight read).
+#[test]
+fn udp_inflight_reader_still_reads_its_conv_after_a_sibling_close() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (fds, id, data_fd) = udp_reader_fds();
+    let mut op = fds.lock().unwrap().op_ref(data_fd).expect("inflight: op ref");
+    let closer = fds.clone();
+    *ON_BLOCK.lock().unwrap() = Some(Box::new(move || {
+        close_all(&closer);
+        push_rx(udp4_frame(DHCP_SERVER, GUEST, 67, 68, b"offer"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    }));
+    let mut buf = [0u8; 128];
+    let r = crate::devip::read(&mut op, &mut buf, 0);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    fds.lock().unwrap().op_done(data_fd, op);
+    assert_eq!(r, Ok(52 + 5), "inflight: the datagram reaches the in-flight reader");
+    assert_eq!(&buf[52..57], b"offer", "inflight: the payload");
+    assert_eq!(udp_inuse(id), 0, "inflight: the reader's release is the last close");
+}
+
+/// The listen-file chan for an announced udp conv.
+fn udp_listen_chan(id: usize) -> crate::dat::Chan {
+    let q = crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QLISTEN);
+    crate::dat::Chan::new(
+        crate::dat::DEV_IP,
+        crate::dat::Qid { path: q, vers: 0, typ: crate::dat::QTFILE },
+        crate::dat::OREAD,
+    )
+}
+
+/// A udp listen with no call queued parks until a datagram from a new
+/// quad spawns one (Harvey's listen sleep); it never reads the tcp
+/// table's slot of the same number.
+#[test]
+fn udp_listen_parks_until_a_call_arrives() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("listen: announce");
+    let before = block_count();
+    set_on_block(|| {
+        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    });
+    let r = crate::devip::open(&udp_listen_chan(id), crate::dat::OREAD);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let nc = r.expect("listen: the parked listen takes the call");
+    let _call = ConvGuard(Proto::Udp, ((nc.qid.path >> 5) & 0xfff) as usize);
+    assert!(block_count() > before, "listen: the listen parked");
+}
+
+/// A sibling's close of the announcer's only fd under a blocked listen
+/// does not reset the announcer: the listen holds it (Harvey ipopen's
+/// inuse++), a new clone gets another slot, the call still arrives, and
+/// the listen's release is the last close.
+#[test]
+fn udp_listen_holds_the_announcer_across_a_sibling_close() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let id = crate::devip::conv::conv_alloc(Proto::Udp).expect("listen: clone");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("listen: announce");
+    let path = crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QCTL);
+    let qid = crate::dat::Qid { path, vers: 0, typ: crate::dat::QTFILE };
+    let mut ctl = crate::dat::Chan::new(crate::dat::DEV_IP, qid, crate::dat::ORDWR);
+    ctl.mark_open();
+    let mut g = crate::fdgrp::FdGroup::new();
+    g.alloc_lowest(ctl).expect("listen: ctl fd");
+    let fds: SharedFds = std::sync::Arc::new(Mutex::new(g));
+    let seen = std::sync::Arc::new(Mutex::new(None));
+    let (closer, record) = (fds.clone(), seen.clone());
+    set_on_block(move || {
+        close_all(&closer);
+        let inuse = udp_inuse(id);
+        let nid = crate::devip::conv::conv_alloc(Proto::Udp).expect("listen: second clone");
+        *record.lock().unwrap() = Some((inuse, nid));
+        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    });
+    let r = crate::devip::open(&udp_listen_chan(id), crate::dat::OREAD);
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let (inuse, nid) = seen.lock().unwrap().take().expect("listen: the closer ran");
+    let _second = ConvGuard(Proto::Udp, nid);
+    assert_ne!(nid, id, "listen: a clone never gets the announcer a listen holds");
+    assert_eq!(inuse, 1, "listen: the listen holds the last reference");
+    let nc = r.expect("listen: the call arrives at the held announcer");
+    let popped = ((nc.qid.path >> 5) & 0xfff) as usize;
+    let _call = ConvGuard(Proto::Udp, popped);
+    assert_eq!(udp_conv_snapshot(popped).3, 7, "listen: the call is on the announced port");
+    assert_eq!(udp_inuse(id), 0, "listen: the listen's release is the last close");
+    assert_eq!(udp_conv_snapshot(id).0, ConvState::Idle, "listen: closeconv ran at the last close");
+}
+
 /// A wedged reader on conv A
 /// (registered, never woken) leaves sibling conv B's data path fully
 /// operational — and the wedge's pid is never woken by B's activity.
@@ -2442,6 +2652,15 @@ fn tcp_two_write_client_pattern_round_trips() {
     let n2 = proto::tcp_read_data(nid, &mut got_payload).expect("pin (two_write): the payload read") as usize;
     assert_eq!(n2, 31, "pin (two_write): the payload read returns 31");
     assert_eq!(got_payload, payload, "pin (two_write): the payload bytes arrive second, in order");
+    use crate::devmnt::{ChanIo, MntIo};
+    let mut chan = tcp_listen_chan(nid);
+    chan.qid.path = crate::devip::qid(Proto::Tcp.index(), nid as u64, crate::devip::QDATA);
+    let mut reader = ChanIo { chan };
+    assert!(reader.supports_readv());
+    proto::tcp_write_data(cid, b"ABdataMAC").unwrap();
+    let (mut prefix, mut data, mut mac) = ([0; 2], [0; 4], [0; 4]);
+    assert_eq!(reader.readv_deadline(&mut [&mut prefix, &mut data, &mut mac], 50), Ok(9));
+    assert_eq!((&prefix, &data, &mac), (b"AB", b"data", b"MAC\0"));
     crate::devip::close(&nc);
 }
 
@@ -3444,6 +3663,48 @@ fn ipifc_bind_rejects_a_conv_already_bound_to_another_medium() {
     ipifc::ctl(id, b"bind", &[b"loopback"]).expect("pin (rebind): bind after unbind");
     ipifc::ctl(id, b"unbind", &[]).expect("pin (rebind): teardown unbind");
     conv::conv_close(conv::Proto::Ipifc, id);
+}
+
+/// Fsprotoclone's `p->inuse` (ipifcinuse): an ipifc conv that bound a
+/// medium is in use after its last close, so the next clone gets another
+/// slot; an unbind frees it for the clone after.
+#[test]
+fn ipifc_clone_never_reissues_a_bound_conv() {
+    let _serial = SEAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_hooks();
+    set_ticks(0);
+    take_wake_log();
+    {
+        let mut g = stack::enter_stack();
+        g.core = None;
+        g.ether = None;
+    }
+    crate::devip::arp::test_flush();
+    use crate::devip::{conv, ipifc};
+    let bound = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): ipifc clone");
+    ipifc::ctl(bound, b"bind", &[b"loopback"]).expect("pin (inuse): bind loopback");
+    ipifc::ctl(bound, b"add", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (inuse): add");
+    conv::conv_close(conv::Proto::Ipifc, bound);
+
+    let next = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): second clone");
+    assert_ne!(next, bound, "pin (inuse): a bound conv is not handed out again");
+    let e = ipifc::ctl(next, b"bind", &[b"loopback"]).expect_err("pin (inuse): the medium stays bound");
+    assert_eq!(e, "interface already bound");
+    conv::conv_close(conv::Proto::Ipifc, next);
+
+    // Reopening the bound conv's ctl (conv_open's revival) keeps it bound.
+    conv::conv_open(conv::Proto::Ipifc, bound).expect("pin (inuse): reopen ctl");
+    conv::conv_close(conv::Proto::Ipifc, bound);
+    let again = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after reopen");
+    assert_ne!(again, bound, "pin (inuse): a revived conv is still bound");
+    conv::conv_close(conv::Proto::Ipifc, again);
+
+    // The unbind ends ipifcinuse: the slot is the first free one again.
+    ipifc::ctl(bound, b"remove", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (inuse): remove");
+    ipifc::ctl(bound, b"unbind", &[]).expect("pin (inuse): unbind");
+    let reused = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after unbind");
+    assert_eq!(reused, bound, "pin (inuse): an unbound, closed conv is free");
+    conv::conv_close(conv::Proto::Ipifc, reused);
 }
 
 /// Two IPv4 logical interfaces on the same subnet

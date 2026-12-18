@@ -2,10 +2,8 @@
 # two-vm-discovery.expect — one role (A or B) of the two-guest mesh
 # discovery, lifecycle and roaming gate (plan 06-13, DIST-09/10/11).
 #
-# A: the mesh exporter (foreground — the `#m` ctl write blocks in the serve
-#    loop) and a timed `beacon` control script.  The guests share no host
-#    filesystem, so A schedules the stop/restart/roam phases on guest
-#    wall-clock and B asserts the markers.
+# A: the mesh exporter and beacon. The host drivers coordinate phase files;
+#    only the guests' actual discovery transitions advance the lifecycle.
 # B: mounts A through the kernel's Noise client (the already-mounted
 #    /n/remote), runs `discover`, and asserts /srv, /n/dom, the health
 #    transitions, the roaming rebind and the CRL prune.
@@ -26,8 +24,10 @@ set roam_ip [expr {[info exists env(R9_ROAM_IP)] ? $env(R9_ROAM_IP) : "169.254.9
 set append [expr {[info exists env(R9_APPEND)] ? $env(R9_APPEND) : "meshscale=10"}]
 
 if {$role eq "a"} {
+    start_progress A "$env(R9_A_LOG).stages"
     eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-disc-a" $env(R9_A_MAC) on $append]
 } else {
+    start_progress B "$env(R9_B_LOG).stages"
     eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-disc-b" $env(R9_B_MAC) off $append]
 }
 set spawn_pid [exp_pid]
@@ -41,83 +41,72 @@ proc cleanup {} {
 expect_before -re {panic|Unhandled interrupt|uart16550: WARNING: RX byte loss} { puts stderr "$role: panic or UART RX loss"; cleanup; exit 1 }
 
 proc wait_file {path} {
-    set waited 0
+    global env
+    startup_progress "waiting for [file tail $path]"
+    set deadline [expr {[clock seconds] + 1200}]
     while {![file exists $path]} {
-        after 200
-        incr waited
-        if {$waited > 3000} {
+        if {[file exists $env(R9_STOP)]} { cleanup; exit 0 }
+        expect -timeout 1 {
+            -re {.+} {}
+            eof { exit 1 }
+        }
+        if {[clock seconds] > $deadline} {
             puts stderr "two-vm-discovery: $path never appeared"
             exit 1
         }
     }
 }
 
+proc beacon_start {} {
+    send "beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &\r"
+    stage A emitting {beacon: emitted nonce=}
+}
+
+proc beacon_stop {} {
+    send "echo kill > /proc/\$apid/note && echo STOP-OK\r"
+    stage A stopped {\nSTOP-OK\r}
+}
+
 if {$role eq "a"} {
     stage A banner {r9 from the Internet}
     stage A prompt {\n% }
     send "$env(R9_RAMFS)\r"
-    stage A ramfs-mounted {ramfs: mounted on}
     stage A ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    stage A ramfs-mounted {\nramfs-ok\r}
+    stage A probe-prompt {\n% }
     send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
-    after 2000
-    send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+    stage A factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
     stage A factotum {\nF-OK\r}
+    stage A rpc-prompt {\n% }
     load_feed A $env(R9_A_FEED) A
     send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
     stage A cd {\nCD-OK\r}
     send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
     stage A net {\nNET-OK\r}
 
-    send "echo '$env(R9_HSLEEP) 90' > /tmp/ctl.rc; echo W1-OK\r"
-    stage A w1 {\nW1-OK\r}
-    send "echo 'beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &' >> /tmp/ctl.rc; echo W2-OK\r"
-    stage A w2 {\nW2-OK\r}
-    send "echo 'echo \$apid > /tmp/bpid' >> /tmp/ctl.rc; echo W3-OK\r"
-    stage A w3 {\nW3-OK\r}
-    send "echo '$env(R9_HSLEEP) 20' >> /tmp/ctl.rc; echo W3B-OK\r"
-    stage A w3b {\nW3B-OK\r}
-    send "echo 'bpid=`{cat /tmp/bpid}; echo kill > /proc/\$bpid/note' >> /tmp/ctl.rc; echo W4-OK\r"
-    stage A w4 {\nW4-OK\r}
-    send "echo '$env(R9_HSLEEP) 15' >> /tmp/ctl.rc; echo W5-OK\r"
-    stage A w5 {\nW5-OK\r}
-    send "echo 'beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &' >> /tmp/ctl.rc; echo W6-OK\r"
-    stage A w6 {\nW6-OK\r}
-    send "echo 'echo \$apid > /tmp/bpid' >> /tmp/ctl.rc; echo W7-OK\r"
-    stage A w7 {\nW7-OK\r}
-    send "echo '$env(R9_HSLEEP) 20' >> /tmp/ctl.rc; echo W8-OK\r"
-    stage A w8 {\nW8-OK\r}
-    send "echo 'bpid=`{cat /tmp/bpid}; echo kill > /proc/\$bpid/note' >> /tmp/ctl.rc; echo W9-OK\r"
-    stage A w9 {\nW9-OK\r}
-    send "echo '$env(R9_HSLEEP) 50' >> /tmp/ctl.rc; echo W10-OK\r"
-    stage A w10 {\nW10-OK\r}
-    send "echo 'beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &' >> /tmp/ctl.rc; echo W11-OK\r"
-    stage A w11 {\nW11-OK\r}
-    send "echo 'echo \$apid > /tmp/bpid' >> /tmp/ctl.rc; echo W12-OK\r"
-    stage A w12 {\nW12-OK\r}
-    send "echo '$env(R9_HSLEEP) 20' >> /tmp/ctl.rc; echo W13-OK\r"
-    stage A w13 {\nW13-OK\r}
-    send "echo 'bpid=`{cat /tmp/bpid}; echo kill > /proc/\$bpid/note' >> /tmp/ctl.rc; echo W14-OK\r"
-    stage A w14 {\nW14-OK\r}
-    send "echo 'echo remove $aip 255.255.0.0 > /net/ipifc/0/ctl' >> /tmp/ctl.rc; echo W15-OK\r"
-    stage A w15 {\nW15-OK\r}
-    send "echo 'echo add $roam_ip 255.255.0.0 > /net/ipifc/0/ctl' >> /tmp/ctl.rc; echo W16-OK\r"
-    stage A w16 {\nW16-OK\r}
-    send "echo 'beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &' >> /tmp/ctl.rc; echo W17-OK\r"
-    stage A w17 {\nW17-OK\r}
-    send "echo 'echo \$apid > /tmp/bpid' >> /tmp/ctl.rc; echo W18-OK\r"
-    stage A w18 {\nW18-OK\r}
-    send "echo '$env(R9_HSLEEP) 600' >> /tmp/ctl.rc; echo W19-OK\r"
-    stage A w19 {\nW19-OK\r}
-    send "rc /tmp/ctl.rc & echo RC-OK\r"
-    stage A rc {\nRC-OK\r}
-    send "echo export 564 factotum factotum/rpc mesh>'#m/ctl'\r"
+    send "echo export 564 factotum factotum/rpc mesh>'#m/ctl' &\r"
     stage A announce {mesh: announce ok}
     exec touch $env(R9_A_READY)
-    while {![file exists $env(R9_STOP)]} {
-        after 500
-        catch { expect -timeout 0 -re {.+} }
-    }
-    catch { expect -timeout 1 -re {.+} }
+    wait_file $env(R9_PHASE_MOUNTED)
+    beacon_start
+    wait_file $env(R9_PHASE_STOP1)
+    beacon_stop
+    wait_file $env(R9_PHASE_RESTART1)
+    beacon_start
+    wait_file $env(R9_PHASE_STOP2)
+    beacon_stop
+    wait_file $env(R9_PHASE_RESTART2)
+    beacon_start
+    wait_file $env(R9_PHASE_ROAM)
+    beacon_stop
+    send "echo remove $aip 255.255.0.0 > /net/ipifc/0/ctl && echo REMOVED\r"
+    stage A remove {\nREMOVED\r}
+    send "echo add $roam_ip 255.255.0.0 > /net/ipifc/0/ctl && echo ADDED\r"
+    stage A add {\nADDED\r}
+    beacon_start
+    wait_file $env(R9_STOP)
     cleanup
     exit 0
 }
@@ -126,57 +115,71 @@ if {$role eq "a"} {
 stage B banner {r9 from the Internet}
 stage B prompt {\n% }
 send "$env(R9_RAMFS)\r"
-stage B ramfs-mounted {ramfs: mounted on}
 stage B ramfs-prompt {\n% }
+send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+stage B ramfs-mounted {\nramfs-ok\r}
+stage B probe-prompt {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
-after 2000
-send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+stage B factotum-prompt {\n% }
+send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
 stage B factotum {\nF-OK\r}
+stage B rpc-prompt {\n% }
 load_feed B $env(R9_B_FEED) B
 send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
 stage B cd {\nCD-OK\r}
-send "mkdir /tmp/srv; bind -c /tmp/srv /srv; bind -a '#s' /srv; echo SRV-OK\r"
+send "mkdir /tmp/srv && bind -c /tmp/srv /srv && bind -a '#s' /srv && echo SRV-OK\r"
 stage B srv {\nSRV-OK\r}
-send "mkdir /tmp/n; mkdir /tmp/n/dom; bind /tmp/n /n; mkdir /n/remote; echo N-OK\r"
+send "mkdir /tmp/n && mkdir /tmp/n/dom && bind -c /tmp/n /n && mkdir /n/remote && echo N-OK\r"
 stage B n {\nN-OK\r}
 send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
 stage B net {\nNET-OK\r}
 send "cat /net/ether0/ifstats\r"
 stage B ifstats {link: 1}
+stage B ifstats-prompt {\n% }
 wait_file $env(R9_A_READY)
-send "echo mount $aip 564 factotum factotum/rpc mesh $anode /n/remote >'#m/ctl'\r"
+send "echo mount $aip 564 factotum factotum/rpc mesh $anode /n/remote >'#m/ctl' && echo MOUNT-OK\r"
+stage B mount {\nMOUNT-OK\r}
 stage B mounted {\n% }
-send "cat /n/remote/lib/namespace >/dev/null; echo M-OK\r"
+send "cat /n/remote/lib/namespace >/dev/null && echo M-OK\r"
 stage B mok {\nM-OK\r}
 
 send "discover -d mesh -m 1 -g 0x4 & echo D-OK\r"
 stage B dok {\nD-OK\r}
+wait_marker $env(R9_B_LOG) {discover: joined 239\.9\.9\.9 on } B joined
+exec touch $env(R9_PHASE_MOUNTED)
 
 # The lifecycle assertions read the capture from the offset after the
 # previous match: the guest's own status lines are the evidence, and the
 # relay/probe flood can never make the matcher skip a transition.
 wait_marker $env(R9_B_LOG) "discover: srv ${anode}_gpu_compute fd=" B srv
-wait_marker $env(R9_B_LOG) "discover: status .*_gpu_compute healthy" B status1
+wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute healthy" B status1
 wait_marker $env(R9_B_LOG) "discover: health replica=1 up" B health1
 wait_marker $env(R9_B_LOG) "discover: healthy node=$anode srv=${anode}_gpu_compute project=/n/dom/mesh/services/gpu/compute/$anode" B healthy
+exec touch $env(R9_PHASE_STOP1)
 
-wait_marker $env(R9_B_LOG) "discover: status .*_gpu_compute unhealthy" B unhealthy
+wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute unhealthy" B unhealthy
 wait_marker $env(R9_B_LOG) "discover: health replica=1 down" B health2down
-wait_marker $env(R9_B_LOG) "discover: status .*_gpu_compute healthy" B healthy2
+exec touch $env(R9_PHASE_RESTART1)
+wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute healthy" B healthy2
 wait_marker $env(R9_B_LOG) "discover: health replica=1 up" B health2up
+exec touch $env(R9_PHASE_STOP2)
 
 wait_marker $env(R9_B_LOG) "discover: pruned srv ${anode}_gpu_compute" B dead
 wait_marker $env(R9_B_LOG) "discover: pruned /n/dom/mesh/services/gpu/compute/$anode" B gonedom
+exec touch $env(R9_PHASE_RESTART2)
 
 wait_marker $env(R9_B_LOG) "discover: healthy node=$anode" B healthy3
+exec touch $env(R9_PHASE_ROAM)
 wait_marker $env(R9_B_LOG) "discover: roaming node=$anode endpoint=169\\.254\\.9\\.11!564" B roaming
 wait_marker $env(R9_B_LOG) "discover: rebound mount=1 node=$anode" B rebound
 after 2000
-send "cat /n/remote/lib/namespace >/dev/null; echo ROAM-OK\r"
+send "cat /n/remote/lib/namespace >/dev/null && echo ROAM-OK\r"
 wait_marker $env(R9_B_LOG) {\nROAM-OK} B roamok
+send "test -f /srv/${anode}_gpu_compute && echo PRESENT-REV\r"
+wait_marker $env(R9_B_LOG) {\nPRESENT-REV} B present
 
 set crl_pos $log_pos
-send "echo 'key proto=mesh_crl dom=mesh serials=1 floor=0' > /mnt/factotum/ctl; echo CRL-OK\r"
+send "echo 'key proto=mesh_crl dom=mesh serials=1 floor=0' > /mnt/factotum/ctl && echo CRL-OK\r"
 wait_marker $env(R9_B_LOG) {\nCRL-OK} B crl
 # The revoked prune may precede the shell's CRL-OK echo, so search from
 # the position before the write for the next prune.
@@ -187,6 +190,7 @@ wait_marker $env(R9_B_LOG) {\nGONE-REV} B gonerev
 
 send "echo ALL-OK\r"
 wait_marker $env(R9_B_LOG) {\nALL-OK} B all
+startup_progress complete
 after 1000
 cleanup
 exit 0

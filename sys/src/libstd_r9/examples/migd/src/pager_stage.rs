@@ -775,6 +775,7 @@ impl SealedPageStager for DsAeadPager {
             packet_seq: seal.seq_nonce,
             pkt_page_idx: u32::from(seal.pkt_page_idx),
             cipher_pfn: phys.0 as u32,
+            valid_len: PAGE_SIZE as u16,
         };
         self.bytes_sealed += PAGE_SIZE as u64;
         self.install_ticket(seal.vpage, ticket)
@@ -802,6 +803,7 @@ impl SealedPageStager for DsAeadPager {
             packet_seq: ticket.seq_nonce,
             pkt_page_idx: u32::from(ticket.pkt_page_idx),
             cipher_pfn: ticket.phys_frame.0 as u32,
+            valid_len: PAGE_SIZE as u16,
         };
         self.bytes_sealed += PAGE_SIZE as u64;
         self.install_ticket(vpage, ds)

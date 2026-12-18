@@ -3,23 +3,39 @@
 #![forbid(unsafe_code)]
 
 fn main() {
+    use rio::config::{CfgRoot, Invocation, StdFs, USAGE, env_override, parse_args, select};
+
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--version") {
-        println!("rio phase-12 native-desktop");
+    if matches!(args.first().map(String::as_str), Some("--seat" | "--persistent")) {
+        let selection = select(None, env_override().as_deref(), &StdFs, &CfgRoot::default());
+        if let Err(error) = rio::desktop::serve_session(selection, args[0] == "--persistent") {
+            eprintln!("rio: {error}");
+            std::process::exit(1);
+        }
         return;
     }
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("usage: rio [--stdio] [--version]");
-        return;
-    }
-    let result = match args.as_slice() {
-        [] => rio::desktop::serve_native(),
-        [flag] if flag == "--stdio" => rio::serve_stdio(),
-        [flag, srv_path] if flag == "--win-shell" => exec_window_shell(srv_path),
-        _ => {
-            eprintln!("usage: rio [--stdio] [--version]");
+    let invocation = match parse_args(&args) {
+        Ok(invocation) => invocation,
+        Err(_) => {
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
+    };
+    let selection = |config: Option<&str>| {
+        select(config, env_override().as_deref(), &StdFs, &CfgRoot::default())
+    };
+    let result = match invocation {
+        Invocation::Version => {
+            println!("rio phase-12 native-desktop");
+            return;
+        }
+        Invocation::Help => {
+            println!("{USAGE}");
+            return;
+        }
+        Invocation::Desktop { config } => rio::desktop::serve_native(selection(config.as_deref())),
+        Invocation::Stdio => rio::serve_stdio(&rio::load_resolved(selection(None))),
+        Invocation::WinShell(srv_path) => exec_window_shell(&srv_path),
     };
     if let Err(err) = result {
         eprintln!("rio: {err}");
@@ -38,7 +54,16 @@ fn exec_window_shell(srv_path: &str) -> std::io::Result<()> {
 
     rfork_self(Rfork::RFNAMEG)?;
     let srv = OpenOptions::new().read(true).write(true).open(srv_path)?;
-    mount(srv.as_fd(), None, Path::new("/dev"), MountFlags::MBEFORE, "")?;
+    let winid = std::env::var("winid").unwrap_or_default();
+    // Harvey's filsysmount: the window's tree on /mnt/wsys, then before /dev.
+    let wsys = Path::new(rio::WSYS_MOUNT);
+    match mount(srv.as_fd(), None, wsys, MountFlags::MREPL, &winid) {
+        Ok(()) => std::os::r9::bind(wsys, Path::new("/dev"), MountFlags::MBEFORE)?,
+        Err(error) => {
+            eprintln!("rio: mount {}: {error}; mounting on /dev", rio::WSYS_MOUNT);
+            mount(srv.as_fd(), None, Path::new("/dev"), MountFlags::MBEFORE, &winid)?;
+        }
+    }
     drop(srv);
     let err = Command::new("/bin/rc").arg("-i").exec();
     Err(err)

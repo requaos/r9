@@ -11,7 +11,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cpusrv::bootstrap_srv::{AuthenticatedClientIdentity, FactotumRpc, run_responder_phase1};
+use cpusrv::bootstrap_srv::{
+    AuthenticatedClientIdentity, FactotumPeer, FactotumRpc, run_responder_phase1,
+};
 use cpusrv::gen1_bridge::{ActiveCapEntry, Gen1TermBridge, StreamTermPipe};
 use cpusrv::sealed_session::{SealedCpuSession, SessionError};
 use crypto::cert::{
@@ -129,7 +131,7 @@ fn fixtures() -> Fixtures {
 fn creds(fx: &Fixtures) -> TerminalDialCredentials {
     TerminalDialCredentials {
         domain: DOMAIN.to_string(),
-        uname: "alice".to_string(),
+        uname: USER_UID.to_string(),
         remote_cmd: "rio".to_string(),
         local_static_priv: CLIENT_STATIC,
         psk: PSK,
@@ -175,11 +177,12 @@ struct MockFactotum<C: CrlChecker> {
     dir: InlineAuthorityDir,
     crl: Arc<C>,
     done: Option<([u8; 32], AuthenticatedClientIdentity)>,
+    uid: Option<u32>,
 }
 
 impl<C: CrlChecker> MockFactotum<C> {
     fn new(dir: InlineAuthorityDir, crl: Arc<C>) -> Self {
-        Self { responder: None, dir, crl, done: None }
+        Self { responder: None, dir, crl, done: None, uid: None }
     }
 }
 
@@ -198,9 +201,10 @@ impl<C: CrlChecker> FactotumRpc for MockFactotum<C> {
         Ok(())
     }
 
-    fn write_msg1(&mut self, msg1: &[u8; MSG1_LEN]) -> Result<[u8; 112], String> {
+    fn write_msg1(&mut self, msg1: &[u8]) -> Result<[u8; 112], String> {
         let responder = self.responder.as_mut().ok_or("not started")?;
-        let (peer, auth) = responder.read_msg1(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
+        let (peer, auth, _) =
+            responder.read_msg1_chained(&X25519, msg1).map_err(|e| format!("{e:?}"))?;
         let user = auth
             .cert
             .verify_chain(
@@ -234,13 +238,21 @@ impl<C: CrlChecker> FactotumRpc for MockFactotum<C> {
                 delegated_parent_uid: user.delegated_parent_uid,
                 groups_mask: user.effective_groups_mask,
                 server_epoch: EPOCH,
+                cert_flags: auth.cert.cert_flags,
             },
         ));
         Ok(msg2)
     }
 
     fn read_done(&mut self) -> Result<([u8; 32], AuthenticatedClientIdentity), String> {
-        self.done.take().ok_or_else(|| "no done grant".to_string())
+        let done = self.done.take().ok_or_else(|| "no done grant".to_string())?;
+        self.uid = Some(done.1.principal_uid);
+        Ok(done)
+    }
+
+    fn peer(&mut self) -> Result<FactotumPeer, String> {
+        let name = self.uid.map(|u| u.to_string());
+        Ok(FactotumPeer { name, ..FactotumPeer::default() })
     }
 }
 
@@ -393,14 +405,10 @@ fn alloc_packet(id: u32, color: u32) -> Vec<u8> {
     let mut packet = vec![0u8; 51];
     packet[0] = b'b';
     packet[1..5].copy_from_slice(&id.to_le_bytes());
-    packet[14..18].copy_from_slice(&0x4444u32.to_le_bytes());
-    packet[19..23].copy_from_slice(&0i32.to_le_bytes());
-    packet[23..27].copy_from_slice(&0i32.to_le_bytes());
-    packet[27..31].copy_from_slice(&16i32.to_le_bytes());
-    packet[31..35].copy_from_slice(&16i32.to_le_bytes());
-    packet[35..39].copy_from_slice(&0i32.to_le_bytes());
-    packet[39..43].copy_from_slice(&0i32.to_le_bytes());
-    packet[43..47].copy_from_slice(&16i32.to_le_bytes());
+    packet[10..14].copy_from_slice(&r9term_draw::devdraw_srv::RGBA32.to_le_bytes());
+    for (i, v) in [0i32, 0, 16, 16, 0, 0, 16, 16].iter().enumerate() {
+        packet[15 + 4 * i..19 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
     packet[47..51].copy_from_slice(&color.to_le_bytes());
     packet
 }
@@ -412,13 +420,14 @@ fn load_packet(id: u32) -> Vec<u8> {
     packet[13..17].copy_from_slice(&16i32.to_le_bytes());
     packet[17..21].copy_from_slice(&16i32.to_le_bytes());
     for pixel in packet[21..].chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[0x30, 0x20, 0x10, 0xFF]);
+        // r8g8b8a8 in Plan 9 memory order: A,B,G,R.
+        pixel.copy_from_slice(&[0xFF, 0x30, 0x20, 0x10]);
     }
     packet
 }
 
 fn draw_packet(dst: u32, src: u32) -> Vec<u8> {
-    let mut packet = vec![0u8; 37];
+    let mut packet = vec![0u8; 45];
     packet[0] = b'd';
     packet[1..5].copy_from_slice(&dst.to_le_bytes());
     packet[5..9].copy_from_slice(&src.to_le_bytes());
@@ -449,7 +458,10 @@ fn full_reverse_mount_rasterizes_draw_serves_mouse_cons_and_snarf() {
     assert_eq!(session.mux.rx_direction(), Direction::ServerToClient);
     assert_eq!(session.cpu_session_id, 1);
     assert_eq!(session.server_epoch, EPOCH);
-    assert_eq!(session.authenticated_uid, USER_UID);
+    assert!(matches!(
+        session.identity,
+        r9term_proto::handshake::TerminalIdentity::Legacy { uid: USER_UID, .. }
+    ));
     let expected_cap = session.expected_term_cap;
 
     let clipboard = Arc::new(Mutex::new(String::new()));
@@ -503,14 +515,16 @@ fn full_reverse_mount_rasterizes_draw_serves_mouse_cons_and_snarf() {
     walk(&mut child_pipe, 1, 7, b"dev");
     walk(&mut child_pipe, 7, 8, b"snarf");
     open(&mut child_pipe, 8, ORDWR);
-    write(&mut child_pipe, 8, b"hello snarf");
-    assert_eq!(clipboard.lock().expect("clipboard").as_str(), "hello snarf");
+    let mut snarf = vec![b'x'; 4095];
+    snarf.extend_from_slice(&[0, 0]);
+    write(&mut child_pipe, 8, &snarf);
+    assert_eq!(clipboard.lock().expect("clipboard").as_bytes(), snarf);
     assert_eq!(rpc(&mut child_pipe, Msg::Tclunk { tag: 8, fid: 8 }), Msg::Rclunk { tag: 8 });
 
     walk(&mut child_pipe, 1, 9, b"dev");
     walk(&mut child_pipe, 9, 10, b"snarf");
     open(&mut child_pipe, 10, 0);
-    assert_eq!(read(&mut child_pipe, 10, 64), b"hello snarf");
+    assert_eq!(read(&mut child_pipe, 10, 8192), snarf);
     assert_eq!(rpc(&mut child_pipe, Msg::Tclunk { tag: 9, fid: 10 }), Msg::Rclunk { tag: 9 });
 
     walk(&mut child_pipe, 1, 11, b"dev");
@@ -691,7 +705,9 @@ fn tampered_macs_and_replayed_nonces_fail_closed_over_a_stream() {
 
     // A tampered Payload MAC is refused.
     let (mut client, mut server) = mux_pair();
-    let mut packet = seal_frame(&mut client, MeshLane::BulkPage, 118, &[7; 64]);
+    let mut body = [7; 64];
+    body[12..16].copy_from_slice(&48u32.to_le_bytes());
+    let mut packet = seal_frame(&mut client, MeshLane::BulkPage, 118, &body);
     *packet.last_mut().expect("payload") ^= 0x80;
     write_lane_frame(&mut client_side, MeshLane::BulkPage, &packet).expect("write");
     let (lane, mut received) = read_frame(&mut server_side);

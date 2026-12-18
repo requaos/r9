@@ -47,9 +47,9 @@
 #      create_new and a second mkdir refused as `create: file exists`;
 #      a directory listed, and one of 200 files listed across several
 #      directory reads; 100 KiB past one 9P message each way; fs::copy;
-#      rename refused with the kernel's words (every device refuses
-#      wstat); canonicalize with `..` resolved; a file and a directory
-#      removed; /dev listed with its thirteen files, /dev/pid read and equal
+#      rename through ramfs's wstat, onto an existing name refused;
+#      canonicalize with `..` resolved; a file and a directory
+#      removed; /dev listed with its fourteen files, /dev/pid read and equal
 #      to the pid; a file of /env (#e) created, written, read, stat'd and
 #      removed; the standard streams the console (IsTerminal by fd2path);
 #      vectored reads and writes; the working directory read and changed;
@@ -291,8 +291,6 @@
 #      was refused, `unmount: name not in union`).  And the kernel's end
 #      of a mounted pipe goes with the mount (plan 13-01's deferred item
 #      6): the server's read returns.
-#      The kernel prints its `devmnt: server error` line for each refusal
-#      the service answers, so its lines stand between the program's.
 #      The whole-capture pass counts the 28 `ok` lines and refuses a
 #      `FAIL`.
 #   4l. `factotum` (plan 06-01, USER-05): `/bin/factotum -s factotum` starts
@@ -305,7 +303,7 @@
 #      `pass`, `p9any` v1 + `p9sk1` mutual auth, `p9any` v2 client,
 #      wrong-password key disabling, tampered-ticket refusal,
 #      `mkserverticket` fallback when `authsrv` is offline, `DMEXCL` locking
-#      on `log`, `-g` refusal, and `#¤/caphash` -> `#¤/capuse` uid transition
+#      on `log`, `-g` getkey prompt, and `#¤/caphash` -> `#¤/capuse` uid transition
 #      (`glenda` -> `norbert`) with one-shot replay refusal.  The whole-
 #      capture pass counts the 12 `ok` lines and refuses a `FAIL`.
 #
@@ -553,9 +551,8 @@ stage segshare-prompt {% }
 # --- 4c. std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02) --
 # ramfs, run bare, mounts itself on /tmp and says nothing; fstest then
 # runs its checks there and on the kernel's devices (/dev, bound from #c,
-# and /env, bound from #e).  The kernel prints a line of its own when a
-# file server refuses (devmnt: server error: ...), so whole lines may
-# stand between the program's.
+# and /env, bound from #e).  A refusal ramfs answers reaches the program
+# in ramfs's own words (Harvey's devmnt: error(r->reply.ename)).
 slow "ramfs"
 stage fs-ramfs-prompt {% }
 slow "/bin/fstest"
@@ -565,12 +562,12 @@ stage fs-exists {fstest: create_new /tmp/fstest\.txt: create: file exists \(os e
 stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD only \(os error [0-9]+\)}
 stage fs-listing {fstest: /tmp holds: fstest\.d/ fstest\.txt}
 stage fs-many {fstest: /tmp/fstest\.d listed 200 files across its directory reads}
-stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: devmnt: server error \(os error [0-9]+\)}
-stage fs-rename {fstest: rename /tmp/fstest\.txt: wstat: device does not implement wstat \(os error [0-9]+\)}
+stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: directory not empty \(os error [0-9]+\)}
+stage fs-rename {fstest: rename onto /tmp/fstest\.txt: file exists \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
 stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
 stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
 stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
-stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner null pid random swap sysname sysstat time urandom user}
+stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner mnt null pid principal random swap sysname sysstat time urandom user}
 stage fs-env {fstest: /env/fstest is a file of 8 bytes, modified 0 s after the epoch}
 stage fs-terminal {fstest: the standard streams are the console}
 stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
@@ -896,10 +893,32 @@ stage time-prompt {% }
 # list; rc runs the second call when the first has returned.)
 slow {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
 stage spawn-fn-def {% }
-set timeout 600                    ;# the sweep: 2,176 forks, TCG-sized
 slow {f a a a a a a a a a a a;f a a a a a a a}
-stage spawn-loop {% }
-set timeout 120
+# On hosted TCG each leaf can take 1.5 s. Only a complete leaf resets the idle timer.
+set leaves 0
+set deadline [expr {[clock seconds] + 4500}]
+expect {
+    -re {(?:^|\n)spawn\r*\n} {
+        incr leaves
+        if {$leaves > 2176 || [clock seconds] >= $deadline} {
+            puts stderr "std-r9-x64: FAILED spawn-loop: $leaves leaves, sweep limit exceeded"
+            cleanup
+            exit 1
+        }
+        if {$leaves % 128 == 0} { puts stderr "std-r9-x64: spawn-loop $leaves/2176" }
+        exp_continue
+    }
+    -re {% } {
+        if {$leaves != 2176} {
+            puts stderr "std-r9-x64: FAILED spawn-loop: $leaves leaves, want 2176"
+            cleanup
+            exit 1
+        }
+        puts stderr "std-r9-x64: stage ok — spawn-loop"
+    }
+    timeout { puts stderr "std-r9-x64: TIMEOUT at stage: spawn-loop ($leaves/2176)"; cleanup; exit 1 }
+    eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: spawn-loop"; cleanup; exit 1 }
+}
 
 # --- 4h. std::process, std::env and pipes (plan 09-11, STD-05) ----------
 # A child is a fork and an exec: the backend's waiter thread forks it, it
@@ -1057,8 +1076,7 @@ stage alloc-prompt {% }
 # read by shape: the numbers are the kernel's (a pid, a descriptor), and a
 # refusal's words are the kernel's own.  The fork opens the leg — its two
 # checks run while the program has the one thread.  The kernel prints an
-# exit line per child and per thread, and its `devmnt: server error` line
-# for each refusal the service answers, so its lines stand between the
+# exit line per child and per thread, so its lines stand between the
 # program's.  The union directory's listing is the donor's (plan 13-01's
 # deferred item 1): /dev with the environment bound after it lists every
 # member (this image has no disk, so #S — the lookup's member — has
@@ -1076,7 +1094,7 @@ stage srv-arenas-line {srvtest: a large buffer filled before the fork is whole a
 stage srv-arenas {srvtest: ok fork-arenas-apart\r}
 stage srv-fd-kernels-line {srvtest: fd [0-9]+ read `012`, and #d/[0-9]+ read on: `3456789`\r}
 stage srv-fd-kernels {srvtest: ok fd-is-the-kernels\r}
-stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `12`: the clone began where the original stood, and their offsets part \(a chan is a value on r9\)\r}
+stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `34`: the clone began where the original stood, and the two share one offset\r}
 stage srv-fd-clone {srvtest: ok fd-owned-clone-is-dup\r}
 stage srv-fd-round-trip-line {srvtest: fd [0-9]+ through OwnedFd, a raw number, a borrow and a File again: `0123456789`, its clone [0-9]+\r}
 stage srv-fd-round-trip {srvtest: ok fd-file-owned-round-trip\r}
@@ -1086,6 +1104,8 @@ stage srv-fd-stdio-line {srvtest: the standard streams, raw and borrowed, locked
 stage srv-fd-stdio {srvtest: ok fd-stdio-are-012\r}
 stage srv-fd-pipe-line {srvtest: a pipe's ends through OwnedFd carry `through an OwnedFd`\r}
 stage srv-fd-pipe {srvtest: ok fd-pipe-through-owned\r}
+stage srv-fd-many-pipes-line {srvtest: 40 pipes open at once, highest fd [0-9]+\r}
+stage srv-fd-many-pipes {srvtest: ok fd-many-pipes\r}
 stage srv-fd-child-line {srvtest: a ChildStdout read `fd-child`, a ChildStdin from an OwnedFd wrote `a child's standard input`\r}
 stage srv-fd-child {srvtest: ok fd-child-streams\r}
 stage srv-fd-terminal-line {srvtest: IsTerminal of stdin, stdout, stderr, /dev/null and an OwnedFd of it: \(true, true, true, false, false, false\)\r}
@@ -1119,7 +1139,7 @@ stage srv-ns-post-exists {srvtest: post_service of a name already posted: create
 stage srv-ns-post-refuses {srvtest: ok ns-post-refuses\r}
 stage srv-ns-openoptions-line {srvtest: in the ramfs a file asked 0600 is 600 and one unasked 664 \(its root is 0775\); in the kernel's service device, which keeps the bits, one unasked is 666; an /env file opened remove-on-close is there with its dup alive: true, and with the dup gone: true; a mode word reads 644 and takes 20000000600\r}
 stage srv-ns-openoptions {srvtest: ok ns-openoptions\r}
-stage srv-ns-close-on-exec-line {srvtest: cat's stdin from the file said `from a file of /tmp`; from the file opened close-on-exec `` \(the child's words on stderr: `cat: error reading <stdin>: pread: bad fd`\)\r}
+stage srv-ns-close-on-exec-line {srvtest: cat's stdin from the file said `from a file of /tmp`; from the file opened close-on-exec `` \(the child's words on stderr: `cat: error reading <stdin>: pread: bad fd \(os error [0-9]+\)`\)\r}
 stage srv-ns-close-on-exec {srvtest: ok ns-close-on-exec\r}
 stage srv-ns-mount-not-9p {srvtest: mount of a file that is no conversation: mount: fd is not a 9P connection \(os error [0-9]+\)\r}
 stage srv-ns-mount-auth {srvtest: mount with an auth fd: mount: auth fd unsupported this era \(D-02\) \(os error [0-9]+\)\r}
@@ -1146,7 +1166,7 @@ stage srv-unmounted {srvtest: ok srv-unmounted\r}
 # after the unmount by name).
 stage srv-the-end-line {srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: yes: at end of file; it answered attach 2, [^\r\n]*\r}
 stage srv-the-end {srvtest: ok srv-the-end\r}
-stage srv-pass {srvtest: PASS 28 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+stage srv-pass {srvtest: PASS 29 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
 stage srv-prompt {% }
 
@@ -1173,7 +1193,7 @@ stage factotum-wrong-pw {factotumtest: ok wrong-password-disables\r}
 stage factotum-tampered {factotumtest: ok tampered-ticket-rejected\r}
 stage factotum-self-ticket {factotumtest: ok mkserverticket-fallback\r}
 stage factotum-dmexcl {factotumtest: ok dmexcl-lock\r}
-stage factotum-g-refused {factotumtest: ok g-flag-refused\r}
+stage factotum-g-getkey {factotumtest: ok g-getkey-agent\r}
 stage factotum-capuse {factotumtest: ok caphash-capuse-uid-transition\r}
 stage factotum-pass {factotumtest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
@@ -1229,7 +1249,7 @@ puts stderr "std-r9-x64: threads ok — 25 checks over rfork, RFSTACK and the To
 # synctest's count, the same way: each of its 13 checks printed its `ok`
 # line, and none printed a FAIL.
 set sync_okd [regexp -all {(?:^|\n)synctest: ok [a-z-]+\r*\n} $whole]
-if {$sync_okd != 12} {
+if {$sync_okd != 13} {
     puts stderr "std-r9-x64: FAILED — $sync_okd synctest ok lines in the capture, want 13 (a check that did not run prints none)"
     exit 1
 }
@@ -1237,7 +1257,7 @@ if {[string first "synctest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a synctest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: sync ok — 12 checks over the futex-shaped locks on rendezvous, none failed"
+puts stderr "std-r9-x64: sync ok — 13 checks including note stack bounds, none failed"
 # semrace's refusal: its stages are presence assertions, and a FAIL line
 # anywhere in the capture is one.
 if {[string first "semrace: FAIL" $whole] >= 0} {
@@ -1301,19 +1321,19 @@ if {[string first "alloctest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: alloc ok — 12 checks of std::alloc over one shared segment (a spawn with 64 MiB of large buffers alive cost $alloc_ratio times one without, a buffer cut to 3 MiB gave back $alloc_cut pages, a 32 MiB buffer's free gave back $alloc_freed, and a byte written into each of 1,025 buffers took the kernel $alloc_took frames), none failed"
-# srvtest's count, the same way: each of its 28 checks printed its `ok`
+# srvtest's count, the same way: each of its 29 checks printed its `ok`
 # line, and none printed a FAIL.  (A name here holds digits too —
 # `fd-stdio-are-012`, `fd-option-is-4`.)
 set srv_okd [regexp -all {(?:^|\n)srvtest: ok [a-z0-9-]+\r*\n} $whole]
-if {$srv_okd != 28} {
-    puts stderr "std-r9-x64: FAILED — $srv_okd srvtest ok lines in the capture, want 28 (a check that did not run prints none)"
+if {$srv_okd != 29} {
+    puts stderr "std-r9-x64: FAILED — $srv_okd srvtest ok lines in the capture, want 29 (a check that did not run prints none)"
     exit 1
 }
 if {[string first "srvtest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a srvtest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (the union directory's listing is the donor's, a mount leaves by its service's name, and the kernel's end of a mounted pipe goes with the mount), none failed"
+puts stderr "std-r9-x64: srvtest ok — 29 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (the union directory's listing is the donor's, a mount leaves by its service's name, and the kernel's end of a mounted pipe goes with the mount), none failed"
 # factotumtest's count, the same way: each of its 12 checks printed its `ok`
 # line, and none printed a FAIL.
 set factotum_okd [regexp -all {(?:^|\n)factotumtest: ok [a-z0-9-]+\r*\n} $whole]
@@ -1325,7 +1345,7 @@ if {[string first "factotumtest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a factotumtest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: factotum ok — 12 checks: live Rust /bin/factotum mounted from rc and /srv, ctl masking, pass, p9any v1/v2 + p9sk1 over loopback TCP authsrv, wrong-password disable, tampered-ticket refusal, mkserverticket fallback, DMEXCL, -g refusal, and #¤/caphash -> #¤/capuse uid transition, none failed"
+puts stderr "std-r9-x64: factotum ok — 12 checks: live Rust /bin/factotum mounted from rc and /srv, ctl masking, pass, p9any v1/v2 + p9sk1 over loopback TCP authsrv, wrong-password disable, tampered-ticket refusal, mkserverticket fallback, DMEXCL, -g getkey prompt, and #¤/caphash -> #¤/capuse uid transition, none failed"
 # elftest's refusal count, the same way: each of its 25 refusals printed
 # its `ok` line with the kernel's words in the child's message, and none
 # printed a FAIL.  (The image leg's seven `ok` lines were each a stage.)
@@ -1349,5 +1369,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (25 checks; a guard page's kill named by its pid, `thread::scope` lent a frame's local across one fork and two, a join answered a thread that a panic, a guard page and a kill note each ended, and a program's exit ended its threads), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them, and a note with SP forged into the heap or rodata was refused by the kernel's stack check while a note on a real stack was answered (13 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), std::os::fd and std::os::r9 named the kernel's descriptors and changed its name space, forked and waited, and a Rust 9P server was posted, mounted on /mnt and read and written through std::fs, 64 KiB each way (28 checks; three kernel findings pinned as the kernel has them), Rust factotum mounted from rc and /srv, masked ctl secrets, served pass and p9any v1/v2 + p9sk1 over loopback TCP authsrv, disabled wrong keys, refused tampered tickets, fell back to mkserverticket, enforced DMEXCL, refused -g, and minted a #¤/caphash capability accepted once by #¤/capuse (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (25 checks; a guard page's kill named by its pid, `thread::scope` lent a frame's local across one fork and two, a join answered a thread that a panic, a guard page and a kill note each ended, and a program's exit ended its threads), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them, and a note with SP forged into the heap or rodata was refused by the kernel's stack check while a note on a real stack was answered (13 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), std::os::fd and std::os::r9 named the kernel's descriptors and changed its name space, forked and waited, and a Rust 9P server was posted, mounted on /mnt and read and written through std::fs, 64 KiB each way (29 checks; three kernel findings pinned as the kernel has them), Rust factotum mounted from rc and /srv, masked ctl secrets, served pass and p9any v1/v2 + p9sk1 over loopback TCP authsrv, disabled wrong keys, refused tampered tickets, fell back to mkserverticket, enforced DMEXCL, loaded a -g prompted key, and minted a #¤/caphash capability accepted once by #¤/capuse (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

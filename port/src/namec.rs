@@ -95,6 +95,9 @@ fn legacy_gate(c: &Chan) -> core::result::Result<(), Words> {
 /// string a call copies in. 16 KiB is the largest quick-fit size class.
 pub const PATHMAX: usize = 16 * 1024;
 
+/// The donor's `Enoattach`: RFNOMNT refused a mount or a `#` attach.
+pub const ENOATTACH: &str = "mount/attach disallowed";
+
 /// What the caller intends — the donor namec's amode decides whether the
 /// FINAL component crosses a mount point (chan.c: Aopen/Abind domount,
 /// Amount/Atodir do not).
@@ -547,6 +550,15 @@ pub fn namec(
         b'#' => {
             nomount = true;
             let (rune, w) = first_rune(&path[1..]).map_err(Words::from)?;
+            // RFNOMNT sandboxing (the donor's namec): pipes, this process's
+            // fds and env, cons and proc stay reachable; nothing else.
+            let noattach = {
+                let node = LockNode::new();
+                pg.lock(&node).noattach()
+            };
+            if noattach && !"|decp".contains(rune) {
+                return Err(Words::from(ENOATTACH));
+            }
             let after = &path[1 + w..];
             let (spec, rest_start) = match after.iter().position(|&b| b == b'/') {
                 Some(i) => (&after[..i], 1 + w + i + 1),
@@ -749,8 +761,25 @@ fn namec_walk(
             // through the chain as it stands at open time.
             // One member is no union — the redirect alone reads it.
             if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.as_slice().len() > 1 {
-                let members = chain.into_members();
-                nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
+                let mut members = chain.into_members();
+                // A flagged caller's union listing skips legacy members, as its walks do.
+                if current_no_legacy() {
+                    members.retain_mut(|m| {
+                        if m.untrusted_wire {
+                            m.ring = None;
+                            close_chan(m);
+                        }
+                        !m.untrusted_wire
+                    });
+                }
+                if members.len() > 1 {
+                    nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
+                } else {
+                    for m in &mut members {
+                        m.ring = None;
+                        close_chan(m);
+                    }
+                }
             }
             let old = core::mem::replace(c, nc);
             if old.dev == DEV_MNT {
@@ -1035,6 +1064,13 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
     // The donor's COPEN — every funnel-opened chan is marked;
     // Chan::dup's pipe-reference rule and close_chan's dispatch read it.
     opened.copen = true;
+    // A device may hand back another chan (devsrv's posted conversation): it
+    // keeps the walked chan's mark, and a marked one is refused here too.
+    opened.untrusted_wire |= c.untrusted_wire;
+    if legacy_refused(&opened) {
+        close_chan(&opened);
+        return Err("open: permission denied: RFNOLEGACY");
+    }
     // The union the walked directory sits at rides to the opened chan
     // (the donor opens the walked chan itself; a device's open here
     // mints a fresh one).
@@ -1073,6 +1109,15 @@ pub fn remove_chan(c: &Chan) -> Result<()> {
         DEV_ENV => crate::devenv::remove(c),
         DEV_MNT => crate::devmnt::remove(c),
         _ => Err("remove: device does not implement remove"),
+    }
+}
+
+/// The wstat dispatch (sys_wstat/sys_fwstat, after validstat): DEV_MNT
+/// forwards Twstat to its server; every other device refuses loudly.
+pub fn wstat_chan(c: &Chan, stat: &[u8]) -> Result<()> {
+    match c.dev {
+        DEV_MNT => crate::devmnt::wstat(c, stat),
+        _ => Err("wstat: device does not implement wstat"),
     }
 }
 
@@ -1128,6 +1173,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
 /// create op error loudly (never a silent no-op); devenv (env keys),
 /// devsrv (service names), and devmnt (Tcreate) support creation.
 pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
+    legacy_gate(c).map_err(|_| "create: permission denied: RFNOLEGACY")?;
     let mut created = match c.dev {
         DEV_ENV => crate::devenv::create(c, name, mode, perm)?,
         DEV_SRV => crate::devsrv::create(c, name, mode, perm)?,
@@ -1161,7 +1207,12 @@ pub fn create_chan_union(
     let Some(chain) = chain else {
         return create_chan(c, name, mode, perm);
     };
+    let mut refused = false;
     for entry in chain.as_slice() {
+        if legacy_refused(&entry.to) {
+            refused = true;
+            continue;
+        }
         let mut base = entry.to.op_clone();
         base.path = c.path.clone();
         match base.dev {
@@ -1172,6 +1223,9 @@ pub fn create_chan_union(
             DEV_ENV | DEV_SRV | DEV_MNT => return create_chan(&base, name, mode, perm),
             _ => continue,
         }
+    }
+    if refused {
+        return Err("create: permission denied: RFNOLEGACY");
     }
     Err("namec: device has no create")
 }
