@@ -1,0 +1,18 @@
+[package]
+name = "r9-procmacro-srv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "r9_procmacro_srv"
+path = "src/lib.rs"
+
+[[bin]]
+name = "demo-macro"
+path = "src/bin/demo_macro.rs"
+
+[workspace]
+
+[profile.release]
+panic = "abort"
