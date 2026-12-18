@@ -920,7 +920,9 @@ fn requested_perms(mode: u8) -> Result<PermMask> {
         OREAD => PermMask::READ,
         OWRITE => PermMask::WRITE,
         ORDWR => PermMask::READ.union(PermMask::WRITE),
-        _ => PermMask::EXEC,
+        // The kernel executes through OEXEC and reads the staged image
+        // through the same open handle, so EXEC carries READ.
+        _ => PermMask::EXEC.union(PermMask::READ),
     })
 }
 

@@ -5,6 +5,9 @@ arch = "amd64"
 image = "boot-fossil"
 
 [[dir]]
+path = "/bin"
+
+[[dir]]
 path = "/boot"
 
 [[dir]]
@@ -13,14 +16,18 @@ path = "/dev"
 [[dir]]
 path = "/env"
 
+# Empty mount targets the initrd must carry for newns's device and bin binds.
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/proc"
+
 [[dir]]
 path = "/root"
 
 [[dir]]
 path = "/srv"
-
-[[dir]]
-path = "/tmp"
 
 [[file]]
 path = "/boot/boot"
