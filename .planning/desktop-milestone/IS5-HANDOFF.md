@@ -29,6 +29,10 @@ The graphics guest used the desktop kernel with a disposable serial login image 
 
 ## Evidence
 
+The combined ARM64 HVF acceptance run on `db9de721` (`target/gates/is4-live/run.j6QhHD/`, `target/kl2-combined-all.log`) passed all enabled legs in a single invocation using the previously assembled bootfs stage with rebuilt test and service binaries. It checked native read and revocation, process and cold restart, independent SID lifetimes, two guest-to-guest transfers (logout 2,100,342,938 → 6,778,560,945; domain revoke 2,005,726,949 → 6,337,784,544), and three distinct graphical scanouts. The original shell regained control and both compositors were reaped.
+
+The ARM64 kernel quick pass on `db9de721` built a fresh bootfs in a separate checkout, reused the same assembly across five runs, and passed tier-1 on both HVF and TCG plus smoke, network smoke and CPU on HVF (`target/gates/kl2-quick/`). The architecture Clippy checks passed for `virtshell` and `q35cpu`.
+
 The ARM64 HVF run at `e5ee92cb` (`target/gates/is4-live/run.Rz9A48/`, `target/kl2-restore-all.log`) passed six single-guest boots and two fresh pairs. The first pair advanced 2,074,021,072 → 6,712,673,225, stopped the remote job on logout and kept a detached sibling alive. The second advanced 2,063,774,903 → 6,290,794,815 and reaped both source logins and the remote process on domain revocation. These are kernel process snapshots, not a simulated counter. The isolated review also passed 1,247 port tests (four ignored) and the x64 `dev_exec`/`dev_cap` cross-check.
 
 ```sh
