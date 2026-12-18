@@ -43,9 +43,9 @@ Create pure-Rust `#![forbid(unsafe_code)]` crate `r9-pkgstore`:
 
 ### Task 3: General Manifest Audit & `xtask` Initrd Allowlist Gate
 1. Add `xtask/src/pkgstore.rs` (`cargo xtask pkg-publish --arch <arch> --out <pkgs.idx> --venti-dir <dir>`): builds & hashes all `r9pkgs` binaries, emits a signed `R9PKG01` index.
-2. Register `bar`, `paint`, `vwhois`, `webfs`, `migd`, `migctl`, `fossilsrv`, `ventisrv` in `xtask/src/multicall.rs` (`SINGLE` / `MULTICALL`) as appropriate.
+2. Register `bar`, `paint`, `vwhois`, `webfs`, `r9-git` (also aliased as `git`), `migd`, `migctl`, `fossilsrv`, `ventisrv` in `xtask/src/multicall.rs` (`SINGLE` / `MULTICALL`) as appropriate.
 3. Audit `xtask/manifests/{amd64,arm64}/`:
-   - Add `migd`, `migctl`, `bar`, `paint`, `vwhois`, `webfs`, and all 39 `guitools` tool aliases (`stats`, `clock`, `winwatch`, `colors`, `lens`, `page`, `vt`, etc.) to the general desktop / Fossil rootfs manifests (`rootfs-base.toml`, `rootfs-desktop.toml`, `rootfs-dev.toml` with `/sys/src`).
+   - Add `migd`, `migctl`, `r9-git` (`git`), `bar`, `paint`, `vwhois`, `webfs`, and all 39 `guitools` tool aliases (`stats`, `clock`, `winwatch`, `colors`, `lens`, `page`, `vt`, etc.) to the general desktop / Fossil rootfs manifests (`rootfs-base.toml`, `rootfs-desktop.toml`, `rootfs-dev.toml` with `/sys/src`).
    - Add an initrd allowlist check in `cargo xtask check` verifying `initrd-*.toml` / `boot-fossil.toml` contain ONLY early-boot allowlisted packages (`boot`, `fossilsrv`, `ventisrv`, `paqfs`, `factotum`, `ipconfig`, `mount`, `bind`, `rc`, `cat`, `ramfs`, `inst`) — zero desktop/test/source bloat!
 
 ---

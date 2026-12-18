@@ -21,7 +21,7 @@
 ## Tasks (RED -> Implement -> 2x GREEN)
 
 ### Task 1: Canonical `r9pkgs` Catalog (`nix/pkgs/r9pkgs.nix` + `sys/src/lib/r9-nixcfg/src/pkgs.rs`)
-1. Define the single canonical package catalog containing every package listed in `docs/r9pkgs/README.md` §2 — explicitly including **`migd`**, **`migctl`**, **`fossilsrv`**, **`ventisrv`**, **`stats`** (and all `guitools` sub-aliases), **`bar`**, **`paint`**, **`vwhois`**, **`webfs`**, **`audiomux`**, **`chat-rs`**, **`upas`**, **`doctools`**, and source bundles (`r9-src`, `libstd-r9-src`, `r9-man`, `r9-fonts`, `r9-wallpapers`).
+1. Define the single canonical package catalog containing every package listed in `docs/r9pkgs/README.md` §2 — explicitly including **`migd`**, **`migctl`**, **`fossilsrv`**, **`ventisrv`**, **`r9-git`** (with `/bin/git` alias), **`stats`** (and all `guitools` sub-aliases), **`bar`**, **`paint`**, **`vwhois`**, **`webfs`**, **`audiomux`**, **`chat-rs`**, **`upas`**, **`doctools`**, and source bundles (`r9-src`, `libstd-r9-src`, `r9-man`, `r9-fonts`, `r9-wallpapers`).
 2. Each package record specifies:
    - `name` (canonical attribute name, e.g. `"migd"`, `"bar"`, `"stats"`)
    - `binary_crate` (which ELF provides it, e.g. `"guitools"` for `"stats"`, `"migd"` for `"migd"`)
