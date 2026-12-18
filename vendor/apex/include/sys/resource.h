@@ -14,6 +14,25 @@
     This header file is an extension to ANSI/POSIX
 #endif
 
+#include <sys/types.h>
+
+#define RUSAGE_SELF 0
+#define RUSAGE_CHILDREN (-1)
+
+typedef unsigned long rlim_t;
+struct rlimit {
+	rlim_t rlim_cur;
+	rlim_t rlim_max;
+};
+
+#define RLIM_INFINITY (~(rlim_t)0)
+#define RLIMIT_CPU 0
+#define RLIMIT_FSIZE 1
+#define RLIMIT_DATA 2
+#define RLIMIT_STACK 3
+#define RLIMIT_CORE 4
+#define RLIMIT_RSS 5
+
 struct rusage {
 	struct timeval ru_utime;	/* user time used */
 	struct timeval ru_stime;	/* system time used */
@@ -34,5 +53,17 @@ struct rusage {
 	long	ru_nivcsw;		/* involuntary " */
 #define	ru_last		ru_nivcsw
 };
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+extern int getrlimit(int, struct rlimit *);
+extern int setrlimit(int, const struct rlimit *);
+extern int getrusage(int, struct rusage *);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* !__RESOURCE_H__ */

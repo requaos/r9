@@ -68,6 +68,14 @@ typedef long ssize_t;
 #define	_SC_SAVED_IDS		9	/* saved suid/sgid per process */
 #define	_SC_VERSION		10	/* this version */
 #define _SC_LOGIN_NAME_MAX	11	/* max length of a login name */
+#define _SC_PAGESIZE		12	/* page size in bytes */
+#define _SC_PAGE_SIZE		_SC_PAGESIZE
+#define _SC_NPROCESSORS_ONLN	13	/* online processors */
+#define _SC_NPROCESSORS_CONF	14	/* configured processors */
+#define _SC_PHYS_PAGES		15	/* physical pages */
+#define _SC_AVPHYS_PAGES	16	/* available physical pages */
+#define _SC_GETPW_R_SIZE_MAX	17	/* getpw*_r buffer hint */
+#define _SC_IOV_MAX		18	/* iovec limit */
 
 /* pathconf argument */
 #define _PC_LINK_MAX		1
@@ -114,6 +122,7 @@ extern char *cuserid(char *);
 extern char *ttyname(int);
 extern int isatty(int);
 extern long sysconf(int);
+extern int getpagesize(void);
 #ifdef __TYPES_H
 extern pid_t getpid(void);
 extern pid_t getppid(void);
@@ -141,6 +150,7 @@ extern long pathconf(const char *, int);
 extern long fpathconf(int, int);
 #ifdef __TYPES_H
 extern int chown(const char *, uid_t, gid_t);
+extern int fchown(int, uid_t, gid_t);
 #endif
 
 /* input and output primitives */

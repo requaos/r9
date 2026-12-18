@@ -42,6 +42,7 @@ extern char *strstr(const char *, const char *);
 extern char *strtok(char *, const char *);
 extern void *memset(void *, int, size_t);
 extern char *strerror(int);
+extern char *strsignal(int);
 extern size_t strlen(const char *);
 extern size_t strnlen (const char *, size_t);
 extern int strverscmp (const char *, const char *);

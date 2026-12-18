@@ -60,6 +60,7 @@ struct	stat {
 #define	S_IXOTH	00001		/* execute permission: other */
 
 #ifdef _BSD_EXTENSION
+#define S_ISLNK(m)	(((m)&S__MASK) == 0120000)
 #define S_IFMT S__MASK
 #define S_IFDIR 0040000
 #define S_IFCHR 0020000
@@ -80,6 +81,7 @@ extern int __fstat(int, struct stat *);
 #define fstat(i, s) __fstat(i, s)
 
 extern int chmod(const char *, mode_t);
+extern int fchmod(int, mode_t);
 
 #ifdef _BSD_EXTENSION
 extern int	lstat(const char *, struct stat *);

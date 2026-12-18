@@ -44,6 +44,7 @@ extern int __atexit(void (*func)(void));
 #define atexit __atexit
 extern void exit(int);
 extern char *getenv(const char *);
+extern char *realpath(const char *, char *);
 extern int system(const char *);
 extern void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));
 extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));

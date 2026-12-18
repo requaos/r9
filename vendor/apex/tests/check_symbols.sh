@@ -19,6 +19,11 @@ malloc calloc realloc free atoi strtol qsort abort exit
 open create __read __write pread pwrite __close lseek __pipe __dup getcwd __chdir
 __open
 printf snprintf fprintf fopen fread fwrite fclose
+clock_gettime clock_getres getpagesize realpath
+getrusage getrlimit setrlimit getpwuid_r getpwnam_r strsignal fchown
+pthread_mutex_init pthread_mutex_lock pthread_mutex_unlock
+pthread_once pthread_key_create pthread_key_delete
+pthread_getspecific pthread_setspecific
 r9_segattach segfree segdetach
 convM2D convD2M sizeD2M
 _Znwm _ZdlPv __cxa_pure_virtual

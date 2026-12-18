@@ -45,6 +45,19 @@ sysconf(int name)
 		return _POSIX_VERSION;
 	case _SC_LOGIN_NAME_MAX:
 		return L_cuserid;
+	case _SC_PAGESIZE:
+		/* _SC_PAGE_SIZE is an alias of _SC_PAGESIZE. */
+		return 4096;
+	case _SC_NPROCESSORS_ONLN:
+	case _SC_NPROCESSORS_CONF:
+		return 1;
+	case _SC_PHYS_PAGES:
+	case _SC_AVPHYS_PAGES:
+		return -1;
+	case _SC_GETPW_R_SIZE_MAX:
+		return 1024;
+	case _SC_IOV_MAX:
+		return IOV_MAX;
 	}
 	errno = EINVAL;
 	return -1;

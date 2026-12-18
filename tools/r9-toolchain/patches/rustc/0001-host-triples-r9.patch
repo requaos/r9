@@ -1,0 +1,276 @@
+# r9 Stage-0B rustc patch 0001: register aarch64/x86_64-unknown-r9 host triples.
+#
+# Pinned upstream: rust-lang/rust @ 842bd5be253e17831e318fdbd9d01d716557cc75
+#                  (rustc 1.95.0-nightly, 2026-01-29; tag-equivalent nightly-2026-01-29)
+# Apply from a rustc checkout root:
+#   git apply -p1 tools/r9-toolchain/patches/rustc/0001-host-triples-r9.patch
+#
+# Adds the two built-in r9 targets (Os::R9, rust-lld/gnu-lld, static,
+# panic=abort, no TLS, no red zone) and marks them as host-tool-capable.
+# Bootstrap accepts them in stage0 sanity, selects clang/clang++ defaults,
+# uses CMAKE_SYSTEM_NAME=Generic, and disables rust-lang CI downloads for r9.
+# memmap2 consumers (rustc_metadata's metadata loader and friends) fall back
+# to a whole-file read on target_os = "r9".
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1707,6 +1707,7 @@
+ 
+     ("aarch64-unknown-none", aarch64_unknown_none),
+     ("aarch64-unknown-none-softfloat", aarch64_unknown_none_softfloat),
++    ("aarch64-unknown-r9", aarch64_unknown_r9),
+     ("aarch64_be-unknown-none-softfloat", aarch64_be_unknown_none_softfloat),
+     ("aarch64-unknown-nuttx", aarch64_unknown_nuttx),
+     ("aarch64v8r-unknown-none", aarch64v8r_unknown_none),
+@@ -1774,6 +1775,7 @@
+     ("armv7-unknown-linux-uclibceabihf", armv7_unknown_linux_uclibceabihf),
+ 
+     ("x86_64-unknown-none", x86_64_unknown_none),
++    ("x86_64-unknown-r9", x86_64_unknown_r9),
+ 
+     ("aarch64-unknown-teeos", aarch64_unknown_teeos),
+ 
+@@ -1990,6 +1992,7 @@
+         Psp = "psp",
+         Psx = "psx",
+         Qurt = "qurt",
++        R9 = "r9",
+         Redox = "redox",
+         Rtems = "rtems",
+         Solaris = "solaris",
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/aarch64_unknown_r9.rs
+@@ -0,0 +1,49 @@
++// r9 on AArch64: a freestanding static ELF64 target with the libstd_r9 PAL.
++//
++// LLVM sees the none codegen ABI (`aarch64-unknown-none`); rustc's `os`
++// stays `r9` so `cfg(target_os = "r9")` selects libstd_r9.  The linker
++// script and the sysroot layout are installed beside the target JSON/spec.
++
++use crate::spec::{
++    Arch, Cc, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target, TargetMetadata,
++    TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    let opts = TargetOptions {
++        os: Os::R9,
++        linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++        linker: Some("rust-lld".into()),
++        pre_link_args: TargetOptions::link_args(
++            LinkerFlavor::Gnu(Cc::No, Lld::No),
++            &["-nostdlib"],
++        ),
++        post_link_args: TargetOptions::link_args(
++            LinkerFlavor::Gnu(Cc::No, Lld::No),
++            &["-zmax-page-size=4096", "-znoexecstack"],
++        ),
++        relocation_model: RelocModel::Static,
++        panic_strategy: PanicStrategy::Abort,
++        crt_static_default: true,
++        crt_static_respected: true,
++        has_thread_local: false,
++        disable_redzone: true,
++        features: "+strict-align,+neon".into(),
++        max_atomic_width: Some(128),
++        ..Default::default()
++    };
++    Target {
++        llvm_target: "aarch64-unknown-none".into(),
++        metadata: TargetMetadata {
++            description: Some("r9 on AArch64 (static ELF64, libstd_r9 PAL)".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            // std is supplied by rust-src + the libstd_r9 overlay via -Zbuild-std.
++            std: Some(false),
++        },
++        pointer_width: 64,
++        data_layout: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32".into(),
++        arch: Arch::AArch64,
++        options: opts,
++    }
++}
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_r9.rs
+@@ -0,0 +1,51 @@
++// r9 on x86_64: a freestanding static ELF64 target with the libstd_r9 PAL.
++//
++// LLVM sees the none codegen ABI (`x86_64-unknown-none-elf`); rustc's `os`
++// stays `r9` so `cfg(target_os = "r9")` selects libstd_r9.  The red zone is
++// disabled to match APEX's `-mno-red-zone` C/C++ build.
++
++use crate::spec::{
++    Arch, Cc, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target, TargetMetadata,
++    TargetOptions,
++};
++
++pub(crate) fn target() -> Target {
++    let opts = TargetOptions {
++        os: Os::R9,
++        cpu: "x86-64".into(),
++        linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++        linker: Some("rust-lld".into()),
++        pre_link_args: TargetOptions::link_args(
++            LinkerFlavor::Gnu(Cc::No, Lld::No),
++            &["-nostdlib"],
++        ),
++        post_link_args: TargetOptions::link_args(
++            LinkerFlavor::Gnu(Cc::No, Lld::No),
++            &["-zmax-page-size=4096", "-znoexecstack"],
++        ),
++        relocation_model: RelocModel::Static,
++        panic_strategy: PanicStrategy::Abort,
++        crt_static_default: true,
++        crt_static_respected: true,
++        has_thread_local: false,
++        disable_redzone: true,
++        features: "+mmx,+sse,+sse2,+fxsr".into(),
++        max_atomic_width: Some(64),
++        ..Default::default()
++    };
++    Target {
++        llvm_target: "x86_64-unknown-none-elf".into(),
++        metadata: TargetMetadata {
++            description: Some("r9 on x86_64 (static ELF64, libstd_r9 PAL)".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            // std is supplied by rust-src + the libstd_r9 overlay via -Zbuild-std.
++            std: Some(false),
++        },
++        pointer_width: 64,
++        data_layout:
++            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128".into(),
++        arch: Arch::X86_64,
++        options: opts,
++    }
++}
+--- a/compiler/rustc_data_structures/src/memmap.rs
++++ b/compiler/rustc_data_structures/src/memmap.rs
+@@ -2,14 +2,15 @@
+ use std::io;
+ use std::ops::{Deref, DerefMut};
+ 
+-/// A trivial wrapper for [`memmap2::Mmap`] (or `Vec<u8>` on WASM).
+-#[cfg(not(any(miri, target_arch = "wasm32")))]
++/// A trivial wrapper for [`memmap2::Mmap`] (or a whole-file `Vec<u8>` on WASM,
++/// miri and r9, where mmap is unavailable).
++#[cfg(not(any(miri, target_arch = "wasm32", target_os = "r9")))]
+ pub struct Mmap(memmap2::Mmap);
+ 
+-#[cfg(any(miri, target_arch = "wasm32"))]
++#[cfg(any(miri, target_arch = "wasm32", target_os = "r9"))]
+ pub struct Mmap(Vec<u8>);
+ 
+-#[cfg(not(any(miri, target_arch = "wasm32")))]
++#[cfg(not(any(miri, target_arch = "wasm32", target_os = "r9")))]
+ impl Mmap {
+     /// # Safety
+     ///
+@@ -29,12 +30,14 @@
+     }
+ }
+ 
+-#[cfg(any(miri, target_arch = "wasm32"))]
++#[cfg(any(miri, target_arch = "wasm32", target_os = "r9"))]
+ impl Mmap {
+     #[inline]
+     pub unsafe fn map(mut file: File) -> io::Result<Self> {
+         use std::io::Read;
+ 
++        // r9 has no mmap; rustc_metadata's crate metadata (and other Mmap
++        // users) read the whole file into a Vec instead.
+         let mut data = Vec::new();
+         file.read_to_end(&mut data)?;
+         Ok(Mmap(data))
+@@ -56,13 +59,13 @@
+     }
+ }
+ 
+-#[cfg(not(any(miri, target_arch = "wasm32")))]
++#[cfg(not(any(miri, target_arch = "wasm32", target_os = "r9")))]
+ pub struct MmapMut(memmap2::MmapMut);
+ 
+-#[cfg(any(miri, target_arch = "wasm32"))]
++#[cfg(any(miri, target_arch = "wasm32", target_os = "r9"))]
+ pub struct MmapMut(Vec<u8>);
+ 
+-#[cfg(not(any(miri, target_arch = "wasm32")))]
++#[cfg(not(any(miri, target_arch = "wasm32", target_os = "r9")))]
+ impl MmapMut {
+     #[inline]
+     pub fn map_anon(len: usize) -> io::Result<Self> {
+@@ -82,7 +85,7 @@
+     }
+ }
+ 
+-#[cfg(any(miri, target_arch = "wasm32"))]
++#[cfg(any(miri, target_arch = "wasm32", target_os = "r9"))]
+ impl MmapMut {
+     #[inline]
+     pub fn map_anon(len: usize) -> io::Result<Self> {
+--- a/src/build_helper/src/targets.rs
++++ b/src/build_helper/src/targets.rs
+@@ -5,6 +5,11 @@
+ // NOTE: this is pulled out to `build_helpers` to share this hack between `bootstrap` and
+ // `compiletest`.
+ pub fn target_supports_std(target_tuple: &str) -> bool {
++    // r9 has std through the libstd_r9 overlay built with `-Zbuild-std`, not
++    // through the freestanding -none path.
++    if target_tuple.ends_with("-unknown-r9") {
++        return true;
++    }
+     !(target_tuple.contains("-none")
+         || target_tuple.contains("nvptx")
+         || target_tuple.contains("switch"))
+--- a/src/bootstrap/src/core/sanity.rs
++++ b/src/bootstrap/src/core/sanity.rs
+@@ -48,6 +48,8 @@
+     "thumbv6-none-eabi",
+     "aarch64v8r-unknown-none",
+     "aarch64v8r-unknown-none-softfloat",
++    "aarch64-unknown-r9",
++    "x86_64-unknown-r9",
+ ];
+ 
+ /// Minimum version threshold for libstdc++ required when using prebuilt LLVM
+--- a/src/bootstrap/src/utils/cc_detect.rs
++++ b/src/bootstrap/src/utils/cc_detect.rs
+@@ -219,6 +219,15 @@
+             }
+         }
+ 
++        t if t.ends_with("-unknown-r9") => {
++            // r9 has no host cc; configure the freestanding Clang driver (the
++            // APEX include/link flags are supplied by target.*.cc/cxx).
++            match compiler {
++                Language::C => Some(PathBuf::from("clang")),
++                Language::CPlusPlus => Some(PathBuf::from("clang++")),
++            }
++        }
++
+         t if t.contains("-wasi") => {
+             let root = if let Some(path) = build.wasi_sdk_path.as_ref() {
+                 path
+--- a/src/bootstrap/src/core/build_steps/llvm.rs
++++ b/src/bootstrap/src/core/build_steps/llvm.rs
+@@ -697,6 +697,8 @@
+             cfg.define("CMAKE_SYSTEM_NAME", "visionOS");
+         } else if target.contains("watchos") {
+             cfg.define("CMAKE_SYSTEM_NAME", "watchOS");
++        } else if target.contains("-unknown-r9") {
++            cfg.define("CMAKE_SYSTEM_NAME", "Generic");
+         } else if target.contains("none") {
+             // "none" should be the last branch
+             cfg.define("CMAKE_SYSTEM_NAME", "Generic");
+--- a/src/bootstrap/src/core/download.rs
++++ b/src/bootstrap/src/core/download.rs
+@@ -444,6 +444,10 @@
+ 
+ /// Checks whether the CI rustc is available for the given target triple.
+ pub(crate) fn is_download_ci_available(target_triple: &str, llvm_assertions: bool) -> bool {
++    // r9 stage-0 hosts build from source; rust-lang CI ships no r9 artifacts.
++    if target_triple.ends_with("-unknown-r9") {
++        return false;
++    }
+     // All tier 1 targets and tier 2 targets with host tools.
+     const SUPPORTED_PLATFORMS: &[&str] = &[
+         "aarch64-apple-darwin",

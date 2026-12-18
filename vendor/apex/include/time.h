@@ -18,6 +18,16 @@
 /* obsolsecent, but required */
 #define CLK_TCK CLOCKS_PER_SEC
 
+/* clock_gettime(2) clock IDs. */
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID 3
+#define CLOCK_MONOTONIC_RAW 4
+#define CLOCK_REALTIME_COARSE 5
+#define CLOCK_MONOTONIC_COARSE 6
+#define CLOCK_BOOTTIME 7
+
 struct tm {
 	int	tm_sec;
 	int	tm_min;
@@ -35,6 +45,8 @@ extern "C" {
 #endif
 
 extern clock_t clock(void);
+extern int clock_gettime(int, struct timespec *);
+extern int clock_getres(int, struct timespec *);
 extern double difftime(time_t, time_t);
 extern time_t mktime(struct tm *);
 extern time_t time(time_t *);

@@ -20,6 +20,8 @@ long brk_(void *addr);
 long pread(long fd, void *buf, long nbuf, long off);
 long pwrite(long fd, const void *buf, long nbuf, long off);
 long r9_seek(unsigned long *rv, long fd, long off, long base);
+long fd2path(long fd, char *buf, long nbuf);
+long nsec(void);
 long errstr(char *buf, long nbuf);
 void _exits(const char *msg);
 void _syserrno(void);

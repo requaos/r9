@@ -6,9 +6,12 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 extern long errstr(char *, long);
@@ -16,6 +19,7 @@ extern long pread(long, void *, long, long);
 extern long pwrite(long, const void *, long, long);
 
 static int failures;
+static int once_calls;
 
 #define CHECK(cond) \
 	do { \
@@ -201,6 +205,49 @@ static void fd_smoke(void)
 	}
 }
 
+static void once_init(void)
+{
+	once_calls++;
+}
+
+static void posix_smoke(void)
+{
+	struct timespec ts;
+	struct rlimit rl;
+	struct rusage ru;
+	pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+	pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_key_t key;
+	int marker = 7;
+	char cwd[1024];
+	char resolved[1024];
+
+	CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+	CHECK(ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L);
+	CHECK(clock_getres(CLOCK_MONOTONIC, &ts) == 0);
+	CHECK(getpagesize() == 4096);
+	CHECK(sysconf(_SC_PAGESIZE) == 4096);
+	CHECK(sysconf(_SC_PAGE_SIZE) == 4096);
+	CHECK(sysconf(_SC_NPROCESSORS_ONLN) >= 1);
+	CHECK(pthread_mutex_lock(&mtx) == 0);
+	CHECK(pthread_mutex_unlock(&mtx) == 0);
+	CHECK(pthread_mutex_destroy(&mtx) == 0);
+	once_calls = 0;
+	CHECK(pthread_once(&once, once_init) == 0);
+	CHECK(pthread_once(&once, once_init) == 0);
+	CHECK(once_calls == 1);
+	CHECK(pthread_key_create(&key, 0) == 0);
+	CHECK(pthread_setspecific(key, &marker) == 0);
+	CHECK(pthread_getspecific(key) == &marker);
+	CHECK(pthread_key_delete(key) == 0);
+	CHECK(getrusage(RUSAGE_SELF, &ru) == 0);
+	CHECK(getrlimit(RLIMIT_CORE, &rl) == 0);
+	CHECK(rl.rlim_cur == RLIM_INFINITY);
+	if (getcwd(cwd, sizeof cwd) != 0 && cwd[0])
+		CHECK(realpath(cwd, resolved) != 0 && resolved[0] == '/');
+	printf("apex-c: posix ok\n");
+}
+
 static void sort_smoke(void)
 {
 	int v[8] = { 7, 2, 5, 0, 4, 1, 6, 3 };
@@ -220,6 +267,7 @@ int main(int argc, char **argv)
 	string_smoke();
 	stdio_smoke();
 	fd_smoke();
+	posix_smoke();
 	sort_smoke();
 	printf("apex c smoke: argc=%d argv0=%s failures=%d\n",
 	       argc, argv && argv[0] ? argv[0] : "?", failures);

@@ -11,8 +11,11 @@
 #      passes r9-elfcheck;
 #   4. Clang/Clang++ + ld.lld + vendor/apex/libapex.a link the C and C++
 #      smoke ELFs for both targets, with zero undefined symbols and zero
-#      APEX/classic-APE symbol mixing;
-#   5. prints the remaining upstream LLVM/rustc host-triple plumbing that
+#      APEX/classic-APE symbol mixing, and libapex.a carries the
+#      LLVM/LLD POSIX/C++17 support floor (no mmap);
+#   5. the Stage-0 LLVM/rustc patch queue is present and the rust-lld
+#      driver dry-runs without an LLVM checkout;
+#   6. prints the remaining upstream LLVM/rustc host-triple plumbing that
 #      a native rustc/rust-lld still needs (SELF-01, SELF-06).
 #
 # Everything is written under target/gates/selfhost-readiness/ and the
@@ -206,6 +209,77 @@ if nix develop "$ROOT/vendor/apex" -c sh "$WORK/check-symbols.sh" \
 	ok "APEX markers present, no classic-APE markers, strlen/memcpy defined, zero undefined symbols"
 else
 	no "APEX symbol-floor or runtime-mixing check failed"
+fi
+
+# --- 4b. APEX LLVM/Support POSIX + C++17 floor -------------------------
+echo "== APEX LLVM/Support floor"
+cat >"$WORK/check-apex-llvm-floor.sh" <<'EOF'
+set -eu
+required="
+clock_gettime clock_getres getpagesize realpath
+getrusage getrlimit setrlimit getpwuid_r getpwnam_r strsignal fchown
+pthread_mutex_init pthread_mutex_lock pthread_mutex_unlock
+pthread_once pthread_key_create pthread_key_delete
+pthread_getspecific pthread_setspecific
+__read __write __open __close __stat_ap __fstat lseek isatty sysconf getpid
+"
+floor_fail=0
+for lib in "$@"; do
+	syms=$(mktemp)
+	trap 'rm -f "$syms"' EXIT
+	llvm-nm -g --defined-only "$lib" 2>/dev/null |
+		awk 'NF >= 2 { print $NF }' | sort -u >"$syms"
+	for sym in $required; do
+		if ! grep -qx "$sym" "$syms"; then
+			echo "missing $sym in $lib" >&2
+			floor_fail=1
+		fi
+	done
+	for banned in mmap munmap mprotect; do
+		if grep -qx "$banned" "$syms"; then
+			echo "unexpected $banned in $lib" >&2
+			floor_fail=1
+		fi
+	done
+	rm -f "$syms"
+	trap - EXIT
+done
+exit "$floor_fail"
+EOF
+if nix develop "$ROOT/vendor/apex" -c sh "$WORK/check-apex-llvm-floor.sh" \
+	"$ROOT/vendor/apex/build/x86_64/libapex.a" \
+	"$ROOT/vendor/apex/build/aarch64/libapex.a" >/dev/null 2>&1; then
+	ok "libapex.a provides the LLVM/Support POSIX/C++17 floor and defines no mmap"
+else
+	no "libapex.a is missing LLVM/Support floor symbols or defines mmap"
+fi
+
+# --- 4c. Stage-0 patch queue + rust-lld driver --------------------------
+echo "== Stage-0 patch queue"
+stage0_ok=1
+for patch in \
+	"$ROOT/tools/r9-toolchain/patches/llvm/0001-triple-r9.patch" \
+	"$ROOT/tools/r9-toolchain/patches/llvm/0002-support-r9-no-mmap.patch" \
+	"$ROOT/tools/r9-toolchain/patches/rustc/0001-host-triples-r9.patch"; do
+	if [ ! -s "$patch" ]; then
+		note "missing patch template: $patch"
+		stage0_ok=0
+	fi
+done
+for doc in \
+	"$ROOT/tools/r9-toolchain/patches/README.md" \
+	"$ROOT/tools/r9-toolchain/patches/LLVM-APEX-GAPS.md"; do
+	if [ ! -s "$doc" ]; then
+		note "missing patch doc: $doc"
+		stage0_ok=0
+	fi
+done
+if [ "$stage0_ok" = "1" ] && sh "$ROOT/tools/r9-toolchain/scripts/build_stage0_lld.sh" --dry-run \
+	>"$WORK/stage0-dry-run.log" 2>&1; then
+	ok "Stage-0 LLVM/rustc patch queue present; build_stage0_lld.sh --dry-run passes without R9_LLVM_SRC"
+else
+	no "Stage-0 patch queue missing or build_stage0_lld.sh --dry-run failed"
+	sed -n '1,20p' "$WORK/stage0-dry-run.log" >&2 2>/dev/null || true
 fi
 
 # --- 5. remaining upstream plumbing ------------------------------------

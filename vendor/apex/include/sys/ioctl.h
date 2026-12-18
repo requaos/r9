@@ -21,6 +21,16 @@ extern "C" {
 /* FIONREAD: return number of bytes readable in *(long*)arg */
 #define FIONREAD 1
 
+struct winsize {
+	unsigned short ws_row;
+	unsigned short ws_col;
+	unsigned short ws_xpixel;
+	unsigned short ws_ypixel;
+};
+
+/* Terminal size query (ioctl returns ENOTTY on r9). */
+#define TIOCGWINSZ 0x5413
+
 int ioctl(int, unsigned long, void*);
 
 #ifdef __cplusplus

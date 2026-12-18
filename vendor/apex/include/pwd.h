@@ -31,6 +31,8 @@ extern "C" {
 
 extern struct passwd *getpwuid(uid_t);
 extern struct passwd *getpwnam(const char *);
+extern int getpwuid_r(uid_t, struct passwd *, char *, size_t, struct passwd **);
+extern int getpwnam_r(const char *, struct passwd *, char *, size_t, struct passwd **);
 extern void setpwent (void);
 extern void endpwent (void);
 extern struct passwd *getpwent (void);

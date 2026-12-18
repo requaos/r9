@@ -36,11 +36,13 @@ The syscall table input is also pinned:
 
 ## What is local, and what is not
 
-No upstream source file was edited except the two bookkeeping files
-named below.  All r9-specific behavior is additive: new headers, new
-assembly, new runtime files, a new generator, and build/test scripts.
-Every added or renamed path is enumerated here — there are zero silent
-forks.
+Upstream source files were edited only for the additive integration
+items listed under "Upstream file edits" below (declarations/constants
+for the LLVM Support floor, the Makefile member list, and the smoke and
+symbol-floor tests).  All r9-specific behavior is additive: new
+headers, new assembly, new runtime files, a new generator, and
+build/test scripts.  Every added, edited or renamed path is enumerated
+here — there are zero silent forks.
 
 ### Additions
 
@@ -83,6 +85,16 @@ forks.
 * `runtime/apex_cxx.cpp` — `operator new`/`delete` over
   `malloc`/`free`, `__cxa_pure_virtual` and `__cxa_deleted_virtual`,
   built with `-fno-exceptions -fno-rtti`.
+* `include/pthread.h` — minimal single-threaded mutex, `pthread_once`
+  and TLS-key declarations for LLVM Support and C++17 `std::mutex` /
+  `std::call_once`; no `pthread_create` (r9 stage-0 is single-threaded).
+* `runtime/apex_r9_posix.c` — the POSIX/C++17 support floor over the
+  existing r9 syscalls: `clock_gettime`/`clock_getres` (via `nsec()`),
+  `realpath` (via `open` + `fd2path`), `getpagesize`, `getrusage`,
+  `getrlimit`/`setrlimit` no-ops, `getpwuid_r`/`getpwnam_r`, `strsignal`,
+  `fchown` (ENOSYS), and the single-threaded
+  `pthread_mutex_*`/`pthread_once`/`pthread_key_*` implementations.  No
+  new syscall and no `mmap` path is added.
 * `runtime/compiler_rt/` — the compiler-rt 21.1.8 soft-float
   `__*tf2`/`__*tf3` subset aarch64 needs for `long double` in
   `vfprintf`, with LLVM's `LICENSE.TXT` and a provenance note.  Built
@@ -109,6 +121,35 @@ forks.
 * `tests/verify.sh` — one-command verification.
 * `.gitignore` — ignores `/build/` and the generator's `target/`
   (the only edited upstream file, besides the README rename).
+
+### Upstream file edits
+
+The LLVM Support floor requires a handful of declarations and
+constants in upstream headers.  These are the only edited upstream
+files; each edit is additive:
+
+* `Makefile` — compiles the new `runtime/apex_r9_posix.c` member.
+* `include/time.h` — `CLOCK_*` IDs, `clock_gettime`, `clock_getres`.
+* `include/unistd.h` — `_SC_PAGESIZE`/`_SC_PAGE_SIZE`,
+  `_SC_NPROCESSORS_{ONLN,CONF}`, `_SC_PHYS_PAGES`, `_SC_AVPHYS_PAGES`,
+  `_SC_GETPW_R_SIZE_MAX`, `_SC_IOV_MAX`, `getpagesize`.
+* `include/stdlib.h` — `realpath`.
+* `include/string.h` — `strsignal` declaration.
+* `include/unistd.h` also declares `fchown`.
+* `include/sys/stat.h` — `S_ISLNK` under `_BSD_EXTENSION` (matching
+  `S_IFLNK`) and `fchmod` declaration, needed by LLVM's `Path.inc`.
+* `include/sys/resource.h` — `RUSAGE_*`, `rlim_t`/`struct rlimit`,
+  `RLIMIT_*`, `getrusage`, `getrlimit`, `setrlimit`.
+* `include/sys/ioctl.h` — `struct winsize` and `TIOCGWINSZ` so LLVM's
+  `Process.inc` compiles (the r9 `ioctl` still returns `ENOTTY`).
+* `include/pwd.h` — `getpwuid_r`/`getpwnam_r` declarations.
+* `src/ap/posix/sysconf.c` — answers the new `_SC_*` queries.
+* `tests/apex_c_smoke.c` — runtime smoke for the new wrappers.
+* `tests/check_symbols.sh` — requires the new symbols in `libapex.a`.
+
+`README.md` and `.gitignore` remain the bookkeeping files described
+under provenance.  The full LLVM/LLD gap audit lives in
+`tools/r9-toolchain/patches/LLVM-APEX-GAPS.md` at the repository root.
 
 ### Deliberately not compiled
 
