@@ -1,0 +1,223 @@
+#!/usr/bin/expect -f
+# gates/aarch64/r9pkgs-switch-r9.expect — live Fossil + Venti r9pkgs
+# declarative package switch & rollback gate.
+#
+# Boot 1: gen-0001 switch (install base + migd/migctl/r9-git/stats/bar/paint/
+# vwhois/webfs from signed R9PKG01 Venti scores), verify every binary and
+# its live behaviour, then gen-0002 switch (updated bar Venti score, paint
+# removed, clock added) with the unchanged discover daemon keeping its PID,
+# then rollback to gen-0001 and verify bit-exact BLAKE3-addressed binaries
+# immediately.  QEMU is then killed outright.
+#
+# Boot 2: reboot the same Fossil image; /cfg/r9/current, /bin and the
+# gen-0001 binaries must be bit-exact and survive the hard kill.
+#
+# Env contract (nix/gates/r9pkgs-switch-r9.sh exports it):
+#   R9_KERNEL R9_DTB R9_INITRD   REQUIRED — boot's files.
+#   R9_SMOKE_LOG                 REQUIRED — this boot's capture.
+#   R9_FOSSIL_DISK               REQUIRED — the Fossil image (kernel #S/sdF0).
+#   R9_FOSSIL_BOOT               REQUIRED — 1 or 2.
+#   R9_QEMU default qemu-system-aarch64.
+#   R9_MACHINE/R9_CPU/R9_ACCEL/R9_MEM  the machine shape.
+#   R9_RUN_TAG the per-run unique tag in qemu's argv (-name).
+#
+# usage: nix develop -c nix/gates/r9pkgs-switch-r9.sh
+
+set timeout 900
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG R9_FOSSIL_DISK R9_FOSSIL_BOOT} {
+    if {![info exists env($v)]} {
+        puts stderr "r9pkgs-switch-r9: \$$v unset — run via nix/gates/r9pkgs-switch-r9.sh"
+        exit 2
+    }
+}
+set boot $env(R9_FOSSIL_BOOT)
+if {$boot ni {1 2}} {
+    puts stderr "r9pkgs-switch-r9: R9_FOSSIL_BOOT=$boot: want 1 or 2"
+    exit 2
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9sw-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set disk $env(R9_FOSSIL_DISK)
+
+exec rm -f $env(R9_SMOKE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -drive file=$disk,format=raw,if=none,id=sd0,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "r9pkgs-switch-r9: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+set bad {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|process [0-9]+ exited: "[^"]+"|GEN[0-9]-FAIL|ROLLBACK-FAIL|REBOOT-FAIL|GEN[0-9]-CHECKS-FAIL|ROLLBACK-CHECKS-FAIL|REBOOT-CHECKS-FAIL)}
+
+proc stage {name re} {
+    global bad
+    expect {
+        -re $re { puts stderr "r9pkgs-switch-r9: stage ok — $name" }
+        -re $bad {
+            fail $name "kernel panic/fault, init exec failure, or check failure before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+# A boot line that must be fossil... and must never be paqfs....
+proc stage_fossil {name} {
+    global bad
+    expect {
+        -re {fossil\.\.\.} { puts stderr "r9pkgs-switch-r9: stage ok — $name" }
+        -re {paqfs\.\.\.} { fail $name "paqfs... appeared — booted from the initrd, not Fossil root" }
+        -re $bad {
+            fail $name "kernel panic/fault, init exec failure, or check failure before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+set noise {(?:(?:(?:fault|sched): [^\r\n]*|exec: releasing [0-9]+ attached segment\(s\), keeping [0-9]+)\r*\n)*}
+
+proc cmd {line} {
+    after 200
+    send -- "$line\r"
+}
+
+proc at_prompt {name} { stage $name {\r*\n(?=% )} }
+
+proc run {name line lineArgs {status ""}} {
+    global bad noise
+    cmd $line
+    set esc $line
+    regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+    expect {
+        -re "% $esc\r*\n" {}
+        -re $bad { fail $name "kernel panic/fault or check failure before the command echo" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for command echo" }
+    }
+    foreach pattern $lineArgs {
+        expect {
+            -re $pattern { }
+            -re $bad { fail $name "check failure/panic in command output" }
+            eof     { fail $name "qemu exited early" }
+            timeout { fail $name "timed out waiting for output: $pattern" }
+        }
+    }
+    expect {
+        -re {(?=% )} { puts stderr "r9pkgs-switch-r9: stage ok — $name" }
+        -re $bad { fail $name "check failure/panic before prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for prompt" }
+    }
+}
+
+proc run_script {name line marker} {
+    global bad
+    cmd $line
+    expect {
+        -re $marker { puts stderr "r9pkgs-switch-r9: stage ok — $name" }
+        -re $bad { fail $name "check failure/panic before marker" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for $marker" }
+    }
+    expect {
+        -re {(?=% )} { }
+        -re $bad { fail $name "check failure/panic before prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for prompt after $name" }
+    }
+}
+
+stage banner {r9 from the Internet}
+stage_fossil fossil-banner
+stage version {version\.\.\.}
+at_prompt prompt
+
+if {$boot == 1} {
+    run switch1 {r9-rebuild switch --config /cfg/r9/configuration-gen1.nix --arch aarch64 --root / --apply} {
+        {OK gen=gen-0001 kept=0 stopped=0 reloaded=0 started=1}
+        {initrd-rebuild-required gen-0001}
+        {APPLIED kept=0 stopped=0 reloaded=0 started=1 session_pending=0}
+        {STATUS gen=gen-0001 .*units=discover}
+    }
+    run current1 {cat /cfg/r9/current} {{gen-0001}}
+    run_script gen1-checks {rc /cfg/r9/check-gen1.rc} {GEN1-CHECKS-OK}
+
+    run switch2 {r9-rebuild switch --config /cfg/r9/configuration-gen2.nix --arch aarch64 --root / --apply} {
+        {OK gen=gen-0002 kept=1 stopped=0 reloaded=0 started=0}
+        {APPLIED kept=1 stopped=0 reloaded=0 started=0 session_pending=0}
+        {STATUS gen=gen-0002 .*units=discover}
+    }
+    run current2 {cat /cfg/r9/current} {{gen-0002}}
+    run_script gen2-checks {rc /cfg/r9/check-gen2.rc} {GEN2-CHECKS-OK}
+
+    run rollback {r9-rebuild rollback --to gen-0001 --root / --apply} {
+        {Rolled back to gen-0001 kept=1 stopped=0 reloaded=0 started=0}
+        {APPLIED kept=1 stopped=0 reloaded=0 started=0 session_pending=0}
+        {STATUS gen=gen-0001 .*units=discover}
+    }
+    run current3 {cat /cfg/r9/current} {{gen-0001}}
+    run_script rollback-checks {rc /cfg/r9/check-rollback.rc} {ROLLBACK-CHECKS-OK}
+
+    run snap-prep {echo snap > /tmp/r9pkgs-snapctl} {}
+    run snap {dd -if /tmp/r9pkgs-snapctl -of /adm/ctl -trunc 0 -quiet 1} {}
+    run boot1-ok {echo BOOT1-OK} {
+        {BOOT1-OK}
+    }
+} else {
+    run current2b {cat /cfg/r9/current} {{gen-0001}}
+    run_script reboot-checks {rc /cfg/r9/check-reboot.rc} {REBOOT-CHECKS-OK}
+    run boot2-ok {echo BOOT2-OK} {
+        {BOOT2-OK}
+    }
+}
+
+cleanup
+log_file
+set f [open $env(R9_SMOKE_LOG) r]
+fconfigure $f -translation binary
+set whole [read $f]
+close $f
+if {[regexp -- {paqfs\.\.\.} $whole]} {
+    fail "whole-capture" "paqfs... appears in the capture"
+}
+if {[regexp -- {-(?:FAIL|CHECKS-FAIL)} $whole]} {
+    fail "whole-capture" "a check FAIL marker appears in the capture"
+}
+
+if {$boot == 2} {
+    puts stderr "r9pkgs-switch-r9: ALL STAGES PASS — boot 2 of 2 over one Fossil image (QEMU killed outright)"
+    puts stderr "R9PKGS-SWITCH-PASS"
+}
+exit 0

@@ -1681,6 +1681,31 @@ fn package_blob(
     .into_bytes())
 }
 
+fn write_package_bin(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(target_os = "r9")]
+    {
+        use std::io::Write;
+        use std::os::r9::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(path)?;
+        return file.write_all(bytes);
+    }
+    #[cfg(not(target_os = "r9"))]
+    {
+        fs::write(path, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+}
+
 fn realize_package_tree(
     root: &Path,
     staging: &Path,
@@ -1702,16 +1727,9 @@ fn realize_package_tree(
                 })?;
             }
             let bytes = package_blob(root, package, bin)?;
-            fs::write(&destination, bytes).map_err(|e| {
+            write_package_bin(&destination, &bytes).map_err(|e| {
                 GenerationError::Io(format!("{}: {e}", destination.display()))
             })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).map_err(
-                    |e| GenerationError::Io(format!("{}: {e}", destination.display())),
-                )?;
-            }
         }
     }
     Ok(())

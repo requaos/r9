@@ -92,7 +92,7 @@ pub const CATALOG: &[PackageRecord] = &[
     initrd_pkg!("ventisrv"),
     initrd_pkg!("paqfs"),
     initrd_pkg!("factotum"),
-    initrd_pkg!("ipconfig"),
+    pkg("ipconfig", Some("nettools"), INITRD_LAYERS, &["/<objtype>/bin/ip/ipconfig"]),
     initrd_pkg!("mount"),
     initrd_pkg!("bind"),
     initrd_pkg!("rc"),

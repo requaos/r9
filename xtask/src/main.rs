@@ -335,6 +335,13 @@ fn main() {
                                                        defaults to R9_PKG_SIGNING_SEED or a \
                                                        documented local development seed)")
                         .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                    clap::arg!(--"override" <spec> "Replace one entry before signing: \
+                                                     <name>=<version>:<blob-path>")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                    clap::arg!(--only <names> "Comma-separated catalog package names to publish")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
+                    clap::arg!(--"elf-dir" <dir> "Reuse prebuilt <crate>.elf files from this directory")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
                     clap::arg!(--verbose "Print commands"),
                 ]),
         )
@@ -3649,6 +3656,9 @@ struct PkgPublishStep {
     out: PathBuf,
     venti_dir: PathBuf,
     signing_seed: Option<String>,
+    overrides: Vec<String>,
+    only: Vec<String>,
+    elf_dir: Option<PathBuf>,
     verbose: bool,
 }
 
@@ -3661,6 +3671,22 @@ impl PkgPublishStep {
                 matches.get_one::<String>("venti-dir").cloned().unwrap_or_default(),
             ),
             signing_seed: matches.get_one::<String>("signing-seed").cloned(),
+            overrides: matches
+                .get_many::<String>("override")
+                .map(|values| values.cloned().collect())
+                .unwrap_or_default(),
+            only: matches
+                .get_one::<String>("only")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            elf_dir: matches.get_one::<String>("elf-dir").map(PathBuf::from),
             verbose: verbose(matches),
         }
     }
@@ -3680,6 +3706,9 @@ impl PkgPublishStep {
             &self.out,
             &self.venti_dir,
             &seed,
+            &self.overrides,
+            &self.only,
+            self.elf_dir.as_deref(),
             self.verbose,
         )?;
         println!(

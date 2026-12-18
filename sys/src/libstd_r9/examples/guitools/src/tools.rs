@@ -317,7 +317,16 @@ fn stats_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> 
         return run_stats_window(flags);
     }
     let text = read_text(args, stdin)?;
-    let stat = viewers::SysStat::parse(&text)?;
+    let sys_text: String = text
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.len() >= 10
+                && fields.iter().take(10).all(|field| field.parse::<u64>().is_ok())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stat = viewers::SysStat::parse(&sys_text)?;
     let swap = viewers::SwapStat::parse(&text)
         .unwrap_or(viewers::SwapStat { used: 0, total: 1, ..Default::default() });
     if let Some(path) = flag_value(args, "-o") {

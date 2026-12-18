@@ -134,6 +134,9 @@ pub fn publish_index(
     out: &Path,
     venti_dir: &Path,
     seed: &[u8; 32],
+    overrides: &[String],
+    only: &[String],
+    elf_dir: Option<&Path>,
     verbose: bool,
 ) -> Result<PublishReport> {
     let build_arch = match arch {
@@ -144,7 +147,11 @@ pub fn publish_index(
         .map_err(|e| format!("pkg-publish: {}: {e}", venti_dir.display()))?;
     let mut cache: BTreeMap<String, (String, [u8; 32])> = BTreeMap::new();
     let mut entries = Vec::new();
+    let selected = |name: &str| only.is_empty() || only.iter().any(|wanted| wanted == name);
     for record in catalog() {
+        if !selected(record.name) {
+            continue;
+        }
         let layer = if is_initrd_package(record.name) {
             "initrd"
         } else if is_source_package(record.name) {
@@ -169,7 +176,11 @@ pub fn publish_index(
                         )
                         .into());
                     }
-                    let elf = std_build::build(workspace, build_arch, krate, verbose)?;
+                    let prebuilt = elf_dir.map(|dir| dir.join(format!("{krate}.elf")));
+                    let elf = match prebuilt.filter(|path| path.is_file()) {
+                        Some(path) => path,
+                        None => std_build::build(workspace, build_arch, krate, verbose)?,
+                    };
                     let bytes = fs::read(&elf)
                         .map_err(|e| format!("pkg-publish: {}: {e}", elf.display()))?;
                     let score = blake3_hash(&bytes);
@@ -205,6 +216,29 @@ pub fn publish_index(
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0)
         });
+    for spec in overrides {
+        let (name, rest) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("pkg-publish: --override {spec:?}: want <name>=<version>:<blob>"))?;
+        let (version, blob_path) = rest
+            .split_once(':')
+            .ok_or_else(|| format!("pkg-publish: --override {spec:?}: want <name>=<version>:<blob>"))?;
+        let bytes = fs::read(blob_path)
+            .map_err(|e| format!("pkg-publish: --override {}: {e}", blob_path))?;
+        let score = blake3_hash(&bytes);
+        let score_hex = encode_hex(&score);
+        let blob = venti_dir.join(&score_hex);
+        if !blob.is_file() {
+            fs::write(&blob, &bytes)
+                .map_err(|e| format!("pkg-publish: {}: {e}", blob.display()))?;
+        }
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format!("pkg-publish: --override: no catalog entry {name:?}"))?;
+        entry.version = version.to_owned();
+        entry.venti_score = score;
+    }
     let index = PkgIndex::new(arch, created_unix, entries)?.signed(seed)?;
     let text = index.encode()?;
     if let Some(parent) = out.parent()

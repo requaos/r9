@@ -37,6 +37,18 @@ use crate::policy;
 /// The default synthetic control file.
 pub const DEFAULT_CTL: &[u8] = b"/adm/ctl";
 
+/// Where a directory record keeps the permission bits, matching mkfossil.
+const MODE_SHIFT: u32 = 52;
+const MTIME_MASK: u64 = (1u64 << MODE_SHIFT) - 1;
+
+fn decode_mode(packed: u64) -> u32 {
+    ((packed >> MODE_SHIFT) as u32) & 0o777
+}
+
+fn pack_meta(mode: u32, mtime: u32) -> u64 {
+    (((mode & 0o777) as u64) << MODE_SHIFT) | (mtime as u64 & MTIME_MASK)
+}
+
 /// What a fid carries for this handler.
 #[derive(Clone)]
 pub struct FidState {
@@ -46,11 +58,15 @@ pub struct FidState {
     pub principal: RbacCaller,
     /// The open handle, for a regular file or directory.
     pub open: Option<OpenHandle>,
+    /// Writes to a freshly created file are coalesced until it is closed:
+    /// one 9P write per chunk would otherwise rewrite the whole 64 KiB
+    /// Fossil block and every ancestor directory on every 4 KiB write.
+    pub pending: Option<Vec<u8>>,
 }
 
 impl FidState {
     fn new(path: Vec<u8>, principal: RbacCaller) -> FidState {
-        FidState { path, principal, open: None }
+        FidState { path, principal, open: None, pending: None }
     }
 }
 
@@ -157,6 +173,34 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         self.fs.as_mut().ok_or_else(|| "filesystem unavailable".to_string())
     }
 
+    fn flush_pending(&mut self, fid: &mut Fid<FidState>) -> Result<()> {
+        let bytes = match fid.aux.as_mut().and_then(|aux| aux.pending.take()) {
+            Some(bytes) => bytes,
+            None => return Ok(()),
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        let outcome = {
+            let aux = fid.aux.as_mut().ok_or("unknown fid")?;
+            let handle = aux.open.as_mut().ok_or("file is not open")?;
+            let fs = self.fs_mut()?;
+            fs.write_open_as(handle, 0, &bytes)
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                let _ = (path, principal);
+                Err(words(error))
+            }
+        }
+    }
+
     fn authorize(&mut self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
         let outcome = match self.fs_ref()?.rbac() {
             Some(enforcer) => enforcer.check(caller, path, need),
@@ -171,10 +215,22 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         }
     }
 
-    /// Stamp the next record Fossil writes with the current second.
-    fn touch(&mut self) {
+    /// Stamp the next record Fossil writes with the current second and mode.
+    fn touch_mode(&mut self, mode: u32) {
         if let Some(fs) = self.fs.as_mut() {
-            fs.set_mtime(now_epoch());
+            fs.set_mtime(pack_meta(mode, now_epoch() as u32));
+        }
+    }
+
+    fn touch(&mut self) {
+        self.touch_mode(0o755);
+    }
+
+    fn mode_of(&mut self, path: &[u8], default: u32) -> u32 {
+        let stored = self.fs_mut().ok().and_then(|fs| fs.lookup(fs_path(path)).ok());
+        match stored.map(|entry| decode_mode(entry.mtime)) {
+            Some(mode) if mode != 0 => mode,
+            _ => default,
         }
     }
 
@@ -233,7 +289,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
 
     fn stat_of_entry(&self, path: &[u8], entry: &DirEntry, uid: &[u8]) -> Stat {
         let name = if path == b"/" { b"/".to_vec() } else { last_name(path) };
-        let mode = if entry.kind == KIND_DIR { DMDIR | 0o755 } else { 0o644 };
+        let stored = decode_mode(entry.mtime);
+        let low = if stored == 0 { if entry.kind == KIND_DIR { 0o755 } else { 0o644 } } else { stored };
+        let mode = if entry.kind == KIND_DIR { DMDIR | low } else { low };
         Stat {
             qid: qid_for(path, entry.kind == KIND_DIR, entry.size, entry.mtime),
             mode,
@@ -346,6 +404,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
     }
 
     fn read_file(&mut self, fid: &mut Fid<FidState>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        self.flush_pending(fid)?;
         let (path, principal) = {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
@@ -528,7 +587,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             return Err("wstat: cannot truncate a directory".to_string());
         }
         self.authorize(caller, path, PermMask::REMOVE.union(PermMask::CREATE))?;
-        self.touch();
+        let mode = self.mode_of(path, 0o644);
+        self.touch_mode(mode);
         self.fs_mut()?.remove_as(caller, fs_path(path)).map_err(words)?;
         self.fs_mut()?.create_as(caller, fs_path(path)).map_err(words)?;
         Ok(())
@@ -675,7 +735,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         if directory && (mode & 3) != OREAD {
             return Err("is a directory".to_string());
         }
-        self.touch();
+        self.touch_mode(if directory { 0o755 } else { perm & 0o777 });
         let created = {
             let fs = self.fs_mut()?;
             if directory {
@@ -707,6 +767,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         if let Some(aux) = fid.aux.as_mut() {
             aux.path = path;
             aux.open = Some(handle);
+            aux.pending = if directory { None } else { Some(Vec::new()) };
         }
         self.stats.creates += 1;
         Ok((qid, 0))
@@ -762,7 +823,26 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             return Err("is a directory".to_string());
         }
         self.authorize(principal, &path, PermMask::WRITE)?;
-        self.touch();
+        let mode = self.mode_of(&path, 0o644);
+        self.touch_mode(mode);
+        let buffered = {
+            let aux = fid.aux.as_mut().ok_or("unknown fid")?;
+            if let Some(buffer) = aux.pending.as_mut() {
+                let start = offset as usize;
+                let end = start.checked_add(data.len()).ok_or("bad offset")?;
+                if buffer.len() < end {
+                    buffer.resize(end, 0);
+                }
+                buffer[start..end].copy_from_slice(data);
+                true
+            } else {
+                false
+            }
+        };
+        if buffered {
+            self.stats.writes += 1;
+            return Ok(data.len() as u32);
+        }
         let outcome = {
             let aux = fid.aux.as_mut().ok_or("unknown fid")?;
             let handle = aux.open.as_mut().ok_or("file is not open")?;
@@ -788,6 +868,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
             return Err("remove prohibited".to_string());
         }
+        self.flush_pending(fid)?;
         self.touch();
         let removed = {
             let fs = self.fs_mut()?;
@@ -820,8 +901,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         }
         self.authorize(principal, &path, PermMask::STAT)?;
         let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+        let pending_len =
+            fid.aux.as_ref().and_then(|aux| aux.pending.as_ref()).map(|bytes| bytes.len());
         self.stats.stats += 1;
-        Ok(self.stat_of_entry(&path, &entry, &fid.uid))
+        let mut stat = self.stat_of_entry(&path, &entry, &fid.uid);
+        if let Some(length) = pending_len {
+            stat.length = length as i64;
+        }
+        Ok(stat)
     }
 
     fn has_wstat(&self) -> bool {
@@ -837,6 +924,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             return Err("wstat prohibited in the control namespace".to_string());
         }
         self.authorize(principal, &path, PermMask::WSTAT)?;
+        self.flush_pending(fid)?;
         if stat.mode != 0xffff_ffff
             || stat.mtime != 0xffff_ffff
             || !stat.uid.is_empty()
@@ -857,7 +945,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
                 return Err("wstat: target is the control namespace".to_string());
             }
-            self.touch();
+            let mode = self.mode_of(&current, 0o644);
+            self.touch_mode(mode);
             self.fs_mut()?
                 .rename_as(principal, fs_path(&current), fs_path(&target))
                 .map_err(words)?;
@@ -879,7 +968,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         Ok(())
     }
 
-    fn clunked(&mut self, _fid: Fid<FidState>) {}
+    fn clunked(&mut self, mut fid: Fid<FidState>) {
+        let _ = self.flush_pending(&mut fid);
+    }
 }
 
 /// The principal an attach name maps to: a bare decimal or `native:<uid>`

@@ -12,6 +12,10 @@ use migctl::{Cli, Command, Options, parse, plan_drain, select_target, usage};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("migctl 0.1.0");
+        return ExitCode::SUCCESS;
+    }
     if args.is_empty() {
         eprintln!("{}", usage());
         return ExitCode::FAILURE;

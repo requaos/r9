@@ -7,7 +7,7 @@
 use r9_draw::Rectangle;
 
 pub const USAGE: &str =
-    "usage: bar [-b] [-p tl|tr|bl|br|t|b] [-d fmt] [-s sep] [-w width]";
+    "usage: bar [-b] [-p tl|tr|bl|br|t|b] [-d fmt] [-s sep] [-w width] [--once]";
 pub const BACKGROUND_RGBA: [u8; 4] = [16, 18, 24, 255];
 pub const FOREGROUND_RGBA: [u8; 4] = [232, 236, 244, 255];
 pub const DEFAULT_DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";

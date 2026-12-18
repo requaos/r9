@@ -22,7 +22,9 @@ enum Event {
 }
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let once = raw.iter().any(|arg| arg == "--once");
+    let argv: Vec<String> = raw.into_iter().filter(|arg| arg != "--once").collect();
     let options = match bar::parse_args(&argv) {
         Ok(options) => options,
         Err(message) => {
@@ -30,6 +32,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if once {
+        let mut model = StatusModel::default();
+        let mut prev_sysstat = None;
+        refresh(&mut model, &mut prev_sysstat);
+        println!("{}", bar::format_line(&model, &options));
+        return ExitCode::SUCCESS;
+    }
     match run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

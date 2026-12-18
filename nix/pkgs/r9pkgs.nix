@@ -100,7 +100,15 @@ let
   ];
 
   initrdPackages = map
-    (name: mkPkg { inherit name; allowed_layers = [ "initrd" "system" ]; })
+    (name:
+      if name == "ipconfig"
+      then mkPkg {
+        inherit name;
+        binary_crate = "nettools";
+        allowed_layers = [ "initrd" "system" ];
+        bins = [ "/<objtype>/bin/ip/ipconfig" ];
+      }
+      else mkPkg { inherit name; allowed_layers = [ "initrd" "system" ]; })
     initrdNames;
 
   systemPackages = map

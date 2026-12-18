@@ -188,6 +188,49 @@ fn root_for(root: &str) -> GenerationRoot {
     GenerationRoot::new(root)
 }
 
+#[cfg(target_os = "r9")]
+fn activate_bin_generation(
+    root: &std::path::Path,
+    arch: r9_nixcfg::schema::Arch,
+    previous: Option<u32>,
+    next: u32,
+) -> Result<(), String> {
+    use std::os::r9::{MountFlags, bind, unmount};
+
+    let objtype = match arch {
+        r9_nixcfg::schema::Arch::Aarch64 => "arm64",
+        r9_nixcfg::schema::Arch::X86_64 => "amd64",
+    };
+    let bin_target = root.join("bin");
+    let gen_bin = |num: u32| {
+        root.join("cfg/r9/generations")
+            .join(format!("gen-{num:04}"))
+            .join("sw")
+            .join(objtype)
+            .join("bin")
+    };
+    let new = gen_bin(next);
+    if !new.is_dir() {
+        return Ok(());
+    }
+    if let Some(prev) = previous {
+        let old = gen_bin(prev);
+        let _ = unmount(Some(old.as_path()), bin_target.as_path());
+    }
+    bind(new.as_path(), bin_target.as_path(), MountFlags::MBEFORE)
+        .map_err(|e| format!("bind {} {}: {e}", new.display(), bin_target.display()))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn activate_bin_generation(
+    _root: &std::path::Path,
+    _arch: r9_nixcfg::schema::Arch,
+    _previous: Option<u32>,
+    _next: u32,
+) -> Result<(), String> {
+    Ok(())
+}
+
 fn units_of(root: &GenerationRoot, gen_num: u32) -> Vec<generation::UnitSpec> {
     root.read_manifest(gen_num).map(|manifest| manifest.units).unwrap_or_default()
 }
@@ -283,6 +326,7 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             let active = previous.map(|num| units_of(&root, num)).unwrap_or_default();
             let plan = compute_reconcile_plan(&active, &compiled.units).map_err(|e| e.to_string())?;
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
+            activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
             let mut lines = vec![format!(
                 "OK gen={} kept={} stopped={} reloaded={} started={}",
                 compiled.gen_id,
@@ -325,11 +369,13 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             }
             let evaluated = evaluate(&config, &arch)?;
             let root = root_for(&root);
+            let previous = root.read_current();
             let compiled = root
                 .write_generation(&evaluated, true, generations)
                 .map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
+            activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
             let mut lines = vec![format!(
                 "Installed {} sysname={} digest={} units={}",
                 compiled.gen_id,
@@ -348,8 +394,10 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             let target = root.rollback_target(to.as_deref()).map_err(|e| e.to_string())?;
             let active = current.map(|num| units_of(&root, num)).unwrap_or_default();
             let desired = units_of(&root, target);
+            let target_arch = root.read_manifest(target).map_err(|e| e.to_string())?.arch;
             let plan = compute_reconcile_plan(&active, &desired).map_err(|e| e.to_string())?;
             root.write_current(target).map_err(|e| e.to_string())?;
+            activate_bin_generation(root.root(), target_arch, current, target)?;
             let mut lines = vec![format!(
                 "Rolled back to gen-{target:04} kept={} stopped={} reloaded={} started={}",
                 plan.kept.len(),
