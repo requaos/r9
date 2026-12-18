@@ -1,0 +1,41 @@
+# Minimal amd64 boot-fossil initrd: no init, no rc — the OS must come from #S Fossil.
+
+schema = 1
+arch = "amd64"
+image = "boot-fossil"
+
+[[dir]]
+path = "/boot"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/env"
+
+[[dir]]
+path = "/root"
+
+[[dir]]
+path = "/srv"
+
+[[dir]]
+path = "/tmp"
+
+[[file]]
+path = "/boot/boot"
+source = "rust"
+from = "target/std/x86_64/boot.elf"
+mode = "0755"
+
+[[file]]
+path = "/boot/fossilsrv"
+source = "rust"
+from = "target/std/x86_64/fossilsrv.elf"
+mode = "0755"
+
+[[file]]
+path = "/boot/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+mode = "0755"
