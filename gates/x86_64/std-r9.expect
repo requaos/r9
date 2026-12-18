@@ -1249,7 +1249,7 @@ puts stderr "std-r9-x64: threads ok — 25 checks over rfork, RFSTACK and the To
 # synctest's count, the same way: each of its 13 checks printed its `ok`
 # line, and none printed a FAIL.
 set sync_okd [regexp -all {(?:^|\n)synctest: ok [a-z-]+\r*\n} $whole]
-if {$sync_okd != 12} {
+if {$sync_okd != 13} {
     puts stderr "std-r9-x64: FAILED — $sync_okd synctest ok lines in the capture, want 13 (a check that did not run prints none)"
     exit 1
 }
@@ -1257,7 +1257,7 @@ if {[string first "synctest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a synctest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: sync ok — 12 checks over the futex-shaped locks on rendezvous, none failed"
+puts stderr "std-r9-x64: sync ok — 13 checks including note stack bounds, none failed"
 # semrace's refusal: its stages are presence assertions, and a FAIL line
 # anywhere in the capture is one.
 if {[string first "semrace: FAIL" $whole] >= 0} {
