@@ -1030,6 +1030,7 @@ struct PendingStreamRead {
 /// server-handle map, the tags awaiting a new-fid reply, the raw link halves
 /// the live re-key pump drives, and the factotum seam for each exchange.
 pub(crate) struct ClientSealed {
+    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
     session: Lock<Session>,
     handles: Lock<Vec<(u32, [u8; 8])>>,
     pending: Lock<Vec<(u16, PendingNewFid)>>,
@@ -1055,6 +1056,7 @@ impl ClientSealed {
         volatility: Option<Arc<Volatility>>,
     ) -> ClientSealed {
         ClientSealed {
+            attach_cap: None,
             session: Lock::new("aeadloop-client-session", session),
             handles: Lock::new("aeadloop-client-handles", Vec::new()),
             pending: Lock::new("aeadloop-client-pending", Vec::new()),
@@ -1669,6 +1671,7 @@ impl MntIo for SealedWriteIo {
             wire_body[0..8].copy_from_slice(&handle);
         }
         let exts = crate::chan::tlv::Exts {
+            cap_token: if typ == wire::TATTACH { self.sealed.attach_cap.as_deref() } else { None },
             qid_volatility: volatile.then_some(QidVolatility {
                 class: 0x80,
                 lease_gen: 0,
@@ -1869,6 +1872,7 @@ impl Loopback {
 fn wrap_sealed(
     session: Session,
     exchange: Option<Box<dyn FactotumRpcChan>>,
+    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
     raw_r: Box<dyn MntIo>,
     raw_w: Box<dyn MntIo>,
     msize: u32,
@@ -1876,13 +1880,15 @@ fn wrap_sealed(
     let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
     let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
     let volatility = Arc::new(Volatility::new());
-    let sealed = Arc::new(ClientSealed::new(
+    let mut client = ClientSealed::new(
         session,
         exchange,
         Arc::clone(&raw_w),
         Arc::clone(&raw_r),
         Some(Arc::clone(&volatility)),
-    ));
+    );
+    client.attach_cap = attach_cap;
+    let sealed = Arc::new(client);
     sealed.settle_self();
     let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
         inner: Arc::clone(&raw_r),
@@ -1929,7 +1935,7 @@ pub(crate) fn finish_mount(
     )?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed(session, None, raw_r, raw_w, msize))
+    Ok(wrap_sealed(session, None, None, raw_r, raw_w, msize))
 }
 
 /// Finish a live `9P2000.aead` client mount whose session secret comes from
@@ -1958,8 +1964,11 @@ pub(crate) fn finish_mount_noise(
     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed(session, Some(factotum), raw_r, raw_w, msize))
+    Ok(wrap_sealed(session, Some(factotum), None, raw_r, raw_w, msize))
 }
+
+mod certified;
+pub(crate) use certified::finish_certified;
 
 /// The fresh SealRebind: negotiate, finish the plain afid exchange and the
 /// Noise handshake over new halves, swap the live mount's transport in place,

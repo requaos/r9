@@ -162,6 +162,7 @@ fn mount_with_codec(
     let mnt = wrap_sealed(
         client,
         Some(Box::new(Exchange)),
+        None,
         Box::new(Link(peer.clone())),
         Box::new(Link(peer.clone())),
         msize,

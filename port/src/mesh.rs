@@ -40,6 +40,8 @@ use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
 use crate::Result;
 
+mod certified;
+
 /// Default shared secret for the fixed test exchange.
 const SEAM_SECRET: [u8; 32] = [0x5a; 32];
 
@@ -294,6 +296,7 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let mut words = text.split_whitespace();
     let verb = words.next().ok_or("mesh: empty ctl")?;
     match verb {
+        "export-v2" | "mount-v2" => certified::control(verb, words)?,
         "export" => {
             let port = parse_u16(words.next().ok_or("mesh: export needs a port")?)?;
             let auth = match words.next() {
@@ -972,7 +975,9 @@ impl FactotumRpc {
     }
 
     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
-        crate::devmnt::write(&mut self.chan, line, 0)?;
+        if crate::devmnt::write(&mut self.chan, line, 0)? != line.len() as u64 {
+            return Err("mesh: short factotum request");
+        }
         // Heap, not stack: the factotum begin/exchange runs on the deep
         // ctl-write and mount call chains, where 4 KiB more kstack overruns.
         let mut buf = alloc::vec![0u8; 4096];
@@ -1710,11 +1715,16 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         }
     };
     mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
-    let mut root = crate::devmnt::attach(&mnt, b"")?;
+    let root = crate::devmnt::attach(&mnt, b"")?;
     let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
     // The ring target: the mount root, opened once for the consumer.
     let _ = mnt.open(root_fid, crate::dat::ORDWR as u8);
+    bind_root(root, at)?;
+    record_mount(mnt, root_fid, auth, ip, port);
+    Ok(())
+}
 
+fn bind_root(mut root: Chan, at: &[u8]) -> Result<()> {
     let hooks = ns_hooks()?;
     let pg = (hooks.pgrp)().ok_or("mesh: mount from a context with no pgrp")?;
     let slash = (hooks.slash)().ok_or("mesh: mount from a context with no namespace")?;
@@ -1744,6 +1754,10 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         let node = LockNode::new();
         STATUS.lock(&node).mounts += 1;
     }
+    Ok(())
+}
+
+fn record_mount(mnt: Arc<Mnt>, root_fid: u32, auth: AuthMode, ip: &str, port: u16) {
     let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel);
     {
         let node = LockNode::new();
@@ -1758,7 +1772,6 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         });
     }
     note("mounted", "sealed mount bound");
-    Ok(())
 }
 
 #[cfg(test)]

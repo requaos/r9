@@ -482,8 +482,11 @@ impl ExportVfs for SimpleVfs {
     fn clunk(&mut self, _qid: &Qid) {}
 }
 
+mod segments;
+
 /// The cleartext bootstrap for one server connection.
 pub struct ServerBootstrapDriver {
+    segments: Option<segments::Auth>,
     require_certified: bool,
     handshake: Handshake,
     epoch: u16,
@@ -496,6 +499,7 @@ impl ServerBootstrapDriver {
     /// A fresh server driver whose `Rversion` names `epoch`.
     pub fn new(epoch: u16, config: TransportConfig) -> ServerBootstrapDriver {
         ServerBootstrapDriver {
+            segments: None,
             require_certified: false,
             handshake: Handshake::new(Role::Server, config),
             epoch,
@@ -507,6 +511,10 @@ impl ServerBootstrapDriver {
 
     pub fn certified(epoch: u16, config: TransportConfig) -> Self {
         Self { require_certified: true, ..Self::new(epoch, config) }
+    }
+
+    pub fn segmented(epoch: u16, config: TransportConfig, user: &[u8]) -> Self {
+        Self { segments: Some(segments::Auth::new(user)), ..Self::certified(epoch, config) }
     }
 
     /// The epoch this driver answers with.
@@ -530,6 +538,17 @@ impl ServerBootstrapDriver {
         }
         let typ = frame[4];
         let tag = u16::from_le_bytes([frame[5], frame[6]]);
+        if let Some(auth) = &mut self.segments {
+            match auth.step(frame, self.msize, factotum)? {
+                segments::Step::Version => (),
+                segments::Step::Reply(reply) => {
+                    self.handshake.absorb_plain(frame);
+                    self.handshake.absorb_plain(&reply);
+                    return Ok((reply, None, None));
+                }
+                segments::Step::Finish(last) => self.server_exchange = last,
+            }
+        }
         stage(1);
         match typ {
             wire::TVERSION => {

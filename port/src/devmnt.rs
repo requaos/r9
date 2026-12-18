@@ -2501,7 +2501,11 @@ pub fn poll_sessions(now_ms: u64) -> usize {
 /// server's root qid).  The caller sets the path (the mount target's) and
 /// inserts it into the pgrp mount table.  The fid is Arc'd.
 pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
-    let (fid, qid) = mnt.attach(b"glenda", aname)?;
+    attach_as(mnt, b"glenda", aname)
+}
+
+pub(crate) fn attach_as(mnt: &Arc<Mnt>, user: &[u8], aname: &[u8]) -> Result<Chan> {
+    let (fid, qid) = mnt.attach(user, aname)?;
     let mut c = Chan::new(DEV_MNT, qid, 0);
     c.mnt = Some(mnt.clone());
     c.mnt_fid = Some(Arc::new(fid));

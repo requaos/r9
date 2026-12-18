@@ -214,6 +214,11 @@ pub type ClockHook = fn() -> Option<BinTime>;
 
 static CLOCK_HOOK: Lock<Option<ClockHook>> = Lock::new("consclock", None);
 
+pub(crate) fn unix_seconds() -> crate::Result<u64> {
+    let clock = (*CLOCK_HOOK.lock(&LockNode::new())).ok_or("no clock")?;
+    Ok(clock().ok_or("no wall time")?.nsec / 1_000_000_000)
+}
+
 /// Register the arch-side clock hook.  A second registration is a boot
 /// bug.
 pub fn set_clock_hook(hook: ClockHook) {
