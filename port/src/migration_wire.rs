@@ -529,6 +529,20 @@ impl RoaringContainerHdr {
 /// reserved as zero, so every v1 record is a v2 record.
 pub const PSNAP_WIRE_V1: u16 = 1;
 pub const PSNAP_WIRE_VERSION: u16 = 2;
+/// Only identity-aware consumers can account for the mandatory v3 trailer.
+pub const PSNAP_WIRE_V3: u16 = 3;
+
+fn check_login_size(version: u16, len: u32) -> Result<(), MigWireError> {
+    use crypto::identity::login::{HEADER, MAX_BYTES};
+    if version == PSNAP_WIRE_V3 {
+        if !(HEADER..=MAX_BYTES).contains(&(len as usize)) {
+            return Err(MigWireError::CountExceedsCeiling { count: len, max: MAX_BYTES as u32 });
+        }
+    } else if len != 0 {
+        return Err(MigWireError::NonZeroReserved);
+    }
+    Ok(())
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ProcSnapHeader {
@@ -552,6 +566,14 @@ impl ProcSnapHeader {
     /// Encode as `version` (a v1 header for an older peer refuses counts
     /// past u16).
     pub fn encode_as(&self, out: &mut [u8], version: u16) -> Result<usize, MigWireError> {
+        if version == PSNAP_WIRE_V3 {
+            return Err(MigWireError::UnsupportedVersion(version));
+        }
+        self.encode_envelope(out, version, 0)
+    }
+
+    pub(crate) fn encode_envelope(&self, out: &mut [u8], version: u16, login_bytes: u32) -> Result<usize, MigWireError> {
+        check_login_size(version, login_bytes)?;
         if out.len() < Self::LEN {
             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: out.len() });
         }
@@ -572,9 +594,12 @@ impl ProcSnapHeader {
                 out[22..24].copy_from_slice(&narrow(self.fd_count)?.to_le_bytes());
                 out[24..26].copy_from_slice(&narrow(self.ns_mount_count)?.to_le_bytes());
             }
-            PSNAP_WIRE_VERSION => {
+            PSNAP_WIRE_VERSION | PSNAP_WIRE_V3 => {
                 out[36..40].copy_from_slice(&self.fd_count.to_le_bytes());
                 out[40..44].copy_from_slice(&self.ns_mount_count.to_le_bytes());
+                if version == PSNAP_WIRE_V3 {
+                    out[44..48].copy_from_slice(&login_bytes.to_le_bytes());
+                }
             }
             v => return Err(MigWireError::UnsupportedVersion(v)),
         }
@@ -597,6 +622,15 @@ impl ProcSnapHeader {
 
     /// The header and the version it was written as (1 or 2).
     pub fn decode_versioned(buf: &[u8]) -> Result<(Self, u16), MigWireError> {
+        // Header-only consumers (including migd) must not discard an identity.
+        if buf.len() >= Self::LEN && buf[..8] == R9_PSNAP_MAGIC && read_u16_le(buf, 8) == PSNAP_WIRE_V3 {
+            return Err(MigWireError::UnsupportedVersion(PSNAP_WIRE_V3));
+        }
+        let (hdr, ver, _) = Self::decode_envelope(buf)?;
+        Ok((hdr, ver))
+    }
+
+    pub(crate) fn decode_envelope(buf: &[u8]) -> Result<(Self, u16, u32), MigWireError> {
         if buf.len() < Self::LEN {
             return Err(MigWireError::BufferTooSmall { needed: Self::LEN, got: buf.len() });
         }
@@ -610,9 +644,10 @@ impl ProcSnapHeader {
                 check_all_zero(&buf[36..64])?;
                 (read_u16_le(buf, 22) as u32, read_u16_le(buf, 24) as u32)
             }
-            PSNAP_WIRE_VERSION => {
+            PSNAP_WIRE_VERSION | PSNAP_WIRE_V3 => {
                 check_all_zero(&buf[22..28])?;
-                check_all_zero(&buf[44..64])?;
+                check_all_zero(&buf[48..64])?;
+                check_login_size(ver, read_u32_le(buf, 44))?;
                 (read_u32_le(buf, 36), read_u32_le(buf, 40))
             }
             v => return Err(MigWireError::UnsupportedVersion(v)),
@@ -629,7 +664,7 @@ impl ProcSnapHeader {
             ns_blob_bytes: read_u32_le(buf, 32),
         };
         hdr.validate()?;
-        Ok((hdr, ver))
+        Ok((hdr, ver, read_u32_le(buf, 44)))
     }
 
     pub fn validate(&self) -> Result<(), MigWireError> {

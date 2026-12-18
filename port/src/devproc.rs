@@ -255,6 +255,10 @@ fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
     if (hooks.info)(pid, lend) { Ok(()) } else { Err("devproc: no such process") }
 }
 
+pub(crate) fn revoke(sel: &crate::principal::Selector) -> Result<()> {
+    crate::principal::revoke(sel, proc_hooks()?.kill)
+}
+
 /// The Qid path encoding (the module header's scheme): the root is 0; a
 /// pid's directory is `pid*16`; a pid's file is `pid*16 + slot`.  The
 /// donor stamps qid.vers with the pid (`PID(q)`/`procgen`'s coherence
@@ -624,8 +628,19 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
             }
             SLOT_SNAP => {
                 let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
-                let data = hooks.capture_proc_snap(c.qid.path / SLOTS)?;
-                let blob = proc_mig::encode_proc_snap(&data)?;
+                let pid = c.qid.path / SLOTS;
+                let identity = crate::principal::for_snapshot(pid)?;
+                let data = hooks.capture_proc_snap(pid)?;
+                if u64::from(data.pid) != pid {
+                    return Err("devproc: wrong snapshot pid");
+                }
+                let blob = match identity {
+                    Some(_) => proc_mig::encode_identified(&data, crate::migration_wire::PSNAP_WIRE_V3, identity)?,
+                    None => proc_mig::encode_proc_snap(&data)?,
+                };
+                if crate::principal::for_snapshot(pid)? != identity {
+                    return Err("devproc: snapshot principal changed");
+                }
                 serve_at(&blob, buf, off)
             }
             SLOT_NS => serve_at(&ns_text(c.qid.path / SLOTS)?, buf, off),

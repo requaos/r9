@@ -52,6 +52,7 @@ pub mod devpipe;
 pub mod devproc;
 #[forbid(unsafe_code)]
 pub mod proc_mig;
+#[forbid(unsafe_code)] pub mod principal;
 #[forbid(unsafe_code)]
 pub mod devsrv;
 #[forbid(unsafe_code)]
@@ -184,6 +185,8 @@ mod devip_tests;
 mod namec_tests;
 #[cfg(test)]
 mod devcap_tests;
+#[cfg(test)]
+mod principal_tests;
 #[cfg(test)]
 mod devssl_tests;
 #[cfg(test)]

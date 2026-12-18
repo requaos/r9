@@ -2771,6 +2771,7 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     proc.wait_records = VecDeque::new();
     proc.note_queue = VecDeque::new();
     proc.state = ProcState::Moribund;
+    port::principal::exit(proc.pid);
     let pid = proc.pid;
     if crate::debugflags::proc_trace() {
         println!("process {pid} exited: \"{}\"", core::str::from_utf8(msg).unwrap_or("<bad utf8>"));

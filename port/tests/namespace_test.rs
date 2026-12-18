@@ -398,7 +398,7 @@ fn union_walk_order_mbefore_underlying_mafter() {
 // ---------------------------------------------------------------------------
 
 /// `#c`'s files, its table's order.
-const CONS_FILES: [&str; 14] = [
+const CONS_FILES: [&str; 15] = [
     "cons",
     "null",
     "user",
@@ -413,6 +413,7 @@ const CONS_FILES: [&str; 14] = [
     "swap",
     "sysname",
     "mnt",
+    "principal",
 ];
 
 /// The image's own /dev.

@@ -4747,6 +4747,15 @@ pub fn current_user() -> Vec<u8> {
     current().expect("user read with no current process").user.clone()
 }
 
+#[cfg(dev_cap)]
+pub fn principal_issuer() -> bool {
+    let Some(p) = current() else { return false };
+    if !p.privatemem || !p.no_legacy {return false}
+    let Some(source) = p.text_source.clone() else {return false};
+    drop(p);
+    port::devcap::issuer_image(b"amd64",source.backing.file_len(),|off,buf|source.read_at(off,buf)).unwrap_or(false)
+}
+
 /// Mutate the calling proc's user (devcons's UserHooks.set — devcap
 /// capuse's success path, the donor's `kstrdup(&up->user, to)`).
 pub fn set_current_user(user: Vec<u8>) {
@@ -4784,7 +4793,8 @@ fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
         let need = {
             let node = LockNode::new();
             let table = PROC_TABLE.lock(&node);
-            table.procs.iter().flatten().filter(|p| p.user.as_slice() == old).count()
+            table.procs.iter().flatten()
+                .filter(|p| p.user.as_slice() == old && port::principal::of(p.pid).is_none()).count()
         };
         while spare.len() < need {
             spare.push(new.to_vec());
@@ -4796,7 +4806,7 @@ fn rename_user_with(old: &[u8], new: &[u8], mut between: impl FnMut()) {
             let mut table = PROC_TABLE.lock(&node);
             let mut short = false;
             for p in table.procs.iter_mut().flatten() {
-                if p.user.as_slice() != old {
+                if p.user.as_slice() != old || port::principal::of(p.pid).is_some() {
                     continue;
                 }
                 let Some(name) = spare.pop() else {
@@ -5608,6 +5618,7 @@ fn rfork_copy(
     // Fork: alias parent's swapped private pages into
     // `child.private_space` (copy semantics on first touch, zero frames now).
     crate::swap_arch::fork_alias_swapped(parent, child, rfmem)?;
+    port::principal::fork(parent.pid, child.pid)?;
 
     // A shared-class attached segment is one segment object
     // with one page map (plan 09-05b, `sharedseg.rs`): the child's list

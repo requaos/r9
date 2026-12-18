@@ -62,6 +62,7 @@ const BINTIME_LEN: u64 = 24;
 pub(crate) const QID_SWAP: u64 = 12;
 /// System name, empty until written. A write strips one trailing newline.
 pub(crate) const QID_SYSNAME: u64 = 13;
+const QID_PRINCIPAL: u64 = 15;
 
 /// attach: the devcons root chan (one console tree this era — the attach
 /// spec is empty, the devroot attach precedent).
@@ -94,7 +95,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
 
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it. Dynamic lengths are computed at read/stat time.
-const FILES: [(&[u8], u64, u32); 14] = [
+const FILES: [(&[u8], u64, u32); 15] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o666),
@@ -109,6 +110,7 @@ const FILES: [(&[u8], u64, u32); 14] = [
     (b"swap", QID_SWAP, 0o664),
     (b"sysname", QID_SYSNAME, 0o664),
     (b"mnt", QID_MNT, 0o555),
+    (b"principal", QID_PRINCIPAL, 0o444),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -469,10 +471,7 @@ pub fn iseve() -> crate::Result<bool> {
     Ok(current_user()? == base)
 }
 
-/// The pid file's content: the operating proc's pid as decimal ASCII
-/// (getpid's atol parses it; the donor's fixed-width readnum padding is
-/// cosmetic and omitted).
-fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
+pub(crate) fn current_pid() -> crate::Result<u64> {
     let hook = {
         let node = LockNode::new();
         *PID_HOOK.lock(&node)
@@ -480,7 +479,15 @@ fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
     let Some(hook) = hook else {
         return Err("devcons: pid hook not registered");
     };
-    let mut pid = hook();
+    Ok(hook())
+}
+
+fn principal_content() -> crate::Result<alloc::vec::Vec<u8>> {
+    Ok(crate::principal::of(current_pid()?).map(|p| p.to_text()).unwrap_or_default())
+}
+
+fn pid_content() -> crate::Result<alloc::vec::Vec<u8>> {
+    let mut pid = current_pid()?;
     let mut out = alloc::vec::Vec::new();
     if pid == 0 {
         out.push(b'0');
@@ -759,6 +766,9 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
 /// time, bintime and sysname require eve. The hostowner file checks eve
 /// at write time.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
+    if c.qid.path == QID_PRINCIPAL && mode != crate::dat::OREAD {
+        return Err("devcons: principal is read-only");
+    }
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
     }
@@ -880,6 +890,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
         pid_len()
     } else if *qid == QID_USER {
         user_len()
+    } else if *qid == QID_PRINCIPAL {
+        principal_content().map_or(0, |s| s.len() as u64)
     } else if *qid == QID_SYSSTAT {
         sysstat_len()
     } else if *qid == QID_BINTIME {
@@ -923,6 +935,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
                     pid_len()
                 } else if qid == QID_USER {
                     user_len()
+                } else if qid == QID_PRINCIPAL {
+                    principal_content().map_or(0, |s| s.len() as u64)
                 } else if qid == QID_SYSSTAT {
                     sysstat_len()
                 } else if qid == QID_BINTIME {
@@ -958,8 +972,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
         }
         QID_CONS => return cons_read(buf),
         QID_NULL => 0, // null reads EOF
-        QID_USER => {
-            let content = user_content()?;
+        QID_USER | QID_PRINCIPAL => {
+            let content = if c.qid.path == QID_USER { user_content()? } else { principal_content()? };
             let start = (off as usize).min(content.len());
             let avail = &content[start..];
             let n = avail.len().min(buf.len());
@@ -1076,7 +1090,7 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
         QID_RANDOM | QID_URANDOM => Err("devcons: random/urandom are read-only"),
         QID_HOSTOWNER => {
             // `iseve` takes HOSTOWNER itself; check before locking the store.
-            if !iseve()? {
+            if !iseve()? || crate::principal::of(current_pid()?).is_some() {
                 return Err("devcons: hostowner write requires the hostowner");
             }
             if buf.is_empty() || buf.len() >= 128 {
@@ -1809,6 +1823,7 @@ pub(crate) mod tests {
     pub(crate) fn install_user_hooks_once() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
+            super::set_pid_hook(|| 42);
             super::set_user_hooks(super::UserHooks {
                 current: stub_current_user,
                 set: stub_set_user,

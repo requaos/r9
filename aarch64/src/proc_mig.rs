@@ -471,6 +471,13 @@ impl ProcMigHooks for Hooks {
                 })
                 .collect();
             members.sort_unstable_by_key(|p| p.pid);
+            let identity = port::principal::for_snapshot(pid)?;
+            for p in &members {
+                if p.frozen.load(Ordering::Acquire) == FROZEN_NONE {
+                    return Err(SNAP_NOT_FROZEN);
+                }
+                port::principal::check_member(identity, p.pid, &p.user)?;
+            }
             let threads = capture_threads(&members);
             let Some(proc) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
                 return Err("proc_mig: no such process");

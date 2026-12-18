@@ -920,6 +920,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // ever reads it, and even there the value is dead state kept honest.
     #[cfg(dev_cap)]
     port::devcap::set_tick_hook(platform::timer::ticks);
+    #[cfg(dev_cap)]
+    port::devcap::set_principal_issuer(proc::principal_issuer);
     // Unified kproc + block/wake hook registry:
     // kernel workers (pager) and devpipe share this single arch registration.
     port::kproc::set_hooks(port::kproc::KprocHooks {

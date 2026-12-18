@@ -1065,6 +1065,8 @@ pub(crate) fn exec_prologue_with_bootargs(
     // and an unregistered hook is harmless (devcap records 0 ticks).
     #[cfg(dev_cap)]
     port::devcap::set_tick_hook(crate::platform::timer::ticks);
+    #[cfg(dev_cap)]
+    port::devcap::set_principal_issuer(proc::principal_issuer);
 
     // devpipe's block/wake hooks — a read on an empty pipe
     // parks the caller via the sched machinery; a write or close

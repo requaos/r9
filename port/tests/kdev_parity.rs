@@ -393,11 +393,13 @@ fn devcons_parity_time_hostowner_user_pid_swap() {
             "bintime",
             "swap",
             "sysname",
-            "mnt"
+            "mnt",
+            "principal"
         ],
         "#c's file table"
     );
     let user = files.iter().find(|e| e.name == "user").unwrap();
+    assert_eq!(files.iter().find(|e| e.name == "principal").unwrap().mode, 0o444);
     assert_eq!(user.mode, 0o666, "the donor's #c/user is 0666 (userwrite)");
     assert!(
         files.iter().all(|e| e.dev == DEV_CONS as u32
