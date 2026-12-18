@@ -3252,12 +3252,20 @@ impl ClippyStep {
         cmd.current_dir(workspace());
         cmd.arg("--workspace");
         exclude_other_arches(self.arch, &mut cmd);
-        // The x86_64 crate's per-package default target is a built-in triple;
-        // Cargo's resolver panics on its new curve25519 proc-macro dependency
-        // when the target is implicit, so that crate is linted in its own
-        // invocation with an explicit --target below.  riscv64's target-only
-        // sbi-rt dependency trips the same implicit-target resolver path, so
-        // it takes the same shape.
+        // The kernel crates are linted each in its own invocation with an
+        // explicit --target below, not in the workspace-wide one.  The x86_64
+        // crate's per-package default target is a built-in triple; Cargo's
+        // resolver panics on its new curve25519 proc-macro dependency when the
+        // target is implicit.  riscv64's target-only sbi-rt dependency trips
+        // the same implicit-target resolver path.  aarch64's crate carries the
+        // same per-package target, and in the workspace-wide clippy its
+        // `aarch64-unknown-none` units share one feature resolution with the
+        // host crates': a host crate's `blake3/std` (r9-nixcfg, reached through
+        // xtask's r9-pkgstore) turns `constant_time_eq/std` on for a target that
+        // has no std (E0463, CI's lint job on 12823f02).
+        if self.arch == Arch::Aarch64 {
+            cmd.arg("--exclude").arg("aarch64");
+        }
         if self.arch == Arch::X86_64 {
             cmd.arg("--exclude").arg("x86_64");
         }
@@ -3273,6 +3281,24 @@ impl ClippyStep {
         let status = annotated_status(&mut cmd)?;
         if !status.success() {
             return Err("clippy failed".into());
+        }
+        if self.arch == Arch::Aarch64 {
+            let mut kernel = Command::new(cargo());
+            kernel.arg("clippy");
+            apply_to_clippy_step(&mut kernel, &self.config);
+            kernel.current_dir(workspace());
+            kernel.arg("--package").arg("aarch64").arg("--bins");
+            kernel.arg("--target").arg("aarch64-unknown-none");
+            if self.profile == Profile::Release {
+                kernel.arg("--release");
+            }
+            if self.verbose {
+                println!("Executing {kernel:?}");
+            }
+            let status = annotated_status(&mut kernel)?;
+            if !status.success() {
+                return Err("clippy failed".into());
+            }
         }
         if self.arch == Arch::X86_64 {
             let mut kernel = Command::new(cargo());
