@@ -1,0 +1,23 @@
+[package]
+name = "compilerprobe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: `cargo xtask std --program compilerprobe` builds the
+# binary; host tests run with `cargo test --manifest-path`.
+[workspace]
+
+[lib]
+name = "compilerprobe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "compilerprobe"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
