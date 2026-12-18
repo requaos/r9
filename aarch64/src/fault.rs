@@ -146,6 +146,17 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         return;
     }
 
+    if !already_mapped
+        && let Some(staged) = crate::proc_mig::staged_aead_for(&proc, page_va)
+    {
+        if let Err(reason) = crate::proc_mig::page_in_staged_aead(&mut proc, page_va, kind, staged)
+        {
+            println!("user fault: {reason}");
+            unresolvable(frame, class, far, "mig aead page-in");
+        }
+        return;
+    }
+
     let bulkpage = if already_mapped {
         None
     } else {
