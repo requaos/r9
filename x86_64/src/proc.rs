@@ -1060,7 +1060,7 @@ const USER_PML4_SLOTS: usize = 256;
 /// in the paging-structure caches; a CR3 reload drops every non-global
 /// translation, and user mappings are never global.  Only the ACTIVE
 /// root can hold such entries (no PCIDs: every CR3 switch flushes).
-fn unlink_user_half(pml4_pa: u64) {
+pub(crate) fn unlink_user_half(pml4_pa: u64) {
     for idx in 0..USER_PML4_SLOTS {
         set_table_entry(pml4_pa, idx, 0);
     }
@@ -1788,7 +1788,7 @@ static NEXT_RFMEM_FAMILY: AtomicU64 = AtomicU64::new(1);
 
 /// Join the caller's family (or found one when the parent forks its
 /// first RFMEM child).  Runs ONLY after a successful rfork_copy.
-fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
+pub(crate) fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
     let family = match parent.rfmem_family {
         Some(f) => f,
         None => {
@@ -1808,7 +1808,7 @@ fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
 /// Returns whether the proc was in a family: the caller then waits out
 /// the arms in flight (`rfmem_wait_arms`) before it touches the address
 /// space the family shares.
-fn rfmem_leave(proc: &mut Proc) -> bool {
+pub(crate) fn rfmem_leave(proc: &mut Proc) -> bool {
     let Some(family) = proc.rfmem_family.take() else { return false };
     let node = LockNode::new();
     let mut families = RFMEM_FAMILIES.lock(&node);
@@ -1911,7 +1911,7 @@ pub fn rfmem_join_enter() -> FamilyJoin {
 /// it runs with IRQs masked, and an arm's frame allocation runs the
 /// evictor, whose shootdown waits for every CPU's ack — a spinner that
 /// never acked would hold the arm it is waiting for (a cycle).
-fn rfmem_wait_arms() {
+pub(crate) fn rfmem_wait_arms() {
     while FAMILY_ARMS.load(Ordering::Acquire) != 0 {
         port::smp::poll_shootdown_if_pending();
         core::hint::spin_loop();
@@ -2481,6 +2481,16 @@ pub struct Proc {
     /// freeze (thaw wakes), 2 already blocked, 3 running (the preemption
     /// release parks it).
     pub frozen: AtomicU8,
+    /// Migration target container: frozen before any thread frame exists,
+    /// committed into a runnable process at the end of restore.
+    pub is_mig_container: bool,
+    /// `freeze_group` asks a sleeping `blocked_in_kernel` thread to leave
+    /// `sys_sleep` at the ring-3 return boundary.
+    pub freeze_interrupt: AtomicBool,
+    /// Sealed pages staged for lazy `#PF` decryption after migration.
+    pub mig_aead_stage: Option<Arc<Lock<crate::proc_mig::AeadStageTable>>>,
+    /// Remaining sleep requested when `freeze_interrupt` quiesced `sys_sleep`.
+    pub sleep_rem_ms: u64,
     /// An `rfork(RFSTACK)` made this proc's stack-segment
     /// pages one frame in two tables — its child's, or its parent's: the
     /// pager never swaps a `Stack` page of this proc while the flag
@@ -2567,6 +2577,10 @@ impl Proc {
             dirty_generation: AtomicU32::new(0),
             mm_epoch: AtomicU64::new(1),
             frozen: AtomicU8::new(0),
+            is_mig_container: false,
+            freeze_interrupt: AtomicBool::new(false),
+            mig_aead_stage: None,
+            sleep_rem_ms: 0,
             stack_shared: false,
             private_space: None,
             shared_data_space: None,
@@ -3476,6 +3490,53 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
     alloc_proc(name, false)
 }
 
+/// Allocate a frozen migration-target container: fresh PML4 and kstack,
+/// empty growable groups, no console preopen, never enqueued.
+pub(crate) fn alloc_mig_container() -> Result<u64> {
+    let pml4_pa = alloc_phys_page().map_err(|_| "proc: PML4 page alloc failed")?;
+    #[cfg(not(test))]
+    copy_kernel_half(pml4_pa);
+    let slot = match kstack::alloc() {
+        Some(slot) => slot,
+        None => {
+            unwind_new_proc(pml4_pa, 0);
+            return Err("proc: kernel stack alloc failed (arena full)");
+        }
+    };
+    let kstack_top = kstack::top_va(slot);
+    let mut kstack_pas = [0u64; KSTACK_PAGES];
+    for (i, pa) in kstack_pas.iter_mut().enumerate() {
+        *pa = slot + (i * PAGE_SIZE_4K) as u64;
+    }
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let pid = table.next_pid;
+    table.next_pid += 1;
+    let Some(at) = table.procs.iter().position(|slot| slot.is_none()) else {
+        drop(table);
+        unwind_new_proc(pml4_pa, kstack_pas[0]);
+        return Err("proc: table full");
+    };
+    let mut proc = Proc::new(pid, at as u16, "mig-container", kstack_top, kstack_pas, pml4_pa);
+    proc.state = ProcState::Blocked;
+    proc.is_mig_container = true;
+    proc.frozen.store(crate::proc_mig::FROZEN_PARKED, Ordering::Release);
+    table.procs[at] = Some(proc);
+    Ok(pid)
+}
+
+/// A table-resident handle for a migration hook. Container mutation hooks
+/// are serialized by `proc_mig::MIG_MUTATE`, and a reaped member is marked
+/// Moribund before teardown, so the slot is stable for the guard's life.
+pub(crate) fn mig_proc_guard(pid: u64) -> Result<ProcGuard> {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(p) = table.procs.iter_mut().flatten().find(|p| p.pid == pid) else {
+        return Err("proc_mig: no such process");
+    };
+    Ok(ProcGuard(ptr::from_mut(p)))
+}
+
 /// Create and enqueue a kernel-only process (`MEM-20`, D-05, D-16, plan 17-02
 /// task 2): a process-table slot, a kernel stack from the arena, a PML4 with
 /// the kernel half alone, `is_kproc = true`, no preopened fds, no segments,
@@ -3834,8 +3895,10 @@ fn release_left_proc() {
     if p.state == ProcState::Running {
         if p.frozen.load(Ordering::Acquire) != 0 {
             // `trackdirty freeze` marked this proc while it ran: park it
-            // instead of re-publishing it (thaw wakes it).
+            // instead of re-publishing it (thaw wakes it). A ring-3
+            // preemption is quiesced at the user boundary, not mid-syscall.
             p.state = ProcState::Blocked;
+            p.blocked_in_kernel = false;
         } else {
             // Preempted (reschedule parks a Running proc).  Publish it now
             // — the CPU is off its stack — and record the switch's source
@@ -3858,7 +3921,7 @@ fn release_left_proc() {
 /// re-saved by the swtch that landed here, so it stays resumable.
 #[cfg(not(test))]
 #[unsafe(naked)]
-unsafe extern "C" fn first_entry() -> ! {
+pub(crate) unsafe extern "C" fn first_entry() -> ! {
     use core::arch::naked_asm;
     naked_asm!(
         "movq %rbx, %rdi",
@@ -3871,7 +3934,7 @@ unsafe extern "C" fn first_entry() -> ! {
 /// The host-test stand-in (the swtch.rs doctrine): no kernel stacks
 /// exist on the host — loud, never a silent fallthrough.
 #[cfg(test)]
-unsafe extern "C" fn first_entry() -> ! {
+pub(crate) unsafe extern "C" fn first_entry() -> ! {
     unreachable!("first_entry is unavailable on the host (no kernel stacks)")
 }
 
@@ -3966,6 +4029,33 @@ pub fn block_for(ticks: u64) {
         let _table = PROC_TABLE.lock(&node);
         cur.sleep_until = 0;
     }
+}
+
+/// Park a frozen thread at the ring-3 syscall return boundary with its
+/// user `Ureg` live and `blocked_in_kernel == false`, so a migration
+/// snapshot can capture a clean user context (never a live kernel stack).
+pub(crate) fn park_frozen_ret_boundary(frame: *mut Ureg) {
+    let Some(mut cur) = current() else { return };
+    {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        if cur.frozen.load(Ordering::Acquire) == crate::proc_mig::FROZEN_NONE {
+            return;
+        }
+        cur.frame = frame;
+        cur.state = ProcState::Blocked;
+        cur.blocked_in_kernel = false;
+        crate::fpu::leave(&mut cur.fpsave);
+    }
+    leave_proc_table();
+    // SAFETY: sched_context()'s per-CPU seed-once discipline; cur.context
+    // is PROC_TABLE-resident and stable across the switch. No lock held.
+    unsafe {
+        swtch::swtch(&mut cur.context, &*sched_context());
+    }
+    let node = LockNode::new();
+    let _table = PROC_TABLE.lock(&node);
+    cur.wake_pending.store(false, Ordering::Release);
 }
 
 /// The scheduler loop (entered via swtch on this CPU's Mach scheduler
@@ -4940,7 +5030,17 @@ pub fn tick_timeouts(now: u64) {
         }
         if p.sleep_until != 0 && (now >= p.sleep_until || !p.note_queue.is_empty()) {
             p.sleep_until = 0;
-            wake_locked(p);
+            if p.frozen.load(Ordering::Acquire) != 0
+                && p.blocked_in_kernel
+                && p.state == ProcState::Blocked
+            {
+                p.freeze_interrupt.store(true, Ordering::Release);
+                p.wake_pending.store(true, Ordering::Release);
+                p.state = ProcState::Ready;
+                enqueue_ready(p.pid);
+            } else {
+                wake_locked(p);
+            }
         }
     }
 }
@@ -5227,7 +5327,7 @@ fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
 /// RFMEM's share arm, for one parent mapping: no copy — the parent's PA
 /// maps straight into the child's table at the same VA, the sharer count
 /// records the second user, and the child's log gets the record.
-fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     if rec.size == port::mem::PAGE_SIZE_2M {
         let (created, replaced_pt) =
             pml4_map_user_2m(child.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())

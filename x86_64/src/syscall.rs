@@ -200,6 +200,12 @@ pub fn entry(_number: u64, frame: &mut Ureg) {
         // to valid canonical user-return state for `iretq`.
         unsafe { crate::trap::trap_return(frame) }
     }
+    if crate::proc::current().is_some_and(|p| {
+        p.state != crate::proc::ProcState::Moribund
+            && p.frozen.load(Ordering::Acquire) != crate::proc_mig::FROZEN_NONE
+    }) {
+        crate::proc::park_frozen_ret_boundary(frame as *mut Ureg);
+    }
     if restored {
         // SAFETY: frame is this proc's live SYSCALL Ureg at its kstack
         // top (the entry built it there — the same placement as an IDT
@@ -2148,6 +2154,14 @@ fn sys_sleep(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             port::smp::prepare_block();
             proc.sleep_until = deadline;
             proc::sched();
+            if proc.freeze_interrupt.swap(false, Ordering::AcqRel) {
+                let now = crate::platform::q35::timer::ticks();
+                proc.sleep_rem_ms = deadline
+                    .saturating_sub(now)
+                    .saturating_mul(crate::platform::q35::timer::TICK_MS);
+                proc.sleep_until = 0;
+                return 0;
+            }
             match sleep_wake(crate::platform::q35::timer::ticks(), deadline, !proc.note_queue.is_empty()) {
                 SleepWake::Expired => return 0,
                 SleepWake::Noted => return err(proc, "interrupted"),
