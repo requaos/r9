@@ -19,6 +19,20 @@ let
     let len = builtins.stringLength s;
     in len >= 1 && len <= 63 && (builtins.match "[a-z0-9-]+" s != null);
 
+  isControlFree = value:
+    lib.all (char: builtins.match "[[:cntrl:]]" char == null)
+      (lib.stringToCharacters value);
+
+  isValidTimeZone = timeZone:
+    timeZone != ""
+    && !(lib.hasInfix ".." timeZone)
+    && isControlFree timeZone;
+
+  isValidEnvVarName = name:
+    name != ""
+    && !(lib.hasInfix "/" name)
+    && isControlFree name;
+
   ipv4CidrSubmodule = types.submodule {
     options = {
       address = mkOption {
@@ -73,6 +87,18 @@ in
         default = roleSourceTrees;
         description = "r9pkgs source/asset bundles realized on Fossil.";
       };
+      variables = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        description = "Global #e key/value environment pairs.";
+      };
+      namespace = {
+        extraBinds = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Declarative /lib/namespace bind/mount lines.";
+        };
+      };
     };
 
     networking = {
@@ -98,6 +124,56 @@ in
         default = true;
         description = "Enforce rfork(RFNOLEGACY) across system daemons.";
       };
+
+      nameservers = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Recursive DNS resolver addresses.";
+      };
+
+      dhcp = {
+        enable = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Enable DHCP client configuration.";
+        };
+      };
+
+      ipv6 = {
+        slaac = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Enable IPv6 stateless address autoconfiguration.";
+        };
+      };
+
+      ndb = {
+        extraLines = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Additional /lib/ndb/local lines.";
+        };
+      };
+    };
+
+    time = {
+      timeZone = mkOption {
+        type = types.str;
+        default = "UTC";
+        description = "System timezone name (no '..' or control bytes).";
+      };
+      ntp = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Enable NTP time synchronization.";
+        };
+        servers = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "NTP server addresses.";
+        };
+      };
     };
   };
 
@@ -106,6 +182,23 @@ in
       code = "E_INVALID_SYSNAME";
       assertion = isValidSysname config.networking.sysname;
       message = "networking.sysname '${config.networking.sysname}' must be 1..=63 chars of [a-z0-9-]";
+    }
+    {
+      code = "E_INVALID_TIMEZONE";
+      assertion = isValidTimeZone config.time.timeZone;
+      message = "time.timeZone '${config.time.timeZone}' must be non-empty without '..' or control bytes";
+    }
+    {
+      code = "E_ENV_VAR_NAME";
+      assertion =
+        builtins.all isValidEnvVarName (builtins.attrNames config.environment.variables);
+      message = "environment.variables keys must be non-empty without '/' or NUL";
+    }
+    {
+      code = "E_NAMESPACE_LINE";
+      assertion =
+        builtins.all isControlFree config.environment.namespace.extraBinds;
+      message = "environment.namespace.extraBinds entries must not contain control characters or newlines";
     }
   ];
 }

@@ -1,5 +1,21 @@
 //! Boot, initrd, storage, Venti and Fossil option trees and types.
+#![allow(dead_code)]
 use super::{DefaultRule, LeafType, OptionNode, group, leaf};
+use crate::error::NixCfgError;
+
+const BOOT_ROOT: OptionNode = group(&[
+    ("method", leaf(LeafType::Enum(&["fossil", "paqfs", "net"]), DefaultRule::Str("paqfs"))),
+    ("device", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("indexDevice", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("budgetMiB", leaf(LeafType::Int, DefaultRule::Int(64))),
+]);
+
+const BOOT_DEBUG: OptionNode = group(&[
+    ("smp", leaf(LeafType::Int, DefaultRule::Int(2))),
+    ("flags", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
+    ("console", leaf(LeafType::Enum(&["uart", "fbcons", "both"]), DefaultRule::Str("uart"))),
+    ("aeadLoopback", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+]);
 
 const VENTI_BEACON: OptionNode = group(&[
     ("enable", leaf(LeafType::Bool, DefaultRule::Bool(true))),
@@ -25,6 +41,9 @@ pub(super) const VENTI: OptionNode = group(&[
         "compression",
         leaf(LeafType::Enum(&["zstd:1", "zstd:3", "zstd:9", "none"]), DefaultRule::Str("zstd:3")),
     ),
+    ("budgetMiB", leaf(LeafType::Int, DefaultRule::Int(64))),
+    ("gcInterval", leaf(LeafType::Str, DefaultRule::Str("24h"))),
+    ("trimEnable", leaf(LeafType::Bool, DefaultRule::Bool(true))),
     ("beacon", VENTI_BEACON),
 ]);
 
@@ -34,6 +53,11 @@ pub(super) const FOSSIL: OptionNode = group(&[
     ("ventiTarget", leaf(LeafType::Str, DefaultRule::VentiTarget)),
     ("snapshotInterval", leaf(LeafType::Str, DefaultRule::Str("15m"))),
     ("listenAddr", leaf(LeafType::Str, DefaultRule::Str("tcp!*!564"))),
+    ("indexPartition", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("budgetMiB", leaf(LeafType::Int, DefaultRule::Int(64))),
+    ("rbacPolicy", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("rbacKey", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("ctlPath", leaf(LeafType::Str, DefaultRule::Str("/adm/ctl"))),
     ("beacon", FOSSIL_BEACON),
 ]);
 
@@ -45,6 +69,7 @@ const BOOT_INITRD: OptionNode = group(&[
 const BOOT_LOADER: OptionNode = group(&[
     ("partition", leaf(LeafType::Str, DefaultRule::Str("/dev/sdC0/9fat"))),
     ("maxGenerations", leaf(LeafType::Int, DefaultRule::Int(10))),
+    ("firmware", leaf(LeafType::Enum(&["bios", "uefi", "virt"]), DefaultRule::Str("uefi"))),
 ]);
 
 const BOOT_NVRAM: OptionNode = group(&[
@@ -58,7 +83,11 @@ const BOOT_NVRAM: OptionNode = group(&[
     ),
 ]);
 
-const BOOT_SWAP: OptionNode = group(&[("partition", leaf(LeafType::NullOrStr, DefaultRule::Null))]);
+const BOOT_SWAP: OptionNode = group(&[
+    ("partition", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("ramTierMiB", leaf(LeafType::Int, DefaultRule::Int(64))),
+    ("encrypted", leaf(LeafType::Bool, DefaultRule::Bool(true))),
+]);
 
 const BOOT_DISKS: OptionNode =
     group(&[("devices", leaf(LeafType::AttrsOfAttrs, DefaultRule::EmptyAttrs))]);
@@ -66,11 +95,86 @@ const BOOT_DISKS: OptionNode =
 pub(super) const BOOT: OptionNode = group(&[
     ("initrd", BOOT_INITRD),
     ("loader", BOOT_LOADER),
+    ("root", BOOT_ROOT),
     ("kernelParams", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("nvram", BOOT_NVRAM),
     ("swap", BOOT_SWAP),
+    ("debug", BOOT_DEBUG),
     ("disks", BOOT_DISKS),
 ]);
+
+pub(super) fn default_boot_root_method(fossil_enabled: bool) -> &'static str {
+    if fossil_enabled { "fossil" } else { "paqfs" }
+}
+
+pub(super) fn default_loader_firmware(arch: &str) -> &'static str {
+    match super::normalize_arch(arch) {
+        Some("aarch64") => "virt",
+        _ => "uefi",
+    }
+}
+
+pub(super) fn validate_boot_root(
+    method: &str,
+    device: Option<&str>,
+    fossil_partition: Option<&str>,
+) -> Result<(), NixCfgError> {
+    if method == "fossil" && device.is_none() && fossil_partition.is_none() {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_BOOT_ROOT_DEVICE_REQUIRED",
+            message: "boot.root.method == \"fossil\" requires boot.root.device or services.fossil.partition"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_boot_debug_smp(smp: i64) -> Result<(), NixCfgError> {
+    if !(1..=64).contains(&smp) {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_BOOT_SMP_RANGE",
+            message: format!("boot.debug.smp {smp} must be in 1..=64"),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_venti_budget_mib(budget_mib: i64) -> Result<(), NixCfgError> {
+    if budget_mib < 36 {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_VENTI_BUDGET_MIN",
+            message: format!("services.venti.budgetMiB {budget_mib} must be >= 36"),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fossil_storage(
+    budget_mib: i64,
+    rbac_policy: Option<&str>,
+    rbac_key: Option<&str>,
+    ctl_path: &str,
+) -> Result<(), NixCfgError> {
+    if budget_mib < 36 {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_FOSSIL_BUDGET_MIN",
+            message: format!("services.fossil.budgetMiB {budget_mib} must be >= 36"),
+        });
+    }
+    let rbac_ok = match (rbac_policy, rbac_key) {
+        (None, None) => true,
+        (Some(policy), Some(key)) => policy.starts_with('/') && key.starts_with('/'),
+        (Some(_), None) => false,
+        (None, Some(key)) => key.starts_with('/'),
+    };
+    if !rbac_ok || !ctl_path.starts_with('/') {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_FOSSIL_RBAC_KEY_REQUIRED",
+            message: "services.fossil RBAC paths (rbacPolicy, rbacKey, ctlPath) must be absolute and rbacPolicy requires rbacKey".to_owned(),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnlockPolicy {
@@ -140,4 +244,241 @@ pub struct FossilRole {
     pub venti_target: String,
     pub snapshot_interval: String,
     pub listen_addr: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::NixCfgError;
+    use crate::imports::StdFsLoader;
+    use crate::merge::ModuleFixpoint;
+    use crate::schema::{DefaultRule, LeafType, default_rule, leaf_type, lookup};
+    use crate::value::NixValue;
+    use std::path::Path;
+
+    fn path(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|segment| (*segment).to_owned()).collect()
+    }
+
+    fn eval_fixture(name: &str, arch: &str) -> NixValue {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).expect("repo root");
+        let fixture = root.join("gates/nixcfg/fixtures").join(name);
+        let loader = StdFsLoader;
+        let mut fixpoint =
+            ModuleFixpoint::load_closure(&loader, fixture.to_str().expect("fixture path"), arch)
+                .expect("load fixture closure");
+        fixpoint.evaluate_all().expect("evaluate fixture")
+    }
+
+    fn at<'a>(root: &'a NixValue, segments: &[&str]) -> &'a NixValue {
+        let mut value = root;
+        for segment in segments {
+            let NixValue::Attrs(map) = value else {
+                panic!("expected attrset before '{segment}'");
+            };
+            value = &map.get(*segment).unwrap_or_else(|| panic!("missing '{segment}'")).value;
+        }
+        value
+    }
+
+    fn str_at<'a>(root: &'a NixValue, segments: &[&str]) -> &'a str {
+        match at(root, segments) {
+            NixValue::Str(value) => value,
+            other => panic!("expected string at '{segments:?}', got {other:?}"),
+        }
+    }
+
+    fn opt_str_at<'a>(root: &'a NixValue, segments: &[&str]) -> Option<&'a str> {
+        match at(root, segments) {
+            NixValue::Null => None,
+            NixValue::Str(value) => Some(value),
+            other => panic!("expected null or string at '{segments:?}', got {other:?}"),
+        }
+    }
+
+    fn int_at(root: &NixValue, segments: &[&str]) -> i64 {
+        match at(root, segments) {
+            NixValue::Int(value) => *value,
+            other => panic!("expected int at '{segments:?}', got {other:?}"),
+        }
+    }
+
+    fn expect_code(err: NixCfgError, code: &'static str) {
+        match err {
+            NixCfgError::SchemaInvariant { code: actual, .. } => assert_eq!(actual, code),
+            other => panic!("expected [{code}], got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn boot_root_firmware_swap_debug_options_are_declared() {
+        let root = path(&["boot", "root"]);
+        assert!(lookup(&root).is_some());
+        assert_eq!(
+            leaf_type(&path(&["boot", "root", "method"])),
+            Some(LeafType::Enum(&["fossil", "paqfs", "net"]))
+        );
+        assert_eq!(
+            default_rule(&path(&["boot", "root", "method"])),
+            Some(DefaultRule::Str("paqfs"))
+        );
+        assert_eq!(leaf_type(&path(&["boot", "root", "device"])), Some(LeafType::NullOrStr));
+        assert_eq!(default_rule(&path(&["boot", "root", "device"])), Some(DefaultRule::Null));
+        assert_eq!(leaf_type(&path(&["boot", "root", "indexDevice"])), Some(LeafType::NullOrStr));
+        assert_eq!(leaf_type(&path(&["boot", "root", "budgetMiB"])), Some(LeafType::Int));
+        assert_eq!(default_rule(&path(&["boot", "root", "budgetMiB"])), Some(DefaultRule::Int(64)));
+        assert_eq!(
+            leaf_type(&path(&["boot", "loader", "firmware"])),
+            Some(LeafType::Enum(&["bios", "uefi", "virt"]))
+        );
+        assert_eq!(
+            default_rule(&path(&["boot", "loader", "firmware"])),
+            Some(DefaultRule::Str("uefi"))
+        );
+        assert_eq!(
+            default_rule(&path(&["boot", "swap", "ramTierMiB"])),
+            Some(DefaultRule::Int(64))
+        );
+        assert_eq!(
+            default_rule(&path(&["boot", "swap", "encrypted"])),
+            Some(DefaultRule::Bool(true))
+        );
+        assert_eq!(default_rule(&path(&["boot", "debug", "smp"])), Some(DefaultRule::Int(2)));
+        assert_eq!(default_rule(&path(&["boot", "debug", "flags"])), Some(DefaultRule::List(&[])));
+        assert_eq!(
+            leaf_type(&path(&["boot", "debug", "console"])),
+            Some(LeafType::Enum(&["uart", "fbcons", "both"]))
+        );
+        assert_eq!(
+            default_rule(&path(&["boot", "debug", "aeadLoopback"])),
+            Some(DefaultRule::Bool(false))
+        );
+    }
+
+    #[test]
+    fn venti_and_fossil_storage_parity_options_are_declared() {
+        assert_eq!(
+            default_rule(&path(&["services", "venti", "budgetMiB"])),
+            Some(DefaultRule::Int(64))
+        );
+        assert_eq!(
+            default_rule(&path(&["services", "venti", "gcInterval"])),
+            Some(DefaultRule::Str("24h"))
+        );
+        assert_eq!(
+            default_rule(&path(&["services", "venti", "trimEnable"])),
+            Some(DefaultRule::Bool(true))
+        );
+        assert_eq!(
+            leaf_type(&path(&["services", "fossil", "indexPartition"])),
+            Some(LeafType::NullOrStr)
+        );
+        assert_eq!(
+            default_rule(&path(&["services", "fossil", "budgetMiB"])),
+            Some(DefaultRule::Int(64))
+        );
+        assert_eq!(
+            default_rule(&path(&["services", "fossil", "rbacPolicy"])),
+            Some(DefaultRule::Null)
+        );
+        assert_eq!(
+            default_rule(&path(&["services", "fossil", "rbacKey"])),
+            Some(DefaultRule::Null)
+        );
+        assert_eq!(
+            default_rule(&path(&["services", "fossil", "ctlPath"])),
+            Some(DefaultRule::Str("/adm/ctl"))
+        );
+    }
+
+    #[test]
+    fn dynamic_boot_defaults_follow_spec() {
+        assert_eq!(default_boot_root_method(true), "fossil");
+        assert_eq!(default_boot_root_method(false), "paqfs");
+        assert_eq!(default_loader_firmware("aarch64"), "virt");
+        assert_eq!(default_loader_firmware("arm64"), "virt");
+        assert_eq!(default_loader_firmware("x86_64"), "uefi");
+        assert_eq!(default_loader_firmware("amd64"), "uefi");
+    }
+
+    #[test]
+    fn boot_storage_validation_codes_are_reported() {
+        expect_code(
+            validate_boot_root("fossil", None, None).unwrap_err(),
+            "E_BOOT_ROOT_DEVICE_REQUIRED",
+        );
+        assert!(validate_boot_root("fossil", Some("#S/sdF0/data"), None).is_ok());
+        assert!(validate_boot_root("fossil", None, Some("/dev/sdF0/data")).is_ok());
+        assert!(validate_boot_root("paqfs", None, None).is_ok());
+        assert!(validate_boot_debug_smp(1).is_ok());
+        assert!(validate_boot_debug_smp(64).is_ok());
+        expect_code(validate_boot_debug_smp(65).unwrap_err(), "E_BOOT_SMP_RANGE");
+        expect_code(validate_boot_debug_smp(0).unwrap_err(), "E_BOOT_SMP_RANGE");
+        assert!(validate_venti_budget_mib(36).is_ok());
+        expect_code(validate_venti_budget_mib(35).unwrap_err(), "E_VENTI_BUDGET_MIN");
+        assert!(validate_fossil_storage(36, None, None, "/adm/ctl").is_ok());
+        expect_code(
+            validate_fossil_storage(35, None, None, "/adm/ctl").unwrap_err(),
+            "E_FOSSIL_BUDGET_MIN",
+        );
+        expect_code(
+            validate_fossil_storage(64, Some("/adm/policy"), None, "/adm/ctl").unwrap_err(),
+            "E_FOSSIL_RBAC_KEY_REQUIRED",
+        );
+        expect_code(
+            validate_fossil_storage(64, Some("adm/policy"), Some("/adm/key"), "/adm/ctl")
+                .unwrap_err(),
+            "E_FOSSIL_RBAC_KEY_REQUIRED",
+        );
+        expect_code(
+            validate_fossil_storage(64, None, Some("adm/key"), "/adm/ctl").unwrap_err(),
+            "E_FOSSIL_RBAC_KEY_REQUIRED",
+        );
+        expect_code(
+            validate_fossil_storage(64, None, None, "adm/ctl").unwrap_err(),
+            "E_FOSSIL_RBAC_KEY_REQUIRED",
+        );
+        assert!(
+            validate_fossil_storage(64, Some("/adm/policy"), Some("/adm/key"), "/adm/ctl").is_ok()
+        );
+    }
+
+    #[test]
+    fn fixtures_match_boot_storage_validators() {
+        let valid = eval_fixture("valid-boot-storage-full.nix", "x86_64");
+        validate_boot_root(
+            str_at(&valid, &["boot", "root", "method"]),
+            opt_str_at(&valid, &["boot", "root", "device"]),
+            opt_str_at(&valid, &["services", "fossil", "partition"]),
+        )
+        .expect("valid boot root");
+        validate_boot_debug_smp(int_at(&valid, &["boot", "debug", "smp"])).expect("valid smp");
+        validate_venti_budget_mib(int_at(&valid, &["services", "venti", "budgetMiB"]))
+            .expect("valid venti budget");
+        validate_fossil_storage(
+            int_at(&valid, &["services", "fossil", "budgetMiB"]),
+            opt_str_at(&valid, &["services", "fossil", "rbacPolicy"]),
+            opt_str_at(&valid, &["services", "fossil", "rbacKey"]),
+            str_at(&valid, &["services", "fossil", "ctlPath"]),
+        )
+        .expect("valid fossil storage");
+
+        let missing = eval_fixture("invalid-boot-root-missing-dev.nix", "x86_64");
+        expect_code(
+            validate_boot_root(
+                str_at(&missing, &["boot", "root", "method"]),
+                opt_str_at(&missing, &["boot", "root", "device"]),
+                opt_str_at(&missing, &["services", "fossil", "partition"]),
+            )
+            .unwrap_err(),
+            "E_BOOT_ROOT_DEVICE_REQUIRED",
+        );
+
+        let low = eval_fixture("invalid-venti-budget-low.nix", "aarch64");
+        expect_code(
+            validate_venti_budget_mib(int_at(&low, &["services", "venti", "budgetMiB"]))
+                .unwrap_err(),
+            "E_VENTI_BUDGET_MIN",
+        );
+    }
 }
