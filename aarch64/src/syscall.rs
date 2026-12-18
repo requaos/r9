@@ -1520,39 +1520,91 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     new as u64
 }
 
+/// The staged-argv budget: count and byte accounting shared with exec's
+/// check_seed_fit limits.  The byte charge for each argument is its string,
+/// its NUL terminator and its pointer slot.
+struct ExecArgBudget {
+    count: usize,
+    staged: usize,
+}
+
+impl ExecArgBudget {
+    const fn new() -> Self {
+        Self { count: 0, staged: 0 }
+    }
+
+    /// Whether another argument may enter the staged array.
+    fn admit(&self) -> Result<(), &'static str> {
+        if self.count >= exec::MAX_EXEC_ARGS {
+            return Err("exec: too many args");
+        }
+        Ok(())
+    }
+
+    /// Account one staged argument, refusing an over-long string or a total
+    /// past the initial stack's budget (checked, so lengths cannot wrap).
+    fn charge(&mut self, arg_len: usize) -> Result<(), &'static str> {
+        if self.count >= exec::MAX_EXEC_ARGS {
+            return Err("exec: too many args");
+        }
+        // UserString::copy_from refuses a string that does not close within
+        // its max; mirror that strict bound here.
+        if arg_len >= exec::MAX_EXEC_ARG_LEN {
+            return Err("string too long");
+        }
+        let cost = arg_len
+            .checked_add(1)
+            .and_then(|n| n.checked_add(8))
+            .ok_or("exec: args overflow the initial stack")?;
+        let next = self.staged.checked_add(cost).ok_or("exec: args overflow the initial stack")?;
+        if next > exec::EXEC_ARGS_BYTES {
+            return Err("exec: args overflow the initial stack");
+        }
+        self.staged = next;
+        self.count = self.count.checked_add(1).ok_or("exec: too many args")?;
+        Ok(())
+    }
+}
+
+/// The user argv slot address for entry `index`, checked against u64 wrap.
+fn exec_arg_slot_va(argv_va: u64, index: usize) -> Result<u64, &'static str> {
+    let offset = (index as u64).checked_mul(8).ok_or("exec: bad argv block")?;
+    argv_va.checked_add(offset).ok_or("exec: bad argv block")
+}
+
 /// EXEC's argv staging: the path string + the NUL-terminated argv
 /// block out of user memory, everything COPIED to kernel memory before
 /// exec_replace runs (the replacement frees the old image's pages,
 /// which is where the arguments lived).  Both args cross the trust
 /// boundary: the path string and the argv block + every pointed-to
-/// string are validated against the proc's segment map before copying,
-/// with argc bounded at 32 and each arg at 128 bytes.  Order-stable by
-/// construction (the walk ascends the argv array; each string copies in
-/// turn).  The x86_64 copy_exec_args, with the aarch64 errstr for a bad
-/// argv slot kept.
+/// string are validated against the proc's segment map before copying.
+/// Order-stable by construction (the walk ascends the argv array; each
+/// string copies in turn).  The count and byte limits are exec's
+/// MAX_EXEC_ARGS / MAX_EXEC_ARG_LEN / EXEC_ARGS_BYTES — the same bounds
+/// check_seed_fit enforces — with checked arithmetic and clean refusal,
+/// never truncation.  The x86_64 copy_exec_args, with the aarch64 errstr
+/// for a bad argv slot kept.
 pub(crate) fn copy_exec_args(
     proc: &mut Proc,
     path_va: u64,
     argv_va: u64,
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), &'static str> {
-    const MAX_EXEC_ARGS: usize = 32;
-    const MAX_EXEC_ARG_LEN: usize = 128;
     let path = copy_user_str(proc, path_va, PATHMAX)?;
     let mut argv: Vec<Vec<u8>> = Vec::new();
+    let mut budget = ExecArgBudget::new();
     if argv_va != 0 {
         loop {
-            if argv.len() >= MAX_EXEC_ARGS {
-                return Err("exec: too many args");
-            }
-            let slot_va =
-                argv_va.checked_add(8 * argv.len() as u64).ok_or("exec: bad argv block")?;
+            let slot_va = exec_arg_slot_va(argv_va, argv.len())?;
             // Force resident + pin the argv slot.
             let slot = UserSlice::new(proc, slot_va, 8).map_err(|_| "exec: bad argv block")?;
             let ptr = slot.read_u64(0).ok_or("exec: bad argv block")?;
             if ptr == 0 {
                 break;
             }
-            argv.push(copy_user_str(proc, ptr, MAX_EXEC_ARG_LEN)?);
+            budget.admit()?;
+            let arg = copy_user_str(proc, ptr, exec::MAX_EXEC_ARG_LEN)?;
+            budget.charge(arg.len())?;
+            argv.push(arg);
         }
     }
     Ok((path, argv))
@@ -3361,5 +3413,65 @@ mod chan_rollback_tests {
             "target namec failure must close-dispatch the resolved source/mount chan",
         );
         namec::close_chan(&writer);
+    }
+}
+
+#[cfg(test)]
+mod exec_args_tests {
+    use super::{ExecArgBudget, exec_arg_slot_va};
+    use crate::exec::{EXEC_ARGS_BYTES, MAX_EXEC_ARG_LEN, MAX_EXEC_ARGS};
+
+    fn stage(budget: &mut ExecArgBudget, len: usize) -> Result<(), &'static str> {
+        budget.admit()?;
+        budget.charge(len)
+    }
+
+    #[test]
+    fn exec_arg_budget_accepts_256_args_and_2kib_arg() {
+        let mut budget = ExecArgBudget::new();
+        for i in 0..256usize {
+            stage(&mut budget, 16 + i % 64).expect("256 args fit the staged budget");
+        }
+        let mut single = ExecArgBudget::new();
+        stage(&mut single, 2048).expect("a 2 KiB single arg fits the staged budget");
+
+        let mut many = ExecArgBudget::new();
+        for _ in 0..1024 {
+            stage(&mut many, 3).expect("1024 small args fit the staged budget");
+        }
+    }
+
+    #[test]
+    fn exec_arg_budget_refuses_count_arg_length_and_total_excess() {
+        // argc over the shared count limit: tiny args stay under the byte
+        // budget, so only MAX_EXEC_ARGS refuses them.
+        let mut budget = ExecArgBudget::new();
+        for _ in 0..MAX_EXEC_ARGS {
+            stage(&mut budget, 1).expect("within the count limit");
+        }
+        assert_eq!(budget.admit(), Err("exec: too many args"));
+        assert_eq!(budget.charge(1), Err("exec: too many args"));
+
+        // One argument at/over the per-arg copy bound.
+        let mut budget = ExecArgBudget::new();
+        assert_eq!(budget.charge(MAX_EXEC_ARG_LEN), Err("string too long"));
+
+        // Total argv over the initial stack budget (checked, no wrap).
+        let mut budget = ExecArgBudget::new();
+        let fits = EXEC_ARGS_BYTES - 9;
+        assert_eq!(stage(&mut budget, fits), Ok(()));
+        assert_eq!(stage(&mut budget, 1), Err("exec: args overflow the initial stack"));
+
+        // Hostile arithmetic cannot wrap silently.
+        let mut budget = ExecArgBudget { count: 0, staged: usize::MAX - 4 };
+        assert_eq!(budget.charge(1), Err("exec: args overflow the initial stack"));
+    }
+
+    #[test]
+    fn exec_arg_slot_address_checks_overflow() {
+        assert_eq!(exec_arg_slot_va(0x1000, 3), Ok(0x1018));
+        assert_eq!(exec_arg_slot_va(u64::MAX, 0), Ok(u64::MAX));
+        assert_eq!(exec_arg_slot_va(u64::MAX - 3, 1), Err("exec: bad argv block"));
+        assert_eq!(exec_arg_slot_va(0, usize::MAX), Err("exec: bad argv block"));
     }
 }

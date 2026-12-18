@@ -50,14 +50,31 @@ const TOS_SIZE: usize = 88;
 /// publishes the generic counter rate for `Instant` to scale CNTVCT_EL0.
 #[cfg(platform = "virt")]
 const TOS_CYCLEFREQ: usize = 40;
-/// Cap on exec args — the initial stack frame must fit the seed page
-/// (the byte-fit check in check_seed_fit is the REAL constraint; this
-/// pre-cap just keeps the slots array honest).  Measured need: the
-/// 06-07 tier-1 sweep's `echo T1-XDOBS $xdout` builds 17 argv entries
-/// (the xd dump's words ride echo's argv) — 16 was too small and its
-/// failure cascaded into rc's runq underflow ("pushword but no argv").
-/// 32 matches sys_exec's entry cap (MAX_EXEC_ARGS).
-const MAX_ARGS: usize = 32;
+/// Eager stack depth, including the top Tos page. The seed accommodates a
+/// large argument block and early frames; the full growth limit is USTKSIZE.
+const STACK_EAGER_PAGES: usize = 64;
+/// Byte budget below Tos for argument strings, terminators and pointer slots.
+/// `check_seed_fit` also accounts for frame alignment.
+pub(crate) const EXEC_ARGS_BYTES: usize = (STACK_EAGER_PAGES - 1) * PAGE_SIZE_4K;
+/// Most argv entries staged for one exec.
+pub(crate) const MAX_EXEC_ARGS: usize = 4096;
+/// Per-argument copy bound (the same bound `UserString::copy_from` enforces:
+/// the string must close within this many bytes).  The byte budget above is
+/// the binding total constraint.
+pub(crate) const MAX_EXEC_ARG_LEN: usize = EXEC_ARGS_BYTES;
+const _: () = assert!(MAX_EXEC_ARGS >= 1024);
+const _: () = assert!(MAX_EXEC_ARG_LEN >= 4096);
+const _: () = assert!(EXEC_ARGS_BYTES >= 64 * 1024 && EXEC_ARGS_BYTES <= 256 * 1024);
+
+/// The lowest address the eager stack reaches: the floor of the initial frame.
+const fn stack_floor() -> usize {
+    USTACKTOP - STACK_EAGER_PAGES * PAGE_SIZE_4K
+}
+
+/// Arguments end at the foot of the private Tos page.
+const fn seed_args_va() -> usize {
+    USTACKTOP - PAGE_SIZE_4K
+}
 
 /// The #! (hash-bang) line bound — the donor's MIN(sizeof(Exec), hdrsz)
 /// (sysproc.c:293): sizeof(Exec) is 32 on the 8-u32 Exec shape, so the
@@ -149,12 +166,11 @@ pub(crate) fn shebang_pass(
     for a in caller_args.iter().skip(1) {
         argv.push(a.to_vec());
     }
-    // The donor's tokenize silently drops tokens past nelem(progarg)=17
-    // and the seed's own bound is MAX_ARGS; the LOUD shape is pinned
-    // instead (the token cap) — never a silent truncation.  The message
-    // matches check_seed_fit's, the same bound in both halves of the
-    // exec path.
-    if argv.len() > MAX_ARGS {
+    // The donor's tokenize silently drops tokens past nelem(progarg)=17;
+    // the LOUD shape is pinned instead — never a silent truncation.  The
+    // count cap is MAX_EXEC_ARGS and the byte fit lives in check_seed_fit,
+    // the same limits in both halves of the exec path.
+    if argv.len() > MAX_EXEC_ARGS {
         return Err("exec: too many args");
     }
     Ok(Some(ShebangExec { interpreter: tokens[0].to_vec(), argv }))
@@ -879,33 +895,52 @@ pub fn exec_replace(
     Ok(tos_va as u64)
 }
 
-/// The pre-free seed-fit check: mirrors seed_user_pages's
-/// arithmetic so exec_replace never fails for ARG-SHAPE reasons after the
-/// old image is freed (post-free ALLOCATION failures kill via the exit
-/// tail).
-/// argc <= MAX_ARGS and the strings + pointer array + alignment slack must
-/// fit the one seed page.
+/// The pre-free seed-fit check: mirrors seed_user_pages's arithmetic so
+/// exec_replace never fails for ARG-SHAPE reasons after the old image is
+/// freed (post-free ALLOCATION failures kill via the exit tail).
+/// The strings grow down from seed_args_va (the foot of the Tos page)
+/// through the eager stack pages, then the [argc][argv…]…[nil] array loses
+/// up to 15 bytes to the !0xf alignment before its 8*(argc+2) bytes must
+/// fit below them.  Nothing is left to a count.
 fn check_seed_fit(args: &[&[u8]]) -> Result<()> {
-    if args.len() > MAX_ARGS {
+    if args.len() > MAX_EXEC_ARGS {
         return Err("exec: too many args");
     }
-    let strings: usize = args.iter().map(|a| a.len() + 1).sum();
-    let slots = 8 * (args.len() + 2) + 16; // argc slot + argv + nil + align slack
-    if strings + slots > PAGE_SIZE_4K {
-        return Err("exec: arg strings overflow the seed page");
+    let mut strings = 0usize;
+    for arg in args {
+        let cost = arg.len().checked_add(1).ok_or("exec: args overflow the initial stack")?;
+        strings = strings.checked_add(cost).ok_or("exec: args overflow the initial stack")?;
+    }
+    let usable =
+        seed_args_va().checked_sub(stack_floor()).ok_or("exec: args overflow the initial stack")?;
+    let aligned = usable
+        .checked_sub(strings)
+        .map(|room| room & !0xf)
+        .ok_or("exec: args overflow the initial stack")?;
+    let slots = args
+        .len()
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or("exec: args overflow the initial stack")?;
+    if slots > aligned {
+        return Err("exec: args overflow the initial stack");
     }
     Ok(())
 }
 
-/// Map the stack seed and Tos. Write through their kernel aliases so the same
-/// path works for both the inactive first-exec root and the live root used by
-/// exec replacement. Return (user_sp, tos_va).
+/// Map the eager stack pages and Tos. Write through their kernel aliases so
+/// the same path works for both the inactive first-exec root and the live
+/// root used by exec replacement. Return (user_sp, tos_va).
 fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
-    if args.len() > MAX_ARGS {
+    if args.len() > MAX_EXEC_ARGS {
         return Err("exec: too many args");
     }
-    let stack_va = USTACKTOP - 2 * PAGE_SIZE_4K;
-    let stack_pa = map_one_user_page(proc, stack_va, Entry::rw_user_data(), SegKind::Stack)?;
+    let floor = stack_floor();
+    let args_top = seed_args_va();
+    for i in 0..STACK_EAGER_PAGES - 1 {
+        let va = args_top.checked_sub((i + 1) * PAGE_SIZE_4K).ok_or("exec: stack seed overflow")?;
+        map_one_user_page(proc, va, Entry::rw_user_data(), SegKind::Stack)?;
+    }
     let tos_page_va = USTACKTOP - PAGE_SIZE_4K;
     let _tos_page_pa = map_one_user_page(proc, tos_page_va, Entry::rw_user_data(), SegKind::Tos)?;
 
@@ -926,48 +961,76 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
         }
     }
 
-    // Write [argc][argv0]…[nil] + strings into the seed page via its kernel
-    // alias.  Layout ascending from user_sp (the 9front execregs contract —
+    // Write [argc][argv0]…[nil] + strings through the eager pages' kernel
+    // aliases.  Layout ascending from user_sp (the 9front execregs contract —
     // libc main9.s/_callmain consumes exactly this):
     //   user_sp+0: argc; then the argv pointers; then nil; strings above.
-    let kbase = physaddr_as_ptr_mut_offset_from_kzero::<u8>(stack_pa) as usize;
-    let mut cursor = USTACKTOP - PAGE_SIZE_4K; // one past the seed page's top
-    let mut arg_ptrs = [0usize; MAX_ARGS];
-    for (i, arg) in args.iter().enumerate() {
-        let room = cursor - stack_va;
-        if arg.len() + 1 > room {
-            return Err("exec: arg strings overflow the seed page");
+    // The strings pack top-down from the foot of the Tos page in argument
+    // order, down through as many eager stack pages as they take.
+    let mut cursor = args_top;
+    let mut arg_ptrs = Vec::with_capacity(args.len());
+    for arg in args {
+        let len = arg.len();
+        let next = cursor
+            .checked_sub(len)
+            .and_then(|c| c.checked_sub(1))
+            .ok_or("exec: args overflow the initial stack")?;
+        if next < floor {
+            return Err("exec: args overflow the initial stack");
         }
-        cursor -= arg.len() + 1;
-        let off = cursor - stack_va;
-        // SAFETY: kbase+off..+arg.len()+1 lies inside the seed page (the
-        // room check above); kbase is the page's kernel alias (mapped r/w
-        // by the caller); the arg source is an owned kernel Vec slice.
-        unsafe {
-            ptr::copy_nonoverlapping(arg.as_ptr(), (kbase + off) as *mut u8, arg.len());
-            *((kbase + off + arg.len()) as *mut u8) = 0;
-        }
-        arg_ptrs[i] = cursor;
+        cursor = next;
+        let nul = cursor.checked_add(len).ok_or("exec: args overflow the initial stack")?;
+        write_stack_bytes(proc, cursor, arg)?;
+        write_stack_bytes(proc, nul, &[0])?;
+        arg_ptrs.push(cursor);
     }
     cursor &= !0xf; // align the pointer array
     let argc = args.len();
-    let slots = argc + 2; // argc slot + argv pointers + nil terminator
-    if 8 * slots > cursor - stack_va {
-        return Err("exec: stack seed overflow");
+    let slots = argc
+        .checked_add(2)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or("exec: args overflow the initial stack")?;
+    let sp = cursor.checked_sub(slots).ok_or("exec: args overflow the initial stack")?;
+    if sp < floor {
+        return Err("exec: args overflow the initial stack");
     }
-    cursor -= 8 * slots;
-    let off = cursor - stack_va;
-    // SAFETY: the slots check above proves 8*(argc+2) bytes fit below the
-    // arg strings inside the seed page; base walks exactly that window.
-    unsafe {
-        let base = (kbase + off) as *mut u64;
-        *base = argc as u64;
-        for (i, p) in arg_ptrs.iter().take(argc).enumerate() {
-            *base.add(1 + i) = *p as u64;
-        }
-        *base.add(1 + argc) = 0;
+    cursor = sp;
+    let mut block = Vec::with_capacity(slots);
+    block.extend_from_slice(&(argc as u64).to_le_bytes());
+    for p in &arg_ptrs {
+        block.extend_from_slice(&(*p as u64).to_le_bytes());
     }
+    block.extend_from_slice(&0u64.to_le_bytes());
+    write_stack_bytes(proc, cursor, &block)?;
     Ok((cursor, tos_va))
+}
+
+/// Write `bytes` to the proc's eager stack at `va`, across page boundaries.
+/// Every page of the span must already be mapped (the seed writes only into
+/// the eager stack); the write goes through each page's kernel alias, which
+/// is right for a table that is not the active one.
+fn write_stack_bytes(proc: &Proc, va: usize, bytes: &[u8]) -> Result<()> {
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let at = va.checked_add(done).ok_or("exec: stack seed overflow")?;
+        let page = at & !(PAGE_SIZE_4K - 1);
+        let rec = proc.mapping_log.get(page).ok_or("exec: stack seed page missing")?;
+        let n = (PAGE_SIZE_4K - (at - page)).min(bytes.len() - done);
+        // SAFETY: the mapping record names a page map_one_user_page mapped
+        // r/w in the kernel table at KZERO+pa; (at - page) + n <= PAGE_SIZE_4K,
+        // so the n bytes written lie inside that one page's alias; the source
+        // is an owned kernel slice and never overlaps the proc's stack page.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(done),
+                physaddr_as_ptr_mut_offset_from_kzero::<u8>(PhysAddr::new(rec.phys as u64))
+                    .add(at - page),
+                n,
+            );
+        }
+        done += n;
+    }
+    Ok(())
 }
 
 /// Install the user leaf and a writable kernel alias, then zero the frame and
@@ -1081,7 +1144,7 @@ pub fn seed_exec_frame(
 // Host tests exercise the shebang parser without constructing a process.
 #[cfg(test)]
 mod shebang_tests {
-    use super::{MAX_ARGS, R_MAGIC_AARCH64, ShebangExec, shebang_pass};
+    use super::{MAX_EXEC_ARGS, R_MAGIC_AARCH64, ShebangExec, shebang_pass};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -1188,26 +1251,98 @@ mod shebang_tests {
         }
     }
 
-    /// The MAX_ARGS bound: the #! line is bounded by 32 bytes, so growth
-    /// past MAX_ARGS rides the caller's argv.  Exactly MAX_ARGS is
-    /// accepted; one more is the loud reject, never a truncation.
+    /// The MAX_EXEC_ARGS bound: the #! line is bounded by 32 bytes, so growth
+    /// past it rides the caller's argv.  Exactly MAX_EXEC_ARGS is accepted;
+    /// one more is the loud reject, never a truncation.
     #[test]
     fn shebang_argv_growth_respects_max_args() {
-        // [elem, -x, file] = 3 from the sniff; 29 caller args after
-        // argv[0] reach exactly 32.
+        // [elem, -x, file] = 3 from the sniff; the caller's argv[1..] supplies
+        // the rest up to the shared MAX_EXEC_ARGS bound.
         let head = shebang_head(b"#!/bin/rc -x\n");
         let mut caller: Vec<Vec<u8>> = vec![SCRIPT.to_vec()];
-        for i in 0..29usize {
+        for i in 0..MAX_EXEC_ARGS - 3 {
             caller.push(vec![b'a'; 2 + i % 3]);
         }
         let slices: Vec<&[u8]> = caller.iter().map(|a| a.as_slice()).collect();
         let pass = shebang_pass(&head, 40, SCRIPT, ELEM, &slices)
-            .expect("32 args is at the bound")
+            .expect("MAX_EXEC_ARGS args is at the bound")
             .expect("script");
-        assert_eq!(pass.argv.len(), MAX_ARGS);
+        assert_eq!(pass.argv.len(), MAX_EXEC_ARGS);
         caller.push(b"one-too-many".to_vec());
         let over: Vec<&[u8]> = caller.iter().map(|a| a.as_slice()).collect();
         assert_eq!(shebang_pass(&head, 40, SCRIPT, ELEM, &over), Err("exec: too many args"));
+    }
+}
+
+#[cfg(test)]
+mod exec_args_tests {
+    use super::{
+        EXEC_ARGS_BYTES, MAX_EXEC_ARG_LEN, MAX_EXEC_ARGS, STACK_EAGER_PAGES, USTACKTOP,
+        check_seed_fit, seed_args_va, stack_floor,
+    };
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use port::mem::PAGE_SIZE_4K;
+
+    #[test]
+    fn seed_layout_matches_the_exec_args_budget() {
+        assert_eq!(EXEC_ARGS_BYTES, (STACK_EAGER_PAGES - 1) * PAGE_SIZE_4K);
+        assert_eq!(seed_args_va(), USTACKTOP - PAGE_SIZE_4K);
+        assert_eq!(stack_floor(), USTACKTOP - STACK_EAGER_PAGES * PAGE_SIZE_4K);
+        assert_eq!(seed_args_va() - stack_floor(), EXEC_ARGS_BYTES);
+        assert!(EXEC_ARGS_BYTES >= 64 * 1024 && EXEC_ARGS_BYTES <= 256 * 1024);
+        assert!(MAX_EXEC_ARGS >= 1024);
+        assert!(MAX_EXEC_ARG_LEN >= 4096);
+    }
+
+    #[test]
+    fn check_seed_fit_accepts_256_args_and_2kib_arg() {
+        let owned: Vec<Vec<u8>> = (0..256usize).map(|i| vec![b'a'; 4 + i % 17]).collect();
+        let slices: Vec<&[u8]> = owned.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(check_seed_fit(&slices), Ok(()), "256 args fit the initial stack");
+
+        let arg = vec![b'x'; 2048];
+        assert_eq!(check_seed_fit(&[arg.as_slice()]), Ok(()), "a 2 KiB single arg fits");
+
+        let many = vec![vec![b'a'; 3]; 1024];
+        let slices: Vec<&[u8]> = many.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(check_seed_fit(&slices), Ok(()), "1024 small args fit");
+    }
+
+    #[test]
+    fn check_seed_fit_refuses_count_arg_length_and_total_excess() {
+        // argc over MAX_EXEC_ARGS: tiny args fit the byte budget but not the
+        // shared count limit.
+        let many = vec![vec![b'a'; 1]; MAX_EXEC_ARGS + 1];
+        let slices: Vec<&[u8]> = many.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(check_seed_fit(&slices), Err("exec: too many args"));
+
+        // One argument over the per-arg / total budget.
+        let long = vec![b'x'; MAX_EXEC_ARG_LEN];
+        assert_eq!(
+            check_seed_fit(&[long.as_slice()]),
+            Err("exec: args overflow the initial stack")
+        );
+
+        // Total argv over the eager stack, each arg individually small:
+        // 130 * 2 KiB = 260 KiB > EXEC_ARGS_BYTES.
+        let chunks = vec![vec![b'x'; 2048]; 130];
+        let slices: Vec<&[u8]> = chunks.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(check_seed_fit(&slices), Err("exec: args overflow the initial stack"));
+    }
+
+    #[test]
+    fn check_seed_fit_boundary_is_exact() {
+        // The longest fitting single argument consumes EXEC_ARGS_BYTES minus
+        // 33 bytes (its NUL plus aligned argc/argv[0]/nil slots).
+        assert_eq!((EXEC_ARGS_BYTES - (EXEC_ARGS_BYTES - 33) - 1) & !0xf, 32);
+        assert_eq!((EXEC_ARGS_BYTES - (EXEC_ARGS_BYTES - 32) - 1) & !0xf, 16);
+        let fits = vec![vec![b'x'; EXEC_ARGS_BYTES - 33]];
+        let slices: Vec<&[u8]> = fits.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(check_seed_fit(&slices), Ok(()), "the longest argument that fits");
+        let over = vec![vec![b'x'; EXEC_ARGS_BYTES - 32]];
+        let slices: Vec<&[u8]> = over.iter().map(|a| a.as_slice()).collect();
+        assert_eq!(check_seed_fit(&slices), Err("exec: args overflow the initial stack"));
     }
 }
 
