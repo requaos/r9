@@ -1,0 +1,451 @@
+//! GPU, desktop, audio and r9sl option trees, types, and desktop projection helpers.
+use std::collections::BTreeMap;
+
+use r9_desktop_config::{ColorRole, DesktopError, RawDesktopSettings, RawScrollStep};
+
+use crate::error::{NixCfgError, SourceSpan};
+use crate::value::{AnnotatedValue, NixValue};
+
+use super::{DefaultRule, LeafType, NULL_STR, OptionNode, bool_leaf, group, int, leaf, str_leaf};
+
+const GPU_INFER: OptionNode = group(&[("enable", leaf(LeafType::Bool, DefaultRule::Bool(false)))]);
+
+pub(super) const GPU: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("devices", leaf(LeafType::ListOfInt, DefaultRule::IntList(&[0]))),
+    ("headless", leaf(LeafType::Bool, DefaultRule::GpuHeadless)),
+    ("requiredGroups", leaf(LeafType::ListOfStr, DefaultRule::List(&["gpu"]))),
+    ("inferDaemon", GPU_INFER),
+]);
+
+const DESKTOP_VDBAR: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(true))),
+    ("localWorkspaces", leaf(LeafType::Int, DefaultRule::Int(4))),
+]);
+
+const DESKTOP_PLUMBER: OptionNode =
+    group(&[("enableR9Enroll", leaf(LeafType::Bool, DefaultRule::Bool(true)))]);
+
+const DESKTOP_BACKGROUND: OptionNode =
+    group(&[("image", NULL_STR), ("fit", str_leaf("cover")), ("color", NULL_STR)]);
+
+// Same order as `r9_desktop_config::ColorRole::ALL`.
+const DESKTOP_THEME_COLORS: OptionNode = group(&[
+    ("desktop", NULL_STR),
+    ("windowBg", NULL_STR),
+    ("windowBgUnfocused", NULL_STR),
+    ("windowFg", NULL_STR),
+    ("cursor", NULL_STR),
+    ("focusBorder", NULL_STR),
+    ("idleBorder", NULL_STR),
+    ("scrollBg", NULL_STR),
+    ("scrollThumb", NULL_STR),
+    ("scrollRule", NULL_STR),
+    ("menuBg", NULL_STR),
+    ("menuBorder", NULL_STR),
+    ("menuHover", NULL_STR),
+    ("menuText", NULL_STR),
+    ("menuHoverText", NULL_STR),
+    ("sweep", NULL_STR),
+    ("selectionBg", NULL_STR),
+    ("selectionFg", NULL_STR),
+    ("pointerFill", NULL_STR),
+    ("pointerOutline", NULL_STR),
+    ("titleBg", NULL_STR),
+    ("titleFocused", NULL_STR),
+    ("titleIdle", NULL_STR),
+    ("gpuPlaceholder", NULL_STR),
+    ("vdbarBg", NULL_STR),
+    ("vdbarActive", NULL_STR),
+    ("vdbarTab", NULL_STR),
+    ("vdbarText", NULL_STR),
+    ("vdbarBadge", NULL_STR),
+]);
+
+const DESKTOP_THEME: OptionNode = group(&[
+    ("preset", str_leaf("plan9-classic")),
+    ("colors", DESKTOP_THEME_COLORS),
+    ("borderWidth", int(4)),
+]);
+
+const DESKTOP_DROP_SHADOW: OptionNode = group(&[
+    ("enable", bool_leaf(false)),
+    ("offsetX", int(4)),
+    ("offsetY", int(6)),
+    ("radius", int(8)),
+    ("spread", int(0)),
+    ("color", str_leaf("#000000")),
+    ("opacity", int(35)),
+]);
+
+const DESKTOP_WINDOW_OPACITY: OptionNode = group(&[("focused", int(100)), ("unfocused", int(100))]);
+
+const DESKTOP_EFFECTS: OptionNode =
+    group(&[("dropShadow", DESKTOP_DROP_SHADOW), ("windowOpacity", DESKTOP_WINDOW_OPACITY)]);
+
+const DESKTOP_SHELL_FONT: OptionNode = group(&[
+    ("source", str_leaf("builtin")),
+    ("family", str_leaf("mono")),
+    ("path", NULL_STR),
+    ("scale", int(2)),
+    ("size", int(0)),
+    ("lineSpacing", int(2)),
+    ("padding", int(6)),
+    ("weight", str_leaf("normal")),
+    ("antialias", bool_leaf(false)),
+]);
+
+const DESKTOP_SHELL: OptionNode = group(&[("font", DESKTOP_SHELL_FONT)]);
+
+const DESKTOP_MOUSE: OptionNode = group(&[
+    ("bindings", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
+    ("chordWindowMs", int(55)),
+    ("chordSlopPx", int(4)),
+]);
+
+const DESKTOP_SCROLL_WHEEL: OptionNode = group(&[("enable", bool_leaf(true))]);
+
+const DESKTOP_SCROLL: OptionNode = group(&[
+    ("linesPerStep", leaf(LeafType::IntOrStr, DefaultRule::Int(1))),
+    ("invert", bool_leaf(false)),
+    ("followsPointer", bool_leaf(true)),
+    ("wheel", DESKTOP_SCROLL_WHEEL),
+]);
+
+const DESKTOP_INPUT: OptionNode = group(&[("mouse", DESKTOP_MOUSE), ("scroll", DESKTOP_SCROLL)]);
+
+/// Customization groups whose keys are closed: unknown keys are rejected.
+pub const DESKTOP_CUSTOMIZATION_GROUPS: &[&str] =
+    &["background", "theme", "effects", "shell", "input"];
+
+pub(super) const DESKTOP: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("windowManager", leaf(LeafType::Enum(&["rio-gpui"]), DefaultRule::Str("rio-gpui"))),
+    ("vdbar", DESKTOP_VDBAR),
+    ("autoLaunch", leaf(LeafType::ListOfStr, DefaultRule::List(&["acme"]))),
+    ("exportRemoteRio", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("plumber", DESKTOP_PLUMBER),
+    ("background", DESKTOP_BACKGROUND),
+    ("theme", DESKTOP_THEME),
+    ("effects", DESKTOP_EFFECTS),
+    ("shell", DESKTOP_SHELL),
+    ("input", DESKTOP_INPUT),
+]);
+
+pub(super) const AUDIO: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::AudioEnable)),
+    ("exportSink", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("instance", leaf(LeafType::Str, DefaultRule::AudioInstance)),
+    ("hwDelayMs", leaf(LeafType::Int, DefaultRule::Int(12))),
+]);
+
+pub(super) const R9SL: OptionNode = group(&[
+    ("enable", leaf(LeafType::Bool, DefaultRule::Bool(false))),
+    ("vcpus", leaf(LeafType::Int, DefaultRule::Int(4))),
+    ("memoryMiB", leaf(LeafType::Int, DefaultRule::Int(4096))),
+    ("kernel", leaf(LeafType::Str, DefaultRule::R9slKernel)),
+    (
+        "initramfs",
+        leaf(LeafType::Str, DefaultRule::Str("/boot/linux/initramfs-waybridge.cpio.zst")),
+    ),
+    ("sharedMounts", leaf(LeafType::AttrsOfStr, DefaultRule::SharedMountsDefault)),
+    ("seamlessWayland", leaf(LeafType::Bool, DefaultRule::Bool(true))),
+]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuRole {
+    pub enable: bool,
+    pub headless: bool,
+    pub required_groups: Vec<String>,
+    pub infer_daemon: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopRole {
+    pub enable: bool,
+    pub vdbar_enable: bool,
+    pub local_workspaces: u32,
+    pub auto_launch: Vec<String>,
+    pub export_remote_rio: bool,
+    pub settings: r9_desktop_config::DesktopSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioRole {
+    pub enable: bool,
+    pub export_sink: bool,
+    pub instance: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct R9SlRole {
+    pub enable: bool,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub seamless_wayland: bool,
+}
+
+pub(super) fn desktop_invariant(error: DesktopError) -> NixCfgError {
+    NixCfgError::SchemaInvariant {
+        code: error.code(),
+        message: format!("services.desktop.{}: {}", error.path, error.detail),
+    }
+}
+
+fn opt_null_str(value: &Option<String>) -> NixValue {
+    value.clone().map_or(NixValue::Null, NixValue::Str)
+}
+
+/// Every customization leaf as `(path relative to services.desktop, value)`,
+/// in option-tree order; unset nullable leaves are `Null`.
+pub fn desktop_customization_leaves(raw: &RawDesktopSettings) -> Vec<(String, NixValue)> {
+    let int = NixValue::Int;
+    let s = |text: &str| NixValue::Str(text.to_owned());
+    let mut leaves = vec![
+        ("background.image".to_owned(), opt_null_str(&raw.background_image)),
+        ("background.fit".to_owned(), s(&raw.background_fit)),
+        ("background.color".to_owned(), opt_null_str(&raw.background_color)),
+        ("theme.preset".to_owned(), s(&raw.theme_preset)),
+    ];
+    for role in ColorRole::ALL {
+        leaves.push((
+            format!("theme.colors.{}", role.key()),
+            opt_null_str(&raw.theme_colors.get(role).cloned()),
+        ));
+    }
+    leaves.extend([
+        ("theme.borderWidth".to_owned(), int(raw.theme_border_width)),
+        ("effects.dropShadow.enable".to_owned(), NixValue::Bool(raw.shadow_enable)),
+        ("effects.dropShadow.offsetX".to_owned(), int(raw.shadow_offset_x)),
+        ("effects.dropShadow.offsetY".to_owned(), int(raw.shadow_offset_y)),
+        ("effects.dropShadow.radius".to_owned(), int(raw.shadow_radius)),
+        ("effects.dropShadow.spread".to_owned(), int(raw.shadow_spread)),
+        ("effects.dropShadow.color".to_owned(), s(&raw.shadow_color)),
+        ("effects.dropShadow.opacity".to_owned(), int(raw.shadow_opacity)),
+        ("effects.windowOpacity.focused".to_owned(), int(raw.opacity_focused)),
+        ("effects.windowOpacity.unfocused".to_owned(), int(raw.opacity_unfocused)),
+        ("shell.font.source".to_owned(), s(&raw.font_source)),
+        ("shell.font.family".to_owned(), s(&raw.font_family)),
+        ("shell.font.path".to_owned(), opt_null_str(&raw.font_path)),
+        ("shell.font.scale".to_owned(), int(raw.font_scale)),
+        ("shell.font.size".to_owned(), int(raw.font_size)),
+        ("shell.font.lineSpacing".to_owned(), int(raw.font_line_spacing)),
+        ("shell.font.padding".to_owned(), int(raw.font_padding)),
+        ("shell.font.weight".to_owned(), s(&raw.font_weight)),
+        ("shell.font.antialias".to_owned(), NixValue::Bool(raw.font_antialias)),
+        (
+            "input.mouse.bindings".to_owned(),
+            NixValue::List(raw.mouse_bindings.iter().map(|b| s(b)).collect()),
+        ),
+        ("input.mouse.chordWindowMs".to_owned(), int(raw.chord_window_ms)),
+        ("input.mouse.chordSlopPx".to_owned(), int(raw.chord_slop_px)),
+        (
+            "input.scroll.linesPerStep".to_owned(),
+            match &raw.scroll_lines_per_step {
+                RawScrollStep::Int(n) => int(*n),
+                RawScrollStep::Str(text) => s(text),
+            },
+        ),
+        ("input.scroll.invert".to_owned(), NixValue::Bool(raw.scroll_invert)),
+        ("input.scroll.followsPointer".to_owned(), NixValue::Bool(raw.scroll_follows_pointer)),
+        ("input.scroll.wheel.enable".to_owned(), NixValue::Bool(raw.scroll_wheel_enable)),
+    ]);
+    leaves
+}
+
+fn insert_dotted(map: &mut BTreeMap<String, AnnotatedValue>, path: &[&str], value: NixValue) {
+    let span = || SourceSpan::synthetic("<normalized>");
+    if let [leaf] = path {
+        map.insert((*leaf).to_owned(), AnnotatedValue { value, span: span() });
+        return;
+    }
+    let entry = map.entry(path[0].to_owned()).or_insert_with(|| AnnotatedValue {
+        value: NixValue::Attrs(BTreeMap::new()),
+        span: span(),
+    });
+    if let NixValue::Attrs(child) = &mut entry.value {
+        insert_dotted(child, &path[1..], value);
+    }
+}
+
+/// The desktop object of `normalizedSpec`: legacy flattened fields plus the
+/// nested customization groups with raw values.
+pub(super) fn desktop_normalized(desktop: &DesktopRole) -> NixValue {
+    let mut map = BTreeMap::new();
+    let flat = [
+        (
+            "autoLaunch",
+            NixValue::List(desktop.auto_launch.iter().cloned().map(NixValue::Str).collect()),
+        ),
+        ("enable", NixValue::Bool(desktop.enable)),
+        ("exportRemoteRio", NixValue::Bool(desktop.export_remote_rio)),
+        ("localWorkspaces", NixValue::Int(desktop.local_workspaces.into())),
+        ("vdbarEnable", NixValue::Bool(desktop.vdbar_enable)),
+    ];
+    for (key, value) in flat {
+        insert_dotted(&mut map, &[key], value);
+    }
+    for (path, value) in desktop_customization_leaves(&desktop.settings.to_raw()) {
+        insert_dotted(&mut map, &path.split('.').collect::<Vec<_>>(), value);
+    }
+    NixValue::Attrs(map)
+}
+
+struct DesktopReader<'a>(&'a BTreeMap<String, AnnotatedValue>);
+
+impl DesktopReader<'_> {
+    fn get(&self, path: &str) -> Result<Option<&AnnotatedValue>, NixCfgError> {
+        let mut map = self.0;
+        let segments: Vec<&str> = path.split('.').collect();
+        for (index, segment) in segments.iter().enumerate() {
+            let Some(annotated) = map.get(*segment) else { return Ok(None) };
+            if index + 1 == segments.len() {
+                return Ok(Some(annotated));
+            }
+            match &annotated.value {
+                NixValue::Attrs(child) => map = child,
+                other => {
+                    return Err(desktop_type_error(
+                        &segments[..=index].join("."),
+                        "attrset",
+                        other,
+                        annotated,
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn typed<T>(
+        &self,
+        path: &str,
+        expected: &'static str,
+        default: T,
+        convert: impl Fn(&NixValue) -> Option<T>,
+    ) -> Result<T, NixCfgError> {
+        match self.get(path)? {
+            None => Ok(default),
+            Some(annotated) => convert(&annotated.value)
+                .ok_or_else(|| desktop_type_error(path, expected, &annotated.value, annotated)),
+        }
+    }
+
+    fn string(&self, path: &str, default: &str) -> Result<String, NixCfgError> {
+        self.typed(path, "string", default.to_owned(), |value| match value {
+            NixValue::Str(text) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    fn null_or_string(&self, path: &str) -> Result<Option<String>, NixCfgError> {
+        self.typed(path, "null or string", None, |value| match value {
+            NixValue::Null => Some(None),
+            NixValue::Str(text) => Some(Some(text.clone())),
+            _ => None,
+        })
+    }
+
+    fn int(&self, path: &str, default: i64) -> Result<i64, NixCfgError> {
+        self.typed(path, "int", default, |value| match value {
+            NixValue::Int(number) => Some(*number),
+            _ => None,
+        })
+    }
+
+    fn boolean(&self, path: &str, default: bool) -> Result<bool, NixCfgError> {
+        self.typed(path, "bool", default, |value| match value {
+            NixValue::Bool(flag) => Some(*flag),
+            _ => None,
+        })
+    }
+
+    fn string_list(&self, path: &str) -> Result<Vec<String>, NixCfgError> {
+        self.typed(path, "list of strings", Vec::new(), |value| match value {
+            NixValue::List(items) => items
+                .iter()
+                .map(|item| match item {
+                    NixValue::Str(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        })
+    }
+
+    fn int_or_string(
+        &self,
+        path: &str,
+        default: RawScrollStep,
+    ) -> Result<RawScrollStep, NixCfgError> {
+        self.typed(path, "int or string", default, |value| match value {
+            NixValue::Int(number) => Some(RawScrollStep::Int(*number)),
+            NixValue::Str(text) => Some(RawScrollStep::Str(text.clone())),
+            _ => None,
+        })
+    }
+}
+
+fn desktop_type_error(
+    path: &str,
+    expected: &'static str,
+    found: &NixValue,
+    annotated: &AnnotatedValue,
+) -> NixCfgError {
+    NixCfgError::TypeMismatch {
+        attr_path: format!("services.desktop.{path}"),
+        expected,
+        found: found.type_name().to_owned(),
+        span: Some(annotated.span.clone()),
+    }
+}
+
+/// Typed projection of the evaluated customization tree.  Every type is
+/// checked here, before `validate` performs any range or unsigned checks.
+pub fn project_desktop_settings(
+    desktop: &BTreeMap<String, AnnotatedValue>,
+) -> Result<RawDesktopSettings, NixCfgError> {
+    let d = DesktopReader(desktop);
+    let def = RawDesktopSettings::default();
+    let mut theme_colors = BTreeMap::new();
+    for role in ColorRole::ALL {
+        if let Some(color) = d.null_or_string(&format!("theme.colors.{}", role.key()))? {
+            theme_colors.insert(*role, color);
+        }
+    }
+    Ok(RawDesktopSettings {
+        background_image: d.null_or_string("background.image")?,
+        background_fit: d.string("background.fit", &def.background_fit)?,
+        background_color: d.null_or_string("background.color")?,
+        theme_preset: d.string("theme.preset", &def.theme_preset)?,
+        theme_colors,
+        theme_border_width: d.int("theme.borderWidth", def.theme_border_width)?,
+        shadow_enable: d.boolean("effects.dropShadow.enable", def.shadow_enable)?,
+        shadow_offset_x: d.int("effects.dropShadow.offsetX", def.shadow_offset_x)?,
+        shadow_offset_y: d.int("effects.dropShadow.offsetY", def.shadow_offset_y)?,
+        shadow_radius: d.int("effects.dropShadow.radius", def.shadow_radius)?,
+        shadow_spread: d.int("effects.dropShadow.spread", def.shadow_spread)?,
+        shadow_color: d.string("effects.dropShadow.color", &def.shadow_color)?,
+        shadow_opacity: d.int("effects.dropShadow.opacity", def.shadow_opacity)?,
+        opacity_focused: d.int("effects.windowOpacity.focused", def.opacity_focused)?,
+        opacity_unfocused: d.int("effects.windowOpacity.unfocused", def.opacity_unfocused)?,
+        font_source: d.string("shell.font.source", &def.font_source)?,
+        font_family: d.string("shell.font.family", &def.font_family)?,
+        font_path: d.null_or_string("shell.font.path")?,
+        font_scale: d.int("shell.font.scale", def.font_scale)?,
+        font_size: d.int("shell.font.size", def.font_size)?,
+        font_line_spacing: d.int("shell.font.lineSpacing", def.font_line_spacing)?,
+        font_padding: d.int("shell.font.padding", def.font_padding)?,
+        font_weight: d.string("shell.font.weight", &def.font_weight)?,
+        font_antialias: d.boolean("shell.font.antialias", def.font_antialias)?,
+        mouse_bindings: d.string_list("input.mouse.bindings")?,
+        chord_window_ms: d.int("input.mouse.chordWindowMs", def.chord_window_ms)?,
+        chord_slop_px: d.int("input.mouse.chordSlopPx", def.chord_slop_px)?,
+        scroll_lines_per_step: d
+            .int_or_string("input.scroll.linesPerStep", def.scroll_lines_per_step.clone())?,
+        scroll_invert: d.boolean("input.scroll.invert", def.scroll_invert)?,
+        scroll_follows_pointer: d
+            .boolean("input.scroll.followsPointer", def.scroll_follows_pointer)?,
+        scroll_wheel_enable: d.boolean("input.scroll.wheel.enable", def.scroll_wheel_enable)?,
+    })
+}
