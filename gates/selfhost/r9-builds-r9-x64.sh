@@ -975,6 +975,18 @@ assemble_stage() {
 		xtask/Cargo.toml xtask/Cargo.lock xtask/src \
 		Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml ) \
 		| tar -x -C "$stage/sys/src/r9"
+	# Cargo probes every workspace member's default-target even when excluded;
+	# the r9 LLVM has only AArch64/X86 backends, so point riscv64 at X86_64.
+	python3 - "$stage/sys/src/r9/riscv64/Cargo.toml" <<'PY'
+import sys
+p = sys.argv[1]
+text = open(p).read()
+old = 'default-target = "riscv64gc-unknown-none-elf"'
+new = 'default-target = "x86_64-unknown-none"'
+if old not in text:
+    sys.exit(f"{p}: unexpected riscv64 default-target")
+open(p, 'w').write(text.replace(old, new, 1))
+PY
 	prepare_vendor "$stage/sys/src/r9/vendor-crates"
 
 	cat >> "$stage/sys/src/r9/.cargo/config.toml" <<'CFG'
