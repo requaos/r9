@@ -10,6 +10,8 @@
 //! [`ResolvedDesktop`]; geometry, colours, wallpaper, effects, the shell font,
 //! pointer remapping, wheel routing and console editing live in their own modules.
 
+#![allow(unexpected_cfgs)]
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -36,7 +38,7 @@ use crate::config::{
     CfgRoot, ConfigWatcher, PointerProbe, PointerReading, Prepared, ReloadRequest,
     ReloadStep, Selection, Snapshot, StdFs,
 };
-use crate::console_layout::{ConsoleLayout, WrappedText};
+use crate::console_layout::{ConsoleLayout, VisualRow, WrappedText};
 use crate::effects::{
     Backdrop, BodyLayer, BodySource, Canvas, Compositor, Layer, px, scale_alpha, window_extent,
 };
@@ -186,52 +188,633 @@ fn byte_offset(text: &str, char_index: usize) -> usize {
     text.char_indices().nth(char_index).map_or(text.len(), |(at, _)| at)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StyleColor {
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextStyle {
+    pub fg: Option<StyleColor>,
+    pub bg: Option<StyleColor>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StyleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: TextStyle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledRow {
+    pub text: String,
+    pub spans: Vec<StyleSpan>,
+}
+
+impl Default for StyledRow {
+    fn default() -> Self {
+        Self::plain(String::new())
+    }
+}
+
+impl StyledRow {
+    pub fn plain(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let end = text.len();
+        Self { text, spans: vec![StyleSpan { start: 0, end, style: TextStyle::default() }] }
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.spans.iter().all(|span| span.style == TextStyle::default())
+    }
+
+    fn cells(&self) -> Vec<(char, TextStyle)> {
+        self.text
+            .char_indices()
+            .map(|(start, ch)| {
+                let style = self
+                    .spans
+                    .iter()
+                    .find(|span| start >= span.start && start < span.end)
+                    .map_or(TextStyle::default(), |span| span.style);
+                (ch, style)
+            })
+            .collect()
+    }
+
+    fn from_cells(cells: &[(char, TextStyle)]) -> Self {
+        let mut text = String::new();
+        let mut spans: Vec<StyleSpan> = Vec::new();
+        for &(ch, style) in cells {
+            let start = text.len();
+            text.push(ch);
+            let end = text.len();
+            if let Some(last) = spans.last_mut()
+                && last.style == style
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                spans.push(StyleSpan { start, end, style });
+            }
+        }
+        if spans.is_empty() {
+            spans.push(StyleSpan { start: 0, end: 0, style: TextStyle::default() });
+        }
+        Self { text, spans }
+    }
+
+    fn char_count(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn push_char(&mut self, ch: char, style: TextStyle) {
+        if self.text.is_empty() {
+            self.text.push(ch);
+            self.spans = vec![StyleSpan { start: 0, end: self.text.len(), style }];
+            return;
+        }
+        let start = self.text.len();
+        self.text.push(ch);
+        let end = self.text.len();
+        if let Some(last) = self.spans.last_mut()
+            && last.end == start
+            && last.style == style
+        {
+            last.end = end;
+        } else {
+            self.spans.push(StyleSpan { start, end, style });
+        }
+    }
+
+    fn pop_char(&mut self) {
+        let Some((start, _)) = self.text.char_indices().next_back() else { return };
+        self.text.truncate(start);
+        let len = self.text.len();
+        self.spans.retain_mut(|span| {
+            if span.start >= len {
+                return false;
+            }
+            span.end = span.end.min(len);
+            span.end > span.start
+        });
+        if self.spans.is_empty() {
+            self.spans.push(StyleSpan { start: 0, end: 0, style: TextStyle::default() });
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::plain(String::new());
+    }
+
+    fn truncate_col(&mut self, col: usize) {
+        let mut cells = self.cells();
+        cells.truncate(col);
+        *self = Self::from_cells(&cells);
+    }
+
+    fn blank_cols(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let mut cells = self.cells();
+        let end = end.min(MAX_RAW_COL);
+        if cells.len() < end {
+            cells.resize(end, (' ', TextStyle::default()));
+        }
+        for cell in cells.iter_mut().take(end).skip(start) {
+            *cell = (' ', TextStyle::default());
+        }
+        *self = Self::from_cells(&cells);
+    }
+
+    fn set_char_col(&mut self, col: usize, ch: char, style: TextStyle) {
+        let col = col.min(MAX_RAW_COL);
+        let mut cells = self.cells();
+        if cells.len() < col {
+            cells.resize(col, (' ', TextStyle::default()));
+        }
+        if col == cells.len() {
+            cells.push((ch, style));
+        } else {
+            cells[col] = (ch, style);
+        }
+        *self = Self::from_cells(&cells);
+    }
+}
+
+const MAX_RAW_COL: usize = 4096;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum AnsiState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+}
+
+#[derive(Clone, Debug)]
 pub struct Transcript {
-    lines: VecDeque<String>,
-    partial: String,
+    lines: VecDeque<StyledRow>,
+    partial: StyledRow,
     /// Lines ever completed; with `partial` it identifies the visible content.
     pushed: u64,
+    style: TextStyle,
+    ansi: AnsiState,
+    csi: String,
+    cursor_row: usize,
+    cursor_col: usize,
+    cursor_visible: bool,
+    revision: u64,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            partial: StyledRow::default(),
+            pushed: 0,
+            style: TextStyle::default(),
+            ansi: AnsiState::Ground,
+            csi: String::new(),
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            revision: 0,
+        }
+    }
 }
 
 impl Transcript {
     /// Append shell output; returns how many history lines were trimmed from the front.
     pub fn push(&mut self, text: &str) -> usize {
+        self.push_mode(text, false)
+    }
+
+    /// Append raw-mode shell output (single-line CSI redraws enabled).
+    pub fn push_raw(&mut self, text: &str) -> usize {
+        self.push_mode(text, true)
+    }
+
+    pub(crate) fn push_mode(&mut self, text: &str, raw: bool) -> usize {
         let mut dropped = 0;
         for ch in text.chars() {
-            match ch {
-                '\n' => {
-                    self.lines.push_back(std::mem::take(&mut self.partial));
-                    self.pushed += 1;
-                    while self.lines.len() > MAX_TRANSCRIPT_LINES {
-                        self.lines.pop_front();
-                        dropped += 1;
+            match self.ansi {
+                AnsiState::Ground => match ch {
+                    '\x1b' => self.ansi = AnsiState::Escape,
+                    '\n' => dropped += self.commit_line(),
+                    '\r' => {
+                        if raw {
+                            self.cursor_col = 0;
+                        } else {
+                            self.partial.clear();
+                        }
+                    }
+                    '\t' => {
+                        if raw {
+                            let count = self
+                                .line_ref(self.cursor_row)
+                                .map_or(0, StyledRow::char_count)
+                                .max(self.cursor_col);
+                            let target = (count / 8 + 1) * 8;
+                            while self.cursor_col < target.min(MAX_RAW_COL) {
+                                self.raw_put(' ');
+                            }
+                        } else {
+                            let count = self.partial.char_count();
+                            for _ in 0..8 - count % 8 {
+                                self.partial.push_char(' ', self.style);
+                            }
+                        }
+                    }
+                    '\u{08}' => {
+                        if raw {
+                            self.cursor_col = self.cursor_col.saturating_sub(1);
+                        } else {
+                            self.partial.pop_char();
+                        }
+                    }
+                    ch if !ch.is_control() => {
+                        if raw {
+                            self.raw_put(ch);
+                        } else {
+                            self.partial.push_char(ch, self.style);
+                        }
+                    }
+                    _ => {}
+                },
+                AnsiState::Escape => match ch {
+                    '[' => {
+                        self.ansi = AnsiState::Csi;
+                        self.csi.clear();
+                    }
+                    ']' => self.ansi = AnsiState::Osc,
+                    _ => self.ansi = AnsiState::Ground,
+                },
+                AnsiState::Csi => {
+                    self.csi.push(ch);
+                    if ('@'..='~').contains(&ch) {
+                        let seq = std::mem::take(&mut self.csi);
+                        self.ansi = AnsiState::Ground;
+                        self.handle_csi(&seq, raw);
+                    } else if self.csi.len() > 256 {
+                        self.csi.clear();
+                        self.ansi = AnsiState::Ground;
                     }
                 }
-                '\r' => self.partial.clear(),
-                '\t' => {
-                    let count = self.partial.chars().count();
-                    for _ in 0..8 - count % 8 {
-                        self.partial.push(' ');
-                    }
-                }
-                '\u{08}' => {
-                    self.partial.pop();
-                }
-                ch if !ch.is_control() => self.partial.push(ch),
-                _ => {}
+                AnsiState::Osc => match ch {
+                    '\x07' => self.ansi = AnsiState::Ground,
+                    '\x1b' => self.ansi = AnsiState::Escape,
+                    _ => {}
+                },
             }
+        }
+        if !text.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
         }
         dropped
     }
 
+    fn commit_line(&mut self) -> usize {
+        let line = std::mem::take(&mut self.partial);
+        self.lines.push_back(line);
+        self.pushed += 1;
+        let mut dropped = 0;
+        while self.lines.len() > MAX_TRANSCRIPT_LINES {
+            self.lines.pop_front();
+            dropped += 1;
+        }
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        dropped
+    }
+
+    fn line_ref(&self, row: usize) -> Option<&StyledRow> {
+        if row == 0 {
+            Some(&self.partial)
+        } else {
+            self.lines.get(self.lines.len().checked_sub(row)?)
+        }
+    }
+
+    fn line_mut(&mut self, row: usize) -> Option<&mut StyledRow> {
+        if row == 0 {
+            Some(&mut self.partial)
+        } else {
+            let index = self.lines.len().checked_sub(row)?;
+            self.lines.get_mut(index)
+        }
+    }
+
+    fn raw_put(&mut self, ch: char) {
+        let row = self.cursor_row.min(self.lines.len());
+        let col = self.cursor_col.min(MAX_RAW_COL);
+        self.cursor_row = row;
+        self.cursor_col = col;
+        let style = self.style;
+        if let Some(line) = self.line_mut(row) {
+            line.set_char_col(col, ch, style);
+            self.cursor_col = (col + 1).min(MAX_RAW_COL);
+        }
+    }
+
+    fn handle_csi(&mut self, seq: &str, raw: bool) {
+        let Some(final_ch) = seq.chars().last() else { return };
+        let params = &seq[..seq.len() - final_ch.len_utf8()];
+        match final_ch {
+            'm' => {
+                if !params.starts_with('?') {
+                    self.apply_sgr(params);
+                }
+            }
+            'K' if raw => {
+                let mode = csi_param(params, 0, 0);
+                let row = self.cursor_row.min(self.lines.len());
+                let col = self.cursor_col;
+                if let Some(line) = self.line_mut(row) {
+                    match mode {
+                        0 => line.truncate_col(col),
+                        1 => line.blank_cols(0, col + 1),
+                        _ => line.clear(),
+                    }
+                }
+            }
+            'J' if raw => {
+                let mode = csi_param(params, 0, 0);
+                let row = self.cursor_row.min(self.lines.len());
+                let col = self.cursor_col;
+                match mode {
+                    0 => {
+                        if let Some(line) = self.line_mut(row) {
+                            line.truncate_col(col);
+                        }
+                        if row > 0 {
+                            self.partial.clear();
+                            for newer in 1..row {
+                                if let Some(line) = self.line_mut(newer) {
+                                    line.clear();
+                                }
+                            }
+                        }
+                    }
+                    1 => {
+                        if let Some(line) = self.line_mut(row) {
+                            line.blank_cols(0, col + 1);
+                        }
+                        for older in row + 1..=self.lines.len() {
+                            if let Some(line) = self.line_mut(older) {
+                                line.clear();
+                            }
+                        }
+                    }
+                    _ => {
+                        for line in self.lines.iter_mut() {
+                            line.clear();
+                        }
+                        self.partial.clear();
+                        self.cursor_row = 0;
+                        self.cursor_col = 0;
+                    }
+                }
+            }
+            'C' if raw => {
+                self.cursor_col = self
+                    .cursor_col
+                    .saturating_add(csi_param(params, 0, 1))
+                    .min(MAX_RAW_COL);
+            }
+            'D' if raw => {
+                self.cursor_col = self.cursor_col.saturating_sub(csi_param(params, 0, 1));
+            }
+            'G' if raw => {
+                self.cursor_col =
+                    csi_param(params, 0, 1).saturating_sub(1).min(MAX_RAW_COL);
+            }
+            'A' if raw => {
+                self.cursor_row =
+                    self.cursor_row.saturating_add(csi_param(params, 0, 1)).min(self.lines.len());
+            }
+            'B' if raw => {
+                self.cursor_row = self.cursor_row.saturating_sub(csi_param(params, 0, 1));
+            }
+            'h' | 'l' if params.starts_with('?') => {
+                if csi_param(params, 0, 0) == 25 {
+                    self.cursor_visible = final_ch == 'h';
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_sgr(&mut self, params: &str) {
+        if params.is_empty() {
+            self.style = TextStyle::default();
+            return;
+        }
+        let groups: Vec<Vec<u16>> = params
+            .split(';')
+            .map(|group| {
+                group
+                    .split(':')
+                    .map(|part| part.parse::<u16>().unwrap_or(0))
+                    .collect()
+            })
+            .collect();
+        let mut i = 0;
+        while i < groups.len() {
+            let group = &groups[i];
+            if group.len() > 1 {
+                self.apply_sgr_colon(group);
+                i += 1;
+                continue;
+            }
+            let value = group.first().copied().unwrap_or(0);
+            match value {
+                38 | 48 => {
+                    let fg = value == 38;
+                    let Some(next) = groups.get(i + 1) else { break };
+                    if next.len() > 1 {
+                        let mut combined = vec![value];
+                        combined.extend_from_slice(next);
+                        self.apply_sgr_colon(&combined);
+                        i += 2;
+                        continue;
+                    }
+                    match next.first().copied().unwrap_or(0) {
+                        5 => {
+                            if let Some(n) = groups
+                                .get(i + 2)
+                                .and_then(|g| g.first().copied())
+                                .and_then(|n| u8::try_from(n).ok())
+                            {
+                                let color = Some(StyleColor::Indexed(n));
+                                if fg {
+                                    self.style.fg = color;
+                                } else {
+                                    self.style.bg = color;
+                                }
+                            }
+                            i += 3;
+                        }
+                        2 => {
+                            let channel = |offset: usize| {
+                                groups
+                                    .get(i + offset)
+                                    .and_then(|g| g.first().copied())
+                                    .and_then(|v| u8::try_from(v).ok())
+                            };
+                            if let (Some(r), Some(g), Some(b)) = (channel(2), channel(3), channel(4))
+                            {
+                                let color = Some(StyleColor::Rgb(r, g, b));
+                                if fg {
+                                    self.style.fg = color;
+                                } else {
+                                    self.style.bg = color;
+                                }
+                            }
+                            i += 5;
+                        }
+                        _ => i += 2,
+                    }
+                }
+                _ => {
+                    self.apply_sgr_value(value);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn apply_sgr_colon(&mut self, sub: &[u16]) {
+        let Some(&code) = sub.first() else { return };
+        match code {
+            38 | 48 => {
+                let fg = code == 38;
+                match sub.get(1).copied() {
+                    Some(5) => {
+                        let Some(n) =
+                            sub.get(2).copied().and_then(|n| u8::try_from(n).ok())
+                        else {
+                            return;
+                        };
+                        let color = Some(StyleColor::Indexed(n));
+                        if fg {
+                            self.style.fg = color;
+                        } else {
+                            self.style.bg = color;
+                        }
+                    }
+                    Some(2) => {
+                        let rgb = if sub.len() >= 6 {
+                            (
+                                u8::try_from(sub[3]).ok(),
+                                u8::try_from(sub[4]).ok(),
+                                u8::try_from(sub[5]).ok(),
+                            )
+                        } else if sub.len() == 5 {
+                            (
+                                u8::try_from(sub[2]).ok(),
+                                u8::try_from(sub[3]).ok(),
+                                u8::try_from(sub[4]).ok(),
+                            )
+                        } else {
+                            (None, None, None)
+                        };
+                        if let (Some(r), Some(g), Some(b)) = rgb {
+                            let color = Some(StyleColor::Rgb(r, g, b));
+                            if fg {
+                                self.style.fg = color;
+                            } else {
+                                self.style.bg = color;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            other if sub.len() == 1 => self.apply_sgr_value(other),
+            _ => {}
+        }
+    }
+
+    fn apply_sgr_value(&mut self, value: u16) {
+        match value {
+            0 => self.style = TextStyle::default(),
+            1 => self.style.bold = true,
+            2 => self.style.dim = true,
+            3 => self.style.italic = true,
+            4 => self.style.underline = true,
+            7 => self.style.reverse = true,
+            21 | 22 => {
+                self.style.bold = false;
+                self.style.dim = false;
+            }
+            23 => self.style.italic = false,
+            24 => self.style.underline = false,
+            27 => self.style.reverse = false,
+            30..=37 => self.style.fg = Some(StyleColor::Indexed((value - 30) as u8)),
+            39 => self.style.fg = None,
+            40..=47 => self.style.bg = Some(StyleColor::Indexed((value - 40) as u8)),
+            49 => self.style.bg = None,
+            90..=97 => self.style.fg = Some(StyleColor::Indexed((value - 90 + 8) as u8)),
+            100..=107 => self.style.bg = Some(StyleColor::Indexed((value - 100 + 8) as u8)),
+            _ => {}
+        }
+    }
+
     pub fn lines(&self) -> impl Iterator<Item = &str> {
-        self.lines.iter().map(String::as_str)
+        self.lines.iter().map(|row| row.text.as_str())
+    }
+
+    pub fn styled_lines(&self) -> impl Iterator<Item = &StyledRow> {
+        self.lines.iter()
+    }
+
+    pub fn styled_line(&self, index: usize) -> Option<&StyledRow> {
+        self.lines.get(index)
     }
 
     pub fn partial(&self) -> &str {
+        &self.partial.text
+    }
+
+    pub fn styled_partial(&self) -> &StyledRow {
         &self.partial
     }
+
+    pub fn cursor_row(&self) -> usize {
+        self.cursor_row
+    }
+
+    pub fn cursor_col(&self) -> usize {
+        self.cursor_col
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+fn csi_param(params: &str, index: usize, default: usize) -> usize {
+    params
+        .trim_start_matches('?')
+        .split(';')
+        .nth(index)
+        .and_then(|part| part.parse::<u32>().ok())
+        .filter(|value| *value != 0)
+        .map_or(default, |value| value as usize)
 }
 
 /// Inner rectangle of a classic (4px border, no titlebar) window.
@@ -245,8 +828,10 @@ pub struct TermWindow {
     pub transcript: Transcript,
     pub editor: LineEditor,
     pub scrollback: usize,
-    /// True while a GUI client inside this window owns `/dev/mouse` or raw `/dev/cons`.
+    /// True while a GUI client inside this window owns `/dev/mouse`.
     pub gui_active: bool,
+    /// True while `/dev/consctl` is raw (`rawon`); the transcript stays a console.
+    pub cons_raw: bool,
     /// True while a client has this window's `/dev/mouse` open; only then does it get pointer input.
     pub mouse_open: bool,
     pub shell: ShellEditor,
@@ -260,11 +845,11 @@ impl ShellText for TermWindow {
     }
 
     fn history_line(&self, n: usize) -> &str {
-        &self.transcript.lines[n]
+        &self.transcript.lines[n].text
     }
 
     fn prompt(&self) -> &str {
-        &self.transcript.partial
+        self.transcript.partial()
     }
 
     fn input(&self) -> &str {
@@ -278,7 +863,7 @@ impl ShellText for TermWindow {
 
 impl TermWindow {
     fn output(&mut self, text: &str) {
-        let dropped = self.transcript.push(text);
+        let dropped = self.transcript.push_mode(text, self.cons_raw);
         if dropped > 0 {
             self.shell.lines_dropped(dropped);
         }
@@ -315,15 +900,15 @@ impl TermWindow {
             text.push_str(line);
             text.push('\n');
         }
-        text.push_str(&self.transcript.partial);
+        text.push_str(self.transcript.partial());
         text.push_str(self.editor.text());
         text
     }
 
     /// Wrapped transcript plus the active prompt/input line under `layout`.
     pub fn wrapped(&self, layout: &ConsoleLayout) -> WrappedText {
-        let active = format!("{}{}", self.transcript.partial, self.editor.text());
-        let caret = self.transcript.partial.chars().count() + self.editor.cursor();
+        let active = format!("{}{}", self.transcript.partial(), self.editor.text());
+        let caret = self.transcript.partial().chars().count() + self.editor.cursor();
         layout.wrap(self.transcript.lines(), &active, caret)
     }
 }
@@ -703,6 +1288,11 @@ impl WindowedDesktop {
     pub fn set_mouse_open(&mut self, id: WinId, open: bool) {
         if let Some(term) = self.terms.get_mut(&id) {
             term.mouse_open = open;
+            if open {
+                term.gui_active = true;
+            } else if term.cons_raw {
+                term.gui_active = false;
+            }
         }
         if !open && self.capture == Some(id) {
             self.capture = None;
@@ -773,7 +1363,7 @@ impl WindowedDesktop {
         let Some(term) = self.terms.get_mut(&focused) else {
             return (DesktopAction::None, false);
         };
-        if term.gui_active {
+        if term.gui_active || term.cons_raw {
             return (DesktopAction::ForwardCons { win_id: focused, rune }, false);
         }
         match term.editor.handle_rune(rune) {
@@ -1109,9 +1699,10 @@ impl WindowedDesktop {
         let Some(term) = self.terms.get_mut(&id) else { return (None, false) };
         let pos = layout.hit(&text, layout.clamp_scroll(text.len(), term.scrollback), pt);
         let sample = LogicalSample { x: pt.x, y: pt.y, buttons: curr as u8, wheel: None };
+        let raw_paste = term.cons_raw;
         let mut editor = std::mem::take(&mut term.shell);
         let before = editor.selection(&*term);
-        let actions = editor.pointer(&*term, &sample, pos, &snarf);
+        let actions = editor.pointer_mode(&*term, &sample, pos, &snarf, raw_paste);
         let changed = editor.selection(&*term) != before;
         term.shell = editor;
         let (action, dirty) = self.apply_shell_actions(id, actions);
@@ -1148,6 +1739,14 @@ impl WindowedDesktop {
                     dirty = true;
                 }
                 ShellAction::Plumb { data, click } => plumb = Some(DesktopAction::Plumb { win_id: id, data, click }),
+                ShellAction::PasteRaw(text) => {
+                    if self.terms.get(&id).is_some_and(|term| term.cons_raw) {
+                        sent.push_str("\x1b[200~");
+                        sent.push_str(&text);
+                        sent.push_str("\x1b[201~");
+                        dirty = true;
+                    }
+                }
             }
         }
         let action =
@@ -1208,8 +1807,9 @@ impl WindowedDesktop {
                 let id = target?;
                 let snarf = self.snarf_text();
                 let term = self.terms.get_mut(&id)?;
+                let raw_paste = term.cons_raw;
                 let mut editor = std::mem::take(&mut term.shell);
-                let actions = editor.menu(&*term, item, &snarf);
+                let actions = editor.menu_mode(&*term, item, &snarf, raw_paste);
                 term.shell = editor;
                 return self.apply_shell_actions(id, actions).0;
             }
@@ -1357,6 +1957,113 @@ pub fn window_cursor(desk: &WindowedDesktop, at: Point) -> Option<(Point, Image)
 
 type Painter<'a> = Box<dyn FnMut(&mut Canvas<'_>) + 'a>;
 
+fn style_color_px(color: StyleColor) -> Px {
+    match color {
+        StyleColor::Indexed(index) => {
+            let p = guitools::vt::palette(index);
+            Px { r: p.r, g: p.g, b: p.b, a: 255 }
+        }
+        StyleColor::Rgb(r, g, b) => Px::new(r, g, b),
+    }
+}
+
+fn draw_italic_glyph(font: &mut ShellFont, cv: &mut Canvas<'_>, x: i32, y: i32, ch: char, fg: Px) {
+    if fg.a == 0 {
+        return;
+    }
+    let mask = font.mask(ch);
+    let (w, h) = (mask.width as i32, mask.height as i32);
+    for my in 0..h {
+        let shift = ((h - 1 - my) / 4).max(0);
+        for mx in 0..w {
+            let c = mask.coverage[(my * w + mx) as usize];
+            if c == 0 {
+                continue;
+            }
+            let a = ((u32::from(fg.a) * u32::from(c) + 127) / 255) as u8;
+            cv.put(x + mx + shift, y + my, Px { r: fg.r, g: fg.g, b: fg.b, a });
+        }
+    }
+}
+
+fn draw_text_styled(
+    font: &mut ShellFont,
+    cv: &mut Canvas<'_>,
+    at: Point,
+    text: &str,
+    fg: Px,
+    bold: bool,
+    italic: bool,
+) {
+    if fg.a == 0 {
+        return;
+    }
+    let width = font.metrics().width;
+    let mut pen = at.x;
+    for ch in text.chars() {
+        if italic {
+            draw_italic_glyph(font, cv, pen, at.y, ch, fg);
+            if bold {
+                draw_italic_glyph(font, cv, pen + 1, at.y, ch, fg);
+            }
+        } else {
+            font.draw_glyph(cv, pen, at.y, ch, fg);
+            if bold {
+                font.draw_glyph(cv, pen + 1, at.y, ch, fg);
+            }
+        }
+        pen = pen.saturating_add(width);
+    }
+}
+
+fn row_style_runs(term: &TermWindow, row: &VisualRow) -> Vec<(usize, usize, TextStyle)> {
+    let history_len = term.transcript.lines.len();
+    let row_start = row.start;
+    let row_end = row.start + row.text.len();
+    let mut runs = Vec::new();
+    if row.line < history_len {
+        if let Some(styled) = term.transcript.styled_line(row.line) {
+            for span in &styled.spans {
+                let s = span.start.max(row_start);
+                let e = span.end.min(row_end);
+                if s < e {
+                    runs.push((s - row_start, e - row_start, span.style));
+                }
+            }
+        }
+    } else {
+        let partial = term.transcript.styled_partial();
+        let partial_len = partial.text.len();
+        for span in &partial.spans {
+            let s = span.start.max(row_start);
+            let e = span.end.min(row_end).min(partial_len);
+            if s < e {
+                runs.push((s - row_start, e - row_start, span.style));
+            }
+        }
+        let tail = row_start.max(partial_len);
+        if tail < row_end {
+            runs.push((tail - row_start, row_end - row_start, TextStyle::default()));
+        }
+    }
+    runs.sort_by_key(|run| run.0);
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for (start, end, style) in runs {
+        if start > cursor {
+            out.push((cursor, start, TextStyle::default()));
+        }
+        if end > start {
+            out.push((start, end, style));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < row.text.len() {
+        out.push((cursor, row.text.len(), TextStyle::default()));
+    }
+    out
+}
+
 /// Terminal background, scroll chrome, selection, text and caret as one body.
 fn body_painter<'a>(
     style: &'a DesktopStyle,
@@ -1387,27 +2094,88 @@ fn body_painter<'a>(
             cv.fill(thumb, px(theme.scroll_thumb));
         }
         let selection = term.shell.selection(term).filter(|s| !s.is_empty());
-        let (fg, sel_fg, sel_bg) = (px(theme.window_fg), px(theme.selection_fg), px(theme.selection_bg));
+        let base_fg = px(theme.window_fg);
+        let base_bg = px(theme.window_background(focused));
+        let (sel_fg, sel_bg) = (px(theme.selection_fg), px(theme.selection_bg));
+        let history_len = term.transcript.lines.len();
         let mut font = font.borrow_mut();
         for (n, i) in layout.visible(text.len(), back).enumerate() {
             let row = &text.rows[i];
             let at = layout.row_origin(n);
-            match selection.and_then(|s| s.row_span(row)) {
-                None => {
-                    font.draw_text(cv, at.x, at.y, &row.text, fg);
+            let selected = selection.and_then(|s| s.row_span(row));
+            let plain = if row.line < history_len {
+                term.transcript.styled_line(row.line).is_none_or(StyledRow::is_plain)
+            } else {
+                term.transcript.styled_partial().is_plain()
+            };
+            if selected.is_none() && plain {
+                font.draw_text(cv, at.x, at.y, &row.text, base_fg);
+                continue;
+            }
+            let underline_y = at.y + (layout.glyph_height - 2).max(0);
+            for (start, end, style) in row_style_runs(term, row) {
+                let mut cuts = vec![start, end];
+                if let Some(sel) = &selected {
+                    if sel.start > start && sel.start < end {
+                        cuts.push(sel.start);
+                    }
+                    if sel.end > start && sel.end < end {
+                        cuts.push(sel.end);
+                    }
                 }
-                Some(span) => {
-                    let (before, chosen) = (&row.text[..span.start], &row.text[span.clone()]);
-                    let x0 = at.x + before.chars().count() as i32 * layout.cell_width;
-                    let x1 = x0 + chosen.chars().count() as i32 * layout.cell_width;
-                    cv.fill(Rectangle::from_coords(x0, at.y, x1, at.y + layout.pitch), sel_bg);
-                    let pen = font.draw_text(cv, at.x, at.y, before, fg);
-                    let pen = font.draw_text(cv, pen, at.y, chosen, sel_fg);
-                    font.draw_text(cv, pen, at.y, &row.text[span.end..], fg);
+                cuts.sort_unstable();
+                cuts.dedup();
+                for pair in cuts.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    if a >= b {
+                        continue;
+                    }
+                    let is_selected =
+                        selected.as_ref().is_some_and(|sel| a >= sel.start && b <= sel.end);
+                    let piece = &row.text[a..b];
+                    let cells_before = row.text[..a].chars().count() as i32;
+                    let x0 = at.x + cells_before * layout.cell_width;
+                    let x1 = x0 + piece.chars().count() as i32 * layout.cell_width;
+                    let (fg, bg) = if is_selected {
+                        (sel_fg, sel_bg)
+                    } else {
+                        let fg = style.fg.map_or(base_fg, style_color_px);
+                        let bg = style.bg.map_or(base_bg, style_color_px);
+                        if style.reverse { (bg, fg) } else { (fg, bg) }
+                    };
+                    let fg = if style.dim && !is_selected { bg.lerp(fg, 0.5) } else { fg };
+                    let paint_bg = is_selected || style.bg.is_some() || style.reverse;
+                    if paint_bg {
+                        cv.fill(
+                            Rectangle::from_coords(x0, at.y, x1, at.y + layout.pitch),
+                            bg,
+                        );
+                    }
+                    draw_text_styled(
+                        &mut font,
+                        cv,
+                        Point::new(x0, at.y),
+                        piece,
+                        fg,
+                        style.bold,
+                        style.italic,
+                    );
+                    if style.underline {
+                        cv.fill(
+                            Rectangle::from_coords(
+                                x0,
+                                underline_y,
+                                x1,
+                                underline_y.saturating_add(1),
+                            ),
+                            fg,
+                        );
+                    }
                 }
             }
         }
         if focused
+            && term.transcript.cursor_visible()
             && back == 0
             && let Some(caret) = layout.caret_rect(&text, back)
         {
@@ -1888,8 +2656,15 @@ struct SceneSnapshot {
 fn content_stamp(term: &TermWindow) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
-    (term.transcript.pushed, &term.transcript.partial, term.editor.text(), term.editor.cursor()).hash(&mut h);
-    (term.scrollback, term.gui_active).hash(&mut h);
+    (
+        term.transcript.pushed,
+        term.transcript.revision(),
+        term.transcript.partial(),
+        term.editor.text(),
+        term.editor.cursor(),
+    )
+        .hash(&mut h);
+    (term.scrollback, term.gui_active, term.cons_raw).hash(&mut h);
     h.finish()
 }
 
@@ -2348,8 +3123,16 @@ struct LiveWindow {
 fn text_stamp(term: &TermWindow) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
-    (term.transcript.pushed, &term.transcript.partial, term.editor.text()).hash(&mut h);
+    (term.transcript.pushed, term.transcript.revision(), term.transcript.partial(), term.editor.text())
+        .hash(&mut h);
     h.finish()
+}
+
+fn apply_shell_env(cmd: &mut Command, true_color: bool) {
+    if true_color {
+        cmd.env("TERM", "r9-rio");
+        cmd.env("COLORTERM", "truecolor");
+    }
 }
 
 impl LiveWindow {
@@ -2559,7 +3342,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     native.start_window_session(initial_win, initial_rect, &mut desktop);
     let launch_actions = desktop.apply_launch(&launch);
     native.run(&mut desktop, launch_actions);
-    native.sync_live_windows(&desktop);
+    native.sync_live_windows(&mut desktop);
     let mut pointer_at = desktop.mouse.xy;
     native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
 
@@ -2673,9 +3456,14 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         use crate::wctl::{WctlVerb, parse_wctl};
                         match notice {
                             WinDevNotice::GuiChanged { win_id, active } => {
+                                let (raw, mouse) = native.windows.get(&win_id).map_or((false, false), |live| {
+                                    (live.shared.is_cons_raw(), live.shared.is_mouse_open())
+                                });
                                 let Some(term) = desktop.terms.get_mut(&win_id) else { return false };
-                                let changed = term.gui_active != active;
-                                term.gui_active = active;
+                                let gui = mouse || (active && !raw);
+                                let changed = term.gui_active != gui || term.cons_raw != raw;
+                                term.gui_active = gui;
+                                term.cons_raw = raw;
                                 changed
                             }
                             WinDevNotice::MouseChanged { win_id, open } => {
@@ -2776,7 +3564,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         for rect in composite.poll(now, desktop.terms.values().any(|t| t.gui_active)) {
             presenter.invalidate(rect);
         }
-        native.sync_live_windows(&desktop);
+        native.sync_live_windows(&mut desktop);
         native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
         if let Some(seat)=seat.as_mut() {seat.paint(&mut native.display,&mut device,pointer_at)?;}
         log_all(renderer.take_diagnostics());
@@ -2805,7 +3593,7 @@ impl Native {
         presenter.present(&mut target, renderer, desktop, at)
     }
 
-    fn sync_live_windows(&mut self, desktop: &WindowedDesktop) {
+    fn sync_live_windows(&mut self, desktop: &mut WindowedDesktop) {
         let focused = desktop.wm.focused();
         for (&id, live) in self.windows.iter_mut() {
             let Some(win) = desktop.wm.window(id) else { continue };
@@ -2821,7 +3609,9 @@ impl Native {
             live.shared.set_window_state(publish, focused == Some(id), win.hidden);
         }
         for (id, live) in self.windows.iter_mut() {
-            let Some(term) = desktop.terms.get(id) else { continue };
+            let raw = live.shared.is_cons_raw();
+            let Some(term) = desktop.terms.get_mut(id) else { continue };
+            term.cons_raw = raw;
             let stamp = text_stamp(term);
             if stamp != live.text_stamp {
                 live.shared.set_text(term.contents());
@@ -2847,11 +3637,18 @@ impl Native {
                 true
             }
             DesktopAction::SendInput { win_id, data } => {
-                if let Some(live) = self.windows.get_mut(&win_id)
-                    && let Some(stdin) = live.stdin.as_mut()
-                    && (stdin.write_all(data.as_bytes()).is_err() || stdin.flush().is_err())
-                {
-                    live.stdin = None;
+                let raw = desktop.terms.get(&win_id).is_some_and(|t| t.cons_raw);
+                if let Some(live) = self.windows.get_mut(&win_id) {
+                    if raw {
+                        for ch in data.chars() {
+                            live.shared.push_cons_rune(ch);
+                        }
+                    }
+                    if let Some(stdin) = live.stdin.as_mut()
+                        && (stdin.write_all(data.as_bytes()).is_err() || stdin.flush().is_err())
+                    {
+                        live.stdin = None;
+                    }
                 }
                 false
             }
@@ -2961,6 +3758,7 @@ impl Native {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(writer))
             .stderr(Stdio::from(writer_err));
+        apply_shell_env(&mut cmd, desktop.style.resolved.true_color);
         let out_tx = self.tx.clone();
         let output = OutputPipe::spawn(format!("rio-rc-{win_id}"), reader, waker, move |text| {
             out_tx.send(InputEvent::ShellOutput { win_id, text }).is_ok()
@@ -3415,5 +4213,194 @@ mod tests {
         desk.handle_mouse(mouse_at(60, 60, BUTTON_3));
         let menu = desk.menu.as_ref().unwrap().rect();
         assert!(gui_pieces(&desk).iter().all(|(_, r)| r.intersect(menu).is_none()));
+    }
+
+    #[test]
+    fn transcript_parses_sgr_into_styled_spans() {
+        let mut transcript = Transcript::default();
+        transcript.push("plain\x1b[38;2;1;2;3;48;5;196;1;2;3;4;7mHi\x1b[22;23;24;27;39;49m!\n");
+        let row = transcript.styled_line(0).expect("completed row");
+        assert_eq!(row.text, "plainHi!");
+        assert_eq!(row.spans.len(), 3);
+        assert_eq!(row.spans[0].style, TextStyle::default());
+        assert_eq!(&row.text[row.spans[0].start..row.spans[0].end], "plain");
+        let styled = row.spans[1];
+        assert_eq!(&row.text[styled.start..styled.end], "Hi");
+        assert_eq!(styled.style.fg, Some(StyleColor::Rgb(1, 2, 3)));
+        assert_eq!(styled.style.bg, Some(StyleColor::Indexed(196)));
+        assert!(
+            styled.style.bold
+                && styled.style.dim
+                && styled.style.italic
+                && styled.style.underline
+                && styled.style.reverse
+        );
+        let reset = row.spans[2];
+        assert_eq!(&row.text[reset.start..reset.end], "!");
+        assert_eq!(reset.style, TextStyle::default());
+
+        let mut plain = Transcript::default();
+        plain.push("hello\n");
+        let row = plain.styled_line(0).unwrap();
+        assert_eq!(row.spans.len(), 1);
+        assert!(row.is_plain());
+
+        let mut colon = Transcript::default();
+        colon.push("\x1b[38:2::10:20:30;48:5:21;3mX\x1b[23;39;49mY");
+        let row = colon.styled_partial();
+        assert_eq!(row.text, "XY");
+        assert_eq!(row.spans[0].style.fg, Some(StyleColor::Rgb(10, 20, 30)));
+        assert_eq!(row.spans[0].style.bg, Some(StyleColor::Indexed(21)));
+        assert!(row.spans[0].style.italic);
+        assert_eq!(row.spans[1].style, TextStyle::default());
+
+        let mut split = Transcript::default();
+        split.push("\x1b[38;2;1;");
+        split.push("2;3mR\x1b[48:5:196mB");
+        let row = split.styled_partial();
+        assert_eq!(row.text, "RB");
+        assert_eq!(row.spans[0].style.fg, Some(StyleColor::Rgb(1, 2, 3)));
+        assert_eq!(row.spans[0].style.bg, None);
+        assert_eq!(row.spans[1].style.bg, Some(StyleColor::Indexed(196)));
+    }
+
+    #[test]
+    fn styled_row_renders_truecolor_pixels() {
+        let screen = Rectangle::from_coords(0, 0, 600, 400);
+        let prepared = prepare_style(&ResolvedDesktop::default(), &StdFontSource);
+        let (mut desk, id) = WindowedDesktop::with_style(screen, prepared.style);
+        desk.apply_shell_output(id, "\x1b[?25l\x1b[38;2;255;16;32;48;2;1;2;3mX");
+        let (layout, _) = desk.console_view(id).expect("console view");
+        let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &desk.style.theme);
+        let mut frame = Image::new(1, 1);
+        renderer.render(&mut frame, &desk);
+        let origin = layout.origin;
+        assert_eq!(
+            frame.pixel((origin.x + layout.cell_width - 1) as u32, origin.y as u32),
+            Px::new(1, 2, 3)
+        );
+        let mut saw_fg = false;
+        for y in origin.y..origin.y + layout.glyph_height {
+            for x in origin.x..origin.x + layout.cell_width {
+                if frame.pixel(x as u32, y as u32) == Px::new(255, 16, 32) {
+                    saw_fg = true;
+                }
+            }
+        }
+        assert!(saw_fg, "expected truecolor foreground glyph pixel");
+    }
+
+    #[test]
+    fn raw_mode_csi_line_redraws() {
+        let mut term = TermWindow { cons_raw: true, ..TermWindow::default() };
+        term.output("\x1b[?25lterm% abc");
+        assert_eq!(term.transcript.partial(), "term% abc");
+        assert!(!term.transcript.cursor_visible());
+        term.output("\r\x1b[Kterm% % ");
+        assert_eq!(term.transcript.partial(), "term% % ");
+
+        let mut transcript = Transcript::default();
+        transcript.push_raw("abc");
+        assert_eq!(transcript.cursor_col(), 3);
+        transcript.push_raw("\x1b[2D");
+        assert_eq!(transcript.cursor_col(), 1);
+        transcript.push_raw("\x1b[1C");
+        assert_eq!(transcript.cursor_col(), 2);
+        transcript.push_raw("X");
+        assert_eq!(transcript.partial(), "abX");
+        transcript.push_raw("\r");
+        assert_eq!(transcript.cursor_col(), 0);
+        transcript.push_raw("Z");
+        assert_eq!(transcript.partial(), "ZbX");
+        transcript.push_raw("\x1b[K");
+        assert_eq!(transcript.partial(), "Z");
+        transcript.push_raw("12\x1b[2G");
+        assert_eq!(transcript.cursor_col(), 1);
+        transcript.push_raw("Q");
+        assert_eq!(transcript.partial(), "ZQ2");
+        transcript.push_raw("\x1b[1K");
+        assert!(transcript.partial().chars().all(|ch| ch == ' '));
+        transcript.push_raw("\x1b[2K");
+        assert_eq!(transcript.partial(), "");
+
+        let mut lines = Transcript::default();
+        lines.push_raw("line1\nline2\nprompt");
+        assert_eq!(lines.styled_line(0).unwrap().text, "line1");
+        assert_eq!(lines.styled_line(1).unwrap().text, "line2");
+        assert_eq!(lines.partial(), "prompt");
+        assert_eq!(lines.cursor_row(), 0);
+        lines.push_raw("\x1b[2A");
+        assert_eq!(lines.cursor_row(), 2);
+        lines.push_raw("\x1b[1B");
+        assert_eq!(lines.cursor_row(), 1);
+        lines.push_raw("\x1b[3G");
+        lines.push_raw("X");
+        assert_eq!(lines.styled_line(1).unwrap().text, "liXe2");
+        assert_eq!(lines.styled_line(0).unwrap().text, "line1");
+        assert_eq!(lines.partial(), "prompt");
+        lines.push_raw("\x1b[J");
+        assert_eq!(lines.styled_line(1).unwrap().text, "liX");
+        assert_eq!(lines.partial(), "");
+        assert_eq!(lines.styled_line(0).unwrap().text, "line1");
+        lines.push_raw("\x1b[9B");
+        assert_eq!(lines.cursor_row(), 0);
+        assert!(lines.cursor_visible());
+        lines.push_raw("\x1b[?25l");
+        assert!(!lines.cursor_visible());
+        lines.push_raw("\x1b[?25h");
+        assert!(lines.cursor_visible());
+    }
+
+    #[test]
+    fn raw_mode_paste_is_bracketed_and_b1_selection_still_works() {
+        let screen = Rectangle::from_coords(0, 0, 800, 600);
+        let (mut desk, id) = WindowedDesktop::new(screen);
+        desk.apply_shell_output(id, "term% ");
+        desk.terms.get_mut(&id).unwrap().cons_raw = true;
+        *desk.snarf.lock().unwrap() = b"hello\nworld".to_vec();
+        let (layout, _) = desk.console_view(id).expect("console");
+        let origin = layout.origin;
+        let start = Point::new(origin.x + 2, origin.y + 2);
+        let end = Point::new(origin.x + 4 * layout.cell_width + 2, origin.y + 2);
+        desk.handle_logical(&LogicalSample { x: start.x, y: start.y, buttons: 1, wheel: None }, 1);
+        desk.handle_logical(&LogicalSample { x: end.x, y: end.y, buttons: 1, wheel: None }, 2);
+        desk.handle_logical(&LogicalSample { x: end.x, y: end.y, buttons: 0, wheel: None }, 3);
+        let term = desk.terms.get(&id).unwrap();
+        assert_eq!(term.shell.selected_text(term).as_deref(), Some("term"));
+        desk.terms.get_mut(&id).unwrap().shell.set_selection(None);
+
+        let _ = desk.handle_logical(&LogicalSample { x: end.x, y: end.y, buttons: 1, wheel: None }, 4);
+        let (actions, dirty) =
+            desk.handle_logical(&LogicalSample { x: end.x, y: end.y, buttons: 1 | 4, wheel: None }, 5);
+        assert!(dirty);
+        assert_eq!(
+            actions,
+            vec![DesktopAction::SendInput {
+                win_id: id,
+                data: "\x1b[200~hello\nworld\x1b[201~".into()
+            }]
+        );
+        assert_eq!(desk.terms[&id].editor.text(), "");
+    }
+
+    #[test]
+    fn shell_env_sets_truecolor_only_when_enabled() {
+        let mut color = Command::new("rc");
+        apply_shell_env(&mut color, true);
+        let envs: Vec<(String, Option<String>)> = color
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("TERM".into(), Some("r9-rio".into()))));
+        assert!(envs.contains(&("COLORTERM".into(), Some("truecolor".into()))));
+
+        let mut plain = Command::new("rc");
+        apply_shell_env(&mut plain, false);
+        assert_eq!(plain.get_envs().count(), 0);
     }
 }
