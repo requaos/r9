@@ -18,9 +18,9 @@ use r9_nixcfg::schema::{
     BootRootSpec, BootSwapSpec, ChatSpec, CpuRole, CrlsyncSpec, DesktopBarSpec, DesktopFbconsSpec,
     DesktopPlumberSpec, DesktopRole, DiscoverSpec, DmzRoles, EnrollsrvSpec, EnrollmentMethod,
     FactotumSpec, FactotumVaultVersion, FossilRole, GitSpec, GpuRole, JoinSpec, MigrationMode,
-    MigrationSpec, NodeSpec, ProgramsSpec, R9SlRole, RbacSpec, RoadsSpec, SecuritySpec,
-    ServiceRoles, ToolchainSpec, UnlockPolicy, UpasImapSpec, UpasSpec, UsersSpec, VentiRole,
-    WebfsSpec,
+    MigrationSpec, NodeSpec, ProgramsSpec, R9SlRole, RbacSpec, RcSpec, RoadsSpec, SecuritySpec,
+    ServiceRoles, StarshipSpec, ToolchainSpec, UnlockPolicy, UpasImapSpec, UpasSpec, UsersSpec,
+    VentiRole, WebfsSpec,
 };
 use r9_nixcfg::{
     EvaluatedGeneration, MemoryLoader, NixValue, StdFsLoader, emit_configuration_nix,
@@ -598,6 +598,7 @@ impl WizardCore {
             chat: false,
             r9sl: self.roles.r9sl,
             git: true,
+            starship: false,
             user_packages: Vec::new(),
         };
         let mut system_packages: Vec<String> =
@@ -753,6 +754,8 @@ impl WizardCore {
                     vendor_dir: "/sys/src/r9/vendor".to_owned(),
                     pipe_proc_macros: true,
                 },
+                rc: RcSpec::default(),
+                starship: StarshipSpec::default(),
             },
             users: UsersSpec { principals: BTreeMap::new(), users: BTreeMap::new() },
             services: ServiceRoles {
