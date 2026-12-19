@@ -6,8 +6,8 @@
 # lib/rustlib/aarch64-unknown-r9), the native r9 rust-lld, the libstd_r9 user
 # linker script, the cross-built native r9-build driver and a staged
 # multi-crate workspace: a feature-gated library crate, a proc-macro crate
-# (both a --crate-type proc-macro metadata invocation and a static ELF64
-# server binary invoked with --cfg r9_procmacro_srv), and a binary crate.
+# (--crate-type proc-macro linked into a static ELF64 libr9mac.r9pm server
+# with its libr9mac.rmeta sidecar), and a binary crate.
 # From rc it runs:
 #   /tmp/r9-build --manifest-path .../Cargo.toml --package app --features extras \
 #       --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot \
@@ -196,13 +196,8 @@ install -m 0755 "$R9_RUST_LLD" "$ROOTFS/arm64/r9/rust-lld"
 install -m 0644 "$R9_LDSCRIPT" "$ROOTFS/arm64/r9/aarch64-r9-user.ld"
 
 # Staged multi-crate workspace: feature-gated library, static proc-macro
-# crate (metadata + pipe server) and binary crate using both.
-#
-# Known toolchain prerequisite for the proc-macro stage: the built-in
-# aarch64-unknown-r9 target currently leaves dynamic_linking=false (so rustc
-# drops `--crate-type proc-macro`) and the Stage-0B sysroot does not install
-# a libproc_macro crate.  This gate refuses to fake a pass while those are
-# missing; it stops with rustc's diagnostic at the proc-macro metadata step.
+# crate (compiled by the integrated rustc patch to libr9mac.r9pm + its
+# libr9mac.rmeta sidecar) and binary crate using both.
 WS="$ROOTFS/arm64/r9/r9build-ws"
 mkdir -p "$WS/base-lib/src" "$WS/r9mac/src" "$WS/app/src"
 cat > "$WS/Cargo.toml" <<'EOF'
@@ -241,101 +236,13 @@ edition = "2021"
 proc-macro = true
 EOF
 cat > "$WS/r9mac/src/lib.rs" <<'EOF'
-#[cfg(not(r9_procmacro_srv))]
 extern crate proc_macro;
 
-#[cfg(not(r9_procmacro_srv))]
+use proc_macro::TokenStream;
+
 #[proc_macro]
-pub fn answer(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    proc_macro::TokenStream::new()
-}
-
-#[cfg(r9_procmacro_srv)]
-fn main() {
-    use std::io::{Read, Write};
-
-    const MAX_FRAME: usize = 1 << 20;
-
-    fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
-        let end = pos.checked_add(4)?;
-        let bytes = buf.get(*pos..end)?;
-        *pos = end;
-        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn read_str(buf: &[u8], pos: &mut usize) -> Option<String> {
-        let len = read_u32(buf, pos)? as usize;
-        let end = pos.checked_add(len)?;
-        let bytes = buf.get(*pos..end)?;
-        *pos = end;
-        String::from_utf8(bytes.to_vec()).ok()
-    }
-
-    fn push_str(out: &mut Vec<u8>, value: &str) {
-        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
-        out.extend_from_slice(value.as_bytes());
-    }
-
-    fn write_frame(stdout: &mut std::io::Stdout, payload: &[u8]) {
-        stdout.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
-        stdout.write_all(payload).unwrap();
-        stdout.flush().unwrap();
-    }
-
-    let mut stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    loop {
-        let mut header = [0u8; 4];
-        if stdin.read_exact(&mut header).is_err() {
-            return;
-        }
-        let len = u32::from_be_bytes(header) as usize;
-        if len > MAX_FRAME {
-            std::process::exit(2);
-        }
-        let mut payload = vec![0u8; len];
-        if stdin.read_exact(&mut payload).is_err() {
-            std::process::exit(2);
-        }
-        let mut out = Vec::new();
-        match payload.first().copied() {
-            Some(1) => {
-                out.push(1);
-                out.extend_from_slice(&1u16.to_be_bytes());
-                push_str(&mut out, "r9-build-live/r9mac");
-            }
-            Some(2) => {
-                out.push(2);
-                out.extend_from_slice(&1u32.to_be_bytes());
-                push_str(&mut out, "answer");
-                out.push(3);
-            }
-            Some(5) => {
-                let mut pos = 1;
-                let name = read_str(&payload, &mut pos).unwrap_or_default();
-                let _input = read_str(&payload, &mut pos).unwrap_or_default();
-                if name == "answer" {
-                    out.push(3);
-                    push_str(&mut out, "40 + 2");
-                } else {
-                    out.push(4);
-                    out.push(1);
-                    push_str(&mut out, "unknown macro");
-                }
-            }
-            Some(6) => {
-                out.push(5);
-                write_frame(&mut stdout, &out);
-                return;
-            }
-            _ => {
-                out.push(4);
-                out.push(2);
-                push_str(&mut out, "unsupported request");
-            }
-        }
-        write_frame(&mut stdout, &out);
-    }
+pub fn answer(_input: TokenStream) -> TokenStream {
+    "40 + 2".parse().expect("answer! output parses")
 }
 EOF
 cat > "$WS/app/Cargo.toml" <<'EOF'

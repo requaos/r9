@@ -484,17 +484,12 @@ proc-macro = true
     write(
         &root.join("mac/src/lib.rs"),
         r#"
-#[cfg(not(r9_procmacro_srv))]
 extern crate proc_macro;
 
-#[cfg(not(r9_procmacro_srv))]
 #[proc_macro]
 pub fn answer(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     proc_macro::TokenStream::new()
 }
-
-#[cfg(r9_procmacro_srv)]
-fn main() {}
 "#,
     );
     write(
@@ -565,9 +560,9 @@ fn main() {
         assert!(plan.contains("--crate-type rlib"), "{plan}");
         assert!(plan.contains("--emit=metadata=-,obj"), "{plan}");
         assert!(plan.contains("feature=\"extra\""), "{plan}");
-        assert!(plan.contains("--cfg r9_procmacro_srv"), "{plan}");
-        assert!(plan.contains("proc-macro/mac.rmeta"), "{plan}");
-        assert!(plan.contains("proc-macro/mac.r9pm"), "{plan}");
+        assert!(!plan.contains("r9_procmacro_srv"), "{plan}");
+        assert!(plan.contains("proc-macro/libmac.rmeta"), "{plan}");
+        assert!(plan.contains("proc-macro/libmac.r9pm"), "{plan}");
         assert!(!plan.contains("-Z r9-proc-macro-srv"), "{plan}");
         assert!(plan.contains("-Clinker=rust-lld"), "{plan}");
         assert!(plan.contains("-Clinker-flavor=gnu-lld"), "{plan}");
@@ -575,35 +570,24 @@ fn main() {
         assert!(plan.contains("-Clink-arg=-zmax-page-size=4096"), "{plan}");
         assert!(plan.contains("-Clink-arg=-znoexecstack"), "{plan}");
 
-        let meta_line = plan
+        let pm_line = plan
             .lines()
             .find(|line| {
                 line.starts_with('+')
                     && line.contains("--crate-name mac")
                     && line.contains("--crate-type proc-macro")
             })
-            .unwrap_or_else(|| panic!("missing proc-macro metadata invocation:\n{plan}"));
-        assert!(meta_line.contains("--emit=metadata"), "{meta_line}");
-        assert!(!meta_line.contains("-Clinker"), "metadata step must not link:\n{meta_line}");
-        let srv_line = plan
-            .lines()
-            .find(|line| {
-                line.starts_with('+')
-                    && line.contains("--crate-name mac")
-                    && line.contains("--crate-type bin")
-            })
-            .unwrap_or_else(|| panic!("missing proc-macro server invocation:\n{plan}"));
-        assert!(srv_line.contains("--cfg r9_procmacro_srv"), "{srv_line}");
-        assert!(srv_line.contains("-Clinker=rust-lld"), "{srv_line}");
-        assert!(plan.contains("proc-macro/mac.rmeta"), "{plan}");
-        assert!(plan.contains("proc-macro/mac.r9pm"), "{plan}");
+            .unwrap_or_else(|| panic!("missing proc-macro invocation:\n{plan}"));
+        assert!(pm_line.contains("--emit=dep-info,link"), "{pm_line}");
+        assert!(pm_line.contains("-Clinker=rust-lld"), "{pm_line}");
+        assert!(pm_line.contains("-Clinker-flavor=gnu-lld"), "{pm_line}");
         let app_line = plan
             .lines()
             .find(|line| line.starts_with('+') && line.contains("--crate-name app"))
             .unwrap_or_else(|| panic!("missing app invocation:\n{plan}"));
         assert!(
-            app_line.contains("proc-macro/mac.rmeta"),
-            "app --extern must point at the proc-macro rmeta:\n{app_line}"
+            app_line.contains("proc-macro/libmac.r9pm"),
+            "app --extern must point at the r9 proc-macro server:\n{app_line}"
         );
         assert!(!app_line.contains("-Z r9-proc-macro-srv"), "no pseudo -Z flag:\n{app_line}");
         let base_pos = plan.find("base-lib@0.1.0 [lib:base_lib]").unwrap();
@@ -615,8 +599,8 @@ fn main() {
         assert_success(&rsp, &format!("r9 rsp dry-run {arch}"));
         let rsp_plan = stdout(&rsp);
         assert!(rsp_plan.contains("@"), "{rsp_plan}");
-        assert!(rsp_plan.contains("proc-macro/mac.rmeta"), "{rsp_plan}");
-        assert!(rsp_plan.contains("proc-macro/mac.r9pm"), "{rsp_plan}");
+        assert!(rsp_plan.contains("proc-macro/libmac.rmeta"), "{rsp_plan}");
+        assert!(rsp_plan.contains("proc-macro/libmac.r9pm"), "{rsp_plan}");
     }
 }
 
@@ -771,7 +755,10 @@ case "$emit" in
         printf 'object' > "$out_dir/$crate_name.o"
         ;;
     *link*)
-        if [ "$crate_type" = "bin" ]; then
+        if [ "$crate_type" = "proc-macro" ]; then
+            printf 'bin' > "$out_dir/lib$crate_name.r9pm"
+            printf 'rmeta' > "$out_dir/lib$crate_name.rmeta"
+        elif [ "$crate_type" = "bin" ]; then
             printf 'bin' > "$out_dir/$crate_name"
         fi
         ;;
@@ -814,8 +801,8 @@ esac
     let rlib = out.join("dev/deps/libbase_lib.rlib");
     assert!(rlib.is_file(), "missing {}", rlib.display());
     assert!(fs::read(&rlib).unwrap().starts_with(b"!<arch>\n"));
-    let rmeta = out.join("dev/proc-macro/mac.rmeta");
-    let r9pm = out.join("dev/proc-macro/mac.r9pm");
+    let rmeta = out.join("dev/proc-macro/libmac.rmeta");
+    let r9pm = out.join("dev/proc-macro/libmac.r9pm");
     assert!(rmeta.is_file(), "missing {}", rmeta.display());
     assert!(r9pm.is_file(), "missing {}", r9pm.display());
     assert_eq!(fs::read_to_string(&rmeta).unwrap(), "rmeta");

@@ -79,8 +79,7 @@ impl Default for BuildOptions {
 pub enum PlanRole {
     Primary,
     R9Library,
-    ProcMacroMetadata,
-    ProcMacroServer,
+    R9ProcMacro,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +91,7 @@ pub struct CommandPlan {
     pub response_file: Option<PathBuf>,
     pub output: PathBuf,
     pub rustc_output: PathBuf,
+    pub extra_outputs: Vec<PathBuf>,
     pub stdout_capture: Option<PathBuf>,
     pub archive_dir: Option<PathBuf>,
     pub linker: Option<String>,
@@ -512,14 +512,26 @@ pub fn run(options: &BuildOptions) -> Result<BuildReport, BuildError> {
                     })?;
                 }
             }
-            let meta = fs::metadata(&plan.output)
-                .map_err(|e| BuildError(format!("stat {}: {e}", plan.output.display())))?;
-            let digest = blake3::to_hex(&hash_file(&plan.output)?);
-            output_records.push(OutputRecord {
-                path: plan.output.clone(),
-                blake3: digest,
-                size: meta.len(),
-            });
+            for (path, output) in plan_output_paths(plan)
+                .into_iter()
+                .zip(std::iter::once(&plan.output).chain(plan.extra_outputs.iter()))
+            {
+                if !path.is_file() {
+                    return fail(format!(
+                        "rustc succeeded for {} but did not produce {}",
+                        unit_id,
+                        path.display()
+                    ));
+                }
+                let meta = fs::metadata(path)
+                    .map_err(|e| BuildError(format!("stat {}: {e}", path.display())))?;
+                let digest = blake3::to_hex(&hash_file(path)?);
+                output_records.push(OutputRecord {
+                    path: output.clone(),
+                    blake3: digest,
+                    size: meta.len(),
+                });
+            }
         }
         let record = UnitRecord { fingerprint, outputs: output_records };
         write_record(&cache_path, &unit_id, &record)?;
@@ -579,7 +591,7 @@ fn compute_outputs(
             TargetKind::Lib => deps_dir.join(format!("lib{}.rlib", unit.target.crate_name)),
             TargetKind::ProcMacro => {
                 if is_r9 {
-                    proc_macro_dir.join(format!("{}.rmeta", unit.target.crate_name))
+                    proc_macro_dir.join(format!("lib{}.r9pm", unit.target.crate_name))
                 } else {
                     deps_dir.join(host_dylib_name(&unit.target.crate_name))
                 }
@@ -667,7 +679,6 @@ fn build_plans(
         let make_plan = |role: PlanRole,
                          crate_type: &str,
                          emit: &str,
-                         srv_cfg: bool,
                          link_step: bool,
                          out_dir: &Path,
                          output: PathBuf,
@@ -691,17 +702,10 @@ fn build_plans(
                 args.push(sysroot.display().to_string());
             }
             for flag in cfg.profile_flags {
-                if unit.id.kind == TargetKind::ProcMacro
-                    && role != PlanRole::ProcMacroServer
-                    && flag.starts_with("-Cpanic=")
-                {
+                if unit.id.kind == TargetKind::ProcMacro && flag.starts_with("-Cpanic=") {
                     continue;
                 }
                 args.push(flag.clone());
-            }
-            if srv_cfg {
-                args.push("--cfg".to_string());
-                args.push("r9_procmacro_srv".to_string());
             }
             for cfg_value in cfg.cfgs {
                 args.push("--cfg".to_string());
@@ -756,6 +760,7 @@ fn build_plans(
                 response_file: if use_rsp { Some(rsp_path) } else { None },
                 output,
                 rustc_output,
+                extra_outputs: Vec::new(),
                 stdout_capture: None,
                 archive_dir: None,
                 linker,
@@ -777,7 +782,6 @@ fn build_plans(
                     "rlib",
                     "metadata=-,obj",
                     false,
-                    false,
                     &obj_dir,
                     output.clone(),
                     output,
@@ -793,7 +797,6 @@ fn build_plans(
                     "rlib",
                     "dep-info,link",
                     false,
-                    false,
                     cfg.deps_dir,
                     output.clone(),
                     output,
@@ -805,7 +808,6 @@ fn build_plans(
                     PlanRole::Primary,
                     "proc-macro",
                     "dep-info,link",
-                    false,
                     true,
                     cfg.deps_dir,
                     output.clone(),
@@ -816,33 +818,20 @@ fn build_plans(
             (TargetKind::ProcMacro, true) => {
                 let crate_name = &unit.target.crate_name;
                 let pm_dir = proc_macro_out_dir(&output);
-                let meta_output = output.clone();
-                let mut meta_plan = make_plan(
-                    PlanRole::ProcMacroMetadata,
+                let r9pm = pm_dir.join(format!("lib{crate_name}.r9pm"));
+                let rmeta = pm_dir.join(format!("lib{crate_name}.rmeta"));
+                let mut plan = make_plan(
+                    PlanRole::R9ProcMacro,
                     "proc-macro",
-                    "metadata=-",
-                    false,
-                    false,
-                    &pm_dir,
-                    meta_output.clone(),
-                    meta_output.clone(),
-                    "pm-meta",
-                );
-                meta_plan.stdout_capture = Some(meta_output);
-                plans.push(meta_plan);
-                let srv_output = pm_dir.join(format!("{crate_name}.r9pm"));
-                let srv_rustc = pm_dir.join(crate_name);
-                plans.push(make_plan(
-                    PlanRole::ProcMacroServer,
-                    "bin",
                     "dep-info,link",
                     true,
-                    true,
                     &pm_dir,
-                    srv_output,
-                    srv_rustc,
-                    "pm-srv",
-                ));
+                    r9pm.clone(),
+                    r9pm,
+                    "pm",
+                );
+                plan.extra_outputs.push(rmeta);
+                plans.push(plan);
             }
             (TargetKind::Bin, _) => {
                 let dir = output.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -851,7 +840,6 @@ fn build_plans(
                     PlanRole::Primary,
                     "bin",
                     "dep-info,link",
-                    false,
                     true,
                     &dir,
                     output,
@@ -996,13 +984,15 @@ fn print_plan(
             let role = match plan.role {
                 PlanRole::Primary => None,
                 PlanRole::R9Library => Some("r9 library metadata + objects -> archive"),
-                PlanRole::ProcMacroMetadata => Some("proc-macro metadata"),
-                PlanRole::ProcMacroServer => Some("proc-macro static server"),
+                PlanRole::R9ProcMacro => Some("r9 proc-macro static server + metadata"),
             };
             if let Some(role) = role {
                 println!("#   step: {role}");
             }
             println!("#   output: {}", plan.output.display());
+            for extra in &plan.extra_outputs {
+                println!("#   sidecar: {}", extra.display());
+            }
             if let Some(linker) = &plan.linker {
                 println!("#   linker: {linker} -flavor gnu");
             }
@@ -1168,20 +1158,28 @@ struct UnitRecord {
     outputs: Vec<OutputRecord>,
 }
 
+fn plan_output_paths(plan: &CommandPlan) -> Vec<&Path> {
+    let mut paths = Vec::with_capacity(1 + plan.extra_outputs.len());
+    paths.push(plan.output.as_path());
+    paths.extend(plan.extra_outputs.iter().map(PathBuf::as_path));
+    paths
+}
+
 fn record_matches(record: &UnitRecord, steps: &[CommandPlan]) -> Result<bool, BuildError> {
-    if record.outputs.len() != steps.len() {
+    let expected: Vec<&Path> = steps.iter().flat_map(|step| plan_output_paths(step)).collect();
+    if record.outputs.len() != expected.len() {
         return Ok(false);
     }
-    for (step, output) in steps.iter().zip(record.outputs.iter()) {
-        if output.path != step.output || !step.output.is_file() {
+    for (path, output) in expected.iter().zip(record.outputs.iter()) {
+        if output.path != *path || !path.is_file() {
             return Ok(false);
         }
-        let meta = fs::metadata(&step.output)
-            .map_err(|e| BuildError(format!("stat {}: {e}", step.output.display())))?;
+        let meta =
+            fs::metadata(path).map_err(|e| BuildError(format!("stat {}: {e}", path.display())))?;
         if meta.len() != output.size {
             return Ok(false);
         }
-        let digest = blake3::to_hex(&hash_file(&step.output)?);
+        let digest = blake3::to_hex(&hash_file(path)?);
         if digest != output.blake3 {
             return Ok(false);
         }
@@ -1265,6 +1263,9 @@ fn compute_fingerprint(
         feed_str(&mut hasher, "step");
         feed_str(&mut hasher, &plan.program);
         feed_str(&mut hasher, &plan.output.display().to_string());
+        for extra in &plan.extra_outputs {
+            feed_str(&mut hasher, &extra.display().to_string());
+        }
         for arg in &plan.args {
             feed_str(&mut hasher, arg);
         }

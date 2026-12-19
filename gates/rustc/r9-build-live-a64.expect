@@ -108,9 +108,11 @@ log_file
 set fh [open $env(R9_R9BUILD_LOG) r]
 set whole [read $fh]
 close $fh
-foreach need {"--crate-type proc-macro" "--crate-type bin" "--cfg r9_procmacro_srv" \
-             "proc-macro/r9mac.rmeta" "proc-macro/r9mac.r9pm" "--cfg 'feature=\"extra\"'" \
-             "-Clinker=/tmp/rust-lld" "-Clink-arg=-T/tmp/aarch64-r9-user.ld"} {
+foreach need {"--crate-type proc-macro" "--crate-type bin" \
+             "proc-macro/libr9mac.rmeta" "proc-macro/libr9mac.r9pm" \
+             "--extern r9mac=/tmp/out/dev/proc-macro/libr9mac.r9pm" \
+             "--cfg 'feature=\"extra\"'" "-Clinker=/tmp/rust-lld" \
+             "-Clink-arg=-T/tmp/aarch64-r9-user.ld"} {
     if {![string match "*$need*" $whole]} {
         stop "whole-capture scan missing '$need'"
     }
