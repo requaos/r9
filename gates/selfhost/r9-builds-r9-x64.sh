@@ -734,7 +734,7 @@ locks = {
 }
 needed = set()
 for label, starts in [
-    ('root', ['aarch64', 'x86_64', 'port', 'crypto', 'ds', 'venti', 'fossil']),
+    ('root', ['x86_64', 'port', 'crypto', 'ds', 'venti', 'fossil']),
     ('fossilsrv', ['fossilsrv']),
     ('rio', ['rio']),
 ]:
@@ -897,6 +897,66 @@ if dirs:
 PY
 }
 
+prune_kernel_workspace() {
+	local root=$1 arch=$2
+	python3 - "$root" "$arch" <<'PY'
+import collections, os, re, sys
+root, arch = sys.argv[1:3]
+members = [arch, 'port', 'crypto', 'ds', 'venti', 'fossil']
+manifest = os.path.join(root, 'Cargo.toml')
+text = open(manifest).read()
+old = 'members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "crypto", "ds", "venti", "fossil"]'
+new = 'members = [' + ', '.join(f'"{m}"' for m in members) + ']'
+if old not in text:
+    sys.exit(f'{manifest}: unexpected workspace members line')
+open(manifest, 'w').write(text.replace(old, new, 1))
+
+lock = os.path.join(root, 'Cargo.lock')
+text = open(lock).read()
+header, *blocks = text.split('[[package]]')
+pkgs, order, byname = {}, [], collections.defaultdict(list)
+for block in blocks:
+    mn = re.search(r'^name = "([^"]+)"', block, re.M)
+    mv = re.search(r'^version = "([^"]+)"', block, re.M)
+    if not (mn and mv):
+        sys.exit(f'{lock}: package block without name/version')
+    key = (mn.group(1), mv.group(1))
+    order.append(key)
+    byname[key[0]].append(key[1])
+    deps = []
+    if 'dependencies = [' in block:
+        chunk = block.split('dependencies = [', 1)[1].split(']', 1)[0]
+        for line in chunk.splitlines():
+            line = line.strip()
+            if not line.startswith('"'):
+                continue
+            parts = line.strip('", ').split()
+            deps.append((parts[0], None if len(parts) == 1 else parts[1]))
+    pkgs[key] = (block, deps)
+
+def resolve(n, v):
+    if v is not None:
+        if (n, v) not in pkgs:
+            sys.exit(f'{lock}: missing edge {n} {v}')
+        return (n, v)
+    vs = byname.get(n, [])
+    if len(vs) != 1:
+        sys.exit(f'{lock}: ambiguous edge {n}: {vs}')
+    return (n, vs[0])
+
+seen, stack = set(), [(m, None) for m in members]
+while stack:
+    key = resolve(*stack.pop())
+    if key in seen:
+        continue
+    seen.add(key)
+    for dep in pkgs[key][1]:
+        stack.append(dep)
+open(lock, 'w').write(header + ''.join('[[package]]' + pkgs[k][0] for k in order if k in seen))
+print(f'kernel workspace: {len(seen)} lock packages for {", ".join(members)}')
+PY
+}
+
 assemble_stage() {
 	local stage=$1
 	rm -rf "$stage"
@@ -980,18 +1040,9 @@ assemble_stage() {
 		xtask/Cargo.toml xtask/Cargo.lock xtask/src \
 		Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml ) \
 		| tar -x -C "$stage/sys/src/r9"
-	# Cargo probes every workspace member's default-target even when excluded;
-	# the r9 LLVM has only AArch64/X86 backends, so point riscv64 at X86_64.
-	python3 - "$stage/sys/src/r9/riscv64/Cargo.toml" <<'PY'
-import sys
-p = sys.argv[1]
-text = open(p).read()
-old = 'default-target = "riscv64gc-unknown-none-elf"'
-new = 'default-target = "x86_64-unknown-none"'
-if old not in text:
-    sys.exit(f"{p}: unexpected riscv64 default-target")
-open(p, 'w').write(text.replace(old, new, 1))
-PY
+	# Cargo resolves every workspace member even when excluded, so keep only
+	# the members this guest builds and prune its lock to match.
+	prune_kernel_workspace "$stage/sys/src/r9" x86_64
 	prepare_vendor "$stage/sys/src/r9/vendor-crates"
 
 	cat >> "$stage/sys/src/r9/.cargo/config.toml" <<'CFG'
