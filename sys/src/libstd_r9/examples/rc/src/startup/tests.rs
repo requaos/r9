@@ -2,10 +2,11 @@
 //! interactive loop.
 
 use super::*;
-use crate::harness::{run_with, session};
+use crate::ast::Ast;
+use crate::harness::{parse as parse_script, run_with, session};
 use crate::interp::Flags;
 use crate::sys::{Fd, STDERR};
-use crate::word::Env;
+use crate::word::{Env, Vars};
 
 fn args(words: &[&str]) -> Vec<Vec<u8>> {
     words.iter().map(|word| word.as_bytes().to_vec()).collect()
@@ -314,6 +315,65 @@ fn the_interactive_loop_waits_for_an_unclosed_construct() {
     );
     assert_eq!(flow, Flow::Ok);
     assert_eq!(log.borrow().forks.len(), 1, "all three lines made one command");
+}
+
+struct StepClock {
+    step: u64,
+    now: u64,
+}
+
+impl crate::prompt::Clock for StepClock {
+    fn now_ms(&mut self) -> u64 {
+        let value = self.now;
+        self.now += self.step;
+        value
+    }
+}
+
+#[test]
+fn fn_prompt_runs_before_primary_prompts_and_sets_cmd_ms() {
+    let mut clock = StepClock { step: 5, now: 0 };
+    let (flow, log, store) = session(
+        Flags { i: true, ..Flags::default() },
+        |log, store| {
+            store.set(b"status", vec![b"keep".to_vec()]);
+            store.set(b"prompt", vec![b"old> ".to_vec(), b"..> ".to_vec()]);
+            let body = parse_script(
+                "count=($count x); seen=($seen $r9_cmd_ms); prompt='hook> '; status=clobbered",
+            );
+            store.define_function(b"prompt", Some(Ast::Brace(body[0].clone())));
+            log.reads.insert(3, b"echo hi\n".to_vec());
+        },
+        |interp| interactive_with_clock(interp, Fd(3), b"#d/0", &mut clock),
+    );
+    assert_eq!(flow, Flow::Ok);
+    assert_eq!(log.borrow().stderr(), b"hook> hook> ".to_vec());
+    assert_eq!(store.get(b"count").len(), 2, "one call per primary prompt");
+    assert_eq!(store.get(b"seen"), vec![b"0".to_vec(), b"5".to_vec()]);
+    assert_eq!(store.get(b"status"), vec![b"keep".to_vec()], "$status is preserved");
+    assert_eq!(store.get(b"r9_cmd_ms"), vec![b"5".to_vec()]);
+}
+
+#[test]
+fn fn_prompt_is_not_run_for_continuation_lines() {
+    let mut clock = StepClock { step: 1, now: 0 };
+    let (flow, log, store) = session(
+        Flags { i: true, ..Flags::default() },
+        |log, store| {
+            store.set(b"prompt", vec![b"old> ".to_vec(), b"..> ".to_vec()]);
+            let body = parse_script("count=($count x); prompt=('hook> ' '..> ')");
+            store.define_function(b"prompt", Some(Ast::Brace(body[0].clone())));
+            log.reads.insert(3, b"if(~ a a){\necho hi\n}\n".to_vec());
+        },
+        |interp| interactive_with_clock(interp, Fd(3), b"#d/0", &mut clock),
+    );
+    assert_eq!(flow, Flow::Ok);
+    assert_eq!(
+        log.borrow().stderr(),
+        b"hook> ..> ..> hook> ".to_vec(),
+        "continuation lines keep $prompt(2) and skip fn prompt; EOF prompts primary"
+    );
+    assert_eq!(store.get(b"count").len(), 2);
 }
 
 #[test]

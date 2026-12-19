@@ -12,6 +12,7 @@ use r9_cmdlib::quote_rc_bytes;
 use crate::interp::{Flags, Flow, Interp};
 use crate::lex::{Bytes, Hooks};
 use crate::parse::{ParseError, Parser};
+use crate::prompt::{self, Clock, SystemClock};
 use crate::sys::{Fd, STDERR, Sys};
 use crate::word::Vars;
 
@@ -153,16 +154,34 @@ pub fn isatty<S: Sys>(sys: &mut S, fd: Fd) -> bool {
 /// line, parse it, run it; EOF returns, an interrupt re-prompts.  A
 /// construct the line leaves open reads another line.
 pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file: &[u8]) -> Flow {
+    let mut clock = SystemClock::new();
+    interactive_with_clock(interp, fd, file, &mut clock)
+}
+
+/// [`interactive`] with an injected monotonic clock for `$r9_cmd_ms`.
+pub fn interactive_with_clock<S: Sys, V: Vars, C: Clock>(
+    interp: &mut Interp<'_, S, V>,
+    fd: Fd,
+    file: &[u8],
+    clock: &mut C,
+) -> Flow {
     let prompts = interp.vars().get(b"prompt");
-    let first = prompts.first().cloned().unwrap_or_else(|| b"% ".to_vec());
-    let later = prompts.get(1).cloned().unwrap_or_else(|| first.clone());
+    let mut first = prompts.first().cloned().unwrap_or_else(|| b"% ".to_vec());
+    let mut later = prompts.get(1).cloned().unwrap_or_else(|| first.clone());
     let echo = Rc::new(RefCell::new(Vec::new()));
     let mut buffer: Vec<u8> = Vec::new();
     // Xrdcmds sets promptstr to $prompt's first word at the start of every
     // command (exec.c:955-963); pprompt advances it to the second while a
     // construct still wants lines (lex.c:99-114).
     let mut continuing = false;
+    let mut last_cmd_ms = 0u64;
     loop {
+        if !continuing && prompt::has_prompt_function(interp) {
+            prompt::invoke_prompt_function(interp, last_cmd_ms);
+            let refreshed = interp.vars().get(b"prompt");
+            first = refreshed.first().cloned().unwrap_or_else(|| b"% ".to_vec());
+            later = refreshed.get(1).cloned().unwrap_or_else(|| first.clone());
+        }
         let prompt = if continuing { &later } else { &first };
         write(interp, prompt);
 
@@ -216,9 +235,11 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
             Ok(lines) => {
                 buffer.clear();
                 continuing = false;
+                let started = clock.now_ms();
                 for line in &lines {
                     interp.run_lines(std::slice::from_ref(line));
                 }
+                last_cmd_ms = clock.now_ms().saturating_sub(started);
                 if eof {
                     return Flow::Ok;
                 }

@@ -30,6 +30,7 @@ pub mod here;
 pub mod interp;
 pub mod lex;
 pub mod parse;
+pub mod prompt;
 pub mod startup;
 pub mod sys;
 pub mod token;

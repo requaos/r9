@@ -851,6 +851,13 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         Flow::Ok
     }
 
+    /// Run a named shell function in this process, with `star` as `$*`.
+    /// `None` when the function is not defined (`Xfn`/`Xexec` lookup).
+    pub fn call_named_function(&mut self, name: &[u8], star: Vec<Vec<u8>>) -> Option<Flow> {
+        let body = self.state.vars.function(name).cloned()?;
+        Some(self.call_function(body, star))
+    }
+
     /// `execfunc` (`simple.c:108-120`): the current process, `$*` saved
     /// and restored.
     fn call_function(&mut self, body: Ast, star: Vec<Vec<u8>>) -> Flow {
