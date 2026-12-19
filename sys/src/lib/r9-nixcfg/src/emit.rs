@@ -9,7 +9,9 @@ use rowan::ast::AstNode;
 
 use crate::error::{NixCfgError, SourceSpan};
 use crate::parser::compute_line_starts;
-use crate::schema::{AuthorityMode, DesktopRole, NodeSpec, desktop_customization_leaves};
+use crate::schema::{
+    Arch, AuthorityMode, DesktopRole, Ipv4Config, NodeSpec, desktop_customization_leaves,
+};
 use crate::value::NixValue;
 
 /// Formats a concrete `NixValue` as deterministic Nix syntax.
@@ -68,7 +70,7 @@ pub fn format_nix_value(value: &NixValue, indent: usize) -> String {
 
 /// Emits a clean, human-readable `/cfg/r9/configuration.nix`.
 pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(4096);
     let banner = if spec.authority.enable {
         match spec.authority.mode {
             AuthorityMode::CompanySeed => "Scenario 1A: Company Seed Domain Authority",
@@ -91,12 +93,55 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         escape_nix_string(&spec.domain),
     ));
 
+    if !spec.interfaces.is_empty() {
+        let mut map = BTreeMap::new();
+        for (name, iface) in &spec.interfaces {
+            let ipv4 = match &iface.ipv4 {
+                Ipv4Config::Mode(mode) => NixValue::Str(mode.clone()),
+                Ipv4Config::Cidr { address, gateway } => nv_attrs(vec![
+                    ("address", NixValue::Str(address.clone())),
+                    ("gateway", opt_nv_str(gateway)),
+                ]),
+            };
+            let mut fields = vec![
+                ("mac", opt_nv_str(&iface.mac)),
+                ("ipv4", ipv4),
+                ("ipv6LinkLocal", NixValue::Bool(iface.ipv6_link_local)),
+                ("meshRole", NixValue::Str(iface.mesh_role.clone())),
+            ];
+            fields.sort_by_key(|(key, _)| *key);
+            map.insert(name.clone(), nv_annotated(nv_attrs(fields)));
+        }
+        out.push_str(&format!(
+            "  networking.interfaces = {};\n",
+            format_nix_value(&NixValue::Attrs(map), 1)
+        ));
+    }
+    if !spec.nameservers.is_empty() {
+        out.push_str(&format!("  networking.nameservers = {};\n", string_list(&spec.nameservers)));
+    }
+    if spec.dhcp_enable {
+        out.push_str("  networking.dhcp.enable = true;\n");
+    }
+    if !spec.ipv6_slaac {
+        out.push_str("  networking.ipv6.slaac = false;\n");
+    }
+    if !spec.ndb_extra_lines.is_empty() {
+        out.push_str(&format!(
+            "  networking.ndb.extraLines = {};\n",
+            string_list(&spec.ndb_extra_lines)
+        ));
+    }
+
     out.push_str(&format!("  system.arch = {};\n", escape_nix_string(spec.arch.as_str())));
     if let Some(rootfs_score) = &spec.rootfs_score {
         out.push_str(&format!("  system.rootfsScore = {};\n", escape_nix_string(rootfs_score)));
     }
     if spec.auto_upgrade {
         out.push_str("  system.autoUpgrade.enable = true;\n");
+    }
+    if spec.auto_upgrade_allow_reboot {
+        out.push_str("  system.autoUpgrade.allowReboot = true;\n");
     }
     if !spec.require_no_legacy {
         out.push_str("  networking.requireNoLegacy = false;\n");
@@ -113,6 +158,102 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     ));
     if !spec.kernel_params.is_empty() {
         out.push_str(&format!("  boot.kernelParams = {};\n", string_list(&spec.kernel_params)));
+    }
+    if spec.boot_loader.partition != "/dev/sdC0/9fat" {
+        out.push_str(&format!(
+            "  boot.loader.partition = {};\n",
+            escape_nix_string(&spec.boot_loader.partition)
+        ));
+    }
+    if spec.boot_loader.max_generations != 10 {
+        out.push_str(&format!(
+            "  boot.loader.maxGenerations = {};\n",
+            spec.boot_loader.max_generations
+        ));
+    }
+    let firmware_default = match spec.arch {
+        Arch::Aarch64 => "virt",
+        Arch::X86_64 => "uefi",
+    };
+    if spec.boot_loader.firmware != firmware_default {
+        out.push_str(&format!(
+            "  boot.loader.firmware = {};\n",
+            escape_nix_string(&spec.boot_loader.firmware)
+        ));
+    }
+    let boot_root_method_default =
+        if spec.services.fossil.enable && spec.services.fossil.partition.is_some() {
+            "fossil"
+        } else {
+            "paqfs"
+        };
+    if spec.boot_root.method != boot_root_method_default {
+        out.push_str(&format!(
+            "  boot.root.method = {};\n",
+            escape_nix_string(&spec.boot_root.method)
+        ));
+    }
+    if let Some(device) = &spec.boot_root.device {
+        out.push_str(&format!("  boot.root.device = {};\n", escape_nix_string(device)));
+    }
+    if let Some(index_device) = &spec.boot_root.index_device {
+        out.push_str(&format!(
+            "  boot.root.indexDevice = {};\n",
+            escape_nix_string(index_device)
+        ));
+    }
+    if spec.boot_root.budget_mib != 64 {
+        out.push_str(&format!("  boot.root.budgetMiB = {};\n", spec.boot_root.budget_mib));
+    }
+    if let Some(partition) = &spec.boot_swap.partition {
+        out.push_str(&format!(
+            "  boot.swap.partition = {};\n",
+            escape_nix_string(partition)
+        ));
+    }
+    if spec.boot_swap.ram_tier_mib != 64 {
+        out.push_str(&format!("  boot.swap.ramTierMiB = {};\n", spec.boot_swap.ram_tier_mib));
+    }
+    if !spec.boot_swap.encrypted {
+        out.push_str("  boot.swap.encrypted = false;\n");
+    }
+    if spec.boot_debug.smp != 2 {
+        out.push_str(&format!("  boot.debug.smp = {};\n", spec.boot_debug.smp));
+    }
+    if !spec.boot_debug.flags.is_empty() {
+        out.push_str(&format!(
+            "  boot.debug.flags = {};\n",
+            string_list(&spec.boot_debug.flags)
+        ));
+    }
+    if spec.boot_debug.console != "uart" {
+        out.push_str(&format!(
+            "  boot.debug.console = {};\n",
+            escape_nix_string(&spec.boot_debug.console)
+        ));
+    }
+    if spec.boot_debug.aead_loopback {
+        out.push_str("  boot.debug.aeadLoopback = true;\n");
+    }
+    if !spec.disks_devices.is_empty() {
+        let mut disks = BTreeMap::new();
+        for (disk, parts) in &spec.disks_devices {
+            let mut part_map = BTreeMap::new();
+            for (part, value) in parts {
+                part_map.insert(
+                    part.clone(),
+                    nv_annotated(nv_attrs(vec![
+                        ("startByte", NixValue::Int(value.start_byte as i64)),
+                        ("sizeBytes", NixValue::Int(value.size_bytes as i64)),
+                    ])),
+                );
+            }
+            disks.insert(disk.clone(), nv_annotated(NixValue::Attrs(part_map)));
+        }
+        out.push_str(&format!(
+            "  boot.disks.devices = {};\n",
+            format_nix_value(&NixValue::Attrs(disks), 1)
+        ));
     }
     if spec.initrd.profile.as_str() != "local" {
         out.push_str(&format!(
@@ -136,20 +277,30 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
 
     let mut default_system: Vec<String> =
         crate::pkgs::BASE_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect();
-    if spec.services.cpu.migration_enable {
-        default_system.push("migd".to_owned());
-        default_system.push("migctl".to_owned());
-    }
-    if spec.services.venti.enable {
-        default_system.push("ventisrv".to_owned());
-    }
-    if spec.services.fossil.enable {
-        default_system.push("fossilsrv".to_owned());
-    }
-    if spec.services.desktop.enable {
-        default_system
-            .extend(crate::pkgs::DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()));
-    }
+    let role_selection = crate::pkgs::RoleAutoWire {
+        cpu_migration: spec.services.cpu.migration_enable,
+        venti: spec.services.venti.enable,
+        fossil: spec.services.fossil.enable,
+        desktop: spec.services.desktop.enable,
+        roads: spec.services.roads.enable,
+        enrollsrv: spec.services.enrollsrv.enable,
+        crlsync: spec.services.crlsync.enable,
+        webfs: spec.services.webfs.enable,
+        upas: spec.services.upas.enable,
+        desktop_bar: spec.services.desktop.bar.enable,
+        desktop_fbcons: spec.services.desktop.fbcons.enable,
+        audio_mux: spec.services.audio.mux.enable,
+        chat: spec.services.chat.enable,
+        r9sl: spec.services.r9sl.enable,
+        git: spec.programs.git.enable,
+        user_packages: spec
+            .users
+            .users
+            .values()
+            .flat_map(|user| user.packages.iter().cloned())
+            .collect(),
+    };
+    default_system.extend(crate::pkgs::role_system_packages(&role_selection));
     normalize_package_list(&mut default_system);
     if spec.environment.system_packages != default_system {
         out.push_str(&format!(
@@ -170,6 +321,42 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             string_list(&spec.environment.source_trees)
         ));
     }
+    if !spec.environment.variables.is_empty() {
+        let vars: BTreeMap<String, crate::value::AnnotatedValue> = spec
+            .environment
+            .variables
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    crate::value::AnnotatedValue {
+                        value: NixValue::Str(value.clone()),
+                        span: SourceSpan::synthetic("<emit>"),
+                    },
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "  environment.variables = {};\n",
+            format_nix_value(&NixValue::Attrs(vars), 1)
+        ));
+    }
+    if !spec.environment.namespace_extra_binds.is_empty() {
+        out.push_str(&format!(
+            "  environment.namespace.extraBinds = {};\n",
+            string_list(&spec.environment.namespace_extra_binds)
+        ));
+    }
+
+    if spec.time_zone != "UTC" {
+        out.push_str(&format!("  time.timeZone = {};\n", escape_nix_string(&spec.time_zone)));
+    }
+    if !spec.ntp_enable {
+        out.push_str("  time.ntp.enable = false;\n");
+    }
+    if !spec.ntp_servers.is_empty() {
+        out.push_str(&format!("  time.ntp.servers = {};\n", string_list(&spec.ntp_servers)));
+    }
     if let Some(pkg_index) = &spec.pkg_index {
         out.push_str(&format!("  system.pkgIndex = {};\n", escape_nix_string(pkg_index)));
     }
@@ -184,6 +371,12 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         }
         if let Some(psk_ref) = &spec.authority.cluster_psk_ref {
             out.push_str(&format!("    clusterPskRef = {};\n", escape_nix_string(psk_ref)));
+        }
+        if spec.authority.crl_validity_hours != 168 {
+            out.push_str(&format!(
+                "    crlValidityHours = {};\n",
+                spec.authority.crl_validity_hours
+            ));
         }
         if let Some(fleet_nodes_dir) = &spec.authority.fleet_nodes_dir {
             out.push_str(&format!("    fleetNodesDir = {};\n", escape_nix_string(fleet_nodes_dir)));
@@ -230,37 +423,380 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         out.push_str("  };\n\n");
     }
 
+    if !spec.discover.enable
+        || !spec.discover.auto_mount_dom
+        || spec.discover.unhealthy_after_sec != 30
+        || spec.discover.dead_after_sec != 330
+        || !spec.discover.soft_union_mounts
+        || spec.discover.mesh_scale.is_some()
+    {
+        out.push_str("  mesh.discover = {\n");
+        if !spec.discover.enable {
+            out.push_str("    enable = false;\n");
+        }
+        if !spec.discover.auto_mount_dom {
+            out.push_str("    autoMountDom = false;\n");
+        }
+        if spec.discover.unhealthy_after_sec != 30 {
+            out.push_str(&format!(
+                "    unhealthyAfterSec = {};\n",
+                spec.discover.unhealthy_after_sec
+            ));
+        }
+        if spec.discover.dead_after_sec != 330 {
+            out.push_str(&format!("    deadAfterSec = {};\n", spec.discover.dead_after_sec));
+        }
+        if !spec.discover.soft_union_mounts {
+            out.push_str("    softUnionMounts = false;\n");
+        }
+        if let Some(scale) = &spec.discover.mesh_scale {
+            out.push_str(&format!("    meshScale = {};\n", escape_nix_string(scale)));
+        }
+        out.push_str("  };\n\n");
+    }
+
+    let factotum_custom = spec.security.factotum.vault_path.is_some()
+        || spec.security.factotum.vault_version.as_str() != "v2"
+        || !spec.security.factotum.noise_ik_v2_enable
+        || !spec.security.factotum.auto_reload_crl
+        || spec.security.factotum.resident_profile.is_some()
+        || !spec.security.factotum.supervise;
+    if factotum_custom {
+        out.push_str("  security.factotum = {\n");
+        if let Some(path) = &spec.security.factotum.vault_path {
+            out.push_str(&format!("    vaultPath = {};\n", escape_nix_string(path)));
+        }
+        if spec.security.factotum.vault_version.as_str() != "v2" {
+            out.push_str(&format!(
+                "    vaultVersion = {};\n",
+                escape_nix_string(spec.security.factotum.vault_version.as_str())
+            ));
+        }
+        if !spec.security.factotum.noise_ik_v2_enable {
+            out.push_str("    noiseIkV2.enable = false;\n");
+        }
+        if !spec.security.factotum.auto_reload_crl {
+            out.push_str("    autoReloadCrl = false;\n");
+        }
+        if let Some(profile) = &spec.security.factotum.resident_profile {
+            out.push_str(&format!("    residentProfile = {};\n", escape_nix_string(profile)));
+        }
+        if !spec.security.factotum.supervise {
+            out.push_str("    supervise = false;\n");
+        }
+        out.push_str("  };\n\n");
+    }
+    if spec.security.rbac.enable
+        || spec.security.rbac.policy_path.is_some()
+        || spec.security.rbac.trust_key_path.is_some()
+        || spec.security.rbac.membership_path.is_some()
+    {
+        out.push_str("  security.rbac = {\n");
+        out.push_str(&format!("    enable = {};\n", spec.security.rbac.enable));
+        if let Some(path) = &spec.security.rbac.policy_path {
+            out.push_str(&format!("    policyPath = {};\n", escape_nix_string(path)));
+        }
+        if let Some(path) = &spec.security.rbac.trust_key_path {
+            out.push_str(&format!("    trustKeyPath = {};\n", escape_nix_string(path)));
+        }
+        if let Some(path) = &spec.security.rbac.membership_path {
+            out.push_str(&format!("    membershipPath = {};\n", escape_nix_string(path)));
+        }
+        out.push_str("  };\n\n");
+    }
+
+    let git = &spec.programs.git;
+    let git_custom = !git.enable
+        || git.geometric_factor != 2
+        || git.pack_cache_mib != 16
+        || git.allow_full_repack
+        || git.default_branch != "main"
+        || git.user_name.is_some()
+        || git.user_email.is_some();
+    if git_custom {
+        out.push_str("  programs.git = {\n");
+        if !git.enable {
+            out.push_str("    enable = false;\n");
+        }
+        if git.geometric_factor != 2 {
+            out.push_str(&format!("    geometricFactor = {};\n", git.geometric_factor));
+        }
+        if git.pack_cache_mib != 16 {
+            out.push_str(&format!("    packCacheMiB = {};\n", git.pack_cache_mib));
+        }
+        if git.allow_full_repack {
+            out.push_str("    allowFullRepack = true;\n");
+        }
+        if git.default_branch != "main" {
+            out.push_str(&format!(
+                "    defaultBranch = {};\n",
+                escape_nix_string(&git.default_branch)
+            ));
+        }
+        if let Some(name) = &git.user_name {
+            out.push_str(&format!("    userName = {};\n", escape_nix_string(name)));
+        }
+        if let Some(email) = &git.user_email {
+            out.push_str(&format!("    userEmail = {};\n", escape_nix_string(email)));
+        }
+        out.push_str("  };\n\n");
+    }
+    let toolchain = &spec.programs.toolchain;
+    let toolchain_custom = toolchain.enable
+        || toolchain.rustc_backend != "cranelift"
+        || toolchain.clang_enable
+        || toolchain.apex_sysroot != "/sys/lib/apex"
+        || toolchain.vendor_dir != "/sys/src/r9/vendor"
+        || !toolchain.pipe_proc_macros;
+    if toolchain_custom {
+        out.push_str("  programs.toolchain = {\n");
+        if toolchain.enable {
+            out.push_str("    enable = true;\n");
+        }
+        if toolchain.rustc_backend != "cranelift" {
+            out.push_str(&format!(
+                "    rustcBackend = {};\n",
+                escape_nix_string(&toolchain.rustc_backend)
+            ));
+        }
+        if toolchain.clang_enable {
+            out.push_str("    clangEnable = true;\n");
+        }
+        if toolchain.apex_sysroot != "/sys/lib/apex" {
+            out.push_str(&format!(
+                "    apexSysroot = {};\n",
+                escape_nix_string(&toolchain.apex_sysroot)
+            ));
+        }
+        if toolchain.vendor_dir != "/sys/src/r9/vendor" {
+            out.push_str(&format!(
+                "    vendorDir = {};\n",
+                escape_nix_string(&toolchain.vendor_dir)
+            ));
+        }
+        if !toolchain.pipe_proc_macros {
+            out.push_str("    pipeProcMacros = false;\n");
+        }
+        out.push_str("  };\n\n");
+    }
+
+    if !spec.users.principals.is_empty() {
+        let mut map = BTreeMap::new();
+        for (name, principal) in &spec.users.principals {
+            let mut fields = vec![("uid", NixValue::Int(principal.uid.into()))];
+            if !principal.groups.is_empty() {
+                fields.push((
+                    "groups",
+                    NixValue::List(
+                        principal.groups.iter().cloned().map(NixValue::Str).collect(),
+                    ),
+                ));
+            }
+            if principal.home != format!("/usr/{name}") {
+                fields.push(("home", NixValue::Str(principal.home.clone())));
+            }
+            map.insert(name.clone(), nv_annotated(nv_attrs(fields)));
+        }
+        out.push_str(&format!(
+            "  users.principals = {};\n",
+            format_nix_value(&NixValue::Attrs(map), 1)
+        ));
+    }
+    if !spec.users.users.is_empty() {
+        let mut map = BTreeMap::new();
+        for (name, user) in &spec.users.users {
+            let mut fields = Vec::new();
+            if user.home != format!("/usr/{name}") {
+                fields.push(("home", NixValue::Str(user.home.clone())));
+            }
+            if !user.groups.is_empty() {
+                fields.push((
+                    "groups",
+                    NixValue::List(user.groups.iter().cloned().map(NixValue::Str).collect()),
+                ));
+            }
+            if !user.packages.is_empty() {
+                fields.push((
+                    "packages",
+                    NixValue::List(user.packages.iter().cloned().map(NixValue::Str).collect()),
+                ));
+            }
+            if user.shell != "/bin/rc" {
+                fields.push(("shell", NixValue::Str(user.shell.clone())));
+            }
+            if let Some(profile) = &user.profile {
+                fields.push(("profile", NixValue::Str(profile.clone())));
+            }
+            map.insert(name.clone(), nv_annotated(nv_attrs(fields)));
+        }
+        out.push_str(&format!(
+            "  users.users = {};\n",
+            format_nix_value(&NixValue::Attrs(map), 1)
+        ));
+    }
+
     let services = &spec.services;
     let desktop_custom = desktop_custom_leaves(&services.desktop);
     let desktop_legacy_custom = desktop_legacy_custom(&services.desktop);
+    let desktop_extra = desktop_extra_custom(&services.desktop);
     let emit_desktop =
-        services.desktop.enable || desktop_legacy_custom || !desktop_custom.is_empty();
+        services.desktop.enable || desktop_legacy_custom || !desktop_custom.is_empty() || desktop_extra;
+    let mux_custom = services.audio.mux.enable != services.audio.enable
+        || services.audio.mux.sample_rate != 48000
+        || services.audio.mux.channels != 2
+        || services.audio.mux.buffer_ms != 20;
+    let audio_custom = services.audio.enable != services.desktop.enable
+        || (services.audio.enable
+            && (services.audio.export_sink || services.audio.instance != spec.sysname))
+        || services.audio.hw_delay_ms != 12
+        || mux_custom;
+    let fossil_custom = services.fossil.enable
+        || services.fossil.partition.is_some()
+        || services.fossil.index_partition.is_some()
+        || services.fossil.budget_mib != 64
+        || services.fossil.rbac_policy.is_some()
+        || services.fossil.rbac_key.is_some()
+        || services.fossil.ctl_path != "/adm/ctl"
+        || services.fossil.venti_target
+            != if services.venti.enable { "local" } else { "discover" }
+        || services.fossil.snapshot_interval != "15m"
+        || services.fossil.listen_addr != "tcp!*!564"
+        || !services.fossil.beacon_enable
+        || services.fossil.beacon_instance != "main"
+        || !services.fossil.beacon_required_groups.is_empty()
+        || services.fossil.beacon_tags != ["qtleased", "bulkpage"];
+    let cpu_migration_custom = !services.cpu.migration_enable
+        || services.cpu.migration.max_concurrent_in != 4
+        || services.cpu.migration.listen_addr != "0.0.0.0:17039"
+        || services.cpu.migration.mode.as_str() != "live"
+        || services.cpu.migration.max_pre_copy_rounds != 8
+        || services.cpu.migration.stop_and_copy_threshold_pages != 256
+        || services.cpu.migration.cutover_deadline_ms != 2000
+        || !services.cpu.migration.allow_v3_principal
+        || !services.cpu.migration.evacuate_on_drain;
+    let gpu_custom = services.gpu.enable
+        || services.gpu.devices != [0]
+        || services.gpu.infer_daemon;
+    let r9sl_custom = services.r9sl.enable
+        || services.r9sl.vcpus != 4
+        || services.r9sl.memory_mib != 4096
+        || services.r9sl.kernel != r9sl_kernel_default(spec.arch)
+        || services.r9sl.initramfs != "/boot/linux/initramfs-waybridge.cpio.zst"
+        || services.r9sl.shared_mounts
+            != BTreeMap::from([("r9host".to_owned(), "/usr".to_owned())])
+        || !services.r9sl.seamless_wayland;
+    let roads_custom = services.roads.enable
+        || services.roads.listen_addr != "tcp!*!17044"
+        || services.roads.issuer_url.is_some()
+        || services.roads.store_path != "/cfg/r9/roads"
+        || services.roads.crl_publish_interval_sec != 300;
+    let enrollsrv_custom = services.enrollsrv.enable != services.dmz.enroll_enable
+        || services.enrollsrv.listen_addr != "tcp!*!17038"
+        || services.enrollsrv.ticket_store_path != "/cfg/r9/enroll/tickets"
+        || services.enrollsrv.cert_ttl_hours != 720
+        || !services.enrollsrv.offline_v2_enable;
+    let crlsync_custom = services.crlsync.enable != spec.join.enable
+        || services.crlsync.poll_interval_sec != 60
+        || !services.crlsync.sources.is_empty()
+        || services.crlsync.target_path != "/cfg/r9/revoked.roar";
+    let webfs_custom = services.webfs.enable != services.desktop.enable
+        || services.webfs.mount_point != "/mnt/web"
+        || services.webfs.srv_name.as_deref() != Some("webfs")
+        || services.webfs.user_agent != "r9-webfs/1.0"
+        || services.webfs.timeout_ms != 30000
+        || services.webfs.max_redirects != 10;
+    let upas_custom = services.upas.enable
+        || services.upas.maildir != "/mail/box"
+        || services.upas.face_dict != "/lib/face/.dict"
+        || services.upas.imap.enable
+        || services.upas.imap.listen_addr != "tcp!*!143"
+        || services.upas.smtp_enable;
+    let chat_custom = services.chat.enable || services.chat.srv_name != "chat";
+    let cc_agent_custom = services.cc_agent != "auto";
+
     let any_service = services.venti.enable
         || services.fossil.enable
         || services.cpu.enable
-        || services.gpu.enable
+        || cpu_migration_custom
+        || gpu_custom
         || emit_desktop
         || services.r9sl.enable
+        || r9sl_custom
         || services.dmz.web_enable
         || services.dmz.enroll_enable
         || services.dmz.edge_enable
-        || services.audio.enable != services.desktop.enable
-        || (services.audio.enable
-            && (services.audio.export_sink || services.audio.instance != spec.sysname));
+        || audio_custom
+        || roads_custom
+        || enrollsrv_custom
+        || crlsync_custom
+        || webfs_custom
+        || upas_custom
+        || chat_custom
+        || cc_agent_custom
+        || services.venti.bloom_mib != 256
+        || services.venti.budget_mib != 64
+        || services.venti.gc_interval != "24h"
+        || !services.venti.trim_enable
+        || !services.venti.beacon_enable
+        || services.venti.beacon_instance != "main"
+        || !services.venti.beacon_required_groups.is_empty()
+        || services.venti.beacon_tags != ["blake3", "zstd"];
     if any_service {
         out.push_str("  services = {\n");
-        if services.venti.enable {
-            out.push_str("    venti = {\n      enable = true;\n");
-            out.push_str(&format!("      arenas = {};\n", string_list(&services.venti.arenas)));
-            out.push_str(&format!("      index = {};\n", string_list(&services.venti.index)));
-            out.push_str(&format!(
-                "      compression = {};\n",
-                escape_nix_string(&services.venti.compression)
-            ));
-            if services.venti.listen_addr != "tcp!*!17034" {
+        if services.venti.enable
+            || services.venti.bloom_mib != 256
+            || services.venti.budget_mib != 64
+            || services.venti.gc_interval != "24h"
+            || !services.venti.trim_enable
+            || !services.venti.beacon_enable
+            || services.venti.beacon_instance != "main"
+            || !services.venti.beacon_required_groups.is_empty()
+            || services.venti.beacon_tags != ["blake3", "zstd"]
+        {
+            out.push_str("    venti = {\n");
+            out.push_str(&format!("      enable = {};\n", services.venti.enable));
+            if services.venti.enable {
+                out.push_str(&format!("      arenas = {};\n", string_list(&services.venti.arenas)));
+                out.push_str(&format!("      index = {};\n", string_list(&services.venti.index)));
                 out.push_str(&format!(
-                    "      listenAddr = {};\n",
-                    escape_nix_string(&services.venti.listen_addr)
+                    "      compression = {};\n",
+                    escape_nix_string(&services.venti.compression)
+                ));
+                if services.venti.listen_addr != "tcp!*!17034" {
+                    out.push_str(&format!(
+                        "      listenAddr = {};\n",
+                        escape_nix_string(&services.venti.listen_addr)
+                    ));
+                }
+            }
+            if services.venti.bloom_mib != 256 {
+                out.push_str(&format!("      bloomMiB = {};\n", services.venti.bloom_mib));
+            }
+            if services.venti.budget_mib != 64 {
+                out.push_str(&format!("      budgetMiB = {};\n", services.venti.budget_mib));
+            }
+            if services.venti.gc_interval != "24h" {
+                out.push_str(&format!(
+                    "      gcInterval = {};\n",
+                    escape_nix_string(&services.venti.gc_interval)
+                ));
+            }
+            if !services.venti.trim_enable {
+                out.push_str("      trimEnable = false;\n");
+            }
+            if !services.venti.beacon_enable {
+                out.push_str("      beacon.enable = false;\n");
+            }
+            if services.venti.beacon_instance != "main" {
+                out.push_str(&format!(
+                    "      beacon.instance = {};\n",
+                    escape_nix_string(&services.venti.beacon_instance)
+                ));
+            }
+            if !services.venti.beacon_required_groups.is_empty() {
+                out.push_str(&format!(
+                    "      beacon.requiredGroups = {};\n",
+                    string_list(&services.venti.beacon_required_groups)
                 ));
             }
             if services.venti.beacon_tags != vec!["blake3".to_owned(), "zstd".to_owned()] {
@@ -271,25 +807,78 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             }
             out.push_str("    };\n");
         }
-        if services.fossil.enable
-            && let Some(partition) = &services.fossil.partition
-        {
-            out.push_str("    fossil = {\n      enable = true;\n");
-            out.push_str(&format!("      partition = {};\n", escape_nix_string(partition)));
-            out.push_str(&format!(
-                "      ventiTarget = {};\n",
-                escape_nix_string(&services.fossil.venti_target)
-            ));
+        if fossil_custom {
+            out.push_str("    fossil = {\n");
+            out.push_str(&format!("      enable = {};\n", services.fossil.enable));
+            if let Some(partition) = &services.fossil.partition {
+                out.push_str(&format!("      partition = {};\n", escape_nix_string(partition)));
+            }
+            let default_venti_target = if services.venti.enable { "local" } else { "discover" };
+            if services.fossil.enable || services.fossil.venti_target != default_venti_target {
+                out.push_str(&format!(
+                    "      ventiTarget = {};\n",
+                    escape_nix_string(&services.fossil.venti_target)
+                ));
+            }
             if services.fossil.snapshot_interval != "15m" {
                 out.push_str(&format!(
                     "      snapshotInterval = {};\n",
                     escape_nix_string(&services.fossil.snapshot_interval)
                 ));
             }
+            if services.fossil.listen_addr != "tcp!*!564" {
+                out.push_str(&format!(
+                    "      listenAddr = {};\n",
+                    escape_nix_string(&services.fossil.listen_addr)
+                ));
+            }
+            if let Some(index_partition) = &services.fossil.index_partition {
+                out.push_str(&format!(
+                    "      indexPartition = {};\n",
+                    escape_nix_string(index_partition)
+                ));
+            }
+            if services.fossil.budget_mib != 64 {
+                out.push_str(&format!("      budgetMiB = {};\n", services.fossil.budget_mib));
+            }
+            if let Some(policy) = &services.fossil.rbac_policy {
+                out.push_str(&format!("      rbacPolicy = {};\n", escape_nix_string(policy)));
+            }
+            if let Some(key) = &services.fossil.rbac_key {
+                out.push_str(&format!("      rbacKey = {};\n", escape_nix_string(key)));
+            }
+            if services.fossil.ctl_path != "/adm/ctl" {
+                out.push_str(&format!(
+                    "      ctlPath = {};\n",
+                    escape_nix_string(&services.fossil.ctl_path)
+                ));
+            }
+            if !services.fossil.beacon_enable {
+                out.push_str("      beacon.enable = false;\n");
+            }
+            if services.fossil.beacon_instance != "main" {
+                out.push_str(&format!(
+                    "      beacon.instance = {};\n",
+                    escape_nix_string(&services.fossil.beacon_instance)
+                ));
+            }
+            if !services.fossil.beacon_required_groups.is_empty() {
+                out.push_str(&format!(
+                    "      beacon.requiredGroups = {};\n",
+                    string_list(&services.fossil.beacon_required_groups)
+                ));
+            }
+            if services.fossil.beacon_tags != ["qtleased", "bulkpage"] {
+                out.push_str(&format!(
+                    "      beacon.tags = {};\n",
+                    string_list(&services.fossil.beacon_tags)
+                ));
+            }
             out.push_str("    };\n");
         }
-        if services.cpu.enable {
-            out.push_str("    cpu = {\n      enable = true;\n");
+        if services.cpu.enable || cpu_migration_custom {
+            out.push_str("    cpu = {\n");
+            out.push_str(&format!("      enable = {};\n", services.cpu.enable));
             if services.cpu.export_root != "/" {
                 out.push_str(&format!(
                     "      exportRoot = {};\n",
@@ -302,31 +891,90 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
                     string_list(&services.cpu.required_groups)
                 ));
             }
-            if !services.cpu.migration_enable {
+            if !services.cpu.migration.enable {
                 out.push_str("      migration.enable = false;\n");
+            }
+            if services.cpu.migration.max_concurrent_in != 4 {
+                out.push_str(&format!(
+                    "      migration.maxConcurrentIn = {};\n",
+                    services.cpu.migration.max_concurrent_in
+                ));
+            }
+            if services.cpu.migration.listen_addr != "0.0.0.0:17039" {
+                out.push_str(&format!(
+                    "      migration.listenAddr = {};\n",
+                    escape_nix_string(&services.cpu.migration.listen_addr)
+                ));
+            }
+            if services.cpu.migration.mode.as_str() != "live" {
+                out.push_str(&format!(
+                    "      migration.mode = {};\n",
+                    escape_nix_string(services.cpu.migration.mode.as_str())
+                ));
+            }
+            if services.cpu.migration.max_pre_copy_rounds != 8 {
+                out.push_str(&format!(
+                    "      migration.maxPreCopyRounds = {};\n",
+                    services.cpu.migration.max_pre_copy_rounds
+                ));
+            }
+            if services.cpu.migration.stop_and_copy_threshold_pages != 256 {
+                out.push_str(&format!(
+                    "      migration.stopAndCopyThresholdPages = {};\n",
+                    services.cpu.migration.stop_and_copy_threshold_pages
+                ));
+            }
+            if services.cpu.migration.cutover_deadline_ms != 2000 {
+                out.push_str(&format!(
+                    "      migration.cutoverDeadlineMs = {};\n",
+                    services.cpu.migration.cutover_deadline_ms
+                ));
+            }
+            if !services.cpu.migration.allow_v3_principal {
+                out.push_str("      migration.allowV3Principal = false;\n");
+            }
+            if !services.cpu.migration.evacuate_on_drain {
+                out.push_str("      migration.evacuateOnDrain = false;\n");
             }
             out.push_str("    };\n");
         }
-        if services.gpu.enable {
-            out.push_str(&format!(
-                "    gpu = {{ enable = true; headless = {};",
-                services.gpu.headless
-            ));
+        if gpu_custom {
+            out.push_str("    gpu = {\n");
+            out.push_str(&format!("      enable = {};\n", services.gpu.enable));
+            out.push_str(&format!("      headless = {};\n", services.gpu.headless));
+            if services.gpu.devices != vec![0] {
+                out.push_str(&format!(
+                    "      devices = [ {} ];\n",
+                    services
+                        .gpu
+                        .devices
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
             if services.gpu.required_groups != vec!["gpu".to_owned()] {
                 out.push_str(&format!(
-                    " requiredGroups = {};",
+                    "      requiredGroups = {};\n",
                     string_list(&services.gpu.required_groups)
                 ));
             }
             if services.gpu.infer_daemon {
-                out.push_str(" inferDaemon.enable = true;");
+                out.push_str("      inferDaemon.enable = true;\n");
             }
-            out.push_str(" };\n");
+            out.push_str("    };\n");
         }
         if emit_desktop {
             out.push_str("    desktop = {\n");
             if services.desktop.enable {
                 out.push_str("      enable = true;\n");
+            }
+            if services.desktop.window_manager != "rio-gpui" {
+                out.push_str(&format!(
+                    "      windowManager = {};\n",
+                    escape_nix_string(&services.desktop.window_manager)
+                ));
             }
             if services.desktop.enable
                 || !services.desktop.vdbar_enable
@@ -346,29 +994,179 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             if services.desktop.export_remote_rio {
                 out.push_str("      exportRemoteRio = true;\n");
             }
+            let bar = &services.desktop.bar;
+            if bar.enable
+                || bar.position != "br"
+                || bar.separator != " | "
+                || bar.width != 0
+                || bar.date_format != "%Y-%m-%d %H:%M"
+                || !bar.show_sysstat
+                || !bar.show_swap
+            {
+                out.push_str("      bar = {\n");
+                if bar.enable {
+                    out.push_str("        enable = true;\n");
+                }
+                if bar.position != "br" {
+                    out.push_str(&format!(
+                        "        position = {};\n",
+                        escape_nix_string(&bar.position)
+                    ));
+                }
+                if bar.separator != " | " {
+                    out.push_str(&format!(
+                        "        separator = {};\n",
+                        escape_nix_string(&bar.separator)
+                    ));
+                }
+                if bar.width != 0 {
+                    out.push_str(&format!("        width = {};\n", bar.width));
+                }
+                if bar.date_format != "%Y-%m-%d %H:%M" {
+                    out.push_str(&format!(
+                        "        dateFormat = {};\n",
+                        escape_nix_string(&bar.date_format)
+                    ));
+                }
+                if !bar.show_sysstat {
+                    out.push_str("        showSysstat = false;\n");
+                }
+                if !bar.show_swap {
+                    out.push_str("        showSwap = false;\n");
+                }
+                out.push_str("      };\n");
+            }
+            let plumber = &services.desktop.plumber;
+            if plumber.enable != services.desktop.enable
+                || !plumber.enable_r9_enroll
+                || plumber.rules_files != vec!["/sys/lib/plumb/basic".to_owned()]
+                || !plumber.extra_rules.is_empty()
+            {
+                out.push_str("      plumber = {\n");
+                if plumber.enable != services.desktop.enable {
+                    out.push_str(&format!("        enable = {};\n", plumber.enable));
+                }
+                if !plumber.enable_r9_enroll {
+                    out.push_str("        enableR9Enroll = false;\n");
+                }
+                if plumber.rules_files != vec!["/sys/lib/plumb/basic".to_owned()] {
+                    out.push_str(&format!(
+                        "        rulesFiles = {};\n",
+                        string_list(&plumber.rules_files)
+                    ));
+                }
+                if !plumber.extra_rules.is_empty() {
+                    out.push_str(&format!(
+                        "        extraRules = {};\n",
+                        string_list(&plumber.extra_rules)
+                    ));
+                }
+                out.push_str("      };\n");
+            }
+            let fbcons = &services.desktop.fbcons;
+            if fbcons.enable || fbcons.font.is_some() {
+                out.push_str("      fbcons = {\n");
+                if fbcons.enable {
+                    out.push_str("        enable = true;\n");
+                }
+                if let Some(font) = &fbcons.font {
+                    out.push_str(&format!("        font = {};\n", escape_nix_string(font)));
+                }
+                out.push_str("      };\n");
+            }
             for (path, value) in &desktop_custom {
                 out.push_str(&format!("      {path} = {};\n", format_nix_value(value, 3)));
             }
             out.push_str("    };\n");
         }
-        if services.audio.enable != services.desktop.enable
-            || (services.audio.enable
-                && (services.audio.export_sink || services.audio.instance != spec.sysname))
-        {
+        if audio_custom {
+            out.push_str("    audio = {\n");
+            out.push_str(&format!("      enable = {};\n", services.audio.enable));
+            out.push_str(&format!("      exportSink = {};\n", services.audio.export_sink));
             out.push_str(&format!(
-                "    audio = {{ enable = {}; exportSink = {}; instance = {}; }};\n",
-                services.audio.enable,
-                services.audio.export_sink,
+                "      instance = {};\n",
                 escape_nix_string(&services.audio.instance)
             ));
+            if services.audio.hw_delay_ms != 12 {
+                out.push_str(&format!("      hwDelayMs = {};\n", services.audio.hw_delay_ms));
+            }
+            if mux_custom {
+                out.push_str("      mux = {\n");
+                if services.audio.mux.enable != services.audio.enable {
+                    out.push_str(&format!(
+                        "        enable = {};\n",
+                        services.audio.mux.enable
+                    ));
+                }
+                if services.audio.mux.sample_rate != 48000 {
+                    out.push_str(&format!(
+                        "        sampleRate = {};\n",
+                        services.audio.mux.sample_rate
+                    ));
+                }
+                if services.audio.mux.channels != 2 {
+                    out.push_str(&format!(
+                        "        channels = {};\n",
+                        services.audio.mux.channels
+                    ));
+                }
+                if services.audio.mux.buffer_ms != 20 {
+                    out.push_str(&format!(
+                        "        bufferMs = {};\n",
+                        services.audio.mux.buffer_ms
+                    ));
+                }
+                out.push_str("      };\n");
+            }
+            out.push_str("    };\n");
         }
-        if services.r9sl.enable {
-            out.push_str(&format!(
-                "    r9sl = {{ enable = true; vcpus = {}; memoryMiB = {}; seamlessWayland = {}; }};\n",
-                services.r9sl.vcpus,
-                services.r9sl.memory_mib,
-                services.r9sl.seamless_wayland
-            ));
+        if r9sl_custom {
+            out.push_str("    r9sl = {\n");
+            out.push_str(&format!("      enable = {};\n", services.r9sl.enable));
+            if services.r9sl.vcpus != 4 {
+                out.push_str(&format!("      vcpus = {};\n", services.r9sl.vcpus));
+            }
+            if services.r9sl.memory_mib != 4096 {
+                out.push_str(&format!("      memoryMiB = {};\n", services.r9sl.memory_mib));
+            }
+            if services.r9sl.kernel != r9sl_kernel_default(spec.arch) {
+                out.push_str(&format!(
+                    "      kernel = {};\n",
+                    escape_nix_string(&services.r9sl.kernel)
+                ));
+            }
+            if services.r9sl.initramfs != "/boot/linux/initramfs-waybridge.cpio.zst" {
+                out.push_str(&format!(
+                    "      initramfs = {};\n",
+                    escape_nix_string(&services.r9sl.initramfs)
+                ));
+            }
+            if services.r9sl.shared_mounts
+                != BTreeMap::from([("r9host".to_owned(), "/usr".to_owned())])
+            {
+                let mounts: BTreeMap<String, crate::value::AnnotatedValue> = services
+                    .r9sl
+                    .shared_mounts
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            crate::value::AnnotatedValue {
+                                value: NixValue::Str(value.clone()),
+                                span: SourceSpan::synthetic("<emit>"),
+                            },
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "      sharedMounts = {};\n",
+                    format_nix_value(&NixValue::Attrs(mounts), 3)
+                ));
+            }
+            if !services.r9sl.seamless_wayland {
+                out.push_str("      seamlessWayland = false;\n");
+            }
+            out.push_str("    };\n");
         }
         if services.dmz.web_enable || services.dmz.enroll_enable || services.dmz.edge_enable {
             out.push_str("    dmz = {\n");
@@ -382,6 +1180,163 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
                 out.push_str("      edge.enable = true;\n");
             }
             out.push_str("    };\n");
+        }
+        if roads_custom {
+            out.push_str("    roads = {\n");
+            out.push_str(&format!("      enable = {};\n", services.roads.enable));
+            if services.roads.listen_addr != "tcp!*!17044" {
+                out.push_str(&format!(
+                    "      listenAddr = {};\n",
+                    escape_nix_string(&services.roads.listen_addr)
+                ));
+            }
+            if let Some(issuer) = &services.roads.issuer_url {
+                out.push_str(&format!("      issuerUrl = {};\n", escape_nix_string(issuer)));
+            }
+            if services.roads.store_path != "/cfg/r9/roads" {
+                out.push_str(&format!(
+                    "      storePath = {};\n",
+                    escape_nix_string(&services.roads.store_path)
+                ));
+            }
+            if services.roads.crl_publish_interval_sec != 300 {
+                out.push_str(&format!(
+                    "      crlPublishIntervalSec = {};\n",
+                    services.roads.crl_publish_interval_sec
+                ));
+            }
+            out.push_str("    };\n");
+        }
+        if enrollsrv_custom {
+            out.push_str("    enrollsrv = {\n");
+            out.push_str(&format!("      enable = {};\n", services.enrollsrv.enable));
+            if services.enrollsrv.listen_addr != "tcp!*!17038" {
+                out.push_str(&format!(
+                    "      listenAddr = {};\n",
+                    escape_nix_string(&services.enrollsrv.listen_addr)
+                ));
+            }
+            if services.enrollsrv.ticket_store_path != "/cfg/r9/enroll/tickets" {
+                out.push_str(&format!(
+                    "      ticketStorePath = {};\n",
+                    escape_nix_string(&services.enrollsrv.ticket_store_path)
+                ));
+            }
+            if services.enrollsrv.cert_ttl_hours != 720 {
+                out.push_str(&format!(
+                    "      certTtlHours = {};\n",
+                    services.enrollsrv.cert_ttl_hours
+                ));
+            }
+            if !services.enrollsrv.offline_v2_enable {
+                out.push_str("      offlineV2.enable = false;\n");
+            }
+            out.push_str("    };\n");
+        }
+        if crlsync_custom {
+            out.push_str("    crlsync = {\n");
+            out.push_str(&format!("      enable = {};\n", services.crlsync.enable));
+            if services.crlsync.poll_interval_sec != 60 {
+                out.push_str(&format!(
+                    "      pollIntervalSec = {};\n",
+                    services.crlsync.poll_interval_sec
+                ));
+            }
+            if !services.crlsync.sources.is_empty() {
+                out.push_str(&format!(
+                    "      sources = {};\n",
+                    string_list(&services.crlsync.sources)
+                ));
+            }
+            if services.crlsync.target_path != "/cfg/r9/revoked.roar" {
+                out.push_str(&format!(
+                    "      targetPath = {};\n",
+                    escape_nix_string(&services.crlsync.target_path)
+                ));
+            }
+            out.push_str("    };\n");
+        }
+        if webfs_custom {
+            out.push_str("    webfs = {\n");
+            out.push_str(&format!("      enable = {};\n", services.webfs.enable));
+            if services.webfs.mount_point != "/mnt/web" {
+                out.push_str(&format!(
+                    "      mountPoint = {};\n",
+                    escape_nix_string(&services.webfs.mount_point)
+                ));
+            }
+            if services.webfs.srv_name.as_deref() != Some("webfs") {
+                out.push_str(&format!(
+                    "      srvName = {};\n",
+                    opt_nix_str_text(&services.webfs.srv_name)
+                ));
+            }
+            if services.webfs.user_agent != "r9-webfs/1.0" {
+                out.push_str(&format!(
+                    "      userAgent = {};\n",
+                    escape_nix_string(&services.webfs.user_agent)
+                ));
+            }
+            if services.webfs.timeout_ms != 30000 {
+                out.push_str(&format!("      timeoutMs = {};\n", services.webfs.timeout_ms));
+            }
+            if services.webfs.max_redirects != 10 {
+                out.push_str(&format!(
+                    "      maxRedirects = {};\n",
+                    services.webfs.max_redirects
+                ));
+            }
+            out.push_str("    };\n");
+        }
+        if upas_custom {
+            out.push_str("    upas = {\n");
+            out.push_str(&format!("      enable = {};\n", services.upas.enable));
+            if services.upas.maildir != "/mail/box" {
+                out.push_str(&format!(
+                    "      maildir = {};\n",
+                    escape_nix_string(&services.upas.maildir)
+                ));
+            }
+            if services.upas.face_dict != "/lib/face/.dict" {
+                out.push_str(&format!(
+                    "      faceDict = {};\n",
+                    escape_nix_string(&services.upas.face_dict)
+                ));
+            }
+            if services.upas.imap.enable || services.upas.imap.listen_addr != "tcp!*!143" {
+                out.push_str("      imap = {\n");
+                if services.upas.imap.enable {
+                    out.push_str("        enable = true;\n");
+                }
+                if services.upas.imap.listen_addr != "tcp!*!143" {
+                    out.push_str(&format!(
+                        "        listenAddr = {};\n",
+                        escape_nix_string(&services.upas.imap.listen_addr)
+                    ));
+                }
+                out.push_str("      };\n");
+            }
+            if services.upas.smtp_enable {
+                out.push_str("      smtp.enable = true;\n");
+            }
+            out.push_str("    };\n");
+        }
+        if chat_custom {
+            out.push_str("    chat = {\n");
+            out.push_str(&format!("      enable = {};\n", services.chat.enable));
+            if services.chat.srv_name != "chat" {
+                out.push_str(&format!(
+                    "      srvName = {};\n",
+                    escape_nix_string(&services.chat.srv_name)
+                ));
+            }
+            out.push_str("    };\n");
+        }
+        if cc_agent_custom {
+            out.push_str(&format!(
+                "    ccAgent.enable = {};\n",
+                escape_nix_string(&services.cc_agent)
+            ));
         }
         out.push_str("  };\n\n");
     }
@@ -668,6 +1623,63 @@ fn desktop_legacy_custom(desktop: &DesktopRole) -> bool {
         || desktop.local_workspaces != 4
         || desktop.auto_launch != ["acme"]
         || desktop.export_remote_rio
+}
+
+fn desktop_extra_custom(desktop: &DesktopRole) -> bool {
+    desktop.window_manager != "rio-gpui"
+        || desktop.bar != crate::schema::DesktopBarSpec {
+            enable: false,
+            position: "br".to_owned(),
+            separator: " | ".to_owned(),
+            width: 0,
+            date_format: "%Y-%m-%d %H:%M".to_owned(),
+            show_sysstat: true,
+            show_swap: true,
+        }
+        || !desktop.plumber.enable_r9_enroll
+        || desktop.plumber.enable != desktop.enable
+        || desktop.plumber.rules_files != ["/sys/lib/plumb/basic"]
+        || !desktop.plumber.extra_rules.is_empty()
+        || desktop.fbcons.enable
+        || desktop.fbcons.font.is_some()
+}
+
+fn r9sl_kernel_default(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Aarch64 => "/boot/linux/Image",
+        Arch::X86_64 => "/boot/linux/bzImage",
+    }
+}
+
+fn opt_nv_str(value: &Option<String>) -> NixValue {
+    value.clone().map_or(NixValue::Null, NixValue::Str)
+}
+
+fn opt_nix_str_text(value: &Option<String>) -> String {
+    match value {
+        Some(text) => escape_nix_string(text),
+        None => "null".to_owned(),
+    }
+}
+
+fn nv_attrs(fields: Vec<(&str, NixValue)>) -> NixValue {
+    let pairs: Vec<(String, NixValue)> =
+        fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
+    nv_attrs_owned(pairs)
+}
+
+fn nv_annotated(value: NixValue) -> crate::value::AnnotatedValue {
+    crate::value::AnnotatedValue { value, span: SourceSpan::synthetic("<emit>") }
+}
+
+fn nv_attrs_owned(mut fields: Vec<(String, NixValue)>) -> NixValue {
+    fields.sort_by(|left, right| left.0.cmp(&right.0));
+    let span = SourceSpan::synthetic("<emit>");
+    let mut map = BTreeMap::new();
+    for (key, value) in fields {
+        map.insert(key, crate::value::AnnotatedValue { value, span: span.clone() });
+    }
+    NixValue::Attrs(map)
 }
 
 /// Customization leaves that differ from the declared defaults.

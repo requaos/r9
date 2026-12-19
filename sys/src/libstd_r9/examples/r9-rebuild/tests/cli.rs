@@ -269,10 +269,15 @@ fn install_with_yes_stages_and_promotes_the_first_generation() {
 }
 
 fn desktop_config(desktop: Option<(u32, &str)>) -> String {
+    // Desktop companion daemons stay off here so the session-toggle test only
+    // observes the session-owned rio unit (no host spawns).
     let block = match desktop {
         Some((workspaces, launch)) => format!(
             "services.desktop = {{ enable = true; vdbar.localWorkspaces = {workspaces}; \
-             autoLaunch = [ {launch} ]; }};"
+             autoLaunch = [ {launch} ]; }};\n\
+             services.desktop.plumber.enable = false; \
+             services.webfs.enable = false; \
+             services.audio.mux.enable = false;"
         ),
         None => String::new(),
     };

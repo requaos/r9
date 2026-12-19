@@ -209,9 +209,48 @@ let
   ];
 
   desktop_source_trees = [ "r9-fonts" ];
+
+  # Role daemon auto-wiring, mirrored 1:1 by pkgs::RoleAutoWire in
+  # sys/src/lib/r9-nixcfg/src/pkgs.rs.  User packages are filtered to the
+  # known r9pkgs catalog so an invalid entry fails only E_UNKNOWN_PKG at its
+  # own options assertion.
+  role_system_packages =
+    { cpuMigrationEnable ? false
+    , ventiEnable ? false
+    , fossilEnable ? false
+    , desktopEnable ? false
+    , roadsEnable ? false
+    , enrollsrvEnable ? false
+    , crlsyncEnable ? false
+    , webfsEnable ? false
+    , upasEnable ? false
+    , desktopBarEnable ? false
+    , desktopFbconsEnable ? false
+    , audioMuxEnable ? false
+    , chatEnable ? false
+    , r9slEnable ? false
+    , gitEnable ? false
+    , userPackages ? [ ]
+    }:
+    (if cpuMigrationEnable then [ "migd" "migctl" ] else [ ])
+    ++ (if ventiEnable then [ "ventisrv" ] else [ ])
+    ++ (if fossilEnable then [ "fossilsrv" ] else [ ])
+    ++ (if desktopEnable then desktop_system_packages else [ ])
+    ++ (if roadsEnable then [ "roadssrv" ] else [ ])
+    ++ (if enrollsrvEnable then [ "enrollsrv" ] else [ ])
+    ++ (if crlsyncEnable then [ "crlsync" ] else [ ])
+    ++ (if webfsEnable then [ "webfs" ] else [ ])
+    ++ (if upasEnable then [ "upas" ] else [ ])
+    ++ (if desktopBarEnable then [ "bar" ] else [ ])
+    ++ (if desktopFbconsEnable then [ "fbcons" ] else [ ])
+    ++ (if audioMuxEnable then [ "audiomux" ] else [ ])
+    ++ (if chatEnable then [ "chat-rs" ] else [ ])
+    ++ (if r9slEnable then [ "r9sl" ] else [ ])
+    ++ (if gitEnable then [ "r9-git" ] else [ ])
+    ++ builtins.filter has_package userPackages;
 in
 {
   inherit catalog names pkgs profile_packages base_system_packages
-    desktop_system_packages desktop_source_trees;
+    desktop_system_packages desktop_source_trees role_system_packages;
   inherit has_package allowed_in_layer;
 }

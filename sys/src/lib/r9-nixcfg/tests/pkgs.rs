@@ -25,7 +25,7 @@ fn node(body: &str) -> String {
 
 fn eval(body: &str) -> Result<EvaluatedGeneration, NixCfgError> {
     let mut loader = MemoryLoader::new();
-    loader.insert(ENTRY, &node(body));
+    loader.insert(ENTRY, node(body));
     evaluate_node_config(&loader, ENTRY, "x86_64")
 }
 
@@ -118,7 +118,7 @@ fn module_argument_pkgs_supports_with_selection() {
     );
     assert_eq!(
         spec.environment.system_packages,
-        vec!["bar", "migctl", "migd", "paint", "stats", "vwhois", "webfs"]
+        vec!["bar", "migctl", "migd", "paint", "r9-git", "stats", "vwhois", "webfs"]
     );
     // The module argument is also bound when supplied by the fixture header.
     let mut loader = MemoryLoader::new();
@@ -135,7 +135,10 @@ fn module_argument_pkgs_supports_with_selection() {
         "#,
     );
     let evaluated = evaluate_node_config(&loader, ENTRY, "x86_64").expect("config");
-    assert_eq!(evaluated.spec.environment.system_packages, vec!["bar", "migctl", "migd", "stats"]);
+    assert_eq!(
+        evaluated.spec.environment.system_packages,
+        vec!["bar", "migctl", "migd", "r9-git", "stats"]
+    );
 }
 
 #[test]
@@ -191,8 +194,11 @@ fn package_validation_codes_are_reported() {
 fn canonical_json_includes_packages_and_generation_changes() {
     let base = eval("").unwrap();
     let json = base.spec.to_canonical_json();
-    assert!(json.contains(r#""boot":{"initrd":{"packages":"#));
-    assert!(json.contains(r#""environment":{"sourceTrees":[],"systemPackages":"#));
+    assert!(json.contains(r#""boot":{"debug":"#));
+    assert!(json.contains(r#""initrd":{"packages":"#));
+    assert!(
+        json.contains(r#""namespace":{"extraBinds":[]},"sourceTrees":[],"systemPackages":"#)
+    );
     assert!(json.contains(r#""pkgIndex":null"#));
 
     let changed = [

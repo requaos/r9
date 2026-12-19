@@ -131,7 +131,7 @@ R9_REBUILD_ELF="$R9_ROOT/target/std/aarch64/r9-rebuild.elf"
 [ -s "$R9_REBUILD_ELF" ] || err "$R9_REBUILD_ELF missing after std build"
 
 echo "== step 1b/8: ensuring the r9pkgs crate ELFs used by the gate are built"
-ELF_CRATES="boot fossilsrv paqfs mount bind rc cat coreutils archivetools auxtools devtools doctools fstools nettools migd migctl r9-git guitools bar paint vwhois webfs"
+ELF_CRATES="boot fossilsrv paqfs mount bind rc cat coreutils archivetools auxtools devtools doctools fstools nettools migd migctl r9-git guitools bar paint vwhois webfs crlsync"
 for crate in $ELF_CRATES; do
 	if [ ! -s "$R9_ROOT/target/std/aarch64/$crate.elf" ]; then
 		echo "== building missing $crate.elf"
@@ -150,7 +150,7 @@ SIGN_ARGS=()
 if [ -n "${R9_PKG_SIGNING_SEED}" ]; then
 	SIGN_ARGS=(--signing-seed "$R9_PKG_SIGNING_SEED")
 fi
-PKG_ONLY="boot,fossilsrv,paqfs,mount,bind,rc,cat,coreutils,archivetools,auxtools,devtools,doctools,fstools,nettools,migd,migctl,r9-git,stats,bar,paint,vwhois,webfs,clock"
+PKG_ONLY="boot,fossilsrv,paqfs,mount,bind,rc,cat,coreutils,archivetools,auxtools,devtools,doctools,fstools,nettools,migd,migctl,r9-git,stats,bar,paint,vwhois,webfs,clock,crlsync"
 ( cd "$R9_ROOT" && cargo xtask pkg-publish --arch aarch64 --only "$PKG_ONLY" \
 	--elf-dir "$TMPD/elfs" --out "$TMPD/pkgs.idx" --venti-dir "$TMPD/venti" "${SIGN_ARGS[@]}" ) \
 	> "$TMPD/publish1.log" 2>&1 || { tail -80 "$TMPD/publish1.log" >&2; err "pkg-publish gen1 failed"; }
@@ -186,7 +186,7 @@ cp "$TMPD/pkgs.idx" "$STAGE/cfg/r9/pkgs.idx"
 cp "$TMPD/pkgs-gen2.idx" "$STAGE/cfg/r9/pkgs-gen2.idx"
 for name in boot fossilsrv paqfs mount bind rc cat \
 	coreutils archivetools auxtools devtools doctools fstools nettools \
-	migd migctl r9-git stats bar paint vwhois webfs clock; do
+	migd migctl r9-git stats bar paint vwhois webfs clock crlsync; do
 	for idx in "$TMPD/pkgs.idx" "$TMPD/pkgs-gen2.idx"; do
 		sc=$(score_of "$name" "$idx")
 		[ -n "$sc" ] || err "package $name missing from index $idx"
@@ -205,6 +205,54 @@ cat > "$STAGE/cfg/r9/configuration-gen1.nix" <<NIX
     enable = true;
     rootCaPub = "$PUBKEY";
   };
+  boot.root = {
+    method = "fossil";
+    device = "#S/sdF0/data";
+    budgetMiB = 128;
+  };
+  services.fossil.indexPartition = "#S/sdF0/data";
+  services.cpu.migration = {
+    enable = true;
+    maxConcurrentIn = 2;
+    listenAddr = "0.0.0.0:17039";
+    mode = "sim";
+    maxPreCopyRounds = 6;
+    stopAndCopyThresholdPages = 128;
+    cutoverDeadlineMs = 1500;
+    allowV3Principal = true;
+    evacuateOnDrain = true;
+  };
+  services.desktop.bar = {
+    enable = false;
+    position = "tl";
+    separator = " | ";
+    width = 240;
+    dateFormat = "%H:%M";
+    showSysstat = true;
+    showSwap = false;
+  };
+  services.webfs = {
+    enable = false;
+    mountPoint = "/mnt/web";
+    srvName = "webfs";
+    userAgent = "r9-live/1.0";
+    timeoutMs = 15000;
+    maxRedirects = 8;
+  };
+  programs.git = {
+    enable = true;
+    geometricFactor = 4;
+    packCacheMiB = 32;
+    allowFullRepack = false;
+    defaultBranch = "main";
+    userName = "Glenda";
+    userEmail = "glenda@r9.local";
+  };
+  time.timeZone = "America/New_York";
+  environment.variables = {
+    R9_LIVE_GEN = "1";
+    PATH = "/bin";
+  };
   environment.systemPackages = with pkgs; [
     coreutils archivetools auxtools devtools doctools fstools nettools
     migd migctl r9-git stats bar paint vwhois webfs
@@ -220,6 +268,54 @@ cat > "$STAGE/cfg/r9/configuration-gen2.nix" <<NIX
   mesh.join = {
     enable = true;
     rootCaPub = "$PUBKEY";
+  };
+  boot.root = {
+    method = "fossil";
+    device = "#S/sdF0/data";
+    budgetMiB = 256;
+  };
+  services.fossil.indexPartition = "#S/sdF0/data";
+  services.cpu.migration = {
+    enable = true;
+    maxConcurrentIn = 4;
+    listenAddr = "0.0.0.0:17039";
+    mode = "live";
+    maxPreCopyRounds = 8;
+    stopAndCopyThresholdPages = 256;
+    cutoverDeadlineMs = 2000;
+    allowV3Principal = true;
+    evacuateOnDrain = true;
+  };
+  services.desktop.bar = {
+    enable = false;
+    position = "tr";
+    separator = " | ";
+    width = 300;
+    dateFormat = "%H:%M";
+    showSysstat = true;
+    showSwap = true;
+  };
+  services.webfs = {
+    enable = false;
+    mountPoint = "/mnt/web";
+    srvName = "webfs";
+    userAgent = "r9-live/2.0";
+    timeoutMs = 30000;
+    maxRedirects = 4;
+  };
+  programs.git = {
+    enable = true;
+    geometricFactor = 8;
+    packCacheMiB = 64;
+    allowFullRepack = false;
+    defaultBranch = "main";
+    userName = "Glenda";
+    userEmail = "glenda@r9.local";
+  };
+  time.timeZone = "UTC";
+  environment.variables = {
+    R9_LIVE_GEN = "2";
+    PATH = "/bin";
   };
   environment.systemPackages = with pkgs; [
     coreutils archivetools auxtools devtools doctools fstools nettools
@@ -294,6 +390,14 @@ for(p in migd migctl r9-git stats bar paint vwhois webfs){
 	}
 }
 if(~ $ok 1) echo GEN1-OK lock
+if(grep -s 'America/New_York' /cfg/r9/generations/gen-0001/svc/timezone) echo GEN1-OK timezone
+if not { echo GEN1-FAIL timezone; ok=0 }
+if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo GEN1-OK env-seed
+if not { echo GEN1-FAIL env-seed; ok=0 }
+if(grep -s 'fossilbudget=128' /cfg/r9/generations/gen-0001/svc/plan9.ini.frag) echo GEN1-OK plan9-root
+if not { echo GEN1-FAIL plan9-root; ok=0 }
+if(grep -s 'geometricFactor=4' /cfg/r9/generations/gen-0001/svc/git.cfg) echo GEN1-OK git-cfg
+if not { echo GEN1-FAIL git-cfg; ok=0 }
 grep -l discover /proc/[0-9]*/args > /tmp/discover.pid1
 if(test -s /tmp/discover.pid1) echo GEN1-OK daemon-running
 if not { echo GEN1-FAIL daemon-running; ok=0 }
@@ -320,6 +424,14 @@ if not { echo GEN2-FAIL lock-paint-gone; ok=0 }
 bar --once > /tmp/bar2.out
 if(grep -s 'cpu [0-9]*%' /tmp/bar2.out) echo GEN2-OK bar-runs
 if not { echo GEN2-FAIL bar-runs; ok=0 }
+if(grep -s 'UTC' /cfg/r9/generations/gen-0002/svc/timezone) echo GEN2-OK timezone-switched
+if not { echo GEN2-FAIL timezone-switched; ok=0 }
+if(grep -s 'R9_LIVE_GEN=2' /cfg/r9/generations/gen-0002/svc/env.seed) echo GEN2-OK env-switched
+if not { echo GEN2-FAIL env-switched; ok=0 }
+if(grep -s 'fossilbudget=256' /cfg/r9/generations/gen-0002/svc/plan9.ini.frag) echo GEN2-OK plan9-root-switched
+if not { echo GEN2-FAIL plan9-root-switched; ok=0 }
+if(grep -s 'geometricFactor=8' /cfg/r9/generations/gen-0002/svc/git.cfg) echo GEN2-OK git-cfg-switched
+if not { echo GEN2-FAIL git-cfg-switched; ok=0 }
 grep -l discover /proc/[0-9]*/args > /tmp/discover.pid2
 if(hcmp -s /tmp/discover.pid1 /tmp/discover.pid2) echo GEN2-OK daemon-pid-kept
 if not { echo GEN2-FAIL daemon-pid-kept; ok=0 }
@@ -341,6 +453,12 @@ if(hcmp -s /bin/paint /cfg/r9/pkgs-store/@PAINT1@) echo ROLLBACK-OK paint-blake3
 if not { echo ROLLBACK-FAIL paint-blake3; ok=0 }
 if(! test -e /bin/clock) echo ROLLBACK-OK clock-gone
 if not { echo ROLLBACK-FAIL clock-gone; ok=0 }
+if(grep -s 'America/New_York' /cfg/r9/generations/gen-0001/svc/timezone) echo ROLLBACK-OK timezone-restored
+if not { echo ROLLBACK-FAIL timezone-restored; ok=0 }
+if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo ROLLBACK-OK env-restored
+if not { echo ROLLBACK-FAIL env-restored; ok=0 }
+if(grep -s 'fossilbudget=128' /cfg/r9/generations/gen-0001/svc/plan9.ini.frag) echo ROLLBACK-OK plan9-root-restored
+if not { echo ROLLBACK-FAIL plan9-root-restored; ok=0 }
 grep -l discover /proc/[0-9]*/args > /tmp/discover.pid3
 if(hcmp -s /tmp/discover.pid1 /tmp/discover.pid3) echo ROLLBACK-OK daemon-pid-kept
 if not { echo ROLLBACK-FAIL daemon-pid-kept; ok=0 }
@@ -366,6 +484,8 @@ if(test -d /cfg/r9/generations/gen-0001) echo REBOOT-OK gen1-tree
 if not { echo REBOOT-FAIL gen1-tree; ok=0 }
 if(test -d /cfg/r9/generations/gen-0002) echo REBOOT-OK gen2-retained
 if not { echo REBOOT-FAIL gen2-retained; ok=0 }
+if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo REBOOT-OK env-persisted
+if not { echo REBOOT-FAIL env-persisted; ok=0 }
 if(~ $ok 1) echo REBOOT-CHECKS-OK
 if not echo REBOOT-CHECKS-FAIL
 RCFILE
