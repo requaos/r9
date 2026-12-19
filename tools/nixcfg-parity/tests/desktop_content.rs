@@ -1,0 +1,314 @@
+//! Desktop content on the store (T8.4): the base tree manifest, the shared
+//! activation prologue, and the two desktop Nix configurations.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    nixcfg_parity::repo_root()
+}
+
+#[derive(Debug, Default)]
+struct Entry {
+    kind: String,
+    fields: BTreeMap<String, String>,
+}
+
+fn parse_manifest(text: &str) -> Vec<Entry> {
+    let mut entries = vec![Entry { kind: "root".to_owned(), fields: BTreeMap::new() }];
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix("[[").and_then(|l| l.strip_suffix("]]")) {
+            entries.push(Entry { kind: inner.to_owned(), fields: BTreeMap::new() });
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(" = ") {
+            let entry = entries.last_mut().expect("manifest entry");
+            let value = value.trim().trim_matches('"').to_owned();
+            entry.fields.insert(key.trim().to_owned(), value);
+        }
+    }
+    entries
+}
+
+#[test]
+fn desktop_base_manifest_is_the_early_boot_base_tree_plus_the_fifteen_fixtures() {
+    let root = repo_root();
+    let path = root.join("xtask/manifests/arm64/desktop-base.toml");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let entries = parse_manifest(&text);
+    let files: BTreeMap<String, &Entry> = entries
+        .iter()
+        .filter(|e| e.kind == "file")
+        .map(|e| (e.fields.get("path").cloned().unwrap_or_default(), e))
+        .collect();
+    let dirs: Vec<String> = entries
+        .iter()
+        .filter(|e| e.kind == "dir")
+        .filter_map(|e| e.fields.get("path").cloned())
+        .collect();
+
+    assert_eq!(entries[0].fields.get("schema").map(String::as_str), Some("1"));
+    assert_eq!(entries[0].fields.get("arch").map(String::as_str), Some("arm64"));
+    assert_eq!(entries[0].fields.get("image").map(String::as_str), Some("desktop-base"));
+
+    let expected_rust = [
+        ("/arm64/init", "target/std/aarch64/init.elf"),
+        ("/arm64/bin/rc", "target/std/aarch64/rc.elf"),
+        ("/arm64/bin/r9-rebuild", "target/std/aarch64/r9-rebuild.elf"),
+        ("/arm64/bin/bind", "target/std/aarch64/bind.elf"),
+        ("/arm64/bin/cat", "target/std/aarch64/cat.elf"),
+        ("/arm64/bin/test", "target/std/aarch64/coreutils.elf"),
+        ("/arm64/bin/hsleep", "target/std/aarch64/coreutils.elf"),
+    ];
+    for (image_path, from) in expected_rust {
+        let entry = files
+            .get(image_path)
+            .unwrap_or_else(|| panic!("desktop-base.toml missing base file {image_path}"));
+        assert_eq!(entry.fields.get("source").map(String::as_str), Some("rust"), "{image_path}");
+        assert_eq!(entry.fields.get("from").map(String::as_str), Some(from), "{image_path}");
+        assert_eq!(entry.fields.get("mode").map(String::as_str), Some("0755"), "{image_path}");
+    }
+    for entry in entries.iter().filter(|e| e.kind == "file") {
+        if entry.fields.get("source").map(String::as_str) == Some("rust") {
+            let path = entry.fields.get("path").unwrap();
+            assert!(
+                expected_rust.iter().any(|(allowed, _)| allowed == path),
+                "desktop-base.toml stages a store-provided program {path}"
+            );
+        }
+    }
+
+    let expected_workspace = [
+        ("/adm/users", "xtask/fixtures/desktop/users", "0644"),
+        ("/adm/timezone/local", "xtask/fixtures/root/adm/timezone/local", "0644"),
+        ("/adm/mesh/login.keys", "xtask/fixtures/desktop/mesh/login.keys", "0644"),
+        ("/adm/mesh/users", "xtask/fixtures/desktop/mesh/users", "0644"),
+        ("/adm/mesh/users.sig", "xtask/fixtures/desktop/mesh/users.sig", "0644"),
+        ("/adm/mesh/revoked.roar", "xtask/fixtures/desktop/mesh/revoked.roar", "0644"),
+        ("/dev/mouse", "xtask/fixtures/desktop/mouse", "0666"),
+        ("/lib/namespace", "xtask/fixtures/desktop/namespace", "0644"),
+        ("/lib/namespace.mesh", "xtask/fixtures/desktop/namespace.mesh", "0644"),
+        ("/rc/bin/termrc", "xtask/fixtures/desktop/termrc", "0644"),
+        ("/rc/bin/r9-bootstrap", "xtask/fixtures/root/build/aarch64/r9-bootstrap", "0755"),
+        ("/rc/bin/cpurc", "xtask/fixtures/root/rc/launch-base/cpurc", "0755"),
+        ("/rc/lib/rcmain", "xtask/fixtures/root/rc/lib/rcmain", "0644"),
+        ("/sys/lib/plumb/basic", "xtask/fixtures/root/sys/lib/plumb/basic", "0644"),
+        ("/sys/lib/plumb/fileaddr", "xtask/fixtures/root/sys/lib/plumb/fileaddr", "0644"),
+        ("/usr/glenda/lib/mesh.vault", "xtask/fixtures/desktop/mesh/glenda.vault", "0600"),
+        ("/usr/glenda/lib/profile", "xtask/fixtures/desktop/profile", "0644"),
+        ("/usr/glenda/lib/plumbing", "xtask/fixtures/root/usr/glenda/lib/plumbing", "0644"),
+        ("/lib/font/bit/lucm/unicode.9.font", "xtask/fixtures/root/lib/font/bit/lucm/unicode.9.font", "0644"),
+        ("/lib/font/bit/fixed/unicode.6x13.font", "xtask/fixtures/root/lib/font/bit/fixed/unicode.6x13.font", "0644"),
+    ];
+    for (image_path, from, mode) in expected_workspace {
+        let entry = files
+            .get(image_path)
+            .unwrap_or_else(|| panic!("desktop-base.toml missing fixture {image_path}"));
+        assert_eq!(entry.fields.get("source").map(String::as_str), Some("workspace"), "{image_path}");
+        assert_eq!(entry.fields.get("from").map(String::as_str), Some(from), "{image_path}");
+        assert_eq!(entry.fields.get("mode").map(String::as_str), Some(mode), "{image_path}");
+        assert!(
+            root.join(from).is_file(),
+            "desktop-base.toml source {from} is missing from the repo"
+        );
+    }
+    for entry in entries.iter().filter(|e| e.kind == "file") {
+        if entry.fields.get("source").map(String::as_str) == Some("workspace") {
+            let from = entry.fields.get("from").unwrap();
+            assert!(
+                from.starts_with("xtask/fixtures/"),
+                "desktop-base.toml workspace source {from} is not a fixture"
+            );
+        }
+    }
+    for dir in [
+        "/adm",
+        "/adm/mesh",
+        "/adm/timezone",
+        "/arm64",
+        "/arm64/bin",
+        "/bin",
+        "/dev",
+        "/dev/draw",
+        "/lib",
+        "/mnt",
+        "/mnt/acme",
+        "/mnt/plumb",
+        "/mnt/wsys",
+        "/n",
+        "/n/dom",
+        "/proc",
+        "/rc",
+        "/rc/bin",
+        "/rc/lib",
+        "/srv",
+        "/sys/lib/plumb",
+        "/tmp",
+        "/usr/glenda/lib",
+    ] {
+        assert!(dirs.iter().any(|d| d == dir), "desktop-base.toml missing dir {dir}");
+    }
+}
+
+#[test]
+fn activation_prologue_is_shared_by_both_sessions_and_desktop_session_is_unchanged() {
+    let root = repo_root();
+    let rcmain = fs::read_to_string(root.join("xtask/fixtures/root/rc/lib/rcmain"))
+        .expect("read rcmain");
+    assert!(rcmain.contains("fn r9_activate {"), "rcmain defines the shared prologue");
+    for needle in [
+        "/cfg/r9/current",
+        "boot-activate",
+        "r9-system: ready",
+        "r9-system: FAIL",
+        "/srv/r9-sup.ctl",
+        "/proc/$r9_activate_pid/status",
+        "-lt 120",
+        "hsleep",
+        "#c/time",
+    ] {
+        assert!(rcmain.contains(needle), "prologue missing {needle}");
+    }
+
+    let launch = fs::read_to_string(root.join("xtask/fixtures/root/rc/launch-base/termrc"))
+        .expect("read launch-base termrc");
+    assert!(launch.contains("r9_activate"), "launch-base termrc calls the prologue");
+    assert!(
+        !launch.contains("/bin/r9-rebuild boot-activate"),
+        "only the prologue starts boot-activate"
+    );
+    assert!(launch.trim_end().ends_with("exec rc -i"), "launch-base termrc ends in rc -i");
+
+    let desktop = fs::read_to_string(root.join("xtask/fixtures/desktop/termrc"))
+        .expect("read desktop termrc");
+    let prologue = desktop.find("r9_activate").expect("desktop termrc calls the prologue");
+    let headless = desktop.find("desktop_autologin").expect("headless escape");
+    let factotum = desktop.find("factotum -s factotum -m /mnt").expect("factotum");
+    let login = desktop.find("while (! fbcons").expect("fbcons");
+    let user = desktop.find("user=`{cat '#c/hostowner'}").expect("hostowner");
+    let rio = desktop.find("exec rio").expect("rio");
+    assert!(prologue < headless && headless < factotum && factotum < login && login < user && user < rio);
+    for needle in [
+        "ramfs -m /n/dom",
+        "crlsync -1 -k /adm/mesh/login.keys 'r9=/adm/mesh'",
+        "bind '#i' /dev/draw",
+        "ipconfig -D ether /net/ether0",
+        "cpusrv serve 'addr=0.0.0.0:17010'",
+        "plumber",
+        "exec rio",
+    ] {
+        assert!(desktop.contains(needle), "desktop termrc lost {needle}");
+    }
+    assert_eq!(desktop.matches("factotum -s factotum").count(), 1);
+    assert!(!desktop.contains("r9-rebuild"), "desktop termrc uses the shared prologue");
+}
+
+fn nix_eval_json(root: &PathBuf, expr: &str) -> serde_json::Value {
+    let output = std::process::Command::new("nix")
+        .args([
+            "eval",
+            "--json",
+            "--offline",
+            "--impure",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--expr",
+            expr,
+        ])
+        .current_dir(root)
+        .output()
+        .expect("spawn nix eval");
+    assert!(
+        output.status.success(),
+        "nix eval failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("nix eval JSON")
+}
+
+#[test]
+fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
+    let root = repo_root();
+    let desktop = fs::read_to_string(root.join("gates/nix/desktop.nix"))
+        .expect("read gates/nix/desktop.nix");
+    let a64 = fs::read_to_string(root.join("gates/nix/desktop-a64.nix"))
+        .expect("read gates/nix/desktop-a64.nix");
+    assert!(desktop.contains("services.desktop.enable = true"));
+    assert!(desktop.contains("programs = {"));
+    assert!(desktop.contains("rc.enable = true;"));
+    assert!(desktop.contains("starship.enable = true;"));
+    assert!(desktop.contains("\"r9-fonts\" \"r9-nerd-fonts\" \"r9-wallpapers\""));
+    assert!(desktop.contains("kernelProfile = \"virtdesktop\";"));
+    assert!(desktop.contains("method = \"fossil\";"));
+    assert!(desktop.contains("device = \"#S/sdF0/data\";"));
+    assert!(desktop.contains("budgetMiB = 128;"));
+    assert!(a64.contains("imports = [ ./desktop.nix ];"));
+    let assignments = a64
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && line.contains('=') && !line.starts_with("imports"))
+        .count();
+    assert_eq!(assignments, 2, "desktop-a64.nix sets two options only");
+
+    let a64_path = root.join("gates/nix/desktop-a64.nix");
+    let evaluated = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        a64_path.to_str().expect("path"),
+        "aarch64",
+    )
+    .expect("desktop-a64.nix evaluates");
+    let spec = &evaluated.spec;
+    assert_eq!(spec.arch, r9_nixcfg::Arch::Aarch64);
+    assert_eq!(spec.boot_activation.kernel_profile, "virtdesktop");
+    assert_eq!(spec.boot_root.method, "fossil");
+    assert_eq!(spec.boot_root.device.as_deref(), Some("#S/sdF0/data"));
+    assert_eq!(spec.boot_root.budget_mib, 128);
+    assert!(spec.services.desktop.enable);
+    assert!(spec.programs.rc.enable);
+    assert!(spec.programs.starship.enable);
+    assert_eq!(
+        spec.environment.source_trees,
+        vec!["r9-fonts", "r9-nerd-fonts", "r9-wallpapers"]
+    );
+    for name in [
+        "acme", "auxtools", "bar", "bind", "cat", "coreutils", "cpusrv", "crlsync", "domctl",
+        "echo", "exportfs", "factotum", "fbcons", "games", "guitools", "init", "ipconfig", "ls",
+        "migctl", "migd", "mount", "nettools", "paint", "plumb", "plumber", "r9-git",
+        "r9-starship", "ramfs", "rc", "rio", "sam", "vwhois", "wc", "webfs",
+    ] {
+        assert!(
+            spec.environment.system_packages.iter().any(|p| p == name),
+            "desktop systemPackages missing {name}"
+        );
+    }
+    assert!(spec.environment.system_packages.iter().any(|p| p == "audiomux"));
+    // D-33 first root-disk boot: plumber/crlsync stay in termrc, and the
+    // package-less discover unit is off.
+    assert!(!spec.services.desktop.plumber.enable);
+    assert!(!spec.services.crlsync.enable);
+    assert!(!spec.discover.enable);
+
+    let lock = fs::read_to_string(root.join("gates/nixcfg/flake.lock")).expect("flake.lock");
+    let lock: serde_json::Value = serde_json::from_str(&lock).expect("flake.lock JSON");
+    let rev = lock["nodes"]["nixpkgs"]["locked"]["rev"].as_str().expect("nixpkgs rev");
+    let fleet = root.join("nix/lib/eval-r9-fleet.nix");
+    let expr = format!(
+        "let nixpkgs = builtins.getFlake \"github:NixOS/nixpkgs/{rev}\"; \
+         fleetLib = import {} {{ inherit (nixpkgs) lib; }}; \
+         node = fleetLib.evalR9Node {{ module = {}; arch = \"aarch64\"; }}; \
+         in node.spec",
+        fleet.display(),
+        a64_path.display()
+    );
+    let nix_spec = nix_eval_json(&root, &expr);
+    let rust_spec: serde_json::Value =
+        serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("rust JSON");
+    assert_eq!(nix_spec, rust_spec, "host Nix and r9-nixcfg desktop-a64 specs agree");
+}
