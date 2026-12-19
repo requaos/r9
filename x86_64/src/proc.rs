@@ -487,6 +487,8 @@ pub enum ByteBacking {
     /// kernel-owned from exec on.  Arc-shared across rfork (the
     /// source-handle clone).
     Mnt { file: Arc<Vec<u8>> },
+    /// Chunked devmnt staging for arbitrarily large mounted binaries.
+    MntChunked { file: Arc<port::devmnt::StagedExecBytes> },
     /// The header/program-header window an exec parses before staging
     /// (its nominal `len` stands in for the file length).
     MntProbe { file: Arc<Vec<u8>>, len: u64 },
@@ -519,6 +521,7 @@ impl ByteBacking {
                 dst[..n].copy_from_slice(&file[start..start + n]);
                 Ok(n)
             }
+            ByteBacking::MntChunked { file } => Ok(file.read_at(file_off, dst)),
         }
     }
 
@@ -528,6 +531,7 @@ impl ByteBacking {
             ByteBacking::Paq { dir, .. } => u64::from(dir.length),
             ByteBacking::MntProbe { len, .. } => *len,
             ByteBacking::Mnt { file } | ByteBacking::MntSealed { file, .. } => file.len() as u64,
+            ByteBacking::MntChunked { file } => file.len() as u64,
         }
     }
 
@@ -592,6 +596,7 @@ fn derive_image_id(backing: &ByteBacking) -> u32 {
         ByteBacking::Mnt { file }
         | ByteBacking::MntProbe { file, .. }
         | ByteBacking::MntSealed { file, .. } => content_image_id(file),
+        ByteBacking::MntChunked { file } => file.content_hash(),
     };
     if id == 0 { 1 } else { id }
 }
@@ -4111,6 +4116,8 @@ pub(crate) fn sched_loop() -> ! {
     // defensively so the contract holds however this CPU entered; the
     // idle arm's `idle_wait` is the one deliberate unmask window.
     crate::trap::mask_irq();
+    static SCHED_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+    let mut last_activity = SCHED_ACTIVITY.load(Ordering::Relaxed);
     let mut all_blocked = 0u32;
     loop {
         // Publish the proc this CPU just left (sched/reschedule/
@@ -4121,13 +4128,15 @@ pub(crate) fn sched_loop() -> ! {
         release_left_proc();
         // Free any proc this CPU exited since the last iteration (the
         // deferred moribund reap, 05-24) — the hand-off swtch already
-        // moved this CPU off the dead kstack onto the boot table
+        // moved this CPU off the boot table
         // (leave_proc_table).
         reap_moribund();
         let picked = pick_next();
         if picked.is_some() {
             // A context switch (`#c/sysstat`): this cpu takes a proc to run.
             port::smp::count(port::smp::CpuEvent::ContextSwitch);
+            last_activity = SCHED_ACTIVITY.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            all_blocked = 0;
         }
         match picked {
             // SAFETY: sched_context() is seeded (its own per-CPU
@@ -4141,7 +4150,13 @@ pub(crate) fn sched_loop() -> ! {
             // sweeps its slot — after the swtch that follows here.
             Some(ctx) => unsafe { swtch::swtch(&mut *sched_context(), &*ctx) }
             None => {
-                all_blocked += 1;
+                let act = SCHED_ACTIVITY.load(Ordering::Relaxed);
+                if act != last_activity {
+                    last_activity = act;
+                    all_blocked = 0;
+                } else {
+                    all_blocked += 1;
+                }
                 if all_blocked == 200_000 && crate::debugflags::take_wedge_dump() {
                     println!("wedgedbg: fully idle — dumping (pipe-RPC wedge shape)");
                     dump_proc_states();
@@ -5343,6 +5358,16 @@ fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
 /// maps straight into the child's table at the same VA, the sharer count
 /// records the second user, and the child's log gets the record.
 pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+    if rec.size == PAGE_SIZE_4K {
+        let va_win = rec.va & !(port::mem::PAGE_SIZE_2M - 1);
+        if child
+            .mapping_log
+            .get(va_win)
+            .is_some_and(|r| r.size == port::mem::PAGE_SIZE_2M)
+        {
+            return Ok(());
+        }
+    }
     if rec.size == port::mem::PAGE_SIZE_2M {
         let (created, replaced_pt) =
             pml4_map_user_2m(child.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
@@ -5355,6 +5380,17 @@ pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Resu
                 child.mapping_tables.swap_remove(pos);
             }
             free_phys_page(pt);
+        }
+        for i in 0..port::palloc::FRAMES_PER_BLOCK {
+            let pva = rec.va + i * PAGE_SIZE_4K;
+            if let Some(old) = child.mapping_log.get(pva)
+                && old.size == PAGE_SIZE_4K
+            {
+                child.mapping_log.remove(pva);
+                if release_user_page(old.phys as u64) {
+                    free_phys_page(old.phys as u64);
+                }
+            }
         }
         share_user_page(rec.phys as u64);
         if child.mapping_log.insert(*rec).is_err() {
@@ -5599,6 +5635,7 @@ fn rfork_copy(
     if rfmem {
         crate::swap_arch::fork_rfmem_setup(parent, child)?;
     }
+    let _seg_fork_pins = crate::sharedseg::enter_fork_for_segments(parent.segments.as_ref());
     // RFSTACK shares stack mappings below Tos. RFMEM shares Data/Bss; shared
     // attachments retain their frames independently. The log traversal drops
     // PROC_TABLE before the callback, which can allocate. Never overwrite a
@@ -5745,7 +5782,13 @@ fn rfork_copy(
     // be forked at all.
     // Mirror the segment map + demand-page byte source so the child's
     // future faults resolve in the child.
-    child.segments = parent.segments.clone();
+    let cloned_segments = parent.segments.clone();
+    {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        child.segments = cloned_segments;
+    }
+    drop(_seg_fork_pins);
     child.text_source = parent.text_source.clone();
     // The child shares the parent's exec generation: its copied data
     // pages are private PAs, and cache keys must not alias a later

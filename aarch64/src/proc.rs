@@ -405,6 +405,8 @@ pub enum ByteBacking {
     /// block on the server), so the bytes are kernel-owned from exec on.
     /// Arc-shared across rfork (the source-handle clone).
     Mnt { file: Arc<Vec<u8>> },
+    /// Chunked devmnt staging for arbitrarily large mounted binaries.
+    MntChunked { file: Arc<port::devmnt::StagedExecBytes> },
     /// The header/program-header window an exec parses before staging
     /// (its nominal `len` stands in for the file length).
     MntProbe { file: Arc<Vec<u8>>, len: u64 },
@@ -438,6 +440,7 @@ impl ByteBacking {
                 dst[..n].copy_from_slice(&file[start..start + n]);
                 Ok(n)
             }
+            ByteBacking::MntChunked { file } => Ok(file.read_at(file_off, dst)),
         }
     }
 
@@ -449,6 +452,7 @@ impl ByteBacking {
             ByteBacking::Paq { dir, .. } => u64::from(dir.length),
             ByteBacking::MntProbe { len, .. } => *len,
             ByteBacking::Mnt { file } | ByteBacking::MntSealed { file, .. } => file.len() as u64,
+            ByteBacking::MntChunked { file } => file.len() as u64,
         }
     }
 
@@ -1161,6 +1165,7 @@ fn derive_image_id(backing: &ByteBacking) -> u32 {
         ByteBacking::Mnt { file }
         | ByteBacking::MntProbe { file, .. }
         | ByteBacking::MntSealed { file, .. } => content_image_id(file),
+        ByteBacking::MntChunked { file } => file.content_hash(),
     };
     if id == 0 { 1 } else { id }
 }
@@ -3089,6 +3094,8 @@ fn sched_loop() -> ! {
     // profile build.
     #[cfg(dev_exec)]
     let mut cons_wedge = 0u32;
+    static SCHED_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+    let mut last_activity = SCHED_ACTIVITY.load(Ordering::Relaxed);
     let mut all_blocked = 0u32;
     loop {
         // Publish the proc this CPU just left (block/reschedule/moribund
@@ -3105,6 +3112,12 @@ fn sched_loop() -> ! {
         if picked.is_some() {
             // A context switch (`#c/sysstat`): this cpu takes a proc to run.
             port::smp::count(port::smp::CpuEvent::ContextSwitch);
+            last_activity = SCHED_ACTIVITY.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            all_blocked = 0;
+            #[cfg(dev_exec)]
+            {
+                cons_wedge = 0;
+            }
         }
         match picked {
             // SAFETY: sched_context() is seeded (its own per-CPU
@@ -3149,7 +3162,13 @@ fn sched_loop() -> ! {
                         cons_wedge = 0;
                     }
                 }
-                all_blocked = all_blocked + 1;
+                let act = SCHED_ACTIVITY.load(Ordering::Relaxed);
+                if act != last_activity {
+                    last_activity = act;
+                    all_blocked = 0;
+                } else {
+                    all_blocked += 1;
+                }
                 if all_blocked == 200_000 && crate::debugflags::take_wedge_dump() {
                     println!("wedgedbg: ~100s fully idle — dumping (pipe-RPC wedge shape)");
                     dump_proc_states();
@@ -4454,6 +4473,17 @@ pub fn rfork_clone(
 /// exactly as it was.  (The sweep in rfork_copy shares the pages it pages
 /// in through here too.)
 pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+    // A 2 MiB block already covering this 4 KiB VA supersedes it.
+    if rec.size == PAGE_SIZE_4K {
+        let va_win = rec.va & !(port::mem::PAGE_SIZE_2M - 1);
+        if child
+            .mapping_log
+            .get(va_win)
+            .is_some_and(|r| r.size == port::mem::PAGE_SIZE_2M)
+        {
+            return Ok(());
+        }
+    }
     // A shared RFMEM data page is logically writable by both procs: it
     // must never be selected by the evictor (MEM-15/D-14).
     if rec.kind == SegKind::Data {
@@ -4490,6 +4520,17 @@ pub(crate) fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Resu
                 .map_err(|_| "rfork: child shared 2m map failed")?;
             if let Some(l3) = replaced {
                 let _ = pagealloc::deallocate_physpage(l3);
+            }
+            for i in 0..port::palloc::FRAMES_PER_BLOCK {
+                let pva = rec.va + i * PAGE_SIZE_4K;
+                if let Some(old) = child.mapping_log.get(pva)
+                    && old.size == PAGE_SIZE_4K
+                {
+                    child.mapping_log.remove(pva);
+                    if release_user_page(old.phys as u64) {
+                        let _ = pagealloc::deallocate_physpage(PhysAddr::new(old.phys as u64));
+                    }
+                }
             }
         } else {
             (*child.root_table)
@@ -4887,6 +4928,9 @@ fn rfork_copy(
     if rfmem {
         crate::swap_arch::fork_rfmem_setup(parent, child)?;
     }
+    // Exclude 2 MiB promotions/demotions on attached shared segments while
+    // walking `parent.mapping_log` and until `child.segments` is published.
+    let _seg_fork_pins = crate::sharedseg::enter_fork_for_segments(parent.segments.as_ref());
     // Share cached Text/Rodata where possible, otherwise copy and sync
     // executable bytes before the child runs. Tos stays private. RFSTACK shares
     // stack pages; RFMEM shares Data/Bss and subsequent heap growth.
@@ -5083,8 +5127,16 @@ fn rfork_copy(
     // the segment's size, and on a 1 GiB guest a 2 GiB segment could not
     // be forked at all.
     // Mirror the segment map + demand-page byte source so the child's
-    // future faults resolve in the child.
-    child.segments = parent.segments.clone();
+    // future faults resolve in the child. Publish under PROC_TABLE before
+    // releasing `_seg_fork_pins` so subsequent promotions/demotions see the
+    // child as a holder.
+    let cloned_segments = parent.segments.clone();
+    {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        child.segments = cloned_segments;
+    }
+    drop(_seg_fork_pins);
     child.text_source = parent.text_source.clone();
 
     // The fd GROUP semantics per fork(2) +

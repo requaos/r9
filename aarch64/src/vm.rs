@@ -1223,31 +1223,33 @@ pub fn set_user_leaf(va: usize, entry: Entry) -> bool {
     true
 }
 
-/// Clear a leaf PTE in `root` and return the physical page it named.  The
-/// `tlbi vae1is` at the caller's VA removes every cached translation.
+/// Clear a 4 KiB leaf PTE in `root` and return the physical page it named.
+/// Refuses non-4 KiB (2 MiB block) leaves so a 4 KiB unmap can never clear a
+/// 2 MiB block mapping.  The caller runs the TLB shootdown before reuse.
 pub fn clear_leaf_pte(
     root: &mut RootPageTable,
     pgtype: RootPageTableType,
     va: usize,
 ) -> Option<PhysAddr> {
-    let slot = root.leaf_entry_mut(pgtype, va)?;
+    let vmt = VmTraitImpl {};
+    let (slot, PageSize::Page4K) = root.leaf_entry_with_size_mut(&vmt, pgtype, va)? else {
+        return None;
+    };
     let entry = *slot;
     if !entry.valid() {
         return None;
     }
     let pa = entry.phys_addr();
-    // SAFETY: `slot` is a live leaf descriptor in `root`; clearing it is the
-    // unmap.  The caller runs the TLB shootdown before the frame is reused.
+    // SAFETY: `slot` is a live Level 3 leaf descriptor in `root`; clearing it
+    // is the unmap.  The caller runs the TLB shootdown before frame reuse.
     unsafe { write_volatile(slot, Entry::empty()) };
     Some(pa)
 }
 
-/// Tear one kernel leaf mapping down, allocating nothing: under `KERNEL_VM`
-/// (the walk must not meet another CPU's recursive dance), clear the level-3
-/// entry for `va` in the kernel root, then invalidate that VA across the
-/// Inner Shareable domain.  Whether a leaf was there.  For a frame whose
-/// `KZERO + pa` alias is no longer wanted — one going back to the
-/// allocator — and only with no other lock held.
+/// Tear one kernel 4 KiB leaf mapping down, allocating nothing: under
+/// `KERNEL_VM` (the walk must not meet another CPU's recursive dance), clear
+/// the level-3 entry for `va` in the kernel root, then invalidate that VA
+/// across the Inner Shareable domain.  Whether a leaf was there.
 pub fn clear_kernel_leaf(va: usize) -> bool {
     let node = LockNode::new();
     let _kernel_vm = KERNEL_VM.lock(&node);

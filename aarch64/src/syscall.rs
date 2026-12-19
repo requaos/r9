@@ -1618,7 +1618,7 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::e
     /// eagerly at exec because the trap-context pager never RPCs) — far
     /// past every subset binary (rc is ~250 KB), bounded so an untrusted
     /// server can never stream the kernel into an unbounded allocation.
-    const EXEC_STAGE_CAP: usize = 16 * 1024 * 1024;
+    const EXEC_STAGE_CAP: usize = 256 * 1024 * 1024;
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
         return Err(port::errstr::Words::from("exec: no namespace (pre-exec)"));
     };
@@ -1665,8 +1665,8 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::e
                     Err(msg) => return Err(port::errstr::Words::from(msg)),
                 }
             } else {
-                match port::devmnt::read_all(&opened, EXEC_STAGE_CAP) {
-                    Ok(bytes) => ByteBacking::Mnt { file: alloc::sync::Arc::new(bytes) },
+                match port::devmnt::read_all_chunked(&opened, EXEC_STAGE_CAP) {
+                    Ok(bytes) => ByteBacking::MntChunked { file: alloc::sync::Arc::new(bytes) },
                     Err(msg) => {
                         port::namec::close_chan(&opened);
                         return Err(port::errstr::Words::from(msg));
