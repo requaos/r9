@@ -859,6 +859,8 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
     let mut files = activation::RootFiles { root: root.root().to_path_buf() };
     let mut system = RootedSystem::new(root.clone());
     let mut state = SupervisorState::new(HostProcessLauncher::new(root.root().join("sys/log")));
+    // The activation's units start at the resident's zero.
+    state.set_clock(0);
     // A stop has said its own last line: nothing follows it, not the exit
     // line a program otherwise prints for its error.
     if let Err(stopped) = activation::activate(

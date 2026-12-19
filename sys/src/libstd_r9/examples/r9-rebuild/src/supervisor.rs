@@ -31,6 +31,12 @@ pub const DEFAULT_WATCHDOG_SECS: u64 = 120;
 /// One maintenance tick of the resident supervisor.
 pub const SUPERVISOR_TICK: Duration = Duration::from_secs(1);
 
+/// How long after its last start a crashed unit is left before it is
+/// respawned.  A unit that falls over at once would otherwise be relaunched
+/// on every tick, and each relaunch writes its line wherever its log goes:
+/// on a Fossil root that is seven 64 KiB blocks a second.
+pub const RESTART_BACKOFF_SECS: u64 = 30;
+
 /// The watchdog a `TEST` line asks for, inside the clamp.
 pub fn clamp_watchdog_secs(secs: u64) -> u64 {
     secs.clamp(MIN_WATCHDOG_SECS, MAX_WATCHDOG_SECS)
@@ -423,6 +429,12 @@ pub struct SupervisorState<B: ProcessLauncher> {
     previous: Option<String>,
     pending_test: Option<PendingTest>,
     session_pending: Option<String>,
+    /// The resident's clock, seconds since it started, when it has one: the
+    /// time a start is recorded at.  A state without one restarts a crashed
+    /// unit on the next tick, as a host test's does.
+    clock: Option<u64>,
+    /// When each unit was last started, for those started with a clock.
+    started_at: BTreeMap<String, u64>,
     /// How many times a tick has respawned each unit since a plan last
     /// started it.
     restarts: BTreeMap<String, u32>,
@@ -438,8 +450,16 @@ impl<B: ProcessLauncher> SupervisorState<B> {
             previous: None,
             pending_test: None,
             session_pending: None,
+            clock: None,
+            started_at: BTreeMap::new(),
             restarts: BTreeMap::new(),
         }
+    }
+
+    /// The resident's clock, in seconds since it started.  The resident sets
+    /// it before its first activation and on every command and tick.
+    pub fn set_clock(&mut self, now: u64) {
+        self.clock = Some(now);
     }
 
     /// How many times a tick has respawned `id` since a plan last started
@@ -561,6 +581,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
     }
 
     pub fn tick(&mut self, now: u64) -> Result<TickOutcome, SupervisorError> {
+        self.clock = Some(now);
         let mut rolled_back = None;
         if let Some(pending) = self.pending_test.clone()
             && now >= pending.deadline
@@ -579,12 +600,22 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         for spec in active {
             match self.backend.status(&spec.id) {
                 Ok(ProcessStatus::Crashed) => {
+                    // Not before the backoff since its last start: a unit that
+                    // cannot start is respawned twice a minute, not twice a breath.
+                    let held = self
+                        .started_at
+                        .get(&spec.id)
+                        .is_some_and(|started| now.saturating_sub(*started) < RESTART_BACKOFF_SECS);
+                    if held {
+                        continue;
+                    }
                     self.backend.restart(&spec).map_err(|error| {
                         SupervisorError::RestartFailed {
                             id: spec.id.clone(),
                             message: error.to_string(),
                         }
                     })?;
+                    self.note_started(&spec.id);
                     *self.restarts.entry(spec.id.clone()).or_insert(0) += 1;
                     restarted.push(spec.id);
                 }
@@ -653,13 +684,22 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         }
         for unit in &plan.reloaded {
             self.backend.reload(unit)?;
+            self.note_started(&unit.id);
             self.restarts.insert(unit.id.clone(), 0);
         }
         for unit in &plan.started {
             self.backend.start(unit)?;
+            self.note_started(&unit.id);
             self.restarts.insert(unit.id.clone(), 0);
         }
         Ok(())
+    }
+
+    /// A start counts from the resident's clock, when it has one.
+    fn note_started(&mut self, id: &str) {
+        if let Some(now) = self.clock {
+            self.started_at.insert(id.to_owned(), now);
+        }
     }
 
     fn restore_after_failure(
@@ -678,6 +718,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         for unit in old_active.values().filter(|unit| !is_session_owned(&unit.id)) {
             let running = self.backend.status(&unit.id).ok() == Some(ProcessStatus::Running);
             if !running {
+                self.note_started(&unit.id);
                 self.restarts.insert(unit.id.clone(), 0);
                 if let Err(error) = self.backend.start(unit) {
                     errors.push(error.to_string());
@@ -900,6 +941,7 @@ pub fn ctl_command<B: ProcessLauncher, S: ResidentSystem>(
     line: &str,
     now: u64,
 ) -> Result<String, SupervisorError> {
+    state.clock = Some(now);
     let words: Vec<&str> = line.split_whitespace().collect();
     let malformed = SupervisorError::InvalidCommand {
         line: line.to_owned(),

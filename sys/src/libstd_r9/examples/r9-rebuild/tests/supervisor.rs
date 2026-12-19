@@ -554,6 +554,69 @@ fn each_respawn_of_a_crashed_unit_is_counted_until_a_plan_starts_it_again() {
 }
 
 #[test]
+fn a_unit_that_falls_over_at_once_waits_out_the_backoff_between_restarts() {
+    let mut supervisor = SupervisorState::new(MockProcessLauncher::new());
+    supervisor.set_clock(100);
+    supervisor.switch("gen-0001", &[daemon("crlsync", "c1")]).unwrap();
+
+    supervisor.backend_mut().crash("crlsync");
+    assert!(supervisor.tick(101).unwrap().restarted.is_empty(), "not on the next tick");
+    assert!(
+        supervisor
+            .tick(100 + r9_rebuild::supervisor::RESTART_BACKOFF_SECS - 1)
+            .unwrap()
+            .restarted
+            .is_empty()
+    );
+    assert_eq!(
+        supervisor.tick(100 + r9_rebuild::supervisor::RESTART_BACKOFF_SECS).unwrap().restarted,
+        vec!["crlsync"]
+    );
+    assert!(supervisor.backend().is_running("crlsync"));
+
+    // The restart is a start: the next one waits from there.
+    supervisor.backend_mut().crash("crlsync");
+    assert!(supervisor.tick(131).unwrap().restarted.is_empty(), "one second after its restart");
+    assert_eq!(
+        supervisor
+            .tick(
+                100 + r9_rebuild::supervisor::RESTART_BACKOFF_SECS
+                    + r9_rebuild::supervisor::RESTART_BACKOFF_SECS
+            )
+            .unwrap()
+            .restarted,
+        vec!["crlsync"]
+    );
+}
+
+#[test]
+fn a_unit_that_ran_a_while_and_crashed_is_restarted_on_the_next_tick() {
+    let mut supervisor = SupervisorState::new(MockProcessLauncher::new());
+    supervisor.set_clock(100);
+    supervisor.switch("gen-0001", &[daemon("discover", "d1")]).unwrap();
+    supervisor.backend_mut().crash("discover");
+    assert_eq!(
+        supervisor.tick(100 + r9_rebuild::supervisor::RESTART_BACKOFF_SECS).unwrap().restarted,
+        vec!["discover"]
+    );
+}
+
+#[test]
+fn a_command_carries_the_resident_clock_to_the_units_it_starts() {
+    let (mut state, mut system) = booted();
+    let reply = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0002", 500);
+    assert!(reply.starts_with("OK "), "{reply}");
+    assert!(
+        state.backend().start_order().contains(&"discover".to_owned()),
+        "gen-0002 started discover afresh"
+    );
+    state.backend_mut().crash("discover");
+    let backoff = r9_rebuild::supervisor::RESTART_BACKOFF_SECS;
+    assert!(state.tick(500 + backoff - 1).unwrap().restarted.is_empty(), "not before the backoff");
+    assert_eq!(state.tick(500 + backoff).unwrap().restarted, vec!["discover"]);
+}
+
+#[test]
 fn maintenance_restarts_a_crashed_unit_on_its_tick() {
     let (mut state, mut system) = booted();
     state.backend_mut().crash("discover");
