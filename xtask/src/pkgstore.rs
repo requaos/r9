@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `R9PKG01` package publishing and the initrd manifest allowlist gate.
 
 use std::collections::BTreeMap;
