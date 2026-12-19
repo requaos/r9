@@ -386,6 +386,70 @@ fn every_catalog_package_is_selectable_for_both_architectures_and_backed_by_real
 }
 
 #[test]
+fn desktop_manifest_bin_names_are_all_catalog_bins() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .expect("repo root");
+    let text = std::fs::read_to_string(root.join("xtask/manifests/arm64/desktop.toml"))
+        .expect("read desktop.toml");
+    let mut provided = std::collections::BTreeSet::new();
+    for record in pkgs::CATALOG {
+        for bin in record.bins {
+            let expanded = if let Some(rest) = bin.strip_prefix("/<objtype>") {
+                format!("/arm64{rest}")
+            } else if bin.starts_with("/bin/") {
+                format!("/arm64{bin}")
+            } else {
+                (*bin).to_owned()
+            };
+            provided.insert(expanded);
+        }
+    }
+    let mut checked = 0;
+    let mut is_file = false;
+    for line in text.lines() {
+        if let Some(header) = line.strip_prefix("[[") {
+            is_file = header.starts_with("file]]");
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("path = \"") else { continue };
+        let Some(path) = rest.strip_suffix('"') else { continue };
+        if !is_file || !path.starts_with("/arm64/bin/") {
+            continue;
+        }
+        assert!(provided.contains(path), "desktop.toml {path} is not a catalog bin");
+        checked += 1;
+    }
+    assert_eq!(checked, 96, "the arm64 desktop manifest's /arm64/bin names");
+}
+
+#[test]
+fn desktop_remaining_names_are_bins_of_their_providing_packages() {
+    let games = pkgs::lookup("games").unwrap();
+    assert_eq!(games.binary_crate, Some("games"));
+    assert_eq!(games.bins[0], "/<objtype>/bin/games");
+    for alias in [
+        "4s", "5s", "ana", "blabs", "catclock", "festoon", "jukebox", "jukefs", "juggle", "life",
+        "mahjongg", "memo", "mp3dec", "mp3enc", "playlistfs", "sokoban", "sudoku", "xs",
+    ] {
+        let bin = format!("/<objtype>/bin/{alias}");
+        assert!(games.bins.contains(&bin.as_str()), "games bins missing {alias}");
+        let record = pkgs::lookup(alias).unwrap_or_else(|| panic!("missing alias {alias}"));
+        assert_eq!(record.binary_crate, Some("games"));
+        assert_eq!(record.allowed_layers, &["system"]);
+        assert_eq!(record.bins.len(), 1);
+        assert_eq!(record.bins[0], bin);
+    }
+    let guitools = pkgs::lookup("guitools").unwrap();
+    assert!(guitools.bins.contains(&"/<objtype>/bin/guitools"));
+    let factotum = pkgs::lookup("factotum").unwrap();
+    assert_eq!(factotum.bins, &["/<objtype>/bin/factotum", "/<objtype>/bin/session"]);
+    let ipconfig = pkgs::lookup("ipconfig").unwrap();
+    assert_eq!(ipconfig.bins, &["/<objtype>/bin/ip/ipconfig", "/<objtype>/bin/ipconfig"]);
+}
+
+#[test]
 fn service_role_autowiring_covers_cpu_gpu_plumber_upas_cc_and_autoupgrade_on_both_arches() {
     let body = r#"
         system.autoUpgrade.enable = true;

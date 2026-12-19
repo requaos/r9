@@ -28,6 +28,7 @@ const GUI_ALIASES: &[&str] = &[
 ];
 
 const GUI_BINS: &[&str] = &[
+    "/<objtype>/bin/guitools",
     "/<objtype>/bin/stats",
     "/<objtype>/bin/clock",
     "/<objtype>/bin/mclock",
@@ -67,6 +68,33 @@ const GUI_BINS: &[&str] = &[
     "/<objtype>/bin/tweak",
     "/<objtype>/bin/v210",
     "/<objtype>/bin/yuv",
+];
+
+const GAMES_ALIASES: &[&str] = &[
+    "4s", "5s", "ana", "blabs", "catclock", "festoon", "jukebox", "jukefs", "juggle", "life",
+    "mahjongg", "memo", "mp3dec", "mp3enc", "playlistfs", "sokoban", "sudoku", "xs",
+];
+
+const GAMES_BINS: &[&str] = &[
+    "/<objtype>/bin/games",
+    "/<objtype>/bin/4s",
+    "/<objtype>/bin/5s",
+    "/<objtype>/bin/ana",
+    "/<objtype>/bin/blabs",
+    "/<objtype>/bin/catclock",
+    "/<objtype>/bin/festoon",
+    "/<objtype>/bin/jukebox",
+    "/<objtype>/bin/jukefs",
+    "/<objtype>/bin/juggle",
+    "/<objtype>/bin/life",
+    "/<objtype>/bin/mahjongg",
+    "/<objtype>/bin/memo",
+    "/<objtype>/bin/mp3dec",
+    "/<objtype>/bin/mp3enc",
+    "/<objtype>/bin/playlistfs",
+    "/<objtype>/bin/sokoban",
+    "/<objtype>/bin/sudoku",
+    "/<objtype>/bin/xs",
 ];
 
 const RUSTC_SYSROOT_FILES: &[&str] = &[
@@ -113,6 +141,12 @@ macro_rules! gui_pkg {
     };
 }
 
+macro_rules! game_pkg {
+    ($name:literal) => {
+        pkg($name, Some("games"), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/", $name)], &[])
+    };
+}
+
 macro_rules! src_pkg {
     ($name:literal) => {
         pkg($name, None, SOURCE_LAYERS, &[], &[])
@@ -124,8 +158,20 @@ pub const CATALOG: &[PackageRecord] = &[
     initrd_pkg!("fossilsrv"),
     initrd_pkg!("ventisrv"),
     initrd_pkg!("paqfs"),
-    initrd_pkg!("factotum"),
-    pkg("ipconfig", Some("nettools"), INITRD_LAYERS, &["/<objtype>/bin/ip/ipconfig"], &[]),
+    pkg(
+        "factotum",
+        Some("factotum"),
+        INITRD_LAYERS,
+        &["/<objtype>/bin/factotum", "/<objtype>/bin/session"],
+        &[],
+    ),
+    pkg(
+        "ipconfig",
+        Some("nettools"),
+        INITRD_LAYERS,
+        &["/<objtype>/bin/ip/ipconfig", "/<objtype>/bin/ipconfig"],
+        &[],
+    ),
     initrd_pkg!("mount"),
     initrd_pkg!("bind"),
     initrd_pkg!("rc"),
@@ -194,7 +240,7 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("plumb"),
     sys_pkg!("fbcons"),
     sys_pkg!("chat-rs"),
-    sys_pkg!("games"),
+    pkg("games", Some("games"), SYSTEM_LAYERS, GAMES_BINS, &[]),
     sys_pkg!("bar"),
     sys_pkg!("paint"),
     sys_pkg!("vwhois"),
@@ -267,6 +313,24 @@ pub const CATALOG: &[PackageRecord] = &[
     gui_pkg!("tweak"),
     gui_pkg!("v210"),
     gui_pkg!("yuv"),
+    game_pkg!("4s"),
+    game_pkg!("5s"),
+    game_pkg!("ana"),
+    game_pkg!("blabs"),
+    game_pkg!("catclock"),
+    game_pkg!("festoon"),
+    game_pkg!("jukebox"),
+    game_pkg!("jukefs"),
+    game_pkg!("juggle"),
+    game_pkg!("life"),
+    game_pkg!("mahjongg"),
+    game_pkg!("memo"),
+    game_pkg!("mp3dec"),
+    game_pkg!("mp3enc"),
+    game_pkg!("playlistfs"),
+    game_pkg!("sokoban"),
+    game_pkg!("sudoku"),
+    game_pkg!("xs"),
     src_pkg!("r9-src"),
     src_pkg!("libstd-r9-src"),
     src_pkg!("r9-man"),
@@ -296,6 +360,7 @@ pub const TOOLCHAIN_LLVM_PACKAGES: &[&str] = &["rustc-llvm", "rust-lld", "cargo"
 pub const CLANG_TOOLCHAIN_PACKAGES: &[&str] = &["clang", "apex-sysroot", "rust-lld"];
 
 pub const GUI_ALIAS_NAMES: &[&str] = GUI_ALIASES;
+pub const GAME_ALIAS_NAMES: &[&str] = GAMES_ALIASES;
 
 /// Toolchain packages auto-wired into `environment.systemPackages`, mirrored
 /// by `toolchain_system_packages` in `nix/pkgs/r9pkgs.nix`.
@@ -572,6 +637,23 @@ mod tests {
             assert_eq!(record.bins.len(), 1);
             assert!(record.bins[0].ends_with(alias));
         }
+    }
+
+    #[test]
+    fn games_aliases_point_at_games_crate() {
+        let games = lookup("games").unwrap();
+        assert_eq!(games.binary_crate, Some("games"));
+        assert!(games.bins.contains(&"/<objtype>/bin/games"));
+        for alias in GAME_ALIAS_NAMES {
+            let record = lookup(alias).unwrap();
+            assert_eq!(record.binary_crate, Some("games"));
+            assert_eq!(record.bins.len(), 1);
+            assert!(record.bins[0].ends_with(alias));
+            assert!(games.bins.contains(&record.bins[0]));
+        }
+        assert!(lookup("guitools").unwrap().bins.contains(&"/<objtype>/bin/guitools"));
+        assert!(lookup("factotum").unwrap().bins.contains(&"/<objtype>/bin/session"));
+        assert!(lookup("ipconfig").unwrap().bins.contains(&"/<objtype>/bin/ipconfig"));
     }
 
     #[test]

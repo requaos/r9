@@ -65,6 +65,27 @@ let
     "yuv"
   ];
 
+  gamesAliases = [
+    "4s"
+    "5s"
+    "ana"
+    "blabs"
+    "catclock"
+    "festoon"
+    "jukebox"
+    "jukefs"
+    "juggle"
+    "life"
+    "mahjongg"
+    "memo"
+    "mp3dec"
+    "mp3enc"
+    "playlistfs"
+    "sokoban"
+    "sudoku"
+    "xs"
+  ];
+
   initrdNames = [
     "boot"
     "fossilsrv"
@@ -182,7 +203,13 @@ let
         inherit name;
         binary_crate = "nettools";
         allowed_layers = [ "initrd" "system" ];
-        bins = [ "/<objtype>/bin/ip/ipconfig" ];
+        bins = [ "/<objtype>/bin/ip/ipconfig" "/<objtype>/bin/ipconfig" ];
+      }
+      else if name == "factotum"
+      then mkPkg {
+        inherit name;
+        allowed_layers = [ "initrd" "system" ];
+        bins = [ "/<objtype>/bin/factotum" "/<objtype>/bin/session" ];
       }
       else mkPkg { inherit name; allowed_layers = [ "initrd" "system" ]; })
     initrdNames;
@@ -195,6 +222,7 @@ let
         if name == "init" then [ "/<objtype>/init" ]
         else if name == "cpusrv" then [ "/<objtype>/bin/cpusrv" "/<objtype>/bin/cpu" "/<objtype>/bin/import" ]
         else if name == "sam" then [ "/<objtype>/bin/sam" "/<objtype>/bin/aux/samterm" ]
+        else if name == "games" then [ "/<objtype>/bin/games" ] ++ map (alias: "/<objtype>/bin/${alias}") gamesAliases
         else if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ]
         else if name == "r9-starship" then [ "/<objtype>/bin/r9-starship" "/bin/starship" ]
         else binFor name;
@@ -224,7 +252,7 @@ let
     name = "guitools";
     binary_crate = "guitools";
     allowed_layers = [ "system" ];
-    bins = map (alias: "/<objtype>/bin/${alias}") guitoolsAliases;
+    bins = [ "/<objtype>/bin/guitools" ] ++ map (alias: "/<objtype>/bin/${alias}") guitoolsAliases;
   };
 
   guitoolsAliasPackages = map
@@ -234,6 +262,15 @@ let
       allowed_layers = [ "system" ];
     })
     guitoolsAliases;
+
+  gamesAliasPackages = map
+    (name: mkPkg {
+      inherit name;
+      binary_crate = "games";
+      allowed_layers = [ "system" ];
+      bins = [ "/<objtype>/bin/${name}" ];
+    })
+    gamesAliases;
 
   sourcePackages = map
     (name: mkPkg {
@@ -251,6 +288,7 @@ let
     ++ toolchainPackages
     ++ [ guitoolsPackage ]
     ++ guitoolsAliasPackages
+    ++ gamesAliasPackages
     ++ sourcePackages;
 
   catalog = builtins.listToAttrs
