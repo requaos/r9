@@ -5,26 +5,206 @@
 # Apply after 0001-host-triples-r9.patch from a rustc checkout root:
 #   git apply -p1 tools/r9-toolchain/patches/rustc/0002-pipe-procmacro-r9.patch
 #
-# On target_os = "r9" rustc_metadata no longer dlopens a proc-macro dylib and
-# no longer compiles or links libloading.  Instead it locates a static ELF64
-# proc-macro server beside the proc-macro crate's metadata/dylib path
-# (`<artifact>.r9pm`, e.g. libfoo-HASH.rmeta -> libfoo-HASH.r9pm, or the same
-# stem without its extension) and rustc_expand drives it over stdin/stdout
-# pipes using the r9-procmacro-srv protocol in
-# tools/r9-toolchain/crates/r9-procmacro-srv/:
-#   4-byte big-endian payload length + payload of big-endian tags, integers
-#   and u32-length-prefixed UTF-8 strings; VersionCheck/ListMacros/
-#   ExpandDerive/ExpandAttr/ExpandFnLike/Shutdown and their responses.
-# Macro names/kinds/helper attributes come from the proc-macro crate's rmeta,
-# token streams are rendered with pprust and re-lexed with source_str_to_stream,
-# and expansions return full source items/code as the protocol specifies.
+# On target_os = "r9" proc-macro crates are emitted as static ELF64 server
+# executables (`libfoo-HASH.r9pm`) alongside their `.rmeta` sidecar (written
+# for r9 proc-macro crates even with `--emit=link` alone):
+#   * proc_macro_harness injects a `fn main()` that calls
+#     `proc_macro::bridge::r9::serve(&__R9_PROC_MACRO_DECLS)`, so the crate's
+#     derived `ProcMacro` table is linked into the executable and rustc's
+#     entry/`main` wrapper builds a normal static ELF;
+#   * `library/proc_macro/src/bridge/r9.rs` implements a local token server and
+#     the r9-procmacro-srv framed stdin/stdout protocol
+#     (`tools/r9-toolchain/crates/r9-procmacro-srv`): 4-byte big-endian payload
+#     length + big-endian tags/integers + u32-length-prefixed UTF-8 strings;
+#     VersionCheck/ListMacros/ExpandDerive/ExpandAttr/ExpandFnLike/Shutdown
+#     and their responses;
+#   * `rustc_session`/`rustc_codegen_ssa` name and link r9 proc-macro crates as
+#     `.r9pm` static executables (never `-shared`, no embedded `.rustc`
+#     metadata, no version-script export list); temporary cgu object names are
+#     kept short on r9 because APEX's `_dirfstat` fixed buffer cannot stat
+#     ramfs entries with names longer than ~46 bytes;
+#   * `rustc_metadata::locator` recognizes `.r9pm` as the proc-macro dylib
+#     candidate and reads the sibling `.rmeta` sidecar; `creader` no longer
+#     compiles or links libloading on r9 and locates `<artifact>.r9pm` beside
+#     the proc-macro crate's metadata/dylib path; metadata sidecar output uses
+#     read/write instead of Plan 9's same-directory-only wstat rename;
+#   * `rustc_expand` drives the `.r9pm` process over stdin/stdout pipes using
+#     `proc_macro_pipe.rs`; macro names/kinds/helper attributes come from the
+#     proc-macro crate's rmeta, token streams are rendered with pprust and
+#     re-lexed with source_str_to_stream, and expansions return source items/
+#     code as the protocol specifies.
 # `load_symbol_from_dylib` is a no-dlopen stub on r9; codegen backends are
 # expected to be linked statically rather than hot-plugged from a dylib.
+diff --git a/compiler/rustc_builtin_macros/src/proc_macro_harness.rs b/compiler/rustc_builtin_macros/src/proc_macro_harness.rs
+index e30d506..dfbdd0b 100644
+--- a/compiler/rustc_builtin_macros/src/proc_macro_harness.rs
++++ b/compiler/rustc_builtin_macros/src/proc_macro_harness.rs
+@@ -13,6 +13,7 @@ use rustc_session::Session;
+ use rustc_span::hygiene::AstPass;
+ use rustc_span::source_map::SourceMap;
+ use rustc_span::{DUMMY_SP, Ident, Span, Symbol, kw, sym};
++use rustc_target::spec::Os;
+ use smallvec::smallvec;
+ use thin_vec::{ThinVec, thin_vec};
+ 
+@@ -85,7 +86,7 @@ pub fn inject(
+     }
+ 
+     let decls = mk_decls(&mut cx, &macros);
+-    krate.items.push(decls);
++    krate.items.extend(decls);
+ }
+ 
+ impl<'a> CollectProcMacros<'a> {
+@@ -280,7 +281,7 @@ impl<'a> Visitor<'a> for CollectProcMacros<'a> {
+ //              // ...
+ //          ];
+ //      }
+-fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
++fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Vec<Box<ast::Item>> {
+     let expn_id = cx.resolver.expansion_for_ast_pass(
+         DUMMY_SP,
+         AstPass::ProcMacroHarness,
+@@ -288,9 +289,22 @@ fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
+         None,
+     );
+     let span = DUMMY_SP.with_def_site_ctxt(expn_id.to_expn_id());
++    let is_r9 = cx.sess.target.os == Os::R9;
+ 
+-    let proc_macro = Ident::new(sym::proc_macro, span);
+-    let krate = cx.item(span, ast::AttrVec::new(), ast::ItemKind::ExternCrate(None, proc_macro));
++    let proc_macro = if is_r9 {
++        Ident::from_str_and_span("__r9_proc_macro", span)
++    } else {
++        Ident::new(sym::proc_macro, span)
++    };
++    let krate = if is_r9 {
++        cx.item(
++            span,
++            ast::AttrVec::new(),
++            ast::ItemKind::ExternCrate(Some(sym::proc_macro), proc_macro),
++        )
++    } else {
++        cx.item(span, ast::AttrVec::new(), ast::ItemKind::ExternCrate(None, proc_macro))
++    };
+ 
+     let bridge = Ident::new(sym::bridge, span);
+     let client = Ident::new(sym::client, span);
+@@ -362,6 +376,56 @@ fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
+         })
+         .collect();
+ 
++    if is_r9 {
++        let decls_ident = Ident::from_str_and_span("__R9_PROC_MACRO_DECLS", span);
++        let mut decls_static = cx.item_static(
++            span,
++            decls_ident,
++            cx.ty_ref(
++                span,
++                cx.ty(
++                    span,
++                    ast::TyKind::Slice(
++                        cx.ty_path(cx.path(span, vec![proc_macro, bridge, client, proc_macro_ty])),
++                    ),
++                ),
++                None,
++                ast::Mutability::Not,
++            ),
++            ast::Mutability::Not,
++            cx.expr_array_ref(span, decls),
++        );
++        decls_static.attrs.extend([
++            cx.attr_word(sym::rustc_proc_macro_decls, span),
++            cx.attr_word(sym::used, span),
++            cx.attr_nested_word(sym::allow, sym::deprecated, span),
++        ]);
++
++        let r9_mod = Ident::from_str_and_span("r9", span);
++        let serve = Ident::from_str_and_span("serve", span);
++        let serve_path = cx.path(span, vec![proc_macro, bridge, r9_mod, serve]);
++        let decls_ref = cx.expr_path(cx.path_ident(span, decls_ident));
++        let call = cx.expr_call(span, cx.expr_path(serve_path), thin_vec![decls_ref]);
++        let main_body = cx.block_expr(call);
++        let decl = cx.fn_decl(ThinVec::new(), ast::FnRetTy::Default(span));
++        let sig = ast::FnSig { decl, header: ast::FnHeader::default(), span };
++        let main_kind = ast::ItemKind::Fn(Box::new(ast::Fn {
++            defaultness: ast::Defaultness::Final,
++            sig,
++            ident: Ident::new(sym::main, span),
++            generics: ast::Generics::default(),
++            contract: None,
++            body: Some(main_body),
++            define_opaque: None,
++            eii_impls: ThinVec::new(),
++        }));
++        let main_attrs = thin_vec![cx.attr_word(sym::rustc_main, span)];
++        let main_item = cx.item(span, main_attrs, main_kind);
++
++        let items = AstFragment::Items(smallvec![krate, decls_static, main_item]);
++        return cx.monotonic_expander().fully_expand_fragment(items).make_items().into_iter().collect();
++    }
++
+     let mut decls_static = cx.item_static(
+         span,
+         Ident::new(sym::_DECLS, span),
+@@ -398,5 +462,5 @@ fn mk_decls(cx: &mut ExtCtxt<'_>, macros: &[ProcMacro]) -> Box<ast::Item> {
+ 
+     // Integrate the new item into existing module structures.
+     let items = AstFragment::Items(smallvec![anon_constant]);
+-    cx.monotonic_expander().fully_expand_fragment(items).make_items().pop().unwrap()
++    cx.monotonic_expander().fully_expand_fragment(items).make_items().into_iter().collect()
+ }
+diff --git a/compiler/rustc_codegen_ssa/src/back/link.rs b/compiler/rustc_codegen_ssa/src/back/link.rs
+index c8109db..a8cefcb 100644
+--- a/compiler/rustc_codegen_ssa/src/back/link.rs
++++ b/compiler/rustc_codegen_ssa/src/back/link.rs
+@@ -1733,6 +1733,10 @@ fn exec_linker(
+ }
+ 
+ fn link_output_kind(sess: &Session, crate_type: CrateType) -> LinkOutputKind {
++    if crate_type == CrateType::ProcMacro && sess.target.os == rustc_target::spec::Os::R9 {
++        // r9 proc-macro crates are static server executables, never dylibs.
++        return LinkOutputKind::StaticNoPicExe;
++    }
+     let kind = match (crate_type, sess.crt_static(Some(crate_type)), sess.relocation_model()) {
+         (CrateType::Executable, _, _) if sess.is_wasi_reactor() => LinkOutputKind::WasiReactorExe,
+         (CrateType::Executable, false, RelocModel::Pic | RelocModel::Pie) => {
+@@ -2108,8 +2112,12 @@ fn add_local_crate_metadata_objects(
+ ) {
+     // When linking a dynamic library, we put the metadata into a section of the
+     // executable. This metadata is in a separate object file from the main
+-    // object file, so we create and link it in here.
+-    if matches!(crate_type, CrateType::Dylib | CrateType::ProcMacro) {
++    // object file, so we create and link it in here. r9 proc-macro servers
++    // carry their metadata in the sibling `.rmeta` sidecar instead.
++    if matches!(crate_type, CrateType::Dylib | CrateType::ProcMacro)
++        && !(crate_type == CrateType::ProcMacro
++            && sess.target.os == rustc_target::spec::Os::R9)
++    {
+         let data = archive_builder_builder.create_dylib_metadata_wrapper(
+             sess,
+             &metadata,
+diff --git a/compiler/rustc_codegen_ssa/src/back/linker.rs b/compiler/rustc_codegen_ssa/src/back/linker.rs
+index 095778b..ad8a93f 100644
+--- a/compiler/rustc_codegen_ssa/src/back/linker.rs
++++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
+@@ -795,6 +795,11 @@ impl<'a> Linker for GccLinker<'a> {
+         crate_type: CrateType,
+         symbols: &[(String, SymbolExportKind)],
+     ) {
++        if crate_type == CrateType::ProcMacro
++            && self.sess.target.os == rustc_target::spec::Os::R9
++        {
++            return;
++        }
+         // Symbol visibility in object files typically takes care of this.
+         if crate_type == CrateType::Executable {
+             let should_export_executable_symbols =
 diff --git a/compiler/rustc_expand/src/lib.rs b/compiler/rustc_expand/src/lib.rs
-index 89540a9a..cde76e45 100644
+index 89540a9..cde76e4 100644
 --- a/compiler/rustc_expand/src/lib.rs
 +++ b/compiler/rustc_expand/src/lib.rs
-@@ -13,6 +13,8 @@
+@@ -13,6 +13,8 @@ mod build;
  mod errors;
  mod mbe;
  mod placeholders;
@@ -34,10 +214,10 @@ index 89540a9a..cde76e45 100644
  mod stats;
  
 diff --git a/compiler/rustc_expand/src/proc_macro.rs b/compiler/rustc_expand/src/proc_macro.rs
-index ea63ff7b..e05aa1cc 100644
+index ea63ff7..e05aa1c 100644
 --- a/compiler/rustc_expand/src/proc_macro.rs
 +++ b/compiler/rustc_expand/src/proc_macro.rs
-@@ -285,3 +285,168 @@ fn with<F, R>(f: F) -> R
+@@ -285,3 +285,168 @@ impl QueryDeriveExpandCtx {
  // When we invoke a query to expand a derive proc macro, we need to provide it with the expansion
  // context and derive Client. We do that using a thread-local.
  scoped_tls::scoped_thread_local!(static DERIVE_EXPAND_CTX: QueryDeriveExpandCtx);
@@ -208,7 +388,7 @@ index ea63ff7b..e05aa1cc 100644
 +}
 diff --git a/compiler/rustc_expand/src/proc_macro_pipe.rs b/compiler/rustc_expand/src/proc_macro_pipe.rs
 new file mode 100644
-index 00000000..d9fef709
+index 0000000..d9fef70
 --- /dev/null
 +++ b/compiler/rustc_expand/src/proc_macro_pipe.rs
 @@ -0,0 +1,339 @@
@@ -552,7 +732,7 @@ index 00000000..d9fef709
 +    Ok(payload)
 +}
 diff --git a/compiler/rustc_metadata/Cargo.toml b/compiler/rustc_metadata/Cargo.toml
-index 1b40d9f6..49d92dcc 100644
+index 1b40d9f..49d92dc 100644
 --- a/compiler/rustc_metadata/Cargo.toml
 +++ b/compiler/rustc_metadata/Cargo.toml
 @@ -6,7 +6,6 @@ edition = "2024"
@@ -576,7 +756,7 @@ index 1b40d9f6..49d92dcc 100644
  # tidy-alphabetical-start
  libc = "0.2"
 diff --git a/compiler/rustc_metadata/src/creader.rs b/compiler/rustc_metadata/src/creader.rs
-index 4000f124..e71bac67 100644
+index 4000f12..e71bac6 100644
 --- a/compiler/rustc_metadata/src/creader.rs
 +++ b/compiler/rustc_metadata/src/creader.rs
 @@ -1,8 +1,12 @@
@@ -592,7 +772,7 @@ index 4000f124..e71bac67 100644
  use std::time::Duration;
  use std::{cmp, env, iter};
  
-@@ -14,14 +18,20 @@
+@@ -14,14 +18,20 @@ use rustc_data_structures::svh::Svh;
  use rustc_data_structures::sync::{self, FreezeReadGuard, FreezeWriteGuard};
  use rustc_data_structures::unord::UnordMap;
  use rustc_expand::base::SyntaxExtension;
@@ -614,7 +794,7 @@ index 4000f124..e71bac67 100644
  use rustc_proc_macro::bridge::client::ProcMacro;
  use rustc_session::Session;
  use rustc_session::config::{
-@@ -607,6 +617,7 @@ fn register_crate<'tcx>(
+@@ -607,6 +617,7 @@ impl CStore {
              private_dep,
          )?;
  
@@ -622,7 +802,7 @@ index 4000f124..e71bac67 100644
          let raw_proc_macros = if crate_root.is_proc_macro_crate() {
              let temp_root;
              let (dlsym_source, dlsym_root) = match &host_lib {
-@@ -622,6 +633,34 @@ fn register_crate<'tcx>(
+@@ -622,6 +633,34 @@ impl CStore {
              None
          };
  
@@ -657,7 +837,7 @@ index 4000f124..e71bac67 100644
          let crate_metadata = CrateMetadata::new(
              tcx,
              self,
-@@ -904,6 +943,7 @@ fn resolve_crate_deps(
+@@ -904,6 +943,7 @@ impl CStore {
          Ok(crate_num_map)
      }
  
@@ -665,7 +845,7 @@ index 4000f124..e71bac67 100644
      fn dlsym_proc_macros(
          &self,
          sess: &Session,
-@@ -1360,10 +1400,31 @@ fn visit_item(&mut self, item: &'ast ast::Item) {
+@@ -1360,10 +1400,31 @@ fn fn_spans(krate: &ast::Crate, name: Symbol) -> Vec<Span> {
      f.spans
  }
  
@@ -705,7 +885,7 @@ index 4000f124..e71bac67 100644
  fn load_dylib(path: &Path, max_attempts: usize) -> Result<libloading::Library, String> {
      assert!(max_attempts > 0);
  
-@@ -1454,6 +1516,7 @@ fn from(err: DylibError) -> CrateError {
+@@ -1454,6 +1516,7 @@ impl From<DylibError> for CrateError {
      }
  }
  
@@ -728,11 +908,185 @@ index 4000f124..e71bac67 100644
 +        String::from(": dynamic library loading is unavailable on r9 (no dlopen)"),
 +    ))
 +}
+diff --git a/compiler/rustc_metadata/src/fs.rs b/compiler/rustc_metadata/src/fs.rs
+index 1eaad26..79f8f4a 100644
+--- a/compiler/rustc_metadata/src/fs.rs
++++ b/compiler/rustc_metadata/src/fs.rs
+@@ -4,6 +4,7 @@ use std::{fs, io};
+ use rustc_data_structures::temp_dir::MaybeTempDir;
+ use rustc_fs_util::TempDirBuilder;
+ use rustc_middle::ty::TyCtxt;
++use rustc_target::spec::Os;
+ use rustc_session::Session;
+ use rustc_session::config::{CrateType, OutFileName, OutputType};
+ use rustc_session::output::filename_for_metadata;
+@@ -73,8 +74,12 @@ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
+ 
+     // If the user requests metadata as output, rename `metadata_filename`
+     // to the expected output `out_filename`. The match above should ensure
+-    // this file always exists.
+-    let need_metadata_file = tcx.sess.opts.output_types.contains_key(&OutputType::Metadata);
++    // this file always exists. r9 proc-macro crates always emit the rmeta
++    // sidecar beside their `.r9pm` static server binary.
++    let r9_proc_macro = tcx.sess.target.os == Os::R9
++        && tcx.crate_types().contains(&CrateType::ProcMacro);
++    let need_metadata_file =
++        tcx.sess.opts.output_types.contains_key(&OutputType::Metadata) || r9_proc_macro;
+     let (metadata_filename, metadata_tmpdir) = if need_metadata_file {
+         let filename = match out_filename {
+             OutFileName::Real(ref path) => {
+@@ -113,7 +118,19 @@ pub fn encode_and_write_metadata(tcx: TyCtxt<'_>) -> EncodedMetadata {
+ 
+ #[cfg(not(target_os = "linux"))]
+ pub fn non_durable_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
+-    std::fs::rename(src, dst)
++    #[cfg(target_os = "r9")]
++    {
++        // Plan 9's wstat rename stays within one directory; the metadata
++        // tempdir is a child of the output directory, so copy instead.
++        let data = std::fs::read(src)?;
++        std::fs::write(dst, data)?;
++        let _ = std::fs::remove_file(src);
++        Ok(())
++    }
++    #[cfg(not(target_os = "r9"))]
++    {
++        std::fs::rename(src, dst)
++    }
+ }
+ 
+ /// This function attempts to bypass the auto_da_alloc heuristic implemented by some filesystems
+diff --git a/compiler/rustc_metadata/src/locator.rs b/compiler/rustc_metadata/src/locator.rs
+index 004d73d..b075fff 100644
+--- a/compiler/rustc_metadata/src/locator.rs
++++ b/compiler/rustc_metadata/src/locator.rs
+@@ -230,7 +230,7 @@ use rustc_session::search_paths::PathKind;
+ use rustc_session::utils::CanonicalizedPath;
+ use rustc_session::{Session, config};
+ use rustc_span::{Span, Symbol};
+-use rustc_target::spec::{Target, TargetTuple};
++use rustc_target::spec::{Os, Target, TargetTuple};
+ use tempfile::Builder as TempFileBuilder;
+ use tracing::{debug, info};
+ 
+@@ -383,17 +383,23 @@ impl<'a> CrateLocator<'a> {
+         extra_prefix: &str,
+         seen_paths: &mut FxHashSet<PathBuf>,
+     ) -> Result<Option<Library>, CrateError> {
++        let r9_proc_macro = self.is_proc_macro && self.target.os == Os::R9;
+         let rmeta_prefix = &format!("lib{}{}", self.crate_name, extra_prefix);
+         let rlib_prefix = rmeta_prefix;
+-        let dylib_prefix =
+-            &format!("{}{}{}", self.target.dll_prefix, self.crate_name, extra_prefix);
++        let dylib_prefix = format!(
++            "{}{}{}",
++            if r9_proc_macro { "lib" } else { &*self.target.dll_prefix },
++            self.crate_name,
++            extra_prefix
++        );
+         let staticlib_prefix =
+             &format!("{}{}{}", self.target.staticlib_prefix, self.crate_name, extra_prefix);
+         let interface_prefix = rmeta_prefix;
+ 
+         let rmeta_suffix = ".rmeta";
+         let rlib_suffix = ".rlib";
+-        let dylib_suffix = &self.target.dll_suffix;
++        let dylib_suffix: &str =
++            if r9_proc_macro { ".r9pm" } else { &*self.target.dll_suffix };
+         let staticlib_suffix = &self.target.staticlib_suffix;
+         let interface_suffix = ".rs";
+ 
+@@ -430,7 +436,7 @@ impl<'a> CrateLocator<'a> {
+             for (prefix, suffix, kind) in [
+                 (rlib_prefix.as_str(), rlib_suffix, CrateFlavor::Rlib),
+                 (rmeta_prefix.as_str(), rmeta_suffix, CrateFlavor::Rmeta),
+-                (dylib_prefix, dylib_suffix, CrateFlavor::Dylib),
++                (dylib_prefix.as_str(), dylib_suffix, CrateFlavor::Dylib),
+                 (interface_prefix, interface_suffix, CrateFlavor::SDylib),
+             ] {
+                 if prefix == staticlib_prefix && suffix == staticlib_suffix {
+@@ -779,6 +785,10 @@ impl<'a> CrateLocator<'a> {
+                 if file.ends_with(".rs") {
+                     sdylib_interfaces.insert(loc_canon.clone());
+                 }
++                if file.ends_with(".r9pm") && self.target.os == Os::R9 {
++                    dylibs.insert(loc_canon.clone());
++                    continue;
++                }
+             }
+             let dll_prefix = self.target.dll_prefix.as_ref();
+             let dll_suffix = self.target.dll_suffix.as_ref();
+@@ -877,33 +887,40 @@ fn get_metadata_section<'p>(
+             rmeta
+         }
+         CrateFlavor::Dylib => {
+-            let buf =
+-                loader.get_dylib_metadata(target, filename).map_err(MetadataError::LoadFailure)?;
+-            let header_len = METADATA_HEADER.len();
+-            // header + u64 length of data
+-            let data_start = header_len + 8;
+-
+-            debug!("checking {} bytes of metadata-version stamp", header_len);
+-            let header = &buf[..cmp::min(header_len, buf.len())];
+-            if header != METADATA_HEADER {
+-                return Err(MetadataError::LoadFailure(format!(
+-                    "invalid metadata version found: {}",
+-                    filename.display()
+-                )));
+-            }
++            let mut sidecar = filename.to_path_buf();
++            sidecar.set_extension("rmeta");
++            if target.os == Os::R9 && sidecar.exists() {
++                get_rmeta_metadata_section(&sidecar)?
++            } else {
++                let buf = loader
++                    .get_dylib_metadata(target, filename)
++                    .map_err(MetadataError::LoadFailure)?;
++                let header_len = METADATA_HEADER.len();
++                // header + u64 length of data
++                let data_start = header_len + 8;
++
++                debug!("checking {} bytes of metadata-version stamp", header_len);
++                let header = &buf[..cmp::min(header_len, buf.len())];
++                if header != METADATA_HEADER {
++                    return Err(MetadataError::LoadFailure(format!(
++                        "invalid metadata version found: {}",
++                        filename.display()
++                    )));
++                }
+ 
+-            // Length of the metadata - this allows linkers to pad the section if they want
+-            let Ok(len_bytes) =
+-                <[u8; 8]>::try_from(&buf[header_len..cmp::min(data_start, buf.len())])
+-            else {
+-                return Err(MetadataError::LoadFailure(
+-                    "invalid metadata length found".to_string(),
+-                ));
+-            };
+-            let metadata_len = u64::from_le_bytes(len_bytes) as usize;
++                // Length of the metadata - this allows linkers to pad the section if they want
++                let Ok(len_bytes) =
++                    <[u8; 8]>::try_from(&buf[header_len..cmp::min(data_start, buf.len())])
++                else {
++                    return Err(MetadataError::LoadFailure(
++                        "invalid metadata length found".to_string(),
++                    ));
++                };
++                let metadata_len = u64::from_le_bytes(len_bytes) as usize;
+ 
+-            // Header is okay -> inflate the actual metadata
+-            buf.slice(|buf| &buf[data_start..(data_start + metadata_len)])
++                // Header is okay -> inflate the actual metadata
++                buf.slice(|buf| &buf[data_start..(data_start + metadata_len)])
++            }
+         }
+         CrateFlavor::Rmeta => get_rmeta_metadata_section(filename)?,
+     };
 diff --git a/compiler/rustc_metadata/src/rmeta/decoder.rs b/compiler/rustc_metadata/src/rmeta/decoder.rs
-index c7423386..0d3a27d3 100644
+index c742338..0d3a27d 100644
 --- a/compiler/rustc_metadata/src/rmeta/decoder.rs
 +++ b/compiler/rustc_metadata/src/rmeta/decoder.rs
-@@ -14,7 +14,10 @@
+@@ -14,7 +14,10 @@ use rustc_data_structures::owned_slice::OwnedSlice;
  use rustc_data_structures::sync::Lock;
  use rustc_data_structures::unhash::UnhashMap;
  use rustc_expand::base::{SyntaxExtension, SyntaxExtensionKind};
@@ -743,7 +1097,7 @@ index c7423386..0d3a27d3 100644
  use rustc_hir::Safety;
  use rustc_hir::def::Res;
  use rustc_hir::def_id::{CRATE_DEF_INDEX, LOCAL_CRATE};
-@@ -26,6 +29,7 @@
+@@ -26,6 +29,7 @@ use rustc_middle::mir::interpret::{AllocDecodingSession, AllocDecodingState};
  use rustc_middle::ty::Visibility;
  use rustc_middle::ty::codec::TyDecoder;
  use rustc_middle::{bug, implement_ty_decoder};
@@ -751,7 +1105,7 @@ index c7423386..0d3a27d3 100644
  use rustc_proc_macro::bridge::client::ProcMacro;
  use rustc_serialize::opaque::MemDecoder;
  use rustc_serialize::{Decodable, Decoder};
-@@ -42,6 +46,7 @@
+@@ -42,6 +46,7 @@ use crate::creader::CStore;
  use crate::eii::EiiMapEncodedKeyValue;
  use crate::rmeta::table::IsDefault;
  use crate::rmeta::*;
@@ -768,7 +1122,7 @@ index c7423386..0d3a27d3 100644
      /// Source maps for code from the crate.
      source_map_import_info: Lock<Vec<Option<ImportedSourceFile>>>,
      /// For every definition in this crate, maps its `DefPathHash` to its `DefIndex`.
-@@ -966,6 +971,7 @@ fn missing(self, descr: &str, id: DefIndex) -> ! {
+@@ -966,6 +971,7 @@ impl<'a> CrateMetadataRef<'a> {
          bug!("missing `{descr}` for {:?}", self.local_def_id(id))
      }
  
@@ -776,7 +1130,7 @@ index c7423386..0d3a27d3 100644
      fn raw_proc_macro(self, tcx: TyCtxt<'_>, id: DefIndex) -> &'a ProcMacro {
          // DefIndex's in root.proc_macro_data have a one-to-one correspondence
          // with items in 'raw_proc_macros'.
-@@ -1036,33 +1042,77 @@ fn get_span(self, tcx: TyCtxt<'_>, index: DefIndex) -> Span {
+@@ -1036,33 +1042,77 @@ impl<'a> CrateMetadataRef<'a> {
      }
  
      fn load_proc_macro<'tcx>(self, tcx: TyCtxt<'tcx>, id: DefIndex) -> SyntaxExtension {
@@ -872,7 +1226,7 @@ index c7423386..0d3a27d3 100644
              &attrs,
              false,
          )
-@@ -1879,7 +1929,7 @@ pub(crate) fn new(
+@@ -1879,7 +1929,7 @@ impl CrateMetadata {
          cstore: &CStore,
          blob: MetadataBlob,
          root: CrateRoot,
@@ -882,10 +1236,10 @@ index c7423386..0d3a27d3 100644
          cnum_map: CrateNumMap,
          dep_kind: CrateDepKind,
 diff --git a/compiler/rustc_metadata/src/rmeta/mod.rs b/compiler/rustc_metadata/src/rmeta/mod.rs
-index af6df0cd..bd2d5d65 100644
+index af6df0c..bd2d5d6 100644
 --- a/compiler/rustc_metadata/src/rmeta/mod.rs
 +++ b/compiler/rustc_metadata/src/rmeta/mod.rs
-@@ -52,6 +52,13 @@
+@@ -52,6 +52,13 @@ mod encoder;
  mod parameterized;
  mod table;
  
@@ -899,3 +1253,1254 @@ index af6df0cd..bd2d5d65 100644
  pub(crate) fn rustc_version(cfg_version: &'static str) -> String {
      format!("rustc {cfg_version}")
  }
+diff --git a/compiler/rustc_passes/src/entry.rs b/compiler/rustc_passes/src/entry.rs
+index bd73751..b15a95e 100644
+--- a/compiler/rustc_passes/src/entry.rs
++++ b/compiler/rustc_passes/src/entry.rs
+@@ -22,7 +22,9 @@ struct EntryContext<'tcx> {
+ }
+ 
+ fn entry_fn(tcx: TyCtxt<'_>, (): ()) -> Option<(DefId, EntryFnType)> {
+-    let any_exe = tcx.crate_types().contains(&CrateType::Executable);
++    let any_exe = tcx.crate_types().contains(&CrateType::Executable)
++        || (tcx.sess.target.os == rustc_target::spec::Os::R9
++            && tcx.crate_types().contains(&CrateType::ProcMacro));
+     if !any_exe {
+         // No need to find a main function.
+         return None;
+diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
+index 5e2671e..e486ad2 100644
+--- a/compiler/rustc_session/src/config.rs
++++ b/compiler/rustc_session/src/config.rs
+@@ -1150,6 +1150,7 @@ pub const MAX_FILENAME_LENGTH: usize = 143; // ecryptfs limits filenames to 143
+ /// Ensure the filename is not too long, as some filesystems have a limit.
+ /// If the filename is too long, hash part of it and append the hash to the filename.
+ /// This is a workaround for long crate names generating overly long filenames.
++#[cfg_attr(target_os = "r9", allow(dead_code))]
+ fn maybe_strip_file_name(mut path: PathBuf) -> PathBuf {
+     if path.file_name().map_or(0, |name| name.len()) > MAX_FILENAME_LENGTH {
+         let filename = path.file_name().unwrap().to_string_lossy();
+@@ -1274,7 +1275,31 @@ impl OutputFilenames {
+         }
+ 
+         let temps_directory = self.temps_directory.as_ref().unwrap_or(&self.out_directory);
+-        maybe_strip_file_name(self.with_directory_and_extension(temps_directory, &extension))
++        #[cfg(target_os = "r9")]
++        {
++            // APEX's `_dirfstat` uses a small fixed stack buffer that cannot
++            // stat ramfs entries with long names; keep temp cgu names short
++            // (and unique) so the linker can open them via LLVM's
++            // open-and-fstat path.
++            let mut hash: u64 = 0xcbf29ce484222325;
++            for byte in self
++                .filestem
++                .bytes()
++                .chain(std::iter::once(0))
++                .chain(self.crate_stem.bytes())
++                .chain(std::iter::once(0))
++                .chain(extension.bytes())
++            {
++                hash ^= u64::from(byte);
++                hash = hash.wrapping_mul(0x100000001b3);
++            }
++            let suffix = if ext.is_empty() { "tmp" } else { ext };
++            temps_directory.join(format!("r9c{hash:016x}.{suffix}"))
++        }
++        #[cfg(not(target_os = "r9"))]
++        {
++            maybe_strip_file_name(self.with_directory_and_extension(temps_directory, &extension))
++        }
+     }
+ 
+     pub fn temp_path_for_diagnostic(&self, ext: &str) -> PathBuf {
+diff --git a/compiler/rustc_session/src/output.rs b/compiler/rustc_session/src/output.rs
+index 9224368..c2c3c0a 100644
+--- a/compiler/rustc_session/src/output.rs
++++ b/compiler/rustc_session/src/output.rs
+@@ -6,6 +6,7 @@ use rustc_span::{Span, Symbol};
+ 
+ use crate::Session;
+ use crate::config::{CrateType, OutFileName, OutputFilenames, OutputType};
++use rustc_target::spec::Os;
+ use crate::errors::{CrateNameEmpty, FileIsNotWriteable, InvalidCharacterInCrateName};
+ 
+ pub fn out_filename(
+@@ -96,6 +97,9 @@ pub fn filename_for_input(
+         CrateType::Rlib => {
+             OutFileName::Real(outputs.out_directory.join(&format!("lib{libname}.rlib")))
+         }
++        CrateType::ProcMacro if sess.target.os == Os::R9 => {
++            OutFileName::Real(outputs.out_directory.join(&format!("lib{libname}.r9pm")))
++        }
+         CrateType::Cdylib | CrateType::ProcMacro | CrateType::Dylib | CrateType::Sdylib => {
+             let (prefix, suffix) = (&sess.target.dll_prefix, &sess.target.dll_suffix);
+             OutFileName::Real(outputs.out_directory.join(&format!("{prefix}{libname}{suffix}")))
+@@ -122,6 +126,11 @@ pub fn filename_for_input(
+ 
+ /// Checks if target supports crate_type as output
+ pub fn invalid_output_for_target(sess: &Session, crate_type: CrateType) -> bool {
++    // r9 has no dynamic loader; proc-macro crates are still emitted, as
++    // static `.r9pm` server executables rather than shared objects.
++    if crate_type == CrateType::ProcMacro && sess.target.os == Os::R9 {
++        return !sess.target.executables;
++    }
+     if let CrateType::Cdylib | CrateType::Dylib | CrateType::ProcMacro = crate_type {
+         if !sess.target.dynamic_linking {
+             return true;
+diff --git a/library/proc_macro/src/bridge/mod.rs b/library/proc_macro/src/bridge/mod.rs
+index 244ab7d..03eb467 100644
+--- a/library/proc_macro/src/bridge/mod.rs
++++ b/library/proc_macro/src/bridge/mod.rs
+@@ -106,6 +106,8 @@ mod handle;
+ mod rpc;
+ #[allow(unsafe_code)]
+ mod selfless_reify;
++#[cfg(target_os = "r9")]
++pub mod r9;
+ #[forbid(unsafe_code)]
+ pub mod server;
+ #[allow(unsafe_code)]
+diff --git a/library/proc_macro/src/bridge/r9.rs b/library/proc_macro/src/bridge/r9.rs
+new file mode 100644
+index 0000000..f85ef64
+--- /dev/null
++++ b/library/proc_macro/src/bridge/r9.rs
+@@ -0,0 +1,1124 @@
++//! Target-side proc-macro server runtime for r9.
++//!
++//! On r9 a proc-macro crate is linked as a static ELF64 executable that speaks
++//! the `r9-procmacro-srv` framed stdin/stdout protocol
++//! (`tools/r9-toolchain/crates/r9-procmacro-srv`). This module implements the
++//! `proc_macro` bridge server locally with a plain token tree (no compiler
++//! parse session and no shared object loading) and dispatches protocol frames
++//! to the crate's generated `ProcMacro` declarations.
++#![forbid(unsafe_code)]
++
++use std::io::{self, Read, Write};
++use std::ops::{Bound, Range};
++
++use super::client::ProcMacro;
++use super::server::{SameThread, Server};
++use super::*;
++
++const PROTOCOL_VERSION: u16 = 1;
++const MAX_FRAME_LEN: usize = 1 << 20;
++
++const TAG_VERSION_CHECK: u8 = 1;
++const TAG_LIST_MACROS: u8 = 2;
++const TAG_EXPAND_DERIVE: u8 = 3;
++const TAG_EXPAND_ATTR: u8 = 4;
++const TAG_EXPAND_FN_LIKE: u8 = 5;
++const TAG_SHUTDOWN: u8 = 6;
++
++const TAG_VERSION: u8 = 1;
++const TAG_MACRO_LIST: u8 = 2;
++const TAG_EXPANDED: u8 = 3;
++const TAG_ERROR: u8 = 4;
++const TAG_SHUTDOWN_ACK: u8 = 5;
++
++const KIND_DERIVE: u8 = 1;
++const KIND_ATTRIBUTE: u8 = 2;
++const KIND_FUNCTION_LIKE: u8 = 3;
++
++const ERR_UNSUPPORTED_PROTOCOL: u8 = 1;
++const ERR_UNKNOWN_MACRO: u8 = 2;
++const ERR_INVALID_INPUT: u8 = 3;
++const ERR_EXPANSION_FAILED: u8 = 4;
++const ERR_INTERNAL: u8 = 6;
++
++#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
++pub struct R9Span(u32);
++
++const DEF_SITE: R9Span = R9Span(0);
++const CALL_SITE: R9Span = R9Span(1);
++const MIXED_SITE: R9Span = R9Span(2);
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum R9Tok {
++    Group { delimiter: Delimiter, stream: R9TokenStream, span: R9Span },
++    Ident { sym: String, is_raw: bool, span: R9Span },
++    Punct { ch: u8, joint: bool, span: R9Span },
++    Literal { kind: LitKind, symbol: String, suffix: Option<String>, span: R9Span },
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct R9TokenStream {
++    tokens: Vec<R9Tok>,
++}
++
++impl R9TokenStream {
++    fn from_tokens(tokens: Vec<R9Tok>) -> Self {
++        R9TokenStream { tokens }
++    }
++
++    fn lex(src: &str, span: R9Span) -> Result<Self, String> {
++        let mut lexer = Lexer { chars: src.chars().collect(), pos: 0, span };
++        lexer.stream(None)
++    }
++
++    fn render(&self) -> String {
++        let mut out = String::new();
++        write_stream(&self.tokens, &mut out);
++        out
++    }
++}
++
++fn panic_text(err: PanicMessage) -> String {
++    match err.as_str() {
++        Some(text) => text.to_string(),
++        None => String::from("proc-macro panicked"),
++    }
++}
++
++pub struct R9Server {
++    call_site: R9Span,
++}
++
++impl R9Server {
++    fn new() -> Self {
++        R9Server { call_site: CALL_SITE }
++    }
++}
++
++impl Server for R9Server {
++    type TokenStream = R9TokenStream;
++    type Span = R9Span;
++    type Symbol = String;
++
++    fn globals(&mut self) -> ExpnGlobals<Self::Span> {
++        ExpnGlobals { def_site: DEF_SITE, call_site: CALL_SITE, mixed_site: MIXED_SITE }
++    }
++
++    fn intern_symbol(ident: &str) -> Self::Symbol {
++        ident.to_string()
++    }
++
++    fn with_symbol_string(symbol: &Self::Symbol, f: impl FnOnce(&str)) {
++        f(symbol);
++    }
++
++    fn injected_env_var(&mut self, var: &str) -> Option<String> {
++        std::env::var(var).ok()
++    }
++
++    fn track_env_var(&mut self, _var: &str, _value: Option<&str>) {}
++
++    fn track_path(&mut self, _path: &str) {}
++
++    fn literal_from_str(&mut self, s: &str) -> Result<Literal<Self::Span, Self::Symbol>, ()> {
++        let trimmed = s.trim();
++        if trimmed.is_empty() {
++            return Err(());
++        }
++        let stream = R9TokenStream::lex(trimmed, self.call_site).map_err(|_| ())?;
++        if stream.tokens.len() != 1 {
++            return Err(());
++        }
++        match &stream.tokens[0] {
++            R9Tok::Literal { kind, symbol, suffix, span } => {
++                Ok(Literal { kind: *kind, symbol: symbol.clone(), suffix: suffix.clone(), span: *span })
++            }
++            _ => Err(()),
++        }
++    }
++
++    fn emit_diagnostic(&mut self, diagnostic: Diagnostic<Self::Span>) {
++        for child in &diagnostic.children {
++            eprintln!("proc-macro: {}", child.message);
++        }
++        eprintln!("proc-macro: {}", diagnostic.message);
++    }
++
++    fn ts_drop(&mut self, _stream: Self::TokenStream) {}
++
++    fn ts_clone(&mut self, stream: &Self::TokenStream) -> Self::TokenStream {
++        stream.clone()
++    }
++
++    fn ts_is_empty(&mut self, stream: &Self::TokenStream) -> bool {
++        stream.tokens.is_empty()
++    }
++
++    fn ts_expand_expr(&mut self, _stream: &Self::TokenStream) -> Result<Self::TokenStream, ()> {
++        Err(())
++    }
++
++    fn ts_from_str(&mut self, src: &str) -> Self::TokenStream {
++        R9TokenStream::lex(src, self.call_site).unwrap_or_default()
++    }
++
++    fn ts_to_string(&mut self, stream: &Self::TokenStream) -> String {
++        stream.render()
++    }
++
++    fn ts_from_token_tree(
++        &mut self,
++        tree: TokenTree<Self::TokenStream, Self::Span, Self::Symbol>,
++    ) -> Self::TokenStream {
++        R9TokenStream::from_tokens(vec![from_bridge_tree(tree)])
++    }
++
++    fn ts_concat_trees(
++        &mut self,
++        base: Option<Self::TokenStream>,
++        trees: Vec<TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
++    ) -> Self::TokenStream {
++        let mut stream = base.unwrap_or_default();
++        stream.tokens.extend(trees.into_iter().map(from_bridge_tree));
++        stream
++    }
++
++    fn ts_concat_streams(
++        &mut self,
++        base: Option<Self::TokenStream>,
++        streams: Vec<Self::TokenStream>,
++    ) -> Self::TokenStream {
++        let mut stream = base.unwrap_or_default();
++        for other in streams {
++            stream.tokens.extend(other.tokens);
++        }
++        stream
++    }
++
++    fn ts_into_trees(
++        &mut self,
++        stream: Self::TokenStream,
++    ) -> Vec<TokenTree<Self::TokenStream, Self::Span, Self::Symbol>> {
++        stream.tokens.into_iter().map(to_bridge_tree).collect()
++    }
++
++    fn span_debug(&mut self, span: Self::Span) -> String {
++        format!("{span:?}")
++    }
++
++    fn span_parent(&mut self, _span: Self::Span) -> Option<Self::Span> {
++        None
++    }
++
++    fn span_source(&mut self, span: Self::Span) -> Self::Span {
++        span
++    }
++
++    fn span_byte_range(&mut self, _span: Self::Span) -> Range<usize> {
++        Range { start: 0, end: 0 }
++    }
++
++    fn span_start(&mut self, span: Self::Span) -> Self::Span {
++        span
++    }
++
++    fn span_end(&mut self, span: Self::Span) -> Self::Span {
++        span
++    }
++
++    fn span_line(&mut self, _span: Self::Span) -> usize {
++        1
++    }
++
++    fn span_column(&mut self, _span: Self::Span) -> usize {
++        1
++    }
++
++    fn span_file(&mut self, _span: Self::Span) -> String {
++        String::from("<r9-proc-macro>")
++    }
++
++    fn span_local_file(&mut self, _span: Self::Span) -> Option<String> {
++        None
++    }
++
++    fn span_join(&mut self, first: Self::Span, _second: Self::Span) -> Option<Self::Span> {
++        Some(first)
++    }
++
++    fn span_subspan(
++        &mut self,
++        span: Self::Span,
++        _start: Bound<usize>,
++        _end: Bound<usize>,
++    ) -> Option<Self::Span> {
++        Some(span)
++    }
++
++    fn span_resolved_at(&mut self, span: Self::Span, _at: Self::Span) -> Self::Span {
++        span
++    }
++
++    fn span_source_text(&mut self, _span: Self::Span) -> Option<String> {
++        None
++    }
++
++    fn span_save_span(&mut self, _span: Self::Span) -> usize {
++        0
++    }
++
++    fn span_recover_proc_macro_span(&mut self, _id: usize) -> Self::Span {
++        CALL_SITE
++    }
++
++    fn symbol_normalize_and_validate_ident(&mut self, string: &str) -> Result<Self::Symbol, ()> {
++        let mut chars = string.chars();
++        let Some(first) = chars.next() else {
++            return Err(());
++        };
++        let valid_start = first == '_' || first.is_alphabetic();
++        let valid_rest = chars.all(|c| c == '_' || c.is_alphanumeric());
++        if valid_start && valid_rest { Ok(string.to_string()) } else { Err(()) }
++    }
++}
++
++fn from_bridge_tree(tree: TokenTree<R9TokenStream, R9Span, String>) -> R9Tok {
++    match tree {
++        TokenTree::Group(group) => R9Tok::Group {
++            delimiter: group.delimiter,
++            stream: group.stream.unwrap_or_default(),
++            span: group.span.entire,
++        },
++        TokenTree::Ident(ident) => {
++            R9Tok::Ident { sym: ident.sym, is_raw: ident.is_raw, span: ident.span }
++        }
++        TokenTree::Punct(punct) => {
++            R9Tok::Punct { ch: punct.ch, joint: punct.joint, span: punct.span }
++        }
++        TokenTree::Literal(lit) => R9Tok::Literal {
++            kind: lit.kind,
++            symbol: lit.symbol,
++            suffix: lit.suffix,
++            span: lit.span,
++        },
++    }
++}
++
++fn to_bridge_tree(tok: R9Tok) -> TokenTree<R9TokenStream, R9Span, String> {
++    match tok {
++        R9Tok::Group { delimiter, stream, span } => TokenTree::Group(Group {
++            delimiter,
++            stream: Some(stream),
++            span: DelimSpan::from_single(span),
++        }),
++        R9Tok::Ident { sym, is_raw, span } => TokenTree::Ident(Ident { sym, is_raw, span }),
++        R9Tok::Punct { ch, joint, span } => TokenTree::Punct(Punct { ch, joint, span }),
++        R9Tok::Literal { kind, symbol, suffix, span } => {
++            TokenTree::Literal(Literal { kind, symbol, suffix, span })
++        }
++    }
++}
++
++fn write_stream(tokens: &[R9Tok], out: &mut String) {
++    let mut prev_joint = false;
++    let mut prev_hash_or_bang = false;
++    for (index, tok) in tokens.iter().enumerate() {
++        let bracket_group = matches!(tok, R9Tok::Group { delimiter: Delimiter::Bracket, .. });
++        if index > 0 && !prev_joint && !(prev_hash_or_bang && bracket_group) {
++            out.push(' ');
++        }
++        write_token(tok, out);
++        prev_joint = matches!(tok, R9Tok::Punct { joint: true, .. });
++        prev_hash_or_bang = matches!(tok, R9Tok::Punct { ch: b'#' | b'!', .. });
++    }
++}
++
++fn write_token(tok: &R9Tok, out: &mut String) {
++    match tok {
++        R9Tok::Group { delimiter, stream, .. } => {
++            let (open, close) = match delimiter {
++                Delimiter::Parenthesis => ("(", ")"),
++                Delimiter::Brace => ("{", "}"),
++                Delimiter::Bracket => ("[", "]"),
++                Delimiter::None => ("", ""),
++            };
++            out.push_str(open);
++            write_stream(&stream.tokens, out);
++            out.push_str(close);
++        }
++        R9Tok::Ident { sym, is_raw, .. } => {
++            if *is_raw {
++                out.push_str("r#");
++            }
++            out.push_str(sym);
++        }
++        R9Tok::Punct { ch, .. } => out.push(*ch as char),
++        R9Tok::Literal { kind, symbol, suffix, .. } => {
++            let suffix = suffix.as_deref().unwrap_or("");
++            match *kind {
++                LitKind::Byte => {
++                    out.push_str("b'");
++                    out.push_str(symbol);
++                    out.push('\'');
++                }
++                LitKind::Char => {
++                    out.push('\'');
++                    out.push_str(symbol);
++                    out.push('\'');
++                }
++                LitKind::Str => {
++                    out.push('"');
++                    out.push_str(symbol);
++                    out.push('"');
++                }
++                LitKind::StrRaw(n) => {
++                    out.push('r');
++                    push_hashes(out, n);
++                    out.push('"');
++                    out.push_str(symbol);
++                    out.push('"');
++                    push_hashes(out, n);
++                }
++                LitKind::ByteStr => {
++                    out.push_str("b\"");
++                    out.push_str(symbol);
++                    out.push('"');
++                }
++                LitKind::ByteStrRaw(n) => {
++                    out.push_str("br");
++                    push_hashes(out, n);
++                    out.push('"');
++                    out.push_str(symbol);
++                    out.push('"');
++                    push_hashes(out, n);
++                }
++                LitKind::CStr => {
++                    out.push_str("c\"");
++                    out.push_str(symbol);
++                    out.push('"');
++                }
++                LitKind::CStrRaw(n) => {
++                    out.push_str("cr");
++                    push_hashes(out, n);
++                    out.push('"');
++                    out.push_str(symbol);
++                    out.push('"');
++                    push_hashes(out, n);
++                }
++                LitKind::Integer | LitKind::Float | LitKind::ErrWithGuar => {
++                    out.push_str(symbol);
++                    out.push_str(suffix);
++                }
++            }
++        }
++    }
++}
++
++fn push_hashes(out: &mut String, count: u8) {
++    for _ in 0..count {
++        out.push('#');
++    }
++}
++
++struct Lexer {
++    chars: Vec<char>,
++    pos: usize,
++    span: R9Span,
++}
++
++impl Lexer {
++    fn peek(&self) -> Option<char> {
++        self.chars.get(self.pos).copied()
++    }
++
++    fn peek_at(&self, offset: usize) -> Option<char> {
++        self.chars.get(self.pos + offset).copied()
++    }
++
++    fn bump(&mut self) -> Option<char> {
++        let ch = self.peek()?;
++        self.pos += 1;
++        Some(ch)
++    }
++
++    fn skip_trivia(&mut self) {
++        loop {
++            while matches!(self.peek(), Some(c) if c.is_whitespace()) {
++                self.pos += 1;
++            }
++            if self.peek() == Some('/') && self.peek_at(1) == Some('/') {
++                self.pos += 2;
++                while let Some(c) = self.peek() {
++                    self.pos += 1;
++                    if c == '\n' {
++                        break;
++                    }
++                }
++                continue;
++            }
++            if self.peek() == Some('/') && self.peek_at(1) == Some('*') {
++                self.pos += 2;
++                let mut depth = 1usize;
++                while depth > 0 {
++                    match (self.peek(), self.peek_at(1)) {
++                        (Some('/'), Some('*')) => {
++                            self.pos += 2;
++                            depth += 1;
++                        }
++                        (Some('*'), Some('/')) => {
++                            self.pos += 2;
++                            depth -= 1;
++                        }
++                        (Some(_), _) => self.pos += 1,
++                        (None, _) => break,
++                    }
++                }
++                continue;
++            }
++            break;
++        }
++    }
++
++    fn stream(&mut self, close: Option<char>) -> Result<R9TokenStream, String> {
++        let mut tokens = Vec::new();
++        loop {
++            self.skip_trivia();
++            let Some(ch) = self.peek() else {
++                if close.is_some() {
++                    return Err(String::from("unclosed delimiter in token stream"));
++                }
++                break;
++            };
++            if Some(ch) == close {
++                self.pos += 1;
++                break;
++            }
++            match ch {
++                '(' | '[' | '{' => {
++                    self.pos += 1;
++                    let (delimiter, expected) = match ch {
++                        '(' => (Delimiter::Parenthesis, ')'),
++                        '[' => (Delimiter::Bracket, ']'),
++                        _ => (Delimiter::Brace, '}'),
++                    };
++                    let inner = self.stream(Some(expected))?;
++                    tokens.push(R9Tok::Group { delimiter, stream: inner, span: self.span });
++                }
++                ')' | ']' | '}' => return Err(String::from("unexpected closing delimiter")),
++                '"' => {
++                    self.pos += 1;
++                    let symbol = self.quoted_until('"')?;
++                    tokens.push(R9Tok::Literal {
++                        kind: LitKind::Str,
++                        symbol,
++                        suffix: None,
++                        span: self.span,
++                    });
++                }
++                '\'' => {
++                    if let Some(tok) = self.char_or_byte_char(false)? {
++                        tokens.push(tok);
++                    } else {
++                        self.pos += 1;
++                        tokens.push(R9Tok::Punct { ch: b'\'', joint: true, span: self.span });
++                    }
++                }
++                'r' if self.is_raw_string_start(1) => {
++                    let tok = self.raw_string(1, None)?;
++                    tokens.push(tok);
++                }
++                'r' if self.peek_at(1) == Some('#') && self.ident_start(self.peek_at(2)) => {
++                    self.pos += 2;
++                    let sym = self.ident_body();
++                    tokens.push(R9Tok::Ident { sym, is_raw: true, span: self.span });
++                }
++                'b' if self.peek_at(1) == Some('\'') => {
++                    self.pos += 1;
++                    let tok = self.char_or_byte_char(true)?.ok_or_else(|| {
++                        String::from("malformed byte character literal")
++                    })?;
++                    tokens.push(tok);
++                }
++                'b' if self.peek_at(1) == Some('"') => {
++                    self.pos += 2;
++                    let symbol = self.quoted_until('"')?;
++                    tokens.push(R9Tok::Literal {
++                        kind: LitKind::ByteStr,
++                        symbol,
++                        suffix: None,
++                        span: self.span,
++                    });
++                }
++                'b' if self.peek_at(1) == Some('r') && self.is_raw_string_start(2) => {
++                    let tok = self.raw_string(2, Some(LitKind::ByteStr))?;
++                    tokens.push(tok);
++                }
++                'c' if self.peek_at(1) == Some('"') => {
++                    self.pos += 2;
++                    let symbol = self.quoted_until('"')?;
++                    tokens.push(R9Tok::Literal {
++                        kind: LitKind::CStr,
++                        symbol,
++                        suffix: None,
++                        span: self.span,
++                    });
++                }
++                'c' if self.peek_at(1) == Some('r') && self.is_raw_string_start(2) => {
++                    let tok = self.raw_string(2, Some(LitKind::CStr))?;
++                    tokens.push(tok);
++                }
++                c if self.ident_start(Some(c)) => {
++                    let sym = self.ident_body();
++                    tokens.push(R9Tok::Ident { sym, is_raw: false, span: self.span });
++                }
++                c if c.is_ascii_digit() => {
++                    let tok = self.number_literal();
++                    tokens.push(tok);
++                }
++                c if is_punct(c) => {
++                    let mut run = Vec::new();
++                    while let Some(p) = self.peek() {
++                        if is_punct(p) {
++                            run.push(p);
++                            self.pos += 1;
++                        } else {
++                            break;
++                        }
++                    }
++                    let joined_to_lifetime = self.peek() == Some('\'') && !run.is_empty();
++                    let count = run.len();
++                    for (index, p) in run.into_iter().enumerate() {
++                        let joint = index + 1 < count || (joined_to_lifetime && index + 1 == count);
++                        tokens.push(R9Tok::Punct { ch: p as u8, joint, span: self.span });
++                    }
++                }
++                other => {
++                    self.pos += 1;
++                    tokens.push(R9Tok::Ident {
++                        sym: other.to_string(),
++                        is_raw: false,
++                        span: self.span,
++                    });
++                }
++            }
++        }
++        Ok(R9TokenStream::from_tokens(tokens))
++    }
++
++    fn ident_start(&self, ch: Option<char>) -> bool {
++        matches!(ch, Some(c) if c == '_' || c.is_alphabetic())
++    }
++
++    fn ident_body(&mut self) -> String {
++        let mut out = String::new();
++        while let Some(c) = self.peek() {
++            if c == '_' || c.is_alphanumeric() {
++                out.push(c);
++                self.pos += 1;
++            } else {
++                break;
++            }
++        }
++        out
++    }
++
++    fn quoted_until(&mut self, quote: char) -> Result<String, String> {
++        let mut out = String::new();
++        loop {
++            let Some(c) = self.bump() else {
++                return Err(String::from("unterminated literal"));
++            };
++            if c == quote {
++                return Ok(out);
++            }
++            if c == '\\' {
++                out.push(c);
++                let Some(next) = self.bump() else {
++                    return Err(String::from("unterminated escape"));
++                };
++                out.push(next);
++            } else {
++                out.push(c);
++            }
++        }
++    }
++
++    fn char_or_byte_char(&mut self, byte: bool) -> Result<Option<R9Tok>, String> {
++        let saved = self.pos;
++        if self.peek() != Some('\'') {
++            return Ok(None);
++        }
++        self.pos += 1;
++        let Some(first) = self.bump() else {
++            self.pos = saved;
++            return Ok(None);
++        };
++        let mut body = String::new();
++        if first == '\\' {
++            body.push('\\');
++            let Some(next) = self.bump() else {
++                return Err(String::from("unterminated character literal"));
++            };
++            body.push(next);
++            while let Some(c) = self.peek() {
++                if c == '\'' {
++                    break;
++                }
++                body.push(c);
++                self.pos += 1;
++            }
++            if self.bump() != Some('\'') {
++                return Err(String::from("unterminated character literal"));
++            }
++        } else {
++            if self.peek() != Some('\'') {
++                self.pos = saved;
++                return Ok(None);
++            }
++            self.pos += 1;
++            body.push(first);
++        }
++        Ok(Some(R9Tok::Literal {
++            kind: if byte { LitKind::Byte } else { LitKind::Char },
++            symbol: body,
++            suffix: None,
++            span: self.span,
++        }))
++    }
++
++    fn is_raw_string_start(&self, prefix_len: usize) -> bool {
++        let mut offset = prefix_len;
++        if prefix_len == 1 {
++            if self.peek_at(0) != Some('r') {
++                return false;
++            }
++        } else if self.peek_at(1) != Some('r') {
++            return false;
++        }
++        while self.peek_at(offset) == Some('#') {
++            offset += 1;
++        }
++        self.peek_at(offset) == Some('"')
++    }
++
++    fn raw_string(
++        &mut self,
++        prefix_len: usize,
++        forced_kind: Option<LitKind>,
++    ) -> Result<R9Tok, String> {
++        self.pos += prefix_len;
++        let mut hashes = 0usize;
++        while self.peek() == Some('#') {
++            hashes += 1;
++            self.pos += 1;
++        }
++        if self.bump() != Some('"') {
++            return Err(String::from("malformed raw string literal"));
++        }
++        let mut body = String::new();
++        loop {
++            let Some(c) = self.bump() else {
++                return Err(String::from("unterminated raw string literal"));
++            };
++            if c == '"' && self.raw_string_terminator(hashes) {
++                break;
++            }
++            body.push(c);
++        }
++        let hashes = hashes.min(u8::MAX as usize) as u8;
++        let kind = match forced_kind {
++            Some(LitKind::ByteStr) => LitKind::ByteStrRaw(hashes),
++            Some(LitKind::CStr) => LitKind::CStrRaw(hashes),
++            _ => LitKind::StrRaw(hashes),
++        };
++        Ok(R9Tok::Literal { kind, symbol: body, suffix: None, span: self.span })
++    }
++
++    fn raw_string_terminator(&mut self, hashes: usize) -> bool {
++        let saved = self.pos;
++        for _ in 0..hashes {
++            if self.peek() != Some('#') {
++                self.pos = saved;
++                return false;
++            }
++            self.pos += 1;
++        }
++        true
++    }
++
++    fn number_literal(&mut self) -> R9Tok {
++        let mut text = String::new();
++        let mut is_float = false;
++        while let Some(c) = self.peek() {
++            if c.is_ascii_alphanumeric() || c == '_' {
++                text.push(c);
++                self.pos += 1;
++                if c == 'e' || c == 'E' {
++                    if matches!(self.peek(), Some('+') | Some('-')) {
++                        text.push(self.bump().unwrap());
++                    }
++                }
++                if matches!(c, 'e' | 'E') && !text.starts_with("0x") && !text.starts_with("0X") {
++                    is_float = true;
++                }
++            } else if c == '.' {
++                if self.peek_at(1) == Some('.') || !text.chars().all(|ch| ch.is_ascii_digit() || ch == '_') {
++                    break;
++                }
++                // A trailing dot after digits is only a float if a digit follows.
++                if !matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) {
++                    break;
++                }
++                is_float = true;
++                text.push('.');
++                self.pos += 1;
++            } else {
++                break;
++            }
++        }
++        R9Tok::Literal {
++            kind: if is_float { LitKind::Float } else { LitKind::Integer },
++            symbol: text,
++            suffix: None,
++            span: self.span,
++        }
++    }
++}
++
++fn is_punct(c: char) -> bool {
++    matches!(
++        c,
++        '=' | '<' | '>' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '^' | '&' | '|' | '@' | '.'
++            | ',' | ';' | ':' | '#' | '$' | '?'
++    )
++}
++
++// ---------------------------------------------------------------------------
++// r9-procmacro-srv wire protocol (must match the compiler-side client).
++
++struct FrameReader<R: Read> {
++    inner: R,
++}
++
++impl<R: Read> FrameReader<R> {
++    fn read_frame(&mut self) -> Result<Option<Vec<u8>>, String> {
++        let mut first = [0u8; 1];
++        match self.inner.read(&mut first) {
++            Ok(0) => return Ok(None),
++            Ok(_) => {}
++            Err(err) if err.kind() == io::ErrorKind::Interrupted => return self.read_frame(),
++            Err(err) => return Err(format!("read error: {err}")),
++        }
++        let mut header = [0u8; 4];
++        header[0] = first[0];
++        self.inner.read_exact(&mut header[1..]).map_err(|e| format!("read error: {e}"))?;
++        let len = u32::from_be_bytes(header) as usize;
++        if len > MAX_FRAME_LEN {
++            return Err(format!("frame length {len} exceeds limit {MAX_FRAME_LEN}"));
++        }
++        let mut payload = vec![0u8; len];
++        self.inner.read_exact(&mut payload).map_err(|e| format!("read error: {e}"))?;
++        Ok(Some(payload))
++    }
++}
++
++fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), String> {
++    if payload.len() > MAX_FRAME_LEN {
++        return Err(format!("frame length {} exceeds limit {MAX_FRAME_LEN}", payload.len()));
++    }
++    let len = u32::try_from(payload.len()).map_err(|_| String::from("frame too large"))?;
++    writer.write_all(&len.to_be_bytes()).map_err(|e| format!("write error: {e}"))?;
++    writer.write_all(payload).map_err(|e| format!("write error: {e}"))?;
++    writer.flush().map_err(|e| format!("flush error: {e}"))
++}
++
++struct Encoder {
++    buf: Vec<u8>,
++}
++
++impl Encoder {
++    fn new() -> Self {
++        Encoder { buf: Vec::new() }
++    }
++
++    fn u8(&mut self, value: u8) {
++        self.buf.push(value);
++    }
++
++    fn u16(&mut self, value: u16) {
++        self.buf.extend_from_slice(&value.to_be_bytes());
++    }
++
++    fn u32(&mut self, value: u32) {
++        self.buf.extend_from_slice(&value.to_be_bytes());
++    }
++
++    fn string(&mut self, value: &str) -> Result<(), String> {
++        let bytes = value.as_bytes();
++        let len = u32::try_from(bytes.len()).map_err(|_| String::from("string too long"))?;
++        if self.buf.len().saturating_add(4 + bytes.len()) > MAX_FRAME_LEN {
++            return Err(String::from("frame too large"));
++        }
++        self.u32(len);
++        self.buf.extend_from_slice(bytes);
++        Ok(())
++    }
++
++    fn into_bytes(self) -> Vec<u8> {
++        self.buf
++    }
++}
++
++struct Decoder<'a> {
++    buf: &'a [u8],
++    pos: usize,
++}
++
++impl<'a> Decoder<'a> {
++    fn new(buf: &'a [u8]) -> Self {
++        Decoder { buf, pos: 0 }
++    }
++
++    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
++        let end = self.pos.checked_add(len).ok_or_else(|| String::from("overflow"))?;
++        let bytes = self.buf.get(self.pos..end).ok_or_else(|| String::from("truncated payload"))?;
++        self.pos = end;
++        Ok(bytes)
++    }
++
++    fn u8(&mut self) -> Result<u8, String> {
++        Ok(self.take(1)?[0])
++    }
++
++    fn u16(&mut self) -> Result<u16, String> {
++        let bytes = self.take(2)?;
++        let arr: [u8; 2] = bytes.try_into().map_err(|_| String::from("truncated u16"))?;
++        Ok(u16::from_be_bytes(arr))
++    }
++
++    fn u32(&mut self) -> Result<u32, String> {
++        let bytes = self.take(4)?;
++        let arr: [u8; 4] = bytes.try_into().map_err(|_| String::from("truncated u32"))?;
++        Ok(u32::from_be_bytes(arr))
++    }
++
++    fn string(&mut self) -> Result<String, String> {
++        let len = self.u32()? as usize;
++        let bytes = self.take(len)?;
++        let text = std::str::from_utf8(bytes).map_err(|_| String::from("invalid utf-8"))?;
++        Ok(text.to_string())
++    }
++
++    fn finish(&self) -> Result<(), String> {
++        if self.pos == self.buf.len() {
++            Ok(())
++        } else {
++            Err(format!("trailing bytes after message: {}", self.buf.len() - self.pos))
++        }
++    }
++}
++
++fn macro_name(pm: &ProcMacro) -> &'static str {
++    match pm {
++        ProcMacro::CustomDerive { trait_name, .. } => *trait_name,
++        ProcMacro::Attr { name, .. } => *name,
++        ProcMacro::Bang { name, .. } => *name,
++    }
++}
++
++fn macro_kind(pm: &ProcMacro) -> u8 {
++    match pm {
++        ProcMacro::CustomDerive { .. } => KIND_DERIVE,
++        ProcMacro::Attr { .. } => KIND_ATTRIBUTE,
++        ProcMacro::Bang { .. } => KIND_FUNCTION_LIKE,
++    }
++}
++
++fn parse_tokens(src: &str) -> Result<R9TokenStream, (u8, String)> {
++    R9TokenStream::lex(src, CALL_SITE).map_err(|err| (ERR_INVALID_INPUT, err))
++}
++
++fn expand_derive(decls: &'static [ProcMacro], name: &str, item: &str) -> Result<String, (u8, String)> {
++    for pm in decls {
++        if let ProcMacro::CustomDerive { trait_name, client, .. } = pm {
++            if *trait_name != name {
++                continue;
++            }
++            let input = parse_tokens(item)?;
++            let output = client
++                .run(&SameThread, R9Server::new(), input, false)
++                .map_err(|err| (ERR_EXPANSION_FAILED, panic_text(err)))?;
++            return Ok(output.render());
++        }
++    }
++    Err((ERR_UNKNOWN_MACRO, format!("unknown derive macro: {name}")))
++}
++
++fn expand_attr(
++    decls: &'static [ProcMacro],
++    name: &str,
++    attribute: &str,
++    item: &str,
++) -> Result<String, (u8, String)> {
++    for pm in decls {
++        if let ProcMacro::Attr { name: attr_name, client } = pm {
++            if *attr_name != name {
++                continue;
++            }
++            let attr_tokens = parse_tokens(attribute)?;
++            let item_tokens = parse_tokens(item)?;
++            let output = client
++                .run(&SameThread, R9Server::new(), attr_tokens, item_tokens, false)
++                .map_err(|err| (ERR_EXPANSION_FAILED, panic_text(err)))?;
++            return Ok(output.render());
++        }
++    }
++    Err((ERR_UNKNOWN_MACRO, format!("unknown attribute macro: {name}")))
++}
++
++fn expand_fn_like(
++    decls: &'static [ProcMacro],
++    name: &str,
++    input: &str,
++) -> Result<String, (u8, String)> {
++    for pm in decls {
++        if let ProcMacro::Bang { name: macro_name, client } = pm {
++            if *macro_name != name {
++                continue;
++            }
++            let tokens = parse_tokens(input)?;
++            let output = client
++                .run(&SameThread, R9Server::new(), tokens, false)
++                .map_err(|err| (ERR_EXPANSION_FAILED, panic_text(err)))?;
++            return Ok(output.render());
++        }
++    }
++    Err((ERR_UNKNOWN_MACRO, format!("function-like macro not found: {name}")))
++}
++
++fn error_response(code: u8, message: &str) -> Result<Vec<u8>, String> {
++    let mut enc = Encoder::new();
++    enc.u8(TAG_ERROR);
++    enc.u8(code);
++    enc.string(message)?;
++    Ok(enc.into_bytes())
++}
++
++fn handle_request(decls: &'static [ProcMacro], payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
++    let mut dec = Decoder::new(payload);
++    let tag = dec.u8()?;
++    let response = match tag {
++        TAG_VERSION_CHECK => {
++            let protocol = dec.u16()?;
++            dec.finish()?;
++            if protocol == PROTOCOL_VERSION {
++                let mut enc = Encoder::new();
++                enc.u8(TAG_VERSION);
++                enc.u16(PROTOCOL_VERSION);
++                enc.string("r9-procmacro-srv/rustc-r9")?;
++                enc.into_bytes()
++            } else {
++                error_response(
++                    ERR_UNSUPPORTED_PROTOCOL,
++                    &format!("unsupported protocol version {protocol}; server speaks {PROTOCOL_VERSION}"),
++                )?
++            }
++        }
++        TAG_LIST_MACROS => {
++            dec.finish()?;
++            let mut enc = Encoder::new();
++            enc.u8(TAG_MACRO_LIST);
++            let count = u32::try_from(decls.len()).map_err(|_| String::from("too many macros"))?;
++            enc.u32(count);
++            for pm in decls {
++                enc.string(macro_name(pm))?;
++                enc.u8(macro_kind(pm));
++            }
++            enc.into_bytes()
++        }
++        TAG_EXPAND_DERIVE => {
++            let name = dec.string()?;
++            let item = dec.string()?;
++            dec.finish()?;
++            match expand_derive(decls, &name, &item) {
++                Ok(code) => {
++                    let mut enc = Encoder::new();
++                    enc.u8(TAG_EXPANDED);
++                    enc.string(&code)?;
++                    enc.into_bytes()
++                }
++                Err((code, message)) => error_response(code, &message)?,
++            }
++        }
++        TAG_EXPAND_ATTR => {
++            let name = dec.string()?;
++            let attribute = dec.string()?;
++            let item = dec.string()?;
++            dec.finish()?;
++            match expand_attr(decls, &name, &attribute, &item) {
++                Ok(code) => {
++                    let mut enc = Encoder::new();
++                    enc.u8(TAG_EXPANDED);
++                    enc.string(&code)?;
++                    enc.into_bytes()
++                }
++                Err((code, message)) => error_response(code, &message)?,
++            }
++        }
++        TAG_EXPAND_FN_LIKE => {
++            let name = dec.string()?;
++            let input = dec.string()?;
++            dec.finish()?;
++            match expand_fn_like(decls, &name, &input) {
++                Ok(code) => {
++                    let mut enc = Encoder::new();
++                    enc.u8(TAG_EXPANDED);
++                    enc.string(&code)?;
++                    enc.into_bytes()
++                }
++                Err((code, message)) => error_response(code, &message)?,
++            }
++        }
++        TAG_SHUTDOWN => {
++            dec.finish()?;
++            let mut enc = Encoder::new();
++            enc.u8(TAG_SHUTDOWN_ACK);
++            return Ok((enc.into_bytes(), true));
++        }
++        other => error_response(ERR_INTERNAL, &format!("unknown request tag: {other}"))?,
++    };
++    Ok((response, false))
++}
++
++/// Serve the r9-procmacro-srv protocol over stdin/stdout until Shutdown or EOF.
++pub fn serve(decls: &'static [ProcMacro]) {
++    let stdin = io::stdin();
++    let stdout = io::stdout();
++    let mut reader = FrameReader { inner: stdin.lock() };
++    let mut writer = stdout.lock();
++    loop {
++        let payload = match reader.read_frame() {
++            Ok(Some(payload)) => payload,
++            Ok(None) => return,
++            Err(err) => {
++                eprintln!("r9-procmacro-srv: {err}");
++                return;
++            }
++        };
++        match handle_request(decls, &payload) {
++            Ok((response, shutdown)) => {
++                if let Err(err) = write_frame(&mut writer, &response) {
++                    eprintln!("r9-procmacro-srv: {err}");
++                    return;
++                }
++                if shutdown {
++                    return;
++                }
++            }
++            Err(err) => {
++                eprintln!("r9-procmacro-srv: {err}");
++                return;
++            }
++        }
++    }
++}
+diff --git a/src/bootstrap/src/core/build_steps/compile.rs b/src/bootstrap/src/core/build_steps/compile.rs
+index 5434fec..2635631 100644
+--- a/src/bootstrap/src/core/build_steps/compile.rs
++++ b/src/bootstrap/src/core/build_steps/compile.rs
+@@ -486,6 +486,9 @@ pub fn std_crates_for_run_make(run: &RunConfig<'_>) -> Vec<String> {
+     if target_is_no_std {
+         crates.retain(|c| c == "core" || c == "alloc");
+     }
++    if run.target.ends_with("-unknown-r9") && !crates.iter().any(|c| c == "proc_macro") {
++        crates.push(String::from("proc_macro"));
++    }
+     crates
+ }
+ 

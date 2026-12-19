@@ -32,10 +32,28 @@ Responses: `Version`, `MacroList`, `Expanded`, `Error` (with an
   macro server binary (`demo-macro`)
 - `tests/` — codec, in-memory duplex loopback, and subprocess pipe tests
 
+## Static proc-macro servers on r9
+
+A `--crate-type proc-macro` crate compiled for `target_os = "r9"` emits a
+static ELF64 server binary `lib<crate>[-hash].r9pm` alongside its `.rmeta`
+sidecar. The generated server embeds this crate's wire protocol (the
+`library/proc_macro/src/bridge/r9.rs` runtime is linked into the binary) and
+rustc's proc-macro loader spawns it over stdin/stdout `#|` pipes instead of
+`dlopen`/`.so`. The compiler-side and crate-side frames are identical: one
+4-byte big-endian payload length followed by the tag/string payload described
+above.
+
 ## Verification
 
 ```sh
 cargo test --manifest-path tools/r9-toolchain/crates/r9-procmacro-srv/Cargo.toml
+```
+
+The live aarch64 gate compiles a derive + attribute proc-macro crate to
+`libr9pm_demo.r9pm`, links and runs a consumer crate inside r9:
+
+```sh
+nix develop -c gates/rustc/rustc-procmacro-a64.sh
 ```
 
 `cargo xtask std` builds programs from `sys/src/libstd_r9/examples/`, so this
