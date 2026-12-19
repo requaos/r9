@@ -50,6 +50,13 @@ public:
 };
 
 static int failures;
+static volatile int static_ctor_ran;
+
+struct StaticCtor {
+	StaticCtor() { static_ctor_ran = 42; }
+};
+
+static StaticCtor static_ctor;
 
 #define CHECK(cond) \
 	do { \
@@ -66,6 +73,7 @@ extern "C" int main(int argc, char **argv)
 	char src[] = "apex-cpp";
 	char copy[16];
 
+	CHECK(static_ctor_ran == 42);
 	{
 		Buffer<int> numbers(8);
 		Buffer<char> text(16);

@@ -76,31 +76,76 @@ here — there are zero silent forks.
 * `runtime/apex_r9.h` — the shared raw-r9 prototypes, including the
   five-argument `r9_segattach`, 64-bit `segfree`/`segdetach`, and the
   four-argument `seek`/`pread`/`pwrite`.
-* `runtime/apex_r9_alloc.c` — `malloc`/`calloc`/`realloc`/`free`: a
-  boundary-tagged first-fit heap over `sbrk`, and `r9_segattach(0,
-  "shared", 0, len, -1)` for allocations at or above 256 KiB, released
-  with `segfree` and `segdetach`.
+* `runtime/apex_r9_alloc.c` — `malloc`/`calloc`/`realloc`/`free`,
+  `posix_memalign` and `aligned_alloc`: a boundary-tagged first-fit heap
+  over `sbrk`, and `r9_segattach(0, "shared", 0, len, -1)` for
+  allocations at or above 256 KiB, released with `segfree` and
+  `segdetach`.  Blocks carry an offset plus a self pointer immediately
+  before the returned data so arbitrary C11/C++17 alignments coalesce
+  and realloc correctly through the same `free` path.
 * `runtime/apex_r9_stat.c` — `convM2D`/`convD2M`/`sizeD2M`, the Plan 9
   stat(5) conversion APEX's `dirstat`/`dirread` expect from the host.
-* `runtime/apex_cxx.cpp` — `operator new`/`delete` over
-  `malloc`/`free`, `__cxa_pure_virtual` and `__cxa_deleted_virtual`,
-  built with `-fno-exceptions -fno-rtti`.
+* `runtime/apex_cxx.cpp` — `operator new`/`delete` (including the C++17
+  aligned and nothrow forms over `posix_memalign`/`malloc`/`free`),
+  weak `std::nothrow`, `__cxa_atexit`/`__cxa_thread_atexit` (128-entry
+  table drained through APEX `__atexit`), `__cxa_pure_virtual` and
+  `__cxa_deleted_virtual`, built with `-fno-exceptions -fno-rtti`.
 * `include/pthread.h` — minimal single-threaded mutex, `pthread_once`
   and TLS-key declarations for LLVM Support and C++17 `std::mutex` /
   `std::call_once`; no `pthread_create` (r9 stage-0 is single-threaded).
 * `runtime/apex_r9_posix.c` — the POSIX/C++17 support floor over the
   existing r9 syscalls: `clock_gettime`/`clock_getres` (via `nsec()`),
-  `realpath` (via `open` + `fd2path`), `getpagesize`, `getrusage`,
-  `getrlimit`/`setrlimit` no-ops, `getpwuid_r`/`getpwnam_r`, `strsignal`,
-  `fchown` (ENOSYS), and the single-threaded
-  `pthread_mutex_*`/`pthread_once`/`pthread_key_*` implementations.  No
-  new syscall and no `mmap` path is added.
+  `realpath` (via `open` + `fd2path`), `getpagesize`, `quick_exit`,
+  `llabs`/`lldiv`, the math wrappers (`sqrt`/`sqrtf`, `abs`, `round`/
+  `roundf`, `logb`, `log1p`/`log1pf`, `rint`/`rintf`, `log2`/`log2f`/
+  `log2l`, plus `ceilf`/`floorf`/`fabsf`; `sqrt`/`sqrtf` and
+  `rint`/`rintf` use direct hardware instructions so they never recurse
+  into themselves under `-fno-builtin`), `usleep`/`getsid`,
+  `getrusage`, `getrlimit`/`setrlimit` no-ops, `getpwuid_r`/`getpwnam_r`,
+  `strsignal`, `fchown` (ENOSYS), and the single-threaded
+  `pthread_mutex_*`/`pthread_once`/`pthread_key_*` implementations.
+  Its C-locale-only libc++ floor provides dummy `newlocale`/`duplocale`/
+  `freelocale`/`uselocale`, `strto*_l`, `strcoll_l`/`strxfrm_l`,
+  `toupper_l`/`tolower_l`, `strftime_l`, `wcsxfrm_l`, `mbsnrtowcs` and
+  `wcsnrtombs` (C locale only; no locale files).  No new syscall and no
+  `mmap` path is added.
+* `include/__external_threading` — libc++'s external threading API for
+  the single-threaded r9 stage-0 runtime: mutexes/TLS/once reuse the
+  APEX pthread floor; condition variables are no-ops; `pthread_create` is
+  never provided and `__libcpp_thread_create` returns `ENOSYS`.  This
+  keeps libc++ 22's `std::mutex`/`std::condition_variable`/`std::future`
+  headers available to LLVM even with `LLVM_ENABLE_THREADS=OFF`.
+* `include/machine/endian.h` — minimal `<machine/endian.h>` for LLVM's
+  `ADT/bit.h` on non-Linux POSIX targets (r9 is little-endian).
+* `runtime/crt0_{aarch64,x86_64}.S` + `ld/*-r9-user.ld` — keep the ELF
+  `.init_array` (in `.data` between `__init_array_start`/`_end`) and
+  run its constructors before `main`; constructors may clobber
+  caller-saved registers, so argc/argv/envp are held in callee-saved
+  slots across the calls and the global `environ` is seeded from the
+  kernel-provided envp slot before constructors/main (LLVM calls
+  `getenv` during static initialization).  This lets C++ global objects
+  initialize without changing the 3-LOAD layout or adding a syscall.
+* `runtime/setjmp_aarch64.S`, `runtime/setjmp_x86_64.S` — real
+  `setjmp`/`longjmp`/`sigsetjmp`/`siglongjmp` over a 24-word `jmp_buf`
+  (callee-saved GPRs, SP/LR or RIP, and aarch64 d8-d15); libc++ and LLVM
+  treat `std::terminate`/error paths as non-local-jump safe.  Built into
+  `libapex.a` on both architectures.
+* `runtime/apex_r9_strtod.c` — narrow `strtof`/`strtod`/`strtold` over
+  APEX's musl `__floatscan` engine (upstream ships only the wide
+  `wcstod.c` scanners; libc++'s `std::sto{f,d,ld}` needs the narrow
+  entry points).
+* `include/unwind.h` — minimal Itanium `_Unwind_Exception`/reason-code
+  declarations so libc++abi's no-exceptions translation units typecheck
+  without a linked unwinder.
+* `amd64/include/cpuid.h` — minimal x86 `cpuid` inline helpers for
+  compiler-rt builtins (`cpu_model/x86.c`) under `-nostdinc`.
 * `runtime/compiler_rt/` — the compiler-rt 21.1.8 soft-float
   `__*tf2`/`__*tf3` subset aarch64 needs for `long double` in
   `vfprintf`, with LLVM's `LICENSE.TXT` and a provenance note.  Built
   into the aarch64 archive only.
 * `include/new` — the minimal freestanding `<new>` declaring the
-  replaceable global allocation operators.
+  replaceable global allocation operators, including the C++17
+  `nothrow_t`/`align_val_t` and aligned new/delete forms.
 * `tools/gen_syscalls/` — the zero-dependency, `#![forbid(unsafe_code)]`
   Rust generator (`--check` included) and its tests.
 * `tests/hello.c` — the first static ELF64 C smoke program.
@@ -111,6 +156,11 @@ here — there are zero silent forks.
 * `tests/apex_cpp_smoke.cpp` — classes, templates, `new`/`delete`, a
   virtual call, RAII destructors, and `strlen`/`memcpy`, built with
   `-fno-exceptions -fno-rtti`.
+* `tests/apex_cxx17_smoke.cpp` — C++17 STL smoke (`std::vector`,
+  `std::string`, `std::unordered_map`, `std::sort`, `std::unique_ptr`,
+  aligned `new`, `posix_memalign`) linked against `libc++.a` +
+  `libc++abi.a` + `libclang_rt.builtins.a` + `libapex.a`; built and
+  validated by `gates/apex/apex-cxx17-smoke-a64.sh`.
 * `tests/check_elf.sh` — the `llvm-readelf` contract check (ELF64
   little-endian ET_EXEC, at most sixteen LOADs, one permission per
   LOAD, page alignment, file bytes inside the image, entry inside an
@@ -128,12 +178,41 @@ The LLVM Support floor requires a handful of declarations and
 constants in upstream headers.  These are the only edited upstream
 files; each edit is additive:
 
-* `Makefile` — compiles the new `runtime/apex_r9_posix.c` member.
+* `Makefile` — compiles the new `runtime/apex_r9_posix.c` and
+  `runtime/apex_r9_strtod.c` members.
 * `include/time.h` — `CLOCK_*` IDs, `clock_gettime`, `clock_getres`.
 * `include/unistd.h` — `_SC_PAGESIZE`/`_SC_PAGE_SIZE`,
   `_SC_NPROCESSORS_{ONLN,CONF}`, `_SC_PHYS_PAGES`, `_SC_AVPHYS_PAGES`,
   `_SC_GETPW_R_SIZE_MAX`, `_SC_IOV_MAX`, `getpagesize`.
-* `include/stdlib.h` — `realpath`.
+* `include/stddef.h` — `max_align_t` and `__builtin_offsetof` for C++17
+  constant-expression `offsetof`.
+* `include/stdint.h` — `int_fast16_t`/`int_fast32_t` and
+  `uint_fast16_t`/`uint_fast32_t`.
+* `include/inttypes.h` — the `PRI*` format macros (`PRIu64`/`PRIx32`/…)
+  LLVM Support uses.
+* `include/stdint.h` — `INT64_MIN/MAX`, `UINT64_MAX` and
+  `INT64_C`/`UINT64_C` use explicit 64-bit `LL`/`ULL` suffixes.
+* `include/unistd.h` — `_POSIX_TIMERS`/`_POSIX_MONOTONIC_CLOCK` so
+  libc++ selects its clock_gettime `steady_clock` path; `usleep`,
+  `gethostname`, `getsid`, and C++ `__asm__` aliases (`__chdir`, `__pipe`,
+  `__dup`, `__close`, `__read`, `__write`) so C++ code calls POSIX names
+  without the C macro spellings.  `include/fcntl.h` and
+  `include/sys/stat.h` do the same for `open`, `stat` (`__stat_ap`) and
+  `fstat` (`__fstat`), and add `S_ISSOCK`.
+* `include/stdlib.h` — `noreturn` attributes on `abort`/`exit`/`_Exit`/
+  `quick_exit`, `strtof_l`/`strtod_l`/`strtold_l` declarations.
+* `include/ctype.h`, `include/string.h`, `include/time.h` —
+  `tolower_l`/`toupper_l`, `strcoll_l`/`strxfrm_l`, `strftime_l`.
+* `include/signal.h` — POSIX `sa_handler` is `void (*)(int)` (including
+  `SIG_DFL`/`SIG_ERR`/`SIG_IGN`).
+* `include/setjmp.h` — 24-word `jmp_buf`/`sigjmp_buf`, `returns_twice`
+  and `noreturn` attributes.
+* `include/stdio.h` — `remove` declared as a function under `__cplusplus`
+  instead of the C `#define remove __remove` macro that collided with
+  libc++'s `std::ranges::remove` CPO.
+* `include/stdlib.h` — `realpath`, `posix_memalign`, `aligned_alloc`,
+  `_Exit`, `quick_exit`, `lldiv_t`/`llabs`/`lldiv`, and
+  `strtof`/`strtold`.
 * `include/string.h` — `strsignal` declaration.
 * `include/unistd.h` also declares `fchown`.
 * `include/sys/stat.h` — `S_ISLNK` under `_BSD_EXTENSION` (matching
@@ -144,8 +223,22 @@ files; each edit is additive:
   `Process.inc` compiles (the r9 `ioctl` still returns `ENOTTY`).
 * `include/pwd.h` — `getpwuid_r`/`getpwnam_r` declarations.
 * `src/ap/posix/sysconf.c` — answers the new `_SC_*` queries.
-* `tests/apex_c_smoke.c` — runtime smoke for the new wrappers.
-* `tests/check_symbols.sh` — requires the new symbols in `libapex.a`.
+* `runtime/apex_r9_alloc.c` — alignment-aware `Block` header and
+  `posix_memalign`/`aligned_alloc` on the existing zero-`mmap` heap.
+* `runtime/apex_cxx.cpp` — C++17 nothrow/aligned global new/delete.
+* `runtime/apex_r9_posix.c` — `quick_exit`, `llabs`/`lldiv`, math,
+  locale and `usleep`/`getsid` wrappers.
+* `runtime/apex_r9_runtime.c` — Plan 9 compat shims needed by APEX/libc++
+  (`_finishing`, `_sessleader`, `_finish`, `_ultoa`, `_notetramp`).
+* `runtime/crt0_aarch64.S`, `runtime/crt0_x86_64.S`,
+  `ld/aarch64-r9-user.ld`, `ld/x86_64-r9-user.ld` — call `.init_array`
+  constructors before `main` and keep `.init_array` in `.data`
+  (`__init_array_start`/`__init_array_end`), without changing load
+  permissions or segment count.
+* `tests/apex_c_smoke.c` — runtime smoke for the new wrappers, aligned
+  allocation, `strto*`, float math, `setjmp`/`longjmp` and C-locale calls.
+* `tests/check_symbols.sh` — requires the new C/C++/r9 seam symbols in
+  `libapex.a`.
 
 `README.md` and `.gitignore` remain the bookkeeping files described
 under provenance.  The full LLVM/LLD gap audit lives in

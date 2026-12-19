@@ -19,9 +19,9 @@ typedef int sig_atomic_t;
  *      void handler(int sig, char *, struct Ureg *)
  * where the char * is the Plan 9 message and Ureg is defined in <ureg.h>
  */
-#define SIG_DFL ((void (*)())0)
-#define SIG_ERR ((void (*)())-1)
-#define SIG_IGN ((void (*)())1)
+#define SIG_DFL ((void (*)(int))0)
+#define SIG_ERR ((void (*)(int))-1)
+#define SIG_IGN ((void (*)(int))1)
 
 #define	SIGHUP	1	/* hangup */
 #define	SIGINT	2	/* interrupt */
@@ -65,7 +65,7 @@ extern int raise(int);
 
 typedef unsigned long long sigset_t;
 struct sigaction {
-	void		(*sa_handler)();
+	void		(*sa_handler)(int);
 	sigset_t	sa_mask;
 	int		sa_flags;
 };

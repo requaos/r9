@@ -21,17 +21,22 @@
  * total = 10 uintptr_t
  */
 
-typedef uintptr_t jmp_buf[10];
+typedef uintptr_t jmp_buf[24];
 #ifdef _POSIX_SOURCE
-typedef uintptr_t sigjmp_buf[10];
+typedef uintptr_t sigjmp_buf[24];
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#if defined(__GNUC__)
+extern int setjmp(jmp_buf) __attribute__((returns_twice));
+extern void longjmp(jmp_buf, int) __attribute__((noreturn));
+#else
 extern int setjmp(jmp_buf);
 extern void longjmp(jmp_buf, int);
+#endif
 
 #ifdef _POSIX_SOURCE
 extern int sigsetjmp(sigjmp_buf, int);

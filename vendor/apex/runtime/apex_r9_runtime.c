@@ -18,6 +18,47 @@
 
 int errno;
 uint32_t _clock;
+int _finishing = 0;
+int _sessleader = 0;
+
+char *_ultoa(char *p, uint32_t v)
+{
+	char s[16];
+	int i;
+
+	s[15] = 0;
+	for (i = 14; i; i--) {
+		s[i] = (char)('0' + (v % 10));
+		v /= 10;
+		if (v == 0)
+			break;
+	}
+	strcpy(p, s + i);
+	return p + (15 - i);
+}
+
+void _finish(int status, char *term)
+{
+	char buf[16];
+	char *e;
+
+	if (_finishing)
+		_exits("");
+	_finishing = 1;
+	if (status) {
+		e = _ultoa(buf, (uint32_t)(status & 0xff));
+		*e = 0;
+		_exits(buf);
+	}
+	_exits(term ? term : "");
+}
+
+void _notetramp(int sig, void (*hdlr)(int, char *, struct Ureg *), struct Ureg *u)
+{
+	(void)sig;
+	(void)hdlr;
+	(void)u;
+}
 
 /* APEX checks these flags before every descriptor operation. */
 Fdinfo _fdinfo[OPEN_MAX] = {

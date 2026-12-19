@@ -1,4 +1,4 @@
-# r9 Stage-0A/B LLVM patch 0002: no-mmap MemoryBuffer + r9 Support stubs.
+# r9 Stage-0A/B LLVM patch 0002: no-mmap MemoryBuffer + r9 Support/LLD stubs.
 #
 # Pinned upstream: rust-lang/llvm-project @ 41256ab128f2af613b4a16771cda6baa36b55f45
 #                  (LLD/LLVM 22.1.0, the tree used by rustc 1.95.0-nightly 2026-01-29;
@@ -8,31 +8,662 @@
 #
 # r9 has no mmap/mprotect/munmap.  MemoryBuffer::shouldUseMmap() returns false
 # on __r9__, readNativeFileSlice() uses lseek+read instead of the raw 4-arg
-# pread wire stub, and Path.inc/Memory.inc provide compile-only stubs for the
-# mapped-file/mapped-memory classes.  Unix.h/Signals.inc drop dlfcn and POSIX
-# siginfo_t/SA_SIGINFO registration (APEX has Plan 9 notes).  The C/C++ POSIX
-# primitives themselves live in vendor/apex/runtime/apex_r9_posix.c; see
-# tools/r9-toolchain/patches/LLVM-APEX-GAPS.md.
---- a/llvm/lib/Support/Unix/Unix.h
-+++ b/llvm/lib/Support/Unix/Unix.h
-@@ -31,14 +31,16 @@
- #include <sys/types.h>
- #include <sys/wait.h>
+# pread wire stub, mapped_file_region is a compile-only function_not_supported
+# stub (FileOutputBuffer falls back to its in-memory buffer), and
+# Memory::allocateMappedMemory/releaseMappedMemory use APEX malloc/free for
+# that fallback.  Unix.h/Signals.inc drop dlfcn and POSIX siginfo_t/SA_SIGINFO
+# registration (APEX has Plan 9 notes).  The supporting Support/ABI shims make
+# upstream Support build with APEX (ExitCodes, BLAKE3, xxhash,
+# CrashRecoveryContext, raw_ostream/socket, Mustache, Host, macho driver) and
+# CMake Generic sets LLVM_ON_UNIX without host probes.  For the r9 stage-0
+# rust-lld, LLD is built ELF-only with LTO/CodeGen disabled (R9_STAGE0=ON,
+# --gc-sections, no thread_local allocator -> no PT_TLS), the driver template
+# exports `extern "C" main` because APEX CRT enters C main directly, and
+# LLVM_ENABLE_PIC=OFF avoids GOT relocations discarded by APEX's linker script.
+# The C/C++ POSIX primitives and libc++ external-threading header live in
+# vendor/apex; see tools/r9-toolchain/patches/LLVM-APEX-GAPS.md.
+#
+diff --git a/lld/Common/CMakeLists.txt b/lld/Common/CMakeLists.txt
+index a9e8d72fb..a40d57998 100644
+--- a/lld/Common/CMakeLists.txt
++++ b/lld/Common/CMakeLists.txt
+@@ -22,6 +22,19 @@ set_source_files_properties("${version_inc}"
+   PROPERTIES GENERATED TRUE
+   HEADER_FILE_ONLY TRUE)
  
--#ifdef HAVE_UNISTD_H
-+#if defined(__r9__) || defined(HAVE_UNISTD_H)
- #include <unistd.h>
- #endif
++set(LLD_COMMON_COMPONENTS
++  Core
++  DebugInfoDWARF
++  Demangle
++  MC
++  Option
++  Support
++  TargetParser
++  )
++if(NOT R9_STAGE0)
++  list(APPEND LLD_COMMON_COMPONENTS Codegen Target)
++endif()
++
+ add_lld_library(lldCommon
+   Args.cpp
+   CommonLinkerContext.cpp
+@@ -42,15 +55,7 @@ add_lld_library(lldCommon
+   ${LLD_INCLUDE_DIR}/lld/Common
  
- #include <sys/time.h>
- #include <time.h>
+   LINK_COMPONENTS
+-  Codegen
+-  Core
+-  DebugInfoDWARF
+-  Demangle
+-  MC
+-  Option
+-  Support
+-  Target
+-  TargetParser
++  ${LLD_COMMON_COMPONENTS}
  
-+#ifndef __r9__
- #include <dlfcn.h>
+   LINK_LIBS
+   ${LLVM_PTHREAD_LIB}
+diff --git a/lld/Common/CommonLinkerContext.cpp b/lld/Common/CommonLinkerContext.cpp
+index 12f56bc10..59cfd4b77 100644
+--- a/lld/Common/CommonLinkerContext.cpp
++++ b/lld/Common/CommonLinkerContext.cpp
+@@ -10,7 +10,9 @@
+ #include "lld/Common/ErrorHandler.h"
+ #include "lld/Common/Memory.h"
+ 
++#if !defined(__r9__)
+ #include "llvm/CodeGen/CommandFlags.h"
 +#endif
  
- # include <fcntl.h>
+ using namespace llvm;
+ using namespace lld;
+@@ -24,8 +26,10 @@ static CommonLinkerContext *lctx;
  
+ CommonLinkerContext::CommonLinkerContext() {
+   lctx = this;
++#if !defined(__r9__)
+   // Fire off the static initializations in CGF's constructor.
+   codegen::RegisterCodeGenFlags CGF;
++#endif
+ }
+ 
+ CommonLinkerContext::~CommonLinkerContext() {
+diff --git a/lld/Common/TargetOptionsCommandFlags.cpp b/lld/Common/TargetOptionsCommandFlags.cpp
+index 0860e8ff8..7393921b4 100644
+--- a/lld/Common/TargetOptionsCommandFlags.cpp
++++ b/lld/Common/TargetOptionsCommandFlags.cpp
+@@ -7,11 +7,30 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "lld/Common/TargetOptionsCommandFlags.h"
++#if !defined(__r9__)
+ #include "llvm/CodeGen/CommandFlags.h"
++#endif
+ #include "llvm/Target/TargetOptions.h"
+ #include "llvm/TargetParser/Triple.h"
+ #include <optional>
+ 
++#if defined(__r9__)
++llvm::TargetOptions lld::initTargetOptionsFromCodeGenFlags() {
++  return llvm::TargetOptions();
++}
++
++std::optional<llvm::Reloc::Model> lld::getRelocModelFromCMModel() {
++  return std::nullopt;
++}
++
++std::optional<llvm::CodeModel::Model> lld::getCodeModelFromCMModel() {
++  return std::nullopt;
++}
++
++std::string lld::getCPUStr() { return std::string(); }
++
++std::vector<std::string> lld::getMAttrs() { return {}; }
++#else
+ llvm::TargetOptions lld::initTargetOptionsFromCodeGenFlags() {
+   return llvm::codegen::InitTargetOptionsFromCodeGenFlags(llvm::Triple());
+ }
+@@ -27,3 +46,4 @@ std::optional<llvm::CodeModel::Model> lld::getCodeModelFromCMModel() {
+ std::string lld::getCPUStr() { return llvm::codegen::getCPUStr(); }
+ 
+ std::vector<std::string> lld::getMAttrs() { return llvm::codegen::getMAttrs(); }
++#endif
+diff --git a/lld/ELF/CMakeLists.txt b/lld/ELF/CMakeLists.txt
+index e22897c27..f652a9683 100644
+--- a/lld/ELF/CMakeLists.txt
++++ b/lld/ELF/CMakeLists.txt
+@@ -18,6 +18,29 @@ if(LLVM_ENABLE_ZSTD)
+   list(APPEND imported_libs ${zstd_target})
+ endif()
+ 
++set(LLD_ELF_COMPONENTS
++  BinaryFormat
++  Core
++  DebugInfoDWARF
++  Demangle
++  MC
++  Object
++  Option
++  ProfileData
++  Support
++  TargetParser
++  TransformUtils
++  )
++if(NOT R9_STAGE0)
++  list(APPEND LLD_ELF_COMPONENTS
++    ${LLVM_TARGETS_TO_BUILD}
++    BitWriter
++    DTLTO
++    LTO
++    Passes
++    )
++endif()
++
+ add_lld_library(lldELF
+   AArch64ErrataFix.cpp
+   Arch/AArch64.cpp
+@@ -62,22 +85,7 @@ add_lld_library(lldELF
+   Writer.cpp
+ 
+   LINK_COMPONENTS
+-  ${LLVM_TARGETS_TO_BUILD}
+-  BinaryFormat
+-  BitWriter
+-  Core
+-  DebugInfoDWARF
+-  Demangle
+-  DTLTO
+-  LTO
+-  MC
+-  Object
+-  Option
+-  Passes
+-  ProfileData
+-  Support
+-  TargetParser
+-  TransformUtils
++  ${LLD_ELF_COMPONENTS}
+ 
+   LINK_LIBS
+   lldCommon
+diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
+index 8647752be..0275a3a20 100644
+--- a/lld/ELF/Driver.cpp
++++ b/lld/ELF/Driver.cpp
+@@ -347,10 +347,12 @@ void LinkerDriver::addLibrary(StringRef name) {
+ // Technically this can be delayed until we read bitcode files, but
+ // we don't bother to do lazily because the initialization is fast.
+ static void initLLVM() {
++#if !defined(__r9__)
+   InitializeAllTargets();
+   InitializeAllTargetMCs();
+   InitializeAllAsmPrinters();
+   InitializeAllAsmParsers();
++#endif
+ }
+ 
+ // Some command line options or some combinations of them are not allowed.
+@@ -3210,11 +3212,13 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
+   // to, i.e. if the symbol's definition is in bitcode. Any other required
+   // libcall symbols will be added to the link after LTO when we add the LTO
+   // object file to the link.
++#if !defined(__r9__)
+   if (!ctx.bitcodeFiles.empty()) {
+     llvm::Triple TT(ctx.bitcodeFiles.front()->obj->getTargetTriple());
+     for (auto *s : lto::LTO::getRuntimeLibcallSymbols(TT))
+       handleLibcall(ctx, s);
+   }
++#endif
+ 
+   // Archive members defining __wrap symbols may be extracted.
+   std::vector<WrappedSymbol> wrapped = addWrappedSymbols(ctx, args);
+diff --git a/lld/ELF/InputFiles.cpp b/lld/ELF/InputFiles.cpp
+index 176f6937a..f3d8cbbad 100644
+--- a/lld/ELF/InputFiles.cpp
++++ b/lld/ELF/InputFiles.cpp
+@@ -19,7 +19,9 @@
+ #include "lld/Common/DWARF.h"
+ #include "llvm/ADT/CachedHashString.h"
+ #include "llvm/ADT/STLExtras.h"
++#if !defined(__r9__)
+ #include "llvm/LTO/LTO.h"
++#endif
+ #include "llvm/Object/IRObjectFile.h"
+ #include "llvm/Support/AArch64AttributeParser.h"
+ #include "llvm/Support/ARMAttributeParser.h"
+@@ -1812,6 +1814,24 @@ static uint8_t getOsAbi(const Triple &t) {
+   }
+ }
+ 
++#if defined(__r9__)
++BitcodeFile::BitcodeFile(Ctx &ctx, MemoryBufferRef mb, StringRef archiveName,
++                         uint64_t offsetInArchive, bool lazy)
++    : InputFile(ctx, BitcodeKind, mb) {
++  this->archiveName = archiveName;
++  this->lazy = lazy;
++  (void)offsetInArchive;
++}
++
++void BitcodeFile::parse() {
++  Err(ctx) << getName()
++           << ": LLVM bitcode/LTO input is not supported by the r9 stage-0 rust-lld";
++}
++
++void BitcodeFile::parseLazy() { parse(); }
++
++void BitcodeFile::postParse() {}
++#else
+ BitcodeFile::BitcodeFile(Ctx &ctx, MemoryBufferRef mb, StringRef archiveName,
+                          uint64_t offsetInArchive, bool lazy)
+     : InputFile(ctx, BitcodeKind, mb) {
+@@ -1953,6 +1973,8 @@ void BitcodeFile::postParse() {
+   }
+ }
+ 
++#endif // __r9__
++
+ void BinaryFile::parse() {
+   ArrayRef<uint8_t> data = arrayRefFromStringRef(mb.getBuffer());
+   auto *section =
+@@ -2035,8 +2057,10 @@ template <class ELFT> void ObjFile<ELFT>::parseLazy() {
+ }
+ 
+ bool InputFile::shouldExtractForCommon(StringRef name) const {
++#if !defined(__r9__)
+   if (isa<BitcodeFile>(this))
+     return isBitcodeNonCommonDef(mb, name, archiveName);
++#endif
+ 
+   return isNonCommonDef(ctx, mb, name, archiveName);
+ }
+diff --git a/lld/ELF/InputFiles.h b/lld/ELF/InputFiles.h
+index ba844ad18..1d9de3255 100644
+--- a/lld/ELF/InputFiles.h
++++ b/lld/ELF/InputFiles.h
+@@ -329,7 +329,9 @@ public:
+   void parse();
+   void parseLazy();
+   void postParse();
++#if !defined(__r9__)
+   std::unique_ptr<llvm::lto::InputFile> obj;
++#endif
+   std::vector<bool> keptComdats;
+ };
+ 
+diff --git a/lld/ELF/LTO.cpp b/lld/ELF/LTO.cpp
+index 44a679498..f8a111fbd 100644
+--- a/lld/ELF/LTO.cpp
++++ b/lld/ELF/LTO.cpp
+@@ -1,3 +1,24 @@
++#if defined(__r9__)
++#include "LTO.h"
++#include "InputFiles.h"
++#include "lld/Common/ErrorHandler.h"
++
++using namespace llvm;
++using namespace lld;
++using namespace lld::elf;
++
++BitcodeCompiler::BitcodeCompiler(Ctx &ctx) : ctx(ctx) {}
++BitcodeCompiler::~BitcodeCompiler() = default;
++
++void BitcodeCompiler::add(BitcodeFile &f) {
++  Err(ctx) << f.getName()
++           << ": LLVM bitcode/LTO input is not supported by the r9 stage-0 rust-lld";
++}
++
++SmallVector<std::unique_ptr<InputFile>, 0> BitcodeCompiler::compile() {
++  return {};
++}
++#else
+ //===- LTO.cpp ------------------------------------------------------------===//
+ //
+ // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+@@ -35,6 +56,7 @@
+ using namespace llvm;
+ using namespace llvm::object;
+ using namespace llvm::ELF;
++using namespace llvm;
+ using namespace lld;
+ using namespace lld::elf;
+ 
+@@ -427,3 +449,5 @@ SmallVector<std::unique_ptr<InputFile>, 0> BitcodeCompiler::compile() {
+   }
+   return ret;
+ }
++
++#endif // __r9__
+diff --git a/lld/ELF/LTO.h b/lld/ELF/LTO.h
+index acf3bcff7..25ff295af 100644
+--- a/lld/ELF/LTO.h
++++ b/lld/ELF/LTO.h
+@@ -46,7 +46,9 @@ public:
+ 
+ private:
+   Ctx &ctx;
++#if !defined(__r9__)
+   std::unique_ptr<llvm::lto::LTO> ltoObj;
++#endif
+   // An array of (module name, native relocatable file content) pairs.
+   SmallVector<std::pair<std::string, SmallString<0>>, 0> buf;
+   std::vector<std::unique_ptr<MemoryBuffer>> files;
+diff --git a/lld/MachO/Driver.cpp b/lld/MachO/Driver.cpp
+index 7a27a9986..e77577f65 100644
+--- a/lld/MachO/Driver.cpp
++++ b/lld/MachO/Driver.cpp
+@@ -54,7 +54,7 @@
+ #include "llvm/TextAPI/Architecture.h"
+ #include "llvm/TextAPI/PackedVersion.h"
+ 
+-#if !_WIN32
++#if !_WIN32 && !defined(__r9__)
+ #include <sys/mman.h>
+ #endif
+ 
+diff --git a/lld/include/lld/Common/Memory.h b/lld/include/lld/Common/Memory.h
+index c7612a08c..7bee1533a 100644
+--- a/lld/include/lld/Common/Memory.h
++++ b/lld/include/lld/Common/Memory.h
+@@ -65,7 +65,11 @@ template <typename T, typename... U> T *make(U &&... args) {
+ template <typename T>
+ inline llvm::SpecificBumpPtrAllocator<T> &
+ getSpecificAllocSingletonThreadLocal() {
++#if defined(__r9__)
++  static SpecificAlloc<T> instance;
++#else
+   thread_local SpecificAlloc<T> instance;
++#endif
+   return instance.alloc;
+ }
+ 
+diff --git a/lld/tools/lld/CMakeLists.txt b/lld/tools/lld/CMakeLists.txt
+index 8498a9159..817960946 100644
+--- a/lld/tools/lld/CMakeLists.txt
++++ b/lld/tools/lld/CMakeLists.txt
+@@ -27,12 +27,17 @@ endfunction()
+ lld_target_link_libraries(lld
+   PRIVATE
+   lldCommon
+-  lldCOFF
+   lldELF
+-  lldMachO
+-  lldMinGW
+-  lldWasm
+   )
++if(NOT R9_STAGE0)
++  lld_target_link_libraries(lld
++    PRIVATE
++    lldCOFF
++    lldMachO
++    lldMinGW
++    lldWasm
++    )
++endif()
+ 
+ if(NOT LLD_SYMLINKS_TO_CREATE)
+   set(LLD_SYMLINKS_TO_CREATE
+diff --git a/lld/tools/lld/lld.cpp b/lld/tools/lld/lld.cpp
+index d6800fa1e..0f3a6e2e2 100644
+--- a/lld/tools/lld/lld.cpp
++++ b/lld/tools/lld/lld.cpp
+@@ -66,11 +66,20 @@ static unsigned inTestVerbosity() {
+   return v;
+ }
+ 
++#if !defined(__r9__)
+ LLD_HAS_DRIVER(coff)
++#endif
+ LLD_HAS_DRIVER(elf)
++#if !defined(__r9__)
+ LLD_HAS_DRIVER(mingw)
+ LLD_HAS_DRIVER(macho)
+ LLD_HAS_DRIVER(wasm)
++#endif
++#if defined(__r9__)
++#define R9_LLD_DRIVERS {{lld::Gnu, &lld::elf::link}}
++#else
++#define R9_LLD_DRIVERS LLD_ALL_DRIVERS
++#endif
+ 
+ int lld_main(int argc, char **argv, const llvm::ToolContext &) {
+   sys::Process::UseANSIEscapeCodes(true);
+@@ -87,7 +96,7 @@ int lld_main(int argc, char **argv, const llvm::ToolContext &) {
+   // exception handling and no memory cleanup on exit.
+   if (!inTestVerbosity()) {
+     int r =
+-        lld::unsafeLldMain(args, llvm::outs(), llvm::errs(), LLD_ALL_DRIVERS,
++        lld::unsafeLldMain(args, llvm::outs(), llvm::errs(), R9_LLD_DRIVERS,
+                            /*exitEarly=*/true);
+     return r;
+   }
+@@ -100,7 +109,7 @@ int lld_main(int argc, char **argv, const llvm::ToolContext &) {
+     inTestOutputDisabled = (i != 1);
+ 
+     // Execute one iteration.
+-    auto r = lldMain(args, llvm::outs(), llvm::errs(), LLD_ALL_DRIVERS);
++    auto r = lldMain(args, llvm::outs(), llvm::errs(), R9_LLD_DRIVERS);
+     if (!r.canRunAgain)
+       exitLld(r.retCode); // Exit now, can't re-execute again.
+ 
+diff --git a/llvm/cmake/modules/HandleLLVMOptions.cmake b/llvm/cmake/modules/HandleLLVMOptions.cmake
+index 311123084..79efd28ef 100644
+--- a/llvm/cmake/modules/HandleLLVMOptions.cmake
++++ b/llvm/cmake/modules/HandleLLVMOptions.cmake
+@@ -243,7 +243,8 @@ elseif(FUCHSIA OR UNIX OR CYGWIN)
+     set(LLVM_HAVE_LINK_VERSION_SCRIPT 1)
+   endif()
+ elseif(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+-  set(LLVM_ON_UNIX 0)
++  # r9 stage-0 uses the Generic CMake platform with the Unix Support layer.
++  set(LLVM_ON_UNIX 1)
+   set(LLVM_HAVE_LINK_VERSION_SCRIPT 0)
+ else()
+   MESSAGE(SEND_ERROR "Unable to determine platform")
+diff --git a/llvm/cmake/modules/llvm-driver-template.cpp.in b/llvm/cmake/modules/llvm-driver-template.cpp.in
+index 1470ef1f0..5fc06daa0 100644
+--- a/llvm/cmake/modules/llvm-driver-template.cpp.in
++++ b/llvm/cmake/modules/llvm-driver-template.cpp.in
+@@ -12,6 +12,9 @@
+ 
+ int @TOOL_NAME@_main(int argc, char **, const llvm::ToolContext &);
+ 
++#if defined(__r9__)
++extern "C"
++#endif
+ int main(int argc, char **argv) {
+   llvm::InitLLVM X(argc, argv);
+   return @TOOL_NAME@_main(argc, argv, {argv[0], nullptr, false});
+diff --git a/llvm/include/llvm/Support/ExitCodes.h b/llvm/include/llvm/Support/ExitCodes.h
+index 4eb5dedc6..7f02f6dc9 100644
+--- a/llvm/include/llvm/Support/ExitCodes.h
++++ b/llvm/include/llvm/Support/ExitCodes.h
+@@ -20,7 +20,7 @@
+ 
+ #if HAVE_SYSEXITS_H
+ #include <sysexits.h>
+-#elif __MVS__ || defined(_WIN32)
++#elif defined(__r9__) || __MVS__ || defined(_WIN32)
+ // <sysexits.h> does not exist on z/OS and Windows. The only value used in LLVM
+ // is EX_IOERR, which is used to signal a special error condition (broken pipe).
+ // Define the macro with its usual value from BSD systems, which is chosen to
+diff --git a/llvm/lib/Support/BLAKE3/blake3_impl.h b/llvm/lib/Support/BLAKE3/blake3_impl.h
+index dd71e729f..84bddedff 100644
+--- a/llvm/lib/Support/BLAKE3/blake3_impl.h
++++ b/llvm/lib/Support/BLAKE3/blake3_impl.h
+@@ -55,7 +55,9 @@ enum blake3_flags {
+ #include <immintrin.h>
+ #endif
+ 
+-#if !defined(BLAKE3_USE_NEON) 
++#if defined(__r9__)
++#define BLAKE3_USE_NEON 0
++#elif !defined(BLAKE3_USE_NEON)
+   // If BLAKE3_USE_NEON not manually set, autodetect based on AArch64ness
+   #if defined(IS_AARCH64)
+     #if defined(__ARM_BIG_ENDIAN)
+diff --git a/llvm/lib/Support/CrashRecoveryContext.cpp b/llvm/lib/Support/CrashRecoveryContext.cpp
+index 1ba0c2383..e36dae878 100644
+--- a/llvm/lib/Support/CrashRecoveryContext.cpp
++++ b/llvm/lib/Support/CrashRecoveryContext.cpp
+@@ -15,6 +15,7 @@
+ #include <cassert>
+ #include <mutex>
+ #include <setjmp.h>
++#include <signal.h>
+ 
+ using namespace llvm;
+ 
+@@ -241,7 +242,14 @@ bool CrashRecoveryContext::RunSafely(function_ref<void()> Fn) {
+ 
+ #else // !_MSC_VER
+ 
+-#if defined(_WIN32)
++#if defined(__r9__)
++
++// APEX/r9 delivers Plan 9 notes rather than POSIX signals; crash recovery
++// handlers stay no-ops in stage 0.
++static void installExceptionOrSignalHandlers() {}
++static void uninstallExceptionOrSignalHandlers() {}
++
++#elif defined(_WIN32)
+ // This is a non-MSVC compiler, probably mingw gcc or clang without
+ // -fms-extensions. Use vectored exception handling (VEH).
+ //
+diff --git a/llvm/lib/Support/MemoryBuffer.cpp b/llvm/lib/Support/MemoryBuffer.cpp
+index 849142176..6b6f0eddb 100644
+--- a/llvm/lib/Support/MemoryBuffer.cpp
++++ b/llvm/lib/Support/MemoryBuffer.cpp
+@@ -371,6 +371,17 @@ static bool shouldUseMmap(sys::fs::file_t FD,
+                           bool RequiresNullTerminator,
+                           int PageSize,
+                           bool IsVolatile) {
++#if defined(__r9__)
++  // r9 has no mmap; every MemoryBuffer reads through readNativeFileSlice().
++  (void)FD;
++  (void)FileSize;
++  (void)MapSize;
++  (void)Offset;
++  (void)RequiresNullTerminator;
++  (void)PageSize;
++  (void)IsVolatile;
++  return false;
++#endif
+ #if defined(__MVS__)
+   // zOS Enhanced ASCII auto convert does not support mmap.
+   return false;
+@@ -427,6 +438,14 @@ static bool shouldUseMmap(sys::fs::file_t FD,
+ static ErrorOr<std::unique_ptr<WriteThroughMemoryBuffer>>
+ getReadWriteFile(const Twine &Filename, uint64_t FileSize, uint64_t MapSize,
+                  uint64_t Offset) {
++#if defined(__r9__)
++  // Writable file mappings are not available without mmap.
++  (void)Filename;
++  (void)FileSize;
++  (void)MapSize;
++  (void)Offset;
++  return make_error_code(errc::function_not_supported);
++#endif
+   Expected<sys::fs::file_t> FDOrErr = sys::fs::openNativeFileForReadWrite(
+       Filename, sys::fs::CD_OpenExisting, sys::fs::OF_None);
+   if (!FDOrErr)
+diff --git a/llvm/lib/Support/Mustache.cpp b/llvm/lib/Support/Mustache.cpp
+index f27a647b9..c514dc3e4 100644
+--- a/llvm/lib/Support/Mustache.cpp
++++ b/llvm/lib/Support/Mustache.cpp
+@@ -10,7 +10,6 @@
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <cctype>
+-#include <sstream>
+ 
+ #define DEBUG_TYPE "mustache"
+ 
+@@ -675,9 +674,10 @@ static void toMustacheString(const json::Value &Data, raw_ostream &OS) {
+     return;
+   case json::Value::Number: {
+     auto Num = *Data.getAsNumber();
+-    std::ostringstream SS;
++    SmallString<32> Buf;
++    raw_svector_ostream SS(Buf);
+     SS << Num;
+-    OS << SS.str();
++    OS << Buf;
+     return;
+   }
+   case json::Value::String: {
+diff --git a/llvm/lib/Support/Unix/Memory.inc b/llvm/lib/Support/Unix/Memory.inc
+index bac208a7d..71b0d92c7 100644
+--- a/llvm/lib/Support/Unix/Memory.inc
++++ b/llvm/lib/Support/Unix/Memory.inc
+@@ -18,7 +18,7 @@
+ #include "llvm/Support/Process.h"
+ #include "llvm/Support/Valgrind.h"
+ 
+-#ifdef HAVE_SYS_MMAN_H
++#if defined(HAVE_SYS_MMAN_H) && !defined(__r9__)
+ #include <sys/mman.h>
+ #endif
+ 
+@@ -36,6 +36,50 @@ extern "C" void sys_icache_invalidate(const void *Addr, size_t len);
+ extern "C" void __clear_cache(void *, void *);
+ #endif
+ 
++#if defined(__r9__)
++// r9 has no mmap/mprotect/munmap.  LLVM's mapped-memory helpers back the
++// in-memory FileOutputBuffer fallback with the existing APEX heap so
++// LLD can write its output without touching a nonexistent syscall.
++#include <cstdlib>
++namespace llvm {
++namespace sys {
++MemoryBlock Memory::allocateMappedMemory(size_t NumBytes,
++                                         const MemoryBlock *const NearBlock,
++                                         unsigned PFlags, std::error_code &EC) {
++  (void)NearBlock;
++  EC = std::error_code();
++  if (NumBytes == 0)
++    return MemoryBlock();
++  void *Addr = std::malloc(NumBytes);
++  if (!Addr) {
++    EC = std::make_error_code(std::errc::not_enough_memory);
++    return MemoryBlock();
++  }
++  MemoryBlock Result;
++  Result.Address = Addr;
++  Result.AllocatedSize = NumBytes;
++  Result.Flags = PFlags;
++  return Result;
++}
++std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
++  if (M.Address && M.AllocatedSize)
++    std::free(M.Address);
++  M = MemoryBlock();
++  return std::error_code();
++}
++std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
++                                            unsigned Flags) {
++  (void)M;
++  (void)Flags;
++  return std::error_code();
++}
++void Memory::InvalidateInstructionCache(const void *Addr, size_t Len) {
++  (void)Addr;
++  (void)Len;
++}
++} // namespace sys
++} // namespace llvm
++#else
+ static int getPosixProtectionFlags(unsigned Flags) {
+   switch (Flags & llvm::sys::Memory::MF_RWE_MASK) {
+   case llvm::sys::Memory::MF_READ:
+@@ -253,3 +297,5 @@ void Memory::InvalidateInstructionCache(const void *Addr, size_t Len) {
+ 
+ } // namespace sys
+ } // namespace llvm
++
++#endif // __r9__
+diff --git a/llvm/lib/Support/Unix/Path.inc b/llvm/lib/Support/Unix/Path.inc
+index fc71ca46d..58434e841 100644
 --- a/llvm/lib/Support/Unix/Path.inc
 +++ b/llvm/lib/Support/Unix/Path.inc
 @@ -23,10 +23,10 @@
@@ -48,7 +679,7 @@
  #include <sys/mman.h>
  #endif
  
-@@ -62,8 +62,10 @@
+@@ -62,8 +62,10 @@ extern char **environ;
  #undef feof
  
  #if !defined(PATH_MAX)
@@ -60,7 +691,7 @@
  #define PATH_MAX 4096
  #elif defined(__MVS__)
  #define PATH_MAX _XOPEN_PATH_MAX
-@@ -71,6 +73,30 @@
+@@ -71,6 +73,30 @@ extern char **environ;
  #endif
  
  #include <sys/types.h>
@@ -76,14 +707,14 @@
 +  unsigned long f_flags;
 +};
 +#define STATVFS r9_statvfs
-+#define FSTATVFS r9_fstatvfs
++#define FSTATVFS r9_fstatfs_stub
 +#define STATVFS_F_FRSIZE(vfs) static_cast<uint64_t>((vfs).f_frsize)
 +#define STATVFS_F_FLAG(vfs) (vfs).f_flags
-+static inline int r9_statvfs(const char *, r9_statvfs *) {
++static inline int r9_statfs_stub(const char *, r9_statvfs *) {
 +  errno = ENOSYS;
 +  return -1;
 +}
-+static inline int r9_fstatvfs(int, r9_statvfs *) {
++static inline int r9_fstatfs_stub(int, r9_statvfs *) {
 +  errno = ENOSYS;
 +  return -1;
 +}
@@ -91,7 +722,7 @@
  #if !defined(__APPLE__) && !defined(__OpenBSD__) && !defined(__FreeBSD__) &&   \
      !defined(__linux__) && !defined(__FreeBSD_kernel__) && !defined(_AIX) &&   \
      !defined(__managarm__)
-@@ -116,6 +142,7 @@
+@@ -116,6 +142,7 @@ typedef uint_t uint;
  #else
  #define STATVFS_F_FLAG(vfs) (vfs).f_flags
  #endif
@@ -99,7 +730,7 @@
  
  using namespace llvm;
  
-@@ -326,6 +353,11 @@
+@@ -326,6 +353,11 @@ std::string getMainExecutable(const char *argv0, void *MainAddr) {
        return std::string(real_path);
      break; // Found entry, but realpath failed.
    }
@@ -111,7 +742,19 @@
  #elif defined(HAVE_DLOPEN)
    // Use dladdr to get executable path if available.
    Dl_info DLInfo;
-@@ -560,6 +592,9 @@
+@@ -360,7 +392,11 @@ uint32_t file_status::getLinkCount() const { return fs_st_nlinks; }
+ 
+ ErrorOr<space_info> disk_space(const Twine &Path) {
+   struct STATVFS Vfs;
++#if defined(__r9__)
++  if (r9_statfs_stub(const_cast<char *>(Path.str().c_str()), &Vfs))
++#else
+   if (::STATVFS(const_cast<char *>(Path.str().c_str()), &Vfs))
++#endif
+     return errnoAsErrorCode();
+   auto FrSize = STATVFS_F_FRSIZE(Vfs);
+   space_info SpaceInfo;
+@@ -560,6 +596,9 @@ static bool is_local_impl(struct STATVFS &Vfs) {
  
    // vmount entry not found; "remote" is the conservative answer.
    return false;
@@ -121,7 +764,19 @@
  #elif defined(__MVS__)
    // The file system can have an arbitrary structure on z/OS; must go with the
    // conservative answer.
-@@ -785,7 +820,14 @@
+@@ -573,7 +612,11 @@ std::error_code is_local(const Twine &Path, bool &Result) {
+   sandbox::violationIfEnabled();
+ 
+   struct STATVFS Vfs;
++#if defined(__r9__)
++  if (r9_statfs_stub(const_cast<char *>(Path.str().c_str()), &Vfs))
++#else
+   if (::STATVFS(const_cast<char *>(Path.str().c_str()), &Vfs))
++#endif
+     return errnoAsErrorCode();
+ 
+   Result = is_local_impl(Vfs);
+@@ -785,7 +828,14 @@ std::error_code status(const Twine &Path, file_status &Result, bool Follow) {
    StringRef P = Path.toNullTerminatedStringRef(PathStorage);
  
    struct stat Status;
@@ -136,7 +791,7 @@
    return fillStatus(StatRet, Status, Result);
  }
  
-@@ -858,7 +900,14 @@
+@@ -858,7 +908,14 @@ std::error_code setLastAccessAndModificationTime(int FD, TimePoint<> AccessTime,
  std::error_code mapped_file_region::init(int FD, uint64_t Offset,
                                           mapmode Mode) {
    assert(Size != 0);
@@ -152,7 +807,7 @@
    int flags = (Mode == readwrite) ? MAP_SHARED : MAP_PRIVATE;
    int prot = (Mode == readonly) ? PROT_READ : (PROT_READ | PROT_WRITE);
  #if defined(MAP_NORESERVE)
-@@ -888,6 +937,7 @@
+@@ -888,6 +945,7 @@ std::error_code mapped_file_region::init(int FD, uint64_t Offset,
    if (Mapping == MAP_FAILED)
      return errnoAsErrorCode();
    return std::error_code();
@@ -160,7 +815,7 @@
  }
  
  mapped_file_region::mapped_file_region(int fd, mapmode mode, size_t length,
-@@ -902,21 +952,31 @@
+@@ -902,21 +960,31 @@ mapped_file_region::mapped_file_region(int fd, mapmode mode, size_t length,
  }
  
  void mapped_file_region::unmapImpl() {
@@ -193,7 +848,7 @@
      // If we don't have madvise, or it isn't beneficial, treat this as a no-op.
  #elif defined(POSIX_MADV_DONTNEED)
    ::posix_madvise(Mapping, Size, POSIX_MADV_DONTNEED);
-@@ -929,7 +989,9 @@
+@@ -929,7 +997,9 @@ void mapped_file_region::willNeedImpl() {
    assert(Mode == mapped_file_region::readonly);
    if (!Mapping)
      return;
@@ -204,7 +859,7 @@
    // If we don't have madvise, or it isn't beneficial, treat this as a no-op.
  #elif defined(POSIX_MADV_WILLNEED)
    ::posix_madvise(Mapping, Size, POSIX_MADV_WILLNEED);
-@@ -1277,7 +1339,7 @@
+@@ -1277,7 +1347,7 @@ Expected<size_t> readNativeFileSlice(file_t FD, MutableArrayRef<char> Buf,
  #else
    size_t Size = Buf.size();
  #endif
@@ -213,96 +868,8 @@
    ssize_t NumRead =
        sys::RetryAfterSignal(-1, ::pread, FD, Buf.data(), Size, Offset);
  #else
---- a/llvm/lib/Support/MemoryBuffer.cpp
-+++ b/llvm/lib/Support/MemoryBuffer.cpp
-@@ -371,6 +371,17 @@
-                           bool RequiresNullTerminator,
-                           int PageSize,
-                           bool IsVolatile) {
-+#if defined(__r9__)
-+  // r9 has no mmap; every MemoryBuffer reads through readNativeFileSlice().
-+  (void)FD;
-+  (void)FileSize;
-+  (void)MapSize;
-+  (void)Offset;
-+  (void)RequiresNullTerminator;
-+  (void)PageSize;
-+  (void)IsVolatile;
-+  return false;
-+#endif
- #if defined(__MVS__)
-   // zOS Enhanced ASCII auto convert does not support mmap.
-   return false;
-@@ -427,6 +438,14 @@
- static ErrorOr<std::unique_ptr<WriteThroughMemoryBuffer>>
- getReadWriteFile(const Twine &Filename, uint64_t FileSize, uint64_t MapSize,
-                  uint64_t Offset) {
-+#if defined(__r9__)
-+  // Writable file mappings are not available without mmap.
-+  (void)Filename;
-+  (void)FileSize;
-+  (void)MapSize;
-+  (void)Offset;
-+  return make_error_code(errc::function_not_supported);
-+#endif
-   Expected<sys::fs::file_t> FDOrErr = sys::fs::openNativeFileForReadWrite(
-       Filename, sys::fs::CD_OpenExisting, sys::fs::OF_None);
-   if (!FDOrErr)
---- a/llvm/lib/Support/Unix/Memory.inc
-+++ b/llvm/lib/Support/Unix/Memory.inc
-@@ -18,7 +18,7 @@
- #include "llvm/Support/Process.h"
- #include "llvm/Support/Valgrind.h"
- 
--#ifdef HAVE_SYS_MMAN_H
-+#if defined(HAVE_SYS_MMAN_H) && !defined(__r9__)
- #include <sys/mman.h>
- #endif
- 
-@@ -36,6 +36,37 @@
- extern "C" void __clear_cache(void *, void *);
- #endif
- 
-+#if defined(__r9__)
-+// r9 has no mmap/mprotect/munmap; LLVM's mapped-memory helpers report
-+// unsupported rather than touching a syscall that does not exist.
-+namespace llvm {
-+namespace sys {
-+MemoryBlock Memory::allocateMappedMemory(size_t NumBytes,
-+                                         const MemoryBlock *const NearBlock,
-+                                         unsigned PFlags, std::error_code &EC) {
-+  (void)NumBytes;
-+  (void)NearBlock;
-+  (void)PFlags;
-+  EC = std::make_error_code(std::errc::function_not_supported);
-+  return MemoryBlock();
-+}
-+std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
-+  (void)M;
-+  return std::make_error_code(std::errc::function_not_supported);
-+}
-+std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
-+                                            unsigned Flags) {
-+  (void)M;
-+  (void)Flags;
-+  return std::make_error_code(std::errc::function_not_supported);
-+}
-+void Memory::InvalidateInstructionCache(const void *Addr, size_t Len) {
-+  (void)Addr;
-+  (void)Len;
-+}
-+} // namespace sys
-+} // namespace llvm
-+#else
- static int getPosixProtectionFlags(unsigned Flags) {
-   switch (Flags & llvm::sys::Memory::MF_RWE_MASK) {
-   case llvm::sys::Memory::MF_READ:
-@@ -253,3 +284,5 @@
- 
- } // namespace sys
- } // namespace llvm
-+
-+#endif // __r9__
+diff --git a/llvm/lib/Support/Unix/Signals.inc b/llvm/lib/Support/Unix/Signals.inc
+index 56ad4fc50..6d59aa59a 100644
 --- a/llvm/lib/Support/Unix/Signals.inc
 +++ b/llvm/lib/Support/Unix/Signals.inc
 @@ -52,7 +52,9 @@
@@ -327,7 +894,7 @@
  static void InfoSignalHandler(int Sig); // defined below.
  
  using SignalHandlerFunctionType = void (*)();
-@@ -220,7 +226,9 @@
+@@ -220,7 +226,9 @@ static const int IntSigs[] = {SIGHUP, SIGINT, SIGTERM, SIGUSR2};
  /// Signals that represent that we have a bug, and our prompt termination has
  /// been ordered.
  static const int KillSigs[] = {SIGILL,
@@ -337,7 +904,7 @@
                                 SIGABRT,
                                 SIGFPE,
                                 SIGBUS,
-@@ -292,6 +300,12 @@
+@@ -292,6 +300,12 @@ static void CreateSigAltStack() {
  static void CreateSigAltStack() {}
  #endif
  
@@ -350,7 +917,7 @@
  static void RegisterHandlers() { // Not signal-safe.
    // The mutex prevents other threads from registering handlers while we're
    // doing it. We also have to protect the handlers and their count because
-@@ -342,6 +356,7 @@
+@@ -342,6 +356,7 @@ static void RegisterHandlers() { // Not signal-safe.
    for (auto S : InfoSigs)
      registerHandler(S, SignalKind::IsInfo);
  }
@@ -358,7 +925,7 @@
  
  void sys::unregisterHandlers() {
    // Restore all of the signal handlers to how they were before we showed up.
-@@ -377,6 +392,23 @@
+@@ -377,6 +392,23 @@ void sys::CleanupOnSignal(uintptr_t Context) {
  }
  
  // The signal handler that runs.
@@ -382,7 +949,7 @@
  static void SignalHandler(int Sig, siginfo_t *Info, void *) {
    // Restore the signal behavior to default, so that the program actually
    // crashes when we return and the signal reissues.  This also ensures that if
-@@ -436,6 +468,7 @@
+@@ -436,6 +468,7 @@ static void SignalHandler(int Sig, siginfo_t *Info, void *) {
      raise(Sig);
  #endif
  }
@@ -390,3 +957,121 @@
  
  static void InfoSignalHandler(int Sig) {
    SaveAndRestore SaveErrnoDuringASignalHandler(errno);
+diff --git a/llvm/lib/Support/Unix/Unix.h b/llvm/lib/Support/Unix/Unix.h
+index f24d52498..e184408c4 100644
+--- a/llvm/lib/Support/Unix/Unix.h
++++ b/llvm/lib/Support/Unix/Unix.h
+@@ -31,14 +31,16 @@
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ 
+-#ifdef HAVE_UNISTD_H
++#if defined(__r9__) || defined(HAVE_UNISTD_H)
+ #include <unistd.h>
+ #endif
+ 
+ #include <sys/time.h>
+ #include <time.h>
+ 
++#ifndef __r9__
+ #include <dlfcn.h>
++#endif
+ 
+ # include <fcntl.h>
+ 
+diff --git a/llvm/lib/Support/raw_os_ostream.cpp b/llvm/lib/Support/raw_os_ostream.cpp
+index 81f0d7396..2dd851984 100644
+--- a/llvm/lib/Support/raw_os_ostream.cpp
++++ b/llvm/lib/Support/raw_os_ostream.cpp
+@@ -11,13 +11,19 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/Support/raw_os_ostream.h"
+-#include <ostream>
+ using namespace llvm;
+ 
+ //===----------------------------------------------------------------------===//
+ //  raw_os_ostream
+ //===----------------------------------------------------------------------===//
+ 
++#if defined(__r9__)
++// libc++ is built without localization on r9, so std::ostream is not
++// available; stage-0 r9 tools use raw_ostream only.
++raw_os_ostream::~raw_os_ostream() {}
++void raw_os_ostream::write_impl(const char *, size_t) {}
++uint64_t raw_os_ostream::current_pos() const { return 0; }
++#else
+ raw_os_ostream::~raw_os_ostream() {
+   flush();
+ }
+@@ -27,3 +33,4 @@ void raw_os_ostream::write_impl(const char *Ptr, size_t Size) {
+ }
+ 
+ uint64_t raw_os_ostream::current_pos() const { return OS.tellp(); }
++#endif
+diff --git a/llvm/lib/Support/raw_ostream.cpp b/llvm/lib/Support/raw_ostream.cpp
+index fe07aed33..0c270103c 100644
+--- a/llvm/lib/Support/raw_ostream.cpp
++++ b/llvm/lib/Support/raw_ostream.cpp
+@@ -852,8 +852,12 @@ size_t raw_fd_ostream::preferred_buffer_size() const {
+   if (S_ISCHR(statbuf.st_mode) && is_displayed())
+     return 0;
+   // Return the preferred block size.
++#if defined(__r9__)
++  return 4096;
++#else
+   return statbuf.st_blksize;
+ #endif
++#endif
+ }
+ 
+ bool raw_fd_ostream::is_displayed() const {
+diff --git a/llvm/lib/Support/raw_socket_stream.cpp b/llvm/lib/Support/raw_socket_stream.cpp
+index f71631730..27420c491 100644
+--- a/llvm/lib/Support/raw_socket_stream.cpp
++++ b/llvm/lib/Support/raw_socket_stream.cpp
+@@ -11,6 +11,9 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#if defined(__r9__)
++// r9 stage 0 has no AF_UNIX/poll socket layer; no stage-0 tool uses this file.
++#else
+ #include "llvm/Support/raw_socket_stream.h"
+ #include "llvm/Config/config.h"
+ #include "llvm/Support/Error.h"
+@@ -356,3 +359,5 @@ ssize_t raw_socket_stream::read(char *Ptr, size_t Size,
+   }
+   return raw_fd_stream::read(Ptr, Size);
+ }
++
++#endif // __r9__
+diff --git a/llvm/lib/Support/xxhash.cpp b/llvm/lib/Support/xxhash.cpp
+index cdb76d57e..ff8ed1bb8 100644
+--- a/llvm/lib/Support/xxhash.cpp
++++ b/llvm/lib/Support/xxhash.cpp
+@@ -47,6 +47,9 @@
+ 
+ #include <stdlib.h>
+ 
++#if defined(__r9__)
++#define LLVM_XXH_USE_NEON 0
++#endif
+ #if !defined(LLVM_XXH_USE_NEON)
+ #if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) &&      \
+     !defined(__ARM_BIG_ENDIAN)
+diff --git a/llvm/lib/TargetParser/Host.cpp b/llvm/lib/TargetParser/Host.cpp
+index 5d4fa2c88..64fd1c02e 100644
+--- a/llvm/lib/TargetParser/Host.cpp
++++ b/llvm/lib/TargetParser/Host.cpp
+@@ -29,8 +29,10 @@
+ // Include the platform-specific parts of this class.
+ #ifdef LLVM_ON_UNIX
+ #include "Unix/Host.inc"
++#ifndef __r9__
+ #include <sched.h>
+ #endif
++#endif
+ #ifdef _WIN32
+ #include "Windows/Host.inc"
+ #endif

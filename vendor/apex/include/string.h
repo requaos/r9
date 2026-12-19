@@ -32,6 +32,8 @@ extern char* strdup(const char*);
 extern char *strndup (const char *, size_t);
 extern int strncmp(const char *, const char *, size_t);
 extern size_t strxfrm(char *, const char *, size_t);
+extern int strcoll_l(const char *, const char *, locale_t);
+extern size_t strxfrm_l(char *, const char *, size_t, locale_t);
 extern void *memchr(const void *, int, size_t);
 extern char *strchr(const char *, int);
 extern size_t strcspn(const char *, const char *);

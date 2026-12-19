@@ -43,6 +43,7 @@ struct	stat {
 #define S_ISCHR(m)	(((m)&S__MASK) == 0020000)
 #define S_ISBLK(m)	(((m)&S__MASK) == 0060000)
 #define S_ISFIFO(m)	(((m)&S__MASK) == 0010000)
+#define S_ISSOCK(m)	(((m)&S__MASK) == 0140000)
 
 #define	S_ISUID	04000		/* set user id on execution */
 #define	S_ISGID	02000		/* set group id on execution */
@@ -77,8 +78,13 @@ extern int mkfifo(const char *, mode_t);
 extern	int	__stat(char *, struct stat *);
 extern int __stat_ap(const char *, struct stat *);
 extern int __fstat(int, struct stat *);
+#ifdef __cplusplus
+extern int stat(const char *, struct stat *) __asm__("__stat_ap");
+extern int fstat(int, struct stat *) __asm__("__fstat");
+#else
 #define stat(c, s) __stat_ap(c, s)
 #define fstat(i, s) __fstat(i, s)
+#endif
 
 extern int chmod(const char *, mode_t);
 extern int fchmod(int, mode_t);

@@ -78,6 +78,7 @@ stage c-write {apex-c: write ok}
 stage c-stdio {apex-c: stdio ok}
 stage c-file {apex-c: file ok}
 stage c-sort {apex-c: sort ok}
+stage c-misc {apex-c: misc ok}
 stage c-summary {apex c smoke: argc=1 argv0=/arm64/bin/apex_c_smoke failures=0}
 stage c-exit {process [0-9]+ exited: ""}
 stage c-prompt {% }

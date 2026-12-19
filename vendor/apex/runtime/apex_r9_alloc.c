@@ -28,6 +28,8 @@ typedef struct Block Block;
 struct Block {
 	size_t size;
 	size_t prev;
+	size_t offset;
+	size_t self;
 };
 
 #define HDR_SIZE (sizeof(Block))
@@ -35,7 +37,7 @@ struct Block {
 #define BLOCK_SIZE(b) ((b)->size & SIZE_MASK)
 #define BLOCK_NEXT(b) ((Block *)((char *)(b) + BLOCK_SIZE(b)))
 #define BLOCK_PREV(b) ((b)->prev ? (Block *)((char *)(b) - (b)->prev) : 0)
-#define BLOCK_DATA(b) ((void *)((char *)(b) + HDR_SIZE))
+#define BLOCK_DATA(b) ((void *)((char *)(b) + (b)->offset))
 
 static Block *heap_first;
 static Block *heap_last;
@@ -48,6 +50,29 @@ static size_t align_up(size_t n)
 static int in_heap(Block *b)
 {
 	return heap_first && b >= heap_first && b <= heap_last;
+}
+
+static int valid_alignment(size_t n)
+{
+	return n >= sizeof(void *) && (n & (n - 1)) == 0;
+}
+
+static size_t block_offset(Block *b, size_t alignment)
+{
+	uintptr_t base = (uintptr_t)b;
+	uintptr_t start = base + HDR_SIZE;
+	uintptr_t aligned;
+
+	if (alignment <= ALIGNMENT)
+		return HDR_SIZE;
+	aligned = (start + alignment - 1) & ~(uintptr_t)(alignment - 1);
+	return (size_t)(aligned - base);
+}
+
+static void bind_block(Block *b, size_t offset)
+{
+	b->offset = offset;
+	*(Block **)((char *)b + offset - sizeof(Block *)) = b;
 }
 
 static void clear_free(Block *b)
@@ -99,12 +124,21 @@ static void split_block(Block *b, size_t total)
 		after->prev = BLOCK_SIZE(rest);
 }
 
-static void *segment_alloc(size_t total)
+static void *segment_alloc(size_t n, size_t alignment)
 {
-	size_t len = align_up((total + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1));
-	void *base = r9_segattach(0, "shared", 0, len, -1);
+	size_t need;
+	size_t len;
+	size_t offset;
+	void *base;
 	Block *b;
 
+	if (n > (size_t)-1 - HDR_SIZE - alignment - PAGE_SIZE) {
+		errno = ENOMEM;
+		return 0;
+	}
+	need = align_up(n + HDR_SIZE + alignment);
+	len = (need + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+	base = r9_segattach(0, "shared", 0, len, -1);
 	if (base == 0 || base == (void *)-1) {
 		errno = ENOMEM;
 		return 0;
@@ -112,6 +146,8 @@ static void *segment_alloc(size_t total)
 	b = (Block *)base;
 	b->size = len | FLAG_SEG;
 	b->prev = 0;
+	offset = block_offset(b, alignment);
+	bind_block(b, offset);
 	return BLOCK_DATA(b);
 }
 
@@ -122,34 +158,73 @@ static void segment_free(Block *b)
 	segdetach(b);
 }
 
-void *malloc(size_t n)
+static void *alloc_aligned(size_t n, size_t alignment)
 {
+	size_t worst;
+	size_t offset;
 	size_t total;
 	Block *b;
 
+	if (alignment < ALIGNMENT)
+		alignment = ALIGNMENT;
 	if (n == 0)
 		n = 1;
-	if (n > (size_t)-1 - HDR_SIZE - ALIGNMENT) {
+	if (n > (size_t)-1 - HDR_SIZE - alignment - ALIGNMENT) {
 		errno = ENOMEM;
 		return 0;
 	}
-	total = align_up(n + HDR_SIZE);
-	if (total >= SEG_MIN)
-		return segment_alloc(total);
+	worst = align_up(n + HDR_SIZE + alignment + ALIGNMENT);
+	if (worst >= SEG_MIN)
+		return segment_alloc(n, alignment);
 
 	for (b = heap_first; b; b = b == heap_last ? 0 : BLOCK_NEXT(b)) {
-		if (!(b->size & FLAG_FREE) || BLOCK_SIZE(b) < total)
+		if (!(b->size & FLAG_FREE))
+			continue;
+		offset = block_offset(b, alignment);
+		total = align_up(offset + n);
+		if (BLOCK_SIZE(b) < total)
 			continue;
 		split_block(b, total);
 		clear_free(b);
+		bind_block(b, offset);
 		return BLOCK_DATA(b);
 	}
-	b = heap_extend(total);
+	b = heap_extend(worst);
 	if (!b)
-		return segment_alloc(total);
+		return segment_alloc(n, alignment);
+	offset = block_offset(b, alignment);
+	total = align_up(offset + n);
 	split_block(b, total);
 	clear_free(b);
+	bind_block(b, offset);
 	return BLOCK_DATA(b);
+}
+
+void *malloc(size_t n)
+{
+	return alloc_aligned(n, ALIGNMENT);
+}
+
+int posix_memalign(void **memptr, size_t alignment, size_t size)
+{
+	void *p;
+
+	if (!memptr || !valid_alignment(alignment))
+		return EINVAL;
+	p = alloc_aligned(size, alignment);
+	if (!p)
+		return ENOMEM;
+	*memptr = p;
+	return 0;
+}
+
+void *aligned_alloc(size_t alignment, size_t size)
+{
+	if (!valid_alignment(alignment)) {
+		errno = EINVAL;
+		return 0;
+	}
+	return alloc_aligned(size, alignment);
 }
 
 void free(void *p)
@@ -159,7 +234,9 @@ void free(void *p)
 
 	if (!p)
 		return;
-	b = (Block *)((char *)p - HDR_SIZE);
+	b = *(Block **)((char *)p - sizeof(Block *));
+	if (!b)
+		return;
 	if (b->size & FLAG_SEG) {
 		segment_free(b);
 		return;
@@ -221,9 +298,11 @@ void *realloc(void *p, size_t n)
 		free(p);
 		return 0;
 	}
-	b = (Block *)((char *)p - HDR_SIZE);
+	b = *(Block **)((char *)p - sizeof(Block *));
+	if (!b)
+		return 0;
 	if (b->size & FLAG_SEG) {
-		old = BLOCK_SIZE(b) - HDR_SIZE;
+		old = BLOCK_SIZE(b) - b->offset;
 		if (n <= old)
 			return p;
 		newp = malloc(n);
@@ -235,19 +314,17 @@ void *realloc(void *p, size_t n)
 	}
 	if (!in_heap(b))
 		return 0;
-	old = BLOCK_SIZE(b) - HDR_SIZE;
+	old = BLOCK_SIZE(b) - b->offset;
 	if (n <= old) {
-		if (!(b->size & FLAG_SEG)) {
-			total = align_up(n + HDR_SIZE);
-			split_block(b, total);
-		}
+		total = align_up(b->offset + n);
+		split_block(b, total);
 		return p;
 	}
-	if (n > (size_t)-1 - HDR_SIZE - ALIGNMENT) {
+	if (n > (size_t)-1 - b->offset - ALIGNMENT) {
 		errno = ENOMEM;
 		return 0;
 	}
-	total = align_up(n + HDR_SIZE);
+	total = align_up(b->offset + n);
 	if (b != heap_last) {
 		next = BLOCK_NEXT(b);
 		if ((next->size & FLAG_FREE) &&

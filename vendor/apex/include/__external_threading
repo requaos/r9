@@ -1,0 +1,196 @@
+// -*- C++ -*-
+// Single-threaded libc++ external threading API for r9/APEX.
+//
+// libc++ 22 removes std::mutex/condition_variable/future declarations when
+// built with LIBCXX_ENABLE_THREADS=OFF, while LLVM's Support headers include
+// them unconditionally even under LLVM_ENABLE_THREADS=OFF.  This header keeps
+// the libc++ threading API single-threaded on top of APEX's existing pthread
+// mutex/once/TLS floor: no thread is created, no new syscall is added, and
+// condition variables are compile-time/no-op (stage 0 is single-threaded).
+#ifndef APEX_EXTERNAL_THREADING_H
+#define APEX_EXTERNAL_THREADING_H
+
+#include <__config>
+#include <__chrono/convert_to_timespec.h>
+#include <__chrono/duration.h>
+#include <ctime>
+#include <errno.h>
+#include <pthread.h>
+
+_LIBCPP_BEGIN_NAMESPACE_STD
+
+using __libcpp_timespec_t _LIBCPP_NODEBUG = ::timespec;
+
+typedef pthread_mutex_t __libcpp_mutex_t;
+#define _LIBCPP_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+
+typedef pthread_mutex_t __libcpp_recursive_mutex_t;
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_recursive_mutex_init(__libcpp_recursive_mutex_t* __m) {
+  pthread_mutexattr_t __attr;
+  int __ec = pthread_mutexattr_init(&__attr);
+  if (__ec)
+    return __ec;
+  __ec = pthread_mutexattr_settype(&__attr, PTHREAD_MUTEX_RECURSIVE);
+  if (__ec) {
+    pthread_mutexattr_destroy(&__attr);
+    return __ec;
+  }
+  __ec = pthread_mutex_init(__m, &__attr);
+  pthread_mutexattr_destroy(&__attr);
+  return __ec;
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_recursive_mutex_lock(__libcpp_recursive_mutex_t* __m) {
+  return pthread_mutex_lock(__m);
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI bool
+__libcpp_recursive_mutex_trylock(__libcpp_recursive_mutex_t* __m) {
+  return pthread_mutex_trylock(__m) == 0;
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_recursive_mutex_unlock(__libcpp_recursive_mutex_t* __m) {
+  return pthread_mutex_unlock(__m);
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_recursive_mutex_destroy(__libcpp_recursive_mutex_t* __m) {
+  return pthread_mutex_destroy(__m);
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_mutex_lock(__libcpp_mutex_t* __m) {
+  return pthread_mutex_lock(__m);
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI bool
+__libcpp_mutex_trylock(__libcpp_mutex_t* __m) {
+  return pthread_mutex_trylock(__m) == 0;
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_mutex_unlock(__libcpp_mutex_t* __m) {
+  return pthread_mutex_unlock(__m);
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_mutex_destroy(__libcpp_mutex_t* __m) {
+  return pthread_mutex_destroy(__m);
+}
+
+// Single-threaded condition variable: there is never another thread to
+// notify, so notify is a no-op and waits return without blocking.
+struct __apex_condvar {
+  int __unused;
+};
+typedef __apex_condvar __libcpp_condvar_t;
+#define _LIBCPP_CONDVAR_INITIALIZER { 0 }
+
+inline _LIBCPP_HIDE_FROM_ABI int __libcpp_condvar_signal(__libcpp_condvar_t*) {
+  return 0;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int __libcpp_condvar_broadcast(__libcpp_condvar_t*) {
+  return 0;
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_condvar_wait(__libcpp_condvar_t*, __libcpp_mutex_t*) {
+  return 0;
+}
+
+_LIBCPP_NO_THREAD_SAFETY_ANALYSIS inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_condvar_timedwait(__libcpp_condvar_t*, __libcpp_mutex_t*,
+                           __libcpp_timespec_t*) {
+  return 0;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_condvar_destroy(__libcpp_condvar_t*) {
+  return 0;
+}
+
+typedef pthread_once_t __libcpp_execute_once_flag_t;
+typedef __libcpp_execute_once_flag_t __libcpp_exec_once_flag;
+#define _LIBCPP_EXEC_ONCE_INITIALIZER PTHREAD_ONCE_INIT
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_execute_once(__libcpp_exec_once_flag* __flag,
+                      void (*__init_routine)()) {
+  return pthread_once(__flag, __init_routine);
+}
+
+typedef pthread_t __libcpp_thread_id;
+
+inline _LIBCPP_HIDE_FROM_ABI bool
+__libcpp_thread_id_equal(__libcpp_thread_id __t1,
+                         __libcpp_thread_id __t2) {
+  return __t1 == __t2;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI bool
+__libcpp_thread_id_less(__libcpp_thread_id __t1, __libcpp_thread_id __t2) {
+  return __t1 < __t2;
+}
+
+#define _LIBCPP_NULL_THREAD ((__libcpp_thread_t(0)))
+typedef pthread_t __libcpp_thread_t;
+
+inline _LIBCPP_HIDE_FROM_ABI __libcpp_thread_id
+__libcpp_thread_get_id(const __libcpp_thread_t* __t) {
+  return *__t;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI bool
+__libcpp_thread_isnull(const __libcpp_thread_t* __t) {
+  return __libcpp_thread_get_id(__t) == 0;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_thread_create(__libcpp_thread_t*, void* (*)(void*), void*) {
+  return ENOSYS;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI __libcpp_thread_id
+__libcpp_thread_get_current_id() {
+  return pthread_self();
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int __libcpp_thread_join(__libcpp_thread_t*) {
+  return ENOSYS;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int __libcpp_thread_detach(__libcpp_thread_t*) {
+  return ENOSYS;
+}
+
+inline _LIBCPP_HIDE_FROM_ABI void __libcpp_thread_yield() {}
+
+inline _LIBCPP_HIDE_FROM_ABI void
+__libcpp_thread_sleep_for(const chrono::nanoseconds&) {}
+
+#define _LIBCPP_TLS_DESTRUCTOR_CC /* nothing */
+
+typedef pthread_key_t __libcpp_tls_key;
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_tls_create(__libcpp_tls_key* __key, void (*__at_exit)(void*)) {
+  return pthread_key_create(__key, __at_exit);
+}
+
+inline _LIBCPP_HIDE_FROM_ABI void* __libcpp_tls_get(__libcpp_tls_key __key) {
+  return pthread_getspecific(__key);
+}
+
+inline _LIBCPP_HIDE_FROM_ABI int
+__libcpp_tls_set(__libcpp_tls_key __key, void* __p) {
+  return pthread_setspecific(__key, __p);
+}
+
+_LIBCPP_END_NAMESPACE_STD
+
+#endif // APEX_EXTERNAL_THREADING_H

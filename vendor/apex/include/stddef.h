@@ -26,7 +26,11 @@
 #undef	__need_NULL
 
 #ifndef offsetof
+#if defined(__GNUC__)
+#define offsetof(ty,mem) __builtin_offsetof(ty, mem)
+#else
 #define offsetof(ty,mem) ((size_t) &(((ty *)0)->mem))
+#endif
 #endif
 
 typedef long ptrdiff_t;
@@ -37,6 +41,13 @@ typedef unsigned long size_t;
 #ifndef _WCHAR_T
 #define _WCHAR_T
 typedef int wchar_t;
+#endif
+#ifndef _MAX_ALIGN_T
+#define _MAX_ALIGN_T
+typedef struct {
+	long long __ll;
+	long double __ld;
+} max_align_t;
 #endif
 #ifndef _MBSTATE_T
 #define _MBSTATE_T

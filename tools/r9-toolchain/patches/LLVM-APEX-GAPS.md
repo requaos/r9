@@ -38,7 +38,7 @@ present; the gaps were the POSIX names and wrappers below.
 | `strsignal` | missing | added with a local signal-name switch (for `Unix/Program.inc`; does not pull `signal.o`'s Plan 9 note seam) |
 | `fchown` | missing | added returning `-1`/`ENOSYS` so `Path.inc` `changeFileOwnership` compiles; `fchmod` already exists in APEX and now has a header declaration |
 | `struct winsize` / `TIOCGWINSZ` | missing (`<sys/ioctl.h>` only declares `FIONREAD`) | added to `<sys/ioctl.h>`; `ioctl()` still returns `ENOTTY` |
-| `mmap`, `munmap`, `mprotect`, `msync`, `madvise` | **intentionally absent** | remains absent (no new syscall, APEX invariant); LLVM patch `0002` makes `MemoryBuffer::shouldUseMmap()` return false on `__r9__`, uses the `lseek`+`read` non-mmap path, and stubs `mapped_file_region`/`Memory` mapped-memory APIs with `function_not_supported` |
+| `mmap`, `munmap`, `mprotect`, `msync`, `madvise` | **intentionally absent** | remains absent (no new syscall, APEX invariant); LLVM patch `0002` makes `MemoryBuffer::shouldUseMmap()` return false on `__r9__`, uses the `lseek`+`read` non-mmap path, stubs `mapped_file_region` with `function_not_supported`, and backs `Memory::allocateMappedMemory`/`releaseMappedMemory` with the APEX heap so LLD `FileOutputBuffer`'s in-memory fallback writes output without mmap |
 | non-`mmap` `MemoryBuffer` primitives | `open`/`read`/`close`/`stat`/`fstat` available through APEX `__*` macros; `lseek` direct | covered by `__open`/`__read`/`__close`/`__stat_ap`/`__fstat`/`lseek`; `Path.inc` uses `lseek` + `read` on r9 (no raw `pread`), and `MemoryBuffer::getOpenFile` uses the non-mmap `WritableMemoryBuffer` + `readNativeFileSlice` loop |
 
 ### Deliberately not provided (handled by the LLVM patch or left for later)
@@ -96,3 +96,73 @@ The new runtime smoke in `vendor/apex/tests/apex_c_smoke.c` is built and
 ELF-checked for both architectures by `make check` (`vendor/apex`'s
 `check_symbols.sh` requires the LLVM-floor subset of the new symbols),
 and then runs on live r9 through `gates/apex/apex-smoke-a64.sh`.
+
+## P1B real-build additions (Stage-0 live rust-lld)
+
+The first complete cross-build of the pinned LLVM/LLD tree exposed a
+larger header/runtime surface than the initial symbol audit.  These are
+now in `vendor/apex` (still zero new syscalls, zero `mmap`, and no
+`pthread_create`; stage-0 stays single-threaded):
+
+* **libc++ threading without threads** — `include/__external_threading`
+  implements libc++'s external thread API over the single-threaded APEX
+  pthread mutex/once/TLS floor; condition variables are no-ops and
+  `__libcpp_thread_create` returns `ENOSYS`.  `build_stage0_cxx.sh`
+  builds libc++ with `LIBCXX_ENABLE_THREADS=ON`,
+  `LIBCXX_HAS_EXTERNAL_THREAD_API=ON`, `LIBCXX_ENABLE_LOCALIZATION=ON`,
+  `LIBCXX_ENABLE_RANDOM_DEVICE=ON` and
+  `LIBCXX_EXTRA_SITE_DEFINES=_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE`, so
+  libc++ headers (`std::mutex`, `std::condition_variable`, streams) are
+  usable by LLVM headers even with `LLVM_ENABLE_THREADS=OFF`.
+* **C-locale-only floor** — `newlocale`/`duplocale`/`freelocale`/
+  `uselocale`, `strtof_l`/`strtod_l`/`strtold_l`, `strcoll_l`/
+  `strxfrm_l`, `toupper_l`/`tolower_l`, `strftime_l`, `wcsxfrm_l`,
+  `mbsnrtowcs` and `wcsnrtombs` backed by the existing C-locale
+  functions (no locale data files).
+* **Math/process/header floor** — `sqrt`/`sqrtf`, `abs`, `round`/
+  `roundf`, `logb`, `log1p`/`log1pf`, `rint`/`rintf`, `log2`/`log2f`/
+  `log2l`, `usleep` (via existing `sleep` ms), `getsid`/`gethostname`,
+  `inttypes.h` `PRI*` macros, explicit 64-bit `stdint.h` constants,
+  `machine/endian.h`, `_POSIX_TIMERS`/`_POSIX_MONOTONIC_CLOCK`,
+  `S_ISSOCK`, POSIX `sa_handler(void (*)(int))`, and `noreturn`/`_l`
+  declarations in `stdlib.h`.
+* **C++ compatibility** — C++ `__asm__` label declarations for
+  `open`, `stat`/`fstat`, `chdir`, `pipe`, `dup`, `close`, `read`,
+  `write` so C++ translation units call POSIX names without C macro
+  collisions; `setjmp`/`longjmp`/`sigsetjmp`/`siglongjmp` in
+  `runtime/setjmp_{aarch64,x86_64}.S` with 24-word buffers;
+  `__cxa_atexit`/`__cxa_thread_atexit` and weak `std::nothrow` in
+  `runtime/apex_cxx.cpp`; Plan 9 compat shims (`_finishing`, `_sessleader`, `_finish`, `_ultoa`, `_notetramp`) in
+  `runtime/apex_r9_runtime.c`.  APEX's `crt0` and linker scripts now
+  retain `.init_array` in `.data`, seed global `environ` from the
+  kernel envp slot, and execute constructors before `main` (needed for
+  LLVM/LLD global objects and `getenv`; still 3 LOADs).
+* **LLVM/LLD build fixes** — all captured in regenerated
+  `llvm/0002-support-r9-no-mmap.patch`, including:
+  `--gc-sections` in the APEX link wrapper; `-D__r9__=1` in the
+  wrapper because host clang 21.1.8 does not predefine it for
+  `*-unknown-none-elf`; CMake `Generic` + `CMAKE_SYSTEM_PROCESSOR` +
+  `LLVM_ON_UNIX=1`; `LLVM_ENABLE_PIC=OFF` so `-fPIC` does not override
+  `-fno-pic` and emit GOT relocations that APEX's linker script discards
+  (the first live run faulted in `PrettyStackTraceEntry` loading a
+  discarded GOT slot at `0x2f0`); `HAVE_LIBPTHREAD=0`/`HAVE_LIBDL=0`/`HAVE_LIBRT=0`;
+  `lld/Common/Memory.h` `thread_local` allocator made `static` on r9
+  (removes PT_TLS); `Memory.inc` heap-backed mapped-memory fallback so
+  `FileOutputBuffer::create`/`InMemoryBuffer::commit` work with no
+  `mmap`; `R9_STAGE0=ON` ELF-only driver with lldCommon
+  CodeGen/Target linkage and LTO/bitcode stubs; `extern "C" main` in
+  `llvm-driver-template.cpp.in`; Support shims for `ExitCodes`
+  (`EX_IOERR`), `CrashRecoveryContext`, BLAKE3/xxhash, Mustache, raw
+  streams/socket, `Host.cpp`, and Mach-O `mman` include.
+* **Size / ELF contract** — the resulting aarch64 `rust-lld` is
+  10,223,552 bytes (10.2 MiB) before stripping, below r9's 16 MiB
+  mounted-exec staging cap (`EXEC_STAGE_CAP`), keeps its symbol table
+  for `r9-elfcheck --deny-warnings` (0 errors, 0 warnings), has 3
+  PT_LOADs and no PT_TLS.  Stage-0 LLD rejects LLVM bitcode/LTO input
+  with a clear diagnostic rather than carrying a code generator.
+
+Verification additions: `vendor/apex/tests/check_symbols.sh` now
+requires the P1B symbols, `tests/apex_c_smoke.c` exercises `setjmp`/
+`longjmp`, math and C-locale calls, and `gates/apex/lld-live-a64.sh`
+runs the native `/tmp/rust-lld` on live r9 and executes the linked
+`/tmp/linked.elf` twice.
