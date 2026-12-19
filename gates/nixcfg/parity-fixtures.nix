@@ -42,6 +42,9 @@ let
     "valid-toolchain-llvm-clang.nix"
     "valid-toolchain-pkgs-select.nix"
     "valid-service-enable-coverage.nix"
+    "valid-desktop-ttf-font.nix"
+    "valid-programs-rc-starship.nix"
+    "valid-starship-desktop.nix"
   ];
 
   negative = {
@@ -147,6 +150,26 @@ let
     "invalid-initrd-toolchain-pkg.nix" = "E_INITRD_FORBIDDEN_PKG";
     "invalid-source-tree-toolchain-pkg.nix" = "E_SOURCE_TREE_INVALID_PKG";
     "invalid-pkg-toolchain-unknown.nix" = "E_UNKNOWN_PKG";
+    "invalid-desktop-font-ttf-null.nix" = "E_DESKTOP_FONT_SOURCE";
+    "invalid-desktop-font-ttf-suffix.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-font-fallback-suffix.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-font-fallback-count.nix" = "E_DESKTOP_PATH";
+    "invalid-desktop-font-fallback-path.nix" = "E_DESKTOP_PATH";
+    "invalid-rc-line-editor.nix" = "E_RC_LINE_EDITOR";
+    "invalid-rc-color.nix" = "E_RC_COLOR";
+    "invalid-rc-path.nix" = "E_RC_PATH";
+    "invalid-rc-history-path.nix" = "E_RC_PATH";
+    "invalid-rc-suggest-source.nix" = "E_RC_SUGGEST_SOURCE";
+    "invalid-rc-history-limit.nix" = "E_RC_HISTORY_LIMIT";
+    "invalid-starship-mode.nix" = "E_STARSHIP_MODE";
+    "invalid-starship-preset.nix" = "E_STARSHIP_PRESET";
+    "invalid-starship-path.nix" = "E_STARSHIP_PATH";
+    "invalid-starship-toml.nix" = "E_STARSHIP_TOML";
+    "invalid-starship-timeout.nix" = "E_STARSHIP_TIMEOUT";
+    "invalid-starship-palette.nix" = "E_STARSHIP_PALETTE";
+    "invalid-starship-color.nix" = "E_STARSHIP_COLOR";
+    "invalid-starship-module.nix" = "E_STARSHIP_MODULE";
+    "invalid-starship-module-range.nix" = "E_STARSHIP_MODULE";
   };
 
   # Native type / unknown-option rejections: never coded, never in `negative`.

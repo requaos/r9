@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **386** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -13,8 +13,8 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time` | 3 |
 | `mesh` | 22 |
 | `security` | 10 |
-| `services` | 169 |
-| `programs` | 13 |
+| `services` | 171 |
+| `programs` | 140 |
 | `users` | 2 |
 
 ## system (6)
@@ -58,7 +58,7 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `environment.namespace.extraBinds` | list of str | [  ] | [E_NAMESPACE_LINE] | Written to svc/namespace.extra. |
-| `environment.sourceTrees` | list of str | desktop ? r9pkgs.desktop_source_trees : [ ] | [E_UNKNOWN_PKG], [E_SOURCE_TREE_INVALID_PKG] | Resolved source package trees into the generation payload. |
+| `environment.sourceTrees` | list of str | r9pkgs.role_source_trees { desktopEnable; ttfFont; starshipEnable } | [E_UNKNOWN_PKG], [E_SOURCE_TREE_INVALID_PKG] | Resolved source package trees into the generation payload. |
 | `environment.systemPackages` | list of str | r9pkgs.base_system_packages ++ roleSystemPackages | [E_UNKNOWN_PKG] | Resolved via R9PKG01 index into generation sw/bin and pkgs.lock. |
 | `environment.variables` | attrs of str | { } | [E_ENV_VAR_NAME] | Written to svc/env.seed as key=value lines. |
 
@@ -125,7 +125,7 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `security.rbac.policyPath` | null or str | null | [E_RBAC_POLICY_REQUIRED], [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.trustKeyPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 
-## services (169)
+## services (171)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -192,6 +192,7 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.desktop.plumber.extraRules` | list of str | [  ] | — | Written to svc/plumbing. |
 | `services.desktop.plumber.rulesFiles` | list of str | [ "/sys/lib/plumb/basic" ] | — | Written to svc/plumbing. |
 | `services.desktop.shell.font.antialias` | bool | false | — | Projected into canonical spec and generation digest. |
+| `services.desktop.shell.font.fallbackPaths` | list of str | [  ] | [E_DESKTOP_PATH] | Written as repeated shell.font.fallbackPaths lines in svc/desktop.cfg. |
 | `services.desktop.shell.font.family` | str | "mono" | [E_DESKTOP_FONT_SOURCE] | Projected into canonical spec and generation digest. |
 | `services.desktop.shell.font.lineSpacing` | int | 2 | [E_DESKTOP_FONT_METRICS] | Projected into canonical spec and generation digest. |
 | `services.desktop.shell.font.padding` | int | 6 | [E_DESKTOP_FONT_METRICS] | Projected into canonical spec and generation digest. |
@@ -200,6 +201,7 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.desktop.shell.font.size` | int | 0 | [E_DESKTOP_FONT_METRICS] | Projected into canonical spec and generation digest. |
 | `services.desktop.shell.font.source` | str | "builtin" | [E_DESKTOP_FONT_SOURCE] | Projected into canonical spec and generation digest. |
 | `services.desktop.shell.font.weight` | str | "normal" | [E_DESKTOP_FONT_WEIGHT] | Projected into canonical spec and generation digest. |
+| `services.desktop.shell.trueColor` | bool | true | — | Written as shell.trueColor in svc/desktop.cfg and exports COLORTERM=truecolor. |
 | `services.desktop.theme.borderWidth` | int | 4 | [E_DESKTOP_BORDER] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.cursor` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.desktop` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
@@ -299,7 +301,7 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.webfs.timeoutMs` | int | 30000 | — | Projected into canonical spec and generation digest. |
 | `services.webfs.userAgent` | str | "r9-webfs/1.0" | — | Maps to webfs -m/-s/-A unit arguments. |
 
-## programs (13)
+## programs (140)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -310,6 +312,133 @@ Total leaf options: **257** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `programs.git.packCacheMiB` | int | 16 | [E_GIT_PACK_CACHE] | Written to svc/git.cfg. |
 | `programs.git.userEmail` | null or str | null | — | Written to svc/git.cfg. |
 | `programs.git.userName` | null or str | null | — | Written to svc/git.cfg. |
+| `programs.rc.autosuggest.enable` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.autosuggest.sources` | list of str | [ "history" "completion" ] | [E_RC_SUGGEST_SOURCE] | Written to svc/rc.cfg. |
+| `programs.rc.completions.dirs` | list of str | [ "/lib/rc/completions" ] | [E_RC_PATH] | Written to svc/rc.cfg. |
+| `programs.rc.completions.enable` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.completions.menu` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.enable` | bool | true | — | Emits svc/rc.cfg for interactive rc when enabled. |
+| `programs.rc.history.enable` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.history.ignoreDuplicates` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.history.ignoreSpace` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.history.maxEntries` | int | 10000 | [E_RC_HISTORY_LIMIT] | Written to svc/rc.cfg. |
+| `programs.rc.history.path` | null or str | null | [E_RC_PATH] | Written to svc/rc.cfg. |
+| `programs.rc.lineEditor` | enum ("auto" \| "raw" \| "cooked") | "auto" | [E_RC_LINE_EDITOR] | Written to svc/rc.cfg. |
+| `programs.rc.syntaxHighlight.colors.commandInvalid` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.commandValid` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.comment` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.error` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.keyword` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.menuSelectedBg` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.menuSelectedFg` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.operator` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.redirect` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.string` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.suggestion` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.colors.variable` | null or str | null | [E_RC_COLOR] | Projected into canonical spec and generation digest. |
+| `programs.rc.syntaxHighlight.enable` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.rc.trueColor` | bool | true | — | Written to svc/rc.cfg. |
+| `programs.starship.configPath` | null or str | null | [E_STARSHIP_PATH] | Serialized to svc/starship.toml. |
+| `programs.starship.enable` | bool | false | — | Auto-wires r9-starship and emits svc/starship.toml and svc/starship.rc. |
+| `programs.starship.extraToml` | null or str | null | [E_STARSHIP_TOML] | Serialized to svc/starship.toml. |
+| `programs.starship.mode` | enum ("daemon" \| "oneshot") | "daemon" | [E_STARSHIP_MODE] | Selects daemon unit vs oneshot prompt execution. |
+| `programs.starship.preset` | null or str | null | [E_STARSHIP_PRESET] | Serialized to svc/starship.toml. |
+| `programs.starship.settings.addNewline` | bool | true | — | Serialized to svc/starship.toml. |
+| `programs.starship.settings.commandTimeoutMs` | int | 500 | [E_STARSHIP_TIMEOUT] | Serialized to svc/starship.toml. |
+| `programs.starship.settings.custom` | attrs of attrs | { } | [E_STARSHIP_MODULE] | Serialized to svc/starship.toml. |
+| `programs.starship.settings.envVar` | attrs of attrs | { } | [E_STARSHIP_MODULE] | Serialized to svc/starship.toml. |
+| `programs.starship.settings.format` | null or str | null | — | Serialized to svc/starship.toml. |
+| `programs.starship.settings.modules.character.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.character.errorSymbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.character.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.character.successSymbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.cmdDuration.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.cmdDuration.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.cmdDuration.minTime` | int | 2000 | [E_STARSHIP_MODULE] | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.cmdDuration.showMilliseconds` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.cmdDuration.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.homeSymbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.readOnly` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.readOnlyStyle` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.substitutions` | attrs of str | { } | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.truncateToRepo` | bool | true | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.truncationLength` | int | 3 | [E_STARSHIP_MODULE] | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.directory.truncationSymbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitBranch.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitBranch.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitBranch.onlyAttached` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitBranch.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitBranch.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitBranch.truncationLength` | int | 0 | [E_STARSHIP_MODULE] | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.ahead` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.behind` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.conflicted` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.deleted` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.diverged` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.modified` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.renamed` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.staged` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.stashed` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.gitStatus.untracked` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.hostname.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.hostname.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.hostname.sshOnly` | bool | true | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.hostname.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.hostname.trimAt` | int | 0 | [E_STARSHIP_MODULE] | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.jobs.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.jobs.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.jobs.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.jobs.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.jobs.threshold` | int | 1 | [E_STARSHIP_MODULE] | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.memoryUsage.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.memoryUsage.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.memoryUsage.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.memoryUsage.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.memoryUsage.threshold` | int | 75 | [E_STARSHIP_MODULE] | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.nixShell.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.nixShell.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.nixShell.impureMsg` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.nixShell.pureMsg` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.nixShell.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.nixShell.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Generation.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Generation.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Generation.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Generation.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Mesh.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Mesh.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Mesh.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.r9Mesh.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.rust.detectExtensions` | list of str | [ "rs" ] | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.rust.detectFiles` | list of str | [ "Cargo.toml" ] | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.rust.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.rust.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.rust.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.rust.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.status.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.status.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.status.mapSymbol` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.status.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.status.symbol` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.time.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.time.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.time.style` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.time.timeFormat` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.time.use12hr` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.username.disabled` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.username.format` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.username.showAlways` | bool | false | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.username.styleRoot` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.modules.username.styleUser` | null or str | null | — | Projected into canonical spec and generation digest. |
+| `programs.starship.settings.palette` | null or str | null | [E_STARSHIP_PALETTE] | Serialized to svc/starship.toml. |
+| `programs.starship.settings.palettes` | attrs of attrs | { } | [E_STARSHIP_COLOR] | Serialized to svc/starship.toml. |
+| `programs.starship.settings.rightFormat` | null or str | null | — | Serialized to svc/starship.toml. |
 | `programs.toolchain.apexSysroot` | str | "/sys/lib/apex" | — | Projected into canonical spec/digest; toolchain metadata. |
 | `programs.toolchain.clangEnable` | bool | false | — | Projected into canonical spec/digest; toolchain metadata. |
 | `programs.toolchain.enable` | bool | false | — | Projected into canonical spec/digest; toolchain metadata. |

@@ -181,7 +181,7 @@ fn default_desktop_canonical_json_golden() {
             r##""input":{{"mouse":{{"bindings":[],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":true,"invert":false,"linesPerStep":1,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
             r##""plumber":{{"enable":false,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
-            r##""shell":{{"font":{{"antialias":false,"family":"mono","lineSpacing":2,"padding":6,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}}}},"##,
+            r##""shell":{{"font":{{"antialias":false,"fallbackPaths":[],"family":"mono","lineSpacing":2,"padding":6,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}},"trueColor":true}},"##,
             r##""theme":{{"borderWidth":4,"colors":{},"preset":"plan9-classic"}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
         ),
         colors_json(&[])
@@ -201,7 +201,7 @@ fn design_example_canonical_json_golden() {
             r##""input":{{"mouse":{{"bindings":["ctrl+right=button2","alt+left=button3","shift+right=cut","meta+left=paste","left+right=middle","ctrl+alt+middle=button1"],"chordSlopPx":4,"chordWindowMs":55}},"scroll":{{"followsPointer":false,"invert":true,"linesPerStep":5,"wheel":{{"enable":true}}}}}},"##,
             r##""localWorkspaces":4,"##,
             r##""plumber":{{"enable":true,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
-            r##""shell":{{"font":{{"antialias":false,"family":"mono","lineSpacing":3,"padding":8,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}}}},"##,
+            r##""shell":{{"font":{{"antialias":false,"fallbackPaths":[],"family":"mono","lineSpacing":3,"padding":8,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}},"trueColor":true}},"##,
             r##""theme":{{"borderWidth":3,"colors":{},"preset":"dark"}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
         ),
         colors_json(&[
