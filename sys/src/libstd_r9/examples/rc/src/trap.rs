@@ -36,6 +36,7 @@ const SIGQUIT: usize = 3;
 /// The fixed buffer the handler records the note's bytes in.
 pub const NOTE_BYTES: usize = 128;
 
+#[allow(clippy::declare_interior_mutable_const)]
 const ZERO_BYTE: AtomicU8 = AtomicU8::new(0);
 
 /// The recorded note: bytes, length and a sequence.
@@ -43,6 +44,7 @@ static NOTE: [AtomicU8; NOTE_BYTES] = [ZERO_BYTE; NOTE_BYTES];
 static NOTE_LEN: AtomicUsize = AtomicUsize::new(0);
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
+#[allow(clippy::declare_interior_mutable_const)]
 const ZERO_TRAP: AtomicUsize = AtomicUsize::new(0);
 
 /// `trap[NSIG]` (`exec.h:63`): outstanding notes per signal.

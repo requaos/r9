@@ -44,7 +44,7 @@ fn vinit_leaves_every_entry_unchanged() {
     store.vinit(&mut sys).unwrap();
     updenv(&mut sys, &mut store);
     assert!(
-        !log.borrow().timeline.iter().any(|event| *event == "env_set"),
+        !log.borrow().timeline.contains(&"env_set"),
         "Vinit clears the change flag"
     );
 }
@@ -55,7 +55,7 @@ fn addenv_writes_each_word_followed_by_a_nul() {
     let (mut sys, log) = mock();
     store.set(b"x", vec![b"a".to_vec(), b"b c".to_vec()]);
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"x".to_vec()), Some(&b"a\0b c\0".to_vec()));
+    assert_eq!(log.borrow().env.get(b"x".as_slice()), Some(&b"a\0b c\0".to_vec()));
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn addenv_writes_an_empty_list_as_an_empty_file() {
     let (mut sys, log) = mock();
     store.set(b"x", Vec::new());
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"x".to_vec()), Some(&Vec::new()));
+    assert_eq!(log.borrow().env.get(b"x".as_slice()), Some(&Vec::new()));
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn addenv_writes_a_function_as_fn_quoted_name_source_newline() {
     let (mut sys, log) = mock();
     store.define_function(b"f", Some(body("{echo hi}")));
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"fn#f".to_vec()), Some(&b"fn f {echo hi}\n".to_vec()));
+    assert_eq!(log.borrow().env.get(b"fn#f".as_slice()), Some(&b"fn f {echo hi}\n".to_vec()));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn addenv_quotes_a_name_that_needs_it() {
     let (mut sys, log) = mock();
     store.define_function(b"a b", Some(body("{echo hi}")));
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"fn#a b".to_vec()), Some(&b"fn 'a b' {echo hi}\n".to_vec()));
+    assert_eq!(log.borrow().env.get(b"fn#a b".as_slice()), Some(&b"fn 'a b' {echo hi}\n".to_vec()));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn a_removed_variable_is_removed_from_env() {
     log.borrow_mut().env.insert(b"x".to_vec(), b"1\0".to_vec());
     store.unset(b"x");
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"x".to_vec()), None);
+    assert_eq!(log.borrow().env.get(b"x".as_slice()), None);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn a_removed_function_leaves_an_empty_fn_file() {
     updenv(&mut sys, &mut store);
     store.define_function(b"f", None);
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"fn#f".to_vec()), Some(&Vec::new()));
+    assert_eq!(log.borrow().env.get(b"fn#f".as_slice()), Some(&Vec::new()));
 }
 
 #[test]
@@ -113,8 +113,8 @@ fn a_name_with_a_slash_is_never_written() {
     store.set(b"../escape", vec![b"x".to_vec()]);
     store.set(b"ok", vec![b"y".to_vec()]);
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"../escape".to_vec()), None);
-    assert_eq!(log.borrow().env.get(&b"ok".to_vec()), Some(&b"y\0".to_vec()));
+    assert_eq!(log.borrow().env.get(b"../escape".as_slice()), None);
+    assert_eq!(log.borrow().env.get(b"ok".as_slice()), Some(&b"y\0".to_vec()));
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn updenv_runs_before_an_exec_and_at_exit() {
     drop(log);
 
     let out = run_to_exit("y=2", Flags::default(), |_, _| {});
-    assert_eq!(out.log.borrow().env.get(&b"y".to_vec()), Some(&b"2\0".to_vec()));
+    assert_eq!(out.log.borrow().env.get(b"y".as_slice()), Some(&b"2\0".to_vec()));
 }
 
 #[test]
@@ -137,5 +137,5 @@ fn set_n_writes_star_to_env() {
     let (mut sys, log) = mock();
     store.set_n(0, vec![b"a".to_vec(), b"b".to_vec()]);
     updenv(&mut sys, &mut store);
-    assert_eq!(log.borrow().env.get(&b"*".to_vec()), Some(&b"a\0b\0".to_vec()));
+    assert_eq!(log.borrow().env.get(b"*".as_slice()), Some(&b"a\0b\0".to_vec()));
 }

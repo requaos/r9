@@ -346,6 +346,7 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
     }
 
     /// The next token (`yylex`, `lex.c:185-380`).
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Token, LexError> {
         self.spaced = false;
         let d = self.nextc()?;
@@ -489,10 +490,10 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
             self.eof = true;
         }
         self.doprompt = self.doprompt || c == Some('\n') || c.is_none();
-        if let Some(rune) = c {
-            if self.verbose_all || (self.ndot >= 2 && self.verbose) {
-                self.hooks.echo(rune);
-            }
+        if let Some(rune) = c
+            && (self.verbose_all || (self.ndot >= 2 && self.verbose))
+        {
+            self.hooks.echo(rune);
         }
         Ok(c)
     }
@@ -957,10 +958,10 @@ fn scan_redirect(input: &[u8], start: usize) -> (usize, SpanKind) {
         if input.get(at) == Some(&b'>') {
             at += 1;
         }
-    } else if first == b'<' {
-        if matches!(input.get(at), Some(b'<') | Some(b'>')) {
-            at += 1;
-        }
+    } else if first == b'<'
+        && matches!(input.get(at), Some(b'<') | Some(b'>'))
+    {
+        at += 1;
     }
     if input.get(at) == Some(&b'[') {
         let mut end = at + 1;
@@ -1621,7 +1622,7 @@ mod tests {
             _ if text.starts_with("W:") => Token::Word(unescape(&text[2..])),
             _ if text.starts_with("Q:") => Token::Quoted(unescape(&text[2..])),
             _ if text.starts_with("K:") => {
-                Token::Keyword(Keyword::from_name(text[2..].as_bytes()).expect("a keyword"))
+                Token::Keyword(Keyword::from_name(&text.as_bytes()[2..]).expect("a keyword"))
             }
             _ if text.starts_with("P:") => {
                 let mut fields = text[2..].split(':');

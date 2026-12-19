@@ -326,10 +326,10 @@ fn current_command(
                 command = None;
             }
             SpanKind::Operator => {
-                if is_command_separator(SpanKind::Operator, text) {
-                    expect_command = true;
-                    command = None;
-                } else if text == ")" || text == "}" {
+                if is_command_separator(SpanKind::Operator, text)
+                    || text == ")"
+                    || text == "}"
+                {
                     expect_command = true;
                     command = None;
                 } else {
@@ -536,6 +536,7 @@ fn join_path(dir: &[u8], entry: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
     use std::collections::BTreeMap;
 
     use super::*;

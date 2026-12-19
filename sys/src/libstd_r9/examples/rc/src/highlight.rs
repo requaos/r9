@@ -571,6 +571,7 @@ pub fn render_line(line: &str, spans: &[HighlightSpan], config: &RcConfig) -> St
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 

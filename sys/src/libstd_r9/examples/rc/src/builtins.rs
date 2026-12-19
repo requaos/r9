@@ -122,11 +122,11 @@ fn dochdir<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, dir: &[u8]) -> bool {
     if interp.sys().chdir(dir).is_err() {
         return false;
     }
-    if interp.flags().i {
-        if let Ok(fd) = interp.sys().open(b"/dev/wdir", OpenMode::Write) {
-            write_raw(interp.sys(), fd, dir);
-            let _ = interp.sys().close(fd);
-        }
+    if interp.flags().i
+        && let Ok(fd) = interp.sys().open(b"/dev/wdir", OpenMode::Write)
+    {
+        write_raw(interp.sys(), fd, dir);
+        let _ = interp.sys().close(fd);
     }
     true
 }
@@ -257,10 +257,11 @@ fn executable<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, name: &[u8]) -> Op
     let path = search_path(interp.vars(), name);
     for component in path {
         let file = if component.is_empty() { name.to_vec() } else { appfile(&component, name) };
-        if let Ok(stat) = interp.sys().stat(&file) {
-            if stat.perm() & 0o111 != 0 && !stat.is_dir() {
-                return Some(file);
-            }
+        if let Ok(stat) = interp.sys().stat(&file)
+            && stat.perm() & 0o111 != 0
+            && !stat.is_dir()
+        {
+            return Some(file);
         }
     }
     None
@@ -370,7 +371,6 @@ fn dot<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Flo
         }
     }
     let _ = interp.sys().close(fd);
-    let mut body = body;
     if body.last() != Some(&b'\n') {
         body.push(b'\n');
     }

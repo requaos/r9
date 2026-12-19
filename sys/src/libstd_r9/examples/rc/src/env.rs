@@ -152,6 +152,10 @@ impl Env for EnvStore {
     fn count(&self) -> usize {
         self.get(b"*").len()
     }
+
+    fn names(&self) -> Vec<Vec<u8>> {
+        self.vars.keys().cloned().collect()
+    }
 }
 
 impl Vars for EnvStore {
@@ -194,6 +198,10 @@ impl Vars for EnvStore {
             }
         }
         self.changed_fns.insert(name.to_vec());
+    }
+
+    fn function_names(&self) -> Vec<Vec<u8>> {
+        self.fns.keys().cloned().collect()
     }
 }
 
