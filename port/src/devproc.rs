@@ -786,7 +786,15 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             if c.noteid == 0 {
                 return Err("devproc: notepg not open");
             }
-            (note_group_hooks()?.post)(c.noteid, buf);
+            // D-20 #14: the `term` stop word is delivered as the note
+            // `term` (no trailing newline) to every member of the group; rc
+            // maps it to SIGTERM and a process without a handler exits with
+            // it.  Other writes keep their bytes verbatim.
+            let message: &[u8] = match buf {
+                b"term" | b"term\n" | b"term\r\n" => b"term",
+                other => other,
+            };
+            (note_group_hooks()?.post)(c.noteid, message);
             Ok(buf.len() as u64)
         }
         SLOT_SNAP => {
@@ -939,5 +947,51 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             }
         }
         _ => Err("devproc: write of a read-only file"),
+    }
+}
+
+#[cfg(test)]
+mod term_note_tests {
+    use super::*;
+    use std::sync::{Mutex, Once};
+
+    static POSTS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+    static ONCE: Once = Once::new();
+
+    fn stub_noteid(pid: u64) -> Result<u64> {
+        if pid == 7 { Ok(70) } else { Err("devproc: no such process") }
+    }
+    fn stub_post(noteid: u64, msg: &[u8]) {
+        POSTS.lock().unwrap().push((noteid, msg.to_vec()));
+    }
+    fn stub_current() -> u64 {
+        1
+    }
+
+    #[test]
+    fn notepg_term_is_delivered_as_the_term_note_without_newline() {
+        ONCE.call_once(|| {
+            set_note_group_hooks(NoteGroupHooks {
+                noteid: stub_noteid,
+                post: stub_post,
+                current: stub_current,
+            })
+        });
+        let root = attach();
+        let dir = walk(&root, b"7").unwrap();
+        let chan = walk(&dir, b"notepg").unwrap();
+        let mut fd = open(&chan, OWRITE).unwrap();
+        assert_eq!(write(&mut fd, b"term\n"), Ok(5));
+        assert_eq!(write(&mut fd, b"term"), Ok(4));
+        assert_eq!(write(&mut fd, b"hangup"), Ok(6));
+        let posts = POSTS.lock().unwrap();
+        assert_eq!(
+            &posts[posts.len() - 3..],
+            &[
+                (70, b"term".to_vec()),
+                (70, b"term".to_vec()),
+                (70, b"hangup".to_vec()),
+            ]
+        );
     }
 }

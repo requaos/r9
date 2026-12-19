@@ -63,6 +63,9 @@ pub(crate) const QID_SWAP: u64 = 12;
 /// System name, empty until written. A write strips one trailing newline.
 pub(crate) const QID_SYSNAME: u64 = 13;
 const QID_PRINCIPAL: u64 = 15;
+/// The 32-byte hardware platform seed (`/dev/platformseed`): a read-only
+/// file, stable for the life of the boot, fed by the arch entropy hook.
+pub(crate) const QID_PLATFORMSEED: u64 = 16;
 
 /// attach: the devcons root chan (one console tree this era — the attach
 /// spec is empty, the devroot attach precedent).
@@ -95,7 +98,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
 
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it. Dynamic lengths are computed at read/stat time.
-const FILES: [(&[u8], u64, u32); 15] = [
+const FILES: [(&[u8], u64, u32); 16] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o666),
@@ -111,6 +114,7 @@ const FILES: [(&[u8], u64, u32); 15] = [
     (b"sysname", QID_SYSNAME, 0o664),
     (b"mnt", QID_MNT, 0o555),
     (b"principal", QID_PRINCIPAL, 0o444),
+    (b"platformseed", QID_PLATFORMSEED, 0o444),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -772,10 +776,13 @@ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> 
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
     }
-    if (c.qid.path == QID_PID || c.qid.path == QID_RANDOM || c.qid.path == QID_URANDOM)
+    if (c.qid.path == QID_PID
+        || c.qid.path == QID_RANDOM
+        || c.qid.path == QID_URANDOM
+        || c.qid.path == QID_PLATFORMSEED)
         && mode != crate::dat::OREAD
     {
-        return Err("devcons: pid/random/urandom are read-only");
+        return Err("devcons: pid/random/urandom/platformseed are read-only");
     }
     if c.qid.path == QID_BINTIME && mode != crate::dat::OREAD && !iseve()? {
         return Err(EBINTIMEPERM);
@@ -896,6 +903,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
         sysstat_len()
     } else if *qid == QID_BINTIME {
         BINTIME_LEN
+    } else if *qid == QID_PLATFORMSEED {
+        32
     } else if *qid == QID_SWAP {
         swap_len()
     } else if *qid == QID_SYSNAME {
@@ -941,6 +950,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
                     sysstat_len()
                 } else if qid == QID_BINTIME {
                     BINTIME_LEN
+                } else if qid == QID_PLATFORMSEED {
+                    32
                 } else if qid == QID_SWAP {
                     swap_len()
                 } else if qid == QID_SYSNAME {
@@ -1034,6 +1045,14 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
         }
         // Both random streams ignore the offset.
         QID_RANDOM | QID_URANDOM => return Ok(random_read(buf)),
+        QID_PLATFORMSEED => {
+            let content = platform_seed()?;
+            let start = (off as usize).min(content.len());
+            let avail = &content[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            n as u64
+        }
         // Return before the offset advance, as required by cons(3).
         QID_BINTIME => return bintime_read(buf),
         QID_SWAP => {
@@ -1748,6 +1767,34 @@ fn drbg_seed(drbg: &mut Drbg, hooks: &RandomHooks) {
     }
     drbg.counter = 1;
     drbg.seeded = true;
+}
+
+/// The boot-stable 32-byte platform seed, cached at first read.
+static PLATFORM_SEED: Lock<Option<[u8; 32]>> = Lock::new("platformseed", None);
+
+/// The 32-byte platform seed: derived once per boot from the registered
+/// boot entropy hook (`rng_seed`).  On aarch64 under QEMU that hook reads
+/// the DTB's `/chosen/rng-seed` (QEMU's host entropy); on x86_64 it draws
+/// RDSEED/RDRAND (hardware) or the TSC jitter fold under TCG.  The
+/// virtio-rng device and SMBIOS providers named by D-20 are arch-side
+/// feeds wired through this same hook.
+pub fn platform_seed() -> crate::Result<alloc::vec::Vec<u8>> {
+    let node = LockNode::new();
+    let mut cached = PLATFORM_SEED.lock(&node);
+    if let Some(seed) = *cached {
+        return Ok(seed.to_vec());
+    }
+    let hooks = *RANDOM_HOOKS.lock(&node);
+    let Some(hooks) = hooks else {
+        return Err("devcons: platformseed has no entropy source");
+    };
+    let mut seed = [0u8; 32];
+    let _ = (hooks.rng_seed)(&mut seed);
+    if seed.iter().all(|byte| *byte == 0) {
+        return Err("devcons: platformseed entropy source returned no bytes");
+    }
+    *cached = Some(seed);
+    Ok(seed.to_vec())
 }
 
 /// Draw a kernel seed from the same generator as the two device files.
@@ -2982,6 +3029,44 @@ pub(crate) mod tests {
         assert!(super::open(&walked, crate::dat::OWRITE).is_ok());
         assert!(super::open(&walked, crate::dat::ORDWR).is_ok());
     }
+    /// `/dev/platformseed` is a read-only #c file of 32 boot-stable bytes
+    /// fed by the arch entropy hook, and every read returns the same seed.
+    #[test]
+    fn platformseed_is_read_only_and_boot_stable() {
+        static ONCE: Once = Once::new();
+        fn stub_seed(buf: &mut [u8]) -> usize {
+            let seed: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+            let n = buf.len().min(seed.len());
+            buf[..n].copy_from_slice(&seed[..n]);
+            n
+        }
+        fn stub_jitter() -> u64 {
+            0
+        }
+        ONCE.call_once(|| {
+            super::set_random_hooks(super::RandomHooks {
+                rng_seed: stub_seed,
+                jitter: stub_jitter,
+            })
+        });
+        let root = root_chan();
+        let walked = super::walk(&root, b"platformseed").expect("#c/platformseed exists");
+        assert_eq!(walked.qid.path, super::QID_PLATFORMSEED);
+        assert_eq!(length_of(&walked), 32);
+        assert!(super::open(&walked, crate::dat::OWRITE).is_err(), "read-only");
+        let mut c = super::open(&walked, crate::dat::OREAD).expect("OREAD");
+        let first = read_all(&mut c);
+        assert_eq!(first.len(), 32);
+        let expected: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+        assert_eq!(first, expected);
+        let mut c2 = super::open(&walked, crate::dat::OREAD).expect("OREAD again");
+        assert_eq!(read_all(&mut c2), expected, "stable for the boot");
+        let listed = dir_entries();
+        assert!(listed.iter().any(|(name, qid, mode, _)| {
+            *name == b"platformseed" && *qid == super::QID_PLATFORMSEED && *mode == 0o444
+        }));
+    }
+
 }
 
 #[cfg(test)]
@@ -2998,4 +3083,5 @@ mod mnt_bridge_tests {
         assert_eq!(ctl.qid.path, crate::mesh::MESH_CTL);
         assert_eq!(ctl.qid.typ, QTFILE);
     }
+
 }
