@@ -414,7 +414,6 @@ EARLY
           pkgs = pkgsFor system;
           toolchain = toolchainFor system;
           root = ./.;
-          mkpaqfs = self.packages.${system}.r9-mkpaqfs;
         });
 
       # D-11 (05-10): the ONLY artifact Harvey's flake input consumes — a

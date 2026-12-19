@@ -24,7 +24,7 @@
 # Every image build validates the configuration by running the host binary of
 # r9-rebuild against the staged root (or a scratch root when bootstrap = true).
 # A missing package blob therefore fails the build, never the boot.
-{ lib, pkgs, toolchain, mkpaqfs, root ? ../.., system }:
+{ lib, pkgs, toolchain, root ? ../.., system }:
 
 let
   # Fixed publisher seed: sha256("r9 launch image signing seed").  The same
@@ -34,6 +34,21 @@ let
 
   fleetLib = import (root + "/nix/lib/eval-r9-fleet.nix") { inherit lib; };
   r9pkgs = import (root + "/nix/pkgs/r9pkgs.nix");
+
+  # Derivation source: exclude docs/plan/gate/flake files so their changes do
+  # not invalidate cached tool/base-tree builds.  Manifests stay included.
+  sourcePath = builtins.path {
+    path = root;
+    name = "r9-image-source";
+    filter = path: _type:
+      let
+        rel = lib.removePrefix ((toString root) + "/") (toString path);
+        base = lib.head (lib.splitString "/" rel);
+      in !(base == "nix" || base == "gates" || base == "docs"
+        || base == ".planning" || base == ".git" || base == ".github"
+        || base == ".claude" || base == "target"
+        || rel == "flake.nix" || rel == "flake.lock");
+  };
 
   # ---- architecture naming -------------------------------------------------
   archInfo = arch:
@@ -252,11 +267,11 @@ let
     pkgs.diffutils
   ];
 
-  # ---- host tools: r9-rebuild (host binary) and mkfossil -------------------
+  # ---- host tools: r9-rebuild (host), mkfossil and mkpaqfs -----------------
   hostTools = pkgs.stdenv.mkDerivation {
     pname = "r9-image-host-tools";
     version = "0";
-    src = root;
+    src = sourcePath;
     nativeBuildInputs = baseNative;
     dontFixup = true;
     buildPhase = ''
@@ -265,8 +280,11 @@ let
       ${cargoEnvSetup (mkVendor "host-tools" (lockFilesFor [
         (root + "/sys/src/libstd_r9/examples/r9-rebuild/Cargo.lock")
         (root + "/tools/mkfossil/Cargo.lock")
+        (root + "/tools/r9-mkpaqfs/Cargo.lock")
       ]))}
       cargo build --locked --manifest-path tools/mkfossil/Cargo.toml
+      cargo build --locked --release \
+        --manifest-path tools/r9-mkpaqfs/Cargo.toml
       cargo build --locked \
         --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml
       runHook postBuild
@@ -275,6 +293,8 @@ let
       runHook preInstall
       mkdir -p "$out/bin"
       install -m0755 tools/mkfossil/target/debug/mkfossil "$out/bin/mkfossil"
+      install -m0755 tools/r9-mkpaqfs/target/release/r9-mkpaqfs \
+        "$out/bin/mkpaqfs"
       install -m0755 \
         sys/src/libstd_r9/examples/r9-rebuild/target/debug/r9-rebuild \
         "$out/bin/r9-rebuild"
@@ -302,7 +322,7 @@ let
       pkgs.stdenv.mkDerivation {
         pname = "r9-base-${manifestName}-${ai.objtype}";
         version = "0";
-        src = root;
+        src = sourcePath;
         nativeBuildInputs = baseNative;
         dontFixup = true;
         buildPhase = ''
@@ -312,7 +332,7 @@ let
           cargo build --release --locked --package xtask --bin xtask
           XTASK="$PWD/target/release/xtask"
           "$XTASK" image --arch ${ai.xtaskArch} --image ${manifestName} \
-            --mkpaqfs ${mkpaqfs}/bin/mkpaqfs
+            --mkpaqfs ${hostTools}/bin/mkpaqfs
           "$XTASK" std --arch ${ai.xtaskArch} --program r9-rebuild
           STAGE="target/images/${ai.archDir}/${manifestName}.stage"
           [ -d "$STAGE" ] || {
@@ -389,7 +409,7 @@ let
       stageDrv = pkgs.stdenv.mkDerivation {
         pname = "r9-image-stage-${ai.objtype}-${manifestName}";
         version = "0";
-        src = root;
+        src = sourcePath;
         nativeBuildInputs = stageNative;
         dontFixup = true;
         buildPhase = ''
@@ -515,7 +535,7 @@ EOF
         '';
       };
 
-      packNative = [ pkgs.bash pkgs.coreutils pkgs.gnutar ];
+      packNative = [ pkgs.bash pkgs.coreutils pkgs.findutils pkgs.gnutar ];
       archiveSize = toString sizeMiB;
       budget = toString budgetMiB;
       indexSize = toString indexMiB;
@@ -532,6 +552,8 @@ EOF
           umask 022
           mkdir -p stage "$out"
           ${pkgs.gnutar}/bin/tar -xpf ${stageDrv}/stage.tar -C stage
+          find stage -exec ${pkgs.coreutils}/bin/touch -h \
+            -d "@${fixedEpoch}" {} +
           if [ ${if hasIndex then "1" else "0"} = "1" ]; then
             ${hostTools}/bin/mkfossil --from "$PWD/stage" \
               --out "$out/root.img" --size-mib ${archiveSize} \
@@ -589,6 +611,9 @@ EOF
     {
       networking = { sysname = "pin01"; domain = "glenda.r9"; };
       mesh.join.enable = true;
+      services.cpu.migration.enable = false;
+      services.crlsync.enable = false;
+      programs.git.enable = false;
       boot.initrd.packages = [ "boot" ];
       environment.systemPackages = [ "boot" ];
       system.stateVersion = "2026.12";
