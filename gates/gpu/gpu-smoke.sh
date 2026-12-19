@@ -19,18 +19,31 @@
 # repo's X64-05 venue rule); on any other host the q35 leg is skipped
 # with a named GATE-VENUE line and the script still gates aarch64.
 #
-# GFX-05 (Venus capset 4 + a hardware triangle) needs a host with
-# virglrenderer and `virtio-gpu-gl-pci`; this QEMU has no such device
-# model, so the script documents the leg and refuses to fake it.  Run it
-# with R9_GPU_DEVICE=virtio-gpu-gl-pci on such a host and the same
-# markers plus `venus on` and `mode venus` are required.
+# GFX-05 (Venus capset 4 + a hardware triangle) needs a host whose QEMU
+# has virglrenderer and the `virtio-gpu-gl-pci` device model.  Darwin's
+# stock qemu has neither (nix/qemu-virgl.nix builds one there); the Linux
+# devshell's pkgs.qemu has both (measured 2026-12-18, QEMU 11.1.2).  A GL
+# device needs a GL display — "-display none" is refused ("OpenGL is not
+# supported by display backend 'none'") — so the GL leg boots under
+# R9_GPU_DISPLAY (egl-headless by default) and asks the device for
+# blob=true,venus=true,hostmem=R9_GPU_HOSTMEM: the plain virtio-gpu-gl-pci
+# offers bits 0 and 4, not RESOURCE_BLOB, and the kernel keeps the 2D
+# path.  The script does not fake the leg: with R9_GPU_DEVICE set to the
+# gl device the same markers are required plus `venus on` and `mode
+# venus`.
 #
 # Env:
 #   R9_ROOT      the checkout (default $PWD)
 #   R9_GATE_OUT  captures and ISO staging (default target/gates/gpu)
 #   R9_ARCHS     "aarch64 x86_64" (default: both)
-#   R9_ACCEL     tcg (default) | hvf (aarch64 only) | kvm
-#   R9_GPU_DEVICE  virtio-gpu-pci (default) | virtio-gpu-gl-pci
+#   R9_ACCEL     tcg (default) | hvf (aarch64 only) | kvm — the x86_64 leg
+#                takes kvm as -cpu host -accel kvm and tcg as qemu64
+#   R9_GPU_DEVICE  virtio-gpu-pci (default) | virtio-gpu-gl-pci; a device
+#                  string that carries its own properties (a comma) is
+#                  passed to QEMU as it is
+#   R9_GPU_DISPLAY  the GL leg's -display (default egl-headless)
+#   R9_GPU_HOSTMEM  the GL leg's hostmem (default 256M; not added when the
+#                  device string carries its own properties)
 #   R9_ISO_BUILDER  the flake's r9-iso-builder (x86_64-linux only;
 #                   default: `nix build .#iso-builder` when on Linux)
 #   R9_GPU_TIMEOUT  seconds a boot may take (default 120)
@@ -57,8 +70,24 @@ command -v qemu-system-aarch64 >/dev/null || err "qemu-system-aarch64 is not on 
 case "$R9_GPU_DEVICE" in
     virtio-gpu-pci) VENUS=off ;;
     virtio-gpu-gl-pci) VENUS=on ;;
+    virtio-gpu-gl-pci,*) VENUS=on ;;
     *) err "R9_GPU_DEVICE=$R9_GPU_DEVICE: want virtio-gpu-pci|virtio-gpu-gl-pci" ;;
 esac
+R9_GPU_DISPLAY="${R9_GPU_DISPLAY:-egl-headless}"
+R9_GPU_HOSTMEM="${R9_GPU_HOSTMEM:-256M}"
+
+# The device QEMU receives and the display it needs.  The software device
+# boots with no display; the GL device needs a GL one, and offers the
+# Venus bits only when asked for them.
+GPU_DEV="$R9_GPU_DEVICE"
+GPU_DISPLAY=none
+if [ "$VENUS" = on ]; then
+    GPU_DISPLAY="$R9_GPU_DISPLAY"
+    case "$R9_GPU_DEVICE" in
+        *,*) ;;
+        *) GPU_DEV="$R9_GPU_DEVICE,blob=true,venus=true,hostmem=$R9_GPU_HOSTMEM" ;;
+    esac
+fi
 
 # Every marker the serial capture must carry, in any order except the
 # discovery/bind/boot-check sequence itself (asserted below in order).
@@ -107,11 +136,11 @@ run_aarch64() {
     fi
     local log="$R9_GATE_OUT/gpu-aarch64.log"
     rm -f "$log"
-    note "aarch64: qemu $machine accel=$R9_ACCEL device=$R9_GPU_DEVICE"
+    note "aarch64: qemu $machine accel=$R9_ACCEL device=$GPU_DEV display=$GPU_DISPLAY"
     timeout "$R9_GPU_TIMEOUT" qemu-system-aarch64 \
         -M "$machine" -cpu "$cpu" -smp 2 -m 1024M \
         -accel "$R9_ACCEL" -kernel "$kernel" -dtb "$dtb" \
-        -display none -device "$R9_GPU_DEVICE" \
+        -display "$GPU_DISPLAY" -device "$GPU_DEV" \
         -serial "file:$log" -monitor none -no-reboot || true
     VENUS_OR_2D="${VENUS_2D:-2d}"
     check_capture "$log" aarch64
@@ -137,10 +166,16 @@ run_x86_64() {
     [ -s "$iso_dir/boot.iso" ] || err "iso-builder produced no $iso_dir/boot.iso"
     local log="$R9_GATE_OUT/gpu-x86_64.log"
     rm -f "$log"
-    note "x86_64: qemu q35 accel=tcg device=$R9_GPU_DEVICE"
+    local cpu=qemu64 accel=tcg
+    case "$R9_ACCEL" in
+        kvm) cpu=host; accel=kvm ;;
+        tcg) ;;
+        *) err "R9_ACCEL=$R9_ACCEL: the x86_64 leg takes tcg|kvm" ;;
+    esac
+    note "x86_64: qemu q35 accel=$accel device=$GPU_DEV display=$GPU_DISPLAY"
     timeout "$R9_GPU_TIMEOUT" qemu-system-x86_64 \
-        -M q35 -cpu qemu64 -smp 2 -m 1024M -accel tcg \
-        -display none -device "$R9_GPU_DEVICE" \
+        -M q35 -cpu "$cpu" -smp 2 -m 1024M -accel "$accel" \
+        -display "$GPU_DISPLAY" -device "$GPU_DEV" \
         -serial "file:$log" -monitor none -no-reboot \
         -cdrom "$iso_dir/boot.iso" || true
     VENUS_OR_2D="${VENUS_2D:-2d}"

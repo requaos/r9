@@ -1,7 +1,7 @@
 # gates/gpu — the Phase 14 live VirtIO-GPU graphics smoke
 
 The gate boots the kernel-only GPU profiles with a real modern
-`virtio-gpu-pci` (PCI `1af4:1050`) and no host display, then asserts the
+`virtio-gpu-pci` (PCI `1af4:1050`) and no host window, then asserts the
 serial proof of `GFX-01`..`GFX-04`:
 
 | Marker | Requirement |
@@ -28,20 +28,38 @@ nix develop --command gates/gpu/gpu-smoke.sh
   x86_64-linux host builds (`grub2`'s i386-pc modules).  On any other
   host the q35 leg prints `GATE-VENUE: … skipped` and the aarch64 leg
   remains the local evidence.  The script uses `R9_ISO_BUILDER` when
-  set, else `nix build .#iso-builder` on Linux.
+  set, else `nix build .#iso-builder` on Linux.  The leg boots under TCG
+  by default (`-cpu qemu64`); `R9_ACCEL=kvm` boots it under KVM as
+  `-cpu host`.
 
 ## GFX-05 (Venus capset 4, hardware triangle)
 
 `GFX-05`'s live leg needs a QEMU built with virglrenderer and the
-`virtio-gpu-gl-pci` device model, which advertises
-`VIRTIO_GPU_F_VIRGL | RESOURCE_BLOB | CONTEXT_INIT` and Venus capset 4.
-This repository's pinned QEMU has neither (`-device virtio-gpu-gl-pci`
-is not a valid device model), so the gate does not fake the leg.  On a
-host that has them:
+`virtio-gpu-gl-pci` device model.  Darwin's stock QEMU has neither
+(`nix/qemu-virgl.nix` builds one with Cocoa GLES, ANGLE, VirGL and
+Venus); the Linux devshell's `pkgs.qemu` has both — QEMU 11.1.2 lists the
+model with `blob`, `venus` and `hostmem` (measured 2026-12-18 on the
+x86_64 KVM host).  Two facts of that device shape the leg:
+
+* it needs a GL display: `-display none` is refused ("OpenGL is not
+  supported by display backend 'none'"), so the leg boots under
+  `-display egl-headless` (`R9_GPU_DISPLAY`);
+* the plain `virtio-gpu-gl-pci` offers `VIRTIO_GPU_F_VIRGL` and
+  `CONTEXT_INIT` (bits 0 and 4), not `RESOURCE_BLOB`: the script asks for
+  `blob=true,venus=true,hostmem=` (`R9_GPU_HOSTMEM`, 256M), and the device
+  then advertises `0|3|4` and Venus capset 4.
+
+On a host that has them:
 
 ```sh
-R9_GPU_DEVICE=virtio-gpu-gl-pci nix develop --command gates/gpu/gpu-smoke.sh
+R9_ARCHS=x86_64 R9_ACCEL=kvm R9_GPU_DEVICE=virtio-gpu-gl-pci \
+    nix develop --command gates/gpu/gpu-smoke.sh
 ```
+
+Against `main` at `f0ef48fd` and at `d31363be` the q35 leg of this shape is
+red — the kernel's portable capset decode (`14-02-PLAN.md`, task T1b, in
+`.planning/phases/14-guide-phase-7-graphics/`) — until that plan's task
+T2 lands.
 
 The same markers are required with `venus on` and `mode venus`, plus the
 `GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
