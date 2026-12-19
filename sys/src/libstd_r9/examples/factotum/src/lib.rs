@@ -579,7 +579,7 @@ mod noise_ik_tests {
 
     use crate::env::Env;
     use crate::keyring::KeyRing;
-    use crate::rpc::{CoreCtx, FsState, LogBuf, ctl_write, rpc_read, rpc_write};
+    use crate::rpc::{CoreCtx, FsState, LogBuf, ctl_write, read_key_list, rpc_read, rpc_write};
     use crate::wire::{TICKETLEN, TICKREQLEN};
 
     const DOM: &str = "example.dom";
@@ -1543,6 +1543,73 @@ mod noise_ik_tests {
         assert!(!cons.out.contains("s3cret") && !cons.out.contains("guess"), "never echoed");
         assert!(cons.out.contains("wrong passphrase"), "{}", cons.out);
         assert!(ctx.ring.keys().iter().any(|k| k.attr.find_val("role") == Some("client")));
+    }
+
+
+    #[test]
+    fn ctl_key_grammar_pins_canonical_mesh_lines_and_refuses_design_aliases() {
+        let mut ctx = Ctx::new();
+        // The canonical lines factotum accepts today.
+        for line in [
+            format!(
+                "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+                authority_pub_hex()
+            ),
+            format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)),
+            format!(
+                "key proto=mesh_peer dom={DOM} node={} rs={} !psk={}",
+                node_hex(SERVER_SEED),
+                hex(&X25519.pubkey_from_secret(&SERVER_SEED)),
+                hex(&PSK)
+            ),
+            format!(
+                "key proto=mesh_id dom={DOM} role=client !priv={} !sign={}",
+                hex(&CLIENT_SEED),
+                hex(&[0x51u8; 32])
+            ),
+            format!("key proto=mesh_crl dom={DOM} serials=9 floor=0"),
+            // The operator sub-ca line of the nvram vault: mesh_ca takes a
+            // private attribute and keeps it masked.
+            format!("key proto=mesh_ca dom={DOM} kid=2 !signpriv={}", hex(&[0x52u8; 32])),
+        ] {
+            ctx.with(|c| ctl_write(c, &line, false))
+                .unwrap_or_else(|e| panic!("canonical line refused: {line}: {e}"));
+        }
+        // The design's proto=noise_ik and proto=beacon_sig key lines are not
+        // a factotum grammar: noise_ik is an RPC start and takes keys through
+        // mesh_id/mesh_peer; beacon_sig is mesh_beacon_sign, whose seed is the
+        // mesh_id key's !sign.
+        let err = ctx
+            .with(|c| {
+                ctl_write(
+                    c,
+                    &format!(
+                        "key proto=noise_ik dom={DOM} !priv={} !psk={} cert=00",
+                        hex(&[0x11u8; 32]),
+                        hex(&PSK)
+                    ),
+                    false,
+                )
+            })
+            .unwrap_err();
+        assert!(err.contains("doesn't take keys") || err.contains("unknown proto"), "{err}");
+        let err = ctx
+            .with(|c| {
+                ctl_write(
+                    c,
+                    &format!("key proto=beacon_sig dom={DOM} !signpriv={}", hex(&[0x11u8; 32])),
+                    false,
+                )
+            })
+            .unwrap_err();
+        assert!(err.contains("unknown proto beacon_sig"), "{err}");
+        // Mesh keys keep the private attribute masked in the ctl listing.
+        let mut fss = FsState::new("glenda".to_string());
+        let mut out = [0u8; 8192];
+        let n = ctx.with(|c| read_key_list(c.ring, c.owner, false, &mut fss, &mut out));
+        let listing = String::from_utf8_lossy(&out[..n]).into_owned();
+        assert!(listing.contains("!signpriv?"), "{listing}");
+        assert!(!listing.contains(&hex(&[0x52u8; 32])), "private value never listed");
     }
 
     mod chain;

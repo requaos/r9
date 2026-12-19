@@ -1102,3 +1102,57 @@ fn now_epoch() -> u64 {
 fn hex32(score: &[u8; 32]) -> String {
     score.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[cfg(test)]
+mod lease_pin_tests {
+    use super::*;
+    use fossil::fs::Fs;
+    use r9_9p::{Fid, Handler, OREAD, Qid};
+    use venti::blockdev::SparseDevice;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Task 1b pin: what a client is granted today for
+    /// `/n/dom/<dom>/nodes/<sysname>.nix` over the plaintext 9P2000 server
+    /// `fossilsrv` speaks is an ordinary `QTFILE` qid — type 0x00, no lease
+    /// class, and no `EXT_QID_VOLATILITY` record (that record belongs to
+    /// the sealed 9P2000.aead wire `port/src/exportfs.rs` serves, not to
+    /// `r9-9p`).  A `QTLEASED` qid cannot be spelled in this protocol:
+    /// `Qid::QTAPPEND` is 0x40 in 9P2000 and D-27 moved volatility out of
+    /// the qid type byte entirely.  Until a sealed export carries the file,
+    /// the agent polls on its interval.
+    #[test]
+    fn nodes_nix_today_is_a_plain_qtfile_with_no_lease_grant() {
+        let options = FsOptions::new(64 * MIB, 4 * 4096);
+        let mut fs = Fs::format(SparseDevice::new(64 * MIB), options).expect("formats");
+        for dir in [
+            b"/n".as_slice(),
+            b"/n/dom",
+            b"/n/dom/acme.r9",
+            b"/n/dom/acme.r9/nodes",
+        ] {
+            fs.mkdir(dir).expect("mkdir");
+        }
+        fs.create(b"/n/dom/acme.r9/nodes/gpu04.nix").expect("create");
+        fs.write(b"/n/dom/acme.r9/nodes/gpu04.nix", 0, b"{ ... }: { }").expect("write");
+        let mut handler =
+            FossilHandler::new(fs, options, DEFAULT_CTL.to_vec(), None);
+        let mut root_fid: Fid<FidState> = Fid::new(1);
+        handler.attach(&mut root_fid, b"glenda", b"").expect("attach");
+        let components: [&[u8]; 5] = [b"n", b"dom", b"acme.r9", b"nodes", b"gpu04.nix"];
+        for (index, name) in components.iter().enumerate() {
+            let qid = handler.walk1(&mut root_fid, name).expect("walk");
+            if index + 1 == components.len() {
+                assert_eq!(qid.r#type & 0x80, 0, "not a directory");
+                assert_eq!(qid.r#type, Qid::QTFILE, "plain QTFILE (0x00), no lease class");
+                assert_ne!(qid.r#type, Qid::QTAPPEND, "0x40 is QTAPPEND in 9P2000");
+            }
+        }
+        let (opened, _iounit) = handler.open(&mut root_fid, OREAD).expect("open");
+        assert_eq!(opened.r#type, Qid::QTFILE);
+        // r9-9p's message set carries no TLV extension and no Tlease_revoke;
+        // the grant would have to ride a sealed 9P2000.aead export.
+        let has_volatility_class = opened.r#type == 0x40;
+        assert!(!has_volatility_class);
+    }
+}
