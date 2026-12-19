@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use r9_pkgstore::{PkgArch, encode_hex};
 use r9_pkgstore::{
-    PkgIndex, PkgRecord, blake3_hash, catalog, is_initrd_package, is_source_package,
+    PkgIndex, PkgRecord, SourceTree, TreeEntry, blake3_hash, catalog, is_initrd_package,
+    is_source_package,
 };
 
 use crate::{Arch, Result, std_build};
@@ -126,6 +127,129 @@ pub fn resolve_signing_seed(explicit: Option<&str>) -> Result<[u8; 32]> {
     Ok(blake3_hash(b"r9pkgs local development signing seed"))
 }
 
+/// Workspace-relative source directory for each source-layer package.
+/// `r9-man` has no `sys/man` tree in this repository yet, so it publishes the
+/// canonical empty archive rather than a placeholder hash.
+const SOURCE_TREE_SOURCES: &[(&str, Option<&str>)] = &[
+    ("r9-fonts", Some("xtask/fixtures/root/lib/font")),
+    ("r9-nerd-fonts", Some("sys/src/libstd_r9/examples/rio/tests/fixtures")),
+    ("r9-wallpapers", Some("xtask/fixtures/desktop/evidence/wall")),
+    ("r9-man", None),
+    ("r9-src", Some("sys/src/lib")),
+    ("libstd-r9-src", Some("sys/src/libstd_r9")),
+];
+
+fn source_tree_source(name: &str) -> Result<Option<&'static str>> {
+    SOURCE_TREE_SOURCES
+        .iter()
+        .find(|(package, _)| *package == name)
+        .map(|(_, source)| *source)
+        .ok_or_else(|| format!("pkg-publish: no source tree source mapped for package {name}").into())
+}
+
+fn source_tree_rel_path(rel: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| {
+                    format!("pkg-publish: source tree path {} is not UTF-8", rel.display())
+                })?;
+                parts.push(part);
+            }
+            _ => {
+                return Err(format!(
+                    "pkg-publish: unsafe source tree path {}",
+                    rel.display()
+                )
+                .into());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("pkg-publish: empty source tree path {}", rel.display()).into());
+    }
+    Ok(parts.join("/"))
+}
+
+fn source_tree_file_is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn collect_source_tree(root: &Path, dir: &Path, entries: &mut Vec<TreeEntry>) -> Result<()> {
+    let rel = dir.strip_prefix(root).map_err(|_| {
+        format!("pkg-publish: {} is outside source tree {}", dir.display(), root.display())
+    })?;
+    if !rel.as_os_str().is_empty() {
+        entries.push(TreeEntry::dir(source_tree_rel_path(rel)?, 0o755));
+    }
+    let mut children = Vec::new();
+    let read = fs::read_dir(dir)
+        .map_err(|e| format!("pkg-publish: {}: {e}", dir.display()))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("pkg-publish: {}: {e}", dir.display()))?;
+        children.push(entry.path());
+    }
+    for child in children {
+        let meta = fs::symlink_metadata(&child)
+            .map_err(|e| format!("pkg-publish: {}: {e}", child.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "pkg-publish: source tree {}: symlink {} is not supported",
+                root.display(),
+                child.display()
+            )
+            .into());
+        }
+        if meta.is_dir() {
+            collect_source_tree(root, &child, entries)?;
+        } else if meta.is_file() {
+            let rel = child.strip_prefix(root).map_err(|_| {
+                format!("pkg-publish: {} is outside source tree {}", child.display(), root.display())
+            })?;
+            let mode = if source_tree_file_is_executable(&meta) { 0o755 } else { 0o644 };
+            let data = fs::read(&child)
+                .map_err(|e| format!("pkg-publish: {}: {e}", child.display()))?;
+            entries.push(TreeEntry::file(source_tree_rel_path(rel)?, mode, data));
+        } else {
+            return Err(format!(
+                "pkg-publish: source tree {}: unsupported file type {}",
+                root.display(),
+                child.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn build_source_tree_archive(workspace: &Path, package: &str) -> Result<Vec<u8>> {
+    let Some(source) = source_tree_source(package)? else {
+        return Ok(SourceTree::empty().encode());
+    };
+    let base = workspace.join(source);
+    if !base.is_dir() {
+        return Err(format!(
+            "pkg-publish: source tree for {package}: {} is not a directory",
+            base.display()
+        )
+        .into());
+    }
+    let mut entries = Vec::new();
+    collect_source_tree(&base, &base, &mut entries)?;
+    let tree = SourceTree::new(entries)?;
+    Ok(tree.encode())
+}
+
 /// Build and hash every catalog binary into `venti_dir`, then write a signed
 /// `R9PKG01` index to `out`.
 pub fn publish_index(
@@ -160,6 +284,17 @@ pub fn publish_index(
             "system"
         };
         let (version, score, tree_root) = match record.binary_crate {
+            None if is_source_package(record.name) => {
+                let bytes = build_source_tree_archive(workspace, record.name)?;
+                let score = blake3_hash(&bytes);
+                let score_hex = encode_hex(&score);
+                let blob = venti_dir.join(&score_hex);
+                if !blob.is_file() {
+                    fs::write(&blob, &bytes)
+                        .map_err(|e| format!("pkg-publish: {}: {e}", blob.display()))?;
+                }
+                ("0.0.0".to_owned(), score, score_hex)
+            }
             None => (
                 "0.0.0".to_owned(),
                 blake3_hash(format!("source-tree:{}", record.name).as_bytes()),
@@ -257,6 +392,9 @@ pub fn publish_index(
             .ok_or_else(|| format!("pkg-publish: --override: no catalog entry {name:?}"))?;
         entry.version = version.to_owned();
         entry.venti_score = score;
+        if entry.layer == "source" {
+            entry.tree_root = score_hex;
+        }
     }
     let index = PkgIndex::new(arch, created_unix, entries)?.signed(seed)?;
     let text = index.encode()?;
@@ -510,6 +648,12 @@ mod tests {
         );
         assert_eq!(entry.venti_score, blake3_hash(bytes));
 
+        let fixtures = root.join("sys/src/libstd_r9/examples/rio/tests/fixtures");
+        fs::create_dir_all(&fixtures).unwrap();
+        let primary = b"\x00\x01\x00\x00tiny-primary-fixture";
+        let fallback = b"\x00\x01\x00\x00tiny-fallback-fixture";
+        fs::write(fixtures.join("tiny-primary.ttf"), primary).unwrap();
+        fs::write(fixtures.join("tiny-fallback.ttf"), fallback).unwrap();
         let fonts_out = root.join("fonts.idx");
         let only = ["r9-nerd-fonts".to_owned()];
         let report = publish_index(
@@ -535,7 +679,186 @@ mod tests {
         assert_eq!(entry.version, "0.0.0");
         assert_eq!(entry.layer, "source");
         assert!(entry.bins.is_empty());
-        assert_eq!(entry.venti_score, blake3_hash(b"source-tree:r9-nerd-fonts"));
+        assert_ne!(entry.venti_score, blake3_hash(b"source-tree:r9-nerd-fonts"));
+        let score_hex = encode_hex(&entry.venti_score);
+        assert_eq!(entry.tree_root, score_hex);
+        let blob = fs::read(venti.join(&score_hex)).expect("published source tree blob");
+        assert_eq!(blake3_hash(&blob), entry.venti_score);
+        let tree = SourceTree::parse(&blob).expect("canonical R9TREE01 archive");
+        assert_eq!(
+            tree.entries().iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+            vec!["tiny-fallback.ttf", "tiny-primary.ttf"]
+        );
+        assert_eq!(tree.entries()[0].data, fallback);
+        assert_eq!(tree.entries()[1].data, primary);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn publish_source_trees_carry_real_content_addressed_trees_for_both_archs() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = scratch("real-source-trees");
+        let seed = [0x33u8; 32];
+        let pubkey = r9_pkgstore::public_key_from_seed(&seed);
+        let names = [
+            "r9-fonts",
+            "r9-nerd-fonts",
+            "r9-wallpapers",
+            "r9-man",
+            "r9-src",
+            "libstd-r9-src",
+        ];
+        let only: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let mut tree_roots = BTreeMap::new();
+        for arch in [PkgArch::Amd64, PkgArch::Arm64] {
+            let venti = root.join(format!("venti-{}", arch.as_str()));
+            let out = root.join(format!("source-{}.idx", arch.as_str()));
+            let report = publish_index(
+                workspace,
+                arch,
+                &out,
+                &venti,
+                &seed,
+                &[],
+                &only,
+                None,
+                false,
+            )
+            .unwrap_or_else(|err| panic!("publish source trees for {}: {err}", arch.as_str()));
+            assert_eq!(report.entries, names.len());
+            let text = fs::read_to_string(&out).unwrap();
+            let index =
+                r9_pkgstore::PkgIndex::parse_and_verify(&text, &pubkey).expect("signed index");
+            for name in names {
+                let entry = index.find(name).unwrap();
+                assert_eq!(entry.version, "0.0.0");
+                assert_eq!(entry.layer, "source");
+                assert!(entry.bins.is_empty());
+                assert_eq!(entry.tree_root.len(), 64);
+                assert_eq!(entry.tree_root, encode_hex(&entry.venti_score));
+                assert_ne!(
+                    entry.venti_score,
+                    blake3_hash(format!("source-tree:{name}").as_bytes()),
+                    "{name} must not use the old placeholder score"
+                );
+                let blob = fs::read(venti.join(encode_hex(&entry.venti_score)))
+                    .unwrap_or_else(|e| panic!("{name} blob: {e}"));
+                assert_eq!(blake3_hash(&blob), entry.venti_score);
+                let tree = SourceTree::parse(&blob).expect("canonical source tree");
+                assert_eq!(tree.root_hex(), entry.tree_root);
+                match name {
+                    "r9-fonts" => {
+                        assert!(tree.entries().len() > 1000);
+                        let map = tree
+                            .entries()
+                            .iter()
+                            .find(|entry| entry.path == "bit/MAP")
+                            .expect("fonts MAP");
+                        assert_eq!(
+                            map.data,
+                            fs::read(workspace.join("xtask/fixtures/root/lib/font/bit/MAP"))
+                                .unwrap()
+                        );
+                    }
+                    "r9-nerd-fonts" => {
+                        for file in ["tiny-primary.ttf", "tiny-fallback.ttf"] {
+                            let entry = tree
+                                .entries()
+                                .iter()
+                                .find(|entry| entry.path == file)
+                                .unwrap_or_else(|| panic!("missing {file}"));
+                            assert_eq!(
+                                entry.data,
+                                fs::read(
+                                    workspace
+                                        .join("sys/src/libstd_r9/examples/rio/tests/fixtures")
+                                        .join(file)
+                                )
+                                .unwrap()
+                            );
+                        }
+                    }
+                    "r9-wallpapers" => {
+                        for file in ["test-alpha.png", "test-check.tga", "test-shore.png"] {
+                            let entry = tree
+                                .entries()
+                                .iter()
+                                .find(|entry| entry.path == file)
+                                .unwrap_or_else(|| panic!("missing {file}"));
+                            assert_eq!(
+                                entry.data,
+                                fs::read(
+                                    workspace
+                                        .join("xtask/fixtures/desktop/evidence/wall")
+                                        .join(file)
+                                )
+                                .unwrap()
+                            );
+                        }
+                    }
+                    "r9-src" => {
+                        let entry = tree
+                            .entries()
+                            .iter()
+                            .find(|entry| entry.path == "r9-pkgstore/Cargo.toml")
+                            .expect("r9-pkgstore source");
+                        assert_eq!(
+                            entry.data,
+                            fs::read(workspace.join("sys/src/lib/r9-pkgstore/Cargo.toml"))
+                                .unwrap()
+                        );
+                    }
+                    "libstd-r9-src" => {
+                        let entry = tree
+                            .entries()
+                            .iter()
+                            .find(|entry| entry.path == "README.md")
+                            .expect("libstd README");
+                        assert_eq!(
+                            entry.data,
+                            fs::read(workspace.join("sys/src/libstd_r9/README.md")).unwrap()
+                        );
+                    }
+                    "r9-man" => {
+                        assert!(tree.entries().is_empty(), "no sys/man tree exists in this repo");
+                    }
+                    _ => unreachable!(),
+                }
+                if arch == PkgArch::Amd64 {
+                    tree_roots.insert((*name).to_owned(), entry.tree_root.clone());
+                } else {
+                    assert_eq!(
+                        tree_roots.get(name).map(String::as_str),
+                        Some(entry.tree_root.as_str()),
+                        "{name} source tree is arch-independent"
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn publish_rejects_a_missing_source_tree_directory() {
+        let root = scratch("missing-source-tree");
+        let seed = [0x44u8; 32];
+        let err = match publish_index(
+            &root,
+            PkgArch::Amd64,
+            &root.join("fonts.idx"),
+            &root.join("venti"),
+            &seed,
+            &[],
+            &["r9-fonts".to_owned()],
+            None,
+            false,
+        ) {
+            Ok(_) => panic!("missing source tree must fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("r9-fonts"), "{err}");
+        assert!(err.contains("xtask/fixtures/root/lib/font"), "{err}");
+        assert!(err.contains("not a directory"), "{err}");
         fs::remove_dir_all(&root).unwrap();
     }
 
