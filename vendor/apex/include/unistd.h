@@ -14,6 +14,8 @@
 #endif
 
 #define _POSIX_VERSION	200809L
+#define _POSIX_TIMERS	1
+#define _POSIX_MONOTONIC_CLOCK 1
 #define _POSIX_ASYNC_IO -1
 #define _POSIX_CHOWN_RESTRICTED 1
 #define _POSIX_NO_TRUNC 1
@@ -111,6 +113,7 @@ extern unsigned int __alarm(unsigned int);
 extern int pause(void);
 extern unsigned int __sleep(unsigned int);
 #define sleep(u) __sleep(u)
+extern int usleep(unsigned int);
 #ifdef __TYPES_H
 extern pid_t _fork(void);
 #define fork _fork
@@ -119,6 +122,7 @@ extern pid_t _fork(void);
 /* process environment */
 extern char *getlogin(void);
 extern char *cuserid(char *);
+extern int gethostname(char *, int);
 extern char *ttyname(int);
 extern int isatty(int);
 extern long sysconf(int);
@@ -136,11 +140,16 @@ extern int getgroups(int, gid_t *);
 extern pid_t getpgrp(void);
 extern int setpgid(pid_t, pid_t);
 extern pid_t setsid(void);
+extern pid_t getsid(pid_t);
 #endif
 
 /* files and directories */
+#ifdef __cplusplus
+extern int chdir(const char *) __asm__("__chdir");
+#else
 extern int __chdir(const char *);
 #define chdir __chdir
+#endif
 extern int link(const char *, const char *);
 extern char *getcwd(char *, size_t);
 extern int unlink(const char *);
@@ -154,6 +163,14 @@ extern int fchown(int, uid_t, gid_t);
 #endif
 
 /* input and output primitives */
+#ifdef __cplusplus
+extern int pipe(int *) __asm__("__pipe");
+extern int dup(int) __asm__("__dup");
+extern int dup2(int, int);
+extern int close(int) __asm__("__close");
+extern ssize_t read(int, void *, size_t) __asm__("__read");
+extern ssize_t write(int, const void *, size_t) __asm__("__write");
+#else
 extern int __pipe(int *);
 #define pipe __pipe
 extern int __dup(int);
@@ -165,6 +182,7 @@ extern ssize_t __read(int, void *, size_t);
 #define read __read
 extern ssize_t __write(int, const void *, size_t);
 #define write __write
+#endif
 #ifdef __TYPES_H
 extern int ftruncate(int, off_t);
 extern off_t lseek(int, off_t, int);

@@ -9,6 +9,8 @@ inside the `aarch64` virtshell kernel, print their pass markers, and exit
 gates/apex/
 ├── apex-smoke-a64.sh      build, validate, overlay, boot, assert
 ├── apex-smoke-a64.expect  the serial driver
+├── apex-cxx17-smoke-a64.sh    C++17 libc++/libc++abi live gate
+├── lld-live-a64.sh        P1B: native rust-lld links and runs tiny.o twice
 ├── bootstrap-vs-apex-a64.sh   SELF-05: carried 7c/7a/7l beside APEX
 ├── bootstrap-vs-apex-a64.expect
 ├── p9hello.c              the native Plan 9 C program
@@ -23,6 +25,7 @@ From the repository root:
 ```sh
 nix develop -c gates/apex/apex-smoke-a64.sh
 R9_ACCEL=tcg nix develop -c gates/apex/apex-smoke-a64.sh
+nix develop -c gates/apex/lld-live-a64.sh
 nix develop -c gates/apex/bootstrap-vs-apex-a64.sh
 R9_ACCEL=tcg nix develop -c gates/apex/bootstrap-vs-apex-a64.sh
 ```
@@ -52,7 +55,7 @@ works when `nix` is on `PATH`.
 5. From `rc`, runs both programs and asserts:
    - C: `apex-c: malloc ok`, `calloc ok`, `realloc ok`, `segattach ok`,
      `free ok`, `alloc ok`, `string ok`, `snprintf ok`, `printf ok`,
-     `write ok`, `stdio ok`, `file ok`, `sort ok`, and
+     `write ok`, `stdio ok`, `file ok`, `sort ok`, `misc ok`, and
      `apex c smoke: ... failures=0`.
    - C++: `apex-cpp: new-template ok`, `virtual ok`, `new-delete ok`,
      `string ok`, `raii ok`, and
@@ -61,6 +64,18 @@ works when `nix` is on `PATH`.
      `process N exited: ""` (the driver boots with `debug=proc`).
    - No `user fault`, `panicked at`, kernel panic, bad-fd or failed check
      anywhere in the capture.
+
+## `P1B`: native `rust-lld` live gate
+
+`lld-live-a64.sh` validates the built aarch64 `rust-lld` with
+`r9-elfcheck --deny-warnings`, overlays the binary, a tiny
+freestanding `tiny.o` and `vendor/apex/ld/aarch64-r9-user.ld` into a
+disposable bootfs, boots QEMU, runs `/tmp/rust-lld -flavor gnu ...`
+twice on live r9, executes each `/tmp/linked.elf`, and checks the
+`lld-live: hello from native rust-lld` marker, exit-0 wait records,
+and absence of fault markers.  The binary path defaults to
+`target/stage0-lld/aarch64/sysroot/lib/rustlib/aarch64-unknown-r9/bin/rust-lld`
+and can be overridden with `R9_RUST_LLD`.
 
 ## `SELF-05`: carried bootstrap beside APEX
 

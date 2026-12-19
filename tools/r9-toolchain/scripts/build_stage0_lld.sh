@@ -31,8 +31,10 @@
 #   R9_LLVM_TABLEGEN      host llvm-tblgen for the pinned tree (default:
 #                         llvm-tblgen from PATH, e.g. the APEX devshell)
 #   R9_CXX_INCLUDE        optional r9 C++17 standard headers (libc++ include dir)
-#   R9_CXX_LIB            optional r9 C++17 standard library archive (libc++.a;
-#                         libc++abi/APEX ordering is wrapped in --start-group)
+#   R9_CXX_LIB            optional r9 C++17 standard library archive (libc++.a)
+#                         or its lib directory; sibling libc++abi.a and
+#                         libclang_rt.builtins.a are linked with libapex.a in
+#                         --start-group
 #   R9_JOBS               CMake --parallel value (default 1)
 #
 # --dry-run validates the repo-local queue/spec/linker inputs and prints every
@@ -83,7 +85,9 @@ Environment:
   R9_INSTALL_DIR      sysroot prefix for lib/rustlib/<triple>/bin/rust-lld
   R9_LLVM_TABLEGEN    host llvm-tblgen matching the pinned LLVM tree
   R9_CXX_INCLUDE      optional r9 C++17 standard library include directory
-  R9_CXX_LIB          optional r9 C++17 standard library archive
+  R9_CXX_LIB          optional r9 C++17 standard library archive (libc++.a) or
+                      directory containing libc++.a, libc++abi.a and
+                      libclang_rt.builtins.a
   R9_JOBS             CMake parallel jobs (default 1)
 
 Patch queue (apply from the llvm-project checkout root, in order):
@@ -125,12 +129,14 @@ aarch64)
 	TRIPLE=aarch64-unknown-r9
 	C_TRIPLE=aarch64-unknown-none-elf
 	APEX_ARCH_INCLUDE=arch/aarch64/include
+	CMAKE_PROCESSOR=aarch64
 	ARCH_CFLAGS=
 	;;
 x86_64)
 	TRIPLE=x86_64-unknown-r9
 	C_TRIPLE=x86_64-unknown-none-elf
 	APEX_ARCH_INCLUDE=amd64/include
+	CMAKE_PROCESSOR=x86_64
 	ARCH_CFLAGS=-mno-red-zone
 	;;
 *)
@@ -153,6 +159,8 @@ BUILD_DIR=${R9_STAGE0_BUILD_DIR:-$ROOT/target/stage0-lld/$ARCH}
 INSTALL_DIR=${R9_INSTALL_DIR:-$BUILD_DIR/sysroot}
 CXX_INCLUDE=${R9_CXX_INCLUDE:-}
 CXX_LIB=${R9_CXX_LIB:-}
+CXXABI_LIB=
+CXX_BUILTINS_LIB=
 JOBS=${R9_JOBS:-1}
 
 check_file() {
@@ -186,8 +194,16 @@ INSTALL_LLD="$INSTALL_DIR/lib/rustlib/$TRIPLE/bin/rust-lld"
 if [ -n "$CXX_INCLUDE" ] && [ ! -d "$CXX_INCLUDE" ]; then
 	die "R9_CXX_INCLUDE=$CXX_INCLUDE is not a directory"
 fi
-if [ -n "$CXX_LIB" ] && [ ! -f "$CXX_LIB" ]; then
-	die "R9_CXX_LIB=$CXX_LIB is not a file"
+if [ -n "$CXX_LIB" ]; then
+	if [ -d "$CXX_LIB" ]; then
+		CXX_LIB="$CXX_LIB/libc++.a"
+	fi
+	[ -f "$CXX_LIB" ] || die "R9_CXX_LIB=$CXX_LIB is not a file (want libc++.a or its lib dir)"
+	CXX_LIB_DIR=$(dirname "$CXX_LIB")
+	CXXABI_LIB="$CXX_LIB_DIR/libc++abi.a"
+	CXX_BUILTINS_LIB="$CXX_LIB_DIR/libclang_rt.builtins.a"
+	[ -f "$CXXABI_LIB" ] || die "missing sibling archive: $CXXABI_LIB"
+	[ -f "$CXX_BUILTINS_LIB" ] || die "missing sibling archive: $CXX_BUILTINS_LIB"
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
@@ -271,9 +287,9 @@ for arg in "\$@"; do
 	esac
 done
 if [ "\$compile_only" = 1 ]; then
-	exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -I"$APEX_INCLUDE" -I"$APEX_ARCH_INCLUDE_DIR" "\$@"
+	exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" "\$@"
 fi
-exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -I"$APEX_INCLUDE" -I"$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
+exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
 EOF
 chmod 0755 "$WRAP_CC"
 
@@ -295,22 +311,31 @@ for arg in "\$@"; do
 	esac
 done
 if [ "\$compile_only" = 1 ]; then
-	exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -I"$APEX_INCLUDE" -I"$APEX_ARCH_INCLUDE_DIR" $CXX_INCLUDE_FLAG "\$@"
+	exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" "\$@"
 fi
 EOF
 if [ -n "$CXX_LIB" ]; then
 	cat >>"$WRAP_CXX" <<EOF
-exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -I"$APEX_INCLUDE" -I"$APEX_ARCH_INCLUDE_DIR" $CXX_INCLUDE_FLAG -nostdlib -fuse-ld=lld -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" -Wl,--start-group "$APEX_LIB" "$CXX_LIB" -Wl,--end-group
+exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" -Wl,--start-group "$APEX_LIB" "$CXX_LIB" "$CXXABI_LIB" "$CXX_BUILTINS_LIB" -Wl,--end-group
 EOF
 else
 	cat >>"$WRAP_CXX" <<EOF
-exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -I"$APEX_INCLUDE" -I"$APEX_ARCH_INCLUDE_DIR" $CXX_INCLUDE_FLAG -nostdlib -fuse-ld=lld -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
+exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
 EOF
 fi
 chmod 0755 "$WRAP_CXX"
 
+AR_TOOL=
+RANLIB_TOOL=
+if command -v llvm-ar >/dev/null 2>&1; then
+	AR_TOOL=$(command -v llvm-ar)
+fi
+if command -v llvm-ranlib >/dev/null 2>&1; then
+	RANLIB_TOOL=$(command -v llvm-ranlib)
+fi
 cat >"$TOOLCHAIN_FILE" <<EOF
 set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR $CMAKE_PROCESSOR)
 set(CMAKE_C_COMPILER "$WRAP_CC")
 set(CMAKE_CXX_COMPILER "$WRAP_CXX")
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
@@ -320,14 +345,26 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 EOF
+if [ -n "$AR_TOOL" ]; then
+	printf 'set(CMAKE_AR "%s" CACHE FILEPATH "" FORCE)\n' "$AR_TOOL" >>"$TOOLCHAIN_FILE"
+fi
+if [ -n "$RANLIB_TOOL" ]; then
+	printf 'set(CMAKE_RANLIB "%s" CACHE FILEPATH "" FORCE)\n' "$RANLIB_TOOL" >>"$TOOLCHAIN_FILE"
+fi
 
 note "configuring LLVM+LLD for $TRIPLE (tablegen $TABLEGEN)"
 cmake -S "$R9_LLVM_SRC/llvm" -B "$LLVM_BUILD" -G "$GENERATOR" \
 	-DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
 	-DCMAKE_BUILD_TYPE=Release \
+	-DR9_STAGE0=ON \
+	-DLLVM_ENABLE_PIC=OFF \
+	-DLLVM_DEFAULT_TARGET_TRIPLE="$TRIPLE" \
 	-DLLVM_ENABLE_PROJECTS=lld \
 	-DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
 	-DLLVM_ENABLE_THREADS=OFF \
+	-DHAVE_LIBPTHREAD=0 \
+	-DHAVE_LIBDL=0 \
+	-DHAVE_LIBRT=0 \
 	-DLLVM_ENABLE_RTTI=OFF \
 	-DLLVM_ENABLE_EH=OFF \
 	-DLLVM_ENABLE_TERMINFO=OFF \
@@ -348,7 +385,7 @@ cmake --build "$LLVM_BUILD" --target lld --parallel "$JOBS"
 
 [ -x "$LLD_BIN" ] || die "LLD build did not produce $LLD_BIN"
 install -m 0755 "$LLD_BIN" "$INSTALL_LLD"
-note "installed $INSTALL_LLD"
+note "installed $INSTALL_LLD ($(wc -c < "$INSTALL_LLD" | tr -d ' ') bytes)"
 
 ELFCHECK="$ROOT/tools/r9-toolchain/crates/r9-elfcheck/target/debug/r9-elfcheck"
 if [ -x "$ELFCHECK" ]; then

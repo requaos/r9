@@ -84,8 +84,12 @@ extern "C" {
 
 #include <features.h>
 
+#ifdef __cplusplus
+extern int remove(const char *);
+#else
 extern int __remove(const char *);
 #define remove __remove
+#endif
 extern int rename(const char *, const char *);
 extern FILE *tmpfile(void);
 extern char *tmpnam(char *);

@@ -1,0 +1,24 @@
+[package]
+name = "r9-build"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "r9_build"
+path = "src/lib.rs"
+
+[[bin]]
+name = "r9-build"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
+
+[profile.release]
+panic = "abort"

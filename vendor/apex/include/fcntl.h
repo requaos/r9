@@ -74,8 +74,12 @@ extern "C" {
 #endif
 
 extern int fcntl(int, int, ...);
+#ifdef __cplusplus
+extern int open(const char *, int, ...) __asm__("__open");
+#else
 extern int __open(const char *, int, ...);
 #define open __open
+#endif
 extern int creat(const char *, mode_t);
 
 #ifdef __cplusplus
