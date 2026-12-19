@@ -311,6 +311,7 @@ pub fn format_default(default: DefaultRule) -> String {
             "fossil.enable && fossil.partition != null ? \"fossil\" : \"paqfs\"".to_owned()
         }
         DefaultRule::BootLoaderFirmware => "aarch64 ? \"virt\" : \"uefi\"".to_owned(),
+        DefaultRule::BootKernelProfile => "aarch64 ? \"virt\" : \"q35\"".to_owned(),
         DefaultRule::EnrollsrvEnable => "services.dmz.enroll.enable".to_owned(),
         DefaultRule::CrlsyncEnable => "mesh.join.enable".to_owned(),
     }
@@ -409,6 +410,12 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         }
         "boot.debug.smp" => {
             add_code(&mut codes, "E_BOOT_SMP_RANGE");
+        }
+        "system.activationScripts" => {
+            add_code(&mut codes, "E_HOOK_NAME");
+        }
+        "system.activationContinueOnError" => {
+            add_code(&mut codes, "E_HOOK_REFERENCE");
         }
         "services.venti.enable" | "services.venti.arenas" | "services.venti.index" => {
             add_code(&mut codes, "E_VENTI_MISSING_PARTITIONS");
@@ -530,6 +537,12 @@ pub fn rebuild_effect(path: &str) -> &'static str {
             "Emits r9-cfg-agent daemon watching /n/dom/<domain>/nodes/<sysname>.nix."
         }
         "system.autoUpgrade.allowReboot" => "Projected into canonical spec and generation digest.",
+        "system.activationScripts" => {
+            "Written to hooks/system.activationScripts/<name>, run by boot-activate in name order."
+        }
+        "system.activationContinueOnError" => {
+            "hooks.manifest continue column: a failing hook that does not stop the activation."
+        }
         "boot.initrd.profile" => {
             "Selects initrd package profile used by pkgs.lock/initrd.paq build."
         }
@@ -542,6 +555,11 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "boot.root.indexDevice" => "Rendered as svc/plan9.ini.frag bootargs isect suffix.",
         "boot.root.budgetMiB" => "Rendered as svc/plan9.ini.frag fossilbudget=.",
         "boot.kernelParams" => "Manifest kernel= and plan9.ini [gen] kernel parameter lines.",
+        "boot.preActivationCommands" | "boot.postBootCommands" => {
+            "Written to hooks/<phase>; run by boot-activate in its phase (hooks.manifest)."
+        }
+        "boot.kernelProfile" => "Projected into canonical spec and generation digest.",
+        "boot.service" => "Projected into canonical spec and generation digest; names the rc init runs.",
         "boot.nvram.partition" => "Manifest nvram= and plan9.ini r9.nvram= keys.",
         "boot.nvram.unlockPolicy" => "Projected into canonical spec; nvram-seal policy input.",
         "boot.swap.partition" | "boot.swap.ramTierMiB" | "boot.swap.encrypted" => {

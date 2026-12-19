@@ -45,6 +45,7 @@ let
     "valid-desktop-ttf-font.nix"
     "valid-programs-rc-starship.nix"
     "valid-starship-desktop.nix"
+    "valid-launch-base-hooks.nix"
   ];
 
   negative = {
@@ -60,6 +61,8 @@ let
     "invalid-fossil-partition.nix" = "E_FOSSIL_MISSING_PARTITION";
     "invalid-dmz-mode.nix" = "E_DMZ_REQUIRES_SUBORDINATE_MODE";
     "invalid-argv-limit.nix" = "E_ARGV_LIMIT_128B";
+    "invalid-hook-name.nix" = "E_HOOK_NAME";
+    "invalid-hook-reference.nix" = "E_HOOK_REFERENCE";
     "invalid-desktop-image-relative.nix" = "E_DESKTOP_PATH";
     "invalid-desktop-image-root.nix" = "E_DESKTOP_PATH";
     "invalid-desktop-image-dotdot.nix" = "E_DESKTOP_PATH";

@@ -618,6 +618,15 @@ impl WizardCore {
             nvram_partition,
             unlock_policy: self.unlock_policy,
             kernel_params: Vec::new(),
+            boot_activation: r9_nixcfg::schema::BootActivationSpec {
+                pre_activation_commands: Vec::new(),
+                post_boot_commands: Vec::new(),
+                kernel_profile: r9_nixcfg::schema::default_kernel_profile(draft_arch.as_str())
+                    .to_owned(),
+                service: r9_nixcfg::schema::BootService::Terminal,
+            },
+            activation_scripts: BTreeMap::new(),
+            activation_continue_on_error: Vec::new(),
             auto_upgrade_allow_reboot: false,
             boot_loader: BootLoaderSpec {
                 partition: "/dev/sdC0/9fat".to_owned(),

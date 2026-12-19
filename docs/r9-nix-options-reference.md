@@ -2,12 +2,12 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **386** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **392** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
-| `system` | 6 |
-| `boot` | 20 |
+| `system` | 8 |
+| `boot` | 24 |
 | `environment` | 4 |
 | `networking` | 8 |
 | `time` | 3 |
@@ -17,10 +17,12 @@ Total leaf options: **386** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `programs` | 140 |
 | `users` | 2 |
 
-## system (6)
+## system (8)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
+| `system.activationContinueOnError` | list of str | [  ] | [E_HOOK_REFERENCE] | hooks.manifest continue column: a failing hook that does not stop the activation. |
+| `system.activationScripts` | attrs of str | { } | [E_HOOK_NAME] | Written to hooks/system.activationScripts/<name>, run by boot-activate in name order. |
 | `system.arch` | enum ("x86_64" \| "amd64" \| "aarch64" \| "arm64") | arch (x86_64 or aarch64) | [E_INVALID_ARCH] | Selects amd64/arm64 package tree, manifest arch= and bootfile. |
 | `system.autoUpgrade.allowReboot` | bool | false | — | Projected into canonical spec and generation digest. |
 | `system.autoUpgrade.enable` | bool | false | — | Emits r9-cfg-agent daemon watching /n/dom/<domain>/nodes/<sysname>.nix. |
@@ -28,7 +30,7 @@ Total leaf options: **386** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `system.rootfsScore` | null or str | null | — | Manifest rootfs=, r9.rootfs menu key and rootfs.vac artifact. |
 | `system.stateVersion` | str | required | — | Pinned in canonical spec and generation digest. |
 
-## boot (20)
+## boot (24)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -40,15 +42,19 @@ Total leaf options: **386** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `boot.initrd.packages` | list of str | r9pkgs.profile_packages boot.initrd.profile | [E_UNKNOWN_PKG], [E_INITRD_FORBIDDEN_PKG], [E_INITRD_MISSING_BOOT] | Resolved initrd package set written to pkgs.lock/initrd.paq. |
 | `boot.initrd.profile` | enum ("local" \| "net" \| "install") | "local" | [E_INITRD_MISSING_BOOT] | Selects initrd package profile used by pkgs.lock/initrd.paq build. |
 | `boot.kernelParams` | list of str | [  ] | [E_ARGV_LIMIT_128B] | Manifest kernel= and plan9.ini [gen] kernel parameter lines. |
+| `boot.kernelProfile` | str | aarch64 ? "virt" : "q35" | — | Projected into canonical spec and generation digest. |
 | `boot.loader.firmware` | enum ("bios" \| "uefi" \| "virt") | aarch64 ? "virt" : "uefi" | — | Projected into canonical spec and generation digest. |
 | `boot.loader.maxGenerations` | int | 10 | — | Projected into canonical spec and generation digest. |
 | `boot.loader.partition` | str | "/dev/sdC0/9fat" | — | Projected into canonical spec and generation digest. |
 | `boot.nvram.partition` | str | "/dev/sdC0/r9nvram" | — | Manifest nvram= and plan9.ini r9.nvram= keys. |
 | `boot.nvram.unlockPolicy` | enum ("passphrase" \| "platform-seed" \| "ephemeral" \| "dual-operator") | company-seed ? dual-operator : join ? platform-seed : passphrase | [E_INVALID_UNLOCK_POLICY] | Projected into canonical spec; nvram-seal policy input. |
+| `boot.postBootCommands` | list of str | [  ] | — | Written to hooks/<phase>; run by boot-activate in its phase (hooks.manifest). |
+| `boot.preActivationCommands` | list of str | [  ] | — | Written to hooks/<phase>; run by boot-activate in its phase (hooks.manifest). |
 | `boot.root.budgetMiB` | int | 64 | — | Rendered as svc/plan9.ini.frag fossilbudget=. |
 | `boot.root.device` | null or str | null | [E_BOOT_ROOT_DEVICE_REQUIRED] | Rendered as svc/plan9.ini.frag bootargs=fossil!<device>. |
 | `boot.root.indexDevice` | null or str | null | — | Rendered as svc/plan9.ini.frag bootargs isect suffix. |
 | `boot.root.method` | enum ("fossil" \| "paqfs" \| "net") | fossil.enable && fossil.partition != null ? "fossil" : "paqfs" | [E_BOOT_ROOT_DEVICE_REQUIRED] | Rendered as svc/plan9.ini.frag bootargs= mode. |
+| `boot.service` | enum ("terminal" \| "cpu") | "terminal" | — | Projected into canonical spec and generation digest; names the rc init runs. |
 | `boot.swap.encrypted` | bool | true | — | Projected into canonical spec and generation digest. |
 | `boot.swap.partition` | null or str | null | — | Projected into canonical spec and generation digest. |
 | `boot.swap.ramTierMiB` | int | 64 | — | Projected into canonical spec and generation digest. |

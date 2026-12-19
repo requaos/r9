@@ -145,6 +145,23 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     if spec.auto_upgrade_allow_reboot {
         out.push_str("  system.autoUpgrade.allowReboot = true;\n");
     }
+    if !spec.activation_continue_on_error.is_empty() {
+        out.push_str(&format!(
+            "  system.activationContinueOnError = {};\n",
+            string_list(&spec.activation_continue_on_error)
+        ));
+    }
+    if !spec.activation_scripts.is_empty() {
+        let scripts = spec
+            .activation_scripts
+            .iter()
+            .map(|(name, text)| (name.clone(), nv_annotated(NixValue::Str(text.clone()))))
+            .collect();
+        out.push_str(&format!(
+            "  system.activationScripts = {};\n",
+            format_nix_value(&NixValue::Attrs(scripts), 1)
+        ));
+    }
     if !spec.require_no_legacy {
         out.push_str("  networking.requireNoLegacy = false;\n");
     }
@@ -160,6 +177,28 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     ));
     if !spec.kernel_params.is_empty() {
         out.push_str(&format!("  boot.kernelParams = {};\n", string_list(&spec.kernel_params)));
+    }
+    if !spec.boot_activation.pre_activation_commands.is_empty() {
+        out.push_str(&format!(
+            "  boot.preActivationCommands = {};\n",
+            string_list(&spec.boot_activation.pre_activation_commands)
+        ));
+    }
+    if !spec.boot_activation.post_boot_commands.is_empty() {
+        out.push_str(&format!(
+            "  boot.postBootCommands = {};\n",
+            string_list(&spec.boot_activation.post_boot_commands)
+        ));
+    }
+    if spec.boot_activation.kernel_profile != crate::schema::default_kernel_profile(spec.arch.as_str())
+    {
+        out.push_str(&format!(
+            "  boot.kernelProfile = {};\n",
+            escape_nix_string(&spec.boot_activation.kernel_profile)
+        ));
+    }
+    if spec.boot_activation.service != crate::schema::BootService::Terminal {
+        out.push_str("  boot.service = \"cpu\";\n");
     }
     if spec.boot_loader.partition != "/dev/sdC0/9fat" {
         out.push_str(&format!(

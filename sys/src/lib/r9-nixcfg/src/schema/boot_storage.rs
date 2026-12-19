@@ -103,7 +103,108 @@ pub(super) const BOOT: OptionNode = group(&[
     ("swap", BOOT_SWAP),
     ("debug", BOOT_DEBUG),
     ("disks", BOOT_DISKS),
+    ("preActivationCommands", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
+    ("postBootCommands", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
+    ("kernelProfile", leaf(LeafType::Str, DefaultRule::BootKernelProfile)),
+    ("service", leaf(LeafType::Enum(&["terminal", "cpu"]), DefaultRule::Str("terminal"))),
 ]);
+
+/// What `init(8)` boots the node as: `termrc` or `cpurc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootService {
+    Terminal,
+    Cpu,
+}
+
+impl BootService {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "terminal" => Some(Self::Terminal),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+}
+
+/// The activation's own options (D-15): the two hook phases declared under
+/// `boot`, and the two things the host reads from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootActivationSpec {
+    /// rc lines run once the root is mounted and the generation is known.
+    pub pre_activation_commands: Vec<String>,
+    /// rc lines run after the generation's units have started.
+    pub post_boot_commands: Vec<String>,
+    /// The kernel profile the host builds for this node: an xtask config name.
+    pub kernel_profile: String,
+    /// What `init(8)` boots the node as.
+    pub service: BootService,
+}
+
+/// The kernel profile a node gets unless it names one: the base profile of
+/// its architecture.
+pub(super) fn default_kernel_profile(arch: &str) -> &'static str {
+    match super::normalize_arch(arch) {
+        Some("aarch64") => "virt",
+        _ => "q35",
+    }
+}
+
+/// A named activation script's name is one path component under the
+/// generation's `hooks/` directory, and one word on the console.
+pub(super) fn validate_hook_name(name: &str) -> Result<(), NixCfgError> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.';
+    if name.is_empty()
+        || name.len() > 64
+        || name == "."
+        || name == ".."
+        || !name.bytes().all(plain)
+    {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_HOOK_NAME",
+            message: format!(
+                "system.activationScripts name '{name}' must be 1..=64 chars of [A-Za-z0-9._-], \
+                 neither '.' nor '..'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// An entry of `system.activationContinueOnError` names a hook this
+/// configuration has: one of the two list phases (when it has lines), or
+/// `system.activationScripts/<name>` (when `name` is one of its scripts).
+pub(super) fn validate_hook_reference(
+    reference: &str,
+    has_pre_activation: bool,
+    has_post_boot: bool,
+    scripts: &BTreeMap<String, String>,
+) -> Result<(), NixCfgError> {
+    let known = match reference {
+        "boot.preActivationCommands" => has_pre_activation,
+        "boot.postBootCommands" => has_post_boot,
+        other => other
+            .strip_prefix("system.activationScripts/")
+            .is_some_and(|name| scripts.contains_key(name)),
+    };
+    if !known {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_HOOK_REFERENCE",
+            message: format!(
+                "system.activationContinueOnError entry '{reference}' names no hook of this \
+                 configuration (boot.preActivationCommands, boot.postBootCommands or \
+                 system.activationScripts/<name>)"
+            ),
+        });
+    }
+    Ok(())
+}
 
 pub(super) fn default_boot_root_method(fossil_enabled: bool) -> &'static str {
     if fossil_enabled { "fossil" } else { "paqfs" }

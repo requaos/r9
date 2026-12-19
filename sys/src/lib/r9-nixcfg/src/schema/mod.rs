@@ -20,8 +20,8 @@ mod programs_users;
 mod security_mesh;
 
 pub use self::boot_storage::{
-    BootDebugSpec, BootDisksSpec, BootInitrdSpec, BootLoaderSpec, BootRootSpec, BootSwapSpec,
-    DiskPartitionSpec, FossilRole, InitrdProfile, UnlockPolicy, VentiRole,
+    BootActivationSpec, BootDebugSpec, BootDisksSpec, BootInitrdSpec, BootLoaderSpec, BootRootSpec,
+    BootService, BootSwapSpec, DiskPartitionSpec, FossilRole, InitrdProfile, UnlockPolicy, VentiRole,
 };
 pub use self::desktop_apps::{
     AudioMuxSpec, AudioRole, ChatSpec, DESKTOP_CUSTOMIZATION_GROUPS, DesktopBarSpec,
@@ -49,7 +49,8 @@ pub use self::security_mesh::{
 
 use self::boot_storage::{
     BOOT, FOSSIL, VENTI, default_boot_root_method_for, default_loader_firmware,
-    validate_boot_debug_smp, validate_boot_root, validate_fossil_storage, validate_venti_budget_mib,
+    validate_boot_debug_smp, validate_boot_root, validate_fossil_storage, validate_hook_name,
+    validate_hook_reference, validate_venti_budget_mib,
 };
 use self::desktop_apps::{AUDIO, CHAT, DESKTOP, GPU, R9SL, UPAS, WEBFS};
 use self::network_time::{
@@ -108,6 +109,7 @@ pub enum DefaultRule {
     SourceTrees,
     BootRootMethod,
     BootLoaderFirmware,
+    BootKernelProfile,
     EnrollsrvEnable,
     CrlsyncEnable,
 }
@@ -175,6 +177,8 @@ const SYSTEM: OptionNode = group(&[
     ("arch", leaf(LeafType::Enum(&["x86_64", "amd64", "aarch64", "arm64"]), DefaultRule::Arch)),
     ("rootfsScore", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("pkgIndex", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("activationScripts", leaf(LeafType::AttrsOfStr, DefaultRule::EmptyAttrs)),
+    ("activationContinueOnError", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("autoUpgrade", SYSTEM_AUTO_UPGRADE),
 ]);
 
@@ -264,6 +268,11 @@ pub fn normalize_arch(arch: &str) -> Option<&'static str> {
     }
 }
 
+/// The kernel profile `boot.kernelProfile` names unless a node names one.
+pub fn default_kernel_profile(arch: &str) -> &'static str {
+    boot_storage::default_kernel_profile(arch)
+}
+
 /// Evaluates a declared default.  Static rules are independent of `config`;
 /// dynamic rules read the relevant option paths, exactly like the Nix
 /// `mkOption.default` expressions in `nix/modules/r9-node-options.nix`.
@@ -304,6 +313,7 @@ pub fn default_value(
         | DefaultRule::SourceTrees
         | DefaultRule::BootRootMethod
         | DefaultRule::BootLoaderFirmware
+        | DefaultRule::BootKernelProfile
         | DefaultRule::EnrollsrvEnable
         | DefaultRule::CrlsyncEnable => None,
     };
@@ -364,6 +374,10 @@ pub fn default_value(
         DefaultRule::BootLoaderFirmware => {
             let arch = resolve_str(fixpoint, budget, &["system", "arch"], &span)?;
             Ok(NixValue::Str(default_loader_firmware(&arch).to_owned()))
+        }
+        DefaultRule::BootKernelProfile => {
+            let arch = resolve_str(fixpoint, budget, &["system", "arch"], &span)?;
+            Ok(NixValue::Str(default_kernel_profile(&arch).to_owned()))
         }
         DefaultRule::EnrollsrvEnable => {
             let enroll = resolve_bool(
@@ -699,6 +713,12 @@ pub struct NodeSpec {
     pub nvram_partition: String,
     pub unlock_policy: UnlockPolicy,
     pub kernel_params: Vec<String>,
+    pub boot_activation: BootActivationSpec,
+    /// `system.activationScripts`: an rc script by name, run in name order.
+    pub activation_scripts: BTreeMap<String, String>,
+    /// `system.activationContinueOnError`: the hooks a failure of which
+    /// does not stop the activation.
+    pub activation_continue_on_error: Vec<String>,
     pub boot_loader: BootLoaderSpec,
     pub boot_root: BootRootSpec,
     pub boot_swap: BootSwapSpec,
@@ -928,6 +948,31 @@ impl NodeSpec {
         let kernel_params =
             opt_str_list(&boot, "boot.kernelParams", "kernelParams")?.unwrap_or_default();
 
+        let pre_activation_commands = opt_str_list(
+            &boot,
+            "boot.preActivationCommands",
+            "preActivationCommands",
+        )?
+        .unwrap_or_default();
+        let post_boot_commands =
+            opt_str_list(&boot, "boot.postBootCommands", "postBootCommands")?.unwrap_or_default();
+        let kernel_profile = opt_str(&boot, "boot.kernelProfile", "kernelProfile")?
+            .unwrap_or_else(|| default_kernel_profile(arch.as_str()).to_owned());
+        let service_str =
+            opt_str(&boot, "boot.service", "service")?.unwrap_or_else(|| "terminal".to_owned());
+        let service = BootService::parse(&service_str).ok_or_else(|| NixCfgError::TypeMismatch {
+            attr_path: "boot.service".to_owned(),
+            expected: "enum string (terminal, cpu)",
+            found: format!("string({service_str})"),
+            span: None,
+        })?;
+        let boot_activation = BootActivationSpec {
+            pre_activation_commands,
+            post_boot_commands,
+            kernel_profile,
+            service,
+        };
+
         let loader_map = get_submap(&boot, "loader")?;
         let firmware_default = match arch {
             Arch::Aarch64 => "virt",
@@ -1057,6 +1102,29 @@ impl NodeSpec {
                 }
             }
         }
+        let scripts_map = get_submap(&system, "activationScripts")?;
+        let mut activation_scripts = BTreeMap::new();
+        for (key, annotated) in &scripts_map {
+            match &annotated.value {
+                NixValue::Str(value) => {
+                    activation_scripts.insert(key.clone(), value.clone());
+                }
+                other => {
+                    return Err(NixCfgError::TypeMismatch {
+                        attr_path: format!("system.activationScripts.{key}"),
+                        expected: "string",
+                        found: other.type_name().to_owned(),
+                        span: Some(annotated.span.clone()),
+                    });
+                }
+            }
+        }
+        let activation_continue_on_error = opt_str_list(
+            &system,
+            "system.activationContinueOnError",
+            "activationContinueOnError",
+        )?
+        .unwrap_or_default();
         let namespace_map = get_submap(&environment, "namespace")?;
         let namespace_extra_binds = opt_str_list(
             &namespace_map,
@@ -1550,6 +1618,9 @@ impl NodeSpec {
             nvram_partition,
             unlock_policy,
             kernel_params,
+            boot_activation,
+            activation_scripts,
+            activation_continue_on_error,
             boot_loader,
             boot_root,
             boot_swap,
@@ -1771,6 +1842,17 @@ impl NodeSpec {
         for line in &self.environment.namespace_extra_binds {
             validate_namespace_line(line)?;
         }
+        for name in self.activation_scripts.keys() {
+            validate_hook_name(name)?;
+        }
+        for reference in &self.activation_continue_on_error {
+            validate_hook_reference(
+                reference,
+                !self.boot_activation.pre_activation_commands.is_empty(),
+                !self.boot_activation.post_boot_commands.is_empty(),
+                &self.activation_scripts,
+            )?;
+        }
         validate_discover(&self.discover)?;
         validate_security(&self.security)?;
         validate_identity_services(&IdentityServicesSpec {
@@ -1914,7 +1996,20 @@ impl NodeSpec {
             ("join", join_json.clone()),
         ]);
 
+        let activation_scripts_json = format!(
+            "{{{}}}",
+            self.activation_scripts
+                .iter()
+                .map(|(key, value)| format!("{}:{}", json_str(key), json_str(value)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let system_json = json_object(vec![
+            (
+                "activationContinueOnError",
+                json_str_list(&self.activation_continue_on_error),
+            ),
+            ("activationScripts", activation_scripts_json),
             ("arch", json_str(self.arch.as_str())),
             (
                 "autoUpgrade",
@@ -1990,9 +2085,19 @@ impl NodeSpec {
             ("debug", debug_json),
             ("disks", disks_json),
             ("initrd", initrd_json),
+            ("kernelProfile", json_str(&self.boot_activation.kernel_profile)),
             ("loader", loader_json),
             ("nvram", nvram_json),
+            (
+                "postBootCommands",
+                json_str_list(&self.boot_activation.post_boot_commands),
+            ),
+            (
+                "preActivationCommands",
+                json_str_list(&self.boot_activation.pre_activation_commands),
+            ),
             ("root", root_json),
+            ("service", json_str(self.boot_activation.service.as_str())),
             ("swap", swap_json),
         ]);
 

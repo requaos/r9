@@ -103,6 +103,38 @@ let
     else if config.system.arch == "arm64" then "aarch64"
     else config.system.arch;
 
+  # An activation script's name: one path component under the generation's
+  # hooks/, and one word on the console (r9-nixcfg: E_HOOK_NAME).
+  hookNameOk = name:
+    builtins.stringLength name >= 1 && builtins.stringLength name <= 64
+    && name != "." && name != ".."
+    && builtins.match "[A-Za-z0-9._-]*" name != null;
+
+  # A system.activationContinueOnError entry names a hook this
+  # configuration has (r9-nixcfg: E_HOOK_REFERENCE).
+  hookReferenceOk = reference:
+    if reference == "boot.preActivationCommands" then
+      config.boot.preActivationCommands != [ ]
+    else if reference == "boot.postBootCommands" then
+      config.boot.postBootCommands != [ ]
+    else
+      lib.hasPrefix "system.activationScripts/" reference
+      && builtins.elem (lib.removePrefix "system.activationScripts/" reference)
+        (builtins.attrNames config.system.activationScripts);
+
+  hookAssertions = [
+    {
+      code = "E_HOOK_NAME";
+      assertion = builtins.all hookNameOk (builtins.attrNames config.system.activationScripts);
+      message = "system.activationScripts names must be 1..=64 chars of [A-Za-z0-9._-], neither '.' nor '..'";
+    }
+    {
+      code = "E_HOOK_REFERENCE";
+      assertion = builtins.all hookReferenceOk config.system.activationContinueOnError;
+      message = "system.activationContinueOnError entries must name a hook: boot.preActivationCommands, boot.postBootCommands or system.activationScripts/<name>";
+    }
+  ];
+
 in
 {
   imports = [
@@ -147,6 +179,18 @@ in
           default = false;
           description = "Allow automatic reboot when boot.kernelParams change.";
         };
+      };
+
+      activationScripts = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        description = "Named rc scripts run at activation in name order: after the generation's binaries are bound, before its units start.";
+      };
+
+      activationContinueOnError = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Hooks whose failure does not stop the activation: boot.preActivationCommands, boot.postBootCommands or system.activationScripts/<name>.";
       };
 
       assertions = mkOption {
@@ -216,6 +260,8 @@ in
                   enable = config.system.autoUpgrade.enable;
                   allowReboot = config.system.autoUpgrade.allowReboot;
                 };
+                activationScripts = config.system.activationScripts;
+                activationContinueOnError = config.system.activationContinueOnError;
               };
 
               boot = {
@@ -252,6 +298,10 @@ in
                 disks = {
                   devices = config.boot.disks.devices;
                 };
+                preActivationCommands = config.boot.preActivationCommands;
+                postBootCommands = config.boot.postBootCommands;
+                kernelProfile = config.boot.kernelProfile;
+                service = config.boot.service;
               };
 
               environment = {
@@ -525,6 +575,6 @@ in
   config = {
     _module.args.pkgs = r9pkgs.pkgs;
 
-    system.assertions = packageAssertions;
+    system.assertions = packageAssertions ++ hookAssertions;
   };
 }

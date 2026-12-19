@@ -41,6 +41,9 @@ with the same `[E_*]` code.
 | `invalid-fossil-partition.nix` | `E_FOSSIL_MISSING_PARTITION` |
 | `invalid-dmz-mode.nix` | `E_DMZ_REQUIRES_SUBORDINATE_MODE` |
 | `invalid-argv-limit.nix` | `E_ARGV_LIMIT_128B` |
+| `valid-launch-base-hooks.nix` | The launch base's activation: every hook option set (LB-1) |
+| `invalid-hook-name.nix` | `E_HOOK_NAME` |
+| `invalid-hook-reference.nix` | `E_HOOK_REFERENCE` |
 
 ### Desktop customization (`services.desktop`, design §2)
 

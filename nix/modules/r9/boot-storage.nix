@@ -30,6 +30,11 @@ let
     then "virt"
     else "uefi";
 
+  defaultKernelProfile =
+    if config.system.arch == "aarch64" || config.system.arch == "arm64"
+    then "virt"
+    else "q35";
+
   isAbsolutePath = path: lib.hasPrefix "/" path;
 
   diskPartitionSubmodule = types.submodule {
@@ -194,6 +199,30 @@ in
         type = types.attrsOf (types.attrsOf diskPartitionSubmodule);
         default = { };
         description = "Declarative 8 KiB-aligned disk partition geometry.";
+      };
+
+      preActivationCommands = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "rc lines run once the root is mounted and the generation is known, before anything else the activation does.";
+      };
+
+      postBootCommands = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "rc lines run after the generation's units have started.";
+      };
+
+      kernelProfile = mkOption {
+        type = types.str;
+        default = defaultKernelProfile;
+        description = "The kernel profile the host builds for this node (an xtask kernel config name).";
+      };
+
+      service = mkOption {
+        type = types.enum [ "terminal" "cpu" ];
+        default = "terminal";
+        description = "What init(8) boots the node as: termrc or cpurc.";
       };
     };
 
