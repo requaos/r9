@@ -1,0 +1,123 @@
+#!/usr/bin/expect -f
+# gates/apex/clang-live-a64.expect — serial driver for the live native
+# clang/clang++ gate (Stage P3 / SELF-04).
+#
+# Boots the aarch64 virtshell kernel with the gate's disposable bootfs
+# overlay, mounts /tmp ramfs, runs /arm64/clang-gate/run.rc twice
+# consecutively (native clang/clang++ compile + link through native
+# rust-lld against vendor/apex + the Stage-0 C++17 sysroot, then execute
+# both binaries), asserts each round's markers and clean exit-0 wait
+# records, and fails fast on any kernel fault/panic marker.
+#
+# Required env: R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
+
+set timeout 600
+match_max -d 65536
+
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG} {
+    if {![info exists env($v)]} { puts stderr "clang-live-a64: \$$v unset"; exit 2 }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "2048M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "clang-live-a64-[pid]-[clock seconds]"}]
+exec rm -f $env(R9_SMOKE_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m $MEM -accel $ACCEL \
+    -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -nographic -name $TAG
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "clang-live-a64: stage ok — $name" }
+        timeout { puts stderr "clang-live-a64: TIMEOUT at stage: $name"; cleanup; exit 1 }
+        eof { puts stderr "clang-live-a64: qemu exited (EOF) at stage: $name"; cleanup; exit 1 }
+    }
+}
+expect_before {
+    -re {user fault[^\r\n]*[\r\n]} {
+        puts stderr "clang-live-a64: FAIL — [string trim $expect_out(0,string)]"
+        cleanup
+        exit 1
+    }
+    -re {clang-live: FAIL[^\r\n]*} {
+        puts stderr "clang-live-a64: FAIL — [string trim $expect_out(0,string)]"
+        cleanup
+        exit 1
+    }
+    -re {panicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|exited: "fault"|exited: "abort"|bad fd|bad user buffer} {
+        puts stderr "clang-live-a64: FAIL — kernel fault/panic marker on the wire"
+        cleanup
+        exit 1
+    }
+}
+stage banner {r9 from the Internet}
+stage paqfs {paqfs\.\.\.}
+stage prompt {% }
+send "/arm64/bin/ramfs -m /tmp\r"
+stage ramfs-mount {% }
+send "/arm64/bin/rc /arm64/clang-gate/run.rc\r"
+stage version {clang-live: version ok}
+stage c11-compiled {clang-live: c11 compiled}
+stage c11-linked {clang-live: c11 linked}
+stage c11-pass {clang-live-c11: PASS}
+stage c11-exit {process [0-9]+ exited: ""}
+stage c11-exitok {clang-live: c11 exit ok}
+stage cxx-compiled {clang-live: cxx17 compiled}
+stage cxx-linked {clang-live: cxx17 linked}
+stage cxx-pass {clang-live-cxx17: PASS}
+stage cxx-exit {process [0-9]+ exited: ""}
+stage cxx-exitok {clang-live: cxx17 exit ok}
+stage round1-done {clang-live: round done}
+stage prompt1 {% }
+send "/arm64/bin/rc /arm64/clang-gate/run.rc\r"
+stage version2 {clang-live: version ok}
+stage c11-compiled2 {clang-live: c11 compiled}
+stage c11-linked2 {clang-live: c11 linked}
+stage c11-pass2 {clang-live-c11: PASS}
+stage c11-exit2 {process [0-9]+ exited: ""}
+stage c11-exitok2 {clang-live: c11 exit ok}
+stage cxx-compiled2 {clang-live: cxx17 compiled}
+stage cxx-linked2 {clang-live: cxx17 linked}
+stage cxx-pass2 {clang-live-cxx17: PASS}
+stage cxx-exit2 {process [0-9]+ exited: ""}
+stage cxx-exitok2 {clang-live: cxx17 exit ok}
+stage round2-done {clang-live: round done}
+stage prompt2 {% }
+log_file
+set fh [open $env(R9_SMOKE_LOG) r]
+set whole [read $fh]
+close $fh
+if {[regexp -all {clang-live-c11: PASS} $whole] < 2} {
+    puts stderr "clang-live-a64: FAIL — C11 PASS marker not seen twice"
+    cleanup
+    exit 1
+}
+if {[regexp -all {clang-live-cxx17: PASS} $whole] < 2} {
+    puts stderr "clang-live-a64: FAIL — C++17 PASS marker not seen twice"
+    cleanup
+    exit 1
+}
+foreach bad {"user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "sync exception from EL1" {exited: "fault"} {exited: "abort"} "bad fd" \
+             "bad user buffer" "clang-live: FAIL"} {
+    if {[string match "*$bad*" $whole]} {
+        puts stderr "clang-live-a64: FAIL — whole-capture scan found '$bad'"
+        cleanup
+        exit 1
+    }
+}
+puts stderr "clang-live-a64: ALL STAGES PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL twice inside live r9"
+cleanup
+exit 0
