@@ -1,0 +1,153 @@
+#!/usr/bin/expect -f
+# gates/selfhost/r9-builds-r9-a64.expect — drives the Stage P5/SELF-06
+# r9-builds-r9 live gate on a persistent Fossil+Venti disk (#S).
+#
+# Phase 1 (R9_SELFHOST_PHASE=1): boot the baseline virtshell kernel and
+# boot-fossil initrd over the persistent Fossil image (+ R9VIDX01 index),
+# reach rc from Fossil, then run /arm64/selfhost-gate/build.rc, which
+# compiles the aarch64 kernel and core userland (boot, init, rc, rio,
+# fossilsrv) natively with the r9 toolchain, stages them in /selfhost-built
+# and snapshots.  QEMU is killed outright after the P5-BOOT1-DONE marker.
+#
+# Phase 2 (R9_SELFHOST_PHASE=2): boot the SELF-COMPILED kernel and
+# boot-fossil initrd over the repacked persistent Fossil image whose
+# /boot, /arm64/init, /arm64/bin/rc and /arm64/bin/rio are the self-compiled
+# binaries; run /arm64/selfhost-gate/check2.rc (exact SHA-1 identity of the
+# five self-compiled userland binaries, rio --version, and rio --stdio 9P
+# Tversion/Rversion handshake) and require P5-BOOT2-DONE.
+#
+# Required env:
+#   R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG R9_FOSSIL_DISK
+#   R9_FOSSIL_INDEX_DISK R9_SELFHOST_PHASE
+# Optional env:
+#   R9_QEMU (default qemu-system-aarch64)
+#   R9_MACHINE R9_CPU R9_ACCEL R9_MEM R9_SMP R9_RUN_TAG
+#
+# usage: gates/selfhost/r9-builds-r9-a64.sh
+
+set timeout 2400
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG R9_FOSSIL_DISK R9_FOSSIL_INDEX_DISK R9_SELFHOST_PHASE} {
+    if {![info exists env($v)]} {
+        puts stderr "r9-builds-r9-a64: \$$v unset — run via gates/selfhost/r9-builds-r9-a64.sh"
+        exit 2
+    }
+}
+set phase $env(R9_SELFHOST_PHASE)
+if {$phase ni {1 2}} {
+    puts stderr "r9-builds-r9-a64: R9_SELFHOST_PHASE=$phase: want 1 or 2"
+    exit 2
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "hvf"}]
+set R9_SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set R9_MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "4096M"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9sh-a64-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $R9_SMP -m $R9_MEM \
+    -accel $R9_ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -drive file=$env(R9_FOSSIL_DISK),format=raw,if=none,id=sd0,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 \
+    -drive file=$env(R9_FOSSIL_INDEX_DISK),format=raw,if=none,id=sd1,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd1,addr=0x4 \
+    -nographic -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "r9-builds-r9-a64: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+set bad {(?:KERNEL PANIC|KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|P5-[A-Za-z0-9_-]+-FAIL|rc: [^\r\n]*syntax error)}
+
+proc stage {name re} {
+    global bad
+    expect {
+        -re $re { puts stderr "r9-builds-r9-a64: stage ok — $name" }
+        -re $bad { fail $name "fatal marker before the stage (the capture has the line)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc stage_fossil {name} {
+    global bad
+    expect {
+        -re {fossil\.\.\.} { puts stderr "r9-builds-r9-a64: stage ok — $name" }
+        -re {paqfs\.\.\.} { fail $name "paqfs... appeared — booted from the initrd, not Fossil root" }
+        -re $bad { fail $name "fatal marker before the stage (the capture has the line)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc at_prompt {name} { stage $name {\r*\n(?=% )} }
+
+stage banner {r9 from the Internet}
+stage_fossil fossil-banner
+stage version {version\.\.\.}
+at_prompt prompt
+
+if {$phase == 1} {
+    send -- "/arm64/bin/rc /arm64/selfhost-gate/build.rc\r"
+    expect {
+        -re {P5-BOOT1-DONE} { puts stderr "r9-builds-r9-a64: stage ok — boot1 native build + snapshot" }
+        -re $bad { fail boot1 "fatal marker during native build" }
+        eof     { fail boot1 "qemu exited early during native build" }
+        timeout { fail boot1 "timed out during native build" }
+    }
+    # Hard kill: the guest snapshot must be on the host image.
+    cleanup
+    log_file
+    exit 0
+}
+
+send -- "/arm64/bin/rc /arm64/selfhost-gate/check2.rc\r"
+expect {
+    -re {P5-BOOT2-DONE} { puts stderr "r9-builds-r9-a64: stage ok — boot2 self-compiled system" }
+    -re $bad { fail boot2 "fatal marker during boot2 verification" }
+    eof     { fail boot2 "qemu exited early during boot2 verification" }
+    timeout { fail boot2 "timed out during boot2 verification" }
+}
+cleanup
+log_file
+set f [open $env(R9_SMOKE_LOG) r]
+fconfigure $f -translation binary
+set whole [read $f]
+close $f
+if {[regexp -- {paqfs\.\.\.} $whole]} {
+    fail "whole-capture" "paqfs... appears in the capture"
+}
+foreach marker {P5-BOOT2-CHECK P5-SHA-boot-OK P5-SHA-fossilsrv-OK P5-SHA-init-OK P5-SHA-rc-OK P5-SHA-rio-OK P5-RIO-VERSION-OK P5-RIO-STDIO-OK P5-BOOT2-DONE} {
+    if {![string match "*$marker*" $whole]} {
+        fail "whole-capture" "missing marker $marker"
+    }
+}
+if {[regexp -- {P5-[A-Za-z0-9_-]+-FAIL} $whole]} {
+    fail "whole-capture" "a FAIL marker appears in the capture"
+}
+puts stderr "r9-builds-r9-a64: ALL STAGES PASS — self-compiled kernel + boot/init/rc/rio/fossilsrv booted from persistent Fossil to rio"
+puts "R9-BUILDS-R9-PASS"
+exit 0
