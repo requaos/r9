@@ -3,7 +3,7 @@
 * **Status:** plan, written 2026-12-19 on the x86_64 KVM host at `main` `c706c895`, at the owner's word: "Given that the foundation is already-in-place for it, I'd like to do T8 on my aarch64 agent host in parallel, so before we go any further please write a plan in docs that states our current phase 14 state and where the aarch64 host can begin to ensure both x86_64 and aarch64 hosts converge at the end with both architectures booting to a GL rio desktop with a full compliment of programs." Accepted by the owner on its report the same day ("yep, get it into main, commit the plan and it's records to main as well, then push main") and committed to `main` with its records. Nothing of T6, T7 or T8 is begun on either host.
 * **Who executes where.** The aarch64 host — the Mac of the records, `darwin-aarch64` on Apple Silicon, where 14-01 was executed (`/Users/neilskinner/code/r9-phase14`) — takes **T8**. The x86_64 host — Linux under KVM, where the GL device has been measured — takes **the launcher half of wave LB-3, T6 and T7**. The split is §3; where the two meet is §6. If the aarch64 host is a Linux machine instead, everything below holds and only the display and accelerator lines change — say so in the log (§9).
 * **Baseline:** `main` `e04d6503` — `c706c895`, the landing; `07586096`, another line's catalog work (§2.1); and `e04d6503`, the one-line fix §7's gap 8 names. Every fact below was read on `c706c895`, and again on `07586096` where that commit reaches. **The tracker:** `.planning/phases/14-guide-phase-7-graphics/14-02-PLAN.md` — its task table (T1…T8), its evidence log, and its decisions D-01…D-24; D-25…D-33 are in its "The fourth direction". **The base it stands on:** `docs/launch-base/README.md`.
-* **Decisions:** D-25 and D-26 are taken (the owner's words, recorded in the tracker's "The fourth direction"). D-27…D-33 are the owner's, each with a recommendation in §8; the plan proceeds on the recommendation until the owner says otherwise, and a task that depends on one says so.
+* **Decisions:** D-25…D-33 are all taken (D-25 and D-26 on the plan's report; D-27…D-33 decided by the owner on 2026-12-19, recorded in §8 and `.planning/phases/14-guide-phase-7-graphics/14-02-PLAN.md` "The fourth direction").
 
 ## 1. Where Phase 14 stands
 
@@ -59,7 +59,7 @@ The arm64 desktop manifest as it stands is the set (D-08): `xtask/manifests/arm6
 
 On the store a generation writes one file per catalog bin, so every name must be one. On `c706c895` 55 were and 41 were not. `07586096` made twenty of them bins — `ls wc echo`, the fourteen remaining `guitools` aliases, `sam`'s `aux/samterm`, `cpusrv`'s `cpu` and `import` — so on `main` **75 are and 21 are not**: the 18 of `games` (`4s 5s ana blabs catclock festoon juggle jukebox jukefs life mahjongg memo mp3dec mp3enc playlistfs sokoban sudoku xs`), `factotum`'s `session`, `guitools` itself, and `ipconfig` — the catalog has it at `/<objtype>/bin/ip/ipconfig`, the manifest at `/arm64/bin/ipconfig`. (The 14-02 plan said "40"; its own list sums to 41.) Phase 20's additions, `r9-starship` and the modern `rc`, are in both the manifest and the catalog.
 
-**Not in the first convergence, said here so it is found now and not later**: fonts beyond `rio`'s builtin face, and wallpapers, through the store (§7, gap 1 — D-29); the GPUI compositor; the full HVF series; LB-2 and LB-4.
+**Not in the first convergence, said here so it is found now and not later**: the GPUI compositor; the full HVF series; LB-2 and LB-4. *(Update 2026-12-19, **D-29**: store-delivered fonts and wallpapers — `r9-fonts`, `r9-nerd-fonts`, `r9-wallpapers` published and realized by `pkg-publish` and `r9-rebuild` — ARE required before S-C.)*
 
 ## 3. The split and the contracts
 
@@ -205,21 +205,21 @@ Whichever is ready lands first, one branch at a time, each rebased onto `main` b
 7. **T3's points, still T7's**: the hook's behaviour at the client's next flush; the selftest's patterns stay on the display until something flushes over them — whether the desktop's first flush clears them is T6's to see; aarch64's display evidence by marker only, which T8.2 may lift.
 8. **The architecture crates' test targets are compiled under almost no cfg set.** CI runs the `x86_64` crate's default leg on x86_64 and the `aarch64` crate's default and virtshell legs on arm64; nothing builds a desktop or gpu cfg set in test mode. Two defects were found here on 2026-12-19, after CI's `test-aarch64-host` went red on `main` `c706c895`: (a) the landing broke the `aarch64` crate's virtshell leg — `gpu_bar_at` is built under `any(test, dev_gpu)` and read `GPU_BAR_OFFSET`, built under `dev_gpu` alone — so `cargo xtask test` fails to compile on every aarch64 host, the Mac included; the fix is one attribute line, `e04d6503` on `main`, verified here under `qemu-aarch64` (188, 216 and 216 tests green twice; the loaded kernel image byte-identical); (b) `main`'s own, in no CI leg and at least since 2026-12-14: the `x86_64` crate's tests do not compile under a q35 cfg set that has `dev_exec` and `dev_ether`, the desktop's among them — `netgate.rs`'s tests call `cpu::sti()`, which `8bde1b9c` made `not(dev_exec)`, and `main.rs` calls `start_aps_and_self_check()`, which is `cfg(not(test))`. Unfixed. On the x86_64 host both crates' legs are built and run by `target/ap-debug/a64-host/a64-host-tests.sh` and `x64-host-tests.sh` (not tracked; the toolchain, the cross linker and the emulator they need are in the store).
 
-## 8. Decisions — the owner's
+## 8. Decisions — the owner's (RESOLVED 2026-12-19)
 
-Recorded as D-25…D-33 in `.planning/phases/14-guide-phase-7-graphics/14-02-PLAN.md`, "The fourth direction".
+Recorded as D-25…D-33 in `.planning/phases/14-guide-phase-7-graphics/14-02-PLAN.md`, "The fourth direction". All nine decisions are taken.
 
-| # | Decision | Recommendation |
+| # | Decision | Owner decision (2026-12-19) |
 |---|---|---|
-| **D-25** | T8 on the aarch64 host, in parallel, from `main` after the landing — *taken, the owner's word* | — |
-| **D-26** | The split of §3: the aarch64 host owns the desktop's content and `r9Image`; the x86_64 host owns the launcher half, T6 and T7 — *taken on this plan's report: the owner's "yep" answered its three asks* | as written: the reference architecture defines what the desktop is; the host with the GL device builds how it is launched |
-| D-27 | Where T6 starts: with wave 3 (the plan's T6 cell and D-19) or after the family's move (`wave-4-the-family-moves.md` step 8) | with wave 3; step 8 then keeps the arm64 symmetry alone |
-| D-28 | Does the amd64 mirror carry Phase 20's additions (`r9-starship`, the modern `rc`)? | yes — mirror the manifest as it is |
-| D-29 | Are fonts and wallpapers through the store part of "the full complement"? | not in the first convergence; a tree published and realized is a small wave after S-C |
-| D-30 | Where aarch64's GL display evidence is taken | the Mac, if T8.2 shows the device and a capture; else the x86_64 host under TCG for the GL legs, and the Mac for the desktop on the 2D device |
-| D-31 | Is GFX-05 required on aarch64 at convergence? | x86_64 at convergence; aarch64's leg follows T8.2's answer — the requirement says "on QEMU", and D-03 says "the same evidence bar" |
-| D-32 | A CI leg for the desktop | after S-C: one TCG leg per architecture on the 2D device (the boot to `rio`, and the rules that need no display); a GL leg only where a runner has the device |
-| D-33 | The desktop's daemons (`plumber`, `cpusrv`, `crlsync`) under the supervisor | T8.4's second step, after the first root-disk boot; a switch never touches `rio` |
+| **D-25** | T8 on the aarch64 host, in parallel, from `main` after the landing | **Taken** — execute T8 on the aarch64 host in parallel |
+| **D-26** | The split of §3: aarch64 owns desktop content + `r9Image`; x86_64 owns launcher half, T6 and T7 | **Taken** — split as written in §3 |
+| **D-27** | Where T6 starts: with wave 3 (after S-A) or after wave 4 step 8 | **With wave 3** (right after S-A); wave 4 step 8 keeps arm64 symmetry alone |
+| **D-28** | Does the amd64 mirror carry Phase 20's additions (`r9-starship`, modern `rc`)? | **Yes** — mirror the arm64 desktop manifest as it is, with `r9-starship` and modern `rc` |
+| **D-29** | Are store-delivered fonts and wallpapers part of "the full complement"? | **Require before S-C** — implement full source-tree publication and realization (`r9-fonts`, `r9-nerd-fonts`, `r9-wallpapers`) in `pkg-publish` and `r9-rebuild` before convergence (S-C) |
+| **D-30** | Where aarch64's GL display evidence is taken | **Mac if T8.2 works, else x86_64 TCG** (and Mac for 2D desktop evidence) |
+| **D-31** | Is GFX-05 required on aarch64 at convergence? | **x86_64 at convergence; aarch64 per T8.2's answer** |
+| **D-32** | A CI leg for the desktop | **Manual only, no CI leg** — keep desktop gates manual/local only; do not add desktop jobs to CI |
+| **D-33** | The desktop's daemons (`plumber`, `cpusrv`, `crlsync`) under the supervisor | **Keep in `termrc` session first**, then move under the resident supervisor in T8.4's second step (`rio` remains session-owned and untouched by switches) |
 
 ## 9. T8's log — filled in on the aarch64 host
 
