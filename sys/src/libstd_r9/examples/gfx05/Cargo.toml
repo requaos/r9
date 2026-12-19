@@ -1,0 +1,20 @@
+[package]
+name = "gfx05"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "GFX-05: a triangle the host renders through Venus, drawn into a rio window"
+
+# Standalone workspace, never a kernel workspace member; the r9 ELF builds via
+# `cargo xtask std --arch <arch> --program gfx05`.  Host tests run with
+# `cargo test --manifest-path sys/src/libstd_r9/examples/gfx05/Cargo.toml`.
+[workspace]
+
+[dependencies]
+r9-venus = { path = "../../../lib/r9-venus" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
