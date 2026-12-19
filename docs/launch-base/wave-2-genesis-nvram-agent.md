@@ -2,15 +2,15 @@
 
 * **Worktree / branch:** `../wt-lb2` / `feat/launch-base-genesis` (from `main` after `LB-1` lands)
 * **Exclusive scope:** `sys/src/libstd_r9/examples/r9-rebuild/src/{lib,nvram}.rs`, the new `r9-rebuild/src/{bootstrap,agent}.rs` and their tests, `examples/factotum/src/**` (the ctl grammars only), `examples/inst/**` (its `install` call), `examples/fossilsrv/src/**` (the lease grant), `port/src/devcons.rs` (the platform seed, `#c` only), the `/rc/bin/{cpurc,termrc}` fixtures, the two new gates' scripts and drivers.
-* **Depends on:** `LB-1`, and the owner's per-point decisions of `D-20` (below). Runs in parallel with `LB-3`.
+* **Depends on:** `LB-1` (landed). `D-20` (all 22 points), the `/dev/platformseed` feed, and the `activation.rs` `deny(unsafe_code)` sign-off were decided by the owner on 2026-12-19 (see appendix below). Runs in parallel with `LB-3`.
 
 ## Hard rules
-- **Kernel bytes at two named places, both in this series by the owner's word ("Build both", 2026-12-18):** `/dev/platformseed`, a new file of `#c` (`port/src/devcons.rs`), and the lease a client is granted for `/n/dom/…` — whether that second one is a kernel byte is what Task 1.2's pin decides. Each follows the owner's kernel rules (README §4, rule 3).
-- **`D-20` — the 22 points where the design and the code disagree are the owner's, one by one.** Before this wave starts, the 22 are put to the owner with a recommendation each; the appendix below is the list. `LB-1` decides only the points its own tasks name.
+- **Kernel bytes at three named places, each in this series by the owner's word (2026-12-18 & 2026-12-19):** `/dev/platformseed`, a new file of `#c` (`port/src/devcons.rs`, fed by `virtio-rng` under QEMU and SMBIOS on real hardware), the lease a client is granted for `/n/dom/…` — whether that one is a kernel byte is what Task 1.2's pin decides — and `/proc/<pid>/notepg` `term` handling (`D-20` #14). Each follows the owner's kernel rules (README §4, rule 3).
+- **`D-20` — resolved (2026-12-19):** all 22 points are decided in the appendix below. Notable code changes from LB-1: `#11` default `--config` to `/cfg/r9/configuration.nix` on all 5 config-taking subcommands (`check`, `build`, `switch`, `install`, `test`); `#14` build `/proc/<pid>/notepg` `term` stop handling now; `#19` implement `agent --watch <path>`; `#21` implement `unlock-ca [--nvram]`. At the series' close the design document is brought into line with these 22 decisions.
 - **`inst`'s call does not change**: `install --config <stage>/configuration.nix --yes` (`examples/inst/src/wizard.rs:1023-1041`), its argv ceiling-checked.
 - **The lockout rule of the design (§6.2):** the agent activates through `test --revert-after 60` and `confirm`, never through an unconditional `switch`.
 - **Verify before building.** Three things the design assumes are UNVERIFIED in the tree; each is Task 1's pins before any of it is used.
-- `#![forbid(unsafe_code)]` everywhere. No AI attribution in commits. No push without the owner's word.
+- `#![forbid(unsafe_code)]` everywhere (with the owner's 2026-12-19 sign-off for `r9-rebuild`'s `#![deny(unsafe_code)]` + two `#[allow(unsafe_code)]` `std::os::r9::fork` calls in `activation.rs`). No AI attribution in commits. No push without the owner's word.
 
 ## Read first (context budget ~50k tokens)
 1. `docs/r9-rebuild-cmd-design.md` §1 (13–53), §3 (86–586), §6 (1692–1792), §7's `boot-activate` and `unlock-ca` (1905–1961).
@@ -31,7 +31,7 @@
 1. `harden_process_memory` over the kernel's `noswap` and `private` verbs.
 2. `prompt_console_passphrase`: `/dev/cons` with `/dev/consctl` set to `rawon` (`port/src/devcons.rs:34-36,104`; factotum prompts the same way, `factotum/src/main.rs:294-311`).
 3. `unlock_nvram_into_factotum(partition, kind, secret)`: the built unseal, then the `key` lines of Task 1 into `<mtpt>/factotum/ctl`.
-4. `read_boot_unlock_secret`: the console passphrase, or — under the `platform-seed` policy — the seed from `/dev/platformseed`. That file does not exist (`port/src` has no such file) and is **built in this series** by the owner's word ("Build both"): a new file of `#c` in `port/src/devcons.rs`. **What feeds the seed is the owner's venue question, asked before this task starts.** Until it is answered, `passphrase`, `ephemeral` and `dual-operator` proceed.
+4. `read_boot_unlock_secret`: the console passphrase, or — under the `platform-seed` policy — the seed from `/dev/platformseed`. That file does not exist (`port/src` has no such file) and is **built in this series** by the owner's word ("Build both"): a new file of `#c` in `port/src/devcons.rs`. **Owner decision (2026-12-19): fed by `virtio-rng` under QEMU, and SMBIOS when moving to real hardware.**
 5. `boot-activate --nvram <partition>` runs it before the supervisor; `unlock-ca [--nvram]` is the operator's sub-ca vault.
 6. The design's `crypto::DefaultAeadPrimitives` and `ScrubBytes` do not exist; the code's `crypto::key::{Key, KeyCapability}` with `zeroize` is what is used (`nvram.rs:17-20`).
 
@@ -74,30 +74,30 @@ nix flake check --no-build
 
 ---
 
-## Appendix — where the design and the code disagree
-**`D-20`: each of these is the owner's decision, one by one, before this wave starts** — brought with a recommendation each. A wave's own task names the points it already decides (the right-hand column); the rest wait for the owner. At the series' close the design document is brought into line with what was decided.
+## Appendix — where the design and the code disagree (`D-20`, RESOLVED 2026-12-19)
+All 22 points were decided by the owner on 2026-12-19. At the series' close `docs/r9-rebuild-cmd-design.md` is brought into line with these decisions.
 
-| # | Point | Design | Code as built |
-|---|---|---|---|
-| 1 | CLI | 10 subcommands, `--config` (D:2087) | 8 commands, 12 flags, unknown flags rejected (`lib.rs:27-174`); Tasks 2–5 of both waves add the rest |
-| 2 | `check` | `arch={:?}` (D:1843) | `arch=<str> … units=N` (`lib.rs:291`) |
-| 3 | staging line | `Staged boot generation …` (D:1857) | `Staged … digest= units=` + the initrd line (`lib.rs:307`) |
-| 4 | switch reply | `OK gen= kept= stopped= started=` (D:1506) | adds `reloaded=`, the desktop notes, `APPLIED`, `STATUS` (`lib.rs:330-363`) |
-| 5 | manifest header | 4 fields (D:616) or 5 (D:1111) | 9 required fields (`generation.rs:937,1038`) |
-| 6 | manifest args | split on `\|` (D:1157) | escaped and validated (`generation.rs:1193`) |
-| 7 | `STATUS` | `testing(revert_to=,rem=Ns)` (D:1590) | `revert_to, deadline, remaining, session=` (`supervisor.rs:355`) |
-| 8 | watchdog | default 120 s, clamp 5…3600 (D:50,1558) | `MAX_WATCHDOG_SECS` only (`supervisor.rs:14`); LB-1 Task 2 adds the clamp |
-| 9 | crypto types | `DefaultAeadPrimitives`, `ScrubBytes` | `KeyCapability` + `Zeroizing` (`nvram.rs:17-20`) |
-| 10 | dependencies | `r9-nixcfg`, `crypto`, `blake3` (D:78-82) | `r9-desktop-config`, `r9-nixcfg`, `r9-pkgstore`, `crypto`, `zeroize` |
-| 11 | `--config` default | `/cfg/r9/configuration.nix` (D:1818) | mandatory (`lib.rs:142`); LB-1 Task 2 adds the default |
-| 12 | rollback line | `Rolled back: {reply}` (D:1900) | `Rolled back to gen-NNNN kept=…` (`lib.rs:401`) |
-| 13 | daemon argv | `/bin/venti/venti -c -a`, `/bin/fossil/fossil -c` (D:771,828) | `/bin/ventisrv --dev --index --listen`, `/bin/fossilsrv --dev --ctl --listen` (`generation.rs:271,336`) |
-| 14 | stop | `/proc/<pid>/notepg` `term` (D:1622) | `Child::kill()` (`supervisor.rs:714-720`) |
-| 15 | supervisor type | `SupervisorState` (D:1352) or `SupervisorDaemon` (D:1449) | generic `SupervisorState<B>` (`supervisor.rs:380`) |
-| 16 | `test` | never persists the pointer (D:1879) | no `test`; `switch` always promotes (`lib.rs:328`); LB-1 Task 2 |
-| 17 | apply | always through `/srv/r9-sup.ctl` | in-process `--apply` with `seeded` adoption (`lib.rs:345`) |
-| 18 | classes | — | `reloaded` and session-owned `rio` are the code's own (`supervisor.rs:88-96`) |
-| 19 | `r9-cfg-agent` | `agent` subcommand | the unit is emitted; the subcommand is absent (`generation.rs:780`); LB-2 Task 4 |
-| 20 | `install --yes` | used by `bootrc` (D:2102), never specified | errors without `--yes` (`lib.rs:367`) |
-| 21 | `unlock-ca` output | its line (D:1959) | the subcommand is absent; LB-2 Task 2 |
-| 22 | supervisor errors | `ERR ` reply strings (D:1571,1682) | typed `SupervisorError`, never formatted (`LB-1` Task 1 formats it) |
+| # | Point | Design | Code as built | Owner decision (2026-12-19) |
+|---|---|---|---|---|
+| 1 | CLI | 10 subcommands, `--config` (D:2087) | 12 commands, strict unknown-flag rejection (`lib.rs`); LB-2 adds `agent` & `unlock-ca` | **Keep code + add `agent` & `unlock-ca` in LB-2**; update design |
+| 2 | `check` | `arch={:?}` (D:1843) | `arch=<str> … units=N` (`lib.rs`) | **Keep code format**; update design |
+| 3 | staging line | `Staged boot generation …` (D:1857) | `Staged gen-NNNN digest=… units=N` + initrd line (`lib.rs`) | **Keep code format**; update design |
+| 4 | switch reply | `OK gen= kept= stopped= started=` (D:1506) | adds `reloaded=`, desktop notes, `APPLIED`, `STATUS` (`lib.rs`) | **Keep code format**; update design |
+| 5 | manifest header | 4 fields (D:616) or 5 (D:1111) | 9 required fields (`generation.rs`) | **Keep 9-field header**; update design |
+| 6 | manifest args | split on `\|` (D:1157) | escaped and validated (`generation.rs`) | **Keep escaped codec**; update design |
+| 7 | `STATUS` | `testing(revert_to=,rem=Ns)` (D:1590) | `revert_to, deadline, remaining, session=` (`supervisor.rs`) | **Keep code format**; update design |
+| 8 | watchdog | default 120 s, clamp 5…3600 (D:50,1558) | LB-1 implemented `DEFAULT=120s`, clamp `5..=3600` (`supervisor.rs`) | **Keep `5..=3600` / `120s`** (matches design) |
+| 9 | crypto types | `DefaultAeadPrimitives`, `ScrubBytes` | `KeyCapability` + `Zeroizing` (`nvram.rs`) | **Keep `KeyCapability` + `Zeroizing`**; update design |
+| 10 | dependencies | `r9-nixcfg`, `crypto`, `blake3` (D:78-82) | `r9-desktop-config`, `r9-nixcfg`, `r9-pkgstore`, `crypto`, `zeroize`, `init` | **Keep code dependencies**; update design |
+| 11 | `--config` default | `/cfg/r9/configuration.nix` (D:1818) | LB-1 defaulted only `test`; others required `--config` | **Default `--config` to `/cfg/r9/configuration.nix` on all 5 commands** (`check`, `build`, `switch`, `install`, `test`) in LB-2 |
+| 12 | rollback line | `Rolled back: {reply}` (D:1900) | `Rolled back to gen-NNNN kept=…` (`lib.rs`) | **Keep code format**; update design |
+| 13 | daemon argv | `/bin/venti/venti -c -a`, `/bin/fossil/fossil -c` (D:771,828) | `/bin/ventisrv --dev --index --listen`, `/bin/fossilsrv --dev --ctl --listen` (`generation.rs`) | **Keep `ventisrv`/`fossilsrv`**; update design |
+| 14 | stop | `/proc/<pid>/notepg` `term` (D:1622) | `Child::kill()` (`supervisor.rs`) | **Build `/proc/<pid>/notepg` `term` handling now** (in LB-2) and wire supervisor stop to it |
+| 15 | supervisor type | `SupervisorState` (D:1352) or `SupervisorDaemon` (D:1449) | generic `SupervisorState<L>` (`supervisor.rs`) | **Keep generic `SupervisorState<L>`**; update design |
+| 16 | `test` | never persists the pointer (D:1879) | LB-1 implemented `test` without promoting `current` until `confirm` | **Keep `test`/`switch` split** (matches design) |
+| 17 | apply | always through `/srv/r9-sup.ctl` | resident `/srv/r9-sup.ctl` when posted + in-process `--apply` fallback | **Keep resident-first + `--apply` fallback**; update design |
+| 18 | classes | — | `reloaded` and session-owned `rio` (`session_pending`) (`supervisor.rs`) | **Keep `reloaded` + `session_pending`**; update design |
+| 19 | `r9-cfg-agent` | `agent` subcommand | unit emitted; subcommand absent (`generation.rs`) | **Implement `agent --watch <path>` in LB-2 Task 4** |
+| 20 | `install --yes` | used by `bootrc` (D:2102), never specified | errors without `--yes` (`lib.rs`) | **Keep `--yes` required on `install`**; update design |
+| 21 | `unlock-ca` output | its line (D:1959) | subcommand absent | **Implement `unlock-ca [--nvram]` in LB-2 Task 2** |
+| 22 | supervisor errors | `ERR ` reply strings (D:1571,1682) | LB-1 formats `SupervisorError` as `ERR {error}` (`supervisor.rs`) | **Keep `ERR <reason>`** (matches design) |
