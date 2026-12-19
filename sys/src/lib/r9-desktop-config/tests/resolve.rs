@@ -80,6 +80,7 @@ fn default_resolved_is_classic() {
             antialias: false
         }
     );
+    assert!(d.true_color);
     assert!(d.input.bindings.is_empty());
     assert_eq!((d.input.chord_window_ms, d.input.chord_slop_px), (55, 4));
     assert_eq!(d.input.lines_per_step, ScrollStep::Lines(1));
@@ -248,4 +249,32 @@ fn font_input_and_window_settings() {
     assert_eq!((d.input.chord_window_ms, d.input.chord_slop_px), (0, 32));
     assert_eq!(d.input.lines_per_step, ScrollStep::Page);
     assert!(d.input.invert && !d.input.follows_pointer && !d.input.wheel_enable);
+}
+
+#[test]
+fn ttf_font_and_true_color_resolve() {
+    let d = resolved_with(|r| {
+        r.font_source = "ttf".into();
+        r.font_path = Some("/lib/font/mono.ttf".into());
+        r.font_fallback_paths = vec!["/lib/font/symbols.ttf".into(), "/lib/font/emoji.otf".into()];
+        r.font_size = 16;
+        r.font_weight = "bold".into();
+        r.font_antialias = true;
+        r.true_color = false;
+    });
+    assert_eq!(
+        d.font,
+        FontSpec::Ttf {
+            path: "/lib/font/mono.ttf".into(),
+            fallback_paths: vec!["/lib/font/symbols.ttf".into(), "/lib/font/emoji.otf".into()],
+            scale: 2,
+            size: 16,
+            line_spacing: 2,
+            padding: 6,
+            weight: FontWeight::Bold,
+            antialias: true,
+        }
+    );
+    assert!(!d.true_color);
+    assert!(resolved_with(|r| r.true_color = true).true_color);
 }

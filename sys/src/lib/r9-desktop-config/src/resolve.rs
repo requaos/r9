@@ -77,6 +77,16 @@ pub enum FontSpec {
         weight: FontWeight,
         antialias: bool,
     },
+    Ttf {
+        path: String,
+        fallback_paths: Vec<String>,
+        scale: u32,
+        size: u32,
+        line_spacing: u32,
+        padding: u32,
+        weight: FontWeight,
+        antialias: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +113,7 @@ pub struct ResolvedDesktop {
     pub opacity_unfocused: u8,
     pub wallpaper: Option<WallpaperSpec>,
     pub font: FontSpec,
+    pub true_color: bool,
     pub input: InputSpec,
 }
 
@@ -150,6 +161,16 @@ pub fn resolve(settings: &DesktopSettings) -> ResolvedDesktop {
             weight: f.weight,
             antialias: f.antialias,
         },
+        (FontSource::Ttf, Some(path)) => FontSpec::Ttf {
+            path: path.clone(),
+            fallback_paths: f.fallback_paths.clone(),
+            scale: f.scale,
+            size: f.size,
+            line_spacing: f.line_spacing,
+            padding: f.padding,
+            weight: f.weight,
+            antialias: f.antialias,
+        },
         _ => FontSpec::Builtin {
             scale: f.scale,
             size: f.size,
@@ -171,6 +192,7 @@ pub fn resolve(settings: &DesktopSettings) -> ResolvedDesktop {
             fit: settings.background.fit.resolved(),
         }),
         font,
+        true_color: settings.shell.true_color,
         input: InputSpec {
             bindings: settings.mouse.bindings.clone(),
             chord_window_ms: settings.mouse.chord_window_ms,

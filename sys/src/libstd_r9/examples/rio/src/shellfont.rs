@@ -149,6 +149,11 @@ impl ShellFont {
                 let font = Self::build(None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
                 (font, None)
             }
+            FontSpec::Ttf { path, scale, size, line_spacing, padding, weight, antialias, .. } => {
+                let _ = path;
+                let font = Self::build(None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
+                (font, None)
+            }
             FontSpec::Plan9 { path, scale, size, line_spacing, padding, weight, antialias } => {
                 let fail = |reason: String| FontDiagnostic { path: path.clone(), reason };
                 let face = FontFace::load(path, source, FontLoadOptions::default())

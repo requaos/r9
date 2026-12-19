@@ -36,6 +36,10 @@ pub struct RawDesktopSettings {
     pub font_source: String,
     pub font_family: String,
     pub font_path: Option<String>,
+    #[cfg(feature = "shell-ext")]
+    pub font_fallback_paths: Vec<String>,
+    #[cfg(feature = "shell-ext")]
+    pub true_color: bool,
     pub font_scale: i64,
     pub font_size: i64,
     pub font_line_spacing: i64,
@@ -72,6 +76,10 @@ impl Default for RawDesktopSettings {
             font_source: "builtin".into(),
             font_family: "mono".into(),
             font_path: None,
+            #[cfg(feature = "shell-ext")]
+            font_fallback_paths: Vec::new(),
+            #[cfg(feature = "shell-ext")]
+            true_color: true,
             font_scale: 2,
             font_size: 0,
             font_line_spacing: 2,
@@ -164,6 +172,7 @@ impl Preset {
 pub enum FontSource {
     Builtin,
     Plan9,
+    Ttf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -224,6 +233,7 @@ pub struct ShellFont {
     /// Always `"mono"` in v1.
     pub family: String,
     pub path: Option<String>,
+    pub fallback_paths: Vec<String>,
     pub scale: u32,
     /// 0 = scaled native height.
     pub size: u32,
@@ -236,6 +246,7 @@ pub struct ShellFont {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
     pub font: ShellFont,
+    pub true_color: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,6 +306,10 @@ impl DesktopSettings {
             font_source: font.source.as_str().into(),
             font_family: font.family.clone(),
             font_path: font.path.clone(),
+            #[cfg(feature = "shell-ext")]
+            font_fallback_paths: font.fallback_paths.clone(),
+            #[cfg(feature = "shell-ext")]
+            true_color: self.shell.true_color,
             font_scale: font.scale.into(),
             font_size: font.size.into(),
             font_line_spacing: font.line_spacing.into(),
@@ -321,6 +336,7 @@ impl FontSource {
         match self {
             FontSource::Builtin => "builtin",
             FontSource::Plan9 => "plan9",
+            FontSource::Ttf => "ttf",
         }
     }
 }
@@ -379,6 +395,28 @@ fn guest_path(p: &str, path: &str) -> Result<(), DesktopError> {
     }
 }
 
+pub(crate) fn validate_fallback_paths(paths: &[String]) -> Result<(), DesktopError> {
+    if paths.len() > 8 {
+        return Err(fail(
+            ErrorCode::Path,
+            "shell.font.fallbackPaths",
+            format!("{} fallback paths exceeds 8", paths.len()),
+        ));
+    }
+    for (i, p) in paths.iter().enumerate() {
+        let path = format!("shell.font.fallbackPaths[{i}]");
+        guest_path(p, &path)?;
+        if !(p.ends_with(".ttf") || p.ends_with(".otf")) {
+            return Err(fail(
+                ErrorCode::Path,
+                &path,
+                format!("{p:?} does not end with .ttf or .otf"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// First-failure validation in the order documented in `CONTRACT.md`.
 pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopError> {
     use ErrorCode as E;
@@ -415,6 +453,7 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
     let source = match raw.font_source.as_str() {
         "builtin" => FontSource::Builtin,
         "plan9" => FontSource::Plan9,
+        "ttf" => FontSource::Ttf,
         other => {
             return Err(fail(
                 E::FontSource,
@@ -448,11 +487,46 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
                 "plan9 font requires a path".into(),
             ));
         }
+        (FontSource::Ttf, None) => {
+            return Err(fail(
+                E::FontSource,
+                "shell.font.path",
+                "ttf font requires a path".into(),
+            ));
+        }
         (FontSource::Plan9, Some(p)) if !p.ends_with(".font") => {
             return Err(fail(E::Path, "shell.font.path", format!("{p:?} does not end with .font")));
         }
+        (FontSource::Ttf, Some(p)) if !(p.ends_with(".ttf") || p.ends_with(".otf")) => {
+            return Err(fail(
+                E::Path,
+                "shell.font.path",
+                format!("{p:?} does not end with .ttf or .otf"),
+            ));
+        }
         _ => {}
     }
+    let fallback_paths: Vec<String> = {
+        #[cfg(feature = "shell-ext")]
+        {
+            raw.font_fallback_paths.clone()
+        }
+        #[cfg(not(feature = "shell-ext"))]
+        {
+            Vec::new()
+        }
+    };
+    validate_fallback_paths(&fallback_paths)?;
+    let true_color = {
+        #[cfg(feature = "shell-ext")]
+        {
+            raw.true_color
+        }
+        #[cfg(not(feature = "shell-ext"))]
+        {
+            true
+        }
+    };
     let scale = ranged(raw.font_scale, 1, 6, E::FontMetrics, "shell.font.scale")? as u32;
     if raw.font_size != 0 {
         ranged(raw.font_size, 6, 96, E::FontMetrics, "shell.font.size")?;
@@ -510,6 +584,7 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
                 source,
                 family: raw.font_family.clone(),
                 path: raw.font_path.clone(),
+                fallback_paths,
                 scale,
                 size,
                 line_spacing,
@@ -517,6 +592,7 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
                 weight,
                 antialias: raw.font_antialias,
             },
+            true_color,
         },
         mouse: MouseInput { bindings, chord_window_ms, chord_slop_px },
         scroll: Scroll {

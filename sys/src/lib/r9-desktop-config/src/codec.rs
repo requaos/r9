@@ -1,7 +1,9 @@
 //! Versioned `svc/desktop.cfg` text codec (design §3.2, `CONTRACT.md`).
 
 use crate::color::ColorRole;
-use crate::settings::{DesktopSettings, RawDesktopSettings, RawScrollStep, validate};
+use crate::settings::{
+    DesktopSettings, RawDesktopSettings, RawScrollStep, validate, validate_fallback_paths,
+};
 use core::fmt;
 
 pub const WIRE_VERSION: u32 = 1;
@@ -81,7 +83,7 @@ impl std::error::Error for CodecError {}
 
 /// Dotted wire keys of the fixed scalar leaves, bytewise sorted, and whether
 /// each may be omitted (null, or the 2026-12-17 optional key at its default).
-const FIXED_KEYS: [(&str, bool); 29] = [
+const FIXED_KEYS: [(&str, bool); 30] = [
     ("background.color", true),
     ("background.fit", false),
     ("background.image", true),
@@ -109,6 +111,7 @@ const FIXED_KEYS: [(&str, bool); 29] = [
     ("shell.font.size", false),
     ("shell.font.source", false),
     ("shell.font.weight", false),
+    ("shell.trueColor", true),
     ("theme.borderWidth", false),
     ("theme.preset", false),
 ];
@@ -147,6 +150,7 @@ const COLOR_KEYS: [&str; ColorRole::COUNT] = [
 ];
 
 const BINDINGS_KEY: &str = "input.mouse.bindings";
+const FALLBACK_PATHS_KEY: &str = "shell.font.fallbackPaths";
 
 fn needs_escape(b: u8) -> bool {
     b == b'%' || b < 0x20 || b == 0x7F
@@ -221,7 +225,7 @@ enum Wire {
     Str(String),
 }
 
-fn scalars(r: &RawDesktopSettings) -> Vec<(&'static str, Wire)> {
+fn scalars(r: &RawDesktopSettings, settings: &DesktopSettings) -> Vec<(&'static str, Wire)> {
     use Wire::{Bool, Int, Str};
     let mut out = Vec::new();
     let mut opt = |key: &'static str, v: &Option<String>| {
@@ -234,6 +238,9 @@ fn scalars(r: &RawDesktopSettings) -> Vec<(&'static str, Wire)> {
     opt("shell.font.path", &r.font_path);
     if !r.scroll_wheel_enable {
         out.push(("input.scroll.wheel.enable", Bool(false)));
+    }
+    if !settings.shell.true_color {
+        out.push(("shell.trueColor", Bool(false)));
     }
     out.extend([
         ("background.fit", Str(r.background_fit.clone())),
@@ -304,12 +311,14 @@ pub fn encode(file: &DesktopFile) -> Result<Vec<u8>, CodecError> {
     }
     let raw = file.settings.to_raw();
     validate(&raw).map_err(CodecError::Invalid)?;
+    validate_fallback_paths(&file.settings.shell.font.fallback_paths)
+        .map_err(CodecError::Invalid)?;
     let mut text = format!("version={WIRE_VERSION}\n");
     text.push_str(&launch_header(&file.launch));
     for app in &file.launch.autolaunch {
         text.push_str(&format!("autolaunch={}\n", escape(app)));
     }
-    for (key, value) in scalars(&raw) {
+    for (key, value) in scalars(&raw, &file.settings) {
         let value = match value {
             Wire::Bool(b) => b.to_string(),
             Wire::Int(n) => n.to_string(),
@@ -319,6 +328,9 @@ pub fn encode(file: &DesktopFile) -> Result<Vec<u8>, CodecError> {
     }
     for b in &raw.mouse_bindings {
         text.push_str(&format!("{BINDINGS_KEY}={}\n", escape(b)));
+    }
+    for p in &file.settings.shell.font.fallback_paths {
+        text.push_str(&format!("{FALLBACK_PATHS_KEY}={}\n", escape(p)));
     }
     finish(text)
 }
@@ -408,6 +420,8 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
     // Omittable leaves start at their defaults (null, wheel on), bindings empty; required scalars are checked below.
     let mut raw = RawDesktopSettings::default();
     let mut seen = std::collections::BTreeSet::new();
+    let mut fallback_paths: Vec<String> = Vec::new();
+    let mut true_color: Option<bool> = None;
 
     for (idx, l) in lines.iter().enumerate().skip(usize::from(!legacy)) {
         let line = idx + 1;
@@ -436,6 +450,14 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
             "version" if !legacy => return Err(dup()),
             _ if legacy => return Err(CodecError::UnknownKey { line, key: key.to_string() }),
             BINDINGS_KEY => raw.mouse_bindings.push(unescape(v, line, key)?),
+            FALLBACK_PATHS_KEY => fallback_paths.push(unescape(v, line, key)?),
+            "shell.trueColor" if !legacy => {
+                let value = parse_bool(v).ok_or_else(bad)?;
+                if !seen.insert("shell.trueColor") {
+                    return Err(dup());
+                }
+                true_color = Some(value);
+            }
             _ => {
                 let key = static_key(key)
                     .ok_or_else(|| CodecError::UnknownKey { line, key: key.to_string() })?;
@@ -454,10 +476,23 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
     {
         return Err(CodecError::MissingKey(key));
     }
-    let settings = if legacy {
+    if !legacy {
+        #[cfg(feature = "shell-ext")]
+        {
+            raw.font_fallback_paths = fallback_paths.clone();
+            raw.true_color = true_color.unwrap_or(true);
+        }
+    }
+    let mut settings = if legacy {
         DesktopSettings::default()
     } else {
         validate(&raw).map_err(CodecError::Invalid)?
     };
+    if !legacy {
+        #[cfg(not(feature = "shell-ext"))]
+        validate_fallback_paths(&fallback_paths).map_err(CodecError::Invalid)?;
+        settings.shell.font.fallback_paths = fallback_paths;
+        settings.shell.true_color = true_color.unwrap_or(true);
+    }
     Ok(DesktopFile { launch: LaunchMeta { vdbar, workspaces, autolaunch }, settings, legacy })
 }
