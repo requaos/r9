@@ -1,0 +1,170 @@
+#!/usr/bin/expect -f
+# gates/rustc/rustc-llvm-live-a64.expect — drives the Stage P3/SELF-04 live
+# native rustc (LLVM backend) gate.
+#
+# Boots the aarch64 virtshell kernel with the gate's disposable bootfs
+# overlay, mounts ramfs on /tmp, stages the native r9 rust-lld + user linker
+# script, and runs two consecutive rounds of:
+#   rustc --version --verbose                    (LLVM version 22.1.0)
+#   rustc -Z codegen-backend=cranelift --version --verbose (Cranelift present)
+#   rustc --emit=llvm-ir -C opt-level=3 -Z codegen-backend=llvm ...
+#   rustc -C opt-level=3 -Z codegen-backend=llvm -C linker=/tmp/rust-lld ...
+#   /tmp/hello
+# Every stage is named on failure; the whole serial capture must contain the
+# opt-3 output marker, the LLVM version line and the Cranelift version line
+# twice, and no fault/panic/error markers.
+#
+# Required env: R9_KERNEL R9_DTB R9_INITRD R9_RUSTC_LLVM_LOG
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
+
+set timeout 1200
+match_max -d 65536
+
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_RUSTC_LLVM_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "rustc-llvm-live-a64: \$$v unset"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "3072M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "rustc-llvm-live-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_RUSTC_LLVM_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m $MEM -accel $ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -nographic \
+    -name $TAG
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_RUSTC_LLVM_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    puts stderr "rustc-llvm-live-a64: FAILED — $why"
+    cleanup
+    exit 1
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "rustc-llvm-live-a64: stage ok — $name" }
+        timeout { stop "TIMEOUT at stage: $name" }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+}
+proc slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|unresolvable fault|exited: "fault"|exited: "abort"} {
+        stop "FATAL marker on the wire — aborting"
+    }
+    -re {\r?\nerror(\[|:)} {
+        stop "rustc error on the wire — aborting"
+    }
+    -re {\r?\nrc: [^\r\n]*syntax error} {
+        stop "rc syntax error on the wire — aborting"
+    }
+}
+
+stage banner {r9 from the Internet}
+stage prompt {% }
+
+# Writable /tmp venue, then inject the native r9 rust-lld + linker script.
+slow "/arm64/bin/ramfs"
+stage ramfs-prompt {% }
+slow "cp /arm64/r9/rust-lld /tmp/rust-lld"
+stage cp-lld-prompt {% }
+slow "cp /arm64/r9/aarch64-r9-user.ld /tmp/aarch64-r9-user.ld"
+stage cp-ldscript-prompt {% }
+slow "cp /arm64/r9/hello.rs /tmp/hello.rs"
+stage cp-hello-prompt {% }
+
+# Round 1: versions + LLVM -O3 compile/link/run.
+slow "/arm64/r9-sysroot/bin/rustc --version --verbose"
+stage rustc-version {rustc 1\.95\.0-nightly \(842bd5be2 2026-01-29\)}
+stage rustc-host {host: aarch64-unknown-r9}
+stage rustc-llvm-version {LLVM version: 22\.1\.0}
+stage rustc-version-prompt {% }
+
+slow "/arm64/r9-sysroot/bin/rustc --version --verbose -Z 'codegen-backend=cranelift'"
+stage cranelift-version {Cranelift version: [0-9]+\.[0-9]+\.[0-9]+}
+stage cranelift-prompt {% }
+
+set timeout 1200
+slow "/arm64/r9-sysroot/bin/rustc --sysroot /arm64/r9-sysroot '--edition=2021' -C 'opt-level=3' -Z 'codegen-backend=llvm' '--emit=llvm-ir' -o /tmp/hello.ll /tmp/hello.rs"
+stage ir-compile-prompt {% }
+slow "ls /tmp/hello.ll"
+stage ir-listing {hello\.ll}
+stage ir-listing-prompt {% }
+
+slow "/arm64/r9-sysroot/bin/rustc --sysroot /arm64/r9-sysroot '--edition=2021' -C 'opt-level=3' -Z 'codegen-backend=llvm' -C 'linker=/tmp/rust-lld' -C 'link-arg=-T/tmp/aarch64-r9-user.ld' -o /tmp/hello /tmp/hello.rs"
+stage compile1-prompt {% }
+
+slow "/tmp/hello"
+stage hello1-output {rustc-llvm-live: opt3 hello on r9 \(91\)}
+stage hello1-exited {process [0-9]+ exited: ""}
+stage hello1-prompt {% }
+
+# Round 2: same two-backend evidence + LLVM -O3 compile/link/run.
+slow "/arm64/r9-sysroot/bin/rustc --version --verbose"
+stage rustc-version2 {rustc 1\.95\.0-nightly \(842bd5be2 2026-01-29\)}
+stage rustc-host2 {host: aarch64-unknown-r9}
+stage rustc-llvm-version2 {LLVM version: 22\.1\.0}
+stage rustc-version2-prompt {% }
+
+slow "/arm64/r9-sysroot/bin/rustc --version --verbose -Z 'codegen-backend=cranelift'"
+stage cranelift-version2 {Cranelift version: [0-9]+\.[0-9]+\.[0-9]+}
+stage cranelift-prompt2 {% }
+
+slow "/arm64/r9-sysroot/bin/rustc --sysroot /arm64/r9-sysroot '--edition=2021' -C 'opt-level=3' -Z 'codegen-backend=llvm' '--emit=llvm-ir' -o /tmp/hello.ll /tmp/hello.rs"
+stage ir-compile-prompt2 {% }
+slow "ls /tmp/hello.ll"
+stage ir-listing2 {hello\.ll}
+stage ir-listing-prompt2 {% }
+
+slow "/arm64/r9-sysroot/bin/rustc --sysroot /arm64/r9-sysroot '--edition=2021' -C 'opt-level=3' -Z 'codegen-backend=llvm' -C 'linker=/tmp/rust-lld' -C 'link-arg=-T/tmp/aarch64-r9-user.ld' -o /tmp/hello /tmp/hello.rs"
+stage compile2-prompt {% }
+
+slow "/tmp/hello"
+stage hello2-output {rustc-llvm-live: opt3 hello on r9 \(91\)}
+stage hello2-exited {process [0-9]+ exited: ""}
+stage hello2-prompt {% }
+
+log_file
+set fh [open $env(R9_RUSTC_LLVM_LOG) r]
+set whole [read $fh]
+close $fh
+if {[regexp -all {rustc-llvm-live: opt3 hello on r9 \(91\)} $whole] < 2} {
+    stop "opt-3 LLVM hello PASS marker not seen twice"
+}
+if {[regexp -all {LLVM version: 22\.1\.0} $whole] < 2} {
+    stop "LLVM version evidence not seen twice"
+}
+if {[regexp -all {Cranelift version: [0-9]+\.[0-9]+\.[0-9]+} $whole] < 2} {
+    stop "Cranelift backend evidence not seen twice"
+}
+foreach bad {"user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "sync exception from EL1" "unresolvable fault" {exited: "fault"} \
+             {exited: "fault"} {exited: "abort"} "bad fd" "bad user buffer" \
+             "failed to load codegen backend" "rustc-llvm-live-a64: FAILED"} {
+    if {[string match "*$bad*" $whole]} {
+        stop "whole-capture scan found '$bad'"
+    }
+}
+
+puts stderr "rustc-llvm-live-a64: ALL STAGES PASS — native rustc (LLVM -O3 + cranelift present) compiled, linked and ran hello.rs twice on live r9"
+cleanup
+exit 0
