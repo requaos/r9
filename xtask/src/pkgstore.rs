@@ -556,4 +556,54 @@ mod tests {
         assert!(!INITRD_ALLOWLIST.contains(&"rio"));
         assert!(!INITRD_ALLOWLIST.contains(&"r9-src"));
     }
+
+    #[test]
+    fn publish_index_handles_full_catalog_for_both_amd64_and_arm64() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = scratch("full-catalog");
+        let elfs = root.join("elfs");
+        fs::create_dir_all(&elfs).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for record in catalog() {
+            if let Some(krate) = record.binary_crate
+                && seen.insert(krate)
+            {
+                let payload = format!("\x7fELF-stub-{krate}");
+                fs::write(elfs.join(format!("{krate}.elf")), payload.as_bytes()).unwrap();
+            }
+        }
+        let seed = [0x7bu8; 32];
+        let pubkey = r9_pkgstore::public_key_from_seed(&seed);
+        for arch in [PkgArch::Amd64, PkgArch::Arm64] {
+            let venti = root.join(format!("venti-{}", arch.as_str()));
+            let out = root.join(format!("pkgs-{}.idx", arch.as_str()));
+            let report = publish_index(
+                workspace,
+                arch,
+                &out,
+                &venti,
+                &seed,
+                &[],
+                &[],
+                Some(&elfs),
+                false,
+            )
+            .unwrap_or_else(|err| panic!("publish full catalog for {}: {err}", arch.as_str()));
+            assert_eq!(report.entries, catalog().len());
+            let text = fs::read_to_string(&out).unwrap();
+            let index = r9_pkgstore::PkgIndex::parse_and_verify(&text, &pubkey)
+                .expect("verify published full catalog");
+            assert_eq!(index.arch, arch);
+            assert_eq!(index.entries.len(), catalog().len());
+            for record in catalog() {
+                assert!(
+                    index.find(record.name).is_some(),
+                    "missing {} in {} index",
+                    record.name,
+                    arch.as_str()
+                );
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

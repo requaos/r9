@@ -583,10 +583,13 @@ impl WizardCore {
         let draft_arch = Arch::parse(&self.hw.arch).unwrap_or(Arch::X86_64);
         let audio_enable = self.roles.desktop || self.roles.audio_export;
         let role_selection = r9_nixcfg::pkgs::RoleAutoWire {
+            cpu: self.roles.cpu,
             cpu_migration: true,
+            gpu_infer: self.roles.gpu && !self.roles.desktop,
             venti,
             fossil,
             desktop: self.roles.desktop,
+            desktop_plumber: self.roles.desktop,
             roads: false,
             enrollsrv: self.roles.dmz_enroll,
             crlsync: join,
@@ -597,6 +600,8 @@ impl WizardCore {
             audio_mux: audio_enable,
             chat: false,
             r9sl: self.roles.r9sl,
+            cc_agent_always: false,
+            auto_upgrade: join,
             git: true,
             starship: false,
             user_packages: Vec::new(),

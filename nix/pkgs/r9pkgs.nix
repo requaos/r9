@@ -49,6 +49,20 @@ let
     "awd"
     "vncs"
     "vncv"
+    "astro"
+    "crop"
+    "getmap"
+    "graph"
+    "kbmap"
+    "map"
+    "mug"
+    "plot"
+    "resample"
+    "scat"
+    "screenlock"
+    "tweak"
+    "v210"
+    "yuv"
   ];
 
   initrdNames = [
@@ -67,6 +81,10 @@ let
   ];
 
   systemNames = [
+    "init"
+    "echo"
+    "ls"
+    "wc"
     "coreutils"
     "archivetools"
     "auxtools"
@@ -174,11 +192,33 @@ let
       inherit name;
       allowed_layers = [ "system" ];
       bins =
-        if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ]
+        if name == "init" then [ "/<objtype>/init" ]
+        else if name == "cpusrv" then [ "/<objtype>/bin/cpusrv" "/<objtype>/bin/cpu" "/<objtype>/bin/import" ]
+        else if name == "sam" then [ "/<objtype>/bin/sam" "/<objtype>/bin/aux/samterm" ]
+        else if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ]
         else if name == "r9-starship" then [ "/<objtype>/bin/r9-starship" "/bin/starship" ]
         else binFor name;
     })
     systemNames;
+
+  systemAliasPackages = [
+    (mkPkg {
+      name = "cpu";
+      binary_crate = "cpusrv";
+      allowed_layers = [ "system" ];
+    })
+    (mkPkg {
+      name = "import";
+      binary_crate = "cpusrv";
+      allowed_layers = [ "system" ];
+    })
+    (mkPkg {
+      name = "samterm";
+      binary_crate = "sam";
+      allowed_layers = [ "system" ];
+      bins = [ "/<objtype>/bin/aux/samterm" ];
+    })
+  ];
 
   guitoolsPackage = mkPkg {
     name = "guitools";
@@ -207,6 +247,7 @@ let
   allPackages =
     initrdPackages
     ++ systemPackages
+    ++ systemAliasPackages
     ++ toolchainPackages
     ++ [ guitoolsPackage ]
     ++ guitoolsAliasPackages
@@ -260,6 +301,7 @@ let
     "acme"
     "sam"
     "plumber"
+    "plumb"
     "stats"
     "clock"
     "winwatch"
@@ -303,10 +345,13 @@ let
   # known r9pkgs catalog so an invalid entry fails only E_UNKNOWN_PKG at its
   # own options assertion.
   role_system_packages =
-    { cpuMigrationEnable ? false
+    { cpuEnable ? false
+    , cpuMigrationEnable ? false
+    , gpuInferEnable ? false
     , ventiEnable ? false
     , fossilEnable ? false
     , desktopEnable ? false
+    , desktopPlumberEnable ? false
     , roadsEnable ? false
     , enrollsrvEnable ? false
     , crlsyncEnable ? false
@@ -317,24 +362,31 @@ let
     , audioMuxEnable ? false
     , chatEnable ? false
     , r9slEnable ? false
+    , ccAgentAlways ? false
+    , autoUpgradeEnable ? false
     , gitEnable ? false
     , starshipEnable ? false
     , userPackages ? [ ]
     }:
-    (if cpuMigrationEnable then [ "migd" "migctl" ] else [ ])
+    (if cpuEnable then [ "cpusrv" "exportfs" "beacon" ] else [ ])
+    ++ (if cpuMigrationEnable then [ "migd" "migctl" ] else [ ])
+    ++ (if gpuInferEnable then [ "r9-infer" ] else [ ])
     ++ (if ventiEnable then [ "ventisrv" ] else [ ])
     ++ (if fossilEnable then [ "fossilsrv" ] else [ ])
     ++ (if desktopEnable then desktop_system_packages else [ ])
+    ++ (if desktopPlumberEnable then [ "plumber" "plumb" ] else [ ])
     ++ (if roadsEnable then [ "roadssrv" ] else [ ])
     ++ (if enrollsrvEnable then [ "enrollsrv" ] else [ ])
     ++ (if crlsyncEnable then [ "crlsync" ] else [ ])
     ++ (if webfsEnable then [ "webfs" ] else [ ])
-    ++ (if upasEnable then [ "upas" ] else [ ])
+    ++ (if upasEnable then [ "upas" "upas-tools" ] else [ ])
     ++ (if desktopBarEnable then [ "bar" ] else [ ])
     ++ (if desktopFbconsEnable then [ "fbcons" ] else [ ])
     ++ (if audioMuxEnable then [ "audiomux" ] else [ ])
     ++ (if chatEnable then [ "chat-rs" ] else [ ])
     ++ (if r9slEnable then [ "r9sl" ] else [ ])
+    ++ (if ccAgentAlways then [ "r9-cc" ] else [ ])
+    ++ (if autoUpgradeEnable then [ "r9-rebuild" ] else [ ])
     ++ (if gitEnable then [ "r9-git" ] else [ ])
     ++ (if starshipEnable then [ "r9-starship" ] else [ ])
     ++ builtins.filter has_package userPackages;

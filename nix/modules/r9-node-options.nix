@@ -14,10 +14,13 @@ let
   normalizePackages = xs: lib.sort (a: b: a < b) (lib.unique xs);
 
   roleSystemPackages = r9pkgs.role_system_packages {
+    cpuEnable = config.services.cpu.enable;
     cpuMigrationEnable = config.services.cpu.migration.enable;
+    gpuInferEnable = config.services.gpu.enable && config.services.gpu.inferDaemon.enable;
     ventiEnable = config.services.venti.enable;
     fossilEnable = config.services.fossil.enable;
     desktopEnable = config.services.desktop.enable;
+    desktopPlumberEnable = config.services.desktop.plumber.enable;
     roadsEnable = config.services.roads.enable;
     enrollsrvEnable = config.services.enrollsrv.enable;
     crlsyncEnable = config.services.crlsync.enable;
@@ -28,6 +31,8 @@ let
     audioMuxEnable = config.services.audio.mux.enable;
     chatEnable = config.services.chat.enable;
     r9slEnable = config.services.r9sl.enable;
+    ccAgentAlways = config.services.ccAgent.enable == "always";
+    autoUpgradeEnable = config.system.autoUpgrade.enable;
     gitEnable = config.programs.git.enable;
     starshipEnable = config.programs.starship.enable;
     userPackages = lib.concatMap (user: user.packages) (builtins.attrValues config.users.users);

@@ -23,7 +23,8 @@ const SOURCE_LAYERS: &[&str] = &["source"];
 const GUI_ALIASES: &[&str] = &[
     "stats", "clock", "mclock", "colors", "winwatch", "faces", "lens", "page", "vt", "gview",
     "abaco", "png", "jpg", "gif", "bmp", "tga", "ico", "ppm", "topng", "toppm", "togif", "toico",
-    "awd", "vncs", "vncv",
+    "awd", "vncs", "vncv", "astro", "crop", "getmap", "graph", "kbmap", "map", "mug", "plot",
+    "resample", "scat", "screenlock", "tweak", "v210", "yuv",
 ];
 
 const GUI_BINS: &[&str] = &[
@@ -52,6 +53,20 @@ const GUI_BINS: &[&str] = &[
     "/<objtype>/bin/awd",
     "/<objtype>/bin/vncs",
     "/<objtype>/bin/vncv",
+    "/<objtype>/bin/astro",
+    "/<objtype>/bin/crop",
+    "/<objtype>/bin/getmap",
+    "/<objtype>/bin/graph",
+    "/<objtype>/bin/kbmap",
+    "/<objtype>/bin/map",
+    "/<objtype>/bin/mug",
+    "/<objtype>/bin/plot",
+    "/<objtype>/bin/resample",
+    "/<objtype>/bin/scat",
+    "/<objtype>/bin/screenlock",
+    "/<objtype>/bin/tweak",
+    "/<objtype>/bin/v210",
+    "/<objtype>/bin/yuv",
 ];
 
 const RUSTC_SYSROOT_FILES: &[&str] = &[
@@ -117,6 +132,10 @@ pub const CATALOG: &[PackageRecord] = &[
     initrd_pkg!("cat"),
     initrd_pkg!("ramfs"),
     initrd_pkg!("inst"),
+    pkg("init", Some("init"), SYSTEM_LAYERS, &["/<objtype>/init"], &[]),
+    sys_pkg!("echo"),
+    sys_pkg!("ls"),
+    sys_pkg!("wc"),
     sys_pkg!("coreutils"),
     sys_pkg!("archivetools"),
     sys_pkg!("auxtools"),
@@ -124,7 +143,13 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("doctools"),
     sys_pkg!("fstools"),
     sys_pkg!("nettools"),
-    sys_pkg!("cpusrv"),
+    pkg(
+        "cpusrv",
+        Some("cpusrv"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/cpusrv", "/<objtype>/bin/cpu", "/<objtype>/bin/import"],
+        &[],
+    ),
     sys_pkg!("exportfs"),
     sys_pkg!("migd"),
     sys_pkg!("migctl"),
@@ -158,7 +183,13 @@ pub const CATALOG: &[PackageRecord] = &[
     ),
     sys_pkg!("rio"),
     sys_pkg!("acme"),
-    sys_pkg!("sam"),
+    pkg(
+        "sam",
+        Some("sam"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/sam", "/<objtype>/bin/aux/samterm"],
+        &[],
+    ),
     sys_pkg!("plumber"),
     sys_pkg!("plumb"),
     sys_pkg!("fbcons"),
@@ -168,6 +199,9 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("paint"),
     sys_pkg!("vwhois"),
     sys_pkg!("webfs"),
+    pkg("cpu", Some("cpusrv"), SYSTEM_LAYERS, &["/<objtype>/bin/cpu"], &[]),
+    pkg("import", Some("cpusrv"), SYSTEM_LAYERS, &["/<objtype>/bin/import"], &[]),
+    pkg("samterm", Some("sam"), SYSTEM_LAYERS, &["/<objtype>/bin/aux/samterm"], &[]),
     pkg(
         "rust-lld",
         Some("rust-lld"),
@@ -219,6 +253,20 @@ pub const CATALOG: &[PackageRecord] = &[
     gui_pkg!("awd"),
     gui_pkg!("vncs"),
     gui_pkg!("vncv"),
+    gui_pkg!("astro"),
+    gui_pkg!("crop"),
+    gui_pkg!("getmap"),
+    gui_pkg!("graph"),
+    gui_pkg!("kbmap"),
+    gui_pkg!("map"),
+    gui_pkg!("mug"),
+    gui_pkg!("plot"),
+    gui_pkg!("resample"),
+    gui_pkg!("scat"),
+    gui_pkg!("screenlock"),
+    gui_pkg!("tweak"),
+    gui_pkg!("v210"),
+    gui_pkg!("yuv"),
     src_pkg!("r9-src"),
     src_pkg!("libstd-r9-src"),
     src_pkg!("r9-man"),
@@ -236,8 +284,8 @@ pub const BASE_SYSTEM_PACKAGES: &[&str] =
     &["coreutils", "archivetools", "auxtools", "devtools", "doctools", "fstools", "nettools"];
 
 pub const DESKTOP_SYSTEM_PACKAGES: &[&str] = &[
-    "rio", "acme", "sam", "plumber", "stats", "clock", "winwatch", "colors", "bar", "paint",
-    "vwhois", "webfs",
+    "rio", "acme", "sam", "plumber", "plumb", "stats", "clock", "winwatch", "colors", "bar",
+    "paint", "vwhois", "webfs",
 ];
 
 pub const DESKTOP_SOURCE_TREES: &[&str] = &["r9-fonts"];
@@ -277,10 +325,13 @@ pub fn toolchain_system_packages(
 /// `nix/pkgs/r9pkgs.nix`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoleAutoWire {
+    pub cpu: bool,
     pub cpu_migration: bool,
+    pub gpu_infer: bool,
     pub venti: bool,
     pub fossil: bool,
     pub desktop: bool,
+    pub desktop_plumber: bool,
     pub roads: bool,
     pub enrollsrv: bool,
     pub crlsync: bool,
@@ -291,6 +342,8 @@ pub struct RoleAutoWire {
     pub audio_mux: bool,
     pub chat: bool,
     pub r9sl: bool,
+    pub cc_agent_always: bool,
+    pub auto_upgrade: bool,
     pub git: bool,
     pub starship: bool,
     pub user_packages: Vec<String>,
@@ -301,9 +354,17 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
     fn add(packages: &mut Vec<String>, name: &str) {
         packages.push(name.to_owned());
     }
+    if selection.cpu {
+        add(&mut packages, "cpusrv");
+        add(&mut packages, "exportfs");
+        add(&mut packages, "beacon");
+    }
     if selection.cpu_migration {
         add(&mut packages, "migd");
         add(&mut packages, "migctl");
+    }
+    if selection.gpu_infer {
+        add(&mut packages, "r9-infer");
     }
     if selection.venti {
         add(&mut packages, "ventisrv");
@@ -313,6 +374,10 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
     }
     if selection.desktop {
         packages.extend(DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()));
+    }
+    if selection.desktop_plumber {
+        add(&mut packages, "plumber");
+        add(&mut packages, "plumb");
     }
     if selection.roads {
         add(&mut packages, "roadssrv");
@@ -328,6 +393,7 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
     }
     if selection.upas {
         add(&mut packages, "upas");
+        add(&mut packages, "upas-tools");
     }
     if selection.desktop_bar {
         add(&mut packages, "bar");
@@ -343,6 +409,12 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
     }
     if selection.r9sl {
         add(&mut packages, "r9sl");
+    }
+    if selection.cc_agent_always {
+        add(&mut packages, "r9-cc");
+    }
+    if selection.auto_upgrade {
+        add(&mut packages, "r9-rebuild");
     }
     if selection.git {
         add(&mut packages, "r9-git");

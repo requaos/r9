@@ -3742,7 +3742,12 @@ impl Native {
         };
         let mut cmd = match self.dev_srv.as_ref().map(|(_, path)| path) {
             Some(path) => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| "/arm64/bin/rio".into());
+                let fallback = if cfg!(target_arch = "aarch64") {
+                    "/arm64/bin/rio"
+                } else {
+                    "/amd64/bin/rio"
+                };
+                let exe = std::env::current_exe().unwrap_or_else(|_| fallback.into());
                 let mut c = Command::new(exe);
                 c.arg("--win-shell").arg(path).env("wsys", path);
                 c

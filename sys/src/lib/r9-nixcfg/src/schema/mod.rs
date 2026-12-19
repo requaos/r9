@@ -422,16 +422,33 @@ pub fn default_value(
         DefaultRule::SystemPackages => {
             let mut packages: Vec<String> =
                 crate::pkgs::BASE_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect();
+            let gpu_enable = resolve_bool(fixpoint, budget, &["services", "gpu", "enable"], &span)?;
+            let gpu_infer_daemon = resolve_bool(
+                fixpoint,
+                budget,
+                &["services", "gpu", "inferDaemon", "enable"],
+                &span,
+            )?;
+            let cc_agent =
+                resolve_str(fixpoint, budget, &["services", "ccAgent", "enable"], &span)?;
             let selection = crate::pkgs::RoleAutoWire {
+                cpu: resolve_bool(fixpoint, budget, &["services", "cpu", "enable"], &span)?,
                 cpu_migration: resolve_bool(
                     fixpoint,
                     budget,
                     &["services", "cpu", "migration", "enable"],
                     &span,
                 )?,
+                gpu_infer: gpu_enable && gpu_infer_daemon,
                 venti: resolve_bool(fixpoint, budget, &["services", "venti", "enable"], &span)?,
                 fossil: resolve_bool(fixpoint, budget, &["services", "fossil", "enable"], &span)?,
                 desktop: resolve_bool(fixpoint, budget, &["services", "desktop", "enable"], &span)?,
+                desktop_plumber: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["services", "desktop", "plumber", "enable"],
+                    &span,
+                )?,
                 roads: resolve_bool(fixpoint, budget, &["services", "roads", "enable"], &span)?,
                 enrollsrv: resolve_bool(
                     fixpoint,
@@ -462,6 +479,13 @@ pub fn default_value(
                 )?,
                 chat: resolve_bool(fixpoint, budget, &["services", "chat", "enable"], &span)?,
                 r9sl: resolve_bool(fixpoint, budget, &["services", "r9sl", "enable"], &span)?,
+                cc_agent_always: cc_agent == "always",
+                auto_upgrade: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["system", "autoUpgrade", "enable"],
+                    &span,
+                )?,
                 git: resolve_bool(fixpoint, budget, &["programs", "git", "enable"], &span)?,
                 starship: resolve_bool(
                     fixpoint,
@@ -1571,10 +1595,13 @@ impl NodeSpec {
         let user_packages: Vec<String> =
             users.values().flat_map(|user| user.packages.iter().cloned()).collect();
         let selection = crate::pkgs::RoleAutoWire {
+            cpu: cpu.enable,
             cpu_migration: cpu.migration_enable,
+            gpu_infer: gpu.enable && gpu.infer_daemon,
             venti: venti.enable,
             fossil: fossil.enable,
             desktop: desktop.enable,
+            desktop_plumber: desktop.plumber.enable,
             roads: identity.roads.enable,
             enrollsrv: identity.enrollsrv.enable,
             crlsync: identity.crlsync.enable,
@@ -1585,6 +1612,8 @@ impl NodeSpec {
             audio_mux: audio.mux.enable,
             chat: chat.enable,
             r9sl: r9sl.enable,
+            cc_agent_always: cc_agent == "always",
+            auto_upgrade,
             git: git.enable,
             starship: starship.enable,
             user_packages,

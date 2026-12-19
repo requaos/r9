@@ -23,10 +23,14 @@ fn node(body: &str) -> String {
     )
 }
 
-fn eval(body: &str) -> Result<EvaluatedGeneration, NixCfgError> {
+fn eval_arch(body: &str, arch: &str) -> Result<EvaluatedGeneration, NixCfgError> {
     let mut loader = MemoryLoader::new();
     loader.insert(ENTRY, node(body));
-    evaluate_node_config(&loader, ENTRY, "x86_64")
+    evaluate_node_config(&loader, ENTRY, arch)
+}
+
+fn eval(body: &str) -> Result<EvaluatedGeneration, NixCfgError> {
+    eval_arch(body, "x86_64")
 }
 
 fn spec(body: &str) -> NodeSpec {
@@ -286,4 +290,127 @@ fn emitter_round_trips_package_layers() {
         .spec;
     assert_eq!(original, reparsed);
     assert_eq!(original.to_canonical_json(), reparsed.to_canonical_json());
+}
+
+#[test]
+fn every_catalog_package_is_selectable_for_both_architectures_and_backed_by_real_crates() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .expect("repo root");
+    let toolchain_only = ["rust-lld", "rustc", "rustc-llvm", "r9-build", "clang", "cargo"];
+    let mut system_select = Vec::new();
+    let mut source_select = Vec::new();
+    for record in pkgs::CATALOG {
+        if record.allowed_layers.contains(&"source") {
+            source_select.push(record.name);
+        } else {
+            system_select.push(record.name);
+        }
+        if let Some(krate) = record.binary_crate
+            && !toolchain_only.contains(&krate)
+        {
+            let manifest = root.join("sys/src/libstd_r9/examples").join(krate).join("Cargo.toml");
+            assert!(
+                manifest.is_file(),
+                "catalog package '{}' points to missing crate {}",
+                record.name,
+                manifest.display()
+            );
+        }
+    }
+
+    // Verify all 39 guitools TOOLS are represented in r9pkgs.
+    let guitools_lib =
+        std::fs::read_to_string(root.join("sys/src/libstd_r9/examples/guitools/src/lib.rs"))
+            .expect("read guitools/src/lib.rs");
+    let start = guitools_lib.find("const TOOLS:").expect("guitools TOOLS");
+    let body = &guitools_lib[start..];
+    let open = body.find("&[").unwrap() + 2;
+    let close = body[open..].find("];").unwrap() + open;
+    for line in body[open..close].lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut parts = code.split('"');
+        parts.next();
+        while let (Some(tool), _) = (parts.next(), parts.next()) {
+            let record = pkgs::lookup(tool)
+                .unwrap_or_else(|| panic!("guitools tool '{tool}' is missing from r9pkgs"));
+            assert_eq!(record.binary_crate, Some("guitools"));
+        }
+    }
+
+    // Verify standalone core userland programs and helper aliases are present.
+    assert_eq!(pkgs::lookup("init").unwrap().bins, &["/<objtype>/init"]);
+    for name in ["echo", "ls", "wc", "cpu", "import", "samterm"] {
+        assert!(pkgs::has_package(name), "missing package {name}");
+    }
+    assert_eq!(
+        pkgs::lookup("sam").unwrap().bins,
+        &["/<objtype>/bin/sam", "/<objtype>/bin/aux/samterm"]
+    );
+    assert_eq!(
+        pkgs::lookup("cpusrv").unwrap().bins,
+        &["/<objtype>/bin/cpusrv", "/<objtype>/bin/cpu", "/<objtype>/bin/import"]
+    );
+
+    let sys_list = system_select
+        .iter()
+        .map(|name| format!("pkgs.\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let src_list = source_select
+        .iter()
+        .map(|name| format!("pkgs.\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = format!(
+        "  environment.systemPackages = [ {sys_list} ];\n  environment.sourceTrees = [ {src_list} ];\n"
+    );
+
+    for arch in ["x86_64", "amd64", "aarch64", "arm64"] {
+        let evaluated =
+            eval_arch(&body, arch).unwrap_or_else(|err| panic!("arch {arch} failed: {err}"));
+        for name in &system_select {
+            assert!(
+                evaluated.spec.environment.system_packages.iter().any(|p| p == name),
+                "arch {arch}: systemPackages missing {name}"
+            );
+        }
+        for name in &source_select {
+            assert!(
+                evaluated.spec.environment.source_trees.iter().any(|p| p == name),
+                "arch {arch}: sourceTrees missing {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn service_role_autowiring_covers_cpu_gpu_plumber_upas_cc_and_autoupgrade_on_both_arches() {
+    let body = r#"
+        system.autoUpgrade.enable = true;
+        services.cpu.enable = true;
+        services.gpu = { enable = true; inferDaemon.enable = true; };
+        services.desktop.plumber.enable = true;
+        services.upas.enable = true;
+        services.ccAgent.enable = "always";
+    "#;
+    for arch in ["x86_64", "aarch64"] {
+        let evaluated = eval_arch(body, arch).unwrap_or_else(|err| panic!("{arch}: {err}"));
+        let pkgs = &evaluated.spec.environment.system_packages;
+        for wanted in [
+            "cpusrv",
+            "exportfs",
+            "beacon",
+            "r9-infer",
+            "plumber",
+            "plumb",
+            "upas",
+            "upas-tools",
+            "r9-cc",
+            "r9-rebuild",
+        ] {
+            assert!(pkgs.iter().any(|p| p == wanted), "{arch}: missing auto-wired {wanted}");
+        }
+    }
 }

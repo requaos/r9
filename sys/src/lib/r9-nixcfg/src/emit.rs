@@ -319,10 +319,13 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     let mut default_system: Vec<String> =
         crate::pkgs::BASE_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()).collect();
     let role_selection = crate::pkgs::RoleAutoWire {
+        cpu: spec.services.cpu.enable,
         cpu_migration: spec.services.cpu.migration_enable,
+        gpu_infer: spec.services.gpu.enable && spec.services.gpu.infer_daemon,
         venti: spec.services.venti.enable,
         fossil: spec.services.fossil.enable,
         desktop: spec.services.desktop.enable,
+        desktop_plumber: spec.services.desktop.plumber.enable,
         roads: spec.services.roads.enable,
         enrollsrv: spec.services.enrollsrv.enable,
         crlsync: spec.services.crlsync.enable,
@@ -333,6 +336,8 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         audio_mux: spec.services.audio.mux.enable,
         chat: spec.services.chat.enable,
         r9sl: spec.services.r9sl.enable,
+        cc_agent_always: spec.services.cc_agent == "always",
+        auto_upgrade: spec.auto_upgrade,
         git: spec.programs.git.enable,
         starship: spec.programs.starship.enable,
         user_packages: spec

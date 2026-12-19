@@ -11,8 +11,7 @@ fn score(tag: u8) -> [u8; 32] {
     [tag; 32]
 }
 
-fn sample_index() -> PkgIndex {
-    let arch = PkgArch::Amd64;
+fn sample_index(arch: PkgArch) -> PkgIndex {
     let entries = vec![
         PkgRecord::new(
             "migd",
@@ -41,6 +40,37 @@ fn sample_index() -> PkgIndex {
             vec!["/<objtype>/bin/r9-git".to_owned(), "/bin/git".to_owned()],
             "",
         ),
+        PkgRecord::new(
+            "beacon",
+            "0.1.0",
+            arch,
+            score(0x44),
+            "system",
+            vec!["/<objtype>/bin/beacon".to_owned()],
+            "",
+        ),
+        PkgRecord::new(
+            "cpusrv",
+            "0.1.0",
+            arch,
+            score(0x55),
+            "system",
+            vec![
+                "/<objtype>/bin/cpusrv".to_owned(),
+                "/<objtype>/bin/cpu".to_owned(),
+                "/<objtype>/bin/import".to_owned(),
+            ],
+            "",
+        ),
+        PkgRecord::new(
+            "exportfs",
+            "0.1.0",
+            arch,
+            score(0x66),
+            "system",
+            vec!["/<objtype>/bin/exportfs".to_owned()],
+            "",
+        ),
     ];
     PkgIndex::new(arch, 1_700_000_000, entries)
         .expect("index")
@@ -48,7 +78,7 @@ fn sample_index() -> PkgIndex {
         .expect("signed")
 }
 
-fn spec(pkg_index: Option<&str>) -> r9_nixcfg::schema::NodeSpec {
+fn spec(arch: &str, pkg_index: Option<&str>) -> r9_nixcfg::schema::NodeSpec {
     let pkg_line = pkg_index
         .map(|path| format!("system.pkgIndex = \"{path}\";"))
         .unwrap_or_default();
@@ -74,27 +104,32 @@ fn spec(pkg_index: Option<&str>) -> r9_nixcfg::schema::NodeSpec {
     );
     let mut loader = MemoryLoader::new();
     loader.insert("/cfg/r9/configuration.nix", config);
-    evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "x86_64")
+    evaluate_node_config(&loader, "/cfg/r9/configuration.nix", arch)
         .expect("valid config")
         .spec
 }
 
 #[test]
 fn encode_parse_and_verify_round_trip() {
-    let index = sample_index();
-    let text = index.encode().expect("encode");
-    assert!(text.starts_with("R9PKG01\narch=amd64\ncreated_unix=1700000000\n"));
-    assert!(text.lines().next_back().unwrap().starts_with("sig="));
-    let parsed = PkgIndex::parse_and_verify(&text, &public_key_from_seed(&SEED))
-        .expect("parse and verify");
-    assert_eq!(parsed, index);
-    assert_eq!(parsed.find("migd").unwrap().version, "0.1.0");
-    assert_eq!(parsed.find("migd").unwrap().arch, PkgArch::Amd64);
+    for arch in [PkgArch::Amd64, PkgArch::Arm64] {
+        let index = sample_index(arch);
+        let text = index.encode().expect("encode");
+        assert!(text.starts_with(&format!(
+            "R9PKG01\narch={}\ncreated_unix=1700000000\n",
+            arch.as_str()
+        )));
+        assert!(text.lines().next_back().unwrap().starts_with("sig="));
+        let parsed = PkgIndex::parse_and_verify(&text, &public_key_from_seed(&SEED))
+            .expect("parse and verify");
+        assert_eq!(parsed, index);
+        assert_eq!(parsed.find("migd").unwrap().version, "0.1.0");
+        assert_eq!(parsed.find("migd").unwrap().arch, arch);
+    }
 }
 
 #[test]
 fn tampering_bad_magic_arch_score_duplicates_and_signature_fail_closed() {
-    let index = sample_index();
+    let index = sample_index(PkgArch::Amd64);
     let text = index.encode().unwrap();
     let pubkey = public_key_from_seed(&SEED);
 
@@ -148,36 +183,41 @@ fn tampering_bad_magic_arch_score_duplicates_and_signature_fail_closed() {
 
 #[test]
 fn resolution_is_deterministic_and_emits_lock_manifest_and_gc_roots() {
-    let index = sample_index();
-    let node = spec(Some("/cfg/r9/pkgs.idx"));
-    let first = resolve_generation_packages(&node, &index).expect("resolve");
-    let second = resolve_generation_packages(&node, &index).expect("resolve again");
-    assert_eq!(first, second);
-    assert_eq!(first.package_count(), 3);
-    assert_eq!(first.initrd.len(), 1);
-    assert_eq!(first.initrd[0].name, "boot");
-    assert!(first.system.iter().any(|pkg| pkg.name == "migd"));
-    assert!(first.system.iter().any(|pkg| pkg.name == "r9-git"));
-    assert!(first.pkgs_lock_text().contains(&format!(
-        "migd 0.1.0 {}",
-        encode_hex(&score(0x11))
-    )));
-    assert!(first.gc_roots.contains(&encode_hex(&score(0x11))));
-    assert!(first.gc_roots.contains(&encode_hex(&score(0x22))));
-    assert!(first.gc_roots.contains(&encode_hex(&score(0x33))));
-    assert_eq!(first.gc_roots.lines().count(), 3);
-    assert!(first.pkg_manifest.contains("arch=amd64"));
-    assert_eq!(
-        first.find_for_binary("migd", "/bin/migd").map(|pkg| pkg.name.as_str()),
-        Some("migd")
-    );
-    assert_eq!(first.initrd_digest().len(), 64);
+    for (arch_name, pkg_arch) in [("x86_64", PkgArch::Amd64), ("aarch64", PkgArch::Arm64)] {
+        let index = sample_index(pkg_arch);
+        let node = spec(arch_name, Some("/cfg/r9/pkgs.idx"));
+        let first = resolve_generation_packages(&node, &index).expect("resolve");
+        let second = resolve_generation_packages(&node, &index).expect("resolve again");
+        assert_eq!(first, second);
+        assert_eq!(first.package_count(), 6);
+        assert_eq!(first.initrd.len(), 1);
+        assert_eq!(first.initrd[0].name, "boot");
+        assert!(first.system.iter().any(|pkg| pkg.name == "migd"));
+        assert!(first.system.iter().any(|pkg| pkg.name == "r9-git"));
+        assert!(first.system.iter().any(|pkg| pkg.name == "cpusrv"));
+        assert!(first.system.iter().any(|pkg| pkg.name == "exportfs"));
+        assert!(first.system.iter().any(|pkg| pkg.name == "beacon"));
+        assert!(first.pkgs_lock_text().contains(&format!(
+            "migd 0.1.0 {}",
+            encode_hex(&score(0x11))
+        )));
+        assert!(first.gc_roots.contains(&encode_hex(&score(0x11))));
+        assert!(first.gc_roots.contains(&encode_hex(&score(0x22))));
+        assert!(first.gc_roots.contains(&encode_hex(&score(0x33))));
+        assert_eq!(first.gc_roots.lines().count(), 6);
+        assert!(first.pkg_manifest.contains(&format!("arch={}", pkg_arch.as_str())));
+        assert_eq!(
+            first.find_for_binary("migd", "/bin/migd").map(|pkg| pkg.name.as_str()),
+            Some("migd")
+        );
+        assert_eq!(first.initrd_digest().len(), 64);
+    }
 }
 
 #[test]
 fn resolution_rejects_missing_packages_and_arch_mismatch() {
-    let index = sample_index();
-    let node = spec(Some("/cfg/r9/pkgs.idx"));
+    let index = sample_index(PkgArch::Amd64);
+    let node = spec("x86_64", Some("/cfg/r9/pkgs.idx"));
     let mut broken = node.clone();
     broken.environment.system_packages.push("missing-pkg".to_owned());
     assert!(matches!(
@@ -188,6 +228,12 @@ fn resolution_rejects_missing_packages_and_arch_mismatch() {
     let arm = PkgIndex::new(PkgArch::Arm64, 1, Vec::new()).unwrap();
     assert!(matches!(
         resolve_generation_packages(&node, &arm),
+        Err(PkgStoreError::ArchMismatch { .. })
+    ));
+
+    let a64_node = spec("aarch64", Some("/cfg/r9/pkgs.idx"));
+    assert!(matches!(
+        resolve_generation_packages(&a64_node, &index),
         Err(PkgStoreError::ArchMismatch { .. })
     ));
 }

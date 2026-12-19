@@ -121,7 +121,7 @@ fn rust_and_nix_option_sets_are_identical() {
 #[test]
 fn every_leaf_option_is_projected_into_normalized_spec() {
     let leaves = rust_leaf_options();
-    for arch in ["x86_64", "aarch64"] {
+    for arch in ["x86_64", "amd64", "aarch64", "arm64"] {
         let value = normalized_json(arch);
         let mut missing = Vec::new();
         for leaf in &leaves {
@@ -131,6 +131,40 @@ fn every_leaf_option_is_projected_into_normalized_spec() {
             }
         }
         assert!(missing.is_empty(), "option(s) missing from normalizedSpec ({arch}): {missing:?}");
+    }
+}
+
+#[test]
+fn cross_arch_overrides_resolve_arch_specific_defaults_identically() {
+    let cases = [
+        ("x86_64", "aarch64", "aarch64", "virt", "virt", "/boot/linux/Image"),
+        ("x86_64", "arm64", "aarch64", "virt", "virt", "/boot/linux/Image"),
+        ("aarch64", "x86_64", "x86_64", "uefi", "q35", "/boot/linux/bzImage"),
+        ("aarch64", "amd64", "x86_64", "uefi", "q35", "/boot/linux/bzImage"),
+    ];
+    for (default_arch, explicit_arch, expected_arch, expected_fw, expected_profile, expected_kernel) in
+        cases
+    {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/cross.nix",
+            format!(
+                r#"
+                {{ ... }}:
+                {{
+                  networking = {{ sysname = "cross01"; domain = "glenda.r9"; }};
+                  mesh.authority = {{ enable = true; mode = "standalone"; }};
+                  system = {{ arch = "{explicit_arch}"; stateVersion = "2026.12"; }};
+                }}
+                "#
+            ),
+        );
+        let evaluated = evaluate_node_config(&loader, "/cfg/r9/cross.nix", default_arch)
+            .unwrap_or_else(|err| panic!("default={default_arch} explicit={explicit_arch}: {err}"));
+        assert_eq!(evaluated.spec.arch.as_str(), expected_arch);
+        assert_eq!(evaluated.spec.boot_loader.firmware, expected_fw);
+        assert_eq!(evaluated.spec.boot_activation.kernel_profile, expected_profile);
+        assert_eq!(evaluated.spec.services.r9sl.kernel, expected_kernel);
     }
 }
 
