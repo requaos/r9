@@ -48,6 +48,7 @@ pub enum GenerationError {
     Io(String),
     DesktopConfig(CodecError),
     PackageStore(String),
+    HooksManifest { line: usize, message: String },
 }
 
 impl fmt::Display for GenerationError {
@@ -85,6 +86,9 @@ impl fmt::Display for GenerationError {
             Self::Io(message) => write!(f, "generation I/O error: {message}"),
             Self::DesktopConfig(error) => write!(f, "desktop.cfg: {error}"),
             Self::PackageStore(message) => write!(f, "package store: {message}"),
+            Self::HooksManifest { line, message } => {
+                write!(f, "hooks.manifest:{line}: {message}")
+            }
         }
     }
 }
@@ -1981,6 +1985,12 @@ pub fn resolve_rollback_target(
     Ok(target)
 }
 
+/// `gen-NNNN`, or its number alone, as the generation it names.
+pub fn generation_number(id: &str) -> Option<u32> {
+    let trimmed = id.trim();
+    gen_number(trimmed).or_else(|| trimmed.parse().ok())
+}
+
 fn gen_number(gen_id: &str) -> Option<u32> {
     gen_id.strip_prefix("gen-")?.parse().ok()
 }
@@ -2067,6 +2077,9 @@ pub fn synthesize_plan9_ini(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenerationRoot {
     root: PathBuf,
+    /// Whether a package binary whose blob the store lacks may be written
+    /// as a text placeholder: a host test's allowance, and nothing else's.
+    stub_blobs: bool,
 }
 
 /// One entry of the on-disk generation listing.
@@ -2084,7 +2097,15 @@ impl GenerationRoot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let root = if root.as_os_str().is_empty() { PathBuf::from("/") } else { root };
-        Self { root }
+        Self { root, stub_blobs: false }
+    }
+
+    /// Lets a generation carry a text placeholder in place of a package
+    /// binary whose blob the store does not hold: for a host test, which
+    /// has no store.  Nothing on a system asks for this.
+    pub fn with_stub_blobs(mut self) -> Self {
+        self.stub_blobs = true;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -2148,6 +2169,15 @@ impl GenerationRoot {
             return Err(GenerationError::UnknownGeneration(format!("gen-{gen_num:04}")));
         }
         rewrite_file(&self.current_path(), format!("gen-{gen_num:04}\n").as_bytes())
+    }
+
+    /// The hooks `hooks.manifest` lists for `gen_num`, in the order the
+    /// activation runs them.
+    pub fn read_hooks(&self, gen_num: u32) -> Result<Vec<Hook>, GenerationError> {
+        let path = self.gen_path(gen_num).join("hooks.manifest");
+        let text = fs::read_to_string(&path)
+            .map_err(|e| GenerationError::Io(format!("{}: {e}", path.display())))?;
+        parse_hooks_manifest(&text)
     }
 
     pub fn info(&self) -> Vec<GenerationInfo> {
@@ -2289,6 +2319,17 @@ impl GenerationRoot {
         for (name, contents) in &compiled.service_files {
             write(svc_dir.join(name), contents.as_bytes())?;
         }
+        let hooks = compile_hooks(&evaluated.spec);
+        for compiled in &hooks {
+            let path = staging.join(compiled.hook.relative_path());
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
+            }
+            write(path, compiled.text.as_bytes())?;
+        }
+        let listed: Vec<Hook> = hooks.iter().map(|compiled| compiled.hook.clone()).collect();
+        write(staging.join("hooks.manifest"), hooks_manifest(&listed).as_bytes())?;
 
         write(
             staging.join("service.manifest"),
@@ -2306,7 +2347,7 @@ impl GenerationRoot {
             if compiled.initrd_rebuild_required {
                 write(staging.join("initrd.paq"), initrd_paq.as_bytes())?;
             }
-            realize_package_tree(&self.root, &staging, packages)?;
+            realize_package_tree(&self.root, &staging, packages, self.stub_blobs)?;
             if compiled.initrd_rebuild_required {
                 let live_initrd = self.root.join("cfg/r9/initrd.paq");
                 rewrite_file(&live_initrd, initrd_paq.as_bytes())?;
@@ -2453,21 +2494,32 @@ fn sw_bin_rel(objtype: &str, bin: &str) -> Option<String> {
     }
 }
 
+/// The bytes of a package's binary `bin`: its blob from the store, under
+/// the package's score.  A blob the store does not hold is an error naming
+/// the score, the package and the bin — a generation is not staged around
+/// a placeholder — unless `stub_blobs` is a host test's allowance.
 fn package_blob(
     root: &Path,
     package: &r9_pkgstore::ResolvedPackage,
     bin: &str,
+    stub_blobs: bool,
 ) -> Result<Vec<u8>, GenerationError> {
     let score = package.score_hex();
     for dir in ["cfg/r9/pkgs-store", "cfg/r9/store", "n/venti"] {
         let candidate = root.join(dir).join(&score);
         if candidate.is_file() {
-            return fs::read(&candidate).map_err(|e| {
-                GenerationError::Io(format!("{}: {e}", candidate.display()))
-            });
+            return fs::read(&candidate)
+                .map_err(|e| GenerationError::Io(format!("{}: {e}", candidate.display())));
         }
     }
-    // Deterministic host-test store adapter: the score pins the blob bytes.
+    if !stub_blobs {
+        return Err(GenerationError::PackageStore(format!(
+            "no blob for {} {} bin {bin}: score {score} is in none of \
+             cfg/r9/pkgs-store, cfg/r9/store, n/venti",
+            package.name, package.version
+        )));
+    }
+    // The placeholder of a host test: the score pins the bytes.
     Ok(format!(
         "R9PKGBIN01\nscore={}\nname={}\nversion={}\nbin={}\n",
         score, package.name, package.version, bin
@@ -2504,6 +2556,7 @@ fn realize_package_tree(
     root: &Path,
     staging: &Path,
     packages: &ResolvedGenerationPackages,
+    stub_blobs: bool,
 ) -> Result<(), GenerationError> {
     let objtype = packages.arch.as_str();
     let sw = staging.join("sw");
@@ -2516,14 +2569,12 @@ fn realize_package_tree(
             };
             let destination = sw.join(rel);
             if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    GenerationError::Io(format!("{}: {e}", parent.display()))
-                })?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
             }
-            let bytes = package_blob(root, package, bin)?;
-            write_package_bin(&destination, &bytes).map_err(|e| {
-                GenerationError::Io(format!("{}: {e}", destination.display()))
-            })?;
+            let bytes = package_blob(root, package, bin, stub_blobs)?;
+            write_package_bin(&destination, &bytes)
+                .map_err(|e| GenerationError::Io(format!("{}: {e}", destination.display())))?;
         }
     }
     Ok(())
@@ -2564,6 +2615,213 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+// ---- hooks: the rc a generation runs around its activation ----
+
+/// rc lines run once the root is mounted and the generation is known.
+pub const PHASE_PRE_ACTIVATION: &str = "boot.preActivationCommands";
+/// Named rc scripts, by name, after the generation's binaries are bound and
+/// its `svc` files applied, and before its units start.
+pub const PHASE_ACTIVATION: &str = "system.activationScripts";
+/// rc lines run after the generation's units have started.
+pub const PHASE_POST_BOOT: &str = "boot.postBootCommands";
+
+/// The phases in the order the activation runs them.
+pub const HOOK_PHASES: [&str; 3] = [PHASE_PRE_ACTIVATION, PHASE_ACTIVATION, PHASE_POST_BOOT];
+
+const HOOKS_MANIFEST_HEADER: &str = "R9HOOKS01";
+
+/// One hook of a generation, as `hooks.manifest` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hook {
+    /// The option that declared it: the phase.
+    pub phase: &'static str,
+    /// Its place among the generation's hooks, from 1.
+    pub order: u32,
+    /// A script's name; a list phase has none.
+    pub name: Option<String>,
+    /// Whether its failure stops the activation.
+    pub continue_on_error: bool,
+    /// BLAKE3 of the hook file's bytes.
+    pub hash: String,
+}
+
+impl Hook {
+    /// `<phase>/<name>`, or the phase alone: what a console line names it
+    /// by, and what `system.activationContinueOnError` lists.
+    pub fn id(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{}/{}", self.phase, name),
+            None => self.phase.to_owned(),
+        }
+    }
+
+    /// The hook file, relative to the generation's directory.
+    pub fn relative_path(&self) -> String {
+        match &self.name {
+            Some(name) => format!("hooks/{}/{}", self.phase, name),
+            None => format!("hooks/{}", self.phase),
+        }
+    }
+}
+
+/// A hook with the text of its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledHook {
+    pub hook: Hook,
+    pub text: String,
+}
+
+fn hook_lines(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+fn script_text(script: &str) -> String {
+    let mut text = script.to_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// The generation's hooks in the order the activation runs them: the
+/// pre-activation lines, the scripts by name, the post-boot lines.  A phase
+/// with no text is no hook.
+pub fn compile_hooks(spec: &NodeSpec) -> Vec<CompiledHook> {
+    let hooks = &mut Vec::new();
+    let mut push = |phase: &'static str, name: Option<String>, text: String| {
+        let id = match &name {
+            Some(name) => format!("{phase}/{name}"),
+            None => phase.to_owned(),
+        };
+        let mut hasher = Blake3::new();
+        hasher.update(text.as_bytes());
+        hooks.push(CompiledHook {
+            hook: Hook {
+                phase,
+                order: hooks.len() as u32 + 1,
+                continue_on_error: spec.activation_continue_on_error.contains(&id),
+                hash: hex_lower(&hasher.finalize()),
+                name,
+            },
+            text,
+        });
+    };
+    if !spec.boot_activation.pre_activation_commands.is_empty() {
+        push(PHASE_PRE_ACTIVATION, None, hook_lines(&spec.boot_activation.pre_activation_commands));
+    }
+    for (name, script) in &spec.activation_scripts {
+        push(PHASE_ACTIVATION, Some(name.clone()), script_text(script));
+    }
+    if !spec.boot_activation.post_boot_commands.is_empty() {
+        push(PHASE_POST_BOOT, None, hook_lines(&spec.boot_activation.post_boot_commands));
+    }
+    hooks.clone()
+}
+
+/// `hooks.manifest`: one record a hook, in run order — the phase, the
+/// order, the name (`-` for a list phase), whether its failure is
+/// tolerated, and the BLAKE3 of its file.
+pub fn hooks_manifest(hooks: &[Hook]) -> String {
+    let mut out = format!("{HOOKS_MANIFEST_HEADER}\n");
+    for hook in hooks {
+        out.push_str(&format!(
+            "hook\t{}\t{}\t{}\t{}\t{}\n",
+            hook.phase,
+            hook.order,
+            hook.name.as_deref().unwrap_or("-"),
+            u8::from(hook.continue_on_error),
+            hook.hash
+        ));
+    }
+    out
+}
+
+/// A script's name as `r9-nixcfg` admits it (`E_HOOK_NAME`).
+fn is_hook_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        })
+}
+
+fn hooks_manifest_error(line: usize, message: &str) -> GenerationError {
+    GenerationError::HooksManifest { line, message: message.to_owned() }
+}
+
+/// Reads back what [`hooks_manifest`] wrote.  A record that is not well
+/// formed, or a list out of run order, is refused: the manifest is what
+/// `boot-activate` runs.
+pub fn parse_hooks_manifest(text: &str) -> Result<Vec<Hook>, GenerationError> {
+    let mut lines = text.split('\n');
+    let header = lines.next().ok_or_else(|| hooks_manifest_error(1, "no header"))?;
+    if header != HOOKS_MANIFEST_HEADER {
+        return Err(hooks_manifest_error(1, &format!("want header {HOOKS_MANIFEST_HEADER}")));
+    }
+    let rest: Vec<&str> = lines.collect();
+    let records = if rest.last() == Some(&"") { &rest[..rest.len() - 1] } else { &rest[..] };
+    let mut hooks: Vec<Hook> = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let line = index + 2;
+        let bad = |message: String| hooks_manifest_error(line, &message);
+        let fields: Vec<&str> = record.split('\t').collect();
+        if fields.len() != 6 {
+            return Err(bad(format!("want 6 tab-separated fields, found {}", fields.len())));
+        }
+        if fields[0] != "hook" {
+            return Err(bad(format!("unknown record '{}'", fields[0])));
+        }
+        let Some(&phase) = HOOK_PHASES.iter().find(|phase| **phase == fields[1]) else {
+            return Err(bad(format!("unknown phase '{}'", fields[1])));
+        };
+        let order: u32 =
+            fields[2].parse().map_err(|_| bad(format!("bad order '{}'", fields[2])))?;
+        if order != index as u32 + 1 {
+            return Err(bad(format!("order {order} is not {}", index + 1)));
+        }
+        let name = match (phase, fields[3]) {
+            (PHASE_ACTIVATION, name) if is_hook_name(name) => Some(name.to_owned()),
+            (PHASE_ACTIVATION, name) => return Err(bad(format!("bad script name '{name}'"))),
+            (_, "-") => None,
+            (_, name) => return Err(bad(format!("a list phase has no name, found '{name}'"))),
+        };
+        let continue_on_error = match fields[4] {
+            "0" => false,
+            "1" => true,
+            other => return Err(bad(format!("continue is 0 or 1, found '{other}'"))),
+        };
+        if fields[5].len() != 64
+            || !fields[5].bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(bad(format!("'{}' is not a BLAKE3 digest", fields[5])));
+        }
+        if let Some(last) = hooks.last() {
+            let rank = |phase: &str| HOOK_PHASES.iter().position(|candidate| *candidate == phase);
+            match rank(phase).cmp(&rank(last.phase)) {
+                std::cmp::Ordering::Less => {
+                    return Err(bad(format!("{} runs after {}", phase, last.phase)));
+                }
+                std::cmp::Ordering::Equal => match (&last.name, &name) {
+                    (None, None) => {
+                        return Err(bad(format!("{phase} is listed twice")));
+                    }
+                    (Some(last_name), Some(name)) if last_name.as_str() >= name.as_str() => {
+                        return Err(bad(format!("'{name}' follows '{last_name}'")));
+                    }
+                    _ => {}
+                },
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        hooks.push(Hook { phase, order, name, continue_on_error, hash: fields[5].to_owned() });
+    }
+    Ok(hooks)
 }
 
 #[cfg(test)]

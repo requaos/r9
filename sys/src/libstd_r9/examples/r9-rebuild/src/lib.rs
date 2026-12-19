@@ -1,13 +1,20 @@
-#![forbid(unsafe_code)]
+// `deny`, not `forbid`: the activation's hook runner makes the two forks
+// that keep a child in this process's name space group, each under an
+// `allow` with its argument (`activation.rs`); nothing else is `unsafe`.
+#![deny(unsafe_code)]
+// `target_os = "r9"` is the std's own target name (as `init` allows it).
+#![allow(unexpected_cfgs)]
 
 //! Plan r9's declarative state realizer: the `r9nvram` A/B vault, the atomic
-//! `gen-NNNN` generation compiler, and the unit-diff supervisor.
+//! `gen-NNNN` generation compiler, the unit-diff supervisor and the
+//! activation.
 //!
 //! The crate is standalone: the pure modules are exercised on any host, and
 //! `cargo xtask std` builds the same binary as a native r9 ELF64.  Live
 //! activation is delegated to the resident supervisor (`/srv/r9-sup.ctl`);
 //! this binary never mutates system files behind the caller's back.
 
+pub mod activation;
 pub mod generation;
 pub mod nvram;
 pub mod supervisor;
@@ -21,34 +28,100 @@ use nvram::{
     read_latest_vault_record,
 };
 use supervisor::{
-    HostProcessLauncher, SessionChange, SessionPending, SupervisorState, compute_reconcile_plan,
+    DEFAULT_WATCHDOG_SECS, HostProcessLauncher, Posted, SessionChange, SessionPending,
+    SupervisorError, SupervisorLink, SupervisorState, clamp_watchdog_secs, compute_reconcile_plan,
+    reply_field,
 };
 
 pub const USAGE: &str = "\
 usage: r9-rebuild <command> [options]
 
-  check       --config <path> [--arch <x86_64|aarch64>]
-  build       --config <path> [--root <dir>] [--generations <n>] [--arch <arch>]
-  switch      --config <path> [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
-  install     --config <path> [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
-  rollback    [--root <dir>] [--to gen-NNNN] [--apply]
-  generations [--root <dir>]
-  nvram-seal  --device <path> --secret-file <path> --payload <file>
-              [--operator] [--policy passphrase|platform-seed|ephemeral|dual-operator]
-  nvram-verify --device <path> --secret-file <path> [--operator]
+  check         --config <path> [--arch <x86_64|aarch64>]
+  build         --config <path> [--root <dir>] [--generations <n>] [--arch <arch>]
+  switch        --config <path> [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
+  install       --config <path> [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
+  rollback      [--root <dir>] [--to gen-NNNN] [--apply]
+  generations   [--root <dir>]
+  test          [--config <path>] [--root <dir>] [--generations <n>] [--revert-after <secs>] [--arch <arch>]
+  confirm
+  status
+  boot-activate [--gen gen-NNNN] [--root <dir>]
+  nvram-seal    --device <path> --secret-file <path> --payload <file>
+                [--operator] [--policy passphrase|platform-seed|ephemeral|dual-operator]
+  nvram-verify  --device <path> --secret-file <path> [--operator]
+
+  build, switch, install and test take --allow-stub-blobs: a host test's
+  allowance to stage a text placeholder for a package blob the store does
+  not hold.  Never on a system.
 ";
+
+/// What `test` reads when `--config` is not given.
+pub const DEFAULT_CONFIG: &str = "/cfg/r9/configuration.nix";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
-    Check { config: String, arch: String },
-    Build { config: String, root: String, generations: usize, arch: String },
-    Switch { config: String, root: String, generations: usize, apply: bool, arch: String },
-    Install { config: String, root: String, generations: usize, yes: bool, arch: String },
-    Rollback { root: String, to: Option<String>, apply: bool },
-    Generations { root: String },
-    NvramSeal { device: String, secret_file: String, payload: String, operator: bool, policy: UnlockPolicy },
-    NvramVerify { device: String, secret_file: String, operator: bool },
+    Check {
+        config: String,
+        arch: String,
+    },
+    Build {
+        config: String,
+        root: String,
+        generations: usize,
+        arch: String,
+        stub_blobs: bool,
+    },
+    Switch {
+        config: String,
+        root: String,
+        generations: usize,
+        apply: bool,
+        arch: String,
+        stub_blobs: bool,
+    },
+    Install {
+        config: String,
+        root: String,
+        generations: usize,
+        yes: bool,
+        arch: String,
+        stub_blobs: bool,
+    },
+    Rollback {
+        root: String,
+        to: Option<String>,
+        apply: bool,
+    },
+    Generations {
+        root: String,
+    },
+    Test {
+        config: String,
+        root: String,
+        generations: usize,
+        revert_after: Option<u64>,
+        arch: String,
+        stub_blobs: bool,
+    },
+    Confirm,
+    Status,
+    BootActivate {
+        generation: Option<String>,
+        root: String,
+    },
+    NvramSeal {
+        device: String,
+        secret_file: String,
+        payload: String,
+        operator: bool,
+        policy: UnlockPolicy,
+    },
+    NvramVerify {
+        device: String,
+        secret_file: String,
+        operator: bool,
+    },
 }
 
 /// The host architecture used when `--arch` is omitted.
@@ -94,11 +167,14 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
     let mut apply = false;
     let mut yes = false;
     let mut to = None;
+    let mut revert_after = None;
+    let mut generation = None;
     let mut device = None;
     let mut secret_file = None;
     let mut payload = None;
     let mut operator = false;
     let mut policy = UnlockPolicy::PlatformSeed;
+    let mut stub_blobs = false;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -119,6 +195,15 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
                     .max(1);
             }
             "--to" => to = Some(args.value("--to")?),
+            "--gen" => generation = Some(args.value("--gen")?),
+            "--revert-after" => {
+                let value = args.value("--revert-after")?;
+                revert_after = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --revert-after '{value}'"))?,
+                );
+            }
             "--device" => device = Some(args.value("--device")?),
             "--secret-file" => secret_file = Some(args.value("--secret-file")?),
             "--payload" => payload = Some(args.value("--payload")?),
@@ -135,10 +220,14 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
             "--apply" => apply = true,
             "--yes" => yes = true,
             "--operator" => operator = true,
+            "--allow-stub-blobs" => stub_blobs = true,
             other => return Err(format!("unrecognized argument '{other}'\n{USAGE}")),
         }
     }
 
+    if stub_blobs && !matches!(command, "build" | "switch" | "install" | "test") {
+        return Err(format!("'{command}' takes no --allow-stub-blobs"));
+    }
     let need_config = |command: &str| {
         config.clone().ok_or_else(|| format!("'{command}' requires --config <path>"))
     };
@@ -148,15 +237,42 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
 
     match command {
         "check" => Ok(CliCommand::Check { config: need_config(command)?, arch }),
-        "build" => Ok(CliCommand::Build { config: need_config(command)?, root, generations, arch }),
-        "switch" => {
-            Ok(CliCommand::Switch { config: need_config(command)?, root, generations, apply, arch })
-        }
-        "install" => {
-            Ok(CliCommand::Install { config: need_config(command)?, root, generations, yes, arch })
-        }
+        "build" => Ok(CliCommand::Build {
+            config: need_config(command)?,
+            root,
+            generations,
+            arch,
+            stub_blobs,
+        }),
+        "switch" => Ok(CliCommand::Switch {
+            config: need_config(command)?,
+            root,
+            generations,
+            apply,
+            arch,
+            stub_blobs,
+        }),
+        "install" => Ok(CliCommand::Install {
+            config: need_config(command)?,
+            root,
+            generations,
+            yes,
+            arch,
+            stub_blobs,
+        }),
         "rollback" => Ok(CliCommand::Rollback { root, to, apply }),
         "generations" => Ok(CliCommand::Generations { root }),
+        "test" => Ok(CliCommand::Test {
+            config: config.unwrap_or_else(|| DEFAULT_CONFIG.to_owned()),
+            root,
+            generations,
+            revert_after,
+            arch,
+            stub_blobs,
+        }),
+        "confirm" => Ok(CliCommand::Confirm),
+        "status" => Ok(CliCommand::Status),
+        "boot-activate" => Ok(CliCommand::BootActivate { generation, root }),
         "nvram-seal" => Ok(CliCommand::NvramSeal {
             device: need("--device", &device)?,
             secret_file: need("--secret-file", &secret_file)?,
@@ -184,8 +300,9 @@ fn bound_check(compiled: &CompiledGeneration) -> Result<(), String> {
     Ok(())
 }
 
-fn root_for(root: &str) -> GenerationRoot {
-    GenerationRoot::new(root)
+fn root_for(root: &str, stub_blobs: bool) -> GenerationRoot {
+    let root = GenerationRoot::new(root);
+    if stub_blobs { root.with_stub_blobs() } else { root }
 }
 
 #[cfg(target_os = "r9")]
@@ -279,8 +396,56 @@ fn desktop_notes(
     lines
 }
 
-/// Runs one CLI command and returns the lines it would print.
+/// What `test`, `confirm` and `status` say when no resident is posted.
+pub const NEEDS_SUPERVISOR: &str =
+    "the resident supervisor is not posted: r9-rebuild boot-activate posts /srv/r9-sup.ctl";
+
+/// Runs one CLI command against the resident at `/srv/r9-sup.ctl`, when one
+/// is posted, and returns the lines it would print.
 pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
+    run_cli_with(raw, &Posted)
+}
+
+/// The counts a resident's answer to `SWITCH` carries.
+struct Switched {
+    kept: String,
+    stopped: String,
+    reloaded: String,
+    started: String,
+    pending: String,
+}
+
+impl Switched {
+    fn applied(&self) -> String {
+        format!(
+            "APPLIED kept={} stopped={} reloaded={} started={} session_pending={}",
+            self.kept, self.stopped, self.reloaded, self.started, self.pending
+        )
+    }
+}
+
+/// `SWITCH <gen>` to the resident: its counts.  The resident has bound the
+/// generation, reconciled its units and moved `/cfg/r9/current`; a refusal
+/// leaves the running system as it was.
+fn switch_via(link: &dyn SupervisorLink, gen_id: &str) -> Result<Switched, String> {
+    let answer = link.rpc(&format!("SWITCH {gen_id}"))?;
+    let field = |name: &str| {
+        reply_field(&answer, name).map(str::to_owned).ok_or_else(|| {
+            format!("the supervisor's answer to SWITCH {gen_id} has no '{name}': '{answer}'")
+        })
+    };
+    Ok(Switched {
+        kept: field("kept")?,
+        stopped: field("stopped")?,
+        reloaded: field("reloaded")?,
+        started: field("started")?,
+        pending: field("session_pending")?,
+    })
+}
+
+/// Runs one CLI command, reaching the resident supervisor through `link`,
+/// and returns the lines it would print.
+pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<String>, String> {
     let command = parse_cli(raw)?;
     match command {
         CliCommand::Help => Ok(USAGE.lines().map(ToOwned::to_owned).collect()),
@@ -297,12 +462,11 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
                 compiled.units.len()
             )])
         }
-        CliCommand::Build { config, root, generations, arch } => {
+        CliCommand::Build { config, root, generations, arch, stub_blobs } => {
             let evaluated = evaluate(&config, &arch)?;
-            let root = root_for(&root);
-            let compiled = root
-                .write_generation(&evaluated, true, generations)
-                .map_err(|e| e.to_string())?;
+            let root = root_for(&root, stub_blobs);
+            let compiled =
+                root.write_generation(&evaluated, true, generations).map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
             let mut lines = vec![format!(
                 "Staged {} digest={} units={}",
@@ -315,16 +479,41 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             }
             Ok(lines)
         }
-        CliCommand::Switch { config, root, generations, apply, arch } => {
+        CliCommand::Switch { config, root, generations, apply, arch, stub_blobs } => {
             let evaluated = evaluate(&config, &arch)?;
-            let root = root_for(&root);
+            let root = root_for(&root, stub_blobs);
             let previous = root.read_current();
-            let compiled = root
-                .write_generation(&evaluated, true, generations)
-                .map_err(|e| e.to_string())?;
+            let compiled =
+                root.write_generation(&evaluated, true, generations).map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
+            if link.posted() {
+                // The resident does the switch: without `--apply` as with it,
+                // since a generation bound here and units left there would
+                // be two systems in one name space.
+                let mut lines = Vec::new();
+                apply_sysname(&evaluated.spec.sysname, &mut lines);
+                let switched = switch_via(link, &compiled.gen_id)?;
+                lines.push(format!(
+                    "OK gen={} kept={} stopped={} reloaded={} started={}",
+                    compiled.gen_id,
+                    switched.kept,
+                    switched.stopped,
+                    switched.reloaded,
+                    switched.started
+                ));
+                if compiled.initrd_rebuild_required {
+                    lines.push(format!("initrd-rebuild-required {}", compiled.gen_id));
+                }
+                if switched.pending != "0" {
+                    lines.push(format!("desktop: session reload pending ({})", compiled.gen_id));
+                }
+                lines.push(switched.applied());
+                lines.push(format!("STATUS {}", link.rpc("STATUS")?));
+                return Ok(lines);
+            }
             let active = previous.map(|num| units_of(&root, num)).unwrap_or_default();
-            let plan = compute_reconcile_plan(&active, &compiled.units).map_err(|e| e.to_string())?;
+            let plan =
+                compute_reconcile_plan(&active, &compiled.units).map_err(|e| e.to_string())?;
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
             activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
             let mut lines = vec![format!(
@@ -363,16 +552,17 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             }
             Ok(lines)
         }
-        CliCommand::Install { config, root, generations, yes, arch } => {
+        CliCommand::Install { config, root, generations, yes, arch, stub_blobs } => {
             if !yes {
-                return Err("install requires --yes (it promotes the generation to current)".to_owned());
+                return Err(
+                    "install requires --yes (it promotes the generation to current)".to_owned()
+                );
             }
             let evaluated = evaluate(&config, &arch)?;
-            let root = root_for(&root);
+            let root = root_for(&root, stub_blobs);
             let previous = root.read_current();
-            let compiled = root
-                .write_generation(&evaluated, true, generations)
-                .map_err(|e| e.to_string())?;
+            let compiled =
+                root.write_generation(&evaluated, true, generations).map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
             activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
@@ -389,9 +579,25 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             Ok(lines)
         }
         CliCommand::Rollback { root, to, apply } => {
-            let root = root_for(&root);
+            let root = root_for(&root, false);
             let current = root.read_current();
             let target = root.rollback_target(to.as_deref()).map_err(|e| e.to_string())?;
+            let gen_id = format!("gen-{target:04}");
+            if link.posted() {
+                // The resident does the rollback, as it does a switch.
+                let mut lines = Vec::new();
+                let switched = switch_via(link, &gen_id)?;
+                lines.push(format!(
+                    "Rolled back to {gen_id} kept={} stopped={} reloaded={} started={}",
+                    switched.kept, switched.stopped, switched.reloaded, switched.started
+                ));
+                if switched.pending != "0" {
+                    lines.push(format!("desktop: session reload pending ({gen_id})"));
+                }
+                lines.push(switched.applied());
+                lines.push(format!("STATUS {}", link.rpc("STATUS")?));
+                return Ok(lines);
+            }
             let active = current.map(|num| units_of(&root, num)).unwrap_or_default();
             let desired = units_of(&root, target);
             let target_arch = root.read_manifest(target).map_err(|e| e.to_string())?.arch;
@@ -429,8 +635,33 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             }
             Ok(lines)
         }
+        CliCommand::Test { config, root, generations, revert_after, arch, stub_blobs } => {
+            if !link.posted() {
+                return Err(NEEDS_SUPERVISOR.to_owned());
+            }
+            let evaluated = evaluate(&config, &arch)?;
+            let root = root_for(&root, stub_blobs);
+            // Staged and not promoted: neither the pointer nor the boot menu
+            // moves for a test; the resident's watchdog is what reverts it.
+            let compiled =
+                root.write_generation(&evaluated, false, generations).map_err(|e| e.to_string())?;
+            bound_check(&compiled)?;
+            let secs = clamp_watchdog_secs(revert_after.unwrap_or(DEFAULT_WATCHDOG_SECS));
+            let answer = link.rpc(&format!("TEST {} {}", compiled.gen_id, secs))?;
+            Ok(vec![answer])
+        }
+        CliCommand::Confirm if link.posted() => link.rpc("CONFIRM").map(|answer| vec![answer]),
+        CliCommand::Status if link.posted() => {
+            link.rpc("STATUS").map(|status| vec![format!("STATUS {status}")])
+        }
+        CliCommand::Confirm | CliCommand::Status => Err(NEEDS_SUPERVISOR.to_owned()),
+        CliCommand::BootActivate { .. } => {
+            Err("boot-activate is the resident supervisor itself: it activates a generation, \
+             posts /srv/r9-sup.ctl and does not return"
+                .to_owned())
+        }
         CliCommand::Generations { root } => {
-            let root = root_for(&root);
+            let root = root_for(&root, false);
             let info = root.info();
             if info.is_empty() {
                 return Ok(vec!["no generations".to_owned()]);
@@ -485,6 +716,198 @@ pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
             let lines = plaintext.iter().filter(|byte| **byte == b'\n').count();
             Ok(vec![format!("OK tx_seq={seq} bytes={} lines={lines}", plaintext.len())])
         }
+    }
+}
+
+/// Names the node in the kernel on a switch (`#c/sysname`, which only the
+/// hostowner may write): a refused write is a line of its own, not a failure.
+#[cfg(target_os = "r9")]
+fn apply_sysname(sysname: &str, lines: &mut Vec<String>) {
+    if let Err(error) = std::fs::write("/dev/sysname", sysname.as_bytes()) {
+        lines.push(format!("sysname not set: {error}"));
+    }
+}
+
+#[cfg(not(target_os = "r9"))]
+fn apply_sysname(_sysname: &str, _lines: &mut Vec<String>) {}
+
+/// The live system of a resident: the generations under a root,
+/// `/cfg/r9/current`, and the `/bin` binding of the name space group this
+/// process is in — every shell's, when `termrc`/`cpurc` started it.
+#[derive(Clone, Debug)]
+pub struct RootedSystem {
+    root: GenerationRoot,
+}
+
+impl RootedSystem {
+    pub fn new(root: GenerationRoot) -> Self {
+        Self { root }
+    }
+
+    fn number(gen_id: &str) -> Result<u32, SupervisorError> {
+        generation::generation_number(gen_id).ok_or_else(|| {
+            SupervisorError::GenerationUnavailable {
+                gen_id: gen_id.to_owned(),
+                message: "not a generation (gen-NNNN)".to_owned(),
+            }
+        })
+    }
+
+    fn arch_of(&self, gen_id: &str) -> Result<r9_nixcfg::schema::Arch, SupervisorError> {
+        self.root.read_manifest(Self::number(gen_id)?).map(|manifest| manifest.arch).map_err(
+            |error| SupervisorError::GenerationUnavailable {
+                gen_id: gen_id.to_owned(),
+                message: error.to_string(),
+            },
+        )
+    }
+}
+
+impl supervisor::ResidentSystem for RootedSystem {
+    fn units(&self, gen_id: &str) -> Result<Vec<generation::UnitSpec>, SupervisorError> {
+        self.root.read_manifest(Self::number(gen_id)?).map(|manifest| manifest.units).map_err(
+            |error| SupervisorError::GenerationUnavailable {
+                gen_id: gen_id.to_owned(),
+                message: error.to_string(),
+            },
+        )
+    }
+
+    fn set_current(&mut self, gen_id: &str) -> Result<(), SupervisorError> {
+        self.root.write_current(Self::number(gen_id)?).map_err(|error| {
+            SupervisorError::PointerFailed { gen_id: gen_id.to_owned(), message: error.to_string() }
+        })
+    }
+
+    fn bind_generation(&mut self, from: Option<&str>, to: &str) -> Result<(), SupervisorError> {
+        let arch = self.arch_of(to).map_err(|_| SupervisorError::BindFailed {
+            gen_id: to.to_owned(),
+            message: "no service.manifest".to_owned(),
+        })?;
+        // The generation that was bound goes first, best effort: it may
+        // never have been bound here.
+        let previous = from.map(Self::number).transpose().ok().flatten();
+        activate_bin_generation(self.root.root(), arch, previous, Self::number(to)?)
+            .map_err(|error| SupervisorError::BindFailed { gen_id: to.to_owned(), message: error })
+    }
+}
+
+/// The generation `boot-activate` activates: `--gen`'s, else the one
+/// `/cfg/r9/current` names, else the error that says so.
+pub fn activation_generation(
+    root: &GenerationRoot,
+    generation: Option<&str>,
+) -> Result<(u32, String), String> {
+    let number = match generation {
+        Some(id) => generation::generation_number(id)
+            .ok_or_else(|| format!("--gen '{id}' is not a generation (gen-NNNN)"))?,
+        None => root
+            .read_current()
+            .ok_or_else(|| "no active generation found in /cfg/r9/current".to_owned())?,
+    };
+    Ok((number, format!("gen-{number:04}")))
+}
+
+/// How [`boot_activate`] ended before the resident served.  `Unsaid` is an
+/// error nothing has printed; `Said` is an activation that stopped, at the
+/// hook named: its own `r9-system: FAIL <hook>` was its last line, and the
+/// program prints nothing after it.
+#[derive(Debug)]
+#[cfg(target_os = "r9")]
+pub enum BootActivateError {
+    Unsaid(String),
+    Said(String),
+}
+
+/// An error nothing has printed, as [`boot_activate`] returns it.
+#[cfg(target_os = "r9")]
+fn unsaid<T>(result: Result<T, String>) -> Result<T, BootActivateError> {
+    result.map_err(BootActivateError::Unsaid)
+}
+
+/// `boot-activate [--gen <id>] [--root <dir>]`: the activation of the
+/// generation in this process's name space group, printed as it goes, then
+/// the resident supervisor at `/srv/r9-sup.ctl`, until `QUIT`.  `raw` is
+/// the program's whole argv, as [`run_cli`] takes it.
+#[cfg(target_os = "r9")]
+pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
+    use std::io::Write;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::r9::{Rfork, rfork_self};
+    use supervisor::run_supervisor_event_loop;
+
+    let CliCommand::BootActivate { generation, root } = unsaid(parse_cli(raw))? else {
+        return Err(BootActivateError::Unsaid("not boot-activate".to_owned()));
+    };
+    // A note group of the resident's own.  DEL posts `interrupt` to the
+    // note groups of the console's readers (`port/src/devcons.rs`), and the
+    // rc that started this process is one: without this the first DEL typed
+    // at a prompt would end the supervisor.  (rc's `&` gives its jobs one
+    // too; a launcher that forgets the `&` must not take the system down.)
+    unsaid(
+        rfork_self(Rfork::RFNOTEG).map_err(|error| format!("a note group of its own: {error}")),
+    )?;
+    let root = root_for(&root, false);
+    let (number, gen_id) = unsaid(activation_generation(&root, generation.as_deref()))?;
+    let hooks = unsaid(root.read_hooks(number).map_err(|error| format!("{gen_id}: {error}")))?;
+
+    let mut say = |line: &str| {
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    };
+    let mut runner = unsaid(activation::HookProcess::start())?;
+    let mut files = activation::RootFiles { root: root.root().to_path_buf() };
+    let mut system = RootedSystem::new(root.clone());
+    let mut state = SupervisorState::new(HostProcessLauncher::new(root.root().join("sys/log")));
+    // A stop has said its own last line: nothing follows it, not the exit
+    // line a program otherwise prints for its error.
+    if let Err(stopped) = activation::activate(
+        &mut state,
+        &mut system,
+        &mut files,
+        &hooks,
+        &mut runner,
+        &gen_id,
+        &mut say,
+    ) {
+        return Err(BootActivateError::Said(stopped));
+    }
+    // The helper ends with its pipe.  It is not awaited: a unit's `Command`
+    // has a waiter thread reading `await(2)` records and passing over any
+    // that is not its child's, and a second awaiter could take a unit's.
+    drop(runner);
+
+    // The control pipe is one `pipe(2)`: `#|/data` and `#|/data1` opened by
+    // name are two unrelated pipes.
+    let (commands, client) = unsaid(std::io::pipe().map_err(|error| format!("pipe: {error}")))?;
+    let client = OwnedFd::from(client);
+    let posting = unsaid(post_control(client.as_fd()))?;
+    let commands = std::fs::File::from(OwnedFd::from(commands));
+    let replies =
+        unsaid(commands.try_clone().map_err(|error| format!("dup the control pipe: {error}")))?;
+    let served = run_supervisor_event_loop(state, system, commands, replies);
+    drop(posting);
+    unsaid(served)
+}
+
+/// Posts the client end as `/srv/r9-sup.ctl`; an entry a dead resident left
+/// is removed and the post made once more.
+#[cfg(target_os = "r9")]
+fn post_control(client: std::os::fd::BorrowedFd<'_>) -> Result<std::fs::File, String> {
+    use std::os::r9::post_service;
+
+    const NAME: &str = "r9-sup.ctl";
+    let stale = |error: &std::io::Error| {
+        error.kind() == std::io::ErrorKind::AlreadyExists
+            || error.to_string().contains("name exists")
+    };
+    match post_service(NAME, client) {
+        Err(error) if stale(&error) => {
+            std::fs::remove_file(format!("/srv/{NAME}"))
+                .map_err(|error| format!("remove /srv/{NAME}: {error}"))?;
+            post_service(NAME, client).map_err(|error| format!("post /srv/{NAME}: {error}"))
+        }
+        posted => posted.map_err(|error| format!("post /srv/{NAME}: {error}")),
     }
 }
 

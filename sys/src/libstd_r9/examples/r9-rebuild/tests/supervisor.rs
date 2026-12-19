@@ -288,3 +288,305 @@ fn host_launcher_refuses_to_spawn_or_reload_the_session_desktop() {
     assert!(launcher.start(&rio).is_err());
     assert!(launcher.reload(&rio).is_err());
 }
+
+// ---- the resident supervisor: one control line in, one reply out ----
+
+use std::collections::BTreeMap;
+
+use r9_rebuild::supervisor::{
+    DEFAULT_WATCHDOG_SECS, ResidentSystem, clamp_watchdog_secs, handle_ctl_command, maintenance,
+    rpc_over, run_supervisor_event_loop,
+};
+
+/// The generations on disk, `/cfg/r9/current` and the `/bin` binding, as lists.
+#[derive(Default)]
+struct FakeSystem {
+    generations: BTreeMap<&'static str, Vec<UnitSpec>>,
+    current: Vec<String>,
+    binds: Vec<(Option<String>, String)>,
+    refuse_bind_to: Option<String>,
+}
+
+impl ResidentSystem for FakeSystem {
+    fn units(&self, gen_id: &str) -> Result<Vec<UnitSpec>, SupervisorError> {
+        self.generations.get(gen_id).cloned().ok_or_else(|| {
+            SupervisorError::GenerationUnavailable {
+                gen_id: gen_id.to_owned(),
+                message: "no service.manifest".to_owned(),
+            }
+        })
+    }
+
+    fn set_current(&mut self, gen_id: &str) -> Result<(), SupervisorError> {
+        self.current.push(gen_id.to_owned());
+        Ok(())
+    }
+
+    fn bind_generation(&mut self, from: Option<&str>, to: &str) -> Result<(), SupervisorError> {
+        if self.refuse_bind_to.as_deref() == Some(to) {
+            return Err(SupervisorError::BindFailed {
+                gen_id: to.to_owned(),
+                message: "bind refused".to_owned(),
+            });
+        }
+        self.binds.push((from.map(str::to_owned), to.to_owned()));
+        Ok(())
+    }
+}
+
+fn units(specs: &[(&str, UnitKind, &str)]) -> Vec<UnitSpec> {
+    specs.iter().map(|(id, kind, hash)| unit(id, *kind, hash)).collect()
+}
+
+/// A resident that activated gen-0001: venti and exportfs.cpu (stateful),
+/// discover and its beacon.
+fn booted() -> (SupervisorState<MockProcessLauncher>, FakeSystem) {
+    let gen1 = units(&[
+        ("venti", UnitKind::Daemon, "v1"),
+        ("exportfs.cpu", UnitKind::Daemon, "e1"),
+        ("discover", UnitKind::Daemon, "d1"),
+        ("beacon.discover", UnitKind::Beacon, "b1"),
+    ]);
+    let gen2 = units(&[
+        ("venti", UnitKind::Daemon, "v1"),
+        ("exportfs.cpu", UnitKind::Daemon, "e1"),
+        ("discover", UnitKind::Daemon, "d2"),
+        ("beacon.discover", UnitKind::Beacon, "b2"),
+    ]);
+    let gen3 = units(&[
+        ("venti", UnitKind::Daemon, "v1"),
+        ("exportfs.cpu", UnitKind::Daemon, "e2"),
+        ("discover", UnitKind::Daemon, "d2"),
+    ]);
+    let system = FakeSystem {
+        generations: BTreeMap::from([
+            ("gen-0001", gen1.clone()),
+            ("gen-0002", gen2),
+            ("gen-0003", gen3),
+        ]),
+        ..Default::default()
+    };
+    let mut state = SupervisorState::new(MockProcessLauncher::new());
+    state.switch("gen-0001", &gen1).unwrap();
+    (state, system)
+}
+
+/// How many times the unit has been started.
+fn starts(state: &SupervisorState<MockProcessLauncher>, id: &str) -> usize {
+    state.backend().start_order().iter().filter(|started| started.as_str() == id).count()
+}
+
+#[test]
+fn ctl_switch_keeps_stateful_units_running_and_moves_the_binding() {
+    let (mut state, mut system) = booted();
+    let (venti, exportfs) = (starts(&state, "venti"), starts(&state, "exportfs.cpu"));
+    let reply = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0002", 0);
+    assert_eq!(reply, "OK gen=gen-0002 kept=2 stopped=2 reloaded=0 started=2 session_pending=0");
+    // venti and exportfs.cpu were neither stopped, restarted nor reloaded: they keep their pids.
+    assert_eq!((starts(&state, "venti"), starts(&state, "exportfs.cpu")), (venti, exportfs));
+    assert!(
+        !state
+            .backend()
+            .stop_order()
+            .iter()
+            .any(|id| id.as_str() == "venti" || id.as_str() == "exportfs.cpu")
+    );
+    assert!(state.backend().reload_order().is_empty());
+    assert_eq!(state.backend().stop_order(), &["beacon.discover", "discover"]);
+    assert!(state.status(0).to_string().contains("state=stable"));
+    assert_eq!(system.binds, vec![(Some("gen-0001".to_owned()), "gen-0002".to_owned())]);
+    assert_eq!(system.current, vec!["gen-0002"]);
+
+    // gen-0003 changes exportfs.cpu (reloaded in place) and drops the beacon.
+    let reply = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0003", 0);
+    assert_eq!(reply, "OK gen=gen-0003 kept=2 stopped=1 reloaded=1 started=0 session_pending=0");
+    assert_eq!(state.backend().reload_order(), &["exportfs.cpu"]);
+    assert_eq!(system.binds.last(), Some(&(Some("gen-0002".to_owned()), "gen-0003".to_owned())));
+}
+
+#[test]
+fn ctl_switch_to_the_running_generation_moves_nothing_but_the_pointer() {
+    let (mut state, mut system) = booted();
+    let starts = state.backend().start_order().len();
+    let reply = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0001", 0);
+    assert_eq!(reply, "OK gen=gen-0001 kept=4 stopped=0 reloaded=0 started=0 session_pending=0");
+    assert!(system.binds.is_empty());
+    assert_eq!(system.current, vec!["gen-0001"]);
+    assert_eq!(state.backend().start_order().len(), starts);
+    assert!(state.backend().stop_order().is_empty());
+}
+
+#[test]
+fn ctl_test_reverts_by_the_watchdog_unless_confirmed() {
+    let (mut state, mut system) = booted();
+    let reply = handle_ctl_command(&mut state, &mut system, "TEST gen-0002 10", 5);
+    assert_eq!(
+        reply,
+        "OK gen=gen-0002 kept=2 stopped=2 reloaded=0 started=2 session_pending=0 \
+         watchdog=10s revert_to=gen-0001"
+    );
+    // A test stages: the pointer does not move.
+    assert!(system.current.is_empty());
+    assert_eq!(system.binds, vec![(Some("gen-0001".to_owned()), "gen-0002".to_owned())]);
+
+    let before = maintenance(&mut state, &mut system, 14).unwrap();
+    assert!(before.rolled_back.is_none());
+    let at_deadline = maintenance(&mut state, &mut system, 15).unwrap();
+    assert_eq!(at_deadline.rolled_back, Some(("gen-0002".to_owned(), "gen-0001".to_owned())));
+    assert_eq!(state.current_generation(), Some("gen-0001"));
+    assert!(state.pending_test().is_none());
+    assert_eq!(system.binds.last(), Some(&(Some("gen-0002".to_owned()), "gen-0001".to_owned())));
+    assert_eq!(system.current, vec!["gen-0001"]);
+    assert!(state.backend().is_running("discover"));
+
+    let (mut state, mut system) = booted();
+    handle_ctl_command(&mut state, &mut system, "TEST gen-0002 10", 0);
+    assert_eq!(
+        handle_ctl_command(&mut state, &mut system, "CONFIRM", 3),
+        "OK confirmed gen=gen-0002"
+    );
+    assert_eq!(system.current, vec!["gen-0002"]);
+    assert!(maintenance(&mut state, &mut system, 1000).unwrap().rolled_back.is_none());
+    assert_eq!(state.current_generation(), Some("gen-0002"));
+    assert_eq!(
+        handle_ctl_command(&mut state, &mut system, "CONFIRM", 4),
+        "OK no-pending-watchdog gen=gen-0002"
+    );
+    assert_eq!(system.current, vec!["gen-0002"]);
+}
+
+#[test]
+fn the_watchdog_is_clamped_and_one_test_at_a_time() {
+    assert_eq!(
+        (clamp_watchdog_secs(0), clamp_watchdog_secs(10), clamp_watchdog_secs(99_999)),
+        (5, 10, 3600)
+    );
+    assert_eq!(DEFAULT_WATCHDOG_SECS, 120);
+    let (mut state, mut system) = booted();
+    let reply = handle_ctl_command(&mut state, &mut system, "TEST gen-0002 0", 0);
+    assert!(reply.ends_with("watchdog=5s revert_to=gen-0001"), "{reply}");
+    for line in ["TEST gen-0003 30", "SWITCH gen-0003"] {
+        let reply = handle_ctl_command(&mut state, &mut system, line, 1);
+        assert_eq!(reply, "ERR a test watchdog is already pending", "{line}");
+    }
+}
+
+#[test]
+fn ctl_refusals_are_err_replies_that_change_nothing() {
+    let (mut state, mut system) = booted();
+    for line in [
+        "",
+        "FROB gen-0002",
+        "SWITCH",
+        "TEST gen-0002",
+        "TEST gen-0002 soon",
+        "CONFIRM now",
+        "STATUS extra",
+    ] {
+        let reply = handle_ctl_command(&mut state, &mut system, line, 0);
+        assert!(reply.starts_with("ERR "), "{line:?}: {reply}");
+    }
+    assert_eq!(
+        handle_ctl_command(&mut state, &mut system, "FROB gen-0002", 0),
+        "ERR invalid command 'FROB gen-0002': unknown supervisor command 'FROB'"
+    );
+    let missing = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0009", 0);
+    assert!(missing.starts_with("ERR generation 'gen-0009': "), "{missing}");
+    assert!(system.binds.is_empty() && system.current.is_empty());
+    assert_eq!(state.current_generation(), Some("gen-0001"));
+}
+
+#[test]
+fn a_failed_reconcile_or_a_failed_binding_leaves_the_running_generation_in_place() {
+    let (mut state, mut system) = booted();
+    state.backend_mut().fail_next_start("discover");
+    let reply = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0002", 0);
+    assert!(
+        reply.starts_with("ERR reconciliation failed: failed to start unit 'discover': "),
+        "{reply}"
+    );
+    // The binaries go back under the units that were restored.
+    assert_eq!(
+        system.binds,
+        vec![
+            (Some("gen-0001".to_owned()), "gen-0002".to_owned()),
+            (Some("gen-0002".to_owned()), "gen-0001".to_owned())
+        ]
+    );
+    assert!(system.current.is_empty());
+    assert_eq!(state.current_generation(), Some("gen-0001"));
+    assert!(
+        state.backend().is_running("discover") && state.backend().is_running("beacon.discover")
+    );
+
+    let (mut state, mut system) = booted();
+    system.refuse_bind_to = Some("gen-0002".to_owned());
+    let reply = handle_ctl_command(&mut state, &mut system, "SWITCH gen-0002", 0);
+    assert_eq!(reply, "ERR cannot bind the binaries of generation 'gen-0002': bind refused");
+    assert!(state.backend().stop_order().is_empty());
+    assert!(system.current.is_empty());
+}
+
+/// Task 1's restart count: each time a tick respawns a unit it counts one
+/// more; a plan that starts the unit again counts from nothing, and one
+/// that keeps it running leaves what there is.
+#[test]
+fn each_respawn_of_a_crashed_unit_is_counted_until_a_plan_starts_it_again() {
+    let mut supervisor = SupervisorState::new(MockProcessLauncher::new());
+    supervisor.switch("gen-0001", &[daemon("crlsync", "c1")]).unwrap();
+    assert_eq!(supervisor.restart_count("crlsync"), 0, "a plan's start is no restart");
+    assert_eq!(supervisor.restart_count("discover"), 0, "a unit it does not hold");
+
+    supervisor.backend_mut().crash("crlsync");
+    assert_eq!(supervisor.tick(10).unwrap().restarted, vec!["crlsync"]);
+    assert_eq!(supervisor.restart_count("crlsync"), 1);
+    // Well after the first: whatever a restart waits for has passed.
+    supervisor.backend_mut().crash("crlsync");
+    assert_eq!(supervisor.tick(1000).unwrap().restarted, vec!["crlsync"]);
+    assert_eq!(supervisor.restart_count("crlsync"), 2);
+
+    // Kept by the next generation's plan: the count stays.
+    supervisor.switch("gen-0002", &[daemon("crlsync", "c1")]).unwrap();
+    assert_eq!(supervisor.restart_count("crlsync"), 2);
+    // Changed: the plan starts it again, from nothing.
+    supervisor.switch("gen-0003", &[daemon("crlsync", "c2")]).unwrap();
+    assert_eq!(supervisor.restart_count("crlsync"), 0);
+}
+
+#[test]
+fn maintenance_restarts_a_crashed_unit_on_its_tick() {
+    let (mut state, mut system) = booted();
+    state.backend_mut().crash("discover");
+    let outcome = maintenance(&mut state, &mut system, 1).unwrap();
+    assert_eq!(outcome.restarted, vec!["discover"]);
+    assert!(outcome.rolled_back.is_none());
+    assert!(state.backend().is_running("discover"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_event_loop_answers_each_line_and_ends_on_quit() {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+
+    let (state, system) = booted();
+    let (server, mut client) = UnixStream::pair().unwrap();
+    let writer = server.try_clone().unwrap();
+    let serving =
+        std::thread::spawn(move || run_supervisor_event_loop(state, system, server, writer));
+    let mut replies = BufReader::new(client.try_clone().unwrap());
+
+    assert_eq!(
+        rpc_over("STATUS", &mut client, &mut replies).unwrap(),
+        "gen=gen-0001 desired=gen-0001 previous=- state=stable session=synced \
+         units=beacon.discover,discover,exportfs.cpu,venti"
+    );
+    assert_eq!(
+        rpc_over("SWITCH gen-0002", &mut client, &mut replies).unwrap(),
+        "gen=gen-0002 kept=2 stopped=2 reloaded=0 started=2 session_pending=0"
+    );
+    let refused = rpc_over("WHAT", &mut client, &mut replies).unwrap_err();
+    assert!(refused.starts_with("invalid command 'WHAT': unknown supervisor command"), "{refused}");
+    assert_eq!(rpc_over("QUIT", &mut client, &mut replies).unwrap(), "bye gen=gen-0002");
+    serving.join().unwrap().unwrap();
+}

@@ -14,6 +14,9 @@ description = "Plan r9 declarative generation realizer, r9nvram sealer and servi
 r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
 r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
+# The activation applies a generation's `svc/namespace.extra` with init's
+# namespace-file reader (`newns::add`).
+init = { path = "../init" }
 crypto = { path = "../../../../../crypto" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 

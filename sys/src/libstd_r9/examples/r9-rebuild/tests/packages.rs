@@ -126,7 +126,7 @@ fn unit_hash(compiled: &r9_rebuild::generation::CompiledGeneration, id: &str) ->
 fn package_upgrade_changes_only_upgraded_daemon_and_rollback_restores_v1() {
     let root = temp_root("lifecycle");
     write_index(&root, "0.1.0", score(0x11), "1.0.0", score(0x22));
-    let gens = GenerationRoot::new(&root);
+    let gens = GenerationRoot::new(&root).with_stub_blobs();
     let evaluated = evaluate();
 
     let gen1 = gens.write_generation(&evaluated, false, 10).expect("gen1");
@@ -208,7 +208,7 @@ fn local_pkgs_idx_is_used_and_tampering_fails_closed() {
     );
     let evaluated = evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "x86_64").unwrap();
     write_index(&root, "0.1.0", score(0x11), "1.0.0", score(0x22));
-    let gens = GenerationRoot::new(&root);
+    let gens = GenerationRoot::new(&root).with_stub_blobs();
     // Use environment.systemPackages-only resolution; implicit local index path.
     let compiled = gens.write_generation(&evaluated, false, 10).expect("local index");
     assert_eq!(compiled.package_count, 5);
@@ -221,5 +221,78 @@ fn local_pkgs_idx_is_used_and_tampering_fails_closed() {
     fs::write(&idx_path, text).unwrap();
     let err = gens.write_generation(&evaluated, false, 10).unwrap_err();
     assert!(err.to_string().contains("signature"), "{err}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The store holds every blob but `migd`'s: the generation is not written
+/// around a placeholder, and the error says which blob is missing.
+#[test]
+fn a_missing_package_blob_is_an_error_naming_score_package_and_bin() {
+    let root = temp_root("missing");
+    write_index(&root, "0.1.0", score(0x11), "1.0.0", score(0x22));
+    let store = root.join("cfg/r9/pkgs-store");
+    fs::create_dir_all(&store).unwrap();
+    for tag in [0x22u8, 0x33, 0x66, 0x77] {
+        fs::write(store.join(encode_hex(&score(tag))), [tag; 64]).unwrap();
+    }
+    let evaluated = evaluate();
+    let gens = GenerationRoot::new(&root);
+
+    let error = gens.write_generation(&evaluated, false, 10).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(&encode_hex(&score(0x11))), "the score: {text}");
+    assert!(text.contains("migd 0.1.0"), "the package: {text}");
+    assert!(text.contains("/<objtype>/bin/migd"), "the bin: {text}");
+    assert!(gens.list().is_empty(), "nothing is staged: {:?}", gens.list());
+
+    // The host tests' allowance: the placeholder, as it has been.
+    let stubs = GenerationRoot::new(&root).with_stub_blobs();
+    stubs.write_generation(&evaluated, false, 10).expect("staged with placeholders");
+    let stub = fs::read_to_string(gens.gen_path(1).join("sw/amd64/bin/migd")).unwrap();
+    assert!(
+        stub.starts_with(&format!("R9PKGBIN01\nscore={}\n", encode_hex(&score(0x11)))),
+        "{stub}"
+    );
+    // A blob the store holds is its bytes, there as anywhere.
+    assert_eq!(fs::read(gens.gen_path(1).join("sw/amd64/bin/migctl")).unwrap(), [0x33u8; 64]);
+
+    // With the blob in the store, no allowance is asked.
+    fs::write(store.join(encode_hex(&score(0x11))), [0x11u8; 64]).unwrap();
+    gens.write_generation(&evaluated, false, 10).expect("every blob is in the store");
+    assert_eq!(fs::read(gens.gen_path(2).join("sw/amd64/bin/migd")).unwrap(), [0x11u8; 64]);
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The allowance is a flag, for the host tests' command lines: nothing on a
+/// system passes it.
+#[test]
+fn the_allowance_is_a_flag_on_the_commands_that_write_a_generation() {
+    let root = temp_root("flag");
+    write_index(&root, "0.1.0", score(0x11), "1.0.0", score(0x22));
+    let config_path = root.join("configuration.nix");
+    fs::write(&config_path, config()).unwrap();
+    let build = |extra: &[&str]| {
+        let mut argv = vec![
+            "build".to_owned(),
+            "--config".to_owned(),
+            config_path.to_string_lossy().into_owned(),
+            "--root".to_owned(),
+            root.to_string_lossy().into_owned(),
+        ];
+        argv.extend(extra.iter().map(|word| (*word).to_owned()));
+        run_cli(&argv)
+    };
+    // This root has no store at all: the first package the tree realizes, the
+    // initrd's, is the one named.
+    let error = build(&[]).unwrap_err();
+    assert!(error.contains(&encode_hex(&score(0x22))), "{error}");
+    assert!(error.contains("boot 1.0.0"), "{error}");
+    let staged = build(&["--allow-stub-blobs"]).unwrap();
+    assert!(staged[0].starts_with("Staged gen-0001 digest="), "{staged:?}");
+
+    // Not a flag of a command that writes nothing.
+    let error = run_cli(&["generations".to_owned(), "--allow-stub-blobs".to_owned()]).unwrap_err();
+    assert!(error.contains("'generations' takes no --allow-stub-blobs"), "{error}");
     fs::remove_dir_all(&root).unwrap();
 }

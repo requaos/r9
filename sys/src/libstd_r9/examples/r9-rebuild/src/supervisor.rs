@@ -8,11 +8,33 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::generation::{MAX_SAFE_ARGV_LEN, UnitKind, UnitSpec};
 
 /// Watchdog ceiling, matching the documented one-hour clamp.
 pub const MAX_WATCHDOG_SECS: u64 = 3600;
+
+/// Where the resident supervisor posts the client end of its control pipe.
+pub const SUPERVISOR_SRV_PATH: &str = "/srv/r9-sup.ctl";
+
+/// A test's watchdog is never shorter than this.
+pub const MIN_WATCHDOG_SECS: u64 = 5;
+
+/// What `test` reverts after when `--revert-after` is not given.
+pub const DEFAULT_WATCHDOG_SECS: u64 = 120;
+
+/// One maintenance tick of the resident supervisor.
+pub const SUPERVISOR_TICK: Duration = Duration::from_secs(1);
+
+/// The watchdog a `TEST` line asks for, inside the clamp.
+pub fn clamp_watchdog_secs(secs: u64) -> u64 {
+    secs.clamp(MIN_WATCHDOG_SECS, MAX_WATCHDOG_SECS)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SupervisorError {
@@ -25,6 +47,10 @@ pub enum SupervisorError {
     StatusFailed { id: String, message: String },
     RestartFailed { id: String, message: String },
     ReconcileFailed { message: String, restored: bool, restore_errors: Vec<String> },
+    InvalidCommand { line: String, reason: String },
+    GenerationUnavailable { gen_id: String, message: String },
+    BindFailed { gen_id: String, message: String },
+    PointerFailed { gen_id: String, message: String },
 }
 
 impl fmt::Display for SupervisorError {
@@ -54,6 +80,18 @@ impl fmt::Display for SupervisorError {
                     "reconciliation failed: {message}; restored={restored}; restore_errors={}",
                     restore_errors.join("; ")
                 )
+            }
+            Self::InvalidCommand { line, reason } => {
+                write!(f, "invalid command '{line}': {reason}")
+            }
+            Self::GenerationUnavailable { gen_id, message } => {
+                write!(f, "generation '{gen_id}': {message}")
+            }
+            Self::BindFailed { gen_id, message } => {
+                write!(f, "cannot bind the binaries of generation '{gen_id}': {message}")
+            }
+            Self::PointerFailed { gen_id, message } => {
+                write!(f, "cannot make generation '{gen_id}' current: {message}")
             }
         }
     }
@@ -385,6 +423,9 @@ pub struct SupervisorState<B: ProcessLauncher> {
     previous: Option<String>,
     pending_test: Option<PendingTest>,
     session_pending: Option<String>,
+    /// How many times a tick has respawned each unit since a plan last
+    /// started it.
+    restarts: BTreeMap<String, u32>,
 }
 
 impl<B: ProcessLauncher> SupervisorState<B> {
@@ -397,7 +438,14 @@ impl<B: ProcessLauncher> SupervisorState<B> {
             previous: None,
             pending_test: None,
             session_pending: None,
+            restarts: BTreeMap::new(),
         }
+    }
+
+    /// How many times a tick has respawned `id` since a plan last started
+    /// it: 0 for a unit that has not fallen over, or that is not held.
+    pub fn restart_count(&self, id: &str) -> u32 {
+        self.restarts.get(id).copied().unwrap_or(0)
     }
 
     /// Adopts `units` of an already-running generation without starting,
@@ -537,6 +585,7 @@ impl<B: ProcessLauncher> SupervisorState<B> {
                             message: error.to_string(),
                         }
                     })?;
+                    *self.restarts.entry(spec.id.clone()).or_insert(0) += 1;
                     restarted.push(spec.id);
                 }
                 Ok(_) => {}
@@ -604,9 +653,11 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         }
         for unit in &plan.reloaded {
             self.backend.reload(unit)?;
+            self.restarts.insert(unit.id.clone(), 0);
         }
         for unit in &plan.started {
             self.backend.start(unit)?;
+            self.restarts.insert(unit.id.clone(), 0);
         }
         Ok(())
     }
@@ -626,8 +677,11 @@ impl<B: ProcessLauncher> SupervisorState<B> {
         }
         for unit in old_active.values().filter(|unit| !is_session_owned(&unit.id)) {
             let running = self.backend.status(&unit.id).ok() == Some(ProcessStatus::Running);
-            if !running && let Err(error) = self.backend.start(unit) {
-                errors.push(error.to_string());
+            if !running {
+                self.restarts.insert(unit.id.clone(), 0);
+                if let Err(error) = self.backend.start(unit) {
+                    errors.push(error.to_string());
+                }
             }
         }
         self.active = old_active.clone();
@@ -738,6 +792,307 @@ impl ProcessLauncher for HostProcessLauncher {
             }
         }
     }
+}
+
+// ---- the resident supervisor: one control line in, one reply out ----
+
+/// What the resident supervisor reads and moves besides its units.
+pub trait ResidentSystem {
+    /// The units of generation `gen_id`, from its `service.manifest`.
+    fn units(&self, gen_id: &str) -> Result<Vec<UnitSpec>, SupervisorError>;
+    /// Makes `gen_id` the generation `/cfg/r9/current` names.
+    fn set_current(&mut self, gen_id: &str) -> Result<(), SupervisorError>;
+    /// Puts generation `to`'s binaries where generation `from`'s were, in
+    /// the name space this process shares with every shell.
+    fn bind_generation(&mut self, from: Option<&str>, to: &str) -> Result<(), SupervisorError>;
+}
+
+/// Whether a resident supervisor has posted `/srv/r9-sup.ctl`.
+pub fn supervisor_posted() -> bool {
+    Path::new(SUPERVISOR_SRV_PATH).exists()
+}
+
+/// A field of a reply: the text after `name=`, up to the next space.
+pub fn reply_field<'a>(reply: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    reply.split_whitespace().find_map(|word| word.strip_prefix(&prefix))
+}
+
+fn report_line(report: &ReconcileReport) -> String {
+    format!(
+        "gen={} kept={} stopped={} reloaded={} started={} session_pending={}",
+        report.gen_id,
+        report.kept.len(),
+        report.stopped.len(),
+        report.reloaded.len(),
+        report.started.len(),
+        report.session_pending.len()
+    )
+}
+
+/// `SWITCH gen-NNNN`: the generation's binaries first, so that a unit the
+/// plan starts resolves among them; then the units; `/cfg/r9/current` last.
+/// A plan that fails puts the previous binaries back under the units that
+/// were restored.
+fn switch_generation<B: ProcessLauncher, S: ResidentSystem>(
+    state: &mut SupervisorState<B>,
+    system: &mut S,
+    gen_id: &str,
+) -> Result<String, SupervisorError> {
+    let from = state.current_generation().map(str::to_owned);
+    if from.as_deref() == Some(gen_id) {
+        // The running generation: no unit moves; the pointer follows.
+        system.set_current(gen_id)?;
+        let kept = state.active_ids().len();
+        let pending = usize::from(state.session_pending_generation().is_some());
+        return Ok(format!(
+            "gen={gen_id} kept={kept} stopped=0 reloaded=0 started=0 session_pending={pending}"
+        ));
+    }
+    let desired = system.units(gen_id)?;
+    system.bind_generation(from.as_deref(), gen_id)?;
+    let report = match state.switch(gen_id, &desired) {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(from) = from.as_deref() {
+                let _ = system.bind_generation(Some(gen_id), from);
+            }
+            return Err(error);
+        }
+    };
+    system.set_current(gen_id)?;
+    Ok(report_line(&report))
+}
+
+/// `TEST gen-NNNN <secs>`: the generation's units run, `/cfg/r9/current`
+/// stays, and the watchdog reverts unless `CONFIRM` comes.
+fn test_generation<B: ProcessLauncher, S: ResidentSystem>(
+    state: &mut SupervisorState<B>,
+    system: &mut S,
+    gen_id: &str,
+    secs: u64,
+    now: u64,
+) -> Result<String, SupervisorError> {
+    let previous =
+        state.current_generation().ok_or(SupervisorError::NoCurrentGeneration)?.to_owned();
+    if previous == gen_id {
+        return Err(SupervisorError::AlreadyCurrent(gen_id.to_owned()));
+    }
+    let desired = system.units(gen_id)?;
+    system.bind_generation(Some(&previous), gen_id)?;
+    let report = match state.test(gen_id, &desired, now.saturating_add(secs)) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = system.bind_generation(Some(gen_id), &previous);
+            return Err(error);
+        }
+    };
+    Ok(format!("{} watchdog={secs}s revert_to={previous}", report_line(&report)))
+}
+
+/// One control line's answer without `OK `, or its refusal without `ERR `.
+///
+/// `SWITCH <gen>`, `TEST <gen> <secs>`, `CONFIRM`, `STATUS` and `QUIT`; the
+/// resident's clock is `now`, in seconds.
+pub fn ctl_command<B: ProcessLauncher, S: ResidentSystem>(
+    state: &mut SupervisorState<B>,
+    system: &mut S,
+    line: &str,
+    now: u64,
+) -> Result<String, SupervisorError> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let malformed = SupervisorError::InvalidCommand {
+        line: line.to_owned(),
+        reason: match words.first().copied() {
+            None => "no command".to_owned(),
+            Some("SWITCH") => "want SWITCH <generation>".to_owned(),
+            Some("TEST") => "want TEST <generation> <seconds>".to_owned(),
+            Some(word @ ("CONFIRM" | "STATUS" | "QUIT")) => format!("want {word} alone"),
+            Some(word) => format!("unknown supervisor command '{word}'"),
+        },
+    };
+    match words.as_slice() {
+        ["SWITCH", generation] => switch_generation(state, system, generation),
+        ["TEST", generation, secs] => {
+            let secs = secs.parse::<u64>().map_err(|_| SupervisorError::InvalidCommand {
+                line: line.to_owned(),
+                reason: format!("'{secs}' is not a number of seconds"),
+            })?;
+            test_generation(state, system, generation, clamp_watchdog_secs(secs), now)
+        }
+        ["CONFIRM"] => match state.confirm(now) {
+            Some(target) => {
+                system.set_current(&target)?;
+                Ok(format!("confirmed gen={target}"))
+            }
+            None => {
+                Ok(format!("no-pending-watchdog gen={}", state.current_generation().unwrap_or("-")))
+            }
+        },
+        ["STATUS"] => Ok(state.status(now).to_string()),
+        ["QUIT"] => Ok(format!("bye gen={}", state.current_generation().unwrap_or("-"))),
+        _ => Err(malformed),
+    }
+}
+
+/// One control line, answered with the line that goes on the wire.
+pub fn handle_ctl_command<B: ProcessLauncher, S: ResidentSystem>(
+    state: &mut SupervisorState<B>,
+    system: &mut S,
+    line: &str,
+    now: u64,
+) -> String {
+    match ctl_command(state, system, line, now) {
+        Ok(reply) => format!("OK {reply}"),
+        Err(error) => format!("ERR {error}"),
+    }
+}
+
+/// One tick of the resident: the watchdog and the crashed units
+/// ([`SupervisorState::tick`]), and after a revert, the binaries and the
+/// pointer of the generation it went back to.  A tick that fails after its
+/// revert still puts them back.
+pub fn maintenance<B: ProcessLauncher, S: ResidentSystem>(
+    state: &mut SupervisorState<B>,
+    system: &mut S,
+    now: u64,
+) -> Result<TickOutcome, SupervisorError> {
+    let expiring = state
+        .pending_test()
+        .filter(|pending| now >= pending.deadline)
+        .map(|pending| (pending.target.clone(), pending.previous.clone()));
+    let outcome = state.tick(now);
+    if let Some((target, previous)) = expiring
+        && state.pending_test().is_none()
+        && state.current_generation() == Some(previous.as_str())
+    {
+        system.bind_generation(Some(&target), &previous)?;
+        system.set_current(&previous)?;
+    }
+    outcome
+}
+
+fn read_commands<R: Read>(reader: R, commands: mpsc::Sender<String>) {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = line.trim_end_matches(['\r', '\n']).to_owned();
+                if !text.is_empty() && commands.send(text).is_err() {
+                    break;
+                }
+            }
+            // A note that lands mid-read ends it; the read goes on.
+            Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Serves `commands` on the resident's thread: a line answered with a line,
+/// and a tick wherever a second passes without one.  A hangup (every client
+/// end gone) ends the reading, not the resident: its units keep their
+/// maintenance.  `QUIT` ends it.
+pub fn run_supervisor_event_loop<B, S, R, W>(
+    mut state: SupervisorState<B>,
+    mut system: S,
+    commands: R,
+    mut replies: W,
+) -> Result<(), String>
+where
+    B: ProcessLauncher,
+    S: ResidentSystem,
+    R: Read + Send + 'static,
+    W: Write,
+{
+    let (sender, receiver) = mpsc::channel::<String>();
+    thread::spawn(move || read_commands(commands, sender));
+    let started = Instant::now();
+    let now = || started.elapsed().as_secs();
+    loop {
+        match receiver.recv_timeout(SUPERVISOR_TICK) {
+            Ok(line) => {
+                let quitting = line.split_whitespace().next() == Some("QUIT");
+                let reply = handle_ctl_command(&mut state, &mut system, &line, now());
+                // A client that hung up before its answer took the answer's way with it.
+                if writeln!(replies, "{reply}").and_then(|()| replies.flush()).is_err() {
+                    eprintln!("r9-sup: '{line}': the reply could not be written");
+                }
+                if quitting {
+                    return Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(error) = maintenance(&mut state, &mut system, now()) {
+                    eprintln!("r9-sup: {error}");
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                thread::sleep(SUPERVISOR_TICK);
+                if let Err(error) = maintenance(&mut state, &mut system, now()) {
+                    eprintln!("r9-sup: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// One command to the resident over `commands`, its reply from `replies`:
+/// the answer without `OK `, or the refusal without `ERR `.
+pub fn rpc_over<C: Write, R: BufRead>(
+    command: &str,
+    commands: &mut C,
+    replies: &mut R,
+) -> Result<String, String> {
+    writeln!(commands, "{command}").map_err(|error| format!("write ctl: {error}"))?;
+    commands.flush().map_err(|error| format!("flush ctl: {error}"))?;
+    let mut reply = String::new();
+    replies.read_line(&mut reply).map_err(|error| format!("read ctl reply: {error}"))?;
+    let reply = reply.trim_end_matches(['\r', '\n']);
+    match reply.strip_prefix("ERR ") {
+        Some(refusal) => Err(refusal.to_owned()),
+        None => match reply.strip_prefix("OK ") {
+            Some(answer) => Ok(answer.to_owned()),
+            None if reply.is_empty() => Err("the supervisor hung up".to_owned()),
+            None => Err(format!("not a supervisor reply: '{reply}'")),
+        },
+    }
+}
+
+/// How a command reaches the resident supervisor.
+pub trait SupervisorLink {
+    /// Whether `/srv/r9-sup.ctl` is posted.
+    fn posted(&self) -> bool;
+    /// One control line and its reply: the answer, or the refusal.
+    fn rpc(&self, command: &str) -> Result<String, String>;
+}
+
+/// The resident at `/srv/r9-sup.ctl`.
+pub struct Posted;
+
+impl SupervisorLink for Posted {
+    fn posted(&self) -> bool {
+        supervisor_posted()
+    }
+
+    fn rpc(&self, command: &str) -> Result<String, String> {
+        send_supervisor_rpc(command)
+    }
+}
+
+/// One command to the resident at `/srv/r9-sup.ctl`, and its reply.
+pub fn send_supervisor_rpc(command: &str) -> Result<String, String> {
+    let end = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(SUPERVISOR_SRV_PATH)
+        .map_err(|error| format!("open {SUPERVISOR_SRV_PATH}: {error} (is r9-sup running?)"))?;
+    let mut commands = end.try_clone().map_err(|error| format!("dup ctl: {error}"))?;
+    let mut replies = BufReader::new(end);
+    rpc_over(command, &mut commands, &mut replies)
 }
 
 #[cfg(test)]
