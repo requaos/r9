@@ -433,14 +433,19 @@ fn wire_encoders_and_decoders_are_bounds_checked() {
         VIRTIO_GPU_CMD_GET_CAPSET_INFO
     );
 
-    let mut resp = vec![0u8; 24 + 20];
+    // `struct virtio_gpu_resp_capset_info` as QEMU writes it: the header,
+    // then capset_id, max_version, max_size and a padding word — 40 bytes.
+    let mut resp = vec![0u8; 24 + 16];
     resp[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_CAPSET_INFO.to_le_bytes());
-    resp[24..28].copy_from_slice(&0u32.to_le_bytes());
-    resp[28..32].copy_from_slice(&4u32.to_le_bytes());
-    resp[32..36].copy_from_slice(&1u32.to_le_bytes());
-    resp[36..40].copy_from_slice(&0x4000u32.to_le_bytes());
-    let info = decode_capset_info_resp(&resp).unwrap();
-    assert_eq!((info.capset_id, info.max_version, info.max_size), (4, 1, 0x4000));
+    resp[24..28].copy_from_slice(&4u32.to_le_bytes());
+    resp[28..32].copy_from_slice(&1u32.to_le_bytes());
+    resp[32..36].copy_from_slice(&0x4000u32.to_le_bytes());
+    let info = decode_capset_info_resp(3, &resp).unwrap();
+    assert_eq!(info, CapsetInfo { index: 3, capset_id: 4, max_version: 1, max_size: 0x4000 });
+    // The struct's own 40 bytes are the whole reply above; a byte fewer is
+    // short (the padding word is not read).
+    assert!(decode_capset_info_resp(0, &resp[..24 + 15]).is_err());
+    assert!(decode_capset_info_resp(0, &resp[..24 + 13]).is_err());
 
     let mut display = vec![0u8; 24 + 16 * 24];
     display[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());

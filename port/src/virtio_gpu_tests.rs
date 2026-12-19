@@ -108,15 +108,17 @@ impl SimDevice {
                 r
             }
             VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
+                // `struct virtio_gpu_resp_capset_info` as QEMU 11.1.2
+                // writes it (`virtio-gpu-virgl.c`): 40 bytes, the capset id
+                // right after the header.  An index past the device's last
+                // capset is the same OK type with zeros, not an error.
                 let index = u32::from_le_bytes(request[24..28].try_into().expect("4"));
-                let mut r = vec![0u8; 24 + 20];
+                let mut r = vec![0u8; 24 + 16];
+                r[0..4].copy_from_slice(&0x1102u32.to_le_bytes());
                 if index == 0 {
-                    r[0..4].copy_from_slice(&0x1102u32.to_le_bytes());
-                    r[28..32].copy_from_slice(&4u32.to_le_bytes());
-                    r[32..36].copy_from_slice(&1u32.to_le_bytes());
-                    r[36..40].copy_from_slice(&0x1000u32.to_le_bytes());
-                } else {
-                    r[0..4].copy_from_slice(&devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes());
+                    r[24..28].copy_from_slice(&4u32.to_le_bytes());
+                    r[28..32].copy_from_slice(&1u32.to_le_bytes());
+                    r[32..36].copy_from_slice(&0x1000u32.to_le_bytes());
                 }
                 r
             }

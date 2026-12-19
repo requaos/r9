@@ -1793,7 +1793,7 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
         if hdr.typ != crate::devgpu::VIRTIO_GPU_RESP_OK_CAPSET_INFO {
             return Ok(None);
         }
-        crate::devgpu::decode_capset_info_resp(&reply).map(Some)
+        crate::devgpu::decode_capset_info_resp(index, &reply).map(Some)
     }
 
     fn submit_control(&mut self, packet: &[u8]) -> Result<Vec<u8>> {

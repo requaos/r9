@@ -2239,13 +2239,12 @@ impl port::virtio::GpuDma for GpuDmaPages {
 const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 
 /// The desktop GPU backend: the portable controlq plus a scanout the
-/// gl device can serve.  Two port seams are shaped for the software
-/// device and cannot carry the gl device, so this wrapper owns them:
-/// the 2D resource is B8G8R8A8 (virglrenderer's GLES table has no
-/// A8B8G8R8), and GET_CAPSET_INFO is decoded from the spec's 40-byte
-/// response (id/version/size) instead of the portable decoder's shifted
-/// 44-byte shape.  Everything else — features, control packets, fences,
-/// host blit — delegates to the portable backend.
+/// gl device can serve.  The portable 2D seam is shaped for the software
+/// device and cannot carry the gl device, so this wrapper owns it: the
+/// 2D resource is B8G8R8A8 (virglrenderer's GLES table has no
+/// A8B8G8R8) and each word is written B, G, R, A.  The capset query,
+/// features, control packets, fences and host blit are the portable
+/// backend's.
 #[cfg(dev_gpu)]
 struct DesktopGpu<M: RingMem> {
     inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
@@ -2361,21 +2360,7 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
     }
 
     fn capset_info(&mut self, index: u32) -> port::Result<Option<port::devgpu::CapsetInfo>> {
-        let packet = port::devgpu::encode_get_capset_info(0, index);
-        let reply = port::devgpu::GpuBackend::submit_control(&mut self.inner, &packet)?;
-        let hdr = port::devgpu::decode_ctrl_hdr(&reply)?;
-        if hdr.typ != port::devgpu::VIRTIO_GPU_RESP_OK_CAPSET_INFO {
-            return Ok(None);
-        }
-        if reply.len() < 40 {
-            return Err("virtio-gpu: short capset info response");
-        }
-        Ok(Some(port::devgpu::CapsetInfo {
-            index,
-            capset_id: u32::from_le_bytes(reply[24..28].try_into().expect("4")),
-            max_version: u32::from_le_bytes(reply[28..32].try_into().expect("4")),
-            max_size: u32::from_le_bytes(reply[32..36].try_into().expect("4")),
-        }))
+        port::devgpu::GpuBackend::capset_info(&mut self.inner, index)
     }
 
     fn submit_control(&mut self, packet: &[u8]) -> port::Result<alloc::vec::Vec<u8>> {

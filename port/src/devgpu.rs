@@ -141,10 +141,16 @@ pub const MAX_CAPSETS: u32 = 16;
 /// Find the Venus (`capset_id = 4`) capability set.
 pub fn select_venus_capset<B: GpuBackend + ?Sized>(backend: &mut B) -> Result<CapsetInfo> {
     for index in 0..MAX_CAPSETS {
-        if let Some(info) = backend.capset_info(index)?
-            && info.capset_id == VIRTIO_GPU_CAPSET_VENUS
-        {
+        let Some(info) = backend.capset_info(index)? else {
+            break;
+        };
+        if info.capset_id == VIRTIO_GPU_CAPSET_VENUS {
             return Ok(info);
+        }
+        // QEMU answers an index past its last capset with zeros (the ids
+        // start at 1): there is nothing further to read.
+        if info.capset_id == 0 {
+            break;
         }
     }
     Err("devgpu: Venus capset 4 not offered")
@@ -212,6 +218,10 @@ pub const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 
 /// `VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM`: the byte order of a Plan 9
 /// `0xRRGGBBAA` word in memory on the little-endian targets (A, B, G, R).
+/// Both of QEMU's devices take it and present a drawn colour as drawn
+/// (the software device through a screendump, the gl device through a GL
+/// window; measured 2026-12-18).  virglrenderer's GLES table on the Darwin
+/// venue refuses it, where aarch64's `DesktopGpu` binds `B8G8R8A8`.
 pub const VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM: u32 = 121;
 
 pub const VIRTIO_GPU_BLOB_MEM_GUEST: u32 = 1;
@@ -722,20 +732,24 @@ pub fn encode_get_capset_info(ctx_id: u32, index: u32) -> Vec<u8> {
     buf
 }
 
-/// Decode a `RESP_OK_CAPSET_INFO` reply.
-pub fn decode_capset_info_resp(buf: &[u8]) -> Result<CapsetInfo> {
+/// Decode a `RESP_OK_CAPSET_INFO` reply to the `GET_CAPSET_INFO` for
+/// `index`: `struct virtio_gpu_resp_capset_info`, the header then
+/// `capset_id`, `max_version`, `max_size` and a padding word — 40 bytes.
+/// The reply carries no index of its own, and QEMU answers an index past
+/// its last capset with the same type and zeros.
+pub fn decode_capset_info_resp(index: u32, buf: &[u8]) -> Result<CapsetInfo> {
     let hdr = decode_ctrl_hdr(buf)?;
     if hdr.typ != VIRTIO_GPU_RESP_OK_CAPSET_INFO {
         return Err("devgpu: not a capset info response");
     }
-    if buf.len() < CTRL_HDR_LEN + 20 {
+    if buf.len() < CTRL_HDR_LEN + 16 {
         return Err("devgpu: short capset info response");
     }
     Ok(CapsetInfo {
-        index: u32::from_le_bytes(buf[24..28].try_into().expect("4")),
-        capset_id: u32::from_le_bytes(buf[28..32].try_into().expect("4")),
-        max_version: u32::from_le_bytes(buf[32..36].try_into().expect("4")),
-        max_size: u32::from_le_bytes(buf[36..40].try_into().expect("4")),
+        index,
+        capset_id: u32::from_le_bytes(buf[24..28].try_into().expect("4")),
+        max_version: u32::from_le_bytes(buf[28..32].try_into().expect("4")),
+        max_size: u32::from_le_bytes(buf[32..36].try_into().expect("4")),
     })
 }
 
