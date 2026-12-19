@@ -360,6 +360,31 @@ impl BlockDevice for ToggleDev {
 }
 
 #[test]
+fn a_zero_byte_file_does_not_poison_the_next_created_file() {
+    let (mut fs, _log) = new_fs(64 * MIB);
+    fs.mkdir(b"/env").expect("env mkdirs");
+    fs.mkdir(b"/tmp").expect("tmp mkdirs");
+
+    // rc's `$status`, as a shell started before init binds `#e` on /env
+    // writes it into a Fossil root: the empty list's one NUL byte.
+    fs.create(b"/env/status").expect("status creates");
+    fs.write(b"/env/status", 0, &[0u8]).expect("the one byte stores");
+    assert_eq!(fs.lookup(b"/env/status").expect("status is there").size, 1);
+
+    fs.create(b"/tmp/file").expect("file creates");
+    let data: Vec<u8> = (0..66048u32).map(|value| (value % 251 + 1) as u8).collect();
+    fs.write(b"/tmp/file", 0, &data).expect("a created file past one block stores");
+    assert_eq!(fs.lookup(b"/tmp/file").expect("file is there").size, 66048);
+    let mut buf = vec![0u8; 66048];
+    assert_eq!(fs.read(b"/tmp/file", 0, &mut buf).expect("file reads"), 66048);
+    assert_eq!(buf, data, "every byte reads back");
+
+    let mut byte = [0xFFu8; 2];
+    assert_eq!(fs.read(b"/env/status", 0, &mut byte).expect("status reads"), 1);
+    assert_eq!(byte, [0u8, 0xFF], "the zero byte reads back and no more");
+}
+
+#[test]
 fn failed_store_write_rolls_back_in_memory_directory_state() {
     let fail_writes = std::rc::Rc::new(std::cell::Cell::new(false));
     let dev = ToggleDev { inner: SparseDevice::new(64 * MIB), fail_writes: fail_writes.clone() };

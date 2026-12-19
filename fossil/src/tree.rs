@@ -3,7 +3,13 @@
 //! A data leaf is one 64 KiB `BlockType::Data` block; a pointer node is one
 //! 64 KiB `BlockType::Pointer` block holding [`SCORES_PER_BLOCK`] 32-byte
 //! scores.  The root is a single [`Score`] and a zero score is a hole: an
-//! absent block reads as zeros and is never allocated.  Depth grows with the
+//! absent block reads as zeros and is never allocated, nor is a block that
+//! is all zeros, at either level.  The store dedups by score and keeps the
+//! type of a block's first put, so one all-zero block cannot be a file's
+//! data and another file's root pointer both: a fresh file past one block
+//! takes a root pointer whose only entry is its old, zero root, and once a
+//! one-NUL-byte file (rc's `$status`) had stored that block as data, every
+//! such file's write failed `expected pointer block`.  Depth grows with the
 //! block count — one new root pointer block whose first entry is the old root
 //! — so a write past 4 GiB touches only the blocks on its path.
 //!
@@ -183,7 +189,7 @@ pub fn write<D: BlockDevice, S: TphtStore<WORDS>>(
     while depth < new_depth {
         let mut block = vec![0u8; BLOCK_SIZE];
         block[..32].copy_from_slice(&current);
-        current = store.put(BlockType::Pointer, &block)?.score;
+        current = put_pointer(store, &block)?;
         depth += 1;
     }
 
@@ -204,10 +210,33 @@ pub fn write<D: BlockDevice, S: TphtStore<WORDS>>(
             vec![0u8; BLOCK_SIZE]
         };
         block[within..within + (to - from)].copy_from_slice(&data[from..to]);
-        let leaf = store.put(BlockType::Data, &block)?.score;
+        let leaf = put_data(store, &block)?;
         current = set_leaf(store, &current, depth, block_index, &leaf)?;
     }
     Ok((current, new_size))
+}
+
+/// Store `block` as a data leaf, or name it a hole when it is all zeros.
+fn put_data<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &mut VentiStore<D, S>,
+    block: &[u8],
+) -> Result<Score> {
+    if block.iter().all(|&byte| byte == 0) {
+        return Ok(ZERO_SCORE);
+    }
+    Ok(store.put(BlockType::Data, block)?.score)
+}
+
+/// Store `block` as a pointer block, or name it a hole when it is all zeros:
+/// one whose every entry is a hole is a hole.
+fn put_pointer<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &mut VentiStore<D, S>,
+    block: &[u8],
+) -> Result<Score> {
+    if block.iter().all(|&byte| byte == 0) {
+        return Ok(ZERO_SCORE);
+    }
+    Ok(store.put(BlockType::Pointer, block)?.score)
 }
 
 /// Build a fresh tree over `bytes`, returning its root and size.  Used when a
@@ -223,7 +252,7 @@ pub fn build<D: BlockDevice, S: TphtStore<WORDS>>(
     for chunk in bytes.chunks(BLOCK_SIZE) {
         let mut block = vec![0u8; BLOCK_SIZE];
         block[..chunk.len()].copy_from_slice(chunk);
-        scores.push(store.put(BlockType::Data, &block)?.score);
+        scores.push(put_data(store, &block)?);
     }
     while scores.len() > 1 {
         let mut next: Vec<Score> = Vec::with_capacity(scores.len().div_ceil(SCORES_PER_BLOCK));
@@ -232,7 +261,7 @@ pub fn build<D: BlockDevice, S: TphtStore<WORDS>>(
             for (index, score) in group.iter().enumerate() {
                 block[index * 32..index * 32 + 32].copy_from_slice(score);
             }
-            next.push(store.put(BlockType::Pointer, &block)?.score);
+            next.push(put_pointer(store, &block)?);
         }
         scores = next;
     }
@@ -345,11 +374,11 @@ fn set_leaf<D: BlockDevice, S: TphtStore<WORDS>>(
     let deepest = levels.len() - 1;
     let at = path[deepest] as usize * 32;
     levels[deepest][at..at + 32].copy_from_slice(leaf);
-    let mut child = store.put(BlockType::Pointer, &levels[deepest])?.score;
+    let mut child = put_pointer(store, &levels[deepest])?;
     for level in (0..deepest).rev() {
         let at = path[level] as usize * 32;
         levels[level][at..at + 32].copy_from_slice(&child);
-        child = store.put(BlockType::Pointer, &levels[level])?.score;
+        child = put_pointer(store, &levels[level])?;
     }
     Ok(child)
 }

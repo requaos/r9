@@ -10,6 +10,7 @@ use fossil::cache::BlockCache;
 use fossil::tree::{self, MAX_DEPTH, SCORES_PER_BLOCK, Tree, ZERO_SCORE};
 use venti::blockdev::{BlockDevice, DevError, SparseDevice};
 use venti::format;
+use venti::score::score_of;
 use venti::store::{OpenOptions, VentiStore};
 use venti::tag::BLOCK_SIZE;
 
@@ -162,6 +163,68 @@ fn holes_read_zeros_and_a_short_read_stops_at_eof() {
 }
 
 #[test]
+fn a_block_of_zeros_is_a_hole_and_is_never_stored() {
+    let (dev, _counters) = CountingDevice::new(SparseDevice::new(16 * MIB));
+    let mut store = open(dev);
+    let mut cache = BlockCache::new(4 * BLOCK_SIZE);
+
+    // rc's `$status` after a command that worked: the empty list's one NUL byte.
+    let mut status = Tree::empty();
+    status.write(&mut store, 0, &[0u8]).expect("a byte of zero stores");
+    assert_eq!(status.size, 1);
+    assert_eq!(status.root, ZERO_SCORE, "a file of zeros is a hole");
+    let mut byte = [0xFFu8; 1];
+    assert_eq!(status.read(&store, &mut cache, 0, &mut byte).expect("it reads"), 1);
+    assert_eq!(byte, [0u8; 1], "a hole reads zeros");
+
+    let zeros = [0u8; BLOCK_SIZE];
+    assert!(
+        store.entry_of(&score_of(&zeros)).is_none(),
+        "the all-zero block is never stored: the store dedups by score and keeps the first type"
+    );
+
+    // The file such a system goes on to write: fresh, past one block, so its
+    // root is a new pointer block whose first entry is the old, zero root.
+    let mut file = Tree::empty();
+    let data: Vec<u8> =
+        (0..2 * BLOCK_SIZE as u64 + 8).map(|value| (value % 251 + 1) as u8).collect();
+    file.write(&mut store, 0, &data).expect("a fresh file past one block stores");
+    assert_ne!(file.root, ZERO_SCORE, "its root is a pointer block");
+    let mut out = vec![0u8; 2 * BLOCK_SIZE + 8];
+    assert_eq!(file.read(&store, &mut cache, 0, &mut out).expect("it reads"), out.len());
+    assert_eq!(out, data, "every byte reads back");
+
+    // Zeros into a store whose all-zero block a pointer root would have claimed.
+    let mut hole = Tree::empty();
+    let wide = vec![0u8; BLOCK_SIZE + 5];
+    hole.write(&mut store, 0, &wide).expect("a wide file of zeros stores");
+    assert_eq!(hole.size, wide.len() as u64);
+    assert_eq!(hole.root, ZERO_SCORE, "every block of it is a hole");
+    let mut out = vec![0xFFu8; wide.len()];
+    assert_eq!(hole.read(&store, &mut cache, 0, &mut out).expect("it reads"), out.len());
+    assert_eq!(out, wide, "a file of zeros reads zeros");
+
+    // A block overwritten to zeros becomes a hole.
+    let mut faded = Tree::empty();
+    faded.write(&mut store, 0, b"abc").expect("three bytes store");
+    assert_ne!(faded.root, ZERO_SCORE);
+    faded.write(&mut store, 0, &[0u8; 3]).expect("the overwrite stores");
+    assert_eq!(faded.size, 3, "overwriting does not shrink a file");
+    assert_eq!(faded.root, ZERO_SCORE, "a block that became zeros is a hole");
+
+    // A hole before data: the root holds the far leaf and holes before it.
+    let mut far = Tree::empty();
+    far.write(&mut store, 5 * BLOCK_SIZE as u64, b"far").expect("the far write stores");
+    assert_ne!(far.root, ZERO_SCORE, "a file with data has a root");
+    let root = store.get(&far.root).expect("the root reads");
+    assert_eq!(root.len(), BLOCK_SIZE, "the root is a pointer block");
+    assert_eq!(&root[..5 * 32], &[0u8; 5 * 32], "the blocks before the leaf are holes");
+    let mut head = [0xFFu8; 4];
+    assert_eq!(far.read(&store, &mut cache, 0, &mut head).expect("the head reads"), 4);
+    assert_eq!(head, [0u8; 4], "the head reads zeros");
+}
+
+#[test]
 fn a_write_past_4_gib_touches_only_its_path() {
     let (dev, counters) = CountingDevice::new(SparseDevice::new(16 * MIB));
     let mut store = open(dev);
@@ -173,8 +236,9 @@ fn a_write_past_4_gib_touches_only_its_path() {
     assert_eq!(tree.size, offset + 3, "the size is the far end");
     assert_eq!(
         counters.puts.get(),
-        5,
-        "five puts: the leaf, two root levels and the two pointer blocks on its path"
+        3,
+        "three puts: the leaf and the two pointer blocks on its path; the all-zero \
+         root levels the write grows through are holes and are never stored"
     );
 
     let mut buf = [0xFFu8; 3];
