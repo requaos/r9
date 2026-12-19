@@ -1,0 +1,140 @@
+#!/usr/bin/expect -f
+# gates/rustc/rustc-procmacro-a64.expect — drives the live static proc-macro gate.
+#
+# Boots the aarch64 virtshell kernel with the gate's disposable bootfs overlay,
+# copies the injected native r9 rust-lld, linker script, proc-macro crate and
+# consumer crate into /tmp, compiles the proc-macro crate to a static
+# libr9pm_demo.r9pm + libr9pm_demo.rmeta, compiles the consumer against the
+# .r9pm external (the loader spawns it over pipes; no dlopen/.so), and runs the
+# produced ELF64.  Every stage is named on failure.
+#
+# Required env: R9_KERNEL R9_DTB R9_INITRD R9_PROCMACRO_LOG R9_EXTRACT_DISK
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
+
+set timeout 600
+match_max -d 65536
+
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_PROCMACRO_LOG R9_EXTRACT_DISK} {
+    if {![info exists env($v)]} {
+        puts stderr "rustc-procmacro-a64: \$$v unset"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "2048M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "rustc-procmacro-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_PROCMACRO_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m $MEM -accel $ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -drive file=$env(R9_EXTRACT_DISK),format=raw,if=none,id=ex0,cache=writethrough \
+    -device virtio-blk-pci,drive=ex0,addr=0x3 \
+    -nographic \
+    -name $TAG
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_PROCMACRO_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    puts stderr "rustc-procmacro-a64: FAILED — $why"
+    cleanup
+    exit 1
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "rustc-procmacro-a64: stage ok — $name" }
+        timeout { stop "TIMEOUT at stage: $name" }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+}
+proc slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|unresolvable fault|exited: "fault"|exited: "abort"} {
+        stop "FATAL marker on the wire — aborting"
+    }
+    -re {\r?\nerror(\[|:)} {
+        stop "rustc error on the wire — aborting"
+    }
+    -re {\r?\nrc: [^\r\n]*syntax error} {
+        stop "rc syntax error on the wire — aborting"
+    }
+}
+
+stage banner {r9 from the Internet}
+stage prompt {% }
+
+# Writable /tmp venue, then inject rust-lld, linker script and the sources.
+slow "/arm64/bin/ramfs"
+stage ramfs-prompt {% }
+slow "bind -a '#S' /dev"
+stage bind-prompt {% }
+slow "mkdir /tmp/pm"
+stage mkdir-prompt {% }
+slow "cp /arm64/r9/rust-lld /tmp/rust-lld"
+stage cp-lld-prompt {% }
+slow "cp /arm64/r9/aarch64-r9-user.ld /tmp/aarch64-r9-user.ld"
+stage cp-ldscript-prompt {% }
+slow "cp /arm64/r9/r9pm_demo.rs /tmp/r9pm_demo.rs"
+stage cp-pm-prompt {% }
+slow "cp /arm64/r9/consumer.rs /tmp/consumer.rs"
+stage cp-consumer-prompt {% }
+slow "cp /arm64/r9/pm.rc /tmp/pm.rc"
+stage cp-pmrc-prompt {% }
+slow "cp /arm64/r9/consumer.rc /tmp/consumer.rc"
+stage cp-consumerrc-prompt {% }
+
+slow "/arm64/r9-sysroot/bin/rustc --version"
+stage rustc-version {rustc 1\.95\.0-nightly \(842bd5be2 2026-01-29\)}
+stage rustc-version-prompt {% }
+
+set timeout 600
+slow "/bin/rc /tmp/pm.rc"
+stage pm-compile-prompt {% }
+
+slow "ls /tmp/pm/libr9pm_demo.r9pm /tmp/pm/libr9pm_demo.rmeta"
+stage pm-r9pm {libr9pm_demo\.r9pm}
+stage pm-rmeta {libr9pm_demo\.rmeta}
+stage pm-ls-prompt {% }
+
+# Write the produced .r9pm onto the virtio-blk disk for host r9-elfcheck.
+slow "cat /tmp/pm/libr9pm_demo.r9pm > /dev/sdF0/data"
+stage extract-prompt {% }
+
+slow "/bin/rc /tmp/consumer.rc"
+stage consumer-compile-prompt {% }
+
+slow "/tmp/consumer"
+stage consumer-output {procmacro-live: Demo attr-value tagged}
+stage consumer-exited {process [0-9]+ exited: ""}
+stage consumer-prompt {% }
+
+log_file
+set fh [open $env(R9_PROCMACRO_LOG) r]
+set whole [read $fh]
+close $fh
+foreach bad {"user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "sync exception from EL1" {exited: "fault"} {exited: "abort"} "bad fd" \
+             "bad user buffer"} {
+    if {[string match "*$bad*" $whole]} {
+        stop "whole-capture scan found '$bad'"
+    }
+}
+
+puts stderr "rustc-procmacro-a64: ALL STAGES PASS — native rustc emitted and loaded libr9pm_demo.r9pm on live r9"
+cleanup
+exit 0
