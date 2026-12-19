@@ -893,6 +893,16 @@ rustc = "/devtool/arm64/bin/rustc"
 target = "aarch64-unknown-r9"
 target-dir = "/tmp/selfhost-target"
 
+[host.aarch64-unknown-r9]
+linker = "/devtool/arm64/bin/rust-lld"
+rustflags = [
+  "--sysroot", "/arm64/r9-sysroot",
+  "-C", "link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld",
+  "-C", "link-arg=-zmax-page-size=4096",
+  "-C", "link-arg=-znoexecstack",
+  "-C", "codegen-units=1",
+]
+
 [target.aarch64-unknown-r9]
 linker = "/devtool/arm64/bin/rust-lld"
 rustflags = [
@@ -921,6 +931,16 @@ NS
 rustc = "/devtool/arm64/bin/rustc"
 target = "/sys/src/r9/lib/aarch64-unknown-none-elf.json"
 target-dir = "/tmp/kernel-target"
+
+[host.aarch64-unknown-r9]
+linker = "/devtool/arm64/bin/rust-lld"
+rustflags = [
+  "--sysroot", "/arm64/r9-sysroot",
+  "-C", "link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld",
+  "-C", "link-arg=-zmax-page-size=4096",
+  "-C", "link-arg=-znoexecstack",
+  "-C", "codegen-units=1",
+]
 
 [target.aarch64-unknown-none-elf]
 linker = "/devtool/arm64/bin/rust-lld"
@@ -998,7 +1018,7 @@ RC
 		for prog in boot init rc fossilsrv rio; do
 			cat <<EOF
 cd /devtool/uws/sys/src/libstd_r9/examples/$prog
-/devtool/arm64/bin/cargo build --offline --locked -q
+/devtool/arm64/bin/cargo -Zhost-config -Ztarget-applies-to-host build --offline --locked -q
 ST=\$status
 if(~ \$ST '') echo P5-BUILD-$prog-OK
 if not { echo P5-BUILD-$prog-FAIL \$ST; exit 1 }
@@ -1014,7 +1034,7 @@ write_build_rc_kernel() {
 	local file="$stage/arm64/selfhost-gate/build.rc"
 	cat >> "$file" <<'RC'
 cd /devtool/kws
-/devtool/arm64/bin/cargo build --offline --locked --workspace --exclude xtask --exclude x86_64 --exclude riscv64 -q
+/devtool/arm64/bin/cargo -Zhost-config build --offline --locked --workspace --exclude xtask --exclude x86_64 --exclude riscv64 -q
 ST=$status
 if(~ $ST '') echo P5-BUILD-kernel-OK
 if not { echo P5-BUILD-kernel-FAIL $ST; exit 1 }
@@ -1077,6 +1097,16 @@ rustc = "/devtool/arm64/bin/rustc"
 target = "aarch64-unknown-r9"
 target-dir = "/tmp/selfhost-target"
 
+[host.aarch64-unknown-r9]
+linker = "/devtool/arm64/bin/rust-lld"
+rustflags = [
+  "--sysroot", "/arm64/r9-sysroot",
+  "-C", "link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld",
+  "-C", "link-arg=-zmax-page-size=4096",
+  "-C", "link-arg=-znoexecstack",
+  "-C", "codegen-units=1",
+]
+
 [target.aarch64-unknown-r9]
 linker = "/devtool/arm64/bin/rust-lld"
 rustflags = [
@@ -1092,6 +1122,16 @@ CFG
 rustc = "/devtool/arm64/bin/rustc"
 target = "/sys/src/r9/lib/aarch64-unknown-none-elf.json"
 target-dir = "/tmp/kernel-target"
+
+[host.aarch64-unknown-r9]
+linker = "/devtool/arm64/bin/rust-lld"
+rustflags = [
+  "--sysroot", "/arm64/r9-sysroot",
+  "-C", "link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld",
+  "-C", "link-arg=-zmax-page-size=4096",
+  "-C", "link-arg=-znoexecstack",
+  "-C", "codegen-units=1",
+]
 
 [target.aarch64-unknown-none-elf]
 linker = "/devtool/arm64/bin/rust-lld"
