@@ -17,6 +17,9 @@ r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
 crypto = { path = "../../../../../crypto" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
+[dev-dependencies]
+r9-starship = { path = "../r9-starship" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

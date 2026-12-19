@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use crypto::mac::Blake3;
 use r9_desktop_config::{CodecError, DesktopFile, LaunchMeta, encode};
 use r9_nixcfg::EvaluatedGeneration;
-use r9_nixcfg::schema::{Arch, NodeSpec};
+use r9_nixcfg::schema::{
+    Arch, NodeSpec, RcSpec, StarshipEntrySpec, StarshipEntryValue, StarshipSpec,
+};
 use r9_pkgstore::{
     PkgIndex, ResolvedGenerationPackages, decode_hex32, resolve_generation_packages,
 };
@@ -803,9 +805,45 @@ pub fn compile_units_with_packages(
         );
         service_files.insert("git.cfg".to_owned(), config);
     }
+    if spec.programs.rc.enable {
+        service_files.insert("rc.cfg".to_owned(), rc_config_text(&spec.programs.rc));
+    }
+    if spec.programs.starship.enable {
+        let starship = &spec.programs.starship;
+        let config = starship_toml_text(starship);
+        service_files.insert("starship.toml".to_owned(), config.clone());
+        service_files.insert("starship.rc".to_owned(), starship_rc_script(&starship.mode));
+        if starship.mode == "daemon" {
+            push_unit(
+                &mut units,
+                &gen_dir,
+                "starship",
+                UnitKind::Daemon,
+                "/bin/starship",
+                vec![
+                    "--daemon".to_owned(),
+                    "-c".to_owned(),
+                    format!("{svc_dir}/starship.toml"),
+                ],
+                &config,
+            )?;
+        }
+    }
     service_files.insert("timezone".to_owned(), format!("{}\n", spec.time_zone));
+    let mut env_vars = spec.environment.variables.clone();
+    if spec.services.desktop.enable
+        && spec.services.desktop.settings.shell.true_color
+        && !env_vars.contains_key("COLORTERM")
+    {
+        env_vars.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+    }
+    if spec.programs.starship.enable
+        && let Some(path) = &spec.programs.starship.config_path
+    {
+        env_vars.insert("STARSHIP_CONFIG".to_owned(), path.clone());
+    }
     let mut env_seed = String::new();
-    for (key, value) in &spec.environment.variables {
+    for (key, value) in &env_vars {
         env_seed.push_str(&format!("{key}={value}\n"));
     }
     service_files.insert("env.seed".to_owned(), env_seed);
@@ -1321,6 +1359,468 @@ fn truncate_tag_csv(tags: &[String], max_bytes: usize) -> String {
         out.push_str(tag);
     }
     if out.is_empty() { "r9".to_owned() } else { out }
+}
+
+fn rc_config_text(rc: &RcSpec) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("autosuggest.enable = {}", rc.autosuggest.enable));
+    let sources: Vec<String> =
+        rc.autosuggest.sources.iter().map(|source| rc_quote(source)).collect();
+    lines.push(format!("autosuggest.sources = {}", rc_format_list(&sources)));
+    let dirs: Vec<String> = rc.completions.dirs.iter().map(|dir| rc_quote(dir)).collect();
+    lines.push(format!("completions.dirs = {}", rc_format_list(&dirs)));
+    lines.push(format!("completions.enable = {}", rc.completions.enable));
+    lines.push(format!("completions.menu = {}", rc.completions.menu));
+    lines.push(format!("enable = {}", rc.enable));
+    lines.push(format!("history.enable = {}", rc.history.enable));
+    lines.push(format!("history.ignoreDuplicates = {}", rc.history.ignore_duplicates));
+    lines.push(format!("history.ignoreSpace = {}", rc.history.ignore_space));
+    lines.push(format!("history.maxEntries = {}", rc.history.max_entries));
+    lines.push(format!(
+        "history.path = {}",
+        rc.history.path.as_deref().map(rc_quote).unwrap_or_else(|| "null".to_owned())
+    ));
+    lines.push(format!("lineEditor = {}", rc_quote(&rc.line_editor)));
+    lines.push(format!("syntaxHighlight.enable = {}", rc.syntax_highlight.enable));
+    let colors = &rc.syntax_highlight.colors;
+    for (role, color) in [
+        ("commandValid", &colors.command_valid),
+        ("commandInvalid", &colors.command_invalid),
+        ("keyword", &colors.keyword),
+        ("variable", &colors.variable),
+        ("string", &colors.string),
+        ("operator", &colors.operator),
+        ("redirect", &colors.redirect),
+        ("comment", &colors.comment),
+        ("error", &colors.error),
+        ("suggestion", &colors.suggestion),
+        ("menuSelectedBg", &colors.menu_selected_bg),
+        ("menuSelectedFg", &colors.menu_selected_fg),
+    ] {
+        if let Some(color) = color {
+            lines.push(format!(
+                "syntaxHighlight.colors.{role} = {}",
+                rc_quote(&rc_color_hex(color))
+            ));
+        }
+    }
+    lines.push(format!("trueColor = {}", rc.true_color));
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn rc_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn rc_format_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[]".to_owned();
+    }
+    format!("[ {} ]", items.join(" "))
+}
+
+fn rc_color_hex(value: &str) -> String {
+    if value.len() == 7 && value.starts_with('#') {
+        format!("#{}", value[1..].to_ascii_lowercase())
+    } else {
+        value.to_owned()
+    }
+}
+
+fn starship_rc_script(mode: &str) -> String {
+    let prompt_line = |daemon: bool| -> &'static str {
+        if daemon {
+            "prompt=`{/bin/starship prompt --daemon-path /srv/starship --status=$status --cmd-duration=$r9_cmd_ms}"
+        } else {
+            "prompt=`{/bin/starship prompt --status=$status --cmd-duration=$r9_cmd_ms}"
+        }
+    };
+    let mut out = String::from("# r9-starship rc prompt glue (generated by `r9-starship init rc`)\n");
+    out.push_str("fn prompt {\n");
+    out.push_str("\tif(~ $#r9_cmd_ms 0) r9_cmd_ms=0\n");
+    out.push_str("\tifs='' {\n");
+    if mode == "oneshot" {
+        out.push_str(&format!("\t\t{}\n", prompt_line(false)));
+    } else {
+        // "daemon" uses auto so a missing /srv/starship falls back to one-shot prompt.
+        out.push_str("\t\tif(test -e /srv/starship) {\n");
+        out.push_str(&format!("\t\t\t{}\n", prompt_line(true)));
+        out.push_str("\t\t}\n");
+        out.push_str("\t\tif not {\n");
+        out.push_str(&format!("\t\t\t{}\n", prompt_line(false)));
+        out.push_str("\t\t}\n");
+    }
+    out.push_str("\t}\n");
+    out.push_str("}\n");
+    out
+}
+
+fn starship_toml_text(spec: &StarshipSpec) -> String {
+    let settings = &spec.settings;
+    let mut root = TomlTable::default();
+    if let Some(preset) = &spec.preset {
+        root.set_string("preset", preset);
+    }
+    root.set_opt_string("format", &settings.format);
+    root.set_opt_string("right_format", &settings.right_format);
+    root.set_bool_if("add_newline", settings.add_newline, true);
+    root.set_int_if("command_timeout", settings.command_timeout_ms, 500);
+    root.set_opt_string("palette", &settings.palette);
+
+    if !settings.palettes.is_empty() {
+        let palettes = root.table_mut("palettes");
+        for (name, colors) in &settings.palettes {
+            let palette = palettes.table_mut(name);
+            for (key, value) in colors {
+                palette.set_string(key, value);
+            }
+        }
+    }
+
+    let modules = &settings.modules;
+
+    let mut character = TomlTable::default();
+    character.set_bool_if("disabled", modules.character.disabled, false);
+    character.set_opt_string("format", &modules.character.format);
+    character.set_opt_string("success_symbol", &modules.character.success_symbol);
+    character.set_opt_string("error_symbol", &modules.character.error_symbol);
+    root.insert_module("character", character);
+
+    let mut directory = TomlTable::default();
+    directory.set_bool_if("disabled", modules.directory.disabled, false);
+    directory.set_opt_string("format", &modules.directory.format);
+    directory.set_opt_string("style", &modules.directory.style);
+    directory.set_int_if("truncation_length", modules.directory.truncation_length, 3);
+    directory.set_opt_string("truncation_symbol", &modules.directory.truncation_symbol);
+    directory.set_bool_if("truncate_to_repo", modules.directory.truncate_to_repo, true);
+    directory.set_bool_if("read_only", modules.directory.read_only, false);
+    directory.set_opt_string("read_only_style", &modules.directory.read_only_style);
+    directory.set_opt_string("home_symbol", &modules.directory.home_symbol);
+    if !modules.directory.substitutions.is_empty() {
+        let substitutions = directory.table_mut("substitutions");
+        for (from, to) in &modules.directory.substitutions {
+            substitutions.set_string(from, to);
+        }
+    }
+    root.insert_module("directory", directory);
+
+    let mut git_branch = TomlTable::default();
+    git_branch.set_bool_if("disabled", modules.git_branch.disabled, false);
+    git_branch.set_opt_string("format", &modules.git_branch.format);
+    git_branch.set_opt_string("symbol", &modules.git_branch.symbol);
+    git_branch.set_opt_string("style", &modules.git_branch.style);
+    git_branch.set_int_if("truncation_length", modules.git_branch.truncation_length, 0);
+    git_branch.set_bool_if("only_attached", modules.git_branch.only_attached, false);
+    root.insert_module("git_branch", git_branch);
+
+    let mut git_status = TomlTable::default();
+    git_status.set_bool_if("disabled", modules.git_status.disabled, false);
+    git_status.set_opt_string("format", &modules.git_status.format);
+    git_status.set_opt_string("style", &modules.git_status.style);
+    git_status.set_opt_string("conflicted", &modules.git_status.conflicted);
+    git_status.set_opt_string("ahead", &modules.git_status.ahead);
+    git_status.set_opt_string("behind", &modules.git_status.behind);
+    git_status.set_opt_string("diverged", &modules.git_status.diverged);
+    git_status.set_opt_string("untracked", &modules.git_status.untracked);
+    git_status.set_opt_string("stashed", &modules.git_status.stashed);
+    git_status.set_opt_string("modified", &modules.git_status.modified);
+    git_status.set_opt_string("staged", &modules.git_status.staged);
+    git_status.set_opt_string("renamed", &modules.git_status.renamed);
+    git_status.set_opt_string("deleted", &modules.git_status.deleted);
+    root.insert_module("git_status", git_status);
+
+    let mut username = TomlTable::default();
+    username.set_bool_if("disabled", modules.username.disabled, false);
+    username.set_bool_if("show_always", modules.username.show_always, false);
+    username.set_opt_string("format", &modules.username.format);
+    username.set_opt_string("style_user", &modules.username.style_user);
+    username.set_opt_string("style_root", &modules.username.style_root);
+    root.insert_module("username", username);
+
+    let mut hostname = TomlTable::default();
+    hostname.set_bool_if("disabled", modules.hostname.disabled, false);
+    hostname.set_bool_if("ssh_only", modules.hostname.ssh_only, true);
+    hostname.set_opt_string("format", &modules.hostname.format);
+    hostname.set_opt_string("style", &modules.hostname.style);
+    hostname.set_int_if("trim_at", modules.hostname.trim_at, 0);
+    root.insert_module("hostname", hostname);
+
+    let mut cmd_duration = TomlTable::default();
+    cmd_duration.set_bool_if("disabled", modules.cmd_duration.disabled, false);
+    cmd_duration.set_int_if("min_time", modules.cmd_duration.min_time, 2000);
+    cmd_duration.set_opt_string("format", &modules.cmd_duration.format);
+    cmd_duration.set_opt_string("style", &modules.cmd_duration.style);
+    cmd_duration.set_bool_if("show_milliseconds", modules.cmd_duration.show_milliseconds, false);
+    root.insert_module("cmd_duration", cmd_duration);
+
+    let mut status = TomlTable::default();
+    status.set_bool_if("disabled", modules.status.disabled, false);
+    status.set_opt_string("format", &modules.status.format);
+    status.set_opt_string("symbol", &modules.status.symbol);
+    status.set_opt_string("style", &modules.status.style);
+    status.set_bool_if("map_symbol", modules.status.map_symbol, false);
+    root.insert_module("status", status);
+
+    let mut time = TomlTable::default();
+    time.set_bool_if("disabled", modules.time.disabled, false);
+    time.set_opt_string("format", &modules.time.format);
+    time.set_opt_string("style", &modules.time.style);
+    time.set_opt_string("time_format", &modules.time.time_format);
+    time.set_bool_if("use_12hr", modules.time.use_12hr, false);
+    root.insert_module("time", time);
+
+    let mut jobs = TomlTable::default();
+    jobs.set_bool_if("disabled", modules.jobs.disabled, false);
+    jobs.set_opt_string("format", &modules.jobs.format);
+    jobs.set_opt_string("symbol", &modules.jobs.symbol);
+    jobs.set_opt_string("style", &modules.jobs.style);
+    jobs.set_int_if("threshold", modules.jobs.threshold, 1);
+    root.insert_module("jobs", jobs);
+
+    let mut rust = TomlTable::default();
+    rust.set_bool_if("disabled", modules.rust.disabled, false);
+    rust.set_opt_string("format", &modules.rust.format);
+    rust.set_opt_string("symbol", &modules.rust.symbol);
+    rust.set_opt_string("style", &modules.rust.style);
+    rust.set_strings_if("detect_extensions", &modules.rust.detect_extensions, &["rs"]);
+    rust.set_strings_if("detect_files", &modules.rust.detect_files, &["Cargo.toml"]);
+    root.insert_module("rust", rust);
+
+    let mut nix_shell = TomlTable::default();
+    nix_shell.set_bool_if("disabled", modules.nix_shell.disabled, false);
+    nix_shell.set_opt_string("format", &modules.nix_shell.format);
+    nix_shell.set_opt_string("symbol", &modules.nix_shell.symbol);
+    nix_shell.set_opt_string("style", &modules.nix_shell.style);
+    nix_shell.set_opt_string("impure_msg", &modules.nix_shell.impure_msg);
+    nix_shell.set_opt_string("pure_msg", &modules.nix_shell.pure_msg);
+    root.insert_module("nix_shell", nix_shell);
+
+    let mut memory_usage = TomlTable::default();
+    memory_usage.set_bool_if("disabled", modules.memory_usage.disabled, false);
+    memory_usage.set_int_if("threshold", modules.memory_usage.threshold, 75);
+    memory_usage.set_opt_string("format", &modules.memory_usage.format);
+    memory_usage.set_opt_string("symbol", &modules.memory_usage.symbol);
+    memory_usage.set_opt_string("style", &modules.memory_usage.style);
+    root.insert_module("memory_usage", memory_usage);
+
+    let mut r9_mesh = TomlTable::default();
+    r9_mesh.set_bool_if("disabled", modules.r9_mesh.disabled, false);
+    r9_mesh.set_opt_string("format", &modules.r9_mesh.format);
+    r9_mesh.set_opt_string("symbol", &modules.r9_mesh.symbol);
+    r9_mesh.set_opt_string("style", &modules.r9_mesh.style);
+    root.insert_module("r9_mesh", r9_mesh);
+
+    let mut r9_generation = TomlTable::default();
+    r9_generation.set_bool_if("disabled", modules.r9_generation.disabled, false);
+    r9_generation.set_opt_string("format", &modules.r9_generation.format);
+    r9_generation.set_opt_string("symbol", &modules.r9_generation.symbol);
+    r9_generation.set_opt_string("style", &modules.r9_generation.style);
+    root.insert_module("r9_generation", r9_generation);
+
+    insert_starship_entries(&mut root, "env_var", &settings.env_var);
+    insert_starship_entries(&mut root, "custom", &settings.custom);
+
+    let mut out = toml_write_table(&root);
+    if let Some(extra) = &spec.extra_toml {
+        if !out.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !extra.is_empty() && !extra.starts_with('\n') && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+        }
+        out.push_str(extra);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn insert_starship_entries(
+    root: &mut TomlTable,
+    key: &str,
+    entries: &BTreeMap<String, StarshipEntrySpec>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let parent = root.table_mut(key);
+    for (name, entry) in entries {
+        let table = parent.table_mut(name);
+        for (field, value) in &entry.fields {
+            let value = match value {
+                StarshipEntryValue::Str(text) => TomlValue::String(text.clone()),
+                StarshipEntryValue::Bool(flag) => TomlValue::Bool(*flag),
+                StarshipEntryValue::Int(number) => TomlValue::Integer(*number),
+                StarshipEntryValue::Null | StarshipEntryValue::Other(_) => continue,
+            };
+            table.scalars.insert(field.clone(), value);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TomlValue {
+    String(String),
+    Integer(i64),
+    Bool(bool),
+    StringArray(Vec<String>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct TomlTable {
+    scalars: BTreeMap<String, TomlValue>,
+    tables: BTreeMap<String, TomlTable>,
+}
+
+impl TomlTable {
+    fn is_empty(&self) -> bool {
+        self.scalars.is_empty() && self.tables.is_empty()
+    }
+
+    fn set_string(&mut self, key: &str, value: &str) {
+        self.scalars.insert(key.to_owned(), TomlValue::String(value.to_owned()));
+    }
+
+    fn set_opt_string(&mut self, key: &str, value: &Option<String>) {
+        if let Some(value) = value {
+            self.set_string(key, value);
+        }
+    }
+
+    fn set_bool_if(&mut self, key: &str, value: bool, default: bool) {
+        if value != default {
+            self.scalars.insert(key.to_owned(), TomlValue::Bool(value));
+        }
+    }
+
+    fn set_int_if(&mut self, key: &str, value: i64, default: i64) {
+        if value != default {
+            self.scalars.insert(key.to_owned(), TomlValue::Integer(value));
+        }
+    }
+
+    fn set_strings_if(&mut self, key: &str, value: &[String], default: &[&str]) {
+        let matches = value.len() == default.len()
+            && value.iter().zip(default).all(|(actual, expected)| actual.as_str() == *expected);
+        if !matches {
+            self.scalars.insert(key.to_owned(), TomlValue::StringArray(value.to_vec()));
+        }
+    }
+
+    fn table_mut(&mut self, key: &str) -> &mut TomlTable {
+        self.tables.entry(key.to_owned()).or_default()
+    }
+
+    fn insert_module(&mut self, key: &str, table: TomlTable) {
+        if !table.is_empty() {
+            self.tables.insert(key.to_owned(), table);
+        }
+    }
+}
+
+fn toml_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", ch as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if bare { key.to_owned() } else { toml_quote(key) }
+}
+
+fn toml_format_value(value: &TomlValue) -> String {
+    match value {
+        TomlValue::String(text) => toml_quote(text),
+        TomlValue::Integer(number) => number.to_string(),
+        TomlValue::Bool(flag) => flag.to_string(),
+        TomlValue::StringArray(items) => {
+            let rendered: Vec<String> = items.iter().map(|item| toml_quote(item)).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+    }
+}
+
+fn toml_write_scalars(table: &TomlTable, out: &mut String) {
+    for (key, value) in &table.scalars {
+        out.push_str(&toml_key(key));
+        out.push_str(" = ");
+        out.push_str(&toml_format_value(value));
+        out.push('\n');
+    }
+}
+
+fn toml_write_children(
+    children: &BTreeMap<String, TomlTable>,
+    path: &[String],
+    out: &mut String,
+) {
+    for (key, child) in children {
+        if child.is_empty() {
+            continue;
+        }
+        let mut next = path.to_vec();
+        next.push(key.clone());
+        if child.scalars.is_empty() && !child.tables.is_empty() {
+            toml_write_children(&child.tables, &next, out);
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push('[');
+        for (index, segment) in next.iter().enumerate() {
+            if index > 0 {
+                out.push('.');
+            }
+            out.push_str(&toml_key(segment));
+        }
+        out.push_str("]\n");
+        toml_write_scalars(child, out);
+        toml_write_children(&child.tables, &next, out);
+    }
+}
+
+fn toml_write_table(root: &TomlTable) -> String {
+    let mut out = String::new();
+    toml_write_scalars(root, &mut out);
+    toml_write_children(&root.tables, &[], &mut out);
+    out
 }
 
 /// In-memory generation store with explicit current/previous pointers.

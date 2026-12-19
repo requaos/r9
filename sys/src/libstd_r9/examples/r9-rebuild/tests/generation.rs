@@ -8,7 +8,7 @@ use r9_desktop_config::{
 use r9_nixcfg::schema::Arch;
 use r9_nixcfg::{MemoryLoader, StdFsLoader, evaluate_node_config};
 use r9_rebuild::generation::{
-    BootEntry, GenerationError, GenerationRoot, MAX_SAFE_ARGV_LEN, compile_units,
+    BootEntry, GenerationError, GenerationRoot, MAX_SAFE_ARGV_LEN, UnitKind, compile_units,
     parse_manifest, serialize_manifest, synthesize_plan9_ini,
 };
 use r9_rebuild::supervisor::compute_reconcile_plan;
@@ -379,15 +379,19 @@ fn wheel_off_from_configuration_nix_reaches_desktop_cfg() {
     assert!(!decode(off.as_bytes()).unwrap().settings.scroll.wheel_enable);
 }
 
-fn fixture_compiled(name: &str) -> r9_rebuild::generation::CompiledGeneration {
+fn fixture_evaluated(name: &str) -> r9_nixcfg::EvaluatedGeneration {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(5)
         .expect("repo root")
         .to_path_buf();
     let path = root.join("gates/nixcfg/fixtures").join(name);
-    let evaluated = evaluate_node_config(&StdFsLoader, path.to_str().unwrap(), "x86_64")
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    evaluate_node_config(&StdFsLoader, path.to_str().unwrap(), "x86_64")
+        .unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+fn fixture_compiled(name: &str) -> r9_rebuild::generation::CompiledGeneration {
+    let evaluated = fixture_evaluated(name);
     let compiled = compile_units(1, &evaluated).unwrap_or_else(|error| panic!("{name}: {error}"));
     for unit in &compiled.units {
         assert!(unit.bin.len() <= MAX_SAFE_ARGV_LEN, "{name}: {}", unit.id);
@@ -501,4 +505,425 @@ fn disabled_desktop_stages_no_desktop_cfg() {
     assert!(!compiled.units.iter().any(|unit| unit.id == "rio"));
     assert!(!gens.gen_path(1).join("svc/desktop.cfg").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rc_cfg_matches_the_canonical_rc_config_format() {
+    let compiled = fixture_compiled("valid-programs-rc-starship.nix");
+    let expected = "\
+autosuggest.enable = true
+autosuggest.sources = [ \"completion\" \"history\" ]
+completions.dirs = [ \"/lib/rc/completions\" \"/usr/glenda/lib/rc/completions\" ]
+completions.enable = true
+completions.menu = false
+enable = true
+history.enable = true
+history.ignoreDuplicates = false
+history.ignoreSpace = false
+history.maxEntries = 20000
+history.path = \"/usr/glenda/lib/rc_history\"
+lineEditor = \"raw\"
+syntaxHighlight.enable = true
+syntaxHighlight.colors.commandValid = \"#7aa2f7\"
+syntaxHighlight.colors.keyword = \"#bb9af7\"
+syntaxHighlight.colors.menuSelectedBg = \"#1a1b26\"
+trueColor = true
+";
+    assert_eq!(compiled.service_files["rc.cfg"], expected);
+
+    let defaults = fixture_compiled("valid-starship-desktop.nix");
+    let expected_defaults = "\
+autosuggest.enable = true
+autosuggest.sources = [ \"history\" \"completion\" ]
+completions.dirs = [ \"/lib/rc/completions\" ]
+completions.enable = true
+completions.menu = true
+enable = true
+history.enable = true
+history.ignoreDuplicates = true
+history.ignoreSpace = true
+history.maxEntries = 10000
+history.path = null
+lineEditor = \"auto\"
+syntaxHighlight.enable = true
+trueColor = true
+";
+    assert_eq!(defaults.service_files["rc.cfg"], expected_defaults);
+
+    let mut rc_off = fixture_evaluated("valid-programs-rc-starship.nix");
+    rc_off.spec.programs.rc.enable = false;
+    let compiled = compile_units(1, &rc_off).unwrap();
+    assert!(!compiled.service_files.contains_key("rc.cfg"));
+    assert!(compiled.service_files.contains_key("starship.toml"));
+
+    let mut escaped = fixture_evaluated("valid-programs-rc-starship.nix");
+    escaped.spec.programs.rc.syntax_highlight.colors.menu_selected_fg = Some("#ABCDEF".to_owned());
+    escaped.spec.programs.rc.history.path = Some("/tmp/a\"b\\c".to_owned());
+    let compiled = compile_units(1, &escaped).unwrap();
+    let rc = &compiled.service_files["rc.cfg"];
+    assert!(rc.contains("syntaxHighlight.colors.menuSelectedFg = \"#abcdef\""), "{rc}");
+    assert!(rc.contains("history.path = \"/tmp/a\\\"b\\\\c\""), "{rc}");
+}
+
+#[test]
+fn starship_toml_is_deterministic_and_parses_cleanly() {
+    let evaluated = fixture_evaluated("valid-programs-rc-starship.nix");
+    let compiled = compile_units(41, &evaluated).unwrap();
+    let expected = "\
+add_newline = false
+command_timeout = 400
+format = \"$username$hostname$directory$git_branch$character\"
+palette = \"r9dark\"
+preset = \"gruvbox-rainbow\"
+right_format = \"$time\"
+
+[character]
+error_symbol = \"[>](bold fg:coral) \"
+format = \"[$symbol]($style)\"
+success_symbol = \"[>](bold fg:teal) \"
+
+[cmd_duration]
+format = \"took $duration\"
+min_time = 1500
+show_milliseconds = true
+style = \"fg:slate\"
+
+[custom.hello]
+command = \"echo hi\"
+disabled = false
+format = \"[$symbol]($style)\"
+style = \"bold blue\"
+symbol = \"H\"
+when = \"true\"
+
+[directory]
+format = \"[$path]($style)\"
+home_symbol = \"~\"
+read_only = true
+read_only_style = \"fg:coral\"
+style = \"bold fg:teal\"
+truncate_to_repo = false
+truncation_length = 4
+truncation_symbol = \".../\"
+
+[directory.substitutions]
+Documents = \"docs\"
+Projects = \"proj\"
+
+[env_var.R9_TEST]
+disabled = false
+format = \"[$symbol$value]($style)\"
+style = \"bold green\"
+symbol = \"!\"
+variable = \"R9_TEST\"
+
+[git_branch]
+format = \"($symbol$branch)\"
+only_attached = true
+style = \"bold fg:#bb9af7\"
+symbol = \"git:\"
+truncation_length = 16
+
+[git_status]
+ahead = \"^\"
+behind = \"v\"
+conflicted = \"x\"
+deleted = \"D\"
+diverged = \"<>\"
+format = \"$all_status\"
+modified = \"!\"
+renamed = \">\"
+staged = \"+\"
+stashed = \"$\"
+style = \"fg:coral\"
+untracked = \"?\"
+
+[hostname]
+format = \"[$hostname]($style)\"
+ssh_only = false
+style = \"fg:slate\"
+trim_at = 8
+
+[jobs]
+format = \"[$symbol]($style)\"
+style = \"fg:teal\"
+symbol = \"&\"
+threshold = 3
+
+[memory_usage]
+disabled = true
+format = \"[$symbol$percentage]($style)\"
+style = \"fg:coral\"
+symbol = \"M\"
+threshold = 80
+
+[nix_shell]
+format = \"[$symbol$state]($style)\"
+impure_msg = \"impure\"
+pure_msg = \"pure\"
+style = \"fg:slate\"
+symbol = \"N\"
+
+[palettes.r9dark]
+coral = \"#ff796c\"
+slate = \"#8297ab\"
+teal = \"#65c5bb\"
+
+[r9_generation]
+format = \"[$symbol$generation]($style)\"
+style = \"fg:slate\"
+symbol = \"G\"
+
+[r9_mesh]
+format = \"[$symbol$domain]($style)\"
+style = \"fg:teal\"
+symbol = \"C\"
+
+[rust]
+detect_extensions = [\"rs\", \"rlib\"]
+detect_files = [\"Cargo.toml\", \"rust-toolchain.toml\"]
+format = \"[$symbol$version]($style)\"
+style = \"fg:coral\"
+symbol = \"R\"
+
+[status]
+format = \"[$status]($style)\"
+map_symbol = true
+style = \"fg:coral\"
+symbol = \"x\"
+
+[time]
+format = \"[$time]($style)\"
+style = \"fg:slate\"
+time_format = \"%H:%M\"
+use_12hr = true
+
+[username]
+format = \"[$user]($style)\"
+show_always = true
+style_root = \"fg:coral\"
+style_user = \"fg:teal\"
+
+[custom.extra]
+command = \"echo hi\"
+";
+    let toml = &compiled.service_files["starship.toml"];
+    assert_eq!(toml, expected);
+    let second = compile_units(42, &evaluated).unwrap();
+    assert_eq!(second.service_files, compiled.service_files);
+    assert_eq!(second.service_files["starship.toml"], *toml);
+
+    let (config, preset) =
+        r9_starship::config_from_text(toml, Some("starship.toml")).expect("starship.toml parses");
+    assert_eq!(preset.as_deref(), Some("gruvbox-rainbow"));
+    assert_eq!(config.format(), Some("$username$hostname$directory$git_branch$character"));
+    assert_eq!(config.right_format(), Some("$time"));
+    assert!(!config.add_newline());
+    assert_eq!(config.command_timeout(), 400);
+    assert_eq!(config.palette(), Some("r9dark"));
+
+    let palette = config.palette_colors("r9dark").expect("r9dark palette");
+    assert_eq!(palette.get("coral").and_then(|v| v.as_str()), Some("#ff796c"));
+    assert_eq!(palette.get("slate").and_then(|v| v.as_str()), Some("#8297ab"));
+    assert_eq!(palette.get("teal").and_then(|v| v.as_str()), Some("#65c5bb"));
+
+    let directory = config.table("directory").expect("directory table");
+    assert_eq!(directory.get("truncation_length").and_then(|v| v.as_i64()), Some(4));
+    assert_eq!(directory.get("style").and_then(|v| v.as_str()), Some("bold fg:teal"));
+    assert_eq!(directory.get("truncate_to_repo").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(directory.get("read_only").and_then(|v| v.as_bool()), Some(true));
+    let substitutions = directory
+        .get("substitutions")
+        .and_then(|v| v.as_table())
+        .expect("directory.substitutions");
+    assert_eq!(substitutions.get("Documents").and_then(|v| v.as_str()), Some("docs"));
+    assert_eq!(substitutions.get("Projects").and_then(|v| v.as_str()), Some("proj"));
+
+    let character = config.table("character").expect("character table");
+    assert_eq!(
+        character.get("success_symbol").and_then(|v| v.as_str()),
+        Some("[>](bold fg:teal) ")
+    );
+    assert_eq!(
+        character.get("error_symbol").and_then(|v| v.as_str()),
+        Some("[>](bold fg:coral) ")
+    );
+
+    let git_branch = config.table("git_branch").expect("git_branch table");
+    assert_eq!(git_branch.get("symbol").and_then(|v| v.as_str()), Some("git:"));
+    assert_eq!(git_branch.get("truncation_length").and_then(|v| v.as_i64()), Some(16));
+
+    let env_var = config
+        .table("env_var")
+        .and_then(|tables| tables.get("R9_TEST"))
+        .and_then(|v| v.as_table())
+        .expect("env_var.R9_TEST");
+    assert_eq!(env_var.get("variable").and_then(|v| v.as_str()), Some("R9_TEST"));
+    assert_eq!(env_var.get("symbol").and_then(|v| v.as_str()), Some("!"));
+    assert_eq!(env_var.get("disabled").and_then(|v| v.as_bool()), Some(false));
+
+    let custom = config.table("custom").expect("custom table");
+    let hello = custom.get("hello").and_then(|v| v.as_table()).expect("custom.hello");
+    assert_eq!(hello.get("command").and_then(|v| v.as_str()), Some("echo hi"));
+    assert_eq!(hello.get("when").and_then(|v| v.as_str()), Some("true"));
+    let extra = custom.get("extra").and_then(|v| v.as_table()).expect("custom.extra");
+    assert_eq!(extra.get("command").and_then(|v| v.as_str()), Some("echo hi"));
+}
+
+#[test]
+fn starship_toml_escapes_strings_and_omits_defaults() {
+    let mut evaluated = fixture_evaluated("valid-starship-desktop.nix");
+    let tricky = "line\n\t\"quoted\" \\ \u{263A}";
+    evaluated.spec.programs.starship.settings.format = Some(tricky.to_owned());
+    let compiled = compile_units(1, &evaluated).unwrap();
+    let toml = &compiled.service_files["starship.toml"];
+    assert!(toml.contains("format = \"line\\n\\t\\\"quoted\\\" \\\\ \u{263A}\""), "{toml}");
+    assert!(!toml.contains("add_newline"), "{toml}");
+    assert!(!toml.contains("command_timeout"), "{toml}");
+    let (config, _) =
+        r9_starship::config_from_text(toml, Some("starship.toml")).expect("escaped toml parses");
+    assert_eq!(config.format(), Some(tricky));
+}
+
+#[test]
+fn starship_daemon_mode_emits_warm_service_unit_and_auto_glue() {
+    let compiled = fixture_compiled("valid-starship-desktop.nix");
+    let unit = service_unit(&compiled, "starship");
+    assert_eq!(unit.kind, UnitKind::Daemon);
+    assert_eq!(unit.bin, "/bin/starship");
+    assert_eq!(
+        unit.args,
+        ["--daemon", "-c", "/cfg/r9/generations/gen-0001/svc/starship.toml"]
+    );
+    assert!(unit.args.iter().all(|arg| arg.len() <= MAX_SAFE_ARGV_LEN));
+    assert!(unit.args[2].len() <= MAX_SAFE_ARGV_LEN);
+
+    let toml = &compiled.service_files["starship.toml"];
+    let (config, _) = r9_starship::config_from_text(toml, Some("starship.toml"))
+        .expect("default starship.toml parses");
+    assert!(config.format().is_none(), "default settings must not override the preset");
+    assert!(config.add_newline());
+    assert_eq!(config.command_timeout(), 500);
+    assert_eq!(compiled.service_files["env.seed"], "COLORTERM=truecolor\n");
+
+    let script = &compiled.service_files["starship.rc"];
+    assert_eq!(*script, r9_starship::init_rc_script(r9_starship::RcMode::Auto));
+    assert!(script.contains("fn prompt"));
+    assert!(script.contains("/srv/starship"));
+    assert!(script.contains("/bin/starship prompt --status=$status --cmd-duration=$r9_cmd_ms"));
+
+    let evaluated = fixture_evaluated("valid-starship-desktop.nix");
+    let first = compile_units(41, &evaluated).unwrap();
+    let second = compile_units(42, &evaluated).unwrap();
+    assert_eq!(first.service_files, second.service_files);
+    assert_eq!(first.service_files["starship.toml"], second.service_files["starship.toml"]);
+    assert_eq!(service_unit(&first, "starship").unit_hash, service_unit(&second, "starship").unit_hash);
+    assert_eq!(
+        service_unit(&second, "starship").args,
+        ["--daemon", "-c", "/cfg/r9/generations/gen-0042/svc/starship.toml"]
+    );
+
+    let mut changed = fixture_evaluated("valid-starship-desktop.nix");
+    changed.spec.programs.starship.settings.format = Some("$directory".to_owned());
+    let changed = compile_units(1, &changed).unwrap();
+    assert_ne!(
+        service_unit(&changed, "starship").unit_hash,
+        service_unit(&compiled, "starship").unit_hash
+    );
+}
+
+#[test]
+fn starship_oneshot_mode_emits_config_and_rc_without_unit() {
+    let compiled = fixture_compiled("valid-programs-rc-starship.nix");
+    assert!(!compiled.units.iter().any(|unit| unit.id == "starship"));
+    assert!(compiled.service_files.contains_key("starship.toml"));
+    let script = &compiled.service_files["starship.rc"];
+    assert_eq!(*script, r9_starship::init_rc_script(r9_starship::RcMode::Oneshot));
+    assert!(script.contains("fn prompt"));
+    assert!(script.contains("/bin/starship prompt --status=$status --cmd-duration=$r9_cmd_ms"));
+    assert!(!script.contains("/srv/starship"));
+    assert_eq!(
+        compiled.service_files["env.seed"],
+        "STARSHIP_CONFIG=/usr/glenda/lib/starship.toml\n"
+    );
+}
+
+#[test]
+fn disabled_programs_emit_no_files_units_or_env() {
+    let mut rc_off = fixture_evaluated("valid-programs-rc-starship.nix");
+    rc_off.spec.programs.rc.enable = false;
+    let compiled = compile_units(1, &rc_off).unwrap();
+    assert!(!compiled.service_files.contains_key("rc.cfg"));
+    assert!(compiled.service_files.contains_key("starship.toml"));
+
+    let mut starship_off = fixture_evaluated("valid-programs-rc-starship.nix");
+    starship_off.spec.programs.starship.enable = false;
+    let compiled = compile_units(1, &starship_off).unwrap();
+    assert!(compiled.service_files.contains_key("rc.cfg"));
+    assert!(!compiled.service_files.contains_key("starship.toml"));
+    assert!(!compiled.service_files.contains_key("starship.rc"));
+    assert!(!compiled.units.iter().any(|unit| unit.id == "starship"));
+    assert!(!compiled.service_files["env.seed"].contains("STARSHIP_CONFIG"));
+
+    let mut daemon_off = fixture_evaluated("valid-starship-desktop.nix");
+    daemon_off.spec.programs.starship.enable = false;
+    let compiled = compile_units(1, &daemon_off).unwrap();
+    assert!(!compiled.units.iter().any(|unit| unit.id == "starship"));
+    assert!(!compiled.service_files.contains_key("starship.toml"));
+    assert!(!compiled.service_files.contains_key("starship.rc"));
+}
+
+#[test]
+fn env_seed_adds_colorterm_and_starship_config_deterministically() {
+    let desktop = fixture_compiled("valid-starship-desktop.nix");
+    assert_eq!(desktop.service_files["env.seed"], "COLORTERM=truecolor\n");
+    assert!(!desktop.service_files["env.seed"].contains("/cfg/r9/current/svc/starship.toml"));
+
+    let ttf = fixture_compiled("valid-desktop-ttf-font.nix");
+    assert_eq!(ttf.service_files["env.seed"], "");
+    assert!(!ttf.service_files["env.seed"].contains("COLORTERM"));
+
+    let mut explicit_colorterm = fixture_evaluated("valid-starship-desktop.nix");
+    explicit_colorterm
+        .spec
+        .environment
+        .variables
+        .insert("COLORTERM".to_owned(), "256".to_owned());
+    let compiled = compile_units(1, &explicit_colorterm).unwrap();
+    assert_eq!(compiled.service_files["env.seed"], "COLORTERM=256\n");
+
+    let mut config_path_wins = fixture_evaluated("valid-programs-rc-starship.nix");
+    config_path_wins
+        .spec
+        .environment
+        .variables
+        .insert("STARSHIP_CONFIG".to_owned(), "/usr/glenda/lib/user.toml".to_owned());
+    config_path_wins
+        .spec
+        .environment
+        .variables
+        .insert("AAA".to_owned(), "1".to_owned());
+    config_path_wins
+        .spec
+        .environment
+        .variables
+        .insert("ZZZ".to_owned(), "2".to_owned());
+    let compiled = compile_units(1, &config_path_wins).unwrap();
+    assert_eq!(
+        compiled.service_files["env.seed"],
+        "AAA=1\nSTARSHIP_CONFIG=/usr/glenda/lib/starship.toml\nZZZ=2\n"
+    );
+
+    let mut user_override = fixture_evaluated("valid-starship-desktop.nix");
+    user_override
+        .spec
+        .environment
+        .variables
+        .insert("STARSHIP_CONFIG".to_owned(), "/usr/glenda/lib/starship.toml".to_owned());
+    let compiled = compile_units(1, &user_override).unwrap();
+    assert_eq!(
+        compiled.service_files["env.seed"],
+        "COLORTERM=truecolor\nSTARSHIP_CONFIG=/usr/glenda/lib/starship.toml\n"
+    );
+    assert!(!compiled.service_files["env.seed"].contains("/cfg/r9/current/svc/starship.toml"));
 }
