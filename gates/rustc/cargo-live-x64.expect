@@ -1,0 +1,128 @@
+#!/usr/bin/expect -f
+# gates/rustc/cargo-live-x64.expect — drives the Stage P4 live native
+# offline cargo gate (x86_64).
+#
+# Boots the x86_64 q35 chain image with the gate's disposable chain-image
+# overlay, mounts ramfs on /tmp, stages the native r9 cargo, rustc sysroot,
+# rust-lld and linker script, and runs /amd64/cargo-gate/run.rc twice
+# consecutively.  Each round runs `cargo build --offline` on a multi-crate
+# vendored workspace (no network) and executes the produced ELF64.
+# Every stage is named on failure; the whole serial capture must contain
+# the build/run/output markers twice and no fault/panic/error markers.
+#
+# Required env: R9_ISO R9_CARGO_LOG
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
+
+set timeout 1800
+match_max -d 65536
+
+foreach v {R9_ISO R9_CARGO_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "cargo-live-x64: \$$v unset"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "qemu64"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "3072M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "cargo-live-x64-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_CARGO_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m $MEM -accel $ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $TAG
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_CARGO_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    puts stderr "cargo-live-x64: FAILED — $why"
+    cleanup
+    exit 1
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "cargo-live-x64: stage ok — $name" }
+        timeout { stop "TIMEOUT at stage: $name" }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+}
+proc slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|unresolvable fault|exited: "fault"|exited: "abort"} {
+        stop "FATAL marker on the wire — aborting"
+    }
+    -re {cargo-live: FAIL} {
+        stop "cargo-live FAIL marker on the wire — aborting"
+    }
+    -re {\r?\nrc: [^\r\n]*syntax error} {
+        stop "rc syntax error on the wire — aborting"
+    }
+}
+
+stage banner {r9 from the Internet}
+stage paqfs {paqfs\.\.\.}
+stage prompt {% }
+
+# Writable /tmp venue (the chain's /tmp is read-only paqfs).
+slow "ramfs"
+stage ramfs-prompt {% }
+
+# Round 1.
+slow "/amd64/bin/rc /amd64/cargo-gate/run.rc"
+stage version {cargo 1\.95\.0}
+stage build {cargo-live: build ok}
+stage app-output {cargo-live: offline total=42}
+stage app-exited {process [0-9]+ exited: ""}
+stage run-ok {cargo-live: run ok}
+stage round1-done {cargo-live: round done}
+stage prompt1 {% }
+
+# Round 2.
+slow "/amd64/bin/rc /amd64/cargo-gate/run.rc"
+stage version2 {cargo 1\.95\.0}
+stage build2 {cargo-live: build ok}
+stage app-output2 {cargo-live: offline total=42}
+stage app-exited2 {process [0-9]+ exited: ""}
+stage run-ok2 {cargo-live: run ok}
+stage round2-done {cargo-live: round done}
+stage prompt2 {% }
+
+log_file
+set fh [open $env(R9_CARGO_LOG) r]
+set whole [read $fh]
+close $fh
+if {[regexp -all {cargo-live: offline total=42} $whole] < 2} {
+    stop "offline workspace output marker not seen twice"
+}
+if {[regexp -all {cargo-live: build ok} $whole] < 2} {
+    stop "offline cargo build PASS marker not seen twice"
+}
+if {[regexp -all {cargo 1\.95\.0} $whole] < 2} {
+    stop "cargo version evidence not seen twice"
+}
+foreach bad {"WATCHDOG:" "user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "sync exception from EL1" "unresolvable fault" {exited: "fault"} \
+             {exited: "abort"} "bad fd" "bad user buffer" "cargo-live: FAIL"} {
+    if {[string match "*$bad*" $whole]} {
+        stop "whole-capture scan found '$bad'"
+    }
+}
+
+puts stderr "cargo-live-x64: ALL STAGES PASS — native cargo built and ran a vendored multi-crate workspace offline twice on live r9"
+cleanup
+exit 0
