@@ -301,6 +301,11 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             .collect(),
     };
     default_system.extend(crate::pkgs::role_system_packages(&role_selection));
+    default_system.extend(crate::pkgs::toolchain_system_packages(
+        spec.programs.toolchain.enable,
+        &spec.programs.toolchain.rustc_backend,
+        spec.programs.toolchain.clang_enable,
+    ));
     normalize_package_list(&mut default_system);
     if spec.environment.system_packages != default_system {
         out.push_str(&format!(

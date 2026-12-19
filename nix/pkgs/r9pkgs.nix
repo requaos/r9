@@ -3,9 +3,25 @@
 let
   binFor = name: [ "/<objtype>/bin/${name}" ];
 
-  mkPkg = { name, binary_crate ? name, allowed_layers, bins ? binFor name }: {
-    inherit name binary_crate allowed_layers bins;
+  mkPkg = { name, binary_crate ? name, allowed_layers, bins ? binFor name, sysroot_files ? [ ] }: {
+    inherit name binary_crate allowed_layers bins sysroot_files;
   };
+
+  rustcSysrootFiles = [
+    "lib/rustlib/<triple>/lib/*.rlib"
+    "lib/rustlib/<triple>/ld/<arch>-r9-user.ld"
+    "lib/rustlib/<triple>/<triple>.json"
+  ];
+
+  apexSysrootFiles = [
+    "sys/lib/apex/include"
+    "sys/lib/apex/include/c++/v1"
+    "sys/lib/apex/lib/libapex.a"
+    "sys/lib/apex/lib/libc++.a"
+    "sys/lib/apex/lib/libc++abi.a"
+    "sys/lib/apex/lib/libclang_rt.builtins.a"
+    "sys/lib/apex/ld/<arch>-r9-user.ld"
+  ];
 
   guitoolsAliases = [
     "stats"
@@ -91,6 +107,46 @@ let
     "webfs"
   ];
 
+  toolchainPackages = [
+    (mkPkg {
+      name = "rust-lld";
+      allowed_layers = [ "system" ];
+      bins = [ "/<objtype>/bin/rust-lld" ];
+      sysroot_files = [ "lib/rustlib/<triple>/bin/rust-lld" ];
+    })
+    (mkPkg {
+      name = "rustc";
+      allowed_layers = [ "system" ];
+      bins = [ "/<objtype>/bin/rustc" ];
+      sysroot_files = rustcSysrootFiles;
+    })
+    (mkPkg {
+      name = "rustc-llvm";
+      allowed_layers = [ "system" ];
+      bins = [ "/<objtype>/bin/rustc" ];
+      sysroot_files = rustcSysrootFiles;
+    })
+    (mkPkg {
+      name = "r9-build";
+      allowed_layers = [ "system" ];
+    })
+    (mkPkg {
+      name = "clang";
+      allowed_layers = [ "system" ];
+    })
+    (mkPkg {
+      name = "cargo";
+      allowed_layers = [ "system" ];
+    })
+    (mkPkg {
+      name = "apex-sysroot";
+      binary_crate = null;
+      allowed_layers = [ "system" ];
+      bins = [ ];
+      sysroot_files = apexSysrootFiles;
+    })
+  ];
+
   sourceNames = [
     "r9-src"
     "libstd-r9-src"
@@ -146,6 +202,7 @@ let
   allPackages =
     initrdPackages
     ++ systemPackages
+    ++ toolchainPackages
     ++ [ guitoolsPackage ]
     ++ guitoolsAliasPackages
     ++ sourcePackages;
@@ -210,6 +267,24 @@ let
 
   desktop_source_trees = [ "r9-fonts" ];
 
+  # Self-hosting toolchain auto-wiring, mirrored 1:1 by
+  # pkgs::toolchain_system_packages in sys/src/lib/r9-nixcfg/src/pkgs.rs.
+  toolchain_system_packages =
+    { enable ? false
+    , rustcBackend ? "cranelift"
+    , clangEnable ? false
+    }:
+    if !enable then
+      [ ]
+    else
+      (if rustcBackend == "llvm" then
+        [ "rustc-llvm" "rust-lld" "cargo" ]
+      else if rustcBackend == "cranelift" then
+        [ "rustc" "rust-lld" "r9-build" ]
+      else
+        [ ])
+      ++ (if clangEnable then [ "clang" "apex-sysroot" "rust-lld" ] else [ ]);
+
   # Role daemon auto-wiring, mirrored 1:1 by pkgs::RoleAutoWire in
   # sys/src/lib/r9-nixcfg/src/pkgs.rs.  User packages are filtered to the
   # known r9pkgs catalog so an invalid entry fails only E_UNKNOWN_PKG at its
@@ -251,6 +326,7 @@ let
 in
 {
   inherit catalog names pkgs profile_packages base_system_packages
-    desktop_system_packages desktop_source_trees role_system_packages;
+    desktop_system_packages desktop_source_trees toolchain_system_packages
+    role_system_packages;
   inherit has_package allowed_in_layer;
 }

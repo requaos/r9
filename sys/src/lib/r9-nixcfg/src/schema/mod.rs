@@ -1493,6 +1493,11 @@ impl NodeSpec {
         };
         let mut effective_system = raw_system_packages.clone();
         effective_system.extend(crate::pkgs::role_system_packages(&selection));
+        effective_system.extend(crate::pkgs::toolchain_system_packages(
+            toolchain.enable,
+            &toolchain.rustc_backend,
+            toolchain.clang_enable,
+        ));
         let mut effective_source_trees = raw_source_trees.clone();
         if desktop.enable {
             effective_source_trees

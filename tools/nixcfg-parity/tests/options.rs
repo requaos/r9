@@ -196,6 +196,52 @@ fn every_services_enable_has_fixture_and_r9_rebuild_artifact() {
 }
 
 #[test]
+fn toolchain_auto_wiring_pulls_expected_packages() {
+    let fixtures = repo_root().join("gates/nixcfg/fixtures");
+    for arch in ["x86_64", "aarch64"] {
+        let evaluate = |name: &str| {
+            let path = fixtures.join(name);
+            evaluate_node_config(&StdFsLoader, path.to_str().expect("fixture path"), arch)
+                .unwrap_or_else(|error| panic!("{name} ({arch}): {error}"))
+        };
+        let packages = |name: &str| evaluate(name).spec.environment.system_packages;
+
+        let cranelift = packages("valid-toolchain-cranelift.nix");
+        for wanted in ["rustc", "rust-lld", "r9-build"] {
+            assert!(cranelift.contains(&wanted.to_owned()), "cranelift missing {wanted}");
+        }
+        for absent in ["rustc-llvm", "cargo", "clang", "apex-sysroot"] {
+            assert!(!cranelift.contains(&absent.to_owned()), "cranelift must not pull {absent}");
+        }
+
+        let llvm = packages("valid-toolchain-llvm-clang.nix");
+        for wanted in ["rustc-llvm", "rust-lld", "cargo", "clang", "apex-sysroot"] {
+            assert!(llvm.contains(&wanted.to_owned()), "llvm/clang missing {wanted}");
+        }
+        for absent in ["rustc", "r9-build"] {
+            assert!(!llvm.contains(&absent.to_owned()), "llvm/clang must not pull {absent}");
+        }
+
+        let selected = packages("valid-toolchain-pkgs-select.nix");
+        for wanted in [
+            "apex-sysroot",
+            "cargo",
+            "clang",
+            "r9-build",
+            "rust-lld",
+            "rustc",
+            "rustc-llvm",
+        ] {
+            assert!(selected.contains(&wanted.to_owned()), "pkgs select missing {wanted}");
+        }
+        for auto in ["rustc", "rustc-llvm", "r9-build", "cargo", "clang", "apex-sysroot"] {
+            let count = selected.iter().filter(|name| *name == auto).count();
+            assert_eq!(count, 1, "pkgs select {auto} must be deduplicated");
+        }
+    }
+}
+
+#[test]
 fn option_reference_matches_generated_markdown() {
     let root = repo_root();
     let generated = render_option_reference(&root).expect("render option reference");

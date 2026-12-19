@@ -38,6 +38,9 @@ let
     "valid-sec-roads-mig.nix"
     "valid-bar-webfs-upas.nix"
     "valid-git-toolchain-users.nix"
+    "valid-toolchain-cranelift.nix"
+    "valid-toolchain-llvm-clang.nix"
+    "valid-toolchain-pkgs-select.nix"
     "valid-service-enable-coverage.nix"
   ];
 
@@ -141,6 +144,9 @@ let
     "invalid-webfs-redirects.nix" = "E_WEBFS_REDIRECTS";
     "invalid-git-geometric.nix" = "E_GIT_GEOMETRIC_FACTOR";
     "invalid-user-pkg.nix" = "E_UNKNOWN_PKG";
+    "invalid-initrd-toolchain-pkg.nix" = "E_INITRD_FORBIDDEN_PKG";
+    "invalid-source-tree-toolchain-pkg.nix" = "E_SOURCE_TREE_INVALID_PKG";
+    "invalid-pkg-toolchain-unknown.nix" = "E_UNKNOWN_PKG";
   };
 
   # Native type / unknown-option rejections: never coded, never in `negative`.

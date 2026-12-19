@@ -13,6 +13,7 @@ pub struct PackageRecord {
     pub binary_crate: Option<&'static str>,
     pub allowed_layers: &'static [&'static str],
     pub bins: &'static [&'static str],
+    pub sysroot_files: &'static [&'static str],
 }
 
 const INITRD_LAYERS: &[&str] = &["initrd", "system"];
@@ -53,36 +54,53 @@ const GUI_BINS: &[&str] = &[
     "/<objtype>/bin/vncv",
 ];
 
+const RUSTC_SYSROOT_FILES: &[&str] = &[
+    "lib/rustlib/<triple>/lib/*.rlib",
+    "lib/rustlib/<triple>/ld/<arch>-r9-user.ld",
+    "lib/rustlib/<triple>/<triple>.json",
+];
+
+const APEX_SYSROOT_FILES: &[&str] = &[
+    "sys/lib/apex/include",
+    "sys/lib/apex/include/c++/v1",
+    "sys/lib/apex/lib/libapex.a",
+    "sys/lib/apex/lib/libc++.a",
+    "sys/lib/apex/lib/libc++abi.a",
+    "sys/lib/apex/lib/libclang_rt.builtins.a",
+    "sys/lib/apex/ld/<arch>-r9-user.ld",
+];
+
 const fn pkg(
     name: &'static str,
     binary_crate: Option<&'static str>,
     allowed_layers: &'static [&'static str],
     bins: &'static [&'static str],
+    sysroot_files: &'static [&'static str],
 ) -> PackageRecord {
-    PackageRecord { name, binary_crate, allowed_layers, bins }
+    PackageRecord { name, binary_crate, allowed_layers, bins, sysroot_files }
 }
 
 macro_rules! sys_pkg {
     ($name:literal) => {
-        pkg($name, Some($name), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/", $name)])
+        pkg($name, Some($name), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/", $name)], &[])
     };
 }
 
 macro_rules! initrd_pkg {
     ($name:literal) => {
-        pkg($name, Some($name), INITRD_LAYERS, &[concat!("/<objtype>/bin/", $name)])
+        pkg($name, Some($name), INITRD_LAYERS, &[concat!("/<objtype>/bin/", $name)], &[])
     };
 }
 
 macro_rules! gui_pkg {
     ($name:literal) => {
-        pkg($name, Some("guitools"), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/", $name)])
+        pkg($name, Some("guitools"), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/", $name)], &[])
     };
 }
 
 macro_rules! src_pkg {
     ($name:literal) => {
-        pkg($name, None, SOURCE_LAYERS, &[])
+        pkg($name, None, SOURCE_LAYERS, &[], &[])
     };
 }
 
@@ -92,7 +110,7 @@ pub const CATALOG: &[PackageRecord] = &[
     initrd_pkg!("ventisrv"),
     initrd_pkg!("paqfs"),
     initrd_pkg!("factotum"),
-    pkg("ipconfig", Some("nettools"), INITRD_LAYERS, &["/<objtype>/bin/ip/ipconfig"]),
+    pkg("ipconfig", Some("nettools"), INITRD_LAYERS, &["/<objtype>/bin/ip/ipconfig"], &[]),
     initrd_pkg!("mount"),
     initrd_pkg!("bind"),
     initrd_pkg!("rc"),
@@ -129,6 +147,7 @@ pub const CATALOG: &[PackageRecord] = &[
         Some("r9-git"),
         SYSTEM_LAYERS,
         &["/<objtype>/bin/r9-git", "/bin/git"],
+        &[],
     ),
     sys_pkg!("rio"),
     sys_pkg!("acme"),
@@ -142,7 +161,32 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("paint"),
     sys_pkg!("vwhois"),
     sys_pkg!("webfs"),
-    pkg("guitools", Some("guitools"), SYSTEM_LAYERS, GUI_BINS),
+    pkg(
+        "rust-lld",
+        Some("rust-lld"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/rust-lld"],
+        &["lib/rustlib/<triple>/bin/rust-lld"],
+    ),
+    pkg(
+        "rustc",
+        Some("rustc"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/rustc"],
+        RUSTC_SYSROOT_FILES,
+    ),
+    sys_pkg!("r9-build"),
+    pkg("apex-sysroot", None, SYSTEM_LAYERS, &[], APEX_SYSROOT_FILES),
+    sys_pkg!("clang"),
+    pkg(
+        "rustc-llvm",
+        Some("rustc-llvm"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/rustc"],
+        RUSTC_SYSROOT_FILES,
+    ),
+    sys_pkg!("cargo"),
+    pkg("guitools", Some("guitools"), SYSTEM_LAYERS, GUI_BINS, &[]),
     gui_pkg!("stats"),
     gui_pkg!("clock"),
     gui_pkg!("mclock"),
@@ -190,7 +234,34 @@ pub const DESKTOP_SYSTEM_PACKAGES: &[&str] = &[
 
 pub const DESKTOP_SOURCE_TREES: &[&str] = &["r9-fonts"];
 
+pub const TOOLCHAIN_CRANELIFT_PACKAGES: &[&str] = &["rustc", "rust-lld", "r9-build"];
+pub const TOOLCHAIN_LLVM_PACKAGES: &[&str] = &["rustc-llvm", "rust-lld", "cargo"];
+pub const CLANG_TOOLCHAIN_PACKAGES: &[&str] = &["clang", "apex-sysroot", "rust-lld"];
+
 pub const GUI_ALIAS_NAMES: &[&str] = GUI_ALIASES;
+
+/// Toolchain packages auto-wired into `environment.systemPackages`, mirrored
+/// by `toolchain_system_packages` in `nix/pkgs/r9pkgs.nix`.
+pub fn toolchain_system_packages(
+    enable: bool,
+    rustc_backend: &str,
+    clang_enable: bool,
+) -> Vec<String> {
+    if !enable {
+        return Vec::new();
+    }
+    let rust_packages = match rustc_backend {
+        "llvm" => TOOLCHAIN_LLVM_PACKAGES,
+        "cranelift" => TOOLCHAIN_CRANELIFT_PACKAGES,
+        _ => &[],
+    };
+    let mut packages: Vec<String> =
+        rust_packages.iter().map(|name| (*name).to_owned()).collect();
+    if clang_enable {
+        packages.extend(CLANG_TOOLCHAIN_PACKAGES.iter().map(|name| (*name).to_owned()));
+    }
+    packages
+}
 
 /// Configuration flags that auto-wire role daemons into
 /// `environment.systemPackages`, mirrored by `role_system_packages` in
@@ -376,6 +447,64 @@ mod tests {
         assert_eq!(record.binary_crate, Some("r9-git"));
         assert_eq!(record.allowed_layers, SYSTEM_LAYERS);
         assert_eq!(record.bins, &["/<objtype>/bin/r9-git", "/bin/git"]);
+    }
+
+    #[test]
+    fn toolchain_catalog_entries_carry_bins_and_sysroot_layouts() {
+        let sysroot = &[
+            "lib/rustlib/<triple>/lib/*.rlib",
+            "lib/rustlib/<triple>/ld/<arch>-r9-user.ld",
+            "lib/rustlib/<triple>/<triple>.json",
+        ];
+        for name in ["rust-lld", "rustc", "r9-build", "apex-sysroot", "clang", "rustc-llvm", "cargo"] {
+            let record = lookup(name).unwrap_or_else(|| panic!("missing toolchain package {name}"));
+            assert_eq!(record.allowed_layers, SYSTEM_LAYERS, "{name}");
+            assert!(!is_initrd_package(name), "{name} must stay out of initrd");
+            assert!(!is_source_package(name), "{name} must stay out of sourceTrees");
+        }
+        assert_eq!(lookup("rust-lld").unwrap().bins, &["/<objtype>/bin/rust-lld"]);
+        assert_eq!(
+            lookup("rust-lld").unwrap().sysroot_files,
+            &["lib/rustlib/<triple>/bin/rust-lld"]
+        );
+        for name in ["rustc", "rustc-llvm"] {
+            let record = lookup(name).unwrap();
+            assert_eq!(record.bins, &["/<objtype>/bin/rustc"], "{name}");
+            assert_eq!(record.sysroot_files, sysroot, "{name}");
+        }
+        for name in ["r9-build", "clang", "cargo"] {
+            let record = lookup(name).unwrap();
+            assert_eq!(record.bins.len(), 1, "{name}");
+            assert_eq!(record.bins[0], format!("/<objtype>/bin/{name}"), "{name}");
+            assert!(record.sysroot_files.is_empty(), "{name}");
+        }
+        let apex = lookup("apex-sysroot").unwrap();
+        assert_eq!(apex.binary_crate, None);
+        assert!(apex.bins.is_empty());
+        assert!(apex.sysroot_files.contains(&"sys/lib/apex/lib/libapex.a"));
+        assert!(apex.sysroot_files.iter().any(|path| path.ends_with("-r9-user.ld")));
+    }
+
+    #[test]
+    fn toolchain_auto_wiring_matches_backend_and_clang_selection() {
+        assert!(toolchain_system_packages(false, "cranelift", true).is_empty());
+        assert_eq!(
+            toolchain_system_packages(true, "cranelift", false),
+            vec!["rustc", "rust-lld", "r9-build"]
+        );
+        assert_eq!(
+            toolchain_system_packages(true, "llvm", false),
+            vec!["rustc-llvm", "rust-lld", "cargo"]
+        );
+        assert_eq!(
+            toolchain_system_packages(true, "cranelift", true),
+            vec!["rustc", "rust-lld", "r9-build", "clang", "apex-sysroot", "rust-lld"]
+        );
+        assert_eq!(
+            toolchain_system_packages(true, "llvm", true),
+            vec!["rustc-llvm", "rust-lld", "cargo", "clang", "apex-sysroot", "rust-lld"]
+        );
+        assert!(toolchain_system_packages(true, "unknown", false).is_empty());
     }
 
     #[test]

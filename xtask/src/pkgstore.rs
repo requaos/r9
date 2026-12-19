@@ -168,18 +168,26 @@ pub fn publish_index(
             Some(krate) => {
                 if !cache.contains_key(krate) {
                     let example = std_build::example_dir(workspace, krate);
-                    if !example.join("Cargo.toml").is_file() {
-                        return Err(format!(
-                            "pkg-publish: package {} needs example crate {krate} at {}",
-                            record.name,
-                            example.display()
-                        )
-                        .into());
-                    }
+                    let example_ready = example.join("Cargo.toml").is_file();
                     let prebuilt = elf_dir.map(|dir| dir.join(format!("{krate}.elf")));
                     let elf = match prebuilt.filter(|path| path.is_file()) {
                         Some(path) => path,
-                        None => std_build::build(workspace, build_arch, krate, verbose)?,
+                        None if example_ready => {
+                            std_build::build(workspace, build_arch, krate, verbose)?
+                        }
+                        None => {
+                            let hint = if krate == "r9-build" {
+                                "build it with tools/r9-toolchain/crates/r9-build/scripts/cross_build.sh"
+                            } else {
+                                "stage-0 sysroot toolchain artifact"
+                            };
+                            return Err(format!(
+                                "pkg-publish: package {} needs prebuilt {krate}.elf in --elf-dir \
+                                 ({hint}), or --override {}",
+                                record.name, record.name
+                            )
+                            .into());
+                        }
                     };
                     let bytes = fs::read(&elf)
                         .map_err(|e| format!("pkg-publish: {}: {e}", elf.display()))?;
@@ -190,7 +198,18 @@ pub fn publish_index(
                         fs::write(&blob, &bytes)
                             .map_err(|e| format!("pkg-publish: {}: {e}", blob.display()))?;
                     }
-                    let version = read_cargo_version(&example.join("Cargo.toml"))?;
+                    let version = match source_crate_dir(workspace, krate) {
+                        Some(dir) => read_cargo_version(&dir.join("Cargo.toml"))?,
+                        None => toolchain_crate_version(krate)
+                            .ok_or_else(|| {
+                                format!(
+                                    "pkg-publish: package {} has no source crate version; \
+                                     pass --override",
+                                    record.name
+                                )
+                            })?
+                            .to_owned(),
+                    };
                     cache.insert(krate.to_owned(), (version, score));
                 }
                 let (version, score) = cache[krate].clone();
@@ -253,6 +272,32 @@ pub fn publish_index(
         pubkey: r9_pkgstore::public_key_from_seed(seed),
         out: out.to_path_buf(),
     })
+}
+
+/// Source crate directory for a catalog binary crate: a libstd_r9 example, or
+/// the standalone r9-build driver crate.
+fn source_crate_dir(workspace: &Path, krate: &str) -> Option<PathBuf> {
+    let example = std_build::example_dir(workspace, krate);
+    if example.join("Cargo.toml").is_file() {
+        return Some(example);
+    }
+    if krate == "r9-build" {
+        let dir = workspace.join("tools/r9-toolchain/crates/r9-build");
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Pinned versions for stage-0 toolchain packages that have no example crate
+/// under `sys/src/libstd_r9/examples/`.
+fn toolchain_crate_version(krate: &str) -> Option<&'static str> {
+    match krate {
+        "rust-lld" | "clang" => Some("22.1.0"),
+        "rustc" | "rustc-llvm" | "cargo" => Some("1.95.0-nightly"),
+        _ => None,
+    }
 }
 
 fn read_cargo_version(path: &Path) -> Result<String> {
@@ -357,6 +402,64 @@ mod tests {
         fs::write(dir.join("boot-fossil.toml"), source_bloat).unwrap();
         let err = check_initrd_allowlists(&root).unwrap_err().to_string();
         assert!(err.contains("source bloat"), "{err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn publish_toolchain_package_requires_prebuilt_elf_and_records_layout() {
+        let root = scratch("toolchain");
+        let out = root.join("pkgs.idx");
+        let venti = root.join("venti");
+        let seed = [0x5au8; 32];
+        let only = ["rust-lld".to_owned()];
+
+        let err = match publish_index(
+            &root,
+            PkgArch::Arm64,
+            &out,
+            &venti,
+            &seed,
+            &[],
+            &only,
+            None,
+            false,
+        ) {
+            Ok(_) => panic!("unstaged rust-lld must fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("rust-lld.elf"), "{err}");
+        assert!(err.contains("--elf-dir"), "{err}");
+        assert!(err.contains("--override"), "{err}");
+
+        let elfs = root.join("elfs");
+        fs::create_dir_all(&elfs).unwrap();
+        let bytes = b"\x7fELFrust-lld-stage0-fixture";
+        fs::write(elfs.join("rust-lld.elf"), bytes).unwrap();
+        let report = publish_index(
+            &root,
+            PkgArch::Arm64,
+            &out,
+            &venti,
+            &seed,
+            &[],
+            &only,
+            Some(&elfs),
+            false,
+        )
+        .expect("prebuilt rust-lld publishes");
+        assert_eq!(report.entries, 1);
+        let text = fs::read_to_string(&out).unwrap();
+        let index = r9_pkgstore::PkgIndex::parse_and_verify(
+            &text,
+            &r9_pkgstore::public_key_from_seed(&seed),
+        )
+        .unwrap();
+        let entry = index.find("rust-lld").unwrap();
+        assert_eq!(entry.version, "22.1.0");
+        assert_eq!(entry.layer, "system");
+        assert_eq!(entry.bins, vec!["/<objtype>/bin/rust-lld".to_owned()]);
+        assert_eq!(entry.venti_score, blake3_hash(bytes));
+        assert!(venti.join(encode_hex(&entry.venti_score)).is_file());
         fs::remove_dir_all(&root).unwrap();
     }
 
