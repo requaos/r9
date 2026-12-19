@@ -1,6 +1,7 @@
 //! `rio`: a native Plan 9 graphical window manager, with the wsys server behind `--stdio`.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 fn main() {
     use rio::config::{CfgRoot, Invocation, StdFs, USAGE, env_override, parse_args, select};

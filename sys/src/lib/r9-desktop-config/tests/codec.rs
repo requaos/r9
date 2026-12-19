@@ -75,6 +75,11 @@ fn every_key_raw() -> RawDesktopSettings {
         font_source: "plan9".into(),
         font_family: "mono".into(),
         font_path: Some(format!("/{}.font", "f".repeat(1018))),
+        font_fallback_paths: vec![
+            "/lib/font/fallback-a.ttf".into(),
+            "/lib/font/fallback-b.otf".into(),
+        ],
+        true_color: false,
         font_scale: 6,
         font_size: 96,
         font_line_spacing: 32,
@@ -161,18 +166,113 @@ fn every_key_non_default() {
     let bytes = roundtrip(&f);
     let s = String::from_utf8(bytes).unwrap();
     let lines: Vec<&str> = s.lines().collect();
-    assert_eq!(lines.len(), 1 + 2 + 3 + 29 + 29 + 112);
+    assert_eq!(lines.len(), 1 + 2 + 3 + 30 + 29 + 112 + 2);
     assert!(s.contains("\ninput.scroll.linesPerStep=9223372036854775807\n"));
     assert!(s.contains("\neffects.dropShadow.offsetX=-128\n"));
     assert!(s.contains("\nworkspaces=4294967295\n"));
     assert!(s.contains("\ninput.scroll.wheel.enable=false\n"));
+    assert!(s.contains("\nshell.trueColor=false\n"));
     assert!(s.contains("\nautolaunch=\n"));
     assert!(s.contains("\nautolaunch=a=b\n"));
-    let keys: Vec<&str> = lines[6..6 + 58].iter().map(|l| l.split_once('=').unwrap().0).collect();
+    let keys: Vec<&str> = lines[6..6 + 59].iter().map(|l| l.split_once('=').unwrap().0).collect();
     let mut sorted = keys.clone();
     sorted.sort();
     assert_eq!(keys, sorted);
-    assert!(lines[64..].iter().all(|l| l.starts_with("input.mouse.bindings=")));
+    assert!(keys.contains(&"shell.trueColor"));
+    assert!(
+        lines[65..65 + 112].iter().all(|l| l.starts_with("input.mouse.bindings="))
+    );
+    assert_eq!(
+        &lines[177..],
+        [
+            "shell.font.fallbackPaths=/lib/font/fallback-a.ttf",
+            "shell.font.fallbackPaths=/lib/font/fallback-b.otf"
+        ]
+    );
+}
+
+#[test]
+fn ttf_source_fallback_paths_and_true_color_roundtrip() {
+    let fallbacks: Vec<String> =
+        (0..8).map(|i| format!("/lib/font/fallback{i}.ttf")).collect();
+    let raw = RawDesktopSettings {
+        font_source: "ttf".into(),
+        font_path: Some("/lib/font/JetBrainsMonoNerdFontMono-Regular.ttf".into()),
+        font_fallback_paths: fallbacks.clone(),
+        true_color: false,
+        ..Default::default()
+    };
+    let f = file(validate(&raw).unwrap());
+    let bytes = roundtrip(&f);
+    let s = String::from_utf8(bytes.clone()).unwrap();
+    assert_eq!(s.matches("shell.font.fallbackPaths=").count(), 8);
+    assert!(s.contains("\nshell.trueColor=false\n"));
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.settings.shell.font.source, r9_desktop_config::FontSource::Ttf);
+    assert_eq!(back.settings.shell.font.fallback_paths, fallbacks);
+    assert!(!back.settings.shell.true_color);
+
+    let default_ttf = RawDesktopSettings {
+        font_source: "ttf".into(),
+        font_path: Some("/lib/font/face.otf".into()),
+        ..Default::default()
+    };
+    let bytes = roundtrip(&file(validate(&default_ttf).unwrap()));
+    let s = String::from_utf8(bytes).unwrap();
+    assert!(!s.contains("fallbackPaths"));
+    assert!(!s.contains("trueColor"));
+    let back = decode(s.as_bytes()).unwrap();
+    assert!(back.settings.shell.true_color);
+    assert!(back.settings.shell.font.fallback_paths.is_empty());
+}
+
+#[test]
+fn legacy_decode_defaults_new_shell_fields() {
+    let classic = decode(CLASSIC).unwrap();
+    assert!(classic.settings.shell.true_color);
+    assert!(classic.settings.shell.font.fallback_paths.is_empty());
+
+    let explicit = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\nshell.trueColor=true\n",
+    );
+    let decoded = decode(&explicit).unwrap();
+    assert_eq!(decoded, classic);
+    assert_eq!(encode(&decoded).unwrap(), CLASSIC);
+
+    let fallback = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\nshell.font.fallbackPaths=/lib/font/sym.ttf\n",
+    );
+    let decoded = decode(&fallback).unwrap();
+    assert_eq!(decoded.settings.shell.font.fallback_paths, ["/lib/font/sym.ttf"]);
+
+    let bad_bool = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\nshell.trueColor=yes\n",
+    );
+    assert_eq!(
+        decode(&bad_bool),
+        Err(CodecError::BadValue { line: 20, key: "shell.trueColor".into() })
+    );
+    let twice = classic_with(
+        "input.scroll.linesPerStep=1\n",
+        "input.scroll.linesPerStep=1\nshell.trueColor=false\nshell.trueColor=true\n",
+    );
+    assert_eq!(
+        decode(&twice),
+        Err(CodecError::DuplicateKey { line: 21, key: "shell.trueColor".into() })
+    );
+    let bad_fallback = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\nshell.font.fallbackPaths=/lib/font/sym.font\n",
+    );
+    match decode(&bad_fallback) {
+        Err(CodecError::Invalid(e)) => {
+            assert_eq!((e.code, e.path.as_str()), (ErrorCode::Path, "shell.font.fallbackPaths[0]"));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 // 2026-12-17 amendment: optional, omitted at its default, so pre-amendment files stay valid.

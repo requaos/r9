@@ -12,6 +12,15 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 
+[features]
+# Raw shell extensions (TTF fallback paths, trueColor); enabled by rio and the
+# crate's own tests until r9-nixcfg's typed projection adopts the fields.
+default = []
+shell-ext = []
+
+[dev-dependencies]
+r9-desktop-config = { path = ".", features = ["shell-ext"] }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

@@ -160,3 +160,31 @@ One optional key is added to v1; `version` stays `1`.
 * A decoder from before the amendment rejects the key as `UnknownKey` (rio
   then keeps its last good configuration). That is accepted because rio and
   r9-rebuild ship in one image, so a writer never runs ahead of its reader.
+
+## Amendment 2026-12-19: `shell.font.source = "ttf"`, `shell.font.fallbackPaths`, `shell.trueColor` (owner-approved)
+
+`version` stays `1`. Every existing fixture remains byte-identical and decodes.
+
+* `shell.font.source` additionally accepts `"ttf"` (`FontSource::Ttf`).
+* `shell.font.path` for `"ttf"`: required non-null guest path ending in
+  `.ttf` or `.otf`; missing path is `FONT_SOURCE`, wrong suffix is `PATH`.
+  `"plan9"` still requires `.font`; `"builtin"` still requires null.
+* `shell.font.fallbackPaths`: ordered list of at most 8 guest paths, each
+  ending in `.ttf` or `.otf`. Raw `font_fallback_paths`, validated
+  `ShellFont::fallback_paths`, resolved `FontSpec::Ttf::fallback_paths`.
+  Length > 8 is `PATH` at `shell.font.fallbackPaths`; an invalid element is
+  `PATH` at `shell.font.fallbackPaths[i]`.
+* `shell.trueColor`: bool, default `true`. Raw `true_color`, validated
+  `Shell::true_color`, resolved `ResolvedDesktop::true_color`. No invariant.
+* Wire: `shell.trueColor` omitted when `true`, `shell.trueColor=false` when
+  `false` in its sorted scalar place; `shell.font.fallbackPaths=<path>`
+  repeated in list order after `input.mouse.bindings` lines (omitted when
+  empty). An explicit `shell.trueColor=true` decodes to the default and
+  re-encodes as omission; a repeat is `DuplicateKey`, a non-bool `BadValue`.
+  Legacy (headerless) files reject the new keys as `UnknownKey`.
+* Until `r9-nixcfg`'s typed projection adopts these fields (W4), the two raw
+  fields (`RawDesktopSettings::{font_fallback_paths,true_color}`) are gated
+  behind the `shell-ext` Cargo feature. `rio` enables it and the crate's own
+  tests enable it through a self dev-dependency; the validated and resolved
+  types always carry `ShellFont::fallback_paths` and `Shell::true_color`, and
+  codec encode/decode emit and validate them in either configuration.

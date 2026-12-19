@@ -43,6 +43,8 @@ pub enum ShellAction {
     Submit(String),
     /// Harvey's `wplumb`: the selection, or the word at `click` chars into `data`.
     Plumb { data: String, click: Option<usize> },
+    /// Raw-mode (`consctl rawon`) B1+B3 paste: inject as a bracketed paste.
+    PasteRaw(String),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,6 +131,18 @@ impl ShellEditor {
         pos: TextPos,
         snarf: &str,
     ) -> Vec<ShellAction> {
+        self.pointer_mode(text, s, pos, snarf, false)
+    }
+
+    /// As [`Self::pointer`], with `raw_paste` routing B1+B3 paste to [`ShellAction::PasteRaw`].
+    pub fn pointer_mode<T: ShellText + ?Sized>(
+        &mut self,
+        text: &T,
+        s: &LogicalSample,
+        pos: TextPos,
+        snarf: &str,
+        raw_paste: bool,
+    ) -> Vec<ShellAction> {
         if s.wheel.is_some() {
             return Vec::new();
         }
@@ -164,7 +178,7 @@ impl ShellEditor {
             }
             if pressed & B3 != 0 {
                 self.gesture = Gesture::Chorded;
-                out.extend(self.paste(text, snarf));
+                out.extend(self.paste(text, snarf, raw_paste));
             }
         }
         if buttons == 0 {
@@ -180,9 +194,20 @@ impl ShellEditor {
         item: EditItem,
         snarf: &str,
     ) -> Vec<ShellAction> {
+        self.menu_mode(text, item, snarf, false)
+    }
+
+    /// As [`Self::menu`], with `raw_paste` routing Paste to [`ShellAction::PasteRaw`].
+    pub fn menu_mode<T: ShellText + ?Sized>(
+        &mut self,
+        text: &T,
+        item: EditItem,
+        snarf: &str,
+        raw_paste: bool,
+    ) -> Vec<ShellAction> {
         match item {
             EditItem::Cut => self.cut(text),
-            EditItem::Paste => self.paste(text, snarf),
+            EditItem::Paste => self.paste(text, snarf, raw_paste),
             EditItem::Snarf => self
                 .selected_text(text)
                 .filter(|s| !s.is_empty())
@@ -241,9 +266,18 @@ impl ShellEditor {
         out
     }
 
-    fn paste<T: ShellText + ?Sized>(&mut self, text: &T, snarf: &str) -> Vec<ShellAction> {
+    fn paste<T: ShellText + ?Sized>(
+        &mut self,
+        text: &T,
+        snarf: &str,
+        raw_paste: bool,
+    ) -> Vec<ShellAction> {
         if snarf.is_empty() {
             return Vec::new();
+        }
+        if raw_paste {
+            self.sel = None;
+            return vec![ShellAction::PasteRaw(snarf.to_string())];
         }
         let r = self
             .selection(text)

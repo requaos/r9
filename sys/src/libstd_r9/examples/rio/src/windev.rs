@@ -408,6 +408,11 @@ impl WinDevShared {
         self.lock().mouse_opens > 0
     }
 
+    /// True while `/dev/consctl` is in raw mode.
+    pub fn is_cons_raw(&self) -> bool {
+        self.lock().cons_raw
+    }
+
     pub fn set_window_state(&self, inner_rect: Rectangle, focused: bool, hidden: bool) {
         let mut g = self.lock();
         let resized = g.inner_rect != inner_rect;

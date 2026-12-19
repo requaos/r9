@@ -28,6 +28,7 @@ fn resolved(palette: Palette, border_width: u32) -> ResolvedDesktop {
             weight: FontWeight::Normal,
             antialias: false,
         },
+        true_color: true,
         input: InputSpec {
             bindings: Vec::new(),
             chord_window_ms: 0,

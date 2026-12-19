@@ -29,7 +29,7 @@ fn tail() -> Vec<Breaker> {
         (|r| r.shadow_opacity = 101, C::Opacity, "effects.dropShadow.opacity", ""),
         (|r| r.opacity_focused = -1, C::Opacity, "effects.windowOpacity.focused", ""),
         (|r| r.opacity_unfocused = 101, C::Opacity, "effects.windowOpacity.unfocused", ""),
-        (|r| r.font_source = "ttf".into(), C::FontSource, "shell.font.source", "font"),
+        (|r| r.font_source = "woff".into(), C::FontSource, "shell.font.source", "font"),
         (|r| r.font_family = "sans".into(), C::FontSource, "shell.font.family", "font"),
         (|r| r.font_path = Some("/a/../b.font".into()), C::Path, "shell.font.path", "font"),
         (
@@ -54,6 +54,45 @@ fn tail() -> Vec<Breaker> {
             },
             C::Path,
             "shell.font.path",
+            "font",
+        ),
+        (
+            |r| {
+                r.font_source = "ttf".into();
+                r.font_path = None;
+            },
+            C::FontSource,
+            "shell.font.path",
+            "font",
+        ),
+        (
+            |r| {
+                r.font_source = "ttf".into();
+                r.font_path = Some("/lib/font/x.font".into());
+            },
+            C::Path,
+            "shell.font.path",
+            "font",
+        ),
+        (
+            |r| r.font_fallback_paths = vec!["rel.ttf".into()],
+            C::Path,
+            "shell.font.fallbackPaths[0]",
+            "font",
+        ),
+        (
+            |r| r.font_fallback_paths = vec!["/lib/font/x.font".into()],
+            C::Path,
+            "shell.font.fallbackPaths[0]",
+            "font",
+        ),
+        (
+            |r| {
+                r.font_fallback_paths =
+                    (0..9).map(|i| format!("/lib/font/f{i}.ttf")).collect();
+            },
+            C::Path,
+            "shell.font.fallbackPaths",
             "font",
         ),
         (|r| r.font_scale = 0, C::FontMetrics, "shell.font.scale", ""),
@@ -128,6 +167,8 @@ fn defaults_are_valid_and_match_design() {
     assert_eq!((s.effects.opacity_focused, s.effects.opacity_unfocused), (100, 100));
     assert_eq!(s.shell.font.source, FontSource::Builtin);
     assert_eq!(s.shell.font.family, "mono");
+    assert!(s.shell.font.fallback_paths.is_empty());
+    assert!(s.shell.true_color);
     assert_eq!((s.shell.font.scale, s.shell.font.size), (2, 0));
     assert_eq!((s.shell.font.line_spacing, s.shell.font.padding), (2, 6));
     assert_eq!(s.shell.font.weight, FontWeight::Normal);
@@ -178,7 +219,7 @@ fn first_failure_order_is_pairwise_stable() {
 #[test]
 fn font_group_order() {
     let mut raw = RawDesktopSettings {
-        font_source: "ttf".into(),
+        font_source: "woff".into(),
         font_family: "sans".into(),
         font_path: Some("bad".into()),
         ..Default::default()
@@ -201,6 +242,46 @@ fn font_group_order() {
     assert_eq!(s.shell.font.source, FontSource::Plan9);
     assert_eq!(s.shell.font.path.as_deref(), Some("/lib/font/mono/regular.font"));
     assert_eq!(s.to_raw(), raw);
+}
+
+#[test]
+fn ttf_source_and_fallback_paths() {
+    let fallbacks: Vec<String> =
+        (0..8).map(|i| format!("/lib/font/fallback{i}.ttf")).collect();
+    let mut raw = RawDesktopSettings {
+        font_source: "ttf".into(),
+        font_path: Some("/lib/font/JetBrainsMonoNerdFontMono-Regular.ttf".into()),
+        font_fallback_paths: fallbacks.clone(),
+        ..Default::default()
+    };
+    let s = validate(&raw).unwrap();
+    assert_eq!(s.shell.font.source, FontSource::Ttf);
+    assert_eq!(s.shell.font.source.as_str(), "ttf");
+    assert_eq!(s.shell.font.path.as_deref(), Some("/lib/font/JetBrainsMonoNerdFontMono-Regular.ttf"));
+    assert_eq!(s.shell.font.fallback_paths, fallbacks);
+    assert_eq!(s.to_raw(), raw);
+
+    raw.font_path = Some("/lib/font/face.otf".into());
+    assert_eq!(validate(&raw).unwrap().shell.font.source, FontSource::Ttf);
+
+    raw.font_fallback_paths.push("/lib/font/extra.ttf".into());
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::Path, "shell.font.fallbackPaths"));
+    raw.font_fallback_paths.truncate(8);
+    raw.font_fallback_paths[3] = "/lib/font/../bad.ttf".into();
+    let err = validate(&raw).unwrap_err();
+    assert_eq!((err.code, err.path.as_str()), (C::Path, "shell.font.fallbackPaths[3]"));
+}
+
+#[test]
+fn true_color_defaults_and_roundtrips() {
+    let raw = RawDesktopSettings::default();
+    assert!(raw.true_color);
+    assert!(validate(&raw).unwrap().shell.true_color);
+    let raw = RawDesktopSettings { true_color: false, ..Default::default() };
+    let s = validate(&raw).unwrap();
+    assert!(!s.shell.true_color);
+    assert!(!s.to_raw().true_color);
 }
 
 #[test]
