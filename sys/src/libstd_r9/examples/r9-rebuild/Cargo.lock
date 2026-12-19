@@ -342,6 +342,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-9p"
+version = "0.1.0"
+
+[[package]]
 name = "r9-desktop-config"
 version = "0.1.0"
 
@@ -371,7 +375,15 @@ dependencies = [
  "r9-desktop-config",
  "r9-nixcfg",
  "r9-pkgstore",
+ "r9-starship",
  "zeroize",
+]
+
+[[package]]
+name = "r9-starship"
+version = "0.1.0"
+dependencies = [
+ "r9-9p",
 ]
 
 [[package]]

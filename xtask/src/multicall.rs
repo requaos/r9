@@ -59,6 +59,7 @@ const SINGLE: &[&str] = &[
     "migctl",
     "paint",
     "r9-git",
+    "r9-starship",
     "ramfs",
     "rc",
     // sam's own argv[0] check makes `aux/samterm` the terminal half.

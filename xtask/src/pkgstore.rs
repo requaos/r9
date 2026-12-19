@@ -464,6 +464,82 @@ mod tests {
     }
 
     #[test]
+    fn publish_resolves_r9_starship_example_and_nerd_fonts_source_tree() {
+        let root = scratch("programs");
+        let example = root.join("sys/src/libstd_r9/examples/r9-starship");
+        fs::create_dir_all(&example).unwrap();
+        fs::write(
+            example.join("Cargo.toml"),
+            "[package]\nname = \"r9-starship\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let elfs = root.join("elfs");
+        fs::create_dir_all(&elfs).unwrap();
+        let bytes = b"\x7fELFstarship-fixture";
+        fs::write(elfs.join("r9-starship.elf"), bytes).unwrap();
+        let venti = root.join("venti");
+        let out = root.join("starship.idx");
+        let seed = [0x41u8; 32];
+        let only = ["r9-starship".to_owned()];
+
+        let report = publish_index(
+            &root,
+            PkgArch::Arm64,
+            &out,
+            &venti,
+            &seed,
+            &[],
+            &only,
+            Some(&elfs),
+            false,
+        )
+        .expect("r9-starship example publishes");
+        assert_eq!(report.entries, 1);
+        let text = fs::read_to_string(&out).unwrap();
+        let index = r9_pkgstore::PkgIndex::parse_and_verify(
+            &text,
+            &r9_pkgstore::public_key_from_seed(&seed),
+        )
+        .unwrap();
+        let entry = index.find("r9-starship").unwrap();
+        assert_eq!(entry.version, "0.1.0");
+        assert_eq!(entry.layer, "system");
+        assert_eq!(
+            entry.bins,
+            vec!["/<objtype>/bin/r9-starship".to_owned(), "/bin/starship".to_owned()]
+        );
+        assert_eq!(entry.venti_score, blake3_hash(bytes));
+
+        let fonts_out = root.join("fonts.idx");
+        let only = ["r9-nerd-fonts".to_owned()];
+        let report = publish_index(
+            &root,
+            PkgArch::Arm64,
+            &fonts_out,
+            &venti,
+            &seed,
+            &[],
+            &only,
+            None,
+            false,
+        )
+        .expect("r9-nerd-fonts source tree publishes");
+        assert_eq!(report.entries, 1);
+        let text = fs::read_to_string(&fonts_out).unwrap();
+        let index = r9_pkgstore::PkgIndex::parse_and_verify(
+            &text,
+            &r9_pkgstore::public_key_from_seed(&seed),
+        )
+        .unwrap();
+        let entry = index.find("r9-nerd-fonts").unwrap();
+        assert_eq!(entry.version, "0.0.0");
+        assert_eq!(entry.layer, "source");
+        assert!(entry.bins.is_empty());
+        assert_eq!(entry.venti_score, blake3_hash(b"source-tree:r9-nerd-fonts"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn signing_seed_requires_strict_32_byte_hex() {
         let seed = resolve_signing_seed(Some(&"ab".repeat(32))).unwrap();
         assert_eq!(seed, [0xabu8; 32]);
