@@ -211,6 +211,13 @@ fn collect_source_tree(root: &Path, dir: &Path, entries: &mut Vec<TreeEntry>) ->
             .into());
         }
         if meta.is_dir() {
+            if child
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| matches!(name, "target" | ".git"))
+            {
+                continue;
+            }
             collect_source_tree(root, &child, entries)?;
         } else if meta.is_file() {
             let rel = child.strip_prefix(root).map_err(|_| {
@@ -746,6 +753,12 @@ mod tests {
                 assert_eq!(blake3_hash(&blob), entry.venti_score);
                 let tree = SourceTree::parse(&blob).expect("canonical source tree");
                 assert_eq!(tree.root_hex(), entry.tree_root);
+                assert!(
+                    tree.entries().iter().all(|entry| {
+                        !entry.path.split('/').any(|part| matches!(part, "target" | ".git"))
+                    }),
+                    "{name} must exclude build and VCS directories"
+                );
                 match name {
                     "r9-fonts" => {
                         assert!(tree.entries().len() > 1000);
@@ -835,6 +848,46 @@ mod tests {
                 }
             }
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn publish_source_tree_excludes_build_and_vcs_directories() {
+        let root = scratch("source-tree-excludes");
+        let wall = root.join("xtask/fixtures/desktop/evidence/wall");
+        fs::create_dir_all(wall.join("target/debug")).unwrap();
+        fs::create_dir_all(wall.join(".git")).unwrap();
+        fs::write(wall.join("test-shore.png"), b"wallpaper-bytes").unwrap();
+        fs::write(wall.join("target/debug/junk"), b"build-junk").unwrap();
+        fs::write(wall.join(".git/HEAD"), b"vcs").unwrap();
+        let venti = root.join("venti");
+        let out = root.join("wallpapers.idx");
+        let seed = [0x45u8; 32];
+        let report = publish_index(
+            &root,
+            PkgArch::Amd64,
+            &out,
+            &venti,
+            &seed,
+            &[],
+            &["r9-wallpapers".to_owned()],
+            None,
+            false,
+        )
+        .expect("wallpaper source tree publishes");
+        assert_eq!(report.entries, 1);
+        let index = r9_pkgstore::PkgIndex::parse_and_verify(
+            &fs::read_to_string(&out).unwrap(),
+            &r9_pkgstore::public_key_from_seed(&seed),
+        )
+        .unwrap();
+        let entry = index.find("r9-wallpapers").unwrap();
+        let blob = fs::read(venti.join(encode_hex(&entry.venti_score))).unwrap();
+        let tree = SourceTree::parse(&blob).unwrap();
+        assert_eq!(
+            tree.entries().iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+            vec!["test-shore.png"]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
