@@ -1,0 +1,152 @@
+#!/usr/bin/expect -f
+# gates/selfhost/rustc-bootstrap-a64.expect — drives the Stage P5/SELF-06
+# Part 2 native rustc bootstrap gate on the persistent Fossil r9 image.
+#
+# Phase 1: boot the baseline kernel + C2 boot-fossil initrd over the
+# persistent Fossil stage copy, reach rc, run
+# /sys/src/r9/rustc-bootstrap/bootstrap.rc (Stage-1 LLVM rhello probe,
+# serial cranelift rustc_graphviz probe, Stage-2 rustc cargo build),
+# snapshot and hard-kill QEMU after R9-BOOTSTRAP-DONE.
+# Phase 2: boot the Stage-2 rustc from DEV_ROOT over the same refrozen
+# image and run bootstrap2.rc (Stage-2 rhello + kernel compile and
+# Stage-1/Stage-2 rhello SHA-1 reproducibility), requiring
+# R9-BOOTSTRAP-BOOT2-DONE.
+#
+# Required env:
+#   R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG R9_FOSSIL_DISK
+#   R9_FOSSIL_INDEX_DISK R9_BOOTSTRAP_PHASE
+# Optional env:
+#   R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_MEM R9_SMP R9_RUN_TAG
+#   R9_BOOTSTRAP_TIMEOUT (default 2400)
+#
+# usage: gates/selfhost/rustc-bootstrap-a64.sh
+
+set timeout [expr {[info exists env(R9_BOOTSTRAP_TIMEOUT)] ? $env(R9_BOOTSTRAP_TIMEOUT) : 2400}]
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG R9_FOSSIL_DISK R9_FOSSIL_INDEX_DISK R9_BOOTSTRAP_PHASE} {
+    if {![info exists env($v)]} {
+        puts stderr "rustc-bootstrap-a64: \$$v unset — run via gates/selfhost/rustc-bootstrap-a64.sh"
+        exit 2
+    }
+}
+set phase $env(R9_BOOTSTRAP_PHASE)
+if {$phase ni {1 2}} {
+    puts stderr "rustc-bootstrap-a64: R9_BOOTSTRAP_PHASE=$phase: want 1 or 2"
+    exit 2
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "hvf"}]
+set R9_SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "1"}]
+set R9_MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "4096M"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "rustc-bootstrap-a64-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $R9_SMP -m $R9_MEM \
+    -accel $R9_ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -drive file=$env(R9_FOSSIL_DISK),format=raw,if=none,id=sd0,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 \
+    -drive file=$env(R9_FOSSIL_INDEX_DISK),format=raw,if=none,id=sd1,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd1,addr=0x4 \
+    -nographic -name $run_tag
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "rustc-bootstrap-a64: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+set bad {(?:KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|Unhandled interrupt|kernel halted|error:vm:next_mut|error:vm:map_to|EntryIsNotTable|child shared map failed|failed to spawn work thread|rfork: child|wedgedbg: ~100s|panicked at|R9-BOOTSTRAP-FAIL|rc: [^\r\n]*syntax error)}
+
+proc stage {name re} {
+    global bad
+    expect {
+        -re $re { puts stderr "rustc-bootstrap-a64: stage ok — $name" }
+        -re $bad { fail $name "fatal marker before the stage (capture has the line)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc stage_fossil {name} {
+    global bad
+    expect {
+        -re {fossil\.\.\.} { puts stderr "rustc-bootstrap-a64: stage ok — $name" }
+        -re {paqfs\.\.\.} { fail $name "paqfs... appeared — booted from the initrd, not Fossil root" }
+        -re $bad { fail $name "fatal marker before the stage (capture has the line)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+stage banner {r9 from the Internet}
+stage_fossil fossil-banner
+stage version {version\.\.\.}
+
+expect {
+    -re {\r*\n% } { puts stderr "rustc-bootstrap-a64: stage ok — prompt" }
+    -re $bad { fail prompt "fatal marker before prompt" }
+    eof { fail prompt "qemu exited before prompt" }
+    timeout { fail prompt "prompt timed out" }
+}
+
+if {$phase == 1} {
+    send -- "/arm64/bin/rc /sys/src/r9/rustc-bootstrap/bootstrap.rc\r"
+    expect {
+        -re {R9-BOOTSTRAP-DONE} { puts stderr "rustc-bootstrap-a64: stage ok — boot1 native bootstrap build" }
+        -re $bad { fail boot1 "kernel/runtime blocker or FAIL marker during Stage-2 bootstrap build" }
+        eof     { fail boot1 "qemu exited early during Stage-2 bootstrap build" }
+        timeout { fail boot1 "timed out during Stage-2 bootstrap build" }
+    }
+    cleanup
+    log_file
+    exit 0
+}
+
+send -- "/arm64/bin/rc /sys/src/r9/rustc-bootstrap/bootstrap2.rc\r"
+expect {
+    -re {R9-BOOTSTRAP-BOOT2-DONE} { puts stderr "rustc-bootstrap-a64: stage ok — boot2 Stage-2 verify" }
+    -re $bad { fail boot2 "fatal marker during Stage-2 verification" }
+    eof     { fail boot2 "qemu exited early during Stage-2 verification" }
+    timeout { fail boot2 "timed out during Stage-2 verification" }
+}
+cleanup
+log_file
+set f [open $env(R9_SMOKE_LOG) r]
+fconfigure $f -translation binary
+set whole [read $f]
+close $f
+if {[regexp -- {paqfs\.\.\.} $whole]} {
+    fail "whole-capture" "paqfs... appears in the capture"
+}
+foreach marker {R9-BOOTSTRAP-STAGE2-HELLO-OK R9-BOOTSTRAP-HELLO-REPRO-OK R9-BOOTSTRAP-STAGE2-KERNEL-OK R9-BOOTSTRAP-BOOT2-DONE} {
+    if {![string match "*$marker*" $whole]} {
+        fail "whole-capture" "missing marker $marker"
+    }
+}
+if {[regexp -- {R9-BOOTSTRAP-[A-Za-z0-9_-]+-FAIL} $whole]} {
+    fail "whole-capture" "a FAIL marker appears in the capture"
+}
+puts stderr "rustc-bootstrap-a64: ALL STAGES PASS — Stage-1 built Stage-2 rustc on r9; Stage-2 compiled rhello + kernel"
+puts "RUSTC-BOOTSTRAP-PASS"
+exit 0
