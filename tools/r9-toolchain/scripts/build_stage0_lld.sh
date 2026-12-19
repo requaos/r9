@@ -256,6 +256,22 @@ else
 	die "llvm-tblgen not found; set R9_LLVM_TABLEGEN to a host llvm-tblgen from $LLVM_REV"
 fi
 
+RESOURCE_INCLUDE_FLAG=
+CMAKE_ARCH_FLAGS=
+LINK_TRIPLE=$C_TRIPLE
+LINK_EXTRA_FLAGS=
+if [ "$ARCH" = "x86_64" ]; then
+	# BLAKE3 needs clang's immintrin.h; disable its x86 SIMD for r9 (no AVX state).
+	CLANG_RESOURCE_INCLUDE="$(clang -print-resource-dir)/include"
+	[ -d "$CLANG_RESOURCE_INCLUDE" ] ||
+		die "missing clang resource include directory: $CLANG_RESOURCE_INCLUDE"
+	RESOURCE_INCLUDE_FLAG="-isystem $CLANG_RESOURCE_INCLUDE"
+	CMAKE_ARCH_FLAGS="-DLLVM_DISABLE_ASSEMBLY_FILES=ON"
+	# clang 21 links x86_64 bare-metal through gcc; link as Linux so ld.lld is used.
+	LINK_TRIPLE=x86_64-unknown-linux-gnu
+	LINK_EXTRA_FLAGS="-no-pie"
+fi
+
 if [ ! -f "$APEX_LIB" ] || [ ! -f "$APEX_CRT_OBJ" ]; then
 	note "building APEX $ARCH runtime"
 	if command -v nix >/dev/null 2>&1; then
@@ -287,9 +303,9 @@ for arg in "\$@"; do
 	esac
 done
 if [ "\$compile_only" = 1 ]; then
-	exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" "\$@"
+	exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" $RESOURCE_INCLUDE_FLAG "\$@"
 fi
-exec clang --target=$C_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
+exec clang --target=$LINK_TRIPLE -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" $RESOURCE_INCLUDE_FLAG $LINK_EXTRA_FLAGS -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
 EOF
 chmod 0755 "$WRAP_CC"
 
@@ -311,16 +327,16 @@ for arg in "\$@"; do
 	esac
 done
 if [ "\$compile_only" = 1 ]; then
-	exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" "\$@"
+	exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" $RESOURCE_INCLUDE_FLAG "\$@"
 fi
 EOF
 if [ -n "$CXX_LIB" ]; then
 	cat >>"$WRAP_CXX" <<EOF
-exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" -Wl,--start-group "$APEX_LIB" "$CXX_LIB" "$CXXABI_LIB" "$CXX_BUILTINS_LIB" -Wl,--end-group
+exec clang++ --target=$LINK_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" $RESOURCE_INCLUDE_FLAG $LINK_EXTRA_FLAGS -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" -Wl,--start-group "$APEX_LIB" "$CXX_LIB" "$CXXABI_LIB" "$CXX_BUILTINS_LIB" -Wl,--end-group
 EOF
 else
 	cat >>"$WRAP_CXX" <<EOF
-exec clang++ --target=$C_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
+exec clang++ --target=$LINK_TRIPLE -std=gnu++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc -nostdinc++ -D_WCHAR_T $ARCH_CFLAGS -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE -DPATH_MAX=4096 -D__r9__=1 $CXX_INCLUDE_FLAG -isystem "$APEX_INCLUDE" -isystem "$APEX_ARCH_INCLUDE_DIR" $RESOURCE_INCLUDE_FLAG $LINK_EXTRA_FLAGS -nostdlib -fuse-ld=lld -Wl,--gc-sections -Wl,-T,"$APEX_LDSCRIPT" -Wl,-z,max-page-size=4096,-z,noexecstack,--build-id=none "\$@" "$APEX_CRT_OBJ" "$APEX_LIB"
 EOF
 fi
 chmod 0755 "$WRAP_CXX"
@@ -378,7 +394,14 @@ cmake -S "$R9_LLVM_SRC/llvm" -B "$LLVM_BUILD" -G "$GENERATOR" \
 	-DLLVM_INCLUDE_BENCHMARKS=OFF \
 	-DLLVM_TABLEGEN="$TABLEGEN" \
 	-DLLD_BUILD_TOOLS=ON \
-	-DLLD_INCLUDE_TESTS=OFF
+	-DLLD_INCLUDE_TESTS=OFF \
+	$CMAKE_ARCH_FLAGS
+
+if [ "$ARCH" = "x86_64" ]; then
+	# lld's Driver.cpp pulls CodeGenTypes' GenVT.inc without a stage-0 CodeGen dep edge.
+	note "building generated headers (vt_gen)"
+	cmake --build "$LLVM_BUILD" --target vt_gen --parallel "$JOBS"
+fi
 
 note "building lld (target) with $JOBS job(s)"
 cmake --build "$LLVM_BUILD" --target lld --parallel "$JOBS"
