@@ -389,6 +389,20 @@ source = "rust"
 from = "target/std/x86_64/r9-git.elf"
 mode = "0755"
 
+# r9pkgs system package binary (native starship prompt engine).
+[[file]]
+path = "/amd64/bin/r9-starship"
+source = "rust"
+from = "target/std/x86_64/r9-starship.elf"
+mode = "0755"
+
+# r9-starship alias: one binary under the conventional name.
+[[file]]
+path = "/amd64/bin/starship"
+source = "rust"
+from = "target/std/x86_64/r9-starship.elf"
+mode = "0755"
+
 # Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
 # maps only its four letters to the kernel's flags and keeps the donor's
 # usage line and three failure wordings; the kernel stays the authority.

@@ -207,6 +207,349 @@ source = "rust"
 from = "target/std/aarch64/guitools.elf"
 mode = "0755"
 
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/abaco"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/astro"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/awd"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/bmp"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/clock"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/colors"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/crop"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/faces"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/getmap"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/gif"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/graph"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/gview"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/ico"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/jpg"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/kbmap"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/lens"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/map"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/mclock"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/mug"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/page"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/plot"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/png"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/ppm"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/resample"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/scat"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/screenlock"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/stats"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/tga"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/togif"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/toico"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/topng"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/toppm"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/tweak"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/v210"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/vncv"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/vncs"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/vt"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/winwatch"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# guitools alias: one multi-call ELF under the name it dispatches on.
+[[file]]
+path = "/arm64/bin/yuv"
+source = "rust"
+from = "target/std/aarch64/guitools.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
+path = "/arm64/bin/migd"
+source = "rust"
+from = "target/std/aarch64/migd.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
+path = "/arm64/bin/migctl"
+source = "rust"
+from = "target/std/aarch64/migctl.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
+path = "/arm64/bin/bar"
+source = "rust"
+from = "target/std/aarch64/bar.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
+path = "/arm64/bin/paint"
+source = "rust"
+from = "target/std/aarch64/paint.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
+path = "/arm64/bin/vwhois"
+source = "rust"
+from = "target/std/aarch64/vwhois.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
+path = "/arm64/bin/webfs"
+source = "rust"
+from = "target/std/aarch64/webfs.elf"
+mode = "0755"
+
+# r9pkgs system/self-hosting package binary (pure-Rust Git).
+[[file]]
+path = "/arm64/bin/r9-git"
+source = "rust"
+from = "target/std/aarch64/r9-git.elf"
+mode = "0755"
+
+# r9-git alias: one binary under the conventional name.
+[[file]]
+path = "/arm64/bin/git"
+source = "rust"
+from = "target/std/aarch64/r9-git.elf"
+mode = "0755"
+
+# r9pkgs system package binary (native starship prompt engine).
+[[file]]
+path = "/arm64/bin/r9-starship"
+source = "rust"
+from = "target/std/aarch64/r9-starship.elf"
+mode = "0755"
+
+# r9-starship alias: one binary under the conventional name.
+[[file]]
+path = "/arm64/bin/starship"
+source = "rust"
+from = "target/std/aarch64/r9-starship.elf"
+mode = "0755"
+
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one.
 [[file]]
 path = "/arm64/bin/ls"
