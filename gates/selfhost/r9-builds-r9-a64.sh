@@ -555,17 +555,54 @@ for sc in "$SCORE_RUSTC" "$SCORE_LLD" "$SCORE_CARGO" "$SCORE_R9BUILD" "$SCORE_R9
 done
 
 # --- pruned vendored crate directory -----------------------------------
+# cc's tempfile module gates its only compile_error on unix/windows/motor;
+# the r9 target deliberately reports target_os = "r9" without unix, so the
+# cc crate (a build-dependency of blake3, even when blake3's pure/no_neon
+# features mean no C is compiled) must accept r9's std::fs path.  Patch the
+# staged vendor copy and its checksum, leaving the cached/upstream crate
+# untouched.
+patch_vendor_for_r9() {
+	local out=$1
+	python3 - "$out" <<'PATCHVENDOR'
+import hashlib, json, os, sys
+root = sys.argv[1]
+for name in sorted(os.listdir(root)):
+    if not name.startswith('cc-'):
+        continue
+    crate = os.path.join(root, name)
+    tf = os.path.join(crate, 'src', 'tempfile.rs')
+    if not os.path.isfile(tf):
+        continue
+    text = open(tf).read()
+    old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
+    new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
+    if old not in text:
+        continue
+    text = text.replace(old, new, 1)
+    open(tf, 'w').write(text)
+    ck = os.path.join(crate, '.cargo-checksum.json')
+    if os.path.isfile(ck):
+        data = json.load(open(ck))
+        files = data.get('files')
+        if isinstance(files, dict) and 'src/tempfile.rs' in files:
+            files['src/tempfile.rs'] = hashlib.sha256(open(tf, 'rb').read()).hexdigest()
+            json.dump(data, open(ck, 'w'))
+PATCHVENDOR
+}
+
 prepare_vendor() {
 	local out=$1
 	if [ -n "${R9_VENDOR_CRATES:-}" ]; then
 		[ -d "$R9_VENDOR_CRATES" ] || err "R9_VENDOR_CRATES=$R9_VENDOR_CRATES is not a directory"
 		mkdir -p "$out"
 		cp -a "$R9_VENDOR_CRATES/." "$out/"
+		patch_vendor_for_r9 "$out"
 		return
 	fi
 	if [ -d "$CACHE/vendor-crates" ] && [ "${R9_VENDOR_REBUILD:-0}" != "1" ]; then
 		mkdir -p "$out"
 		cp -a "$CACHE/vendor-crates/." "$out/"
+		patch_vendor_for_r9 "$out"
 		return
 	fi
 	echo "== vendoring + pruning crates for kernel, fossilsrv and rio"
@@ -673,6 +710,7 @@ if est >= 8192:
 PY
 	mkdir -p "$out"
 	cp -a "$CACHE/vendor-crates/." "$out/"
+	patch_vendor_for_r9 "$out"
 }
 
 # --- persistent stage assembly -----------------------------------------
