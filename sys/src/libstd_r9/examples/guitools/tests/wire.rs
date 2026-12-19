@@ -78,11 +78,11 @@ fn vt_parses_csi_and_sgr_across_reads() {
     terminal.feed(b"\x1b[2;3");
     terminal.feed(b"H\x1b[1;31mRED\x1b[0m");
     assert_eq!(terminal.cell(2, 1).ch, 'R');
-    assert_eq!(terminal.cell(2, 1).fg, 1);
+    assert_eq!(terminal.cell(2, 1).fg, vt::TermColor::Indexed(1));
     assert!(terminal.cell(2, 1).bold);
     terminal.feed(b"\x1b[4;4H\x1b[41mX\x1b[K");
     assert_eq!(terminal.cell(3, 3).ch, 'X');
-    assert_eq!(terminal.cell(3, 3).bg, 1);
+    assert_eq!(terminal.cell(3, 3).bg, vt::TermColor::Indexed(1));
     assert_eq!(terminal.cell(4, 3).ch, ' ');
     terminal.feed(b"\x1b[?25l");
     assert!(!terminal.cursor_visible);

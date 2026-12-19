@@ -4,19 +4,38 @@
 use crate::canvas::Draw;
 use crate::pixel::{Image, Rgba};
 
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum TermColor {
+    #[default]
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Cell {
     pub ch: char,
-    pub fg: u8,
-    pub bg: u8,
+    pub fg: TermColor,
+    pub bg: TermColor,
     pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
     pub underline: bool,
     pub reverse: bool,
 }
 
 impl Default for Cell {
     fn default() -> Self {
-        Self { ch: ' ', fg: 7, bg: 0, bold: false, underline: false, reverse: false }
+        Self {
+            ch: ' ',
+            fg: TermColor::Default,
+            bg: TermColor::Default,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
+            reverse: false,
+        }
     }
 }
 
@@ -213,7 +232,6 @@ impl Terminal {
             }
             'J' => self.erase_display(params.first().copied().unwrap_or(0)),
             'K' => self.erase_line(params.first().copied().unwrap_or(0)),
-            'm' => self.sgr(params),
             'r' => {
                 let top = Self::param(params, 0, 1) - 1;
                 let bottom = Self::param(params, 1, self.rows).min(self.rows) - 1;
@@ -317,28 +335,137 @@ impl Terminal {
         }
     }
 
-    fn sgr(&mut self, params: &[u16]) {
-        if params.is_empty() {
+    fn sgr(&mut self, params: &vte::Params) {
+        let groups: Vec<&[u16]> = params.iter().collect();
+        if groups.is_empty() || (groups.len() == 1 && groups[0].first().copied().unwrap_or(0) == 0) {
             self.pen = Cell::default();
             return;
         }
-        for value in params {
-            match *value {
-                0 => self.pen = Cell::default(),
-                1 => self.pen.bold = true,
-                4 => self.pen.underline = true,
-                7 => self.pen.reverse = true,
-                21 | 22 => self.pen.bold = false,
-                24 => self.pen.underline = false,
-                27 => self.pen.reverse = false,
-                30..=37 => self.pen.fg = (*value - 30) as u8,
-                39 => self.pen.fg = 7,
-                40..=47 => self.pen.bg = (*value - 40) as u8,
-                49 => self.pen.bg = 0,
-                90..=97 => self.pen.fg = (*value - 90 + 8) as u8,
-                100..=107 => self.pen.bg = (*value - 100 + 8) as u8,
-                _ => {}
+        let mut i = 0;
+        while i < groups.len() {
+            let group = groups[i];
+            if group.len() > 1 {
+                self.sgr_colon(group);
+                i += 1;
+                continue;
             }
+            let value = group.first().copied().unwrap_or(0);
+            match value {
+                38 | 48 => {
+                    let fg = value == 38;
+                    let Some(mode_group) = groups.get(i + 1) else { break };
+                    if mode_group.len() > 1 {
+                        // e.g. 38;5:196 or 38;2:10:20:30
+                        let mut combined = vec![value];
+                        combined.extend_from_slice(mode_group);
+                        self.sgr_colon(&combined);
+                        i += 2;
+                        continue;
+                    }
+                    match mode_group.first().copied().unwrap_or(0) {
+                        5 => {
+                            let Some(n) = groups.get(i + 2).and_then(|g| g.first().copied()) else {
+                                break;
+                            };
+                            if let Ok(n) = u8::try_from(n) {
+                                let color = TermColor::Indexed(n);
+                                if fg { self.pen.fg = color } else { self.pen.bg = color }
+                            }
+                            i += 3;
+                        }
+                        2 => {
+                            let rgb = (|| {
+                                let r = *groups.get(i + 2)?.first()?;
+                                let g = *groups.get(i + 3)?.first()?;
+                                let b = *groups.get(i + 4)?.first()?;
+                                Some((
+                                    u8::try_from(r).ok()?,
+                                    u8::try_from(g).ok()?,
+                                    u8::try_from(b).ok()?,
+                                ))
+                            })();
+                            if let Some((r, g, b)) = rgb {
+                                let color = TermColor::Rgb(r, g, b);
+                                if fg { self.pen.fg = color } else { self.pen.bg = color }
+                            }
+                            i += 5;
+                        }
+                        _ => i += 2,
+                    }
+                }
+                _ => {
+                    self.sgr_value(value);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn sgr_colon(&mut self, sub: &[u16]) {
+        let Some(&code) = sub.first() else { return };
+        match code {
+            38 | 48 => {
+                let fg = code == 38;
+                match sub.get(1).copied() {
+                    Some(5) => {
+                        let Some(n) = sub.get(2).copied().and_then(|n| u8::try_from(n).ok())
+                        else {
+                            return;
+                        };
+                        let color = TermColor::Indexed(n);
+                        if fg { self.pen.fg = color } else { self.pen.bg = color }
+                    }
+                    Some(2) => {
+                        let rgb = if sub.len() >= 6 {
+                            (
+                                u8::try_from(sub[3]).ok(),
+                                u8::try_from(sub[4]).ok(),
+                                u8::try_from(sub[5]).ok(),
+                            )
+                        } else if sub.len() == 5 {
+                            (
+                                u8::try_from(sub[2]).ok(),
+                                u8::try_from(sub[3]).ok(),
+                                u8::try_from(sub[4]).ok(),
+                            )
+                        } else {
+                            (None, None, None)
+                        };
+                        if let (Some(r), Some(g), Some(b)) = rgb {
+                            let color = TermColor::Rgb(r, g, b);
+                            if fg { self.pen.fg = color } else { self.pen.bg = color }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            other if sub.len() == 1 => self.sgr_value(other),
+            _ => {}
+        }
+    }
+
+    fn sgr_value(&mut self, value: u16) {
+        match value {
+            0 => self.pen = Cell::default(),
+            1 => self.pen.bold = true,
+            2 => self.pen.dim = true,
+            3 => self.pen.italic = true,
+            4 => self.pen.underline = true,
+            7 => self.pen.reverse = true,
+            21 | 22 => {
+                self.pen.bold = false;
+                self.pen.dim = false;
+            }
+            23 => self.pen.italic = false,
+            24 => self.pen.underline = false,
+            27 => self.pen.reverse = false,
+            30..=37 => self.pen.fg = TermColor::Indexed((value - 30) as u8),
+            39 => self.pen.fg = TermColor::Default,
+            40..=47 => self.pen.bg = TermColor::Indexed((value - 40) as u8),
+            49 => self.pen.bg = TermColor::Default,
+            90..=97 => self.pen.fg = TermColor::Indexed((value - 90 + 8) as u8),
+            100..=107 => self.pen.bg = TermColor::Indexed((value - 100 + 8) as u8),
+            _ => {}
         }
     }
 
@@ -409,6 +536,10 @@ impl vte::Perform for Terminal {
         _ignore: bool,
         action: char,
     ) {
+        if action == 'm' {
+            self.sgr(params);
+            return;
+        }
         let params: Vec<u16> = params.iter().flatten().copied().collect();
         self.dispatch(action, &params, intermediates == b"?");
     }
@@ -455,23 +586,45 @@ impl vte::Perform for Terminal {
 }
 
 pub fn palette(index: u8) -> Rgba {
-    match index & 0x0F {
-        0 => Rgba::new(0, 0, 0),
-        1 => Rgba::new(170, 0, 0),
-        2 => Rgba::new(0, 170, 0),
-        3 => Rgba::new(170, 85, 0),
-        4 => Rgba::new(0, 0, 170),
-        5 => Rgba::new(170, 0, 170),
-        6 => Rgba::new(0, 170, 170),
-        7 => Rgba::new(200, 200, 200),
-        8 => Rgba::new(85, 85, 85),
-        9 => Rgba::new(255, 85, 85),
-        10 => Rgba::new(85, 255, 85),
-        11 => Rgba::new(255, 255, 85),
-        12 => Rgba::new(85, 85, 255),
-        13 => Rgba::new(255, 85, 255),
-        14 => Rgba::new(85, 255, 255),
-        _ => Rgba::new(255, 255, 255),
+    match index {
+        0..=15 => match index {
+            0 => Rgba::new(0, 0, 0),
+            1 => Rgba::new(170, 0, 0),
+            2 => Rgba::new(0, 170, 0),
+            3 => Rgba::new(170, 85, 0),
+            4 => Rgba::new(0, 0, 170),
+            5 => Rgba::new(170, 0, 170),
+            6 => Rgba::new(0, 170, 170),
+            7 => Rgba::new(200, 200, 200),
+            8 => Rgba::new(85, 85, 85),
+            9 => Rgba::new(255, 85, 85),
+            10 => Rgba::new(85, 255, 85),
+            11 => Rgba::new(255, 255, 85),
+            12 => Rgba::new(85, 85, 255),
+            13 => Rgba::new(255, 85, 255),
+            14 => Rgba::new(85, 255, 255),
+            _ => Rgba::new(255, 255, 255),
+        },
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let v = index - 16;
+            let r = LEVELS[(v / 36) as usize];
+            let g = LEVELS[((v % 36) / 6) as usize];
+            let b = LEVELS[(v % 6) as usize];
+            Rgba::new(r, g, b)
+        }
+        232..=255 => {
+            let level = 8 + 10 * (index - 232);
+            Rgba::new(level, level, level)
+        }
+    }
+}
+
+fn resolve_term_color(color: TermColor, default: u8) -> Rgba {
+    match color {
+        TermColor::Default => palette(default),
+        TermColor::Indexed(index) => palette(index),
+        TermColor::Rgb(r, g, b) => Rgba::new(r, g, b),
     }
 }
 
@@ -486,19 +639,22 @@ pub fn render(terminal: &Terminal) -> Image {
     for y in 0..terminal.rows {
         for x in 0..terminal.cols {
             let cell = terminal.cell(x, y);
-            let fg = if cell.reverse { cell.bg } else { cell.fg };
-            let bg = if cell.reverse { cell.fg } else { cell.bg };
+            let mut fg = resolve_term_color(cell.fg, 7);
+            let mut bg = resolve_term_color(cell.bg, 0);
+            if cell.reverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
             let px = x as i32 * cell_w;
             let py = y as i32 * cell_h;
-            image.fill_rect(px, py, cell_w, cell_h, palette(bg));
+            image.fill_rect(px, py, cell_w, cell_h, bg);
             if cell.ch != ' ' {
-                image.char(px + 1, py + 3, cell.ch, 1, palette(fg));
+                image.char(px + 1, py + 3, cell.ch, 1, fg);
                 if cell.bold {
-                    image.char(px + 2, py + 3, cell.ch, 1, palette(fg));
+                    image.char(px + 2, py + 3, cell.ch, 1, fg);
                 }
             }
             if cell.underline {
-                image.fill_rect(px, py + cell_h - 2, cell_w, 1, palette(fg));
+                image.fill_rect(px, py + cell_h - 2, cell_w, 1, fg);
             }
         }
     }
@@ -512,7 +668,7 @@ pub fn render(terminal: &Terminal) -> Image {
 
 #[cfg(test)]
 mod tests {
-    use super::Terminal;
+    use super::{Cell, TermColor, Terminal, palette};
 
     #[test]
     fn plain_text_wraps_and_scrolls() {
@@ -549,16 +705,102 @@ mod tests {
         terminal.feed(b"\x1b[1;4;31;44mR\x1b[0mN");
         let red = terminal.cell(0, 0);
         assert_eq!(red.ch, 'R');
-        assert_eq!(red.fg, 1);
-        assert_eq!(red.bg, 4);
+        assert_eq!(red.fg, TermColor::Indexed(1));
+        assert_eq!(red.bg, TermColor::Indexed(4));
         assert!(red.bold && red.underline);
         let normal = terminal.cell(1, 0);
-        assert_eq!(normal.fg, 7);
+        assert_eq!(normal.fg, TermColor::Default);
+        assert_eq!(normal.bg, TermColor::Default);
         assert!(!normal.bold);
-        terminal.feed(b"\x1b[38;5;196m");
-        assert_eq!(terminal.cell(2, 0).fg, 7);
+        terminal.feed(b"\x1b[38;5;196mX");
+        assert_eq!(terminal.cell(2, 0).fg, TermColor::Indexed(196));
         terminal.feed(b"\x1b[91mX");
-        assert_eq!(terminal.cell(2, 0).fg, 9);
+        assert_eq!(terminal.cell(3, 0).fg, TermColor::Indexed(9));
+    }
+
+    #[test]
+    fn sgr_truecolor_and_256_palette() {
+        let mut terminal = Terminal::new(10, 2);
+        terminal.feed(b"\x1b[38;2;12;34;56;48;5;21mX");
+        let cell = terminal.cell(0, 0);
+        assert_eq!(cell.fg, TermColor::Rgb(12, 34, 56));
+        assert_eq!(cell.bg, TermColor::Indexed(21));
+        terminal.feed(b"\x1b[48;2;200;100;50m");
+        terminal.feed(b"Y");
+        assert_eq!(terminal.cell(1, 0).bg, TermColor::Rgb(200, 100, 50));
+        assert_eq!(palette(196), super::Rgba::new(255, 0, 0));
+        assert_eq!(palette(21), super::Rgba::new(0, 0, 255));
+        assert_eq!(palette(232), super::Rgba::new(8, 8, 8));
+        assert_eq!(palette(255), super::Rgba::new(238, 238, 238));
+    }
+
+    #[test]
+    fn sgr_colon_subparameters_parse_256_and_truecolor() {
+        let mut terminal = Terminal::new(10, 2);
+        terminal.feed(b"\x1b[38:5:196mX");
+        assert_eq!(terminal.cell(0, 0).fg, TermColor::Indexed(196));
+        terminal.feed(b"\x1b[38:2::10:20:30mY");
+        assert_eq!(terminal.cell(1, 0).fg, TermColor::Rgb(10, 20, 30));
+        terminal.feed(b"\x1b[48:2:40:50:60mZ");
+        assert_eq!(terminal.cell(2, 0).bg, TermColor::Rgb(40, 50, 60));
+        terminal.feed(b"\x1b[48:5:7mW");
+        assert_eq!(terminal.cell(3, 0).bg, TermColor::Indexed(7));
+    }
+
+    #[test]
+    fn sgr_dim_italic_and_resets() {
+        let mut terminal = Terminal::new(12, 2);
+        terminal.feed(b"\x1b[1;2;3;4;7mX");
+        let cell = terminal.cell(0, 0);
+        assert!(cell.bold && cell.dim && cell.italic && cell.underline && cell.reverse);
+        terminal.feed(b"\x1b[22;23;24;27mY");
+        let cell = terminal.cell(1, 0);
+        assert!(!cell.bold && !cell.dim && !cell.italic && !cell.underline && !cell.reverse);
+        terminal.feed(b"\x1b[38;2;1;2;3;48;5;9mA");
+        terminal.feed(b"\x1b[39;49mB");
+        let cell = terminal.cell(3, 0);
+        assert_eq!(cell.fg, TermColor::Default);
+        assert_eq!(cell.bg, TermColor::Default);
+        terminal.feed(b"\x1b[0mC");
+        assert_eq!(terminal.cell(4, 0), Cell { ch: 'C', ..Cell::default() });
+    }
+
+    #[test]
+    fn sgr_bright_and_standard_colours() {
+        let mut terminal = Terminal::new(12, 2);
+        terminal.feed(b"\x1b[31;42mA\x1b[97;107mB");
+        assert_eq!(terminal.cell(0, 0).fg, TermColor::Indexed(1));
+        assert_eq!(terminal.cell(0, 0).bg, TermColor::Indexed(2));
+        assert_eq!(terminal.cell(1, 0).fg, TermColor::Indexed(15));
+        assert_eq!(terminal.cell(1, 0).bg, TermColor::Indexed(15));
+    }
+
+    #[test]
+    fn render_paints_truecolor_pixels() {
+        let mut terminal = Terminal::new(2, 1);
+        terminal.feed(b"\x1b[?25l\x1b[38;2;1;2;3;48;2;4;5;6mX");
+        let image = super::render(&terminal);
+        assert_eq!(image.pixel(0, 0), super::Rgba::new(4, 5, 6));
+        let mut saw_fg = false;
+        for y in 0..14 {
+            for x in 0..8 {
+                if image.pixel(x, y) == super::Rgba::new(1, 2, 3) {
+                    saw_fg = true;
+                }
+            }
+        }
+        assert!(saw_fg, "expected truecolor foreground glyph pixels");
+        terminal.feed(b"\x1b[7mY");
+        let image = super::render(&terminal);
+        assert_eq!(image.pixel(8, 0), super::Rgba::new(1, 2, 3));
+    }
+
+    #[test]
+    fn render_paints_indexed_256_background() {
+        let mut terminal = Terminal::new(1, 1);
+        terminal.feed(b"\x1b[?25l\x1b[48;5;196m ");
+        let image = super::render(&terminal);
+        assert_eq!(image.pixel(0, 0), super::Rgba::new(255, 0, 0));
     }
 
     #[test]
@@ -653,9 +895,9 @@ mod tests {
     fn csi_subparameters_and_private_modes_work() {
         let mut terminal = Terminal::new(10, 2);
         terminal.feed(b"\x1b[38:5:196mX");
-        assert_eq!(terminal.cell(0, 0).fg, 7);
+        assert_eq!(terminal.cell(0, 0).fg, TermColor::Indexed(196));
         terminal.feed(b"\x1b[1;31mY");
-        assert_eq!(terminal.cell(1, 0).fg, 1);
+        assert_eq!(terminal.cell(1, 0).fg, TermColor::Indexed(1));
         assert!(terminal.cell(1, 0).bold);
         terminal.feed(b"\x1b[?25l");
         assert!(!terminal.cursor_visible);
