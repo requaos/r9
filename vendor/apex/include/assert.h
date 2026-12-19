@@ -8,6 +8,13 @@
  */
 
 
+#if !defined(__cplusplus) && \
+	(!defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L)
+#ifndef static_assert
+#define static_assert _Static_assert
+#endif
+#endif
+
 #undef assert
 #ifdef NDEBUG
 #define assert(ignore) ((void)0)

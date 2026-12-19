@@ -46,9 +46,9 @@ unsigned long long __intscan(FILE *f, unsigned base, int pok, unsigned long long
 		neg = -(c=='-');
 		c = shgetc(f);
 	}
-	if ((base == 0 || base == 16) && c=='0') {
+	if ((base == 0 || base == 2 || base == 16) && c=='0') {
 		c = shgetc(f);
-		if ((c|32)=='x') {
+		if ((base == 0 || base == 16) && (c|32)=='x') {
 			c = shgetc(f);
 			if (val[c]>=16) {
 				shunget(f);
@@ -57,6 +57,15 @@ unsigned long long __intscan(FILE *f, unsigned base, int pok, unsigned long long
 				return 0;
 			}
 			base = 16;
+		} else if ((base == 0 || base == 2) && (c|32)=='b') {
+			c = shgetc(f);
+			if (val[c]>=2) {
+				shunget(f);
+				if (pok) shunget(f);
+				else shlim(f, 0);
+				return 0;
+			}
+			base = 2;
 		} else if (base == 0) {
 			base = 8;
 		}

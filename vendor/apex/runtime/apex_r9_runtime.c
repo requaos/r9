@@ -355,12 +355,17 @@ unsigned long strtoul(const char *s, char **end, int base)
 		if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
 			base = 16;
 			s += 2;
+		} else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
+			base = 2;
+			s += 2;
 		} else if (s[0] == '0') {
 			base = 8;
 		} else {
 			base = 10;
 		}
 	} else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		s += 2;
+	} else if (base == 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
 		s += 2;
 	}
 	for (;; s++) {

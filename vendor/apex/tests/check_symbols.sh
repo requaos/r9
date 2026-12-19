@@ -15,12 +15,14 @@ trap 'rm -f "$syms"' EXIT
 required="
 _start _exits errno errstr
 memcpy memmove memset memcmp strlen strcmp strncmp strchr strstr strpbrk
+memset_explicit memccpy
 malloc calloc realloc free posix_memalign aligned_alloc atoi strtol qsort abort exit quick_exit _Exit llabs lldiv
+free_sized free_aligned_sized memalignment
 strtod strtof strtold ceilf floorf fabsf
 open create __read __write pread pwrite __close lseek __pipe __dup getcwd __chdir
 __open
 printf snprintf fprintf fopen fread fwrite fclose
-clock_gettime clock_getres getpagesize realpath
+clock_gettime clock_getres timespec_get timespec_getres timegm getpagesize realpath
 getrusage getrlimit setrlimit getpwuid_r getpwnam_r strsignal fchown
 pthread_mutex_init pthread_mutex_lock pthread_mutex_unlock
 pthread_once pthread_key_create pthread_key_delete
@@ -46,5 +48,10 @@ for sym in $required; do
   grep -qx "$sym" "$syms" || missing="$missing $sym"
 done
 [ -z "$missing" ] || { echo "check_symbols: $lib misses:$missing" >&2; exit 1; }
+
+if grep -qx mmap "$syms"; then
+  echo "check_symbols: $lib defines mmap (forbidden)" >&2
+  exit 1
+fi
 
 echo "check_symbols: $arch $lib: C, C++ and r9 seam symbols present"

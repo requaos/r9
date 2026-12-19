@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 extern void *memcpy(void *, const void *, size_t);
-extern void* memccpy(void*, void*, int, size_t);
+extern void *memccpy(void *, const void *, int, size_t);
 extern void *mempcpy(void *, const void *, size_t);
 extern void *memmove(void *, const void *, size_t);
 extern char *strcpy(char *, const char *);
@@ -43,6 +43,9 @@ extern size_t strspn(const char *, const char *);
 extern char *strstr(const char *, const char *);
 extern char *strtok(char *, const char *);
 extern void *memset(void *, int, size_t);
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+extern void *memset_explicit(void *, int, size_t);
+#endif
 extern char *strerror(int);
 extern char *strsignal(int);
 extern size_t strlen(const char *);

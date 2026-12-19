@@ -53,6 +53,11 @@ extern void *malloc(size_t);
 extern void *realloc(void *, size_t);
 extern int posix_memalign(void **, size_t, size_t);
 extern void *aligned_alloc(size_t, size_t);
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+extern void free_sized(void *, size_t);
+extern void free_aligned_sized(void *, size_t, size_t);
+extern size_t memalignment(const void *);
+#endif
 extern void abort(void) __APEX_NORETURN;
 extern int __atexit(void (*func)(void));
 #define atexit __atexit

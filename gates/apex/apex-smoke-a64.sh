@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # gates/apex/apex-smoke-a64.sh — Phase 15's live APEX gate (SELF-03/SELF-04).
 #
-# Builds the static ELF64 C and C++ smoke programs with Clang + ld.lld
+# Builds the static ELF64 C, C++ and C23 smoke programs with Clang + ld.lld
 # against vendor/apex/libapex.a, validates them with r9-elfcheck (STD-K06),
 # stages them into a disposable bootfs .paq overlay (never a committed
 # manifest), and boots the aarch64 virtshell kernel under QEMU.  From rc it
-# runs /arm64/bin/apex_c_smoke and /arm64/bin/apex_cpp_smoke and asserts
-# their pass markers plus a clean exit-0 wait record.
+# runs /arm64/bin/apex_c_smoke, /arm64/bin/apex_cpp_smoke and
+# /arm64/bin/apex_c23_smoke and asserts their pass markers plus a clean
+# exit-0 wait record.
 #
 # Everything the gate writes lives under R9_GATE_OUT (default
 # target/gates/apex-smoke-a64); the committed bootfs.stage and
@@ -110,9 +111,11 @@ if [ "${R9_APEX_SKIP_BUILD:-0}" != "1" ]; then
 fi
 A64_C="$ROOT/vendor/apex/build/aarch64/apex_c_smoke.elf"
 A64_CPP="$ROOT/vendor/apex/build/aarch64/apex_cpp_smoke.elf"
+A64_C23="$ROOT/vendor/apex/build/aarch64/apex_c23_smoke.elf"
 X64_C="$ROOT/vendor/apex/build/x86_64/apex_c_smoke.elf"
 X64_CPP="$ROOT/vendor/apex/build/x86_64/apex_cpp_smoke.elf"
-for elf in "$A64_C" "$A64_CPP" "$X64_C" "$X64_CPP"; do
+X64_C23="$ROOT/vendor/apex/build/x86_64/apex_c23_smoke.elf"
+for elf in "$A64_C" "$A64_CPP" "$A64_C23" "$X64_C" "$X64_CPP" "$X64_C23"; do
 	[ -f "$elf" ] || err "missing $elf (build vendor/apex first)"
 done
 
@@ -121,7 +124,7 @@ if [ "${R9_APEX_SKIP_ELFCHECK:-0}" != "1" ]; then
 	cargo build --manifest-path "$ROOT/tools/r9-toolchain/crates/r9-elfcheck/Cargo.toml"
 	ELFCHECK="$ROOT/tools/r9-toolchain/crates/r9-elfcheck/target/debug/r9-elfcheck"
 	[ -x "$ELFCHECK" ] || err "r9-elfcheck was not built"
-	"$ELFCHECK" --deny-warnings "$A64_C" "$A64_CPP" "$X64_C" "$X64_CPP"
+	"$ELFCHECK" --deny-warnings "$A64_C" "$A64_CPP" "$A64_C23" "$X64_C" "$X64_CPP" "$X64_C23"
 fi
 
 # --- the disposable bootfs overlay ------------------------------------
@@ -148,6 +151,7 @@ mkdir -p "$ROOTFS"
 cp -a "$STAGE/." "$ROOTFS/"
 install -m 0755 "$A64_C" "$ROOTFS/arm64/bin/apex_c_smoke"
 install -m 0755 "$A64_CPP" "$ROOTFS/arm64/bin/apex_cpp_smoke"
+install -m 0755 "$A64_C23" "$ROOTFS/arm64/bin/apex_c23_smoke"
 "$R9_MKPAQFS" -o "$TMPD/apex-bootfs.paq" "$ROOTFS"
 R9_INITRD="$TMPD/apex-bootfs.paq"
 [ -s "$R9_INITRD" ] || err "mkpaqfs produced an empty image"
@@ -185,5 +189,5 @@ set -e
 if [ "$RC" -ne 0 ]; then
 	err "live APEX gate FAILED (capture: $R9_SMOKE_LOG)"
 fi
-echo "== apex: PASS — both static ELF64 smoke programs ran and exited 0 on live r9"
+echo "== apex: PASS — all static ELF64 smoke programs ran and exited 0 on live r9"
 exit 0

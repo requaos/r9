@@ -18,6 +18,11 @@
 /* obsolsecent, but required */
 #define CLK_TCK CLOCKS_PER_SEC
 
+#ifndef TIME_UTC
+#define TIME_UTC 1
+#endif
+#define TIME_MONOTONIC 2
+
 /* clock_gettime(2) clock IDs. */
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
@@ -49,6 +54,9 @@ extern int clock_gettime(int, struct timespec *);
 extern int clock_getres(int, struct timespec *);
 extern double difftime(time_t, time_t);
 extern time_t mktime(struct tm *);
+extern time_t timegm(struct tm *);
+extern int timespec_get(struct timespec *, int);
+extern int timespec_getres(struct timespec *, int);
 extern time_t time(time_t *);
 extern char *asctime(const struct tm *);
 extern char *ctime(const time_t *);

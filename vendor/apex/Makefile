@@ -39,6 +39,7 @@ LIB := $(BUILD)/$(ARCH)/libapex.a
 HELLO_ELF := $(BUILD)/$(ARCH)/hello.elf
 C_SMOKE_ELF := $(BUILD)/$(ARCH)/apex_c_smoke.elf
 CPP_SMOKE_ELF := $(BUILD)/$(ARCH)/apex_cpp_smoke.elf
+C23_SMOKE_ELF := $(BUILD)/$(ARCH)/apex_c23_smoke.elf
 CRT_OBJ := $(OBJDIR)/runtime/crt0_$(ARCH).o
 STUBS_OBJ := $(OBJDIR)/arch/$(ARCH)/syscall_stubs.o
 LDSCRIPT := ld/$(ARCH)-r9-user.ld
@@ -62,7 +63,7 @@ APEX_SRCS := $(shell find src/ap -name '*.c' \
 	-not -path 'src/ap/plan9/malloc.c' \
 	| sort)
 RUNTIME_SRCS := runtime/apex_r9_runtime.c runtime/apex_r9_alloc.c runtime/apex_r9_stat.c \
-	runtime/apex_r9_posix.c runtime/apex_r9_strtod.c
+	runtime/apex_r9_posix.c runtime/apex_r9_strtod.c runtime/apex_r9_c23.c
 CXX_SRCS := runtime/apex_cxx.cpp
 ifeq ($(ARCH),aarch64)
 SETJMP_SRC := runtime/setjmp_aarch64.S
@@ -74,6 +75,8 @@ endif
 HELLO_SRC := tests/hello.c
 C_SMOKE_SRC := tests/apex_c_smoke.c
 CPP_SMOKE_SRC := tests/apex_cpp_smoke.cpp
+C23_SMOKE_SRC := tests/apex_c23_smoke.c
+C23_SMOKE_EMBED := tests/apex_c23_embed.txt
 
 APEX_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(APEX_SRCS))
 RUNTIME_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(RUNTIME_SRCS))
@@ -84,6 +87,7 @@ LOCAL_OBJS := $(CRT_OBJ) $(STUBS_OBJ) $(SETJMP_OBJ)
 HELLO_OBJ := $(OBJDIR)/$(HELLO_SRC:.c=.o)
 C_SMOKE_OBJ := $(OBJDIR)/$(C_SMOKE_SRC:.c=.o)
 CPP_SMOKE_OBJ := $(OBJDIR)/$(CPP_SMOKE_SRC:.cpp=.o)
+C23_SMOKE_OBJ := $(OBJDIR)/$(C23_SMOKE_SRC:.c=.o)
 ALL_OBJS := $(APEX_OBJS) $(RUNTIME_OBJS) $(CXX_OBJS) $(QUAD_OBJS) $(LOCAL_OBJS)
 
 CPPFLAGS := -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION \
@@ -94,6 +98,7 @@ BASE_CFLAGS := --target=$(TRIPLE) -O2 -ffreestanding -fno-builtin \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables \
 	-nostdinc -Wno-everything $(ARCH_CFLAGS) $(CPPFLAGS)
 CFLAGS := $(BASE_CFLAGS) -std=gnu11
+C23_CFLAGS := $(BASE_CFLAGS) -std=c23 -Werror=strict-prototypes
 # APEX's stddef.h typedefs wchar_t, which C++ has as a builtin type.
 CXXFLAGS := $(BASE_CFLAGS) -std=gnu++17 -fno-exceptions -fno-rtti \
 	-fno-threadsafe-statics -nostdinc++ -D_WCHAR_T
@@ -110,9 +115,9 @@ x86_64:
 aarch64:
 	$(MAKE) ARCH=aarch64 build-one
 
-build-one: $(LIB) $(HELLO_ELF) $(C_SMOKE_ELF) $(CPP_SMOKE_ELF)
-	@printf 'built %s, %s, %s and %s\n' '$(LIB)' '$(HELLO_ELF)' \
-		'$(C_SMOKE_ELF)' '$(CPP_SMOKE_ELF)'
+build-one: $(LIB) $(HELLO_ELF) $(C_SMOKE_ELF) $(CPP_SMOKE_ELF) $(C23_SMOKE_ELF)
+	@printf 'built %s, %s, %s, %s and %s\n' '$(LIB)' '$(HELLO_ELF)' \
+		'$(C_SMOKE_ELF)' '$(CPP_SMOKE_ELF)' '$(C23_SMOKE_ELF)'
 
 $(LIB): $(ALL_OBJS)
 	@mkdir -p $(dir $@)
@@ -133,6 +138,14 @@ $(C_SMOKE_ELF): $(CRT_OBJ) $(C_SMOKE_OBJ) $(LIB) $(LDSCRIPT)
 $(CPP_SMOKE_ELF): $(CRT_OBJ) $(CPP_SMOKE_OBJ) $(LIB) $(LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(CRT_OBJ) $(CPP_SMOKE_OBJ) $(LIB)
+
+$(C23_SMOKE_ELF): $(CRT_OBJ) $(C23_SMOKE_OBJ) $(LIB) $(LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -o $@ $(CRT_OBJ) $(C23_SMOKE_OBJ) $(LIB)
+
+$(C23_SMOKE_OBJ): $(C23_SMOKE_SRC) $(C23_SMOKE_EMBED)
+	@mkdir -p $(dir $@)
+	$(CC) $(C23_CFLAGS) -c $< -o $@
 
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -155,11 +168,13 @@ check: all
 	sh tests/check_elf.sh aarch64 $(BUILD)/aarch64/apex_c_smoke.elf
 	sh tests/check_elf.sh x86_64 $(BUILD)/x86_64/apex_cpp_smoke.elf
 	sh tests/check_elf.sh aarch64 $(BUILD)/aarch64/apex_cpp_smoke.elf
+	sh tests/check_elf.sh x86_64 $(BUILD)/x86_64/apex_c23_smoke.elf
+	sh tests/check_elf.sh aarch64 $(BUILD)/aarch64/apex_c23_smoke.elf
 
 print-config:
-	@printf 'ARCH=%s\nTRIPLE=%s\nLIB=%s\nELF=%s\nC_SMOKE=%s\nCPP_SMOKE=%s\n' \
+	@printf 'ARCH=%s\nTRIPLE=%s\nLIB=%s\nELF=%s\nC_SMOKE=%s\nCPP_SMOKE=%s\nC23_SMOKE=%s\n' \
 		'$(ARCH)' '$(TRIPLE)' '$(LIB)' '$(HELLO_ELF)' '$(C_SMOKE_ELF)' \
-		'$(CPP_SMOKE_ELF)'
+		'$(CPP_SMOKE_ELF)' '$(C23_SMOKE_ELF)'
 
 clean:
 	rm -rf $(BUILD)
