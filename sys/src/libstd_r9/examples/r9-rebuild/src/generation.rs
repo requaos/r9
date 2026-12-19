@@ -20,7 +20,8 @@ use r9_nixcfg::schema::{
     Arch, NodeSpec, RcSpec, StarshipEntrySpec, StarshipEntryValue, StarshipSpec,
 };
 use r9_pkgstore::{
-    PkgIndex, ResolvedGenerationPackages, decode_hex32, resolve_generation_packages,
+    PkgIndex, ResolvedGenerationPackages, SourceTree, TreeKind, decode_hex32,
+    resolve_generation_packages, source_tree_guest_path,
 };
 
 /// Safe ceiling strictly below Plan r9's 128-byte per-argument `exec` cap.
@@ -855,6 +856,11 @@ pub fn compile_units_with_packages(
     for line in &spec.environment.namespace_extra_binds {
         namespace_extra.push_str(line);
         namespace_extra.push('\n');
+    }
+    if let Some(packages) = packages {
+        for root in source_tree_guest_roots(packages) {
+            namespace_extra.push_str(&format!("bind {gen_dir}{root} {root}\n"));
+        }
     }
     service_files.insert("namespace.extra".to_owned(), namespace_extra);
     service_files.insert("plan9.ini.frag".to_owned(), plan9_ini_fragment(spec));
@@ -2494,6 +2500,37 @@ fn sw_bin_rel(objtype: &str, bin: &str) -> Option<String> {
     }
 }
 
+fn find_blob(root: &Path, score: &str) -> Option<PathBuf> {
+    for dir in ["cfg/r9/pkgs-store", "cfg/r9/store", "n/venti"] {
+        let candidate = root.join(dir).join(score);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn source_tree_guest_roots(packages: &ResolvedGenerationPackages) -> Vec<&'static str> {
+    let mut paths: Vec<&'static str> = packages
+        .source
+        .iter()
+        .filter_map(|package| source_tree_guest_path(&package.name))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut roots: Vec<&'static str> = Vec::new();
+    for path in paths {
+        let covered = roots.iter().any(|root| {
+            path == *root
+                || path.strip_prefix(*root).is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !covered {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
 /// The bytes of a package's binary `bin`: its blob from the store, under
 /// the package's score.  A blob the store does not hold is an error naming
 /// the score, the package and the bin — a generation is not staged around
@@ -2505,12 +2542,9 @@ fn package_blob(
     stub_blobs: bool,
 ) -> Result<Vec<u8>, GenerationError> {
     let score = package.score_hex();
-    for dir in ["cfg/r9/pkgs-store", "cfg/r9/store", "n/venti"] {
-        let candidate = root.join(dir).join(&score);
-        if candidate.is_file() {
-            return fs::read(&candidate)
-                .map_err(|e| GenerationError::Io(format!("{}: {e}", candidate.display())));
-        }
+    if let Some(candidate) = find_blob(root, &score) {
+        return fs::read(&candidate)
+            .map_err(|e| GenerationError::Io(format!("{}: {e}", candidate.display())));
     }
     if !stub_blobs {
         return Err(GenerationError::PackageStore(format!(
@@ -2525,6 +2559,168 @@ fn package_blob(
         score, package.name, package.version, bin
     )
     .into_bytes())
+}
+
+fn source_tree_blob(
+    root: &Path,
+    package: &r9_pkgstore::ResolvedPackage,
+    guest: &str,
+    stub_blobs: bool,
+) -> Result<Option<Vec<u8>>, GenerationError> {
+    let score = package.score_hex();
+    if let Some(candidate) = find_blob(root, &score) {
+        let bytes = fs::read(&candidate)
+            .map_err(|e| GenerationError::Io(format!("{}: {e}", candidate.display())))?;
+        let actual = r9_pkgstore::blake3_hash(&bytes);
+        if actual != package.venti_score {
+            return Err(GenerationError::PackageStore(format!(
+                "source tree blob for {} {} at {guest} has score {} but package pins {score}",
+                package.name,
+                package.version,
+                hex_lower(&actual)
+            )));
+        }
+        return Ok(Some(bytes));
+    }
+    if !stub_blobs {
+        return Err(GenerationError::PackageStore(format!(
+            "no blob for {} {} tree {guest}: score {score} is in none of \
+             cfg/r9/pkgs-store, cfg/r9/store, n/venti",
+            package.name, package.version
+        )));
+    }
+    Ok(None)
+}
+
+fn create_tree_dir(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(target_os = "r9")]
+    {
+        use std::os::r9::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(mode & 0o777);
+        builder.create(path)
+    }
+    #[cfg(not(target_os = "r9"))]
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir(path)?;
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))?;
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+}
+
+fn create_tree_dir_all(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "not a directory",
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_tree_dir_all(parent, mode)?;
+    }
+    create_tree_dir(path, mode)
+}
+
+fn write_tree_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    #[cfg(target_os = "r9")]
+    {
+        use std::io::Write;
+        use std::os::r9::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode & 0o777)
+            .open(path)?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(target_os = "r9"))]
+    {
+        fs::write(path, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+}
+
+fn realize_source_tree(
+    staging: &Path,
+    package: &r9_pkgstore::ResolvedPackage,
+    tree: &SourceTree,
+    guest: &str,
+) -> Result<(), GenerationError> {
+    let base = staging.join(guest.trim_start_matches('/'));
+    create_tree_dir_all(&base, 0o755)
+        .map_err(|e| GenerationError::Io(format!("{}: {e}", base.display())))?;
+    for entry in tree.entries() {
+        let destination = base.join(&entry.path);
+        match entry.kind {
+            TreeKind::Dir => {
+                if destination.exists() {
+                    if !destination.is_dir() {
+                        return Err(GenerationError::PackageStore(format!(
+                            "source tree {} path {} conflicts with a file in the generation",
+                            package.name, entry.path
+                        )));
+                    }
+                } else {
+                    create_tree_dir(&destination, entry.mode).map_err(|e| {
+                        GenerationError::Io(format!("{}: {e}", destination.display()))
+                    })?;
+                }
+            }
+            TreeKind::File => {
+                if destination.exists() {
+                    return Err(GenerationError::PackageStore(format!(
+                        "source tree {} path {} already exists in the generation",
+                        package.name, entry.path
+                    )));
+                }
+                if let Some(parent) = destination.parent() {
+                    create_tree_dir_all(parent, 0o755)
+                        .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
+                }
+                write_tree_file(&destination, &entry.data, entry.mode).map_err(|e| {
+                    GenerationError::Io(format!("{}: {e}", destination.display()))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn realize_source_tree_stub(
+    staging: &Path,
+    package: &r9_pkgstore::ResolvedPackage,
+    guest: &str,
+) -> Result<(), GenerationError> {
+    let base = staging.join(guest.trim_start_matches('/'));
+    create_tree_dir_all(&base, 0o755)
+        .map_err(|e| GenerationError::Io(format!("{}: {e}", base.display())))?;
+    let marker = format!(
+        "R9PKGTREESTUB01\nscore={}\nname={}\nversion={}\npath={guest}\n",
+        package.score_hex(),
+        package.name,
+        package.version
+    );
+    let path = base.join("R9PKGTREESTUB01");
+    write_tree_file(&path, marker.as_bytes(), 0o644)
+        .map_err(|e| GenerationError::Io(format!("{}: {e}", path.display())))
 }
 
 fn write_package_bin(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2576,6 +2772,36 @@ fn realize_package_tree(
             write_package_bin(&destination, &bytes)
                 .map_err(|e| GenerationError::Io(format!("{}: {e}", destination.display())))?;
         }
+    }
+    for package in &packages.source {
+        let guest = source_tree_guest_path(&package.name).ok_or_else(|| {
+            GenerationError::PackageStore(format!(
+                "no guest path mapped for source tree package {} {}",
+                package.name, package.version
+            ))
+        })?;
+        let score = package.score_hex();
+        if package.tree_root != score {
+            return Err(GenerationError::PackageStore(format!(
+                "source tree {} {} tree_root {} does not match score {score}",
+                package.name, package.version, package.tree_root
+            )));
+        }
+        match source_tree_blob(root, package, guest, stub_blobs)? {
+            Some(bytes) => {
+                let tree = SourceTree::parse(&bytes).map_err(|e| {
+                    GenerationError::PackageStore(format!(
+                        "source tree {} {} at {guest}: {e}",
+                        package.name, package.version
+                    ))
+                })?;
+                realize_source_tree(staging, package, &tree, guest)?;
+            }
+            None => realize_source_tree_stub(staging, package, guest)?,
+        }
+        let mount = root.join(guest.trim_start_matches('/'));
+        fs::create_dir_all(&mount)
+            .map_err(|e| GenerationError::Io(format!("{}: {e}", mount.display())))?;
     }
     Ok(())
 }

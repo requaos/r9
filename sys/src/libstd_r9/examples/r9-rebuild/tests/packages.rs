@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use r9_nixcfg::{MemoryLoader, evaluate_node_config};
 use r9_pkgstore::{
-    PkgArch, PkgIndex, PkgRecord, blake3_hex, encode_hex, public_key_from_seed,
+    PkgArch, PkgIndex, PkgRecord, SourceTree, TreeEntry, blake3_hash, blake3_hex, encode_hex,
+    public_key_from_seed,
 };
 use r9_rebuild::generation::GenerationRoot;
 use r9_rebuild::run_cli;
@@ -31,7 +32,17 @@ fn temp_root(label: &str) -> PathBuf {
     path
 }
 
-fn config() -> String {
+fn config_with_sources(sources: &[&str]) -> String {
+    let source_line = if sources.is_empty() {
+        String::new()
+    } else {
+        let names = sources
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("          environment.sourceTrees = [ {names} ];\n")
+    };
     format!(
         r#"
         {{ ... }}:
@@ -44,7 +55,7 @@ fn config() -> String {
           }};
           boot.initrd.packages = [ "boot" ];
           environment.systemPackages = [ "migd" ];
-          services.cpu.enable = true;
+          {source_line}          services.cpu.enable = true;
           services.venti = {{
             enable = true;
             arenas = [ "/dev/sd0/arenas" ];
@@ -58,21 +69,28 @@ fn config() -> String {
     )
 }
 
-fn evaluate(arch: &str) -> r9_nixcfg::EvaluatedGeneration {
+fn config() -> String {
+    config_with_sources(&[])
+}
+
+fn evaluate_with_sources(arch: &str, sources: &[&str]) -> r9_nixcfg::EvaluatedGeneration {
     let mut loader = MemoryLoader::new();
-    loader.insert("/cfg/r9/configuration.nix", config());
+    loader.insert("/cfg/r9/configuration.nix", config_with_sources(sources));
     evaluate_node_config(&loader, "/cfg/r9/configuration.nix", arch).expect("config")
 }
 
-fn write_index(
-    root: &Path,
+fn evaluate(arch: &str) -> r9_nixcfg::EvaluatedGeneration {
+    evaluate_with_sources(arch, &[])
+}
+
+fn base_entries(
     arch: PkgArch,
     migd_version: &str,
     migd_score: [u8; 32],
     boot_version: &str,
     boot_score: [u8; 32],
-) {
-    let entries = vec![
+) -> Vec<PkgRecord> {
+    vec![
         PkgRecord::new(
             "boot",
             boot_version,
@@ -149,7 +167,10 @@ fn write_index(
             vec!["/<objtype>/bin/r9-git".to_owned(), "/bin/git".to_owned()],
             "",
         ),
-    ];
+    ]
+}
+
+fn write_index_entries(root: &Path, arch: PkgArch, entries: Vec<PkgRecord>) {
     let index = PkgIndex::new(arch, 1_700_000_000, entries)
         .unwrap()
         .signed(&SEED)
@@ -157,6 +178,148 @@ fn write_index(
     let path = root.join("cfg/r9/pkgs.idx");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, index.encode().unwrap()).unwrap();
+}
+
+fn write_index(
+    root: &Path,
+    arch: PkgArch,
+    migd_version: &str,
+    migd_score: [u8; 32],
+    boot_version: &str,
+    boot_score: [u8; 32],
+) {
+    write_index_entries(
+        root,
+        arch,
+        base_entries(arch, migd_version, migd_score, boot_version, boot_score),
+    );
+}
+
+fn source_record(
+    arch: PkgArch,
+    name: &str,
+    entries: Vec<TreeEntry>,
+) -> (PkgRecord, Vec<u8>) {
+    let tree = SourceTree::new(entries).expect("valid source tree");
+    let bytes = tree.encode();
+    let tree_score = blake3_hash(&bytes);
+    let record = PkgRecord::new(
+        name,
+        "0.0.0",
+        arch,
+        tree_score,
+        "source",
+        Vec::new(),
+        encode_hex(&tree_score),
+    );
+    (record, bytes)
+}
+
+fn store_blob(root: &Path, record: &PkgRecord, bytes: &[u8]) {
+    let store = root.join("cfg/r9/pkgs-store");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join(record.score_hex()), bytes).unwrap();
+}
+
+fn store_binary_blobs(root: &Path) {
+    let store = root.join("cfg/r9/pkgs-store");
+    fs::create_dir_all(&store).unwrap();
+    for tag in [0x11u8, 0x22, 0x33, 0x66, 0x77, 0x88, 0x99, 0xaa] {
+        fs::write(store.join(encode_hex(&score(tag))), [tag; 64]).unwrap();
+    }
+}
+
+fn source_fixtures(arch: PkgArch) -> Vec<(PkgRecord, Vec<u8>, Vec<(&'static str, &'static [u8])>)> {
+    let mut records = Vec::new();
+    let fonts = source_record(
+        arch,
+        "r9-fonts",
+        vec![
+            TreeEntry::dir("bit", 0o755),
+            TreeEntry::file("bit/MAP", 0o644, b"font-map-bytes".to_vec()),
+            TreeEntry::file("bit/fixed.font", 0o644, b"font-face-bytes".to_vec()),
+        ],
+    );
+    records.push((
+        fonts.0,
+        fonts.1,
+        vec![
+            ("lib/font/bit/MAP", b"font-map-bytes".as_slice()),
+            ("lib/font/bit/fixed.font", b"font-face-bytes".as_slice()),
+        ],
+    ));
+    let nerd = source_record(
+        arch,
+        "r9-nerd-fonts",
+        vec![TreeEntry::file(
+            "tiny-primary.ttf",
+            0o644,
+            b"\x00\x01\x00\x00primary-ttf".to_vec(),
+        )],
+    );
+    records.push((
+        nerd.0,
+        nerd.1,
+        vec![("lib/font/ttf/tiny-primary.ttf", b"\x00\x01\x00\x00primary-ttf".as_slice())],
+    ));
+    let wallpapers = source_record(
+        arch,
+        "r9-wallpapers",
+        vec![TreeEntry::file(
+            "test-shore.png",
+            0o644,
+            b"\x89PNG\r\n\x1a\nshore".to_vec(),
+        )],
+    );
+    records.push((
+        wallpapers.0,
+        wallpapers.1,
+        vec![("lib/wallpaper/test-shore.png", b"\x89PNG\r\n\x1a\nshore".as_slice())],
+    ));
+    let man = source_record(
+        arch,
+        "r9-man",
+        vec![
+            TreeEntry::dir("1", 0o755),
+            TreeEntry::file("1/r9-rebuild", 0o644, b"man page bytes".to_vec()),
+        ],
+    );
+    records.push((man.0, man.1, vec![("sys/man/1/r9-rebuild", b"man page bytes".as_slice())]));
+    let source = source_record(
+        arch,
+        "r9-src",
+        vec![
+            TreeEntry::dir("r9-pkgstore", 0o755),
+            TreeEntry::file(
+                "r9-pkgstore/Cargo.toml",
+                0o644,
+                b"[package]\nname = \"r9-pkgstore\"\n".to_vec(),
+            ),
+            TreeEntry::file("build.sh", 0o755, b"#!/bin/sh\n".to_vec()),
+        ],
+    );
+    records.push((
+        source.0,
+        source.1,
+        vec![
+            (
+                "sys/src/r9/r9-pkgstore/Cargo.toml",
+                b"[package]\nname = \"r9-pkgstore\"\n".as_slice(),
+            ),
+            ("sys/src/r9/build.sh", b"#!/bin/sh\n".as_slice()),
+        ],
+    ));
+    let libstd = source_record(
+        arch,
+        "libstd-r9-src",
+        vec![TreeEntry::file("README.md", 0o644, b"libstd readme".to_vec())],
+    );
+    records.push((
+        libstd.0,
+        libstd.1,
+        vec![("sys/src/libstd_r9/README.md", b"libstd readme".as_slice())],
+    ));
+    records
 }
 
 fn unit_hash(compiled: &r9_rebuild::generation::CompiledGeneration, id: &str) -> String {
@@ -325,6 +488,241 @@ fn a_missing_package_blob_is_an_error_naming_score_package_and_bin() {
             [0x11u8; 64]
         );
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn source_trees_are_realized_into_every_generation_and_bound_for_both_arches() {
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let root = temp_root(&format!("source-trees-{arch_name}"));
+        let fixtures = source_fixtures(pkg_arch);
+        let names = [
+            "r9-fonts",
+            "r9-nerd-fonts",
+            "r9-wallpapers",
+            "r9-man",
+            "r9-src",
+            "libstd-r9-src",
+        ];
+        let mut entries = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        for (record, bytes, _) in &fixtures {
+            store_blob(&root, record, bytes);
+            entries.push(record.clone());
+        }
+        write_index_entries(&root, pkg_arch, entries);
+        store_binary_blobs(&root);
+        let evaluated = evaluate_with_sources(arch_name, &names);
+        let gens = GenerationRoot::new(&root);
+        let compiled = gens.write_generation(&evaluated, false, 10).expect("source trees realize");
+        assert_eq!(compiled.package_count, 14, "8 system/initrd + 6 source packages");
+        assert_eq!(gens.info()[0].package_count, 14);
+
+        let gen_dir = gens.gen_path(1);
+        let lock = fs::read_to_string(gen_dir.join("pkgs.lock")).unwrap();
+        let gc = fs::read_to_string(gen_dir.join("gc-roots.scores")).unwrap();
+        let manifest = fs::read_to_string(gen_dir.join("pkg-manifest.txt")).unwrap();
+        for (record, _, files) in &fixtures {
+            let score_hex = record.score_hex();
+            assert!(lock.contains(&format!("{} 0.0.0 {score_hex}", record.name)), "{lock}");
+            assert!(gc.contains(&score_hex), "{gc}");
+            assert!(
+                manifest.contains(&format!(
+                    "source\t{}\t0.0.0\t{score_hex}\t\t{score_hex}\n",
+                    record.name
+                )),
+                "{manifest}"
+            );
+            for (path, bytes) in files {
+                let realized = fs::read(gen_dir.join(path))
+                    .unwrap_or_else(|e| panic!("{} missing for {arch_name}: {e}", path));
+                assert_eq!(realized, *bytes, "{path} on {arch_name}");
+            }
+        }
+        let namespace = fs::read_to_string(gen_dir.join("svc/namespace.extra")).unwrap();
+        let expected = "\
+bind /cfg/r9/generations/gen-0001/lib/font /lib/font
+bind /cfg/r9/generations/gen-0001/lib/wallpaper /lib/wallpaper
+bind /cfg/r9/generations/gen-0001/sys/man /sys/man
+bind /cfg/r9/generations/gen-0001/sys/src/libstd_r9 /sys/src/libstd_r9
+bind /cfg/r9/generations/gen-0001/sys/src/r9 /sys/src/r9
+";
+        assert_eq!(namespace, expected);
+        for dir in [
+            "lib/font",
+            "lib/font/ttf",
+            "lib/wallpaper",
+            "sys/man",
+            "sys/src/r9",
+            "sys/src/libstd_r9",
+        ] {
+            assert!(root.join(dir).is_dir(), "bind mountpoint {dir} missing on {arch_name}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &str| {
+                fs::metadata(gen_dir.join(path)).unwrap().permissions().mode() & 0o777
+            };
+            assert_eq!(mode("lib/font/bit"), 0o755);
+            assert_eq!(mode("lib/font/bit/MAP"), 0o644);
+            assert_eq!(mode("sys/src/r9/build.sh"), 0o755);
+            assert_eq!(mode("sys/src/r9/r9-pkgstore/Cargo.toml"), 0o644);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn a_nested_source_tree_binds_its_own_root_and_score_change_rolls_back() {
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let root = temp_root(&format!("nested-source-{arch_name}"));
+        let (record, bytes) = source_record(
+            pkg_arch,
+            "r9-nerd-fonts",
+            vec![TreeEntry::file("tiny-fallback.ttf", 0o644, b"v1".to_vec())],
+        );
+        let mut entries = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        entries.push(record.clone());
+        write_index_entries(&root, pkg_arch, entries.clone());
+        store_binary_blobs(&root);
+        store_blob(&root, &record, &bytes);
+        let evaluated = evaluate_with_sources(arch_name, &["r9-nerd-fonts"]);
+        let gens = GenerationRoot::new(&root);
+        let compiled = gens.write_generation(&evaluated, false, 10).expect("gen1");
+        assert_eq!(compiled.package_count, 9);
+        let gen1 = gens.gen_path(1);
+        assert_eq!(
+            fs::read(gen1.join("lib/font/ttf/tiny-fallback.ttf")).unwrap(),
+            b"v1"
+        );
+        assert_eq!(
+            fs::read_to_string(gen1.join("svc/namespace.extra")).unwrap(),
+            "bind /cfg/r9/generations/gen-0001/lib/font/ttf /lib/font/ttf\n"
+        );
+        assert!(root.join("lib/font/ttf").is_dir());
+
+        let (record2, bytes2) = source_record(
+            pkg_arch,
+            "r9-nerd-fonts",
+            vec![TreeEntry::file("tiny-fallback.ttf", 0o644, b"v2".to_vec())],
+        );
+        let mut entries2 = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        entries2.push(record2.clone());
+        write_index_entries(&root, pkg_arch, entries2);
+        store_blob(&root, &record2, &bytes2);
+        gens.write_generation(&evaluated, false, 10).expect("gen2");
+        assert_eq!(
+            fs::read(gens.gen_path(2).join("lib/font/ttf/tiny-fallback.ttf")).unwrap(),
+            b"v2"
+        );
+        gens.write_current(1).unwrap();
+        assert_eq!(
+            fs::read(gens.gen_path(1).join("lib/font/ttf/tiny-fallback.ttf")).unwrap(),
+            b"v1"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn a_missing_source_tree_blob_is_an_error_naming_score_package_and_path() {
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let root = temp_root(&format!("missing-source-{arch_name}"));
+        let (record, bytes) = source_record(
+            pkg_arch,
+            "r9-fonts",
+            vec![
+                TreeEntry::dir("bit", 0o755),
+                TreeEntry::file("bit/MAP", 0o644, b"map".to_vec()),
+            ],
+        );
+        let mut entries = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        entries.push(record.clone());
+        write_index_entries(&root, pkg_arch, entries);
+        store_binary_blobs(&root);
+        let evaluated = evaluate_with_sources(arch_name, &["r9-fonts"]);
+        let gens = GenerationRoot::new(&root);
+        let error = gens.write_generation(&evaluated, false, 10).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(&record.score_hex()), "the score: {text}");
+        assert!(text.contains("r9-fonts 0.0.0"), "the package: {text}");
+        assert!(text.contains("/lib/font"), "the guest path: {text}");
+        assert!(gens.list().is_empty(), "nothing is staged: {:?}", gens.list());
+
+        let store_path = root.join("cfg/r9/pkgs-store").join(record.score_hex());
+        fs::write(&store_path, b"not-a-tree").unwrap();
+        let error = gens.write_generation(&evaluated, false, 10).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(&record.score_hex()), "corrupt score: {text}");
+        assert!(text.contains("r9-fonts"), "corrupt package: {text}");
+        assert!(gens.list().is_empty(), "corrupt tree is not staged");
+        fs::remove_file(&store_path).unwrap();
+
+        let stubs = GenerationRoot::new(&root).with_stub_blobs();
+        stubs.write_generation(&evaluated, false, 10).expect("staged with placeholders");
+        let placeholder =
+            fs::read_to_string(gens.gen_path(1).join("lib/font/R9PKGTREESTUB01")).unwrap();
+        assert!(placeholder.contains("R9PKGTREESTUB01"), "{placeholder}");
+        assert!(placeholder.contains(&record.score_hex()), "{placeholder}");
+        assert!(placeholder.contains("r9-fonts"), "{placeholder}");
+        assert!(placeholder.contains("/lib/font"), "{placeholder}");
+
+        fs::write(&store_path, &bytes).unwrap();
+        gens.write_generation(&evaluated, false, 10).expect("real tree after stub");
+        assert_eq!(
+            fs::read(gens.gen_path(2).join("lib/font/bit/MAP")).unwrap(),
+            b"map"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn cli_build_install_and_switch_realize_source_trees_for_both_arches() {
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let root = temp_root(&format!("cli-source-{arch_name}"));
+        let (record, bytes) = source_record(
+            pkg_arch,
+            "r9-fonts",
+            vec![TreeEntry::file("bit/MAP", 0o644, b"map".to_vec())],
+        );
+        let mut entries = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        entries.push(record.clone());
+        write_index_entries(&root, pkg_arch, entries);
+        store_binary_blobs(&root);
+        store_blob(&root, &record, &bytes);
+        let config_path = root.join("configuration.nix");
+        fs::write(&config_path, config_with_sources(&["r9-fonts"])).unwrap();
+        let root_flag = root.to_string_lossy().into_owned();
+        let config_flag = config_path.to_string_lossy().into_owned();
+        let base = |command: &str, extra: &[&str]| {
+            let mut args = vec![
+                command.to_owned(),
+                "--config".to_owned(),
+                config_flag.clone(),
+                "--root".to_owned(),
+                root_flag.clone(),
+                "--arch".to_owned(),
+                arch_name.to_owned(),
+            ];
+            args.extend(extra.iter().map(|value| (*value).to_owned()));
+            run_cli(&args)
+        };
+        let built = base("build", &[]).unwrap();
+        assert!(built[0].starts_with("Staged gen-0001"), "{built:?}");
+        assert_eq!(fs::read(root.join("cfg/r9/generations/gen-0001/lib/font/bit/MAP")).unwrap(), b"map");
+        let installed = base("install", &["--yes"]).unwrap();
+        assert!(installed[0].starts_with("Installed gen-0002"), "{installed:?}");
+        assert_eq!(fs::read(root.join("cfg/r9/generations/gen-0002/lib/font/bit/MAP")).unwrap(), b"map");
+        let switched = base("switch", &[]).unwrap();
+        assert!(switched[0].starts_with("OK gen=gen-0003"), "{switched:?}");
+        assert_eq!(fs::read(root.join("cfg/r9/generations/gen-0003/lib/font/bit/MAP")).unwrap(), b"map");
+        assert!(
+            fs::read_to_string(root.join("cfg/r9/generations/gen-0003/svc/namespace.extra"))
+                .unwrap()
+                .contains("bind /cfg/r9/generations/gen-0003/lib/font /lib/font")
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }
