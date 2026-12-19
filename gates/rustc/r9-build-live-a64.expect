@@ -1,0 +1,131 @@
+#!/usr/bin/expect -f
+# gates/rustc/r9-build-live-a64.expect — drives the live native r9-build gate.
+#
+# Boots the aarch64 virtshell kernel with the gate's disposable bootfs overlay,
+# copies the cross-built r9-build driver, native r9 rust-lld and linker script
+# into /tmp, runs r9-build natively inside r9 against the staged multi-crate
+# workspace (dry-run then a real build with native rustc + rust-lld), and runs
+# the produced ELF64.  Every stage is named on failure.
+#
+# Required env: R9_KERNEL R9_DTB R9_INITRD R9_R9BUILD_LOG
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
+
+set timeout 900
+match_max -d 65536
+
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_R9BUILD_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "r9-build-live-a64: \$$v unset"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "2048M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9-build-live-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_R9BUILD_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m $MEM -accel $ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -nographic \
+    -name $TAG
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_R9BUILD_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    puts stderr "r9-build-live-a64: FAILED — $why"
+    cleanup
+    exit 1
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "r9-build-live-a64: stage ok — $name" }
+        timeout { stop "TIMEOUT at stage: $name" }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+}
+proc slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|unresolvable fault|exited: "fault"|exited: "abort"} {
+        stop "FATAL marker on the wire — aborting"
+    }
+    -re {\r?\nrc: [^\r\n]*syntax error} {
+        stop "rc syntax error on the wire — aborting"
+    }
+    -re {can't exec:|file does not exist} {
+        stop "guest file missing on the wire — aborting"
+    }
+}
+
+stage banner {r9 from the Internet}
+stage prompt {% }
+
+# Writable /tmp venue, then inject r9-build + native r9 rust-lld + linker script.
+slow "/arm64/bin/ramfs"
+stage ramfs-prompt {% }
+slow "cp /arm64/r9/r9-build /tmp/r9-build"
+stage cp-driver-prompt {% }
+slow "cp /arm64/r9/rust-lld /tmp/rust-lld"
+stage cp-lld-prompt {% }
+slow "cp /arm64/r9/aarch64-r9-user.ld /tmp/aarch64-r9-user.ld"
+stage cp-ldscript-prompt {% }
+
+slow "/tmp/r9-build --version"
+stage version {r9-build 0\.1\.0}
+stage version-prompt {% }
+
+set timeout 900
+slow "cd /arm64/r9/r9build-ws"
+stage cd-prompt {% }
+
+slow "/tmp/r9-build --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot --rustc /arm64/r9-sysroot/bin/rustc --features extras --linker /tmp/rust-lld --link-script /tmp/aarch64-r9-user.ld --out-dir /tmp/out --dry-run"
+stage dryrun-prompt {% }
+
+slow "/tmp/r9-build --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot --rustc /arm64/r9-sysroot/bin/rustc --features extras --linker /tmp/rust-lld --link-script /tmp/aarch64-r9-user.ld --out-dir /tmp/out"
+stage build-prompt {% }
+
+slow "/tmp/out/dev/app"
+stage app-output {r9-build-live: lib-extra 42}
+stage app-exited {process [0-9]+ exited: ""}
+stage app-prompt {% }
+
+log_file
+set fh [open $env(R9_R9BUILD_LOG) r]
+set whole [read $fh]
+close $fh
+foreach need {"--crate-type proc-macro" "--crate-type bin" "--cfg r9_procmacro_srv" \
+             "proc-macro/r9mac.rmeta" "proc-macro/r9mac.r9pm" "--cfg 'feature=\"extra\"'" \
+             "-Clinker=/tmp/rust-lld" "-Clink-arg=-T/tmp/aarch64-r9-user.ld"} {
+    if {![string match "*$need*" $whole]} {
+        stop "whole-capture scan missing '$need'"
+    }
+}
+if {[string match {*-Z r9-proc-macro-srv*} $whole]} {
+    stop "whole-capture found stale -Z r9-proc-macro-srv invocation"
+}
+foreach bad {"user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "sync exception from EL1" {exited: "fault"} {exited: "abort"} "bad fd" \
+             "bad user buffer" "r9-build: error"} {
+    if {[string match "*$bad*" $whole]} {
+        stop "whole-capture scan found '$bad'"
+    }
+}
+
+puts stderr "r9-build-live-a64: ALL STAGES PASS — native r9-build compiled and ran the staged workspace on live r9"
+cleanup
+exit 0
