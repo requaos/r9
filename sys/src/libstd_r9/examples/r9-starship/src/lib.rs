@@ -5,8 +5,10 @@
 //! [`presets`] supplies built-in configurations.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 pub mod format;
+pub mod modules;
 pub mod presets;
 pub mod style;
 pub mod toml_config;

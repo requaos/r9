@@ -68,7 +68,7 @@ impl FormatContext for MapContext {
 }
 
 /// The rendered prompt: ANSI bytes plus a plain-text view and width helpers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderedPrompt {
     pub ansi: String,
     pub plain: String,
