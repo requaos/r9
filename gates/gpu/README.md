@@ -88,12 +88,60 @@ order and the `VirtioGpuBackend` round trips (capset, display info,
 context/ctl, 2D scanout) over a mock `RingMem`, so the substrate under
 that leg is already gated.
 
+## The q35 desktop kernel (plan 14-02, task T5)
+
+`desktop-smoke-x64.sh` boots the desktop profile,
+`x86_64/lib/config_q35desktop.toml` (aarch64's `config_virtdesktop.toml`
+twin: the shell's device set plus `gpu` and `audio`), with the chain
+image, the gl device at a size the host names, the keyboard, the tablet
+and the sound card.  The serial capture must carry:
+
+| Marker | Requirement |
+|---|---|
+| `virtio-gpu: initial scanout <w>x<h> (bootargs)` or `… (host/default)` | the scanout takes the boot string's `gpu_res=` when it names one, else the host's own mode — the fixed 256×256 scanout is gone |
+| `gpu: boot check PASS`, `audio: boot check PASS` | both devices on one boot |
+| `virtio-input: keyboard (Keyboard) 1af4:1052 …`, `virtio-input: tablet (Pointer) 1af4:1052 …` | the VirtIO keyboard and tablet bound (they ride the `gpu` key) |
+| `KBD-T5-OK`, twice | a line typed through QEMU's QMP `input-send-event` — never the serial line — echoes and then runs at rc's prompt: the keyboard reaches `/dev/cons` |
+| `m <x> <y> 0 <ms>` records at the injected positions | a reader of `mousex` prints one record per tablet move injected the same way |
+
+The `resize` leg boots under a GTK window on Xvfb and makes the window
+two sizes while that reader waits.  A record answers a resize by its
+size — the window's width over an integral scale, the height less the
+same menubar, as the GTK UI reports its client area — and must be seen
+before the next resize is made (the device's config holds one pending
+display event, so a resize the guest has not read is superseded by the
+next).  Under a GTK window the kernel's first size is whichever it asks
+for first, the device's nominal mode or the window's own.  The `control`
+leg is the same boot without the two input devices and must print none
+of the markers.
+
+```sh
+nix develop --command gates/gpu/desktop-smoke-x64.sh
+```
+
+* x86_64-linux only (the q35 channel's ISO).  `python3` on PATH is the
+  QMP input client (`nix/gates/desktop-evidence-qmp.py`); Xvfb and
+  xdotool, for the `resize` leg, are the devshell's.
+* The chain image's namespace has no `/dev/draw` (the desktop's
+  namespace file is what binds `#i` there), so the gate binds `#i` after
+  `/dev` and reads the same file as `/dev/mousex`.
+* A line is typed in short pieces with a pause after each, and its echo
+  is read back from the wire; a line whose echo is not whole is typed
+  again (`R9_TYPE_PIECE`, `R9_TYPE_PAUSE`).  Under TCG the guest falls
+  behind a faster client and QEMU drops the key event that finds no
+  buffer in the device's event queue of 64 entries.
+* KVM by default; `R9_ACCEL=tcg` boots as `qemu64`.  `R9_LEGS` selects
+  the legs (`bootargs host resize control`).
+
 ## Profiles
 
 * `aarch64/lib/config_virtgpu.toml` — `platform = "virt"`,
   `dev = ["gpu"]`, `extra = ["-display","none","-device","virtio-gpu-pci"]`
 * `x86_64/lib/config_q35gpu.toml` — `platform = "q35"`, same dev set and
   device token.
+* `x86_64/lib/config_q35desktop.toml` — the desktop: `dev = ["exec",
+  "bootchain", "ether", "ip", "sd", "cap", "gpu", "audio"]`, no module
+  (the desktop image is the launcher's to deliver).
 
 Both are kernel-only (no `exec`/`bootchain` and no `[dist] module`), so
 the boot reaches the pre-unmask self-check and then the idle loop; the

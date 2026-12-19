@@ -509,6 +509,30 @@ EARLY
               runHook postInstall
             '';
           };
+          # 2026-12-19 (plan 14-02's T5): the RELEASE-profile q35 desktop
+          # kernel — kernel-x64-release's build shape with --config
+          # q35desktop (aarch64's config_virtdesktop.toml twin: the
+          # shell's dev set plus "gpu" and "audio").  The same store-path
+          # contract as kernel-x64-release: the one ELF.
+          kernel-q35-desktop-release = pkgs.stdenv.mkDerivation {
+            pname = "r9-kernel-q35-desktop-release";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              ${objcopyExport toolchain}
+              cargo xtask build --arch x86-64 --config q35desktop --release
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp target/x86_64-unknown-none-elf/release/x86_64 "$out/kernel-q35-desktop.elf"
+              runHook postInstall
+            '';
+          };
           # 16-01 (D-05): the exported netdev emitter — a HOST-STD bin
           # wrapping the ONE shared builder (xtask's
           # config::netdev_args) with the committed config_q35shell.toml
@@ -726,8 +750,9 @@ EARLY
         # gate is this same isLinux optionalAttrs (r9's own package
         # surface; the frozen-list anti-pattern applies to Harvey's
         # consumer side, not here).
+        # 14-02's T5: the q35 desktop kernel exports beside them.
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          inherit kernel-x64 kernel-x64-release netdev-args;
+          inherit kernel-x64 kernel-x64-release kernel-q35-desktop-release netdev-args;
         }
         // {
           # The host mkpaqfs and authdomain-gen on all three systems

@@ -322,14 +322,23 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
 
     // The GPU bind (cfg(dev_gpu)): the same
     // pre-sti window; the controlq asks for no interrupt, so there is no
-    // vector to arm.
+    // vector to arm.  The scanout takes the boot string's `gpu_res=` when
+    // it names one, else the host's mode.
     #[cfg(dev_gpu)]
-    platform::pci::bind_virtio_gpu();
+    platform::pci::bind_virtio_gpu(facts.cmdline());
     #[cfg(dev_gpu)]
     match port::devgpu::boot_check() {
         Ok(()) => println!("gpu: boot check PASS"),
         Err(msg) => println!("gpu: boot check FAIL: {msg}"),
     }
+
+    // The virtio-input bind (cfg(dev_gpu), as on the aarch64 `virt`
+    // platform — plan 14-02's T5): the keyboard's and the tablet's polled
+    // event queues, in the same pre-sti window.  CPU 0's tick pumps them;
+    // the console's read drains the keyboard's runes; the tablet's
+    // samples reach #i/mouse and #i/mousex.
+    #[cfg(dev_gpu)]
+    platform::pci::bind_virtio_input();
 
     // The VirtIO-Sound bind (cfg(dev_audio)): four polled queues in the
     // same pre-sti window; `#A/audiostat` is the gate's proof.
@@ -994,9 +1003,21 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // interactive gate is the first console-READ consumer on x86_64 —
     // without these hooks rc's #c/cons read errors ("cons read path
     // not initialized") and the typed bytes never leave the UART.
+    // The drain itself (the aarch64 `cons_read`, re-keyed — plan 14-02's
+    // T5): the 16550 ring first, then, on a GPU profile, the virtio-input
+    // keyboard's runes into the remaining space.  Zero when both are
+    // empty; devcons handles the blocking.
+    fn cons_read(buf: &mut [u8]) -> usize {
+        let serial = crate::uart16550::cons_rx_drain(buf);
+        #[cfg(dev_gpu)]
+        let input = platform::pci::virtio_input_read_cons(&mut buf[serial..]);
+        #[cfg(not(dev_gpu))]
+        let input = 0;
+        serial + input
+    }
     port::devcons::set_cons_hooks(port::devcons::ConsHooks {
         current: proc::current_pid,
-        drain_rx: crate::uart16550::cons_rx_drain,
+        drain_rx: cons_read,
         block: proc::cons_block_current,
         post_group: proc::post_note_group_of_members,
         echo: cons_echo,

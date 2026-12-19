@@ -1,0 +1,71 @@
+# The q35 DESKTOP profile (plan 14-02's T5) — aarch64's config_virtdesktop.toml
+# twin: the interactive GPU + audio boot.
+#
+# q35shell's dev set (exec/bootchain/ether/ip) plus sd and cap as the arm64
+# shell carries them, and the graphics and sound devices: `gpu` compiles
+# `#G` and the unconditional `#i` scanout, and VirtIO keyboard/tablet input;
+# `audio` compiles `#A`.  Both binds are tolerant — a launch with no such
+# device prints a named line and the boot continues; the desktop's launcher
+# supplies the gl device and a VirtIO-Sound card.  Its own profile: no
+# existing gate changes shape (the `gates/gpu` and `gates/audio` smokes boot
+# their kernel-only profiles, q35gpu and q35audio).
+#
+# The scanout takes the host's mode (GET_DISPLAY_INFO) and follows the
+# device's display events; the boot string's `gpu_res=WxH` names one
+# instead.  NO initrd/module key: the desktop image is the launcher's to
+# deliver (as boot-r9-desktop.sh does on arm64).
+[build]
+target = "lib/x86_64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'x86_64/lib/kernel.ld'
+load-address = '0xffffffff80200000'
+
+[config]
+platform = "q35"
+# exec — the first-process orchestration and the EL0 boot chain.
+# bootchain — pid 1 is /boot/boot (the Rust boot(8) port).
+# ether/ip/sd/cap — the standard device set, as the arm64 shell carries it.
+# gpu — #G (devgpu), #i (devdraw), and VirtIO keyboard/tablet input.
+# audio — #A (devaudio) over the supplied VirtIO-Sound card.
+dev = ["exec", "bootchain", "ether", "ip", "sd", "cap", "gpu", "audio"]
+
+[qemu]
+machine = "q35"
+accel = "kvm"
+cpu = "host"
+smp = 4
+memory = "1024M"
+
+# The mode tables are config_q35shell.toml's verbatim — ONE shared builder
+# (xtask config::netdev_args) serves every profile; the desktop launcher
+# adds its own cpu-port forwards (boot-r9-desktop.sh's shape).
+[qemu.netdev]
+default = "slirp"
+
+[qemu.netdev.slirp]
+mode = "user"
+device = "virtio-net-pci-non-transitional"
+hostfwd = [
+    "tcp:127.0.0.1:17010-:17010",
+    "tcp:127.0.0.1:5670-:567",
+]
+pcap = true
+
+[qemu.netdev.tap]
+mode = "tap"
+device = "virtio-net-pci-non-transitional"
+br = "br0"
+helper = "/run/wrappers/bin/qemu-bridge-helper"
+pcap = true
+
+[qemu.netdev.vmnet]
+mode = "vmnet-socket"
+device = "virtio-net-pci-non-transitional"
+socket-path = "/var/run/socket_vmnet"
+pcap = false
+
+[dist]
+# ELF is the boot image on q35; the ISO builder stages it.
+format = "elf"

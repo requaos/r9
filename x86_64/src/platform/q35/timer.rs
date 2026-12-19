@@ -286,7 +286,22 @@ pub fn tick() {
     #[cfg(dev_exec)]
     if cpu0 {
         crate::uart16550::rx_ring_buffer(crate::uart16550::COM1);
-        if crate::uart16550::cons_rx_pending() {
+        // Sample virtio-input at ingestion so modifiers pair with the
+        // right click (the aarch64 tick's dev_gpu block, re-keyed — plan
+        // 14-02's T5): one bounded pump round, then the wake check covers
+        // the keyboard's runes, an event not yet fetched, and a mouse
+        // sample.
+        #[cfg(dev_gpu)]
+        super::pci::pump_virtio_input();
+        #[cfg(dev_gpu)]
+        let input_pending = super::pci::virtio_input_pending();
+        #[cfg(not(dev_gpu))]
+        let input_pending = false;
+        #[cfg(dev_gpu)]
+        let mouse_pending = port::devdraw::mouse_pending();
+        #[cfg(not(dev_gpu))]
+        let mouse_pending = false;
+        if crate::uart16550::cons_rx_pending() || input_pending || mouse_pending {
             crate::proc::cons_input_wake();
         }
     }
