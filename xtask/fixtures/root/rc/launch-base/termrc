@@ -9,11 +9,12 @@
 #
 # What the system does beyond this file is its configuration's: the
 # hooks it declares and its units, run by `r9-rebuild boot-activate`,
-# which then stays as the resident supervisor at /srv/r9-sup.ctl.  A
-# root with no generation — no /cfg/r9/current — gets the shell alone.
+# which then stays as the resident supervisor at /srv/r9-sup.ctl.  The
+# shared activation prologue in rcmain starts it and waits for the
+# `r9-system: ready`/`FAIL` verdict (or its timeout) before the shell is
+# exec'd, so the generation's binaries are bound first.  A root with no
+# generation — no /cfg/r9/current — gets the shell alone.
 
-if(/bin/test -e /cfg/r9/current){
-	/bin/r9-rebuild boot-activate &
-}
+r9_activate
 
 exec rc -i

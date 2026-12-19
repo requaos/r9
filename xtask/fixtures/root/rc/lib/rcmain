@@ -15,6 +15,51 @@ if not{
 	if(~ $#path 0) path=(. /bin)
 }
 fn sigexit
+# The activation prologue (T8.4.3): a root with a generation starts the
+# activation and resident supervisor in the background, then waits for
+# its verdict — `r9-system: ready gen-NNNN` posts /srv/r9-sup.ctl, and a
+# `r9-system: FAIL ...` exits without posting (docs/launch-base/README.md
+# §2) — or a 120-second timeout, so the generation's binaries are bound
+# before the session execs anything.  The activation's own lines stay on
+# the console as boot-activate prints them.
+fn r9_activate {
+	r9_activate_verdict=''
+	if(/bin/test -e /cfg/r9/current){
+		/bin/r9-rebuild boot-activate &
+		r9_activate_pid=$apid
+		r9_activate_now=`{/bin/cat '#c/time'}
+		if(~ $#r9_activate_now 0){
+			r9_activate_now=(0 0)
+		}
+		r9_activate_ticks=()
+		while(~ $r9_activate_verdict ''){
+			if(/bin/test -e /srv/r9-sup.ctl){
+				r9_activate_verdict=ready
+			}
+			if(! /bin/test -e /proc/$r9_activate_pid/status){
+				r9_activate_verdict=FAIL
+			}
+			if(~ $r9_activate_verdict ''){
+				r9_activate_ticks=($r9_activate_ticks x)
+				if(! /bin/test $#r9_activate_ticks -lt 120){
+					r9_activate_verdict=timeout
+				}
+				if(~ $r9_activate_verdict ''){
+					if(/bin/test -x /bin/hsleep){
+						/bin/hsleep 1
+					}
+					if not {
+						r9_activate_second=`{/bin/cat '#c/time'}
+						while(~ $r9_activate_second(1) $r9_activate_now(1)){
+							r9_activate_second=`{/bin/cat '#c/time'}
+						}
+						r9_activate_now=$r9_activate_second
+					}
+				}
+			}
+		}
+	}
+}
 if(! ~ $#cflag 0){
 	if(flag l && /bin/test -r $home/lib/profile) . $home/lib/profile
 	status=''
