@@ -657,6 +657,43 @@ impl Drop for SharedSecret {
 '''
         open(xf, 'w').write(text)
         rehash(crate, 'src/x25519.rs')
+    elif package == 'bitstruct_derive':
+        lp = os.path.join(crate, 'src', 'lib.rs')
+        if not os.path.isfile(lp):
+            continue
+        text = open(lp).read()
+        old = '''fn hexlit(typ: RawDef, value: u128) -> syn::LitInt {
+    let num_hex_chars = typ.bit_len() as usize / 4;'''
+        new = '''fn hexlit(typ: RawDef, value: u128) -> syn::LitInt {
+    let bits = typ.bit_len();
+    let value = if bits < 128 { value & ((1u128 << bits) - 1) } else { value };
+    let num_hex_chars = bits as usize / 4;'''
+        if old not in text:
+            continue
+        open(lp, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/lib.rs')
+    elif package == 'num_enum_derive':
+        pp = os.path.join(crate, 'src', 'parsing.rs')
+        if not os.path.isfile(pp):
+            continue
+        text = open(pp).read()
+        old = '''    pub(crate) fn default(&self) -> Option<&Ident> {
+        self.variants
+            .iter()
+            .find(|info| info.is_default)
+            .map(|info| &info.ident)
+    }'''
+        new = '''    pub(crate) fn default(&self) -> Option<&Ident> {
+        self.variants
+            .iter()
+            .find(|info| info.is_default)
+            .or_else(|| self.variants.iter().find(|info| !info.is_catch_all))
+            .map(|info| &info.ident)
+    }'''
+        if old not in text:
+            continue
+        open(pp, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/parsing.rs')
 PATCHVENDOR
 }
 
@@ -910,6 +947,14 @@ new = 'members = [' + ', '.join(f'"{m}"' for m in members) + ']'
 if old not in text:
     sys.exit(f'{manifest}: unexpected workspace members line')
 open(manifest, 'w').write(text.replace(old, new, 1))
+
+if arch == 'aarch64':
+    vm = os.path.join(root, 'aarch64/src/vm.rs')
+    text = open(vm).read()
+    old = '    #[num_enum(default)]\n'
+    if old not in text:
+        sys.exit(f'{vm}: unexpected num_enum default attributes')
+    open(vm, 'w').write(text.replace(old, ''))
 
 lock = os.path.join(root, 'Cargo.lock')
 text = open(lock).read()

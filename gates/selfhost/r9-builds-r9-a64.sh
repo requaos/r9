@@ -646,6 +646,43 @@ impl Drop for SharedSecret {
 '''
         open(xf, 'w').write(text)
         rehash(crate, 'src/x25519.rs')
+    elif package == 'bitstruct_derive':
+        lp = os.path.join(crate, 'src', 'lib.rs')
+        if not os.path.isfile(lp):
+            continue
+        text = open(lp).read()
+        old = '''fn hexlit(typ: RawDef, value: u128) -> syn::LitInt {
+    let num_hex_chars = typ.bit_len() as usize / 4;'''
+        new = '''fn hexlit(typ: RawDef, value: u128) -> syn::LitInt {
+    let bits = typ.bit_len();
+    let value = if bits < 128 { value & ((1u128 << bits) - 1) } else { value };
+    let num_hex_chars = bits as usize / 4;'''
+        if old not in text:
+            continue
+        open(lp, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/lib.rs')
+    elif package == 'num_enum_derive':
+        pp = os.path.join(crate, 'src', 'parsing.rs')
+        if not os.path.isfile(pp):
+            continue
+        text = open(pp).read()
+        old = '''    pub(crate) fn default(&self) -> Option<&Ident> {
+        self.variants
+            .iter()
+            .find(|info| info.is_default)
+            .map(|info| &info.ident)
+    }'''
+        new = '''    pub(crate) fn default(&self) -> Option<&Ident> {
+        self.variants
+            .iter()
+            .find(|info| info.is_default)
+            .or_else(|| self.variants.iter().find(|info| !info.is_catch_all))
+            .map(|info| &info.ident)
+    }'''
+        if old not in text:
+            continue
+        open(pp, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/parsing.rs')
 PATCHVENDOR
 }
 
@@ -900,6 +937,14 @@ if old not in text:
     sys.exit(f'{manifest}: unexpected workspace members line')
 open(manifest, 'w').write(text.replace(old, new, 1))
 
+if arch == 'aarch64':
+    vm = os.path.join(root, 'aarch64/src/vm.rs')
+    text = open(vm).read()
+    old = '    #[num_enum(default)]\n'
+    if old not in text:
+        sys.exit(f'{vm}: unexpected num_enum default attributes')
+    open(vm, 'w').write(text.replace(old, ''))
+
 lock = os.path.join(root, 'Cargo.lock')
 text = open(lock).read()
 header, *blocks = text.split('[[package]]')
@@ -1082,20 +1127,10 @@ NS
 	cat > "$stage/sys/src/r9/selfhost/kbuild/.cargo/config.toml" <<'CFG'
 [build]
 rustc = "/devtool/arm64/bin/rustc"
-target = "/sys/src/r9/lib/aarch64-unknown-none-elf.json"
+target = "aarch64-unknown-r9"
 target-dir = "/tmp/kernel-target"
 
-[host.aarch64-unknown-r9]
-linker = "/devtool/arm64/bin/rust-lld"
-rustflags = [
-  "--sysroot", "/arm64/r9-sysroot",
-  "-C", "link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld",
-  "-C", "link-arg=-zmax-page-size=4096",
-  "-C", "link-arg=-znoexecstack",
-  "-C", "codegen-units=1",
-]
-
-[target.aarch64-unknown-none-elf]
+[target.aarch64-unknown-r9]
 linker = "/devtool/arm64/bin/rust-lld"
 rustflags = [
   "--cfg", "platform=\"virt\"",
@@ -1107,8 +1142,9 @@ rustflags = [
   "--cfg", "dev_cap",
   "--sysroot", "/arm64/r9-sysroot",
   "-C", "link-args=-T/sys/src/r9/selfhost/kernel-a64.ld",
-  "-C", "codegen-units=1",
   "-C", "debuginfo=0",
+  "-C", "target-feature=-neon,-fp-armv8,+el3",
+  "-C", "relocation-model=pie",
 ]
 CFG
 
@@ -1191,7 +1227,7 @@ cd /devtool/kws
 ST=$status
 if(~ $ST '') echo P5-BUILD-kernel-OK
 if not { echo P5-BUILD-kernel-FAIL $ST; exit 1 }
-cp /tmp/kernel-target/aarch64-unknown-none-elf/debug/aarch64 /selfhost-built/aarch64-kernel.elf
+cp /tmp/kernel-target/aarch64-unknown-r9/debug/aarch64 /selfhost-built/aarch64-kernel.elf
 echo snap > /tmp/p5-snap
 dd -if /tmp/p5-snap -of /adm/ctl -trunc 0 -quiet 1
 echo P5-BOOT1-DONE
@@ -1222,7 +1258,7 @@ install_devroot_toolchain() {
 		mkdir -p "$root/devtool/sysroot-overlay"
 		cp -a "$WORK/sysroot-overlay/arm64" "$root/devtool/sysroot-overlay/"
 	fi
-	mkdir -p "$root/devtool/.cargo" "$root/devtool/kws/.cargo"
+	mkdir -p "$root/devtool/.cargo" "$root/devtool/kws/.cargo" "$root/devtool/uws/.cargo"
 	while IFS= read -r rel; do
 		[ -n "$rel" ] || continue
 		mkdir -p "$root/devtool/uws/$rel"
@@ -1259,7 +1295,8 @@ rustflags = [
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
 ]
-
+CFG
+	cat > "$root/devtool/uws/.cargo/config.toml" <<'CFG'
 [target.aarch64-unknown-r9]
 linker = "/devtool/arm64/bin/rust-lld"
 rustflags = [
@@ -1273,10 +1310,10 @@ CFG
 	cat > "$root/devtool/kws/.cargo/config.toml" <<'CFG'
 [build]
 rustc = "/devtool/arm64/bin/rustc"
-target = "/sys/src/r9/lib/aarch64-unknown-none-elf.json"
+target = "aarch64-unknown-r9"
 target-dir = "/tmp/kernel-target"
 
-[target.aarch64-unknown-none-elf]
+[target.aarch64-unknown-r9]
 linker = "/devtool/arm64/bin/rust-lld"
 rustflags = [
   "--cfg", "platform=\"virt\"",
@@ -1288,8 +1325,9 @@ rustflags = [
   "--cfg", "dev_cap",
   "--sysroot", "/arm64/r9-sysroot",
   "-C", "link-args=-T/sys/src/r9/selfhost/kernel-a64.ld",
-  "-C", "codegen-units=1",
   "-C", "debuginfo=0",
+  "-C", "target-feature=-neon,-fp-armv8,+el3",
+  "-C", "relocation-model=pie",
 ]
 CFG
 }
