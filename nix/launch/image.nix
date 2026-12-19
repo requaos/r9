@@ -1,65 +1,722 @@
-# nix/launch/image.nix — r9Image: a Fossil root disk from an r9 Nix configuration.
+# nix/launch/image.nix — r9Image: a Fossil root disk from an r9 Nix configuration
+# (wave LB-3 Task 1 / T8.5).
 #
-# Interface (exposed as flake output `r9Image.<system>`):
-#   r9Image.<system> { configuration, arch, kernelProfile, bootstrap ? false, ... }
-#     -> derivation with $out/root.img (+ index.img when the configuration names
-#        an index device) and $out/meta.json.
-#   r9Image.<system>.pins -> verification derivations.
+# Interface (exposed as flake output `r9Image.<system>`; a callable attrset):
 #
-# TODO: implementation pending (RED).
+#   r9Image.<system> {
+#     configuration,            # path/string to the r9 Nix module (a .nix file)
+#     arch,                     # "aarch64" | "x86_64" (also arm64/amd64/x86-64)
+#     kernelProfile,            # boot.kernelProfile the image is built for
+#     bootstrap ? false,        # true: no gen-0001; first boot installs in guest
+#     baseManifest ? null,      # override; default desktop-base for *desktop
+#                               # kernel profiles, else bootfs (arm64) / chain (amd64)
+#     sizeMiB ? 1024,           # root Fossil image size (MiB)
+#     budgetMiB ? 128,          # Fossil cache budget passed to mkfossil
+#     indexMiB ? 8,             # index disk size when the configuration names one
+#     signingSeed ? <fixed>,    # 64-hex Ed25519 seed (fixed for reproducibility)
+#   } -> derivation
+#     $out/root.img             # the Fossil root disk, packed with --verify
+#     $out/index.img            # present when boot.root.indexDevice/indexPartition set
+#     $out/meta.json            # arch/kernelProfile/base/closure/pubkey/index fields
+#
+# `r9Image.<system>.pins` exposes the verification derivations.
+#
+# Every image build validates the configuration by running the host binary of
+# r9-rebuild against the staged root (or a scratch root when bootstrap = true).
+# A missing package blob therefore fails the build, never the boot.
 { lib, pkgs, toolchain, mkpaqfs, root ? ../.., system }:
 
 let
-  build = _args:
-    throw "r9Image: implementation pending";
+  # Fixed publisher seed: sha256("r9 launch image signing seed").  The same
+  # configuration and closure produce the same index and image bytes.
+  defaultSigningSeed = "19f5563d230328e64a9be99f48f335e936f2eb2a3ccd72de383d13bfb1683991";
+  fixedEpoch = "315532800"; # 1980-01-01, the Nix stdenv SOURCE_DATE_EPOCH
+
+  fleetLib = import (root + "/nix/lib/eval-r9-fleet.nix") { inherit lib; };
+  r9pkgs = import (root + "/nix/pkgs/r9pkgs.nix");
+
+  # ---- architecture naming -------------------------------------------------
+  archInfo = arch:
+    let a = builtins.toString arch; in
+    if a == "aarch64" || a == "arm64" then {
+      nixArch = "aarch64";
+      objtype = "arm64";
+      buildDir = "aarch64";
+      xtaskArch = "aarch64";
+      archDir = "aarch64";
+    } else if a == "x86_64" || a == "x86-64" || a == "amd64" then {
+      nixArch = "x86_64";
+      objtype = "amd64";
+      buildDir = "x86_64";
+      xtaskArch = "x86-64";
+      archDir = "x86_64";
+    } else
+      throw "r9Image: unsupported arch '${a}' (want aarch64 or x86_64)";
+
+  pickBaseManifest = { ai, kernelProfile, baseManifest }:
+    if baseManifest != null then baseManifest
+    else if lib.hasSuffix "desktop" kernelProfile then "desktop-base"
+    else if ai.objtype == "arm64" then "bootfs"
+    else "chain";
+
+  kernelPackageNameFor = profile:
+    if profile == "virt" then "kernel-virt"
+    else if profile == "virtcpu" then "kernel-virt-cpu"
+    else if profile == "virtdesktop" then "kernel-virt-desktop-release"
+    else if profile == "q35" || profile == "q35shell"
+      || profile == "q35churnshell" then "kernel-x64"
+    else if profile == "q35desktop" then "kernel-q35-desktop-release"
+    else null;
+
+  # ---- configuration evaluation (Nix side) ---------------------------------
+  evalConfiguration = { configurationPath, ai, kernelProfile }:
+    let
+      evaluated = fleetLib.evalR9Node {
+        module = configurationPath;
+        arch = ai.nixArch;
+        extraModules = [ {
+          # The real publisher key is injected by the build script after
+          # pkg-publish; its value does not affect package selection.
+          mesh.join.rootCaPub = lib.mkForce
+            "0000000000000000000000000000000000000000000000000000000000000000";
+          system.arch = lib.mkForce ai.nixArch;
+          boot.kernelProfile = lib.mkForce kernelProfile;
+        } ];
+        specialArgs = {
+          pkgs = r9pkgs.pkgs;
+        };
+      };
+      spec = evaluated.spec;
+    in {
+      inherit spec;
+      closure = lib.sort builtins.lessThan (lib.unique (
+        (spec.environment.systemPackages or [ ])
+        ++ (spec.boot.initrd.packages or [ ])
+        ++ (spec.environment.sourceTrees or [ ])
+      ));
+      indexDevice = spec.boot.root.indexDevice or null;
+      fossilIndex = spec.services.fossil.indexPartition or null;
+    };
+
+  # ---- configuration import closure (staged with the image) ----------------
+  # The staged configuration is a wrapper that imports configuration.user.nix;
+  # relative `.nix` imports of the user module are copied alongside it.
+  importRegex = "(\\.{1,2}/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\\.nix)";
+  scanImports = text:
+    map builtins.head
+      (builtins.filter builtins.isList (builtins.split importRegex text));
+
+  normalizeRel = p:
+    let
+      parts = lib.splitString "/" p;
+      step = acc: part:
+        if part == "" || part == "." then acc
+        else if part == ".." then
+          if acc == [ ] then [ ] else lib.init acc
+        else acc ++ [ part ];
+    in builtins.concatStringsSep "/" (lib.foldl' step [ ] parts);
+
+  collectConfigFiles = configuration:
+    let
+      configurationPath =
+        if builtins.isPath configuration then configuration
+        else if builtins.isString configuration then builtins.toPath configuration
+        else throw "r9Image: configuration must be a path to a .nix module";
+      rootStageRel = "cfg/r9/configuration.user.nix";
+      walk = seen: originFile: stageRel: text:
+        let
+          tokens = lib.unique (scanImports text);
+          walkImport = token:
+            let
+              nextStageRel =
+                normalizeRel ((builtins.dirOf stageRel) + "/" + token);
+              originNext = builtins.toPath
+                ((builtins.dirOf (toString originFile)) + "/" + token);
+            in
+              if builtins.pathExists originNext
+                 && !(builtins.elem nextStageRel seen)
+              then walk (seen ++ [ nextStageRel ]) originNext nextStageRel
+                (builtins.readFile originNext)
+              else [ ];
+        in
+          [ { path = stageRel; content = text; } ]
+          ++ lib.concatMap walkImport tokens;
+      files = walk [ rootStageRel ] configurationPath rootStageRel
+        (builtins.readFile configurationPath);
+    in {
+      inherit configurationPath;
+      # Deduplicate by staged path (diamond imports).
+      files = lib.foldl'
+        (acc: f:
+          if lib.any (x: x.path == f.path) acc then acc else acc ++ [ f ])
+        [ ] files;
+    };
+
+  # ---- base manifests, lockfiles and vendoring -----------------------------
+  manifestData = { ai, manifestName }:
+    let
+      manifestPath =
+        root + "/xtask/manifests/${ai.objtype}/${manifestName}.toml";
+      exists = builtins.pathExists manifestPath;
+      manifest =
+        if exists then builtins.fromTOML (builtins.readFile manifestPath)
+        else { file = [ ]; };
+      entries = manifest.file or [ ];
+      rustEntries = lib.filter (f: (f.source or "") == "rust") entries;
+      programFromEntry = f:
+        let base = builtins.baseNameOf (f.from or ""); in
+        lib.removeSuffix ".elf" base;
+      programs = lib.unique (map programFromEntry rustEntries);
+      lockForEntry = f:
+        let
+          test = f.test or null;
+          prog = programFromEntry f;
+        in
+          if test == null then
+            root + "/sys/src/libstd_r9/examples/${prog}/Cargo.lock"
+          else if test == "upstream" then null
+          else
+            root + "/sys/src/libstd_r9/${test}/Cargo.lock";
+      lockFiles = lib.filter (x: x != null) (map lockForEntry rustEntries);
+    in {
+      inherit manifestPath exists manifest entries rustEntries programs
+        lockFiles;
+    };
+
+  lockHasSourcePackages = lf:
+    let lock = builtins.fromTOML (builtins.readFile lf); in
+    builtins.any (p: p ? source) (lock.package or [ ]);
+
+  lockFilesFor = candidates:
+    lib.unique (lib.filter
+      (lf: lf != null && builtins.pathExists lf && lockHasSourcePackages lf)
+      candidates);
+
+  toolchainLockFile = "${toolchain}/lib/rustlib/src/rust/library/Cargo.lock";
+
+  # One cargo vendor directory holding every crate of the given lockfiles.
+  # Same-name-version crates come from the same crates.io tarball.
+  mkVendor = name: lockFiles:
+    let
+      dirs = map (lockFile:
+        pkgs.rustPlatform.importCargoLock { inherit lockFile; }) lockFiles;
+    in
+    if lockFiles == [ ] then
+      pkgs.runCommand "cargo-vendor-${name}" { } ''
+        mkdir -p $out
+      ''
+    else
+      pkgs.runCommand "cargo-vendor-${name}" { } ''
+        set -euo pipefail
+        mkdir -p "$out"
+        for d in ${lib.concatMapStringsSep " " (d: lib.escapeShellArg "${d}") dirs}; do
+          for c in "$d"/*; do
+            [ -e "$c" ] || continue
+            b=$(basename "$c")
+            [ "$b" = "Cargo.lock" ] && continue
+            if [ ! -e "$out/$b" ]; then
+              ln -s "$c" "$out/$b"
+            fi
+          done
+        done
+      '';
+
+  cargoEnvSetup = vendor: ''
+    export SOURCE_DATE_EPOCH="''${SOURCE_DATE_EPOCH:-${fixedEpoch}}"
+    export CARGO_NET_OFFLINE=true
+    umask 022
+    mkdir -p .cargo
+    cat > .cargo/config.toml <<EOF
+    [source.crates-io]
+    replace-with = "vendored-sources"
+
+    [source.vendored-sources]
+    directory = "${vendor}"
+    EOF
+    # xtask's objcopy(): the toolchain's llvm-objcopy wins over a bare name.
+    _r9_objcopy=""
+    for _c in ${toolchain}/lib/rustlib/*/bin/llvm-objcopy; do
+      if [ -e "$_c" ]; then _r9_objcopy="$_c"; break; fi
+    done
+    export OBJCOPY="$_r9_objcopy"
+  '';
+
+  baseNative = [
+    toolchain
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.findutils
+    pkgs.gnused
+    pkgs.gnugrep
+    pkgs.gnutar
+    pkgs.diffutils
+  ];
+
+  # ---- host tools: r9-rebuild (host binary) and mkfossil -------------------
+  hostTools = pkgs.stdenv.mkDerivation {
+    pname = "r9-image-host-tools";
+    version = "0";
+    src = root;
+    nativeBuildInputs = baseNative;
+    dontFixup = true;
+    buildPhase = ''
+      runHook preBuild
+      set -euo pipefail
+      ${cargoEnvSetup (mkVendor "host-tools" (lockFilesFor [
+        (root + "/sys/src/libstd_r9/examples/r9-rebuild/Cargo.lock")
+        (root + "/tools/mkfossil/Cargo.lock")
+      ]))}
+      cargo build --locked --manifest-path tools/mkfossil/Cargo.toml
+      cargo build --locked \
+        --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+      install -m0755 tools/mkfossil/target/debug/mkfossil "$out/bin/mkfossil"
+      install -m0755 \
+        sys/src/libstd_r9/examples/r9-rebuild/target/debug/r9-rebuild \
+        "$out/bin/r9-rebuild"
+      runHook postInstall
+    '';
+  };
+
+  # ---- base tree derivation: assemble a manifest, capture stage + ELFs -----
+  baseTreeFor = { ai, manifestName }:
+    let
+      md = manifestData { inherit ai manifestName; };
+      vendorLocks = lockFilesFor (
+        [ (root + "/Cargo.lock") toolchainLockFile
+          (root + "/sys/src/libstd_r9/examples/r9-rebuild/Cargo.lock") ]
+        ++ md.lockFiles);
+      vendor = mkVendor "base-${ai.nixArch}-${manifestName}" vendorLocks;
+    in
+    if !md.exists then
+      throw
+        "r9Image: base manifest ${md.manifestPath} does not exist. \
+         The desktop base tree (xtask/manifests/<objtype>/desktop-base.toml) \
+         is T8.4.2/Track 1; until it lands pass baseManifest = \"bootfs\" or \
+         \"chain\" for a gate configuration."
+    else
+      pkgs.stdenv.mkDerivation {
+        pname = "r9-base-${manifestName}-${ai.objtype}";
+        version = "0";
+        src = root;
+        nativeBuildInputs = baseNative;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+          set -euo pipefail
+          ${cargoEnvSetup vendor}
+          cargo build --release --locked --package xtask --bin xtask
+          XTASK="$PWD/target/release/xtask"
+          "$XTASK" image --arch ${ai.xtaskArch} --image ${manifestName} \
+            --mkpaqfs ${mkpaqfs}/bin/mkpaqfs
+          "$XTASK" std --arch ${ai.xtaskArch} --program r9-rebuild
+          STAGE="target/images/${ai.archDir}/${manifestName}.stage"
+          [ -d "$STAGE" ] || {
+            echo "r9Image: base stage $STAGE was not produced" >&2
+            exit 1
+          }
+          find "$STAGE" -exec ${pkgs.coreutils}/bin/touch -h \
+            -d "@$SOURCE_DATE_EPOCH" {} +
+          mkdir -p "$out/elfs"
+          ${pkgs.gnutar}/bin/tar --numeric-owner --owner=0 --group=0 \
+            --sort=name --mtime="@$SOURCE_DATE_EPOCH" \
+            -cf "$out/stage.tar" -C "$STAGE" .
+          for f in target/std/${ai.archDir}/*.elf; do
+            [ -f "$f" ] || continue
+            cp "$f" "$out/elfs/$(basename "$f")"
+          done
+          runHook postBuild
+        '';
+      };
+
+  # ---- image parts: stage (unpacked root) + packed disk --------------------
+  mkParts = args:
+    let
+      configuration = args.configuration;
+      arch = args.arch;
+      kernelProfile = args.kernelProfile;
+      bootstrap = args.bootstrap or false;
+      baseManifest = args.baseManifest or null;
+      sizeMiB = args.sizeMiB or 1024;
+      budgetMiB = args.budgetMiB or 128;
+      indexMiB = args.indexMiB or 8;
+      signingSeed = args.signingSeed or defaultSigningSeed;
+      faultDeleteBlob = args._faultDeleteBlob or false;
+
+      ai = archInfo arch;
+      manifestName = pickBaseManifest { inherit ai kernelProfile baseManifest; };
+
+      configBundleInfo = collectConfigFiles configuration;
+      configurationPath = configBundleInfo.configurationPath;
+      configBundle = pkgs.writeText "r9-config-bundle.json"
+        (builtins.toJSON { files = configBundleInfo.files; });
+
+      eval = evalConfiguration { inherit configurationPath ai kernelProfile; };
+      closure = eval.closure;
+      indexDevice =
+        if eval.indexDevice != null then eval.indexDevice else eval.fossilIndex;
+      hasIndex = indexDevice != null;
+
+      md = manifestData { inherit ai manifestName; };
+      baseTree = baseTreeFor { inherit ai manifestName; };
+
+      closureCrates = lib.unique (lib.filter (x: x != null)
+        (map (name:
+          if builtins.hasAttr name r9pkgs.catalog
+          then r9pkgs.catalog.${name}.binary_crate
+          else null) closure));
+      cratesToBuild = lib.filter (c:
+        c != "r9-rebuild" && !(builtins.elem c md.programs)) closureCrates;
+      stageVendorLocks = lockFilesFor (
+        [ (root + "/Cargo.lock") ]
+        ++ (if cratesToBuild != [ ] then [ toolchainLockFile ] else [ ])
+        ++ map (c: root + "/sys/src/libstd_r9/examples/${c}/Cargo.lock")
+          cratesToBuild);
+      stageVendor = mkVendor "image-${ai.nixArch}-${manifestName}" stageVendorLocks;
+
+      closureCsv = lib.concatStringsSep "," closure;
+      closureGuard =
+        if closure == [ ] then
+          throw "r9Image: configuration package closure is empty"
+        else closureCsv;
+
+      stageNative = baseNative ++ [ pkgs.python3 ];
+
+      stageDrv = pkgs.stdenv.mkDerivation {
+        pname = "r9-image-stage-${ai.objtype}-${manifestName}";
+        version = "0";
+        src = root;
+        nativeBuildInputs = stageNative;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+          set -euo pipefail
+          ${cargoEnvSetup stageVendor}
+          mkdir -p stage
+          ${pkgs.gnutar}/bin/tar -xpf ${baseTree}/stage.tar -C stage
+          mkdir -p stage/cfg/r9/pkgs-store stage/cfg/r9/generations \
+            stage/adm stage/lib/face stage/sys/log stage/tmp stage/mnt/web \
+            stage/rc/bin stage/${ai.objtype}/bin
+          chmod 0755 stage stage/cfg stage/cfg/r9 stage/cfg/r9/pkgs-store \
+            stage/cfg/r9/generations stage/adm stage/lib stage/lib/face \
+            stage/sys stage/sys/log stage/tmp stage/mnt stage/mnt/web \
+            stage/rc stage/rc/bin stage/${ai.objtype} stage/${ai.objtype}/bin
+
+          # Stage the user configuration and its relative .nix imports.
+          ${pkgs.python3}/bin/python3 - ${configBundle} <<'PY'
+import json, os, sys
+with open(sys.argv[1]) as fh:
+    bundle = json.load(fh)
+for item in bundle["files"]:
+    dest = os.path.join("stage", item["path"])
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w") as out:
+        out.write(item["content"])
+    os.chmod(dest, 0o644)
+PY
+
+          # Launch base overlay (README.md section 2, correction 8).
+          cp xtask/fixtures/root/rc/launch-base/termrc stage/rc/bin/termrc
+          cp xtask/fixtures/root/rc/launch-base/cpurc stage/rc/bin/cpurc
+          cp xtask/fixtures/root/build/${ai.buildDir}/r9-bootstrap \
+            stage/rc/bin/r9-bootstrap
+          chmod 0755 stage/rc/bin/termrc stage/rc/bin/cpurc \
+            stage/rc/bin/r9-bootstrap
+          cp ${baseTree}/elfs/r9-rebuild.elf \
+            stage/${ai.objtype}/bin/r9-rebuild
+          chmod 0755 stage/${ai.objtype}/bin/r9-rebuild
+          if [ ! -e stage/adm/users ]; then
+            printf '0:glenda:secret:Glenda McGlashan:adm\n' > stage/adm/users
+            chmod 0644 stage/adm/users
+          fi
+
+          # Prebuilt ELFs (base tree + guest r9-rebuild) for pkg-publish.
+          mkdir -p elfs publish
+          for f in ${baseTree}/elfs/*.elf; do
+            [ -e "$f" ] || continue
+            ln -sfn "$f" "elfs/$(basename "$f")"
+          done
+
+          cargo build --release --locked --package xtask --bin xtask
+          XTASK="$PWD/target/release/xtask"
+          "$XTASK" pkg-publish --arch ${ai.xtaskArch} \
+            --only ${lib.escapeShellArg closureGuard} \
+            --out "$PWD/publish/pkgs.idx" \
+            --venti-dir "$PWD/publish/pkgs-store" \
+            --signing-seed ${signingSeed} \
+            --elf-dir "$PWD/elfs" > publish/publish.log 2>&1 || {
+              ${pkgs.coreutils}/bin/tail -80 publish/publish.log >&2
+              exit 1
+            }
+          PUB=$(${pkgs.gnused}/bin/sed -n \
+            's/.*pubkey=\([0-9a-f]\{64\}\).*/\1/p' publish/publish.log \
+            | ${pkgs.coreutils}/bin/tail -1)
+          if [ -z "$PUB" ]; then
+            cat publish/publish.log >&2
+            echo "r9Image: pkg-publish printed no pubkey" >&2
+            exit 1
+          fi
+
+          cp publish/pkgs.idx stage/cfg/r9/pkgs.idx
+          chmod 0644 stage/cfg/r9/pkgs.idx
+          for f in publish/pkgs-store/*; do
+            if [ -f "$f" ]; then
+              cp "$f" "stage/cfg/r9/pkgs-store/$(basename "$f")"
+              chmod 0644 "stage/cfg/r9/pkgs-store/$(basename "$f")"
+            fi
+          done
+
+          # Wrapper configuration with the publisher pubkey injected.
+          cat > stage/cfg/r9/configuration.nix <<EOF
+{ config, lib, pkgs, ... }:
+{
+  imports = [ ./configuration.user.nix ];
+  mesh.join.rootCaPub = lib.mkForce "$PUB";
+  system.arch = lib.mkForce "${ai.nixArch}";
+  boot.kernelProfile = lib.mkForce "${kernelProfile}";
+}
+EOF
+          chmod 0644 stage/cfg/r9/configuration.nix
+
+          if [ ${if faultDeleteBlob then "1" else "0"} = "1" ]; then
+            rm -f stage/cfg/r9/pkgs-store/*
+          fi
+
+          # Build-time contract assertion: realize/validate with host
+          # r9-rebuild.  bootstrap images validate against a scratch root so
+          # the shipped stage has no generation; missing blobs fail here.
+          if [ ${if bootstrap then "1" else "0"} = "1" ]; then
+            rm -rf validate
+            mkdir -p validate/cfg/r9
+            cp stage/cfg/r9/pkgs.idx validate/cfg/r9/pkgs.idx
+            cp -a stage/cfg/r9/pkgs-store validate/cfg/r9/pkgs-store
+            ${hostTools}/bin/r9-rebuild install \
+              --config "$PWD/stage/cfg/r9/configuration.nix" \
+              --root "$PWD/validate" --yes --arch ${ai.nixArch}
+            rm -rf validate
+          else
+            ${hostTools}/bin/r9-rebuild install \
+              --config "$PWD/stage/cfg/r9/configuration.nix" \
+              --root "$PWD/stage" --yes --arch ${ai.nixArch}
+          fi
+
+          find stage -exec ${pkgs.coreutils}/bin/touch -h \
+            -d "@$SOURCE_DATE_EPOCH" {} +
+          mkdir -p "$out"
+          ${pkgs.gnutar}/bin/tar --numeric-owner --owner=0 --group=0 \
+            --sort=name --mtime="@$SOURCE_DATE_EPOCH" \
+            -cf "$out/stage.tar" -C stage .
+          printf '%s\n' "$PUB" > "$out/pubkey"
+          runHook postBuild
+        '';
+      };
+
+      packNative = [ pkgs.bash pkgs.coreutils pkgs.gnutar ];
+      archiveSize = toString sizeMiB;
+      budget = toString budgetMiB;
+      indexSize = toString indexMiB;
+
+      imageDrv = pkgs.stdenv.mkDerivation {
+        pname = "r9-image-${ai.objtype}-${manifestName}";
+        version = "0";
+        dontUnpack = true;
+        nativeBuildInputs = packNative;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+          set -euo pipefail
+          umask 022
+          mkdir -p stage "$out"
+          ${pkgs.gnutar}/bin/tar -xpf ${stageDrv}/stage.tar -C stage
+          if [ ${if hasIndex then "1" else "0"} = "1" ]; then
+            ${hostTools}/bin/mkfossil --from "$PWD/stage" \
+              --out "$out/root.img" --size-mib ${archiveSize} \
+              --budget-mib ${budget} \
+              --index-out "$out/index.img" --index-mib ${indexSize} --verify
+          else
+            ${hostTools}/bin/mkfossil --from "$PWD/stage" \
+              --out "$out/root.img" --size-mib ${archiveSize} \
+              --budget-mib ${budget} --verify
+          fi
+          PUB=$(cat ${stageDrv}/pubkey)
+          cat > "$out/meta.json" <<EOF
+          {
+            "arch": ${builtins.toJSON ai.nixArch},
+            "nixArch": ${builtins.toJSON ai.nixArch},
+            "objtype": ${builtins.toJSON ai.objtype},
+            "kernelProfile": ${builtins.toJSON kernelProfile},
+            "bootstrap": ${if bootstrap then "true" else "false"},
+            "baseManifest": ${builtins.toJSON manifestName},
+            "rootImage": "root.img",
+            "indexImage": ${if hasIndex then "\"index.img\"" else "null"},
+            "indexDevice": ${if indexDevice == null then "null" else builtins.toJSON indexDevice},
+            "indexMiB": ${if hasIndex then indexSize else "null"},
+            "sizeMiB": ${archiveSize},
+            "budgetMiB": ${budget},
+            "closure": ${builtins.toJSON closure},
+            "pubkey": "$PUB"
+          }
+          EOF
+          runHook postBuild
+        '';
+        passthru = {
+          inherit (ai) nixArch objtype buildDir;
+          arch = ai.nixArch;
+          inherit kernelProfile bootstrap closure hasIndex indexDevice;
+          baseManifest = manifestName;
+          rootImage = "root.img";
+          indexImage = if hasIndex then "index.img" else null;
+          metaFile = "meta.json";
+          signingSeed = signingSeed;
+          kernelPackageName = kernelPackageNameFor kernelProfile;
+        };
+      };
+    in {
+      inherit stageDrv imageDrv ai manifestName closure indexDevice hasIndex;
+      stage = stageDrv;
+      image = imageDrv;
+    };
+
+  build = args: (mkParts args).image;
+
+  # ---- pins ----------------------------------------------------------------
+  singleConfigText = ''
+    { config, lib, pkgs, ... }:
+    {
+      networking = { sysname = "pin01"; domain = "glenda.r9"; };
+      mesh.join.enable = true;
+      boot.initrd.packages = [ "boot" ];
+      environment.systemPackages = [ "boot" ];
+      system.stateVersion = "2026.12";
+    }
+  '';
+  singleConfig = builtins.toFile "r9-image-pin-single.nix" singleConfigText;
+
+  mkSinglePackagePin = { arch, kernelProfile }:
+    let
+      args = {
+        configuration = singleConfig;
+        inherit arch kernelProfile;
+      };
+      parts = mkParts args;
+      ai = parts.ai;
+    in
+    pkgs.runCommand "r9-image-pin-single-${ai.nixArch}" {
+      nativeBuildInputs = [
+        pkgs.bash pkgs.coreutils pkgs.gnutar pkgs.gnugrep pkgs.gnused
+        pkgs.diffutils pkgs.findutils
+      ];
+    } ''
+      set -euo pipefail
+      mkdir stage
+      ${pkgs.gnutar}/bin/tar -xpf ${parts.stage}/stage.tar -C stage
+
+      test -s ${parts.image}/root.img
+      test -s ${parts.image}/meta.json
+      ${pkgs.gnugrep}/bin/grep -q '"arch": "${ai.nixArch}"' ${parts.image}/meta.json
+      ${pkgs.gnugrep}/bin/grep -q '"baseManifest": "${parts.manifestName}"' ${parts.image}/meta.json
+
+      test -f stage/cfg/r9/configuration.nix
+      test -f stage/cfg/r9/configuration.user.nix
+      test -f stage/cfg/r9/pkgs.idx
+      ${pkgs.gnugrep}/bin/grep -Eq \
+        'mesh\.join\.rootCaPub = lib\.mkForce "[0-9a-f]{64}"' \
+        stage/cfg/r9/configuration.nix
+      ! ${pkgs.gnugrep}/bin/grep -q \
+        '0000000000000000000000000000000000000000000000000000000000000000' \
+        stage/cfg/r9/configuration.nix
+      ${pkgs.gnugrep}/bin/grep -q \
+        'system\.arch = lib\.mkForce "${ai.nixArch}"' \
+        stage/cfg/r9/configuration.nix
+      ${pkgs.gnugrep}/bin/grep -q \
+        'boot\.kernelProfile = lib\.mkForce "${kernelProfile}"' \
+        stage/cfg/r9/configuration.nix
+
+      SCORE=$(${pkgs.gnugrep}/bin/grep -E $'^pkg\tboot\t' \
+        stage/cfg/r9/pkgs.idx | ${pkgs.coreutils}/bin/cut -f4)
+      test -n "$SCORE"
+      test -s "stage/cfg/r9/pkgs-store/$SCORE"
+      test -f "stage/cfg/r9/generations/gen-0001/sw/${ai.objtype}/bin/boot"
+      cmp "stage/cfg/r9/generations/gen-0001/sw/${ai.objtype}/bin/boot" \
+        "stage/cfg/r9/pkgs-store/$SCORE"
+      ${pkgs.gnugrep}/bin/grep -qx gen-0001 stage/cfg/r9/current
+      ${pkgs.gnugrep}/bin/grep -q "boot 0.1.0 $SCORE" \
+        stage/cfg/r9/generations/gen-0001/pkgs.lock
+
+      for f in \
+        ${ai.objtype}/init \
+        ${ai.objtype}/bin/rc \
+        ${ai.objtype}/bin/r9-rebuild \
+        ${ai.objtype}/bin/bind \
+        ${ai.objtype}/bin/cat \
+        ${ai.objtype}/bin/test \
+        rc/lib/rcmain \
+        lib/namespace \
+        adm/timezone/local \
+        adm/users \
+        rc/bin/r9-bootstrap \
+        rc/bin/termrc \
+        rc/bin/cpurc; do
+        test -f "stage/$f"
+      done
+      test -x "stage/${ai.objtype}/init"
+      test -x "stage/${ai.objtype}/bin/r9-rebuild"
+      test -x stage/rc/bin/r9-bootstrap
+      ${pkgs.gnugrep}/bin/grep -q 'r9-rebuild boot-activate' \
+        stage/rc/bin/termrc
+      touch $out
+    '';
+
+  mkBootstrapPin = { arch, kernelProfile }:
+    let
+      args = {
+        configuration = singleConfig;
+        inherit arch kernelProfile;
+        bootstrap = true;
+      };
+      parts = mkParts args;
+      ai = parts.ai;
+    in
+    pkgs.runCommand "r9-image-pin-bootstrap-${ai.nixArch}" {
+      nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.gnutar pkgs.gnugrep ];
+    } ''
+      set -euo pipefail
+      mkdir stage
+      ${pkgs.gnutar}/bin/tar -xpf ${parts.stage}/stage.tar -C stage
+      test -f stage/cfg/r9/configuration.nix
+      test -f stage/cfg/r9/pkgs.idx
+      test ! -e stage/cfg/r9/current
+      test ! -e stage/cfg/r9/generations/gen-0001
+      test -s ${parts.image}/root.img
+      ${pkgs.gnugrep}/bin/grep -q '"bootstrap": true' ${parts.image}/meta.json
+      ${pkgs.gnugrep}/bin/grep -Eq \
+        'mesh\.join\.rootCaPub = lib\.mkForce "[0-9a-f]{64}"' \
+        stage/cfg/r9/configuration.nix
+      touch $out
+    '';
+
 in
 {
   __functor = _self: build;
   inherit build;
 
   pins = {
-    singlePackageAarch64 = build {
-      configuration = builtins.toFile "r9-pin-single-aarch64.nix" ''
-        { config, lib, pkgs, ... }:
-        {
-          networking = { sysname = "pin01"; domain = "glenda.r9"; };
-          mesh.join.enable = true;
-          boot.initrd.packages = [ "boot" ];
-          environment.systemPackages = [ "boot" ];
-          system.stateVersion = "2026.12";
-        }
-      '';
-      arch = "aarch64";
-      kernelProfile = "virt";
-    };
-    singlePackageX86_64 = build {
-      configuration = builtins.toFile "r9-pin-single-x86_64.nix" ''
-        { config, lib, pkgs, ... }:
-        {
-          networking = { sysname = "pin01"; domain = "glenda.r9"; };
-          mesh.join.enable = true;
-          boot.initrd.packages = [ "boot" ];
-          environment.systemPackages = [ "boot" ];
-          system.stateVersion = "2026.12";
-        }
-      '';
-      arch = "x86_64";
-      kernelProfile = "q35";
-    };
-    missingBlobAarch64 = build {
-      configuration = builtins.toFile "r9-pin-missing-blob.nix" ''
-        { config, lib, pkgs, ... }:
-        {
-          networking = { sysname = "pin01"; domain = "glenda.r9"; };
-          mesh.join.enable = true;
-          boot.initrd.packages = [ "boot" ];
-          environment.systemPackages = [ "boot" ];
-          system.stateVersion = "2026.12";
-        }
-      '';
+    singlePackageAarch64 =
+      mkSinglePackagePin { arch = "aarch64"; kernelProfile = "virt"; };
+    singlePackageX86_64 =
+      mkSinglePackagePin { arch = "x86_64"; kernelProfile = "q35"; };
+    bootstrapAarch64 =
+      mkBootstrapPin { arch = "aarch64"; kernelProfile = "virt"; };
+    # Expected to fail: exercises the build-time closure/blob assertion.
+    missingBlobAarch64 = (mkParts {
+      configuration = singleConfig;
       arch = "aarch64";
       kernelProfile = "virt";
       _faultDeleteBlob = true;
-    };
+    }).image;
   };
 }
