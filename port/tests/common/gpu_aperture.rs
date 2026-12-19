@@ -3,7 +3,8 @@
 //! The mock's device half of `RESOURCE_MAP_BLOB` / `RESOURCE_UNMAP_BLOB`:
 //! a byte store the size of the aperture, the resource → range table the
 //! device keeps, and the rule QEMU's fixed mapping enforces on this host
-//! (a resource maps once; an unmap clears its range at once).
+//! (a resource maps once; an unmap clears its range at once).  A
+//! [`SimScanout`] beside it is the 2D scanout's backing.
 
 // A shared fixture: each test binary uses a different subset of these helpers.
 #![allow(dead_code)]
@@ -11,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use port::Result;
-use port::devgpu::BlobMap;
+use port::devgpu::{BlobMap, GpuRect};
 
 /// The `map_info` the device answers a map of a staging blob with:
 /// `VIRTIO_GPU_MAP_CACHE_CACHED` (virglrenderer 1.3.0's
@@ -113,6 +114,46 @@ impl SimAperture {
     pub fn read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
         let start = self.span(resource_id, at, out.len() as u64)?;
         out.copy_from_slice(&self.mem[start..start + out.len()]);
+        Ok(())
+    }
+}
+
+/// A simulated 2D scanout for the same mocks: the backing the device
+/// reads by DMA, and the rectangles the kernel handed to the display.
+#[derive(Debug, Default)]
+pub struct SimScanout {
+    pub width: u32,
+    pub height: u32,
+    pub mem: Vec<u8>,
+    /// The rectangles shown, in order.
+    pub shows: Vec<GpuRect>,
+}
+
+impl SimScanout {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            mem: vec![0u8; width as usize * height as usize * 4],
+            shows: Vec::new(),
+        }
+    }
+
+    pub fn store(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<()> {
+        let at = port::devgpu::scanout_row_offset(self.width, self.mem.len(), x, y, bytes.len())?;
+        self.mem[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn load(&self, x: u32, y: u32, out: &mut [u8]) -> Result<()> {
+        let at = port::devgpu::scanout_row_offset(self.width, self.mem.len(), x, y, out.len())?;
+        out.copy_from_slice(&self.mem[at..at + out.len()]);
+        Ok(())
+    }
+
+    pub fn show(&mut self, rect: GpuRect) -> Result<()> {
+        port::devgpu::scanout_rect_offset(self.width, self.height, self.mem.len(), rect)?;
+        self.shows.push(rect);
         Ok(())
     }
 }

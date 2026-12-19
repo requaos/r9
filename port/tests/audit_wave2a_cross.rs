@@ -10,7 +10,7 @@ use gpu_aperture::SimAperture;
 use port::Result;
 use port::attach::{RingHooks, SharedId, set_ring_hooks_for_test};
 use port::dat::{Chan, ORDWR, OREAD, QTDIR, QTFILE, Qid};
-use port::devgpu::{BlobMap, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES};
+use port::devgpu::{BlobMap, CapsetInfo, GpuBackend, GpuDevice, REQUIRED_FEATURES};
 use port::devvirtioport::{
     MockVirtioPortBackend, VIRTIO_CONSOLE_DEVICE_ADD, VIRTIO_CONSOLE_DEVICE_READY,
     VIRTIO_CONSOLE_PORT_OPEN, VirtioPortDevice,
@@ -70,16 +70,6 @@ impl GpuBackend for MiniGpu {
     }
     fn fence_completed(&mut self, _ctx_id: u32, _fence_id: u64) -> Result<bool> {
         Ok(true)
-    }
-    fn host_blit(
-        &mut self,
-        _ctx: u32,
-        _src: u32,
-        _dst: u32,
-        _sr: GpuRect,
-        _dr: GpuRect,
-    ) -> Result<()> {
-        Ok(())
     }
 }
 

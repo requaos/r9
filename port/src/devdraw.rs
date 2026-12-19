@@ -10,8 +10,9 @@
 //! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` that
 //! reduces to a copy (opaque mask, non-replicated source, S or an opaque
 //! SoverD) names two images that both have a host resource and a
-//! [`HostBlit`] hook is installed, the core dispatches the copy to host
-//! VRAM and touches no CPU pixels.  Otherwise the draw runs through the
+//! [`HostBlit`] hook is installed, the core hands the copy to the hook —
+//! live, the readback that draws the source's bytes into the scanout —
+//! and touches no image pixels.  Otherwise the draw runs through the
 //! pure-safe software port of libmemdraw `memimagedraw` in this file.
 //! `bind_gpu_resource` is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
 //!
@@ -535,16 +536,23 @@ fn draw_err<T>(r: DrawResult<T>) -> Result<T> {
     r.map_err(DrawError::message)
 }
 
-/// The host-blit command sent to the backend.
+/// The host-blit command sent to the hook: the clipped rectangle of the
+/// source image, in its own coordinates, and the destination point.
+/// `src_stride` is the source image's bytes to a row and `src_origin` its
+/// top-left pixel: the image's pixels lie in its resource from offset 0,
+/// a row at a time (four bytes to a pixel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitCmd {
     pub src_res: u32,
     pub dst_res: u32,
     pub src_rect: Rect,
     pub dst_point: Point,
+    pub src_stride: u32,
+    pub src_origin: Point,
 }
 
-/// The host VRAM copy seam: a zero-CPU-copy `memdraw` replacement.
+/// The host copy seam: a `memdraw` replacement that touches no image
+/// pixels.
 pub trait HostBlit {
     fn blit(&mut self, cmd: &BlitCmd) -> Result<()>;
 }
@@ -1982,8 +1990,8 @@ impl DrawDevice {
         };
 
         // An opaque mask and a non-replicated source that S or an opaque
-        // SoverD reduces to a copy stay in host VRAM (memoptdraw's memmove
-        // case, draw.c:2222-2224).  No CPU pixel is read or written here.
+        // SoverD reduces to a copy goes to the hook (memoptdraw's memmove
+        // case, draw.c:2222-2224).  No image pixel is read or written here.
         let copy =
             full_mask && !src.repl && (op == OP_S || (op == OP_SOVERD && !src.format.has(CALPHA)));
         if copy
@@ -1996,7 +2004,15 @@ impl DrawDevice {
                 clip.sp.x.saturating_add(clip.r.dx()),
                 clip.sp.y.saturating_add(clip.r.dy()),
             );
-            hook.blit(&BlitCmd { src_res, dst_res, src_rect, dst_point: clip.r.min })?;
+            let cmd = BlitCmd {
+                src_res,
+                dst_res,
+                src_rect,
+                dst_point: clip.r.min,
+                src_stride: src.rect.dx().max(0) as u32 * 4,
+                src_origin: src.rect.min,
+            };
+            hook.blit(&cmd)?;
             let client = self.client_mut_or(client_id)?;
             client.push_dirty(dst_id, clip.r);
             if let Some((owner_id, owner_rect)) = self.composite_link(client_id, dst_id)
@@ -4717,6 +4733,8 @@ mod composite_tests {
         f.dev.write(&mut f.child_data, &[b'O', OP_S], 0).expect("op S");
         f.dev.write(&mut f.child_data, &draw(5, 2, r), 0).expect("blit");
         assert_eq!(calls.borrow().len(), 1);
+        // The source image travels with the command: its stride and its top-left pixel.
+        assert_eq!((calls.borrow()[0].src_stride, calls.borrow()[0].src_origin), (48 * 4, WIN.min));
         assert_eq!(f.dev.client(f.owner).expect("owner").pixel(1, 5, 5), Some(BLACK));
         assert_eq!(drain(&mut f.dev, &mut damage), [r]);
     }

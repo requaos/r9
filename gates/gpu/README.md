@@ -72,6 +72,14 @@ bytes intact.  The kernel runs it at every boot check on a Venus device
 that has an aperture and prints a `FAIL` or a `skipped` line instead; the
 gate takes only the `ok`.
 
+One more, for the readback (plan 14-02, task T3): `devgpu: readback
+selftest ok (…)` is the kernel's own proof of the path a Venus stream's
+pixels take to the display — one host-mappable blob holding two patterns,
+three rectangles of it drawn through the aperture into the 2D scanout
+(`TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH` of each), and each read back
+from the scanout's backing.  It runs at the same boot check, last, and
+leaves its patterns on the display; the gate takes only the `ok`.
+
 What the leg does not yet carry is the `GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
 `#G/<ctx>/cmd` (Venus `vkCmdDraw` of three vertices into the bound
 window resource) whose fence retires and whose pixels appear in the rio

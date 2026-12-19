@@ -12,7 +12,7 @@ use std::rc::Rc;
 #[path = "common/gpu_aperture.rs"]
 mod gpu_aperture;
 
-use gpu_aperture::SimAperture;
+use gpu_aperture::{SimAperture, SimScanout};
 use port::Result;
 use port::dat::{ORDWR, OREAD, OWRITE, Qid};
 use port::devgpu::{
@@ -40,7 +40,8 @@ struct MockState {
     fence_last: BTreeMap<u32, u64>,
     completed: BTreeSet<(u32, u64)>,
     auto_complete: bool,
-    blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
+    /// The device's 2D scanout: what the readback lays in, and what was shown.
+    scanout: SimScanout,
     /// The device's host memory aperture (1 MiB: no test fills it).
     aperture: SimAperture,
 }
@@ -51,6 +52,7 @@ impl MockState {
             features,
             capsets: vec![CapsetInfo { index: 0, capset_id: 4, max_version: 1, max_size: 0x1000 }],
             auto_complete: true,
+            scanout: SimScanout::new(256, 256),
             aperture: SimAperture::new(1 << 20),
             ..Self::default()
         }
@@ -167,18 +169,21 @@ impl GpuBackend for MockGpu {
         self.state.borrow_mut().aperture.read(resource_id, at, out)
     }
 
-    fn host_blit(
-        &mut self,
-        ctx_id: u32,
-        src: u32,
-        dst: u32,
-        src_rect: GpuRect,
-        dst_rect: GpuRect,
-    ) -> Result<()> {
-        assert!(self.state.borrow().contexts[&ctx_id].contains(&src));
-        assert!(self.state.borrow().contexts[&ctx_id].contains(&dst));
-        self.state.borrow_mut().blits.push((ctx_id, src, dst, src_rect, dst_rect));
-        Ok(())
+    fn scanout_size(&self) -> Option<(u32, u32)> {
+        let scanout = &self.state.borrow().scanout;
+        (scanout.width != 0 && scanout.height != 0).then_some((scanout.width, scanout.height))
+    }
+
+    fn scanout_store(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().scanout.store(x, y, bytes)
+    }
+
+    fn scanout_load(&mut self, x: u32, y: u32, out: &mut [u8]) -> Result<()> {
+        self.state.borrow().scanout.load(x, y, out)
+    }
+
+    fn scanout_show(&mut self, rect: GpuRect) -> Result<()> {
+        self.state.borrow_mut().scanout.show(rect)
     }
 }
 
@@ -375,11 +380,17 @@ fn contexts_cannot_touch_each_others_resources() {
     );
     assert!(dev.submit_for_resource(ctx_b, res_a, &bytes).is_err(), "and the reverse");
     assert!(dev.free_blob(ctx_a, res_b).is_err(), "ctx A cannot unref ctx B's resource");
-    assert!(dev.free_blob(ctx_b, res_b).is_ok());
 
+    // `blit <blob> <x> <y> <w> <h> <scanout-x> <scanout-y> <stride>`: A's
+    // ctl cannot read B's blob back, and nothing is drawn.
     let mut ctl_a = open_node(&mut dev, ctx_a, b"ctl", ORDWR);
-    let blit = format!("blit {res_b} {res_a} 0 0 1 1 0 0 1 1\n");
-    assert!(dev.write(&mut ctl_a, blit.as_bytes(), 0).is_err(), "cross-context blit");
+    let blit = format!("blit {res_b} 0 0 1 1 0 0 4\n");
+    assert_eq!(
+        dev.write(&mut ctl_a, blit.as_bytes(), 0).unwrap_err(),
+        "devgpu: resource is not owned by this context",
+        "cross-context readback"
+    );
+    assert!(dev.free_blob(ctx_b, res_b).is_ok());
 }
 
 #[test]
@@ -698,4 +709,228 @@ fn closing_a_context_releases_its_blobs_ranges() {
     let c = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, None).expect("C");
     assert_eq!(c.map.unwrap().offset, 8192);
     drop(clone_b);
+}
+
+// -- the readback (plan 14-02, T3) -----------------------------------------
+
+/// One pixel of the mock's scanout.
+fn scanout_pixel(state: &MockState, x: u32, y: u32) -> [u8; 4] {
+    let at = (y as usize * state.scanout.width as usize + x as usize) * 4;
+    state.scanout.mem[at..at + 4].try_into().expect("a pixel")
+}
+
+/// A 32x64 image, four bytes to a pixel: the pixel at (x, y) is `y << 8 | x`.
+fn readback_image() -> Vec<u8> {
+    let mut image = vec![0u8; 128 * 64];
+    for y in 0..64u32 {
+        for x in 0..32u32 {
+            let at = (y * 128 + x * 4) as usize;
+            image[at..at + 4].copy_from_slice(&((y << 8) | x).to_le_bytes());
+        }
+    }
+    image
+}
+
+#[test]
+fn ctl_blit_reads_a_mapped_blobs_rectangle_into_the_scanout() {
+    let (mut dev, state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let blob = dev.alloc_blob(ctx, 8192, BlobUsage::HostMappableStaging, None).expect("blob");
+    dev.blob_store(ctx, blob.gpu_res_id, 0, &readback_image()).expect("store");
+    let mut ctl = open_node(&mut dev, ctx, b"ctl", ORDWR);
+
+    // `blit <blob> <x> <y> <w> <h> <scanout-x> <scanout-y> <stride>`
+    dev.write(&mut ctl, format!("blit {} 4 8 16 32 100 50 128\n", blob.gpu_res_id).as_bytes(), 0)
+        .expect("readback");
+
+    let state = state.borrow();
+    assert_eq!(state.scanout.shows, [GpuRect::new(100, 50, 16, 32)], "the rectangle was shown");
+    // Row by row against the image the test wrote.
+    let image = readback_image();
+    for y in 0..32u32 {
+        for x in 0..16u32 {
+            let at = ((8 + y) * 128 + (4 + x) * 4) as usize;
+            assert_eq!(
+                scanout_pixel(&state, 100 + x, 50 + y)[..],
+                image[at..at + 4],
+                "at +{x}+{y}"
+            );
+        }
+    }
+    // Nothing outside the rectangle.
+    assert_eq!(scanout_pixel(&state, 99, 50), [0; 4]);
+    assert_eq!(scanout_pixel(&state, 116, 50), [0; 4]);
+    assert_eq!(scanout_pixel(&state, 100, 82), [0; 4]);
+}
+
+#[test]
+fn ctl_blit_refuses_what_it_must_before_the_scanout_is_touched() {
+    let (mut dev, state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let (other, _other_clone) = open_clone(&mut dev);
+    let foreign =
+        dev.alloc_blob(other, 8192, BlobUsage::HostMappableStaging, None).expect("B").gpu_res_id;
+    let blob = dev.alloc_blob(ctx, 8192, BlobUsage::HostMappableStaging, None).expect("A");
+    let target =
+        dev.alloc_blob(ctx, 8192, BlobUsage::DeviceRenderTarget, None).expect("target").gpu_res_id;
+    let mut ctl = open_node(&mut dev, ctx, b"ctl", ORDWR);
+
+    fn refused<B: GpuBackend>(
+        dev: &mut GpuDevice<B>,
+        ctl: &mut port::dat::Chan,
+        text: String,
+        why: &str,
+    ) {
+        assert_eq!(dev.write(ctl, text.as_bytes(), 0).unwrap_err(), why, "{text}");
+    }
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {foreign} 0 0 1 1 0 0 4\n"),
+        "devgpu: resource is not owned by this context",
+    );
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {target} 0 0 1 1 0 0 4\n"),
+        "devgpu: the blob is not mapped",
+    );
+    // Nine numbers is not eight.
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {} 0 0 1 1 0 0 4 4\n", blob.gpu_res_id),
+        "devgpu: blit takes eight decimal arguments",
+    );
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {} 0 0 0 1 0 0 4\n", blob.gpu_res_id),
+        "devgpu: empty readback rectangle",
+    );
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {} 0 0 8 1 0 0 16\n", blob.gpu_res_id),
+        "devgpu: the stride is narrower than the rectangle",
+    );
+    // Wider than its stride.
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {} 0 0 33 1 0 0 128\n", blob.gpu_res_id),
+        "devgpu: the stride is narrower than the rectangle",
+    );
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {} 0 64 1 1 0 0 128\n", blob.gpu_res_id),
+        "devgpu: the rectangle is outside the blob",
+    );
+
+    // Unmapped, the same blob is refused too.
+    dev.unmap_blob(ctx, blob.gpu_res_id).expect("unmap");
+    refused(
+        &mut dev,
+        &mut ctl,
+        format!("blit {} 0 0 1 1 0 0 4\n", blob.gpu_res_id),
+        "devgpu: the blob is not mapped",
+    );
+
+    let state = state.borrow();
+    assert!(state.scanout.shows.is_empty(), "nothing was shown");
+    assert!(state.scanout.mem.iter().all(|&byte| byte == 0), "nothing was laid in");
+}
+
+#[test]
+fn a_readback_is_clipped_to_the_scanout() {
+    let (mut dev, state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let blob = dev.alloc_blob(ctx, 8192, BlobUsage::HostMappableStaging, None).expect("blob");
+    dev.blob_store(ctx, blob.gpu_res_id, 0, &readback_image()).expect("store");
+    let mut ctl = open_node(&mut dev, ctx, b"ctl", ORDWR);
+
+    // A 16x16 rectangle at (250, 250) of the 256x256 scanout: the last 6x6.
+    dev.write(&mut ctl, format!("blit {} 0 0 16 16 250 250 128\n", blob.gpu_res_id).as_bytes(), 0)
+        .expect("readback");
+    {
+        let state = state.borrow();
+        assert_eq!(state.scanout.shows, [GpuRect::new(250, 250, 6, 6)]);
+        assert_eq!(scanout_pixel(&state, 250, 250), [0u8; 4], "the image's (0, 0) is 0");
+        assert_eq!(scanout_pixel(&state, 255, 255), (5u32 << 8 | 5).to_le_bytes());
+    }
+
+    // Past the right edge there is nothing to show, and nothing is laid in.
+    let before = state.borrow().scanout.mem.clone();
+    dev.write(&mut ctl, format!("blit {} 0 0 16 16 300 0 128\n", blob.gpu_res_id).as_bytes(), 0)
+        .expect("readback");
+    let state = state.borrow();
+    assert_eq!(state.scanout.shows.len(), 1, "no second show");
+    assert_eq!(state.scanout.mem, before);
+}
+
+#[test]
+fn mapped_blob_len_knows_only_a_mapped_blob() {
+    let (mut dev, _state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let blob = dev.alloc_blob(ctx, 8192, BlobUsage::HostMappableStaging, None).expect("blob");
+    let target = dev.alloc_blob(ctx, 8192, BlobUsage::DeviceRenderTarget, None).expect("target");
+    assert_eq!(dev.mapped_blob_len(blob.gpu_res_id), Some(8192));
+    assert_eq!(dev.mapped_blob_len(target.gpu_res_id), None);
+    assert_eq!(dev.mapped_blob_len(9999), None);
+    dev.unmap_blob(ctx, blob.gpu_res_id).expect("unmap");
+    assert_eq!(dev.mapped_blob_len(blob.gpu_res_id), None);
+}
+
+#[test]
+fn the_readback_selftest_draws_three_rectangles_and_frees_its_blob() {
+    let (mut dev, state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let seen = dev.readback_selftest(ctx).expect("the selftest");
+    assert_eq!((seen.image, seen.blob_bytes), ((128, 128), 65536));
+    assert_eq!(
+        seen.draws,
+        [
+            devgpu::ReadbackDraw { src: GpuRect::new(0, 0, 64, 64), dst: (16, 16) },
+            devgpu::ReadbackDraw { src: GpuRect::new(64, 64, 64, 64), dst: (80, 80) },
+            devgpu::ReadbackDraw { src: GpuRect::new(96, 96, 32, 16), dst: (144, 144) },
+        ]
+    );
+    assert_eq!(dev.owned_resources(ctx), Some(Vec::new()), "the blob is freed");
+    let state = state.borrow();
+    assert!(state.aperture.maps.is_empty(), "and out of the aperture");
+    assert_eq!(
+        state.scanout.shows.iter().map(|r| (r.x, r.y, r.width, r.height)).collect::<Vec<_>>(),
+        [(16, 16, 64, 64), (80, 80, 64, 64), (144, 144, 32, 16)],
+        "three rectangles shown, in order"
+    );
+    // The patterns, where they were drawn: each with its coordinate's low
+    // nibble in the word's green byte — A its column, B its row over 0xF0.
+    assert_eq!(scanout_pixel(&state, 16, 16), 0xFF00_00FFu32.to_le_bytes());
+    assert_eq!(scanout_pixel(&state, 16 + 9, 16), (0xFF00_00FFu32 | (9 << 16)).to_le_bytes());
+    assert_eq!(scanout_pixel(&state, 80 + 10, 80 + 3), (0xFFF0_00FFu32 | (3 << 16)).to_le_bytes());
+    // B's first pixel: row 96, whose low nibble is 0.
+    assert_eq!(scanout_pixel(&state, 144, 144), 0xFFF0_00FFu32.to_le_bytes());
+    // B's last pixel: row 111, whose low nibble is 0xF.
+    assert_eq!(
+        scanout_pixel(&state, 144 + 31, 144 + 15),
+        (0xFFF0_00FFu32 | (0xF << 16)).to_le_bytes()
+    );
+    // And clear where nothing was drawn.
+    assert_eq!(scanout_pixel(&state, 0, 0), [0u8; 4]);
+    assert_eq!(scanout_pixel(&state, 80, 79), [0u8; 4], "right of the first square");
+    assert_eq!(scanout_pixel(&state, 79, 80), [0u8; 4], "under the first square");
+    assert_eq!(scanout_pixel(&state, 80, 144), [0u8; 4]);
+}
+
+#[test]
+fn the_readback_selftest_needs_an_aperture() {
+    let (mut dev, state) = device(0x19);
+    state.borrow_mut().aperture = SimAperture::new(0);
+    let (ctx, _clone) = open_clone(&mut dev);
+    assert_eq!(
+        dev.readback_selftest(ctx).unwrap_err(),
+        "devgpu: the device has no host memory aperture"
+    );
+    assert_eq!(dev.owned_resources(ctx), Some(Vec::new()));
 }

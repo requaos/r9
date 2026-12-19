@@ -20,8 +20,8 @@ use port::Result;
 use port::chan::EXT_OBINARY;
 use port::dat::{ORDWR, OREAD, OWRITE};
 use port::devgpu::{
-    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigState, GpuDevice, GpuRect,
-    GpuResRemapTable, NODE_CTXDIR, NODE_STATE_BIN, VIRTIO_GPU_CAPSET_VENUS,
+    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigState, GpuDevice, GpuResRemapTable,
+    NODE_CTXDIR, NODE_STATE_BIN, VIRTIO_GPU_CAPSET_VENUS,
 };
 use port::migration_wire::{
     GRES_FLAG_BLOB, GRES_FLAG_HOST_VISIBLE, GRES_FLAG_MUTABLE_VRAM, GRES_FLAG_RIO_SURFACE,
@@ -38,7 +38,6 @@ struct MockState {
     fence_last: BTreeMap<u32, u64>,
     completed: BTreeSet<(u32, u64)>,
     auto_complete: bool,
-    blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
     /// The device's host memory aperture (1 MiB: no test fills it).
     aperture: SimAperture,
 }
@@ -152,20 +151,6 @@ impl GpuBackend for MockGpu {
 
     fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
         self.state.borrow_mut().aperture.read(resource_id, at, out)
-    }
-
-    fn host_blit(
-        &mut self,
-        ctx_id: u32,
-        src: u32,
-        dst: u32,
-        src_rect: GpuRect,
-        dst_rect: GpuRect,
-    ) -> Result<()> {
-        assert!(self.state.borrow().contexts[&ctx_id].contains(&src));
-        assert!(self.state.borrow().contexts[&ctx_id].contains(&dst));
-        self.state.borrow_mut().blits.push((ctx_id, src, dst, src_rect, dst_rect));
-        Ok(())
     }
 }
 

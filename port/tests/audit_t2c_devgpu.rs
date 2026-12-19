@@ -4,8 +4,9 @@
 //! - `alloc_blob` rolls back `RESOURCE_UNREF` / `CTX_DETACH_RESOURCE` when
 //!   `CTX_ATTACH_RESOURCE` or `create_ring` fails, and bounds `blob_replies`.
 //! - `setfence u64::MAX` is rejected and fence allocation never overflows `u64`.
-//! - `ctl` `"blit"` rejects empty or `u32`-overflowing rectangles, and
-//!   `decode_resource_attach_backing` guards `count * 16` overflow.
+//! - `ctl` `"blit"` rejects empty, overflowing and out-of-blob rectangles
+//!   before the scanout is touched, and `decode_resource_attach_backing`
+//!   guards `count * 16` overflow.
 //! - Streaming `read(..., u64::MAX)` (`namec::pread` / `sys_read` convention)
 //!   advances `c.offset` across `clone`, `ctl`, `fence`, `state.bin`, and
 //!   multiple `blob` replies without dropping replies.
@@ -17,7 +18,7 @@ use std::rc::Rc;
 #[path = "common/gpu_aperture.rs"]
 mod gpu_aperture;
 
-use gpu_aperture::SimAperture;
+use gpu_aperture::{SimAperture, SimScanout};
 use port::Result;
 use port::chan::EXT_OBINARY;
 use port::dat::{ORDWR, OREAD, OWRITE};
@@ -43,7 +44,8 @@ struct AuditGpuState {
     /// The device's host memory aperture (1 MiB: no test fills it).
     aperture: SimAperture,
     completed: BTreeSet<(u32, u64)>,
-    blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
+    /// The device's 2D scanout: what the readback lays in, and what was shown.
+    scanout: SimScanout,
 }
 
 #[derive(Clone)]
@@ -63,6 +65,7 @@ impl AuditGpu {
                 features,
                 capsets,
                 aperture: SimAperture::new(1 << 20),
+                scanout: SimScanout::new(256, 256),
                 ..AuditGpuState::default()
             })),
         }
@@ -149,16 +152,21 @@ impl GpuBackend for AuditGpu {
         self.state.borrow_mut().aperture.read(resource_id, at, out)
     }
 
-    fn host_blit(
-        &mut self,
-        ctx_id: u32,
-        src: u32,
-        dst: u32,
-        src_rect: GpuRect,
-        dst_rect: GpuRect,
-    ) -> Result<()> {
-        self.state.borrow_mut().blits.push((ctx_id, src, dst, src_rect, dst_rect));
-        Ok(())
+    fn scanout_size(&self) -> Option<(u32, u32)> {
+        let scanout = &self.state.borrow().scanout;
+        (scanout.width != 0 && scanout.height != 0).then_some((scanout.width, scanout.height))
+    }
+
+    fn scanout_store(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().scanout.store(x, y, bytes)
+    }
+
+    fn scanout_load(&mut self, x: u32, y: u32, out: &mut [u8]) -> Result<()> {
+        self.state.borrow().scanout.load(x, y, out)
+    }
+
+    fn scanout_show(&mut self, rect: GpuRect) -> Result<()> {
+        self.state.borrow_mut().scanout.show(rect)
     }
 }
 
@@ -268,24 +276,24 @@ fn ctl_blit_and_attach_backing_reject_overflowing_or_zero_bounds() {
     let root = dev.attach();
     let clone = dev.open(&dev.walk(&root, b"clone").unwrap(), ORDWR).unwrap();
     let ctx = devgpu::qid_ctx(clone.qid.path);
-    let b1 = dev.alloc_blob(ctx, 4096, BlobUsage::DeviceRenderTarget, Some(1)).unwrap();
-    let b2 = dev.alloc_blob(ctx, 4096, BlobUsage::DeviceRenderTarget, Some(2)).unwrap();
+    // `blit <blob> <x> <y> <w> <h> <scanout-x> <scanout-y> <stride>` reads a
+    // mapped blob back: a 64 KiB one, 256 bytes to a row.
+    let b1 = dev.alloc_blob(ctx, 65536, BlobUsage::HostMappableStaging, None).unwrap();
     let mut ctl = open_ctx_node(&mut dev, ctx, b"ctl", ORDWR, 0);
 
-    // Zero width/height must be rejected.
-    let zero_blit = format!("blit {} {} 0 0 0 16 0 0 16 16\n", b1.gpu_res_id, b2.gpu_res_id);
+    // Zero width must be rejected.
+    let zero_blit = format!("blit {} 0 0 0 16 0 0 256\n", b1.gpu_res_id);
     assert!(dev.write(&mut ctl, zero_blit.as_bytes(), 0).is_err());
 
-    // `x + width > u32::MAX` must be rejected.
-    let overflow_blit =
-        format!("blit {} {} {} 0 10 10 0 0 10 10\n", b1.gpu_res_id, b2.gpu_res_id, u32::MAX - 4);
+    // `x + width > u32::MAX` must be rejected, without overflowing on the way.
+    let overflow_blit = format!("blit {} {} 0 10 10 0 0 256\n", b1.gpu_res_id, u32::MAX - 4);
     assert!(dev.write(&mut ctl, overflow_blit.as_bytes(), 0).is_err());
-    assert!(state.borrow().blits.is_empty());
+    assert!(state.borrow().scanout.shows.is_empty());
 
-    // Valid blit still works.
-    let ok_blit = format!("blit {} {} 0 0 16 16 4 4 16 16\n", b1.gpu_res_id, b2.gpu_res_id);
+    // A valid readback still works.
+    let ok_blit = format!("blit {} 0 0 16 16 4 4 256\n", b1.gpu_res_id);
     dev.write(&mut ctl, ok_blit.as_bytes(), 0).unwrap();
-    assert_eq!(state.borrow().blits.len(), 1);
+    assert_eq!(state.borrow().scanout.shows.len(), 1);
 
     // `decode_resource_attach_backing` with huge `nr_entries` (`u32::MAX`) must return Err,
     // never overflow on 32-bit or mis-validate.

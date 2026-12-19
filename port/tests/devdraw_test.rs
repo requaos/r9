@@ -252,6 +252,8 @@ fn gfx04_host_blit_is_zero_cpu_copy_and_falls_back_cleanly() {
         assert_eq!((call.src_res, call.dst_res), (7, 9));
         assert_eq!(call.src_rect, full);
         assert_eq!(call.dst_point, port::devdraw::Point::new(0, 0));
+        // The source image's layout: two 4-byte pixels to a row, from (0, 0).
+        assert_eq!((call.src_stride, call.src_origin), (8, port::devdraw::Point::new(0, 0)));
     }
     {
         let client = dev.client(id).unwrap();

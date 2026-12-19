@@ -30,9 +30,11 @@
 # offers bits 0 and 4, not RESOURCE_BLOB, and the kernel keeps the 2D
 # path.  The script does not fake the leg: with R9_GPU_DEVICE set to the
 # gl device the same markers are required plus `venus on`, `mode venus`
-# and the kernel's own proof of the host memory aperture (`devgpu: blob
+# and the kernel's own proofs of the host memory aperture (`devgpu: blob
 # map selftest ok`: two blobs mapped through the hostmem BAR, one
-# unmapped and mapped again).
+# unmapped and mapped again) and of the readback (`devgpu: readback
+# selftest ok`: two patterns in one blob, three rectangles of them drawn
+# into the 2D scanout and read back).
 #
 # Env:
 #   R9_ROOT      the checkout (default $PWD)
@@ -116,10 +118,14 @@ check_capture() {
     # blob was mapped through the hostmem BAR with RESOURCE_MAP_BLOB,
     # written and read, unmapped with its range reading clear, and mapped
     # again with its bytes intact.  A FAIL or a skipped line is not it.
+    # ... and the readback's (plan 14-02, T3): two patterns in one blob,
+    # three rectangles of them drawn into the 2D scanout and read back
+    # from its backing.
     if [ "$VENUS_OR_2D" = venus ]; then
-        want="devgpu: blob map selftest ok"
-        grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
-        grep -n "devgpu: blob map selftest" "$log" | head -2
+        for want in "devgpu: blob map selftest ok" "devgpu: readback selftest ok"; do
+            grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
+        done
+        grep -n "devgpu: blob map selftest\|devgpu: readback selftest" "$log" | head -4
     fi
     if grep -Eiq "panic|unhandled interrupt|kernel fault|device fault" "$log"; then
         grep -Ein "panic|unhandled interrupt|kernel fault|device fault" "$log" | head -5

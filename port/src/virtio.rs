@@ -1807,9 +1807,24 @@ impl<M: RingMem, D: GpuDma, A: Aperture> VirtioGpuBackend<M, D, A> {
     /// types included).  The submission is synchronous: the used ring is
     /// polled until the response page is ours again.
     fn transact(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.drain_late_reply()?;
+        self.queue.post(packet, GPU_RESPONSE_CAP, &self.notify, self.notify_off)?;
+        match self.wait_reply() {
+            Some(reply) => reply,
+            None => {
+                let hdr_len = packet.len().min(crate::devgpu::CTRL_HDR_LEN);
+                self.in_flight = Some(packet[..hdr_len].to_vec());
+                Err("virtio-gpu: controlq response did not arrive")
+            }
+        }
+    }
+
+    /// Wait for the reply of a request that missed its poll budget, while
+    /// the device still owes one.  The late reply's only effect worth
+    /// keeping is its fence.
+    fn drain_late_reply(&mut self) -> Result<()> {
         if let Some(request) = self.in_flight.take() {
             match self.wait_reply() {
-                // The late reply's only effect worth keeping is its fence.
                 Some(Ok(reply)) => {
                     let _ = self.reply_hdr(&request, &reply);
                 }
@@ -1820,15 +1835,7 @@ impl<M: RingMem, D: GpuDma, A: Aperture> VirtioGpuBackend<M, D, A> {
                 }
             }
         }
-        self.queue.post(packet, GPU_RESPONSE_CAP, &self.notify, self.notify_off)?;
-        match self.wait_reply() {
-            Some(reply) => reply,
-            None => {
-                let hdr_len = packet.len().min(crate::devgpu::CTRL_HDR_LEN);
-                self.in_flight = Some(packet[..hdr_len].to_vec());
-                Err("virtio-gpu: controlq response did not arrive")
-            }
-        }
+        Ok(())
     }
 
     /// Poll the used ring for the outstanding reply until `GPU_POLL_DEADLINE_US`.
@@ -1992,6 +1999,41 @@ impl<M: RingMem, D: GpuDma, A: Aperture> crate::devgpu::GpuBackend for VirtioGpu
         };
         ap.mem.load(span, out);
         Ok(())
+    }
+
+    fn supports_host_blit(&self) -> bool {
+        self.hostmem.is_some() && self.width != 0 && self.height != 0
+    }
+
+    fn submissions_answered(&mut self) -> Result<()> {
+        self.drain_late_reply()
+    }
+
+    fn scanout_store(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<()> {
+        let offset =
+            crate::devgpu::scanout_row_offset(self.width, self.dma.len(), x, y, bytes.len())?;
+        self.dma.write_bytes(offset, bytes);
+        Ok(())
+    }
+
+    fn scanout_load(&mut self, x: u32, y: u32, out: &mut [u8]) -> Result<()> {
+        let offset =
+            crate::devgpu::scanout_row_offset(self.width, self.dma.len(), x, y, out.len())?;
+        self.dma.read_bytes(offset, out);
+        Ok(())
+    }
+
+    fn scanout_show(&mut self, rect: crate::devgpu::GpuRect) -> Result<()> {
+        self.bind_scanout()?;
+        let Some(res) = self.scanout_res else {
+            return Err("virtio-gpu: no scanout resource");
+        };
+        let offset =
+            crate::devgpu::scanout_rect_offset(self.width, self.height, self.dma.len(), rect)?;
+        let transfer = crate::devgpu::encode_transfer_to_host_2d(0, res, offset, rect);
+        self.command(&transfer)?;
+        let flush = crate::devgpu::encode_resource_flush(0, res, rect);
+        self.command(&flush).map(|_| ())
     }
 
     fn scanout_size(&self) -> Option<(u32, u32)> {

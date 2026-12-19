@@ -2284,7 +2284,7 @@ const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 /// device and cannot carry the gl device, so this wrapper owns it: the
 /// 2D resource is B8G8R8A8 (virglrenderer's GLES table has no
 /// A8B8G8R8) and each word is written B, G, R, A.  The capset query,
-/// features, control packets, fences and host blit are the portable
+/// features, control packets, fences and the readback are the portable
 /// backend's.
 #[cfg(dev_gpu)]
 struct DesktopGpu<M: RingMem> {
@@ -2394,6 +2394,29 @@ impl<M: RingMem> DesktopGpu<M> {
         self.bind_scanout()?;
         Ok(self.resource.map(|res| (width, height, res)))
     }
+
+    /// Hand a rectangle of the scanout to the device.  `bytes` is what
+    /// the rectangle covers in the backing, from the first byte of its top
+    /// row: those pages leave the cache first, as the device reads them by
+    /// DMA.
+    fn show_rect(
+        &mut self,
+        rect: port::devgpu::GpuRect,
+        bytes: core::ops::Range<usize>,
+    ) -> port::Result<()> {
+        let first_page = bytes.start / PAGE_SIZE_4K;
+        let last_page = bytes.end.saturating_sub(1) / PAGE_SIZE_4K;
+        let last_page = last_page.min(self.scanout.pages.len().saturating_sub(1));
+        for page in &self.scanout.pages[first_page..=last_page] {
+            crate::cache::clean_invalidate_range(page.1.start(), PAGE_SIZE_4K);
+        }
+        let res = self.resource.ok_or("virtio-gpu: no scanout resource")?;
+        let transfer = port::devgpu::encode_transfer_to_host_2d(0, res, bytes.start as u64, rect);
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &transfer)?;
+        let flush = port::devgpu::encode_resource_flush(0, res, rect);
+        port::devgpu::GpuBackend::submit_control(&mut self.inner, &flush)?;
+        Ok(())
+    }
 }
 
 #[cfg(dev_gpu)]
@@ -2440,18 +2463,39 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
     }
 
     fn supports_host_blit(&self) -> bool {
-        port::devgpu::GpuBackend::supports_host_blit(&self.inner)
+        port::devgpu::GpuBackend::hostmem_size(&self.inner).is_some()
+            && self.width != 0
+            && self.height != 0
     }
 
-    fn host_blit(
-        &mut self,
-        ctx_id: u32,
-        src: u32,
-        dst: u32,
-        src_rect: port::devgpu::GpuRect,
-        dst_rect: port::devgpu::GpuRect,
-    ) -> port::Result<()> {
-        port::devgpu::GpuBackend::host_blit(&mut self.inner, ctx_id, src, dst, src_rect, dst_rect)
+    fn submissions_answered(&mut self) -> port::Result<()> {
+        port::devgpu::GpuBackend::submissions_answered(&mut self.inner)
+    }
+
+    fn scanout_store(&mut self, x: u32, y: u32, bytes: &[u8]) -> port::Result<()> {
+        let offset =
+            port::devgpu::scanout_row_offset(self.width, self.scanout.len(), x, y, bytes.len())?;
+        self.scanout.write_bytes(offset, bytes);
+        Ok(())
+    }
+
+    fn scanout_load(&mut self, x: u32, y: u32, out: &mut [u8]) -> port::Result<()> {
+        let offset =
+            port::devgpu::scanout_row_offset(self.width, self.scanout.len(), x, y, out.len())?;
+        self.scanout.read_bytes(offset, out);
+        Ok(())
+    }
+
+    fn scanout_show(&mut self, rect: port::devgpu::GpuRect) -> port::Result<()> {
+        self.bind_scanout()?;
+        let first =
+            port::devgpu::scanout_rect_offset(self.width, self.height, self.scanout.len(), rect)?
+                as usize;
+        // The bytes the rectangle covers: its top row's first to its last row's end.
+        let last = first
+            + (rect.height as usize - 1) * (self.width as usize * 4)
+            + rect.width as usize * 4;
+        self.show_rect(rect, first..last)
     }
 
     fn venus(&self) -> bool {
@@ -2514,19 +2558,7 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
         }
         let first_byte = y0 as usize * stride + x0 as usize * 4;
         let last_byte = ((y1 as usize - 1) * stride + x1 as usize * 4).saturating_sub(1);
-        let first_page = first_byte / PAGE_SIZE_4K;
-        let last_page = (last_byte / PAGE_SIZE_4K).min(self.scanout.pages.len().saturating_sub(1));
-        for page in &self.scanout.pages[first_page..=last_page] {
-            crate::cache::clean_invalidate_range(page.1.start(), PAGE_SIZE_4K);
-        }
-        let rect = port::devgpu::GpuRect::new(x0, y0, rw, rh);
-        let offset = (y0 as usize * stride + x0 as usize * 4) as u64;
-        let res = self.resource.ok_or("virtio-gpu: no scanout resource")?;
-        let transfer = port::devgpu::encode_transfer_to_host_2d(0, res, offset, rect);
-        port::devgpu::GpuBackend::submit_control(&mut self.inner, &transfer)?;
-        let flush = port::devgpu::encode_resource_flush(0, res, rect);
-        port::devgpu::GpuBackend::submit_control(&mut self.inner, &flush)?;
-        Ok(())
+        self.show_rect(port::devgpu::GpuRect::new(x0, y0, rw, rh), first_byte..last_byte + 1)
     }
 }
 

@@ -2,15 +2,16 @@
 //! `GpuQueue`'s chain and §2.7.13/§2.7.14 barrier placement over a
 //! Vec-backed `RingMem`, and `VirtioGpuBackend`'s synchronous controlq
 //! round trips (negotiation, capset, display info, context/ctl, 2D
-//! scanout flush) against a device simulator that answers from the
-//! request bytes when the driver publishes the avail index.
+//! scanout flush, the blob readback) against a device simulator that
+//! answers from the request bytes when the driver publishes the avail
+//! index.
 
 use core::sync::atomic::Ordering;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::dat::OREAD;
+use crate::dat::{ORDWR, OREAD};
 use crate::devdraw::{Framebuffer2D, Rect};
 use crate::devgpu::{
     self, CapsetInfo, GpuBackend, GpuDevice, GpuRect, VIRTIO_GPU_CMD_GET_CAPSET_INFO,
@@ -1521,4 +1522,306 @@ fn the_scanout_and_the_blobs_never_ask_for_one_resource_id() {
             .count(),
         3
     );
+}
+
+// ---------------------------------------------------------------------------
+// The readback: a mapped blob's rectangle drawn into the 2D scanout
+// ---------------------------------------------------------------------------
+
+/// An aperture backend over a `width`x`height` scanout whose backing `dma`
+/// is the caller's to keep a handle on.
+fn readback_backend(
+    sim: &SimDevice,
+    aperture: &Mem,
+    dma: MockDma,
+    width: u32,
+    height: u32,
+) -> ApertureBackend {
+    let queue = GpuQueue::new(
+        Mem::plain("desc", 16 * QSIZE as usize),
+        Mem::avail(sim),
+        Mem::used(sim),
+        vec![(Mem::request_page(0, sim), 0x4000_0000), (Mem::request_page(1, sim), 0x4000_1000)],
+        Mem::response(sim),
+        0x5000_0000,
+        PAGE as u32,
+        QSIZE,
+    )
+    .expect("queue");
+    let mut backend = ApertureBackend::new(
+        queue,
+        Mem::plain("notify", 64),
+        8,
+        GPU_ACCEPT_LO as u64,
+        dma,
+        width,
+        height,
+    );
+    backend.set_hostmem(aperture.clone(), APERTURE as u64);
+    backend
+}
+
+/// A 16-pixel-wide image, 64 bytes to a row: the pixel at (x, y) is
+/// `y << 8 | x`.
+fn readback_image(rows: usize) -> Vec<u8> {
+    let mut image = vec![0u8; 64 * rows];
+    for y in 0..rows as u32 {
+        for x in 0..16u32 {
+            let at = (y * 64 + x * 4) as usize;
+            image[at..at + 4].copy_from_slice(&((y << 8) | x).to_le_bytes());
+        }
+    }
+    image
+}
+
+/// One pixel of a 256x256 scanout's backing.
+fn scanout_pixel(backing: &SharedBytes, x: usize, y: usize) -> [u8; 4] {
+    let bytes = backing.borrow();
+    let at = y * 1024 + x * 4;
+    bytes[at..at + 4].try_into().expect("a pixel")
+}
+
+/// D05b's readback through the real backend: `ctl: blit` lays the blob's
+/// rows into the scanout's backing, then transfers exactly that rectangle.
+#[test]
+fn a_readback_lays_blob_rows_in_the_scanout_and_shows_the_rectangle() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let dma = MockDma::new(256, 256);
+    let backing = Rc::clone(&dma.bytes);
+    let backend = readback_backend(&sim, &aperture, dma, 256, 256);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    assert!(device.backend().supports_host_blit(), "an aperture and a scanout");
+    let ctx = open_context(&mut device);
+    let blob =
+        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).expect("blob");
+    let image = readback_image(64);
+    device.blob_store(ctx, blob.gpu_res_id, 0, &image).expect("store");
+    let root = device.attach();
+    let dir = device.walk(&root, ctx.to_string().as_bytes()).expect("walk ctx");
+    let ctl = device.walk(&dir, b"ctl").expect("walk ctl");
+    let mut ctl = device.open(&ctl, ORDWR).expect("open ctl");
+    sim.packets.borrow_mut().clear();
+
+    // `blit <blob> <x> <y> <w> <h> <scanout-x> <scanout-y> <stride>`: rows
+    // 3..8 and columns 2..10 of the image land at (10, 20).
+    let text = format!("blit {} 2 3 8 5 10 20 64\n", blob.gpu_res_id);
+    device.write(&mut ctl, text.as_bytes(), 0).expect("readback");
+
+    for y in 0..5u32 {
+        for x in 0..8u32 {
+            let from = ((3 + y) * 64 + (2 + x) * 4) as usize;
+            assert_eq!(
+                scanout_pixel(&backing, 10 + x as usize, 20 + y as usize)[..],
+                image[from..from + 4],
+                "at +{x}+{y}"
+            );
+        }
+    }
+    // Nothing beside it.
+    assert_eq!(scanout_pixel(&backing, 9, 20), [0; 4]);
+    assert_eq!(scanout_pixel(&backing, 18, 20), [0; 4]);
+    assert_eq!(scanout_pixel(&backing, 10, 19), [0; 4]);
+    assert_eq!(scanout_pixel(&backing, 10, 25), [0; 4]);
+
+    // The wire: the scanout bound on the way (CREATE_2D, ATTACH_BACKING,
+    // SET_SCANOUT), then a transfer that starts at the rectangle's first
+    // byte and the flush of the same rectangle.
+    assert_eq!(
+        packet_types(&sim),
+        [
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+            VIRTIO_GPU_CMD_SET_SCANOUT,
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+        ]
+    );
+    let (_, offset, resource, rect) =
+        devgpu::decode_transfer_to_host_2d(&sim.packets.borrow()[3]).expect("the transfer");
+    assert_eq!((offset, resource, rect), (20 * 1024 + 10 * 4, 1, GpuRect::new(10, 20, 8, 5)));
+}
+
+/// No row is read while the device still owes the answer to a submission:
+/// the bytes could be a copy it has not taken yet.
+#[test]
+fn a_readback_waits_for_a_submission_the_device_has_not_answered() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let dma = MockDma::new(256, 256);
+    let backing = Rc::clone(&dma.bytes);
+    let backend = readback_backend(&sim, &aperture, dma, 256, 256).with_poll_clock(fake_clock);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let ctx = open_context(&mut device);
+    let blob =
+        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).expect("blob");
+    device.blob_store(ctx, blob.gpu_res_id, 0, &readback_image(64)).expect("store");
+    let rect = GpuRect::new(0, 0, 8, 4);
+
+    // A submission the device does not answer in time.
+    fake_clock_reset();
+    *sim.slow.borrow_mut() = true;
+    assert_eq!(
+        device.submit_3d(ctx, &[0u8; 4]).err(),
+        Some("virtio-gpu: controlq response did not arrive")
+    );
+
+    fake_clock_reset();
+    assert_eq!(
+        devgpu::readback(device.backend_mut(), blob.gpu_res_id, rect, 64, 0, 0, 4096).err(),
+        Some("virtio-gpu: an earlier controlq request is still in flight")
+    );
+    assert!(backing.borrow().iter().all(|&byte| byte == 0), "no row was laid in");
+    assert!(!packet_types(&sim).contains(&VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D), "nothing was shown");
+
+    // The device answers: the same readback goes through.
+    sim.complete_late();
+    *sim.slow.borrow_mut() = false;
+    assert_eq!(
+        devgpu::readback(device.backend_mut(), blob.gpu_res_id, rect, 64, 0, 0, 4096)
+            .expect("readback"),
+        Some(rect)
+    );
+    let first: [u8; 4] = backing.borrow()[..4].try_into().expect("a pixel");
+    assert_eq!(first, [0; 4], "the image's (0, 0)");
+    assert_eq!(scanout_pixel(&backing, 7, 3), ((3u32 << 8) | 7).to_le_bytes());
+}
+
+#[test]
+fn the_scanout_refuses_what_lies_outside_its_frame() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let mut backend = readback_backend(&sim, &aperture, MockDma::new(64, 64), 64, 64);
+    let row = [0u8; 16 * 4];
+    let outside = Some("devgpu: the row is outside the scanout");
+    assert!(backend.scanout_store(48, 0, &row).is_ok(), "a row ending at the edge");
+    assert_eq!(backend.scanout_store(49, 0, &row).err(), outside, "past its row");
+    assert_eq!(backend.scanout_store(0, 64, &row).err(), outside, "past the last row");
+    assert_eq!(
+        backend.scanout_show(GpuRect::new(0, 0, 64, 65)).err(),
+        Some("devgpu: the rectangle is outside the scanout")
+    );
+    assert_eq!(
+        backend.scanout_show(GpuRect::new(60, 0, 5, 1)).err(),
+        Some("devgpu: the rectangle is outside the scanout")
+    );
+    assert!(packet_types(&sim).iter().all(|&t| t != VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D));
+    backend.scanout_show(GpuRect::new(0, 0, 64, 64)).expect("the whole scanout");
+    assert!(packet_types(&sim).contains(&VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D));
+}
+
+#[test]
+fn scanout_offsets_pin_the_layout_and_its_bounds() {
+    // A 4-pixel-wide scanout in a 48-byte backing (three rows of 16 bytes).
+    let outside = Some("devgpu: the row is outside the scanout");
+    assert_eq!(devgpu::scanout_row_offset(4, 48, 1, 2, 8), Ok(36));
+    assert_eq!(devgpu::scanout_row_offset(4, 48, 3, 2, 4), Ok(44), "the last pixel");
+    assert_eq!(devgpu::scanout_row_offset(4, 48, 3, 2, 5).err(), outside, "past its row");
+    assert_eq!(devgpu::scanout_row_offset(4, 48, 0, 3, 4).err(), outside, "past the backing");
+    assert_eq!(devgpu::scanout_row_offset(4, 48, u32::MAX, 0, 4).err(), outside);
+    assert_eq!(devgpu::scanout_row_offset(4, 48, 0, u32::MAX, 0).err(), outside);
+    assert_eq!(devgpu::scanout_rect_offset(4, 3, 48, GpuRect::new(1, 1, 3, 2)), Ok(20));
+    assert_eq!(
+        devgpu::scanout_rect_offset(4, 3, 48, GpuRect::new(2, 0, 3, 1)).err(),
+        Some("devgpu: the rectangle is outside the scanout")
+    );
+    assert_eq!(
+        devgpu::scanout_rect_offset(4, 3, 48, GpuRect::new(0, 0, 0, 1)).err(),
+        Some("devgpu: empty scanout rectangle")
+    );
+}
+
+#[test]
+fn the_readback_selftest_runs_through_the_real_backend() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let dma = MockDma::new(256, 256);
+    let backing = Rc::clone(&dma.bytes);
+    let backend = readback_backend(&sim, &aperture, dma, 256, 256);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let ctx = open_context(&mut device);
+    let seen = device.readback_selftest(ctx).expect("the selftest");
+    assert_eq!(seen.image, (128, 128));
+    assert_eq!(
+        seen.draws.iter().map(|draw| draw.dst).collect::<Vec<_>>(),
+        [(16, 16), (80, 80), (144, 144)]
+    );
+    assert_eq!(device.owned_resources(ctx), Some(Vec::new()), "the blob is freed");
+
+    // Three transfers, each from its rectangle's first byte.
+    let transfers: Vec<(u64, GpuRect)> = sim
+        .packets
+        .borrow()
+        .iter()
+        .filter(|p| decode_ctrl_hdr(p).expect("hdr").typ == VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D)
+        .map(|p| {
+            let (_, offset, _, rect) = devgpu::decode_transfer_to_host_2d(p).expect("transfer");
+            (offset, rect)
+        })
+        .collect();
+    assert_eq!(
+        transfers,
+        [
+            (16 * 1024 + 16 * 4, GpuRect::new(16, 16, 64, 64)),
+            (80 * 1024 + 80 * 4, GpuRect::new(80, 80, 64, 64)),
+            (144 * 1024 + 144 * 4, GpuRect::new(144, 144, 32, 16)),
+        ]
+    );
+    assert_eq!(scanout_pixel(&backing, 16, 16), 0xFF00_00FFu32.to_le_bytes());
+    assert_eq!(scanout_pixel(&backing, 16 + 9, 16), (0xFF00_00FFu32 | (9 << 16)).to_le_bytes());
+    assert_eq!(
+        scanout_pixel(&backing, 80 + 10, 80 + 3),
+        (0xFFF0_00FFu32 | (3 << 16)).to_le_bytes()
+    );
+    assert_eq!(scanout_pixel(&backing, 175, 159), (0xFFF0_00FFu32 | (0xF << 16)).to_le_bytes());
+    assert_eq!(scanout_pixel(&backing, 80, 79), [0; 4], "clear where nothing was drawn");
+}
+
+/// Clipped at the scanout's edge, the readback keeps the rectangle's
+/// top-left part — the pixel at the destination is the source's (x, y).
+#[test]
+fn a_readback_clipped_at_the_edge_keeps_the_top_left_of_its_rectangle() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let dma = MockDma::new(256, 256);
+    let backing = Rc::clone(&dma.bytes);
+    let backend = readback_backend(&sim, &aperture, dma, 256, 256);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let ctx = open_context(&mut device);
+    let blob =
+        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).expect("blob");
+    let image = readback_image(64);
+    device.blob_store(ctx, blob.gpu_res_id, 0, &image).expect("store");
+
+    // An 8x4 rectangle at (252, 252): the last 4x4 of the scanout.
+    let shown = devgpu::readback(
+        device.backend_mut(),
+        blob.gpu_res_id,
+        GpuRect::new(1, 2, 8, 4),
+        64,
+        252,
+        252,
+        4096,
+    )
+    .expect("readback");
+    assert_eq!(shown, Some(GpuRect::new(252, 252, 4, 4)));
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let from = ((2 + y) * 64 + (1 + x) * 4) as usize;
+            let want: [u8; 4] = image[from..from + 4].try_into().expect("a pixel");
+            assert_eq!(
+                scanout_pixel(&backing, 252 + x as usize, 252 + y as usize),
+                want,
+                "at +{x}+{y}"
+            );
+        }
+    }
+    // The last transfer is that 4x4, from its first byte.
+    let packets = sim.packets.borrow();
+    let transfer = packets
+        .iter()
+        .rfind(|p| decode_ctrl_hdr(p).expect("hdr").typ == VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D)
+        .expect("a transfer");
+    let (_, offset, _, rect) = devgpu::decode_transfer_to_host_2d(transfer).expect("the transfer");
+    assert_eq!((offset, rect), (252 * 1024 + 252 * 4, GpuRect::new(252, 252, 4, 4)));
 }

@@ -870,21 +870,19 @@ pub trait GpuBackend {
     fn submit_control(&mut self, packet: &[u8]) -> Result<Vec<u8>>;
     /// Whether a submitted fence has retired.
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool>;
-    /// Whether [`host_blit`](Self::host_blit) keeps the copy in host
-    /// VRAM.
+    /// Whether the readback ([`readback`]) can present: the device has a
+    /// 2D scanout and a host memory aperture a blob is visible through.
     fn supports_host_blit(&self) -> bool {
         false
     }
-    /// A host-to-host VRAM copy.
-    fn host_blit(
-        &mut self,
-        _ctx_id: u32,
-        _src: u32,
-        _dst: u32,
-        _src_rect: GpuRect,
-        _dst_rect: GpuRect,
-    ) -> Result<()> {
-        Err("devgpu: host blit unsupported")
+    /// Wait until the device has answered every submission made so far.
+    /// A blob is read only after this.  An answer says the device took
+    /// the commands, not that the GPU has finished them: a copy's
+    /// completion is the stream's own wait, inside what was submitted
+    /// (read in virglrenderer 1.3.0's `vkr_context_submit_cmd`, which
+    /// dispatches in the caller; not yet measured on the device).
+    fn submissions_answered(&mut self) -> Result<()> {
+        Ok(())
     }
     /// The device's host memory aperture, in bytes — `None` when it has
     /// none, and then no blob can be made visible to the guest.
@@ -930,7 +928,23 @@ pub trait GpuBackend {
     ) -> Result<()> {
         self.scanout_flush(fb)
     }
-    /// Whether this device's host blit runs in host VRAM (Venus offered).
+    /// Lay one row of pixel bytes into the 2D scanout's backing, in the
+    /// scanout's own format, starting at pixel (`x`, `y`) — as many pixels
+    /// as the slice holds bytes divided by four.  [`scanout_show`](Self::scanout_show)
+    /// hands what was laid in to the display.
+    fn scanout_store(&mut self, _x: u32, _y: u32, _bytes: &[u8]) -> Result<()> {
+        Err("devgpu: no 2D scanout")
+    }
+    /// Read a row of the 2D scanout's backing back, as
+    /// [`scanout_store`](Self::scanout_store) lays it in.
+    fn scanout_load(&mut self, _x: u32, _y: u32, _out: &mut [u8]) -> Result<()> {
+        Err("devgpu: no 2D scanout")
+    }
+    /// Hand a rectangle of the 2D scanout's backing to the display.
+    fn scanout_show(&mut self, _rect: GpuRect) -> Result<()> {
+        Err("devgpu: no 2D scanout")
+    }
+    /// Whether the device offers the Venus feature bits.
     fn venus(&self) -> bool {
         self.features() & REQUIRED_FEATURES == REQUIRED_FEATURES
     }
@@ -964,15 +978,8 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     fn supports_host_blit(&self) -> bool {
         (**self).supports_host_blit()
     }
-    fn host_blit(
-        &mut self,
-        ctx_id: u32,
-        src: u32,
-        dst: u32,
-        src_rect: GpuRect,
-        dst_rect: GpuRect,
-    ) -> Result<()> {
-        (**self).host_blit(ctx_id, src, dst, src_rect, dst_rect)
+    fn submissions_answered(&mut self) -> Result<()> {
+        (**self).submissions_answered()
     }
     fn hostmem_size(&self) -> Option<u64> {
         (**self).hostmem_size()
@@ -1002,6 +1009,15 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     ) -> Result<()> {
         (**self).scanout_flush_rect(fb, dirty)
     }
+    fn scanout_store(&mut self, x: u32, y: u32, bytes: &[u8]) -> Result<()> {
+        (**self).scanout_store(x, y, bytes)
+    }
+    fn scanout_load(&mut self, x: u32, y: u32, out: &mut [u8]) -> Result<()> {
+        (**self).scanout_load(x, y, out)
+    }
+    fn scanout_show(&mut self, rect: GpuRect) -> Result<()> {
+        (**self).scanout_show(rect)
+    }
     fn venus(&self) -> bool {
         (**self).venus()
     }
@@ -1014,6 +1030,133 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     fn resize_scanout(&mut self, force: bool) -> Result<Option<(u32, u32, u32)>> {
         (**self).resize_scanout(force)
     }
+}
+
+/// The readback (plan 14-02, D-05b): a rectangle of the mapped blob `src`
+/// — the bytes a Venus stream copied into it — drawn into the 2D scanout
+/// with its top-left pixel at (`dst_x`, `dst_y`).  The blob is the source
+/// image: `stride` bytes to a row, the image's top-left pixel at offset
+/// 0, four bytes to a pixel in the scanout's own format, so a row is a
+/// copy and no byte is swapped.  The rectangle is checked against the
+/// blob before a row is read, and what would leave the scanout is clipped.
+///
+/// The device must have answered every submission before a row is read
+/// ([`GpuBackend::submissions_answered`]).  What the bytes then are is
+/// the stream's to say: the Venus host dispatches a submission's commands
+/// in the caller and answers then (virglrenderer 1.3.0,
+/// `vkr_context_submit_cmd`), so a copy is complete only when the stream
+/// carried its own wait inside the submission.
+///
+/// Returns the rectangle that was shown (`None` when the clip left
+/// nothing, and then the scanout is not touched).
+pub fn readback<B: GpuBackend + ?Sized>(
+    backend: &mut B,
+    src: u32,
+    src_rect: GpuRect,
+    stride: u32,
+    dst_x: u32,
+    dst_y: u32,
+    blob_len: u64,
+) -> Result<Option<GpuRect>> {
+    if src_rect.width == 0 || src_rect.height == 0 {
+        return Err("devgpu: empty readback rectangle");
+    }
+    let row_bytes = u64::from(src_rect.width) * 4;
+    if u64::from(stride) < row_bytes {
+        return Err("devgpu: the stride is narrower than the rectangle");
+    }
+    let last_row = u64::from(src_rect.y) + u64::from(src_rect.height - 1);
+    let Some(last_byte) = last_row
+        .checked_mul(u64::from(stride))
+        .and_then(|at| at.checked_add(u64::from(src_rect.x) * 4 + row_bytes))
+    else {
+        return Err("devgpu: the rectangle is outside the blob");
+    };
+    if last_byte > blob_len {
+        return Err("devgpu: the rectangle is outside the blob");
+    }
+    // What lands inside the scanout: from the rectangle's top-left pixel as
+    // far as the scanout's right and bottom edges.
+    let Some((scan_w, scan_h)) = backend.scanout_size() else {
+        return Err("devgpu: no 2D scanout");
+    };
+    let inside = |at: u32, len: u32, scan: u32| if at >= scan { 0 } else { len.min(scan - at) };
+    let w = inside(dst_x, src_rect.width, scan_w);
+    let h = inside(dst_y, src_rect.height, scan_h);
+    if w == 0 || h == 0 {
+        return Ok(None);
+    }
+    let shown = GpuRect::new(dst_x, dst_y, w, h);
+    backend.submissions_answered()?;
+    let stride = u64::from(stride);
+    let first_x = u64::from(src_rect.x);
+    let first_y = u64::from(src_rect.y);
+    let mut row = alloc::vec![0u8; w as usize * 4];
+    for y in 0..h {
+        let at = (first_y + u64::from(y)) * stride + first_x * 4;
+        backend.blob_read(src, at, &mut row)?;
+        backend.scanout_store(dst_x, dst_y + y, &row)?;
+    }
+    backend.scanout_show(shown)?;
+    Ok(Some(shown))
+}
+
+/// The backing offset of a 2D scanout's row: the scanout is
+/// `scanout_width` pixels of four bytes to a row in a backing of
+/// `backing_len` bytes; the row starts at pixel (`x`, `y`) and is `len`
+/// bytes long, and must end inside its own row and inside the backing.
+pub fn scanout_row_offset(
+    scanout_width: u32,
+    backing_len: usize,
+    x: u32,
+    y: u32,
+    len: usize,
+) -> Result<usize> {
+    let outside = Err("devgpu: the row is outside the scanout");
+    let (Ok(row), Ok(col)) = (usize::try_from(y), usize::try_from(x)) else {
+        return outside;
+    };
+    let stride =
+        (scanout_width as usize).checked_mul(4).ok_or("devgpu: scanout stride overflows")?;
+    let Some(col_bytes) = col.checked_mul(4) else {
+        return outside;
+    };
+    let Some(offset) = row.checked_mul(stride).and_then(|first| first.checked_add(col_bytes))
+    else {
+        return outside;
+    };
+    let Some(row_end) = row.checked_add(1).and_then(|next| next.checked_mul(stride)) else {
+        return outside;
+    };
+    match offset.checked_add(len).filter(|end| *end <= row_end && *end <= backing_len) {
+        Some(_) => Ok(offset),
+        None => outside,
+    }
+}
+
+/// Where a transfer of `rect` starts in a 2D scanout's backing — the
+/// first byte of its top row — once the rectangle is proved to lie inside
+/// the `width`x`height` scanout and its `backing_len` bytes.
+pub fn scanout_rect_offset(
+    width: u32,
+    height: u32,
+    backing_len: usize,
+    rect: GpuRect,
+) -> Result<u64> {
+    if rect.width == 0 || rect.height == 0 {
+        return Err("devgpu: empty scanout rectangle");
+    }
+    let (x, y, w, h) =
+        (u64::from(rect.x), u64::from(rect.y), u64::from(rect.width), u64::from(rect.height));
+    if x + w > u64::from(width) || y + h > u64::from(height) {
+        return Err("devgpu: the rectangle is outside the scanout");
+    }
+    let row_bytes = usize::try_from(w * 4).map_err(|_| "devgpu: the rectangle is too wide")?;
+    let last =
+        u32::try_from(y + h - 1).map_err(|_| "devgpu: the rectangle is outside the scanout")?;
+    let first = scanout_row_offset(width, backing_len, rect.x, rect.y, row_bytes)?;
+    scanout_row_offset(width, backing_len, rect.x, last, row_bytes)?;
+    Ok(first as u64)
 }
 
 /// What a blob is for; maps to `blob_mem`/`blob_flags`.
@@ -1098,6 +1241,24 @@ pub struct BlobSelftest {
     /// The first blob's offset before and after its unmapped interval.
     pub from: u64,
     pub to: u64,
+}
+
+/// What [`GpuDevice::readback_selftest`] drew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadbackSelftest {
+    /// The image the blob held, in pixels.
+    pub image: (u32, u32),
+    /// The blob's bytes.
+    pub blob_bytes: u64,
+    pub draws: [ReadbackDraw; 3],
+}
+
+/// One rectangle read back: `src` in the image, and the pixel its top-left
+/// one landed on in the scanout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadbackDraw {
+    pub src: GpuRect,
+    pub dst: (u32, u32),
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,6 +1685,14 @@ impl<B: GpuBackend> GpuDevice<B> {
         &mut self.backend
     }
 
+    /// The size of the mapped blob `resource_id`, whichever context owns
+    /// it: devdraw's hook knows a drawn image only by its resource.
+    pub fn mapped_blob_len(&self, resource_id: u32) -> Option<u64> {
+        self.contexts.values().find_map(|ctx| {
+            ctx.resources.get(&resource_id).filter(|blob| blob.map.is_some()).map(|blob| blob.size)
+        })
+    }
+
     // -- tree ---------------------------------------------------------------
 
     /// The `#G` root.
@@ -1912,9 +2081,9 @@ impl<B: GpuBackend> GpuDevice<B> {
                     let args: Vec<u32> = words
                         .map(|w| parse_dec_u32(w.as_bytes()))
                         .collect::<Option<Vec<_>>>()
-                        .ok_or("devgpu: blit takes ten decimal arguments")?;
-                    if args.len() != 10 {
-                        return Err("devgpu: blit takes ten decimal arguments");
+                        .ok_or("devgpu: blit takes eight decimal arguments")?;
+                    if args.len() != 8 {
+                        return Err("devgpu: blit takes eight decimal arguments");
                     }
                     self.host_blit(ctx_id, args)?;
                 }
@@ -1994,6 +2163,10 @@ impl<B: GpuBackend> GpuDevice<B> {
         self.contexts.get_mut(&ctx_id).map(|ctx| &mut ctx.mig)
     }
 
+    /// `ctl: blit <blob> <x> <y> <w> <h> <scanout-x> <scanout-y> <stride>`:
+    /// the readback of a rectangle of a host-mappable blob the context
+    /// owns and has mapped.  A blob that is not mapped, or a rectangle
+    /// outside it, is refused before the scanout is touched.
     fn host_blit(&mut self, ctx_id: u32, args: Vec<u32>) -> Result<()> {
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
@@ -2002,22 +2175,16 @@ impl<B: GpuBackend> GpuDevice<B> {
             return Err("devgpu: context frozen");
         }
         let src = ctx.mig.resolve_res_id(args[0]);
-        let dst = ctx.mig.resolve_res_id(args[1]);
-        if !ctx.owns(src) || !ctx.owns(dst) {
-            return Err("devgpu: resource is not owned by this context");
-        }
-        let src_rect = GpuRect::new(args[2], args[3], args[4], args[5]);
-        let dst_rect = GpuRect::new(args[6], args[7], args[8], args[9]);
-        let valid_rect = |r: GpuRect| {
-            r.width > 0
-                && r.height > 0
-                && r.x.checked_add(r.width).is_some()
-                && r.y.checked_add(r.height).is_some()
+        let blob_len = match ctx.resources.get(&src) {
+            Some(blob) if blob.map.is_some() => blob.size,
+            Some(_) => return Err("devgpu: the blob is not mapped"),
+            None => return Err("devgpu: resource is not owned by this context"),
         };
-        if !valid_rect(src_rect) || !valid_rect(dst_rect) {
-            return Err("devgpu: invalid blit rectangle");
-        }
-        self.backend.host_blit(ctx_id, src, dst, src_rect, dst_rect)
+        let [_, x, y, width, height, dst_x, dst_y, stride] = args[..] else {
+            return Err("devgpu: blit takes eight decimal arguments");
+        };
+        let src_rect = GpuRect::new(x, y, width, height);
+        readback(&mut self.backend, src, src_rect, stride, dst_x, dst_y, blob_len).map(|_| ())
     }
 
     fn blob_write(&mut self, c: &mut Chan, ctx_id: u32, buf: &[u8]) -> Result<()> {
@@ -2423,6 +2590,102 @@ impl<B: GpuBackend> GpuDevice<B> {
             let _ = self.free_blob(ctx_id, resource_id);
         }
         result
+    }
+
+    /// Prove the readback end to end: one mapped blob holds a 128x128
+    /// image of two patterns, and three rectangles of it — the first at
+    /// the image's origin, the second off it, the third a strip inside the
+    /// second — are each drawn into the scanout and read back from the
+    /// scanout's backing.  The patterns stay on the display; the blob is
+    /// freed.
+    pub fn readback_selftest(&mut self, ctx_id: u32) -> Result<ReadbackSelftest> {
+        if !self.venus {
+            return Err("devgpu: the readback requires the Venus feature set");
+        }
+        if self.backend.hostmem_size().is_none() {
+            return Err("devgpu: the device has no host memory aperture");
+        }
+        const SIDE: usize = 128;
+        const STRIDE: usize = SIDE * 4;
+        const DRAWS: [(GpuRect, (u32, u32)); 3] = [
+            (GpuRect::new(0, 0, 64, 64), (16, 16)),
+            (GpuRect::new(64, 64, 64, 64), (80, 80)),
+            (GpuRect::new(96, 96, 32, 16), (144, 144)),
+        ];
+        // Two patterns in Plan 9's 0xRRGGBBAA word.  The word's outer
+        // bytes are 0xFF, so each is opaque under both scanout formats the
+        // arches bind (x86_64 reads the bytes A,B,G,R; aarch64 B,G,R,A).
+        // Each carries its coordinate's low nibble in the green byte, the
+        // one both formats read as green: A its column, everywhere but the
+        // bottom-right quadrant; B its row there, over a high green byte —
+        // so the two read as different colours under either format (x86_64
+        // A red and B yellow; aarch64 A blue and B cyan).
+        let mut image = [0u8; STRIDE * SIDE];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let green =
+                    if x >= 64 && y >= 64 { 0xF0 | (y as u32 & 0xF) } else { x as u32 & 0xF };
+                let pixel = 0xFF00_00FF | (green << 16);
+                let at = y * STRIDE + x * 4;
+                image[at..at + 4].copy_from_slice(&pixel.to_le_bytes());
+            }
+        }
+        let blob =
+            self.alloc_blob(ctx_id, image.len() as u64, BlobUsage::HostMappableStaging, None)?;
+        let drawn = self.readback_selftest_draw(ctx_id, blob.gpu_res_id, &image, STRIDE, &DRAWS);
+        let _ = self.free_blob(ctx_id, blob.gpu_res_id);
+        drawn.map(|draws| ReadbackSelftest {
+            image: (SIDE as u32, SIDE as u32),
+            blob_bytes: image.len() as u64,
+            draws,
+        })
+    }
+
+    /// The selftest's draws through [`readback`], each read back from the
+    /// scanout with [`GpuBackend::scanout_load`] and compared with the image.
+    fn readback_selftest_draw(
+        &mut self,
+        ctx_id: u32,
+        resource_id: u32,
+        image: &[u8],
+        stride: usize,
+        draws: &[(GpuRect, (u32, u32)); 3],
+    ) -> Result<[ReadbackDraw; 3]> {
+        if self.mapped_blob(ctx_id, resource_id, 0, image.len() as u64).is_err() {
+            return Err("devgpu: the blob was not mapped");
+        }
+        self.blob_store(ctx_id, resource_id, 0, image)?;
+        let mut seen = [0u8; 64 * 4];
+        let mut out = [ReadbackDraw { src: draws[0].0, dst: draws[0].1 }; 3];
+        for (out, &(src, dst)) in out.iter_mut().zip(draws) {
+            let Some(shown) = readback(
+                &mut self.backend,
+                resource_id,
+                src,
+                stride as u32,
+                dst.0,
+                dst.1,
+                image.len() as u64,
+            )?
+            else {
+                return Err("devgpu: the scanout is too small for the readback selftest");
+            };
+            // What the clip left of the source rectangle: its top-left part.
+            let (x, y) = (src.x, src.y);
+            for row in 0..shown.height {
+                let line = &mut seen[..shown.width as usize * 4];
+                self.backend.scanout_load(shown.x, shown.y + row, line)?;
+                let at = (y + row) as usize * stride + x as usize * 4;
+                if line != &image[at..at + line.len()] {
+                    return Err("devgpu: the scanout did not take the readback's pattern");
+                }
+            }
+            *out = ReadbackDraw {
+                src: GpuRect::new(x, y, shown.width, shown.height),
+                dst: (shown.x, shown.y),
+            };
+        }
+        Ok(out)
     }
 
     /// Take back a blob the device is not to keep (a failed alloc's
@@ -2903,30 +3166,55 @@ fn scanout_hook(
     live_device(|device| device.backend_mut().scanout_flush_rect(fb, dirty))
 }
 
-/// devdraw's hook for a host blit through the live backend.
+/// devdraw's hook: the readback of the drawn source through the live
+/// backend.  The source image is the blob — its top-left pixel at offset
+/// 0, `src_stride` bytes to a row — and the destination is the scanout
+/// resource every client's screen is bound to.
+///
+/// The readback lays its rows into the scanout's backing behind
+/// devdraw's images: nothing is written to the destination image, and
+/// devdraw marks the destination rectangle dirty once this returns, so
+/// the client's next flush sends that image's own pixels for it and what
+/// was read back leaves the display.  A rectangle read back stays shown
+/// only until something flushes over it — the present protocol that
+/// settles this (the rows into the destination image as well, or no
+/// dirty mark) is not this hook's to choose.
 struct LiveHostBlit;
 
 impl crate::devdraw::HostBlit for LiveHostBlit {
     fn blit(&mut self, cmd: &crate::devdraw::BlitCmd) -> Result<()> {
+        // The clipped rectangle, in the image's own coordinates.
+        let inside = |at: i32, origin: i32| {
+            u32::try_from(i64::from(at) - i64::from(origin))
+                .map_err(|_| "devgpu: the rectangle is outside the image")
+        };
         let src = GpuRect::new(
-            cmd.src_rect.min.x.max(0) as u32,
-            cmd.src_rect.min.y.max(0) as u32,
-            cmd.src_rect.dx().max(0) as u32,
-            cmd.src_rect.dy().max(0) as u32,
+            inside(cmd.src_rect.min.x, cmd.src_origin.x)?,
+            inside(cmd.src_rect.min.y, cmd.src_origin.y)?,
+            cmd.src_rect.dx().unsigned_abs(),
+            cmd.src_rect.dy().unsigned_abs(),
         );
-        let dst = GpuRect::new(
-            cmd.dst_point.x.max(0) as u32,
-            cmd.dst_point.y.max(0) as u32,
-            src.width,
-            src.height,
-        );
-        live_device(|device| device.backend_mut().host_blit(0, cmd.src_res, cmd.dst_res, src, dst))
+        let dst = |at: i32| {
+            u32::try_from(at).map_err(|_| "devgpu: the destination is outside the scanout")
+        };
+        let (dst_x, dst_y) = (dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?);
+        live_device(|device| {
+            if device.backend().scanout_resource() != Some(cmd.dst_res) {
+                return Err("devgpu: the readback's destination is the scanout resource");
+            }
+            let Some(blob_len) = device.mapped_blob_len(cmd.src_res) else {
+                return Err("devgpu: the drawn image is not a mapped blob");
+            };
+            readback(device.backend_mut(), cmd.src_res, src, cmd.src_stride, dst_x, dst_y, blob_len)
+                .map(|_| ())
+        })
     }
 }
 
 /// The boot gate's `#G` proof: attach, `clone`, and the context's `ctl`
-/// (which issues `GET_DISPLAY_INFO` through the live backend), then the
-/// `#i` draw+flush check.  Boot context, once.
+/// (which issues `GET_DISPLAY_INFO` through the live backend), the blob
+/// map selftest, the `#i` draw+flush check, and the readback selftest.
+/// Boot context, once.
 pub fn boot_check() -> Result<()> {
     let (ctx, ctl) = live_device(|device| {
         let root = device.attach();
@@ -2979,5 +3267,62 @@ pub fn boot_check() -> Result<()> {
             crate::println!("devgpu: blob map selftest FAIL: {why}");
         }
     }
-    crate::devdraw::boot_check()
+    crate::devdraw::boot_check()?;
+    // The readback's proof, last so its patterns stay on the display:
+    // two patterns in one blob, three rectangles of them drawn into the
+    // scanout and read back from its backing.  (The devdraw check above
+    // bound the scanout.)  A device without an aperture cannot map a
+    // blob, and the proof's patterns reach +176+160.
+    let scope = live_device(|device| {
+        if !device.venus() {
+            return Ok(None);
+        }
+        let small = device
+            .backend()
+            .scanout_size()
+            .is_none_or(|(width, height)| width < 176 || height < 160);
+        Ok(Some((device.hostmem_size(), small)))
+    })?;
+    let Some((aperture, small)) = scope else {
+        return Ok(());
+    };
+    if aperture.is_none() {
+        crate::println!(
+            "devgpu: readback selftest skipped: the device has no host memory aperture"
+        );
+        return Ok(());
+    }
+    if small {
+        crate::println!("devgpu: readback selftest skipped: the scanout is smaller than 176x160");
+        return Ok(());
+    }
+    let seen =
+        live_device(|device| device.readback_selftest(ctx)).map_err(alloc::string::String::from);
+    match seen {
+        Ok(seen) => crate::println!(
+            "devgpu: readback selftest ok (a {}x{} image in one {}-byte blob: {}; each read back from the scanout)",
+            seen.image.0,
+            seen.image.1,
+            seen.blob_bytes,
+            seen.draws
+                .iter()
+                .map(|draw| {
+                    alloc::format!(
+                        "{}x{} from +{}+{} at scanout +{}+{}",
+                        draw.src.width,
+                        draw.src.height,
+                        draw.src.x,
+                        draw.src.y,
+                        draw.dst.0,
+                        draw.dst.1
+                    )
+                })
+                .collect::<alloc::vec::Vec<_>>()
+                .join(", ")
+        ),
+        Err(why) => {
+            crate::println!("devgpu: readback selftest FAIL: {why}");
+        }
+    }
+    Ok(())
 }
