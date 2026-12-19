@@ -149,6 +149,13 @@ pub const CATALOG: &[PackageRecord] = &[
         &["/<objtype>/bin/r9-git", "/bin/git"],
         &[],
     ),
+    pkg(
+        "r9-starship",
+        Some("r9-starship"),
+        SYSTEM_LAYERS,
+        &["/<objtype>/bin/r9-starship", "/bin/starship"],
+        &[],
+    ),
     sys_pkg!("rio"),
     sys_pkg!("acme"),
     sys_pkg!("sam"),
@@ -216,6 +223,7 @@ pub const CATALOG: &[PackageRecord] = &[
     src_pkg!("libstd-r9-src"),
     src_pkg!("r9-man"),
     src_pkg!("r9-fonts"),
+    src_pkg!("r9-nerd-fonts"),
     src_pkg!("r9-wallpapers"),
 ];
 
@@ -233,6 +241,7 @@ pub const DESKTOP_SYSTEM_PACKAGES: &[&str] = &[
 ];
 
 pub const DESKTOP_SOURCE_TREES: &[&str] = &["r9-fonts"];
+pub const NERD_FONT_SOURCE_TREE: &str = "r9-nerd-fonts";
 
 pub const TOOLCHAIN_CRANELIFT_PACKAGES: &[&str] = &["rustc", "rust-lld", "r9-build"];
 pub const TOOLCHAIN_LLVM_PACKAGES: &[&str] = &["rustc-llvm", "rust-lld", "cargo"];
@@ -283,6 +292,7 @@ pub struct RoleAutoWire {
     pub chat: bool,
     pub r9sl: bool,
     pub git: bool,
+    pub starship: bool,
     pub user_packages: Vec<String>,
 }
 
@@ -337,12 +347,28 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
     if selection.git {
         add(&mut packages, "r9-git");
     }
+    if selection.starship {
+        add(&mut packages, "r9-starship");
+    }
     for name in &selection.user_packages {
         if has_package(name) {
             packages.push(name.clone());
         }
     }
     packages
+}
+
+/// Source/asset bundles auto-wired into `environment.sourceTrees`, mirrored
+/// by `role_source_trees` in `nix/pkgs/r9pkgs.nix`.
+pub fn role_source_trees(desktop: bool, ttf_font: bool, starship: bool) -> Vec<String> {
+    let mut trees = Vec::new();
+    if desktop {
+        trees.extend(DESKTOP_SOURCE_TREES.iter().map(|name| (*name).to_owned()));
+        if ttf_font || starship {
+            trees.push(NERD_FONT_SOURCE_TREE.to_owned());
+        }
+    }
+    trees
 }
 
 pub fn lookup(name: &str) -> Option<&'static PackageRecord> {
@@ -412,6 +438,7 @@ mod tests {
             "migd",
             "migctl",
             "r9-git",
+            "r9-starship",
             "stats",
             "bar",
             "paint",
@@ -425,10 +452,44 @@ mod tests {
             "libstd-r9-src",
             "r9-man",
             "r9-fonts",
+            "r9-nerd-fonts",
             "r9-wallpapers",
         ] {
             assert!(has_package(name), "missing catalog package {name}");
         }
+    }
+
+    #[test]
+    fn r9_starship_and_nerd_fonts_catalog_entries_match_contract() {
+        let starship = lookup("r9-starship").unwrap();
+        assert_eq!(starship.binary_crate, Some("r9-starship"));
+        assert_eq!(starship.allowed_layers, SYSTEM_LAYERS);
+        assert_eq!(starship.bins, &["/<objtype>/bin/r9-starship", "/bin/starship"]);
+        assert!(starship.sysroot_files.is_empty());
+        assert!(allowed_in_layer("r9-starship", "system"));
+        assert!(!is_source_package("r9-starship"));
+        assert!(!is_initrd_package("r9-starship"));
+
+        let fonts = lookup("r9-nerd-fonts").unwrap();
+        assert_eq!(fonts.binary_crate, None);
+        assert_eq!(fonts.allowed_layers, SOURCE_LAYERS);
+        assert!(fonts.bins.is_empty());
+        assert!(fonts.sysroot_files.is_empty());
+        assert!(is_source_package("r9-nerd-fonts"));
+        assert!(!is_initrd_package("r9-nerd-fonts"));
+    }
+
+    #[test]
+    fn starship_and_fonts_role_auto_wiring_cases() {
+        let selection = RoleAutoWire { starship: true, ..RoleAutoWire::default() };
+        assert_eq!(role_system_packages(&selection), vec!["r9-starship"]);
+        assert!(role_system_packages(&RoleAutoWire::default()).is_empty());
+
+        assert!(role_source_trees(false, true, true).is_empty());
+        assert_eq!(role_source_trees(true, false, false), vec!["r9-fonts"]);
+        assert_eq!(role_source_trees(true, true, false), vec!["r9-fonts", "r9-nerd-fonts"]);
+        assert_eq!(role_source_trees(true, false, true), vec!["r9-fonts", "r9-nerd-fonts"]);
+        assert_eq!(role_source_trees(true, true, true), vec!["r9-fonts", "r9-nerd-fonts"]);
     }
 
     #[test]

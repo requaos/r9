@@ -304,7 +304,9 @@ pub fn format_default(default: DefaultRule) -> String {
         DefaultRule::SystemPackages => {
             "r9pkgs.base_system_packages ++ roleSystemPackages".to_owned()
         }
-        DefaultRule::SourceTrees => "desktop ? r9pkgs.desktop_source_trees : [ ]".to_owned(),
+        DefaultRule::SourceTrees => {
+            "r9pkgs.role_source_trees { desktopEnable; ttfFont; starshipEnable }".to_owned()
+        }
         DefaultRule::BootRootMethod => {
             "fossil.enable && fossil.partition != null ? \"fossil\" : \"paqfs\"".to_owned()
         }
@@ -462,6 +464,7 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
             add_code(&mut codes, "E_DESKTOP_PATH");
             add_code(&mut codes, "E_DESKTOP_FONT_SOURCE");
         }
+        "services.desktop.shell.font.fallbackPaths" => add_code(&mut codes, "E_DESKTOP_PATH"),
         "services.desktop.shell.font.scale"
         | "services.desktop.shell.font.size"
         | "services.desktop.shell.font.lineSpacing"
@@ -482,11 +485,37 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         "services.webfs.maxRedirects" => add_code(&mut codes, "E_WEBFS_REDIRECTS"),
         "programs.git.geometricFactor" => add_code(&mut codes, "E_GIT_GEOMETRIC_FACTOR"),
         "programs.git.packCacheMiB" => add_code(&mut codes, "E_GIT_PACK_CACHE"),
+        "programs.rc.lineEditor" => add_code(&mut codes, "E_RC_LINE_EDITOR"),
+        "programs.rc.completions.dirs" | "programs.rc.history.path" => {
+            add_code(&mut codes, "E_RC_PATH")
+        }
+        "programs.rc.autosuggest.sources" => add_code(&mut codes, "E_RC_SUGGEST_SOURCE"),
+        "programs.rc.history.maxEntries" => add_code(&mut codes, "E_RC_HISTORY_LIMIT"),
+        "programs.starship.mode" => add_code(&mut codes, "E_STARSHIP_MODE"),
+        "programs.starship.preset" => add_code(&mut codes, "E_STARSHIP_PRESET"),
+        "programs.starship.configPath" => add_code(&mut codes, "E_STARSHIP_PATH"),
+        "programs.starship.extraToml" => add_code(&mut codes, "E_STARSHIP_TOML"),
+        "programs.starship.settings.commandTimeoutMs" => add_code(&mut codes, "E_STARSHIP_TIMEOUT"),
+        "programs.starship.settings.palette" => add_code(&mut codes, "E_STARSHIP_PALETTE"),
+        "programs.starship.settings.palettes" => add_code(&mut codes, "E_STARSHIP_COLOR"),
+        "programs.starship.settings.envVar"
+        | "programs.starship.settings.custom"
+        | "programs.starship.settings.modules.directory.truncationLength"
+        | "programs.starship.settings.modules.gitBranch.truncationLength"
+        | "programs.starship.settings.modules.hostname.trimAt"
+        | "programs.starship.settings.modules.cmdDuration.minTime"
+        | "programs.starship.settings.modules.jobs.threshold"
+        | "programs.starship.settings.modules.memoryUsage.threshold" => {
+            add_code(&mut codes, "E_STARSHIP_MODULE")
+        }
         "users.users" => add_code(&mut codes, "E_UNKNOWN_PKG"),
         _ => {}
     }
     if path.starts_with("services.desktop.theme.colors.") {
         add_code(&mut codes, "E_DESKTOP_COLOR");
+    }
+    if path.starts_with("programs.rc.syntaxHighlight.colors.") {
+        add_code(&mut codes, "E_RC_COLOR");
     }
     codes
 }
@@ -592,6 +621,41 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         | "programs.toolchain.vendorDir"
         | "programs.toolchain.pipeProcMacros" => {
             "Projected into canonical spec/digest; toolchain metadata."
+        }
+        "programs.rc.enable" => "Emits svc/rc.cfg for interactive rc when enabled.",
+        "programs.rc.lineEditor"
+        | "programs.rc.trueColor"
+        | "programs.rc.syntaxHighlight.enable"
+        | "programs.rc.completions.enable"
+        | "programs.rc.completions.menu"
+        | "programs.rc.completions.dirs"
+        | "programs.rc.autosuggest.enable"
+        | "programs.rc.autosuggest.sources"
+        | "programs.rc.history.enable"
+        | "programs.rc.history.path"
+        | "programs.rc.history.maxEntries"
+        | "programs.rc.history.ignoreDuplicates"
+        | "programs.rc.history.ignoreSpace" => "Written to svc/rc.cfg.",
+        "programs.starship.enable" => {
+            "Auto-wires r9-starship and emits svc/starship.toml and svc/starship.rc."
+        }
+        "programs.starship.mode" => "Selects daemon unit vs oneshot prompt execution.",
+        "programs.starship.preset"
+        | "programs.starship.configPath"
+        | "programs.starship.extraToml"
+        | "programs.starship.settings.format"
+        | "programs.starship.settings.rightFormat"
+        | "programs.starship.settings.addNewline"
+        | "programs.starship.settings.commandTimeoutMs"
+        | "programs.starship.settings.palette"
+        | "programs.starship.settings.palettes"
+        | "programs.starship.settings.envVar"
+        | "programs.starship.settings.custom" => "Serialized to svc/starship.toml.",
+        "services.desktop.shell.font.fallbackPaths" => {
+            "Written as repeated shell.font.fallbackPaths lines in svc/desktop.cfg."
+        }
+        "services.desktop.shell.trueColor" => {
+            "Written as shell.trueColor in svc/desktop.cfg and exports COLORTERM=truecolor."
         }
         "users.principals" => "Projected identity map; packages auto-wired into generation set.",
         "users.users" => "User packages contribute to generation package set; profiles projected.",

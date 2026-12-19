@@ -10,7 +10,9 @@ use rowan::ast::AstNode;
 use crate::error::{NixCfgError, SourceSpan};
 use crate::parser::compute_line_starts;
 use crate::schema::{
-    Arch, AuthorityMode, DesktopRole, Ipv4Config, NodeSpec, desktop_customization_leaves,
+    Arch, AuthorityMode, DesktopRole, Ipv4Config, NodeSpec, RcSpec, StarshipEntrySpec,
+    StarshipEntryValue, StarshipModulesSpec, StarshipSettingsSpec, StarshipSpec,
+    desktop_customization_leaves,
 };
 use crate::value::NixValue;
 
@@ -293,6 +295,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         chat: spec.services.chat.enable,
         r9sl: spec.services.r9sl.enable,
         git: spec.programs.git.enable,
+        starship: spec.programs.starship.enable,
         user_packages: spec
             .users
             .users
@@ -314,11 +317,12 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         ));
     }
 
-    let mut default_sources: Vec<String> = if spec.services.desktop.enable {
-        crate::pkgs::DESKTOP_SOURCE_TREES.iter().map(|name| (*name).to_owned()).collect()
-    } else {
-        Vec::new()
-    };
+    let mut default_sources: Vec<String> = crate::pkgs::role_source_trees(
+        spec.services.desktop.enable,
+        spec.services.desktop.settings.shell.font.source
+            == crate::r9_desktop_config::FontSource::Ttf,
+        spec.programs.starship.enable,
+    );
     normalize_package_list(&mut default_sources);
     if spec.environment.source_trees != default_sources {
         out.push_str(&format!(
@@ -583,6 +587,21 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             out.push_str("    pipeProcMacros = false;\n");
         }
         out.push_str("  };\n\n");
+    }
+    if let Some(rc_value) =
+        strip_nix_defaults(&rc_to_nix(&spec.programs.rc), Some(&rc_to_nix(&RcSpec::default())))
+    {
+        out.push_str("  programs.rc = ");
+        out.push_str(&format_nix_value(&rc_value, 1));
+        out.push_str(";\n\n");
+    }
+    if let Some(starship_value) = strip_nix_defaults(
+        &starship_to_nix(&spec.programs.starship),
+        Some(&starship_to_nix(&StarshipSpec::default())),
+    ) {
+        out.push_str("  programs.starship = ");
+        out.push_str(&format_nix_value(&starship_value, 1));
+        out.push_str(";\n\n");
     }
 
     if !spec.users.principals.is_empty() {
@@ -1685,6 +1704,293 @@ fn nv_attrs_owned(mut fields: Vec<(String, NixValue)>) -> NixValue {
         map.insert(key, crate::value::AnnotatedValue { value, span: span.clone() });
     }
     NixValue::Attrs(map)
+}
+
+fn strip_nix_defaults(value: &NixValue, default: Option<&NixValue>) -> Option<NixValue> {
+    if let (NixValue::Attrs(current), Some(NixValue::Attrs(default_map))) = (value, default) {
+        let mut out = BTreeMap::new();
+        for (key, annotated) in current {
+            let child_default = default_map.get(key).map(|entry| &entry.value);
+            if let Some(stripped) = strip_nix_defaults(&annotated.value, child_default) {
+                out.insert(
+                    key.clone(),
+                    crate::value::AnnotatedValue {
+                        value: stripped,
+                        span: annotated.span.clone(),
+                    },
+                );
+            }
+        }
+        return if out.is_empty() { None } else { Some(NixValue::Attrs(out)) };
+    }
+    if let Some(default) = default
+        && format_nix_value(value, 0) == format_nix_value(default, 0)
+    {
+        return None;
+    }
+    Some(value.clone())
+}
+
+fn nv_str_list(items: &[String]) -> NixValue {
+    NixValue::List(items.iter().map(|item| NixValue::Str(item.clone())).collect())
+}
+
+fn nv_string_map(map: &BTreeMap<String, String>) -> NixValue {
+    nv_attrs_owned(
+        map.iter().map(|(key, value)| (key.clone(), NixValue::Str(value.clone()))).collect(),
+    )
+}
+
+fn nv_entry_value(value: &StarshipEntryValue) -> NixValue {
+    match value {
+        StarshipEntryValue::Str(text) => NixValue::Str(text.clone()),
+        StarshipEntryValue::Bool(flag) => NixValue::Bool(*flag),
+        StarshipEntryValue::Int(number) => NixValue::Int(*number),
+        StarshipEntryValue::Null | StarshipEntryValue::Other(_) => NixValue::Null,
+    }
+}
+
+fn nv_entries(entries: &BTreeMap<String, StarshipEntrySpec>) -> NixValue {
+    nv_attrs_owned(
+        entries
+            .iter()
+            .map(|(name, entry)| {
+                let fields = nv_attrs_owned(
+                    entry
+                        .fields
+                        .iter()
+                        .map(|(field, value)| (field.clone(), nv_entry_value(value)))
+                        .collect(),
+                );
+                (name.clone(), fields)
+            })
+            .collect(),
+    )
+}
+
+fn rc_to_nix(rc: &RcSpec) -> NixValue {
+    let colors = &rc.syntax_highlight.colors;
+    let colors_value = nv_attrs(vec![
+        ("commandValid", opt_nv_str(&colors.command_valid)),
+        ("commandInvalid", opt_nv_str(&colors.command_invalid)),
+        ("keyword", opt_nv_str(&colors.keyword)),
+        ("variable", opt_nv_str(&colors.variable)),
+        ("string", opt_nv_str(&colors.string)),
+        ("operator", opt_nv_str(&colors.operator)),
+        ("redirect", opt_nv_str(&colors.redirect)),
+        ("comment", opt_nv_str(&colors.comment)),
+        ("error", opt_nv_str(&colors.error)),
+        ("suggestion", opt_nv_str(&colors.suggestion)),
+        ("menuSelectedBg", opt_nv_str(&colors.menu_selected_bg)),
+        ("menuSelectedFg", opt_nv_str(&colors.menu_selected_fg)),
+    ]);
+    nv_attrs(vec![
+        ("enable", NixValue::Bool(rc.enable)),
+        ("lineEditor", NixValue::Str(rc.line_editor.clone())),
+        ("trueColor", NixValue::Bool(rc.true_color)),
+        (
+            "syntaxHighlight",
+            nv_attrs(vec![
+                ("enable", NixValue::Bool(rc.syntax_highlight.enable)),
+                ("colors", colors_value),
+            ]),
+        ),
+        (
+            "completions",
+            nv_attrs(vec![
+                ("enable", NixValue::Bool(rc.completions.enable)),
+                ("menu", NixValue::Bool(rc.completions.menu)),
+                ("dirs", nv_str_list(&rc.completions.dirs)),
+            ]),
+        ),
+        (
+            "autosuggest",
+            nv_attrs(vec![
+                ("enable", NixValue::Bool(rc.autosuggest.enable)),
+                ("sources", nv_str_list(&rc.autosuggest.sources)),
+            ]),
+        ),
+        (
+            "history",
+            nv_attrs(vec![
+                ("enable", NixValue::Bool(rc.history.enable)),
+                ("path", opt_nv_str(&rc.history.path)),
+                ("maxEntries", NixValue::Int(rc.history.max_entries)),
+                ("ignoreDuplicates", NixValue::Bool(rc.history.ignore_duplicates)),
+                ("ignoreSpace", NixValue::Bool(rc.history.ignore_space)),
+            ]),
+        ),
+    ])
+}
+
+fn starship_modules_to_nix(modules: &StarshipModulesSpec) -> NixValue {
+    let character = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.character.disabled)),
+        ("format", opt_nv_str(&modules.character.format)),
+        ("successSymbol", opt_nv_str(&modules.character.success_symbol)),
+        ("errorSymbol", opt_nv_str(&modules.character.error_symbol)),
+    ]);
+    let directory = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.directory.disabled)),
+        ("format", opt_nv_str(&modules.directory.format)),
+        ("style", opt_nv_str(&modules.directory.style)),
+        ("truncationLength", NixValue::Int(modules.directory.truncation_length)),
+        ("truncationSymbol", opt_nv_str(&modules.directory.truncation_symbol)),
+        ("truncateToRepo", NixValue::Bool(modules.directory.truncate_to_repo)),
+        ("readOnly", NixValue::Bool(modules.directory.read_only)),
+        ("readOnlyStyle", opt_nv_str(&modules.directory.read_only_style)),
+        ("homeSymbol", opt_nv_str(&modules.directory.home_symbol)),
+        ("substitutions", nv_string_map(&modules.directory.substitutions)),
+    ]);
+    let git_branch = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.git_branch.disabled)),
+        ("format", opt_nv_str(&modules.git_branch.format)),
+        ("symbol", opt_nv_str(&modules.git_branch.symbol)),
+        ("style", opt_nv_str(&modules.git_branch.style)),
+        ("truncationLength", NixValue::Int(modules.git_branch.truncation_length)),
+        ("onlyAttached", NixValue::Bool(modules.git_branch.only_attached)),
+    ]);
+    let git_status = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.git_status.disabled)),
+        ("format", opt_nv_str(&modules.git_status.format)),
+        ("style", opt_nv_str(&modules.git_status.style)),
+        ("conflicted", opt_nv_str(&modules.git_status.conflicted)),
+        ("ahead", opt_nv_str(&modules.git_status.ahead)),
+        ("behind", opt_nv_str(&modules.git_status.behind)),
+        ("diverged", opt_nv_str(&modules.git_status.diverged)),
+        ("untracked", opt_nv_str(&modules.git_status.untracked)),
+        ("stashed", opt_nv_str(&modules.git_status.stashed)),
+        ("modified", opt_nv_str(&modules.git_status.modified)),
+        ("staged", opt_nv_str(&modules.git_status.staged)),
+        ("renamed", opt_nv_str(&modules.git_status.renamed)),
+        ("deleted", opt_nv_str(&modules.git_status.deleted)),
+    ]);
+    let username = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.username.disabled)),
+        ("showAlways", NixValue::Bool(modules.username.show_always)),
+        ("format", opt_nv_str(&modules.username.format)),
+        ("styleUser", opt_nv_str(&modules.username.style_user)),
+        ("styleRoot", opt_nv_str(&modules.username.style_root)),
+    ]);
+    let hostname = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.hostname.disabled)),
+        ("sshOnly", NixValue::Bool(modules.hostname.ssh_only)),
+        ("format", opt_nv_str(&modules.hostname.format)),
+        ("style", opt_nv_str(&modules.hostname.style)),
+        ("trimAt", NixValue::Int(modules.hostname.trim_at)),
+    ]);
+    let cmd_duration = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.cmd_duration.disabled)),
+        ("minTime", NixValue::Int(modules.cmd_duration.min_time)),
+        ("format", opt_nv_str(&modules.cmd_duration.format)),
+        ("style", opt_nv_str(&modules.cmd_duration.style)),
+        ("showMilliseconds", NixValue::Bool(modules.cmd_duration.show_milliseconds)),
+    ]);
+    let status = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.status.disabled)),
+        ("format", opt_nv_str(&modules.status.format)),
+        ("symbol", opt_nv_str(&modules.status.symbol)),
+        ("style", opt_nv_str(&modules.status.style)),
+        ("mapSymbol", NixValue::Bool(modules.status.map_symbol)),
+    ]);
+    let time = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.time.disabled)),
+        ("format", opt_nv_str(&modules.time.format)),
+        ("style", opt_nv_str(&modules.time.style)),
+        ("timeFormat", opt_nv_str(&modules.time.time_format)),
+        ("use12hr", NixValue::Bool(modules.time.use_12hr)),
+    ]);
+    let jobs = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.jobs.disabled)),
+        ("format", opt_nv_str(&modules.jobs.format)),
+        ("symbol", opt_nv_str(&modules.jobs.symbol)),
+        ("style", opt_nv_str(&modules.jobs.style)),
+        ("threshold", NixValue::Int(modules.jobs.threshold)),
+    ]);
+    let rust = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.rust.disabled)),
+        ("format", opt_nv_str(&modules.rust.format)),
+        ("symbol", opt_nv_str(&modules.rust.symbol)),
+        ("style", opt_nv_str(&modules.rust.style)),
+        ("detectExtensions", nv_str_list(&modules.rust.detect_extensions)),
+        ("detectFiles", nv_str_list(&modules.rust.detect_files)),
+    ]);
+    let nix_shell = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.nix_shell.disabled)),
+        ("format", opt_nv_str(&modules.nix_shell.format)),
+        ("symbol", opt_nv_str(&modules.nix_shell.symbol)),
+        ("style", opt_nv_str(&modules.nix_shell.style)),
+        ("impureMsg", opt_nv_str(&modules.nix_shell.impure_msg)),
+        ("pureMsg", opt_nv_str(&modules.nix_shell.pure_msg)),
+    ]);
+    let memory_usage = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.memory_usage.disabled)),
+        ("threshold", NixValue::Int(modules.memory_usage.threshold)),
+        ("format", opt_nv_str(&modules.memory_usage.format)),
+        ("symbol", opt_nv_str(&modules.memory_usage.symbol)),
+        ("style", opt_nv_str(&modules.memory_usage.style)),
+    ]);
+    let r9_mesh = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.r9_mesh.disabled)),
+        ("format", opt_nv_str(&modules.r9_mesh.format)),
+        ("symbol", opt_nv_str(&modules.r9_mesh.symbol)),
+        ("style", opt_nv_str(&modules.r9_mesh.style)),
+    ]);
+    let r9_generation = nv_attrs(vec![
+        ("disabled", NixValue::Bool(modules.r9_generation.disabled)),
+        ("format", opt_nv_str(&modules.r9_generation.format)),
+        ("symbol", opt_nv_str(&modules.r9_generation.symbol)),
+        ("style", opt_nv_str(&modules.r9_generation.style)),
+    ]);
+    nv_attrs(vec![
+        ("character", character),
+        ("directory", directory),
+        ("gitBranch", git_branch),
+        ("gitStatus", git_status),
+        ("username", username),
+        ("hostname", hostname),
+        ("cmdDuration", cmd_duration),
+        ("status", status),
+        ("time", time),
+        ("jobs", jobs),
+        ("rust", rust),
+        ("nixShell", nix_shell),
+        ("memoryUsage", memory_usage),
+        ("r9Mesh", r9_mesh),
+        ("r9Generation", r9_generation),
+    ])
+}
+
+fn starship_settings_to_nix(settings: &StarshipSettingsSpec) -> NixValue {
+    let palettes = nv_attrs_owned(
+        settings
+            .palettes
+            .iter()
+            .map(|(name, colors)| (name.clone(), nv_string_map(colors)))
+            .collect(),
+    );
+    nv_attrs(vec![
+        ("format", opt_nv_str(&settings.format)),
+        ("rightFormat", opt_nv_str(&settings.right_format)),
+        ("addNewline", NixValue::Bool(settings.add_newline)),
+        ("commandTimeoutMs", NixValue::Int(settings.command_timeout_ms)),
+        ("palette", opt_nv_str(&settings.palette)),
+        ("palettes", palettes),
+        ("modules", starship_modules_to_nix(&settings.modules)),
+        ("envVar", nv_entries(&settings.env_var)),
+        ("custom", nv_entries(&settings.custom)),
+    ])
+}
+
+fn starship_to_nix(spec: &StarshipSpec) -> NixValue {
+    nv_attrs(vec![
+        ("enable", NixValue::Bool(spec.enable)),
+        ("mode", NixValue::Str(spec.mode.clone())),
+        ("preset", opt_nv_str(&spec.preset)),
+        ("configPath", opt_nv_str(&spec.config_path)),
+        ("extraToml", opt_nv_str(&spec.extra_toml)),
+        ("settings", starship_settings_to_nix(&spec.settings)),
+    ])
 }
 
 /// Customization leaves that differ from the declared defaults.

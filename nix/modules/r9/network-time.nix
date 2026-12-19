@@ -22,11 +22,15 @@ let
     chatEnable = config.services.chat.enable;
     r9slEnable = config.services.r9sl.enable;
     gitEnable = config.programs.git.enable;
+    starshipEnable = config.programs.starship.enable;
     userPackages = lib.concatMap (user: user.packages) (builtins.attrValues config.users.users);
   };
 
-  roleSourceTrees =
-    lib.optionals config.services.desktop.enable r9pkgs.desktop_source_trees;
+  roleSourceTrees = r9pkgs.role_source_trees {
+    desktopEnable = config.services.desktop.enable;
+    ttfFont = config.services.desktop.shell.font.source == "ttf";
+    starshipEnable = config.programs.starship.enable;
+  };
 
   isValidSysname = s:
     let len = builtins.stringLength s;

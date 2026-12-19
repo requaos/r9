@@ -33,7 +33,13 @@ use self::desktop_apps::{
 };
 pub use self::network_time::{EnvironmentSpec, Ipv4Config, NetworkInterfaceSpec};
 pub use self::programs_users::{
-    GitSpec, PrincipalSpec, ProgramsSpec, ToolchainSpec, UserSpec, UsersSpec,
+    CharacterModuleSpec, CmdDurationModuleSpec, DirectoryModuleSpec, GitBranchModuleSpec, GitSpec,
+    GitStatusModuleSpec, HostnameModuleSpec, JobsModuleSpec, MemoryUsageModuleSpec,
+    NixShellModuleSpec, PrincipalSpec, ProgramsSpec, R9GenerationModuleSpec, R9MeshModuleSpec,
+    RcAutosuggestSpec, RcColorsSpec, RcCompletionsSpec, RcHistorySpec, RcSpec,
+    RcSyntaxHighlightSpec, RustModuleSpec, StarshipEntrySpec, StarshipEntryValue,
+    StarshipModulesSpec, StarshipSettingsSpec, StarshipSpec, StatusModuleSpec, TimeModuleSpec,
+    ToolchainSpec, UserSpec, UsernameModuleSpec, UsersSpec,
 };
 pub use self::security_mesh::{
     AuthorityMode, AuthoritySpec, CpuRole, CrlsyncSpec, DiscoverSpec, DmzRoles, EnrollsrvSpec,
@@ -50,7 +56,10 @@ use self::network_time::{
     ENVIRONMENT, NETWORKING, TIME, validate_env_var_name, validate_namespace_line,
     validate_timezone,
 };
-use self::programs_users::{PROGRAMS, USERS, default_user_home, validate_git, validate_users};
+use self::programs_users::{
+    PROGRAMS, USERS, default_user_home, project_rc, project_starship, rc_json, starship_json,
+    validate_git, validate_rc, validate_starship, validate_users,
+};
 use self::security_mesh::{
     AUTHORITY, CC_AGENT, CPU, CRLSYNC, DISCOVER, DMZ, ENROLLSRV, JOIN, ROADS, SECURITY,
     extract_discover, extract_identity_services, extract_migration, extract_security,
@@ -440,6 +449,12 @@ pub fn default_value(
                 chat: resolve_bool(fixpoint, budget, &["services", "chat", "enable"], &span)?,
                 r9sl: resolve_bool(fixpoint, budget, &["services", "r9sl", "enable"], &span)?,
                 git: resolve_bool(fixpoint, budget, &["programs", "git", "enable"], &span)?,
+                starship: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["programs", "starship", "enable"],
+                    &span,
+                )?,
                 user_packages: resolve_user_packages(fixpoint, budget, &span)?,
             };
             packages.extend(crate::pkgs::role_system_packages(&selection));
@@ -448,11 +463,21 @@ pub fn default_value(
         DefaultRule::SourceTrees => {
             let desktop =
                 resolve_bool(fixpoint, budget, &["services", "desktop", "enable"], &span)?;
-            let trees: Vec<&str> =
-                if desktop { crate::pkgs::DESKTOP_SOURCE_TREES.to_vec() } else { Vec::new() };
-            Ok(NixValue::List(
-                trees.into_iter().map(|name| NixValue::Str(name.to_owned())).collect(),
-            ))
+            let font_source = resolve_str(
+                fixpoint,
+                budget,
+                &["services", "desktop", "shell", "font", "source"],
+                &span,
+            )?;
+            let starship = resolve_bool(
+                fixpoint,
+                budget,
+                &["programs", "starship", "enable"],
+                &span,
+            )?;
+            let trees =
+                crate::pkgs::role_source_trees(desktop, font_source == "ttf", starship);
+            Ok(NixValue::List(trees.into_iter().map(NixValue::Str).collect()))
         }
         _ => unreachable!(),
     }
@@ -1417,6 +1442,10 @@ impl NodeSpec {
             )?
             .unwrap_or(true),
         };
+        let rc_map = get_submap(&programs_map, "rc")?;
+        let rc = project_rc(&rc_map)?;
+        let starship_map = get_submap(&programs_map, "starship")?;
+        let starship = project_starship(&starship_map)?;
 
         let principals_map = get_submap(&users_map, "principals")?;
         let mut principals = BTreeMap::new();
@@ -1489,6 +1518,7 @@ impl NodeSpec {
             chat: chat.enable,
             r9sl: r9sl.enable,
             git: git.enable,
+            starship: starship.enable,
             user_packages,
         };
         let mut effective_system = raw_system_packages.clone();
@@ -1499,10 +1529,11 @@ impl NodeSpec {
             toolchain.clang_enable,
         ));
         let mut effective_source_trees = raw_source_trees.clone();
-        if desktop.enable {
-            effective_source_trees
-                .extend(crate::pkgs::DESKTOP_SOURCE_TREES.iter().map(|name| (*name).to_owned()));
-        }
+        effective_source_trees.extend(crate::pkgs::role_source_trees(
+            desktop.enable,
+            desktop.settings.shell.font.source == r9_desktop_config::FontSource::Ttf,
+            starship.enable,
+        ));
         normalize_packages(&mut effective_initrd);
         normalize_packages(&mut effective_system);
         normalize_packages(&mut effective_source_trees);
@@ -1562,7 +1593,7 @@ impl NodeSpec {
             },
             discover,
             security,
-            programs: ProgramsSpec { git, toolchain },
+            programs: ProgramsSpec { git, toolchain, rc, starship },
             users: UsersSpec { principals, users },
             services: ServiceRoles {
                 venti,
@@ -1778,6 +1809,8 @@ impl NodeSpec {
                 }
             }
         }
+        validate_rc(&self.programs.rc)?;
+        validate_starship(&self.programs.starship)?;
         if !matches!(
             self.services.desktop.bar.position.as_str(),
             "tl" | "tr" | "bl" | "br" | "t" | "b"
@@ -2078,6 +2111,8 @@ impl NodeSpec {
                     ("userName", json_opt_str(&self.programs.git.user_name)),
                 ]),
             ),
+            ("rc", rc_json(&self.programs.rc)),
+            ("starship", starship_json(&self.programs.starship)),
             (
                 "toolchain",
                 json_object(vec![

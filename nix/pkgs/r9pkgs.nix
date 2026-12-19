@@ -93,6 +93,7 @@ let
     "r9sl"
     "r9-infer"
     "r9-git"
+    "r9-starship"
     "rio"
     "acme"
     "sam"
@@ -152,6 +153,7 @@ let
     "libstd-r9-src"
     "r9-man"
     "r9-fonts"
+    "r9-nerd-fonts"
     "r9-wallpapers"
   ];
 
@@ -171,7 +173,10 @@ let
     (name: mkPkg {
       inherit name;
       allowed_layers = [ "system" ];
-      bins = if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ] else binFor name;
+      bins =
+        if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ]
+        else if name == "r9-starship" then [ "/<objtype>/bin/r9-starship" "/bin/starship" ]
+        else binFor name;
     })
     systemNames;
 
@@ -267,6 +272,14 @@ let
 
   desktop_source_trees = [ "r9-fonts" ];
 
+  role_source_trees =
+    { desktopEnable ? false
+    , ttfFont ? false
+    , starshipEnable ? false
+    }:
+    (if desktopEnable then desktop_source_trees else [ ])
+    ++ (if desktopEnable && (ttfFont || starshipEnable) then [ "r9-nerd-fonts" ] else [ ]);
+
   # Self-hosting toolchain auto-wiring, mirrored 1:1 by
   # pkgs::toolchain_system_packages in sys/src/lib/r9-nixcfg/src/pkgs.rs.
   toolchain_system_packages =
@@ -305,6 +318,7 @@ let
     , chatEnable ? false
     , r9slEnable ? false
     , gitEnable ? false
+    , starshipEnable ? false
     , userPackages ? [ ]
     }:
     (if cpuMigrationEnable then [ "migd" "migctl" ] else [ ])
@@ -322,11 +336,12 @@ let
     ++ (if chatEnable then [ "chat-rs" ] else [ ])
     ++ (if r9slEnable then [ "r9sl" ] else [ ])
     ++ (if gitEnable then [ "r9-git" ] else [ ])
+    ++ (if starshipEnable then [ "r9-starship" ] else [ ])
     ++ builtins.filter has_package userPackages;
 in
 {
   inherit catalog names pkgs profile_packages base_system_packages
     desktop_system_packages desktop_source_trees toolchain_system_packages
-    role_system_packages;
+    role_system_packages role_source_trees;
   inherit has_package allowed_in_layer;
 }

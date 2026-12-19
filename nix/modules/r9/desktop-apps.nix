@@ -98,8 +98,8 @@ let
         (inRange 0 100 d.effects.windowOpacity.focused) "must be 0..100")
       (check "E_DESKTOP_OPACITY" "effects.windowOpacity.unfocused"
         (inRange 0 100 d.effects.windowOpacity.unfocused) "must be 0..100")
-      (check "E_DESKTOP_FONT_SOURCE" "shell.font.source" (builtins.elem font.source [ "builtin" "plan9" ])
-        "must be builtin or plan9")
+      (check "E_DESKTOP_FONT_SOURCE" "shell.font.source" (builtins.elem font.source [ "builtin" "plan9" "ttf" ])
+        "must be builtin, plan9 or ttf")
       (check "E_DESKTOP_FONT_SOURCE" "shell.font.family" (font.family == "mono") "must be mono")
       (check "E_DESKTOP_PATH" "shell.font.path" (font.path == null || isGuestPath font.path)
         "must be an absolute guest path of 2..1024 bytes without control bytes, empty, '.' or '..' components")
@@ -107,8 +107,26 @@ let
         "must be null for the builtin source")
       (check "E_DESKTOP_FONT_SOURCE" "shell.font.path" (font.source != "plan9" || font.path != null)
         "is required for the plan9 source")
+      (check "E_DESKTOP_FONT_SOURCE" "shell.font.path" (font.source != "ttf" || font.path != null)
+        "is required for the ttf source")
       (check "E_DESKTOP_PATH" "shell.font.path" (font.source != "plan9" || lib.hasSuffix ".font" font.path)
         "must name a .font file for the plan9 source")
+      (check "E_DESKTOP_PATH" "shell.font.path"
+        (font.source != "ttf" || lib.hasSuffix ".ttf" font.path || lib.hasSuffix ".otf" font.path)
+        "must name a .ttf or .otf file for the ttf source")
+      (check "E_DESKTOP_PATH" "shell.font.fallbackPaths" (builtins.length font.fallbackPaths <= 8)
+        "must hold at most 8 fallback paths")
+    ]
+    ++ lib.concatLists (lib.imap0
+      (i: p: [
+        (check "E_DESKTOP_PATH" "shell.font.fallbackPaths[${toString i}]" (isGuestPath p)
+          "must be an absolute guest path of 2..1024 bytes without control bytes, empty, '.' or '..' components")
+        (check "E_DESKTOP_PATH" "shell.font.fallbackPaths[${toString i}]"
+          (lib.hasSuffix ".ttf" p || lib.hasSuffix ".otf" p)
+          "must name a .ttf or .otf file")
+      ])
+      font.fallbackPaths)
+    ++ [
       (check "E_DESKTOP_FONT_METRICS" "shell.font.scale" (inRange 1 6 font.scale) "must be 1..6")
       (check "E_DESKTOP_FONT_METRICS" "shell.font.size" (font.size == 0 || inRange 6 96 font.size)
         "must be 0 or 6..96")
@@ -283,16 +301,28 @@ in
             unfocused = intOption 100;
           };
         };
-        shell.font = {
-          source = strOption "builtin";
-          family = strOption "mono";
-          path = nullOrStrOption;
-          scale = intOption 2;
-          size = intOption 0;
-          lineSpacing = intOption 2;
-          padding = intOption 6;
-          weight = strOption "normal";
-          antialias = boolOption false;
+        shell = {
+          font = {
+            source = strOption "builtin";
+            family = strOption "mono";
+            path = nullOrStrOption;
+            fallbackPaths = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              description = "Ordered list of up to 8 fallback guest TTF/OTF font paths.";
+            };
+            scale = intOption 2;
+            size = intOption 0;
+            lineSpacing = intOption 2;
+            padding = intOption 6;
+            weight = strOption "normal";
+            antialias = boolOption false;
+          };
+          trueColor = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Enable 24-bit SGR rendering in rio shell windows and export COLORTERM=truecolor.";
+          };
         };
         input = {
           mouse = {

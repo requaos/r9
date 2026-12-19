@@ -48,6 +48,7 @@ fn catalog_has_required_names_and_guitools_aliases() {
         "fossilsrv",
         "ventisrv",
         "r9-git",
+        "r9-starship",
         "stats",
         "bar",
         "paint",
@@ -61,10 +62,19 @@ fn catalog_has_required_names_and_guitools_aliases() {
         "libstd-r9-src",
         "r9-man",
         "r9-fonts",
+        "r9-nerd-fonts",
         "r9-wallpapers",
     ] {
         assert!(pkgs::has_package(name), "missing {name}");
     }
+    let starship = pkgs::lookup("r9-starship").unwrap();
+    assert_eq!(starship.binary_crate, Some("r9-starship"));
+    assert_eq!(starship.allowed_layers, &["system"]);
+    assert_eq!(starship.bins, &["/<objtype>/bin/r9-starship", "/bin/starship"]);
+    let nerd_fonts = pkgs::lookup("r9-nerd-fonts").unwrap();
+    assert_eq!(nerd_fonts.binary_crate, None);
+    assert_eq!(nerd_fonts.allowed_layers, &["source"]);
+    assert!(nerd_fonts.bins.is_empty());
     for alias in pkgs::GUI_ALIAS_NAMES {
         assert_eq!(pkgs::lookup(alias).unwrap().binary_crate, Some("guitools"));
     }
@@ -156,6 +166,48 @@ fn role_auto_wiring_adds_migration_and_desktop_packages() {
         assert!(spec.environment.system_packages.contains(&name.to_owned()), "missing {name}");
     }
     assert_eq!(spec.environment.source_trees, vec!["r9-fonts"]);
+}
+
+#[test]
+fn role_auto_wiring_adds_starship_and_nerd_fonts() {
+    let starship = spec("programs.starship.enable = true;");
+    assert_eq!(
+        starship.environment.system_packages.iter().filter(|name| *name == "r9-starship").count(),
+        1
+    );
+    assert!(starship.environment.source_trees.is_empty());
+
+    let ttf = spec(
+        r#"
+        services.desktop.enable = true;
+        services.desktop.shell.font = {
+          source = "ttf";
+          path = "/lib/font/ttf/JetBrainsMonoNerdFontMono-Regular.ttf";
+        };
+        "#,
+    );
+    assert_eq!(ttf.environment.source_trees, vec!["r9-fonts", "r9-nerd-fonts"]);
+    assert!(!ttf.environment.system_packages.contains(&"r9-starship".to_owned()));
+
+    let desktop_starship = spec(
+        r#"
+        services.desktop.enable = true;
+        programs.starship.enable = true;
+        "#,
+    );
+    assert_eq!(
+        desktop_starship.environment.source_trees,
+        vec!["r9-fonts", "r9-nerd-fonts"]
+    );
+    assert_eq!(
+        desktop_starship
+            .environment
+            .system_packages
+            .iter()
+            .filter(|name| *name == "r9-starship")
+            .count(),
+        1
+    );
 }
 
 #[test]

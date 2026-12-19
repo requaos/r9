@@ -13,7 +13,7 @@
 
   services.desktop = {
     enable = true;
-    shell.font.source = "ttf";
+    shell.font.source = "other";
   };
 
   system.stateVersion = "2026.12";

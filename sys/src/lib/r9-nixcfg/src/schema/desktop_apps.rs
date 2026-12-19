@@ -104,6 +104,7 @@ const DESKTOP_SHELL_FONT: OptionNode = group(&[
     ("source", str_leaf("builtin")),
     ("family", str_leaf("mono")),
     ("path", NULL_STR),
+    ("fallbackPaths", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("scale", int(2)),
     ("size", int(0)),
     ("lineSpacing", int(2)),
@@ -112,7 +113,8 @@ const DESKTOP_SHELL_FONT: OptionNode = group(&[
     ("antialias", bool_leaf(false)),
 ]);
 
-const DESKTOP_SHELL: OptionNode = group(&[("font", DESKTOP_SHELL_FONT)]);
+const DESKTOP_SHELL: OptionNode =
+    group(&[("font", DESKTOP_SHELL_FONT), ("trueColor", bool_leaf(true))]);
 
 const DESKTOP_MOUSE: OptionNode = group(&[
     ("bindings", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
@@ -360,12 +362,19 @@ pub fn desktop_customization_leaves(raw: &RawDesktopSettings) -> Vec<(String, Ni
         ("shell.font.source".to_owned(), s(&raw.font_source)),
         ("shell.font.family".to_owned(), s(&raw.font_family)),
         ("shell.font.path".to_owned(), opt_null_str(&raw.font_path)),
+        (
+            "shell.font.fallbackPaths".to_owned(),
+            NixValue::List(
+                raw.font_fallback_paths.iter().map(|path| NixValue::Str(path.clone())).collect(),
+            ),
+        ),
         ("shell.font.scale".to_owned(), int(raw.font_scale)),
         ("shell.font.size".to_owned(), int(raw.font_size)),
         ("shell.font.lineSpacing".to_owned(), int(raw.font_line_spacing)),
         ("shell.font.padding".to_owned(), int(raw.font_padding)),
         ("shell.font.weight".to_owned(), s(&raw.font_weight)),
         ("shell.font.antialias".to_owned(), NixValue::Bool(raw.font_antialias)),
+        ("shell.trueColor".to_owned(), NixValue::Bool(raw.true_color)),
         (
             "input.mouse.bindings".to_owned(),
             NixValue::List(raw.mouse_bindings.iter().map(|b| s(b)).collect()),
@@ -686,12 +695,14 @@ pub fn project_desktop_settings(
         font_source: d.string("shell.font.source", &def.font_source)?,
         font_family: d.string("shell.font.family", &def.font_family)?,
         font_path: d.null_or_string("shell.font.path")?,
+        font_fallback_paths: d.string_list("shell.font.fallbackPaths")?,
         font_scale: d.int("shell.font.scale", def.font_scale)?,
         font_size: d.int("shell.font.size", def.font_size)?,
         font_line_spacing: d.int("shell.font.lineSpacing", def.font_line_spacing)?,
         font_padding: d.int("shell.font.padding", def.font_padding)?,
         font_weight: d.string("shell.font.weight", &def.font_weight)?,
         font_antialias: d.boolean("shell.font.antialias", def.font_antialias)?,
+        true_color: d.boolean("shell.trueColor", def.true_color)?,
         mouse_bindings: d.string_list("input.mouse.bindings")?,
         chord_window_ms: d.int("input.mouse.chordWindowMs", def.chord_window_ms)?,
         chord_slop_px: d.int("input.mouse.chordSlopPx", def.chord_slop_px)?,
