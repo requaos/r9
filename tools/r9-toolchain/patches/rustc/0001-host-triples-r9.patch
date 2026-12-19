@@ -71,7 +71,7 @@
 +        has_thread_local: false,
 +        disable_redzone: true,
 +        features: "+strict-align,+neon".into(),
-+        max_atomic_width: Some(128),
++        max_atomic_width: Some(64),
 +        ..Default::default()
 +    };
 +    Target {
