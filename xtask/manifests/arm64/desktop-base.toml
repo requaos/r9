@@ -1,0 +1,1199 @@
+# The aarch64 desktop root disk's early-boot base tree (T8.4.2):
+# what must exist before the first activation, and no store-provided
+# program.  The desktop store packages realize the rest into
+# /cfg/r9/generations/gen-NNNN/sw/arm64/bin, which boot-activate binds
+# ahead of /bin.  Every fixture comes from xtask/fixtures/; the 15
+# workspace fixtures of desktop.toml are carried unchanged, plus the
+# launch-base bootstrap/cpurc, /adm/users and the console font faces.
+#
+# The base tree's files are the same paths on both architectures
+# (contract 3 of docs/r9-desktop-convergence-plan.md §3.2); the amd64
+# mirror lives in xtask/manifests/amd64/desktop-base.toml.
+#
+# Boot it from a Fossil root with the bootstrap as init:
+#   bootargs=fossil!#S/sdF0/data fossilbudget=128 init=/rc/bin/r9-bootstrap -t r9_config=/cfg/r9/configuration.nix
+
+schema = 1
+arch = "arm64"
+image = "desktop-base"
+
+[[dir]]
+path = "/adm"
+
+[[dir]]
+path = "/adm/timezone"
+
+[[dir]]
+path = "/adm/mesh"
+
+[[dir]]
+path = "/arm64"
+
+[[dir]]
+path = "/arm64/bin"
+
+[[dir]]
+path = "/arm64/bin/aux"
+
+[[dir]]
+path = "/bin"
+
+[[dir]]
+path = "/boot"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/dev/draw"
+
+[[dir]]
+path = "/env"
+
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/lib"
+
+[[dir]]
+path = "/lib/font"
+
+[[dir]]
+path = "/lib/font/bit"
+
+[[dir]]
+path = "/lib/font/bit/fixed"
+
+[[dir]]
+path = "/lib/font/bit/jis"
+
+[[dir]]
+path = "/lib/font/bit/lucm"
+
+[[dir]]
+path = "/lib/font/bit/misc"
+
+[[dir]]
+path = "/lib/font/bit/shinonome"
+
+[[dir]]
+path = "/mnt"
+
+[[dir]]
+path = "/mnt/acme"
+
+[[dir]]
+path = "/mnt/plumb"
+
+[[dir]]
+path = "/mnt/wsys"
+
+[[dir]]
+path = "/net"
+
+[[dir]]
+path = "/n"
+
+[[dir]]
+path = "/n/fs"
+
+[[dir]]
+path = "/n/tmp"
+
+[[dir]]
+path = "/n/dom"
+
+[[dir]]
+path = "/proc"
+
+[[dir]]
+path = "/rc"
+
+[[dir]]
+path = "/rc/bin"
+
+[[dir]]
+path = "/rc/lib"
+
+[[dir]]
+path = "/root"
+
+[[dir]]
+path = "/srv"
+
+[[dir]]
+path = "/sys"
+
+[[dir]]
+path = "/sys/lib"
+
+[[dir]]
+path = "/sys/lib/plumb"
+
+[[dir]]
+path = "/tmp"
+
+[[dir]]
+path = "/usr"
+
+[[dir]]
+path = "/usr/glenda"
+
+[[dir]]
+path = "/usr/glenda/lib"
+
+# The base binaries: an init and shell that resolve before newns, the
+# resident r9-rebuild, and the base userland the activation prologue and
+# bootstrap call.  No other store program is staged here.
+[[file]]
+path = "/arm64/init"
+source = "rust"
+from = "target/std/aarch64/init.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/rc"
+source = "rust"
+from = "target/std/aarch64/rc.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/r9-rebuild"
+source = "rust"
+from = "target/std/aarch64/r9-rebuild.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/bind"
+source = "rust"
+from = "target/std/aarch64/bind.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/cat"
+source = "rust"
+from = "target/std/aarch64/cat.elf"
+mode = "0755"
+
+# coreutils under the base names: test for the bootstrap and prologue,
+# hsleep for the prologue's verdict wait (the bootfs image's name for
+# unchanged bootfs stubs).
+[[file]]
+path = "/arm64/bin/test"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/arm64/bin/hsleep"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+mode = "0755"
+# The fifteen fixtures of today's desktop manifest, each from
+# xtask/fixtures/, plus the launch-base files the root disk boots from
+# and the test domain's user record.
+[[file]]
+path = "/adm/users"
+source = "workspace"
+from = "xtask/fixtures/desktop/users"
+mode = "0644"
+
+[[file]]
+path = "/adm/timezone/local"
+source = "workspace"
+from = "xtask/fixtures/root/adm/timezone/local"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/login.keys"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/login.keys"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/users"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/users"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/users.sig"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/users.sig"
+mode = "0644"
+
+[[file]]
+path = "/adm/mesh/revoked.roar"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/revoked.roar"
+mode = "0644"
+
+[[file]]
+path = "/dev/mouse"
+source = "workspace"
+from = "xtask/fixtures/desktop/mouse"
+mode = "0666"
+
+[[file]]
+path = "/lib/namespace"
+source = "workspace"
+from = "xtask/fixtures/desktop/namespace"
+mode = "0644"
+
+[[file]]
+path = "/lib/namespace.mesh"
+source = "workspace"
+from = "xtask/fixtures/desktop/namespace.mesh"
+mode = "0644"
+
+[[file]]
+path = "/rc/bin/termrc"
+source = "workspace"
+from = "xtask/fixtures/desktop/termrc"
+mode = "0644"
+
+[[file]]
+path = "/rc/bin/r9-bootstrap"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/r9-bootstrap"
+mode = "0755"
+
+[[file]]
+path = "/rc/bin/cpurc"
+source = "workspace"
+from = "xtask/fixtures/root/rc/launch-base/cpurc"
+mode = "0755"
+
+[[file]]
+path = "/rc/lib/rcmain"
+source = "workspace"
+from = "xtask/fixtures/root/rc/lib/rcmain"
+mode = "0644"
+
+[[file]]
+path = "/sys/lib/plumb/basic"
+source = "workspace"
+from = "xtask/fixtures/root/sys/lib/plumb/basic"
+mode = "0644"
+
+[[file]]
+path = "/sys/lib/plumb/fileaddr"
+source = "workspace"
+from = "xtask/fixtures/root/sys/lib/plumb/fileaddr"
+mode = "0644"
+
+[[file]]
+path = "/usr/glenda/lib/mesh.vault"
+source = "workspace"
+from = "xtask/fixtures/desktop/mesh/glenda.vault"
+mode = "0600"
+
+[[file]]
+path = "/usr/glenda/lib/profile"
+source = "workspace"
+from = "xtask/fixtures/desktop/profile"
+mode = "0644"
+
+[[file]]
+path = "/usr/glenda/lib/plumbing"
+source = "workspace"
+from = "xtask/fixtures/root/usr/glenda/lib/plumbing"
+mode = "0644"
+
+# Console fonts: the Plan 9 faces acme, sam and rio select first
+# (/lib/font/bit/lucm/unicode.9.font, then fixed/unicode.6x13.font) with
+# every subfont their .font files name, from xtask/fixtures/root/lib/font/bit.
+[[file]]
+path = "/lib/font/bit/fixed/10x20.0500"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.0500"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.0600"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.0600"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.0E00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.0E00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1200"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1200"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1300"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1300"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1600"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1600"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1D00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1D00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1E00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1E00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.1F00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.1F00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.2800"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.2800"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.2A00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.2A00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.2B00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.2B00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.4D00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.4D00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.FB00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.FB00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.FC00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.FC00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/10x20.FD00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/10x20.FD00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0100"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0100"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0200"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0200"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0300"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0300"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0400"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0400"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0500"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0500"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.0E00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.0E00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.1000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.1000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.1100"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.1100"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.1600"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.1600"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.1E00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.1E00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.1F00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.1F00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2100"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2100"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2200"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2200"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2300"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2300"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2400"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2400"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2500"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2500"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2600"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2600"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2700"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2700"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2800"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2800"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2900"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2900"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.2A00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.2A00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.E000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.E000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.FB00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.FB00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.FE00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.FE00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/6x13.FF00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/6x13.FF00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/fixed/unicode.6x13.font"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/fixed/unicode.6x13.font"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/hiragana.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/hiragana.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis3000.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis3000.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis4e00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis4e00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5000.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5000.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5200.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5200.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5400.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5400.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5600.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5600.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5800.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5800.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5a00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5a00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5c00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5c00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis5e00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis5e00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6000.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6000.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6200.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6200.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6400.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6400.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6600.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6600.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6800.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6800.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6a00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6a00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6c00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6c00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis6e00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis6e00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7000.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7000.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7200.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7200.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7400.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7400.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7600.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7600.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7800.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7800.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7a00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7a00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7c00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7c00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis7e00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis7e00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8000.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8000.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8200.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8200.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8400.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8400.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8600.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8600.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8800.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8800.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8a00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8a00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8c00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8c00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis8e00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis8e00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9000.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9000.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9200.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9200.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9400.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9400.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9600.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9600.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9800.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9800.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9a00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9a00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9c00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9c00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/jis9e00.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/jis9e00.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/jis/katakana.16"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/jis/katakana.16"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/currency.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/currency.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/genpunc.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/genpunc.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/greek.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/greek.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/ipa.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/ipa.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/latin1.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/latin1.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/latineur.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/latineur.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/supsub.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/supsub.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/lucm/unicode.9.font"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/lucm/unicode.9.font"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/arrows"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/arrows"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/chart"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/chart"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/cyrillic.9"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/cyrillic.9"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/ding"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/ding"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/geometric"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/geometric"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/letterlike.8"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/letterlike.8"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/math1"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/math1"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/math2"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/math2"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/tech"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/tech"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/misc/zapf"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/misc/zapf"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.3000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.3000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.4e00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.4e00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5005"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5005"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5200"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5200"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5401"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5401"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5606"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5606"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5800"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5800"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5a01"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5a01"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5c01"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5c01"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.5e02"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.5e02"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.600e"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.600e"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6200"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6200"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6406"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6406"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6602"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6602"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6802"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6802"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6a02"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6a02"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6c08"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6c08"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.6e05"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.6e05"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7001"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7001"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7206"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7206"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7403"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7403"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7601"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7601"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7802"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7802"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7a00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7a00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7c00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7c00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.7e01"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.7e01"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8201"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8201"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8403"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8403"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8602"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8602"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8805"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8805"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8a00"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8a00"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8c37"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8c37"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.8e08"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.8e08"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.9000"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.9000"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.920d"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.920d"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.9403"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.9403"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.961c"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.961c"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.9801"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.9801"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.9a01"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.9a01"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.9c04"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.9c04"
+mode = "0644"
+
+[[file]]
+path = "/lib/font/bit/shinonome/k12.9e1a"
+source = "workspace"
+from = "xtask/fixtures/root/lib/font/bit/shinonome/k12.9e1a"
+mode = "0644"
