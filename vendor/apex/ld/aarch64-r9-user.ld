@@ -20,6 +20,10 @@ SECTIONS
     .data : {
         *(.data .data.*)
         *(.data.rel.ro .data.rel.ro.*)
+        . = ALIGN(8);
+        __init_array_start = .;
+        KEEP(*(.init_array .init_array.*))
+        __init_array_end = .;
     }
     .bss (NOLOAD) : {
         *(.bss .bss.*)
@@ -40,8 +44,6 @@ SECTIONS
         *(.got .got.*)
         *(.rela.*)
         *(.plt.*)
-        *(.init_array)
-        *(.fini_array)
         *(.tm_clone_table)
     }
 }

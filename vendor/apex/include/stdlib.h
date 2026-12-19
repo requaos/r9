@@ -21,6 +21,12 @@ typedef struct { int quot, rem; } div_t;
 typedef struct { long quot, rem; } ldiv_t;
 typedef struct { long long quot, rem; } lldiv_t;
 
+#if defined(__GNUC__)
+#define __APEX_NORETURN __attribute__((__noreturn__))
+#else
+#define __APEX_NORETURN
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -32,6 +38,9 @@ extern long long atoll(const char *);
 extern float strtof(const char *, char **);
 extern double strtod(const char *, char **);
 extern long double strtold(const char *, char **);
+extern float strtof_l(const char *, char **, locale_t);
+extern double strtod_l(const char *, char **, locale_t);
+extern long double strtold_l(const char *, char **, locale_t);
 extern long strtol(const char *, char **, int);
 extern unsigned long strtoul(const char *, char **, int);
 extern long long int strtoll(const char *, char **, int);
@@ -44,12 +53,12 @@ extern void *malloc(size_t);
 extern void *realloc(void *, size_t);
 extern int posix_memalign(void **, size_t, size_t);
 extern void *aligned_alloc(size_t, size_t);
-extern void abort(void);
+extern void abort(void) __APEX_NORETURN;
 extern int __atexit(void (*func)(void));
 #define atexit __atexit
-extern void exit(int);
-extern void _Exit(int);
-extern void quick_exit(int);
+extern void exit(int) __APEX_NORETURN;
+extern void _Exit(int) __APEX_NORETURN;
+extern void quick_exit(int) __APEX_NORETURN;
 extern char *getenv(const char *);
 extern char *realpath(const char *, char *);
 extern int system(const char *);

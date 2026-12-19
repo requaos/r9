@@ -65,9 +65,11 @@ RUNTIME_SRCS := runtime/apex_r9_runtime.c runtime/apex_r9_alloc.c runtime/apex_r
 	runtime/apex_r9_posix.c runtime/apex_r9_strtod.c
 CXX_SRCS := runtime/apex_cxx.cpp
 ifeq ($(ARCH),aarch64)
+SETJMP_SRC := runtime/setjmp_aarch64.S
 QUAD_SRCS := $(sort $(wildcard runtime/compiler_rt/*.c))
 else
 QUAD_SRCS :=
+SETJMP_SRC := runtime/setjmp_x86_64.S
 endif
 HELLO_SRC := tests/hello.c
 C_SMOKE_SRC := tests/apex_c_smoke.c
@@ -77,7 +79,8 @@ APEX_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(APEX_SRCS))
 RUNTIME_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(RUNTIME_SRCS))
 CXX_OBJS := $(patsubst %.cpp,$(OBJDIR)/%.o,$(CXX_SRCS))
 QUAD_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(QUAD_SRCS))
-LOCAL_OBJS := $(CRT_OBJ) $(STUBS_OBJ)
+SETJMP_OBJ := $(OBJDIR)/$(SETJMP_SRC:.S=.o)
+LOCAL_OBJS := $(CRT_OBJ) $(STUBS_OBJ) $(SETJMP_OBJ)
 HELLO_OBJ := $(OBJDIR)/$(HELLO_SRC:.c=.o)
 C_SMOKE_OBJ := $(OBJDIR)/$(C_SMOKE_SRC:.c=.o)
 CPP_SMOKE_OBJ := $(OBJDIR)/$(CPP_SMOKE_SRC:.cpp=.o)

@@ -6,7 +6,10 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
+#include <math.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,6 +323,40 @@ static void sort_smoke(void)
 	printf("apex-c: sort ok\n");
 }
 
+
+static jmp_buf misc_jmp;
+
+static void misc_smoke(void)
+{
+	volatile int landed = 0;
+	locale_t loc;
+	int v;
+
+	v = setjmp(misc_jmp);
+	if (v == 0) {
+		landed = 1;
+		longjmp(misc_jmp, 42);
+	}
+	CHECK(v == 42 && landed == 1);
+	CHECK(sqrt(9.0) == 3.0);
+	CHECK(abs(-7) == 7);
+	CHECK(round(2.6) == 3.0);
+	CHECK(logb(8.0) == 3.0);
+	CHECK(rint(2.4) == 2.0);
+	CHECK(log2(8.0) > 2.999 && log2(8.0) < 3.001);
+	CHECK(log1p(0.0) == 0.0);
+	loc = newlocale(LC_ALL_MASK, "C", 0);
+	CHECK(loc != 0);
+	if (loc) {
+		CHECK(strtof_l("1.5", 0, loc) == 1.5f);
+		CHECK(strtod_l("2.5", 0, loc) == 2.5);
+		CHECK(toupper_l('a', loc) == 'A');
+		CHECK(tolower_l('A', loc) == 'a');
+		freelocale(loc);
+	}
+	printf("apex-c: misc ok\n");
+}
+
 int main(int argc, char **argv)
 {
 	memory_smoke();
@@ -329,6 +366,7 @@ int main(int argc, char **argv)
 	posix_smoke();
 	align_smoke();
 	sort_smoke();
+	misc_smoke();
 	printf("apex c smoke: argc=%d argv0=%s failures=%d\n",
 	       argc, argv && argv[0] ? argv[0] : "?", failures);
 	fflush(stdout);

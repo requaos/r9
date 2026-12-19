@@ -9,7 +9,7 @@
 
 #include <new>
 
-const std::nothrow_t std::nothrow{};
+__attribute__((weak)) const std::nothrow_t std::nothrow{};
 
 static void *allocate(size_t n)
 {
@@ -123,6 +123,45 @@ void operator delete(void *p, size_t, std::align_val_t) noexcept
 void operator delete[](void *p, size_t, std::align_val_t) noexcept
 {
 	free(p);
+}
+
+extern "C" {
+int __atexit(void (*func)(void));
+}
+
+struct ApexAtExit {
+	void (*fn)(void *);
+	void *arg;
+};
+
+static ApexAtExit apex_atexit_table[128];
+static int apex_atexit_count;
+
+static void apex_run_atexit(void)
+{
+	while (apex_atexit_count > 0) {
+		ApexAtExit &e = apex_atexit_table[--apex_atexit_count];
+		e.fn(e.arg);
+	}
+}
+
+extern "C" int __cxa_atexit(void (*fn)(void *), void *arg, void *dso)
+{
+	(void)dso;
+	if (!fn)
+		return 0;
+	if (apex_atexit_count >= (int)(sizeof(apex_atexit_table) / sizeof(apex_atexit_table[0])))
+		return -1;
+	apex_atexit_table[apex_atexit_count].fn = fn;
+	apex_atexit_table[apex_atexit_count].arg = arg;
+	if (apex_atexit_count++ == 0)
+		__atexit(apex_run_atexit);
+	return 0;
+}
+
+extern "C" int __cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso)
+{
+	return __cxa_atexit(fn, arg, dso);
 }
 
 extern "C" void __cxa_pure_virtual(void)

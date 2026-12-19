@@ -10,6 +10,8 @@
 #ifndef __CTYPE
 #define __CTYPE
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,6 +30,8 @@ extern int isupper(int);
 extern int isxdigit(int);
 extern int tolower(int);
 extern int toupper(int);
+extern int tolower_l(int, locale_t);
+extern int toupper_l(int, locale_t);
 
 #ifdef __cplusplus
 }

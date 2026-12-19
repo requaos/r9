@@ -17,12 +17,16 @@
 #
 # The build matches build_stage0_lld.sh's freestanding r9 compiler flags:
 # --target=<arch>-unknown-none-elf, -nostdinc/-nostdinc++, vendor/apex C
-# headers via -isystem (so libc++'s own headers stay first), no threads,
-# exceptions, RTTI (in libc++ and user code), localization, filesystem or
-# random-device support.  libc++abi keeps compiler RTTI internally because
-# private_typeinfo.cpp implements typeinfo/can_catch with dynamic_cast and
-# typeid; no user RTTI is required.  No new syscall and no mmap path is
-# added anywhere.
+# headers via -isystem (so libc++'s own headers stay first), exceptions
+# and RTTI off in libc++/user code, filesystem off.  Localization and
+# random-device are on over APEX's C-locale-only floor so the libc++
+# iostream/sstream types LLVM headers require exist.  libc++'s threading
+# API is compiled over the single-threaded APEX <__external_threading>
+# header (std::mutex/future types exist for LLVM headers, but no thread is
+# ever created; APEX adds no pthread_create or syscall).  libc++abi keeps
+# compiler RTTI internally because private_typeinfo.cpp implements
+# typeinfo/can_catch with dynamic_cast and typeid; no user RTTI is
+# required.  No new syscall and no mmap path is added anywhere.
 #
 # Usage:
 #   sh tools/r9-toolchain/scripts/build_stage0_cxx.sh --help
@@ -200,11 +204,13 @@ if [ "$DRY_RUN" = "1" ]; then
 	printf '      -DCOMPILER_RT_BAREMETAL_BUILD=ON -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \\\n'
 	printf '      -DLIBCXXABI_ENABLE_THREADS=OFF -DLIBCXXABI_ENABLE_EXCEPTIONS=OFF \\\n'
 	printf '      -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_ENABLE_STATIC=ON \\\n'
-	printf '      -DLIBCXX_ENABLE_THREADS=OFF -DLIBCXX_ENABLE_EXCEPTIONS=OFF \\\n'
-	printf '      -DLIBCXX_ENABLE_RTTI=OFF -DLIBCXX_ENABLE_SHARED=OFF \\\n'
-	printf '      -DLIBCXX_ENABLE_STATIC=ON -DLIBCXX_ENABLE_FILESYSTEM=OFF \\\n'
-	printf '      -DLIBCXX_ENABLE_LOCALIZATION=OFF -DLIBCXX_ENABLE_RANDOM_DEVICE=OFF \\\n'
+	printf '      -DLIBCXX_ENABLE_THREADS=ON -DLIBCXX_HAS_EXTERNAL_THREAD_API=ON \\\n'
+	printf '      -DLIBCXX_ENABLE_EXCEPTIONS=OFF -DLIBCXX_ENABLE_RTTI=OFF \\\n'
+	printf '      -DLIBCXX_ENABLE_SHARED=OFF -DLIBCXX_ENABLE_STATIC=ON \\\n'
+	printf '      -DLIBCXX_ENABLE_FILESYSTEM=OFF \\\n'
+	printf '      -DLIBCXX_ENABLE_LOCALIZATION=ON -DLIBCXX_ENABLE_RANDOM_DEVICE=ON \\\n'
 	printf '      -DLIBCXX_HAS_TERMINAL_AVAILABLE=OFF -DLIBCXX_ENABLE_NEW_DELETE_DEFINITIONS=OFF \\\n'
+	printf '      -DLIBCXX_EXTRA_SITE_DEFINES=_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE \\\n'
 	printf '      -DLIBCXXABI_ENABLE_NEW_DELETE_DEFINITIONS=OFF -DLIBCXXABI_USE_LLVM_UNWINDER=OFF\n'
 	printf '  + cmake --build %s --parallel %s\n' "$CMAKE_BUILD" "$JOBS"
 	printf '  + install headers -> %s/include/c++/v1\n' "$OUT_DIR"
@@ -367,17 +373,19 @@ AR="$AR_TOOL" RANLIB="$RANLIB_TOOL" NM="$NM_TOOL" \
 	-DLIBCXXABI_HAS_DL_LIB=NO \
 	-DLIBCXXABI_HAS_PTHREAD_LIB=NO \
 	-DLIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL=NO \
-	-DLIBCXX_ENABLE_THREADS=OFF \
+	-DLIBCXX_ENABLE_THREADS=ON \
+	-DLIBCXX_HAS_EXTERNAL_THREAD_API=ON \
 	-DLIBCXX_ENABLE_EXCEPTIONS=OFF \
 	-DLIBCXX_ENABLE_RTTI=OFF \
 	-DLIBCXX_ENABLE_SHARED=OFF \
 	-DLIBCXX_ENABLE_STATIC=ON \
 	-DLIBCXX_ENABLE_FILESYSTEM=OFF \
-	-DLIBCXX_ENABLE_MONOTONIC_CLOCK=OFF \
-	-DLIBCXX_ENABLE_LOCALIZATION=OFF \
-	-DLIBCXX_ENABLE_RANDOM_DEVICE=OFF \
+	-DLIBCXX_ENABLE_MONOTONIC_CLOCK=ON \
+	-DLIBCXX_ENABLE_LOCALIZATION=ON \
+	-DLIBCXX_ENABLE_RANDOM_DEVICE=ON \
 	-DLIBCXX_HAS_TERMINAL_AVAILABLE=OFF \
 	-DLIBCXX_ENABLE_NEW_DELETE_DEFINITIONS=OFF \
+	-DLIBCXX_EXTRA_SITE_DEFINES=_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE \
 	-DLIBCXX_INCLUDE_TESTS=OFF \
 	-DLIBCXX_ENABLE_WERROR=OFF \
 	-DLIBCXX_SHARED_OUTPUT_NAME=c++_shared_unused \
