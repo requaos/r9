@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod format;
 pub mod presets;
+pub mod style;
 pub mod toml_config;
 
 pub use toml_config::{
