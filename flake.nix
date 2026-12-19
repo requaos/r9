@@ -407,6 +407,16 @@ EARLY
           (isoBuilderFor (pkgsFor system)).bootIso { inherit kernel-elf modules outputHash; };
       };
 
+      r9Image = forAllSystems (system:
+        import ./nix/launch/image.nix {
+          inherit system;
+          lib = nixpkgs.lib;
+          pkgs = pkgsFor system;
+          toolchain = toolchainFor system;
+          root = ./.;
+          mkpaqfs = self.packages.${system}.r9-mkpaqfs;
+        });
+
       # D-11 (05-10): the ONLY artifact Harvey's flake input consumes — a
       # derivation that builds the shell-capable aarch64 kernel ELF
       # (`cargo xtask build --arch aarch64 --config virtshell`, debug profile:
