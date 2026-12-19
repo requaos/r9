@@ -2569,14 +2569,20 @@ fn sys_rendezvous(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             // pairing, so the wake is re-checked: our entry still
             // present = the wake was spurious (re-block); entry gone =
             // a peer consumed it in the same serialized syscall window.
-            proc::sched();
+            // A note withdraws the parked entry and interrupts the wait.
             loop {
+                port::smp::prepare_block();
                 let paired = {
                     let node = LockNode::new();
                     !rgrp.lock(&node).is_parked(proc.pid)
                 };
                 if paired {
                     break;
+                }
+                if !proc.note_queue.is_empty() {
+                    let node = LockNode::new();
+                    rgrp.lock(&node).remove_pid(proc.pid);
+                    return err(proc, "rendezvous: interrupted");
                 }
                 proc::sched();
             }

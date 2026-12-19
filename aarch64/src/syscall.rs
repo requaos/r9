@@ -2748,15 +2748,21 @@ fn sys_rendezvous(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             // real peer); entry gone = a peer's take_sleeper consumed
             // it and its rendez_wake published rendval + wake_pending
             // under PROC_TABLE (rendval is valid — visible after this
-            // proc's block() lock-acquire pairs that release).
-            proc::block();
+            // proc's block() lock-acquire pairs that release).  A note
+            // withdraws the parked entry and interrupts the wait.
             loop {
+                port::smp::prepare_block();
                 let paired = {
                     let node = LockNode::new();
                     !rgrp.lock(&node).is_parked(proc.pid)
                 };
                 if paired {
                     break;
+                }
+                if !proc.note_queue.is_empty() {
+                    let node = LockNode::new();
+                    rgrp.lock(&node).remove_pid(proc.pid);
+                    return err(proc, "rendezvous: interrupted");
                 }
                 proc::block();
             }
