@@ -1,0 +1,17 @@
+#!/bin/rc
+# cpurc of the launch base (LB-1): the activation, and no more.
+#
+# init runs this file from its first rc round's child, which shares
+# init's name space and environment group with every rc that follows,
+# so the binds the activation makes and the `svc` files it applies are
+# every later shell's.  What the cpu does beyond it is its
+# configuration's: the hooks it declares and its units, run by
+# `r9-rebuild boot-activate`, which then stays as the resident
+# supervisor at /srv/r9-sup.ctl.  init starts its own rc when this file
+# returns.
+#
+# A root with no generation — no /cfg/r9/current — gets no activation.
+
+if(/bin/test -e /cfg/r9/current){
+	/bin/r9-rebuild boot-activate &
+}

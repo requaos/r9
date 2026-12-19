@@ -600,3 +600,33 @@ jobs:
           extra-conf: experimental-features = nix-command flakes
       - name: composed aarch64 smoke, the RELEASE-profile kernel
         run: nix run .#boot-r9-smoke-release
+
+  # LB-1 (the launch base): the r9pkgs switch gate through the bootstrap,
+  # the activation and the resident supervisor — three boots over one
+  # Fossil image (a virgin install; a hard-kill reboot with the units
+  # under the supervisor; a failing activation script).  The aarch64 legs
+  # run under TCG on an x86_64 runner; the owner's Darwin venue is the
+  # pass that counts for them.  Neither had a job before.
+  boot-r9-r9pkgs-switch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120 # TCG scale; three boots and the per-stage 900 s timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: aarch64 r9pkgs switch through the launch base (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-r9pkgs-switch
+
+  boot-r9-r9pkgs-switch-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; three boots and the per-stage 900 s timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x86_64 r9pkgs switch through the launch base (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-r9pkgs-switch-x64

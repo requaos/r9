@@ -1,0 +1,46 @@
+#!/amd64/bin/rc
+# r9-bootstrap — the launch base's bootstrap (LB-1, D-12).
+#
+# The boot string names it where it names init:
+#
+#	init=/rc/bin/r9-bootstrap -t|-c [-m] r9_config=/cfg/r9/configuration.nix
+#
+# (`#e/init`'s words replace the command boot derives, so the service's
+# flag is given here.  The key is `r9_config` and not `r9.config`: a key
+# is a word, and rc cannot hold a dotted name.)  A root with no
+# generation gets one from that configuration, by `r9-rebuild install`;
+# then init is exec'd with the words this file was given.
+#
+# The activation is not started here.  init's newns makes a name space
+# of its own and leaves behind everything bound before it, so the
+# activation runs from init's first rc round, /rc/bin/termrc or
+# /rc/bin/cpurc: what a round binds is every later shell's.
+#
+# Before init there is no /bin and no $path: a program is named in full.
+# The shebang line and the two assignments below are where this file
+# names its architecture; the shebang is exec'd through the kernel's #!
+# pre-pass, which reads a first line of at most 32 bytes.
+#
+# rc's variables are not the kernel's environment here: boot's bind of #e
+# on /env is hidden when the root replaces / (the stock /lib/namespace
+# binds it again, after newns), so rc reads an empty directory.  The boot
+# string is read where it is, in #e.
+
+bin=/amd64/bin
+init=/amd64/init
+
+# A root with no /cfg/r9 is not the launch base's: init, and no word.
+if(! $bin/test -e /cfg/r9) exec $init $*
+
+# A generation is current already: nothing to install.
+if($bin/test -e /cfg/r9/current) exec $init $*
+
+config=/cfg/r9/configuration.nix
+if($bin/test -e '#e/r9_config') config=`{$bin/cat '#e/r9_config'}
+
+# No configuration on the root: init, and a shell with no generation.
+if(! $bin/test -e $config) exec $init $*
+
+if(! $bin/r9-rebuild install --config $config --yes)
+	$bin/echo r9-system: FAIL bootstrap: r9-rebuild install $config
+exec $init $*

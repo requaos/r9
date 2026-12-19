@@ -1,12 +1,29 @@
 #!/usr/bin/env bash
-# Live arm64 Fossil + Venti declarative package switch & rollback gate (R3).
+# Live arm64 Fossil + Venti declarative package switch & rollback gate
+# (R3), booted through the launch base (LB-1).
 #
-# Boots the minimal boot-fossil initrd over one persistent 512 MiB Fossil
-# image (#S/sdF0/data), runs r9-rebuild against a signed R9PKG01 index and
-# Venti CAS store staged in the root, installs gen-0001, upgrades to
-# gen-0002 (updated bar Venti score, paint removed, clock added), rolls
-# back to gen-0001, hard-kills QEMU, then boots the same image again to
-# prove the rollback persisted.  The driver is
+# Boots the minimal boot-fossil initrd over one persistent 1 GiB Fossil
+# image (#S/sdF0/data) with the boot string naming /rc/bin/r9-bootstrap:
+# a root with no generation gets gen-0001 by `r9-rebuild install` from the
+# boot string's r9_config (a signed R9PKG01 index and Venti CAS store are
+# staged in the root), and init's /rc/bin/termrc — the launch base's own —
+# starts `r9-rebuild boot-activate`, the activation and the resident
+# supervisor at /srv/r9-sup.ctl.  The network the hand-written termrc used
+# to configure is the configuration's boot.preActivationCommands.
+#
+#   boot 1  the bootstrap's install, the hooks, the units started by the
+#           activation; then, through the supervisor: a test the watchdog
+#           reverts, the gen-0002 upgrade (updated bar Venti score, paint
+#           removed, clock added), a rollback to gen-0001, a test that is
+#           confirmed, and the rollback that leaves gen-0001 for boot 2.
+#   boot 2  hard kill, reboot: gen-0001 is activated again, discover runs
+#           under the supervisor, and the rollback persisted; then the
+#           generation whose middle activation script fails is switched to.
+#   boot 3  the failing hook stops the activation at `r9-system: FAIL
+#           system.activationScripts/b-middle`: no units, no supervisor, and
+#           the shell that follows rolls back in-process.
+#
+# Each boot's wall clock is printed.  The driver is
 # gates/aarch64/r9pkgs-switch-r9.expect.
 #
 # Env contract:
@@ -88,9 +105,9 @@ echo "== gate output: $R9_GATE_OUT"
 echo "== kernel:      $R9_KERNEL"
 echo "== dtb:         $R9_DTB_SRC"
 echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM smp=2"
-echo "== disks:       one 512 MiB Fossil root image — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
+echo "== disks:       one 1 GiB Fossil root image — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
 echo "== initrd:      boot-fossil.paq (boot, fossilsrv, paqfs only)"
-echo "== boots:       2 over one Fossil image, QEMU killed outright after boot 1"
+echo "== boots:       3 over one Fossil image, QEMU killed outright after each"
 
 mkdir -p "$R9_GATE_OUT"
 
@@ -114,7 +131,12 @@ score_of() {
 	awk -F'\t' -v name="$1" '$1 == "pkg" && $2 == name { print $4; exit }' "$2"
 }
 
-echo "== step 1/8: building r9-rebuild and the bootfs/boot-fossil images"
+# The launch base's boot string: the bootstrap in place of init, and the
+# configuration a root with no generation is installed from.  (A boot string
+# is 256 bytes and 32 pairs at most, on both architectures.)
+R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data fossilbudget=128 init=/rc/bin/r9-bootstrap -t r9_config=/cfg/r9/configuration-gen1.nix}"
+
+echo "== step 1/9: building r9-rebuild and the bootfs/boot-fossil images"
 ( cd "$R9_ROOT" && cargo xtask std --arch aarch64 --program r9-rebuild ) \
 	|| err "r9-rebuild std build failed"
 R9_STAGE_SRC="$R9_ROOT/target/images/aarch64/bootfs.stage"
@@ -144,7 +166,7 @@ for crate in $ELF_CRATES; do
 	ln -sf "$R9_ROOT/target/std/aarch64/$crate.elf" "$TMPD/elfs/$crate.elf"
 done
 
-echo "== step 2/8: publishing two signed R9PKG01 indexes and Venti blobs"
+echo "== step 2/9: publishing two signed R9PKG01 indexes and Venti blobs"
 export R9_PKG_SIGNING_SEED="${R9_PKG_SIGNING_SEED:-}"
 SIGN_ARGS=()
 if [ -n "${R9_PKG_SIGNING_SEED}" ]; then
@@ -176,7 +198,7 @@ CLOCK2=$(score_of clock "$TMPD/pkgs-gen2.idx")
 echo "== bar gen1 score=$BAR1"
 echo "== bar gen2 score=$BAR2"
 
-echo "== step 3/8: assembling the persistent root stage with R9PKG01 index and Venti store"
+echo "== step 3/9: assembling the persistent root stage with R9PKG01 index and Venti store"
 STAGE="$TMPD/stage"
 cp -a "$R9_STAGE_SRC" "$STAGE"
 mkdir -p "$STAGE/cfg/r9/pkgs-store" "$STAGE/mnt/web" "$STAGE/lib/face" "$STAGE/adm" "$STAGE/sys/log" "$STAGE/tmp"
@@ -249,6 +271,19 @@ cat > "$STAGE/cfg/r9/configuration-gen1.nix" <<NIX
     userEmail = "glenda@r9.local";
   };
   time.timeZone = "America/New_York";
+  # The activation's hooks (LB-1), each printing a marker: the network the
+  # gate's hand-written termrc used to configure, and nothing else.
+  boot.preActivationCommands = [
+    "echo LB1-HOOK pre"
+    "bind -a '#l' /net"
+    "bind -a '#I' /net"
+    "/bin/ip/ipconfig ether /net/ether0 add 10.0.2.15 255.255.255.0 10.0.2.2"
+  ];
+  system.activationScripts = {
+    net = "echo LB1-HOOK script-net";
+    say = "echo LB1-HOOK script-say";
+  };
+  boot.postBootCommands = [ "echo LB1-HOOK post" ];
   environment.variables = {
     R9_LIVE_GEN = "1";
     PATH = "/bin";
@@ -313,6 +348,12 @@ cat > "$STAGE/cfg/r9/configuration-gen2.nix" <<NIX
     userEmail = "glenda@r9.local";
   };
   time.timeZone = "UTC";
+  boot.preActivationCommands = [ "echo LB1-HOOK pre" ];
+  system.activationScripts = {
+    net = "echo LB1-HOOK script-net";
+    say = "echo LB1-HOOK script-say";
+  };
+  boot.postBootCommands = [ "echo LB1-HOOK post" ];
   environment.variables = {
     R9_LIVE_GEN = "2";
     PATH = "/bin";
@@ -326,18 +367,30 @@ cat > "$STAGE/cfg/r9/configuration-gen2.nix" <<NIX
 }
 NIX
 
-cat > "$STAGE/rc/bin/termrc" <<'RCFILE'
-#!/bin/rc
-bind -a '#l' /net
-bind -a '#I' /net
-/arm64/bin/ip/ipconfig ether /net/ether0 add 10.0.2.15 255.255.255.0 10.0.2.2
-if(test -e /cfg/r9/current){
-	cur=`{cat /cfg/r9/current}
-	if(~ $#cur 1) bind -b /cfg/r9/generations/$cur/sw/arm64/bin /bin
-}
-exec rc -i
-RCFILE
-chmod 0755 "$STAGE/rc/bin/termrc"
+# The launch base's own rc files (LB-1): the bootstrap boot execs, and the
+# termrc/cpurc init's first rc round runs, which start the activation.  The
+# base tree's stock termrc and cpurc are not touched: these replace them in
+# this image alone.
+cp "$R9_ROOT/xtask/fixtures/root/build/aarch64/r9-bootstrap" "$STAGE/rc/bin/r9-bootstrap"
+cp "$R9_ROOT/xtask/fixtures/root/rc/launch-base/termrc" "$STAGE/rc/bin/termrc"
+cp "$R9_ROOT/xtask/fixtures/root/rc/launch-base/cpurc" "$STAGE/rc/bin/cpurc"
+chmod 0755 "$STAGE/rc/bin/r9-bootstrap" "$STAGE/rc/bin/termrc" "$STAGE/rc/bin/cpurc"
+
+# Three activation scripts, each printing a marker; the middle one fails.
+# They run in name order, so the names carry their places: a-first,
+# b-middle, c-last.  (Named first, middle, last, `last` ran BEFORE the
+# failing one — the x86_64 twin's second run, 2026-12-19.)
+# (gen-0001's configuration with its hooks replaced.)
+sed -e '/^  # The activation.s hooks (LB-1)/,+1d' \
+    -e '/^  boot\.preActivationCommands = \[$/,/^  };$/d' \
+    -e '/^  boot\.postBootCommands = \[/d' \
+    -e 's/^  time\.timeZone = "America\/New_York";$/  time.timeZone = "America\/New_York";\n  system.activationScripts = {\n    a-first = "echo HOOKLEG first";\n    b-middle = "echo HOOKLEG middle; exit failed-on-purpose";\n    c-last = "echo HOOKLEG last";\n  };/' \
+    "$STAGE/cfg/r9/configuration-gen1.nix" > "$STAGE/cfg/r9/configuration-hookfail.nix"
+grep -q 'HOOKLEG middle' "$STAGE/cfg/r9/configuration-hookfail.nix" \
+	|| err "configuration-hookfail.nix: the scripts were not substituted"
+if grep -q 'LB1-HOOK' "$STAGE/cfg/r9/configuration-hookfail.nix"; then
+	err "configuration-hookfail.nix still carries gen-0001's hooks"
+fi
 
 sed -e "s/@BAR1@/$BAR1/g" -e "s/@PAINT1@/$PAINT1/g" <<'RCFILE' > "$STAGE/cfg/r9/check-gen1.rc"
 #!/bin/rc
@@ -438,6 +491,24 @@ if not { echo GEN2-FAIL daemon-pid-kept; ok=0 }
 if(~ $ok 1) echo GEN2-CHECKS-OK
 if not echo GEN2-CHECKS-FAIL
 RCFILE
+# While the watchdog's test runs: gen-0002's binaries are bound, the pointer
+# has not moved, and discover kept its pid.
+sed -e "s/@BAR2@/$BAR2/g" -e "s/@CLOCK2@/$CLOCK2/g" <<'RCFILE' > "$STAGE/cfg/r9/check-test.rc"
+#!/bin/rc
+ok=1
+if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@BAR2@) echo TEST-OK bar-gen2
+if not { echo TEST-FAIL bar-gen2; ok=0 }
+if(hcmp -s /bin/clock /cfg/r9/pkgs-store/@CLOCK2@) echo TEST-OK clock
+if not { echo TEST-FAIL clock; ok=0 }
+cur=`{cat /cfg/r9/current}
+if(~ $cur gen-0001) echo TEST-OK current-unmoved
+if not { echo TEST-FAIL current-unmoved; ok=0 }
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pidt
+if(hcmp -s /tmp/discover.pid1 /tmp/discover.pidt) echo TEST-OK daemon-pid-kept
+if not { echo TEST-FAIL daemon-pid-kept; ok=0 }
+if(~ $ok 1) echo TEST-CHECKS-OK
+if not echo TEST-CHECKS-FAIL
+RCFILE
 sed -e "s/@BAR1@/$BAR1/g" -e "s/@BAR2@/$BAR2/g" -e "s/@PAINT1@/$PAINT1/g" <<'RCFILE' > "$STAGE/cfg/r9/check-rollback.rc"
 #!/bin/rc
 ok=1
@@ -459,8 +530,12 @@ if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo ROLLB
 if not { echo ROLLBACK-FAIL env-restored; ok=0 }
 if(grep -s 'fossilbudget=128' /cfg/r9/generations/gen-0001/svc/plan9.ini.frag) echo ROLLBACK-OK plan9-root-restored
 if not { echo ROLLBACK-FAIL plan9-root-restored; ok=0 }
-grep -l discover /proc/[0-9]*/args > /tmp/discover.pid3
-if(hcmp -s /tmp/discover.pid1 /tmp/discover.pid3) echo ROLLBACK-OK daemon-pid-kept
+# This run's answer is its own file: `$1` tells two runs of this file
+# apart.  On a Fossil root `>` cannot overwrite — the kernel's create(2) of
+# a name that exists opens it with OTRUNC, and the server refuses that —
+# so a second run would compare the first one's file.
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pid3$1
+if(hcmp -s /tmp/discover.pid1 /tmp/discover.pid3$1) echo ROLLBACK-OK daemon-pid-kept
 if not { echo ROLLBACK-FAIL daemon-pid-kept; ok=0 }
 if(~ $ok 1) echo ROLLBACK-CHECKS-OK
 if not echo ROLLBACK-CHECKS-FAIL
@@ -486,11 +561,37 @@ if(test -d /cfg/r9/generations/gen-0002) echo REBOOT-OK gen2-retained
 if not { echo REBOOT-FAIL gen2-retained; ok=0 }
 if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo REBOOT-OK env-persisted
 if not { echo REBOOT-FAIL env-persisted; ok=0 }
+# The generation's units run under the resident supervisor (LB-1).
+if(test -e /srv/r9-sup.ctl) echo REBOOT-OK supervisor-posted
+if not { echo REBOOT-FAIL supervisor-posted; ok=0 }
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pid4
+if(test -s /tmp/discover.pid4) echo REBOOT-OK discover-under-supervisor
+if not { echo REBOOT-FAIL discover-under-supervisor; ok=0 }
 if(~ $ok 1) echo REBOOT-CHECKS-OK
 if not echo REBOOT-CHECKS-FAIL
 RCFILE
+cat > "$STAGE/cfg/r9/check-hookfail.rc" <<'RCFILE'
+#!/bin/rc
+# Boot 3: the activation stopped at the middle script.
+ok=1
+cur=`{cat /cfg/r9/current}
+if(~ $cur gen-0005) echo HOOKFAIL-OK current
+if not { echo HOOKFAIL-FAIL current $cur; ok=0 }
+if(! test -e /srv/r9-sup.ctl) echo HOOKFAIL-OK no-supervisor
+if not { echo HOOKFAIL-FAIL supervisor-posted; ok=0 }
+ps > /tmp/hookfail.ps
+if(! grep -s discover /tmp/hookfail.ps) echo HOOKFAIL-OK no-discover
+if not { echo HOOKFAIL-FAIL discover-running; ok=0 }
+if(! grep -s crlsync /tmp/hookfail.ps) echo HOOKFAIL-OK no-crlsync
+if not { echo HOOKFAIL-FAIL crlsync-running; ok=0 }
+if(test -x /bin/bar) echo HOOKFAIL-OK binaries-bound
+if not { echo HOOKFAIL-FAIL binaries-bound; ok=0 }
+if(~ $ok 1) echo HOOKFAIL-CHECKS-OK
+if not echo HOOKFAIL-CHECKS-FAIL
+RCFILE
+chmod 0755 "$STAGE/cfg/r9/check-hookfail.rc"
 
-echo "== step 4/8: building tools/mkfossil"
+echo "== step 4/9: building tools/mkfossil"
 ( cd "$R9_ROOT" && cargo build --manifest-path tools/mkfossil/Cargo.toml ) \
 	|| err "mkfossil build failed"
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
@@ -502,12 +603,18 @@ fi
 echo "== mkfossil: $MKFOSSIL"
 
 R9_FOSSIL_IMG="$TMPD/fossil.img"
-echo "== step 5/8: packing the stage into 512 MiB fossil.img with --verify"
-"$MKFOSSIL" --from "$STAGE" --out "$R9_FOSSIL_IMG" --size-mib 512 --budget-mib 128 --verify \
+# 1 GiB, 16,128 super-blocks of 64 KiB.  (Before LB-1 the image was 512 MiB,
+# 8,064 blocks, for a boot that staged one generation.)  The three boots stage
+# five, and a unit that cannot start is respawned and logged on the root: on a
+# Fossil root every write also rewrites each directory on its path, as a whole
+# 64 KiB block.  At 512 MiB the store filled in boot 2, while gen-0005 was
+# staged (run of 2026-12-19 09:03).
+echo "== step 5/9: packing the stage into 1 GiB fossil.img with --verify"
+"$MKFOSSIL" --from "$STAGE" --out "$R9_FOSSIL_IMG" --size-mib 1024 --budget-mib 128 --verify \
 	|| err "mkfossil pack/verify failed"
 [ -s "$R9_FOSSIL_IMG" ] || err "$R9_FOSSIL_IMG missing/empty"
 
-echo "== step 6/8: patching the dtb (initrd cells and bootargs)"
+echo "== step 6/9: patching the dtb (initrd cells and bootargs)"
 DTB="$TMPD/virt-patched.dtb"
 cp "$R9_DTB_SRC" "$DTB"
 chmod u+w "$DTB"
@@ -522,8 +629,7 @@ HI=$(printf '0x%x' $((END >> 32)))
 LO=$(printf '0x%x' $((END & 0xffffffff)))
 fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 	|| err "fdtput linux,initrd-end patch failed"
-R9_FOSSIL_BOOTARGS="${R9_FOSSIL_BOOTARGS:-bootargs=fossil!#S/sdF0/data fossilbudget=128}"
-echo "   bootargs: /chosen/bootargs = '$R9_FOSSIL_BOOTARGS'"
+echo "   bootargs: /chosen/bootargs = '$R9_FOSSIL_BOOTARGS' (${#R9_FOSSIL_BOOTARGS} bytes)"
 fdtput -t s "$DTB" /chosen bootargs "$R9_FOSSIL_BOOTARGS" \
 	|| err "fdtput bootargs patch failed"
 
@@ -532,27 +638,29 @@ export R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
 export R9_MACHINE R9_CPU R9_ACCEL
 export R9_FOSSIL_DISK="$R9_FOSSIL_IMG"
 
-for boot in 1 2; do
-	if [ "$boot" = 1 ]; then
-		echo "== step 7/8: boot 1 — gen-0001 install, gen-0002 upgrade, rollback, hard kill ($R9_SMOKE_DRIVER)"
-	else
-		echo "== step 8/8: boot 2 — hard-kill reboot: verify rollback persistence"
-	fi
+for boot in 1 2 3; do
+	case "$boot" in
+		1) echo "== step 7/8: boot 1 — the bootstrap's install, the activation, the supervisor's legs ($R9_SMOKE_DRIVER)" ;;
+		2) echo "== step 8/8: boot 2 — hard-kill reboot: gen-0001 activated again, discover under the supervisor" ;;
+		3) echo "== step 9/9: boot 3 — the failing activation script: no units, no supervisor" ;;
+	esac
 	R9_SMOKE_LOG="$R9_GATE_OUT/r9pkgs-switch-r9-boot$boot.log"
 	rm -f "$R9_SMOKE_LOG"
 	export R9_SMOKE_LOG R9_FOSSIL_BOOT=$boot
 	echo "== capture: $R9_SMOKE_LOG"
 
+	T0=$(date +%s)
 	set +e
 	expect "$R9_SMOKE_DRIVER"
 	RC=$?
 	set -e
+	echo "== boot $boot wall clock: $(( $(date +%s) - T0 ))s"
 
 	if [ "$RC" -ne 0 ]; then
 		err "r9pkgs-switch-r9 FAILED at boot $boot (capture: $R9_SMOKE_LOG, run directory: $TMPD)"
 	fi
 done
 
-echo "== r9pkgs-switch-r9 PASS — captures: $R9_GATE_OUT/r9pkgs-switch-r9-boot1.log, $R9_GATE_OUT/r9pkgs-switch-r9-boot2.log"
+echo "== r9pkgs-switch-r9 PASS — captures: $R9_GATE_OUT/r9pkgs-switch-r9-boot{1,2,3}.log"
 echo "R9PKGS-SWITCH-PASS"
 exit 0

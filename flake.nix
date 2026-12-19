@@ -1102,6 +1102,16 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-fossil-root";
           };
+          # LB-1 (D-12, D-13, D-15): the launch base's own gate — the same
+          # Fossil root booted through /rc/bin/r9-bootstrap, activated by
+          # r9-rebuild boot-activate and switched, tested, confirmed and
+          # rolled back through the resident supervisor, in three boots.
+          boot-r9-r9pkgs-switch = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-r9pkgs-switch" ./nix/gates/r9pkgs-switch-r9.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+            '' bootR9RuntimeInputs}/bin/boot-r9-r9pkgs-switch";
+          };
           # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 std gate — a
           # program written with ordinary std runs on r9, and the std's
           # examples each come to their own PASS line.  The bootfs image
@@ -1387,6 +1397,15 @@ EARLY
               export R9_UEFI="1"
               export R9_QEMU_ARGV="-bios ${pkgs.OVMF.fd}/FV/OVMF.fd"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-fossil-root-uefi-x64";
+          };
+          # LB-1: the launch base's gate on x86_64 — the aarch64
+          # boot-r9-r9pkgs-switch's twin, over the boot-fossil ISO.
+          boot-r9-r9pkgs-switch-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-r9pkgs-switch-x64" ./nix/gates/r9pkgs-switch-r9-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-r9pkgs-switch-x64";
           };
           # The same gate with every frame the kernel hands out above
           # 4 GiB (an 8G guest, palloc_high_first=1 — the disks' rings and

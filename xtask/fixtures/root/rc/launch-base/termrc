@@ -1,0 +1,19 @@
+#!/bin/rc
+# termrc of the launch base (LB-1): the activation, then the shell.
+#
+# init's first rc round dots this file from a child that shares init's
+# name space and environment group — the group of every rc that follows
+# — so the binds the activation makes and the `svc` files it applies
+# are every later shell's.  (Nothing bound before init's newns survives
+# it, which is why /rc/bin/r9-bootstrap only installs and execs init.)
+#
+# What the system does beyond this file is its configuration's: the
+# hooks it declares and its units, run by `r9-rebuild boot-activate`,
+# which then stays as the resident supervisor at /srv/r9-sup.ctl.  A
+# root with no generation — no /cfg/r9/current — gets the shell alone.
+
+if(/bin/test -e /cfg/r9/current){
+	/bin/r9-rebuild boot-activate &
+}
+
+exec rc -i
