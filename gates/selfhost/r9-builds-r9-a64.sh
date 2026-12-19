@@ -558,35 +558,82 @@ done
 # cc's tempfile module gates its only compile_error on unix/windows/motor;
 # the r9 target deliberately reports target_os = "r9" without unix, so the
 # cc crate (a build-dependency of blake3, even when blake3's pure/no_neon
-# features mean no C is compiled) must accept r9's std::fs path.  Patch the
-# staged vendor copy and its checksum, leaving the cached/upstream crate
+# features mean no C is compiled) must accept r9's std::fs path.  x25519-dalek's
+# deprecated #[zeroize(drop)] helper attribute is not visible through the r9
+# pipe proc-macro metadata path, so spell out the same Drop impls.  Patch the
+# staged vendor copies and checksums, leaving the cached/upstream crates
 # untouched.
 patch_vendor_for_r9() {
 	local out=$1
 	python3 - "$out" <<'PATCHVENDOR'
 import hashlib, json, os, sys
 root = sys.argv[1]
-for name in sorted(os.listdir(root)):
-    if not name.startswith('cc-'):
-        continue
-    crate = os.path.join(root, name)
-    tf = os.path.join(crate, 'src', 'tempfile.rs')
-    if not os.path.isfile(tf):
-        continue
-    text = open(tf).read()
-    old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
-    new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
-    if old not in text:
-        continue
-    text = text.replace(old, new, 1)
-    open(tf, 'w').write(text)
+
+def rehash(crate, rel):
     ck = os.path.join(crate, '.cargo-checksum.json')
-    if os.path.isfile(ck):
-        data = json.load(open(ck))
-        files = data.get('files')
-        if isinstance(files, dict) and 'src/tempfile.rs' in files:
-            files['src/tempfile.rs'] = hashlib.sha256(open(tf, 'rb').read()).hexdigest()
-            json.dump(data, open(ck, 'w'))
+    if not os.path.isfile(ck):
+        return
+    data = json.load(open(ck))
+    files = data.get('files')
+    if isinstance(files, dict) and rel in files:
+        files[rel] = hashlib.sha256(open(os.path.join(crate, rel), 'rb').read()).hexdigest()
+        json.dump(data, open(ck, 'w'))
+
+for name in sorted(os.listdir(root)):
+    crate = os.path.join(root, name)
+    if name.startswith('cc-'):
+        tf = os.path.join(crate, 'src', 'tempfile.rs')
+        if not os.path.isfile(tf):
+            continue
+        text = open(tf).read()
+        old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
+        new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
+        if old not in text:
+            continue
+        open(tf, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/tempfile.rs')
+    elif name == 'x25519-dalek' or name.startswith('x25519-dalek-'):
+        xf = os.path.join(crate, 'src', 'x25519.rs')
+        if not os.path.isfile(xf):
+            continue
+        text = open(xf).read()
+        line = '#[cfg_attr(feature = "zeroize", zeroize(drop))]\n'
+        if line not in text:
+            continue
+        text = text.replace(line, '')
+        if not text.endswith('\n'):
+            text += '\n'
+        text += '''
+#[cfg(feature = "zeroize")]
+impl Drop for EphemeralSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(all(feature = "reusable_secrets", feature = "zeroize"))]
+impl Drop for ReusableSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(all(feature = "static_secrets", feature = "zeroize"))]
+impl Drop for StaticSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl Drop for SharedSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+'''
+        open(xf, 'w').write(text)
+        rehash(crate, 'src/x25519.rs')
 PATCHVENDOR
 }
 
