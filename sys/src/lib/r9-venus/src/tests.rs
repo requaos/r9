@@ -7,9 +7,9 @@ use crate::replay::{
     VentiWeightResolver, VenusCmdKind, VenusReplayHeader, VenusReplayRecordHdr, VenusShadowLog,
 };
 use crate::{
-    BlobUsage, CloneSession, FsGpuTransport, FsOps, GpuBlob, GpuContext, GpuResId, GpuTransport,
-    Handle, MAX_BLOB_SIZE, MAX_CMD_BUF, MappedBlob, Node, VenusCmdBuf, VenusError, VkExtent2D,
-    VkRect2D, wire,
+    BlobUsage, CloneSession, Cs, FsGpuTransport, FsOps, GpuBlob, GpuContext, GpuResId,
+    GpuTransport, Handle, MAX_BLOB_SIZE, MAX_CMD_BUF, MappedBlob, Node, VenusCmdBuf, VenusError,
+    VkExtent2D, VkRect2D, wire,
 };
 
 #[derive(Clone, Debug)]
@@ -34,6 +34,9 @@ struct MockState {
     segments: BTreeMap<usize, Box<[u8]>>,
     seg_calls: Vec<(Vec<u8>, Handle)>,
     init_seen: bool,
+    /// Blobs whose bytes a test wrote out first; a `load` of any other
+    /// answers with its offset in every byte.
+    scripted: BTreeMap<u32, Vec<u8>>,
 }
 
 impl MockState {
@@ -172,6 +175,18 @@ impl GpuTransport for MockTransport {
                         Some("free") => {
                             let resource: u32 = words.next().unwrap().parse().unwrap();
                             state.blobs.remove(&resource);
+                        }
+                        Some("load") => {
+                            let resource: u32 = words.next().unwrap().parse().unwrap();
+                            let at: u64 = words.next().unwrap().parse().unwrap();
+                            let len: usize = words.next().unwrap().parse().unwrap();
+                            let reply = match state.scripted.get(&resource) {
+                                Some(bytes) => bytes[at as usize..at as usize + len].to_vec(),
+                                None => {
+                                    (0..len).map(|i| (at + i as u64) as u8).collect::<Vec<u8>>()
+                                }
+                            };
+                            state.replies.entry(handle).or_default().push_back(reply);
                         }
                         _ => {}
                     }
@@ -781,4 +796,136 @@ fn blob_alloc_frees_kernel_resource_when_reply_size_is_short() {
         !state.borrow().blobs.contains_key(&99),
         "short-size blob alloc failure must free the allocated resource id"
     );
+}
+
+/// What the host writes back when every command of `cs` succeeds, made
+/// from the commands' reply shapes alone: every id 1, one physical device,
+/// one memory type that is everything.
+fn fake_replies(cs: &Cs) -> Vec<u8> {
+    use crate::protocol::{MAX_MEMORY_HEAPS, MAX_MEMORY_TYPES, Shape};
+    let mut bytes = Vec::new();
+    let u32 = |bytes: &mut Vec<u8>, value: u32| bytes.extend_from_slice(&value.to_le_bytes());
+    let u64 = |bytes: &mut Vec<u8>, value: u64| bytes.extend_from_slice(&value.to_le_bytes());
+    for (cmd_type, shape, _) in cs.commands() {
+        if shape == Shape::None {
+            continue;
+        }
+        u32(&mut bytes, cmd_type);
+        match shape {
+            Shape::None | Shape::Unit => {}
+            Shape::Result => u32(&mut bytes, 0),
+            Shape::Create => {
+                u32(&mut bytes, 0);
+                u64(&mut bytes, 1);
+                u64(&mut bytes, 1);
+            }
+            Shape::Queue => {
+                u64(&mut bytes, 1);
+                u64(&mut bytes, 1);
+            }
+            Shape::Ids => {
+                u32(&mut bytes, 0);
+                u64(&mut bytes, 1);
+                u64(&mut bytes, 1);
+            }
+            Shape::Enumerate => {
+                u32(&mut bytes, 0);
+                u64(&mut bytes, 1);
+                u32(&mut bytes, 1);
+                u64(&mut bytes, 1);
+                u64(&mut bytes, 1);
+            }
+            Shape::MemoryProperties => {
+                u64(&mut bytes, 1);
+                u32(&mut bytes, 1);
+                u64(&mut bytes, MAX_MEMORY_TYPES as u64);
+                for _ in 0..MAX_MEMORY_TYPES {
+                    u32(&mut bytes, 7);
+                    u32(&mut bytes, 0);
+                }
+                u32(&mut bytes, 1);
+                u64(&mut bytes, MAX_MEMORY_HEAPS as u64);
+                for _ in 0..MAX_MEMORY_HEAPS {
+                    u64(&mut bytes, 1 << 33);
+                    u32(&mut bytes, 1);
+                }
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn the_ringless_client_submits_loads_and_exports() {
+    use crate::Node;
+    use crate::protocol::cmd;
+    let transport = MockTransport::new();
+    let shared = transport.shared();
+    let client = crate::Ringless::open(transport).expect("the client opens");
+    assert!(shared.borrow().init_seen, "the context says capset=venus");
+    let reply_resource = client.reply_resource;
+    assert_eq!(shared.borrow().blobs[&reply_resource], (crate::REPLY_BYTES, 1));
+
+    // A batch: the host's answers are scripted into the reply blob.
+    let device = client.new_object();
+    let physical = client.new_object();
+    let instance = client.new_object();
+    assert_eq!((instance, physical, device), (3, 2, 1));
+    let mut cs = client.batch();
+    cs.create_instance("gfx05", 1 << 22, instance);
+    cs.enumerate_physical_devices(instance, &[physical]).expect("writes");
+    cs.get_physical_device_memory_properties(physical);
+    cs.create_device(physical, device, &["VK_KHR_dynamic_rendering"], true).expect("writes");
+    cs.get_device_queue2(device, 0, 1, client.new_object());
+    shared.borrow_mut().scripted.insert(reply_resource, fake_replies(&cs));
+    let replies = client.submit(&cs).expect("the batch's replies");
+    // The reply stream's command answers first, then the five of the batch.
+    assert_eq!(replies.len(), 6);
+    assert!(replies.iter().all(crate::Reply::is_ok));
+    assert_eq!((replies[0].cmd_type, replies[0].ret), (cmd::SET_REPLY_COMMAND_STREAM_MESA, None));
+    // The scripted host answers the id 1 to everything it is asked.
+    assert_eq!(replies[1].id, Some(1));
+    assert_eq!(replies[2].ids, vec![1]);
+    let memory = replies[3].memory.clone().expect("the properties");
+    assert_eq!(memory.find_type(crate::protocol::vk::MEMORY_PROPERTY_HOST_VISIBLE), Some(0));
+    assert_eq!(replies[4].id, Some(1));
+    assert_eq!(replies[5].ret, None, "vkGetDeviceQueue2 returns nothing");
+    {
+        let state = shared.borrow();
+        let cmd = state.node_handle(1, Node::Cmd);
+        assert_eq!(state.writes[&cmd], cs.as_bytes().expect("the stream"));
+        let fence = state.node_handle(1, Node::Fence);
+        assert_eq!(state.writes[&fence], b"emit\n", "one emission per batch");
+    }
+
+    // An exported memory, and its bytes.
+    let exported = client.export_memory(6, 65536).expect("exported");
+    assert_eq!(shared.borrow().blobs[&exported], (65536, 6), "named by the memory's id");
+    assert_eq!(client.export_memory(1 << 33, 4096).err(), Some(VenusError::OutOfBounds));
+    let mut bytes = vec![0u8; 100_000];
+    client.load(exported, 100, &mut bytes).expect("loaded");
+    assert_eq!(&bytes[..4], &[100, 101, 102, 103]);
+    assert_eq!(bytes[65435], (65435 + 100) as u8);
+    assert_eq!(bytes[99_999], (99_999 + 100) as u8);
+    {
+        let state = shared.borrow();
+        let blob = state.node_handle(1, Node::Blob);
+        let writes = String::from_utf8_lossy(&state.writes[&blob]).into_owned();
+        assert!(writes.contains("alloc 6 65536 export\n"), "{writes}");
+        assert!(
+            writes.contains(&format!("load {exported} 100 65536\n"))
+                && writes.contains(&format!("load {exported} 65636 34464\n")),
+            "a load over the cap is two: {writes}"
+        );
+    }
+    client.free(exported).expect("freed");
+    assert!(!shared.borrow().blobs.contains_key(&exported));
+
+    // The readback, in the kernel's eight arguments.
+    client.blit(exported, (0, 0, 128, 128), (16, 16), 512).expect("blit");
+    let ctl = {
+        let state = shared.borrow();
+        String::from_utf8_lossy(&state.writes[&state.node_handle(1, Node::Ctl)]).into_owned()
+    };
+    assert!(ctl.ends_with("blit 2 0 0 128 128 16 16 512\n"), "{ctl}");
 }

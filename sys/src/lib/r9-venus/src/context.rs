@@ -15,6 +15,7 @@ use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use crate::BlobUsage;
+use crate::protocol::ProtocolError;
 use crate::transport::{GpuTransport, Handle, Node};
 use crate::wire::{MAX_CMD_BUF, validate_stream};
 
@@ -36,6 +37,9 @@ pub enum VenusError {
     InvalidHeader,
     OutOfBounds,
     Unsupported,
+    /// The wire protocol's writer or reader refused: a stream over its
+    /// bound, or a reply that is not the one the command asked for.
+    Protocol(ProtocolError),
 }
 
 impl fmt::Display for VenusError {
@@ -51,6 +55,7 @@ impl fmt::Display for VenusError {
             VenusError::InvalidHeader => f.write_str("r9-venus: invalid command header"),
             VenusError::OutOfBounds => f.write_str("r9-venus: out of bounds"),
             VenusError::Unsupported => f.write_str("r9-venus: unsupported request"),
+            VenusError::Protocol(e) => write!(f, "r9-venus: {e}"),
         }
     }
 }
@@ -229,7 +234,29 @@ impl<T: GpuTransport> GpuContext<T> {
         Ok(())
     }
 
-    /// Write every queued command to `<ctx>/cmd`.
+    /// Write one whole submission to `<ctx>/cmd`, its bytes as they are,
+    /// and emit it: the kernel answers when the device has taken the whole
+    /// submission.  Nothing of [`wire`](crate::wire)'s envelope is checked
+    /// — a stream of the wire protocol is its own justification (it is
+    /// [`protocol`](crate::protocol)'s to write).
+    pub fn submit_whole(&self, submission: &[u8]) -> Result<FenceId, VenusError> {
+        if submission.is_empty()
+            || submission.len() > MAX_CMD_BUF
+            || !submission.len().is_multiple_of(4)
+        {
+            return Err(VenusError::OutOfBounds);
+        }
+        {
+            let mut transport = self.transport.borrow_mut();
+            let n = transport.write(self.cmd, submission)?;
+            if n != submission.len() {
+                return Err(VenusError::WriteFailed(n as i32));
+            }
+        }
+        self.write_fence(b"emit\n")?;
+        let (_, last) = self.read_fence()?;
+        Ok(last)
+    }
     pub fn flush_commands(&self) -> Result<(), VenusError> {
         let mut ring = self.cmd_ring.borrow_mut();
         self.flush_commands_locked(&mut ring)
@@ -258,26 +285,20 @@ impl<T: GpuTransport> GpuContext<T> {
         Err(VenusError::FenceTimeout)
     }
 
-    /// Ask the kernel for a host-to-host VRAM blit between two resources.
-    pub fn host_blit_resource(
+    /// Draw a rectangle of a mapped blob the context owns into the 2D
+    /// scanout (`ctl: blit <blob> <x> <y> <w> <h> <scanout-x> <scanout-y>
+    /// <stride>`) — the readback a Venus stream's copy leaves for it.  The
+    /// blob's bytes are the arch's own scanout format.
+    pub fn blit(
         &self,
-        src_res: GpuResId,
-        dst_res: GpuResId,
-        src_xywh: (u32, u32, u32, u32),
-        dst_xywh: (u32, u32, u32, u32),
+        blob: GpuResId,
+        src: (u32, u32, u32, u32),
+        scanout: (u32, u32),
+        stride: u32,
     ) -> Result<(), VenusError> {
         let text = format!(
-            "blit {} {} {} {} {} {} {} {} {} {}\n",
-            src_res,
-            dst_res,
-            src_xywh.0,
-            src_xywh.1,
-            src_xywh.2,
-            src_xywh.3,
-            dst_xywh.0,
-            dst_xywh.1,
-            dst_xywh.2,
-            dst_xywh.3
+            "blit {} {} {} {} {} {} {} {}\n",
+            blob, src.0, src.1, src.2, src.3, scanout.0, scanout.1, stride
         );
         self.write_ctl(text.as_bytes())
     }
