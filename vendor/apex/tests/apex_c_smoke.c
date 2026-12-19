@@ -115,6 +115,8 @@ static void string_smoke(void)
 	CHECK(strncmp(s, "apex", 4) == 0);
 	CHECK(strchr(s, 's') == s + 5);
 	CHECK(strstr(s, "string") == s + 5);
+	CHECK(strcmp(strpbrk("hello world", "ow"), "o world") == 0);
+	CHECK(strpbrk("hello", "xyz") == 0);
 	memset(a, 0, sizeof a);
 	strcpy(a, "hello");
 	strcat(a, " ");
@@ -341,6 +343,7 @@ static void misc_smoke(void)
 	CHECK(sqrt(9.0) == 3.0);
 	CHECK(abs(-7) == 7);
 	CHECK(round(2.6) == 3.0);
+	CHECK(lround(2.6) == 3 && lround(-2.6) == -3);
 	CHECK(logb(8.0) == 3.0);
 	CHECK(rint(2.4) == 2.0);
 	CHECK(log2(8.0) > 2.999 && log2(8.0) < 3.001);

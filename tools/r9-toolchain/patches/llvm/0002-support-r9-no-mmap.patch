@@ -22,7 +22,132 @@
 # LLVM_ENABLE_PIC=OFF avoids GOT relocations discarded by APEX's linker script.
 # The C/C++ POSIX primitives and libc++ external-threading header live in
 # vendor/apex; see tools/r9-toolchain/patches/LLVM-APEX-GAPS.md.
+# For the full Stage-P3 clang build, the same r9 shims also route clang's
+# three std::ifstream users (CompilerInvocation, LayoutOverrideSource,
+# CrossTU) through LLVM's non-mmap MemoryBuffer because the Stage-0 libc++
+# is built without filesystem/fstream bodies; llvm-config exports
+# extern "C" main for the APEX CRT; and lld/ELF/Driver.cpp omits the
+# llvm/LTO/LTO.h include on __r9__ so the R9_STAGE0 ELF-only build needs no
+# CodeGen GenVT.inc table.
 #
+diff --git a/clang/lib/CrossTU/CrossTranslationUnit.cpp b/clang/lib/CrossTU/CrossTranslationUnit.cpp
+index 7496deb74..4ad492fb5 100644
+--- a/clang/lib/CrossTU/CrossTranslationUnit.cpp
++++ b/clang/lib/CrossTU/CrossTranslationUnit.cpp
+@@ -26,6 +26,7 @@
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/IOSandbox.h"
+ #include "llvm/Support/ManagedStatic.h"
++#include "llvm/Support/MemoryBuffer.h"
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/YAMLParser.h"
+ #include "llvm/Support/raw_ostream.h"
+@@ -183,15 +184,26 @@ static bool parseCrossTUIndexItem(StringRef LineRef, StringRef &LookupName,
+ 
+ llvm::Expected<llvm::StringMap<std::string>>
+ parseCrossTUIndex(StringRef IndexPath) {
++  llvm::StringMap<std::string> Result;
++  unsigned LineNo = 1;
++#if defined(__r9__)
++  auto MapOrErr = llvm::MemoryBuffer::getFile(IndexPath);
++  if (!MapOrErr)
++    return llvm::make_error<IndexError>(index_error_code::missing_index_file,
++                                        IndexPath.str());
++  StringRef Remaining = (*MapOrErr)->getBuffer();
++  while (!Remaining.empty()) {
++    auto Split = Remaining.split('\n');
++    StringRef Line = Split.first;
++    Remaining = Split.second;
++#else
+   std::ifstream ExternalMapFile{std::string(IndexPath)};
+   if (!ExternalMapFile)
+     return llvm::make_error<IndexError>(index_error_code::missing_index_file,
+                                         IndexPath.str());
+-
+-  llvm::StringMap<std::string> Result;
+   std::string Line;
+-  unsigned LineNo = 1;
+   while (std::getline(ExternalMapFile, Line)) {
++#endif
+     // Split lookup name and file path
+     StringRef LookupName, FilePathInIndex;
+     if (!parseCrossTUIndexItem(Line, LookupName, FilePathInIndex))
+diff --git a/clang/lib/Frontend/CompilerInvocation.cpp b/clang/lib/Frontend/CompilerInvocation.cpp
+index 477406f25..3cffab85b 100644
+--- a/clang/lib/Frontend/CompilerInvocation.cpp
++++ b/clang/lib/Frontend/CompilerInvocation.cpp
+@@ -4525,6 +4525,16 @@ bool CompilerInvocation::ParseLangArgs(LangOptions &Opts, ArgList &Args,
+   }
+ 
+   if (const Arg *A = Args.getLastArg(OPT_frandomize_layout_seed_file_EQ)) {
++#if defined(__r9__)
++    auto SeedOrErr = llvm::MemoryBuffer::getFile(A->getValue(0));
++    if (!SeedOrErr) {
++      Diags.Report(diag::err_drv_cannot_open_randomize_layout_seed_file)
++          << A->getValue(0);
++    } else {
++      StringRef Seed = (*SeedOrErr)->getBuffer();
++      Opts.RandstructSeed = Seed.split('\n').first.str();
++    }
++#else
+     std::ifstream SeedFile(A->getValue(0));
+ 
+     if (!SeedFile.is_open())
+@@ -4532,6 +4542,7 @@ bool CompilerInvocation::ParseLangArgs(LangOptions &Opts, ArgList &Args,
+           << A->getValue(0);
+ 
+     std::getline(SeedFile, Opts.RandstructSeed);
++#endif
+   }
+ 
+   if (const Arg *A = Args.getLastArg(OPT_frandomize_layout_seed_EQ))
+diff --git a/clang/lib/Frontend/LayoutOverrideSource.cpp b/clang/lib/Frontend/LayoutOverrideSource.cpp
+index 0a60e00e5..b2a9646ef 100644
+--- a/clang/lib/Frontend/LayoutOverrideSource.cpp
++++ b/clang/lib/Frontend/LayoutOverrideSource.cpp
+@@ -10,6 +10,7 @@
+ #include "clang/AST/DeclCXX.h"
+ #include "clang/AST/Type.h"
+ #include "clang/Basic/CharInfo.h"
++#include "llvm/Support/MemoryBuffer.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <fstream>
+ #include <string>
+@@ -41,20 +42,34 @@ static bool parseUnsigned(StringRef &S, unsigned long long &ULL) {
+ }
+ 
+ LayoutOverrideSource::LayoutOverrideSource(StringRef Filename) {
++#if defined(__r9__)
++  auto BufferOrErr = llvm::MemoryBuffer::getFile(Filename);
++  if (!BufferOrErr)
++    return;
++  StringRef Remaining = (*BufferOrErr)->getBuffer();
++#else
+   std::ifstream Input(Filename.str().c_str());
+   if (!Input.is_open())
+     return;
++#endif
+ 
+   // Parse the output of -fdump-record-layouts.
+   std::string CurrentType;
+   Layout CurrentLayout;
+   bool ExpectingType = false;
+ 
++#if defined(__r9__)
++  while (!Remaining.empty()) {
++    auto Split = Remaining.split('\n');
++    StringRef LineStr = Split.first;
++    Remaining = Split.second;
++#else
+   while (Input.good()) {
+     std::string Line;
+     getline(Input, Line);
+ 
+     StringRef LineStr(Line);
++#endif
+ 
+     // Determine whether the following line will start a
+     if (LineStr.contains("*** Dumping AST Record Layout")) {
 diff --git a/lld/Common/CMakeLists.txt b/lld/Common/CMakeLists.txt
 index a9e8d72fb..a40d57998 100644
 --- a/lld/Common/CMakeLists.txt
@@ -188,10 +313,20 @@ index e22897c27..f652a9683 100644
    LINK_LIBS
    lldCommon
 diff --git a/lld/ELF/Driver.cpp b/lld/ELF/Driver.cpp
-index 8647752be..0275a3a20 100644
+index 8647752be..a4d1bd633 100644
 --- a/lld/ELF/Driver.cpp
 +++ b/lld/ELF/Driver.cpp
-@@ -347,10 +347,12 @@ void LinkerDriver::addLibrary(StringRef name) {
+@@ -49,7 +49,9 @@
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/ADT/StringSwitch.h"
+ #include "llvm/Config/llvm-config.h"
++#if !defined(__r9__)
+ #include "llvm/LTO/LTO.h"
++#endif
+ #include "llvm/Object/Archive.h"
+ #include "llvm/Object/IRObjectFile.h"
+ #include "llvm/Remarks/HotnessThresholdParser.h"
+@@ -347,10 +349,12 @@ void LinkerDriver::addLibrary(StringRef name) {
  // Technically this can be delayed until we read bitcode files, but
  // we don't bother to do lazily because the initialization is fast.
  static void initLLVM() {
@@ -204,7 +339,7 @@ index 8647752be..0275a3a20 100644
  }
  
  // Some command line options or some combinations of them are not allowed.
-@@ -3210,11 +3212,13 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
+@@ -3210,11 +3214,13 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
    // to, i.e. if the symbol's definition is in bitcode. Any other required
    // libcall symbols will be added to the link after LTO when we add the LTO
    // object file to the link.
@@ -980,14 +1115,16 @@ index f24d52498..e184408c4 100644
  # include <fcntl.h>
  
 diff --git a/llvm/lib/Support/raw_os_ostream.cpp b/llvm/lib/Support/raw_os_ostream.cpp
-index 81f0d7396..2dd851984 100644
+index 81f0d7396..497e9ef1a 100644
 --- a/llvm/lib/Support/raw_os_ostream.cpp
 +++ b/llvm/lib/Support/raw_os_ostream.cpp
-@@ -11,13 +11,19 @@
+@@ -11,13 +11,22 @@
  //===----------------------------------------------------------------------===//
  
  #include "llvm/Support/raw_os_ostream.h"
--#include <ostream>
++#if !defined(__r9__)
+ #include <ostream>
++#endif
  using namespace llvm;
  
  //===----------------------------------------------------------------------===//
@@ -1004,7 +1141,7 @@ index 81f0d7396..2dd851984 100644
  raw_os_ostream::~raw_os_ostream() {
    flush();
  }
-@@ -27,3 +33,4 @@ void raw_os_ostream::write_impl(const char *Ptr, size_t Size) {
+@@ -27,3 +36,4 @@ void raw_os_ostream::write_impl(const char *Ptr, size_t Size) {
  }
  
  uint64_t raw_os_ostream::current_pos() const { return OS.tellp(); }
@@ -1075,3 +1212,17 @@ index 5d4fa2c88..64fd1c02e 100644
  #ifdef _WIN32
  #include "Windows/Host.inc"
  #endif
+diff --git a/llvm/tools/llvm-config/llvm-config.cpp b/llvm/tools/llvm-config/llvm-config.cpp
+index 24ea26441..8fd118a56 100644
+--- a/llvm/tools/llvm-config/llvm-config.cpp
++++ b/llvm/tools/llvm-config/llvm-config.cpp
+@@ -278,6 +278,9 @@ getAllDyLibComponents(const bool IsInDevelopmentTree,
+                                   GetComponentNames, nullptr, nullptr, DirSep);
+ }
+ 
++#if defined(__r9__)
++extern "C"
++#endif
+ int main(int argc, char **argv) {
+   std::vector<StringRef> Components;
+   bool PrintLibs = false, PrintLibNames = false, PrintLibFiles = false;

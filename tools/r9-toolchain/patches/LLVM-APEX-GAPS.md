@@ -166,3 +166,71 @@ requires the P1B symbols, `tests/apex_c_smoke.c` exercises `setjmp`/
 `longjmp`, math and C-locale calls, and `gates/apex/lld-live-a64.sh`
 runs the native `/tmp/rust-lld` on live r9 and executes the linked
 `/tmp/linked.elf` twice.
+
+## P3 full LLVM + clang/clang++ build additions (SELF-04)
+
+The Stage-P3 cross-build (`tools/r9-toolchain/scripts/build_stage0_llvm_clang.sh`)
+uses `LLVM_TARGETS_TO_BUILD="AArch64;X86"`,
+`LLVM_ENABLE_PROJECTS="clang;lld"`, `LLVM_ENABLE_THREADS=OFF`,
+`LLVM_ENABLE_EH=OFF`, `LLVM_ENABLE_RTTI=OFF`, `LLVM_ENABLE_PIC=OFF`, zero
+mmap and zero new syscalls.  Host-matched `llvm-tblgen`, `clang-tblgen`
+and `llvm-config` are built from the pinned tree into
+`target/stage0-host-llvm/bin` (LLVM `22.1.0-rc2`).  Building the full
+LLVM source surface exposed the following remaining gaps, all closed
+without a syscall or mmap:
+
+* **Host-vs-r9 `raw_os_ostream` include** — building host tools from the
+  patched tree failed because patch 0002 had removed `#include <ostream>`
+  unconditionally; the include is now guarded with `#if !defined(__r9__)`.
+* **`lround` and `strpbrk`** — APEX headers declared both but the archive
+  did not define them, and the first full clang link failed on
+  `clangStaticAnalyzerFrontend`/`clangBasic` (`undefined symbol: lround`,
+  `undefined symbol: strpbrk`).  Both are now in
+  `runtime/apex_r9_posix.c`: `lround` casts the existing `round`, and
+  `strpbrk` is a pure C scan; `tests/check_symbols.sh` requires them and
+  `tests/apex_c_smoke.c` exercises them.  No new syscall or mmap.
+* **`std::ifstream` in clang** — the Stage-0 libc++ sysroot is built with
+  `LIBCXX_ENABLE_FILESYSTEM=OFF`, so its `<fstream>` only forward-declares
+  `basic_ifstream`/`basic_ofstream`.  Clang's three file-reading users
+  (`CompilerInvocation.cpp` randstruct seed file, `LayoutOverrideSource.cpp`
+  record-layout override, and `CrossTU/CrossTranslationUnit.cpp` CTU index)
+  now use LLVM's non-mmap `MemoryBuffer::getFile` on `__r9__` in patch
+  0002.  This keeps host behavior unchanged and needs no new libc++ or
+  APEX surface.
+* **`llvm-config` entry point** — like the LLVM driver template,
+  `llvm-config.cpp` now exports `extern "C" main` on `__r9__` because the
+  APEX CRT enters C `main` directly.
+* **ELF-only LLD include edge** — `lld/ELF/Driver.cpp` included
+  `llvm/LTO/LTO.h` unguarded, pulling `CodeGenTypes/MachineValueType.h` and
+  the `GenVT.inc` tablegen output that the `R9_STAGE0=ON` ELF-only LLD build
+  does not generate (the x86_64 script previously worked around this by
+  building `vt_gen`).  Patch 0002 guards the include on `__r9__`, so both
+  architectures build without CodeGen tables.
+
+Artifacts and ELF contract (all `r9-elfcheck --deny-warnings`: 0 errors,
+0 warnings, 3 PT_LOADs, no PT_TLS, no interpreter/dynamic):
+
+* aarch64 `clang`/`clang++`: 117,062,416 bytes (~111.6 MiB), entry
+  `0x4550f20`, 3 PT_LOADs.
+* x86_64 `clang`/`clang++`: 121,470,688 bytes (~115.8 MiB), entry
+  `0x4c9e01c`, 3 PT_LOADs.
+* Native `rust-lld`: aarch64 10,163,264 bytes; x86_64 10,243,744 bytes
+  (both below the 16 MiB `EXEC_STAGE_CAP` DEV_MNT eager path).
+* 73 `libLLVM*.a` archives are installed per architecture under
+  `target/stage0-llvm-clang/<arch>/lib/`.
+
+The native clang binaries exceed the 16 MiB mounted-binary (`DEV_MNT`)
+`EXEC_STAGE_CAP`, so `gates/apex/clang-live-a64.sh` stages them in the
+disposable bootfs (`DEV_ROOT`, demand-paged) rather than `/tmp`; the
+small C11/C++17 outputs and objects live on `/tmp` ramfs.  The live gate
+runs two consecutive rounds of native `clang` C11 compile, native `clang++`
+C++17 STL (`std::vector` + `std::sort`) compile, native `rust-lld` link
+against `vendor/apex` + the Stage-0 libc++ sysroot, and execution of both
+binaries to clean exit 0.  `gates/apex/clang-live-x64.sh` performs the
+symmetric x86_64 ELF checks and records `GATE-VENUE not-linux` because the
+q35 GRUB-ISO live leg needs an x86_64-linux host.
+
+Verification additions: `vendor/apex/tests/check_symbols.sh` now
+requires `lround` and `strpbrk`, `tests/apex_c_smoke.c` exercises them,
+`build_stage0_llvm_clang.sh --host-tools-only` rebuilds the pinned host
+tools, and `gates/apex/clang-live-a64.sh` is the live SELF-04 gate.

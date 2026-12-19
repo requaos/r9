@@ -14,7 +14,7 @@ trap 'rm -f "$syms"' EXIT
 
 required="
 _start _exits errno errstr
-memcpy memmove memset memcmp strlen strcmp strncmp strchr strstr
+memcpy memmove memset memcmp strlen strcmp strncmp strchr strstr strpbrk
 malloc calloc realloc free posix_memalign aligned_alloc atoi strtol qsort abort exit quick_exit _Exit llabs lldiv
 strtod strtof strtold ceilf floorf fabsf
 open create __read __write pread pwrite __close lseek __pipe __dup getcwd __chdir
@@ -29,7 +29,7 @@ r9_segattach segfree segdetach
 convM2D convD2M sizeD2M
 _Znwm _ZdlPv _ZnwmSt11align_val_t _ZdlPvSt11align_val_t __cxa_pure_virtual
 __cxa_atexit __cxa_thread_atexit
-setjmp longjmp sqrt abs round logb log1p rint log2 log2f log2l usleep getsid
+setjmp longjmp sqrt abs round lround logb log1p rint log2 log2f log2l usleep getsid
 newlocale freelocale duplocale uselocale strtof_l strtod_l strtold_l
 strcoll_l strxfrm_l toupper_l tolower_l strftime_l wcsxfrm_l
 mbsnrtowcs wcsnrtombs

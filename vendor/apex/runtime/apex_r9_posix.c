@@ -147,6 +147,11 @@ float roundf(float x)
 	return (float)round((double)x);
 }
 
+long lround(double x)
+{
+	return (long)round(x);
+}
+
 double logb(double x)
 {
 	int e;
@@ -437,6 +442,19 @@ char *realpath(const char *path, char *resolved_path)
 	}
 	memcpy(resolved_path, buf, (size_t)n + 1);
 	return resolved_path;
+}
+
+char *strpbrk(const char *s, const char *accept)
+{
+	for (; *s; s++) {
+		const char *a;
+
+		for (a = accept; *a; a++) {
+			if (*s == *a)
+				return (char *)s;
+		}
+	}
+	return 0;
 }
 
 char *strsignal(int sig)

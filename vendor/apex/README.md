@@ -97,12 +97,12 @@ here — there are zero silent forks.
   existing r9 syscalls: `clock_gettime`/`clock_getres` (via `nsec()`),
   `realpath` (via `open` + `fd2path`), `getpagesize`, `quick_exit`,
   `llabs`/`lldiv`, the math wrappers (`sqrt`/`sqrtf`, `abs`, `round`/
-  `roundf`, `logb`, `log1p`/`log1pf`, `rint`/`rintf`, `log2`/`log2f`/
+  `roundf`/`lround`, `logb`, `log1p`/`log1pf`, `rint`/`rintf`, `log2`/`log2f`/
   `log2l`, plus `ceilf`/`floorf`/`fabsf`; `sqrt`/`sqrtf` and
   `rint`/`rintf` use direct hardware instructions so they never recurse
   into themselves under `-fno-builtin`), `usleep`/`getsid`,
   `getrusage`, `getrlimit`/`setrlimit` no-ops, `getpwuid_r`/`getpwnam_r`,
-  `strsignal`, `fchown` (ENOSYS), and the single-threaded
+  `strsignal`, `strpbrk`, `fchown` (ENOSYS), and the single-threaded
   `pthread_mutex_*`/`pthread_once`/`pthread_key_*` implementations.
   Its C-locale-only libc++ floor provides dummy `newlocale`/`duplocale`/
   `freelocale`/`uselocale`, `strto*_l`, `strcoll_l`/`strxfrm_l`,
