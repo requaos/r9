@@ -1,0 +1,50 @@
+# Plan 14-02 — RED pins (before implementation)
+
+Date: 2026-12-18.  Captured on the x86_64 KVM host against `main` at
+`f0ef48fd`, with the gate's GL launch shape (task T1: `-display
+egl-headless`, `blob=true,venus=true,hostmem=256M`, `R9_ACCEL=kvm`), before
+any kernel edit.  Each red names its capture under `target/gates/gpu/`
+(copied beside it with the task's name).
+
+## T1b — the Venus leg of `gates/gpu/gpu-smoke.sh` on q35
+
+```
+R9_ARCHS=x86_64 R9_ACCEL=kvm R9_GPU_DEVICE=virtio-gpu-gl-pci \
+    nix develop --command gates/gpu/gpu-smoke.sh
+== x86_64: qemu q35 accel=kvm device=virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M display=egl-headless
+missing marker [virtio-gpu: live backend published] in target/gates/gpu/gpu-x86_64.log
+```
+
+The gate exits 1.  The serial capture
+(`target/gates/gpu/14-02-T1b-x86_64-venus-red.log`, lines 47-51):
+
+```
+virtio-gpu: 1af4:1050 features offered 0x1013000001b negotiated 0x100000019 venus on
+virtio-gpu: controlq 0 of 256 entries up, ring at 0x840d000 0x840e000 0x840f000
+virtio-gpu: 2D scanout 256x256 bound (resource 1)
+virtio-gpu: bind failed: devgpu: short capset info response
+gpu: boot check FAIL: devgpu: no GPU bound (#G)
+```
+
+The device offered bits 0|3|4 and the kernel took the Venus branch; the bind
+then died in `decode_capset_info_resp` (`port/src/devgpu.rs:726-740`), which
+demands 44 bytes where QEMU 11.1.2 writes 40.  The gate's control is green
+on the same kernel: the software-device leg passed three times
+consecutively through the same script
+(`target/gates/gpu/14-02-T1-x86_64-2d-run{1,2}.log`; the third run is
+recounted under T2's colour harness), each with
+`features offered 0x10130000002 negotiated 0x100000000 venus off (2D
+scanout)` and `gpu: boot check PASS`.
+
+## T1b re-pinned — `main` at `d31363be` (2026-12-18, 13:15)
+
+`main` moved under the plan (`f0ef48fd` → `d31363be`, 17 commits of the
+proc-migration merge; none of its files is a file the fix or the gate
+touches).  The same leg, the same command, on the new tip's kernel:
+gate rc=1, `missing marker [virtio-gpu: live backend published]`, and the
+same three lines (`bind failed: devgpu: short capset info response`,
+`gpu: boot check FAIL: devgpu: no GPU bound (#G)`).  Captures:
+`target/gates/gpu/14-02-T1b-x86_64-venus-red-d31363be.{out,serial.log}`.
+The green beside it, on the same base with T2's diff: PASS twice
+(`14-02-T2r-t2r-x86_64-venus-run{1,2}`).
+

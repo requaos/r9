@@ -1,0 +1,58 @@
+diff --git a/gates/gpu/README.md b/gates/gpu/README.md
+index c2d7e484..b50761d2 100644
+--- a/gates/gpu/README.md
++++ b/gates/gpu/README.md
+@@ -61,8 +61,18 @@ red — the kernel's portable capset decode (`14-02-PLAN.md`, task T1b, in
+ `.planning/phases/14-guide-phase-7-graphics/`) — until that plan's task
+ T2 lands.
+ 
+-The same markers are required with `venus on` and `mode venus`, plus the
+-`GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
++The same markers are required with `venus on` and `mode venus`, and one
++more for the host memory aperture (plan 14-02, task T4): the serial log's
++`virtio-gpu: host memory aperture <n> bytes at pa <pa>` names the BAR the
++shared-memory capability gives, and `devgpu: blob map selftest ok (…)` is
++the kernel's own round trip through it — two host-mappable blobs mapped
++with `RESOURCE_MAP_BLOB`, written and read, one unmapped (its range reads
++clear, and a third blob takes it) and mapped again elsewhere with its
++bytes intact.  The kernel runs it at every boot check on a Venus device
++that has an aperture and prints a `FAIL` or a `skipped` line instead; the
++gate takes only the `ok`.
++
++What the leg does not yet carry is the `GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
+ `#G/<ctx>/cmd` (Venus `vkCmdDraw` of three vertices into the bound
+ window resource) whose fence retires and whose pixels appear in the rio
+ window.  The host-side `port/src/virtio_gpu_tests.rs` pins the controlq
+diff --git a/gates/gpu/gpu-smoke.sh b/gates/gpu/gpu-smoke.sh
+index 2f035217..f14707ba 100755
+--- a/gates/gpu/gpu-smoke.sh
++++ b/gates/gpu/gpu-smoke.sh
+@@ -29,8 +29,10 @@
+ # blob=true,venus=true,hostmem=R9_GPU_HOSTMEM: the plain virtio-gpu-gl-pci
+ # offers bits 0 and 4, not RESOURCE_BLOB, and the kernel keeps the 2D
+ # path.  The script does not fake the leg: with R9_GPU_DEVICE set to the
+-# gl device the same markers are required plus `venus on` and `mode
+-# venus`.
++# gl device the same markers are required plus `venus on`, `mode venus`
++# and the kernel's own proof of the host memory aperture (`devgpu: blob
++# map selftest ok`: two blobs mapped through the hostmem BAR, one
++# unmapped and mapped again).
+ #
+ # Env:
+ #   R9_ROOT      the checkout (default $PWD)
+@@ -110,6 +112,15 @@ check_capture() {
+     do
+         grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
+     done
++    # The Venus leg's aperture proof (plan 14-02, T4): a host-mappable
++    # blob was mapped through the hostmem BAR with RESOURCE_MAP_BLOB,
++    # written and read, unmapped with its range reading clear, and mapped
++    # again with its bytes intact.  A FAIL or a skipped line is not it.
++    if [ "$VENUS_OR_2D" = venus ]; then
++        want="devgpu: blob map selftest ok"
++        grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
++        grep -n "devgpu: blob map selftest" "$log" | head -2
++    fi
+     if grep -Eiq "panic|unhandled interrupt|kernel fault|device fault" "$log"; then
+         grep -Ein "panic|unhandled interrupt|kernel fault|device fault" "$log" | head -5
+         return 1

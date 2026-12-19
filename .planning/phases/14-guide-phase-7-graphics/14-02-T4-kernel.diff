@@ -1,0 +1,2843 @@
+diff --git a/aarch64/src/platform/virt/pci.rs b/aarch64/src/platform/virt/pci.rs
+index 55e47ff2..da008636 100644
+--- a/aarch64/src/platform/virt/pci.rs
++++ b/aarch64/src/platform/virt/pci.rs
+@@ -2157,7 +2157,7 @@ const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(
+ const GPU_BAR_OFFSET: u64 = 16 << 20;
+ 
+ /// The GPU's registers-BAR address in the DTB's 64-bit window.
+-#[cfg(dev_gpu)]
++#[cfg(any(test, dev_gpu))]
+ fn gpu_bar_at(win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
+     if bar_size == 0 {
+         return None;
+@@ -2167,6 +2167,22 @@ fn gpu_bar_at(win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
+     (inside && at % bar_size == 0).then_some(at)
+ }
+ 
++/// The GPU's host memory aperture-BAR address in the DTB's 64-bit window:
++/// the first `bar_size`-aligned address at or past `past` (the end of the
++/// registers' BAR), inside the window.  The input devices' slots (64 MiB
++/// and 16 MiB steps on) are placed independently: a BAR larger than
++/// theirs lies above them.  A size that is not a power of two is no BAR
++/// size.  Pure: host-testable beside the bind path.
++#[cfg(any(test, dev_gpu))]
++fn gpu_hostmem_bar_at(win_base: u64, win_size: u64, past: u64, bar_size: u64) -> Option<u64> {
++    if !bar_size.is_power_of_two() {
++        return None;
++    }
++    let at = past.checked_add(bar_size - 1)? & !(bar_size - 1);
++    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
++    (inside && at.is_multiple_of(bar_size)).then_some(at)
++}
++
+ #[cfg(dev_gpu)]
+ struct GpuDmaPages {
+     pages: alloc::vec::Vec<(u64, VirtRange)>,
+@@ -2232,6 +2248,31 @@ impl port::virtio::GpuDma for GpuDmaPages {
+     }
+ }
+ 
++/// The GPU's host memory aperture as the arch reaches it: the BAR the
++/// shared-memory capability names, mapped by the bind in device pages.
++#[cfg(dev_gpu)]
++struct GpuAperture {
++    range: VirtRange,
++}
++
++#[cfg(dev_gpu)]
++impl port::virtio::Aperture for GpuAperture {
++    fn store(&self, offset: usize, bytes: &[u8]) {
++        // The aperture is Device memory (the bind's attributes), where
++        // only naturally aligned accesses are allowed: a byte at a time,
++        // volatile.
++        for (i, &byte) in bytes.iter().enumerate() {
++            io::write_reg8(&self.range, offset + i, byte);
++        }
++    }
++
++    fn load(&self, offset: usize, out: &mut [u8]) {
++        for (i, byte) in out.iter_mut().enumerate() {
++            *byte = io::read_reg8(&self.range, offset + i);
++        }
++    }
++}
++
+ /// The 2D scanout format the desktop backend serves.  The portable
+ /// backend binds A8B8G8R8 (121), which qemu's software 2D device takes
+ /// but virglrenderer's GLES format table refuses; B8G8R8A8 is in both.
+@@ -2247,7 +2288,7 @@ const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
+ /// backend's.
+ #[cfg(dev_gpu)]
+ struct DesktopGpu<M: RingMem> {
+-    inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
++    inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages, GpuAperture>,
+     device: Option<Regs>,
+     scanout: GpuDmaPages,
+     width: u32,
+@@ -2273,7 +2314,7 @@ fn gpu_display_event_pending() -> bool {
+ #[cfg(dev_gpu)]
+ impl<M: RingMem> DesktopGpu<M> {
+     fn new(
+-        inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
++        inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages, GpuAperture>,
+         device: Option<Regs>,
+         width: u32,
+         height: u32,
+@@ -2297,9 +2338,11 @@ impl<M: RingMem> DesktopGpu<M> {
+         if self.resource.is_some() {
+             return Ok(());
+         }
++        // The scanouts' ODD ids, against the device core's even ones: the
++        // device holds one resource table (`GpuDevice`'s `next_resource_id`).
+         let res = self.next_resource;
+         self.next_resource =
+-            res.checked_add(1).ok_or("virtio-gpu: scanout resource ids exhausted")?;
++            res.checked_add(2).ok_or("virtio-gpu: scanout resource ids exhausted")?;
+         let entries = self.scanout.entries().to_vec();
+         port::virtio::bind_scanout_resource(
+             &mut self.inner,
+@@ -2371,6 +2414,31 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
+         port::devgpu::GpuBackend::fence_completed(&mut self.inner, ctx_id, fence_id)
+     }
+ 
++    fn hostmem_size(&self) -> Option<u64> {
++        port::devgpu::GpuBackend::hostmem_size(&self.inner)
++    }
++
++    fn map_blob(
++        &mut self,
++        resource_id: u32,
++        offset: u64,
++        len: u64,
++    ) -> port::Result<port::devgpu::BlobMap> {
++        port::devgpu::GpuBackend::map_blob(&mut self.inner, resource_id, offset, len)
++    }
++
++    fn unmap_blob(&mut self, resource_id: u32) -> port::Result<()> {
++        port::devgpu::GpuBackend::unmap_blob(&mut self.inner, resource_id)
++    }
++
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> port::Result<()> {
++        port::devgpu::GpuBackend::blob_write(&mut self.inner, resource_id, at, bytes)
++    }
++
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> port::Result<()> {
++        port::devgpu::GpuBackend::blob_read(&mut self.inner, resource_id, at, out)
++    }
++
+     fn supports_host_blit(&self) -> bool {
+         port::devgpu::GpuBackend::supports_host_blit(&self.inner)
+     }
+@@ -2534,6 +2602,50 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
+     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+     io::write_reg(ecam, cfg + bar_off, bar_pa as u32);
+     io::write_reg(ecam, cfg + bar_off + 4, (bar_pa >> 32) as u32);
++    // The host memory aperture's BAR (a virtio-gpu with `hostmem`): sized,
++    // placed size-aligned past the registers' BAR and written while
++    // memory decoding is off — necessarily so: the aperture's region is
++    // host RAM, and a sizing probe's all-ones address decoded for an
++    // instant is a RAM slot KVM refuses (QEMU aborts; measured on the
++    // x86_64 venue 2026-12-18).  A device without
++    // host memory has none; a BAR that is not 64-bit memory or does not
++    // fit leaves the GPU bound without an aperture.
++    let shm_placed = match caps.shared_memory.filter(|shm| shm.length != 0) {
++        None => None,
++        Some(shm) => {
++            let shm_bar = shm.bar as usize;
++            if shm_bar == 0 || shm_bar >= 6 {
++                println!(
++                    "virtio-gpu: the shared memory capability names no usable BAR — no aperture"
++                );
++                None
++            } else {
++                let shm_off = PCI_OFF_BAR0 + 4 * shm_bar;
++                let orig_lo = read_reg(ecam, cfg + shm_off);
++                if orig_lo & 0x1 != 0 || (orig_lo >> 1) & 0b11 != 0b10 {
++                    println!(
++                        "virtio-gpu: bar{shm_bar} is not a 64-bit memory BAR — no host memory aperture"
++                    );
++                    None
++                } else {
++                    let (hsize, _) = size_bar64(ecam, cfg, shm_off);
++                    match gpu_hostmem_bar_at(win_base, win_size, bar_pa + bar_size, hsize) {
++                        None => {
++                            println!(
++                                "virtio-gpu: the host memory bar{shm_bar} ({hsize:#x}) has no address in the 64-bit mmio window — no aperture"
++                            );
++                            None
++                        }
++                        Some(pa) => {
++                            io::write_reg(ecam, cfg + shm_off, pa as u32);
++                            io::write_reg(ecam, cfg + shm_off + 4, (pa >> 32) as u32);
++                            Some((shm, hsize, pa))
++                        }
++                    }
++                }
++            }
++        }
++    };
+     io::write_reg16(
+         ecam,
+         cfg + PCI_OFF_COMMAND,
+@@ -2553,6 +2665,47 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
+             return Err("virtio-gpu: registers' BAR map failed");
+         }
+     };
++    // The aperture: its address read back, and the range the capability
++    // names inside the BAR mapped in device pages as far as either arch
++    // maps an aperture — that mapping is the arch's reach into it.
++    let aperture = shm_placed.and_then(|(shm, hsize, pa)| {
++        let shm_off = PCI_OFF_BAR0 + 4 * shm.bar as usize;
++        let rb = (u64::from(read_reg(ecam, cfg + shm_off + 4)) << 32)
++            | (u64::from(read_reg(ecam, cfg + shm_off)) & !0xF);
++        println!("pci: gpu bar{} pa {pa:#x} size {hsize:#x} readback {rb:#x}", shm.bar);
++        if rb != pa {
++            println!("virtio-gpu: host memory BAR readback mismatch — no aperture");
++            return None;
++        }
++        let page = PAGE_SIZE_4K as u64;
++        let len = shm.length.min(hsize.saturating_sub(shm.offset)).min(virtio::HOSTMEM_MAP_MAX);
++        let at = pa + shm.offset;
++        if len == 0 || !at.is_multiple_of(page) || !len.is_multiple_of(page) {
++            println!("virtio-gpu: the host memory aperture is not whole pages — none");
++            return None;
++        }
++        let phys = PhysRange::with_pa_len(PhysAddr::new(at), len as usize);
++        match map_device_register("virtgpuhostmem", phys, vm::PageSize::Page4K) {
++            Ok(range) => {
++                println!(
++                    "virtio-gpu: host memory aperture {len:#x} bytes at pa {at:#x} (bar{}+{:#x})",
++                    shm.bar, shm.offset
++                );
++                if len < shm.length {
++                    println!(
++                        "virtio-gpu: {:#x} of the {:#x}-byte aperture past that is not mapped",
++                        shm.length - len,
++                        shm.length
++                    );
++                }
++                Some((GpuAperture { range }, len))
++            }
++            Err(msg) => {
++                println!("virtio-gpu: can't map the host memory bar: {msg:?} — no aperture");
++                None
++            }
++        }
++    });
+     let device_cap = cap_extents_hold(&caps, bar_size)?;
+     if device_cap.length < 8 {
+         return Err("virtio-gpu: device config is shorter than events_read/events_clear");
+@@ -2633,7 +2786,7 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
+     let event_regs = Regs { range: at(device_cap.offset, device_cap.length) };
+     let device = Some(Regs { range: event_regs.range.clone() });
+     *GPU_EVENT_REGS.lock(&LockNode::new()) = Some(event_regs);
+-    let mut inner = port::virtio::VirtioGpuBackend::new(
++    let mut inner = port::virtio::VirtioGpuBackend::<_, GpuDmaPages, GpuAperture>::new(
+         queue,
+         notify,
+         notify_off,
+@@ -2644,6 +2797,9 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
+         GPU_SCANOUT_WIDTH,
+         GPU_SCANOUT_HEIGHT,
+     );
++    if let Some((mem, len)) = aperture {
++        inner.set_hostmem(mem, len);
++    }
+     let requested = gpu_resolution_override(dt);
+     let modes = match port::devgpu::GpuBackend::display_info(&mut inner) {
+         Ok(modes) => modes,
+@@ -3393,7 +3549,7 @@ fn bind_sound_inner(dt: &DeviceTree) -> port::Result<()> {
+ 
+ #[cfg(test)]
+ mod cap_extents_tests {
+-    use super::check_cap_extents;
++    use super::{check_cap_extents, gpu_hostmem_bar_at};
+     use port::virtio::{CapTriple, Caps};
+ 
+     /// The live qemu virt virtio-net layout (every arm64 net boot prints
+@@ -3408,6 +3564,7 @@ mod cap_extents_tests {
+             isr: t(0x1000, 0x1000),
+             device: Some(t(0x2000, 0x1000)),
+             notify_off_multiplier: 4,
++            shared_memory: None,
+         }
+     }
+ 
+@@ -3495,6 +3652,33 @@ mod cap_extents_tests {
+         // sit in the IRQ-rank band above process/heap locks rather than `DevTop`.
+         assert!(super::GPU_EVENT_LOCK_RANK > port::smp::LockRank::HeapAlloc);
+     }
++
++    /// The aperture's BAR goes size-aligned past the registers' BAR and
++    /// inside the 64-bit window; above the input devices' slots (64 MiB
++    /// and 16 MiB steps on, placed independently).
++    #[test]
++    fn the_host_memory_bar_takes_the_first_aligned_address_past_the_registers() {
++        // qemu virt: the window is 512 GiB from 0x8000_0000_00; the
++        // registers sit at +16 MiB and are 16 KiB on the gl device.
++        let base = 0x8000_0000_00u64;
++        let window = 512 << 30;
++        let regs_end = base + (16 << 20) + 0x4000;
++        let mib = |n: u64| base + (n << 20);
++        // The gate's 256 MiB (hostmem=256M).
++        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 256 << 20), Some(mib(256)));
++        assert!(mib(256) > mib(64 + 16), "clear of the input devices' slots");
++        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 4 << 30), Some(base + (4 << 30)));
++        // A small aperture rounds up to its own size past the registers.
++        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 4 << 20), Some(mib(20)));
++        assert_eq!(
++            gpu_hostmem_bar_at(base, window, regs_end, 64 << 10),
++            Some(mib(16) + (64 << 10))
++        );
++        // No size, a size that is no BAR size, a BAR the window cannot hold.
++        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 0), None);
++        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 3 << 20), None);
++        assert_eq!(gpu_hostmem_bar_at(base, 256 << 20, regs_end, 256 << 20), None);
++    }
+ }
+ 
+ // The storage bind's pure decisions, pinned on the host: x86_64's
+@@ -3517,6 +3701,7 @@ mod blk_tests {
+             isr: t(0x1000, 0x1000),
+             device: Some(t(0x2000, 0x1000)),
+             notify_off_multiplier: 4,
++            shared_memory: None,
+         }
+     }
+ 
+diff --git a/port/src/devgpu.rs b/port/src/devgpu.rs
+index 102c87a5..0a5a7ef9 100644
+--- a/port/src/devgpu.rs
++++ b/port/src/devgpu.rs
+@@ -209,6 +209,15 @@ pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+ pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
+ pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+ pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
++/// `RESOURCE_MAP_BLOB`'s answer: `struct virtio_gpu_resp_map_info`.
++pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
++/// The cache type a map's `map_info` names in its low nibble: the type the
++/// guest should map the blob's range of the aperture with.
++pub const VIRTIO_GPU_MAP_CACHE_MASK: u32 = 0x0f;
++pub const VIRTIO_GPU_MAP_CACHE_NONE: u32 = 0x00;
++pub const VIRTIO_GPU_MAP_CACHE_CACHED: u32 = 0x01;
++pub const VIRTIO_GPU_MAP_CACHE_UNCACHED: u32 = 0x02;
++pub const VIRTIO_GPU_MAP_CACHE_WC: u32 = 0x03;
+ 
+ pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+ pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
+@@ -448,6 +457,51 @@ pub fn decode_resource_create_blob(buf: &[u8]) -> Result<CreateBlob> {
+     })
+ }
+ 
++/// A blob mapped into the device's host memory aperture by
++/// `RESOURCE_MAP_BLOB`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BlobMap {
++    /// Where the blob sits in the aperture.
++    pub offset: u64,
++    pub len: u64,
++    /// The device's `map_info`: the low nibble is the cache type the
++    /// guest should map it with (`VIRTIO_GPU_MAP_CACHE_*`).  The kernel's
++    /// own reach is the arch's mapping of the aperture, not this.
++    pub cache: u32,
++}
++
++/// `RESOURCE_MAP_BLOB`: `struct virtio_gpu_resource_map_blob` — the
++/// header, the resource id, a padding word, the offset (40 bytes).
++pub fn encode_resource_map_blob(resource_id: u32, offset: u64) -> Vec<u8> {
++    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0);
++    put_u32(&mut buf, resource_id);
++    put_u32(&mut buf, 0);
++    put_u64(&mut buf, offset);
++    buf
++}
++
++/// The map's reply: `struct virtio_gpu_resp_map_info` (the header, the
++/// cache type, a padding word) — its type must be `RESP_OK_MAP_INFO`.
++pub fn decode_map_info_resp(buf: &[u8]) -> Result<u32> {
++    let hdr = decode_ctrl_hdr(buf)?;
++    if hdr.typ != VIRTIO_GPU_RESP_OK_MAP_INFO {
++        return Err("devgpu: not a map info response");
++    }
++    if buf.len() < CTRL_HDR_LEN + 8 {
++        return Err("devgpu: short map info response");
++    }
++    Ok(u32::from_le_bytes(buf[24..28].try_into().expect("4")))
++}
++
++/// `RESOURCE_UNMAP_BLOB`: the header, the resource id and a padding word
++/// (32 bytes).
++pub fn encode_resource_unmap_blob(resource_id: u32) -> Vec<u8> {
++    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0);
++    put_u32(&mut buf, resource_id);
++    put_u32(&mut buf, 0);
++    buf
++}
++
+ /// `SUBMIT_3D`: the kernel's header, then the opaque Venus stream.
+ pub fn encode_submit_3d(ctx_id: u32, fence_id: u64, cmds: &[u8]) -> Result<Vec<u8>> {
+     if cmds.is_empty() || cmds.len() > MAX_SUBMIT_BYTES {
+@@ -710,7 +764,8 @@ pub fn response_error(typ: u32) -> Result<()> {
+     match typ {
+         VIRTIO_GPU_RESP_OK_NODATA
+         | VIRTIO_GPU_RESP_OK_DISPLAY_INFO
+-        | VIRTIO_GPU_RESP_OK_CAPSET_INFO => Ok(()),
++        | VIRTIO_GPU_RESP_OK_CAPSET_INFO
++        | VIRTIO_GPU_RESP_OK_MAP_INFO => Ok(()),
+         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY => Err("devgpu: device out of memory"),
+         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID => Err("devgpu: invalid resource id"),
+         VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID => Err("devgpu: invalid context id"),
+@@ -831,6 +886,29 @@ pub trait GpuBackend {
+     ) -> Result<()> {
+         Err("devgpu: host blit unsupported")
+     }
++    /// The device's host memory aperture, in bytes — `None` when it has
++    /// none, and then no blob can be made visible to the guest.
++    fn hostmem_size(&self) -> Option<u64> {
++        None
++    }
++    /// `RESOURCE_MAP_BLOB`: make the blob visible to the guest at `offset`
++    /// in the aperture, `len` bytes of it.
++    fn map_blob(&mut self, _resource_id: u32, _offset: u64, _len: u64) -> Result<BlobMap> {
++        Err("devgpu: the device has no host memory aperture")
++    }
++    /// `RESOURCE_UNMAP_BLOB`: the blob leaves the aperture and stays alive.
++    fn unmap_blob(&mut self, _resource_id: u32) -> Result<()> {
++        Err("devgpu: the device has no host memory aperture")
++    }
++    /// Store into a mapped blob through the kernel's own mapping of the
++    /// aperture (volatile: the memory is the device's).
++    fn blob_write(&mut self, _resource_id: u32, _at: u64, _bytes: &[u8]) -> Result<()> {
++        Err("devgpu: the device has no host memory aperture")
++    }
++    /// Load from a mapped blob, as [`blob_write`](Self::blob_write) stores.
++    fn blob_read(&mut self, _resource_id: u32, _at: u64, _out: &mut [u8]) -> Result<()> {
++        Err("devgpu: the device has no host memory aperture")
++    }
+     /// `GET_DISPLAY_INFO`: the device's 16 scanout modes.  The default
+     /// posts the kernel-built packet and decodes the reply, so every
+     /// backend answers it.
+@@ -896,6 +974,21 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
+     ) -> Result<()> {
+         (**self).host_blit(ctx_id, src, dst, src_rect, dst_rect)
+     }
++    fn hostmem_size(&self) -> Option<u64> {
++        (**self).hostmem_size()
++    }
++    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
++        (**self).map_blob(resource_id, offset, len)
++    }
++    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
++        (**self).unmap_blob(resource_id)
++    }
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        (**self).blob_write(resource_id, at, bytes)
++    }
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        (**self).blob_read(resource_id, at, out)
++    }
+     fn display_info(&mut self) -> Result<Vec<DisplayMode>> {
+         (**self).display_info()
+     }
+@@ -944,6 +1037,22 @@ impl BlobUsage {
+             BlobUsage::DeviceRenderTarget => VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE,
+         }
+     }
++
++    /// The `blob_id` the device is asked for, given userland's slot hint.
++    /// The Venus host (virglrenderer 1.3.0, `vkr_context_create_resource`)
++    /// makes a blob of its own shared memory when `blob_id` is 0 and the
++    /// flags are exactly `USE_MAPPABLE`; any other id must name a
++    /// `VkDeviceMemory` the context's stream created, or the blob is
++    /// refused (measured 2026-12-18: `ERR_UNSPEC`, "Operation not
++    /// permitted", for the slot number this used to send).  A staging
++    /// blob is the former.  A render target's id is userland's hint, which
++    /// on that host has to be the Vulkan object's.
++    const fn blob_id(self, slot_hint: u32) -> u64 {
++        match self {
++            BlobUsage::HostMappableStaging => 0,
++            BlobUsage::DeviceRenderTarget => slot_hint as u64,
++        }
++    }
+ }
+ 
+ /// A kernel-allocated blob, with the metadata userland needs for the
+@@ -955,10 +1064,16 @@ pub struct BlobInfo {
+     pub slot_id: u32,
+     pub size: u64,
+     pub usage: BlobUsage,
+-    /// The shared segment the blob's guest pages live in: the fd names
+-    /// it, and `segattach "gpu-blob-…"` maps it.  None when the arch has
+-    /// no ring hooks (host tests) or the blob is device-local.
++    /// The shared segment userland maps with `segattach "gpu-blob-…"`:
++    /// guest pages the kernel allocates — not the blob's host memory.
++    /// None when the arch has no ring hooks (host tests) or the blob is
++    /// device-local.
+     pub segment: Option<crate::attach::SharedId>,
++    /// Where the blob sits in the device's host memory aperture: a
++    /// host-mappable blob on a device that has an aperture, and only
++    /// while it is mapped.  That memory is reached through the kernel's
++    /// mapping of the aperture; no user mapping of it exists yet.
++    pub map: Option<BlobMap>,
+ }
+ 
+ impl BlobInfo {
+@@ -973,6 +1088,18 @@ impl BlobInfo {
+     }
+ }
+ 
++/// What [`GpuDevice::blob_map_selftest`] measured.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct BlobSelftest {
++    /// The size of each blob, in bytes.
++    pub blob_bytes: u64,
++    /// The device's `map_info` for the first blob.
++    pub cache: u32,
++    /// The first blob's offset before and after its unmapped interval.
++    pub from: u64,
++    pub to: u64,
++}
++
+ // ---------------------------------------------------------------------------
+ // Migration state, `state.bin` and the resource remapper
+ // ---------------------------------------------------------------------------
+@@ -1287,8 +1414,19 @@ pub struct GpuDevice<B: GpuBackend> {
+     venus: bool,
+     contexts: BTreeMap<u32, Context>,
+     next_ctx_id: u32,
++    /// The next resource's id: EVEN, from 2.  The device holds one
++    /// resource table for every caller, and answers a second resource
++    /// under an id it holds `ERR_INVALID_RESOURCE_ID` — on 2026-12-18 the
++    /// first blob was numbered 1, the 2D scanout's resource (QEMU
++    /// 11.1.2).  The scanouts keep the odd ids (the portable backend's
++    /// one is 1, aarch64's step by two); these take the even ones.  Never
++    /// reused.
+     next_resource_id: u32,
+     next_slot_id: u32,
++    /// The host memory aperture's allocated ranges: offset → bytes.  The
++    /// backend checks each map against the device; this only keeps the
++    /// kernel's own blobs apart.
++    hostmem_used: BTreeMap<u64, u64>,
+ }
+ 
+ impl<B: GpuBackend> GpuDevice<B> {
+@@ -1303,8 +1441,9 @@ impl<B: GpuBackend> GpuDevice<B> {
+             venus: true,
+             contexts: BTreeMap::new(),
+             next_ctx_id: 1,
+-            next_resource_id: 1,
++            next_resource_id: 2,
+             next_slot_id: 1,
++            hostmem_used: BTreeMap::new(),
+         })
+     }
+ 
+@@ -1321,9 +1460,32 @@ impl<B: GpuBackend> GpuDevice<B> {
+             venus: false,
+             contexts: BTreeMap::new(),
+             next_ctx_id: 1,
+-            next_resource_id: 1,
++            next_resource_id: 2,
+             next_slot_id: 1,
++            hostmem_used: BTreeMap::new(),
++        }
++    }
++
++    /// The device's host memory aperture, in bytes (`None`: no blob can
++    /// be made visible to the guest).
++    pub fn hostmem_size(&self) -> Option<u64> {
++        self.backend.hostmem_size()
++    }
++
++    /// The lowest page-aligned offset in the aperture with `len` bytes
++    /// free, `None` when it does not fit.
++    fn hostmem_alloc(&self, len: u64) -> Option<u64> {
++        let total = self.backend.hostmem_size()?;
++        let mut at = 0u64;
++        for (&offset, &used) in &self.hostmem_used {
++            // Ranges are kept sorted by offset: the first gap that fits is
++            // the lowest one.
++            if offset >= at.saturating_add(len) {
++                break;
++            }
++            at = offset.saturating_add(used);
+         }
++        (at.is_multiple_of(BLOB_ALIGN) && at.saturating_add(len) <= total).then_some(at)
+     }
+ 
+     pub fn features(&self) -> GpuFeatures {
+@@ -1984,9 +2146,9 @@ impl<B: GpuBackend> GpuDevice<B> {
+         if resource_id == 0 {
+             return Err("devgpu: resource id space exhausted");
+         }
+-        self.next_resource_id = resource_id.wrapping_add(1);
++        self.next_resource_id = resource_id.wrapping_add(2);
+         if self.next_resource_id == 0 {
+-            self.next_resource_id = 1;
++            self.next_resource_id = 2;
+         }
+         let slot_id = match slot {
+             Some(0) | None => {
+@@ -2002,27 +2164,49 @@ impl<B: GpuBackend> GpuDevice<B> {
+             size,
+             usage.blob_mem(),
+             usage.blob_flags(),
+-            slot_id as u64,
++            usage.blob_id(slot_id),
+         );
++        // A host-mappable blob is made visible through the device's host
++        // memory aperture: it takes a range there (the kernel hands ranges
++        // out, so two blobs never share one) and the device maps it.  A
++        // blob the aperture cannot hold is refused before anything is
++        // created.
++        let aperture = match usage {
++            BlobUsage::HostMappableStaging => Some(
++                self.hostmem_alloc(size)
++                    .ok_or("devgpu: the host memory aperture is full or absent")?,
++            ),
++            _ => None,
++        };
+         self.backend.submit_control(&create)?;
+         if let Err(e) = self.backend.submit_control(&encode_ctx_attach_resource(ctx_id, resource_id))
+         {
+             let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
+             return Err(e);
+         }
+-        // A host-mappable staging blob is backed by a shared segment the
+-        // fd names: the user mapping is the same DMA-visible frames.
++        // The device's answer names the cache type the guest should map with.
++        let map = match aperture {
++            Some(offset) => match self.backend.map_blob(resource_id, offset, size) {
++                Ok(map) => {
++                    self.hostmem_used.insert(map.offset, size);
++                    Some(map)
++                }
++                Err(e) => {
++                    self.discard_blob(ctx_id, resource_id, None);
++                    return Err(e);
++                }
++            },
++            None => None,
++        };
++        // The blob also gets a shared segment of guest pages for the
++        // `segattach_fd` contract.  Those are the kernel's frames, not the
++        // blob's host memory: what the device holds is the aperture range.
+         let segment = match usage {
+             BlobUsage::HostMappableStaging if crate::attach::ring_hooks_registered() => {
+                 match crate::attach::create_ring() {
+                     Ok(seg) => Some(seg),
+                     Err(e) => {
+-                        let _ = self
+-                            .backend
+-                            .submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+-                        let _ = self
+-                            .backend
+-                            .submit_control(&encode_resource_unref(ctx_id, resource_id));
++                        self.discard_blob(ctx_id, resource_id, map);
+                         return Err(e);
+                     }
+                 }
+@@ -2033,13 +2217,12 @@ impl<B: GpuBackend> GpuDevice<B> {
+             if let Some(seg) = segment {
+                 crate::attach::release_ring(seg);
+             }
+-            let _ = self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+-            let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
++            self.discard_blob(ctx_id, resource_id, map);
+             return Err("devgpu: no such context");
+         };
+         ctx.resources.insert(
+             resource_id,
+-            BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment },
++            BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment, map },
+         );
+         ctx.mig.resources.insert(
+             resource_id,
+@@ -2054,10 +2237,210 @@ impl<B: GpuBackend> GpuDevice<B> {
+                 immutable_venti_score: None,
+             },
+         );
+-        Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment })
++        Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment, map })
+     }
+ 
+-    /// Release a resource; the context must own it.
++    /// Map a host-mappable blob the context owns into the host memory
++    /// aperture.  A blob that is mapped already is refused, as the device
++    /// refuses a second map of one resource.
++    pub fn map_blob(&mut self, ctx_id: u32, resource_id: u32) -> Result<BlobMap> {
++        let Some(ctx) = self.contexts.get(&ctx_id) else {
++            return Err("devgpu: no such context");
++        };
++        if ctx.mig.state != GpuCtxMigState::Running {
++            return Err("devgpu: context frozen");
++        }
++        let resource_id = ctx.mig.resolve_res_id(resource_id);
++        let Some(blob) = ctx.resources.get(&resource_id) else {
++            return Err("devgpu: resource is not owned by this context");
++        };
++        if blob.map.is_some() {
++            return Err("devgpu: the blob is mapped");
++        }
++        if blob.usage != BlobUsage::HostMappableStaging {
++            // It was created without the mappable flag: the device's
++            // storage may not be reachable at all.
++            return Err("devgpu: the blob was not made host-mappable");
++        }
++        let offset = self
++            .hostmem_alloc(blob.size)
++            .ok_or("devgpu: the host memory aperture is full or absent")?;
++        let map = self.backend.map_blob(resource_id, offset, blob.size)?;
++        self.hostmem_used.insert(map.offset, blob.size);
++        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
++            return Err("devgpu: no such context");
++        };
++        if let Some(blob) = ctx.resources.get_mut(&resource_id) {
++            blob.map = Some(map);
++        }
++        Ok(map)
++    }
++
++    /// Take a mapped blob out of the aperture; the blob itself stays.
++    pub fn unmap_blob(&mut self, ctx_id: u32, resource_id: u32) -> Result<()> {
++        let Some(ctx) = self.contexts.get(&ctx_id) else {
++            return Err("devgpu: no such context");
++        };
++        if ctx.mig.state != GpuCtxMigState::Running {
++            return Err("devgpu: context frozen");
++        }
++        let resource_id = ctx.mig.resolve_res_id(resource_id);
++        let Some(blob) = ctx.resources.get(&resource_id) else {
++            return Err("devgpu: resource is not owned by this context");
++        };
++        let Some(map) = blob.map else {
++            return Err("devgpu: the blob is not mapped");
++        };
++        self.backend.unmap_blob(resource_id)?;
++        self.hostmem_used.remove(&map.offset);
++        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
++            return Err("devgpu: no such context");
++        };
++        if let Some(blob) = ctx.resources.get_mut(&resource_id) {
++            blob.map = None;
++        }
++        Ok(())
++    }
++
++    /// Store into a mapped blob, at an offset in the blob.
++    pub fn blob_store(
++        &mut self,
++        ctx_id: u32,
++        resource_id: u32,
++        at: u64,
++        bytes: &[u8],
++    ) -> Result<()> {
++        self.mapped_blob(ctx_id, resource_id, at, bytes.len() as u64)?;
++        self.backend.blob_write(resource_id, at, bytes)
++    }
++
++    /// Load from a mapped blob, as [`blob_store`](Self::blob_store) stores.
++    pub fn blob_load(
++        &mut self,
++        ctx_id: u32,
++        resource_id: u32,
++        at: u64,
++        out: &mut [u8],
++    ) -> Result<()> {
++        self.mapped_blob(ctx_id, resource_id, at, out.len() as u64)?;
++        self.backend.blob_read(resource_id, at, out)
++    }
++
++    /// The ownership and bounds check both blob reads and writes share.
++    fn mapped_blob(&self, ctx_id: u32, resource_id: u32, at: u64, len: u64) -> Result<BlobMap> {
++        let Some(ctx) = self.contexts.get(&ctx_id) else {
++            return Err("devgpu: no such context");
++        };
++        let resource_id = ctx.mig.resolve_res_id(resource_id);
++        let Some(blob) = ctx.resources.get(&resource_id) else {
++            return Err("devgpu: resource is not owned by this context");
++        };
++        let Some(map) = blob.map else {
++            return Err("devgpu: the blob is not mapped");
++        };
++        if at > blob.size || len > blob.size - at {
++            return Err("devgpu: the store is outside the blob");
++        }
++        Ok(map)
++    }
++
++    /// Prove the aperture end to end: two host-mappable blobs take
++    /// different patterns through it; one leaves the aperture and a third
++    /// blob takes its range without the pattern; the first is mapped again,
++    /// elsewhere, and still holds its pattern.  Everything is freed.
++    pub fn blob_map_selftest(&mut self, ctx_id: u32) -> Result<BlobSelftest> {
++        if self.backend.hostmem_size().is_none() {
++            return Err("devgpu: the device has no host memory aperture");
++        }
++        const SIZE: u64 = 64 * 1024;
++        const PROBE: usize = 256;
++        let mut live: Vec<u32> = Vec::new();
++        let mut pattern_a = [0u8; PROBE];
++        for (i, byte) in pattern_a.iter_mut().enumerate() {
++            *byte = (i as u8).wrapping_mul(7) ^ 0xa5;
++        }
++        let pattern_b: Vec<u8> = pattern_a.iter().map(|byte| !byte).collect();
++        let mut seen_a = [0u8; PROBE];
++        let mut seen = alloc::vec![0u8; PROBE];
++        let mut run = || -> Result<BlobSelftest> {
++            let a = self.alloc_blob(ctx_id, SIZE, BlobUsage::HostMappableStaging, None)?;
++            live.push(a.gpu_res_id);
++            let b = self.alloc_blob(ctx_id, SIZE, BlobUsage::HostMappableStaging, None)?;
++            live.push(b.gpu_res_id);
++            let (Some(map_a), Some(map_b)) = (a.map, b.map) else {
++                return Err("devgpu: the blobs were not mapped");
++            };
++            if map_a.offset == map_b.offset {
++                return Err("devgpu: two blobs mapped at one offset");
++            }
++            self.blob_store(ctx_id, a.gpu_res_id, 0, &pattern_a)?;
++            self.blob_store(ctx_id, b.gpu_res_id, 0, &pattern_b)?;
++            seen.fill(0);
++            self.blob_load(ctx_id, b.gpu_res_id, 0, &mut seen)?;
++            if seen != pattern_b {
++                return Err("devgpu: the second blob did not read back");
++            }
++            self.unmap_blob(ctx_id, a.gpu_res_id)?;
++            if self.blob_load(ctx_id, a.gpu_res_id, 0, &mut seen).is_ok() {
++                return Err("devgpu: an unmapped blob still answered a load");
++            }
++            seen.fill(0);
++            self.blob_load(ctx_id, b.gpu_res_id, 0, &mut seen)?;
++            if seen != pattern_b {
++                return Err("devgpu: unmapping one blob disturbed the other");
++            }
++            let c = self.alloc_blob(ctx_id, SIZE, BlobUsage::HostMappableStaging, None)?;
++            live.push(c.gpu_res_id);
++            let Some(map_c) = c.map else {
++                return Err("devgpu: the third blob was not mapped");
++            };
++            if map_c.offset != map_a.offset {
++                return Err("devgpu: the freed range was not reused");
++            }
++            seen.fill(0);
++            self.blob_load(ctx_id, c.gpu_res_id, 0, &mut seen)?;
++            if seen == pattern_a {
++                return Err("devgpu: an unmapped blob's bytes stayed in its range");
++            }
++            let again = self.map_blob(ctx_id, a.gpu_res_id)?;
++            if again.offset == map_a.offset {
++                return Err("devgpu: the remapped blob took a mapped blob's range");
++            }
++            seen_a.fill(0);
++            self.blob_load(ctx_id, a.gpu_res_id, 0, &mut seen_a)?;
++            if seen_a != pattern_a {
++                return Err("devgpu: the remapped blob lost its pattern");
++            }
++            Ok(BlobSelftest {
++                blob_bytes: SIZE,
++                cache: map_a.cache,
++                from: map_a.offset,
++                to: again.offset,
++            })
++        };
++        let result = run();
++        for resource_id in live {
++            let _ = self.free_blob(ctx_id, resource_id);
++        }
++        result
++    }
++
++    /// Take back a blob the device is not to keep (a failed alloc's
++    /// rollback, or a closing context's): a mapped one leaves the aperture
++    /// first, then the resource is detached and unref'd.  Nothing here can
++    /// be reported, so nothing is; the backend keeps the record of a blob
++    /// the device did not confirm unmapped, and so refuses that range
++    /// until it is sure.
++    fn discard_blob(&mut self, ctx_id: u32, resource_id: u32, map: Option<BlobMap>) {
++        if map.is_some() {
++            let _ = self.backend.unmap_blob(resource_id);
++        }
++        let _ = self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
++        let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
++    }
++
++    /// Release a resource; the context must own it.  A mapped blob leaves
++    /// the aperture first.
+     pub fn free_blob(&mut self, ctx_id: u32, resource_id: u32) -> Result<()> {
+         let Some(ctx) = self.contexts.get(&ctx_id) else {
+             return Err("devgpu: no such context");
+@@ -2069,6 +2452,19 @@ impl<B: GpuBackend> GpuDevice<B> {
+         if !ctx.owns(resource_id) {
+             return Err("devgpu: resource is not owned by this context");
+         }
++        // A mapped blob leaves the aperture first: the device's answer
++        // releases the range at once, so a later failure below leaves an
++        // unmapped blob, not a mapped one the kernel cannot map again.
++        let map = ctx.resources.get(&resource_id).and_then(|blob| blob.map);
++        if let Some(map) = map {
++            self.backend.unmap_blob(resource_id)?;
++            self.hostmem_used.remove(&map.offset);
++            if let Some(blob) =
++                self.contexts.get_mut(&ctx_id).and_then(|ctx| ctx.resources.get_mut(&resource_id))
++            {
++                blob.map = None;
++            }
++        }
+         self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id))?;
+         self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id))?;
+         let segment = if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+@@ -2203,9 +2599,7 @@ impl<B: GpuBackend> GpuDevice<B> {
+         };
+         for (resource_id, blob) in ctx.resources {
+             if self.venus {
+-                let _ =
+-                    self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+-                let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
++                self.discard_blob(ctx_id, resource_id, blob.map);
+             }
+             if let Some(segment) = blob.segment {
+                 crate::attach::release_ring(segment);
+@@ -2553,5 +2947,37 @@ pub fn boot_check() -> Result<()> {
+         Ok((ctx, alloc::string::String::from(text)))
+     })?;
+     crate::println!("devgpu: #G clone ctx {ctx} ctl \"{ctl}\"");
++    // The aperture's proof, on a Venus device that has one: two blobs
++    // through it, one unmapped and its range reused, then remapped.  The
++    // line is the gate's marker; a device without an aperture cannot map
++    // a blob and says so instead.
++    let probe = live_device(|device| {
++        if !device.venus() {
++            return Ok(None);
++        }
++        Ok(Some((
++            device.hostmem_size(),
++            device.blob_map_selftest(ctx).map_err(alloc::string::String::from),
++        )))
++    })?;
++    match probe {
++        // No Venus, no blobs: a 2D device says nothing.
++        None => {}
++        Some((None, _)) => {
++            crate::println!(
++                "devgpu: blob map selftest skipped: the device has no host memory aperture"
++            );
++        }
++        Some((Some(aperture), Ok(seen))) => crate::println!(
++            "devgpu: blob map selftest ok ({}-byte blobs in a {aperture}-byte aperture, map_info {:#x}, {:#x} -> {:#x} on remap; pattern kept, freed range clear)",
++            seen.blob_bytes,
++            seen.cache,
++            seen.from,
++            seen.to
++        ),
++        Some((Some(_), Err(why))) => {
++            crate::println!("devgpu: blob map selftest FAIL: {why}");
++        }
++    }
+     crate::devdraw::boot_check()
+ }
+diff --git a/port/src/virtio.rs b/port/src/virtio.rs
+index be0ff7bb..4a843023 100644
+--- a/port/src/virtio.rs
++++ b/port/src/virtio.rs
+@@ -65,6 +65,12 @@ const CAP_OFF_LENGTH: usize = 12;
+ const CAP_OFF_NOTIFY_MULT: usize = 16;
+ const CAP_BASE_LEN: usize = 16;
+ const CAP_NOTIFY_LEN: usize = 20;
++/// `id` — which of several capabilities of one type this is (§4.1.4.1).
++const CAP_OFF_ID: usize = 5;
++/// `struct virtio_pci_cap64`: the base capability and the two high halves.
++const CAP64_OFFSET_HI: usize = 16;
++const CAP64_LENGTH_HI: usize = 20;
++const CAP64_LEN: usize = 24;
+ /// Walk bound — a list that never terminates is a device fault, not a loop.
+ const MAX_CAPS: usize = 64;
+ 
+@@ -74,6 +80,13 @@ const CFG_TYPE_COMMON: u8 = 1;
+ const CFG_TYPE_NOTIFY: u8 = 2;
+ const CFG_TYPE_ISR: u8 = 3;
+ const CFG_TYPE_DEVICE: u8 = 4;
++/// The shared-memory capability (§4.1.4.6): a BAR range the device maps
++/// host memory into.  virtio-gpu names its host memory aperture with it.
++const CFG_TYPE_SHARED_MEMORY: u8 = 8;
++/// `VIRTIO_GPU_SHM_ID_HOST_VISIBLE` (1; 0 is `UNDEFINED`): the
++/// shared-memory id virtio-gpu's host memory aperture carries
++/// (`virtio_gpu.h`; QEMU 11.1.2 writes it with `id = 1`).
++const SHM_ID_HOST_VISIBLE: u8 = 1;
+ 
+ /// One capability's (bar, offset, length) triple.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -83,11 +96,24 @@ pub struct CapTriple {
+     pub length: u32,
+ }
+ 
++/// A capability's shared-memory region, as QEMU 11.1.2 writes it — the
++/// 64-bit form `struct virtio_pci_cap64`, 24 bytes: the BAR, the region's
++/// offset and length within it (two u32 halves each), and `id`.  A shorter
++/// `cap_len` leaves the high halves unread, so they stay zero.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SharedMem {
++    pub bar: u8,
++    pub offset: u64,
++    pub length: u64,
++    pub id: u8,
++}
++
+ /// The typed capabilities a modern virtio PCI device presents, plus the
+ /// notify capability's notify_off_multiplier (§4.1.4.4: notify address =
+ /// BAR(notify.bar) base + notify.offset + queue_notify_off × multiplier).
+ /// `device` is optional in the transport (virtio-net always carries it —
+-/// the MAC lives there).
++/// the MAC lives there); so is `shared_memory`, which virtio-gpu carries
++/// only with host memory enabled.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Caps {
+     pub common: CapTriple,
+@@ -95,6 +121,8 @@ pub struct Caps {
+     pub isr: CapTriple,
+     pub device: Option<CapTriple>,
+     pub notify_off_multiplier: u32,
++    /// The first shared-memory capability on the list.
++    pub shared_memory: Option<SharedMem>,
+ }
+ 
+ /// The PCI config-space read seam — ECAM volatile reads arch-side, a byte
+@@ -122,6 +150,7 @@ impl Caps {
+         let mut notify = None;
+         let mut isr = None;
+         let mut device = None;
++        let mut shared_memory = None;
+         let mut notify_off_multiplier = 0u32;
+         let mut p = cfg.read_u8(PCI_OFF_CAP_LIST) as usize;
+         let mut walked = 0usize;
+@@ -173,8 +202,29 @@ impl Caps {
+                     }
+                     CFG_TYPE_ISR => isr = Some(triple),
+                     CFG_TYPE_DEVICE => device = Some(triple),
+-                    // PCI_CFG / SHARED_MEMORY / VENDOR / reserved: walked
+-                    // past per §4.1.4.1 (unknown cfg_type/bar are ignored).
++                    CFG_TYPE_SHARED_MEMORY => {
++                        let mut shm = SharedMem {
++                            bar: triple.bar,
++                            offset: u64::from(triple.offset),
++                            length: u64::from(triple.length),
++                            id: cfg.read_u8(p + CAP_OFF_ID),
++                        };
++                        if cap_len >= CAP64_LEN {
++                            if p + CAP64_LEN > cfg.len() {
++                                return Err("virtio: truncated shared memory capability");
++                            }
++                            shm.offset |= u64::from(cfg.read_u32(p + CAP64_OFFSET_HI)) << 32;
++                            shm.length |= u64::from(cfg.read_u32(p + CAP64_LENGTH_HI)) << 32;
++                        }
++                        // The host-visible region (id 1) is the one
++                        // virtio-gpu's aperture is named by; another id,
++                        // or a second naming, is walked past.
++                        if shm.id == SHM_ID_HOST_VISIBLE {
++                            shared_memory = shared_memory.or(Some(shm));
++                        }
++                    }
++                    // PCI_CFG / VENDOR / reserved: walked past per
++                    // §4.1.4.1 (unknown cfg_type/bar are ignored).
+                     _ => {}
+                 }
+             }
+@@ -182,7 +232,7 @@ impl Caps {
+         }
+         match (common, notify, isr) {
+             (Some(common), Some(notify), Some(isr)) => {
+-                Ok(Caps { common, notify, isr, device, notify_off_multiplier })
++                Ok(Caps { common, notify, isr, device, notify_off_multiplier, shared_memory })
+             }
+             _ => Err("virtio: common/notify/ISR capabilities incomplete"),
+         }
+@@ -1631,9 +1681,53 @@ pub const GPU_POLL_SPINS: u32 = 2_000_000;
+ /// modes = 24 + 384 bytes) fits with room.
+ pub const GPU_RESPONSE_CAP: u32 = GPU_PAGE as u32;
+ 
++/// The host memory aperture's bytes, as the arch mapped the BAR the
++/// shared-memory capability names: device memory the arch reaches with
++/// volatile accesses — `port` never touches it itself (the [`GpuDma`]
++/// arrangement, for the aperture).
++pub trait Aperture {
++    /// Store `bytes` at `offset`, both proven inside the aperture.
++    fn store(&self, offset: usize, bytes: &[u8]);
++    /// Load `out.len()` bytes from `offset` into `out`.
++    fn load(&self, offset: usize, out: &mut [u8]);
++}
++
++/// The backend's aperture type for a device without host memory (or an
++/// arch that does not name it): no blob can then be mapped, so
++/// [`Aperture`]'s methods are never reached through it.
++#[derive(Debug, Clone, Copy)]
++pub struct NoAperture;
++
++impl Aperture for NoAperture {
++    fn store(&self, _offset: usize, _bytes: &[u8]) {
++        unreachable!("virtio-gpu: no host memory aperture was named")
++    }
++
++    fn load(&self, _offset: usize, _out: &mut [u8]) {
++        unreachable!("virtio-gpu: no host memory aperture was named")
++    }
++}
++
++/// The most of an aperture either arch maps, in 4 KiB device pages: a
++/// whole blob of the largest size ([`crate::devgpu::MAX_BLOB_BYTES`]) fits
++/// in it.  A larger aperture's tail is left unnamed — no blob is placed
++/// there, and the page tables stay small.
++pub const HOSTMEM_MAP_MAX: u64 = 256 * 1024 * 1024;
++
++/// The device's host memory aperture and the blobs mapped into it: the
++/// BAR the shared-memory capability names, as the arch mapped it.
++struct Hostmem<A: Aperture> {
++    mem: A,
++    len: u64,
++    /// resource id → (offset in the aperture, bytes).
++    mapped: alloc::collections::BTreeMap<u32, (u64, u64)>,
++}
++
+ /// The VirtIO-GPU backend: one synchronous controlq over [`GpuQueue`],
+-/// plus the 2D scanout the software `virtio-gpu-pci` serves.
+-pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
++/// plus the 2D scanout the software `virtio-gpu-pci` serves, and the host
++/// memory aperture a Venus device with `hostmem` maps blobs into
++/// (`A`: how the arch reaches that aperture).
++pub struct VirtioGpuBackend<M: RingMem, D: GpuDma, A: Aperture> {
+     queue: GpuQueue<M>,
+     notify: M,
+     notify_off: usize,
+@@ -1649,9 +1743,11 @@ pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
+     /// device still owns its chain until the late used entry is drained.
+     in_flight: Option<Vec<u8>>,
+     clock: PollClock,
++    /// `None` until the arch names the aperture ([`Self::set_hostmem`]).
++    hostmem: Option<Hostmem<A>>,
+ }
+ 
+-impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
++impl<M: RingMem, D: GpuDma, A: Aperture> VirtioGpuBackend<M, D, A> {
+     /// Build the backend over a live queue and the scanout buffer.
+     pub fn new(
+         queue: GpuQueue<M>,
+@@ -1674,9 +1770,33 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+             completed: alloc::collections::BTreeMap::new(),
+             in_flight: None,
+             clock: crate::console::now_us,
++            hostmem: None,
+         }
+     }
+ 
++    /// Name the device's host memory aperture: `len` bytes at `mem`, the
++    /// BAR the shared-memory capability names as the arch mapped it.
++    /// Until it is called no blob can be made visible to the guest.
++    pub fn set_hostmem(&mut self, mem: A, len: u64) {
++        self.hostmem =
++            (len != 0).then(|| Hostmem { mem, len, mapped: alloc::collections::BTreeMap::new() });
++    }
++
++    /// Where a `len`-byte access at `at` inside the mapped blob
++    /// `resource_id` lands in the aperture: the blob must be mapped and
++    /// the access must stay inside it.
++    fn blob_span(&self, resource_id: u32, at: u64, len: u64) -> Result<usize> {
++        let ap = self.hostmem.as_ref().ok_or("devgpu: the device has no host memory aperture")?;
++        let &(offset, blob_len) =
++            ap.mapped.get(&resource_id).ok_or("devgpu: blob is not mapped")?;
++        at.checked_add(len)
++            .filter(|end| *end <= blob_len)
++            .ok_or("devgpu: blob access out of bounds")?;
++        let end = offset.checked_add(at).ok_or("devgpu: blob access out of bounds")?;
++        // The map proved `offset + blob_len` inside the aperture.
++        usize::try_from(end).map_err(|_| "devgpu: blob access out of bounds")
++    }
++
+     /// Time the controlq waits on `clock` instead of the console's.
+     pub fn with_poll_clock(mut self, clock: PollClock) -> Self {
+         self.clock = clock;
+@@ -1760,6 +1880,9 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+         if !valid_dma {
+             return Err("virtio-gpu: scanout dimensions exceed DMA buffer");
+         }
++        // Resource 1: the scanouts' ODD ids, against the device core's
++        // even ones (one resource table per device — see
++        // `GpuDevice`'s `next_resource_id`).
+         let res = 1u32;
+         let (width, height) = (self.width, self.height);
+         let entries = self.dma.entries().to_vec();
+@@ -1781,7 +1904,7 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+     }
+ }
+ 
+-impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D> {
++impl<M: RingMem, D: GpuDma, A: Aperture> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D, A> {
+     fn features(&self) -> u64 {
+         self.features
+     }
+@@ -1804,6 +1927,73 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
+         Ok(self.completed.get(&ctx_id).is_some_and(|at| fence_id <= *at))
+     }
+ 
++    fn hostmem_size(&self) -> Option<u64> {
++        self.hostmem.as_ref().map(|ap| ap.len)
++    }
++
++    fn map_blob(
++        &mut self,
++        resource_id: u32,
++        offset: u64,
++        len: u64,
++    ) -> Result<crate::devgpu::BlobMap> {
++        let end = offset.checked_add(len).filter(|end| offset < *end);
++        let fits = |ap: &Hostmem<A>| match end {
++            // Whole pages: the device maps at page granularity.
++            Some(end) => {
++                offset.is_multiple_of(crate::devgpu::BLOB_ALIGN)
++                    && end <= ap.len
++                    && !ap.mapped.contains_key(&resource_id)
++                    && !ap.mapped.values().any(|&(at, n)| at < end && offset < at + n)
++            }
++            None => false,
++        };
++        if !self.hostmem.as_ref().is_some_and(fits) {
++            return Err("devgpu: the blob does not fit in the host memory aperture");
++        }
++        let reply = self.command(&crate::devgpu::encode_resource_map_blob(resource_id, offset))?;
++        let cache = crate::devgpu::decode_map_info_resp(&reply)?;
++        let Some(ap) = self.hostmem.as_mut() else {
++            return Err("devgpu: the device has no host memory aperture");
++        };
++        ap.mapped.insert(resource_id, (offset, len));
++        Ok(crate::devgpu::BlobMap { offset, len, cache })
++    }
++
++    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
++        let range = self
++            .hostmem
++            .as_mut()
++            .and_then(|ap| ap.mapped.remove(&resource_id))
++            .ok_or("devgpu: blob is not mapped")?;
++        if let Err(e) = self.command(&crate::devgpu::encode_resource_unmap_blob(resource_id)) {
++            // The device may still show it: keep the record so a retry can ask again.
++            if let Some(ap) = self.hostmem.as_mut() {
++                ap.mapped.insert(resource_id, range);
++            }
++            return Err(e);
++        }
++        Ok(())
++    }
++
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        let span = self.blob_span(resource_id, at, bytes.len() as u64)?;
++        let Some(ap) = self.hostmem.as_ref() else {
++            return Err("devgpu: the device has no host memory aperture");
++        };
++        ap.mem.store(span, bytes);
++        Ok(())
++    }
++
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        let span = self.blob_span(resource_id, at, out.len() as u64)?;
++        let Some(ap) = self.hostmem.as_ref() else {
++            return Err("devgpu: the device has no host memory aperture");
++        };
++        ap.mem.load(span, out);
++        Ok(())
++    }
++
+     fn scanout_size(&self) -> Option<(u32, u32)> {
+         (self.width != 0 && self.height != 0).then_some((self.width, self.height))
+     }
+diff --git a/port/src/virtio_gpu_tests.rs b/port/src/virtio_gpu_tests.rs
+index 1ee9a324..0ff04e90 100644
+--- a/port/src/virtio_gpu_tests.rs
++++ b/port/src/virtio_gpu_tests.rs
+@@ -7,6 +7,7 @@
+ 
+ use core::sync::atomic::Ordering;
+ use std::cell::RefCell;
++use std::collections::BTreeMap;
+ use std::rc::Rc;
+ 
+ use crate::dat::OREAD;
+@@ -18,7 +19,13 @@ use crate::devgpu::{
+     VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_FLAG_FENCE,
+     VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA, decode_ctrl_hdr,
+ };
+-use crate::virtio::{self, CommonCfg, GPU_ACCEPT_LO, GpuDma, GpuQueue, RingMem, VirtioGpuBackend};
++use crate::virtio::{
++    self, Aperture, CommonCfg, GPU_ACCEPT_LO, GpuDma, GpuQueue, NoAperture, RingMem,
++    VirtioGpuBackend,
++};
++
++/// A backend over the simulated device with no host memory aperture.
++type PlainBackend = VirtioGpuBackend<Mem, MockDma, NoAperture>;
+ 
+ const PAGE: usize = 4096;
+ const QSIZE: u16 = 8;
+@@ -54,6 +61,11 @@ fn assert_subsequence(log: &[Op], expected: &[Op]) {
+ // The device simulator: it answers when avail.idx advances.
+ // ---------------------------------------------------------------------------
+ 
++/// A byte buffer the simulator and a `Mem` share.
++type SharedBytes = Rc<RefCell<Vec<u8>>>;
++/// The device's resource table: id → (bytes, the blob's storage).
++type SimBlobs = BTreeMap<u32, (u64, Vec<u8>)>;
++
+ #[derive(Clone)]
+ struct SimDevice {
+     /// The request chain's pages concatenated (the driver's mirror).
+@@ -65,6 +77,14 @@ struct SimDevice {
+     /// answers it after the driver has given up polling.
+     slow: Rc<RefCell<bool>>,
+     late: Rc<RefCell<usize>>,
++    /// The host memory aperture's bytes when a test gives the device one,
++    /// what its maps hold (resource id → offset, bytes) and the blobs
++    /// (size and storage): what QEMU 11.1.2's map and unmap consult.  A
++    /// blob's storage is its own; the aperture only shows it while mapped.
++    aperture: Rc<RefCell<Option<SharedBytes>>>,
++    maps: Rc<RefCell<BTreeMap<u32, (u64, u64)>>>,
++    blobs: Rc<RefCell<SimBlobs>>,
++    map_info: Rc<RefCell<u32>>,
+ }
+ 
+ impl SimDevice {
+@@ -76,6 +96,57 @@ impl SimDevice {
+             packets: Rc::new(RefCell::new(Vec::new())),
+             slow: Rc::new(RefCell::new(false)),
+             late: Rc::new(RefCell::new(0)),
++            aperture: Rc::new(RefCell::new(None)),
++            maps: Rc::new(RefCell::new(BTreeMap::new())),
++            blobs: Rc::new(RefCell::new(BTreeMap::new())),
++            map_info: Rc::new(RefCell::new(devgpu::VIRTIO_GPU_MAP_CACHE_CACHED)),
++        }
++    }
++
++    /// The device's resource table taking a new id: id 0 and an id it
++    /// already holds are refused (`ERR_INVALID_RESOURCE_ID`), as QEMU
++    /// 11.1.2 refuses them.
++    fn claim(&self, id: u32) -> Result<(), u32> {
++        if id == 0 || self.blobs.borrow().contains_key(&id) {
++            return Err(devgpu::VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID);
++        }
++        Ok(())
++    }
++
++    /// An answer of one type and no data.
++    fn nodata(typ: u32) -> Vec<u8> {
++        let mut r = vec![0u8; 24];
++        r[0..4].copy_from_slice(&typ.to_le_bytes());
++        r
++    }
++
++    /// Show a blob at `offset` in the aperture: what it last held.
++    fn show(&self, id: u32, offset: u64) {
++        let blobs = self.blobs.borrow();
++        let Some((_, content)) = blobs.get(&id) else { return };
++        if let Some(mem) = self.aperture.borrow().as_ref() {
++            let at = offset as usize;
++            mem.borrow_mut()[at..at + content.len()].copy_from_slice(content);
++        }
++    }
++
++    /// The device's unmap of a fixed mapping (`virtio-gpu-virgl.c`, this
++    /// host's virglrenderer): the aperture stops showing the blob — the
++    /// range reads clear at once — while the blob keeps what was written
++    /// through it, and shows it again wherever it is mapped next.
++    fn unmap(&self, id: u32) {
++        if let Some(mem) = self.aperture.borrow().as_ref()
++            && let Some((_, content)) = self.blobs.borrow_mut().get_mut(&id)
++        {
++            let at = self.maps.borrow().get(&id).map_or(0, |&(offset, _)| offset) as usize;
++            let len = content.len();
++            content.copy_from_slice(&mem.borrow()[at..at + len]);
++        }
++        if let Some((offset, len)) = self.maps.borrow_mut().remove(&id)
++            && let Some(mem) = self.aperture.borrow().as_ref()
++        {
++            let at = offset as usize;
++            mem.borrow_mut()[at..at + len as usize].fill(0);
+         }
+     }
+ 
+@@ -122,6 +193,98 @@ impl SimDevice {
+                 }
+                 r
+             }
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
++                // `struct virtio_gpu_resource_create_blob`: the resource
++                // id at 24, the size at 48.  A new blob's storage is clear.
++                let id = u32::from_le_bytes(request[24..28].try_into().expect("4"));
++                let flags = u32::from_le_bytes(request[32..36].try_into().expect("4"));
++                let blob_id = u64::from_le_bytes(request[40..48].try_into().expect("8"));
++                let size = u64::from_le_bytes(request[48..56].try_into().expect("8"));
++                // virglrenderer 1.3.0's `vkr_context_create_resource`: a
++                // `blob_id` of 0 with exactly USE_MAPPABLE is a blob of the
++                // host's own shared memory; any other id must name a
++                // VkDeviceMemory the context's stream created, and this
++                // simulated context has none (QEMU 11.1.2 answers
++                // ERR_UNSPEC: measured 2026-12-18).
++                let claimed = if blob_id != 0 || flags != devgpu::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE
++                {
++                    Err(devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC)
++                } else {
++                    self.claim(id)
++                };
++                match claimed {
++                    Err(error) => Self::nodata(error),
++                    Ok(()) => {
++                        self.blobs.borrow_mut().insert(id, (size, vec![0u8; size as usize]));
++                        Self::nodata(VIRTIO_GPU_RESP_OK_NODATA)
++                    }
++                }
++            }
++            VIRTIO_GPU_CMD_RESOURCE_CREATE_2D => {
++                // The 2D scanout's resource: the resource id at 24.
++                let id = u32::from_le_bytes(request[24..28].try_into().expect("4"));
++                match self.claim(id) {
++                    Err(error) => Self::nodata(error),
++                    Ok(()) => {
++                        self.blobs.borrow_mut().insert(id, (0, Vec::new()));
++                        Self::nodata(VIRTIO_GPU_RESP_OK_NODATA)
++                    }
++                }
++            }
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => {
++                // `virgl_cmd_resource_map_blob`: the resource must exist,
++                // its range must lie in the aperture, and with this host's
++                // virglrenderer a resource maps once (EBUSY → ERR_UNSPEC).
++                let id = u32::from_le_bytes(request[24..28].try_into().expect("4"));
++                let offset = u64::from_le_bytes(request[32..40].try_into().expect("8"));
++                let size = self.blobs.borrow().get(&id).map(|&(size, _)| size);
++                let mut reply = vec![0u8; 32];
++                let verdict = match size {
++                    None => devgpu::VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
++                    Some(size) => {
++                        let end = offset.saturating_add(size);
++                        let aperture = self
++                            .aperture
++                            .borrow()
++                            .as_ref()
++                            .map_or(0, |mem| mem.borrow().len() as u64);
++                        let mut maps = self.maps.borrow_mut();
++                        if end > aperture || end < offset {
++                            devgpu::VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
++                        } else if maps.contains_key(&id)
++                            || maps.values().any(|&(at, n)| at < end && offset < at + n)
++                        {
++                            devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC
++                        } else {
++                            maps.insert(id, (offset, size));
++                            drop(maps);
++                            self.show(id, offset);
++                            reply[24..28].copy_from_slice(&self.map_info.borrow().to_le_bytes());
++                            devgpu::VIRTIO_GPU_RESP_OK_MAP_INFO
++                        }
++                    }
++                };
++                reply[0..4].copy_from_slice(&verdict.to_le_bytes());
++                reply
++            }
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB => {
++                let id = u32::from_le_bytes(request[24..28].try_into().expect("4"));
++                if self.blobs.borrow().contains_key(&id) {
++                    // A resource that is not mapped unmaps to OK, as on
++                    // the device; an unknown one is refused.
++                    self.unmap(id);
++                    Self::nodata(VIRTIO_GPU_RESP_OK_NODATA)
++                } else {
++                    Self::nodata(devgpu::VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID)
++                }
++            }
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNREF => {
++                // An unref unmaps first (`virtio_gpu_virgl_resource_unref`).
++                let id = u32::from_le_bytes(request[24..28].try_into().expect("4"));
++                self.unmap(id);
++                self.blobs.borrow_mut().remove(&id);
++                Self::nodata(VIRTIO_GPU_RESP_OK_NODATA)
++            }
+             VIRTIO_GPU_CMD_SUBMIT_3D => {
+                 let mut r = vec![0u8; 24];
+                 r[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_NODATA.to_le_bytes());
+@@ -155,6 +318,7 @@ enum Role {
+     Request(usize),
+ }
+ 
++#[derive(Clone)]
+ struct Mem {
+     name: &'static str,
+     buf: Rc<RefCell<Vec<u8>>>,
+@@ -222,6 +386,14 @@ impl Mem {
+         Mem { name: "rsp", buf: Rc::clone(&sim.rsp), log: None, role: Role::Plain, sim: None }
+     }
+ 
++    /// The host memory aperture: plain memory the simulated device maps
++    /// blobs into and clears when they are unmapped.
++    fn aperture(sim: &SimDevice, size: usize) -> Mem {
++        let mem = Mem::plain("aperture", size);
++        *sim.aperture.borrow_mut() = Some(Rc::clone(&mem.buf));
++        mem
++    }
++
+     fn mirrored_write(&self, off: usize, bytes: &[u8]) {
+         if let (Role::Request(index), Some(sim)) = (self.role, &self.sim) {
+             let base = index * PAGE;
+@@ -424,7 +596,7 @@ fn the_backend_round_trips_capset_display_context_and_scanout() {
+     )
+     .expect("queue");
+     let dma = MockDma::new(256, 256);
+-    let backend = VirtioGpuBackend::new(
++    let backend: PlainBackend = VirtioGpuBackend::new(
+         queue,
+         Mem::plain("notify", 64),
+         8,
+@@ -522,6 +694,17 @@ impl GpuDma for MockDma {
+     }
+ }
+ 
++/// The arch's reach into the aperture: plain memory here.
++impl Aperture for Mem {
++    fn store(&self, offset: usize, bytes: &[u8]) {
++        self.poke(offset, bytes);
++    }
++
++    fn load(&self, offset: usize, out: &mut [u8]) {
++        out.copy_from_slice(&self.buf.borrow()[offset..offset + out.len()]);
++    }
++}
++
+ /// A common-config register file with scripted feature windows.
+ struct Cfg {
+     regs: RefCell<Vec<u8>>,
+@@ -613,7 +796,7 @@ fn a_2d_only_device_serves_clone_and_ctl_without_venus() {
+         QSIZE,
+     )
+     .expect("queue");
+-    let backend = VirtioGpuBackend::new(
++    let backend: PlainBackend = VirtioGpuBackend::new(
+         queue,
+         Mem::plain("notify", 64),
+         8,
+@@ -713,7 +896,7 @@ fn display_resize_retires_and_recreates_resources_repeatedly() {
+         QSIZE,
+     )
+     .expect("queue");
+-    let mut backend = VirtioGpuBackend::new(
++    let mut backend: PlainBackend = VirtioGpuBackend::new(
+         queue,
+         Mem::plain("notify", 64),
+         8,
+@@ -767,7 +950,7 @@ fn display_resize_retires_and_recreates_resources_repeatedly() {
+     assert_eq!(creates, [2, 3, 4]);
+ }
+ 
+-fn sim_backend(sim: &SimDevice) -> VirtioGpuBackend<Mem, MockDma> {
++fn sim_backend(sim: &SimDevice) -> PlainBackend {
+     let queue = GpuQueue::new(
+         Mem::plain("desc", 16 * QSIZE as usize),
+         Mem::avail(sim),
+@@ -961,3 +1144,381 @@ fn the_controlq_times_out_by_clock_and_drains_the_late_reply() {
+         ]
+     );
+ }
++
++// ---------------------------------------------------------------------------
++// The host memory aperture: RESOURCE_MAP_BLOB / RESOURCE_UNMAP_BLOB
++// ---------------------------------------------------------------------------
++
++/// A backend over the simulated device whose arch named a host memory
++/// aperture (the `Mem` from [`Mem::aperture`]).
++type ApertureBackend = VirtioGpuBackend<Mem, MockDma, Mem>;
++
++/// The 1 MiB aperture every test below gives the device.
++const APERTURE: usize = 1 << 20;
++/// The `map_info` the simulated device answers a staging blob's map with:
++/// `VIRTIO_GPU_MAP_CACHE_CACHED`, as the live device does (2026-12-18).
++const MAP_INFO: u32 = devgpu::VIRTIO_GPU_MAP_CACHE_CACHED;
++
++fn aperture_backend(sim: &SimDevice, aperture: &Mem) -> ApertureBackend {
++    let queue = GpuQueue::new(
++        Mem::plain("desc", 16 * QSIZE as usize),
++        Mem::avail(sim),
++        Mem::used(sim),
++        vec![(Mem::request_page(0, sim), 0x4000_0000), (Mem::request_page(1, sim), 0x4000_1000)],
++        Mem::response(sim),
++        0x5000_0000,
++        PAGE as u32,
++        QSIZE,
++    )
++    .expect("queue");
++    let mut backend = ApertureBackend::new(
++        queue,
++        Mem::plain("notify", 64),
++        8,
++        GPU_ACCEPT_LO as u64,
++        MockDma::new(64, 64),
++        64,
++        64,
++    );
++    backend.set_hostmem(aperture.clone(), APERTURE as u64);
++    backend
++}
++
++fn packet_types(sim: &SimDevice) -> Vec<u32> {
++    sim.packets.borrow().iter().map(|p| decode_ctrl_hdr(p).expect("hdr").typ).collect()
++}
++
++/// Open a context through the tree, as the boot check does.
++fn open_context<B: GpuBackend>(device: &mut GpuDevice<B>) -> u32 {
++    let root = device.attach();
++    let clone = device.walk(&root, b"clone").expect("walk clone");
++    let opened = device.open(&clone, OREAD).expect("open clone");
++    devgpu::qid_ctx(opened.qid.path)
++}
++
++#[test]
++fn map_and_unmap_blob_are_qemus_wire_shapes() {
++    // `struct virtio_gpu_resource_map_blob`: the header, the resource id,
++    // a padding word, the offset — 40 bytes (`virtio_gpu.h`, 11.1.2).
++    let map = devgpu::encode_resource_map_blob(0x1122_3344, 0x1_0000_0002);
++    assert_eq!(map.len(), 40);
++    let mut want = devgpu::ctrl_hdr(devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0, 0).to_vec();
++    want.extend_from_slice(&[0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
++    assert_eq!(map, want);
++    assert_eq!(devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0x0208);
++
++    // `struct virtio_gpu_resp_map_info`: the header, `map_info`, padding;
++    // its type is RESP_OK_MAP_INFO (0x1106), which the control path takes
++    // for an answer.
++    assert_eq!(devgpu::VIRTIO_GPU_RESP_OK_MAP_INFO, 0x1106);
++    let mut reply = vec![0u8; 32];
++    reply[0..4].copy_from_slice(&0x1106u32.to_le_bytes());
++    reply[24..28].copy_from_slice(&3u32.to_le_bytes());
++    assert_eq!(devgpu::decode_map_info_resp(&reply), Ok(3));
++    assert_eq!(devgpu::decode_map_info_resp(&reply), Ok(devgpu::VIRTIO_GPU_MAP_CACHE_WC));
++    assert_eq!(devgpu::response_error(0x1106), Ok(()));
++    assert!(devgpu::decode_map_info_resp(&reply[..31]).is_err(), "a short reply");
++    reply[0..4].copy_from_slice(&VIRTIO_GPU_RESP_OK_NODATA.to_le_bytes());
++    assert!(devgpu::decode_map_info_resp(&reply).is_err(), "a nodata answer is no map info");
++    reply[0..4].copy_from_slice(&devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes());
++    assert!(devgpu::response_error(devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC).is_err());
++
++    // `struct virtio_gpu_resource_unmap_blob`: the header, the resource
++    // id, a padding word — 32 bytes.
++    let unmap = devgpu::encode_resource_unmap_blob(0x1122_3344);
++    assert_eq!(unmap.len(), 32);
++    let mut want = devgpu::ctrl_hdr(devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0, 0).to_vec();
++    want.extend_from_slice(&[0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0]);
++    assert_eq!(unmap, want);
++    assert_eq!(devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0x0209);
++}
++
++#[test]
++fn a_host_mappable_blob_goes_through_the_aperture() {
++    let sim = SimDevice::new(2);
++    let aperture = Mem::aperture(&sim, APERTURE);
++    let backend = aperture_backend(&sim, &aperture);
++    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
++    assert_eq!(device.hostmem_size(), Some(APERTURE as u64));
++    let ctx = open_context(&mut device);
++    sim.packets.borrow_mut().clear();
++
++    // The alloc maps: CREATE_BLOB, ATTACH, then MAP_BLOB at offset 0.
++    let blob = device
++        .alloc_blob(ctx, 8192, devgpu::BlobUsage::HostMappableStaging, None)
++        .expect("a mapped blob");
++    assert_eq!(blob.map, Some(devgpu::BlobMap { offset: 0, len: 8192, cache: MAP_INFO }));
++    let types = packet_types(&sim);
++    assert_eq!(
++        types,
++        [
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
++        ]
++    );
++    let map = sim.packets.borrow()[2].clone();
++    assert_eq!(&map[24..28], &blob.gpu_res_id.to_le_bytes());
++    assert_eq!(&map[32..40], &0u64.to_le_bytes());
++
++    // A store lands in the aperture's memory and loads read it back —
++    // memory only, no packet.
++    let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(7) % 251) as u8).collect();
++    device.blob_store(ctx, blob.gpu_res_id, 4096, &bytes).expect("store");
++    let mut seen = vec![0u8; 4096];
++    device.blob_load(ctx, blob.gpu_res_id, 4096, &mut seen).expect("load");
++    assert_eq!(seen, bytes);
++    assert_eq!(&aperture.buf.borrow()[4096..4112], &bytes[..16]);
++    assert_eq!(packet_types(&sim).len(), 3);
++
++    // Bounds: the last byte is inside, one past it is not.
++    device.blob_store(ctx, blob.gpu_res_id, 8191, &[0x5a]).expect("the last byte");
++    assert_eq!(aperture.buf.borrow()[8191], 0x5a);
++    assert_eq!(
++        device.blob_store(ctx, blob.gpu_res_id, 8192, &[0]).err(),
++        Some("devgpu: the store is outside the blob")
++    );
++    assert!(device.blob_load(ctx, blob.gpu_res_id, u64::MAX, &mut seen).is_err());
++
++    // A mapped blob is not mapped twice.
++    assert_eq!(device.map_blob(ctx, blob.gpu_res_id).err(), Some("devgpu: the blob is mapped"));
++    // The other kind of blob — a shareable render target — needs a
++    // `blob_id` naming a VkDeviceMemory the Venus stream created, and the
++    // kernel's own hint names none: the device refuses it at the create,
++    // and the kernel keeps nothing (the live device's answer, 2026-12-18).
++    let packets = sim.packets.borrow().len();
++    assert_eq!(
++        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::DeviceRenderTarget, None).err(),
++        Some("devgpu: device reported an unspecified error")
++    );
++    assert_eq!(&packet_types(&sim)[packets..], [devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB]);
++
++    // A second mappable blob takes the next range.
++    let second = device
++        .alloc_blob(ctx, 8192, devgpu::BlobUsage::HostMappableStaging, None)
++        .expect("a second blob");
++    assert_eq!(second.map, Some(devgpu::BlobMap { offset: 8192, len: 8192, cache: MAP_INFO }));
++
++    // Unmap: UNMAP_BLOB on the wire; the device clears the range; the
++    // blob stays owned and no longer answers a load.
++    device.unmap_blob(ctx, blob.gpu_res_id).expect("unmap");
++    assert_eq!(packet_types(&sim).pop(), Some(devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB));
++    assert!(aperture.buf.borrow()[..8192].iter().all(|&b| b == 0), "the range reads clear");
++    assert_eq!(
++        device.blob_load(ctx, blob.gpu_res_id, 0, &mut seen).err(),
++        Some("devgpu: the blob is not mapped")
++    );
++    // The other blob kept its bytes.
++    device.blob_store(ctx, second.gpu_res_id, 0, &[0x33; 16]).expect("store into the second");
++    assert_eq!(device.owned_resources(ctx), Some(vec![blob.gpu_res_id, second.gpu_res_id]));
++
++    // Mapped again: the lowest free range, which is the one it left.
++    assert_eq!(
++        device.map_blob(ctx, blob.gpu_res_id),
++        Ok(devgpu::BlobMap { offset: 0, len: 8192, cache: MAP_INFO })
++    );
++
++    // Free: UNMAP_BLOB precedes DETACH and UNREF; the range is free again.
++    let packets = sim.packets.borrow().len();
++    device.free_blob(ctx, blob.gpu_res_id).expect("free");
++    let types = &packet_types(&sim)[packets..];
++    assert_eq!(
++        types,
++        [
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNREF,
++        ]
++    );
++    let again = device
++        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
++        .expect("a third blob");
++    assert_eq!(again.map.unwrap().offset, 0);
++
++    // The selftest, through the same wire; it frees what it made.
++    let before = packet_types(&sim).len();
++    let seen = device.blob_map_selftest(ctx).expect("the selftest");
++    assert_eq!(seen.blob_bytes, 65536);
++    assert_eq!(seen.cache, MAP_INFO);
++    // The two live blobs hold 0..4096 and 8192..16384: the selftest's
++    // first blob takes 16384, the second 81920, the third the first one's
++    // range, and the first one, mapped again, the range after the second.
++    assert_eq!((seen.from, seen.to), (16384, 147456));
++    let types = &packet_types(&sim)[before..];
++    // Three blobs mapped and the first mapped again.
++    assert_eq!(types.iter().filter(|&&t| t == devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB).count(), 4);
++    // The first blob's explicit unmap, then the three frees.
++    assert_eq!(
++        types.iter().filter(|&&t| t == devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB).count(),
++        4
++    );
++    assert_eq!(device.owned_resources(ctx), Some(vec![second.gpu_res_id, again.gpu_res_id]));
++    let maps = sim.maps.borrow();
++    assert_eq!(maps.len(), 2, "the device maps the two blobs left");
++    assert_eq!(maps[&second.gpu_res_id], (8192, 8192));
++    assert_eq!(maps[&again.gpu_res_id], (0, 4096));
++}
++
++#[test]
++fn a_blob_the_aperture_cannot_hold_is_refused_without_leaking() {
++    let sim = SimDevice::new(2);
++    let aperture = Mem::aperture(&sim, APERTURE);
++    let backend = aperture_backend(&sim, &aperture);
++    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
++    let ctx = open_context(&mut device);
++    sim.packets.borrow_mut().clear();
++
++    // Larger than the whole aperture: refused before any packet.
++    assert!(
++        device
++            .alloc_blob(ctx, APERTURE as u64 + 4096, devgpu::BlobUsage::HostMappableStaging, None)
++            .is_err()
++    );
++    assert!(packet_types(&sim).is_empty());
++
++    // Two blobs fill it exactly; a third does not fit and is rolled back
++    // (DETACH, UNREF) leaving the first two mapped.
++    let half = APERTURE as u64 / 2;
++    let a = device.alloc_blob(ctx, half, devgpu::BlobUsage::HostMappableStaging, None).unwrap();
++    let b = device.alloc_blob(ctx, half, devgpu::BlobUsage::HostMappableStaging, None).unwrap();
++    assert_eq!((a.map.unwrap().offset, b.map.unwrap().offset), (0, half));
++    assert_eq!(sim.maps.borrow().len(), 2);
++    let packets = sim.packets.borrow().len();
++    let full = device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None);
++    assert_eq!(full.err(), Some("devgpu: the host memory aperture is full or absent"));
++    assert!(
++        packet_types(&sim)[packets..].is_empty(),
++        "nothing was sent for a blob that cannot fit"
++    );
++    assert_eq!(device.owned_resources(ctx), Some(vec![a.gpu_res_id, b.gpu_res_id]));
++
++    // Freeing the first makes room: a blob takes its range's start and
++    // the next one the gap that is left.
++    device.free_blob(ctx, a.gpu_res_id).unwrap();
++    let c = device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).unwrap();
++    assert_eq!(c.map.unwrap().offset, 0);
++    let d = device
++        .alloc_blob(ctx, 8192, devgpu::BlobUsage::HostMappableStaging, None)
++        .expect("the gap the free left");
++    assert_eq!(d.map.unwrap().offset, 4096);
++}
++
++#[test]
++fn a_refused_map_rolls_the_blob_back_and_keeps_no_range() {
++    let sim = SimDevice::new(2);
++    // The arch names 1 MiB; the device's own aperture is one page short of
++    // two blobs: the second map is refused as an invalid offset.
++    let aperture = Mem::aperture(&sim, 64 * 1024 + 4096);
++    let backend = aperture_backend(&sim, &aperture);
++    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
++    let ctx = open_context(&mut device);
++    sim.packets.borrow_mut().clear();
++
++    let a = device
++        .alloc_blob(ctx, 64 * 1024, devgpu::BlobUsage::HostMappableStaging, None)
++        .expect("the first blob maps");
++    assert_eq!(a.map.unwrap().offset, 0);
++    let packets = sim.packets.borrow().len();
++    let refused = device.alloc_blob(ctx, 64 * 1024, devgpu::BlobUsage::HostMappableStaging, None);
++    assert!(refused.is_err());
++    let types = &packet_types(&sim)[packets..];
++    assert_eq!(
++        types,
++        [
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNREF,
++        ]
++    );
++    assert_eq!(device.owned_resources(ctx), Some(vec![a.gpu_res_id]));
++    // The refused range is not kept: a blob that fits after it maps there.
++    let small = device
++        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
++        .expect("a blob inside the device's aperture");
++    assert_eq!(small.map.unwrap().offset, 65536);
++}
++
++#[test]
++fn a_device_without_an_aperture_refuses_a_host_mappable_blob() {
++    let sim = SimDevice::new(2);
++    let queue = GpuQueue::new(
++        Mem::plain("desc", 16 * QSIZE as usize),
++        Mem::avail(&sim),
++        Mem::used(&sim),
++        vec![(Mem::request_page(0, &sim), 0x4000_0000), (Mem::request_page(1, &sim), 0x4000_1000)],
++        Mem::response(&sim),
++        0x5000_0000,
++        PAGE as u32,
++        QSIZE,
++    )
++    .expect("queue");
++    let backend = VirtioGpuBackend::<_, _, Mem>::new(
++        queue,
++        Mem::plain("notify", 64),
++        8,
++        GPU_ACCEPT_LO as u64,
++        MockDma::new(64, 64),
++        64,
++        64,
++    );
++    // The arch named no aperture: the backend reports none, whatever memory
++    // it was given.
++    assert_eq!(backend.hostmem_size(), None);
++    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
++    let ctx = open_context(&mut device);
++    assert_eq!(device.hostmem_size(), None);
++    assert_eq!(
++        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).err(),
++        Some("devgpu: the host memory aperture is full or absent")
++    );
++    assert_eq!(
++        device.blob_map_selftest(ctx).err(),
++        Some("devgpu: the device has no host memory aperture")
++    );
++    // The refusal is the kernel's own: nothing reached the device for it.
++    assert_eq!(
++        packet_types(&sim)
++            .iter()
++            .filter(|&&t| t == devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB)
++            .count(),
++        0
++    );
++}
++
++#[test]
++fn the_scanout_and_the_blobs_never_ask_for_one_resource_id() {
++    // One device, one resource table: QEMU 11.1.2 answers a second
++    // resource with an id it already holds `ERR_INVALID_RESOURCE_ID`, and
++    // on 2026-12-18 the first blob did — it was numbered 1, the 2D
++    // scanout's.  The scanouts keep the odd ids (the portable backend's
++    // is 1, aarch64's steps by two); the device core's are even, from 2.
++    let sim = SimDevice::new(2);
++    let aperture = Mem::aperture(&sim, APERTURE);
++    let backend = aperture_backend(&sim, &aperture);
++    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
++    let fb = Framebuffer2D::new(64, 64, 0);
++    device.backend_mut().scanout_flush(&fb).expect("scanout flush");
++    assert_eq!(device.backend().scanout_resource(), Some(1));
++    let ctx = open_context(&mut device);
++
++    let mut ids = Vec::new();
++    for _ in 0..3 {
++        ids.push(
++            device
++                .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
++                .expect("a blob the device takes")
++                .gpu_res_id,
++        );
++    }
++    assert_eq!(ids, [2, 4, 6]);
++    assert!(ids.iter().all(|id| id % 2 == 0), "the core's ids are even");
++    assert_eq!(
++        packet_types(&sim)
++            .iter()
++            .filter(|&&t| t == devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB)
++            .count(),
++        3
++    );
++}
+diff --git a/port/src/virtio_tests.rs b/port/src/virtio_tests.rs
+index ec651e37..38c81acf 100644
+--- a/port/src/virtio_tests.rs
++++ b/port/src/virtio_tests.rs
+@@ -7,8 +7,8 @@ use std::rc::Rc;
+ 
+ use crate::virtio::{
+     self, CapTriple, Caps, CommonCfg, DESC_F_NEXT, DESC_F_WRITE, DescPool, Dir, PciCfg, Ring,
+-    RingMem, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, UsedBuf,
+-    VIRTIO_NET_HDR_LEN, VirtioNetHdr,
++    RingMem, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, SharedMem,
++    UsedBuf, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+ };
+ 
+ /// One recorded volatile operation (order in the log IS the assertion
+@@ -337,6 +337,66 @@ fn caps_parse_yields_the_typed_triples_and_notify_multiplier() {
+     // disturbing the four typed triples (§4.1.4.1).
+ }
+ 
++/// With host memory enabled QEMU 11.1.2 adds the aperture to the list:
++/// `virtio_pci_add_shm_cap(vpci_dev, 4, 0, hostmem,
++/// VIRTIO_GPU_SHM_ID_HOST_VISIBLE)` (`hw/display/virtio-gpu-pci.c`) — a
++/// 24-byte `struct virtio_pci_cap64` on BAR 4, id 1, offset 0.  The bytes
++/// below are the live device's (`hostmem=256M`, read from config space
++/// 0x40 through QEMU's monitor after SeaBIOS on 2026-12-18): only `next`
++/// differs, to keep the fixture's list.
++#[test]
++fn caps_parse_names_the_host_memory_aperture() {
++    // Without host memory the device writes no shared-memory capability.
++    let caps = Caps::parse(&SliceCfg(caps_fixture())).expect("the five-cap fixture parses");
++    assert_eq!(caps.shared_memory, None);
++
++    // The fixture's cfg_type-9 cap at 0xC0 becomes the shared-memory one.
++    let mut b = caps_fixture();
++    b[0xC2] = 24; // cap_len: the 64-bit form
++    b[0xC3] = 8; // VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
++    b[0xC4] = 4; // BAR 4
++    b[0xC5] = 1; // id: VIRTIO_GPU_SHM_ID_HOST_VISIBLE
++    b[0xC0 + 16..0xC0 + 20].copy_from_slice(&0u32.to_le_bytes()); // offset_hi
++    b[0xC0 + 20..0xC0 + 24].copy_from_slice(&1u32.to_le_bytes()); // length_hi: 4 GiB
++    let caps = Caps::parse(&SliceCfg(b.clone())).expect("the cap64 fixture parses");
++    assert_eq!(caps.shared_memory, Some(SharedMem { bar: 4, offset: 0, length: 1 << 32, id: 1 }));
++    // The live shape itself: 256 MiB.
++    b[0xC0 + 20..0xC0 + 24].copy_from_slice(&0u32.to_le_bytes());
++    b[0xC0 + 12..0xC0 + 16].copy_from_slice(&0x1000_0000u32.to_le_bytes());
++    let caps = Caps::parse(&SliceCfg(b.clone())).expect("the live cap64 parses");
++    assert_eq!(
++        caps.shared_memory,
++        Some(SharedMem { bar: 4, offset: 0, length: 0x1000_0000, id: 1 })
++    );
++    // The walk still reaches the cap after it and keeps the other triples.
++    assert_eq!(caps.notify_off_multiplier, 4);
++    assert_eq!(caps.device, Some(CapTriple { bar: 4, offset: 0x2000, length: 0x1000 }));
++
++    // The 16-byte `struct virtio_pci_cap` form: no high halves, a 32-bit length.
++    b[0xC2] = 16;
++    b[0xC0 + 12..0xC0 + 16].copy_from_slice(&0x1000_0000u32.to_le_bytes());
++    let caps = Caps::parse(&SliceCfg(b.clone())).expect("the cap fixture parses");
++    assert_eq!(
++        caps.shared_memory,
++        Some(SharedMem { bar: 4, offset: 0, length: 0x1000_0000, id: 1 })
++    );
++
++    // Another id is not the host-visible region: walked past — the
++    // UNDEFINED id (0) and an unknown one alike.
++    for other in [0u8, 2] {
++        b[0xC5] = other;
++        let caps = Caps::parse(&SliceCfg(b.clone())).expect("the fixture parses");
++        assert_eq!(caps.shared_memory, None, "id {other}");
++    }
++
++    // A cap64 that runs past the config space is a device fault.
++    b[0xC5] = 1;
++    b[0xC2] = 24;
++    b.truncate(0xC0 + 20);
++    let err = Caps::parse(&SliceCfg(b.clone())).expect_err("a truncated cap64 is a device fault");
++    assert!(err.contains("truncated shared memory"), "the error names it: {err}");
++}
++
+ #[test]
+ fn caps_parse_truncated_list_errors_loudly() {
+     let mut b = caps_fixture();
+diff --git a/port/tests/audit_t2c_devgpu.rs b/port/tests/audit_t2c_devgpu.rs
+index d43d20ee..ba59d9b7 100644
+--- a/port/tests/audit_t2c_devgpu.rs
++++ b/port/tests/audit_t2c_devgpu.rs
+@@ -14,11 +14,15 @@ use std::cell::RefCell;
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::rc::Rc;
+ 
++#[path = "common/gpu_aperture.rs"]
++mod gpu_aperture;
++
++use gpu_aperture::SimAperture;
+ use port::Result;
+ use port::chan::EXT_OBINARY;
+ use port::dat::{ORDWR, OREAD, OWRITE};
+ use port::devgpu::{
+-    self, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES,
++    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES,
+     VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY,
+     VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SUBMIT_3D,
+@@ -36,6 +40,8 @@ struct AuditGpuState {
+     live_resources: BTreeSet<u32>,
+     ctx_destroy_calls: Vec<u32>,
+     fail_attach: bool,
++    /// The device's host memory aperture (1 MiB: no test fills it).
++    aperture: SimAperture,
+     completed: BTreeSet<(u32, u64)>,
+     blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
+ }
+@@ -56,6 +62,7 @@ impl AuditGpu {
+             state: Rc::new(RefCell::new(AuditGpuState {
+                 features,
+                 capsets,
++                aperture: SimAperture::new(1 << 20),
+                 ..AuditGpuState::default()
+             })),
+         }
+@@ -120,6 +127,28 @@ impl GpuBackend for AuditGpu {
+         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
+     }
+ 
++    fn hostmem_size(&self) -> Option<u64> {
++        self.state.borrow().aperture.size()
++    }
++
++    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
++        let mut state = self.state.borrow_mut();
++        let exists = state.live_resources.contains(&resource_id);
++        state.aperture.map(resource_id, offset, len, exists)
++    }
++
++    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
++        self.state.borrow_mut().aperture.unmap(resource_id)
++    }
++
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        self.state.borrow_mut().aperture.write(resource_id, at, bytes)
++    }
++
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        self.state.borrow_mut().aperture.read(resource_id, at, out)
++    }
++
+     fn host_blit(
+         &mut self,
+         ctx_id: u32,
+diff --git a/port/tests/audit_t2c_fdt_virtio.rs b/port/tests/audit_t2c_fdt_virtio.rs
+index 051a0603..8898b634 100644
+--- a/port/tests/audit_t2c_fdt_virtio.rs
++++ b/port/tests/audit_t2c_fdt_virtio.rs
+@@ -21,8 +21,8 @@ use port::devgpu::GpuBackend;
+ use port::devvirtioport::VirtioPortBackend;
+ use port::fdt::{DeviceTree, FDT_HEADER_SIZE, TranslatedReg};
+ use port::virtio::{
+-    CONSOLE_PORT_BUF, Caps, ConsoleQueue, ConsoleQueues, Dir, GpuDma, GpuQueue, PciCfg, RingMem,
+-    SoundPcmQueue, SoundPcmSlot, VIRTIO_CONSOLE_CONTROL_RX, VIRTIO_CONSOLE_CONTROL_TX,
++    CONSOLE_PORT_BUF, Caps, ConsoleQueue, ConsoleQueues, Dir, GpuDma, GpuQueue, NoAperture, PciCfg,
++    RingMem, SoundPcmQueue, SoundPcmSlot, VIRTIO_CONSOLE_CONTROL_RX, VIRTIO_CONSOLE_CONTROL_TX,
+     VirtioConsoleBackend, VirtioGpuBackend,
+ };
+ 
+@@ -265,7 +265,7 @@ fn virtio_gpu_queue_rejects_65535_and_65536_pages_and_scanout_checks_dma_bounds(
+     .unwrap();
+     let dma = SmallDma { buf: RefCell::new(vec![0u8; 4096]), entries: vec![(0x3000, 4096)] };
+     // 64 * 64 * 4 = 16,384 bytes > 4,096-byte DMA buffer!
+-    let mut gpu = VirtioGpuBackend::new(q, Mem::new(16), 0, 0, dma, 64, 64);
++    let mut gpu = VirtioGpuBackend::<_, _, NoAperture>::new(q, Mem::new(16), 0, 0, dma, 64, 64);
+     let fb = port::devdraw::Framebuffer2D::new(64, 64, 0);
+     assert!(gpu.bind_scanout().is_err());
+     assert!(gpu.scanout_flush(&fb).is_err());
+diff --git a/port/tests/audit_wave2a_cross.rs b/port/tests/audit_wave2a_cross.rs
+index 10146253..545fe9f4 100644
+--- a/port/tests/audit_wave2a_cross.rs
++++ b/port/tests/audit_wave2a_cross.rs
+@@ -1,10 +1,16 @@
+ #![forbid(unsafe_code)]
+ 
+ use core::sync::atomic::{AtomicUsize, Ordering};
++use std::cell::RefCell;
++
++#[path = "common/gpu_aperture.rs"]
++mod gpu_aperture;
++
++use gpu_aperture::SimAperture;
+ use port::Result;
+ use port::attach::{RingHooks, SharedId, set_ring_hooks_for_test};
+ use port::dat::{Chan, ORDWR, OREAD, QTDIR, QTFILE, Qid};
+-use port::devgpu::{CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES};
++use port::devgpu::{BlobMap, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES};
+ use port::devvirtioport::{
+     MockVirtioPortBackend, VIRTIO_CONSOLE_DEVICE_ADD, VIRTIO_CONSOLE_DEVICE_READY,
+     VIRTIO_CONSOLE_PORT_OPEN, VirtioPortDevice,
+@@ -28,7 +34,10 @@ fn test_release_ring(_id: SharedId) {
+     RELEASED.fetch_add(1, Ordering::SeqCst);
+ }
+ 
+-struct MiniGpu;
++/// A Venus device with a host memory aperture: a mappable blob needs one.
++struct MiniGpu {
++    aperture: RefCell<SimAperture>,
++}
+ 
+ impl GpuBackend for MiniGpu {
+     fn features(&self) -> u64 {
+@@ -44,6 +53,21 @@ impl GpuBackend for MiniGpu {
+     fn submit_control(&mut self, _packet: &[u8]) -> Result<Vec<u8>> {
+         Ok(Vec::new())
+     }
++    fn hostmem_size(&self) -> Option<u64> {
++        self.aperture.borrow().size()
++    }
++    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
++        self.aperture.borrow_mut().map(resource_id, offset, len, true)
++    }
++    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
++        self.aperture.borrow_mut().unmap(resource_id)
++    }
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        self.aperture.borrow_mut().write(resource_id, at, bytes)
++    }
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        self.aperture.borrow_mut().read(resource_id, at, out)
++    }
+     fn fence_completed(&mut self, _ctx_id: u32, _fence_id: u64) -> Result<bool> {
+         Ok(true)
+     }
+@@ -69,7 +93,8 @@ fn ring_chan_dup_refcounts_mesh_and_skips_gpu_in_close_chan() {
+     let base_releases = RELEASED.load(Ordering::SeqCst);
+ 
+     // 1. DEV_GPU mappable blob channel: close_chan must NOT double-release c.ring.
+-    let mut gpu = GpuDevice::new(MiniGpu).expect("gpu");
++    let mut gpu =
++        GpuDevice::new(MiniGpu { aperture: RefCell::new(SimAperture::new(1 << 20)) }).expect("gpu");
+     let gpu_root = gpu.attach();
+     let mut clone_ch = gpu.open(&gpu.walk(&gpu_root, b"clone").unwrap(), ORDWR).unwrap();
+     let mut id_buf = [0u8; 32];
+diff --git a/port/tests/common/gpu_aperture.rs b/port/tests/common/gpu_aperture.rs
+new file mode 100644
+index 00000000..128bace6
+--- /dev/null
++++ b/port/tests/common/gpu_aperture.rs
+@@ -0,0 +1,118 @@
++//! A simulated host memory aperture for the `#G` mock backends.
++//!
++//! The mock's device half of `RESOURCE_MAP_BLOB` / `RESOURCE_UNMAP_BLOB`:
++//! a byte store the size of the aperture, the resource → range table the
++//! device keeps, and the rule QEMU's fixed mapping enforces on this host
++//! (a resource maps once; an unmap clears its range at once).
++
++// A shared fixture: each test binary uses a different subset of these helpers.
++#![allow(dead_code)]
++
++use std::collections::BTreeMap;
++
++use port::Result;
++use port::devgpu::BlobMap;
++
++/// The `map_info` the device answers a map of a staging blob with:
++/// `VIRTIO_GPU_MAP_CACHE_CACHED` (virglrenderer 1.3.0's
++/// `vkr_context_create_resource_from_shm`; measured on the live device
++/// 2026-12-18).
++pub const MAP_INFO: u32 = port::devgpu::VIRTIO_GPU_MAP_CACHE_CACHED;
++
++#[derive(Debug, Default)]
++pub struct SimAperture {
++    pub mem: Vec<u8>,
++    /// resource id → (offset in the aperture, bytes).
++    pub maps: BTreeMap<u32, (u64, u64)>,
++    /// What an unmapped blob last showed, to show again where it is
++    /// mapped next: its storage is its own, the aperture only shows it.
++    storage: BTreeMap<u32, Vec<u8>>,
++    /// When set, every map is refused (a device that cannot map the blob).
++    pub refuse_maps: bool,
++}
++
++impl SimAperture {
++    pub fn new(len: usize) -> Self {
++        Self {
++            mem: vec![0u8; len],
++            maps: BTreeMap::new(),
++            storage: BTreeMap::new(),
++            refuse_maps: false,
++        }
++    }
++
++    /// `None` for an empty one: no aperture at all.
++    pub fn size(&self) -> Option<u64> {
++        (!self.mem.is_empty()).then_some(self.mem.len() as u64)
++    }
++
++    fn range(&self, resource_id: u32) -> Result<(u64, u64)> {
++        self.maps.get(&resource_id).copied().ok_or("mock device: the blob is not mapped")
++    }
++
++    fn span(&self, resource_id: u32, at: u64, len: u64) -> Result<usize> {
++        let (offset, blob_len) = self.range(resource_id)?;
++        at.checked_add(len)
++            .filter(|end| *end <= blob_len)
++            .ok_or("mock device: the access is outside the blob")?;
++        usize::try_from(offset + at).map_err(|_| "mock device: the access is outside the blob")
++    }
++
++    /// The device's `RESOURCE_MAP_BLOB`: the resource must exist and the
++    /// range must be whole pages, inside the aperture and unshared.
++    pub fn map(
++        &mut self,
++        resource_id: u32,
++        offset: u64,
++        len: u64,
++        exists: bool,
++    ) -> Result<BlobMap> {
++        if self.refuse_maps {
++            return Err("mock device: the map was refused");
++        }
++        if !exists {
++            return Err("mock device: no such resource");
++        }
++        let end = offset.checked_add(len).ok_or("mock device: invalid offset")?;
++        let aperture = self.size().ok_or("mock device: no host memory aperture")?;
++        if !offset.is_multiple_of(4096) || end > aperture {
++            return Err("mock device: invalid offset");
++        }
++        if self.maps.contains_key(&resource_id)
++            || self.maps.values().any(|&(at, n)| at < end && offset < at + n)
++        {
++            return Err("mock device: the resource is already mapped");
++        }
++        self.maps.insert(resource_id, (offset, len));
++        // A blob mapped again shows what it last held; a new one is clear.
++        if let Some(held) = self.storage.remove(&resource_id) {
++            let at = offset as usize;
++            self.mem[at..at + held.len()].copy_from_slice(&held);
++        }
++        Ok(BlobMap { offset, len, cache: MAP_INFO })
++    }
++
++    /// The device's `RESOURCE_UNMAP_BLOB`: the range reads clear after it.
++    pub fn unmap(&mut self, resource_id: u32) -> Result<()> {
++        let (offset, len) =
++            self.maps.remove(&resource_id).ok_or("mock device: the blob is not mapped")?;
++        let at = offset as usize;
++        // The blob keeps what was written through the aperture; the range
++        // itself reads clear (the device's anonymous mapping over it).
++        self.storage.insert(resource_id, self.mem[at..at + len as usize].to_vec());
++        self.mem[at..at + len as usize].fill(0);
++        Ok(())
++    }
++
++    pub fn write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        let start = self.span(resource_id, at, bytes.len() as u64)?;
++        self.mem[start..start + bytes.len()].copy_from_slice(bytes);
++        Ok(())
++    }
++
++    pub fn read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        let start = self.span(resource_id, at, out.len() as u64)?;
++        out.copy_from_slice(&self.mem[start..start + out.len()]);
++        Ok(())
++    }
++}
+diff --git a/port/tests/common/mod.rs b/port/tests/common/mod.rs
+index 440f713a..216c41af 100644
+--- a/port/tests/common/mod.rs
++++ b/port/tests/common/mod.rs
+@@ -2,5 +2,7 @@
+ //!
+ //! `mod.rs` is required: without it Cargo would build `aead_link.rs` as its
+ //! own test target instead of a module of every test that says `mod common;`.
++//! The `#G` mock backends include `gpu_aperture.rs` by path alone, so the
++//! tests that do not use `aead_link` do not compile it.
+ 
+ pub mod aead_link;
+diff --git a/port/tests/devgpu_mig_test.rs b/port/tests/devgpu_mig_test.rs
+index 4f85a07a..3648b4fa 100644
+--- a/port/tests/devgpu_mig_test.rs
++++ b/port/tests/devgpu_mig_test.rs
+@@ -12,12 +12,16 @@ use std::cell::RefCell;
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::rc::Rc;
+ 
++#[path = "common/gpu_aperture.rs"]
++mod gpu_aperture;
++
++use gpu_aperture::SimAperture;
+ use port::Result;
+ use port::chan::EXT_OBINARY;
+ use port::dat::{ORDWR, OREAD, OWRITE};
+ use port::devgpu::{
+-    self, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigState, GpuDevice, GpuRect, GpuResRemapTable,
+-    NODE_CTXDIR, NODE_STATE_BIN, VIRTIO_GPU_CAPSET_VENUS,
++    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigState, GpuDevice, GpuRect,
++    GpuResRemapTable, NODE_CTXDIR, NODE_STATE_BIN, VIRTIO_GPU_CAPSET_VENUS,
+ };
+ use port::migration_wire::{
+     GRES_FLAG_BLOB, GRES_FLAG_HOST_VISIBLE, GRES_FLAG_MUTABLE_VRAM, GRES_FLAG_RIO_SURFACE,
+@@ -35,6 +39,8 @@ struct MockState {
+     completed: BTreeSet<(u32, u64)>,
+     auto_complete: bool,
+     blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
++    /// The device's host memory aperture (1 MiB: no test fills it).
++    aperture: SimAperture,
+ }
+ 
+ impl MockState {
+@@ -43,6 +49,7 @@ impl MockState {
+             features,
+             capsets: vec![CapsetInfo { index: 0, capset_id: 4, max_version: 1, max_size: 0x1000 }],
+             auto_complete: true,
++            aperture: SimAperture::new(1 << 20),
+             ..Self::default()
+         }
+     }
+@@ -119,6 +126,34 @@ impl GpuBackend for MockGpu {
+         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
+     }
+ 
++    fn hostmem_size(&self) -> Option<u64> {
++        self.state.borrow().aperture.size()
++    }
++
++    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
++        let mut state = self.state.borrow_mut();
++        let exists = state.resources.contains_key(&resource_id);
++        // Logged as the packet the device's backend would put on the
++        // controlq, so a test reads one ordered wire.
++        state.packets.push(devgpu::encode_resource_map_blob(resource_id, offset));
++        state.aperture.map(resource_id, offset, len, exists)
++    }
++
++    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
++        let mut state = self.state.borrow_mut();
++        // As `map_blob`: the wire's UNMAP_BLOB.
++        state.packets.push(devgpu::encode_resource_unmap_blob(resource_id));
++        state.aperture.unmap(resource_id)
++    }
++
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        self.state.borrow_mut().aperture.write(resource_id, at, bytes)
++    }
++
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        self.state.borrow_mut().aperture.read(resource_id, at, out)
++    }
++
+     fn host_blit(
+         &mut self,
+         ctx_id: u32,
+diff --git a/port/tests/devgpu_test.rs b/port/tests/devgpu_test.rs
+index 5d025a33..b8d42aaf 100644
+--- a/port/tests/devgpu_test.rs
++++ b/port/tests/devgpu_test.rs
+@@ -9,11 +9,15 @@ use std::cell::RefCell;
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::rc::Rc;
+ 
++#[path = "common/gpu_aperture.rs"]
++mod gpu_aperture;
++
++use gpu_aperture::SimAperture;
+ use port::Result;
+ use port::dat::{ORDWR, OREAD, OWRITE, Qid};
+ use port::devgpu::{
+-    self, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, NODE_BLOB, NODE_CLONE, NODE_CMD,
+-    NODE_CTL, NODE_CTXDIR, NODE_FENCE, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
++    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, NODE_BLOB, NODE_CLONE,
++    NODE_CMD, NODE_CTL, NODE_CTXDIR, NODE_FENCE, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+     VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY, VIRTIO_GPU_CMD_GET_CAPSET_INFO,
+     VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+     VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SUBMIT_3D,
+@@ -37,6 +41,8 @@ struct MockState {
+     completed: BTreeSet<(u32, u64)>,
+     auto_complete: bool,
+     blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
++    /// The device's host memory aperture (1 MiB: no test fills it).
++    aperture: SimAperture,
+ }
+ 
+ impl MockState {
+@@ -45,6 +51,7 @@ impl MockState {
+             features,
+             capsets: vec![CapsetInfo { index: 0, capset_id: 4, max_version: 1, max_size: 0x1000 }],
+             auto_complete: true,
++            aperture: SimAperture::new(1 << 20),
+             ..Self::default()
+         }
+     }
+@@ -132,6 +139,34 @@ impl GpuBackend for MockGpu {
+         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
+     }
+ 
++    fn hostmem_size(&self) -> Option<u64> {
++        self.state.borrow().aperture.size()
++    }
++
++    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
++        let mut state = self.state.borrow_mut();
++        let exists = state.resources.contains_key(&resource_id);
++        // Logged as the packet the device's backend would put on the
++        // controlq, so a test reads one ordered wire.
++        state.packets.push(devgpu::encode_resource_map_blob(resource_id, offset));
++        state.aperture.map(resource_id, offset, len, exists)
++    }
++
++    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
++        let mut state = self.state.borrow_mut();
++        // As `map_blob`: the wire's UNMAP_BLOB.
++        state.packets.push(devgpu::encode_resource_unmap_blob(resource_id));
++        state.aperture.unmap(resource_id)
++    }
++
++    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
++        self.state.borrow_mut().aperture.write(resource_id, at, bytes)
++    }
++
++    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
++        self.state.borrow_mut().aperture.read(resource_id, at, out)
++    }
++
+     fn host_blit(
+         &mut self,
+         ctx_id: u32,
+@@ -303,6 +338,9 @@ fn blob_alloc_is_page_aligned_and_kernel_owned() {
+     assert_eq!(blob_packet.resource_id, res);
+     assert_eq!(blob_packet.size, 8192);
+     assert_eq!(blob_packet.blob_flags, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE);
++    // A staging blob is the host's own shared memory: `blob_id` 0, whatever
++    // slot userland named (the slot names the kernel's segment class).
++    assert_eq!(blob_packet.blob_id, 0);
+ 
+     assert!(dev.alloc_blob(ctx, 0, BlobUsage::HostMappableStaging, None).is_err());
+     assert!(
+@@ -475,3 +513,189 @@ fn raw_qids_and_walk_are_private() {
+ fn assert_eq_qid(left: Qid, right: Qid) {
+     assert_eq!((left.path, left.vers, left.typ), (right.path, right.vers, right.typ));
+ }
++
++// ---------------------------------------------------------------------------
++// The host memory aperture (plan 14-02, T4)
++// ---------------------------------------------------------------------------
++
++#[test]
++fn a_host_mappable_blob_needs_an_aperture() {
++    // No aperture: refused before the device is told anything.
++    let (mut dev, state) = device(0x19);
++    state.borrow_mut().aperture = SimAperture::default();
++    assert_eq!(dev.hostmem_size(), None);
++    let (ctx, _clone) = open_clone(&mut dev);
++    let packets = state.borrow().packets.len();
++    assert_eq!(
++        dev.alloc_blob(ctx, 4096, BlobUsage::HostMappableStaging, None).err(),
++        Some("devgpu: the host memory aperture is full or absent")
++    );
++    assert_eq!(state.borrow().packets.len(), packets, "nothing reached the device");
++    assert_eq!(
++        dev.blob_map_selftest(ctx).err(),
++        Some("devgpu: the device has no host memory aperture")
++    );
++    // A device-local blob needs no aperture.
++    assert!(dev.alloc_blob(ctx, 4096, BlobUsage::DeviceRenderTarget, None).is_ok());
++}
++
++#[test]
++fn a_refused_map_rolls_the_blob_back() {
++    let (mut dev, state) = device(0x19);
++    let (ctx, _clone) = open_clone(&mut dev);
++    state.borrow_mut().aperture.refuse_maps = true;
++    let packets = state.borrow().packets.len();
++    assert!(dev.alloc_blob(ctx, 4096, BlobUsage::HostMappableStaging, None).is_err());
++    let packets: Vec<u32> =
++        state.borrow().packets[packets..].iter().map(|p| decode_ctrl_hdr(p).unwrap().typ).collect();
++    assert_eq!(
++        packets,
++        [
++            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
++            VIRTIO_GPU_CMD_RESOURCE_UNREF,
++        ]
++    );
++    assert_eq!(dev.owned_resources(ctx), Some(Vec::new()), "the blob is not kept");
++    assert!(state.borrow().aperture.maps.is_empty(), "and no range is held");
++}
++
++#[test]
++fn blob_stores_and_loads_are_bound_to_the_owner_and_the_blob() {
++    let (mut dev, state) = device(0x19);
++    let (ctx_a, _a) = open_clone(&mut dev);
++    let (ctx_b, _b) = open_clone(&mut dev);
++    let a = dev.alloc_blob(ctx_a, 8192, BlobUsage::HostMappableStaging, None).expect("A");
++    // A render target's blob_id is userland's hint: on the Venus host it
++    // has to name a VkDeviceMemory the stream created.
++    let render = dev
++        .alloc_blob(ctx_a, 4096, BlobUsage::DeviceRenderTarget, Some(0x1234))
++        .expect("a render target");
++    {
++        let state = state.borrow();
++        let create = state
++            .packets
++            .iter()
++            .filter(|p| decode_ctrl_hdr(p).unwrap().typ == VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB)
++            .map(|p| devgpu::decode_resource_create_blob(p).unwrap())
++            .collect::<Vec<_>>();
++        assert_eq!(
++            create.iter().map(|b| (b.blob_id, b.blob_flags)).collect::<Vec<_>>(),
++            [
++                (0, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE),
++                (0x1234, devgpu::VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE),
++            ]
++        );
++    }
++    dev.free_blob(ctx_a, render.gpu_res_id).expect("free the render target");
++    let b = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, Some(9)).expect("B");
++    // Two contexts' blobs are still kept apart in the aperture, in the order
++    // of allocation; the slot hint does not decide the range.
++    assert_eq!((a.map.unwrap().offset, b.map.unwrap().offset), (0, 8192));
++    assert_eq!(b.slot_id, 9);
++
++    let bytes: Vec<u8> = (0..64u32).map(|i| i as u8 ^ 0x5a).collect();
++    dev.blob_store(ctx_a, a.gpu_res_id, 4096, &bytes).expect("store into A");
++    let mut seen = vec![0u8; 64];
++    dev.blob_load(ctx_a, a.gpu_res_id, 4096, &mut seen).expect("load from A");
++    assert_eq!(seen, bytes);
++    {
++        let state = state.borrow();
++        assert_eq!(&state.aperture.mem[4096..4160], &bytes[..], "the bytes sit in the aperture");
++    }
++
++    // The other context can neither store nor load through A.
++    assert_eq!(
++        dev.blob_load(ctx_b, a.gpu_res_id, 0, &mut seen).err(),
++        Some("devgpu: resource is not owned by this context")
++    );
++    assert!(dev.blob_store(ctx_b, a.gpu_res_id, 0, &[1]).is_err());
++    // Outside the blob.
++    assert_eq!(
++        dev.blob_store(ctx_a, a.gpu_res_id, 8192, &[1]).err(),
++        Some("devgpu: the store is outside the blob")
++    );
++    assert!(dev.blob_load(ctx_a, a.gpu_res_id, u64::MAX, &mut seen).is_err());
++    // Mapping twice, and unmapping what is not mapped.
++    assert_eq!(dev.map_blob(ctx_a, a.gpu_res_id).err(), Some("devgpu: the blob is mapped"));
++    dev.unmap_blob(ctx_a, a.gpu_res_id).expect("unmap A");
++    assert_eq!(dev.unmap_blob(ctx_a, a.gpu_res_id).err(), Some("devgpu: the blob is not mapped"));
++    assert_eq!(
++        dev.blob_load(ctx_a, a.gpu_res_id, 0, &mut seen).err(),
++        Some("devgpu: the blob is not mapped")
++    );
++    {
++        let state = state.borrow();
++        assert!(state.aperture.mem[..8192].iter().all(|&byte| byte == 0), "A's range reads clear");
++        assert_eq!(&state.aperture.mem[8192..8208], &[0u8; 16], "B is still where it was");
++        assert_eq!(state.aperture.maps.len(), 1);
++    }
++    // Mapped again: the lowest free range, which is the one it left.
++    assert_eq!(dev.map_blob(ctx_a, a.gpu_res_id).expect("map A again").offset, 0);
++
++    // B's own bytes are untouched by A's.
++    dev.blob_store(ctx_b, b.gpu_res_id, 0, &[0xc3; 16]).expect("store into B");
++    dev.blob_load(ctx_b, b.gpu_res_id, 0, &mut seen[..16]).expect("load from B");
++    assert!(seen[..16].iter().all(|&byte| byte == 0xc3));
++}
++
++#[test]
++fn the_blob_map_selftest_proves_the_aperture_and_leaves_nothing() {
++    let (mut dev, state) = device(0x19);
++    let (ctx, _clone) = open_clone(&mut dev);
++    let seen = dev.blob_map_selftest(ctx).expect("the selftest");
++    assert_eq!(
++        seen,
++        devgpu::BlobSelftest {
++            blob_bytes: 65536,
++            cache: gpu_aperture::MAP_INFO,
++            from: 0,
++            to: 131072
++        }
++    );
++    assert_eq!(dev.owned_resources(ctx), Some(Vec::new()));
++    let state = state.borrow();
++    assert!(state.aperture.maps.is_empty(), "the device maps nothing");
++    assert!(state.aperture.mem.iter().all(|&byte| byte == 0), "the aperture reads clear");
++    // Every blob was detached and unref'd.
++    let detached = state
++        .packets
++        .iter()
++        .filter(|p| decode_ctrl_hdr(p).unwrap().typ == devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE)
++        .count();
++    assert_eq!(detached, 3);
++}
++
++#[test]
++fn closing_a_context_releases_its_blobs_ranges() {
++    let (mut dev, state) = device(0x19);
++    let (ctx_a, clone_a) = open_clone(&mut dev);
++    let (ctx_b, clone_b) = open_clone(&mut dev);
++    let a = dev.alloc_blob(ctx_a, 4096, BlobUsage::HostMappableStaging, None).expect("A");
++    let b = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, None).expect("B");
++    assert_eq!((a.map.unwrap().offset, b.map.unwrap().offset), (0, 4096));
++
++    // The last close of A takes its blob out of the aperture before the
++    // resource goes.
++    let packets = state.borrow().packets.len();
++    dev.close(&clone_a);
++    let types: Vec<u32> =
++        state.borrow().packets[packets..].iter().map(|p| decode_ctrl_hdr(p).unwrap().typ).collect();
++    assert_eq!(
++        types,
++        [
++            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
++            devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
++            VIRTIO_GPU_CMD_RESOURCE_UNREF,
++            VIRTIO_GPU_CMD_CTX_DESTROY,
++        ]
++    );
++    assert_eq!(state.borrow().aperture.maps.len(), 1, "only B is still mapped");
++
++    // A's range is free again; B's is not.
++    let c = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, None).expect("C");
++    assert_eq!(c.map.unwrap().offset, 8192);
++    drop(clone_b);
++}
+diff --git a/x86_64/src/platform/q35/pci.rs b/x86_64/src/platform/q35/pci.rs
+index 06507faa..b72e96b8 100644
+--- a/x86_64/src/platform/q35/pci.rs
++++ b/x86_64/src/platform/q35/pci.rs
+@@ -2692,6 +2692,45 @@ const GPU_SCANOUT_HEIGHT: u32 = 256;
+ #[cfg(dev_gpu)]
+ const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(4096);
+ 
++/// The GPU's host memory aperture as the arch reaches it: the BAR the
++/// shared-memory capability names, at the kernel address the bind gave
++/// it.  The device's memory, copied as [`GpuDmaPages`] copies the
++/// scanout's.
++#[cfg(dev_gpu)]
++struct GpuAperture {
++    base: usize,
++    len: usize,
++}
++
++#[cfg(dev_gpu)]
++impl port::virtio::Aperture for GpuAperture {
++    fn store(&self, offset: usize, bytes: &[u8]) {
++        debug_assert!(offset + bytes.len() <= self.len);
++        // SAFETY: the bind mapped the whole aperture and the backend
++        // proved the range inside it (the assert above restates that);
++        // the copy writes exactly `bytes.len()` bytes of device memory.
++        unsafe {
++            core::ptr::copy_nonoverlapping(
++                bytes.as_ptr(),
++                (self.base + offset) as *mut u8,
++                bytes.len(),
++            )
++        };
++    }
++
++    fn load(&self, offset: usize, out: &mut [u8]) {
++        debug_assert!(offset + out.len() <= self.len);
++        // SAFETY: as `store`; the copy reads the aperture.
++        unsafe {
++            core::ptr::copy_nonoverlapping(
++                (self.base + offset) as *const u8,
++                out.as_mut_ptr(),
++                out.len(),
++            )
++        };
++    }
++}
++
+ /// The scanout's DMA-visible pages and their attach-backing entries.
+ #[cfg(dev_gpu)]
+ struct GpuDmaPages {
+@@ -2835,6 +2874,60 @@ fn bind_gpu_inner() -> port::Result<()> {
+         ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, bar_off, bar_pa as u32);
+         ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, bar_off + 4, (bar_pa >> 32) as u32);
+     }
++    // The host memory aperture's BAR (a virtio-gpu with `hostmem`) is
++    // sized and placed by the registers' rules, with memory decoding OFF
++    // around it: the aperture's region is host RAM, and a sizing probe's
++    // all-ones address decoded for an instant is a 256 MiB RAM slot at
++    // 0xffffffff_e0000000, which KVM refuses and QEMU aborts on (measured
++    // 2026-12-18).  The command write below restores decoding.  A device
++    // without host memory has none; one whose BAR cannot be placed says
++    // so, and the GPU binds without an aperture.
++    let shm_placed = match caps.shared_memory.filter(|shm| shm.length != 0) {
++        None => None,
++        Some(shm) => {
++            ecam_write16(
++                g.ecam_base,
++                g.bus,
++                g.dev,
++                g.fun,
++                PCI_OFF_COMMAND,
++                cmd & !PCI_COMMAND_MEMORY,
++            );
++            let shm_off = PCI_OFF_BAR0 + 4 * shm.bar;
++            match size_bar64(g.ecam_base, g.bus, g.dev, g.fun, shm_off) {
++                None => {
++                    println!(
++                        "virtio-gpu: bar{} is not a 64-bit memory BAR — no host memory aperture",
++                        shm.bar
++                    );
++                    None
++                }
++                Some((size, orig)) => match bar_assignment(orig, size, win, None) {
++                    None => {
++                        println!(
++                            "virtio-gpu: the host memory bar{} ({size:#x}) has no placement in the mmio window — no aperture",
++                            shm.bar
++                        );
++                        None
++                    }
++                    Some((pa, fw_assigned)) => {
++                        if !fw_assigned {
++                            ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, shm_off, pa as u32);
++                            ecam_write32(
++                                g.ecam_base,
++                                g.bus,
++                                g.dev,
++                                g.fun,
++                                shm_off + 4,
++                                (pa >> 32) as u32,
++                            );
++                        }
++                        Some((shm, size, pa, fw_assigned))
++                    }
++                },
++            }
++        }
++    };
+     ecam_write16(
+         g.ecam_base,
+         g.bus,
+@@ -2872,6 +2965,61 @@ fn bind_gpu_inner() -> port::Result<()> {
+             return Err("bar above the 4 GiB alias is not whole pages");
+         }
+     }
++    // The aperture: its address read back, the part the alias does not
++    // reach mapped, and the range the capability names inside the BAR as
++    // the arch's reach into it (through `kaddr`).  Its length is the
++    // capability's; a BAR that cannot be used leaves no aperture.
++    let aperture = shm_placed.and_then(|(shm, size, pa, fw_assigned)| {
++        let bar_off = PCI_OFF_BAR0 + 4 * shm.bar;
++        let rb = (u64::from(ecam_read32(g.ecam_base, g.bus, g.dev, g.fun, bar_off + 4)) << 32)
++            | (u64::from(ecam_read32(g.ecam_base, g.bus, g.dev, g.fun, bar_off)) & !0xF);
++        println!(
++            "pci: gpu bar{} pa {pa:#x} size {size:#x}{} readback {rb:#x}",
++            shm.bar,
++            if fw_assigned { " (firmware)" } else { " (kernel-assigned)" }
++        );
++        if rb != pa {
++            println!("virtio-gpu: host memory bar readback mismatch — no aperture");
++            return None;
++        }
++        match above_alias(pa, size) {
++            Ok(Some((high, len))) => match crate::directmap::map_device(high, len) {
++                Ok(pages) => println!(
++                    "pci: gpu bar{} {high:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)",
++                    shm.bar
++                ),
++                Err(why) => {
++                    println!("virtio-gpu: host memory bar above the 4 GiB alias: {why} — no aperture");
++                    return None;
++                }
++            },
++            Ok(None) => {}
++            Err(why) => {
++                println!("virtio-gpu: host memory bar{} at {pa:#x}: {why} — no aperture", shm.bar);
++                return None;
++            }
++        }
++        let len = shm
++            .length
++            .min(size.saturating_sub(shm.offset))
++            .min(virtio::HOSTMEM_MAP_MAX);
++        let at = pa + shm.offset;
++        if len == 0 || !at.is_multiple_of(4096) {
++            println!("virtio-gpu: the host memory aperture is not a whole page — none");
++            return None;
++        }
++        println!(
++            "virtio-gpu: host memory aperture {len:#x} bytes at pa {at:#x} (bar{}+{:#x})",
++            shm.bar, shm.offset
++        );
++        if len < shm.length {
++            println!(
++                "virtio-gpu: {:#x} of the {:#x}-byte aperture past that is not mapped",
++                shm.length - len, shm.length
++            );
++        }
++        Some((GpuAperture { base: crate::proc::kaddr(at), len: len as usize }, len))
++    });
+     cap_extents_hold(&caps, bar_size)?;
+     let device = caps.device.ok_or("virtio: no device config capability")?;    println!(
+         "pci: gpu caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} device@{:#x}+{:#x} mult {}",
+@@ -2948,7 +3096,7 @@ fn bind_gpu_inner() -> port::Result<()> {
+     // The 2D scanout's DMA pages and the backend.
+     let fb_pages = alloc_gpu_pages((GPU_SCANOUT_WIDTH as usize * GPU_SCANOUT_HEIGHT as usize * 4)
+         .div_ceil(4096))?;
+-    let mut backend = port::virtio::VirtioGpuBackend::new(
++    let mut backend = port::virtio::VirtioGpuBackend::<VolatileMem, GpuDmaPages, GpuAperture>::new(
+         queue,
+         VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize },
+         notify_off,
+@@ -2957,6 +3105,9 @@ fn bind_gpu_inner() -> port::Result<()> {
+         GPU_SCANOUT_WIDTH,
+         GPU_SCANOUT_HEIGHT,
+     );
++    if let Some((mem, len)) = aperture {
++        backend.set_hostmem(mem, len);
++    }
+     match backend.bind_scanout() {
+         Ok(()) => println!(
+             "virtio-gpu: 2D scanout {}x{} bound (resource {})",
+@@ -3698,6 +3849,7 @@ mod tests {
+             isr: t(0x1000, 0x1000),
+             device: Some(t(0x2000, 0x1000)),
+             notify_off_multiplier: 4,
++            shared_memory: None,
+         }
+     }
+ 

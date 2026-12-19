@@ -1,0 +1,55 @@
+diff --git a/gates/gpu/README.md b/gates/gpu/README.md
+index b50761d2..727b8dc7 100644
+--- a/gates/gpu/README.md
++++ b/gates/gpu/README.md
+@@ -72,6 +72,14 @@ bytes intact.  The kernel runs it at every boot check on a Venus device
+ that has an aperture and prints a `FAIL` or a `skipped` line instead; the
+ gate takes only the `ok`.
+ 
++One more, for the readback (plan 14-02, task T3): `devgpu: readback
++selftest ok (…)` is the kernel's own proof of the path a Venus stream's
++pixels take to the display — one host-mappable blob holding two patterns,
++three rectangles of it drawn through the aperture into the 2D scanout
++(`TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH` of each), and each read back
++from the scanout's backing.  It runs at the same boot check, last, and
++leaves its patterns on the display; the gate takes only the `ok`.
++
+ What the leg does not yet carry is the `GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
+ `#G/<ctx>/cmd` (Venus `vkCmdDraw` of three vertices into the bound
+ window resource) whose fence retires and whose pixels appear in the rio
+diff --git a/gates/gpu/gpu-smoke.sh b/gates/gpu/gpu-smoke.sh
+index f14707ba..9bacb9f9 100755
+--- a/gates/gpu/gpu-smoke.sh
++++ b/gates/gpu/gpu-smoke.sh
+@@ -30,9 +30,11 @@
+ # offers bits 0 and 4, not RESOURCE_BLOB, and the kernel keeps the 2D
+ # path.  The script does not fake the leg: with R9_GPU_DEVICE set to the
+ # gl device the same markers are required plus `venus on`, `mode venus`
+-# and the kernel's own proof of the host memory aperture (`devgpu: blob
++# and the kernel's own proofs of the host memory aperture (`devgpu: blob
+ # map selftest ok`: two blobs mapped through the hostmem BAR, one
+-# unmapped and mapped again).
++# unmapped and mapped again) and of the readback (`devgpu: readback
++# selftest ok`: two patterns in one blob, three rectangles of them drawn
++# into the 2D scanout and read back).
+ #
+ # Env:
+ #   R9_ROOT      the checkout (default $PWD)
+@@ -116,10 +118,14 @@ check_capture() {
+     # blob was mapped through the hostmem BAR with RESOURCE_MAP_BLOB,
+     # written and read, unmapped with its range reading clear, and mapped
+     # again with its bytes intact.  A FAIL or a skipped line is not it.
++    # ... and the readback's (plan 14-02, T3): two patterns in one blob,
++    # three rectangles of them drawn into the 2D scanout and read back
++    # from its backing.
+     if [ "$VENUS_OR_2D" = venus ]; then
+-        want="devgpu: blob map selftest ok"
+-        grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
+-        grep -n "devgpu: blob map selftest" "$log" | head -2
++        for want in "devgpu: blob map selftest ok" "devgpu: readback selftest ok"; do
++            grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
++        done
++        grep -n "devgpu: blob map selftest\|devgpu: readback selftest" "$log" | head -4
+     fi
+     if grep -Eiq "panic|unhandled interrupt|kernel fault|device fault" "$log"; then
+         grep -Ein "panic|unhandled interrupt|kernel fault|device fault" "$log" | head -5
