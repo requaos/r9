@@ -2153,7 +2153,7 @@ const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(
 /// the NIC and of the four disks' 64 KiB steps.  The slot holds whichever
 /// BAR the virtio caps name (BAR4 on the software device, BAR2 on the gl
 /// device whose BAR4 is the hostmem region).
-#[cfg(dev_gpu)]
+#[cfg(any(test, dev_gpu))]
 const GPU_BAR_OFFSET: u64 = 16 << 20;
 
 /// The GPU's registers-BAR address in the DTB's 64-bit window.
