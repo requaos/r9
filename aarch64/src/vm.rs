@@ -29,13 +29,14 @@ use port::{
 /// kstack construction runs on any CPU post-SMP; device frames map on
 /// the secondary's bring-up CPU) would interleave the
 /// save/replace-walk/restore and write PTEs into the wrong physical
-/// page.  Rank 25 < PageAlloc (70): `next_mut` allocates the walk's
-/// intermediate table pages while the guard is held; every call site
-/// holds no other lock.  User-pgtype walks stay unlocked: their dance
-/// writes the ACTIVE user table's slot (per-CPU TTBR0).
+/// page.  Rank 65: above every ranked lock below PageAlloc that may allocate
+/// while held (including heap growth, which maps an extent through this
+/// guard), and below PageAlloc (70), whose allocation runs inside the walk
+/// for intermediate table pages.  User-pgtype walks stay unlocked: their
+/// dance writes the ACTIVE user table's slot (per-CPU TTBR0).
 static KERNEL_VM: IrqSpinLock<()> = IrqSpinLock::new("kernel_vm", LockRank::KernelVm, ());
 
-/// Per-CPU flag set while THIS CPU holds `KERNEL_VM` (Rank 25), so
+/// Per-CPU flag set while THIS CPU holds `KERNEL_VM` (Rank 65), so
 /// `pagealloc::allocate_physpage()` delegates to `allocate_physpage_no_evict()`
 /// instead of calling `PAGE_CACHE` (Rank 20) or sleeping under `KERNEL_VM`.
 static IN_KERNEL_VM: [AtomicBool; port::smp::MAX_CPUS] =

@@ -1,7 +1,7 @@
 /// Seed the portable frame allocator from DTB memory. Frame zeroing uses a
 /// reusable kernel alias. Reclaim tries re-readable pages and then anonymous
-/// memory; VM table walks use the non-evicting path to avoid acquiring
-/// PageCache (20) under KernelVm (25).
+/// memory; VM table walks use the non-evicting path so they never take
+/// PageCache or run eviction under KernelVm (65).
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::vm::Entry;

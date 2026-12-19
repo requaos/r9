@@ -541,7 +541,6 @@ pub fn prepare_block() {
 /// | 12 | `DevMid` | lease table and union route cache |
 /// | 14 | `DevNetStack` | devip `STACK` (smoltcp core and device adapter) |
 /// | 20 | `PageCache` | the TPHT image page cache / rmap (MEM-16) |
-/// | 25 | `KernelVm` | aarch64 recursive mappings through kernel root slot 511 |
 /// | 30 | `VmShared` | shared vm state (SHARED_PAGES, RFMEM_FAMILIES, SEM_WAITERS) |
 /// | 40 | `FidShard` | a FidTable shard's AllocMeta |
 /// | 50 | `ProcTable` | the process table and per-proc state |
@@ -549,6 +548,7 @@ pub fn prepare_block() {
 /// | 56 | `SwapIndex` | cold swap index, address spaces and alias counts |
 /// | 57 | `PageOut` | pager state and epoch-quarantined frames |
 /// | 60 | `RunQueue` | one per-cpu run queue; steals try-lock, never nest |
+/// | 65 | `KernelVm` | aarch64 recursive mappings through kernel root slot 511 |
 /// | 70 | `PageAlloc` | the Roaring frame pools |
 /// | 80 | `HeapAlloc` | the global heap — above every lock that may allocate while held |
 /// | 90 | `NetIrq` | IRQ-path net state (INGRESS, NET_WAITERS, PENDING_WAKES) |
@@ -562,8 +562,11 @@ pub fn prepare_block() {
 ///
 /// Roaring upgrades may take `HeapAlloc` (80) under `PageAlloc` (70).
 /// Extent growth releases the heap lock before calling the frame supplier
-/// and skips that call when this CPU holds `PageAlloc`. Ranks above 80 must
-/// not allocate.
+/// and skips that call when this CPU holds `PageAlloc`.  On aarch64 the
+/// supplier maps the new extent through `KernelVm` (65) and its page-table
+/// allocations through `PageAlloc` (70), so `KernelVm` sits above every
+/// ranked lock that may allocate while held and below `PageAlloc`. Ranks
+/// above 80 must not allocate.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockRank {
@@ -571,7 +574,6 @@ pub enum LockRank {
     DevMid = 12,
     DevNetStack = 14,
     PageCache = 20,
-    KernelVm = 25,
     VmShared = 30,
     FidShard = 40,
     ProcTable = 50,
@@ -579,6 +581,7 @@ pub enum LockRank {
     SwapIndex = 56,
     PageOut = 57,
     RunQueue = 60,
+    KernelVm = 65,
     PageAlloc = 70,
     HeapAlloc = 80,
     NetIrq = 90,
@@ -1442,6 +1445,37 @@ mod tests {
         rank_after_release(LockRank::HeapAlloc, "heap_alloc");
         assert_eq!(test_held_lock_count(), 1);
         rank_after_release(LockRank::PageAlloc, "page_alloc");
+        assert_eq!(test_held_lock_count(), 0);
+    }
+
+    /// On aarch64, heap growth while holding any ranked lock below
+    /// PageAlloc takes KernelVm (to map the new extent) and then PageAlloc
+    /// (for the walk's intermediate table pages).  KernelVm must therefore
+    /// rank above all such locks and below PageAlloc; the old rank 25
+    /// panicked when SHARED_PAGES ("rfmem", rank 30) allocated a BTreeMap
+    /// node that grew the heap.
+    #[test]
+    fn kernel_vm_nests_inside_allocating_locks_and_below_page_alloc() {
+        test_hooks::set_cpu_id(44);
+        for rank in [
+            LockRank::PageCache,
+            LockRank::VmShared,
+            LockRank::FidShard,
+            LockRank::ProcTable,
+            LockRank::SwapStore,
+            LockRank::SwapIndex,
+            LockRank::PageOut,
+            LockRank::RunQueue,
+        ] {
+            rank_before_acquire(rank, "allocator_holder");
+            rank_before_acquire(LockRank::KernelVm, "kernel_vm");
+            rank_before_acquire(LockRank::PageAlloc, "page_alloc");
+            rank_after_release(LockRank::PageAlloc, "page_alloc");
+            rank_after_release(LockRank::KernelVm, "kernel_vm");
+            rank_after_release(rank, "allocator_holder");
+        }
+        assert!(LockRank::RunQueue < LockRank::KernelVm);
+        assert!(LockRank::KernelVm < LockRank::PageAlloc);
         assert_eq!(test_held_lock_count(), 0);
     }
 
