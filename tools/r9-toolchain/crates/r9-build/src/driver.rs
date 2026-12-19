@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 use crate::blake3::{self, Hasher};
@@ -75,14 +75,25 @@ impl Default for BuildOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanRole {
+    Primary,
+    R9Library,
+    ProcMacroMetadata,
+    ProcMacroServer,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandPlan {
     pub unit: UnitId,
+    pub role: PlanRole,
     pub program: String,
     pub args: Vec<String>,
     pub response_file: Option<PathBuf>,
     pub output: PathBuf,
     pub rustc_output: PathBuf,
+    pub stdout_capture: Option<PathBuf>,
+    pub archive_dir: Option<PathBuf>,
     pub linker: Option<String>,
 }
 
@@ -328,119 +339,198 @@ pub fn run(options: &BuildOptions) -> Result<BuildReport, BuildError> {
     let mut up_to_date = Vec::new();
     let mut binaries = Vec::new();
 
-    for plan in &plans {
-        let unit = &graph.units[&plan.unit];
+    let mut start = 0;
+    while start < plans.len() {
+        let unit_id = plans[start].unit.clone();
+        let mut end = start + 1;
+        while end < plans.len() && plans[end].unit == unit_id {
+            end += 1;
+        }
+        let steps = &plans[start..end];
+        let unit = &graph.units[&unit_id];
         let fingerprint = compute_fingerprint(
-            &unit.id,
-            plan,
+            &unit_id,
+            steps,
             unit,
             &ws,
-            &plans,
             &records,
             target_arg.as_deref(),
             sysroot.as_deref(),
         )?;
-        let cache_path = cache_dir.join(format!("{}.fingerprint", unit_cache_key(&unit.id)));
-        let forced = options.relink && unit.id.kind == TargetKind::Bin;
+        let cache_path = cache_dir.join(format!("{}.fingerprint", unit_cache_key(&unit_id)));
+        let forced = options.relink && unit_id.kind == TargetKind::Bin;
         if !forced {
             if let Some(record) = load_record(&cache_path) {
-                if record.fingerprint == fingerprint
-                    && record.output == plan.output
-                    && plan.output.is_file()
-                {
-                    let meta = fs::metadata(&plan.output)
-                        .map_err(|e| BuildError(format!("stat {}: {e}", plan.output.display())))?;
-                    if meta.len() == record.output_size {
-                        let digest = blake3::to_hex(&hash_file(&plan.output)?);
-                        if digest == record.output_blake3 {
-                            eprintln!("[r9-build] up-to-date {}", unit.id);
-                            up_to_date.push(unit.id.to_string());
-                            records.insert(
-                                unit.id.clone(),
-                                UnitRecord {
-                                    fingerprint,
-                                    output: plan.output.clone(),
-                                    output_blake3: record.output_blake3,
-                                    output_size: record.output_size,
-                                },
-                            );
-                            continue;
-                        }
-                    }
+                if record.fingerprint == fingerprint && record_matches(&record, steps)? {
+                    eprintln!("[r9-build] up-to-date {}", unit_id);
+                    up_to_date.push(unit_id.to_string());
+                    records.insert(unit_id.clone(), record);
+                    start = end;
+                    continue;
                 }
             }
         }
-        eprintln!("[r9-build] compile {}", unit.id);
-        let actual_args = if let Some(rsp) = &plan.response_file {
-            if let Some(parent) = rsp.parent() {
+        eprintln!("[r9-build] compile {}", unit_id);
+        let mut output_records = Vec::new();
+        for plan in steps {
+            let actual_args = if let Some(rsp) = &plan.response_file {
+                if let Some(parent) = rsp.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        BuildError(format!("cannot create {}: {e}", parent.display()))
+                    })?;
+                }
+                let mut text = String::new();
+                for arg in &plan.args {
+                    text.push_str(arg);
+                    text.push('\n');
+                }
+                fs::write(rsp, text)
+                    .map_err(|e| BuildError(format!("cannot write {}: {e}", rsp.display())))?;
+                vec![format!("@{}", rsp.display())]
+            } else {
+                plan.args.clone()
+            };
+            if let Some(parent) = plan.output.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| BuildError(format!("cannot create {}: {e}", parent.display())))?;
             }
-            let mut text = String::new();
-            for arg in &plan.args {
-                text.push_str(arg);
-                text.push('\n');
+            if let Some(dir) = &plan.archive_dir {
+                if dir.exists() {
+                    fs::remove_dir_all(dir)
+                        .map_err(|e| BuildError(format!("cannot clear {}: {e}", dir.display())))?;
+                }
+                fs::create_dir_all(dir)
+                    .map_err(|e| BuildError(format!("cannot create {}: {e}", dir.display())))?;
             }
-            fs::write(rsp, text)
-                .map_err(|e| BuildError(format!("cannot write {}: {e}", rsp.display())))?;
-            vec![format!("@{}", rsp.display())]
-        } else {
-            plan.args.clone()
-        };
-        if let Some(parent) = plan.output.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| BuildError(format!("cannot create {}: {e}", parent.display())))?;
-        }
-        if options.verbose {
-            eprintln!("+ {}", plan.shell_line());
-        }
-        let status = Command::new(&plan.program)
-            .args(&actual_args)
-            .current_dir(&ws.root_dir)
-            .status()
-            .map_err(|e| BuildError(format!("cannot run {}: {e}", plan.program)))?;
-        if !status.success() {
-            return fail(format!(
-                "rustc failed for {} (exit {}): {}",
-                unit.id,
-                status.code().unwrap_or(1),
-                plan.shell_line()
-            ));
-        }
-        if !plan.rustc_output.is_file() {
-            return fail(format!(
-                "rustc succeeded for {} but did not produce {}",
-                unit.id,
-                plan.rustc_output.display()
-            ));
-        }
-        if plan.rustc_output != plan.output {
-            if plan.output.exists() {
-                let _ = fs::remove_file(&plan.output);
+            if options.verbose {
+                eprintln!("+ {}", plan.shell_line());
             }
-            fs::rename(&plan.rustc_output, &plan.output).map_err(|e| {
-                BuildError(format!(
-                    "cannot move {} to {}: {e}",
-                    plan.rustc_output.display(),
-                    plan.output.display()
-                ))
-            })?;
+            if let Some(capture) = &plan.stdout_capture {
+                let work_dir = std::env::temp_dir();
+                let output = Command::new(&plan.program)
+                    .args(&actual_args)
+                    .current_dir(&work_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .map_err(|e| BuildError(format!("cannot run {}: {e}", plan.program)))?;
+                if !output.status.success() {
+                    let _ = std::io::stderr().write_all(&output.stderr);
+                    return fail(format!(
+                        "rustc failed for {} (exit {}): {}",
+                        unit_id,
+                        output.status.code().unwrap_or(1),
+                        plan.shell_line()
+                    ));
+                }
+                if let Some(parent) = capture.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        BuildError(format!("cannot create {}: {e}", parent.display()))
+                    })?;
+                }
+                if output.stdout.is_empty() {
+                    return fail(format!(
+                        "rustc succeeded for {} but wrote no metadata/capture output: {}",
+                        unit_id,
+                        plan.shell_line()
+                    ));
+                }
+                fs::write(capture, &output.stdout)
+                    .map_err(|e| BuildError(format!("cannot write {}: {e}", capture.display())))?;
+                if !output.stderr.is_empty() {
+                    let _ = std::io::stderr().write_all(&output.stderr);
+                }
+            } else {
+                let status = Command::new(&plan.program)
+                    .args(&actual_args)
+                    .current_dir(&ws.root_dir)
+                    .status()
+                    .map_err(|e| BuildError(format!("cannot run {}: {e}", plan.program)))?;
+                if !status.success() {
+                    return fail(format!(
+                        "rustc failed for {} (exit {}): {}",
+                        unit_id,
+                        status.code().unwrap_or(1),
+                        plan.shell_line()
+                    ));
+                }
+            }
+            if let Some(dir) = &plan.archive_dir {
+                let metadata_path = plan.stdout_capture.as_ref().ok_or_else(|| {
+                    BuildError(format!("internal error: no metadata capture for {unit_id}"))
+                })?;
+                let metadata = fs::read(metadata_path).map_err(|e| {
+                    BuildError(format!("cannot read {}: {e}", metadata_path.display()))
+                })?;
+                let mut objects: Vec<PathBuf> = Vec::new();
+                let entries = fs::read_dir(dir)
+                    .map_err(|e| BuildError(format!("cannot read {}: {e}", dir.display())))?;
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("o") {
+                        objects.push(path);
+                    }
+                }
+                objects.sort();
+                if objects.is_empty() {
+                    return fail(format!(
+                        "rustc succeeded for {unit_id} but emitted no object files in {}",
+                        dir.display()
+                    ));
+                }
+                let mut members: Vec<(String, Vec<u8>)> = vec![("lib.rmeta".to_string(), metadata)];
+                for (index, object) in objects.iter().enumerate() {
+                    let bytes = fs::read(object).map_err(|e| {
+                        BuildError(format!("cannot read {}: {e}", object.display()))
+                    })?;
+                    members.push((format!("obj{index}.o"), bytes));
+                }
+                let borrowed: Vec<(&str, &[u8])> =
+                    members.iter().map(|(name, data)| (name.as_str(), data.as_slice())).collect();
+                crate::archive::write_gnu_archive(&plan.output, &borrowed).map_err(|e| {
+                    BuildError(format!("cannot write {}: {e}", plan.output.display()))
+                })?;
+            } else {
+                if !plan.rustc_output.is_file() {
+                    return fail(format!(
+                        "rustc succeeded for {} but did not produce {}",
+                        unit_id,
+                        plan.rustc_output.display()
+                    ));
+                }
+                if plan.rustc_output != plan.output {
+                    if plan.output.exists() {
+                        let _ = fs::remove_file(&plan.output);
+                    }
+                    fs::rename(&plan.rustc_output, &plan.output).map_err(|e| {
+                        BuildError(format!(
+                            "cannot move {} to {}: {e}",
+                            plan.rustc_output.display(),
+                            plan.output.display()
+                        ))
+                    })?;
+                }
+            }
+            let meta = fs::metadata(&plan.output)
+                .map_err(|e| BuildError(format!("stat {}: {e}", plan.output.display())))?;
+            let digest = blake3::to_hex(&hash_file(&plan.output)?);
+            output_records.push(OutputRecord {
+                path: plan.output.clone(),
+                blake3: digest,
+                size: meta.len(),
+            });
         }
-        let meta = fs::metadata(&plan.output)
-            .map_err(|e| BuildError(format!("stat {}: {e}", plan.output.display())))?;
-        let digest = blake3::to_hex(&hash_file(&plan.output)?);
-        let record = UnitRecord {
-            fingerprint: fingerprint.clone(),
-            output: plan.output.clone(),
-            output_blake3: digest.clone(),
-            output_size: meta.len(),
-        };
-        write_record(&cache_path, &unit.id, &record)?;
-        records.insert(unit.id.clone(), record);
-        compiled.push(unit.id.to_string());
-        if unit.id.kind == TargetKind::Bin {
-            binaries.push(plan.output.clone());
+        let record = UnitRecord { fingerprint, outputs: output_records };
+        write_record(&cache_path, &unit_id, &record)?;
+        records.insert(unit_id.clone(), record);
+        compiled.push(unit_id.to_string());
+        if unit_id.kind == TargetKind::Bin {
+            if let Some(primary) = steps.first() {
+                binaries.push(primary.output.clone());
+            }
         }
+        start = end;
     }
 
     Ok(BuildReport { out_dir, profile_dir, compiled, up_to_date, binaries, plan: plans })
@@ -489,7 +579,7 @@ fn compute_outputs(
             TargetKind::Lib => deps_dir.join(format!("lib{}.rlib", unit.target.crate_name)),
             TargetKind::ProcMacro => {
                 if is_r9 {
-                    proc_macro_dir.join(&unit.target.crate_name)
+                    proc_macro_dir.join(format!("{}.rmeta", unit.target.crate_name))
                 } else {
                     deps_dir.join(host_dylib_name(&unit.target.crate_name))
                 }
@@ -545,68 +635,17 @@ fn build_plans(
         let pkg = &ws.packages[&unit.package_id];
         let output = outputs[unit_id].clone();
         let r9_proc_macro = cfg.is_r9 && unit.id.kind == TargetKind::ProcMacro;
-        let mut args: Vec<String> = Vec::new();
-        args.push("--crate-name".to_string());
-        args.push(unit.target.crate_name.clone());
-        let edition = cfg.edition.map(str::to_string).unwrap_or_else(|| pkg.edition().to_string());
-        args.push("--edition".to_string());
-        args.push(edition);
-        let crate_type = match unit.id.kind {
-            TargetKind::Lib => "rlib",
-            TargetKind::ProcMacro => {
-                if r9_proc_macro {
-                    "bin"
-                } else {
-                    "proc-macro"
-                }
-            }
-            TargetKind::Bin => "bin",
-        };
-        args.push("--crate-type".to_string());
-        args.push(crate_type.to_string());
-        args.push("--emit=dep-info,link".to_string());
-        if let Some(target) = cfg.target {
-            args.push("--target".to_string());
-            args.push(target.to_string());
-        }
-        if let Some(sysroot) = cfg.sysroot {
-            args.push("--sysroot".to_string());
-            args.push(sysroot.display().to_string());
-        }
-        for flag in cfg.profile_flags {
-            if !r9_proc_macro
-                && unit.id.kind == TargetKind::ProcMacro
-                && flag.starts_with("-Cpanic=")
-            {
-                continue;
-            }
-            args.push(flag.clone());
-        }
-        if r9_proc_macro {
-            args.push("--cfg".to_string());
-            args.push("r9_procmacro_srv".to_string());
-        }
-        for cfg_value in cfg.cfgs {
-            args.push("--cfg".to_string());
-            args.push(cfg_value.clone());
-        }
-        for feature in &unit.features {
-            args.push("--cfg".to_string());
-            args.push(format!("feature=\"{feature}\""));
-        }
-        let mut externs: Vec<(String, PathBuf, bool)> = Vec::new();
+
+        let mut externs: Vec<(String, PathBuf)> = Vec::new();
         for (key, dep) in &pkg.dependencies {
             if !features.dependency_active(&unit.package_id, key, dep.optional) {
                 continue;
             }
-            if let Some((extern_name, dep_unit, dep_target)) =
-                extern_for_dep(ws, &unit.package_id, key, dep)
-            {
+            if let Some((extern_name, dep_unit)) = extern_for_dep(ws, &unit.package_id, key, dep) {
                 let dep_path = outputs.get(&dep_unit).ok_or_else(|| {
                     BuildError(format!("internal error: no output path for dependency {dep_unit}"))
                 })?;
-                let is_static_proc_macro = cfg.is_r9 && dep_target == TargetKind::ProcMacro;
-                externs.push((extern_name, dep_path.clone(), is_static_proc_macro));
+                externs.push((extern_name, dep_path.clone()));
             }
         }
         if unit.id.kind == TargetKind::Bin {
@@ -618,77 +657,209 @@ fn build_plans(
                         name: lib.name.clone(),
                     };
                     if let Some(lib_path) = outputs.get(&own_unit) {
-                        externs.push((lib.name.clone(), lib_path.clone(), false));
+                        externs.push((lib.name.clone(), lib_path.clone()));
                     }
                 }
             }
         }
         externs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (extern_name, dep_path, is_static_proc_macro) in externs {
-            args.push("--extern".to_string());
-            args.push(format!("{extern_name}={}", dep_path.display()));
-            if is_static_proc_macro {
-                // Static out-of-process proc-macro server binary protocol.
-                args.push("-Z".to_string());
-                args.push(format!("r9-proc-macro-srv={extern_name}={}", dep_path.display()));
+
+        let make_plan = |role: PlanRole,
+                         crate_type: &str,
+                         emit: &str,
+                         srv_cfg: bool,
+                         link_step: bool,
+                         out_dir: &Path,
+                         output: PathBuf,
+                         rustc_output: PathBuf,
+                         rsp_suffix: &str|
+         -> CommandPlan {
+            let mut args: Vec<String> = Vec::new();
+            args.push("--crate-name".to_string());
+            args.push(unit.target.crate_name.clone());
+            args.push("--edition".to_string());
+            args.push(cfg.edition.map(str::to_string).unwrap_or_else(|| pkg.edition().to_string()));
+            args.push("--crate-type".to_string());
+            args.push(crate_type.to_string());
+            args.push(format!("--emit={emit}"));
+            if let Some(target) = cfg.target {
+                args.push("--target".to_string());
+                args.push(target.to_string());
+            }
+            if let Some(sysroot) = cfg.sysroot {
+                args.push("--sysroot".to_string());
+                args.push(sysroot.display().to_string());
+            }
+            for flag in cfg.profile_flags {
+                if unit.id.kind == TargetKind::ProcMacro
+                    && role != PlanRole::ProcMacroServer
+                    && flag.starts_with("-Cpanic=")
+                {
+                    continue;
+                }
+                args.push(flag.clone());
+            }
+            if srv_cfg {
+                args.push("--cfg".to_string());
+                args.push("r9_procmacro_srv".to_string());
+            }
+            for cfg_value in cfg.cfgs {
+                args.push("--cfg".to_string());
+                args.push(cfg_value.clone());
+            }
+            for feature in &unit.features {
+                args.push("--cfg".to_string());
+                args.push(format!("feature=\"{feature}\""));
+            }
+            for (extern_name, dep_path) in &externs {
+                args.push("--extern".to_string());
+                args.push(format!("{extern_name}={}", dep_path.display()));
+            }
+            args.push("-L".to_string());
+            args.push(format!("dependency={}", cfg.deps_dir.display()));
+            if link_step {
+                args.extend(cfg.linker_flags.iter().cloned());
+            }
+            if !pkg.is_workspace_member {
+                args.push("--cap-lints".to_string());
+                args.push("allow".to_string());
+            }
+            args.push("--out-dir".to_string());
+            args.push(out_dir.display().to_string());
+            args.push(unit.target.path.display().to_string());
+
+            let rsp_name = format!(
+                "{}-{}-{}-{}-{}.rsp",
+                sanitize(&unit.package_id.name),
+                sanitize(&unit.package_id.version),
+                sanitize(rsp_suffix),
+                unit.id.kind.label(),
+                sanitize(&unit.target.crate_name)
+            );
+            let rsp_path = cfg.rsp_dir.join(rsp_name);
+            let total_bytes: usize = args.iter().map(|a| a.len() + 1).sum();
+            let use_rsp = cfg.force_response_file
+                || args.len() >= cfg.response_threshold
+                || total_bytes > 8192;
+            let linker = if link_step {
+                cfg.linker
+                    .map(str::to_string)
+                    .or_else(|| if cfg.is_r9 { Some("rust-lld".to_string()) } else { None })
+            } else {
+                None
+            };
+            CommandPlan {
+                unit: unit_id.clone(),
+                role,
+                program: cfg.rustc.to_string(),
+                args,
+                response_file: if use_rsp { Some(rsp_path) } else { None },
+                output,
+                rustc_output,
+                stdout_capture: None,
+                archive_dir: None,
+                linker,
+            }
+        };
+
+        match (unit.id.kind, r9_proc_macro) {
+            (TargetKind::Lib, _) if cfg.is_r9 => {
+                let crate_name = &unit.target.crate_name;
+                let obj_dir = cfg
+                    .deps_dir
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| cfg.deps_dir.to_path_buf())
+                    .join("obj")
+                    .join(crate_name);
+                let mut plan = make_plan(
+                    PlanRole::R9Library,
+                    "rlib",
+                    "metadata=-,obj",
+                    false,
+                    false,
+                    &obj_dir,
+                    output.clone(),
+                    output,
+                    "lib",
+                );
+                plan.stdout_capture = Some(obj_dir.join("lib.rmeta"));
+                plan.archive_dir = Some(obj_dir);
+                plans.push(plan);
+            }
+            (TargetKind::Lib, _) => {
+                plans.push(make_plan(
+                    PlanRole::Primary,
+                    "rlib",
+                    "dep-info,link",
+                    false,
+                    false,
+                    cfg.deps_dir,
+                    output.clone(),
+                    output,
+                    "lib",
+                ));
+            }
+            (TargetKind::ProcMacro, false) => {
+                plans.push(make_plan(
+                    PlanRole::Primary,
+                    "proc-macro",
+                    "dep-info,link",
+                    false,
+                    true,
+                    cfg.deps_dir,
+                    output.clone(),
+                    output,
+                    "pm",
+                ));
+            }
+            (TargetKind::ProcMacro, true) => {
+                let crate_name = &unit.target.crate_name;
+                let pm_dir = proc_macro_out_dir(&output);
+                let meta_output = output.clone();
+                let mut meta_plan = make_plan(
+                    PlanRole::ProcMacroMetadata,
+                    "proc-macro",
+                    "metadata=-",
+                    false,
+                    false,
+                    &pm_dir,
+                    meta_output.clone(),
+                    meta_output.clone(),
+                    "pm-meta",
+                );
+                meta_plan.stdout_capture = Some(meta_output);
+                plans.push(meta_plan);
+                let srv_output = pm_dir.join(format!("{crate_name}.r9pm"));
+                let srv_rustc = pm_dir.join(crate_name);
+                plans.push(make_plan(
+                    PlanRole::ProcMacroServer,
+                    "bin",
+                    "dep-info,link",
+                    true,
+                    true,
+                    &pm_dir,
+                    srv_output,
+                    srv_rustc,
+                    "pm-srv",
+                ));
+            }
+            (TargetKind::Bin, _) => {
+                let dir = output.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+                let rustc_output = dir.join(&unit.target.crate_name);
+                plans.push(make_plan(
+                    PlanRole::Primary,
+                    "bin",
+                    "dep-info,link",
+                    false,
+                    true,
+                    &dir,
+                    output,
+                    rustc_output,
+                    "bin",
+                ));
             }
         }
-        args.push("-L".to_string());
-        args.push(format!("dependency={}", cfg.deps_dir.display()));
-        let links =
-            matches!(unit.id.kind, TargetKind::Bin) || unit.id.kind == TargetKind::ProcMacro;
-        if links {
-            args.extend(cfg.linker_flags.iter().cloned());
-        }
-        if !pkg.is_workspace_member {
-            args.push("--cap-lints".to_string());
-            args.push("allow".to_string());
-        }
-        let rustc_output = if matches!(unit.id.kind, TargetKind::Lib)
-            || (unit.id.kind == TargetKind::ProcMacro && !r9_proc_macro)
-        {
-            args.push("--out-dir".to_string());
-            args.push(cfg.deps_dir.display().to_string());
-            output.clone()
-        } else {
-            args.push("--out-dir".to_string());
-            let dir = if unit.id.kind == TargetKind::ProcMacro {
-                proc_macro_out_dir(&output)
-            } else {
-                output.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-            };
-            args.push(dir.display().to_string());
-            dir.join(&unit.target.crate_name)
-        };
-        args.push(unit.target.path.display().to_string());
-
-        let rsp_name = format!(
-            "{}-{}-{}-{}.rsp",
-            sanitize(&unit.package_id.name),
-            sanitize(&unit.package_id.version),
-            unit.id.kind.label(),
-            sanitize(&unit.target.crate_name)
-        );
-        let rsp_path = cfg.rsp_dir.join(rsp_name);
-        let total_bytes: usize = args.iter().map(|a| a.len() + 1).sum();
-        let use_rsp =
-            cfg.force_response_file || args.len() >= cfg.response_threshold || total_bytes > 8192;
-        let linker = if links {
-            cfg.linker
-                .map(str::to_string)
-                .or_else(|| if cfg.is_r9 { Some("rust-lld".to_string()) } else { None })
-        } else {
-            None
-        };
-        plans.push(CommandPlan {
-            unit: unit_id.clone(),
-            program: cfg.rustc.to_string(),
-            args,
-            response_file: if use_rsp { Some(rsp_path) } else { None },
-            output,
-            rustc_output,
-            linker,
-        });
     }
     Ok(plans)
 }
@@ -698,7 +869,7 @@ fn extern_for_dep(
     package_id: &PackageId,
     key: &str,
     dep: &crate::manifest::ResolvedDependency,
-) -> Option<(String, UnitId, TargetKind)> {
+) -> Option<(String, UnitId)> {
     let dep_pkg = ws.packages.get(&dep.package_id);
     let lib = match dep_pkg.and_then(Package::lib_target) {
         Some(lib) => lib,
@@ -710,7 +881,6 @@ fn extern_for_dep(
                     kind: TargetKind::Lib,
                     name: normalize_extern(key),
                 },
-                TargetKind::Lib,
             ));
         }
     };
@@ -719,7 +889,6 @@ fn extern_for_dep(
     Some((
         extern_name,
         UnitId { package: dep.package_id.clone(), kind: lib.kind, name: lib.name.clone() },
-        lib.kind,
     ))
 }
 
@@ -768,6 +937,9 @@ fn linker_flags(
         flags.push(format!("-Clinker={linker}"));
     }
     if let Some(flavor) = flavor {
+        if flavor.contains("lld") {
+            flags.push("-Zunstable-options".to_string());
+        }
         flags.push(format!("-Clinker-flavor={flavor}"));
     }
     if is_r9 {
@@ -797,24 +969,58 @@ fn print_plan(
     println!("# profile: {profile}");
     println!("# out-dir: {}", out_dir.display());
     println!("# cache-dir: {}", cache_dir.display());
-    for (index, plan) in plans.iter().enumerate() {
-        println!("[{}/{}] {}", index + 1, plans.len(), plan.unit);
-        if let Some(linker) = &plan.linker {
-            println!("#   linker: {linker} -flavor gnu");
-        }
-        if let Some(rsp) = &plan.response_file {
-            println!(
-                "+ {} @{}",
-                shell_quote(&plan.program),
-                shell_quote(&rsp.display().to_string())
-            );
-            println!("#   response file {} ({} args):", rsp.display(), plan.args.len());
-            for arg in &plan.args {
-                println!("#     {arg}");
+    let unit_count = {
+        let mut count = 0;
+        let mut index = 0;
+        while index < plans.len() {
+            count += 1;
+            let unit = &plans[index].unit;
+            index += 1;
+            while index < plans.len() && &plans[index].unit == unit {
+                index += 1;
             }
-        } else {
-            println!("+ {}", plan.shell_line());
         }
+        count
+    };
+    let mut index = 0;
+    let mut unit_index = 0;
+    while index < plans.len() {
+        let unit = &plans[index].unit;
+        let mut end = index + 1;
+        while end < plans.len() && &plans[end].unit == unit {
+            end += 1;
+        }
+        unit_index += 1;
+        println!("[{unit_index}/{unit_count}] {unit}");
+        for plan in &plans[index..end] {
+            let role = match plan.role {
+                PlanRole::Primary => None,
+                PlanRole::R9Library => Some("r9 library metadata + objects -> archive"),
+                PlanRole::ProcMacroMetadata => Some("proc-macro metadata"),
+                PlanRole::ProcMacroServer => Some("proc-macro static server"),
+            };
+            if let Some(role) = role {
+                println!("#   step: {role}");
+            }
+            println!("#   output: {}", plan.output.display());
+            if let Some(linker) = &plan.linker {
+                println!("#   linker: {linker} -flavor gnu");
+            }
+            if let Some(rsp) = &plan.response_file {
+                println!(
+                    "+ {} @{}",
+                    shell_quote(&plan.program),
+                    shell_quote(&rsp.display().to_string())
+                );
+                println!("#   response file {} ({} args):", rsp.display(), plan.args.len());
+                for arg in &plan.args {
+                    println!("#     {arg}");
+                }
+            } else {
+                println!("+ {}", plan.shell_line());
+            }
+        }
+        index = end;
     }
 }
 
@@ -950,35 +1156,72 @@ fn unit_cache_key(id: &UnitId) -> String {
 }
 
 #[derive(Debug, Clone)]
+struct OutputRecord {
+    path: PathBuf,
+    blake3: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
 struct UnitRecord {
     fingerprint: String,
-    output: PathBuf,
-    output_blake3: String,
-    output_size: u64,
+    outputs: Vec<OutputRecord>,
+}
+
+fn record_matches(record: &UnitRecord, steps: &[CommandPlan]) -> Result<bool, BuildError> {
+    if record.outputs.len() != steps.len() {
+        return Ok(false);
+    }
+    for (step, output) in steps.iter().zip(record.outputs.iter()) {
+        if output.path != step.output || !step.output.is_file() {
+            return Ok(false);
+        }
+        let meta = fs::metadata(&step.output)
+            .map_err(|e| BuildError(format!("stat {}: {e}", step.output.display())))?;
+        if meta.len() != output.size {
+            return Ok(false);
+        }
+        let digest = blake3::to_hex(&hash_file(&step.output)?);
+        if digest != output.blake3 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn load_record(path: &Path) -> Option<UnitRecord> {
     let text = fs::read_to_string(path).ok()?;
     let mut fingerprint = None;
-    let mut output = None;
-    let mut output_blake3 = None;
-    let mut output_size = None;
+    let mut outputs: Vec<OutputRecord> = Vec::new();
+    let mut pending_path: Option<PathBuf> = None;
+    let mut pending_blake3: Option<String> = None;
+    let mut pending_size: Option<u64> = None;
     for line in text.lines() {
         let (key, value) = line.split_once('=')?;
         match key {
             "fingerprint" => fingerprint = Some(value.to_string()),
-            "output" => output = Some(PathBuf::from(value)),
-            "output_blake3" => output_blake3 = Some(value.to_string()),
-            "output_size" => output_size = value.parse::<u64>().ok(),
+            "output" => {
+                if let (Some(path), Some(blake3), Some(size)) =
+                    (pending_path.take(), pending_blake3.take(), pending_size.take())
+                {
+                    outputs.push(OutputRecord { path, blake3, size });
+                }
+                pending_path = Some(PathBuf::from(value));
+            }
+            "output_blake3" => pending_blake3 = Some(value.to_string()),
+            "output_size" => pending_size = value.parse::<u64>().ok(),
             _ => {}
         }
     }
-    Some(UnitRecord {
-        fingerprint: fingerprint?,
-        output: output?,
-        output_blake3: output_blake3?,
-        output_size: output_size?,
-    })
+    if let (Some(path), Some(blake3), Some(size)) =
+        (pending_path.take(), pending_blake3.take(), pending_size.take())
+    {
+        outputs.push(OutputRecord { path, blake3, size });
+    }
+    if outputs.is_empty() {
+        return None;
+    }
+    Some(UnitRecord { fingerprint: fingerprint?, outputs })
 }
 
 fn write_record(path: &Path, unit: &UnitId, record: &UnitRecord) -> Result<(), BuildError> {
@@ -986,14 +1229,15 @@ fn write_record(path: &Path, unit: &UnitId, record: &UnitRecord) -> Result<(), B
         fs::create_dir_all(parent)
             .map_err(|e| BuildError(format!("cannot create {}: {e}", parent.display())))?;
     }
-    let text = format!(
-        "version=1\nunit={}\nfingerprint={}\noutput={}\noutput_blake3={}\noutput_size={}\n",
-        unit,
-        record.fingerprint,
-        record.output.display(),
-        record.output_blake3,
-        record.output_size
-    );
+    let mut text = format!("version=2\nunit={}\nfingerprint={}\n", unit, record.fingerprint);
+    for output in &record.outputs {
+        text.push_str(&format!(
+            "output={}\noutput_blake3={}\noutput_size={}\n",
+            output.path.display(),
+            output.blake3,
+            output.size
+        ));
+    }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, text)
         .map_err(|e| BuildError(format!("cannot write {}: {e}", tmp.display())))?;
@@ -1002,26 +1246,28 @@ fn write_record(path: &Path, unit: &UnitId, record: &UnitRecord) -> Result<(), B
 
 fn compute_fingerprint(
     unit_id: &UnitId,
-    plan: &CommandPlan,
+    steps: &[CommandPlan],
     unit: &BuildUnit,
     ws: &WorkspaceLoad,
-    plans: &[CommandPlan],
     records: &BTreeMap<UnitId, UnitRecord>,
     target: Option<&str>,
     sysroot: Option<&Path>,
 ) -> Result<String, BuildError> {
     let pkg = &ws.packages[&unit.package_id];
     let mut hasher = Hasher::new();
-    feed_str(&mut hasher, "r9-build-fingerprint-v1");
+    feed_str(&mut hasher, "r9-build-fingerprint-v2");
     feed_str(&mut hasher, &unit.id.to_string());
-    feed_str(&mut hasher, &plan.program);
-    feed_str(&mut hasher, &plan.output.display().to_string());
     feed_str(&mut hasher, target.unwrap_or("host"));
     if let Some(sysroot) = sysroot {
         feed_str(&mut hasher, &sysroot.display().to_string());
     }
-    for arg in &plan.args {
-        feed_str(&mut hasher, arg);
+    for plan in steps {
+        feed_str(&mut hasher, "step");
+        feed_str(&mut hasher, &plan.program);
+        feed_str(&mut hasher, &plan.output.display().to_string());
+        for arg in &plan.args {
+            feed_str(&mut hasher, arg);
+        }
     }
     feed_source_tree(&mut hasher, &pkg.dir)?;
     feed_file_meta(&mut hasher, "root-manifest", &ws.root_manifest_path)?;
@@ -1045,10 +1291,12 @@ fn compute_fingerprint(
         feed_str(&mut hasher, "dep");
         feed_str(&mut hasher, &dep.to_string());
         feed_str(&mut hasher, &record.fingerprint);
-        feed_str(&mut hasher, &record.output_blake3);
-        feed_u64(&mut hasher, record.output_size);
+        for output in &record.outputs {
+            feed_str(&mut hasher, &output.path.display().to_string());
+            feed_str(&mut hasher, &output.blake3);
+            feed_u64(&mut hasher, output.size);
+        }
     }
-    let _ = plans;
     Ok(hasher.finalize_hex())
 }
 
