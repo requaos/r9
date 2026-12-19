@@ -137,4 +137,30 @@ typedef uint64_t uint_least64_t;
 #define UINTMAX_C(c) c ## UL
 #endif
 
+/* C23 width macros. */
+#define INT8_WIDTH 8
+#define UINT8_WIDTH 8
+#define INT16_WIDTH 16
+#define UINT16_WIDTH 16
+#define INT32_WIDTH 32
+#define UINT32_WIDTH 32
+#define INT64_WIDTH 64
+#define UINT64_WIDTH 64
+#define INTPTR_WIDTH 64
+#define UINTPTR_WIDTH 64
+#define SIZE_WIDTH 64
+#define PTRDIFF_WIDTH 64
+#define INTMAX_WIDTH 64
+#define UINTMAX_WIDTH 64
+#define SIG_ATOMIC_WIDTH 32
+#define WCHAR_WIDTH 32
+#define WINT_WIDTH 32
+#ifndef BITINT_MAXWIDTH
+#ifdef __BITINT_MAXWIDTH__
+#define BITINT_MAXWIDTH __BITINT_MAXWIDTH__
+#else
+#define BITINT_MAXWIDTH 128
+#endif
+#endif
+
 #endif

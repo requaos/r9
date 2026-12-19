@@ -74,4 +74,11 @@ typedef long double float_t;
 typedef long double double_t;
 #endif
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+typedef typeof(nullptr) nullptr_t;
+#ifndef unreachable
+#define unreachable() __builtin_unreachable()
+#endif
+#endif
+
 #endif /* __STDDEF_H */

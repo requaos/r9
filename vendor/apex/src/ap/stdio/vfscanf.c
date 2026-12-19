@@ -132,38 +132,72 @@ int vfscanf(FILE *restrict f, const char *restrict fmt, va_list ap)
 		}
 
 		size = SIZE_def;
-		switch (*p++) {
-		case 'h':
-			if (*p == 'h') p++, size = SIZE_hh;
-			else size = SIZE_h;
-			break;
-		case 'l':
-			if (*p == 'l') p++, size = SIZE_ll;
-			else size = SIZE_l;
-			break;
-		case 'j':
-			size = SIZE_ll;
-			break;
-		case 'z':
-		case 't':
-			size = SIZE_l;
-			break;
-		case 'L':
-			size = SIZE_L;
-			break;
-		case 'd': case 'i': case 'o': case 'u': case 'x':
-		case 'a': case 'e': case 'f': case 'g':
-		case 'A': case 'E': case 'F': case 'G': case 'X':
-		case 's': case 'c': case '[':
-		case 'S': case 'C':
-		case 'p': case 'n':
-			p--;
-			break;
-		default:
-			goto fmt_fail;
+		{
+			int wfixed = 0;
+			if (*p == 'w') {
+				int fast = 0;
+				wfixed = 1;
+				p++;
+				if (*p == 'f') { fast = 1; p++; }
+				if (*p == '8' && (p[1] < '0' || p[1] > '9')) {
+					size = SIZE_hh;
+					p++;
+				} else if (p[0] == '1' && p[1] == '6') {
+					size = fast ? SIZE_def : SIZE_h;
+					p += 2;
+				} else if (p[0] == '3' && p[1] == '2') {
+					size = SIZE_def;
+					p += 2;
+				} else if (p[0] == '6' && p[1] == '4') {
+					size = SIZE_ll;
+					p += 2;
+				} else {
+					goto fmt_fail;
+				}
+			} else {
+				switch (*p++) {
+				case 'h':
+					if (*p == 'h') p++, size = SIZE_hh;
+					else size = SIZE_h;
+					break;
+				case 'l':
+					if (*p == 'l') p++, size = SIZE_ll;
+					else size = SIZE_l;
+					break;
+				case 'j':
+					size = SIZE_ll;
+					break;
+				case 'z':
+				case 't':
+					size = SIZE_l;
+					break;
+				case 'L':
+					size = SIZE_L;
+					break;
+				case 'd': case 'i': case 'o': case 'u': case 'x':
+				case 'b': case 'B':
+				case 'a': case 'e': case 'f': case 'g':
+				case 'A': case 'E': case 'F': case 'G': case 'X':
+				case 's': case 'c': case '[':
+				case 'S': case 'C':
+				case 'p': case 'n':
+					p--;
+					break;
+				default:
+					goto fmt_fail;
+				}
+			}
+			t = *p;
+			if (wfixed) {
+				switch (t) {
+				case 'd': case 'i': case 'o': case 'u': case 'x':
+				case 'X': case 'b': case 'B': case 'n':
+					break;
+				default:
+					goto fmt_fail;
+				}
+			}
 		}
-
-		t = *p;
 
 		/* C or S */
 		if ((t&0x2f) == 3) {
@@ -286,6 +320,10 @@ int vfscanf(FILE *restrict f, const char *restrict fmt, va_list ap)
 			goto int_common;
 		case 'o':
 			base = 8;
+			goto int_common;
+		case 'b':
+		case 'B':
+			base = 2;
 			goto int_common;
 		case 'd':
 		case 'u':

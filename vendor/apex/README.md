@@ -134,9 +134,21 @@ here — there are zero silent forks.
   APEX's musl `__floatscan` engine (upstream ships only the wide
   `wcstod.c` scanners; libc++'s `std::sto{f,d,ld}` needs the narrow
   entry points).
+* `runtime/apex_r9_c23.c` — the additive ISO C23 libc surface:
+  `memset_explicit` (volatile stores plus a compiler barrier),
+  `memccpy`, `free_sized`/`free_aligned_sized` over `free`, `memalignment`,
+  `timespec_get`/`timespec_getres` over the existing
+  `clock_gettime`/`clock_getres` wrappers, and a pure-C UTC `timegm` over
+  calendar arithmetic.  No new syscall and no `mmap` path is added.
 * `include/unwind.h` — minimal Itanium `_Unwind_Exception`/reason-code
   declarations so libc++abi's no-exceptions translation units typecheck
   without a linked unwinder.
+* `include/stdckdint.h` — ISO C23 checked integer arithmetic
+  (`ckd_add`/`ckd_sub`/`ckd_mul`) over Clang's `__builtin_*_overflow`.
+* `include/stdbit.h` — ISO C23 bit and byte utilities: endianness macros,
+  the typed `_uc`/`_us`/`_ui`/`_ul`/`_ull` families and `_Generic`
+  dispatchers, with explicit zero-input guards before Clang's
+  `__builtin_clz`/`__builtin_ctz`/`__builtin_popcount` builtins.
 * `amd64/include/cpuid.h` — minimal x86 `cpuid` inline helpers for
   compiler-rt builtins (`cpu_model/x86.c`) under `-nostdinc`.
 * `runtime/compiler_rt/` — the compiler-rt 21.1.8 soft-float
@@ -156,6 +168,9 @@ here — there are zero silent forks.
 * `tests/apex_cpp_smoke.cpp` — classes, templates, `new`/`delete`, a
   virtual call, RAII destructors, and `strlen`/`memcpy`, built with
   `-fno-exceptions -fno-rtti`.
+* `tests/apex_c23_smoke.c` — C23 language, `<stdckdint.h>`, `<stdbit.h>`
+  and C23 libc smoke built with `clang -std=c23 -Werror=strict-prototypes`
+  for both targets; `tests/apex_c23_embed.txt` is its `#embed` fixture.
 * `tests/apex_cxx17_smoke.cpp` — C++17 STL smoke (`std::vector`,
   `std::string`, `std::unordered_map`, `std::sort`, `std::unique_ptr`,
   aligned `new`, `posix_memalign`) linked against `libc++.a` +
@@ -178,16 +193,27 @@ The LLVM Support floor requires a handful of declarations and
 constants in upstream headers.  These are the only edited upstream
 files; each edit is additive:
 
-* `Makefile` — compiles the new `runtime/apex_r9_posix.c` and
-  `runtime/apex_r9_strtod.c` members.
-* `include/time.h` — `CLOCK_*` IDs, `clock_gettime`, `clock_getres`.
+* `Makefile` — compiles the new `runtime/apex_r9_posix.c`,
+  `runtime/apex_r9_strtod.c` and `runtime/apex_r9_c23.c` members, and
+  builds/checks `apex_c23_smoke.elf` with `clang -std=c23` on both
+  architectures.
+* `include/time.h` — `CLOCK_*` IDs, `clock_gettime`, `clock_getres`,
+  `TIME_UTC`/`TIME_MONOTONIC`, `timespec_get`, `timespec_getres`, `timegm`.
 * `include/unistd.h` — `_SC_PAGESIZE`/`_SC_PAGE_SIZE`,
   `_SC_NPROCESSORS_{ONLN,CONF}`, `_SC_PHYS_PAGES`, `_SC_AVPHYS_PAGES`,
   `_SC_GETPW_R_SIZE_MAX`, `_SC_IOV_MAX`, `getpagesize`.
 * `include/stddef.h` — `max_align_t` and `__builtin_offsetof` for C++17
-  constant-expression `offsetof`.
+  constant-expression `offsetof`; C23 `nullptr_t` and `unreachable()`.
+* `include/stdbool.h` — C23 keyword guard: `bool`/`true`/`false` and
+  `__bool_true_false_are_defined` are macros only before C23 and outside
+  C++.
+* `include/assert.h` — C23 keyword guard: `static_assert` is a macro only
+  before C23 and outside C++.
+* `include/limits.h` — C23 scalar width macros (`BOOL_WIDTH` through
+  `ULLONG_WIDTH`, `BITINT_MAXWIDTH`).
 * `include/stdint.h` — `int_fast16_t`/`int_fast32_t` and
-  `uint_fast16_t`/`uint_fast32_t`.
+  `uint_fast16_t`/`uint_fast32_t`; C23 width macros (`INT8_WIDTH` through
+  `UINTMAX_WIDTH`, `SIZE_WIDTH`, `PTRDIFF_WIDTH`, `BITINT_MAXWIDTH`).
 * `include/inttypes.h` — the `PRI*` format macros (`PRIu64`/`PRIx32`/…)
   LLVM Support uses.
 * `include/stdint.h` — `INT64_MIN/MAX`, `UINT64_MAX` and
@@ -204,7 +230,10 @@ files; each edit is additive:
 * `include/ctype.h`, `include/string.h`, `include/time.h` —
   `tolower_l`/`toupper_l`, `strcoll_l`/`strxfrm_l`, `strftime_l`.
 * `include/signal.h` — POSIX `sa_handler` is `void (*)(int)` (including
-  `SIG_DFL`/`SIG_ERR`/`SIG_IGN`).
+  `SIG_DFL`/`SIG_ERR`/`SIG_IGN`); `signal` has the strict
+  `void (*signal(int, void (*)(int)))(int)` prototype for C23.
+* `src/ap/plan9/signal.c` — matches the strict `signal` prototype and
+  casts at the internal three-argument Plan 9 handler boundary.
 * `include/setjmp.h` — 24-word `jmp_buf`/`sigjmp_buf`, `returns_twice`
   and `noreturn` attributes.
 * `include/stdio.h` — `remove` declared as a function under `__cplusplus`
@@ -212,8 +241,10 @@ files; each edit is additive:
   libc++'s `std::ranges::remove` CPO.
 * `include/stdlib.h` — `realpath`, `posix_memalign`, `aligned_alloc`,
   `_Exit`, `quick_exit`, `lldiv_t`/`llabs`/`lldiv`, and
-  `strtof`/`strtold`.
-* `include/string.h` — `strsignal` declaration.
+  `strtof`/`strtold`; C23 `free_sized`, `free_aligned_sized`,
+  `memalignment`.
+* `include/string.h` — `strsignal` declaration; C23 `memset_explicit`
+  declaration and the standard `const` `memccpy` parameter type.
 * `include/unistd.h` also declares `fchown`.
 * `include/sys/stat.h` — `S_ISLNK` under `_BSD_EXTENSION` (matching
   `S_IFLNK`) and `fchmod` declaration, needed by LLVM's `Path.inc`.
@@ -229,7 +260,15 @@ files; each edit is additive:
 * `runtime/apex_r9_posix.c` — `quick_exit`, `llabs`/`lldiv`, math,
   locale and `usleep`/`getsid` wrappers.
 * `runtime/apex_r9_runtime.c` — Plan 9 compat shims needed by APEX/libc++
-  (`_finishing`, `_sessleader`, `_finish`, `_ultoa`, `_notetramp`).
+  (`_finishing`, `_sessleader`, `_finish`, `_ultoa`, `_notetramp`);
+  `strtol`/`strtoul`/`strtoll`/`strtoull` accept C23 `0b`/`0B` prefixes
+  when `base == 0` or `base == 2`.
+* `src/ap/stdio/vfprintf.c` — C23 `%b`/`%B` binary formatting and the
+  `%wN`/`%wfN` fixed-width length modifiers.
+* `src/ap/stdio/vfscanf.c` — C23 `%b`/`%B` binary scanning and the
+  `%wN`/`%wfN` fixed-width length modifiers.
+* `src/ap/stdlib/intscan.c` — accepts C23 `0b`/`0B` prefixes for base 0
+  and base 2, so `vfscanf` `%b` and `%i` see them too.
 * `runtime/crt0_aarch64.S`, `runtime/crt0_x86_64.S`,
   `ld/aarch64-r9-user.ld`, `ld/x86_64-r9-user.ld` — call `.init_array`
   constructors before `main` and keep `.init_array` in `.data`
@@ -237,8 +276,10 @@ files; each edit is additive:
   permissions or segment count.
 * `tests/apex_c_smoke.c` — runtime smoke for the new wrappers, aligned
   allocation, `strto*`, float math, `setjmp`/`longjmp` and C-locale calls.
-* `tests/check_symbols.sh` — requires the new C/C++/r9 seam symbols in
-  `libapex.a`.
+* `tests/check_symbols.sh` — requires the new C/C++/r9 seam and C23
+  symbols in `libapex.a` (`memset_explicit`, `memccpy`, `free_sized`,
+  `free_aligned_sized`, `memalignment`, `timespec_get`,
+  `timespec_getres`, `timegm`) and forbids a defined `mmap`.
 
 `README.md` and `.gitignore` remain the bookkeeping files described
 under provenance.  The full LLVM/LLD gap audit lives in
@@ -335,10 +376,12 @@ nix develop ./vendor/apex -c make -C vendor/apex check
 ```
 
 The outputs are `build/x86_64/libapex.a`,
-`build/x86_64/{hello,apex_c_smoke,apex_cpp_smoke}.elf`, and the same
-three ELFs under `build/aarch64/`.  `make check` runs
-`tests/check_elf.sh` on all six, checking the loader contract and a zero
-undefined-symbol set.  Builds are freestanding, static, and use `ld.lld`
+`build/x86_64/{hello,apex_c_smoke,apex_cpp_smoke,apex_c23_smoke}.elf`, and
+the same four ELFs under `build/aarch64/`.  `make check` runs
+`tests/check_elf.sh` on all eight, checking the loader contract and a zero
+undefined-symbol set; the C23 smoke is compiled with
+`clang -std=c23 -Werror=strict-prototypes`.  Builds are freestanding,
+static, and use `ld.lld`
 with the r9 linker scripts; no host libc is linked.  The C++ smoke is
 compiled with `clang++ -fno-exceptions -fno-rtti -nostdinc++` and links
 the local `new`/`delete` floor.  Under `-ffreestanding`, Clang mangles a
@@ -347,14 +390,17 @@ C++ `main`, so a C++ program's entry point must be declared
 
 ## Live execution on r9
 
-`gates/apex/apex-smoke-a64.sh` stages the two aarch64 ELFs into a
-disposable copy of the bootfs staging tree, bakes it with the host
-`mkpaqfs`, boots the `aarch64` virtshell kernel under QEMU, and runs both
-programs from `rc`.  The gate writes only under
+`gates/apex/apex-smoke-a64.sh` stages the three aarch64 ELFs (C, C++ and
+C23) into a disposable copy of the bootfs staging tree, bakes it with the
+host `mkpaqfs`, boots the `aarch64` virtshell kernel under QEMU, and runs
+all three programs from `rc`.  The gate writes only under
 `target/gates/apex-smoke-a64/`; it never edits `xtask/manifests/`.  It
-validates all four ELFs with `r9-elfcheck --deny-warnings` before boot,
-and asserts the C/C++ pass markers plus a clean exit-0 wait record
-(`process N exited: ""`).
+validates all six ELFs with `r9-elfcheck --deny-warnings` before boot,
+and asserts the C/C++/C23 pass markers plus a clean exit-0 wait record
+(`process N exited: ""`).  `gates/apex/apex-smoke-a64.sh` and its
+companion `gates/apex/apex-smoke-a64.expect` were edited locally to stage
+`apex_c23_smoke`, add it to the pre-boot `r9-elfcheck` set, and assert
+its `APEX-C23-SMOKE PASS` marker and clean exit.
 
 The first live runs exposed three issues, all fixed locally:
 

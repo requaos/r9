@@ -94,6 +94,12 @@ stage cpp-summary {apex cpp smoke: apex-cpp:7 argc=1 argv0=/arm64/bin/apex_cpp_s
 stage cpp-exit {process [0-9]+ exited: ""}
 stage cpp-prompt {% }
 
+# The C23 smoke: language, stdckdint/stdbit and C23 libc, clean exit.
+send "/arm64/bin/apex_c23_smoke\r"
+stage c23-pass {APEX-C23-SMOKE PASS}
+stage c23-exit {process [0-9]+ exited: ""}
+stage c23-prompt {% }
+
 log_file
 set fh [open $env(R9_SMOKE_LOG) r]
 set whole [read $fh]
@@ -108,6 +114,6 @@ foreach bad {"user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL P
     }
 }
 
-puts stderr "apex-smoke-a64: ALL STAGES PASS — C and C++ static ELF64 APEX binaries ran on live r9 and exited 0"
+puts stderr "apex-smoke-a64: ALL STAGES PASS — C, C++ and C23 static ELF64 APEX binaries ran on live r9 and exited 0"
 cleanup
 exit 0

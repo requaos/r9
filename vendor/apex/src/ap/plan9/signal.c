@@ -46,10 +46,9 @@ static struct {
 
 void	(*_sighdlr[MAXSIG+1])(int, char*, Ureg*); /* 0 initialized: SIG_DFL */
 
-/* must match signal.h: extern void (*signal(int, void (*)()))(); */
-//void (*signal(int sig, void (*func)(int, char*, Ureg*)))(int, char*, Ureg*)
+/* must match signal.h: extern void (*signal(int, void (*)(int)))(int); */
 void
-(*signal(int sig, void (*func)()))()
+(*signal(int sig, void (*func)(int)))(int)
 {
 	void(*oldf)(int, char*, Ureg*);
 
@@ -59,9 +58,9 @@ void
 	}
 	oldf = _sighdlr[sig];
 	if(sig == SIGKILL)
-		return oldf;	/* can't catch or ignore SIGKILL */
-	_sighdlr[sig] = func;
-	return oldf;
+		return (void (*)(int))oldf;	/* can't catch or ignore SIGKILL */
+	_sighdlr[sig] = (void (*)(int, char*, Ureg*))func;
+	return (void (*)(int))oldf;
 }
 
 /*

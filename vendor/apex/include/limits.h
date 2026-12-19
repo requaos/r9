@@ -163,4 +163,23 @@
 #endif
 #endif /* _POSIX_SOURCE */
 
+/* C23 width macros. */
+#define BOOL_WIDTH 1
+#define CHAR_WIDTH CHAR_BIT
+#define SCHAR_WIDTH 8
+#define UCHAR_WIDTH 8
+#define SHRT_WIDTH 16
+#define USHRT_WIDTH 16
+#define INT_WIDTH 32
+#define UINT_WIDTH 32
+#define LONG_WIDTH 64
+#define ULONG_WIDTH 64
+#define LLONG_WIDTH 64
+#define ULLONG_WIDTH 64
+#ifdef __BITINT_MAXWIDTH__
+#define BITINT_MAXWIDTH __BITINT_MAXWIDTH__
+#else
+#define BITINT_MAXWIDTH 128
+#endif
+
 #endif /* __LIMITS */
