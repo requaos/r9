@@ -1002,7 +1002,10 @@ impl LoadedConfig {
 /// Resolves the effective config: CLI `--config`, `$STARSHIP_CONFIG`,
 /// `$home/lib/starship.toml`, `$home/.config/starship.toml`,
 /// `/cfg/r9/current/svc/starship.toml`, then the colorterm-selected preset.
-pub fn resolve_config(cli_path: Option<&str>, env: &impl ConfigEnv) -> Result<LoadedConfig, ConfigError> {
+pub fn resolve_config<E: ConfigEnv + ?Sized>(
+    cli_path: Option<&str>,
+    env: &E,
+) -> Result<LoadedConfig, ConfigError> {
     if let Some(path) = cli_path {
         let source = env.read_file(path).ok_or_else(|| ConfigError::Read {
             path: path.to_owned(),
