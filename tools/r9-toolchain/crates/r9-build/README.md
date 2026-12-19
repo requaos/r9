@@ -61,21 +61,35 @@ under `target/r9-build-<target>/<profile>/` with fingerprints in
 
 Every unit is compiled with `rustc` using `--crate-name`,
 `--edition`, `--crate-type` (`rlib` for libraries, `bin` for binaries,
-`proc-macro` for host proc-macros or `bin` for r9 static proc-macro
-servers), `--emit=dep-info,link`, `--target`, `--sysroot`, profile
-`-C` flags, `--cfg`, feature cfgs, `--extern name=path`, `-L dependency=...`,
-and `--cap-lints allow` for non-workspace dependencies.
+`proc-macro` for host proc-macros or the r9 metadata invocation, and
+`bin` for r9 static proc-macro servers), `--emit=dep-info,link`
+(`--emit=metadata` for the r9 proc-macro metadata invocation), `--target`,
+`--sysroot`, profile `-C` flags, `--cfg`, feature cfgs,
+`--extern name=path`, `-L dependency=...`, and `--cap-lints allow` for
+non-workspace dependencies.
 
 For `r9` targets (`*unknown-r9*` or a spec with `"os": "r9"`):
 
-* the linker defaults to `rust-lld` with `-C linker-flavor=gnu-lld`,
+* the linker defaults to `rust-lld` with `-C linker-flavor=gnu-lld`
+  (with `-Z unstable-options`, since that flavor is nightly-only),
   `-zmax-page-size=4096`, `-znoexecstack`, and an optional
   `--link-script` -> `-C link-arg=-T<path>`;
-* `proc-macro = true` libraries are compiled as static ELF64 executables
-  (`--crate-type bin`, `--cfg r9_procmacro_srv`) into
-  `<profile>/proc-macro/<crate>`.  Dependents receive both
-  `--extern <name>=<binary>` and `-Z r9-proc-macro-srv=<name>=<binary>` for
-  the out-of-process `r9-procmacro-srv` pipe protocol (no `dlopen`, no `.so`).
+* library crates are compiled with `--crate-type rlib --emit=metadata=-,obj`:
+  metadata is captured from stdout into `lib.rmeta` and the object file(s)
+  are packed into a deterministic GNU `ar` `.rlib` by `r9-build` itself
+  (`src/archive.rs`).  Native r9 `rustc`'s own rlib/rmeta writers use
+  cross-directory `fs::rename`, which Plan 9 `wstat` cannot do; the
+  `metadata=-,obj` + archive path avoids that rename while still producing a
+  normal `.rlib` for native `rustc`/`rust-lld`;
+* `proc-macro = true` libraries are built in two steps: a
+  `--crate-type proc-macro --emit=metadata` invocation produces
+  `<profile>/proc-macro/<crate>.rmeta`, and a static ELF64 server
+  invocation (`--crate-type bin --cfg r9_procmacro_srv`) produces
+  `<profile>/proc-macro/<crate>.r9pm`.  Dependents receive
+  `--extern <name>=<profile>/proc-macro/<crate>.rmeta`; the patched r9 rustc
+  finds `<crate>.r9pm` beside that metadata and speaks the out-of-process
+  `r9-procmacro-srv` pipe protocol (no `dlopen`, no `.so`, no nonstandard
+  `-Z` flag).  Both artifacts participate in the unit fingerprint/cache.
 
 On the host (or non-r9 targets) proc-macro crates are regular
 `--crate-type proc-macro` cdylibs and work end-to-end.  When argument lists

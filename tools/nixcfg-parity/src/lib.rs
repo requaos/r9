@@ -45,6 +45,9 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-sec-roads-mig.nix",
     "valid-bar-webfs-upas.nix",
     "valid-git-toolchain-users.nix",
+    "valid-toolchain-cranelift.nix",
+    "valid-toolchain-llvm-clang.nix",
+    "valid-toolchain-pkgs-select.nix",
     "valid-service-enable-coverage.nix",
 ];
 
@@ -148,6 +151,9 @@ pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
     ("invalid-webfs-redirects.nix", "E_WEBFS_REDIRECTS"),
     ("invalid-git-geometric.nix", "E_GIT_GEOMETRIC_FACTOR"),
     ("invalid-user-pkg.nix", "E_UNKNOWN_PKG"),
+    ("invalid-initrd-toolchain-pkg.nix", "E_INITRD_FORBIDDEN_PKG"),
+    ("invalid-source-tree-toolchain-pkg.nix", "E_SOURCE_TREE_INVALID_PKG"),
+    ("invalid-pkg-toolchain-unknown.nix", "E_UNKNOWN_PKG"),
 ];
 
 /// Native type / unknown-option rejections, kept out of the coded negative corpus.
@@ -422,6 +428,7 @@ pub fn check_pkg_catalog_parity() -> Result<(), String> {
                 "binary_crate": record.binary_crate,
                 "allowed_layers": record.allowed_layers,
                 "bins": record.bins,
+                "sysroot_files": record.sysroot_files,
             }),
         );
     }

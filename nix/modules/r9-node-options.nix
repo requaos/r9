@@ -32,6 +32,12 @@ let
     userPackages = lib.concatMap (user: user.packages) (builtins.attrValues config.users.users);
   };
 
+  toolchainSystemPackages = r9pkgs.toolchain_system_packages {
+    enable = config.programs.toolchain.enable;
+    rustcBackend = config.programs.toolchain.rustcBackend;
+    clangEnable = config.programs.toolchain.clangEnable;
+  };
+
   roleInitrdPackages =
     lib.optionals config.services.fossil.enable [ "fossilsrv" ];
 
@@ -41,7 +47,8 @@ let
   normalizedInitrdPackages =
     normalizePackages (config.boot.initrd.packages ++ roleInitrdPackages);
   normalizedSystemPackages =
-    normalizePackages (config.environment.systemPackages ++ roleSystemPackages);
+    normalizePackages
+      (config.environment.systemPackages ++ roleSystemPackages ++ toolchainSystemPackages);
   normalizedSourceTrees =
     normalizePackages (config.environment.sourceTrees ++ roleSourceTrees);
 

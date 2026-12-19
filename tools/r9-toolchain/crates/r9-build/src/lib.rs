@@ -8,6 +8,7 @@
 //! caching.
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod blake3;
 pub mod driver;
 pub mod features;
@@ -15,5 +16,5 @@ pub mod graph;
 pub mod manifest;
 pub mod toml;
 
-pub use driver::{BuildOptions, BuildReport, run};
+pub use driver::{BuildOptions, BuildReport, PlanRole, run};
 pub use manifest::{Manifest, Workspace, WorkspaceLoad};

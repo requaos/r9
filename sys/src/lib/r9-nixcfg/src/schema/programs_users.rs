@@ -318,6 +318,51 @@ mod tests {
     }
 
     #[test]
+    fn toolchain_autowire_fixtures_project_backend_and_clang_packages() {
+        let fixture = repo_root().join("gates/nixcfg/fixtures/valid-toolchain-cranelift.nix");
+        let cranelift = crate::evaluate_node_config(
+            &StdFsLoader,
+            fixture.to_str().expect("fixture path"),
+            "x86_64",
+        )
+        .expect("cranelift fixture");
+        for wanted in ["rustc", "rust-lld", "r9-build"] {
+            assert!(
+                cranelift.spec.environment.system_packages.contains(&wanted.to_owned()),
+                "missing {wanted}"
+            );
+        }
+        for absent in ["rustc-llvm", "cargo", "clang", "apex-sysroot"] {
+            assert!(
+                !cranelift.spec.environment.system_packages.contains(&absent.to_owned()),
+                "unexpected {absent}"
+            );
+        }
+
+        let fixture = repo_root().join("gates/nixcfg/fixtures/valid-toolchain-llvm-clang.nix");
+        let llvm = crate::evaluate_node_config(
+            &StdFsLoader,
+            fixture.to_str().expect("fixture path"),
+            "aarch64",
+        )
+        .expect("llvm clang fixture");
+        for wanted in ["rustc-llvm", "rust-lld", "cargo", "clang", "apex-sysroot"] {
+            assert!(
+                llvm.spec.environment.system_packages.contains(&wanted.to_owned()),
+                "missing {wanted}"
+            );
+        }
+        for absent in ["rustc", "r9-build"] {
+            assert!(
+                !llvm.spec.environment.system_packages.contains(&absent.to_owned()),
+                "unexpected {absent}"
+            );
+        }
+        let emitted = crate::emit_configuration_nix(&llvm.spec);
+        assert!(!emitted.contains("environment.systemPackages"), "{emitted}");
+    }
+
+    #[test]
     fn invalid_user_pkg_fixture_reports_documented_code() {
         let root = fixture_root("invalid-user-pkg.nix");
         let users = submap(submap(&root, "users"), "users");
