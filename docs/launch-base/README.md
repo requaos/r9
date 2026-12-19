@@ -90,7 +90,7 @@ LB-4 (the family moves, then desktop.nix)  ◄───────────�
 4. **No assertion is weakened.** A gate that moves keeps its job name, its marker and every check it makes today; a check that cannot survive the move is recorded and put to the owner.
 5. **Measure before claiming.** Wall clock against `docs/r9-x64-gate-venues.md`'s numbers is recorded for every gate that moves; a claim about boot time on a suite-sized image waits for its measurement.
 6. **Commit messages:** never an AI attribution line. Never `git push` without the owner's word. The design documents in `docs/` are the owner's. Where `r9-rebuild-cmd-design.md` disagrees with the code as built, **the owner decides each of the 22 points before `LB-2` starts** (`D-20`; the list is `wave-2-genesis-nvram-agent.md`'s appendix), and the document is brought into line with what was decided at the series' close.
-7. **Not in this series:** the runtime-sized boot-module stash (`.planning/desktop-milestone/TRACKER.md`); a `plan9.ini` reader for real hardware (the launcher supplies the boot string under QEMU); the desktop's own work (plan 14-02's T5–T8, which lands on this base); requirement IDs, which are the owner's to assign.
+7. **Not in this series:** the runtime-sized boot-module stash (`.planning/desktop-milestone/TRACKER.md`); a `plan9.ini` reader for real hardware (the launcher supplies the boot string under QEMU); the desktop's own work (plan 14-02's T5–T8, which lands on this base; planned from 2026-12-19 in `docs/r9-desktop-convergence-plan.md`, which takes this series' `r9Image` to the aarch64 host (D-26, taken the same day)); requirement IDs, which are the owner's to assign.
 
 ---
 

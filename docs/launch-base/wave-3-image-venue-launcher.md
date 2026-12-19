@@ -3,6 +3,7 @@
 * **Worktree / branch:** `../wt-lb3` / `feat/launch-base-launcher` (from `main` after `LB-1` lands)
 * **Exclusive scope:** `nix/launch/**`, the `r9-vm` app and the alias lines of `flake.nix`, `nix/gates/{fossil-root-r9,fossil-root-r9-x64,r9pkgs-switch-r9,r9pkgs-switch-r9-x64}.sh` (retired here), `gates/nix/**` (the configurations), `xtask/src/pkgstore.rs` (publishing a closure), `.github/workflows/gates.yml` (new jobs only), `docs/r9-x64-gate-venues.md`.
 * **Depends on:** `LB-1` (the bootstrap, `boot-activate`, the hooks, the stub rule). Runs in parallel with `LB-2`.
+* **2026-12-19 (D-26, taken on the plan's report; `docs/r9-desktop-convergence-plan.md` §3):** this wave is split between two hosts — Task 1 (`r9Image`) on the aarch64 host, with the desktop as the builder's first customer; Tasks 2–6 on the x86_64 host. The two meet where the launcher boots an image the builder made.
 
 ## Hard rules
 - **Zero kernel edits**, and zero edits under `port/`, `sys/src/libstd_r9/examples/r9-rebuild/` (its host binary is used, not changed).
