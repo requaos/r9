@@ -16,9 +16,9 @@ pub const SG_RONLY: u64 = 0o40;
 /// class's own; here the class is its own field).
 pub const SG_CEXEC: u64 = 0o100;
 
-/// The most attached segments one process holds (the donor's table is
-/// `NSEG` = 16 for everything, its five fixed segments included).
-pub const MAX_ATTACHED: usize = 16;
+/// The most attached segments one process holds (large linkers like `rust-lld`
+/// mmap hundreds of archives/objects concurrently via `segattach`).
+pub const MAX_ATTACHED: usize = 512;
 
 /// The two classes every system has (segattach(2)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

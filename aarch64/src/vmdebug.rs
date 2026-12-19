@@ -123,7 +123,7 @@ fn print_table_at_level(
             if let Some(pte_indices) = pte_indices.with_next_index(i) {
                 print_pte_page(indent, pte_indices, pte);
             }
-        } else if i != 511 {
+        } else if !(level == Level::Level0 && i == 511) {
             // Recurse into child table (unless it's the recursive index)
             let child_table_va = match pgtype {
                 RootPageTableType::User => ((table_va << 9) | (i << 12)) & 0x0000_ffff_ffff_ffff,

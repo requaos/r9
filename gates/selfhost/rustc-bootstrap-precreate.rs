@@ -5,6 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "r9")]
+use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -87,10 +91,24 @@ impl Prep {
         if let Some(parent) = p.parent() {
             self.dir(parent);
         }
-        match OpenOptions::new().write(true).create(true).truncate(true).open(p) {
+        let executable = match p.extension().and_then(|e| e.to_str()) {
+            Some("r9pm") | None => true,
+            _ => false,
+        };
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(any(target_os = "r9", unix))]
+        if executable {
+            opts.mode(0o755);
+        }
+        match opts.open(p) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(b"") {
                     self.note("write", p, &e);
+                }
+                #[cfg(any(target_os = "r9", unix))]
+                if executable {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
                 }
                 self.touched += 1;
             }

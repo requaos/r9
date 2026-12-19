@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::proc::{MAX_ATTACHED, Segments};
+use crate::proc::Segments;
 
 /// The saved frame's frozen size on this architecture (`UREG_SIZE`).
 pub const FRAME_SIZE: u64 = 184;
@@ -47,10 +47,10 @@ impl StackRange {
     }
 }
 
-/// The most extents one process can have: the primary stack's two pieces
-/// around the Tos page, and every attached segment (each potentially a
-/// thread stack).
-const MAX_STACKS: usize = 2 + MAX_ATTACHED;
+/// The most stack extents tracked for note delivery on one process (primary
+/// stack plus guarded thread stacks; bounded so `StackSet` stays small on the
+/// kernel stack).
+const MAX_STACKS: usize = 64;
 
 /// Every writable stack extent of one process: the primary stack without
 /// its Tos page, and each writable attached segment with an `SG_RONLY`

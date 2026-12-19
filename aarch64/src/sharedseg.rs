@@ -105,6 +105,7 @@ struct PromoState {
     fault_counts: BTreeMap<usize, u16>,
     promoting: BTreeMap<usize, Vec<u64>>,
     active_ops: usize,
+    forks_in_flight: usize,
 }
 
 impl PromoState {
@@ -113,6 +114,7 @@ impl PromoState {
             fault_counts: BTreeMap::new(),
             promoting: BTreeMap::new(),
             active_ops: 0,
+            forks_in_flight: 0,
         }
     }
 }
@@ -198,6 +200,60 @@ impl Drop for PromoFlight<'_> {
     fn drop(&mut self) {
         self.0.promo_in_flight.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// RAII guard preventing 2 MiB promotions or demotions on `parent`'s attached
+/// shared segments while `rfork_copy` walks `parent.mapping_log` and publishes
+/// `child.segments`.
+pub(crate) struct ForkSegmentPins {
+    segments: Vec<&'static SharedSegment>,
+}
+
+impl Drop for ForkSegmentPins {
+    fn drop(&mut self) {
+        for seg in &self.segments {
+            let node = LockNode::new();
+            let mut promo = seg.promo.lock(&node);
+            promo.forks_in_flight -= 1;
+        }
+    }
+}
+
+pub(crate) fn enter_fork_for_segments(segments: Option<&Segments>) -> ForkSegmentPins {
+    let mut pinned = Vec::new();
+    let Some(segments) = segments else {
+        return ForkSegmentPins { segments: pinned };
+    };
+    let mut seen: Vec<SharedId> = Vec::new();
+    for seg in &segments.attached {
+        let Some(id) = seg.segment else { continue };
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Some(shared) = segment(id) else { continue };
+        loop {
+            let ok = {
+                let node = LockNode::new();
+                let mut promo = shared.promo.lock(&node);
+                if promo.promoting.is_empty() {
+                    promo.forks_in_flight += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if ok {
+                pinned.push(shared);
+                break;
+            }
+            #[cfg(not(test))]
+            crate::proc::kproc_sleep_ms(1);
+            #[cfg(test)]
+            core::hint::spin_loop();
+        }
+    }
+    ForkSegmentPins { segments: pinned }
 }
 
 pub(crate) fn wait_ops_idle_for_segments(segments: Option<&Segments>) {
@@ -972,6 +1028,12 @@ pub(crate) fn first_touch_step(
     };
     // SAFETY: the alias is one page of a frame this touch holds alone.
     unsafe { core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K).fill(0) };
+    if win_off_opt.is_some_and(|w| {
+        segment.is_promoting(w) || segment.pages.get(w).is_some_and(|r| r.is_block)
+    }) {
+        let _ = pagealloc::deallocate_physpage(frame);
+        return Ok(TouchOutcome::Again);
+    }
     {
         let node = LockNode::new();
         SHARED_PAGES.lock(&node).share_new(frame.addr(), 2);
@@ -981,7 +1043,28 @@ pub(crate) fn first_touch_step(
         Ok(found) if !found.is_block && found.frame == frame.addr() => {
             match settle(proc, id, segment, va, page, frame.addr(), kind, win_off_opt) {
                 Ok(Settled::Mapped) => Ok(TouchOutcome::Mapped),
-                Ok(Settled::Again) => Ok(TouchOutcome::Again),
+                Ok(Settled::Again) => {
+                    if win_off_opt.is_some_and(|w| {
+                        segment.is_promoting(w) || segment.pages.get(w).is_some_and(|r| r.is_block)
+                    }) {
+                        let ours = {
+                            let node = LockNode::new();
+                            let _table = PROC_TABLE.lock(&node);
+                            segment.pages.get(page) == Some(found)
+                                && segment.pages.remove(page).is_some()
+                        };
+                        if ours {
+                            let last = {
+                                let node = LockNode::new();
+                                SHARED_PAGES.lock(&node).release(frame.addr())
+                            };
+                            if last {
+                                let _ = pagealloc::deallocate_physpage(frame);
+                            }
+                        }
+                    }
+                    Ok(TouchOutcome::Again)
+                }
                 Err(reason) => {
                     let ours = {
                         let node = LockNode::new();
@@ -1117,7 +1200,7 @@ fn promote_window(
     proc: &mut Proc,
     segment: &SharedSegment,
     id: SharedId,
-    seg_base: usize,
+    _seg_base: usize,
     va_win: usize,
     win_off: usize,
     kind: SegKind,
@@ -1127,6 +1210,9 @@ fn promote_window(
         let mut promo = segment.promo.lock(&node);
         if promo.promoting.contains_key(&win_off) {
             return Ok(PromoteOutcome::Race);
+        }
+        if promo.forks_in_flight > 0 {
+            return Ok(PromoteOutcome::Deferred);
         }
         promo.promoting.insert(win_off, Vec::new());
     }
@@ -1186,8 +1272,9 @@ fn promote_window(
                 if p.state == ProcState::Moribund || !carries(p, id) || p.root_table.is_null() {
                     continue;
                 }
+                let Some(hbase) = attached_base(p, id) else { continue };
                 for &(off, frame) in &old_pages {
-                    let pva = seg_base + off;
+                    let pva = hbase + off;
                     if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
                         on(p, pva, frame);
                     }
@@ -1276,11 +1363,13 @@ fn promote_window(
     let mut old_mapping_frames: Vec<u64> = Vec::new();
     let mut old_l3s: Vec<u64> = Vec::new();
 
-    for &(off, frame) in &old_pages {
-        let pva = seg_base + off;
-        if proc.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let pva = va_win + i * PAGE_SIZE_4K;
+        if let Some(old) = proc.mapping_log.get(pva)
+            && old.size == PAGE_SIZE_4K
+        {
             proc.mapping_log.remove(pva);
-            old_mapping_frames.push(frame);
+            old_mapping_frames.push(old.phys as u64);
         }
     }
     let block_entry = kind.entry().with_phys_addr(PhysAddr::new(block_pa));
@@ -1326,7 +1415,7 @@ fn promote_window(
     // Update every OTHER live holder under `OpArm` outside `PROC_TABLE`.
     {
         let _arm = OpArm::enter(segment);
-        let mut other_holders: Vec<(*mut Proc, SegKind)> = Vec::new();
+        let mut other_holders: Vec<(*mut Proc, SegKind, usize)> = Vec::new();
         {
             let node = LockNode::new();
             let mut table = PROC_TABLE.lock(&node);
@@ -1338,22 +1427,26 @@ fn promote_window(
                 {
                     continue;
                 }
+                let Some(hbase) = attached_base(p, id) else { continue };
+                let hva_win = hbase + win_off;
                 let mut had_any = false;
-                for &(off, frame) in &old_pages {
-                    let pva = seg_base + off;
-                    if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
+                for i in 0..port::palloc::FRAMES_PER_BLOCK {
+                    let pva = hva_win + i * PAGE_SIZE_4K;
+                    if let Some(old) = p.mapping_log.get(pva)
+                        && old.size == PAGE_SIZE_4K
+                    {
                         p.mapping_log.remove(pva);
-                        old_mapping_frames.push(frame);
+                        old_mapping_frames.push(old.phys as u64);
                         had_any = true;
                     }
                 }
                 if had_any {
                     let hkind = seg_kind_for(p, id);
-                    other_holders.push((p as *mut Proc, hkind));
+                    other_holders.push((p as *mut Proc, hkind, hva_win));
                 }
             }
         }
-        for (p_ptr, hkind) in other_holders {
+        for (p_ptr, hkind, hva_win) in other_holders {
             // SAFETY: `_arm` keeps holders' page tables alive until `_arm` drops.
             let holder_proc = unsafe { &mut *p_ptr };
             {
@@ -1362,7 +1455,7 @@ fn promote_window(
             }
             let hentry = hkind.entry().with_phys_addr(PhysAddr::new(block_pa));
             // SAFETY: `holder_proc.root_table` is a live user root table pinned
-            // by `_arm`; `va_win` is 2 MiB-aligned in the user half and `block_pa`
+            // by `_arm`; `hva_win` is 2 MiB-aligned in the user half and `block_pa`
             // is a live 2 MiB block whose share count was just incremented.
             let mapped = unsafe {
                 let mut physalloc = PhysPageAllocator {};
@@ -1371,7 +1464,7 @@ fn promote_window(
                     &mut physalloc,
                     &mut vmt,
                     hentry,
-                    va_win,
+                    hva_win,
                     RootPageTableType::User,
                 )
             };
@@ -1380,8 +1473,8 @@ fn promote_window(
                     if let Some(l3) = replaced_l3 {
                         old_l3s.push(l3.addr());
                     }
-                    if record_mapping_2m(holder_proc, va_win, PhysAddr::new(block_pa), hkind).is_err() {
-                        unmap_user_2m(holder_proc.root_table, va_win);
+                    if record_mapping_2m(holder_proc, hva_win, PhysAddr::new(block_pa), hkind).is_err() {
+                        unmap_user_2m(holder_proc.root_table, hva_win);
                         let _ = give_block(block_pa);
                     }
                 }
@@ -1421,8 +1514,31 @@ fn settle_block(
     kind: SegKind,
 ) -> Result<Settled, &'static str> {
     let pa = PhysAddr::new(block_pa);
-    if let Some(l3) = map_active_user_2m(va_win, kind.entry().with_phys_addr(pa))? {
-        crate::swap_arch::quarantine_frame(l3.addr(), port::smp::request_epoch());
+    let replaced_l3 = map_active_user_2m(va_win, kind.entry().with_phys_addr(pa))?;
+    let mut stale_frames: Vec<u64> = Vec::new();
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let pva = va_win + i * PAGE_SIZE_4K;
+        if let Some(old) = proc.mapping_log.get(pva)
+            && old.size == PAGE_SIZE_4K
+        {
+            proc.mapping_log.remove(pva);
+            stale_frames.push(old.phys as u64);
+        }
+    }
+    if replaced_l3.is_some() || !stale_frames.is_empty() {
+        let q_seq = port::smp::request_epoch();
+        if let Some(l3) = replaced_l3 {
+            crate::swap_arch::quarantine_frame(l3.addr(), q_seq);
+        }
+        for frame in stale_frames {
+            let last = {
+                let node = LockNode::new();
+                SHARED_PAGES.lock(&node).release(frame)
+            };
+            if last {
+                crate::swap_arch::quarantine_frame(frame, q_seq);
+            }
+        }
     }
     if let Err(reason) = record_mapping_2m(proc, va_win, pa, kind) {
         unmap_user_2m(proc.root_table, va_win);
@@ -1508,6 +1624,7 @@ fn settle(
         let _table = PROC_TABLE.lock(&node);
         let ok = !promo_busy
             && segment.promo_in_flight.load(core::sync::atomic::Ordering::SeqCst) == 0
+            && !win_off_opt.is_some_and(|w| segment.pages.get(w).is_some_and(|r| r.is_block))
             && segment
                 .pages
                 .get(page)
@@ -1562,21 +1679,28 @@ fn demote_window(
     block_pa: u64,
 ) -> Result<(), &'static str> {
     loop {
-        let claimed = {
+        let (claimed, has_forks) = {
             let node = LockNode::new();
             let mut promo = segment.promo.lock(&node);
-            if let MapEntry::Vacant(slot) = promo.promoting.entry(win_off) {
+            if promo.forks_in_flight > 0 {
+                (false, true)
+            } else if let MapEntry::Vacant(slot) = promo.promoting.entry(win_off) {
                 slot.insert(Vec::new());
-                true
+                (true, false)
             } else {
-                false
+                (false, false)
             }
         };
         if claimed {
             break;
         }
-        if let Some(ref p) = caller {
+        if !has_forks && let Some(ref p) = caller {
             let _ = wait_for_promotion(p, segment, win_off);
+        } else if caller.is_some() {
+            #[cfg(not(test))]
+            crate::proc::kproc_sleep_ms(1);
+            #[cfg(test)]
+            core::hint::spin_loop();
         } else {
             port::smp::poll_shootdown_if_pending();
             core::hint::spin_loop();
@@ -1751,7 +1875,9 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
     let claimed = {
         let node = LockNode::new();
         let mut promo = segment.promo.lock(&node);
-        if let MapEntry::Vacant(slot) = promo.promoting.entry(win_off) {
+        if promo.forks_in_flight == 0
+            && let MapEntry::Vacant(slot) = promo.promoting.entry(win_off)
+        {
             slot.insert(Vec::new());
             true
         } else {

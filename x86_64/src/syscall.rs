@@ -1539,7 +1539,7 @@ fn sys_semrelease(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// The whole-file staging ceiling for a MOUNTED binary — bounded
 /// so an untrusted server can never stream the kernel into an
 /// unbounded allocation.
-const EXEC_STAGE_CAP: usize = 16 * 1024 * 1024;
+const EXEC_STAGE_CAP: usize = 256 * 1024 * 1024;
 
 /// Open `path` for exec and build its byte backing (sys_exec's
 /// resolution step, factored out as the #! pre-pass's interpreter
@@ -1592,8 +1592,8 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::e
                     Err(msg) => return Err(port::errstr::Words::from(msg)),
                 }
             } else {
-                match port::devmnt::read_all(&opened, EXEC_STAGE_CAP) {
-                    Ok(bytes) => ByteBacking::Mnt { file: alloc::sync::Arc::new(bytes) },
+                match port::devmnt::read_all_chunked(&opened, EXEC_STAGE_CAP) {
+                    Ok(bytes) => ByteBacking::MntChunked { file: alloc::sync::Arc::new(bytes) },
                     Err(msg) => {
                         port::namec::close_chan(&opened);
                         return Err(port::errstr::Words::from(msg));

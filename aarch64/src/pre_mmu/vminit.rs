@@ -251,10 +251,8 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
             putstr("error:vminit:init_vm: failed to alloc root_kernelpt4\n");
             panic!();
         };
-    root_page_table.entries[511] = Entry::empty()
+    root_page_table.entries[511] = Entry::rw_kernel_data()
         .with_phys_addr(root_page_table_pa)
-        .with_accessed(true)
-        .with_valid(true)
         .with_page_or_table(true);
 
     for (name, range, flags, page_size) in custom_map.iter() {
@@ -548,7 +546,7 @@ fn next_mut<'a, A: PageAllocator>(
 ) -> Result<&'a mut Table, PageTableError> {
     // Try to get a valid page table entry.  If it doesn't exist, create it.
     let index = va_index(va, level);
-    if index == 511 {
+    if level == Level::Level0 && index == 511 {
         putstr("error:vminit:next_mut:can't use the recursive index");
         return Err(PageTableError::MappingRecursiveIndex);
     }
@@ -583,11 +581,10 @@ fn next_mut<'a, A: PageAllocator>(
 
         table.entries[index] = entry;
 
-        // SAFETY: pre-MMU identity map — the page just allocated + zeroed
-        // above, owned by this walk; its recursive slot-511 entry is
-        // initialized before the handle escapes.
+        // SAFETY: pre-MMU identity map — the page was just allocated and zeroed
+        // above, owned by this walk; only the Level 0 root table carries a
+        // recursive slot-511 self-mapping.
         let new_table = unsafe { &mut *(page_pa.addr() as *mut Table) };
-        new_table.entries[511] = entry;
         return Ok(new_table);
     } else if !entry.is_table(level) {
         putstr("error:vminit:next_mut:entry is not a valid table entry");

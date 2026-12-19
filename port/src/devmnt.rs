@@ -3000,6 +3000,95 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Chunk size for non-contiguous mounted exec staging (avoids multi-MiB
+/// contiguous kernel-heap allocations when staging large binaries like rustc).
+pub const EXEC_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Mounted executable bytes staged in fixed-size chunks.
+pub struct StagedExecBytes {
+    chunks: Vec<Vec<u8>>,
+    len: usize,
+}
+
+impl StagedExecBytes {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn read_at(&self, file_off: u64, dst: &mut [u8]) -> usize {
+        if file_off >= self.len as u64 || dst.is_empty() {
+            return 0;
+        }
+        let mut pos = file_off as usize;
+        let want = (self.len - pos).min(dst.len());
+        let mut done = 0;
+        while done < want {
+            let chunk_idx = pos / EXEC_CHUNK_BYTES;
+            let off = pos % EXEC_CHUNK_BYTES;
+            let chunk = &self.chunks[chunk_idx];
+            let take = (chunk.len() - off).min(want - done);
+            dst[done..done + take].copy_from_slice(&chunk[off..off + take]);
+            pos += take;
+            done += take;
+        }
+        done
+    }
+
+    pub fn content_hash(&self) -> u32 {
+        let mut hash: u32 = 0x811c_9dc5;
+        for chunk in &self.chunks {
+            for &byte in chunk {
+                hash ^= byte as u32;
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+        }
+        hash
+    }
+}
+
+/// Like [`read_all`], but stores bytes in `EXEC_CHUNK_BYTES` chunks so large
+/// mounted binaries never require a single contiguous kernel-heap allocation.
+pub fn read_all_chunked(c: &Chan, cap: usize) -> Result<StagedExecBytes> {
+    let Some(mnt) = &c.mnt else { return Err("devmnt: read of a non-mount chan") };
+    let Some(fid) = &c.mnt_fid else {
+        return Err("devmnt: read of an fid-less chan");
+    };
+    let rpc_cap = mnt.rpc_data_cap();
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut len: usize = 0;
+    loop {
+        let want = rpc_cap.min(cap + 1 - len);
+        let data = mnt.read(**fid, len as u64, want as u32)?;
+        if data.is_empty() {
+            break;
+        }
+        if len + data.len() > cap {
+            return Err("devmnt: file too large to stage for exec");
+        }
+        let mut slice = data.as_slice();
+        while !slice.is_empty() {
+            let need_new = chunks.last().is_none_or(|c| c.len() == EXEC_CHUNK_BYTES);
+            if need_new {
+                chunks.push(Vec::with_capacity(EXEC_CHUNK_BYTES.min(slice.len().max(4096))));
+            }
+            let cur = chunks.last_mut().unwrap();
+            let space = EXEC_CHUNK_BYTES - cur.len();
+            let take = space.min(slice.len());
+            cur.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        len += data.len();
+        if data.len() < want {
+            break;
+        }
+    }
+    Ok(StagedExecBytes { chunks, len })
+}
+
 #[cfg(test)]
 mod push_tests {
     use super::*;
@@ -3446,5 +3535,33 @@ mod push_tests {
         mnt.send_lane(MeshLane::Metadata, &next).expect("subsequent send");
         let tags: Vec<u8> = sent.lock().unwrap().iter().map(|f| f[5]).collect();
         assert_eq!(tags, vec![7], "failed contention send must not linger as an orphan frame");
+    }
+
+    #[test]
+    fn staged_exec_bytes_reads_and_hashes_across_chunks() {
+        let total = EXEC_CHUNK_BYTES * 2 + 123;
+        let flat: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        let chunks: Vec<Vec<u8>> = flat.chunks(EXEC_CHUNK_BYTES).map(|c| c.to_vec()).collect();
+        let staged = StagedExecBytes { chunks, len: flat.len() };
+
+        assert_eq!(staged.len(), flat.len());
+        assert!(!staged.is_empty());
+
+        let mut buf = vec![0u8; 4096];
+        let off = (EXEC_CHUNK_BYTES - 500) as u64;
+        assert_eq!(staged.read_at(off, &mut buf), 4096);
+        assert_eq!(&buf[..], &flat[off as usize..off as usize + 4096]);
+
+        let tail_off = (total - 50) as u64;
+        assert_eq!(staged.read_at(tail_off, &mut buf), 50);
+        assert_eq!(&buf[..50], &flat[tail_off as usize..]);
+        assert_eq!(staged.read_at(total as u64, &mut buf), 0);
+
+        let mut expected_hash: u32 = 0x811c_9dc5;
+        for &b in &flat {
+            expected_hash ^= b as u32;
+            expected_hash = expected_hash.wrapping_mul(0x0100_0193);
+        }
+        assert_eq!(staged.content_hash(), expected_hash);
     }
 }
