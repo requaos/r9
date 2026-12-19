@@ -29,7 +29,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - ✅ **v3.3 Harvey Userland Port (Track P)** - Phases 10-12 (code complete on `main`; `0` `HARVEY_REMAINING`; x86_64 Linux golden gate re-run pending venue)
 - 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
 - 🚧 **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 in-repo cutover & Phase 18 post-retirement audit complete; Phase 15 `SELF-03`/`SELF-05` complete, native self-hosting `SELF-01/02/04/06` remaining)
-- **v4.1 Datacenter Discovery, Binary Wire Producers and Telescope Indexing** - Phase 19 (planned: `SITE-01`, `OBIN-01`, `TELE-01`)
+- **v4.1 Datacenter Discovery, Binary Wire Producers, Telescope & Modern Shell** - Phases 19-20 (planned: Phase 19 `SITE-01`, `OBIN-01`, `TELE-01`; Phase 20 `SHL-01`..`SHL-05` modern `rc`, 24-bit/Nerd Font terminal, native `r9-starship`)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -488,6 +488,7 @@ Plans:
 **Milestone Goal:** Extend r9's mesh discovery to routed datacenter fabrics, serve zero-copy `EXT_OBINARY` structured views across kernel synthetic devices and userland services, and add batch-built immutable full-text search over Venti snapshots via `telescope`.
 
 - [ ] **Phase 19: Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing** - live routed `[ff05::9:9]!9999` site-local discovery (`SITE-01`), general `EXT_OBINARY` producers on `/proc`, `#G`, `/net` and `telescope` (`OBIN-01`), and `telescope` Elastic-Hashing full-text indexer over Venti snapshots (`TELE-01`)
+- [ ] **Phase 20: Modern `rc` Shell, True-Color / Nerd Font Terminal and Native `starship.toml` Prompt Engine** - 24-bit true color & TTF Nerd Fonts in `rio`/`vt` (`SHL-01`), interactive `rc` syntax highlighting/Tab completions/autosuggestions (`SHL-02`, `SHL-03`), native `r9-starship` binary/daemon reading `starship.toml` (`SHL-04`), and `r9pkgs` + `r9-nixcfg` + `r9-rebuild` declarative realization (`SHL-05`)
 
 #### Phase 19: Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing
 **Goal**: Validate IPv6 site-local multicast service discovery across routed multi-hop topologies, expose aligned zero-copy `EXT_OBINARY` structured producers from `/proc`, `#G`, `/net`, and `telescope` alongside existing ASCII views, and build `telescope` — an immutable batch full-text inverted index over historical Venti snapshots backed by Elastic Hashing.
@@ -498,6 +499,21 @@ Plans:
   2. Opening `/proc`, `#G`, `/net`, and `telescope` synthetic files with `EXT_OBINARY` (`1 << 4`) returns bounds-checked, 8-byte-aligned binary struct views (`#![forbid(unsafe_code)]` codecs) with ASCII reads unchanged and unaligned/truncated inputs refused cleanly (`OBIN-01`).
   3. `telescope` indexes historical Venti snapshots in batch into an immutable Elastic-Hashing inverted index (`#![forbid(unsafe_code)]`, $O(\log \delta^{-1})$ probe bound), stores index artifacts by BLAKE3 score, and serves low-latency term queries over 9P in both ASCII and `EXT_OBINARY` formats (`TELE-01`).
 **Plans**: TBD (promoted from v2 on 2026-12-15)
+
+#### Phase 20: Modern `rc` Shell, True-Color / Nerd Font Terminal and Native `starship.toml` Prompt Engine
+**Goal**: Upgrade r9's interactive shell and desktop terminal with 24-bit true color and TTF Nerd Font Mono support, a capability-gated raw-mode `rc` line editor (lexer syntax highlighting, Tab completion, `$history` + completion ghost-text autosuggestions, and `fn prompt`), a native `#![forbid(unsafe_code)]` `r9-starship` binary/daemon reading standard `starship.toml`, and full `r9pkgs` + `r9-nixcfg` + `r9-rebuild` declarative configuration that generates `svc/starship.toml` while allowing manual user TOML overrides.
+**Depends on**: Declarative desktop (`docs/r9-declarative-desktop-plan.md`), `r9pkgs` catalog, `r9-nixcfg`/`r9-rebuild` parity, Phase 18
+**Requirements**: SHL-01, SHL-02, SHL-03, SHL-04, SHL-05
+**Success Criteria** (what must be TRUE):
+  1. `guitools::vt` and `rio`'s shell pane render 24-bit RGB SGR (`38;2;R;G;B` / `48;2;R;G;B`), 256-color, and TTF Nerd Font Mono + PUA fallback glyphs via `ShellFont` (`SHL-01`).
+  2. Interactive `rc` toggles `/dev/consctl` `rawon`/`rawoff` on capable terminals to provide live `rc::lex` syntax highlighting, Tab completions (builtins, `fn`, `$path`, `/env`, filesystem + command specs), and `$history` + completion ghost-text autosuggestions, while leaving headless serial/expect gates cooked and untouched (`SHL-02`, `SHL-03`).
+  3. `r9-starship` (`/bin/starship`) reads standard `starship.toml` (manual user file or Nix-generated `svc/starship.toml`), runs in both one-shot CLI and `/srv/starship` warm daemon modes, and integrates with `rc` via `fn prompt` + `$r9_cmd_ms` (`SHL-04`).
+  4. `r9-starship` and `r9-nerd-fonts` are registered in `r9pkgs` (1:1 Nix/Rust parity), `programs.rc`, `programs.starship`, and `services.desktop.shell.{trueColor,font.source="ttf",font.fallbackPaths}` pass `tools/nixcfg-parity`, `r9-rebuild` materializes deterministic `svc/rc.cfg`, `svc/starship.toml`, and `svc/starship.rc`, and `audit_licenses.py` + `retire-check --strict` stay green (`SHL-05`).
+**Plans**: [`docs/r9-modern-rc-and-starship-plan.md`](../docs/r9-modern-rc-and-starship-plan.md) (added 2026-12-19):
+- [ ] `20-01` (Wave 1) — 24-bit SGR in `guitools::vt` & `rio`, plus `fontdue` TTF/Nerd Font rasterizer & `fallbackPaths` in `rio/src/shellfont.rs` & `r9-desktop-config` (`SHL-01`)
+- [ ] `20-02` (Wave 2) — `rc` raw-mode `LineEditor` (`rawon`/`rawoff`), `rc::lex` syntax highlighting, Tab completions + menu, `$history` + completion autosuggestions, `fn prompt` + ANSI width math (`SHL-02`, `SHL-03`)
+- [ ] `20-03` (Wave 3) — Standalone `#![forbid(unsafe_code)]` `examples/r9-starship` crate: standard `starship.toml` parser, presets/palettes/24-bit styles, core + `r9_mesh`/`r9_generation` modules, CLI & `/srv/starship` daemon (`SHL-04`)
+- [ ] `20-04` (Wave 4) — `r9pkgs` (`r9-starship`, `r9-nerd-fonts`), `r9-nixcfg` + `nix/modules/r9/` (`programs.rc`, `programs.starship`), `r9-rebuild` (`svc/rc.cfg`, `svc/starship.toml`, `svc/starship.rc`), `nixcfg-parity` & live `aarch64` desktop gate (`SHL-05`)
 
 ### Parallel Tracks (Decoupled — May Execute Concurrently With Core Kernel Phases)
 
@@ -557,5 +573,6 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 16. Final - Harvey Retirement | v4.0 | 1/1 | Complete in-repo (`16-01` cutover landed; `RETIRE-01..04` ticked; `retire-check --strict` 5/5 PASS; `RETIRE-05` external GitHub archive of `requaos/harvey` is owner action) | 2026-12-14 |
 | 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 6/6 | Complete (all 5 waves `18-01`..`18-05` merged `ad074146..79513238`, 116 non-merge commits; `UNSAFE-AUDIT.md`/`HowItWorks.md`/`README.md`/`WINDOWS.md` & `graphify-out/` synced; `#28` & `#29` fixed in `8c748a77`/`38c8720b`; `#27` tracked in `WINDOWS.md`; `18-SUMMARY.md`) | 2026-12-15 |
 | 19. Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing | v4.1 | 0/TBD | Planned (`SITE-01`, `OBIN-01`, `TELE-01` promoted from v2 on 2026-12-15) | - |
+| 20. Modern `rc` Shell, True-Color / Nerd Font Terminal and Native `starship.toml` Prompt Engine | v4.1 | 0/4 | Planned (`SHL-01`..`SHL-05`; design & 4-wave plan in `docs/r9-modern-rc-and-starship-plan.md`, added 2026-12-19) | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 7/TBD | Merged to `main` 2026-12-11 (`track-m/mesh-enrollment`): `cert::verify_chain`, `domctl invite`, `enrollsrv`, `r9term-{proto,draw,vfs,android-ffi}` host cores, `cpusrv` bootstrap/clone core; Android UI, sealed mux, `#|` bridge and wgpu/r9-draw presenters remain | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |

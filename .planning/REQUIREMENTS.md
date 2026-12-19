@@ -267,6 +267,16 @@ The owner's scale target for storage (set 2026-11-27, recorded here 2026-11-28).
 - [ ] **OBIN-01**: General `EXT_OBINARY` (`1 << 4`) aligned zero-copy binary struct producers serve structured views from `/proc`, `#G`, `/net` and `telescope` in `#![forbid(unsafe_code)]` Rust alongside existing ASCII views (building on the `WIRE-02` TLV bit and the `port/src/migration_wire.rs` migration codecs)
 - [ ] **TELE-01**: `telescope` builds immutable full-text inverted indexes in batch over historical Venti snapshots using Elastic Hashing ($O(\log \delta^{-1})$ 2D probing, `#![forbid(unsafe_code)]`), exposing its query namespace over 9P with `EXT_OBINARY` support (IG-M08)
 
+### Modern `rc` Shell, True-Color / Nerd Font Terminal and `r9-starship` (Phase 20)
+
+*Added 2026-12-19 per `docs/r9-modern-rc-and-starship-plan.md`.*
+
+- [ ] **SHL-01**: `guitools::vt` and `rio`'s shell pane render 24-bit RGB SGR (`38;2;R;G;B` / `48;2;R;G;B`), 256-color, and TTF/OTF Nerd Font Mono + PUA fallback glyphs (`fontdue` in `rio/src/shellfont.rs`, `services.desktop.shell.{trueColor,font.source="ttf",font.fallbackPaths}`)
+- [ ] **SHL-02**: Interactive `rc` provides capability-gated raw-mode (`/dev/consctl` `rawon`/`rawoff`) live `rc::lex` syntax highlighting and Tab completions (builtins, `fn`, `$path`, `/env`, `rc`-quoted filesystem paths, and command completion specs with inline menu), keeping serial/expect gates cooked
+- [ ] **SHL-03**: Interactive `rc` persists `$history` and renders fish-style ghost-text autosuggestions as you type (history first, completion fallback), with Right-Arrow/Ctrl-E acceptance, Up/Down prefix navigation, Ctrl-R search, `fn prompt` hook, `$r9_cmd_ms`, and ANSI-aware prompt width calculation
+- [ ] **SHL-04**: Native `#![forbid(unsafe_code)]` `r9-starship` (`/bin/starship`) reads standard `starship.toml` (manual user file or Nix-generated `svc/starship.toml`), renders presets/palettes/24-bit styles/Nerd Font symbols/core + `r9_mesh`/`r9_generation` modules, and runs in both one-shot CLI and `/srv/starship` warm daemon modes with live TOML hot-reload
+- [ ] **SHL-05**: `r9-starship` and `r9-nerd-fonts` are registered in `r9pkgs` (1:1 Nix/Rust parity), `programs.rc` and `programs.starship` (full `starship.toml` schema + `extraToml`) pass `tools/nixcfg-parity`, and `r9-rebuild` materializes deterministic `svc/rc.cfg`, `svc/starship.toml`, `svc/starship.rc`, and optional `starship` daemon supervisor unit
+
 
 ## Retired by the 2026-11-25 rescope
 
@@ -437,3 +447,8 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | SITE-01 | Phase 19 | Pending (promoted from v2 on 2026-12-15: `[ff05::9:9]!9999` live routed datacenter discovery validation) |
 | OBIN-01 | Phase 19 | Pending (promoted from v2 on 2026-12-15: general `EXT_OBINARY` producers on `/proc`, `#G`, `/net`, `telescope`) |
 | TELE-01 | Phase 19 | Pending (promoted from v2 on 2026-12-15: `telescope` Elastic-Hashing full-text indexer over Venti snapshots) |
+| SHL-01 | Phase 20 | Pending (`docs/r9-modern-rc-and-starship-plan.md` W1: 24-bit SGR in `vt`/`rio` & `fontdue` TTF Nerd Fonts) |
+| SHL-02 | Phase 20 | Pending (`docs/r9-modern-rc-and-starship-plan.md` W2: interactive `rc` lexer syntax highlighting & Tab completions) |
+| SHL-03 | Phase 20 | Pending (`docs/r9-modern-rc-and-starship-plan.md` W2: `$history` + completion autosuggestions, `fn prompt`, ANSI width) |
+| SHL-04 | Phase 20 | Pending (`docs/r9-modern-rc-and-starship-plan.md` W3: native `r9-starship` reading `starship.toml` + `/srv/starship` daemon) |
+| SHL-05 | Phase 20 | Pending (`docs/r9-modern-rc-and-starship-plan.md` W4: `r9pkgs`, `r9-nixcfg`, `r9-rebuild` `svc/starship.toml` parity & gate) |
