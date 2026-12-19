@@ -52,6 +52,7 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-desktop-ttf-font.nix",
     "valid-programs-rc-starship.nix",
     "valid-starship-desktop.nix",
+    "valid-gfx05.nix",
     "valid-launch-base-hooks.nix",
     "valid-arch-x86_64.nix",
     "valid-arch-aarch64.nix",

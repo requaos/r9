@@ -133,6 +133,7 @@ let
     "r9-infer"
     "r9-git"
     "r9-starship"
+    "gfx05"
     "rio"
     "acme"
     "sam"
@@ -404,6 +405,7 @@ let
     , autoUpgradeEnable ? false
     , gitEnable ? false
     , starshipEnable ? false
+    , gfx05Enable ? false
     , userPackages ? [ ]
     }:
     (if cpuEnable then [ "cpusrv" "exportfs" "beacon" ] else [ ])
@@ -427,6 +429,7 @@ let
     ++ (if autoUpgradeEnable then [ "r9-rebuild" ] else [ ])
     ++ (if gitEnable then [ "r9-git" ] else [ ])
     ++ (if starshipEnable then [ "r9-starship" ] else [ ])
+    ++ (if gfx05Enable then [ "gfx05" ] else [ ])
     ++ builtins.filter has_package userPackages;
 in
 {

@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **392** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **393** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -14,7 +14,7 @@ Total leaf options: **392** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `mesh` | 22 |
 | `security` | 10 |
 | `services` | 171 |
-| `programs` | 140 |
+| `programs` | 141 |
 | `users` | 2 |
 
 ## system (8)
@@ -307,10 +307,11 @@ Total leaf options: **392** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.webfs.timeoutMs` | int | 30000 | — | Projected into canonical spec and generation digest. |
 | `services.webfs.userAgent` | str | "r9-webfs/1.0" | — | Maps to webfs -m/-s/-A unit arguments. |
 
-## programs (140)
+## programs (141)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
+| `programs.gfx05.enable` | bool | false | — | Auto-wires the gfx05 package (GFX-05's program); no unit. |
 | `programs.git.allowFullRepack` | bool | false | — | Written to svc/git.cfg. |
 | `programs.git.defaultBranch` | str | "main" | — | Written to svc/git.cfg. |
 | `programs.git.enable` | bool | true | — | Writes svc/git.cfg and auto-wires r9-git package. |

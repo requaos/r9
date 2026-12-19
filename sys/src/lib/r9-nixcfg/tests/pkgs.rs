@@ -53,6 +53,7 @@ fn catalog_has_required_names_and_guitools_aliases() {
         "ventisrv",
         "r9-git",
         "r9-starship",
+        "gfx05",
         "stats",
         "bar",
         "paint",
@@ -75,6 +76,11 @@ fn catalog_has_required_names_and_guitools_aliases() {
     assert_eq!(starship.binary_crate, Some("r9-starship"));
     assert_eq!(starship.allowed_layers, &["system"]);
     assert_eq!(starship.bins, &["/<objtype>/bin/r9-starship", "/bin/starship"]);
+    // GFX-05's program (plan 14-02's T7): one bin, by its own name.
+    let gfx05 = pkgs::lookup("gfx05").unwrap();
+    assert_eq!(gfx05.binary_crate, Some("gfx05"));
+    assert_eq!(gfx05.allowed_layers, &["system"]);
+    assert_eq!(gfx05.bins, &["/<objtype>/bin/gfx05"]);
     let nerd_fonts = pkgs::lookup("r9-nerd-fonts").unwrap();
     assert_eq!(nerd_fonts.binary_crate, None);
     assert_eq!(nerd_fonts.allowed_layers, &["source"]);

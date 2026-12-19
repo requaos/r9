@@ -28,6 +28,7 @@ let
     autoUpgradeEnable = config.system.autoUpgrade.enable;
     gitEnable = config.programs.git.enable;
     starshipEnable = config.programs.starship.enable;
+    gfx05Enable = config.programs.gfx05.enable;
     userPackages = lib.concatMap (user: user.packages) (builtins.attrValues config.users.users);
   };
 

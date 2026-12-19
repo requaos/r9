@@ -626,6 +626,7 @@ pub fn rebuild_effect(path: &str) -> &'static str {
             "Projected into canonical spec/digest; security policy input."
         }
         "programs.git.enable" => "Writes svc/git.cfg and auto-wires r9-git package.",
+        "programs.gfx05.enable" => "Auto-wires the gfx05 package (GFX-05's program); no unit.",
         "programs.git.geometricFactor"
         | "programs.git.packCacheMiB"
         | "programs.git.allowFullRepack"

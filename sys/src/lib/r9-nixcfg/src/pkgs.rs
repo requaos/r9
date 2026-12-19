@@ -227,6 +227,7 @@ pub const CATALOG: &[PackageRecord] = &[
         &["/<objtype>/bin/r9-starship", "/bin/starship"],
         &[],
     ),
+    sys_pkg!("gfx05"),
     sys_pkg!("rio"),
     sys_pkg!("acme"),
     pkg(
@@ -411,6 +412,7 @@ pub struct RoleAutoWire {
     pub auto_upgrade: bool,
     pub git: bool,
     pub starship: bool,
+    pub gfx05: bool,
     pub user_packages: Vec<String>,
 }
 
@@ -486,6 +488,9 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
     }
     if selection.starship {
         add(&mut packages, "r9-starship");
+    }
+    if selection.gfx05 {
+        add(&mut packages, "gfx05");
     }
     for name in &selection.user_packages {
         if has_package(name) {
@@ -576,6 +581,7 @@ mod tests {
             "migctl",
             "r9-git",
             "r9-starship",
+            "gfx05",
             "stats",
             "bar",
             "paint",
@@ -614,6 +620,22 @@ mod tests {
         assert!(fonts.sysroot_files.is_empty());
         assert!(is_source_package("r9-nerd-fonts"));
         assert!(!is_initrd_package("r9-nerd-fonts"));
+    }
+
+    #[test]
+    fn gfx05_catalog_entry_and_role_auto_wiring_match_contract() {
+        // Plan 14-02's T7 (D-07): one binary, by the program's own name.
+        let gfx05 = lookup("gfx05").unwrap();
+        assert_eq!(gfx05.binary_crate, Some("gfx05"));
+        assert_eq!(gfx05.allowed_layers, SYSTEM_LAYERS);
+        assert_eq!(gfx05.bins, &["/<objtype>/bin/gfx05"]);
+        assert!(gfx05.sysroot_files.is_empty());
+        assert!(allowed_in_layer("gfx05", "system"));
+        assert!(!is_source_package("gfx05"));
+        assert!(!is_initrd_package("gfx05"));
+
+        let selection = RoleAutoWire { gfx05: true, ..RoleAutoWire::default() };
+        assert_eq!(role_system_packages(&selection), vec!["gfx05"]);
     }
 
     #[test]

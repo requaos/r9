@@ -268,6 +268,9 @@ const STARSHIP_SETTINGS: OptionNode = group(&[
     ("custom", leaf(LeafType::AttrsOfAttrs, DefaultRule::EmptyAttrs)),
 ]);
 
+/// GFX-05's program (plan 14-02's T7): a package alone, no unit.
+const GFX05: OptionNode = group(&[("enable", bool_leaf(false))]);
+
 const STARSHIP: OptionNode = group(&[
     ("enable", bool_leaf(false)),
     ("mode", leaf(LeafType::Enum(&["daemon", "oneshot"]), DefaultRule::Str("daemon"))),
@@ -283,6 +286,7 @@ pub const PROGRAMS: OptionNode = group(&[
     ("toolchain", TOOLCHAIN),
     ("rc", RC),
     ("starship", STARSHIP),
+    ("gfx05", GFX05),
 ]);
 
 #[allow(dead_code)]
@@ -725,6 +729,13 @@ pub struct ProgramsSpec {
     pub toolchain: ToolchainSpec,
     pub rc: RcSpec,
     pub starship: StarshipSpec,
+    pub gfx05: Gfx05Spec,
+}
+
+/// `programs.gfx05`: GFX-05's program, a package alone.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Gfx05Spec {
+    pub enable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1829,6 +1840,10 @@ fn modules_json(modules: &StarshipModulesSpec) -> String {
     ])
 }
 
+pub(super) fn gfx05_json(spec: &Gfx05Spec) -> String {
+    json_object(vec![("enable", spec.enable.to_string())])
+}
+
 pub(super) fn starship_json(spec: &StarshipSpec) -> String {
     let settings = &spec.settings;
     let settings_json = json_object(vec![
@@ -2076,6 +2091,10 @@ mod tests {
         assert_eq!(child(history, "maxEntries").default, DefaultRule::Int(10000));
         assert_eq!(child(history, "ignoreDuplicates").default, DefaultRule::Bool(true));
         assert_eq!(child(history, "ignoreSpace").default, DefaultRule::Bool(true));
+
+        let gfx05 = child(&PROGRAMS, "gfx05");
+        assert_eq!(child(gfx05, "enable").default, DefaultRule::Bool(false));
+        assert_eq!(gfx05.children.len(), 1);
 
         let starship = child(&PROGRAMS, "starship");
         assert_eq!(child(starship, "enable").default, DefaultRule::Bool(false));

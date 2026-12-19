@@ -512,6 +512,14 @@ in
       };
     };
 
+    # Plan 14-02's T7 (D-05, D-07): GFX-05's program.  gfx05 renders a
+    # triangle through Venus, reads it back through the kernel and checks it;
+    # a package alone, it starts no unit.  It needs a kernel that drives the
+    # GL device (the desktop profiles) and the device on the venue.
+    programs.gfx05 = {
+      enable = boolOption false;
+    };
+
     # Seam for time.* option tree.
   };
 

@@ -10,7 +10,7 @@ use rowan::ast::AstNode;
 use crate::error::{NixCfgError, SourceSpan};
 use crate::parser::compute_line_starts;
 use crate::schema::{
-    Arch, AuthorityMode, DesktopRole, Ipv4Config, NodeSpec, RcSpec, StarshipEntrySpec,
+    Arch, AuthorityMode, DesktopRole, Gfx05Spec, Ipv4Config, NodeSpec, RcSpec, StarshipEntrySpec,
     StarshipEntryValue, StarshipModulesSpec, StarshipSettingsSpec, StarshipSpec,
     desktop_customization_leaves,
 };
@@ -340,6 +340,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         auto_upgrade: spec.auto_upgrade,
         git: spec.programs.git.enable,
         starship: spec.programs.starship.enable,
+        gfx05: spec.programs.gfx05.enable,
         user_packages: spec
             .users
             .users
@@ -645,6 +646,14 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     ) {
         out.push_str("  programs.starship = ");
         out.push_str(&format_nix_value(&starship_value, 1));
+        out.push_str(";\n\n");
+    }
+    if let Some(gfx05_value) = strip_nix_defaults(
+        &gfx05_to_nix(&spec.programs.gfx05),
+        Some(&gfx05_to_nix(&Gfx05Spec::default())),
+    ) {
+        out.push_str("  programs.gfx05 = ");
+        out.push_str(&format_nix_value(&gfx05_value, 1));
         out.push_str(";\n\n");
     }
 
@@ -2024,6 +2033,10 @@ fn starship_settings_to_nix(settings: &StarshipSettingsSpec) -> NixValue {
         ("envVar", nv_entries(&settings.env_var)),
         ("custom", nv_entries(&settings.custom)),
     ])
+}
+
+fn gfx05_to_nix(spec: &Gfx05Spec) -> NixValue {
+    nv_attrs(vec![("enable", NixValue::Bool(spec.enable))])
 }
 
 fn starship_to_nix(spec: &StarshipSpec) -> NixValue {

@@ -33,10 +33,10 @@ use self::desktop_apps::{
 };
 pub use self::network_time::{EnvironmentSpec, Ipv4Config, NetworkInterfaceSpec};
 pub use self::programs_users::{
-    CharacterModuleSpec, CmdDurationModuleSpec, DirectoryModuleSpec, GitBranchModuleSpec, GitSpec,
-    GitStatusModuleSpec, HostnameModuleSpec, JobsModuleSpec, MemoryUsageModuleSpec,
-    NixShellModuleSpec, PrincipalSpec, ProgramsSpec, R9GenerationModuleSpec, R9MeshModuleSpec,
-    RcAutosuggestSpec, RcColorsSpec, RcCompletionsSpec, RcHistorySpec, RcSpec,
+    CharacterModuleSpec, CmdDurationModuleSpec, DirectoryModuleSpec, Gfx05Spec,
+    GitBranchModuleSpec, GitSpec, GitStatusModuleSpec, HostnameModuleSpec, JobsModuleSpec,
+    MemoryUsageModuleSpec, NixShellModuleSpec, PrincipalSpec, ProgramsSpec, R9GenerationModuleSpec,
+    R9MeshModuleSpec, RcAutosuggestSpec, RcColorsSpec, RcCompletionsSpec, RcHistorySpec, RcSpec,
     RcSyntaxHighlightSpec, RustModuleSpec, StarshipEntrySpec, StarshipEntryValue,
     StarshipModulesSpec, StarshipSettingsSpec, StarshipSpec, StatusModuleSpec, TimeModuleSpec,
     ToolchainSpec, UserSpec, UsernameModuleSpec, UsersSpec,
@@ -58,8 +58,8 @@ use self::network_time::{
     validate_timezone,
 };
 use self::programs_users::{
-    PROGRAMS, USERS, default_user_home, project_rc, project_starship, rc_json, starship_json,
-    validate_git, validate_rc, validate_starship, validate_users,
+    PROGRAMS, USERS, default_user_home, gfx05_json, project_rc, project_starship, rc_json,
+    starship_json, validate_git, validate_rc, validate_starship, validate_users,
 };
 use self::security_mesh::{
     AUTHORITY, CC_AGENT, CPU, CRLSYNC, DISCOVER, DMZ, ENROLLSRV, JOIN, ROADS, SECURITY,
@@ -493,6 +493,7 @@ pub fn default_value(
                     &["programs", "starship", "enable"],
                     &span,
                 )?,
+                gfx05: resolve_bool(fixpoint, budget, &["programs", "gfx05", "enable"], &span)?,
                 user_packages: resolve_user_packages(fixpoint, budget, &span)?,
             };
             packages.extend(crate::pkgs::role_system_packages(&selection));
@@ -1538,6 +1539,10 @@ impl NodeSpec {
         let rc = project_rc(&rc_map)?;
         let starship_map = get_submap(&programs_map, "starship")?;
         let starship = project_starship(&starship_map)?;
+        let gfx05_map = get_submap(&programs_map, "gfx05")?;
+        let gfx05 = Gfx05Spec {
+            enable: opt_bool(&gfx05_map, "programs.gfx05.enable", "enable")?.unwrap_or(false),
+        };
 
         let principals_map = get_submap(&users_map, "principals")?;
         let mut principals = BTreeMap::new();
@@ -1616,6 +1621,7 @@ impl NodeSpec {
             auto_upgrade,
             git: git.enable,
             starship: starship.enable,
+            gfx05: gfx05.enable,
             user_packages,
         };
         let mut effective_system = raw_system_packages.clone();
@@ -1693,7 +1699,7 @@ impl NodeSpec {
             },
             discover,
             security,
-            programs: ProgramsSpec { git, toolchain, rc, starship },
+            programs: ProgramsSpec { git, toolchain, rc, starship, gfx05 },
             users: UsersSpec { principals, users },
             services: ServiceRoles {
                 venti,
@@ -2233,6 +2239,7 @@ impl NodeSpec {
         ]);
 
         let programs_json = json_object(vec![
+            ("gfx05", gfx05_json(&self.programs.gfx05)),
             (
                 "git",
                 json_object(vec![
