@@ -7,9 +7,12 @@
 //! `u64` size and a `u64` mtime, padded to eight bytes.  A name is opaque
 //! bytes to [`MAX_NAME`] = 16,384 and compares byte for byte.
 //!
-//! The newest record wins. Tombstones preserve `rec_len` and clear the
-//! rest in place. When dead bytes exceed half the file, compaction keeps
-//! the newest live record per name in file order.
+//! The newest record wins. A record superseded by a newer one of its name
+//! is tombstoned at once, and a tombstone of a name takes every live record
+//! of it: a directory read again never finds an older version of a removed
+//! name. Tombstones preserve `rec_len` and clear the rest in place. When
+//! dead bytes exceed half the file, compaction keeps the newest live record
+//! per name in file order.
 //!
 //! A scan can skip malformed records only when their lengths are trustworthy.
 //! [`Dir::from_bytes`] rejects a directory if the scan reports any bad record.
@@ -225,15 +228,21 @@ impl Dir {
         decode_at(&self.bytes, offset)
     }
 
-    /// Append a live record; a same-name record becomes garbage.
+    /// Append a live record; a same-name record becomes garbage — in the
+    /// bytes too, not only in the count.  Left alive under a later record
+    /// of its name, it came back when a tombstone took that newer record
+    /// and the file was read again.
     pub fn push(&mut self, entry: &DirEntry) -> Result<()> {
         if entry.name.is_empty() {
             return Err(FossilError::Corrupt("an empty name"));
         }
         let old_len = self.bytes.len();
         encode_entry(entry, &mut self.bytes)?;
-        if let Some(old) = self.live.insert(entry.name.clone(), old_len) {
-            self.dead_bytes += rec_len_at(&self.bytes, old).unwrap_or(0);
+        if let Some(old) = self.live.insert(entry.name.clone(), old_len)
+            && let Some(rec_len) = tombstone_at(&mut self.bytes, old)
+        {
+            self.dead_bytes += rec_len;
+            self.dirty_from = self.dirty_from.min(old);
         }
         self.set_size();
         self.header_dirty = true;
@@ -242,7 +251,10 @@ impl Dir {
         Ok(())
     }
 
-    /// Tombstone the newest live record with `name`; `false` when absent.
+    /// Tombstone every live record of `name`, the newest first; `false`
+    /// when the name is not held.  A directory written before a superseded
+    /// record was tombstoned at its push still carries such records alive,
+    /// and the newest alone is not the name.
     pub fn tombstone(&mut self, name: &[u8]) -> bool {
         let Some(offset) = self.live.get(name).copied() else {
             return false;
@@ -253,6 +265,18 @@ impl Dir {
         self.live.remove(name);
         self.dead_bytes += rec_len;
         self.dirty_from = self.dirty_from.min(offset);
+        let mut superseded = Vec::new();
+        scan(&self.bytes, &mut 0, &mut None, &mut |record| {
+            if record.kind != KIND_TOMBSTONE && record.name == name {
+                superseded.push(record.offset);
+            }
+        });
+        // Already counted dead, by the push or the read that found them.
+        for other in superseded {
+            if tombstone_at(&mut self.bytes, other).is_some() {
+                self.dirty_from = self.dirty_from.min(other);
+            }
+        }
         self.maybe_compact();
         true
     }

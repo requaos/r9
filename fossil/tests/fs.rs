@@ -242,6 +242,85 @@ fn a_non_empty_directory_refuses_removal() {
     fs.remove(b"/d").expect("the empty directory removes");
 }
 
+/// A removed file is gone from the directory's bytes, not only from its
+/// map.  A written file has two records — the create's empty one and the
+/// flush's — and in a directory too large to compact, the tombstone of the
+/// newer one left the older alive: read again, as every later operation
+/// reads a directory, the file was back as its previous version.
+#[test]
+fn a_removed_file_stays_removed_when_its_directory_is_read_again() {
+    let (mut fs, _log) = new_fs(64 * MIB);
+    fs.mkdir(b"/d").expect("d mkdirs");
+    // Live records only, so that x's tombstones stay under the compaction
+    // line: compaction drops the superseded record and hides the fault.
+    for index in 0..12u8 {
+        fs.create(format!("/d/filler{index:02}").as_bytes()).expect("a filler creates");
+    }
+    fs.create(b"/d/x").expect("x creates");
+    fs.write(b"/d/x", 0, b"one\n").expect("x writes once");
+    fs.write(b"/d/x", 0, b"one and two\n").expect("x writes again");
+    let size_before_remove = fs.lookup(b"/d").expect("d is there").size;
+    fs.remove(b"/d/x").expect("x removes");
+    let size_after_remove = fs.lookup(b"/d").expect("d is there").size;
+    assert_eq!(
+        size_after_remove, size_before_remove,
+        "the directory did not compact: the tombstones stayed under its line"
+    );
+
+    // This filesystem, /d loaded from the store as the next operation loads it.
+    let listed = fs.list(b"/d", |entry| assert_ne!(entry.name, b"x")).expect("d lists");
+    assert_eq!(listed, 12, "x is in no listing");
+    assert_eq!(fs.lookup(b"/d/x").expect_err("x is gone"), FossilError::NotFound);
+    assert_eq!(fs.lookup(b"/d").expect("d is there").size, size_after_remove);
+
+    // A filesystem opened over the store.
+    let dev = fs.into_store().into_device();
+    let mut reopened: TestFs<_> = Fs::open(dev, options()).expect("the filesystem reopens");
+    assert_eq!(
+        reopened.lookup(b"/d/x").expect_err("x is gone after a reopen"),
+        FossilError::NotFound
+    );
+    assert_eq!(reopened.list(b"/d", |entry| assert_ne!(entry.name, b"x")).expect("d lists"), 12);
+    reopened.create(b"/d/x").expect("the name is free again");
+    assert_eq!(reopened.lookup(b"/d/x").expect("x is back").size, 0);
+}
+
+/// The directories an earlier build wrote: a superseded record left alive
+/// in the bytes.  A tombstone of its name is a tombstone of every live
+/// record of that name, whatever the bytes carry — and with no compaction
+/// to hide it.
+#[test]
+fn a_tombstone_takes_every_live_record_of_the_name() {
+    let record = |entry: &DirEntry| {
+        let mut out = Vec::new();
+        dir::encode_entry(entry, &mut out).expect("the record encodes");
+        out
+    };
+    let mut bytes = vec![0u8; dir::DIR_HEADER_SIZE];
+    bytes[..6].copy_from_slice(&dir::DIR_MAGIC);
+    bytes[6] = dir::DIR_VERSION;
+    for index in 0..12u8 {
+        let entry =
+            DirEntry::file(name(format!("keep{index:02}").as_bytes()), tree::ZERO_SCORE, 1, 0);
+        bytes.extend(record(&entry));
+    }
+    // As `push` wrote before 2026-12-19: two live records of one name.
+    bytes.extend(record(&DirEntry::file(name(b"x"), tree::ZERO_SCORE, 0, 0)));
+    bytes.extend(record(&DirEntry::file(name(b"x"), [7; 32], 9, 0)));
+    let length = bytes.len() as u64;
+    bytes[8..16].copy_from_slice(&length.to_le_bytes());
+    let mut dir = Dir::from_bytes(bytes).expect("the directory reads");
+    assert_eq!(dir.lookup(b"x").expect("the newest x is live").size, 9);
+    let length = dir.len();
+
+    assert!(dir.tombstone(b"x"), "x tombstones");
+    assert!(dir.lookup(b"x").is_none(), "and is gone from the map");
+    assert_eq!(dir.len(), length, "the directory did not compact");
+    let reread = Dir::from_bytes(dir.bytes().to_vec()).expect("the directory reads again");
+    assert!(reread.lookup(b"x").is_none(), "and stays gone when the bytes are read again");
+    assert_eq!(reread.entries().len(), 12);
+}
+
 #[test]
 fn compaction_keeps_the_newest_live_entry_and_drops_the_rest() {
     let mut dir = Dir::new();
