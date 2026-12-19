@@ -1,0 +1,108 @@
+#!/usr/bin/env expect -f
+# gates/rustc/rustc-live-x64.expect — drives the live native rustc gate (x86_64).
+#
+# Boots the x86_64 q35 chain image with the gate's disposable chain-image
+# overlay, mounts ramfs on /tmp, runs `rustc --version`, compiles hello.rs
+# natively with rustc + cranelift + rust-lld and runs the produced ELF64.
+# Every stage is named on failure.
+#
+# Required env: R9_ISO R9_RUSTC_LOG
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
+
+set timeout 600
+match_max -d 65536
+
+foreach v {R9_ISO R9_RUSTC_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "rustc-live-x64: \$$v unset"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "qemu64"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "2048M"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "rustc-live-x64-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_RUSTC_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m $MEM -accel $ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $TAG
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_RUSTC_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    puts stderr "rustc-live-x64: FAILED — $why"
+    cleanup
+    exit 1
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "rustc-live-x64: stage ok — $name" }
+        timeout { stop "TIMEOUT at stage: $name" }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+}
+proc slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|unresolvable fault|exited: "fault"|exited: "abort"} {
+        stop "FATAL marker on the wire — aborting"
+    }
+    -re {\r?\nerror(\[|:)} {
+        stop "rustc error on the wire — aborting"
+    }
+    -re {\r?\nrc: [^\r\n]*syntax error} {
+        stop "rc syntax error on the wire — aborting"
+    }
+}
+
+stage banner {r9 from the Internet}
+stage paqfs {paqfs\.\.\.}
+stage prompt {% }
+
+# Writable /tmp venue (the chain's /tmp is read-only paqfs).
+slow "ramfs"
+stage ramfs-prompt {% }
+
+slow "/amd64/r9-sysroot/bin/rustc --version"
+stage rustc-version {rustc 1\.95\.0-nightly \(842bd5be2 2026-01-29\)}
+stage rustc-version-prompt {% }
+
+set timeout 600
+slow "/amd64/r9-sysroot/bin/rustc --sysroot /amd64/r9-sysroot '--edition=2021' -C 'linker=/amd64/r9/rust-lld' -C 'link-arg=-T/amd64/r9/x86_64-r9-user.ld' -o /tmp/hello /amd64/r9/hello.rs"
+stage compile-prompt {% }
+
+slow "/tmp/hello"
+stage hello-output {rustc-live: hello from rustc on r9 \(42\)}
+stage hello-exited {process [0-9]+ exited: ""}
+stage hello-prompt {% }
+
+log_file
+set fh [open $env(R9_RUSTC_LOG) r]
+set whole [read $fh]
+close $fh
+foreach bad {"WATCHDOG:" "user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "unresolvable fault" {exited: "fault"} {exited: "abort"} "bad fd" \
+             "bad user buffer"} {
+    if {[string match "*$bad*" $whole]} {
+        stop "whole-capture scan found '$bad'"
+    }
+}
+
+puts stderr "rustc-live-x64: ALL STAGES PASS — native rustc compiled, linked and ran hello.rs on live r9"
+cleanup
+exit 0
