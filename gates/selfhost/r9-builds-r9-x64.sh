@@ -577,7 +577,7 @@ done
 patch_vendor_for_r9() {
 	local out=$1
 	python3 - "$out" <<'PATCHVENDOR'
-import hashlib, json, os, sys
+import hashlib, json, os, sys, tomllib
 root = sys.argv[1]
 
 def rehash(crate, rel):
@@ -590,9 +590,21 @@ def rehash(crate, rel):
         files[rel] = hashlib.sha256(open(os.path.join(crate, rel), 'rb').read()).hexdigest()
         json.dump(data, open(ck, 'w'))
 
+def pkg_name(crate):
+    manifest = os.path.join(crate, 'Cargo.toml')
+    if not os.path.isfile(manifest):
+        return ''
+    try:
+        return tomllib.load(open(manifest, 'rb')).get('package', {}).get('name', '')
+    except Exception:
+        return ''
+
 for name in sorted(os.listdir(root)):
     crate = os.path.join(root, name)
-    if name.startswith('cc-'):
+    if not os.path.isdir(crate):
+        continue
+    package = pkg_name(crate)
+    if package == 'cc':
         tf = os.path.join(crate, 'src', 'tempfile.rs')
         if not os.path.isfile(tf):
             continue
@@ -603,7 +615,7 @@ for name in sorted(os.listdir(root)):
             continue
         open(tf, 'w').write(text.replace(old, new, 1))
         rehash(crate, 'src/tempfile.rs')
-    elif name == 'x25519-dalek' or name.startswith('x25519-dalek-'):
+    elif package == 'x25519-dalek':
         xf = os.path.join(crate, 'src', 'x25519.rs')
         if not os.path.isfile(xf):
             continue
@@ -722,7 +734,7 @@ locks = {
 }
 needed = set()
 for label, starts in [
-    ('root', ['x86_64', 'port', 'crypto', 'ds', 'venti', 'fossil']),
+    ('root', ['aarch64', 'x86_64', 'port', 'crypto', 'ds', 'venti', 'fossil']),
     ('fossilsrv', ['fossilsrv']),
     ('rio', ['rio']),
 ]:
@@ -743,16 +755,9 @@ for label, starts in [
                 needed.add(key)
             for dn, dv in deps:
                 stack.append((dn, dv))
-counts = {}
-for n, _ in needed:
-    counts[n] = counts.get(n, 0) + 1
-names, used = {}, set()
-for n, v in sorted(needed):
-    cand = n if counts[n] == 1 else f'{n}-{v}'
-    if cand in used:
-        cand = f'{n}-{v}'
-    used.add(cand)
-    names[(n, v)] = cand
+names = {}
+for i, key in enumerate(sorted(needed)):
+    names[key] = f'v{i:x}'
 missing = [k for k in sorted(needed) if k not in found]
 if missing:
     sys.exit(f'vendor prune: missing crate copies: {missing}')
