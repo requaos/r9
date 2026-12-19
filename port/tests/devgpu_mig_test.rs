@@ -12,12 +12,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+#[path = "common/gpu_aperture.rs"]
+mod gpu_aperture;
+
+use gpu_aperture::SimAperture;
 use port::Result;
 use port::chan::EXT_OBINARY;
 use port::dat::{ORDWR, OREAD, OWRITE};
 use port::devgpu::{
-    self, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigState, GpuDevice, GpuRect, GpuResRemapTable,
-    NODE_CTXDIR, NODE_STATE_BIN, VIRTIO_GPU_CAPSET_VENUS,
+    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuCtxMigState, GpuDevice, GpuRect,
+    GpuResRemapTable, NODE_CTXDIR, NODE_STATE_BIN, VIRTIO_GPU_CAPSET_VENUS,
 };
 use port::migration_wire::{
     GRES_FLAG_BLOB, GRES_FLAG_HOST_VISIBLE, GRES_FLAG_MUTABLE_VRAM, GRES_FLAG_RIO_SURFACE,
@@ -35,6 +39,8 @@ struct MockState {
     completed: BTreeSet<(u32, u64)>,
     auto_complete: bool,
     blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
+    /// The device's host memory aperture (1 MiB: no test fills it).
+    aperture: SimAperture,
 }
 
 impl MockState {
@@ -43,6 +49,7 @@ impl MockState {
             features,
             capsets: vec![CapsetInfo { index: 0, capset_id: 4, max_version: 1, max_size: 0x1000 }],
             auto_complete: true,
+            aperture: SimAperture::new(1 << 20),
             ..Self::default()
         }
     }
@@ -117,6 +124,34 @@ impl GpuBackend for MockGpu {
 
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
+    }
+
+    fn hostmem_size(&self) -> Option<u64> {
+        self.state.borrow().aperture.size()
+    }
+
+    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
+        let mut state = self.state.borrow_mut();
+        let exists = state.resources.contains_key(&resource_id);
+        // Logged as the packet the device's backend would put on the
+        // controlq, so a test reads one ordered wire.
+        state.packets.push(devgpu::encode_resource_map_blob(resource_id, offset));
+        state.aperture.map(resource_id, offset, len, exists)
+    }
+
+    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        // As `map_blob`: the wire's UNMAP_BLOB.
+        state.packets.push(devgpu::encode_resource_unmap_blob(resource_id));
+        state.aperture.unmap(resource_id)
+    }
+
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().aperture.write(resource_id, at, bytes)
+    }
+
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
+        self.state.borrow_mut().aperture.read(resource_id, at, out)
     }
 
     fn host_blit(

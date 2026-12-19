@@ -2157,7 +2157,7 @@ const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(
 const GPU_BAR_OFFSET: u64 = 16 << 20;
 
 /// The GPU's registers-BAR address in the DTB's 64-bit window.
-#[cfg(dev_gpu)]
+#[cfg(any(test, dev_gpu))]
 fn gpu_bar_at(win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
     if bar_size == 0 {
         return None;
@@ -2165,6 +2165,22 @@ fn gpu_bar_at(win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
     let at = win_base.checked_add(GPU_BAR_OFFSET)?;
     let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
     (inside && at % bar_size == 0).then_some(at)
+}
+
+/// The GPU's host memory aperture-BAR address in the DTB's 64-bit window:
+/// the first `bar_size`-aligned address at or past `past` (the end of the
+/// registers' BAR), inside the window.  The input devices' slots (64 MiB
+/// and 16 MiB steps on) are placed independently: a BAR larger than
+/// theirs lies above them.  A size that is not a power of two is no BAR
+/// size.  Pure: host-testable beside the bind path.
+#[cfg(any(test, dev_gpu))]
+fn gpu_hostmem_bar_at(win_base: u64, win_size: u64, past: u64, bar_size: u64) -> Option<u64> {
+    if !bar_size.is_power_of_two() {
+        return None;
+    }
+    let at = past.checked_add(bar_size - 1)? & !(bar_size - 1);
+    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
+    (inside && at.is_multiple_of(bar_size)).then_some(at)
 }
 
 #[cfg(dev_gpu)]
@@ -2232,6 +2248,31 @@ impl port::virtio::GpuDma for GpuDmaPages {
     }
 }
 
+/// The GPU's host memory aperture as the arch reaches it: the BAR the
+/// shared-memory capability names, mapped by the bind in device pages.
+#[cfg(dev_gpu)]
+struct GpuAperture {
+    range: VirtRange,
+}
+
+#[cfg(dev_gpu)]
+impl port::virtio::Aperture for GpuAperture {
+    fn store(&self, offset: usize, bytes: &[u8]) {
+        // The aperture is Device memory (the bind's attributes), where
+        // only naturally aligned accesses are allowed: a byte at a time,
+        // volatile.
+        for (i, &byte) in bytes.iter().enumerate() {
+            io::write_reg8(&self.range, offset + i, byte);
+        }
+    }
+
+    fn load(&self, offset: usize, out: &mut [u8]) {
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = io::read_reg8(&self.range, offset + i);
+        }
+    }
+}
+
 /// The 2D scanout format the desktop backend serves.  The portable
 /// backend binds A8B8G8R8 (121), which qemu's software 2D device takes
 /// but virglrenderer's GLES format table refuses; B8G8R8A8 is in both.
@@ -2247,7 +2288,7 @@ const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 /// backend's.
 #[cfg(dev_gpu)]
 struct DesktopGpu<M: RingMem> {
-    inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
+    inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages, GpuAperture>,
     device: Option<Regs>,
     scanout: GpuDmaPages,
     width: u32,
@@ -2273,7 +2314,7 @@ fn gpu_display_event_pending() -> bool {
 #[cfg(dev_gpu)]
 impl<M: RingMem> DesktopGpu<M> {
     fn new(
-        inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages>,
+        inner: port::virtio::VirtioGpuBackend<M, GpuDmaPages, GpuAperture>,
         device: Option<Regs>,
         width: u32,
         height: u32,
@@ -2297,9 +2338,11 @@ impl<M: RingMem> DesktopGpu<M> {
         if self.resource.is_some() {
             return Ok(());
         }
+        // The scanouts' ODD ids, against the device core's even ones: the
+        // device holds one resource table (`GpuDevice`'s `next_resource_id`).
         let res = self.next_resource;
         self.next_resource =
-            res.checked_add(1).ok_or("virtio-gpu: scanout resource ids exhausted")?;
+            res.checked_add(2).ok_or("virtio-gpu: scanout resource ids exhausted")?;
         let entries = self.scanout.entries().to_vec();
         port::virtio::bind_scanout_resource(
             &mut self.inner,
@@ -2369,6 +2412,31 @@ impl<M: RingMem> port::devgpu::GpuBackend for DesktopGpu<M> {
 
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> port::Result<bool> {
         port::devgpu::GpuBackend::fence_completed(&mut self.inner, ctx_id, fence_id)
+    }
+
+    fn hostmem_size(&self) -> Option<u64> {
+        port::devgpu::GpuBackend::hostmem_size(&self.inner)
+    }
+
+    fn map_blob(
+        &mut self,
+        resource_id: u32,
+        offset: u64,
+        len: u64,
+    ) -> port::Result<port::devgpu::BlobMap> {
+        port::devgpu::GpuBackend::map_blob(&mut self.inner, resource_id, offset, len)
+    }
+
+    fn unmap_blob(&mut self, resource_id: u32) -> port::Result<()> {
+        port::devgpu::GpuBackend::unmap_blob(&mut self.inner, resource_id)
+    }
+
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> port::Result<()> {
+        port::devgpu::GpuBackend::blob_write(&mut self.inner, resource_id, at, bytes)
+    }
+
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> port::Result<()> {
+        port::devgpu::GpuBackend::blob_read(&mut self.inner, resource_id, at, out)
     }
 
     fn supports_host_blit(&self) -> bool {
@@ -2534,6 +2602,50 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
     io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
     io::write_reg(ecam, cfg + bar_off, bar_pa as u32);
     io::write_reg(ecam, cfg + bar_off + 4, (bar_pa >> 32) as u32);
+    // The host memory aperture's BAR (a virtio-gpu with `hostmem`): sized,
+    // placed size-aligned past the registers' BAR and written while
+    // memory decoding is off — necessarily so: the aperture's region is
+    // host RAM, and a sizing probe's all-ones address decoded for an
+    // instant is a RAM slot KVM refuses (QEMU aborts; measured on the
+    // x86_64 venue 2026-12-18).  A device without
+    // host memory has none; a BAR that is not 64-bit memory or does not
+    // fit leaves the GPU bound without an aperture.
+    let shm_placed = match caps.shared_memory.filter(|shm| shm.length != 0) {
+        None => None,
+        Some(shm) => {
+            let shm_bar = shm.bar as usize;
+            if shm_bar == 0 || shm_bar >= 6 {
+                println!(
+                    "virtio-gpu: the shared memory capability names no usable BAR — no aperture"
+                );
+                None
+            } else {
+                let shm_off = PCI_OFF_BAR0 + 4 * shm_bar;
+                let orig_lo = read_reg(ecam, cfg + shm_off);
+                if orig_lo & 0x1 != 0 || (orig_lo >> 1) & 0b11 != 0b10 {
+                    println!(
+                        "virtio-gpu: bar{shm_bar} is not a 64-bit memory BAR — no host memory aperture"
+                    );
+                    None
+                } else {
+                    let (hsize, _) = size_bar64(ecam, cfg, shm_off);
+                    match gpu_hostmem_bar_at(win_base, win_size, bar_pa + bar_size, hsize) {
+                        None => {
+                            println!(
+                                "virtio-gpu: the host memory bar{shm_bar} ({hsize:#x}) has no address in the 64-bit mmio window — no aperture"
+                            );
+                            None
+                        }
+                        Some(pa) => {
+                            io::write_reg(ecam, cfg + shm_off, pa as u32);
+                            io::write_reg(ecam, cfg + shm_off + 4, (pa >> 32) as u32);
+                            Some((shm, hsize, pa))
+                        }
+                    }
+                }
+            }
+        }
+    };
     io::write_reg16(
         ecam,
         cfg + PCI_OFF_COMMAND,
@@ -2553,6 +2665,47 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
             return Err("virtio-gpu: registers' BAR map failed");
         }
     };
+    // The aperture: its address read back, and the range the capability
+    // names inside the BAR mapped in device pages as far as either arch
+    // maps an aperture — that mapping is the arch's reach into it.
+    let aperture = shm_placed.and_then(|(shm, hsize, pa)| {
+        let shm_off = PCI_OFF_BAR0 + 4 * shm.bar as usize;
+        let rb = (u64::from(read_reg(ecam, cfg + shm_off + 4)) << 32)
+            | (u64::from(read_reg(ecam, cfg + shm_off)) & !0xF);
+        println!("pci: gpu bar{} pa {pa:#x} size {hsize:#x} readback {rb:#x}", shm.bar);
+        if rb != pa {
+            println!("virtio-gpu: host memory BAR readback mismatch — no aperture");
+            return None;
+        }
+        let page = PAGE_SIZE_4K as u64;
+        let len = shm.length.min(hsize.saturating_sub(shm.offset)).min(virtio::HOSTMEM_MAP_MAX);
+        let at = pa + shm.offset;
+        if len == 0 || !at.is_multiple_of(page) || !len.is_multiple_of(page) {
+            println!("virtio-gpu: the host memory aperture is not whole pages — none");
+            return None;
+        }
+        let phys = PhysRange::with_pa_len(PhysAddr::new(at), len as usize);
+        match map_device_register("virtgpuhostmem", phys, vm::PageSize::Page4K) {
+            Ok(range) => {
+                println!(
+                    "virtio-gpu: host memory aperture {len:#x} bytes at pa {at:#x} (bar{}+{:#x})",
+                    shm.bar, shm.offset
+                );
+                if len < shm.length {
+                    println!(
+                        "virtio-gpu: {:#x} of the {:#x}-byte aperture past that is not mapped",
+                        shm.length - len,
+                        shm.length
+                    );
+                }
+                Some((GpuAperture { range }, len))
+            }
+            Err(msg) => {
+                println!("virtio-gpu: can't map the host memory bar: {msg:?} — no aperture");
+                None
+            }
+        }
+    });
     let device_cap = cap_extents_hold(&caps, bar_size)?;
     if device_cap.length < 8 {
         return Err("virtio-gpu: device config is shorter than events_read/events_clear");
@@ -2633,7 +2786,7 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
     let event_regs = Regs { range: at(device_cap.offset, device_cap.length) };
     let device = Some(Regs { range: event_regs.range.clone() });
     *GPU_EVENT_REGS.lock(&LockNode::new()) = Some(event_regs);
-    let mut inner = port::virtio::VirtioGpuBackend::new(
+    let mut inner = port::virtio::VirtioGpuBackend::<_, GpuDmaPages, GpuAperture>::new(
         queue,
         notify,
         notify_off,
@@ -2644,6 +2797,9 @@ fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
         GPU_SCANOUT_WIDTH,
         GPU_SCANOUT_HEIGHT,
     );
+    if let Some((mem, len)) = aperture {
+        inner.set_hostmem(mem, len);
+    }
     let requested = gpu_resolution_override(dt);
     let modes = match port::devgpu::GpuBackend::display_info(&mut inner) {
         Ok(modes) => modes,
@@ -3393,7 +3549,7 @@ fn bind_sound_inner(dt: &DeviceTree) -> port::Result<()> {
 
 #[cfg(test)]
 mod cap_extents_tests {
-    use super::check_cap_extents;
+    use super::{check_cap_extents, gpu_hostmem_bar_at};
     use port::virtio::{CapTriple, Caps};
 
     /// The live qemu virt virtio-net layout (every arm64 net boot prints
@@ -3408,6 +3564,7 @@ mod cap_extents_tests {
             isr: t(0x1000, 0x1000),
             device: Some(t(0x2000, 0x1000)),
             notify_off_multiplier: 4,
+            shared_memory: None,
         }
     }
 
@@ -3495,6 +3652,33 @@ mod cap_extents_tests {
         // sit in the IRQ-rank band above process/heap locks rather than `DevTop`.
         assert!(super::GPU_EVENT_LOCK_RANK > port::smp::LockRank::HeapAlloc);
     }
+
+    /// The aperture's BAR goes size-aligned past the registers' BAR and
+    /// inside the 64-bit window; above the input devices' slots (64 MiB
+    /// and 16 MiB steps on, placed independently).
+    #[test]
+    fn the_host_memory_bar_takes_the_first_aligned_address_past_the_registers() {
+        // qemu virt: the window is 512 GiB from 0x8000_0000_00; the
+        // registers sit at +16 MiB and are 16 KiB on the gl device.
+        let base = 0x8000_0000_00u64;
+        let window = 512 << 30;
+        let regs_end = base + (16 << 20) + 0x4000;
+        let mib = |n: u64| base + (n << 20);
+        // The gate's 256 MiB (hostmem=256M).
+        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 256 << 20), Some(mib(256)));
+        assert!(mib(256) > mib(64 + 16), "clear of the input devices' slots");
+        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 4 << 30), Some(base + (4 << 30)));
+        // A small aperture rounds up to its own size past the registers.
+        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 4 << 20), Some(mib(20)));
+        assert_eq!(
+            gpu_hostmem_bar_at(base, window, regs_end, 64 << 10),
+            Some(mib(16) + (64 << 10))
+        );
+        // No size, a size that is no BAR size, a BAR the window cannot hold.
+        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 0), None);
+        assert_eq!(gpu_hostmem_bar_at(base, window, regs_end, 3 << 20), None);
+        assert_eq!(gpu_hostmem_bar_at(base, 256 << 20, regs_end, 256 << 20), None);
+    }
 }
 
 // The storage bind's pure decisions, pinned on the host: x86_64's
@@ -3517,6 +3701,7 @@ mod blk_tests {
             isr: t(0x1000, 0x1000),
             device: Some(t(0x2000, 0x1000)),
             notify_off_multiplier: 4,
+            shared_memory: None,
         }
     }
 

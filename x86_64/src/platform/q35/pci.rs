@@ -2692,6 +2692,45 @@ const GPU_SCANOUT_HEIGHT: u32 = 256;
 #[cfg(dev_gpu)]
 const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(4096);
 
+/// The GPU's host memory aperture as the arch reaches it: the BAR the
+/// shared-memory capability names, at the kernel address the bind gave
+/// it.  The device's memory, copied as [`GpuDmaPages`] copies the
+/// scanout's.
+#[cfg(dev_gpu)]
+struct GpuAperture {
+    base: usize,
+    len: usize,
+}
+
+#[cfg(dev_gpu)]
+impl port::virtio::Aperture for GpuAperture {
+    fn store(&self, offset: usize, bytes: &[u8]) {
+        debug_assert!(offset + bytes.len() <= self.len);
+        // SAFETY: the bind mapped the whole aperture and the backend
+        // proved the range inside it (the assert above restates that);
+        // the copy writes exactly `bytes.len()` bytes of device memory.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (self.base + offset) as *mut u8,
+                bytes.len(),
+            )
+        };
+    }
+
+    fn load(&self, offset: usize, out: &mut [u8]) {
+        debug_assert!(offset + out.len() <= self.len);
+        // SAFETY: as `store`; the copy reads the aperture.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.base + offset) as *const u8,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+    }
+}
+
 /// The scanout's DMA-visible pages and their attach-backing entries.
 #[cfg(dev_gpu)]
 struct GpuDmaPages {
@@ -2835,6 +2874,60 @@ fn bind_gpu_inner() -> port::Result<()> {
         ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, bar_off, bar_pa as u32);
         ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, bar_off + 4, (bar_pa >> 32) as u32);
     }
+    // The host memory aperture's BAR (a virtio-gpu with `hostmem`) is
+    // sized and placed by the registers' rules, with memory decoding OFF
+    // around it: the aperture's region is host RAM, and a sizing probe's
+    // all-ones address decoded for an instant is a 256 MiB RAM slot at
+    // 0xffffffff_e0000000, which KVM refuses and QEMU aborts on (measured
+    // 2026-12-18).  The command write below restores decoding.  A device
+    // without host memory has none; one whose BAR cannot be placed says
+    // so, and the GPU binds without an aperture.
+    let shm_placed = match caps.shared_memory.filter(|shm| shm.length != 0) {
+        None => None,
+        Some(shm) => {
+            ecam_write16(
+                g.ecam_base,
+                g.bus,
+                g.dev,
+                g.fun,
+                PCI_OFF_COMMAND,
+                cmd & !PCI_COMMAND_MEMORY,
+            );
+            let shm_off = PCI_OFF_BAR0 + 4 * shm.bar;
+            match size_bar64(g.ecam_base, g.bus, g.dev, g.fun, shm_off) {
+                None => {
+                    println!(
+                        "virtio-gpu: bar{} is not a 64-bit memory BAR — no host memory aperture",
+                        shm.bar
+                    );
+                    None
+                }
+                Some((size, orig)) => match bar_assignment(orig, size, win, None) {
+                    None => {
+                        println!(
+                            "virtio-gpu: the host memory bar{} ({size:#x}) has no placement in the mmio window — no aperture",
+                            shm.bar
+                        );
+                        None
+                    }
+                    Some((pa, fw_assigned)) => {
+                        if !fw_assigned {
+                            ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, shm_off, pa as u32);
+                            ecam_write32(
+                                g.ecam_base,
+                                g.bus,
+                                g.dev,
+                                g.fun,
+                                shm_off + 4,
+                                (pa >> 32) as u32,
+                            );
+                        }
+                        Some((shm, size, pa, fw_assigned))
+                    }
+                },
+            }
+        }
+    };
     ecam_write16(
         g.ecam_base,
         g.bus,
@@ -2872,6 +2965,61 @@ fn bind_gpu_inner() -> port::Result<()> {
             return Err("bar above the 4 GiB alias is not whole pages");
         }
     }
+    // The aperture: its address read back, the part the alias does not
+    // reach mapped, and the range the capability names inside the BAR as
+    // the arch's reach into it (through `kaddr`).  Its length is the
+    // capability's; a BAR that cannot be used leaves no aperture.
+    let aperture = shm_placed.and_then(|(shm, size, pa, fw_assigned)| {
+        let bar_off = PCI_OFF_BAR0 + 4 * shm.bar;
+        let rb = (u64::from(ecam_read32(g.ecam_base, g.bus, g.dev, g.fun, bar_off + 4)) << 32)
+            | (u64::from(ecam_read32(g.ecam_base, g.bus, g.dev, g.fun, bar_off)) & !0xF);
+        println!(
+            "pci: gpu bar{} pa {pa:#x} size {size:#x}{} readback {rb:#x}",
+            shm.bar,
+            if fw_assigned { " (firmware)" } else { " (kernel-assigned)" }
+        );
+        if rb != pa {
+            println!("virtio-gpu: host memory bar readback mismatch — no aperture");
+            return None;
+        }
+        match above_alias(pa, size) {
+            Ok(Some((high, len))) => match crate::directmap::map_device(high, len) {
+                Ok(pages) => println!(
+                    "pci: gpu bar{} {high:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)",
+                    shm.bar
+                ),
+                Err(why) => {
+                    println!("virtio-gpu: host memory bar above the 4 GiB alias: {why} — no aperture");
+                    return None;
+                }
+            },
+            Ok(None) => {}
+            Err(why) => {
+                println!("virtio-gpu: host memory bar{} at {pa:#x}: {why} — no aperture", shm.bar);
+                return None;
+            }
+        }
+        let len = shm
+            .length
+            .min(size.saturating_sub(shm.offset))
+            .min(virtio::HOSTMEM_MAP_MAX);
+        let at = pa + shm.offset;
+        if len == 0 || !at.is_multiple_of(4096) {
+            println!("virtio-gpu: the host memory aperture is not a whole page — none");
+            return None;
+        }
+        println!(
+            "virtio-gpu: host memory aperture {len:#x} bytes at pa {at:#x} (bar{}+{:#x})",
+            shm.bar, shm.offset
+        );
+        if len < shm.length {
+            println!(
+                "virtio-gpu: {:#x} of the {:#x}-byte aperture past that is not mapped",
+                shm.length - len, shm.length
+            );
+        }
+        Some((GpuAperture { base: crate::proc::kaddr(at), len: len as usize }, len))
+    });
     cap_extents_hold(&caps, bar_size)?;
     let device = caps.device.ok_or("virtio: no device config capability")?;    println!(
         "pci: gpu caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} device@{:#x}+{:#x} mult {}",
@@ -2948,7 +3096,7 @@ fn bind_gpu_inner() -> port::Result<()> {
     // The 2D scanout's DMA pages and the backend.
     let fb_pages = alloc_gpu_pages((GPU_SCANOUT_WIDTH as usize * GPU_SCANOUT_HEIGHT as usize * 4)
         .div_ceil(4096))?;
-    let mut backend = port::virtio::VirtioGpuBackend::new(
+    let mut backend = port::virtio::VirtioGpuBackend::<VolatileMem, GpuDmaPages, GpuAperture>::new(
         queue,
         VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize },
         notify_off,
@@ -2957,6 +3105,9 @@ fn bind_gpu_inner() -> port::Result<()> {
         GPU_SCANOUT_WIDTH,
         GPU_SCANOUT_HEIGHT,
     );
+    if let Some((mem, len)) = aperture {
+        backend.set_hostmem(mem, len);
+    }
     match backend.bind_scanout() {
         Ok(()) => println!(
             "virtio-gpu: 2D scanout {}x{} bound (resource {})",
@@ -3698,6 +3849,7 @@ mod tests {
             isr: t(0x1000, 0x1000),
             device: Some(t(0x2000, 0x1000)),
             notify_off_multiplier: 4,
+            shared_memory: None,
         }
     }
 

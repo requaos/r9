@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use crate::virtio::{
     self, CapTriple, Caps, CommonCfg, DESC_F_NEXT, DESC_F_WRITE, DescPool, Dir, PciCfg, Ring,
-    RingMem, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, UsedBuf,
-    VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+    RingMem, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, SharedMem,
+    UsedBuf, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
 };
 
 /// One recorded volatile operation (order in the log IS the assertion
@@ -335,6 +335,66 @@ fn caps_parse_yields_the_typed_triples_and_notify_multiplier() {
     assert_eq!(caps.notify_off_multiplier, 4, "the notify cap's extra data");
     // The fixture's cfg_type-9 and PCI_CFG caps were walked past without
     // disturbing the four typed triples (§4.1.4.1).
+}
+
+/// With host memory enabled QEMU 11.1.2 adds the aperture to the list:
+/// `virtio_pci_add_shm_cap(vpci_dev, 4, 0, hostmem,
+/// VIRTIO_GPU_SHM_ID_HOST_VISIBLE)` (`hw/display/virtio-gpu-pci.c`) — a
+/// 24-byte `struct virtio_pci_cap64` on BAR 4, id 1, offset 0.  The bytes
+/// below are the live device's (`hostmem=256M`, read from config space
+/// 0x40 through QEMU's monitor after SeaBIOS on 2026-12-18): only `next`
+/// differs, to keep the fixture's list.
+#[test]
+fn caps_parse_names_the_host_memory_aperture() {
+    // Without host memory the device writes no shared-memory capability.
+    let caps = Caps::parse(&SliceCfg(caps_fixture())).expect("the five-cap fixture parses");
+    assert_eq!(caps.shared_memory, None);
+
+    // The fixture's cfg_type-9 cap at 0xC0 becomes the shared-memory one.
+    let mut b = caps_fixture();
+    b[0xC2] = 24; // cap_len: the 64-bit form
+    b[0xC3] = 8; // VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+    b[0xC4] = 4; // BAR 4
+    b[0xC5] = 1; // id: VIRTIO_GPU_SHM_ID_HOST_VISIBLE
+    b[0xC0 + 16..0xC0 + 20].copy_from_slice(&0u32.to_le_bytes()); // offset_hi
+    b[0xC0 + 20..0xC0 + 24].copy_from_slice(&1u32.to_le_bytes()); // length_hi: 4 GiB
+    let caps = Caps::parse(&SliceCfg(b.clone())).expect("the cap64 fixture parses");
+    assert_eq!(caps.shared_memory, Some(SharedMem { bar: 4, offset: 0, length: 1 << 32, id: 1 }));
+    // The live shape itself: 256 MiB.
+    b[0xC0 + 20..0xC0 + 24].copy_from_slice(&0u32.to_le_bytes());
+    b[0xC0 + 12..0xC0 + 16].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    let caps = Caps::parse(&SliceCfg(b.clone())).expect("the live cap64 parses");
+    assert_eq!(
+        caps.shared_memory,
+        Some(SharedMem { bar: 4, offset: 0, length: 0x1000_0000, id: 1 })
+    );
+    // The walk still reaches the cap after it and keeps the other triples.
+    assert_eq!(caps.notify_off_multiplier, 4);
+    assert_eq!(caps.device, Some(CapTriple { bar: 4, offset: 0x2000, length: 0x1000 }));
+
+    // The 16-byte `struct virtio_pci_cap` form: no high halves, a 32-bit length.
+    b[0xC2] = 16;
+    b[0xC0 + 12..0xC0 + 16].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    let caps = Caps::parse(&SliceCfg(b.clone())).expect("the cap fixture parses");
+    assert_eq!(
+        caps.shared_memory,
+        Some(SharedMem { bar: 4, offset: 0, length: 0x1000_0000, id: 1 })
+    );
+
+    // Another id is not the host-visible region: walked past — the
+    // UNDEFINED id (0) and an unknown one alike.
+    for other in [0u8, 2] {
+        b[0xC5] = other;
+        let caps = Caps::parse(&SliceCfg(b.clone())).expect("the fixture parses");
+        assert_eq!(caps.shared_memory, None, "id {other}");
+    }
+
+    // A cap64 that runs past the config space is a device fault.
+    b[0xC5] = 1;
+    b[0xC2] = 24;
+    b.truncate(0xC0 + 20);
+    let err = Caps::parse(&SliceCfg(b.clone())).expect_err("a truncated cap64 is a device fault");
+    assert!(err.contains("truncated shared memory"), "the error names it: {err}");
 }
 
 #[test]

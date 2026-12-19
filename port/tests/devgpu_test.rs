@@ -9,11 +9,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+#[path = "common/gpu_aperture.rs"]
+mod gpu_aperture;
+
+use gpu_aperture::SimAperture;
 use port::Result;
 use port::dat::{ORDWR, OREAD, OWRITE, Qid};
 use port::devgpu::{
-    self, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, NODE_BLOB, NODE_CLONE, NODE_CMD,
-    NODE_CTL, NODE_CTXDIR, NODE_FENCE, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, NODE_BLOB, NODE_CLONE,
+    NODE_CMD, NODE_CTL, NODE_CTXDIR, NODE_FENCE, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
     VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY, VIRTIO_GPU_CMD_GET_CAPSET_INFO,
     VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
     VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SUBMIT_3D,
@@ -37,6 +41,8 @@ struct MockState {
     completed: BTreeSet<(u32, u64)>,
     auto_complete: bool,
     blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
+    /// The device's host memory aperture (1 MiB: no test fills it).
+    aperture: SimAperture,
 }
 
 impl MockState {
@@ -45,6 +51,7 @@ impl MockState {
             features,
             capsets: vec![CapsetInfo { index: 0, capset_id: 4, max_version: 1, max_size: 0x1000 }],
             auto_complete: true,
+            aperture: SimAperture::new(1 << 20),
             ..Self::default()
         }
     }
@@ -130,6 +137,34 @@ impl GpuBackend for MockGpu {
 
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
+    }
+
+    fn hostmem_size(&self) -> Option<u64> {
+        self.state.borrow().aperture.size()
+    }
+
+    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
+        let mut state = self.state.borrow_mut();
+        let exists = state.resources.contains_key(&resource_id);
+        // Logged as the packet the device's backend would put on the
+        // controlq, so a test reads one ordered wire.
+        state.packets.push(devgpu::encode_resource_map_blob(resource_id, offset));
+        state.aperture.map(resource_id, offset, len, exists)
+    }
+
+    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        // As `map_blob`: the wire's UNMAP_BLOB.
+        state.packets.push(devgpu::encode_resource_unmap_blob(resource_id));
+        state.aperture.unmap(resource_id)
+    }
+
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().aperture.write(resource_id, at, bytes)
+    }
+
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
+        self.state.borrow_mut().aperture.read(resource_id, at, out)
     }
 
     fn host_blit(
@@ -303,6 +338,9 @@ fn blob_alloc_is_page_aligned_and_kernel_owned() {
     assert_eq!(blob_packet.resource_id, res);
     assert_eq!(blob_packet.size, 8192);
     assert_eq!(blob_packet.blob_flags, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE);
+    // A staging blob is the host's own shared memory: `blob_id` 0, whatever
+    // slot userland named (the slot names the kernel's segment class).
+    assert_eq!(blob_packet.blob_id, 0);
 
     assert!(dev.alloc_blob(ctx, 0, BlobUsage::HostMappableStaging, None).is_err());
     assert!(
@@ -474,4 +512,190 @@ fn raw_qids_and_walk_are_private() {
 
 fn assert_eq_qid(left: Qid, right: Qid) {
     assert_eq!((left.path, left.vers, left.typ), (right.path, right.vers, right.typ));
+}
+
+// ---------------------------------------------------------------------------
+// The host memory aperture (plan 14-02, T4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_host_mappable_blob_needs_an_aperture() {
+    // No aperture: refused before the device is told anything.
+    let (mut dev, state) = device(0x19);
+    state.borrow_mut().aperture = SimAperture::default();
+    assert_eq!(dev.hostmem_size(), None);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let packets = state.borrow().packets.len();
+    assert_eq!(
+        dev.alloc_blob(ctx, 4096, BlobUsage::HostMappableStaging, None).err(),
+        Some("devgpu: the host memory aperture is full or absent")
+    );
+    assert_eq!(state.borrow().packets.len(), packets, "nothing reached the device");
+    assert_eq!(
+        dev.blob_map_selftest(ctx).err(),
+        Some("devgpu: the device has no host memory aperture")
+    );
+    // A device-local blob needs no aperture.
+    assert!(dev.alloc_blob(ctx, 4096, BlobUsage::DeviceRenderTarget, None).is_ok());
+}
+
+#[test]
+fn a_refused_map_rolls_the_blob_back() {
+    let (mut dev, state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    state.borrow_mut().aperture.refuse_maps = true;
+    let packets = state.borrow().packets.len();
+    assert!(dev.alloc_blob(ctx, 4096, BlobUsage::HostMappableStaging, None).is_err());
+    let packets: Vec<u32> =
+        state.borrow().packets[packets..].iter().map(|p| decode_ctrl_hdr(p).unwrap().typ).collect();
+    assert_eq!(
+        packets,
+        [
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+            devgpu::VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+            devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+            VIRTIO_GPU_CMD_RESOURCE_UNREF,
+        ]
+    );
+    assert_eq!(dev.owned_resources(ctx), Some(Vec::new()), "the blob is not kept");
+    assert!(state.borrow().aperture.maps.is_empty(), "and no range is held");
+}
+
+#[test]
+fn blob_stores_and_loads_are_bound_to_the_owner_and_the_blob() {
+    let (mut dev, state) = device(0x19);
+    let (ctx_a, _a) = open_clone(&mut dev);
+    let (ctx_b, _b) = open_clone(&mut dev);
+    let a = dev.alloc_blob(ctx_a, 8192, BlobUsage::HostMappableStaging, None).expect("A");
+    // A render target's blob_id is userland's hint: on the Venus host it
+    // has to name a VkDeviceMemory the stream created.
+    let render = dev
+        .alloc_blob(ctx_a, 4096, BlobUsage::DeviceRenderTarget, Some(0x1234))
+        .expect("a render target");
+    {
+        let state = state.borrow();
+        let create = state
+            .packets
+            .iter()
+            .filter(|p| decode_ctrl_hdr(p).unwrap().typ == VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB)
+            .map(|p| devgpu::decode_resource_create_blob(p).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            create.iter().map(|b| (b.blob_id, b.blob_flags)).collect::<Vec<_>>(),
+            [
+                (0, VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE),
+                (0x1234, devgpu::VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE),
+            ]
+        );
+    }
+    dev.free_blob(ctx_a, render.gpu_res_id).expect("free the render target");
+    let b = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, Some(9)).expect("B");
+    // Two contexts' blobs are still kept apart in the aperture, in the order
+    // of allocation; the slot hint does not decide the range.
+    assert_eq!((a.map.unwrap().offset, b.map.unwrap().offset), (0, 8192));
+    assert_eq!(b.slot_id, 9);
+
+    let bytes: Vec<u8> = (0..64u32).map(|i| i as u8 ^ 0x5a).collect();
+    dev.blob_store(ctx_a, a.gpu_res_id, 4096, &bytes).expect("store into A");
+    let mut seen = vec![0u8; 64];
+    dev.blob_load(ctx_a, a.gpu_res_id, 4096, &mut seen).expect("load from A");
+    assert_eq!(seen, bytes);
+    {
+        let state = state.borrow();
+        assert_eq!(&state.aperture.mem[4096..4160], &bytes[..], "the bytes sit in the aperture");
+    }
+
+    // The other context can neither store nor load through A.
+    assert_eq!(
+        dev.blob_load(ctx_b, a.gpu_res_id, 0, &mut seen).err(),
+        Some("devgpu: resource is not owned by this context")
+    );
+    assert!(dev.blob_store(ctx_b, a.gpu_res_id, 0, &[1]).is_err());
+    // Outside the blob.
+    assert_eq!(
+        dev.blob_store(ctx_a, a.gpu_res_id, 8192, &[1]).err(),
+        Some("devgpu: the store is outside the blob")
+    );
+    assert!(dev.blob_load(ctx_a, a.gpu_res_id, u64::MAX, &mut seen).is_err());
+    // Mapping twice, and unmapping what is not mapped.
+    assert_eq!(dev.map_blob(ctx_a, a.gpu_res_id).err(), Some("devgpu: the blob is mapped"));
+    dev.unmap_blob(ctx_a, a.gpu_res_id).expect("unmap A");
+    assert_eq!(dev.unmap_blob(ctx_a, a.gpu_res_id).err(), Some("devgpu: the blob is not mapped"));
+    assert_eq!(
+        dev.blob_load(ctx_a, a.gpu_res_id, 0, &mut seen).err(),
+        Some("devgpu: the blob is not mapped")
+    );
+    {
+        let state = state.borrow();
+        assert!(state.aperture.mem[..8192].iter().all(|&byte| byte == 0), "A's range reads clear");
+        assert_eq!(&state.aperture.mem[8192..8208], &[0u8; 16], "B is still where it was");
+        assert_eq!(state.aperture.maps.len(), 1);
+    }
+    // Mapped again: the lowest free range, which is the one it left.
+    assert_eq!(dev.map_blob(ctx_a, a.gpu_res_id).expect("map A again").offset, 0);
+
+    // B's own bytes are untouched by A's.
+    dev.blob_store(ctx_b, b.gpu_res_id, 0, &[0xc3; 16]).expect("store into B");
+    dev.blob_load(ctx_b, b.gpu_res_id, 0, &mut seen[..16]).expect("load from B");
+    assert!(seen[..16].iter().all(|&byte| byte == 0xc3));
+}
+
+#[test]
+fn the_blob_map_selftest_proves_the_aperture_and_leaves_nothing() {
+    let (mut dev, state) = device(0x19);
+    let (ctx, _clone) = open_clone(&mut dev);
+    let seen = dev.blob_map_selftest(ctx).expect("the selftest");
+    assert_eq!(
+        seen,
+        devgpu::BlobSelftest {
+            blob_bytes: 65536,
+            cache: gpu_aperture::MAP_INFO,
+            from: 0,
+            to: 131072
+        }
+    );
+    assert_eq!(dev.owned_resources(ctx), Some(Vec::new()));
+    let state = state.borrow();
+    assert!(state.aperture.maps.is_empty(), "the device maps nothing");
+    assert!(state.aperture.mem.iter().all(|&byte| byte == 0), "the aperture reads clear");
+    // Every blob was detached and unref'd.
+    let detached = state
+        .packets
+        .iter()
+        .filter(|p| decode_ctrl_hdr(p).unwrap().typ == devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE)
+        .count();
+    assert_eq!(detached, 3);
+}
+
+#[test]
+fn closing_a_context_releases_its_blobs_ranges() {
+    let (mut dev, state) = device(0x19);
+    let (ctx_a, clone_a) = open_clone(&mut dev);
+    let (ctx_b, clone_b) = open_clone(&mut dev);
+    let a = dev.alloc_blob(ctx_a, 4096, BlobUsage::HostMappableStaging, None).expect("A");
+    let b = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, None).expect("B");
+    assert_eq!((a.map.unwrap().offset, b.map.unwrap().offset), (0, 4096));
+
+    // The last close of A takes its blob out of the aperture before the
+    // resource goes.
+    let packets = state.borrow().packets.len();
+    dev.close(&clone_a);
+    let types: Vec<u32> =
+        state.borrow().packets[packets..].iter().map(|p| decode_ctrl_hdr(p).unwrap().typ).collect();
+    assert_eq!(
+        types,
+        [
+            devgpu::VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
+            devgpu::VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+            VIRTIO_GPU_CMD_RESOURCE_UNREF,
+            VIRTIO_GPU_CMD_CTX_DESTROY,
+        ]
+    );
+    assert_eq!(state.borrow().aperture.maps.len(), 1, "only B is still mapped");
+
+    // A's range is free again; B's is not.
+    let c = dev.alloc_blob(ctx_b, 4096, BlobUsage::HostMappableStaging, None).expect("C");
+    assert_eq!(c.map.unwrap().offset, 8192);
+    drop(clone_b);
 }

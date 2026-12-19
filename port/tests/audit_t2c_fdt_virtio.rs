@@ -21,8 +21,8 @@ use port::devgpu::GpuBackend;
 use port::devvirtioport::VirtioPortBackend;
 use port::fdt::{DeviceTree, FDT_HEADER_SIZE, TranslatedReg};
 use port::virtio::{
-    CONSOLE_PORT_BUF, Caps, ConsoleQueue, ConsoleQueues, Dir, GpuDma, GpuQueue, PciCfg, RingMem,
-    SoundPcmQueue, SoundPcmSlot, VIRTIO_CONSOLE_CONTROL_RX, VIRTIO_CONSOLE_CONTROL_TX,
+    CONSOLE_PORT_BUF, Caps, ConsoleQueue, ConsoleQueues, Dir, GpuDma, GpuQueue, NoAperture, PciCfg,
+    RingMem, SoundPcmQueue, SoundPcmSlot, VIRTIO_CONSOLE_CONTROL_RX, VIRTIO_CONSOLE_CONTROL_TX,
     VirtioConsoleBackend, VirtioGpuBackend,
 };
 
@@ -265,7 +265,7 @@ fn virtio_gpu_queue_rejects_65535_and_65536_pages_and_scanout_checks_dma_bounds(
     .unwrap();
     let dma = SmallDma { buf: RefCell::new(vec![0u8; 4096]), entries: vec![(0x3000, 4096)] };
     // 64 * 64 * 4 = 16,384 bytes > 4,096-byte DMA buffer!
-    let mut gpu = VirtioGpuBackend::new(q, Mem::new(16), 0, 0, dma, 64, 64);
+    let mut gpu = VirtioGpuBackend::<_, _, NoAperture>::new(q, Mem::new(16), 0, 0, dma, 64, 64);
     let fb = port::devdraw::Framebuffer2D::new(64, 64, 0);
     assert!(gpu.bind_scanout().is_err());
     assert!(gpu.scanout_flush(&fb).is_err());

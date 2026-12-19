@@ -209,6 +209,15 @@ pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
 pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
+/// `RESOURCE_MAP_BLOB`'s answer: `struct virtio_gpu_resp_map_info`.
+pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
+/// The cache type a map's `map_info` names in its low nibble: the type the
+/// guest should map the blob's range of the aperture with.
+pub const VIRTIO_GPU_MAP_CACHE_MASK: u32 = 0x0f;
+pub const VIRTIO_GPU_MAP_CACHE_NONE: u32 = 0x00;
+pub const VIRTIO_GPU_MAP_CACHE_CACHED: u32 = 0x01;
+pub const VIRTIO_GPU_MAP_CACHE_UNCACHED: u32 = 0x02;
+pub const VIRTIO_GPU_MAP_CACHE_WC: u32 = 0x03;
 
 pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
@@ -446,6 +455,51 @@ pub fn decode_resource_create_blob(buf: &[u8]) -> Result<CreateBlob> {
         blob_id: u64::from_le_bytes(buf[40..48].try_into().expect("8")),
         size: u64::from_le_bytes(buf[48..56].try_into().expect("8")),
     })
+}
+
+/// A blob mapped into the device's host memory aperture by
+/// `RESOURCE_MAP_BLOB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobMap {
+    /// Where the blob sits in the aperture.
+    pub offset: u64,
+    pub len: u64,
+    /// The device's `map_info`: the low nibble is the cache type the
+    /// guest should map it with (`VIRTIO_GPU_MAP_CACHE_*`).  The kernel's
+    /// own reach is the arch's mapping of the aperture, not this.
+    pub cache: u32,
+}
+
+/// `RESOURCE_MAP_BLOB`: `struct virtio_gpu_resource_map_blob` — the
+/// header, the resource id, a padding word, the offset (40 bytes).
+pub fn encode_resource_map_blob(resource_id: u32, offset: u64) -> Vec<u8> {
+    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0);
+    put_u32(&mut buf, resource_id);
+    put_u32(&mut buf, 0);
+    put_u64(&mut buf, offset);
+    buf
+}
+
+/// The map's reply: `struct virtio_gpu_resp_map_info` (the header, the
+/// cache type, a padding word) — its type must be `RESP_OK_MAP_INFO`.
+pub fn decode_map_info_resp(buf: &[u8]) -> Result<u32> {
+    let hdr = decode_ctrl_hdr(buf)?;
+    if hdr.typ != VIRTIO_GPU_RESP_OK_MAP_INFO {
+        return Err("devgpu: not a map info response");
+    }
+    if buf.len() < CTRL_HDR_LEN + 8 {
+        return Err("devgpu: short map info response");
+    }
+    Ok(u32::from_le_bytes(buf[24..28].try_into().expect("4")))
+}
+
+/// `RESOURCE_UNMAP_BLOB`: the header, the resource id and a padding word
+/// (32 bytes).
+pub fn encode_resource_unmap_blob(resource_id: u32) -> Vec<u8> {
+    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0);
+    put_u32(&mut buf, resource_id);
+    put_u32(&mut buf, 0);
+    buf
 }
 
 /// `SUBMIT_3D`: the kernel's header, then the opaque Venus stream.
@@ -710,7 +764,8 @@ pub fn response_error(typ: u32) -> Result<()> {
     match typ {
         VIRTIO_GPU_RESP_OK_NODATA
         | VIRTIO_GPU_RESP_OK_DISPLAY_INFO
-        | VIRTIO_GPU_RESP_OK_CAPSET_INFO => Ok(()),
+        | VIRTIO_GPU_RESP_OK_CAPSET_INFO
+        | VIRTIO_GPU_RESP_OK_MAP_INFO => Ok(()),
         VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY => Err("devgpu: device out of memory"),
         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID => Err("devgpu: invalid resource id"),
         VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID => Err("devgpu: invalid context id"),
@@ -831,6 +886,29 @@ pub trait GpuBackend {
     ) -> Result<()> {
         Err("devgpu: host blit unsupported")
     }
+    /// The device's host memory aperture, in bytes — `None` when it has
+    /// none, and then no blob can be made visible to the guest.
+    fn hostmem_size(&self) -> Option<u64> {
+        None
+    }
+    /// `RESOURCE_MAP_BLOB`: make the blob visible to the guest at `offset`
+    /// in the aperture, `len` bytes of it.
+    fn map_blob(&mut self, _resource_id: u32, _offset: u64, _len: u64) -> Result<BlobMap> {
+        Err("devgpu: the device has no host memory aperture")
+    }
+    /// `RESOURCE_UNMAP_BLOB`: the blob leaves the aperture and stays alive.
+    fn unmap_blob(&mut self, _resource_id: u32) -> Result<()> {
+        Err("devgpu: the device has no host memory aperture")
+    }
+    /// Store into a mapped blob through the kernel's own mapping of the
+    /// aperture (volatile: the memory is the device's).
+    fn blob_write(&mut self, _resource_id: u32, _at: u64, _bytes: &[u8]) -> Result<()> {
+        Err("devgpu: the device has no host memory aperture")
+    }
+    /// Load from a mapped blob, as [`blob_write`](Self::blob_write) stores.
+    fn blob_read(&mut self, _resource_id: u32, _at: u64, _out: &mut [u8]) -> Result<()> {
+        Err("devgpu: the device has no host memory aperture")
+    }
     /// `GET_DISPLAY_INFO`: the device's 16 scanout modes.  The default
     /// posts the kernel-built packet and decodes the reply, so every
     /// backend answers it.
@@ -896,6 +974,21 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     ) -> Result<()> {
         (**self).host_blit(ctx_id, src, dst, src_rect, dst_rect)
     }
+    fn hostmem_size(&self) -> Option<u64> {
+        (**self).hostmem_size()
+    }
+    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
+        (**self).map_blob(resource_id, offset, len)
+    }
+    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
+        (**self).unmap_blob(resource_id)
+    }
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
+        (**self).blob_write(resource_id, at, bytes)
+    }
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
+        (**self).blob_read(resource_id, at, out)
+    }
     fn display_info(&mut self) -> Result<Vec<DisplayMode>> {
         (**self).display_info()
     }
@@ -944,6 +1037,22 @@ impl BlobUsage {
             BlobUsage::DeviceRenderTarget => VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE,
         }
     }
+
+    /// The `blob_id` the device is asked for, given userland's slot hint.
+    /// The Venus host (virglrenderer 1.3.0, `vkr_context_create_resource`)
+    /// makes a blob of its own shared memory when `blob_id` is 0 and the
+    /// flags are exactly `USE_MAPPABLE`; any other id must name a
+    /// `VkDeviceMemory` the context's stream created, or the blob is
+    /// refused (measured 2026-12-18: `ERR_UNSPEC`, "Operation not
+    /// permitted", for the slot number this used to send).  A staging
+    /// blob is the former.  A render target's id is userland's hint, which
+    /// on that host has to be the Vulkan object's.
+    const fn blob_id(self, slot_hint: u32) -> u64 {
+        match self {
+            BlobUsage::HostMappableStaging => 0,
+            BlobUsage::DeviceRenderTarget => slot_hint as u64,
+        }
+    }
 }
 
 /// A kernel-allocated blob, with the metadata userland needs for the
@@ -955,10 +1064,16 @@ pub struct BlobInfo {
     pub slot_id: u32,
     pub size: u64,
     pub usage: BlobUsage,
-    /// The shared segment the blob's guest pages live in: the fd names
-    /// it, and `segattach "gpu-blob-…"` maps it.  None when the arch has
-    /// no ring hooks (host tests) or the blob is device-local.
+    /// The shared segment userland maps with `segattach "gpu-blob-…"`:
+    /// guest pages the kernel allocates — not the blob's host memory.
+    /// None when the arch has no ring hooks (host tests) or the blob is
+    /// device-local.
     pub segment: Option<crate::attach::SharedId>,
+    /// Where the blob sits in the device's host memory aperture: a
+    /// host-mappable blob on a device that has an aperture, and only
+    /// while it is mapped.  That memory is reached through the kernel's
+    /// mapping of the aperture; no user mapping of it exists yet.
+    pub map: Option<BlobMap>,
 }
 
 impl BlobInfo {
@@ -971,6 +1086,18 @@ impl BlobInfo {
     pub fn segment_class(&self) -> String {
         format!("gpu-blob-{}-{}", self.ctx_id, self.slot_id)
     }
+}
+
+/// What [`GpuDevice::blob_map_selftest`] measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobSelftest {
+    /// The size of each blob, in bytes.
+    pub blob_bytes: u64,
+    /// The device's `map_info` for the first blob.
+    pub cache: u32,
+    /// The first blob's offset before and after its unmapped interval.
+    pub from: u64,
+    pub to: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,8 +1414,19 @@ pub struct GpuDevice<B: GpuBackend> {
     venus: bool,
     contexts: BTreeMap<u32, Context>,
     next_ctx_id: u32,
+    /// The next resource's id: EVEN, from 2.  The device holds one
+    /// resource table for every caller, and answers a second resource
+    /// under an id it holds `ERR_INVALID_RESOURCE_ID` — on 2026-12-18 the
+    /// first blob was numbered 1, the 2D scanout's resource (QEMU
+    /// 11.1.2).  The scanouts keep the odd ids (the portable backend's
+    /// one is 1, aarch64's step by two); these take the even ones.  Never
+    /// reused.
     next_resource_id: u32,
     next_slot_id: u32,
+    /// The host memory aperture's allocated ranges: offset → bytes.  The
+    /// backend checks each map against the device; this only keeps the
+    /// kernel's own blobs apart.
+    hostmem_used: BTreeMap<u64, u64>,
 }
 
 impl<B: GpuBackend> GpuDevice<B> {
@@ -1303,8 +1441,9 @@ impl<B: GpuBackend> GpuDevice<B> {
             venus: true,
             contexts: BTreeMap::new(),
             next_ctx_id: 1,
-            next_resource_id: 1,
+            next_resource_id: 2,
             next_slot_id: 1,
+            hostmem_used: BTreeMap::new(),
         })
     }
 
@@ -1321,9 +1460,32 @@ impl<B: GpuBackend> GpuDevice<B> {
             venus: false,
             contexts: BTreeMap::new(),
             next_ctx_id: 1,
-            next_resource_id: 1,
+            next_resource_id: 2,
             next_slot_id: 1,
+            hostmem_used: BTreeMap::new(),
         }
+    }
+
+    /// The device's host memory aperture, in bytes (`None`: no blob can
+    /// be made visible to the guest).
+    pub fn hostmem_size(&self) -> Option<u64> {
+        self.backend.hostmem_size()
+    }
+
+    /// The lowest page-aligned offset in the aperture with `len` bytes
+    /// free, `None` when it does not fit.
+    fn hostmem_alloc(&self, len: u64) -> Option<u64> {
+        let total = self.backend.hostmem_size()?;
+        let mut at = 0u64;
+        for (&offset, &used) in &self.hostmem_used {
+            // Ranges are kept sorted by offset: the first gap that fits is
+            // the lowest one.
+            if offset >= at.saturating_add(len) {
+                break;
+            }
+            at = offset.saturating_add(used);
+        }
+        (at.is_multiple_of(BLOB_ALIGN) && at.saturating_add(len) <= total).then_some(at)
     }
 
     pub fn features(&self) -> GpuFeatures {
@@ -1984,9 +2146,9 @@ impl<B: GpuBackend> GpuDevice<B> {
         if resource_id == 0 {
             return Err("devgpu: resource id space exhausted");
         }
-        self.next_resource_id = resource_id.wrapping_add(1);
+        self.next_resource_id = resource_id.wrapping_add(2);
         if self.next_resource_id == 0 {
-            self.next_resource_id = 1;
+            self.next_resource_id = 2;
         }
         let slot_id = match slot {
             Some(0) | None => {
@@ -2002,27 +2164,49 @@ impl<B: GpuBackend> GpuDevice<B> {
             size,
             usage.blob_mem(),
             usage.blob_flags(),
-            slot_id as u64,
+            usage.blob_id(slot_id),
         );
+        // A host-mappable blob is made visible through the device's host
+        // memory aperture: it takes a range there (the kernel hands ranges
+        // out, so two blobs never share one) and the device maps it.  A
+        // blob the aperture cannot hold is refused before anything is
+        // created.
+        let aperture = match usage {
+            BlobUsage::HostMappableStaging => Some(
+                self.hostmem_alloc(size)
+                    .ok_or("devgpu: the host memory aperture is full or absent")?,
+            ),
+            _ => None,
+        };
         self.backend.submit_control(&create)?;
         if let Err(e) = self.backend.submit_control(&encode_ctx_attach_resource(ctx_id, resource_id))
         {
             let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
             return Err(e);
         }
-        // A host-mappable staging blob is backed by a shared segment the
-        // fd names: the user mapping is the same DMA-visible frames.
+        // The device's answer names the cache type the guest should map with.
+        let map = match aperture {
+            Some(offset) => match self.backend.map_blob(resource_id, offset, size) {
+                Ok(map) => {
+                    self.hostmem_used.insert(map.offset, size);
+                    Some(map)
+                }
+                Err(e) => {
+                    self.discard_blob(ctx_id, resource_id, None);
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        // The blob also gets a shared segment of guest pages for the
+        // `segattach_fd` contract.  Those are the kernel's frames, not the
+        // blob's host memory: what the device holds is the aperture range.
         let segment = match usage {
             BlobUsage::HostMappableStaging if crate::attach::ring_hooks_registered() => {
                 match crate::attach::create_ring() {
                     Ok(seg) => Some(seg),
                     Err(e) => {
-                        let _ = self
-                            .backend
-                            .submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
-                        let _ = self
-                            .backend
-                            .submit_control(&encode_resource_unref(ctx_id, resource_id));
+                        self.discard_blob(ctx_id, resource_id, map);
                         return Err(e);
                     }
                 }
@@ -2033,13 +2217,12 @@ impl<B: GpuBackend> GpuDevice<B> {
             if let Some(seg) = segment {
                 crate::attach::release_ring(seg);
             }
-            let _ = self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
-            let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
+            self.discard_blob(ctx_id, resource_id, map);
             return Err("devgpu: no such context");
         };
         ctx.resources.insert(
             resource_id,
-            BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment },
+            BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment, map },
         );
         ctx.mig.resources.insert(
             resource_id,
@@ -2054,10 +2237,210 @@ impl<B: GpuBackend> GpuDevice<B> {
                 immutable_venti_score: None,
             },
         );
-        Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment })
+        Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment, map })
     }
 
-    /// Release a resource; the context must own it.
+    /// Map a host-mappable blob the context owns into the host memory
+    /// aperture.  A blob that is mapped already is refused, as the device
+    /// refuses a second map of one resource.
+    pub fn map_blob(&mut self, ctx_id: u32, resource_id: u32) -> Result<BlobMap> {
+        let Some(ctx) = self.contexts.get(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
+        let resource_id = ctx.mig.resolve_res_id(resource_id);
+        let Some(blob) = ctx.resources.get(&resource_id) else {
+            return Err("devgpu: resource is not owned by this context");
+        };
+        if blob.map.is_some() {
+            return Err("devgpu: the blob is mapped");
+        }
+        if blob.usage != BlobUsage::HostMappableStaging {
+            // It was created without the mappable flag: the device's
+            // storage may not be reachable at all.
+            return Err("devgpu: the blob was not made host-mappable");
+        }
+        let offset = self
+            .hostmem_alloc(blob.size)
+            .ok_or("devgpu: the host memory aperture is full or absent")?;
+        let map = self.backend.map_blob(resource_id, offset, blob.size)?;
+        self.hostmem_used.insert(map.offset, blob.size);
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        if let Some(blob) = ctx.resources.get_mut(&resource_id) {
+            blob.map = Some(map);
+        }
+        Ok(map)
+    }
+
+    /// Take a mapped blob out of the aperture; the blob itself stays.
+    pub fn unmap_blob(&mut self, ctx_id: u32, resource_id: u32) -> Result<()> {
+        let Some(ctx) = self.contexts.get(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        if ctx.mig.state != GpuCtxMigState::Running {
+            return Err("devgpu: context frozen");
+        }
+        let resource_id = ctx.mig.resolve_res_id(resource_id);
+        let Some(blob) = ctx.resources.get(&resource_id) else {
+            return Err("devgpu: resource is not owned by this context");
+        };
+        let Some(map) = blob.map else {
+            return Err("devgpu: the blob is not mapped");
+        };
+        self.backend.unmap_blob(resource_id)?;
+        self.hostmem_used.remove(&map.offset);
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        if let Some(blob) = ctx.resources.get_mut(&resource_id) {
+            blob.map = None;
+        }
+        Ok(())
+    }
+
+    /// Store into a mapped blob, at an offset in the blob.
+    pub fn blob_store(
+        &mut self,
+        ctx_id: u32,
+        resource_id: u32,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.mapped_blob(ctx_id, resource_id, at, bytes.len() as u64)?;
+        self.backend.blob_write(resource_id, at, bytes)
+    }
+
+    /// Load from a mapped blob, as [`blob_store`](Self::blob_store) stores.
+    pub fn blob_load(
+        &mut self,
+        ctx_id: u32,
+        resource_id: u32,
+        at: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        self.mapped_blob(ctx_id, resource_id, at, out.len() as u64)?;
+        self.backend.blob_read(resource_id, at, out)
+    }
+
+    /// The ownership and bounds check both blob reads and writes share.
+    fn mapped_blob(&self, ctx_id: u32, resource_id: u32, at: u64, len: u64) -> Result<BlobMap> {
+        let Some(ctx) = self.contexts.get(&ctx_id) else {
+            return Err("devgpu: no such context");
+        };
+        let resource_id = ctx.mig.resolve_res_id(resource_id);
+        let Some(blob) = ctx.resources.get(&resource_id) else {
+            return Err("devgpu: resource is not owned by this context");
+        };
+        let Some(map) = blob.map else {
+            return Err("devgpu: the blob is not mapped");
+        };
+        if at > blob.size || len > blob.size - at {
+            return Err("devgpu: the store is outside the blob");
+        }
+        Ok(map)
+    }
+
+    /// Prove the aperture end to end: two host-mappable blobs take
+    /// different patterns through it; one leaves the aperture and a third
+    /// blob takes its range without the pattern; the first is mapped again,
+    /// elsewhere, and still holds its pattern.  Everything is freed.
+    pub fn blob_map_selftest(&mut self, ctx_id: u32) -> Result<BlobSelftest> {
+        if self.backend.hostmem_size().is_none() {
+            return Err("devgpu: the device has no host memory aperture");
+        }
+        const SIZE: u64 = 64 * 1024;
+        const PROBE: usize = 256;
+        let mut live: Vec<u32> = Vec::new();
+        let mut pattern_a = [0u8; PROBE];
+        for (i, byte) in pattern_a.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7) ^ 0xa5;
+        }
+        let pattern_b: Vec<u8> = pattern_a.iter().map(|byte| !byte).collect();
+        let mut seen_a = [0u8; PROBE];
+        let mut seen = alloc::vec![0u8; PROBE];
+        let mut run = || -> Result<BlobSelftest> {
+            let a = self.alloc_blob(ctx_id, SIZE, BlobUsage::HostMappableStaging, None)?;
+            live.push(a.gpu_res_id);
+            let b = self.alloc_blob(ctx_id, SIZE, BlobUsage::HostMappableStaging, None)?;
+            live.push(b.gpu_res_id);
+            let (Some(map_a), Some(map_b)) = (a.map, b.map) else {
+                return Err("devgpu: the blobs were not mapped");
+            };
+            if map_a.offset == map_b.offset {
+                return Err("devgpu: two blobs mapped at one offset");
+            }
+            self.blob_store(ctx_id, a.gpu_res_id, 0, &pattern_a)?;
+            self.blob_store(ctx_id, b.gpu_res_id, 0, &pattern_b)?;
+            seen.fill(0);
+            self.blob_load(ctx_id, b.gpu_res_id, 0, &mut seen)?;
+            if seen != pattern_b {
+                return Err("devgpu: the second blob did not read back");
+            }
+            self.unmap_blob(ctx_id, a.gpu_res_id)?;
+            if self.blob_load(ctx_id, a.gpu_res_id, 0, &mut seen).is_ok() {
+                return Err("devgpu: an unmapped blob still answered a load");
+            }
+            seen.fill(0);
+            self.blob_load(ctx_id, b.gpu_res_id, 0, &mut seen)?;
+            if seen != pattern_b {
+                return Err("devgpu: unmapping one blob disturbed the other");
+            }
+            let c = self.alloc_blob(ctx_id, SIZE, BlobUsage::HostMappableStaging, None)?;
+            live.push(c.gpu_res_id);
+            let Some(map_c) = c.map else {
+                return Err("devgpu: the third blob was not mapped");
+            };
+            if map_c.offset != map_a.offset {
+                return Err("devgpu: the freed range was not reused");
+            }
+            seen.fill(0);
+            self.blob_load(ctx_id, c.gpu_res_id, 0, &mut seen)?;
+            if seen == pattern_a {
+                return Err("devgpu: an unmapped blob's bytes stayed in its range");
+            }
+            let again = self.map_blob(ctx_id, a.gpu_res_id)?;
+            if again.offset == map_a.offset {
+                return Err("devgpu: the remapped blob took a mapped blob's range");
+            }
+            seen_a.fill(0);
+            self.blob_load(ctx_id, a.gpu_res_id, 0, &mut seen_a)?;
+            if seen_a != pattern_a {
+                return Err("devgpu: the remapped blob lost its pattern");
+            }
+            Ok(BlobSelftest {
+                blob_bytes: SIZE,
+                cache: map_a.cache,
+                from: map_a.offset,
+                to: again.offset,
+            })
+        };
+        let result = run();
+        for resource_id in live {
+            let _ = self.free_blob(ctx_id, resource_id);
+        }
+        result
+    }
+
+    /// Take back a blob the device is not to keep (a failed alloc's
+    /// rollback, or a closing context's): a mapped one leaves the aperture
+    /// first, then the resource is detached and unref'd.  Nothing here can
+    /// be reported, so nothing is; the backend keeps the record of a blob
+    /// the device did not confirm unmapped, and so refuses that range
+    /// until it is sure.
+    fn discard_blob(&mut self, ctx_id: u32, resource_id: u32, map: Option<BlobMap>) {
+        if map.is_some() {
+            let _ = self.backend.unmap_blob(resource_id);
+        }
+        let _ = self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
+        let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
+    }
+
+    /// Release a resource; the context must own it.  A mapped blob leaves
+    /// the aperture first.
     pub fn free_blob(&mut self, ctx_id: u32, resource_id: u32) -> Result<()> {
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
@@ -2068,6 +2451,19 @@ impl<B: GpuBackend> GpuDevice<B> {
         let resource_id = ctx.mig.resolve_res_id(resource_id);
         if !ctx.owns(resource_id) {
             return Err("devgpu: resource is not owned by this context");
+        }
+        // A mapped blob leaves the aperture first: the device's answer
+        // releases the range at once, so a later failure below leaves an
+        // unmapped blob, not a mapped one the kernel cannot map again.
+        let map = ctx.resources.get(&resource_id).and_then(|blob| blob.map);
+        if let Some(map) = map {
+            self.backend.unmap_blob(resource_id)?;
+            self.hostmem_used.remove(&map.offset);
+            if let Some(blob) =
+                self.contexts.get_mut(&ctx_id).and_then(|ctx| ctx.resources.get_mut(&resource_id))
+            {
+                blob.map = None;
+            }
         }
         self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id))?;
         self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id))?;
@@ -2203,9 +2599,7 @@ impl<B: GpuBackend> GpuDevice<B> {
         };
         for (resource_id, blob) in ctx.resources {
             if self.venus {
-                let _ =
-                    self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id));
-                let _ = self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id));
+                self.discard_blob(ctx_id, resource_id, blob.map);
             }
             if let Some(segment) = blob.segment {
                 crate::attach::release_ring(segment);
@@ -2553,5 +2947,37 @@ pub fn boot_check() -> Result<()> {
         Ok((ctx, alloc::string::String::from(text)))
     })?;
     crate::println!("devgpu: #G clone ctx {ctx} ctl \"{ctl}\"");
+    // The aperture's proof, on a Venus device that has one: two blobs
+    // through it, one unmapped and its range reused, then remapped.  The
+    // line is the gate's marker; a device without an aperture cannot map
+    // a blob and says so instead.
+    let probe = live_device(|device| {
+        if !device.venus() {
+            return Ok(None);
+        }
+        Ok(Some((
+            device.hostmem_size(),
+            device.blob_map_selftest(ctx).map_err(alloc::string::String::from),
+        )))
+    })?;
+    match probe {
+        // No Venus, no blobs: a 2D device says nothing.
+        None => {}
+        Some((None, _)) => {
+            crate::println!(
+                "devgpu: blob map selftest skipped: the device has no host memory aperture"
+            );
+        }
+        Some((Some(aperture), Ok(seen))) => crate::println!(
+            "devgpu: blob map selftest ok ({}-byte blobs in a {aperture}-byte aperture, map_info {:#x}, {:#x} -> {:#x} on remap; pattern kept, freed range clear)",
+            seen.blob_bytes,
+            seen.cache,
+            seen.from,
+            seen.to
+        ),
+        Some((Some(_), Err(why))) => {
+            crate::println!("devgpu: blob map selftest FAIL: {why}");
+        }
+    }
     crate::devdraw::boot_check()
 }

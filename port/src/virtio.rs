@@ -65,6 +65,12 @@ const CAP_OFF_LENGTH: usize = 12;
 const CAP_OFF_NOTIFY_MULT: usize = 16;
 const CAP_BASE_LEN: usize = 16;
 const CAP_NOTIFY_LEN: usize = 20;
+/// `id` — which of several capabilities of one type this is (§4.1.4.1).
+const CAP_OFF_ID: usize = 5;
+/// `struct virtio_pci_cap64`: the base capability and the two high halves.
+const CAP64_OFFSET_HI: usize = 16;
+const CAP64_LENGTH_HI: usize = 20;
+const CAP64_LEN: usize = 24;
 /// Walk bound — a list that never terminates is a device fault, not a loop.
 const MAX_CAPS: usize = 64;
 
@@ -74,6 +80,13 @@ const CFG_TYPE_COMMON: u8 = 1;
 const CFG_TYPE_NOTIFY: u8 = 2;
 const CFG_TYPE_ISR: u8 = 3;
 const CFG_TYPE_DEVICE: u8 = 4;
+/// The shared-memory capability (§4.1.4.6): a BAR range the device maps
+/// host memory into.  virtio-gpu names its host memory aperture with it.
+const CFG_TYPE_SHARED_MEMORY: u8 = 8;
+/// `VIRTIO_GPU_SHM_ID_HOST_VISIBLE` (1; 0 is `UNDEFINED`): the
+/// shared-memory id virtio-gpu's host memory aperture carries
+/// (`virtio_gpu.h`; QEMU 11.1.2 writes it with `id = 1`).
+const SHM_ID_HOST_VISIBLE: u8 = 1;
 
 /// One capability's (bar, offset, length) triple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +96,24 @@ pub struct CapTriple {
     pub length: u32,
 }
 
+/// A capability's shared-memory region, as QEMU 11.1.2 writes it — the
+/// 64-bit form `struct virtio_pci_cap64`, 24 bytes: the BAR, the region's
+/// offset and length within it (two u32 halves each), and `id`.  A shorter
+/// `cap_len` leaves the high halves unread, so they stay zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedMem {
+    pub bar: u8,
+    pub offset: u64,
+    pub length: u64,
+    pub id: u8,
+}
+
 /// The typed capabilities a modern virtio PCI device presents, plus the
 /// notify capability's notify_off_multiplier (§4.1.4.4: notify address =
 /// BAR(notify.bar) base + notify.offset + queue_notify_off × multiplier).
 /// `device` is optional in the transport (virtio-net always carries it —
-/// the MAC lives there).
+/// the MAC lives there); so is `shared_memory`, which virtio-gpu carries
+/// only with host memory enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
     pub common: CapTriple,
@@ -95,6 +121,8 @@ pub struct Caps {
     pub isr: CapTriple,
     pub device: Option<CapTriple>,
     pub notify_off_multiplier: u32,
+    /// The first shared-memory capability on the list.
+    pub shared_memory: Option<SharedMem>,
 }
 
 /// The PCI config-space read seam — ECAM volatile reads arch-side, a byte
@@ -122,6 +150,7 @@ impl Caps {
         let mut notify = None;
         let mut isr = None;
         let mut device = None;
+        let mut shared_memory = None;
         let mut notify_off_multiplier = 0u32;
         let mut p = cfg.read_u8(PCI_OFF_CAP_LIST) as usize;
         let mut walked = 0usize;
@@ -173,8 +202,29 @@ impl Caps {
                     }
                     CFG_TYPE_ISR => isr = Some(triple),
                     CFG_TYPE_DEVICE => device = Some(triple),
-                    // PCI_CFG / SHARED_MEMORY / VENDOR / reserved: walked
-                    // past per §4.1.4.1 (unknown cfg_type/bar are ignored).
+                    CFG_TYPE_SHARED_MEMORY => {
+                        let mut shm = SharedMem {
+                            bar: triple.bar,
+                            offset: u64::from(triple.offset),
+                            length: u64::from(triple.length),
+                            id: cfg.read_u8(p + CAP_OFF_ID),
+                        };
+                        if cap_len >= CAP64_LEN {
+                            if p + CAP64_LEN > cfg.len() {
+                                return Err("virtio: truncated shared memory capability");
+                            }
+                            shm.offset |= u64::from(cfg.read_u32(p + CAP64_OFFSET_HI)) << 32;
+                            shm.length |= u64::from(cfg.read_u32(p + CAP64_LENGTH_HI)) << 32;
+                        }
+                        // The host-visible region (id 1) is the one
+                        // virtio-gpu's aperture is named by; another id,
+                        // or a second naming, is walked past.
+                        if shm.id == SHM_ID_HOST_VISIBLE {
+                            shared_memory = shared_memory.or(Some(shm));
+                        }
+                    }
+                    // PCI_CFG / VENDOR / reserved: walked past per
+                    // §4.1.4.1 (unknown cfg_type/bar are ignored).
                     _ => {}
                 }
             }
@@ -182,7 +232,7 @@ impl Caps {
         }
         match (common, notify, isr) {
             (Some(common), Some(notify), Some(isr)) => {
-                Ok(Caps { common, notify, isr, device, notify_off_multiplier })
+                Ok(Caps { common, notify, isr, device, notify_off_multiplier, shared_memory })
             }
             _ => Err("virtio: common/notify/ISR capabilities incomplete"),
         }
@@ -1631,9 +1681,53 @@ pub const GPU_POLL_SPINS: u32 = 2_000_000;
 /// modes = 24 + 384 bytes) fits with room.
 pub const GPU_RESPONSE_CAP: u32 = GPU_PAGE as u32;
 
+/// The host memory aperture's bytes, as the arch mapped the BAR the
+/// shared-memory capability names: device memory the arch reaches with
+/// volatile accesses — `port` never touches it itself (the [`GpuDma`]
+/// arrangement, for the aperture).
+pub trait Aperture {
+    /// Store `bytes` at `offset`, both proven inside the aperture.
+    fn store(&self, offset: usize, bytes: &[u8]);
+    /// Load `out.len()` bytes from `offset` into `out`.
+    fn load(&self, offset: usize, out: &mut [u8]);
+}
+
+/// The backend's aperture type for a device without host memory (or an
+/// arch that does not name it): no blob can then be mapped, so
+/// [`Aperture`]'s methods are never reached through it.
+#[derive(Debug, Clone, Copy)]
+pub struct NoAperture;
+
+impl Aperture for NoAperture {
+    fn store(&self, _offset: usize, _bytes: &[u8]) {
+        unreachable!("virtio-gpu: no host memory aperture was named")
+    }
+
+    fn load(&self, _offset: usize, _out: &mut [u8]) {
+        unreachable!("virtio-gpu: no host memory aperture was named")
+    }
+}
+
+/// The most of an aperture either arch maps, in 4 KiB device pages: a
+/// whole blob of the largest size ([`crate::devgpu::MAX_BLOB_BYTES`]) fits
+/// in it.  A larger aperture's tail is left unnamed — no blob is placed
+/// there, and the page tables stay small.
+pub const HOSTMEM_MAP_MAX: u64 = 256 * 1024 * 1024;
+
+/// The device's host memory aperture and the blobs mapped into it: the
+/// BAR the shared-memory capability names, as the arch mapped it.
+struct Hostmem<A: Aperture> {
+    mem: A,
+    len: u64,
+    /// resource id → (offset in the aperture, bytes).
+    mapped: alloc::collections::BTreeMap<u32, (u64, u64)>,
+}
+
 /// The VirtIO-GPU backend: one synchronous controlq over [`GpuQueue`],
-/// plus the 2D scanout the software `virtio-gpu-pci` serves.
-pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
+/// plus the 2D scanout the software `virtio-gpu-pci` serves, and the host
+/// memory aperture a Venus device with `hostmem` maps blobs into
+/// (`A`: how the arch reaches that aperture).
+pub struct VirtioGpuBackend<M: RingMem, D: GpuDma, A: Aperture> {
     queue: GpuQueue<M>,
     notify: M,
     notify_off: usize,
@@ -1649,9 +1743,11 @@ pub struct VirtioGpuBackend<M: RingMem, D: GpuDma> {
     /// device still owns its chain until the late used entry is drained.
     in_flight: Option<Vec<u8>>,
     clock: PollClock,
+    /// `None` until the arch names the aperture ([`Self::set_hostmem`]).
+    hostmem: Option<Hostmem<A>>,
 }
 
-impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
+impl<M: RingMem, D: GpuDma, A: Aperture> VirtioGpuBackend<M, D, A> {
     /// Build the backend over a live queue and the scanout buffer.
     pub fn new(
         queue: GpuQueue<M>,
@@ -1674,7 +1770,31 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
             completed: alloc::collections::BTreeMap::new(),
             in_flight: None,
             clock: crate::console::now_us,
+            hostmem: None,
         }
+    }
+
+    /// Name the device's host memory aperture: `len` bytes at `mem`, the
+    /// BAR the shared-memory capability names as the arch mapped it.
+    /// Until it is called no blob can be made visible to the guest.
+    pub fn set_hostmem(&mut self, mem: A, len: u64) {
+        self.hostmem =
+            (len != 0).then(|| Hostmem { mem, len, mapped: alloc::collections::BTreeMap::new() });
+    }
+
+    /// Where a `len`-byte access at `at` inside the mapped blob
+    /// `resource_id` lands in the aperture: the blob must be mapped and
+    /// the access must stay inside it.
+    fn blob_span(&self, resource_id: u32, at: u64, len: u64) -> Result<usize> {
+        let ap = self.hostmem.as_ref().ok_or("devgpu: the device has no host memory aperture")?;
+        let &(offset, blob_len) =
+            ap.mapped.get(&resource_id).ok_or("devgpu: blob is not mapped")?;
+        at.checked_add(len)
+            .filter(|end| *end <= blob_len)
+            .ok_or("devgpu: blob access out of bounds")?;
+        let end = offset.checked_add(at).ok_or("devgpu: blob access out of bounds")?;
+        // The map proved `offset + blob_len` inside the aperture.
+        usize::try_from(end).map_err(|_| "devgpu: blob access out of bounds")
     }
 
     /// Time the controlq waits on `clock` instead of the console's.
@@ -1760,6 +1880,9 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
         if !valid_dma {
             return Err("virtio-gpu: scanout dimensions exceed DMA buffer");
         }
+        // Resource 1: the scanouts' ODD ids, against the device core's
+        // even ones (one resource table per device — see
+        // `GpuDevice`'s `next_resource_id`).
         let res = 1u32;
         let (width, height) = (self.width, self.height);
         let entries = self.dma.entries().to_vec();
@@ -1781,7 +1904,7 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
     }
 }
 
-impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D> {
+impl<M: RingMem, D: GpuDma, A: Aperture> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D, A> {
     fn features(&self) -> u64 {
         self.features
     }
@@ -1802,6 +1925,73 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
 
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
         Ok(self.completed.get(&ctx_id).is_some_and(|at| fence_id <= *at))
+    }
+
+    fn hostmem_size(&self) -> Option<u64> {
+        self.hostmem.as_ref().map(|ap| ap.len)
+    }
+
+    fn map_blob(
+        &mut self,
+        resource_id: u32,
+        offset: u64,
+        len: u64,
+    ) -> Result<crate::devgpu::BlobMap> {
+        let end = offset.checked_add(len).filter(|end| offset < *end);
+        let fits = |ap: &Hostmem<A>| match end {
+            // Whole pages: the device maps at page granularity.
+            Some(end) => {
+                offset.is_multiple_of(crate::devgpu::BLOB_ALIGN)
+                    && end <= ap.len
+                    && !ap.mapped.contains_key(&resource_id)
+                    && !ap.mapped.values().any(|&(at, n)| at < end && offset < at + n)
+            }
+            None => false,
+        };
+        if !self.hostmem.as_ref().is_some_and(fits) {
+            return Err("devgpu: the blob does not fit in the host memory aperture");
+        }
+        let reply = self.command(&crate::devgpu::encode_resource_map_blob(resource_id, offset))?;
+        let cache = crate::devgpu::decode_map_info_resp(&reply)?;
+        let Some(ap) = self.hostmem.as_mut() else {
+            return Err("devgpu: the device has no host memory aperture");
+        };
+        ap.mapped.insert(resource_id, (offset, len));
+        Ok(crate::devgpu::BlobMap { offset, len, cache })
+    }
+
+    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
+        let range = self
+            .hostmem
+            .as_mut()
+            .and_then(|ap| ap.mapped.remove(&resource_id))
+            .ok_or("devgpu: blob is not mapped")?;
+        if let Err(e) = self.command(&crate::devgpu::encode_resource_unmap_blob(resource_id)) {
+            // The device may still show it: keep the record so a retry can ask again.
+            if let Some(ap) = self.hostmem.as_mut() {
+                ap.mapped.insert(resource_id, range);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
+        let span = self.blob_span(resource_id, at, bytes.len() as u64)?;
+        let Some(ap) = self.hostmem.as_ref() else {
+            return Err("devgpu: the device has no host memory aperture");
+        };
+        ap.mem.store(span, bytes);
+        Ok(())
+    }
+
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
+        let span = self.blob_span(resource_id, at, out.len() as u64)?;
+        let Some(ap) = self.hostmem.as_ref() else {
+            return Err("devgpu: the device has no host memory aperture");
+        };
+        ap.mem.load(span, out);
+        Ok(())
     }
 
     fn scanout_size(&self) -> Option<(u32, u32)> {

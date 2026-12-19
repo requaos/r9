@@ -14,11 +14,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+#[path = "common/gpu_aperture.rs"]
+mod gpu_aperture;
+
+use gpu_aperture::SimAperture;
 use port::Result;
 use port::chan::EXT_OBINARY;
 use port::dat::{ORDWR, OREAD, OWRITE};
 use port::devgpu::{
-    self, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES,
+    self, BlobMap, BlobUsage, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES,
     VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY,
     VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SUBMIT_3D,
@@ -36,6 +40,8 @@ struct AuditGpuState {
     live_resources: BTreeSet<u32>,
     ctx_destroy_calls: Vec<u32>,
     fail_attach: bool,
+    /// The device's host memory aperture (1 MiB: no test fills it).
+    aperture: SimAperture,
     completed: BTreeSet<(u32, u64)>,
     blits: Vec<(u32, u32, u32, GpuRect, GpuRect)>,
 }
@@ -56,6 +62,7 @@ impl AuditGpu {
             state: Rc::new(RefCell::new(AuditGpuState {
                 features,
                 capsets,
+                aperture: SimAperture::new(1 << 20),
                 ..AuditGpuState::default()
             })),
         }
@@ -118,6 +125,28 @@ impl GpuBackend for AuditGpu {
 
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
         Ok(self.state.borrow().completed.contains(&(ctx_id, fence_id)))
+    }
+
+    fn hostmem_size(&self) -> Option<u64> {
+        self.state.borrow().aperture.size()
+    }
+
+    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
+        let mut state = self.state.borrow_mut();
+        let exists = state.live_resources.contains(&resource_id);
+        state.aperture.map(resource_id, offset, len, exists)
+    }
+
+    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
+        self.state.borrow_mut().aperture.unmap(resource_id)
+    }
+
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
+        self.state.borrow_mut().aperture.write(resource_id, at, bytes)
+    }
+
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
+        self.state.borrow_mut().aperture.read(resource_id, at, out)
     }
 
     fn host_blit(

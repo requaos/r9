@@ -29,8 +29,10 @@
 # blob=true,venus=true,hostmem=R9_GPU_HOSTMEM: the plain virtio-gpu-gl-pci
 # offers bits 0 and 4, not RESOURCE_BLOB, and the kernel keeps the 2D
 # path.  The script does not fake the leg: with R9_GPU_DEVICE set to the
-# gl device the same markers are required plus `venus on` and `mode
-# venus`.
+# gl device the same markers are required plus `venus on`, `mode venus`
+# and the kernel's own proof of the host memory aperture (`devgpu: blob
+# map selftest ok`: two blobs mapped through the hostmem BAR, one
+# unmapped and mapped again).
 #
 # Env:
 #   R9_ROOT      the checkout (default $PWD)
@@ -110,6 +112,15 @@ check_capture() {
     do
         grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
     done
+    # The Venus leg's aperture proof (plan 14-02, T4): a host-mappable
+    # blob was mapped through the hostmem BAR with RESOURCE_MAP_BLOB,
+    # written and read, unmapped with its range reading clear, and mapped
+    # again with its bytes intact.  A FAIL or a skipped line is not it.
+    if [ "$VENUS_OR_2D" = venus ]; then
+        want="devgpu: blob map selftest ok"
+        grep -qF -- "$want" "$log" || { echo "missing marker [$want] in $log"; return 1; }
+        grep -n "devgpu: blob map selftest" "$log" | head -2
+    fi
     if grep -Eiq "panic|unhandled interrupt|kernel fault|device fault" "$log"; then
         grep -Ein "panic|unhandled interrupt|kernel fault|device fault" "$log" | head -5
         return 1

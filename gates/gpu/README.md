@@ -61,8 +61,18 @@ red — the kernel's portable capset decode (`14-02-PLAN.md`, task T1b, in
 `.planning/phases/14-guide-phase-7-graphics/`) — until that plan's task
 T2 lands.
 
-The same markers are required with `venus on` and `mode venus`, plus the
-`GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
+The same markers are required with `venus on` and `mode venus`, and one
+more for the host memory aperture (plan 14-02, task T4): the serial log's
+`virtio-gpu: host memory aperture <n> bytes at pa <pa>` names the BAR the
+shared-memory capability gives, and `devgpu: blob map selftest ok (…)` is
+the kernel's own round trip through it — two host-mappable blobs mapped
+with `RESOURCE_MAP_BLOB`, written and read, one unmapped (its range reads
+clear, and a third blob takes it) and mapped again elsewhere with its
+bytes intact.  The kernel runs it at every boot check on a Venus device
+that has an aperture and prints a `FAIL` or a `skipped` line instead; the
+gate takes only the `ok`.
+
+What the leg does not yet carry is the `GFX-05` triangle proof itself: a `SUBMIT_3D` stream through
 `#G/<ctx>/cmd` (Venus `vkCmdDraw` of three vertices into the bound
 window resource) whose fence retires and whose pixels appear in the rio
 window.  The host-side `port/src/virtio_gpu_tests.rs` pins the controlq

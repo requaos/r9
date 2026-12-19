@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::RefCell;
+
+#[path = "common/gpu_aperture.rs"]
+mod gpu_aperture;
+
+use gpu_aperture::SimAperture;
 use port::Result;
 use port::attach::{RingHooks, SharedId, set_ring_hooks_for_test};
 use port::dat::{Chan, ORDWR, OREAD, QTDIR, QTFILE, Qid};
-use port::devgpu::{CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES};
+use port::devgpu::{BlobMap, CapsetInfo, GpuBackend, GpuDevice, GpuRect, REQUIRED_FEATURES};
 use port::devvirtioport::{
     MockVirtioPortBackend, VIRTIO_CONSOLE_DEVICE_ADD, VIRTIO_CONSOLE_DEVICE_READY,
     VIRTIO_CONSOLE_PORT_OPEN, VirtioPortDevice,
@@ -28,7 +34,10 @@ fn test_release_ring(_id: SharedId) {
     RELEASED.fetch_add(1, Ordering::SeqCst);
 }
 
-struct MiniGpu;
+/// A Venus device with a host memory aperture: a mappable blob needs one.
+struct MiniGpu {
+    aperture: RefCell<SimAperture>,
+}
 
 impl GpuBackend for MiniGpu {
     fn features(&self) -> u64 {
@@ -43,6 +52,21 @@ impl GpuBackend for MiniGpu {
     }
     fn submit_control(&mut self, _packet: &[u8]) -> Result<Vec<u8>> {
         Ok(Vec::new())
+    }
+    fn hostmem_size(&self) -> Option<u64> {
+        self.aperture.borrow().size()
+    }
+    fn map_blob(&mut self, resource_id: u32, offset: u64, len: u64) -> Result<BlobMap> {
+        self.aperture.borrow_mut().map(resource_id, offset, len, true)
+    }
+    fn unmap_blob(&mut self, resource_id: u32) -> Result<()> {
+        self.aperture.borrow_mut().unmap(resource_id)
+    }
+    fn blob_write(&mut self, resource_id: u32, at: u64, bytes: &[u8]) -> Result<()> {
+        self.aperture.borrow_mut().write(resource_id, at, bytes)
+    }
+    fn blob_read(&mut self, resource_id: u32, at: u64, out: &mut [u8]) -> Result<()> {
+        self.aperture.borrow_mut().read(resource_id, at, out)
     }
     fn fence_completed(&mut self, _ctx_id: u32, _fence_id: u64) -> Result<bool> {
         Ok(true)
@@ -69,7 +93,8 @@ fn ring_chan_dup_refcounts_mesh_and_skips_gpu_in_close_chan() {
     let base_releases = RELEASED.load(Ordering::SeqCst);
 
     // 1. DEV_GPU mappable blob channel: close_chan must NOT double-release c.ring.
-    let mut gpu = GpuDevice::new(MiniGpu).expect("gpu");
+    let mut gpu =
+        GpuDevice::new(MiniGpu { aperture: RefCell::new(SimAperture::new(1 << 20)) }).expect("gpu");
     let gpu_root = gpu.attach();
     let mut clone_ch = gpu.open(&gpu.walk(&gpu_root, b"clone").unwrap(), ORDWR).unwrap();
     let mut id_buf = [0u8; 32];
