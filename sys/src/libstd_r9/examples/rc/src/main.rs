@@ -36,6 +36,8 @@
 //! `fd2path(2)` is no public seam either; `Isatty` falls back to
 //! `std::io::IsTerminal` through `Sys::is_terminal`.
 
+#![allow(unexpected_cfgs)]
+
 #[cfg(not(target_os = "r9"))]
 fn main() {
     eprintln!("rc shell is r9-only; run host unit tests with `cargo test --lib`");
@@ -87,6 +89,34 @@ fn file(fd: Fd) -> ManuallyDrop<File> {
     // SAFETY: `fd` is this process's descriptor; the `File` is wrapped in
     // `ManuallyDrop`, so the descriptor is not closed when it goes.
     ManuallyDrop::new(unsafe { File::from_raw_fd(fd.0 as i32) })
+}
+
+/// `/dev/consctl` `rawon` for one line edit; dropping writes `rawoff`
+/// before the shell parses or runs the submitted command.
+struct RawModeGuard {
+    ctl: Option<File>,
+}
+
+impl RawModeGuard {
+    fn enter() -> Option<Self> {
+        let mut ctl = OpenOptions::new().write(true).open("/dev/consctl").ok()?;
+        ctl.write_all(b"rawon").ok()?;
+        Some(Self { ctl: Some(ctl) })
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if let Some(mut ctl) = self.ctl.take() {
+            let _ = ctl.write_all(b"rawoff");
+        }
+    }
+}
+
+impl rc::line_edit::RawGuard for RawModeGuard {}
+
+fn enter_raw_mode() -> Option<Box<dyn rc::line_edit::RawGuard>> {
+    Some(Box::new(RawModeGuard::enter()?))
 }
 
 /// The process.  Stateless: the descriptors, the variables and the frames
@@ -385,6 +415,7 @@ pub fn run() {
     state.mypid = sys.getpid();
     state.flags = options.flags;
     state.iflag = options.flags.i;
+    state.raw_mode_factory = Some(enter_raw_mode);
     startup::set_startup_vars(&mut state.vars, &options, state.mypid);
     state.vars.set_n(0, options.operands.clone());
 

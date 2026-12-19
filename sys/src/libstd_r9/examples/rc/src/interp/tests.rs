@@ -1207,6 +1207,7 @@ fn a_single_pipe_decoration_names_the_left_fd() {
 fn a_here_file_is_unlinked_when_its_redirection_ends() {
     #[derive(Clone, Default)]
     struct Files {
+        #[allow(clippy::type_complexity)]
         creates: Rc<RefCell<Vec<(Vec<u8>, u32)>>>,
     }
     impl HereFiles for Files {
@@ -1226,7 +1227,7 @@ fn a_here_file_is_unlinked_when_its_redirection_ends() {
     let here = Here::new(0x1234, &env, files.clone());
     let script = b"cat <<EOF\nhi\nEOF\n";
     let mut parser = Parser::with_here(Bytes::new(script), here);
-    let mut lines = parser.parse_all().expect("parses");
+    let lines = parser.parse_all().expect("parses");
     let name = files.creates.borrow()[0].0.clone();
 
     let log = Rc::new(RefCell::new(Log::new()));
@@ -1237,7 +1238,7 @@ fn a_here_file_is_unlinked_when_its_redirection_ends() {
     let hooks = Hooks::default();
     {
         let mut interp = Interp::new(&mut sys, &mut state, &hooks);
-        interp.run_lines(&mut lines);
+        interp.run_lines(&lines);
     }
     let log = log.borrow();
     assert_eq!(log.opens[0], (name.clone(), OpenMode::Read));

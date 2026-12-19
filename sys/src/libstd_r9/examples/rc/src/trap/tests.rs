@@ -149,5 +149,9 @@ fn install_sets_the_process_note_handler() {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Log::default()));
     let mut sys = Mock { log: log.clone() };
     install(&mut sys).expect("install");
-    assert_eq!(log.borrow().provided_note, Some(note_handler as fn(&[u8]) -> NoteAction));
+    assert!(
+        log.borrow()
+            .provided_note
+            .is_some_and(|provided| std::ptr::fn_addr_eq(provided, note_handler as fn(&[u8]) -> NoteAction))
+    );
 }

@@ -346,6 +346,7 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
     }
 
     /// The next token (`yylex`, `lex.c:185-380`).
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Token, LexError> {
         self.spaced = false;
         let d = self.nextc()?;
@@ -489,10 +490,10 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
             self.eof = true;
         }
         self.doprompt = self.doprompt || c == Some('\n') || c.is_none();
-        if let Some(rune) = c {
-            if self.verbose_all || (self.ndot >= 2 && self.verbose) {
-                self.hooks.echo(rune);
-            }
+        if let Some(rune) = c
+            && (self.verbose_all || (self.ndot >= 2 && self.verbose))
+        {
+            self.hooks.echo(rune);
         }
         Ok(c)
     }
@@ -774,6 +775,248 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
     pub fn hooks_mut(&mut self) -> &mut H {
         &mut self.hooks
     }
+}
+
+/// The lexical class of one byte span of a line, for highlighting and
+/// completion.  The scanner uses the same [`wordchr`], [`idchr`],
+/// [`Keyword::from_name`] and redirection decoration rules as [`Lexer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanKind {
+    /// Spaces, tabs and backslash-newline.
+    Space,
+    /// A newline.
+    Newline,
+    /// `#...` to the end of the line.
+    Comment,
+    /// An unquoted word.
+    Word,
+    /// A closed `'...'` word.
+    Quoted,
+    /// A quote left open at the end of the input.
+    UnterminatedQuote,
+    /// A whole unquoted keyword.
+    Keyword,
+    /// A bare `$`.
+    Dollar,
+    /// `$#`.
+    Count,
+    /// `$"`.
+    DQuote,
+    /// Punctuation (`;`, `&`, `&&`, `||`, `^`, `=`, brackets, braces, backquote).
+    Operator,
+    /// A redirection or single `|` pipe with its `[fd]` decoration.
+    Redirect,
+    /// A malformed redirection.
+    Error,
+}
+
+/// One byte span from [`lex_spans`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanToken {
+    /// First byte offset.
+    pub start: usize,
+    /// One past the last byte offset.
+    pub end: usize,
+    /// The lexical class.
+    pub kind: SpanKind,
+}
+
+/// Scan `input` into contiguous byte spans with the lexer's token rules.
+/// Comments and whitespace are included so the spans cover the whole
+/// input; free carets and glob marks do not exist in the source and are
+/// not emitted.
+pub fn lex_spans(input: &[u8]) -> Vec<SpanToken> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let mut lastdol = false;
+    while at < input.len() {
+        let byte = input[at];
+        if byte == b'\\' && input.get(at + 1) == Some(&b'\n') {
+            out.push(SpanToken { start: at, end: at + 2, kind: SpanKind::Space });
+            at += 2;
+            continue;
+        }
+        if byte == b' ' || byte == b'\t' {
+            let start = at;
+            while at < input.len() && (input[at] == b' ' || input[at] == b'\t') {
+                at += 1;
+            }
+            out.push(SpanToken { start, end: at, kind: SpanKind::Space });
+            continue;
+        }
+        if byte == b'\n' {
+            out.push(SpanToken { start: at, end: at + 1, kind: SpanKind::Newline });
+            at += 1;
+            lastdol = false;
+            continue;
+        }
+        if byte == b'#' {
+            let start = at;
+            while at < input.len() && input[at] != b'\n' {
+                at += 1;
+            }
+            out.push(SpanToken { start, end: at, kind: SpanKind::Comment });
+            continue;
+        }
+        if byte == b'\'' {
+            let (end, kind) = scan_quote(input, at);
+            out.push(SpanToken { start: at, end, kind });
+            at = end;
+            lastdol = false;
+            continue;
+        }
+        if byte == b'$' {
+            let (end, kind) = match input.get(at + 1) {
+                Some(b'#') => (at + 2, SpanKind::Count),
+                Some(b'"') => (at + 2, SpanKind::DQuote),
+                _ => (at + 1, SpanKind::Dollar),
+            };
+            out.push(SpanToken { start: at, end, kind });
+            at = end;
+            lastdol = true;
+            continue;
+        }
+        if byte == b'&' {
+            let end = if input.get(at + 1) == Some(&b'&') { at + 2 } else { at + 1 };
+            out.push(SpanToken { start: at, end, kind: SpanKind::Operator });
+            at = end;
+            lastdol = false;
+            continue;
+        }
+        if byte == b'|' {
+            if input.get(at + 1) == Some(&b'|') {
+                out.push(SpanToken { start: at, end: at + 2, kind: SpanKind::Operator });
+                at += 2;
+            } else {
+                let (end, kind) = scan_redirect(input, at);
+                out.push(SpanToken { start: at, end, kind });
+                at = end;
+            }
+            lastdol = false;
+            continue;
+        }
+        if byte == b'<' || byte == b'>' {
+            let (end, kind) = scan_redirect(input, at);
+            out.push(SpanToken { start: at, end, kind });
+            at = end;
+            lastdol = false;
+            continue;
+        }
+        if matches!(byte, b';' | b'^' | b'=' | b'(' | b')' | b'{' | b'}' | b'`') {
+            out.push(SpanToken { start: at, end: at + 1, kind: SpanKind::Operator });
+            at += 1;
+            lastdol = false;
+            continue;
+        }
+        let start = at;
+        let (_, first_len) = next_char_at(input, at).expect("at is in bounds");
+        at += first_len;
+        while at < input.len() {
+            if input[at] == b'\\' && input.get(at + 1) == Some(&b'\n') {
+                break;
+            }
+            let Some((ch, len)) = next_char_at(input, at) else {
+                break;
+            };
+            let continues = if lastdol { idchr(ch) } else { wordchr(ch) };
+            if !continues {
+                break;
+            }
+            at += len;
+        }
+        let kind = if Keyword::from_name(&input[start..at]).is_some() {
+            SpanKind::Keyword
+        } else {
+            SpanKind::Word
+        };
+        out.push(SpanToken { start, end: at, kind });
+        lastdol = false;
+    }
+    out
+}
+
+fn scan_quote(input: &[u8], start: usize) -> (usize, SpanKind) {
+    let mut at = start + 1;
+    while at < input.len() {
+        if input[at] == b'\'' {
+            if input.get(at + 1) == Some(&b'\'') {
+                at += 2;
+                continue;
+            }
+            return (at + 1, SpanKind::Quoted);
+        }
+        let (_, len) = next_char_at(input, at).expect("at is in bounds");
+        at += len;
+    }
+    (input.len(), SpanKind::UnterminatedQuote)
+}
+
+fn scan_redirect(input: &[u8], start: usize) -> (usize, SpanKind) {
+    let mut at = start + 1;
+    let first = input[start];
+    if first == b'>' {
+        if input.get(at) == Some(&b'>') {
+            at += 1;
+        }
+    } else if first == b'<'
+        && matches!(input.get(at), Some(b'<') | Some(b'>'))
+    {
+        at += 1;
+    }
+    if input.get(at) == Some(&b'[') {
+        let mut end = at + 1;
+        while end < input.len()
+            && !matches!(input[end], b']' | b'\n' | b' ' | b'\t')
+        {
+            end += 1;
+        }
+        if input.get(end) != Some(&b']') {
+            return (end, SpanKind::Error);
+        }
+        let valid = valid_decoration(&input[at + 1..end], first == b'|');
+        if !valid {
+            return (end + 1, SpanKind::Error);
+        }
+        at = end + 1;
+    }
+    (at, SpanKind::Redirect)
+}
+
+fn valid_decoration(bytes: &[u8], pipe: bool) -> bool {
+    let mut parts = bytes.splitn(2, |byte| *byte == b'=');
+    let left = parts.next().unwrap_or(b"");
+    if left.is_empty() || !left.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(right) => {
+            if right.is_empty() {
+                return !pipe;
+            }
+            right.iter().all(u8::is_ascii_digit)
+        }
+    }
+}
+
+fn next_char_at(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let first = *bytes.get(at)?;
+    if first < 0x80 {
+        return Some((first as char, 1));
+    }
+    let len = match first {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => return Some((RUNEERROR, 1)),
+    };
+    if at + len <= bytes.len()
+        && let Ok(text) = std::str::from_utf8(&bytes[at..at + len])
+        && let Some(ch) = text.chars().next()
+    {
+        return Some((ch, len));
+    }
+    Some((RUNEERROR, 1))
 }
 
 #[cfg(test)]
@@ -1379,7 +1622,7 @@ mod tests {
             _ if text.starts_with("W:") => Token::Word(unescape(&text[2..])),
             _ if text.starts_with("Q:") => Token::Quoted(unescape(&text[2..])),
             _ if text.starts_with("K:") => {
-                Token::Keyword(Keyword::from_name(text[2..].as_bytes()).expect("a keyword"))
+                Token::Keyword(Keyword::from_name(&text.as_bytes()[2..]).expect("a keyword"))
             }
             _ if text.starts_with("P:") => {
                 let mut fields = text[2..].split(':');

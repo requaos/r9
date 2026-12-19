@@ -238,6 +238,9 @@ pub struct State<V: Vars> {
     pending_heres: Vec<(usize, Vec<u8>)>,
     /// `sigexit` has run (`Xexit`'s `beenhere`).
     exited: bool,
+    /// The r9 shell installs its `/dev/consctl` raw-mode factory here;
+    /// host builds and non-interactive tests leave it `None`.
+    pub raw_mode_factory: Option<crate::line_edit::RawModeFactory>,
 }
 
 impl<V: Vars> State<V> {
@@ -258,6 +261,7 @@ impl<V: Vars> State<V> {
             here_serial: 0,
             pending_heres: Vec::new(),
             exited: false,
+            raw_mode_factory: None,
         }
     }
 
@@ -334,6 +338,11 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// `getpid()` at startup (`mypid`).
     pub fn mypid(&self) -> u32 {
         self.state.mypid
+    }
+
+    /// The raw-mode factory the shell installed, if any.
+    pub fn raw_mode_factory(&self) -> Option<crate::line_edit::RawModeFactory> {
+        self.state.raw_mode_factory
     }
 
     /// `eflagok`: the next simple command's `-e` is live.
@@ -507,13 +516,14 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// `exits(2)` with `$status`.  The environment is written first, as
     /// the donor's `Exit` calls `Updenv` (`plan9.c:604-610`).
     pub fn exit(&mut self) -> ! {
-        if self.state.mypid == self.sys.getpid() && !self.state.exited {
-            if let Some(body) = self.state.vars.function(b"sigexit").cloned() {
-                self.state.exited = true;
-                let star = self.state.vars.get_n(0);
-                self.state.frames.clear();
-                let _ = self.call_function(body, star);
-            }
+        if self.state.mypid == self.sys.getpid()
+            && !self.state.exited
+            && let Some(body) = self.state.vars.function(b"sigexit").cloned()
+        {
+            self.state.exited = true;
+            let star = self.state.vars.get_n(0);
+            self.state.frames.clear();
+            let _ = self.call_function(body, star);
         }
         self.updenv();
         let status = self.status();
@@ -639,10 +649,10 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             if flow == Flow::Stop {
                 return Flow::Stop;
             }
-            if let Some(hook) = self.hooks.dotrap {
-                if hook(self) == Flow::Stop {
-                    return Flow::Stop;
-                }
+            if let Some(hook) = self.hooks.dotrap
+                && hook(self) == Flow::Stop
+            {
+                return Flow::Stop;
             }
         }
         Flow::Ok
@@ -731,7 +741,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// The donor's order: a function, then `builtin`, then the table
     /// (including `exec` and `wait`), then the exit-next
     /// shortcut, then fork and wait.
-    fn dispatch(&mut self, argv: &mut Vec<Vec<u8>>, exit_next: bool) -> Flow {
+    fn dispatch(&mut self, argv: &mut [Vec<u8>], exit_next: bool) -> Flow {
         if let Some(body) = self.state.vars.function(&argv[0]).cloned() {
             let star = argv[1..].to_vec();
             return self.call_function(body, star);
@@ -745,10 +755,10 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             }
             start = 1;
         }
-        if let Some(hook) = self.hooks.builtin {
-            if let Some(flow) = hook(self, &argv[start..]) {
-                return flow;
-            }
+        if let Some(hook) = self.hooks.builtin
+            && let Some(flow) = hook(self, &argv[start..])
+        {
+            return flow;
         }
         if exit_next {
             apply_frames(&mut *self.sys, &self.state.frames);
@@ -757,7 +767,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             self.exit();
         }
         self.updenv(); // necessary so changes don't go out again
-        let child = Child::Exec { argv: argv.clone(), redirs: self.state.frames.clone() };
+        let child = Child::Exec { argv: argv.to_vec(), redirs: self.state.frames.clone() };
         match self.fork(child) {
             Ok(pid) => {
                 self.state.waitpids.push(pid);
@@ -849,6 +859,13 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             self.state.vars.define_function(&name, body.cloned());
         }
         Flow::Ok
+    }
+
+    /// Run a named shell function in this process, with `star` as `$*`.
+    /// `None` when the function is not defined (`Xfn`/`Xexec` lookup).
+    pub fn call_named_function(&mut self, name: &[u8], star: Vec<Vec<u8>>) -> Option<Flow> {
+        let body = self.state.vars.function(name).cloned()?;
+        Some(self.call_function(body, star))
     }
 
     /// `execfunc` (`simple.c:108-120`): the current process, `$*` saved
@@ -1100,10 +1117,8 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// (`Xdelhere`, deferred; see the Here arm above).
     fn pop_frames(&mut self, depth: usize) {
         while self.state.frames.len() > depth {
-            if let Some(frame) = self.state.frames.pop() {
-                if let Redir::Open { from, .. } = frame {
-                    let _ = self.sys.close(from);
-                }
+            if let Some(Redir::Open { from, .. }) = self.state.frames.pop() {
+                let _ = self.sys.close(from);
             }
         }
         let mut at = 0;
@@ -1495,21 +1510,21 @@ fn apply_frames<S: Sys>(sys: &mut S, frames: &[Redir]) {
 /// names, so it survives until its own frame runs.
 fn protect_open_sources<S: Sys>(sys: &mut S, frames: &mut [Redir], index: usize, clobbered: Fd) {
     let reserved = pending_fds(frames, index);
-    for later in (index + 1)..frames.len() {
-        let Redir::Open { from, to } = &frames[later] else {
+    for frame in frames.iter_mut().skip(index + 1) {
+        let Redir::Open { from, to } = *frame else {
             continue;
         };
-        if *from != clobbered {
+        if from != clobbered {
             continue;
         }
         let Some(saved) = free_fd(sys, &reserved) else {
             continue;
         };
-        if sys.dup(*from, saved.0 as i32).is_err() {
+        if sys.dup(from, saved.0 as i32).is_err() {
             let _ = sys.close(saved);
             continue;
         }
-        frames[later] = Redir::Open { from: saved, to: *to };
+        *frame = Redir::Open { from: saved, to };
     }
 }
 

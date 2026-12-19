@@ -24,12 +24,18 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod complete;
+pub mod config;
 pub mod env;
 pub mod glob;
 pub mod here;
+pub mod highlight;
+pub mod history;
 pub mod interp;
 pub mod lex;
+pub mod line_edit;
 pub mod parse;
+pub mod prompt;
 pub mod startup;
 pub mod sys;
 pub mod token;

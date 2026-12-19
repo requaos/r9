@@ -54,6 +54,12 @@ pub trait Env {
 
     /// The number of `$*` words (`count(vlook("*")->val)`).
     fn count(&self) -> usize;
+
+    /// The variable names, for interactive completion.  Optional: the
+    /// default is empty.
+    fn names(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 }
 
 /// The one writable store: variables and functions (`var.c`'s `var`).
@@ -76,6 +82,12 @@ pub trait Vars: Env {
 
     /// Define (`Some`) or remove (`None`) a function (`Xdelfn`).
     fn define_function(&mut self, name: &[u8], body: Option<Ast>);
+
+    /// The function names, for interactive completion.  Optional: the
+    /// default is empty.
+    fn function_names(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 }
 
 /// A backquote's command runner: the interpreter's fork-and-read

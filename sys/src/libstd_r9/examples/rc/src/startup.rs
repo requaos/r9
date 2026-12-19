@@ -9,9 +9,14 @@ use std::rc::Rc;
 
 use r9_cmdlib::quote_rc_bytes;
 
+use crate::complete::CompleteEnv;
+use crate::config::RcConfig;
+use crate::highlight::{HighlightContext, HighlightEnv};
 use crate::interp::{Flags, Flow, Interp};
 use crate::lex::{Bytes, Hooks};
+use crate::line_edit::{EditOutcome, SysTermIo};
 use crate::parse::{ParseError, Parser};
+use crate::prompt::{self, Clock, SystemClock};
 use crate::sys::{Fd, STDERR, Sys};
 use crate::word::Vars;
 
@@ -47,6 +52,7 @@ impl Options {
 /// `Err(())` is the usage and `bad flags`.  A cluster is read letter by
 /// letter; `c`/`m` take the rest of the cluster when there is one, else
 /// the next argument, and a repeat is the usage.
+#[allow(clippy::result_unit_err)]
 pub fn parse(argv0: &[u8], args: &[Vec<u8>], isatty: bool) -> Result<Options, ()> {
     let mut flags = Flags::default();
     let mut cflag: Option<Vec<u8>> = None;
@@ -153,42 +159,121 @@ pub fn isatty<S: Sys>(sys: &mut S, fd: Fd) -> bool {
 /// line, parse it, run it; EOF returns, an interrupt re-prompts.  A
 /// construct the line leaves open reads another line.
 pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file: &[u8]) -> Flow {
+    let mut clock = SystemClock::new();
+    interactive_with_clock(interp, fd, file, &mut clock)
+}
+
+/// [`interactive`] with an injected monotonic clock for `$r9_cmd_ms`.
+pub fn interactive_with_clock<S: Sys, V: Vars, C: Clock>(
+    interp: &mut Interp<'_, S, V>,
+    fd: Fd,
+    file: &[u8],
+    clock: &mut C,
+) -> Flow {
     let prompts = interp.vars().get(b"prompt");
-    let first = prompts.first().cloned().unwrap_or_else(|| b"% ".to_vec());
-    let later = prompts.get(1).cloned().unwrap_or_else(|| first.clone());
+    let mut first = prompts.first().cloned().unwrap_or_else(|| b"% ".to_vec());
+    let mut later = prompts.get(1).cloned().unwrap_or_else(|| first.clone());
     let echo = Rc::new(RefCell::new(Vec::new()));
     let mut buffer: Vec<u8> = Vec::new();
     // Xrdcmds sets promptstr to $prompt's first word at the start of every
     // command (exec.c:955-963); pprompt advances it to the second while a
     // construct still wants lines (lex.c:99-114).
     let mut continuing = false;
+    let mut last_cmd_ms = 0u64;
+    let config = RcConfig::load().unwrap_or_default();
+    let is_tty = isatty(interp.sys(), fd);
+    let term = first_var(interp, b"TERM");
+    let colorterm = first_var(interp, b"COLORTERM");
+    let mut raw_enabled = crate::line_edit::raw_requested(
+        &config,
+        is_tty,
+        term.as_deref(),
+        colorterm.as_deref(),
+    ) && interp.raw_mode_factory().is_some();
+    let mut history_store: Option<crate::history::FileHistoryStore> = None;
+    let mut history: Option<crate::history::History> = None;
+    if raw_enabled && config.history_enable {
+        let home = first_var(interp, b"home");
+        if let Some(path) = config.resolve_history_path(home.as_deref()) {
+            let store = crate::history::FileHistoryStore::new(path);
+            let loaded = crate::history::History::load(&store, &config)
+                .unwrap_or_else(|_| crate::history::History::from_config(&config));
+            history = Some(loaded);
+            history_store = Some(store);
+        } else {
+            history = Some(crate::history::History::from_config(&config));
+        }
+    }
     loop {
+        if !continuing && prompt::has_prompt_function(interp) {
+            prompt::invoke_prompt_function(interp, last_cmd_ms);
+            let refreshed = interp.vars().get(b"prompt");
+            first = refreshed.first().cloned().unwrap_or_else(|| b"% ".to_vec());
+            later = refreshed.get(1).cloned().unwrap_or_else(|| first.clone());
+        }
         let prompt = if continuing { &later } else { &first };
-        write(interp, prompt);
-
         let mut line = Vec::new();
         let mut eof = false;
         let mut interrupted = false;
-        loop {
-            let mut byte = [0u8; 1];
-            match interp.sys().read(fd, &mut byte) {
-                Ok(0) => {
-                    eof = true;
-                    break;
+        let mut raw_used = false;
+        let mut raw_handled = false;
+        if raw_enabled {
+            if let Some(factory) = interp.raw_mode_factory() {
+                if let Some(guard) = factory() {
+                    let live = live_environment(interp);
+                    let ctx = HighlightContext::new(live.clone());
+                    let mut io = SysTermIo::new(interp.sys(), fd, 80);
+                    let outcome = crate::line_edit::edit_line(
+                        &mut io,
+                        prompt,
+                        &config,
+                        &ctx,
+                        &live,
+                        history.as_ref(),
+                    );
+                    drop(guard);
+                    match outcome {
+                        Ok(EditOutcome::Line(bytes)) => {
+                            line = bytes;
+                            if line.last() != Some(&b'\n') {
+                                line.push(b'\n');
+                            }
+                            raw_used = true;
+                        }
+                        Ok(EditOutcome::Interrupted) => interrupted = true,
+                        Ok(EditOutcome::Eof) | Err(_) => eof = true,
+                    }
+                    raw_handled = true;
+                } else {
+                    raw_enabled = false;
                 }
-                Ok(_) => {
-                    line.push(byte[0]);
-                    if byte[0] == b'\n' {
+            } else {
+                raw_enabled = false;
+            }
+        }
+        if !raw_handled {
+            write(interp, prompt);
+            loop {
+                let mut byte = [0u8; 1];
+                match interp.sys().read(fd, &mut byte) {
+                    Ok(0) => {
+                        eof = true;
                         break;
                     }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    interrupted = true;
-                    break;
-                }
-                Err(_) => {
-                    eof = true;
-                    break;
+                    Ok(_) => {
+                        line.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        interrupted = true;
+                        break;
+                    }
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
                 }
             }
         }
@@ -205,6 +290,15 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
         if eof && buffer.last() != Some(&b'\n') {
             buffer.push(b'\n');
         }
+        let history_entry = if raw_used && !buffer.is_empty() {
+            let mut entry = buffer.clone();
+            while entry.last() == Some(&b'\n') {
+                entry.pop();
+            }
+            if entry.is_empty() { None } else { Some(entry) }
+        } else {
+            None
+        };
         let mut parser = Parser::with_hooks(Bytes::new(&buffer), Echo { bytes: echo.clone() });
         parser.lexer_mut().set_interactive(true);
         parser.lexer_mut().set_verbose(interp.flags().v);
@@ -214,11 +308,24 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
         write(interp, &echoed);
         match parsed {
             Ok(lines) => {
+                if let Some(entry) = history_entry
+                    && config.history_enable
+                    && let Some(store_history) = history.as_mut()
+                {
+                    let changed = if let Some(store) = history_store.as_mut() {
+                        store_history.record(store, &entry).unwrap_or(false)
+                    } else {
+                        store_history.add(&entry)
+                    };
+                    let _ = changed;
+                }
                 buffer.clear();
                 continuing = false;
+                let started = clock.now_ms();
                 for line in &lines {
                     interp.run_lines(std::slice::from_ref(line));
                 }
+                last_cmd_ms = clock.now_ms().saturating_sub(started);
                 if eof {
                     return Flow::Ok;
                 }
@@ -239,6 +346,10 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
             }
         }
     }
+}
+
+fn first_var<S: Sys, V: Vars>(interp: &Interp<'_, S, V>, name: &[u8]) -> Option<Vec<u8>> {
+    interp.vars().get(name).into_iter().next()
 }
 
 /// Whether a parse error is the end of the bytes, not a fault: the
@@ -268,6 +379,126 @@ fn write<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, mut bytes: &[u8]) {
             Ok(0) => break,
             Ok(count) => bytes = &bytes[count..],
             Err(_) => break,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LiveEnv {
+    env_vars: Vec<Vec<u8>>,
+    functions: Vec<Vec<u8>>,
+    path_dirs: Vec<Vec<u8>>,
+}
+
+impl CompleteEnv for LiveEnv {
+    fn env_vars(&self) -> Vec<Vec<u8>> {
+        self.env_vars.clone()
+    }
+
+    fn functions(&self) -> Vec<Vec<u8>> {
+        self.functions.clone()
+    }
+
+    fn path_dirs(&self) -> Vec<Vec<u8>> {
+        self.path_dirs.clone()
+    }
+
+    fn list_dir(&self, dir: &[u8]) -> Vec<Vec<u8>> {
+        fs_list_dir(dir)
+    }
+
+    fn stat_mode(&self, path: &[u8]) -> Option<u32> {
+        fs_stat_mode(path)
+    }
+
+    fn read_file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        std::fs::read(path_from_bytes(path)).ok()
+    }
+}
+
+impl HighlightEnv for LiveEnv {
+    fn is_function(&self, name: &[u8]) -> bool {
+        self.functions.iter().any(|function| function == name)
+    }
+
+    fn env_names(&self) -> Vec<Vec<u8>> {
+        self.env_vars.clone()
+    }
+
+    fn path_dirs(&self) -> Vec<Vec<u8>> {
+        self.path_dirs.clone()
+    }
+
+    fn list_dir(&self, dir: &[u8]) -> Vec<Vec<u8>> {
+        fs_list_dir(dir)
+    }
+
+    fn stat_mode(&self, path: &[u8]) -> Option<u32> {
+        fs_stat_mode(path)
+    }
+}
+
+fn live_environment<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>) -> LiveEnv {
+    let mut env_vars = interp.vars().names();
+    let mut functions = interp.vars().function_names();
+    if let Ok(entries) = interp.sys().env_list() {
+        for (name, _) in entries {
+            if let Some(function) = name.strip_prefix(b"fn#".as_slice()) {
+                functions.push(function.to_vec());
+            } else {
+                env_vars.push(name);
+            }
+        }
+    }
+    env_vars.retain(|name| !name.starts_with(b"fn#"));
+    env_vars.sort();
+    env_vars.dedup();
+    functions.sort();
+    functions.dedup();
+    let path_dirs = interp.vars().get(b"path");
+    LiveEnv { env_vars, functions, path_dirs }
+}
+
+fn path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn fs_list_dir(dir: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(path_from_bytes(dir)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().as_encoded_bytes().to_vec())
+        .collect()
+}
+
+#[allow(unexpected_cfgs)]
+fn fs_stat_mode(path: &[u8]) -> Option<u32> {
+    let metadata = std::fs::metadata(path_from_bytes(path)).ok()?;
+    #[cfg(target_os = "r9")]
+    {
+        use std::os::r9::fs::MetadataExt;
+        Some(metadata.mode())
+    }
+    #[cfg(not(target_os = "r9"))]
+    {
+        if metadata.is_dir() {
+            Some(crate::sys::DMDIR | 0o755)
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 != 0 {
+                    Some(0o755)
+                } else {
+                    Some(0o644)
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Some(0o644)
+            }
         }
     }
 }

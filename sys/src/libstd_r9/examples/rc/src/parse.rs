@@ -454,15 +454,10 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
     /// binary level.
     fn cmd2(&mut self) -> Result<Ast, ParseError> {
         let mut left = self.cmd3()?;
-        loop {
-            match self.tok()? {
-                Token::Pipe { fd0, fd1 } => {
-                    self.bump()?;
-                    let right = self.cmd3()?;
-                    left = Ast::Pipe { left: Box::new(left), right: Box::new(right), fd0, fd1 };
-                }
-                _ => break,
-            }
+        while let Token::Pipe { fd0, fd1 } = self.tok()? {
+            self.bump()?;
+            let right = self.cmd3()?;
+            left = Ast::Pipe { left: Box::new(left), right: Box::new(right), fd0, fd1 };
         }
         if !matches!(left, Ast::Empty) {
             self.last_if = after_cmd(self.last_if, &left);
@@ -589,6 +584,7 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
         Ok(Ast::Switch { subject, cases })
     }
 
+    #[allow(clippy::type_complexity)]
     fn switch_cases(
         &mut self,
         body: Vec<Ast>,
@@ -1211,6 +1207,7 @@ mod tests {
     /// A sink that records `reserve` and reads the bodies in `fill`.
     #[derive(Clone, Default)]
     struct Record {
+        #[allow(clippy::type_complexity)]
         reserved: Rc<RefCell<Vec<(Vec<u8>, bool)>>>,
         filled: Rc<RefCell<usize>>,
         bodies: Rc<RefCell<Vec<Vec<u8>>>>,
@@ -1234,10 +1231,7 @@ mod tests {
             *self.filled.borrow_mut() = self.reserved.borrow().len();
             for (tag, _) in tags {
                 let mut body = Vec::new();
-                loop {
-                    let Some(line) = read_line(source)? else {
-                        break;
-                    };
+                while let Some(line) = read_line(source)? {
                     if line == tag {
                         break;
                     }
@@ -1472,6 +1466,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn the_redirection_kinds_carry_their_decorations() {
         let cases: &[(&[u8], RedirKind, u32, u32, Option<&[u8]>)] = &[
             (b">x\n", RedirKind::Write, 1, 0, Some(b"x")),
@@ -1487,7 +1482,7 @@ mod tests {
                     assert_eq!(redir.kind, *kind, "{:?}", String::from_utf8_lossy(script));
                     assert_eq!(redir.fd0, *fd0);
                     assert_eq!(redir.fd1, *fd1);
-                    assert_eq!(redir.target, target.map(|word| lit(word)));
+                    assert_eq!(redir.target, target.map(lit));
                     assert!(matches!(*body, Ast::Empty));
                 }
                 other => panic!("{:?}: {other:?}", String::from_utf8_lossy(script)),
@@ -2161,7 +2156,7 @@ mod tests {
                         "row {} ({:?}): expected a parse, got {}",
                         index + 1,
                         String::from_utf8_lossy(&script),
-                        verdict.err().expect("an error")
+                        verdict.as_ref().expect_err("an error")
                     );
                     accepted += 1;
                 }
