@@ -1,0 +1,85 @@
+# r9 Stage P4 cargo dependency patch: url 2.5.7 (crates.io)
+# Adds target_os = "r9" to the file:// path conversions using std path
+# strings; no unsafe, no new syscalls, no libc.
+diff --git a/src/lib.rs b/src/lib.rs
+index ff70a76a398ed6ae9e49750b3594d6fd502e612a..137ac42e002479e6a8198bbe4ca194ac496f6656 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2544,6 +2544,7 @@ impl Url {
+         any(
+             unix,
+             windows,
++            target_os = "r9",
+             target_os = "redox",
+             target_os = "wasi",
+             target_os = "hermit"
+@@ -2592,6 +2593,7 @@ impl Url {
+         any(
+             unix,
+             windows,
++            target_os = "r9",
+             target_os = "redox",
+             target_os = "wasi",
+             target_os = "hermit"
+@@ -2717,6 +2719,7 @@ impl Url {
+         any(
+             unix,
+             windows,
++            target_os = "r9",
+             target_os = "redox",
+             target_os = "wasi",
+             target_os = "hermit"
+@@ -2943,7 +2946,7 @@ impl<'de> serde::Deserialize<'de> for Url {
+ 
+ #[cfg(all(
+     feature = "std",
+-    any(unix, target_os = "redox", target_os = "wasi", target_os = "hermit")
++    any(unix, target_os = "r9", target_os = "redox", target_os = "wasi", target_os = "hermit")
+ ))]
+ fn path_to_file_url_segments(
+     path: &Path,
+@@ -2964,12 +2967,12 @@ fn path_to_file_url_segments(
+     for component in path.components().skip(1) {
+         empty = false;
+         serialization.push('/');
+-        #[cfg(not(target_os = "wasi"))]
++        #[cfg(all(not(target_os = "wasi"), not(target_os = "r9")))]
+         serialization.extend(percent_encode(
+             component.as_os_str().as_bytes(),
+             SPECIAL_PATH_SEGMENT,
+         ));
+-        #[cfg(target_os = "wasi")]
++        #[cfg(any(target_os = "wasi", target_os = "r9"))]
+         serialization.extend(percent_encode(
+             component.as_os_str().to_string_lossy().as_bytes(),
+             SPECIAL_PATH_SEGMENT,
+@@ -3059,7 +3062,7 @@ fn path_to_file_url_segments_windows(
+ 
+ #[cfg(all(
+     feature = "std",
+-    any(unix, target_os = "redox", target_os = "wasi", target_os = "hermit")
++    any(unix, target_os = "r9", target_os = "redox", target_os = "wasi", target_os = "hermit")
+ ))]
+ fn file_url_segments_to_pathbuf(
+     estimated_capacity: usize,
+@@ -3068,7 +3071,7 @@ fn file_url_segments_to_pathbuf(
+ ) -> Result<PathBuf, ()> {
+     use alloc::vec::Vec;
+     use percent_encoding::percent_decode;
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "r9")))]
+     use std::ffi::OsStr;
+     #[cfg(target_os = "hermit")]
+     use std::os::hermit::ffi::OsStrExt;
+@@ -3098,9 +3101,9 @@ fn file_url_segments_to_pathbuf(
+         bytes.push(b'/');
+     }
+ 
+-    #[cfg(not(target_os = "wasi"))]
++    #[cfg(not(any(target_os = "wasi", target_os = "r9")))]
+     let path = PathBuf::from(OsStr::from_bytes(&bytes));
+-    #[cfg(target_os = "wasi")]
++    #[cfg(any(target_os = "wasi", target_os = "r9"))]
+     let path = String::from_utf8(bytes)
+         .map(|path| PathBuf::from(path))
+         .map_err(|_| ())?;

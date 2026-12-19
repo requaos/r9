@@ -1,0 +1,2448 @@
+# r9 Stage P4 cargo patch: offline-first native cargo for aarch64/x86_64 r9.
+#
+# Base: rust-lang/cargo@efcd9f58636c1990393d495159045d9c35e43b8f (cargo 0.96.0).
+# Applied to the cargo source checkout before dependency vendoring. Removes
+# libcurl/openssl/libgit2/gix/sqlite from the r9 dependency graph, adds pure
+# std r9 compat crates and an offline registry source replacement path, and
+# adds a rustc wrapper that emits rlibs on r9 (Plan 9 wstat rename cannot move
+# archive members across directories). No new syscalls or mmap; new modules
+# forbid unsafe code.
+diff --git a/Cargo.lock b/Cargo.lock
+index f3e7906649954f6eb9084923484f9090506c42c6..67e630f668bed694f81c62b0ec353a3ee5f5b3e6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -354,7 +354,7 @@ dependencies = [
+  "heck",
+  "hex",
+  "hmac",
+- "home 0.5.12 (registry+https://github.com/rust-lang/crates.io-index)",
++ "home",
+  "http-auth",
+  "ignore",
+  "im-rc",
+@@ -859,33 +859,13 @@ checksum = "9b10589d1a5e400d61f9f38f12f884cfd080ff345de8f17efda36fe0e4a02aa8"
+ [[package]]
+ name = "curl"
+ version = "0.4.49"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "79fc3b6dd0b87ba36e565715bf9a2ced221311db47bd18011676f24a6066edbc"
+ dependencies = [
+  "curl-sys",
+- "libc",
+- "openssl-probe",
+- "openssl-sys",
+- "schannel",
+- "socket2",
+- "windows-sys 0.59.0",
+ ]
+ 
+ [[package]]
+ name = "curl-sys"
+ version = "0.4.84+curl-8.17.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "abc4294dc41b882eaff37973c2ec3ae203d0091341ee68fbadd1d06e0c18a73b"
+-dependencies = [
+- "cc",
+- "libc",
+- "libnghttp2-sys",
+- "libz-sys",
+- "openssl-sys",
+- "pkg-config",
+- "vcpkg",
+- "windows-sys 0.59.0",
+-]
+ 
+ [[package]]
+ name = "darling"
+@@ -1177,14 +1157,6 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+ [[package]]
+ name = "filetime"
+ version = "0.2.26"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bc0505cd1b6fa6580283f6bdf70a73fcf4aba1184038c90902b92b3dd0df63ed"
+-dependencies = [
+- "cfg-if",
+- "libc",
+- "libredox",
+- "windows-sys 0.60.2",
+-]
+ 
+ [[package]]
+ name = "find-msvc-tools"
+@@ -1309,27 +1281,10 @@ dependencies = [
+ [[package]]
+ name = "getrandom"
+ version = "0.2.16"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "335ff9f135e4384c8150d6f27c6daed433577f86b4750418338c01a1a2528592"
+-dependencies = [
+- "cfg-if",
+- "libc",
+- "wasi",
+-]
+ 
+ [[package]]
+ name = "getrandom"
+ version = "0.3.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+-dependencies = [
+- "cfg-if",
+- "js-sys",
+- "libc",
+- "r-efi",
+- "wasip2",
+- "wasm-bindgen",
+-]
+ 
+ [[package]]
+ name = "git2"
+@@ -2329,15 +2284,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "home"
+-version = "0.5.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
+-dependencies = [
+- "windows-sys 0.61.2",
+-]
+-
+ [[package]]
+ name = "html-escape"
+ version = "0.2.13"
+@@ -2633,11 +2579,6 @@ dependencies = [
+ [[package]]
+ name = "is_executable"
+ version = "1.0.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "baabb8b4867b26294d818bf3f651a454b6901431711abb96e296245888d6e8c4"
+-dependencies = [
+- "windows-sys 0.60.2",
+-]
+ 
+ [[package]]
+ name = "is_terminal_polyfill"
+@@ -2787,27 +2728,6 @@ dependencies = [
+  "windows-link",
+ ]
+ 
+-[[package]]
+-name = "libnghttp2-sys"
+-version = "0.1.11+1.64.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1b6c24e48a7167cffa7119da39d577fa482e66c688a4aac016bee862e1a713c4"
+-dependencies = [
+- "cc",
+- "libc",
+-]
+-
+-[[package]]
+-name = "libredox"
+-version = "0.1.11"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "df15f6eac291ed1cf25865b1ee60399f57e7c227e7f51bdbd4c5270396a9ed50"
+-dependencies = [
+- "bitflags",
+- "libc",
+- "redox_syscall 0.6.0",
+-]
+-
+ [[package]]
+ name = "libsqlite3-sys"
+ version = "0.36.0"
+@@ -3373,7 +3293,7 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+ dependencies = [
+  "cfg-if",
+  "libc",
+- "redox_syscall 0.5.18",
++ "redox_syscall",
+  "smallvec",
+  "windows-link",
+ ]
+@@ -3658,12 +3578,6 @@ dependencies = [
+  "proc-macro2",
+ ]
+ 
+-[[package]]
+-name = "r-efi"
+-version = "5.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+-
+ [[package]]
+ name = "rand"
+ version = "0.9.2"
+@@ -3749,15 +3663,6 @@ dependencies = [
+  "bitflags",
+ ]
+ 
+-[[package]]
+-name = "redox_syscall"
+-version = "0.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ec96166dafa0886eb81fe1c0a388bece180fbef2135f97c1e2cf8302e74b43b5"
+-dependencies = [
+- "bitflags",
+-]
+-
+ [[package]]
+ name = "ref-cast"
+ version = "1.0.25"
+@@ -4000,15 +3905,6 @@ dependencies = [
+  "winapi-util",
+ ]
+ 
+-[[package]]
+-name = "schannel"
+-version = "0.1.28"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "891d81b926048e76efe18581bf793546b4c0eaf8448d72be8de2bbee5fd166e1"
+-dependencies = [
+- "windows-sys 0.61.2",
+-]
+-
+ [[package]]
+ name = "schemars"
+ version = "1.2.0"
+@@ -5049,15 +4945,6 @@ version = "0.11.1+wasi-snapshot-preview1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+ 
+-[[package]]
+-name = "wasip2"
+-version = "1.0.1+wasi-0.2.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0562428422c63773dad2c345a1882263bbf4d65cf3f42e90921f787ef5ad58e7"
+-dependencies = [
+- "wit-bindgen",
+-]
+-
+ [[package]]
+ name = "wasm-bindgen"
+ version = "0.2.106"
+@@ -5172,15 +5059,6 @@ dependencies = [
+  "windows-targets 0.52.6",
+ ]
+ 
+-[[package]]
+-name = "windows-sys"
+-version = "0.59.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
+-dependencies = [
+- "windows-targets 0.52.6",
+-]
+-
+ [[package]]
+ name = "windows-sys"
+ version = "0.60.2"
+@@ -5337,12 +5215,6 @@ dependencies = [
+  "memchr",
+ ]
+ 
+-[[package]]
+-name = "wit-bindgen"
+-version = "0.46.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
+-
+ [[package]]
+ name = "writeable"
+ version = "0.6.2"
+diff --git a/Cargo.toml b/Cargo.toml
+index 1c6ee571b5c73bcb9138c0bbf9bb8a17ac7d1580..fdfc4b61f6bc8e366e66e922060ea9d8de5e2305 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,6 +8,12 @@ members = [
+ ]
+ exclude = [
+   "target/", # exclude bench testing
++  "r9-compat/getrandom-0.2",
++  "r9-compat/getrandom-0.3",
++  "r9-compat/filetime",
++  "r9-compat/curl",
++  "r9-compat/curl-sys",
++  "r9-compat/is_executable",
+ ]
+ 
+ [workspace.package]
+@@ -23,7 +29,7 @@ anstream = "0.6.21"
+ anstyle = "1.0.13"
+ anyhow = "1.0.100"
+ base64 = "0.22.1"
+-blake3 = "1.8.2"
++blake3 = { version = "1.8.2", default-features = false, features = ["std", "pure"] }
+ build-rs = { version = "0.3.1", path = "crates/build-rs" }
+ cargo = { path = "" }
+ cargo-credential = { version = "0.4.2", path = "credential/cargo-credential" }
+@@ -57,14 +63,14 @@ handlebars = { version = "6.4.0", features = ["dir_source"] }
+ heck = "0.5.0"
+ hex = "0.4.3"
+ hmac = "0.12.1"
+-home = "0.5.12"
++home = { version = "0.5.12", path = "crates/home" }
+ http-auth = { version = "0.1.10", default-features = false }
+ ignore = "0.4.25"
+ im-rc = "15.1.0"
+ indexmap = "2.12.1"
+ itertools = "0.14.0"
+ jiff = { version = "0.2.17", default-features = false, features = [ "std" ] }
+-jobserver = "0.1.34"
++jobserver = "=0.1.34"
+ libc = "0.2.178"
+ libgit2-sys = "0.18.3"
+ libloading = "0.9.0"
+@@ -104,7 +110,7 @@ similar = "2.7.0"
+ supports-hyperlinks = "3.2.0"
+ supports-unicode = "3.0.0"
+ snapbox = { version = "0.6.23", features = ["diff", "dir", "term-svg", "regex", "json"] }
+-tar = { version = "0.4.44", default-features = false }
++tar = { version = "=0.4.44", default-features = false }
+ tempfile = "3.24.0"
+ thiserror = "2.0.17"
+ time = { version = "0.3.44", features = ["parsing", "formatting", "serde"] }
+@@ -116,7 +122,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+ unicase = "2.8.1"
+ unicode-ident = "1.0.22"
+ unicode-width = "0.2.2"
+-url = "2.5.7"
++url = "=2.5.7"
+ varisat = "0.2.2"
+ walkdir = "2.5.0"
+ windows-sys = "0.61"
+@@ -173,9 +179,6 @@ curl = { workspace = true, features = ["http2"] }
+ curl-sys.workspace = true
+ filetime.workspace = true
+ flate2.workspace = true
+-git2.workspace = true
+-git2-curl.workspace = true
+-gix.workspace = true
+ glob.workspace = true
+ heck.workspace = true
+ hex.workspace = true
+@@ -188,7 +191,6 @@ indexmap.workspace = true
+ itertools.workspace = true
+ jiff = { workspace = true, features = ["serde", "std"] }
+ jobserver.workspace = true
+-libgit2-sys.workspace = true
+ memchr.workspace = true
+ opener.workspace = true
+ os_info.workspace = true
+@@ -196,7 +198,6 @@ pasetors.workspace = true
+ pathdiff.workspace = true
+ rand.workspace = true
+ regex.workspace = true
+-rusqlite = { workspace = true, features = ["fallible_uint"] }
+ rustc-hash.workspace = true
+ rustc-stable-hash.workspace = true
+ rustfix.workspace = true
+@@ -225,6 +226,13 @@ url.workspace = true
+ walkdir.workspace = true
+ winnow.workspace = true
+ 
++[target.'cfg(not(target_os = "r9"))'.dependencies]
++gix.workspace = true
++git2.workspace = true
++git2-curl.workspace = true
++libgit2-sys.workspace = true
++rusqlite = { workspace = true, features = ["fallible_uint"] }
++
+ [target.'cfg(target_has_atomic = "64")'.dependencies]
+ tracing-chrome.workspace = true
+ 
+@@ -290,3 +298,11 @@ http-transport-reqwest = ["gix/blocking-http-transport-reqwest"]
+ 
+ [lints]
+ workspace = true
++
++[patch.crates-io]
++getrandom-0-2 = { package = "getrandom", path = "r9-compat/getrandom-0.2" }
++getrandom-0-3 = { package = "getrandom", path = "r9-compat/getrandom-0.3" }
++filetime = { path = "r9-compat/filetime" }
++curl = { path = "r9-compat/curl" }
++curl-sys = { path = "r9-compat/curl-sys" }
++is_executable = { path = "r9-compat/is_executable" }
+diff --git a/crates/cargo-util/src/paths.rs b/crates/cargo-util/src/paths.rs
+index 51f0390cfc107ac9e78526cb7abb6ccdfe75590d..b9e584a075e75d1eae6e7755f82921e4b1dfe47c 100644
+--- a/crates/cargo-util/src/paths.rs
++++ b/crates/cargo-util/src/paths.rs
+@@ -18,6 +18,22 @@ use tempfile::Builder as TempFileBuilder;
+ /// environment variable this is will be used for, which is included in the
+ /// error message.
+ pub fn join_paths<T: AsRef<OsStr>>(paths: &[T], env: &str) -> Result<OsString> {
++    #[cfg(target_os = "r9")]
++    {
++        let _ = env;
++        let mut out = OsString::new();
++        for (i, path) in paths.iter().enumerate() {
++            if i > 0 {
++                out.push(":");
++            }
++            let Some(s) = path.as_ref().to_str() else {
++                anyhow::bail!("invalid non-unicode path in `{env}`");
++            };
++            out.push(s);
++        }
++        return Ok(out);
++    }
++    #[cfg(not(target_os = "r9"))]
+     env::join_paths(paths.iter()).with_context(|| {
+         let mut message = format!(
+             "failed to join paths from `${env}` together\n\n\
+@@ -68,6 +84,14 @@ pub fn dylib_path_envvar() -> &'static str {
+ /// will need to be dealt with.
+ pub fn dylib_path() -> Vec<PathBuf> {
+     match env::var_os(dylib_path_envvar()) {
++        #[cfg(target_os = "r9")]
++        Some(var) => var
++            .to_string_lossy()
++            .split(':')
++            .filter(|s| !s.is_empty())
++            .map(PathBuf::from)
++            .collect(),
++        #[cfg(not(target_os = "r9"))]
+         Some(var) => env::split_paths(&var).collect(),
+         None => Vec::new(),
+     }
+@@ -122,7 +146,16 @@ pub fn normalize_path(path: &Path) -> PathBuf {
+ pub fn resolve_executable(exec: &Path) -> Result<PathBuf> {
+     if exec.components().count() == 1 {
+         let paths = env::var_os("PATH").ok_or_else(|| anyhow::format_err!("no PATH"))?;
+-        let candidates = env::split_paths(&paths).flat_map(|path| {
++        #[cfg(target_os = "r9")]
++        let path_list: Vec<PathBuf> = paths
++            .to_string_lossy()
++            .split(':')
++            .filter(|s| !s.is_empty())
++            .map(PathBuf::from)
++            .collect();
++        #[cfg(not(target_os = "r9"))]
++        let path_list: Vec<PathBuf> = env::split_paths(&paths).collect();
++        let candidates = path_list.into_iter().flat_map(|path| {
+             let candidate = path.join(&exec);
+             let with_exe = if env::consts::EXE_EXTENSION.is_empty() {
+                 None
+@@ -406,6 +439,16 @@ pub fn path2bytes(path: &Path) -> Result<&[u8]> {
+             )),
+         }
+     }
++    #[cfg(target_os = "r9")]
++    {
++        match path.as_os_str().to_str() {
++            Some(s) => Ok(s.as_bytes()),
++            None => Err(anyhow::format_err!(
++                "invalid non-unicode path: {}",
++                path.display()
++            )),
++        }
++    }
+ }
+ 
+ /// Converts UTF-8 bytes to a path.
+@@ -423,6 +466,14 @@ pub fn bytes2path(bytes: &[u8]) -> Result<PathBuf> {
+             Err(..) => Err(anyhow::format_err!("invalid non-unicode path")),
+         }
+     }
++    #[cfg(target_os = "r9")]
++    {
++        use std::str;
++        match str::from_utf8(bytes) {
++            Ok(s) => Ok(PathBuf::from(s)),
++            Err(..) => Err(anyhow::format_err!("invalid non-unicode path")),
++        }
++    }
+ }
+ 
+ /// Returns an iterator that walks up the directory hierarchy towards the root.
+@@ -630,6 +681,13 @@ fn _link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+         // is only used for .dSYM directories on macos, but this shouldn't be
+         // accidentally relied upon.
+         use std::os::windows::fs::symlink_dir as symlink;
++        #[cfg(target_os = "r9")]
++        fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(_src: P, _dst: Q) -> io::Result<()> {
++            Err(io::Error::new(
++                io::ErrorKind::Unsupported,
++                "symlinks are not supported on r9",
++            ))
++        }
+ 
+         let dst_dir = dst.parent().unwrap();
+         let src = if src.starts_with(dst_dir) {
+diff --git a/crates/cargo-util/src/process_builder.rs b/crates/cargo-util/src/process_builder.rs
+index 2b9a735d865e7884bfef8a30285eb3d828809ecc..08de90658b8fccc93923570942f9856a92c92ec6 100644
+--- a/crates/cargo-util/src/process_builder.rs
++++ b/crates/cargo-util/src/process_builder.rs
+@@ -620,6 +620,23 @@ mod imp {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++mod imp {
++    use super::ProcessBuilder;
++    use anyhow::Result;
++    use std::io;
++
++    pub fn exec_replace(process_builder: &ProcessBuilder) -> Result<()> {
++        let mut cmd = process_builder.build_command();
++        let status = cmd.status()?;
++        std::process::exit(status.code().unwrap_or(1));
++    }
++
++    pub fn command_line_too_big(_err: &io::Error) -> bool {
++        false
++    }
++}
++
+ #[cfg(windows)]
+ mod imp {
+     use super::{ProcessBuilder, ProcessError};
+diff --git a/crates/cargo-util/src/process_error.rs b/crates/cargo-util/src/process_error.rs
+index 9b4a38cb5e3e0384f09f9e87284cd6ec6fdbce0b..b5cbe379163403bb4c4e7c9a3128ab5f57dc9c56 100644
+--- a/crates/cargo-util/src/process_error.rs
++++ b/crates/cargo-util/src/process_error.rs
+@@ -138,6 +138,11 @@ pub fn exit_status_to_string(status: ExitStatus) -> String {
+         }
+     }
+ 
++    #[cfg(target_os = "r9")]
++    fn status_to_string(status: ExitStatus) -> String {
++        status.to_string()
++    }
++
+     #[cfg(windows)]
+     fn status_to_string(status: ExitStatus) -> String {
+         use windows_sys::Win32::Foundation::*;
+diff --git a/crates/cargo-util/src/read2.rs b/crates/cargo-util/src/read2.rs
+index 447c53482fea7150f7303fac2dd89c032252800f..99de5340d66d432daa427ad091aa161680d9eff7 100644
+--- a/crates/cargo-util/src/read2.rs
++++ b/crates/cargo-util/src/read2.rs
+@@ -81,6 +81,107 @@ mod imp {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++mod imp {
++    use std::io::{self, Read};
++    use std::process::{ChildStderr, ChildStdout};
++    use std::sync::mpsc;
++    use std::thread;
++
++    pub fn read2(
++        mut out_pipe: ChildStdout,
++        mut err_pipe: ChildStderr,
++        data: &mut dyn FnMut(bool, &mut Vec<u8>, bool),
++    ) -> io::Result<()> {
++        let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
++        let out_tx = tx.clone();
++        let out_thread = thread::Builder::new()
++            .stack_size(256 * 1024)
++            .spawn(move || {
++                let mut buf = [0u8; 8192];
++                loop {
++                    match out_pipe.read(&mut buf) {
++                        Ok(0) => {
++                            let _ = out_tx.send((true, Vec::new()));
++                            break;
++                        }
++                        Ok(n) => {
++                            if out_tx.send((true, buf[..n].to_vec())).is_err() {
++                                break;
++                            }
++                        }
++                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                        Err(_) => {
++                            let _ = out_tx.send((true, Vec::new()));
++                            break;
++                        }
++                    }
++                }
++            })?;
++        let err_thread = thread::Builder::new()
++            .stack_size(256 * 1024)
++            .spawn(move || {
++                let mut buf = [0u8; 8192];
++                loop {
++                    match err_pipe.read(&mut buf) {
++                        Ok(0) => {
++                            let _ = tx.send((false, Vec::new()));
++                            break;
++                        }
++                        Ok(n) => {
++                            if tx.send((false, buf[..n].to_vec())).is_err() {
++                                break;
++                            }
++                        }
++                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                        Err(_) => {
++                            let _ = tx.send((false, Vec::new()));
++                            break;
++                        }
++                    }
++                }
++            })?;
++        let mut out = Vec::new();
++        let mut err = Vec::new();
++        let mut out_done = false;
++        let mut err_done = false;
++        while !out_done || !err_done {
++            match rx.recv() {
++                Ok((true, chunk)) => {
++                    if chunk.is_empty() {
++                        out_done = true;
++                        data(true, &mut out, true);
++                    } else {
++                        out.extend_from_slice(&chunk);
++                        data(true, &mut out, false);
++                    }
++                }
++                Ok((false, chunk)) => {
++                    if chunk.is_empty() {
++                        err_done = true;
++                        data(false, &mut err, true);
++                    } else {
++                        err.extend_from_slice(&chunk);
++                        data(false, &mut err, false);
++                    }
++                }
++                Err(_) => {
++                    if !out_done {
++                        data(true, &mut out, true);
++                    }
++                    if !err_done {
++                        data(false, &mut err, true);
++                    }
++                    break;
++                }
++            }
++        }
++        let _ = out_thread.join();
++        let _ = err_thread.join();
++        Ok(())
++    }
++}
++
+ #[cfg(windows)]
+ mod imp {
+     use std::io;
+diff --git a/crates/home/src/lib.rs b/crates/home/src/lib.rs
+index cc3e93a190520af73cb1116e5ca205ec20fce82c..2157a12f4b5bb009cb1ebf50052c85a096982edd 100644
+--- a/crates/home/src/lib.rs
++++ b/crates/home/src/lib.rs
+@@ -69,7 +69,7 @@ pub fn home_dir() -> Option<PathBuf> {
+ #[cfg(windows)]
+ use windows::home_dir_inner;
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "r9"))]
+ fn home_dir_inner() -> Option<PathBuf> {
+     #[allow(deprecated)]
+     std::env::home_dir()
+diff --git a/credential/cargo-credential/src/stdio.rs b/credential/cargo-credential/src/stdio.rs
+index 8ca0e7d1f2a642cb0b68b72538e8896ecbd691b8..2d8340d823bad38764000bb5fb65638a5c5471bb 100644
+--- a/credential/cargo-credential/src/stdio.rs
++++ b/credential/cargo-credential/src/stdio.rs
+@@ -79,6 +79,23 @@ mod imp {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++mod imp {
++    use super::Stdio;
++    use std::{fs::File, io::Error};
++    pub const IN_DEVICE: &str = "/dev/null";
++    pub const OUT_DEVICE: &str = "/dev/null";
++    pub const NULL_DEVICE: &str = "/dev/null";
++
++    /// No console replacement on r9: null devices are used, no fd swaps (no unsafe).
++    pub struct ReplacementGuard;
++    impl ReplacementGuard {
++        pub(super) fn new(_stdio: Stdio, _replacement: &mut File) -> Result<ReplacementGuard, Error> {
++            Ok(ReplacementGuard)
++        }
++    }
++}
++
+ #[cfg(unix)]
+ mod imp {
+     use super::Stdio;
+diff --git a/r9-compat/curl-sys/Cargo.toml b/r9-compat/curl-sys/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..50174e5134e25e6519f55f720628715bd928072c
+--- /dev/null
++++ b/r9-compat/curl-sys/Cargo.toml
+@@ -0,0 +1,12 @@
++[package]
++name = "curl-sys"
++version = "0.4.84+curl-8.17.0"
++edition = "2021"
++license = "MIT"
++
++[features]
++default = []
++static-curl = []
++force-system-lib-on-osx = []
++http2 = []
++ssl = []
+diff --git a/r9-compat/curl-sys/src/lib.rs b/r9-compat/curl-sys/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..53388d3c9b0f534985262179d5a28b9767354e19
+--- /dev/null
++++ b/r9-compat/curl-sys/src/lib.rs
+@@ -0,0 +1,8 @@
++//! r9 offline curl-sys compatibility shim: constants only, no C.
++#![forbid(unsafe_code)]
++pub type CURLcode = i32;
++pub const CURLE_OPERATION_TIMEDOUT: CURLcode = 28;
++pub const CURLE_HTTP2_STREAM: CURLcode = 92;
++pub fn rust_crate_version() -> &'static str {
++    "r9-offline-curl-shim"
++}
+diff --git a/r9-compat/curl/Cargo.toml b/r9-compat/curl/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..41ca96959ebc38c2ce1cc207b47cebbe73e6bfc6
+--- /dev/null
++++ b/r9-compat/curl/Cargo.toml
+@@ -0,0 +1,20 @@
++[package]
++name = "curl"
++version = "0.4.49"
++edition = "2021"
++license = "MIT"
++
++[lib]
++name = "curl"
++path = "src/lib.rs"
++
++[dependencies]
++curl-sys = { path = "../curl-sys" }
++
++[features]
++default = []
++http2 = []
++static-curl = []
++force-system-lib-on-osx = []
++ssl = []
++protocol-ftp = []
+diff --git a/r9-compat/curl/src/lib.rs b/r9-compat/curl/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfe4944c4aa36dbc0cd08b6b7427bcecd0296373
+--- /dev/null
++++ b/r9-compat/curl/src/lib.rs
+@@ -0,0 +1,214 @@
++//! r9 offline curl compatibility shim. There is no C networking or TLS in
++//! this binary: any attempted transfer returns an `offline` error. Pure safe
++//! Rust, no unsafe, no libc, no syscalls.
++#![forbid(unsafe_code)]
++
++use std::fmt;
++#[derive(Clone, Debug)]
++pub struct Error {
++    code: curl_sys::CURLcode,
++    extra: Option<String>,
++}
++
++impl Error {
++    pub fn new(code: curl_sys::CURLcode) -> Error {
++        Error { code, extra: None }
++    }
++    pub fn set_extra(&mut self, extra: String) {
++        self.extra = Some(extra);
++    }
++    pub fn code(&self) -> curl_sys::CURLcode {
++        self.code
++    }
++    pub fn description(&self) -> &str {
++        "network unavailable in r9 offline cargo"
++    }
++    pub fn extra_description(&self) -> Option<&str> {
++        self.extra.as_deref()
++    }
++    pub fn is_couldnt_connect(&self) -> bool { false }
++    pub fn is_couldnt_resolve_proxy(&self) -> bool { false }
++    pub fn is_couldnt_resolve_host(&self) -> bool { false }
++    pub fn is_operation_timedout(&self) -> bool { false }
++    pub fn is_recv_error(&self) -> bool { false }
++    pub fn is_send_error(&self) -> bool { false }
++    pub fn is_http2_error(&self) -> bool { false }
++    pub fn is_http2_stream_error(&self) -> bool { false }
++    pub fn is_ssl_connect_error(&self) -> bool { false }
++    pub fn is_partial_file(&self) -> bool { false }
++    pub fn is_aborted_by_callback(&self) -> bool { false }
++}
++
++impl fmt::Display for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "r9 offline curl shim: network unavailable (code {})", self.code)
++    }
++}
++impl std::error::Error for Error {}
++
++#[derive(Clone, Debug)]
++pub struct MultiError;
++impl fmt::Display for MultiError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str("r9 offline curl shim multi error")
++    }
++}
++impl std::error::Error for MultiError {}
++
++fn offline() -> Error {
++    Error::new(1)
++}
++
++#[derive(Debug)]
++pub struct Version;
++impl Version {
++    pub fn get() -> Version { Version }
++    pub fn version(&self) -> &str { "0.0.0-r9-offline" }
++    pub fn version_num(&self) -> u32 { 0 }
++    pub fn vendored(&self) -> bool { false }
++    pub fn ssl_version(&self) -> Option<&str> { None }
++    pub fn num() -> &'static str { "0.0.0-r9-offline" }
++}
++
++pub mod easy {
++    use super::{Error, offline};
++    use std::time::Duration;
++        pub type List = Headers;
++
++    #[derive(Default)]
++    pub struct Headers(Vec<String>);
++    impl Headers {
++        pub fn new() -> List { Headers(Vec::new()) }
++        pub fn append(&mut self, s: &str) -> Result<(), Error> {
++            self.0.push(s.to_owned());
++            Ok(())
++        }
++    }
++    impl std::fmt::Debug for Headers {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.debug_tuple("List").field(&self.0).finish()
++        }
++    }
++
++    #[derive(Clone, Copy, Debug)]
++    pub enum HttpVersion { Any, V10, V11, V2, V2TLS, V3 }
++    #[derive(Clone, Copy, Debug)]
++    pub enum SslVersion { Default, Tlsv1, Sslv2, Sslv3, Tlsv10, Tlsv11, Tlsv12, Tlsv13 }
++    #[derive(Clone, Copy, Debug)]
++    pub enum InfoType { Text, HeaderIn, HeaderOut, DataIn, DataOut, SslDataIn, SslDataOut }
++
++    #[derive(Clone, Copy, Debug, Default)]
++    pub struct SslOpt { bits: i64 }
++    impl SslOpt {
++        pub fn new() -> SslOpt { SslOpt { bits: 0 } }
++        pub fn no_revoke(&mut self, _no: bool) -> &mut SslOpt { self.bits |= 1; self }
++    }
++
++    pub struct WriteError;
++    pub struct ReadError;
++
++    pub struct EasyTransfer;
++    impl EasyTransfer {
++        pub fn read_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(&mut [u8]) -> Result<usize, ReadError> { Ok(()) }
++        pub fn write_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(&[u8]) -> Result<usize, WriteError> { Ok(()) }
++        pub fn header_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(&[u8]) -> bool { Ok(()) }
++        pub fn perform(&mut self) -> Result<(), Error> { Err(offline()) }
++    }
++
++    pub struct Easy {
++        url: String,
++    }
++    impl std::fmt::Debug for Easy {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.debug_struct("Easy").field("url", &self.url).finish()
++        }
++    }
++    impl Easy {
++        pub fn new() -> Easy { Easy { url: String::new() } }
++        pub fn reset(&mut self) { self.url.clear(); }
++        pub fn get(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn put(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn upload(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn url(&mut self, url: &str) -> Result<(), Error> { self.url = url.to_owned(); Err(offline()) }
++        pub fn follow_location(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn http_headers(&mut self, _list: List) -> Result<(), Error> { Ok(()) }
++        pub fn in_filesize(&mut self, _size: u64) -> Result<(), Error> { Ok(()) }
++        pub fn custom_request(&mut self, _req: &str) -> Result<(), Error> { Ok(()) }
++        pub fn useragent(&mut self, _ua: &str) -> Result<(), Error> { Ok(()) }
++        pub fn proxy(&mut self, _p: &str) -> Result<(), Error> { Ok(()) }
++        pub fn cainfo<P: AsRef<std::path::Path>>(&mut self, _p: P) -> Result<(), Error> { Ok(()) }
++        pub fn proxy_cainfo(&mut self, _p: &str) -> Result<(), Error> { Ok(()) }
++        pub fn ssl_options(&mut self, _bits: &SslOpt) -> Result<(), Error> { Ok(()) }
++        pub fn accept_encoding(&mut self, _e: &str) -> Result<(), Error> { Ok(()) }
++        pub fn ssl_version(&mut self, _v: SslVersion) -> Result<(), Error> { Ok(()) }
++        pub fn ssl_min_max_version(&mut self, _min: SslVersion, _max: SslVersion) -> Result<(), Error> { Ok(()) }
++        pub fn verbose(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn debug_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(InfoType, &[u8]) { Ok(()) }
++        pub fn connect_timeout(&mut self, _d: Duration) -> Result<(), Error> { Ok(()) }
++        pub fn low_speed_time(&mut self, _d: Duration) -> Result<(), Error> { Ok(()) }
++        pub fn low_speed_limit(&mut self, _limit: u32) -> Result<(), Error> { Ok(()) }
++        pub fn http_version(&mut self, _v: HttpVersion) -> Result<(), Error> { Ok(()) }
++        pub fn pipewait(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn progress(&mut self, _enable: bool) -> Result<(), Error> { Ok(()) }
++        pub fn progress_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(f64, f64, f64, f64) -> bool { Ok(()) }
++        pub fn write_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(&[u8]) -> Result<usize, WriteError> { Ok(()) }
++        pub fn header_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(&[u8]) -> bool { Ok(()) }
++        pub fn read_function<F>(&mut self, _f: F) -> Result<(), Error>
++        where F: FnMut(&mut [u8]) -> Result<usize, ReadError> { Ok(()) }
++        pub fn transfer(&mut self) -> EasyTransfer { EasyTransfer }
++        pub fn perform(&mut self) -> Result<(), Error> { Err(offline()) }
++        pub fn response_code(&self) -> Result<u32, Error> { Ok(0) }
++        pub fn primary_ip(&self) -> Result<Option<&str>, Error> { Ok(None) }
++        pub fn effective_url(&self) -> Result<Option<&str>, Error> { Ok(Some(self.url.as_str())) }
++    }
++}
++
++pub mod multi {
++    use super::{Error, MultiError, easy::Easy};
++    use std::time::Duration;
++        #[derive(Debug)]
++    pub struct EasyHandle {
++        token: usize,
++    }
++    impl EasyHandle {
++        pub fn set_token(&mut self, token: usize) -> Result<(), Error> { self.token = token; Ok(()) }
++        pub fn token(&self) -> usize { self.token }
++    }
++
++    pub struct Multi;
++    impl Multi {
++        pub fn new() -> Multi { Multi }
++        pub fn pipelining(&mut self, _http1: bool, _multiplex: bool) -> Result<(), MultiError> { Ok(()) }
++        pub fn set_max_host_connections(&mut self, _n: usize) -> Result<(), MultiError> { Ok(()) }
++        pub fn add(&self, easy: Easy) -> Result<EasyHandle, MultiError> {
++            let _ = easy;
++            Ok(EasyHandle { token: 0 })
++        }
++        pub fn remove(&self, handle: EasyHandle) -> Result<Easy, MultiError> {
++            let _ = handle;
++            Ok(Easy::new())
++        }
++        pub fn perform(&self) -> Result<u32, MultiError> { Ok(0) }
++        pub fn messages<F>(&self, _f: F)
++        where F: FnMut(Msg<'_>) { }
++        pub fn get_timeout(&self) -> Result<Option<Duration>, MultiError> { Ok(None) }
++        pub fn wait(&self, _waitfds: &mut [WaitFd], _timeout: Duration) -> Result<u32, MultiError> { Ok(0) }
++    }
++
++    #[derive(Clone, Copy)]
++    pub struct WaitFd;
++    pub struct Msg<'a> {
++        _marker: std::marker::PhantomData<&'a ()>,
++    }
++    impl<'a> Msg<'a> {
++        pub fn token(&self) -> Result<usize, Error> { Ok(0) }
++        pub fn result_for(&self, _handle: &EasyHandle) -> Option<Result<(), Error>> { None }
++    }
++}
+diff --git a/r9-compat/filetime/Cargo.toml b/r9-compat/filetime/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..630f3fd1e21f41025e25c9ef95944fb09aad44cc
+--- /dev/null
++++ b/r9-compat/filetime/Cargo.toml
+@@ -0,0 +1,5 @@
++[package]
++name = "filetime"
++version = "0.2.26"
++edition = "2021"
++license = "MIT OR Apache-2.0"
+diff --git a/r9-compat/filetime/src/lib.rs b/r9-compat/filetime/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..523a5da567f72a1556d471d0a1194867e2b70ea1
+--- /dev/null
++++ b/r9-compat/filetime/src/lib.rs
+@@ -0,0 +1,146 @@
++//! r9-compatible filetime 0.2 shim built on std::fs only (no libc, no
++//! raw syscalls, no unsafe).
++#![forbid(unsafe_code)]
++
++use std::fmt;
++use std::fs;
++use std::io;
++use std::path::Path;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++#[derive(Eq, PartialEq, Ord, PartialOrd, Debug, Copy, Clone, Hash)]
++pub struct FileTime {
++    seconds: i64,
++    nanos: u32,
++}
++
++impl FileTime {
++    pub const fn zero() -> FileTime {
++        FileTime { seconds: 0, nanos: 0 }
++    }
++
++    pub fn now() -> FileTime {
++        FileTime::from_system_time(SystemTime::now())
++    }
++
++    pub const fn from_unix_time(seconds: i64, nanos: u32) -> FileTime {
++        FileTime { seconds, nanos }
++    }
++
++    pub const fn from_unix_seconds(seconds: i64) -> FileTime {
++        FileTime { seconds, nanos: 0 }
++    }
++
++    pub fn from_last_modification_time(meta: &fs::Metadata) -> FileTime {
++        meta.modified().map(FileTime::from_system_time).unwrap_or_else(|_| FileTime::zero())
++    }
++
++    pub fn from_last_access_time(meta: &fs::Metadata) -> FileTime {
++        meta.accessed().map(FileTime::from_system_time).unwrap_or_else(|_| FileTime::zero())
++    }
++
++    pub fn from_creation_time(meta: &fs::Metadata) -> Option<FileTime> {
++        meta.created().ok().map(FileTime::from_system_time)
++    }
++
++    pub fn from_system_time(time: SystemTime) -> FileTime {
++        match time.duration_since(UNIX_EPOCH) {
++            Ok(d) => FileTime {
++                seconds: d.as_secs() as i64,
++                nanos: d.subsec_nanos(),
++            },
++            Err(e) => {
++                let until = e.duration();
++                let (sec_offset, nanos) = if until.subsec_nanos() == 0 {
++                    (0, 0)
++                } else {
++                    (-1, 1_000_000_000 - until.subsec_nanos())
++                };
++                FileTime {
++                    seconds: -(until.as_secs() as i64) + sec_offset,
++                    nanos,
++                }
++            }
++        }
++    }
++
++    pub const fn seconds(&self) -> i64 {
++        self.seconds
++    }
++
++    pub const fn unix_seconds(&self) -> i64 {
++        self.seconds
++    }
++
++    pub const fn nanoseconds(&self) -> u32 {
++        self.nanos
++    }
++
++    fn to_system_time(self) -> SystemTime {
++        if self.seconds >= 0 {
++            UNIX_EPOCH + Duration::new(self.seconds as u64, self.nanos)
++        } else if self.nanos == 0 {
++            UNIX_EPOCH - Duration::from_secs((-self.seconds) as u64)
++        } else {
++            UNIX_EPOCH - Duration::new((-self.seconds - 1) as u64, 1_000_000_000 - self.nanos)
++        }
++    }
++}
++
++impl fmt::Display for FileTime {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}.{:09}s", self.seconds, self.nanos)
++    }
++}
++
++impl From<SystemTime> for FileTime {
++    fn from(time: SystemTime) -> FileTime {
++        FileTime::from_system_time(time)
++    }
++}
++
++fn open_for_time(p: &Path) -> io::Result<fs::File> {
++    fs::OpenOptions::new().write(true).open(p)
++}
++
++pub fn set_file_times<P: AsRef<Path>>(p: P, atime: FileTime, mtime: FileTime) -> io::Result<()> {
++    let f = open_for_time(p.as_ref())?;
++    set_file_handle_times(&f, Some(atime), Some(mtime))
++}
++
++pub fn set_file_handle_times(
++    f: &fs::File,
++    atime: Option<FileTime>,
++    mtime: Option<FileTime>,
++) -> io::Result<()> {
++    if atime.is_none() && mtime.is_none() {
++        return Ok(());
++    }
++    let meta = f.metadata()?;
++    let mut times = fs::FileTimes::new();
++    if let Some(a) = atime {
++        times = times.set_accessed(a.to_system_time());
++    } else {
++        let _ = meta.accessed();
++    }
++    if let Some(m) = mtime {
++        times = times.set_modified(m.to_system_time());
++    } else {
++        let _ = meta.modified();
++    }
++    f.set_times(times)
++}
++
++pub fn set_symlink_file_times<P: AsRef<Path>>(p: P, atime: FileTime, mtime: FileTime) -> io::Result<()> {
++    set_file_times(p, atime, mtime)
++}
++
++pub fn set_file_mtime<P: AsRef<Path>>(p: P, mtime: FileTime) -> io::Result<()> {
++    let f = open_for_time(p.as_ref())?;
++    set_file_handle_times(&f, None, Some(mtime))
++}
++
++pub fn set_file_atime<P: AsRef<Path>>(p: P, atime: FileTime) -> io::Result<()> {
++    let f = open_for_time(p.as_ref())?;
++    set_file_handle_times(&f, Some(atime), None)
++}
+diff --git a/r9-compat/getrandom-0.2/Cargo.toml b/r9-compat/getrandom-0.2/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e505238934f36e5d8800ca1cda84d8e17132033
+--- /dev/null
++++ b/r9-compat/getrandom-0.2/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "getrandom"
++version = "0.2.16"
++edition = "2021"
++license = "MIT OR Apache-2.0"
++
++[features]
++default = ["std"]
++std = []
++custom = []
++js = []
++rdrand = []
++rustc-dep-of-std = []
+diff --git a/r9-compat/getrandom-0.2/src/lib.rs b/r9-compat/getrandom-0.2/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2caf930e539f6ced5342fa4f300a448769a139b8
+--- /dev/null
++++ b/r9-compat/getrandom-0.2/src/lib.rs
+@@ -0,0 +1,69 @@
++//! r9 offline-compatible getrandom 0.2 shim: reads #c/urandom on r9,
++//! /dev/urandom elsewhere. Pure std, no unsafe, no new syscalls.
++#![forbid(unsafe_code)]
++
++use std::fmt;
++use std::io::Read;
++
++#[derive(Copy, Clone, Eq, PartialEq)]
++pub struct Error {
++    code: u32,
++}
++
++impl Error {
++    pub const UNSUPPORTED: Error = Error { code: 1 << 31 };
++    pub const INTERNAL_START: u32 = 1 << 31;
++    pub const CUSTOM_START: u32 = (1 << 31) + (1 << 30);
++
++    pub fn raw_os_error(self) -> Option<i32> {
++        if self.code < Self::INTERNAL_START {
++            Some(self.code as i32)
++        } else {
++            None
++        }
++    }
++
++    pub const fn code(self) -> u32 {
++        self.code
++    }
++}
++
++impl From<u32> for Error {
++    fn from(code: u32) -> Self {
++        Error { code }
++    }
++}
++
++impl From<std::num::NonZeroU32> for Error {
++    fn from(code: std::num::NonZeroU32) -> Self {
++        Error { code: code.get() }
++    }
++}
++
++impl fmt::Display for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "getrandom error {}", self.code)
++    }
++}
++
++impl fmt::Debug for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "Error {{ code: {} }}", self.code)
++    }
++}
++
++impl std::error::Error for Error {}
++
++#[cfg(target_os = "r9")]
++const SOURCE: &str = "#c/urandom";
++#[cfg(not(target_os = "r9"))]
++const SOURCE: &str = "/dev/urandom";
++
++pub fn getrandom(dest: &mut [u8]) -> Result<(), Error> {
++    if dest.is_empty() {
++        return Ok(());
++    }
++    let mut file = std::fs::File::open(SOURCE).map_err(|_| Error::UNSUPPORTED)?;
++    file.read_exact(dest).map_err(|_| Error::UNSUPPORTED)?;
++    Ok(())
++}
+diff --git a/r9-compat/getrandom-0.3/Cargo.toml b/r9-compat/getrandom-0.3/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcbdb4b011dc26edc0494bc050dfaf5bd9afa840
+--- /dev/null
++++ b/r9-compat/getrandom-0.3/Cargo.toml
+@@ -0,0 +1,10 @@
++[package]
++name = "getrandom"
++version = "0.3.4"
++edition = "2021"
++license = "MIT OR Apache-2.0"
++
++[features]
++default = []
++std = []
++wasm_js = []
+diff --git a/r9-compat/getrandom-0.3/src/lib.rs b/r9-compat/getrandom-0.3/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e7f38650915acccb6b900906b48c5ea5d60beb9
+--- /dev/null
++++ b/r9-compat/getrandom-0.3/src/lib.rs
+@@ -0,0 +1,90 @@
++//! r9 offline-compatible getrandom 0.3 shim: reads #c/urandom on r9,
++//! /dev/urandom elsewhere. Pure std, no unsafe, no new syscalls.
++#![forbid(unsafe_code)]
++
++use std::fmt;
++use std::io::Read;
++use std::mem::MaybeUninit;
++use std::num::NonZeroU32;
++
++#[derive(Copy, Clone, Eq, PartialEq)]
++pub struct Error(NonZeroU32);
++
++impl Error {
++    pub const UNSUPPORTED: Error =
++        Error(match NonZeroU32::new((1 << 16) + 0) {
++            Some(v) => v,
++            None => panic!("unreachable"),
++        });
++    pub const ERRNO_NOT_POSITIVE: Error =
++        Error(match NonZeroU32::new((1 << 16) + 1) {
++            Some(v) => v,
++            None => panic!("unreachable"),
++        });
++    pub const UNEXPECTED: Error =
++        Error(match NonZeroU32::new((1 << 16) + 2) {
++            Some(v) => v,
++            None => panic!("unreachable"),
++        });
++    pub const INTERNAL_START: u32 = 1 << 16;
++    pub const CUSTOM_START: u32 = 1 << 17;
++
++    pub fn raw_os_error(self) -> Option<i32> {
++        None
++    }
++
++    pub const fn code(self) -> NonZeroU32 {
++        self.0
++    }
++
++    pub const fn new_custom(n: u16) -> Error {
++        Error(match NonZeroU32::new(Self::CUSTOM_START + n as u32) {
++            Some(v) => v,
++            None => panic!("unreachable"),
++        })
++    }
++}
++
++impl fmt::Display for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "getrandom error {}", self.0)
++    }
++}
++
++impl fmt::Debug for Error {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "Error({})", self.0)
++    }
++}
++
++impl std::error::Error for Error {}
++
++#[cfg(target_os = "r9")]
++const SOURCE: &str = "#c/urandom";
++#[cfg(not(target_os = "r9"))]
++const SOURCE: &str = "/dev/urandom";
++
++pub fn fill(dest: &mut [u8]) -> Result<(), Error> {
++    if dest.is_empty() {
++        return Ok(());
++    }
++    let mut file = std::fs::File::open(SOURCE).map_err(|_| Error::UNSUPPORTED)?;
++    file.read_exact(dest).map_err(|_| Error::UNSUPPORTED)?;
++    Ok(())
++}
++
++pub fn fill_uninit(_dest: &mut [MaybeUninit<u8>]) -> Result<&mut [u8], Error> {
++    Err(Error::UNSUPPORTED)
++}
++
++pub fn u32() -> Result<u32, Error> {
++    let mut b = [0u8; 4];
++    fill(&mut b)?;
++    Ok(u32::from_ne_bytes(b))
++}
++
++pub fn u64() -> Result<u64, Error> {
++    let mut b = [0u8; 8];
++    fill(&mut b)?;
++    Ok(u64::from_ne_bytes(b))
++}
+diff --git a/r9-compat/is_executable/Cargo.toml b/r9-compat/is_executable/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff8ed0580a140a836e2216ee1ecc50019bfa6bb3
+--- /dev/null
++++ b/r9-compat/is_executable/Cargo.toml
+@@ -0,0 +1,5 @@
++[package]
++name = "is_executable"
++version = "1.0.5"
++edition = "2021"
++license = "MIT/Apache-2.0"
+diff --git a/r9-compat/is_executable/src/lib.rs b/r9-compat/is_executable/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..65f8c935173c67a2fe8ca57d702617e952b27904
+--- /dev/null
++++ b/r9-compat/is_executable/src/lib.rs
+@@ -0,0 +1,34 @@
++//! r9/host is_executable 1.0.5 shim (std only, no unsafe).
++#![forbid(unsafe_code)]
++use std::path::Path;
++
++pub trait IsExecutable {
++    fn is_executable(&self) -> bool;
++}
++
++impl IsExecutable for Path {
++    fn is_executable(&self) -> bool {
++        let Ok(metadata) = self.metadata() else { return false };
++        if !metadata.is_file() {
++            return false;
++        }
++        #[cfg(target_os = "r9")]
++        {
++            use std::os::r9::fs::PermissionsExt;
++            metadata.permissions().mode() & 0o111 != 0
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            metadata.permissions().mode() & 0o111 != 0
++        }
++        #[cfg(not(any(unix, target_os = "r9")))]
++        {
++            true
++        }
++    }
++}
++
++pub fn is_executable<P: AsRef<Path>>(path: P) -> bool {
++    path.as_ref().is_executable()
++}
+diff --git a/src/bin/cargo/cli.rs b/src/bin/cargo/cli.rs
+index 253de9a96927636e9ae899b73b63a20fd4662a9f..6700c7b59948db4a9ed15cb3c582c29fe8267649 100644
+--- a/src/bin/cargo/cli.rs
++++ b/src/bin/cargo/cli.rs
+@@ -214,6 +214,7 @@ pub fn get_version_string(is_verbose: bool) -> String {
+             version_string.push_str(&format!("commit-date: {}\n", ci.commit_date));
+         }
+         writeln!(version_string, "host: {}", env!("RUST_HOST_TARGET")).unwrap();
++        #[cfg(not(target_os = "r9"))]
+         add_libgit2(&mut version_string);
+         add_curl(&mut version_string);
+         add_ssl(&mut version_string);
+@@ -222,6 +223,7 @@ pub fn get_version_string(is_verbose: bool) -> String {
+     version_string
+ }
+ 
++#[cfg(not(target_os = "r9"))]
+ fn add_libgit2(version_string: &mut String) {
+     let git2_v = git2::Version::get();
+     let lib_v = git2_v.libgit2_version();
+diff --git a/src/bin/cargo/main.rs b/src/bin/cargo/main.rs
+index aa20372644be6c64d26271f272b3d4d15b6d8351..57e0902889ac87df650e1ce5e65e417c8bdabf13 100644
+--- a/src/bin/cargo/main.rs
++++ b/src/bin/cargo/main.rs
+@@ -1,6 +1,8 @@
+ use cargo::core::features;
+ use cargo::core::shell::Shell;
++#[cfg(not(target_os = "r9"))]
+ use cargo::util::network::http::http_handle;
++#[cfg(not(target_os = "r9"))]
+ use cargo::util::network::http::needs_custom_http_transport;
+ use cargo::util::{self, CargoResult, closest_msg, command_prelude};
+ use cargo_util::{ProcessBuilder, ProcessError};
+@@ -13,10 +15,21 @@ use std::path::{Path, PathBuf};
+ 
+ mod cli;
+ mod commands;
++#[cfg(target_os = "r9")]
++mod r9_rustc_wrapper;
+ 
+ use crate::command_prelude::*;
+ 
+ fn main() {
++    #[cfg(target_os = "r9")]
++    if std::env::var_os("R9_CARGO_RUSTC_WRAPPER").is_some()
++        && std::env::args_os()
++            .nth(1)
++            .and_then(|a| a.to_str().map(|s| s.contains('/')))
++            .unwrap_or(false)
++    {
++        std::process::exit(r9_rustc_wrapper::run());
++    }
+     let _guard = setup_logger();
+ 
+     let mut gctx = match GlobalContext::default() {
+@@ -353,10 +366,25 @@ fn is_executable<P: AsRef<Path>>(path: P) -> bool {
+ fn is_executable<P: AsRef<Path>>(path: P) -> bool {
+     path.as_ref().is_file()
+ }
++#[cfg(target_os = "r9")]
++fn is_executable<P: AsRef<Path>>(path: P) -> bool {
++    path.as_ref().is_file()
++}
+ 
+ fn search_directories(gctx: &GlobalContext) -> Vec<PathBuf> {
+-    let mut path_dirs = if let Some(val) = gctx.get_env_os("PATH") {
+-        env::split_paths(&val).collect()
++    let mut path_dirs: Vec<PathBuf> = if let Some(val) = gctx.get_env_os("PATH") {
++        #[cfg(target_os = "r9")]
++        {
++            val.to_string_lossy()
++                .split(':')
++                .filter(|s| !s.is_empty())
++                .map(PathBuf::from)
++                .collect()
++        }
++        #[cfg(not(target_os = "r9"))]
++        {
++            env::split_paths(&val).collect()
++        }
+     } else {
+         vec![]
+     };
+@@ -399,6 +427,7 @@ fn init_git(gctx: &GlobalContext) {
+     // validation in their code. This is inconvenient, but won't accidentally open consuming
+     // applications up to security issues if they use git2 to open repositories elsewhere in their
+     // code.
++    #[cfg(not(target_os = "r9"))]
+     unsafe {
+         git2::opts::set_verify_owner_validation(false)
+             .expect("set_verify_owner_validation should never fail");
+@@ -414,6 +443,13 @@ fn init_git(gctx: &GlobalContext) {
+ /// that those configuration settings can be used.
+ #[tracing::instrument(skip_all)]
+ fn init_git_transports(gctx: &GlobalContext) {
++    #[cfg(target_os = "r9")]
++    {
++        let _ = gctx;
++        return;
++    }
++    #[cfg(not(target_os = "r9"))]
++    {
+     match needs_custom_http_transport(gctx) {
+         Ok(true) => {}
+         _ => return,
+@@ -437,4 +473,5 @@ fn init_git_transports(gctx: &GlobalContext) {
+     unsafe {
+         git2_curl::register(handle);
+     }
++    }
+ }
+diff --git a/src/bin/cargo/r9_rustc_wrapper.rs b/src/bin/cargo/r9_rustc_wrapper.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..47ac4d90dbef4a94b8a14a5b0ca86b0128b4a2bc
+--- /dev/null
++++ b/src/bin/cargo/r9_rustc_wrapper.rs
+@@ -0,0 +1,202 @@
++//! r9 rustc wrapper: works around the Plan 9 wstat rename limitation in
++//! rustc's archive writer (a tempdir member cannot be renamed across
++//! directories). For rlib emits the wrapper asks rustc for metadata+obj and
++//! writes the rlib (raw lib.rmeta + object) itself using std only: no C,
++//! no mmap, no new syscalls, no unsafe.
++#![forbid(unsafe_code)]
++
++use std::env;
++use std::ffi::OsString;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::{Command, ExitStatus};
++
++fn arg_value(args: &[OsString], name: &str) -> Option<String> {
++    let mut i = 0;
++    while i < args.len() {
++        if args[i] == name {
++            return args.get(i + 1).and_then(|v| v.to_str()).map(str::to_owned);
++        }
++        if let Some(s) = args[i].to_str() {
++            if let Some(rest) = s.strip_prefix(name) {
++                if name.starts_with('-') && name.len() == 2 && !rest.is_empty() {
++                    return Some(rest.to_owned());
++                }
++            }
++        }
++        i += 1;
++    }
++    None
++}
++
++fn code_units_explicit(args: &[OsString]) -> bool {
++    let mut i = 0;
++    while i < args.len() {
++        if args[i] == "-C" {
++            if let Some(v) = args.get(i + 1).and_then(|v| v.to_str()) {
++                if v.starts_with("codegen-units") {
++                    return true;
++                }
++            }
++            i += 1;
++        } else if let Some(s) = args[i].to_str() {
++            if s.starts_with("-Ccodegen-units") {
++                return true;
++            }
++        }
++        i += 1;
++    }
++    false
++}
++
++fn parse_extra_filename(args: &[OsString]) -> String {
++    let mut i = 0;
++    while i < args.len() {
++        if args[i] == "-C" {
++            if let Some(v) = args.get(i + 1).and_then(|v| v.to_str()) {
++                if let Some(rest) = v.strip_prefix("extra-filename=") {
++                    return rest.to_owned();
++                }
++            }
++            i += 1;
++        } else if let Some(s) = args[i].to_str() {
++            if let Some(rest) = s.strip_prefix("-Cextra-filename=") {
++                return rest.to_owned();
++            }
++        }
++        i += 1;
++    }
++    String::new()
++}
++
++fn emit_has_link(emit: &str) -> bool {
++    emit.split(',').any(|part| part == "link" || part.starts_with("link="))
++}
++
++fn rewrite_emit(emit: &str, obj_path: &Path) -> String {
++    let mut parts = Vec::new();
++    for part in emit.split(',') {
++        if part == "link" || part.starts_with("link=") {
++            parts.push(format!("obj={}", obj_path.display()));
++        } else {
++            parts.push(part.to_owned());
++        }
++    }
++    parts.join(",")
++}
++
++fn append_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
++    let header = format!(
++        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
++        name,
++        0,
++        0,
++        0,
++        "100644",
++        data.len()
++    );
++    debug_assert_eq!(header.len(), 60);
++    out.extend_from_slice(header.as_bytes());
++    out.extend_from_slice(data);
++    if data.len() % 2 == 1 {
++        out.push(b'\n');
++    }
++}
++
++fn write_rlib(rlib: &Path, rmeta: &[u8], object: &[u8]) -> Result<(), String> {
++    let mut out = b"!<arch>\n".to_vec();
++    append_member(&mut out, "lib.rmeta/", rmeta);
++    append_member(&mut out, "obj.o/", object);
++    fs::write(rlib, out).map_err(|e| format!("write {}: {e}", rlib.display()))
++}
++
++fn run_wrapper(rustc: &OsString, args: &mut Vec<OsString>) -> i32 {
++    let crate_types = arg_value(args, "--crate-type").unwrap_or_default();
++    let is_rlib = crate_types
++        .split(',')
++        .any(|t| t == "lib" || t == "rlib");
++    let emit_idx = args.iter().position(|a| {
++        a.to_str().map_or(false, |s| s.starts_with("--emit="))
++    });
++    let emit = emit_idx.map(|i| {
++        args[i]
++            .to_str()
++            .unwrap_or("")
++            .strip_prefix("--emit=")
++            .unwrap_or("")
++            .to_owned()
++    });
++
++    let should_wrap = is_rlib
++        && emit.as_deref().map_or(false, emit_has_link)
++        && arg_value(args, "--out-dir").is_some()
++        && arg_value(args, "--crate-name").is_some();
++
++    if !should_wrap {
++        return status_code(Command::new(rustc).args(args.iter()).status());
++    }
++
++    let out_dir = PathBuf::from(arg_value(args, "--out-dir").unwrap());
++    let crate_name = arg_value(args, "--crate-name").unwrap();
++    let extra = parse_extra_filename(args);
++    let stem = format!("lib{crate_name}{extra}");
++    let rmeta_path = out_dir.join(format!("{stem}.rmeta"));
++    let rlib_path = out_dir.join(format!("{stem}.rlib"));
++    let obj_path = out_dir.join(format!(".r9-cargo-obj-{}.o", std::process::id()));
++
++    let new_emit = rewrite_emit(emit.as_deref().unwrap(), &obj_path);
++    let idx = emit_idx.unwrap();
++    args[idx] = OsString::from(format!("--emit={new_emit}"));
++    if !code_units_explicit(args) {
++        args.push(OsString::from("-C"));
++        args.push(OsString::from("codegen-units=1"));
++    }
++
++    let status = match Command::new(rustc).args(args.iter()).status() {
++        Ok(status) => status,
++        Err(err) => {
++            eprintln!("r9-cargo-rustc-wrapper: cannot run rustc: {err}");
++            return 101;
++        }
++    };
++    if !status.success() {
++        let _ = fs::remove_file(&obj_path);
++        return status.code().unwrap_or(101);
++    }
++
++    let result = (|| -> Result<(), String> {
++        let rmeta = fs::read(&rmeta_path)
++            .map_err(|e| format!("read {}: {e}", rmeta_path.display()))?;
++        let object = fs::read(&obj_path)
++            .map_err(|e| format!("read {}: {e}", obj_path.display()))?;
++        write_rlib(&rlib_path, &rmeta, &object)
++    })();
++    let _ = fs::remove_file(&obj_path);
++    match result {
++        Ok(()) => 0,
++        Err(err) => {
++            eprintln!("r9-cargo-rustc-wrapper: {err}");
++            101
++        }
++    }
++}
++
++fn status_code(status: std::io::Result<ExitStatus>) -> i32 {
++    match status {
++        Ok(s) => s.code().unwrap_or(101),
++        Err(err) => {
++            eprintln!("r9-cargo-rustc-wrapper: spawn failed: {err}");
++            101
++        }
++    }
++}
++
++pub fn run() -> i32 {
++    let mut args: Vec<OsString> = env::args_os().skip(1).collect();
++    if args.is_empty() {
++        eprintln!("r9-cargo-rustc-wrapper: usage: cargo <rustc> [rustc args...]");
++        return 2;
++    }
++    let rustc = args.remove(0);
++    run_wrapper(&rustc, &mut args)
++}
+diff --git a/src/cargo/core/compiler/build_context/target_info.rs b/src/cargo/core/compiler/build_context/target_info.rs
+index 170a676588e4fb4913a8b4899365658d690962a9..f51a99d2194ff9e76d4e16c13121a9fea1c14850 100644
+--- a/src/cargo/core/compiler/build_context/target_info.rs
++++ b/src/cargo/core/compiler/build_context/target_info.rs
+@@ -191,8 +191,9 @@ impl TargetInfo {
+                 .arg("--crate-name")
+                 .arg("___")
+                 .arg("--print=file-names")
+-                .args(&rustflags)
+-                .env_remove("RUSTC_LOG");
++                .args(&rustflags);
++            #[cfg(not(target_os = "r9"))]
++            process.env_remove("RUSTC_LOG");
+ 
+             // Removes `FD_CLOEXEC` set by `jobserver::Client` to pass jobserver
+             // as environment variables specify.
+@@ -328,8 +329,9 @@ impl TargetInfo {
+                 target_spec_process
+                     .arg("--print=target-spec-json")
+                     .arg("-Zunstable-options")
+-                    .args(&rustflags)
+-                    .env_remove("RUSTC_LOG");
++                    .args(&rustflags);
++                #[cfg(not(target_os = "r9"))]
++                target_spec_process.env_remove("RUSTC_LOG");
+ 
+                 if let CompileKind::Target(target) = kind {
+                     target_spec_process
+diff --git a/src/cargo/core/compiler/custom_build.rs b/src/cargo/core/compiler/custom_build.rs
+index a4882c521bb0b72f62a7312ec0fd76875589e5b6..c95f552e29c7917628a08898c8de2bed95266f1b 100644
+--- a/src/cargo/core/compiler/custom_build.rs
++++ b/src/cargo/core/compiler/custom_build.rs
+@@ -436,8 +436,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
+     if let Some(wrapper) = bcx.rustc().wrapper.as_ref() {
+         cmd.env("RUSTC_WRAPPER", wrapper);
+     } else {
++        #[cfg(not(target_os = "r9"))]
+         cmd.env_remove("RUSTC_WRAPPER");
+     }
++    #[cfg(not(target_os = "r9"))]
+     cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
+     if build_runner.bcx.ws.is_member(&unit.pkg) {
+         if let Some(wrapper) = bcx.rustc().workspace_wrapper.as_ref() {
+@@ -445,6 +447,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
+         }
+     }
+     cmd.env("CARGO_ENCODED_RUSTFLAGS", unit.rustflags.join("\x1f"));
++    #[cfg(not(target_os = "r9"))]
+     cmd.env_remove("RUSTFLAGS");
+ 
+     if build_runner.bcx.ws.gctx().extra_verbose() {
+diff --git a/src/cargo/core/compiler/mod.rs b/src/cargo/core/compiler/mod.rs
+index e8b25e8ad888b6fa5c26b6279bc9e9cde26820b3..d5718cbd25dcff49500ca10b08ae817c34cd2c2d 100644
+--- a/src/cargo/core/compiler/mod.rs
++++ b/src/cargo/core/compiler/mod.rs
+@@ -731,6 +731,14 @@ fn add_plugin_deps(
+ ) -> CargoResult<()> {
+     let var = paths::dylib_path_envvar();
+     let search_path = rustc.get_env(var).unwrap_or_default();
++    #[cfg(target_os = "r9")]
++    let mut search_path: Vec<std::path::PathBuf> = search_path
++        .to_string_lossy()
++        .split(':')
++        .filter(|s| !s.is_empty())
++        .map(std::path::PathBuf::from)
++        .collect();
++    #[cfg(not(target_os = "r9"))]
+     let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
+     for (pkg_id, metadata) in &build_scripts.plugins {
+         let output = build_script_outputs
+diff --git a/src/cargo/core/global_cache_tracker_r9.rs b/src/cargo/core/global_cache_tracker_r9.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7b43d4e549966ad8245f9fb5476772919e5e267
+--- /dev/null
++++ b/src/cargo/core/global_cache_tracker_r9.rs
+@@ -0,0 +1,63 @@
++//! r9 offline global cache tracker: no sqlite, no C, no syscalls.
++#![forbid(unsafe_code)]
++use crate::CargoResult;
++use crate::GlobalContext;
++use crate::core::gc::GcOpts;
++use crate::ops::CleanContext;
++use crate::util::Filesystem;
++use crate::util::cache_lock::CacheLockMode;
++use crate::util::interning::InternedString;
++use std::time::Duration;
++
++pub type Timestamp = u64;
++
++#[derive(Clone, Debug, Hash, Eq, PartialEq)]
++pub struct RegistryIndex { pub encoded_registry_name: InternedString }
++#[derive(Clone, Debug, Hash, Eq, PartialEq)]
++pub struct RegistryCrate { pub encoded_registry_name: InternedString, pub crate_filename: InternedString, pub size: u64 }
++#[derive(Clone, Debug, Hash, Eq, PartialEq)]
++pub struct RegistrySrc { pub encoded_registry_name: InternedString, pub package_dir: InternedString, pub size: Option<u64> }
++#[derive(Clone, Debug, Hash, Eq, PartialEq)]
++pub struct GitDb { pub encoded_git_name: InternedString }
++#[derive(Clone, Debug, Hash, Eq, PartialEq)]
++pub struct GitCheckout { pub encoded_git_name: InternedString, pub short_name: InternedString, pub size: Option<u64> }
++
++#[derive(Debug)]
++pub struct GlobalCacheTracker { _private: () }
++
++impl GlobalCacheTracker {
++    pub fn new(_gctx: &GlobalContext) -> CargoResult<GlobalCacheTracker> { Ok(GlobalCacheTracker { _private: () }) }
++    pub fn db_path(gctx: &GlobalContext) -> Filesystem { gctx.home().join("global-cache-tracker.sqlite") }
++    pub fn registry_index_all(&self) -> CargoResult<Vec<(RegistryIndex, Timestamp)>> { Ok(Vec::new()) }
++    pub fn registry_crate_all(&self) -> CargoResult<Vec<(RegistryCrate, Timestamp)>> { Ok(Vec::new()) }
++    pub fn registry_src_all(&self) -> CargoResult<Vec<(RegistrySrc, Timestamp)>> { Ok(Vec::new()) }
++    pub fn git_db_all(&self) -> CargoResult<Vec<(GitDb, Timestamp)>> { Ok(Vec::new()) }
++    pub fn git_checkout_all(&self) -> CargoResult<Vec<(GitCheckout, Timestamp)>> { Ok(Vec::new()) }
++    pub fn should_run_auto_gc(&mut self, _frequency: Duration) -> CargoResult<bool> { Ok(false) }
++    pub fn set_last_auto_gc(&self) -> CargoResult<()> { Ok(()) }
++    pub fn clean(&mut self, _clean_ctx: &mut CleanContext<'_>, _gc_opts: &GcOpts) -> CargoResult<()> { Ok(()) }
++    pub fn prepare_cache_lock(_gctx: &GlobalContext) -> CargoResult<()> { Ok(()) }
++}
++
++#[derive(Debug, Default)]
++pub struct DeferredGlobalLastUse { _private: () }
++
++impl DeferredGlobalLastUse {
++    pub fn new() -> DeferredGlobalLastUse { DeferredGlobalLastUse { _private: () } }
++    pub fn is_empty(&self) -> bool { true }
++    pub fn mark_registry_index_used(&mut self, _r: RegistryIndex) {}
++    pub fn mark_registry_crate_used(&mut self, _r: RegistryCrate) {}
++    pub fn mark_registry_src_used(&mut self, _r: RegistrySrc) {}
++    pub fn mark_git_checkout_used(&mut self, _r: GitCheckout) {}
++    pub fn mark_registry_index_used_stamp(&mut self, _r: RegistryIndex, _t: Option<&std::time::SystemTime>) {}
++    pub fn mark_registry_crate_used_stamp(&mut self, _r: RegistryCrate, _t: Option<&std::time::SystemTime>) {}
++    pub fn mark_registry_src_used_stamp(&mut self, _r: RegistrySrc, _t: Option<&std::time::SystemTime>) {}
++    pub fn mark_git_checkout_used_stamp(&mut self, _r: GitCheckout, _t: Option<&std::time::SystemTime>) {}
++    pub fn save(&mut self, _tracker: &mut GlobalCacheTracker) -> CargoResult<()> { Ok(()) }
++    pub fn save_no_error(&mut self, _gctx: &GlobalContext) {}
++}
++
++pub fn is_silent_error(_e: &anyhow::Error) -> bool { false }
++
++#[allow(dead_code)]
++fn _uses_lock_mode() -> CacheLockMode { CacheLockMode::DownloadExclusive }
+diff --git a/src/cargo/core/mod.rs b/src/cargo/core/mod.rs
+index f671c03dcb453e4efd700d0a285a77cdf7070691..3c412f15566b9b52ea4375cde5a05b21b244a22b 100644
+--- a/src/cargo/core/mod.rs
++++ b/src/cargo/core/mod.rs
+@@ -20,6 +20,10 @@ pub mod compiler;
+ pub mod dependency;
+ pub mod features;
+ pub mod gc;
++#[cfg(not(target_os = "r9"))]
++pub mod global_cache_tracker;
++#[cfg(target_os = "r9")]
++#[path = "global_cache_tracker_r9.rs"]
+ pub mod global_cache_tracker;
+ pub mod manifest;
+ pub mod package;
+diff --git a/src/cargo/core/shell.rs b/src/cargo/core/shell.rs
+index 4adb5894865132e11853a83e7391671338d6cb94..e555c3846803a915103210b1cd9e3147e3c49d6f 100644
+--- a/src/cargo/core/shell.rs
++++ b/src/cargo/core/shell.rs
+@@ -738,6 +738,18 @@ mod imp {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++mod imp {
++    use super::{Shell, TtyWidth};
++
++    pub fn stderr_width() -> TtyWidth {
++        TtyWidth::NoTty
++    }
++
++    pub fn err_erase_line(_shell: &mut Shell) {
++    }
++}
++
+ #[cfg(windows)]
+ mod imp {
+     use std::{cmp, mem, ptr};
+diff --git a/src/cargo/ops/cargo_package/mod.rs b/src/cargo/ops/cargo_package/mod.rs
+index 472acf41cb181698ec1ae867b28442be37d2da32..08df0459f50d541e342d234d73f8025e8453088c 100644
+--- a/src/cargo/ops/cargo_package/mod.rs
++++ b/src/cargo/ops/cargo_package/mod.rs
+@@ -42,6 +42,7 @@ use tar::{Builder, EntryType, Header, HeaderMode};
+ use tracing::debug;
+ use unicase::Ascii as UncasedAscii;
+ 
++#[cfg_attr(target_os = "r9", path = "vcs_r9.rs")]
+ mod vcs;
+ mod verify;
+ 
+diff --git a/src/cargo/ops/cargo_package/vcs_r9.rs b/src/cargo/ops/cargo_package/vcs_r9.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7c7178a78e89bef520197f1bd679b38774fdf5d
+--- /dev/null
++++ b/src/cargo/ops/cargo_package/vcs_r9.rs
+@@ -0,0 +1,29 @@
++//! r9 offline VCS info for cargo package: no git/gix.
++#![forbid(unsafe_code)]
++use crate::core::{Package, Workspace};
++use crate::ops::PackageOpts;
++use crate::sources::PathEntry;
++use crate::CargoResult;
++use serde::Serialize;
++
++#[derive(Serialize)]
++pub struct VcsInfo {
++    git: GitVcsInfo,
++    path_in_vcs: String,
++}
++
++#[derive(Serialize)]
++pub struct GitVcsInfo {
++    sha1: String,
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    dirty: bool,
++}
++
++pub fn check_repo_state(
++    _p: &Package,
++    _src_files: &[PathEntry],
++    _ws: &Workspace<'_>,
++    _opts: &PackageOpts<'_>,
++) -> CargoResult<Option<VcsInfo>> {
++    Ok(None)
++}
+diff --git a/src/cargo/ops/fix/mod.rs b/src/cargo/ops/fix/mod.rs
+index dfde71d3095efb6eda6d0b413d9498c35ffbcdb5..48e26b8f3823899cdab91297fc6258dc576ccdfa 100644
+--- a/src/cargo/ops/fix/mod.rs
++++ b/src/cargo/ops/fix/mod.rs
+@@ -234,8 +234,9 @@ fn check_version_control(gctx: &GlobalContext, opts: &FixOptions) -> CargoResult
+         return Ok(());
+     }
+ 
+-    let mut dirty_files = Vec::new();
+-    let mut staged_files = Vec::new();
++    let mut dirty_files: Vec<String> = Vec::new();
++    let mut staged_files: Vec<String> = Vec::new();
++    #[cfg(not(target_os = "r9"))]
+     if let Ok(repo) = git2::Repository::discover(gctx.cwd()) {
+         let mut repo_opts = git2::StatusOptions::new();
+         repo_opts.include_ignored(false);
+diff --git a/src/cargo/sources/git/mod.rs b/src/cargo/sources/git/mod.rs
+index 20236a6040842842d3c0008dc5716cff17cf31df..172272cc1563fb4f330a5845022d22d5e4ba2217 100644
+--- a/src/cargo/sources/git/mod.rs
++++ b/src/cargo/sources/git/mod.rs
+@@ -7,14 +7,21 @@
+ //!
+ //! [CVE-2022-46176]: https://blog.rust-lang.org/2023/01/10/cve-2022-46176.html
+ 
++#[cfg(not(target_os = "r9"))]
+ pub use self::source::GitSource;
++#[cfg(not(target_os = "r9"))]
+ pub use self::utils::{GitCheckout, GitDatabase, GitRemote, fetch, resolve_ref};
++#[cfg(not(target_os = "r9"))]
+ mod known_hosts;
++#[cfg(not(target_os = "r9"))]
+ mod oxide;
++#[cfg(not(target_os = "r9"))]
+ mod source;
++#[cfg(not(target_os = "r9"))]
+ mod utils;
+ 
+ /// For `-Zgitoxide` integration.
++#[cfg(not(target_os = "r9"))]
+ pub mod fetch {
+     use crate::GlobalContext;
+     use crate::core::features::GitFeatures;
+@@ -59,3 +66,8 @@ pub mod fetch {
+ 
+     pub type Error = gix::env::collate::fetch::Error<gix::refspec::parse::Error>;
+ }
++
++#[cfg(target_os = "r9")]
++mod r9;
++#[cfg(target_os = "r9")]
++pub use self::r9::GitSource;
+diff --git a/src/cargo/sources/git/r9.rs b/src/cargo/sources/git/r9.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1e91928f9dadf492fc74fa7ceccf02c8e8995f8
+--- /dev/null
++++ b/src/cargo/sources/git/r9.rs
+@@ -0,0 +1,59 @@
++//! r9 offline GitSource: vendored/path sources only, no libgit2/gix/C.
++#![forbid(unsafe_code)]
++use crate::core::{Dependency, GitReference, Package, PackageId, SourceId};
++use crate::sources::IndexSummary;
++use crate::sources::source::{MaybePackage, QueryKind, Source};
++use crate::util::GlobalContext;
++use crate::util::errors::CargoResult;
++use std::marker::PhantomData;
++use std::task::Poll;
++
++pub struct GitSource<'gctx> {
++    source_id: SourceId,
++    quiet: bool,
++    _gctx: PhantomData<&'gctx GlobalContext>,
++}
++
++impl<'gctx> GitSource<'gctx> {
++    pub fn new(source_id: SourceId, _gctx: &'gctx GlobalContext) -> CargoResult<GitSource<'gctx>> {
++        Ok(GitSource { source_id, quiet: false, _gctx: PhantomData })
++    }
++    pub fn url(&self) -> &url::Url { self.source_id.url() }
++    pub fn read_packages(&mut self) -> CargoResult<Vec<Package>> {
++        anyhow::bail!("git sources are unavailable in r9 offline cargo; use vendored or path sources")
++    }
++}
++
++impl<'gctx> Source for GitSource<'gctx> {
++    fn source_id(&self) -> SourceId { self.source_id }
++    fn supports_checksums(&self) -> bool { false }
++    fn requires_precise(&self) -> bool { true }
++    fn query(
++        &mut self,
++        _dep: &Dependency,
++        _kind: QueryKind,
++        _f: &mut dyn FnMut(IndexSummary),
++    ) -> Poll<CargoResult<()>> {
++        Poll::Ready(Err(anyhow::anyhow!("git sources are unavailable in r9 offline cargo; use vendored or path sources")))
++    }
++    fn invalidate_cache(&mut self) {}
++    fn set_quiet(&mut self, quiet: bool) { self.quiet = quiet; }
++    fn download(&mut self, _package: PackageId) -> CargoResult<MaybePackage> {
++        anyhow::bail!("git sources are unavailable in r9 offline cargo; use vendored or path sources")
++    }
++    fn finish_download(&mut self, _pkg_id: PackageId, _contents: Vec<u8>) -> CargoResult<Package> {
++        anyhow::bail!("git sources are unavailable in r9 offline cargo; use vendored or path sources")
++    }
++    fn fingerprint(&self, _pkg: &Package) -> CargoResult<String> {
++        anyhow::bail!("git sources are unavailable in r9 offline cargo")
++    }
++    fn describe(&self) -> String { format!("Git repository {}", self.source_id) }
++    fn add_to_yanked_whitelist(&mut self, _pkgs: &[PackageId]) {}
++    fn is_yanked(&mut self, _pkg: PackageId) -> Poll<CargoResult<bool>> { Poll::Ready(Ok(false)) }
++    fn block_until_ready(&mut self) -> CargoResult<()> {
++        anyhow::bail!("git sources are unavailable in r9 offline cargo; use vendored or path sources")
++    }
++}
++
++#[allow(dead_code)]
++fn _uses_git_reference(_: &GitReference) {}
+diff --git a/src/cargo/sources/path.rs b/src/cargo/sources/path.rs
+index 8e754e03fa9610c246e45a3ca2ef6ad5d2e12633..a3f862a7a3e606edfad9a2218d931c108eae08c8 100644
+--- a/src/cargo/sources/path.rs
++++ b/src/cargo/sources/path.rs
+@@ -19,8 +19,11 @@ use crate::util::toml::read_manifest;
+ use anyhow::Context as _;
+ use cargo_util::paths;
+ use filetime::FileTime;
++#[cfg(not(target_os = "r9"))]
+ use gix::bstr::{BString, ByteVec};
++#[cfg(not(target_os = "r9"))]
+ use gix::dir::entry::Status;
++#[cfg(not(target_os = "r9"))]
+ use gix::index::entry::Stage;
+ use ignore::gitignore::GitignoreBuilder;
+ use tracing::{debug, info, trace, warn};
+@@ -429,6 +432,7 @@ impl From<fs::FileType> for FileType {
+     }
+ }
+ 
++#[cfg(not(target_os = "r9"))]
+ impl From<gix::dir::entry::Kind> for FileType {
+     fn from(value: gix::dir::entry::Kind) -> Self {
+         use gix::dir::entry::Kind;
+@@ -569,11 +573,14 @@ pub fn list_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<Vec<PathEn
+ fn _list_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<Vec<PathEntry>> {
+     let root = pkg.root();
+     let no_include_option = pkg.manifest().include().is_empty();
++    #[cfg(not(target_os = "r9"))]
+     let git_repo = if no_include_option {
+         discover_gix_repo(root)?
+     } else {
+         None
+     };
++    #[cfg(target_os = "r9")]
++    let git_repo: Option<()> = None;
+ 
+     let mut exclude_builder = GitignoreBuilder::new(root);
+     if no_include_option && git_repo.is_none() {
+@@ -624,6 +631,7 @@ fn _list_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<Vec<PathEntry
+     };
+ 
+     // Attempt Git-prepopulate only if no `include` (see rust-lang/cargo#4135).
++    #[cfg(not(target_os = "r9"))]
+     if no_include_option {
+         if let Some(repo) = git_repo {
+             return list_files_gix(pkg, &repo, &filter, gctx);
+@@ -637,6 +645,7 @@ fn _list_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<Vec<PathEntry
+ /// Returns [`Some(gix::Repository)`](gix::Repository) if the discovered repository
+ /// (searched upwards from `root`) contains a tracked `<root>/Cargo.toml`.
+ /// Otherwise, the caller should fall back on full file list.
++#[cfg(not(target_os = "r9"))]
+ fn discover_gix_repo(root: &Path) -> CargoResult<Option<gix::Repository>> {
+     let repo = match gix::ThreadSafeRepository::discover(root) {
+         Ok(repo) => repo.to_thread_local(),
+@@ -685,6 +694,7 @@ fn discover_gix_repo(root: &Path) -> CargoResult<Option<gix::Repository>> {
+ /// This looks into Git sub-repositories as well, resolving them to individual files.
+ /// Symlinks to directories will also be resolved, but walked as repositories if they
+ /// point to one to avoid picking up `.git` directories.
++#[cfg(not(target_os = "r9"))]
+ fn list_files_gix(
+     pkg: &Package,
+     repo: &gix::Repository,
+diff --git a/src/cargo/sources/registry/mod.rs b/src/cargo/sources/registry/mod.rs
+index 04d4ec304a5cb98965c5d2c7d46d23e918f88853..cbed6af0a65dd0a54fe9f41ed3ac0aaa7182b7ff 100644
+--- a/src/cargo/sources/registry/mod.rs
++++ b/src/cargo/sources/registry/mod.rs
+@@ -450,11 +450,15 @@ pub enum MaybeLock {
+ }
+ 
+ mod download;
++#[cfg(not(target_os = "r9"))]
+ mod http_remote;
+ pub(crate) mod index;
+ pub use index::IndexSummary;
+ mod local;
++#[cfg(not(target_os = "r9"))]
+ mod remote;
++#[cfg(target_os = "r9")]
++mod offline_r9;
+ 
+ /// Generates a unique name for [`SourceId`] to have a unique path to put their
+ /// index files.
+@@ -485,26 +489,43 @@ impl<'gctx> RegistrySource<'gctx> {
+         gctx: &'gctx GlobalContext,
+     ) -> CargoResult<RegistrySource<'gctx>> {
+         assert!(source_id.is_remote_registry());
+-        let name = short_name(
+-            source_id,
+-            gctx.cli_unstable()
+-                .git
+-                .map_or(false, |features| features.shallow_index)
+-                && !source_id.is_sparse(),
+-        );
+-        let ops = if source_id.is_sparse() {
+-            Box::new(http_remote::HttpRegistry::new(source_id, gctx, &name)?) as Box<_>
+-        } else {
+-            Box::new(remote::RemoteRegistry::new(source_id, gctx, &name)) as Box<_>
+-        };
+-
+-        Ok(RegistrySource::new(
+-            source_id,
+-            gctx,
+-            &name,
+-            ops,
+-            yanked_whitelist,
+-        ))
++        #[cfg(target_os = "r9")]
++        {
++            let name = short_name(source_id, false);
++            let ops =
++                Box::new(offline_r9::OfflineRemoteRegistry::new(source_id, gctx, &name)) as Box<_>;
++            let _ = gctx.cli_unstable();
++            Ok(RegistrySource::new(
++                source_id,
++                gctx,
++                &name,
++                ops,
++                yanked_whitelist,
++            ))
++        }
++        #[cfg(not(target_os = "r9"))]
++        {
++            let name = short_name(
++                source_id,
++                gctx.cli_unstable()
++                    .git
++                    .map_or(false, |features| features.shallow_index)
++                    && !source_id.is_sparse(),
++            );
++            let ops = if source_id.is_sparse() {
++                Box::new(http_remote::HttpRegistry::new(source_id, gctx, &name)?) as Box<_>
++            } else {
++                Box::new(remote::RemoteRegistry::new(source_id, gctx, &name)) as Box<_>
++            };
++
++            Ok(RegistrySource::new(
++                source_id,
++                gctx,
++                &name,
++                ops,
++                yanked_whitelist,
++            ))
++        }
+     }
+ 
+     /// Creates a [`Source`] of a local registry, with [`local::LocalRegistry`] under the hood.
+diff --git a/src/cargo/sources/registry/offline_r9.rs b/src/cargo/sources/registry/offline_r9.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..965c3637b04379e490380b14f7a0ecf9604e6940
+--- /dev/null
++++ b/src/cargo/sources/registry/offline_r9.rs
+@@ -0,0 +1,86 @@
++//! r9 offline remote-registry placeholder used only so source replacement can
++//! validate a vendored directory source without libgit2/curl. No network,
++//! no C libraries, no mmap, no unsafe.
++#![forbid(unsafe_code)]
++
++use crate::core::PackageId;
++use crate::core::SourceId;
++use crate::sources::registry::{LoadResponse, MaybeLock, RegistryConfig, RegistryData};
++use crate::util::errors::CargoResult;
++use crate::util::{Filesystem, GlobalContext};
++use std::fs::File;
++use std::path::Path;
++use std::task::Poll;
++
++pub struct OfflineRemoteRegistry {
++    index_path: Filesystem,
++    cache_path: Filesystem,
++}
++
++impl OfflineRemoteRegistry {
++    pub fn new(
++        _source_id: SourceId,
++        gctx: &GlobalContext,
++        name: &str,
++    ) -> OfflineRemoteRegistry {
++        OfflineRemoteRegistry {
++            index_path: gctx.registry_index_path().join(name),
++            cache_path: gctx.registry_cache_path().join(name),
++        }
++    }
++
++    fn unavailable<T>() -> CargoResult<T> {
++        anyhow::bail!(
++            "remote registry sources are unavailable in r9 offline cargo; \
++             configure a vendored directory source"
++        )
++    }
++}
++
++impl RegistryData for OfflineRemoteRegistry {
++    fn prepare(&self) -> CargoResult<()> {
++        Ok(())
++    }
++    fn index_path(&self) -> &Filesystem {
++        &self.index_path
++    }
++    fn cache_path(&self) -> &Filesystem {
++        &self.cache_path
++    }
++    fn load(
++        &mut self,
++        _root: &Path,
++        _path: &Path,
++        _index_version: Option<&str>,
++    ) -> Poll<CargoResult<LoadResponse>> {
++        Poll::Ready(Self::unavailable())
++    }
++    fn config(&mut self) -> Poll<CargoResult<Option<RegistryConfig>>> {
++        Poll::Ready(Self::unavailable())
++    }
++    fn invalidate_cache(&mut self) {}
++    fn set_quiet(&mut self, _quiet: bool) {}
++    fn is_updated(&self) -> bool {
++        false
++    }
++    fn download(&mut self, _pkg: PackageId, _checksum: &str) -> CargoResult<MaybeLock> {
++        Self::unavailable()
++    }
++    fn finish_download(
++        &mut self,
++        _pkg: PackageId,
++        _checksum: &str,
++        _data: &[u8],
++    ) -> CargoResult<File> {
++        Self::unavailable()
++    }
++    fn is_crate_downloaded(&self, _pkg: PackageId) -> bool {
++        false
++    }
++    fn assert_index_locked<'a>(&self, path: &'a Filesystem) -> &'a Path {
++        path.as_path_unlocked()
++    }
++    fn block_until_ready(&mut self) -> CargoResult<()> {
++        Ok(())
++    }
++}
+diff --git a/src/cargo/util/flock.rs b/src/cargo/util/flock.rs
+index 6b71cb748a6613bd83bd8d2b2c2e3ea28c3b7a4e..28024761f05b2c04d369cace365bf1aa34c91dac 100644
+--- a/src/cargo/util/flock.rs
++++ b/src/cargo/util/flock.rs
+@@ -467,6 +467,11 @@ fn error_unsupported(err: &std::io::Error) -> bool {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++fn error_unsupported(err: &std::io::Error) -> bool {
++    err.kind() == std::io::ErrorKind::Unsupported
++}
++
+ #[cfg(windows)]
+ fn error_unsupported(err: &std::io::Error) -> bool {
+     use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
+diff --git a/src/cargo/util/job.rs b/src/cargo/util/job.rs
+index a5054f0b601d4db37e75378e898486879191fcd9..97d26c7def725feb2c0f0b268c259336c1b5f6dc 100644
+--- a/src/cargo/util/job.rs
++++ b/src/cargo/util/job.rs
+@@ -46,6 +46,15 @@ mod imp {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++mod imp {
++    pub type Setup = ();
++
++    pub unsafe fn setup() -> Option<()> {
++        Some(())
++    }
++}
++
+ #[cfg(windows)]
+ mod imp {
+     use std::io;
+diff --git a/src/cargo/util/mod.rs b/src/cargo/util/mod.rs
+index 260e719db797e6170760b81e8a5e91fe223e62f8..0817ae31f4568758ee526d41f0c2934396e1d5a6 100644
+--- a/src/cargo/util/mod.rs
++++ b/src/cargo/util/mod.rs
+@@ -67,6 +67,7 @@ pub mod restricted_names;
+ pub mod rustc;
+ mod semver_eval_ext;
+ mod semver_ext;
++#[cfg(not(target_os = "r9"))]
+ pub mod sqlite;
+ pub mod style;
+ pub mod toml;
+@@ -176,6 +177,11 @@ pub fn get_umask() -> u32 {
+     }) as u32 // it is u16 on macos
+ }
+ 
++#[cfg(target_os = "r9")]
++pub fn get_umask() -> u32 {
++    0o022
++}
++
+ #[cfg(test)]
+ mod test {
+     use super::*;
+diff --git a/src/cargo/util/network/proxy.rs b/src/cargo/util/network/proxy.rs
+index 87400b5659fc4b2528eca711b0db2114c80712f4..0b06db789bd83f05dd400606242ac57f6ea7c79d 100644
+--- a/src/cargo/util/network/proxy.rs
++++ b/src/cargo/util/network/proxy.rs
+@@ -19,9 +19,16 @@ pub fn http_proxy(http: &CargoHttpConfig) -> Option<String> {
+     if let Some(s) = &http.proxy {
+         return Some(s.into());
+     }
+-    git2::Config::open_default()
+-        .and_then(|cfg| cfg.get_string("http.proxy"))
+-        .ok()
++    #[cfg(not(target_os = "r9"))]
++    {
++        return git2::Config::open_default()
++            .and_then(|cfg| cfg.get_string("http.proxy"))
++            .ok();
++    }
++    #[cfg(target_os = "r9")]
++    {
++        None
++    }
+ }
+ 
+ /// Determine if an http proxy exists.
+diff --git a/src/cargo/util/network/retry.rs b/src/cargo/util/network/retry.rs
+index 539535dd4528988a92a7861dddcf3da1a9e8e821..49c25365a54380d33f31ccb823791eeb821353a3 100644
+--- a/src/cargo/util/network/retry.rs
++++ b/src/cargo/util/network/retry.rs
+@@ -185,6 +185,7 @@ impl<'a> Retry<'a> {
+ }
+ 
+ fn maybe_spurious(err: &Error) -> bool {
++    #[cfg(not(target_os = "r9"))]
+     if let Some(git_err) = err.downcast_ref::<git2::Error>() {
+         match git_err.class() {
+             git2::ErrorClass::Net
+@@ -215,11 +216,14 @@ fn maybe_spurious(err: &Error) -> bool {
+         }
+     }
+ 
+-    use gix::protocol::transport::IsSpuriousError;
++    #[cfg(not(target_os = "r9"))]
++    {
++        use gix::protocol::transport::IsSpuriousError;
+ 
+-    if let Some(err) = err.downcast_ref::<crate::sources::git::fetch::Error>() {
+-        if err.is_spurious() {
+-            return true;
++        if let Some(err) = err.downcast_ref::<crate::sources::git::fetch::Error>() {
++            if err.is_spurious() {
++                return true;
++            }
+         }
+     }
+ 
+diff --git a/src/cargo/util/vcs.rs b/src/cargo/util/vcs.rs
+index 2d747e1080114c80dfd526c5e382018949c23bd7..b4ababcc594eb9d8398dd11425c6c83836705089 100644
+--- a/src/cargo/util/vcs.rs
++++ b/src/cargo/util/vcs.rs
+@@ -9,20 +9,27 @@ use std::path::Path;
+ //    path in that repo.
+ // 2. We are in an HG repo.
+ pub fn existing_vcs_repo(path: &Path, cwd: &Path) -> bool {
+-    fn in_git_repo(path: &Path, cwd: &Path) -> bool {
+-        if let Ok(repo) = GitRepo::discover(path, cwd) {
+-            // Don't check if the working directory itself is ignored.
+-            if repo.workdir().map_or(false, |workdir| workdir == path) {
+-                true
++    #[cfg(not(target_os = "r9"))]
++    {
++        fn in_git_repo(path: &Path, cwd: &Path) -> bool {
++            if let Ok(repo) = GitRepo::discover(path, cwd) {
++                // Don't check if the working directory itself is ignored.
++                if repo.workdir().map_or(false, |workdir| workdir == path) {
++                    true
++                } else {
++                    !repo.is_path_ignored(path).unwrap_or(false)
++                }
+             } else {
+-                !repo.is_path_ignored(path).unwrap_or(false)
++                false
+             }
+-        } else {
+-            false
+         }
++        return in_git_repo(path, cwd) || HgRepo::discover(path, cwd).is_ok();
++    }
++    #[cfg(target_os = "r9")]
++    {
++        let _ = (path, cwd);
++        HgRepo::discover(path, cwd).is_ok()
+     }
+-
+-    in_git_repo(path, cwd) || HgRepo::discover(path, cwd).is_ok()
+ }
+ 
+ pub struct HgRepo;
+@@ -30,6 +37,7 @@ pub struct GitRepo;
+ pub struct PijulRepo;
+ pub struct FossilRepo;
+ 
++#[cfg(not(target_os = "r9"))]
+ impl GitRepo {
+     pub fn init(path: &Path, _: &Path) -> CargoResult<GitRepo> {
+         git2::Repository::init(path)?;
+@@ -40,6 +48,16 @@ impl GitRepo {
+     }
+ }
+ 
++#[cfg(target_os = "r9")]
++impl GitRepo {
++    pub fn init(_path: &Path, _: &Path) -> CargoResult<GitRepo> {
++        anyhow::bail!("git support is unavailable in r9 offline cargo")
++    }
++    pub fn discover(_path: &Path, _: &Path) -> Result<GitRepo, std::io::Error> {
++        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "git support is unavailable in r9 offline cargo"))
++    }
++}
++
+ impl HgRepo {
+     pub fn init(path: &Path, cwd: &Path) -> CargoResult<HgRepo> {
+         ProcessBuilder::new("hg")

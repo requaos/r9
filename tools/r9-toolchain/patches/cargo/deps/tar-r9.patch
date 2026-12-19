@@ -1,0 +1,146 @@
+# r9 Stage P4 cargo dependency patch: tar 0.4.44 (crates.io)
+# Adds r9 arms for header path encoding, metadata fill, symlink refusal,
+# ownership no-op and std::os::r9 permission words; no unsafe, no new syscalls.
+diff --git a/src/entry.rs b/src/entry.rs
+index 843719f0fad135ccfb012afbc4ef91fe3cc6301a..e7787c290920623e39ea1151d229548919c60c3d 100644
+--- a/src/entry.rs
++++ b/src/entry.rs
+@@ -607,6 +607,11 @@ impl<'a> EntryFields<'a> {
+             fn symlink(src: &Path, dst: &Path) -> io::Result<()> {
+                 ::std::os::unix::fs::symlink(src, dst)
+             }
++
++            #[cfg(target_os = "r9")]
++            fn symlink(_src: &Path, _dst: &Path) -> io::Result<()> {
++                Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks are not supported on r9"))
++            }
+         } else if kind.is_pax_global_extensions()
+             || kind.is_pax_local_extensions()
+             || kind.is_gnu_longname()
+@@ -780,6 +785,16 @@ impl<'a> EntryFields<'a> {
+             Ok(())
+         }
+ 
++        #[cfg(target_os = "r9")]
++        fn _set_ownerships(
++            _: &Path,
++            _: &Option<&mut std::fs::File>,
++            _: u64,
++            _: u64,
++        ) -> io::Result<()> {
++            Ok(())
++        }
++
+         fn set_perms(
+             dst: &Path,
+             f: Option<&mut std::fs::File>,
+@@ -856,6 +871,24 @@ impl<'a> EntryFields<'a> {
+             Err(io::Error::new(io::ErrorKind::Other, "Not implemented"))
+         }
+ 
++        #[cfg(target_os = "r9")]
++        fn _set_perms(
++            dst: &Path,
++            f: Option<&mut std::fs::File>,
++            mode: u32,
++            mask: u32,
++            preserve: bool,
++        ) -> io::Result<()> {
++            use std::os::r9::fs::PermissionsExt;
++            let mode = if preserve { mode } else { mode & 0o777 };
++            let mode = mode & !mask;
++            let perm = fs::Permissions::from_mode(mode as u32);
++            match f {
++                Some(f) => f.set_permissions(perm),
++                None => fs::set_permissions(dst, perm),
++            }
++        }
++
+         #[cfg(all(unix, not(target_arch = "wasm32"), feature = "xattr"))]
+         fn set_xattrs(me: &mut EntryFields, dst: &Path) -> io::Result<()> {
+             use std::ffi::OsStr;
+diff --git a/src/header.rs b/src/header.rs
+index 87cbcc86cb997c44cf6848c96889ba0f6e0a1a78..312e6256d5e647e04018093f9518de04146c3a75 100644
+--- a/src/header.rs
++++ b/src/header.rs
+@@ -21,7 +21,7 @@ use crate::EntryType;
+ ///
+ /// This value, chosen after careful deliberation, corresponds to _Jul 23, 2006_,
+ /// which is the date of the first commit for what would become Rust.
+-#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
++#[cfg(all(any(unix, windows, target_os = "r9"), not(target_arch = "wasm32")))]
+ const DETERMINISTIC_TIMESTAMP: u64 = 1153704088;
+ 
+ pub(crate) const BLOCK_SIZE: u64 = 512;
+@@ -827,6 +827,35 @@ impl Header {
+         }
+     }
+ 
++    #[cfg(target_os = "r9")]
++    fn fill_platform_from(&mut self, meta: &fs::Metadata, mode: HeaderMode) {
++        use std::os::r9::fs::{MetadataExt, PermissionsExt};
++        let fs_mode = meta.permissions().mode();
++        match mode {
++            HeaderMode::Complete => {
++                self.set_mtime(meta.mtime() as u64);
++                self.set_uid(0);
++                self.set_gid(0);
++                self.set_mode(fs_mode);
++            }
++            HeaderMode::Deterministic => {
++                self.set_mtime(DETERMINISTIC_TIMESTAMP);
++                self.set_uid(0);
++                self.set_gid(0);
++                let mode = if meta.is_dir() || (0o100 & fs_mode == 0o100) { 0o755 } else { 0o644 };
++                self.set_mode(mode);
++            }
++        }
++        let entry = if meta.is_dir() {
++            EntryType::dir()
++        } else if meta.file_type().is_symlink() {
++            EntryType::symlink()
++        } else {
++            EntryType::file()
++        };
++        self.set_entry_type(entry);
++    }
++
+     #[cfg(windows)]
+     fn fill_platform_from(&mut self, meta: &fs::Metadata, mode: HeaderMode) {
+         // There's no concept of a file mode on Windows, so do a best approximation here.
+@@ -1733,3 +1762,35 @@ pub fn bytes2path(bytes: Cow<[u8]>) -> io::Result<Cow<Path>> {
+ fn invalid_utf8<T>(_: T) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, "Invalid utf-8")
+ }
++
++
++#[cfg(target_os = "r9")]
++fn ends_with_slash(p: &Path) -> bool {
++    p.as_os_str().to_string_lossy().ends_with('/')
++}
++
++#[cfg(target_os = "r9")]
++pub fn path2bytes(p: &Path) -> io::Result<Cow<[u8]>> {
++    p.as_os_str()
++        .to_str()
++        .map(|s| s.as_bytes())
++        .ok_or_else(|| other(&format!("path {} was not valid Unicode", p.display())))
++        .map(Cow::Borrowed)
++}
++
++#[cfg(target_os = "r9")]
++pub fn bytes2path(bytes: Cow<[u8]>) -> io::Result<Cow<Path>> {
++    Ok(match bytes {
++        Cow::Borrowed(bytes) => {
++            Cow::Borrowed(Path::new(str::from_utf8(bytes).map_err(invalid_utf8_r9)?))
++        }
++        Cow::Owned(bytes) => Cow::Owned(PathBuf::from(
++            String::from_utf8(bytes).map_err(invalid_utf8_r9)?,
++        )),
++    })
++}
++
++#[cfg(target_os = "r9")]
++fn invalid_utf8_r9<T>(_: T) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, "Invalid utf-8")
++}

@@ -1,0 +1,97 @@
+# r9 Stage P4 cargo dependency patch: jobserver 0.1.34 (crates.io)
+# Adds an r9 local-only in-process semaphore implementation; configure is a
+# no-op (no inherited pipe fds, no new syscalls, no unsafe).
+diff --git a/src/lib.rs b/src/lib.rs
+index 7a60242ba63b46d382a95f625add6f66373353fb..c082f513e36a6fbd58983d742887c076e046118f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -94,7 +94,10 @@ mod imp;
+ #[cfg(windows)]
+ #[path = "windows.rs"]
+ mod imp;
+-#[cfg(not(any(unix, windows)))]
++#[cfg(target_os = "r9")]
++#[path = "r9.rs"]
++mod imp;
++#[cfg(all(not(any(unix, windows)), not(target_os = "r9")))]
+ #[path = "wasm.rs"]
+ mod imp;
+ 
+diff --git a/src/r9.rs b/src/r9.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1331c7584431f4c928b763ca6e3b56021e392e7c
+--- /dev/null
++++ b/src/r9.rs
+@@ -0,0 +1,72 @@
++//! r9 local-only jobserver: an in-process semaphore with no cross-process
++//! fds (no new syscalls, no unsafe). Client::configure is a no-op on r9.
++#![forbid(unsafe_code)]
++use crate::FromEnvErrorInner;
++use std::io;
++use std::process::Command;
++use std::sync::{Arc, Condvar, Mutex};
++use std::thread::{Builder, JoinHandle};
++
++#[derive(Debug)]
++pub struct Client {
++    inner: Arc<Inner>,
++}
++#[derive(Debug)]
++struct Inner {
++    count: Mutex<usize>,
++    cvar: Condvar,
++}
++#[derive(Debug)]
++pub struct Acquired(());
++
++impl Client {
++    pub fn new(limit: usize) -> io::Result<Client> {
++        Ok(Client { inner: Arc::new(Inner { count: Mutex::new(limit), cvar: Condvar::new() }) })
++    }
++    pub(crate) fn open(_s: &str, _check_pipe: bool) -> Result<Client, FromEnvErrorInner> {
++        Err(FromEnvErrorInner::Unsupported)
++    }
++    pub fn acquire(&self) -> io::Result<Acquired> {
++        let mut lock = self.inner.count.lock().unwrap_or_else(|e| e.into_inner());
++        while *lock == 0 {
++            lock = self.inner.cvar.wait(lock).unwrap_or_else(|e| e.into_inner());
++        }
++        *lock -= 1;
++        Ok(Acquired(()))
++    }
++    pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
++        let mut lock = self.inner.count.lock().unwrap_or_else(|e| e.into_inner());
++        if *lock == 0 { Ok(None) } else { *lock -= 1; Ok(Some(Acquired(()))) }
++    }
++    pub fn release(&self, _data: Option<&Acquired>) -> io::Result<()> {
++        let mut lock = self.inner.count.lock().unwrap_or_else(|e| e.into_inner());
++        *lock += 1;
++        drop(lock);
++        self.inner.cvar.notify_one();
++        Ok(())
++    }
++    pub fn string_arg(&self) -> String { String::new() }
++    pub fn available(&self) -> io::Result<usize> {
++        let lock = self.inner.count.lock().unwrap_or_else(|e| e.into_inner());
++        Ok(*lock)
++    }
++    pub fn configure(&self, _cmd: &mut Command) {}
++}
++
++#[derive(Debug)]
++pub struct Helper { thread: JoinHandle<()> }
++
++pub(crate) fn spawn_helper(
++    client: crate::Client,
++    state: Arc<super::HelperState>,
++    mut f: Box<dyn FnMut(io::Result<crate::Acquired>) + Send>,
++) -> io::Result<Helper> {
++    let thread = Builder::new().stack_size(256 * 1024).spawn(move || {
++        state.for_each_request(|_| f(client.acquire()));
++    })?;
++    Ok(Helper { thread })
++}
++
++impl Helper {
++    pub fn join(self) { drop(self.thread.join()); }
++}
