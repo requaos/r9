@@ -729,7 +729,7 @@ index 4000f124..e71bac67 100644
 +    ))
 +}
 diff --git a/compiler/rustc_metadata/src/rmeta/decoder.rs b/compiler/rustc_metadata/src/rmeta/decoder.rs
-index c7423386..fdf11539 100644
+index c7423386..0d3a27d3 100644
 --- a/compiler/rustc_metadata/src/rmeta/decoder.rs
 +++ b/compiler/rustc_metadata/src/rmeta/decoder.rs
 @@ -14,7 +14,10 @@
@@ -831,7 +831,7 @@ index c7423386..fdf11539 100644
 +                .as_ref()
 +                .expect("no proc-macro server for a proc-macro crate")
 +                .clone();
-+            let name = self.item_name(tcx, id);
++            let name = self.item_name(id);
 +            let macro_kind = match self.def_kind(tcx, id) {
 +                DefKind::Macro(kind) => kind,
 +                other => bug!("missing proc-macro kind for {id:?}: {other:?}"),

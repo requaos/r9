@@ -5,7 +5,8 @@
 # (842bd5be253e17831e318fdbd9d01d716557cc75, rustc 1.95.0-nightly) for the
 # r9 Stage-0B pure-Rust rustc build:
 #   1. verifies (and applies, unless --dry-run) the r9 rustc patch queue in
-#      order: 0001-host-triples-r9.patch then 0002-pipe-procmacro-r9.patch;
+#      order: 0001-host-triples-r9, 0002-pipe-procmacro-r9,
+#      0003-static-cranelift-r9, 0004-r9-std-pal;
 #   2. overlays sys/src/libstd_r9/overlay/files/ into $R9_RUST_SRC/library/std/
 #      path-for-path, copying only files whose content differs.
 #
@@ -34,6 +35,9 @@ RUST_REV=842bd5be253e17831e318fdbd9d01d716557cc75
 PATCH_DIR="$ROOT/tools/r9-toolchain/patches/rustc"
 PATCH1="$PATCH_DIR/0001-host-triples-r9.patch"
 PATCH2="$PATCH_DIR/0002-pipe-procmacro-r9.patch"
+PATCH3="$PATCH_DIR/0003-static-cranelift-r9.patch"
+PATCH4="$PATCH_DIR/0004-r9-std-pal.patch"
+PATCHES="$PATCH1 $PATCH2 $PATCH3 $PATCH4"
 OVERLAY_FILES="$ROOT/sys/src/libstd_r9/overlay/files"
 OVERLAY_STD="$OVERLAY_FILES/std"
 RUST_SRC=${R9_RUST_SRC:-$ROOT/target/stage0-src/rust}
@@ -52,8 +56,9 @@ usage() {
 Usage: sh tools/r9-toolchain/scripts/stage_rust_src.sh [options]
 
 Stage the pinned rust-lang/rust checkout for the r9 Stage-0B build:
-overlay sys/src/libstd_r9/overlay/files/ into library/std/ and verify/apply
-the r9 rustc patch queue (0001-host-triples-r9, 0002-pipe-procmacro-r9).
+overlay sys/src/libstd_r9/overlay/files/ into library/std/, and verify/apply
+the r9 rustc patch queue (0001-host-triples-r9, 0002-pipe-procmacro-r9,
+0003-static-cranelift-r9, 0004-r9-std-pal).
 
 Options:
   -h, --help   show this help and exit
@@ -69,9 +74,12 @@ Environment:
 Patch queue (apply order):
   tools/r9-toolchain/patches/rustc/0001-host-triples-r9.patch
   tools/r9-toolchain/patches/rustc/0002-pipe-procmacro-r9.patch
+  tools/r9-toolchain/patches/rustc/0003-static-cranelift-r9.patch
+  tools/r9-toolchain/patches/rustc/0004-r9-std-pal.patch
 
-The overlay places overlay/files/std/... at library/std/... path-for-path
-(the exact-string std edits remain owned by xtask/src/std_overlay.rs).
+The overlay places overlay/files/std/... at library/std/... path-for-path;
+0004-r9-std-pal carries the exact-string std PAL edits from
+xtask/src/std_overlay.rs::EDITS for the in-tree std build.
 EOF
 }
 
@@ -99,8 +107,9 @@ check_diff() {
 	fi
 }
 
-check_diff "$PATCH1"
-check_diff "$PATCH2"
+for patch in $PATCHES; do
+	check_diff "$patch"
+done
 [ -d "$OVERLAY_STD" ] || die "missing overlay directory: $OVERLAY_STD"
 
 mkdir -p "$ROOT/target"
@@ -115,7 +124,9 @@ overlay_total=$(wc -l <"$WORK/overlay.list" | tr -d ' ')
 if [ ! -d "$RUST_SRC" ]; then
 	if [ "$DRY_RUN" = "1" ]; then
 		note "dry-run: R9_RUST_SRC=$RUST_SRC is absent; would verify/apply patch queue and overlay $overlay_total file(s) there"
-		note "dry-run: patch queue: $PATCH1, $PATCH2"
+		for patch in $PATCHES; do
+			note "dry-run: patch queue: $patch"
+		done
 		exit 0
 	fi
 	die "R9_RUST_SRC=$RUST_SRC is not a directory; fetch rust-lang/rust@$RUST_REV there (or run with --dry-run)"
@@ -141,26 +152,48 @@ patch_state() {
 	fi
 }
 
-state1=$(patch_state "$PATCH1")
-state2=$(patch_state "$PATCH2")
-
-if [ "$state1" = "conflict" ] || [ "$state2" = "conflict" ]; then
+preflight_failed=0
+idx=0
+for patch in $PATCHES; do
+	idx=$((idx + 1))
+	state=$(patch_state "$patch")
+	printf '%s\n' "$state" >"$WORK/state.$idx"
+	if [ "$state" = "conflict" ]; then
+		preflight_failed=1
+	fi
+done
+if [ "$preflight_failed" != "0" ]; then
 	note "patch preflight failed for R9_RUST_SRC=$RUST_SRC"
-	for patch in "$PATCH1" "$PATCH2"; do
+	for patch in $PATCHES; do
 		note "checking $(basename "$patch"):"
 		git -C "$RUST_SRC" apply --check -p1 "$patch" >&2 || true
 	done
 	die "patch queue does not apply cleanly (tree drifted or partially patched)"
 fi
 
-# When both patches are still pending, check them together in apply order.
-if [ "$state1" = "pending" ] && [ "$state2" = "pending" ]; then
-	if ! git -C "$RUST_SRC" apply --check -p1 "$PATCH1" "$PATCH2" >/dev/null 2>&1; then
-		git -C "$RUST_SRC" apply --check -p1 "$PATCH1" "$PATCH2" >&2 || true
-		die "combined patch queue check failed (0001 then 0002)"
+pending=""
+seen_pending=0
+idx=0
+for patch in $PATCHES; do
+	idx=$((idx + 1))
+	state=$(cat "$WORK/state.$idx")
+	if [ "$state" = "pending" ]; then
+		pending="$pending $patch"
+		seen_pending=1
+	elif [ "$state" = "applied" ] && [ "$seen_pending" = "1" ]; then
+		die "$(basename "$patch") is applied while an earlier patch is pending; tree is out of apply order"
 	fi
-elif [ "$state1" = "pending" ] && [ "$state2" = "applied" ]; then
-	die "0002 is applied but 0001 is not; tree is out of apply order"
+done
+
+# Check all pending patches together in apply order (git apply accepts a
+# sequence of patch files on one invocation).
+if [ -n "$pending" ]; then
+	# shellcheck disable=SC2086
+	if ! git -C "$RUST_SRC" apply --check -p1 $pending >/dev/null 2>&1; then
+		# shellcheck disable=SC2086
+		git -C "$RUST_SRC" apply --check -p1 $pending >&2 || true
+		die "combined patch queue check failed"
+	fi
 fi
 
 overlay_added=0
@@ -180,29 +213,30 @@ done <"$WORK/overlay.list"
 
 if [ "$DRY_RUN" = "1" ]; then
 	note "dry-run: rust-src tree $RUST_SRC at pinned layout (overlay: $overlay_total files: $overlay_added add, $overlay_updated update, $overlay_unchanged unchanged)"
-	note "dry-run: patch queue: 0001=$state1, 0002=$state2"
-	if [ "$state1" = "pending" ]; then
-		note "dry-run: would apply $(basename "$PATCH1")"
-	fi
-	if [ "$state2" = "pending" ]; then
-		note "dry-run: would apply $(basename "$PATCH2")"
-	fi
+	idx=0
+	for patch in $PATCHES; do
+		idx=$((idx + 1))
+		state=$(cat "$WORK/state.$idx")
+		note "dry-run: $(basename "$patch")=$state"
+		if [ "$state" = "pending" ]; then
+			note "dry-run: would apply $(basename "$patch")"
+		fi
+	done
 	note "dry-run: would overlay $overlay_added new and $overlay_updated changed file(s) into $RUST_SRC/library/std"
 	exit 0
 fi
 
-if [ "$state1" = "pending" ]; then
-	git -C "$RUST_SRC" apply -p1 "$PATCH1"
-	note "applied $(basename "$PATCH1")"
-else
-	note "already applied $(basename "$PATCH1")"
-fi
-if [ "$state2" = "pending" ]; then
-	git -C "$RUST_SRC" apply -p1 "$PATCH2"
-	note "applied $(basename "$PATCH2")"
-else
-	note "already applied $(basename "$PATCH2")"
-fi
+idx=0
+for patch in $PATCHES; do
+	idx=$((idx + 1))
+	state=$(cat "$WORK/state.$idx")
+	if [ "$state" = "pending" ]; then
+		git -C "$RUST_SRC" apply -p1 "$patch"
+		note "applied $(basename "$patch")"
+	else
+		note "already applied $(basename "$patch")"
+	fi
+done
 
 while IFS= read -r rel; do
 	src="$OVERLAY_STD/$rel"
