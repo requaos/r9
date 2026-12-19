@@ -41,13 +41,16 @@ let
     path = root;
     name = "r9-image-source";
     filter = path: _type:
-      let
-        rel = lib.removePrefix ((toString root) + "/") (toString path);
-        base = lib.head (lib.splitString "/" rel);
-      in !(base == "nix" || base == "gates" || base == "docs"
-        || base == ".planning" || base == ".git" || base == ".github"
-        || base == ".claude" || base == "target"
-        || rel == "flake.nix" || rel == "flake.lock");
+      if toString path == toString root then true
+      else
+        let
+          rel = lib.removePrefix ((toString root) + "/") (toString path);
+          parts = lib.splitString "/" rel;
+          base = lib.head parts;
+        in !(base == "nix" || base == "gates" || base == "docs"
+          || base == ".planning" || base == ".github" || base == ".claude"
+          || rel == "flake.nix" || rel == "flake.lock"
+          || builtins.any (c: c == "target" || c == ".git") parts);
   };
 
   # ---- architecture naming -------------------------------------------------
