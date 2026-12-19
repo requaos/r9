@@ -5,9 +5,9 @@
 # Boots the q35 chain image under QEMU with the gate's disposable bootfs
 # overlay, runs /amd64/clang-gate/run.rc twice consecutively (native
 # clang/clang++ compile + link through native rust-lld against
-# vendor/apex + the Stage-0 C++17 sysroot, then execute both binaries),
-# asserts each round's markers and clean exit-0 wait records, and fails
-# fast on any kernel fault/panic marker.
+# vendor/apex + the Stage-0 C++17 sysroot, then execute C11, C23
+# (stdbit/stdckdint) and C++17 binaries), asserts each round's markers and
+# clean exit-0 wait records, and fails fast on any kernel fault/panic marker.
 #
 # Required env: R9_ISO R9_SMOKE_LOG
 # Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_MEM R9_RUN_TAG
@@ -79,6 +79,11 @@ stage cxx-linked {clang-live: cxx17 linked}
 stage cxx-pass {clang-live-cxx17: PASS}
 stage cxx-exit {process [0-9]+ exited: ""}
 stage cxx-exitok {clang-live: cxx17 exit ok}
+stage c23-compiled {clang-live: c23 compiled}
+stage c23-linked {clang-live: c23 linked}
+stage c23-pass {clang-live-c23: PASS}
+stage c23-exit {process [0-9]+ exited: ""}
+stage c23-exitok {clang-live: c23 exit ok}
 stage round1-done {clang-live: round done}
 stage prompt1 {% }
 send "/amd64/bin/rc /amd64/clang-gate/run.rc\r"
@@ -93,6 +98,11 @@ stage cxx-linked2 {clang-live: cxx17 linked}
 stage cxx-pass2 {clang-live-cxx17: PASS}
 stage cxx-exit2 {process [0-9]+ exited: ""}
 stage cxx-exitok2 {clang-live: cxx17 exit ok}
+stage c23-compiled2 {clang-live: c23 compiled}
+stage c23-linked2 {clang-live: c23 linked}
+stage c23-pass2 {clang-live-c23: PASS}
+stage c23-exit2 {process [0-9]+ exited: ""}
+stage c23-exitok2 {clang-live: c23 exit ok}
 stage round2-done {clang-live: round done}
 stage prompt2 {% }
 log_file
@@ -109,6 +119,11 @@ if {[regexp -all {clang-live-cxx17: PASS} $whole] < 2} {
     cleanup
     exit 1
 }
+if {[regexp -all {clang-live-c23: PASS} $whole] < 2} {
+    puts stderr "clang-live-x64: FAIL — C23 PASS marker not seen twice"
+    cleanup
+    exit 1
+}
 foreach bad {"WATCHDOG:" "user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
              "unresolvable fault" {exited: "fault"} {exited: "abort"} "bad fd" \
              "bad user buffer" "clang-live: FAIL"} {
@@ -118,6 +133,6 @@ foreach bad {"WATCHDOG:" "user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT
         exit 1
     }
 }
-puts stderr "clang-live-x64: ALL STAGES PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL twice inside live r9"
+puts stderr "clang-live-x64: ALL STAGES PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL + C23 twice inside live r9"
 cleanup
 exit 0

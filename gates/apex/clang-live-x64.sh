@@ -8,8 +8,8 @@
 # disposable chain-image overlay (native clang/clang++ staged in the
 # DEV_ROOT bootfs, rust-lld + vendor/apex + Stage-0 C++17 sysroot), composes
 # the q35 GRUB ISO with kernel-x64, boots QEMU, and runs
-# /amd64/clang-gate/run.rc twice consecutively (C11 + C++17 STL compile,
-# link through rust-lld, execute, 2x GREEN).
+# /amd64/clang-gate/run.rc twice consecutively (C11 + C23 + C++17 STL
+# compile, link through rust-lld, execute, 2x GREEN).
 #
 # The q35 live leg needs an x86_64-linux host (grub-mkrescue i386-pc).
 # On any other host the ELF checks still run, then the live leg is skipped
@@ -312,8 +312,68 @@ extern "C" int main() {
 }
 CXX17
 
+cat >"$GATE/src/c23_smoke.c" <<'C23'
+#include <limits.h>
+#include <stdbit.h>
+#include <stdckdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
+#error "clang-live C23 smoke requires -std=c23"
+#endif
+
+static_assert(__STDC_VERSION_STDBIT_H__ == 202311L);
+static_assert(__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_LITTLE__);
+
+int main(void) {
+    constexpr int base = 42;
+    typeof(base) answer = 7;
+    nullptr_t np = nullptr;
+    bool ok = true;
+    int r = 0;
+    int ov = 0;
+    unsigned int uov = 0;
+    long long lr = 0;
+    long long lov = 0;
+    char buf[8] = {};
+    unsigned char secret[4] = {1, 2, 3, 4};
+
+    if (!ok || answer != 7 || np != nullptr)
+        return 2;
+    if (ckd_add(&r, 20, 22) || r != 42)
+        return 3;
+    if (!ckd_add(&ov, INT_MAX, 1))
+        return 4;
+    if (!ckd_sub(&uov, 0u, 1u))
+        return 5;
+    if (ckd_mul(&lr, 1000000LL, 1000000LL) || lr != 1000000000000LL)
+        return 6;
+    if (!ckd_mul(&lov, LLONG_MAX, 2LL))
+        return 7;
+    if (stdc_leading_zeros(1u) != 31u ||
+        stdc_trailing_zeros(8u) != 3u ||
+        stdc_count_ones(0xf0f0u) != 8u ||
+        stdc_bit_ceil(17u) != 32u ||
+        !stdc_has_single_bit(16u) ||
+        stdc_bit_width(0x8000u) != 16u ||
+        stdc_leading_zeros_ull(0) != 64u)
+        return 8;
+    if (memccpy(buf, "abc", 'b', 3) != buf + 2)
+        return 9;
+    if (memset_explicit(secret, 0, sizeof secret) != secret ||
+        secret[0] != 0 || secret[3] != 0)
+        return 10;
+    printf("clang-live-c23: PASS ckd=%d,%lld bits=%u,%u,%u mem=%s\n",
+           r, lr, stdc_leading_zeros(1u), stdc_trailing_zeros(8u),
+           stdc_count_ones(0xf0f0u), buf);
+    return 0;
+}
+C23
+
 cat >"$GATE/run.rc" <<'RC'
-/amd64/bin/rm -f /tmp/c11_smoke /tmp/c11_smoke.o /tmp/cxx17_smoke /tmp/cxx17_smoke.o
+/amd64/bin/rm -f /tmp/c11_smoke /tmp/c11_smoke.o /tmp/cxx17_smoke /tmp/cxx17_smoke.o /tmp/c23_smoke /tmp/c23_smoke.o
 /amd64/clang-gate/bin/clang --version
 if (! ~ $status '') {
   echo clang-live: FAIL clang-version $status
@@ -362,6 +422,26 @@ if (! ~ $status '') {
   exit 1
 }
 echo clang-live: cxx17 exit ok
+/amd64/clang-gate/bin/clang '--target=x86_64-unknown-none-elf' '-std=c23' -O2 -mno-red-zone -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE '-DPATH_MAX=4096' -isystem /amd64/clang-gate/apex/include -isystem /amd64/clang-gate/apex/arch-include -c /amd64/clang-gate/src/c23_smoke.c -o /tmp/c23_smoke.o
+if (! ~ $status '') {
+  echo clang-live: FAIL c23-compile $status
+  exit 1
+}
+echo clang-live: c23 compiled
+
+/amd64/clang-gate/bin/ld.lld -m elf_x86_64 -static -no-pie '--build-id=none' -z 'max-page-size=4096' -z noexecstack -T /amd64/clang-gate/apex/ldscript -o /tmp/c23_smoke /amd64/clang-gate/apex/crt0.o /tmp/c23_smoke.o --start-group /amd64/clang-gate/apex/libapex.a --end-group
+if (! ~ $status '') {
+  echo clang-live: FAIL c23-link $status
+  exit 1
+}
+echo clang-live: c23 linked
+
+/tmp/c23_smoke
+if (! ~ $status '') {
+  echo clang-live: FAIL c23-run $status
+  exit 1
+}
+echo clang-live: c23 exit ok
 echo clang-live: round done
 RC
 
@@ -396,5 +476,5 @@ set -e
 if [ "$RC" -ne 0 ]; then
 	err "live native clang/clang++ gate FAILED (capture: $R9_SMOKE_LOG)"
 fi
-echo "== clang-live-x64: PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL twice inside live r9"
+echo "== clang-live-x64: PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL + C23 twice inside live r9"
 exit 0

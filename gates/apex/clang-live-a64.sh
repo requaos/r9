@@ -9,10 +9,12 @@
 # (DEV_ROOT, demand-paged) rather than /tmp.  Inside r9 (from rc):
 #   ramfs -m /tmp
 #   /arm64/bin/rc /arm64/clang-gate/run.rc
-# where run.rc compiles and links a C11 program with native clang and a
-# C++17 STL (std::vector + std::sort) program with native clang++, links
-# both through native rust-lld against vendor/apex + libc++/libc++abi/
-# compiler-rt, executes both, and repeats the whole round twice (2x GREEN).
+# where run.rc compiles and links a C11 program with native clang, a C23
+# program (-std=c23: <stdbit.h>, <stdckdint.h>, C23 keywords and C23 libc)
+# with native clang, and a C++17 STL (std::vector + std::sort) program
+# with native clang++, links all three through native rust-lld against
+# vendor/apex + libc++/libc++abi/compiler-rt, executes all three, and
+# repeats the whole round twice (2x GREEN).
 # Before boot it validates clang and rust-lld with r9-elfcheck
 # --deny-warnings and records clang's size and PT_LOAD count.
 #
@@ -309,8 +311,68 @@ extern "C" int main() {
 }
 CXX17
 
+cat >"$GATE/src/c23_smoke.c" <<'C23'
+#include <limits.h>
+#include <stdbit.h>
+#include <stdckdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
+#error "clang-live C23 smoke requires -std=c23"
+#endif
+
+static_assert(__STDC_VERSION_STDBIT_H__ == 202311L);
+static_assert(__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_LITTLE__);
+
+int main(void) {
+    constexpr int base = 42;
+    typeof(base) answer = 7;
+    nullptr_t np = nullptr;
+    bool ok = true;
+    int r = 0;
+    int ov = 0;
+    unsigned int uov = 0;
+    long long lr = 0;
+    long long lov = 0;
+    char buf[8] = {};
+    unsigned char secret[4] = {1, 2, 3, 4};
+
+    if (!ok || answer != 7 || np != nullptr)
+        return 2;
+    if (ckd_add(&r, 20, 22) || r != 42)
+        return 3;
+    if (!ckd_add(&ov, INT_MAX, 1))
+        return 4;
+    if (!ckd_sub(&uov, 0u, 1u))
+        return 5;
+    if (ckd_mul(&lr, 1000000LL, 1000000LL) || lr != 1000000000000LL)
+        return 6;
+    if (!ckd_mul(&lov, LLONG_MAX, 2LL))
+        return 7;
+    if (stdc_leading_zeros(1u) != 31u ||
+        stdc_trailing_zeros(8u) != 3u ||
+        stdc_count_ones(0xf0f0u) != 8u ||
+        stdc_bit_ceil(17u) != 32u ||
+        !stdc_has_single_bit(16u) ||
+        stdc_bit_width(0x8000u) != 16u ||
+        stdc_leading_zeros_ull(0) != 64u)
+        return 8;
+    if (memccpy(buf, "abc", 'b', 3) != buf + 2)
+        return 9;
+    if (memset_explicit(secret, 0, sizeof secret) != secret ||
+        secret[0] != 0 || secret[3] != 0)
+        return 10;
+    printf("clang-live-c23: PASS ckd=%d,%lld bits=%u,%u,%u mem=%s\n",
+           r, lr, stdc_leading_zeros(1u), stdc_trailing_zeros(8u),
+           stdc_count_ones(0xf0f0u), buf);
+    return 0;
+}
+C23
+
 cat >"$GATE/run.rc" <<'RC'
-/arm64/bin/rm -f /tmp/c11_smoke /tmp/c11_smoke.o /tmp/cxx17_smoke /tmp/cxx17_smoke.o
+/arm64/bin/rm -f /tmp/c11_smoke /tmp/c11_smoke.o /tmp/cxx17_smoke /tmp/cxx17_smoke.o /tmp/c23_smoke /tmp/c23_smoke.o
 /arm64/clang-gate/bin/clang --version
 if (! ~ $status '') {
   echo clang-live: FAIL clang-version $status
@@ -359,6 +421,26 @@ if (! ~ $status '') {
   exit 1
 }
 echo clang-live: cxx17 exit ok
+/arm64/clang-gate/bin/clang '--target=aarch64-unknown-none-elf' '-std=c23' -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION -D_REENTRANT_SOURCE '-DPATH_MAX=4096' -isystem /arm64/clang-gate/apex/include -isystem /arm64/clang-gate/apex/arch-include -c /arm64/clang-gate/src/c23_smoke.c -o /tmp/c23_smoke.o
+if (! ~ $status '') {
+  echo clang-live: FAIL c23-compile $status
+  exit 1
+}
+echo clang-live: c23 compiled
+
+/arm64/clang-gate/bin/ld.lld -m aarch64elf -static -no-pie '--build-id=none' -z 'max-page-size=4096' -z noexecstack -T /arm64/clang-gate/apex/ldscript -o /tmp/c23_smoke /arm64/clang-gate/apex/crt0.o /tmp/c23_smoke.o --start-group /arm64/clang-gate/apex/libapex.a --end-group
+if (! ~ $status '') {
+  echo clang-live: FAIL c23-link $status
+  exit 1
+}
+echo clang-live: c23 linked
+
+/tmp/c23_smoke
+if (! ~ $status '') {
+  echo clang-live: FAIL c23-run $status
+  exit 1
+}
+echo clang-live: c23 exit ok
 echo clang-live: round done
 RC
 
@@ -398,5 +480,5 @@ set -e
 if [ "$RC" -ne 0 ]; then
 	err "live native clang/clang++ gate FAILED (capture: $R9_SMOKE_LOG)"
 fi
-echo "== clang-live: PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL twice inside live r9"
+echo "== clang-live: PASS — native clang/clang++ + rust-lld compiled and ran C11 + C++17 STL + C23 twice inside live r9"
 exit 0
