@@ -247,8 +247,9 @@ fn whatis<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> 
     Flow::Ok
 }
 
-fn is_builtin(name: &[u8]) -> bool {
-    BUILTIN_NAMES.iter().any(|builtin| *builtin == name)
+/// Whether `name` is one of the shell's builtins.
+pub fn is_builtin(name: &[u8]) -> bool {
+    BUILTIN_NAMES.contains(&name)
 }
 
 /// `Executable` (`plan9.c:571-582`): mode `0111` and not a directory.
