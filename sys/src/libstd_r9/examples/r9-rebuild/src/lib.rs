@@ -15,6 +15,8 @@
 //! this binary never mutates system files behind the caller's back.
 
 pub mod activation;
+pub mod agent;
+pub mod bootstrap;
 pub mod generation;
 pub mod nvram;
 pub mod supervisor;
@@ -36,23 +38,26 @@ use supervisor::{
 pub const USAGE: &str = "\
 usage: r9-rebuild <command> [options]
 
-  check         --config <path> [--arch <x86_64|aarch64>]
-  build         --config <path> [--root <dir>] [--generations <n>] [--arch <arch>]
-  switch        --config <path> [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
-  install       --config <path> [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
+  check         [--config <path>] [--arch <x86_64|aarch64>]
+  build         [--config <path>] [--root <dir>] [--generations <n>] [--arch <arch>]
+  switch        [--config <path>] [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
+  install       [--config <path>] [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
   rollback      [--root <dir>] [--to gen-NNNN] [--apply]
   generations   [--root <dir>]
   test          [--config <path>] [--root <dir>] [--generations <n>] [--revert-after <secs>] [--arch <arch>]
   confirm
   status
-  boot-activate [--gen gen-NNNN] [--root <dir>]
+  boot-activate [--gen gen-NNNN] [--root <dir>] [--nvram <partition>]
+  unlock-ca     [--nvram <partition>]
+  agent         --watch <path> [--arch <arch>]
   nvram-seal    --device <path> --secret-file <path> --payload <file>
                 [--operator] [--policy passphrase|platform-seed|ephemeral|dual-operator]
   nvram-verify  --device <path> --secret-file <path> [--operator]
 
-  build, switch, install and test take --allow-stub-blobs: a host test's
-  allowance to stage a text placeholder for a package blob the store does
-  not hold.  Never on a system.
+  --config defaults to /cfg/r9/configuration.nix on check, build, switch,
+  install and test.  build, switch, install and test take --allow-stub-blobs:
+  a host test's allowance to stage a text placeholder for a package blob the
+  store does not hold.  Never on a system.
 ";
 
 /// What `test` reads when `--config` is not given.
@@ -109,6 +114,14 @@ pub enum CliCommand {
     BootActivate {
         generation: Option<String>,
         root: String,
+        nvram: Option<String>,
+    },
+    UnlockCa {
+        nvram: Option<String>,
+    },
+    Agent {
+        watch: String,
+        arch: String,
     },
     NvramSeal {
         device: String,
@@ -127,6 +140,32 @@ pub enum CliCommand {
 /// The host architecture used when `--arch` is omitted.
 pub fn default_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
+}
+
+/// Maps a `#e/cputype` value to the schema's architecture name.
+pub fn arch_from_cputype(cputype: &str) -> Option<&'static str> {
+    let value = cputype.trim().to_ascii_lowercase();
+    if value.contains("arm64") || value.contains("aarch64") {
+        Some("aarch64")
+    } else if value.contains("amd64") || value.contains("x86_64") || value.contains("x86-64") {
+        Some("x86_64")
+    } else {
+        None
+    }
+}
+
+/// Probes the local architecture from `#e/cputype` (the kernel's seed
+/// environment; `/dev/cputype` does not exist), falling back to the build
+/// target's architecture.
+pub fn probe_local_arch() -> String {
+    for path in ["#e/cputype", "/env/cputype"] {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(arch) = arch_from_cputype(&text)
+        {
+            return arch.to_owned();
+        }
+    }
+    default_arch().to_owned()
 }
 
 struct Args {
@@ -162,7 +201,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
     let mut args = Args::new(raw[1..].to_vec());
     let mut config: Option<String> = None;
     let mut root = "/".to_owned();
-    let mut arch = default_arch().to_owned();
+    let mut arch = probe_local_arch();
     let mut generations = 10usize;
     let mut apply = false;
     let mut yes = false;
@@ -175,6 +214,8 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
     let mut operator = false;
     let mut policy = UnlockPolicy::PlatformSeed;
     let mut stub_blobs = false;
+    let mut watch = None;
+    let mut nvram = None;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -204,6 +245,8 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
                         .map_err(|_| format!("invalid --revert-after '{value}'"))?,
                 );
             }
+            "--watch" => watch = Some(args.value("--watch")?),
+            "--nvram" => nvram = Some(args.value("--nvram")?),
             "--device" => device = Some(args.value("--device")?),
             "--secret-file" => secret_file = Some(args.value("--secret-file")?),
             "--payload" => payload = Some(args.value("--payload")?),
@@ -228,24 +271,24 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
     if stub_blobs && !matches!(command, "build" | "switch" | "install" | "test") {
         return Err(format!("'{command}' takes no --allow-stub-blobs"));
     }
-    let need_config = |command: &str| {
-        config.clone().ok_or_else(|| format!("'{command}' requires --config <path>"))
-    };
+    let (boot_config, boot_generation, boot_nvram) =
+        boot_string_defaults(config.clone(), generation.clone(), nvram.clone(), boot_string_value);
+    let config_or_default = || boot_config.clone().unwrap_or_else(|| DEFAULT_CONFIG.to_owned());
     let need = |name: &str, value: &Option<String>| {
         value.clone().ok_or_else(|| format!("{name} is required"))
     };
 
     match command {
-        "check" => Ok(CliCommand::Check { config: need_config(command)?, arch }),
+        "check" => Ok(CliCommand::Check { config: config_or_default(), arch }),
         "build" => Ok(CliCommand::Build {
-            config: need_config(command)?,
+            config: config_or_default(),
             root,
             generations,
             arch,
             stub_blobs,
         }),
         "switch" => Ok(CliCommand::Switch {
-            config: need_config(command)?,
+            config: config_or_default(),
             root,
             generations,
             apply,
@@ -253,7 +296,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
             stub_blobs,
         }),
         "install" => Ok(CliCommand::Install {
-            config: need_config(command)?,
+            config: config_or_default(),
             root,
             generations,
             yes,
@@ -263,7 +306,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
         "rollback" => Ok(CliCommand::Rollback { root, to, apply }),
         "generations" => Ok(CliCommand::Generations { root }),
         "test" => Ok(CliCommand::Test {
-            config: config.unwrap_or_else(|| DEFAULT_CONFIG.to_owned()),
+            config: config_or_default(),
             root,
             generations,
             revert_after,
@@ -272,7 +315,18 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
         }),
         "confirm" => Ok(CliCommand::Confirm),
         "status" => Ok(CliCommand::Status),
-        "boot-activate" => Ok(CliCommand::BootActivate { generation, root }),
+        "boot-activate" => Ok(CliCommand::BootActivate {
+            generation: boot_generation,
+            root,
+            nvram: boot_nvram,
+        }),
+        "unlock-ca" => Ok(CliCommand::UnlockCa { nvram: boot_nvram }),
+        "agent" => Ok(CliCommand::Agent {
+            watch: watch.ok_or_else(|| {
+                "r9-rebuild agent requires --watch /n/dom/<dom>/nodes/<sys>.nix".to_owned()
+            })?,
+            arch,
+        }),
         "nvram-seal" => Ok(CliCommand::NvramSeal {
             device: need("--device", &device)?,
             secret_file: need("--secret-file", &secret_file)?,
@@ -403,7 +457,28 @@ pub const NEEDS_SUPERVISOR: &str =
 /// Runs one CLI command against the resident at `/srv/r9-sup.ctl`, when one
 /// is posted, and returns the lines it would print.
 pub fn run_cli(raw: &[String]) -> Result<Vec<String>, String> {
+    if let Ok(CliCommand::Agent { watch, arch }) = parse_cli(raw) {
+        agent::run_fleet_pull_agent(&watch, &arch);
+    }
     run_cli_with(raw, &Posted)
+}
+
+/// A boot-string pair (`r9_config=`, `r9_nvram=`, `r9_generation=`) as the
+/// launcher wrote it: merged into the root environment group's seed.
+pub fn boot_string_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Applies boot-string defaults under `--config`/`--nvram`/`--gen` flags:
+/// explicit flags win, then the boot string's pairs, then the defaults.
+pub fn boot_string_defaults(
+    config: Option<String>,
+    generation: Option<String>,
+    nvram: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let get = |name: &str| env(name).filter(|value| !value.is_empty());
+    (config.or_else(|| get("r9_config")), generation.or_else(|| get("r9_generation")), nvram.or_else(|| get("r9_nvram")))
 }
 
 /// The counts a resident's answer to `SWITCH` carries.
@@ -564,6 +639,20 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
             let compiled =
                 root.write_generation(&evaluated, true, generations).map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
+            if root.root() == std::path::Path::new("/")
+                && (evaluated.spec.authority.enable || evaluated.spec.join.enable)
+            {
+                let mut entropy = DevRandomEntropy;
+                if let Err(error) = bootstrap::genesis_on_install(
+                    &evaluated.spec,
+                    &config,
+                    root.root(),
+                    &mut entropy,
+                ) {
+                    let _ = std::fs::remove_dir_all(root.gen_path(compiled.gen_num));
+                    return Err(format!("genesis failed: {error}"));
+                }
+            }
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
             activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
             let mut lines = vec![format!(
@@ -660,6 +749,23 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
              posts /srv/r9-sup.ctl and does not return"
                 .to_owned())
         }
+        CliCommand::UnlockCa { nvram } => {
+            let part = nvram.unwrap_or_else(|| "/dev/sdC0/r9nvram".to_owned());
+            let _ = nvram::harden_process_memory();
+            let pass = nvram::prompt_console_passphrase("Operator CA Passphrase: ")?;
+            let seq = nvram::unlock_nvram_into_factotum(
+                &part,
+                VaultKind::OperatorAuthorityKeys,
+                &pass,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(vec![format!(
+                "Unlocked Operator Authority Sub-Vault (tx_seq={seq}) into /mnt/factotum/ctl"
+            )])
+        }
+        CliCommand::Agent { .. } => Err(
+            "agent is the resident fleet pull daemon: use agent::run_fleet_pull_agent".to_owned(),
+        ),
         CliCommand::Generations { root } => {
             let root = root_for(&root, false);
             let info = root.info();
@@ -836,7 +942,7 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
     use std::os::r9::{Rfork, rfork_self};
     use supervisor::run_supervisor_event_loop;
 
-    let CliCommand::BootActivate { generation, root } = unsaid(parse_cli(raw))? else {
+    let CliCommand::BootActivate { generation, root, nvram } = unsaid(parse_cli(raw))? else {
         return Err(BootActivateError::Unsaid("not boot-activate".to_owned()));
     };
     // A note group of the resident's own.  DEL posts `interrupt` to the
@@ -848,6 +954,24 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
         rfork_self(Rfork::RFNOTEG).map_err(|error| format!("a note group of its own: {error}")),
     )?;
     let root = root_for(&root, false);
+    // The boot unsealing runs before the supervisor starts (D-20): the
+    // primary vault's transport keys go into factotum's ctl.
+    unsaid(nvram::harden_process_memory().map_err(|e| format!("harden process memory: {e}")))?;
+    if let Some(partition) = nvram.as_deref()
+        && partition != "ram-ephemeral"
+    {
+        let policy = evaluate_node_config(&StdFsLoader, DEFAULT_CONFIG, default_arch())
+            .map(|evaluated| evaluated.spec.unlock_policy)
+            .unwrap_or(UnlockPolicy::PlatformSeed);
+        let secret = unsaid(nvram::read_boot_unlock_secret(policy))?;
+        let unlocked = nvram::unlock_nvram_into_factotum(
+            partition,
+            VaultKind::PrimaryNodeKeys,
+            &secret,
+        )
+        .map_err(|e| format!("unlock r9nvram {partition}: {e}"));
+        let _seq = unsaid(unlocked)?;
+    }
     let (number, gen_id) = unsaid(activation_generation(&root, generation.as_deref()))?;
     let hooks = unsaid(root.read_hooks(number).map_err(|error| format!("{gen_id}: {error}")))?;
 

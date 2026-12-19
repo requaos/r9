@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crypto::kdf::{hkdf_expand, hkdf_extract};
 use crypto::key::{Key, KeyCapability, ReadWrite, derive_labelled};
@@ -984,4 +984,178 @@ impl BlockStore for FileBlockStore {
     fn sync(&mut self) -> Result<(), VaultError> {
         self.file.sync_all().map_err(|e| VaultError::Io(e.to_string()))
     }
+}
+
+// ---- live boot hardening, console passphrase, platform seed, factotum ----
+
+/// Pins this process's pages against swap and blocks `/proc/<pid>/mem`
+/// reads.  The kernel takes one ctl verb per write.
+pub fn harden_process_memory() -> io::Result<()> {
+    let path = format!("/proc/{}/ctl", std::process::id());
+    match harden_process_memory_at(&path) {
+        Ok(()) => Ok(()),
+        // Host tests and non-r9 builds have no procfs; hardening is a
+        // no-op there.  On r9 the write itself must succeed.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`harden_process_memory`] against an explicit ctl path (host tests).
+pub fn harden_process_memory_at(ctl_path: &str) -> io::Result<()> {
+    let mut ctl = OpenOptions::new().write(true).open(ctl_path)?;
+    ctl.write_all(b"noswap\n")?;
+    ctl.flush()?;
+    ctl.write_all(b"private\n")?;
+    ctl.flush()
+}
+
+/// Reads a passphrase from the console with `rawon` on `/dev/consctl`:
+/// characters are not echoed; Backspace/DEL edits; newline ends the line.
+pub fn prompt_console_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let cons = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/cons")
+        .map_err(|e| format!("open /dev/cons: {e}"))?;
+    let mut input = &cons;
+    let mut output = cons
+        .try_clone()
+        .map_err(|e| format!("clone /dev/cons: {e}"))?;
+    let mut ctl = OpenOptions::new().write(true).open("/dev/consctl").ok();
+    prompt_console_passphrase_io(
+        prompt,
+        &mut input,
+        &mut output,
+        ctl.as_mut().map(|c| c as &mut dyn Write),
+    )
+}
+
+/// The console read loop with explicit streams (tests drive it in memory).
+pub fn prompt_console_passphrase_io<R: Read + ?Sized, W: Write + ?Sized>(
+    prompt: &str,
+    cons_in: &mut R,
+    cons_out: &mut W,
+    ctl: Option<&mut dyn Write>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut ctl = ctl;
+    if let Some(ref mut c) = ctl {
+        let _ = c.write_all(b"rawon");
+        let _ = c.flush();
+    }
+    let _ = cons_out.write_all(prompt.as_bytes());
+    let _ = cons_out.flush();
+    let mut pass = Zeroizing::new(Vec::new());
+    let mut byte = [0u8; 1];
+    loop {
+        match cons_in.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => match byte[0] {
+                b'\n' | b'\r' => break,
+                0x08 | 0x7f => {
+                    pass.pop();
+                }
+                c if c >= 0x20 => pass.push(c),
+                _ => {}
+            },
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if let Some(ref mut c) = ctl {
+                    let _ = c.write_all(b"rawoff");
+                    let _ = c.flush();
+                }
+                return Err(format!("read /dev/cons: {e}"));
+            }
+        }
+    }
+    let _ = cons_out.write_all(b"\n");
+    let _ = cons_out.flush();
+    if let Some(ref mut c) = ctl {
+        let _ = c.write_all(b"rawoff");
+        let _ = c.flush();
+    }
+    Ok(pass)
+}
+
+/// Reads the 32-byte platform seed from `path` (normally `/dev/platformseed`).
+pub fn read_platform_seed_from(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let seed = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if seed.len() != 32 {
+        return Err(format!("{path}: expected 32 bytes, got {}", seed.len()));
+    }
+    Ok(Zeroizing::new(seed))
+}
+
+/// The boot unlock secret under `policy`: the hardware platform seed for
+/// `platform-seed`, the console passphrase otherwise.
+pub fn read_boot_unlock_secret(policy: UnlockPolicy) -> Result<Zeroizing<Vec<u8>>, String> {
+    read_boot_unlock_secret_from(policy, "/dev/platformseed", || {
+        prompt_console_passphrase("r9nvram Boot Passphrase: ").map(|p| p.to_vec())
+    })
+}
+
+/// [`read_boot_unlock_secret`] with the seed path and prompt made explicit.
+pub fn read_boot_unlock_secret_from(
+    policy: UnlockPolicy,
+    platform_seed_path: &str,
+    prompt: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    match policy {
+        UnlockPolicy::PlatformSeed => read_platform_seed_from(platform_seed_path),
+        UnlockPolicy::Passphrase | UnlockPolicy::DualOperator | UnlockPolicy::Ephemeral => {
+            prompt().map(Zeroizing::new)
+        }
+    }
+}
+
+/// Writes each `key proto=...` line individually into the factotum ctl at
+/// `ctl_path` (`/mnt/factotum/ctl` live); blank lines and `#` comments are
+/// skipped.  Each line is its own write because ctl refuses multiline writes.
+pub fn inject_into_factotum(ctl_path: &str, ctl_lines: &[u8]) -> Result<(), VaultError> {
+    let mut ctl = OpenOptions::new()
+        .write(true)
+        .open(ctl_path)
+        .map_err(|e| VaultError::Io(format!("{ctl_path}: {e}")))?;
+    for line in ctl_lines.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let mut single = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+        single.extend_from_slice(line);
+        single.push(b'\n');
+        ctl.write_all(&single)
+            .map_err(|e| VaultError::Io(format!("factotum ctl write: {e}")))?;
+    }
+    ctl.flush().map_err(|e| VaultError::Io(format!("factotum ctl flush: {e}")))
+}
+
+/// Unseals the newest authenticated record from `partition_path` with the
+/// production KDF parameters named by its header policy, and feeds its
+/// `key` lines into `/mnt/factotum/ctl`.
+pub fn unlock_nvram_into_factotum(
+    partition_path: &str,
+    kind: VaultKind,
+    unlock_secret: &[u8],
+) -> Result<u64, VaultError> {
+    let mut store = FileBlockStore::open(partition_path)?;
+    let (seq, plaintext) = read_latest_vault_record(&mut store, kind, unlock_secret)?;
+    inject_into_factotum("/mnt/factotum/ctl", &plaintext)?;
+    Ok(seq)
+}
+
+/// [`unlock_nvram_into_factotum`] with an explicit ctl path and KDF
+/// parameters (host tests with the reduced work factor).
+pub fn unlock_nvram_into_factotum_at(
+    partition_path: &str,
+    kind: VaultKind,
+    unlock_secret: &[u8],
+    ctl_path: &str,
+    params: &KdfParams,
+) -> Result<u64, VaultError> {
+    let mut store = FileBlockStore::open(partition_path)?;
+    let (seq, plaintext) =
+        read_latest_vault_record_with_params(&mut store, kind, unlock_secret, params)?;
+    inject_into_factotum(ctl_path, &plaintext)?;
+    Ok(seq)
 }

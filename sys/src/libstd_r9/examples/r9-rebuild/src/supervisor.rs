@@ -772,6 +772,18 @@ fn refuse_session_owned(spec: &UnitSpec) -> Result<(), SupervisorError> {
     Ok(())
 }
 
+/// Writes the graceful stop note `term\n` to `/proc/<pid>/notepg` under
+/// `proc_root` (normally `/proc`).  The note group receives `term`; rc
+/// handlers take it as SIGTERM, and a process without a handler exits with
+/// the note.  This is the supervisor's stop path (D-20 #14); a unit that
+/// does not leave within the grace window is killed.
+pub fn send_term_note(proc_root: &str, pid: u32) -> std::io::Result<()> {
+    let path = format!("{proc_root}/{pid}/notepg");
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.write_all(b"term\n")?;
+    file.flush()
+}
+
 impl ProcessLauncher for HostProcessLauncher {
     fn start(&mut self, spec: &UnitSpec) -> Result<(), SupervisorError> {
         refuse_session_owned(spec)?;
@@ -810,6 +822,22 @@ impl ProcessLauncher for HostProcessLauncher {
         let Some(mut child) = self.children.remove(id) else {
             return Ok(());
         };
+        let pid = child.id();
+        // Graceful group stop first: `/proc/<pid>/notepg` `term` (the
+        // design's stop, D-20 #14).  Off r9 `/proc` has no such file and
+        // the attempt is a harmless miss; on r9 a unit that ignores term
+        // is killed after the grace window.
+        let _ = send_term_note("/proc", pid);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
         let result = child.kill().and_then(|()| child.wait().map(|_| ()));
         result.map_err(|e| SupervisorError::StopFailed { id: id.to_owned(), message: e.to_string() })
     }

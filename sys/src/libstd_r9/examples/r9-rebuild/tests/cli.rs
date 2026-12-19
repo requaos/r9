@@ -211,7 +211,6 @@ fn nvram_seal_and_verify_never_print_the_payload() {
 #[test]
 fn cli_rejects_unknown_commands_flags_and_missing_values() {
     assert!(parse_cli(&args(&["frobnicate"])).is_err());
-    assert!(parse_cli(&args(&["check"])).is_err());
     assert!(parse_cli(&args(&["check", "--config"])).is_err());
     assert!(parse_cli(&args(&["build", "--config", "x", "--arch", "mips"])).is_err());
     assert!(parse_cli(&args(&["check", "--config", "x", "--bogus"])).is_err());
@@ -613,13 +612,14 @@ fn cli_parses_the_activation_commands() {
     let arch = r9_rebuild::default_arch().to_owned();
     assert_eq!(
         parse_cli(&args(&["boot-activate"])).unwrap(),
-        CliCommand::BootActivate { generation: None, root: "/".to_owned() }
+        CliCommand::BootActivate { generation: None, root: "/".to_owned(), nvram: None }
     );
     assert_eq!(
         parse_cli(&args(&["boot-activate", "--gen", "gen-0002", "--root", "/tmp/root"])).unwrap(),
         CliCommand::BootActivate {
             generation: Some("gen-0002".to_owned()),
-            root: "/tmp/root".to_owned()
+            root: "/tmp/root".to_owned(),
+            nvram: None,
         }
     );
     assert_eq!(parse_cli(&args(&["confirm"])).unwrap(), CliCommand::Confirm);
