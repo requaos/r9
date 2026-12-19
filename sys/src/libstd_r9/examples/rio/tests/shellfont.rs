@@ -3,7 +3,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs;
 use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use guitools::pixel::{Image, Rgba as Px};
 use r9_desktop_config::{FontSpec, FontWeight};
@@ -11,6 +14,56 @@ use r9_draw::fontfile::FontAssetSource;
 use r9_draw::geom::Rectangle;
 use rio::effects::Compositor;
 use rio::shellfont::{CellMetrics, ShellFont};
+
+const TTF_PRIMARY: &[u8] = include_bytes!("fixtures/tiny-primary.ttf");
+const TTF_FALLBACK: &[u8] = include_bytes!("fixtures/tiny-fallback.ttf");
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rio-shellfont-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> String {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ttf(
+    path: &str,
+    fallback_paths: Vec<String>,
+    scale: u32,
+    size: u32,
+    weight: FontWeight,
+    antialias: bool,
+) -> FontSpec {
+    FontSpec::Ttf {
+        path: path.to_string(),
+        fallback_paths,
+        scale,
+        size,
+        line_spacing: 1,
+        padding: 4,
+        weight,
+        antialias,
+    }
+}
 
 #[derive(Default)]
 struct MemSource {
@@ -340,4 +393,175 @@ fn malformed_face_falls_back_to_builtin_with_one_diagnostic() {
     assert!(font.is_builtin());
     assert_eq!(diag.unwrap().path, "/missing.font");
     assert_eq!(font.metrics().width, 12);
+}
+
+#[test]
+fn ttf_face_loads_and_rasterizes_non_empty_glyph() {
+    let dir = TempDir::new();
+    let path = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let (mut font, diag) = ShellFont::from_spec(
+        &ttf(&path, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert!(diag.is_none(), "{diag:?}");
+    assert!(!font.is_builtin());
+    let m = font.metrics();
+    assert!(m.width > 0 && m.height > 0 && m.ascent > 0);
+    assert_eq!((m.line_spacing, m.padding), (1, 4));
+
+    let a = font.mask('A');
+    assert_eq!((a.width, a.height), (m.width as u32, m.height as u32));
+    assert!(a.coverage.iter().any(|&c| c > 0), "A mask should have ink");
+    assert!(font.mask(' ').coverage.iter().all(|&c| c == 0));
+    let b = font.mask('B');
+    assert!(b.coverage.iter().any(|&c| c > 0));
+    assert_ne!(a.coverage, b.coverage);
+    assert_eq!(font.cached_glyphs(), 3);
+    let again = font.mask('A');
+    assert_eq!(again.coverage, a.coverage);
+    assert_eq!(font.cached_glyphs(), 3);
+}
+
+#[test]
+fn ttf_honours_size_and_antialias() {
+    let dir = TempDir::new();
+    let path = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let (mut antialiased, diag) = ShellFont::from_spec(
+        &ttf(&path, Vec::new(), 3, 16, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert!(diag.is_none());
+    assert_eq!(antialiased.metrics().height, 16);
+    let mask = antialiased.mask('A');
+    assert!(mask.coverage.iter().any(|&c| c > 0 && c < 255));
+    assert!(mask.coverage.contains(&255));
+
+    let (mut crisp, _) = ShellFont::from_spec(
+        &ttf(&path, Vec::new(), 3, 16, FontWeight::Normal, false),
+        &MemSource::default(),
+    );
+    let mask = crisp.mask('A');
+    assert!(mask.coverage.iter().all(|&c| c == 0 || c == 255));
+    assert!(mask.coverage.contains(&255));
+}
+
+#[test]
+fn ttf_fallback_chain_resolves_pua_glyphs() {
+    let dir = TempDir::new();
+    let primary = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let fallback_path = dir.write("tiny-fallback.ttf", TTF_FALLBACK);
+    let (mut font, diag) = ShellFont::from_spec(
+        &ttf(&primary, vec![fallback_path.clone()], 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert!(diag.is_none());
+
+    let (mut primary_only, _) = ShellFont::from_spec(
+        &ttf(&primary, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert_eq!(font.mask('A').coverage, primary_only.mask('A').coverage);
+
+    let (mut fallback_only, _) = ShellFont::from_spec(
+        &ttf(&fallback_path, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    let powerline = font.mask('\u{E0B0}');
+    let nerd = font.mask('\u{E000}');
+    assert!(powerline.coverage.iter().any(|&c| c > 0));
+    assert!(nerd.coverage.iter().any(|&c| c > 0));
+    assert_ne!(powerline.coverage, nerd.coverage);
+    assert_eq!(powerline.coverage, fallback_only.mask('\u{E0B0}').coverage);
+    assert_eq!(nerd.coverage, fallback_only.mask('\u{E000}').coverage);
+
+    let missing = font.mask('\u{F0000}');
+    assert!(missing.coverage.iter().any(|&c| c > 0));
+    assert_ne!(missing.coverage, powerline.coverage);
+}
+
+#[test]
+fn ttf_pua_glyph_is_clamped_to_cell_bounds() {
+    let dir = TempDir::new();
+    let fallback_path = dir.write("tiny-fallback.ttf", TTF_FALLBACK);
+    let (mut font, _) = ShellFont::from_spec(
+        &ttf(&fallback_path, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    let m = font.metrics();
+    let pua = font.mask('\u{E0B0}');
+    assert_eq!((pua.width, pua.height), (m.width as u32, m.height as u32));
+    assert_eq!(pua.coverage.len(), (m.width * m.height) as usize);
+    assert!(pua.coverage.iter().any(|&c| c > 0));
+
+    let mut img = Image::filled((m.width * 2) as u32, m.height as u32, Px::WHITE);
+    let mut comp = Compositor::new();
+    let mut cv = comp.canvas(&mut img, Rectangle::from_coords(0, 0, m.width * 2, m.height));
+    font.draw_glyph(&mut cv, 0, 0, '\u{E0B0}', Px::BLACK);
+    let mut ink = false;
+    for y in 0..m.height {
+        for x in 0..m.width {
+            if img.pixel(x as u32, y as u32) != Px::WHITE {
+                ink = true;
+            }
+        }
+        for x in m.width..m.width * 2 {
+            assert_eq!(img.pixel(x as u32, y as u32), Px::WHITE, "bleed at {x},{y}");
+        }
+    }
+    assert!(ink);
+}
+
+#[test]
+fn ttf_bad_primary_path_falls_back_to_builtin_with_diagnostic() {
+    let (font, diag) = ShellFont::from_spec(
+        &ttf("/missing/face.ttf", Vec::new(), 2, 0, FontWeight::Bold, false),
+        &MemSource::default(),
+    );
+    let diag = diag.expect("diagnostic");
+    assert_eq!(diag.path, "/missing/face.ttf");
+    assert!(!diag.to_string().is_empty());
+    assert!(font.is_builtin());
+    assert_eq!(
+        font.metrics(),
+        CellMetrics { width: 12, height: 16, ascent: 14, line_spacing: 1, padding: 4 }
+    );
+
+    let dir = TempDir::new();
+    let bad = dir.write("bad.ttf", b"not a font");
+    let (font, diag) = ShellFont::from_spec(
+        &ttf(&bad, Vec::new(), 1, 0, FontWeight::Normal, false),
+        &MemSource::default(),
+    );
+    let diag = diag.expect("diagnostic");
+    assert_eq!(diag.path, bad);
+    assert!(font.is_builtin());
+
+    let primary = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let (mut font, diag) = ShellFont::from_spec(
+        &ttf(&primary, vec!["/missing/fallback.ttf".into()], 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert!(diag.is_none());
+    assert!(!font.is_builtin());
+    assert!(font.mask('A').coverage.iter().any(|&c| c > 0));
+    assert!(font.mask('\u{E0B0}').coverage.iter().any(|&c| c > 0));
+}
+
+#[test]
+fn ttf_bold_emboldens_within_cell() {
+    let dir = TempDir::new();
+    let path = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let (mut normal, _) = ShellFont::from_spec(
+        &ttf(&path, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    let (mut bold, _) = ShellFont::from_spec(
+        &ttf(&path, Vec::new(), 1, 0, FontWeight::Bold, true),
+        &MemSource::default(),
+    );
+    let n = normal.mask('A');
+    let b = bold.mask('A');
+    assert_eq!((n.width, n.height), (b.width, b.height));
+    let sum = |m: &rio::shellfont::GlyphMask| m.coverage.iter().map(|&c| u32::from(c)).sum::<u32>();
+    assert!(sum(&b) > sum(&n));
 }
