@@ -1,8 +1,8 @@
 use r9_nixcfg::MemoryLoader;
 use r9_nixcfg::evaluate_node_config;
 use r9_pkgstore::{
-    PkgArch, PkgIndex, PkgRecord, PkgStoreError, decode_hex32, encode_hex,
-    public_key_from_seed, resolve_generation_packages,
+    PkgArch, PkgIndex, PkgRecord, PkgStoreError, SourceTree, TreeEntry, blake3_hex, decode_hex32,
+    encode_hex, public_key_from_seed, resolve_generation_packages, source_tree_guest_path,
 };
 
 const SEED: [u8; 32] = [7u8; 32];
@@ -243,4 +243,236 @@ fn hex_helpers_are_strict() {
     let bytes = decode_hex32(&encode_hex(&[0xabu8; 32])).unwrap();
     assert_eq!(bytes, [0xabu8; 32]);
     assert!(decode_hex32("not-hex").is_err());
+}
+
+#[test]
+fn source_tree_archive_is_canonical_deterministic_and_rejects_bad_trees() {
+    let entries = vec![
+        TreeEntry::file("font/bit/MAP", 0o644, b"map-bytes".to_vec()),
+        TreeEntry::dir("font", 0o755),
+        TreeEntry::dir("font/bit", 0o755),
+        TreeEntry::file("font/bit/exec", 0o755, b"#!/bin/sh\n".to_vec()),
+    ];
+    let tree = SourceTree::new(entries.clone()).expect("valid tree");
+    let encoded = tree.encode();
+    assert!(encoded.starts_with(b"R9TREE01\n"));
+    assert_eq!(
+        tree.entries().iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+        vec!["font", "font/bit", "font/bit/MAP", "font/bit/exec"]
+    );
+    assert_eq!(tree.root_hex(), blake3_hex(&encoded));
+    let parsed = SourceTree::parse(&encoded).expect("round-trip");
+    assert_eq!(parsed, tree);
+    assert_eq!(parsed.encode(), encoded);
+
+    let reversed = entries.into_iter().rev().collect();
+    let same = SourceTree::new(reversed).expect("sorted deterministically");
+    assert_eq!(same.encode(), encoded);
+    assert_eq!(same.root_hex(), tree.root_hex());
+
+    let empty = SourceTree::empty();
+    assert_eq!(empty.encode(), b"R9TREE01\n".to_vec());
+    assert_eq!(SourceTree::parse(b"R9TREE01\n").unwrap(), empty);
+
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE02\n"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nD\t0755\t../escape\n"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nF\t0644\t1\t/abs\nx"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nF\t0644\t1\ta\nx\nF\t0644\t1\ta\ny"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nF\t0644\t5\ta\nxy"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nD\t0755\tb\nD\t0755\ta\n"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nF\t0644\t1\ta\nxF\t0644\t1\ta/b\ny"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::parse(b"R9TREE01\nF\t1000\t1\ta\nx"),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+    assert!(matches!(
+        SourceTree::new(vec![
+            TreeEntry::file("a", 0o644, b"x".to_vec()),
+            TreeEntry::file("a/b", 0o644, b"y".to_vec()),
+        ]),
+        Err(PkgStoreError::InvalidTreeArchive(_))
+    ));
+}
+
+#[test]
+fn source_tree_mounts_cover_every_source_package() {
+    for record in r9_pkgstore::catalog()
+        .iter()
+        .filter(|record| record.allowed_layers.contains(&"source"))
+    {
+        let path = source_tree_guest_path(record.name)
+            .unwrap_or_else(|| panic!("no guest path for {}", record.name));
+        assert!(path.starts_with('/'), "{path}");
+    }
+    assert_eq!(source_tree_guest_path("r9-fonts"), Some("/lib/font"));
+    assert_eq!(source_tree_guest_path("r9-nerd-fonts"), Some("/lib/font/ttf"));
+    assert_eq!(source_tree_guest_path("r9-wallpapers"), Some("/lib/wallpaper"));
+    assert_eq!(source_tree_guest_path("r9-src"), Some("/sys/src/r9"));
+    assert_eq!(source_tree_guest_path("libstd-r9-src"), Some("/sys/src/libstd_r9"));
+    assert_eq!(source_tree_guest_path("r9-man"), Some("/sys/man"));
+    assert_eq!(source_tree_guest_path("migd"), None);
+}
+
+#[test]
+fn source_tree_resolution_pins_score_tree_root_manifest_and_gc_roots() {
+    for (arch_name, pkg_arch) in [("x86_64", PkgArch::Amd64), ("aarch64", PkgArch::Arm64)] {
+        let tree = SourceTree::new(vec![
+            TreeEntry::dir("bit", 0o755),
+            TreeEntry::file("bit/MAP", 0o644, b"map".to_vec()),
+        ])
+        .unwrap();
+        let bytes = tree.encode();
+        let tree_score = decode_hex32(&blake3_hex(&bytes)).unwrap();
+        let record = PkgRecord::new(
+            "r9-fonts",
+            "0.0.0",
+            pkg_arch,
+            tree_score,
+            "source",
+            Vec::new(),
+            blake3_hex(&bytes),
+        );
+        let boot = PkgRecord::new(
+            "boot",
+            "1.0.0",
+            pkg_arch,
+            score(0x22),
+            "initrd",
+            vec!["/<objtype>/bin/boot".to_owned()],
+            "",
+        );
+        let index = PkgIndex::new(pkg_arch, 1, vec![record, boot])
+            .expect("source index")
+            .signed(&SEED)
+            .unwrap();
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/configuration.nix",
+            format!(
+                r#"
+                {{ ... }}:
+                {{
+                  networking = {{ sysname = "pkg01"; domain = "acme.r9"; }};
+                  mesh.authority = {{
+                    enable = true;
+                    mode = "standalone";
+                    rootCaPub = "{}";
+                  }};
+                  boot.initrd.packages = [ "boot" ];
+                  environment.systemPackages = [ ];
+                  environment.sourceTrees = [ "r9-fonts" ];
+                  programs.git.enable = false;
+                  services.cpu.migration.enable = false;
+                  system.stateVersion = "2026.12";
+                }}
+                "#,
+                encode_hex(&public_key_from_seed(&SEED))
+            ),
+        );
+        let spec = evaluate_node_config(&loader, "/cfg/r9/configuration.nix", arch_name)
+            .expect("config")
+            .spec;
+        let resolved = resolve_generation_packages(&spec, &index).expect("resolve source");
+        assert_eq!(resolved.source.len(), 1);
+        assert_eq!(resolved.package_count(), 2);
+        assert_eq!(resolved.source[0].tree_root, blake3_hex(&bytes));
+        assert!(resolved.pkg_manifest.contains(&format!(
+            "source\tr9-fonts\t0.0.0\t{}\t\t{}\n",
+            blake3_hex(&bytes),
+            blake3_hex(&bytes)
+        )));
+        assert!(resolved.gc_roots.contains(&blake3_hex(&bytes)));
+        assert!(resolved.pkgs_lock_text().contains(&format!(
+            "r9-fonts 0.0.0 {}",
+            blake3_hex(&bytes)
+        )));
+    }
+}
+
+#[test]
+fn source_packages_require_a_real_tree_root_matching_the_blob() {
+    for arch in [PkgArch::Amd64, PkgArch::Arm64] {
+        let record = PkgRecord::new(
+            "r9-fonts",
+            "0.0.0",
+            arch,
+            score(0x55),
+            "source",
+            Vec::new(),
+            "",
+        );
+        assert!(matches!(
+            PkgIndex::new(arch, 1, vec![record]),
+            Err(PkgStoreError::InvalidTreeRoot(_))
+        ));
+
+        let record = PkgRecord::new(
+            "r9-fonts",
+            "0.0.0",
+            arch,
+            score(0x55),
+            "source",
+            Vec::new(),
+            encode_hex(&score(0x66)),
+        );
+        assert!(matches!(
+            PkgIndex::new(arch, 1, vec![record]),
+            Err(PkgStoreError::InvalidEntry(_))
+        ));
+
+        let record = PkgRecord::new(
+            "r9-fonts",
+            "0.0.0",
+            arch,
+            score(0x55),
+            "source",
+            vec!["/lib/font".to_owned()],
+            encode_hex(&score(0x55)),
+        );
+        assert!(matches!(
+            PkgIndex::new(arch, 1, vec![record]),
+            Err(PkgStoreError::InvalidEntry(_))
+        ));
+
+        let record = PkgRecord::new(
+            "r9-fonts",
+            "0.0.0",
+            arch,
+            score(0x55),
+            "source",
+            Vec::new(),
+            encode_hex(&score(0x55)),
+        );
+        let index = PkgIndex::new(arch, 1, vec![record])
+            .expect("valid source record")
+            .signed(&SEED)
+            .unwrap();
+        let parsed =
+            PkgIndex::parse_and_verify(&index.encode().unwrap(), &public_key_from_seed(&SEED))
+                .expect("round-trip source record");
+        let source = parsed.find("r9-fonts").unwrap();
+        assert_eq!(source.tree_root, encode_hex(&score(0x55)));
+        assert_eq!(source.venti_score, score(0x55));
+    }
 }

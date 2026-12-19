@@ -20,6 +20,7 @@ pub enum PkgStoreError {
     UnknownArch(String),
     InvalidScore(String),
     InvalidTreeRoot(String),
+    InvalidTreeArchive(String),
     DuplicatePackage(String),
     InvalidEntry(String),
     InvalidFormat(String),
@@ -37,6 +38,7 @@ impl fmt::Display for PkgStoreError {
             Self::UnknownArch(arch) => write!(f, "unknown package index arch '{arch}'"),
             Self::InvalidScore(score) => write!(f, "invalid 64-hex Venti score '{score}'"),
             Self::InvalidTreeRoot(root) => write!(f, "invalid 64-hex tree root '{root}'"),
+            Self::InvalidTreeArchive(message) => write!(f, "invalid source tree archive: {message}"),
             Self::DuplicatePackage(name) => write!(f, "duplicate package name '{name}'"),
             Self::InvalidEntry(message) => write!(f, "invalid package entry: {message}"),
             Self::InvalidFormat(message) => write!(f, "invalid package index: {message}"),
@@ -109,6 +111,203 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
 
 pub fn public_key_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     DalekEd25519.pubkey_from_seed(seed)
+}
+
+/// Guest roots for the catalog's source-layer packages.
+pub const SOURCE_TREE_MOUNTS: &[(&str, &str)] = &[
+    ("r9-fonts", "/lib/font"),
+    ("r9-nerd-fonts", "/lib/font/ttf"),
+    ("r9-wallpapers", "/lib/wallpaper"),
+    ("r9-man", "/sys/man"),
+    ("r9-src", "/sys/src/r9"),
+    ("libstd-r9-src", "/sys/src/libstd_r9"),
+];
+
+pub fn source_tree_guest_path(name: &str) -> Option<&'static str> {
+    SOURCE_TREE_MOUNTS
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, path)| *path)
+}
+
+/// Canonical archive magic for a Venti-backed source tree (`R9TREE01`).
+pub const SOURCE_TREE_MAGIC: &[u8] = b"R9TREE01\n";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TreeKind {
+    Dir,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub path: String,
+    pub kind: TreeKind,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+impl TreeEntry {
+    pub fn dir(path: impl Into<String>, mode: u32) -> Self {
+        Self { path: path.into(), kind: TreeKind::Dir, mode, data: Vec::new() }
+    }
+
+    pub fn file(path: impl Into<String>, mode: u32, data: impl Into<Vec<u8>>) -> Self {
+        Self { path: path.into(), kind: TreeKind::File, mode, data: data.into() }
+    }
+}
+
+/// A deterministic content-addressed source tree archive. Entries are sorted
+/// by path bytes; directory entries carry no data and file entries are
+/// length-prefixed with exact canonical headers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceTree {
+    entries: Vec<TreeEntry>,
+}
+
+impl SourceTree {
+    pub fn new(mut entries: Vec<TreeEntry>) -> Result<Self, PkgStoreError> {
+        entries.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        validate_tree_entries(&entries)?;
+        Ok(Self { entries })
+    }
+
+    pub fn empty() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub fn entries(&self) -> &[TreeEntry] {
+        &self.entries
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SOURCE_TREE_MAGIC);
+        for entry in &self.entries {
+            match entry.kind {
+                TreeKind::Dir => out.extend_from_slice(
+                    format!("D\t{:04o}\t{}\n", entry.mode, entry.path).as_bytes(),
+                ),
+                TreeKind::File => {
+                    out.extend_from_slice(
+                        format!(
+                            "F\t{:04o}\t{}\t{}\n",
+                            entry.mode,
+                            entry.data.len(),
+                            entry.path
+                        )
+                        .as_bytes(),
+                    );
+                    out.extend_from_slice(&entry.data);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn root_hex(&self) -> String {
+        blake3_hex(&self.encode())
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, PkgStoreError> {
+        let bad = |message: &str| PkgStoreError::InvalidTreeArchive(message.to_owned());
+        if !bytes.starts_with(SOURCE_TREE_MAGIC) {
+            return Err(bad("bad R9TREE01 magic"));
+        }
+        let mut cursor = SOURCE_TREE_MAGIC.len();
+        let mut entries = Vec::new();
+        while cursor < bytes.len() {
+            let relative_end = bytes[cursor..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .ok_or_else(|| bad("unterminated entry header"))?;
+            let line_end = cursor + relative_end;
+            let line = std::str::from_utf8(&bytes[cursor..line_end])
+                .map_err(|_| bad("entry header is not UTF-8"))?;
+            let fields: Vec<&str> = line.split('\t').collect();
+            let (kind, mode_text, size_text, path) = match fields.as_slice() {
+                ["D", mode, path] => (TreeKind::Dir, *mode, None, *path),
+                ["F", mode, size, path] => (TreeKind::File, *mode, Some(*size), *path),
+                _ => return Err(bad("malformed entry header")),
+            };
+            if mode_text.len() != 4
+                || !mode_text.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+            {
+                return Err(bad("entry mode is not four octal digits"));
+            }
+            let mode = u32::from_str_radix(mode_text, 8)
+                .map_err(|_| bad("entry mode is not four octal digits"))?;
+            cursor = line_end + 1;
+            let data = if let Some(size_text) = size_text {
+                if size_text.is_empty()
+                    || !size_text.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err(bad("entry size is not a decimal integer"));
+                }
+                let size: usize =
+                    size_text.parse().map_err(|_| bad("entry size overflows"))?;
+                if size.to_string() != size_text {
+                    return Err(bad("entry size is not canonical"));
+                }
+                let end = cursor
+                    .checked_add(size)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| bad("entry data is truncated"))?;
+                let data = bytes[cursor..end].to_vec();
+                cursor = end;
+                data
+            } else {
+                Vec::new()
+            };
+            entries.push(TreeEntry { path: path.to_owned(), kind, mode, data });
+        }
+        validate_tree_entries(&entries)?;
+        Ok(Self { entries })
+    }
+}
+
+fn validate_tree_entries(entries: &[TreeEntry]) -> Result<(), PkgStoreError> {
+    let bad = |message: String| PkgStoreError::InvalidTreeArchive(message);
+    let mut previous: Option<&str> = None;
+    let mut files = BTreeSet::new();
+    for entry in entries {
+        if entry.path.is_empty()
+            || entry.path.starts_with('/')
+            || entry.path.ends_with('/')
+            || entry.path.chars().any(char::is_control)
+        {
+            return Err(bad(format!("invalid tree path '{}'", entry.path)));
+        }
+        if entry.path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+            return Err(bad(format!("invalid tree path '{}'", entry.path)));
+        }
+        if entry.mode & !0o777 != 0 {
+            return Err(bad(format!("invalid mode {:o} for '{}'", entry.mode, entry.path)));
+        }
+        if entry.kind == TreeKind::Dir && !entry.data.is_empty() {
+            return Err(bad(format!("directory '{}' carries file data", entry.path)));
+        }
+        if let Some(prev) = previous {
+            if prev.as_bytes() >= entry.path.as_bytes() {
+                return Err(bad("tree entries are not sorted canonically".to_owned()));
+            }
+        }
+        previous = Some(&entry.path);
+        if entry.kind == TreeKind::File {
+            files.insert(entry.path.as_str());
+        }
+    }
+    for entry in entries {
+        for (index, _) in entry.path.match_indices('/') {
+            if files.contains(&entry.path[..index]) {
+                return Err(bad(format!(
+                    "tree path '{}' descends from a file entry",
+                    entry.path
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,9 +530,30 @@ fn validate_record(record: &PkgRecord) -> Result<(), PkgStoreError> {
             record.layer, record.name
         )));
     }
-    if !record.tree_root.is_empty() {
-        parse_score(&record.tree_root)
-            .map_err(|_| PkgStoreError::InvalidTreeRoot(record.tree_root.clone()))?;
+    let tree_root = if record.tree_root.is_empty() {
+        None
+    } else {
+        Some(
+            parse_score(&record.tree_root)
+                .map_err(|_| PkgStoreError::InvalidTreeRoot(record.tree_root.clone()))?,
+        )
+    };
+    if record.layer == "source" {
+        let Some(root) = tree_root else {
+            return Err(PkgStoreError::InvalidTreeRoot(record.tree_root.clone()));
+        };
+        if root != record.venti_score {
+            return Err(PkgStoreError::InvalidEntry(format!(
+                "source package '{}' tree_root does not match its venti score",
+                record.name
+            )));
+        }
+        if !record.bins.is_empty() {
+            return Err(PkgStoreError::InvalidEntry(format!(
+                "source package '{}' must not declare bins",
+                record.name
+            )));
+        }
     }
     for bin in &record.bins {
         if bin.is_empty() || bin.chars().any(|c| c == ',' || c.is_whitespace() || c == '\t') {
