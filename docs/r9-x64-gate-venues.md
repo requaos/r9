@@ -63,6 +63,8 @@ Every gate takes `R9_ACCEL=kvm|tcg` (default `kvm`), `R9_CPU` (default `host` un
 
 For native KVM and native TCG durations, see [H16 results](#h16-results-2026-12-16). A passing native smoke run takes about 7 minutes under KVM and about 6.5 under TCG. A failing stage adds its 600 s timeout.
 
+The `smoke-x64` row and the two figures above describe the retired script. Since 2026-12-20 the app runs two `r9-vm` configurations on Fossil roots — see [LB-4 Step 1](#lb-4-step-1--the-x86_64-smoke-on-the-common-base-2026-12-20); a KVM run is about half a minute once the tree is built. The row is rewritten at the wave's close.
+
 Typical runs:
 
 ```sh
@@ -246,3 +248,37 @@ on `main` in the plan (`de359b83`, D-17), unchanged by LB-3. The images for
 this run were staged by the host-native `xtask image` and supplied through
 the app's `R9_ROOT` to avoid repeating the legacy Rosetta image bake; captures
 `target/gates/launch-base/lb3/final-x64/smoke/smoke-r9{,-cpu}.log`.
+
+## LB-4 Step 1 — the x86_64 smoke on the common base (2026-12-20)
+
+`boot-r9-smoke-x64` (and its `-release` form; `-smp1` and `-avx2-tcg` are environment forms of it) now runs two `r9-vm` configurations, each on its own Fossil root: `gates/nix/smoke-x64-chain.nix` (the chain leg — the chain manifest's tree, the terminal service, `bootstrap = false`) and `gates/nix/smoke-x64-cpu.nix` (the cpu leg — the cpu manifest's tree, `bootstrap = true`, the hostfwd on 17010 as a second netdev). `mkSmokeX64App` in `flake.nix` runs them in that order and prints the retired driver's composite line, `smoke-r9-x64: ALL STAGES PASS — chain leg: …; cpu-chain leg: …`. `nix/gates/smoke-r9-x64.sh` and `gates/x86_64/smoke-r9.expect` are gone. `R9_ACCEL`, `R9_CPU` and `R9_SMP` still select the venue (r9-vm reads them) and `R9_GATE_OUT` still names the capture root; the CI jobs' commands did not change. The cpu leg's `MODSTASHMAX` panic — the cause of the three red `gates` jobs since `2a8e45e3` — is gone with the module stash it overflowed: each image is realized on its Fossil root.
+
+Host: the x86_64 KVM host (i7-1260P, 16 logical CPUs, `/dev/kvm`), the committed tree `ddbf476d` (fast-forwarded onto `main` unchanged). Each run was on a fresh root. Wall clocks are the whole app, Nix's build of anything not yet cached included.
+
+| Form | Accel | Green runs | App wall clock | Boot 1 wall clock, chain leg / cpu leg |
+|---|---|---|---|---|
+| `boot-r9-smoke-x64` | KVM (`R9_ACCEL=kvm`) | 2 | 207 s (the tree's rebuild included), 36 s | 13 s / 12 s, then 13 s / 11 s |
+| `boot-r9-smoke-x64` | TCG (the default) | 2 | 165 s, 161 s | 75 s / 81 s, then 78 s / 75 s |
+| `boot-r9-smoke-x64-release` | TCG | 1 | 184 s | 58 s / 63 s |
+| `boot-r9-smoke-x64-release` | KVM | 1 | 27 s | 10 s / 9 s |
+| `-smp1` (`R9_SMP=1`) | TCG | 1 | 183 s | 79 s / 96 s |
+| `-avx2-tcg` (`R9_CPU=qemu64,+avx,+avx2,+xsave,+xsaveopt`) | TCG | 1 | 160 s | 75 s / 77 s |
+
+Every run exited 0 with the composite pass line and 30 `smoke-r9-x64: stage ok` lines — 28 for `-smp1`, whose two legs print no `smp-online` line. Against the retired script's figures above (about 7 minutes under KVM, 6.5 under TCG) a KVM run is now about half a minute once the tree is built.
+
+**Capture parity** (a binary-safe normalizer — numbers, addresses and digests normalized — since the host's `grep` chokes on NUL bytes and a shell comparer had printed `0 / 0`): the chain leg keeps 194 of the retired driver's lines and prints 214; its six old-only lines are the venue's own (the paqfs line, two no-disk lines, SeaBIOS's probe text, the `ls -l` owner now `glenda`, ps's paqfs line) and 26 are new. The cpu leg's six old-only lines include the two `MODSTASHMAX` panic lines; 49 are new. The printed stage names fell from 53 to 43: the prompt sub-stages are the prelude's `run` now, and `paqfs` became `root`.
+
+**Checks that changed — recorded, none dropped silently:**
+
+- The default accelerator is the venue's, `tcg` (the retired app's was KVM); `R9_ACCEL=kvm` selects KVM as before.
+- `KERNDATE` is not read: the launch base's image builder stamps its own.
+- The prelude's `match_max` is 262144 (the retired driver set 1048576).
+- The cpu leg forwards 17010 only; the old argv carried a second forward on 5670 that nothing used.
+- The bootconf seed line is re-keyed to `init=/rc/bin/r9-bootstrap -c`.
+- The cpu leg prints `/bin/factotum: '/bin/factotum' file does not exist` — the launch base's cpurc names a binary the cpu tree does not stage; benign for the ladder, a wart in the fixture — and `cpusrv: no mesh_ca key …`.
+- A bare `panic` on the wire fails the leg at once (`fail_on {panic}` in both tails). The retired driver's `expect_before` net never caught the `MODSTASHMAX` panic, so every old red rode the 600 s stage timeout.
+- Captures live under `R9_GATE_OUT` (default `target/gates/smoke-r9-x64`, `…-release` for the release form), one directory per series (`smoke-r9-x64`, `smoke-r9-x64-cpu`).
+
+**Not done:** the rest of the wave (steps 2–8); this document's closing rewrite — the `smoke-x64` row above still describes the retired script until then; `gates/x86_64/smp-stress.expect:5` and `gates/x86_64/tier1-r9.expect:9,13` still name the deleted `smoke-r9.expect` in comments (their machinery was copied from it; history, not calls); the three CI jobs first ran on the pushed tip at this landing — that run, not this table, is their CI record.
+
+Logs (the x86_64 host alone): `target/gates/launch-base/lb4-s1/wave2/` (`summary.txt`, one directory per run, `tools/parity.py`), the retired app's red on the untouched tree at `target/gates/launch-base/lb4-s1/red-run-old-app.log`, and the implementer's `REPORT.md` beside it.
