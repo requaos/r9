@@ -1,0 +1,169 @@
+# gates/x86_64/smoke-x64-cpu.tail — the x86_64 smoke gate's CPU leg's tail
+# (LB-4 Step 1): what the retired gates/x86_64/smoke-r9.expect kept of the
+# cpu-chain leg once the prelude (nix/launch/prelude.expect) does what
+# every boot does.
+#
+# The boot stages the prelude owns: banner (its stage), the Fossil root
+# (`fossil...`, `paqfs...` appearing FAILS — the wave's design), and
+# `version...`.  The boot string names /rc/bin/r9-bootstrap -c, so the
+# prelude stages the activation's line (`r9-system: ready gen-0001`).
+# This tail stages, in the retired driver's order, what runs before it —
+# the cpurc ladder's markers (the node's activation script prints each
+# only after its leg's own check passed: ETHER-OK → FACTOTUM-OK →
+# CPUSRV-LISTEN → DONE) — and after it the hostfwd observation and the
+# post-cpurc prompt.  tail_capture is the retired driver's cpu
+# whole-capture post-passes: zero cpurc: FAIL, zero panic, zero desktop
+# font-line markers (DESK-02), the bootconf seed line, cpurc: DONE and
+# cpusrv's listener line present, plus the fpu-format marker (moved here
+# because the prelude's common stages consume it where it streams).
+#
+# Every stage keeps its retired name; the smoke's own line shape
+# (`smoke-r9-x64: stage ok — <name>`) is printed so nix/gates/
+# x64-venue-sig.py keeps parsing the app's log unchanged.
+
+# A cpurc leg's own failure marker, everywhere — the ladder names its
+# failing legs on the wire; waiting the full timeout for the absent OK
+# marker would only hide them (the retired driver's expect_before rule).
+fail_on {cpurc: FAIL}
+
+proc smoke_ok {name} {
+	puts stderr "smoke-r9-x64: stage ok — $name"
+}
+
+proc smk_fail {name why} {
+	puts stderr "smoke-r9-x64: FAIL ($name) — $why"
+	fail $name $why
+}
+
+# The fpu-format expectation, derived from the plan's CPU model exactly as
+# the retired driver derived it from R9_CPU.
+proc fpu_want {} {
+	global plan
+	set cpu $plan(cpu)
+	if {[string match "*xsave*" $cpu]} {
+		if {[string match "*xsaveopt*" $cpu]} {
+			set want "fpu: format=xsaveopt"
+		} else {
+			set want "fpu: format=xsave"
+		}
+		if {[string match "*avx2*" $cpu]} {
+			append want " avx2=on"
+		} else {
+			append want " avx2=off"
+		}
+	} elseif {$cpu eq "qemu64"} {
+		set want "fpu: format=fxsave avx2=off"
+	} else {
+		set want ""
+	}
+	return $want
+}
+
+# The cpurc ladder, in EMISSION order — the ordered stages ARE the order
+# assertion; each marker prints from the activation script only after its
+# leg's own verification passed.
+proc tail_activation {boot} {
+	stage cpu-ether-ok       {cpurc: ETHER-OK}
+	stage cpu-factotum-ok    {cpurc: FACTOTUM-OK}
+	stage cpu-cpusrv-listen  {cpurc: CPUSRV-LISTEN}
+	stage cpu-ladder-done    {cpurc: DONE}
+}
+
+# --- the hostfwd listener observation (the retired driver's chassis) ----
+proc host_listeners {} {
+	if {![catch {exec ss -tln} out]} { return $out }
+	if {![catch {exec netstat -tln} out]} { return $out }
+	return ""
+}
+
+proc hostfwd_stage {port} {
+	set listeners [host_listeners]
+	if {$listeners eq ""} {
+		smk_fail "hostfwd-$port-listening" "no host listening-table tool produced output (ss/netstat both missing?)"
+	}
+	if {![regexp "127\\.0\\.0\\.1:${port}( |\$)" $listeners]} {
+		smk_fail "hostfwd-$port-listening" "no 127.0.0.1:$port loopback entry in the host listening table (the slirp hostfwd bind is missing)"
+	}
+	smoke_ok "hostfwd-$port-listening (127.0.0.1:$port present in the host listening table)"
+}
+
+proc tail_main {boot} {
+	# the cpu hostfwd observed host-side (qemu's eager bind aborted the
+	# spawn had it failed)
+	hostfwd_stage 17010
+	# the post-cpurc prompt — init's own rc rounds after cpurc returned
+	fresh_prompt cpu-prompt
+}
+
+# The whole-capture checks, in the retired driver's order.
+proc tail_capture {whole boot} {
+	global plan
+	if {[string first "cpurc: FAIL" $whole] >= 0} {
+		smk_fail "whole-capture" "cpurc: FAIL present in the capture — a leg failed"
+	}
+	smoke_ok "cpu post-pass ok — zero cpurc: FAIL in the capture"
+	if {[string first "panic" $whole] >= 0} {
+		smk_fail "whole-capture" "a panic marker is present in the capture"
+	}
+	smoke_ok "cpu post-pass ok — zero panic markers in the capture"
+	set font_hits [regexp -all {latin1\.8\.font} $whole]
+	if {$font_hits != 0} {
+		smk_fail "whole-capture" "DESK-02 VIOLATED — the desktop font-line marker appears $font_hits time(s) in the capture (the desktop must start ONLY in-session)"
+	}
+	smoke_ok "cpu post-pass ok — zero desktop font-line markers (DESK-02: the desktop is provably absent from boot)"
+
+	# The bootconf seed line: the retired leg's append seam
+	# (`devenv: bootconf init=/amd64/init -c`) is now the launch base's
+	# bootstrap pair — the seed reached the env group with the words the
+	# boot string carries.  It streams between the banner and the root
+	# mount, as the retired driver staged it.
+	if {[string first "devenv: bootconf" $whole] < 0
+		|| [string first "init=/rc/bin/r9-bootstrap -c" $whole] < 0} {
+		smk_fail "whole-capture" "the bootconf seed line is absent from the capture (the boot string's bootstrap pair never reached the seed)"
+	}
+	set at_bc [string first "devenv: bootconf" $whole]
+	set at_banner [string first "r9 from the Internet" $whole]
+	set at_root [string first "fossil..." $whole]
+	if {$at_bc < 0 || $at_banner < 0 || $at_root < 0 || $at_bc < $at_banner || $at_bc > $at_root} {
+		smk_fail "whole-capture" "the bootconf line is not between the banner and the root mount"
+	}
+	if {[string first "cpurc: DONE" $whole] < 0} {
+		smk_fail "whole-capture" "cpurc: DONE absent from the capture (an earned green went unobserved)"
+	}
+	if {[string first "cpusrv: listening on 0.0.0.0:17010" $whole] < 0} {
+		smk_fail "whole-capture" "cpusrv's listener line is absent from the capture (the ladder announced 17010 but cpusrv never said so)"
+	}
+	smoke_ok "cpu post-pass ok — the bootconf line, cpusrv's listener line and DONE present whole-capture"
+
+	# the fpu-format marker (MEM-18): the derived expectation, positioned
+	# between the banner and the bootconf line, as the retired driver
+	# staged it.
+	set want [fpu_want]
+	if {$want ne ""} {
+		if {[string first $want $whole] < 0} {
+			smk_fail "whole-capture" "no '$want' line in the capture (the boot's fpu format is not the CPU model's)"
+		}
+	} else {
+		if {![regexp {fpu: format=(fxsave|xsave|xsaveopt) avx2=(on|off)} $whole]} {
+			smk_fail "whole-capture" "no well-formed fpu-format line in the capture"
+		}
+	}
+	set at_fpu [string first "fpu: format=" $whole]
+	if {$at_fpu < 0 || $at_banner < 0 || $at_fpu < $at_banner || $at_fpu > $at_bc} {
+		smk_fail "whole-capture" "the fpu-format line is not between the banner and the bootconf line"
+	}
+	smoke_ok "cpu post-pass ok — fpu-format (the CPU model's format, between the banner and the bootconf line)"
+
+	# the SMP bring-up marker when the venue runs two processors.
+	set smp 2
+	set at [lsearch -exact $plan(qemu) "-smp"]
+	if {$at >= 0 && $at + 1 < [llength $plan(qemu)]} {
+		set smp [lindex $plan(qemu) [expr {$at + 1}]]
+	}
+	if {$smp >= 2} {
+		if {[string first "smp: cpu 1 online" $whole] < 0} {
+			smk_fail "whole-capture" "no 'smp: cpu 1 online' in the capture"
+		}
+		smoke_ok "cpu post-pass ok — smp-online"
+	}
+}

@@ -1,0 +1,312 @@
+# gates/x86_64/smoke-x64-chain.tail — the x86_64 smoke gate's CHAIN leg's
+# tail (LB-4 Step 1): what the retired gates/x86_64/smoke-r9.expect kept
+# once the prelude (nix/launch/prelude.expect) does what every boot does.
+#
+# The boot stages the prelude owns: banner (its stage), the Fossil root
+# (`fossil...`, and `paqfs...` appearing FAILS — the wave's design), and
+# `version...`.  This tail stages `ready` (the gate boots with
+# bootstrap = false, so the prelude leaves the activation's line to the
+# series), then walks the retired driver's legs in its order — echo (typed
+# + answered), echo -n flush, empty-line safety, ls /bin subset, ls -l
+# /bin/rc, clitest's bind and mount legs, ps, cat /lib/namespace, cat
+# missing-file message and its $status, #c/sysname unset/written/read
+# back, DEL safety, rc's -c and rcmain legs, and init's restart — and
+# reads the whole capture: pid-warning-absent, sysname-boot-line-absent,
+# nic-bind, and the fpu-format / smp-online markers (moved here because
+# the prelude's common stages consume them where they stream).
+#
+# Every stage keeps its retired name; the smoke's own line shape
+# (`smoke-r9-x64: stage ok — <name>`) is printed so nix/gates/
+# x64-venue-sig.py keeps parsing the app's log unchanged.
+
+# The checks' own fast-fail vocabulary, as the retired driver's
+# expect_before carried it: clitest absent from the image, or a named
+# clitest check failure — fail at once instead of riding the timeout.
+fail_on {can't exec: '/bin/clitest'}
+fail_on {clitest: FAIL [a-z-]+: }
+
+# The smoke's own ok line, the retired driver's shape.
+proc smoke_ok {name} {
+	puts stderr "smoke-r9-x64: stage ok — $name"
+}
+
+# Fail with the retired driver's line shape first, then the prelude's.
+proc smk_fail {name why} {
+	puts stderr "smoke-r9-x64: FAIL ($name) — $why"
+	fail $name $why
+}
+
+# The fpu-format expectation, derived from the plan's CPU model exactly as
+# the retired driver derived it from R9_CPU: an XSAVE-carrying explicit TCG
+# model boots the xsaveopt path (avx2 per the model), a bare qemu64 keeps
+# the fxsave fallback, -cpu host asserts only a well-formed line (the
+# host's CPUID varies).
+proc fpu_want {} {
+	global plan
+	set cpu $plan(cpu)
+	if {[string match "*xsave*" $cpu]} {
+		if {[string match "*xsaveopt*" $cpu]} {
+			set want "fpu: format=xsaveopt"
+		} else {
+			set want "fpu: format=xsave"
+		}
+		if {[string match "*avx2*" $cpu]} {
+			append want " avx2=on"
+		} else {
+			append want " avx2=off"
+		}
+	} elseif {$cpu eq "qemu64"} {
+		set want "fpu: format=fxsave avx2=off"
+	} else {
+		set want ""
+	}
+	return $want
+}
+
+# The venue's processor count, out of the plan's QEMU argv (-smp).
+proc smp_count {} {
+	global plan
+	set smp 2
+	set at [lsearch -exact $plan(qemu) "-smp"]
+	if {$at >= 0 && $at + 1 < [llength $plan(qemu)]} {
+		set smp [lindex $plan(qemu) [expr {$at + 1}]]
+	}
+	return $smp
+}
+
+# strip everything through the first newline (the echoed command line) —
+# the wire carries the cooked echo of every typed command before its
+# output; never presence-match the echo instead of the output.
+proc strip_echoed_line {capture} {
+	set nl [string first "\n" $capture]
+	if {$nl < 0} { return $capture }
+	string range $capture [expr {$nl + 1}] end
+}
+
+# A command whose output the tail judges from the wire buffer (the sweep
+# legs): type it, wait for its echo, then its prompt, and return the
+# captured window — expect sets expect_out in the frame that called it, so
+# this proc is its own and declares the array global.
+proc run_buf {name line} {
+	global expect_out noise
+	cmd $line
+	set esc $line
+	regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+	expect {
+		-re "% $noise$esc\r*\n" { }
+		-re [bad] { smk_fail $name "a kernel panic or a check failure before the command echo" }
+		eof     { smk_fail $name "qemu exited early" }
+		timeout { smk_fail $name "timed out waiting for the command echo" }
+	}
+	expect {
+		-re {(?=% )} { }
+		-re [bad] { smk_fail $name "a check failure before the prompt" }
+		eof     { smk_fail $name "qemu exited early" }
+		timeout { smk_fail $name "timed out waiting for the prompt" }
+	}
+	return $expect_out(buffer)
+}
+
+# The #c/sysname legs' marker: the ok pattern, with the retired driver's
+# negative arms — a namec error or a can't-open fails this stage at once
+# instead of riding the timeout.
+proc sysname_marker {name ok} {
+	global expect_out
+	expect {
+		-re $ok { smoke_ok $name }
+		-re {namec: [^\r\n]*|can't open [^\r\n]*} {
+			smk_fail $name "$expect_out(0,string)"
+		}
+		-re [bad] { smk_fail $name "a kernel panic or a check failure in the command's output" }
+		eof     { smk_fail $name "qemu exited early" }
+		timeout { smk_fail $name "timed out" }
+	}
+	expect {
+		-re {% } {}
+		-re [bad] { smk_fail $name "a check failure before the prompt" }
+		eof     { smk_fail $name "qemu exited early" }
+		timeout { smk_fail $name "timed out waiting for a prompt after $name" }
+	}
+}
+
+proc tail_main {boot} {
+	# The activation's line: termrc's boot-activate realized gen-0001 on
+	# the host, so its verdict is the boot's last before the shell.
+	stage ready {r9-system: ready gen-[0-9]{4}\r*\n}
+	fresh_prompt prompt
+
+	# 2. the echo round-trip: typed input is READ, cooked, ECHOED,
+	#    answered — the marker occurs twice (the typed echo, then the
+	#    echo builtin's output); the prelude's run waits for the echo,
+	#    then the output, then the prompt.
+	run echo-roundtrip {echo r9x64shell7} {r9x64shell7}
+	smoke_ok {echo-echoed}
+	smoke_ok {echo-response}
+	smoke_ok {echo-prompt}
+
+	# 2c. the echo -n flush: the Rust echo writes and flushes before
+	#     exit, so a line with no trailing newline survives `echo -n`.
+	#     The typed line joins the tokens with rc's `^` and so never
+	#     contains their concatenation; the marker is the output alone.
+	run echo-n-flush {echo -n r9echo1^r9echo2; echo} {r9echo1r9echo2}
+	smoke_ok {echo -n flush (the two words on one line)}
+
+	# 2b. EMPTY-LINE safety: a bare newline at the prompt returns a
+	#     fresh prompt, and the marker anchor survives it.
+	fresh_prompt emptyline-prompt
+
+	# 3a. ls /bin — the sweep binaries are present; five word-anchored
+	#     presence assertions over the command's own output.
+	set lsout [strip_echoed_line [run_buf ls-bin {ls /bin}]]
+	foreach bin {rc ls cat echo ps} {
+		if {![regexp "\\m$bin\\M" $lsout]} {
+			smk_fail "ls /bin" "missing '$bin'"
+		}
+	}
+	smoke_ok {ls /bin subset (rc ls cat echo ps present)}
+
+	# 3a-bis. ls -l /bin/rc — the Rust ls's long format: the donor's
+	#     mode string, then the name (the echo consumed one `bin/rc`
+	#     occurrence; the output line carries the second).
+	run ls-long {ls -l /bin/rc} {{-rwxr-xr-x} {bin/rc}}
+	smoke_ok {ls -l /bin/rc (the donor's mode string and name)}
+
+	# 3a-ter. clitest's bind and mount legs: the exact verdict line with
+	#     its count, so a check that did not run cannot pass unseen.
+	run clitest {clitest} {clitest: PASS 16 checks}
+	smoke_ok {clitest bind and mount legs (sixteen checks in a private name space)}
+
+	# 3b. ps — one line per LIVE process: at least 3 lines matching the
+	#     pid-and-name shape, one of them rc.
+	set psout [strip_echoed_line [run_buf ps {ps}]]
+	set pslines [regexp -all -inline {glenda +\d+[^\n]*} $psout]
+	if {[llength $pslines] < 3} {
+		smk_fail "ps" "ps printed [llength $pslines] process lines (< 3)"
+	}
+	set rcfound 0
+	foreach l $pslines {
+		if {[regexp { rc$} [string trimright $l " \r"]]} { incr rcfound }
+	}
+	if {$rcfound < 1} {
+		smk_fail "ps" "ps output has no rc line"
+	}
+	smoke_ok "ps ([llength $pslines] process lines, rc present)"
+
+	# 3c. cat /lib/namespace — the shipped file's known line rides the
+	#     mounted tree's read path verbatim.
+	set catout [strip_echoed_line [run_buf cat-namespace {cat /lib/namespace}]]
+	if {![string match "*bind -c #e /env*" $catout]} {
+		smk_fail "cat /lib/namespace" "missing 'bind -c #e /env'"
+	}
+	smoke_ok {cat /lib/namespace (known line present)}
+
+	# 3c-bis. cat /no/such — the Rust cat's missing-file message, then
+	#     the message as $status (two commands, two markers).
+	run cat-missing-file {cat /no/such} {cat: can't open /no/such:}
+	run cat-missing-status {echo $status} {can't open /no/such:}
+	smoke_ok {cat missing-file status (the message is $status)}
+
+	# 3d. #c/sysname: unset, written, read back — each marker joined with
+	#     rc's `^` in the typed line, so the echo cannot satisfy it.
+	cmd {x=`{cat '#c/sysname'} && if(~ $#x 0) echo sysname-unset^-ok}
+	sysname_marker sysname-unset {sysname-unset-ok}
+	cmd {echo r9sysname > '#c/sysname' && echo sysname-written^-ok}
+	sysname_marker sysname-written {sysname-written-ok}
+	cmd {x=`{cat '#c/sysname'} && echo sysname-read^-^$x}
+	sysname_marker sysname-read {sysname-read-r9sysname}
+
+	# 4. DEL safety: a partial command with no newline, then DEL — rc's
+	#    Eintr path re-prompts (rc MUST be alive), and the partial line
+	#    did not corrupt the fresh command that follows.
+	send "fnord"
+	send "\x7f"
+	at_prompt del-reprompt
+	run del-answer {echo r9x64delok} {r9x64delok}
+	smoke_ok {del-echoed}
+	smoke_ok {del-answer}
+	smoke_ok {del-prompt}
+
+	# 4c. the shell's own proof: the swap is live — /bin/rc is the Rust
+	#     rc, proven where only a boot can.
+	run rc-export {x=ok} {}
+	run rc-cflag {/bin/rc -c 'echo rc-cflag-$x'} {rc-cflag-ok}
+	run rc-whatis-sigexit {whatis sigexit} {sigexit: not found}
+	run rc-whatis-prompt {whatis prompt} {{prompt=\('% ' '\t'\)}}
+	run rc-prompt-count {echo prompt-count $#prompt} {prompt-count 2}
+	smoke_ok {rc (/bin/rc -c runs rcmain's cflag branch; whatis sigexit's removal, its own $prompt and $#prompt)}
+
+	# 5. exit → init's for(;;) restart: a fresh prompt proves the
+	#    restart loop end-to-end.
+	cmd {exit}
+	expect {
+		-re {init: starting /bin/rc} { smoke_ok {restart-print} }
+		-re [bad] { smk_fail restart-print "a kernel panic or a check failure before the restart" }
+		eof     { smk_fail restart-print "qemu exited early" }
+		timeout { smk_fail restart-print "timed out waiting for the restart" }
+	}
+	at_prompt restart-prompt
+}
+
+# The whole-capture checks (the retired driver's post-passes, in its
+# order).  The fpu-format and smp-online markers moved here from ordered
+# stages: the prelude's common stages consume them where they stream, and
+# their retired ORDER (between the banner and version / userland) is kept
+# by position.
+proc tail_capture {whole boot} {
+	# 6. pid-warning-absent: #c/pid resolved getpid() all boot, so the
+	#    designed-degradation warning's pid-0 ctl path fragment is ABSENT.
+	if {[string match "*#p/0/ctl*" $whole]} {
+		smk_fail "whole-capture" "pid-0 ctl path present in the capture — getpid() regressed"
+	}
+	smoke_ok {pid-warning-absent (no #p/0/ctl in the capture)}
+
+	# 6b. sysname-boot-line-absent: `#c/sysname` is a file, so init's
+	#     read of it prints no can't-open.
+	if {[string match "*can't open #c/sysname*" $whole]} {
+		smk_fail "whole-capture" "`init: can't open #c/sysname' is in the capture — the file is missing"
+	}
+	smoke_ok {sysname-boot-line-absent (no `init: can't open #c/sysname` in the capture)}
+
+	# 7. nic-bind: the boot bound the always-on virtio-net NIC; the
+	#    driver's bind line PRESENT in the whole capture (presence only —
+	#    the network smoke is the net gate's).
+	if {![string match "*#l0: virtio: 1000Mbps: *" $whole]} {
+		smk_fail "whole-capture" "no '#l0: virtio: 1000Mbps: ' bind line in the capture (the boot did not bind the NIC)"
+	}
+	smoke_ok {nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)}
+
+	# 1a. fpu-format (MEM-18), the derived expectation; positioned where
+	#     the retired driver staged it — after the banner, before
+	#     version... .
+	set want [fpu_want]
+	if {$want ne ""} {
+		if {[string first $want $whole] < 0} {
+			smk_fail "whole-capture" "no '$want' line in the capture (the boot's fpu format is not the CPU model's)"
+		}
+	} else {
+		if {![regexp {fpu: format=(fxsave|xsave|xsaveopt) avx2=(on|off)} $whole]} {
+			smk_fail "whole-capture" "no well-formed fpu-format line in the capture"
+		}
+	}
+	set at_fpu [string first "fpu: format=" $whole]
+	set at_banner [string first "r9 from the Internet" $whole]
+	set at_version [string first "version..." $whole]
+	if {$at_fpu < 0 || $at_banner < 0 || $at_version < 0 || $at_fpu < $at_banner || $at_fpu > $at_version} {
+		smk_fail "whole-capture" "the fpu-format line is not between the banner and version..."
+	}
+	smoke_ok {fpu-format (the CPU model's format, between the banner and version)}
+
+	# 1b. the SMP bring-up marker when the venue runs two processors
+	#     (before userland starts, as the retired driver staged it).
+	if {[smp_count] >= 2} {
+		if {[string first "smp: cpu 1 online" $whole] < 0} {
+			smk_fail "whole-capture" "no 'smp: cpu 1 online' in the capture"
+		}
+		set at_smp [string first "smp: cpu 1 online" $whole]
+		set at_root [string first "fossil..." $whole]
+		if {$at_root >= 0 && $at_smp > $at_root} {
+			smk_fail "whole-capture" "'smp: cpu 1 online' is after the root mount (userland started before the secondary came online)"
+		}
+		smoke_ok {smp-online}
+	}
+}
