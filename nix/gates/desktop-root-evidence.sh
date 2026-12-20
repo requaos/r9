@@ -1689,10 +1689,10 @@ acme_case() {
 	fi
 	n=$(tr -d '\r' <"$SERIAL_LOG" | grep -a -c '9P2000' || true)
 	acme_check serial_no_9p "$([ "$n" = 0 ] && echo 1)" "$n line(s) with 9P2000 in serial.log"
-	meta acme_checks "$(grep -c '^acme_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^acme_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+	meta acme_checks "$(grep -a -c '^acme_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -a -c '^acme_check_.*=FAIL' "$RUN/meta.txt") FAIL"
 	local acme_pass acme_fail
-	acme_pass=$(grep -c '^acme_check_.*=PASS' "$RUN/meta.txt" || true)
-	acme_fail=$(grep -c '^acme_check_.*=FAIL' "$RUN/meta.txt" || true)
+	acme_pass=$(grep -a -c '^acme_check_.*=PASS' "$RUN/meta.txt" || true)
+	acme_fail=$(grep -a -c '^acme_check_.*=FAIL' "$RUN/meta.txt" || true)
 	if [ "$acme_fail" = 0 ] && [ "$acme_pass" -ge 19 ]; then
 		meta E_ACME_1 "PASS: acme_checks=$acme_pass PASS, $acme_fail FAIL"
 	else
@@ -1764,7 +1764,7 @@ samplumb_case() {
 	v=$(sp_val local_out "$f")
 	sp_check plumb local "$([ "$v" = r9ev-plumb-local ] && echo 1)" \
 		"plumb status='$(sp_val plumb_status "$f")'; rc -c wrote '${v}'"
-	meta plumb_checks "$(grep -c '^plumb_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^plumb_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+	meta plumb_checks "$(grep -a -c '^plumb_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -a -c '^plumb_check_.*=FAIL' "$RUN/meta.txt") FAIL"
 
 	# sam: a new window over the lower right, leaving the shell's strip uncovered.
 	ev samprep
@@ -1871,20 +1871,20 @@ samplumb_case() {
 		ev samkill
 		cp "$LAST_FILE" "$RUN/sam-kill.txt"
 	fi
-	meta sam_checks "$(grep -c '^sam_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^sam_check_.*=FAIL' "$RUN/meta.txt") FAIL"
-	meta samplumb_checks "$(grep -c '^\(sam\|plumb\)_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^\(sam\|plumb\)_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+	meta sam_checks "$(grep -a -c '^sam_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -a -c '^sam_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+	meta samplumb_checks "$(grep -a -c '^\(sam\|plumb\)_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -a -c '^\(sam\|plumb\)_check_.*=FAIL' "$RUN/meta.txt") FAIL"
 	local plumb_core plumb_fail plumb_note sam_core sam_fail sam_note
-	plumb_core=$(grep -cE '^plumb_check_(srv|mnt|local)=PASS' "$RUN/meta.txt" || true)
-	plumb_fail=$(grep -cE '^plumb_check_(srv|mnt|local)=FAIL' "$RUN/meta.txt" || true)
-	plumb_note=$(grep -E '^plumb_check_(rules|edit_reader)=' "$RUN/meta.txt" | tr '\n' ';')
+	plumb_core=$(grep -a -cE '^plumb_check_(srv|mnt|local)=PASS' "$RUN/meta.txt" || true)
+	plumb_fail=$(grep -a -cE '^plumb_check_(srv|mnt|local)=FAIL' "$RUN/meta.txt" || true)
+	plumb_note=$(grep -a -E '^plumb_check_(rules|edit_reader)=' "$RUN/meta.txt" | tr '\n' ';')
 	if [ "$plumb_core" = 3 ] && [ "$plumb_fail" = 0 ]; then
 		meta E_PLUMB_1 "PASS: core=3/3 baseline_note=${plumb_note:-none}"
 	else
 		meta E_PLUMB_1 "FAIL: core=$plumb_core/3 baseline_note=${plumb_note:-none}"
 	fi
-	sam_core=$(grep -cE '^sam_check_(draws|b3_menu|typing|running|plumb)=PASS' "$RUN/meta.txt" || true)
-	sam_fail=$(grep -cE '^sam_check_(draws|b3_menu|typing|running|plumb)=FAIL' "$RUN/meta.txt" || true)
-	sam_note=$(grep -E '^sam_check_(write|exit_process)=' "$RUN/meta.txt" | tr '\n' ';')
+	sam_core=$(grep -a -cE '^sam_check_(draws|b3_menu|typing|running|plumb)=PASS' "$RUN/meta.txt" || true)
+	sam_fail=$(grep -a -cE '^sam_check_(draws|b3_menu|typing|running|plumb)=FAIL' "$RUN/meta.txt" || true)
+	sam_note=$(grep -a -E '^sam_check_(write|exit_process)=' "$RUN/meta.txt" | tr '\n' ';')
 	if [ "$sam_core" = 5 ] && [ "$sam_fail" = 0 ]; then
 		meta E_SAM_1 "PASS: core=5/5 baseline_note=${sam_note:-none}"
 	else
@@ -1997,7 +1997,7 @@ drawstress_case() {
 		"r9ev ps status=$LAST_STATUS; $v px of the shell window changed"
 	n=$(awk '$1 == "drawstress"' "$RUN/procs-after-drawstress.txt" 2>/dev/null | wc -l | tr -d ' ')
 	ds_check no_leftover "$([ "$n" = 0 ] && echo 1)" "$n drawstress process(es) after; delta $(procs_delta before after-drawstress)"
-	meta drawstress_checks "$(grep -c '^drawstress_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -c '^drawstress_check_.*=FAIL' "$RUN/meta.txt") FAIL"
+	meta drawstress_checks "$(grep -a -c '^drawstress_check_.*=PASS' "$RUN/meta.txt") PASS, $(grep -a -c '^drawstress_check_.*=FAIL' "$RUN/meta.txt") FAIL"
 
 	meta commands_needing_retype "$(grep -c 'NO-BEGIN-RETRIED' "$RUN/commands.txt" || true) of $SEQ"
 	meta finished_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
