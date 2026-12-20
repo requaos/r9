@@ -404,8 +404,8 @@ for served_name, guest_path, _ in files:
     boot += "\tfetch %s %s\n" % (served_name, guest_path)
 boot += """\tcu chmod 755 /rc/bin/r9ev /rc/bin/r9evacme /rc/bin/mousetrace
 ho=`{cat '#c/hostowner'}
-echo ROOTEV-HOSTOWNER=$ho >'#c/cons'
-echo ROOTEV-USER=$user >'#c/cons'
+echo 'ROOTEV-HOSTOWNER='$ho >'#c/cons'
+echo 'ROOTEV-USER='$user >'#c/cons'
 echo ROOTEV-BOOT-DONE >'#c/cons'
 """
 (served / "bootstrap.sh").write_text(boot)
