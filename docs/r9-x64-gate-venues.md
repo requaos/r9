@@ -268,3 +268,19 @@ hook-vs-prompt command echo ordering, capture file naming/location, and the
 | `boot-r9-smoke-release` (HVF) | legacy 477 s; run1 413 s, run2 47 s | run1 5.0 s / 39 s; run2 4.9 s / 38 s | 902/917 legacy normalized lines common; 15 legacy-only + 50 modern-only all expected; 0 unexpected substantive diffs; all checks preserved; `smoke-r9.sh` retired |
 | `boot-r9-net-smoke` (HVF) | legacy 272 s; run1 405 s, run2 28 s | run1 2.0 s / 21 s; run2 2.1 s / 21 s | 172/183 legacy normalized lines common; 11 legacy-only + 18 modern-only all expected (Fossil/activation/slot-3 disk/prompt); 0 unexpected substantive diffs; all checks preserved; `smoke-r9-net.sh` retired |
 | `boot-r9-smp-stress` (HVF) | legacy 268 s; run1 260 s (after RED→fix), run2 24 s | run1 2.1 s / 18 s; run2 2.1 s / 17 s | 1647/1664 legacy normalized lines common; 17 legacy-only + 244 modern-only all expected (Fossil/activation/slot-3 disk/generation-overlay `ls /bin` 10x/worker-pid wait); 0 unexpected substantive diffs; all checks preserved (RED bare `wait` fixed to `wait $a/$b/$c`); `smp-stress-r9.sh` retired |
+
+
+### LB-4 Step 2 — gates stopped on blockers (not moved)
+
+Each stopped gate was left on its retired legacy app (the drafted config,
+node and tail remain untracked); no check was weakened and no red gate was
+committed.  Full evidence and root-cause notes are in
+`target/gates/lb4-step2/<gate>-blocker.txt`; red captures/logs are under
+`target/gates/lb4-step2/`.
+
+| Gate | Legacy baseline | Draft run (command wall s) | Blocker |
+|---|---|---|---|
+| `boot-r9-tier1` (HVF) | PASS, 274 s, 44 T1-OK + 23 T1-SKIP | run1 411 s, boot OK then RED | `T1-FAIL writeprobe union-create [status: not-in-/n/wp-after-union-create]`: launch-base Fossil root makes `/lib/tier1` writable DEV_MNT, so `bind -ac /n/wp /lib/tier1` creates in Fossil not `/n/wp` (port/src/namec.rs `create_chan_union` ignores MCREATE; retired paqfs/devroot skipped DEV_ROOT); kernel/fixture fix outside gate scope |
+| `boot-r9-mem-pressure` (HVF) | PASS, 262 s | run1 409 s, RED before ready | `fossilsrv` (pid 4) `user fault: out of memory: nothing to page` with `palloc: managed_frames=2048` (8 MiB cap): Fossil heap store needs venti index floor 32 MiB + 4 MiB block cache; retired paqfs root had no guest fossilsrv |
+| `boot-r9-std-a64` (HVF) | FAILED in this host environment, 255 s | run1 464 s (cold) then 4 cached retries 12–19 s, all RED at `timetest` | `timetest: FAIL instant-advances`: 100 ms sleeps measure ~139–151 ms by Instant (tolerance max 130 ms) under concurrent host load; identical failure on legacy main and new; existing Dec 17 main capture (`boot-r9-std-a64-legacy-existing/`, 125.5 ms) is parity reference |
+| `boot-r9-std-suite-a64` (HVF) | FAILED at pins, 537 s (28/29 held; pre-existing main red) | red1 670 s (tail `suite_bad` scope bug, fixed); red2 525 s (28/29 held) | `stdsuite` NOT HELD (153 passed / 3 failed vs pin 156/0): 1 pre-existing main red `process::a_failed_exec_returns_the_kernel_s_reason_and_the_child_lives` (kernel says "file does not exist", test expects "name not found", fails on legacy too); 2 Fossil-root metadata owners failures (`os_r9::metadata_ext_answers_the_record_s_fixed_fields`, `os_r9::a_directory_entry_answers_its_name_and_its_owners_in_one_pass`) because fossilsrv stat records carry empty muid for root files (legacy devroot answered non-empty) |
