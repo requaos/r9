@@ -384,6 +384,92 @@ PY
 	fi
 fi
 
+VENDOR_LIB_CACHE="$CACHE/vendor-lib"
+if [ ! -f "$VENDOR_LIB_CACHE/.complete" ]; then
+	echo "== caching build-std library vendor crates"
+	rm -rf "$VENDOR_LIB_CACHE"
+	mkdir -p "$VENDOR_LIB_CACHE"
+	python3 - "$R9_RUST_SRC/library/Cargo.lock" "$VENDOR_LIB_CACHE" "${CARGO_HOME:-$HOME/.cargo}/registry/src" "$(uname -s)" <<'PY'
+import glob, hashlib, json, os, re, shutil, subprocess, sys
+lock, out, regroot, uname = sys.argv[1:5]
+regroots = [p for p in sorted(glob.glob(os.path.join(regroot, '*'))) if os.path.isdir(p)]
+pkgs = []
+for block in open(lock).read().split('[[package]]')[1:]:
+    mn = re.search(r'^name = "([^"]+)"', block, re.M)
+    mv = re.search(r'^version = "([^"]+)"', block, re.M)
+    src = re.search(r'^source = "([^"]+)"', block, re.M)
+    ck = re.search(r'^checksum = "([^"]+)"', block, re.M)
+    if mn and mv and src and ck:
+        pkgs.append((mn.group(1), mv.group(1), ck.group(1)))
+for n, v, ck in pkgs:
+    dn = f'{n}-{v}'
+    dst = os.path.join(out, dn)
+    src = None
+    for root in regroots:
+        cand = os.path.join(root, dn)
+        if os.path.isdir(cand):
+            src = cand
+            break
+    if src is None:
+        raise SystemExit(f'build-std vendor missing {dn} in host cargo registry')
+    if uname == 'Darwin':
+        subprocess.run(['/bin/cp', '-cR', src, dst], check=True)
+    else:
+        shutil.copytree(src, dst, symlinks=True)
+    files = {}
+    for dp, _, fns in os.walk(dst):
+        for fn in fns:
+            if fn == '.cargo-checksum.json':
+                continue
+            p = os.path.join(dp, fn)
+            rel = os.path.relpath(p, dst).replace(os.sep, '/')
+            files[rel] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+    open(os.path.join(dst, '.cargo-checksum.json'), 'w').write(
+        json.dumps({'files': files, 'package': ck}))
+print(f'build-std library vendor cache: {len(pkgs)} crates')
+PY
+	touch "$VENDOR_LIB_CACHE/.complete"
+fi
+echo "== staging build-std library vendor crates"
+python3 - "$VENDOR_LIB_CACHE" "$BST/library-vendor" "$STAGE/sys/src/r9/vendor-crates" "$(uname -s)" <<'PY'
+import os, shutil, subprocess, sys, tomllib
+cache, out, kernel_vendor, uname = sys.argv[1:5]
+have = set()
+for d in sorted(os.listdir(kernel_vendor)):
+    p = os.path.join(kernel_vendor, d, 'Cargo.toml')
+    if not os.path.isfile(p):
+        continue
+    try:
+        pkg = tomllib.loads(open(p).read()).get('package', {})
+    except Exception:
+        continue
+    if pkg.get('name') and pkg.get('version'):
+        have.add((pkg['name'], pkg['version']))
+shutil.rmtree(out, ignore_errors=True)
+os.makedirs(out)
+copied = skipped = 0
+for name in sorted(os.listdir(cache)):
+    src = os.path.join(cache, name)
+    if not os.path.isdir(src):
+        continue
+    try:
+        pkg = tomllib.loads(open(os.path.join(src, 'Cargo.toml')).read()).get('package', {})
+    except Exception:
+        continue
+    key = (pkg.get('name'), pkg.get('version'))
+    if key in have:
+        skipped += 1
+        continue
+    dst = os.path.join(out, name)
+    if uname == 'Darwin':
+        subprocess.run(['/bin/cp', '-cR', src, dst], check=True)
+    else:
+        shutil.copytree(src, dst, symlinks=True)
+    copied += 1
+print(f'build-std library vendor staged: copied={copied} skipped={skipped}')
+PY
+printf '\nbind -a /sys/src/r9/rustc-bootstrap/library-vendor /devtool/vendor-crates\n' >> "$STAGE/lib/namespace"
+
 echo "== building slim rust workspace Cargo.lock (host cargo, offline)"
 SLIM_HOST_HOME="$WORK/host-cargo-home"
 mkdir -p "$SLIM_HOST_HOME"
@@ -767,11 +853,10 @@ CARGO_NET_OFFLINE=true
 RUSTC_BOOTSTRAP=1
 CARGO_INCREMENTAL=0
 RUST_MIN_STACK=16777216
-RUSTC_WRAPPER=/devtool/arm64/bin/cargo
-R9_CARGO_RUSTC_WRAPPER=1
 AR=/tmp/r9-bootstrap-ar
 AR_aarch64_unknown_r9=/tmp/r9-bootstrap-ar
 PATH=/devtool/arm64/bin:/arm64/bin:/arm64/r9-sysroot/bin:/sys/src/r9/rustc-bootstrap/bin:/bin
+__CARGO_TESTS_ONLY_SRC_ROOT=/devtool/uws/rustc-bootstrap/rust/library
 mkdir -p /tmp/cargo-home /tmp/kernel-target /rustc-bootstrap-built/bin
 /devtool/arm64/bin/rustc '--edition=2021' --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/arm64/bin/rust-lld' '-Clink-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-ar /sys/src/r9/rustc-bootstrap/ar.rs
 ST=$status
@@ -808,7 +893,7 @@ echo R9-BOOTSTRAP-SHA1-S2 $H2
 if(~ $H1 $H2) { echo R9-BOOTSTRAP-HELLO-REPRO-OK }
 if not { echo R9-BOOTSTRAP-HELLO-REPRO-DIFF }
 cd /devtool/kws
-/tmp/r9-bootstrap-cargo-run /tmp/r9-bootstrap-cargo2.log /devtool/arm64/bin/cargo -Zhost-config -Ztarget-applies-to-host --config 'build.rustc="/devtool/arm64/bin/rustc-stage2"' build --offline --locked --jobs 1 --workspace --exclude xtask --exclude x86_64 --exclude riscv64
+/tmp/r9-bootstrap-cargo-run /tmp/r9-bootstrap-cargo2.log /devtool/arm64/bin/cargo -Zhost-config -Ztarget-applies-to-host --config 'target-applies-to-host=false' --config 'build.rustc="/devtool/arm64/bin/rustc-stage2-host"' build --offline --locked --jobs 1 --workspace --exclude xtask --exclude x86_64 --exclude riscv64 '-Zbuild-std=core,alloc'
 ST=$status
 echo R9-BOOTSTRAP-STAGE2-KERNEL $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL stage2-kernel $ST; exit 1 }
@@ -925,6 +1010,14 @@ make_initrd() {
 	install -m 0755 "$rustc_bin" "$root/devtool/arm64/bin/rustc"
 	if [ -n "$stage2_bin" ]; then
 		install -m 0755 "$stage2_bin" "$root/devtool/arm64/bin/rustc-stage2"
+		cat > "$root/devtool/arm64/bin/rustc-stage2-host" <<'RC'
+#!/bin/rc
+for(i in $*) {
+	if(~ $i '--target') { exec /devtool/arm64/bin/rustc-stage2 $* }
+}
+exec /devtool/arm64/bin/rustc-stage2 '--sysroot' '/arm64/r9-sysroot' '-C' 'link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld' '-C' 'link-arg=-zmax-page-size=4096' '-C' 'link-arg=-znoexecstack' '-C' 'codegen-units=1' '-C' 'debuginfo=0' '-Z' 'codegen-backend=llvm' $*
+RC
+		chmod 0755 "$root/devtool/arm64/bin/rustc-stage2-host"
 	fi
 	install -m 0755 "$R9_RUST_LLD" "$root/devtool/arm64/bin/rust-lld"
 	install -m 0755 "$R9_CARGO_BIN" "$root/devtool/arm64/bin/cargo"
@@ -983,6 +1076,12 @@ rustc = "/devtool/arm64/bin/rustc"
 target = "/sys/src/r9/lib/aarch64-unknown-none-elf.json"
 target-dir = "/tmp/kernel-target"
 
+[host.aarch64-unknown-r9]
+linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
+
+[target.aarch64-unknown-r9]
+linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
+
 [target.aarch64-unknown-none-elf]
 linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
 rustflags = [
@@ -995,8 +1094,9 @@ rustflags = [
   "--cfg", "dev_cap",
   "--sysroot", "/arm64/r9-sysroot",
   "-C", "link-args=-T/sys/src/r9/selfhost/kernel-a64.ld",
-  "-C", "codegen-units=1",
+  "-C", "codegen-units=2",
   "-C", "debuginfo=0",
+  "-Z", "codegen-backend=llvm",
 ]
 CFG
 	"$R9_MKPAQFS" -b 65535 -o "$out" "$root"
