@@ -185,8 +185,12 @@ fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
         !lines.iter().any(|l| l.starts_with("mount -a #s/boot")),
         "root-disk namespace must not use MAFTER over the Fossil root"
     );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("bind -a /root /")),
+        "MAFTER would leave the initrd's empty /dev ahead of the Fossil root"
+    );
     for needed in [
-        "bind -a /root /",
+        "bind -b /root /",
         "bind -a #c /dev",
         "bind #d /fd",
         "bind -c #e /env",
@@ -198,6 +202,18 @@ fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
     ] {
         assert!(lines.contains(&needed), "root-disk namespace missing {needed}");
     }
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| *l == needle)
+            .unwrap_or_else(|| panic!("root-disk namespace missing {needle}"))
+    };
+    assert!(
+        at("mount #s/boot /root") < at("bind -b /root /")
+            && at("bind -b /root /") < at("bind -a #c /dev")
+            && at("bind -a #c /dev") < at("bind #i /dev/draw"),
+        "Fossil root must be the MBEFORE head of / before devcons is tailed onto /dev"
+    );
 
     // T8.3's paqfs desktop path keeps the shared MAFTER namespace.
     let desktop = fs::read_to_string(root.join("xtask/manifests/arm64/desktop.toml"))

@@ -1,10 +1,11 @@
 # Desktop root-disk boot namespace. Reattach the boot server after newns
 # replaces the boot mount table, then install the standard process and
-# binary surfaces. The desktop-base tree backs a Fossil launch-base root,
-# so the re-mount is MREPL: an initrd /root would stay the union head and
-# hide the root's /bin, /rc and /dev/draw from the binds below.
+# binary surfaces. The desktop-base tree backs a Fossil launch-base root:
+# MREPL re-mounts it at /root, and MBEFORE puts it at the head of / so the
+# initrd's empty /bin, /dev and /rc dirs do not shadow the root disk's
+# /dev/draw (devcons tails onto /dev with the MAFTER bind below).
 mount #s/boot /root
-bind -a /root /
+bind -b /root /
 bind -a #c /dev
 bind #d /fd
 bind -c #e /env
