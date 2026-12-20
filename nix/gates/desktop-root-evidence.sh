@@ -287,6 +287,18 @@ fn ev_gap2 {
 			echo 'env_'$v'='^`{cat /env/$v}
 		}
 	}
+	# The bootstrap rc ran before init's newns: its variables are files in
+	# the root disk's own /env, visible through the /root mount.
+	echo '--- root_env_ls'
+	ls -l /root/env
+	echo '--- root_env_read'
+	for(v in bin init config status path cputype objtype service user home){
+		if(cu test -e /root/env/$v){
+			echo 'root_env_'$v'='^`{cat /root/env/$v}
+		}
+	}
+	echo '--- root_net_ls'
+	ls -l /root/net
 	echo '--- net_read'
 	if(cu test -d /net){
 		echo 'net_dir=present'
@@ -497,6 +509,24 @@ send_line() {
 wait_serial() {
 	local pattern=$1 limit=$2 waited=0
 	while ! tr -d '\r' <"$SERIAL_LOG" 2>/dev/null | grep -q -- "$pattern"; do
+		kill -0 "$BOOT_PID" 2>/dev/null || return 1
+		[ "$waited" -lt "$((limit * 2))" ] || return 1
+		sleep 0.5
+		waited=$((waited + 1))
+	done
+}
+
+# Wait for the activation verdict, stopping early on the README §2 failures
+# (a FAIL line, a panic/fault, or a 9P server error).  Returns 2 on a failure
+# marker, 1 on QEMU exit/timeout.
+wait_ready_or_fail() {
+	local pattern=$1 limit=$2 waited=0 clean
+	while :; do
+		clean=$(tr -d '\r' <"$SERIAL_LOG" 2>/dev/null || true)
+		if echo "$clean" | grep -q -- "$pattern"; then return 0; fi
+		if echo "$clean" | grep -Eq 'r9-system: FAIL|KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|devmnt: server error'; then
+			return 2
+		fi
 		kill -0 "$BOOT_PID" 2>/dev/null || return 1
 		[ "$waited" -lt "$((limit * 2))" ] || return 1
 		sleep 0.5
@@ -807,9 +837,12 @@ boot() {
 	meta serial_effective "$(grep -o -- '-serial [^ ]*' "$RUN/qemu-argv.txt" | head -1 | cut -d' ' -f2)"
 
 	log "boot $res: waiting for r9-system: ready gen-0001"
-	if ! wait_serial 'r9-system: ready gen-0001' "${R9_ROOT_EVIDENCE_READY_WAIT:-600}"; then
+	READY_RC=0
+	wait_ready_or_fail 'r9-system: ready gen-0001' "${R9_ROOT_EVIDENCE_READY_WAIT:-600}" || READY_RC=$?
+	if [ "$READY_RC" != 0 ]; then
 		shot no-ready-screen
-		meta outcome "r9-system-ready-not-observed (see serial.log)"
+		meta outcome "r9-system-ready-not-observed(rc=$READY_RC) (see serial.log)"
+		meta ready_failure_line "$(tr -d '\r' <"$SERIAL_LOG" | grep -E 'r9-system: FAIL|generation I/O|devmnt: server error|KERNEL PANIC|panicked at' | tail -1)"
 		stop_boot
 		return 1
 	fi
@@ -1053,6 +1086,9 @@ with open(sys.argv[2], "a") as out:
     out.write("gap2_env_ls=" + " ".join(sections.get("env_ls", [])) + "\n")
     out.write("gap2_net_ls=" + " ".join(sections.get("net_ls", [])) + "\n")
     out.write("gap2_env_values=" + " ".join(sections.get("env_read", [])) + "\n")
+    out.write("gap2_root_env_ls=" + " ".join(sections.get("root_env_ls", [])) + "\n")
+    out.write("gap2_root_env_values=" + " ".join(sections.get("root_env_read", [])) + "\n")
+    out.write("gap2_root_net_ls=" + " ".join(sections.get("root_net_ls", [])) + "\n")
     out.write("gap2_net_values=" + " ".join(sections.get("net_read", [])) + "\n")
 PY
 	meta gap2_snapshot "see gap2.txt and meta gap2_* lines"
