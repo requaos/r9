@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use alloc::sync::Arc;
 pub use crypto::identity::login::{Login as Principal, ParsedLogin, SessionId};
 use crypto::identity::{CertificateRef, Domain, Uid};
+use ds::idset64::IdSet64;
 use ds::roaring::RoaringBitmap;
 use ds::slab::chunked::ChunkedSlab;
 
@@ -96,6 +97,7 @@ struct Instance {
     resume: Option<ChecksumResume>,
     principal: Principal,
     block: Arc<[u8]>,
+    effective: IdSet64,
     pids: RoaringBitmap,
     revoked: bool,
     display: Option<DisplayMode>,
@@ -110,6 +112,24 @@ impl Instance {
 
     fn visible_to(&self, p: Principal) -> bool {
         !self.revoked && self.principal.leaf.domain == p.leaf.domain && self.principal.uid == p.uid
+    }
+
+    fn allows(&self, capability: &str) -> bool {
+        capability_gid(capability).is_some_and(|gid| self.effective.contains(gid))
+    }
+}
+
+fn capability_gid(capability: &str) -> Option<u64> {
+    // Nix mesh.authority.groups bit positions, plus the opt-in net caps.
+    match capability {
+        "wheel" => Some(0),
+        "compute" => Some(1),
+        "storage" => Some(2),
+        "gpu" => Some(3),
+        "members" => Some(4),
+        "net_admin" => Some(5),
+        "net" => Some(6),
+        _ => None,
     }
 }
 
@@ -138,7 +158,14 @@ impl Table {
         Ok(inst.principal)
     }
 
-    fn login(&mut self, pid: u32, p: Principal, block: Arc<[u8]>, resume: Option<ChecksumResume>) -> Result<()> {
+    fn login(
+        &mut self,
+        pid: u32,
+        p: Principal,
+        block: Arc<[u8]>,
+        effective: IdSet64,
+        resume: Option<ChecksumResume>,
+    ) -> Result<()> {
         if self.instances.iter().any(|(_, inst)| inst.principal.sid == p.sid) {
             return Err(EDUPSESSION);
         }
@@ -150,6 +177,7 @@ impl Table {
             view: view::Port::default(),
             principal: p,
             block,
+            effective,
             pids,
             revoked: false,
             display: resume.is_none().then_some(DisplayMode::Fullscreen),
@@ -218,12 +246,30 @@ pub fn of(pid: u64) -> Option<Principal> {
     t.find(pid).and_then(|i| t.instances.get(i)).map(|inst| inst.principal)
 }
 
+/// Whether a bound, verified principal session for `pid` carries `capability`.
+/// `None` means no principal session is bound (single-user / unbound hostowner).
+pub(crate) fn current_allows(pid: u64, capability: &str) -> Option<bool> {
+    #[cfg(test)]
+    if let Some(allowed) = test_support::lookup(pid, capability) {
+        return Some(allowed);
+    }
+    let pid = u32::try_from(pid).ok()?;
+    let node = LockNode::new();
+    let t = TABLE.lock(&node);
+    let inst = t.find(pid).and_then(|i| t.instances.get(i))?;
+    if inst.revoked {
+        return Some(false);
+    }
+    Some(inst.allows(capability))
+}
+
 /// Give `pid` its principal; refused if it already has one.
 pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
     let (p, resume) = posted(&block)?;
     let block = if resume.is_some() {
         Arc::from(crate::proc_mig::snapshot_login(&block)?.ok_or(EANONYMOUS)?)
     } else { block };
+    let effective = ParsedLogin::decode(&block).map_err(|_| EBADTEXT)?.effective;
     if p.to_text() != text {
         return Err(EBADTEXT);
     }
@@ -233,7 +279,7 @@ pub(crate) fn grant(pid: u64, block: Arc<[u8]>, text: &[u8]) -> Result<()> {
     if t.members.contains(pid) {
         return Err(EALREADY);
     }
-    t.login(pid, p, block, resume)
+    t.login(pid, p, block, effective, resume)
 }
 
 fn caller() -> Result<u32> {
@@ -384,6 +430,7 @@ pub fn bind_migrated(pid: u64, login_block: &[u8]) -> Result<Principal> {
     let decoded = ParsedLogin::decode(login_block).map_err(|_| EBADTEXT)?;
     let p = decoded.login;
     p.validate().map_err(|_| EBADTEXT)?;
+    let effective = decoded.effective;
     let pid = key(pid)?;
     let node = LockNode::new();
     let mut t = TABLE.lock(&node);
@@ -403,7 +450,7 @@ pub fn bind_migrated(pid: u64, login_block: &[u8]) -> Result<Principal> {
         t.members.insert(pid);
         return Ok(p);
     }
-    t.login(pid, p, Arc::from(login_block), None)?;
+    t.login(pid, p, Arc::from(login_block), effective, None)?;
     Ok(p)
 }
 
@@ -486,4 +533,56 @@ pub(crate) fn reset() {
     let mut t = TABLE.lock(&node);
     t.instances.take_all();
     t.members = RoaringBitmap::new();
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use alloc::vec::Vec;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static BOUND: RefCell<BTreeMap<u64, Vec<Vec<u8>>>> =
+            const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub(crate) struct CapabilityGuard {
+        pid: u64,
+        prev: Option<Vec<Vec<u8>>>,
+    }
+
+    impl Drop for CapabilityGuard {
+        fn drop(&mut self) {
+            BOUND.with(|bound| {
+                let mut bound = bound.borrow_mut();
+                match self.prev.take() {
+                    Some(prev) => {
+                        bound.insert(self.pid, prev);
+                    }
+                    None => {
+                        bound.remove(&self.pid);
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn bind(pid: u64, allowed: &[&str]) -> CapabilityGuard {
+        let caps = allowed.iter().map(|cap| cap.as_bytes().to_vec()).collect();
+        let prev = BOUND.with(|bound| bound.borrow_mut().insert(pid, caps));
+        CapabilityGuard { pid, prev }
+    }
+
+    pub(crate) fn with<R>(pid: u64, allowed: &[&str], f: impl FnOnce() -> R) -> R {
+        let _guard = bind(pid, allowed);
+        f()
+    }
+
+    pub(crate) fn lookup(pid: u64, capability: &str) -> Option<bool> {
+        BOUND.with(|bound| {
+            bound.borrow().get(&pid).map(|caps| {
+                caps.iter().any(|cap| cap.as_slice() == capability.as_bytes())
+            })
+        })
+    }
 }

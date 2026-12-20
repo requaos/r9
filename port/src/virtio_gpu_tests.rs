@@ -2165,6 +2165,38 @@ fn gpu_context_owner_isolates_users_noteids_and_pids() {
 }
 
 #[test]
+fn gpu_principal_gpu_capability_gates_clone() {
+    use crate::devperm::testing::caller;
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let backend = aperture_backend(&sim, &aperture);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let bound = caller(b"glenda", false, 1501, 201);
+    let denied = crate::principal::test_support::with(1501, &[], || {
+        crate::devperm::testing::with(bound.clone(), || {
+            let root = device.attach();
+            let clone = device.walk(&root, b"clone").expect("walk clone");
+            device.open(&clone, OREAD)
+        })
+    });
+    assert_eq!(
+        denied.err(),
+        Some("permission denied"),
+        "a bound principal without gpu is refused"
+    );
+    let _gpu_ctx = crate::principal::test_support::with(1501, &["gpu"], || {
+        crate::devperm::testing::with(bound.clone(), || open_context(&mut device))
+    });
+    let eve = caller(b"eve", true, 1502, 202);
+    let _eve_ctx = crate::principal::test_support::with(1502, &[], || {
+        crate::devperm::testing::with(eve, || open_context(&mut device))
+    });
+    let unbound = caller(b"bob", false, 1503, 203);
+    let _unbound_ctx =
+        crate::devperm::testing::with(unbound, || open_context(&mut device));
+}
+
+#[test]
 fn gpu_state_bin_allows_owner_and_eve_migration_only() {
     use crate::devperm::testing::caller;
     let sim = SimDevice::new(2);

@@ -10,9 +10,8 @@
 //!   the scan retries; exhaustion → Enodev
 //!   ("no free devices" — the donor's cpuserver panic arm is absent:
 //!   r9 has no cpuserver flag, the error is always Enodev).
-//! - `conv_open` (devip.c:417-444): inuse++; the first ctl/data/err
-//!   open re-affirms the owner collapse (single-user era: the donor's
-//!   iseve/owner perm checks collapse — same shape as devether).
+//! - `conv_open` (devip.c:417-444): inuse++; enforces the owner on a
+//!   live conv and re-stamps the opener on an idle reopen.
 //! - `conv_close` (closeconv, devip.c:546-577): last close resets the
 //!   conv — pending incall convs closed, state = Idle, queues drained,
 //!   socket dropped from the seam's SocketSet (tcp LINGERS it instead:
@@ -561,8 +560,8 @@ pub(crate) fn fs_new_call_tcp(
     Some(id)
 }
 
-/// Re-open a conv's file (devip.c:417-444): inuse++, re-affirming the
-/// owner collapse; a closed-but-allocated conv is REOPENED in its
+/// Re-open a conv's file (devip.c:417-444): inuse++, enforcing the
+/// live owner; a closed-but-allocated conv is REOPENED in its
 /// closeconv-reset state (the donor's ipopen Qctl/Qdata arm has no
 /// allocated check — the slot persists and inuse 0→1 revives it).
 /// Enodev-shaped when the slot was never clone-allocated (unreachable
@@ -714,7 +713,7 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
             }
         }
         // Reset to the clone-time surface (closeconv: state = Idle,
-        // owner = "network" — collapsed this era — perm 0660, queues
+        // owner = "network" — None — perm 0660, queues
         // drained/reopened for the next cloner; the allocated mark
         // survives).
         t.table_mut(p)[id].close_reset();

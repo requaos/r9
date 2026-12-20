@@ -691,7 +691,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// and rewrites the qid to its ctl. ctl/data/err re-open that conv; listen requires the
 /// Announced state and parks until an incoming call; the info files are
 /// OREAD-only.  ndb's OWRITE|OTRUNC open zeroes the buffer first
-/// (contract §2; the donor's hostowner gate collapses single-user).
+/// (contract §2; eve or a bound net_admin principal).
 /// `mode` is the FULL open mode (the namec DEV_IP arm passes it through
 /// for the OTRUNC bit); access checks mask it themselves.
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
@@ -711,6 +711,12 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             let p = Proto::from_index(qproto(path)).ok_or("no free devices")?;
             if !matches!(p, Proto::Icmp | Proto::Ipifc | Proto::Udp | Proto::Tcp | Proto::Icmp6) {
                 return Err("no free devices");
+            }
+            let caller = crate::devperm::Caller::current();
+            if p == Proto::Ipifc {
+                crate::devperm::require_admin(&caller, "net_admin")?;
+            } else {
+                crate::devperm::require_capability_when_bound(&caller, "net")?;
             }
             let id = conv::conv_alloc(p)?;
             new_qid = Qid { path: qid(p.index(), id as u64, QCTL), vers: 0, typ: QTFILE };
@@ -733,7 +739,10 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             // ipopen tests the raw OWRITE|OTRUNC bits (OWRITE, or OEXEC's
             // 3, carries bit 0; ORDWR alone does not).
             if mode & crate::dat::OWRITE != 0 && mode & crate::dat::OTRUNC != 0 {
-                crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+                crate::devperm::require_admin(
+                    &crate::devperm::Caller::current(),
+                    "net_admin",
+                )?;
                 let node = LockNode::new();
                 let mut g = FS.lock(&node);
                 g.ndb.clear();
@@ -1054,9 +1063,9 @@ fn write_stat_record(sb: &mut [u8], name: &[u8], qid_path: u64, vers: u32, typ: 
     Ok(w.finish())
 }
 
-/// The mode/length for one conv file (the owner-collapse surface: the
-/// conv's perm (0660) on ctl/data/err/listen, 0444 on local/remote/
-/// status; live queue lengths on data/err per ip3gen).
+/// The mode/length for one conv file: the conv's perm (0660) on
+/// ctl/data/err/listen, 0444 on local/remote/status; live queue lengths
+/// on data/err per ip3gen.
 fn conv_file_mode(p: Proto, id: usize, tag: u64) -> (u32, u64) {
     let node = LockNode::new();
     let t = conv::TABLES.lock(&node);
@@ -1401,7 +1410,10 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         QCTL => {
             let p = Proto::from_index(qproto(path)).ok_or("permission denied")?;
             if p == Proto::Ipifc {
-                crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+                crate::devperm::require_admin(
+                    &crate::devperm::Caller::current(),
+                    "net_admin",
+                )?;
             }
             proto::ctl_write(p, qconv(path) as usize, buf)
         }
@@ -1416,12 +1428,12 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
             }
         }
         QNDB => {
-            crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+            crate::devperm::require_admin(&crate::devperm::Caller::current(), "net_admin")?;
             ndb_write(c, buf, offset)
         }
         QARP => arp::write(buf),
         QIPROUTE => {
-            crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+            crate::devperm::require_admin(&crate::devperm::Caller::current(), "net_admin")?;
             route::ctl(buf)
         }
         QLOG => netlog::ctl(buf),

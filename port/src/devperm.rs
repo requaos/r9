@@ -176,6 +176,31 @@ pub fn require_eve(caller: &Caller) -> Result<()> {
     }
 }
 
+/// When a verified principal session is bound, its capability must allow the
+/// operation; eve and sessions without a bound principal keep the old path.
+pub fn require_capability_when_bound(caller: &Caller, capability: &str) -> Result<()> {
+    if caller.single_user || caller.is_eve {
+        return Ok(());
+    }
+    if crate::principal::current_allows(caller.pid, capability) == Some(false) {
+        Err("permission denied")
+    } else {
+        Ok(())
+    }
+}
+
+/// Admin action: eve or a bound principal carrying the named admin capability.
+pub fn require_admin(caller: &Caller, capability: &str) -> Result<()> {
+    if caller.single_user || caller.is_eve {
+        return Ok(());
+    }
+    if crate::principal::current_allows(caller.pid, capability) == Some(true) {
+        Ok(())
+    } else {
+        Err("permission denied")
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::Caller;

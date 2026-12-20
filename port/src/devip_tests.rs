@@ -5368,29 +5368,31 @@ fn devip_ipifc_ctl_writes_require_eve() {
     use crate::devperm::testing::caller;
     let _serial = fresh_scripted_stack();
     let root = crate::devip::attach(b"").expect("owner pin: attach");
-    let ipifc = crate::devip::walk(&root, b"ipifc").expect("owner pin: ipifc");
-    let clone = crate::devip::walk(&ipifc, b"clone").expect("owner pin: ipifc clone");
     let alice = caller(b"alice", false, 900, 91);
     let eve = caller(b"eve", true, 901, 92);
-    let mut ctl = IpClose::new(
-        crate::devperm::testing::with(alice.clone(), || {
-            crate::devip::open(&clone, crate::dat::ORDWR)
-        })
-        .expect("owner pin: ipifc clone open"),
+    let id = crate::devperm::testing::with(alice.clone(), || {
+        crate::devip::conv::conv_alloc(Proto::Ipifc)
+    })
+    .expect("owner pin: ipifc clone alloc");
+    let _guard = ConvGuard(Proto::Ipifc, id);
+    let q = crate::devip::qid(Proto::Ipifc.index(), id as u64, crate::devip::QCTL);
+    let mut ctl = crate::dat::Chan::new(
+        crate::dat::DEV_IP,
+        crate::dat::Qid { path: q, vers: 0, typ: crate::dat::QTFILE },
+        crate::dat::ORDWR,
     );
     assert_eq!(
         crate::devperm::testing::with(alice.clone(), || {
-            crate::devip::write(ctl.0.as_mut().unwrap(), b"iprouting", 0)
+            crate::devip::write(&mut ctl, b"iprouting", 0)
         })
         .err(),
         Some("permission denied"),
         "a non-eve ipifc ctl write is refused"
     );
     crate::devperm::testing::with(eve, || {
-        crate::devip::write(ctl.0.as_mut().unwrap(), b"iprouting", 0)
+        crate::devip::write(&mut ctl, b"iprouting", 0)
     })
     .expect("eve ipifc ctl write");
-    ctl.close();
 
     let tcp = crate::devip::walk(&root, b"tcp").expect("owner pin: tcp");
     let tcp_clone = crate::devip::walk(&tcp, b"clone").expect("owner pin: tcp clone");
@@ -5405,6 +5407,161 @@ fn devip_ipifc_ctl_writes_require_eve() {
     })
     .expect("non-eve tcp ctl writes stay allowed");
     tcp_ctl.close();
+}
+
+#[test]
+fn devip_principal_net_and_net_admin_capabilities_gate_actions() {
+    use crate::devperm::testing::caller;
+    use crate::principal::test_support::with as with_caps;
+    let _serial = fresh_scripted_stack();
+    let root = crate::devip::attach(b"").expect("rbac pin: attach");
+    let tcp = crate::devip::walk(&root, b"tcp").expect("rbac pin: tcp");
+    let tcp_clone = crate::devip::walk(&tcp, b"clone").expect("rbac pin: tcp clone");
+    let ipifc = crate::devip::walk(&root, b"ipifc").expect("rbac pin: ipifc");
+    let ipifc_clone = crate::devip::walk(&ipifc, b"clone").expect("rbac pin: ipifc clone");
+    let ndb = top_file_chan(crate::devip::QNDB);
+    let route = top_file_chan(crate::devip::QIPROUTE);
+    let admin = caller(b"alice", false, 1201, 101);
+    let plain = caller(b"alice", false, 1202, 102);
+    let eve = caller(b"eve", true, 1203, 103);
+    let unbound = caller(b"bob", false, 1204, 104);
+
+    with_caps(1201, &["net_admin"], || {
+        let mut ndb_chan = crate::devperm::testing::with(admin.clone(), || {
+            crate::devip::open(&ndb, crate::dat::OWRITE | crate::dat::OTRUNC)
+        })
+        .expect("net_admin truncates ndb");
+        crate::devperm::testing::with(admin.clone(), || {
+            crate::devip::write(&mut ndb_chan, b"rbac", 0)
+        })
+        .expect("net_admin writes ndb");
+        assert_eq!(
+            crate::devip::read(&mut ndb_chan, &mut [0u8; 8], 0),
+            Ok(4)
+        );
+        crate::devip::route::ctl(b"flush").expect("route flush");
+        let mut route_chan = crate::devperm::testing::with(admin.clone(), || {
+            crate::devip::open(&route, crate::dat::ORDWR)
+        })
+        .expect("net_admin opens iproute");
+        crate::devperm::testing::with(admin.clone(), || {
+            crate::devip::write(&mut route_chan, b"add 10.8.0.0 255.255.0.0 10.8.0.2", 0)
+        })
+        .expect("net_admin writes iproute");
+        assert!(!crate::devip::route::content().is_empty());
+        let mut ctl = IpClose::new(
+            crate::devperm::testing::with(admin.clone(), || {
+                crate::devip::open(&ipifc_clone, crate::dat::ORDWR)
+            })
+            .expect("net_admin clones ipifc"),
+        );
+        crate::devperm::testing::with(admin, || {
+            crate::devip::write(ctl.0.as_mut().unwrap(), b"iprouting", 0)
+        })
+        .expect("net_admin writes ipifc ctl");
+        ctl.close();
+        crate::devip::route::ctl(b"flush").expect("route cleanup");
+    });
+
+    with_caps(1202, &["net"], || {
+        let mut ndb_chan = crate::devperm::testing::with(plain.clone(), || {
+            crate::devip::open(&ndb, crate::dat::OWRITE)
+        })
+        .expect("OWRITE open without OTRUNC carries no admin gate");
+        assert_eq!(
+            crate::devperm::testing::with(plain.clone(), || {
+                crate::devip::write(&mut ndb_chan, b"no", 0)
+            })
+            .err(),
+            Some("permission denied"),
+            "a bound session without net_admin cannot write ndb"
+        );
+        assert_eq!(
+            crate::devperm::testing::with(plain.clone(), || {
+                crate::devip::open(&ndb, crate::dat::OWRITE | crate::dat::OTRUNC)
+            })
+            .err(),
+            Some("permission denied"),
+            "a bound session without net_admin cannot truncate ndb"
+        );
+        assert_eq!(
+            crate::devperm::testing::with(plain.clone(), || {
+                crate::devip::open(&ipifc_clone, crate::dat::ORDWR)
+            })
+            .err(),
+            Some("permission denied"),
+            "ipifc clone stays admin-gated"
+        );
+        let mut tcp_ctl = IpClose::new(
+            crate::devperm::testing::with(plain.clone(), || {
+                crate::devip::open(&tcp_clone, crate::dat::ORDWR)
+            })
+            .expect("the net capability permits a tcp clone"),
+        );
+        tcp_ctl.close();
+        let mut route_chan = crate::devperm::testing::with(plain.clone(), || {
+            crate::devip::open(&route, crate::dat::ORDWR)
+        })
+        .expect("open iproute");
+        assert_eq!(
+            crate::devperm::testing::with(plain.clone(), || {
+                crate::devip::write(&mut route_chan, b"add 10.7.0.0 255.255.0.0 10.7.0.2", 0)
+            })
+            .err(),
+            Some("permission denied"),
+            "a bound session without net_admin cannot write iproute"
+        );
+    });
+
+    with_caps(1202, &[], || {
+        assert_eq!(
+            crate::devperm::testing::with(plain.clone(), || {
+                crate::devip::open(&tcp_clone, crate::dat::ORDWR)
+            })
+            .err(),
+            Some("permission denied"),
+            "a bound session without net cannot clone tcp"
+        );
+    });
+    let mut unbound_tcp = IpClose::new(
+        crate::devperm::testing::with(unbound, || {
+            crate::devip::open(&tcp_clone, crate::dat::ORDWR)
+        })
+        .expect("unbound callers keep the existing clone path"),
+    );
+    unbound_tcp.close();
+    let mut single_tcp = IpClose::new(
+        crate::devip::open(&tcp_clone, crate::dat::ORDWR)
+            .expect("single-user fallback keeps the clone path"),
+    );
+    single_tcp.close();
+    let mut single_ifc = IpClose::new(
+        crate::devip::open(&ipifc_clone, crate::dat::ORDWR)
+            .expect("single-user fallback keeps the ipifc clone path"),
+    );
+    single_ifc.close();
+
+    with_caps(1203, &[], || {
+        let mut tcp_ctl = IpClose::new(
+            crate::devperm::testing::with(eve.clone(), || {
+                crate::devip::open(&tcp_clone, crate::dat::ORDWR)
+            })
+            .expect("eve bypasses the net capability"),
+        );
+        tcp_ctl.close();
+        let mut ipifc_ctl = IpClose::new(
+            crate::devperm::testing::with(eve.clone(), || {
+                crate::devip::open(&ipifc_clone, crate::dat::ORDWR)
+            })
+            .expect("eve bypasses the admin clone gate"),
+        );
+        crate::devperm::testing::with(eve.clone(), || {
+            let mut ndb_chan = crate::devip::open(&ndb, crate::dat::OWRITE | crate::dat::OTRUNC)
+                .expect("eve truncates ndb");
+            crate::devip::write(&mut ndb_chan, b"eve", 0).expect("eve writes ndb");
+        });
+        ipifc_ctl.close();
+    });
 }
 
 #[test]

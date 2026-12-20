@@ -1852,6 +1852,7 @@ impl<B: GpuBackend> GpuDevice<B> {
             if access != OREAD && access != ORDWR {
                 return Err("devgpu: clone opens OREAD or ORDWR");
             }
+            crate::devperm::require_capability_when_bound(&caller, "gpu")?;
             let owner = crate::devperm::OwnerMeta::from_caller(&caller, 0o660);
             let ctx_id = self.alloc_context(owner)?;
             if self.venus {

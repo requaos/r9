@@ -14,12 +14,13 @@ const WIDE: u64 = 9007199254740993;
 const SERIAL: u64 = 4294967298;
 const ADMIN: &[u8] = b"dom=abababababababababababababababab uid=9007199254740993";
 
-fn block_for(
+fn block_for_groups(
     domain: Domain,
     uid: Uid,
     serial: Serial,
     sid: SessionId,
     issuer: IssuerId,
+    groups: &[u64],
 ) -> Vec<u8> {
     let fields = CertificateFields {
         reference: CertificateRef { domain, issuer_id: issuer, serial },
@@ -29,10 +30,20 @@ fn block_for(
         expires: 12,
         static_x25519_pub: [11; 32],
     };
-    let groups = IdSet64::from_sorted_unique(&[0, 63, 64, 4294967297]).unwrap();
+    let groups = IdSet64::from_sorted_unique(groups).unwrap();
     let leaf = BundledCertificate::sign(fields, &groups, &[33; 32]).unwrap();
     let credential = ParsedCredential::new(leaf, None).unwrap();
     ParsedLogin::encode(&credential, sid, domain, &groups).unwrap()
+}
+
+fn block_for(
+    domain: Domain,
+    uid: Uid,
+    serial: Serial,
+    sid: SessionId,
+    issuer: IssuerId,
+) -> Vec<u8> {
+    block_for_groups(domain, uid, serial, sid, issuer, &[0, 63, 64, 4294967297])
 }
 fn first() -> Principal {
     let block = block_for(
@@ -531,5 +542,50 @@ fn continuation_requires_single_arm64_thread_and_consistent_progress() {
     job.arch = MigArch::Aarch64;
     job.threads.push(ProcSnapThread { slot: 1, ..job.threads[0].clone() });
     assert!(checksum_resume(&encode(&job)).is_err());
+    reset();
+}
+
+#[test]
+fn current_allows_reads_bound_effective_groups_and_returns_none_unbound() {
+    let _g = ready();
+    assert_eq!(current_allows(4242, "gpu"), None);
+    let p = first();
+    let block = block_for_groups(
+        p.leaf.domain,
+        p.uid,
+        p.leaf.serial,
+        p.sid,
+        p.leaf.issuer_id,
+        &[3, 64],
+    );
+    let login = ParsedLogin::decode(&block).unwrap().login;
+    crate::principal::grant(4242, block.into(), &login.to_text()).unwrap();
+    assert_eq!(current_allows(4242, "gpu"), Some(true));
+    assert_eq!(current_allows(4242, "members"), Some(false));
+    assert_eq!(current_allows(4242, "net_admin"), Some(false));
+    assert_eq!(current_allows(4242, "net"), Some(false));
+    fork(4242, 4243).unwrap();
+    assert_eq!(current_allows(4243, "gpu"), Some(true));
+    exit(4243);
+    exit(4242);
+    let block = block_for_groups(
+        p.leaf.domain,
+        p.uid,
+        p.leaf.serial,
+        p.sid,
+        p.leaf.issuer_id,
+        &[5, 6],
+    );
+    let login = ParsedLogin::decode(&block).unwrap().login;
+    crate::principal::grant(4244, block.into(), &login.to_text()).unwrap();
+    assert_eq!(current_allows(4244, "net_admin"), Some(true));
+    assert_eq!(current_allows(4244, "net"), Some(true));
+    assert_eq!(current_allows(4244, "gpu"), Some(false));
+    exit(4244);
+    crate::principal::test_support::with(4300, &["net_admin"], || {
+        assert_eq!(current_allows(4300, "net_admin"), Some(true));
+        assert_eq!(current_allows(4300, "net"), Some(false));
+    });
+    assert_eq!(current_allows(4300, "net_admin"), None);
     reset();
 }
