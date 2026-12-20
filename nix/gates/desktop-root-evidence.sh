@@ -288,15 +288,20 @@ fn ev_gap2 {
 		}
 	}
 	# The bootstrap rc ran before init's newns: its variables are files in
-	# the root disk's own /env, visible through the /root mount.
+	# the root disk's own /env, hidden by newns's bind of #e over /env.
+	# Unmount /env to read the root directory, then restore the #e bind.
 	echo '--- root_env_ls'
-	ls -l /root/env
+	cu unmount /env
+	echo 'env_unmount_status='$status
+	ls -l /env
 	echo '--- root_env_read'
 	for(v in bin init config status path cputype objtype service user home){
-		if(cu test -e /root/env/$v){
-			echo 'root_env_'$v'='^`{cat /root/env/$v}
+		if(cu test -e /env/$v){
+			echo 'root_env_'$v'='^`{cat /env/$v}
 		}
 	}
+	/bin/bind -c '#e' /env
+	echo 'env_rebind_status='$status
 	echo '--- root_net_ls'
 	ls -l /root/net
 	echo '--- net_read'
