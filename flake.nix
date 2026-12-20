@@ -60,6 +60,24 @@
         done
         export OBJCOPY="''${OBJCOPY:-$_r9_objcopy}"
       '';
+      # The Venus oracle, built from virglrenderer 1.3.0's own decoder and
+      # reply-encoder sources (gates/gpu/venus-oracle).
+      venusOracleFor = pkgs: pkgs.stdenv.mkDerivation {
+        pname = "r9-venus-oracle";
+        version = "1.3.0";
+        src = ./gates/gpu/venus-oracle;
+        dontConfigure = true;
+        buildPhase = ''
+          runHook preBuild
+          bash ./build.sh ${pkgs.virglrenderer.src} oracle
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 oracle $out/bin/venus-oracle
+          runHook postInstall
+        '';
+      };
       # 14-07 (D-05): the parameterized ISO builder — ONE implementation
       # of the whole reproducibility machinery, shared UN-FORKED by r9's
       # own packages.boot-iso FOD (kernel-only, its wired hash riding the
@@ -837,6 +855,7 @@ EARLY
           r9-authdomain-gen = r9AuthdomainGen;
           r9term = r9term;
           "r9term-${system}" = r9term;
+          venus-oracle = venusOracleFor pkgs;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           inherit (builder) iso-builder;
@@ -878,6 +897,54 @@ EARLY
           qemu-virgl = import ./nix/qemu-virgl.nix {
             inherit pkgs;
             inherit (pkgs) lib;
+          };
+        });
+
+      checks = forAllSystems (system:
+        let
+          pkgs = pkgsFor system;
+          toolchain = toolchainFor system;
+          oracle = venusOracleFor pkgs;
+        in
+        {
+          # T7: the host's own Venus decoders and reply encoders exercise
+          # r9-venus's whole stream and GFX-05's batches (19 and 4 tests).
+          venus-oracle = pkgs.stdenv.mkDerivation {
+            pname = "r9-venus-oracle-check";
+            version = self.shortRev or "wip";
+            dontUnpack = true;
+            nativeBuildInputs = [ toolchain pkgs.bash pkgs.coreutils pkgs.gnugrep ];
+            buildPhase = ''
+              runHook preBuild
+              set -euo pipefail
+              export HOME="$TMPDIR"
+              export CARGO_HOME="$TMPDIR/cargo-home"
+              export CARGO_NET_OFFLINE=true
+              export R9_VENUS_ORACLE="${oracle}/bin/venus-oracle"
+              mkdir -p work/sys/src/lib work/sys/src/libstd_r9/examples work/tools/r9term/crates
+              cp -r ${./sys/src/lib/r9-venus} work/sys/src/lib/r9-venus
+              cp -r ${./sys/src/lib/r9-draw} work/sys/src/lib/r9-draw
+              cp -r ${./sys/src/libstd_r9/examples/gfx05} work/sys/src/libstd_r9/examples/gfx05
+              cp -r ${./tools/r9term/crates/r9term-draw} work/tools/r9term/crates/r9term-draw
+              chmod -R u+w work
+              cd work
+              cargo test --offline --manifest-path sys/src/lib/r9-venus/Cargo.toml -- --nocapture > ../r9-venus.log 2>&1 || { cat ../r9-venus.log; exit 1; }
+              cat ../r9-venus.log
+              grep -q 'test result: ok. 19 passed' ../r9-venus.log
+              grep -q 'protocol_tests::the_host_takes_every_command_and_its_replies_read_back ... ok' ../r9-venus.log
+              ! grep -q 'the Venus oracle is not built' ../r9-venus.log
+              cargo test --offline --manifest-path sys/src/libstd_r9/examples/gfx05/Cargo.toml -- --nocapture > ../gfx05.log 2>&1 || { cat ../gfx05.log; exit 1; }
+              cat ../gfx05.log
+              grep -q 'test result: ok. 4 passed' ../gfx05.log
+              grep -q 'the_host_takes_every_batch_of_the_run ... ok' ../gfx05.log
+              ! grep -q 'the Venus oracle is not built' ../gfx05.log
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              touch $out
+              runHook postInstall
+            '';
           };
         });
 
@@ -1367,6 +1434,9 @@ EARLY
             type = "app";
             program = "${self.packages.${system}.r9-vm}/bin/r9-vm";
           };
+          # T7: the aarch64 GFX-05 gate through the launcher — Venus on
+          # qemu-virgl's Cocoa/Metal display, read back and drawn.
+          gfx05-a64 = mkVmApp "gfx05-a64" "gfx05-a64.nix";
         }
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           boot-r9-mesh-two-vm-vmnet-a64 = {

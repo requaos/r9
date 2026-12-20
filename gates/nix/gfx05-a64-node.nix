@@ -1,0 +1,11 @@
+# The aarch64 GFX-05 gate's node: the desktop configuration with gfx05 in the
+# closure, booting to the headless rc escape on the desktop kernel.
+{ ... }:
+{
+  imports = [ ./desktop.nix ];
+
+  system.arch = "arm64";
+  boot.kernelProfile = "virtdesktop";
+  boot.kernelParams = [ "desktop_autologin=1" ];
+  programs.gfx05.enable = true;
+}

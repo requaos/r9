@@ -25,6 +25,17 @@
 let
   inherit (lib) optionalString;
 
+  # Darwin's stock QEMU has no Cocoa GLES/Venus: the flake's qemu-virgl
+  # wraps the pinned build with ANGLE/Metal and virglrenderer.
+  qemuPkg =
+    if pkgs.stdenv.hostPlatform.isDarwin
+    then import ../qemu-virgl.nix { inherit pkgs lib; }
+    else pkgs.qemu;
+  qemuBin = arch:
+    if pkgs.stdenv.hostPlatform.isDarwin
+    then "${qemuPkg}/bin/qemu-system-${arch}"
+    else "qemu-system-${arch}";
+
   planEntry = pkgs.writeText "r9-launch-plan.nix" ''
     lib: flake:
     let
@@ -46,8 +57,8 @@ let
         hostSystem = "${hostSystem}";
         r9Image = flake.r9Image."${hostSystem}";
         qemu = {
-          x86_64 = "qemu-system-x86_64";
-          aarch64 = "qemu-system-aarch64";
+          x86_64 = "${qemuBin "x86_64"}";
+          aarch64 = "${qemuBin "aarch64"}";
         };
         ${optionalString (hostSystem == "x86_64-linux") "isoBuilder = (supply \"iso-builder\") // { bin = \"bin/r9-iso-builder\"; };\n    ovmf = \"${pkgs.OVMF.fd}/FV/OVMF.fd\";"}
         kernels = {
@@ -89,7 +100,7 @@ pkgs.writeShellApplication {
     pkgs.nix
     pkgs.expect
     pkgs.dtc
-    pkgs.qemu
+    qemuPkg
     pkgs.procps
   ];
   text = ''

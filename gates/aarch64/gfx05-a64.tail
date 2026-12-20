@@ -1,0 +1,45 @@
+# gates/aarch64/gfx05-a64.tail — the aarch64 GFX-05 gate's capture checks.
+fail_on {GFX05-FAIL}
+fail_on {gpu: boot check FAIL}
+
+proc shell_prompt {name} {
+	expect {
+		-re {(?:term% |% )} { puts stderr "r9-vm: stage ok — $name" }
+		-re [bad] { fail $name "a kernel panic or a check failure before a prompt" }
+		eof     { fail $name "qemu exited early" }
+		timeout { fail $name "timed out waiting for a prompt" }
+	}
+}
+
+proc tail_main {boot} {
+	shell_prompt prompt
+	run_script gfx05-readback {/bin/gfx05 --base '#G' --no-draw} \
+		{GFX05-OK triangle 128x128 read back and checked, not drawn}
+	run_script gfx05-draw {/bin/gfx05 --base '#G'} \
+		{GFX05-OK triangle 128x128 drawn at 16,16 in the scanout}
+}
+
+proc need_match {lines re what} {
+	foreach line $lines {
+		if {[regexp -- $re $line]} { return }
+	}
+	fail "whole-capture" "missing line matching $what"
+}
+
+proc tail_capture {whole boot} {
+	set lines {}
+	foreach line [split $whole "\n"] {
+		lappend lines [string trimright $line "\r"]
+	}
+	need_match $lines {^GFX05: the corner pixel is 40 00 00 ff \(the clear colour\)$} "the corner pixel"
+	need_match $lines {^GFX05: the centre pixel is [0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2} ff \(the three vertices' average\)$} "the centre pixel"
+	need_match $lines {^GFX05: 65536 bytes read back$} "the readback size"
+	need_match $lines {^GFX05-OK triangle 128x128 read back and checked, not drawn$} "the readback OK"
+	need_match $lines {^GFX05-OK triangle 128x128 drawn at 16,16 in the scanout$} "the draw OK"
+	need_match $lines {pci: virtio-gpu 1af4:1050 at} "virtio-gpu PCI"
+	need_match $lines {venus on} "venus on"
+	need_match $lines {virtio-gpu: live backend published} "live backend"
+	need_match $lines {devgpu: blob map selftest ok} "blob map selftest"
+	need_match $lines {devgpu: readback selftest ok} "readback selftest"
+	need_match $lines {^gpu: boot check PASS$} "gpu boot check"
+}
