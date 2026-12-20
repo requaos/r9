@@ -75,7 +75,7 @@ let
 
   pickBaseManifest = { ai, kernelProfile, baseManifest }:
     if baseManifest != null then baseManifest
-    else if lib.hasSuffix "desktop" kernelProfile then "desktop-base"
+    else if lib.hasSuffix "desktop" kernelProfile || kernelProfile == "virtdesktop-debug" then "desktop-base"
     else if ai.objtype == "arm64" then "bootfs"
     else "chain";
 
@@ -83,6 +83,7 @@ let
     if profile == "virt" then "kernel-virt"
     else if profile == "virtcpu" then "kernel-virt-cpu"
     else if profile == "virtdesktop" then "kernel-virt-desktop-release"
+    else if profile == "virtdesktop-debug" then "kernel-virt-desktop-debug"
     else if profile == "q35" || profile == "q35shell"
       || profile == "q35churnshell" then "kernel-x64"
     else if profile == "q35desktop" then "kernel-q35-desktop-release"

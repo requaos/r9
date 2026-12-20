@@ -736,6 +736,29 @@ EARLY
               runHook postInstall
             '';
           };
+          # The desktop kernel's debug build: the T8 HVF live gfx05 proof's
+          # shape, the same store-path contract as the release desktop kernel.
+          kernel-virt-desktop-debug = pkgs.stdenv.mkDerivation {
+            pname = "r9-kernel-virt-desktop-debug";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              ${objcopyExport toolchain}
+              cargo xtask build --arch aarch64 --config virtdesktop
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/aarch64/lib"
+              cp target/aarch64-unknown-none-elf/debug/aarch64 "$out/kernel-virt.elf"
+              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
+              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
+              runHook postInstall
+            '';
+          };
           # 20-15 (ARM-09, the owner's separate-profile decision at 20-12):
           # the devcap-carrying arm64 kernel — kernel-virt's derivation with
           # --config virtcpu (virtshell's dev set plus "cap").  The SAME

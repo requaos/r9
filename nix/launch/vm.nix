@@ -73,6 +73,7 @@ let
             virtshell = virtKernel;
             "virt-release" = virtKernel // (supply "kernel-virt-release");
             virtdesktop = virtKernel // (supply "kernel-virt-desktop-release");
+            virtdesktop-debug = virtKernel // (supply "kernel-virt-desktop-debug");
             virtcpu = virtKernel // (supply "kernel-virt-cpu");
           };
         };
