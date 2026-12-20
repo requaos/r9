@@ -17,11 +17,11 @@
 #   R9_FOSSIL_INDEX_DISK R9_BOOTSTRAP_PHASE
 # Optional env:
 #   R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_MEM R9_SMP R9_RUN_TAG
-#   R9_BOOTSTRAP_TIMEOUT (default 2400)
+#   R9_BOOTSTRAP_TIMEOUT (default 10800)
 #
 # usage: gates/selfhost/rustc-bootstrap-a64.sh
 
-set timeout [expr {[info exists env(R9_BOOTSTRAP_TIMEOUT)] ? $env(R9_BOOTSTRAP_TIMEOUT) : 2400}]
+set timeout [expr {[info exists env(R9_BOOTSTRAP_TIMEOUT)] ? $env(R9_BOOTSTRAP_TIMEOUT) : 10800}]
 foreach v {R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG R9_FOSSIL_DISK R9_FOSSIL_INDEX_DISK R9_BOOTSTRAP_PHASE} {
     if {![info exists env($v)]} {
         puts stderr "rustc-bootstrap-a64: \$$v unset — run via gates/selfhost/rustc-bootstrap-a64.sh"
@@ -38,7 +38,7 @@ set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,g
 set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
 set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "hvf"}]
 set R9_SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "1"}]
-set R9_MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "4096M"}]
+set R9_MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "8192M"}]
 set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "rustc-bootstrap-a64-[pid]-[clock seconds]"}]
 
 exec rm -f $env(R9_SMOKE_LOG)
