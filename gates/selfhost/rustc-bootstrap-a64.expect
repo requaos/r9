@@ -38,7 +38,7 @@ set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,g
 set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
 set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "hvf"}]
 set R9_SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "1"}]
-set R9_MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "8192M"}]
+set R9_MEM [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "16384M"}]
 set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "rustc-bootstrap-a64-[pid]-[clock seconds]"}]
 
 exec rm -f $env(R9_SMOKE_LOG)

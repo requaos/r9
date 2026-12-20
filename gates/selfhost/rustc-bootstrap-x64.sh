@@ -63,7 +63,7 @@
 #   R9_RUST_SRC             pinned rust-lang/rust checkout
 #   R9_RUST_VENDOR          optional prebuilt vendor directory for the Cargo.lock
 #   R9_FOSSIL_SIZE_MIB      default 3072; R9_FOSSIL_BUDGET_MIB default 384
-#   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 8192M)
+#   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 16384M)
 #   R9_BOOTSTRAP_TIMEOUT    expect timeout seconds (default 10800)
 #
 # usage: nix develop -c gates/selfhost/rustc-bootstrap-x64.sh
@@ -903,7 +903,7 @@ case "$R9_ACCEL" in
 	*) err "R9_ACCEL=$R9_ACCEL: want auto|kvm|hvf|tcg" ;;
 esac
 R9_SMP="${R9_SMP:-1}"
-R9_MEM="${R9_MEM:-8192M}"
+R9_MEM="${R9_MEM:-16384M}"
 R9_BOOTSTRAP_TIMEOUT="${R9_BOOTSTRAP_TIMEOUT:-10800}"
 R9_KERNEL="${R9_KERNEL:-$ROOT/target/x86_64-unknown-none-elf/debug/x86_64}"
 [ -f "$R9_KERNEL" ] || err "baseline x86_64 kernel ELF missing at $R9_KERNEL"

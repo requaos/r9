@@ -63,7 +63,7 @@
 #   R9_RUST_SRC             pinned rust-lang/rust checkout
 #   R9_RUST_VENDOR          optional prebuilt vendor directory for the Cargo.lock
 #   R9_FOSSIL_SIZE_MIB      default 3072; R9_FOSSIL_BUDGET_MIB default 384
-#   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 8192M)
+#   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 16384M)
 #   R9_BOOTSTRAP_TIMEOUT    expect timeout seconds (default 10800)
 #
 # usage: nix develop -c gates/selfhost/rustc-bootstrap-a64.sh
@@ -895,7 +895,7 @@ case "$R9_ACCEL" in
 esac
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
 R9_SMP="${R9_SMP:-1}"
-R9_MEM="${R9_MEM:-8192M}"
+R9_MEM="${R9_MEM:-16384M}"
 R9_BOOTSTRAP_TIMEOUT="${R9_BOOTSTRAP_TIMEOUT:-10800}"
 R9_KERNEL="${R9_KERNEL:-$ROOT/target/aarch64-unknown-none-elf/debug/aarch64}"
 [ -f "$R9_KERNEL" ] || err "baseline aarch64 kernel ELF missing at $R9_KERNEL"

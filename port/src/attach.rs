@@ -17,8 +17,9 @@ pub const SG_RONLY: u64 = 0o40;
 pub const SG_CEXEC: u64 = 0o100;
 
 /// The most attached segments one process holds (large linkers like `rust-lld`
-/// mmap hundreds of archives/objects concurrently via `segattach`).
-pub const MAX_ATTACHED: usize = 512;
+/// mmap hundreds of archives/objects concurrently via `segattach`; the final
+/// Stage-2 rustc link adds ~300 rlibs plus the LLVM archives).
+pub const MAX_ATTACHED: usize = 4096;
 
 /// The two classes every system has (segattach(2)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
