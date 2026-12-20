@@ -1574,12 +1574,24 @@ fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64
     (inside && at % bar_size == 0).then_some(at)
 }
 
-/// Which unit's disk raises `intid`: the bind published each bound
-/// disk's INTID (0 = no disk at that unit).  Pure: pinned beside the
-/// handler.
-#[cfg(any(test, dev_sd))]
-fn blk_unit_for_intid(intids: &[u32; MAX_BLK_DEVICES], intid: u32) -> Option<usize> {
-    intids.iter().position(|&mine| mine != 0 && mine == intid)
+/// Which virtio handlers an interrupt on `intid` must run: whether the
+/// NIC sits on the line and the bitmask of bound disk units that do.
+/// PCI INTx lines are shared — qemu virt's slot-mod-4 routing puts the
+/// NIC (slot 1) and a disk in slot 5 on one GIC INTID — and a level line
+/// stays asserted until every device on it is acked.  Pure: pinned beside
+/// the handler.
+#[cfg(any(test, dev_ether, dev_sd))]
+fn virtio_irq_targets(net_intid: u32, blk_intids: &[u32], intid: u32) -> (bool, u32) {
+    if intid == 0 {
+        return (false, 0);
+    }
+    let mut disks = 0u32;
+    for (unit, &bound) in blk_intids.iter().enumerate() {
+        if bound != 0 && bound == intid {
+            disks |= 1 << unit;
+        }
+    }
+    (net_intid != 0 && net_intid == intid, disks)
 }
 
 /// What a bound disk tells `#S`: its size in 512-byte sectors, whether a
@@ -1634,13 +1646,66 @@ static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::
 static VIRTIO_BLK_INTIDS: SyncUnsafeCell<[u32; MAX_BLK_DEVICES]> =
     SyncUnsafeCell::new([0; MAX_BLK_DEVICES]);
 
-/// Whether `intid` is a bound disk's: trap.rs's dispatch asks this of
-/// every INTID it has not placed.
-#[cfg(dev_sd)]
-pub fn is_blk_intid(intid: u32) -> bool {
-    // SAFETY: write-once at bind (boot context, in the arming window,
-    // before the IRQ unmask paths); read lock-free thereafter.
-    blk_unit_for_intid(unsafe { &*VIRTIO_BLK_INTIDS.get() }, intid).is_some()
+/// Whether `intid` belongs to the bound NIC, a bound disk, or both:
+/// trap.rs's dispatch asks this of every INTID it has not placed.
+#[cfg(any(dev_ether, dev_sd))]
+pub fn is_virtio_irq_intid(intid: u32) -> bool {
+    if intid == 0 {
+        return false;
+    }
+    #[cfg(dev_ether)]
+    let net = virtio_irq_intid();
+    #[cfg(not(dev_ether))]
+    let net = 0;
+    #[cfg(dev_sd)]
+    let intids = {
+        // SAFETY: write-once at bind (boot context, in the arming window,
+        // before the IRQ unmask paths); read lock-free thereafter.
+        unsafe { *VIRTIO_BLK_INTIDS.get() }
+    };
+    #[cfg(dev_sd)]
+    let blk: &[u32] = &intids;
+    #[cfg(not(dev_sd))]
+    let blk: &[u32] = &[];
+    let (on_net, disks) = virtio_irq_targets(net, blk, intid);
+    on_net || disks != 0
+}
+
+/// Run every virtio handler whose device sits on `intid` — the NIC and
+/// each bound disk sharing the line.  A shared level-triggered line needs
+/// every device's ISR read-to-ack; handling only the first leaves the
+/// line asserted and re-fires the interrupt forever.
+#[cfg(any(dev_ether, dev_sd))]
+pub fn dispatch_virtio_irq(intid: u32) {
+    #[cfg(dev_ether)]
+    let net = virtio_irq_intid();
+    #[cfg(not(dev_ether))]
+    let net = 0;
+    #[cfg(dev_sd)]
+    let intids = {
+        // SAFETY: write-once at bind, before the first gic::enable; read
+        // lock-free from IRQ context.
+        unsafe { *VIRTIO_BLK_INTIDS.get() }
+    };
+    #[cfg(dev_sd)]
+    let blk: &[u32] = &intids;
+    #[cfg(not(dev_sd))]
+    let blk: &[u32] = &[];
+    let (on_net, mut disks) = virtio_irq_targets(net, blk, intid);
+    #[cfg(dev_ether)]
+    if on_net {
+        virtio_net_irq();
+    }
+    #[cfg(not(dev_ether))]
+    let _ = on_net;
+    #[cfg(dev_sd)]
+    while disks != 0 {
+        let unit = disks.trailing_zeros() as usize;
+        disks &= disks - 1;
+        virtio_blk_irq_one(unit);
+    }
+    #[cfg(not(dev_sd))]
+    let _ = &mut disks;
 }
 
 /// Bind every virtio-blk disk the walk found.  Called from main9's virt
@@ -2060,8 +2125,9 @@ fn blk_take(unit: usize, data: &mut [u8]) -> port::Result<()> {
     Ok(())
 }
 
-/// The trap.rs dispatch entry for a disk's INTID.  IRQ-context discipline,
-/// the NIC handler's:
+/// One bound disk's IRQ entry, called by [`dispatch_virtio_irq`] for each
+/// unit whose INTID is on the line.  IRQ-context discipline, the NIC
+/// handler's:
 ///
 /// - The disk's ISR byte is read FIRST (§4.1.4.5): the read resets it and
 ///   deasserts the level line at the source, and the dispatcher's EOI then
@@ -2077,12 +2143,7 @@ fn blk_take(unit: usize, data: &mut [u8]) -> port::Result<()> {
 /// - The one-time prints (the first device fault, the first bad status)
 ///   are the explicit carve-out, under the guard as the NIC's are.
 #[cfg(dev_sd)]
-pub fn virtio_blk_irq(intid: u32) {
-    // SAFETY: write-once at bind, before the first gic::enable; read
-    // lock-free from IRQ context.
-    let Some(unit) = blk_unit_for_intid(unsafe { &*VIRTIO_BLK_INTIDS.get() }, intid) else {
-        return;
-    };
+fn virtio_blk_irq_one(unit: usize) {
     let node = LockNode::new();
     let verdict = {
         let mut guard = VIRTIO_BLK.lock(&node);
@@ -3720,8 +3781,8 @@ mod cap_extents_tests {
 #[cfg(test)]
 mod blk_tests {
     use super::{
-        BLK_BAR_STRIDE, MAX_BLK_DEVICES, blk_bar_at, blk_cache_policy, blk_unit_for_intid,
-        check_blk_cap_extents, int_trigger, is_blk_device, notify_reachable,
+        BLK_BAR_STRIDE, MAX_BLK_DEVICES, blk_bar_at, blk_cache_policy, check_blk_cap_extents,
+        int_trigger, is_blk_device, notify_reachable, virtio_irq_targets,
     };
     use port::virtio::{CapTriple, Caps, FeatureMask};
 
@@ -3859,12 +3920,26 @@ mod blk_tests {
     #[test]
     fn an_interrupt_finds_its_disk_and_no_other() {
         let bound = intids(&[38, 35]);
-        assert_eq!(blk_unit_for_intid(&bound, 38), Some(0));
-        assert_eq!(blk_unit_for_intid(&bound, 35), Some(1));
-        assert_eq!(blk_unit_for_intid(&bound, 37), None, "no disk there");
-        assert_eq!(blk_unit_for_intid(&bound, 36), None, "the NIC's is not a disk's");
-        assert_eq!(blk_unit_for_intid(&bound, 0), None, "0 is no disk's");
-        assert_eq!(blk_unit_for_intid(&intids(&[]), 38), None, "nothing bound");
+        assert_eq!(virtio_irq_targets(0, &bound, 38), (false, 0b0001));
+        assert_eq!(virtio_irq_targets(0, &bound, 35), (false, 0b0010));
+        assert_eq!(virtio_irq_targets(0, &bound, 37), (false, 0), "no disk there");
+        assert_eq!(virtio_irq_targets(36, &bound, 36), (true, 0), "the NIC's is not a disk's");
+        assert_eq!(virtio_irq_targets(0, &bound, 0), (false, 0), "0 is no disk's");
+        assert_eq!(virtio_irq_targets(0, &intids(&[]), 38), (false, 0), "nothing bound");
+    }
+
+    // Shared PCI INTx: qemu virt routes INTA of slot 1 (the NIC) and
+    // slot 5 (a gate disk) to the same GIC INTID.  A level line stays
+    // asserted until every device on it is acked: the dispatch must run
+    // the NIC and every disk whose INTID matches, not just the first.
+    #[test]
+    fn a_shared_intx_line_targets_every_device_on_it() {
+        let bound = intids(&[35, 36, 38, 36]);
+        assert_eq!(virtio_irq_targets(36, &bound, 36), (true, 0b1010));
+        assert_eq!(virtio_irq_targets(36, &bound, 35), (false, 0b0001));
+        assert_eq!(virtio_irq_targets(36, &bound, 37), (false, 0));
+        assert_eq!(virtio_irq_targets(36, &intids(&[]), 36), (true, 0));
+        assert_eq!(virtio_irq_targets(0, &bound, 0), (false, 0));
     }
 
     // The route line's trigger words, from the flags cell.

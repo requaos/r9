@@ -478,22 +478,17 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         // PL011 UART RX (SPI 1 -> INTID 32+1): the devcons read-buffer
         // feed under dev_exec
         33 => platform::pl011::rx_irq(),
-        // virtio-net (dev_ether configs): keyed on the INTID pci.rs
-        // published at bind (0 = unbound — the guard never matches, so a
-        // stray line falls to the unhandled print); zero hardcoded
-        // interrupt numbers (NETDRV-01).  The handler's ISR-byte read
-        // deasserts the level line before the EOI below.
-        #[cfg(dev_ether)]
-        i if i == platform::virt::pci::virtio_irq_intid() && i != 0 => {
-            platform::virt::pci::virtio_net_irq()
+        // virtio-net and virtio-blk (dev_ether/dev_sd configs): keyed on
+        // the INTIDs pci.rs published at bind (0 = unbound — the guard
+        // never matches, so a stray line falls to the unhandled print);
+        // zero hardcoded interrupt numbers (NETDRV-01).  PCI INTx lines
+        // are shared: the dispatch runs every device handler on the line
+        // so each ISR reads-to-ack and the level line drops before the
+        // EOI below.
+        #[cfg(any(dev_ether, dev_sd))]
+        i if platform::virt::pci::is_virtio_irq_intid(i) => {
+            platform::virt::pci::dispatch_virtio_irq(i)
         }
-        // virtio-blk (dev_sd configs): each disk has its own INTID, the
-        // one the walk decoded from the DTB and the bind published before
-        // it armed the line — the handler resolves the unit from it, so a
-        // stray line falls to the unhandled print.  The handler's ISR-byte
-        // read deasserts the level line before the EOI below.
-        #[cfg(dev_sd)]
-        i if platform::virt::pci::is_blk_intid(i) => platform::virt::pci::virtio_blk_irq(i),
         platform::gic::SPURIOUS_INTID => {} // spurious: acked, no EOI
         _ => iprintln!("unhandled IRQ {intid} (raw {raw:#x})"),
     }
