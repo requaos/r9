@@ -170,7 +170,8 @@ fn patch_root_ca_pub(config_path: &str, ca_pub: &str) -> Result<(), String> {
         &NixValue::Str(ca_pub.to_owned()),
     )
     .map_err(|e| format!("patch {config_path}: {e}"))?;
-    fs::write(config_path, patched).map_err(|e| format!("write {config_path}: {e}"))
+    crate::generation::rewrite_file(Path::new(config_path), patched.as_bytes())
+        .map_err(|e| format!("write {config_path}: {e}"))
 }
 
 fn seal_into_device(

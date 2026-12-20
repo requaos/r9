@@ -939,9 +939,15 @@ pub struct DevRandomEntropy;
 
 impl EntropySource for DevRandomEntropy {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), VaultError> {
-        let mut file =
-            File::open("/dev/random").map_err(|e| VaultError::Io(format!("/dev/random: {e}")))?;
-        file.read_exact(out).map_err(|e| VaultError::Io(format!("/dev/random: {e}")))
+        // Before init binds #c on /dev (the bootstrap's install), /dev/random
+        // is absent; the kernel device name is reachable directly.
+        let path = if std::path::Path::new("/dev/random").exists() {
+            "/dev/random"
+        } else {
+            "#c/random"
+        };
+        let mut file = File::open(path).map_err(|e| VaultError::Io(format!("{path}: {e}")))?;
+        file.read_exact(out).map_err(|e| VaultError::Io(format!("{path}: {e}")))
     }
 }
 
@@ -1013,16 +1019,23 @@ pub fn harden_process_memory_at(ctl_path: &str) -> io::Result<()> {
 /// Reads a passphrase from the console with `rawon` on `/dev/consctl`:
 /// characters are not echoed; Backspace/DEL edits; newline ends the line.
 pub fn prompt_console_passphrase(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    // Before init's newns binds #c on /dev (the bootstrap's `install`), the
+    // console is reached through the kernel device name directly.
+    let (cons_path, ctl_path) = if std::path::Path::new("/dev/cons").exists() {
+        ("/dev/cons", "/dev/consctl")
+    } else {
+        ("#c/cons", "#c/consctl")
+    };
     let cons = OpenOptions::new()
         .read(true)
         .write(true)
-        .open("/dev/cons")
-        .map_err(|e| format!("open /dev/cons: {e}"))?;
+        .open(cons_path)
+        .map_err(|e| format!("open {cons_path}: {e}"))?;
     let mut input = &cons;
     let mut output = cons
         .try_clone()
-        .map_err(|e| format!("clone /dev/cons: {e}"))?;
-    let mut ctl = OpenOptions::new().write(true).open("/dev/consctl").ok();
+        .map_err(|e| format!("clone {cons_path}: {e}"))?;
+    let mut ctl = OpenOptions::new().write(true).open(ctl_path).ok();
     prompt_console_passphrase_io(
         prompt,
         &mut input,
