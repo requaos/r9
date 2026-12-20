@@ -1,0 +1,28 @@
+#!/bin/rc
+ok=1
+if(hcmp -s /bin/bar /cfg/r9/generations/gen-0001/sw/@OBJTYPE@/bin/bar) echo REBOOT-OK bar-gen1-sw
+if not { echo REBOOT-FAIL bar-gen1-sw; ok=0 }
+if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs:bar@) echo REBOOT-OK bar-gen1-blake3
+if not { echo REBOOT-FAIL bar-gen1-blake3; ok=0 }
+if(! hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs-gen2:bar@) echo REBOOT-OK bar-not-gen2
+if not { echo REBOOT-FAIL bar-not-gen2; ok=0 }
+if(hcmp -s /bin/paint /cfg/r9/generations/gen-0001/sw/@OBJTYPE@/bin/paint) echo REBOOT-OK paint-restored
+if not { echo REBOOT-FAIL paint-restored; ok=0 }
+if(hcmp -s /bin/paint /cfg/r9/pkgs-store/@SCORE:pkgs:paint@) echo REBOOT-OK paint-blake3
+if not { echo REBOOT-FAIL paint-blake3; ok=0 }
+if(! test -e /bin/clock) echo REBOOT-OK clock-gone
+if not { echo REBOOT-FAIL clock-gone; ok=0 }
+if(test -d /cfg/r9/generations/gen-0001) echo REBOOT-OK gen1-tree
+if not { echo REBOOT-FAIL gen1-tree; ok=0 }
+if(test -d /cfg/r9/generations/gen-0002) echo REBOOT-OK gen2-retained
+if not { echo REBOOT-FAIL gen2-retained; ok=0 }
+if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo REBOOT-OK env-persisted
+if not { echo REBOOT-FAIL env-persisted; ok=0 }
+# The generation's units run under the resident supervisor (LB-1).
+if(test -e /srv/r9-sup.ctl) echo REBOOT-OK supervisor-posted
+if not { echo REBOOT-FAIL supervisor-posted; ok=0 }
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pid4
+if(test -s /tmp/discover.pid4) echo REBOOT-OK discover-under-supervisor
+if not { echo REBOOT-FAIL discover-under-supervisor; ok=0 }
+if(~ $ok 1) echo REBOOT-CHECKS-OK
+if not echo REBOOT-CHECKS-FAIL

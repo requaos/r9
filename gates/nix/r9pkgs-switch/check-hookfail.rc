@@ -1,0 +1,17 @@
+#!/bin/rc
+# Boot 3: the activation stopped at the middle script.
+ok=1
+cur=`{cat /cfg/r9/current}
+if(~ $cur gen-0005) echo HOOKFAIL-OK current
+if not { echo HOOKFAIL-FAIL current $cur; ok=0 }
+if(! test -e /srv/r9-sup.ctl) echo HOOKFAIL-OK no-supervisor
+if not { echo HOOKFAIL-FAIL supervisor-posted; ok=0 }
+ps > /tmp/hookfail.ps
+if(! grep -s discover /tmp/hookfail.ps) echo HOOKFAIL-OK no-discover
+if not { echo HOOKFAIL-FAIL discover-running; ok=0 }
+if(! grep -s crlsync /tmp/hookfail.ps) echo HOOKFAIL-OK no-crlsync
+if not { echo HOOKFAIL-FAIL crlsync-running; ok=0 }
+if(test -x /bin/bar) echo HOOKFAIL-OK binaries-bound
+if not { echo HOOKFAIL-FAIL binaries-bound; ok=0 }
+if(~ $ok 1) echo HOOKFAIL-CHECKS-OK
+if not echo HOOKFAIL-CHECKS-FAIL

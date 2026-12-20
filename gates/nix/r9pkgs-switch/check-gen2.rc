@@ -1,0 +1,32 @@
+#!/bin/rc
+ok=1
+if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs-gen2:bar@) echo GEN2-OK bar-new-blake3
+if not { echo GEN2-FAIL bar-new-blake3; ok=0 }
+if(! hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs:bar@) echo GEN2-OK bar-changed
+if not { echo GEN2-FAIL bar-changed; ok=0 }
+if(! test -e /bin/paint) echo GEN2-OK paint-removed
+if not { echo GEN2-FAIL paint-removed; ok=0 }
+if(test -x /bin/clock) echo GEN2-OK clock-added
+if not { echo GEN2-FAIL clock-added; ok=0 }
+if(hcmp -s /bin/clock /cfg/r9/pkgs-store/@SCORE:pkgs-gen2:clock@) echo GEN2-OK clock-blake3
+if not { echo GEN2-FAIL clock-blake3; ok=0 }
+if(grep -s '^clock ' /cfg/r9/generations/gen-0002/pkgs.lock) echo GEN2-OK lock-clock
+if not { echo GEN2-FAIL lock-clock; ok=0 }
+if(! grep -s '^paint ' /cfg/r9/generations/gen-0002/pkgs.lock) echo GEN2-OK lock-paint-gone
+if not { echo GEN2-FAIL lock-paint-gone; ok=0 }
+bar --once > /tmp/bar2.out
+if(grep -s 'cpu [0-9]*%' /tmp/bar2.out) echo GEN2-OK bar-runs
+if not { echo GEN2-FAIL bar-runs; ok=0 }
+if(grep -s 'UTC' /cfg/r9/generations/gen-0002/svc/timezone) echo GEN2-OK timezone-switched
+if not { echo GEN2-FAIL timezone-switched; ok=0 }
+if(grep -s 'R9_LIVE_GEN=2' /cfg/r9/generations/gen-0002/svc/env.seed) echo GEN2-OK env-switched
+if not { echo GEN2-FAIL env-switched; ok=0 }
+if(grep -s 'fossilbudget=256' /cfg/r9/generations/gen-0002/svc/plan9.ini.frag) echo GEN2-OK plan9-root-switched
+if not { echo GEN2-FAIL plan9-root-switched; ok=0 }
+if(grep -s 'geometricFactor=8' /cfg/r9/generations/gen-0002/svc/git.cfg) echo GEN2-OK git-cfg-switched
+if not { echo GEN2-FAIL git-cfg-switched; ok=0 }
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pid2
+if(hcmp -s /tmp/discover.pid1 /tmp/discover.pid2) echo GEN2-OK daemon-pid-kept
+if not { echo GEN2-FAIL daemon-pid-kept; ok=0 }
+if(~ $ok 1) echo GEN2-CHECKS-OK
+if not echo GEN2-CHECKS-FAIL

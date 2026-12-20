@@ -1,0 +1,29 @@
+#!/bin/rc
+ok=1
+if(hcmp -s /bin/bar /cfg/r9/generations/gen-0001/sw/@OBJTYPE@/bin/bar) echo ROLLBACK-OK bar-gen1-sw
+if not { echo ROLLBACK-FAIL bar-gen1-sw; ok=0 }
+if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs:bar@) echo ROLLBACK-OK bar-gen1-blake3
+if not { echo ROLLBACK-FAIL bar-gen1-blake3; ok=0 }
+if(! hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs-gen2:bar@) echo ROLLBACK-OK bar-not-gen2
+if not { echo ROLLBACK-FAIL bar-not-gen2; ok=0 }
+if(hcmp -s /bin/paint /cfg/r9/generations/gen-0001/sw/@OBJTYPE@/bin/paint) echo ROLLBACK-OK paint-restored
+if not { echo ROLLBACK-FAIL paint-restored; ok=0 }
+if(hcmp -s /bin/paint /cfg/r9/pkgs-store/@SCORE:pkgs:paint@) echo ROLLBACK-OK paint-blake3
+if not { echo ROLLBACK-FAIL paint-blake3; ok=0 }
+if(! test -e /bin/clock) echo ROLLBACK-OK clock-gone
+if not { echo ROLLBACK-FAIL clock-gone; ok=0 }
+if(grep -s 'America/New_York' /cfg/r9/generations/gen-0001/svc/timezone) echo ROLLBACK-OK timezone-restored
+if not { echo ROLLBACK-FAIL timezone-restored; ok=0 }
+if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo ROLLBACK-OK env-restored
+if not { echo ROLLBACK-FAIL env-restored; ok=0 }
+if(grep -s 'fossilbudget=128' /cfg/r9/generations/gen-0001/svc/plan9.ini.frag) echo ROLLBACK-OK plan9-root-restored
+if not { echo ROLLBACK-FAIL plan9-root-restored; ok=0 }
+# This run's answer is its own file: `$1` tells two runs of this file
+# apart.  On a Fossil root `>` cannot overwrite — the kernel's create(2) of
+# a name that exists opens it with OTRUNC, and the server refuses that —
+# so a second run would compare the first one's file.
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pid3$1
+if(hcmp -s /tmp/discover.pid1 /tmp/discover.pid3$1) echo ROLLBACK-OK daemon-pid-kept
+if not { echo ROLLBACK-FAIL daemon-pid-kept; ok=0 }
+if(~ $ok 1) echo ROLLBACK-CHECKS-OK
+if not echo ROLLBACK-CHECKS-FAIL

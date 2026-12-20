@@ -1,0 +1,63 @@
+#!/bin/rc
+ok=1
+for(b in migd migctl git stats bar paint vwhois webfs){
+	if(! test -x /bin/$b){
+		echo GEN1-FAIL missing-/bin/$b
+		ok=0
+	}
+}
+if(~ $ok 1) echo GEN1-OK binaries
+migd --version > /tmp/migd.ver
+if(grep -s '^migd 0\.1\.0$' /tmp/migd.ver) echo GEN1-OK migd-version
+if not { echo GEN1-FAIL migd-version; ok=0 }
+migctl --version > /tmp/migctl.ver
+if(grep -s '^migctl 0\.1\.0$' /tmp/migctl.ver) echo GEN1-OK migctl-version
+if not { echo GEN1-FAIL migctl-version; ok=0 }
+git --version > /tmp/git.ver
+if(grep -s '^r9-git version 0\.1\.0' /tmp/git.ver) echo GEN1-OK git-version
+if not { echo GEN1-FAIL git-version; ok=0 }
+vwhois -p glenda > /tmp/vwhois.out
+if(grep -s 'glenda@#e/site' /tmp/vwhois.out) echo GEN1-OK vwhois-address
+if not { echo GEN1-FAIL vwhois-address; ok=0 }
+if(grep -s 'Glenda McGlashan' /tmp/vwhois.out) echo GEN1-OK vwhois-principal
+if not { echo GEN1-FAIL vwhois-principal; ok=0 }
+webfs -m /mnt/web
+ls /mnt/web > /tmp/web.out
+if(grep -s 'clone' /tmp/web.out) echo GEN1-OK webfs-mount
+if not { echo GEN1-FAIL webfs-mount; ok=0 }
+cat /dev/sysstat > /tmp/live.stats
+cat /dev/swap >> /tmp/live.stats
+stats /tmp/live.stats > /tmp/stats.out
+if(grep -s '^cpus [1-9][0-9]* busy [0-9]*% swap [0-9]*%$' /tmp/stats.out) echo GEN1-OK stats-live
+if not { echo GEN1-FAIL stats-live; ok=0 }
+bar --once > /tmp/bar.out
+if(grep -s 'cpu [0-9]*%' /tmp/bar.out) echo GEN1-OK bar-cpu
+if not { echo GEN1-FAIL bar-cpu; ok=0 }
+if(grep -s 'ram [0-9]*%' /tmp/bar.out) echo GEN1-OK bar-ram
+if not { echo GEN1-FAIL bar-ram; ok=0 }
+if(grep -s 'swap [0-9]*%' /tmp/bar.out) echo GEN1-OK bar-swap
+if not { echo GEN1-FAIL bar-swap; ok=0 }
+if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs:bar@) echo GEN1-OK bar-blake3
+if not { echo GEN1-FAIL bar-blake3; ok=0 }
+if(hcmp -s /bin/paint /cfg/r9/pkgs-store/@SCORE:pkgs:paint@) echo GEN1-OK paint-blake3
+if not { echo GEN1-FAIL paint-blake3; ok=0 }
+for(p in migd migctl r9-git stats bar paint vwhois webfs){
+	if(! grep -s $p /cfg/r9/generations/gen-0001/pkgs.lock){
+		echo GEN1-FAIL lock-$p
+		ok=0
+	}
+}
+if(~ $ok 1) echo GEN1-OK lock
+if(grep -s 'America/New_York' /cfg/r9/generations/gen-0001/svc/timezone) echo GEN1-OK timezone
+if not { echo GEN1-FAIL timezone; ok=0 }
+if(grep -s 'R9_LIVE_GEN=1' /cfg/r9/generations/gen-0001/svc/env.seed) echo GEN1-OK env-seed
+if not { echo GEN1-FAIL env-seed; ok=0 }
+if(grep -s 'fossilbudget=128' /cfg/r9/generations/gen-0001/svc/plan9.ini.frag) echo GEN1-OK plan9-root
+if not { echo GEN1-FAIL plan9-root; ok=0 }
+if(grep -s 'geometricFactor=4' /cfg/r9/generations/gen-0001/svc/git.cfg) echo GEN1-OK git-cfg
+if not { echo GEN1-FAIL git-cfg; ok=0 }
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pid1
+if(test -s /tmp/discover.pid1) echo GEN1-OK daemon-running
+if not { echo GEN1-FAIL daemon-running; ok=0 }
+if(~ $ok 1) echo GEN1-CHECKS-OK
+if not echo GEN1-CHECKS-FAIL

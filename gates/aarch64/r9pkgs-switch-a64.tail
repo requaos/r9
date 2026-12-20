@@ -1,0 +1,261 @@
+# gates/aarch64/r9pkgs-switch-a64.tail — the r9pkgs-switch-r9 series' tail:
+# what its driver keeps once the prelude (nix/launch/prelude.expect) does
+# what every boot does.  Read by the prelude before the common stages, so
+# its declarations hold for them; its tail_main runs after the activation's
+# line.
+#
+# Boot 1 (a virgin Fossil image): /rc/bin/r9-bootstrap installs gen-0001
+# (migd/migctl/r9-git/stats/bar/paint/vwhois/webfs from signed R9PKG01
+# Venti scores); the activation's hooks print their markers and its units
+# start before `r9-system: ready gen-0001`.  Then, through /srv/r9-sup.ctl:
+# a test the watchdog reverts (gen-0002: updated bar Venti score, paint
+# removed, clock added; discover keeps its PID), the gen-0002 upgrade, a
+# rollback to gen-0001 with bit-exact BLAKE3-addressed binaries, a test
+# that is confirmed, and the rollback that leaves gen-0001 for boot 2.
+#
+# Boot 2: the same image; gen-0001 is activated at boot, discover runs
+# under the supervisor, and the rollback persisted; then the generation
+# whose middle activation script fails (gen-0005) is switched to.
+#
+# Boot 3: the activation stops at `r9-system: FAIL
+# system.activationScripts/b-middle` — its last line: no units, no
+# supervisor — and the shell that follows rolls back in-process.
+#
+# The configuration files and the check scripts are on the root, as the
+# gate's image stages them: /cfg/r9/configuration-gen{1,2}.nix,
+# configuration-hookfail.nix and check-*.rc.
+
+# The checks' own FAIL markers, everywhere.
+fail_on {GEN[0-9]-FAIL}
+fail_on {ROLLBACK-FAIL}
+fail_on {REBOOT-FAIL}
+fail_on {TEST-FAIL}
+fail_on {HOOKFAIL-FAIL}
+fail_on {GEN[0-9]-CHECKS-FAIL}
+fail_on {ROLLBACK-CHECKS-FAIL}
+fail_on {REBOOT-CHECKS-FAIL}
+fail_on {TEST-CHECKS-FAIL}
+fail_on {HOOKFAIL-CHECKS-FAIL}
+# A process that ended with a status — in every boot but the third, whose
+# failing hook ends with one by design.
+if {$boot != 3} {
+	fail_on {process [0-9]+ exited: "[^"]+"}
+}
+# Boot 3's activation stops at the middle script.
+expect_fail 3 {system\.activationScripts/b-middle}
+
+# The activation of `gen` at boot: its hooks' lines in their order, the
+# units, and `ready` — the last line it prints (README §2's contract).  The
+# shell's prompt may come among these; it is not waited for here.
+proc activation {gen started} {
+	stage hook-pre {LB1-HOOK pre\r*\n}
+	stage hook-pre-ok {r9-hook boot\.preActivationCommands ok\r*\n}
+	stage hook-net {LB1-HOOK script-net\r*\n}
+	stage hook-net-ok {r9-hook system\.activationScripts/net ok\r*\n}
+	stage hook-say {LB1-HOOK script-say\r*\n}
+	stage hook-say-ok {r9-hook system\.activationScripts/say ok\r*\n}
+	stage units [format {r9-sup: OK gen=%s kept=0 stopped=0 reloaded=0 started=%d\r*\n} $gen $started]
+	stage hook-post {LB1-HOOK post\r*\n}
+	stage hook-post-ok {r9-hook boot\.postBootCommands ok\r*\n}
+}
+
+# What comes before the activation's line.
+proc tail_activation {boot} {
+	if {$boot == 1} {
+		# A virgin root: the bootstrap installs gen-0001, then execs init.
+		stage install {Installed gen-0001 sysname=pkg01 digest=[0-9a-f]{64} units=2\r*\n}
+		stage initrd {initrd-rebuild-required gen-0001\r*\n}
+		activation gen-0001 2
+	} elseif {$boot == 2} {
+		activation gen-0001 2
+	} else {
+		stage hook-first {HOOKLEG first\r*\n}
+		stage hook-first-ok {r9-hook system\.activationScripts/a-first ok\r*\n}
+		stage hook-middle {HOOKLEG middle\r*\n}
+		stage hook-middle-fail {r9-hook system\.activationScripts/b-middle FAIL failed-on-purpose\r*\n}
+	}
+}
+
+# `r9-rebuild status` until the watchdog's test is over: `gen` is current
+# again and the state stable.  A status still testing is asked again.
+proc until_stable {name gen} {
+	global bad noise
+	set tries 0
+	while {1} {
+		incr tries
+		if {$tries > 60} { fail $name "still testing after 60 statuses" }
+		cmd {r9-rebuild status}
+		expect {
+			-re "% ${noise}r9-rebuild status\r*\n" { }
+			-re [bad] { fail $name "a check failure before the command echo" }
+			eof     { fail $name "qemu exited early" }
+			timeout { fail $name "timed out waiting for command echo" }
+		}
+		set seen testing
+		expect {
+			-re [format {STATUS gen=%s [^\r\n]* state=stable [^\r\n]*units=crlsync,discover\r*\n} $gen] {
+				set seen stable
+			}
+			-re {STATUS [^\r\n]* state=testing\([^\r\n]*\) [^\r\n]*units=crlsync,discover\r*\n} { }
+			-re [bad] { fail $name "a check failure in the status" }
+			eof     { fail $name "qemu exited early" }
+			timeout { fail $name "timed out waiting for the status" }
+		}
+		expect {
+			-re {(?=% )} { }
+			-re [bad] { fail $name "a check failure before the prompt" }
+			eof     { fail $name "qemu exited early" }
+			timeout { fail $name "timed out waiting for the prompt" }
+		}
+		if {$seen eq "stable"} {
+			puts stderr "r9-vm: stage ok — $name (after $tries statuses)"
+			return
+		}
+		after 3000
+	}
+}
+
+proc tail_main {boot} {
+	if {$boot == 1} {
+		fresh_prompt prompt
+
+		run check1 {r9-rebuild check --config /cfg/r9/configuration-gen1.nix --arch aarch64} {
+			{OK sysname=pkg01 domain=glenda\.r9 arch=aarch64 digest=[0-9a-f]{64} units=2}
+		}
+		run status1 {r9-rebuild status} {
+			{STATUS gen=gen-0001 desired=gen-0001 previous=- state=stable session=synced units=crlsync,discover}
+		}
+		run current1 {cat /cfg/r9/current} {{gen-0001}}
+		run_script gen1-checks {rc /cfg/r9/check-gen1.rc} {GEN1-CHECKS-OK}
+
+		run check2 {r9-rebuild check --config /cfg/r9/configuration-gen2.nix --arch aarch64} {
+			{OK sysname=pkg01 domain=glenda\.r9 arch=aarch64 digest=[0-9a-f]{64} units=2}
+		}
+
+		# A test the watchdog reverts: gen-0002's binaries are bound and its
+		# units run; /cfg/r9/current does not move.
+		run test-revert {r9-rebuild test --config /cfg/r9/configuration-gen2.nix --revert-after 45} {
+			{gen=gen-0002 kept=2 stopped=0 reloaded=0 started=0 session_pending=0 watchdog=45s revert_to=gen-0001}
+		}
+		run_script test-checks {rc /cfg/r9/check-test.rc} {TEST-CHECKS-OK}
+		until_stable watchdog-revert gen-0001
+		run current-reverted {cat /cfg/r9/current} {{gen-0001}}
+		run_script revert-checks {rc /cfg/r9/check-rollback.rc} {ROLLBACK-CHECKS-OK}
+
+		run switch2 {r9-rebuild switch --config /cfg/r9/configuration-gen2.nix --arch aarch64 --root / --apply} {
+			{OK gen=gen-0003 kept=2 stopped=0 reloaded=0 started=0}
+			{APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+			{STATUS gen=gen-0003 desired=gen-0003 previous=gen-0001 state=stable session=synced units=crlsync,discover}
+		}
+		run current2 {cat /cfg/r9/current} {{gen-0003}}
+		run_script gen2-checks {rc /cfg/r9/check-gen2.rc} {GEN2-CHECKS-OK}
+
+		run rollback {r9-rebuild rollback --to gen-0001 --root / --apply} {
+			{Rolled back to gen-0001 kept=2 stopped=0 reloaded=0 started=0}
+			{APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+			{STATUS gen=gen-0001 desired=gen-0001 previous=gen-0003 state=stable session=synced units=crlsync,discover}
+		}
+		run current3 {cat /cfg/r9/current} {{gen-0001}}
+		run_script rollback-checks {rc /cfg/r9/check-rollback.rc 2} {ROLLBACK-CHECKS-OK}
+
+		# A test that is confirmed: gen-0004 stays, and becomes current.
+		run test-confirm {r9-rebuild test --config /cfg/r9/configuration-gen2.nix --revert-after 600} {
+			{gen=gen-0004 kept=2 stopped=0 reloaded=0 started=0 session_pending=0 watchdog=600s revert_to=gen-0001}
+		}
+		run status-testing {r9-rebuild status} {
+			{STATUS gen=gen-0004 desired=gen-0004 previous=gen-0001 state=testing\(revert_to=gen-0001,deadline=[0-9]+,remaining=[0-9]+\) session=synced units=crlsync,discover}
+		}
+		run confirm {r9-rebuild confirm} {
+			{confirmed gen=gen-0004}
+		}
+		run current-confirmed {cat /cfg/r9/current} {{gen-0004}}
+		run status-confirmed {r9-rebuild status} {
+			{STATUS gen=gen-0004 desired=gen-0004 previous=gen-0001 state=stable session=synced units=crlsync,discover}
+		}
+		run rollback-again {r9-rebuild rollback --to gen-0001 --root / --apply} {
+			{Rolled back to gen-0001 kept=2 stopped=0 reloaded=0 started=0}
+			{APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+			{STATUS gen=gen-0001 desired=gen-0001 previous=gen-0004 .*units=crlsync,discover}
+		}
+		run current4 {cat /cfg/r9/current} {{gen-0001}}
+
+		run snap-prep {echo snap > /tmp/r9pkgs-snapctl} {}
+		run snap {dd -if /tmp/r9pkgs-snapctl -of /adm/ctl -trunc 0 -quiet 1} {}
+		run boot1-ok {echo BOOT1-OK} {
+			{BOOT1-OK}
+		}
+	} elseif {$boot == 2} {
+		# gen-0001 is activated at boot (tail_activation): the hooks, the
+		# units, `ready`.
+		fresh_prompt prompt
+		run current2b {cat /cfg/r9/current} {{gen-0001}}
+		run_script reboot-checks {rc /cfg/r9/check-reboot.rc} {REBOOT-CHECKS-OK}
+		run status2 {r9-rebuild status} {
+			{STATUS gen=gen-0001 desired=gen-0001 previous=- state=stable session=synced units=crlsync,discover}
+		}
+		# The generation whose middle activation script fails: switched to here
+		# (a switch runs no hooks), activated by boot 3.
+		run switch-hookfail {r9-rebuild switch --config /cfg/r9/configuration-hookfail.nix --arch aarch64 --root / --apply} {
+			{OK gen=gen-0005 kept=2 stopped=0 reloaded=0 started=0}
+			{APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+			{STATUS gen=gen-0005 desired=gen-0005 previous=gen-0001 state=stable session=synced units=crlsync,discover}
+		}
+		run boot2-ok {echo BOOT2-OK} {
+			{BOOT2-OK}
+		}
+	} else {
+		# Boot 3: the middle script fails; the activation's last line names
+		# it (the prelude's stage).
+		fresh_prompt prompt
+		run current3 {cat /cfg/r9/current} {{gen-0005}}
+		run_script hookfail-checks {rc /cfg/r9/check-hookfail.rc} {HOOKFAIL-CHECKS-OK}
+		# No resident is posted: the rollback is today's in-process one.
+		run rollback-fallback {r9-rebuild rollback --to gen-0001 --root / --apply} {
+			{Rolled back to gen-0001 kept=2 stopped=0 reloaded=0 started=0}
+			{APPLIED kept=2 stopped=0 reloaded=0 started=0 session_pending=0}
+			{STATUS gen=gen-0001 .*units=crlsync,discover}
+		}
+		run current-fallback {cat /cfg/r9/current} {{gen-0001}}
+		run boot3-ok {echo BOOT3-OK} {
+			{BOOT3-OK}
+		}
+	}
+}
+
+# The checks that read the whole capture.
+proc tail_capture {whole boot} {
+	if {[regexp -- {-(?:FAIL|CHECKS-FAIL)} $whole]} {
+		fail "whole-capture" "a check FAIL marker appears in the capture"
+	}
+	if {$boot != 3} {
+		return
+	}
+	# The FAIL line is the activation's last: nothing of the hooks, the units
+	# or boot-activate itself is printed after it, only the shell that
+	# follows.  The text after the line is cut from the newline that ENDS it:
+	# `string first` takes the haystack before a start index, and given the
+	# index alone it searched that number, so the whole capture was read
+	# again (run 7 of 2026-12-19 failed on the hooks' own earlier lines).
+	set at [string first "r9-system: FAIL system.activationScripts/b-middle" $whole]
+	if {$at < 0} { fail "whole-capture" "the FAIL line is not in the capture" }
+	set nl [string first "\n" $whole $at]
+	if {$nl < 0} { fail "whole-capture" "the FAIL line has no end" }
+	set rest [string range $whole $nl end]
+	if {[regexp -line {^r9-[a-z]} $rest]} {
+		fail "whole-capture" "the activation printed after its FAIL line"
+	}
+	foreach {line want} {
+		{r9-system: ready} 0
+		{r9-sup: OK} 0
+		{HOOKLEG last} 0
+		{r9-hook system\.activationScripts/c-last} 0
+		{r9-hook system\.activationScripts/a-first ok} 1
+		{r9-hook system\.activationScripts/b-middle FAIL} 1
+		{HOOKLEG first} 1
+		{HOOKLEG middle} 1
+		{r9-system: FAIL} 1
+	} {
+		set got [regexp -all -lineanchor $line $whole]
+		if {$got != $want} { fail "whole-capture" "'$line' begins $got lines of the capture, want $want" }
+	}
+}

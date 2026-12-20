@@ -1,0 +1,14 @@
+#!/bin/rc
+ok=1
+if(hcmp -s /bin/bar /cfg/r9/pkgs-store/@SCORE:pkgs-gen2:bar@) echo TEST-OK bar-gen2
+if not { echo TEST-FAIL bar-gen2; ok=0 }
+if(hcmp -s /bin/clock /cfg/r9/pkgs-store/@SCORE:pkgs-gen2:clock@) echo TEST-OK clock
+if not { echo TEST-FAIL clock; ok=0 }
+cur=`{cat /cfg/r9/current}
+if(~ $cur gen-0001) echo TEST-OK current-unmoved
+if not { echo TEST-FAIL current-unmoved; ok=0 }
+grep -l discover /proc/[0-9]*/args > /tmp/discover.pidt
+if(hcmp -s /tmp/discover.pid1 /tmp/discover.pidt) echo TEST-OK daemon-pid-kept
+if not { echo TEST-FAIL daemon-pid-kept; ok=0 }
+if(~ $ok 1) echo TEST-CHECKS-OK
+if not echo TEST-CHECKS-FAIL

@@ -1,0 +1,61 @@
+# gates/aarch64/fossil-root-a64.tail — the Fossil-root gate's capture checks.
+fail_on {process [0-9]+ exited: "[^1"]}
+
+proc tail_main {boot} {
+	stage ready {r9-system: ready gen-[0-9]{4}\r*\n}
+	fresh_prompt prompt
+}
+
+set burst_hashes [list \
+    "3a063fd17ca19306cbf764c73a7ea149b274d867\t/usr/glenda/burst-01.txt" \
+    "cc116f5f595d5b9139ae5f5948e78cb2e3cd6ee9\t/usr/glenda/burst-02.txt" \
+    "c1bca4df8034539a3df03012e806c7d138cf7bc6\t/usr/glenda/burst-03.txt" \
+    "2171046c2dba1dfd855b74a3e5a61e374d14f736\t/usr/glenda/burst-04.txt" \
+    "bee4c43caab47ffef10e4c4b6d10fc682ffd84cb\t/usr/glenda/burst-05.txt" \
+    "78b3a00491e0bae81cae2d590db6b076aeffeea4\t/usr/glenda/burst-06.txt"]
+set tail_hashes [list \
+    "55a1f63e3932910b184474c4196e90267d03785b\t/usr/glenda/tail-01.txt" \
+    "8a04c0ed35808fcf3d49588f237c82089d93e1b7\t/usr/glenda/tail-02.txt"]
+
+proc need_line {lines want} {
+	if {[lsearch -exact $lines $want] < 0} {
+		fail "whole-capture" "missing line: $want"
+	}
+}
+
+proc need_match {lines re what} {
+	foreach line $lines {
+		if {[regexp -- $re $line]} { return }
+	}
+	fail "whole-capture" "missing line matching $what"
+}
+
+proc tail_capture {whole boot} {
+	global burst_hashes tail_hashes
+	if {[regexp -- {paqfs\.\.\.} $whole]} {
+		fail "whole-capture" "paqfs... appears in the capture"
+	}
+	if {[regexp -- {process [0-9]+ exited: "[^1"]} $whole]} {
+		fail "whole-capture" "a failed process (status other than 1) appears in the capture"
+	}
+	set lines {}
+	foreach line [split $whole "\n"] {
+		lappend lines [string trimright $line "\r"]
+	}
+	set stats0 {index=disk hits=[0-9]+ misses=[0-9]+ evictions=[0-9]+ overflow=[0-9]+ overflow_capacity=[0-9]+ buckets=[0-9]+ cache_entries=[0-9]+ cache_used=[0-9]+ cache_bytes=[0-9]+ replay=0}
+	set stats1 {index=disk hits=[0-9]+ misses=[0-9]+ evictions=[0-9]+ overflow=[0-9]+ overflow_capacity=[0-9]+ buckets=[0-9]+ cache_entries=[0-9]+ cache_used=[0-9]+ cache_bytes=[0-9]+ replay=[1-9][0-9]?}
+	if {$boot == 1} {
+		need_line $lines "fossil-persist-ok"
+		need_match $lines $stats0 "index=disk ... replay=0"
+		foreach h $burst_hashes { need_line $lines $h }
+		need_line $lines "BOOT1-OK"
+	} else {
+		need_match $lines $stats1 "index=disk ... replay=1..99"
+		foreach h $burst_hashes { need_line $lines $h }
+		foreach h $tail_hashes { need_line $lines $h }
+		need_line $lines "stor13-burst-01 alpha bravo charlie"
+		need_line $lines "stor13-tail-02 victor whiskey xray"
+		need_line $lines "fossil-persist-ok"
+		need_line $lines "boot2-write-ok"
+	}
+}
