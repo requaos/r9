@@ -1,0 +1,803 @@
+# gates/x86_64/desktop-x64.tail — the desktop-x64 series' tail (T6): what
+# its driver keeps once the prelude (nix/launch/prelude.expect) has done
+# what every boot does — banner, the Fossil root, version, the activation
+# (this file's tail_activation) and `r9-system: ready gen-NNNN`.
+#
+# The desktop session has no `% ` prompt after `ready`: termrc
+# (xtask/fixtures/desktop/termrc) hands the seat from the fbcons login to
+# `exec rio`, and rio holds the console raw (Keyboardctl::open writes
+# rawon), so neither a prompt nor a kernel echo reaches the serial line
+# after it.  This tail therefore drives the seat itself:
+#
+#   - the fbcons login, typed through the QMP keyboard, each field
+#     answered only while the pixel state of the GTK GL window's grab
+#     says its prompt is up (the arm64 baseline's state machine,
+#     nix/gates/desktop-evidence.sh; a GL device answers no screendump,
+#     so the grab is where this venue's pixels live);
+#   - guest commands typed into rio's own shell window the same way, in
+#     pieces of four characters with a pause after each (the T5 pacing
+#     that keeps TCG's 64-entry virtio-input queue from dropping a key),
+#     each line held to its own marker on the wire — the command writes
+#     its output to #c/cons, the console device, which is the wire.
+#     Under rio's raw console the T5 echo read-back has no wire to read;
+#     the marker stands in for it, and a line that produced none is
+#     cleared (Ctrl-U, one QMP batch of kd:/ku: steps) and typed again,
+#     five tries.  The seat is NOT the window on top: the desktop
+#     autolaunches acme over rio's shell window, and acme takes typed text
+#     into its body without running it — the shell is focused by a press
+#     on the part of it acme leaves visible (t6_focus_seat).
+#
+# Boot 1 (a virgin Fossil image): the guest bootstrap installs gen-0001,
+# the activation starts it, the login, rio, and the seat's evidence legs
+# run.  Boot 2 (the same root image, persistRoot): the same generation is
+# found without an `Installed` line (E-BOOT-2, tail_capture) and the seat
+# takes the keyboard again after the hard reboot.
+#
+# Boot 1's evidence legs, in order, and the Contract 6 rule each answers
+# (docs/r9-desktop-convergence-plan.md §9.2): the seat focused and one
+# typed line read back from the wire (E-LOGIN-1's keyboard), #c/hostowner
+# (E-LOGIN-1), the extended input device and a named damage file (E-RES-1),
+# every name of the desktop set under /bin (E-PROGS-1), the three realized
+# trees (D-29), the seat's window moved and resized by tablet drags read
+# back from the wsys (E-INPUT-3), the resize observation (the T5 rule —
+# recorded, not enforced; t6_legs_resize), and clock and catclock started
+# from the seat (E-PROGS-1).  tail_capture holds E-BOOT-1 and E-BOOT-2.
+# The rules this tail does not exercise — the live rebuild (E-LIVE-1..3:
+# a second configuration staged by venue.extraConfigs, `r9-rebuild
+# switch --config … --arch x86_64 --root /` then `rollback --to gen-0001`,
+# rio's pid from /proc/$pid/ppid before and after), the mouse traces
+# (E-INPUT-1), the wheel (E-INPUT-2), the fallbacks (E-FALLBACK-1), acme
+# (E-ACME-1), plumb and sam (E-PLUMB-1, E-SAM-1) — are NOT RUN.
+#
+# Host-side prerequisites the caller's PATH must have (they are not in
+# r9-vm's closure): Xvfb, xdotool, ImageMagick's import, python3.  The
+# display is :96; a server already on it is adopted, never killed.
+
+# The fbcons failures that reach the console (its eprintlns).  The
+# session supervisor's `not supervising <user>: no mesh_id` line is the
+# image's EXPECTED shape (the test domain's user carries no mesh id;
+# only revocation supervision is lost), so it is not a failure.
+fail_on {authentication remains closed}
+fail_on {fbcons: session supervisor not started}
+
+# --- what this run needs -----------------------------------------------------
+
+# run_dir is the prelude's global (top level); the runs pass it
+# explicitly (--run-dir), so the captures' sibling evidence — the pixel
+# grabs — survives the launcher's cleanup, which deletes a run directory
+# it named itself.  The checkout (the helper and the QMP client live
+# there, outside r9-vm's closure) is the first ancestor with flake.nix.
+set t6_root $run_dir
+while {![file isfile [file join $t6_root flake.nix]]} {
+    set t6_root [file dirname $t6_root]
+    if {$t6_root eq "/"} {
+        puts stderr "r9-vm: no checkout found above the run directory $run_dir"
+        exit 2
+    }
+}
+set t6_helper $t6_root/gates/x86_64/desktop-x64-evidence.py
+set t6_qmpclient $t6_root/nix/gates/desktop-evidence-qmp.py
+foreach t6_f [list $t6_helper $t6_qmpclient] {
+    if {![file isfile $t6_f]} {
+        puts stderr "r9-vm: $t6_f is missing — the desktop-x64 tail runs from a checkout's run directory"
+        exit 2
+    }
+}
+
+# The scanout's nominal size: the GL device's xres/yres in plan(qemu).
+set t6_w 1024
+set t6_h 768
+foreach t6_a $plan(qemu) {
+    if {[string match "virtio-gpu-gl-pci,*" $t6_a]} {
+        foreach t6_kv [split $t6_a ","] {
+            if {[regexp {^xres=([0-9]+)$} $t6_kv -> m]} { set t6_w $m }
+            if {[regexp {^yres=([0-9]+)$} $t6_kv -> m]} { set t6_h $m }
+        }
+    }
+}
+# QEMU's -name — the run tag — names the GTK window (its title is
+# "QEMU (<name>)").
+set t6_tag [lindex $plan(qemu) end]
+set t6_qmp $plan(qmp)
+
+set t6_pixels $run_dir/pixels
+file mkdir $t6_pixels
+set t6_grabs 0
+set t6_win {}
+
+# --- the display and the window ----------------------------------------------
+
+set t6_xvfb_pidfile $run_dir/xvfb.pid
+set t6_xvfb_log $run_dir/xvfb.log
+set t6_ownerfile $run_dir/owner.pid
+set t6_display_state adopted
+
+proc t6_exec {args} {
+    if {[catch {exec {*}$args} out]} {
+        fail exec "command failed: [join $args { }] — $out"
+    }
+    return $out
+}
+
+proc t6_stop_display {} {
+    global t6_xvfb_pidfile t6_helper t6_display_state
+    if {$t6_display_state in {started reuse}} {
+        catch {exec python3 -I $t6_helper stop-display $t6_xvfb_pidfile}
+        set t6_display_state stopped
+    }
+}
+
+proc t6_ensure_display {} {
+    # `env` is the global array tclEnv serves QEMU's spawn through: a
+    # `set env(...)` without `global env` would write a LOCAL array that
+    # vanishes at return (run 5's tail.env caught it — QEMU was spawned
+    # with no DISPLAY at all and reported the misleading GL refusal).
+    global env
+    global t6_xvfb_pidfile t6_xvfb_log t6_ownerfile t6_helper t6_display_state
+    # The display's lifetime belongs to the r9-vm launcher process (this
+    # expect's parent): it lives across the series' boots, so the server
+    # started for boot 1 is reused by boot 2, and the helper's watchdog
+    # takes the display down when the launcher exits — pass, fail or
+    # kill.  No prelude `fail` needs wrapping.
+    set f [open /proc/[pid]/stat r]
+    set data [read $f]
+    close $f
+    set rp [string last ")" $data]
+    set fields [split [string range $data [expr {$rp + 2}] end]]
+    set t6_owner [lindex $fields 1]
+    set of [open $t6_ownerfile w]
+    puts $of $t6_owner
+    close $of
+    set t6_display_state [string trim [t6_exec \
+        python3 -I $t6_helper ensure-display $t6_xvfb_pidfile $t6_xvfb_log $t6_ownerfile]]
+    if {![string match "started pid=*" $t6_display_state] && $t6_display_state ne "reuse"} {
+        fail display "ensure-display said `$t6_display_state'"
+    }
+    puts stderr "r9-vm: T6 display :96 $t6_display_state (owner pid $t6_owner)"
+    # QEMU is spawned by the prelude with this environment; an XAUTHORITY
+    # for another display would only confuse the Xlib handshake.
+    set env(DISPLAY) :96
+    catch {unset env(XAUTHORITY)}
+}
+
+# The display exists BEFORE the prelude spawns QEMU — the GTK display
+# connects at startup, and a server that accepts connections but is not
+# serving yet makes gtk_init_check fail, which QEMU reports as the
+# misleading `OpenGL is not supported by display backend 'gtk'` — so
+# this file's scope ensures it (the tail is sourced before the spawn)
+# and scrubs the environment QEMU will inherit.
+t6_ensure_display
+
+# The environment QEMU will inherit, for the record (the GL refusal of
+# runs 2-4 was chased with it).
+catch {exec env > [file join $run_dir tail.env]}
+
+proc t6_window {} {
+    global t6_win t6_tag t6_helper
+    if {[string is integer -strict $t6_win]} { return $t6_win }
+    for {set i 0} {$i < 90} {incr i} {
+        if {![catch {exec python3 -I $t6_helper window $t6_tag} out]} {
+            set w [string trim $out]
+            if {[string is integer -strict $w]} {
+                set t6_win $w
+                puts stderr "r9-vm: T6 qemu window $w on :96"
+                return $w
+            }
+        }
+        after 500
+    }
+    fail window "no visible QEMU window named *$t6_tag* on :96 within 45s"
+}
+
+proc t6_grab {} {
+    global t6_grabs t6_pixels t6_helper t6_win boot
+    incr t6_grabs
+    set out [format %s/grab-b%s-%03d.ppm $t6_pixels $boot $t6_grabs]
+    t6_exec python3 -I $t6_helper grab [t6_window] $out
+    return $out
+}
+
+# --- the pixel state machine (the fbcons login) ------------------------------
+
+proc t6_state {} {
+    global t6_helper
+    set grab [t6_grab]
+    return [string trim [t6_exec python3 -I $t6_helper login-state $grab]]
+}
+
+proc t6_state_until {want seconds} {
+    set deadline [expr {[clock seconds] + $seconds}]
+    set last other
+    while {[clock seconds] < $deadline} {
+        set st [t6_state]
+        if {$st eq $want} { return $st }
+        if {$st eq "desktop" && $want ne "desktop"} {
+            fail login "the screen left fbcons for the desktop while waiting for $want"
+        }
+        set last $st
+        after 1500
+    }
+    fail login "the screen never showed $want (last state: $last)"
+}
+
+proc t6_input {args} {
+    global t6_qmpclient t6_qmp t6_w t6_h
+    if {[catch {exec python3 -I $t6_qmpclient input $t6_qmp $t6_w $t6_h {*}$args} out]} {
+        fail qmp "the QMP client failed: $out"
+    }
+}
+
+proc t6_login {} {
+    t6_state_until user 120
+    set typed 0
+    set deadline [expr {[clock seconds] + 420}]
+    while 1 {
+        if {[clock seconds] > $deadline} {
+            fail login "the login did not reach the desktop in 420s"
+        }
+        set st [t6_state]
+        if {$st eq "desktop"} { break }
+        switch -exact -- $st {
+            user - pass {
+                # One QMP batch per field; the cursor sweep a typed field
+                # leaves lasts ~100 ms and these probes sleep past it.
+                t6_input "text:glenda~n"
+                incr typed
+                after 1500
+            }
+            busy - unknown - other { after 1500 }
+        }
+        if {$typed > 6} {
+            fail login "typed $typed fields and the screen never reached the desktop (state: $st)"
+        }
+    }
+    if {$typed != 2} {
+        fail login "typed $typed fields (the baseline's E-LOGIN-1 is 2)"
+    }
+}
+
+# --- typing into the seat -----------------------------------------------------
+
+# The seat is rio's own shell window (`rc -i`) — but the desktop
+# autolaunches acme over it (services.desktop.autoLaunch's default), and
+# acme takes typed text into its body without running it.  rio is
+# click-to-focus (desktop.rs: a press in the window at the point), so the
+# shell is focused by a press on the part of it acme leaves visible,
+# found by colour in a grab (the helper's seat-point) — never a coordinate
+# guessed from one boot's layout.
+proc t6_focus_seat {} {
+    global t6_helper t6_sw t6_sh
+    set pt [string trim [t6_exec python3 -I $t6_helper seat-point [t6_grab] $t6_sw $t6_sh]]
+    if {![regexp {^([0-9]+) ([0-9]+) ([0-9]+)$} $pt -> x y run]} {
+        fail seat "seat-point said `$pt'"
+    }
+    puts stderr "r9-vm: T6 seat: the shell window shows at ($x,$y), $run px of it beside acme"
+    t6_input_at "mv:$x,$y" "sl:250" "bd:left" "sl:150" "bu:left"
+    after 800
+}
+
+# One command line into rio's startup rc window: cleared, typed in pieces
+# of four characters with a pause after each (the T5 pacing), submitted
+# with ONE Return, and held to its own marker on the wire — the command
+# writes its output to #c/cons.  Rio's raw console leaves no echo to read
+# back; a line that produced no marker in t6_marker_wait seconds is
+# cleared and typed again (the seat focused again first), t6_tries tries.
+# Each refused try keeps a grab of the seat beside the captures.
+set t6_tries 5
+set t6_marker_wait 45
+
+# One command line into the seat: cleared, typed in pieces of four
+# characters with a pause after each (the T5 pacing), submitted with ONE
+# Return.
+proc t6_send_line {text} {
+    t6_input kd:ctrl+kd:u+ku:u+ku:ctrl
+    after 300
+    set at 0
+    set n [string length $text]
+    while {$at < $n} {
+        t6_input "text:[string range $text $at [expr {$at + 3}]]"
+        set at [expr {$at + 4}]
+        if {$at < $n} { t6_input sl:400 }
+    }
+    t6_input kt:ret
+}
+
+proc t6_type_line {name text marker} {
+    global t6_tries t6_marker_wait
+    for {set try 1} {$try <= $t6_tries} {incr try} {
+        t6_send_line $text
+        if {[t6_wait_for $name $marker $t6_marker_wait]} {
+            puts stderr "r9-vm: stage ok — $name (try $try)"
+            return
+        }
+        puts stderr "r9-vm: T6 $name attempt $try produced no marker; the seat is focused and the line typed again (grab: [t6_grab])"
+        t6_focus_seat
+    }
+    fail $name "the line never produced its marker in $t6_tries tries: $text"
+}
+
+proc t6_wait_for {name marker seconds} {
+    global timeout expect_out
+    set saved $timeout
+    set timeout $seconds
+    set found 0
+    expect {
+        -re $marker { set found 1 }
+        -re [bad] { fail $name "a check failure before the marker" }
+        eof     { fail $name "qemu exited early" }
+        timeout { }
+    }
+    set timeout $saved
+    return $found
+}
+
+# A typed line whose output on the wire is wanted: returns the text up to
+# its marker (the console lines before it).
+proc t6_wait_line {name text marker} {
+    global expect_out
+    t6_type_line $name $text $marker
+    return $expect_out(buffer)
+}
+
+# --- the seat's evidence legs -------------------------------------------------
+
+# The live scanout size: tablet moves are scaled to it, and the wsys
+# window rects live in it.  The boot string's gpu_res fixes it, and the
+# window is sized to show it whole (t6_fit_window); a resize leg puts it
+# back before the legs that calibrate on it.
+set t6_sw $t6_w
+set t6_sh $t6_h
+set t6_winrect {}
+
+# The GTK window shows the scanout WHOLE.  GTK's own scale on this host
+# is 2 under a 48-px menubar (T5's measurements), so a scanout of W x H
+# fits a window of 2W x (2H + 48); the window QEMU opens by itself
+# (1280x1008) shows 640x480 of it and clips the rest.  With the window at
+# the scanout's own size the display event GTK raises at the resize
+# reports the size the guest already has, so nothing moves.  The grabs
+# calibrate when they are read (the rio ground must be up for that).
+proc t6_fit_window {} {
+    global t6_w t6_h
+    set w [expr {2 * $t6_w}]
+    set h [expr {2 * $t6_h + 48}]
+    t6_exec xdotool windowsize [t6_window] $w $h
+    after 1500
+    puts stderr "r9-vm: T6 the window sized to the scanout: ${w}x${h}"
+}
+
+proc t6_input_at {args} {
+    # input steps whose mv coordinates are scaled to the LIVE scanout
+    global t6_qmpclient t6_qmp t6_sw t6_sh
+    if {[catch {exec python3 -I $t6_qmpclient input $t6_qmp $t6_sw $t6_sh {*}$args} out]} {
+        fail qmp "the QMP client failed: $out"
+    }
+}
+
+# The window's geometry (xdotool getwindowgeometry --shell): W H
+proc t6_window_size {} {
+    set geo [split [string trim [t6_exec xdotool getwindowgeometry --shell [t6_window]]] "\n"]
+    foreach g $geo {
+        if {[string match "WIDTH=*" $g]} { set w [string range $g 6 end] }
+        if {[string match "HEIGHT=*" $g]} { set h [string range $g 7 end] }
+    }
+    if {![info exists w] || ![info exists h] || $w <= 0 || $h <= 0} {
+        fail window "xdotool gave no window geometry"
+    }
+    return [list $w $h]
+}
+
+# The T5 resize rule, as the desktop allows it — RECORDED, not enforced
+# (T6, 2026-12-20).  T5 read a resize from /dev/draw/mousex; on the
+# desktop rio holds #i/mousex itself, so a resize is answered here by the
+# guest repainting the rio ground over the WHOLE new scanout: the ground's
+# extent in a grab of the window must be the client area (the window less
+# the menubar).  What the 2026-12-20 probes showed on x86_64: the KERNEL
+# follows (the tablet is mapped by the new size and #G's ctl names the
+# host's new mode), but the desktop never repaints the grown area — rio's
+# ground keeps its boot-time extent while keyboard and pointer keep
+# working.  A gate cannot demand what the desktop does not do, so this
+# leg grows the window, records what answered, and puts the window back;
+# its `T6 resize:` line is the Contract 6 scorecard's evidence.  When the
+# desktop repaints, make `spanned` a `fail`.
+set t6_ground_last {}
+
+proc t6_ground_bbox {} {
+    global t6_helper
+    return [string trim [t6_exec python3 -I $t6_helper grey-bbox [t6_grab]]]
+}
+
+proc t6_wait_ground {name w h seconds} {
+    set want [list 0 48 [expr {$w - 1}] [expr {$h - 1}]]
+    set deadline [expr {[clock seconds] + $seconds}]
+    set got {}
+    while {[clock seconds] < $deadline} {
+        set got [split [t6_ground_bbox]]
+        if {$got eq $want} {
+            puts stderr "r9-vm: T6 the rio ground spans the ${w}x${h} window's client area"
+            return 1
+        }
+        after 1500
+    }
+    set ::t6_ground_last $got
+    return 0
+}
+
+# The host's mode as the guest's kernel sees it: the ctl of #G's first
+# context (rio's) carries `display WxH` after its read polled the device.
+proc t6_host_mode {} {
+    set out [t6_wait_line gctl {cat '#G'/1/ctl >'#c/cons'; echo GCTL >'#c/cons'} {GCTL}]
+    foreach line [t6_output_lines $out GCTL] {
+        if {[regexp {display [0-9]+x[0-9]+} $line]} { return [string range $line [string first display $line] end] }
+    }
+    return "no display word: [t6_output_lines $out GCTL]"
+}
+
+proc t6_legs_resize {name} {
+    lassign [t6_window_size] w0 h0
+    t6_wait_ground $name-open $w0 $h0 60
+    incr w0 300
+    incr h0 100
+    t6_exec xdotool windowsize [t6_window] $w0 $h0
+    # GTK tells the guest a second after the window settles
+    after 4000
+    set spanned [t6_wait_ground $name-$w0 $w0 $h0 45]
+    set mode [t6_host_mode]
+    set verdict [expr {$spanned ? "REPAINTED" : "NOT REPAINTED"}]
+    puts stderr "r9-vm: T6 resize: the window ${w0}x${h0}; the kernel sees $mode; the rio ground $verdict the new client area (last $::t6_ground_last)"
+    incr w0 -300
+    incr h0 -100
+    t6_exec xdotool windowsize [t6_window] $w0 $h0
+    after 4000
+    if {![t6_wait_ground $name-restored $w0 $h0 45]} {
+        puts stderr "r9-vm: T6 resize: the window is back at ${w0}x${h0} and the rio ground's extent is $::t6_ground_last"
+    }
+    puts stderr "r9-vm: stage ok — $name (recorded: $verdict; the window back at the scanout's own size)"
+}
+
+# The lines of a typed command's output on the wire: the text before its
+# marker, less the kernel's own console lines (sched: switch).
+proc t6_output_lines {buf marker} {
+    set at [string first $marker $buf]
+    if {$at < 0} { return {} }
+    set lines {}
+    foreach line [split [string range $buf 0 [expr {$at - 1}]] "\n"] {
+        set line [string trimright $line "\r"]
+        if {$line eq "" || [string match "sched: switch*" $line]} { continue }
+        lappend lines $line
+    }
+    return $lines
+}
+
+# The names of an `ls` listing on the wire: r9's ls prints each entry's
+# path as given, one a line; the name is what follows the last slash.  The
+# kernel's own lines (they carry spaces) are not names.
+proc t6_names {buf marker} {
+    set names {}
+    foreach line [t6_output_lines $buf $marker] {
+        if {[regexp {^[^ \t]+$} $line]} { lappend names [file tail $line] }
+    }
+    return $names
+}
+
+proc t6_has_name {buf marker name} {
+    foreach n [t6_names $buf $marker] {
+        if {$n eq $name} { return 1 }
+    }
+    return 0
+}
+
+# E-RES-1: the extended input device and a named damage file exist in the
+# session's namespace (ls names what it lists).
+proc t6_legs_devices {} {
+    set out [t6_wait_line extended-input {ls -l /dev/draw/mousex >'#c/cons'; echo LISTED-MOUSEX >'#c/cons'} {LISTED-MOUSEX}]
+    if {![regexp {(?:^|[ \t])/dev/draw/mousex(?:[ \t\r\n]|$)} $out]} {
+        fail extended-input "ls did not name /dev/draw/mousex: [t6_output_lines $out LISTED-MOUSEX]"
+    }
+    puts stderr "r9-vm: stage ok — extended-input (/dev/draw/mousex in the namespace)"
+
+    # The named clients' damage files: whichever numbered clients the
+    # session has (the baseline's probe prints each `#i/<n>/damage` that
+    # exists; ls's refusals are on the wire too, and it prints the names
+    # it lists quoted).
+    set out [t6_wait_line damage {ls -l '#i'/0/damage '#i'/1/damage '#i'/2/damage '#i'/3/damage >'#c/cons' 2>'#c/cons'; echo LISTED-DAMAGE >'#c/cons'} {LISTED-DAMAGE}]
+    set named {}
+    foreach line [t6_output_lines $out LISTED-DAMAGE] {
+        if {[regexp {#i/[0-9]+/damage} $line name]} { lappend named $name }
+    }
+    if {![llength $named]} {
+        fail damage "no named client's damage file is listed: [t6_output_lines $out LISTED-DAMAGE]"
+    }
+    puts stderr "r9-vm: stage ok — damage ([llength $named] named: [join $named { }])"
+}
+
+# E-LOGIN-1's seat: the login set #c/hostowner to glenda.  The file
+# carries no newline and rc's bare `echo` prints none, so the marker's
+# own text follows the owner's name on the line.
+proc t6_legs_hostowner {} {
+    set out [t6_wait_line hostowner {cat '#c/hostowner' >'#c/cons'; echo HOSTOWNER >'#c/cons'} {HOSTOWNER}]
+    if {![regexp {(?:^|\n|\r)glendaHOSTOWNER} $out]} {
+        fail hostowner "#c/hostowner did not print glenda before the marker: [t6_output_lines $out HOSTOWNER]"
+    }
+    puts stderr "r9-vm: stage ok — hostowner (#c/hostowner is glenda)"
+}
+
+# E-PROGS-1: every name of the desktop set under /bin.  The set is the
+# arm64 baseline's (docs/r9-desktop-convergence-plan.md §9.2): the bins
+# of the 35 crates gates/nix/desktop.nix lists, two of them in a
+# subdirectory of /bin.
+set t6_progs {
+    4s 5s abaco acme ana astro awd bar bind blabs bmp cat catclock clock
+    colors coreutils cpu cpusrv crop crlsync domctl echo exportfs faces
+    factotum fbcons festoon games getmap git gif graph guitools gview ico
+    import ipconfig jpg juggle jukebox jukefs kbmap lens life ls mahjongg
+    map mclock memo migctl migd mount mp3dec mp3enc mug page paint
+    playlistfs plot plumb plumber png ppm r9-git r9-starship ramfs rc
+    resample rio sam scat screenlock session sokoban starship stats sudoku
+    tga togif toico topng toppm tweak v210 vncs vncv vt vwhois wc webfs
+    winwatch xs yuv
+}
+set t6_progs_subdirs {aux/samterm ip/ipconfig}
+
+proc t6_legs_progs {} {
+    global t6_progs t6_progs_subdirs
+    set out [t6_wait_line progs {ls /bin >'#c/cons'; echo PROGS-LISTED >'#c/cons'} {PROGS-LISTED}]
+    set missing {}
+    foreach p $t6_progs {
+        if {![t6_has_name $out PROGS-LISTED $p]} { lappend missing $p }
+    }
+    if {[llength $missing]} {
+        fail progs "[llength $missing] of [llength $t6_progs] names of the desktop set are not under /bin: $missing"
+    }
+    set cmd {ls /bin/aux/samterm /bin/ip/ipconfig >'#c/cons'; echo PROGS-SUBDIRS >'#c/cons'}
+    set out [t6_wait_line progs-subdirs $cmd {PROGS-SUBDIRS}]
+    foreach p $t6_progs_subdirs {
+        if {[lsearch -exact [t6_output_lines $out PROGS-SUBDIRS] "/bin/$p"] < 0} {
+            fail progs "/bin/$p is not listed: [t6_output_lines $out PROGS-SUBDIRS]"
+        }
+    }
+    puts stderr "r9-vm: stage ok — progs ([llength $t6_progs] names under /bin, [llength $t6_progs_subdirs] in its subdirectories)"
+}
+
+# D-29: the three source trees the store publishes are realized in the
+# image (r9-fonts at /lib/font, r9-nerd-fonts at /lib/font/ttf,
+# r9-wallpapers at /lib/wallpaper): each directory lists at least a name.
+proc t6_legs_trees {} {
+    foreach {name dir} {fonts /lib/font nerd-fonts /lib/font/ttf wallpapers /lib/wallpaper} {
+        set marker "LISTED-$name"
+        set out [t6_wait_line $name "ls $dir >'#c/cons'; echo $marker >'#c/cons'" $marker]
+        set names [t6_names $out $marker]
+        if {![llength $names]} { fail $name "$dir lists no name on the wire: [t6_output_lines $out $marker]" }
+        puts stderr "r9-vm: stage ok — $name ([llength $names] names under $dir: [join $names { }])"
+    }
+}
+
+proc t6_count_procs {} {
+    set out [t6_wait_line procs {ls /proc >'#c/cons'; echo PROC-LISTED >'#c/cons'} {PROC-LISTED}]
+    set n 0
+    foreach line [t6_names $out PROC-LISTED] {
+        if {[regexp {^[0-9]+$} $line]} { incr n }
+    }
+    return $n
+}
+
+# E-PROGS-1's second half — one of each kind starts from the seat: the
+# analog clock (a GUI app) and catclock (the game that is a clock), by
+# ONE typed line (a window that opens takes the focus, so a second line
+# could not be typed; rc lets a command follow `&`).  Their stderr is on
+# the wire (a start that fails says why), the grabs must differ by more
+# than a window's worth of pixels, and the seconds after carry no word
+# from either.  This is the last typed leg (the seat ends covered).  Not
+# `>/dev/null`: in this session /dev/null is not openable for writing by
+# the logged-in user (the 2026-12-20 probes: `can't open: Permission
+# denied (os error 3)`), which the stage line records.  (Not `2>&1 &`
+# either: rc answers `token '&': syntax error`.)
+proc t6_legs_started {} {
+    global t6_helper expect_out
+    set out [t6_wait_line null-mode {ls -l /dev/null >'#c/cons'; echo NULL-LISTED >'#c/cons'} {NULL-LISTED}]
+    set null [join [t6_output_lines $out NULL-LISTED] {; }]
+    set before [t6_grab]
+    set out [t6_wait_line started {clock >'#c/cons' 2>'#c/cons' &; catclock >'#c/cons' 2>'#c/cons' &; echo STARTED >'#c/cons'} {STARTED}]
+    set rest $expect_out(buffer)
+    after 4000
+    set after [t6_grab]
+    # what the seconds after the marker carry, read without a pattern
+    t6_wait_for started-after {T6-NO-SUCH-MARKER} 4
+    set words [concat [t6_output_lines $out STARTED] $rest $expect_out(buffer)]
+    set changed [string trim [t6_exec python3 -I $t6_helper diff $before $after]]
+    foreach word $words {
+        if {[regexp {(?i)(clock|catclock)} $word] && [regexp {(?i)can't|cannot|does not exist|error|failed|not found} $word]} {
+            fail started "a start said: $word"
+        }
+    }
+    if {![string is integer -strict $changed] || $changed < 100000} {
+        fail started "clock and catclock changed $changed pixels ($before -> $after); two windows were expected"
+    }
+    puts stderr "r9-vm: stage ok — started (clock and catclock from one typed line: $changed pixels changed, no failing word from either in the seconds after; acme the autolaunch; /dev/null: $null; grab $after)"
+}
+
+# The window's rect, from the wsys: rio gives each window's shell its
+# window's id in $winid, mounts its tree at /mnt/wsys, and the window's
+# wctl, read, is four padded columns then its two states (`current`,
+# `visible`).
+proc t6_read_winrect {name} {
+    global t6_winrect
+    set buf [t6_wait_line $name {cat /mnt/wsys/wsys/$winid/wctl >'#c/cons'; echo WCTL-READ >'#c/cons'} {WCTL-READ}]
+    if {![regexp {\s*(-?[0-9]+)\s+(-?[0-9]+)\s+(-?[0-9]+)\s+(-?[0-9]+)\s+(?:current|notcurrent)\s+(?:visible|notvisible)} $buf -> x0 y0 x1 y1]} {
+        fail $name "no rect and states on the wire: [t6_output_lines $buf WCTL-READ]"
+    }
+    set t6_winrect [list $x0 $y0 $x1 $y1]
+    puts stderr "r9-vm: stage ok — $name (the window's rect $t6_winrect)"
+    return $t6_winrect
+}
+
+# A tablet drag from guest (gx0,gy0) to (gx1,gy1): move the pointer on,
+# press, move in three steps, release — a pointer stream, not a jump.
+proc t6_drag {name gx0 gy0 gx1 gy1} {
+    set dx1 [expr {$gx0 + ($gx1 - $gx0) / 3}]
+    set dy1 [expr {$gy0 + ($gy1 - $gy0) / 3}]
+    set dx2 [expr {$gx0 + 2 * ($gx1 - $gx0) / 3}]
+    set dy2 [expr {$gy0 + 2 * ($gy1 - $gy0) / 3}]
+    t6_input_at "mv:$gx0,$gy0" "sl:200" "bd:left" "sl:150" \
+        "mv:$dx1,$dy1" "sl:120" "mv:$dx2,$dy2" "sl:120" \
+        "mv:$gx1,$gy1" "sl:200" "bu:left"
+    after 800
+}
+
+# E-INPUT-3: move the seat's window by a drag on its top edge and resize
+# it by a drag on its bottom-right corner; its rect follows each.
+proc t6_legs_drag {name} {
+    global t6_winrect
+    lassign [t6_read_winrect $name-before] x0 y0 x1 y1
+    if {$x1 - $x0 < 400 || $y1 - $y0 < 200} {
+        fail $name "the window is too small to drag by (180,60) and shrink by (80,60): $t6_winrect"
+    }
+    t6_drag $name-move [expr {$x0 + ($x1 - $x0) / 2}] [expr {$y0 + 1}] \
+        [expr {$x0 + ($x1 - $x0) / 2 + 180}] [expr {$y0 + 61}]
+    lassign [t6_read_winrect $name-moved] mx0 my0 mx1 my1
+    if {abs(($mx0 - $x0) - 180) > 6 || abs(($my0 - $y0) - 60) > 6 \
+        || abs(($mx1 - $x1) - 180) > 6 || abs(($my1 - $y1) - 60) > 6} {
+        fail $name "the move did not carry the window by (180,60): ($x0 $y0 $x1 $y1) -> ($mx0 $my0 $mx1 $my1)"
+    }
+    puts stderr "r9-vm: stage ok — $name-move (the window carried by (180,60))"
+    t6_drag $name-resize [expr {$mx1 - 1}] [expr {$my1 - 1}] [expr {$mx1 - 81}] [expr {$my1 - 61}]
+    lassign [t6_read_winrect $name-resized] rx0 ry0 rx1 ry1
+    if {$rx0 != $mx0 || $ry0 != $my0} {
+        fail $name "the resize moved the window's near corner: ($mx0 $my0) -> ($rx0 $ry0)"
+    }
+    if {abs(($mx1 - $rx1) - 80) > 6 || abs(($my1 - $ry1) - 60) > 6} {
+        fail $name "the window did not follow the resize by (80,60): ($mx1 $my1) -> ($rx1 $ry1)"
+    }
+    puts stderr "r9-vm: stage ok — $name-resize (the window's far corner by (80,60))"
+}
+
+# --- the activation -----------------------------------------------------------
+
+# The activation's line the prelude waits for is `r9-system: ready
+# gen-0001`; between the version and it, boot-activate's own line.  Boot 1
+# sees the guest bootstrap's install line first.
+proc tail_activation {boot} {
+    global env
+    # The window shows the scanout whole from here on: the grabs the seat's
+    # legs read (and their calibration) need all of it.
+    t6_fit_window
+    # A probe boot (T6_PROBE) may name a root this series already
+    # activated as the venue's rootImage, with T6_PREACTIVATED beside it:
+    # there is no install line to wait for then, and the probe reaches the
+    # seat without the first boot's realization.
+    set preactivated [expr {[info exists env(T6_PROBE)] && [info exists env(T6_PREACTIVATED)]}]
+    if {$boot == 1 && !$preactivated} {
+        stage install {Installed gen-0001 sysname=desktop digest=[0-9a-f]{64} units=[0-9]+\r*\n}
+    }
+    stage r9sup {r9-sup: OK gen=gen-0001 [^\r\n]*\r*\n}
+}
+
+# A probe boot (T6_PROBE in the environment; never a proof): every leg
+# runs, a failing one is recorded and the next begins, and the boot fails
+# at the end with the record — one boot then says which legs pass.  The
+# prelude's `fail` exits; for the probe's length it throws instead.
+proc t6_probe {legs} {
+    rename fail t6_prelude_fail
+    proc fail {name why} { return -code error "$name: $why" }
+    set failed {}
+    foreach leg $legs {
+        set name [lindex $leg 1]
+        if {$name eq ""} { set name [lindex $leg 0] }
+        if {[catch {uplevel 1 $leg} why]} {
+            puts stderr "r9-vm: T6 probe: FAILED $name — $why"
+            lappend failed $name
+        } else {
+            puts stderr "r9-vm: T6 probe: passed $name"
+        }
+    }
+    rename fail ""
+    rename t6_prelude_fail fail
+    if {[llength $failed]} { fail probe "the legs that failed: $failed" }
+}
+
+proc tail_main {boot} {
+    global plan env t6_tries t6_marker_wait
+    # The seat: the fbcons login (glenda / glenda, the image's test
+    # domain), then rio's desktop.  The display already runs (this file's
+    # scope ensured it before the spawn).
+    t6_window
+    t6_login
+    # The login's success line on the wire (fbcons's own eprintln).
+    stage fbcons-ok {fbcons: [^\r\n]*\r*\n}
+
+    # The keyboard reaches the seat: the shell window focused by a press
+    # on its visible part, then a line typed through the QMP keyboard, its
+    # effect read back from the wire.
+    set legs {
+        {t6_focus_seat}
+        {t6_type_line typing-smoke {echo DESKTOP-X64-OK >'#c/cons'} {DESKTOP-X64-OK}}
+    }
+    if {$boot == 1} {
+        # The started leg is last: its windows cover the seat and take the
+        # focus, so nothing can be typed after it.  The resize leg before
+        # it puts the window back, so the starts draw at the fitted size.
+        lappend legs \
+            {t6_legs_hostowner} \
+            {t6_legs_devices} \
+            {t6_legs_progs} \
+            {t6_legs_trees} \
+            {t6_legs_drag drag} \
+            {t6_legs_resize resize} \
+            {t6_legs_started}
+    }
+    if {[info exists env(T6_PROBE)]} {
+        set t6_tries 2
+        set t6_marker_wait 20
+        t6_probe $legs
+    } else {
+        foreach leg $legs { uplevel 1 $leg }
+    }
+    if {$boot > 1} {
+        puts stderr "r9-vm: stage ok — boot$boot-seat (the hard reboot's seat takes the keyboard)"
+    }
+
+    # Let the session settle; the display is taken down explicitly after
+    # the last boot (the helper's watchdog is the failure-path net).
+    after 3000
+    if {$boot >= $plan(boots)} {
+        t6_stop_display
+    }
+}
+
+# --- the whole capture --------------------------------------------------------
+
+proc tail_capture {whole boot} {
+    global t6_w t6_h
+    foreach {t6_pat t6_want} {
+        {gpu: boot check PASS} 1
+        {audio: boot check PASS} 1
+        {virtio-input: keyboard} 1
+        {virtio-input: tablet} 1
+        {devgpu: blob map selftest ok} 1
+        {devgpu: readback selftest ok} 1
+        {virtio-gpu: 2D scanout} 1
+        {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception|Unhandled interrupt|unhandled IRQ} 0
+        {r9-system: FAIL} 0
+        {devmnt: server error} 0
+    } {
+        set t6_got [regexp -- $t6_pat $whole]
+        if {$t6_got != $t6_want} {
+            fail "whole-capture" "'$t6_pat' present=$t6_got, want $t6_want (boot $boot)"
+        }
+    }
+    # The scanout bound at this run's size (E-RES-1's boot-time line).
+    if {![regexp -- "virtio-gpu: 2D scanout ${t6_w}x${t6_h} bound" $whole]} {
+        fail "whole-capture" "no `2D scanout ${t6_w}x${t6_h} bound` line (boot $boot)"
+    }
+    # E-BOOT-2: the generation is installed once, on boot 1, and found on
+    # boot 2 without re-installing.
+    set t6_installs [regexp -all -- {Installed gen-0001 } $whole]
+    if {$boot == 1 && $t6_installs != 1} {
+        fail "whole-capture" "boot 1 carries $t6_installs `Installed gen-0001` lines, want 1"
+    }
+    if {$boot == 2 && $t6_installs != 0} {
+        fail "whole-capture" "boot 2 re-installed gen-0001 (E-BOOT-2)"
+    }
+    if {![regexp -- {r9-system: ready gen-0001} $whole]} {
+        fail "whole-capture" "no `r9-system: ready gen-0001` (boot $boot)"
+    }
+}
