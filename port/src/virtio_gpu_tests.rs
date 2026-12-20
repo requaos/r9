@@ -2038,6 +2038,67 @@ fn the_readback_selftest_runs_through_the_real_backend() {
     assert_eq!(scanout_pixel(&backing, 80, 79), [0; 4], "clear where nothing was drawn");
 }
 
+/// Given a rows buffer, the readback hands the caller the whole rectangle
+/// as the scanout's own bytes — the part the scanout's edge took away too,
+/// and when nothing of it lands inside the scanout at all.
+#[test]
+fn a_readback_hands_its_rows_to_the_caller() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let dma = MockDma::new(256, 256);
+    let backing = Rc::clone(&dma.bytes);
+    let backend = readback_backend(&sim, &aperture, dma, 256, 256);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let ctx = open_context(&mut device);
+    let blob =
+        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None).expect("blob");
+    let image = readback_image(64);
+    device.blob_store(ctx, blob.gpu_res_id, 0, &image).expect("store");
+    let rect = GpuRect::new(1, 2, 8, 4);
+
+    // At (252, 252) the scanout takes the last 4x4; the caller takes all 8x4.
+    let mut rows = Vec::new();
+    let shown = devgpu::readback_rows(
+        device.backend_mut(),
+        blob.gpu_res_id,
+        rect,
+        64,
+        252,
+        252,
+        4096,
+        Some(&mut rows),
+    )
+    .expect("readback");
+    assert_eq!(shown, Some(GpuRect::new(252, 252, 4, 4)));
+    assert_eq!(rows.len(), 8 * 4 * 4);
+    for y in 0..4usize {
+        let from = (2 + y) * 64 + 4;
+        assert_eq!(&rows[y * 32..y * 32 + 32], &image[from..from + 32], "row {y}");
+    }
+    // The scanout holds what it held: the rectangle's top-left 4x4.
+    let from = (2 + 3) * 64 + (1 + 3) * 4;
+    let want: [u8; 4] = image[from..from + 4].try_into().expect("a pixel");
+    assert_eq!(scanout_pixel(&backing, 255, 255), want);
+
+    // Outside the scanout altogether: nothing is shown, and the rows are
+    // still the readback's.
+    let mut rows = Vec::new();
+    let shown = devgpu::readback_rows(
+        device.backend_mut(),
+        blob.gpu_res_id,
+        rect,
+        64,
+        300,
+        300,
+        4096,
+        Some(&mut rows),
+    )
+    .expect("readback");
+    assert_eq!(shown, None);
+    assert_eq!(rows.len(), 8 * 4 * 4);
+    assert_eq!(scanout_pixel(&backing, 255, 255), want, "the scanout is not touched");
+}
+
 /// Clipped at the scanout's edge, the readback keeps the rectangle's
 /// top-left part — the pixel at the destination is the source's (x, y).
 #[test]

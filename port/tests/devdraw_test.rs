@@ -114,9 +114,13 @@ struct RecordingBlit {
 }
 
 impl HostBlit for RecordingBlit {
-    fn blit(&mut self, cmd: &BlitCmd) -> Result<()> {
+    fn blit(&mut self, cmd: &BlitCmd, _rows: &mut Vec<u8>) -> Result<()> {
         self.log.borrow_mut().calls.push(*cmd);
         Ok(())
+    }
+
+    fn blob_len(&self, _res: u32) -> Option<u64> {
+        Some(4096)
     }
 }
 

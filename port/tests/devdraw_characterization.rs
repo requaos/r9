@@ -236,20 +236,28 @@ fn scanout(fb: &Framebuffer2D, dirty: Option<Rect>) -> port::Result<()> {
 struct LocalBlit(Rc<RefCell<Vec<BlitCmd>>>);
 
 impl HostBlit for LocalBlit {
-    fn blit(&mut self, cmd: &BlitCmd) -> port::Result<()> {
+    fn blit(&mut self, cmd: &BlitCmd, _rows: &mut Vec<u8>) -> port::Result<()> {
         if cmd.src_res == REFUSED_RES {
             return Err("hostblit: refused");
         }
         self.0.borrow_mut().push(*cmd);
         Ok(())
     }
+
+    fn blob_len(&self, _res: u32) -> Option<u64> {
+        Some(64 * 1024)
+    }
 }
 
 struct GlobalBlit;
 
 impl HostBlit for GlobalBlit {
-    fn blit(&mut self, cmd: &BlitCmd) -> port::Result<()> {
+    fn blit(&mut self, cmd: &BlitCmd, _rows: &mut Vec<u8>) -> port::Result<()> {
         if cmd.src_res == REFUSED_RES { Err("hostblit: refused") } else { Ok(()) }
+    }
+
+    fn blob_len(&self, _res: u32) -> Option<u64> {
+        Some(64 * 1024)
     }
 }
 

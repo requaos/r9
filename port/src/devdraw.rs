@@ -9,12 +9,15 @@
 //!
 //! Every image carries `gpu_res_id: Option<u32>`.  When a `'d'` that
 //! reduces to a copy (opaque mask, non-replicated source, S or an opaque
-//! SoverD) names two images that both have a host resource and a
-//! [`HostBlit`] hook is installed, the core hands the copy to the hook —
-//! live, the readback that draws the source's bytes into the scanout —
-//! and touches no image pixels.  Otherwise the draw runs through the
-//! pure-safe software port of libmemdraw `memimagedraw` in this file.
-//! `bind_gpu_resource` is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
+//! SoverD) has a source with a host resource and a [`HostBlit`] hook is
+//! installed, the core hands the copy to the hook — live, the readback
+//! that takes the source's rows out of its blob, into the scanout as well
+//! when the destination is the scanout's resource — and puts the rows it
+//! returns into the destination image, as a load would: a window's image
+//! then carries them for its owner's composite, and the scanout mirrors
+//! the image.  Otherwise the draw runs through the pure-safe software
+//! port of libmemdraw `memimagedraw` in this file.  `bind_gpu_resource`
+//! is the `/dev/wsys/<id>/wctl` / `ctl` binding seam.
 //!
 //! Layouts follow draw(3): 51-byte `'b'`, 45-byte two-point `'d'` and the
 //! 2-byte `'D'` debug toggle.
@@ -540,7 +543,9 @@ fn draw_err<T>(r: DrawResult<T>) -> Result<T> {
 /// source image, in its own coordinates, and the destination point.
 /// `src_stride` is the source image's bytes to a row and `src_origin` its
 /// top-left pixel: the image's pixels lie in its resource from offset 0,
-/// a row at a time (four bytes to a pixel).
+/// a row at a time (four bytes to a pixel).  `dst_res` is the
+/// destination's host resource when it has one — live, the scanout's —
+/// and 0 when it has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitCmd {
     pub src_res: u32,
@@ -551,10 +556,15 @@ pub struct BlitCmd {
     pub src_origin: Point,
 }
 
-/// The host copy seam: a `memdraw` replacement that touches no image
-/// pixels.
+/// The host copy seam.  A `blit` reads the command's rectangle out of
+/// the source's blob into `rows` — `4 × width` bytes a row, `height`
+/// rows, in the scanout's memory order — and, when the destination is
+/// the scanout's resource, lays them into the scanout; the core puts the
+/// rows into the destination image.
 pub trait HostBlit {
-    fn blit(&mut self, cmd: &BlitCmd) -> Result<()>;
+    fn blit(&mut self, cmd: &BlitCmd, rows: &mut Vec<u8>) -> Result<()>;
+    /// The size of the mapped blob `res`, when the host has one.
+    fn blob_len(&self, res: u32) -> Option<u64>;
 }
 
 /// One image's geometry and host binding.
@@ -1154,13 +1164,18 @@ impl DrawDevice {
         self.clients.len()
     }
 
-    /// Bind a window image to a host resource (the `/dev/wsys` seam).
+    /// Bind a window image to a host resource (the `/dev/wsys` seam).  With
+    /// a hook installed the resource must be one of its blobs: refused
+    /// here, once, and not by every draw from the image after.
     pub fn bind_gpu_resource(
         &mut self,
         client_id: u32,
         image_id: u32,
         gpu_res_id: u32,
     ) -> Result<()> {
+        if self.host_blit.as_ref().is_some_and(|hook| hook.blob_len(gpu_res_id).is_none()) {
+            return Err("devdraw: bind-gpu: the resource is not a mapped blob");
+        }
         let (client, store) = self.split(client_id)?;
         draw_err(client.set_gpu_resource(store, image_id, Some(gpu_res_id)))
     }
@@ -1868,13 +1883,6 @@ impl DrawDevice {
         }
     }
 
-    /// The composite owner and its image rect that `client_id`'s image `id` mirrors into.
-    fn composite_link(&self, client_id: u32, id: u32) -> Option<(u32, Rect)> {
-        let &(owner_id, image) = self.clients.get(&client_id)?.named_links.get(&id)?;
-        let owner = self.clients.get(&owner_id).filter(|o| o.composite && owner_id != client_id)?;
-        Some((owner_id, owner.image_in(&self.store, image)?.rect))
-    }
-
     fn drop_stale_damage(&mut self, owner: u32) {
         if !self.named.values().any(|&(o, image)| o == owner && image != 0)
             && let Some(client) = self.clients.get_mut(&owner)
@@ -1991,13 +1999,12 @@ impl DrawDevice {
 
         // An opaque mask and a non-replicated source that S or an opaque
         // SoverD reduces to a copy goes to the hook (memoptdraw's memmove
-        // case, draw.c:2222-2224).  No image pixel is read or written here.
+        // case, draw.c:2222-2224) when the SOURCE has a host resource: the
+        // hook takes the copy's rows out of it, into the scanout as well
+        // when the destination is the scanout's resource.
         let copy =
             full_mask && !src.repl && (op == OP_S || (op == OP_SOVERD && !src.format.has(CALPHA)));
-        if copy
-            && let (Some(src_res), Some(dst_res), Some(hook)) =
-                (src.gpu_res_id, dst.gpu_res_id, self.host_blit.as_mut())
-        {
+        if copy && let (Some(src_res), Some(hook)) = (src.gpu_res_id, self.host_blit.as_mut()) {
             let src_rect = Rect::from_coords(
                 clip.sp.x,
                 clip.sp.y,
@@ -2006,21 +2013,38 @@ impl DrawDevice {
             );
             let cmd = BlitCmd {
                 src_res,
-                dst_res,
+                dst_res: dst.gpu_res_id.unwrap_or(0),
                 src_rect,
                 dst_point: clip.r.min,
                 src_stride: src.rect.dx().max(0) as u32 * 4,
                 src_origin: src.rect.min,
             };
-            hook.blit(&cmd)?;
-            let client = self.client_mut_or(client_id)?;
-            client.push_dirty(dst_id, clip.r);
-            if let Some((owner_id, owner_rect)) = self.composite_link(client_id, dst_id)
-                && let Some(damaged) = clip.r.intersect(owner_rect)
-                && let Some(owner) = self.clients.get_mut(&owner_id)
-            {
-                owner.add_damage(damaged);
+            let area = usize::try_from(clip.r.dx())
+                .unwrap_or(0)
+                .saturating_mul(usize::try_from(clip.r.dy()).unwrap_or(0));
+            let mut rows = Vec::with_capacity(area.saturating_mul(4));
+            hook.blit(&cmd, &mut rows)?;
+            // The rows into the destination image, where the software path
+            // below puts its composite.  A hook hands back the scanout's
+            // memory order (B, G, R, A to a pixel); an image stores
+            // `0xRRGGBBAA`.
+            let (client, store) = self.split(client_id)?;
+            if let Some((rect, pixels)) = client.pixels_mut(store, dst_id) {
+                let w = clip.r.width_usize();
+                for (j, row) in rows.chunks_exact(w.max(1) * 4).enumerate() {
+                    let y = i64::from(clip.r.min.y) + j as i64;
+                    for (i, px) in row.chunks_exact(4).enumerate() {
+                        let x = i64::from(clip.r.min.x) + i as i64;
+                        if let Some(slot) =
+                            pixel_index(rect, x, y).and_then(|at| pixels.get_mut(at))
+                        {
+                            *slot = u32::from_le_bytes([px[0], px[1], px[2], px[3]]).rotate_left(8);
+                        }
+                    }
+                }
             }
+            client.push_dirty(dst_id, clip.r);
+            self.mirror_named_pixels(client_id, dst_id, clip.r);
             return Ok(());
         }
 
@@ -4710,33 +4734,125 @@ mod composite_tests {
         assert_eq!(flush_fb(&f.dev), Some(fb_of(&f.dev, f.owner)));
     }
 
-    struct FakeBlit(Rc<RefCell<Vec<BlitCmd>>>);
+    /// A hook that answers a command with its rectangle of `bytes`-colored
+    /// pixels and knows every resource as a 64 KiB blob.
+    struct FakeBlit {
+        calls: Rc<RefCell<Vec<BlitCmd>>>,
+        bytes: Rc<Vec<u8>>,
+    }
 
     impl HostBlit for FakeBlit {
-        fn blit(&mut self, cmd: &BlitCmd) -> Result<()> {
-            self.0.borrow_mut().push(*cmd);
+        fn blit(&mut self, cmd: &BlitCmd, rows: &mut Vec<u8>) -> Result<()> {
+            self.calls.borrow_mut().push(*cmd);
+            for _ in 0..cmd.src_rect.dx() * cmd.src_rect.dy() {
+                rows.extend_from_slice(&self.bytes);
+            }
             Ok(())
+        }
+
+        fn blob_len(&self, _res: u32) -> Option<u64> {
+            Some(64 * 1024)
         }
     }
 
+    /// A hook with no blob to its name.
+    struct NoBlobs;
+
+    impl HostBlit for NoBlobs {
+        fn blit(&mut self, _cmd: &BlitCmd, _rows: &mut Vec<u8>) -> Result<()> {
+            panic!("nothing is bound, so nothing is blitted")
+        }
+
+        fn blob_len(&self, _res: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    /// The hook's pixel for B = 0x10, G = 0x20, R = 0x30, A = 0xFF: the
+    /// scanout's bytes are `0x10 0x20 0x30 0xFF` and an image stores
+    /// `0xRRGGBBAA`.
+    const FROM_HOOK: u32 = 0x3020_10FF;
+
     #[test]
-    fn host_blit_adds_damage_only() {
+    fn host_blit_rows_go_into_the_destination_and_mirror_into_its_owner() {
         let mut f = fixture(true);
         let calls = Rc::new(RefCell::new(Vec::new()));
-        f.dev.set_host_blit(Box::new(FakeBlit(Rc::clone(&calls))));
+        f.dev.set_host_blit(Box::new(FakeBlit {
+            calls: Rc::clone(&calls),
+            bytes: Rc::new(alloc::vec![0x10, 0x20, 0x30, 0xFF]),
+        }));
         let mut damage = open_file(&mut f.dev, f.owner, b"damage", OREAD);
         let mut child_ctl = f.child_new.dup();
         f.dev.write(&mut f.child_data, &alloc(2, WIN, false, RED), 0).expect("src");
-        f.dev.write(&mut child_ctl, b"bind-gpu 5 100\nbind-gpu 2 101\n", 0).expect("bind");
+        f.dev.write(&mut child_ctl, b"bind-gpu 2 100\n", 0).expect("bind");
         let r = Rect::from_coords(4, 4, 12, 12);
         // S is a straight copy for any source; SoverD only for an opaque one.
         f.dev.write(&mut f.child_data, &[b'O', OP_S], 0).expect("op S");
         f.dev.write(&mut f.child_data, &draw(5, 2, r), 0).expect("blit");
         assert_eq!(calls.borrow().len(), 1);
+        let call = calls.borrow()[0];
         // The source image travels with the command: its stride and its top-left pixel.
-        assert_eq!((calls.borrow()[0].src_stride, calls.borrow()[0].src_origin), (48 * 4, WIN.min));
-        assert_eq!(f.dev.client(f.owner).expect("owner").pixel(1, 5, 5), Some(BLACK));
+        assert_eq!((call.src_stride, call.src_origin), (48 * 4, WIN.min));
+        assert_eq!((call.src_rect, call.dst_point), (r, r.min));
+        // The window's image has no host resource, and 0 says so.
+        assert_eq!(call.dst_res, 0);
+        let child = f.dev.client(f.child).expect("child");
+        assert_eq!(child.pixel(5, 4, 4), Some(FROM_HOOK));
+        assert_eq!(child.pixel(5, 5, 5), Some(FROM_HOOK));
+        assert_eq!(child.pixel(5, 11, 11), Some(FROM_HOOK));
+        assert_eq!(child.pixel(5, 12, 12), Some(BLACK), "the rectangle's edges are outside it");
+        // Into the owner's image for its composite, and damaged there; a
+        // managed owner's screen is its own to present.
+        let owner = f.dev.client(f.owner).expect("owner");
+        assert_eq!(owner.pixel(1, 5, 5), Some(FROM_HOOK));
+        assert!(owner.fb.pixels().iter().all(|&p| p == BLACK));
         assert_eq!(drain(&mut f.dev, &mut damage), [r]);
+    }
+
+    #[test]
+    fn host_blit_rows_reach_a_presenting_clients_screen_and_its_flush_covers_them() {
+        let mut dev = DrawDevice::with_screen(64, 64);
+        dev.set_scanout_resource(3);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        dev.set_host_blit(Box::new(FakeBlit {
+            calls: Rc::clone(&calls),
+            bytes: Rc::new(alloc::vec![0x10, 0x20, 0x30, 0xFF]),
+        }));
+        let (id, mut ctl) = new_client(&mut dev);
+        let mut data = open_file(&mut dev, id, b"data", OWRITE);
+        dev.write(&mut data, &alloc(1, WIN, false, RED), 0).expect("src");
+        dev.write(&mut ctl, b"bind-gpu 1 100\n", 0).expect("bind");
+        let r = Rect::from_coords(4, 4, 12, 12);
+        // S is a straight copy for any source; SoverD only for an opaque one.
+        dev.write(&mut data, &[b'O', OP_S], 0).expect("op S");
+        dev.write(&mut data, &draw(0, 1, r), 0).expect("blit");
+        assert_eq!(calls.borrow()[0].dst_res, 3, "the destination is the scanout's resource");
+        assert_eq!(dev.client(id).expect("client").pixel(0, 5, 5), Some(FROM_HOOK));
+        assert!(
+            dev.pending_flush.is_none(),
+            "the hook showed it; the flush is the client's to ask"
+        );
+        dev.write(&mut data, b"v", 0).expect("flush");
+        // The flush that follows sends the image's own pixels for the
+        // rectangle: the same ones now, so what was read back stays shown.
+        assert_eq!(dev.pending_flush.as_ref().map(|(_, dirty)| *dirty), Some(Some(r)));
+    }
+
+    #[test]
+    fn a_bind_names_a_blob_once_a_hook_is_installed() {
+        let mut f = fixture(false);
+        let mut child_ctl = f.child_new.dup();
+        // No hook: nothing to check the resource against.
+        f.dev.write(&mut child_ctl, b"bind-gpu 5 100\n", 0).expect("bind");
+        f.dev.set_host_blit(Box::new(NoBlobs));
+        assert_eq!(
+            f.dev.write(&mut child_ctl, b"bind-gpu 5 101\n", 0),
+            Err("devdraw: bind-gpu: the resource is not a mapped blob")
+        );
+        assert_eq!(
+            f.dev.client(f.child).expect("child").image(5).expect("the window's image").gpu_res_id,
+            Some(100)
+        );
     }
 
     #[test]

@@ -1074,6 +1074,25 @@ pub fn readback<B: GpuBackend + ?Sized>(
     dst_y: u32,
     blob_len: u64,
 ) -> Result<Option<GpuRect>> {
+    readback_rows(backend, src, src_rect, stride, dst_x, dst_y, blob_len, None)
+}
+
+/// [`readback`], and the rectangle's rows into `rows` when one is given:
+/// the whole rectangle, top row first, `4 × width` bytes a row in the
+/// scanout's memory order — the part the scanout's edge takes away too,
+/// and when nothing of it lands inside the scanout at all.  The blob is
+/// read once, for the scanout and the caller together.
+#[allow(clippy::too_many_arguments)]
+pub fn readback_rows<B: GpuBackend + ?Sized>(
+    backend: &mut B,
+    src: u32,
+    src_rect: GpuRect,
+    stride: u32,
+    dst_x: u32,
+    dst_y: u32,
+    blob_len: u64,
+    mut rows: Option<&mut alloc::vec::Vec<u8>>,
+) -> Result<Option<GpuRect>> {
     if src_rect.width == 0 || src_rect.height == 0 {
         return Err("devgpu: empty readback rectangle");
     }
@@ -1093,28 +1112,47 @@ pub fn readback<B: GpuBackend + ?Sized>(
     }
     // What lands inside the scanout: from the rectangle's top-left pixel as
     // far as the scanout's right and bottom edges.
-    let Some((scan_w, scan_h)) = backend.scanout_size() else {
-        return Err("devgpu: no 2D scanout");
-    };
-    let inside = |at: u32, len: u32, scan: u32| if at >= scan { 0 } else { len.min(scan - at) };
-    let w = inside(dst_x, src_rect.width, scan_w);
-    let h = inside(dst_y, src_rect.height, scan_h);
-    if w == 0 || h == 0 {
+    let size = backend.scanout_size();
+    let shown = size.and_then(|(scan_w, scan_h)| {
+        let inside = |at: u32, len: u32, scan: u32| if at >= scan { 0 } else { len.min(scan - at) };
+        let w = inside(dst_x, src_rect.width, scan_w);
+        let h = inside(dst_y, src_rect.height, scan_h);
+        (w != 0 && h != 0).then(|| GpuRect::new(dst_x, dst_y, w, h))
+    });
+    if shown.is_none() && rows.is_none() {
+        if size.is_none() {
+            return Err("devgpu: no 2D scanout");
+        }
         return Ok(None);
     }
-    let shown = GpuRect::new(dst_x, dst_y, w, h);
     backend.submissions_answered()?;
     let stride = u64::from(stride);
     let first_x = u64::from(src_rect.x);
     let first_y = u64::from(src_rect.y);
-    let mut row = alloc::vec![0u8; w as usize * 4];
-    for y in 0..h {
+    // A caller taking rows reads the whole rectangle; the scanout alone
+    // reads only what lands inside it.
+    let (read_w, read_h) = if rows.is_some() {
+        (src_rect.width, src_rect.height)
+    } else {
+        shown.map_or((src_rect.width, src_rect.height), |rect| (rect.width, rect.height))
+    };
+    let mut row = alloc::vec![0u8; read_w as usize * 4];
+    for y in 0..read_h {
         let at = (first_y + u64::from(y)) * stride + first_x * 4;
         backend.blob_read(src, at, &mut row)?;
-        backend.scanout_store(dst_x, dst_y + y, &row)?;
+        if let Some(out) = rows.as_mut() {
+            out.extend_from_slice(&row);
+        }
+        if let Some(rect) = shown
+            && y < rect.height
+        {
+            backend.scanout_store(dst_x, dst_y + y, &row[..rect.width as usize * 4])?;
+        }
     }
-    backend.scanout_show(shown)?;
-    Ok(Some(shown))
+    if let Some(rect) = shown {
+        backend.scanout_show(rect)?;
+    }
+    Ok(shown)
 }
 
 /// The backing offset of a 2D scanout's row: the scanout is
@@ -3240,21 +3278,20 @@ fn scanout_hook(
 
 /// devdraw's hook: the readback of the drawn source through the live
 /// backend.  The source image is the blob — its top-left pixel at offset
-/// 0, `src_stride` bytes to a row — and the destination is the scanout
-/// resource every client's screen is bound to.
-///
-/// The readback lays its rows into the scanout's backing behind
-/// devdraw's images: nothing is written to the destination image, and
-/// devdraw marks the destination rectangle dirty once this returns, so
-/// the client's next flush sends that image's own pixels for it and what
-/// was read back leaves the display.  A rectangle read back stays shown
-/// only until something flushes over it — the present protocol that
-/// settles this (the rows into the destination image as well, or no
-/// dirty mark) is not this hook's to choose.
+/// 0, `src_stride` bytes to a row — and the copy's rows go back to
+/// devdraw, which puts them into its destination image.  When that
+/// destination carries the scanout's resource (a client's screen) they
+/// are laid into the scanout here as well; what is read back then stays
+/// shown, because the flush that follows sends the image's pixels — the
+/// same ones now — for the rectangle.
 struct LiveHostBlit;
 
 impl crate::devdraw::HostBlit for LiveHostBlit {
-    fn blit(&mut self, cmd: &crate::devdraw::BlitCmd) -> Result<()> {
+    fn blit(
+        &mut self,
+        cmd: &crate::devdraw::BlitCmd,
+        rows: &mut alloc::vec::Vec<u8>,
+    ) -> Result<()> {
         // The clipped rectangle, in the image's own coordinates.
         let inside = |at: i32, origin: i32| {
             u32::try_from(i64::from(at) - i64::from(origin))
@@ -3266,20 +3303,39 @@ impl crate::devdraw::HostBlit for LiveHostBlit {
             cmd.src_rect.dx().unsigned_abs(),
             cmd.src_rect.dy().unsigned_abs(),
         );
-        let dst = |at: i32| {
-            u32::try_from(at).map_err(|_| "devgpu: the destination is outside the scanout")
+        // A destination that is a host resource is a place in the scanout.
+        let (dst_x, dst_y) = match cmd.dst_res {
+            0 => (0, 0),
+            _ => {
+                let dst = |at: i32| {
+                    u32::try_from(at).map_err(|_| "devgpu: the destination is outside the scanout")
+                };
+                (dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?)
+            }
         };
-        let (dst_x, dst_y) = (dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?);
         live_device(|device| {
-            if device.backend().scanout_resource() != Some(cmd.dst_res) {
+            if cmd.dst_res != 0 && device.backend().scanout_resource() != Some(cmd.dst_res) {
                 return Err("devgpu: the readback's destination is the scanout resource");
             }
             let Some(blob_len) = device.mapped_blob_len(cmd.src_res) else {
                 return Err("devgpu: the drawn image is not a mapped blob");
             };
-            readback(device.backend_mut(), cmd.src_res, src, cmd.src_stride, dst_x, dst_y, blob_len)
-                .map(|_| ())
+            readback_rows(
+                device.backend_mut(),
+                cmd.src_res,
+                src,
+                cmd.src_stride,
+                dst_x,
+                dst_y,
+                blob_len,
+                Some(rows),
+            )
+            .map(|_| ())
         })
+    }
+
+    fn blob_len(&self, res: u32) -> Option<u64> {
+        live_device(|device| Ok(device.mapped_blob_len(res))).ok().flatten()
     }
 }
 

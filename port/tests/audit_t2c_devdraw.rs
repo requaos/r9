@@ -7,8 +7,12 @@ use port::devdraw::{BlitCmd, CHAN_RGBA32, DrawDevice, HostBlit, Rect};
 struct NoopBlit;
 
 impl HostBlit for NoopBlit {
-    fn blit(&mut self, _cmd: &BlitCmd) -> Result<()> {
+    fn blit(&mut self, _cmd: &BlitCmd, _rows: &mut Vec<u8>) -> Result<()> {
         Ok(())
+    }
+
+    fn blob_len(&self, _res: u32) -> Option<u64> {
+        Some(4096)
     }
 }
 
