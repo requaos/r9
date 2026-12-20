@@ -1515,7 +1515,7 @@ ST=\$status
 if(~ \$ST '') echo P5-RIO-VERSION-OK
 if not { echo P5-RIO-VERSION-FAIL; exit 1 }
 /arm64/bin/rio --stdio < /arm64/selfhost-gate/tversion.bin > /usr/glenda/p5-rio.out
-/arm64/bin/grep -s 9P2000 /usr/glenda/p5-rio.out > /usr/glenda/p5-rio.hit
+/arm64/bin/grep -s 9P2000 /usr/glenda/p5-rio.out > /usr/glenda/p5-rio-stdio.hit
 ST=\$status
 if(~ \$ST '') echo P5-RIO-STDIO-OK
 if not { echo P5-RIO-STDIO-FAIL \$ST; exit 1 }
