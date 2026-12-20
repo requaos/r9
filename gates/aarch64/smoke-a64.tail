@@ -1,0 +1,157 @@
+# gates/aarch64/smoke-a64.tail — the smoke-r9 series' tail.
+#
+# The prelude does the boot stages (banner, fossil root, version, the
+# activation's ready line).  The deterministic command sweep (stacksmoke,
+# echo, ls, clitest, ps, cat, #c/sysname, rc/rcmain legs) is the node's
+# boot.postBootCommands; what stays here is the interactive part: the
+# console's DEL safety, the 640-process exit sweep and exit -> init's
+# restart.  tail_capture reads the whole capture for every marker the old
+# driver asserted (including the clock, SMP and stacksmoke markers that now
+# arrive before ready), the pid-warning/sysname/hook absence checks, the
+# 640-spawn count, nic-bind, and the SMP-13 default-boot aeadloop check.
+
+fail_on {panic|Unhandled interrupt}
+fail_on {pushword but no argv}
+fail_on {proc: table full}
+fail_on {can't exec: '/bin/clitest'}
+fail_on {clitest: FAIL [a-z-]+: }
+fail_on {SMOKE-FAIL}
+
+proc tail_main {boot} {
+	fresh_prompt prompt
+	stage prompt {% }
+
+	# DEL safety: a partial command with no newline, then DEL; rc must be
+	# interrupted and re-prompt, and the partial must not corrupt the fresh
+	# command.
+	send "fnord"
+	send "\x7f"
+	stage del-reprompt {% }
+
+	send "echo r9delok\r"
+	stage del-echoed  {r9delok}
+	stage del-answer  {r9delok}
+	stage del-prompt  {% }
+
+	# The exit sweep: 640 processes born and exited in one boot at the
+	# 512-slot table (a function that forks twice at every level).
+	send -- {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
+	send "\r"
+	stage sweep-fn-def {% }
+	set timeout 900
+	send -- {f a a a a a a a a a;f a a a a a a a}
+	send "\r"
+	stage sweep-loop {% }
+	set timeout 600
+
+	# exit -> init's for(;;) restart to a fresh prompt.
+	send "exit\r"
+	stage restart-print  {init: starting /bin/rc}
+	stage restart-prompt {% }
+}
+
+proc qemu_smp {} {
+	global plan
+	set argv $plan(qemu)
+	set idx [lsearch -exact $argv -smp]
+	set n [llength $argv]
+	if {$idx >= 0 && ($idx + 1) < $n} {
+		return [lindex $argv [expr {$idx + 1}]]
+	}
+	return 2
+}
+
+proc need_line {lines want} {
+	if {[lsearch -exact $lines $want] < 0} {
+		fail "whole-capture" "missing line: $want"
+	}
+}
+
+proc need_match {lines re what} {
+	foreach line $lines {
+		if {[regexp -- $re $line]} { return }
+	}
+	fail "whole-capture" "missing line matching $what"
+}
+
+proc tail_capture {whole boot} {
+	set lines {}
+	foreach line [split $whole "\n"] {
+		lappend lines [string trimright $line "\r"]
+	}
+
+	# Kernel boot markers that arrive before ready.
+	need_match $lines {clock: #c/bintime answers [0-9]+ ns, [0-9]+ ticks at [0-9]+ Hz, then [0-9]+ ns and [0-9]+ ticks two milliseconds on .*advancing} "clock: #c/bintime ... advancing"
+	if {[qemu_smp] >= 2} {
+		need_match $lines {smp: cpu 1 online} "smp: cpu 1 online"
+		need_match $lines {smp: tlb shootdown ok} "smp: tlb shootdown ok"
+	}
+	need_match $lines {stacksmoke: depth 64 ok} "stacksmoke: depth 64 ok"
+
+	# The deterministic sweep's output, emitted by boot.postBootCommands.
+	need_line $lines "% echo r9shell7"
+	need_line $lines "r9shell7"
+	need_line $lines "% echo -n r9echo1^r9echo2; echo"
+	need_line $lines "r9echo1r9echo2"
+	need_line $lines "% ls /bin"
+	set ls_long_mode 0
+	set ls_long_name 0
+	foreach line $lines {
+		if {[regexp -- {-rwxr-xr-x} $line]} {
+			set ls_long_mode 1
+			if {[string first "bin/rc" $line] >= 0} { set ls_long_name 1 }
+		}
+	}
+	if {!$ls_long_mode} { fail "whole-capture" "ls -l /bin/rc did not print the donor's mode string" }
+	if {!$ls_long_name} { fail "whole-capture" "ls -l /bin/rc did not print bin/rc" }
+	need_line $lines "clitest: PASS 16 checks"
+	need_line $lines "% ps"
+	need_match $lines {bind -c #e /env} "cat /lib/namespace's known line"
+	need_match $lines {^cat: can't open /no/such:} "cat missing-file message"
+	need_match $lines {^can't open /no/such:} "cat missing-file status"
+	need_line $lines "sysname-unset-ok"
+	need_line $lines "sysname-written-ok"
+	need_line $lines "sysname-read-r9sysname"
+	need_line $lines "rc-cflag-ok"
+	need_match $lines {sigexit: not found} "whatis sigexit"
+	need_match $lines {prompt=\('% ' '\t'\)} "whatis prompt"
+	need_line $lines "prompt-count 2"
+
+	# The sweep's 640 spawn lines, each alone on its line over the whole
+	# capture.
+	set spawned [regexp -all {(?:^|\n)spawn\r*\n} $whole]
+	if {$spawned != 640} {
+		fail "sweep" "$spawned spawn lines in the capture, want 640 (a fork that failed prints none)"
+	}
+
+	# Whole-capture absence checks (old post-passes, verbatim in intent).
+	if {[string match "*#p/0/ctl*" $whole]} {
+		fail "pid-warning-absent" "#p/0/ctl present in the capture - getpid() regressed"
+	}
+	if {[string match "*can't open #c/sysname*" $whole]} {
+		fail "sysname-boot-line-absent" "init: can't open #c/sysname is in the capture"
+	}
+	if {![string match "*#l0: virtio: 1000Mbps: *" $whole]} {
+		fail "nic-bind" "no '#l0: virtio: 1000Mbps: ' bind line in the capture"
+	}
+	if {[string match "*hooks not registered*" $whole]} {
+		fail "user-hooks-registered" "a 'hooks not registered' line is present in the capture"
+	}
+	if {[string match "*unknown device*" $whole]} {
+		fail "no-unknown-device" "an 'unknown device' line is present in the capture"
+	}
+	if {[string match "*unsupported this era*" $whole]} {
+		fail "no-unsupported-era" "an 'unsupported this era' line is present in the capture"
+	}
+
+	# SMP-13: the AEAD loopback server stays dormant on a default boot.
+	set bootstr ""
+	if {[info exists plan(bootString)]} { set bootstr $plan(bootString) }
+	if {![string match "*aeadloop=1*" $bootstr]} {
+		if {[string first "aeadloop: active" $whole] >= 0} {
+			fail "aeadloop-dormant" "'aeadloop: active' appeared on a default boot without aeadloop=1 - SMP-13 regression"
+		}
+	}
+
+	puts stderr "smoke-r9: ALL STAGES PASS \u2014 boot, echo (typed + answered), #c/bintime advancing, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, rc's -c and rcmain legs, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+}

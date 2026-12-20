@@ -264,3 +264,4 @@ hook-vs-prompt command echo ordering, capture file naming/location, and the
 | Gate | Runs (command wall s) | Boot ready / wall clocks | Parity vs retired |
 |---|---|---|---|
 | `boot-r9` (HVF) | run1 2436 s (cold shared Nix build), run2 404 s | run1 3.2 s / 5 s; run2 2.4 s / 5 s | no legacy run (interactive foreground QEMU, no driver/checks/pass marker); new checks prompt + `stacksmoke: depth 64 ok` preserved |
+| `boot-r9-smoke` (HVF) | legacy 506 s; run1 968 s (cold shared Nix build), run2 56 s; CI `R9_SMP=1` 65 s | run1 5.6 s / 45 s; run2 5.7 s / 44 s; smp1 6.0 s / 43 s | 902/917 legacy normalized lines common; 15 legacy-only + 50 modern-only all expected (Fossil/activation/overlay/tears); 0 unexpected substantive diffs; all checks preserved (RED `ls-bin-rc` fixed) |
