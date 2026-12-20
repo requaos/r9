@@ -3,7 +3,9 @@
 # binary surfaces. The desktop-base tree backs a Fossil launch-base root:
 # MREPL re-mounts it at /root, and MBEFORE puts it at the head of / so the
 # initrd's empty /bin, /dev and /rc dirs do not shadow the root disk's
-# /dev/draw (devcons tails onto /dev with the MAFTER bind below).
+# /dev/draw (devcons tails onto /dev with the MAFTER bind below).  After
+# MBEFORE, /root is the root disk's own empty /root, so the bin binds name
+# the root paths directly.
 mount #s/boot /root
 bind -b /root /
 bind -a #c /dev
@@ -11,8 +13,8 @@ bind #d /fd
 bind -c #e /env
 bind #p /proc
 bind -c #s /srv
-bind /root/$cputype/bin /bin
-bind -a /root/rc/bin /bin
+bind /$cputype/bin /bin
+bind -a /rc/bin /bin
 
 # Native draw is required. Optional GPU/audio/network devices are attached
 # by termrc after authentication so their absence remains a soft fallback.

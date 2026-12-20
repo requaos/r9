@@ -189,6 +189,10 @@ fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
         !lines.iter().any(|l| l.starts_with("bind -a /root /")),
         "MAFTER would leave the initrd's empty /dev ahead of the Fossil root"
     );
+    assert!(
+        !lines.iter().any(|l| l.contains("/root/$cputype/bin") || l.contains("/root/rc/bin")),
+        "after MBEFORE /, /root is the root disk's own empty /root dir"
+    );
     for needed in [
         "bind -b /root /",
         "bind -a #c /dev",
@@ -196,8 +200,8 @@ fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
         "bind -c #e /env",
         "bind #p /proc",
         "bind -c #s /srv",
-        "bind /root/$cputype/bin /bin",
-        "bind -a /root/rc/bin /bin",
+        "bind /$cputype/bin /bin",
+        "bind -a /rc/bin /bin",
         "bind #i /dev/draw",
     ] {
         assert!(lines.contains(&needed), "root-disk namespace missing {needed}");
@@ -211,8 +215,11 @@ fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
     assert!(
         at("mount #s/boot /root") < at("bind -b /root /")
             && at("bind -b /root /") < at("bind -a #c /dev")
-            && at("bind -a #c /dev") < at("bind #i /dev/draw"),
-        "Fossil root must be the MBEFORE head of / before devcons is tailed onto /dev"
+            && at("bind -a #c /dev") < at("bind #i /dev/draw")
+            && at("bind -b /root /") < at("bind /$cputype/bin /bin")
+            && at("bind /$cputype/bin /bin") < at("bind -a /rc/bin /bin")
+            && at("bind -a /rc/bin /bin") < at("bind #i /dev/draw"),
+        "Fossil root must be the MBEFORE head of / before root paths are bound to /bin and devcons tails /dev"
     );
 
     // T8.3's paqfs desktop path keeps the shared MAFTER namespace.
