@@ -163,6 +163,14 @@ pub mod proclog;
 #[forbid(unsafe_code)] pub mod devvirtioport;
 #[forbid(unsafe_code)]
 pub mod virtio;
+#[forbid(unsafe_code)]
+pub mod dwc_pcie;
+#[forbid(unsafe_code)]
+pub mod nvme;
+#[forbid(unsafe_code)]
+pub mod phy_yt8531;
+#[forbid(unsafe_code)]
+pub mod uart16550;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -197,6 +205,14 @@ mod console_tests;
 mod virtio_blk_tests;
 #[cfg(test)]
 mod devsd_tests;
+#[cfg(test)]
+mod dwc_pcie_tests;
+#[cfg(test)]
+mod nvme_tests;
+#[cfg(test)]
+mod phy_yt8531_tests;
+#[cfg(test)]
+mod uart16550_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
