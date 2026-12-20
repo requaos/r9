@@ -171,6 +171,14 @@ pub mod nvme;
 pub mod phy_yt8531;
 #[forbid(unsafe_code)]
 pub mod uart16550;
+#[forbid(unsafe_code)]
+pub mod dwmac4;
+#[forbid(unsafe_code)]
+pub mod rk3588_soc;
+#[forbid(unsafe_code)]
+pub mod rk3588_aux;
+#[forbid(unsafe_code)]
+pub mod gicv3_its;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -213,6 +221,14 @@ mod nvme_tests;
 mod phy_yt8531_tests;
 #[cfg(test)]
 mod uart16550_tests;
+#[cfg(test)]
+mod dwmac4_tests;
+#[cfg(test)]
+mod rk3588_soc_tests;
+#[cfg(test)]
+mod rk3588_aux_tests;
+#[cfg(test)]
+mod gicv3_its_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
