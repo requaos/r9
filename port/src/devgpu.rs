@@ -240,11 +240,16 @@ pub const VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE: u32 = 1;
 pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 2;
 /// `VIRTIO_GPU_FLAG_FENCE`: the controlq header carries a fence to retire.
 pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1;
+/// `VIRTIO_GPU_FLAG_INFO_RING_IDX`: the header's last word is the index of
+/// the context's ring the fence retires on (0: the ringless timeline).
+pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 2;
 
 /// `struct virtio_gpu_ctrl_hdr` (little-endian on the wire).
 pub const CTRL_HDR_LEN: usize = 24;
 /// The largest Venus submission the kernel wraps in one `SUBMIT_3D`.
 pub const MAX_SUBMIT_BYTES: usize = 64 * 1024;
+/// The most one `load` on the blob node reads: one reply.
+pub const MAX_BLOB_LOAD: usize = 64 * 1024;
 /// The largest single blob request (256 MiB).
 pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 pub const BLOB_ALIGN: u64 = 4096;
@@ -502,12 +507,23 @@ pub fn encode_resource_unmap_blob(resource_id: u32) -> Vec<u8> {
     buf
 }
 
-/// `SUBMIT_3D`: the kernel's header, then the opaque Venus stream.
+/// `SUBMIT_3D`: the kernel's header, then the opaque Venus stream.  The
+/// header is fenced on its context (`FLAG_FENCE | FLAG_INFO_RING_IDX`, ring
+/// 0): the device answers when the host has executed the stream, not when
+/// it has taken it.  An unfenced submission is answered as soon as the
+/// device has it — and a host that renders in another process (QEMU's
+/// render server) has then only forwarded it, which leaves userland no
+/// moment at which a reply stream is whole.
 pub fn encode_submit_3d(ctx_id: u32, fence_id: u64, cmds: &[u8]) -> Result<Vec<u8>> {
     if cmds.is_empty() || cmds.len() > MAX_SUBMIT_BYTES {
         return Err("devgpu: bad submission length");
     }
-    let mut buf = packet(VIRTIO_GPU_CMD_SUBMIT_3D, ctx_id, fence_id);
+    let mut buf = Vec::from(ctrl_hdr(
+        VIRTIO_GPU_CMD_SUBMIT_3D,
+        VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+        fence_id,
+        ctx_id,
+    ));
     put_u32(&mut buf, cmds.len() as u32);
     put_u32(&mut buf, 0);
     buf.extend_from_slice(cmds);
@@ -1167,6 +1183,10 @@ pub enum BlobUsage {
     HostMappableStaging,
     /// Shareable device-local render target (`USE_SHAREABLE`).
     DeviceRenderTarget,
+    /// A host-visible `VkDeviceMemory` the context's stream allocated,
+    /// exported as a blob (`USE_MAPPABLE`): what the stream copies into
+    /// and the kernel reads back.
+    HostVisibleMemory,
 }
 
 impl BlobUsage {
@@ -1176,7 +1196,9 @@ impl BlobUsage {
 
     const fn blob_flags(self) -> u32 {
         match self {
-            BlobUsage::HostMappableStaging => VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+            BlobUsage::HostMappableStaging | BlobUsage::HostVisibleMemory => {
+                VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE
+            }
             BlobUsage::DeviceRenderTarget => VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE,
         }
     }
@@ -1188,12 +1210,13 @@ impl BlobUsage {
     /// `VkDeviceMemory` the context's stream created, or the blob is
     /// refused (measured 2026-12-18: `ERR_UNSPEC`, "Operation not
     /// permitted", for the slot number this used to send).  A staging
-    /// blob is the former.  A render target's id is userland's hint, which
-    /// on that host has to be the Vulkan object's.
+    /// blob is the former.  A render target's id, and a host-visible
+    /// memory's, is userland's hint, which on that host has to be the
+    /// Vulkan object's.
     const fn blob_id(self, slot_hint: u32) -> u64 {
         match self {
             BlobUsage::HostMappableStaging => 0,
-            BlobUsage::DeviceRenderTarget => slot_hint as u64,
+            BlobUsage::DeviceRenderTarget | BlobUsage::HostVisibleMemory => slot_hint as u64,
         }
     }
 }
@@ -1973,6 +1996,11 @@ impl<B: GpuBackend> GpuDevice<B> {
             }
             NODE_FENCE => {
                 self.fence_write(ctx_id, buf)?;
+                // A request (`emit`, `wait <n>`): its answer is the node's
+                // next read, from the start — as a blob request's is.  A
+                // client reads `completed last` after every one of them
+                // through one open file.
+                c.offset = 0;
                 Ok(buf.len() as u64)
             }
             _ => Err("devgpu: file is not writable"),
@@ -2208,10 +2236,12 @@ impl<B: GpuBackend> GpuDevice<B> {
                         .next()
                         .and_then(|w| parse_dec_u64(w.as_bytes()))
                         .ok_or("devgpu: alloc takes a size")?;
-                    let mode = words.next().ok_or("devgpu: alloc takes mappable or shareable")?;
+                    let mode =
+                        words.next().ok_or("devgpu: alloc takes mappable, shareable or export")?;
                     let usage = match mode {
                         "mappable" => BlobUsage::HostMappableStaging,
                         "shareable" => BlobUsage::DeviceRenderTarget,
+                        "export" => BlobUsage::HostVisibleMemory,
                         _ => return Err("devgpu: unknown blob usage"),
                     };
                     if words.next().is_some() {
@@ -2249,6 +2279,42 @@ impl<B: GpuBackend> GpuDevice<B> {
                         return Err("devgpu: trailing blob free argument");
                     }
                     self.free_blob(ctx_id, resource)?;
+                }
+                "load" => {
+                    // `load <resource> <at> <len>`: `len` bytes of a mapped
+                    // blob the context owns, read from the aperture and
+                    // queued on this node as they are, for the next read.
+                    let resource = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: load takes a resource id")?;
+                    let at = words
+                        .next()
+                        .and_then(|w| parse_dec_u64(w.as_bytes()))
+                        .ok_or("devgpu: load takes an offset")?;
+                    let len = words
+                        .next()
+                        .and_then(|w| parse_dec_u64(w.as_bytes()))
+                        .ok_or("devgpu: load takes a length")?;
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing blob load argument");
+                    }
+                    if len == 0 || len > MAX_BLOB_LOAD as u64 {
+                        return Err("devgpu: load takes a length from 1 to 65536 bytes");
+                    }
+                    if self
+                        .contexts
+                        .get(&ctx_id)
+                        .is_some_and(|ctx| ctx.blob_replies.len() >= MAX_RESOURCES_PER_CTX)
+                    {
+                        return Err("devgpu: blob reply queue full");
+                    }
+                    let mut bytes = alloc::vec![0u8; len as usize];
+                    self.blob_load(ctx_id, resource, at, &mut bytes)?;
+                    let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+                        return Err("devgpu: no such context");
+                    };
+                    ctx.blob_replies.push_back(bytes);
                 }
                 _ => return Err("devgpu: unknown blob verb"),
             }
@@ -2309,6 +2375,11 @@ impl<B: GpuBackend> GpuDevice<B> {
         if ctx.resources.len() >= MAX_RESOURCES_PER_CTX {
             return Err("devgpu: too many resources");
         }
+        // A host-visible memory is the device's object, which userland
+        // learned from the stream: it has no id of the kernel's to take.
+        if usage == BlobUsage::HostVisibleMemory && slot.is_none_or(|id| id == 0) {
+            return Err("devgpu: an exported memory is named by its object id");
+        }
         let resource_id = self.next_resource_id;
         if resource_id == 0 {
             return Err("devgpu: resource id space exhausted");
@@ -2337,9 +2408,10 @@ impl<B: GpuBackend> GpuDevice<B> {
         // memory aperture: it takes a range there (the kernel hands ranges
         // out, so two blobs never share one) and the device maps it.  A
         // blob the aperture cannot hold is refused before anything is
-        // created.
+        // created.  A host-visible memory takes a range the same way: the
+        // device exported it because it is mappable.
         let aperture = match usage {
-            BlobUsage::HostMappableStaging => Some(
+            BlobUsage::HostMappableStaging | BlobUsage::HostVisibleMemory => Some(
                 self.hostmem_alloc(size)
                     .ok_or("devgpu: the host memory aperture is full or absent")?,
             ),
@@ -2397,7 +2469,7 @@ impl<B: GpuBackend> GpuDevice<B> {
                 res_id: resource_id,
                 blob_mem_type: VIRTIO_GPU_BLOB_MEM_HOST3D as u16,
                 is_blob: true,
-                is_host_visible: usage == BlobUsage::HostMappableStaging,
+                is_host_visible: usage != BlobUsage::DeviceRenderTarget,
                 byte_size: size,
                 blob_id: slot_id as u64,
                 wsys_surface_id: 0,
@@ -2424,7 +2496,7 @@ impl<B: GpuBackend> GpuDevice<B> {
         if blob.map.is_some() {
             return Err("devgpu: the blob is mapped");
         }
-        if blob.usage != BlobUsage::HostMappableStaging {
+        if !matches!(blob.usage, BlobUsage::HostMappableStaging | BlobUsage::HostVisibleMemory) {
             // It was created without the mappable flag: the device's
             // storage may not be reachable at all.
             return Err("devgpu: the blob was not made host-mappable");

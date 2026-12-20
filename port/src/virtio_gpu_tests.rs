@@ -8,7 +8,7 @@
 
 use core::sync::atomic::Ordering;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::dat::{ORDWR, OREAD};
@@ -85,6 +85,10 @@ struct SimDevice {
     aperture: Rc<RefCell<Option<SharedBytes>>>,
     maps: Rc<RefCell<BTreeMap<u32, (u64, u64)>>>,
     blobs: Rc<RefCell<SimBlobs>>,
+    /// The `VkDeviceMemory` object ids the context's stream created and no
+    /// blob exported yet: what a create with a `blob_id` other than 0
+    /// looks up, and takes.
+    memories: Rc<RefCell<BTreeSet<u64>>>,
     map_info: Rc<RefCell<u32>>,
 }
 
@@ -100,6 +104,7 @@ impl SimDevice {
             aperture: Rc::new(RefCell::new(None)),
             maps: Rc::new(RefCell::new(BTreeMap::new())),
             blobs: Rc::new(RefCell::new(BTreeMap::new())),
+            memories: Rc::new(RefCell::new(BTreeSet::new())),
             map_info: Rc::new(RefCell::new(devgpu::VIRTIO_GPU_MAP_CACHE_CACHED)),
         }
     }
@@ -204,14 +209,21 @@ impl SimDevice {
                 // virglrenderer 1.3.0's `vkr_context_create_resource`: a
                 // `blob_id` of 0 with exactly USE_MAPPABLE is a blob of the
                 // host's own shared memory; any other id must name a
-                // VkDeviceMemory the context's stream created, and this
-                // simulated context has none (QEMU 11.1.2 answers
-                // ERR_UNSPEC: measured 2026-12-18).
-                let claimed = if blob_id != 0 || flags != devgpu::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE
-                {
-                    Err(devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC)
-                } else {
+                // VkDeviceMemory the context's stream created, which a
+                // test gives this context in `memories`, and each is
+                // exported once (`vkr_device_memory_export_blob`).  An id
+                // that names none is refused as QEMU 11.1.2 refuses it
+                // (ERR_UNSPEC: measured 2026-12-18).
+                let claimed = if blob_id == 0 {
+                    if flags == devgpu::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE {
+                        self.claim(id)
+                    } else {
+                        Err(devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC)
+                    }
+                } else if self.memories.borrow_mut().remove(&blob_id) {
                     self.claim(id)
+                } else {
+                    Err(devgpu::VIRTIO_GPU_RESP_ERR_UNSPEC)
                 };
                 match claimed {
                     Err(error) => Self::nodata(error),
@@ -639,11 +651,23 @@ fn the_backend_round_trips_capset_display_context_and_scanout() {
     assert!(text.contains("mode venus"), "{text}");
     assert!(text.contains("display 256x256"), "{text}");
 
-    // A Venus submission retires its fence at the synchronous response.
+    // A Venus submission retires its fence at the synchronous response —
+    // and it is fenced on its context, so that the device's answer is the
+    // host's having executed the stream, not its having taken it.
     let fence = device.submit_3d(ctx, &[0u8; 4]).expect("SUBMIT_3D");
     assert_eq!(fence, 1);
     assert_eq!(device.completed_fence(ctx), Some(1));
     assert!(device.backend_mut().fence_completed(ctx, fence).expect("fence"));
+    {
+        let packets = sim.packets.borrow();
+        let submit = packets
+            .iter()
+            .rfind(|p| decode_ctrl_hdr(p).is_ok_and(|h| h.typ == VIRTIO_GPU_CMD_SUBMIT_3D))
+            .expect("the SUBMIT_3D was sent");
+        let hdr = decode_ctrl_hdr(submit).expect("hdr");
+        assert_eq!(hdr.flags, VIRTIO_GPU_FLAG_FENCE | devgpu::VIRTIO_GPU_FLAG_INFO_RING_IDX);
+        assert_eq!((hdr.ctx_id, hdr.fence_id, hdr.padding), (ctx, 1, 0), "ring 0");
+    }
 
     // The 2D scanout path binds the resource, copies the framebuffer and
     // flushes it through the controlq.
@@ -998,6 +1022,60 @@ fn a_late_controlq_reply_is_drained_instead_of_wedging_the_queue() {
     assert_eq!(types[0], VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
     assert!(types[1..].iter().all(|&t| t == VIRTIO_GPU_CMD_RESOURCE_FLUSH), "{types:#x?}");
     assert_eq!(types.len(), 5);
+}
+
+/// The fence node answers each of its requests — `emit`, `wait <n>` — with
+/// its next read, through one open file; a read with no request before it
+/// is at the end.
+#[test]
+fn the_fence_node_answers_each_request_with_its_next_read() {
+    let sim = SimDevice::new(2);
+    let queue = GpuQueue::new(
+        Mem::plain("desc", 16 * QSIZE as usize),
+        Mem::avail(&sim),
+        Mem::used(&sim),
+        vec![(Mem::request_page(0, &sim), 0x4000_0000), (Mem::request_page(1, &sim), 0x4000_1000)],
+        Mem::response(&sim),
+        0x5000_0000,
+        PAGE as u32,
+        QSIZE,
+    )
+    .expect("queue");
+    let backend: PlainBackend = VirtioGpuBackend::new(
+        queue,
+        Mem::plain("notify", 64),
+        8,
+        GPU_ACCEPT_LO as u64,
+        MockDma::new(256, 256),
+        256,
+        256,
+    );
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let root = device.attach();
+    let clone = device.walk(&root, b"clone").expect("walk clone");
+    let opened = device.open(&clone, OREAD).expect("open clone");
+    let ctx = devgpu::qid_ctx(opened.qid.path);
+    device.submit_3d(ctx, &[0u8; 4]).expect("SUBMIT_3D");
+    let dir = device.walk(&root, ctx.to_string().as_bytes()).expect("ctx dir");
+    let node = device.walk(&dir, b"fence").expect("walk fence");
+    let mut fence = device.open(&node, ORDWR).expect("open fence");
+    let mut buf = [0u8; 64];
+    // Reads through the open file's own offset, as the kernel passes it.
+
+    let n = device.read(&mut fence, &mut buf, u64::MAX).expect("a fresh file answers") as usize;
+    assert_eq!(core::str::from_utf8(&buf[..n]).expect("text"), "1 1\n");
+    assert_eq!(device.read(&mut fence, &mut buf, u64::MAX).expect("then the end"), 0);
+
+    // `emit` with nothing pending: fence 2 is named and never sent.
+    assert_eq!(device.write(&mut fence, b"emit\n", 0).expect("emit"), 5);
+    let n = device.read(&mut fence, &mut buf, u64::MAX).expect("the answer to emit") as usize;
+    assert_eq!(core::str::from_utf8(&buf[..n]).expect("text"), "1 2\n");
+    assert_eq!(device.read(&mut fence, &mut buf, u64::MAX).expect("then the end"), 0);
+
+    assert_eq!(device.write(&mut fence, b"wait 1\n", 0).expect("wait"), 7);
+    let n = device.read(&mut fence, &mut buf, u64::MAX).expect("the answer to wait") as usize;
+    assert_eq!(core::str::from_utf8(&buf[..n]).expect("text"), "1 2\n");
+    assert_eq!(device.read(&mut fence, &mut buf, u64::MAX).expect("then the end"), 0);
 }
 
 /// A timed-out SUBMIT_3D still retires its fence when its reply is drained.
@@ -1358,6 +1436,189 @@ fn a_host_mappable_blob_goes_through_the_aperture() {
     assert_eq!(maps.len(), 2, "the device maps the two blobs left");
     assert_eq!(maps[&second.gpu_res_id], (8192, 8192));
     assert_eq!(maps[&again.gpu_res_id], (0, 4096));
+}
+
+#[test]
+fn a_host_visible_memory_is_exported_and_the_blob_node_loads_its_bytes() {
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let backend = aperture_backend(&sim, &aperture);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let ctx = open_context(&mut device);
+    sim.packets.borrow_mut().clear();
+    // What `vkAllocateMemory`'s two replies named: the stream's memories.
+    sim.memories.borrow_mut().extend([7u64, 9u64]);
+
+    // An exported memory is named by its object id: the kernel has no slot
+    // to pick for it, and nothing reaches the device.
+    for slot in [None, Some(0)] {
+        assert_eq!(
+            device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostVisibleMemory, slot).err(),
+            Some("devgpu: an exported memory is named by its object id")
+        );
+    }
+    assert!(packet_types(&sim).is_empty());
+    // An id that names no memory of the stream's: the device refuses the
+    // create, and the kernel keeps nothing.
+    assert_eq!(
+        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostVisibleMemory, Some(8)).err(),
+        Some("devgpu: device reported an unspecified error")
+    );
+    assert_eq!(packet_types(&sim), [devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB]);
+    assert_eq!(device.owned_resources(ctx), Some(vec![]));
+
+    // The export: a staging blob's three commands, the create asking for a
+    // mappable blob whose id is the memory's object id, mapped at the
+    // lowest range of the aperture.
+    sim.packets.borrow_mut().clear();
+    let blob = device
+        .alloc_blob(ctx, 8192, devgpu::BlobUsage::HostVisibleMemory, Some(7))
+        .expect("an exported memory");
+    assert_eq!(blob.slot_id, 7);
+    assert_eq!(blob.map, Some(devgpu::BlobMap { offset: 0, len: 8192, cache: MAP_INFO }));
+    assert_eq!(
+        packet_types(&sim),
+        [
+            devgpu::VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB,
+            devgpu::VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+            devgpu::VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+        ]
+    );
+    let create = sim.packets.borrow()[0].clone();
+    assert_eq!(&create[32..36], &devgpu::VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE.to_le_bytes());
+    assert_eq!(&create[40..48], &7u64.to_le_bytes());
+    // The migration descriptor says the same of it.
+    let tracked = device.mig_tracker(ctx).expect("the context").resources[&blob.gpu_res_id].clone();
+    assert!(tracked.is_blob && tracked.is_host_visible);
+    assert_eq!(tracked.blob_id, 7);
+    // A memory is exported once.
+    assert_eq!(
+        device.alloc_blob(ctx, 4096, devgpu::BlobUsage::HostVisibleMemory, Some(7)).err(),
+        Some("devgpu: device reported an unspecified error")
+    );
+    assert_eq!(*sim.memories.borrow(), BTreeSet::from([9u64]), "the device took 7 at the export");
+
+    // A staging blob beside it, and a render target the stream's other
+    // memory names: shareable, so the aperture holds no range for it.
+    let staging = device
+        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
+        .expect("staging");
+    assert_eq!(staging.map.unwrap().offset, 8192);
+    let target = device
+        .alloc_blob(ctx, 4096, devgpu::BlobUsage::DeviceRenderTarget, Some(9))
+        .expect("a render target");
+    assert_eq!(target.map, None);
+
+    // The blob node: the stream's bytes, in the memory's range of the
+    // aperture, come back through `load` as they are.
+    let root = device.attach();
+    let dir = device.walk(&root, ctx.to_string().as_bytes()).expect("ctx dir");
+    let node = device.walk(&dir, b"blob").expect("blob");
+    let mut node = device.open(&node, ORDWR).expect("open blob");
+    for (text, why) in [
+        ("load\n", "devgpu: load takes a resource id"),
+        ("load 1\n", "devgpu: load takes an offset"),
+        ("load 1 0\n", "devgpu: load takes a length"),
+        ("load 1 0 16 now\n", "devgpu: trailing blob load argument"),
+        ("load 1 0 0\n", "devgpu: load takes a length from 1 to 65536 bytes"),
+        ("load 1 0 65537\n", "devgpu: load takes a length from 1 to 65536 bytes"),
+    ] {
+        assert_eq!(device.write(&mut node, text.as_bytes(), 0).err(), Some(why), "{text:?}");
+    }
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        device.read(&mut node, &mut buf, u64::MAX).err(),
+        Some("devgpu: no blob reply pending")
+    );
+
+    // Only a blob the context owns and has mapped answers.
+    let text = format!("load {} 0 16\n", target.gpu_res_id);
+    assert_eq!(
+        device.write(&mut node, text.as_bytes(), 0).err(),
+        Some("devgpu: the blob is not mapped")
+    );
+    let text = format!("load {} 8192 1\n", blob.gpu_res_id);
+    assert_eq!(
+        device.write(&mut node, text.as_bytes(), 0).err(),
+        Some("devgpu: the store is outside the blob")
+    );
+    let text = format!("load {} 0 16\n", staging.gpu_res_id + 1000);
+    assert_eq!(
+        device.write(&mut node, text.as_bytes(), 0).err(),
+        Some("devgpu: resource is not owned by this context")
+    );
+    assert_eq!(
+        device.read(&mut node, &mut buf, u64::MAX).err(),
+        Some("devgpu: no blob reply pending")
+    );
+
+    // The stream's bytes in its memory, and in the staging blob's last row.
+    let bytes: Vec<u8> = (0..1024u32).map(|i| (i.wrapping_mul(13) % 251) as u8).collect();
+    const AT: usize = 100;
+    aperture.buf.borrow_mut()[AT..AT + bytes.len()].copy_from_slice(&bytes);
+    let tail = 8192 + 4096 - 16;
+    aperture.buf.borrow_mut()[tail..tail + 16].copy_from_slice(&bytes[..16]);
+
+    // A load, then its reply: whole, and then gone.
+    let text = format!("load {} {AT} 16\n", blob.gpu_res_id);
+    device.write(&mut node, text.as_bytes(), 0).expect("load");
+    let n = device.read(&mut node, &mut buf, u64::MAX).expect("the reply") as usize;
+    assert_eq!(&buf[..n], &bytes[..16]);
+    assert_eq!(
+        device.read(&mut node, &mut buf, u64::MAX).err(),
+        Some("devgpu: no blob reply pending")
+    );
+    // A staging blob's bytes the same way, and a short read leaving the
+    // rest of a reply where it stopped.
+    let text = format!("load {} 4080 16\n", staging.gpu_res_id);
+    device.write(&mut node, text.as_bytes(), 0).expect("load");
+    let mut whole = vec![0u8; devgpu::MAX_BLOB_LOAD];
+    let n = device.read(&mut node, &mut whole[..7], u64::MAX).expect("the first part") as usize;
+    assert_eq!(&whole[..n], &bytes[..7]);
+    let n = device.read(&mut node, &mut whole, u64::MAX).expect("the rest") as usize;
+    assert_eq!(&whole[..n], &bytes[7..16]);
+    // Two loads queue two replies, in their order.
+    for at in [16usize, 32] {
+        let text = format!("load {} {} 16\n", blob.gpu_res_id, AT + at);
+        device.write(&mut node, text.as_bytes(), 0).expect("load");
+    }
+    let mut got = Vec::new();
+    while let Ok(n) = device.read(&mut node, &mut buf, u64::MAX) {
+        got.extend_from_slice(&buf[..n as usize]);
+    }
+    assert_eq!(got, bytes[16..48].to_vec());
+    // The largest load is one reply, of the size asked.
+    let big = device
+        .alloc_blob(ctx, 65536, devgpu::BlobUsage::HostMappableStaging, None)
+        .expect("a big staging blob");
+    let text = format!("load {} 0 {}\n", big.gpu_res_id, devgpu::MAX_BLOB_LOAD);
+    device.write(&mut node, text.as_bytes(), 0).expect("load");
+    let n = device.read(&mut node, &mut whole, u64::MAX).expect("the reply") as usize;
+    assert_eq!(n, devgpu::MAX_BLOB_LOAD);
+    assert!(whole.iter().all(|&byte| byte == 0));
+
+    // The alloc verb's word for it, through the node: the reply names the
+    // slot the caller gave.
+    assert_eq!(
+        device.write(&mut node, b"alloc 0 4096 export\n", 0).err(),
+        Some("devgpu: an exported memory is named by its object id")
+    );
+    assert_eq!(
+        device.write(&mut node, b"alloc 7 4096 memory\n", 0).err(),
+        Some("devgpu: unknown blob usage")
+    );
+
+    // Freed: the range leaves the aperture, and the blob no longer answers.
+    device.free_blob(ctx, blob.gpu_res_id).expect("free");
+    let text = format!("load {} {AT} 16\n", blob.gpu_res_id);
+    assert_eq!(
+        device.write(&mut node, text.as_bytes(), 0).err(),
+        Some("devgpu: resource is not owned by this context")
+    );
+    let again = device
+        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
+        .expect("a staging blob");
+    assert_eq!(again.map.unwrap().offset, 0, "the exported memory's range is free");
 }
 
 #[test]
