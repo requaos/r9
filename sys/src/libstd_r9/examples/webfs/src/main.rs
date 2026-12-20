@@ -45,8 +45,66 @@ fn run(child: Option<postmount::Child>, args: &[String]) -> Result<(), String> {
     if let Some(child) = child {
         return postmount::serve_child(&child, |conn| r9_9p::serve(conn, &mut fs));
     }
+    if let Some(name) = options.srvname.as_deref() {
+        return serve_posted(fs, &options, name);
+    }
     drop(fs);
     postmount::start(&options.post(), &[], args)
+}
+
+/// A named service stays this process: the supervisor unit tracks its PID,
+/// a term note ends it, and the held `/srv/<name>` entry goes with it.  The
+/// detached `postmount::start` shape remains for `-m` without `-s`, where a
+/// shell's fork shares the mount and expects the launcher to return.
+#[cfg(target_os = "r9")]
+fn serve_posted(fs: WebFs, options: &Options, srvname: &str) -> Result<(), String> {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::r9::{MountFlags, mount};
+    use std::path::Path;
+    use std::time::Duration;
+
+    let post = options.post();
+    let (server_end, client_end) = std::io::pipe().map_err(|error| format!("pipe: {error}"))?;
+    let client_end = OwnedFd::from(client_end);
+    let mut conn = std::fs::File::from(OwnedFd::from(server_end));
+    let posting = r9_9p::post::post(
+        srvname,
+        client_end.as_fd(),
+        postmount::Posting::Held(post.posting.mode()),
+    )
+    .map_err(|error| format!("post /srv/{srvname}: {error}"))?
+    .ok_or_else(|| format!("post /srv/{srvname}: the entry was not held"))?;
+    let mut flags = MountFlags::MREPL;
+    if post.flags & postmount::MBEFORE != 0 {
+        flags |= MountFlags::MBEFORE;
+    }
+    if post.flags & postmount::MAFTER != 0 {
+        flags |= MountFlags::MAFTER;
+    }
+    if post.flags & postmount::MCREATE != 0 {
+        flags |= MountFlags::MCREATE;
+    }
+    let mut fs = fs;
+    let server = std::thread::Builder::new()
+        .name("webfs-9p".into())
+        .spawn(move || {
+            let _ = r9_9p::serve(&mut conn, &mut fs);
+        })
+        .map_err(|error| format!("thread: {error}"))?;
+    if let Some(mtpt) = post.mtpt.as_deref() {
+        mount(client_end.as_fd(), None, Path::new(mtpt), flags, "")
+            .map_err(|error| format!("mount {mtpt}: {error}"))?;
+    }
+    let _keep = (posting, client_end);
+    while !server.is_finished() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.join().map_err(|_| "9P server thread panicked".to_string())
+}
+
+#[cfg(not(target_os = "r9"))]
+fn serve_posted(_fs: WebFs, _options: &Options, _srvname: &str) -> Result<(), String> {
+    Err("posting webfs is an r9 target's".into())
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
