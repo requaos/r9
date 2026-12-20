@@ -1,0 +1,142 @@
+# gates/x86_64/gfx05-x64.tail — the gfx05-x64 gate's tail: what its driver
+# keeps once the prelude (nix/launch/prelude.expect) does what every boot
+# does.  Read by the prelude before the common stages, so its declarations
+# hold for them; its tail_main runs after the boot's common stages.
+#
+# The boot: the image's rcmain (the gate's extraFile) runs the activation,
+# whose ready line the tail stages; then, at rc's prompt, the tail sets the
+# draw device up in the namespace — the chain base tree's /dev/draw is
+# shadowed by the boot root and #i has no mount point, the rig's measured
+# preamble — and starts rio with gfx05 as its window shell's program:
+#
+#   rio_window_prog=gfx05 rio_window_args=(--base '#G' --window <mode>)
+#   rio_window_shell=1 rio
+#
+# The image's rcmain hook (the gate's extraFile) makes the window's shell
+# run `$rio_window_prog $rio_window_args` first, its lines to '#c/cons'.
+# The present mode is the GFX05_WINDOW_MODE environment variable, hook by
+# default, software for the control — one gate file serves both; the
+# wrapper (gates/x86_64/gfx05-x64-window.sh) sets it and owns the Xvfb the
+# grabs need.  `--base '#G'`: nothing establishes /dev/gpu, and the device's
+# own name needs no binding.
+#
+# gfx05's OK line prints before its 6 s hold.  During the hold the tail
+# takes four grabs of the QEMU window (the tag is the -name the plan gave
+# QEMU, found with xdotool) and the pixel reader beside this tail in the
+# store (gfx05-x64-count.py) refuses any grab that does not hold the
+# triangle's pixels at the window's place.  A GFX05-FAIL the hold prints
+# after its OK overturns the run in tail_capture.  `audio: boot check FAIL`
+# is expected in the capture: the venue binds no VirtIO-Sound (#A), and it
+# is not a failure of this gate.
+fail_on {GFX05-FAIL}
+
+# The present mode, from the environment (the wrapper sets it).
+set gfx05_mode hook
+if {[info exists env(GFX05_WINDOW_MODE)]} {
+	set gfx05_mode $env(GFX05_WINDOW_MODE)
+}
+if {$gfx05_mode ne "hook" && $gfx05_mode ne "software"} {
+	puts stderr "gfx05-x64.tail: GFX05_WINDOW_MODE is \"$gfx05_mode\" — want hook or software"
+	exit 2
+}
+
+# The QEMU window's name: the tag the plan gave -name, qemu.argv's last word.
+proc gfx05_window_id {} {
+	global plan
+	set tag [lindex $plan(qemu) end]
+	if {[catch {exec sh -c "xdotool search --onlyvisible --name $tag | head -1"} win] || $win eq ""} {
+		fail grab "no visible window for $tag: $win"
+	}
+	return $win
+}
+
+# One grab of the QEMU window, read by the pixel reader beside this tail in
+# the store.  The reader refuses a grab that does not hold the triangle's
+# pixels at the window's place; the scanout's frame can reach the window a
+# beat after the guest's OK line (TCG's slower refresh: the first green
+# software run's t0 landed before the frame and t1..final held it whole), so
+# a refused grab is re-taken a second later, up to four attempts.  A run
+# whose grabs never hold the frame still fails here, on the last refusal.
+proc gfx05_grab_and_check {name} {
+	global capture plan
+	set dir "[file rootname $capture]-grabs"
+	file mkdir $dir
+	set ppm $dir/$name.ppm
+	set reader [file dirname $plan(driverPath)]/gfx05-x64-count.py
+	set attempt 1
+	while {1} {
+		set win [gfx05_window_id]
+		if {[catch {exec import -window $win $ppm} why]} {
+			fail grab "$name: import failed: $why"
+		}
+		puts stderr "gfx05-x64.tail: grab $name (attempt $attempt) — $ppm"
+		if {[catch {exec python3 $reader $ppm} out]} {
+			if {$attempt >= 4} {
+				fail grab "[file tail $ppm]: the reader refused the grab after $attempt attempts: $out"
+			}
+			puts stderr "gfx05-x64.tail: $name attempt $attempt refused — the frame may not have reached the window yet: [lindex [split $out "\n"] end]"
+			incr attempt
+			after 1000
+			continue
+		}
+		puts stderr $out
+		return
+	}
+}
+
+proc tail_main {boot} {
+	global gfx05_mode
+	stage ready {r9-system: ready gen-[0-9]{4}\r*\n}
+	fresh_prompt prompt
+
+	# The draw device's mount point and the #i union (the rig's measured
+	# preamble; every command prints its echo and nothing more).
+	run drawmount {ramfs -m /n} {}
+	run drawdir {mkdir /n/draw} {}
+	run drawbind {bind -a /n /dev} {}
+	run drawbindi {bind '#i' /dev/draw} {}
+	run drawunion {bind -a '#i' /dev} {}
+
+	# rio with gfx05 as its window shell's program: the assignments, then
+	# rio.  rio does not return; nothing more is typed.
+	set rio_line "rio_window_prog=gfx05 rio_window_args=(--base '#G' --window $gfx05_mode) rio_window_shell=1 rio"
+	cmd $rio_line
+	stage window {GFX05: rio window [0-9]+x[0-9]+ at [0-9]+,[0-9]+\.\.[0-9]+,[0-9]+; the frame at [0-9]+,[0-9]+\r*\n}
+	stage ok-line {GFX05-OK triangle [0-9]+x[0-9]+ in a rio window \((Hook|Software)\)\r*\n}
+
+	# The 6 s hold: four grabs in it, each read by the reader as it is
+	# taken; then the hold's end and gfx05's exit land in the capture.
+	gfx05_grab_and_check t0
+	after 1000
+	gfx05_grab_and_check t1
+	after 1500
+	gfx05_grab_and_check t2
+	after 1500
+	gfx05_grab_and_check final
+	after 2000
+}
+
+# A whole line of the capture, trimmed of its CRs, must match the pattern.
+proc gfx05_need {lines re what} {
+	foreach l $lines {
+		if {[regexp -- $re $l]} { return }
+	}
+	fail whole-capture "missing line matching $what"
+}
+
+proc tail_capture {whole boot} {
+	global gfx05_mode
+	if {[regexp {GFX05-FAIL} $whole]} {
+		fail whole-capture "GFX05-FAIL appears in the capture (the OK's verdict does not stand)"
+	}
+	set lines {}
+	foreach line [split $whole "\n"] {
+		lappend lines [string trimright $line "\r"]
+	}
+	gfx05_need $lines {GFX05: rio window [0-9]+x[0-9]+ at [0-9]+,[0-9]+\.\.[0-9]+,[0-9]+; the frame at [0-9]+,[0-9]+} "the rio window's rectangle"
+	gfx05_need $lines {GFX05: a frame of 3 vertices rendered and copied, its fence waited for} "the frame's render and copy"
+	gfx05_need $lines {GFX05-OK triangle [0-9]+x[0-9]+ in a rio window \(} "gfx05's OK line"
+	if {$gfx05_mode eq "hook"} {
+		gfx05_need $lines {GFX05: image [0-9]+ bound to blob [0-9]+; the window's image is [0-9]+} "the hook's bind-gpu"
+	}
+}
