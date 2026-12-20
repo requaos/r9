@@ -93,7 +93,7 @@ fn desktop_base_manifest_is_the_early_boot_base_tree_plus_the_fifteen_fixtures()
         ("/adm/mesh/users.sig", "xtask/fixtures/desktop/mesh/users.sig", "0644"),
         ("/adm/mesh/revoked.roar", "xtask/fixtures/desktop/mesh/revoked.roar", "0644"),
         ("/dev/mouse", "xtask/fixtures/desktop/mouse", "0666"),
-        ("/lib/namespace", "xtask/fixtures/desktop/namespace", "0644"),
+        ("/lib/namespace", "xtask/fixtures/desktop/namespace.root-disk", "0644"),
         ("/lib/namespace.mesh", "xtask/fixtures/desktop/namespace.mesh", "0644"),
         ("/rc/bin/termrc", "xtask/fixtures/desktop/termrc", "0644"),
         ("/rc/bin/r9-bootstrap", "xtask/fixtures/root/build/aarch64/r9-bootstrap", "0755"),
@@ -155,6 +155,56 @@ fn desktop_base_manifest_is_the_early_boot_base_tree_plus_the_fifteen_fixtures()
     ] {
         assert!(dirs.iter().any(|d| d == dir), "desktop-base.toml missing dir {dir}");
     }
+}
+
+#[test]
+fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
+    let root = repo_root();
+    let manifest = fs::read_to_string(root.join("xtask/manifests/arm64/desktop-base.toml"))
+        .expect("read desktop-base.toml");
+    let entries = parse_manifest(&manifest);
+    let namespace = entries
+        .iter()
+        .find(|e| {
+            e.kind == "file" && e.fields.get("path").map(String::as_str) == Some("/lib/namespace")
+        })
+        .expect("desktop-base.toml stages /lib/namespace");
+    assert_eq!(
+        namespace.fields.get("from").map(String::as_str),
+        Some("xtask/fixtures/desktop/namespace.root-disk")
+    );
+    let staged = fs::read_to_string(root.join("xtask/fixtures/desktop/namespace.root-disk"))
+        .expect("read the root-disk namespace fixture");
+    let lines: Vec<&str> = staged.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert!(
+        lines.contains(&"mount #s/boot /root"),
+        "root-disk namespace must remount #s/boot with MREPL"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("mount -a #s/boot")),
+        "root-disk namespace must not use MAFTER over the Fossil root"
+    );
+    for needed in [
+        "bind -a /root /",
+        "bind -a #c /dev",
+        "bind #d /fd",
+        "bind -c #e /env",
+        "bind #p /proc",
+        "bind -c #s /srv",
+        "bind /root/$cputype/bin /bin",
+        "bind -a /root/rc/bin /bin",
+        "bind #i /dev/draw",
+    ] {
+        assert!(lines.contains(&needed), "root-disk namespace missing {needed}");
+    }
+
+    // T8.3's paqfs desktop path keeps the shared MAFTER namespace.
+    let desktop = fs::read_to_string(root.join("xtask/manifests/arm64/desktop.toml"))
+        .expect("read desktop.toml");
+    assert!(desktop.contains("from = \"xtask/fixtures/desktop/namespace\""));
+    let shared = fs::read_to_string(root.join("xtask/fixtures/desktop/namespace"))
+        .expect("read the shared desktop namespace");
+    assert!(shared.lines().any(|l| l.trim() == "mount -a #s/boot /root"));
 }
 
 #[test]

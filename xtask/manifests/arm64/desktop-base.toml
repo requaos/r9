@@ -235,10 +235,12 @@ source = "workspace"
 from = "xtask/fixtures/desktop/mouse"
 mode = "0666"
 
+# The root-disk namespace re-mounts #s/boot with MREPL so the Fossil
+# launch-base root (not the initrd's /root) is beneath /.
 [[file]]
 path = "/lib/namespace"
 source = "workspace"
-from = "xtask/fixtures/desktop/namespace"
+from = "xtask/fixtures/desktop/namespace.root-disk"
 mode = "0644"
 
 [[file]]
