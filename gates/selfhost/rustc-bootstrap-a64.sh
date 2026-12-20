@@ -62,7 +62,7 @@
 #   R9_STAGE0_SRC_CACHE     pinned rust + llvm-project source cache
 #   R9_RUST_SRC             pinned rust-lang/rust checkout
 #   R9_RUST_VENDOR          optional prebuilt vendor directory for the Cargo.lock
-#   R9_FOSSIL_SIZE_MIB      default 3072; R9_FOSSIL_BUDGET_MIB default 384
+#   R9_FOSSIL_SIZE_MIB      default 12288; R9_FOSSIL_INDEX_MIB default 32; R9_FOSSIL_BUDGET_MIB default 384
 #   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 16384M)
 #   R9_BOOTSTRAP_TIMEOUT    expect timeout seconds (default 10800)
 #
@@ -527,6 +527,7 @@ CRATEMAP
 cp "$SELF_DIR/rustc-bootstrap-precreate.rs" "$BST/precreate.rs"
 cp "$SELF_DIR/rustc-bootstrap-ar.rs" "$BST/ar.rs"
 cp "$SELF_DIR/rustc-bootstrap-link.rs" "$BST/link.rs"
+cp "$SELF_DIR/rustc-bootstrap-cargo-run.rs" "$BST/cargo-run.rs"
 LLVM_WRAPPER_A=$(find "$R9_STAGE0_TARGET_DIR/stage0-rustc-llvm" -path '*/stage1-rustc/aarch64-unknown-r9/release/build/rustc_llvm-*/out/libllvm-wrapper.a' -print -quit 2>/dev/null || true)
 [ -f "$LLVM_WRAPPER_A" ] || err "Stage-1 llvm-wrapper archive missing under $R9_STAGE0_TARGET_DIR/stage0-rustc-llvm (needed for Stage-2 rustc_llvm)"
 cp "$LLVM_WRAPPER_A" "$BST/bin/libllvm-wrapper.a"
@@ -646,7 +647,6 @@ rustflags = [
 linker = "/sys/src/r9/rustc-bootstrap/bin/r9-link"
 rustflags = [
   "--sysroot", "/arm64/r9-sysroot",
-  "-C", "link-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld",
   "-C", "link-arg=-zmax-page-size=4096",
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
@@ -689,7 +689,9 @@ LLVM_RUSTLLVM=1
 REAL_LIBRARY_PATH_VAR=LD_LIBRARY_PATH
 CFG_RELEASE=1.95.0-nightly
 CFG_RELEASE_CHANNEL=nightly
-CFG_VERSION='rustc 1.95.0-nightly (842bd5be2 2026-01-29)'
+CFG_VERSION='1.95.0-nightly (842bd5be2 2026-01-29)'
+CFG_COMPILER_HOST_TRIPLE=aarch64-unknown-r9
+CFG_COMPILER_BUILD_TRIPLE=aarch64-unknown-r9
 CFG_DEFAULT_CODEGEN_BACKEND=llvm
 RUSTC_INSTALL_BINDIR=bin
 CFG_LIBDIR_RELATIVE=lib
@@ -734,7 +736,11 @@ if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL precreate-build $ST; exit 1 }
 ST=$status
 echo R9-BOOTSTRAP-PRECREATE-RUN $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL precreate-run $ST; exit 1 }
-/devtool/arm64/bin/cargo -Zhost-config -Ztarget-applies-to-host build --offline --locked --jobs 1 --manifest-path compiler/rustc/Cargo.toml --features llvm
+/devtool/arm64/bin/rustc '--edition=2021' --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/arm64/bin/rust-lld' '-Clink-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-cargo-run /sys/src/r9/rustc-bootstrap/cargo-run.rs
+ST=$status
+echo R9-BOOTSTRAP-CARGO-RUN-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL cargo-run-build $ST; exit 1 }
+/tmp/r9-bootstrap-cargo-run /tmp/r9-bootstrap-cargo.log /devtool/arm64/bin/cargo -Zhost-config -Ztarget-applies-to-host build --offline --locked --jobs 1 --manifest-path compiler/rustc/Cargo.toml --features llvm
 ST=$status
 echo R9-BOOTSTRAP-STAGE2-RC $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL stage2-build $ST; exit 1 }
@@ -760,7 +766,7 @@ CARGO_HOME=/tmp/cargo-home
 CARGO_NET_OFFLINE=true
 RUSTC_BOOTSTRAP=1
 CARGO_INCREMENTAL=0
-RUST_MIN_STACK=2097152
+RUST_MIN_STACK=16777216
 RUSTC_WRAPPER=/devtool/arm64/bin/cargo
 R9_CARGO_RUSTC_WRAPPER=1
 AR=/tmp/r9-bootstrap-ar
@@ -775,6 +781,10 @@ if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL boot2-ar-build $ST; exit 1 }
 ST=$status
 echo R9-BOOTSTRAP-BOOT2-LINK-BUILD $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL boot2-link-build $ST; exit 1 }
+/devtool/arm64/bin/rustc '--edition=2021' --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/arm64/bin/rust-lld' '-Clink-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-cargo-run /sys/src/r9/rustc-bootstrap/cargo-run.rs
+ST=$status
+echo R9-BOOTSTRAP-BOOT2-CARGO-RUN-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL boot2-cargo-run-build $ST; exit 1 }
 echo R9-BOOTSTRAP-STAGE2-VERIFY-START
 /devtool/arm64/bin/rustc --target aarch64-unknown-r9 --sysroot /arm64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/arm64/bin/rust-lld' '-Clink-arg=-T/arm64/r9-sysroot/lib/rustlib/aarch64-unknown-r9/aarch64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/rhello-s1 /sys/src/r9/rustc-bootstrap/rhello.rs
 ST=$status
@@ -798,7 +808,7 @@ echo R9-BOOTSTRAP-SHA1-S2 $H2
 if(~ $H1 $H2) { echo R9-BOOTSTRAP-HELLO-REPRO-OK }
 if not { echo R9-BOOTSTRAP-HELLO-REPRO-DIFF }
 cd /devtool/kws
-/devtool/arm64/bin/cargo --config 'build.rustc="/devtool/arm64/bin/rustc-stage2"' build --offline --locked --workspace --exclude xtask --exclude x86_64 --exclude riscv64 -q
+/tmp/r9-bootstrap-cargo-run /tmp/r9-bootstrap-cargo2.log /devtool/arm64/bin/cargo -Zhost-config -Ztarget-applies-to-host --config 'build.rustc="/devtool/arm64/bin/rustc-stage2"' build --offline --locked --jobs 1 --workspace --exclude xtask --exclude x86_64 --exclude riscv64
 ST=$status
 echo R9-BOOTSTRAP-STAGE2-KERNEL $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL stage2-kernel $ST; exit 1 }
@@ -867,7 +877,7 @@ strip_symlinks "$STAGE/sys/lib/llvm"
 strip_symlinks "$STAGE/sys/lib/clang-resource"
 
 # Pack the persistent bootstrap image.
-R9_FOSSIL_SIZE_MIB="${R9_FOSSIL_SIZE_MIB:-4096}"
+R9_FOSSIL_SIZE_MIB="${R9_FOSSIL_SIZE_MIB:-12288}"
 R9_FOSSIL_INDEX_MIB="${R9_FOSSIL_INDEX_MIB:-32}"
 R9_FOSSIL_BUDGET_MIB="${R9_FOSSIL_BUDGET_MIB:-384}"
 echo "== packing persistent Fossil image ($R9_FOSSIL_SIZE_MIB MiB)"
@@ -962,6 +972,12 @@ for ch in sorted(os.listdir(chunks)):
 PYM
 	cp "$BST/cargo-config.toml" "$root/devtool/.cargo/config.toml"
 	cat > "$root/devtool/kws/.cargo/config.toml" <<'CFG'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/devtool/vendor-crates"
+
 [build]
 rustc = "/devtool/arm64/bin/rustc"
 target = "/sys/src/r9/lib/aarch64-unknown-none-elf.json"
@@ -1022,7 +1038,6 @@ fi
 echo "== extracting Stage-2 rustc from boot1 Fossil image"
 "$HELPER" extract "$WORK/fossil.img" "$WORK/isect.img" "$ART" \
 	"rustc-bootstrap-built/bin/rustc" rustc-stage2 \
-	"rustc-bootstrap-built/aarch64-kernel-s2.elf" kernel-aarch64-s2.elf \
 	>"$LOG/fossil-extract.log" 2>&1 \
 	|| { cat "$LOG/fossil-extract.log" >&2; err "extracting Stage-2 rustc from Fossil image failed"; }
 cat "$LOG/fossil-extract.log"

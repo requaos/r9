@@ -150,6 +150,42 @@ def patch_vendor_sources(vendor):
     return patched
 
 
+def patch_blake3_r9(vendor):
+    patched = 0
+    if not os.path.isdir(vendor):
+        return 0
+    for name in sorted(os.listdir(vendor)):
+        if not name.startswith('blake3-'):
+            continue
+        p = os.path.join(vendor, name, 'build.rs')
+        if not os.path.isfile(p):
+            continue
+        text = open(p).read()
+        old = """    if (is_arm() && is_neon())
+        || (!is_no_neon() && !is_pure() && is_aarch64() && is_little_endian())
+    {
+        println!("cargo:rustc-cfg=blake3_neon");
+        build_neon_c_intrinsics();
+    }"""
+        new = """    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "r9"
+        && ((is_arm() && is_neon())
+            || (!is_no_neon() && !is_pure() && is_aarch64() && is_little_endian()))
+    {
+        println!("cargo:rustc-cfg=blake3_neon");
+        build_neon_c_intrinsics();
+    }"""
+        if new in text:
+            continue
+        if old not in text:
+            raise SystemExit(f'{p}: blake3 neon anchor missing')
+        # r9 cargo's rustc wrapper writes rlibs without native-lib bundling,
+        # so use blake3's portable Rust backend instead of C intrinsics.
+        open(p, 'w').write(text.replace(old, new, 1))
+        patched += 1
+    return patched
+
+
 def patch_tracing_attributes_r9(vendor):
     patched = 0
     if not os.path.isdir(vendor):
@@ -386,12 +422,13 @@ def main():
     for sub in ('compiler', 'src/rustc-std-workspace', 'target-stage0-vendor'):
         n += patch_dir(os.path.join(rust_root, sub), False)
     ta = patch_tracing_attributes_r9(vendor)
+    b3 = patch_blake3_r9(vendor)
     helper = patch_procmacro_helper_meta(rust_root)
     span = patch_procmacro_span_ctxt(rust_root)
     llvmw = patch_rustc_llvm_wrapper(rust_root)
     archive = patch_archive_rename(rust_root)
     fluent = patch_fluent_r9(rust_root)
-    print(f'patched manifests: {n} vendor-sources={vp} tracing-attrs={int(ta)} helper-meta={int(helper)} span-ctxt={int(span)} llvm-wrapper={int(llvmw)} archive-rename={int(archive)} fluent-r9={int(fluent)}')
+    print(f'patched manifests: {n} vendor-sources={vp} tracing-attrs={int(ta)} blake3={int(b3)} helper-meta={int(helper)} span-ctxt={int(span)} llvm-wrapper={int(llvmw)} archive-rename={int(archive)} fluent-r9={int(fluent)}')
 
 
 if __name__ == '__main__':
