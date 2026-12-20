@@ -1127,8 +1127,9 @@ PY
 	if [ "$EVIDENCE_CASE" = samplumb ]; then samplumb_case; return; fi
 	if [ "$EVIDENCE_CASE" = drawstress ]; then drawstress_case; return; fi
 
-	# build: a new generation is staged; current and pixels stay.
-	rb build --config /tmp/r9ev/lib/config/example.nix --arch aarch64
+	# build: a new generation is staged; current and pixels stay. Retention 32
+	# keeps gen-0001, still mounted for /bin, /lib/font and /lib/wallpaper.
+	rb build --config /tmp/r9ev/lib/config/example.nix --arch aarch64 --generations 32
 	cp "$LAST_FILE" "$RUN/rebuild-build.txt"
 	meta rebuild_build "$LAST_STATUS: $(rb_out)"
 	meta current_after_build "$(rb_current)"
@@ -1139,7 +1140,7 @@ PY
 	compare_pids before after-build
 
 	# switch: current moves; the logged-in rio follows with the same PIDs.
-	rb switch --config /tmp/r9ev/lib/config/example.nix --arch aarch64
+	rb switch --config /tmp/r9ev/lib/config/example.nix --arch aarch64 --generations 32
 	cp "$LAST_FILE" "$RUN/rebuild-switch.txt"
 	meta rebuild_switch "$LAST_STATUS: $(rb_out)"
 	EXAMPLE_GEN=$(rb_gen)
@@ -1153,7 +1154,7 @@ PY
 
 	# switch --apply on a desktop-payload-only change: rio is never stopped or
 	# spawned and no other unit restarts.
-	rb switch --apply --config /tmp/r9ev/lib/config/example-apply.nix --arch aarch64
+	rb switch --apply --config /tmp/r9ev/lib/config/example-apply.nix --arch aarch64 --generations 32
 	cp "$LAST_FILE" "$RUN/rebuild-switch-apply.txt"
 	meta rebuild_switch_apply "$LAST_STATUS: $(rb_out)"
 	meta current_after_apply "$(rb_current)"
@@ -1451,7 +1452,7 @@ wheel_option_step() {
 	wheel_scroll option-on
 	wheel_check option_on_scrolls "$(gt0 "$WHEEL_UP_PX" && echo 1)" \
 		"wheel on: 3 detents up changed $WHEEL_UP_PX shell px (needs history; fill_shell typed 60 lines)"
-	rb switch --config /tmp/r9ev/lib/config/nowheel.nix --arch aarch64
+	rb switch --config /tmp/r9ev/lib/config/nowheel.nix --arch aarch64 --generations 32
 	cp "$LAST_FILE" "$RUN/rebuild-switch-nowheel.txt"
 	meta rebuild_switch_nowheel "$LAST_STATUS: $(rb_out)"
 	local gen
