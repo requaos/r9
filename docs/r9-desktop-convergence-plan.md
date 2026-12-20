@@ -270,7 +270,18 @@ Root cause of the `6dc4c675` `EINVAL` failure was four packaging/patch defects i
 Fixed in `nix/qemu-virgl.nix` (`nix/virglrenderer-macos-venus-inprocess.patch`, `nix/qemu-virgl-darwin-no-map-fixed.patch`, `-Drender-server-worker=thread`). Re-verified with `PATH="/nix/store/x4jdd5ym2s0pnzp2hq7qxs0l8hm7483b-qemu-virgl-11.1.2/bin:$PATH"`:
 - HVF ×2 (`target/gates/t8/gpu-gl-hvf-green-{1,2}/gpu-aarch64.log`): **PASS**, both carrying `devgpu: blob map selftest ok (65536-byte blobs in a 268435456-byte aperture, map_info 0x1, 0x0 -> 0x20000 on remap; pattern kept, freed range clear)` and `devgpu: readback selftest ok (...)`.
 - TCG (`target/gates/t8/gpu-gl-tcg-green-1/gpu-aarch64.log`): **PASS**, identical markers.
-- Unattended Cocoa GL display capture remains constrained by macOS WindowServer/Screen Recording in non-interactive shells, while live Venus + MoltenVK execution (`gfx05` next) is now unblocked on Mac HVF.
+- Unattended Cocoa GL display capture remains constrained by macOS WindowServer/Screen Recording in non-interactive shells, while live Venus + MoltenVK execution is now unblocked on Mac HVF.
+
+**Live `gfx05` on Apple Silicon Metal / HVF (2026-12-20, 2× GREEN):**
+
+Testing `/arm64/bin/gfx05` live on HVF (`virtdesktop` kernel, `virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M`, `-display cocoa,gl=es`, Apple M5 Max / MoltenVK 1.4.2) surfaced and resolved three more bugs:
+1. `virglrenderer.c:804`: on macOS (`!has_eventfd()`), `virgl_renderer_init` cleared `VIRGL_RENDERER_THREAD_SYNC` without clearing `VIRGL_RENDERER_ASYNC_FENCE_CB`, so neither the sync thread nor `virgl_renderer_poll()` retired Venus context fences; also fixed missing parentheses in `render_socket.c` / `proxy_socket.c` for partial `SOCK_STREAM` reads (`nix/virglrenderer-macos-venus-inprocess.patch`).
+2. `vn_protocol_renderer_info.h`: `virglrenderer-venus-metal-func-ptrs.patch` added `EXT_external_memory_metal` to `struct vn_info_extension_table` without adding `{ "VK_EXT_external_memory_metal", 603, 1 }` to `_vn_info_extensions[]` (and bumping `185` → `186`), leaving `GetMemoryMetalHandleEXT == NULL` on `export_memory` and shifting subsequent extension flags by 1 byte (`nix/virglrenderer-macos-venus-inprocess.patch`).
+3. `sys/src/lib/r9-venus/src/protocol.rs`: fixed 9 Vulkan constants against `vulkan_core.h`, including `PIPELINE_BIND_POINT_GRAPHICS` (`1` → `0`, which had bound graphics pipelines to `VK_PIPELINE_BIND_POINT_COMPUTE` and crashed MoltenVK's `MVKCmdDraw::encode` on a NULL graphics pipeline), plus `BUFFER_USAGE_TRANSFER_DST`, `IMAGE_USAGE_COLOR_ATTACHMENT`, `ACCESS_*`, and `PIPELINE_STAGE_*`.
+
+Re-verified 2× GREEN on HVF (`target/gates/t8/gfx05-hvf/gfx05-green{,-2}.log`, `/nix/store/a4i1ih37jnh552a65mjb6pdxaqyqxfw5-qemu-virgl-11.1.2`):
+- `r9-venus` 19 tests + clippy clean; `gfx05` clippy clean.
+- Both boots pass `blob map selftest ok`, `readback selftest ok`, `gpu: boot check PASS`, `/arm64/bin/gfx05 --base '#G' --no-draw` (`GFX05-OK triangle 128x128 read back and checked, not drawn`; corner `40 00 00 ff`, centre `7f 79 75 ff`, 65536 bytes read back via `VK_EXT_external_memory_metal` / `MTLHeap`), and `/arm64/bin/gfx05 --base '#G'` (`GFX05-OK triangle 128x128 drawn at 16,16 in the scanout`) in ~52 ms across all 5 Vulkan batches once warm.
 
 ### 9.2 T8.3 — Shared Desktop Evidence Rules (Contract 6, baselined at `6dc4c675`)
 

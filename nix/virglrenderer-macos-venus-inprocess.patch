@@ -11,6 +11,19 @@ diff --git a/server/render_socket.c b/server/render_socket.c
  #else
     int type = SOCK_SEQPACKET;
  #endif
+@@ -178,9 +178,9 @@
+       }
+ 
+       if (unlikely(_msg.msg_flags & MSG_CTRUNC ||
+-                   (socket->is_seqpacket &&
+-                     (_msg.msg_flags & MSG_TRUNC) ||
+-                      _msg.msg_iov[0].iov_len != (size_t)s))) {
++                   (socket->is_seqpacket &&
++                     ((_msg.msg_flags & MSG_TRUNC) ||
++                      _msg.msg_iov[0].iov_len != (size_t)s)))) {
+          render_log("failed to receive message: truncated or incomplete");
+ 
+          int fd_count;
 diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
 --- a/src/proxy/proxy_socket.c
 +++ b/src/proxy/proxy_socket.c
@@ -24,9 +37,62 @@ diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
  #else
     int type = SOCK_SEQPACKET;
  #endif
+@@ -183,9 +183,9 @@
+       }
+ 
+       if (unlikely(_msg.msg_flags & MSG_CTRUNC ||
+-                   (socket->is_seqpacket &&
+-                     (_msg.msg_flags & MSG_TRUNC) ||
+-                      _msg.msg_iov[0].iov_len != (size_t)s))) {
++                   (socket->is_seqpacket &&
++                     ((_msg.msg_flags & MSG_TRUNC) ||
++                      _msg.msg_iov[0].iov_len != (size_t)s)))) {
+          proxy_log("failed to receive message: truncated or incomplete");
+ 
+          int fd_count;
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_info.h b/src/venus/venus-protocol/vn_protocol_renderer_info.h
+--- a/src/venus/venus-protocol/vn_protocol_renderer_info.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_info.h
+@@ -12,7 +12,7 @@
+ 
+ struct vn_info_extension_table {
+    union {
+-      bool enabled[185];
++      bool enabled[186];
+       struct {
+          bool ARM_rasterization_order_attachment_access;
+          bool EXT_4444_formats;
+@@ -212,8 +212,8 @@
+ };
+ 
+ /* sorted by extension names for bsearch */
+-static const uint32_t _vn_info_extension_count = 185;
+-static const struct vn_info_extension _vn_info_extensions[185] = {
++static const uint32_t _vn_info_extension_count = 186;
++static const struct vn_info_extension _vn_info_extensions[186] = {
+    { "VK_ARM_rasterization_order_attachment_access", 343, 1 },
+    { "VK_EXT_4444_formats", 341, 1 },
+    { "VK_EXT_attachment_feedback_loop_dynamic_state", 525, 1 },
+@@ -240,6 +240,7 @@
+    { "VK_EXT_extended_dynamic_state3", 456, 2 },
+    { "VK_EXT_external_memory_acquire_unmodified", 454, 1 },
+    { "VK_EXT_external_memory_dma_buf", 126, 1 },
++   { "VK_EXT_external_memory_metal", 603, 1 },
+    { "VK_EXT_filter_cubic", 171, 3 },
+    { "VK_EXT_fragment_shader_interlock", 252, 1 },
+    { "VK_EXT_global_priority", 175, 2 },
 diff --git a/src/virglrenderer.c b/src/virglrenderer.c
 --- a/src/virglrenderer.c
 +++ b/src/virglrenderer.c
+@@ -862,7 +862,7 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
+ 
+    /* VIRGL_RENDERER_THREAD_SYNC is a hint and can be silently ignored */
+    if (!has_eventfd() || getenv("VIRGL_DISABLE_MT"))
+-      flags &= ~VIRGL_RENDERER_THREAD_SYNC;
++      flags &= ~(VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB);
+ 
+    if (state.client_initialized && (state.cookie != cookie ||
+                                     state.flags != flags ||
 @@ -990,7 +990,7 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
        state.vrend_initialized = true;
     }

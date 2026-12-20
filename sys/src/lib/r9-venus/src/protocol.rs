@@ -145,18 +145,18 @@ pub mod vk {
     pub const R8G8B8A8_UNORM: u32 = 37;
     pub const B8G8R8A8_UNORM: u32 = 44;
     /// `VK_BUFFER_USAGE_TRANSFER_DST_BIT`.
-    pub const BUFFER_USAGE_TRANSFER_DST: u32 = 1 << 3;
+    pub const BUFFER_USAGE_TRANSFER_DST: u32 = 1 << 1;
     /// `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
-    pub const IMAGE_USAGE_COLOR_ATTACHMENT: u32 = 1 << 2;
+    pub const IMAGE_USAGE_COLOR_ATTACHMENT: u32 = 1 << 4;
     pub const IMAGE_USAGE_TRANSFER_SRC: u32 = 1 << 0;
-    pub const ACCESS_COLOR_ATTACHMENT_WRITE: u32 = 1 << 10;
-    pub const ACCESS_TRANSFER_READ: u32 = 1 << 3;
-    pub const ACCESS_TRANSFER_WRITE: u32 = 1 << 4;
-    pub const ACCESS_MEMORY_WRITE: u32 = 1 << 25;
-    pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 1 << 11;
-    pub const PIPELINE_STAGE_TRANSFER: u32 = 1 << 13;
+    pub const ACCESS_COLOR_ATTACHMENT_WRITE: u32 = 1 << 8;
+    pub const ACCESS_TRANSFER_READ: u32 = 1 << 11;
+    pub const ACCESS_TRANSFER_WRITE: u32 = 1 << 12;
+    pub const ACCESS_MEMORY_WRITE: u32 = 1 << 16;
+    pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 1 << 10;
+    pub const PIPELINE_STAGE_TRANSFER: u32 = 1 << 12;
     pub const PIPELINE_STAGE_TOP_OF_PIPE: u32 = 1 << 0;
-    pub const PIPELINE_BIND_POINT_GRAPHICS: u32 = 1;
+    pub const PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
     pub const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
     pub const POLYGON_MODE_FILL: u32 = 0;
     pub const CULL_MODE_NONE: u32 = 0;
