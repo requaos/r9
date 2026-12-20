@@ -956,6 +956,16 @@ EARLY
         let
           pkgs = pkgsFor system;
           toolchain = toolchainFor system;
+          # LB-3: a gate app is one line — r9-vm runs its configuration.
+          mkVmApp = name: config: {
+            type = "app";
+            program = "${pkgs.writeShellApplication {
+              inherit name;
+              text = ''
+                exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/${config} "$@"
+              '';
+            }}/bin/${name}";
+          };
           # The moved aarch64 gate apps' runtime inputs (01-21): qemu,
           # dtc (fdtput), expect and git as Harvey's had, plus the Rust
           # toolchain for `cargo xtask image` and the text tools the
@@ -1193,22 +1203,12 @@ EARLY
           # boot-fossil initrd over a packed Fossil image plus its R9VIDX01
           # disk index (dual-disk arenas + isect), QEMU killed outright
           # between boots, under HVF or TCG as the host allows.
-          boot-r9-fossil-root = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-fossil-root" ./nix/gates/fossil-root-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-fossil-root";
-          };
+          boot-r9-fossil-root = mkVmApp "boot-r9-fossil-root" "fossil-root-a64.nix";
           # LB-1 (D-12, D-13, D-15): the launch base's own gate — the same
           # Fossil root booted through /rc/bin/r9-bootstrap, activated by
           # r9-rebuild boot-activate and switched, tested, confirmed and
           # rolled back through the resident supervisor, in three boots.
-          boot-r9-r9pkgs-switch = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-r9pkgs-switch" ./nix/gates/r9pkgs-switch-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-r9pkgs-switch";
-          };
+          boot-r9-r9pkgs-switch = mkVmApp "boot-r9-r9pkgs-switch" "r9pkgs-switch-a64.nix";
           # LB-2: the launch base's first-boot path — scenario 1B install,
           # sealed r9nvram unsealing, live webfs-role switch and rollback.
           boot-r9-bootstrap = {
@@ -1492,32 +1492,12 @@ EARLY
           };
           # STOR-13 / STOR-10: live two-boot x86_64 Fossil root gate (BIOS)
           # over the dual-disk Fossil image + R9VIDX01 index.
-          boot-r9-fossil-root-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-fossil-root-x64" ./nix/gates/fossil-root-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-fossil-root-x64";
-          };
+          boot-r9-fossil-root-x64 = mkVmApp "boot-r9-fossil-root-x64" "fossil-root-x64.nix";
           # The same gate under OVMF UEFI (the ISO carries the EFI entry).
-          boot-r9-fossil-root-uefi-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-fossil-root-uefi-x64" ./nix/gates/fossil-root-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_UEFI="1"
-              export R9_QEMU_ARGV="-bios ${pkgs.OVMF.fd}/FV/OVMF.fd"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-fossil-root-uefi-x64";
-          };
+          boot-r9-fossil-root-uefi-x64 = mkVmApp "boot-r9-fossil-root-uefi-x64" "fossil-root-uefi-x64.nix";
           # LB-1: the launch base's gate on x86_64 — the aarch64
           # boot-r9-r9pkgs-switch's twin, over the boot-fossil ISO.
-          boot-r9-r9pkgs-switch-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-r9pkgs-switch-x64" ./nix/gates/r9pkgs-switch-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-r9pkgs-switch-x64";
-          };
+          boot-r9-r9pkgs-switch-x64 = mkVmApp "boot-r9-r9pkgs-switch-x64" "r9pkgs-switch-x64.nix";
           # LB-2: the x86_64 twin of boot-r9-bootstrap, over the ISO.
           boot-r9-bootstrap-x64 = {
             type = "app";
