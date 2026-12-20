@@ -746,6 +746,73 @@ EARLY
               runHook postInstall
             '';
           };
+          # LB-3 (2026-12-19): the launch base's initrd as a store object —
+          # the three-file boot-fossil (boot, fossilsrv, paqfs: no init, no
+          # rc; the OS comes from the Fossil root), which the switch and
+          # Fossil-root gates compose by hand from a checkout today.  r9-vm
+          # boots it from here: the launcher's supply carries no checkout
+          # and no cargo.  The kernels' own derivation shape.
+          initrd-fossil-x64 = pkgs.stdenv.mkDerivation {
+            pname = "r9-initrd-fossil-x64";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              # The strip is llvm-objcopy's, forced: the bintools wrapper
+              # exports a bare-name OBJCOPY=objcopy that objcopyExport keeps
+              # (it honours any value already set), and binutils' objcopy
+              # cannot read the arm64 ELF.
+              _r9_objcopy=""
+              for _r9_c in ${toolchain}/lib/rustlib/*/bin/llvm-objcopy; do
+                if [ -e "$_r9_c" ]; then _r9_objcopy="$_r9_c"; break; fi
+              done
+              export OBJCOPY="$_r9_objcopy"
+              for prog in boot fossilsrv paqfs; do
+                cargo xtask std --arch x86-64 --program $prog
+              done
+              cargo xtask image --arch x86-64 --image boot-fossil
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp target/images/x86_64/boot-fossil.paq "$out/boot-fossil.paq"
+              runHook postInstall
+            '';
+          };
+          # Its aarch64 twin: the same three programs for arm64.
+          initrd-fossil-a64 = pkgs.stdenv.mkDerivation {
+            pname = "r9-initrd-fossil-a64";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              # The strip is llvm-objcopy's, forced: the bintools wrapper
+              # exports a bare-name OBJCOPY=objcopy that objcopyExport keeps
+              # (it honours any value already set), and binutils' objcopy
+              # cannot read the arm64 ELF.
+              _r9_objcopy=""
+              for _r9_c in ${toolchain}/lib/rustlib/*/bin/llvm-objcopy; do
+                if [ -e "$_r9_c" ]; then _r9_objcopy="$_r9_c"; break; fi
+              done
+              export OBJCOPY="$_r9_objcopy"
+              for prog in boot fossilsrv paqfs; do
+                cargo xtask std --arch aarch64 --program $prog
+              done
+              cargo xtask image --arch aarch64 --image boot-fossil
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp target/images/aarch64/boot-fossil.paq "$out/boot-fossil.paq"
+              runHook postInstall
+            '';
+          };
         }
         # The x86_64 deliverables: the kernel package and the netdev
         # emitter on every linux host (the rustc target spec is
@@ -782,6 +849,27 @@ EARLY
             # x86_64 kernel byte-change check; the historical FOD hash
             # re-derivation log (13-06 through plan 04-15) lives in git
             # history.
+          };
+        }
+        // {
+          # LB-3 (2026-12-19): r9-vm, the launcher (nix/launch/vm.nix).  Its
+          # supply is the flake's own, by name: the kernels by
+          # boot.kernelProfile's name (an xtask kernel config name; the
+          # profiles' defaults, q35 and virt, name the gates' kernels), the
+          # boot-fossil initrds, and the ISO builder and OVMF where the host
+          # carries them.  The launcher takes the flake in the working
+          # directory at run time and builds what a plan names, so none of
+          # those packages is in its own closure.
+          r9-vm = import ./nix/launch/vm.nix {
+            inherit pkgs;
+            lib = nixpkgs.lib;
+            # Interpolated, not toString: the context makes the flake's
+            # own trees inputs of the launcher, so they stay in the store
+            # while it does (a toString'd source was gone by the first
+            # run: nothing referenced it).
+            nixDir = "${./nix}";
+            nixpkgsSource = "${nixpkgs}";
+            hostSystem = system;
           };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
@@ -1230,6 +1318,12 @@ EARLY
               export R9_QEMU="${desktopQemu}/bin/qemu-system-aarch64"
               export R9_DEFAULT_RESOLUTION="${defaultResolution}"
             '' bootR9DesktopRuntimeInputs}/bin/boot-r9-desktop";
+          };
+          # LB-3: the launcher, on every host a configuration boots on.
+          # nix run .#r9-vm -- <configuration.nix> (packages.<system>.r9-vm).
+          r9-vm = {
+            type = "app";
+            program = "${self.packages.${system}.r9-vm}/bin/r9-vm";
           };
         }
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {

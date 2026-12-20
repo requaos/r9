@@ -1,0 +1,252 @@
+# The venue: the host-side description of the machine a configuration boots on.
+# LB-3, wave-3-image-venue-launcher.md Task 2; the contract is
+# docs/launch-base/README.md §2, "The venue".
+#
+# Host-side Nix only, never an r9 option: nothing here is mirrored in
+# nix/modules/r9 or the Rust schema, so the parity gate's 100% rule does not
+# reach it.  A configuration says WHAT boots; the venue says WHERE.
+#
+# A gate file under gates/nix/ is either a node module alone or
+# { node = <node module>; venue = { ... these options ... }; }.  Today's R9_*
+# environment overrides set the same fields (r9-vm maps them), so CI matrices
+# keep working.
+{ config, lib, ... }:
+
+let
+  inherit (lib) mkOption types;
+
+  # An absolute path: a path, or text that starts with a slash.  (nixpkgs'
+  # own `types.path` refuses a plain string that is not in the store, and a
+  # root image is given at run time.)
+  absolutePath = types.addCheck (types.either types.str types.path) (value: lib.hasPrefix "/" (toString value)) // {
+    description = "absolute path";
+  };
+in
+{
+  options = {
+    # --- the machine ---
+    accel = mkOption {
+      type = types.enum [ "tcg" "kvm" "hvf" ];
+      default = "tcg";
+      description = ''
+        The accelerator. tcg runs anywhere and is the default: a gate's time
+        is a TCG time unless it says otherwise. The KVM and HVF venues are
+        the owner's passes (R9_ACCEL).
+      '';
+    };
+    cpu = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        The CPU model. null chooses by accel and architecture: host under kvm
+        and hvf; under tcg qemu64 on x86_64 and cortex-a72 on aarch64 (R9_CPU).
+      '';
+    };
+    smp = mkOption {
+      type = types.ints.positive;
+      default = 2;
+      description = "Virtual processors: every gate runs the two-CPU shape (R9_SMP).";
+    };
+    memory = mkOption {
+      type = types.str;
+      default = "1024M";
+      description = "Guest memory, as QEMU spells it (R9_MEM).";
+    };
+    firmware = mkOption {
+      type = types.nullOr (types.enum [ "bios" "uefi" "virt" ]);
+      default = null;
+      description = ''
+        null: the configuration's boot.loader.firmware. R9_UEFI=1 sets uefi.
+      '';
+    };
+    display = mkOption {
+      type = types.str;
+      default = "none";
+      description = ''
+        QEMU's -display. none is -nographic: the serial line on the
+        launcher's stdio, where the prelude reads and types.
+      '';
+    };
+    gpu = mkOption {
+      type = types.enum [ "none" "2d" "gl" "venus" ];
+      default = "none";
+      description = ''
+        none adds no GPU device. 2d is virtio-gpu-pci, the software device.
+        gl and venus are virtio-gpu-gl-pci with blob=true (R9_GPU_DEVICE):
+        venus adds venus=true, the shape T5's desktop smoke measured on
+        x86_64; gl, without Venus, has not been booted by a gate yet.
+      '';
+    };
+    gpuDisplay = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        The GPU's own -display when it differs from display (R9_GPU_DISPLAY):
+        T5's egl-headless under a grab, gtk,gl=on under a window. null: the
+        display.
+      '';
+    };
+    gpuHostmem = mkOption {
+      type = types.str;
+      default = "256M";
+      description = "The GL device's hostmem, as QEMU spells it (R9_GPU_HOSTMEM).";
+    };
+    gpuXres = mkOption {
+      type = types.ints.positive;
+      default = 1024;
+      description = "The GPU device's xres (R9_XRES).";
+    };
+    gpuYres = mkOption {
+      type = types.ints.positive;
+      default = 768;
+      description = "The GPU device's yres (R9_YRES).";
+    };
+    input = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        virtio-keyboard-pci and virtio-tablet-pci, the desktop's (T5). Input
+        reaches the guest by QMP: the launcher posts the socket in the run
+        directory.
+      '';
+    };
+    sound = mkOption {
+      type = types.bool;
+      default = false;
+      description = "virtio-sound-pci on a none audiodev, the desktop's (T5).";
+    };
+    network = mkOption {
+      type = types.enum [ "user" "none" ];
+      default = "user";
+      description = "user: QEMU's user-mode stack on a virtio-net device, as every gate boots it.";
+    };
+    machine = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        null: q35 on x86_64; on aarch64 virt with the gic the accelerator
+        wants — gic-version=2 under tcg, 3 under kvm and hvf.
+      '';
+    };
+    kernelPackage = mkOption {
+      type = types.nullOr absolutePath;
+      default = null;
+      description = ''
+        A kernel package in place of the one boot.kernelProfile names.
+      '';
+    };
+    initrd = mkOption {
+      type = types.nullOr absolutePath;
+      default = null;
+      description = "null: the architecture's three-file boot-fossil.";
+    };
+
+    # --- what it boots ---
+    rootImage = mkOption {
+      type = types.nullOr absolutePath;
+      default = null;
+      description = ''
+        The root disk. null: the image builder makes it from the
+        configuration (LB-3 Task 1, r9Image).
+      '';
+    };
+    bootstrap = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        The boot string names /rc/bin/r9-bootstrap, the launch base's root.
+        false for a root the base does not serve: a paqfs root gets no
+        bootstrap and prints nothing new.
+      '';
+    };
+    r9Config = mkOption {
+      type = types.str;
+      default = "/cfg/r9/configuration.nix";
+      description = "The configuration the bootstrap installs a generation from, on the root.";
+    };
+    persistRoot = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        The boots of one run share one root disk, written: the image is
+        copied once. The default gives every boot a fresh copy.
+      '';
+    };
+    disks = mkOption {
+      type = types.listOf (types.submodule {
+        options = {
+          image = mkOption {
+            type = absolutePath;
+            description = "The disk image.";
+          };
+          persist = mkOption {
+            type = types.bool;
+            default = false;
+            description = "The boots of one run share one copy of it.";
+          };
+        };
+      });
+      default = [ ];
+      description = "Data disks, at PCI slots 4 and up: #S/sdF1/data, then sdF2.";
+    };
+
+    # --- how it is driven ---
+    series = mkOption {
+      type = types.str;
+      description = ''
+        The gate's name: the capture directory (target/gates/<series>/), the
+        capture files (<series>-boot<N>.log) and the run tag.
+      '';
+    };
+    driver = mkOption {
+      type = types.nullOr absolutePath;
+      default = null;
+      description = ''
+        The series' tail, expect source: what the prelude hands over to once
+        the boot's common stages are done. null: the boot ends at the
+        activation's line and the capture's checks alone decide it.
+      '';
+    };
+    boots = mkOption {
+      type = types.ints.positive;
+      default = 1;
+      description = "How many boots one run makes over the root.";
+    };
+    passMarker = mkOption {
+      type = types.str;
+      default = "R9-VM-PASS";
+      description = ''
+        The line the launcher prints when every boot passed. A gate that
+        moves keeps the marker it has (R9PKGS-SWITCH-X64-PASS, ...): no pass
+        marker changes.
+      '';
+    };
+    stageTimeout = mkOption {
+      type = types.ints.positive;
+      default = 900;
+      description = "Seconds one stage may take: TCG scale, as every gate's drivers size it.";
+    };
+    qemuArgs = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Extra QEMU arguments, last (R9_QEMU_ARGV).";
+    };
+    kernelParams = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = ''
+        Extra tokens on the boot string, after the configuration's
+        boot.kernelParams (R9_ISO_APPEND). Each opens a pair, so each carries
+        an = that is not its first character.
+      '';
+    };
+    require = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = ''
+        Exact strings, each of which must be in the capture before the boot
+        may pass (R9_REQUIRE, |-separated).
+      '';
+    };
+  };
+}

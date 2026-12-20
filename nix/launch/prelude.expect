@@ -1,0 +1,284 @@
+#!/usr/bin/expect -f
+# nix/launch/prelude.expect — the driver prelude (LB-3,
+# wave-3-image-venue-launcher.md Task 3).
+#
+#   expect prelude.expect <run-dir> <capture> <boot>
+#
+# What every boot of every series does, done once, here: spawn QEMU from the
+# launcher's argument file; record the console to the capture; fail on a
+# kernel panic, on `r9-system: FAIL` and on a stage's timeout; hand over to
+# the series' tail — a driver's own interactive legs — when the boot's common
+# stages are done; and read the whole capture before the boot may pass.  A
+# boot that passes prints its wall clock, from QEMU's start.
+#
+# The run directory holds the launcher's files: plan.tcl (the plan's
+# scalars, `set plan(<name>) <value>`), qemu.argv (one argument a line) and
+# require.list (one string a line).  The series' tail is plan(driverPath):
+# expect source.  The prelude reads it FIRST, so that what it declares holds
+# for the common stages, and calls the `tail_main` it defines after them,
+# with these procs in scope —
+#
+#   stage NAME RE            wait for RE
+#   run NAME LINE PATTERNS   type LINE at a prompt; its echo, then each pattern
+#   run_script NAME LINE MARKER
+#   at_prompt NAME           wait for a prompt
+#   fresh_prompt NAME        send an empty line; wait for the answer's prompt
+#   fail_on RE               add a failure pattern: the series' own FAIL markers
+#   expect_fail BOOT RE      BOOT N's activation is to stop at the FAIL line
+#                            matching RE (the switch gate's third boot)
+#   tail_activation BOOT     (a proc the tail may define) what to stage
+#                            before the activation's line: the bootstrap's
+#                            install lines, the hooks' markers
+#   tail_capture TEXT BOOT   (a proc the tail may define) the whole capture,
+#                            after the boot: the checks that read all of it
+#   fail NAME WHY            fail the boot; the capture and the run directory stay
+#
+# `$boot` is the boot's number and `$plan(<name>)` the plan.  A tail ends by
+# returning from tail_main; the prelude then reads the whole capture: every
+# string of require.list must be in it, and a Fossil root's capture must
+# never say paqfs....
+#
+# A timeout is one stage's: plan(stageTimeout), TCG scale.
+
+if {[llength $argv] != 3} {
+    puts stderr "usage: expect prelude.expect <run-dir> <capture> <boot>"
+    exit 2
+}
+set run_dir [lindex $argv 0]
+set capture [lindex $argv 1]
+set boot [lindex $argv 2]
+foreach needed {plan.tcl qemu.argv} {
+    if {![file isfile "$run_dir/$needed"]} {
+        puts stderr "r9-vm: $run_dir/$needed missing — the launcher writes it"
+        exit 2
+    }
+}
+source "$run_dir/plan.tcl"
+set plan(qemu) {}
+set f [open "$run_dir/qemu.argv" r]
+foreach line [split [string trimright [read $f] "\n"] "\n"] {
+    lappend plan(qemu) $line
+}
+close $f
+set plan(require) {}
+if {[file isfile "$run_dir/require.list"]} {
+    set f [open "$run_dir/require.list" r]
+    foreach line [split [string trimright [read $f] "\n"] "\n"] {
+        if {$line ne ""} { lappend plan(require) $line }
+    }
+    close $f
+}
+set timeout $plan(stageTimeout)
+
+# A kernel panic, a fault, init's exec failure, a server's refusal the
+# kernel passes only as words — and the activation's FAIL line.
+set panic {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|devmnt: server error)}
+set activation_fail {r9-system: FAIL}
+
+# The series' own failure patterns, by fail_on.
+set series_bad {}
+proc fail_on {re} {
+    global series_bad
+    lappend series_bad $re
+}
+
+# The activation's FAIL line is a failure unless this boot expects it — and
+# then it must name what the series said it would.
+proc expect_fail {which re} {
+    global boot expect_fail
+    if {$boot == $which} { set expect_fail $re }
+}
+
+# Every failure pattern of this boot.
+proc bad {} {
+    global panic series_bad
+    set all $panic
+    foreach re $series_bad { append all "|" $re }
+    return $all
+}
+
+# The tail is read now — the procs it calls are in scope — and before
+# anything boots: its declarations hold for the common stages.
+set expect_fail {}
+if {$plan(driverPath) ne "null"} {
+    if {![file isfile $plan(driverPath)]} {
+        puts stderr "r9-vm: the series' tail $plan(driverPath) is not a file"
+        exit 2
+    }
+    source $plan(driverPath)
+}
+
+set f [open $capture w]
+close $f
+log_file -noappend $capture
+match_max 262144
+# The boot's clock, from QEMU's start: the retired drivers' own line, for
+# the wave's measurement.
+set t0 [clock seconds]
+spawn {*}$plan(qemu)
+set spawn_pid [exp_pid]
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    global capture
+    puts stderr "r9-vm: FAIL ($name) — $why"
+    cleanup
+    log_file
+    puts stderr "r9-vm: the capture is $capture"
+    exit 1
+}
+
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "r9-vm: stage ok — $name" }
+        -re [bad] {
+            fail $name "a kernel panic, a failed activation or a check failure before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+# Whole lines may come between the prompt and the echo of a line typed at
+# it: the kernel prints on the console of its own accord, and a unit may
+# speak.  The echo is looked for after at most two hundred of them.
+set noise {(?:[^\r\n]*\r*\n){0,200}}
+
+proc cmd {line} {
+    after 200
+    send -- "$line\r"
+}
+
+proc at_prompt {name} { stage $name {\r*\n(?=% )} }
+
+proc run {name line lineArgs} {
+	global noise
+	cmd $line
+	set esc $line
+    regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+    expect {
+        -re "% $noise$esc\r*\n" {}
+        -re [bad] { fail $name "a kernel panic or a check failure before the command echo" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for the command echo" }
+    }
+    foreach pattern $lineArgs {
+        expect {
+            -re $pattern { }
+            -re [bad] { fail $name "a check failure in the command's output" }
+            eof     { fail $name "qemu exited early" }
+            timeout { fail $name "timed out waiting for output: $pattern" }
+        }
+    }
+    expect {
+        -re {(?=% )} { puts stderr "r9-vm: stage ok — $name" }
+        -re [bad] { fail $name "a check failure before the prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for the prompt" }
+    }
+}
+
+proc run_script {name line marker} {
+    cmd $line
+    expect {
+        -re $marker { puts stderr "r9-vm: stage ok — $name" }
+        -re [bad] { fail $name "a check failure before the marker" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for $marker" }
+    }
+    expect {
+        -re {(?=% )} { }
+        -re [bad] { fail $name "a check failure before the prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for the prompt after $name" }
+    }
+}
+
+# A prompt to type at.  The shell's own may have printed among the
+# activation's lines and been read past, so a line is sent for a fresh one:
+# rc answers an empty line with its prompt.  The prompt is looked ahead to,
+# not read: the next command's stage anchors on it.
+proc fresh_prompt {name} {
+    cmd {}
+    expect {
+        -re {\r*\n(?=% $)} { puts stderr "r9-vm: stage ok — $name" }
+        -re [bad] { fail $name "a kernel panic or a check failure before a prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for a prompt" }
+    }
+}
+
+# --- the common stages ---
+stage banner {r9 from the Internet}
+if {$plan(rootMethod) eq "fossil"} {
+    # A Fossil root's boot line.  paqfs... means the initrd was taken for
+    # the root.
+    expect {
+        -re {fossil\.\.\.} { puts stderr "r9-vm: stage ok — root" }
+        -re {paqfs\.\.\.} { fail root "paqfs... appeared — booted from the initrd, not the Fossil root" }
+        -re [bad] { fail root "a kernel panic before the root was mounted (the capture has the line)" }
+        eof     { fail root "qemu exited early" }
+        timeout { fail root "timed out" }
+    }
+}
+stage version {version\.\.\.}
+# What comes before the activation's line is the series' to check when it
+# wants it checked in order — the bootstrap's install lines, the hooks' own
+# markers (tail_activation BOOT).
+if {[info procs tail_activation] ne ""} {
+    tail_activation $boot
+}
+if {$plan(bootstrap)} {
+    if {$expect_fail eq ""} {
+        stage ready {r9-system: ready gen-[0-9]{4}\r*\n}
+    } else {
+        # The activation stops, as this boot means it to; its FAIL line is
+        # its last.
+        stage stopped "$activation_fail $expect_fail\r*\n"
+        after 2000
+    }
+}
+
+if {$plan(driverPath) ne "null"} {
+    if {[info procs tail_main] eq ""} {
+        fail tail "$plan(driverPath) defines no tail_main"
+    }
+    tail_main $boot
+}
+
+cleanup
+log_file
+
+# --- the whole capture ---
+set f [open $capture r]
+fconfigure $f -translation binary
+set whole [read $f]
+close $f
+foreach need $plan(require) {
+    if {[string first $need $whole] < 0} {
+        puts stderr "r9-vm: R9_REQUIRE FAILED — '$need' is not in the capture ($capture)"
+        exit 1
+    }
+}
+puts stderr "r9-vm: stage ok — every required string is in the capture ([llength $plan(require)])"
+if {$plan(driverPath) ne "null" && [info procs tail_capture] ne ""} {
+    tail_capture $whole $boot
+}
+if {$plan(rootMethod) eq "fossil" && [regexp -- {paqfs\.\.\.} $whole]} {
+    puts stderr "r9-vm: FAIL (whole-capture) — paqfs... appears in the capture ($capture)"
+    exit 1
+}
+puts stderr "== boot $boot wall clock: [expr {[clock seconds] - $t0}]s"
+puts stderr "R9-VM: $plan(series) boot $boot of $plan(boots) PASS"
+exit 0
