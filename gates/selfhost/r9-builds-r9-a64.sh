@@ -695,7 +695,25 @@ prepare_vendor() {
 		patch_vendor_for_r9 "$out"
 		return
 	fi
-	if [ -d "$CACHE/vendor-crates" ] && [ "${R9_VENDOR_REBUILD:-0}" != "1" ]; then
+	local stamp
+	stamp=$(python3 - "$ROOT" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+h = hashlib.sha256()
+for rel in [
+    'Cargo.toml', 'Cargo.lock',
+    'sys/src/libstd_r9/examples/rio/Cargo.toml',
+    'sys/src/libstd_r9/examples/rio/Cargo.lock',
+    'sys/src/libstd_r9/examples/fossilsrv/Cargo.toml',
+    'sys/src/libstd_r9/examples/fossilsrv/Cargo.lock',
+]:
+    h.update(rel.encode() + b'\0')
+    h.update(open(os.path.join(root, rel), 'rb').read())
+print(h.hexdigest())
+PY
+)
+	if [ -d "$CACHE/vendor-crates" ] && [ "${R9_VENDOR_REBUILD:-0}" != "1" ] \
+		&& [ "$(cat "$CACHE/vendor-crates.stamp" 2>/dev/null || true)" = "$stamp" ]; then
 		mkdir -p "$out"
 		cp -a "$CACHE/vendor-crates/." "$out/"
 		patch_vendor_for_r9 "$out"
@@ -703,7 +721,7 @@ prepare_vendor() {
 	fi
 	echo "== vendoring + pruning crates for kernel, fossilsrv and rio"
 	local vwork="$CACHE/vendor-work"
-	rm -rf "$vwork" "$CACHE/vendor-crates"
+	rm -rf "$vwork" "$CACHE/vendor-crates" "$CACHE/vendor-crates.stamp"
 	mkdir -p "$vwork"
 	(
 		export CARGO_NET_OFFLINE=true
@@ -797,6 +815,7 @@ est = sum(61 + len(x) for x in entries)
 if est >= 8192:
     sys.exit(f'vendor-crates directory listing too large ({est} bytes; libstd_r9 read_dir limit 8192)')
 PY
+	printf '%s\n' "$stamp" > "$CACHE/vendor-crates.stamp"
 	mkdir -p "$out"
 	cp -a "$CACHE/vendor-crates/." "$out/"
 	patch_vendor_for_r9 "$out"
