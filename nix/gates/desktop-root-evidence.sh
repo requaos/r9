@@ -3,8 +3,8 @@
 # r9Image root.img through the T8.6 bridge in boot-r9-desktop.sh
 # (R9_DISK + R9_DESKTOP_IMAGE=boot-fossil) with display, keyboard and tablet
 # attached, logs in through fbcons, instruments the running disk with the
-# evidence fixtures served over HTTP through the guest's own webfs, and
-# injects input over QMP. It records what it sees and never declares a gate
+# evidence fixtures served over HTTP and fetched by the guest's nettools hget,
+# and injects input over QMP. It records what it sees and never declares a gate
 # pass. Not part of any default gate.
 #
 # The desktop comes from gates/nix/desktop-a64.nix: gen-0001 is installed by
@@ -395,10 +395,9 @@ boot = """#!/bin/rc
 fn cu { coreutils $* }
 cu mkdir -p /tmp/r9ev/lib/config /tmp/r9ev/lib/cfg /tmp/r9ev/lib/font
 fn fetch {
-\tid=`{cat /mnt/web/clone}
-\techo 'url http://10.0.2.2:%s/'$1 > /mnt/web/$id/ctl
 \tcu rm -f $2
-\tcat /mnt/web/$id/body > $2
+\tif(! nettools hget -o $2 http://10.0.2.2:%s/$1)
+\t\techo ROOTEV-FETCH-FAIL $1 >'#c/cons'
 }
 """ % port
 for served_name, guest_path, _ in files:
@@ -947,18 +946,10 @@ boot() {
 	shot acme-autolaunch
 	input "mv:$(((AX1 + SX1) / 2)),$(((SY0 + SY1) / 2))" sl:100 bd:left sl:80 bu:left sl:800
 
-	log "boot $res: installing evidence fixtures over webfs via 10.0.2.2:$HTTP_PORT"
-	# No -s: LB-2 keeps a named service in the foreground; the unnamed form
-	# uses postmount::start and returns with /mnt/web mounted in the shell.
-	send_line "webfs -m /mnt/web" || true
-	sleep 1
-	send_line 'id=`{cat /mnt/web/clone}' || true
-	sleep 1
-	send_line "echo 'url http://10.0.2.2:$HTTP_PORT/bootstrap.sh' > /mnt/web/\$id/ctl" || true
-	sleep 1
-	send_line "cat /mnt/web/\$id/body > /tmp/r9ev-boot.sh" || true
-	sleep 1
-	send_line ". /tmp/r9ev-boot.sh" || true
+	log "boot $res: installing evidence fixtures over HTTP via nettools hget from 10.0.2.2:$HTTP_PORT"
+	# webfs HTTP fetch sets a read timeout that r9 std refuses unconditionally
+	# (set_read_timeout returns Unsupported), so use the guest's nettools hget.
+	send_line "nettools hget -o /tmp/r9ev-boot.sh http://10.0.2.2:$HTTP_PORT/bootstrap.sh && . /tmp/r9ev-boot.sh" || true
 	if ! wait_serial 'ROOTEV-BOOT-DONE' 180; then
 		shot provision-missing
 		meta outcome "fixture-bootstrap-not-observed (see serial.log)"
