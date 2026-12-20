@@ -58,6 +58,13 @@ pub const TAP_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
     ("boot-r9-stress-x64", "stress-r9-net-x64"),
 ];
 
+/// Full-tier x86_64 apps that LB-4 Step 1 moved onto `r9-vm`: they have no
+/// `nix/gates/<dir>.sh` left to assert.  Their `R9_GATE_OUT` default lives
+/// in the flake app (mkSmokeX64App), and the app keeps writing the same
+/// `target/gates/<dir>` the map names, so the out-dir entry (and the
+/// witness-map equality and the full capture loop) stay untouched.
+pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &["boot-r9-smoke-x64"];
+
 pub const FULL_APP_OUT_DIRS_AARCH64: &[(&str, &str)] = &[
     ("boot-r9-smoke", "smoke-r9"),
     ("boot-r9-net-smoke", "smoke-r9-net"),
@@ -392,6 +399,12 @@ mod tests {
                     if arch == Arch::X86_64 { "x86_64" } else { "aarch64" }
                 );
                 let dir = app_out_dir(arch, app);
+                if arch == Arch::X86_64 && FULL_APPS_X86_64_NO_SCRIPT.contains(&app) {
+                    // LB-4 Step 1: the app runs through r9-vm and its
+                    // R9_GATE_OUT default lives in the flake app; only the
+                    // script assertions are exempt — the map entry stays.
+                    continue;
+                }
                 let script = root.join(format!("nix/gates/{dir}.sh"));
                 let text = fs::read_to_string(&script)
                     .unwrap_or_else(|e| panic!("{}: {e}", script.display()));
