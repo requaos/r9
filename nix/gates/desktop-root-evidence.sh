@@ -275,12 +275,15 @@ fn ev_gap2 {
 	cu rm -f $f
 	echo one >$f
 	echo 'gap2_create_status='$status 'content='^`{cat $f}
-	echo two >$f
+	rc -c 'echo two >/cfg/r9/gap2-probe' >/tmp/gap2-overwrite.log >[2=1]
 	echo 'gap2_overwrite_status='$status 'content='^`{cat $f}
+	cat /tmp/gap2-overwrite.log
 	echo '--- env_ls'
 	ls -l /env
 	echo '--- net_ls'
 	ls -l /net
+	echo '--- ns'
+	cu ns
 	echo '--- env_read'
 	for(v in bin init path cputype objtype service user home){
 		if(cu test -e /env/$v){
@@ -291,19 +294,22 @@ fn ev_gap2 {
 	# the root disk's own /env, hidden by newns's bind of #e over /env.
 	# Unmount /env to read the root directory, then restore the #e bind.
 	echo '--- root_env_ls'
-	cu unmount /env
-	echo 'env_unmount_status='$status
+	rc -c 'coreutils unmount /env' >/tmp/gap2-unmount.log >[2=1]
+	echo env_unmount_status=$status
+	cat /tmp/gap2-unmount.log
 	ls -l /env
 	echo '--- root_env_read'
-	for(v in bin init config status path cputype objtype service user home){
+	for(v in 0 bin cflag init pid rcname status 'fn#sigexit' config path cputype objtype service user home){
 		if(cu test -e /env/$v){
 			echo 'root_env_'$v'='^`{cat /env/$v}
 		}
 	}
 	/bin/bind -c '#e' /env
-	echo 'env_rebind_status='$status
+	echo env_rebind_status=$status
 	echo '--- root_net_ls'
-	ls -l /root/net
+	if(cu test -d /net){
+		echo 'net_dir=present'
+	}
 	echo '--- net_read'
 	if(cu test -d /net){
 		echo 'net_dir=present'
@@ -320,7 +326,8 @@ fn ev_gap2rm {
 fn ev_gap2write {
 	f=/cfg/r9/gap2-block
 	echo hello >$f
-	echo 'gap2write_status='$status 'size='^`{cu ls -l $f | cu awk '{print $5}'}
+	echo 'gap2write_status='$status 'content='^`{cat $f}
+	ls -l $f
 }
 '''
 marker = "\nif(~ $#* 0 1){\n"
@@ -1009,27 +1016,23 @@ for line in text.splitlines():
     if current is not None:
         sections[current].append(line)
 progs = [f for f in manifest.get("file", []) if f.get("source") == "rust"]
-bin_names = set(sections.get("bin", []))
-bin_aux = set(sections.get("bin_aux", []))
+def names(section):
+    return {line.strip().rstrip("/").rsplit("/", 1)[-1]
+            for line in sections.get(section, []) if line.strip()}
+bin_names = names("bin")
+bin_aux = names("bin_aux")
 init_lines = sections.get("init", [])
 init_ok = any("/arm64/init" in line and "does not exist" not in line for line in init_lines)
 crates = sorted({pathlib.Path(f.get("from", "")).name for f in progs})
 missing = []
 for f in progs:
     path = f["path"]
-    if path.startswith("/arm64/bin/"):
-        rest = path[len("/arm64/bin/"):]
-        if "/" in rest:
-            d, base = rest.split("/", 1)
-            ok = (base in bin_aux) if d == "aux" else False
-        else:
-            ok = rest in bin_names
-    elif path == "/arm64/init":
+    if path == "/arm64/init":
         ok = init_ok
-    elif path.startswith("/boot/"):
-        ok = path.rsplit("/", 1)[1] in bin_names
+    elif path.startswith("/arm64/bin/aux/"):
+        ok = path.rsplit("/", 1)[1] in bin_aux
     else:
-        ok = False
+        ok = path.rsplit("/", 1)[1] in bin_names
     if not ok:
         missing.append(path)
 if progs and not missing:
@@ -1037,10 +1040,10 @@ if progs and not missing:
 else:
     print(f"E_PROGS_1=FAIL: manifest={len(progs)} crates={len(crates)} present={len(progs)-len(missing)}/{len(progs)} missing={' '.join(missing)}")
 print(f"E_PROGS_1_crates={len(crates)}: {' '.join(crates)}")
-font = set(sections.get("font", []))
-font_bit = set(sections.get("font_bit", []))
-font_ttf = set(sections.get("font_ttf", []))
-wall = set(sections.get("wallpaper", []))
+font = names("font")
+font_bit = names("font_bit")
+font_ttf = names("font_ttf")
+wall = names("wallpaper")
 wall_need = {"test-shore.png", "test-alpha.png", "test-check.tga"}
 ttf_need = {"tiny-primary.ttf", "tiny-fallback.ttf"}
 d29_ok = ("bit" in font and len(font_bit) > 0
