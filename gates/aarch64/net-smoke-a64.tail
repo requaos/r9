@@ -1,0 +1,298 @@
+# gates/aarch64/net-smoke-a64.tail — the smoke-r9-net series' tail.
+#
+# The prelude does the boot stages (banner, fossil root, version, ready).
+# stacksmoke is the node's boot.postBootCommands; the composed network
+# legs stay here verbatim from the retired smoke-r9-net.expect: the
+# fixtures' typed lines and rc continuation lines are paced to the console
+# (the PL011 RX ring drops a burst), and the inline tcp/v6 blocks hold
+# shell state across that console conversation.  The whole-capture
+# post-passes and the ALL STAGES PASS line are kept as they were.
+
+fail_on {panic|Unhandled interrupt}
+fail_on {pushword but no argv}
+fail_on {netip: FAIL}
+
+proc tail_main {boot} {
+	fresh_prompt prompt
+	stage prompt {% }
+
+	# 1b. the 06-12 boot token and link surface: meshscale defaults to 1,
+	#     and the ifstats file carries the link state + monotonic generation.
+	send "cat '#e/meshscale'\r"
+	stage meshscale {1(process|%)}
+
+	# 2. source the D-11 seam into the interactive shell (the typed legs
+	#    below take its values — NO hardcoded 10.0.2.x/127.0.0.1 outside the
+	#    seam, Pitfall 9's discipline).  Prints nothing; the prompt resyncs.
+	send ". /lib/netaddr.rc\r"
+	stage seam-prompt {% }
+
+	# 3. the static ipconfig leg (NETIP-04), FIRST of the flows (the
+	#    header's waiter-shape discipline): the baked 08-06 fixture runs
+	#    the REAL unmodified ipconfig (`-g <gw> ether /net/ether0 add
+	#    <guest> <mask>' — the seam's values), then asserts the address in
+	#    /net/ipselftab, the default route in /net/iproute, the gateway
+	#    ping replies, and the gateway's /net/arp entry.  The venue label
+	#    is stage-asserted (D-10: never re-read slirp-green as L2 proof).
+	send "rc /lib/netip-static.rc\r"
+	stage static-ok   {netip: static ok}
+	stage static-arp  {netip: arp view ok}
+	stage static-l2   {netip: NOT-L2-TRUTH slirp venue}
+	stage static-done {netip: NETIP-DONE}
+	stage static-prompt {% }
+
+	# 3b. the link surface: bind the ether device beside #I, then read
+	#     the interface accounting.
+	send "bind -a '#l' /net\r"
+	stage bind-l-prompt {% }
+	send "grep '^link:' /net/ether0/ifstats\r"
+	stage link-line {link: 1}
+	stage link-prompt {% }
+	send "grep '^linkgen:' /net/ether0/ifstats\r"
+	stage linkgen-line {linkgen: [0-9]+}
+	stage ifstats-prompt {% }
+
+	# 3c. the 06-13 ctl surface path: /dev/mnt/ctl delegates to #m/ctl.
+	send "ls /dev/mnt\r"
+	stage mnt-ctl {ctl}
+	stage mnt-prompt {% }
+
+	# 4. unbind the ether medium (the dhcp fixture's ipconfig binddevice
+	#    would otherwise sysfatal "interface already bound" — the same
+	#    singleton rule).  The bound conv is found by its status file's
+	#    `device ether0' line (never a hardcoded conv number; an unbound
+	#    conv's status is a bare newline, no match).  ORPHAN-FREE here by
+	#    construction (the header's hazard analysis): no live conv
+	#    references the ether core — the static leg's ipconfig and ping
+	#    exited synchronously and nothing else has run.  Silent on success;
+	#    a missed unbind reds the dhcp fixture loudly (netip: FAIL
+	#    ipconfig) rather than hiding here.
+	send {for (i in /net/ipifc/[0-9]*) if (grep 'device ether' $i/status > /dev/null) echo unbind > $i/ctl}
+	send "\r"
+	stage unbind-eth-prompt {% }
+
+	# 5. the DHCP leg (NETIP-05): the baked 08-07 fixture runs the REAL
+	#    ipconfig in its DEFAULT mode on the ether (the dhcpclient DORA
+	#    over /net/udp broadcast fidelity), then asserts the lease in
+	#    /net/ipselftab, the default route, the /net/ndb write, and the
+	#    gateway ping.  The venue label is stage-asserted here too.  Still
+	#    the single-waiter shape: dhcpwatch only SLEEPS (an alarm, never a
+	#    devip waiter).
+	send "rc /lib/netip-dhcp.rc\r"
+	stage dhcp-ok    {netip: dhcp ok}
+	stage dhcp-l2    {netip: NOT-L2-TRUTH slirp venue}
+	stage dhcp-done  {netip: NETIP-DONE}
+	stage dhcp-prompt {% }
+
+	# 5b. unbind the ether medium AGAIN before the loopback legs (the
+	#     header's two-core demux note): the loopback fixture's wildcard
+	#     announces must land on the loopback core, and the demux sends
+	#     wildcards to the ether core WHEN BOUND.  Same status-walk shape
+	#     as the first unbind; same orphan-free argument (dhcpwatch sleeps
+	#     on an alarm — never a devip waiter).
+	send {for (i in /net/ipifc/[0-9]*) if (grep 'device ether' $i/status > /dev/null) echo unbind > $i/ctl}
+	send "\r"
+	stage unbind-eth2-prompt {% }
+
+	# 6. the loopback legs (NETIP-03's first two flows), AFTER the ether
+	#    legs (the header's waiter-shape discipline — loopback needs no NIC
+	#    RX, so the servers it leaves blocked are inert for the rest of the
+	#    run): the baked 08-04 fixture does the #I attach, the ipifc
+	#    loopback bind + address add, the D-17 random-device leg, `ping
+	#    127.0.0.1' (its own -n count and alarm discipline bound the leg),
+	#    and the udp echo round-trip.  The ok markers are the fixture's
+	#    OUTPUT (never the typed line), staged single-occurrence in print
+	#    order.  The loopback medium stays bound for the rest of the boot.
+	send "rc /lib/netip-loopback.rc\r"
+	stage lo-random  {netip: random ok}
+	stage ping       {netip: ping ok}
+	stage udp-echo   {netip: udp echo ok}
+	stage lo-done    {netip: NETIP-DONE}
+	stage lo-prompt  {% }
+
+	# 7. the tcp/7 echo leg (NETIP-03's third flow), TYPED INLINE against
+	#    the live loopback core: the baked tcpecho server backgrounded,
+	#    the fixture's own fork-free port discovery, then the client
+	#    exchange with the clone-opened ctl held on fd 4 across the whole
+	#    exchange (rc's `<>[4]' read-write redirect).  The block is typed
+	#    as CONTINUATION LINES (rc's second prompt word is a tab).
+	send "tcpecho &\r"
+	stage tcp-server-prompt {% }
+	send {sport=''; while (~ $sport '') { for (d in /net/tcp/[0-9]*) { loc=`{cat $d/local >[2]/dev/null}; if (~ $loc *!7) sport=7 } }}
+	send "\r"
+	stage tcp-announced-prompt {% }
+	send "tcptag=netip-tcp-smoke-08-09\r"
+	stage tcp-tag-prompt {% }
+	send "\{\r"
+	stage tcp-c1 {\t}
+	send {tconv=`{cat <[0=4]}; d=/net/tcp/$tconv/data}
+	send "\r"
+	stage tcp-c2 {\t}
+	send {echo connect $lo_guestv4!7 >[1=4]}
+	send "\r"
+	stage tcp-c3 {\t}
+	send {echo $tcptag > $d}
+	send "\r"
+	stage tcp-c4 {\t}
+	send {reply=`{dd -if $d -bs 512 -count 1 >[2]/dev/null}}
+	send "\r"
+	stage tcp-c5 {\t}
+	send {if (~ $reply $tcptag) echo netip: tcp echo ok}
+	send "\r"
+	stage tcp-c6 {\t}
+	send {if (! ~ $reply $tcptag) echo netip: 'FAIL' tcpcompare}
+	send "\r"
+	stage tcp-c7 {\t}
+	send "\} <>\[4\]/net/tcp/clone\r"
+	stage tcp-echo-response {netip: tcp echo ok}
+	stage tcp-prompt        {% }
+
+	# 8. the v6 leg (plan 09-06, STD-K04): TCP and UDP over IPv6 inside the
+	#    guest.
+	send {lc=`{grep -l 'device loopback' /net/ipifc/[0-9]*/status | sed 's#.*/ipifc/##; s#/status##'}}
+	send "\r"
+	stage v6-lc-prompt {% }
+	send "echo add ::1 /128 > /net/ipifc/\$lc/ctl\r"
+	stage v6-add-echoed {add ::1 /128}
+	stage v6-add-prompt {% }
+	send "grep -s '^::1 ' /net/ipselftab && echo netip: v6 selftab ok || echo netip: 'FAIL' v6selftab\r"
+	stage v6-selftab-echoed {netip: v6 selftab ok}
+	stage v6-selftab        {netip: v6 selftab ok}
+	stage v6-selftab-prompt {% }
+
+	# the tcp client block over ::1, fd 4 held: the bracketed dial text,
+	# then the unbracketed one, each echoed by tcpecho.
+	send "v6tag=netip-v6-tcp-probe-09-06\r"
+	stage v6-tag-prompt {% }
+	send "\{\r"
+	stage v6-c1 {\t}
+	send {t=`{cat <[0=4]}; d=/net/tcp/$t/data}
+	send "\r"
+	stage v6-c2 {\t}
+	send {echo connect '[::1]!7' >[1=4]}
+	send "\r"
+	stage v6-c3 {\t}
+	send {echo $v6tag > $d}
+	send "\r"
+	stage v6-c4 {\t}
+	send {reply=`{dd -if $d -bs 512 -count 1 >[2]/dev/null}}
+	send "\r"
+	stage v6-c5 {\t}
+	send {if (~ $reply $v6tag) echo netip: v6 tcp echo ok}
+	send "\r"
+	stage v6-c6 {\t}
+	send {if (! ~ $reply $v6tag) echo netip: 'FAIL' v6tcpcompare}
+	send "\r"
+	stage v6-c7 {\t}
+	send {echo connect ::1!7 >[1=4]}
+	send "\r"
+	stage v6-c8 {\t}
+	send {echo v6-unbracketed > $d}
+	send "\r"
+	stage v6-c9 {\t}
+	send {reply=`{dd -if $d -bs 512 -count 1 >[2]/dev/null}}
+	send "\r"
+	stage v6-c10 {\t}
+	send {if (~ $reply v6-unbracketed) echo netip: v6 tcp unbracketed ok}
+	send "\r"
+	stage v6-c11 {\t}
+	send {if (! ~ $reply v6-unbracketed) echo netip: 'FAIL' v6tcpunbracketed}
+	send "\r"
+	stage v6-c12 {\t}
+	send {echo PROBE-V6-TCP `{cat /net/tcp/$t/local} `{cat /net/tcp/$t/remote}}
+	send "\r"
+	stage v6-c13 {\t}
+	send "\} <>\[4\]/net/tcp/clone\r"
+	stage v6-bracket-line {devip: tcp connect \[::1\]: the bracketed dial text}
+	stage v6-tcp-echo    {netip: v6 tcp echo ok}
+	stage v6-tcp-unbr    {netip: v6 tcp unbracketed ok}
+	stage v6-tcp-local   {PROBE-V6-TCP ::1![0-9]+ ::1!7}
+	stage v6-tcp-prompt  {% }
+
+	# the udp client block over ::1 to udpecho (headers mode), the
+	# server's port read back from the file tree as the fixture does.
+	send {uport=''; while (~ $uport '') { for (d in /net/udp/[0-9]*) { loc=`{cat $d/local >[2]/dev/null}; if (~ $loc *!*) { p=`{echo $loc | sed 's/.*!//'}; if (! ~ $p '' 0) uport=$p } } }}
+	send "\r"
+	stage v6-uport-prompt {% }
+	send "\{\r"
+	stage v6-u1 {\t}
+	send {u=`{cat <[0=4]}}
+	send "\r"
+	stage v6-u2 {\t}
+	send {echo connect '[::1]!'$uport >[1=4]}
+	send "\r"
+	stage v6-u3 {\t}
+	send {echo PROBE-V6-UDP > /net/udp/$u/data}
+	send "\r"
+	stage v6-u4 {\t}
+	send {reply=`{dd -if /net/udp/$u/data -bs 512 -count 1 >[2]/dev/null}}
+	send "\r"
+	stage v6-u5 {\t}
+	send {if (~ $reply PROBE-V6-UDP) echo netip: v6 udp echo ok}
+	send "\r"
+	stage v6-u6 {\t}
+	send {if (! ~ $reply PROBE-V6-UDP) echo netip: 'FAIL' v6udpcompare}
+	send "\r"
+	stage v6-u7 {\t}
+	send {echo PROBE-V6-UDP-REMOTE `{cat /net/udp/$u/remote}}
+	send "\r"
+	stage v6-u8 {\t}
+	send "\} <>\[4\]/net/udp/clone\r"
+	stage v6-udp-echo   {netip: v6 udp echo ok}
+	stage v6-udp-remote {PROBE-V6-UDP-REMOTE ::1![0-9]+}
+	stage v6-udp-prompt {% }
+
+	# a listen announced on the bracketed v6 address: the conv's local
+	# names ::1 and the port.
+	send "\{\r"
+	stage v6-a1 {\t}
+	send {s=`{cat <[0=4]}}
+	send "\r"
+	stage v6-a2 {\t}
+	send {echo announce '[::1]!6001' >[1=4]}
+	send "\r"
+	stage v6-a3 {\t}
+	send {echo PROBE-V6-ANNOUNCE `{cat /net/tcp/$s/local}}
+	send "\r"
+	stage v6-a4 {\t}
+	send "\} <>\[4\]/net/tcp/clone\r"
+	stage v6-announce  {PROBE-V6-ANNOUNCE ::1!6001}
+	stage v6-ann-prompt {% }
+
+	# 9. the completion marker: typed echo, two-occurrence.
+	send "echo NET-SMOKE: ALL STAGES PASS\r"
+	stage marker-echoed   {NET-SMOKE: ALL STAGES PASS}
+	stage marker-response {NET-SMOKE: ALL STAGES PASS}
+	stage marker-prompt   {% }
+}
+
+proc tail_capture {whole boot} {
+	if {[string first "stacksmoke: depth 64 ok" $whole] < 0} {
+		fail "whole-capture" "stacksmoke: depth 64 ok is not in the capture"
+	}
+	# 10. pid-warning-absent.
+	if {[string match "*#p/0/ctl*" $whole]} {
+		fail "pid-warning-absent" "pid-0 ctl path present in the capture - getpid() regressed"
+	}
+	puts stderr "smoke-r9-net: stage ok \u2014 pid-warning-absent (no #p/0/ctl in the capture)"
+	# 11. nic-bind.
+	if {![string match "*#l0: virtio: 1000Mbps: *" $whole]} {
+		fail "nic-bind" "no '#l0: virtio: 1000Mbps: ' bind line in the capture"
+	}
+	puts stderr "smoke-r9-net: stage ok \u2014 nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)"
+	# user-hooks-registered / no-unknown-device / no-unsupported-era.
+	if {[string match "*hooks not registered*" $whole]} {
+		fail "user-hooks-registered" "a 'hooks not registered' line is present in the capture"
+	}
+	puts stderr "smoke-r9-net: stage ok \u2014 user-hooks-registered (no 'hooks not registered' in the capture)"
+	if {[string match "*unknown device*" $whole]} {
+		fail "no-unknown-device" "an 'unknown device' line is present in the capture"
+	}
+	puts stderr "smoke-r9-net: stage ok \u2014 no-unknown-device (no 'unknown device' in the capture)"
+	if {[string match "*unsupported this era*" $whole]} {
+		fail "no-unsupported-era" "an 'unsupported this era' line is present in the capture"
+	}
+	puts stderr "smoke-r9-net: stage ok \u2014 no-unsupported-era (no 'unsupported this era' in the capture)"
+
+	puts stderr "smoke-r9-net: ALL STAGES PASS \u2014 boot, ping 127.0.0.1, udp echo, tcp/7 echo, ipconfig static, ipconfig dhcp (both NOT-L2-TRUTH labeled), completion marker, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+}

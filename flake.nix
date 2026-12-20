@@ -1247,12 +1247,8 @@ EARLY
           # (the same store-path contract: kernel-virt.elf + both DTBs).
           # No hasAttr gating — both packages are r9's own attributes;
           # no lima.
-          boot-r9-net-smoke = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke" ./nix/gates/smoke-r9-net.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-net-smoke";
-          };
+          # LB-4 Step 2: the aarch64 composed net smoke on the launch base.
+          boot-r9-net-smoke = mkVmApp "boot-r9-net-smoke" "net-smoke-a64.nix";
           boot-r9-cpu = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-cpu" ./nix/gates/cpu-r9.sh ''
