@@ -36,6 +36,8 @@ pub const GENERATE_REPLY: u32 = 1;
 
 /// `VK_SUCCESS`.
 pub const SUCCESS: i32 = 0;
+/// `VK_INCOMPLETE`: an enumeration had more to give than room for.
+pub const INCOMPLETE: i32 = 5;
 /// `VK_MAX_MEMORY_TYPES` and `VK_MAX_MEMORY_HEAPS`: the sizes the host
 /// reads and writes the memory properties' arrays at.
 pub const MAX_MEMORY_TYPES: usize = 32;
@@ -54,6 +56,8 @@ pub mod cmd {
     pub const FREE_MEMORY: u32 = 22;
     pub const BIND_BUFFER_MEMORY: u32 = 28;
     pub const BIND_IMAGE_MEMORY: u32 = 29;
+    pub const GET_BUFFER_MEMORY_REQUIREMENTS: u32 = 30;
+    pub const GET_IMAGE_MEMORY_REQUIREMENTS: u32 = 31;
     pub const CREATE_FENCE: u32 = 35;
     pub const DESTROY_FENCE: u32 = 36;
     pub const WAIT_FOR_FENCES: u32 = 39;
@@ -160,6 +164,9 @@ pub mod vk {
     pub const ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
     pub const ATTACHMENT_STORE_OP_STORE: u32 = 0;
     pub const RESOLVE_MODE_NONE: u32 = 0;
+    /// `VK_COLOR_COMPONENT_R_BIT | _G | _B | _A`: the blend state's write
+    /// mask when a draw is to reach the attachment.
+    pub const COLOR_COMPONENT_RGBA: u32 = 0xf;
     pub const DYNAMIC_STATE_VIEWPORT: u32 = 0;
     pub const DYNAMIC_STATE_SCISSOR: u32 = 1;
     pub const SHADER_STAGE_VERTEX: u32 = 1;
@@ -194,6 +201,9 @@ pub enum Shape {
     /// `vkGetPhysicalDeviceMemoryProperties`: the type, a present pointer
     /// and the structure.
     MemoryProperties,
+    /// `vkGetBufferMemoryRequirements`, `vkGetImageMemoryRequirements`: the
+    /// type, a present pointer and the three fields.
+    Requirements,
 }
 
 /// What went wrong writing or reading a stream.
@@ -474,7 +484,9 @@ impl Cs {
     }
 
     /// `vkEnumeratePhysicalDevices`: one call, `ids` the writer chose for
-    /// the physical devices, in the host's order.
+    /// the physical devices, in the host's order, with room for as many as
+    /// `ids` holds.  A host with more answers [`INCOMPLETE`] and fills the
+    /// room; the reply's count says how many it gave.
     pub fn enumerate_physical_devices(
         &mut self,
         instance: u64,
@@ -618,6 +630,22 @@ impl Cs {
         self.id(buffer);
         self.id(memory);
         self.u64(offset);
+    }
+
+    /// `vkGetBufferMemoryRequirements`.
+    pub fn get_buffer_memory_requirements(&mut self, device: u64, buffer: u64) {
+        self.begin(cmd::GET_BUFFER_MEMORY_REQUIREMENTS, Shape::Requirements);
+        self.id(device);
+        self.id(buffer);
+        self.ptr(true);
+    }
+
+    /// `vkGetImageMemoryRequirements`.
+    pub fn get_image_memory_requirements(&mut self, device: u64, image: u64) {
+        self.begin(cmd::GET_IMAGE_MEMORY_REQUIREMENTS, Shape::Requirements);
+        self.id(device);
+        self.id(image);
+        self.ptr(true);
     }
 
     pub fn create_image(
@@ -825,9 +853,12 @@ impl Cs {
         self.u32(0);
         self.u32(1);
         self.count(1)?;
-        for _ in 0..8 {
+        // `VkPipelineColorBlendAttachmentState`: no blending, and — its
+        // eighth word — every colour component written.
+        for _ in 0..7 {
             self.u32(0);
         }
+        self.u32(vk::COLOR_COMPONENT_RGBA);
         self.count(4)?;
         for _ in 0..4 {
             self.f32(0.0);
@@ -1217,6 +1248,7 @@ impl Cs {
                     Shape::MemoryProperties => {
                         8 + 4 + 8 + MAX_MEMORY_TYPES * 8 + 4 + 8 + MAX_MEMORY_HEAPS * 12
                     }
+                    Shape::Requirements => 8 + 8 + 8 + 4,
                 }
             })
             .sum()
@@ -1235,6 +1267,22 @@ pub struct MemoryType {
 pub struct MemoryHeap {
     pub size: u64,
     pub flags: u32,
+}
+
+/// `VkMemoryRequirements` as a reply carries it: what a buffer or an image
+/// needs of the memory bound to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requirements {
+    pub size: u64,
+    pub alignment: u64,
+    pub memory_type_bits: u32,
+}
+
+impl Requirements {
+    /// Whether the device lets memory type `memory_type` hold this object.
+    pub fn allows(&self, memory_type: u32) -> bool {
+        self.memory_type_bits & (1 << memory_type) != 0
+    }
 }
 
 /// `VkPhysicalDeviceMemoryProperties` as a reply carries it.
@@ -1268,6 +1316,9 @@ pub struct Reply {
     pub count: Option<u32>,
     /// `vkGetPhysicalDeviceMemoryProperties`' answer.
     pub memory: Option<MemoryProperties>,
+    /// `vkGetBufferMemoryRequirements`' and `vkGetImageMemoryRequirements`'
+    /// answer.
+    pub requirements: Option<Requirements>,
 }
 
 impl Reply {
@@ -1333,8 +1384,15 @@ pub fn read_replies(cs: &Cs, bytes: &[u8]) -> Result<Vec<Reply>, ProtocolError> 
         if got != cmd_type {
             return Err(ProtocolError::WrongReply { cmd_type, got });
         }
-        let mut reply =
-            Reply { cmd_type, ret: None, id: None, ids: Vec::new(), count: None, memory: None };
+        let mut reply = Reply {
+            cmd_type,
+            ret: None,
+            id: None,
+            ids: Vec::new(),
+            count: None,
+            memory: None,
+            requirements: None,
+        };
         match shape {
             Shape::None | Shape::Unit => {}
             Shape::Result => reply.ret = Some(cur.i32()?),
@@ -1346,6 +1404,14 @@ pub fn read_replies(cs: &Cs, bytes: &[u8]) -> Result<Vec<Reply>, ProtocolError> 
             Shape::Queue => {
                 cur.present(cmd_type)?;
                 reply.id = Some(cur.u64()?);
+            }
+            Shape::Requirements => {
+                cur.present(cmd_type)?;
+                reply.requirements = Some(Requirements {
+                    size: cur.u64()?,
+                    alignment: cur.u64()?,
+                    memory_type_bits: cur.u32()?,
+                });
             }
             Shape::Ids => {
                 reply.ret = Some(cur.i32()?);

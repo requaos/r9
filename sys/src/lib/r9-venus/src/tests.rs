@@ -835,6 +835,12 @@ fn fake_replies(cs: &Cs) -> Vec<u8> {
                 u64(&mut bytes, 1);
                 u64(&mut bytes, 1);
             }
+            Shape::Requirements => {
+                u64(&mut bytes, 1);
+                u64(&mut bytes, 65536);
+                u64(&mut bytes, 4096);
+                u32(&mut bytes, 7);
+            }
             Shape::MemoryProperties => {
                 u64(&mut bytes, 1);
                 u32(&mut bytes, 1);
@@ -877,10 +883,12 @@ fn the_ringless_client_submits_loads_and_exports() {
     cs.get_physical_device_memory_properties(physical);
     cs.create_device(physical, device, &["VK_KHR_dynamic_rendering"], true).expect("writes");
     cs.get_device_queue2(device, 0, 1, client.new_object());
+    cs.get_buffer_memory_requirements(device, client.new_object());
+    cs.get_image_memory_requirements(device, client.new_object());
     shared.borrow_mut().scripted.insert(reply_resource, fake_replies(&cs));
     let replies = client.submit(&cs).expect("the batch's replies");
-    // The reply stream's command answers first, then the five of the batch.
-    assert_eq!(replies.len(), 6);
+    // The reply stream's command answers first, then the seven of the batch.
+    assert_eq!(replies.len(), 8);
     assert!(replies.iter().all(crate::Reply::is_ok));
     assert_eq!((replies[0].cmd_type, replies[0].ret), (cmd::SET_REPLY_COMMAND_STREAM_MESA, None));
     // The scripted host answers the id 1 to everything it is asked.
@@ -890,6 +898,14 @@ fn the_ringless_client_submits_loads_and_exports() {
     assert_eq!(memory.find_type(crate::protocol::vk::MEMORY_PROPERTY_HOST_VISIBLE), Some(0));
     assert_eq!(replies[4].id, Some(1));
     assert_eq!(replies[5].ret, None, "vkGetDeviceQueue2 returns nothing");
+    let wants = replies[6].requirements.expect("the buffer's requirements");
+    assert_eq!((wants.size, wants.alignment, wants.memory_type_bits), (65536, 4096, 7));
+    assert!(wants.allows(1) && !wants.allows(3));
+    assert_eq!(replies[7].cmd_type, cmd::GET_IMAGE_MEMORY_REQUIREMENTS);
+    assert_eq!(
+        replies[7].requirements,
+        Some(crate::protocol::Requirements { size: 65536, alignment: 4096, memory_type_bits: 7 })
+    );
     {
         let state = shared.borrow();
         let cmd = state.node_handle(1, Node::Cmd);

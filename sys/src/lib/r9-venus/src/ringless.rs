@@ -1,8 +1,8 @@
 //! A Venus client without a ring (plan 14-02, T7).
 //!
 //! A batch is one submission: a [`Cs`]'s bytes go to `<ctx>/cmd` and are
-//! emitted, and the kernel answers when the device has dispatched them.
-//! The batch's first command names the reply stream — a blob of the host's
+//! emitted, and the kernel answers when the host has run them.  The
+//! batch's first command names the reply stream — a blob of the host's
 //! own shared memory (`alloc … mappable`: `blob_id` 0), which this client
 //! allocates at [`Ringless::open`] — and the replies come back through the
 //! kernel's `load` on the blob node.  A frame's pixels do the same: the
@@ -11,10 +11,16 @@
 //! and the bytes are read with [`Ringless::load`] or drawn into the scanout
 //! with [`Ringless::blit`].
 //!
-//! What the kernel's answer does not say is that the GPU has finished: a
-//! device answer means *dispatched*.  A batch that needs the work done
-//! before it is read carries its own wait in the same submission
-//! (`vkQueueSubmit` with the fence, then `vkWaitForFences`).
+//! What the kernel's answer says needs the kernel's context-fenced
+//! submission (the Venus `SUBMIT_3D` asks the host for a fence, which the
+//! render server retires once the context's thread has run the stream):
+//! the host has *executed* the batch's Vulkan calls.  It does not say the
+//! GPU has finished the work they queued: a batch that needs that before
+//! it is read carries its own wait in the same submission (`vkQueueSubmit`
+//! with the fence, then `vkWaitForFences`).  Without the fence the device
+//! is answered when the host has forwarded the stream and before any of it
+//! has run — the reply blob then holds the previous batch's replies, or
+//! zeros.
 
 #![forbid(unsafe_code)]
 
