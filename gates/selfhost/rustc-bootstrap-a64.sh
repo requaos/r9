@@ -8,9 +8,8 @@
 #   1. stages the pinned rust-lang/rust source, its vendored crate closure
 #      and the r9 static libLLVM*.a archives + headers on the C2 stage copy;
 #   2. boots r9, proves Stage-1 LLVM compiles and runs rhello, compiles a
-#      real rustc compiler crate (rustc_graphviz) with the serial cranelift
-#      mitigation profile, and builds Stage-2 rustc (cargo workspace
-#      compiler/rustc, --features llvm) natively inside r9;
+#      real rustc compiler crate (rustc_graphviz), and builds Stage-2 rustc
+#      (cargo workspace compiler/rustc, --features llvm) natively inside r9;
 #   3. extracts Stage-2 rustc, runs r9-elfcheck --deny-warnings, verifies
 #      both static backends, boots it from DEV_ROOT, runs it to compile
 #      rhello and the aarch64 kernel, and compares Stage-1/Stage-2 rhello
@@ -19,7 +18,8 @@
 # Practical non-kernel mitigations attempted here (see the live blocker
 # notes in the C3 report):
 #   * one compiler build per boot, serial cargo (--jobs 1) and -smp 1;
-#   * cranelift backend for the bootstrap build, -Zthreads=1,
+#   * LLVM backend for the bootstrap build (after the SELF-06 kernel
+#     shared-segment/promotion/exec fixes), -Zthreads=1,
 #     -Zno-parallel-backend, -Ccodegen-units=1, -Cdebuginfo=0 and
 #     RUST_MIN_STACK=2097152 to keep rustc thread stacks/allocations small;
 #   * cargo -Zhost-config/-Ztarget-applies-to-host so host build scripts get
@@ -37,16 +37,10 @@
 #     relative opens work from package cwd; avoids open-fid walk failures);
 #   * host linker rust-lld (ordinary build scripts) versus target r9-link
 #     (LLVM entry/alloc/APEX layout for the Stage-2 rustc binary).
-# The known kernel blocker (no kernel edits are permitted): the LLVM
-# backend's shared-segment 2 MiB promotion leaves a stale 4 KiB mapping
-# record in an RFMEM holder, so the next std::thread rfork fails in
-# vm::map_to with EntryIsNotTable (far_el1 / va near the 4 GiB shared
-# arena), and accumulated leaked RFMEM thread processes later halt in the
-# framestore DataAbortSameEl.  The cranelift serial mitigation avoids the
-# LLVM hit for small builds but reaches the same kernel halt once several
-# real rustc crates compile (observed after proc-macro2/quote/unicode-ident
-# while starting syn), or stalls under cargo.  This gate fails closed and
-# prints the exact diagnostic when it is hit; it never fakes GREEN.
+# The SELF-06 kernel fixes resolve the shared-segment 2 MiB promotion stale
+# mapping, rfork mapping_log overlap, MAX_ATTACHED/exec staging caps and
+# wedgedbg false-fire blockers; this gate still fails closed on any kernel
+# fault or missing Stage-2 marker and never fakes GREEN.
 #
 # Everything is written under R9_GATE_OUT (default
 # target/gates/selfhost-p5/rustc-bootstrap-a64); the C2 persistent stage,
@@ -619,7 +613,7 @@ rustflags = [
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
   "-C", "debuginfo=0",
-  "-Z", "codegen-backend=cranelift",
+  "-Z", "codegen-backend=llvm",
   "-Z", "threads=1",
   "-Z", "no-parallel-backend",
 ]
@@ -633,7 +627,7 @@ rustflags = [
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
   "-C", "debuginfo=0",
-  "-Z", "codegen-backend=cranelift",
+  "-Z", "codegen-backend=llvm",
   "-Z", "threads=1",
   "-Z", "no-parallel-backend",
 ]
@@ -647,7 +641,7 @@ rustflags = [
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
   "-C", "debuginfo=0",
-  "-Z", "codegen-backend=cranelift",
+  "-Z", "codegen-backend=llvm",
   "-Z", "threads=1",
   "-Z", "no-parallel-backend",
 ]
