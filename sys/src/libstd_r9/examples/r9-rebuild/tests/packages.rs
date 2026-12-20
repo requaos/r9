@@ -32,16 +32,17 @@ fn temp_root(label: &str) -> PathBuf {
     path
 }
 
-fn config_with_sources(sources: &[&str]) -> String {
+fn config_with_packages(initrd: &[&str], system: &[&str], sources: &[&str]) -> String {
+    let quote_list = |names: &[&str]| {
+        names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(" ")
+    };
     let source_line = if sources.is_empty() {
         String::new()
     } else {
-        let names = sources
-            .iter()
-            .map(|name| format!("\"{name}\""))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("          environment.sourceTrees = [ {names} ];\n")
+        format!(
+            "          environment.sourceTrees = [ {} ];\n",
+            quote_list(sources)
+        )
     };
     format!(
         r#"
@@ -53,8 +54,8 @@ fn config_with_sources(sources: &[&str]) -> String {
             mode = "standalone";
             rootCaPub = "{}";
           }};
-          boot.initrd.packages = [ "boot" ];
-          environment.systemPackages = [ "migd" ];
+          boot.initrd.packages = [ {} ];
+          environment.systemPackages = [ {} ];
           {source_line}          services.cpu.enable = true;
           services.venti = {{
             enable = true;
@@ -65,18 +66,28 @@ fn config_with_sources(sources: &[&str]) -> String {
           system.stateVersion = "2026.12";
         }}
         "#,
-        encode_hex(&public_key_from_seed(&SEED))
+        encode_hex(&public_key_from_seed(&SEED)),
+        quote_list(initrd),
+        quote_list(system),
     )
+}
+
+fn config_with_sources(sources: &[&str]) -> String {
+    config_with_packages(&["boot"], &["migd"], sources)
 }
 
 fn config() -> String {
     config_with_sources(&[])
 }
 
-fn evaluate_with_sources(arch: &str, sources: &[&str]) -> r9_nixcfg::EvaluatedGeneration {
+fn evaluate_config(arch: &str, text: &str) -> r9_nixcfg::EvaluatedGeneration {
     let mut loader = MemoryLoader::new();
-    loader.insert("/cfg/r9/configuration.nix", config_with_sources(sources));
+    loader.insert("/cfg/r9/configuration.nix", text);
     evaluate_node_config(&loader, "/cfg/r9/configuration.nix", arch).expect("config")
+}
+
+fn evaluate_with_sources(arch: &str, sources: &[&str]) -> r9_nixcfg::EvaluatedGeneration {
+    evaluate_config(arch, &config_with_sources(sources))
 }
 
 fn evaluate(arch: &str) -> r9_nixcfg::EvaluatedGeneration {
@@ -224,7 +235,7 @@ fn store_blob(root: &Path, record: &PkgRecord, bytes: &[u8]) {
 fn store_binary_blobs(root: &Path) {
     let store = root.join("cfg/r9/pkgs-store");
     fs::create_dir_all(&store).unwrap();
-    for tag in [0x11u8, 0x22, 0x33, 0x66, 0x77, 0x88, 0x99, 0xaa] {
+    for tag in [0x11u8, 0x22, 0x33, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa] {
         fs::write(store.join(encode_hex(&score(tag))), [tag; 64]).unwrap();
     }
 }
@@ -569,6 +580,147 @@ bind /cfg/r9/generations/gen-0001/sys/src/r9 /sys/src/r9
             assert_eq!(mode("sys/src/r9/build.sh"), 0o755);
             assert_eq!(mode("sys/src/r9/r9-pkgstore/Cargo.toml"), 0o644);
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn plan_package_bins_dedups_same_score_and_both_bin_normalizations() {
+    use r9_pkgstore::{ResolvedGenerationPackages, ResolvedPackage};
+    use r9_rebuild::generation::plan_package_bins;
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let bind = ResolvedPackage {
+            name: "bind".to_owned(),
+            version: "0.1.0".to_owned(),
+            arch: pkg_arch,
+            venti_score: score(0x55),
+            layer: "initrd".to_owned(),
+            bins: vec!["/<objtype>/bin/bind".to_owned(), "/bin/bind".to_owned()],
+            tree_root: String::new(),
+        };
+        let alias = ResolvedPackage {
+            name: "bind-alias".to_owned(),
+            version: "0.1.0".to_owned(),
+            arch: pkg_arch,
+            venti_score: score(0x55),
+            layer: "system".to_owned(),
+            bins: vec!["/<objtype>/bin/bind".to_owned()],
+            tree_root: String::new(),
+        };
+        let packages = ResolvedGenerationPackages {
+            arch: pkg_arch,
+            initrd: vec![bind.clone()],
+            system: vec![bind, alias],
+            source: Vec::new(),
+            pkg_manifest: String::new(),
+            gc_roots: String::new(),
+        };
+        let planned = plan_package_bins(&packages).expect("same score is one write");
+        assert_eq!(planned.len(), 1, "{arch_name}");
+        assert_eq!(planned[0].rel_path, format!("{}/bin/bind", pkg_arch.as_str()));
+        assert_eq!(planned[0].score_hex, encode_hex(&score(0x55)));
+    }
+}
+
+#[test]
+fn the_same_package_in_initrd_and_system_is_realized_once_for_both_arches() {
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let objtype = pkg_arch.as_str();
+        let root = temp_root(&format!("duplicate-bind-{arch_name}"));
+        let bind = PkgRecord::new(
+            "bind",
+            "0.1.0",
+            pkg_arch,
+            score(0x55),
+            "initrd",
+            vec![
+                "/<objtype>/bin/bind".to_owned(),
+                "/bin/bind".to_owned(),
+            ],
+            "",
+        );
+        let mut entries = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        entries.push(bind.clone());
+        write_index_entries(&root, pkg_arch, entries);
+        store_binary_blobs(&root);
+        let evaluated = evaluate_config(
+            arch_name,
+            &config_with_packages(&["boot", "bind"], &["migd", "bind"], &[]),
+        );
+        let gens = GenerationRoot::new(&root);
+        let compiled = gens
+            .write_generation(&evaluated, false, 10)
+            .expect("duplicate initrd/system bins realize once");
+        assert_eq!(compiled.package_count, 9, "8 base packages plus bind once");
+        assert_eq!(gens.info()[0].package_count, 9);
+        let gen_dir = gens.gen_path(1);
+        assert_eq!(
+            fs::read(gen_dir.join(format!("sw/{objtype}/bin/bind"))).unwrap(),
+            [0x55u8; 64]
+        );
+        let lock = fs::read_to_string(gen_dir.join("pkgs.lock")).unwrap();
+        assert_eq!(
+            lock.lines().filter(|line| line.starts_with("bind 0.1.0 ")).count(),
+            1,
+            "{lock}"
+        );
+        assert_eq!(lock.lines().filter(|line| !line.trim().is_empty()).count(), 9);
+        let manifest = fs::read_to_string(gen_dir.join("pkg-manifest.txt")).unwrap();
+        assert_eq_occurrences(&manifest, "\tbind\t0.1.0\t", 2);
+        let gc = fs::read_to_string(gen_dir.join("gc-roots.scores")).unwrap();
+        assert_eq!(gc.lines().count(), 9, "{gc}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(gen_dir.join(format!("sw/{objtype}/bin/bind")))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+fn assert_eq_occurrences(text: &str, needle: &str, expected: usize) {
+    let found = text.matches(needle).count();
+    assert_eq!(found, expected, "expected {expected} occurrences of {needle:?} in:\n{text}");
+}
+
+#[test]
+fn conflicting_packages_for_one_bin_path_fail_closed_for_both_arches() {
+    for &(arch_name, pkg_arch) in ARCH_CASES {
+        let objtype = pkg_arch.as_str();
+        let root = temp_root(&format!("conflict-bin-{arch_name}"));
+        let mut entries = base_entries(pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
+        let migctl = entries
+            .iter_mut()
+            .find(|entry| entry.name == "migctl")
+            .expect("migctl base entry");
+        migctl.bins = vec!["/bin/migd".to_owned()];
+        write_index_entries(&root, pkg_arch, entries);
+        store_binary_blobs(&root);
+        let evaluated = evaluate_config(
+            arch_name,
+            &config_with_packages(&["boot"], &["migd", "migctl"], &[]),
+        );
+        let gens = GenerationRoot::new(&root);
+        let error = match gens.write_generation(&evaluated, false, 10) {
+            Ok(_) => panic!("conflicting bin claims must fail closed on {arch_name}"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, r9_rebuild::generation::GenerationError::PackageStore(_)),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains(&format!("sw/{objtype}/bin/migd")), "path: {text}");
+        assert!(text.contains("migd 0.1.0"), "first package: {text}");
+        assert!(text.contains("migctl 0.1.0"), "second package: {text}");
+        assert!(text.contains(&encode_hex(&score(0x11))), "first score: {text}");
+        assert!(text.contains(&encode_hex(&score(0x33))), "second score: {text}");
+        assert!(gens.list().is_empty(), "conflicting generation is not committed");
         fs::remove_dir_all(&root).unwrap();
     }
 }
