@@ -41,6 +41,19 @@ permissions:
   contents: read
 
 jobs:
+  # LB-3: the Fossil root gate (aarch64 guest under TCG on an x86_64 runner).
+  boot-r9-fossil-root:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: aarch64 Fossil root gate (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-fossil-root
+
   # r9-shell.yml's boot-smoke: the composed aarch64 smoke on the
   # virtshell kernel (banner -> paqfs -> stacksmoke -> echo/ls/ps/cat ->
   # DEL safety -> init restart).
@@ -630,3 +643,27 @@ jobs:
           extra-conf: experimental-features = nix-command flakes
       - name: x86_64 r9pkgs switch through the launch base (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-r9pkgs-switch-x64
+
+  boot-r9-fossil-root-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x86_64 Fossil root gate (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-fossil-root-x64
+
+  boot-r9-fossil-root-uefi-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x86_64 Fossil root gate under OVMF (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-fossil-root-uefi-x64
