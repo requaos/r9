@@ -135,11 +135,17 @@ def patch_vendor_sources(vendor):
         tf = os.path.join(vendor, name, 'src', 'tempfile.rs')
         if not os.path.isfile(tf):
             continue
-        text = open(tf).read()
-        old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
-        new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
-        if old in text:
-            open(tf, 'w').write(text.replace(old, new, 1))
+        lines = open(tf).read().splitlines(keepends=True)
+        changed = False
+        for i, line in enumerate(lines):
+            if (line.startswith('#[cfg(not(any(') and 'unix' in line
+                    and 'windows' in line and 'target_os = "r9"' not in line
+                    and line.rstrip().endswith(')))]')):
+                lines[i] = line.rstrip()[:-4] + ', target_os = "r9")))]\n'
+                changed = True
+                break
+        if changed:
+            open(tf, 'w').write(''.join(lines))
             patched += 1
     return patched
 
