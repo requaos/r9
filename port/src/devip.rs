@@ -717,7 +717,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         }
         QCTL | QDATA | QERR => {
             let p = Proto::from_index(qproto(path)).ok_or("no free devices")?;
-            conv::conv_open(p, qconv(path) as usize)?;
+            conv::conv_open(p, qconv(path) as usize, mode)?;
         }
         QLISTEN => {
             let p = Proto::from_index(qproto(path)).ok_or("no free devices")?;
@@ -733,6 +733,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             // ipopen tests the raw OWRITE|OTRUNC bits (OWRITE, or OEXEC's
             // 3, carries bit 0; ORDWR alone does not).
             if mode & crate::dat::OWRITE != 0 && mode & crate::dat::OTRUNC != 0 {
+                crate::devperm::require_eve(&crate::devperm::Caller::current())?;
                 let node = LockNode::new();
                 let mut g = FS.lock(&node);
                 g.ndb.clear();
@@ -761,21 +762,27 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
     // Drop unregisters the waiter on every exit, including errors.
     let _net_waiter = stack::NetWaiterScope::enter()?;
+    let caller = crate::devperm::Caller::current();
     {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
         let cv = &mut t.table_mut(p)[id];
+        if let Some(owner) = &cv.owner {
+            crate::devperm::check_open(&caller, owner, mode, false)?;
+        } else if !caller.is_single_user() {
+            return Err("permission denied");
+        }
         if cv.state != conv::ConvState::Announced {
             return Err("not announced");
         }
         cv.inuse += 1;
     }
-    let r = listen_wait(c, p, id, mode);
+    let r = listen_wait(c, p, id, mode, &caller);
     conv::conv_close(p, id);
     r
 }
 
-fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
+fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32, caller: &crate::devperm::Caller) -> Result<Chan> {
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
         // udp's Fsnewcall machine: drain the announced conv's socket
@@ -789,18 +796,19 @@ fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
         // landed — the member left Listen), materialize it as the new
         // conv, refill the pool.
         if p == Proto::Tcp
-            && let Some(nc) = tcp_listen_pop(c, id, mode)?
+            && let Some(nc) = tcp_listen_pop(c, id, mode, caller)?
         {
             return Ok(nc);
         }
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
-            let table = t.table_mut(p);
-            let cv = &mut table[id];
-            if let Some(nid) = cv.incall.pop_front() {
-                // The returned chan names the NEW conv's ctl (the donor
-                // re-affirms the owner on it; single-user collapse).
+            if let Some(nid) = t.table_mut(p)[id].incall.pop_front() {
+                // The returned chan names the NEW conv's ctl: re-affirm
+                // the accepting caller as its owner.
+                let table = t.table_mut(p);
+                table[nid].owner =
+                    Some(crate::devperm::OwnerMeta::from_caller(caller, 0o660));
                 let mut nc = Chan::new(
                     c.dev,
                     Qid { path: qid(p.index(), nid as u64, QCTL), vers: 0, typ: QTFILE },
@@ -809,6 +817,8 @@ fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
                 nc.path = c.path.clone();
                 return Ok(nc);
             }
+            let table = t.table_mut(p);
+            let cv = &mut table[id];
             // The hangup arm (donor: qisclosed(cv->rq) → "listen
             // hungup"): tcp's close/hangup verbs on a listener set the
             // marker; the state arm covers the rest.
@@ -858,7 +868,7 @@ fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
         // holds it, and nothing would say so.  Only tcp has a pool: a udp
         // listen that parks must not read the tcp table's slot.
         if p == Proto::Tcp
-            && let Some(nc) = tcp_listen_pop(c, id, mode)?
+            && let Some(nc) = tcp_listen_pop(c, id, mode, caller)?
         {
             return Ok(nc);
         }
@@ -871,7 +881,12 @@ fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
 /// returned chan names the new conv's ctl); the pool refills.  None when
 /// no member has left Listen (the caller parks).  The hangup marker lands
 /// here too (a wake → re-probe sees it before touching the pool).
-fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
+fn tcp_listen_pop(
+    c: &Chan,
+    id: usize,
+    mode: u32,
+    caller: &crate::devperm::Caller,
+) -> Result<Option<Chan>> {
     let popped = {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
@@ -924,6 +939,8 @@ fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
             }
             return Err("no free devices");
         };
+        t.table_mut(Proto::Tcp)[nid].owner =
+            Some(crate::devperm::OwnerMeta::from_caller(caller, 0o660));
         proto::tcp_note_passive_open(&mut t, nid, established);
         nid
     };
@@ -975,42 +992,48 @@ pub fn close(c: &Chan) {
 // ---------------------------------------------------------------------------
 
 /// The stat owner for a qid: the donor's devdir fills uid = muid = the
-/// entry's owner (network for the stack's own files, the cloner for a
-/// conv) and gid = eve.  r9's single-user collapse makes every live conv
-/// owner glenda; a closed-but-allocated conv is back to network
-/// (closeconv's reset), which the conv's inuse count names exactly.
-fn stat_owner_uid(qid_path: u64) -> &'static [u8] {
+/// entry's owner (network for the stack's own files, the Conv owner for
+/// a live conv) and gid = the hostowner.
+fn stat_owner_uid(qid_path: u64) -> Vec<u8> {
     match qtype(qid_path) {
         QCONVDIR | QCTL | QDATA | QERR | QLISTEN | QLOCAL | QREMOTE | QSTATUS | QSNOOP => {
             let Some(p) = Proto::from_index(qproto(qid_path)) else {
-                return b"network";
+                return b"network".to_vec();
             };
             let id = qconv(qid_path) as usize;
             if id >= conv::NCONV {
-                return b"network";
+                return b"network".to_vec();
             }
             let node = LockNode::new();
             let t = conv::TABLES.lock(&node);
-            if t.table(p)[id].inuse > 0 { b"glenda" } else { b"network" }
+            let c = &t.table(p)[id];
+            if c.inuse > 0
+                && let Some(owner) = &c.owner
+            {
+                owner.user.clone()
+            } else {
+                b"network".to_vec()
+            }
         }
-        _ => b"network",
+        _ => b"network".to_vec(),
     }
 }
 
 /// The exact stat record size for `name` at `qid_path` (the listing
-/// buffer's reservation; "network" is one byte longer than "glenda", so
-/// a fixed 3*(2+6) under-reserves the stack's own entries).
+/// buffer's reservation).
 fn stat_record_need(name: &[u8], qid_path: u64) -> usize {
     let owner = stat_owner_uid(qid_path);
-    41 + (2 + name.len()) + (2 + owner.len()) + (2 + 6) + (2 + owner.len())
+    let gid = crate::devcons::hostowner();
+    41 + (2 + name.len()) + (2 + owner.len()) + (2 + gid.len()) + (2 + owner.len())
 }
 
 /// One stat(5) wire record (the devcons/devether shape; uid = muid = the
-/// entry's owner, gid = glenda).  Returns the byte count (the convD2M
-/// contract).
+/// entry's owner, gid = the hostowner).  Returns the byte count (the
+/// convD2M contract).
 fn write_stat_record(sb: &mut [u8], name: &[u8], qid_path: u64, vers: u32, typ: u8, mode: u32, length: u64) -> Result<u64> {
     let owner = stat_owner_uid(qid_path);
-    let need = stat_record_need(name, qid_path);
+    let gid = crate::devcons::hostowner();
+    let need = 41 + (2 + name.len()) + (2 + owner.len()) + (2 + gid.len()) + (2 + owner.len());
     if sb.len() < need {
         return Err("devip: stat buffer too small");
     }
@@ -1025,9 +1048,9 @@ fn write_stat_record(sb: &mut [u8], name: &[u8], qid_path: u64, vers: u32, typ: 
     w.u32(0); // mtime
     w.u64(length);
     w.string(name);
-    w.string(owner); // uid
-    w.string(b"glenda"); // gid — devdir's eve
-    w.string(owner); // muid — the fourth string statcheck walks
+    w.string(&owner); // uid
+    w.string(&gid); // gid — devdir's eve
+    w.string(&owner); // muid — the fourth string statcheck walks
     Ok(w.finish())
 }
 
@@ -1377,6 +1400,9 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
     match qtype(path) {
         QCTL => {
             let p = Proto::from_index(qproto(path)).ok_or("permission denied")?;
+            if p == Proto::Ipifc {
+                crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+            }
             proto::ctl_write(p, qconv(path) as usize, buf)
         }
         QDATA => {
@@ -1389,9 +1415,15 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
                 _ => Err("devip: no data on this proto this era"),
             }
         }
-        QNDB => ndb_write(c, buf, offset),
+        QNDB => {
+            crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+            ndb_write(c, buf, offset)
+        }
         QARP => arp::write(buf),
-        QIPROUTE => route::ctl(buf),
+        QIPROUTE => {
+            crate::devperm::require_eve(&crate::devperm::Caller::current())?;
+            route::ctl(buf)
+        }
         QLOG => netlog::ctl(buf),
         _ => Err("permission denied"),
     }

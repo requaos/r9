@@ -3693,7 +3693,7 @@ fn ipifc_clone_never_reissues_a_bound_conv() {
     conv::conv_close(conv::Proto::Ipifc, next);
 
     // Reopening the bound conv's ctl (conv_open's revival) keeps it bound.
-    conv::conv_open(conv::Proto::Ipifc, bound).expect("pin (inuse): reopen ctl");
+    conv::conv_open(conv::Proto::Ipifc, bound, crate::dat::ORDWR).expect("pin (inuse): reopen ctl");
     conv::conv_close(conv::Proto::Ipifc, bound);
     let again = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (inuse): clone after reopen");
     assert_ne!(again, bound, "pin (inuse): a revived conv is still bound");
@@ -5036,6 +5036,375 @@ fn ipifc_remove_tears_down_announced_tcp_accept_pool_and_wakes_via_hooks() {
     crate::devip::conv::conv_close(Proto::Tcp, tcp);
     crate::devip::ipifc::test_unbind_ether();
     crate::devip::conv::conv_close(Proto::Ipifc, ifc);
+}
+
+// ---------------------------------------------------------------------------
+// Ownership, permissions, and per-noteid/pid isolation on #I.
+// ---------------------------------------------------------------------------
+
+struct IpClose(Option<crate::dat::Chan>);
+
+impl IpClose {
+    fn new(c: crate::dat::Chan) -> IpClose {
+        IpClose(Some(c))
+    }
+
+    fn close(&mut self) {
+        if let Some(c) = self.0.take() {
+            crate::devip::close(&c);
+        }
+    }
+}
+
+impl Drop for IpClose {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn stat_strings(c: &crate::dat::Chan) -> (String, String, String) {
+    let mut sb = [0u8; 512];
+    let n = crate::devip::stat(c, &mut sb).expect("owner pin: stat") as usize;
+    let mut p = 41usize;
+    let mut strings = Vec::new();
+    for _ in 0..4 {
+        let len = u16::from_le_bytes([sb[p], sb[p + 1]]) as usize;
+        p += 2;
+        strings.push(String::from_utf8_lossy(&sb[p..p + len]).into_owned());
+        p += len;
+    }
+    assert_eq!(p, n, "owner pin: the stat record ends after four strings");
+    (strings[1].clone(), strings[2].clone(), strings[3].clone())
+}
+
+fn listen_chan(root: &crate::dat::Chan, proto: &[u8], id: usize) -> crate::dat::Chan {
+    let dir = crate::devip::walk(root, proto).expect("owner pin: proto dir");
+    let conv = crate::devip::walk(&dir, id.to_string().as_bytes()).expect("owner pin: conv dir");
+    crate::devip::walk(&conv, b"listen").expect("owner pin: listen")
+}
+
+#[test]
+fn devip_conv_owner_strict_isolation_and_info_reads() {
+    use crate::devperm::testing::caller;
+    let _serial = fresh_scripted_stack();
+    let root = crate::devip::attach(b"").expect("owner pin: attach");
+    let proto = crate::devip::walk(&root, b"tcp").expect("owner pin: proto");
+    let clone = crate::devip::walk(&proto, b"clone").expect("owner pin: clone");
+    let owner = caller(b"glenda", false, 501, 51);
+    let sibling = caller(b"glenda", false, 502, 51);
+    let other_group = caller(b"glenda", false, 503, 52);
+    let bob = caller(b"bob", false, 504, 51);
+    let eve = caller(b"eve", true, 505, 99);
+    let ctl = crate::devperm::testing::with(owner.clone(), || crate::devip::open(&clone, crate::dat::ORDWR))
+        .expect("owner pin: clone open");
+    let mut ctl = IpClose::new(ctl);
+    let id = ((ctl.0.as_ref().unwrap().qid.path >> 5) & 0xfff) as usize;
+    let conv_dir =
+        crate::devip::walk(&proto, id.to_string().as_bytes()).expect("owner pin: conv dir");
+
+    for name in [b"ctl".as_slice(), b"data", b"err"] {
+        let node = crate::devip::walk(&conv_dir, name).expect("owner pin: node");
+        let mode = if name == b"ctl" || name == b"data" { crate::dat::ORDWR } else { crate::dat::OREAD };
+        let opened =
+            crate::devperm::testing::with(sibling.clone(), || crate::devip::open(&node, mode))
+                .expect("owner pin: same noteid sibling open");
+        drop(IpClose::new(opened));
+        for denied in [&other_group, &bob, &eve] {
+            assert_eq!(
+                crate::devperm::testing::with(denied.clone(), || crate::devip::open(&node, mode))
+                    .err(),
+                Some("permission denied"),
+                "{} must refuse {}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(&denied.user)
+            );
+        }
+    }
+    let listen = listen_chan(&root, b"tcp", id);
+    for denied in [&other_group, &bob, &eve] {
+        assert_eq!(
+            crate::devperm::testing::with(denied.clone(), || {
+                crate::devip::open(&listen, crate::dat::OREAD)
+            })
+            .err(),
+            Some("permission denied"),
+            "listen must refuse {}",
+            String::from_utf8_lossy(&denied.user)
+        );
+    }
+    assert_eq!(
+        crate::devperm::testing::with(owner.clone(), || {
+            crate::devip::open(&listen, crate::dat::OREAD)
+        })
+        .err(),
+        Some("not announced"),
+        "the owner reaches the listen state check"
+    );
+    // Read-only info files stay 0444 for everyone.
+    for name in [b"local".as_slice(), b"remote", b"status"] {
+        let node = crate::devip::walk(&conv_dir, name).expect("owner pin: info");
+        let opened =
+            crate::devperm::testing::with(bob.clone(), || crate::devip::open(&node, crate::dat::OREAD))
+                .expect("owner pin: info open");
+        drop(IpClose::new(opened));
+    }
+    ctl.close();
+}
+
+#[test]
+fn devip_conv_pid_compare_when_noteid_is_zero() {
+    use crate::devperm::testing::caller;
+    let _serial = fresh_scripted_stack();
+    let root = crate::devip::attach(b"").expect("owner pin: attach");
+    let proto = crate::devip::walk(&root, b"tcp").expect("owner pin: proto");
+    let clone = crate::devip::walk(&proto, b"clone").expect("owner pin: clone");
+    let owner = caller(b"glenda", false, 600, 0);
+    let same = caller(b"glenda", false, 600, 0);
+    let other = caller(b"glenda", false, 601, 0);
+    let ctl = crate::devperm::testing::with(owner, || crate::devip::open(&clone, crate::dat::ORDWR))
+        .expect("owner pin: clone");
+    let mut ctl = IpClose::new(ctl);
+    let id = ((ctl.0.as_ref().unwrap().qid.path >> 5) & 0xfff) as usize;
+    let conv_dir =
+        crate::devip::walk(&proto, id.to_string().as_bytes()).expect("owner pin: conv dir");
+    let ctl_node = crate::devip::walk(&conv_dir, b"ctl").expect("owner pin: ctl");
+    let opened = crate::devperm::testing::with(same, || crate::devip::open(&ctl_node, crate::dat::ORDWR))
+        .expect("owner pin: same pid");
+    drop(IpClose::new(opened));
+    assert_eq!(
+        crate::devperm::testing::with(other, || crate::devip::open(&ctl_node, crate::dat::ORDWR))
+            .err(),
+        Some("permission denied")
+    );
+    ctl.close();
+}
+
+#[test]
+fn devip_idle_reopen_reowns_and_close_returns_to_network() {
+    use crate::devperm::testing::caller;
+    let _serial = fresh_scripted_stack();
+    let _devcons = crate::devcons::tests::seam_guard();
+    crate::devcons::tests::clear_stub_hostowner();
+    let root = crate::devip::attach(b"").expect("owner pin: attach");
+    let proto = crate::devip::walk(&root, b"tcp").expect("owner pin: proto");
+    let clone = crate::devip::walk(&proto, b"clone").expect("owner pin: clone");
+    let alice = caller(b"alice", false, 700, 61);
+    let bob = caller(b"bob", false, 701, 62);
+    let ctl = crate::devperm::testing::with(alice.clone(), || {
+        crate::devip::open(&clone, crate::dat::ORDWR)
+    })
+    .expect("owner pin: clone");
+    let mut ctl = IpClose::new(ctl);
+    let id = ((ctl.0.as_ref().unwrap().qid.path >> 5) & 0xfff) as usize;
+    let conv_dir =
+        crate::devip::walk(&proto, id.to_string().as_bytes()).expect("owner pin: conv dir");
+    assert_eq!(
+        stat_strings(&conv_dir),
+        ("alice".into(), "glenda".into(), "alice".into()),
+        "the live conv carries its cloner and the hostowner gid"
+    );
+    let ctl_node = crate::devip::walk(&conv_dir, b"ctl").expect("owner pin: ctl");
+    assert_eq!(
+        crate::devperm::testing::with(bob.clone(), || {
+            crate::devip::open(&ctl_node, crate::dat::ORDWR)
+        })
+        .err(),
+        Some("permission denied"),
+        "a live conv refuses another caller"
+    );
+    ctl.close();
+    assert_eq!(
+        stat_strings(&conv_dir),
+        ("network".into(), "glenda".into(), "network".into()),
+        "close returns the idle conv to network"
+    );
+    let bob_ctl = crate::devperm::testing::with(bob.clone(), || {
+        crate::devip::open(&ctl_node, crate::dat::ORDWR)
+    })
+    .expect("idle reopen reowns to the opener");
+    let mut bob_ctl = IpClose::new(bob_ctl);
+    assert_eq!(
+        stat_strings(&conv_dir),
+        ("bob".into(), "glenda".into(), "bob".into())
+    );
+    assert_eq!(
+        crate::devperm::testing::with(alice.clone(), || {
+            crate::devip::open(&ctl_node, crate::dat::ORDWR)
+        })
+        .err(),
+        Some("permission denied"),
+        "the idle reowner holds the conv"
+    );
+    bob_ctl.close();
+    let alice_ctl = crate::devperm::testing::with(alice, || {
+        crate::devip::open(&ctl_node, crate::dat::ORDWR)
+    })
+    .expect("a second idle reopen reowns again");
+    drop(IpClose::new(alice_ctl));
+}
+
+#[test]
+fn devip_listen_accept_reaffirms_the_accepting_caller_owner() {
+    use crate::devperm::testing::caller;
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let root = crate::devip::attach(b"").expect("owner pin: attach");
+    let proto = crate::devip::walk(&root, b"udp").expect("owner pin: proto");
+    let clone = crate::devip::walk(&proto, b"clone").expect("owner pin: clone");
+    let announcer = caller(b"glenda", false, 750, 71);
+    let accepting = caller(b"glenda", false, 751, 71);
+    let other_group = caller(b"glenda", false, 752, 72);
+    let ctl = crate::devperm::testing::with(announcer.clone(), || {
+        crate::devip::open(&clone, crate::dat::ORDWR)
+    })
+    .expect("owner pin: udp clone");
+    let mut ctl = IpClose::new(ctl);
+    let id = ((ctl.0.as_ref().unwrap().qid.path >> 5) & 0xfff) as usize;
+    crate::devperm::testing::with(announcer, || {
+        crate::devip::write(ctl.0.as_mut().unwrap(), b"announce 7", 0)
+    })
+    .expect("owner pin: announce");
+    let listen = listen_chan(&root, b"udp", id);
+    NOTE_PENDING.store(true, Ordering::Relaxed);
+    let denied = crate::devperm::testing::with(other_group, || {
+        crate::devip::open(&listen, crate::dat::OREAD)
+    })
+    .err();
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    assert_eq!(
+        denied,
+        Some("permission denied"),
+        "a separate note group cannot listen on the announcer"
+    );
+    set_on_block(|| {
+        push_rx(udp4_frame(PEER, GUEST, 5000, 7, b"call"));
+        stack::drive_stack();
+        NOTE_ON_NEXT_BLOCK.store(true, Ordering::Relaxed);
+    });
+    let nc = crate::devperm::testing::with(accepting.clone(), || {
+        crate::devip::open(&listen, crate::dat::OREAD)
+    })
+    .expect("owner pin: the same-noteid sibling listens");
+    NOTE_ON_NEXT_BLOCK.store(false, Ordering::Relaxed);
+    NOTE_PENDING.store(false, Ordering::Relaxed);
+    let mut nc = IpClose::new(nc);
+    let nid = ((nc.0.as_ref().unwrap().qid.path >> 5) & 0xfff) as usize;
+    {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        let owner = t.table(Proto::Udp)[nid].owner.as_ref().expect("accepted conv owner");
+        assert_eq!(owner.user, b"glenda");
+        assert_eq!(owner.pid, accepting.pid, "the accepting caller owns the new conv");
+        assert_eq!(owner.noteid, accepting.noteid);
+        assert_eq!(owner.perm, 0o660);
+    }
+    nc.close();
+    ctl.close();
+}
+
+#[test]
+fn devip_ndb_and_iproute_require_eve_for_writes_and_truncate() {
+    use crate::devperm::testing::caller;
+    let _serial = fresh_scripted_stack();
+    let alice = caller(b"alice", false, 800, 81);
+    let eve = caller(b"eve", true, 801, 82);
+    let ndb = top_file_chan(crate::devip::QNDB);
+    let mut eve_ndb = crate::devperm::testing::with(eve.clone(), || {
+        crate::devip::open(&ndb, crate::dat::OWRITE | crate::dat::OTRUNC)
+    })
+    .expect("eve truncates ndb");
+    crate::devperm::testing::with(eve.clone(), || {
+        crate::devip::write(&mut eve_ndb, b"keep", 0)
+    })
+    .expect("eve writes ndb");
+    assert_eq!(
+        crate::devperm::testing::with(alice.clone(), || {
+            crate::devip::open(&ndb, crate::dat::OWRITE | crate::dat::OTRUNC)
+        })
+        .err(),
+        Some("permission denied"),
+        "a non-eve OWRITE|OTRUNC open is refused"
+    );
+    let mut alice_ndb = crate::devperm::testing::with(alice.clone(), || {
+        crate::devip::open(&ndb, crate::dat::OWRITE)
+    })
+    .expect("non-eve open without truncate");
+    assert_eq!(
+        crate::devperm::testing::with(alice.clone(), || {
+            crate::devip::write(&mut alice_ndb, b"bad", 0)
+        })
+        .err(),
+        Some("permission denied"),
+        "a non-eve ndb write is refused"
+    );
+    let mut buf = [0u8; 16];
+    let n = crate::devip::read(&mut eve_ndb, &mut buf, 0).expect("ndb read") as usize;
+    assert_eq!(&buf[..n], b"keep", "the refused truncate left the buffer");
+
+    crate::devip::route::ctl(b"flush").expect("route flush");
+    let route = top_file_chan(crate::devip::QIPROUTE);
+    let mut route_chan = crate::devperm::testing::with(alice.clone(), || {
+        crate::devip::open(&route, crate::dat::ORDWR)
+    })
+    .expect("non-eve opens iproute");
+    assert_eq!(
+        crate::devperm::testing::with(alice, || {
+            crate::devip::write(&mut route_chan, b"add 10.9.0.0 255.255.0.0 10.9.0.2", 0)
+        })
+        .err(),
+        Some("permission denied")
+    );
+    assert!(crate::devip::route::content().is_empty(), "the refused route write landed nothing");
+    crate::devperm::testing::with(eve, || {
+        crate::devip::write(&mut route_chan, b"add 10.9.0.0 255.255.0.0 10.9.0.2", 0)
+    })
+    .expect("eve route write");
+    assert!(!crate::devip::route::content().is_empty());
+    crate::devip::route::ctl(b"flush").expect("route cleanup");
+}
+
+#[test]
+fn devip_ipifc_ctl_writes_require_eve() {
+    use crate::devperm::testing::caller;
+    let _serial = fresh_scripted_stack();
+    let root = crate::devip::attach(b"").expect("owner pin: attach");
+    let ipifc = crate::devip::walk(&root, b"ipifc").expect("owner pin: ipifc");
+    let clone = crate::devip::walk(&ipifc, b"clone").expect("owner pin: ipifc clone");
+    let alice = caller(b"alice", false, 900, 91);
+    let eve = caller(b"eve", true, 901, 92);
+    let mut ctl = IpClose::new(
+        crate::devperm::testing::with(alice.clone(), || {
+            crate::devip::open(&clone, crate::dat::ORDWR)
+        })
+        .expect("owner pin: ipifc clone open"),
+    );
+    assert_eq!(
+        crate::devperm::testing::with(alice.clone(), || {
+            crate::devip::write(ctl.0.as_mut().unwrap(), b"iprouting", 0)
+        })
+        .err(),
+        Some("permission denied"),
+        "a non-eve ipifc ctl write is refused"
+    );
+    crate::devperm::testing::with(eve, || {
+        crate::devip::write(ctl.0.as_mut().unwrap(), b"iprouting", 0)
+    })
+    .expect("eve ipifc ctl write");
+    ctl.close();
+
+    let tcp = crate::devip::walk(&root, b"tcp").expect("owner pin: tcp");
+    let tcp_clone = crate::devip::walk(&tcp, b"clone").expect("owner pin: tcp clone");
+    let mut tcp_ctl = IpClose::new(
+        crate::devperm::testing::with(alice.clone(), || {
+            crate::devip::open(&tcp_clone, crate::dat::ORDWR)
+        })
+        .expect("owner pin: tcp clone open"),
+    );
+    crate::devperm::testing::with(alice, || {
+        crate::devip::write(tcp_ctl.0.as_mut().unwrap(), b"maxfragsize 1400", 0)
+    })
+    .expect("non-eve tcp ctl writes stay allowed");
+    tcp_ctl.close();
 }
 
 #[test]

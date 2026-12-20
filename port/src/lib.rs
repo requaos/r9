@@ -39,6 +39,8 @@ pub mod devgpu;
 #[forbid(unsafe_code)] pub mod devvm;
 #[forbid(unsafe_code)]
 pub mod devip;
+#[forbid(unsafe_code)]
+pub mod devperm;
 // Keep the RawWaker bridge outside `devip`'s inherited unsafe-code ban.
 #[path = "devip/waker.rs"]
 pub mod devip_waker;

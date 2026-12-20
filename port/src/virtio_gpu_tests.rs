@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::dat::{ORDWR, OREAD};
+use crate::dat::{ORDWR, OREAD, OWRITE};
 use crate::devdraw::{Framebuffer2D, Rect};
 use crate::devgpu::{
     self, CapsetInfo, GpuBackend, GpuDevice, GpuRect, VIRTIO_GPU_CMD_GET_CAPSET_INFO,
@@ -2097,6 +2097,187 @@ fn a_readback_hands_its_rows_to_the_caller() {
     assert_eq!(shown, None);
     assert_eq!(rows.len(), 8 * 4 * 4);
     assert_eq!(scanout_pixel(&backing, 255, 255), want, "the scanout is not touched");
+}
+
+fn open_node_as<B: GpuBackend>(
+    device: &mut GpuDevice<B>,
+    ctx: u32,
+    node: &[u8],
+    mode: u32,
+    caller: crate::devperm::Caller,
+) -> crate::Result<crate::dat::Chan> {
+    crate::devperm::testing::with(caller, || {
+        let root = device.attach();
+        let dir = device.walk(&root, ctx.to_string().as_bytes())?;
+        let node = device.walk(&dir, node)?;
+        device.open(&node, mode)
+    })
+}
+
+fn open_state_as<B: GpuBackend>(
+    device: &mut GpuDevice<B>,
+    ctx: u32,
+    mode: u32,
+    ext: u16,
+    caller: crate::devperm::Caller,
+) -> crate::Result<crate::dat::Chan> {
+    crate::devperm::testing::with(caller, || {
+        let root = device.attach();
+        let dir = device.walk(&root, ctx.to_string().as_bytes())?;
+        let node = device.walk(&dir, b"state.bin")?;
+        device.open_ext(&node, mode, ext)
+    })
+}
+
+#[test]
+fn gpu_context_owner_isolates_users_noteids_and_pids() {
+    use crate::devperm::testing::caller;
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let backend = aperture_backend(&sim, &aperture);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let owner = caller(b"glenda", false, 101, 11);
+    let sibling = caller(b"glenda", false, 102, 11);
+    let other_group = caller(b"glenda", false, 103, 22);
+    let other_user = caller(b"bob", false, 104, 11);
+    let eve = caller(b"eve", true, 105, 99);
+    let ctx = crate::devperm::testing::with(owner.clone(), || open_context(&mut device));
+
+    for (node, mode) in
+        [(b"ctl".as_slice(), OREAD), (b"cmd", OWRITE), (b"blob", ORDWR), (b"fence", OREAD)]
+    {
+        assert!(open_node_as(&mut device, ctx, node, mode, owner.clone()).is_ok());
+        assert!(
+            open_node_as(&mut device, ctx, node, mode, sibling.clone()).is_ok(),
+            "same noteid sibling may open {}",
+            String::from_utf8_lossy(node)
+        );
+        for denied in [&other_group, &other_user, &eve] {
+            assert_eq!(
+                open_node_as(&mut device, ctx, node, mode, denied.clone()).err(),
+                Some("permission denied"),
+                "{} must be refused for {}",
+                String::from_utf8_lossy(node),
+                String::from_utf8_lossy(&denied.user)
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_state_bin_allows_owner_and_eve_migration_only() {
+    use crate::devperm::testing::caller;
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let backend = aperture_backend(&sim, &aperture);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let owner = caller(b"glenda", false, 201, 31);
+    let other_group = caller(b"glenda", false, 202, 32);
+    let other_user = caller(b"bob", false, 203, 31);
+    let eve = caller(b"eve", true, 204, 77);
+    let ctx = crate::devperm::testing::with(owner.clone(), || open_context(&mut device));
+    device.freeze_context(ctx).expect("freeze");
+
+    let ext = crate::chan::EXT_OBINARY;
+    assert!(open_state_as(&mut device, ctx, OREAD, ext, owner.clone()).is_ok());
+    assert!(open_state_as(&mut device, ctx, OREAD, ext, eve).is_ok());
+    assert_eq!(
+        open_state_as(&mut device, ctx, OREAD, ext, other_group).err(),
+        Some("permission denied")
+    );
+    assert_eq!(
+        open_state_as(&mut device, ctx, OREAD, ext, other_user).err(),
+        Some("permission denied")
+    );
+    assert_eq!(
+        open_state_as(&mut device, ctx, OREAD, 0, owner).err(),
+        Some("devgpu: state.bin requires EXT_OBINARY")
+    );
+}
+
+#[test]
+fn gpu_mapped_blob_len_is_scoped_to_the_owner_process() {
+    use crate::devperm::testing::caller;
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let backend = aperture_backend(&sim, &aperture);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let owner = caller(b"glenda", false, 301, 41);
+    let sibling = caller(b"glenda", false, 302, 41);
+    let other_group = caller(b"glenda", false, 303, 42);
+    let other_user = caller(b"bob", false, 304, 41);
+    let eve = caller(b"eve", true, 305, 99);
+    let ctx = crate::devperm::testing::with(owner.clone(), || open_context(&mut device));
+    let blob = device
+        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
+        .expect("mapped blob");
+    assert_eq!(
+        crate::devperm::testing::with(owner, || device.mapped_blob_len(blob.gpu_res_id)),
+        Some(4096)
+    );
+    assert_eq!(
+        crate::devperm::testing::with(sibling, || device.mapped_blob_len(blob.gpu_res_id)),
+        Some(4096)
+    );
+    for denied in [other_group, other_user, eve] {
+        assert_eq!(
+            crate::devperm::testing::with(denied, || device.mapped_blob_len(blob.gpu_res_id)),
+            None,
+            "another process may not bind or read back this blob"
+        );
+    }
+}
+
+#[test]
+fn gpu_host_blit_refuses_another_contexts_mapped_blob() {
+    use crate::devdraw::{BlitCmd, Point};
+    use crate::devperm::testing::caller;
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let backend = readback_backend(&sim, &aperture, MockDma::new(64, 64), 64, 64);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let owner = caller(b"glenda", false, 401, 51);
+    let sibling = caller(b"glenda", false, 402, 51);
+    let other_group = caller(b"glenda", false, 403, 52);
+    let other_user = caller(b"bob", false, 404, 51);
+    let eve = caller(b"eve", true, 405, 99);
+    let ctx = crate::devperm::testing::with(owner.clone(), || open_context(&mut device));
+    let blob = device
+        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
+        .expect("mapped blob");
+    device.blob_store(ctx, blob.gpu_res_id, 0, &readback_image(64)).expect("store");
+    let cmd = BlitCmd {
+        src_res: blob.gpu_res_id,
+        dst_res: 0,
+        src_rect: Rect::from_coords(0, 0, 8, 4),
+        dst_point: Point::new(0, 0),
+        src_stride: 64,
+        src_origin: Point::new(0, 0),
+    };
+    let mut rows = Vec::new();
+    crate::devperm::testing::with(owner, || {
+        crate::devgpu::host_blit_for_test(&mut device, &cmd, &mut rows)
+    })
+    .expect("the owner reads its blob");
+    assert_eq!(rows.len(), 8 * 4 * 4);
+    let mut sibling_rows = Vec::new();
+    crate::devperm::testing::with(sibling, || {
+        crate::devgpu::host_blit_for_test(&mut device, &cmd, &mut sibling_rows)
+    })
+    .expect("a same-noteid sibling reads the shared context");
+    assert_eq!(sibling_rows, rows);
+    for denied in [other_group, other_user, eve] {
+        let mut denied_rows = Vec::new();
+        assert_eq!(
+            crate::devperm::testing::with(denied, || {
+                crate::devgpu::host_blit_for_test(&mut device, &cmd, &mut denied_rows)
+            })
+            .err(),
+            Some("devgpu: the drawn image is not a mapped blob"),
+            "another process may not read back this blob"
+        );
+        assert!(denied_rows.is_empty());
+    }
 }
 
 /// Clipped at the scanout's edge, the readback keeps the rectangle's

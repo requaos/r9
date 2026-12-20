@@ -177,6 +177,16 @@ fn note_group_hooks() -> Result<NoteGroupHooks> {
     (*NOTE_GROUP_HOOKS.lock(&node)).ok_or("devproc: note group hooks not registered")
 }
 
+/// The calling process's note group, when the arch hooks are installed.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn current_noteid() -> Option<u64> {
+    let hooks = {
+        let node = LockNode::new();
+        (*NOTE_GROUP_HOOKS.lock(&node))?
+    };
+    (hooks.noteid)((hooks.current)()).ok()
+}
+
 /// The donor's `nonone`: user `none` may touch only its own process,
 /// unless it is the hostowner.  Host tests without user hooks are not none.
 fn nonone(hooks: &NoteGroupHooks, pid: u64) -> Result<()> {

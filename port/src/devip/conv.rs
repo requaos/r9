@@ -220,6 +220,8 @@ pub(crate) struct Conv {
     /// donor's ipwstat could change it — wstat is loud-None this era,
     /// so the field is a constant surface).
     pub(crate) perm: u32,
+    /// The conv's owner; `None` while idle (`"network"`).
+    pub(crate) owner: Option<crate::devperm::OwnerMeta>,
     /// 16-byte IPv6-form addresses (v4 mapped under v4prefix).
     pub(crate) laddr: [u8; 16],
     pub(crate) raddr: [u8; 16],
@@ -295,6 +297,7 @@ impl Conv {
             inuse: 0,
             state: ConvState::Idle,
             perm: 0o660,
+            owner: None,
             laddr: [0; 16],
             raddr: [0; 16],
             lport: 0,
@@ -403,6 +406,7 @@ pub(crate) static TABLES: Lock<ConvTables> = Lock::new("devipconv", ConvTables::
 /// An in-use slot is never handed out. Returns the conv id;
 /// the caller (devip::open) rewrites the chan's qid to QID(p, id, Qctl).
 pub(crate) fn conv_alloc(p: Proto) -> Result<usize> {
+    let caller = crate::devperm::Caller::current();
     let mut gc_wakes: Vec<u64> = Vec::new();
     let r = {
         let node = LockNode::new();
@@ -418,7 +422,14 @@ pub(crate) fn conv_alloc(p: Proto) -> Result<usize> {
                 alloc = first_free(&mut t, p);
             }
         }
-        alloc.ok_or("no free devices")
+        match alloc {
+            Some(id) => {
+                t.table_mut(p)[id].owner =
+                    Some(crate::devperm::OwnerMeta::from_caller(&caller, 0o660));
+                Ok(id)
+            }
+            None => Err("no free devices"),
+        }
     };
     // The gc's woken waiters — AFTER the table guard drops (the
     // wake-after-drop discipline).
@@ -486,10 +497,12 @@ pub(crate) fn fs_new_call(
         }
         free?
     };
+    let owner = t.table(p)[announcer].owner.clone();
     {
         let c = &mut t.table_mut(p)[id];
         c.reset();
         c.allocated = true;
+        c.owner = owner;
         c.raddr = raddr;
         c.rport = rport;
         c.laddr = laddr;
@@ -531,9 +544,11 @@ pub(crate) fn fs_new_call_tcp(
     {
         // The accepted socket stays in the announcer's `SocketSet`.
         let sel = t.table(Proto::Tcp)[announcer].sel;
+        let owner = t.table(Proto::Tcp)[announcer].owner.clone();
         let c = &mut t.table_mut(Proto::Tcp)[id];
         c.reset();
         c.allocated = true;
+        c.owner = owner;
         c.raddr = raddr;
         c.rport = rport;
         c.laddr = laddr;
@@ -552,7 +567,8 @@ pub(crate) fn fs_new_call_tcp(
 /// allocated check — the slot persists and inuse 0→1 revives it).
 /// Enodev-shaped when the slot was never clone-allocated (unreachable
 /// via walk; defensive).
-pub(crate) fn conv_open(p: Proto, id: usize) -> Result<()> {
+pub(crate) fn conv_open(p: Proto, id: usize, mode: u32) -> Result<()> {
+    let caller = crate::devperm::Caller::current();
     let node = LockNode::new();
     let mut t = TABLES.lock(&node);
     let table = t.table_mut(p);
@@ -562,7 +578,13 @@ pub(crate) fn conv_open(p: Proto, id: usize) -> Result<()> {
     if table[id].inuse == 0 {
         table[id].reset();
         table[id].allocated = true;
+        table[id].owner = Some(crate::devperm::OwnerMeta::from_caller(&caller, 0o660));
     } else {
+        if let Some(owner) = &table[id].owner {
+            crate::devperm::check_open(&caller, owner, mode, false)?;
+        } else if !caller.is_single_user() {
+            return Err("permission denied");
+        }
         table[id].inuse += 1;
     }
     Ok(())

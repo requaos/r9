@@ -1593,6 +1593,7 @@ impl GpuCtxMigTracker {
 struct Context {
     id: u32,
     refs: usize,
+    owner: crate::devperm::OwnerMeta,
     resources: BTreeMap<u32, BlobInfo>,
     pending: Vec<u8>,
     next_fence: u64,
@@ -1604,10 +1605,11 @@ struct Context {
 }
 
 impl Context {
-    fn new(id: u32, negotiated_features: u64) -> Self {
+    fn new(id: u32, negotiated_features: u64, owner: crate::devperm::OwnerMeta) -> Self {
         Self {
             id,
             refs: 1,
+            owner,
             resources: BTreeMap::new(),
             pending: Vec::new(),
             next_fence: 1,
@@ -1746,12 +1748,28 @@ impl<B: GpuBackend> GpuDevice<B> {
         &mut self.backend
     }
 
-    /// The size of the mapped blob `resource_id`, whichever context owns
-    /// it: devdraw's hook knows a drawn image only by its resource.
+    /// The size of the mapped blob `resource_id` when the caller may use
+    /// its owning context: devdraw's hook knows a drawn image only by its
+    /// resource, never by a context the caller does not own.
     pub fn mapped_blob_len(&self, resource_id: u32) -> Option<u64> {
-        self.contexts.values().find_map(|ctx| {
-            ctx.resources.get(&resource_id).filter(|blob| blob.map.is_some()).map(|blob| blob.size)
-        })
+        self.mapped_blob_len_for(&crate::devperm::Caller::current(), resource_id)
+    }
+
+    fn mapped_blob_len_for(
+        &self,
+        caller: &crate::devperm::Caller,
+        resource_id: u32,
+    ) -> Option<u64> {
+        for ctx in self.contexts.values() {
+            let Some(blob) = ctx.resources.get(&resource_id) else { continue };
+            if blob.map.is_none() {
+                continue;
+            }
+            if crate::devperm::check_open(caller, &ctx.owner, OREAD, false).is_ok() {
+                return Some(blob.size);
+            }
+        }
+        None
     }
 
     // -- tree ---------------------------------------------------------------
@@ -1829,11 +1847,13 @@ impl<B: GpuBackend> GpuDevice<B> {
                 Err("devgpu: directory is read-only")
             };
         }
+        let caller = crate::devperm::Caller::current();
         if node == NODE_CLONE {
             if access != OREAD && access != ORDWR {
                 return Err("devgpu: clone opens OREAD or ORDWR");
             }
-            let ctx_id = self.alloc_context()?;
+            let owner = crate::devperm::OwnerMeta::from_caller(&caller, 0o660);
+            let ctx_id = self.alloc_context(owner)?;
             if self.venus {
                 let packet = encode_ctx_create(ctx_id, "r9-venus", VIRTIO_GPU_CAPSET_VENUS)?;
                 if let Err(e) = self.backend.submit_control(&packet) {
@@ -1847,13 +1867,24 @@ impl<B: GpuBackend> GpuDevice<B> {
             return Ok(nc);
         }
         let ctx_id = qid_ctx(c.qid.path);
-        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+        let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
         };
         match node {
-            NODE_CMD if access == OWRITE || access == ORDWR => {}
-            NODE_BLOB | NODE_FENCE | NODE_CTL if access == OREAD || access == ORDWR => {}
+            NODE_CMD => {
+                crate::devperm::check_open(&caller, &ctx.owner, mode, false)?;
+                if access != OWRITE && access != ORDWR {
+                    return Err("devgpu: cmd opens OWRITE or ORDWR");
+                }
+            }
+            NODE_BLOB | NODE_FENCE | NODE_CTL => {
+                crate::devperm::check_open(&caller, &ctx.owner, mode, false)?;
+                if access != OREAD && access != ORDWR {
+                    return Err("devgpu: file opens OREAD or ORDWR");
+                }
+            }
             NODE_STATE_BIN => {
+                crate::devperm::check_open(&caller, &ctx.owner, mode, true)?;
                 if ext & EXT_OBINARY == 0 {
                     return Err("devgpu: state.bin requires EXT_OBINARY");
                 }
@@ -1864,19 +1895,17 @@ impl<B: GpuBackend> GpuDevice<B> {
                     return Err("devgpu: state.bin requires a frozen context");
                 }
             }
-            NODE_CMD => return Err("devgpu: cmd opens OWRITE or ORDWR"),
-            NODE_BLOB | NODE_FENCE | NODE_CTL => {
-                return Err("devgpu: file opens OREAD or ORDWR");
-            }
             _ => return Err("devgpu: not a file"),
         }
-        ctx.refs += 1;
+        if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+            ctx.refs += 1;
+        }
         let mut nc = c.dup();
         nc.mode = mode;
         Ok(nc)
     }
 
-    fn alloc_context(&mut self) -> Result<u32> {
+    fn alloc_context(&mut self, owner: crate::devperm::OwnerMeta) -> Result<u32> {
         if self.contexts.len() >= MAX_CONTEXTS {
             return Err("devgpu: too many contexts");
         }
@@ -1885,7 +1914,7 @@ impl<B: GpuBackend> GpuDevice<B> {
             return Err("devgpu: context id space exhausted");
         }
         self.next_ctx_id += 1;
-        self.contexts.insert(id, Context::new(id, self.features.raw()));
+        self.contexts.insert(id, Context::new(id, self.features.raw(), owner));
         Ok(id)
     }
 
@@ -3286,52 +3315,70 @@ fn scanout_hook(
 /// same ones now — for the rectangle.
 struct LiveHostBlit;
 
+fn host_blit_inner<B: GpuBackend>(
+    device: &mut GpuDevice<B>,
+    caller: &crate::devperm::Caller,
+    cmd: &crate::devdraw::BlitCmd,
+    rows: &mut alloc::vec::Vec<u8>,
+) -> Result<()> {
+    // The clipped rectangle, in the image's own coordinates.
+    let inside = |at: i32, origin: i32| {
+        u32::try_from(i64::from(at) - i64::from(origin))
+            .map_err(|_| "devgpu: the rectangle is outside the image")
+    };
+    let src = GpuRect::new(
+        inside(cmd.src_rect.min.x, cmd.src_origin.x)?,
+        inside(cmd.src_rect.min.y, cmd.src_origin.y)?,
+        cmd.src_rect.dx().unsigned_abs(),
+        cmd.src_rect.dy().unsigned_abs(),
+    );
+    // A destination that is a host resource is a place in the scanout.
+    let (dst_x, dst_y) = match cmd.dst_res {
+        0 => (0, 0),
+        _ => {
+            let dst = |at: i32| {
+                u32::try_from(at).map_err(|_| "devgpu: the destination is outside the scanout")
+            };
+            (dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?)
+        }
+    };
+    if cmd.dst_res != 0 && device.backend().scanout_resource() != Some(cmd.dst_res) {
+        return Err("devgpu: the readback's destination is the scanout resource");
+    }
+    let Some(blob_len) = device.mapped_blob_len_for(caller, cmd.src_res) else {
+        return Err("devgpu: the drawn image is not a mapped blob");
+    };
+    readback_rows(
+        device.backend_mut(),
+        cmd.src_res,
+        src,
+        cmd.src_stride,
+        dst_x,
+        dst_y,
+        blob_len,
+        Some(rows),
+    )
+    .map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) fn host_blit_for_test<B: GpuBackend>(
+    device: &mut GpuDevice<B>,
+    cmd: &crate::devdraw::BlitCmd,
+    rows: &mut alloc::vec::Vec<u8>,
+) -> Result<()> {
+    let caller = crate::devperm::Caller::current();
+    host_blit_inner(device, &caller, cmd, rows)
+}
+
 impl crate::devdraw::HostBlit for LiveHostBlit {
     fn blit(
         &mut self,
         cmd: &crate::devdraw::BlitCmd,
         rows: &mut alloc::vec::Vec<u8>,
     ) -> Result<()> {
-        // The clipped rectangle, in the image's own coordinates.
-        let inside = |at: i32, origin: i32| {
-            u32::try_from(i64::from(at) - i64::from(origin))
-                .map_err(|_| "devgpu: the rectangle is outside the image")
-        };
-        let src = GpuRect::new(
-            inside(cmd.src_rect.min.x, cmd.src_origin.x)?,
-            inside(cmd.src_rect.min.y, cmd.src_origin.y)?,
-            cmd.src_rect.dx().unsigned_abs(),
-            cmd.src_rect.dy().unsigned_abs(),
-        );
-        // A destination that is a host resource is a place in the scanout.
-        let (dst_x, dst_y) = match cmd.dst_res {
-            0 => (0, 0),
-            _ => {
-                let dst = |at: i32| {
-                    u32::try_from(at).map_err(|_| "devgpu: the destination is outside the scanout")
-                };
-                (dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?)
-            }
-        };
-        live_device(|device| {
-            if cmd.dst_res != 0 && device.backend().scanout_resource() != Some(cmd.dst_res) {
-                return Err("devgpu: the readback's destination is the scanout resource");
-            }
-            let Some(blob_len) = device.mapped_blob_len(cmd.src_res) else {
-                return Err("devgpu: the drawn image is not a mapped blob");
-            };
-            readback_rows(
-                device.backend_mut(),
-                cmd.src_res,
-                src,
-                cmd.src_stride,
-                dst_x,
-                dst_y,
-                blob_len,
-                Some(rows),
-            )
-            .map(|_| ())
-        })
+        let caller = crate::devperm::Caller::current();
+        live_device(|device| host_blit_inner(device, &caller, cmd, rows))
     }
 
     fn blob_len(&self, res: u32) -> Option<u64> {
