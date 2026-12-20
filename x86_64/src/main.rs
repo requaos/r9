@@ -487,7 +487,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     // proc runs.  The publish-once cells main() wrote are all live;
     // the prologue's port hooks publish before the driver's first pick
     // (the enqueue/IPI pairing orders them).
-    #[cfg(all(dev_exec, dev_churn, not(dev_bootchain)))]
+    #[cfg(all(dev_exec, dev_churn, not(dev_bootchain), not(test)))]
     start_aps_and_self_check();
     #[cfg(all(dev_exec, dev_churn, not(dev_bootchain)))]
     platform::q35::churngate::bootstrap_and_run(facts);
@@ -1176,7 +1176,8 @@ fn exec_bootstrap(facts: &mb2::Facts) -> ! {
     // LAPIC 0xF0 shootdown self-check still lands before userland: pid
     // 1 has never run when it fires.  IRQs stay masked through this —
     // start_one_ap's online poll is TSC-paced, built for the masked
-    // dev_exec tail.
+    // dev_exec tail.  (The self-check is not built into a test binary.)
+    #[cfg(not(test))]
     start_aps_and_self_check();
     let frame_ptr = proc.frame;
     // SAFETY: frame_ptr names the seeded forkret frame on the proc's

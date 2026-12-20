@@ -28,8 +28,9 @@ const WAIT_TICKS: u64 = 3000;
 /// boot-context holder spins forever (the "no console on the hot path"
 /// discipline's mirror side: a post-sti boot-context printer must
 /// mask).  The window is microseconds (the emulated 16550 accepts
-/// bytes immediately).
-#[cfg(dev_ether)]
+/// bytes immediately).  The non-exec network profile's alone: under
+/// dev_exec there is no `cpu::sti` (the tick owns IF from the handoff on).
+#[cfg(all(dev_ether, not(dev_exec)))]
 macro_rules! masked_println {
     ($($arg:tt)*) => {{
         crate::cpu::cli();
@@ -127,8 +128,9 @@ fn reconcile_txbulk(base: &Stats, now: &Stats, n: u32) -> Result<u32, &'static s
 /// The trigger entry: run both stages from boot context after sti.  A
 /// driver that never published (or any failure) prints loudly and
 /// returns — boot continues to the idle loop; the gate reds on the
-/// missing markers (fail-closed, T-13-12).
-#[cfg(dev_ether)]
+/// missing markers (fail-closed, T-13-12).  The non-exec network
+/// profile's: it masks and unmasks interrupts itself.
+#[cfg(all(dev_ether, not(dev_exec)))]
 pub fn run() {
     let ops = match port::devether::driver_ops() {
         Ok(ops) => ops,
@@ -235,7 +237,7 @@ pub fn run() {
 /// show `n` entries past `base` AND the IRQ drain to have caught up.
 /// Bounded by WAIT_TICKS — false means the budget expired (a FAIL at
 /// the caller, never a hang).
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, not(dev_exec)))]
 fn wait_rx_retired(ops: &port::devether::EtherDriverOps, base: u16, n: u32) -> bool {
     let start = timer::ticks();
     loop {
@@ -255,7 +257,7 @@ fn wait_rx_retired(ops: &port::devether::EtherDriverOps, base: u16, n: u32) -> b
 /// The TX drain wait: `n` used entries past `base` with the driver's
 /// drain position caught up (tx_next_slot frees slots only on the
 /// drain, so backpressure waits ride this too).
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, not(dev_exec)))]
 fn wait_tx_retired(ops: &port::devether::EtherDriverOps, base: u16, n: u32) -> bool {
     let start = timer::ticks();
     loop {
@@ -273,7 +275,7 @@ fn wait_tx_retired(ops: &port::devether::EtherDriverOps, base: u16, n: u32) -> b
 
 /// The per-queue line in the driver's ifstats file shape — the audit
 /// trail every gate log carries next to the stage markers.
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, not(dev_exec)))]
 fn print_ifstats(s: &Stats) {
     for (q, t) in s.iter().enumerate() {
         masked_println!(
