@@ -1054,10 +1054,38 @@ pub fn run_genesis(
 
 // ---- live install wiring ----
 
-/// Live-install genesis helper: reads `/dev/platformseed` (or the boot
-/// passphrase on the console), seals the vaults with production KDF
-/// parameters and signs the domain CRL at `crl_seq = 1`.  Called by
-/// `install` after the generation is staged and before the pointer moves.
+/// Whether `install` on `root` should run key genesis.  Only the live root
+/// carries the devices and vault; an authority node always runs genesis
+/// (scenario 1A/1B), while a join node runs it only when enrollment material
+/// is configured: token-file with tokenFile, offline-bundle with bundleFile,
+/// or interactive-sas with a non-empty R9_JOIN_SAS.  A test-domain join
+/// config with none of those installs gen-0001 without genesis.
+pub fn install_genesis_requested(spec: &NodeSpec, root: &Path, join_sas: Option<&str>) -> bool {
+    if root != Path::new("/") {
+        return false;
+    }
+    if spec.authority.enable {
+        return true;
+    }
+    if !spec.join.enable {
+        return false;
+    }
+    match spec.join.enrollment_method {
+        EnrollmentMethod::TokenFile => {
+            spec.join.token_file.as_deref().is_some_and(|path| !path.is_empty())
+        }
+        EnrollmentMethod::OfflineBundle => {
+            spec.join.bundle_file.as_deref().is_some_and(|path| !path.is_empty())
+        }
+        EnrollmentMethod::InteractiveSas => join_sas.is_some_and(|sas| !sas.is_empty()),
+    }
+}
+
+/// Live-install genesis helper: reads `/dev/platformseed` (falling back to
+/// `#c/platformseed` on the live root) or the boot passphrase on the
+/// console, seals the vaults with production KDF parameters and signs the
+/// domain CRL at `crl_seq = 1`.  Called by `install` after the generation is
+/// staged and before the pointer moves.
 pub fn genesis_on_install(
     spec: &NodeSpec,
     config_path: &str,
@@ -1065,8 +1093,7 @@ pub fn genesis_on_install(
     entropy: &mut dyn EntropySource,
 ) -> Result<GenesisReport, String> {
     let paths = GenesisPaths::for_root(root);
-    let seed_path = paths.resolve("/dev/platformseed");
-    let platform_seed = fs::read(&seed_path).ok().filter(|b| b.len() == 32);
+    let platform_seed = crate::nvram::read_platform_seed_for_root(root);
     let make_inputs = || -> Result<GenesisInputs, String> {
         if spec.authority.enable && spec.authority.mode == AuthorityMode::CompanySeed {
             let seed = platform_seed
@@ -1077,12 +1104,12 @@ pub fn genesis_on_install(
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(String::into_bytes)
-                .unwrap_or_else(|| seed.clone());
+                .unwrap_or_else(|| seed.to_vec());
             let recovery = std::env::var("R9_RECOVERY_PASSPHRASE")
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(String::into_bytes)
-                .unwrap_or_else(|| seed.clone());
+                .unwrap_or_else(|| seed.to_vec());
             Ok(GenesisInputs {
                 primary: PrimarySecret::PlatformSeed(primary_seed),
                 operator: Some(operator),
@@ -1096,7 +1123,7 @@ pub fn genesis_on_install(
                 .ok_or("join genesis requires a 32-byte /dev/platformseed")?;
             let mut primary_seed = [0u8; 32];
             primary_seed.copy_from_slice(&seed);
-            let sas = std::env::var("R9_JOIN_SAS").ok();
+            let sas = std::env::var("R9_JOIN_SAS").ok().filter(|s| !s.is_empty());
             Ok(GenesisInputs {
                 primary: PrimarySecret::PlatformSeed(primary_seed),
                 operator: None,

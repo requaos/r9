@@ -11,13 +11,15 @@ use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
 use r9_nixcfg::{MemoryLoader, evaluate_node_config};
 use r9_nixcfg::schema::UnlockPolicy;
 use r9_rebuild::bootstrap::{
-    EnrollClaim, GenesisInputs, GenesisPaths, PrimarySecret, interactive_sas, run_genesis,
-    unseal_recovery_bundle,
+    EnrollClaim, GenesisInputs, GenesisPaths, PrimarySecret, install_genesis_requested,
+    interactive_sas, run_genesis, unseal_recovery_bundle,
 };
 use r9_rebuild::nvram::{
     DeterministicEntropy, KdfParams, VaultKind, commit_vault_record, harden_process_memory_at,
-    inject_into_factotum, prompt_console_passphrase_io, read_boot_unlock_secret_from,
-    read_latest_vault_record_with_params, unlock_nvram_into_factotum_at,
+    inject_into_factotum, platform_seed_candidates, prompt_console_passphrase_io,
+    read_boot_unlock_secret_from, read_latest_vault_record_with_params,
+    read_platform_seed_for_root, read_platform_seed_from_candidates,
+    unlock_nvram_into_factotum_at,
 };
 use r9_rebuild::supervisor::{SupervisorLink, send_term_note};
 use r9_rebuild::{CliCommand, DEFAULT_CONFIG, arch_from_cputype, parse_cli, probe_local_arch};
@@ -146,6 +148,96 @@ fn console_passphrase_reads_raw_without_echo_and_restores_cooked() {
     assert_eq!(output, b"\n");
     assert_eq!(fs::read(&consctl).unwrap(), b"rawonrawoff");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn platform_seed_candidates_resolve_host_root_and_live_devcons_fallback() {
+    let dir = temp_dir("seedcandidates");
+    assert_eq!(
+        platform_seed_candidates(&dir),
+        vec![format!("{}/dev/platformseed", dir.display())]
+    );
+    assert_eq!(
+        platform_seed_candidates(Path::new("/")),
+        vec!["/dev/platformseed".to_owned(), "#c/platformseed".to_owned()]
+    );
+
+    let short = dir.join("short");
+    fs::write(&short, [0x11u8; 16]).unwrap();
+    let valid = dir.join("platformseed");
+    fs::write(&valid, [0x5au8; 32]).unwrap();
+    let candidates = vec![short.to_string_lossy().into_owned(), valid.to_string_lossy().into_owned()];
+    assert_eq!(read_platform_seed_from_candidates(&candidates), Some([0x5au8; 32]));
+    assert_eq!(read_platform_seed_from_candidates(&[short.to_string_lossy().into_owned()]), None);
+    assert_eq!(read_platform_seed_from_candidates(&[]), None);
+
+    fs::create_dir_all(dir.join("dev")).unwrap();
+    fs::write(dir.join("dev/platformseed"), [0x33u8; 32]).unwrap();
+    assert_eq!(read_platform_seed_for_root(&dir), Some([0x33u8; 32]));
+
+    let empty = temp_dir("seedempty");
+    assert_eq!(read_platform_seed_for_root(&empty), None);
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&empty).unwrap();
+}
+
+const JOIN_ROOT_CA: &str = "8f1c4d902b7e61a3c5d8091f2a4b6c8d0e1f2a4b6c8d0e1f2a3b4c5d6e7f8091";
+
+fn join_config(join_attrs: &str) -> String {
+    format!(
+        r#"{{ ... }}:
+        {{
+          networking = {{ sysname = "desktop"; domain = "glenda.r9"; }};
+          mesh.join = {{
+            enable = true;
+            {join_attrs}
+          }};
+          system.stateVersion = "2026.12";
+        }}"#
+    )
+}
+
+#[test]
+fn install_genesis_runs_for_authority_and_only_configured_joins_on_live_root() {
+    let desktop_like = evaluate(&join_config(&format!(r#"rootCaPub = "{JOIN_ROOT_CA}";"#)));
+    assert!(!install_genesis_requested(&desktop_like.spec, Path::new("/"), None));
+    assert!(!install_genesis_requested(&desktop_like.spec, Path::new("/"), Some("")));
+    assert!(install_genesis_requested(&desktop_like.spec, Path::new("/"), Some("deadbeef")));
+    assert!(!install_genesis_requested(
+        &desktop_like.spec,
+        Path::new("/tmp/r9-rebuild-desktop-root"),
+        Some("deadbeef")
+    ));
+
+    let token = evaluate(&join_config(&format!(
+        r#"rootCaPub = "{JOIN_ROOT_CA}";
+            enrollmentMethod = "token-file";
+            tokenFile = "/cfg/r9/enroll.r9tok";"#
+    )));
+    assert!(install_genesis_requested(&token.spec, Path::new("/"), None));
+    let mut missing_token = token.spec.clone();
+    missing_token.join.token_file = None;
+    assert!(!install_genesis_requested(&missing_token, Path::new("/"), None));
+
+    let bundle = evaluate(&join_config(&format!(
+        r#"rootCaPub = "{JOIN_ROOT_CA}";
+            enrollmentMethod = "offline-bundle";
+            bundleFile = "/cfg/r9/approved.r9join";"#
+    )));
+    assert!(install_genesis_requested(&bundle.spec, Path::new("/"), None));
+    let no_bundle = evaluate(&join_config(&format!(
+        r#"rootCaPub = "{JOIN_ROOT_CA}";
+            enrollmentMethod = "offline-bundle";"#
+    )));
+    assert!(!install_genesis_requested(&no_bundle.spec, Path::new("/"), None));
+
+    let authority = evaluate(&config_1b("/dev/sdC0/r9nvram"));
+    assert!(install_genesis_requested(&authority.spec, Path::new("/"), None));
+    assert!(!install_genesis_requested(
+        &authority.spec,
+        Path::new("/tmp/r9-rebuild-authority-root"),
+        None
+    ));
 }
 
 #[test]

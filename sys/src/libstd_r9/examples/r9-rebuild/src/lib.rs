@@ -639,9 +639,11 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
             let compiled =
                 root.write_generation(&evaluated, true, generations).map_err(|e| e.to_string())?;
             bound_check(&compiled)?;
-            if root.root() == std::path::Path::new("/")
-                && (evaluated.spec.authority.enable || evaluated.spec.join.enable)
-            {
+            if bootstrap::install_genesis_requested(
+                &evaluated.spec,
+                root.root(),
+                std::env::var("R9_JOIN_SAS").ok().as_deref(),
+            ) {
                 let mut entropy = DevRandomEntropy;
                 if let Err(error) = bootstrap::genesis_on_install(
                     &evaluated.spec,

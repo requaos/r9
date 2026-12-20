@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use crypto::kdf::{hkdf_expand, hkdf_extract};
 use crypto::key::{Key, KeyCapability, ReadWrite, derive_labelled};
@@ -1099,9 +1100,48 @@ pub fn read_platform_seed_from(path: &str) -> Result<Zeroizing<Vec<u8>>, String>
     Ok(Zeroizing::new(seed))
 }
 
+/// Candidate paths for the hardware platform seed under `root`: host test
+/// roots read `<root>/dev/platformseed`; the live root tries
+/// `/dev/platformseed` and then `#c/platformseed` (visible before init
+/// newns when a root-disk `/dev` shadows the boot device bind).
+pub fn platform_seed_candidates(root: &Path) -> Vec<String> {
+    if root == Path::new("/") {
+        vec!["/dev/platformseed".to_owned(), "#c/platformseed".to_owned()]
+    } else {
+        vec![root.join("dev/platformseed").to_string_lossy().into_owned()]
+    }
+}
+
+/// Reads a 32-byte platform seed from the first candidate that yields exactly
+/// 32 bytes.
+pub fn read_platform_seed_from_candidates(candidates: &[String]) -> Option<[u8; 32]> {
+    for candidate in candidates {
+        let Ok(seed) = std::fs::read(candidate) else { continue };
+        if seed.len() != 32 {
+            continue;
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&seed);
+        return Some(out);
+    }
+    None
+}
+
+/// Reads the 32-byte platform seed for `root`, applying the live-root
+/// `/dev/platformseed` -> `#c/platformseed` fallback.
+pub fn read_platform_seed_for_root(root: &Path) -> Option<[u8; 32]> {
+    read_platform_seed_from_candidates(&platform_seed_candidates(root))
+}
+
 /// The boot unlock secret under `policy`: the hardware platform seed for
 /// `platform-seed`, the console passphrase otherwise.
 pub fn read_boot_unlock_secret(policy: UnlockPolicy) -> Result<Zeroizing<Vec<u8>>, String> {
+    if policy == UnlockPolicy::PlatformSeed {
+        let candidates = platform_seed_candidates(Path::new("/"));
+        return read_platform_seed_from_candidates(&candidates)
+            .map(|seed| Zeroizing::new(seed.to_vec()))
+            .ok_or_else(|| format!("{}: expected a 32-byte platform seed", candidates.join(" or ")));
+    }
     read_boot_unlock_secret_from(policy, "/dev/platformseed", || {
         prompt_console_passphrase("r9nvram Boot Passphrase: ").map(|p| p.to_vec())
     })
