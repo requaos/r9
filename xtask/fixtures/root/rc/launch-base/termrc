@@ -1,11 +1,17 @@
 #!/bin/rc
-# termrc of the launch base (LB-1): the activation, then the shell.
+# termrc of the launch base (LB-1/LB-2): factotum, optional r9-cc, activation,
+# then the shell.
 #
 # init's first rc round dots this file from a child that shares init's
 # name space and environment group — the group of every rc that follows
 # — so the binds the activation makes and the `svc` files it applies
 # are every later shell's.  (Nothing bound before init's newns survives
 # it, which is why /rc/bin/r9-bootstrap only installs and execs init.)
+#
+# /bin/factotum runs before the unsealing: boot-activate fed into
+# /mnt/factotum/ctl needs the mounted authentication agent.  r9-cc is the
+# out-of-band cluster responder when the virtio console port is present;
+# services.ccAgent's generated unit is the configured form of the same daemon.
 #
 # What the system does beyond this file is its configuration's: the
 # hooks it declares and its units, run by `r9-rebuild boot-activate`,
@@ -14,6 +20,11 @@
 # `r9-system: ready`/`FAIL` verdict (or its timeout) before the shell is
 # exec'd, so the generation's binaries are bound first.  A root with no
 # generation — no /cfg/r9/current — gets the shell alone.
+
+/bin/factotum
+if(/bin/test -e /dev/virtio-ports/cc){
+	/bin/r9-cc /dev/virtio-ports/cc >/sys/log/r9-cc >[2=1] &
+}
 
 r9_activate
 

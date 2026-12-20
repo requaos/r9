@@ -947,3 +947,26 @@ fn genesis_join_token_file_claims_csr_verifies_r9eb1_and_unlinks_token() {
     assert!(text.contains(&format!("node={}", hex(&edge_node_id))));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn launch_base_rc_starts_factotum_and_optional_r9_cc_before_activation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).unwrap();
+    let termrc = fs::read_to_string(root.join("xtask/fixtures/root/rc/launch-base/termrc")).unwrap();
+    let cpurc = fs::read_to_string(root.join("xtask/fixtures/root/rc/launch-base/cpurc")).unwrap();
+    for (name, text) in [("termrc", &termrc), ("cpurc", &cpurc)] {
+        let factotum = text.find("/bin/factotum").unwrap_or_else(|| panic!("{name}: /bin/factotum"));
+        let cc = text.find("/bin/r9-cc /dev/virtio-ports/cc").unwrap_or_else(|| panic!("{name}: r9-cc"));
+        let device = text.find("/dev/virtio-ports/cc").unwrap();
+        assert!(device <= cc, "{name}: r9-cc names the virtio port");
+        let activation = text
+            .find("r9_activate")
+            .or_else(|| text.find("/bin/r9-rebuild boot-activate"))
+            .unwrap_or_else(|| panic!("{name}: activation"));
+        assert!(factotum < activation, "{name}: factotum runs before the unsealing/activation");
+        assert!(cc < activation, "{name}: r9-cc is started before activation");
+    }
+    assert!(termrc.contains("r9_activate"), "termrc keeps the shared prologue");
+    assert!(!termrc.contains("/bin/r9-rebuild boot-activate"), "only r9_activate starts boot-activate");
+    assert!(termrc.trim_end().ends_with("exec rc -i"), "termrc ends in rc -i");
+    assert!(cpurc.contains("r9_activate"), "cpurc uses the shared prologue too");
+}
