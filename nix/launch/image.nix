@@ -694,8 +694,49 @@ EOF
       test -x "stage/${ai.objtype}/init"
       test -x "stage/${ai.objtype}/bin/r9-rebuild"
       test -x stage/rc/bin/r9-bootstrap
+      cmp stage/rc/bin/termrc \
+        ${root + "/xtask/fixtures/root/rc/launch-base/termrc"}
+      cmp stage/rc/bin/cpurc \
+        ${root + "/xtask/fixtures/root/rc/launch-base/cpurc"}
       ${pkgs.gnugrep}/bin/grep -q 'r9-rebuild boot-activate' \
         stage/rc/bin/termrc
+      ${pkgs.gnugrep}/bin/grep -q 'exec rc -i' stage/rc/bin/termrc
+      touch $out
+    '';
+
+  # desktop-base stages its own session termrc (xtask/fixtures/desktop/termrc);
+  # the launch-base overlay must not clobber it.
+  mkDesktopTermrcPin = { arch, kernelProfile }:
+    let
+      args = {
+        configuration = singleConfig;
+        inherit arch kernelProfile;
+        baseManifest = "desktop-base";
+      };
+      parts = mkParts args;
+      ai = parts.ai;
+    in
+    pkgs.runCommand "r9-image-pin-desktop-termrc-${ai.nixArch}" {
+      nativeBuildInputs = [
+        pkgs.bash pkgs.coreutils pkgs.gnutar pkgs.gnugrep pkgs.diffutils
+      ];
+    } ''
+      set -euo pipefail
+      mkdir stage
+      ${pkgs.gnutar}/bin/tar -xpf ${parts.stage}/stage.tar -C stage
+      test -f stage/rc/bin/termrc
+      test -f stage/rc/bin/cpurc
+      cmp stage/rc/bin/termrc ${root + "/xtask/fixtures/desktop/termrc"}
+      cmp stage/rc/bin/cpurc \
+        ${root + "/xtask/fixtures/root/rc/launch-base/cpurc"}
+      ${pkgs.gnugrep}/bin/grep -q 'fbcons' stage/rc/bin/termrc
+      ${pkgs.gnugrep}/bin/grep -q 'exec rio' stage/rc/bin/termrc
+      ! ${pkgs.gnugrep}/bin/grep -q 'exec rc -i' stage/rc/bin/termrc
+      test -x stage/rc/bin/termrc
+      test -x stage/rc/bin/cpurc
+      test -x stage/rc/bin/r9-bootstrap
+      test -f stage/adm/users
+      test -x stage/${ai.objtype}/bin/r9-rebuild
       touch $out
     '';
 
@@ -739,6 +780,8 @@ in
       mkSinglePackagePin { arch = "x86_64"; kernelProfile = "q35"; };
     bootstrapAarch64 =
       mkBootstrapPin { arch = "aarch64"; kernelProfile = "virt"; };
+    desktopBaseTermrcAarch64 =
+      mkDesktopTermrcPin { arch = "aarch64"; kernelProfile = "virtdesktop"; };
     # Expected to fail: exercises the build-time closure/blob assertion.
     missingBlobAarch64 = (mkParts {
       configuration = singleConfig;
