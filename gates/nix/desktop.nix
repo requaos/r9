@@ -1,8 +1,9 @@
 # The desktop configuration shared by both architectures (T8.4.4,
 # contract 2 of docs/r9-desktop-convergence-plan.md §3.2).
 #
-# desktop-a64.nix and desktop-x64.nix import this module and differ in
-# system.arch and boot.kernelProfile alone.
+# The per-architecture node modules (desktop-a64-node.nix, desktop-x64-node.nix)
+# import this module and differ in system.arch and boot.kernelProfile alone.
+# desktop-a64.nix is the gate file: its node plus the host-side venue (T8.7).
 { config, lib, ... }:
 {
   networking = {

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# T8.6 root-disk evidence driver (launch base, arm64 2D HVF). Boots the
-# r9Image root.img through the T8.6 bridge in boot-r9-desktop.sh
-# (R9_DISK + R9_DESKTOP_IMAGE=boot-fossil) with display, keyboard and tablet
-# attached, logs in through fbcons, instruments the running disk with the
-# evidence fixtures served over HTTP and fetched by the guest's nettools hget,
-# and injects input over QMP. It records what it sees and never declares a gate
-# pass. Not part of any default gate.
+# T8.7 root-disk evidence driver (launch base, arm64 2D HVF). Boots the
+# desktop through the r9-vm launcher plan of gates/nix/desktop-a64.nix
+# (r9Image root.img, qemu.argv and DTB from the plan) with display, keyboard
+# and tablet attached, logs in through fbcons, instruments the running disk
+# with the evidence fixtures served over HTTP and fetched by the guest's
+# nettools hget, and injects input over QMP. It records what it sees and never
+# declares a gate pass. Not part of any default gate.
 #
 # The desktop comes from gates/nix/desktop-a64.nix: gen-0001 is installed by
 # the guest bootstrap on the first boot; later boots reuse the persistent
@@ -18,13 +18,13 @@
 # its strip beside acme's window (the classic plan autolaunches acme, which reads
 # its own keyboard); acme's window is screenshotted, never typed into.
 #
-# Env contract (everything boot-r9-desktop.sh accepts still applies):
-#   R9_ROOT_IMAGE          REQUIRED — the r9Image output root.img to boot (a
-#                          fresh copy is made for a fresh boot; default case
+# Env contract:
+#   R9_ROOT_IMAGE          optional r9Image output root.img to boot; unset:
+#                          built by the r9-vm plan from gates/nix/desktop-a64.nix.
+#                          A fresh copy is made for a fresh boot; default case
 #                          reuses the same persistent copy across resolutions
-#                          and kills QEMU outright between them).
-#   R9_KERNEL_PKG          kernel-virt-desktop-release store path (default:
-#                          resolved with `nix build` when unset).
+#                          and kills QEMU outright between them.
+#   R9_KERNEL_PKG          ignored (the launcher plan names the kernel/initrd).
 #   R9_ROOT                r9 checkout (default $PWD).
 #   R9_QEMU                real qemu binary (default qemu-system-aarch64).
 #   R9_EVIDENCE_OUT        evidence dir (default target/gates/t8-6/root-evidence/<utc>-<rev>).
@@ -48,8 +48,8 @@
 #                          _MAX_GAP_MS longest fork gap (default max(1000, longest write / 2)).
 #   R9_EVIDENCE_ACME_CELL / R9_EVIDENCE_ACME_BORDER  acme's face cell (default 12x16, the
 #                          builtin face) and rio's border (default 4), for click positions.
-#   R9_EVIDENCE_DISPLAY    the boot script's R9_DISPLAY (default cocoa,gl=off on
-#                          Darwin, gtk elsewhere); `none` is refused.
+#   R9_EVIDENCE_DISPLAY    the venue's display (default cocoa,gl=off on Darwin,
+#                          gtk elsewhere); `none` is refused.
 #   R9_EVIDENCE_QEMU_DISPLAY  optional qemu -display override applied after the
 #                          boot script chose the graphical venue (e.g. `none` for
 #                          an unattended host; recorded in meta.txt).
@@ -75,9 +75,8 @@
 #   R9_CPU_HOST_PORT / R9_R9CPU_HOST_PORT  default 1664 / 17119 (distinct from
 #                          the stock venue's 1564 / 17019).
 #
-# usage: R9_ROOT_IMAGE=<r9Image>/root.img R9_KERNEL_PKG=... \
-#        bash nix/gates/desktop-root-evidence.sh   (from the repo root,
-#        inside `nix develop` for cargo, qemu, dtc and python3)
+# usage: bash nix/gates/desktop-root-evidence.sh   (from the repo root,
+#        inside `nix develop` for cargo, qemu, dtc, python3 and nix)
 
 set -euo pipefail
 
@@ -92,10 +91,10 @@ err() { echo "desktop-root-evidence: error: $*" >&2; exit 1; }
 log() { echo "== $*"; }
 
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT=$R9_ROOT is not an r9 checkout"
-[ -f "$GATES/boot-r9-desktop.sh" ] || err "missing $GATES/boot-r9-desktop.sh"
-[ -n "${R9_ROOT_IMAGE:-}" ] || err "R9_ROOT_IMAGE unset — pass the r9Image output root.img"
-[ -f "$R9_ROOT_IMAGE" ] || err "R9_ROOT_IMAGE=$R9_ROOT_IMAGE: not a regular file"
+[ -f "$R9_ROOT/gates/nix/desktop-a64.nix" ] || err "missing $R9_ROOT/gates/nix/desktop-a64.nix"
 command -v python3 >/dev/null 2>&1 || err "python3 is required (QMP and serial helper)"
+command -v nix >/dev/null 2>&1 || err "nix is required (r9-vm launcher plan)"
+command -v fdtput >/dev/null 2>&1 || err "fdtput is required (DTB patch, dtc)"
 command -v "$REAL_QEMU" >/dev/null 2>&1 || err "R9_QEMU=$REAL_QEMU: not executable"
 REAL_QEMU=$(command -v "$REAL_QEMU")
 
@@ -186,14 +185,78 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# --- the kernel package and the generated fixtures -----------------------
+# --- the launcher plan, its image and the generated fixtures -------------
 
-if [ -z "${R9_KERNEL_PKG:-}" ]; then
-	command -v nix >/dev/null 2>&1 || err "R9_KERNEL_PKG unset and nix unavailable"
-	log "resolving R9_KERNEL_PKG (nix build .#kernel-virt-desktop-release)"
-	R9_KERNEL_PKG=$(cd "$R9_ROOT" && nix build --no-link --print-out-paths .#kernel-virt-desktop-release)
+r9_vm_print() {
+	local dir=$1
+	shift
+	mkdir -p "$dir"
+	(
+		cd "$R9_ROOT" &&
+			env -u R9_GPU_DEVICE -u R9_GPU_DISPLAY -u R9_XRES -u R9_YRES \
+				-u R9_SMP -u R9_MEM -u R9_CPU -u R9_QEMU_ARGV -u R9_UEFI \
+				-u R9_ISO_APPEND -u R9_REQUIRE \
+				R9_ACCEL="${R9_EVIDENCE_ACCEL:-hvf}" \
+				nix run .#r9-vm -- --print --run-dir "$dir" "$@" gates/nix/desktop-a64.nix
+	)
+}
+
+plan_field() {
+	python3 -I - "$1" "$2" <<'PY'
+import json, sys
+value = json.load(open(sys.argv[1]))
+for key in sys.argv[2].split("."):
+    value = value[int(key)] if isinstance(value, list) else value[key]
+print(value)
+PY
+}
+
+LAUNCHER_BASE="$OUT/launcher-base"
+log "composing launcher plan (r9-vm --print gates/nix/desktop-a64.nix)"
+if ! r9_vm_print "$LAUNCHER_BASE" >"$OUT/launcher-base.log" 2>&1; then
+	cat "$OUT/launcher-base.log" >&2 || true
+	err "launcher plan failed (see $OUT/launcher-base.log)"
 fi
-export R9_KERNEL_PKG
+[ -f "$LAUNCHER_BASE/plan.json" ] || err "launcher plan wrote no plan.json"
+
+build_refs=()
+while IFS= read -r name; do
+	[ -z "$name" ] || build_refs+=(".#$name")
+done < <(python3 -I - "$LAUNCHER_BASE/plan.json" <<'PY'
+import json, sys
+for name in json.load(open(sys.argv[1]))["build"]:
+    print(name)
+PY
+)
+if [ "${#build_refs[@]}" -gt 0 ]; then
+	log "building the plan's supply: ${build_refs[*]}"
+	built_supply=$(cd "$R9_ROOT" && nix build --no-link --print-out-paths "${build_refs[@]}") \
+		|| err "the plan's supply did not build: ${build_refs[*]}"
+	expected_supply=$(python3 -I - "$LAUNCHER_BASE/plan.json" <<'PY'
+import json, sys
+print("\n".join(json.load(open(sys.argv[1]))["buildPaths"]))
+PY
+)
+	if [ "$(printf '%s\n' "$built_supply" | sort)" != "$(printf '%s\n' "$expected_supply" | sort)" ]; then
+		err "the supply built is not the plan's (tree moved under the run?)"
+	fi
+fi
+
+if [ -n "${R9_ROOT_IMAGE:-}" ]; then
+	[ -f "$R9_ROOT_IMAGE" ] || err "R9_ROOT_IMAGE=$R9_ROOT_IMAGE: not a regular file"
+else
+	image_drv=$(plan_field "$LAUNCHER_BASE/plan.json" image.drv)
+	image_out=$(plan_field "$LAUNCHER_BASE/plan.json" image.out)
+	log "building the r9Image root disk ($image_drv)"
+	built_image=$(cd "$R9_ROOT" && nix build --no-link --print-out-paths "${image_drv}^out") \
+		|| err "the plan's root image did not build: $image_drv"
+	[ "$built_image" = "$image_out" ] \
+		|| err "the root image built is not the plan's (tree moved under the run?)"
+	R9_ROOT_IMAGE="$image_out/root.img"
+fi
+[ -f "$R9_ROOT_IMAGE" ] || err "root image $R9_ROOT_IMAGE: not a regular file"
+export R9_ROOT_IMAGE
+log "root image: $R9_ROOT_IMAGE ($(wc -c <"$R9_ROOT_IMAGE" | tr -d ' ') bytes)"
 
 CFGENC="$R9_ROOT/xtask/fixtures/desktop/evidence/cfgenc/Cargo.toml"
 cargo run -q --manifest-path "$CFGENC" -- --check \
@@ -241,8 +304,8 @@ new_asset = "\tcu mkdir -p $cfg/assets\n\tcu rm -f $cfg/assets/late-wall.png\n\t
 assert src.count(old_asset) == 1, "r9ev ev_putasset pattern"
 src = src.replace(old_asset, new_asset)
 extra = '''
-# T8.6 root-disk checks: program names, source trees, hostowner, and the §7
-# gap-2 writes as met on the launch-base root.
+# T8.6/T8.7 root-disk checks: program names, D-29 source trees and generation
+# binds, hostowner, and the §7 gap-2 writes as met on the launch-base root.
 fn ev_rootinfo {
 	echo '--- hostowner'
 	cat '#c/hostowner'
@@ -268,6 +331,17 @@ fn ev_rootinfo {
 	ls /cfg/r9/generations
 	echo '--- current'
 	cat /cfg/r9/current
+	cur=`{cat /cfg/r9/current}
+	echo '--- gen_font'
+	ls /cfg/r9/generations/$cur/lib/font
+	echo '--- gen_font_bit'
+	ls /cfg/r9/generations/$cur/lib/font/bit
+	echo '--- gen_font_ttf'
+	ls /cfg/r9/generations/$cur/lib/font/ttf
+	echo '--- gen_wallpaper'
+	ls /cfg/r9/generations/$cur/lib/wallpaper
+	echo '--- namespace_extra'
+	cat /cfg/r9/generations/$cur/svc/namespace.extra
 }
 
 fn ev_gap2 {
@@ -455,29 +529,43 @@ log "fixture HTTP server: 127.0.0.1:$HTTP_PORT (guest sees 10.0.2.2:$HTTP_PORT),
 # The boot script gets this wrapper as R9_QEMU: it swaps the serial backend for a
 # socket the helper pumps, adds the QMP socket, and applies the display override.
 write_wrapper() {
-	# shellcheck disable=SC2016  # the literal $1 is expanded by the generated wrapper
-	local wrapper=$1 serial=$2 qmp=$3 argv_log=$4 display='$1'
+	local wrapper=$1 serial=$2 argv_log=$3 plan_argv=$4
+	local display=
 	if [ -n "${R9_EVIDENCE_QEMU_DISPLAY:-}" ]; then display=$R9_EVIDENCE_QEMU_DISPLAY; fi
-	cat >"$wrapper" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-for arg in "\$@"; do
-	case "\$arg" in help|-version|--version|-help) exec "$REAL_QEMU" "\$@" ;; esac
-done
-args=()
-while [ "\$#" -gt 0 ]; do
-	case "\$1" in
-		-serial) shift; args+=(-chardev "socket,id=r9evser,path=$serial,server=on,wait=off" -serial chardev:r9evser) ;;
-		-display) shift; args+=(-display "$display") ;;
-		*) args+=("\$1") ;;
-	esac
-	shift
-done
-args+=(-qmp "unix:$qmp,server=on,wait=off")
-printf '%q ' "$REAL_QEMU" "\${args[@]}" >"$argv_log"
-echo >>"$argv_log"
-exec "$REAL_QEMU" "\${args[@]}"
-EOF
+	python3 -I - "$wrapper" "$REAL_QEMU" "$serial" "$display" "$argv_log" "$plan_argv" <<'PY'
+import pathlib, shlex, sys
+wrapper, real, serial, display, argv_log, plan_argv = sys.argv[1:]
+raw = pathlib.Path(plan_argv).read_text().splitlines()
+if not raw:
+    raise SystemExit("write_wrapper: empty qemu.argv")
+args = [real]
+i = 1
+seen_display = False
+while i < len(raw):
+    arg = raw[i]
+    if arg in ("-display", "-serial"):
+        if i + 1 >= len(raw):
+            raise SystemExit(f"write_wrapper: {arg} without a value")
+        val = raw[i + 1]
+        i += 2
+        if arg == "-display":
+            seen_display = True
+            args += ["-display", display or val]
+        else:
+            args += ["-chardev", f"socket,id=r9evser,path={serial},server=on,wait=off",
+                     "-serial", "chardev:r9evser"]
+        continue
+    args.append(arg)
+    i += 1
+if display and not seen_display:
+    args += ["-display", display]
+quoted = " ".join(shlex.quote(a) for a in args)
+script = "#!/usr/bin/env bash\nset -euo pipefail\n"
+script += f"printf '%q ' {quoted} > {shlex.quote(argv_log)}\n"
+script += "echo\n"
+script += f"exec {quoted}\n"
+pathlib.Path(wrapper).write_text(script)
+PY
 	chmod +x "$wrapper"
 }
 
@@ -779,14 +867,14 @@ boot() {
 	: >"$RUN/meta.txt"
 	: >"$RUN/commands.txt"
 	SERIAL_SOCK="$SOCKDIR/serial-$res.sock"
-	QMP="$SOCKDIR/qmp-$res.sock"
 	FIFO="$SOCKDIR/serial-$res.in"
 	SERIAL_LOG="$RUN/serial.log"
 	: >"$SERIAL_LOG"
 	rm -f "$FIFO"
 	mkfifo "$FIFO"
-	local wrapper="$SOCKDIR/qemu-$res"
-	write_wrapper "$wrapper" "$SERIAL_SOCK" "$QMP" "$RUN/qemu-argv.txt"
+	local launcher_dir="$RUN/launcher"
+	mkdir -p "$launcher_dir"
+	QMP="$launcher_dir/qmp.sock"
 
 	BOOT_INDEX=$((BOOT_INDEX + 1))
 	if [ "$EVIDENCE_CASE" = default ]; then
@@ -811,7 +899,7 @@ boot() {
 	meta dirty "$DIRTY"
 	meta branch "$(git -C "$R9_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 	meta arch aarch64
-	meta image boot-fossil
+	meta image "r9Image desktop-a64 (imageBootstrap=true)"
 	meta desktop_configuration gates/nix/desktop-a64.nix
 	meta root_image "$R9_ROOT_IMAGE"
 	meta root_image_sha256 "$(sha256 "$R9_ROOT_IMAGE")"
@@ -824,16 +912,94 @@ boot() {
 	meta qemu_display_override "${R9_EVIDENCE_QEMU_DISPLAY:-(not set)}"
 	meta input_devices "virtio-keyboard-pci virtio-tablet-pci"
 	meta login "fbcons user=$LOGIN_USER"
-	meta kernel_pkg "$R9_KERNEL_PKG"
 	meta qemu "$("$REAL_QEMU" --version | head -1)"
+
+	local extra_params_json
+	extra_params_json=$(python3 -I - "$XRES" "$YRES" "${R9_BOOTARGS:-}" <<'PY'
+import json, sys
+xres, yres, raw = sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""
+params = [f"gpu_res={xres}x{yres}", "desktop_autologin=0"]
+for tok in raw.split():
+    if tok.startswith("gpu_res=") or tok.startswith("desktop_autologin="):
+        continue
+    if "=" not in tok or tok.startswith("="):
+        raise SystemExit(f"bootarg {tok!r} has no key=value form")
+    params.append(tok)
+print(json.dumps(params))
+PY
+) || err "invalid R9_BOOTARGS extra kernel parameters"
+
+	log "boot $res: composing launcher plan (r9-vm --print gates/nix/desktop-a64.nix)"
+	if ! r9_vm_print "$launcher_dir" \
+		--set "venue.display=$R9_EVIDENCE_DISPLAY" \
+		--set "venue.gpuXres=$XRES" \
+		--set "venue.gpuYres=$YRES" \
+		--set "venue.kernelParams=$extra_params_json" \
+		>"$RUN/launcher-plan.log" 2>&1; then
+		cat "$RUN/launcher-plan.log" >&2 || true
+		meta outcome "launcher-plan-failed (see launcher-plan.log)"
+		return 1
+	fi
+	local argv_file="$launcher_dir/qemu.argv"
+	local bootargs_file="$launcher_dir/bootargs"
+	local kernel initrd dtb_src
+	kernel=$(plan_field "$launcher_dir/plan.json" artifact.kernel)
+	initrd=$(plan_field "$launcher_dir/plan.json" artifact.initrd)
+	dtb_src=$(plan_field "$launcher_dir/plan.json" artifact.dtbSource)
+	[ -f "$kernel" ] || err "plan kernel $kernel: not a file"
+	[ -f "$initrd" ] || err "plan initrd $initrd: not a file"
+	[ -f "$dtb_src" ] || err "plan DTB $dtb_src: not a file"
+
+	local dtb="$launcher_dir/virt-patched.dtb"
+	cp "$dtb_src" "$dtb"
+	chmod u+w "$dtb"
+	local size start end hi lo
+	size=$(wc -c <"$initrd" | tr -d ' ')
+	start=$((0x48000000))
+	end=$((start + size))
+	hi=$(printf '0x%x' $((start >> 32)))
+	lo=$(printf '0x%x' $((start & 0xffffffff)))
+	fdtput -t x "$dtb" /chosen linux,initrd-start "$hi" "$lo" \
+		|| err "fdtput linux,initrd-start failed"
+	hi=$(printf '0x%x' $((end >> 32)))
+	lo=$(printf '0x%x' $((end & 0xffffffff)))
+	fdtput -t x "$dtb" /chosen linux,initrd-end "$hi" "$lo" \
+		|| err "fdtput linux,initrd-end failed"
+	fdtput -t s "$dtb" /chosen bootargs "$(cat "$bootargs_file")" \
+		|| err "fdtput bootargs failed"
+
+	local abs_disk
+	abs_disk=$(cd "$(dirname "$DISK_IMG")" && pwd)/$(basename "$DISK_IMG")
+	ln -sfn "$abs_disk" "$launcher_dir/root.img"
+
+	local wrapper="$SOCKDIR/qemu-$res"
+	write_wrapper "$wrapper" "$SERIAL_SOCK" "$RUN/qemu-argv.txt" "$argv_file"
+
+	local shape_line
+	shape_line=$(python3 -I - "$argv_file" <<'PY'
+import sys
+argv = open(sys.argv[1]).read().splitlines()
+def val(flag):
+    return argv[argv.index(flag) + 1] if flag in argv else "?"
+print(f"{val('-M')} accel={val('-accel')} cpu={val('-cpu')} smp={val('-smp')} mem={val('-m')}")
+PY
+)
+	meta launcher_plan "$launcher_dir/plan.json"
+	meta bootargs "$(cat "$bootargs_file")"
+	meta kernel_path "$kernel"
+	meta initrd "$initrd"
+	meta initrd_sha256 "$(sha256 "$initrd")"
+	meta qemu_shape "$shape_line"
+	meta cargo_profile_dev_debug "$CARGO_PROFILE_DEV_DEBUG"
 	meta started_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-	log "boot $res: launching root disk (fresh=$DISK_FRESH, log $RUN/boot.log)"
-	R9_QEMU="$wrapper" R9_DISK="$DISK_IMG" R9_DESKTOP_IMAGE=boot-fossil \
-		R9_DISPLAY="$R9_EVIDENCE_DISPLAY" R9_RESOLUTION="$res" \
-		R9_ACCEL="${R9_EVIDENCE_ACCEL:-hvf}" \
-		R9_GATE_OUT="$RUN/boot" R9_SERIAL_STDIO=0 \
-		bash "$GATES/boot-r9-desktop.sh" >"$RUN/boot.log" 2>&1 </dev/null &
+	log "boot $res: launching launcher venue (fresh=$DISK_FRESH, log $RUN/boot.log)"
+	: >"$RUN/boot.log"
+	printf '== launcher plan: %s\n== shape: %s\n' "$launcher_dir/plan.json" "$shape_line" >"$RUN/boot.log"
+	# Connect the serial pump before QEMU can emit its first kernel lines.
+	python3 -I "$HELPER" serial-pump "$SERIAL_SOCK" "$SERIAL_LOG" "$FIFO" &
+	PUMP_PID=$!
+	"$wrapper" >>"$RUN/boot.log" 2>&1 </dev/null &
 	BOOT_PID=$!
 	(
 		sleep "$RUN_TIMEOUT"
@@ -842,20 +1008,13 @@ boot() {
 		kill -TERM "$BOOT_PID" 2>/dev/null
 	) &
 	WATCH_PID=$!
-	# Connect the serial pump before QEMU can emit its first kernel lines.
-	python3 -I "$HELPER" serial-pump "$SERIAL_SOCK" "$SERIAL_LOG" "$FIFO" &
-	PUMP_PID=$!
 
 	if ! wait_for_socket "$QMP" "$RUN_TIMEOUT"; then
 		meta outcome "qemu-never-started (see boot.log)"
 		stop_boot
 		return 1
 	fi
-	local image="$R9_ROOT/target/images/aarch64/boot-fossil.paq"
-	if [ -f "$image" ]; then meta image_sha256 "$(sha256 "$image")"; fi
-	meta cargo_profile_dev_debug "$CARGO_PROFILE_DEV_DEBUG"
-	meta qemu_shape "$(sed -n 's/^== shape: *//p' "$RUN/boot.log" | head -1)"
-	# boot.log echoes the boot script's argv; qemu-argv.txt is what the wrapper ran.
+	# qemu-argv.txt is what the wrapper ran.
 	meta qemu_display_effective "$(grep -o -- '-display [^ ]*' "$RUN/qemu-argv.txt" | head -1 | cut -d' ' -f2)"
 	meta serial_effective "$(grep -o -- '-serial [^ ]*' "$RUN/qemu-argv.txt" | head -1 | cut -d' ' -f2)"
 
@@ -1056,13 +1215,35 @@ font = names("font")
 font_bit = names("font_bit")
 font_ttf = names("font_ttf")
 wall = names("wallpaper")
+gen_font = names("gen_font")
+gen_font_bit = names("gen_font_bit")
+gen_font_ttf = names("gen_font_ttf")
+gen_wall = names("gen_wallpaper")
+namespace_extra = [line.strip() for line in sections.get("namespace_extra", []) if line.strip()]
+current_lines = [line.strip() for line in sections.get("current", []) if line.strip()]
+gen = current_lines[-1].split()[-1] if current_lines else ""
 wall_need = {"test-shore.png", "test-alpha.png", "test-check.tga"}
 ttf_need = {"tiny-primary.ttf", "tiny-fallback.ttf"}
-d29_ok = ("bit" in font and len(font_bit) > 0
+lib_ok = ("bit" in font and len(font_bit) > 0
           and ttf_need <= font_ttf and wall_need <= wall)
+gen_ok = (gen == "gen-0001" and "bit" in gen_font and "ttf" in gen_font
+          and len(gen_font_bit) > 0 and ttf_need <= gen_font_ttf
+          and wall_need <= gen_wall)
+want_binds = [
+    f"bind /cfg/r9/generations/{gen}/lib/font /lib/font",
+    f"bind /cfg/r9/generations/{gen}/lib/wallpaper /lib/wallpaper",
+]
+ns_ok = all(line in namespace_extra for line in want_binds)
+d29_ok = lib_ok and gen_ok and ns_ok
 print(f"D29_SOURCE_TREES={'PASS' if d29_ok else 'FAIL'}: "
       f"/lib/font={sorted(font)} /lib/font/bit={len(font_bit)} "
-      f"/lib/font/ttf={sorted(font_ttf)} /lib/wallpaper={sorted(wall)}")
+      f"/lib/font/ttf={sorted(font_ttf)} /lib/wallpaper={sorted(wall)} "
+      f"lib_ok={lib_ok} gen_ok={gen_ok} namespace_ok={ns_ok}")
+print(f"D29_GENERATION_TREES={'PASS' if gen_ok else 'FAIL'}: "
+      f"current={gen} gen_lib_font={sorted(gen_font)} "
+      f"gen_font_bit={len(gen_font_bit)} gen_font_ttf={sorted(gen_font_ttf)} "
+      f"gen_wallpaper={sorted(gen_wall)}")
+print(f"D29_NAMESPACE_EXTRA={'PASS' if ns_ok else 'FAIL'}: " + " | ".join(namespace_extra))
 print("rootinfo_boot=" + " ".join(sections.get("boot", [])))
 print("rootinfo_current=" + " ".join(sections.get("current", [])))
 print("rootinfo_generations=" + " ".join(sections.get("generations", [])))
@@ -1072,6 +1253,8 @@ PY
 	else
 		meta E_PROGS_1 "FAIL: rootinfo parse failed (see rootinfo.txt)"
 		meta D29_SOURCE_TREES "FAIL: rootinfo parse failed"
+		meta D29_GENERATION_TREES "FAIL: rootinfo parse failed"
+		meta D29_NAMESPACE_EXTRA "FAIL: rootinfo parse failed"
 	fi
 	# §7 gap-2 writes as met on the root disk (recorded, never fixed here).
 	ev gap2

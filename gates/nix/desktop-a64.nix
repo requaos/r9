@@ -1,9 +1,25 @@
-# The aarch64 desktop configuration (T8.4.4): the shared module,
-# system.arch and boot.kernelProfile alone (contract 2).
-{ ... }:
+# gates/nix/desktop-a64.nix — the aarch64 desktop gate: its node and venue
+# (T8.7).  Host-side venue only; the node is the shared desktop module plus
+# the architecture's arm64 choices.
 {
-  imports = [ ./desktop.nix ];
+  node = ./desktop-a64-node.nix;
 
-  system.arch = "arm64";
-  boot.kernelProfile = "virtdesktop";
+  venue = {
+    series = "desktop-a64";
+    passMarker = "DESKTOP-A64-PASS";
+    accel = "hvf";
+    smp = 4;
+    gpu = "2d";
+    gpuXres = 1024;
+    gpuYres = 768;
+    input = true;
+    sound = true;
+    display = "none";
+    kernelParams = [ "gpu_res=1024x768" "desktop_autologin=1" ];
+    boots = 2;
+    persistRoot = true;
+    imageBootstrap = true;
+    stageTimeout = 600;
+    driver = ../aarch64/desktop-a64.tail;
+  };
 }

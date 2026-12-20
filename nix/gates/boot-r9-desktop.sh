@@ -35,15 +35,8 @@
 #                  override its components).  CLI: --resolution WxH,
 #                  --xres W, --yres H.  Forwarded to QEMU and gpu_res=.
 #   R9_SERIAL_STDIO=1 keeps -serial mon:stdio for an interactive GUI run.
-#   R9_DESKTOP_IMAGE  image manifest name (default desktop, or boot-fossil
-#                  when R9_DISK is set; the opt-in nix/gates/desktop-evidence.sh
-#                  selects desktop-evidence).
-#   R9_DISK        T8.6 bridge (removed at T8.7): attach this Fossil root
-#                  image as virtio-blk at PCI slot 3 (#S/sdF0/data), the same
-#                  shape as nix/gates/r9pkgs-switch-r9.sh.  Used as given: the
-#                  caller copies a fresh image for a fresh boot and reuses the
-#                  same file across a hard reboot.  With R9_BOOTARGS unset it
-#                  selects the launch base's Fossil root boot string.
+#   R9_DESKTOP_IMAGE  image manifest name (default desktop; the opt-in
+#                  nix/gates/desktop-evidence.sh selects desktop-evidence).
 #
 # Connect recipe — guest serial console first, then the macOS host:
 #
@@ -80,16 +73,7 @@ set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/boot-r9-desktop}"
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
-# T8.6 bridge (removed at T8.7): the root disk's three-file initrd is the
-# default when a disk is attached; an unset R9_DISK keeps the paqfs default.
-if [ -z "${R9_DESKTOP_IMAGE:-}" ]; then
-	if [ -n "${R9_DISK:-}" ]; then
-		R9_DESKTOP_IMAGE=boot-fossil
-	else
-		R9_DESKTOP_IMAGE=desktop
-	fi
-fi
-R9_ROOT_BOOTARGS='bootargs=fossil!#S/sdF0/data fossilbudget=128 init=/rc/bin/r9-bootstrap -t r9_config=/cfg/r9/configuration.nix'
+R9_DESKTOP_IMAGE="${R9_DESKTOP_IMAGE:-desktop}"
 
 err() { echo "error: $*" >&2; exit 1; }
 
@@ -160,11 +144,6 @@ done
 [ "$R9_YRES" -ge 64 ] && [ "$R9_YRES" -le 2160 ] \
 	|| err "height $R9_YRES: want 64..2160"
 R9_GPU_DEVICE="${R9_GPU_DEVICE},xres=${R9_XRES},yres=${R9_YRES}"
-# T8.6 bridge (removed at T8.7): the launch base's boot string unless the
-# caller named one.
-if [ -n "${R9_DISK:-}" ] && [ -z "${R9_BOOTARGS:-}" ]; then
-	R9_BOOTARGS="$R9_ROOT_BOOTARGS"
-fi
 R9_BOOTARGS_FILTERED=
 # shellcheck disable=SC2086  # bootargs is intentionally whitespace-tokenized
 for token in ${R9_BOOTARGS:-}; do
@@ -176,32 +155,6 @@ done
 R9_DESKTOP_AUTOLOGIN=0
 if [ "$R9_DISPLAY" = "none" ]; then R9_DESKTOP_AUTOLOGIN=1; fi
 R9_BOOTARGS="${R9_BOOTARGS_FILTERED:+$R9_BOOTARGS_FILTERED }gpu_res=${R9_XRES}x${R9_YRES} desktop_autologin=${R9_DESKTOP_AUTOLOGIN}"
-
-# T8.6 bridge (removed at T8.7): the root boot string is capped at 256 bytes
-# and 32 pairs on r9 (aarch64/src/platform/virt/bootconf.rs).  Refuse an
-# oversized one at launch rather than letting the kernel panic on it.
-if [ -n "${R9_DISK:-}" ]; then
-	[ "${#R9_BOOTARGS}" -le 256 ] \
-		|| err "root boot string is ${#R9_BOOTARGS} bytes; r9 caps it at 256: '$R9_BOOTARGS'"
-	R9_BOOTARGS_PAIRS=0
-	set -f
-	# shellcheck disable=SC2086  # bootargs is intentionally whitespace-tokenized
-	for boot_token in $R9_BOOTARGS; do
-		case "$boot_token" in
-			=*) err "root boot string has an empty key: '$boot_token'" ;;
-			*=*) R9_BOOTARGS_PAIRS=$((R9_BOOTARGS_PAIRS + 1)) ;;
-			*)
-				[ "$R9_BOOTARGS_PAIRS" -gt 0 ] \
-					|| err "root boot string starts with a continuation token: '$boot_token'"
-				;;
-		esac
-	done
-	set +f
-	[ "$R9_BOOTARGS_PAIRS" -le 32 ] \
-		|| err "root boot string has $R9_BOOTARGS_PAIRS pairs; r9 caps it at 32"
-	[ -f "$R9_DISK" ] || err "R9_DISK=$R9_DISK: not a regular file"
-	[ -r "$R9_DISK" ] || err "R9_DISK=$R9_DISK: not readable"
-fi
 
 R9_CPU_HOST_PORT="${R9_CPU_HOST_PORT:-1564}"
 R9_R9CPU_HOST_PORT="${R9_R9CPU_HOST_PORT:-17019}"
@@ -269,10 +222,6 @@ echo "== display:     $R9_DISPLAY"
 echo "== gpu:         $R9_GPU_DEVICE"
 echo "== resolution:  ${R9_XRES}x${R9_YRES}"
 echo "== audio:       -audiodev $R9_AUDIODEV,id=snd0 -device virtio-sound-pci"
-if [ -n "${R9_DISK:-}" ]; then
-	echo "== disk (T8.6 bridge): $R9_DISK — virtio-blk-pci-non-transitional at slot 3 (#S/sdF0/data)"
-	echo "== root bootargs: '${R9_BOOTARGS}' (${#R9_BOOTARGS} bytes, $R9_BOOTARGS_PAIRS pairs)"
-fi
 
 # --- step 1: the desktop image ----------------------------------------
 
@@ -353,22 +302,11 @@ if [ "$R9_DISPLAY" != "none" ]; then
 	fi
 fi
 
-DISK=()
-if [ -n "${R9_DISK:-}" ]; then
-	# T8.6 bridge (removed at T8.7): the root disk at PCI slot 3, the same
-	# attachment shape as nix/gates/r9pkgs-switch-r9.sh (#S/sdF0/data).
-	# It is placed before the auto-addressed devices so QEMU reserves slot 3
-	# instead of assigning a GPU/input/NIC slot there first.
-	DISK=( -drive "file=$R9_DISK,format=raw,if=none,id=sd0,cache=writeback" \
-		-device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 )
-fi
-
 set -- "$R9_QEMU" \
 	-M "$R9_MACHINE" -cpu "$R9_CPU" -smp "$R9_SMP" -m "$R9_MEMORY" -accel "$R9_ACCEL" \
 	-kernel "$R9_KERNEL" \
 	-dtb "$DTB" \
 	-device "loader,file=$R9_INITRD,addr=0x48000000" \
-	${DISK[@]+"${DISK[@]}"} \
 	-display "$R9_DISPLAY" \
 	-device "$R9_GPU_DEVICE" \
 	-audiodev "$R9_AUDIODEV,id=snd0" \

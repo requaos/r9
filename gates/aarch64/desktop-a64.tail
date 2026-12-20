@@ -1,0 +1,136 @@
+# gates/aarch64/desktop-a64.tail — the desktop-a64 series' tail: the desktop
+# convergence markers, the fresh/hard-reboot E-BOOT-2 proof and the guest-side
+# D-29 source-tree checks (r9-fonts, r9-nerd-fonts, r9-wallpapers).
+fail_on {D29-FAIL}
+
+set fatal {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|devmnt: server error|r9-system: FAIL}
+
+proc need_line {lines want} {
+	if {[lsearch -exact $lines $want] < 0} {
+		fail "whole-capture" "missing line: $want"
+	}
+}
+
+proc need_match {lines re what} {
+	foreach line $lines {
+		if {[regexp -- $re $line]} { return }
+	}
+	fail "whole-capture" "missing line matching $what"
+}
+
+proc tail_activation {boot} {
+	if {$boot == 1} {
+		stage install {Installed gen-0001 [^\r\n]*\r*\n}
+	}
+}
+
+# The desktop termrc sets `term% ` as its prompt and rc's line editor wraps
+# it in erase/cursor escapes; match the prompt and command output without
+# depending on the prelude's plain `% ` prompt.
+proc dfresh_prompt {name} {
+	cmd {}
+	expect {
+		-re {term% \x1b\[J} { puts stderr "r9-vm: stage ok — $name" }
+		-re [bad] { fail $name "a kernel panic or a check failure before a prompt" }
+		eof { fail $name "qemu exited early" }
+		timeout { fail $name "timed out waiting for a prompt" }
+	}
+}
+
+proc drun {name line lineArgs} {
+	cmd $line
+	foreach pattern $lineArgs {
+		expect {
+			-re $pattern { }
+			-re [bad] { fail $name "a check failure in the command's output" }
+			eof { fail $name "qemu exited early" }
+			timeout { fail $name "timed out waiting for output: $pattern" }
+		}
+	}
+	expect {
+		-re {term% \x1b\[J} { puts stderr "r9-vm: stage ok — $name" }
+		-re [bad] { fail $name "a check failure before the prompt" }
+		eof { fail $name "qemu exited early" }
+		timeout { fail $name "timed out waiting for the prompt" }
+	}
+}
+
+proc tail_main {boot} {
+	global timeout
+	set timeout 90
+	dfresh_prompt prompt
+
+	drun current {cat /cfg/r9/current} {{gen-0001}}
+	drun gen-font-bit {ls /cfg/r9/generations/gen-0001/lib/font} {bit}
+	drun gen-font-ttf {ls /cfg/r9/generations/gen-0001/lib/font} {ttf}
+	drun gen-font-bit-lucm {ls /cfg/r9/generations/gen-0001/lib/font/bit} {lucm}
+	drun gen-font-bit-fixed {ls /cfg/r9/generations/gen-0001/lib/font/bit} {fixed}
+	drun gen-font-ttf-primary {ls /cfg/r9/generations/gen-0001/lib/font/ttf} {tiny-primary.ttf}
+	drun gen-font-ttf-fallback {ls /cfg/r9/generations/gen-0001/lib/font/ttf} {tiny-fallback.ttf}
+	drun gen-wallpaper-shore {ls /cfg/r9/generations/gen-0001/lib/wallpaper} {test-shore.png}
+	drun gen-wallpaper-alpha {ls /cfg/r9/generations/gen-0001/lib/wallpaper} {test-alpha.png}
+	drun gen-wallpaper-check {ls /cfg/r9/generations/gen-0001/lib/wallpaper} {test-check.tga}
+	drun namespace-extra {cat /cfg/r9/generations/gen-0001/svc/namespace.extra} {
+		{bind /cfg/r9/generations/gen-0001/lib/font /lib/font}
+		{bind /cfg/r9/generations/gen-0001/lib/wallpaper /lib/wallpaper}
+	}
+	drun lib-font-bit {ls /lib/font} {bit}
+	drun lib-font-ttf {ls /lib/font} {ttf}
+	drun lib-font-bit-lucm {ls /lib/font/bit} {lucm}
+	drun lib-font-bit-fixed {ls /lib/font/bit} {fixed}
+	drun lib-font-ttf-primary {ls /lib/font/ttf} {tiny-primary.ttf}
+	drun lib-font-ttf-fallback {ls /lib/font/ttf} {tiny-fallback.ttf}
+	drun lib-wallpaper-shore {ls /lib/wallpaper} {test-shore.png}
+	drun lib-wallpaper-alpha {ls /lib/wallpaper} {test-alpha.png}
+	drun lib-wallpaper-check {ls /lib/wallpaper} {test-check.tga}
+}
+
+proc tail_capture {whole boot} {
+	global fatal
+	if {[regexp -- $fatal $whole]} {
+		fail "whole-capture" "a panic, fault or activation FAIL line appears in the capture"
+	}
+	if {[regexp -- {[A-Z0-9-]+-FAIL} $whole]} {
+		fail "whole-capture" "a check FAIL marker appears in the capture"
+	}
+	set lines {}
+	foreach line [split $whole "\n"] {
+		lappend lines [string trimright $line "\r"]
+	}
+	foreach marker [list \
+		"r9-system: ready gen-0001" \
+		"gpu: boot check PASS" \
+		"audio: boot check PASS"] {
+		need_line $lines $marker
+	}
+	need_match $lines {^virtio-gpu: 2D scanout 1024x768 bound} "virtio-gpu: 2D scanout 1024x768 bound"
+	need_match $lines {^virtio-input: keyboard } "virtio-input: keyboard"
+	need_match $lines {^virtio-input: tablet } "virtio-input: tablet"
+	foreach marker [list \
+		"gen-0001" \
+		"bit" \
+		"ttf" \
+		"lucm" \
+		"fixed" \
+		"tiny-primary.ttf" \
+		"tiny-fallback.ttf" \
+		"test-shore.png" \
+		"test-alpha.png" \
+		"test-check.tga" \
+		"bind /cfg/r9/generations/gen-0001/lib/font /lib/font" \
+		"bind /cfg/r9/generations/gen-0001/lib/wallpaper /lib/wallpaper"] {
+		if {[string first $marker $whole] < 0} {
+			fail "whole-capture" "D-29 marker missing: $marker"
+		}
+	}
+	set installs [regexp -all -- {Installed gen-0001 } $whole]
+	if {$boot == 1} {
+		if {$installs < 1} {
+			fail "whole-capture" "fresh boot did not install gen-0001"
+		}
+	} else {
+		if {$installs != 0} {
+			fail "whole-capture" "hard reboot re-installed gen-0001 ($installs lines)"
+		}
+	}
+}

@@ -312,8 +312,31 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
     let root = repo_root();
     let desktop = fs::read_to_string(root.join("gates/nix/desktop.nix"))
         .expect("read gates/nix/desktop.nix");
-    let a64 = fs::read_to_string(root.join("gates/nix/desktop-a64.nix"))
+    let a64_gate = fs::read_to_string(root.join("gates/nix/desktop-a64.nix"))
         .expect("read gates/nix/desktop-a64.nix");
+    let a64 = fs::read_to_string(root.join("gates/nix/desktop-a64-node.nix"))
+        .expect("read gates/nix/desktop-a64-node.nix");
+    assert!(a64_gate.contains("node = ./desktop-a64-node.nix;"));
+    assert!(a64_gate.contains("venue = {"));
+    for field in [
+        "series = \"desktop-a64\";",
+        "passMarker = \"DESKTOP-A64-PASS\";",
+        "accel = \"hvf\";",
+        "smp = 4;",
+        "gpu = \"2d\";",
+        "gpuXres = 1024;",
+        "gpuYres = 768;",
+        "input = true;",
+        "sound = true;",
+        "display = \"none\";",
+        "kernelParams = [ \"gpu_res=1024x768\" \"desktop_autologin=1\" ];",
+        "boots = 2;",
+        "persistRoot = true;",
+        "imageBootstrap = true;",
+        "driver = ../aarch64/desktop-a64.tail;",
+    ] {
+        assert!(a64_gate.contains(field), "desktop-a64.nix venue missing {field}");
+    }
     assert!(desktop.contains("services.desktop.enable = true"));
     assert!(desktop.contains("programs = {"));
     assert!(desktop.contains("rc.enable = true;"));
@@ -329,15 +352,15 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
         .map(str::trim)
         .filter(|line| !line.starts_with('#') && line.contains('=') && !line.starts_with("imports"))
         .count();
-    assert_eq!(assignments, 2, "desktop-a64.nix sets two options only");
+    assert_eq!(assignments, 2, "desktop-a64-node.nix sets two options only");
 
-    let a64_path = root.join("gates/nix/desktop-a64.nix");
+    let a64_path = root.join("gates/nix/desktop-a64-node.nix");
     let evaluated = r9_nixcfg::evaluate_node_config(
         &r9_nixcfg::StdFsLoader,
         a64_path.to_str().expect("path"),
         "aarch64",
     )
-    .expect("desktop-a64.nix evaluates");
+    .expect("desktop-a64-node.nix evaluates");
     let spec = &evaluated.spec;
     assert_eq!(spec.arch, r9_nixcfg::Arch::Aarch64);
     assert_eq!(spec.boot_activation.kernel_profile, "virtdesktop");
@@ -385,4 +408,29 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
     let rust_spec: serde_json::Value =
         serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("rust JSON");
     assert_eq!(nix_spec, rust_spec, "host Nix and r9-nixcfg desktop-a64 specs agree");
+}
+
+#[test]
+fn t8_6_paqfs_disk_bridge_is_retired_from_the_boot_script() {
+    let root = repo_root();
+    let boot = fs::read_to_string(root.join("nix/gates/boot-r9-desktop.sh"))
+        .expect("read nix/gates/boot-r9-desktop.sh");
+    assert!(!boot.contains("R9_DISK"), "R9_DISK bridge remains in boot-r9-desktop.sh");
+    assert!(!boot.contains("T8.6 bridge"), "T8.6 bridge marker remains in boot-r9-desktop.sh");
+    assert!(
+        !root.join("nix/gates/tests/test_t8_6_bridge.sh").exists(),
+        "the retired T8.6 bridge pin still exists"
+    );
+    assert!(
+        root.join("nix/gates/tests/test_desktop_a64_launcher.sh").is_file(),
+        "the desktop-a64 launcher pin is missing"
+    );
+    assert!(
+        root.join("gates/aarch64/desktop-a64.tail").is_file(),
+        "the desktop-a64 tail is missing"
+    );
+    // The paqfs path keeps its image selection and bootarg filtering.
+    assert!(boot.contains("R9_DESKTOP_IMAGE"));
+    assert!(boot.contains("gpu_res="));
+    assert!(boot.contains("desktop_autologin="));
 }
