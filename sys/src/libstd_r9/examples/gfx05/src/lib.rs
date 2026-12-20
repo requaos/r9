@@ -1,15 +1,16 @@
 //! GFX-05's plan: the batches a run sends, and the check on the frame.
 //!
-//! Four batches, each one submission of the wire protocol
+//! Five batches, each one submission of the wire protocol
 //! ([`r9_venus::protocol`]): the instance, its physical device and the
-//! memory types; the device and everything a frame needs; the frame —
-//! a triangle into an image, the image copied into a host-visible memory,
-//! submitted and waited for inside the submission; and the teardown.
-//! Between the second and the third the kernel is asked to export that
-//! memory as a blob, and after the third the frame's bytes are read back
-//! from it and checked.  Each method appends its commands to the batch the
-//! client began.  The same plan is what the host tests run through the
-//! host's own decoders.
+//! memory types; the device with the frame's buffer and image, and what the
+//! device says each needs of its memory; the two memories — sized as the
+//! device asked — and everything else a frame needs; the frame — a triangle
+//! into an image, the image copied into a host-visible memory, submitted and
+//! waited for inside the submission; and the teardown.  Between the third
+//! and the fourth the kernel is asked to export that memory as a blob, and
+//! after the fourth the frame's bytes are read back from it and checked.
+//! Each method appends its commands to the batch the client began.  The
+//! same plan is what the host tests run through the host's own decoders.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +18,7 @@ use std::vec::Vec;
 
 use r9_venus::protocol::{
     Cs, GraphicsPipeline, ImageBarrier, ImageCreateInfo, ImageToBuffer, ProtocolError, Rect,
-    Rendering, ShaderStage, Viewport, cmd, vk,
+    Rendering, Reply, Requirements, ShaderStage, Viewport, cmd, vk,
 };
 
 /// The frame's side, in pixels.
@@ -49,11 +50,19 @@ pub fn to_bytes(colour: [f32; 4]) -> [u8; 4] {
     [b, g, r, a]
 }
 
+/// How many physical devices one enumeration has room for.  The frame's
+/// device is the host's first; a host with more answers `VK_INCOMPLETE`.
+pub const PHYSICAL_DEVICE_ROOM: usize = 8;
+
 /// The object ids, as a run numbers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ids {
     pub instance: u64,
+    /// The frame's physical device: the host's first.
     pub physical_device: u64,
+    /// Room for the host's other physical devices, which the frame does
+    /// not use.
+    pub other_physical_devices: [u64; PHYSICAL_DEVICE_ROOM - 1],
     pub device: u64,
     pub queue: u64,
     pub buffer: u64,
@@ -76,6 +85,7 @@ impl Ids {
         Ids {
             instance: next(),
             physical_device: next(),
+            other_physical_devices: [(); PHYSICAL_DEVICE_ROOM - 1].map(|_| next()),
             device: next(),
             queue: next(),
             buffer: next(),
@@ -92,6 +102,13 @@ impl Ids {
             fence: next(),
         }
     }
+
+    /// The ids one enumeration offers: the frame's device first.
+    pub fn physical_devices(&self) -> [u64; PHYSICAL_DEVICE_ROOM] {
+        let mut ids = [self.physical_device; PHYSICAL_DEVICE_ROOM];
+        ids[1..].copy_from_slice(&self.other_physical_devices);
+        ids
+    }
 }
 
 /// The plan of one run.
@@ -100,6 +117,46 @@ pub struct Plan {
     pub ids: Ids,
     /// The frame's side, in pixels.
     pub side: u32,
+}
+
+/// What the device says the frame's buffer and image need of the memories
+/// bound to them — Vulkan asks that each be allocated this much, whatever
+/// its pixels alone would take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Needs {
+    pub buffer: Requirements,
+    pub image: Requirements,
+}
+
+impl Needs {
+    /// The two answers, as the second batch's replies carry them: the
+    /// buffer's first, the image's second, and nothing else asked.
+    pub fn from_replies(replies: &[Reply]) -> Result<Self, String> {
+        let mut asked = replies.iter().filter(|reply| reply.requirements.is_some());
+        let missing = || {
+            "the buffer's and the image's memory requirements did not come back, in that order"
+                .to_owned()
+        };
+        let (buffer, image) = match (asked.next(), asked.next()) {
+            (
+                Some(Reply {
+                    cmd_type: cmd::GET_BUFFER_MEMORY_REQUIREMENTS,
+                    requirements: Some(buffer),
+                    ..
+                }),
+                Some(Reply {
+                    cmd_type: cmd::GET_IMAGE_MEMORY_REQUIREMENTS,
+                    requirements: Some(image),
+                    ..
+                }),
+            ) => (*buffer, *image),
+            _ => return Err(missing()),
+        };
+        if asked.next().is_some() {
+            return Err(missing());
+        }
+        Ok(Needs { buffer, image })
+    }
 }
 
 impl Plan {
@@ -119,24 +176,22 @@ impl Plan {
         bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().expect("4"))).collect()
     }
 
-    /// The first batch: the instance, its physical device and the memory
-    /// types.
+    /// The first batch: the instance, its physical devices — the frame's is
+    /// the first — and the memory types.
     pub fn first(&self, cs: &mut Cs) -> Result<(), ProtocolError> {
         cs.create_instance("gfx05", vk::API_VERSION_1_1, self.ids.instance);
-        cs.enumerate_physical_devices(self.ids.instance, &[self.ids.physical_device])?;
+        cs.enumerate_physical_devices(self.ids.instance, &self.ids.physical_devices())?;
         cs.get_physical_device_memory_properties(self.ids.physical_device);
         Ok(())
     }
 
-    /// The second: the device, and everything the frame needs.
-    pub fn device_objects(&self, cs: &mut Cs, memory_type: u32) -> Result<(), ProtocolError> {
+    /// The second: the device, the frame's buffer and image, and what the
+    /// device says each needs of its memory.
+    pub fn device_objects(&self, cs: &mut Cs) -> Result<(), ProtocolError> {
         let ids = self.ids;
-        let bytes = self.bytes();
         cs.create_device(ids.physical_device, ids.device, &["VK_KHR_dynamic_rendering"], true)?;
         cs.get_device_queue2(ids.device, 0, 1, ids.queue);
-        cs.create_buffer(ids.device, ids.buffer, bytes, vk::BUFFER_USAGE_TRANSFER_DST)?;
-        cs.allocate_memory(ids.device, ids.memory, bytes, memory_type)?;
-        cs.bind_buffer_memory(ids.device, ids.buffer, ids.memory, 0);
+        cs.create_buffer(ids.device, ids.buffer, self.bytes(), vk::BUFFER_USAGE_TRANSFER_DST)?;
         cs.create_image(
             ids.device,
             ids.image,
@@ -147,7 +202,23 @@ impl Plan {
                 usage: vk::IMAGE_USAGE_COLOR_ATTACHMENT | vk::IMAGE_USAGE_TRANSFER_SRC,
             },
         )?;
-        cs.allocate_memory(ids.device, ids.image_memory, bytes, memory_type)?;
+        cs.get_buffer_memory_requirements(ids.device, ids.buffer);
+        cs.get_image_memory_requirements(ids.device, ids.image);
+        Ok(())
+    }
+
+    /// The third: the two memories, each as large as the device asked, and
+    /// everything else the frame needs.
+    pub fn memory_objects(
+        &self,
+        cs: &mut Cs,
+        memory_type: u32,
+        needs: Needs,
+    ) -> Result<(), ProtocolError> {
+        let ids = self.ids;
+        cs.allocate_memory(ids.device, ids.memory, needs.buffer.size, memory_type)?;
+        cs.bind_buffer_memory(ids.device, ids.buffer, ids.memory, 0);
+        cs.allocate_memory(ids.device, ids.image_memory, needs.image.size, memory_type)?;
         cs.bind_image_memory(ids.device, ids.image, ids.image_memory, 0);
         cs.create_image_view(ids.device, ids.view, ids.image, COLOUR_FORMAT);
         cs.create_shader_module(ids.device, ids.vertex, &Self::spirv(VERTEX))?;
@@ -169,7 +240,7 @@ impl Plan {
         Ok(())
     }
 
-    /// The third: the frame, submitted and waited for inside the submission.
+    /// The fourth: the frame, submitted and waited for inside the submission.
     pub fn frame(&self, cs: &mut Cs) -> Result<(), ProtocolError> {
         let ids = self.ids;
         let side = self.side;
@@ -239,7 +310,7 @@ impl Plan {
         cs.wait_for_fences(ids.device, &[ids.fence], u64::MAX)
     }
 
-    /// The fourth: everything destroyed, in the order Vulkan asks for.
+    /// The fifth: everything destroyed, in the order Vulkan asks for.
     pub fn teardown(&self, cs: &mut Cs) {
         let ids = self.ids;
         cs.destroy(cmd::DESTROY_FENCE, ids.device, ids.fence);

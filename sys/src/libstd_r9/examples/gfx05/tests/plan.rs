@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use gfx05::{CLEAR, COLOUR_FORMAT, Ids, Plan, VERTICES, to_bytes};
-use r9_venus::protocol::{Cs, Shape};
+use gfx05::{CLEAR, COLOUR_FORMAT, Ids, Needs, Plan, VERTICES, to_bytes};
+use r9_venus::protocol::{Cs, Requirements, Shape};
 
 /// The ids as the run numbers them: from 1.
 fn ids() -> Ids {
@@ -23,6 +23,15 @@ fn ids() -> Ids {
 
 fn plan() -> Plan {
     Plan::new(ids(), 128).expect("the plan")
+}
+
+/// What the oracle's canned device answers the second batch: the buffer's
+/// own bytes, the image four times its pixels.
+fn needs() -> Needs {
+    Needs {
+        buffer: Requirements { size: 65536, alignment: 4096, memory_type_bits: 0x7 },
+        image: Requirements { size: 262144, alignment: 65536, memory_type_bits: 0x7 },
+    }
 }
 
 #[test]
@@ -39,7 +48,11 @@ fn the_host_takes_every_batch_of_the_run() {
     batches.push(cs);
     let mut cs = Cs::new();
     cs.set_reply_stream(2, 0, 65536);
-    plan.device_objects(&mut cs, 0).expect("writes");
+    plan.device_objects(&mut cs).expect("writes");
+    batches.push(cs);
+    let mut cs = Cs::new();
+    cs.set_reply_stream(2, 0, 65536);
+    plan.memory_objects(&mut cs, 0, needs()).expect("writes");
     batches.push(cs);
     let mut cs = Cs::new();
     cs.set_reply_stream(2, 0, 65536);
@@ -50,9 +63,9 @@ fn the_host_takes_every_batch_of_the_run() {
     plan.teardown(&mut cs);
     batches.push(cs);
 
-    // One stream of the four: the decoders see the run's objects live from
+    // One stream of the five: the decoders see the run's objects live from
     // the first batch to the last.  (Each batch's reply-stream command says
-    // the same thing, so the last three are left out of the stream.)
+    // the same thing, so the last four are left out of the stream.)
     let mut stream = Vec::new();
     stream.extend_from_slice(batches[0].as_bytes().expect("the batch"));
     for batch in &batches[1..] {
@@ -73,24 +86,29 @@ fn the_host_takes_every_batch_of_the_run() {
     );
     let lines = String::from_utf8_lossy(&out.stdout);
     let commands = lines.lines().filter(|line| line.starts_with("COMMAND ")).count();
-    let wanted: usize = batches.iter().map(|batch| batch.commands().len()).sum::<usize>() - 3;
-    assert_eq!(commands, wanted, "three of the four reply-stream commands are not in the stream");
+    let wanted: usize = batches.iter().map(|batch| batch.commands().len()).sum::<usize>() - 4;
+    assert_eq!(commands, wanted, "four of the five reply-stream commands are not in the stream");
     for batch in &batches {
         assert!(batch.len() <= 64 * 1024, "a batch is over one submission: {}", batch.len());
         assert!(batch.reply_len() < 4096, "{}", batch.reply_len());
     }
+    // The memories are as large as the device asked — the image's four
+    // times its pixels — not as large as the pixels alone.
+    assert!(lines.contains("size 65536 type 0"), "{}", lines);
+    assert!(lines.contains("size 262144 type 0"), "{}", lines);
 }
 
 #[test]
 fn every_batch_is_bounded_and_asks_for_every_reply() {
     let plan = plan();
     let mut batches: Vec<Cs> = Vec::new();
-    for which in 0..4 {
+    for which in 0..5 {
         let mut cs = Cs::new();
         match which {
             0 => plan.first(&mut cs).unwrap(),
-            1 => plan.device_objects(&mut cs, 0).unwrap(),
-            2 => plan.frame(&mut cs).unwrap(),
+            1 => plan.device_objects(&mut cs).unwrap(),
+            2 => plan.memory_objects(&mut cs, 0, needs()).unwrap(),
+            3 => plan.frame(&mut cs).unwrap(),
             _ => plan.teardown(&mut cs),
         }
         cs.as_bytes().expect("bounded, whole words");
@@ -100,12 +118,42 @@ fn every_batch_is_bounded_and_asks_for_every_reply() {
         );
         batches.push(cs);
     }
-    // The shaders are in the second batch, twice over: SPIR-V words.
-    assert!(batches[1].len() > 2 * 124 * 4);
+    // The shaders are in the third batch, twice over: SPIR-V words.
+    assert!(batches[2].len() > 2 * 124 * 4);
     // The frame's copy is the last recorded command before the end.
-    let frame = batches[2].commands();
+    let frame = batches[3].commands();
     assert_eq!(frame[frame.len() - 4].0, r9_venus::protocol::cmd::CMD_COPY_IMAGE_TO_BUFFER);
     assert_eq!(frame[frame.len() - 1].0, r9_venus::protocol::cmd::WAIT_FOR_FENCES);
+}
+
+#[test]
+fn the_needs_are_read_from_the_two_answers_in_order() {
+    use r9_venus::protocol::{Reply, cmd};
+    let answer = |cmd_type: u32, size: u64| Reply {
+        cmd_type,
+        ret: None,
+        id: None,
+        ids: Vec::new(),
+        count: None,
+        memory: None,
+        requirements: Some(Requirements { size, alignment: 4096, memory_type_bits: 0x7 }),
+    };
+    // A create's reply sits between the answers of the second batch.
+    let mut create = answer(cmd::CREATE_DEVICE, 1);
+    create.requirements = None;
+    let mut replies = vec![create, answer(cmd::GET_BUFFER_MEMORY_REQUIREMENTS, 65536)];
+    assert!(Needs::from_replies(&replies).is_err(), "the image's is missing");
+    replies.push(answer(cmd::GET_IMAGE_MEMORY_REQUIREMENTS, 262144));
+    let needs = Needs::from_replies(&replies).expect("both");
+    assert_eq!((needs.buffer.size, needs.image.size), (65536, 262144));
+    // Swapped: the image's answer first.
+    replies.swap(1, 2);
+    assert!(Needs::from_replies(&replies).is_err());
+    // Swapped back, then a third answer: one too many.
+    replies.swap(1, 2);
+    replies.push(answer(cmd::GET_BUFFER_MEMORY_REQUIREMENTS, 1));
+    assert!(Needs::from_replies(&replies).is_err());
+    assert!(needs.buffer.allows(1) && !needs.buffer.allows(3));
 }
 
 #[test]

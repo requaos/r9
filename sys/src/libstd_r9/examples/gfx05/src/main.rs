@@ -3,13 +3,15 @@
 //! T7; D-05).
 //!
 //! ```text
-//! gfx05 [--at <x> <y>] [--size <side>] [--no-draw]
+//! gfx05 [--base <path>] [--at <x> <y>] [--size <side>] [--no-draw]
 //! ```
 //!
 //! Every line it prints begins `GFX05:`; the last is `GFX05-OK` with what
 //! the run read back, or `GFX05-FAIL` with why.  Without a window manager
 //! the frame is drawn at `--at` (16, 16 by default) in the scanout; `--no-draw`
-//! renders, reads back and checks without drawing.
+//! renders, reads back and checks without drawing.  `--base` is where the
+//! namespace shows the `#G` device — `/dev/gpu`, the library's default, or
+//! the device's own name, `#G`, where nothing has bound it.
 
 #![forbid(unsafe_code)]
 
@@ -17,9 +19,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::vec::Vec;
 
-use gfx05::{DEFAULT_SIDE, Ids, Plan};
-use r9_venus::protocol::{Reply, vk};
-use r9_venus::{FsGpuTransport, FsOps, Ringless, VenusError};
+use gfx05::{CLEAR, DEFAULT_SIDE, Ids, Needs, Plan, to_bytes};
+use r9_venus::protocol::{Cs, INCOMPLETE, Reply, cmd, vk};
+use r9_venus::{FsGpuTransport, FsOps, GpuResId, Ringless, VenusError};
+use std::time::Instant;
 
 /// The `#G` nodes over the r9 std's files.
 struct StdFs {
@@ -72,16 +75,25 @@ fn errno(error: std::io::Error) -> i32 {
 }
 
 struct Args {
+    base: String,
     at: (u32, u32),
     side: u32,
     draw: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { at: (16, 16), side: DEFAULT_SIDE, draw: true };
+    let mut args =
+        Args { base: String::from("/dev/gpu"), at: (16, 16), side: DEFAULT_SIDE, draw: true };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
         match word.as_str() {
+            "--base" => {
+                let base = words.next().ok_or("--base wants a path")?;
+                if base.is_empty() {
+                    return Err("--base wants a path".to_owned());
+                }
+                args.base = base;
+            }
             "--at" => {
                 let x = words.next().ok_or("--at wants x and y")?;
                 let y = words.next().ok_or("--at wants x and y")?;
@@ -90,7 +102,9 @@ fn parse_args() -> Result<Args, String> {
             "--size" => args.side = number(&words.next().ok_or("--size wants a side")?)?,
             "--no-draw" => args.draw = false,
             "-h" | "--help" => {
-                eprintln!("usage: gfx05 [--at <x> <y>] [--size <side>] [--no-draw]");
+                eprintln!(
+                    "usage: gfx05 [--base <path>] [--at <x> <y>] [--size <side>] [--no-draw]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
@@ -112,7 +126,11 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let client = Ringless::open(FsGpuTransport::new(StdFs { files: Vec::new() })).map_err(say)?;
+    let client = Ringless::open(FsGpuTransport::with_base(
+        StdFs { files: Vec::new() },
+        args.base.as_bytes(),
+    ))
+    .map_err(say)?;
     let ids = Ids::number(|| client.new_object());
     let plan = Plan::new(ids, args.side)?;
     println!("GFX05: context {}, reply blob {}", client.ctx.ctx_id, client.reply_resource);
@@ -120,8 +138,22 @@ fn run() -> Result<(), String> {
     // The instance, its physical device and the memory types.
     let mut batch = client.batch();
     plan.first(&mut batch).map_err(|e| e.to_string())?;
-    let replies = client.submit(&batch).map_err(say)?;
+    let replies = send(&client, &batch)?;
     all_ok(&replies)?;
+    let enumeration = replies
+        .iter()
+        .find(|reply| reply.count.is_some())
+        .ok_or("the physical devices did not come back")?;
+    let devices = enumeration.count.unwrap_or(0);
+    if devices == 0 {
+        return Err("the host has no physical device".to_owned());
+    }
+    println!(
+        "GFX05: instance {}; the host has {devices}{} physical device(s); the frame's is the first, {}",
+        ids.instance,
+        if enumeration.ret == Some(INCOMPLETE) { " at least" } else { "" },
+        ids.physical_device
+    );
     let memory = replies
         .iter()
         .find(|reply| reply.memory.is_some())
@@ -141,29 +173,62 @@ fn run() -> Result<(), String> {
         memory.memory_types.len()
     );
 
-    // The device and the frame's objects; then the kernel exports the
-    // readback memory.
+    // The device and the frame's buffer and image; what the device says
+    // each needs of its memory.
     let mut batch = client.batch();
-    plan.device_objects(&mut batch, memory_type).map_err(|e| e.to_string())?;
-    let replies = client.submit(&batch).map_err(say)?;
+    plan.device_objects(&mut batch).map_err(|e| e.to_string())?;
+    let replies = send(&client, &batch)?;
+    all_ok(&replies)?;
+    let needs = Needs::from_replies(&replies)?;
+    println!(
+        "GFX05: device {}; the device wants {} bytes (alignment {}) for the buffer's memory and {} (alignment {}) for the image's, whose pixels are {}",
+        ids.device,
+        needs.buffer.size,
+        needs.buffer.alignment,
+        needs.image.size,
+        needs.image.alignment,
+        plan.bytes()
+    );
+    for (what, bits) in
+        [("the buffer", needs.buffer.memory_type_bits), ("the image", needs.image.memory_type_bits)]
+    {
+        if bits & (1 << memory_type) == 0 {
+            return Err(format!(
+                "memory type {memory_type} is not one of {what}'s (bits {bits:#x})"
+            ));
+        }
+    }
+
+    // The two memories and the frame's other objects; then the kernel
+    // exports the readback memory.
+    let mut batch = client.batch();
+    plan.memory_objects(&mut batch, memory_type, needs).map_err(|e| e.to_string())?;
+    let replies = send(&client, &batch)?;
     all_ok(&replies)?;
     let frame_blob = client.export_memory(ids.memory, plan.bytes()).map_err(say)?;
     println!(
         "GFX05: device {}, readback memory {} exported as blob {frame_blob}",
         ids.device, ids.memory
     );
+    peek(&client, frame_blob, "the readback blob before the frame");
 
     // The frame.
     let mut batch = client.batch();
     plan.frame(&mut batch).map_err(|e| e.to_string())?;
-    let replies = client.submit(&batch).map_err(say)?;
+    let replies = send(&client, &batch)?;
     all_ok(&replies)?;
     println!("GFX05: a frame of {} vertices rendered and copied, its fence waited for", 3);
 
     // The frame's bytes, from the blob, and what they must be.
     let mut pixels = vec![0u8; plan.bytes() as usize];
     client.load(frame_blob, 0, &mut pixels).map_err(say)?;
-    let lines = plan.check(&pixels)?;
+    let lines = match plan.check(&pixels) {
+        Ok(lines) => lines,
+        Err(why) => {
+            describe(&pixels, plan.side);
+            return Err(why);
+        }
+    };
     for line in lines {
         println!("GFX05: {line}");
     }
@@ -182,21 +247,100 @@ fn run() -> Result<(), String> {
     client.free(frame_blob).map_err(say)?;
     let mut batch = client.batch();
     plan.teardown(&mut batch);
-    let replies = client.submit(&batch).map_err(say)?;
+    let replies = send(&client, &batch)?;
     all_ok(&replies)
 }
 
 /// Every reply says success.
+/// Every reply a success — an enumeration's `VK_INCOMPLETE` aside: the host
+/// has more physical devices than the room, and the frame's is the first.
 fn all_ok(replies: &[Reply]) -> Result<(), String> {
     replies
         .iter()
-        .find(|reply| !reply.is_ok())
+        .find(|reply| !reply.is_ok() && !a_full_enumeration(reply))
         .map(|reply| {
             Err(format!("command {} answered VkResult {}", reply.cmd_type, reply.ret.unwrap_or(0)))
         })
         .unwrap_or(Ok(()))
 }
 
+/// An enumeration that answered `VK_INCOMPLETE`.
+fn a_full_enumeration(reply: &Reply) -> bool {
+    reply.cmd_type == cmd::ENUMERATE_PHYSICAL_DEVICES && reply.ret == Some(INCOMPLETE)
+}
+
 fn say(error: VenusError) -> String {
     error.to_string()
+}
+
+/// Send a batch; when its replies cannot be read, say first what went
+/// over and what came back — the words at the start of each.
+fn send(client: &Ringless<FsGpuTransport<StdFs>>, batch: &Cs) -> Result<Vec<Reply>, String> {
+    let started = Instant::now();
+    match client.submit(batch) {
+        Ok(replies) => {
+            let ms = started.elapsed().as_millis();
+            println!(
+                "GFX05: a batch of {} words answered in {ms} ms, {} replies",
+                batch.len() / 4,
+                replies.len()
+            );
+            Ok(replies)
+        }
+        Err(why) => {
+            if let Ok(sent) = batch.as_bytes() {
+                println!("GFX05: the batch, {} words: {}", sent.len() / 4, words(sent, 48));
+            }
+            let mut got = vec![0u8; batch.reply_len().min(256)];
+            if client.load(client.reply_resource, 0, &mut got).is_ok() {
+                println!("GFX05: the reply blob: {}", words(&got, 64));
+            }
+            Err(say(why))
+        }
+    }
+}
+
+/// The first bytes of a blob, for the record: what the readback path shows.
+fn peek(client: &Ringless<FsGpuTransport<StdFs>>, blob: GpuResId, what: &str) {
+    let mut head = [0u8; 64];
+    if client.load(blob, 0, &mut head).is_ok() {
+        println!("GFX05: {what}: {}", words(&head, 16));
+    }
+}
+
+/// What a frame holds when it is not the triangle: its most common bytes,
+/// and every row that is not the clear colour, as pixels.
+fn describe(pixels: &[u8], side: u32) {
+    let mut count = [0usize; 256];
+    for byte in pixels {
+        count[*byte as usize] += 1;
+    }
+    let mut common: Vec<(usize, u8)> =
+        count.iter().enumerate().map(|(byte, n)| (*n, byte as u8)).collect();
+    common.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
+    let common: Vec<String> =
+        common[..4].iter().map(|(n, byte)| format!("{byte:02x} × {n}")).collect();
+    println!("GFX05: the frame's most common bytes: {}", common.join(", "));
+    let clear = to_bytes(CLEAR);
+    let (mut clear_rows, mut other_rows) = (0usize, 0usize);
+    for (y, row) in pixels.chunks_exact(side as usize * 4).enumerate() {
+        if row.chunks_exact(4).all(|pixel| pixel == clear) {
+            clear_rows += 1;
+            continue;
+        }
+        other_rows += 1;
+        let hex: String = row.iter().map(|byte| format!("{byte:02x}")).collect();
+        println!("GFX05-PIXEL {y}: {hex}");
+    }
+    println!("GFX05: {clear_rows} rows are the clear colour alone, {other_rows} are not");
+}
+
+/// The first `n` words of a stream, byte for byte as they go over.
+fn words(bytes: &[u8], n: usize) -> String {
+    bytes
+        .chunks_exact(4)
+        .take(n)
+        .map(|word| format!("{:02x}{:02x}{:02x}{:02x}", word[0], word[1], word[2], word[3]))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
