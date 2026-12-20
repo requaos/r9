@@ -1,6 +1,9 @@
 #!/bin/rc
 # Native desktop terminal startup. The boot script owns the bootarg; this
 # script deliberately has no unauthenticated graphical-shell fallback.
+# The shared rcmain activation prologue starts the resident activation and
+# waits for its verdict before any session program is exec'd.
+r9_activate
 path=(/bin /arm64/bin /rc/bin .)
 prompt=('term% ' '	')
 
