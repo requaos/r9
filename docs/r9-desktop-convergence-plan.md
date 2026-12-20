@@ -227,12 +227,56 @@ One line per task as it starts and as it ends: the commit each run was taken at,
 
 | Task | State | Commits | Evidence and what it showed |
 |---|---|---|---|
-| T8.0 Start | not begun | | |
-| T8.1 The arm64 pass | not begun | | |
-| T8.2 The GL device on the Mac | not begun | | |
-| T8.3 The baseline and the rules | not begun | | |
+| T8.0 Start | **done** (2026-12-19) | `6dc4c675` | `Darwin 27.0.0 arm64` (`/Users/neilskinner/code/r9`, GNU `sed` 4.10). `cargo xtask test` PASS on aarch64 host (verifies `e04d6503`). Built `.#qemu-virgl`, `.#kernel-virt`, `.#kernel-virt-cpu`, `.#kernel-virt-desktop-release`. |
+| T8.1 The arm64 pass | **done** (2026-12-19) | `6dc4c675` | All 9 runs PASS under `target/gates/t8/`: `boot-r9-smoke` HVF 297s, `boot-r9-net-smoke` HVF 289s, `boot-r9-cpu` HVF 253s, `boot-r9-tier1` HVF 311s, `boot-r9-tier1` TCG 381s; `gates/gpu/gpu-smoke.sh` aarch64 2D (`virtio-gpu-pci`) HVF ×2 (189s incl. build, 122s; actual boot <2s before `R9_GPU_TIMEOUT=120`) and TCG ×2 (123s, 122s). |
+| T8.2 The GL device on the Mac | **done** (2026-12-19) | `6dc4c675` | Measured on `qemu-virgl` 11.1.2 (`cocoa,gl=es` and `cocoa,gl=on`, HVF and TCG). Kernel takes Venus branch and passes `gpu: boot check PASS`, **but macOS `virglrenderer` rejects `RESOURCE_CREATE_BLOB` with `EINVAL` (`ctrl 0x10c, error 0x1200`)** so blob map & readback selftests FAIL on both HVF and TCG. See §9.1; resolves D-30 & D-31 (aarch64 GL/GFX-05 evidence goes to x86_64 TCG; Mac takes 2D HVF desktop evidence). |
+| T8.3 The baseline and the rules | **done** (2026-12-19) | `6dc4c675` | `desktop-evidence.sh` on HVF (`cocoa,gl=off`): default `1024x768` + `1920x1080` (965s, 0/40 & 0/56 retypes, 38+8 screenshots, 79/79 mouse traces with 0 anomalies, all live switch/rollback/wheel/fallback checks recorded); `acme` leg (396s, **19/19 PASS**, 0/11 retypes); `samplumb` leg (418s, **7/11 PASS**, 4 baseline findings recorded, 0/16 retypes). Shared evidence rules table (Contract 6) in §9.2. |
 | T8.4 The content on the store | not begun | | |
 | T8.5 `r9Image` | not begun | | |
 | T8.6 From a root disk | not begun | | |
 | T8.7 Through the launcher | not begun | waits for S-B | |
 | T8.8 The records | not begun | | |
+
+### 9.1 T8.2 — The GL device on the Mac (2026-12-19, `6dc4c675`)
+
+Commands run with `PATH="/nix/store/xql2z1hkn19cc727wmi9vfjybk2fydh0-qemu-virgl-11.1.2/bin:$PATH"`:
+
+- `R9_ARCHS=aarch64 R9_ACCEL=hvf R9_GPU_DEVICE=virtio-gpu-gl-pci R9_GPU_DISPLAY="cocoa,gl=es" R9_GPU_TIMEOUT=25 R9_GATE_OUT=target/gates/t8/gpu-gl-hvf-1 bash gates/gpu/gpu-smoke.sh`
+- `R9_ARCHS=aarch64 R9_ACCEL=tcg R9_GPU_DEVICE=virtio-gpu-gl-pci R9_GPU_DISPLAY="cocoa,gl=es" R9_GPU_TIMEOUT=25 R9_GATE_OUT=target/gates/t8/gpu-gl-tcg-1 bash gates/gpu/gpu-smoke.sh`
+- Direct `cocoa,gl=on` probe and `-d trace:virtio_gpu_cmd_res_create_blob,trace:virtio_gpu_cmd_res_map_blob,guest_errors` trace probe (`target/gates/t8/probe-{gl-es,gl-on,trace}.*`).
+
+Three answers:
+
+1. **Does the device run, and does the kernel take the Venus branch?**
+   - Both `-display cocoa,gl=es` and `-display cocoa,gl=on` start cleanly under both HVF and TCG (`cocoa,gl=on` prints `VREND: macOS Desktop GL 3.2+ - forcing Core Profile`).
+   - The kernel discovers `bar4` (`host memory aperture 0x10000000 bytes at pa 0x8010000000`), negotiates `0x100000019` (`venus on`), publishes `#G venus, #i scanout`, reports `mode venus display 1280x800`, and passes `draw 64x64 flush ok` + `gpu: boot check PASS`.
+   - **Blob selftests FAIL on macOS `qemu-virgl` (both HVF and TCG):** QEMU trace shows `virtio_gpu_cmd_res_create_blob res 0x2, size 65536` → `virgl_cmd_resource_create_blob: virgl blob create error: Invalid argument` → `virtio_gpu_virgl_process_cmd: ctrl 0x10c, error 0x1200`, producing `devgpu: blob map selftest FAIL: devgpu: device reported an unspecified error` and `devgpu: readback selftest FAIL: devgpu: device reported an unspecified error`.
+2. **Can the display be captured?**
+   - QMP `screendump` is unavailable on GL devices (`no surface`).
+   - In the non-interactive agent shell session on macOS, `CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)` returned no on-screen QEMU window for `screencapture -l`, so automated unattended GL capture on Darwin is not available without an interactive WindowServer / Screen Recording grant.
+3. **What does a boot cost under HVF with the GL device?**
+   - ~2 s from QEMU start to `gpu: boot check PASS` under HVF with `qemu-virgl` + `cocoa,gl=es` (cold `virtgpu` build + 25 s timeout = 102 s total; prebuilt 12 s trace probe reached `tick 16` before `SIGTERM`).
+
+**Impact on D-30 & D-31:** Under the taken decisions D-30 and D-31, **aarch64 GL/Venus and GFX-05 display evidence is taken on the x86_64 host under TCG** (where Linux `virglrenderer` supports `RESOURCE_CREATE_BLOB` / `RESOURCE_MAP_BLOB` and Xvfb GTK window grabs), while the Mac takes **aarch64 2D desktop evidence under HVF** (`cocoa,gl=off` + QMP `screendump`).
+
+### 9.2 T8.3 — Shared Desktop Evidence Rules (Contract 6, baselined at `6dc4c675`)
+
+Every desktop boot on the launch base (`desktop-a64.nix` and `desktop-x64.nix`) is held to these rules. Baseline captures live under `target/gates/desktop-evidence/20261219T212644Z-6dc4c6751f81/` (`default`: `1024x768` + `1920x1080`), `target/gates/desktop-evidence/t8-3-acme-6dc4c675/` (`acme`), and `target/gates/desktop-evidence/t8-3-samplumb-6dc4c675/` (`samplumb`).
+
+| Rule ID | Check (marker / QMP input / capture) | Source | Baseline on `6dc4c675` (paqfs, arm64 HVF) |
+|---|---|---|---|
+| **E-BOOT-1** | Serial carries `gpu: boot check PASS`, `audio: boot check PASS`, `virtio-input: keyboard`, `virtio-input: tablet`, `virtio-gpu: 2D scanout <W>x<H> bound`, and zero panic/fault lines | `boot-r9-desktop` + `serial.log` | PASS at `1024x768` and `1920x1080` |
+| **E-BOOT-2** | On the launch base (Fossil root): `r9-system: ready gen-0001` on fresh boot; hard reboot finds `gen-0001` without re-installing | `r9-bootstrap` + `boot-activate` | (Launch-base rule; applied at T8.6/T6) |
+| **E-LOGIN-1** | `fbcons` login prompt appears (`01-login-prompt`), accepts `glenda` + passphrase via keyboard (`login_fields_typed=2`), sets `#c/hostowner=glenda`, and launches `rio` | `termrc` + `fbcons` | PASS at `1024x768` and `1920x1080` |
+| **E-RES-1** | Boots and renders at both `1024x768` and `1920x1080` with `extended_input=present` (`/dev/draw/mousex`) and named `#i/*/damage` present | `desktop-evidence.sh` (`default`) | PASS (`1024x768` & `1920x1080`, 0 retypes) |
+| **E-LIVE-1** | `r9-rebuild build` stages next gen without moving `current`, changes 0 pixels outside shell text, and leaves all desktop PIDs unchanged | `desktop-evidence.sh` (`default`) | PASS (`0` px diff, `pids same` at both sizes) |
+| **E-LIVE-2** | `r9-rebuild switch` (and `switch --apply`) moves `current`, `rio` live-reloads theme/appearance (`px_classic` → `px_example`, >0 px changed outside shell text), and `rio` PID is never killed/restarted (`session_pending=1`, `processes_delta=none`) | `desktop-evidence.sh` (`default`) | PASS (`484032` / `1263340` px diff, `pids same`) |
+| **E-LIVE-3** | `r9-rebuild rollback` restores `gen-0001` pixel-exact (`0` px diff vs classic) with `rio` PID unchanged | `desktop-evidence.sh` (`default`) | PASS (`0` px diff, `pids same` at both sizes) |
+| **E-INPUT-1** | All 16 chord, button, wheel, and unfocused-hover mouse traces match reference records with `anomalies=0` (`records=79`) | `desktop-evidence.sh` (`mousetrace`) | PASS (`records=79 anomalies=0`) |
+| **E-INPUT-2** | `input.scroll.wheel.enable` live toggle: `true` scrolls shell (`>0` px changed up, `0` back), `false` ignores wheel (`0` px up/back), rollback restores scrolling | `desktop-evidence.sh` (`default`) | PASS (on: `2420` px; off: `0` px; rollback: `2260` px) |
+| **E-INPUT-3** | Window move and resize over QMP tablet update `rio` window rect (`85 77 767 537` → `265 107 827 477`) and keep named clients intact | `desktop-evidence.sh` (`default`) | PASS (`25-move-step-1`..`30-named-client-later`) |
+| **E-FALLBACK-1** | Corrupt `desktop.cfg` retains prior appearance with diagnostics; missing wallpaper falls back to solid color; menu reload picks up newly staged asset; Plan 9 `.font`/TGA tile renders; missing font falls back to builtin | `desktop-evidence.sh` (`default`) | PASS (`31-corrupt-current`..`37-final-rollback-classic`) |
+| **E-ACME-1** | `acme` autolaunch + full H22 leg: draws tag/body colours, keyboard typing, B1 select, B2 exec word & selection, `/mnt/acme/index`, `/mnt/wsys`, `/dev/cons` → `+Errors`, wheel scroll, resize relayout & rect, clean Exit (0 processes, undrawn), clean stdio, relaunch + second Exit, 0 `9P2000` serial lines | `desktop-evidence.sh` (`acme`) | PASS (**19/19 `acme_check_*` PASS**, 0/11 retypes) |
+| **E-PLUMB-1** | `plumber` posts `/srv/plumb.<user>.<pid>`, sets `$plumbsrv`, mounts `/mnt/plumb` (10 entries), and executes `Local` rule | `desktop-evidence.sh` (`samplumb`) | PASS (`srv`, `mnt`, `local` PASS; *baseline note:* `rules` readback & `edit` reader currently FAIL on `main` — track, do not regress) |
+| **E-SAM-1** | `sam` + `samterm` draw file layer, open/dismiss B3 menu, accept keyboard typing, and receive `plumb -d edit` into `samterm` | `desktop-evidence.sh` (`samplumb`) | PASS (`draws`, `b3_menu`, `typing`, `running`, `plumb` PASS; *baseline note:* `write` to `/tmp/r9ev/sam.txt` & 2 lingering `samterm` procs after `q` currently FAIL on `main` — track, do not regress) |
+| **E-PROGS-1** | Every program of the desktop manifest set (`desktop.toml`: 99 program files across 35 crates, including Phase 20's `rc` & `r9-starship`, `guitools`, `games`, `bar`, `paint`, `vwhois`, `webfs`, `r9-git`) is present by name under `/bin`, and one of each kind starts from `rio` | §2.1 + `desktop.toml` | Baseline set: 99 files / 35 crates on `desktop.paq` (21 names remaining for T8.4(1)) |
