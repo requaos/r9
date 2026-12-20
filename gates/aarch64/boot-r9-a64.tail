@@ -1,0 +1,20 @@
+# gates/aarch64/boot-r9-a64.tail — the boot-r9 series' tail.
+#
+# The retired gate was an interactive foreground QEMU boot of the bootfs
+# image with no driver and no checks: boot to the rc prompt.  The prelude
+# replaces the boot stages (banner, fossil root, version, the activation's
+# ready line), the node's postBootCommands runs stacksmoke as the bootfs
+# termrc did, and this tail checks the shell prompt and the stacksmoke
+# marker before the boot may pass.  The launcher ends the boot; the old
+# gate stayed interactive until ctrl-a x.  The pass marker is the venue
+# default (R9-VM-PASS): the old app had no standalone marker.
+
+proc tail_main {boot} {
+	fresh_prompt prompt
+}
+
+proc tail_capture {whole boot} {
+	if {[string first "stacksmoke: depth 64 ok" $whole] < 0} {
+		fail "whole-capture" "stacksmoke: depth 64 ok is not in the capture"
+	}
+}

@@ -1228,12 +1228,8 @@ EARLY
         # runtimeInputs).  No hasAttr gating — these are r9's own
         # attributes; no lima.
         // {
-          boot-r9 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9" ./nix/gates/boot-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9";
-          };
+          # LB-4 Step 2: the aarch64 boot gate on the launch base.
+          boot-r9 = mkVmApp "boot-r9" "boot-r9-a64.nix";
           boot-r9-smoke = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-smoke" ./nix/gates/smoke-r9.sh ''

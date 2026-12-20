@@ -246,3 +246,21 @@ on `main` in the plan (`de359b83`, D-17), unchanged by LB-3. The images for
 this run were staged by the host-native `xtask image` and supplied through
 the app's `R9_ROOT` to avoid repeating the legacy Rosetta image bake; captures
 `target/gates/launch-base/lb3/final-x64/smoke/smoke-r9{,-cpu}.log`.
+
+## LB-4 Step 2 — aarch64 single-guest gates
+
+Each gate moved one at a time onto the launch base (Fossil root, fresh root
+per boot, root at PCI slot 3, the prelude and a series tail).  Runs are
+`env R9_ACCEL=hvf nix run .#<app>` in `wt-lb4-a64` (run1 then run2,
+sequential); command wall clocks include Nix evaluation/builds, boot
+ready/wall clocks are the prelude's lines.  The host carried heavy concurrent
+Nix and guest load from other sessions during these runs (load average
+~30–40), so command wall clocks are upper bounds.  Parity compares normalized
+capture line multisets against the retired app's fresh HVF capture; expected
+differences are the Fossil root/boot line, launch-base activation/hook lines,
+hook-vs-prompt command echo ordering, capture file naming/location, and the
+`R9-VM` PASS line.
+
+| Gate | Runs (command wall s) | Boot ready / wall clocks | Parity vs retired |
+|---|---|---|---|
+| `boot-r9` (HVF) | run1 2436 s (cold shared Nix build), run2 404 s | run1 3.2 s / 5 s; run2 2.4 s / 5 s | no legacy run (interactive foreground QEMU, no driver/checks/pass marker); new checks prompt + `stacksmoke: depth 64 ok` preserved |
