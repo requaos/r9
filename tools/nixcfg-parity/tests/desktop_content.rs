@@ -66,6 +66,7 @@ fn desktop_base_manifest_is_the_early_boot_base_tree_plus_the_fifteen_fixtures()
         ("/arm64/bin/cat", "target/std/aarch64/cat.elf"),
         ("/arm64/bin/test", "target/std/aarch64/coreutils.elf"),
         ("/arm64/bin/hsleep", "target/std/aarch64/coreutils.elf"),
+        ("/arm64/bin/echo", "target/std/aarch64/coreutils.elf"),
     ];
     for (image_path, from) in expected_rust {
         let entry = files
