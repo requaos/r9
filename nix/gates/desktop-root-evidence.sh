@@ -295,7 +295,7 @@ fn ev_gap2 {
 	# Unmount /env to read the root directory, then restore the #e bind.
 	echo '--- root_env_ls'
 	rc -c 'coreutils unmount /env' >/tmp/gap2-unmount.log >[2=1]
-	echo env_unmount_status=$status
+	echo 'env_unmount_status='$status
 	cat /tmp/gap2-unmount.log
 	ls -l /env
 	echo '--- root_env_read'
@@ -305,7 +305,7 @@ fn ev_gap2 {
 		}
 	}
 	/bin/bind -c '#e' /env
-	echo env_rebind_status=$status
+	echo 'env_rebind_status='$status
 	echo '--- root_net_ls'
 	if(cu test -d /net){
 		echo 'net_dir=present'
@@ -384,9 +384,9 @@ apply_body = (example_body
 ''')
 
 files = [
-    ("r9ev", "/rc/bin/r9ev", "0755"),
-    ("r9evacme", "/rc/bin/r9evacme", "0755"),
-    ("r9ev-mousetrace", "/rc/bin/mousetrace", "0755"),
+    ("r9ev", "/tmp/r9ev/bin/r9ev", "0755"),
+    ("r9evacme", "/tmp/r9ev/bin/r9evacme", "0755"),
+    ("r9ev-mousetrace", "/tmp/r9ev/bin/mousetrace", "0755"),
     ("config/example.nix", "/tmp/r9ev/lib/config/example.nix", "0644"),
     ("config/example-apply.nix", "/tmp/r9ev/lib/config/example-apply.nix", "0644"),
     ("config/nowheel.nix", "/tmp/r9ev/lib/config/nowheel.nix", "0644"),
@@ -400,7 +400,7 @@ files = [
 ]
 boot = """#!/bin/rc
 fn cu { coreutils $* }
-cu mkdir -p /tmp/r9ev/lib/config /tmp/r9ev/lib/cfg /tmp/r9ev/lib/font
+cu mkdir -p /tmp/r9ev/bin /tmp/r9ev/lib/config /tmp/r9ev/lib/cfg /tmp/r9ev/lib/font
 fn fetch {
 \tcu rm -f $2
 \tif(! nettools hget -o $2 http://10.0.2.2:%s/$1)
@@ -409,7 +409,8 @@ fn fetch {
 """ % port
 for served_name, guest_path, _ in files:
     boot += "\tfetch %s %s\n" % (served_name, guest_path)
-boot += """\tcu chmod 755 /rc/bin/r9ev /rc/bin/r9evacme /rc/bin/mousetrace
+boot += """\tcu chmod 755 /tmp/r9ev/bin/r9ev /tmp/r9ev/bin/r9evacme /tmp/r9ev/bin/mousetrace
+\tbind -a /tmp/r9ev/bin /rc/bin
 ho=`{cat '#c/hostowner'}
 echo 'ROOTEV-HOSTOWNER='$ho >'#c/cons'
 echo 'ROOTEV-USER='$user >'#c/cons'
