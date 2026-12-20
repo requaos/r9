@@ -23,8 +23,11 @@
 
 # A cpurc leg's own failure marker, everywhere — the ladder names its
 # failing legs on the wire; waiting the full timeout for the absent OK
-# marker would only hide them (the retired driver's expect_before rule).
+# marker would only hide them (the retired driver's expect_before rule) —
+# and the bare word `panic`, the retired net's other arm (beside the
+# prelude's own phrases, and the whole-capture check below).
 fail_on {cpurc: FAIL}
+fail_on {panic}
 
 proc smoke_ok {name} {
 	puts stderr "smoke-r9-x64: stage ok — $name"

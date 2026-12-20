@@ -20,8 +20,11 @@
 # x64-venue-sig.py keeps parsing the app's log unchanged.
 
 # The checks' own fast-fail vocabulary, as the retired driver's
-# expect_before carried it: clitest absent from the image, or a named
-# clitest check failure — fail at once instead of riding the timeout.
+# expect_before carried it: the bare word `panic` (beside the prelude's own
+# phrases, which name a kernel panic by its words), clitest absent from the
+# image, or a named clitest check failure — fail at once instead of riding
+# the timeout.
+fail_on {panic}
 fail_on {can't exec: '/bin/clitest'}
 fail_on {clitest: FAIL [a-z-]+: }
 
