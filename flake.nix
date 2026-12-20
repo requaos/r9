@@ -1209,6 +1209,14 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-r9pkgs-switch";
           };
+          # LB-2: the launch base's first-boot path — scenario 1B install,
+          # sealed r9nvram unsealing, live webfs-role switch and rollback.
+          boot-r9-bootstrap = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-bootstrap" ./nix/gates/boot-r9-bootstrap.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+            '' bootR9RuntimeInputs}/bin/boot-r9-bootstrap";
+          };
           # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 std gate — a
           # program written with ordinary std runs on r9, and the std's
           # examples each come to their own PASS line.  The bootfs image
@@ -1509,6 +1517,14 @@ EARLY
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-r9pkgs-switch-x64";
+          };
+          # LB-2: the x86_64 twin of boot-r9-bootstrap, over the ISO.
+          boot-r9-bootstrap-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-bootstrap-x64" ./nix/gates/boot-r9-bootstrap-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-bootstrap-x64";
           };
           # The same gate with every frame the kernel hands out above
           # 4 GiB (an 8G guest, palloc_high_first=1 — the disks' rings and

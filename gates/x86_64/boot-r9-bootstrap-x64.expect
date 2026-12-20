@@ -1,0 +1,218 @@
+#!/usr/bin/expect -f
+# gates/x86_64/boot-r9-bootstrap-x64.expect — LB-2 boot-r9-bootstrap driver
+# (x86_64): the aarch64 driver's twin over the boot-fossil ISO.  Boot 1 is a
+# headless scenario 1B install over a bare Fossil root with the passphrase
+# typed at genesis and at boot-activate unsealing; boot 2 is a cold boot into
+# the sealed r9nvram, a live switch toggling webfs with venti/fossil kept, and
+# a rollback.
+#
+# Env contract (nix/gates/boot-r9-bootstrap-x64.sh exports it):
+#   R9_ISO R9_SMOKE_LOG R9_BOOT   the ISO and this boot's capture.
+#   R9_FOSSIL_DISK                root Fossil image (#S/sdF0/data, slot 3).
+#   R9_VENTI_DISK                 Venti arena image (#S/sdF1/data, slot 4).
+#   R9_VENTI_INDEX                Venti index image (#S/sdF2/data, slot 5).
+#   R9_FOSSIL_UNIT_DISK           Fossil role image (#S/sdF3/data, slot 6).
+#   R9_BOOT                       1 or 2.
+#   R9_PASSPHRASE                 boot passphrase.
+#   R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_MEM R9_RUN_TAG  machine shape.
+
+set timeout 900
+foreach v {R9_ISO R9_SMOKE_LOG R9_FOSSIL_DISK R9_VENTI_DISK R9_VENTI_INDEX R9_FOSSIL_UNIT_DISK R9_BOOT R9_PASSPHRASE} {
+    if {![info exists env($v)]} {
+        puts stderr "boot-r9-bootstrap-x64: \$$v unset — run via nix/gates/boot-r9-bootstrap-x64.sh"
+        exit 2
+    }
+}
+set boot $env(R9_BOOT)
+if {$boot ni {1 2}} {
+    puts stderr "boot-r9-bootstrap-x64: R9_BOOT=$boot: want 1 or 2"
+    exit 2
+}
+set pass $env(R9_PASSPHRASE)
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9blx64-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "qemu64"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -drive file=$env(R9_FOSSIL_DISK),format=raw,if=none,id=sd0,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd0,addr=0x3 \
+    -drive file=$env(R9_VENTI_DISK),format=raw,if=none,id=sd1,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd1,addr=0x4 \
+    -drive file=$env(R9_VENTI_INDEX),format=raw,if=none,id=sd2,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd2,addr=0x5 \
+    -drive file=$env(R9_FOSSIL_UNIT_DISK),format=raw,if=none,id=sd3,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd3,addr=0x6 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "boot-r9-bootstrap-x64: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+set fatal {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|pushword but no argv|init: (?:exec error|sleeping because exec failed)[^\r\n]*|LB2-(?:FAIL|BOOT1-FAIL|BOOT2-FAIL|SWITCH-FAIL|ROLLBACK-FAIL)|r9-system: FAIL|devmnt: server error)}
+set bad $fatal
+set noise {(?:[^\r\n]*\r*\n){0,200}}
+
+proc stage {name re} {
+    global bad
+    expect {
+        -re $re { puts stderr "boot-r9-bootstrap-x64: stage ok — $name" }
+        -re $bad {
+            fail $name "kernel panic/fault, init exec failure, or check failure before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc stage_fossil {name} {
+    global bad
+    expect {
+        -re {fossil\.\.\.} { puts stderr "boot-r9-bootstrap-x64: stage ok — $name" }
+        -re {paqfs\.\.\.} { fail $name "paqfs... appeared — booted from the initrd, not Fossil root" }
+        -re $bad {
+            fail $name "kernel panic/fault, init exec failure, or check failure before the stage (the capture has the line)"
+        }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc cmd {line} {
+    after 200
+    send -- "$line\r"
+}
+
+proc run {name line lineArgs} {
+    global bad noise
+    cmd $line
+    set esc $line
+    regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+    expect {
+        -re "% $noise$esc\r*\n" {}
+        -re $bad { fail $name "kernel panic/fault or check failure before the command echo" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for command echo" }
+    }
+    foreach pattern $lineArgs {
+        expect {
+            -re $pattern { }
+            -re $bad { fail $name "check failure/panic in command output" }
+            eof     { fail $name "qemu exited early" }
+            timeout { fail $name "timed out waiting for output: $pattern" }
+        }
+    }
+    expect {
+        -re {(?=% )} { puts stderr "boot-r9-bootstrap-x64: stage ok — $name" }
+        -re $bad { fail $name "check failure/panic before prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for prompt" }
+    }
+}
+
+proc run_script {name line marker} {
+    global bad noise
+    cmd $line
+    set esc $line
+    regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+    expect {
+        -re "% $noise$esc\r*\n" {}
+        -re $bad { fail $name "kernel panic/fault or check failure before the command echo" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for command echo" }
+    }
+    expect {
+        -re $marker { puts stderr "boot-r9-bootstrap-x64: stage ok — $name" }
+        -re $bad { fail $name "check failure/panic before marker" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for $marker" }
+    }
+    expect {
+        -re {(?=% )} { }
+        -re $bad { fail $name "check failure/panic before prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for prompt after $name" }
+    }
+}
+
+proc fresh_prompt {name} {
+    global bad
+    cmd {}
+    expect {
+        -re {\r*\n(?=% $)} { puts stderr "boot-r9-bootstrap-x64: stage ok — $name" }
+        -re $bad { fail $name "kernel panic/fault or check failure before a prompt" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out waiting for a prompt" }
+    }
+}
+
+proc passphrase {name} {
+    global bad pass
+    expect {
+        -re {r9nvram Boot Passphrase: } {
+            puts stderr "boot-r9-bootstrap-x64: stage ok — $name prompt"
+            after 200
+            send -- "$pass\r"
+        }
+        -re $bad { fail $name "kernel panic/fault or check failure before the passphrase prompt" }
+        eof     { fail $name "qemu exited early before the passphrase prompt" }
+        timeout { fail $name "timed out waiting for the passphrase prompt" }
+    }
+}
+
+stage banner {r9 from the Internet}
+stage_fossil fossil-banner
+stage version {version\.\.\.}
+
+if {$boot == 1} {
+    passphrase install-genesis
+    passphrase boot-unseal
+} else {
+    passphrase cold-unseal
+}
+stage ready {r9-system: ready gen-0001\r*\n}
+fresh_prompt shell
+
+if {$boot == 1} {
+    run_script check-boot1 {rc /cfg/r9/check-boot1.rc} {LB2-BOOT1-OK}
+} else {
+    run_script check-boot2 {rc /cfg/r9/check-boot2.rc} {LB2-BOOT2-OK}
+    run switch-webfs {r9-rebuild switch --config /cfg/r9/configuration-gen2.nix --arch x86_64 --root / --apply} {
+        {OK gen=gen-0002}
+    }
+    run_script check-switch {rc /cfg/r9/check-switch.rc} {LB2-SWITCH-OK}
+    run rollback {r9-rebuild rollback --to gen-0001 --root / --apply} {
+        {Rolled back to gen-0001}
+    }
+    run_script check-rollback {rc /cfg/r9/check-rollback.rc} {LB2-ROLLBACK-OK}
+}
+
+puts stderr "boot-r9-bootstrap-x64: ALL STAGES PASS — boot $boot of 2"
+cleanup
+exit 0
