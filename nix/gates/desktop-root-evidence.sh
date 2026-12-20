@@ -285,7 +285,7 @@ fn ev_gap2 {
 	echo '--- ns'
 	cu ns
 	echo '--- env_read'
-	for(v in init path cputype objtype service){
+	for(v in init cputype objtype service){
 		if(cu test -s /env/$v){
 			echo 'env_'$v'='^`{cat /env/$v}
 		}
@@ -299,10 +299,10 @@ fn ev_gap2 {
 	cat /tmp/gap2-unmount.log
 	ls -l /env
 	echo '--- root_env_read'
-	for(v in init config bin path cputype objtype service user home){
+	for(v in init config bin path home){
 		if(cu test -s /env/$v){
-			vval=`{cat /env/$v}
-			if(! ~ $#vval 0) echo 'root_env_'$v'='^$vval
+			echo 'root_env_file='$v
+			cu xd -c /env/$v
 		}
 	}
 	/bin/bind -c '#e' /env
@@ -1351,13 +1351,13 @@ full_script() {
 	# A corrupt pointed generation: rio keeps the example and reports once.
 	local before
 	before=$(grep -a -c 'keeping last good' "$SERIAL_LOG" || true)
-	switch_to corrupt "${FB_BASE}1" corrupt-current
+	switch_to corrupt "gen-$((FB_BASE + 1))" corrupt-current
 	meta corrupt_diagnostics "$(( $(grep -a -c 'keeping last good' "$SERIAL_LOG" || true) - before ))"
 	grep -a 'keeping last good' "$SERIAL_LOG" | tr -d '\r' >"$RUN/corrupt-diagnostics.txt" || true
 	record_pids after-corrupt
 
 	# Missing wallpaper: solid #553344 fallback; then the asset appears and menu Reload retries it.
-	switch_to missing-wall "${FB_BASE}2" missing-wallpaper-solid
+	switch_to missing-wall "gen-$((FB_BASE + 2))" missing-wallpaper-solid
 	ev putasset
 	meta putasset "$LAST_STATUS"
 	sleep "$FOLLOW_WAIT"
@@ -1368,8 +1368,8 @@ full_script() {
 	px_meta after-menu-reload 8 $((YRES - 8))
 	meta reload_pixels_vs_before "$(same_pixels asset-present-before-reload after-menu-reload)"
 
-	switch_to plan9font "${FB_BASE}3" plan9-font-tga-tile
-	switch_to missing-font "${FB_BASE}4" missing-font-builtin
+	switch_to plan9font "gen-$((FB_BASE + 3))" plan9-font-tga-tile
+	switch_to missing-font "gen-$((FB_BASE + 4))" missing-font-builtin
 	ev probe
 	cp "$LAST_FILE" "$RUN/probe-late.txt"
 	local px_corrupt px_wall px_p9 px_font diag reload
