@@ -442,9 +442,13 @@ for item in bundle["files"]:
     os.chmod(dest, 0o644)
 PY
 
-          # Launch base overlay (README.md section 2, correction 8).
-          cp xtask/fixtures/root/rc/launch-base/termrc stage/rc/bin/termrc
-          cp xtask/fixtures/root/rc/launch-base/cpurc stage/rc/bin/cpurc
+          # Launch base overlay (README.md section 2, correction 8): bootfs and
+          # chain need termrc/cpurc supplied here; desktop-base stages its own
+          # desktop session termrc (and cpurc), whose manifest wins.
+          if [ "${manifestName}" != "desktop-base" ]; then
+            cp xtask/fixtures/root/rc/launch-base/termrc stage/rc/bin/termrc
+            cp xtask/fixtures/root/rc/launch-base/cpurc stage/rc/bin/cpurc
+          fi
           cp xtask/fixtures/root/build/${ai.buildDir}/r9-bootstrap \
             stage/rc/bin/r9-bootstrap
           chmod 0755 stage/rc/bin/termrc stage/rc/bin/cpurc \
