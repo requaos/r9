@@ -677,6 +677,12 @@ fn namec_walk(
                 if old.dev == DEV_MNT {
                     swept.push(old);
                 }
+            } else if c.dev == DEV_MNT {
+                let mut nc = crate::devmnt::clone_chan(c)
+                    .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
+                nc.path = c.path.clone();
+                let old = core::mem::replace(c, nc);
+                swept.push(old);
             }
             prev_end = end;
             continue;
