@@ -25,6 +25,10 @@
 #                          reuses the same persistent copy across resolutions
 #                          and kills QEMU outright between them.
 #   R9_KERNEL_PKG          ignored (the launcher plan names the kernel/initrd).
+#   R9_EVIDENCE_KERNEL_PKG / R9_EVIDENCE_INITRD  optional prebuilt store paths
+#                          passed as the venue's kernelPackage/initrd overrides.
+#   R9_EVIDENCE_IMAGE_SIZE_MIB  root image size for the launcher plan (default
+#                          8192; the Contract 6 live-switch generations need it).
 #   R9_ROOT                r9 checkout (default $PWD).
 #   R9_QEMU                real qemu binary (default qemu-system-aarch64).
 #   R9_EVIDENCE_OUT        evidence dir (default target/gates/t8-6/root-evidence/<utc>-<rev>).
@@ -187,6 +191,14 @@ trap 'exit 130' INT TERM
 
 # --- the launcher plan, its image and the generated fixtures -------------
 
+plan_overrides=(--set "venue.imageSizeMiB=${R9_EVIDENCE_IMAGE_SIZE_MIB:-8192}")
+if [ -n "${R9_EVIDENCE_KERNEL_PKG:-}" ]; then
+	plan_overrides+=(--set "venue.kernelPackage=$R9_EVIDENCE_KERNEL_PKG")
+fi
+if [ -n "${R9_EVIDENCE_INITRD:-}" ]; then
+	plan_overrides+=(--set "venue.initrd=$R9_EVIDENCE_INITRD")
+fi
+
 r9_vm_print() {
 	local dir=$1
 	shift
@@ -197,7 +209,9 @@ r9_vm_print() {
 				-u R9_SMP -u R9_MEM -u R9_CPU -u R9_QEMU_ARGV -u R9_UEFI \
 				-u R9_ISO_APPEND -u R9_REQUIRE \
 				R9_ACCEL="${R9_EVIDENCE_ACCEL:-hvf}" \
-				nix run .#r9-vm -- --print --run-dir "$dir" "$@" gates/nix/desktop-a64.nix
+				nix run .#r9-vm -- --print --run-dir "$dir" \
+					${plan_overrides[@]+"${plan_overrides[@]}"} "$@" \
+					gates/nix/desktop-a64.nix
 	)
 }
 
@@ -529,12 +543,12 @@ log "fixture HTTP server: 127.0.0.1:$HTTP_PORT (guest sees 10.0.2.2:$HTTP_PORT),
 # The boot script gets this wrapper as R9_QEMU: it swaps the serial backend for a
 # socket the helper pumps, adds the QMP socket, and applies the display override.
 write_wrapper() {
-	local wrapper=$1 serial=$2 argv_log=$3 plan_argv=$4
+	local wrapper=$1 serial=$2 qmp=$3 argv_log=$4 plan_argv=$5
 	local display=
 	if [ -n "${R9_EVIDENCE_QEMU_DISPLAY:-}" ]; then display=$R9_EVIDENCE_QEMU_DISPLAY; fi
-	python3 -I - "$wrapper" "$REAL_QEMU" "$serial" "$display" "$argv_log" "$plan_argv" <<'PY'
+	python3 -I - "$wrapper" "$REAL_QEMU" "$serial" "$qmp" "$display" "$argv_log" "$plan_argv" <<'PY'
 import pathlib, shlex, sys
-wrapper, real, serial, display, argv_log, plan_argv = sys.argv[1:]
+wrapper, real, serial, qmp, display, argv_log, plan_argv = sys.argv[1:]
 raw = pathlib.Path(plan_argv).read_text().splitlines()
 if not raw:
     raise SystemExit("write_wrapper: empty qemu.argv")
@@ -543,7 +557,7 @@ i = 1
 seen_display = False
 while i < len(raw):
     arg = raw[i]
-    if arg in ("-display", "-serial"):
+    if arg in ("-display", "-serial", "-qmp"):
         if i + 1 >= len(raw):
             raise SystemExit(f"write_wrapper: {arg} without a value")
         val = raw[i + 1]
@@ -551,6 +565,8 @@ while i < len(raw):
         if arg == "-display":
             seen_display = True
             args += ["-display", display or val]
+        elif arg == "-qmp":
+            args += ["-qmp", f"unix:{qmp},server=on,wait=off"]
         else:
             args += ["-chardev", f"socket,id=r9evser,path={serial},server=on,wait=off",
                      "-serial", "chardev:r9evser"]
@@ -619,7 +635,7 @@ send_line() {
 
 wait_serial() {
 	local pattern=$1 limit=$2 waited=0
-	while ! tr -d '\r' <"$SERIAL_LOG" 2>/dev/null | grep -q -- "$pattern"; do
+	while ! grep -a -q -- "$pattern" "$SERIAL_LOG" 2>/dev/null; do
 		kill -0 "$BOOT_PID" 2>/dev/null || return 1
 		[ "$waited" -lt "$((limit * 2))" ] || return 1
 		sleep 0.5
@@ -874,7 +890,7 @@ boot() {
 	mkfifo "$FIFO"
 	local launcher_dir="$RUN/launcher"
 	mkdir -p "$launcher_dir"
-	QMP="$launcher_dir/qmp.sock"
+	QMP="$SOCKDIR/qmp-$res.sock"
 
 	BOOT_INDEX=$((BOOT_INDEX + 1))
 	if [ "$EVIDENCE_CASE" = default ]; then
@@ -973,7 +989,7 @@ PY
 	ln -sfn "$abs_disk" "$launcher_dir/root.img"
 
 	local wrapper="$SOCKDIR/qemu-$res"
-	write_wrapper "$wrapper" "$SERIAL_SOCK" "$RUN/qemu-argv.txt" "$argv_file"
+	write_wrapper "$wrapper" "$SERIAL_SOCK" "$QMP" "$RUN/qemu-argv.txt" "$argv_file"
 
 	local shape_line
 	shape_line=$(python3 -I - "$argv_file" <<'PY'
@@ -1775,6 +1791,7 @@ acme_case() {
 	acme_dclick $((tx + 1)) "$(acme_line_y 3)"
 	acme_click middle $((tx + 4 * cw + cw / 2)) "$(acme_line_y 3)" 3000
 	shot acme-long
+	sleep "${R9_EVIDENCE_ACME_LONG_WAIT:-3}"
 
 	# /mnt/acme as the commands saw it, read back from the startup rc window.
 	acme_shell
@@ -1980,10 +1997,18 @@ samplumb_case() {
 
 	# B3 held in the file layer shows the file menu; released far from it, nothing is chosen.
 	local mx=$((cx0 + (cx1 - cx0) / 3)) my=$((cmdy1 + (cy1 - cmdy1) / 2))
-	input "mv:$mx,$my" sl:400
+	input "mv:$mx,$my" sl:150 bd:left sl:80 bu:left sl:400
 	shot sam-before-menu
-	input bd:right sl:800
-	shot sam-b3-menu
+	input bd:right sl:"${R9_EVIDENCE_B3_HOLD:-800}"
+	local tries=0 dmenu=0
+	while [ "$tries" -lt "${R9_EVIDENCE_MENU_WAIT:-60}" ]; do
+		shot sam-b3-menu
+		dmenu=$(region_same_in sam-before-menu sam-b3-menu $((mx - 150)) $((my - 120)) $((mx + 150)) $((my + 120)))
+		case "$dmenu" in ''|*[!0-9]*) dmenu=0 ;; esac
+		[ "$dmenu" -gt 0 ] && break
+		sleep 1
+		tries=$((tries + 1))
+	done
 	input "mv:$((cx1 - 12)),$((cy1 - 8))" sl:300 bu:right sl:800
 	shot sam-b3-released
 	d1=$(region_same_in sam-before-menu sam-b3-menu $((mx - 150)) $((my - 120)) $((mx + 150)) $((my + 120)))
@@ -2023,10 +2048,10 @@ samplumb_case() {
 
 	# Plumb into samterm: a delayed `plumb -d edit`, so it lands while sam has the
 	# focus; samterm types `B <file>` into the command layer and wants a sweep.
-	ev samplumb 6 "$plumbfile"
+	ev samplumb "${R9_EVIDENCE_SAM_PLUMB_DELAY:-6}" "$plumbfile"
 	sp_click left "$wx" "$wy" 800
 	shot sam-before-plumb
-	sleep 9
+	sleep "${R9_EVIDENCE_SAM_PLUMB_WAIT:-9}"
 	shot sam-plumbed
 	d1=$(region_same_in sam-before-plumb sam-plumbed $((cx0 + 20)) "$cy0" "$cx1" "$cmdy1")
 	sp_click right "$sweepx" "$sweepy" 3000

@@ -135,10 +135,16 @@ def step_events(step, width, height):
     raise SystemExit(f"qmp: bad step {step!r}")
 
 
-def run_steps(qmp, width, height, steps):
+QMP_SCALE = float(os.environ.get("R9_EVIDENCE_QMP_SCALE", "1"))
+TRACE_SCALE = float(os.environ.get("R9_EVIDENCE_TRACE_SCALE", "1"))
+
+
+def run_steps(qmp, width, height, steps, scale=None):
+    if scale is None:
+        scale = QMP_SCALE
     for step in steps:
         if step.startswith("sl:"):
-            time.sleep(int(step[3:]) / 1000)
+            time.sleep(int(step[3:]) / 1000 * scale)
             continue
         if "+" in step and not step.startswith("text:"):
             batch = [e for part in step.split("+") for b in step_events(part, width, height) for e in b]
@@ -146,7 +152,7 @@ def run_steps(qmp, width, height, steps):
             continue
         for batch in step_events(step, width, height):
             qmp.call("input-send-event", events=batch)
-            time.sleep(0.012)
+            time.sleep(0.012 * scale)
 
 
 # Design §5 traces under the staged example bindings (ctrl+right=button2, alt+left=button3,
@@ -221,12 +227,13 @@ def run_traces(qmp, width, height, cx, cy, out, hover):
     names = {"MOVE": f"mv:{cx + 12},{cy + 9}", "HOVER": f"mv:{hover[0]},{hover[1]}", "BACK": f"mv:{cx},{cy}"}
     for index, (name, steps, expect, note) in enumerate(TRACES):
         marker = (cx - 60 + index * 3, cy - 40)
-        run_steps(qmp, width, height, [f"mv:{marker[0]},{marker[1]}", "sl:150", f"mv:{cx},{cy}", "sl:150"])
+        run_steps(qmp, width, height, [f"mv:{marker[0]},{marker[1]}", "sl:150", f"mv:{cx},{cy}", "sl:150"],
+                  TRACE_SCALE)
         expanded = [names.get(s, s) for s in steps.split()]
-        run_steps(qmp, width, height, expanded)
-        time.sleep(0.4)
+        run_steps(qmp, width, height, expanded, TRACE_SCALE)
+        time.sleep(0.4 * TRACE_SCALE)
         table.append({"name": name, "marker": marker, "steps": steps, "expect": expect, "note": note})
-    run_steps(qmp, width, height, [f"mv:{cx - 60 + len(TRACES) * 3},{cy - 40}", "sl:150"])
+    run_steps(qmp, width, height, [f"mv:{cx - 60 + len(TRACES) * 3},{cy - 40}", "sl:150"], TRACE_SCALE)
     with open(out, "w") as handle:
         json.dump(table, handle, indent=1)
 
