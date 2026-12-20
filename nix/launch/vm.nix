@@ -44,6 +44,7 @@ let
       supply = {
         nixDir = ${nixDir};
         hostSystem = "${hostSystem}";
+        r9Image = flake.r9Image."${hostSystem}";
         qemu = {
           x86_64 = "qemu-system-x86_64";
           aarch64 = "qemu-system-aarch64";

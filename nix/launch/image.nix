@@ -14,6 +14,8 @@
 #     budgetMiB ? 128,          # Fossil cache budget passed to mkfossil
 #     indexMiB ? 8,             # index disk size when the configuration names one
 #     signingSeed ? <fixed>,    # 64-hex Ed25519 seed (fixed for reproducibility)
+#     extraConfigs ? { },       # { "<root path>.nix" = { module = <node module>; overrides ? [ ... ]; }; }
+#     extraFiles ? { },         # { "<root path>" = <content or file path>; }
 #   } -> derivation
 #     $out/root.img             # the Fossil root disk, packed with --verify
 #     $out/index.img            # present when boot.root.indexDevice/indexPartition set
@@ -114,6 +116,7 @@ let
       ));
       indexDevice = spec.boot.root.indexDevice or null;
       fossilIndex = spec.services.fossil.indexPartition or null;
+      pkgIndex = spec.system.pkgIndex or null;
     };
 
   # ---- configuration import closure (staged with the image) ----------------
@@ -134,13 +137,12 @@ let
         else acc ++ [ part ];
     in builtins.concatStringsSep "/" (lib.foldl' step [ ] parts);
 
-  collectConfigFiles = configuration:
+  collectConfigFiles = configuration: rootStageRel:
     let
       configurationPath =
         if builtins.isPath configuration then configuration
         else if builtins.isString configuration then builtins.toPath configuration
         else throw "r9Image: configuration must be a path to a .nix module";
-      rootStageRel = "cfg/r9/configuration.user.nix";
       walk = seen: originFile: stageRel: text:
         let
           tokens = lib.unique (scanImports text);
@@ -368,15 +370,15 @@ let
       budgetMiB = args.budgetMiB or 128;
       indexMiB = args.indexMiB or 8;
       signingSeed = args.signingSeed or defaultSigningSeed;
+      extraConfigs = args.extraConfigs or { };
+      extraFiles = args.extraFiles or { };
       faultDeleteBlob = args._faultDeleteBlob or false;
 
       ai = archInfo arch;
       manifestName = pickBaseManifest { inherit ai kernelProfile baseManifest; };
 
-      configBundleInfo = collectConfigFiles configuration;
-      configurationPath = configBundleInfo.configurationPath;
-      configBundle = pkgs.writeText "r9-config-bundle.json"
-        (builtins.toJSON { files = configBundleInfo.files; });
+      primaryBundle = collectConfigFiles configuration "cfg/r9/configuration.user.nix";
+      configurationPath = primaryBundle.configurationPath;
 
       eval = evalConfiguration { inherit configurationPath ai kernelProfile; };
       closure = eval.closure;
@@ -384,16 +386,93 @@ let
         if eval.indexDevice != null then eval.indexDevice else eval.fossilIndex;
       hasIndex = indexDevice != null;
 
-      md = manifestData { inherit ai manifestName; };
-      baseTree = baseTreeFor { inherit ai manifestName; };
+      normalizeExtraConfig = raw:
+        if lib.isPath raw || lib.isString raw then
+          { module = raw; overrides = [ ]; }
+        else
+          { module = raw.module; overrides = raw.overrides or [ ]; };
 
+      extraSpecs = lib.mapAttrsToList (dest: raw:
+        let
+          cfg = normalizeExtraConfig raw;
+          userRel = lib.removeSuffix ".nix" dest + ".user.nix";
+          bundle = collectConfigFiles cfg.module userRel;
+          cfgEval = evalConfiguration {
+            configurationPath = bundle.configurationPath;
+            inherit ai kernelProfile;
+          };
+          pkgIndex =
+            if (cfgEval.pkgIndex or null) == null then "/cfg/r9/pkgs.idx"
+            else cfgEval.pkgIndex;
+          overrides = map (o:
+            let
+              crate =
+                if builtins.hasAttr o.name r9pkgs.catalog
+                then r9pkgs.catalog.${o.name}.binary_crate
+                else null;
+            in
+            if crate == null then
+              throw "r9Image: extraConfigs override ${o.name}: not a binary catalog package"
+            else
+              o // { inherit crate; }) cfg.overrides;
+        in {
+          inherit dest userRel bundle cfgEval pkgIndex overrides;
+        }) extraConfigs;
+
+      allConfigFiles = lib.foldl' (acc: f:
+        if lib.any (x: x.path == f.path) acc then
+          if (lib.findFirst (x: x.path == f.path) null acc).content == f.content
+          then acc
+          else throw "r9Image: two configs stage different content at ${f.path}"
+        else acc ++ [ f ]) [ ]
+        (primaryBundle.files ++ lib.concatMap (e: e.bundle.files) extraSpecs);
+      configBundle = pkgs.writeText "r9-config-bundle.json"
+        (builtins.toJSON { files = allConfigFiles; });
+
+      primaryExtraSpecs = lib.filter (e: e.pkgIndex == "/cfg/r9/pkgs.idx") extraSpecs;
+      extraIndexPaths = lib.unique (lib.filter (p: p != "/cfg/r9/pkgs.idx")
+        (map (e: e.pkgIndex) extraSpecs));
+      primaryPublish = {
+        indexStagePath = "cfg/r9/pkgs.idx";
+        indexFile = "pkgs.idx";
+        logFile = "publish.log";
+        alias = "pkgs";
+        closure = lib.sort builtins.lessThan (lib.unique
+          (closure ++ lib.concatMap (e: e.cfgEval.closure) primaryExtraSpecs));
+        overrides = lib.concatMap (e: e.overrides) primaryExtraSpecs;
+      };
+      extraPublishes = lib.imap0 (i: p:
+        let entries = lib.filter (e: e.pkgIndex == p) extraSpecs; in {
+          indexStagePath = lib.removePrefix "/" p;
+          indexFile = "extra-${toString i}.idx";
+          logFile = "extra-${toString i}.idx.log";
+          alias = lib.removeSuffix ".idx" (baseNameOf p);
+          closure = lib.sort builtins.lessThan (lib.unique
+            (lib.concatMap (e: e.cfgEval.closure) entries));
+          overrides = lib.concatMap (e: e.overrides) entries;
+        }) extraIndexPaths;
+      publishes = [ primaryPublish ] ++ extraPublishes;
+      allOverrides = lib.concatMap (g: g.overrides) publishes;
+
+      closureCsv = lib.concatStringsSep "," primaryPublish.closure;
+      closureGuard =
+        if primaryPublish.closure == [ ] then
+          throw "r9Image: configuration package closure is empty"
+        else closureCsv;
+
+      allClosures = lib.sort builtins.lessThan (lib.unique
+        (closure ++ lib.concatMap (e: e.cfgEval.closure) extraSpecs));
       closureCrates = lib.unique (lib.filter (x: x != null)
         (map (name:
           if builtins.hasAttr name r9pkgs.catalog
           then r9pkgs.catalog.${name}.binary_crate
-          else null) closure));
+          else null) allClosures));
       cratesToBuild = lib.filter (c:
         c != "r9-rebuild" && !(builtins.elem c md.programs)) closureCrates;
+
+      md = manifestData { inherit ai manifestName; };
+      baseTree = baseTreeFor { inherit ai manifestName; };
+
       stageVendorLocks = lockFilesFor (
         [ (root + "/Cargo.lock") ]
         ++ (if cratesToBuild != [ ] then [ toolchainLockFile ] else [ ])
@@ -401,11 +480,95 @@ let
           cratesToBuild);
       stageVendor = mkVendor "image-${ai.nixArch}-${manifestName}" stageVendorLocks;
 
-      closureCsv = lib.concatStringsSep "," closure;
-      closureGuard =
-        if closure == [ ] then
-          throw "r9Image: configuration package closure is empty"
-        else closureCsv;
+      normalizeExtraFile = value:
+        if lib.isPath value then
+          { content = builtins.readFile value; size = null; mode = "0644"; }
+        else if builtins.isString value then
+          { content = toString value; size = null; mode = "0644"; }
+        else
+          { content = value.content or ""; size = value.size or null; mode = value.mode or "0644"; };
+
+      extrasManifest = pkgs.writeText "r9-image-extras.json" (builtins.toJSON {
+        extraFiles = lib.mapAttrsToList (dest: value:
+          let f = normalizeExtraFile value; in {
+            path = dest;
+            inherit (f) content size mode;
+          }) extraFiles;
+        publishes = map (g: {
+          inherit (g) indexFile alias indexStagePath;
+        }) publishes;
+      });
+
+      indexDir = path:
+        builtins.concatStringsSep "/"
+          (lib.init (lib.splitString "/" path));
+
+      overrideFlags = g:
+        lib.concatMapStringsSep " "
+          (o: "--override ${lib.escapeShellArg "${o.name}=${o.version}:"}\"$PWD/publish/override-${o.name}.elf\"")
+          g.overrides;
+
+      publishCommand = g: ''
+        "$XTASK" pkg-publish --arch ${ai.xtaskArch} \
+          --only ${lib.escapeShellArg (lib.concatStringsSep "," g.closure)} \
+          --out "$PWD/publish/${g.indexFile}" \
+          --venti-dir "$PWD/publish/pkgs-store" \
+          --signing-seed ${signingSeed} \
+          --elf-dir "$PWD/elfs" ${overrideFlags g} \
+          > publish/${g.logFile} 2>&1 || {
+            ${pkgs.coreutils}/bin/tail -80 publish/${g.logFile} >&2
+            exit 1
+          }
+      '';
+
+      overrideSetup = lib.concatMapStrings (o: ''
+        _crate=${lib.escapeShellArg o.crate}
+        if [ ! -f "elfs/$_crate.elf" ]; then
+          "$XTASK" std --arch ${ai.xtaskArch} --program "$_crate"
+          cp -L "target/std/${ai.archDir}/$_crate.elf" "elfs/$_crate.elf"
+        fi
+        cp -L "elfs/$_crate.elf" "publish/override-${o.name}.elf"
+        chmod u+w "publish/override-${o.name}.elf"
+        printf '%s' ${lib.escapeShellArg o.append} >> "publish/override-${o.name}.elf"
+      '') allOverrides;
+
+      publishExtraCommands = lib.concatMapStrings (g: ''
+        ${publishCommand g}
+        PUB2=$(${pkgs.gnused}/bin/sed -n \
+          's/.*pubkey=\([0-9a-f]\{64\}\).*/\1/p' publish/${g.logFile} \
+          | ${pkgs.coreutils}/bin/tail -1)
+        if [ -z "$PUB2" ]; then
+          cat publish/${g.logFile} >&2
+          echo "r9Image: pkg-publish printed no pubkey" >&2
+          exit 1
+        fi
+        if [ "$PUB2" != "$PUB" ]; then
+          echo "r9Image: publisher keys differ for ${g.indexStagePath}" >&2
+          exit 1
+        fi
+        mkdir -p stage/${indexDir g.indexStagePath}
+        cp publish/${g.indexFile} stage/${g.indexStagePath}
+        chmod 0644 stage/${g.indexStagePath}
+      '') extraPublishes;
+
+      configSpecs = [ {
+        dest = "cfg/r9/configuration.nix";
+        userRel = "cfg/r9/configuration.user.nix";
+      } ] ++ map (e: { inherit (e) dest userRel; }) extraSpecs;
+
+      wrapperCommands = lib.concatMapStrings (s: ''
+        mkdir -p stage/${indexDir s.dest}
+        cat > stage/${s.dest} <<EOF
+{ config, lib, pkgs, ... }:
+{
+  imports = [ ./${baseNameOf s.userRel} ];
+  mesh.join.rootCaPub = lib.mkForce "$PUB";
+  system.arch = lib.mkForce "${ai.nixArch}";
+  boot.kernelProfile = lib.mkForce "${kernelProfile}";
+}
+EOF
+        chmod 0644 stage/${s.dest}
+      '') configSpecs;
 
       stageNative = baseNative ++ [ pkgs.python3 ];
 
@@ -456,6 +619,20 @@ PY
           cp ${baseTree}/elfs/r9-rebuild.elf \
             stage/${ai.objtype}/bin/r9-rebuild
           chmod 0755 stage/${ai.objtype}/bin/r9-rebuild
+          if [ ${if ai.nixArch == "x86_64" then "1" else "0"} = "1" ] \
+            && [ -e ${baseTree}/elfs/coreutils.elf ]; then
+            cp ${baseTree}/elfs/coreutils.elf stage/${ai.objtype}/bin/test
+            cp ${baseTree}/elfs/coreutils.elf stage/${ai.objtype}/bin/hcmp
+            chmod 0755 stage/${ai.objtype}/bin/test \
+              stage/${ai.objtype}/bin/hcmp
+          fi
+          if [ ${if ai.nixArch == "x86_64" then "1" else "0"} = "1" ] \
+            && [ -e ${baseTree}/elfs/nettools.elf ]; then
+            mkdir -p stage/${ai.objtype}/bin/ip
+            cp ${baseTree}/elfs/nettools.elf \
+              stage/${ai.objtype}/bin/ip/ipconfig
+            chmod 0755 stage/${ai.objtype}/bin/ip/ipconfig
+          fi
           if [ ! -e stage/adm/users ]; then
             printf '0:glenda:secret:Glenda McGlashan:adm\n' > stage/adm/users
             chmod 0644 stage/adm/users
@@ -470,23 +647,17 @@ PY
 
           cargo build --release --locked --package xtask --bin xtask
           XTASK="$PWD/target/release/xtask"
-          "$XTASK" pkg-publish --arch ${ai.xtaskArch} \
-            --only ${lib.escapeShellArg closureGuard} \
-            --out "$PWD/publish/pkgs.idx" \
-            --venti-dir "$PWD/publish/pkgs-store" \
-            --signing-seed ${signingSeed} \
-            --elf-dir "$PWD/elfs" > publish/publish.log 2>&1 || {
-              ${pkgs.coreutils}/bin/tail -80 publish/publish.log >&2
-              exit 1
-            }
+          ${overrideSetup}
+          ${publishCommand primaryPublish}
           PUB=$(${pkgs.gnused}/bin/sed -n \
-            's/.*pubkey=\([0-9a-f]\{64\}\).*/\1/p' publish/publish.log \
+            's/.*pubkey=\([0-9a-f]\{64\}\).*/\1/p' publish/${primaryPublish.logFile} \
             | ${pkgs.coreutils}/bin/tail -1)
           if [ -z "$PUB" ]; then
-            cat publish/publish.log >&2
+            cat publish/${primaryPublish.logFile} >&2
             echo "r9Image: pkg-publish printed no pubkey" >&2
             exit 1
           fi
+          ${publishExtraCommands}
 
           cp publish/pkgs.idx stage/cfg/r9/pkgs.idx
           chmod 0644 stage/cfg/r9/pkgs.idx
@@ -497,17 +668,48 @@ PY
             fi
           done
 
-          # Wrapper configuration with the publisher pubkey injected.
-          cat > stage/cfg/r9/configuration.nix <<EOF
-{ config, lib, pkgs, ... }:
-{
-  imports = [ ./configuration.user.nix ];
-  mesh.join.rootCaPub = lib.mkForce "$PUB";
-  system.arch = lib.mkForce "${ai.nixArch}";
-  boot.kernelProfile = lib.mkForce "${kernelProfile}";
-}
-EOF
-          chmod 0644 stage/cfg/r9/configuration.nix
+          # Wrapper configurations with the publisher pubkey injected.
+          ${wrapperCommands}
+
+          ${pkgs.python3}/bin/python3 - ${extrasManifest} "$PUB" "$PWD/publish" "$PWD/stage" ${ai.nixArch} ${ai.objtype} <<'PY'
+import json, os, re, sys
+manifest_path, pub, publish_dir, stage, arch, objtype = sys.argv[1:7]
+with open(manifest_path) as fh:
+    data = json.load(fh)
+scores = {}
+for group in data["publishes"]:
+    table = {}
+    with open(os.path.join(publish_dir, group["indexFile"])) as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 4 and parts[0] == "pkg":
+                table[parts[1]] = parts[3]
+    scores[group["alias"]] = table
+token = re.compile(r"@(ROOT_CA_PUB|OBJTYPE|ARCH|SCORE:([A-Za-z0-9._-]+):([A-Za-z0-9._-]+))@")
+def substitute(match):
+    name = match.group(1)
+    if name == "ROOT_CA_PUB":
+        return pub
+    if name == "OBJTYPE":
+        return objtype
+    if name == "ARCH":
+        return arch
+    alias, pkg = match.group(2), match.group(3)
+    if alias not in scores or pkg not in scores[alias]:
+        raise SystemExit(f"r9Image: extra file token {match.group(0)}: no score")
+    return scores[alias][pkg]
+for item in data["extraFiles"]:
+    rel = item["path"]
+    if rel.startswith("/") or ".." in rel.split("/"):
+        raise SystemExit(f"r9Image: bad extra file path {rel}")
+    dest = os.path.join(stage, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w") as out:
+        out.write(token.sub(substitute, item["content"]))
+    if item.get("size") is not None:
+        os.truncate(dest, int(item["size"]))
+    os.chmod(dest, int(item.get("mode", "0644"), 8))
+PY
 
           if [ ${if faultDeleteBlob then "1" else "0"} = "1" ]; then
             rm -f stage/cfg/r9/pkgs-store/*

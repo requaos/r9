@@ -159,6 +159,83 @@ in
         bootstrap and prints nothing new.
       '';
     };
+    imageBootstrap = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        What r9Image is asked: true leaves the root without gen-0001, so the
+        guest bootstrap installs it on the first boot; false realizes
+        gen-0001 on the host at image build.
+      '';
+    };
+    baseManifest = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        The base tree manifest r9Image packs under the configuration; null
+        lets r9Image choose by architecture and kernel profile.
+      '';
+    };
+    imageSizeMiB = mkOption {
+      type = types.ints.positive;
+      default = 1024;
+      description = "The root Fossil image size r9Image packs (MiB).";
+    };
+    imageBudgetMiB = mkOption {
+      type = types.ints.positive;
+      default = 128;
+      description = "The Fossil cache budget r9Image passes to mkfossil (MiB).";
+    };
+    imageIndexMiB = mkOption {
+      type = types.ints.positive;
+      default = 8;
+      description = "The index disk size r9Image packs when the configuration names one (MiB).";
+    };
+    extraConfigs = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          module = mkOption {
+            type = types.either types.path types.str;
+            description = "The node module staged at this path.";
+          };
+          overrides = mkOption {
+            type = types.listOf (types.submodule {
+              options = {
+                name = mkOption { type = types.str; };
+                version = mkOption { type = types.str; };
+                append = mkOption { type = types.str; default = ""; };
+              };
+            });
+            default = [ ];
+            description = "pkg-publish --override entries for this configuration's index.";
+          };
+        };
+      });
+      default = { };
+      description = ''
+        Extra configurations r9Image stages into the root (a path -> a node
+        module), each wrapped with the publisher's real mesh.join.rootCaPub.
+        A configuration naming a system.pkgIndex other than
+        /cfg/r9/pkgs.idx gets its own signed index and blobs.
+      '';
+    };
+    extraFiles = mkOption {
+      type = types.attrsOf (types.either (types.either types.path types.str)
+        (types.submodule {
+          options = {
+            content = mkOption { type = types.str; default = ""; };
+            size = mkOption { type = types.nullOr types.ints.unsigned; default = null; };
+            mode = mkOption { type = types.str; default = "0644"; };
+          };
+        }));
+      default = { };
+      description = ''
+        Extra files r9Image stages into the root (destination path -> a
+        file path, content string, or { content ? ""; size ? null; mode ? "0644"; }).
+        Content may use @ROOT_CA_PUB@, @OBJTYPE@, @ARCH@ and
+        @SCORE:<index>:<package>@ tokens.
+      '';
+    };
     r9Config = mkOption {
       type = types.str;
       default = "/cfg/r9/configuration.nix";

@@ -191,10 +191,21 @@ if [ "$print" -eq 0 ]; then
 	while IFS= read -r name; do
 		installs+=("$R9_LAUNCH_FLAKE#$name")
 	done < <(jq -r '.build[]' <<<"$plan_json")
-	built=$(nix build --no-link --print-out-paths "${installs[@]}") ||
-		err "the plan's supply did not build: ${installs[*]}"
-	if [ "$(sort <<<"$built")" != "$(jq -r '.buildPaths[]' <<<"$plan_json" | sort)" ]; then
-		err "the supply built from $R9_LAUNCH_FLAKE is not the plan's — the tree moved under the run; run again"
+	[ "${#installs[@]}" -eq 0 ] || {
+		built=$(nix build --no-link --print-out-paths "${installs[@]}") ||
+			err "the plan's supply did not build: ${installs[*]}"
+		if [ "$(sort <<<"$built")" != "$(jq -r '.buildPaths[]' <<<"$plan_json" | sort)" ]; then
+			err "the supply built from $R9_LAUNCH_FLAKE is not the plan's — the tree moved under the run; run again"
+		fi
+	}
+	image_drv=$(jq -r '.image.drv // empty' <<<"$plan_json")
+	if [ -n "$image_drv" ]; then
+		image_out=$(jq -r '.image.out' <<<"$plan_json")
+		built=$(nix build --no-link --print-out-paths "${image_drv}^out") ||
+			err "the plan's root image did not build: $image_drv"
+		if [ "$built" != "$image_out" ]; then
+			err "the root image built is not the plan's — the tree moved under the run; run again"
+		fi
 	fi
 fi
 
@@ -297,6 +308,7 @@ disk_copy() { # disk_copy IMAGE COPY PERSIST BOOT
 		return 0
 	fi
 	cp --reflink=auto "$1" "$2" || err "copying $1 to $2 failed"
+	chmod u+w "$2" || err "making $2 writable failed"
 }
 marker=$(jq -r .passMarker <<<"$plan_json")
 for n in $(seq "$first" "$last"); do

@@ -115,6 +115,7 @@ match_max 262144
 # The boot's clock, from QEMU's start: the retired drivers' own line, for
 # the wave's measurement.
 set t0 [clock seconds]
+set t0_ms [clock milliseconds]
 spawn {*}$plan(qemu)
 set spawn_pid [exp_pid]
 
@@ -140,8 +141,15 @@ proc fail {name why} {
 }
 
 proc stage {name re} {
+    global boot t0_ms
     expect {
-        -re $re { puts stderr "r9-vm: stage ok — $name" }
+        -re $re {
+            puts stderr "r9-vm: stage ok — $name"
+            if {$name eq "ready"} {
+                set elapsed [expr {([clock milliseconds] - $t0_ms) / 1000.0}]
+                puts stderr [format "== boot %s r9-system: ready at %.1fs" $boot $elapsed]
+            }
+        }
         -re [bad] {
             fail $name "a kernel panic, a failed activation or a check failure before the stage (the capture has the line)"
         }

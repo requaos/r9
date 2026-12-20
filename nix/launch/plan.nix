@@ -44,14 +44,25 @@ let
     if hasPrefix "aarch64-" supply.hostSystem then "aarch64" else "x86_64";
 
   # A gate file is a node module alone, or { node = <node module>; venue =
-  # <these options>; }.
+  # <these options>; }. The node may be a module function or a path to a
+  # module file; the image builder needs the file.
   loaded = import file;
-  nodeModule =
-    if lib.isFunction loaded then loaded
-    else if loaded ? node then loaded.node
-    else throw "r9-vm: ${file} is neither a node module (a function of config, lib and pkgs) nor an attrset with a node";
+  nodeSpec =
+    if builtins.isFunction loaded then
+      { module = loaded; path = file; }
+    else if builtins.isAttrs loaded && loaded ? node then
+      let n = loaded.node; in
+      if builtins.isPath n then
+        { path = toString n; module = import n; }
+      else if builtins.isString n then
+        { path = n; module = import (builtins.toPath n); }
+      else
+        { path = null; module = n; }
+    else
+      throw "r9-vm: ${file} is neither a node module (a function of config, lib and pkgs) nor an attrset with a node";
+  nodeModule = nodeSpec.module;
   venueModule =
-    if lib.isFunction loaded then { } else loaded.venue or { };
+    if builtins.isFunction loaded then { } else loaded.venue or { };
 
   # --arch forces system.arch; without it the configuration's own stands, and
   # a configuration that leaves it gets the build host's.
@@ -73,6 +84,31 @@ let
   }).config;
 
   archName = if node.spec.arch == "aarch64" then "aarch64" else "x86_64";
+
+  imageNeeded = isFossil && v.rootImage == null;
+  imageDrv =
+    if !imageNeeded then null
+    else if nodeSpec.path == null then
+      throw "r9-vm: ${file} has an inline node module; the image builder needs a node module file (node = ./<name>.nix) when venue.rootImage is null"
+    else if !(supply ? r9Image) then
+      throw "r9-vm: the flake carries no r9Image output for ${supply.hostSystem}"
+    else supply.r9Image {
+      configuration = nodeSpec.path;
+      arch = archName;
+      kernelProfile = c.boot.kernelProfile;
+      bootstrap = v.imageBootstrap;
+      baseManifest = v.baseManifest;
+      sizeMiB = v.imageSizeMiB;
+      budgetMiB = v.imageBudgetMiB;
+      indexMiB = v.imageIndexMiB;
+      extraConfigs = v.extraConfigs;
+      extraFiles = v.extraFiles;
+    };
+  imageRoot = if imageNeeded then "${imageDrv.outPath}/root.img" else null;
+  imageIndex =
+    if imageNeeded && indexDevice != null
+    then "${imageDrv.outPath}/index.img"
+    else null;
 
   # The profile's package is the flake's, by the profile's name; its files
   # are the profile's.  The venue's own kernel package is a directory laid
@@ -154,8 +190,8 @@ let
     } else {
       kind = "dtb";
       kernel = kernelElf;
-      # The gic version is the machine's: 2 under tcg, 3 otherwise.
-      dtbSource = "${kernelDir}/${if v.accel == "tcg" then kernelPkg.dtb2 else kernelPkg.dtb3}";
+      # The gic version is the machine's.
+      dtbSource = "${kernelDir}/${if lib.hasInfix "gic-version=2" machine then kernelPkg.dtb2 else kernelPkg.dtb3}";
       inherit initrd;
       initrdAddress = "0x48000000";
       bootargs = bootString;
@@ -168,12 +204,16 @@ let
   # (@RUN_DIR@, @RUN_TAG@): it is a function of the configuration, the venue
   # and the environment alone, and the launcher fills them in per run.
   rootCopy = "@RUN_DIR@/root.img";
+  imageIndexDisk = lib.optional (imageNeeded && indexDevice != null) {
+    image = imageIndex;
+    persist = v.persistRoot;
+  };
   dataDisks = lib.imap0 (i: disk: rec {
     inherit (disk) persist;
     image = toString disk.image;
     copy = "@RUN_DIR@/disk${toString i}.img";
     slot = 4 + i;
-  }) v.disks;
+  }) (imageIndexDisk ++ v.disks);
 
   diskArgs = id: slot: file: [
     "-drive" "file=${file},format=raw,if=none,id=${id},cache=writeback"
@@ -236,9 +276,6 @@ let
     rootDevice =
       if !isFossil || c.boot.root.device != null then null
       else "r9-vm: boot.root.method is fossil and boot.root.device is null";
-    rootImage =
-      if !isFossil || v.rootImage != null then null
-      else "r9-vm: the configuration boots a Fossil root and the venue names no rootImage — the image builder (LB-3 Task 1) makes one; until it lands, set venue.rootImage";
     kernelParams = lib.findFirst (p: !(opensPair p)) null (c.boot.kernelParams ++ v.kernelParams ++ extraKernelParams);
     accelerator =
       if (v.accel == "kvm" && lib.hasPrefix "x86_64-linux" supply.hostSystem)
@@ -257,7 +294,6 @@ let
     checks.firmware
     checks.rootMethod
     checks.rootDevice
-    checks.rootImage
     (if checks.kernelParams != null then "r9-vm: a kernel parameter carries no = (each opens a pair): \"${checks.kernelParams}\"" else null)
     checks.accelerator
     checks.isoBuilder
@@ -279,7 +315,15 @@ if failed != [ ] then throw (concatStringsSep "\n" failed) else {
   # activation's line.
   bootstrap = v.bootstrap;
 
-  rootImage = if isFossil then toString v.rootImage else null;
+  rootImage =
+    if !isFossil then null
+    else if v.rootImage != null then toString v.rootImage
+    else imageRoot;
+  image =
+    if imageNeeded then {
+      drv = imageDrv.drvPath;
+      out = imageDrv.outPath;
+    } else null;
   inherit rootCopy;
   inherit (v) persistRoot;
   disks = dataDisks;
