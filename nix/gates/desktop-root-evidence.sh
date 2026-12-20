@@ -285,8 +285,8 @@ fn ev_gap2 {
 	echo '--- ns'
 	cu ns
 	echo '--- env_read'
-	for(v in bin init path cputype objtype service user home){
-		if(cu test -e /env/$v){
+	for(v in init path cputype objtype service){
+		if(cu test -s /env/$v){
 			echo 'env_'$v'='^`{cat /env/$v}
 		}
 	}
@@ -299,9 +299,10 @@ fn ev_gap2 {
 	cat /tmp/gap2-unmount.log
 	ls -l /env
 	echo '--- root_env_read'
-	for(v in 0 bin cflag init pid rcname status 'fn#sigexit' config path cputype objtype service user home){
-		if(cu test -e /env/$v){
-			echo 'root_env_'$v'='^`{cat /env/$v}
+	for(v in init config bin path cputype objtype service user home){
+		if(cu test -s /env/$v){
+			vval=`{cat /env/$v}
+			if(! ~ $#vval 0) echo 'root_env_'$v'='^$vval
 		}
 	}
 	/bin/bind -c '#e' /env
@@ -336,6 +337,10 @@ src = src.replace(marker, extra + marker)
 old_list = "provision probe ps gens stage point putasset useconfig rebuild mvcheck offset cat reader dumpreader snarf clock nomousex nowheel wins acmeexec acmestdio plumbinfo plumbrules plumbedit plumblocal samprep samfile samplumb samplumbed samkill drawstress"
 assert src.count(old_list) == 1, "r9ev command whitelist"
 src = src.replace(old_list, old_list + " rootinfo gap2 gap2rm gap2write")
+old_mouse = "\tmousetrace /dev/mouse >$ev/mouse.trace >[2]$ev/mouse.err\n"
+new_mouse = "\t/tmp/r9ev/bin/mousetrace /dev/mouse >$ev/mouse.trace >[2]$ev/mouse.err\n"
+assert src.count(old_mouse) == 1, "r9ev mousetrace pattern"
+src = src.replace(old_mouse, new_mouse)
 (served / "r9ev").write_text(src)
 (served / "r9evacme").write_text((ev / "r9evacme").read_text())
 for name in ("r9test.font", "r9test.0020"):
@@ -410,7 +415,6 @@ fn fetch {
 for served_name, guest_path, _ in files:
     boot += "\tfetch %s %s\n" % (served_name, guest_path)
 boot += """\tcu chmod 755 /tmp/r9ev/bin/r9ev /tmp/r9ev/bin/r9evacme /tmp/r9ev/bin/mousetrace
-\tbind -a /tmp/r9ev/bin /rc/bin
 ho=`{cat '#c/hostowner'}
 echo 'ROOTEV-HOSTOWNER='$ho >'#c/cons'
 echo 'ROOTEV-USER='$user >'#c/cons'
@@ -565,19 +569,19 @@ extract() {
 	sed -n "s/^R9EV-END $tag status=//p" "$file" | tail -1
 }
 
-# ev <cmd> [args]: type `r9ev <tag> <cmd> args` into the focused window (the shell).
+# ev <cmd> [args]: type `/tmp/r9ev/bin/r9ev <tag> <cmd> args` into the focused window (the shell).
 ev() {
 	SEQ=$((SEQ + 1))
 	local tag
 	tag=$(printf 'e%03d' "$SEQ")
 	local file="$RUN/guest/$tag-$1.txt"
-	send_line "r9ev $tag $*" || true
+	send_line "/tmp/r9ev/bin/r9ev $tag $*" || true
 	if ! wait_serial "R9EV-BEGIN $tag " 20; then
 		echo "$tag $* status=NO-BEGIN-RETRIED" >>"$RUN/commands.txt"
 		SEQ=$((SEQ + 1))
 		tag=$(printf 'e%03d' "$SEQ")
 		file="$RUN/guest/$tag-$1.txt"
-		send_line "r9ev $tag $*" || true
+		send_line "/tmp/r9ev/bin/r9ev $tag $*" || true
 	fi
 	if ! wait_serial "R9EV-END $tag " "$CMD_TIMEOUT"; then
 		extract "$tag" "$file" >/dev/null
@@ -596,7 +600,7 @@ ev_bg() {
 	SEQ=$((SEQ + 1))
 	local tag
 	tag=$(printf 'e%03d' "$SEQ")
-	send_line "r9ev $tag $*" || true
+	send_line "/tmp/r9ev/bin/r9ev $tag $*" || true
 	if wait_serial "R9EV-BEGIN $tag " "$CMD_TIMEOUT"; then
 		echo "$tag $* status=started" >>"$RUN/commands.txt"
 	else
@@ -973,7 +977,7 @@ boot() {
 	px_meta classic 8 $((YRES - 8))
 	meta generation_source "launch-base root disk: guest bootstrap install gen-0001; r9-rebuild (rio-side fallback cases: $LABEL)"
 
-	send_line "r9ev boot provision" || true
+	send_line "/tmp/r9ev/bin/r9ev boot provision" || true
 	if ! wait_serial 'R9EV-END boot ' 120; then
 		shot provision-missing
 		meta outcome "root-provision-frame-not-observed (see serial.log)"
@@ -1559,7 +1563,7 @@ acme_case() {
 	# Keyboard: B1 in the first window's body, then three command lines.
 	acme_click left $((tx + 200)) "$(acme_line_y 1)" 600
 	shot acme-before-typing
-	input "text:r9evacme~nr9evacme_sel_b1;~nr9evacme_long~n" sl:800
+	input "text:/tmp/r9ev/bin/r9evacme~n/tmp/r9ev/bin/r9evacme_sel_b1;~n/tmp/r9ev/bin/r9evacme_long~n" sl:800
 	shot acme-typed
 	v=$(region_same_in acme-before-typing acme-typed "$tx" "$AC_BODY_Y" "$x1" $((AC_BODY_Y + 3 * AC_LH)))
 	acme_check keyboard "$([ "${v:-0}" -gt 0 ] 2>/dev/null && echo 1)" "$v px changed on body lines 1-3"
@@ -1914,12 +1918,12 @@ drawstress_case() {
 	# ev, with a shot mid-load and a timeout past the clients' last writes.
 	SEQ=$((SEQ + 1))
 	tag=$(printf 'e%03d' "$SEQ")
-	send_line "r9ev $tag drawstress $secs $cap" || true
+	send_line "/tmp/r9ev/bin/r9ev $tag drawstress $secs $cap" || true
 	if ! wait_serial "R9EV-BEGIN $tag " 20; then
 		echo "$tag drawstress $secs status=NO-BEGIN-RETRIED" >>"$RUN/commands.txt"
 		SEQ=$((SEQ + 1))
 		tag=$(printf 'e%03d' "$SEQ")
-		send_line "r9ev $tag drawstress $secs $cap" || true
+		send_line "/tmp/r9ev/bin/r9ev $tag drawstress $secs $cap" || true
 	fi
 	f="$RUN/guest/$tag-drawstress.txt"
 	meta drawstress_started_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
