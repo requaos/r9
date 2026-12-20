@@ -172,3 +172,77 @@ Use this only when no amd64 Linux host or CI is available. This is the recipe us
    Remove any git bundle or worktree you created for the run (`git worktree prune`). Keep `ubuntu:24.04` only if it was there before.
 
 Per the standing owner rule, an x86_64 kernel byte change still needs the x64 TCG gates in an amd64 Docker container, with cleanup afterwards, until CORR-02 lands. After CORR-02 lands, green CI on the commit is the check ([STATE.md](../.planning/STATE.md), Standing Owner Rules).
+
+## LB-3 launch-base gates and Task 6 measurements (2026-12-19/20)
+
+The five launch-base gates now run as `nix run .#r9-vm -- gates/nix/<gate>.nix`
+(and through the unchanged `boot-r9-*` app names).  Host: Apple M5 Max,
+aarch64-darwin, 18 CPU, 128 GiB; aarch64 guests used `R9_ACCEL=hvf`, x86_64
+guests used Docker Desktop `linux/amd64` (`r9lb3`) with `R9_ACCEL=tcg`
+(Rosetta emulation; no `/dev/kvm`).
+
+### Task 6 — `std-suite-x64` image and boot
+
+`gates/nix/std-suite-x64.nix` builds the suite base manifest
+(`baseManifest = "suite"`), arch x86_64, kernel profile q35,
+`imageBootstrap = false`, 1024 MiB root, 128 MiB budget, 17-package closure
+(`beacon bind boot cat coreutils discover domctl echo factotum init ls mount
+nettools paqfs ramfs rc wc`), fixed builder pubkey `ecba5a95…ea1d`.
+
+| Measurement | Result |
+|---|---|
+| `r9Image` image build wall clock | 885 s (14 m 45 s; no concurrent builds, one TCG guest booting), output `/nix/store/7hwxy4xlkqsg762qinrdfbpcf3x545ll-r9-image-amd64-suite-0`, `root.img` 1,073,741,824 bytes |
+| QEMU start to `r9-system: ready` | 36.4 s first run (one other TCG guest booting); 31.0 s isolated rerun |
+| `r9-vm` boot wall clock / command wall clock | 31 s / 58 s isolated rerun (PASS, `R9-VM-PASS`) |
+| Legacy `boot-r9-std-suite-x64` paqfs gate today | not re-run locally: its `cargo xtask image --image suite` rebuild under Rosetta was not rerun; the job is red on main at `c706c895` (plan record) and CI-runner timings await push |
+
+Logs: `target/gates/launch-base/lb3/task6-image-build.log`,
+`task6-boot.log`, `task6-boot-isolated.log`, and
+`target/gates/launch-base/lb3/final-x64/task6/`.
+
+### Reproduced gates, wall clocks and parity
+
+Each gate was run twice on the committed tree (`cecb98a6`) through
+`nix run .#r9-vm -- gates/nix/<gate>.nix`; both runs PASS.  Wall clocks are
+the whole command, including Nix evaluation/build of anything not yet cached;
+per-boot clocks are the prelude's `== boot N wall clock` and
+`== boot N r9-system: ready at` lines.  Capture parity compares every
+normalized line of the retired script's capture against the candidate
+(numbers, addresses and digests normalized; ANSI cursor escapes, QEMU spawn
+lines, console tear fragments and volatile duplicate scheduler/heap/status
+poll lines handled as described in the logs).  Baselines: aarch64
+fossil-root at `81550404`; aarch64 switch at LB-1's captures (`5265c20e`);
+x86_64 fossil/UEFI/switch from the retired scripts at `3fc6ac3d` (main
+after `81550404`; the x86_64 shim retired runs used prebuilt chain and
+boot-fossil images copied from `wt-lb2` at the same commit because Rosetta
+image assembly is the retired script's slow path; the x86_64 switch retired
+run rebuilt `r9-rebuild`, `migctl`, `gui`/stats and the other stale target
+ELFs from `3fc6ac3d`).
+
+| Gate | Runs (command wall s) | Boot ready / wall clocks | Parity vs retired |
+|---|---|---|---|
+| `fossil-root-a64` (HVF) | run1 660 s (cold Nix kernel build), run2 41 s | run1 ready 4.9/3.0 s, walls 6/4 s; run2 ready 4.8/3.1 s, walls 6/3 s | 416/416 lines (a64 baseline; run1's `fossil...sched` tear matched in pieces) |
+| `r9pkgs-switch-a64` (HVF) | run1 158 s, run2 155 s | run1 ready 12.6/3.5 s, walls 106/15/7 s; run2 ready 13.4/3.9 s, walls 112/18/8 s | 652/652 lines (LB-1 a64 baseline) |
+| `fossil-root-x64` BIOS (TCG) | run1 234 s, run2 278 s | run1 ready 97.4/69.4 s, walls 102/82 s; run2 ready 122.2/66.8 s, walls 129/82 s | 450/450 lines |
+| `fossil-root-uefi-x64` (TCG) | run1 344 s, run2 299 s | run1 ready 145.9/96.8 s, walls 169/104 s; run2 ready 112.5/88.3 s, walls 117/110 s | 472/472 lines (torn `fossil...exec` matched in pieces; volatile scheduler count ignored) |
+| `r9pkgs-switch-x64` (TCG) | run1 1431 s, run2 1446 s | run1 ready 196.4/67.0 s, walls 1046/262/81 s; run2 ready 226.1/66.4 s, walls 1073/254/90 s | 1020/1020 lines (volatile status-poll repetitions ignored) |
+
+Retired-script wall clocks on this host: aarch64 fossil-root 617 s cold
+(22:20:59–22:31:16; the plan's 2026-12-18 range was 3 m 33 s–5 m 20 s per
+leg); aarch64 switch LB-1 captures 126 s (104 + 15 + 7 s per boot); x86_64
+fossil BIOS shim 137 s, UEFI shim 149 s; x86_64 switch shim 1521 s (boot
+walls 1109 + 292 + 98 s).  The legacy aarch64 and x86_64 fossil gates spent
+most of their wall clock assembling images; the new path builds the root
+image once per content-addressed derivation and reuses it (a64 run2 41 s;
+x86_64 fossil run2 278 s).
+
+Regression smokes: `nix run .#boot-r9-smoke` PASS (aarch64, HVF; 489 s
+including its cargo image assembly; capture
+`target/gates/launch-base/lb3/final-a64/smoke/smoke-r9.log`).
+`nix run .#boot-r9-smoke-x64` (x86_64, TCG): the chain leg passed its 54
+stages; the cpu leg stops at the known pre-existing `MODSTASHMAX` panic
+(`dev_exec: module stash length 0x4000000 != tag length 0x63cca11`) recorded
+on `main` in the plan (`de359b83`, D-17), unchanged by LB-3. The images for
+this run were staged by the host-native `xtask image` and supplied through
+the app's `R9_ROOT` to avoid repeating the legacy Rosetta image bake; captures
+`target/gates/launch-base/lb3/final-x64/smoke/smoke-r9{,-cpu}.log`.
