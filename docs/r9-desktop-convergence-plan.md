@@ -229,7 +229,7 @@ One line per task as it starts and as it ends: the commit each run was taken at,
 |---|---|---|---|
 | T8.0 Start | **done** (2026-12-19) | `6dc4c675` | `Darwin 27.0.0 arm64` (`/Users/neilskinner/code/r9`, GNU `sed` 4.10). `cargo xtask test` PASS on aarch64 host (verifies `e04d6503`). Built `.#qemu-virgl`, `.#kernel-virt`, `.#kernel-virt-cpu`, `.#kernel-virt-desktop-release`. |
 | T8.1 The arm64 pass | **done** (2026-12-19) | `6dc4c675` | All 9 runs PASS under `target/gates/t8/`: `boot-r9-smoke` HVF 297s, `boot-r9-net-smoke` HVF 289s, `boot-r9-cpu` HVF 253s, `boot-r9-tier1` HVF 311s, `boot-r9-tier1` TCG 381s; `gates/gpu/gpu-smoke.sh` aarch64 2D (`virtio-gpu-pci`) HVF ×2 (189s incl. build, 122s; actual boot <2s before `R9_GPU_TIMEOUT=120`) and TCG ×2 (123s, 122s). |
-| T8.2 The GL device on the Mac | **done** (2026-12-19) | `6dc4c675` | Measured on `qemu-virgl` 11.1.2 (`cocoa,gl=es` and `cocoa,gl=on`, HVF and TCG). Kernel takes Venus branch and passes `gpu: boot check PASS`, **but macOS `virglrenderer` rejects `RESOURCE_CREATE_BLOB` with `EINVAL` (`ctrl 0x10c, error 0x1200`)** so blob map & readback selftests FAIL on both HVF and TCG. See §9.1; resolves D-30 & D-31 (aarch64 GL/GFX-05 evidence goes to x86_64 TCG; Mac takes 2D HVF desktop evidence). |
+| T8.2 The GL device on the Mac | **done** (2026-12-19; **unblocked 2026-12-20**) | `6dc4c675` → `57a5cc93`+ | Initial `6dc4c675` run failed `RESOURCE_CREATE_BLOB` with `EINVAL`. **Fixed 2026-12-20** in `nix/qemu-virgl.nix` (in-process Venus init + Darwin `SOCK_STREAM` socketpair + `-Drender-server-worker=thread` + disabling `VIRGL_HAS_MAP_FIXED` on Darwin HVF): `gates/gpu/gpu-smoke.sh` (`virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M`, `cocoa,gl=es`) now **PASS ×2 on HVF** and **PASS on TCG** with `devgpu: blob map selftest ok` and `devgpu: readback selftest ok`. See §9.1. |
 | T8.3 The baseline and the rules | **done** (2026-12-19) | `6dc4c675` | `desktop-evidence.sh` on HVF (`cocoa,gl=off`): default `1024x768` + `1920x1080` (965s, 0/40 & 0/56 retypes, 38+8 screenshots, 79/79 mouse traces with 0 anomalies, all live switch/rollback/wheel/fallback checks recorded); `acme` leg (396s, **19/19 PASS**, 0/11 retypes); `samplumb` leg (418s, **7/11 PASS**, 4 baseline findings recorded, 0/16 retypes). Shared evidence rules table (Contract 6) in §9.2. |
 | T8.4 The content on the store | not begun | | |
 | T8.5 `r9Image` | not begun | | |
@@ -258,6 +258,19 @@ Three answers:
    - ~2 s from QEMU start to `gpu: boot check PASS` under HVF with `qemu-virgl` + `cocoa,gl=es` (cold `virtgpu` build + 25 s timeout = 102 s total; prebuilt 12 s trace probe reached `tick 16` before `SIGTERM`).
 
 **Impact on D-30 & D-31:** Under the taken decisions D-30 and D-31, **aarch64 GL/Venus and GFX-05 display evidence is taken on the x86_64 host under TCG** (where Linux `virglrenderer` supports `RESOURCE_CREATE_BLOB` / `RESOURCE_MAP_BLOB` and Xvfb GTK window grabs), while the Mac takes **aarch64 2D desktop evidence under HVF** (`cocoa,gl=off` + QMP `screendump`).
+
+**Update (2026-12-20, on `57a5cc93`) — macOS Venus & blob selftests UNBLOCKED (2× GREEN HVF + GREEN TCG):**
+
+Root cause of the `6dc4c675` `EINVAL` failure was four packaging/patch defects in `nix/qemu-virgl.nix` (zero kernel bugs):
+1. QEMU's `qemu-venus-virtio-gpu-virgl.patch` omits `VIRGL_RENDERER_RENDER_SERVER` under `CONFIG_METAL` (passing only `VIRGL_RENDERER_VENUS`), but `src/virglrenderer.c:931` only called `proxy_renderer_init()` when `VIRGL_RENDERER_RENDER_SERVER` was set — leaving `state.proxy_initialized == false`, so `CTX_CREATE` silently returned `EINVAL` and `RESOURCE_CREATE_BLOB` hit `virgl_context_lookup(1) == NULL`.
+2. `nix/qemu-virgl.nix` omitted `-Drender-server-worker=thread`, leaving `ENABLE_RENDER_SERVER_WORKER_THREAD` disabled so `proxy_server_create(in_process=true)` was not compiled in.
+3. `virglrenderer-macos-unified.patch` left `SOCK_SEQPACKET` in both `#ifdef __APPLE__` branches of `render_socket_pair` / `proxy_socket_pair` (macOS rejects `AF_UNIX` `SOCK_SEQPACKET` with `EPROTONOSUPPORT`), despite implementing full `SOCK_STREAM` framing.
+4. Once Venus initialized, TCG passed immediately while HVF hit `blob map selftest FAIL: an unmapped blob's bytes stayed in its range`: QEMU 11.1.2 enabled `VIRGL_HAS_MAP_FIXED` on Darwin, replacing host pages via `mmap(MAP_FIXED)` without an MMU notifier for Apple's `Hypervisor.framework` (`hv_vm_map`), leaving stale HVF Stage-2 mappings.
+
+Fixed in `nix/qemu-virgl.nix` (`nix/virglrenderer-macos-venus-inprocess.patch`, `nix/qemu-virgl-darwin-no-map-fixed.patch`, `-Drender-server-worker=thread`). Re-verified with `PATH="/nix/store/x4jdd5ym2s0pnzp2hq7qxs0l8hm7483b-qemu-virgl-11.1.2/bin:$PATH"`:
+- HVF ×2 (`target/gates/t8/gpu-gl-hvf-green-{1,2}/gpu-aarch64.log`): **PASS**, both carrying `devgpu: blob map selftest ok (65536-byte blobs in a 268435456-byte aperture, map_info 0x1, 0x0 -> 0x20000 on remap; pattern kept, freed range clear)` and `devgpu: readback selftest ok (...)`.
+- TCG (`target/gates/t8/gpu-gl-tcg-green-1/gpu-aarch64.log`): **PASS**, identical markers.
+- Unattended Cocoa GL display capture remains constrained by macOS WindowServer/Screen Recording in non-interactive shells, while live Venus + MoltenVK execution (`gfx05` next) is now unblocked on Mac HVF.
 
 ### 9.2 T8.3 — Shared Desktop Evidence Rules (Contract 6, baselined at `6dc4c675`)
 

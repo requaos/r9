@@ -150,7 +150,12 @@ let
       "virglrenderer-gltexbuffer-crash-guard.patch"
       "virglrenderer-venus-mtlheap-opaque-fd.patch"
       "virglrenderer-venus-metal-protocol-sync.patch"
-    ]);
+    ]) ++ [
+      # Enable in-process Venus on macOS/Metal: initialize proxy_renderer when
+      # VIRGL_RENDERER_VENUS is passed without VIRGL_RENDERER_RENDER_SERVER,
+      # and use SOCK_STREAM for AF_UNIX socketpairs on Darwin.
+      ./virglrenderer-macos-venus-inprocess.patch
+    ];
     buildInputs = (old.buildInputs or [ ]) ++ [
       angleMacos
       pkgs.moltenvk
@@ -158,6 +163,7 @@ let
     mesonFlags = [
       "-Ddrm-renderers=[]"
       "-Dvenus=true"
+      "-Drender-server-worker=thread"
       "-Dvideo=false"
       "-Dtests=false"
       "-Dtracing=none"
@@ -198,6 +204,9 @@ let
       # and console switching register the hard-coded 2D ops.  Preserve
       # the active GL ops at both sites, after the series above.
       ./qemu-virgl-cocoa-gl-listener.patch
+      # Darwin HVF has no MMU notifier for host mmap(MAP_FIXED) replacements;
+      # use the subregion add/del path so HVF stage-2 mappings stay coherent.
+      ./qemu-virgl-darwin-no-map-fixed.patch
     ];
     buildInputs =
       (lib.filter (p: p != null) (old.buildInputs or [ ]))
