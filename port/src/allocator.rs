@@ -147,20 +147,10 @@ const MAX_QUICK_SIZE: usize = 1 << MAX_QUICK_SHIFT;
 const NUM_QLISTS: usize = 14 - ALLOC_UNIT_SHIFT + 1;
 const NUM_HASH_BUCKETS: usize = 31; // Prime.
 
-// The header side table grows with the heap. It is made of
-// chunks of CHUNK_SLOTS slots, each carved from the heap's own tail the
-// first time a slot in it is taken.  The main region (every chunk but
-// the last RESERVE_CHUNKS) serves every taker; the RESERVE region serves
-// only frees (the index-model equivalent of free_misc's
-// carve-from-the-freed-block emergency header), so a full main table
-// never wedges a free.  Every chunk carved, or no room left to carve
-// one, and nothing free -> the loud named panic (never a wrap, never a
-// corruption).
+// The header side table grows lazily in CHUNK_SLOTS chunks carved from the tail.
 pub const CHUNK_SLOTS: usize = 256;
-/// At 256 slots per chunk the table holds up to 262,144 slots.
-pub const MAX_CHUNKS: usize = 1024;
-const RESERVE_CHUNKS: usize = 4;
-const RESERVE_FROM: usize = MAX_CHUNKS - RESERVE_CHUNKS;
+/// At 256 slots per chunk the table holds up to 1,048,576 slots.
+pub const MAX_CHUNKS: usize = 4096;
 const HEADER_TOTAL: usize = MAX_CHUNKS * CHUNK_SLOTS;
 
 // The heap is one QuickFit over as many as MAX_EXTENTS extents, each no
@@ -287,13 +277,8 @@ pub struct QuickFit {
     /// left (for the stats).
     left_behind: usize,
     slots: SlotTable,
-    /// Free-slot chains (through Slot.next of unused slots) + the
-    /// never-linked watermarks.  The reserve chain covers the slots of
-    /// the reserve chunks.
-    free_main: Option<Idx>,
-    free_reserve: Option<Idx>,
-    high_main: Idx,
-    high_reserve: Idx,
+    free_slots: Option<Idx>,
+    high: Idx,
     qlists: [Option<Idx>; NUM_QLISTS],
     misc: Option<Idx>,
     allocated_misc: [Option<Idx>; NUM_HASH_BUCKETS],
@@ -315,10 +300,8 @@ impl QuickFit {
             nextent: 1,
             left_behind: 0,
             slots: SlotTable::new(),
-            free_main: None,
-            free_reserve: None,
-            high_main: 0,
-            high_reserve: (RESERVE_FROM * CHUNK_SLOTS) as Idx,
+            free_slots: None,
+            high: 0,
             qlists,
             misc,
             allocated_misc,
@@ -355,6 +338,63 @@ impl QuickFit {
     /// of its exhaustion.
     pub fn tail_room(&self) -> usize {
         self.tail.arena.len() - self.tail.cursor.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn current_extent_len(&self) -> usize {
+        self.tail.arena.len()
+    }
+
+    /// True if `free()` can obtain a header slot without growing the heap.
+    pub(crate) fn can_free_without_growth(&self) -> bool {
+        if self.free_slots.is_some() {
+            return true;
+        }
+        let next = self.high as usize;
+        if next >= HEADER_TOTAL {
+            return false;
+        }
+        let want = next / CHUNK_SLOTS;
+        if want < self.slots.carved {
+            return true;
+        }
+        self.slots.carved < MAX_CHUNKS && self.tail_can_carve()
+    }
+
+    fn tail_can_carve(&self) -> bool {
+        let current = self.tail.cursor.load(AtomicOrdering::Relaxed);
+        let first = self.tail.arena.as_ptr().wrapping_add(current);
+        let adjust = first.align_offset(core::mem::align_of::<Slot>());
+        current
+            .checked_add(adjust)
+            .and_then(|off| off.checked_add(CHUNK_BYTES))
+            .is_some_and(|next| next <= self.tail.arena.len())
+    }
+
+    fn tail_has_room_with_reserve(&self, size: usize, align: usize, reserve: usize) -> bool {
+        if !align.is_power_of_two() {
+            return false;
+        }
+        let current = self.tail.cursor.load(AtomicOrdering::Relaxed);
+        let first = self.tail.arena.as_ptr().wrapping_add(current);
+        let adjust = first.align_offset(align);
+        current
+            .checked_add(adjust)
+            .and_then(|off| off.checked_add(size))
+            .and_then(|end| end.checked_add(reserve))
+            .is_some_and(|total| total <= self.tail.arena.len())
+    }
+
+    /// Like `malloc`, but refuses to bump `tail` if doing so would leave fewer
+    /// than `reserve` bytes in `tail`; free-list hits always proceed.
+    pub(crate) fn malloc_keeping_reserve(&mut self, layout: Layout, reserve: usize) -> *mut u8 {
+        let (size, align) = Self::adjust(layout);
+        if let Some(p) = self.alloc_quick(size, align) {
+            return p;
+        }
+        if reserve > 0 && !self.tail_has_room_with_reserve(size, align, reserve) {
+            return ptr::null_mut();
+        }
+        self.alloc_tail(size, align).unwrap_or(ptr::null_mut())
     }
 
     /// Allocates a block of memory of the requested size and
@@ -411,49 +451,33 @@ impl QuickFit {
         Some(((k as u32) << EXTENT_SHIFT) | ((at - extent.base.as_ptr().addr()) as u32))
     }
 
-    /// Take a header slot: the main free chain, then a slot no one has
-    /// used (carving its chunk from the tail when it is the chunk's
-    /// first), then — frees only, the emergency-header fallback's index
-    /// equivalent — the reserve.  Nothing free, nothing left to carve,
-    /// and no room to carve it: the loud named panic (never a wrap,
-    /// never a corruption).
-    fn take_slot(&mut self, for_free: bool) -> Idx {
-        if let Some(i) = self.free_main {
-            self.free_main = self.slots[i as usize].next;
+    fn take_slot(&mut self) -> Idx {
+        if let Some(i) = self.free_slots {
+            self.free_slots = self.slots[i as usize].next;
             self.slots[i as usize].next = None;
             self.slots[i as usize].used = true;
             return i;
         }
-        if (self.high_main as usize) < RESERVE_FROM * CHUNK_SLOTS && self.fresh_slot(false) {
-            let i = self.high_main;
-            self.high_main += 1;
+        if (self.high as usize) < HEADER_TOTAL && self.fresh_slot() {
+            let i = self.high;
+            self.high += 1;
             self.slots[i as usize].used = true;
             return i;
         }
-        if for_free {
-            if let Some(i) = self.free_reserve {
-                self.free_reserve = self.slots[i as usize].next;
-                self.slots[i as usize].next = None;
-                self.slots[i as usize].used = true;
-                return i;
-            }
-            if (self.high_reserve as usize) < HEADER_TOTAL && self.fresh_slot(true) {
-                let i = self.high_reserve;
-                self.high_reserve += 1;
-                self.slots[i as usize].used = true;
-                return i;
-            }
-        }
+        crate::iprintln!(
+            "allocator: header table exhausted (carved={}/{} high={} tail_room={} extents={}/{})",
+            self.slots.carved,
+            MAX_CHUNKS,
+            self.high,
+            self.tail_room(),
+            self.nextent,
+            MAX_EXTENTS,
+        );
         panic!("allocator: header table exhausted");
     }
 
-    /// Whether the slot a watermark points at is in a carved chunk,
-    /// carving that chunk from the tail if it is not yet.  Carving
-    /// takes the tail's front, so the chunk that holds the reserve's
-    /// first slot is carved only by a free.
-    fn fresh_slot(&mut self, reserve: bool) -> bool {
-        let next = if reserve { self.high_reserve } else { self.high_main } as usize;
-        let want = next / CHUNK_SLOTS;
+    fn fresh_slot(&mut self) -> bool {
+        let want = (self.high as usize) / CHUNK_SLOTS;
         while self.slots.carved <= want {
             if !self.slots.carve(&mut self.tail) {
                 return false;
@@ -462,17 +486,10 @@ impl QuickFit {
         true
     }
 
-    /// Return a slot to its region's free chain (the main region below
-    /// the reserve's first slot, the reserve at or above it — a slot
-    /// never changes regions).
     fn release_slot(&mut self, i: Idx) {
         let s = &mut self.slots[i as usize];
         s.used = false;
-        s.next = if (i as usize) < RESERVE_FROM * CHUNK_SLOTS {
-            self.free_main.replace(i)
-        } else {
-            self.free_reserve.replace(i)
-        };
+        s.next = self.free_slots.replace(i);
     }
 
     /// Attempts to allocate from an existing list: for requests
@@ -558,6 +575,9 @@ impl QuickFit {
     /// can, returning the remainder if it did so.  Otherwise,
     /// returns None.
     fn try_free_prefix(&mut self, prefix: Block) -> Option<Block> {
+        if !self.can_free_without_growth() {
+            return None;
+        }
         let ptr: *mut u8 = prefix.as_ptr();
         for k in (0..NUM_QLISTS).rev() {
             let size = 1 << (k + ALLOC_UNIT_SHIFT);
@@ -581,11 +601,7 @@ impl QuickFit {
         let (size, align) = Self::adjust(layout);
         if size <= MAX_QUICK_SIZE && align == size {
             let k: usize = size.ilog2() as usize - ALLOC_UNIT_SHIFT;
-            // The header lives in the side table, never in
-            // the freed block — the pointer model's Header-alignment
-            // assert on the block is moot here (no header is written
-            // into block memory at all).
-            let i = self.take_slot(true);
+            let i = self.take_slot();
             self.slots[i as usize] =
                 Slot { next: self.qlists[k].take(), addr, size, align, used: true };
             self.qlists[k] = Some(i);
@@ -597,26 +613,11 @@ impl QuickFit {
     /// Frees a block to the misc list.  This looks up the given
     /// address in the hash of allocated misc blocks to find its
     /// header.
-    ///
-    /// If the block header is not found in the hash table, the block
-    /// was allocated from the tail and this is its first free: take a
-    /// fresh side-table slot for it (the reserve when the main table is
-    /// empty — the emergency carve's index equivalent; the
-    /// loud panic when both are empty).
-    ///
-    /// The carve-from-the-freed-block variant is GONE: headers are
-    /// table-resident, so a freed misc block is always freed WHOLE
-    /// (the carve shrank it by a header's width — a semantic cleanup
-    /// the pin tests never depended on).
     fn free_misc(&mut self, addr: u32, size: usize, align: usize) {
         let i = match self.unlink_allocated_misc(addr) {
-            // Reuse the block's registered header — its size/align are
-            // the FIRST free's record, preserved across the misc→hash→
-            // misc journey exactly like the pointer model (the reused
-            // header's fields were never rewritten).
             Some(i) => i,
             None => {
-                let i = self.take_slot(true);
+                let i = self.take_slot();
                 self.slots[i as usize].size = size;
                 self.slots[i as usize].align = align;
                 i
@@ -658,22 +659,12 @@ impl QuickFit {
         let mut prev: Option<Idx> = None;
         let head = list;
         let mut cur = list;
-        // Head-preserving mid-list removal (splice
-        // prev→next, return the ORIGINAL head), head removal returns the
-        // next node, and a no-match walk returns the list UNCHANGED
-        // (never wiped).  The tripwire stays as a permanent guard while
-        // the gate's latent-wedge hunt continues: a cycled chain panics
-        // loudly instead of hanging the kernel silently.  (A valid
-        // acyclic chain visits each of the HEADER_TOTAL slots at most
-        // once; the 100_000 bound is the pointer model's verbatim one —
-        // far past any legit chain, never reached in practice.)
+        let limit = slots.carved * CHUNK_SLOTS;
         let mut spins = 0usize;
         while let Some(i) = cur {
             spins += 1;
-            if spins > 100_000 {
+            if spins > limit {
                 let n = slots[i as usize];
-                // The heap's lock is held, interrupts masked, a wake from
-                // an interrupt on this path: a report, not a print.
                 crate::iprintln!("allocator: unlink spin — free-list cycle (slot {} addr {} size {} align {})", i, n.addr, n.size, n.align);
                 panic!("allocator: free-list cycle detected");
             }

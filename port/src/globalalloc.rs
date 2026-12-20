@@ -193,88 +193,156 @@ mod global {
     /// below) with this lock RELEASED and never from inside the page
     /// allocator's critical section — so no PageAlloc <-> HeapAlloc cycle
     /// can exist (05-RESEARCH §3.2).
+    const NO_GROW_CPU: usize = usize::MAX;
+
+    struct GrowGuard<'a>(&'a AtomicUsize);
+    impl Drop for GrowGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(NO_GROW_CPU, Ordering::Release);
+        }
+    }
+
     pub struct GlobalQuickAlloc {
         inner: IrqSpinLock<*mut QuickFit>,
+        growing_cpu: AtomicUsize,
     }
     impl GlobalQuickAlloc {
         /// `ptr` names the arena-owned QuickFit for the kernel's whole
         /// lifetime (the arch allocator's static); const-constructible so
         /// the global-allocator static needs no runtime init.
         pub const fn new(ptr: *mut QuickFit) -> GlobalQuickAlloc {
-            GlobalQuickAlloc { inner: IrqSpinLock::new("heap_alloc", LockRank::HeapAlloc, ptr) }
+            GlobalQuickAlloc {
+                inner: IrqSpinLock::new("heap_alloc", LockRank::HeapAlloc, ptr),
+                growing_cpu: AtomicUsize::new(NO_GROW_CPU),
+            }
         }
 
-        /// Publish the extent supplier: from now on, an allocation the
-        /// heap cannot satisfy grows it instead of failing.  The heap
-        /// keeps room ahead of exhaustion for the page allocator's own
-        /// bookkeeping (it allocates from the heap, with its lock held:
-        /// the rank order's PageAlloc-then-HeapAlloc), and the heap
-        /// never takes the page allocator's lock with its own held —
-        /// the supplier runs with the heap lock RELEASED, and never
-        /// from inside the page allocator's critical section, where
-        /// taking that lock again would not return.
         pub fn set_extent_supplier(supplier: ExtentSupplier) {
             EXTENT_SUPPLIER.store(supplier as usize, Ordering::Release);
         }
 
-        /// The bytes one extent asks for, and the room the heap keeps in
-        /// its tail: an allocation that leaves less than that grows the
-        /// heap while there is still room for the page allocator's
-        /// bookkeeping (which the supplier's own run of frames makes
-        /// use of).  A block larger than the room is served by an
-        /// on-demand extent all the same.
+        #[cfg(test)]
+        pub(crate) fn clear_extent_supplier() {
+            EXTENT_SUPPLIER.store(0, Ordering::Release);
+        }
+
         pub const EXTENT_BYTES: usize = 32 * 1024 * 1024;
-        pub const TAIL_ROOM: usize = 256 * 1024;
+        const MIN_FALLBACK_EXTENT_BYTES: usize = 2 * 1024 * 1024;
+        pub const TAIL_ROOM: usize = 512 * 1024;
+        const RESERVE_TAIL: usize = 128 * 1024;
 
-        /// The growth of an allocation that found no block: an extent
-        /// asked for with the heap lock RELEASED, then the block again.
-        /// Null, and nothing asked for, when the machine has no extent
-        /// left to give, when the block could not fit one (past
-        /// [`EXTENT_SPACE`]), or from inside the page
-        /// allocator's own critical section (its bookkeeping,
-        /// allocating): the supplier would take that lock again, on the
-        /// cpu that holds it.
+        fn reserve_tail(quick: &QuickFit) -> usize {
+            if quick.current_extent_len() >= Self::TAIL_ROOM * 2 {
+                Self::RESERVE_TAIL
+            } else {
+                0
+            }
+        }
+
+        fn can_grow_from_here(&self) -> bool {
+            !crate::palloc::held_on_this_cpu()
+                && extent_supplier().is_some()
+                && self.growing_cpu.load(Ordering::Acquire) != crate::smp::current_cpu_id()
+        }
+
         fn allocate(&self, layout: Layout) -> *mut u8 {
-            let (size, _) = QuickFit::adjust(layout);
-            if size > EXTENT_SPACE || crate::palloc::held_on_this_cpu() {
+            let (size, align) = QuickFit::adjust(layout);
+            if size > EXTENT_SPACE {
                 return core::ptr::null_mut();
             }
-            if !self.with_allocator(|quick| quick.can_grow()) {
-                return core::ptr::null_mut();
+            if self.can_grow_from_here() {
+                let min_needed = size
+                    .saturating_add(align)
+                    .saturating_add(Self::RESERVE_TAIL)
+                    .min(EXTENT_SPACE);
+                let min_extent = min_needed.next_multiple_of(64 * 1024).min(EXTENT_SPACE);
+                let preferred = Self::EXTENT_BYTES.max(min_extent);
+                self.grow_inner(preferred, min_extent, min_needed, true);
             }
-            // An extent is EXTENT_BYTES, or the block's own size rounded
-            // up to pages when that is larger.
-            self.grow(Self::EXTENT_BYTES.max(size.next_multiple_of(64 * 1024)));
-            self.with_allocator(|quick| quick.malloc(layout))
-        }
-
-        /// Ask for an extent of `bytes` and make it the tail.  The heap
-        /// lock is released around the supplier (the rank order: the
-        /// page allocator may take the heap's lock, never the reverse),
-        /// and this is called only from outside that allocator's
-        /// critical section.
-        fn grow(&self, bytes: usize) {
-            let Some(block) = extent_supplier().and_then(|supplier| supplier(bytes)) else {
-                return;
-            };
-            self.with_allocator(|quick| {
-                if !quick.add_extent(block) {
-                    // No extent left to take: the frames stay the heap's,
-                    // unused (the heap is then at its 64 extents).
-                }
+            let (p, low) = self.with_allocator(|quick| {
+                let p = quick.malloc(layout);
+                let low = !p.is_null() && quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM;
+                (p, low)
             });
+            if !p.is_null() {
+                self.keep_room(low);
+            }
+            p
         }
 
-        /// Grow the heap ahead of its exhaustion: after an allocation
-        /// left less than [`Self::TAIL_ROOM`] in the tail, while the page
-        /// allocator's bookkeeping still has that room to allocate in
-        /// (it allocates from the heap, with its own lock held, when the
-        /// supplier's run of frames is taken).  One compare under the
-        /// lock each allocation already holds, and nothing else when the
-        /// tail is not low.
+        fn grow_inner(
+            &self,
+            preferred_bytes: usize,
+            min_bytes: usize,
+            need_room: usize,
+            wait_if_busy: bool,
+        ) {
+            if crate::palloc::held_on_this_cpu() || extent_supplier().is_none() {
+                return;
+            }
+            let me = crate::smp::current_cpu_id();
+            if self.growing_cpu.load(Ordering::Acquire) == me {
+                return;
+            }
+            loop {
+                match self.growing_cpu.compare_exchange(
+                    NO_GROW_CPU,
+                    me,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let _guard = GrowGuard(&self.growing_cpu);
+                        let still_needed = self.with_allocator(|quick| {
+                            quick.can_grow() && quick.tail_room() < need_room
+                        });
+                        if !still_needed {
+                            return;
+                        }
+                        let Some(supplier) = extent_supplier() else {
+                            return;
+                        };
+                        let mut attempt = preferred_bytes.min(EXTENT_SPACE);
+                        let floor = min_bytes.max(Self::MIN_FALLBACK_EXTENT_BYTES).min(attempt);
+                        let mut block = supplier(attempt);
+                        while block.is_none() && attempt > floor {
+                            attempt = (attempt / 2).max(floor);
+                            block = supplier(attempt);
+                        }
+                        if let Some(block) = block {
+                            self.with_allocator(|quick| {
+                                let _ = quick.add_extent(block);
+                            });
+                        }
+                        return;
+                    }
+                    Err(owner) => {
+                        if !wait_if_busy || owner == me {
+                            return;
+                        }
+                        crate::smp::poll_shootdown_if_pending();
+                        core::hint::spin_loop();
+                        if self.growing_cpu.load(Ordering::Acquire) == NO_GROW_CPU {
+                            let done = self.with_allocator(|quick| {
+                                !quick.can_grow() || quick.tail_room() >= need_room
+                            });
+                            if done {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         fn keep_room(&self, low: bool) {
-            if low && !crate::palloc::held_on_this_cpu() && self.with_allocator(|quick| quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM) {
-                self.grow(Self::EXTENT_BYTES);
+            if low && self.can_grow_from_here() {
+                self.grow_inner(
+                    Self::EXTENT_BYTES,
+                    Self::MIN_FALLBACK_EXTENT_BYTES,
+                    Self::TAIL_ROOM,
+                    false,
+                );
             }
         }
 
@@ -339,9 +407,16 @@ mod global {
     // caller's live allocation and its fresh, unpublished replacement.
     unsafe impl GlobalAlloc for GlobalQuickAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let can_defer = self.can_grow_from_here();
             let (p, low) = self.with_allocator(|quick| {
-                let p = quick.malloc(layout);
-                (p, !p.is_null() && quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM)
+                let reserve = if can_defer && quick.can_grow() {
+                    Self::reserve_tail(quick)
+                } else {
+                    0
+                };
+                let p = quick.malloc_keeping_reserve(layout, reserve);
+                let low = !p.is_null() && quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM;
+                (p, low)
             });
             if !p.is_null() {
                 self.keep_room(low);
@@ -350,38 +425,101 @@ mod global {
             self.allocate(layout)
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let (freed, low) = self.with_allocator(|quick| {
+                if quick.can_free_without_growth() {
+                    quick.free(ptr, layout);
+                    let low = quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM;
+                    (true, low)
+                } else {
+                    (false, true)
+                }
+            });
+            if freed {
+                self.keep_room(low);
+                return;
+            }
+            if self.can_grow_from_here() {
+                let min_room = crate::allocator::CHUNK_BYTES
+                    + core::mem::align_of::<crate::allocator::Slot>();
+                self.grow_inner(Self::EXTENT_BYTES, min_room, min_room, true);
+            }
             self.with_allocator(|quick| quick.free(ptr, layout));
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let (grown, low) = self.with_allocator(|quick| {
-                // SAFETY: QuickFit::realloc's caller contract is met
-                // (ptr is a live allocation of layout, per the trait
-                // protocol).
-                let p = unsafe { quick.realloc(ptr, layout, new_size) };
-                (p, !p.is_null() && quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM)
-            });
-            if !grown.is_null() {
-                self.keep_room(low);
-                return grown;
+            if ptr.is_null() {
+                // SAFETY: GlobalAlloc::alloc contract matches caller's layout.
+                return unsafe { self.alloc(layout) };
             }
-            // The Fallback extent path: `new_size` may be larger OR smaller
-            // than `layout.size()` (shrinking when the first extent's tail
-            // cannot fit the smaller class's fresh block), so copy at most
-            // `min(layout.size(), new_size)` bytes.
             let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
                 return core::ptr::null_mut();
             };
-            let p = self.allocate(new_layout);
-            if !p.is_null() {
-                // SAFETY: the new block is `new_size` bytes and the old
-                // `layout.size()`, distinct and live (the trait protocol);
-                // copying `min(layout.size(), new_size)` stays in bounds of both.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(ptr, p, usize::min(layout.size(), new_size));
-                }
-                self.with_allocator(|quick| quick.free(ptr, layout));
+            let can_defer = self.can_grow_from_here();
+            enum FastRealloc {
+                Same(*mut u8),
+                Done(*mut u8, bool),
+                CopiedNeedFree(*mut u8),
+                NeedFallback,
             }
-            p
+            let outcome = self.with_allocator(|quick| {
+                let (size, align) = QuickFit::adjust(new_layout);
+                if size == layout.size() && align == layout.align() {
+                    return FastRealloc::Same(ptr);
+                }
+                let reserve = if can_defer && quick.can_grow() {
+                    Self::reserve_tail(quick)
+                } else {
+                    0
+                };
+                let np = quick.malloc_keeping_reserve(new_layout, reserve);
+                if np.is_null() {
+                    return FastRealloc::NeedFallback;
+                }
+                // SAFETY: ptr is live for layout.size() bytes and np is a fresh,
+                // non-overlapping allocation of new_size bytes.
+                unsafe {
+                    crate::globalalloc::copy_live_bytes(
+                        ptr,
+                        np,
+                        usize::min(layout.size(), new_size),
+                    );
+                }
+                if quick.can_free_without_growth() {
+                    quick.free(ptr, layout);
+                    let low = quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM;
+                    FastRealloc::Done(np, low)
+                } else {
+                    FastRealloc::CopiedNeedFree(np)
+                }
+            });
+            match outcome {
+                FastRealloc::Same(p) => p,
+                FastRealloc::Done(np, low) => {
+                    self.keep_room(low);
+                    np
+                }
+                FastRealloc::CopiedNeedFree(np) => {
+                    // SAFETY: ptr was live for layout; bytes were copied to np.
+                    unsafe { self.dealloc(ptr, layout) };
+                    np
+                }
+                FastRealloc::NeedFallback => {
+                    let p = self.allocate(new_layout);
+                    if !p.is_null() {
+                        // SAFETY: p is a fresh new_size-byte allocation distinct
+                        // from live ptr (layout.size() bytes).
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                ptr,
+                                p,
+                                usize::min(layout.size(), new_size),
+                            );
+                        }
+                        // SAFETY: ptr was live for layout; bytes were copied to p.
+                        unsafe { self.dealloc(ptr, layout) };
+                    }
+                    p
+                }
+            }
         }
     }
 }
