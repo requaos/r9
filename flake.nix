@@ -966,6 +966,40 @@ EARLY
               '';
             }}/bin/${name}";
           };
+          # LB-4 Step 1: the x86_64 smoke is TWO r9-vm boots — the chain
+          # leg (terminal service, the chain manifest on a Fossil root)
+          # then the cpu leg (cpu service, the cpu manifest, the D-04
+          # hostfwd pair on 17010) — and prints the retired driver's
+          # composite pass line verbatim when both pass.  The R9_* venue
+          # overrides reach both legs, so the CI shapes keep working.
+          # `kernel` is set as venue.kernelPackage for the release-profile
+          # variant (null: the node profile's own kernel).  iproute2 and
+          # procps ride the PATH for the cpu tail's hostfwd observation
+          # (the retired app carried the same two for its sweep).
+          mkSmokeX64App = name: gateOut: kernel:
+            pkgs.writeShellApplication {
+              inherit name;
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-${gateOut}}"
+                R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
+                GATES="${self.outPath}/gates/nix"
+                LEG=chain
+                rc=0
+                ARGS=()
+                ${if kernel == null then "" else ''ARGS=(--set "venue.kernelPackage=${kernel}")''}
+                "$R9_VM" "''${ARGS[@]}" "$GATES/smoke-x64-chain.nix" "$@" || rc=1
+                if [ "$rc" -eq 0 ]; then
+                  LEG=cpu
+                  "$R9_VM" "''${ARGS[@]}" "$GATES/smoke-x64-cpu.nix" "$@" || rc=1
+                fi
+                if [ "$rc" -ne 0 ]; then
+                  echo "smoke-r9-x64: FAILED at stage: ''$LEG-leg (the r9-vm leg exited nonzero; captures under ''$R9_GATE_OUT)" >&2
+                  exit 1
+                fi
+                echo "smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, rc's -c and rcmain legs, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind; cpu-chain leg: §15 boot with the bootconf append, the cpu hostfwd observed host-side (17010), the cpurc ladder in order (ETHER-OK, FACTOTUM-OK, CPUSRV-LISTEN, DONE), the post-cpurc prompt, zero FAIL, zero panic, zero desktop font-line markers" >&2
+              '';
+            };
           # The moved aarch64 gate apps' runtime inputs (01-21): qemu,
           # dtc (fdtput), expect and git as Harvey's had, plus the Rust
           # toolchain for `cargo xtask image` and the text tools the
@@ -1367,13 +1401,14 @@ EARLY
         # the drivers use.  x86_64-linux only: the BIOS ISO machinery
         # (iso-builder) is the q35 channel's venue (X64-05).
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # LB-4 Step 1: the composed smoke moved onto r9-vm — the chain
+          # leg (terminal service, the chain manifest on a Fossil root)
+          # then the cpu leg (cpu service, the cpu manifest, the D-04
+          # hostfwd pair on 17010); the retired script and its driver are
+          # gone.  The app name and the composite pass line are unchanged.
           boot-r9-smoke-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-smoke-x64" ./nix/gates/smoke-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64";
+            program = "${mkSmokeX64App "boot-r9-smoke-x64" "target/gates/smoke-r9-x64" null}/bin/boot-r9-smoke-x64";
           };
           # Plan 06-08 (DIST-15): the unprivileged two-guest mesh gate.
           boot-r9-mesh-two-vm-x64 = {
@@ -1404,16 +1439,12 @@ EARLY
             '' (bootR9X64RuntimeInputs ++ [ pkgs.plan9port ])}/bin/boot-r9-legacy-9p-x64";
           };
           # 2026-11-30: the x64 composed smoke on the RELEASE-profile
-          # kernel (kernel-x64-release) — the same gate; its own output
-          # dir, as the aarch64 one's.
+          # kernel (kernel-x64-release) — the same two r9-vm legs with
+          # venue.kernelPackage naming the release package; its own
+          # output dir, as the aarch64 one's.
           boot-r9-smoke-x64-release = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-smoke-x64-release" ./nix/gates/smoke-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64-release}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_GATE_OUT="target/gates/smoke-r9-x64-release"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64-release";
+            program = "${mkSmokeX64App "boot-r9-smoke-x64-release" "target/gates/smoke-r9-x64-release" self.packages.${system}.kernel-x64-release}/bin/boot-r9-smoke-x64-release";
           };
           boot-r9-tier1-x64 = {
             type = "app";
