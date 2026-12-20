@@ -1,0 +1,136 @@
+# gates/aarch64/smp-stress-a64.tail — the smp-stress-r9 series' tail.
+#
+# The prelude boots the Fossil root, checks the banner and version, runs
+# the node's stacksmoke post-boot hook and reaches `r9-system: ready`; the
+# tail_capture below holds the boot markers the retired driver staged in
+# order (setops, aeadloop, smp online, tlb shootdown).  The interactive
+# stress procedure stays here: enumerate #M, the 8x4096 read pass, three
+# concurrent workers (two read/clunk, one exec-churn), the healthy-replica
+# transition, the ring-bypass mapping, `wait; echo SMP_STRESS_OK`, and the
+# whole-capture post-pass.  The legacy final pass line is preserved.
+
+fail_on {WATCHDOG:|panic|lock rank|unresolvable fault}
+
+set smp_bad {WATCHDOG:|panic|lock rank|unresolvable fault}
+
+proc smp_stage {name re} {
+    global expect_out smp_bad
+    expect {
+        -re $smp_bad {
+            puts stderr "smp-stress-r9: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault) — aborting"
+            fail $name "FATAL marker on the wire"
+        }
+        -re $re {
+            puts stderr "smp-stress-r9: stage ok — $name"
+        }
+        timeout { fail $name "TIMEOUT at stage: $name" }
+        eof { fail $name "qemu exited (EOF) at stage: $name" }
+    }
+}
+
+proc strip_echoed_line {capture} {
+    set nl [string first "\n" $capture]
+    if {$nl < 0} { return $capture }
+    string range $capture [expr {$nl + 1}] end
+}
+
+proc tail_main {boot} {
+    global expect_out plan
+
+    match_max 262144
+    set timeout $plan(stageTimeout)
+
+    # --- 1. the prompt (the boot stages are the prelude's and tail_capture's) ---
+    smp_stage prompt {% }
+
+    # --- 2. enumerate the #M loopback root (attach + walk over 9P2000.aead) --
+    send "ls '#M'\r"
+    smp_stage ls-prompt {% }
+    set lsout [strip_echoed_line $expect_out(buffer)]
+    foreach i {0 1 2 3 4 5 6 7} {
+        if {![regexp "\\mdata$i\\M" $lsout]} {
+            puts stderr "smp-stress-r9: ls '#M' missing 'data$i' (the loopback root did not enumerate the data files)"
+            fail ls-data "ls '#M' missing 'data$i'"
+        }
+    }
+    puts stderr "smp-stress-r9: stage ok — ls '#M' (data0..data7 present)"
+
+    # --- 3. the read pass: each file opens/reads/clunks and returns exactly
+    #     4096 authenticated bytes (wc -c is serial-clean text) --------------
+    send "for(i in 0 1 2 3 4 5 6 7) { cat '#M/data'\$i | wc -c }\r"
+    smp_stage read-prompt {% }
+    set rb [strip_echoed_line $expect_out(buffer)]
+    set hits [regexp -all {4096} $rb]
+    if {$hits < 8} {
+        puts stderr "smp-stress-r9: read pass returned $hits/8 files of 4096 bytes (the aead read path is broken)"
+        fail read-pass "read pass returned $hits/8 files of 4096 bytes"
+    }
+    puts stderr "smp-stress-r9: stage ok — read pass (8 files x 4096 authenticated bytes)"
+
+    # --- 4. the concurrent stress load (short background lines) -----------
+    send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { for(i in 0 1 2 3 4 5 6 7) { cat '#M/data'\$i | wc -c } } } &\r"
+    smp_stage workerA-prompt {% }
+    send "a=\$apid\r"
+    smp_stage workerA-pid-prompt {% }
+    send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { for(i in 0 1 2 3 4 5 6 7) { cat '#M/data'\$i | wc -c } } } &\r"
+    smp_stage workerB-prompt {% }
+    send "b=\$apid\r"
+    smp_stage workerB-pid-prompt {% }
+    send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { /bin/echo churn; /bin/ls /bin; /bin/cat /lib/namespace } } &\r"
+    smp_stage churn-prompt {% }
+    send "c=\$apid\r"
+    smp_stage churn-pid-prompt {% }
+
+    # --- 4b. the healthy-replica bitmap and the ring-bypass node, on the
+    #        same two CPUs -------------------------------------------------
+    send "cat '#m/healthy_replicas'\r"
+    smp_stage health-empty-prompt {% }
+    send "echo health 7 up >'#m/ctl'\r"
+    smp_stage health-set-prompt {% }
+    send "cat '#m/healthy_replicas' | grep 7\r"
+    smp_stage health-id-prompt {% }
+    set hb [strip_echoed_line $expect_out(buffer)]
+    if {![regexp {7} $hb]} {
+        puts stderr "smp-stress-r9: #m/healthy_replicas did not show replica 7 after the transition"
+        fail health-transition "#m/healthy_replicas did not show replica 7"
+    }
+    puts stderr "smp-stress-r9: stage ok — #m healthy_replicas transition"
+
+    send "/arm64/bin/ringtest\r"
+    smp_stage ring-map    {ringtest: mapped 0x[0-9a-f]+ and 0x[0-9a-f]+; the second mapping reads 0x52534e494f523931}
+    smp_stage ring-done   {ringtest ok}
+    smp_stage ring-prompt {% }
+    puts stderr "smp-stress-r9: stage ok — ring-bypass segattach_fd mapping on 2 CPUs"
+
+    # --- 5. wait for the load and assert the completion marker ------------
+    # The launch base leaves boot-activate resident as a background child of
+    # the shell; bare wait would never return.  Wait for the three stress
+    # workers only, then assert the same completion marker.
+    send "wait \$a; wait \$b; wait \$c; echo SMP_STRESS_OK\r"
+    smp_stage stress-echoed   {SMP_STRESS_OK}
+    smp_stage stress-response {SMP_STRESS_OK}
+    smp_stage stress-prompt   {% }
+
+    return
+}
+
+proc tail_capture {whole boot} {
+    set prev -1
+    foreach want [list \
+        "setops: simd=neon selftest=ok" \
+        "aeadloop: active device=#M dialect=9P2000.aead" \
+        "smp: cpu 1 online" \
+        "smp: tlb shootdown ok" \
+        "stacksmoke: depth 64 ok"] {
+        set at [string first $want $whole [expr {$prev + 1}]]
+        if {$at < 0} { fail whole-capture "missing boot marker (or out of order): $want" }
+        set prev $at
+    }
+    foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault"} {
+        if {[string first $bad $whole] >= 0} {
+            fail whole-capture "forbidden marker '$bad' in the capture"
+        }
+    }
+    puts stderr "smp-stress-r9: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault in the capture"
+    puts stderr "smp-stress-r9: ALL STAGES PASS — boot (setops/aeadloop/smp), #M enumeration, 8x4096 read pass, healthy-replica transition, ring-bypass mapping, concurrent read/clunk + exec-churn stress across 2 CPUs, SMP_STRESS_OK, no deadlock/panic/rank fault"
+}

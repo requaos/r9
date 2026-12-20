@@ -1262,12 +1262,8 @@ EARLY
           # host mkpaqfs); the wrappers patch `aeadloop=1` (stress) and
           # `palloc_max_frames` + a shrunken /memory (pressure) onto the
           # throwaway DTB and both spawn QEMU with `-smp 2`.
-          boot-r9-smp-stress = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-smp-stress" ./nix/gates/smp-stress-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-smp-stress";
-          };
+          # LB-4 Step 2: the aarch64 two-CPU stress gate on the launch base.
+          boot-r9-smp-stress = mkVmApp "boot-r9-smp-stress" "smp-stress-a64.nix";
           boot-r9-mem-pressure = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-mem-pressure" ./nix/gates/mem-pressure-r9.sh ''
