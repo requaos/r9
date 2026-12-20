@@ -1232,17 +1232,8 @@ EARLY
           boot-r9 = mkVmApp "boot-r9" "boot-r9-a64.nix";
           # LB-4 Step 2: the aarch64 composed smoke on the launch base.
           boot-r9-smoke = mkVmApp "boot-r9-smoke" "smoke-a64.nix";
-          # 2026-11-30: the composed aarch64 smoke on the RELEASE-profile
-          # kernel (kernel-virt-release) — the same gate, the same
-          # contract; its own output dir, so it never overwrites the
-          # debug-profile gate's capture.
-          boot-r9-smoke-release = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-smoke-release" ./nix/gates/smoke-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-release}"
-              export R9_GATE_OUT="target/gates/smoke-r9-release"
-            '' bootR9RuntimeInputs}/bin/boot-r9-smoke-release";
-          };
+          # LB-4 Step 2: the release-profile composed smoke on the launch base.
+          boot-r9-smoke-release = mkVmApp "boot-r9-smoke-release" "smoke-release-a64.nix";
           boot-r9-tier1 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-tier1" ./nix/gates/tier1-r9.sh ''
