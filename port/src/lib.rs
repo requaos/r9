@@ -179,6 +179,14 @@ pub mod rk3588_soc;
 pub mod rk3588_aux;
 #[forbid(unsafe_code)]
 pub mod gicv3_its;
+#[forbid(unsafe_code)]
+pub mod k1_aux;
+#[forbid(unsafe_code)]
+pub mod k1_emac;
+#[forbid(unsafe_code)]
+pub mod k1_soc;
+#[forbid(unsafe_code)]
+pub mod plic;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -229,6 +237,14 @@ mod rk3588_soc_tests;
 mod rk3588_aux_tests;
 #[cfg(test)]
 mod gicv3_its_tests;
+#[cfg(test)]
+mod k1_aux_tests;
+#[cfg(test)]
+mod k1_emac_tests;
+#[cfg(test)]
+mod k1_soc_tests;
+#[cfg(test)]
+mod plic_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
