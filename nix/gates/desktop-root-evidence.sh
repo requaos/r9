@@ -943,7 +943,9 @@ boot() {
 	input "mv:$(((AX1 + SX1) / 2)),$(((SY0 + SY1) / 2))" sl:100 bd:left sl:80 bu:left sl:800
 
 	log "boot $res: installing evidence fixtures over webfs via 10.0.2.2:$HTTP_PORT"
-	send_line "webfs -m /mnt/web -s r9evwebfs" || true
+	# No -s: LB-2 keeps a named service in the foreground; the unnamed form
+	# uses postmount::start and returns with /mnt/web mounted in the shell.
+	send_line "webfs -m /mnt/web" || true
 	sleep 1
 	send_line 'id=`{cat /mnt/web/clone}' || true
 	sleep 1
