@@ -176,10 +176,11 @@ source = "rust"
 from = "target/std/aarch64/cat.elf"
 mode = "0755"
 
-# coreutils under the base names: test for the bootstrap and prologue,
-# hsleep for the prologue's verdict wait, and echo for the bootstrap's
-# failure path (`r9-system: FAIL bootstrap: r9-rebuild install <config>`,
-# README §2).  The only store binaries staged before the first activation.
+# Early-boot base names: coreutils provides test for the bootstrap and
+# prologue and hsleep for the prologue's verdict wait; echo is the separate
+# echo crate, for the bootstrap failure path (`r9-system: FAIL bootstrap:
+# r9-rebuild install <config>`, README §2).  The only store binaries staged
+# before the first activation.
 [[file]]
 path = "/arm64/bin/test"
 source = "rust"
@@ -195,7 +196,7 @@ mode = "0755"
 [[file]]
 path = "/arm64/bin/echo"
 source = "rust"
-from = "target/std/aarch64/coreutils.elf"
+from = "target/std/aarch64/echo.elf"
 mode = "0755"
 
 # The fifteen fixtures of today's desktop manifest, each from
