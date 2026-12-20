@@ -242,21 +242,43 @@ fn store_binary_blobs(root: &Path) {
 
 fn source_fixtures(arch: PkgArch) -> Vec<(PkgRecord, Vec<u8>, Vec<(&'static str, &'static [u8])>)> {
     let mut records = Vec::new();
+    let unicode_font: &[u8] = b"17 14\n0x0000 0x00FF latin1.9\n";
+    let fixed_font: &[u8] = b"13 10\n0x0000 0x00FF 6x13.0000\n";
+    let latin1: &[u8] = b"latin1-subfont";
+    let cyrillic: &[u8] = b"cyrillic-subfont";
+    let fixed_subfont: &[u8] = b"10x20-0500-subfont";
+    let jis: &[u8] = b"jis3000-subfont";
+    let shinonome: &[u8] = b"k12-3000-subfont";
     let fonts = source_record(
         arch,
         "r9-fonts",
         vec![
             TreeEntry::dir("bit", 0o755),
-            TreeEntry::file("bit/MAP", 0o644, b"font-map-bytes".to_vec()),
-            TreeEntry::file("bit/fixed.font", 0o644, b"font-face-bytes".to_vec()),
+            TreeEntry::dir("bit/fixed", 0o755),
+            TreeEntry::dir("bit/jis", 0o755),
+            TreeEntry::dir("bit/lucm", 0o755),
+            TreeEntry::dir("bit/misc", 0o755),
+            TreeEntry::dir("bit/shinonome", 0o755),
+            TreeEntry::file("bit/lucm/unicode.9.font", 0o644, unicode_font.to_vec()),
+            TreeEntry::file("bit/fixed/unicode.6x13.font", 0o644, fixed_font.to_vec()),
+            TreeEntry::file("bit/lucm/latin1.9", 0o644, latin1.to_vec()),
+            TreeEntry::file("bit/misc/cyrillic.9", 0o644, cyrillic.to_vec()),
+            TreeEntry::file("bit/fixed/10x20.0500", 0o644, fixed_subfont.to_vec()),
+            TreeEntry::file("bit/jis/jis3000.16", 0o644, jis.to_vec()),
+            TreeEntry::file("bit/shinonome/k12.3000", 0o644, shinonome.to_vec()),
         ],
     );
     records.push((
         fonts.0,
         fonts.1,
         vec![
-            ("lib/font/bit/MAP", b"font-map-bytes".as_slice()),
-            ("lib/font/bit/fixed.font", b"font-face-bytes".as_slice()),
+            ("lib/font/bit/lucm/unicode.9.font", unicode_font),
+            ("lib/font/bit/fixed/unicode.6x13.font", fixed_font),
+            ("lib/font/bit/lucm/latin1.9", latin1),
+            ("lib/font/bit/misc/cyrillic.9", cyrillic),
+            ("lib/font/bit/fixed/10x20.0500", fixed_subfont),
+            ("lib/font/bit/jis/jis3000.16", jis),
+            ("lib/font/bit/shinonome/k12.3000", shinonome),
         ],
     ));
     let nerd = source_record(
@@ -576,7 +598,7 @@ bind /cfg/r9/generations/gen-0001/sys/src/r9 /sys/src/r9
                 fs::metadata(gen_dir.join(path)).unwrap().permissions().mode() & 0o777
             };
             assert_eq!(mode("lib/font/bit"), 0o755);
-            assert_eq!(mode("lib/font/bit/MAP"), 0o644);
+            assert_eq!(mode("lib/font/bit/lucm/unicode.9.font"), 0o644);
             assert_eq!(mode("sys/src/r9/build.sh"), 0o755);
             assert_eq!(mode("sys/src/r9/r9-pkgstore/Cargo.toml"), 0o644);
         }

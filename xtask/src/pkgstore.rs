@@ -130,8 +130,10 @@ pub fn resolve_signing_seed(explicit: Option<&str>) -> Result<[u8; 32]> {
 }
 
 /// Workspace-relative source directory for each source-layer package.
-/// `r9-man` has no `sys/man` tree in this repository yet, so it publishes the
-/// canonical empty archive rather than a placeholder hash.
+/// `r9-fonts` is narrowed by `build_r9_fonts_closure` to the two desktop-base
+/// `.font` faces and every subfont they name. `r9-man` has no `sys/man` tree
+/// in this repository yet, so it publishes the canonical empty archive rather
+/// than a placeholder hash.
 const SOURCE_TREE_SOURCES: &[(&str, Option<&str>)] = &[
     ("r9-fonts", Some("xtask/fixtures/root/lib/font")),
     ("r9-nerd-fonts", Some("sys/src/libstd_r9/examples/rio/tests/fixtures")),
@@ -140,6 +142,9 @@ const SOURCE_TREE_SOURCES: &[(&str, Option<&str>)] = &[
     ("r9-src", Some("sys/src/lib")),
     ("libstd-r9-src", Some("sys/src/libstd_r9")),
 ];
+
+const R9_FONTS_SEEDS: &[&str] =
+    &["bit/lucm/unicode.9.font", "bit/fixed/unicode.6x13.font"];
 
 fn source_tree_source(name: &str) -> Result<Option<&'static str>> {
     SOURCE_TREE_SOURCES
@@ -241,7 +246,99 @@ fn collect_source_tree(root: &Path, dir: &Path, entries: &mut Vec<TreeEntry>) ->
     Ok(())
 }
 
+fn build_r9_fonts_closure(workspace: &Path) -> Result<Vec<u8>> {
+    let root = workspace.join("xtask/fixtures/root/lib/font");
+    if !root.is_dir() {
+        return Err(format!(
+            "pkg-publish: source tree for r9-fonts: {} is not a directory",
+            root.display()
+        )
+        .into());
+    }
+    let canonical_root = fs::canonicalize(&root)
+        .map_err(|e| format!("pkg-publish: {}: {e}", root.display()))?;
+    let mut paths = std::collections::BTreeSet::new();
+    for seed in R9_FONTS_SEEDS {
+        let seed_path = root.join(seed);
+        if !seed_path.is_file() {
+            return Err(format!(
+                "pkg-publish: r9-fonts seed {} is missing",
+                seed_path.display()
+            )
+            .into());
+        }
+        let seed_abs = fs::canonicalize(&seed_path)
+            .map_err(|e| format!("pkg-publish: {}: {e}", seed_path.display()))?;
+        let seed_rel = relative_source_path(&canonical_root, &seed_abs)?;
+        paths.insert(seed_rel.clone());
+        let text = fs::read_to_string(&seed_abs)
+            .map_err(|e| format!("pkg-publish: {}: {e}", seed_path.display()))?;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if tokens.len() == 2 && tokens.iter().all(|token| token.parse::<i32>().is_ok()) {
+                continue;
+            }
+            let Some(token) = tokens.last() else {
+                continue;
+            };
+            let candidate = seed_abs
+                .parent()
+                .unwrap_or(&canonical_root)
+                .join(token);
+            if !candidate.is_file() {
+                return Err(format!(
+                    "pkg-publish: r9-fonts {seed_rel}:{} references missing subfont {}",
+                    index + 1,
+                    candidate.display()
+                )
+                .into());
+            }
+            let candidate_abs = fs::canonicalize(&candidate)
+                .map_err(|e| format!("pkg-publish: {}: {e}", candidate.display()))?;
+            paths.insert(relative_source_path(&canonical_root, &candidate_abs)?);
+        }
+    }
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for rel in paths {
+        let parts: Vec<&str> = rel.split('/').collect();
+        for depth in 1..parts.len() {
+            dirs.insert(parts[..depth].join("/"));
+        }
+        let absolute = canonical_root.join(&rel);
+        let meta = fs::symlink_metadata(&absolute)
+            .map_err(|e| format!("pkg-publish: {}: {e}", absolute.display()))?;
+        let mode = if source_tree_file_is_executable(&meta) { 0o755 } else { 0o644 };
+        let data = fs::read(&absolute)
+            .map_err(|e| format!("pkg-publish: {}: {e}", absolute.display()))?;
+        entries.push(TreeEntry::file(rel, mode, data));
+    }
+    for dir in dirs {
+        entries.push(TreeEntry::dir(dir, 0o755));
+    }
+    let tree = SourceTree::new(entries)?;
+    Ok(tree.encode())
+}
+
+fn relative_source_path(root: &Path, path: &Path) -> Result<String> {
+    let rel = path.strip_prefix(root).map_err(|_| {
+        format!(
+            "pkg-publish: {} is outside source tree {}",
+            path.display(),
+            root.display()
+        )
+    })?;
+    source_tree_rel_path(rel)
+}
+
 fn build_source_tree_archive(workspace: &Path, package: &str) -> Result<Vec<u8>> {
+    if package == "r9-fonts" {
+        return build_r9_fonts_closure(workspace);
+    }
     let Some(source) = source_tree_source(package)? else {
         return Ok(SourceTree::empty().encode());
     };
@@ -763,17 +860,26 @@ mod tests {
                 );
                 match name {
                     "r9-fonts" => {
-                        assert!(tree.entries().len() > 1000);
-                        let map = tree
-                            .entries()
-                            .iter()
-                            .find(|entry| entry.path == "bit/MAP")
-                            .expect("fonts MAP");
-                        assert_eq!(
-                            map.data,
-                            fs::read(workspace.join("xtask/fixtures/root/lib/font/bit/MAP"))
+                        assert_eq!(tree.entries().len(), 155);
+                        for path in [
+                            "bit/lucm/unicode.9.font",
+                            "bit/fixed/unicode.6x13.font",
+                            "bit/lucm/latin1.9",
+                            "bit/misc/cyrillic.9",
+                        ] {
+                            let entry = tree
+                                .entries()
+                                .iter()
+                                .find(|entry| entry.path == path)
+                                .unwrap_or_else(|| panic!("missing r9-fonts {path}"));
+                            assert_eq!(
+                                entry.data,
+                                fs::read(
+                                    workspace.join("xtask/fixtures/root/lib/font").join(path)
+                                )
                                 .unwrap()
-                        );
+                            );
+                        }
                     }
                     "r9-nerd-fonts" => {
                         for file in ["tiny-primary.ttf", "tiny-fallback.ttf"] {
@@ -848,6 +954,136 @@ mod tests {
                         "{name} source tree is arch-independent"
                     );
                 }
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn publish_r9_fonts_is_the_exact_desktop_base_two_face_closure() {
+        use r9_pkgstore::TreeKind;
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifest_text = fs::read_to_string(workspace.join("xtask/manifests/arm64/desktop-base.toml"))
+            .expect("desktop-base manifest");
+        let manifest = crate::image::parse_manifest(&manifest_text).expect("manifest parses");
+        let mut expected = Vec::new();
+        for file in &manifest.file {
+            let Some(rel) = file.path.strip_prefix("/lib/font/") else {
+                continue;
+            };
+            expected.push((rel.to_owned(), file.from.clone().expect("workspace source")));
+        }
+        expected.sort();
+        assert_eq!(expected.len(), 149, "desktop-base font entries");
+        let expected_dir_count = manifest
+            .dir
+            .iter()
+            .filter(|dir| dir.path.starts_with("/lib/font/"))
+            .count();
+        assert_eq!(expected_dir_count, 6, "desktop-base font dirs under /lib/font");
+
+        let root = scratch("r9-fonts-closure");
+        let seed = [0x46u8; 32];
+        let mut first_root: Option<String> = None;
+        for arch in [PkgArch::Amd64, PkgArch::Arm64] {
+            let venti = root.join(format!("venti-{}", arch.as_str()));
+            let out = root.join(format!("fonts-{}.idx", arch.as_str()));
+            let report = publish_index(
+                workspace,
+                arch,
+                &out,
+                &venti,
+                &seed,
+                &[],
+                &["r9-fonts".to_owned()],
+                None,
+                false,
+            )
+            .unwrap_or_else(|err| panic!("publish r9-fonts for {}: {err}", arch.as_str()));
+            assert_eq!(report.entries, 1);
+            let index = r9_pkgstore::PkgIndex::parse_and_verify(
+                &fs::read_to_string(&out).unwrap(),
+                &r9_pkgstore::public_key_from_seed(&seed),
+            )
+            .unwrap();
+            let entry = index.find("r9-fonts").unwrap();
+            let score_hex = encode_hex(&entry.venti_score);
+            assert_eq!(entry.tree_root, score_hex);
+            let blob = fs::read(venti.join(&score_hex)).unwrap();
+            assert_eq!(blake3_hash(&blob), entry.venti_score);
+            let tree = SourceTree::parse(&blob).expect("canonical R9TREE01");
+            assert_eq!(tree.root_hex(), entry.tree_root);
+
+            let dirs: Vec<&str> = tree
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == TreeKind::Dir)
+                .map(|entry| entry.path.as_str())
+                .collect();
+            assert_eq!(
+                dirs,
+                vec!["bit", "bit/fixed", "bit/jis", "bit/lucm", "bit/misc", "bit/shinonome"]
+            );
+            let files: Vec<_> = tree
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == TreeKind::File)
+                .collect();
+            assert_eq!(files.len(), 149, "r9-fonts closure file count");
+            assert_eq!(tree.entries().len(), 155, "149 files + 6 dirs");
+
+            let actual: Vec<String> = files.iter().map(|entry| entry.path.clone()).collect();
+            let expected_paths: Vec<String> = expected.iter().map(|(rel, _)| rel.clone()).collect();
+            assert_eq!(actual, expected_paths, "closure matches desktop-base.toml");
+            for (entry, (rel, from)) in files.iter().zip(&expected) {
+                assert_eq!(
+                    entry.data,
+                    fs::read(workspace.join(from)).unwrap(),
+                    "{rel} bytes differ from {from}"
+                );
+            }
+            for key in [
+                "bit/lucm/unicode.9.font",
+                "bit/fixed/unicode.6x13.font",
+                "bit/lucm/latin1.9",
+                "bit/misc/cyrillic.9",
+                "bit/fixed/10x20.0500",
+                "bit/fixed/6x13.0000",
+                "bit/jis/jis3000.16",
+                "bit/shinonome/k12.3000",
+            ] {
+                assert!(actual.iter().any(|path| path == key), "missing key subfont {key}");
+            }
+            for excluded in [
+                "bit/MAP",
+                "bit/lucida/unicode.16.font",
+                "bit/shinonome/k14.font",
+                "bit/shinonome/k14.0000",
+                "bit/fixed/unicode.7x13.font",
+                "bit/fixed/10x20.0000",
+                "bit/big5/4e00.16",
+            ] {
+                assert!(
+                    !actual.iter().any(|path| path == excluded),
+                    "unrelated font tree file {excluded} must be excluded"
+                );
+            }
+            let mut per_dir = BTreeMap::new();
+            for path in &actual {
+                let dir = path.split('/').nth(1).expect("font subdir");
+                *per_dir.entry(dir.to_owned()).or_insert(0usize) += 1;
+            }
+            assert_eq!(per_dir.get("fixed"), Some(&45));
+            assert_eq!(per_dir.get("jis"), Some(&44));
+            assert_eq!(per_dir.get("shinonome"), Some(&42));
+            assert_eq!(per_dir.get("misc"), Some(&10));
+            assert_eq!(per_dir.get("lucm"), Some(&8));
+            let total_bytes: usize = files.iter().map(|entry| entry.data.len()).sum();
+            assert_eq!(total_bytes, 712_113);
+            if let Some(first) = &first_root {
+                assert_eq!(first, &entry.tree_root, "r9-fonts score is arch-independent");
+            } else {
+                first_root = Some(entry.tree_root.clone());
             }
         }
         fs::remove_dir_all(&root).unwrap();
