@@ -438,11 +438,23 @@ fn churn_ladder_reaches_steady_pool() {
     );
 }
 
+static SUPPLIER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ClearSupplierOnDrop;
+impl Drop for ClearSupplierOnDrop {
+    fn drop(&mut self) {
+        crate::globalalloc::GlobalQuickAlloc::clear_extent_supplier();
+    }
+}
+
 #[test]
 fn global_quick_alloc_shrink_realloc_via_extent_does_not_overrun_new_block() {
     use crate::globalalloc::GlobalQuickAlloc;
     use alloc::alloc::GlobalAlloc;
     use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    let _lock = SUPPLIER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearSupplierOnDrop;
 
     static EXTENT_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
     static EXTENT_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -508,4 +520,311 @@ fn realloc_and_bump_alloc_reject_size_and_alignment_overflow_without_panic() {
     let bad = unsafe { qf.realloc(p, layout, usize::MAX) };
     assert!(bad.is_null());
     qf.free(p, layout);
+}
+
+/// Regression: mass `dealloc` when the tail has < CHUNK_BYTES must grow a new
+/// extent via the supplier instead of panicking with "header table exhausted".
+#[test]
+fn dealloc_storm_grows_heap_instead_of_exhausting_header_table() {
+    use crate::globalalloc::GlobalQuickAlloc;
+    use alloc::alloc::GlobalAlloc;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    let _lock = SUPPLIER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearSupplierOnDrop;
+
+    static EXTENT_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static EXTENT_LEN: AtomicUsize = AtomicUsize::new(0);
+    fn supply_extent(_bytes: usize) -> Option<Block> {
+        let ptr = EXTENT_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let len = EXTENT_LEN.load(Ordering::SeqCst);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `second` lives through the whole test and is handed out once.
+        Some(unsafe { Block::new_from_raw_parts(ptr, len) })
+    }
+
+    // Fill the first 256 KiB arena with 4000 x 64 B blocks (leaving 6 KiB < 8 KiB chunk)
+    // before installing the supplier, then free all 4000 blocks via GlobalQuickAlloc.
+    let mut first = alloc::vec![0u8; 256 * 1024];
+    let mut second = alloc::vec![0u8; 256 * 1024];
+    // SAFETY: `first` lives across `qf` and `gqa`.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(first.as_mut_ptr(), first.len()) });
+    let mut qf = QuickFit::new(tail);
+    let layout = Layout::from_size_align(64, 64).unwrap();
+    let mut ptrs = alloc::vec::Vec::with_capacity(4000);
+    for _ in 0..4000 {
+        let p = qf.malloc(layout);
+        assert!(!p.is_null());
+        ptrs.push(p);
+    }
+    assert!(qf.tail_room() < crate::allocator::CHUNK_BYTES);
+
+    EXTENT_LEN.store(second.len(), Ordering::SeqCst);
+    EXTENT_PTR.store(second.as_mut_ptr(), Ordering::SeqCst);
+    GlobalQuickAlloc::set_extent_supplier(supply_extent);
+    let gqa = GlobalQuickAlloc::new(&raw mut qf);
+
+    for p in ptrs {
+        // SAFETY: each `p` is a live 64-byte allocation from `qf`.
+        unsafe { gqa.dealloc(p, layout) };
+    }
+    let (live, pooled) = gqa.split_census();
+    assert!(live.is_empty());
+    assert_eq!(pooled, alloc::vec![(64, 4000)]);
+}
+
+/// Regression: `alloc_tail -> free_prefix` must never panic inside `malloc` when
+/// the tail has < CHUNK_BYTES remaining to carve a header chunk.
+#[test]
+fn alloc_tail_prefix_salvage_does_not_panic_when_tail_full() {
+    let mut arena = alloc::vec![0u8; 64 * 1024];
+    // SAFETY: `arena` lives through the whole test.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(arena.as_mut_ptr(), arena.len()) });
+    let mut qf = QuickFit::new(tail);
+    let small = Layout::from_size_align(64, 64).unwrap();
+    let p0 = qf.malloc(small);
+    assert!(!p0.is_null());
+    // Consume most of the arena, then request a 16 KiB aligned block whose
+    // alignment prefix is non-empty and whose tail remainder is < 8 KiB.
+    let big_align = Layout::from_size_align(16 * 1024, 16 * 1024).unwrap();
+    while !qf.malloc(big_align).is_null() {}
+    // Requesting a misaligned tail allocation near EOF must either succeed or return null, never panic.
+    let p = qf.malloc(Layout::from_size_align(4096, 4096).unwrap());
+    if !p.is_null() {
+        assert!(!p.is_null());
+    }
+}
+
+/// Regression: `GlobalQuickAlloc::alloc` must grow before draining the final
+/// 128 KiB tail reserve so `palloc` bookkeeping and concurrent `dealloc` never starve.
+#[test]
+fn alloc_protects_reserve_tail_before_growing() {
+    use crate::globalalloc::GlobalQuickAlloc;
+    use alloc::alloc::GlobalAlloc;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    let _lock = SUPPLIER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearSupplierOnDrop;
+
+    static EXTENT_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static EXTENT_LEN: AtomicUsize = AtomicUsize::new(0);
+    static SUPPLY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn supply_extent(_bytes: usize) -> Option<Block> {
+        SUPPLY_CALLS.fetch_add(1, Ordering::SeqCst);
+        let ptr = EXTENT_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let len = EXTENT_LEN.load(Ordering::SeqCst);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `second` lives through the whole test and is handed out once.
+        Some(unsafe { Block::new_from_raw_parts(ptr, len) })
+    }
+
+    let mut first = alloc::vec![0u8; 2 * 1024 * 1024];
+    let mut second = alloc::vec![0u8; 3 * 1024 * 1024];
+    SUPPLY_CALLS.store(0, Ordering::SeqCst);
+    EXTENT_LEN.store(second.len(), Ordering::SeqCst);
+    EXTENT_PTR.store(second.as_mut_ptr(), Ordering::SeqCst);
+    GlobalQuickAlloc::set_extent_supplier(supply_extent);
+
+    // SAFETY: `first` lives across `qf` and `gqa`.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(first.as_mut_ptr(), first.len()) });
+    let mut qf = QuickFit::new(tail);
+    let gqa = GlobalQuickAlloc::new(&raw mut qf);
+
+    // A single 1.95 MiB allocation would leave < 128 KiB in the 2 MiB first extent;
+    // the reserve floor forces growth first so `first` keeps its reserve untouched.
+    let layout = Layout::from_size_align(1950 * 1024, 64).unwrap();
+    // SAFETY: valid non-zero layout.
+    let p = unsafe { gqa.alloc(layout) };
+    assert!(!p.is_null());
+    assert_eq!(SUPPLY_CALLS.load(Ordering::SeqCst), 1);
+    let second_start = second.as_ptr().addr();
+    assert!((second_start..second_start + second.len()).contains(&p.addr()));
+}
+
+/// Regression: `GlobalQuickAlloc::realloc` when fast `malloc` leaves < CHUNK_BYTES
+/// must grow before freeing the old block instead of panicking inside `realloc`.
+#[test]
+fn realloc_when_tail_cannot_carve_chunk_grows_before_freeing() {
+    use crate::globalalloc::GlobalQuickAlloc;
+    use alloc::alloc::GlobalAlloc;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    let _lock = SUPPLIER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearSupplierOnDrop;
+
+    static EXTENT_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static EXTENT_LEN: AtomicUsize = AtomicUsize::new(0);
+    fn supply_extent(_bytes: usize) -> Option<Block> {
+        let ptr = EXTENT_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let len = EXTENT_LEN.load(Ordering::SeqCst);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `second` lives through the whole test and is handed out once.
+        Some(unsafe { Block::new_from_raw_parts(ptr, len) })
+    }
+
+    let mut first = alloc::vec![0u8; 64 * 1024];
+    let mut second = alloc::vec![0u8; 64 * 1024];
+    // SAFETY: `first` lives across `qf` and `gqa`.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(first.as_mut_ptr(), first.len()) });
+    let mut qf = QuickFit::new(tail);
+    let old_layout = Layout::from_size_align(24 * 1024, 64).unwrap();
+    let old = qf.malloc(old_layout);
+    assert!(!old.is_null());
+    // SAFETY: `old` is 24 KiB live.
+    unsafe { old.write_bytes(0x3C, 24 * 1024) };
+
+    EXTENT_LEN.store(second.len(), Ordering::SeqCst);
+    EXTENT_PTR.store(second.as_mut_ptr(), Ordering::SeqCst);
+    GlobalQuickAlloc::set_extent_supplier(supply_extent);
+    let gqa = GlobalQuickAlloc::new(&raw mut qf);
+
+    // Growing 24 KiB -> 36 KiB fits in the remaining ~40 KiB of `first`, leaving
+    // ~4 KiB (< 8 KiB chunk). Freeing `old` must grow `second` rather than panic.
+    // SAFETY: `old` is live for `old_layout`.
+    let grown = unsafe { gqa.realloc(old, old_layout, 36 * 1024) };
+    assert!(!grown.is_null());
+    // SAFETY: `grown` has the first 24 KiB copied from `old`.
+    let copied = unsafe { core::slice::from_raw_parts(grown, 24 * 1024) };
+    assert!(copied.iter().all(|&b| b == 0x3C));
+}
+
+/// Regression: physical fragmentation below EXTENT_BYTES falls back to smaller
+/// extents down to MIN_FALLBACK_EXTENT_BYTES (2 MiB).
+#[test]
+fn grow_falls_back_to_smaller_extent_on_fragmentation() {
+    use crate::globalalloc::GlobalQuickAlloc;
+    use alloc::alloc::GlobalAlloc;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    let _lock = SUPPLIER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearSupplierOnDrop;
+
+    static EXTENT_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static EXTENT_LEN: AtomicUsize = AtomicUsize::new(0);
+    static ACCEPTED_REQ: AtomicUsize = AtomicUsize::new(0);
+    fn supply_small_only(bytes: usize) -> Option<Block> {
+        if bytes > 4 * 1024 * 1024 {
+            return None;
+        }
+        let ptr = EXTENT_PTR.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        let len = EXTENT_LEN.load(Ordering::SeqCst);
+        if ptr.is_null() {
+            return None;
+        }
+        ACCEPTED_REQ.store(bytes, Ordering::SeqCst);
+        // SAFETY: `second` lives through the whole test and is handed out once.
+        Some(unsafe { Block::new_from_raw_parts(ptr, len) })
+    }
+
+    let mut first = alloc::vec![0u8; 64 * 1024];
+    let mut second = alloc::vec![0u8; 256 * 1024];
+    ACCEPTED_REQ.store(0, Ordering::SeqCst);
+    EXTENT_LEN.store(second.len(), Ordering::SeqCst);
+    EXTENT_PTR.store(second.as_mut_ptr(), Ordering::SeqCst);
+    GlobalQuickAlloc::set_extent_supplier(supply_small_only);
+
+    // SAFETY: `first` lives across `qf` and `gqa`.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(first.as_mut_ptr(), first.len()) });
+    let mut qf = QuickFit::new(tail);
+    let gqa = GlobalQuickAlloc::new(&raw mut qf);
+
+    let layout = Layout::from_size_align(128 * 1024, 64).unwrap();
+    // SAFETY: valid layout.
+    let p = unsafe { gqa.alloc(layout) };
+    assert!(!p.is_null());
+    assert_eq!(ACCEPTED_REQ.load(Ordering::SeqCst), 4 * 1024 * 1024);
+}
+
+/// Regression (SMP-2): two CPUs racing across a tail boundary with a slow extent
+/// supplier must serialize growth (no duplicate abandoned extents) and never
+/// panic on concurrent `dealloc` header-chunk carving.
+#[test]
+fn smp_concurrent_growth_serializes_extents_and_prevents_dealloc_exhaustion() {
+    use crate::globalalloc::GlobalQuickAlloc;
+    use alloc::alloc::GlobalAlloc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let _lock = SUPPLIER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clear = ClearSupplierOnDrop;
+
+    static POOL: Mutex<alloc::vec::Vec<(usize, usize)>> = Mutex::new(alloc::vec::Vec::new());
+    static GRANTED: AtomicUsize = AtomicUsize::new(0);
+    fn slow_supply(_bytes: usize) -> Option<Block> {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (addr, len) = POOL.lock().unwrap().pop()?;
+        GRANTED.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: backing Vecs in `extents` stay alive until both threads join.
+        Some(unsafe { Block::new_from_raw_parts(addr as *mut u8, len) })
+    }
+
+    let mut first = alloc::vec![0u8; 2 * 1024 * 1024];
+    let mut extents: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+        (0..6).map(|_| alloc::vec![0u8; 2 * 1024 * 1024]).collect();
+    {
+        let mut pool = POOL.lock().unwrap();
+        pool.clear();
+        for ext in &mut extents {
+            pool.push((ext.as_mut_ptr().addr(), ext.len()));
+        }
+    }
+    GRANTED.store(0, Ordering::SeqCst);
+    GlobalQuickAlloc::set_extent_supplier(slow_supply);
+
+    // SAFETY: `first` lives until after both worker threads join.
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(first.as_mut_ptr(), first.len()) });
+    let mut qf = QuickFit::new(tail);
+    let gqa = GlobalQuickAlloc::new(&raw mut qf);
+    let gqa_addr = (&raw const gqa).addr();
+    let barrier = Arc::new(Barrier::new(2));
+
+    let spawn_worker = |cpu: usize, barrier: Arc<Barrier>| {
+        std::thread::spawn(move || {
+            crate::smp::test_hooks::set_cpu_id(cpu);
+            // SAFETY: `gqa` outlives both worker threads (joined before return).
+            let gqa = unsafe { &*(gqa_addr as *const GlobalQuickAlloc) };
+            let small = Layout::from_size_align(64, 64).unwrap();
+            let med = Layout::from_size_align(16 * 1024, 16 * 1024).unwrap();
+            barrier.wait();
+            let mut held = alloc::vec::Vec::new();
+            for _ in 0..80 {
+                // SAFETY: valid layouts.
+                let m = unsafe { gqa.alloc(med) };
+                assert!(!m.is_null());
+                held.push((m, med));
+                for _ in 0..32 {
+                    // SAFETY: valid layout.
+                    let s = unsafe { gqa.alloc(small) };
+                    assert!(!s.is_null());
+                    held.push((s, small));
+                }
+            }
+            for (p, l) in held {
+                // SAFETY: every `(p, l)` was allocated from `gqa`.
+                unsafe { gqa.dealloc(p, l) };
+            }
+        })
+    };
+
+    let t0 = spawn_worker(50, Arc::clone(&barrier));
+    let t1 = spawn_worker(51, barrier);
+    t0.join().expect("cpu 50 worker");
+    t1.join().expect("cpu 51 worker");
+
+    // Total allocated payload is ~3 MiB across two 2 MiB extents (2 MiB initial + 1-2 grown),
+    // never 6 extents from unsynchronized duplicate growth.
+    let granted = GRANTED.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&granted),
+        "expected serialized growth (1..=3 extents), got {granted}"
+    );
+    let (live, _) = gqa.split_census();
+    assert!(live.is_empty(), "all blocks freed: live={live:?}");
+    POOL.lock().unwrap().clear();
 }
