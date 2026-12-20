@@ -2212,6 +2212,59 @@ pub fn virtio_blk_irq_vector() -> Option<u8> {
     *unsafe { &*VIRTIO_BLK_VECTOR_CELL.get() }
 }
 
+/// Which handlers a virtio PCI vector dispatching must run: `None` when
+/// the vector is neither the NIC's nor the disks', else `(net, blk)` with
+/// each bound handler flagged true.  q35 routes INTx by slot: the NIC in
+/// slot 2 (GSI 22) and a disk in slot 6 (also GSI 22) share one line, and
+/// the last IOAPIC arm decides which vector it lands on — so a match on
+/// either vector must service every bound virtio handler or the shared
+/// level line stays asserted and re-fires forever.
+#[cfg(any(test, dev_ether, dev_sd))]
+fn virtio_irq_dispatch(net: Option<u8>, blk: Option<u8>, vector: u8) -> Option<(bool, bool)> {
+    let matched = net == Some(vector) || blk == Some(vector);
+    matched.then_some((net.is_some(), blk.is_some()))
+}
+
+/// Whether `vector` belongs to the bound NIC, a bound disk, or both.
+#[cfg(any(dev_ether, dev_sd))]
+pub fn is_virtio_irq_vector(vector: u8) -> bool {
+    #[cfg(dev_ether)]
+    let net = virtio_irq_vector();
+    #[cfg(not(dev_ether))]
+    let net = None;
+    #[cfg(dev_sd)]
+    let blk = virtio_blk_irq_vector();
+    #[cfg(not(dev_sd))]
+    let blk = None;
+    virtio_irq_dispatch(net, blk, vector).is_some()
+}
+
+/// Run every bound virtio handler a matching vector may stand for.  A
+/// device with no work reads its ISR byte (zero) and returns; one sharing
+/// the line reads-to-ack and retires its completion, dropping the line
+/// before the LAPIC EOI.
+#[cfg(any(dev_ether, dev_sd))]
+pub fn dispatch_virtio_irq(vector: u8) {
+    #[cfg(dev_ether)]
+    let net = virtio_irq_vector();
+    #[cfg(not(dev_ether))]
+    let net = None;
+    #[cfg(dev_sd)]
+    let blk = virtio_blk_irq_vector();
+    #[cfg(not(dev_sd))]
+    let blk = None;
+    let Some((run_net, run_blk)) = virtio_irq_dispatch(net, blk, vector) else { return };
+    #[cfg(dev_ether)]
+    if run_net {
+        virtio_net_irq();
+    }
+    #[cfg(dev_sd)]
+    if run_blk {
+        virtio_blk_irq();
+    }
+    let _ = (run_net, run_blk);
+}
+
 /// The data page's size: the device's one request is eight sectors.
 #[cfg(dev_sd)]
 const BLK_DATA_PAGE: usize = virtio::BLK_MAX_SECTORS as usize * virtio::BLK_SECTOR as usize;
@@ -4360,6 +4413,19 @@ mod tests {
     // The storage decisions below are pinned in the idle build too, where
     // the module's own `virtio` import is not compiled in.
     use port::virtio;
+
+    // Shared q35 INTx: qemu puts the NIC in slot 2 and a gate disk in slot
+    // 6 — both GSI 22.  Whichever vector the IOAPIC arm leaves on GSI 22,
+    // the dispatch must run both bound handlers so both ISR bytes are read.
+    #[test]
+    fn a_shared_virtio_vector_runs_both_handlers() {
+        assert_eq!(virtio_irq_dispatch(Some(0x21), Some(0x22), 0x21), Some((true, true)));
+        assert_eq!(virtio_irq_dispatch(Some(0x21), Some(0x22), 0x22), Some((true, true)));
+        assert_eq!(virtio_irq_dispatch(Some(0x21), Some(0x22), 0x20), None);
+        assert_eq!(virtio_irq_dispatch(Some(0x21), None, 0x21), Some((true, false)));
+        assert_eq!(virtio_irq_dispatch(None, Some(0x22), 0x22), Some((false, true)));
+        assert_eq!(virtio_irq_dispatch(None, None, 0x21), None);
+    }
 
     // The swizzle fold, pinned against the standard rotation tables:
     // a device directly on the root bus at slot S raising INTA routes

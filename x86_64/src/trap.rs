@@ -815,22 +815,17 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
         // poll stays as the missed-edge backup (the PL011 precedent).
         #[cfg(dev_exec)]
         crate::uart16550::COM1_VECTOR => crate::uart16550::rx_irq(),
-        // The virtio-net device line (dev_ether builds): guarded on the
-        // vector the bind published — zero hardcoded vectors (the
-        // aarch64 virtio_irq_intid guard re-keyed; the discovery cell
-        // carries the GSI, and the bind derives the IDT vector and
-        // publishes it).  None until a bind ran: the arm never matches
-        // and a stray on the line prints below.
-        #[cfg(dev_ether)]
-        v if crate::platform::q35::pci::virtio_irq_vector() == Some(v) => {
-            crate::platform::q35::pci::virtio_net_irq();
-        }
-        // The virtio-blk disks' line (dev_sd builds): every disk's GSI is
-        // routed to the one vector the bind published — guarded the same
-        // way, on the published value alone.
-        #[cfg(dev_sd)]
-        v if crate::platform::q35::pci::virtio_blk_irq_vector() == Some(v) => {
-            crate::platform::q35::pci::virtio_blk_irq();
+        // The virtio-net and virtio-blk lines (dev_ether/dev_sd builds):
+        // guarded on the vectors the binds published — zero hardcoded
+        // vectors (the aarch64 virtio_irq_intid guard re-keyed; the
+        // discovery cell carries the GSI, the bind derives the IDT vector
+        // and publishes it).  PCI INTx lines are shared, so a match runs
+        // every bound virtio handler on the vector and each ISR reads-to-
+        // ack before the EOI below.  None until a bind ran: the arm never
+        // matches and a stray on the line prints below.
+        #[cfg(any(dev_ether, dev_sd))]
+        v if crate::platform::q35::pci::is_virtio_irq_vector(v) => {
+            crate::platform::q35::pci::dispatch_virtio_irq(v);
         }
         _ => crate::iprintln!("unhandled IRQ {vector}"),
     }
