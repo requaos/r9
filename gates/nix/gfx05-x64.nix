@@ -33,6 +33,9 @@
     gpuDisplay = "gtk,gl=on";
     gpuHostmem = "256M";
     input = true;
+    # The desktop kernel's device set whole: without the sound device its
+    # audio boot check prints FAIL in a green gate's capture.
+    sound = true;
     qemuArgs = [ "-nodefaults" ];
     driver = ../x86_64/gfx05-x64.tail;
 

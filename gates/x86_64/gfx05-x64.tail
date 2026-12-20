@@ -25,9 +25,9 @@
 # QEMU, found with xdotool) and the pixel reader beside this tail in the
 # store (gfx05-x64-count.py) refuses any grab that does not hold the
 # triangle's pixels at the window's place.  A GFX05-FAIL the hold prints
-# after its OK overturns the run in tail_capture.  `audio: boot check FAIL`
-# is expected in the capture: the venue binds no VirtIO-Sound (#A), and it
-# is not a failure of this gate.
+# after its OK overturns the run in tail_capture.  The venue binds the
+# desktop kernel's devices whole (input and sound), so the capture carries
+# no boot check FAIL; the audio check's PASS is required below.
 fail_on {GFX05-FAIL}
 
 # The present mode, from the environment (the wrapper sets it).
@@ -139,4 +139,10 @@ proc tail_capture {whole boot} {
 	if {$gfx05_mode eq "hook"} {
 		gfx05_need $lines {GFX05: image [0-9]+ bound to blob [0-9]+; the window's image is [0-9]+} "the hook's bind-gpu"
 	}
+	# The kernel's own boot checks of the devices this gate reads through.
+	gfx05_need $lines {gpu: boot check PASS} "the gpu boot check"
+	gfx05_need $lines {audio: boot check PASS} "the audio boot check"
+	gfx05_need $lines {virtio-gpu: 2D scanout [0-9]+x[0-9]+ bound} "the 2D scanout bound"
+	gfx05_need $lines {devgpu: blob map selftest ok} "the blob map selftest"
+	gfx05_need $lines {devgpu: readback selftest ok} "the readback selftest"
 }
