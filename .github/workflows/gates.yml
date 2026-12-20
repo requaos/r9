@@ -16,9 +16,9 @@
 # mechanically verifies BOTH FP save paths — the fxsave fallback on the
 # qemu64 legs (fpu: format=fxsave avx2=off) and the xsaveopt path here
 # (fpu: format=xsaveopt avx2=on).  The assertion lives in
-# gates/x86_64/smoke-r9.expect's fpu-format stage (derived from R9_CPU),
-# so every venue — hosted TCG, the owner's KVM host — checks its own
-# boot.
+# the smoke tails' fpu-format check (gates/x86_64/smoke-x64-*.tail,
+# derived from the plan's CPU model, which R9_CPU sets), so every venue —
+# hosted TCG, the owner's KVM host — checks its own boot.
 #
 # Venue discipline (Phase 5 CORR-01, D-01, D-05): every hosted CI gate job
 # below FAILS VISIBLY when red — no continue-on-error masking.  The owner
