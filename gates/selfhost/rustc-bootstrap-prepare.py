@@ -125,6 +125,31 @@ def patch_dir(path, update_checksum, recursive=False, strip_targets=False):
     return count
 
 
+def patch_procmacro_helper_meta(rust_root):
+    p = os.path.join(rust_root, 'compiler', 'rustc_metadata', 'src', 'rmeta', 'encoder.rs')
+    if not os.path.isfile(p):
+        return False
+    text = open(p).read()
+    old = """    let mut should_encode = false;
+    if let hir::Attribute::Parsed(p) = attr
+        && p.encode_cross_crate() == EncodeCrossCrate::No
+    {"""
+    new = """    let mut should_encode = false;
+    if let hir::Attribute::Parsed(AttributeKind::ProcMacroDerive { .. }) = attr {
+        // r9 pipe proc-macros have no dylib ProcMacro table, so helper attrs
+        // must travel in rmeta to downstream crates.
+        should_encode = true;
+    } else if let hir::Attribute::Parsed(p) = attr
+        && p.encode_cross_crate() == EncodeCrossCrate::No
+    {"""
+    if new in text:
+        return False
+    if old not in text:
+        raise SystemExit(f'{p}: ProcMacroDerive encode anchor missing')
+    open(p, 'w').write(text.replace(old, new, 1))
+    return True
+
+
 def main():
     if len(sys.argv) != 4 or sys.argv[1] != 'patch':
         raise SystemExit('usage: rustc-bootstrap-prepare.py patch <vendor> <rust-root>')
@@ -132,7 +157,8 @@ def main():
     n = patch_dir(vendor, True, strip_targets=True)
     for sub in ('compiler', 'src/rustc-std-workspace', 'target-stage0-vendor'):
         n += patch_dir(os.path.join(rust_root, sub), False)
-    print(f'patched manifests: {n}')
+    helper = patch_procmacro_helper_meta(rust_root)
+    print(f'patched manifests: {n} helper-meta={int(helper)}')
 
 
 if __name__ == '__main__':
