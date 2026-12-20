@@ -3,7 +3,7 @@
 //! T7; D-05).
 //!
 //! ```text
-//! gfx05 [--base <path>] [--at <x> <y>] [--size <side>] [--no-draw]
+//! gfx05 [--base <path>] [--at <x> <y>] [--size <side>] [--no-draw] [--window [software|hook]]
 //! ```
 //!
 //! Every line it prints begins `GFX05:`; the last is `GFX05-OK` with what
@@ -12,17 +12,30 @@
 //! renders, reads back and checks without drawing.  `--base` is where the
 //! namespace shows the `#G` device — `/dev/gpu`, the library's default, or
 //! the device's own name, `#G`, where nothing has bound it.
+//!
+//! `--window` shows the frame in the rio window the program was started
+//! from, and holds it there: `software` uploads the bytes it read back into
+//! the window's image for rio to composite — the control; `hook` (the
+//! default) binds an image to the frame's blob and copies it to the
+//! window's image, and the kernel's readback takes the rows out of the blob
+//! into that image — D-05b, with userland never reading them.  `GFX05-OK`
+//! says the copy was taken, not that the rows arrived: on a kernel without
+//! the readback's rows a copy from a bound image is served from the image's
+//! own pixels (a black square) as readily.  A grab of the window is the
+//! proof of either mode.
 
 #![forbid(unsafe_code)]
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::vec::Vec;
 
 use gfx05::{CLEAR, DEFAULT_SIDE, Ids, Needs, Plan, to_bytes};
+use r9_draw::{FsDrawTransport, Point, Rectangle, ZP};
 use r9_venus::protocol::{Cs, INCOMPLETE, Reply, cmd, vk};
 use r9_venus::{FsGpuTransport, FsOps, GpuResId, Ringless, VenusError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The `#G` nodes over the r9 std's files.
 struct StdFs {
@@ -74,36 +87,81 @@ fn errno(error: std::io::Error) -> i32 {
     error.raw_os_error().unwrap_or(-1)
 }
 
+/// How a frame is shown in a rio window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Present {
+    /// The bytes read back, uploaded into the window's image for rio to
+    /// composite — the control.
+    Software,
+    /// The kernel's readback: an image bound to the frame's blob, copied to
+    /// the window's image, which the kernel then fills from the blob.
+    Hook,
+}
+
+/// Where the frame stands in the window: below the shell's first lines.
+const FRAME_AT: (i32, i32) = (16, 48);
+
+/// How long the frame is left in the window for a grab.
+const HOLD: Duration = Duration::from_secs(6);
+
 struct Args {
     base: String,
     at: (u32, u32),
     side: u32,
     draw: bool,
+    window: Option<Present>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args =
-        Args { base: String::from("/dev/gpu"), at: (16, 16), side: DEFAULT_SIDE, draw: true };
-    let mut words = std::env::args().skip(1);
-    while let Some(word) = words.next() {
+    let mut args = Args {
+        base: String::from("/dev/gpu"),
+        at: (16, 16),
+        side: DEFAULT_SIDE,
+        draw: true,
+        window: None,
+    };
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        at += 1;
         match word.as_str() {
             "--base" => {
-                let base = words.next().ok_or("--base wants a path")?;
+                let base = words.get(at).ok_or("--base wants a path")?.clone();
+                at += 1;
                 if base.is_empty() {
                     return Err("--base wants a path".to_owned());
                 }
                 args.base = base;
             }
             "--at" => {
-                let x = words.next().ok_or("--at wants x and y")?;
-                let y = words.next().ok_or("--at wants x and y")?;
-                args.at = (number(&x)?, number(&y)?);
+                let x = words.get(at).ok_or("--at wants x and y")?;
+                let y = words.get(at + 1).ok_or("--at wants x and y")?;
+                at += 2;
+                args.at = (number(x)?, number(y)?);
             }
-            "--size" => args.side = number(&words.next().ok_or("--size wants a side")?)?,
+            "--size" => {
+                let side = words.get(at).ok_or("--size wants a side")?;
+                at += 1;
+                args.side = number(side)?;
+            }
             "--no-draw" => args.draw = false,
+            "--window" => {
+                args.window = Some(match words.get(at).map(String::as_str) {
+                    Some("software") => {
+                        at += 1;
+                        Present::Software
+                    }
+                    Some("hook") => {
+                        at += 1;
+                        Present::Hook
+                    }
+                    _ => Present::Hook,
+                });
+            }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: gfx05 [--base <path>] [--at <x> <y>] [--size <side>] [--no-draw]"
+                    "usage: gfx05 [--base <path>] [--at <x> <y>] [--size <side>] [--no-draw] \
+                     [--window [software|hook]]"
                 );
                 std::process::exit(0);
             }
@@ -233,22 +291,120 @@ fn run() -> Result<(), String> {
         println!("GFX05: {line}");
     }
 
-    // Into the scanout, and gone.
-    if args.draw {
-        let side = plan.side;
-        client.blit(frame_blob, (0, 0, side, side), args.at, side * 4).map_err(say)?;
-        println!(
-            "GFX05-OK triangle {side}x{side} drawn at {},{} in the scanout",
-            args.at.0, args.at.1
-        );
+    if let Some(how) = args.window {
+        present_in_window(&pixels, &plan, frame_blob, how)?;
+        client.free(frame_blob).map_err(say)?;
     } else {
-        println!("GFX05-OK triangle {}x{} read back and checked, not drawn", plan.side, plan.side);
+        // Into the scanout, and gone.
+        if args.draw {
+            let side = plan.side;
+            client.blit(frame_blob, (0, 0, side, side), args.at, side * 4).map_err(say)?;
+            println!(
+                "GFX05-OK triangle {side}x{side} drawn at {},{} in the scanout",
+                args.at.0, args.at.1
+            );
+        } else {
+            println!(
+                "GFX05-OK triangle {}x{} read back and checked, not drawn",
+                plan.side, plan.side
+            );
+        }
+        client.free(frame_blob).map_err(say)?;
     }
-    client.free(frame_blob).map_err(say)?;
     let mut batch = client.batch();
     plan.teardown(&mut batch);
     let replies = send(&client, &batch)?;
     all_ok(&replies)
+}
+
+/// Show the frame in the rio window this process was started from, at
+/// [`FRAME_AT`] in the window.
+fn present_in_window(
+    pixels: &[u8],
+    plan: &Plan,
+    blob: GpuResId,
+    how: Present,
+) -> Result<(), String> {
+    if !Path::new("/dev/winname").exists() {
+        return Err("not started from a rio window: no /dev/winname".to_owned());
+    }
+    // rio composites a window's live image only for a client that has opened
+    // the mouse.
+    let _mouse = r9_draw::Mousectl::open().map_err(|why| format!("open /dev/mouse: {why}"))?;
+    let mut display = r9_draw::Display::<FsDrawTransport>::connect()
+        .map_err(|why| format!("open /dev/draw: {why}"))?;
+    let window = display.screen_rect();
+    let side = plan.side as i32;
+    let origin = Point::new(window.min.x + FRAME_AT.0, window.min.y + FRAME_AT.1);
+    let frame = Rectangle::new(origin, Point::new(origin.x + side, origin.y + side));
+    println!(
+        "GFX05: rio window {}x{} at {},{}..{},{}; the frame at {},{}",
+        window.dx(),
+        window.dy(),
+        window.min.x,
+        window.min.y,
+        window.max.x,
+        window.max.y,
+        origin.x,
+        origin.y
+    );
+    // A window client's screen is not id 0: `connect` attached the window's
+    // image under its own id (`'n'`), and 0 is a private buffer nobody shows.
+    let window_id = display.screen.id();
+    let (copy, _frame_image): (Option<Vec<u8>>, Option<r9_draw::Image>) = match how {
+        Present::Software => {
+            // The blob is B, G, R, A; the upload takes R, G, B, A.
+            let mut rgba = pixels.to_vec();
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            display.screen.load_rgba(frame, &rgba).map_err(|why| format!("load: {why}"))?;
+            (None, None)
+        }
+        Present::Hook => {
+            // An image as wide as the blob's rows, bound to it: the copy
+            // below asks the kernel to take the source's pixels from the
+            // blob, not from the image (D-05b: userland never reads them).
+            let image = display
+                .alloc_image(
+                    Rectangle::new(ZP, Point::new(side, side)),
+                    r9_draw::XRGB32,
+                    false,
+                    r9_draw::Color::BLACK,
+                )
+                .map_err(|why| format!("allocimage: {why}"))?;
+            // The allocation is queued; the ctl write goes straight to the
+            // kernel, which must know the image first.
+            display.flush().map_err(|why| format!("flush: {why}"))?;
+            display
+                .ctl_write(&format!("bind-gpu {} {}\n", image.id(), blob))
+                .map_err(|why| format!("bind-gpu: {why}"))?;
+            println!(
+                "GFX05: image {} bound to blob {blob}; the window's image is {window_id}",
+                image.id()
+            );
+            let copy = r9_draw::wire::encode_draw(window_id, image.id(), 0, frame, ZP, ZP);
+            // The image lives to the hold's end: its handle's drop frees it
+            // in the kernel, and the copy is only now on its way.
+            (Some(copy), Some(image))
+        }
+    };
+    // The present: the upload's flush, or the copy itself.
+    if let Some(copy) = &copy {
+        display.write_opcodes(copy).map_err(|why| format!("draw: {why}"))?;
+    }
+    display.flush().map_err(|why| format!("flush: {why}"))?;
+    println!("GFX05: the frame presented ({how:?})");
+    println!("GFX05-OK triangle {}x{} in a rio window ({how:?})", plan.side, plan.side);
+    // The mouse stays open: its close makes rio repaint the window from
+    // its text, over the frame.
+    let step = Duration::from_millis(250);
+    let mut held = Duration::ZERO;
+    while held < HOLD {
+        std::thread::sleep(step);
+        held += step;
+    }
+    Ok(())
 }
 
 /// Every reply says success.

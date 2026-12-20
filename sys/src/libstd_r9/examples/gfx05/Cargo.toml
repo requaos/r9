@@ -12,6 +12,7 @@ description = "GFX-05: a triangle the host renders through Venus, drawn into a r
 
 [dependencies]
 r9-venus = { path = "../../../lib/r9-venus" }
+r9-draw = { path = "../../../lib/r9-draw" }
 
 [profile.dev]
 panic = "abort"
