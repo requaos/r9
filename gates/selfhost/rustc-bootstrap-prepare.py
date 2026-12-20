@@ -125,6 +125,25 @@ def patch_dir(path, update_checksum, recursive=False, strip_targets=False):
     return count
 
 
+def patch_vendor_sources(vendor):
+    patched = 0
+    if not os.path.isdir(vendor):
+        return 0
+    for name in sorted(os.listdir(vendor)):
+        if not name.startswith('cc-'):
+            continue
+        tf = os.path.join(vendor, name, 'src', 'tempfile.rs')
+        if not os.path.isfile(tf):
+            continue
+        text = open(tf).read()
+        old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
+        new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
+        if old in text:
+            open(tf, 'w').write(text.replace(old, new, 1))
+            patched += 1
+    return patched
+
+
 def patch_procmacro_helper_meta(rust_root):
     p = os.path.join(rust_root, 'compiler', 'rustc_metadata', 'src', 'rmeta', 'encoder.rs')
     if not os.path.isfile(p):
@@ -155,10 +174,11 @@ def main():
         raise SystemExit('usage: rustc-bootstrap-prepare.py patch <vendor> <rust-root>')
     vendor, rust_root = sys.argv[2:4]
     n = patch_dir(vendor, True, strip_targets=True)
+    vp = patch_vendor_sources(vendor)
     for sub in ('compiler', 'src/rustc-std-workspace', 'target-stage0-vendor'):
         n += patch_dir(os.path.join(rust_root, sub), False)
     helper = patch_procmacro_helper_meta(rust_root)
-    print(f'patched manifests: {n} helper-meta={int(helper)}')
+    print(f'patched manifests: {n} vendor-sources={vp} helper-meta={int(helper)}')
 
 
 if __name__ == '__main__':
