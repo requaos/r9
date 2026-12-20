@@ -658,9 +658,12 @@ EOF
       ${pkgs.gnugrep}/bin/grep -Eq \
         'mesh\.join\.rootCaPub = lib\.mkForce "[0-9a-f]{64}"' \
         stage/cfg/r9/configuration.nix
-      ! ${pkgs.gnugrep}/bin/grep -q \
+      if ${pkgs.gnugrep}/bin/grep -q \
         '0000000000000000000000000000000000000000000000000000000000000000' \
-        stage/cfg/r9/configuration.nix
+        stage/cfg/r9/configuration.nix; then
+        echo "r9Image pin: configuration still carries the placeholder pubkey" >&2
+        exit 1
+      fi
       ${pkgs.gnugrep}/bin/grep -q \
         'system\.arch = lib\.mkForce "${ai.nixArch}"' \
         stage/cfg/r9/configuration.nix
@@ -735,7 +738,14 @@ EOF
         ${root + "/xtask/fixtures/root/rc/launch-base/cpurc"}
       ${pkgs.gnugrep}/bin/grep -q 'fbcons' stage/rc/bin/termrc
       ${pkgs.gnugrep}/bin/grep -q 'exec rio' stage/rc/bin/termrc
-      ! ${pkgs.gnugrep}/bin/grep -q 'exec rc -i' stage/rc/bin/termrc
+      # The fixture's only `exec rc -i` is the guarded desktop_autologin
+      # escape hatch; launch-base termrc's top-level shell tail must be absent
+      # and the desktop session must end in `exec rio`.
+      test "$(${pkgs.coreutils}/bin/tail -n 1 stage/rc/bin/termrc)" = "exec rio"
+      if ${pkgs.gnugrep}/bin/grep -Eq '^exec rc -i$' stage/rc/bin/termrc; then
+        echo "r9Image pin: desktop-base termrc has a top-level exec rc -i" >&2
+        exit 1
+      fi
       test -x stage/rc/bin/termrc
       test -x stage/rc/bin/cpurc
       test -x stage/rc/bin/r9-bootstrap
