@@ -2531,32 +2531,89 @@ fn source_tree_guest_roots(packages: &ResolvedGenerationPackages) -> Vec<&'stati
     roots
 }
 
+/// One planned package binary write: a normalized destination under `sw/`
+/// and the content identity that owns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedBin {
+    pub rel_path: String,
+    pub package: String,
+    pub version: String,
+    pub score_hex: String,
+    pub bin: String,
+}
+
+/// Plans one write per normalized bin destination across initrd, system and
+/// source layers.  A package repeated in more than one layer (or a catalog
+/// alias sharing the same content score) is one write; two different scores
+/// claiming one destination fail closed.
+pub fn plan_package_bins(
+    packages: &ResolvedGenerationPackages,
+) -> Result<Vec<PlannedBin>, GenerationError> {
+    let objtype = packages.arch.as_str();
+    let mut seen: BTreeMap<String, PlannedBin> = BTreeMap::new();
+    let mut planned = Vec::new();
+    for package in packages.all_packages() {
+        let score_hex = package.score_hex();
+        for bin in &package.bins {
+            let Some(rel) = sw_bin_rel(objtype, bin) else {
+                return Err(GenerationError::PackageStore(format!(
+                    "unsafe package bin path '{bin}'"
+                )));
+            };
+            if let Some(existing) = seen.get(&rel) {
+                if existing.score_hex == score_hex {
+                    continue;
+                }
+                return Err(GenerationError::PackageStore(format!(
+                    "conflicting package bin claims for sw/{rel} (bin {bin}): \
+                     {} {} (score {}) and {} {} (score {})",
+                    existing.package,
+                    existing.version,
+                    existing.score_hex,
+                    package.name,
+                    package.version,
+                    score_hex
+                )));
+            }
+            let write = PlannedBin {
+                rel_path: rel.clone(),
+                package: package.name.clone(),
+                version: package.version.clone(),
+                score_hex: score_hex.clone(),
+                bin: bin.clone(),
+            };
+            seen.insert(rel, write.clone());
+            planned.push(write);
+        }
+    }
+    Ok(planned)
+}
+
 /// The bytes of a package's binary `bin`: its blob from the store, under
 /// the package's score.  A blob the store does not hold is an error naming
 /// the score, the package and the bin — a generation is not staged around
 /// a placeholder — unless `stub_blobs` is a host test's allowance.
 fn package_blob(
     root: &Path,
-    package: &r9_pkgstore::ResolvedPackage,
+    package_name: &str,
+    package_version: &str,
+    score: &str,
     bin: &str,
     stub_blobs: bool,
 ) -> Result<Vec<u8>, GenerationError> {
-    let score = package.score_hex();
-    if let Some(candidate) = find_blob(root, &score) {
+    if let Some(candidate) = find_blob(root, score) {
         return fs::read(&candidate)
             .map_err(|e| GenerationError::Io(format!("{}: {e}", candidate.display())));
     }
     if !stub_blobs {
         return Err(GenerationError::PackageStore(format!(
-            "no blob for {} {} bin {bin}: score {score} is in none of \
-             cfg/r9/pkgs-store, cfg/r9/store, n/venti",
-            package.name, package.version
+            "no blob for {package_name} {package_version} bin {bin}: score {score} is in none of \
+             cfg/r9/pkgs-store, cfg/r9/store, n/venti"
         )));
     }
     // The placeholder of a host test: the score pins the bytes.
     Ok(format!(
-        "R9PKGBIN01\nscore={}\nname={}\nversion={}\nbin={}\n",
-        score, package.name, package.version, bin
+        "R9PKGBIN01\nscore={score}\nname={package_name}\nversion={package_version}\nbin={bin}\n"
     )
     .into_bytes())
 }
@@ -2730,15 +2787,16 @@ fn write_package_bin(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         use std::os::r9::fs::OpenOptionsExt;
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o755)
             .open(path)?;
         return file.write_all(bytes);
     }
     #[cfg(not(target_os = "r9"))]
     {
-        fs::write(path, bytes)?;
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2754,24 +2812,23 @@ fn realize_package_tree(
     packages: &ResolvedGenerationPackages,
     stub_blobs: bool,
 ) -> Result<(), GenerationError> {
-    let objtype = packages.arch.as_str();
     let sw = staging.join("sw");
-    for package in packages.all_packages() {
-        for bin in &package.bins {
-            let Some(rel) = sw_bin_rel(objtype, bin) else {
-                return Err(GenerationError::PackageStore(format!(
-                    "unsafe package bin path '{bin}'"
-                )));
-            };
-            let destination = sw.join(rel);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
-            }
-            let bytes = package_blob(root, package, bin, stub_blobs)?;
-            write_package_bin(&destination, &bytes)
-                .map_err(|e| GenerationError::Io(format!("{}: {e}", destination.display())))?;
+    for write in plan_package_bins(packages)? {
+        let destination = sw.join(&write.rel_path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| GenerationError::Io(format!("{}: {e}", parent.display())))?;
         }
+        let bytes = package_blob(
+            root,
+            &write.package,
+            &write.version,
+            &write.score_hex,
+            &write.bin,
+            stub_blobs,
+        )?;
+        write_package_bin(&destination, &bytes)
+            .map_err(|e| GenerationError::Io(format!("{}: {e}", destination.display())))?;
     }
     for package in &packages.source {
         let guest = source_tree_guest_path(&package.name).ok_or_else(|| {
