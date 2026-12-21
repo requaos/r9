@@ -207,32 +207,27 @@ pub extern "C" fn main9(dtb_va: usize) {
     // uses the early-uart putstr so it can never be swallowed.
     let initrd = match dt.find_by_path("/chosen") {
         Some(chosen) => {
-            let start = dt
-                .property(&chosen, "linux,initrd-start")
-                .and_then(|p| dt.property_value_as_u64(&p));
-            let end = dt
-                .property(&chosen, "linux,initrd-end")
-                .and_then(|p| dt.property_value_as_u64(&p));
+            let start = dt.property(&chosen, "linux,initrd-start").and_then(|p| {
+                dt.property_value_as_u64(&p)
+                    .or_else(|| dt.property_value_as_u32(&p).map(u64::from))
+            });
+            let end = dt.property(&chosen, "linux,initrd-end").and_then(|p| {
+                dt.property_value_as_u64(&p)
+                    .or_else(|| dt.property_value_as_u32(&p).map(u64::from))
+            });
             match (start, end) {
                 (Some(start), Some(end)) => {
-                    // Validate against the DTB memory node before any use —
-                    // the same first-memory-node parse pagealloc consumes
-                    // below.  The initrd must sit inside RAM.
-                    let ram_top = dt
+                    // Validate against all DTB memory banks so boards whose RAM
+                    // starts below 0x4000_0000 (e.g. raspi4b at 0x0, opi5pro at
+                    // 0x20_0000) accept firmware-placed initrds cleanly.
+                    let in_ram = dt
                         .find_device_type("memory")
                         .flat_map(|m| {
                             dt.property_translated_reg_iter(m).flat_map(|r| r.regblock())
                         })
                         .map(|r| PhysRange::from(&r))
-                        .next()
-                        .map(|r| r.end().addr())
-                        .unwrap_or(0);
-                    if start < 0x4000_0000 || start >= end || end > ram_top {
-                        pre_mmu::util::putstr("initrd: invalid range start=");
-                        pre_mmu::util::putu64h(start);
-                        pre_mmu::util::putstr(" end=");
-                        pre_mmu::util::putu64h(end);
-                        pre_mmu::util::putstr("\n");
+                        .any(|r| start >= r.start().addr() && end <= r.end().addr());
+                    if start >= end || !in_ram {
                         panic!("initrd: invalid range start={start:#x} end={end:#x}");
                     }
                     let size = end - start;
@@ -251,8 +246,16 @@ pub extern "C" fn main9(dtb_va: usize) {
     };
     let initrd_physrange = initrd.as_ref().map(|(_, _, _, r)| r.clone());
 
+    // Reserve 0..0x80000 on raspi4b so pagealloc never zeroes armstub8 or the
+    // secondary-core spin-table (0xd8..0xf8).
+    #[cfg(platform = "raspi4b")]
+    let low_stub_physrange = Some(PhysRange::with_end(0, 0x0008_0000));
+    #[cfg(not(platform = "raspi4b"))]
+    let low_stub_physrange: Option<PhysRange> = None;
+
     // Set up page allocator
     let mut physranges = [
+        low_stub_physrange,
         Some(dtb_physrange.round(PageSize::Page4K.size())),
         Some(boottext_physrange().add(&text_physrange())),
         Some(rodata_physrange()),
