@@ -210,7 +210,7 @@ const FB_DEFAULT_H: u32 = 720;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 const FB_DEFAULT_DEPTH: u32 = 32;
 
-#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+#[cfg(any(all(dev_sd, any(test, feature = "drv-sdhci")), feature = "drv-usb-hid"))]
 fn wait_us(us: u64) {
     let freq = super::timer::raw_counter_freq();
     let start = super::timer::raw_counter();
@@ -1746,14 +1746,33 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
     };
     let mmio = RegBlockMmio::new(&block);
     let rc = drivers::bcm2711_pcie::Bcm2711Pcie::new(&mmio);
-    if let Err(e) = rc.init() {
-        println!("raspi4b: pcie init skipped ({e})");
+    rc.assert_reset();
+    wait_us(1_000);
+    rc.deassert_reset();
+    wait_us(1_000);
+    rc.configure_misc();
+    if let Err(e) = rc.program_inbound_dma().and_then(|_| rc.program_outbound_mem()) {
+        println!("raspi4b: pcie window setup failed ({e})");
+        return;
+    }
+    rc.set_clkreq_debug(true);
+    let mut linked = false;
+    for _ in 0..250 {
+        if rc.link_up() {
+            linked = true;
+            break;
+        }
+        wait_us(1_000);
+    }
+    if !linked {
+        println!("raspi4b: pcie init skipped (link-up timeout)");
         return;
     }
     let mut mbox_buf = [0u32; 8];
     if let Ok(nbytes) = build_notify_xhci_reset(&mut mbox_buf) {
         let _ = mailbox::raw_property_call(&mut mbox_buf[..nbytes / 4]);
     }
+    wait_us(20_000);
     match rc.bring_up_vl805() {
         Ok(vl) => {
             if let Ok(xblock) = map_block("vl805-xhci", OUTBOUND_CPU_BASE, 0x4000) {

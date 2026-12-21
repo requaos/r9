@@ -921,6 +921,7 @@ fn check_seed_fit(args: &[&[u8]]) -> Result<()> {
         .len()
         .checked_add(2)
         .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_add(15).map(|x| x & !0xf))
         .ok_or("exec: args overflow the initial stack")?;
     if slots > aligned {
         return Err("exec: args overflow the initial stack");
@@ -990,7 +991,10 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
         .checked_add(2)
         .and_then(|n| n.checked_mul(8))
         .ok_or("exec: args overflow the initial stack")?;
-    let sp = cursor.checked_sub(slots).ok_or("exec: args overflow the initial stack")?;
+    let sp = cursor
+        .checked_sub(slots)
+        .map(|s| s & !0xf)
+        .ok_or("exec: args overflow the initial stack")?;
     if sp < floor {
         return Err("exec: args overflow the initial stack");
     }
