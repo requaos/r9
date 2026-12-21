@@ -1,0 +1,20 @@
+[package]
+name = "netmgr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "r9 network manager GUI: wired/wireless adapter tiles, Wi-Fi scan list, factotum credentials"
+
+# Standalone workspace, never a kernel workspace member; the r9 ELF builds via
+# `cargo xtask std --arch <arch> --program netmgr`.
+[workspace]
+
+[dependencies]
+r9-draw = { path = "../../../lib/r9-draw" }
+r9-cmdlib = { path = "../cmdlib" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
