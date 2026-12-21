@@ -16,7 +16,8 @@ use wizard::{
 };
 
 pub const USAGE: &str = "\
-usage: inst [--tui|--gui] [--dry-run] [--stage-dir <dir>] [--sysname <name>]
+usage: inst [--tui|--gui|--non-interactive] [--dry-run] [--stage-dir <dir>]
+            [--root <dir>] [--fossil-root <device>] [--sysname <name>]
             [--domain <domain>] [--topology 1a|1b|2] [--disk <index>|--diskless]
             [--arch <x86_64|aarch64>] [--r9-rebuild <path>] [--yes]
 ";
@@ -25,8 +26,11 @@ usage: inst [--tui|--gui] [--dry-run] [--stage-dir <dir>] [--sysname <name>]
 pub struct InstOptions {
     pub tui: bool,
     pub gui: bool,
+    pub non_interactive: bool,
     pub dry_run: bool,
     pub stage_dir: String,
+    pub root: String,
+    pub fossil_root: Option<String>,
     pub sysname: Option<String>,
     pub domain: Option<String>,
     pub topology: Option<TopologyChoice>,
@@ -42,8 +46,11 @@ impl Default for InstOptions {
         Self {
             tui: false,
             gui: false,
+            non_interactive: false,
             dry_run: false,
             stage_dir: DEFAULT_STAGE_DIR.to_owned(),
+            root: "/".to_owned(),
+            fossil_root: None,
             sysname: None,
             domain: None,
             topology: None,
@@ -71,10 +78,13 @@ pub fn parse_args(raw: &[String]) -> Result<InstOptions, String> {
         match flag.as_str() {
             "--tui" => options.tui = true,
             "--gui" => options.gui = true,
+            "--non-interactive" => options.non_interactive = true,
             "--dry-run" => options.dry_run = true,
             "--yes" => options.yes = true,
             "--diskless" => options.diskless = true,
             "--stage-dir" => options.stage_dir = value("--stage-dir")?,
+            "--root" => options.root = value("--root")?,
+            "--fossil-root" => options.fossil_root = Some(value("--fossil-root")?),
             "--sysname" => options.sysname = Some(value("--sysname")?),
             "--domain" => options.domain = Some(value("--domain")?),
             "--arch" => {
@@ -122,7 +132,13 @@ pub fn build_core(
     if let Some(domain) = &options.domain {
         core.domain = domain.clone();
     }
-    if options.diskless {
+    if let Some(device) = &options.fossil_root {
+        core.fossil_root_device = Some(device.clone());
+        core.ephemeral_diskless = true;
+        core.roles.venti = false;
+        core.roles.fossil = false;
+        core.roles.cpu = false;
+    } else if options.diskless {
         core.ephemeral_diskless = true;
         core.roles.venti = false;
         core.roles.fossil = false;
@@ -197,7 +213,7 @@ pub fn run_with(
     if !options.yes {
         return Err("refusing to install without --yes".to_owned());
     }
-    let argv = core.install_argv(&options.rebuild_bin)?;
+    let argv = core.install_argv_for_root(&options.rebuild_bin, &options.root)?;
     lines.push(format!("invoking {} install", options.rebuild_bin));
     let status = Command::new(&argv[0])
         .args(&argv[1..])

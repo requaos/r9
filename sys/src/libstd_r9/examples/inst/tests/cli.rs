@@ -191,3 +191,67 @@ fn graphical_frontend_falls_back_when_the_display_is_absent() {
         assert!(error.contains("falling back"), "{error}");
     }
 }
+
+#[test]
+fn root_flag_is_forwarded_to_r9_rebuild_install() {
+    let dir = temp_dir("target-root");
+    let stage = dir.join("cfg");
+    let target = dir.join("mnt");
+    let capture = dir.join("argv.txt");
+    let script = dir.join("r9-rebuild-fake");
+    fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", capture.display()))
+        .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let options = parse_args(&args(&[
+        "--non-interactive",
+        "--stage-dir",
+        stage.to_str().unwrap(),
+        "--root",
+        target.to_str().unwrap(),
+        "--fossil-root",
+        "#S/sdF0/data",
+        "--topology",
+        "2",
+        "--sysname",
+        "inst01",
+        "--domain",
+        "glenda.r9",
+        "--arch",
+        "aarch64",
+        "--r9-rebuild",
+        script.to_str().unwrap(),
+        "--yes",
+    ]))
+    .unwrap();
+    assert!(options.non_interactive);
+    assert_eq!(options.root, target.to_string_lossy());
+    assert_eq!(options.fossil_root.as_deref(), Some("#S/sdF0/data"));
+
+    let lines = run_with(&options, inventory()).unwrap();
+    assert!(lines[0].starts_with("OK sysname=inst01 arch=aarch64 digest="));
+    assert!(lines.iter().any(|line| line.starts_with("installed generation")));
+
+    let config = fs::read_to_string(stage.join("configuration.nix")).unwrap();
+    assert!(config.contains("boot.root.method = \"fossil\";"), "{config}");
+    assert!(config.contains("boot.root.device = \"#S/sdF0/data\";"), "{config}");
+    assert!(config.contains("boot.nvram.partition = \"ram-ephemeral\";"), "{config}");
+    assert!(config.contains("enable = false;"), "{config}");
+    assert!(!config.contains("system.autoUpgrade.enable = true"), "{config}");
+
+    let captured = fs::read_to_string(&capture).unwrap();
+    let argv: Vec<&str> = captured.lines().collect();
+    assert_eq!(
+        argv,
+        vec![
+            "install",
+            "--config",
+            stage.join("configuration.nix").to_str().unwrap(),
+            "--root",
+            target.to_str().unwrap(),
+            "--yes",
+        ]
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}

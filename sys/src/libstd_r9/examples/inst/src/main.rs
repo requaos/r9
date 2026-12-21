@@ -5,8 +5,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let explicit_ui = args.iter().any(|arg| arg == "--tui" || arg == "--gui");
-    let noninteractive =
-        args.iter().any(|arg| matches!(arg.as_str(), "--dry-run" | "--help" | "-h"));
+    let noninteractive = args.iter().any(|arg| {
+        matches!(arg.as_str(), "--dry-run" | "--non-interactive" | "--help" | "-h")
+    });
     if !explicit_ui && !noninteractive {
         if inst::gui::display_available() {
             args.push(String::from("--gui"));

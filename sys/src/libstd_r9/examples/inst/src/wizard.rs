@@ -299,11 +299,17 @@ const fn align_down(value: u64, align: u64) -> u64 {
 /// A conservative host probe: absent r9 device files yield a diskless,
 /// GPU-less inventory rather than an error.
 pub fn probe_system_hardware() -> HardwareInventory {
-    let arch = match fs::read_to_string("/dev/cputype") {
-        Ok(text) if text.contains("arm64") || text.contains("aarch64") => "aarch64".to_owned(),
-        Ok(_) => "x86_64".to_owned(),
-        Err(_) => HardwareInventory::default().arch,
-    };
+    let arch = ["/dev/cputype", "#e/cputype", "/env/cputype"]
+        .into_iter()
+        .find_map(|path| fs::read_to_string(path).ok())
+        .map(|text| {
+            if text.contains("arm64") || text.contains("aarch64") {
+                "aarch64".to_owned()
+            } else {
+                "x86_64".to_owned()
+            }
+        })
+        .unwrap_or_else(|| HardwareInventory::default().arch);
     let mut inventory = HardwareInventory {
         arch,
         has_venus_gpu: Path::new("/dev/gpu").exists(),
@@ -438,6 +444,7 @@ pub struct WizardCore {
     pub roles: RoleToggles,
     pub selected_disk_idx: Option<usize>,
     pub ephemeral_diskless: bool,
+    pub fossil_root_device: Option<String>,
     pub hardware_nix_buf: String,
     pub config_nix_buf: String,
     pub user_customized_nix: bool,
@@ -463,6 +470,7 @@ impl WizardCore {
             roles: RoleToggles::default(),
             selected_disk_idx: selected,
             ephemeral_diskless: selected.is_none(),
+            fossil_root_device: None,
             hardware_nix_buf: String::new(),
             config_nix_buf: String::new(),
             user_customized_nix: false,
@@ -578,13 +586,19 @@ impl WizardCore {
         } else {
             format!("{dev_base}/r9nvram")
         };
+        let whole_disk_fossil = self.fossil_root_device.is_some();
         let venti = self.roles.venti && !self.ephemeral_diskless;
         let fossil = self.roles.fossil && !self.ephemeral_diskless;
+        let cpu = self.roles.cpu && !whole_disk_fossil;
+        let discover_enable = !whole_disk_fossil;
+        let crlsync_enable = join && !whole_disk_fossil;
+        let auto_upgrade = join && !whole_disk_fossil;
+        let git_enable = !whole_disk_fossil;
         let draft_arch = Arch::parse(&self.hw.arch).unwrap_or(Arch::X86_64);
         let audio_enable = self.roles.desktop || self.roles.audio_export;
         let role_selection = r9_nixcfg::pkgs::RoleAutoWire {
-            cpu: self.roles.cpu,
-            cpu_migration: true,
+            cpu,
+            cpu_migration: cpu,
             gpu_infer: self.roles.gpu && !self.roles.desktop,
             venti,
             fossil,
@@ -592,7 +606,7 @@ impl WizardCore {
             desktop_plumber: self.roles.desktop,
             roads: false,
             enrollsrv: self.roles.dmz_enroll,
-            crlsync: join,
+            crlsync: crlsync_enable,
             webfs: self.roles.desktop,
             upas: false,
             desktop_bar: false,
@@ -601,8 +615,8 @@ impl WizardCore {
             chat: false,
             r9sl: self.roles.r9sl,
             cc_agent_always: false,
-            auto_upgrade: join,
-            git: true,
+            auto_upgrade,
+            git: git_enable,
             starship: false,
             gfx05: false,
             user_packages: Vec::new(),
@@ -617,7 +631,7 @@ impl WizardCore {
             state_version: STATE_VERSION.to_owned(),
             arch: draft_arch,
             rootfs_score: None,
-            auto_upgrade: join,
+            auto_upgrade,
             sysname: self.sysname.clone(),
             domain: self.domain.clone(),
             require_no_legacy: true,
@@ -643,8 +657,12 @@ impl WizardCore {
                 },
             },
             boot_root: BootRootSpec {
-                method: if fossil { "fossil".to_owned() } else { "paqfs".to_owned() },
-                device: None,
+                method: if fossil || whole_disk_fossil {
+                    "fossil".to_owned()
+                } else {
+                    "paqfs".to_owned()
+                },
+                device: self.fossil_root_device.clone(),
                 index_device: None,
                 budget_mib: 64,
             },
@@ -675,7 +693,11 @@ impl WizardCore {
                 } else {
                     Vec::new()
                 },
-                variables: BTreeMap::new(),
+                variables: if whole_disk_fossil {
+                    BTreeMap::from([("PATH".to_owned(), "/bin".to_owned())])
+                } else {
+                    BTreeMap::new()
+                },
                 namespace_extra_binds: Vec::new(),
             },
             pkg_index: None,
@@ -728,7 +750,7 @@ impl WizardCore {
                 requested_groups: self.requested_groups.clone(),
             },
             discover: DiscoverSpec {
-                enable: true,
+                enable: discover_enable,
                 auto_mount_dom: true,
                 unhealthy_after_sec: 30,
                 dead_after_sec: 330,
@@ -753,7 +775,7 @@ impl WizardCore {
             },
             programs: ProgramsSpec {
                 git: GitSpec {
-                    enable: true,
+                    enable: git_enable,
                     geometric_factor: 2,
                     pack_cache_mib: 16,
                     allow_full_repack: false,
@@ -807,12 +829,12 @@ impl WizardCore {
                     beacon_tags: vec!["qtleased".to_owned(), "bulkpage".to_owned()],
                 },
                 cpu: CpuRole {
-                    enable: self.roles.cpu,
+                    enable: cpu,
                     export_root: "/".to_owned(),
                     required_groups: vec!["compute".to_owned()],
-                    migration_enable: true,
+                    migration_enable: cpu,
                     migration: MigrationSpec {
-                        enable: true,
+                        enable: cpu,
                         max_concurrent_in: 4,
                         listen_addr: "0.0.0.0:17039".to_owned(),
                         mode: MigrationMode::Live,
@@ -900,7 +922,7 @@ impl WizardCore {
                     offline_v2_enable: true,
                 },
                 crlsync: CrlsyncSpec {
-                    enable: join,
+                    enable: crlsync_enable,
                     poll_interval_sec: 60,
                     key_file: None,
                     sources: Vec::new(),
@@ -1042,14 +1064,27 @@ impl WizardCore {
 
     /// The install argv.  Every element must obey the 96-byte `exec` ceiling.
     pub fn install_argv(&self, rebuild_bin: &str) -> Result<Vec<String>, String> {
+        self.install_argv_for_root(rebuild_bin, "/")
+    }
+
+    /// The install argv targeting `root` (omitting `--root` for `/`).
+    pub fn install_argv_for_root(
+        &self,
+        rebuild_bin: &str,
+        root: &str,
+    ) -> Result<Vec<String>, String> {
         let config_path = self.stage_dir.join("configuration.nix");
-        let argv = vec![
+        let mut argv = vec![
             rebuild_bin.to_owned(),
             "install".to_owned(),
             "--config".to_owned(),
             config_path.to_string_lossy().into_owned(),
-            "--yes".to_owned(),
         ];
+        if !root.is_empty() && root != "/" {
+            argv.push("--root".to_owned());
+            argv.push(root.to_owned());
+        }
+        argv.push("--yes".to_owned());
         for element in &argv {
             if element.len() > MAX_SAFE_ARGV_LEN {
                 return Err(format!(
