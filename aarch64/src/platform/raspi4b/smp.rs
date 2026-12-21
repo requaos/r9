@@ -10,7 +10,8 @@ use port::println;
 
 use crate::smp::MAX_CPUS;
 
-pub const SPIN_TABLE_BASE: u64 = 0xFE00_0000;
+/// BCM2711 armstub8 secondary-core spin-table lives in low DRAM page 0.
+pub const SPIN_TABLE_BASE: u64 = 0x0000_0000;
 pub const SPIN_TABLE_OFFSETS: [u64; 4] = [0xD8, 0xE0, 0xE8, 0xF0];
 
 const PSCI_0_2_FN64_CPU_ON: u64 = 0xC400_0003;
@@ -135,11 +136,10 @@ pub fn psci_cpu_on(
 }
 
 pub fn spin_table_addr(cpu_id: usize, dt_release: Option<u64>) -> Option<u64> {
-    let raw = match dt_release {
-        Some(raw) => raw,
-        None => *SPIN_TABLE_OFFSETS.get(cpu_id)?,
-    };
-    if raw >= SPIN_TABLE_BASE { Some(raw) } else { Some(SPIN_TABLE_BASE + raw) }
+    match dt_release {
+        Some(raw) => Some(raw),
+        None => SPIN_TABLE_OFFSETS.get(cpu_id).map(|&off| SPIN_TABLE_BASE + off),
+    }
 }
 
 pub fn spin_table_release(abs_addr: u64, entry_pa: u64) -> Result<(), &'static str> {
@@ -149,9 +149,10 @@ pub fn spin_table_release(abs_addr: u64, entry_pa: u64) -> Result<(), &'static s
     let virt =
         crate::deviceutil::map_device_register("spin_table", range, crate::vm::PageSize::Page4K)?;
     crate::io::write_reg64(&virt, offset, entry_pa);
-    // SAFETY: dsb ishst orders the release write; sev wakes the parked secondary.
+    // SAFETY: dsb sy orders the uncached release write to DRAM before sev wakes
+    // the secondary cores waiting in armstub8 with caches/MMU off.
     unsafe {
-        core::arch::asm!("dsb ishst", "sev", options(nostack, preserves_flags));
+        core::arch::asm!("dsb sy", "sev", options(nostack, preserves_flags));
     }
     Ok(())
 }

@@ -202,6 +202,12 @@ SECONDARY_TTBR1:	.space 8
 // ---------------------------------------------------------------------------
 .globl secondary_start
 secondary_start:
+	// PSCI passes cpu_id in x0; spin-table (armstub8) enters with x0 = 0,
+	// so fall back to MPIDR_EL1.Aff0 when x0 == 0.
+	cbnz	x0, 1f
+	mrs	x0, mpidr_el1
+	and	x0, x0, #0xff
+1:
 	// Save cpu_id in a callee-saved register (x19 survives the Rust
 	// call below).
 	mov	x19, x0
@@ -220,11 +226,12 @@ secondary_start:
 	b	dnr
 
 secondary_el2:
-	// Drop EL2 -> EL1: enable AArch64 in EL1, leave the timer
-	// untrapped, zero the virtual-count offset.
+	// Drop EL2 -> EL1: enable AArch64 in EL1, leave the physical timer
+	// untrapped (EL1PCTEN | EL1PCEN = 3), zero the virtual-count offset.
 	ldr	x0, =HCR_EL2_RW
 	msr	hcr_el2, x0
-	msr	cnthctl_el2, xzr
+	mov	x0, #3
+	msr	cnthctl_el2, x0
 	msr	cntvoff_el2, xzr
 	ldr	x0, =(SPSR_EL2_M_EL1H|SPSR_EL2_F|SPSR_EL2_I|SPSR_EL2_A|SPSR_EL2_D)
 	msr	spsr_el2, x0

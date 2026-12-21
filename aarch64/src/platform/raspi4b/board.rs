@@ -704,11 +704,13 @@ fn init_emmc2(dt: &DeviceTree) {
         return;
     };
     // CMD9 (SEND_CSD): decode CSD v2.0 C_SIZE -> 512-byte sector count.
+    // SDHCI R2 responses omit the trailing 8-bit CRC, so SD bits [69:48]
+    // sit at SDHCI bits [61:40] = word(1)[29:8].
     let mut sectors: u64 = 0;
     if let Ok(csd) = host.send_command(Command::new(9, u32::from(rca) << 16, ResponseType::R2)) {
         let ver = (csd.word(3) >> 22) & 0x3;
         if ver == 1 {
-            let c_size = u64::from(((csd.word(2) & 0x3F) << 16) | ((csd.word(1) >> 16) & 0xFFFF));
+            let c_size = u64::from((csd.word(1) >> 8) & 0x3F_FFFF);
             sectors = (c_size + 1) * 1024;
         }
     }
@@ -1744,6 +1746,10 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
     };
     let mmio = RegBlockMmio::new(&block);
     let rc = drivers::bcm2711_pcie::Bcm2711Pcie::new(&mmio);
+    if let Err(e) = rc.init() {
+        println!("raspi4b: pcie init skipped ({e})");
+        return;
+    }
     let mut mbox_buf = [0u32; 8];
     if let Ok(nbytes) = build_notify_xhci_reset(&mut mbox_buf) {
         let _ = mailbox::raw_property_call(&mut mbox_buf[..nbytes / 4]);

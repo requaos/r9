@@ -226,41 +226,21 @@ pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_setting_turbo: u32) {
     let _: SetClockRateResponse = request(0, &tags);
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct EmptyRequest {}
+fn query_u32_tag(tag_id: TagId) -> u32 {
+    let mut words = [7 * 4, 0, tag_id as u32, 4, 0, 0, 0];
+    if raw_property_call(&mut words).is_ok() { words[5] } else { 0 }
+}
 
 pub fn get_firmware_revision() -> u32 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetFirmwareRevision,
-        tag_buffer_size0: 4,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, u32>(0, &tags)
+    query_u32_tag(TagId::GetFirmwareRevision)
 }
 
 pub fn get_board_model() -> u32 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardModel,
-        tag_buffer_size0: 4,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, u32>(0, &tags)
+    query_u32_tag(TagId::GetBoardModel)
 }
 
 pub fn get_board_revision() -> u32 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardRevision,
-        tag_buffer_size0: 4,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, u32>(0, &tags)
+    query_u32_tag(TagId::GetBoardRevision)
 }
 
 #[repr(C)]
@@ -275,28 +255,28 @@ pub struct MacAddress {
 }
 
 pub fn get_board_macaddr() -> MacAddress {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardMacAddress,
-        tag_buffer_size0: 6,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    request::<_, MacAddress>(0, &tags)
+    let mut words = [8 * 4, 0, TagId::GetBoardMacAddress as u32, 8, 0, 0, 0, 0];
+    if raw_property_call(&mut words).is_err() {
+        return MacAddress { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 };
+    }
+    let w0 = words[5];
+    let w1 = words[6];
+    MacAddress {
+        a: (w0 & 0xFF) as u8,
+        b: ((w0 >> 8) & 0xFF) as u8,
+        c: ((w0 >> 16) & 0xFF) as u8,
+        d: ((w0 >> 24) & 0xFF) as u8,
+        e: (w1 & 0xFF) as u8,
+        f: ((w1 >> 8) & 0xFF) as u8,
+    }
 }
 
 pub fn get_board_serial() -> u64 {
-    let tags = Tag::<EmptyRequest> {
-        tag_id0: TagId::GetBoardSerial,
-        tag_buffer_size0: 8,
-        tag_code0: 0,
-        body: EmptyRequest {},
-        end_tag: 0,
-    };
-    // FIXME: Treating this a `u64` gets us a memory address. Pointer fun ahead.
-    // Wrapping in a struct holding a single u64 doesn't work either.
-    let res: [u32; 2] = request(0, &tags);
-    ((res[0] as u64) << 32) | res[1] as u64
+    let mut words = [8 * 4, 0, TagId::GetBoardSerial as u32, 8, 0, 0, 0, 0];
+    if raw_property_call(&mut words).is_err() {
+        return 0;
+    }
+    ((words[6] as u64) << 32) | (words[5] as u64)
 }
 
 /// Round-trip a pre-encoded VideoCore property tag buffer through channel 8.
