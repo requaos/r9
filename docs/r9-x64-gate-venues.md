@@ -320,3 +320,29 @@ committed.  Full evidence and root-cause notes are in
 | `boot-r9-tier1` (HVF) | PASS, 274 s, 44 T1-OK + 23 T1-SKIP | run1 411 s, boot OK then RED | `T1-FAIL writeprobe union-create [status: not-in-/n/wp-after-union-create]`: launch-base Fossil root makes `/lib/tier1` writable DEV_MNT, so `bind -ac /n/wp /lib/tier1` creates in Fossil not `/n/wp` (port/src/namec.rs `create_chan_union` ignores MCREATE; retired paqfs/devroot skipped DEV_ROOT); kernel/fixture fix outside gate scope |
 | `boot-r9-mem-pressure` (HVF) | PASS, 262 s | run1 409 s, RED before ready | `fossilsrv` (pid 4) `user fault: out of memory: nothing to page` with `palloc: managed_frames=2048` (8 MiB cap): Fossil heap store needs venti index floor 32 MiB + 4 MiB block cache; retired paqfs root had no guest fossilsrv |
 | `boot-r9-std-suite-a64` (HVF) | FAILED at pins, 537 s (28/29 held; pre-existing main red) | red1 670 s (tail `suite_bad` scope bug, fixed); red2 525 s (28/29 held) | `stdsuite` NOT HELD (153 passed / 3 failed vs pin 156/0): 1 pre-existing main red `process::a_failed_exec_returns_the_kernel_s_reason_and_the_child_lives` (kernel says "file does not exist", test expects "name not found", fails on legacy too); 2 Fossil-root metadata owners failures (`os_r9::metadata_ext_answers_the_record_s_fixed_fields`, `os_r9::a_directory_entry_answers_its_name_and_its_owners_in_one_pass`) because fossilsrv stat records carry empty muid for root files (legacy devroot answered non-empty) |
+
+## Launching the x86_64 desktop — `boot-r9-desktop-x64` (2026-12-20)
+
+Not a gate, and no CI job (D-32): the desktop a person sits at, on the launch base. From the checkout root, with a display:
+
+    nix run .#boot-r9-desktop-x64
+
+A QEMU window (GTK, GL) opens with the r9 desktop: the release desktop kernel (`q35desktop`), the GL/Venus device, virtio keyboard and tablet, the sound device, under KVM. The configuration is the `desktop-x64` gate's (`gates/nix/desktop-x64-node.nix`: the shared desktop module, the full program set of the arm64 desktop manifest) with `gfx05` added (`gates/nix/desktop-x64-release-node.nix`); the venue is the gate's. No test runs: the series' tail (`gates/x86_64/desktop-x64-release.tail`) says where things are and leaves the seat to the window until QEMU leaves.
+
+**A session.**
+
+1. The first launch of a tree builds the kernel, the initrd, the ISO builder and the root image — the image compiles the desktop's packages (8 min 39 s on this host). Later launches find them in the store.
+2. Every launch boots a fresh copy of the image. Its generation is realized when the image is built (`imageBootstrap = false`), so `r9-system: ready gen-0001` comes at 5.1 s under Xvfb and 12.7 s on the display `:0` — against 738–807 s for the `desktop-x64` gate's first boot, which leaves the install to the guest (D-10, D-16). `--set venue.imageBootstrap=true` is the gate's path, at this launcher too.
+3. Log in at the window: `glenda` / `glenda`. rio starts and opens acme over its shell window; press the part of the shell window acme leaves visible, and type there.
+4. `gfx05` is in the image and nothing starts it. In a shell window: `gfx05 --base '#G' --window hook` (or `software`).
+5. Close the window to end the session: the launcher ends 0 and prints `DESKTOP-X64-RELEASE: the session ended`. A ctrl-C at the terminal ends it too: the launcher ends 1 and keeps the run directory.
+
+**Knobs** are the launcher's (`nix run .#r9-vm -- --help`): `--set venue.gpuXres=1920 --set venue.gpuYres=1080` picks the scanout's size at launch — the desktop does not repaint a live resize, so choose it here — and `R9_MEM`, `R9_SMP`, `R9_XRES`, `R9_YRES`, `R9_GATE_OUT` are the environment forms.
+
+**The window.** The window QEMU opens (1280×1008) shows the scanout at the host's GTK scale, 2 here — the login screen's 42-row title bar is 84 px tall in it, as in a 2048-wide window — so it holds the top-left 640×480 of a 1024×768 scanout. Resize or maximize it for the whole desktop; at 2048×1584 the scanout is shown whole at 2×.
+
+**Where things are.** The console capture is `target/gates/desktop-x64-release/desktop-x64-release-boot1.log`. The run directory beside it (the ISO, the root's copy, the QMP socket) is removed when the session ends 0 and kept when it does not.
+
+**Not.** Nothing persists across launches (a kept disk is not built; `--set venue.rootImage=<path>` boots a given root image, as a copy). Audio is the device on a silent backend. The window's title is the launcher's run tag.
+
+**Recorded** (tree `95b78256`, under KVM): two full sessions ended by the window — under Xvfb (5.1 s to ready, 72 s) and on the display `:0` (12.7 s to ready, 82 s) — each with `/bin` holding 109 distinct names, every one of the arm64 desktop manifest's 96 under it (`aux/samterm` in its subdirectory), no `GFX05` line before gfx05 was typed, and gfx05 by hand `GFX05-OK` with the triangle read from a grab; one session interrupted (the launcher ended 1 in about a second, no QEMU left); one on the gate-style, guest-installed root through the same launcher. The evidence log is plan 14-02's.
