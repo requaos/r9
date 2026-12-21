@@ -1,0 +1,9 @@
+The Nerd Fonts in this directory are the Mono Regular faces the r9 desktop
+carries under /lib/font/ttf, taken from nixpkgs' nerd-fonts 3.5.0:
+
+  HackNerdFontMono-Regular.ttf         Hack 3.003 (MIT licence)
+  DejaVuSansMNerdFontMono-Regular.ttf  DejaVu Sans Mono 2.37
+                                       (Bitstream Vera Fonts / DejaVu licence)
+
+The Nerd Fonts patching and the glyphs added by it are distributed under
+the MIT licence (https://github.com/ryanoasis/nerd-fonts).

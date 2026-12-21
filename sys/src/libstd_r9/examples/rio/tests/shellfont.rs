@@ -565,3 +565,33 @@ fn ttf_bold_emboldens_within_cell() {
     let sum = |m: &rio::shellfont::GlyphMask| m.coverage.iter().map(|&c| u32::from(c)).sum::<u32>();
     assert!(sum(&b) > sum(&n));
 }
+
+#[test]
+fn the_nerd_font_face_loads_with_descenders_and_icons() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../../xtask/fixtures/fonts/nerd");
+    let path = |name: &str| dir.join(name).to_str().expect("UTF-8 path").to_string();
+    let spec = FontSpec::Ttf {
+        path: path("HackNerdFontMono-Regular.ttf"),
+        fallback_paths: vec![path("DejaVuSansMNerdFontMono-Regular.ttf")],
+        scale: 1,
+        size: 16,
+        line_spacing: 2,
+        padding: 6,
+        weight: FontWeight::Normal,
+        antialias: true,
+    };
+    let (mut font, diag) = ShellFont::from_spec(&spec, &MemSource::default());
+    assert!(diag.is_none(), "the Nerd Font face must load: {diag:?}");
+    assert!(!font.is_builtin(), "the Nerd Font face must be used, not the builtin table");
+    let m = font.metrics();
+    assert_eq!((m.width, m.height, m.ascent), (9, 16, 12));
+    for ch in ['p', 'g', 'q', 'y', 'j'] {
+        let mask = font.mask(ch);
+        let below = (m.ascent as u32..mask.height)
+            .any(|y| (0..mask.width).any(|x| mask.coverage_at(x, y) != 0));
+        assert!(below, "{ch} has no ink below the baseline row (ascent {})", m.ascent);
+    }
+    let icon = font.mask('\u{E0B0}');
+    assert!(icon.coverage.iter().any(|&c| c != 0), "the Nerd Font icon U+E0B0 renders");
+}

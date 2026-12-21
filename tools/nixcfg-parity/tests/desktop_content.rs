@@ -587,3 +587,31 @@ fn raspi4b_profile_startup_layout_matches_host_nix_and_emits_desktop_cfg() {
     let reencoded = r9_nixcfg::r9_desktop_config::encode(&decoded).expect("re-encode");
     assert_eq!(reencoded, cfg.as_bytes(), "desktop.cfg roundtrip is byte-exact");
 }
+
+/// Item 2 (RED first): the desktop session's shell font must resolve to a
+/// real Nerd Font face with descender rows, not the builtin 5x7 table (whose
+/// 6x8 box has no eighth row: p drew as P, g as 9).
+#[test]
+fn the_desktop_session_resolves_to_a_real_font_face() {
+    let root = repo_root();
+    let node = root.join("gates/nix/desktop-a64-node.nix");
+    let evaluated = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        node.to_str().expect("path"),
+        "aarch64",
+    )
+    .expect("desktop-a64-node.nix evaluates");
+    let resolved = r9_nixcfg::r9_desktop_config::resolve(&evaluated.spec.services.desktop.settings);
+    assert!(
+        matches!(
+            &resolved.font,
+            r9_nixcfg::r9_desktop_config::FontSpec::Ttf { path, fallback_paths, .. }
+                if path == "/lib/font/ttf/HackNerdFontMono-Regular.ttf"
+                    && fallback_paths.as_slice()
+                        == ["/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf"]
+        ),
+        "the desktop session's shell font must resolve to the Nerd Fonts \
+         /lib/font/ttf/HackNerdFontMono-Regular.ttf (fallback DejaVuSansM), not the builtin: {:?}",
+        resolved.font
+    );
+}

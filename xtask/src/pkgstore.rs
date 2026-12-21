@@ -131,12 +131,14 @@ pub fn resolve_signing_seed(explicit: Option<&str>) -> Result<[u8; 32]> {
 
 /// Workspace-relative source directory for each source-layer package.
 /// `r9-fonts` is narrowed by `build_r9_fonts_closure` to the two desktop-base
-/// `.font` faces and every subfont they name. `r9-man` has no `sys/man` tree
+/// `.font` faces and every subfont they name. `r9-nerd-fonts` is the real
+/// Nerd Fonts the desktop carries under /lib/font/ttf (Hack Mono and DejaVu
+/// Sans Mono Mono, with their notice). `r9-man` has no `sys/man` tree
 /// in this repository yet, so it publishes the canonical empty archive rather
 /// than a placeholder hash.
 const SOURCE_TREE_SOURCES: &[(&str, Option<&str>)] = &[
     ("r9-fonts", Some("xtask/fixtures/root/lib/font")),
-    ("r9-nerd-fonts", Some("sys/src/libstd_r9/examples/rio/tests/fixtures")),
+    ("r9-nerd-fonts", Some("xtask/fixtures/fonts/nerd")),
     ("r9-wallpapers", Some("xtask/fixtures/desktop/evidence/wall")),
     ("r9-man", None),
     ("r9-src", Some("sys/src/lib")),
@@ -754,7 +756,7 @@ mod tests {
         );
         assert_eq!(entry.venti_score, blake3_hash(bytes));
 
-        let fixtures = root.join("sys/src/libstd_r9/examples/rio/tests/fixtures");
+        let fixtures = root.join("xtask/fixtures/fonts/nerd");
         fs::create_dir_all(&fixtures).unwrap();
         let primary = b"\x00\x01\x00\x00tiny-primary-fixture";
         let fallback = b"\x00\x01\x00\x00tiny-fallback-fixture";
@@ -882,7 +884,11 @@ mod tests {
                         }
                     }
                     "r9-nerd-fonts" => {
-                        for file in ["tiny-primary.ttf", "tiny-fallback.ttf"] {
+                        for file in [
+                            "HackNerdFontMono-Regular.ttf",
+                            "DejaVuSansMNerdFontMono-Regular.ttf",
+                            "NOTICE",
+                        ] {
                             let entry = tree
                                 .entries()
                                 .iter()
@@ -891,9 +897,7 @@ mod tests {
                             assert_eq!(
                                 entry.data,
                                 fs::read(
-                                    workspace
-                                        .join("sys/src/libstd_r9/examples/rio/tests/fixtures")
-                                        .join(file)
+                                    workspace.join("xtask/fixtures/fonts/nerd").join(file)
                                 )
                                 .unwrap()
                             );

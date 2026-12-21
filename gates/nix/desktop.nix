@@ -29,6 +29,17 @@
   # Today's desktop defaults; Phase 20's rc and starship engines on the
   # paqfs desktop's terms (D-28).
   services.desktop.enable = true;
+  # The shell's face: the real Nerd Fonts the desktop carries under
+  # /lib/font/ttf (Hack Mono, with DejaVu Sans Mono as its fallback) — a
+  # real face with descender rows (the builtin 5x7 table has none: p drew
+  # as P, g as 9).
+  services.desktop.shell.font = {
+    source = "ttf";
+    path = "/lib/font/ttf/HackNerdFontMono-Regular.ttf";
+    fallbackPaths = [ "/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf" ];
+    size = 16;
+    antialias = true;
+  };
   programs = {
     rc.enable = true;
     starship.enable = true;
