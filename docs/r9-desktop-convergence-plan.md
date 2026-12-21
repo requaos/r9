@@ -232,6 +232,7 @@ One line per task as it starts and as it ends: the commit each run was taken at,
 | T8.2 The GL device on the Mac | **done** (2026-12-19; **unblocked 2026-12-20**) | `6dc4c675` → `57a5cc93`+ | Initial `6dc4c675` run failed `RESOURCE_CREATE_BLOB` with `EINVAL`. **Fixed 2026-12-20** in `nix/qemu-virgl.nix` (in-process Venus init + Darwin `SOCK_STREAM` socketpair + `-Drender-server-worker=thread` + disabling `VIRGL_HAS_MAP_FIXED` on Darwin HVF): `gates/gpu/gpu-smoke.sh` (`virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M`, `cocoa,gl=es`) now **PASS ×2 on HVF** and **PASS on TCG** with `devgpu: blob map selftest ok` and `devgpu: readback selftest ok`. See §9.1. |
 | T8.3 The baseline and the rules | **done** (2026-12-19) | `6dc4c675` | `desktop-evidence.sh` on HVF (`cocoa,gl=off`): default `1024x768` + `1920x1080` (965s, 0/40 & 0/56 retypes, 38+8 screenshots, 79/79 mouse traces with 0 anomalies, all live switch/rollback/wheel/fallback checks recorded); `acme` leg (396s, **19/19 PASS**, 0/11 retypes); `samplumb` leg (418s, **7/11 PASS**, 4 baseline findings recorded, 0/16 retypes). Shared evidence rules table (Contract 6) in §9.2. |
 | T8.4 The content on the store | **done** (2026-12-19) | `e37adae6`, `af6b2697`, `c06d8878`, `24dd0d2c`; D-29 `942d83a5`..`f267a0c3` | Shared `desktop.nix`, arm64 `desktop-base.toml`/fixtures/termrc, catalog names (`e37adae6`), and D-29 source-tree publication/realization (`r9-fonts`, `r9-nerd-fonts`, `r9-wallpapers`); `tools/nixcfg-parity` desktop-content checks green. Guest realization verified on the T8.7 boots (§9.3). |
+| D-33 step 2 (T8.4) | **done** (2026-12-21) | `217818fa`, `3e8a766b`, `84305a15`, `e4c54b07` | `plumber`, `cpusrv`, `crlsync` moved under the resident supervisor, `rio` session-owned; `nix run .#r9-vm -- gates/nix/desktop-a64.nix` **2× GREEN** at `e4c54b07` (296 s, 136 s); `units=7`, `started=6`, live `gen-0002` switch/rollback with `session_pending=1` and all PIDs kept. See §9.4. |
 | T8.5 `r9Image` | **done** (2026-12-19) | `c80c2383`, `171ed279`, `4efb786c`, `f32e8481`; wired by `d2056491` | `nix/launch/image.nix` (`r9Image`): the desktop image packs the base tree, index, store blobs and D-29 source trees under `/cfg/r9`; bootstrap=true leaves gen-0001 for the guest; `pkg-publish` fails a missing blob at build, never the boot. |
 | T8.6 From a root disk | **done** (2026-12-19/20; bridge retired T8.7) | `73b7484e`, `be0a990c`, `018b4c16`, `6084cc2a`..`a30cd222`; removal `223225cb` | Built the T8.6 root-disk bridge in `boot-r9-desktop.sh` and the 2,048-line `desktop-root-evidence.sh`; the bridge and its pin were removed at T8.7 (`223225cb`; paqfs `desktop.paq` stays until S-C). The driver now boots through the launcher plan; its T8.7 runs are in §9.3. |
 | T8.7 Through the launcher | **done** (2026-12-20/21) | `223225cb`, `86db7146`, `ad0309e9` | Gate file/venue (`desktop-a64.nix` + `desktop-a64-node.nix`), `gates/aarch64/desktop-a64.tail`, bridge removal and evidence-driver rewire; 2× GREEN gate and Contract 6 evidence in §9.3. |
@@ -443,3 +444,114 @@ under `r9-fonts`'s `/lib/font` bind (the existing `source_tree_guest_roots`
 behaviour). (4) The evidence driver needed host-side hardening for the
 launcher path: short QMP socket, optional venue kernel/initrd/image overrides,
 `wait_serial` without the pipefail SIGPIPE race, and the pacing envs.
+
+### 9.4 D-33 step 2 — plumber, cpusrv and crlsync under the supervisor (2026-12-21, `aarch64-darwin`, `e4c54b07`)
+
+**What changed.** `gates/nix/desktop.nix` enables `services.desktop.plumber`
+and `services.crlsync`, sets `services.crlsync.keyFile = "/adm/mesh/login.keys"`
+and `services.crlsync.sources = [ "r9=/adm/mesh" ]`, sets
+`networking.domain = "r9"` (the emitted cpusrv unit's `dom=r9`, matching termrc
+and the desktop fixtures), and moves the service namespace setup into
+`system.activationScripts.desktop-services`: `#l`/`#I` into `/net`, `#G`/`#A`
+and `#i/mouse` into `/dev`, `ipconfig loopback /dev/null`, DHCP
+`ipconfig -D ether /net/ether0` (soft fallback), `factotum -s factotum -m
+/mnt`, `ramfs -m /n/dom`, `ramfs` for `/tmp`, and `bind -c /tmp /n/tmp`;
+`environment.variables` sets `user=glenda home=/usr/glenda` for the plumber
+unit. `xtask/fixtures/desktop/termrc` now only polls `/srv/plumb.*`, mounts
+`$plumbsrv` on `/mnt/plumb` and exports `$plumbsrv`; the daemons and DHCP
+moved earlier, to activation (before the session). `r9-rebuild`'s generation
+emits 7 units sorted `audiomux,cpusrv,crlsync,plumber,rio,starship,webfs`
+with `rio` session-owned (`started=6`): `cpusrv` is emitted when the desktop
+package set carries it, `crlsync` gets `-k /adm/mesh/login.keys`, and
+`plumber -f -p <gen>/svc/plumbing` posts `/srv/plumb.<user>.<pid>` and serves
+in the foreground. `plumber -f` is the supervisor form of the existing
+`startfsys`; a rules-file change still changes the unit hash and restarts it,
+leaving the session's mount stale until the next login. `rio` accepts
+`R9_RIO_NO_INPUT=1` to skip physical keyboard/mousex so the gate can launch a
+session-owned rio without taking serial input; `desktop-a64-gen2-node.nix`
+changes only `services.desktop.theme.preset = "dark"`, so the switch keeps all
+6 supervised units and marks rio `session_pending`. `services.crlsync.keyFile`
+was added end to end: Nix module and `nix/modules/r9-node-options.nix`, Rust
+schema/canonical JSON and emitter, options audit/tests/fixture, and
+`docs/r9-nix-options-reference.md` (394 leaves). `HostProcessLauncher`
+pre-creates a unit's log file before opening it, because fossilsrv buffers
+writes to a freshly created file until its clunk (without this, a long-lived
+unit's log read 0 bytes on r9).
+
+**Gate evidence (2× GREEN).** Both runs:
+`nix run .#r9-vm -- gates/nix/desktop-a64.nix` in the worktree, no changes
+between runs.
+
+- Run 1: start `2026-12-21T04:37:40Z`, end `04:42:36Z`, wall 296 s, exit 0;
+  boot 1 `r9-system: ready` 43.3 s (59 s wall), boot 2 ready 3.7 s (68 s
+  wall), both PASS, `DESKTOP-A64-PASS`.
+  `target/gates/desktop-a64-green1.log`, meta `.green1.meta`, captures
+  `target/gates/desktop-a64/run1-green/desktop-a64-boot{1,2}.log`.
+- Run 2: start `2026-12-21T04:42:36Z`, end `04:44:52Z`, wall 136 s, exit 0;
+  boot 1 ready 43.0 s (59 s wall), boot 2 ready 3.5 s (68 s wall), both PASS,
+  `DESKTOP-A64-PASS`. `target/gates/desktop-a64-green2.log`, meta
+  `.green2.meta`, captures `run2-green/desktop-a64-boot{1,2}.log`.
+- Fresh/hard-reboot: boot 1 of both runs has
+  `Installed gen-0001 sysname=desktop digest=1913d8af71b39d294f9aa546e1c807285733795dd68a9a4407ed90176d77303c units=7`;
+  boot 2 installs nothing, and the D-29 checks (fonts, wallpapers,
+  `namespace.extra` binds) stay green on every boot (`every required string is
+  in the capture (0)`).
+- Supervisor/units on both boots:
+  `r9-hook system.activationScripts/desktop-services ok`,
+  `r9-sup: OK gen=gen-0001 kept=0 stopped=0 reloaded=0 started=6`,
+  `STATUS gen=gen-0001 desired=gen-0001 previous=- state=stable
+  session=pending(gen-0001)
+  units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs`, and
+  `A2-SUP-CTL=present`. Plumber posted `/srv/plumb.glenda.{48,43}` in run 1
+  (boot 1 / boot 2) and `/srv/plumb.glenda.{47,44}` in run 2; `$plumbsrv`
+  matched, `/mnt/plumb/{rules,send,edit}` were present and `rules` contained
+  `Local` (`A2-PLUMBER-MOUNT=ok`). crlsync installed `/n/dom/r9/revoked.roar`
+  (`A2-CRLSYNC-CRL=ok`), and `/sys/log/cpusrv.log` held `listening on
+  0.0.0.0:17010` (`A2-CPUSRV-LISTEN=ok`). Run 1 boot 2 PIDs:
+  `plumber=43 cpusrv=39 crlsync=41`; run 2 boot 2: `plumber=44 cpusrv=39
+  crlsync=41`.
+- Live switch/rollback on boot 2 of both runs, with a real session-owned rio
+  (`A2-RIO-PID=144` both runs):
+  `OK gen=gen-0002 kept=6 stopped=0 reloaded=0 started=0`,
+  `desktop: session reload pending (gen-0002)`,
+  `APPLIED kept=6 stopped=0 reloaded=0 started=0 session_pending=1`,
+  `STATUS gen=gen-0002 desired=gen-0002 previous=gen-0001 state=stable
+  session=pending(gen-0002) units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs`,
+  `/cfg/r9/current` `gen-0002`, then
+  `Rolled back to gen-0001 kept=6 stopped=0 reloaded=0 started=0`,
+  `desktop: session reload pending (gen-0001)`,
+  `APPLIED kept=6 stopped=0 reloaded=0 started=0 session_pending=1`,
+  `STATUS gen=gen-0001 desired=gen-0001 previous=gen-0002 state=stable
+  session=pending(gen-0001) units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs`,
+  `/cfg/r9/current` `gen-0001`. `A2-PIDS-SWITCH-SAME` and
+  `A2-PIDS-ROLLBACK-SAME` were identical to the boot PIDs with `rio=144`
+  (`A2-BOOT2-OK`), proving no supervised daemon or rio was restarted.
+- Host checks at `e4c54b07`: `tools/nixcfg-parity` `desktop_content` (5) and
+  `options` (5), `r9-nixcfg` (all), `r9-rebuild` (all, incl. 28 supervisor +
+  ensure-log unit), `fbcons --lib` (6), `plumber` (29),
+  `nix/gates/tests/test_desktop_a64_launcher.sh` PASS,
+  `python3 -I xtask/fixtures/desktop/evidence/gen.py --check` OK,
+  `nix flake check --no-build` GREEN, plus rc parsing of both termrc and
+  `check-a2.rc`.
+
+**Deviations and findings.** (1) Runtime REDs fixed before GREEN: rc rejects
+`plumbsrv=` (empty assignment is a syntax error; use `plumbsrv=()` and
+`srv=()`), and this rc has no `break`; coreutils `grep` has no `-q` (redirect
+to `/dev/null`); rc leaves a cursor escape before the first check output line
+(tail matches `A2-SUP-CTL=present$`); a freshly created Fossil file's writes
+are buffered by fossilsrv until clunk (the supervisor now pre-creates unit log
+files); rio's std threads each have `/proc` entries named `rio`, so the gate
+matches the session's `$apid` against that set instead of taking the first
+line. (2) The desktop-a64 venue uses `imageSizeMiB = 8192` (the 1 GiB image
+filled on the second generation's source trees during the live-switch leg; the
+T8.6 evidence already used 8 GiB). (3) The gate's `check-a2.rc` is staged via
+`venue.extraFiles` and `configuration-gen2.nix` via `venue.extraConfigs`; the
+node keeps its two assignments, and the check's unit order is the sorted
+manifest order (`audiomux,cpusrv,crlsync,...`). (4) `R9_RIO_NO_INPUT` is a
+gate-only input hook; rio remains session-owned, and switch/rollback report
+`session_pending=1` rather than touching it. (5) The termrc session no longer
+starts DHCP/loopback/factotum/ramfs or the daemons; those run in
+`desktop-services` activation, so DHCP is earlier (and soft-offline if
+unavailable). (6) Plumber rules changes still restart the unit through its
+hash, so the existing session mount of `/mnt/plumb` is replaced only at next
+login; the accepted D-33 step keeps `rio` session-owned.
