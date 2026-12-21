@@ -1156,6 +1156,20 @@ impl<'a, R: XhciRegs, D: XhciDma> Xhci<'a, R, D> {
         self.reset()?;
         let dcbaa_entries = slots_en as usize + 1;
         let dcbaa = self.dma.alloc(dcbaa_entries * 8, 64)?;
+        let scratch_count = usize::from(self.caps.max_scratchpad_bufs);
+        if scratch_count > 0 {
+            // xHCI §4.20: DCBAA[0] must point to the Scratchpad Buffer Array
+            // whenever HCSPARAMS2.MaxScratchpadBufs > 0 (e.g. VIA VL805).
+            let scratch_arr = self.dma.alloc(scratch_count * 8, 64)?;
+            for i in 0..scratch_count {
+                let page = self.dma.alloc(4096, 4096)?;
+                self.dma.sync_for_device(page.phys, page.len);
+                self.dma.write64(scratch_arr.id, i * 8, page.phys);
+            }
+            fence(Ordering::Release);
+            self.dma.sync_for_device(scratch_arr.phys, scratch_arr.len);
+            self.dma.write64(dcbaa.id, 0, scratch_arr.phys);
+        }
         fence(Ordering::Release);
         self.dma.sync_for_device(dcbaa.phys, dcbaa.len);
         let cmd_ring = self.alloc_trb_ring(cfg.cmd_ring_slots)?;

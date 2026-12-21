@@ -1772,8 +1772,8 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
                     Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
                 let caps = drivers::xhci::Caps::probe(xmmio);
                 println!(
-                    "raspi4b: pcie vl805 {:04x}:{:04x} xhci v{:#x} cap={:#x} slots={} ports={}",
-                    vl.vendor_id, vl.device_id, caps.hci_version, caps.caplength, caps.max_slots, caps.max_ports
+                    "raspi4b: pcie vl805 {:04x}:{:04x} xhci v{:#x} cap={:#x} slots={} ports={} scratch={}",
+                    vl.vendor_id, vl.device_id, caps.hci_version, caps.caplength, caps.max_slots, caps.max_ports, caps.max_scratchpad_bufs
                 );
                 if caps.caplength < 0x10
                     || (caps.caplength & 3) != 0
@@ -1793,7 +1793,11 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
                         *LIVE_USB_HID.lock(&node) = Some(LiveUsbHid { host });
                         port::devdraw::set_mouse_poll_hook(poll_usb_hid);
                     }
-                    Err(e) => println!("raspi4b: xhci hid init skipped ({e})"),
+                    Err(e) => {
+                    let usbsts = drivers::xhci::XhciRegs::read32(xmmio, caps.usbsts_off());
+                    let usbcmd = drivers::xhci::XhciRegs::read32(xmmio, caps.usbcmd_off());
+                    println!("raspi4b: xhci hid init skipped ({e}; cmd={usbcmd:#x} sts={usbsts:#x})");
+                }
                 }
             }
         }

@@ -32,9 +32,16 @@
 
   services.desktop = {
     enable = lib.mkDefault true;
-    fbcons.enable = lib.mkDefault true;
+    fbcons.enable = lib.mkDefault false;
     plumber.enable = lib.mkDefault false;
     effects.dropShadow.enable = lib.mkDefault true;
+    shell.font = {
+      source = lib.mkDefault "ttf";
+      path = lib.mkDefault "/lib/font/ttf/HackNerdFontMono-Regular.ttf";
+      fallbackPaths = lib.mkDefault [ "/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf" ];
+      size = lib.mkDefault 16;
+      antialias = lib.mkDefault true;
+    };
     input.mouse.bindings = lib.mkDefault [
       "ctrl+right=button2"
     ];
@@ -91,8 +98,56 @@
     /bin/ipconfig loopback /dev/null || echo -n
     if(! /bin/ipconfig -D ether /net/ether0)
         echo 'desktop-services: DHCP unavailable; continuing offline'
+    if(! /bin/factotum -s factotum -m /mnt)
+        echo 'desktop-services: factotum mount failed'
+    if(! /bin/ramfs -m /n/dom)
+        echo 'desktop-services: /n/dom ramfs failed'
     if(! /bin/ramfs)
         echo 'desktop-services: /tmp ramfs failed'
     /bin/bind -c /tmp /n/tmp || echo -n
   '';
+
+  environment = {
+    variables = lib.mkDefault {
+      user = "glenda";
+      home = "/usr/glenda";
+    };
+    systemPackages = lib.mkDefault [
+      "acme"
+      "auxtools"
+      "bar"
+      "bind"
+      "cat"
+      "clock"
+      "coreutils"
+      "cpusrv"
+      "domctl"
+      "echo"
+      "exportfs"
+      "factotum"
+      "fbcons"
+      "games"
+      "guitools"
+      "init"
+      "ipconfig"
+      "ls"
+      "mount"
+      "netmgr"
+      "nettools"
+      "paint"
+      "plumb"
+      "plumber"
+      "r9-git"
+      "r9-starship"
+      "ramfs"
+      "rc"
+      "rio"
+      "sam"
+      "stats"
+      "vwhois"
+      "wc"
+      "webfs"
+    ];
+    sourceTrees = lib.mkDefault [ "r9-fonts" "r9-nerd-fonts" "r9-wallpapers" ];
+  };
 }
