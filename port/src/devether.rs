@@ -1,15 +1,16 @@
-//! devether — the ethernet device `#l`: `/net/ether0` per
-//! netif.h over the virtio-net driver.  Semantics ported from
-//! 9/pc's `devether.c` + 9k's `netif.c` (the donors); the Netif/Netfile
-//! model, the IRQ↔syscall handoff, and the EtherHooks live in
-//! `netif.rs` (this file is the DEVICE surface: attach/walk/open/stat/
+//! devether — the ethernet device `#l`: `/net/etherN` per
+//! netif.h over the virtio-net/GENET/BCM43455 drivers.  Semantics ported
+//! from 9/pc's `devether.c` + 9k's `netif.c` (the donors); the
+//! Netif/Netfile model, the IRQ↔syscall handoff, and the EtherHooks live
+//! in `netif.rs` (this file is the DEVICE surface: attach/walk/open/stat/
 //! read/write/close as free functions, dispatched by chan.dev via
 //! namec.rs's legs + syscall.rs's pread/pwrite arms — the established
 //! port idiom; the dat.rs Dev trait is non-constructible, see
 //! devroot.rs's header).
 //!
-//! The three-level tree (netif.c's netifgen): `#l` root → `ether0/`
-//! (clone 0666, addr 0666, stats 0444, ifstats 0444, plus one numbered
+//! The three-level tree (netif.c's netifgen): `#l` root → `etherN/`
+//! (clone 0666, addr 0666, stats 0444, ifstats 0444, media 0444, plus
+//! wifistatus/wifiscan/wifictl on wireless interfaces, plus one numbered
 //! dir per allocated conversation) → `N/` (data + ctl at the owner
 //! perms — 0666 until the first open, 0660 after, the single-user
 //! netown collapse with byte-identical stat output — stats 0444, type
@@ -17,11 +18,12 @@
 //! (name/uid/gid/muid — libc's statcheck rejects short records).
 //!
 //! Clone/open (netif.c:158-197): opening `clone` allocates the first
-//! free conversation id and rewrites the chan's qid to NETQID(id,
+//! free conversation id and rewrites the chan's qid to IFQID(ifindex, id,
 //! Nctlqid) — the returned file IS the new conversation's ctl; reading
 //! ctl returns the id in decimal (readnum's 12-byte fixed shape).
 //! Opening N/data or N/ctl re-opens that id (inuse++); dirs open
-//! OREAD-only; addr/stats/type/ifstats OREAD-only.  The last close of a
+//! OREAD-only; addr/stats/type/ifstats/media/wifistatus/wifiscan are
+//! OREAD-only; wifictl opens OWRITE-only.  The last close of a
 //! data/ctl chan resets the conversation (type 0, owner cleared, queue
 //! drained — netifclose verbatim in intent).
 //!
@@ -56,22 +58,34 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_ETHER, OREAD};
+use crate::dat::{Chan, Qid, DEV_ETHER, OREAD, OWRITE};
 use crate::mcslock::{Lock, LockNode};
-use crate::netif::{self, NFILE, NUMSIZE};
+use crate::netif::{self, Media, NFILE, NUMSIZE};
 use crate::Result;
 
 // Boot and IRQ handlers reach netif's demux and wake hooks through the device.
-pub use crate::netif::{EtherHooks, rx_ingress, set_hooks, tx_retired};
+pub use crate::netif::{
+    EtherHooks, WifiDriverOps, WifiLinkInfo, WifiScanEntry, WifiSecurity, escape_wifi,
+    normalize_scan_entries, rx_ingress, rx_ingress_if, set_hooks, tx_retired, unescape_wifi,
+};
 
-/// The config-change IRQ's port entry: update the link state, flush the
-/// address-dependent caches, and wake the devip poller.  Called from IRQ
-/// context after the VIRTIO_NET guard drops — no lock, no allocation here;
-/// the stack work is deferred to the `devip` kproc.
+/// The config-change IRQ's port entry for interface 0: update the link
+/// state, flush the address-dependent caches, and wake the devip poller.
+/// Called from IRQ context after the driver guard drops — no lock, no
+/// allocation here; the stack work is deferred to the `devip` kproc.
 pub fn on_link_change(up: bool) {
-    let before = crate::netif::link_generation();
-    crate::netif::on_link_change(up);
-    if crate::netif::link_generation() != before {
+    on_link_change_if(0, up);
+}
+
+/// Per-interface link-change entry.  Atomic state update; the devip
+/// stack work is deferred when the generation advanced.
+pub fn on_link_change_if(index: usize, up: bool) {
+    if index >= netif::MAX_ETHERS {
+        return;
+    }
+    let before = crate::netif::link_generation_if(index);
+    crate::netif::on_link_change_if(index, up);
+    if crate::netif::link_generation_if(index) != before {
         crate::devip::stack::link_changed();
     }
 }
@@ -81,11 +95,11 @@ const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
 
 // ---------------------------------------------------------------------------
-// The driver seam: the arch-side bind (pci.rs) publishes the
+// The driver seam: the arch-side bind (pci.rs/board.rs) publishes the
 // negotiated device here; attach errors Enodev-shaped until it does.
 // ---------------------------------------------------------------------------
 
-/// The arch-side driver operations registered once at PCI bind.
+/// The arch-side driver operations registered once at bind.
 #[derive(Clone, Copy)]
 pub struct EtherDriverOps {
     /// The negotiated MAC (the addr file, the stats `addr:` line, and
@@ -102,22 +116,121 @@ pub struct EtherDriverOps {
     pub ifstats: fn() -> [(u16, u16, u16, u32, u32); 2],
 }
 
-static DRIVER: Lock<Option<EtherDriverOps>> = Lock::new("devetherdrv", None);
+#[derive(Clone, Copy)]
+enum DriverSeam {
+    Wired(EtherDriverOps),
+    Wireless(WifiDriverOps),
+}
 
-/// Publish once the device is live (DRIVER_OK,
-/// rings posted, IRQ armed) — create the Netif and accept attaches.
-/// Boot context, once; a second publication is a boot bug.
+impl DriverSeam {
+    fn mac(&self) -> [u8; 6] {
+        match self {
+            DriverSeam::Wired(ops) => ops.mac,
+            DriverSeam::Wireless(ops) => ops.mac,
+        }
+    }
+
+    fn tx_post(&self) -> fn(&[u8]) -> Result<bool> {
+        match self {
+            DriverSeam::Wired(ops) => ops.tx_post,
+            DriverSeam::Wireless(ops) => ops.tx_post,
+        }
+    }
+
+    fn ifstats(&self) -> fn() -> [(u16, u16, u16, u32, u32); 2] {
+        match self {
+            DriverSeam::Wired(ops) => ops.ifstats,
+            DriverSeam::Wireless(ops) => ops.ifstats,
+        }
+    }
+
+    fn wifi(&self) -> Option<WifiDriverOps> {
+        match self {
+            DriverSeam::Wired(_) => None,
+            DriverSeam::Wireless(ops) => Some(*ops),
+        }
+    }
+}
+
+static DRIVERS: Lock<[Option<DriverSeam>; netif::MAX_ETHERS]> =
+    Lock::new("devetherdrv", [None, None, None, None]);
+
+/// Publish once the device is live (DRIVER_OK, rings posted, IRQ armed)
+/// — create the Netif and accept attaches.  Boot context, once; a second
+/// publication is a boot bug (kept byte-compatible with the single-NIC
+/// era).
 pub fn publish_driver(ops: EtherDriverOps) {
     netif::publish(ops.mac);
     let node = LockNode::new();
-    let mut guard = DRIVER.lock(&node);
-    assert!(guard.is_none(), "devether: driver published twice");
-    *guard = Some(ops);
+    let mut guard = DRIVERS.lock(&node);
+    assert!(guard[0].is_none(), "devether: driver published twice");
+    guard[0] = Some(DriverSeam::Wired(ops));
+}
+
+/// Publish an indexed wired interface (e.g. ether0 is still published
+/// through `publish_driver`; etherN uses this).  Returns an error instead
+/// of panicking on duplicate/invalid publication.
+pub fn publish_wired(index: usize, ops: EtherDriverOps) -> Result<()> {
+    if index >= netif::MAX_ETHERS {
+        return Err("devether: bad interface index");
+    }
+    {
+        let node = LockNode::new();
+        if DRIVERS.lock(&node)[index].is_some() {
+            return Err("devether: driver published twice");
+        }
+    }
+    netif::publish_if(index, ops.mac, Media::Wired)?;
+    let node = LockNode::new();
+    let mut guard = DRIVERS.lock(&node);
+    if guard[index].is_some() {
+        return Err("devether: driver published twice");
+    }
+    guard[index] = Some(DriverSeam::Wired(ops));
+    Ok(())
+}
+
+/// Publish an indexed wireless interface: creates the Netif with
+/// `media=wireless` and registers the Wi-Fi operations seam.
+pub fn publish_wireless(index: usize, ops: WifiDriverOps) -> Result<()> {
+    if index >= netif::MAX_ETHERS {
+        return Err("devether: bad interface index");
+    }
+    {
+        let node = LockNode::new();
+        if DRIVERS.lock(&node)[index].is_some() {
+            return Err("devether: driver published twice");
+        }
+    }
+    netif::publish_if(index, ops.mac, Media::Wireless)?;
+    let node = LockNode::new();
+    let mut guard = DRIVERS.lock(&node);
+    if guard[index].is_some() {
+        return Err("devether: driver published twice");
+    }
+    guard[index] = Some(DriverSeam::Wireless(ops));
+    Ok(())
+}
+
+fn driver_for(index: usize) -> Result<DriverSeam> {
+    if index >= netif::MAX_ETHERS {
+        return Err("devether: no such interface");
+    }
+    let node = LockNode::new();
+    if let Some(ops) = DRIVERS.lock(&node)[index] {
+        Ok(ops)
+    } else if index == 0 {
+        Err("devether: no ether0")
+    } else {
+        Err("devether: no such interface")
+    }
 }
 
 fn driver() -> Result<EtherDriverOps> {
-    let node = LockNode::new();
-    DRIVER.lock(&node).ok_or("devether: no ether0")
+    match driver_for(0)? {
+        DriverSeam::Wired(ops) => Ok(ops),
+        DriverSeam::Wireless(_) => Err("devether: no ether0"),
+    }
 }
 
 /// The host tests' form of [`publish_driver`]: one process, so whichever
@@ -125,17 +238,45 @@ fn driver() -> Result<EtherDriverOps> {
 /// shape).  Whether this call was the one that published.
 #[cfg(test)]
 pub(crate) fn publish_driver_if_absent(ops: EtherDriverOps) -> bool {
-    let node = LockNode::new();
-    if DRIVER.lock(&node).is_some() {
-        return false;
+    {
+        let node = LockNode::new();
+        if DRIVERS.lock(&node)[0].is_some() {
+            return false;
+        }
     }
     netif::publish_if_absent(ops.mac);
     let node = LockNode::new();
-    let mut guard = DRIVER.lock(&node);
-    if guard.is_some() {
+    let mut guard = DRIVERS.lock(&node);
+    if guard[0].is_some() {
         return false;
     }
-    *guard = Some(ops);
+    guard[0] = Some(DriverSeam::Wired(ops));
+    true
+}
+
+/// The host tests' indexed wireless publication helper.
+#[cfg(test)]
+pub(crate) fn publish_wireless_if_absent(index: usize, ops: WifiDriverOps) -> bool {
+    if index >= netif::MAX_ETHERS {
+        return false;
+    }
+    {
+        let node = LockNode::new();
+        if DRIVERS.lock(&node)[index].is_some() {
+            return false;
+        }
+    }
+    if !netif::is_published(index) {
+        if netif::publish_if(index, ops.mac, Media::Wireless).is_err() {
+            return false;
+        }
+    }
+    let node = LockNode::new();
+    let mut guard = DRIVERS.lock(&node);
+    if guard[index].is_some() {
+        return false;
+    }
+    guard[index] = Some(DriverSeam::Wireless(ops));
     true
 }
 
@@ -150,14 +291,17 @@ pub fn driver_ops() -> Result<EtherDriverOps> {
 // ---------------------------------------------------------------------------
 
 /// attach(spec): the controller-number parse (devether.c's etherattach)
-/// — empty spec defaults to unit 0; any other unit or a driver that
-/// never published errors Enodev-shaped.
+/// — empty spec defaults to unit 0; a published unit returns the `#l`
+/// root; an unpublished unit errors `"devether: no such interface"`.
 pub fn attach(spec: &[u8]) -> Result<Chan> {
     let unit = parse_spec(spec)?;
-    if unit != 0 {
+    let index = match usize::try_from(unit) {
+        Ok(v) if v < netif::MAX_ETHERS => v,
+        _ => return Err("devether: no such interface"),
+    };
+    if !netif::is_published(index) {
         return Err("devether: no such interface");
     }
-    driver()?; // "devether: no ether0" when the bind never published
     let mut c = Chan::new(DEV_ETHER, Qid { path: 0, vers: 0, typ: QTDIR }, 0);
     c.path = b"#l".to_vec();
     Ok(c)
@@ -181,15 +325,20 @@ fn parse_spec(spec: &[u8]) -> Result<u64> {
 }
 
 /// The static per-file metadata for the fixed files (the devcons FILES
-/// precedent): level 2 (under ether0/) and level 3 (under a
-/// conversation dir) share it via the qid helpers.  The data/ctl modes
-/// shown here are the PRE-OPEN surface (0666); the owner-collapse mode
-/// (0660) is computed at listing/stat time.
-const LEVEL2_FILES: [(&[u8], u64, u32); 4] = [
+/// precedent): level 2 (under etherN/) and level 3 (under a
+/// conversation dir) share it via the qid helpers.
+const LEVEL2_FILES: [(&[u8], u64, u32); 5] = [
     (b"clone", netif::NCLONEQID, 0o666),
     (b"addr", netif::NADDRQID, 0o666),
     (b"stats", netif::NSTATQID, 0o444),
     (b"ifstats", netif::NIFSTATQID, 0o444),
+    (b"media", netif::NMEDIAQID, 0o444),
+];
+
+const WIFI_FILES: [(&[u8], u64, u32); 3] = [
+    (b"wifistatus", netif::NWIFISTATUSQID, 0o444),
+    (b"wifiscan", netif::NWIFISCANQID, 0o444),
+    (b"wifictl", netif::NWIFICTLQID, 0o222),
 ];
 
 const LEVEL3_FILES: [(&[u8], u64); 5] = [
@@ -200,6 +349,16 @@ const LEVEL3_FILES: [(&[u8], u64); 5] = [
     (b"ifstats", netif::NIFSTATQID),
 ];
 
+/// Parse an interface directory name ("ether0".."ether3", canonical).
+fn parse_ether_name(name: &[u8]) -> Option<usize> {
+    let rest = name.strip_prefix(b"ether")?;
+    if rest.is_empty() || (rest.len() > 1 && rest[0] == b'0') {
+        return None;
+    }
+    let idx = parse_decimal(rest)?;
+    (idx < netif::MAX_ETHERS).then_some(idx)
+}
+
 /// Walk a single name component (netifgen's child lookup).  Numeric
 /// names at level 2 resolve to allocated conversation dirs.
 pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
@@ -209,33 +368,44 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
     if name.is_empty() || name.contains(&b'/') {
         return Err("devether: walk takes a single name component");
     }
+    let ifindex = netif::ifindex_of(c.qid.path);
     let (qid, typ) = match c.qid.path {
         0 => {
-            // The root contains only the interface dir (the model's name).
-            if name != netif::ifname()? {
+            let Some(idx) = parse_ether_name(name) else {
+                return Err("devether: name not found");
+            };
+            if !netif::is_published(idx) {
                 return Err("devether: name not found");
             }
-            (netif::N2NDQID, QTDIR)
+            (netif::ifqid(idx, 0, netif::N2NDQID), QTDIR)
         }
         p if netif::nettype(p) == netif::N2NDQID => {
+            let media = netif::media_of(ifindex).map_err(|_| "devether: name not found")?;
             if let Some((_, q, _)) = LEVEL2_FILES.iter().find(|(n, _, _)| *n == name) {
-                (*q, QTFILE)
+                (netif::ifqid(ifindex, 0, *q), QTFILE)
+            } else if media == Media::Wireless
+                && let Some((_, q, _)) = WIFI_FILES.iter().find(|(n, _, _)| *n == name)
+            {
+                (netif::ifqid(ifindex, 0, *q), QTFILE)
             } else if let Some(id) = parse_decimal(name) {
-                let alloc = netif::conv_allocated();
+                let alloc = netif::conv_allocated_if(ifindex);
                 if id >= NFILE || !alloc[id] {
                     return Err("devether: name not found");
                 }
-                (netif::netqid(id as u64, netif::N3RDQID), QTDIR)
+                (netif::ifqid(ifindex, id as u64, netif::N3RDQID), QTDIR)
             } else {
                 return Err("devether: name not found");
             }
         }
         p if netif::nettype(p) == netif::N3RDQID => {
+            if netif::media_of(ifindex).is_err() {
+                return Err("devether: name not found");
+            }
             let id = netif::netid(p);
             let Some((_, tag)) = LEVEL3_FILES.iter().find(|(n, _)| *n == name) else {
                 return Err("devether: name not found");
             };
-            (netif::netqid(id, *tag), QTFILE)
+            (netif::ifqid(ifindex, id, *tag), QTFILE)
         }
         _ => return Err("devether: name not found"),
     };
@@ -265,7 +435,7 @@ fn parse_decimal(name: &[u8]) -> Option<usize> {
 /// data/ctl re-open the conversation (inuse++) with the first-opener
 /// ownership collapse; clone allocates a fresh conversation and
 /// rewrites the chan's qid to its ctl; the info files are OREAD-only
-/// (Ebadarg shape).
+/// (Ebadarg shape); wifictl is OWRITE-only.
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let path = c.qid.path;
     if c.qid.typ == QTDIR {
@@ -276,20 +446,37 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         nc.path = c.path.clone();
         return Ok(nc);
     }
+    let ifindex = netif::ifindex_of(path);
     let mut qid = c.qid;
     match netif::nettype(path) {
         netif::NDATAQID | netif::NCTLQID => {
-            netif::conv_open(netif::netid(path) as usize)?;
+            netif::conv_open_if(ifindex, netif::netid(path) as usize)?;
         }
         netif::NCLONEQID => {
-            let id = netif::conv_alloc()?;
-            qid = Qid { path: netif::netqid(id as u64, netif::NCTLQID), vers: 0, typ: QTFILE };
+            let id = netif::conv_alloc_if(ifindex)?;
+            qid = Qid {
+                path: netif::ifqid(ifindex, id as u64, netif::NCTLQID),
+                vers: 0,
+                typ: QTFILE,
+            };
         }
-        _ => {
-            if mode != OREAD {
-                return Err("devether: addr/stats/type/ifstats open OREAD only");
+        netif::NWIFICTLQID => {
+            if mode != OWRITE {
+                return Err("devether: wifictl opens OWRITE only");
             }
         }
+        netif::NADDRQID
+        | netif::NSTATQID
+        | netif::NIFSTATQID
+        | netif::NTYPEQID
+        | netif::NMEDIAQID
+        | netif::NWIFISTATUSQID
+        | netif::NWIFISCANQID => {
+            if mode != OREAD {
+                return Err("devether: addr/stats/type/ifstats/media open OREAD only");
+            }
+        }
+        _ => return Err("devether: open of unknown file"),
     }
     let mut nc = Chan::new(c.dev, qid, mode);
     nc.path = c.path.clone();
@@ -312,7 +499,7 @@ pub fn close(c: &Chan) {
         return;
     }
     if matches!(netif::nettype(c.qid.path), netif::NDATAQID | netif::NCTLQID) {
-        netif::conv_close(netif::netid(c.qid.path) as usize);
+        netif::conv_close_if(netif::ifindex_of(c.qid.path), netif::netid(c.qid.path) as usize);
     }
 }
 
@@ -357,20 +544,25 @@ fn write_stat_record(
 /// counter files (the stats content shifts with the counter widths).
 fn record_for(sb: &mut [u8], name: &[u8], qid_path: u64, typ: u8) -> Result<u64> {
     let tag = netif::nettype(qid_path);
+    let ifindex = netif::ifindex_of(qid_path);
     let id = netif::netid(qid_path) as usize;
     let (mode, length) = if typ == QTDIR {
         (0x8000_0000 | 0o555, 0)
     } else {
         match tag {
             netif::NCLONEQID => (0o666, 0),
-            netif::NADDRQID => (0o666, netif::addr_content()?.len() as u64),
+            netif::NADDRQID => (0o666, netif::addr_content_if(ifindex)?.len() as u64),
             netif::NDATAQID | netif::NCTLQID => {
                 // The owner-collapse surface (0660 once first-opened).
-                (if netif::conv_owned(id) { 0o660 } else { 0o666 }, 0)
+                (if netif::conv_owned_if(ifindex, id) { 0o660 } else { 0o666 }, 0)
             }
-            netif::NSTATQID => (0o444, netif::stats_content()?.len() as u64),
+            netif::NSTATQID => (0o444, netif::stats_content_if(ifindex)?.len() as u64),
             netif::NTYPEQID => (0o444, NUMSIZE as u64),
-            netif::NIFSTATQID => (0o444, ifstats_content()?.len() as u64),
+            netif::NIFSTATQID => (0o444, ifstats_content(ifindex)?.len() as u64),
+            netif::NMEDIAQID => (0o444, netif::media_content(ifindex)?.len() as u64),
+            netif::NWIFISTATUSQID => (0o444, netif::wifi_status_content(ifindex)?.len() as u64),
+            netif::NWIFISCANQID => (0o444, netif::wifi_scan_content(ifindex)?.len() as u64),
+            netif::NWIFICTLQID => (0o222, 0),
             _ => return Err("devether: stat of unknown file"),
         }
     };
@@ -383,8 +575,11 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     if path == 0 {
         return write_stat_record(sb, b"#l", 0, QTDIR, 0x8000_0000 | 0o555, 0);
     }
+    let ifindex = netif::ifindex_of(path);
     match netif::nettype(path) {
-        netif::N2NDQID => record_for(sb, netif::ifname()?, path, QTDIR),
+        netif::N2NDQID => {
+            record_for(sb, netif::ifname_if(ifindex)?, path, QTDIR)
+        }
         netif::N3RDQID => {
             // The conversation dir's name is its decimal id.
             let id = netif::netid(path);
@@ -406,6 +601,10 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         netif::NSTATQID => record_for(sb, b"stats", path, QTFILE),
         netif::NTYPEQID => record_for(sb, b"type", path, QTFILE),
         netif::NIFSTATQID => record_for(sb, b"ifstats", path, QTFILE),
+        netif::NMEDIAQID => record_for(sb, b"media", path, QTFILE),
+        netif::NWIFISTATUSQID => record_for(sb, b"wifistatus", path, QTFILE),
+        netif::NWIFISCANQID => record_for(sb, b"wifiscan", path, QTFILE),
+        netif::NWIFICTLQID => record_for(sb, b"wifictl", path, QTFILE),
         _ => Err("devether: stat of unknown file"),
     }
 }
@@ -422,15 +621,28 @@ fn dir_listing(c: &Chan) -> Result<Vec<u8>> {
     };
     match c.qid.path {
         0 => {
-            emit(netif::ifname()?, netif::N2NDQID, QTDIR)?;
+            let published = netif::published_table();
+            for (idx, present) in published.iter().enumerate() {
+                if !present {
+                    continue;
+                }
+                emit(netif::ifname_if(idx)?, netif::ifqid(idx, 0, netif::N2NDQID), QTDIR)?;
+            }
         }
         p if netif::nettype(p) == netif::N2NDQID => {
+            let ifindex = netif::ifindex_of(p);
+            let media = netif::media_of(ifindex)?;
             for (name, qid, _) in LEVEL2_FILES {
-                emit(name, qid, QTFILE)?;
+                emit(name, netif::ifqid(ifindex, 0, qid), QTFILE)?;
+            }
+            if media == Media::Wireless {
+                for (name, qid, _) in WIFI_FILES {
+                    emit(name, netif::ifqid(ifindex, 0, qid), QTFILE)?;
+                }
             }
             // One numbered dir per ALLOCATED conversation (the donor
             // lists allocated slots regardless of inuse).
-            let alloc = netif::conv_allocated();
+            let alloc = netif::conv_allocated_if(ifindex);
             for (id, present) in alloc.iter().enumerate() {
                 if !present {
                     continue;
@@ -444,13 +656,14 @@ fn dir_listing(c: &Chan) -> Result<Vec<u8>> {
                     name.insert(0, b'0' + (v % 10) as u8);
                     v /= 10;
                 }
-                emit(&name, netif::netqid(id as u64, netif::N3RDQID), QTDIR)?;
+                emit(&name, netif::ifqid(ifindex, id as u64, netif::N3RDQID), QTDIR)?;
             }
         }
         p if netif::nettype(p) == netif::N3RDQID => {
+            let ifindex = netif::ifindex_of(p);
             let id = netif::netid(p);
             for (name, tag) in LEVEL3_FILES {
-                emit(name, netif::netqid(id, tag), QTFILE)?;
+                emit(name, netif::ifqid(ifindex, id, tag), QTFILE)?;
             }
         }
         _ => return Err("devether: read of a non-directory"),
@@ -509,37 +722,51 @@ pub(crate) fn readnum_content(val: i64) -> Vec<u8> {
 
 /// Read from a devether chan (netifread): dirs serve the stat-wire
 /// listing; data serves one WHOLE frame (blocking, Qmsg — see below);
-/// ctl returns the conversation id (readnum); stats/ifstats/addr/type
-/// serve their live content.
+/// ctl returns the conversation id (readnum); stats/ifstats/addr/type/
+/// media/wifistatus/wifiscan serve their live content.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     if c.qid.typ == QTDIR {
         let listing = dir_listing(c)?;
         return Ok(read_str(c, buf, offset, &listing));
     }
     let path = c.qid.path;
+    let ifindex = netif::ifindex_of(path);
     match netif::nettype(path) {
-        netif::NDATAQID => read_data(c, buf),
+        netif::NDATAQID => read_data(ifindex, c, buf),
         netif::NCTLQID => {
             let content = readnum_content(netif::netid(path) as i64);
             Ok(read_str(c, buf, offset, &content))
         }
         netif::NSTATQID => {
-            let content = netif::stats_content()?;
+            let content = netif::stats_content_if(ifindex)?;
             Ok(read_str(c, buf, offset, &content))
         }
         netif::NADDRQID => {
-            let content = netif::addr_content()?;
+            let content = netif::addr_content_if(ifindex)?;
             Ok(read_str(c, buf, offset, &content))
         }
         netif::NTYPEQID => {
-            let t = netif::type_of(netif::netid(path) as usize)?;
+            let t = netif::type_of_if(ifindex, netif::netid(path) as usize)?;
             let content = readnum_content(i64::from(t));
             Ok(read_str(c, buf, offset, &content))
         }
         netif::NIFSTATQID => {
-            let content = ifstats_content()?;
+            let content = ifstats_content(ifindex)?;
             Ok(read_str(c, buf, offset, &content))
         }
+        netif::NMEDIAQID => {
+            let content = netif::media_content(ifindex)?;
+            Ok(read_str(c, buf, offset, &content))
+        }
+        netif::NWIFISTATUSQID => {
+            let content = netif::wifi_status_content(ifindex)?;
+            Ok(read_str(c, buf, offset, &content))
+        }
+        netif::NWIFISCANQID => {
+            let content = netif::wifi_scan_content(ifindex)?;
+            Ok(read_str(c, buf, offset, &content))
+        }
+        netif::NWIFICTLQID => Err("devether: wifictl is write-only"),
         _ => Err("devether: read of unknown file"),
     }
 }
@@ -547,13 +774,13 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 /// Blocking Qmsg read: consume one frame, discarding excess bytes if the
 /// buffer is short. Check and register under one INGRESS guard: local IRQ
 /// masking cannot exclude an arrival on another CPU. Drop before parking.
-fn read_data(c: &mut Chan, buf: &mut [u8]) -> Result<u64> {
+fn read_data(ifindex: usize, c: &mut Chan, buf: &mut [u8]) -> Result<u64> {
     let id = netif::netid(c.qid.path) as usize;
     // The pid is the registration's, so the hooks are wanted before the
     // first check.
     let h = netif::hooks()?;
     loop {
-        match netif::pop_frame_or_register(id, buf, (h.current)()) {
+        match netif::pop_frame_or_register_if(ifindex, id, buf, (h.current)()) {
             netif::Pop::Frame(n) => return Ok(n),
             netif::Pop::Closed => return Ok(0), // EOF — the donor's qclosed queue
             netif::Pop::Empty => {}             // registered: from here an ingress wakes us
@@ -564,14 +791,14 @@ fn read_data(c: &mut Chan, buf: &mut [u8]) -> Result<u64> {
 
 /// The ifstats file's content (the driver hook): one comma-free line
 /// per queue in ethervirtio.c:439-468's accounting shape.
-fn ifstats_content() -> Result<Vec<u8>> {
-    let ops = driver()?;
-    let queues = (ops.ifstats)();
+fn ifstats_content(ifindex: usize) -> Result<Vec<u8>> {
+    let ops = driver_for(ifindex)?;
+    let queues = (ops.ifstats())();
     let mut out = Vec::new();
     out.extend_from_slice(b"link: ");
-    out.extend_from_slice(&decu(u64::from(crate::netif::link_up())));
+    out.extend_from_slice(&decu(u64::from(crate::netif::link_up_if(ifindex))));
     out.extend_from_slice(b"\nlinkgen: ");
-    out.extend_from_slice(&decu(crate::netif::link_generation()));
+    out.extend_from_slice(&decu(crate::netif::link_generation_if(ifindex)));
     out.push(b'\n');
     for (q, (avail, used, lastused, nintr, nnote)) in queues.iter().enumerate() {
         out.extend_from_slice(b"vq");
@@ -608,13 +835,15 @@ fn decu(mut v: u64) -> Vec<u8> {
 // write
 // ---------------------------------------------------------------------------
 
-/// Write to a devether chan (devether.c's etherwrite): only the data
-/// and ctl qids accept writes; everything else is read-only (the
+/// Write to a devether chan (devether.c's etherwrite): only the data,
+/// ctl and wifictl qids accept writes; everything else is read-only (the
 /// donor's Eperm arm).
 pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
-    match netif::nettype(c.qid.path) {
-        netif::NDATAQID => write_data(c, buf),
-        netif::NCTLQID => write_ctl(c, buf),
+    let path = c.qid.path;
+    match netif::nettype(path) {
+        netif::NDATAQID => write_data(netif::ifindex_of(path), buf),
+        netif::NCTLQID => write_ctl(netif::ifindex_of(path), c, buf),
+        netif::NWIFICTLQID => write_wifictl(netif::ifindex_of(path), buf),
         _ => Err("devether: file is read-only"),
     }
 }
@@ -626,30 +855,32 @@ pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
 /// page (num_buffers=0, §5.1.6.2.1) — prepended by the chain shape, not
 /// by a copy.  A full ring BLOCKS on the wake hook until the IRQ
 /// retire frees a slot.
-fn write_data(_c: &mut Chan, buf: &[u8]) -> Result<u64> {
+fn write_data(ifindex: usize, buf: &[u8]) -> Result<u64> {
     let n = buf.len();
     // The bounds gate (devether.c:283-286): n > mtu → Etoobig, n <
     // minmtu → Etoosmall — read from the model (the donor's
     // ether->mtu/minmtu: 1514/60).
-    let (minmtu, mtu) = netif::mtu_bounds()?;
+    let (minmtu, mtu) = netif::mtu_bounds_if(ifindex)?;
     if n > mtu as usize {
         return Err("devether: write too big");
     }
     if n < minmtu as usize {
         return Err("devether: write too small");
     }
-    let ops = driver()?;
+    let ops = driver_for(ifindex)?;
+    let mac = ops.mac();
+    let tx_post = ops.tx_post();
     // Copy into a kernel buffer and overwrite the frame's source MAC
     // with the negotiated address (devether.c:294's memmove — the
     // caller's buffer is a user-memory view, never written).
     let mut frame = Vec::with_capacity(n);
     frame.extend_from_slice(buf);
-    frame[6..12].copy_from_slice(&ops.mac);
+    frame[6..12].copy_from_slice(&mac);
     let mut h: Option<netif::EtherHooks> = None;
     let mut registered = false;
     loop {
-        if (ops.tx_post)(&frame)? {
-            netif::tx_posted(); // outpackets++ per frame posted
+        if tx_post(&frame)? {
+            netif::tx_posted_if(ifindex); // outpackets++ per frame posted
             return Ok(n as u64);
         }
         if !registered {
@@ -677,7 +908,7 @@ fn write_data(_c: &mut Chan, buf: &[u8]) -> Result<u64> {
 
 /// `connect` accepts an EtherType or -1. `addmulti` and `remmulti` take
 /// a MAC address. Synchronous writes rule out `nonblocking`.
-fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+fn write_ctl(ifindex: usize, c: &Chan, buf: &[u8]) -> Result<u64> {
     let id = netif::netid(c.qid.path) as usize;
     let n = buf.len();
     // The donor's 64-byte cmdbuf bound.
@@ -692,11 +923,11 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             if typ < -1 || typ > 0xffff {
                 return Err("devether: ether-type out of range");
             }
-            netif::conv_connect(id, typ)?;
+            netif::conv_connect_if(ifindex, id, typ)?;
             Ok(n as u64)
         }
         b"promiscuous" => {
-            netif::conv_promiscuous(id)?;
+            netif::conv_promiscuous_if(ifindex, id)?;
             Ok(n as u64)
         }
         b"nonblocking" => Err("devether: nonblocking unsupported (writes are synchronous)"),
@@ -704,15 +935,143 @@ fn write_ctl(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             let Some(arg) = it.next() else { return Err("devether: bad ctl") };
             let mac = parse_mac(arg).ok_or("devether: bad ctl")?;
             if verb == b"addmulti" {
-                netif::add_multicast(mac);
+                netif::add_multicast_if(ifindex, mac);
             } else {
-                netif::remove_multicast(mac);
+                netif::remove_multicast_if(ifindex, mac);
             }
             Ok(n as u64)
         }
         b"scanbs" | b"bridge" | b"headersonly" => Err("devether: ctl verb unsupported this era"),
         _ => Err("devether: bad ctl"),
     }
+}
+
+fn valid_psk(psk: &[u8]) -> bool {
+    if psk.len() == 64 && psk.iter().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    psk.len() >= 8 && psk.len() <= 63
+}
+
+fn wifi_ops(index: usize) -> Result<WifiDriverOps> {
+    let seam = driver_for(index)?;
+    seam.wifi().ok_or("devether: not a wireless interface")
+}
+
+fn write_wifictl(ifindex: usize, buf: &[u8]) -> Result<u64> {
+    let n = buf.len();
+    if netif_media(ifindex) != Some(Media::Wireless) {
+        return Err("devether: name not found");
+    }
+    if n == 0 {
+        return Err("devether: bad wifictl");
+    }
+    let mut line = buf;
+    if line.ends_with(b"\n") {
+        line = &line[..line.len() - 1];
+    }
+    if line.is_empty()
+        || line.contains(&b'\n')
+        || line.contains(&b'\r')
+        || line.contains(&0)
+    {
+        return Err("devether: bad wifictl");
+    }
+    let mut parts = line
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|p| !p.is_empty());
+    let Some(verb) = parts.next() else { return Err("devether: bad wifictl") };
+    match verb {
+        b"scan" => {
+            if parts.next().is_some() {
+                return Err("devether: bad wifictl");
+            }
+            let ops = wifi_ops(ifindex)?;
+            netif::wifi_begin_scan(ifindex)?;
+            let result = (ops.scan)();
+            netif::wifi_finish_scan(ifindex, result)?;
+            Ok(n as u64)
+        }
+        b"disconnect" => {
+            if parts.next().is_some() {
+                return Err("devether: bad wifictl");
+            }
+            let ops = wifi_ops(ifindex)?;
+            let res = (ops.disconnect)();
+            netif::wifi_disconnect_state(ifindex)?;
+            on_link_change_if(ifindex, false);
+            res?;
+            Ok(n as u64)
+        }
+        b"connect" => {
+            let mut essid: Option<Vec<u8>> = None;
+            let mut security: Option<WifiSecurity> = None;
+            let mut psk: Option<Vec<u8>> = None;
+            for tok in parts {
+                let Some(eq) = tok.iter().position(|&b| b == b'=') else {
+                    return Err("devether: bad wifictl");
+                };
+                let key = &tok[..eq];
+                let val = &tok[eq + 1..];
+                match key {
+                    b"essid" => {
+                        if essid.is_some() {
+                            return Err("devether: bad wifictl");
+                        }
+                        let v = netif::unescape_wifi(val)?;
+                        if v.is_empty() || v.len() > 32 {
+                            return Err("devether: bad essid");
+                        }
+                        essid = Some(v);
+                    }
+                    b"security" => {
+                        if security.is_some() {
+                            return Err("devether: bad wifictl");
+                        }
+                        security = Some(
+                            WifiSecurity::parse(val).ok_or("devether: bad security")?,
+                        );
+                    }
+                    b"psk" => {
+                        if psk.is_some() {
+                            return Err("devether: bad wifictl");
+                        }
+                        psk = Some(netif::unescape_wifi(val)?);
+                    }
+                    _ => return Err("devether: bad wifictl"),
+                }
+            }
+            let essid = essid.ok_or("devether: bad wifictl")?;
+            let security = security.ok_or("devether: bad wifictl")?;
+            if matches!(security, WifiSecurity::Wpa2 | WifiSecurity::Wpa3) {
+                let Some(p) = psk.as_ref() else {
+                    return Err("devether: psk required");
+                };
+                if !valid_psk(p) {
+                    return Err("devether: bad psk");
+                }
+            }
+            let ops = wifi_ops(ifindex)?;
+            netif::wifi_begin_connect(ifindex, &essid, security)?;
+            on_link_change_if(ifindex, false);
+            let result = (ops.connect)(&essid, security, psk.as_deref());
+            match netif::wifi_finish_connect(ifindex, result) {
+                Ok(()) => {
+                    on_link_change_if(ifindex, true);
+                    Ok(n as u64)
+                }
+                Err(e) => {
+                    on_link_change_if(ifindex, false);
+                    Err(e)
+                }
+            }
+        }
+        _ => Err("devether: bad wifictl"),
+    }
+}
+
+fn netif_media(ifindex: usize) -> Option<Media> {
+    netif::media_of(ifindex).ok()
 }
 
 /// Six MAC octets as twelve hex digits without separators.

@@ -794,3 +794,25 @@ fn wpa2_gtk_kde_parse_and_build() {
     assert!(parse_gtk_kde(&hex_decode("dd0a000fac01020011223344")).is_err());
     assert_eq!(parse_gtk_kde(&[]).unwrap(), None);
 }
+
+#[test]
+fn wpa2_pmk_from_psk_hex_and_supplicant_from_pmk() {
+    use crate::ap6256_bt_wpa::wpa2::{decode_psk_hex, pmk_from_psk};
+    assert_eq!(pmk_from_psk(b"IEEE", b"password").unwrap(), decode_psk_hex(PMK_HEX.as_bytes()).unwrap());
+    let pmk: [u8; 32] = decode_psk_hex(PMK_HEX.as_bytes()).unwrap();
+    assert_eq!(hex_encode(&pmk), PMK_HEX);
+    assert!(decode_psk_hex(b"00ff").is_none());
+    assert!(decode_psk_hex(&[b'z'; 64]).is_none());
+    assert!(pmk_from_psk(b"IEEE", PMK_HEX.as_bytes()).unwrap() == pmk);
+    assert!(pmk_from_psk(b"", PMK_HEX.as_bytes()).is_err());
+    assert!(pmk_from_psk(b"IEEE", b"1234567").is_err());
+    assert!(pmk_from_psk(&[b's'; 33], b"password").is_err());
+
+    let mut supp = Wpa2Supplicant::from_pmk(b"IEEE", pmk, SPA, AA, SNONCE).unwrap();
+    assert!(Wpa2Supplicant::from_pmk(b"", pmk, SPA, AA, SNONCE).is_err());
+    assert_eq!(supp.pmk(), &pmk);
+    assert_eq!(hex_encode(&supp.handle_msg1_bytes(&hex_decode(MSG1_HEX)).unwrap()), MSG2_HEX);
+    let (msg4, keys) = supp.handle_msg3_bytes(&hex_decode(MSG3_HEX)).unwrap();
+    assert_eq!(hex_encode(&msg4), MSG4_HEX);
+    assert_eq!(hex_encode(&keys.ptk_tk), TK_HEX);
+}

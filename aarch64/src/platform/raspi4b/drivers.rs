@@ -519,3 +519,114 @@ pub fn disable_eee(regs: &RegBlock) -> Result<()> {
     let mut mdio = GenetMdio::new(regs);
     port::phy_bcm54213::disable_eee(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
 }
+
+/// SDIO bus adapter over the SDHCI controller (PIO path): EMMC1's
+/// BCM43455 WiFi uses byte/block CMD52/CMD53 transfers.
+pub struct WifiSdioBus<'a> {
+    host: port::sdhci::Sdhci<'a, RegBlockMmio<'a>, port::sdhci::NoDma>,
+}
+
+impl<'a> WifiSdioBus<'a> {
+    pub fn new(regs: &'a RegBlockMmio<'a>) -> Self {
+        Self { host: port::sdhci::Sdhci::new(regs) }
+    }
+
+    pub fn host(&self) -> &port::sdhci::Sdhci<'a, RegBlockMmio<'a>, port::sdhci::NoDma> {
+        &self.host
+    }
+}
+
+impl port::brcmfmac::SdioBus for WifiSdioBus<'_> {
+    fn cmd52_read(&mut self, func: u8, addr: u32) -> Result<u8> {
+        self.host.sdio_read_byte(func, addr)
+    }
+
+    fn cmd52_write(&mut self, func: u8, addr: u32, val: u8) -> Result<()> {
+        let _ = self.host.sdio_write_byte(func, addr, val)?;
+        if func == port::brcmfmac::SDIO_FUNC0
+            && addr == port::brcmfmac::CCCR_BUS_IF_CTRL
+            && val & port::brcmfmac::BUS_IF_CTRL_4BIT != 0
+        {
+            self.host.set_bus_width(port::sdhci::BusWidth::Bits4)?;
+        }
+        Ok(())
+    }
+
+    fn cmd53_read(
+        &mut self,
+        func: u8,
+        addr: u32,
+        incr: bool,
+        block_mode: bool,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if block_mode {
+            let req = port::sdhci::SdioRwExtended {
+                write: false,
+                func,
+                addr,
+                block_mode: true,
+                increment: incr,
+                block_len: 512,
+            };
+            return self.host.sdio_rw_extended(req, buf);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(512);
+            let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
+            let req = port::sdhci::SdioRwExtended {
+                write: false,
+                func,
+                addr: chunk_addr,
+                block_mode: false,
+                increment: false,
+                block_len: n,
+            };
+            self.host.sdio_rw_extended(req, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn cmd53_write(
+        &mut self,
+        func: u8,
+        addr: u32,
+        incr: bool,
+        block_mode: bool,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = [0u8; 512];
+        let mut done = 0usize;
+        while done < data.len() {
+            let n = if block_mode { 512.min(data.len() - done) } else { (data.len() - done).min(512) };
+            if n > scratch.len() {
+                return Err("wifi-sdio: write chunk too large");
+            }
+            scratch[..n].copy_from_slice(&data[done..done + n]);
+            let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
+            let req = port::sdhci::SdioRwExtended {
+                write: true,
+                func,
+                addr: chunk_addr,
+                block_mode,
+                increment: false,
+                block_len: if block_mode { 512 } else { n },
+            };
+            self.host.sdio_rw_extended(req, &mut scratch[..n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        crate::io::delay(us.saturating_mul(1500));
+    }
+}

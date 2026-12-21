@@ -32,10 +32,16 @@ use port::bcm_genet::{
 use port::devsd::{SdData, SdDriverOps};
 #[cfg(dev_ether)]
 use port::devether::EtherDriverOps;
+#[cfg(all(dev_ether, dev_sd))]
+use port::devether::{WifiDriverOps, WifiLinkInfo, WifiScanEntry, WifiSecurity};
 #[cfg(dev_ether)]
 use port::phy_bcm54213::{LinkSpeed, PHY_ADDR_BCM54213, read_link_state};
 #[cfg(dev_sd)]
-use port::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
+use port::sdhci::{BusVoltage, BusWidth, Command, OCR_BUSY, ResponseType, Sdhci};
+#[cfg(all(dev_ether, dev_sd))]
+use port::brcmfmac::Brcmf;
+#[cfg(all(dev_ether, dev_sd))]
+use super::drivers::WifiSdioBus;
 #[cfg(dev_sd)]
 use port::virtio::{VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
 
@@ -61,6 +67,8 @@ pub const GENET_IRQ_1: u32 = 32 + 158;
 
 #[cfg(dev_sd)]
 const EMMC2_FALLBACK_BASE: u64 = 0xFE34_0000;
+#[cfg(all(dev_ether, dev_sd))]
+const EMMC1_FALLBACK_BASE: u64 = 0xFE30_0000;
 const FB_DEFAULT_W: u32 = 1280;
 const FB_DEFAULT_H: u32 = 720;
 const FB_DEFAULT_DEPTH: u32 = 32;
@@ -536,6 +544,594 @@ fn init_emmc2(dt: &DeviceTree) {
 }
 
 // ---------------------------------------------------------------------------
+// BCM43455 SDIO Wi-Fi on EMMC1 -> wireless ether1 (devether) +
+// minimal FAT32 boot-media reader for the firmware blobs.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(dev_ether, dev_sd))]
+fn boot_read_sectors(lba: u64, buf: &mut [u8]) -> Result<()> {
+    if buf.is_empty() || !buf.len().is_multiple_of(512) {
+        return Err("boot: bad sector buffer");
+    }
+    let node = LockNode::new();
+    let guard = LIVE_SD.lock(&node);
+    let Some(sd) = guard.as_ref() else {
+        return Err("boot: sd not initialized");
+    };
+    let card_lba = if sd.sdhc {
+        u32::try_from(lba).map_err(|_| "boot: lba out of range")?
+    } else {
+        let byte = lba.checked_mul(512).ok_or("boot: lba overflow")?;
+        u32::try_from(byte).map_err(|_| "boot: lba out of range")?
+    };
+    let host = Sdhci::new(sd.mmio);
+    host.read_blocks(card_lba, 512, buf)
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn le16_at(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn le32_at(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+struct Fat32 {
+    sectors_per_cluster: u32,
+    fat_lba: u64,
+    data_lba: u64,
+    root_cluster: u32,
+    cluster_count: u32,
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+impl Fat32 {
+    fn open() -> Result<Fat32> {
+        let mut sec0 = alloc::vec![0u8; 512];
+        boot_read_sectors(0, &mut sec0)?;
+        let mut part_lba = 0u64;
+        if sec0[510] == 0x55 && sec0[511] == 0xAA {
+            let ptype = sec0[446 + 4];
+            let lba = u64::from(le32_at(&sec0, 446 + 8));
+            if ptype != 0 && lba != 0 {
+                part_lba = lba;
+            }
+        }
+        let mut bpb = alloc::vec![0u8; 512];
+        if part_lba == 0 {
+            bpb.copy_from_slice(&sec0);
+        } else {
+            boot_read_sectors(part_lba, &mut bpb)?;
+        }
+        if le16_at(&bpb, 11) != 512 {
+            return Err("boot: unsupported sector size");
+        }
+        let spc = u32::from(bpb[13]);
+        if spc == 0 || !spc.is_power_of_two() || spc > 128 {
+            return Err("boot: bad cluster size");
+        }
+        let reserved = u64::from(le16_at(&bpb, 14));
+        let num_fats = u64::from(bpb[16]);
+        let total = u64::from(le32_at(&bpb, 32));
+        let fat_size = u64::from(le32_at(&bpb, 36));
+        let root_cluster = le32_at(&bpb, 44);
+        if fat_size == 0 || num_fats == 0 || root_cluster < 2 || total == 0 {
+            return Err("boot: not a fat32 volume");
+        }
+        let fat_lba = part_lba.checked_add(reserved).ok_or("boot: fat overflow")?;
+        let data_lba = fat_lba
+            .checked_add(num_fats.checked_mul(fat_size).ok_or("boot: fat overflow")?)
+            .ok_or("boot: data overflow")?;
+        let end = part_lba.checked_add(total).ok_or("boot: volume overflow")?;
+        if data_lba >= end {
+            return Err("boot: bad fat layout");
+        }
+        let clusters = (end - data_lba) / u64::from(spc);
+        if clusters == 0 || clusters > 0x0FFF_FFFF {
+            return Err("boot: bad cluster count");
+        }
+        Ok(Fat32 {
+            sectors_per_cluster: spc,
+            fat_lba,
+            data_lba,
+            root_cluster,
+            cluster_count: clusters as u32,
+        })
+    }
+
+    fn next_cluster(&self, cluster: u32) -> Result<Option<u32>> {
+        let off = u64::from(cluster) * 4;
+        let sec = self.fat_lba + off / 512;
+        let mut buf = alloc::vec![0u8; 512];
+        boot_read_sectors(sec, &mut buf)?;
+        let val = le32_at(&buf, (off % 512) as usize) & 0x0FFF_FFFF;
+        if val >= 0x0FFF_FFF8 {
+            return Ok(None);
+        }
+        if val < 2 || val >= self.cluster_count + 2 {
+            return Err("boot: bad fat cluster link");
+        }
+        Ok(Some(val))
+    }
+
+    fn read_chain(&self, start: u32, limit: usize) -> Result<Vec<u8>> {
+        let cluster_bytes = self.sectors_per_cluster as usize * 512;
+        let mut out = Vec::new();
+        let mut cluster = start;
+        let mut visited = 0u32;
+        loop {
+            if cluster < 2 || cluster >= self.cluster_count + 2 {
+                return Err("boot: bad cluster");
+            }
+            if out.len() + cluster_bytes > limit {
+                return Err("boot: file too large");
+            }
+            let lba = self.data_lba
+                + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
+            let old = out.len();
+            out.resize(old + cluster_bytes, 0);
+            boot_read_sectors(lba, &mut out[old..])?;
+            visited += 1;
+            if visited > self.cluster_count {
+                return Err("boot: cluster loop");
+            }
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    fn find_in_dir(&self, dir_cluster: u32, target: &[u8]) -> Result<Option<(bool, u32, u32)>> {
+        let data = self.read_chain(dir_cluster, 4 * 1024 * 1024)?;
+        let mut lfn_chunks: Vec<[u16; 13]> = Vec::new();
+        let mut pos = 0usize;
+        while pos + 32 <= data.len() {
+            let e = &data[pos..pos + 32];
+            pos += 32;
+            if e[0] == 0 {
+                break;
+            }
+            if e[0] == 0xE5 {
+                lfn_chunks.clear();
+                continue;
+            }
+            let attr = e[11];
+            if attr == 0x0F {
+                let seq = usize::from(e[0] & 0x1F);
+                if e[0] & 0x40 != 0 {
+                    lfn_chunks.clear();
+                    lfn_chunks.resize(seq, [0u16; 13]);
+                }
+                if seq >= 1 && seq <= lfn_chunks.len() {
+                    let mut chars = [0u16; 13];
+                    let mut ci = 0usize;
+                    for range in [1..11, 14..26, 28..32] {
+                        for j in range.step_by(2) {
+                            if ci < 13 {
+                                chars[ci] = u16::from_le_bytes([e[j], e[j + 1]]);
+                                ci += 1;
+                            }
+                        }
+                    }
+                    lfn_chunks[seq - 1] = chars;
+                }
+                continue;
+            }
+            if attr & 0x08 != 0 {
+                lfn_chunks.clear();
+                continue;
+            }
+            let mut lfn_name = Vec::new();
+            if !lfn_chunks.is_empty() {
+                'outer: for chunk in &lfn_chunks {
+                    for &c in chunk {
+                        if c == 0 || c == 0xFFFF {
+                            break 'outer;
+                        }
+                        lfn_name.push(if c < 128 { c as u8 } else { b'?' });
+                    }
+                }
+            }
+            let mut short_name = Vec::new();
+            let base = &e[0..8];
+            let base_end = base.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+            if e[0] != 0 {
+                short_name.extend_from_slice(&base[..base_end]);
+            }
+            let ext = &e[8..11];
+            let ext_end = ext.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+            if ext_end > 0 {
+                short_name.push(b'.');
+                short_name.extend_from_slice(&ext[..ext_end]);
+            }
+            let is_dir = attr & 0x10 != 0;
+            let cluster = (u32::from(le16_at(e, 20)) << 16) | u32::from(le16_at(e, 26));
+            let size = le32_at(e, 28);
+            let matches = |name: &[u8]| {
+                name.len() == target.len()
+                    && name
+                        .iter()
+                        .zip(target.iter())
+                        .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            };
+            if matches(&lfn_name) || matches(&short_name) {
+                return Ok(Some((is_dir, cluster, size)));
+            }
+            lfn_chunks.clear();
+        }
+        Ok(None)
+    }
+
+    fn read_named(&self, name: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
+        let mut dirs = Vec::new();
+        dirs.push(self.root_cluster);
+        if let Some((true, boot_cluster, _)) = self.find_in_dir(self.root_cluster, b"boot")? {
+            dirs.push(boot_cluster);
+        }
+        for dir in dirs {
+            if let Some((is_dir, cluster, size)) = self.find_in_dir(dir, name)? {
+                if is_dir {
+                    continue;
+                }
+                if size == 0 {
+                    return Ok(Some(Vec::new()));
+                }
+                let mut data = self.read_chain(cluster, limit)?;
+                if size as usize > data.len() {
+                    return Err("boot: truncated file");
+                }
+                data.truncate(size as usize);
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+struct LiveWifi {
+    dev: Brcmf<WifiSdioBus<'static>>,
+    tx_count: u32,
+    rx_count: u32,
+}
+
+// SAFETY: LiveWifi is exclusively accessed under the LIVE_WIFI Lock.
+#[cfg(all(dev_ether, dev_sd))]
+unsafe impl Send for LiveWifi {}
+
+#[cfg(all(dev_ether, dev_sd))]
+static LIVE_WIFI: Lock<Option<LiveWifi>> = Lock::new("raspi4b-wifi", None);
+
+#[cfg(all(dev_ether, dev_sd))]
+static WIFI_NONCE_SEQ: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+#[cfg(all(dev_ether, dev_sd))]
+fn wifi_nonce() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    #[cfg(dev_exec)]
+    {
+        if rng_fill(&mut out) == 32 {
+            return out;
+        }
+    }
+    let mut x = WIFI_NONCE_SEQ
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0xA5A5_5A5A_1234_5678;
+    for chunk in out.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn deliver_wifi_rx(frames: &[Vec<u8>]) {
+    for frame in frames {
+        port::devether::rx_ingress_if(1, frame);
+    }
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn wifi_tx_post(frame: &[u8]) -> Result<bool> {
+    let mut rx_frames = Vec::new();
+    let result = {
+        let node = LockNode::new();
+        let mut guard = LIVE_WIFI.lock(&node);
+        let Some(live) = guard.as_mut() else {
+            return Err("wifi: not initialized");
+        };
+        loop {
+            match live.dev.rx_next_frame() {
+                Ok(Some(f)) => {
+                    live.rx_count = live.rx_count.wrapping_add(1);
+                    if rx_frames.len() < 64 {
+                        rx_frames.push(f);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        match live.dev.tx_frame(frame) {
+            Ok(()) => {
+                live.tx_count = live.tx_count.wrapping_add(1);
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    deliver_wifi_rx(&rx_frames);
+    result
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn wifi_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
+    let node = LockNode::new();
+    let guard = LIVE_WIFI.lock(&node);
+    match guard.as_ref() {
+        Some(live) => [(0, 0, 0, live.rx_count, 0), (0, 0, 0, live.tx_count, 0)],
+        None => [(0, 0, 0, 0, 0); 2],
+    }
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
+    let mut rx_frames = Vec::new();
+    let result = {
+        let node = LockNode::new();
+        let mut guard = LIVE_WIFI.lock(&node);
+        let Some(live) = guard.as_mut() else {
+            return Err("wifi: not initialized");
+        };
+        let res = live.dev.scan_blocking(64);
+        loop {
+            match live.dev.rx_next_frame() {
+                Ok(Some(f)) => {
+                    live.rx_count = live.rx_count.wrapping_add(1);
+                    if rx_frames.len() < 64 {
+                        rx_frames.push(f);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        res
+    };
+    deliver_wifi_rx(&rx_frames);
+    result
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn wifi_connect(
+    essid: &[u8],
+    security: WifiSecurity,
+    psk: Option<&[u8]>,
+) -> Result<WifiLinkInfo> {
+    let mut rx_frames = Vec::new();
+    let result = {
+        let node = LockNode::new();
+        let mut guard = LIVE_WIFI.lock(&node);
+        let Some(live) = guard.as_mut() else {
+            return Err("wifi: not initialized");
+        };
+        let res = (|| -> Result<WifiLinkInfo> {
+            match security {
+                WifiSecurity::Open => {
+                    live.dev.connect_open(essid)?;
+                    let mut info = live.dev.link_info().unwrap_or(WifiLinkInfo {
+                        bssid: [0u8; 6],
+                        rssi: 0,
+                        channel: 0,
+                    });
+                    if info.bssid == [0u8; 6] {
+                        if let Some(e) = live.dev.scan_results().iter().find(|e| e.essid == essid)
+                        {
+                            info = WifiLinkInfo {
+                                bssid: e.bssid,
+                                rssi: e.rssi,
+                                channel: e.channel,
+                            };
+                        }
+                    }
+                    Ok(info)
+                }
+                WifiSecurity::Wpa2 | WifiSecurity::Wpa3 => {
+                    let psk = psk.ok_or("wifi: psk required")?;
+                    let spa = live.dev.get_mac()?;
+                    let snonce = wifi_nonce();
+                    live.dev.connect_wpa2_psk(essid, psk, spa, snonce)?;
+                    let mut connected = false;
+                    for _ in 0..2000 {
+                        loop {
+                            match live.dev.rx_next_frame() {
+                                Ok(Some(f)) => {
+                                    live.rx_count = live.rx_count.wrapping_add(1);
+                                    if rx_frames.len() < 64 {
+                                        rx_frames.push(f);
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(_) => break,
+                            }
+                        }
+                        if live.dev.is_connected() {
+                            connected = true;
+                            break;
+                        }
+                        crate::io::delay(5000);
+                    }
+                    if !connected {
+                        let _ = live.dev.disconnect();
+                        return Err("wifi: association timeout");
+                    }
+                    let mut info = live.dev.link_info().ok_or("wifi: no link info")?;
+                    if info.bssid == [0u8; 6] {
+                        if let Ok(st) = live.dev.query_status() {
+                            if st.bssid != [0u8; 6] {
+                                info.bssid = st.bssid;
+                            }
+                            info.rssi = st.rssi;
+                            if st.channel != 0 {
+                                info.channel = st.channel;
+                            }
+                        }
+                    }
+                    if info.bssid == [0u8; 6] {
+                        if let Some(e) = live.dev.scan_results().iter().find(|e| e.essid == essid)
+                        {
+                            info = WifiLinkInfo {
+                                bssid: e.bssid,
+                                rssi: e.rssi,
+                                channel: e.channel,
+                            };
+                        }
+                    }
+                    Ok(info)
+                }
+            }
+        })();
+        res
+    };
+    deliver_wifi_rx(&rx_frames);
+    result
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn wifi_disconnect() -> Result<()> {
+    let node = LockNode::new();
+    let mut guard = LIVE_WIFI.lock(&node);
+    let Some(live) = guard.as_mut() else {
+        return Err("wifi: not initialized");
+    };
+    live.dev.disconnect()
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn load_wifi_blob(fat: &Fat32, name: &[u8]) -> Option<Vec<u8>> {
+    let label = core::str::from_utf8(name).unwrap_or("?");
+    match fat.read_named(name, 8 * 1024 * 1024) {
+        Ok(Some(data)) => Some(data),
+        Ok(None) => {
+            println!("raspi4b: wifi firmware {label} missing on boot media — ethernet only");
+            None
+        }
+        Err(e) => {
+            println!("raspi4b: wifi firmware {label} read failed: {e} — ethernet only");
+            None
+        }
+    }
+}
+
+#[cfg(all(dev_ether, dev_sd))]
+fn init_wifi(dt: &DeviceTree) {
+    let fat = match Fat32::open() {
+        Ok(f) => f,
+        Err(e) => {
+            println!("raspi4b: wifi boot media unavailable ({e}) — ethernet only");
+            return;
+        }
+    };
+    let fw = match load_wifi_blob(&fat, b"brcmfmac43455-sdio.bin") {
+        Some(v) => v,
+        None => return,
+    };
+    let nvram = match load_wifi_blob(&fat, b"brcmfmac43455-sdio.txt") {
+        Some(v) => v,
+        None => return,
+    };
+    let clm = match load_wifi_blob(&fat, b"brcmfmac43455-sdio.clm_blob") {
+        Some(v) => v,
+        None => return,
+    };
+
+    let (base, len) = find_reg(dt, &["brcm,bcm2835-sdhci"], (EMMC1_FALLBACK_BASE, 0x100));
+    let Ok(block) = map_block("emmc1-wifi", base, len.max(0x100)) else {
+        println!("raspi4b: wifi emmc1 map failed — ethernet only");
+        return;
+    };
+    let leaked_block: &'static RegBlock = Box::leak(Box::new(block));
+    let mmio: &'static RegBlockMmio<'static> =
+        Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
+    let host = Sdhci::new(mmio);
+    if host.reset_all().is_err()
+        || host.set_bus_power(BusVoltage::V3_3).is_err()
+        || host.set_clock_divider(128).is_err()
+    {
+        println!("raspi4b: wifi emmc1 host init failed — ethernet only");
+        return;
+    }
+    let mut ready = false;
+    for _ in 0..1000 {
+        if let Ok(ocr) = host.sdio_send_op_cond(false) {
+            if ocr & OCR_BUSY != 0 {
+                ready = true;
+                break;
+            }
+        }
+        crate::io::delay(5000);
+    }
+    if !ready {
+        println!("raspi4b: wifi sdio card not ready — ethernet only");
+        return;
+    }
+    let Ok(resp) = host.send_command(Command::new(3, 0, ResponseType::R6)) else {
+        println!("raspi4b: wifi sdio RCA failed — ethernet only");
+        return;
+    };
+    let rca = (resp.word0() >> 16) as u16;
+    if host.select_card(rca).is_err() {
+        println!("raspi4b: wifi sdio select card failed — ethernet only");
+        return;
+    }
+    let _ = host.set_block_len(512);
+    let mut dev = Brcmf::new(WifiSdioBus::new(mmio));
+    if let Err(e) = dev.boot(&fw, &nvram) {
+        println!("raspi4b: wifi firmware boot failed: {e} — ethernet only");
+        return;
+    }
+    let mac = match dev.get_mac() {
+        Ok(mac) => mac,
+        Err(e) => {
+            println!("raspi4b: wifi mac query failed: {e} — ethernet only");
+            return;
+        }
+    };
+    {
+        let node = LockNode::new();
+        *LIVE_WIFI.lock(&node) = Some(LiveWifi { dev, tx_count: 0, rx_count: 0 });
+    }
+    let ops = WifiDriverOps {
+        mac,
+        tx_post: wifi_tx_post,
+        ifstats: wifi_ifstats,
+        scan: wifi_scan,
+        connect: wifi_connect,
+        disconnect: wifi_disconnect,
+    };
+    match port::devether::publish_wireless(1, ops) {
+        Ok(()) => println!(
+            "raspi4b: wifi ether1 @ {base:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} fw={} nvram={} clm={}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fw.len(), nvram.len(), clm.len()
+        ),
+        Err(e) => {
+            println!("raspi4b: wifi publish failed: {e} — ethernet only");
+            let node = LockNode::new();
+            *LIVE_WIFI.lock(&node) = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // BCM2711 PCIe + VL805 xHCI USB 3.0/2.0 + HID (Logitech K400+ / Unifying)
 // ---------------------------------------------------------------------------
 
@@ -627,5 +1223,7 @@ pub fn init_devices(dt: &DeviceTree) {
     init_genet(dt);
     #[cfg(dev_sd)]
     init_emmc2(dt);
+    #[cfg(all(dev_ether, dev_sd))]
+    init_wifi(dt);
     init_pcie_xhci(dt);
 }

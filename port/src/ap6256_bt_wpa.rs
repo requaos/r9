@@ -932,6 +932,35 @@ pub mod wpa2 {
         pmk
     }
 
+    /// Decode a 64-hex-digit raw PSK into its 32-byte PMK.
+    pub fn decode_psk_hex(psk: &[u8]) -> Option<[u8; PMK_LEN]> {
+        if psk.len() != PMK_LEN * 2 {
+            return None;
+        }
+        let mut out = [0u8; PMK_LEN];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let hi = (psk[2 * i] as char).to_digit(16)?;
+            let lo = (psk[2 * i + 1] as char).to_digit(16)?;
+            *slot = ((hi << 4) | lo) as u8;
+        }
+        Some(out)
+    }
+
+    /// Derive the PMK for a WPA2-PSK credential: either a 64-hex-digit
+    /// raw PSK or an 8..=63-byte passphrase hashed with the SSID.
+    pub fn pmk_from_psk(ssid: &[u8], psk: &[u8]) -> crate::Result<[u8; PMK_LEN]> {
+        if ssid.is_empty() || ssid.len() > 32 {
+            return Err("invalid ssid length");
+        }
+        if let Some(pmk) = decode_psk_hex(psk) {
+            return Ok(pmk);
+        }
+        if psk.len() < 8 || psk.len() > 63 {
+            return Err("invalid passphrase length");
+        }
+        Ok(derive_pmk(psk, ssid))
+    }
+
     pub fn prf_384(key: &[u8; 32], label: &[u8], data: &[u8]) -> [u8; PTK_LEN] {
         let mut out = [0u8; PTK_LEN];
         let mut pos = 0usize;
@@ -1206,6 +1235,31 @@ pub mod wpa2 {
                 snonce,
                 rsn_ie: RSN_IE_CCMP_PSK.to_vec(),
                 pmk: derive_pmk(passphrase, ssid),
+                ptk: None,
+                anonce: None,
+                replay_counter: [0u8; 8],
+            })
+        }
+
+        /// Build a supplicant from a pre-derived PMK (the 64-hex raw PSK
+        /// path), validating the SSID length.
+        pub fn from_pmk(
+            ssid: &[u8],
+            pmk: [u8; PMK_LEN],
+            spa: [u8; 6],
+            aa: [u8; 6],
+            snonce: [u8; 32],
+        ) -> crate::Result<Self> {
+            if ssid.is_empty() || ssid.len() > 32 {
+                return Err("invalid ssid length");
+            }
+            Ok(Self {
+                ssid: ssid.to_vec(),
+                spa,
+                aa,
+                snonce,
+                rsn_ie: RSN_IE_CCMP_PSK.to_vec(),
+                pmk,
                 ptk: None,
                 anonce: None,
                 replay_counter: [0u8; 8],

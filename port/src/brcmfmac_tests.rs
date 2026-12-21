@@ -42,6 +42,9 @@ struct MockSdio {
     credit_window: u8,
     cr4_reset_reg: u32,
     mac: [u8; 6],
+    rssi: i32,
+    bssid: [u8; 6],
+    ssid: Vec<u8>,
 }
 
 impl MockSdio {
@@ -66,6 +69,9 @@ impl MockSdio {
             credit_window: 8,
             cr4_reset_reg: BCM43456_CR4_WRAP_BASE + BCMA_RESET_CTL,
             mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            rssi: -55,
+            bssid: [0u8; 6],
+            ssid: Vec::new(),
         };
         m.set_reg(SDIO_FUNC0, CCCR_IORX, IORX_FUNC1);
         m.set_bp32(CHIPCOMMON_CHIPID, 0x4345);
@@ -150,8 +156,20 @@ impl MockSdio {
             return;
         }
         let mut reply_data = Vec::new();
-        if !self.fail_reply && ctrl.cmd == BRCMF_C_GET_VAR && data.starts_with(b"cur_etheraddr\0") {
-            reply_data = self.mac.to_vec();
+        if !self.fail_reply && ctrl.cmd == BRCMF_C_GET_VAR {
+            if data.starts_with(b"cur_etheraddr\0") {
+                reply_data = self.mac.to_vec();
+            } else if data.starts_with(b"rssi\0") {
+                reply_data = self.rssi.to_le_bytes().to_vec();
+            }
+        }
+        if !self.fail_reply && ctrl.cmd == BRCMF_C_GET_BSSID {
+            reply_data = self.bssid.to_vec();
+        }
+        if !self.fail_reply && ctrl.cmd == BRCMF_C_GET_SSID {
+            reply_data = (self.ssid.len() as u32).to_le_bytes().to_vec();
+            reply_data.extend_from_slice(&self.ssid);
+            reply_data.resize(36, 0);
         }
         let flags = if self.fail_reply {
             (u32::from(ctrl.req_id()) << BCDC_DCMD_ID_SHIFT) | BCDC_DCMD_ERROR
@@ -916,4 +934,390 @@ fn control_wait_queues_interleaved_event() {
     assert_eq!(d.rx_poll().unwrap(), RxPacket::Event(b"async-event".to_vec()));
     assert_eq!(d.pending_rx(), 0);
     assert_eq!(d.rx_poll().unwrap(), RxPacket::None);
+}
+
+// ---------------------------------------------------------------------------
+// Scan/event parsing, status queries, disconnect and WPA2-PSK handshake.
+// ---------------------------------------------------------------------------
+
+use crate::ap6256_bt_wpa::wpa2::InstalledKeys;
+use crate::netif::WifiSecurity;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    assert!(s.len().is_multiple_of(2), "odd hex length");
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+const fn ramp(start: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = start + i as u8;
+        i += 1;
+    }
+    out
+}
+
+const AA: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+const SPA: [u8; 6] = [0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB];
+const SNONCE: [u8; 32] = ramp(0x20);
+const PMK_HEX: &str = "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e";
+const TK_HEX: &str = "12cdd4448325c84079abcd76b1b89f8f";
+const GTK_HEX: &str = "101112131415161718191a1b1c1d1e1f";
+const MSG1_HEX: &str = "0203005f02008a00100000000000000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+const MSG2_HEX: &str = "0203007502010a00100000000000000001202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00000000000000000000000000000000000000000000000000000000000000004ff404ada53f32210f99d81034faeba8001630140100000fac040100000fac040100000fac020000";
+const MSG3_HEX: &str = "0203007f0213ca00100000000000000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000000000000000000000000000000000000000000000000000000000000047292a558393a70349cffc86ae9937b90020abdae8a40a141d0cd4877b7f9b2df7464aedcdad13eb252580d5245c9be310b3";
+const MSG4_HEX: &str = "0203005f02030a001000000000000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000095f7cb061ee901a1751988e463f0dc540000";
+
+fn put_le16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_le32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn bss_record(
+    bssid: [u8; 6],
+    ssid: &[u8],
+    rssi: i8,
+    channel: u32,
+    capability: u16,
+    ies: &[u8],
+) -> Vec<u8> {
+    let len = BSS_INFO_HDR_LEN + ies.len();
+    let mut r = vec![0u8; len];
+    put_le32(&mut r, 0, 1);
+    put_le32(&mut r, 4, len as u32);
+    r[8..14].copy_from_slice(&bssid);
+    put_le16(&mut r, 14, 100);
+    put_le16(&mut r, 16, capability);
+    r[18] = ssid.len() as u8;
+    r[19..19 + ssid.len()].copy_from_slice(ssid);
+    put_le32(&mut r, 52, 1);
+    put_le32(&mut r, 56, channel);
+    r[60] = rssi as u8;
+    r[BSS_INFO_HDR_LEN..].copy_from_slice(ies);
+    r
+}
+
+fn escan_result_payload(sync_id: u16, records: &[Vec<u8>]) -> Vec<u8> {
+    let total = ESCAN_RESULT_HDR_LEN + records.iter().map(|r| (r.len() + 3) & !3).sum::<usize>();
+    let mut out = vec![0u8; total];
+    put_le32(&mut out, 0, total as u32);
+    put_le32(&mut out, 4, 1);
+    put_le16(&mut out, 8, sync_id);
+    put_le16(&mut out, 10, records.len() as u16);
+    let mut pos = ESCAN_RESULT_HDR_LEN;
+    for rec in records {
+        out[pos..pos + rec.len()].copy_from_slice(rec);
+        pos += (rec.len() + 3) & !3;
+    }
+    out
+}
+
+fn event_payload(event_type: u32, status: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; BCM_EVENT_HDR_LEN + data.len()];
+    put_le16(&mut out, 0, 1);
+    put_le32(&mut out, 4, event_type);
+    put_le32(&mut out, 8, status);
+    put_le32(&mut out, 20, data.len() as u32);
+    out[30..35].copy_from_slice(b"wlan0");
+    out[46] = 0;
+    out[47] = 0;
+    out[BCM_EVENT_HDR_LEN..].copy_from_slice(data);
+    out
+}
+
+fn eapol_eth(dst: [u8; 6], src: [u8; 6], eapol: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ETH_HDR_LEN + eapol.len());
+    out.extend_from_slice(&dst);
+    out.extend_from_slice(&src);
+    out.extend_from_slice(&0x888Eu16.to_be_bytes());
+    out.extend_from_slice(eapol);
+    out
+}
+
+fn data_channel_frame(seq: u8, eth: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0x20, 0x00, 0x00, 0x00];
+    payload.extend_from_slice(eth);
+    rx_sdpcm(seq, SDPCM_DATA_CHANNEL, 0, 8, &payload)
+}
+
+fn last_tx_eapol(mock: &MockSdio) -> Option<Vec<u8>> {
+    for frame in mock.f2_tx.iter().rev() {
+        if frame.len() < SDPCM_HDR_LEN {
+            continue;
+        }
+        let Ok(hdr) = SdpcmHeader::parse(&frame[..SDPCM_HDR_LEN]) else { continue };
+        if hdr.channel != SDPCM_DATA_CHANNEL {
+            continue;
+        }
+        let payload = &frame[usize::from(hdr.data_off)..];
+        if payload.len() < BCDC_DATA_HDR_LEN + ETH_HDR_LEN {
+            continue;
+        }
+        let eth = &payload[BCDC_DATA_HDR_LEN..];
+        if u16::from_be_bytes([eth[12], eth[13]]) == 0x888E {
+            return Some(eth[ETH_HDR_LEN..].to_vec());
+        }
+    }
+    None
+}
+
+fn rsn_ie(akm_type: u8) -> Vec<u8> {
+    let mut body = vec![0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04];
+    body.extend_from_slice(&[0x01, 0x00, 0x00, 0x0F, 0xAC, akm_type]);
+    let mut ie = vec![48u8, body.len() as u8];
+    ie.extend_from_slice(&body);
+    ie
+}
+
+#[test]
+fn parse_bss_info_and_escan_results() {
+    let rec = bss_record([0xAA; 6], b"TestAP", -61, 6, CAPABILITY_PRIVACY, &[]);
+    let bss = parse_bss_info_le(&rec).unwrap();
+    assert_eq!(bss.bssid, [0xAA; 6]);
+    assert_eq!(bss.ssid, b"TestAP".to_vec());
+    assert_eq!(bss.rssi, -61);
+    assert_eq!(bss.channel, 6);
+    assert_eq!(bss.security, WifiSecurity::Wpa2);
+
+    let open_rec = bss_record([0xBB; 6], b"OpenAP", -70, 11, 0, &[]);
+    assert_eq!(parse_bss_info_le(&open_rec).unwrap().security, WifiSecurity::Open);
+    let wpa3_rec =
+        bss_record([0xCC; 6], b"SAEAP", -50, 36, CAPABILITY_PRIVACY, &rsn_ie(8));
+    assert_eq!(parse_bss_info_le(&wpa3_rec).unwrap().security, WifiSecurity::Wpa3);
+    let wpa2_rec =
+        bss_record([0xDD; 6], b"PSKAP", -52, 44, CAPABILITY_PRIVACY, &rsn_ie(2));
+    assert_eq!(parse_bss_info_le(&wpa2_rec).unwrap().security, WifiSecurity::Wpa2);
+
+    let escan = escan_result_payload(7, &[rec.clone(), open_rec]);
+    let parsed = parse_escan_result(&escan).unwrap();
+    assert_eq!(parsed.sync_id, 7);
+    assert_eq!(parsed.bss_count, 2);
+    assert_eq!(parsed.entries.len(), 2);
+    assert_eq!(parsed.entries[0].essid, b"TestAP".to_vec());
+    assert_eq!(parsed.entries[1].channel, 11);
+
+    // Event framing: direct event channel payload and 0x886C Ethernet-wrapped.
+    let ev = event_payload(BRCMF_E_ESCAN_RESULT, 0, &escan);
+    let (hdr, data) = parse_bcm_event(&ev).unwrap();
+    assert_eq!(hdr.version, 1);
+    assert_eq!(hdr.event_type, BRCMF_E_ESCAN_RESULT);
+    assert_eq!(hdr.ifname, b"wlan0".to_vec());
+    assert_eq!(data, escan);
+    assert_eq!(parse_event_payload(&ev).unwrap(), BrcmfEvent::EscanResult(parsed.entries.clone()));
+    let mut wrapped = vec![0u8; ETH_HDR_LEN];
+    wrapped[12] = 0x88;
+    wrapped[13] = 0x6C;
+    wrapped.extend_from_slice(&ev);
+    assert_eq!(parse_event_payload(&wrapped).unwrap(), BrcmfEvent::EscanResult(parsed.entries));
+    let done = event_payload(BRCMF_E_SCAN_COMPLETE, 0, &[]);
+    assert_eq!(parse_event_payload(&done).unwrap(), BrcmfEvent::ScanComplete);
+    let other = event_payload(7, 3, &[]);
+    assert_eq!(
+        parse_event_payload(&other).unwrap(),
+        BrcmfEvent::Other { event_type: 7, status: 3 }
+    );
+
+    // Malformed inputs.
+    assert!(parse_bss_info_le(&[0u8; BSS_INFO_HDR_LEN - 1]).is_err());
+    let mut bad = rec.clone();
+    put_le32(&mut bad, 4, 63);
+    assert!(parse_bss_info_le(&bad).is_err());
+    let mut bad = rec.clone();
+    put_le32(&mut bad, 4, 1000);
+    assert!(parse_bss_info_le(&bad).is_err());
+    let mut bad_ssid = rec;
+    bad_ssid[18] = 33;
+    assert!(parse_bss_info_le(&bad_ssid).is_err());
+    assert!(parse_escan_result(&[0u8; 11]).is_err());
+    let mut bad_escan = escan.clone();
+    put_le32(&mut bad_escan, 0, 1000);
+    assert!(parse_escan_result(&bad_escan).is_err());
+    let mut bad_escan = escan;
+    put_le16(&mut bad_escan, 10, 3);
+    assert!(parse_escan_result(&bad_escan).is_err());
+    assert!(parse_bcm_event(&[0u8; BCM_EVENT_HDR_LEN - 1]).is_err());
+    let mut bad_event = event_payload(BRCMF_E_SCAN_COMPLETE, 0, &[]);
+    put_le32(&mut bad_event, 20, 10);
+    assert!(parse_bcm_event(&bad_event).is_err());
+}
+
+
+#[test]
+fn scan_events_dedup_sort_and_scan_blocking() {
+    let mut m = MockSdio::new();
+    let r1 = bss_record([2; 6], b"Beta", -60, 6, CAPABILITY_PRIVACY, &[]);
+    let r2 = bss_record([1; 6], b"Alpha", -40, 1, 0, &[]);
+    let r3 = bss_record([2; 6], b"Beta", -30, 6, CAPABILITY_PRIVACY, &[]);
+    let escan = escan_result_payload(1, &[r1, r2, r3]);
+    m.push_f2_rx(rx_sdpcm(
+        0,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_ESCAN_RESULT, 0, &escan),
+    ));
+    m.push_f2_rx(rx_sdpcm(
+        1,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_SCAN_COMPLETE, 0, &[]),
+    ));
+    let mut d = Brcmf::new(m);
+    let entries = d.scan_blocking(1).unwrap();
+    assert!(d.scan_complete());
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].bssid, [2; 6]);
+    assert_eq!(entries[0].rssi, -30);
+    assert_eq!(entries[0].essid, b"Beta".to_vec());
+    assert_eq!(entries[1].bssid, [1; 6]);
+    assert_eq!(entries[1].rssi, -40);
+    assert_eq!(entries[1].security, WifiSecurity::Open);
+    assert_eq!(d.bus().dcmd_reqs.last().unwrap().cmd, BRCMF_C_SCAN);
+    assert!(d.bus().dcmd_reqs.last().unwrap().set);
+    assert_eq!(d.scan_results(), &entries[..]);
+}
+
+#[test]
+fn rx_next_frame_processes_eapol_and_returns_data() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.connect_wpa2_psk(b"IEEE", b"password", SPA, SNONCE).unwrap();
+    let msg1 = hex_decode(MSG1_HEX);
+    let msg1_frame = eapol_eth(SPA, AA, &msg1);
+    d.bus_mut().push_f2_rx(data_channel_frame(0, &msg1_frame));
+    assert_eq!(d.rx_next_frame().unwrap(), None);
+    assert_eq!(hex_encode(&last_tx_eapol(d.bus()).unwrap()), MSG2_HEX);
+    let msg3 = hex_decode(MSG3_HEX);
+    let msg3_frame = eapol_eth(SPA, AA, &msg3);
+    d.bus_mut().push_f2_rx(data_channel_frame(1, &msg3_frame));
+    assert_eq!(d.rx_next_frame().unwrap(), None);
+    assert!(d.is_connected());
+    assert_eq!(hex_encode(&last_tx_eapol(d.bus()).unwrap()), MSG4_HEX);
+
+    let data = eth_frame(30);
+    d.bus_mut().push_f2_rx(data_channel_frame(2, &data));
+    assert_eq!(d.rx_next_frame().unwrap(), Some(data));
+    assert_eq!(d.rx_next_frame().unwrap(), None);
+}
+
+#[test]
+fn status_rssi_disconnect_queries() {
+    let mut m = MockSdio::new();
+    m.rssi = -47;
+    m.bssid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    m.ssid = b"HomeNet".to_vec();
+    let mut d = Brcmf::new(m);
+    assert_eq!(d.query_rssi().unwrap(), -47);
+    assert_eq!(d.query_bssid().unwrap(), [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+    assert_eq!(d.query_ssid().unwrap(), b"HomeNet".to_vec());
+    let st = d.query_status().unwrap();
+    assert_eq!(
+        st,
+        BrcmfStatus {
+            connected: true,
+            ssid: b"HomeNet".to_vec(),
+            bssid: [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+            rssi: -47,
+            channel: 0,
+        }
+    );
+    let reqs = &d.bus().dcmd_reqs;
+    assert!(reqs.iter().any(|r| r.cmd == BRCMF_C_GET_VAR && r.payload.starts_with(b"rssi\0")));
+    assert!(reqs.iter().any(|r| r.cmd == BRCMF_C_GET_BSSID && !r.set));
+    assert!(reqs.iter().any(|r| r.cmd == BRCMF_C_GET_SSID && !r.set));
+
+    d.connect_open(b"OpenNet").unwrap();
+    assert!(d.is_connected());
+    let reqs = &d.bus().dcmd_reqs;
+    let tail = &reqs[reqs.len() - 5..];
+    assert_eq!(tail[0].cmd, BRCMF_C_SET_INFRA);
+    assert_eq!(tail[1].cmd, BRCMF_C_SET_AUTH);
+    assert_eq!(tail[2].cmd, BRCMF_C_SET_WSEC);
+    assert_eq!(tail[2].payload, 0u32.to_le_bytes());
+    assert_eq!(tail[3].cmd, BRCMF_C_SET_VAR);
+    assert!(tail[3].payload.starts_with(b"wpa_auth\0"));
+    assert_eq!(tail[4].cmd, BRCMF_C_SET_SSID);
+    assert_eq!(&tail[4].payload[4..11], b"OpenNet");
+    assert!(d.connect_open(&[b'x'; 33]).is_err());
+
+    d.disconnect().unwrap();
+    assert!(!d.is_connected());
+    assert!(d.link_info().is_none());
+    let last = d.bus().dcmd_reqs.last().unwrap();
+    assert_eq!(last.cmd, BRCMF_C_DISASSOC);
+    assert!(last.set);
+}
+
+#[test]
+fn wpa2_connect_and_eapol_handshake() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.connect_wpa2_psk(b"IEEE", b"password", SPA, SNONCE).unwrap();
+    {
+        let reqs = &d.bus().dcmd_reqs;
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs[0].cmd, BRCMF_C_SET_INFRA);
+        assert_eq!(reqs[0].payload, 1u32.to_le_bytes());
+        assert_eq!(reqs[1].cmd, BRCMF_C_SET_AUTH);
+        assert_eq!(reqs[2].cmd, BRCMF_C_SET_WSEC);
+        assert_eq!(reqs[2].payload, AES_ENABLED.to_le_bytes());
+        assert_eq!(reqs[3].cmd, BRCMF_C_SET_VAR);
+        assert!(reqs[3].payload.starts_with(b"wpa_auth\0"));
+        assert_eq!(le32(&reqs[3].payload[9..13]), WPA2_AUTH_PSK);
+        assert_eq!(reqs[4].cmd, BRCMF_C_SET_SSID);
+        assert_eq!(&reqs[4].payload[4..8], b"IEEE");
+    }
+
+    let msg1_frame = eapol_eth(SPA, AA, &hex_decode(MSG1_HEX));
+    assert!(d.handle_eapol_frame(&msg1_frame).unwrap().is_none());
+    assert_eq!(hex_encode(&last_tx_eapol(d.bus()).unwrap()), MSG2_HEX);
+    assert!(!d.is_connected());
+
+    let msg3_frame = eapol_eth(SPA, AA, &hex_decode(MSG3_HEX));
+    let keys = d.handle_eapol_frame(&msg3_frame).unwrap().unwrap();
+    let tk: [u8; 16] = hex_decode(TK_HEX).try_into().unwrap();
+    let gtk: [u8; 16] = hex_decode(GTK_HEX).try_into().unwrap();
+    assert_eq!(keys, InstalledKeys { ptk_tk: tk, gtk: Some((gtk, 2)) });
+    assert_eq!(hex_encode(&last_tx_eapol(d.bus()).unwrap()), MSG4_HEX);
+    assert!(d.is_connected());
+    assert_eq!(d.link_info().unwrap().bssid, AA);
+
+    let reqs = &d.bus().dcmd_reqs;
+    let key_reqs: Vec<&DcmdReq> = reqs.iter().filter(|r| r.cmd == BRCMF_C_SET_KEY).collect();
+    assert_eq!(key_reqs.len(), 2);
+    assert_eq!(le32(&key_reqs[0].payload[0..4]), 0);
+    assert_eq!(&key_reqs[0].payload[8..24], &tk[..]);
+    assert_eq!(le32(&key_reqs[0].payload[116..120]), 0);
+    assert_eq!(le32(&key_reqs[1].payload[0..4]), 2);
+    assert_eq!(&key_reqs[1].payload[8..24], &gtk[..]);
+    assert_eq!(le32(&key_reqs[1].payload[116..120]), BRCMF_KEY_FLAG_PRIMARY);
+
+    // A completed handshake rejects further EAPOL frames.
+    assert!(d.handle_eapol_frame(&msg1_frame).is_err());
+}
+
+#[test]
+fn wpa2_psk_hex_and_invalid_paths() {
+    let mut d = Brcmf::new(MockSdio::new());
+    assert!(d.connect_wpa2_psk(b"IEEE", b"short", SPA, SNONCE).is_err());
+    assert!(d.connect_wpa2_psk(b"", b"password", SPA, SNONCE).is_err());
+    assert!(d.handle_eapol_frame(&eapol_eth(SPA, AA, &hex_decode(MSG1_HEX))).is_err());
+
+    d.connect_wpa2_psk(b"IEEE", PMK_HEX.as_bytes(), SPA, SNONCE).unwrap();
+    let msg3_frame = eapol_eth(SPA, AA, &hex_decode(MSG3_HEX));
+    assert!(d.handle_eapol_frame(&msg3_frame).is_err(), "msg3 before msg1 rejected");
+    let msg1_frame = eapol_eth(SPA, AA, &hex_decode(MSG1_HEX));
+    d.handle_eapol_frame(&msg1_frame).unwrap();
+    assert_eq!(hex_encode(&last_tx_eapol(d.bus()).unwrap()), MSG2_HEX);
+    // Replaying msg1 while waiting for msg3 is rejected.
+    assert!(d.handle_eapol_frame(&msg1_frame).is_err());
+    let keys = d.handle_eapol_frame(&msg3_frame).unwrap().unwrap();
+    assert_eq!(&keys.ptk_tk[..], &hex_decode(TK_HEX)[..]);
 }

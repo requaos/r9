@@ -5,6 +5,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Result;
+use crate::ap6256_bt_wpa::wpa2::{
+    self, EapolKeyFrame, InstalledKeys, KEY_INFO_ACK, KEY_INFO_MIC, Wpa2Supplicant,
+};
+use crate::netif::{WifiLinkInfo, WifiScanEntry, WifiSecurity, normalize_scan_entries};
 
 pub const SDIO_FUNC0: u8 = 0;
 pub const SDIO_FUNC1: u8 = 1;
@@ -97,9 +101,20 @@ pub const BRCMF_C_SET_INFRA: u32 = 20;
 pub const BRCMF_C_SET_AUTH: u32 = 22;
 pub const BRCMF_C_SET_SSID: u32 = 26;
 pub const BRCMF_C_SET_KEY: u32 = 45;
+pub const BRCMF_C_SCAN: u32 = 50;
+pub const BRCMF_C_DISASSOC: u32 = 52;
+pub const BRCMF_C_GET_BSSID: u32 = 23;
+pub const BRCMF_C_GET_SSID: u32 = 25;
 pub const BRCMF_C_SET_WSEC: u32 = 134;
 pub const BRCMF_C_GET_VAR: u32 = 262;
 pub const BRCMF_C_SET_VAR: u32 = 263;
+
+pub const BRCMF_E_SCAN_COMPLETE: u32 = 31;
+pub const BRCMF_E_ESCAN_RESULT: u32 = 69;
+pub const BCM_EVENT_HDR_LEN: usize = 48;
+pub const ESCAN_RESULT_HDR_LEN: usize = 12;
+pub const BSS_INFO_HDR_LEN: usize = 64;
+pub const CAPABILITY_PRIVACY: u16 = 1 << 4;
 
 pub const WEP_ENABLED: u32 = 0x0001;
 pub const TKIP_ENABLED: u32 = 0x0002;
@@ -352,6 +367,292 @@ fn is_ascii_ws(b: u8) -> bool {
     b == b' ' || b == b'\t' || b == b'\r'
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BcmEventHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub event_type: u32,
+    pub status: u32,
+    pub reason: u32,
+    pub auth_type: u32,
+    pub data_len: u32,
+    pub addr: [u8; 6],
+    pub ifname: Vec<u8>,
+    pub ifidx: u8,
+    pub bsscfgidx: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscanResult {
+    pub sync_id: u16,
+    pub bss_count: u16,
+    pub entries: Vec<WifiScanEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrcmfBssInfo {
+    pub bssid: [u8; 6],
+    pub ssid: Vec<u8>,
+    pub rssi: i32,
+    pub channel: u16,
+    pub security: WifiSecurity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrcmfEvent {
+    EscanResult(Vec<WifiScanEntry>),
+    ScanComplete,
+    Other { event_type: u32, status: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrcmfStatus {
+    pub connected: bool,
+    pub ssid: Vec<u8>,
+    pub bssid: [u8; 6],
+    pub rssi: i32,
+    pub channel: u16,
+}
+
+fn get_le16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn get_le32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Parse one Broadcom firmware event frame (optionally wrapped in the
+/// 14-byte 0x886C Ethernet header): the 48-byte event message header plus
+/// data_len payload bytes.
+pub fn parse_bcm_event(payload: &[u8]) -> Result<(BcmEventHeader, Vec<u8>)> {
+    let buf = if payload.len() >= ETH_HDR_LEN
+        && payload[12] == 0x88
+        && payload[13] == 0x6C
+    {
+        &payload[ETH_HDR_LEN..]
+    } else {
+        payload
+    };
+    if buf.len() < BCM_EVENT_HDR_LEN {
+        return Err("brcmf: short event header");
+    }
+    let version = get_le16(buf, 0);
+    let flags = get_le16(buf, 2);
+    let event_type = get_le32(buf, 4);
+    let status = get_le32(buf, 8);
+    let reason = get_le32(buf, 12);
+    let auth_type = get_le32(buf, 16);
+    let data_len = get_le32(buf, 20);
+    let mut addr = [0u8; 6];
+    addr.copy_from_slice(&buf[24..30]);
+    let ifname_raw = &buf[30..46];
+    let name_end = ifname_raw.iter().position(|&b| b == 0).unwrap_or(ifname_raw.len());
+    let ifname = ifname_raw[..name_end].to_vec();
+    let ifidx = buf[46];
+    let bsscfgidx = buf[47];
+    let dlen = data_len as usize;
+    let end = BCM_EVENT_HDR_LEN.checked_add(dlen).ok_or("brcmf: event data overflow")?;
+    if end > buf.len() {
+        return Err("brcmf: short event data");
+    }
+    let data = buf[BCM_EVENT_HDR_LEN..end].to_vec();
+    Ok((
+        BcmEventHeader {
+            version,
+            flags,
+            event_type,
+            status,
+            reason,
+            auth_type,
+            data_len,
+            addr,
+            ifname,
+            ifidx,
+            bsscfgidx,
+        },
+        data,
+    ))
+}
+
+fn rsn_security(body: &[u8]) -> Option<WifiSecurity> {
+    if body.len() < 2 {
+        return None;
+    }
+    let mut pos = 2usize;
+    if body.len() < pos + 4 {
+        return None;
+    }
+    pos += 4; // group cipher suite
+    if body.len() < pos + 2 {
+        return None;
+    }
+    let pairwise = get_le16(body, pos) as usize;
+    pos += 2;
+    if pairwise > 32 || body.len() < pos + pairwise * 4 + 2 {
+        return None;
+    }
+    pos += pairwise * 4;
+    let akm_count = get_le16(body, pos) as usize;
+    pos += 2;
+    let mut has_sae = false;
+    let mut has_psk = false;
+    for _ in 0..akm_count {
+        if body.len() < pos + 4 {
+            break;
+        }
+        let suite = &body[pos..pos + 4];
+        pos += 4;
+        if suite[0] == 0x00 && suite[1] == 0x0F && suite[2] == 0xAC {
+            match suite[3] {
+                2 | 4 | 6 => has_psk = true,
+                8 | 9 => has_sae = true,
+                _ => {}
+            }
+        }
+    }
+    if has_sae && !has_psk {
+        Some(WifiSecurity::Wpa3)
+    } else {
+        Some(WifiSecurity::Wpa2)
+    }
+}
+
+fn security_from_bss(capability: u16, ies: &[u8]) -> WifiSecurity {
+    let mut security =
+        if capability & CAPABILITY_PRIVACY != 0 { WifiSecurity::Wpa2 } else { WifiSecurity::Open };
+    let mut pos = 0usize;
+    while pos + 2 <= ies.len() {
+        let id = ies[pos];
+        let len = ies[pos + 1] as usize;
+        let start = pos + 2;
+        let Some(end) = start.checked_add(len) else { break };
+        if end > ies.len() {
+            break;
+        }
+        let body = &ies[start..end];
+        if id == 48 {
+            if let Some(sec) = rsn_security(body) {
+                security = sec;
+            }
+        } else if id == 221
+            && body.len() >= 4
+            && body[0] == 0x00
+            && body[1] == 0x50
+            && body[2] == 0xF2
+            && body[3] == 0x01
+        {
+            security = WifiSecurity::Wpa2;
+        }
+        pos = end;
+    }
+    security
+}
+
+/// Parse one fixed Broadcom BSS info record.  The fixed header is 64 bytes
+/// (version/length/BSSID/beacon/capability/SSID_len/SSID/pad/rateset_count/
+/// chanspec/RSSI/reserved); any remaining bytes are IEs.
+pub fn parse_bss_info_le(record: &[u8]) -> Result<BrcmfBssInfo> {
+    if record.len() < BSS_INFO_HDR_LEN {
+        return Err("brcmf: short bss info");
+    }
+    let length = get_le32(record, 4) as usize;
+    if length < BSS_INFO_HDR_LEN || length > record.len() {
+        return Err("brcmf: bad bss info length");
+    }
+    let mut bssid = [0u8; 6];
+    bssid.copy_from_slice(&record[8..14]);
+    let capability = get_le16(record, 16);
+    let ssid_len = record[18] as usize;
+    if ssid_len > SSID_MAX_LEN {
+        return Err("brcmf: bad bss ssid length");
+    }
+    let ssid = record[19..19 + ssid_len].to_vec();
+    let chanspec = get_le32(record, 56);
+    let mut channel = (chanspec & 0xFF) as u16;
+    if channel == 0 {
+        channel = (chanspec & 0x3FF) as u16;
+    }
+    let rssi = i32::from(record[60] as i8);
+    let ies = if length > BSS_INFO_HDR_LEN { &record[BSS_INFO_HDR_LEN..length] } else { &[] };
+    let security = security_from_bss(capability, ies);
+    Ok(BrcmfBssInfo { bssid, ssid, rssi, channel, security })
+}
+
+/// Parse a Broadcom `escan` result payload: 12-byte result header followed
+/// by bss_count length-prefixed BSS info records.
+pub fn parse_escan_result(data: &[u8]) -> Result<EscanResult> {
+    if data.len() < ESCAN_RESULT_HDR_LEN {
+        return Err("brcmf: short escan result");
+    }
+    let buflen = get_le32(data, 0) as usize;
+    let sync_id = get_le16(data, 8);
+    let bss_count = get_le16(data, 10);
+    if buflen < ESCAN_RESULT_HDR_LEN || buflen > data.len() {
+        return Err("brcmf: bad escan result length");
+    }
+    let mut pos = ESCAN_RESULT_HDR_LEN;
+    let mut entries = Vec::with_capacity(bss_count as usize);
+    for _ in 0..bss_count {
+        if pos + 8 > buflen {
+            return Err("brcmf: truncated bss info");
+        }
+        let blen = get_le32(data, pos + 4) as usize;
+        if blen < BSS_INFO_HDR_LEN || pos.checked_add(blen).is_none_or(|end| end > buflen) {
+            return Err("brcmf: bad bss record length");
+        }
+        let bss = parse_bss_info_le(&data[pos..pos + blen])?;
+        entries.push(WifiScanEntry {
+            essid: bss.ssid,
+            bssid: bss.bssid,
+            rssi: bss.rssi,
+            channel: bss.channel,
+            security: bss.security,
+        });
+        pos += (blen + 3) & !3;
+    }
+    Ok(EscanResult { sync_id, bss_count, entries })
+}
+
+/// Parse one event payload into its high-level event.
+pub fn parse_event_payload(payload: &[u8]) -> Result<BrcmfEvent> {
+    let (hdr, data) = parse_bcm_event(payload)?;
+    match hdr.event_type {
+        BRCMF_E_ESCAN_RESULT => {
+            let escan = parse_escan_result(&data)?;
+            Ok(BrcmfEvent::EscanResult(escan.entries))
+        }
+        BRCMF_E_SCAN_COMPLETE => Ok(BrcmfEvent::ScanComplete),
+        _ => Ok(BrcmfEvent::Other { event_type: hdr.event_type, status: hdr.status }),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wpa2Phase {
+    WaitMsg1,
+    WaitMsg3,
+    Installed,
+}
+
+struct Wpa2Session {
+    ssid: Vec<u8>,
+    pmk: [u8; 32],
+    spa: [u8; 6],
+    snonce: [u8; 32],
+    supplicant: Option<Wpa2Supplicant>,
+    aa: Option<[u8; 6]>,
+    phase: Wpa2Phase,
+}
+
+fn build_eapol_ethernet(dst: [u8; 6], src: [u8; 6], eapol: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ETH_HDR_LEN + eapol.len());
+    out.extend_from_slice(&dst);
+    out.extend_from_slice(&src);
+    out.extend_from_slice(&wpa2::ETHERTYPE_EAPOL.to_be_bytes());
+    out.extend_from_slice(eapol);
+    out
+}
+
 pub struct Brcmf<B: SdioBus> {
     bus: B,
     cfg: BrcmfConfig,
@@ -363,6 +664,13 @@ pub struct Brcmf<B: SdioBus> {
     flow_ctrl: u8,
     req_id: u16,
     pending: VecDeque<RxPacket>,
+    scan_results: Vec<WifiScanEntry>,
+    scan_complete: bool,
+    wpa: Option<Wpa2Session>,
+    connected: bool,
+    bssid: Option<[u8; 6]>,
+    link_rssi: i32,
+    link_channel: u16,
 }
 
 pub type Brcmfmac<B> = Brcmf<B>;
@@ -384,6 +692,13 @@ impl<B: SdioBus> Brcmf<B> {
             flow_ctrl: 0,
             req_id: 0,
             pending: VecDeque::new(),
+            scan_results: Vec::new(),
+            scan_complete: false,
+            wpa: None,
+            connected: false,
+            bssid: None,
+            link_rssi: 0,
+            link_channel: 0,
         }
     }
 
@@ -893,5 +1208,295 @@ impl<B: SdioBus> Brcmf<B> {
         payload.extend_from_slice(&hdr.encode());
         payload.extend_from_slice(eth_frame);
         self.transmit_sdpcm(SDPCM_DATA_CHANNEL, &payload)
+    }
+
+    pub fn scan_results(&self) -> &[WifiScanEntry] {
+        &self.scan_results
+    }
+
+    pub fn scan_complete(&self) -> bool {
+        self.scan_complete
+    }
+
+    /// Process one firmware event payload (BCM event header + data).
+    pub fn handle_event_payload(&mut self, payload: &[u8]) -> Result<BrcmfEvent> {
+        let event = parse_event_payload(payload)?;
+        match &event {
+            BrcmfEvent::EscanResult(entries) => {
+                self.scan_results.extend(entries.iter().cloned());
+                normalize_scan_entries(&mut self.scan_results);
+            }
+            BrcmfEvent::ScanComplete => self.scan_complete = true,
+            BrcmfEvent::Other { .. } => {}
+        }
+        Ok(event)
+    }
+
+    /// Issue a firmware scan request.
+    pub fn start_scan(&mut self) -> Result<()> {
+        self.scan_results.clear();
+        self.scan_complete = false;
+        self.bcdc_control(BRCMF_C_SCAN, true, &[])?;
+        Ok(())
+    }
+
+    /// Drain currently pending receive frames, folding scan events into
+    /// the stored scan results. Returns whether scan complete was seen.
+    pub fn poll_scan(&mut self) -> Result<bool> {
+        for _ in 0..RX_CONTROL_SKIP_LIMIT {
+            match self.rx_poll()? {
+                RxPacket::Event(ev) => {
+                    self.handle_event_payload(&ev)?;
+                }
+                RxPacket::Data(eth) => {
+                    let _ = self.handle_rx_data(&eth)?;
+                }
+                RxPacket::None => break,
+            }
+        }
+        Ok(self.scan_complete)
+    }
+
+    /// Start a scan and poll up to `attempts` times for completion.
+    pub fn scan_blocking(&mut self, attempts: usize) -> Result<Vec<WifiScanEntry>> {
+        self.start_scan()?;
+        for _ in 0..attempts {
+            if self.poll_scan()? {
+                return Ok(self.scan_results.clone());
+            }
+            self.bus.delay_us(self.cfg.poll_delay_us);
+        }
+        Err("brcmf: scan timeout")
+    }
+
+    fn handle_rx_data(&mut self, eth: &[u8]) -> Result<Option<InstalledKeys>> {
+        if eth.len() >= ETH_HDR_LEN
+            && u16::from_be_bytes([eth[12], eth[13]]) == wpa2::ETHERTYPE_EAPOL
+            && self.wpa.is_some()
+        {
+            return self.handle_eapol_frame(eth);
+        }
+        Ok(None)
+    }
+
+    /// Pull the next non-EAPOL receive frame, processing firmware events
+    /// and any in-progress WPA2 EAPOL handshake frames along the way.
+    pub fn rx_next_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        for _ in 0..RX_CONTROL_SKIP_LIMIT {
+            match self.rx_poll()? {
+                RxPacket::Event(ev) => {
+                    self.handle_event_payload(&ev)?;
+                }
+                RxPacket::Data(eth) => {
+                    if self.handle_rx_data(&eth)?.is_some() {
+                        continue;
+                    }
+                    if eth.len() >= ETH_HDR_LEN
+                        && u16::from_be_bytes([eth[12], eth[13]]) == wpa2::ETHERTYPE_EAPOL
+                        && self.wpa.is_some()
+                    {
+                        continue;
+                    }
+                    return Ok(Some(eth));
+                }
+                RxPacket::None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn connect_open(&mut self, ssid: &[u8]) -> Result<()> {
+        if ssid.is_empty() || ssid.len() > SSID_MAX_LEN {
+            return Err("brcmf: invalid ssid length");
+        }
+        self.set_infra(true)?;
+        self.set_auth(0)?;
+        self.set_wsec(0)?;
+        self.set_wpa_auth(WPA_AUTH_DISABLED)?;
+        self.set_ssid(ssid)?;
+        self.wpa = None;
+        self.connected = true;
+        self.bssid = None;
+        self.link_rssi = 0;
+        self.link_channel = 0;
+        Ok(())
+    }
+
+    /// Configure a WPA2-PSK association and arm the 4-way handshake
+    /// state machine.  `psk` is either a 64-hex-digit raw PSK or an
+    /// 8..=63 byte passphrase.
+    pub fn connect_wpa2_psk(
+        &mut self,
+        ssid: &[u8],
+        psk: &[u8],
+        spa: [u8; 6],
+        snonce: [u8; 32],
+    ) -> Result<()> {
+        let pmk = wpa2::pmk_from_psk(ssid, psk)?;
+        self.set_infra(true)?;
+        self.set_auth(0)?;
+        self.set_wsec(AES_ENABLED)?;
+        self.set_wpa_auth(WPA2_AUTH_PSK)?;
+        self.set_ssid(ssid)?;
+        self.wpa = Some(Wpa2Session {
+            ssid: ssid.to_vec(),
+            pmk,
+            spa,
+            snonce,
+            supplicant: None,
+            aa: None,
+            phase: Wpa2Phase::WaitMsg1,
+        });
+        self.connected = false;
+        self.bssid = None;
+        self.link_rssi = 0;
+        self.link_channel = 0;
+        Ok(())
+    }
+
+    /// Feed one received EAPOL Ethernet frame into the 4-way handshake.
+    /// Returns the installed keys when message 4 has been transmitted.
+    pub fn handle_eapol_frame(&mut self, frame: &[u8]) -> Result<Option<InstalledKeys>> {
+        if frame.len() < ETH_HDR_LEN {
+            return Err("brcmf: short eapol frame");
+        }
+        if u16::from_be_bytes([frame[12], frame[13]]) != wpa2::ETHERTYPE_EAPOL {
+            return Err("brcmf: not an eapol frame");
+        }
+        let mut src = [0u8; 6];
+        src.copy_from_slice(&frame[6..12]);
+        let key: EapolKeyFrame = wpa2::parse_eapol_key_from_ethernet(frame)?;
+        let (out, maybe_keys, aa, ssid_lookup) = {
+            let Some(sess) = self.wpa.as_mut() else {
+                return Err("brcmf: no pending wpa2 connection");
+            };
+            match sess.phase {
+                Wpa2Phase::WaitMsg1 => {
+                    if key.key_info & KEY_INFO_ACK == 0 || key.key_info & KEY_INFO_MIC != 0 {
+                        return Err("brcmf: expected eapol msg1");
+                    }
+                    if sess.aa.is_none() {
+                        sess.aa = Some(src);
+                    }
+                    let aa = sess.aa.ok_or("brcmf: missing bssid")?;
+                    if sess.supplicant.is_none() {
+                        let supp = Wpa2Supplicant::from_pmk(
+                            &sess.ssid,
+                            sess.pmk,
+                            sess.spa,
+                            aa,
+                            sess.snonce,
+                        )?;
+                        sess.supplicant = Some(supp);
+                    }
+                    let supp = sess.supplicant.as_mut().ok_or("brcmf: missing supplicant")?;
+                    let msg2 = supp.handle_msg1(&key)?;
+                    let eapol = msg2.to_eapol_bytes()?;
+                    let out = build_eapol_ethernet(aa, sess.spa, &eapol);
+                    sess.phase = Wpa2Phase::WaitMsg3;
+                    (out, None, aa, sess.ssid.clone())
+                }
+                Wpa2Phase::WaitMsg3 => {
+                    if key.key_info & KEY_INFO_MIC == 0 {
+                        return Err("brcmf: expected eapol msg3");
+                    }
+                    let aa = sess.aa.ok_or("brcmf: missing bssid")?;
+                    let supp = sess.supplicant.as_mut().ok_or("brcmf: missing supplicant")?;
+                    let (msg4, keys) = supp.handle_msg3(&key)?;
+                    let eapol = msg4.to_eapol_bytes()?;
+                    let out = build_eapol_ethernet(aa, sess.spa, &eapol);
+                    sess.phase = Wpa2Phase::Installed;
+                    (out, Some(keys), aa, sess.ssid.clone())
+                }
+                Wpa2Phase::Installed => return Err("brcmf: eapol handshake already complete"),
+            }
+        };
+        self.tx_frame(&out)?;
+        if let Some(keys) = maybe_keys {
+            self.set_key(0, &keys.ptk_tk, true)?;
+            if let Some((gtk, key_id)) = keys.gtk {
+                self.set_key(key_id, &gtk, false)?;
+            }
+            self.connected = true;
+            self.bssid = Some(aa);
+            if let Some(entry) = self.scan_results.iter().find(|e| e.bssid == aa) {
+                self.link_rssi = entry.rssi;
+                self.link_channel = entry.channel;
+            } else if let Some(entry) = self.scan_results.iter().find(|e| e.essid == ssid_lookup) {
+                self.link_rssi = entry.rssi;
+                self.link_channel = entry.channel;
+            }
+            return Ok(Some(keys));
+        }
+        Ok(None)
+    }
+
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.bcdc_control(BRCMF_C_DISASSOC, true, &[])?;
+        self.wpa = None;
+        self.connected = false;
+        self.bssid = None;
+        self.link_rssi = 0;
+        self.link_channel = 0;
+        Ok(())
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    pub fn link_info(&self) -> Option<WifiLinkInfo> {
+        if !self.connected {
+            return None;
+        }
+        Some(WifiLinkInfo {
+            bssid: self.bssid.unwrap_or([0u8; 6]),
+            rssi: self.link_rssi,
+            channel: self.link_channel,
+        })
+    }
+
+    pub fn query_rssi(&mut self) -> Result<i32> {
+        let data = self.iovar_get("rssi", 4)?;
+        let rssi = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        self.link_rssi = rssi;
+        Ok(rssi)
+    }
+
+    pub fn query_bssid(&mut self) -> Result<[u8; 6]> {
+        let data = self.bcdc_control(BRCMF_C_GET_BSSID, false, &[])?;
+        if data.len() < 6 {
+            return Err("brcmf: short bssid response");
+        }
+        let mut bssid = [0u8; 6];
+        bssid.copy_from_slice(&data[..6]);
+        self.bssid = Some(bssid);
+        Ok(bssid)
+    }
+
+    pub fn query_ssid(&mut self) -> Result<Vec<u8>> {
+        let data = self.bcdc_control(BRCMF_C_GET_SSID, false, &[])?;
+        if data.len() < 4 {
+            return Err("brcmf: short ssid response");
+        }
+        let len = get_le32(&data, 0) as usize;
+        if len > SSID_MAX_LEN || data.len() < 4 + len {
+            return Err("brcmf: bad ssid response");
+        }
+        Ok(data[4..4 + len].to_vec())
+    }
+
+    pub fn query_status(&mut self) -> Result<BrcmfStatus> {
+        let rssi = self.query_rssi()?;
+        let bssid = self.query_bssid()?;
+        let ssid = self.query_ssid()?;
+        let connected = self.connected || bssid != [0u8; 6];
+        let channel = self
+            .scan_results
+            .iter()
+            .find(|e| e.bssid == bssid)
+            .map(|e| e.channel)
+            .unwrap_or(self.link_channel);
+        Ok(BrcmfStatus { connected, ssid, bssid, rssi, channel })
     }
 }

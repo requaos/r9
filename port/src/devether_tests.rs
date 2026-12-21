@@ -190,7 +190,7 @@ fn conv_close_last_close_reset_is_donor_intentional() {
     {
         let node = LockNode::new();
         let ng = netif::NETIF.lock(&node);
-        let nif = ng.as_ref().expect("published");
+        let nif = ng.slots[0].as_ref().expect("published");
         assert_eq!(nif.convs[id].typ, 0);
         assert!(!nif.convs[id].owner_set);
         assert_eq!(nif.convs[id].inuse, 0);
@@ -584,7 +584,7 @@ static INFLIGHT_SEEN: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 fn ether_inuse(id: usize) -> usize {
     let node = LockNode::new();
-    netif::NETIF.lock(&node).as_ref().expect("published").convs[id].inuse
+    netif::NETIF.lock(&node).slots[0].as_ref().expect("published").convs[id].inuse
 }
 
 /// The sibling thread, inside the reader's park: close every fd
@@ -668,4 +668,463 @@ fn a_close_under_an_inflight_read_keeps_the_conversation() {
     assert_eq!(ether_inuse(id), 0, "the reader's release is the last close");
     assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Closed), "netifclose ran at the last close");
     reset();
+}
+
+// ---------------------------------------------------------------------------
+// Multi-NIC `#l` and the Wi-Fi seam (Contract A).  All tests that touch the
+// shared fixture take `ETHER`; ether1 is a fake wireless interface published
+// once per process.
+// ---------------------------------------------------------------------------
+
+use crate::dat::{OREAD, OWRITE};
+use crate::devether::{WifiDriverOps, WifiLinkInfo, WifiScanEntry, WifiSecurity};
+
+const WIFI_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+
+type WifiConnectCapture = (Vec<u8>, WifiSecurity, Option<Vec<u8>>);
+
+static WIFI_SCAN_RESULT: Mutex<Option<crate::Result<Vec<WifiScanEntry>>>> = Mutex::new(None);
+static WIFI_CONNECT_RESULT: Mutex<Option<crate::Result<WifiLinkInfo>>> = Mutex::new(None);
+static WIFI_DISCONNECT_RESULT: Mutex<Option<crate::Result<()>>> = Mutex::new(None);
+static WIFI_CONNECT_CAPTURE: Mutex<Option<WifiConnectCapture>> = Mutex::new(None);
+static WIFI_SCAN_OBSERVED_STATE: Mutex<Option<&'static str>> = Mutex::new(None);
+static WIFI_CONNECT_OBSERVED_STATE: Mutex<Option<&'static str>> = Mutex::new(None);
+static WIFI_DISCONNECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn fake_wifi_scan() -> crate::Result<Vec<WifiScanEntry>> {
+    *WIFI_SCAN_OBSERVED_STATE.lock().unwrap() = netif::wifi_state_for_test(1);
+    let guard = WIFI_SCAN_RESULT.lock().unwrap();
+    match guard.as_ref() {
+        Some(Ok(entries)) => Ok(entries.clone()),
+        Some(Err(e)) => Err(*e),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn fake_wifi_connect(
+    essid: &[u8],
+    security: WifiSecurity,
+    psk: Option<&[u8]>,
+) -> crate::Result<WifiLinkInfo> {
+    *WIFI_CONNECT_OBSERVED_STATE.lock().unwrap() = netif_wifi_state();
+    *WIFI_CONNECT_CAPTURE.lock().unwrap() =
+        Some((essid.to_vec(), security, psk.map(|p| p.to_vec())));
+    let guard = WIFI_CONNECT_RESULT.lock().unwrap();
+    match guard.as_ref() {
+        Some(Ok(info)) => Ok(*info),
+        Some(Err(e)) => Err(*e),
+        None => Ok(WifiLinkInfo {
+            bssid: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            rssi: -42,
+            channel: 6,
+        }),
+    }
+}
+
+fn netif_wifi_state() -> Option<&'static str> {
+    netif::wifi_state_for_test(1)
+}
+
+fn fake_wifi_disconnect() -> crate::Result<()> {
+    WIFI_DISCONNECT_CALLS.fetch_add(1, Ordering::SeqCst);
+    let guard = WIFI_DISCONNECT_RESULT.lock().unwrap();
+    match guard.as_ref() {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(*e),
+        None => Ok(()),
+    }
+}
+
+fn fake_wifi_ops() -> WifiDriverOps {
+    WifiDriverOps {
+        mac: WIFI_MAC,
+        tx_post: stub_tx_post,
+        ifstats: stub_ifstats,
+        scan: fake_wifi_scan,
+        connect: fake_wifi_connect,
+        disconnect: fake_wifi_disconnect,
+    }
+}
+
+fn ensure_multi_fixtures() {
+    netif::publish_if_absent(MAC);
+    devether::publish_driver_if_absent(EtherDriverOps {
+        mac: MAC,
+        tx_post: stub_tx_post,
+        ifstats: stub_ifstats,
+    });
+    devether::publish_wireless_if_absent(1, fake_wifi_ops());
+}
+
+fn reset_wifi_fixtures() {
+    *WIFI_SCAN_RESULT.lock().unwrap() = None;
+    *WIFI_CONNECT_RESULT.lock().unwrap() = None;
+    *WIFI_DISCONNECT_RESULT.lock().unwrap() = None;
+    *WIFI_CONNECT_CAPTURE.lock().unwrap() = None;
+    *WIFI_SCAN_OBSERVED_STATE.lock().unwrap() = None;
+    *WIFI_CONNECT_OBSERVED_STATE.lock().unwrap() = None;
+    WIFI_DISCONNECT_CALLS.store(0, Ordering::SeqCst);
+}
+
+fn parse_dirents(listing: &[u8]) -> Vec<(String, u64, u32)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 2 <= listing.len() {
+        let size = u16::from_le_bytes([listing[pos], listing[pos + 1]]) as usize;
+        let total = size + 2;
+        assert!(pos + total <= listing.len(), "truncated stat record");
+        let rec = &listing[pos..pos + total];
+        let qid_path = u64::from_le_bytes(rec[13..21].try_into().unwrap());
+        let mode = u32::from_le_bytes(rec[21..25].try_into().unwrap());
+        let name_len = u16::from_le_bytes([rec[41], rec[42]]) as usize;
+        let name = String::from_utf8(rec[43..43 + name_len].to_vec()).unwrap();
+        out.push((name, qid_path, mode));
+        pos += total;
+    }
+    out
+}
+
+
+fn read_chan(mut c: Chan, buf: &mut [u8]) -> usize {
+    devether::read(&mut c, buf, 0).expect("read") as usize
+}
+
+fn expect_err<T>(r: crate::Result<T>) -> &'static str {
+    match r {
+        Ok(_) => panic!("expected error"),
+        Err(e) => e,
+    }
+}
+
+fn read_named(root: &Chan, iface: &[u8], name: &[u8]) -> crate::Result<Vec<u8>> {
+    let dir = devether::walk(root, iface)?;
+    let file = devether::walk(&dir, name)?;
+    let mut c = devether::open(&file, OREAD)?;
+    let mut buf = vec![0u8; 4096];
+    let n = devether::read(&mut c, &mut buf, 0)? as usize;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn write_named(root: &Chan, iface: &[u8], name: &[u8], data: &[u8]) -> crate::Result<u64> {
+    let dir = devether::walk(root, iface)?;
+    let file = devether::walk(&dir, name)?;
+    let mut c = devether::open(&file, OWRITE)?;
+    devether::write(&mut c, data, 0)
+}
+
+fn list_dir(root: &Chan) -> Vec<(String, u64, u32)> {
+    let c = devether::open(root, OREAD).expect("open dir");
+    let mut buf = vec![0u8; 8192];
+    let n = read_chan(c, &mut buf);
+    buf.truncate(n);
+    let mut out = Vec::new();
+    for (name, path, mode) in parse_dirents(&buf) {
+        out.push((name, path, mode));
+    }
+    out
+}
+
+fn list_subdir(root: &Chan, name: &[u8]) -> Vec<(String, u64, u32)> {
+    let dir = devether::walk(root, name).expect("walk subdir");
+    list_dir(&dir)
+}
+
+#[test]
+fn wifi_escape_roundtrip_and_canonical_rejections() {
+    assert_eq!(netif::escape_wifi(b"plain"), b"plain".to_vec());
+    assert_eq!(netif::escape_wifi(b"a b%c\x1f\x7f"), b"a%20b%25c%1F%7F".to_vec());
+    assert_eq!(netif::escape_wifi("Caf\u{e9}".as_bytes()), "Caf\u{e9}".as_bytes().to_vec());
+    let enc = netif::escape_wifi(b"a b%c\x1f\x7f");
+    assert_eq!(netif::unescape_wifi(&enc).unwrap(), b"a b%c\x1f\x7f".to_vec());
+    assert!(netif::unescape_wifi(b"a%20b").is_ok());
+    assert!(netif::unescape_wifi(b"raw space").is_err(), "raw space rejected");
+    assert!(netif::unescape_wifi(b"bad%2f").is_err(), "lowercase escape rejected");
+    assert!(netif::unescape_wifi(b"%41").is_err(), "non-canonical escape rejected");
+    assert!(netif::unescape_wifi(b"%").is_err());
+    assert!(netif::unescape_wifi(b"%2").is_err());
+    assert!(netif::unescape_wifi(b"%FF").is_err(), "non-utf8 rejected");
+}
+
+#[test]
+fn multi_nic_root_listing_attach_and_media() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_multi_fixtures();
+    let root = devether::attach(b"").expect("attach empty");
+    assert!(devether::attach(b"0").is_ok());
+    assert!(devether::attach(b"1").is_ok());
+    assert_eq!(expect_err(devether::attach(b"2")), "devether: no such interface");
+    assert_eq!(expect_err(devether::attach(b"9")), "devether: no such interface");
+    assert_eq!(expect_err(devether::attach(b"x")), "devether: bad attach spec");
+
+    let names: Vec<String> = list_dir(&root).into_iter().map(|(n, _, _)| n).collect();
+    assert_eq!(names, vec!["ether0".to_string(), "ether1".to_string()]);
+
+    let e0 = list_subdir(&root, b"ether0");
+    let e0_names: Vec<&str> = e0.iter().map(|(n, _, _)| n.as_str()).collect();
+    for expected in ["clone", "addr", "stats", "ifstats", "media"] {
+        assert!(e0_names.contains(&expected), "ether0 lists {expected}");
+    }
+    for absent in ["wifistatus", "wifiscan", "wifictl"] {
+        assert!(!e0_names.contains(&absent), "wired ether0 must not list {absent}");
+    }
+    assert!(e0.iter().any(|(n, _, mode)| n == "media" && *mode == 0o444));
+    assert!(e0.iter().any(|(n, _, mode)| n == "clone" && *mode == 0o666));
+    assert!(e0.iter().any(|(n, _, mode)| n == "stats" && *mode == 0o444));
+
+    let e1 = list_subdir(&root, b"ether1");
+    let e1_names: Vec<&str> = e1.iter().map(|(n, _, _)| n.as_str()).collect();
+    for expected in [
+        "clone",
+        "addr",
+        "stats",
+        "ifstats",
+        "media",
+        "wifistatus",
+        "wifiscan",
+        "wifictl",
+    ] {
+        assert!(e1_names.contains(&expected), "ether1 lists {expected}");
+    }
+    assert!(e1.iter().any(|(n, _, mode)| n == "wifistatus" && *mode == 0o444));
+    assert!(e1.iter().any(|(n, _, mode)| n == "wifiscan" && *mode == 0o444));
+    assert!(e1.iter().any(|(n, _, mode)| n == "wifictl" && *mode == 0o222));
+
+    assert_eq!(read_named(&root, b"ether0", b"media").unwrap(), b"wired\n");
+    assert_eq!(read_named(&root, b"ether1", b"media").unwrap(), b"wireless\n");
+
+    for name in [&b"wifistatus"[..], b"wifiscan", b"wifictl"] {
+        let dir = devether::walk(&root, b"ether0").unwrap();
+        assert_eq!(
+            expect_err(devether::walk(&dir, name)),
+            "devether: name not found",
+            "wired ether0 has no {}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    // media is read-only; wifictl is write-only.
+    let dir1 = devether::walk(&root, b"ether1").unwrap();
+    let media = devether::walk(&dir1, b"media").unwrap();
+    assert!(devether::open(&media, OWRITE).is_err());
+    let wifictl = devether::walk(&dir1, b"wifictl").unwrap();
+    assert!(devether::open(&wifictl, OREAD).is_err());
+    let scan = devether::walk(&dir1, b"wifiscan").unwrap();
+    let mut scan_c = devether::open(&scan, OREAD).unwrap();
+    assert_eq!(expect_err(devether::write(&mut scan_c, b"scan\n", 0)), "devether: file is read-only");
+}
+
+#[test]
+fn wifictl_status_connect_disconnect_scan() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_multi_fixtures();
+    reset_wifi_fixtures();
+    let root = devether::attach(b"1").expect("attach ether1");
+
+    // Start from a clean disconnected state through the verb itself.
+    assert_eq!(write_named(&root, b"ether1", b"wifictl", b"disconnect\n").unwrap(), 11);
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifistatus").unwrap(),
+        b"state=disconnected\nessid=\nbssid=\nrssi=0\nchannel=0\nsecurity=open\nlink=down\n".to_vec()
+    );
+    assert!(!netif::link_up_if(1));
+
+    // Connect with an escaped SSID and PSK.
+    *WIFI_CONNECT_RESULT.lock().unwrap() = Some(Ok(WifiLinkInfo {
+        bssid: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        rssi: -42,
+        channel: 6,
+    }));
+    let line = b"connect essid=Cafe%20%25%7F security=wpa2 psk=Caf\xc3\xa9%25pass\n";
+    assert_eq!(write_named(&root, b"ether1", b"wifictl", line).unwrap(), line.len() as u64);
+    let (cap_essid, cap_sec, cap_psk) = WIFI_CONNECT_CAPTURE.lock().unwrap().take().unwrap();
+    assert_eq!(cap_essid, b"Cafe %\x7f".to_vec());
+    assert_eq!(cap_sec, WifiSecurity::Wpa2);
+    assert_eq!(cap_psk, Some("Caf\u{e9}%pass".as_bytes().to_vec()));
+    assert_eq!(*WIFI_CONNECT_OBSERVED_STATE.lock().unwrap(), Some("associating"));
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifistatus").unwrap(),
+        b"state=connected\nessid=Cafe%20%25%7F\nbssid=aa:bb:cc:dd:ee:ff\nrssi=-42\nchannel=6\nsecurity=wpa2\nlink=up\n".to_vec()
+    );
+    assert!(netif::link_up_if(1));
+
+    // Scan while connected: status is scanning inside the driver call,
+    // restored to connected afterwards, dedup/sort applied.
+    let entries = vec![
+        WifiScanEntry {
+            essid: b"Beta".to_vec(),
+            bssid: [2; 6],
+            rssi: -60,
+            channel: 6,
+            security: WifiSecurity::Wpa2,
+        },
+        WifiScanEntry {
+            essid: b"Alpha".to_vec(),
+            bssid: [1; 6],
+            rssi: -40,
+            channel: 1,
+            security: WifiSecurity::Open,
+        },
+        WifiScanEntry {
+            essid: b"Alpha2".to_vec(),
+            bssid: [3; 6],
+            rssi: -40,
+            channel: 11,
+            security: WifiSecurity::Wpa3,
+        },
+        WifiScanEntry {
+            essid: b"Alpha".to_vec(),
+            bssid: [4; 6],
+            rssi: -50,
+            channel: 1,
+            security: WifiSecurity::Wpa2,
+        },
+        WifiScanEntry {
+            essid: b"Beta".to_vec(),
+            bssid: [2; 6],
+            rssi: -30,
+            channel: 6,
+            security: WifiSecurity::Wpa2,
+        },
+        WifiScanEntry {
+            essid: b"Beta".to_vec(),
+            bssid: [2; 6],
+            rssi: -70,
+            channel: 6,
+            security: WifiSecurity::Wpa2,
+        },
+    ];
+    *WIFI_SCAN_RESULT.lock().unwrap() = Some(Ok(entries));
+    assert_eq!(write_named(&root, b"ether1", b"wifictl", b"scan\n").unwrap(), 5);
+    assert_eq!(*WIFI_SCAN_OBSERVED_STATE.lock().unwrap(), Some("scanning"));
+    assert_eq!(netif::wifi_state_for_test(1), Some("connected"));
+    assert!(netif::link_up_if(1));
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifiscan").unwrap(),
+        b"Beta\t02:02:02:02:02:02\t-30\t6\twpa2\t0\n\
+          Alpha\t01:01:01:01:01:01\t-40\t1\topen\t0\n\
+          Alpha2\t03:03:03:03:03:03\t-40\t11\twpa3\t0\n\
+          Alpha\t04:04:04:04:04:04\t-50\t1\twpa2\t0\n"
+            .to_vec()
+    );
+
+    // Connected flag on the current association BSSID.
+    *WIFI_SCAN_RESULT.lock().unwrap() = Some(Ok(vec![WifiScanEntry {
+        essid: b"home net%".to_vec(),
+        bssid: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        rssi: -42,
+        channel: 6,
+        security: WifiSecurity::Wpa2,
+    }]));
+    assert_eq!(write_named(&root, b"ether1", b"wifictl", b"scan\n").unwrap(), 5);
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifiscan").unwrap(),
+        b"home%20net%25\taa:bb:cc:dd:ee:ff\t-42\t6\twpa2\t1\n".to_vec()
+    );
+
+    // Empty scan result is a zero-byte file.
+    *WIFI_SCAN_RESULT.lock().unwrap() = Some(Ok(Vec::new()));
+    write_named(&root, b"ether1", b"wifictl", b"scan\n").unwrap();
+    assert_eq!(read_named(&root, b"ether1", b"wifiscan").unwrap(), Vec::<u8>::new());
+
+    // Disconnect clears essid/bssid and drops link; scan results persist with 0.
+    assert_eq!(write_named(&root, b"ether1", b"wifictl", b"disconnect\n").unwrap(), 11);
+    assert_eq!(WIFI_DISCONNECT_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifistatus").unwrap(),
+        b"state=disconnected\nessid=\nbssid=\nrssi=0\nchannel=0\nsecurity=open\nlink=down\n".to_vec()
+    );
+    assert!(!netif::link_up_if(1));
+
+    // Invalid verbs/arguments and failed connects leave disconnected/down.
+    let bad_cases: &[&[u8]] = &[
+        b"bogus\n",
+        b"scan extra\n",
+        b"disconnect extra\n",
+        b"connect essid=test security=wpa2\n",
+        b"connect essid=test security=wpa2 psk=short\n",
+        b"connect essid=test security=wpa2 psk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\n",
+        b"connect essid=test security=bogus psk=12345678\n",
+        b"connect essid= security=open\n",
+        b"connect essid=bad%2f security=open\n",
+        b"connect essid=bad%41 security=open\n",
+        b"connect security=open\n",
+        b"connect essid=test security=open extra=1\n",
+    ];
+    for case in bad_cases {
+        let err = write_named(&root, b"ether1", b"wifictl", case);
+        assert!(err.is_err(), "expected error for {:?}", String::from_utf8_lossy(case));
+        assert!(!netif::link_up_if(1));
+        assert_eq!(netif::wifi_state_for_test(1), Some("disconnected"));
+    }
+
+    *WIFI_CONNECT_RESULT.lock().unwrap() = Some(Err("assoc failed"));
+    assert_eq!(
+        expect_err(write_named(&root, b"ether1", b"wifictl", b"connect essid=test security=wpa2 psk=12345678\n")),
+        "assoc failed"
+    );
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifistatus").unwrap(),
+        b"state=disconnected\nessid=\nbssid=\nrssi=0\nchannel=0\nsecurity=open\nlink=down\n".to_vec()
+    );
+    assert!(!netif::link_up_if(1));
+
+    // Scan failure restores disconnected.
+    *WIFI_SCAN_RESULT.lock().unwrap() = Some(Err("scan failed"));
+    assert_eq!(
+        expect_err(write_named(&root, b"ether1", b"wifictl", b"scan\n")),
+        "scan failed"
+    );
+    assert_eq!(netif::wifi_state_for_test(1), Some("disconnected"));
+
+    // 64-hex raw PSK and wpa3 path accepted.
+    *WIFI_CONNECT_RESULT.lock().unwrap() =
+        Some(Ok(WifiLinkInfo { bssid: [1, 2, 3, 4, 5, 6], rssi: -50, channel: 3 }));
+    let psk64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut cmd = b"connect essid=raw security=wpa3 psk=".to_vec();
+    cmd.extend_from_slice(psk64);
+    cmd.push(b'\n');
+    assert!(write_named(&root, b"ether1", b"wifictl", &cmd).is_ok());
+    let (_, sec, psk) = WIFI_CONNECT_CAPTURE.lock().unwrap().take().unwrap();
+    assert_eq!(sec, WifiSecurity::Wpa3);
+    assert_eq!(psk, Some(psk64.to_vec()));
+    write_named(&root, b"ether1", b"wifictl", b"disconnect\n").unwrap();
+}
+
+#[test]
+fn per_interface_conversations_stats_and_link_are_isolated() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_multi_fixtures();
+    reset_wifi_fixtures();
+    let root = devether::attach(b"").expect("attach root");
+    let dir1 = devether::walk(&root, b"ether1").expect("ether1 dir");
+    let clone = devether::walk(&dir1, b"clone").expect("ether1 clone");
+    let ctl = devether::open(&clone, ORDWR).expect("ether1 clone open");
+    assert_eq!(netif::ifindex_of(ctl.qid.path), 1);
+    let id = netif::netid(ctl.qid.path);
+    let conv = devether::walk(&dir1, id.to_string().as_bytes()).expect("ether1 conv dir");
+    let ctl2 = devether::walk(&conv, b"ctl").expect("ether1 conv ctl");
+    // Conversation ids are per interface: ether1's conversation allocates
+    // slot 0 without disturbing ether0's stored conversation accounting.
+    assert_eq!(id, 0);
+    assert!(netif::conv_allocated_if(1)[0]);
+    let mut ctl2 = devether::open(&ctl2, ORDWR).expect("ether1 ctl reopen");
+    let mut buf = [0u8; 64];
+    let n = devether::read(&mut ctl2, &mut buf, 0).expect("read ctl") as usize;
+    assert_eq!(&buf[..n], b"          0 ");
+    devether::close(&ctl2);
+    devether::close(&ctl);
+
+    assert_eq!(
+        read_named(&root, b"ether1", b"addr").unwrap(),
+        b"020000000011".to_vec()
+    );
+    devether::on_link_change_if(1, true);
+    assert!(netif::link_up_if(1));
+    let stats = read_named(&root, b"ether1", b"stats").unwrap();
+    assert!(String::from_utf8(stats).unwrap().contains("link: 1\n"));
+    devether::on_link_change_if(1, false);
+    let stats = read_named(&root, b"ether1", b"stats").unwrap();
+    assert!(String::from_utf8(stats).unwrap().contains("link: 0\n"));
+    let ifs = read_named(&root, b"ether1", b"ifstats").unwrap();
+    assert!(String::from_utf8(ifs).unwrap().starts_with("link: 0\n"));
 }
