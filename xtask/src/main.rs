@@ -3132,6 +3132,17 @@ impl TestStep {
             vec![
                 "test".to_string(),
                 "--package".to_string(),
+                "drivers".to_string(),
+                "--lib".to_string(),
+                "--tests".to_string(),
+            ],
+            None,
+        ));
+
+        all_cmd_args.push((
+            vec![
+                "test".to_string(),
+                "--package".to_string(),
                 "crypto".to_string(),
                 "--package".to_string(),
                 "ds".to_string(),
@@ -3300,6 +3311,22 @@ impl ClippyStep {
         if !status.success() {
             return Err("clippy failed".into());
         }
+        {
+            let mut drivers = Command::new(cargo());
+            drivers.arg("clippy");
+            drivers.current_dir(workspace());
+            drivers.arg("--package").arg("drivers").arg("--lib").arg("--tests");
+            if self.profile == Profile::Release {
+                drivers.arg("--release");
+            }
+            if self.verbose {
+                println!("Executing {drivers:?}");
+            }
+            let status = annotated_status(&mut drivers)?;
+            if !status.success() {
+                return Err("clippy failed".into());
+            }
+        }
         if self.arch == Arch::Aarch64 {
             let mut kernel = Command::new(cargo());
             kernel.arg("clippy");
@@ -3415,6 +3442,13 @@ impl CheckStep {
                 "--tests".to_string(),
                 "--benches".to_string(),
             ],
+            vec![
+                "check".to_string(),
+                "--package".to_string(),
+                "drivers".to_string(),
+                "--lib".to_string(),
+                "--tests".to_string(),
+            ],
             // The custom target specs exercise the kernels' no-FP/no-SIMD builds; the
             // built-in aarch64 target permits NEON. Cross-check libraries only, since the
             // tests require host std.
@@ -3504,7 +3538,10 @@ impl CheckStep {
             let mut cmd = Command::new(cargo());
             let applies_features = cmd_args.windows(2).any(|w| {
                 w[0] == "--package"
-                    && matches!(w[1].as_str(), "aarch64" | "riscv64" | "x86_64" | "port")
+                    && matches!(
+                        w[1].as_str(),
+                        "aarch64" | "riscv64" | "x86_64" | "port" | "drivers"
+                    )
             });
             cmd.args(&cmd_args);
             if applies_features {

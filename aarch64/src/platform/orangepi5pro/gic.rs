@@ -2,7 +2,7 @@
 //!
 //! GICD lives at 0xFE60_0000 and the eight 128 KiB redistributor frames at
 //! 0xFE68_0000; ITS0 is at 0xFE64_0000 and is driven through the shared,
-//! non-coherent `port::gicv3_its` core (GIC-600 ITS/LPI tables are marked
+//! non-coherent `drivers::gicv3_its` core (GIC-600 ITS/LPI tables are marked
 //! `dma-noncoherent` in the RK3588 DTs).
 
 #![allow(dead_code)]
@@ -416,7 +416,7 @@ fn icc_sgi1r_el1_write(val: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Non-coherent GIC-600 ITS0 (port::gicv3_its)
+// Non-coherent GIC-600 ITS0 (drivers::gicv3_its)
 // ---------------------------------------------------------------------------
 
 /// ITS table layout inside one 2 MiB contiguous DMA block (512 KiB mapped).
@@ -436,7 +436,7 @@ struct OpiItsDma {
     lpi_table_base: u64,
 }
 
-impl port::gicv3_its::ItsDma for OpiItsDma {
+impl drivers::gicv3_its::ItsDma for OpiItsDma {
     fn cmdq_base(&self) -> u64 {
         self.cmdq_base
     }
@@ -457,7 +457,7 @@ impl port::gicv3_its::ItsDma for OpiItsDma {
     }
 }
 
-type OpiIts = port::gicv3_its::Its<Mmio, OpiItsDma>;
+type OpiIts = drivers::gicv3_its::Its<Mmio, OpiItsDma>;
 
 static ITS: SyncUnsafeCell<Option<OpiIts>> = SyncUnsafeCell::new(None);
 

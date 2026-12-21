@@ -6,15 +6,15 @@ use alloc::vec::Vec;
 
 use port::Result;
 #[cfg(any(test, feature = "drv-bcm-genet"))]
-use port::bcm_genet::{GenetRegs, UMAC_MDIO_CMD};
+use drivers::bcm_genet::{GenetRegs, UMAC_MDIO_CMD};
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
 #[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
-use port::phy_bcm54213::BcmMdio;
+use drivers::phy_bcm54213::BcmMdio;
 #[cfg(any(test, feature = "drv-sdhci"))]
-use port::sdhci::{DmaDirection, SdhciDma, SdhciRegs};
+use drivers::sdhci::{DmaDirection, SdhciDma, SdhciRegs};
 #[cfg(any(test, feature = "drv-xhci"))]
-use port::xhci::{DmaBuf, XhciDma, XhciRegs};
+use drivers::xhci::{DmaBuf, XhciDma, XhciRegs};
 
 use crate::deviceutil::map_device_register;
 use crate::fault::map_kernel_alias;
@@ -47,7 +47,7 @@ impl RegBlockMmio<'_> {
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-pcie"))]
-impl port::bcm2711_pcie::Mmio32 for RegBlockMmio<'_> {
+impl drivers::bcm2711_pcie::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
     }
@@ -58,7 +58,7 @@ impl port::bcm2711_pcie::Mmio32 for RegBlockMmio<'_> {
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-impl port::bcm2711_aux::Mmio32 for RegBlockMmio<'_> {
+impl drivers::bcm2711_aux::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
     }
@@ -69,7 +69,7 @@ impl port::bcm2711_aux::Mmio32 for RegBlockMmio<'_> {
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-bus"))]
-impl port::bcm2711_bus::Mmio32 for RegBlockMmio<'_> {
+impl drivers::bcm2711_bus::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
     }
@@ -80,7 +80,7 @@ impl port::bcm2711_bus::Mmio32 for RegBlockMmio<'_> {
 }
 
 #[cfg(any(test, feature = "drv-dwc2"))]
-impl port::dwc2::Mmio32 for RegBlockMmio<'_> {
+impl drivers::dwc2::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
     }
@@ -91,7 +91,7 @@ impl port::dwc2::Mmio32 for RegBlockMmio<'_> {
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-audio"))]
-impl port::bcm2711_audio::Mmio32 for RegBlockMmio<'_> {
+impl drivers::bcm2711_audio::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
     }
@@ -182,7 +182,7 @@ pub struct GenetMdio<'a> {
 #[cfg(any(test, feature = "drv-bcm-genet"))]
 impl<'a> GenetMdio<'a> {
     pub const fn new(block: &'a RegBlock) -> Self {
-        Self { block, poll_limit: port::bcm_genet::POLL_LIMIT, cycles_per_us: 1500 }
+        Self { block, poll_limit: drivers::bcm_genet::POLL_LIMIT, cycles_per_us: 1500 }
     }
 
     pub const fn with_poll_limit(mut self, poll_limit: usize) -> Self {
@@ -197,16 +197,16 @@ impl<'a> GenetMdio<'a> {
 
     fn wait_idle(&self) -> Result<()> {
         for _ in 0..self.poll_limit {
-            if self.block.read(UMAC_MDIO_CMD) & port::bcm_genet::MDIO_START_BUSY == 0 {
+            if self.block.read(UMAC_MDIO_CMD) & drivers::bcm_genet::MDIO_START_BUSY == 0 {
                 return Ok(());
             }
         }
-        Err(port::bcm_genet::ERR_MDIO_TIMEOUT)
+        Err(drivers::bcm_genet::ERR_MDIO_TIMEOUT)
     }
 
     fn check(phy: u8, reg: u8) -> Result<()> {
         if phy > 0x1F || reg > 0x1F {
-            return Err(port::bcm_genet::ERR_MDIO_RANGE);
+            return Err(drivers::bcm_genet::ERR_MDIO_RANGE);
         }
         Ok(())
     }
@@ -217,27 +217,27 @@ impl BcmMdio for GenetMdio<'_> {
     fn read(&mut self, phy: u8, reg: u8) -> Result<u16> {
         Self::check(phy, reg)?;
         self.wait_idle()?;
-        let cmd = port::bcm_genet::MDIO_READ
-            | (u32::from(phy) << port::bcm_genet::MDIO_PMD_SHIFT)
-            | (u32::from(reg) << port::bcm_genet::MDIO_REG_SHIFT)
-            | port::bcm_genet::MDIO_START_BUSY;
+        let cmd = drivers::bcm_genet::MDIO_READ
+            | (u32::from(phy) << drivers::bcm_genet::MDIO_PMD_SHIFT)
+            | (u32::from(reg) << drivers::bcm_genet::MDIO_REG_SHIFT)
+            | drivers::bcm_genet::MDIO_START_BUSY;
         self.block.write(UMAC_MDIO_CMD, cmd);
         self.wait_idle()?;
         let val = self.block.read(UMAC_MDIO_CMD);
-        if val & port::bcm_genet::MDIO_READ_FAIL != 0 {
-            return Err(port::bcm_genet::ERR_MDIO_READ_FAIL);
+        if val & drivers::bcm_genet::MDIO_READ_FAIL != 0 {
+            return Err(drivers::bcm_genet::ERR_MDIO_READ_FAIL);
         }
-        Ok((val & port::bcm_genet::MDIO_DATA_MASK) as u16)
+        Ok((val & drivers::bcm_genet::MDIO_DATA_MASK) as u16)
     }
 
     fn write(&mut self, phy: u8, reg: u8, val: u16) -> Result<()> {
         Self::check(phy, reg)?;
         self.wait_idle()?;
-        let cmd = port::bcm_genet::MDIO_WRITE
-            | (u32::from(phy) << port::bcm_genet::MDIO_PMD_SHIFT)
-            | (u32::from(reg) << port::bcm_genet::MDIO_REG_SHIFT)
+        let cmd = drivers::bcm_genet::MDIO_WRITE
+            | (u32::from(phy) << drivers::bcm_genet::MDIO_PMD_SHIFT)
+            | (u32::from(reg) << drivers::bcm_genet::MDIO_REG_SHIFT)
             | u32::from(val)
-            | port::bcm_genet::MDIO_START_BUSY;
+            | drivers::bcm_genet::MDIO_START_BUSY;
         self.block.write(UMAC_MDIO_CMD, cmd);
         self.wait_idle()
     }
@@ -250,7 +250,7 @@ impl BcmMdio for GenetMdio<'_> {
 #[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
 pub fn init_phy(regs: &RegBlock) -> Result<u32> {
     let mut mdio = GenetMdio::new(regs);
-    port::phy_bcm54213::init_bcm54213(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
+    drivers::phy_bcm54213::init_bcm54213(&mut mdio, drivers::phy_bcm54213::PHY_ADDR_BCM54213)
 }
 
 #[derive(Clone, Copy)]
@@ -385,7 +385,7 @@ impl PiDma {
 }
 
 #[cfg(any(test, feature = "drv-bcm-genet"))]
-impl port::bcm_genet::GenetDma for PiDma {
+impl drivers::bcm_genet::GenetDma for PiDma {
     fn alloc_frame(&self, len: usize) -> Result<u64> {
         Ok(self.alloc_store(len.max(1), 4)?.phys)
     }
@@ -495,103 +495,103 @@ impl SdhciDma for PiDma {
 pub fn genet<'a>(
     regs: &'a RegBlockMmio<'a>,
     dma: &'a PiDma,
-) -> port::bcm_genet::Genet<'a, RegBlockMmio<'a>, PiDma> {
-    port::bcm_genet::Genet::new(regs, dma)
+) -> drivers::bcm_genet::Genet<'a, RegBlockMmio<'a>, PiDma> {
+    drivers::bcm_genet::Genet::new(regs, dma)
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-pcie"))]
 pub fn pcie<'a>(
     regs: &'a RegBlockMmio<'a>,
-) -> port::bcm2711_pcie::Bcm2711Pcie<'a, RegBlockMmio<'a>> {
-    port::bcm2711_pcie::Bcm2711Pcie::new(regs)
+) -> drivers::bcm2711_pcie::Bcm2711Pcie<'a, RegBlockMmio<'a>> {
+    drivers::bcm2711_pcie::Bcm2711Pcie::new(regs)
 }
 
 #[cfg(any(test, feature = "drv-xhci"))]
-pub fn xhci_caps(regs: &RegBlockMmio<'_>) -> port::xhci::Caps {
-    port::xhci::Caps::probe(regs)
+pub fn xhci_caps(regs: &RegBlockMmio<'_>) -> drivers::xhci::Caps {
+    drivers::xhci::Caps::probe(regs)
 }
 
 #[cfg(any(test, feature = "drv-sdhci"))]
-pub fn sdhci_caps(regs: &RegBlockMmio<'_>) -> port::sdhci::SdhciCaps {
-    port::sdhci::Sdhci::new(regs).capabilities()
+pub fn sdhci_caps(regs: &RegBlockMmio<'_>) -> drivers::sdhci::SdhciCaps {
+    drivers::sdhci::Sdhci::new(regs).capabilities()
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-pub fn gpio<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_aux::Gpio<RegBlockMmio<'a>> {
-    port::bcm2711_aux::Gpio::new(*regs)
+pub fn gpio<'a>(regs: &'a RegBlockMmio<'a>) -> drivers::bcm2711_aux::Gpio<RegBlockMmio<'a>> {
+    drivers::bcm2711_aux::Gpio::new(*regs)
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-pub fn rng200<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_aux::Rng200<RegBlockMmio<'a>> {
-    port::bcm2711_aux::Rng200::new(*regs)
+pub fn rng200<'a>(regs: &'a RegBlockMmio<'a>) -> drivers::bcm2711_aux::Rng200<RegBlockMmio<'a>> {
+    drivers::bcm2711_aux::Rng200::new(*regs)
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 pub fn pm_watchdog<'a>(
     regs: &'a RegBlockMmio<'a>,
-) -> port::bcm2711_aux::PmWatchdog<RegBlockMmio<'a>> {
-    port::bcm2711_aux::PmWatchdog::new(*regs)
+) -> drivers::bcm2711_aux::PmWatchdog<RegBlockMmio<'a>> {
+    drivers::bcm2711_aux::PmWatchdog::new(*regs)
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-bus"))]
-pub fn bsc<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_bus::Bsc<RegBlockMmio<'a>> {
-    port::bcm2711_bus::Bsc::new(*regs)
+pub fn bsc<'a>(regs: &'a RegBlockMmio<'a>) -> drivers::bcm2711_bus::Bsc<RegBlockMmio<'a>> {
+    drivers::bcm2711_bus::Bsc::new(*regs)
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-bus"))]
-pub fn spi<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_bus::Spi<RegBlockMmio<'a>> {
-    port::bcm2711_bus::Spi::new(*regs)
+pub fn spi<'a>(regs: &'a RegBlockMmio<'a>) -> drivers::bcm2711_bus::Spi<RegBlockMmio<'a>> {
+    drivers::bcm2711_bus::Spi::new(*regs)
 }
 
 #[cfg(any(test, feature = "drv-dwc2"))]
-pub fn dwc2<'a>(regs: &'a RegBlockMmio<'a>) -> port::dwc2::Dwc2<'a, RegBlockMmio<'a>> {
-    port::dwc2::Dwc2::new(regs)
+pub fn dwc2<'a>(regs: &'a RegBlockMmio<'a>) -> drivers::dwc2::Dwc2<'a, RegBlockMmio<'a>> {
+    drivers::dwc2::Dwc2::new(regs)
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-audio"))]
 pub fn pwm_audio<'a>(
     regs: &'a RegBlockMmio<'a>,
-) -> port::bcm2711_audio::PwmAudio<RegBlockMmio<'a>> {
-    port::bcm2711_audio::PwmAudio::new(*regs)
+) -> drivers::bcm2711_audio::PwmAudio<RegBlockMmio<'a>> {
+    drivers::bcm2711_audio::PwmAudio::new(*regs)
 }
 
 #[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
 pub fn disable_eee(regs: &RegBlock) -> Result<()> {
     let mut mdio = GenetMdio::new(regs);
-    port::phy_bcm54213::disable_eee(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
+    drivers::phy_bcm54213::disable_eee(&mut mdio, drivers::phy_bcm54213::PHY_ADDR_BCM54213)
 }
 
 /// SDIO bus adapter over the SDHCI controller (PIO path): EMMC1's
 /// BCM43455 WiFi uses byte/block CMD52/CMD53 transfers.
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 pub struct WifiSdioBus<'a> {
-    host: port::sdhci::Sdhci<'a, RegBlockMmio<'a>, port::sdhci::NoDma>,
+    host: drivers::sdhci::Sdhci<'a, RegBlockMmio<'a>, drivers::sdhci::NoDma>,
 }
 
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 impl<'a> WifiSdioBus<'a> {
     pub fn new(regs: &'a RegBlockMmio<'a>) -> Self {
-        Self { host: port::sdhci::Sdhci::new(regs) }
+        Self { host: drivers::sdhci::Sdhci::new(regs) }
     }
 
-    pub fn host(&self) -> &port::sdhci::Sdhci<'a, RegBlockMmio<'a>, port::sdhci::NoDma> {
+    pub fn host(&self) -> &drivers::sdhci::Sdhci<'a, RegBlockMmio<'a>, drivers::sdhci::NoDma> {
         &self.host
     }
 }
 
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
-impl port::brcmfmac::SdioBus for WifiSdioBus<'_> {
+impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
     fn cmd52_read(&mut self, func: u8, addr: u32) -> Result<u8> {
         self.host.sdio_read_byte(func, addr)
     }
 
     fn cmd52_write(&mut self, func: u8, addr: u32, val: u8) -> Result<()> {
         let _ = self.host.sdio_write_byte(func, addr, val)?;
-        if func == port::brcmfmac::SDIO_FUNC0
-            && addr == port::brcmfmac::CCCR_BUS_IF_CTRL
-            && val & port::brcmfmac::BUS_IF_CTRL_4BIT != 0
+        if func == drivers::brcmfmac::SDIO_FUNC0
+            && addr == drivers::brcmfmac::CCCR_BUS_IF_CTRL
+            && val & drivers::brcmfmac::BUS_IF_CTRL_4BIT != 0
         {
-            self.host.set_bus_width(port::sdhci::BusWidth::Bits4)?;
+            self.host.set_bus_width(drivers::sdhci::BusWidth::Bits4)?;
         }
         Ok(())
     }
@@ -608,7 +608,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus<'_> {
             return Ok(());
         }
         if block_mode {
-            let req = port::sdhci::SdioRwExtended {
+            let req = drivers::sdhci::SdioRwExtended {
                 write: false,
                 func,
                 addr,
@@ -622,7 +622,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus<'_> {
         while done < buf.len() {
             let n = (buf.len() - done).min(512);
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
-            let req = port::sdhci::SdioRwExtended {
+            let req = drivers::sdhci::SdioRwExtended {
                 write: false,
                 func,
                 addr: chunk_addr,
@@ -656,7 +656,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus<'_> {
             }
             scratch[..n].copy_from_slice(&data[done..done + n]);
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
-            let req = port::sdhci::SdioRwExtended {
+            let req = drivers::sdhci::SdioRwExtended {
                 write: true,
                 func,
                 addr: chunk_addr,

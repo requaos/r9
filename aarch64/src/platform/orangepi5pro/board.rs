@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(test, feature = "drv-rk3588-soc", feature = "drv-nvme"))]
 use port::Result;
-use port::driver_registry::{
+use drivers::driver_registry::{
     FdtDriver, PciDevice, PciDriver, PciMatch, ProbePriority, probe_fdt_table_cmdline,
     probe_pci_table_cmdline,
 };
@@ -65,7 +65,7 @@ use port::devsd::{
         feature = "drv-rk3588-soc"
     )
 ))]
-use port::dw_mshc::{
+use drivers::dw_mshc::{
     BusConfig as MshcBusConfig, BusWidth as MshcBusWidth, ResponseType as MshcResponseType,
 };
 #[cfg(any(
@@ -76,7 +76,7 @@ use port::dw_mshc::{
         feature = "drv-rk3588-soc"
     )
 ))]
-use port::dwc_pcie::{
+use drivers::dwc_pcie::{
     self, AtuType, BarAllocator, LinkSpeed, OutboundRegion, RcConfig, PCI_BAR0_OFF,
 };
 #[cfg(any(
@@ -87,11 +87,11 @@ use port::dwc_pcie::{
         feature = "drv-rk3588-soc"
     )
 ))]
-use port::nvme::{DsmRange, NvmeController, NvmeDma as _};
+use drivers::nvme::{DsmRange, NvmeController, NvmeDma as _};
 #[cfg(any(test, feature = "drv-rk3588-aux"))]
-use port::rk3588_aux::{DwWdt, RkTrng};
+use drivers::rk3588_aux::{DwWdt, RkTrng};
 #[cfg(any(test, feature = "drv-rk3588-soc"))]
-use port::rk3588_soc::{GpioPin, GpioV2, gpio_bank_base};
+use drivers::rk3588_soc::{GpioPin, GpioV2, gpio_bank_base};
 #[cfg(any(
     test,
     all(
@@ -100,11 +100,11 @@ use port::rk3588_soc::{GpioPin, GpioV2, gpio_bank_base};
         feature = "drv-rk3588-soc"
     )
 ))]
-use port::rk3588_soc::{CombPhy, PcieApb};
+use drivers::rk3588_soc::{CombPhy, PcieApb};
 #[cfg(any(test, feature = "drv-sdhci"))]
-use port::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
+use drivers::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
 #[cfg(any(test, feature = "drv-usb-hid"))]
-use port::usb_hid::{MouseSample, XhciHidHost};
+use drivers::usb_hid::{MouseSample, XhciHidHost};
 
 #[cfg(any(
     test,
@@ -394,7 +394,7 @@ impl OpiNvmeDma {
         feature = "drv-rk3588-soc"
     )
 ))]
-impl port::nvme::NvmeDma for OpiNvmeDma {
+impl drivers::nvme::NvmeDma for OpiNvmeDma {
     fn admin_sq_phys(&self) -> u64 {
         self.phys(NVME_ADMIN_SQ_OFF)
     }
@@ -1123,19 +1123,19 @@ pub fn init_sdio_wifi_prep(dt: &DeviceTree) {
         println!("orangepi5pro: ap6256: CMD7 failed: {e}");
         return;
     }
-    let cccr = port::brcmfmac::SdioBus::cmd52_read(&mut bus, port::brcmfmac::SDIO_FUNC0, 0x00)
+    let cccr = drivers::brcmfmac::SdioBus::cmd52_read(&mut bus, drivers::brcmfmac::SDIO_FUNC0, 0x00)
         .unwrap_or(0);
-    let _ = port::brcmfmac::SdioBus::cmd52_write(
+    let _ = drivers::brcmfmac::SdioBus::cmd52_write(
         &mut bus,
-        port::brcmfmac::SDIO_FUNC0,
-        port::brcmfmac::CCCR_IOEX,
-        port::brcmfmac::IOEX_FUNC1,
+        drivers::brcmfmac::SDIO_FUNC0,
+        drivers::brcmfmac::CCCR_IOEX,
+        drivers::brcmfmac::IOEX_FUNC1,
     );
-    let _ = port::brcmfmac::SdioBus::cmd52_write(
+    let _ = drivers::brcmfmac::SdioBus::cmd52_write(
         &mut bus,
-        port::brcmfmac::SDIO_FUNC0,
-        port::brcmfmac::CCCR_BUS_IF_CTRL,
-        port::brcmfmac::BUS_IF_CTRL_4BIT,
+        drivers::brcmfmac::SDIO_FUNC0,
+        drivers::brcmfmac::CCCR_BUS_IF_CTRL,
+        drivers::brcmfmac::BUS_IF_CTRL_4BIT,
     );
     println!(
         "orangepi5pro: ap6256: SDIO host ready rca={rca:#x} cccr_rev={cccr:#x} (brcmfmac firmware boot is Tier 2; LPO from HYM8563 CLKOUT)"
@@ -1221,7 +1221,7 @@ fn init_xhci(dt: &DeviceTree) {
             return;
         }
     };
-    let caps = port::xhci::Caps::probe(&mmio);
+    let caps = drivers::xhci::Caps::probe(&mmio);
     println!(
         "orangepi5pro: xhci @ {XHCI_BASE:#x} v{:#x} slots={} ports={}",
         caps.hci_version, caps.max_slots, caps.max_ports
@@ -1248,17 +1248,17 @@ fn init_xhci(dt: &DeviceTree) {
 // WAVE2-HOOKUP stubs (Track 1 owns these drivers)
 // ---------------------------------------------------------------------------
 
-/// WAVE2-HOOKUP: Track 1 owns `port::yt6801` (Motorcomm YT6801 on
+/// WAVE2-HOOKUP: Track 1 owns `drivers::yt6801` (Motorcomm YT6801 on
 /// pcie2x1l2 @ 0xFE19_0000, combphy0_ps @ 0xFEE0_0000, GPIO3_B7 power and
 /// GPIO3_D1 PERST#).  Track 2 keeps this stub so the platform compiles and
-/// boots independently; replace with the real `port::yt6801` bind into
+/// boots independently; replace with the real `drivers::yt6801` bind into
 /// `port::devether` once Track 1 exports the driver.
 fn init_yt6801_stub() {
     println!("orangepi5pro: yt6801 pcie2x1l2 deferred to Track 1 (WAVE2-HOOKUP)");
 }
 
-/// WAVE2-HOOKUP: Track 1 owns `port::simplefb` (`#i` devdraw).  Replace this
-/// stub with `port::simplefb::find_fdt_node` / `SimpleFbConfig` scanout
+/// WAVE2-HOOKUP: Track 1 owns `drivers::simplefb` (`#i` devdraw).  Replace this
+/// stub with `drivers::simplefb::find_fdt_node` / `SimpleFbConfig` scanout
 /// publication once Track 1 lands the driver.
 fn init_simplefb_stub(dt: &DeviceTree) {
     let has_node = dt.find_compatible("simple-framebuffer").next().is_some();

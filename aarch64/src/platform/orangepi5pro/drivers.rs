@@ -362,10 +362,10 @@ impl OpiDma {
 }
 
 #[cfg(any(test, feature = "drv-xhci"))]
-impl port::xhci::XhciDma for OpiDma {
-    fn alloc(&mut self, size: usize, _align: usize) -> Result<port::xhci::DmaBuf> {
+impl drivers::xhci::XhciDma for OpiDma {
+    fn alloc(&mut self, size: usize, _align: usize) -> Result<drivers::xhci::DmaBuf> {
         let alloc = self.alloc_store(size.max(1))?;
-        Ok(port::xhci::DmaBuf { phys: alloc.phys, id: alloc.id, len: size })
+        Ok(drivers::xhci::DmaBuf { phys: alloc.phys, id: alloc.id, len: size })
     }
 
     fn write32(&mut self, id: usize, offset: usize, val: u32) {
@@ -410,8 +410,8 @@ impl port::xhci::XhciDma for OpiDma {
 }
 
 #[cfg(any(test, feature = "drv-sdhci"))]
-impl port::sdhci::SdhciDma for OpiDma {
-    fn prepare_dma(&self, buf: &[u8], _dir: port::sdhci::DmaDirection) -> Result<u64> {
+impl drivers::sdhci::SdhciDma for OpiDma {
+    fn prepare_dma(&self, buf: &[u8], _dir: drivers::sdhci::DmaDirection) -> Result<u64> {
         let alloc = self.alloc_store(buf.len().max(1))?;
         Ok(alloc.phys)
     }
@@ -420,12 +420,12 @@ impl port::sdhci::SdhciDma for OpiDma {
         &self,
         buf: &mut [u8],
         dma_addr: u64,
-        dir: port::sdhci::DmaDirection,
+        dir: drivers::sdhci::DmaDirection,
     ) {
         let Ok(alloc) = self.find_range(dma_addr, buf.len()) else {
             return;
         };
-        if matches!(dir, port::sdhci::DmaDirection::ToCard) {
+        if matches!(dir, drivers::sdhci::DmaDirection::ToCard) {
             self.copy_in(alloc.va, buf);
         }
         cache_clean_invalidate_range(alloc.va, buf.len());
@@ -435,13 +435,13 @@ impl port::sdhci::SdhciDma for OpiDma {
         &self,
         buf: &mut [u8],
         dma_addr: u64,
-        dir: port::sdhci::DmaDirection,
+        dir: drivers::sdhci::DmaDirection,
     ) {
         let Ok(alloc) = self.find_range(dma_addr, buf.len()) else {
             return;
         };
         cache_clean_invalidate_range(alloc.va, buf.len());
-        if matches!(dir, port::sdhci::DmaDirection::FromCard) {
+        if matches!(dir, drivers::sdhci::DmaDirection::FromCard) {
             self.copy_out(alloc.va, buf);
         }
     }
@@ -452,7 +452,7 @@ impl port::sdhci::SdhciDma for OpiDma {
 // ---------------------------------------------------------------------------
 
 #[cfg(any(test, feature = "drv-rk3588-soc"))]
-impl port::rk3588_soc::Mmio32 for Mmio {
+impl drivers::rk3588_soc::Mmio32 for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -462,7 +462,7 @@ impl port::rk3588_soc::Mmio32 for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-rk3588-aux"))]
-impl port::rk3588_aux::Mmio32 for Mmio {
+impl drivers::rk3588_aux::Mmio32 for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -472,7 +472,7 @@ impl port::rk3588_aux::Mmio32 for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-dwmac4"))]
-impl port::dwmac4::DwmacRegs for Mmio {
+impl drivers::dwmac4::DwmacRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -482,7 +482,7 @@ impl port::dwmac4::DwmacRegs for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-uart16550"))]
-impl port::uart16550::UartIo for Mmio {
+impl drivers::uart16550::UartIo for Mmio {
     fn read_reg(&self, reg_index: usize) -> u32 {
         Mmio::read32(self, reg_index << 2)
     }
@@ -492,7 +492,7 @@ impl port::uart16550::UartIo for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-dwc-pcie"))]
-impl port::dwc_pcie::DwcDbi for Mmio {
+impl drivers::dwc_pcie::DwcDbi for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -502,7 +502,7 @@ impl port::dwc_pcie::DwcDbi for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-dwc-pcie"))]
-impl port::dwc_pcie::DwcAtu for Mmio {
+impl drivers::dwc_pcie::DwcAtu for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -512,7 +512,7 @@ impl port::dwc_pcie::DwcAtu for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-dwc-pcie"))]
-impl port::dwc_pcie::DwcCfgWindow for Mmio {
+impl drivers::dwc_pcie::DwcCfgWindow for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -522,7 +522,7 @@ impl port::dwc_pcie::DwcCfgWindow for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-nvme"))]
-impl port::nvme::NvmeRegs for Mmio {
+impl drivers::nvme::NvmeRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -538,7 +538,7 @@ impl port::nvme::NvmeRegs for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-gicv3-its"))]
-impl port::gicv3_its::ItsRegs for Mmio {
+impl drivers::gicv3_its::ItsRegs for Mmio {
     fn read32(&self, offset: usize) -> u32 {
         Mmio::read32(self, offset)
     }
@@ -554,7 +554,7 @@ impl port::gicv3_its::ItsRegs for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-dw-mshc"))]
-impl port::dw_mshc::DwMshcRegs for Mmio {
+impl drivers::dw_mshc::DwMshcRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
     }
@@ -564,7 +564,7 @@ impl port::dw_mshc::DwMshcRegs for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-sdhci"))]
-impl port::sdhci::SdhciRegs for Mmio {
+impl drivers::sdhci::SdhciRegs for Mmio {
     fn read8(&self, off: usize) -> u8 {
         Mmio::read8(self, off)
     }
@@ -586,7 +586,7 @@ impl port::sdhci::SdhciRegs for Mmio {
 }
 
 #[cfg(any(test, feature = "drv-xhci"))]
-impl port::xhci::XhciRegs for Mmio {
+impl drivers::xhci::XhciRegs for Mmio {
     fn read8(&self, off: usize) -> u8 {
         Mmio::read8(self, off)
     }
@@ -616,11 +616,11 @@ impl port::xhci::XhciRegs for Mmio {
 pub struct NoDwDma;
 
 #[cfg(any(test, feature = "drv-dw-mshc"))]
-impl port::dw_mshc::DwMshcDma for NoDwDma {
-    fn read_desc(&self, _phys: u64) -> port::dw_mshc::IdmacDesc {
-        port::dw_mshc::IdmacDesc::default()
+impl drivers::dw_mshc::DwMshcDma for NoDwDma {
+    fn read_desc(&self, _phys: u64) -> drivers::dw_mshc::IdmacDesc {
+        drivers::dw_mshc::IdmacDesc::default()
     }
-    fn write_desc(&mut self, _phys: u64, _desc: port::dw_mshc::IdmacDesc) {}
+    fn write_desc(&mut self, _phys: u64, _desc: drivers::dw_mshc::IdmacDesc) {}
     fn sync_for_device(&self, _phys: u64, _len: usize) {}
     fn sync_for_cpu(&self, _phys: u64, _len: usize) {}
 }
@@ -628,38 +628,38 @@ impl port::dw_mshc::DwMshcDma for NoDwDma {
 /// SDIO bus adapter over the RK3588 `dw-mshc` SDIO controller (PIO path).
 #[cfg(any(test, feature = "drv-dw-mshc"))]
 pub struct WifiSdioBus {
-    host: port::dw_mshc::DwMshc<Mmio, NoDwDma>,
+    host: drivers::dw_mshc::DwMshc<Mmio, NoDwDma>,
 }
 
 #[cfg(any(test, feature = "drv-dw-mshc"))]
 impl WifiSdioBus {
     pub fn new(regs: Mmio) -> Self {
-        Self { host: port::dw_mshc::DwMshc::new(regs, NoDwDma) }
+        Self { host: drivers::dw_mshc::DwMshc::new(regs, NoDwDma) }
     }
 
-    pub fn host(&self) -> &port::dw_mshc::DwMshc<Mmio, NoDwDma> {
+    pub fn host(&self) -> &drivers::dw_mshc::DwMshc<Mmio, NoDwDma> {
         &self.host
     }
 
-    pub fn host_mut(&mut self) -> &mut port::dw_mshc::DwMshc<Mmio, NoDwDma> {
+    pub fn host_mut(&mut self) -> &mut drivers::dw_mshc::DwMshc<Mmio, NoDwDma> {
         &mut self.host
     }
 }
 
 #[cfg(any(test, all(feature = "drv-dw-mshc", feature = "drv-brcmfmac")))]
-impl port::brcmfmac::SdioBus for WifiSdioBus {
+impl drivers::brcmfmac::SdioBus for WifiSdioBus {
     fn cmd52_read(&mut self, func: u8, addr: u32) -> Result<u8> {
         let resp = self.host.sdio_cmd52(false, func, false, addr, 0)?;
-        Ok(port::dw_mshc::sdio_r5_data(resp))
+        Ok(drivers::dw_mshc::sdio_r5_data(resp))
     }
 
     fn cmd52_write(&mut self, func: u8, addr: u32, val: u8) -> Result<()> {
         let _ = self.host.sdio_cmd52(true, func, false, addr, val)?;
-        if func == port::brcmfmac::SDIO_FUNC0
-            && addr == port::brcmfmac::CCCR_BUS_IF_CTRL
-            && val & port::brcmfmac::BUS_IF_CTRL_4BIT != 0
+        if func == drivers::brcmfmac::SDIO_FUNC0
+            && addr == drivers::brcmfmac::CCCR_BUS_IF_CTRL
+            && val & drivers::brcmfmac::BUS_IF_CTRL_4BIT != 0
         {
-            self.host.set_bus_width(port::dw_mshc::BusWidth::Bit4);
+            self.host.set_bus_width(drivers::dw_mshc::BusWidth::Bit4);
         }
         Ok(())
     }
@@ -681,7 +681,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus {
             }
             let mut done = 0usize;
             while done < buf.len() {
-                let req = port::dw_mshc::SdioCmd53 {
+                let req = drivers::dw_mshc::SdioCmd53 {
                     write: false,
                     func,
                     block_mode: true,
@@ -699,7 +699,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus {
         while done < buf.len() {
             let n = (buf.len() - done).min(512);
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
-            let req = port::dw_mshc::SdioCmd53 {
+            let req = drivers::dw_mshc::SdioCmd53 {
                 write: false,
                 func,
                 block_mode: false,
@@ -733,7 +733,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus {
             let mut done = 0usize;
             while done < data.len() {
                 scratch.copy_from_slice(&data[done..done + 512]);
-                let req = port::dw_mshc::SdioCmd53 {
+                let req = drivers::dw_mshc::SdioCmd53 {
                     write: true,
                     func,
                     block_mode: true,
@@ -752,7 +752,7 @@ impl port::brcmfmac::SdioBus for WifiSdioBus {
             let n = (data.len() - done).min(512);
             scratch[..n].copy_from_slice(&data[done..done + n]);
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
-            let req = port::dw_mshc::SdioCmd53 {
+            let req = drivers::dw_mshc::SdioCmd53 {
                 write: true,
                 func,
                 block_mode: false,

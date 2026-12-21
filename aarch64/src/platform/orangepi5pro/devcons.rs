@@ -1,6 +1,6 @@
 //! Orange Pi 5 Pro console and entropy hooks.
 //!
-//! Console: `uart2@0xFEB5_0000` driven by `port::uart16550`
+//! Console: `uart2@0xFEB5_0000` driven by `drivers::uart16550`
 //! (`DesignWareApb`, 1.5 Mbps).  Entropy: RK3588 TRNG via `board::rng_fill`
 //! with the DTB `/chosen/rng-seed` and generic-timer jitter fallbacks.
 

@@ -23,7 +23,7 @@ use core::cell::SyncUnsafeCell;
 
 use port::Result;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-use port::bcm2711_aux::{
+use drivers::bcm2711_aux::{
     BCM2711_RNG_BASE, FbInfo, Rng200, build_framebuffer_request, parse_framebuffer_response,
 };
 #[cfg(any(
@@ -35,7 +35,7 @@ use port::bcm2711_aux::{
         feature = "drv-usb-hid"
     )
 ))]
-use port::bcm2711_aux::build_notify_xhci_reset;
+use drivers::bcm2711_aux::build_notify_xhci_reset;
 #[cfg(any(
     test,
     all(
@@ -45,10 +45,10 @@ use port::bcm2711_aux::build_notify_xhci_reset;
         feature = "drv-usb-hid"
     )
 ))]
-use port::bcm2711_pcie::OUTBOUND_CPU_BASE;
+use drivers::bcm2711_pcie::OUTBOUND_CPU_BASE;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use port::devdraw::{Framebuffer2D, Rect};
-use port::driver_registry::{
+use drivers::driver_registry::{
     FdtDriver, PciDevice, PciDriver, ProbePriority, probe_fdt_table_cmdline,
     probe_pci_table_cmdline,
 };
@@ -74,10 +74,10 @@ use port::mem::PhysRange;
 #[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
 use port::smp::LockRank;
 #[cfg(any(test, feature = "drv-usb-hid"))]
-use port::usb_hid::{MouseSample, XhciHidHost};
+use drivers::usb_hid::{MouseSample, XhciHidHost};
 
 #[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
-use port::bcm_genet::{
+use drivers::bcm_genet::{
     GENET_BASE, Genet, INTRL2_0_RXDMA_DONE, INTRL2_0_TXDMA_DONE, Speed as GenetSpeed,
 };
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
@@ -100,9 +100,9 @@ use port::devether::{WifiDriverOps, WifiLinkInfo, WifiScanEntry, WifiSecurity};
     any(test, feature = "drv-bcm-genet"),
     any(test, feature = "drv-phy-bcm54213")
 ))]
-use port::phy_bcm54213::{LinkSpeed, PHY_ADDR_BCM54213, read_link_state};
+use drivers::phy_bcm54213::{LinkSpeed, PHY_ADDR_BCM54213, read_link_state};
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
-use port::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
+use drivers::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
 #[cfg(all(
     dev_ether,
     dev_sd,
@@ -110,7 +110,7 @@ use port::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-use port::brcmfmac::Brcmf;
+use drivers::brcmfmac::Brcmf;
 #[cfg(all(
     dev_ether,
     dev_sd,
@@ -1324,7 +1324,7 @@ fn init_wifi(dt: &DeviceTree) {
     let mut ready = false;
     for _ in 0..1000 {
         if let Ok(ocr) = host.sdio_send_op_cond(false) {
-            if ocr & port::sdhci::OCR_BUSY != 0 {
+            if ocr & drivers::sdhci::OCR_BUSY != 0 {
                 ready = true;
                 break;
             }
@@ -1458,7 +1458,7 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
         return;
     };
     let mmio = RegBlockMmio::new(&block);
-    let rc = port::bcm2711_pcie::Bcm2711Pcie::new(&mmio);
+    let rc = drivers::bcm2711_pcie::Bcm2711Pcie::new(&mmio);
     let mut mbox_buf = [0u32; 8];
     if let Ok(n) = build_notify_xhci_reset(&mut mbox_buf) {
         let _ = mailbox::raw_property_call(&mut mbox_buf[..n]);
@@ -1469,7 +1469,7 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
                 let leaked_block: &'static RegBlock = Box::leak(Box::new(xblock));
                 let xmmio: &'static RegBlockMmio<'static> =
                     Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
-                let caps = port::xhci::Caps::probe(xmmio);
+                let caps = drivers::xhci::Caps::probe(xmmio);
                 println!(
                     "raspi4b: pcie vl805 {:04x}:{:04x} xhci v{:#x} slots={} ports={}",
                     vl.vendor_id, vl.device_id, caps.hci_version, caps.max_slots, caps.max_ports
@@ -1616,7 +1616,7 @@ const PCI_DRIVERS: &[PciDriver<BoardCtx, PciDevice>] = &[
     ))]
     PciDriver {
         name: "xhci",
-        matcher: port::driver_registry::PciMatch {
+        matcher: drivers::driver_registry::PciMatch {
             vendor: Some(0x1106),
             device: Some(0x3483),
             class: None,

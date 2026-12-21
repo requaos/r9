@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use port::fdt::DeviceTree;
-use port::rk3588_aux::{RkI2c, HYM8563_ADDR, HYM8563_REG_CTRL2, hym8563_read_time};
+use drivers::rk3588_aux::{RkI2c, HYM8563_ADDR, HYM8563_REG_CTRL2, hym8563_read_time};
 #[cfg(dev_exec)]
 use port::tod::Adjust;
 use port::tod::Tod;

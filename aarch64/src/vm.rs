@@ -356,6 +356,7 @@ impl Level {
         }
     }
 
+    #[allow(dead_code)]
     pub fn depth(&self) -> usize {
         match self {
             Level::Level0 => 0,

@@ -36,14 +36,14 @@ use port::smp::LockRank;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use core::ptr::write_volatile;
 #[cfg(dev_ether)]
-use port::virtio::Ring;
+use drivers::virtio::Ring;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
-use port::virtio::{self, CommonCfg, PciCfg, RingMem};
+use drivers::virtio::{self, CommonCfg, PciCfg, RingMem};
 #[cfg(dev_sd)]
-use port::virtio::{BlkQueue, BlkReq, FeatureMask};
+use drivers::virtio::{BlkQueue, BlkReq, FeatureMask};
 
 #[cfg(dev_gpu)]
-use port::virtio::GpuDma;
+use drivers::virtio::GpuDma;
 
 use super::acpi::{Acpi, McfgEntry};
 
@@ -1286,7 +1286,7 @@ impl PciCfg for EcamDev {
 
 /// The CommonCfg seam over the assigned BAR — the
 /// §4.1.3.1 width-matched access discipline (64-bit fields as two
-/// 32-bit halves live inside port::virtio).
+/// 32-bit halves live inside drivers::virtio).
 #[derive(Clone, Copy)]
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 struct Regs {
@@ -1550,7 +1550,7 @@ pub fn bind_virtio_net() {
 /// sum is u64-widened: no 32-bit wrap can admit an out-of-bounds cap.
 /// Pure: host-testable beside the bind path (17-04).
 #[cfg(any(test, dev_ether))]
-fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
+fn check_cap_extents(caps: &drivers::virtio::Caps, bar_size: u64) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < 8 {
         // MAC (offsets 0..5) + the link-status le16 at +6..8 read by the
@@ -1571,9 +1571,9 @@ fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<(
 /// binds call it, so each of these bounds is written once.
 #[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn cap_extents_hold(
-    caps: &port::virtio::Caps,
+    caps: &drivers::virtio::Caps,
     bar_size: u64,
-) -> port::Result<port::virtio::CapTriple> {
+) -> port::Result<drivers::virtio::CapTriple> {
     let device = caps.device.ok_or("virtio: no device config capability")?;
     for t in [caps.common, caps.notify, caps.isr, device] {
         if t.length == 0 {
@@ -2128,7 +2128,7 @@ pub fn virtio_net_irq() {
 
 // ---------------------------------------------------------------------------
 // The virtio-blk bind — the net's bind arc over the
-// one-request transport (port::virtio::BlkQueue).  The capabilities name
+// one-request transport (drivers::virtio::BlkQueue).  The capabilities name
 // the BAR; it is sized and kept where the firmware placed it (or takes the
 // derived window); the §3.1.1 machine runs with virtio-blk's mask
 // (FLUSH|CONFIG_WCE|RO, and VERSION_1); the configuration is read under its
@@ -2164,10 +2164,10 @@ pub struct BlkFacts {
 /// where this kernel keeps what must survive a kill.  Pure: pinned beside
 /// the bind.
 #[cfg(any(test, dev_sd))]
-fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool> {
-    if negotiated.has(port::virtio::VIRTIO_BLK_F_CONFIG_WCE) {
+fn blk_cache_policy(negotiated: &drivers::virtio::FeatureMask) -> port::Result<bool> {
+    if negotiated.has(drivers::virtio::VIRTIO_BLK_F_CONFIG_WCE) {
         Ok(false)
-    } else if negotiated.has(port::virtio::VIRTIO_BLK_F_FLUSH) {
+    } else if negotiated.has(drivers::virtio::VIRTIO_BLK_F_FLUSH) {
         Ok(true)
     } else {
         Err(
@@ -2181,7 +2181,7 @@ fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool
 /// is a le64 (8), and the write-back byte the bind clears sits at offset
 /// 32 (33 with CONFIG_WCE).  Pure: pinned beside the NIC's.
 #[cfg(any(test, dev_sd))]
-fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) -> port::Result<()> {
+fn check_blk_cap_extents(caps: &drivers::virtio::Caps, bar_size: u64, need: u32) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < need {
         return Err(
@@ -2871,7 +2871,7 @@ struct GpuAperture {
 }
 
 #[cfg(dev_gpu)]
-impl port::virtio::Aperture for GpuAperture {
+impl drivers::virtio::Aperture for GpuAperture {
     fn store(&self, offset: usize, bytes: &[u8]) {
         debug_assert!(offset + bytes.len() <= self.len);
         // SAFETY: the bind mapped the whole aperture and the backend
@@ -2927,7 +2927,7 @@ impl GpuDmaPages {
 }
 
 #[cfg(dev_gpu)]
-impl port::virtio::GpuDma for GpuDmaPages {
+impl drivers::virtio::GpuDma for GpuDmaPages {
     fn len(&self) -> usize {
         self.len
     }
@@ -3031,7 +3031,7 @@ fn gpu_resolution_override(_cmdline: &[u8]) -> Option<(u32, u32)> {
 /// backend's.
 #[cfg(dev_gpu)]
 struct DesktopGpu {
-    inner: port::virtio::VirtioGpuBackend<VolatileMem, GpuDmaPages, GpuAperture>,
+    inner: drivers::virtio::VirtioGpuBackend<VolatileMem, GpuDmaPages, GpuAperture>,
     device: Option<Regs>,
     scanout: GpuDmaPages,
     width: u32,
@@ -3061,7 +3061,7 @@ fn gpu_display_event_pending() -> bool {
 #[cfg(dev_gpu)]
 impl DesktopGpu {
     fn new(
-        inner: port::virtio::VirtioGpuBackend<VolatileMem, GpuDmaPages, GpuAperture>,
+        inner: drivers::virtio::VirtioGpuBackend<VolatileMem, GpuDmaPages, GpuAperture>,
         device: Option<Regs>,
         width: u32,
         height: u32,
@@ -3088,7 +3088,7 @@ impl DesktopGpu {
         self.next_resource =
             res.checked_add(2).ok_or("virtio-gpu: scanout resource ids exhausted")?;
         let entries = self.scanout.entries().to_vec();
-        port::virtio::bind_scanout_resource(
+        drivers::virtio::bind_scanout_resource(
             &mut self.inner,
             res,
             VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
@@ -3125,7 +3125,7 @@ impl DesktopGpu {
         let pages = alloc_gpu_pages((width as usize * height as usize * 4).div_ceil(4096))?;
         let scanout = GpuDmaPages::new(pages);
         if let Some(old) = self.resource
-            && let Err(error) = port::virtio::retire_scanout(&mut self.inner, old)
+            && let Err(error) = drivers::virtio::retire_scanout(&mut self.inner, old)
         {
             scanout.free();
             return Err(error);
@@ -3558,14 +3558,14 @@ fn bind_gpu_inner(cmdline: &[u8]) -> port::Result<()> {
         let pa = alloc_ring_page()?;
         request.push((VolatileMem { base: pa as usize }, pa));
     }
-    let queue = port::virtio::GpuQueue::new(
+    let queue = drivers::virtio::GpuQueue::new(
         VolatileMem { base: desc_pa as usize },
         VolatileMem { base: avail_pa as usize },
         VolatileMem { base: used_pa as usize },
         request,
         VolatileMem { base: rsp_pa as usize },
         rsp_pa,
-        port::virtio::GPU_RESPONSE_CAP,
+        drivers::virtio::GPU_RESPONSE_CAP,
         qsize,
     )?;
     virtio::set_queue_addresses(&common, virtio::VIRTIO_GPU_QUEUE_CONTROL, desc_pa, avail_pa, used_pa);
@@ -3590,7 +3590,7 @@ fn bind_gpu_inner(cmdline: &[u8]) -> port::Result<()> {
         let node = LockNode::new();
         *GPU_EVENT_REGS.lock(&node) = Some(event_regs);
     }
-    let mut backend = port::virtio::VirtioGpuBackend::<VolatileMem, GpuDmaPages, GpuAperture>::new(
+    let mut backend = drivers::virtio::VirtioGpuBackend::<VolatileMem, GpuDmaPages, GpuAperture>::new(
         queue,
         VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize },
         notify_off,
@@ -3651,7 +3651,7 @@ fn bring_up_console_queue(
     notify_len: u32,
     nbuf: usize,
     cap: u32,
-) -> port::Result<(port::virtio::ConsoleQueue<VolatileMem>, usize)> {
+) -> port::Result<(drivers::virtio::ConsoleQueue<VolatileMem>, usize)> {
     let qsize = virtio::queue_size(common, queue);
     if qsize == 0 {
         return Err("virtio-console: queue absent (queue_size 0)");
@@ -3669,7 +3669,7 @@ fn bring_up_console_queue(
     if !notify_reachable(notify_off, notify_len) {
         return Err("virtio: notify offset beyond the notify capability (device fault)");
     }
-    let queue_obj = port::virtio::ConsoleQueue::new(
+    let queue_obj = drivers::virtio::ConsoleQueue::new(
         VolatileMem { base: desc_pa as usize },
         VolatileMem { base: avail_pa as usize },
         VolatileMem { base: used_pa as usize },
@@ -3815,8 +3815,8 @@ fn bind_console_inner() -> port::Result<()> {
             virtio::Dir::Rx,
             caps.notify_off_multiplier,
             caps.notify.length,
-            port::virtio::CONSOLE_CONTROL_BUFFERS,
-            port::virtio::CONSOLE_CONTROL_BUF,
+            drivers::virtio::CONSOLE_CONTROL_BUFFERS,
+            drivers::virtio::CONSOLE_CONTROL_BUF,
         )?;
         let (tx, _) = bring_up_console_queue(
             &common,
@@ -3824,8 +3824,8 @@ fn bind_console_inner() -> port::Result<()> {
             virtio::Dir::Tx,
             caps.notify_off_multiplier,
             caps.notify.length,
-            port::virtio::CONSOLE_CONTROL_BUFFERS,
-            port::virtio::CONSOLE_CONTROL_BUF,
+            drivers::virtio::CONSOLE_CONTROL_BUFFERS,
+            drivers::virtio::CONSOLE_CONTROL_BUF,
         )?;
         (Some(rx), Some(tx))
     } else {
@@ -3841,8 +3841,8 @@ fn bind_console_inner() -> port::Result<()> {
             virtio::Dir::Rx,
             caps.notify_off_multiplier,
             caps.notify.length,
-            port::virtio::CONSOLE_PORT_RX_BUFFERS,
-            port::virtio::CONSOLE_PORT_BUF,
+            drivers::virtio::CONSOLE_PORT_RX_BUFFERS,
+            drivers::virtio::CONSOLE_PORT_BUF,
         )?;
         let (tx, _) = bring_up_console_queue(
             &common,
@@ -3850,8 +3850,8 @@ fn bind_console_inner() -> port::Result<()> {
             virtio::Dir::Tx,
             caps.notify_off_multiplier,
             caps.notify.length,
-            port::virtio::CONSOLE_PORT_TX_BUFFERS,
-            port::virtio::CONSOLE_PORT_BUF,
+            drivers::virtio::CONSOLE_PORT_TX_BUFFERS,
+            drivers::virtio::CONSOLE_PORT_BUF,
         )?;
         port_rx.push(rx);
         port_tx.push(tx);
@@ -3859,10 +3859,10 @@ fn bind_console_inner() -> port::Result<()> {
     virtio::set_driver_ok(&common);
 
     let mut queues =
-        port::virtio::ConsoleQueues::new(control_rx, control_tx, port_rx, port_tx, multiport, cols, rows)?;
+        drivers::virtio::ConsoleQueues::new(control_rx, control_tx, port_rx, port_tx, multiport, cols, rows)?;
     let notify = VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize };
     queues.post_initial(&notify)?;
-    let backend = port::virtio::VirtioConsoleBackend::new(queues, notify, neg);
+    let backend = drivers::virtio::VirtioConsoleBackend::new(queues, notify, neg);
     port::devvirtioport::publish_live(alloc::boxed::Box::new(backend), max_ports)?;
     println!(
         "virtio-console: live backend published (#P, {max_ports} ports, multiport {})",
@@ -3889,13 +3889,13 @@ const INPUT_TABLET: usize = 1;
 
 #[cfg(dev_gpu)]
 struct VirtioInputState {
-    queues: port::virtio::InputQueues<VolatileMem>,
+    queues: drivers::virtio::InputQueues<VolatileMem>,
 }
 
 #[cfg(dev_gpu)]
 struct VirtioInput {
     devices: [Option<VirtioInputState>; MAX_INPUT_DEVICES],
-    pump: port::virtio::InputPump,
+    pump: drivers::virtio::InputPump,
 }
 
 #[cfg(dev_gpu)]
@@ -3904,7 +3904,7 @@ static VIRTIO_INPUT: IrqSpinLock<VirtioInput> = IrqSpinLock::new(
     LockRank::InputIrq,
     VirtioInput {
         devices: [const { None }; MAX_INPUT_DEVICES],
-        pump: port::virtio::InputPump::new(),
+        pump: drivers::virtio::InputPump::new(),
     },
 );
 
@@ -4006,13 +4006,13 @@ fn bind_input_inner(disc: &Discovery, g: VirtioInputDiscovery, index: usize) -> 
     let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
     // The role comes from the device's own config space (its EV_BITS):
     // a keyboard or a pointer.
-    let role = caps.device.map_or(port::virtio::InputRole::Unknown, |device| {
+    let role = caps.device.map_or(drivers::virtio::InputRole::Unknown, |device| {
         virtio::input_role(&Regs { base: bar_pa + u64::from(device.offset) })
     });
     let slot = match role {
-        port::virtio::InputRole::Keyboard => INPUT_KEYBOARD,
-        port::virtio::InputRole::Pointer => INPUT_TABLET,
-        port::virtio::InputRole::Unknown => index,
+        drivers::virtio::InputRole::Keyboard => INPUT_KEYBOARD,
+        drivers::virtio::InputRole::Pointer => INPUT_TABLET,
+        drivers::virtio::InputRole::Unknown => index,
     };
     if slot >= MAX_INPUT_DEVICES {
         return Err("virtio-input: no slot for the device's role");
@@ -4041,7 +4041,7 @@ fn bind_input_inner(disc: &Discovery, g: VirtioInputDiscovery, index: usize) -> 
     if !notify_reachable(notify_off, caps.notify.length) {
         return Err("virtio: notify offset beyond the notify capability (device fault)");
     }
-    let event = port::virtio::InputQueue::new(
+    let event = drivers::virtio::InputQueue::new(
         VolatileMem { base: desc_pa as usize },
         VolatileMem { base: avail_pa as usize },
         VolatileMem { base: used_pa as usize },
@@ -4057,7 +4057,7 @@ fn bind_input_inner(disc: &Discovery, g: VirtioInputDiscovery, index: usize) -> 
     virtio::enable_queue(&common, virtio::VIRTIO_INPUT_QUEUE_EVENT);
     virtio::set_driver_ok(&common);
     let notify = VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize };
-    let mut queues = port::virtio::InputQueues::new(event, buffers, notify, notify_off)?;
+    let mut queues = drivers::virtio::InputQueues::new(event, buffers, notify, notify_off)?;
     queues.post_all()?;
     let node = LockNode::new();
     VIRTIO_INPUT.lock(&node).devices[slot] = Some(VirtioInputState { queues });
@@ -4156,7 +4156,7 @@ fn bring_up_sound_queue_rings(
 fn bring_up_sound_control(
     common: &Regs,
     caps: &virtio::Caps,
-) -> port::Result<(port::virtio::SoundControlQueue<VolatileMem>, usize)> {
+) -> port::Result<(drivers::virtio::SoundControlQueue<VolatileMem>, usize)> {
     let (desc_pa, avail_pa, used_pa, qsize, off) =
         bring_up_sound_queue_rings(common, virtio::VIRTIO_SND_QUEUE_CONTROL)?;
     let notify_off = off * caps.notify_off_multiplier as usize;
@@ -4165,16 +4165,16 @@ fn bring_up_sound_control(
     }
     let req_pa = alloc_ring_page()?;
     let rsp_pa = alloc_ring_page()?;
-    let queue = port::virtio::SoundControlQueue::new(
+    let queue = drivers::virtio::SoundControlQueue::new(
         VolatileMem { base: desc_pa as usize },
         VolatileMem { base: avail_pa as usize },
         VolatileMem { base: used_pa as usize },
         VolatileMem { base: req_pa as usize },
         req_pa,
-        port::virtio::SOUND_CONTROL_BUF,
+        drivers::virtio::SOUND_CONTROL_BUF,
         VolatileMem { base: rsp_pa as usize },
         rsp_pa,
-        port::virtio::SOUND_CONTROL_BUF,
+        drivers::virtio::SOUND_CONTROL_BUF,
         qsize,
     )?;
     virtio::set_queue_addresses(common, virtio::VIRTIO_SND_QUEUE_CONTROL, desc_pa, avail_pa, used_pa);
@@ -4186,20 +4186,20 @@ fn bring_up_sound_control(
 fn bring_up_sound_events(
     common: &Regs,
     caps: &virtio::Caps,
-) -> port::Result<port::virtio::SoundEventQueue<VolatileMem>> {
+) -> port::Result<drivers::virtio::SoundEventQueue<VolatileMem>> {
     let (desc_pa, avail_pa, used_pa, qsize, off) =
         bring_up_sound_queue_rings(common, virtio::VIRTIO_SND_QUEUE_EVENT)?;
     let notify_off = off * caps.notify_off_multiplier as usize;
     if !notify_reachable(notify_off, caps.notify.length) {
         return Err("virtio-sound: event notify offset beyond the notify capability");
     }
-    let nbuf = port::virtio::SOUND_EVENT_BUFFERS.min(qsize as usize);
+    let nbuf = drivers::virtio::SOUND_EVENT_BUFFERS.min(qsize as usize);
     let mut buffers = alloc::vec::Vec::with_capacity(nbuf);
     for _ in 0..nbuf {
         let pa = alloc_ring_page()?;
         buffers.push((VolatileMem { base: pa as usize }, pa));
     }
-    let queue = port::virtio::SoundEventQueue::new(
+    let queue = drivers::virtio::SoundEventQueue::new(
         VolatileMem { base: desc_pa as usize },
         VolatileMem { base: avail_pa as usize },
         VolatileMem { base: used_pa as usize },
@@ -4219,14 +4219,14 @@ fn bring_up_sound_pcm(
     caps: &virtio::Caps,
     queue_index: u16,
     dir: virtio::Dir,
-) -> port::Result<(port::virtio::SoundPcmQueue<VolatileMem>, usize)> {
+) -> port::Result<(drivers::virtio::SoundPcmQueue<VolatileMem>, usize)> {
     let (desc_pa, avail_pa, used_pa, qsize, off) =
         bring_up_sound_queue_rings(common, queue_index)?;
     let notify_off = off * caps.notify_off_multiplier as usize;
     if !notify_reachable(notify_off, caps.notify.length) {
         return Err("virtio-sound: PCM notify offset beyond the notify capability");
     }
-    let nslots = port::virtio::SOUND_PCM_BUFFERS.min(qsize as usize / 3);
+    let nslots = drivers::virtio::SOUND_PCM_BUFFERS.min(qsize as usize / 3);
     if nslots == 0 {
         return Err("virtio-sound: PCM queue too small for a three-descriptor slot");
     }
@@ -4235,17 +4235,17 @@ fn bring_up_sound_pcm(
         let xfer_pa = alloc_ring_page()?;
         let data_pa = alloc_ring_page()?;
         let status_pa = alloc_ring_page()?;
-        slots.push(port::virtio::SoundPcmSlot {
+        slots.push(drivers::virtio::SoundPcmSlot {
             xfer: VolatileMem { base: xfer_pa as usize },
             xfer_pa,
             data: VolatileMem { base: data_pa as usize },
             data_pa,
-            data_cap: port::virtio::SOUND_PCM_BUF,
+            data_cap: drivers::virtio::SOUND_PCM_BUF,
             status: VolatileMem { base: status_pa as usize },
             status_pa,
         });
     }
-    let queue = port::virtio::SoundPcmQueue::new(
+    let queue = drivers::virtio::SoundPcmQueue::new(
         VolatileMem { base: desc_pa as usize },
         VolatileMem { base: avail_pa as usize },
         VolatileMem { base: used_pa as usize },
@@ -4386,7 +4386,7 @@ fn bind_sound_inner() -> port::Result<()> {
     let (rx, _) = bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_RX, virtio::Dir::Rx)?;
     virtio::set_driver_ok(&common);
 
-    let mut queues = port::virtio::SoundQueues::new(
+    let mut queues = drivers::virtio::SoundQueues::new(
         control,
         events,
         tx,
@@ -4401,7 +4401,7 @@ fn bind_sound_inner() -> port::Result<()> {
         Ok(()) => println!("virtio-sound: PCM stream 0 configured 48000/2/16"),
         Err(msg) => println!("virtio-sound: PCM stream not configured: {msg}"),
     }
-    let backend = port::virtio::VirtioSoundBackend::new(queues, sound_now_ns);
+    let backend = drivers::virtio::VirtioSoundBackend::new(queues, sound_now_ns);
     port::devaudio::publish_live(alloc::boxed::Box::new(backend))?;
     println!("virtio-sound: live backend published (#A)");
     Ok(())
@@ -4412,7 +4412,7 @@ mod tests {
     use super::*;
     // The storage decisions below are pinned in the idle build too, where
     // the module's own `virtio` import is not compiled in.
-    use port::virtio;
+    use drivers::virtio;
 
     // Shared q35 INTx: qemu puts the NIC in slot 2 and a gate disk in slot
     // 6 — both GSI 22.  Whichever vector the IOAPIC arm leaves on GSI 22,
@@ -4613,9 +4613,9 @@ mod tests {
     // notify.size = notify_off_multiplier * VIRTIO_QUEUE_MAX =
     // 4 * 1024 = 0x1000 — the notify cap ends EXACTLY at the bar
     // boundary; see cap_extents_admit_the_live_q35_shape).
-    fn live_caps() -> port::virtio::Caps {
-        let t = |offset: u32, length: u32| port::virtio::CapTriple { bar: 4, offset, length };
-        port::virtio::Caps {
+    fn live_caps() -> drivers::virtio::Caps {
+        let t = |offset: u32, length: u32| drivers::virtio::CapTriple { bar: 4, offset, length };
+        drivers::virtio::Caps {
             common: t(0x0000, 0x1000),
             notify: t(0x3000, 0x1000),
             isr: t(0x1000, 0x1000),
@@ -4649,7 +4649,7 @@ mod tests {
             "virtio: zero-length capability extent (device fault)"
         );
         let mut caps = live_caps();
-        caps.isr = port::virtio::CapTriple { bar: 4, offset: 0x4000, length: 0 };
+        caps.isr = drivers::virtio::CapTriple { bar: 4, offset: 0x4000, length: 0 };
         let err = check_cap_extents(&caps, 0x4000).unwrap_err();
         assert!(err.contains("zero-length"), "the error names the empty extent: {err}");
     }
@@ -4660,14 +4660,14 @@ mod tests {
     #[test]
     fn cap_extents_reject_extents_past_the_bar_end() {
         let mut caps = live_caps();
-        caps.device = Some(port::virtio::CapTriple { bar: 4, offset: 0x3ff0, length: 0x1000 });
+        caps.device = Some(drivers::virtio::CapTriple { bar: 4, offset: 0x3ff0, length: 0x1000 });
         let err = check_cap_extents(&caps, 0x4000).unwrap_err();
         assert!(err.contains("beyond the bar"), "the error names the overrun: {err}");
         // offset + length would wrap as u32 (0xffff_ffff + 0xffff_ffff):
         // widened, the sum is ~8.6e9 and must be rejected, never wrapped
         // into admission.
         let mut caps = live_caps();
-        caps.notify = port::virtio::CapTriple { bar: 4, offset: u32::MAX, length: u32::MAX };
+        caps.notify = drivers::virtio::CapTriple { bar: 4, offset: u32::MAX, length: u32::MAX };
         let err = check_cap_extents(&caps, 0x4000).unwrap_err();
         assert!(err.contains("beyond the bar"), "no 32-bit wrap admits an OOB cap: {err}");
     }
@@ -4687,14 +4687,14 @@ mod tests {
         check_cap_extents(&caps, 0x4000).expect("a 0x40 common cap binds");
 
         for len in [6u32, 7] {
-            caps.device = Some(port::virtio::CapTriple { bar: 4, offset: 0x2000, length: len });
+            caps.device = Some(drivers::virtio::CapTriple { bar: 4, offset: 0x2000, length: len });
             let err = check_cap_extents(&caps, 0x4000).unwrap_err();
             assert!(
                 err.contains("MAC + link status"),
                 "length {len} admits a config the handler over-reads: {err}"
             );
         }
-        caps.device = Some(port::virtio::CapTriple { bar: 4, offset: 0x2000, length: 8 });
+        caps.device = Some(drivers::virtio::CapTriple { bar: 4, offset: 0x2000, length: 8 });
         check_cap_extents(&caps, 0x4000).expect("an 8-byte device config binds");
     }
 
@@ -4777,14 +4777,14 @@ mod tests {
     #[test]
     fn a_disk_with_config_wce_is_write_through_with_flush_alone_it_flushes_and_with_neither_it_is_refused()
      {
-        let wce = port::virtio::FeatureMask {
+        let wce = drivers::virtio::FeatureMask {
             lo: (1 << virtio::VIRTIO_BLK_F_CONFIG_WCE) | (1 << virtio::VIRTIO_BLK_F_FLUSH),
             hi: 1,
         };
         assert_eq!(blk_cache_policy(&wce), Ok(false));
-        let flush = port::virtio::FeatureMask { lo: 1 << virtio::VIRTIO_BLK_F_FLUSH, hi: 1 };
+        let flush = drivers::virtio::FeatureMask { lo: 1 << virtio::VIRTIO_BLK_F_FLUSH, hi: 1 };
         assert_eq!(blk_cache_policy(&flush), Ok(true));
-        let bare = port::virtio::FeatureMask {
+        let bare = drivers::virtio::FeatureMask {
             lo: (1 << virtio::VIRTIO_BLK_F_RO) | (1 << virtio::VIRTIO_BLK_F_SIZE_MAX),
             hi: 1,
         };
@@ -4802,7 +4802,7 @@ mod tests {
         check_blk_cap_extents(&live_caps(), 0x4000, 33)
             .expect("…with the write-back byte in reach");
         let mut caps = live_caps();
-        caps.device = Some(port::virtio::CapTriple { bar: 4, offset: 0x2000, length: 8 });
+        caps.device = Some(drivers::virtio::CapTriple { bar: 4, offset: 0x2000, length: 8 });
         check_blk_cap_extents(&caps, 0x4000, 8)
             .expect("a capacity-only configuration binds for the capacity");
         let err = check_blk_cap_extents(&caps, 0x4000, 33).unwrap_err();
@@ -4813,13 +4813,13 @@ mod tests {
             "virtio: no device config capability"
         );
         let mut caps = live_caps();
-        caps.isr = port::virtio::CapTriple { bar: 4, offset: 0x4000, length: 0 };
+        caps.isr = drivers::virtio::CapTriple { bar: 4, offset: 0x4000, length: 0 };
         assert_eq!(
             check_blk_cap_extents(&caps, 0x4000, 8).unwrap_err(),
             "virtio: zero-length capability extent (device fault)"
         );
         let mut caps = live_caps();
-        caps.device = Some(port::virtio::CapTriple { bar: 4, offset: 0x3ff0, length: 0x1000 });
+        caps.device = Some(drivers::virtio::CapTriple { bar: 4, offset: 0x3ff0, length: 0x1000 });
         assert!(check_blk_cap_extents(&caps, 0x4000, 8).unwrap_err().contains("beyond the bar"));
         let mut caps = live_caps();
         caps.common.length = 0x3f;

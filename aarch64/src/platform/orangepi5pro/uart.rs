@@ -2,7 +2,7 @@
 //!
 //! 1,500,000 baud 8N1 from the 24 MHz xin24m clock (divisor 1), 32-bit MMIO
 //! with `reg-shift = 2`, GIC SPI 333 -> INTID 365.  TX/RX go through
-//! `port::uart16550` (`UartKind::DesignWareApb`) which handles the DW
+//! `drivers::uart16550` (`UartKind::DesignWareApb`) which handles the DW
 //! busy-detect quirk on LCR writes.
 
 #![allow(dead_code)]
@@ -14,8 +14,8 @@ use port::console::Uart;
 use port::fdt::DeviceTree;
 use port::mem::PhysRange;
 #[cfg(dev_exec)]
-use port::uart16550::LSR_DR;
-use port::uart16550::{LSR_THRE, REG_LSR, Uart16550, UartConfig, UartKind};
+use drivers::uart16550::LSR_DR;
+use drivers::uart16550::{LSR_THRE, REG_LSR, Uart16550, UartConfig, UartKind};
 
 use super::drivers::Mmio;
 use crate::deviceutil::map_device_register;

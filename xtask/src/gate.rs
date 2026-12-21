@@ -63,6 +63,7 @@ pub const TAP_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
 /// in the flake app (mkSmokeX64App), and the app keeps writing the same
 /// `target/gates/<dir>` the map names, so the out-dir entry (and the
 /// witness-map equality and the full capture loop) stay untouched.
+#[allow(dead_code)]
 pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &[
     "boot-r9-x64",
     "boot-r9-smoke-x64",
@@ -72,6 +73,7 @@ pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &[
 ];
 
 /// Tap-venue x86_64 apps moved onto `r9-vm` whose scripts were retired.
+#[allow(dead_code)]
 pub const TAP_APPS_X86_64_NO_SCRIPT: &[&str] = &[
     "boot-r9-net-soak-x64",
     "boot-r9-stress-x64",
@@ -79,6 +81,7 @@ pub const TAP_APPS_X86_64_NO_SCRIPT: &[&str] = &[
 
 /// Full-tier aarch64 apps whose `nix/gates/<dir>.sh` scripts were retired
 /// with the `r9-vm` move; their out-dir entries stay.
+#[allow(dead_code)]
 pub const FULL_APPS_AARCH64_NO_SCRIPT: &[&str] = &[
     "boot-r9-smoke",
     "boot-r9-net-smoke",

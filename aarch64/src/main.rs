@@ -6,6 +6,7 @@
 #![feature(core_intrinsics)]
 #![feature(sync_unsafe_cell)]
 #![forbid(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(platform = "orangepi5pro", allow(dead_code, unused_variables))]
 
 mod allocator;
 mod cache;

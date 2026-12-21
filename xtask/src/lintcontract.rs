@@ -12,6 +12,8 @@
 //!   `roaring` a `ds` dev-dependency.
 //! - R7: kernel tables grow from frames, not the fixed heap. Reserve `BoxedStore` for
 //!   its implementation and tests.
+//! - R8: the `drivers` crate forbids unsafe code, opts into workspace lints, and depends
+//!   only on `port`; `port` must not depend on `drivers` (acyclic `arch -> drivers -> port`).
 //!
 //! One failure lists every problem with its file and line, prefixed
 //! `lint-contract:`.  The tests build any forbidden token they write into
@@ -34,13 +36,15 @@ pub fn check(workspace: &Path) -> Result<()> {
     check_toolchain_and_cargo_config(workspace, &mut problems);
     check_lints_and_roaring(workspace, &mut problems);
     check_boxed_store(workspace, &mut problems);
+    check_drivers_crate(workspace, &mut problems);
 
     if problems.is_empty() {
         return Ok(());
     }
     Err(format!(
         "lint-contract: {} problem(s) — the rules are Phase 3 CONTEXT D-09, D-10, D-11, D-16, D-19 \
-         and D-21, Phase 4 CONTEXT D-22 and D-25, and R7 (the owner's decision of 2026-11-28):\n{}",
+         and D-21, Phase 4 CONTEXT D-22 and D-25, R7 (the owner's decision of 2026-11-28), and R8 \
+         (the composable drivers crate):\n{}",
         problems.len(),
         problems.join("\n")
     )
@@ -569,6 +573,93 @@ fn check_boxed_store(workspace: &Path, problems: &mut Vec<String>) {
     }
 }
 
+/// Every dependency key named in a manifest's dependency tables, with its
+/// line number and table header.
+fn dependency_entries(text: &str) -> Vec<(usize, String, String)> {
+    let mut entries = Vec::new();
+    let mut table = String::new();
+    for (n, line) in text.lines().enumerate() {
+        let code = strip_hash_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') && code.ends_with(']') {
+            table = code[1..code.len() - 1].trim().to_string();
+            if let Some(dep) = dependency_key_in_table(&table) {
+                entries.push((n + 1, table.clone(), dep.to_string()));
+            }
+            continue;
+        }
+        if !is_dependency_table(&table) || !code.contains('=') {
+            continue;
+        }
+        let key = code.split('=').next().unwrap_or("").trim().trim_matches('"');
+        if !key.is_empty() {
+            entries.push((n + 1, table.clone(), key.to_string()));
+        }
+    }
+    entries
+}
+
+/// R8: the `drivers` crate holds zero unsafe code, opts into workspace lints,
+/// and depends only on `port`; `port` never depends on `drivers`.
+fn check_drivers_crate(workspace: &Path, problems: &mut Vec<String>) {
+    let src = workspace.join("drivers/src");
+    for path in sorted_files(&src) {
+        let display = rel(workspace, &path);
+        if display.ends_with(".rs")
+            && let Some(text) = read_file(&path, &display, problems)
+        {
+            scan_token(
+                &display,
+                &text,
+                problems,
+                "drivers/ is crate-level forbid(unsafe_code) and holds no unsafe token (R8)",
+            );
+        }
+    }
+
+    let lib = "drivers/src/lib.rs";
+    if let Some(text) = read_file(&workspace.join(lib), lib, problems) {
+        if !text.contains("#![forbid(unsafe_code)]") {
+            problems.push(format!(
+                "{lib}: missing `#![forbid(unsafe_code)]` (R8): drivers/ is crate-level forbid"
+            ));
+        }
+    }
+
+    let drivers_manifest = "drivers/Cargo.toml";
+    if let Some(text) = read_file(&workspace.join(drivers_manifest), drivers_manifest, problems) {
+        if !has_lints_opt_in(&text) {
+            problems.push(format!(
+                "{drivers_manifest}: missing `[lints]` with `workspace = true` (R8): the drivers \
+                 crate opts into the workspace lints"
+            ));
+        }
+        for (line, table, dep) in dependency_entries(&text) {
+            if dep != "port" {
+                problems.push(format!(
+                    "{drivers_manifest}:{line}: dependency `{dep}` in `[{table}]`; drivers depends \
+                     only on `port` (R8): arch crates reach crypto/, ds/ and drivers/ in one \
+                     direction"
+                ));
+            }
+        }
+    }
+
+    let port_manifest = "port/Cargo.toml";
+    if let Some(text) = read_file(&workspace.join(port_manifest), port_manifest, problems) {
+        for (line, table, dep) in dependency_entries(&text) {
+            if dep == "drivers" {
+                problems.push(format!(
+                    "{port_manifest}:{line}: dependency `drivers` in `[{table}]`; port must not \
+                     depend on drivers (R8): the edge is arch -> drivers -> port"
+                ));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::env;
@@ -622,6 +713,14 @@ mod tests {
              pub mod roaring;\n",
         );
         write(&dir, "ds/src/tpht/mod.rs", "//! tpht\n");
+        write(
+            &dir,
+            "drivers/Cargo.toml",
+            "[package]\nname = \"drivers\"\n\n[dependencies]\nport = { path = \"../port\" }\n\n\
+             [dev-dependencies]\nport = { path = \"../port\", features = [\"test-support\"] }\n\n\
+             [lints]\nworkspace = true\n",
+        );
+        write(&dir, "drivers/src/lib.rs", "#![forbid(unsafe_code)]\n");
         for kernel in ["port", "aarch64", "x86_64", "riscv64"] {
             // The two compiled arch crates carry the R6 opt-in (CORR-05);
             // port and riscv64 are outside R6's scan.
@@ -1097,6 +1196,132 @@ mod tests {
             .expect_err("mod measure must stay under #[cfg(test)]")
             .to_string();
         assert!(text.contains("ds/src/tpht/mod.rs:2"), "names the file and line: {text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_accepts_a_valid_drivers_crate() {
+        let dir = fixture("drivers-valid");
+        check(&dir).expect("drivers depending only on port with lints and no unsafe passes R8");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_rejects_drivers_missing_forbid() {
+        let dir = fixture("drivers-missing-forbid");
+        write(&dir, "drivers/src/lib.rs", "//! drivers crate.\n");
+        let text = check(&dir)
+            .expect_err("drivers/src/lib.rs without the crate attribute must be rejected")
+            .to_string();
+        assert!(text.contains("drivers/src/lib.rs"), "names the file: {text}");
+        assert!(text.contains("forbid"), "names the missing attribute: {text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_rejects_unsafe_in_drivers() {
+        let dir = fixture("unsafe-drivers");
+        write(&dir, "drivers/src/some.rs", &unsafe_block());
+        let text = check(&dir)
+            .expect_err("an unsafe token under drivers/src must be rejected")
+            .to_string();
+        assert!(text.contains("drivers/src/some.rs:2"), "names the file and line: {text}");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = fixture("unsafe-drivers-comment");
+        write(
+            &dir,
+            "drivers/src/some.rs",
+            &format!("// {} code is forbidden here.\nfn f() {{}}\n", unsafe_token()),
+        );
+        check(&dir).expect("a token in a line comment must not match");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_rejects_drivers_missing_lint_opt_in() {
+        let dir = fixture("lints-drivers");
+        write(
+            &dir,
+            "drivers/Cargo.toml",
+            "[package]\nname = \"drivers\"\n\n[dependencies]\nport = { path = \"../port\" }\n",
+        );
+        let text = check(&dir)
+            .expect_err("drivers without [lints] workspace = true must be rejected")
+            .to_string();
+        assert!(text.contains("drivers/Cargo.toml"), "names the manifest: {text}");
+        assert!(text.contains("lints"), "names the missing table: {text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_rejects_drivers_extra_dependencies() {
+        for dep in ["crypto", "ds", "aarch64", "x86_64", "riscv64", "drivers"] {
+            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let dir = fixture(&format!("drivers-dep-{table}-{dep}"));
+                write(
+                    &dir,
+                    "drivers/Cargo.toml",
+                    &format!(
+                        "[package]\nname = \"drivers\"\n\n[dependencies]\nport = {{ path = \"../port\" }}\n\n\
+                         [{table}]\n{dep} = {{ path = \"../{dep}\" }}\n\n[lints]\nworkspace = true\n"
+                    ),
+                );
+                let text = check(&dir)
+                    .expect_err("drivers may depend only on port")
+                    .to_string();
+                assert!(
+                    text.contains("drivers/Cargo.toml:8:") && text.contains(dep),
+                    "names the manifest line and crate: {text}"
+                );
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        let dir = fixture("drivers-dep-named-table");
+        write(
+            &dir,
+            "drivers/Cargo.toml",
+            "[package]\nname = \"drivers\"\n\n[dependencies]\nport = { path = \"../port\" }\n\n\
+             [dependencies.crypto]\npath = \"../crypto\"\n\n[lints]\nworkspace = true\n",
+        );
+        let text = check(&dir)
+            .expect_err("a named dependency table other than port must be rejected")
+            .to_string();
+        assert!(
+            text.contains("drivers/Cargo.toml:7:") && text.contains("crypto"),
+            "names the named-table line and crate: {text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_rejects_port_depending_on_drivers() {
+        let dir = fixture("port-dep-drivers");
+        write(
+            &dir,
+            "port/Cargo.toml",
+            "[package]\nname = \"port\"\n\n[dependencies]\ndrivers = { path = \"../drivers\" }\n",
+        );
+        let text = check(&dir)
+            .expect_err("port must not depend on drivers")
+            .to_string();
+        assert!(
+            text.contains("port/Cargo.toml:5:") && text.contains("drivers"),
+            "names the manifest line and crate: {text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = fixture("port-dep-drivers-named");
+        write(
+            &dir,
+            "port/Cargo.toml",
+            "[package]\nname = \"port\"\n\n[dev-dependencies.drivers]\npath = \"../drivers\"\n",
+        );
+        let text = check(&dir)
+            .expect_err("a named drivers dependency table in port must be rejected")
+            .to_string();
+        assert!(text.contains("port/Cargo.toml:4:"), "names the manifest line: {text}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
