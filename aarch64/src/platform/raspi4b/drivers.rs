@@ -565,13 +565,14 @@ pub fn disable_eee(regs: &RegBlock) -> Result<()> {
 /// BCM43455 WiFi uses byte/block CMD52/CMD53 transfers.
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 pub struct WifiSdioBus<'a> {
+    regs: &'a RegBlockMmio<'a>,
     host: drivers::sdhci::Sdhci<'a, RegBlockMmio<'a>, drivers::sdhci::NoDma>,
 }
 
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 impl<'a> WifiSdioBus<'a> {
     pub fn new(regs: &'a RegBlockMmio<'a>) -> Self {
-        Self { host: drivers::sdhci::Sdhci::new(regs) }
+        Self { regs, host: drivers::sdhci::Sdhci::new(regs) }
     }
 
     pub fn host(&self) -> &drivers::sdhci::Sdhci<'a, RegBlockMmio<'a>, drivers::sdhci::NoDma> {
@@ -592,6 +593,18 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
             && val & drivers::brcmfmac::BUS_IF_CTRL_4BIT != 0
         {
             self.host.set_bus_width(drivers::sdhci::BusWidth::Bits4)?;
+        }
+        if func == drivers::brcmfmac::SDIO_FUNC0
+            && addr == drivers::brcmfmac::CCCR_HIGH_SPEED
+            && val & drivers::brcmfmac::HIGH_SPEED_ENABLE != 0
+        {
+            let ctrl =
+                drivers::sdhci::SdhciRegs::read8(self.regs, drivers::sdhci::REG_HOST_CONTROL1);
+            drivers::sdhci::SdhciRegs::write8(
+                self.regs,
+                drivers::sdhci::REG_HOST_CONTROL1,
+                ctrl | drivers::sdhci::HOST_CONTROL1_HIGH_SPEED,
+            );
         }
         Ok(())
     }
@@ -627,7 +640,7 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
                 func,
                 addr: chunk_addr,
                 block_mode: false,
-                increment: false,
+                increment: incr,
                 block_len: n,
             };
             self.host.sdio_rw_extended(req, &mut buf[done..done + n])?;
@@ -656,13 +669,14 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
             }
             scratch[..n].copy_from_slice(&data[done..done + n]);
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
+            let use_block = block_mode && n == 512;
             let req = drivers::sdhci::SdioRwExtended {
                 write: true,
                 func,
                 addr: chunk_addr,
-                block_mode,
-                increment: false,
-                block_len: if block_mode { 512 } else { n },
+                block_mode: use_block,
+                increment: incr,
+                block_len: if use_block { 512 } else { n },
             };
             self.host.sdio_rw_extended(req, &mut scratch[..n])?;
             done += n;

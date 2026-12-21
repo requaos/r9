@@ -1,6 +1,6 @@
 use core::fmt;
 
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 use crate::platform;
 use crate::fault;
 use crate::proc;
@@ -415,20 +415,20 @@ pub extern "C" fn trap_unsafe(frame: *mut TrapFrame) {
 }
 
 // Interrupt-type constants, matching the .equ block in trap.S (lines 17-35).
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 const IRQ_INVALID_EL1T: u64 = 1;
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 const IRQ_INVALID_EL1H: u64 = 5;
 /// IRQ while at EL0 (64-bit) — arrives once a process runs under dev_exec
 /// (the timer tick preempts userland).  Inert elsewhere: with no EL0 in
 /// existence the vector never fires.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 const IRQ_INVALID_EL0_64: u64 = 9;
 
 /// Acknowledge through the GIC, service the device, then EOI before any
 /// context switch. Spurious INTID 1023 never enters service and must not
 /// receive EOI. Retire unknown active lines too.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 fn dispatch_irq(frame: &TrapFrame) -> bool {
     if frame.interrupt_type != IRQ_INVALID_EL1T
         && frame.interrupt_type != IRQ_INVALID_EL1H
@@ -480,8 +480,9 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         // feed under dev_exec
         #[cfg(platform = "virt")]
         33 => platform::pl011::rx_irq(),
-        // BCM2711 AUX Mini UART RX (SPI 93 -> INTID 125) and GENET v5 (SPI 157/158).
-        #[cfg(platform = "raspi4b")]
+        // BCM2711 AUX Mini UART RX (SPI 93 -> INTID 125) or RK3588S UART2
+        // (SPI 333 -> INTID 365), plus GENET v5 (SPI 157/158).
+        #[cfg(any(platform = "raspi4b", platform = "orangepi5pro"))]
         i if i == platform::pl011::AUX_UART_INTID => platform::pl011::rx_irq(),
         #[cfg(all(dev_ether, platform = "raspi4b"))]
         i if i == platform::board::GENET_IRQ_0 || i == platform::board::GENET_IRQ_1 => {
@@ -518,7 +519,7 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
 }
 
 /// Non-virt boards leave IRQs to the unhandled trap path.
-#[cfg(not(any(platform = "virt", platform = "raspi4b")))]
+#[cfg(not(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro")))]
 fn dispatch_irq(_frame: &TrapFrame) -> bool {
     false
 }

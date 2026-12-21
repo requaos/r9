@@ -81,6 +81,7 @@ all-drivers = [
 
 # Board bundles.
 board-virt = ["drv-virtio", "drv-nvme"]
+board-riscv-virt = ["drv-dwc-pcie", "drv-nvme", "drv-plic"]
 board-q35 = ["drv-virtio"]
 board-raspi3b = []
 board-raspi4b = [

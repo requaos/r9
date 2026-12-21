@@ -4,6 +4,7 @@ ENTRY(start)
 SECTIONS {
 	. = ${LOAD-ADDRESS};
 	.text : ALIGN(4096) {
+		PROVIDE(__text_start = .);
 		*(.text.entry)
 		*(.text*)
 		. = ALIGN(2097152);

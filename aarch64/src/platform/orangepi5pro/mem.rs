@@ -28,7 +28,6 @@ pub struct MemoryBank {
     pub len: u64,
 }
 
-// `PartialEq`/`Eq` derive needs the exact syntax; keep the struct plain.
 impl MemoryBank {
     pub const fn new(start: u64, len: u64) -> Self {
         Self { start, len }
@@ -96,7 +95,10 @@ pub fn parse_reserved_memory(dt: &DeviceTree) -> Vec<PhysRange> {
             if let Some(reg) = reg.regblock() {
                 let range = PhysRange::from(&reg);
                 if range.end().addr() > range.start().addr() {
-                    ranges.push(range);
+                    let start = range.start().addr() & !(PAGE_SIZE_4K - 1);
+                    let end = range.end().addr().saturating_add(PAGE_SIZE_4K - 1)
+                        & !(PAGE_SIZE_4K - 1);
+                    ranges.push(PhysRange::with_end(start, end));
                 }
             }
         }
@@ -190,12 +192,9 @@ pub fn low_dma_range(dt: &DeviceTree) -> Result<PhysRange> {
     low_dma_ranges(dt)?.into_iter().next().ok_or("mem: no low DMA range")
 }
 
-/// Overall physical span of DRAM and the holes between its banks (the
-/// page allocator's `(available_mem, bank_holes)` shape).
-pub fn memory_span_and_holes(dt: &DeviceTree) -> Result<(PhysRange, Vec<PhysRange>)> {
-    let banks = parse_memory_banks(dt)?;
-    let first = banks.first().ok_or("mem: no memory banks")?;
-    let last = banks.last().ok_or("mem: no memory banks")?;
+fn bank_gap_holes(banks: &[MemoryBank]) -> Vec<PhysRange> {
+    let Some(first) = banks.first() else { return Vec::new() };
+    let Some(last) = banks.last() else { return Vec::new() };
     let span_start = first.start & !(PAGE_SIZE_4K - 1);
     let span_end = last.end().saturating_add(PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
     let mut holes = Vec::new();
@@ -203,7 +202,7 @@ pub fn memory_span_and_holes(dt: &DeviceTree) -> Result<(PhysRange, Vec<PhysRang
     if cursor > span_start {
         holes.push(PhysRange::with_end(span_start, cursor));
     }
-    for bank in &banks {
+    for bank in banks {
         if bank.start > cursor {
             holes.push(PhysRange::with_end(cursor, bank.start).round(PAGE_SIZE_4K as usize));
         }
@@ -212,7 +211,22 @@ pub fn memory_span_and_holes(dt: &DeviceTree) -> Result<(PhysRange, Vec<PhysRang
     if cursor < span_end {
         holes.push(PhysRange::with_end(cursor, span_end).round(PAGE_SIZE_4K as usize));
     }
-    Ok((PhysRange::with_end(span_start, span_end), holes))
+    holes
+}
+
+/// Overall physical span of DRAM and the ranges the page allocator must not
+/// hand out: the gaps between banks (including the 32-bit MMIO hole) plus
+/// every `/reserved-memory` range (TF-A/OP-TEE, SCMI shmem, ...).  This is
+/// the page allocator's `(available_mem, bank_holes)` shape.
+pub fn memory_span_and_holes(dt: &DeviceTree) -> Result<(PhysRange, Vec<PhysRange>)> {
+    let banks = parse_memory_banks(dt)?;
+    let first = banks.first().ok_or("mem: no memory banks")?;
+    let last = banks.last().ok_or("mem: no memory banks")?;
+    let span_start = first.start & !(PAGE_SIZE_4K - 1);
+    let span_end = last.end().saturating_add(PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+    let mut excluded = bank_gap_holes(&banks);
+    excluded.extend(parse_reserved_memory(dt));
+    Ok((PhysRange::with_end(span_start, span_end), merge_ranges(excluded)))
 }
 
 /// Boot-time memory map log line(s): banks, holes and reserved regions.
@@ -233,14 +247,12 @@ pub fn log_memory_map(dt: &DeviceTree) {
                     bank.len >> 20
                 );
             }
-            if let Ok((_, holes)) = memory_span_and_holes(dt) {
-                for hole in holes {
-                    port::println!(
-                        "orangepi5pro: memory: hole {:#x}..{:#x}",
-                        hole.start().addr(),
-                        hole.end().addr()
-                    );
-                }
+            for hole in bank_gap_holes(&banks) {
+                port::println!(
+                    "orangepi5pro: memory: hole {:#x}..{:#x}",
+                    hole.start().addr(),
+                    hole.end().addr()
+                );
             }
         }
         Err(err) => port::println!("orangepi5pro: memory: parse failed: {err}"),

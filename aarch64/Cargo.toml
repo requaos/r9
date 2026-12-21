@@ -45,6 +45,7 @@ drv-es8388 = ["drivers/drv-es8388"]
 drv-bcm2711-audio = ["drivers/drv-bcm2711-audio"]
 
 board-virt = ["drivers/board-virt", "drv-virtio", "drv-nvme"]
+board-riscv-virt = ["drivers/board-riscv-virt", "drv-dwc-pcie", "drv-nvme", "drv-plic"]
 board-q35 = ["drivers/board-q35", "drv-virtio"]
 board-raspi3b = ["drivers/board-raspi3b"]
 board-raspi4b = ["drivers/board-raspi4b", "drv-bcm2711-aux", "drv-bcm2711-pcie", "drv-bcm2711-bus", "drv-bcm2711-audio", "drv-bcm-genet", "drv-phy-bcm54213", "drv-sdhci", "drv-brcmfmac", "drv-ap6256-bt-wpa", "drv-xhci", "drv-usb-hid", "drv-dwc2"]

@@ -17,7 +17,7 @@ use crypto::mac::blake3_hash;
 
 use crate::model::{
     ComputeBackend, CpuBackend, GenerationConfig, InferError, KvCache, LlamaConfig, ModelWeights,
-    Sampler, StageOutput,
+    NeonBackend, RvvImeBackend, Sampler, StageOutput, native_backend,
 };
 
 /// The activation frame's magic: `R9A1`.
@@ -102,6 +102,174 @@ impl StageRange {
         }
         Ok(ranges)
     }
+
+    /// Cut `0..n_layers` proportionally to each board's compute weight.
+    ///
+    /// Every stage gets at least one layer, layer counts are allocated by
+    /// the largest-remainder method (ties go to the earlier board), and
+    /// the resulting ranges tile `0..n_layers` contiguously in board order.
+    pub fn split_weighted(n_layers: usize, weights: &[u32]) -> Result<Vec<StageRange>, InferError> {
+        if n_layers == 0 {
+            return Err(InferError::Pipeline("a model needs at least one layer".into()));
+        }
+        if weights.is_empty() {
+            return Err(InferError::Pipeline("a weighted split needs at least one board".into()));
+        }
+        if weights.len() > n_layers {
+            return Err(InferError::Pipeline(format!(
+                "{} boards cannot cover {n_layers} layers without an empty stage",
+                weights.len()
+            )));
+        }
+        if weights.contains(&0) {
+            return Err(InferError::Pipeline("board weights must be positive".into()));
+        }
+        let total: u128 = weights.iter().map(|&weight| u128::from(weight)).sum();
+        let stages = weights.len();
+        let mut counts = vec![0usize; stages];
+        let mut remainders = vec![0u128; stages];
+        let mut assigned = 0usize;
+        for index in 0..stages {
+            let numerator = (n_layers as u128) * u128::from(weights[index]);
+            counts[index] = (numerator / total) as usize;
+            remainders[index] = numerator % total;
+            assigned += counts[index];
+        }
+        let mut order: Vec<usize> = (0..stages).collect();
+        order.sort_by(|&left, &right| {
+            remainders[right].cmp(&remainders[left]).then_with(|| left.cmp(&right))
+        });
+        let leftover = n_layers - assigned;
+        for index in order.into_iter().take(leftover) {
+            counts[index] += 1;
+        }
+        for index in 0..stages {
+            if counts[index] == 0 {
+                let donor = (0..stages)
+                    .filter(|&candidate| counts[candidate] > 1)
+                    .max_by(|&left, &right| {
+                        counts[left].cmp(&counts[right]).then_with(|| right.cmp(&left))
+                    })
+                    .ok_or_else(|| {
+                        InferError::Pipeline(
+                            "weighted split cannot give every board a layer".into(),
+                        )
+                    })?;
+                counts[donor] -= 1;
+                counts[index] = 1;
+            }
+        }
+        let mut ranges = Vec::with_capacity(stages);
+        let mut start = 0usize;
+        for width in counts {
+            ranges.push(StageRange { start, end: start + width, total: n_layers });
+            start += width;
+        }
+        Ok(ranges)
+    }
+}
+
+/// The architecture class of a cluster board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterArch {
+    /// ARMv8.2-A (`NeonBackend`).
+    Aarch64,
+    /// SpacemiT K1 RVV 1.0 plus IME (`RvvImeBackend`).
+    Riscv64,
+    /// An x86-64 host (scalar reference backend).
+    X86_64,
+    /// Any other scalar-only target.
+    Scalar,
+}
+
+impl ClusterArch {
+    /// Construct the compute backend selected for this architecture.
+    pub fn backend(self) -> Box<dyn ComputeBackend> {
+        match self {
+            ClusterArch::Aarch64 => Box::new(NeonBackend::new()),
+            ClusterArch::Riscv64 => Box::new(RvvImeBackend::new()),
+            ClusterArch::X86_64 | ClusterArch::Scalar => Box::new(CpuBackend),
+        }
+    }
+
+    /// The backend name this architecture selects.
+    pub fn backend_name(self) -> &'static str {
+        match self {
+            ClusterArch::Aarch64 => "neon",
+            ClusterArch::Riscv64 => "rvv-ime",
+            ClusterArch::X86_64 | ClusterArch::Scalar => "cpu",
+        }
+    }
+}
+
+/// One board in a heterogeneous pipeline cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterBoard {
+    /// Stable board name for schedules and logs.
+    pub name: String,
+    /// The board's architecture class.
+    pub arch: ClusterArch,
+    /// Relative layer budget (positive).
+    pub weight: u32,
+}
+
+impl ClusterBoard {
+    /// Describe one board.
+    pub fn new(name: impl Into<String>, arch: ClusterArch, weight: u32) -> ClusterBoard {
+        ClusterBoard { name: name.into(), arch, weight }
+    }
+
+    /// The Orange Pi 5 Pro: 2.4 GHz Cortex-A76 cluster, ARMv8.2 dotprod.
+    pub fn orangepi5pro() -> ClusterBoard {
+        ClusterBoard::new("orangepi5pro", ClusterArch::Aarch64, 2)
+    }
+
+    /// A named Orange Pi RV2: 1.6 GHz SpacemiT X60 cores with RVV/IME.
+    pub fn orangepi_rv2(name: impl Into<String>) -> ClusterBoard {
+        ClusterBoard::new(name, ClusterArch::Riscv64, 1)
+    }
+
+    /// The canonical three-board sprint cluster: one aarch64 Orange Pi 5
+    /// Pro (weight 2) and two riscv64 Orange Pi RV2 boards (weight 1 each).
+    pub fn three_board_cluster() -> Vec<ClusterBoard> {
+        vec![
+            ClusterBoard::orangepi5pro(),
+            ClusterBoard::orangepi_rv2("orangepi-rv2-0"),
+            ClusterBoard::orangepi_rv2("orangepi-rv2-1"),
+        ]
+    }
+}
+
+/// A board's assigned contiguous layer range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageAssignment {
+    /// The board's name.
+    pub board: String,
+    /// The board's architecture.
+    pub arch: ClusterArch,
+    /// The board's compute weight.
+    pub weight: u32,
+    /// The layers the board owns.
+    pub range: StageRange,
+}
+
+/// Compute the heterogeneous layer schedule for a cluster.
+pub fn plan_cluster(
+    n_layers: usize,
+    boards: &[ClusterBoard],
+) -> Result<Vec<StageAssignment>, InferError> {
+    let weights: Vec<u32> = boards.iter().map(|board| board.weight).collect();
+    let ranges = StageRange::split_weighted(n_layers, &weights)?;
+    Ok(boards
+        .iter()
+        .zip(ranges)
+        .map(|(board, range)| StageAssignment {
+            board: board.name.clone(),
+            arch: board.arch,
+            weight: board.weight,
+            range,
+        })
+        .collect())
 }
 
 /// A hidden state crossing a stage boundary.
@@ -323,6 +491,11 @@ impl PipelineStage {
         self.range
     }
 
+    /// The compute backend's name.
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
     fn reset(&mut self) {
         self.kv.reset();
     }
@@ -408,6 +581,53 @@ impl Pipeline {
             (0..stages).map(|_| Box::new(CpuBackend) as Box<dyn ComputeBackend>).collect();
         let channels: Vec<Box<dyn FrameChannel>> =
             (1..stages).map(|_| Box::new(MemoryChannel::new()) as Box<dyn FrameChannel>).collect();
+        Pipeline::new(model, ranges, backends, channels)
+    }
+
+    /// Split the model over `stages` native backends with in-process
+    /// channels.  Each stage selects its architecture's backend through
+    /// the compile-time `target_arch` dispatch, with scalar fallback.
+    pub fn split_native(model: Arc<ModelWeights>, stages: usize) -> Result<Pipeline, InferError> {
+        let ranges = StageRange::split(model.config.n_layers, stages)?;
+        let backends: Vec<Box<dyn ComputeBackend>> =
+            (0..stages).map(|_| native_backend()).collect();
+        let channels: Vec<Box<dyn FrameChannel>> =
+            (1..stages).map(|_| Box::new(MemoryChannel::new()) as Box<dyn FrameChannel>).collect();
+        Pipeline::new(model, ranges, backends, channels)
+    }
+
+    /// Split the model by explicit board weights over CPU backends.
+    pub fn split_weighted_cpu(
+        model: Arc<ModelWeights>,
+        weights: &[u32],
+    ) -> Result<Pipeline, InferError> {
+        let ranges = StageRange::split_weighted(model.config.n_layers, weights)?;
+        let backends: Vec<Box<dyn ComputeBackend>> =
+            (0..ranges.len()).map(|_| Box::new(CpuBackend) as Box<dyn ComputeBackend>).collect();
+        let channels: Vec<Box<dyn FrameChannel>> = (1..ranges.len())
+            .map(|_| Box::new(MemoryChannel::new()) as Box<dyn FrameChannel>)
+            .collect();
+        Pipeline::new(model, ranges, backends, channels)
+    }
+
+    /// Plan and assemble a heterogeneous cluster pipeline.
+    ///
+    /// The layers are partitioned proportionally to each board's weight
+    /// (largest-remainder, contiguous in board order) and each stage gets
+    /// the backend its architecture selects (`NeonBackend` for aarch64,
+    /// `RvvImeBackend` for riscv64, scalar otherwise) over in-process
+    /// channels.
+    pub fn split_cluster(
+        model: Arc<ModelWeights>,
+        boards: &[ClusterBoard],
+    ) -> Result<Pipeline, InferError> {
+        let assignments = plan_cluster(model.config.n_layers, boards)?;
+        let ranges: Vec<StageRange> = assignments.iter().map(|item| item.range).collect();
+        let backends: Vec<Box<dyn ComputeBackend>> =
+            assignments.iter().map(|item| item.arch.backend()).collect();
+        let channels: Vec<Box<dyn FrameChannel>> = (1..assignments.len())
+            .map(|_| Box::new(MemoryChannel::new()) as Box<dyn FrameChannel>)
+            .collect();
         Pipeline::new(model, ranges, backends, channels)
     }
 

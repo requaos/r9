@@ -1,0 +1,34 @@
+# The virtnvme profile — qemu virt with the NVMe Express (class 01:08:02)
+# path in aarch64/src/platform/virt/pci.rs live: the DTB-driven ECAM walk
+# finds `-device nvme` controllers, allocates BAR0 from the pci node's
+# 64-bit ranges window, decodes INTA through interrupt-map, and binds
+# drivers::nvme into #S.  Same dev set as virtshell's boot-chain profile so the
+# boot-fossil initrd reaches the Fossil root and the rc prompt; the smoke
+# script scripts/nvme-virt-smoke.sh drives it with two NVMe disks.
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+# linker script to use
+script = 'aarch64/lib/kernel.ld'
+
+# kernel load address to insert into kernel.ld (KZERO + 0x40080000; AT()
+# emits p_paddr 0x40080000, qemu virt's -kernel load address)
+load-address = '0xffff800040080000'
+
+[config]
+platform = "virt"
+features = ["board-virt"]
+dev = ["exec", "bootchain", "ether", "ip", "sd", "cap"]
+
+[qemu]
+machine = "virt,gic-version=2"
+cpu = "cortex-a72"
+smp = 2
+memory = "1024M"
+accel = "tcg"
+dtb = "aarch64/lib/virt-gicv2.dtb"
+
+[dist]
+format = "elf"

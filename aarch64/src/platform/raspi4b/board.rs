@@ -1,9 +1,10 @@
 //! Raspberry Pi 4B live device discovery, registration, and IRQ dispatch.
 //!
 //! Probes and publishes RNG200 entropy, VideoCore Mailbox HDMI framebuffer
-//! (`#i` devdraw), GENET v5 + BCM54213PE Ethernet (`#l` devether), EMMC2
-//! SDHCI microSD (`#S` devsd), and BCM2711 PCIe + VL805 xHCI USB 3.0. Every
-//! device is tolerant on absence so headless or QEMU boots proceed cleanly.
+//! (`#i` devdraw), GENET v5 + BCM54213PE Ethernet (`#l` ether0), BCM43455
+//! SDIO Wi-Fi on EMMC1 (`#l` ether1), EMMC2 SDHCI microSD (`#S` devsd), and
+//! BCM2711 PCIe + VL805 xHCI USB 3.0. Every device is tolerant on absence so
+//! headless or QEMU boots proceed cleanly.
 
 #[cfg(any(
     test,
@@ -110,7 +111,7 @@ use drivers::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-use drivers::brcmfmac::Brcmf;
+use drivers::brcmfmac::{Brcmf, BrcmfConfig};
 #[cfg(all(
     dev_ether,
     dev_sd,
@@ -183,6 +184,25 @@ const FB_DEFAULT_W: u32 = 1280;
 const FB_DEFAULT_H: u32 = 720;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 const FB_DEFAULT_DEPTH: u32 = 32;
+
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+fn wait_us(us: u64) {
+    let freq = super::timer::raw_counter_freq();
+    let start = super::timer::raw_counter();
+    let delta = freq.saturating_mul(us) / 1_000_000;
+    while super::timer::raw_counter().wrapping_sub(start) < delta {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+fn sdhci_clock_divider(base_hz: u32, target_hz: u32, fallback: u16) -> u16 {
+    if base_hz == 0 || target_hz == 0 {
+        return fallback;
+    }
+    let denom = u64::from(target_hz) * 2;
+    u64::from(base_hz).div_ceil(denom).clamp(1, 0x3ff) as u16
+}
 
 // ---------------------------------------------------------------------------
 // Hardware RNG200
@@ -607,9 +627,12 @@ fn init_emmc2(dt: &DeviceTree) {
     let leaked_block: &'static RegBlock = Box::leak(Box::new(block));
     let mmio: &'static RegBlockMmio<'static> = Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
     let host = Sdhci::new(mmio);
+    let base_clk = host.capabilities().base_clock_hz;
+    let init_div = sdhci_clock_divider(base_clk, 400_000, 128);
+    let run_div = sdhci_clock_divider(base_clk, 25_000_000, 4);
     if host.reset_all().is_err()
         || host.set_bus_power(BusVoltage::V3_3).is_err()
-        || host.set_clock_divider(128).is_err()
+        || host.set_clock_divider(init_div).is_err()
     {
         println!("raspi4b: emmc2 host init failed");
         return;
@@ -621,16 +644,26 @@ fn init_emmc2(dt: &DeviceTree) {
     let _ = host.send_if_cond(1, 0xAA);
     let mut sdhc = false;
     let mut ready = false;
-    for _ in 0..1000 {
-        if let Ok(resp) = host.sd_send_op_cond(0, 0x40FF_8000) {
-            let ocr = resp.word0();
-            if ocr & (1 << 31) != 0 {
-                sdhc = ocr & (1 << 30) != 0;
-                ready = true;
-                break;
+    let mut failures = 0u32;
+    for _ in 0..200 {
+        match host.sd_send_op_cond(0, 0x40FF_8000) {
+            Ok(resp) => {
+                failures = 0;
+                let ocr = resp.word0();
+                if ocr & (1 << 31) != 0 {
+                    sdhc = ocr & (1 << 30) != 0;
+                    ready = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                failures += 1;
+                if failures >= 8 {
+                    break;
+                }
             }
         }
-        crate::io::delay(5000);
+        wait_us(10_000);
     }
     if !ready {
         println!("raspi4b: emmc2 card not ready");
@@ -662,7 +695,7 @@ fn init_emmc2(dt: &DeviceTree) {
     }
     let _ = host.set_block_len(512);
     let _ = host.set_bus_width(BusWidth::Bits1);
-    let _ = host.set_clock_divider(2);
+    let _ = host.set_clock_divider(run_div);
     {
         let node = LockNode::new();
         *LIVE_SD.lock(&node) = Some(LiveSd {
@@ -927,10 +960,7 @@ impl Fat32 {
             let size = le32_at(e, 28);
             let matches = |name: &[u8]| {
                 name.len() == target.len()
-                    && name
-                        .iter()
-                        .zip(target.iter())
-                        .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+                    && name.iter().zip(target.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
             };
             if matches(&lfn_name) || matches(&short_name) {
                 return Ok(Some((is_dir, cluster, size)));
@@ -946,6 +976,9 @@ impl Fat32 {
         if let Some((true, boot_cluster, _)) = self.find_in_dir(self.root_cluster, b"boot")? {
             dirs.push(boot_cluster);
         }
+        if let Some((true, brcm_cluster, _)) = self.find_in_dir(self.root_cluster, b"brcm")? {
+            dirs.push(brcm_cluster);
+        }
         for dir in dirs {
             if let Some((is_dir, cluster, size)) = self.find_in_dir(dir, name)? {
                 if is_dir {
@@ -959,6 +992,15 @@ impl Fat32 {
                     return Err("boot: truncated file");
                 }
                 data.truncate(size as usize);
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_first(&self, names: &[&[u8]], limit: usize) -> Result<Option<Vec<u8>>> {
+        for name in names {
+            if let Some(data) = self.read_named(name, limit)? {
                 return Ok(Some(data));
             }
         }
@@ -1056,7 +1098,111 @@ fn deliver_wifi_rx(frames: &[Vec<u8>]) {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
+fn drain_wifi_rx_locked(live: &mut LiveWifi, frames: &mut Vec<Vec<u8>>) {
+    while frames.len() < 64 {
+        match live.dev.rx_next_frame() {
+            Ok(Some(f)) => {
+                live.rx_count = live.rx_count.wrapping_add(1);
+                frames.push(f);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn pump_wifi_rx() {
+    let mut rx_frames = Vec::new();
+    {
+        let node = LockNode::new();
+        let mut guard = LIVE_WIFI.lock(&node);
+        let Some(live) = guard.as_mut() else { return };
+        drain_wifi_rx_locked(live, &mut rx_frames);
+    }
+    deliver_wifi_rx(&rx_frames);
+}
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_POLLER_STARTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const WIFI_POLL_INTERVAL_MS: u64 = 10;
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn wifi_rx_poller() -> ! {
+    loop {
+        pump_wifi_rx();
+        if port::kproc::sleep_ms(WIFI_POLL_INTERVAL_MS).is_err() {
+            wait_us(WIFI_POLL_INTERVAL_MS * 1000);
+        }
+    }
+}
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn ensure_wifi_poller() {
+    if WIFI_POLLER_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = port::kproc::kproc_create("wifi-rx", wifi_rx_poller) {
+        WIFI_POLLER_STARTED.store(false, core::sync::atomic::Ordering::Release);
+        println!("raspi4b: wifi rx poller unavailable ({e})");
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    not(dev_exec),
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn ensure_wifi_poller() {}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_tx_post(frame: &[u8]) -> Result<bool> {
+    ensure_wifi_poller();
     let mut rx_frames = Vec::new();
     let result = {
         let node = LockNode::new();
@@ -1064,18 +1210,7 @@ fn wifi_tx_post(frame: &[u8]) -> Result<bool> {
         let Some(live) = guard.as_mut() else {
             return Err("wifi: not initialized");
         };
-        loop {
-            match live.dev.rx_next_frame() {
-                Ok(Some(f)) => {
-                    live.rx_count = live.rx_count.wrapping_add(1);
-                    if rx_frames.len() < 64 {
-                        rx_frames.push(f);
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => break,
-            }
-        }
+        drain_wifi_rx_locked(live, &mut rx_frames);
         match live.dev.tx_frame(frame) {
             Ok(()) => {
                 live.tx_count = live.tx_count.wrapping_add(1);
@@ -1112,6 +1247,7 @@ fn wifi_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
+    ensure_wifi_poller();
     let mut rx_frames = Vec::new();
     let result = {
         let node = LockNode::new();
@@ -1119,19 +1255,8 @@ fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
         let Some(live) = guard.as_mut() else {
             return Err("wifi: not initialized");
         };
-        let res = live.dev.scan_blocking(64);
-        loop {
-            match live.dev.rx_next_frame() {
-                Ok(Some(f)) => {
-                    live.rx_count = live.rx_count.wrapping_add(1);
-                    if rx_frames.len() < 64 {
-                        rx_frames.push(f);
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => break,
-            }
-        }
+        let res = live.dev.scan_blocking(2000);
+        drain_wifi_rx_locked(live, &mut rx_frames);
         res
     };
     deliver_wifi_rx(&rx_frames);
@@ -1150,6 +1275,7 @@ fn wifi_connect(
     security: WifiSecurity,
     psk: Option<&[u8]>,
 ) -> Result<WifiLinkInfo> {
+    ensure_wifi_poller();
     let mut rx_frames = Vec::new();
     let result = {
         let node = LockNode::new();
@@ -1157,7 +1283,7 @@ fn wifi_connect(
         let Some(live) = guard.as_mut() else {
             return Err("wifi: not initialized");
         };
-        let res = (|| -> Result<WifiLinkInfo> {
+        (|| -> Result<WifiLinkInfo> {
             match security {
                 WifiSecurity::Open => {
                     live.dev.connect_open(essid)?;
@@ -1166,15 +1292,15 @@ fn wifi_connect(
                         rssi: 0,
                         channel: 0,
                     });
-                    if info.bssid == [0u8; 6] {
-                        if let Some(e) = live.dev.scan_results().iter().find(|e| e.essid == essid)
-                        {
-                            info = WifiLinkInfo {
-                                bssid: e.bssid,
-                                rssi: e.rssi,
-                                channel: e.channel,
-                            };
-                        }
+                    if info.bssid == [0u8; 6]
+                        && let Some(e) =
+                            live.dev.scan_results().iter().find(|e| e.essid == essid)
+                    {
+                        info = WifiLinkInfo {
+                            bssid: e.bssid,
+                            rssi: e.rssi,
+                            channel: e.channel,
+                        };
                     }
                     Ok(info)
                 }
@@ -1185,55 +1311,43 @@ fn wifi_connect(
                     live.dev.connect_wpa2_psk(essid, psk, spa, snonce)?;
                     let mut connected = false;
                     for _ in 0..2000 {
-                        loop {
-                            match live.dev.rx_next_frame() {
-                                Ok(Some(f)) => {
-                                    live.rx_count = live.rx_count.wrapping_add(1);
-                                    if rx_frames.len() < 64 {
-                                        rx_frames.push(f);
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(_) => break,
-                            }
-                        }
+                        drain_wifi_rx_locked(live, &mut rx_frames);
                         if live.dev.is_connected() {
                             connected = true;
                             break;
                         }
-                        crate::io::delay(5000);
+                        wait_us(1000);
                     }
                     if !connected {
                         let _ = live.dev.disconnect();
                         return Err("wifi: association timeout");
                     }
                     let mut info = live.dev.link_info().ok_or("wifi: no link info")?;
-                    if info.bssid == [0u8; 6] {
-                        if let Ok(st) = live.dev.query_status() {
-                            if st.bssid != [0u8; 6] {
-                                info.bssid = st.bssid;
-                            }
-                            info.rssi = st.rssi;
-                            if st.channel != 0 {
-                                info.channel = st.channel;
-                            }
+                    if info.bssid == [0u8; 6]
+                        && let Ok(st) = live.dev.query_status()
+                    {
+                        if st.bssid != [0u8; 6] {
+                            info.bssid = st.bssid;
+                        }
+                        info.rssi = st.rssi;
+                        if st.channel != 0 {
+                            info.channel = st.channel;
                         }
                     }
-                    if info.bssid == [0u8; 6] {
-                        if let Some(e) = live.dev.scan_results().iter().find(|e| e.essid == essid)
-                        {
-                            info = WifiLinkInfo {
-                                bssid: e.bssid,
-                                rssi: e.rssi,
-                                channel: e.channel,
-                            };
-                        }
+                    if info.bssid == [0u8; 6]
+                        && let Some(e) =
+                            live.dev.scan_results().iter().find(|e| e.essid == essid)
+                    {
+                        info = WifiLinkInfo {
+                            bssid: e.bssid,
+                            rssi: e.rssi,
+                            channel: e.channel,
+                        };
                     }
                     Ok(info)
                 }
             }
-        })();
-        res
+        })()
     };
     deliver_wifi_rx(&rx_frames);
     result
@@ -1247,6 +1361,7 @@ fn wifi_connect(
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 fn wifi_disconnect() -> Result<()> {
+    ensure_wifi_poller();
     let node = LockNode::new();
     let mut guard = LIVE_WIFI.lock(&node);
     let Some(live) = guard.as_mut() else {
@@ -1262,9 +1377,12 @@ fn wifi_disconnect() -> Result<()> {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-fn load_wifi_blob(fat: &Fat32, name: &[u8]) -> Option<Vec<u8>> {
-    let label = core::str::from_utf8(name).unwrap_or("?");
-    match fat.read_named(name, 8 * 1024 * 1024) {
+fn load_wifi_blob(fat: &Fat32, names: &[&[u8]]) -> Option<Vec<u8>> {
+    let label = names
+        .first()
+        .and_then(|name| core::str::from_utf8(name).ok())
+        .unwrap_or("?");
+    match fat.read_first(names, 8 * 1024 * 1024) {
         Ok(Some(data)) => Some(data),
         Ok(None) => {
             println!("raspi4b: wifi firmware {label} missing on boot media — ethernet only");
@@ -1292,15 +1410,21 @@ fn init_wifi(dt: &DeviceTree) {
             return;
         }
     };
-    let fw = match load_wifi_blob(&fat, b"brcmfmac43455-sdio.bin") {
+    let fw = match load_wifi_blob(&fat, &[b"brcmfmac43455-sdio.bin"]) {
         Some(v) => v,
         None => return,
     };
-    let nvram = match load_wifi_blob(&fat, b"brcmfmac43455-sdio.txt") {
+    let nvram = match load_wifi_blob(
+        &fat,
+        &[
+            b"brcmfmac43455-sdio.txt",
+            b"brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
+        ],
+    ) {
         Some(v) => v,
         None => return,
     };
-    let clm = match load_wifi_blob(&fat, b"brcmfmac43455-sdio.clm_blob") {
+    let clm = match load_wifi_blob(&fat, &[b"brcmfmac43455-sdio.clm_blob"]) {
         Some(v) => v,
         None => return,
     };
@@ -1313,23 +1437,37 @@ fn init_wifi(dt: &DeviceTree) {
     let leaked_block: &'static RegBlock = Box::leak(Box::new(block));
     let mmio: &'static RegBlockMmio<'static> =
         Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
-    let host = Sdhci::new(mmio);
+    let mut host = Sdhci::new(mmio);
+    host.set_poll_limit(20_000);
+    let base_clk = host.capabilities().base_clock_hz;
+    let init_div = sdhci_clock_divider(base_clk, 400_000, 128);
+    let run_div = sdhci_clock_divider(base_clk, 25_000_000, 4);
     if host.reset_all().is_err()
         || host.set_bus_power(BusVoltage::V3_3).is_err()
-        || host.set_clock_divider(128).is_err()
+        || host.set_clock_divider(init_div).is_err()
     {
         println!("raspi4b: wifi emmc1 host init failed — ethernet only");
         return;
     }
     let mut ready = false;
-    for _ in 0..1000 {
-        if let Ok(ocr) = host.sdio_send_op_cond(false) {
-            if ocr & drivers::sdhci::OCR_BUSY != 0 {
-                ready = true;
-                break;
+    let mut failures = 0u32;
+    for _ in 0..100 {
+        match host.sdio_send_op_cond(false) {
+            Ok(ocr) => {
+                failures = 0;
+                if ocr & drivers::sdhci::OCR_BUSY != 0 {
+                    ready = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                failures += 1;
+                if failures >= 8 {
+                    break;
+                }
             }
         }
-        crate::io::delay(5000);
+        wait_us(5_000);
     }
     if !ready {
         println!("raspi4b: wifi sdio card not ready — ethernet only");
@@ -1345,7 +1483,15 @@ fn init_wifi(dt: &DeviceTree) {
         return;
     }
     let _ = host.set_block_len(512);
-    let mut dev = Brcmf::new(WifiSdioBus::new(mmio));
+    let _ = host.set_bus_width(BusWidth::Bits1);
+    if host.set_clock_divider(run_div).is_err() {
+        println!("raspi4b: wifi sdio clock switch failed — ethernet only");
+        return;
+    }
+    let mut dev = Brcmf::with_config(
+        WifiSdioBus::new(mmio),
+        BrcmfConfig { ctrl_poll_limit: 256, ..BrcmfConfig::default() },
+    );
     if let Err(e) = dev.boot(&fw, &nvram) {
         println!("raspi4b: wifi firmware boot failed: {e} — ethernet only");
         return;

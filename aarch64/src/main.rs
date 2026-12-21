@@ -6,7 +6,6 @@
 #![feature(core_intrinsics)]
 #![feature(sync_unsafe_cell)]
 #![forbid(unsafe_op_in_unsafe_fn)]
-#![cfg_attr(platform = "orangepi5pro", allow(dead_code, unused_variables))]
 
 mod allocator;
 mod cache;
@@ -164,7 +163,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     // Raspi has no interrupt handlers to arm, so unmask at the point the
     // combined trap::init always unmasked.  Virt deliberately does NOT unmask
     // here — it calls unmask_irq() after GIC + timer + UART RX are armed.
-    #[cfg(not(any(platform = "virt", platform = "raspi4b")))]
+    #[cfg(not(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro")))]
     trap::unmask_irq();
 
     // Virt ELF boot: qemu 11.1.2 passes x0 = 0 and loads no DTB for ELF
@@ -179,7 +178,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     // parse (08-06 — the parse runs at the first /dev/random read, off
     // this recorded address; the DTB is reserved in pagealloc below and
     // its KZERO+PA mapping is never torn down).
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     platform::devcons::set_dtb_va(dtb_va);
 
     // Parse the DTB before we set up memory so we can correctly map it.
@@ -344,6 +343,7 @@ pub extern "C" fn main9(dtb_va: usize) {
         }
     };
     // Consumed only by the dev_exec exec orchestration below.
+    #[cfg(not(dev_exec))]
     let _ = initrd_img;
 
     print_stacks();
@@ -616,13 +616,13 @@ pub extern "C" fn main9(dtb_va: usize) {
         }
     }
 
-    #[cfg(all(not(platform = "virt"), not(platform = "raspi4b")))]
+    #[cfg(all(not(platform = "virt"), not(platform = "raspi4b"), not(platform = "orangepi5pro")))]
     {
         #[allow(clippy::empty_loop)]
         loop {}
     }
 
-    #[cfg(platform = "raspi4b")]
+    #[cfg(any(platform = "raspi4b", platform = "orangepi5pro"))]
     {
         platform::gic::init(&dt);
         platform::gic::enable(platform::timer::CNTP_INTID, 0xA0);
@@ -693,7 +693,7 @@ pub extern "C" fn main9(dtb_va: usize) {
 /// cannot advance.  5 s is orders of magnitude past the real
 /// microsecond-scale bring-up; a miss means the started CPU wedged,
 /// which the caller names loudly rather than hanging the boot on it.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 fn wait_cpu_online(cpu_id: usize) -> bool {
     let budget = platform::timer::raw_counter_freq().saturating_mul(5);
     let start = platform::timer::raw_counter();
@@ -719,7 +719,7 @@ fn wait_cpu_online(cpu_id: usize) -> bool {
 /// `-smp 1` against the 2-CPU static DTBs) start nothing and skip the
 /// self-check cleanly; a STARTED secondary that never publishes online
 /// is a bring-up bug and panics by name.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 pub(crate) fn start_secondaries_and_self_check(dt: &port::fdt::DeviceTree) {
     core::sync::atomic::fence(Ordering::Release);
     let started = smp::start_secondaries(dt);
@@ -752,7 +752,7 @@ pub(crate) fn start_secondaries_and_self_check(dt: &port::fdt::DeviceTree) {
 pub extern "C" fn secondary_main(cpu_id: usize) -> ! {
     // Only virt starts secondary CPUs via PSCI; each needs its GIC interface and
     // generic timer armed before entering the scheduler.
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     {
         // Mirror init_vm's CPACR_EL1.FPEN fix-up on this CPU: PSCI CPU_ON
         // enters the secondary at EL1 with FPEN at its reset value (trap
@@ -794,10 +794,10 @@ mod runtime;
 /// The console's clock (`port::console`): what an `iprint!` bounds its
 /// wait for its lock by — the generic counter (CNTPCT_EL0) in
 /// microseconds at CNTFRQ_EL0, the counter `#c/bintime` reads.
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
 
-#[cfg(any(platform = "virt", platform = "raspi4b"))]
+#[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
 fn console_now_us() -> Option<u64> {
     let hz = u128::from(platform::timer::raw_counter_freq());
     // u128: a counter a few hours up, times a million, overflows u64.
@@ -807,7 +807,7 @@ fn console_now_us() -> Option<u64> {
 /// The cons echo sink — the cooked-mode input echo
 /// writes byte-exact through the device-write path (write_bytes's
 /// Console-lock precedent; devcons never calls it under the INPUT lock).
-#[cfg(all(dev_exec, any(platform = "virt", platform = "raspi4b")))]
+#[cfg(all(dev_exec, any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro")))]
 fn cons_echo(bytes: &[u8]) {
     port::console::write_bytes(bytes);
 }
@@ -929,7 +929,6 @@ fn exec_bootstrap(
     // before userland: pid 1 has never run when it fires.  IRQs stay
     // masked through this — wait_cpu_online's spin budget is wall-clock
     // (CNTPCT), built for the masked dev_exec tail.
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     start_secondaries_and_self_check(dt);
     // SAFETY: frame_ptr names the seeded forkret frame on the proc's
     // kstack (exec_into's construction); this CPU's cur_kstack/cur_frame
@@ -1224,7 +1223,7 @@ pub(crate) fn exec_prologue_with_bootargs(
 
     // Combine PL011 and VirtIO input. Post DEL to the readers' note groups and
     // echo only after dropping the input lock.
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     port::devcons::set_cons_hooks(port::devcons::ConsHooks {
         current: proc::current_pid,
         drain_rx: platform::devcons::cons_read,
@@ -1235,7 +1234,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     });
     // Register the DTB seed and timer jitter sources before the first
     // `/dev/random` read.
-    #[cfg(any(platform = "virt", platform = "raspi4b"))]
+    #[cfg(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))]
     {
         port::devcons::set_random_hooks(port::devcons::RandomHooks {
             rng_seed: platform::devcons::rng_seed_read,

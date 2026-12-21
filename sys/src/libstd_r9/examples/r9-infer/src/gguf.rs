@@ -1,11 +1,12 @@
-//! A safe GGUF v2/v3 reader: header, metadata, tensor table and
-//! dequantization.
+//! A safe GGUF v2/v3 reader: header, metadata, tensor table,
+//! dequantization and block dot products.
 //!
 //! Every count and length is checked against the bytes that remain before
 //! it is used, so a truncated or hostile file is an error, never an index
-//! panic or a huge allocation.  The quantized formats are the four the
-//! engine accepts — `F32`, `F16`, `Q8_0` and `Q4_0` — with the block
-//! layouts llama.cpp defines.
+//! panic or a huge allocation.  The formats the engine accepts are `F32`,
+//! `F16`, `Q8_0`, `Q4_0` and `Q4_K`, with the block layouts llama.cpp
+//! defines.  The block dot products are the scalar reference the SIMD
+//! backends must reproduce.
 
 use std::fmt;
 
@@ -241,6 +242,10 @@ pub enum TensorKind {
     Q8_0,
     /// A 32-element block: `f16` scale and sixteen packed nibbles.
     Q4_0,
+    /// A 256-element super-block: two `f16` scales, twelve bytes of
+    /// packed 6-bit scales and mins, and 128 bytes of 4-bit values.
+    #[allow(non_camel_case_types)]
+    Q4_K,
 }
 
 impl TensorKind {
@@ -251,6 +256,7 @@ impl TensorKind {
             TensorKind::F16 => 1,
             TensorKind::Q4_0 => 2,
             TensorKind::Q8_0 => 8,
+            TensorKind::Q4_K => 12,
         }
     }
 
@@ -261,8 +267,14 @@ impl TensorKind {
             1 => Some(TensorKind::F16),
             2 => Some(TensorKind::Q4_0),
             8 => Some(TensorKind::Q8_0),
+            12 => Some(TensorKind::Q4_K),
             _ => None,
         }
+    }
+
+    /// Whether the format is a block-quantized format.
+    pub const fn is_quantized(self) -> bool {
+        matches!(self, TensorKind::Q8_0 | TensorKind::Q4_0 | TensorKind::Q4_K)
     }
 
     /// How many tensor elements one block holds.
@@ -270,6 +282,7 @@ impl TensorKind {
         match self {
             TensorKind::F32 | TensorKind::F16 => 1,
             TensorKind::Q8_0 | TensorKind::Q4_0 => 32,
+            TensorKind::Q4_K => 256,
         }
     }
 
@@ -280,6 +293,7 @@ impl TensorKind {
             TensorKind::F16 => 2,
             TensorKind::Q8_0 => 34,
             TensorKind::Q4_0 => 18,
+            TensorKind::Q4_K => 144,
         }
     }
 
@@ -553,6 +567,26 @@ pub fn dequantize(kind: TensorKind, raw: &[u8], elements: u64) -> Result<Vec<f32
                 }
             }
         }
+        TensorKind::Q4_K => {
+            for block in raw.chunks_exact(144) {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                let scales = &block[4..16];
+                let qs = &block[16..144];
+                for group in 0..4 {
+                    let packed = &qs[group * 32..(group + 1) * 32];
+                    for half in 0..2 {
+                        let (sc, min) = scale_min_k4(scales, group * 2 + half);
+                        let d1 = d * f32::from(sc);
+                        let m1 = dmin * f32::from(min);
+                        for &byte in packed {
+                            let q = if half == 0 { byte & 0x0f } else { byte >> 4 };
+                            out.push(d1 * f32::from(q) - m1);
+                        }
+                    }
+                }
+            }
+        }
     }
     if out.len() != count {
         return Err(GgufError::BadDequant("dequantized count disagrees with the tensor"));
@@ -585,6 +619,409 @@ pub fn f16_to_f32(bits: u16) -> f32 {
         sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13)
     };
     f32::from_bits(word)
+}
+
+/// Decode one of Q4_K's eight 6-bit sub-block scales and mins.
+pub(crate) fn scale_min_k4(scales: &[u8], index: usize) -> (u8, u8) {
+    debug_assert!(scales.len() >= 12 && index < 8);
+    if index < 4 {
+        (scales[index] & 0x3f, scales[index + 4] & 0x3f)
+    } else {
+        let base = index - 4;
+        let low = scales[8 + base];
+        ((low & 0x0f) | ((scales[base] >> 6) << 4), (low >> 4) | ((scales[4 + base] >> 6) << 4))
+    }
+}
+
+/// Dot product of a stored block row against `x`, keeping the exact
+/// dequantized order of [`dequantize`].
+pub fn dot(kind: TensorKind, raw: &[u8], x: &[f32]) -> Result<f32, GgufError> {
+    let expected = kind
+        .byte_size(x.len() as u64)
+        .ok_or(GgufError::BadDequant("input length is not a whole number of blocks"))?;
+    if expected != raw.len() as u64 {
+        return Err(GgufError::BadDequant("byte length disagrees with the input width"));
+    }
+    match kind {
+        TensorKind::Q8_0 => dot_q8_0(raw, x),
+        TensorKind::Q4_0 => dot_q4_0(raw, x),
+        TensorKind::Q4_K => dot_q4_k(raw, x),
+        TensorKind::F32 | TensorKind::F16 => {
+            let values = dequantize(kind, raw, x.len() as u64)?;
+            let mut total = 0.0f32;
+            for (left, right) in values.iter().zip(x) {
+                total += left * right;
+            }
+            Ok(total)
+        }
+    }
+}
+
+/// Exact scalar block dot for `Q8_0`.
+pub fn dot_q8_0(raw: &[u8], x: &[f32]) -> Result<f32, GgufError> {
+    if !x.len().is_multiple_of(32) || raw.len() != x.len() / 32 * 34 {
+        return Err(GgufError::BadDequant("Q8_0 row shape mismatch"));
+    }
+    let mut total = 0.0f32;
+    for (block, xb) in raw.chunks_exact(34).zip(x.chunks_exact(32)) {
+        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for index in 0..32 {
+            total += (scale * f32::from(block[2 + index] as i8)) * xb[index];
+        }
+    }
+    Ok(total)
+}
+
+/// Exact scalar block dot for `Q4_0`.
+pub fn dot_q4_0(raw: &[u8], x: &[f32]) -> Result<f32, GgufError> {
+    if !x.len().is_multiple_of(32) || raw.len() != x.len() / 32 * 18 {
+        return Err(GgufError::BadDequant("Q4_0 row shape mismatch"));
+    }
+    let mut total = 0.0f32;
+    for (block, xb) in raw.chunks_exact(18).zip(x.chunks_exact(32)) {
+        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for index in 0..16 {
+            let low = f32::from((block[2 + index] & 0x0f) as i8 - 8);
+            total += (scale * low) * xb[index];
+        }
+        for index in 0..16 {
+            let high = f32::from((block[2 + index] >> 4) as i8 - 8);
+            total += (scale * high) * xb[index + 16];
+        }
+    }
+    Ok(total)
+}
+
+/// Exact scalar block dot for `Q4_K`.
+pub fn dot_q4_k(raw: &[u8], x: &[f32]) -> Result<f32, GgufError> {
+    if !x.len().is_multiple_of(256) || raw.len() != x.len() / 256 * 144 {
+        return Err(GgufError::BadDequant("Q4_K row shape mismatch"));
+    }
+    let mut total = 0.0f32;
+    for (block, xb) in raw.chunks_exact(144).zip(x.chunks_exact(256)) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let scales = &block[4..16];
+        let qs = &block[16..144];
+        for group in 0..4 {
+            let packed = &qs[group * 32..(group + 1) * 32];
+            for half in 0..2 {
+                let (sc, min) = scale_min_k4(scales, group * 2 + half);
+                let d1 = d * f32::from(sc);
+                let m1 = dmin * f32::from(min);
+                let offset = (group * 64) + half * 32;
+                for (index, &byte) in packed.iter().enumerate() {
+                    let q = if half == 0 { byte & 0x0f } else { byte >> 4 };
+                    total += (d1 * f32::from(q) - m1) * xb[offset + index];
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// An activation vector quantized to signed 8-bit blocks of 32 values,
+/// the layout the integer dot kernels (`sdot`, `smt.vmadot`) consume.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuantizedActivation {
+    len: usize,
+    scales: Vec<f32>,
+    sums: Vec<i32>,
+    quants: Vec<i8>,
+}
+
+impl QuantizedActivation {
+    /// Quantize each 32-value block with a symmetric `f32` scale.
+    pub fn quantize(x: &[f32]) -> Result<QuantizedActivation, GgufError> {
+        if !x.len().is_multiple_of(32) {
+            return Err(GgufError::BadDequant("activation length is not a multiple of 32"));
+        }
+        let blocks = x.len() / 32;
+        let mut scales = Vec::with_capacity(blocks);
+        let mut sums = Vec::with_capacity(blocks);
+        let mut quants = Vec::with_capacity(x.len());
+        for chunk in x.chunks_exact(32) {
+            let mut max = 0.0f32;
+            for value in chunk {
+                if !value.is_finite() {
+                    return Err(GgufError::BadDequant("activation contains a non-finite value"));
+                }
+                let magnitude = value.abs();
+                if magnitude > max {
+                    max = magnitude;
+                }
+            }
+            let scale = if max == 0.0 { 0.0 } else { max / 127.0 };
+            let mut sum = 0i32;
+            for value in chunk {
+                let quant = if scale == 0.0 {
+                    0i8
+                } else {
+                    (value / scale).round().clamp(-127.0, 127.0) as i8
+                };
+                quants.push(quant);
+                sum += i32::from(quant);
+            }
+            scales.push(scale);
+            sums.push(sum);
+        }
+        Ok(QuantizedActivation { len: x.len(), scales, sums, quants })
+    }
+
+    /// The original activation width.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the activation carries no value.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The scale of each 32-value block.
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    /// The integer sum of each 32-value block.
+    pub fn sums(&self) -> &[i32] {
+        &self.sums
+    }
+
+    /// The `i8` values, contiguous.
+    pub fn quants(&self) -> &[i8] {
+        &self.quants
+    }
+}
+
+/// Integer-block dot of one quantized row against quantized activations.
+///
+/// The arithmetic order is fixed: each block's integer dot is converted
+/// once, scaled, and accumulated in ascending block order.  The `sdot`
+/// and `smt.vmadot` kernels must reproduce this exactly.
+pub fn dot_row_activation(
+    kind: TensorKind,
+    raw_row: &[u8],
+    act: &QuantizedActivation,
+) -> Result<f32, GgufError> {
+    let elements = act.len();
+    let expected = kind
+        .byte_size(elements as u64)
+        .ok_or(GgufError::BadDequant("activation width is not a whole number of blocks"))?;
+    if expected != raw_row.len() as u64 {
+        return Err(GgufError::BadDequant("row bytes disagree with the activation width"));
+    }
+    match kind {
+        TensorKind::Q8_0 => {
+            let mut total = 0.0f32;
+            for (block_index, (block, xb)) in
+                raw_row.chunks_exact(34).zip(act.quants().chunks_exact(32)).enumerate()
+            {
+                let weight_scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let mut dot = 0i32;
+                for index in 0..32 {
+                    dot += i32::from(block[2 + index] as i8) * i32::from(xb[index]);
+                }
+                total += (dot as f32) * (weight_scale * act.scales()[block_index]);
+            }
+            Ok(total)
+        }
+        TensorKind::Q4_0 => {
+            let mut total = 0.0f32;
+            for (block_index, (block, xb)) in
+                raw_row.chunks_exact(18).zip(act.quants().chunks_exact(32)).enumerate()
+            {
+                let weight_scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let mut dot = 0i32;
+                for index in 0..16 {
+                    let low = i32::from(block[2 + index] & 0x0f) - 8;
+                    let high = i32::from(block[2 + index] >> 4) - 8;
+                    dot += low * i32::from(xb[index]) + high * i32::from(xb[index + 16]);
+                }
+                total += (dot as f32) * (weight_scale * act.scales()[block_index]);
+            }
+            Ok(total)
+        }
+        TensorKind::Q4_K => {
+            let mut total = 0.0f32;
+            let mut block_index = 0usize;
+            for block in raw_row.chunks_exact(144) {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                let scales = &block[4..16];
+                let qs = &block[16..144];
+                for group in 0..4 {
+                    let packed = &qs[group * 32..(group + 1) * 32];
+                    for half in 0..2 {
+                        let (sc, min) = scale_min_k4(scales, group * 2 + half);
+                        let weight_scale = d * f32::from(sc);
+                        let weight_min = dmin * f32::from(min);
+                        let xb = &act.quants()[block_index * 32..(block_index + 1) * 32];
+                        let mut dot_quant = 0i32;
+                        for (index, &byte) in packed.iter().enumerate() {
+                            let q = i32::from(if half == 0 { byte & 0x0f } else { byte >> 4 });
+                            dot_quant += q * i32::from(xb[index]);
+                        }
+                        let sum_x = act.sums()[block_index];
+                        total += act.scales()[block_index]
+                            * (weight_scale * dot_quant as f32 - weight_min * sum_x as f32);
+                        block_index += 1;
+                    }
+                }
+            }
+            Ok(total)
+        }
+        TensorKind::F32 | TensorKind::F16 => {
+            Err(GgufError::BadDequant("integer dot requires a block-quantized format"))
+        }
+    }
+}
+
+/// A row-major matrix of block-quantized weights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuantizedMatrix {
+    kind: TensorKind,
+    rows: usize,
+    cols: usize,
+    data: Vec<u8>,
+}
+
+impl QuantizedMatrix {
+    /// Build a matrix from stored block bytes.
+    pub fn new(
+        kind: TensorKind,
+        rows: usize,
+        cols: usize,
+        data: Vec<u8>,
+    ) -> Result<QuantizedMatrix, GgufError> {
+        if !kind.is_quantized() {
+            return Err(GgufError::BadDequant("not a block-quantized format"));
+        }
+        if rows == 0 || cols == 0 {
+            return Err(GgufError::BadDequant("quantized matrix needs positive dimensions"));
+        }
+        let block = kind.block_elements();
+        if !(cols as u64).is_multiple_of(block) {
+            return Err(GgufError::BadDequant("row width is not a whole number of blocks"));
+        }
+        let blocks_per_row = (cols as u64) / block;
+        let expected = (rows as u64)
+            .checked_mul(blocks_per_row)
+            .and_then(|blocks| blocks.checked_mul(kind.block_bytes()))
+            .ok_or(GgufError::Overflow)?;
+        if expected != data.len() as u64 {
+            return Err(GgufError::BadDequant("matrix bytes disagree with its shape"));
+        }
+        Ok(QuantizedMatrix { kind, rows, cols, data })
+    }
+
+    /// Build a matrix from a tensor table row.
+    pub fn from_tensor(file: &GgufFile, tensor: &TensorInfo) -> Result<QuantizedMatrix, GgufError> {
+        if tensor.dims.len() != 2 {
+            return Err(GgufError::BadDequant("quantized matrix tensor must be two-dimensional"));
+        }
+        let cols = usize::try_from(tensor.dims[0]).map_err(|_| GgufError::Overflow)?;
+        let rows = usize::try_from(tensor.dims[1]).map_err(|_| GgufError::Overflow)?;
+        let data = file.tensor_data(tensor)?.to_vec();
+        QuantizedMatrix::new(tensor.kind, rows, cols, data)
+    }
+
+    /// The block format.
+    pub fn kind(&self) -> TensorKind {
+        self.kind
+    }
+
+    /// Output rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Input columns.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The raw stored bytes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// How many blocks one row holds.
+    pub fn blocks_per_row(&self) -> usize {
+        (self.cols as u64 / self.kind.block_elements()) as usize
+    }
+
+    /// One row's stored bytes.
+    pub fn row_bytes(&self, row: usize) -> Result<&[u8], GgufError> {
+        if row >= self.rows {
+            return Err(GgufError::BadDequant("row index is out of bounds"));
+        }
+        let bytes = self
+            .blocks_per_row()
+            .checked_mul(self.kind.block_bytes() as usize)
+            .ok_or(GgufError::Overflow)?;
+        let start = row.checked_mul(bytes).ok_or(GgufError::Overflow)?;
+        self.data
+            .get(start..start + bytes)
+            .ok_or(GgufError::BadDequant("row bytes are out of bounds"))
+    }
+
+    /// Dequantize the whole matrix to `f32`, row-major.
+    pub fn dequantize(&self) -> Result<Vec<f32>, GgufError> {
+        let elements =
+            (self.rows as u64).checked_mul(self.cols as u64).ok_or(GgufError::Overflow)?;
+        dequantize(self.kind, &self.data, elements)
+    }
+
+    /// Exact scalar dot of one row against an `f32` vector.
+    pub fn dot_row(&self, row: usize, x: &[f32]) -> Result<f32, GgufError> {
+        if x.len() != self.cols {
+            return Err(GgufError::BadDequant("input width disagrees with the matrix"));
+        }
+        dot(self.kind, self.row_bytes(row)?, x)
+    }
+
+    /// Integer-block scalar dot of one row against quantized activations.
+    pub fn dot_row_activation(
+        &self,
+        row: usize,
+        act: &QuantizedActivation,
+    ) -> Result<f32, GgufError> {
+        if act.len() != self.cols {
+            return Err(GgufError::BadDequant("activation width disagrees with the matrix"));
+        }
+        dot_row_activation(self.kind, self.row_bytes(row)?, act)
+    }
+
+    /// Exact scalar `f32` matrix-vector multiply (dequantize-and-dot order).
+    pub fn matvec_f32_reference(&self, x: &[f32]) -> Result<Vec<f32>, GgufError> {
+        if x.len() != self.cols {
+            return Err(GgufError::BadDequant("input width disagrees with the matrix"));
+        }
+        let mut out = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            out.push(self.dot_row(row, x)?);
+        }
+        Ok(out)
+    }
+
+    /// Deterministic integer-block matrix-vector multiply.
+    pub fn matvec_int8_reference(&self, x: &[f32]) -> Result<Vec<f32>, GgufError> {
+        if x.len() != self.cols {
+            return Err(GgufError::BadDequant("input width disagrees with the matrix"));
+        }
+        let act = QuantizedActivation::quantize(x)?;
+        let mut out = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            out.push(self.dot_row_activation(row, &act)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Deterministic scalar quantized matrix-vector multiply.
+pub fn matvec_quantized_scalar(weight: &QuantizedMatrix, x: &[f32]) -> Result<Vec<f32>, GgufError> {
+    weight.matvec_int8_reference(x)
 }
 
 fn align_up(value: u64, alignment: u64) -> Result<u64, GgufError> {

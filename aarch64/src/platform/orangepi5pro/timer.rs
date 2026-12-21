@@ -4,6 +4,8 @@
 //! maps to INTID 30.  The 1 kHz tick drives the shared scheduler clock,
 //! watchdog heartbeat and dev_exec input/deadline sweeps.
 
+#![allow(dead_code)]
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aarch64_cpu::registers::{
@@ -116,6 +118,7 @@ pub fn tick() {
     if cpu0 {
         crate::platform::pl011::cons_rx_poll();
         crate::platform::board::poll_usb_hid();
+        crate::platform::board::poll_yt6801();
         if crate::platform::pl011::cons_rx_pending()
             || crate::platform::board::usb_kbd_pending()
             || port::devdraw::mouse_pending()

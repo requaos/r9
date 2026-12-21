@@ -37,6 +37,7 @@ pub fn map_device_register(
 
 /// Map a buffer to device memory
 /// TODO Maybe make this a macro and wrap the error reporting?
+#[allow(dead_code)]
 #[cfg(any(test, not(platform = "virt")))]
 pub fn alloc_device_page(
     id: &'static str,

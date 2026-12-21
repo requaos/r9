@@ -3,31 +3,41 @@
 //!
 //! Probes and publishes: RK3588 TRNG + DW watchdog + HYM8563 RTC/CLKOUT,
 //! pcie2x1l1 NVMe (`#S` devsd) via DWC PCIe + Naneng CombPHY, the 128 GB
-//! eMMC (`dwcmshc`), AP6256 SDIO prep (`dw-mshc`) and xHCI USB 3.0/HID.
-//! Every init is tolerant on absence; Track 1's YT6801 (pcie2x1l2) and
-//! simplefb (`#i`) hookups are explicit `WAVE2-HOOKUP` stubs below.
+//! eMMC (`dwcmshc`), AP6256 SDIO prep (`dw-mshc`), xHCI USB 3.0/HID,
+//! pcie2x1l2 YT6801 Ethernet (`#l`) and simplefb (`#i`).
+//! Every init is tolerant on absence.
 
 #![allow(dead_code)]
 
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(test, feature = "drv-usb-hid", feature = "drv-yt6801"))]
 use alloc::boxed::Box;
 #[cfg(any(test, feature = "drv-nvme"))]
 use alloc::vec;
-#[cfg(any(test, feature = "drv-nvme", feature = "drv-usb-hid"))]
+#[cfg(any(test, feature = "drv-nvme", feature = "drv-usb-hid", feature = "drv-yt6801"))]
 use alloc::vec::Vec;
-#[cfg(any(test, feature = "drv-rk3588-aux"))]
+#[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-simplefb"))]
 use core::cell::SyncUnsafeCell;
 #[cfg(any(test, feature = "drv-rk3588-aux"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(any(test, feature = "drv-rk3588-soc", feature = "drv-nvme"))]
+#[cfg(any(
+    test,
+    feature = "drv-rk3588-soc",
+    feature = "drv-nvme",
+    feature = "drv-yt6801",
+    feature = "drv-simplefb"
+))]
 use port::Result;
+#[cfg(any(test, feature = "drv-simplefb"))]
+use port::devdraw::{Framebuffer2D, Rect};
+#[cfg(any(test, feature = "drv-yt6801"))]
+use port::devether::EtherDriverOps;
 use drivers::driver_registry::{
     FdtDriver, PciDevice, PciDriver, PciMatch, ProbePriority, probe_fdt_table_cmdline,
     probe_pci_table_cmdline,
 };
 use port::fdt::DeviceTree;
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(test, feature = "drv-usb-hid", feature = "drv-yt6801"))]
 use port::mcslock::IrqSpinLock;
 #[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-nvme", feature = "drv-sdhci"))]
 use port::mcslock::Lock;
@@ -36,12 +46,19 @@ use port::mcslock::Lock;
     feature = "drv-rk3588-aux",
     feature = "drv-nvme",
     feature = "drv-sdhci",
-    feature = "drv-usb-hid"
+    feature = "drv-usb-hid",
+    feature = "drv-yt6801"
 ))]
 use port::mcslock::LockNode;
-#[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-nvme"))]
+#[cfg(any(
+    test,
+    feature = "drv-rk3588-aux",
+    feature = "drv-nvme",
+    feature = "drv-yt6801",
+    feature = "drv-simplefb"
+))]
 use port::mem::{PhysAddr, PhysRange};
-#[cfg(any(test, feature = "drv-usb-hid"))]
+#[cfg(any(test, feature = "drv-usb-hid", feature = "drv-yt6801"))]
 use port::smp::LockRank;
 
 #[cfg(any(
@@ -74,6 +91,11 @@ use drivers::dw_mshc::{
         feature = "drv-nvme",
         feature = "drv-dwc-pcie",
         feature = "drv-rk3588-soc"
+    ),
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
     )
 ))]
 use drivers::dwc_pcie::{
@@ -98,11 +120,18 @@ use drivers::rk3588_soc::{GpioPin, GpioV2, gpio_bank_base};
         feature = "drv-nvme",
         feature = "drv-dwc-pcie",
         feature = "drv-rk3588-soc"
+    ),
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
     )
 ))]
 use drivers::rk3588_soc::{CombPhy, PcieApb};
 #[cfg(any(test, feature = "drv-sdhci"))]
 use drivers::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
+#[cfg(any(test, feature = "drv-simplefb"))]
+use drivers::simplefb::SimpleFbConfig;
 #[cfg(any(test, feature = "drv-usb-hid"))]
 use drivers::usb_hid::{MouseSample, XhciHidHost};
 
@@ -112,13 +141,19 @@ use drivers::usb_hid::{MouseSample, XhciHidHost};
     feature = "drv-nvme",
     feature = "drv-sdhci",
     feature = "drv-dw-mshc",
-    feature = "drv-usb-hid"
+    feature = "drv-usb-hid",
+    feature = "drv-yt6801"
 ))]
 use super::drivers::{Mmio, map_block};
 #[cfg(any(
     test,
     all(
         feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    ),
+    all(
+        feature = "drv-yt6801",
         feature = "drv-dwc-pcie",
         feature = "drv-rk3588-soc"
     )
@@ -189,7 +224,7 @@ pub const GPIO_WIFI_WL_REG_ON: GpioPin = GpioPin::new(0, 3, 0, false);
 #[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_USB_VBUS: GpioPin = GpioPin::new(0, 2, 4, true);
 
-// pcie2x1l2 / YT6801 wiring reserved for Track 1 (WAVE2-HOOKUP).
+// pcie2x1l2 / YT6801 wiring.
 pub const YT6801_APB_BASE: u64 = 0xFE19_0000;
 pub const YT6801_DBI_BASE: u64 = 0x0000_000A_4100_0000;
 pub const YT6801_CFG_BASE: u64 = 0xF400_0000;
@@ -204,17 +239,21 @@ pub const GPIO_ETH_POWER: GpioPin = GpioPin::new(3, 1, 7, true);
 #[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_ETH_PERST: GpioPin = GpioPin::new(3, 3, 1, true);
 
-fn delay_ms(ms: u64) {
+fn delay_us(us: u64) {
     let hz = super::timer::raw_counter_freq();
     if hz > 0 {
-        let delta = hz.saturating_mul(ms) / 1000;
+        let delta = hz.saturating_mul(us) / 1_000_000;
         let start = super::timer::raw_counter();
         while super::timer::raw_counter().wrapping_sub(start) < delta {
             core::hint::spin_loop();
         }
     } else {
-        crate::io::delay((ms as u32).saturating_mul(1000));
+        crate::io::delay(us.min(u64::from(u32::MAX)) as u32);
     }
+}
+
+fn delay_ms(ms: u64) {
+    delay_us(ms.saturating_mul(1000));
 }
 
 #[cfg(any(test, feature = "drv-rk3588-soc"))]
@@ -569,7 +608,7 @@ fn nvme_read_sectors(
     sector512: u64,
     out: &mut [u8],
 ) -> Result<()> {
-    if out.is_empty() || out.len() % 512 != 0 {
+    if out.is_empty() || !out.len().is_multiple_of(512) {
         return Err("nvme: read length not 512-aligned");
     }
     let block_size = u64::from(ctrl.block_size());
@@ -612,7 +651,7 @@ fn nvme_write_sectors(
     sector512: u64,
     data: &[u8],
 ) -> Result<()> {
-    if data.is_empty() || data.len() % 512 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(512) {
         return Err("nvme: write length not 512-aligned");
     }
     let block_size = u64::from(ctrl.block_size());
@@ -668,7 +707,7 @@ fn nvme_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
             }
         }
         (VIRTIO_BLK_T_OUT, SdData::Write(bytes)) => {
-            nvme_write_dispatch(&mut nvme.ctrl, req.sector, bytes)
+            nvme_write_sectors(&mut nvme.ctrl, req.sector, bytes)
         }
         (VIRTIO_BLK_T_FLUSH, _) => nvme.ctrl.flush(1),
         (VIRTIO_BLK_T_DISCARD, SdData::Discard { sectors }) => {
@@ -683,22 +722,6 @@ fn nvme_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
     };
     nvme.pending_ok = Some(res.is_ok());
     Ok(())
-}
-
-#[cfg(any(
-    test,
-    all(
-        feature = "drv-nvme",
-        feature = "drv-dwc-pcie",
-        feature = "drv-rk3588-soc"
-    )
-))]
-fn nvme_write_dispatch(
-    ctrl: &mut NvmeController<Mmio, OpiNvmeDma>,
-    sector512: u64,
-    data: &[u8],
-) -> Result<()> {
-    nvme_write_sectors(ctrl, sector512, data)
 }
 
 #[cfg(any(
@@ -1100,11 +1123,11 @@ pub fn init_sdio_wifi_prep(dt: &DeviceTree) {
     let _ = host.sd_cmd0();
     let mut ocr_ok = false;
     for _ in 0..100 {
-        if let Ok(resp) = host.sdio_cmd5(0x00FF_8000, false) {
-            if resp[0] & (1 << 31) != 0 {
-                ocr_ok = true;
-                break;
-            }
+        if let Ok(resp) = host.sdio_cmd5(0x00FF_8000, false)
+            && resp[0] & (1 << 31) != 0
+        {
+            ocr_ok = true;
+            break;
         }
         delay_ms(1);
     }
@@ -1245,25 +1268,711 @@ fn init_xhci(dt: &DeviceTree) {
 }
 
 // ---------------------------------------------------------------------------
-// WAVE2-HOOKUP stubs (Track 1 owns these drivers)
+// Motorcomm YT6801 PCIe GbE on pcie2x1l2 -> #l (devether)
 // ---------------------------------------------------------------------------
 
-/// WAVE2-HOOKUP: Track 1 owns `drivers::yt6801` (Motorcomm YT6801 on
-/// pcie2x1l2 @ 0xFE19_0000, combphy0_ps @ 0xFEE0_0000, GPIO3_B7 power and
-/// GPIO3_D1 PERST#).  Track 2 keeps this stub so the platform compiles and
-/// boots independently; replace with the real `drivers::yt6801` bind into
-/// `port::devether` once Track 1 exports the driver.
-fn init_yt6801_stub() {
-    println!("orangepi5pro: yt6801 pcie2x1l2 deferred to Track 1 (WAVE2-HOOKUP)");
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_IO_BASE: u64 = 0xF410_0000;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_IO_SIZE: u64 = 0x10_0000;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_MEM32_SIZE: u64 = 14 * 1024 * 1024;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_MEM64_SIZE: u64 = 1 << 30;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_CFG_SIZE: u64 = 0x10_0000;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_DBI_SIZE: usize = 0x40_0000;
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_RING_LEN: usize = 16;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_TX_RING_OFF: u64 = 0x0000;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_RX_RING_OFF: u64 = 0x1000;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_FRAME_OFF: u64 = 0x2000;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_FRAME_SIZE: usize = 2048;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_FRAME_COUNT: usize = 32;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+const YT_DMA_MAP_LEN: usize = 0x12000;
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+struct YtBar {
+    mmio: Mmio,
 }
 
-/// WAVE2-HOOKUP: Track 1 owns `drivers::simplefb` (`#i` devdraw).  Replace this
-/// stub with `drivers::simplefb::find_fdt_node` / `SimpleFbConfig` scanout
-/// publication once Track 1 lands the driver.
-fn init_simplefb_stub(dt: &DeviceTree) {
-    let has_node = dt.find_compatible("simple-framebuffer").next().is_some();
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+impl drivers::yt6801::Yt6801Bar for YtBar {
+    fn read32(&self, off: usize) -> u32 {
+        self.mmio.read32(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.mmio.write32(off, val);
+    }
+
+    fn delay_us(&self, us: u32) {
+        delay_us(u64::from(us));
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+struct YtDma {
+    dma: ContigDma,
+    used: [bool; YT_FRAME_COUNT],
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+impl YtDma {
+    fn new(dma: ContigDma) -> Self {
+        Self { dma, used: [false; YT_FRAME_COUNT] }
+    }
+
+    fn frame_phys(&self, index: usize) -> u64 {
+        self.dma.base_pa + YT_FRAME_OFF + (index * YT_FRAME_SIZE) as u64
+    }
+
+    fn frame_index(&self, phys: u64) -> Option<usize> {
+        let start = self.dma.base_pa + YT_FRAME_OFF;
+        let end = start + (YT_FRAME_COUNT * YT_FRAME_SIZE) as u64;
+        if phys < start || phys >= end {
+            return None;
+        }
+        let rel = (phys - start) as usize;
+        rel.is_multiple_of(YT_FRAME_SIZE).then_some(rel / YT_FRAME_SIZE)
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+impl drivers::dwmac4::DwmacDma for YtDma {
+    fn read_desc(&self, phys: u64) -> [u32; 4] {
+        let mut bytes = [0u8; 16];
+        if self.dma.read_bytes(phys, &mut bytes).is_err() {
+            return [0; 4];
+        }
+        let mut words = [0u32; 4];
+        for (i, word) in words.iter_mut().enumerate() {
+            let off = i * 4;
+            *word = u32::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]);
+        }
+        words
+    }
+
+    fn write_desc(&mut self, phys: u64, desc: [u32; 4]) {
+        let mut bytes = [0u8; 16];
+        for (i, word) in desc.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let _ = self.dma.write_bytes(phys, &bytes);
+    }
+
+    fn alloc_frame(&mut self, len: usize) -> Option<u64> {
+        if len == 0 || len > YT_FRAME_SIZE {
+            return None;
+        }
+        let idx = self.used.iter().position(|used| !*used)?;
+        self.used[idx] = true;
+        Some(self.frame_phys(idx))
+    }
+
+    fn free_frame(&mut self, phys: u64) {
+        if let Some(idx) = self.frame_index(phys) {
+            self.used[idx] = false;
+        }
+    }
+
+    fn read_frame(&self, phys: u64, dst: &mut [u8]) -> usize {
+        let n = dst.len().min(YT_FRAME_SIZE);
+        if n == 0 || self.dma.read_bytes(phys, &mut dst[..n]).is_err() {
+            return 0;
+        }
+        n
+    }
+
+    fn write_frame(&mut self, phys: u64, src: &[u8]) -> usize {
+        let n = src.len().min(YT_FRAME_SIZE);
+        if n == 0 || self.dma.write_bytes(phys, &src[..n]).is_err() {
+            return 0;
+        }
+        n
+    }
+
+    fn sync_for_device(&self, phys: u64, len: usize) {
+        self.dma.sync_for_device(phys, len);
+    }
+
+    fn sync_for_cpu(&self, phys: u64, len: usize) {
+        self.dma.sync_for_cpu(phys, len);
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+struct LiveYt6801 {
+    dev: drivers::yt6801::Yt6801Devether<'static, YtBar, YtDma>,
+    link_up: bool,
+    link_polls: u32,
+}
+
+// SAFETY: LiveYt6801 is exclusively accessed under the LIVE_YT6801 IrqSpinLock.
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+unsafe impl Send for LiveYt6801 {}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+static LIVE_YT6801: IrqSpinLock<Option<LiveYt6801>> =
+    IrqSpinLock::new("orangepi5pro-yt6801", LockRank::NetIrq, None);
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn yt6801_tx_post(frame: &[u8]) -> Result<bool> {
+    let node = LockNode::new();
+    let mut guard = LIVE_YT6801.lock(&node);
+    let Some(live) = guard.as_mut() else {
+        return Err("yt6801: not initialized");
+    };
+    live.dev.tx_post(frame)
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn yt6801_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
+    let node = LockNode::new();
+    let guard = LIVE_YT6801.lock(&node);
+    guard.as_ref().map_or([(0, 0, 0, 0, 0); 2], |live| live.dev.ifstats())
+}
+
+/// Poll YT6801 RX/TX rings and link state from the CPU0 timer tick.
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+pub fn poll_yt6801() {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let tx_done;
+    let mut link_change = None;
+    {
+        let node = LockNode::new();
+        let mut guard = LIVE_YT6801.lock(&node);
+        let Some(live) = guard.as_mut() else { return };
+        tx_done = live.dev.service_irq(&mut frames).unwrap_or(false);
+        live.link_polls = live.link_polls.wrapping_add(1);
+        if live.link_polls.is_multiple_of(1024)
+            && let Ok(state) = live.dev.update_link()
+            && state.up != live.link_up
+        {
+            live.link_up = state.up;
+            link_change = Some(state.up);
+        }
+    }
+    for frame in frames {
+        port::devether::rx_ingress(&frame);
+    }
+    if tx_done {
+        port::devether::tx_retired();
+    }
+    if let Some(up) = link_change {
+        port::devether::on_link_change(up);
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn program_eth_cfg_target(dbi: &Mmio, bus: u8, dev: u8, func: u8) -> Result<()> {
+    let target = (u64::from(bus) << 24)
+        | (u64::from(dev & 0x1F) << 19)
+        | (u64::from(func & 7) << 16);
+    dwc_pcie::program_outbound_atu(
+        dbi,
+        &OutboundRegion {
+            region: 0,
+            kind: AtuType::Cfg1,
+            cpu_base: YT6801_CFG_BASE,
+            pci_target: target,
+            size: YT_CFG_SIZE,
+        },
+    )
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn init_yt6801() {
+    let _ = drive_gpio(GPIO_ETH_POWER, true);
+    delay_ms(50);
+    let _ = drive_gpio(GPIO_ETH_PERST, true);
+    delay_ms(20);
+
+    let apb = match map_block("pcie2x1l2-apb", YT6801_APB_BASE, 0x10000) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: apb map failed: {e}");
+            return;
+        }
+    };
+    let pcie_apb = PcieApb::new(&apb);
+    pcie_apb.disable_ltssm();
+    pcie_apb.init_rc();
+
+    let phy = match map_block("combphy0_ps", YT6801_PHY_BASE, 0x100) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: combphy0_ps map failed: {e}");
+            return;
+        }
+    };
+    let pipe_grf = match map_block("pipe_phy0_grf_eth", PIPE_PHY0_GRF_BASE, 0x1000) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: pipe_phy0_grf map failed: {e}");
+            return;
+        }
+    };
+    CombPhy::new(&phy, &pipe_grf).init_pcie_100mhz();
+    delay_ms(20);
+    let _ = drive_gpio(GPIO_ETH_PERST, false);
+    delay_ms(20);
+    pcie_apb.enable_ltssm();
+
+    let mut link_up = false;
+    for _ in 0..2000 {
+        if pcie_apb.link_up() {
+            link_up = true;
+            break;
+        }
+        delay_ms(1);
+    }
+    if !link_up {
+        println!("orangepi5pro: yt6801: pcie2x1l2 link down");
+        return;
+    }
+    let _ = pcie_apb.mask_intx(0);
+
+    let dbi = match map_block("pcie2x1l2-dbi", YT6801_DBI_BASE, YT_DBI_SIZE) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: dbi map failed: {e}");
+            return;
+        }
+    };
+    let cfg = match map_block("pcie2x1l2-cfg", YT6801_CFG_BASE, YT_CFG_SIZE as usize) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: cfg map failed: {e}");
+            return;
+        }
+    };
+
+    let rc_cfg = RcConfig {
+        lanes: 1,
+        max_speed: LinkSpeed::Gen2,
+        primary_bus: YT6801_BUS_START,
+        secondary_bus: YT6801_BUS_START,
+        subordinate_bus: YT6801_BUS_END,
+        mem_base: YT6801_MEM32_BASE as u32,
+        mem_limit: (YT6801_MEM32_BASE + YT_MEM32_SIZE - 1) as u32,
+        io_base: YT_IO_BASE as u32,
+        io_limit: (YT_IO_BASE + YT_IO_SIZE - 1) as u32,
+    };
+    if let Err(e) = dwc_pcie::setup_root_complex(&dbi, &rc_cfg) {
+        println!("orangepi5pro: yt6801: root complex setup failed: {e}");
+        return;
+    }
+    if let Err(e) = dwc_pcie::set_n_fts(&dbi) {
+        println!("orangepi5pro: yt6801: n_fts quirk failed: {e}");
+    }
+    let _ = dwc_pcie::with_dbi_ro(&dbi, || -> Result<()> {
+        dbi.write32(PCI_BAR0_OFF, 0);
+        dbi.write32(PCI_BAR0_OFF + 4, 0);
+        Ok(())
+    });
+    if let Err(e) =
+        dwc_pcie::program_outbound_atu(&dbi, &OutboundRegion::io(1, YT_IO_BASE, YT_IO_BASE, YT_IO_SIZE))
+    {
+        println!("orangepi5pro: yt6801: io iATU failed: {e}");
+    }
+    if let Err(e) = dwc_pcie::program_outbound_atu(
+        &dbi,
+        &OutboundRegion::mem(2, YT6801_MEM32_BASE, YT6801_MEM32_BASE, YT_MEM32_SIZE),
+    ) {
+        println!("orangepi5pro: yt6801: mem32 iATU failed: {e}");
+    }
+    if let Err(e) = dwc_pcie::program_outbound_atu(
+        &dbi,
+        &OutboundRegion::mem(3, YT6801_MEM64_BASE, YT6801_MEM64_BASE, YT_MEM64_SIZE),
+    ) {
+        println!("orangepi5pro: yt6801: mem64 iATU failed: {e}");
+    }
+
+    let mut found: Option<(u8, u8)> = None;
+    'scan: for bus in YT6801_BUS_START..=YT6801_BUS_END {
+        for dev in 0..4u8 {
+            if program_eth_cfg_target(&dbi, bus, dev, 0).is_err() {
+                continue;
+            }
+            let id = dwc_pcie::cfg_read32(&cfg, 0, 0, 0, 0);
+            if id & 0xFFFF != 0xFFFF {
+                found = Some((bus, dev));
+                break 'scan;
+            }
+        }
+    }
+    let Some((bus, dev)) = found else {
+        println!(
+            "orangepi5pro: yt6801: no PCIe endpoint on buses {YT6801_BUS_START:#x}..{YT6801_BUS_END:#x}"
+        );
+        return;
+    };
+    let _ = program_eth_cfg_target(&dbi, bus, dev, 0);
+    let mut alloc = match BarAllocator::new(YT6801_MEM32_BASE, YT_MEM32_SIZE) {
+        Ok(a) => a,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: BAR allocator failed: {e}");
+            return;
+        }
+    };
+    let ep = match dwc_pcie::probe_endpoint(&cfg, 0, 0, 0, &mut alloc) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: endpoint probe failed: {e}");
+            return;
+        }
+    };
+    if !drivers::yt6801::pci_id_matches(ep.vendor_id, ep.device_id) {
+        println!(
+            "orangepi5pro: yt6801: unexpected endpoint {:04x}:{:04x}",
+            ep.vendor_id, ep.device_id
+        );
+        return;
+    }
+    let Some(bar) = ep.bars.iter().find(|b| b.index == 0) else {
+        println!("orangepi5pro: yt6801: endpoint has no BAR0");
+        return;
+    };
+    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar.address), bar.size as usize);
+    let bar_virt = match crate::deviceutil::map_device_register(
+        "yt6801-bar0",
+        bar_phys,
+        crate::vm::PageSize::Page4K,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: BAR0 map failed: {e}");
+            return;
+        }
+    };
+    let dma_block = match alloc_contig_dma("yt6801-dma", YT_DMA_MAP_LEN) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: DMA block failed: {e}");
+            return;
+        }
+    };
+    let tx_ring = dma_block.base_pa + YT_TX_RING_OFF;
+    let rx_ring = dma_block.base_pa + YT_RX_RING_OFF;
+    let mut cfg = drivers::dwmac4::DwmacConfig::new(tx_ring, rx_ring, YT_RING_LEN);
+    cfg.poll_limit = 5000;
+    let yt_bar: &'static YtBar = Box::leak(Box::new(YtBar { mmio: Mmio::new(bar_virt) }));
+    let mut driver = drivers::yt6801::Yt6801::new(yt_bar, YtDma::new(dma_block), cfg);
+    let m = super::mailbox::get_board_macaddr();
+    let fallback = [m.a, m.b, m.c, m.d, m.e, m.f];
+    if let Err(e) = driver.bringup(Some(fallback)) {
+        println!("orangepi5pro: yt6801: bring-up failed: {e}");
+        return;
+    }
+    let phy_id = driver.phy_id().unwrap_or(0);
+    let _ = driver.soft_reset_phy();
+    let _ = driver.restart_autoneg();
+    let link_up = match driver.update_link() {
+        Ok(state) => state.up,
+        Err(e) => {
+            println!("orangepi5pro: yt6801: link poll failed: {e}");
+            false
+        }
+    };
+    if !link_up {
+        driver.program_link(&drivers::phy_yt8531::LinkState {
+            up: false,
+            speed: drivers::phy_yt8531::LinkSpeed::Speed1000,
+            full_duplex: true,
+        });
+    }
+    if let Err(e) = driver.rx_refill() {
+        println!("orangepi5pro: yt6801: rx ring fill failed: {e}");
+        return;
+    }
+    driver.start();
+    let eth_dev = drivers::yt6801::Yt6801Devether::new(driver);
+    let eth_mac = eth_dev.mac();
+    {
+        let node = LockNode::new();
+        *LIVE_YT6801.lock(&node) = Some(LiveYt6801 { dev: eth_dev, link_up, link_polls: 0 });
+    }
+    port::devether::publish_driver(EtherDriverOps {
+        mac: eth_mac,
+        tx_post: yt6801_tx_post,
+        ifstats: yt6801_ifstats,
+    });
     println!(
-        "orangepi5pro: simplefb #i deferred to Track 1 (WAVE2-HOOKUP; fdt simple-framebuffer node={has_node})"
+        "orangepi5pro: yt6801 pcie {:04x}:{:04x} bus={bus:#x} dev={dev} bar0={:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} phy={phy_id:#x} link_up={link_up} (polling)",
+        ep.vendor_id,
+        ep.device_id,
+        bar.address,
+        eth_mac[0],
+        eth_mac[1],
+        eth_mac[2],
+        eth_mac[3],
+        eth_mac[4],
+        eth_mac[5]
+    );
+}
+
+#[cfg(not(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+)))]
+pub fn poll_yt6801() {}
+
+// ---------------------------------------------------------------------------
+// SimpleFB / GOP 2D framebuffer -> #i (devdraw)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "drv-simplefb"))]
+struct LiveSimpleFb {
+    config: SimpleFbConfig,
+    va: usize,
+}
+
+#[cfg(any(test, feature = "drv-simplefb"))]
+static LIVE_SIMPLEFB: SyncUnsafeCell<Option<LiveSimpleFb>> = SyncUnsafeCell::new(None);
+
+#[cfg(any(test, feature = "drv-simplefb"))]
+fn simplefb_scanout(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
+    // SAFETY: LIVE_SIMPLEFB is published once during single-CPU boot before
+    // set_scanout_hook exposes this callback; read-only thereafter.
+    let live = unsafe { &*LIVE_SIMPLEFB.get() };
+    let Some(live) = live.as_ref() else {
+        return Err("orangepi5pro-simplefb: not initialized");
+    };
+    let len = live.config.size as usize;
+    // SAFETY: va maps live.config.size bytes of the simple-framebuffer MMIO
+    // region for the kernel lifetime; scanout is serialized by devdraw.
+    let dst = unsafe { core::slice::from_raw_parts_mut(live.va as *mut u8, len) };
+    live.config.scanout_flush(dst, fb, dirty)
+}
+
+#[cfg(any(test, feature = "drv-simplefb"))]
+fn init_simplefb(dt: &DeviceTree) {
+    let config = match SimpleFbConfig::from_fdt(dt) {
+        Ok(config) => config,
+        Err(e) => {
+            println!("orangepi5pro: simplefb unavailable: {e}");
+            return;
+        }
+    };
+    let phys = PhysRange::with_len(config.phys_addr, config.size as usize);
+    let va = match crate::deviceutil::map_device_register(
+        "simple-framebuffer",
+        phys,
+        crate::vm::PageSize::Page4K,
+    ) {
+        Ok(range) => range.start(),
+        Err(e) => {
+            println!("orangepi5pro: simplefb map failed: {e}");
+            return;
+        }
+    };
+    // SAFETY: single-CPU boot context before set_scanout_hook publishes simplefb_scanout.
+    unsafe { *LIVE_SIMPLEFB.get() = Some(LiveSimpleFb { config, va }) };
+    port::devdraw::set_scanout_hook(simplefb_scanout);
+    port::devdraw::publish_screen(config.width, config.height, None);
+    println!(
+        "orangepi5pro: simplefb #i {}x{} {:?} stride={} pa={:#x}",
+        config.width, config.height, config.format, config.stride, config.phys_addr
     );
 }
 
@@ -1347,13 +2056,20 @@ fn probe_xhci(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<
 
 #[cfg(any(test, feature = "drv-simplefb"))]
 fn probe_simplefb(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
-    init_simplefb_stub(dt);
+    init_simplefb(dt);
     Ok(())
 }
 
-#[cfg(any(test, feature = "drv-yt6801"))]
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-yt6801",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn probe_yt6801(_ctx: &mut (), _dev: &PciDevice) -> port::Result<()> {
-    init_yt6801_stub();
+    init_yt6801();
     Ok(())
 }
 
@@ -1445,7 +2161,14 @@ const FDT_DRIVERS: &[FdtDriver<()>] = &[
 ];
 
 const PCI_DRIVERS: &[PciDriver<(), PciDevice>] = &[
-    #[cfg(any(test, feature = "drv-yt6801"))]
+    #[cfg(any(
+        test,
+        all(
+            feature = "drv-yt6801",
+            feature = "drv-dwc-pcie",
+            feature = "drv-rk3588-soc"
+        )
+    ))]
     PciDriver {
         name: "yt6801",
         matcher: PciMatch {

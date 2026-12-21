@@ -11,7 +11,12 @@ use std::sync::Arc;
 
 use r9_venus::{BlobUsage, GpuBlob, GpuContext, GpuTransport, VenusCmdBuf, VenusError};
 
-use crate::gguf::{GgufError, GgufFile};
+pub use crate::backend::{
+    BackendKernel, NativeBackend, NeonBackend, RvvImeBackend, native_backend,
+};
+use crate::gguf::{
+    GgufError, GgufFile, QuantizedActivation, QuantizedMatrix, matvec_quantized_scalar,
+};
 use crate::pipeline::StageRange;
 
 /// Every refusal the inference engine reports.
@@ -152,6 +157,35 @@ pub struct LayerWeights {
     pub ffn_down: Vec<f32>,
 }
 
+/// One layer's block-quantized projections.  Norms stay `f32`.
+pub struct QuantizedLayerWeights {
+    /// The query projection, when stored as a quantized block format.
+    pub attn_q: Option<QuantizedMatrix>,
+    /// The key projection, when stored as a quantized block format.
+    pub attn_k: Option<QuantizedMatrix>,
+    /// The value projection, when stored as a quantized block format.
+    pub attn_v: Option<QuantizedMatrix>,
+    /// The output projection, when stored as a quantized block format.
+    pub attn_out: Option<QuantizedMatrix>,
+    /// The SwiGLU gate, when stored as a quantized block format.
+    pub ffn_gate: Option<QuantizedMatrix>,
+    /// The SwiGLU up projection, when stored as a quantized block format.
+    pub ffn_up: Option<QuantizedMatrix>,
+    /// The SwiGLU down projection, when stored as a quantized block format.
+    pub ffn_down: Option<QuantizedMatrix>,
+}
+
+/// A model's block-quantized tensors, keeping the stored bytes the SIMD
+/// backends consume instead of only their `f32` dequantization.
+pub struct QuantizedWeights {
+    /// The token embedding table, when stored quantized.
+    pub token_embd: Option<QuantizedMatrix>,
+    /// The layers' quantized projections.
+    pub layers: Vec<QuantizedLayerWeights>,
+    /// The LM head, when stored quantized.
+    pub output: Option<QuantizedMatrix>,
+}
+
 /// A whole model's weights.
 pub struct ModelWeights {
     /// The hyperparameters.
@@ -164,6 +198,8 @@ pub struct ModelWeights {
     pub output_norm: Vec<f32>,
     /// The LM head, `vocab x hidden`.
     pub output: Vec<f32>,
+    /// The stored quantized projections, when the GGUF carries any.
+    pub quantized: Option<QuantizedWeights>,
 }
 
 impl ModelWeights {
@@ -209,27 +245,71 @@ impl ModelWeights {
         let kv_dim = config.kv_dim();
 
         let token_embd = load(file, "token_embd.weight", hidden * vocab)?;
+        let quantized_token_embd = load_quantized(file, "token_embd.weight", vocab, hidden)?;
         let mut layers = Vec::with_capacity(n_layers);
+        let mut quantized_layers = Vec::with_capacity(n_layers);
+        let mut any_quantized = quantized_token_embd.is_some();
         for layer in 0..n_layers {
             let prefix = format!("blk.{layer}.");
+            let attn_q_name = format!("{prefix}attn_q.weight");
+            let attn_k_name = format!("{prefix}attn_k.weight");
+            let attn_v_name = format!("{prefix}attn_v.weight");
+            let attn_out_name = format!("{prefix}attn_output.weight");
+            let ffn_gate_name = format!("{prefix}ffn_gate.weight");
+            let ffn_up_name = format!("{prefix}ffn_up.weight");
+            let ffn_down_name = format!("{prefix}ffn_down.weight");
+            let attn_q = load(file, &attn_q_name, hidden * hidden)?;
+            let attn_k = load(file, &attn_k_name, kv_dim * hidden)?;
+            let attn_v = load(file, &attn_v_name, kv_dim * hidden)?;
+            let attn_out = load(file, &attn_out_name, hidden * hidden)?;
+            let ffn_gate = load(file, &ffn_gate_name, ffn * hidden)?;
+            let ffn_up = load(file, &ffn_up_name, ffn * hidden)?;
+            let ffn_down = load(file, &ffn_down_name, hidden * ffn)?;
+            let q = QuantizedLayerWeights {
+                attn_q: load_quantized(file, &attn_q_name, hidden, hidden)?,
+                attn_k: load_quantized(file, &attn_k_name, kv_dim, hidden)?,
+                attn_v: load_quantized(file, &attn_v_name, kv_dim, hidden)?,
+                attn_out: load_quantized(file, &attn_out_name, hidden, hidden)?,
+                ffn_gate: load_quantized(file, &ffn_gate_name, ffn, hidden)?,
+                ffn_up: load_quantized(file, &ffn_up_name, ffn, hidden)?,
+                ffn_down: load_quantized(file, &ffn_down_name, hidden, ffn)?,
+            };
+            any_quantized |= q.attn_q.is_some()
+                || q.attn_k.is_some()
+                || q.attn_v.is_some()
+                || q.attn_out.is_some()
+                || q.ffn_gate.is_some()
+                || q.ffn_up.is_some()
+                || q.ffn_down.is_some();
             layers.push(LayerWeights {
                 attn_norm: load(file, &format!("{prefix}attn_norm.weight"), hidden)?,
-                attn_q: load(file, &format!("{prefix}attn_q.weight"), hidden * hidden)?,
-                attn_k: load(file, &format!("{prefix}attn_k.weight"), kv_dim * hidden)?,
-                attn_v: load(file, &format!("{prefix}attn_v.weight"), kv_dim * hidden)?,
-                attn_out: load(file, &format!("{prefix}attn_output.weight"), hidden * hidden)?,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_out,
                 ffn_norm: load(file, &format!("{prefix}ffn_norm.weight"), hidden)?,
-                ffn_gate: load(file, &format!("{prefix}ffn_gate.weight"), ffn * hidden)?,
-                ffn_up: load(file, &format!("{prefix}ffn_up.weight"), ffn * hidden)?,
-                ffn_down: load(file, &format!("{prefix}ffn_down.weight"), hidden * ffn)?,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
             });
+            quantized_layers.push(q);
         }
         let output_norm = load(file, "output_norm.weight", hidden)?;
         let output = match file.tensor("output.weight") {
             Some(_) => load(file, "output.weight", vocab * hidden)?,
             None => token_embd.clone(),
         };
-        Ok(ModelWeights { config, token_embd, layers, output_norm, output })
+        let quantized_output = match file.tensor("output.weight") {
+            Some(_) => load_quantized(file, "output.weight", vocab, hidden)?,
+            None => quantized_token_embd.clone(),
+        };
+        any_quantized |= quantized_output.is_some();
+        let quantized = any_quantized.then_some(QuantizedWeights {
+            token_embd: quantized_token_embd,
+            layers: quantized_layers,
+            output: quantized_output,
+        });
+        Ok(ModelWeights { config, token_embd, layers, output_norm, output, quantized })
     }
 
     /// A deterministic small model for host tests and the demo CLI.
@@ -259,6 +339,7 @@ impl ModelWeights {
             output_norm: rng.ones(hidden),
             layers,
             config,
+            quantized: None,
         })
     }
 
@@ -272,6 +353,15 @@ impl ModelWeights {
             layers: &self.layers[range.start..range.end],
             output_norm: if range.is_last() { Some(&self.output_norm) } else { None },
             output: if range.is_last() { Some(&self.output) } else { None },
+            quantized_token_embd: self
+                .quantized
+                .as_ref()
+                .and_then(|q| if range.is_first() { q.token_embd.as_ref() } else { None }),
+            quantized_layers: self.quantized.as_ref().map(|q| &q.layers[range.start..range.end]),
+            quantized_output: self
+                .quantized
+                .as_ref()
+                .and_then(|q| if range.is_last() { q.output.as_ref() } else { None }),
         })
     }
 }
@@ -302,6 +392,26 @@ fn load(file: &GgufFile, name: &str, expected: usize) -> Result<Vec<f32>, InferE
     Ok(file.tensor_f32(tensor)?)
 }
 
+fn load_quantized(
+    file: &GgufFile,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Option<QuantizedMatrix>, InferError> {
+    let Some(tensor) = file.tensor(name) else {
+        return Ok(None);
+    };
+    if !tensor.kind.is_quantized() {
+        return Ok(None);
+    }
+    if tensor.dims.len() != 2 || tensor.dims[0] != cols as u64 || tensor.dims[1] != rows as u64 {
+        return Err(InferError::Config(format!(
+            "{name} does not have the expected {rows}x{cols} quantized shape"
+        )));
+    }
+    Ok(Some(QuantizedMatrix::from_tensor(file, tensor)?))
+}
+
 /// One stage's borrow of the tensors its layers own.
 pub struct StageWeights<'a> {
     /// The whole model's hyperparameters.
@@ -312,6 +422,42 @@ pub struct StageWeights<'a> {
     layers: &'a [LayerWeights],
     output_norm: Option<&'a [f32]>,
     output: Option<&'a [f32]>,
+    quantized_token_embd: Option<&'a QuantizedMatrix>,
+    quantized_layers: Option<&'a [QuantizedLayerWeights]>,
+    quantized_output: Option<&'a QuantizedMatrix>,
+}
+
+impl StageWeights<'_> {
+    /// Whether this stage holds any quantized projection.
+    pub fn has_quantized(&self) -> bool {
+        self.quantized_token_embd.is_some()
+            || self.quantized_output.is_some()
+            || self.quantized_layers.is_some_and(|layers| {
+                layers.iter().any(|layer| {
+                    layer.attn_q.is_some()
+                        || layer.attn_k.is_some()
+                        || layer.attn_v.is_some()
+                        || layer.attn_out.is_some()
+                        || layer.ffn_gate.is_some()
+                        || layer.ffn_up.is_some()
+                        || layer.ffn_down.is_some()
+                })
+            })
+    }
+}
+
+fn projection(
+    backend: &mut dyn ComputeBackend,
+    dense: &[f32],
+    quantized: Option<&QuantizedMatrix>,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+) -> Result<Vec<f32>, InferError> {
+    match quantized {
+        Some(weight) => backend.matvec_quantized(weight, x),
+        None => backend.matvec(dense, rows, cols, x),
+    }
 }
 
 impl StageWeights<'_> {
@@ -381,10 +527,32 @@ impl StageWeights<'_> {
         let scale = 1.0f32 / (hd as f32).sqrt();
 
         for (local, layer) in self.layers.iter().enumerate() {
+            let qlayer = self.quantized_layers.and_then(|layers| layers.get(local));
             let normed = backend.rms_norm(&hidden, &layer.attn_norm, config.norm_eps)?;
-            let mut q = backend.matvec(&layer.attn_q, config.hidden, config.hidden, &normed)?;
-            let mut k = backend.matvec(&layer.attn_k, kv_dim, config.hidden, &normed)?;
-            let v = backend.matvec(&layer.attn_v, kv_dim, config.hidden, &normed)?;
+            let mut q = projection(
+                backend,
+                &layer.attn_q,
+                qlayer.and_then(|layer| layer.attn_q.as_ref()),
+                config.hidden,
+                config.hidden,
+                &normed,
+            )?;
+            let mut k = projection(
+                backend,
+                &layer.attn_k,
+                qlayer.and_then(|layer| layer.attn_k.as_ref()),
+                kv_dim,
+                config.hidden,
+                &normed,
+            )?;
+            let v = projection(
+                backend,
+                &layer.attn_v,
+                qlayer.and_then(|layer| layer.attn_v.as_ref()),
+                kv_dim,
+                config.hidden,
+                &normed,
+            )?;
 
             backend.rope(&mut q, config.n_heads, pos, config.rope_theta)?;
             backend.rope(&mut k, config.n_kv_heads, pos, config.rope_theta)?;
@@ -411,17 +579,44 @@ impl StageWeights<'_> {
                     }
                 }
             }
-            let projected =
-                backend.matvec(&layer.attn_out, config.hidden, config.hidden, &attended)?;
+            let projected = projection(
+                backend,
+                &layer.attn_out,
+                qlayer.and_then(|layer| layer.attn_out.as_ref()),
+                config.hidden,
+                config.hidden,
+                &attended,
+            )?;
             for index in 0..config.hidden {
                 hidden[index] += projected[index];
             }
 
             let normed = backend.rms_norm(&hidden, &layer.ffn_norm, config.norm_eps)?;
-            let gate = backend.matvec(&layer.ffn_gate, config.ffn, config.hidden, &normed)?;
-            let up = backend.matvec(&layer.ffn_up, config.ffn, config.hidden, &normed)?;
+            let gate = projection(
+                backend,
+                &layer.ffn_gate,
+                qlayer.and_then(|layer| layer.ffn_gate.as_ref()),
+                config.ffn,
+                config.hidden,
+                &normed,
+            )?;
+            let up = projection(
+                backend,
+                &layer.ffn_up,
+                qlayer.and_then(|layer| layer.ffn_up.as_ref()),
+                config.ffn,
+                config.hidden,
+                &normed,
+            )?;
             let activated = backend.silu_mul(&gate, &up)?;
-            let down = backend.matvec(&layer.ffn_down, config.hidden, config.ffn, &activated)?;
+            let down = projection(
+                backend,
+                &layer.ffn_down,
+                qlayer.and_then(|layer| layer.ffn_down.as_ref()),
+                config.hidden,
+                config.ffn,
+                &activated,
+            )?;
             for index in 0..config.hidden {
                 hidden[index] += down[index];
             }
@@ -437,7 +632,14 @@ impl StageWeights<'_> {
             .output
             .ok_or_else(|| InferError::Pipeline("last stage lacks the LM head".into()))?;
         let normed = backend.rms_norm(&hidden, output_norm, config.norm_eps)?;
-        let logits = backend.matvec(output, config.vocab, config.hidden, &normed)?;
+        let logits = projection(
+            backend,
+            output,
+            self.quantized_output,
+            config.vocab,
+            config.hidden,
+            &normed,
+        )?;
         Ok(StageOutput { hidden, logits: Some(logits) })
     }
 }
@@ -592,6 +794,38 @@ pub trait ComputeBackend {
 
     /// `silu(gate) * up`, elementwise.
     fn silu_mul(&mut self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, InferError>;
+
+    /// Dot of one block-quantized row against `x`.
+    fn quantized_dot(
+        &mut self,
+        weight: &QuantizedMatrix,
+        row: usize,
+        x: &[f32],
+    ) -> Result<f32, InferError> {
+        if x.len() != weight.cols() {
+            return Err(InferError::Backend(format!(
+                "quantized dot expects {} inputs, got {}",
+                weight.cols(),
+                x.len()
+            )));
+        }
+        let act = QuantizedActivation::quantize(x).map_err(quantized_error)?;
+        weight.dot_row_activation(row, &act).map_err(quantized_error)
+    }
+
+    /// Quantized matrix-vector multiply.  The default is the deterministic
+    /// integer-block scalar reference every SIMD backend must match.
+    fn matvec_quantized(
+        &mut self,
+        weight: &QuantizedMatrix,
+        x: &[f32],
+    ) -> Result<Vec<f32>, InferError> {
+        matvec_quantized_scalar(weight, x).map_err(quantized_error)
+    }
+}
+
+pub(crate) fn quantized_error(error: GgufError) -> InferError {
+    InferError::Backend(format!("quantized kernel: {error}"))
 }
 
 /// The exact `f32` reference backend.
@@ -708,6 +942,14 @@ impl ComputeBackend for CpuBackend {
         }
         Ok(gate.iter().zip(up).map(|(gate, up)| (gate / (1.0 + (-gate).exp())) * up).collect())
     }
+
+    fn matvec_quantized(
+        &mut self,
+        weight: &QuantizedMatrix,
+        x: &[f32],
+    ) -> Result<Vec<f32>, InferError> {
+        matvec_quantized_scalar(weight, x).map_err(quantized_error)
+    }
 }
 
 /// The Venus-dispatched backend: every operation stages its inputs in a
@@ -805,6 +1047,8 @@ pub enum DispatchOp {
     Softmax = 4,
     /// SwiGLU multiplication.
     SiluMul = 5,
+    /// Quantized matrix-vector multiply.
+    MatVecQuantized = 6,
 }
 
 impl<T: GpuTransport, E: ComputeBackend> ComputeBackend for VenusBackend<T, E> {
@@ -856,6 +1100,32 @@ impl<T: GpuTransport, E: ComputeBackend> ComputeBackend for VenusBackend<T, E> {
         payload.shrink_to_fit();
         self.dispatch(DispatchOp::SiluMul, &payload, &[gate.len() as u32])?;
         self.executor.silu_mul(gate, up)
+    }
+
+    fn matvec_quantized(
+        &mut self,
+        weight: &QuantizedMatrix,
+        x: &[f32],
+    ) -> Result<Vec<f32>, InferError> {
+        if x.len() != weight.cols() {
+            return Err(InferError::Backend(format!(
+                "quantized matvec expects {} inputs, got {}",
+                weight.cols(),
+                x.len()
+            )));
+        }
+        let mut payload = Vec::with_capacity(12 + weight.data().len() + x.len() * 4);
+        payload.extend_from_slice(&weight.kind().type_id().to_le_bytes());
+        payload.extend_from_slice(&(weight.rows() as u32).to_le_bytes());
+        payload.extend_from_slice(&(weight.cols() as u32).to_le_bytes());
+        payload.extend_from_slice(weight.data());
+        payload.extend_from_slice(&Self::payload_f32(x));
+        self.dispatch(
+            DispatchOp::MatVecQuantized,
+            &payload,
+            &[weight.kind().type_id(), weight.rows() as u32, weight.cols() as u32],
+        )?;
+        self.executor.matvec_quantized(weight, x)
     }
 }
 

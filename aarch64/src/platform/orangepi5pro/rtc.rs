@@ -9,6 +9,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use port::fdt::DeviceTree;
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 use drivers::rk3588_aux::{RkI2c, HYM8563_ADDR, HYM8563_REG_CTRL2, hym8563_read_time};
 #[cfg(dev_exec)]
 use port::tod::Adjust;
@@ -17,6 +18,7 @@ use port::tod::Tod;
 #[cfg(not(test))]
 use port::println;
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 use super::drivers::{map_block, Mmio};
 
 pub const I2C6_FALLBACK_BASE: u64 = 0xFEC8_0000;
@@ -54,6 +56,7 @@ fn find_i2c6_base(dt: &DeviceTree) -> u64 {
 
 /// Probe the HYM8563, anchor the wall clock and enable the 32.768 kHz
 /// CLKOUT that the AP6256 requires as its LPO clock.
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 pub fn init(dt: &DeviceTree) {
     let base = find_i2c6_base(dt);
     let mmio: Mmio = match map_block("i2c6", base, I2C6_SIZE) {
@@ -101,6 +104,9 @@ pub fn init(dt: &DeviceTree) {
         println!("orangepi5pro: hym8563: 32.768 kHz CLKOUT enabled (AP6256 LPO)");
     }
 }
+
+#[cfg(not(any(test, feature = "drv-rk3588-aux")))]
+pub fn init(_dt: &DeviceTree) {}
 
 fn reading_at(cntpct: u64, cntfrq: u64) -> Option<(u64, u64)> {
     if let Some(clock) = TOD.get(cntpct) {

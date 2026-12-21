@@ -43,6 +43,46 @@ pub fn _set_timer(timer: usize) {
     sbi_call_legacy(SBI_SET_TIMER, timer, 0, 0);
 }
 
+/// Legacy SBI timer programming (`SBI_SET_TIMER`, EID 0): the fallback
+/// when the hart does not advertise Sstc.
+pub fn set_timer(time: u64) {
+    sbi_call_legacy(SBI_SET_TIMER, time as usize, 0, 0);
+}
+
+const SBI_EXT_HSM: usize = 0x48534d;
+const SBI_HSM_HART_START: usize = 0;
+
+#[cfg(target_arch = "riscv64")]
+fn sbi_call_hsm(eid: usize, fid: usize, arg0: usize, arg1: usize, arg2: usize) -> (usize, usize) {
+    let err;
+    let val;
+    // SAFETY: SBI calling convention: a0-a2 args, a6 fid, a7 eid, ecall
+    // returns error in a0 and value in a1.  No memory operands.
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("x10") arg0 => err,
+            inlateout("x11") arg1 => val,
+            in("x12") arg2,
+            in("x16") fid,
+            in("x17") eid,
+        );
+    }
+    (err, val)
+}
+
+/// Start a secondary hart through OpenSBI HSM (`hart_start`).
+#[cfg(target_arch = "riscv64")]
+pub fn hart_start(hartid: usize, start_addr: usize, opaque: usize) -> bool {
+    let (err, _) = sbi_call_hsm(SBI_EXT_HSM, SBI_HSM_HART_START, hartid, start_addr, opaque);
+    err == 0
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+pub fn hart_start(_hartid: usize, _start_addr: usize, _opaque: usize) -> bool {
+    false
+}
+
 #[deprecated = "expected to be deprecated; no replacement"]
 pub fn _consputb(c: u8) {
     sbi_call_legacy(SBI_CONSOLE_PUTCHAR, c as usize, 0, 0);

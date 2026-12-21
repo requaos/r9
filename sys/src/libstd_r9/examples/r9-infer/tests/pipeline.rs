@@ -3,10 +3,12 @@ mod common;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use r9_infer::model::{CpuBackend, GenerationConfig, LlamaConfig, ModelWeights, Sampler};
+use r9_infer::model::{
+    CpuBackend, GenerationConfig, LlamaConfig, ModelWeights, Sampler, native_backend,
+};
 use r9_infer::pipeline::{
-    ACTIVATION_HEADER, ACTIVATION_TAG, ActivationFrame, FrameChannel, MemoryChannel, Pipeline,
-    StageRange, StreamChannel,
+    ACTIVATION_HEADER, ACTIVATION_TAG, ActivationFrame, ClusterArch, ClusterBoard, FrameChannel,
+    MemoryChannel, Pipeline, StageRange, StreamChannel, plan_cluster,
 };
 
 fn tiny_config() -> LlamaConfig {
@@ -162,6 +164,120 @@ fn split_pipeline_matches_single_node_and_sampling() {
     let right = split.generate(&prompt, &mut other, None).unwrap();
     assert_eq!(left, right);
     assert!(left.iter().all(|token| *token < 32));
+}
+
+#[test]
+fn weighted_split_allocates_layers_by_board_weight() {
+    assert_eq!(
+        StageRange::split_weighted(8, &[2, 1, 1]).unwrap(),
+        vec![
+            StageRange { start: 0, end: 4, total: 8 },
+            StageRange { start: 4, end: 6, total: 8 },
+            StageRange { start: 6, end: 8, total: 8 },
+        ]
+    );
+    assert_eq!(
+        StageRange::split_weighted(6, &[2, 1, 1]).unwrap(),
+        vec![
+            StageRange { start: 0, end: 3, total: 6 },
+            StageRange { start: 3, end: 5, total: 6 },
+            StageRange { start: 5, end: 6, total: 6 },
+        ]
+    );
+    assert_eq!(
+        StageRange::split_weighted(5, &[1, 1, 1]).unwrap(),
+        vec![
+            StageRange { start: 0, end: 2, total: 5 },
+            StageRange { start: 2, end: 4, total: 5 },
+            StageRange { start: 4, end: 5, total: 5 },
+        ]
+    );
+    // Tiny weights still leave every board at least one layer.
+    let ranges = StageRange::split_weighted(4, &[100, 1, 1]).unwrap();
+    assert_eq!(ranges.len(), 3);
+    assert!(ranges.iter().all(|range| !range.is_empty()));
+    assert_eq!(ranges.last().unwrap().end, 4);
+    assert!(StageRange::split_weighted(0, &[2, 1, 1]).is_err());
+    assert!(StageRange::split_weighted(4, &[]).is_err());
+    assert!(StageRange::split_weighted(4, &[2, 0, 1]).is_err());
+    assert!(StageRange::split_weighted(2, &[2, 1, 1]).is_err());
+}
+
+#[test]
+fn three_board_cross_isa_cluster_plan_and_parity() {
+    let boards = ClusterBoard::three_board_cluster();
+    assert_eq!(boards.len(), 3);
+    assert_eq!(boards[0].arch, ClusterArch::Aarch64);
+    assert_eq!(boards[0].weight, 2);
+    assert_eq!(boards[1].arch, ClusterArch::Riscv64);
+    assert_eq!(boards[2].arch, ClusterArch::Riscv64);
+
+    let assignments = plan_cluster(6, &boards).unwrap();
+    assert_eq!(assignments.len(), 3);
+    assert_eq!(assignments[0].board, "orangepi5pro");
+    assert_eq!(assignments[0].range, StageRange { start: 0, end: 3, total: 6 });
+    assert_eq!(assignments[1].range, StageRange { start: 3, end: 5, total: 6 });
+    assert_eq!(assignments[2].range, StageRange { start: 5, end: 6, total: 6 });
+    assert_eq!(assignments[0].arch.backend_name(), "neon");
+    assert_eq!(assignments[1].arch.backend_name(), "rvv-ime");
+    assert_eq!(assignments[2].arch.backend_name(), "rvv-ime");
+    assert!(plan_cluster(2, &boards).is_err());
+
+    let mut config = tiny_config();
+    config.n_layers = 4;
+    let model = Arc::new(ModelWeights::synthetic(config, 0x0bad_5eed).unwrap());
+    let mut single = Pipeline::single(Arc::clone(&model), Box::new(CpuBackend)).unwrap();
+    let mut cluster = Pipeline::split_cluster(Arc::clone(&model), &boards).unwrap();
+    assert_eq!(cluster.stages().len(), 3);
+    assert_eq!(
+        cluster.stages().iter().map(|stage| stage.range()).collect::<Vec<_>>(),
+        vec![
+            StageRange { start: 0, end: 2, total: 4 },
+            StageRange { start: 2, end: 3, total: 4 },
+            StageRange { start: 3, end: 4, total: 4 },
+        ]
+    );
+    assert_eq!(
+        cluster.stages().iter().map(|stage| stage.backend_name()).collect::<Vec<_>>(),
+        vec!["neon", "rvv-ime", "rvv-ime"]
+    );
+
+    let prompt = vec![1u32, 5, 9, 3];
+    let single_logits = single.logits_for(&prompt).unwrap();
+    let cluster_logits = cluster.logits_for(&prompt).unwrap();
+    assert_eq!(single_logits.len(), 32);
+    for (index, (left, right)) in single_logits.iter().zip(&cluster_logits).enumerate() {
+        let tolerance = 2e-4 * left.abs().max(right.abs()).max(1.0);
+        assert!(
+            (left - right).abs() <= tolerance,
+            "cluster logit {index} differs: {left} vs {right}"
+        );
+    }
+    assert!(single_logits.iter().all(|value| value.is_finite()));
+}
+
+#[test]
+fn weighted_cpu_and_native_pipelines_match_the_reference() {
+    let mut config = tiny_config();
+    config.n_layers = 4;
+    let model = Arc::new(ModelWeights::synthetic(config, 0x1234_5678).unwrap());
+    let mut single = Pipeline::single(Arc::clone(&model), Box::new(CpuBackend)).unwrap();
+    let mut weighted = Pipeline::split_weighted_cpu(Arc::clone(&model), &[2, 1, 1]).unwrap();
+    let mut native = Pipeline::split_native(Arc::clone(&model), 3).unwrap();
+    assert_eq!(native.stages().len(), 3);
+    assert_eq!(native.stages()[0].backend_name(), native_backend().name());
+    let prompt = vec![2u32, 4, 6];
+    let reference = single.logits_for(&prompt).unwrap();
+    let weighted_logits = weighted.logits_for(&prompt).unwrap();
+    for (left, right) in reference.iter().zip(&weighted_logits) {
+        assert_eq!(left.to_bits(), right.to_bits());
+    }
+    let native_logits = native.logits_for(&prompt).unwrap();
+    let tolerance = 2e-4;
+    for (index, (left, right)) in reference.iter().zip(&native_logits).enumerate() {
+        let allowed = tolerance * left.abs().max(right.abs()).max(1.0);
+        assert!((left - right).abs() <= allowed, "native logit {index} differs: {left} vs {right}");
+    }
 }
 
 #[test]

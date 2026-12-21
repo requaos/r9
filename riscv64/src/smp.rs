@@ -68,6 +68,9 @@ static CPU_LOCAL: [CpuLocal; MAX_CPUS] = [const { CpuLocal::new() }; MAX_CPUS];
 /// Online harts, published as each completes bring-up (Acquire by readers).
 static ONLINE_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Software IPIs taken by secondary harts (proves HSM + SBI IPI delivery).
+static SECONDARY_IPIS: AtomicU64 = AtomicU64::new(0);
+
 /// This hart's state, via `tp`.
 ///
 /// # Safety contract
@@ -134,6 +137,79 @@ pub fn init_bsp(hartid: usize) -> usize {
 fn mark_online(cpu: &CpuLocal) {
     if !cpu.online.swap(true, Ordering::AcqRel) {
         ONLINE_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Install a secondary hart's CPU-local state (called from secondary_main
+/// after OpenSBI HSM hart_start enters secondary_start with the hart's own
+/// boot stack).
+pub fn init_secondary(hartid: usize) -> usize {
+    assert!(hartid < MAX_CPUS, "smp: secondary hartid {hartid} >= MAX_CPUS");
+    #[cfg(test)]
+    {
+        set_test_cpu(hartid);
+        mark_online(this_cpu());
+        hartid
+    }
+    #[cfg(all(not(test), target_arch = "riscv64"))]
+    {
+        let cpu = &CPU_LOCAL[hartid];
+        cpu.hartid.store(hartid, Ordering::Relaxed);
+        cpu.cpu_id.store(hartid, Ordering::Relaxed);
+        // SAFETY: CPU_LOCAL[hartid] is a live static entry; the write
+        // anchors this secondary hart's tp before port::smp hooks run.
+        unsafe {
+            core::arch::asm!(
+                "mv tp, {}",
+                in(reg) cpu as *const CpuLocal as usize,
+                options(nomem, nostack),
+            );
+        }
+        mark_online(cpu);
+        hartid
+    }
+    #[cfg(all(not(test), not(target_arch = "riscv64")))]
+    {
+        hartid
+    }
+}
+
+pub fn note_software_ipi() {
+    SECONDARY_IPIS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn secondary_ipi_count() -> u64 {
+    SECONDARY_IPIS.load(Ordering::Relaxed)
+}
+
+#[cfg(all(not(test), target_arch = "riscv64"))]
+unsafe extern "C" {
+    fn secondary_start();
+}
+
+/// Start every non-boot hart listed by the DTB through OpenSBI HSM.
+pub fn start_secondaries(harts: &[usize]) -> usize {
+    #[cfg(all(not(test), target_arch = "riscv64"))]
+    {
+        // SAFETY: secondary_start is the l.S entry symbol; its address is
+        // a valid physical start address for SBI HSM hart_start.
+        let entry = secondary_start as *const () as usize;
+        let me = this_cpu().hartid();
+        let mut started = 0;
+        for &h in harts {
+            if h == me {
+                continue;
+            }
+            if crate::sbi::hart_start(h, entry, h) {
+                started += 1;
+            }
+        }
+        started
+    }
+    #[cfg(not(all(not(test), target_arch = "riscv64")))]
+    {
+        let _ = harts;
+        0
     }
 }
 

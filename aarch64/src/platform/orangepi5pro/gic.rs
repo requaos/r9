@@ -16,7 +16,9 @@ use port::Result;
 use port::fdt::DeviceTree;
 use port::mem::PhysRange;
 
-use super::drivers::{alloc_contig_dma, map_block, ContigDma, Mmio};
+use super::drivers::{map_block, Mmio};
+#[cfg(any(test, feature = "drv-gicv3-its"))]
+use super::drivers::{alloc_contig_dma, ContigDma};
 
 #[cfg(not(test))]
 use port::println;
@@ -208,7 +210,7 @@ impl Gicv3 {
         let gicr = map_block("gicr", gicr_base, gicr_len.max(GICR_REDIST_STRIDE))?;
 
         let mpidr = MPIDR_EL1.get();
-        let frames = (gicr_len / GICR_REDIST_STRIDE).min(GICR_SCAN_MAX).max(1);
+        let frames = (gicr_len / GICR_REDIST_STRIDE).clamp(1, GICR_SCAN_MAX);
         let Some(frame) = find_redistributor(&gicr, frames, mpidr) else {
             println!("orangepi5pro: gicr: no redistributor matches mpidr {mpidr:#x}");
             return Err("can't find redistributor");
@@ -428,6 +430,7 @@ const ITS_LPI_PENDING_OFF: u64 = 0x70000;
 const ITS_DMA_MAP_LEN: usize = 0x80000;
 const ITS0_MAP_LEN: usize = 0x2_0000;
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 struct OpiItsDma {
     tables: ContigDma,
     cmdq_base: u64,
@@ -436,6 +439,7 @@ struct OpiItsDma {
     lpi_table_base: u64,
 }
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 impl drivers::gicv3_its::ItsDma for OpiItsDma {
     fn cmdq_base(&self) -> u64 {
         self.cmdq_base
@@ -457,10 +461,13 @@ impl drivers::gicv3_its::ItsDma for OpiItsDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 type OpiIts = drivers::gicv3_its::Its<Mmio, OpiItsDma>;
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 static ITS: SyncUnsafeCell<Option<OpiIts>> = SyncUnsafeCell::new(None);
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 fn find_its0_base(dt: &DeviceTree) -> u64 {
     for node in dt.find_compatible("arm,gic-v3-its") {
         for reg in dt.property_translated_reg_iter(node) {
@@ -475,6 +482,7 @@ fn find_its0_base(dt: &DeviceTree) -> u64 {
     ITS0_FALLBACK_BASE
 }
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 fn init_its(dt: &DeviceTree) {
     let base = find_its0_base(dt);
     let regs = match map_block("its0", base, ITS0_MAP_LEN) {
@@ -521,15 +529,27 @@ fn init_its(dt: &DeviceTree) {
     }
 }
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 pub fn its_ready() -> bool {
     // SAFETY: ITS is publish-once at boot; reads are lock-free.
     unsafe { &*ITS.get() }.is_some()
 }
 
 /// MSI-X doorbell address/event-id for ITS0 (for the WAVE2 MSI-X wiring).
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 pub fn its_msix_doorbell(event_id: u32) -> Option<(u64, u32)> {
     // SAFETY: ITS is publish-once at boot; reads are lock-free.
     unsafe { &*ITS.get() }.as_ref().map(|its| its.msix_doorbell(event_id))
+}
+
+#[cfg(not(any(test, feature = "drv-gicv3-its")))]
+pub fn its_ready() -> bool {
+    false
+}
+
+#[cfg(not(any(test, feature = "drv-gicv3-its")))]
+pub fn its_msix_doorbell(_event_id: u32) -> Option<(u64, u32)> {
+    None
 }
 
 #[cfg(test)]
@@ -544,7 +564,8 @@ mod tests {
 
     #[test]
     fn gicr_typer_affinity_match() {
-        let typer = 0x0000_0004_0000_0000u64;
+        // GICR_TYPER affinity: Aff0 at [39:32], Aff1 at [47:40].
+        let typer = 0x0000_0400_0000_0000u64;
         assert!(typer_matches(typer, 0x400));
         assert!(!typer_matches(typer, 0x500));
     }

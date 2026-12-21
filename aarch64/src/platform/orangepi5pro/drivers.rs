@@ -41,7 +41,7 @@ impl Mmio {
 
     fn addr(&self, offset: usize, align: usize) -> usize {
         assert!(
-            offset % align == 0,
+            offset.is_multiple_of(align),
             "mmio access at misaligned offset {offset:#x} (align {align})"
         );
         self.range.offset_addr(offset).expect("mmio offset outside mapped block")
@@ -224,13 +224,27 @@ impl ContigDma {
 }
 
 pub fn alloc_contig_dma(id: &'static str, len: usize) -> Result<ContigDma> {
-    if len == 0 || len > BLOCK_2M || len % PAGE_SIZE_4K != 0 {
+    if len == 0 || len > BLOCK_2M || !len.is_multiple_of(PAGE_SIZE_4K) {
         return Err("contig-dma: invalid length");
     }
     let pa = allocate_physblock().map_err(|_| "contig-dma: no 2 MiB block")?;
     let physrange = PhysRange::with_pa_len(pa, len);
-    let virt = map_device_register(id, physrange, PageSize::Page4K)?;
-    Ok(ContigDma { base_pa: pa.addr(), base_va: virt.start(), len })
+    let mut physalloc = crate::vm::PhysPageAllocator {};
+    let mut vmt = crate::vm::VmTraitImpl {};
+    crate::vm::kernel_pagetable()
+        .map_phys_range(
+            &mut physalloc,
+            &mut vmt,
+            id,
+            &physrange,
+            crate::vm::VaMapping::Offset(crate::param::KZERO),
+            crate::vm::Entry::rw_kernel_data(),
+            PageSize::Page4K,
+            crate::vm::RootPageTableType::Kernel,
+        )
+        .map_err(|_| "contig-dma: map failed")?;
+    let base_va = crate::param::KZERO + pa.addr() as usize;
+    Ok(ContigDma { base_pa: pa.addr(), base_va, len })
 }
 
 // ---------------------------------------------------------------------------
@@ -676,7 +690,7 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus {
             return Ok(());
         }
         if block_mode {
-            if buf.len() % 512 != 0 {
+            if !buf.len().is_multiple_of(512) {
                 return Err("wifi-sdio: block read length not 512-aligned");
             }
             let mut done = 0usize;
@@ -727,7 +741,7 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus {
         }
         let mut scratch = [0u8; 512];
         if block_mode {
-            if data.len() % 512 != 0 {
+            if !data.len().is_multiple_of(512) {
                 return Err("wifi-sdio: block write length not 512-aligned");
             }
             let mut done = 0usize;

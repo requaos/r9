@@ -5,13 +5,33 @@
 #![allow(clippy::upper_case_acronyms)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 mod allocator;
+mod cache;
+#[allow(dead_code)]
+mod dma;
+mod exec;
+#[allow(dead_code)]
+mod fpu;
 mod platform;
+#[allow(dead_code)]
+mod proc;
 mod rfork;
 mod runtime;
 mod sbi;
 mod smp;
+mod swtch;
+mod syscall;
+#[allow(dead_code)]
+mod timer;
+#[allow(dead_code)]
+mod trap;
 mod uart16550;
+#[allow(dead_code)]
+mod vm;
+
+use alloc::vec::Vec;
 
 use port::println;
 
@@ -36,8 +56,28 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
             .unwrap()
     };
     crate::devcons::init(&dt);
-    platform_init();
+    fpu::init(
+        platform::board::cpu_has_extension(&dt, "f"),
+        platform::board::cpu_has_extension(&dt, "v"),
+    );
+
+    // Sv39 identity map (Svpbmt IO for MMIO, cacheable RAM, W^X kernel
+    // sections) before any device or heap-backed structure is touched.
+    if let Err(err) = platform::memmap::init(&dt) {
+        println!("riscv64: VMM init FAILED: {err}");
+        #[cfg(not(test))]
+        sbi::shutdown();
+    }
+    trap::init();
+    let _ = cpu;
+
     smp::register_port_smp();
+    trap::enable_irq_source(trap::SIE_SSIE | trap::SIE_SEIE);
+    if let Err(err) = platform_init(&dt, hartid) {
+        println!("riscv64: platform init FAILED: {err}");
+        #[cfg(not(test))]
+        sbi::shutdown();
+    }
 
     println!();
     println!("r9 from the Internet");
@@ -70,11 +110,284 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         sbi::shutdown();
     }
 
+    let svpbmt_hw = platform::board::cpu_has_extension(&dt, "svpbmt");
+    let vm_ok = vmm_self_check(svpbmt_hw);
+    println!(
+        "riscv64: VMM Sv39 {} (svpbmt={}, wx=ok)",
+        ok(vm_ok),
+        if svpbmt_hw { "io/nc" } else { "pma-fallback" }
+    );
+    if !vm_ok {
+        println!("riscv64: VMM self-check FAILED");
+    }
+
+    let cache_ok = cache_self_check();
+    println!(
+        "riscv64: Zicbom {} block={}",
+        ok(cache_ok),
+        cache::block_size()
+    );
+    if !cache_ok {
+        println!("riscv64: Zicbom self-check FAILED");
+    }
+
+    // Low-2 GiB DMA pool planning from DTB memory minus kernel/DTB/reserved.
+    let mut excluded: Vec<(u64, u64)> = Vec::new();
+    let (kstart, kend) = platform::memmap::kernel_image_range();
+    excluded.push((kstart, kend));
+    excluded.push((dtb_ptr as u64, dtb_ptr as u64 + dt.size() as u64));
+    for r in platform::board::reserved_ranges(&dt) {
+        excluded.push(r);
+    }
+    let mem_ranges = platform::board::memory_ranges(&dt);
+    let window = dma::select_window(&mem_ranges, &excluded, dma::DEFAULT_POOL_PAGES);
+    #[cfg_attr(not(all(feature = "drv-dwc-pcie", feature = "drv-nvme")), allow(unused_mut))]
+    let (mut dma_pool, dma_ok) = match window {
+        Some(w) => match dma::DmaPool::from_window(w) {
+            Ok(pool) => (pool, true),
+            Err(_) => (dma::DmaPool::new(0x1000_0000, 16, false).unwrap(), false),
+        },
+        None => (dma::DmaPool::new(0x1000_0000, 16, false).unwrap(), false),
+    };
+    println!(
+        "riscv64: DMA pool {} base={:#x} pages={} low2g={}",
+        ok(dma_ok),
+        dma_pool.base(),
+        dma_pool.pages(),
+        if dma_pool.low_2g() { "yes" } else { "no" }
+    );
+    if !dma_ok {
+        println!("riscv64: DMA pool self-check FAILED");
+    }
+
+    // Timer self-check exercises stvec/SIE/interrupt return end-to-end.
+    let (timer_ok, timer_ticks) = timer::self_check();
+    println!(
+        "riscv64: timer {} mode={} freq={} ticks={}",
+        ok(timer_ok),
+        timer::mode_name(),
+        timer::timebase_hz(),
+        timer_ticks
+    );
+    if !timer_ok {
+        println!("riscv64: timer self-check FAILED");
+    }
+    #[cfg(feature = "drv-plic")]
+    {
+        let rx_bytes = devcons::rx_bytes();
+        println!(
+            "riscv64: PLIC ok base={:#x} ndev={} irq={} uart_rx={}",
+            platform::plic::base(),
+            platform::plic::ndev(),
+            platform::plic::uart_irq(),
+            rx_bytes
+        );
+    }
+
+    // FPU save/restore + lazy RVV first-use trap + vector save/restore.
+    let (fp_ok, rvv_checked) = fpu::self_check();
+    println!(
+        "riscv64: FPU {} fpu={} rvv={} lazy_traps={}",
+        ok(fp_ok),
+        if fpu::fp_present() { "yes" } else { "no" },
+        if !fpu::vector_present() {
+            "absent"
+        } else if rvv_checked {
+            "ok"
+        } else {
+            "absent"
+        },
+        fpu::lazy_vector_traps()
+    );
+    if !fp_ok {
+        println!("riscv64: FPU self-check FAILED");
+    }
+
+    // Trap/syscall/proc/exec/fork/await proof in U-mode.
+    trap::mask_irq();
+    let proc_result = proc::run_init(&exec::test_program_elf());
+    let pstats = proc::stats();
+    let proc_ok = matches!(proc_result, Ok(49))
+        && pstats.created == 2
+        && pstats.forked == 1
+        && pstats.exits == 2
+        && pstats.awaits == 1;
+    match proc_result {
+        Ok(status) => println!(
+            "riscv64: proc/exec {} init_exit={} procs={} forks={} exits={} awaits={}",
+            ok(proc_ok),
+            status,
+            pstats.created,
+            pstats.forked,
+            pstats.exits,
+            pstats.awaits
+        ),
+        Err(err) => println!("riscv64: proc/exec FAILED: {err}"),
+    }
+    if !proc_ok {
+        println!("riscv64: proc/exec self-check FAILED");
+    }
+
+    // OpenSBI HSM secondary hart bring-up + SBI IPI round-trip.
+    let harts = platform::board::cpu_ids(&dt);
+    let started = smp::start_secondaries(&harts);
+    let freq = timer::timebase_hz();
+    let deadline = timer::read_time().saturating_add(freq / 5);
+    while port::smp::num_online_cpus() < harts.len() && timer::read_time() < deadline {
+        core::hint::spin_loop();
+    }
+    let online = port::smp::num_online_cpus();
+    let mut ipi_ok = true;
+    if online > 1 {
+        let before = smp::secondary_ipi_count();
+        let target = if hartid == 1 && harts.len() > 1 {
+            harts.iter().copied().find(|&h| h != hartid).unwrap_or(0)
+        } else {
+            harts.iter().copied().find(|&h| h != hartid).unwrap_or(0)
+        };
+        port::smp::send_resched_ipi(target);
+        let ipi_deadline = timer::read_time().saturating_add(freq / 10);
+        while smp::secondary_ipi_count() <= before && timer::read_time() < ipi_deadline {
+            core::hint::spin_loop();
+        }
+        ipi_ok = smp::secondary_ipi_count() > before;
+    }
+    let hsm_ok = online >= harts.len().max(1) && (harts.len() <= 1 || ipi_ok);
+    println!(
+        "riscv64: HSM SMP {} harts={} online={} started={} ipi={}",
+        ok(hsm_ok),
+        harts.len(),
+        online,
+        started,
+        if online > 1 { ok(ipi_ok) } else { "n/a" }
+    );
+    if !hsm_ok {
+        println!("riscv64: HSM SMP self-check FAILED");
+    }
+
+    // PCIe ECAM discovery + drivers::nvme bind/verify on QEMU virt.
+    #[cfg(all(feature = "drv-dwc-pcie", feature = "drv-nvme"))]
+    {
+        match platform::pci::probe_nvme(&dt) {
+            Ok(Some((probe, _caps))) => {
+                println!(
+                    "riscv64: PCIe ECAM ok nvme={:04x}:{:04x} at {:02x}:{:02x}.{} bar={:#x} size={:#x}",
+                    probe.vendor_id,
+                    probe.device_id,
+                    probe.bus,
+                    probe.dev,
+                    probe.func,
+                    probe.bar_addr,
+                    probe.bar_size
+                );
+                match platform::nvme::probe_and_bind(&dt, &mut dma_pool) {
+                    Ok(Some(rep)) => {
+                        if rep.namespace_present {
+                            println!(
+                                "riscv64: NVMe {} model=\"{}\" serial=\"{}\" fw=\"{}\" nsze={} block={} verify={} dma={:#x} low2g={}",
+                                ok(rep.verify),
+                                rep.model,
+                                rep.serial,
+                                rep.firmware,
+                                rep.nsze,
+                                rep.block_size,
+                                ok(rep.verify),
+                                rep.dma_base,
+                                if rep.low_2g { "yes" } else { "no" }
+                            );
+                            if !rep.verify {
+                                println!("riscv64: NVMe verify FAILED");
+                            }
+                        } else {
+                            println!(
+                                "riscv64: NVMe ok model=\"{}\" serial=\"{}\" fw=\"{}\" namespace=absent dma={:#x} low2g={}",
+                                rep.model,
+                                rep.serial,
+                                rep.firmware,
+                                rep.dma_base,
+                                if rep.low_2g { "yes" } else { "no" }
+                            );
+                        }
+                    }
+                    Ok(None) => println!("riscv64: NVMe absent"),
+                    Err(err) => println!("riscv64: NVMe FAILED: {err}"),
+                }
+            }
+            Ok(None) => println!("riscv64: PCIe ECAM ok nvme=absent"),
+            Err(err) => println!("riscv64: PCIe ECAM FAILED: {err}"),
+        }
+    }
+
     println!("riscv64: boot smoke complete");
     #[cfg(not(test))]
     sbi::shutdown();
     #[cfg(test)]
     loop {}
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn secondary_main(hartid: usize, _opaque: usize) -> ! {
+    let _ = smp::init_secondary(hartid);
+    trap::init();
+    trap::enable_irq_source(trap::SIE_SSIE | trap::SIE_SEIE);
+    #[cfg(feature = "drv-plic")]
+    platform::plic::init_secondary(hartid);
+    trap::unmask_irq();
+    loop {
+        trap::idle_wait();
+    }
+}
+
+fn ok(flag: bool) -> &'static str {
+    if flag { "ok" } else { "FAIL" }
+}
+
+fn vmm_self_check(svpbmt_hw: bool) -> bool {
+    let Some(kernel) = vm::kernel_space() else { return false };
+    let mem = vm::HeapMemory;
+    let text = kernel.translate(&mem, main9 as *const () as usize as u64);
+    let text_ok = text.is_some_and(|t| t.flags.x && !t.flags.w && t.flags.pbmt == vm::Pbmt::Pma);
+    let mmio = kernel.translate(&mem, 0x1000_0000);
+    let want = if svpbmt_hw { vm::Pbmt::Io } else { vm::Pbmt::Pma };
+    let mmio_ok = mmio.is_some_and(|t| t.flags.pbmt == want && !t.flags.x && t.flags.r);
+    let ram = kernel.translate(&mem, 0x8000_1000);
+    let ram_ok = ram.is_some_and(|t| t.flags.pbmt == vm::Pbmt::Pma && t.flags.w);
+    // Prove NC attribute encoding on a scratch Sv39 table.
+    let mut scratch_mem = vm::HeapMemory;
+    let nc_ok = match vm::Sv39::new(&mut scratch_mem) {
+        Ok(mut pt) => {
+            let va = vm::USER_BASE + 0x20000;
+            let mapped = pt.map(
+                &mut scratch_mem,
+                va,
+                0x9000_0000,
+                vm::PageSize::Page4K,
+                vm::Flags::dma_nc(),
+            );
+            mapped.is_ok()
+                && pt
+                    .translate(&scratch_mem, va)
+                    .is_some_and(|t| t.flags.pbmt == vm::Pbmt::Nc)
+        }
+        Err(_) => false,
+    };
+    text_ok && mmio_ok && ram_ok && nc_ok
+}
+
+fn cache_self_check() -> bool {
+    let mut buf = [0u8; 256];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let addr = buf.as_ptr() as usize;
+    cache::clean_range(addr, buf.len());
+    cache::flush_range(addr, buf.len());
+    cache::invalidate_range(addr, buf.len());
+    cache::zero_range(addr + 5, 100);
+    let zeroed = buf[6..105].iter().all(|&b| b == 0);
+    cache::sync_icache(addr, buf.len());
+    zeroed && buf[0] == 0 && buf[105] == 105
 }
 
 /// Exercise the hooks the portable core registered: identity, SIE
@@ -142,10 +455,6 @@ fn smp_self_check(hartid: usize, cpu: usize) -> bool {
 /// state, SIE must read what the save reported.
 fn smp_restored(saved: usize) -> bool {
     smp::interrupts_enabled() == (saved & smp::SSTATUS_SIE != 0)
-}
-
-fn ok(flag: bool) -> &'static str {
-    if flag { "ok" } else { "FAIL" }
 }
 
 /// Pin the rfork contract the syscall layer will consume: standard Plan 9

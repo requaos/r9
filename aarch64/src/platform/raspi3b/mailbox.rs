@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use core::ptr::NonNull;
 
 use crate::deviceutil::{self, map_device_register};
