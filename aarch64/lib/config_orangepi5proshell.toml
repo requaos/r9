@@ -1,0 +1,11 @@
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'aarch64/lib/kernel.ld'
+load-address = '0xffff800002080000'
+
+[config]
+platform = "orangepi5pro"
+dev = ["exec", "bootchain", "ether", "ip", "sd", "cap"]
