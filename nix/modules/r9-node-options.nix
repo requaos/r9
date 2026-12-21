@@ -11,6 +11,8 @@ let
 
   r9pkgs = import ../pkgs/r9pkgs.nix;
 
+  hardwareLib = import ../lib/hardware.nix { inherit lib; };
+
   normalizePackages = xs: lib.sort (a: b: a < b) (lib.unique xs);
 
   roleSystemPackages = r9pkgs.role_system_packages {
@@ -149,6 +151,7 @@ in
     ./r9/security-mesh.nix
     ./r9/desktop-apps.nix
     ./r9/programs-users.nix
+    ./r9/hardware.nix
   ];
 
   options = {
@@ -256,6 +259,71 @@ in
               nvramPartition = config.boot.nvram.partition;
               unlockPolicy = config.boot.nvram.unlockPolicy;
               kernelParams = config.boot.kernelParams;
+
+              hardware = {
+                platform = config.hardware.platform;
+                dtb = config.hardware.dtb;
+                drivers = {
+                  virt = {
+                    virtio = { enable = config.hardware.drivers.virt.virtio.enable; };
+                  };
+                  bus = {
+                    dwcPcie = { enable = config.hardware.drivers.bus.dwcPcie.enable; };
+                    bcm2711Pcie = { enable = config.hardware.drivers.bus.bcm2711Pcie.enable; };
+                    bcm2711Bus = { enable = config.hardware.drivers.bus.bcm2711Bus.enable; };
+                    xhci = { enable = config.hardware.drivers.bus.xhci.enable; };
+                    usbHid = { enable = config.hardware.drivers.bus.usbHid.enable; };
+                    dwc2 = { enable = config.hardware.drivers.bus.dwc2.enable; };
+                  };
+                  storage = {
+                    nvme = { enable = config.hardware.drivers.storage.nvme.enable; };
+                    sdhci = { enable = config.hardware.drivers.storage.sdhci.enable; };
+                    dwMshc = { enable = config.hardware.drivers.storage.dwMshc.enable; };
+                  };
+                  network = {
+                    dwmac4 = { enable = config.hardware.drivers.network.dwmac4.enable; };
+                    yt6801 = { enable = config.hardware.drivers.network.yt6801.enable; };
+                    phyYt8531 = { enable = config.hardware.drivers.network.phyYt8531.enable; };
+                    k1Emac = { enable = config.hardware.drivers.network.k1Emac.enable; };
+                    bcmGenet = { enable = config.hardware.drivers.network.bcmGenet.enable; };
+                    phyBcm54213 = { enable = config.hardware.drivers.network.phyBcm54213.enable; };
+                    ap6256BtWpa = { enable = config.hardware.drivers.network.ap6256BtWpa.enable; };
+                    brcmfmac = { enable = config.hardware.drivers.network.brcmfmac.enable; };
+                  };
+                  serial = {
+                    uart16550 = { enable = config.hardware.drivers.serial.uart16550.enable; };
+                  };
+                  irq = {
+                    gicv3Its = { enable = config.hardware.drivers.irq.gicv3Its.enable; };
+                    plic = { enable = config.hardware.drivers.irq.plic.enable; };
+                  };
+                  soc = {
+                    rk3588 = { enable = config.hardware.drivers.soc.rk3588.enable; };
+                    rk3588Aux = { enable = config.hardware.drivers.soc.rk3588Aux.enable; };
+                    rk3588ThermalFan = { enable = config.hardware.drivers.soc.rk3588ThermalFan.enable; };
+                    k1 = { enable = config.hardware.drivers.soc.k1.enable; };
+                    k1Aux = { enable = config.hardware.drivers.soc.k1Aux.enable; };
+                    bcm2711Aux = { enable = config.hardware.drivers.soc.bcm2711Aux.enable; };
+                  };
+                  display = {
+                    simplefb = { enable = config.hardware.drivers.display.simplefb.enable; };
+                    vc4 = { enable = config.hardware.drivers.display.vc4.enable; };
+                    v3d = { enable = config.hardware.drivers.display.v3d.enable; };
+                  };
+                  media = {
+                    bcm2711Hevc = { enable = config.hardware.drivers.media.bcm2711Hevc.enable; };
+                    bcm2711Unicam = { enable = config.hardware.drivers.media.bcm2711Unicam.enable; };
+                  };
+                  audio = {
+                    es8388 = { enable = config.hardware.drivers.audio.es8388.enable; };
+                    bcm2711Audio = { enable = config.hardware.drivers.audio.bcm2711Audio.enable; };
+                  };
+                };
+                extraKernelFeatures = config.hardware.extraKernelFeatures;
+                kernelFeatures = hardwareLib.kernelFeatures
+                  config.hardware.drivers
+                  config.hardware.extraKernelFeatures;
+              };
 
               system = {
                 stateVersion = config.system.stateVersion;

@@ -57,6 +57,13 @@ pub const POSITIVE_FIXTURES: &[&str] = &[
     "valid-launch-base-hooks.nix",
     "valid-arch-x86_64.nix",
     "valid-arch-aarch64.nix",
+    "valid-hardware-defaults.nix",
+    "valid-hardware-virt.nix",
+    "valid-hardware-q35.nix",
+    "valid-hardware-raspi4b.nix",
+    "valid-hardware-raspi4b-stripped.nix",
+    "valid-hardware-orangepi5pro.nix",
+    "valid-hardware-extra.nix",
 ];
 
 pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
@@ -191,6 +198,12 @@ pub const NEGATIVE_FIXTURES: &[(&str, &str)] = &[
     ("invalid-starship-color.nix", "E_STARSHIP_COLOR"),
     ("invalid-starship-module.nix", "E_STARSHIP_MODULE"),
     ("invalid-starship-module-range.nix", "E_STARSHIP_MODULE"),
+    ("invalid-hw-platform-arch.nix", "E_HW_PLATFORM_ARCH"),
+    ("invalid-hw-driver-arch.nix", "E_HW_DRIVER_ARCH"),
+    ("invalid-hw-dep-usb-hid.nix", "E_HW_DRIVER_DEP"),
+    ("invalid-hw-dep-yt6801.nix", "E_HW_DRIVER_DEP"),
+    ("invalid-hw-dep-brcmfmac.nix", "E_HW_DRIVER_DEP"),
+    ("invalid-hw-unknown-feature.nix", "E_HW_UNKNOWN_FEATURE"),
 ];
 
 /// Native type / unknown-option rejections, kept out of the coded negative corpus.

@@ -1,7 +1,11 @@
 { fleetLib }:
 
 let
-  fixturesDir = ./fixtures;
+  repoRootEnv = builtins.getEnv "R9_NIXCFG_REPO_ROOT";
+  fixturesDir =
+    if repoRootEnv == ""
+    then ./fixtures
+    else /. + (repoRootEnv + "/gates/nixcfg/fixtures");
 
   positive = [
     "valid-1a-seed-da.nix"
@@ -50,6 +54,13 @@ let
     "valid-launch-base-hooks.nix"
     "valid-arch-x86_64.nix"
     "valid-arch-aarch64.nix"
+    "valid-hardware-defaults.nix"
+    "valid-hardware-virt.nix"
+    "valid-hardware-q35.nix"
+    "valid-hardware-raspi4b.nix"
+    "valid-hardware-raspi4b-stripped.nix"
+    "valid-hardware-orangepi5pro.nix"
+    "valid-hardware-extra.nix"
   ];
 
   negative = {
@@ -184,6 +195,12 @@ let
     "invalid-starship-color.nix" = "E_STARSHIP_COLOR";
     "invalid-starship-module.nix" = "E_STARSHIP_MODULE";
     "invalid-starship-module-range.nix" = "E_STARSHIP_MODULE";
+    "invalid-hw-platform-arch.nix" = "E_HW_PLATFORM_ARCH";
+    "invalid-hw-driver-arch.nix" = "E_HW_DRIVER_ARCH";
+    "invalid-hw-dep-usb-hid.nix" = "E_HW_DRIVER_DEP";
+    "invalid-hw-dep-yt6801.nix" = "E_HW_DRIVER_DEP";
+    "invalid-hw-dep-brcmfmac.nix" = "E_HW_DRIVER_DEP";
+    "invalid-hw-unknown-feature.nix" = "E_HW_UNKNOWN_FEATURE";
   };
 
   # Native type / unknown-option rejections: never coded, never in `negative`.

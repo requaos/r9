@@ -4,6 +4,8 @@
 # two-button trackpads such as the Logitech K400+ work cleanly in rio/acme.
 { lib, ... }:
 {
+  imports = [ ../hardware/boards/raspi4b.nix ];
+
   networking = {
     sysname = lib.mkDefault "raspi4b";
     domain = lib.mkDefault "glenda.r9";

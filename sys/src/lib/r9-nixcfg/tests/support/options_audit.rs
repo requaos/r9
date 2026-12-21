@@ -83,22 +83,30 @@ pub fn nix_leaf_options(root: &Path) -> Result<Vec<String>, String> {
                 }
             }
         }
-        let options = body_set
-            .entries()
-            .find_map(|entry| match entry {
-                Entry::AttrpathValue(value)
-                    if static_attrpath(&value).as_deref() == Some(&["options".to_owned()]) =>
-                {
-                    value.value()
-                }
-                _ => None,
-            })
-            .ok_or_else(|| format!("{}: options attrset missing", file.display()))?;
-        let Expr::AttrSet(options) = options else {
-            return Err(format!("{}: options is not an attrset", file.display()));
-        };
-        walk_nix_options(&options, &[], &roles, &mut paths)
-            .map_err(|error| format!("{}: {error}", file.display()))?;
+        let mut found_options = false;
+        for entry in body_set.entries() {
+            let Entry::AttrpathValue(value) = entry else { continue };
+            let Some(keys) = static_attrpath(&value) else { continue };
+            if keys.first().map(String::as_str) != Some("options") {
+                continue;
+            }
+            found_options = true;
+            let expr =
+                value.value().ok_or_else(|| format!("{}: option missing value", file.display()))?;
+            if keys.len() == 1 {
+                let Expr::AttrSet(options) = expr else {
+                    return Err(format!("{}: options is not an attrset", file.display()));
+                };
+                walk_nix_options(&options, &[], &roles, &mut paths)
+                    .map_err(|error| format!("{}: {error}", file.display()))?;
+            } else {
+                classify_nix_option(keys[1..].to_vec(), expr, &roles, &mut paths)
+                    .map_err(|error| format!("{}: {error}", file.display()))?;
+            }
+        }
+        if !found_options {
+            return Err(format!("{}: options attrset missing", file.display()));
+        }
     }
     Ok(paths.into_iter().collect())
 }
@@ -301,6 +309,7 @@ pub fn format_default(default: DefaultRule) -> String {
         }
         DefaultRule::SharedMountsDefault => "{ r9host = \"/usr\"; }".to_owned(),
         DefaultRule::Arch => "arch (x86_64 or aarch64)".to_owned(),
+        DefaultRule::HardwarePlatform => "aarch64 ? \"virt\" : \"q35\"".to_owned(),
         DefaultRule::AuthoritySigningKid => "\"company-seed\" ? 2 : 1".to_owned(),
         DefaultRule::UnlockPolicy => {
             "company-seed ? dual-operator : join ? platform-seed : passphrase".to_owned()
@@ -433,6 +442,8 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         "services.venti.enable" | "services.venti.arenas" | "services.venti.index" => {
             add_code(&mut codes, "E_VENTI_MISSING_PARTITIONS");
         }
+        "hardware.platform" => add_code(&mut codes, "E_HW_PLATFORM_ARCH"),
+        "hardware.extraKernelFeatures" => add_code(&mut codes, "E_HW_UNKNOWN_FEATURE"),
         _ => {}
     }
     match path {
@@ -540,6 +551,10 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
     if path.starts_with("programs.rc.syntaxHighlight.colors.") {
         add_code(&mut codes, "E_RC_COLOR");
     }
+    if path.starts_with("hardware.drivers.") && path.ends_with(".enable") {
+        add_code(&mut codes, "E_HW_DRIVER_ARCH");
+        add_code(&mut codes, "E_HW_DRIVER_DEP");
+    }
     codes
 }
 
@@ -547,6 +562,9 @@ pub fn rebuild_effect(path: &str) -> &'static str {
     match path {
         "system.stateVersion" => "Pinned in canonical spec and generation digest.",
         "system.arch" => "Selects amd64/arm64 package tree, manifest arch= and bootfile.",
+        "hardware.platform" => "Selects platform hardware model, dtb and driver feature set.",
+        "hardware.dtb" => "Device tree blob path projected into the generation boot artifacts.",
+        "hardware.extraKernelFeatures" => "Appended to kernelFeatures for kernel config build.",
         "system.rootfsScore" => "Manifest rootfs=, r9.rootfs menu key and rootfs.vac artifact.",
         "system.pkgIndex" => "Signed R9PKG01 index consumed by generation package resolution.",
         "system.autoUpgrade.enable" => {
@@ -848,6 +866,7 @@ pub fn render_option_reference(root: &Path) -> Result<String, String> {
     }
     let domains = [
         "system",
+        "hardware",
         "boot",
         "environment",
         "networking",

@@ -34,8 +34,8 @@ pub use merge::ModuleFixpoint;
 pub use parser::{parse_nix_source, span_of_offset};
 pub use schema::{
     Arch, AudioRole, AuthorityMode, AuthoritySpec, BootInitrdSpec, CpuRole, DesktopRole, DmzRoles,
-    EnrollmentMethod, EnvironmentSpec, FossilRole, GpuRole, InitrdProfile, JoinSpec, NodeSpec,
-    R9SlRole, ServiceRoles, UnlockPolicy, VentiRole,
+    EnrollmentMethod, EnvironmentSpec, FossilRole, GpuRole, HardwareSpec, InitrdProfile, JoinSpec,
+    NodeSpec, R9SlRole, ServiceRoles, UnlockPolicy, VentiRole,
 };
 pub use value::{
     AnnotatedValue, AttrPath, Combinator, NixCallable, NixValue, ParsedFile, Priority,
@@ -165,6 +165,13 @@ mod tests {
             "gates/nixcfg/fixtures/valid-desktop-bounds-max.nix",
             "gates/nixcfg/fixtures/valid-desktop-long-paths.nix",
             "gates/nixcfg/fixtures/valid-desktop-merge.nix",
+            "gates/nixcfg/fixtures/valid-hardware-defaults.nix",
+            "gates/nixcfg/fixtures/valid-hardware-virt.nix",
+            "gates/nixcfg/fixtures/valid-hardware-q35.nix",
+            "gates/nixcfg/fixtures/valid-hardware-raspi4b.nix",
+            "gates/nixcfg/fixtures/valid-hardware-raspi4b-stripped.nix",
+            "gates/nixcfg/fixtures/valid-hardware-orangepi5pro.nix",
+            "gates/nixcfg/fixtures/valid-hardware-extra.nix",
         ] {
             let path = root.join(fixture);
             for arch in ["x86_64", "aarch64"] {
@@ -190,6 +197,12 @@ mod tests {
             ("gates/nixcfg/fixtures/invalid-desktop-scroll-zero.nix", "E_DESKTOP_SCROLL"),
             ("gates/nixcfg/fixtures/invalid-desktop-disabled.nix", "E_DESKTOP_COLOR"),
             ("gates/nixcfg/fixtures/invalid-desktop-binding-113.nix", "E_DESKTOP_BINDING_CONFLICT"),
+            ("gates/nixcfg/fixtures/invalid-hw-platform-arch.nix", "E_HW_PLATFORM_ARCH"),
+            ("gates/nixcfg/fixtures/invalid-hw-driver-arch.nix", "E_HW_DRIVER_ARCH"),
+            ("gates/nixcfg/fixtures/invalid-hw-dep-usb-hid.nix", "E_HW_DRIVER_DEP"),
+            ("gates/nixcfg/fixtures/invalid-hw-dep-yt6801.nix", "E_HW_DRIVER_DEP"),
+            ("gates/nixcfg/fixtures/invalid-hw-dep-brcmfmac.nix", "E_HW_DRIVER_DEP"),
+            ("gates/nixcfg/fixtures/invalid-hw-unknown-feature.nix", "E_HW_UNKNOWN_FEATURE"),
         ] {
             let path = root.join(fixture);
             for arch in ["x86_64", "aarch64"] {

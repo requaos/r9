@@ -15,6 +15,7 @@ use crate::value::{AnnotatedValue, NixValue};
 
 mod boot_storage;
 mod desktop_apps;
+mod hardware;
 mod network_time;
 mod programs_users;
 mod security_mesh;
@@ -31,6 +32,11 @@ pub use self::desktop_apps::{
 };
 use self::desktop_apps::{
     desktop_invariant, desktop_normalized, validate_audio_mux, validate_webfs,
+};
+pub use self::hardware::{
+    AudioDriversSpec, BusDriversSpec, DisplayDriversSpec, HardwareDriversSpec, HardwareSpec,
+    IrqDriversSpec, MediaDriversSpec, NetworkDriversSpec, SerialDriversSpec, SocDriversSpec,
+    StorageDriversSpec, VirtDriversSpec,
 };
 pub use self::network_time::{EnvironmentSpec, Ipv4Config, NetworkInterfaceSpec};
 pub use self::programs_users::{
@@ -54,6 +60,9 @@ use self::boot_storage::{
     validate_hook_reference, validate_venti_budget_mib,
 };
 use self::desktop_apps::{AUDIO, CHAT, DESKTOP, GPU, R9SL, UPAS, WEBFS};
+use self::hardware::{
+    HARDWARE, default_platform, extract_hardware, hardware_json,
+};
 use self::network_time::{
     ENVIRONMENT, NETWORKING, TIME, validate_env_var_name, validate_namespace_line,
     validate_timezone,
@@ -98,6 +107,7 @@ pub enum DefaultRule {
     GroupsDefault,
     SharedMountsDefault,
     Arch,
+    HardwarePlatform,
     AuthoritySigningKid,
     UnlockPolicy,
     VentiTarget,
@@ -188,6 +198,7 @@ const MESH: OptionNode = group(&[("authority", AUTHORITY), ("join", JOIN), ("dis
 
 pub const OPTION_ROOT: OptionNode = group(&[
     ("system", SYSTEM),
+    ("hardware", HARDWARE),
     ("boot", BOOT),
     ("environment", ENVIRONMENT),
     ("networking", NETWORKING),
@@ -303,6 +314,7 @@ pub fn default_value(
         DefaultRule::SharedMountsDefault => Some(default_shared_mounts(&span)),
         DefaultRule::Arch => Some(NixValue::Str(default_arch.to_owned())),
         DefaultRule::AuthoritySigningKid
+        | DefaultRule::HardwarePlatform
         | DefaultRule::UnlockPolicy
         | DefaultRule::VentiTarget
         | DefaultRule::GpuHeadless
@@ -324,6 +336,17 @@ pub fn default_value(
     }
 
     match rule {
+        DefaultRule::HardwarePlatform => {
+            let arch = resolve_str(fixpoint, budget, &["system", "arch"], &span)?;
+            let normalized =
+                normalize_arch(&arch).ok_or_else(|| NixCfgError::SchemaInvariant {
+                    code: "E_INVALID_ARCH",
+                    message: format!(
+                        "unsupported system.arch '{arch}' (expected x86_64 or aarch64)"
+                    ),
+                })?;
+            Ok(NixValue::Str(default_platform(normalized).to_owned()))
+        }
         DefaultRule::AuthoritySigningKid => {
             let mode = resolve_str(fixpoint, budget, &["mesh", "authority", "mode"], &span)?;
             Ok(NixValue::Int(if mode == "company-seed" { 2 } else { 1 }))
@@ -731,6 +754,7 @@ pub struct ServiceRoles {
 pub struct NodeSpec {
     pub state_version: String,
     pub arch: Arch,
+    pub hardware: HardwareSpec,
     pub rootfs_score: Option<String>,
     pub auto_upgrade: bool,
     pub auto_upgrade_allow_reboot: bool,
@@ -799,6 +823,7 @@ impl NodeSpec {
             code: "E_INVALID_ARCH",
             message: format!("unsupported system.arch '{arch_str}' (expected x86_64 or aarch64)"),
         })?;
+        let hardware = extract_hardware(top, arch)?;
         let rootfs_score = opt_str(&system, "system.rootfsScore", "rootfsScore")?;
         let pkg_index = opt_str(&system, "system.pkgIndex", "pkgIndex")?;
         let auto_upgrade_map = get_submap(&system, "autoUpgrade")?;
@@ -1652,6 +1677,7 @@ impl NodeSpec {
         let spec = Self {
             state_version,
             arch,
+            hardware,
             rootfs_score,
             auto_upgrade,
             auto_upgrade_allow_reboot,
@@ -1903,6 +1929,7 @@ impl NodeSpec {
             enrollsrv: self.services.enrollsrv.clone(),
             crlsync: self.services.crlsync.clone(),
         })?;
+        self.hardware.validate(self.arch)?;
         validate_migration(&self.services.cpu.migration)?;
         if !(2..=16).contains(&self.programs.git.geometric_factor) {
             return Err(NixCfgError::SchemaInvariant {
@@ -2517,6 +2544,8 @@ impl NodeSpec {
             ("webfs", webfs_json),
         ]);
 
+        let hardware_json = hardware_json(&self.hardware);
+
         json_object(vec![
             ("arch", json_str(self.arch.as_str())),
             ("authority", authority_json),
@@ -2524,6 +2553,7 @@ impl NodeSpec {
             ("boot", boot_json),
             ("domain", json_str(&self.domain)),
             ("environment", environment_json),
+            ("hardware", hardware_json),
             ("join", join_json),
             ("kernelParams", json_str_list(&self.kernel_params)),
             ("mesh", mesh_json),

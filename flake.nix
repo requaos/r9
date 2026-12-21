@@ -20,6 +20,109 @@
       # "bump rust" commits must not require dual-pin edits.
       toolchainFor = system:
         (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      r9FleetLib = import ./nix/lib/eval-r9-fleet.nix { lib = nixpkgs.lib; };
+      # `-Z build-std=core,alloc` resolves the rust sysroot graph from
+      # the toolchain's rust-src component; that graph has its own
+      # crates.io members (rustc-literal-escaper et al., pinned by
+      # rust-src's library Cargo.lock), so the vendored set must cover
+      # BOTH lockfiles or the sandboxed sysroot build dies offline
+      # (the two sets are disjoint crate-name dirs — symlinkJoin merges).
+      # The name is load-bearing: importCargoLock's outputs ship a
+      # .cargo/config.toml whose vendored-sources directory is the
+      # RELATIVE "cargo-vendor-dir", and cargoSetupHook prefers that
+      # shipped config — the joined output must keep the name so the
+      # hook's copy lands where the config points.
+      cargoDepsFor = system:
+        let
+          pkgs = pkgsFor system;
+          toolchain = toolchainFor system;
+        in
+        pkgs.symlinkJoin {
+          name = "cargo-vendor-dir";
+          paths = [
+            (pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; })
+            (pkgs.rustPlatform.importCargoLock {
+              lockFile = "${toolchain}/lib/rustlib/src/rust/library/Cargo.lock";
+            })
+            (pkgs.rustPlatform.importCargoLock { lockFile = ./tools/r9-mkpaqfs/Cargo.lock; })
+          ];
+        };
+      mkKernelFor = { pkgs, toolchain, cargoDeps, version }:
+        { arch
+        , config
+        , release ? false
+        , kernelFeatures ? [ ]
+        , extraName ? ""
+        , pname ? null
+        , elfName ? null
+        , installVirtDtbs ? false
+        }:
+        let
+          isAarch64 = arch == "aarch64";
+          xtaskArch = if isAarch64 then "aarch64" else "x86-64";
+          targetTriple = if isAarch64 then "aarch64-unknown-none-elf" else "x86_64-unknown-none-elf";
+          product = if isAarch64 then "aarch64" else "x86_64";
+          profile = if release then "release" else "debug";
+          featureCsv = nixpkgs.lib.concatStringsSep "," kernelFeatures;
+          featureHash = builtins.substring 0 12 (builtins.hashString "sha256" featureCsv);
+          basePname =
+            if pname != null
+            then pname
+            else "r9-kernel-${xtaskArch}-${config}${nixpkgs.lib.optionalString release "-release"}";
+          drvPname = basePname
+            + nixpkgs.lib.optionalString (extraName != "") "-${extraName}"
+            + nixpkgs.lib.optionalString (kernelFeatures != [ ]) "-${featureHash}";
+          buildCmd = nixpkgs.lib.concatStringsSep " " (
+            [ "cargo xtask build --arch ${xtaskArch} --config ${config}" ]
+            ++ nixpkgs.lib.optional release "--release"
+            ++ nixpkgs.lib.optional (kernelFeatures != [ ]) "--features ${featureCsv}"
+          );
+          outElf =
+            if elfName != null
+            then elfName
+            else if isAarch64 then "kernel-aarch64.elf" else "kernel-x64.elf";
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = drvPname;
+          inherit version;
+          src = ./.;
+          nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+          inherit cargoDeps;
+          buildPhase = ''
+            runHook preBuild
+            ${objcopyExport toolchain}
+            ${buildCmd}
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            ${nixpkgs.lib.optionalString installVirtDtbs ''
+            mkdir -p "$out/aarch64/lib"
+            ''}
+            cp target/${targetTriple}/${profile}/${product} "$out/${outElf}"
+            ${nixpkgs.lib.optionalString installVirtDtbs ''
+            cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
+            cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
+            ''}
+            runHook postInstall
+          '';
+        };
+      r9NodeKernelFor = { mkKernel, nodeModule }:
+        let
+          node = r9FleetLib.evalR9Node {
+            module = nodeModule;
+            arch = "x86_64";
+          };
+          spec = node.spec;
+          arch = if spec.arch == "aarch64" then "aarch64" else "x86-64";
+        in
+        mkKernel {
+          inherit arch;
+          config = spec.boot.kernelProfile;
+          kernelFeatures = spec.hardware.kernelFeatures;
+          extraName = "node-${spec.sysname}";
+        };
       # 01-18 (D-07/D-09/HARN-08): the moved gate-app wrapper, copied
       # from Harvey bd7a698's flake (L26-39): a writeShellApplication
       # carries its runtimeInputs on PATH (the app runs bare, no
@@ -422,7 +525,21 @@ EARLY
       lib = {
         bootIso = { system, kernel-elf, modules ? [ ], outputHash ? null }:
           (isoBuilderFor (pkgsFor system)).bootIso { inherit kernel-elf modules outputHash; };
+        r9KernelForNode = { system, nodeModule }:
+          self.r9KernelForNode.${system} nodeModule;
       };
+
+      r9KernelForNode = forAllSystems (system:
+        let
+          pkgs = pkgsFor system;
+          toolchain = toolchainFor system;
+          cargoDeps = cargoDepsFor system;
+          mkKernel = mkKernelFor {
+            inherit pkgs toolchain cargoDeps;
+            version = self.shortRev or "wip";
+          };
+        in
+        nodeModule: r9NodeKernelFor { inherit mkKernel nodeModule; });
 
       r9Image = forAllSystems (system:
         import ./nix/launch/image.nix {
@@ -447,28 +564,10 @@ EARLY
         let
           pkgs = pkgsFor system;
           toolchain = toolchainFor system;
-          # `-Z build-std=core,alloc` resolves the rust sysroot graph from
-          # the toolchain's rust-src component; that graph has its own
-          # crates.io members (rustc-literal-escaper et al., pinned by
-          # rust-src's library Cargo.lock), so the vendored set must cover
-          # BOTH lockfiles or the sandboxed sysroot build dies offline
-          # (the two sets are disjoint crate-name dirs — symlinkJoin merges).
-          # The name is load-bearing: importCargoLock's outputs ship a
-          # .cargo/config.toml whose vendored-sources directory is the
-          # RELATIVE "cargo-vendor-dir", and cargoSetupHook prefers that
-          # shipped config — the joined output must keep the name so the
-          # hook's copy lands where the config points.
-          cargoDeps = pkgs.symlinkJoin {
-            name = "cargo-vendor-dir";
-            paths = [
-              (pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; })
-              (pkgs.rustPlatform.importCargoLock {
-                lockFile = "${toolchain}/lib/rustlib/src/rust/library/Cargo.lock";
-              })
-              # tools/r9-mkpaqfs is its own workspace with its own lock;
-              # the host writer's derivation below vendors from it.
-              (pkgs.rustPlatform.importCargoLock { lockFile = ./tools/r9-mkpaqfs/Cargo.lock; })
-            ];
+          cargoDeps = cargoDepsFor system;
+          mkKernel = mkKernelFor {
+            inherit pkgs toolchain cargoDeps;
+            version = self.shortRev or "wip";
           };
           # X64-05 (13-06): the x86_64 sibling of kernel-virt, built the
           # same way (same cargoDeps symlinkJoin, same toolchain/
@@ -487,24 +586,11 @@ EARLY
           # composed gate's semantics are unchanged (the churn DRIVER
           # never runs under dev_bootchain); q35shell.toml itself stays
           # byte-stable (Pitfall 7).
-          kernel-x64 = pkgs.stdenv.mkDerivation {
+          kernel-x64 = mkKernel {
+            arch = "x86-64";
+            config = "q35churnshell";
             pname = "r9-kernel-x64";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch x86-64 --config q35churnshell
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out"
-              cp target/x86_64-unknown-none-elf/debug/x86_64 "$out/kernel-x64.elf"
-              runHook postInstall
-            '';
+            elfName = "kernel-x64.elf";
           };
           # 2026-11-30: the RELEASE-profile kernel — kernel-x64's build
           # with `--release`, the same store-path contract
@@ -516,48 +602,24 @@ EARLY
           # concerns pass found it (.planning/codebase/CONCERNS.md).  The
           # app `boot-r9-smoke-x64-release` boots it through the composed
           # smoke gate, and CI runs that on every push.
-          kernel-x64-release = pkgs.stdenv.mkDerivation {
+          kernel-x64-release = mkKernel {
+            arch = "x86-64";
+            config = "q35churnshell";
+            release = true;
             pname = "r9-kernel-x64-release";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch x86-64 --config q35churnshell --release
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out"
-              cp target/x86_64-unknown-none-elf/release/x86_64 "$out/kernel-x64.elf"
-              runHook postInstall
-            '';
+            elfName = "kernel-x64.elf";
           };
           # 2026-12-19 (plan 14-02's T5): the RELEASE-profile q35 desktop
           # kernel — kernel-x64-release's build shape with --config
           # q35desktop (aarch64's config_virtdesktop.toml twin: the
           # shell's dev set plus "gpu" and "audio").  The same store-path
           # contract as kernel-x64-release: the one ELF.
-          kernel-q35-desktop-release = pkgs.stdenv.mkDerivation {
+          kernel-q35-desktop-release = mkKernel {
+            arch = "x86-64";
+            config = "q35desktop";
+            release = true;
             pname = "r9-kernel-q35-desktop-release";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch x86-64 --config q35desktop --release
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out"
-              cp target/x86_64-unknown-none-elf/release/x86_64 "$out/kernel-q35-desktop.elf"
-              runHook postInstall
-            '';
+            elfName = "kernel-q35-desktop.elf";
           };
           # 16-01 (D-05): the exported netdev emitter — a HOST-STD bin
           # wrapping the ONE shared builder (xtask's
@@ -737,58 +799,25 @@ EARLY
           };
         in
         {
-          kernel-virt = pkgs.stdenv.mkDerivation {
+          kernel-virt = mkKernel {
+            arch = "aarch64";
+            config = "virtshell";
             pname = "r9-kernel-virt";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch aarch64 --config virtshell
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out/aarch64/lib"
-              # The store-path contract Harvey's compose app (05-11) reads:
-              # the built kernel ELF, and the committed DTBs at their
-              # repo-relative paths (gicv2 = the TCG reference shape;
-              # gicv3 = the hvf/TCG gic-version=3 shape — the kernel
-              # dispatches on the DTB's compatible string, so one ELF
-              # serves both).
-              cp target/aarch64-unknown-none-elf/debug/aarch64 "$out/kernel-virt.elf"
-              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
-              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
-              runHook postInstall
-            '';
+            elfName = "kernel-virt.elf";
+            installVirtDtbs = true;
           };
           # 2026-11-30: the RELEASE-profile kernel-virt — the same build
           # with `--release` and the same store-path contract (kernel-virt's
           # comment above, and kernel-x64-release's for why a release
           # kernel needs building and booting at all).  The app
           # `boot-r9-smoke-release` boots it; CI runs that on every push.
-          kernel-virt-release = pkgs.stdenv.mkDerivation {
+          kernel-virt-release = mkKernel {
+            arch = "aarch64";
+            config = "virtshell";
+            release = true;
             pname = "r9-kernel-virt-release";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch aarch64 --config virtshell --release
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out/aarch64/lib"
-              cp target/aarch64-unknown-none-elf/release/aarch64 "$out/kernel-virt.elf"
-              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
-              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
-              runHook postInstall
-            '';
+            elfName = "kernel-virt.elf";
+            installVirtDtbs = true;
           };
           # 2026-12-13: the RELEASE-profile desktop kernel — the
           # kernel-virt-release build shape with --config virtdesktop
@@ -797,49 +826,22 @@ EARLY
           # repo-relative paths), so boot-r9-desktop consumes it through
           # the R9_KERNEL_PKG seam while the smoke/net gates keep
           # kernel-virt.
-          kernel-virt-desktop-release = pkgs.stdenv.mkDerivation {
+          kernel-virt-desktop-release = mkKernel {
+            arch = "aarch64";
+            config = "virtdesktop";
+            release = true;
             pname = "r9-kernel-virt-desktop-release";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch aarch64 --config virtdesktop --release
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out/aarch64/lib"
-              cp target/aarch64-unknown-none-elf/release/aarch64 "$out/kernel-virt.elf"
-              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
-              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
-              runHook postInstall
-            '';
+            elfName = "kernel-virt.elf";
+            installVirtDtbs = true;
           };
           # The desktop kernel's debug build: the T8 HVF live gfx05 proof's
           # shape, the same store-path contract as the release desktop kernel.
-          kernel-virt-desktop-debug = pkgs.stdenv.mkDerivation {
+          kernel-virt-desktop-debug = mkKernel {
+            arch = "aarch64";
+            config = "virtdesktop";
             pname = "r9-kernel-virt-desktop-debug";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch aarch64 --config virtdesktop
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out/aarch64/lib"
-              cp target/aarch64-unknown-none-elf/debug/aarch64 "$out/kernel-virt.elf"
-              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
-              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
-              runHook postInstall
-            '';
+            elfName = "kernel-virt.elf";
+            installVirtDtbs = true;
           };
           # 20-15 (ARM-09, the owner's separate-profile decision at 20-12):
           # the devcap-carrying arm64 kernel — kernel-virt's derivation with
@@ -848,26 +850,12 @@ EARLY
           # repo-relative paths), so Harvey's launchers consume it through
           # the existing R9_KERNEL_PKG seam (boot-r9-cpu, 20-16) while
           # kernel-virt keeps serving the smoke/net-smoke/tier1 gates.
-          kernel-virt-cpu = pkgs.stdenv.mkDerivation {
+          kernel-virt-cpu = mkKernel {
+            arch = "aarch64";
+            config = "virtcpu";
             pname = "r9-kernel-virt-cpu";
-            version = self.shortRev or "wip";
-            src = ./.;
-            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
-            inherit cargoDeps;
-            buildPhase = ''
-              runHook preBuild
-              ${objcopyExport toolchain}
-              cargo xtask build --arch aarch64 --config virtcpu
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out/aarch64/lib"
-              cp target/aarch64-unknown-none-elf/debug/aarch64 "$out/kernel-virt.elf"
-              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
-              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
-              runHook postInstall
-            '';
+            elfName = "kernel-virt.elf";
+            installVirtDtbs = true;
           };
           # LB-4 Step 7: installer medium paqfs initrds.
           initrd-install-x64 = mkInstallInitrd {

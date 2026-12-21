@@ -2,11 +2,12 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **395** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **432** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
 | `system` | 8 |
+| `hardware` | 37 |
 | `boot` | 24 |
 | `environment` | 4 |
 | `networking` | 8 |
@@ -29,6 +30,48 @@ Total leaf options: **395** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `system.pkgIndex` | null or str | null | — | Signed R9PKG01 index consumed by generation package resolution. |
 | `system.rootfsScore` | null or str | null | — | Manifest rootfs=, r9.rootfs menu key and rootfs.vac artifact. |
 | `system.stateVersion` | str | required | — | Pinned in canonical spec and generation digest. |
+
+## hardware (37)
+
+| Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `hardware.drivers.audio.bcm2711Audio.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.audio.es8388.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.bus.bcm2711Bus.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.bus.bcm2711Pcie.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.bus.dwc2.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.bus.dwcPcie.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.bus.usbHid.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.bus.xhci.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.simplefb.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.v3d.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.vc4.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.irq.gicv3Its.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.irq.plic.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.media.bcm2711Hevc.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.media.bcm2711Unicam.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.ap6256BtWpa.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.bcmGenet.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.brcmfmac.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.dwmac4.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.k1Emac.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.phyBcm54213.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.phyYt8531.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.network.yt6801.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.serial.uart16550.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.soc.bcm2711Aux.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.soc.k1.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.soc.k1Aux.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.soc.rk3588.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.soc.rk3588Aux.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.soc.rk3588ThermalFan.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.storage.dwMshc.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.storage.nvme.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.storage.sdhci.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.virt.virtio.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.dtb` | null or str | null | — | Device tree blob path projected into the generation boot artifacts. |
+| `hardware.extraKernelFeatures` | list of str | [  ] | [E_HW_UNKNOWN_FEATURE] | Appended to kernelFeatures for kernel config build. |
+| `hardware.platform` | enum ("virt" \| "q35" \| "raspi3b" \| "raspi4b" \| "orangepi5pro" \| "orangepi_rv2") | aarch64 ? "virt" : "q35" | [E_HW_PLATFORM_ARCH] | Selects platform hardware model, dtb and driver feature set. |
 
 ## boot (24)
 

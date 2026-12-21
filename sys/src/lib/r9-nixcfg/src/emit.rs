@@ -10,9 +10,9 @@ use rowan::ast::AstNode;
 use crate::error::{NixCfgError, SourceSpan};
 use crate::parser::compute_line_starts;
 use crate::schema::{
-    Arch, AuthorityMode, DesktopRole, Gfx05Spec, Ipv4Config, NodeSpec, RcSpec, StarshipEntrySpec,
-    StarshipEntryValue, StarshipModulesSpec, StarshipSettingsSpec, StarshipSpec,
-    desktop_customization_leaves,
+    Arch, AuthorityMode, DesktopRole, Gfx05Spec, HardwareDriversSpec, Ipv4Config, NodeSpec,
+    RcSpec, StarshipEntrySpec, StarshipEntryValue, StarshipModulesSpec, StarshipSettingsSpec,
+    StarshipSpec, desktop_customization_leaves,
 };
 use crate::value::NixValue;
 
@@ -161,6 +161,45 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             "  system.activationScripts = {};\n",
             format_nix_value(&NixValue::Attrs(scripts), 1)
         ));
+    }
+
+    let hardware_platform_default = match spec.arch {
+        Arch::Aarch64 => "virt",
+        Arch::X86_64 => "q35",
+    };
+    let hardware_drivers = hardware_driver_enables(&spec.hardware.drivers);
+    let has_enabled_driver = hardware_drivers.iter().any(|(_, _, enabled)| *enabled);
+    let hardware_custom = spec.hardware.platform != hardware_platform_default
+        || spec.hardware.dtb.is_some()
+        || !spec.hardware.extra_kernel_features.is_empty()
+        || has_enabled_driver;
+    if hardware_custom {
+        out.push_str("  hardware = {\n");
+        if spec.hardware.platform != hardware_platform_default {
+            out.push_str(&format!(
+                "    platform = {};\n",
+                escape_nix_string(&spec.hardware.platform)
+            ));
+        }
+        if let Some(dtb) = &spec.hardware.dtb {
+            out.push_str(&format!("    dtb = {};\n", escape_nix_string(dtb)));
+        }
+        if !spec.hardware.extra_kernel_features.is_empty() {
+            out.push_str(&format!(
+                "    extraKernelFeatures = {};\n",
+                string_list(&spec.hardware.extra_kernel_features)
+            ));
+        }
+        if has_enabled_driver {
+            out.push_str("    drivers = {\n");
+            for (subsystem, driver, enabled) in &hardware_drivers {
+                if *enabled {
+                    out.push_str(&format!("      {subsystem}.{driver}.enable = true;\n"));
+                }
+            }
+            out.push_str("    };\n");
+        }
+        out.push_str("  };\n\n");
     }
     if !spec.require_no_legacy {
         out.push_str("  networking.requireNoLegacy = false;\n");
@@ -2121,6 +2160,47 @@ fn default_groups() -> BTreeMap<String, u8> {
     groups.insert("gpu".to_owned(), 3);
     groups.insert("members".to_owned(), 4);
     groups
+}
+
+fn hardware_driver_enables(
+    drivers: &HardwareDriversSpec,
+) -> Vec<(&'static str, &'static str, bool)> {
+    vec![
+        ("virt", "virtio", drivers.virt.virtio),
+        ("bus", "dwcPcie", drivers.bus.dwc_pcie),
+        ("bus", "bcm2711Pcie", drivers.bus.bcm2711_pcie),
+        ("bus", "bcm2711Bus", drivers.bus.bcm2711_bus),
+        ("bus", "xhci", drivers.bus.xhci),
+        ("bus", "usbHid", drivers.bus.usb_hid),
+        ("bus", "dwc2", drivers.bus.dwc2),
+        ("storage", "nvme", drivers.storage.nvme),
+        ("storage", "sdhci", drivers.storage.sdhci),
+        ("storage", "dwMshc", drivers.storage.dw_mshc),
+        ("network", "dwmac4", drivers.network.dwmac4),
+        ("network", "yt6801", drivers.network.yt6801),
+        ("network", "phyYt8531", drivers.network.phy_yt8531),
+        ("network", "k1Emac", drivers.network.k1_emac),
+        ("network", "bcmGenet", drivers.network.bcm_genet),
+        ("network", "phyBcm54213", drivers.network.phy_bcm54213),
+        ("network", "ap6256BtWpa", drivers.network.ap6256_bt_wpa),
+        ("network", "brcmfmac", drivers.network.brcmfmac),
+        ("serial", "uart16550", drivers.serial.uart16550),
+        ("irq", "gicv3Its", drivers.irq.gicv3_its),
+        ("irq", "plic", drivers.irq.plic),
+        ("soc", "rk3588", drivers.soc.rk3588),
+        ("soc", "rk3588Aux", drivers.soc.rk3588_aux),
+        ("soc", "rk3588ThermalFan", drivers.soc.rk3588_thermal_fan),
+        ("soc", "k1", drivers.soc.k1),
+        ("soc", "k1Aux", drivers.soc.k1_aux),
+        ("soc", "bcm2711Aux", drivers.soc.bcm2711_aux),
+        ("display", "simplefb", drivers.display.simplefb),
+        ("display", "vc4", drivers.display.vc4),
+        ("display", "v3d", drivers.display.v3d),
+        ("media", "bcm2711Hevc", drivers.media.bcm2711_hevc),
+        ("media", "bcm2711Unicam", drivers.media.bcm2711_unicam),
+        ("audio", "es8388", drivers.audio.es8388),
+        ("audio", "bcm2711Audio", drivers.audio.bcm2711_audio),
+    ]
 }
 
 fn is_inline_scalar(value: &NixValue) -> bool {

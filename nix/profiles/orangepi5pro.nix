@@ -5,6 +5,8 @@
 # Plan 9 middle button (button2) as on raspi4b.
 { lib, ... }:
 {
+  imports = [ ../hardware/boards/orangepi5pro.nix ];
+
   networking = {
     sysname = lib.mkDefault "orangepi5pro";
     domain = lib.mkDefault "glenda.r9";
