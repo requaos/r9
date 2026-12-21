@@ -75,6 +75,7 @@ pub struct FactotumFs<E: Env> {
     inuse: [bool; DIRTAB.len()],
     segment_start: Option<SegmentStart<E>>,
     env: E,
+    vault: Option<crate::vault::VaultSession>,
 }
 
 impl<E: Env> FactotumFs<E> {
@@ -88,6 +89,7 @@ impl<E: Env> FactotumFs<E> {
             inuse: [false; DIRTAB.len()],
             segment_start: None,
             env,
+            vault: None,
         }
     }
 
@@ -131,6 +133,7 @@ impl<E: Env> FactotumFs<E> {
             log: &mut self.log,
             last_err: &mut self.last_err,
             env: &mut self.env,
+            vault: &mut self.vault,
         }
     }
 
@@ -396,6 +399,7 @@ mod tests {
         as_keys: BTreeMap<(String, String), [u8; DES_KEY_LEN]>,
         as_online: bool,
         dials: usize,
+        files: BTreeMap<String, Vec<u8>>,
     }
 
     impl TestEnv {
@@ -406,6 +410,7 @@ mod tests {
                 as_keys: BTreeMap::new(),
                 as_online: true,
                 dials: 0,
+                files: BTreeMap::new(),
             }
         }
 
@@ -472,6 +477,13 @@ mod tests {
 
         fn now_secs(&self) -> u32 {
             1_700_000_000
+        }
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+            self.files.get(path).cloned().ok_or_else(|| format!("{path}: not found"))
+        }
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+            self.files.insert(path.to_string(), data.to_vec());
+            Ok(())
         }
     }
 

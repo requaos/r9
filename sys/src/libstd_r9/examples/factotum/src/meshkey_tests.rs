@@ -58,6 +58,7 @@ struct Core {
     seq: u32,
     log: LogBuf,
     err: String,
+    vault: Option<crate::vault::VaultSession>,
 }
 
 impl Core {
@@ -69,6 +70,7 @@ impl Core {
             seq: 0,
             log: LogBuf::new(),
             err: String::new(),
+            vault: None,
         };
         core.ctl(&format!(
             "key proto=mesh_ca dom={DOM} kid=1 epoch=2 pub={}",
@@ -90,6 +92,7 @@ impl Core {
             log: &mut self.log,
             last_err: &mut self.err,
             env: &mut self.env,
+            vault: &mut self.vault,
         }
     }
 

@@ -287,6 +287,53 @@ fn check_mesh_id<E: Env>(
     Ok(CheckedId { cert, dom: dom.to_string(), ca_pub, kid, crl_stale })
 }
 
+/// An unlocked vault's re-sealing state.  The passphrase copy is zeroed on
+/// drop; nothing here is ever written in plaintext outside the sealed vault.
+pub struct VaultSession {
+    path: String,
+    passphrase: Vec<u8>,
+    kdf: KdfParams,
+    /// The non-Wi-Fi (mesh) key lines from the opened vault, preserved verbatim.
+    mesh_lines: Vec<String>,
+}
+
+impl Drop for VaultSession {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.passphrase);
+        for line in &mut self.mesh_lines {
+            zeroize_string(line);
+        }
+    }
+}
+
+/// Re-seal the currently unlocked vault with the live Wi-Fi key set (plus the
+/// mesh lines it was opened with).
+pub fn rewrite_unlocked<E: Env>(ctx: &mut CoreCtx<'_, E>) -> Result<(), String> {
+    let Some(session) = ctx.vault.as_mut() else {
+        return Ok(());
+    };
+    let mut text = String::new();
+    for line in &session.mesh_lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    for key in ctx.ring.keys() {
+        if crate::wifi::is_wifi_key(key) {
+            text.push_str(&crate::wifi::key_line(key));
+        }
+    }
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    ctx.env.fill_random(&mut salt);
+    ctx.env.fill_random(&mut nonce);
+    let kdf = session.kdf;
+    let path = session.path.clone();
+    let sealed = seal(&session.passphrase, text.as_bytes(), kdf, salt, nonce);
+    zeroize_string(&mut text);
+    let sealed = sealed.map_err(|e| format!("vault: {e}"))?;
+    ctx.env.write_file(&path, &sealed).map_err(|e| format!("vault: {e}"))
+}
+
 /// What [`unlock`] loaded.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UnlockReport {
@@ -341,18 +388,27 @@ pub fn unlock<E: Env>(
     login_user: Option<&str>,
 ) -> Result<UnlockReport, String> {
     let raw = ctx.env.read_file(path)?;
+    let kdf = vault_params(&raw).map_err(|e| e.to_string())?;
     let plain = open(passphrase, &raw).map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(plain.bytes()).map_err(|_| "vault: plaintext is not text")?;
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut parsed = Vec::with_capacity(lines.len());
+    let mut wifi_flags = Vec::with_capacity(lines.len());
     for line in &lines {
         let rest = line.strip_prefix("key ").ok_or("vault: holds only key lines")?;
         let attr = AttrList::parse(rest);
         let proto = attr.find_val("proto").and_then(ProtoKind::from_name);
+        if proto == Some(ProtoKind::Pass) && crate::wifi::looks_wifi_key(&attr) {
+            crate::wifi::validate_attrs(&attr).map_err(|e| format!("vault: {e}"))?;
+            parsed.push((proto, attr));
+            wifi_flags.push(true);
+            continue;
+        }
         if !proto.is_some_and(ProtoKind::is_mesh_key) {
             return Err("vault: holds only mesh keys".to_string());
         }
         parsed.push((proto, attr));
+        wifi_flags.push(false);
     }
     let cas: Vec<AttrList> = parsed
         .iter()
@@ -379,18 +435,40 @@ pub fn unlock<E: Env>(
         Some(user) => Some(check_login(ctx, user, &ids)?),
         None => None,
     };
-    // A login tags every key it loads with its user and uid, so the session
-    // supervisor's `delkey user=<name>` (or `delkey uid=<n>`) drops them all.
+    // A login tags every mesh key it loads with its user and uid, so the
+    // session supervisor's `delkey user=<name>` (or `delkey uid=<n>`) drops
+    // them; Wi-Fi keys stay untagged so session cleanup never removes them.
     let tag = match (login_user, uid) {
         (Some(user), Some(uid)) => format!(" user={} uid={uid}", quote(user)),
         _ => String::new(),
     };
-    for line in &lines {
-        let mut tagged = format!("{line}{tag}");
+    let previous = ctx.vault.take();
+    let mut load_error = None;
+    for (i, line) in lines.iter().enumerate() {
+        let mut tagged = if wifi_flags[i] { (*line).to_string() } else { format!("{line}{tag}") };
         let loaded = ctl_write(ctx, &tagged, false);
         zeroize_string(&mut tagged);
-        loaded?;
+        if let Err(e) = loaded {
+            load_error = Some(e);
+            break;
+        }
     }
+    if let Some(e) = load_error {
+        *ctx.vault = previous;
+        return Err(e);
+    }
+    let mesh_lines = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !wifi_flags[*i])
+        .map(|(_, line)| (*line).to_string())
+        .collect();
+    *ctx.vault = Some(VaultSession {
+        path: path.to_string(),
+        passphrase: passphrase.to_vec(),
+        kdf,
+        mesh_lines,
+    });
     let crl_stale = ids.iter().any(|id| id.crl_stale);
     if let Some(user) = login_user {
         for id in ids.iter().filter(|id| is_user_cert(&id.cert)) {

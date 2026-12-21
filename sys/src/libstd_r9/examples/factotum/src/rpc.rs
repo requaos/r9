@@ -142,6 +142,7 @@ pub struct CoreCtx<'a, E: Env> {
     pub log: &'a mut LogBuf,
     pub last_err: &'a mut String,
     pub env: &'a mut E,
+    pub vault: &'a mut Option<crate::vault::VaultSession>,
 }
 
 impl<E: Env> CoreCtx<'_, E> {
@@ -712,6 +713,21 @@ pub fn ctl_write<E: Env>(
     input: &str,
     atzero: bool,
 ) -> Result<(), String> {
+    if input.as_bytes().contains(&0) {
+        let trimmed = input.trim_end_matches('\n');
+        if let Some(rest) = trimmed
+            .strip_prefix("key ")
+            .or_else(|| trimmed.strip_prefix("delkey "))
+        {
+            let attr = AttrList::parse(rest);
+            if crate::wifi::looks_wifi_key(&attr)
+                || rest.contains("service=wifi")
+                || input.contains("service=wifi")
+            {
+                return Err("wifi: control character in key".to_string());
+            }
+        }
+    }
     let s = match input.find('\0') {
         Some(pos) => &input[..pos],
         None => input,
@@ -746,9 +762,20 @@ pub fn ctl_write<E: Env>(
                     );
                 }
             }
+            let backup = if ctx.vault.is_some() { Some(ctx.ring.clone()) } else { None };
+            let wifi_before = crate::wifi::wifi_key_count(ctx.ring);
             let nmatch = ctx.ring.del_keys(&attr);
             if nmatch == 0 {
                 return Err("found no keys to delete".to_string());
+            }
+            if ctx.vault.is_some()
+                && crate::wifi::wifi_key_count(ctx.ring) != wifi_before
+                && let Err(e) = crate::vault::rewrite_unlocked(ctx)
+            {
+                if let Some(backup) = backup {
+                    *ctx.ring = backup;
+                }
+                return Err(e);
             }
             Ok(())
         }
@@ -757,17 +784,20 @@ pub fn ctl_write<E: Env>(
             let mut protos = Vec::new();
             let mut privattr = AttrList::new();
             let mut pubattr = AttrList::new();
-            for a in parsed.0 {
+            for a in parsed.0.iter() {
                 if a.name == "proto" {
-                    protos.push(a);
+                    protos.push(a.clone());
                 } else if a.name.starts_with('!') {
-                    privattr.0.push(a);
+                    privattr.0.push(a.clone());
                 } else {
-                    pubattr.0.push(a);
+                    pubattr.0.push(a.clone());
                 }
             }
             if protos.is_empty() {
                 return Err("key without protos".to_string());
+            }
+            if protos.iter().any(|p| p.val == "pass") && crate::wifi::looks_wifi_key(&parsed) {
+                return crate::wifi::ctl_add(ctx, &parsed);
             }
             if let [only] = protos.as_slice()
                 && crate::meshkey::wants(&only.val, &pubattr, &privattr)
