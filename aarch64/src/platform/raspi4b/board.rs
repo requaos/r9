@@ -569,21 +569,36 @@ fn sd_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
     let node = LockNode::new();
     let mut guard = LIVE_SD.lock(&node);
     let sd = guard.as_mut().ok_or("sd: not initialized")?;
-    let host = Sdhci::new(sd.mmio);
-    let lba = if sd.sdhc { req.sector as u32 } else { (req.sector * 512) as u32 };
+    let mut host = Sdhci::new(sd.mmio);
+    host.set_poll_limit(2_000_000);
     let res = match (req.typ, data) {
         (VIRTIO_BLK_T_IN, SdData::Read { len }) => {
             sd.slot_buf.resize(len as usize, 0);
+            let lba = if sd.sdhc { req.sector as u32 } else { (req.sector * 512) as u32 };
             host.read_blocks(lba, 512, &mut sd.slot_buf)
         }
         (VIRTIO_BLK_T_OUT, SdData::Write(bytes)) => {
             sd.slot_buf.clear();
             sd.slot_buf.extend_from_slice(bytes);
-            host.write_blocks(lba, 512, &mut sd.slot_buf)
+            // Write sector-by-sector with CMD24 so each 512-byte flash page
+            // completes cleanly on BCM2711 EMMC2 PIO without multi-block races.
+            let mut err = Ok(());
+            for (idx, chunk) in sd.slot_buf.chunks_mut(512).enumerate() {
+                let sec = req.sector + idx as u64;
+                let lba = if sd.sdhc { sec as u32 } else { (sec * 512) as u32 };
+                if let Err(e) = host.write_block(lba, chunk) {
+                    err = Err(e);
+                    break;
+                }
+            }
+            err
         }
         (VIRTIO_BLK_T_FLUSH, _) | (VIRTIO_BLK_T_DISCARD, _) => Ok(()),
         _ => Err("sd: unsupported request"),
     };
+    if let Err(e) = &res {
+        println!("raspi4b: sd_post err typ={} sector={}: {e}", req.typ, req.sector);
+    }
     sd.pending_ok = Some(res.is_ok());
     Ok(())
 }

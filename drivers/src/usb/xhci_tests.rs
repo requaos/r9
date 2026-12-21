@@ -382,7 +382,7 @@ fn caps_offsets_and_64_byte_contexts() {
     let regs = MockRegs::new(log.clone());
     let scratch_lo = 3u32;
     let scratch_hi = 2u32;
-    let hcsparams2 = (5u32 << 4) | (scratch_lo << 21) | (1 << 26) | (scratch_hi << 27);
+    let hcsparams2 = (5u32 << 4) | (scratch_hi << 21) | (1 << 26) | (scratch_lo << 27);
     regs.set8(CAP_CAPLENGTH, 0x40);
     regs.set16(CAP_HCIVERSION, 0x0110);
     regs.set32(CAP_HCSPARAMS1, 16 | (260u32 << 8) | (7u32 << 24));

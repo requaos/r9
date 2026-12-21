@@ -793,26 +793,31 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
         Ok(count as u16)
     }
 
-    fn pio_transfer(&self, from_card: bool, buf: &mut [u8]) -> Result<()> {
-        let words = buf.len().div_ceil(4);
-        if from_card {
-            for index in 0..words {
-                self.wait_present(PRESENT_BUF_READ_ENABLE)?;
-                let word = self.regs.read32(REG_BUFFER_DATA_PORT);
-                let bytes = word.to_le_bytes();
-                let start = index * 4;
-                let count = core::cmp::min(4, buf.len() - start);
-                buf[start..start + count].copy_from_slice(&bytes[..count]);
-            }
-        } else {
-            for index in 0..words {
-                let start = index * 4;
-                let count = core::cmp::min(4, buf.len() - start);
-                let mut bytes = [0u8; 4];
-                bytes[..count].copy_from_slice(&buf[start..start + count]);
-                let word = u32::from_le_bytes(bytes);
-                self.wait_present(PRESENT_BUF_WRITE_ENABLE)?;
-                self.regs.write32(REG_BUFFER_DATA_PORT, word);
+    fn pio_transfer(&self, from_card: bool, block_len: usize, buf: &mut [u8]) -> Result<()> {
+        let ready_bit = if from_card { NORMAL_INT_BUF_READ_READY } else { NORMAL_INT_BUF_WRITE_READY };
+        for chunk in buf.chunks_mut(block_len.max(1)) {
+            self.wait_bits(ready_bit)
+                .map_err(|e| if e == "sdhci poll timeout" { "sdhci buffer timeout" } else { e })?;
+            let words = chunk.len().div_ceil(4);
+            if from_card {
+                for index in 0..words {
+                    self.wait_present(PRESENT_BUF_READ_ENABLE)?;
+                    let word = self.regs.read32(REG_BUFFER_DATA_PORT);
+                    let bytes = word.to_le_bytes();
+                    let start = index * 4;
+                    let count = core::cmp::min(4, chunk.len() - start);
+                    chunk[start..start + count].copy_from_slice(&bytes[..count]);
+                }
+            } else {
+                for index in 0..words {
+                    let start = index * 4;
+                    let count = core::cmp::min(4, chunk.len() - start);
+                    let mut bytes = [0u8; 4];
+                    bytes[..count].copy_from_slice(&chunk[start..start + count]);
+                    let word = u32::from_le_bytes(bytes);
+                    self.wait_present(PRESENT_BUF_WRITE_ENABLE)?;
+                    self.regs.write32(REG_BUFFER_DATA_PORT, word);
+                }
             }
         }
         Ok(())
@@ -840,7 +845,7 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
         let result = (|| -> Result<()> {
             let _ = self.issue_command_now(cmd)?;
             if !use_dma {
-                self.pio_transfer(spec.from_card, buf)?;
+                self.pio_transfer(spec.from_card, spec.block_len, buf)?;
             }
             self.wait_bits(NORMAL_INT_XFER_COMPLETE)
         })();
@@ -850,6 +855,7 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
         result?;
         if spec.send_stop {
             self.stop_transmission()?;
+            self.wait_inhibit(true)?;
         }
         Ok(())
     }

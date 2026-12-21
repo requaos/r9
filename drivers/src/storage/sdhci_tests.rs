@@ -14,7 +14,8 @@ use crate::sdhci::{
     CLOCK_SD_CLOCK_ENABLE, COMMAND_DATA_PRESENT, Command, DmaDirection, ERROR_INT_CMD_CRC,
     ERROR_INT_DATA_CRC, ERROR_INT_DATA_TIMEOUT, HOST_CONTROL1_4BIT, HOST_CONTROL1_8BIT,
     HOST_CONTROL1_LED, HOST_CONTROL2_1V8, HOST_CONTROL2_PRESET_ENABLE, HOST_CONTROL2_UHS_MODE_MASK,
-    NORMAL_INT_CARD_INT, NORMAL_INT_CMD_COMPLETE, NORMAL_INT_ERROR, NORMAL_INT_XFER_COMPLETE,
+    NORMAL_INT_BUF_READ_READY, NORMAL_INT_BUF_WRITE_READY, NORMAL_INT_CARD_INT,
+    NORMAL_INT_CMD_COMPLETE, NORMAL_INT_ERROR, NORMAL_INT_XFER_COMPLETE,
     OCR_S18R, OCR_VOLTAGE_27_36, POWER_ON, POWER_VOLTAGE_3V3, PRESENT_BUF_READ_ENABLE,
     PRESENT_BUF_WRITE_ENABLE, PRESENT_CMD_INHIBIT, PRESENT_DAT_INHIBIT, REG_ARGUMENT,
     REG_BLOCK_COUNT, REG_BLOCK_SIZE, REG_BUFFER_DATA_PORT, REG_CAPABILITIES0, REG_CAPABILITIES1,
@@ -213,12 +214,13 @@ impl MockSdhci {
             self.raise_normal(NORMAL_INT_XFER_COMPLETE);
             if self.auto_buffer_ready.get() {
                 let mode = self.raw_get16(REG_TRANSFER_MODE);
-                let bit = if mode & TRANSFER_MODE_READ != 0 {
-                    PRESENT_BUF_READ_ENABLE
+                let (bit, nint) = if mode & TRANSFER_MODE_READ != 0 {
+                    (PRESENT_BUF_READ_ENABLE, NORMAL_INT_BUF_READ_READY)
                 } else {
-                    PRESENT_BUF_WRITE_ENABLE
+                    (PRESENT_BUF_WRITE_ENABLE, NORMAL_INT_BUF_WRITE_READY)
                 };
                 *self.present.borrow_mut() |= bit;
+                self.raise_normal(nint);
             }
         }
     }
@@ -280,9 +282,15 @@ impl SdhciRegs for MockSdhci {
             REG_PRESENT_STATE => *self.present.borrow(),
             REG_BUFFER_DATA_PORT => {
                 let mut bytes = [0u8; 4];
-                let mut queue = self.pio_read.borrow_mut();
-                for byte in &mut bytes {
-                    *byte = queue.pop_front().unwrap_or(0);
+                let more = {
+                    let mut queue = self.pio_read.borrow_mut();
+                    for byte in &mut bytes {
+                        *byte = queue.pop_front().unwrap_or(0);
+                    }
+                    !queue.is_empty()
+                };
+                if more && self.auto_buffer_ready.get() {
+                    self.raise_normal(NORMAL_INT_BUF_READ_READY);
                 }
                 u32::from_le_bytes(bytes)
             }
@@ -297,6 +305,9 @@ impl SdhciRegs for MockSdhci {
             REG_PRESENT_STATE => *self.present.borrow_mut() = val,
             REG_BUFFER_DATA_PORT => {
                 self.pio_written.borrow_mut().extend_from_slice(&val.to_le_bytes());
+                if self.auto_buffer_ready.get() {
+                    self.raise_normal(NORMAL_INT_BUF_WRITE_READY);
+                }
             }
             _ => self.raw_set32(off, val),
         }
