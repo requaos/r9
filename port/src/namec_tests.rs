@@ -424,7 +424,8 @@ fn create_chan_union_reaches_accepting_member() {
 
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
-    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER).expect("bind #e MAFTER /dev");
+    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER | pgrp::MCREATE)
+        .expect("bind #e MAFTER|MCREATE /dev");
 
     // The parent: the union HEAD (the underlying devroot /dev) — the
     // device the head-only create_chan errored on (#45).
@@ -533,7 +534,8 @@ fn create_chan_union_refusal_propagates_not_falls_through() {
 
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
-    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER).expect("bind #e MAFTER /dev");
+    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER | pgrp::MCREATE)
+        .expect("bind #e MAFTER|MCREATE /dev");
 
     // Pre-create the key in the group (the head member IS devenv in
     // chain order? no — MAFTER puts the underlying dir first; the
@@ -566,7 +568,8 @@ fn open_chan_records_oceexec_as_fd_state() {
 
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
-    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER).expect("bind #e MAFTER /dev");
+    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER | pgrp::MCREATE)
+        .expect("bind #e MAFTER|MCREATE /dev");
     let parent = resolve(&pg, &slash, "/dev").expect("/dev resolves");
     let _created = namec::create_chan_union(&parent, b"cexeckey", OWRITE, 0o644, &pg, false)
         .expect("create the env entry the opens target");
@@ -785,7 +788,8 @@ fn audit_t2a_mount_snapshots_balance_open_chan_refs_across_walks_and_redirects()
         let n = LockNode::new();
         let mut g = pg.lock(&n);
         g.bind(dir_pipe.dup(), &dev_tgt, pgrp::MBEFORE).expect("bind dir_pipe MBEFORE /dev");
-        g.bind(env_root, &dev_tgt, pgrp::MAFTER).expect("bind #e MAFTER /dev");
+        g.bind(env_root, &dev_tgt, pgrp::MAFTER | pgrp::MCREATE)
+            .expect("bind #e MAFTER|MCREATE /dev");
     }
 
     // (a) Intermediate union walk that resolves in member 1 (`/dev/cons`)
@@ -914,4 +918,251 @@ fn mount_labels_live_and_die_with_their_entries() {
     assert_eq!(String::from_utf8(pg.ns_text(b"/")).unwrap(), "bind  #e /m\nbind  #/ /n\ncd /\n");
     // The copy still names its own mount: the label is not shared state.
     assert!(String::from_utf8(copy.ns_text(b"/")).unwrap().contains("mount  /srv/x /m spec"));
+}
+
+// ---------------------------------------------------------------------------
+// MCREATE enforcement on union mounts (chain.len() > 1)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static TEST_NO_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn test_no_legacy_hook() -> bool {
+    TEST_NO_LEGACY.with(|f| f.get())
+}
+
+fn as_no_legacy<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NO_LEGACY.with(|c| c.set(false));
+        }
+    }
+    namec::set_no_legacy_hook(test_no_legacy_hook);
+    TEST_NO_LEGACY.with(|c| c.set(true));
+    let _reset = Reset;
+    f()
+}
+
+/// Union with a writable member 0 lacking MCREATE and member 1 carrying MCREATE
+/// skips member 0 and creates in member 1 (writeprobe's `bind -ac /n/wp /lib/tier1`
+/// over a writable Fossil root).
+#[test]
+fn create_chan_union_skips_create_capable_member_without_mcreate() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    let pg = Lock::new("pgrp-mcreate-skip", Pgrp::new());
+    let srv_tgt = crate::devsrv::attach();
+    let env_root = devenv::attach(b"").expect("#e attach");
+    {
+        let n = LockNode::new();
+        // Chain: [underlying DEV_SRV (mflag=0), DEV_ENV (mflag=MCREATE)]
+        pg.lock(&n)
+            .bind(env_root, &srv_tgt, pgrp::MAFTER | pgrp::MCREATE)
+            .expect("bind #e MAFTER|MCREATE #s");
+    }
+
+    let mut created =
+        namec::create_chan_union(&srv_tgt, b"mcreate-skip-key", OWRITE, 0o644, &pg, false)
+            .expect("union create must reach the MCREATE member");
+    assert_eq!(created.dev, DEV_ENV, "must skip non-MCREATE DEV_SRV head and create in DEV_ENV");
+    assert!(!srv_exists(b"mcreate-skip-key"), "non-MCREATE head must remain untouched");
+    assert_eq!(devenv::write(&mut created, b"ok", u64::MAX).expect("write"), 2);
+}
+
+/// A union where no member carries MCREATE refuses creation cleanly.
+#[test]
+fn create_chan_union_without_any_mcreate_member_errors() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    let pg = Lock::new("pgrp-no-mcreate", Pgrp::new());
+    let slash = slash();
+    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MAFTER).expect("bind #e MAFTER /dev");
+    let parent = resolve(&pg, &slash, "/dev").expect("/dev resolves");
+
+    let err = err_of(namec::create_chan_union(&parent, b"forbidden", OWRITE, 0o644, &pg, false));
+    assert_eq!(err, "mounted directory forbids creation");
+
+    // Also when both union members are create-capable without MCREATE.
+    let pg2 = Lock::new("pgrp-no-mcreate-2", Pgrp::new());
+    let srv_tgt = crate::devsrv::attach();
+    let env_root = devenv::attach(b"").expect("#e attach");
+    {
+        let n = LockNode::new();
+        pg2.lock(&n).bind(env_root, &srv_tgt, pgrp::MAFTER).expect("bind #e MAFTER #s");
+    }
+    let err2 =
+        err_of(namec::create_chan_union(&srv_tgt, b"forbidden2", OWRITE, 0o644, &pg2, false));
+    assert_eq!(err2, "mounted directory forbids creation");
+    assert!(!srv_exists(b"forbidden2"));
+}
+
+/// Single-member MREPL mount (`chain.len() == 1`, `mflag == 0`) still allows creation.
+#[test]
+fn create_chan_union_single_member_mrepl_without_mcreate_still_creates() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    let pg = Lock::new("pgrp-mrepl", Pgrp::new());
+    let slash = slash();
+    bind_locked(&pg, &slash, "#e", "/dev", pgrp::MREPL).expect("bind #e MREPL /dev");
+    let dev_tgt =
+        namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget).expect("target /dev");
+
+    let mut created =
+        namec::create_chan_union(&dev_tgt, b"mrepl-key", OWRITE, 0o644, &pg, false)
+            .expect("single-member MREPL mount without MCREATE must still create");
+    assert_eq!(created.dev, DEV_ENV);
+    assert_eq!(devenv::write(&mut created, b"mrepl-ok", u64::MAX).expect("write"), 8);
+    let key = resolve(&pg, &slash, "#e/mrepl-key").expect("#e/mrepl-key resolves");
+    let mut key = namec::open_chan(&key, OREAD).expect("open OREAD");
+    let mut buf = [0u8; 16];
+    let n = devenv::read(&mut key, &mut buf, u64::MAX).expect("read");
+    assert_eq!(&buf[..n as usize], b"mrepl-ok");
+}
+
+/// When an MCREATE-eligible member runs and fails, its server error propagates
+/// instead of falling through to a shadowed MCREATE member.
+#[test]
+fn create_chan_union_mcreate_preserves_server_error_over_shadowed_member() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    let pg = Lock::new("pgrp-err-prop", Pgrp::new());
+    let slash = slash();
+    let dev_tgt =
+        namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget).expect("target /dev");
+    let env_root = devenv::attach(b"").expect("#e attach");
+    let srv_root = crate::devsrv::attach();
+    {
+        let n = LockNode::new();
+        let mut g = pg.lock(&n);
+        // Chain: [#e (MCREATE), devroot /dev (0), #s (MCREATE)]
+        g.bind(env_root, &dev_tgt, pgrp::MBEFORE | pgrp::MCREATE).expect("bind #e MBEFORE|MCREATE");
+        g.bind(srv_root, &dev_tgt, pgrp::MAFTER | pgrp::MCREATE).expect("bind #s MAFTER|MCREATE");
+    }
+
+    let first = namec::create_chan_union(&dev_tgt, b"shadowed-dup", OWRITE, 0o644, &pg, false)
+        .expect("first create lands in #e");
+    assert_eq!(first.dev, DEV_ENV);
+
+    let err = err_of(namec::create_chan_union(
+        &dev_tgt,
+        b"shadowed-dup",
+        OWRITE,
+        0o644,
+        &pg,
+        false,
+    ));
+    assert_eq!(err, "devenv: name exists");
+    assert!(!srv_exists(b"shadowed-dup"), "refusal must not fall through to shadowed #s member");
+}
+
+/// RFNOLEGACY handling interacts cleanly with MCREATE filtering.
+#[test]
+fn create_chan_union_mcreate_preserves_rfnolegacy() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    let slash = slash();
+
+    // Case A: only MCREATE-eligible member is legacy-refused -> RFNOLEGACY.
+    let pg_a = Lock::new("pgrp-leg-a", Pgrp::new());
+    let dev_a =
+        namec::namec(b"/dev", &slash, &slash, &pg_a, NamecMode::MountTarget).expect("target /dev");
+    let mut leg_env = devenv::attach(b"").expect("#e attach");
+    leg_env.untrusted_wire = true;
+    {
+        let n = LockNode::new();
+        pg_a.lock(&n)
+            .bind(leg_env, &dev_a, pgrp::MAFTER | pgrp::MCREATE)
+            .expect("bind legacy #e while unflagged");
+    }
+    let err_a = as_no_legacy(|| {
+        err_of(namec::create_chan_union(&dev_a, b"leg-a", OWRITE, 0o644, &pg_a, false))
+    });
+    assert_eq!(err_a, "create: permission denied: RFNOLEGACY");
+
+    // Case B: legacy MCREATE head skipped in favor of trusted MCREATE tail.
+    let pg_b = Lock::new("pgrp-leg-b", Pgrp::new());
+    let dev_b =
+        namec::namec(b"/dev", &slash, &slash, &pg_b, NamecMode::MountTarget).expect("target /dev");
+    let mut leg_srv = crate::devsrv::attach();
+    leg_srv.untrusted_wire = true;
+    let trusted_env = devenv::attach(b"").expect("#e attach");
+    {
+        let n = LockNode::new();
+        let mut g = pg_b.lock(&n);
+        g.bind(leg_srv, &dev_b, pgrp::MBEFORE | pgrp::MCREATE).expect("bind legacy #s");
+        g.bind(trusted_env, &dev_b, pgrp::MAFTER | pgrp::MCREATE).expect("bind trusted #e");
+    }
+    let created_b = as_no_legacy(|| {
+        namec::create_chan_union(&dev_b, b"leg-b", OWRITE, 0o644, &pg_b, false)
+            .expect("trusted MCREATE tail accepts when legacy head is refused")
+    });
+    assert_eq!(created_b.dev, DEV_ENV);
+    assert!(!srv_exists(b"leg-b"));
+
+    // Case C: legacy member without MCREATE does not mask Enocreate.
+    let pg_c = Lock::new("pgrp-leg-c", Pgrp::new());
+    let dev_c =
+        namec::namec(b"/dev", &slash, &slash, &pg_c, NamecMode::MountTarget).expect("target /dev");
+    let mut leg_nomcreate = devenv::attach(b"").expect("#e attach");
+    leg_nomcreate.untrusted_wire = true;
+    {
+        let n = LockNode::new();
+        pg_c.lock(&n).bind(leg_nomcreate, &dev_c, pgrp::MAFTER).expect("bind legacy #e no MCREATE");
+    }
+    let err_c = as_no_legacy(|| {
+        err_of(namec::create_chan_union(&dev_c, b"leg-c", OWRITE, 0o644, &pg_c, false))
+    });
+    assert_eq!(err_c, "mounted directory forbids creation");
+
+    // Case D: single-member MREPL mount with legacy member -> RFNOLEGACY.
+    let pg_d = Lock::new("pgrp-leg-d", Pgrp::new());
+    let dev_d =
+        namec::namec(b"/dev", &slash, &slash, &pg_d, NamecMode::MountTarget).expect("target /dev");
+    let mut leg_mrepl = devenv::attach(b"").expect("#e attach");
+    leg_mrepl.untrusted_wire = true;
+    {
+        let n = LockNode::new();
+        pg_d.lock(&n).bind(leg_mrepl, &dev_d, pgrp::MREPL).expect("bind legacy #e MREPL");
+    }
+    let err_d = as_no_legacy(|| {
+        err_of(namec::create_chan_union(&dev_d, b"leg-d", OWRITE, 0o644, &pg_d, false))
+    });
+    assert_eq!(err_d, "create: permission denied: RFNOLEGACY");
+}
+
+/// `nomount = true` still bypasses a union mount that lacks MCREATE.
+#[test]
+fn create_chan_union_nomount_bypasses_union_without_mcreate() {
+    let _seam = seam_guard();
+    install_group_hook_once();
+    set_current_group(Arc::new(Lock::new("env", EnvGroup::new())));
+
+    let pg = Lock::new("pgrp-nomount-bypass", Pgrp::new());
+    let env_tgt = devenv::attach(b"").expect("#e attach");
+    let srv_root = crate::devsrv::attach();
+    {
+        let n = LockNode::new();
+        // Union at #e with NO MCREATE on either member.
+        pg.lock(&n).bind(srv_root, &env_tgt, pgrp::MAFTER).expect("bind #s MAFTER #e");
+    }
+
+    let err = err_of(namec::create_chan_union(&env_tgt, b"nm-key", OWRITE, 0o644, &pg, false));
+    assert_eq!(err, "mounted directory forbids creation");
+
+    let created = namec::create_chan_union(&env_tgt, b"nm-key", OWRITE, 0o644, &pg, true)
+        .expect("nomount=true bypasses the union mount table");
+    assert_eq!(created.dev, DEV_ENV);
+    assert!(!srv_exists(b"nm-key"));
 }

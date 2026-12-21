@@ -98,6 +98,9 @@ pub const PATHMAX: usize = 16 * 1024;
 /// The donor's `Enoattach`: RFNOMNT refused a mount or a `#` attach.
 pub const ENOATTACH: &str = "mount/attach disallowed";
 
+/// The donor's `Enocreate`: no union member carries `MCREATE`.
+pub const ENOCREATE: &str = "mounted directory forbids creation";
+
 /// What the caller intends — the donor namec's amode decides whether the
 /// FINAL component crosses a mount point (chan.c: Aopen/Abind domount,
 /// Amount/Atodir do not).
@@ -1191,9 +1194,10 @@ pub fn create_chan(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> 
     Ok(created)
 }
 
-/// Try union members in order, skipping only devices without a create op.
-/// A server refusal must propagate rather than create a shadowed file.
-/// Selection does not require MCREATE. `nomount` bypasses the chain.
+/// Create in a directory that may be a mount point. Union mounts
+/// (`chain.len() > 1`) require `MCREATE`; single-member `MREPL` mounts do not.
+/// Only devices without a create op advance the chain; server refusals
+/// propagate. `nomount` bypasses the mount table.
 pub fn create_chan_union(
     c: &Chan,
     name: &[u8],
@@ -1213,8 +1217,15 @@ pub fn create_chan_union(
     let Some(chain) = chain else {
         return create_chan(c, name, mode, perm);
     };
+    let entries = chain.as_slice();
+    let is_union = entries.len() > 1;
+    let mut saw_mcreate = false;
     let mut refused = false;
-    for entry in chain.as_slice() {
+    for entry in entries {
+        if is_union && entry.mflag & crate::dat::MCREATE == 0 {
+            continue;
+        }
+        saw_mcreate = true;
         if legacy_refused(&entry.to) {
             refused = true;
             continue;
@@ -1222,16 +1233,15 @@ pub fn create_chan_union(
         let mut base = entry.to.op_clone();
         base.path = c.path.clone();
         match base.dev {
-            // The create_chan dispatch set — the devices whose create
-            // op exists at all.  Only this structural arm advances the
-            // chain: a member whose create runs and FAILS propagates
-            // (see the doc comment above).
             DEV_ENV | DEV_SRV | DEV_MNT => return create_chan(&base, name, mode, perm),
             _ => continue,
         }
     }
     if refused {
         return Err("create: permission denied: RFNOLEGACY");
+    }
+    if is_union && !saw_mcreate {
+        return Err(ENOCREATE);
     }
     Err("namec: device has no create")
 }
