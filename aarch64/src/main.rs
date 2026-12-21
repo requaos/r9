@@ -139,6 +139,11 @@ fn print_stacks() {
 /// assumed to be dtb_va-KZERO.
 #[unsafe(no_mangle)]
 pub extern "C" fn main9(dtb_va: usize) {
+    #[cfg(platform = "raspi4b")]
+    {
+        platform::devcons::init_early();
+        println!("raspi4b: main9 dtb_va={dtb_va:#x}");
+    }
     // Set TPIDR_EL1 = &PER_CPU[0] BEFORE trap::init installs
     // VBAR_EL1 — any trap that fires after the vectors are armed reads
     // cur_frame through TPIDR_EL1 (offset 0 of PerCpu).  Also publish
@@ -270,15 +275,15 @@ pub extern "C" fn main9(dtb_va: usize) {
     allocator::heap_grows_from_the_page_allocator();
 
     platform::devcons::init(&dt);
-    #[cfg(not(platform = "virt"))]
-    platform::mailbox::init(&dt);
-    #[cfg(platform = "raspi4b")]
-    platform::mailbox::set_clock_rate(3, 1_500_000_000, 0);
-
     println!();
     println!("r9 from the Internet");
     println!("DTB found at: {:#x}", dtb_va);
     println!("midr_el1: {:?}", registers::MidrEl1::read());
+
+    #[cfg(not(platform = "virt"))]
+    platform::mailbox::init(&dt);
+    #[cfg(platform = "raspi4b")]
+    platform::mailbox::set_clock_rate(3, 1_500_000_000, 0);
 
     // The console is live now: emit the probe marker + the paqfs
     // proof, AFTER the banner (banner-first emission order).  The mapped

@@ -4,13 +4,38 @@ use core::cell::SyncUnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::param::KZERO;
 use crate::platform::raspi3b::uartmini::MiniUart;
-use port::console::Console;
+use port::console::{Console, Uart};
 use port::fdt::DeviceTree;
 #[cfg(not(test))]
 use port::println;
 
 static DTB_VA: AtomicUsize = AtomicUsize::new(0);
+
+/// Post-MMU console backed by the KZERO+0xFE21_5000 mapping vminit installs,
+/// active from line 1 of main9 until `init(&dt)` installs the DTB-mapped UART.
+struct EarlyMiniUart;
+
+impl Uart for EarlyMiniUart {
+    fn putb(&self, b: u8) {
+        const AUX_MU_IO_VA: usize = KZERO + 0xFE21_5040;
+        const AUX_MU_LSR_VA: usize = KZERO + 0xFE21_5054;
+        // SAFETY: vminit mapped 0xFE21_5000..0xFE21_6000 as rw_device at KZERO+PA.
+        unsafe {
+            while core::ptr::read_volatile(AUX_MU_LSR_VA as *const u32) & (1 << 5) == 0 {
+                core::hint::spin_loop();
+            }
+            core::ptr::write_volatile(AUX_MU_IO_VA as *mut u32, u32::from(b));
+        }
+    }
+}
+
+static EARLY_UART: EarlyMiniUart = EarlyMiniUart;
+
+pub fn init_early() {
+    Console::set_uart(|| Ok(&EARLY_UART));
+}
 
 pub fn set_dtb_va(va: usize) {
     DTB_VA.store(va, Ordering::Relaxed);

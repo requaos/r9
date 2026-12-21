@@ -75,8 +75,16 @@ impl Mailbox {
     }
 
     fn request(&self) {
-        // Read status register until full flag not set
-        while (self.mbox.read(MBOX_STATUS) & MBOX_FULL) != 0 {}
+        const TIMEOUT: usize = 2_000_000;
+        let mut spins = 0;
+        while (self.mbox.read(MBOX_STATUS) & MBOX_FULL) != 0 {
+            spins += 1;
+            if spins >= TIMEOUT {
+                println!("mailbox: TX full timeout");
+                return;
+            }
+            core::hint::spin_loop();
+        }
 
         // Write the request address combined with the channel to the write register
         let channel = ChannelId::ArmToVc as u32;
@@ -85,14 +93,17 @@ impl Mailbox {
         self.mbox.write(MBOX_WRITE, r);
 
         // Wait for response
-        // FIXME: two infinite loops - could go awry
-        loop {
-            while (self.mbox.read(MBOX_STATUS) & MBOX_EMPTY) != 0 {}
+        for _ in 0..TIMEOUT {
+            if (self.mbox.read(MBOX_STATUS) & MBOX_EMPTY) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
             let response = self.mbox.read(MBOX_READ);
             if response == r {
-                break;
+                return;
             }
         }
+        println!("mailbox: RX response timeout (req={r:#x})");
     }
 }
 
