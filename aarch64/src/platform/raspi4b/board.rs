@@ -54,7 +54,12 @@ use drivers::driver_registry::{
     probe_pci_table_cmdline,
 };
 use port::fdt::DeviceTree;
-#[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    feature = "drv-bcm-genet",
+    feature = "drv-usb-hid",
+    feature = "drv-brcmfmac"
+))]
 use port::mcslock::IrqSpinLock;
 #[cfg(any(
     test,
@@ -72,7 +77,12 @@ use port::mcslock::Lock;
 ))]
 use port::mcslock::LockNode;
 use port::mem::PhysRange;
-#[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
+#[cfg(any(
+    test,
+    feature = "drv-bcm-genet",
+    feature = "drv-usb-hid",
+    feature = "drv-brcmfmac"
+))]
 use port::smp::LockRank;
 #[cfg(any(test, feature = "drv-usb-hid"))]
 use drivers::usb_hid::{MouseSample, XhciHidHost};
@@ -157,7 +167,19 @@ use super::drivers::PiDma;
     feature = "drv-brcmfmac"
 ))]
 use super::drivers::{RegBlockMmio, map_block};
-#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
+#[cfg(all(
+    dev_ether,
+    any(
+        test,
+        feature = "drv-bcm-genet",
+        all(
+            dev_sd,
+            feature = "drv-sdhci",
+            feature = "drv-brcmfmac",
+            feature = "drv-ap6256-bt-wpa"
+        )
+    )
+))]
 use super::gic;
 #[cfg(any(test, feature = "drv-bcm2711-aux", all(dev_ether, feature = "drv-bcm-genet")))]
 use super::mailbox;
@@ -167,6 +189,9 @@ use super::mailbox;
 pub const GENET_IRQ_0: u32 = 32 + 157;
 #[cfg(dev_ether)]
 pub const GENET_IRQ_1: u32 = 32 + 158;
+/// BCM2711 EMMC1/EMMC2 shared GIC SPI 126 -> INTID 158 (SDIO Wi-Fi card IRQ).
+#[cfg(dev_ether)]
+pub const EMMC1_WIFI_IRQ: u32 = 32 + 126;
 
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 const EMMC2_FALLBACK_BASE: u64 = 0xFE34_0000;
@@ -716,6 +741,10 @@ fn init_emmc2(dt: &DeviceTree) {
         queue_state: sd_queue_state,
         poll: sd_poll,
     });
+    let mut mbr = [0u8; 512];
+    if host.read_blocks(0, 512, &mut mbr).is_ok() {
+        port::devsd::register_mbr_partitions(0, &mbr);
+    }
     println!("raspi4b: emmc2 sd0 ready @ {base:#x} sectors={sectors} sdhc={sdhc}");
 }
 
@@ -1047,6 +1076,37 @@ static LIVE_WIFI: Lock<Option<LiveWifi>> = Lock::new("raspi4b-wifi", None);
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
+static WIFI_EMMC1_MMIO: IrqSpinLock<Option<&'static RegBlockMmio<'static>>> =
+    IrqSpinLock::new("raspi4b-wifi-irq", LockRank::NetIrq, None);
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_IRQ_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_POLLER_PID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 static WIFI_NONCE_SEQ: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
 
@@ -1150,6 +1210,67 @@ static WIFI_POLLER_STARTED: core::sync::atomic::AtomicBool =
 const WIFI_POLL_INTERVAL_MS: u64 = 10;
 
 #[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+pub fn wifi_irq() {
+    let mut fired = false;
+    {
+        let node = LockNode::new();
+        let guard = WIFI_EMMC1_MMIO.lock(&node);
+        if let Some(mmio) = *guard {
+            let host = Sdhci::new(mmio);
+            if host.card_interrupt_pending() {
+                // Mask level-sensitive CARD_INT until wifi_rx_poller drains RX.
+                let _ = host.set_card_interrupt_enable(false);
+                let _ = host.ack_card_interrupt();
+                fired = true;
+            }
+        }
+    }
+    if fired {
+        WIFI_IRQ_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        #[cfg(dev_exec)]
+        {
+            let pid = WIFI_POLLER_PID.load(core::sync::atomic::Ordering::Acquire);
+            if pid != 0 {
+                crate::proc::pipe_wake(&[pid]);
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    not(all(
+        dev_sd,
+        any(test, feature = "drv-sdhci"),
+        any(test, feature = "drv-brcmfmac"),
+        any(test, feature = "drv-ap6256-bt-wpa")
+    ))
+))]
+pub fn wifi_irq() {}
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn wifi_irq_rearm() {
+    let node = LockNode::new();
+    let guard = WIFI_EMMC1_MMIO.lock(&node);
+    if let Some(mmio) = *guard {
+        let _ = Sdhci::new(mmio).set_card_interrupt_enable(true);
+    }
+}
+
+#[cfg(all(
     dev_exec,
     dev_ether,
     dev_sd,
@@ -1158,8 +1279,16 @@ const WIFI_POLL_INTERVAL_MS: u64 = 10;
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 fn wifi_rx_poller() -> ! {
+    if let Ok(pid) = port::kproc::current_pid() {
+        WIFI_POLLER_PID.store(pid, core::sync::atomic::Ordering::Release);
+    }
     loop {
+        WIFI_IRQ_PENDING.store(false, core::sync::atomic::Ordering::Release);
         pump_wifi_rx();
+        wifi_irq_rearm();
+        if WIFI_IRQ_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            continue;
+        }
         if port::kproc::sleep_ms(WIFI_POLL_INTERVAL_MS).is_err() {
             wait_us(WIFI_POLL_INTERVAL_MS * 1000);
         }
@@ -1503,6 +1632,7 @@ fn init_wifi(dt: &DeviceTree) {
             return;
         }
     };
+    let _ = dev.enable_sdio_irq();
     {
         let node = LockNode::new();
         *LIVE_WIFI.lock(&node) = Some(LiveWifi { dev, tx_count: 0, rx_count: 0 });
@@ -1516,10 +1646,18 @@ fn init_wifi(dt: &DeviceTree) {
         disconnect: wifi_disconnect,
     };
     match port::devether::publish_wireless(1, ops) {
-        Ok(()) => println!(
-            "raspi4b: wifi ether1 @ {base:#x} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} fw={} nvram={} clm={}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fw.len(), nvram.len(), clm.len()
-        ),
+        Ok(()) => {
+            {
+                let node = LockNode::new();
+                *WIFI_EMMC1_MMIO.lock(&node) = Some(mmio);
+            }
+            let _ = Sdhci::new(mmio).set_card_interrupt_enable(true);
+            gic::enable(EMMC1_WIFI_IRQ, 0xA0);
+            println!(
+                "raspi4b: wifi ether1 @ {base:#x} irq={EMMC1_WIFI_IRQ} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} fw={} nvram={} clm={}",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fw.len(), nvram.len(), clm.len()
+            );
+        }
         Err(e) => {
             println!("raspi4b: wifi publish failed: {e} — ethernet only");
             let node = LockNode::new();

@@ -26,3 +26,7 @@ toml = "0.9"
 # checksum the toolchain's own library/Cargo.lock states for it.
 rustc-demangle = { version = "=0.1.27", default-features = false }
 r9-pkgstore = { path = "../sys/src/lib/r9-pkgstore" }
+venti = { path = "../venti" }
+
+[dev-dependencies]
+fossil = { path = "../fossil" }

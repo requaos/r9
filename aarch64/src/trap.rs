@@ -481,12 +481,17 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         #[cfg(platform = "virt")]
         33 => platform::pl011::rx_irq(),
         // BCM2711 AUX Mini UART RX (SPI 93 -> INTID 125) or RK3588S UART2
-        // (SPI 333 -> INTID 365), plus GENET v5 (SPI 157/158).
+        // (SPI 333 -> INTID 365), plus GENET v5 (SPI 157/158) and EMMC1 SDIO Wi-Fi (SPI 126).
         #[cfg(any(platform = "raspi4b", platform = "orangepi5pro"))]
         i if i == platform::pl011::AUX_UART_INTID => platform::pl011::rx_irq(),
         #[cfg(all(dev_ether, platform = "raspi4b"))]
         i if i == platform::board::GENET_IRQ_0 || i == platform::board::GENET_IRQ_1 => {
             platform::board::genet_irq()
+        }
+        #[cfg(all(dev_ether, platform = "raspi4b"))]
+        i if i == platform::board::EMMC1_WIFI_IRQ => {
+            platform::board::wifi_irq();
+            resched = true;
         }
         // virtio-net and virtio-blk (dev_ether/dev_sd configs): keyed on
         // the INTIDs pci.rs published at bind (0 = unbound — the guard

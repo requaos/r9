@@ -1000,14 +1000,38 @@ EARLY
             hostSystem = system;
           };
         }
-        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-          # macOS QEMU 11.1.2 with native `-display cocoa,gl=es`, ANGLE (Metal),
-          # virglrenderer 1.3.0 (VirGL + Venus), and MoltenVK.
-          qemu-virgl = import ./nix/qemu-virgl.nix {
-            inherit pkgs;
-            inherit (pkgs) lib;
-          };
-        });
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (
+          let
+            rpi4Sdcard = import ./nix/rpi4-sdcard.nix {
+              inherit pkgs toolchain objcopyExport;
+              lib = nixpkgs.lib;
+              scriptsDir = ./scripts;
+            };
+          in
+          {
+            # macOS QEMU 11.1.2 with native `-display cocoa,gl=es`, ANGLE (Metal),
+            # virglrenderer 1.3.0 (VirGL + Venus), and MoltenVK.
+            qemu-virgl = import ./nix/qemu-virgl.nix {
+              inherit pkgs;
+              inherit (pkgs) lib;
+            };
+            inherit (rpi4Sdcard) mk-rpi4-sdcard-darwin;
+            mk-rpi4-sdcard = rpi4Sdcard.mk-rpi4-sdcard-darwin;
+          }
+        )
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          let
+            rpi4Sdcard = import ./nix/rpi4-sdcard.nix {
+              inherit pkgs toolchain objcopyExport;
+              lib = nixpkgs.lib;
+              scriptsDir = ./scripts;
+            };
+          in
+          {
+            inherit (rpi4Sdcard) mk-rpi4-sdcard-linux;
+            mk-rpi4-sdcard = rpi4Sdcard.mk-rpi4-sdcard-linux;
+          }
+        ));
 
       checks = forAllSystems (system:
         let
@@ -1280,6 +1304,22 @@ EARLY
           "r9term-${system}" = {
             type = "app";
             program = "${self.packages.${system}.r9term}/bin/r9term";
+          };
+          mk-rpi4-sdcard = {
+            type = "app";
+            program = "${self.packages.${system}.mk-rpi4-sdcard}/bin/${self.packages.${system}.mk-rpi4-sdcard.name}";
+          };
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          mk-rpi4-sdcard-darwin = {
+            type = "app";
+            program = "${self.packages.${system}.mk-rpi4-sdcard-darwin}/bin/mk-rpi4-sdcard-darwin";
+          };
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          mk-rpi4-sdcard-linux = {
+            type = "app";
+            program = "${self.packages.${system}.mk-rpi4-sdcard-linux}/bin/mk-rpi4-sdcard-linux";
           };
         }
         # 01-21 (D-07/D-09/HARN-08): the moved aarch64 boot, smoke and

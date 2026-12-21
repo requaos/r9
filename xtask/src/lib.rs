@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod bootstrap;
+pub mod flash;
 pub mod image;
 pub mod lintcontract;
 pub mod miri;

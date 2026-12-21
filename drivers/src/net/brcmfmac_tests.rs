@@ -1321,3 +1321,11 @@ fn wpa2_psk_hex_and_invalid_paths() {
     let keys = d.handle_eapol_frame(&msg3_frame).unwrap().unwrap();
     assert_eq!(&keys.ptk_tk[..], &hex_decode(TK_HEX)[..]);
 }
+
+#[test]
+fn enable_sdio_irq_sets_cccr_intx_bits() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.enable_sdio_irq().unwrap();
+    let val = d.bus().regs.get(&(SDIO_FUNC0, CCCR_INTX)).copied().unwrap_or(0);
+    assert_eq!(val & (INTX_IENM | INTX_IEN1 | INTX_IEN2), INTX_IENM | INTX_IEN1 | INTX_IEN2);
+}

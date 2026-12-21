@@ -24,6 +24,9 @@ pub const IOEX_FUNC1: u8 = 1 << 1;
 pub const IOEX_FUNC2: u8 = 1 << 2;
 pub const IORX_FUNC1: u8 = 1 << 1;
 pub const F2_READY: u8 = 1 << 2;
+pub const INTX_IENM: u8 = 1 << 0;
+pub const INTX_IEN1: u8 = 1 << 1;
+pub const INTX_IEN2: u8 = 1 << 2;
 pub const BUS_IF_CTRL_4BIT: u8 = 1 << 1;
 pub const HIGH_SPEED_ENABLE: u8 = 1 << 0;
 
@@ -962,6 +965,15 @@ impl<B: SdioBus> Brcmf<B> {
         let rstvec = self.upload_firmware(fw, nvram_txt)?;
         self.release_cr4(rstvec)?;
         self.wait_f2_ready()
+    }
+
+    pub fn enable_sdio_irq(&mut self) -> Result<()> {
+        let cur = self.bus.cmd52_read(SDIO_FUNC0, CCCR_INTX)?;
+        self.bus.cmd52_write(
+            SDIO_FUNC0,
+            CCCR_INTX,
+            cur | INTX_IENM | INTX_IEN1 | INTX_IEN2,
+        )
     }
 
     fn f2_write(&mut self, data: &[u8]) -> Result<()> {

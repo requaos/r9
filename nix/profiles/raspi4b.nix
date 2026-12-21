@@ -22,7 +22,10 @@
 
   boot = {
     kernelProfile = lib.mkDefault "raspi4bshell";
-    root.method = lib.mkDefault "paqfs";
+    root = {
+      method = lib.mkDefault "fossil";
+      device = lib.mkDefault "#S/sdF0/fossil";
+    };
   };
 
   services.desktop = {

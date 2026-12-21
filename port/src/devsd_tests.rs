@@ -985,6 +985,36 @@ fn streaming_reads_and_writes_advance_the_chan_offset() {
     assert_eq!(d.offset, 64 * 1024);
 }
 
+#[test]
+fn mbr_partitions_register_p1_boot_and_p2_fossil() {
+    let _g = mounted();
+    let mut mbr = [0u8; 512];
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    // Entry 1: FAT32 LBA (0x0C) sectors 2..32
+    mbr[446 + 4] = 0x0C;
+    mbr[446 + 8..446 + 12].copy_from_slice(&2u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&30u32.to_le_bytes());
+    // Entry 2: Plan 9 (0x39) sectors 32..128
+    mbr[462 + 4] = 0x39;
+    mbr[462 + 8..462 + 12].copy_from_slice(&32u32.to_le_bytes());
+    mbr[462 + 12..462 + 16].copy_from_slice(&96u32.to_le_bytes());
+
+    devsd::register_mbr_partitions(0, &mbr);
+    let listing = unit_listing(0);
+    assert!(listing.contains(&"p1".to_string()));
+    assert!(listing.contains(&"boot".to_string()));
+    assert!(listing.contains(&"p2".to_string()));
+    assert!(listing.contains(&"fossil".to_string()));
+
+    let mut p2 = open_at(b"", &[b"sdF0", b"fossil"], OWRITE).unwrap();
+    assert_eq!(devsd::write(&mut p2, &[0xAB; 512], 0).unwrap(), 512);
+    assert_eq!(&disk(0)[32 * 512..33 * 512], &[0xAB; 512]);
+    for name in ["p1", "boot", "p2", "fossil"] {
+        ctl_write(0, format!("delpart {name}\n").as_bytes()).unwrap();
+    }
+}
+
 // The claim the publication rests on: a unit's waiter list holds its
 // capacity from the bind on, so a registration under the transfer lock
 // only pushes (the heap's rank is below that lock's — nothing under it may

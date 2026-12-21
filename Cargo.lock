@@ -1204,11 +1204,13 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "fossil",
  "r9-pkgstore",
  "rustc-demangle",
  "serde",
  "target-lexicon",
  "toml",
+ "venti",
 ]
 
 [[package]]

@@ -294,6 +294,25 @@ fn main() {
                 ]),
         )
         .subcommand(
+            clap::Command::new("flash-fossil")
+                .about("Assemble or smart-flash a 2-partition MBR (FAT32 boot + retargeted \
+                        Venti/Fossil root covering the full target disk capacity, writing only \
+                        used blocks)")
+                .args(&[
+                    clap::arg!(--"boot-fat" <path> "FAT32 boot partition image (multiple of 512 B)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .required(true),
+                    clap::arg!(--"fossil-root" <path> "Source Venti/Fossil root.img")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .required(true),
+                    clap::arg!(--output <path> "Output .img file or raw block device (e.g. /dev/rdisk4)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .required(true),
+                    clap::arg!(--"disk-bytes" <bytes> "Target total disk size in bytes (auto-detected for raw devices)")
+                        .value_parser(clap::value_parser!(u64)),
+                ]),
+        )
+        .subcommand(
             clap::Command::new("gate")
                 .about("The gate tiers: --full runs the moved gate apps in sequence; --stream, \
                         --vmnet and the other mesh flags run one certified mesh gate.  The quick \
@@ -469,6 +488,7 @@ fn main() {
         Some(("initrd", m)) => InitrdStep::new(m).run(),
         Some(("pkg-publish", m)) => PkgPublishStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
+        Some(("flash-fossil", m)) => flash_fossil_step(m),
         Some(("gate", m)) => gate::GateStep::new(m).run(),
         Some(("symbolize", m)) => SymbolizeStep::new(m).run(),
         Some(("clean", _)) => CleanStep::new().run(),
@@ -4032,6 +4052,42 @@ fn reference_member_list(arch: Arch, image_name: &str) -> Result<Vec<image::Memb
         .into()
     })?;
     image::parse_reference_members(&text)
+}
+
+fn flash_fossil_step(matches: &clap::ArgMatches) -> Result<()> {
+    let boot_fat = PathBuf::from(matches.get_one::<String>("boot-fat").unwrap());
+    let fossil_root = PathBuf::from(matches.get_one::<String>("fossil-root").unwrap());
+    let output = PathBuf::from(matches.get_one::<String>("output").unwrap());
+    let disk_bytes = matches.get_one::<u64>("disk-bytes").copied();
+    let stats = xtask::flash::flash_two_partition_disk(
+        &boot_fat,
+        &fossil_root,
+        &output,
+        disk_bytes,
+    )?;
+    let written_mib = stats.bytes_written as f64 / (1024.0 * 1024.0);
+    let disk_gib = stats.disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let p2_gib = (stats.p2_sectors * xtask::flash::SECTOR_SIZE) as f64 / (1024.0 * 1024.0 * 1024.0);
+    let pct = if stats.disk_bytes > 0 {
+        (stats.bytes_written as f64 * 100.0) / stats.disk_bytes as f64
+    } else {
+        0.0
+    };
+    println!(
+        "flash-fossil: {} ({:.2} GiB): p1={}..+{} (FAT32) p2={}..+{} ({:.2} GiB Fossil, {} blocks, next_block={}) wrote {:.1} MiB ({:.1}%)",
+        output.display(),
+        disk_gib,
+        stats.p1_start_lba,
+        stats.p1_sectors,
+        stats.p2_start_lba,
+        stats.p2_sectors,
+        p2_gib,
+        stats.new_block_count,
+        stats.next_block,
+        written_mib,
+        pct,
+    );
+    Ok(())
 }
 
 /// The smoke manifest supplies an empty `/proc` for init to bind over.

@@ -395,6 +395,57 @@ pub fn publish_driver(ops: SdDriverOps) {
     install_waiter_lists(unit_waiter_lists());
 }
 
+/// Register a named partition `[start, end)` (in 512-byte sectors) on `unit`.
+pub fn register_partition(unit: usize, name: &[u8], start: u64, end: u64) -> Result<()> {
+    with_table(|table| {
+        let u = table.units.get_mut(unit).ok_or(ENONEXIST)?;
+        addpart(u, name, start, end)
+    })
+}
+
+/// Parse an MBR sector 0 and register its non-empty primary partitions as
+/// `p1`..`p4`, plus convenience aliases `boot` (first FAT partition) and
+/// `fossil` (first Plan 9 `0x39` / Linux `0x83` partition, or `p2` if non-FAT).
+pub fn register_mbr_partitions(unit: usize, mbr: &[u8; 512]) {
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return;
+    }
+    let mut boot_added = false;
+    let mut fossil_added = false;
+    const NAMES: [&[u8]; 4] = [b"p1", b"p2", b"p3", b"p4"];
+    for (idx, pname) in NAMES.iter().enumerate() {
+        let off = 446 + idx * 16;
+        let ptype = mbr[off + 4];
+        let start = u64::from(u32::from_le_bytes([
+            mbr[off + 8],
+            mbr[off + 9],
+            mbr[off + 10],
+            mbr[off + 11],
+        ]));
+        let count = u64::from(u32::from_le_bytes([
+            mbr[off + 12],
+            mbr[off + 13],
+            mbr[off + 14],
+            mbr[off + 15],
+        ]));
+        if ptype == 0 || ptype == 0xEE || count == 0 {
+            continue;
+        }
+        let Some(end) = start.checked_add(count) else { continue };
+        if register_partition(unit, pname, start, end).is_err() {
+            continue;
+        }
+        let is_fat = matches!(ptype, 0x06 | 0x0B | 0x0C | 0x0E);
+        if !boot_added && is_fat {
+            boot_added = register_partition(unit, b"boot", start, end).is_ok();
+        }
+        let is_fossil = matches!(ptype, 0x39 | 0x83) || (idx == 1 && !is_fat);
+        if !fossil_added && is_fossil {
+            fossil_added = register_partition(unit, b"fossil", start, end).is_ok();
+        }
+    }
+}
+
 /// The units' waiter lists, each with its capacity already taken:
 /// [`MAX_WAITERS`] is a process a slot at the most (a registration is one
 /// entry a pid), so a later registration only pushes.
