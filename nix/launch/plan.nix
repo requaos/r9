@@ -85,7 +85,9 @@ let
 
   archName = if node.spec.arch == "aarch64" then "aarch64" else "x86_64";
 
-  imageNeeded = isFossil && v.rootImage == null;
+  imageNeeded =
+    isFossil
+    && (v.rootImage == null || (v.rootInPlace && !builtins.pathExists (toString v.rootImage)));
   imageDrv =
     if !imageNeeded then null
     else if nodeSpec.path == null then
@@ -203,7 +205,9 @@ let
   # The plan names the run directory and the run tag by place-holders
   # (@RUN_DIR@, @RUN_TAG@): it is a function of the configuration, the venue
   # and the environment alone, and the launcher fills them in per run.
-  rootCopy = "@RUN_DIR@/root.img";
+  rootCopy =
+    if isFossil && v.rootInPlace && v.rootImage != null then toString v.rootImage
+    else "@RUN_DIR@/root.img";
   imageIndexDisk = lib.optional (imageNeeded && indexDevice != null) {
     image = imageIndex;
     persist = v.persistRoot;
@@ -252,7 +256,7 @@ let
       "-device" "virtio-tablet-pci,disable-legacy=on"
     ]
     ++ lib.optionals v.sound [
-      "-audiodev" "none,id=snd0"
+      "-audiodev" "${v.audioBackend},id=snd0"
       "-device" "virtio-sound-pci,audiodev=snd0,disable-legacy=on"
     ]
     ++ [ "-qmp" "unix:@RUN_DIR@/qmp.sock,server=on,wait=off" ]
@@ -276,6 +280,16 @@ let
     rootDevice =
       if !isFossil || c.boot.root.device != null then null
       else "r9-vm: boot.root.method is fossil and boot.root.device is null";
+    rootInPlace =
+      if !v.rootInPlace || v.rootImage != null then null
+      else "r9-vm: venue.rootInPlace needs venue.rootImage";
+    audioBackend =
+      if !v.sound
+        || (v.audioBackend != ""
+          && !(lib.hasInfix " " v.audioBackend)
+          && !(lib.hasInfix "\t" v.audioBackend)
+          && !(lib.hasInfix "\n" v.audioBackend)) then null
+      else "r9-vm: venue.audioBackend \"${v.audioBackend}\" is empty or carries whitespace";
     kernelParams = lib.findFirst (p: !(opensPair p)) null (c.boot.kernelParams ++ v.kernelParams ++ extraKernelParams);
     accelerator =
       if (v.accel == "kvm" && lib.hasPrefix "x86_64-linux" supply.hostSystem)
@@ -294,6 +308,8 @@ let
     checks.firmware
     checks.rootMethod
     checks.rootDevice
+    checks.rootInPlace
+    checks.audioBackend
     (if checks.kernelParams != null then "r9-vm: a kernel parameter carries no = (each opens a pair): \"${checks.kernelParams}\"" else null)
     checks.accelerator
     checks.isoBuilder
@@ -325,7 +341,7 @@ if failed != [ ] then throw (concatStringsSep "\n" failed) else {
       out = imageDrv.outPath;
     } else null;
   inherit rootCopy;
-  inherit (v) persistRoot;
+  inherit (v) persistRoot rootInPlace;
   disks = dataDisks;
 
   inherit (v) boots stageTimeout passMarker;

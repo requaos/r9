@@ -1599,7 +1599,44 @@ EARLY
           # gfx05 in the set and NO test: the tail leaves the seat to the
           # window until it closes.  The image's generation is realized at
           # build, so a launch boots in seconds.  No CI job (D-32).
-          boot-r9-desktop-x64 = mkVmApp "boot-r9-desktop-x64" "desktop-x64-release.nix";
+          boot-r9-desktop-x64 = {
+            type = "app";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-desktop-x64";
+              runtimeInputs = [ pkgs.coreutils pkgs.jq ];
+              text = ''
+                R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
+                CONFIG="${self.outPath}/gates/nix/desktop-x64-release.nix"
+                disk="''${R9_DESKTOP_DISK:-}"
+                if [ -z "$disk" ]; then
+                  exec "$R9_VM" "$CONFIG" "$@"
+                fi
+                # The image this tree builds: the plan without venue.rootImage
+                # (--print builds nothing).
+                tmp=$(mktemp -d)
+                trap 'rm -rf "$tmp"' EXIT
+                "$R9_VM" --print --run-dir "$tmp/run" "$CONFIG" >/dev/null
+                image=$(jq -r '.rootImage // empty' "$tmp/run/plan.json")
+                stamp="$disk.stamp"
+                if [ -e "$disk" ] && [ -e "$stamp" ] && [ -n "$image" ]; then
+                  was=$(cat "$stamp")
+                  if [ "$was" != "$image" ]; then
+                    echo "boot-r9-desktop-x64: the image has moved on since $disk was made" >&2
+                    echo "boot-r9-desktop-x64:   it was $was; this tree's is $image" >&2
+                    echo "boot-r9-desktop-x64: the kept root still boots its own generation — upgrade it with the launch base's switch" >&2
+                  fi
+                fi
+                set +e
+                "$R9_VM" --set "venue.rootImage=$disk" --set venue.rootInPlace=true "$CONFIG" "$@"
+                rc=$?
+                set -e
+                if [ "$rc" -eq 0 ] && [ -e "$disk" ] && [ ! -e "$stamp" ] && [ -n "$image" ]; then
+                  printf '%s\n' "$image" > "$stamp"
+                fi
+                exit "$rc"
+              '';
+            }}/bin/boot-r9-desktop-x64";
+          };
           # LB-2: the x86_64 twin of boot-r9-bootstrap, over the ISO.
           boot-r9-bootstrap-x64 = {
             type = "app";

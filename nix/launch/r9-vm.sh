@@ -22,8 +22,8 @@
 # The environment overrides the gates' scripts read today set the venue's
 # fields: R9_ACCEL, R9_CPU, R9_SMP, R9_MEM, R9_QEMU_ARGV, R9_ISO_APPEND,
 # R9_REQUIRE, R9_UEFI, R9_GPU_DEVICE, R9_GPU_DISPLAY, R9_GPU_HOSTMEM,
-# R9_XRES, R9_YRES.  R9_ROOT (default .) is where target/gates/ goes;
-# R9_GATE_OUT overrides the series' directory under it.
+# R9_XRES, R9_YRES, R9_AUDIODEV.  R9_ROOT (default .) is where target/gates/
+# goes; R9_GATE_OUT overrides the series' directory under it.
 #
 # --print writes the plan and QEMU's arguments to the run directory and
 # stops: nothing boots.
@@ -132,6 +132,7 @@ if [ -n "${R9_GPU_DISPLAY:-}" ]; then add gpuDisplay "$R9_GPU_DISPLAY"; fi
 if [ -n "${R9_GPU_HOSTMEM:-}" ]; then add gpuHostmem "$R9_GPU_HOSTMEM"; fi
 if [ -n "${R9_XRES:-}" ]; then add gpuXres "$R9_XRES"; fi
 if [ -n "${R9_YRES:-}" ]; then add gpuYres "$R9_YRES"; fi
+if [ -n "${R9_AUDIODEV:-}" ]; then add audioBackend "$R9_AUDIODEV"; fi
 for one in ${sets[@]+"${sets[@]}"}; do
 	case "$one" in
 	venue.*=*) ;;
@@ -301,6 +302,21 @@ dtb)
 esac
 
 # --- the boots ---
+# A root the venue boots in place (venue.rootInPlace) is the kept disk
+# itself: seeded from the image the plan built when it does not exist yet,
+# and written by every boot.
+root_in_place=$(jq -r '.rootInPlace // false' <<<"$plan_json")
+if [ "$root_in_place" = true ]; then
+	in_place_root=$(jq -r '.rootCopy' <<<"$plan_json")
+	if [ ! -e "$in_place_root" ]; then
+		seed_image=$(jq -r '.image.out // empty' <<<"$plan_json")
+		[ -n "$seed_image" ] ||
+			err "venue.rootInPlace: $in_place_root is missing and the plan built no image to seed it"
+		cp --reflink=auto "$seed_image/root.img" "$in_place_root" ||
+			err "seeding $in_place_root from $seed_image failed"
+		chmod u+w "$in_place_root" || err "making $in_place_root writable failed"
+	fi
+fi
 # A disk is a file in the run directory: a fresh copy of its image each
 # boot, or the run's one copy when the venue says it persists.
 disk_copy() { # disk_copy IMAGE COPY PERSIST BOOT
@@ -314,7 +330,7 @@ marker=$(jq -r .passMarker <<<"$plan_json")
 for n in $(seq "$first" "$last"); do
 	capture="$gate_out/$series-boot$n.log"
 	rm -f "$capture"
-	if [ "$(jq -r .rootMethod <<<"$plan_json")" = fossil ]; then
+	if [ "$(jq -r .rootMethod <<<"$plan_json")" = fossil ] && [ "$root_in_place" != true ]; then
 		disk_copy "$(jq -r .rootImage <<<"$plan_json")" "$(jq -r .rootCopy <<<"$plan_json")" \
 			"$(jq -r .persistRoot <<<"$plan_json")" "$n"
 	fi

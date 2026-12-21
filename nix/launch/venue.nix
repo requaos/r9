@@ -113,7 +113,16 @@ in
     sound = mkOption {
       type = types.bool;
       default = false;
-      description = "virtio-sound-pci on a none audiodev, the desktop's (T5).";
+      description = "virtio-sound-pci on the audioBackend audiodev, the desktop's (T5).";
+    };
+    audioBackend = mkOption {
+      type = types.str;
+      default = "none";
+      description = ''
+        QEMU's -audiodev driver for the sound device, with any driver
+        options: `-audiodev <value>,id=snd0`.  none is the silent default;
+        alsa, pa, pipewire, ... reach the host (R9_AUDIODEV).
+      '';
     };
     network = mkOption {
       type = types.enum [ "user" "none" ];
@@ -148,6 +157,15 @@ in
       description = ''
         The root disk. null: the image builder makes it from the
         configuration (LB-3 Task 1, r9Image).
+      '';
+    };
+    rootInPlace = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Boot venue.rootImage itself, writable, instead of a copy in the run
+        directory; a missing rootImage is seeded from the image the plan
+        builds.  The kept disk persists across launches.
       '';
     };
     bootstrap = mkOption {
