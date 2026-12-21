@@ -18,6 +18,7 @@
     gpu = "venus";
     gpuDisplay = "cocoa,gl=es";
     input = true;
+    sound = true;
     network = "none";
   };
 }

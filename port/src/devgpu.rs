@@ -2769,7 +2769,7 @@ impl<B: GpuBackend> GpuDevice<B> {
         // bottom-right quadrant; B its row there, over a high green byte —
         // so the two read as different colours under either format (x86_64
         // A red and B yellow; aarch64 A blue and B cyan).
-        let mut image = [0u8; STRIDE * SIDE];
+        let mut image = alloc::vec![0u8; STRIDE * SIDE];
         for y in 0..SIDE {
             for x in 0..SIDE {
                 let green =
