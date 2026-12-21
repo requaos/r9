@@ -53,7 +53,7 @@ proc tail_capture {whole boot} {
 	set at_bc [string first $bootconf_line $whole]
 	set at_banner [string first "r9 from the Internet" $whole]
 	set at_root [string first "fossil..." $whole]
-	if {$at_banner < 0 || at_root < 0 || $at_bc < $at_banner || $at_bc > $at_root} {
+	if {$at_banner < 0 || $at_root < 0 || $at_bc < $at_banner || $at_bc > $at_root} {
 		fail whole-capture "bootconf-order FAILED — the bootconf line is not between the banner and the Fossil root mount"
 	}
 	puts stderr "cpu-r9: stage ok — bootconf-order"
