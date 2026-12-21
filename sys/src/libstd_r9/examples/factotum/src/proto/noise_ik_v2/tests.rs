@@ -193,6 +193,7 @@ fn with_ctx<T>(
     state: &Arc<Mutex<State>>,
     call: impl FnOnce(&mut CoreCtx<'_, Synthetic>) -> T,
 ) -> T {
+    let mut vault = None;
     call(&mut CoreCtx {
         ring: &mut KeyRing::new(),
         owner: "owner",
@@ -204,6 +205,7 @@ fn with_ctx<T>(
         log: &mut LogBuf::new(),
         last_err: &mut String::new(),
         env: &mut Synthetic(state.clone(), 20),
+        vault: &mut vault,
     })
 }
 

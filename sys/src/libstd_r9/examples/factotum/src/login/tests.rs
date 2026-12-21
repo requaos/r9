@@ -62,6 +62,10 @@ impl Env for TestEnv {
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
         self.files.0.get(path).cloned().ok_or_else(|| format!("{path}: file does not exist"))
     }
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.files.0.insert(path.to_string(), data.to_vec());
+        Ok(())
+    }
     fn now_unix(&self) -> u64 {
         self.now
     }
@@ -380,6 +384,43 @@ fn delkey_by_user_or_uid_drops_every_key_the_login_loaded() {
     terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
     io.ctl_write("delkey uid=1001").unwrap();
     assert_eq!(io.fs.ring().len(), public);
+}
+
+#[test]
+fn vault_wifi_keys_load_untagged_and_survive_login_delkey() {
+    let mut f = files(&[("alice", 1001, USER)], &[]);
+    let lines = format!(
+        "key proto=mesh_id role=client dom={DOM} !priv={} cert={}\nkey proto=pass service=wifi essid='Lab Net' user=wifi !password='s3cret'\n",
+        hex(&ALICE),
+        cert(ALICE, 9, 1001, USER)
+    );
+    let vault = seal(b"correct horse", lines.as_bytes(), TEST_KDF, [1; 16], [2; 12]).unwrap();
+    f.0.insert(vault_path("alice"), vault);
+    let mut io = terminal(f);
+    terminal_login(&mut io, &mut FakeHost::default(), "alice", "correct horse").unwrap();
+    let listing = io.ctl_read().unwrap();
+    assert!(listing.contains("proto=mesh_id") && listing.contains("user=alice uid=1001"), "{listing}");
+    let wifi_line = listing.lines().find(|l| l.contains("service=wifi")).expect("wifi listed");
+    assert!(
+        wifi_line.contains("essid='Lab Net'") && wifi_line.contains("user=wifi") && wifi_line.contains("!password?"),
+        "{wifi_line}"
+    );
+    assert!(!wifi_line.contains("user=alice") && !wifi_line.contains("uid="), "{wifi_line}");
+    assert!(!listing.contains("s3cret"), "secret never listed: {listing}");
+
+    io.ctl_write("delkey user=alice").unwrap();
+    let listing = io.ctl_read().unwrap();
+    assert!(!listing.contains("proto=mesh_id"), "mesh login key removed: {listing}");
+    assert!(
+        listing.contains("service=wifi") && listing.contains("essid='Lab Net'"),
+        "saved wifi key survives session cleanup: {listing}"
+    );
+    let c = io.rpc_open().unwrap();
+    assert_eq!(
+        io.rpc(c, b"start proto=pass service=wifi essid='Lab Net' user=wifi").unwrap(),
+        b"ok"
+    );
+    assert_eq!(io.rpc(c, b"read").unwrap(), b"ok wifi s3cret");
 }
 
 #[test]

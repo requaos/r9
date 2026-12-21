@@ -25,6 +25,7 @@ pub mod proto;
 pub mod rpc;
 pub mod supervise;
 pub mod vault;
+pub mod wifi;
 pub mod wire;
 
 #[cfg(test)]
@@ -364,6 +365,7 @@ mod tests {
                 "CTL_W" => {
                     let s = String::from_utf8_lossy(&unhex(toks[1])).into_owned();
                     last_err.clear();
+                    let mut vault = None;
                     let mut ctx = CoreCtx {
                         ring: &mut ring,
                         owner: &owner,
@@ -375,6 +377,7 @@ mod tests {
                         log: &mut log,
                         last_err: &mut last_err,
                         env: &mut env,
+                        vault: &mut vault,
                     };
                     match ctl_write(&mut ctx, &s, false) {
                         Ok(()) => "CTL_W ok".to_string(),
@@ -420,6 +423,7 @@ mod tests {
                     let slot: usize = toks[1].parse().unwrap();
                     let cnt: usize = toks[2].parse().unwrap();
                     let mut buf = vec![0u8; cnt];
+                    let mut vault = None;
                     let mut ctx = CoreCtx {
                         ring: &mut ring,
                         owner: &owner,
@@ -431,6 +435,7 @@ mod tests {
                         log: &mut log,
                         last_err: &mut last_err,
                         env: &mut env,
+                        vault: &mut vault,
                     };
                     let res = rpc_read(fids[slot].as_mut().unwrap(), &mut ctx, &mut buf);
                     let ch = env.last_caphash.take();
@@ -453,6 +458,7 @@ mod tests {
                     let cmask: u8 = if corrupt { toks[6].parse().unwrap() } else { 0 };
                     let mut rbuf = vec![0u8; rcnt];
                     let rres = {
+                        let mut vault = None;
                         let mut ctx = CoreCtx {
                             ring: &mut ring,
                             owner: &owner,
@@ -464,6 +470,7 @@ mod tests {
                             log: &mut log,
                             last_err: &mut last_err,
                             env: &mut env,
+                            vault: &mut vault,
                         };
                         rpc_read(fids[src].as_mut().unwrap(), &mut ctx, &mut rbuf)
                     };
@@ -486,6 +493,7 @@ mod tests {
                                     ),
                                     Ok(_) => {
                                         let mut dbuf = vec![0u8; wcnt];
+                                        let mut vault = None;
                                         let mut ctx = CoreCtx {
                                             ring: &mut ring,
                                             owner: &owner,
@@ -497,6 +505,7 @@ mod tests {
                                             log: &mut log,
                                             last_err: &mut last_err,
                                             env: &mut env,
+                                            vault: &mut vault,
                                         };
                                         match rpc_read(
                                             fids[dst].as_mut().unwrap(),
@@ -632,6 +641,10 @@ mod noise_ik_tests {
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
             self.files.get(path).cloned().ok_or_else(|| format!("{path}: not found"))
         }
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+            self.files.insert(path.to_string(), data.to_vec());
+            Ok(())
+        }
     }
 
     struct Ctx {
@@ -656,6 +669,7 @@ mod noise_ik_tests {
         }
 
         fn with<R>(&mut self, f: impl FnOnce(&mut CoreCtx<'_, MeshEnv>) -> R) -> R {
+            let mut vault = None;
             let mut ctx = CoreCtx {
                 ring: &mut self.ring,
                 owner: "glenda",
@@ -667,6 +681,7 @@ mod noise_ik_tests {
                 log: &mut self.log,
                 last_err: &mut self.last_err,
                 env: &mut self.env,
+                vault: &mut vault,
             };
             f(&mut ctx)
         }
