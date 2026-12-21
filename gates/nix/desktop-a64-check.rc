@@ -18,25 +18,25 @@ if (! ~ $status '')
 	fail status-exit
 echo A2-STATUS
 cat /tmp/a2-status
-if (! /bin/coreutils grep -q 'gen=gen-0001 desired=gen-0001 previous=- state=stable' /tmp/a2-status)
+if (! /bin/coreutils grep 'gen=gen-0001 desired=gen-0001 previous=- state=stable' /tmp/a2-status >/dev/null)
 	fail boot-status
-if (! /bin/coreutils grep -q 'session=pending' /tmp/a2-status)
+if (! /bin/coreutils grep 'session=pending' /tmp/a2-status >/dev/null)
 	fail boot-session-pending
-if (! /bin/coreutils grep -q 'units=audiomux,crlsync,cpusrv,plumber,rio,starship,webfs' /tmp/a2-status)
+if (! /bin/coreutils grep 'units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs' /tmp/a2-status >/dev/null)
 	fail boot-units
 
 plumber_pid=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "plumber" { print $2 }'}
-if (~ $#plumber_pid 0)
+if (! ~ $#plumber_pid 1)
 	fail plumber-ps
 cpusrv_pid=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "cpusrv" { print $2 }'}
-if (~ $#cpusrv_pid 0)
+if (! ~ $#cpusrv_pid 1)
 	fail cpusrv-ps
 crlsync_pid=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "crlsync" { print $2 }'}
-if (~ $#crlsync_pid 0)
+if (! ~ $#crlsync_pid 1)
 	fail crlsync-ps
 echo 'A2-PIDS=plumber='^$plumber_pid 'cpusrv='^$cpusrv_pid 'crlsync='^$crlsync_pid
 
-srv=''
+srv=()
 for (f in /srv/plumb.*) {
 	if (test -e $f)
 		srv=$f
@@ -55,7 +55,7 @@ for (f in rules send edit) {
 	if (! test -e /mnt/plumb/$f)
 		fail plumb-missing-$f
 }
-if (! /bin/coreutils grep -q 'Local' /mnt/plumb/rules)
+if (! /bin/coreutils grep 'Local' /mnt/plumb/rules >/dev/null)
 	fail plumb-rules
 echo 'A2-PLUMBER-MOUNT=ok'
 
@@ -69,7 +69,7 @@ echo 'A2-CRLSYNC-CRL=ok'
 
 if (! test -s /sys/log/cpusrv.log)
 	fail cpusrv-log
-if (! /bin/coreutils grep -q 'listening on 0.0.0.0:17010' /sys/log/cpusrv.log)
+if (! /bin/coreutils grep 'listening on 0.0.0.0:17010' /sys/log/cpusrv.log >/dev/null)
 	fail cpusrv-listen
 echo 'A2-CPUSRV-LISTEN=ok'
 
@@ -80,17 +80,22 @@ if (~ $boot boot1) {
 
 # Boot 2: the session owns rio (started here as termrc's exec rio would);
 # the supervisor never starts, stops or restarts it across switch/rollback.
+# Its std threads each have a /proc entry named rio, so match the main pid
+# ($apid) against that set instead of taking the first line.
 R9_RIO_NO_INPUT=1
 /bin/rio >/sys/log/rio-gate.log >[2=1] &
 rio_job=$apid
-/bin/coreutils sleep 1
+/bin/coreutils sleep 2
 if (! test -e /proc/$rio_job/status)
 	fail rio-not-running
-rio_pid=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "rio" { print $2 }'}
-if (~ $#rio_pid 0)
+rio_seen=()
+for (p in `{/bin/coreutils ps | /bin/coreutils awk '$NF == "rio" { print $2 }'}) {
+	if (~ $p $rio_job)
+		rio_seen=$p
+}
+if (~ $#rio_seen 0)
 	fail rio-ps
-if (! ~ $rio_pid $rio_job)
-	fail rio-pid-mismatch:$rio_pid:$rio_job
+rio_pid=$rio_job
 echo 'A2-RIO-PID='^$rio_pid
 
 /bin/r9-rebuild switch --config /cfg/r9/configuration-gen2.nix --arch aarch64 --root / --apply >/tmp/a2-switch.out
@@ -98,15 +103,15 @@ if (! ~ $status '')
 	fail switch-exit
 echo A2-SWITCH-OUT
 cat /tmp/a2-switch.out
-if (! /bin/coreutils grep -q 'OK gen=gen-0002 kept=6 stopped=0 reloaded=0 started=0' /tmp/a2-switch.out)
+if (! /bin/coreutils grep 'OK gen=gen-0002 kept=6 stopped=0 reloaded=0 started=0' /tmp/a2-switch.out >/dev/null)
 	fail switch-ok
-if (! /bin/coreutils grep -q 'APPLIED kept=6 stopped=0 reloaded=0 started=0 session_pending=1' /tmp/a2-switch.out)
+if (! /bin/coreutils grep 'APPLIED kept=6 stopped=0 reloaded=0 started=0 session_pending=1' /tmp/a2-switch.out >/dev/null)
 	fail switch-applied
-if (! /bin/coreutils grep -q 'desktop: session reload pending' /tmp/a2-switch.out)
+if (! /bin/coreutils grep 'desktop: session reload pending' /tmp/a2-switch.out >/dev/null)
 	fail switch-pending
-if (! /bin/coreutils grep -q 'STATUS gen=gen-0002 desired=gen-0002 previous=gen-0001 state=stable session=pending' /tmp/a2-switch.out)
+if (! /bin/coreutils grep 'STATUS gen=gen-0002 desired=gen-0002 previous=gen-0001 state=stable session=pending' /tmp/a2-switch.out >/dev/null)
 	fail switch-status
-if (! /bin/coreutils grep -q 'units=audiomux,crlsync,cpusrv,plumber,rio,starship,webfs' /tmp/a2-switch.out)
+if (! /bin/coreutils grep 'units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs' /tmp/a2-switch.out >/dev/null)
 	fail switch-units
 cur=`{cat /cfg/r9/current}
 if (! ~ $cur gen-0002)
@@ -116,15 +121,27 @@ echo 'A2-CURRENT-SWITCH='^$cur
 plumber_pid2=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "plumber" { print $2 }'}
 cpusrv_pid2=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "cpusrv" { print $2 }'}
 crlsync_pid2=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "crlsync" { print $2 }'}
-rio_pid2=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "rio" { print $2 }'}
+if (! ~ $#plumber_pid2 1)
+	fail plumber-ps-switch
+if (! ~ $#cpusrv_pid2 1)
+	fail cpusrv-ps-switch
+if (! ~ $#crlsync_pid2 1)
+	fail crlsync-ps-switch
 if (! ~ $plumber_pid2 $plumber_pid)
 	fail plumber-restarted
 if (! ~ $cpusrv_pid2 $cpusrv_pid)
 	fail cpusrv-restarted
 if (! ~ $crlsync_pid2 $crlsync_pid)
 	fail crlsync-restarted
-if (! ~ $rio_pid2 $rio_pid)
-	fail rio-restarted:$rio_pid:$rio_pid2
+rio_pid2=()
+for (p in `{/bin/coreutils ps | /bin/coreutils awk '$NF == "rio" { print $2 }'}) {
+	if (~ $p $rio_pid)
+		rio_pid2=$p
+}
+if (! test -e /proc/$rio_pid/status)
+	fail rio-gone-switch
+if (~ $#rio_pid2 0)
+	fail rio-restarted:$rio_pid
 echo 'A2-PIDS-SWITCH-SAME=plumber='^$plumber_pid2 'cpusrv='^$cpusrv_pid2 'crlsync='^$crlsync_pid2 'rio='^$rio_pid2
 
 /bin/r9-rebuild rollback --to gen-0001 --root / --apply >/tmp/a2-rollback.out
@@ -132,13 +149,13 @@ if (! ~ $status '')
 	fail rollback-exit
 echo A2-ROLLBACK-OUT
 cat /tmp/a2-rollback.out
-if (! /bin/coreutils grep -q 'Rolled back to gen-0001 kept=6 stopped=0 reloaded=0 started=0' /tmp/a2-rollback.out)
+if (! /bin/coreutils grep 'Rolled back to gen-0001 kept=6 stopped=0 reloaded=0 started=0' /tmp/a2-rollback.out >/dev/null)
 	fail rollback-ok
-if (! /bin/coreutils grep -q 'APPLIED kept=6 stopped=0 reloaded=0 started=0 session_pending=1' /tmp/a2-rollback.out)
+if (! /bin/coreutils grep 'APPLIED kept=6 stopped=0 reloaded=0 started=0 session_pending=1' /tmp/a2-rollback.out >/dev/null)
 	fail rollback-applied
-if (! /bin/coreutils grep -q 'STATUS gen=gen-0001 desired=gen-0001 previous=gen-0002 state=stable session=pending' /tmp/a2-rollback.out)
+if (! /bin/coreutils grep 'STATUS gen=gen-0001 desired=gen-0001 previous=gen-0002 state=stable session=pending' /tmp/a2-rollback.out >/dev/null)
 	fail rollback-status
-if (! /bin/coreutils grep -q 'units=audiomux,crlsync,cpusrv,plumber,rio,starship,webfs' /tmp/a2-rollback.out)
+if (! /bin/coreutils grep 'units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs' /tmp/a2-rollback.out >/dev/null)
 	fail rollback-units
 cur=`{cat /cfg/r9/current}
 if (! ~ $cur gen-0001)
@@ -150,22 +167,32 @@ if (! ~ $status '')
 	fail status3-exit
 echo A2-STATUS-ROLLBACK
 cat /tmp/a2-status3
-if (! /bin/coreutils grep -q 'gen=gen-0001 desired=gen-0001 previous=gen-0002 state=stable session=pending' /tmp/a2-status3)
+if (! /bin/coreutils grep 'gen=gen-0001 desired=gen-0001 previous=gen-0002 state=stable session=pending' /tmp/a2-status3 >/dev/null)
 	fail status3-line
 
 plumber_pid3=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "plumber" { print $2 }'}
 cpusrv_pid3=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "cpusrv" { print $2 }'}
 crlsync_pid3=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "crlsync" { print $2 }'}
-rio_pid3=`{/bin/coreutils ps | /bin/coreutils awk '$NF == "rio" { print $2 }'}
+if (! ~ $#plumber_pid3 1)
+	fail plumber-ps-rollback
+if (! ~ $#cpusrv_pid3 1)
+	fail cpusrv-ps-rollback
+if (! ~ $#crlsync_pid3 1)
+	fail crlsync-ps-rollback
 if (! ~ $plumber_pid3 $plumber_pid)
 	fail plumber-restarted-rollback
 if (! ~ $cpusrv_pid3 $cpusrv_pid)
 	fail cpusrv-restarted-rollback
 if (! ~ $crlsync_pid3 $crlsync_pid)
 	fail crlsync-restarted-rollback
-if (! ~ $rio_pid3 $rio_pid)
-	fail rio-restarted-rollback:$rio_pid:$rio_pid3
+rio_pid3=()
+for (p in `{/bin/coreutils ps | /bin/coreutils awk '$NF == "rio" { print $2 }'}) {
+	if (~ $p $rio_pid)
+		rio_pid3=$p
+}
 if (! test -e /proc/$rio_pid/status)
 	fail rio-gone-rollback
+if (~ $#rio_pid3 0)
+	fail rio-restarted-rollback:$rio_pid
 echo 'A2-PIDS-ROLLBACK-SAME=plumber='^$plumber_pid3 'cpusrv='^$cpusrv_pid3 'crlsync='^$crlsync_pid3 'rio='^$rio_pid3
 echo A2-BOOT2-OK

@@ -19,6 +19,9 @@
     boots = 2;
     persistRoot = true;
     imageBootstrap = true;
+    # The live-switch boot writes gen-0002 beside gen-0001; the 1 GiB image
+    # fills on the second generation's source trees (T8.6 used 8 GiB).
+    imageSizeMiB = 8192;
     stageTimeout = 600;
     driver = ../aarch64/desktop-a64.tail;
 

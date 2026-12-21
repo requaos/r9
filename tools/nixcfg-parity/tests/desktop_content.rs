@@ -271,7 +271,7 @@ fn activation_prologue_is_shared_by_both_sessions_and_desktop_session_is_unchang
     let rio = desktop.find("exec rio").expect("rio");
     assert!(prologue < headless && headless < login && login < user && user < rio);
     for needle in [
-        "plumbsrv=",
+        "plumbsrv=()",
         "mount $plumbsrv /mnt/plumb",
         "exec rio",
     ] {
@@ -291,6 +291,17 @@ fn activation_prologue_is_shared_by_both_sessions_and_desktop_session_is_unchang
     assert!(!desktop.contains("r9-rebuild"), "desktop termrc uses the shared prologue");
     // D-33 step 2: the service namespace and daemons live in the generation.
     assert_eq!(config.matches("factotum -s factotum -m /mnt").count(), 1);
+    let check = fs::read_to_string(root.join("gates/nix/desktop-a64-check.rc"))
+        .expect("read gates/nix/desktop-a64-check.rc");
+    for needle in [
+        "srv=()",
+        "units=audiomux,cpusrv,crlsync,plumber,rio,starship,webfs",
+        "A2-BOOT1-OK",
+        "A2-BOOT2-OK",
+    ] {
+        assert!(check.contains(needle), "check-a2.rc missing {needle}");
+    }
+    assert!(!check.contains("grep -q"), "check-a2.rc uses grep -q (coreutils grep has no -q)");
     for needle in [
         "ramfs -m /n/dom",
         "bind -a '#l' /net",
@@ -353,6 +364,7 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
         "boots = 2;",
         "persistRoot = true;",
         "imageBootstrap = true;",
+        "imageSizeMiB = 8192;",
         "stageTimeout = 600;",
         "driver = ../aarch64/desktop-a64.tail;",
         "extraConfigs = {",
