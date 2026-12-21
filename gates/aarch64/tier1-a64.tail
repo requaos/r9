@@ -1,0 +1,156 @@
+# gates/aarch64/tier1-a64.tail — the tier1-r9 series' tail.
+#
+# The prelude does the boot stages (banner, fossil root, version, ready).
+# The sweep itself is the node's boot.postBootCommands (`stacksmoke` and
+# `rc /lib/tier1-sweep.rc r9`), so its output arrives before ready.  This
+# tail keeps every check from the old driver: stacksmoke, the five ordered
+# marker stages' presence (float canary, sort, sum, SKIP tar, T1-DONE),
+# the whole-file post-pass with the expected T1-OK/T1-SKIP sets computed
+# from the pinned tree (xtask/fixtures/root/build/aarch64/tier1-sweep.rc
+# and .../tiers/tier1-cmds.txt, the same extraction rules as the retired
+# nix/gates/tier1-r9.sh), exact SKIP-set equality, zero T1-FAIL, zero
+# panic, and the three whole-capture absence checks.  The launcher's pass
+# marker is the venue default (R9-VM-PASS): the old app had no standalone
+# marker.
+
+fail_on {panic|Unhandled interrupt}
+fail_on {pushword but no argv}
+
+proc tail_main {boot} {
+	fresh_prompt prompt
+}
+
+proc read_file {path} {
+	set f [open $path r]
+	fconfigure $f -translation binary
+	set text [read $f]
+	close $f
+	return $text
+}
+
+proc tier1_repo_root {} {
+	global plan
+	set driver $plan(driverPath)
+	set tail_dir [file dirname [file normalize $driver]]
+	return [file dirname [file dirname $tail_dir]]
+}
+
+proc expected_sets {} {
+	set root [tier1_repo_root]
+	set sweep_path [file join $root xtask fixtures root build aarch64 tier1-sweep.rc]
+	set cmds_path [file join $root xtask fixtures root build aarch64 tiers tier1-cmds.txt]
+	if {![file isfile $sweep_path]} {
+		fail "expected-sets" "the sweep source $sweep_path is not a file"
+	}
+	if {![file isfile $cmds_path]} {
+		fail "expected-sets" "the tier command list $cmds_path is not a file"
+	}
+
+	# The retired script's T1_SKIP:
+	#   grep -oE '(^|[[:space:]])echo T1-SKIP [A-Za-z0-9.-]+' | awk '{print $NF}' | sort -u
+	set skip {}
+	set sweep [string map {"\r" ""} [read_file $sweep_path]]
+	foreach line [split $sweep "\n"] {
+		set m [regexp -all -inline -- {(^|[ \t])echo T1-SKIP ([A-Za-z0-9.-]+)} $line]
+		for {set i 0} {$i < [llength $m]} {incr i 3} {
+			lappend skip [lindex $m [expr {$i + 2}]]
+		}
+	}
+	set skip [lsort -unique $skip]
+
+	# The retired script's T1_OK_ALL from tier1-cmds.txt: first field,
+	# comments skipped, the boot chain and separate canaries excluded,
+	# cmd/ stripped, after the last : kept, basename taken, sorted -u.
+	set ok_all {}
+	set cmds [string map {"\r" ""} [read_file $cmds_path]]
+	foreach line [split $cmds "\n"] {
+		set t [string trimleft $line]
+		if {$t eq "" || [string index $t 0] eq "#"} { continue }
+		if {![regexp {^([^ \t\r\n]+)} $t -> entry]} { continue }
+		if {[lsearch -exact {9k/boot stage/init cmd/paqfs:paqfs cmd/7c cmd/7l cmd/cc stage/stacksmoke} $entry] >= 0} {
+			continue
+		}
+		if {[string match "cmd/*" $entry]} {
+			set entry [string range $entry 4 end]
+		}
+		if {[string first ":" $entry] >= 0} {
+			set entry [lindex [split $entry ":"] end]
+		}
+		lappend ok_all [lindex [split $entry "/"] end]
+	}
+	set ok_all [lsort -unique $ok_all]
+
+	# Drop every SKIP-named member from the OK set, then add the r9-only
+	# probes absent from the command list.
+	set ok {}
+	foreach m $ok_all {
+		if {[lsearch -exact $skip $m] < 0} { lappend ok $m }
+	}
+	foreach e {float-d01 libtest-tdraw forkstress writeprobe cexecprobe cexeccreate rcloseprobe brkprobe fpprobe} {
+		lappend ok $e
+	}
+	return [list $ok $skip]
+}
+
+proc tail_capture {whole boot} {
+	lassign [expected_sets] expect_ok expect_skip
+	puts stderr "== expected on r9: [llength $expect_ok] T1-OK markers + [llength $expect_skip] T1-SKIP markers (computed)"
+
+	set flat [string map {"\r" ""} $whole]
+
+	# Stacksmoke and the five staged marker waits, now read from the whole capture.
+	if {[string first "stacksmoke: depth 64 ok" $flat] < 0} {
+		fail "whole-capture" "missing marker: stacksmoke: depth 64 ok"
+	}
+	foreach want {{T1-OK float-d01} {T1-OK sort} {T1-OK sum} {T1-SKIP tar} {T1-DONE}} {
+		if {![string match "*$want\n*" $flat]} {
+			fail "whole-capture" "missing marker: $want"
+		}
+	}
+
+	# 4a. every expected T1-OK present (the computed r9-runnable set),
+	# line-anchored so a name that is a prefix of another cannot match.
+	foreach name $expect_ok {
+		if {![string match "*T1-OK $name\n*" $flat]} {
+			fail "post-pass" "missing T1-OK $name"
+		}
+	}
+	puts stderr "tier1-r9: post-pass ok \u2014 every expected T1-OK present ([llength $expect_ok] names)"
+
+	# 4b. the T1-SKIP set EQUALS the known write-flow/build-chain list:
+	# every expected SKIP present, and no unexpected SKIP.
+	set gotraw [regexp -all -inline {T1-SKIP ([A-Za-z0-9.-]+)} $flat]
+	set got {}
+	foreach {_ name} $gotraw { lappend got $name }
+	set got [lsort -unique $got]
+	set want [lsort -unique $expect_skip]
+	if {$got ne $want} {
+		fail "post-pass" "T1-SKIP set mismatch: got: $got; want: $want"
+	}
+	puts stderr "tier1-r9: post-pass ok \u2014 T1-SKIP set equals the known list ([llength $want] names)"
+
+	# 4c. zero T1-FAIL, zero panic/Unhandled-interrupt.
+	if {[string match "*T1-FAIL*" $flat]} {
+		fail "post-pass" "a T1-FAIL line is present"
+	}
+	if {[regexp -nocase {panic|Unhandled interrupt} $flat]} {
+		fail "post-pass" "a kernel fault line is present"
+	}
+	puts stderr "tier1-r9: post-pass ok \u2014 zero T1-FAIL, zero panic"
+
+	# user-hooks-registered / no-unknown-device / no-unsupported-era.
+	if {[string match "*hooks not registered*" $flat]} {
+		fail "user-hooks-registered" "a 'hooks not registered' line is present in the capture"
+	}
+	puts stderr "tier1-r9: stage ok \u2014 user-hooks-registered (no 'hooks not registered' in the capture)"
+	if {[string match "*unknown device*" $flat]} {
+		fail "no-unknown-device" "an 'unknown device' line is present in the capture"
+	}
+	puts stderr "tier1-r9: stage ok \u2014 no-unknown-device (no 'unknown device' in the capture)"
+	if {[string match "*unsupported this era*" $flat]} {
+		fail "no-unsupported-era" "an 'unsupported this era' line is present in the capture"
+	}
+	puts stderr "tier1-r9: stage ok \u2014 no-unsupported-era (no 'unsupported this era' in the capture)"
+
+	puts stderr "tier1-r9: ALL STAGES PASS \u2014 boot, one typed sweep line, float canary on r9, marker parity + exact SKIP set, T1-DONE, user-hooks-registered, no-unknown-device, no-unsupported-era"
+}

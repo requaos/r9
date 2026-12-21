@@ -1234,12 +1234,8 @@ EARLY
           boot-r9-smoke = mkVmApp "boot-r9-smoke" "smoke-a64.nix";
           # LB-4 Step 2: the release-profile composed smoke on the launch base.
           boot-r9-smoke-release = mkVmApp "boot-r9-smoke-release" "smoke-release-a64.nix";
-          boot-r9-tier1 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-tier1" ./nix/gates/tier1-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-tier1";
-          };
+          # LB-4 Step 2: the aarch64 tier-1 sweep gate on the launch base.
+          boot-r9-tier1 = mkVmApp "boot-r9-tier1" "tier1-a64.nix";
           # 01-30 (D-07/D-09/HARN-08): the last two moved aarch64 gate
           # apps, in the 01-21 shape.  boot-r9-net-smoke runs the
           # composed net smoke on the virtshell kernel; boot-r9-cpu runs
