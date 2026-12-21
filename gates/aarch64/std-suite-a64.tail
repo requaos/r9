@@ -1,0 +1,339 @@
+# gates/aarch64/std-suite-a64.tail — the std-suite-a64 series' tail.
+#
+# The prelude boots the Fossil root, checks the banner and version, runs
+# the node's stacksmoke post-boot hook and reaches `r9-system: ready`.
+# The suite's own interactive driver stays here: the ramfs/loopback venue,
+# the here-document leg, and each binary `cargo xtask suite-args --arch
+# aarch64` names, run in order within its budget with BEGIN/END markers,
+# status and output read back twice.  After the boot, the whole-capture
+# checks and `cargo xtask suite-check --arch aarch64 <capture>` run on the
+# host.  r9-vm's runtimeInputs carry nix, not cargo, so the two host
+# commands use the checkout's flake toolchain through `nix develop`.
+#
+# This gate's captures legitimately contain `user fault: unresolvable ...`
+# lines (stdsuite) and `thread 'main' (...) panicked at ...` lines (path,
+# process_spawning), so the prelude's `[bad]` (bare `user fault` and
+# `panicked at`) is deliberately not used here; the retired driver's own
+# patterns (line-start `\npanicked at`, never bare) guard every wait.
+
+fail_on {WATCHDOG:|\npanicked at|KERNEL PANIC|lock rank|unresolvable fault|proc: table full}
+
+set suite_bad {WATCHDOG:|\npanicked at|KERNEL PANIC|lock rank|unresolvable fault|proc: table full}
+
+proc suite_note {line} {
+    puts stderr "std-suite-a64: $line"
+    flush stderr
+}
+
+proc suite_say {line} {
+    global rf
+    if {[info exists rf] && $rf ne ""} {
+        puts $rf $line
+        flush $rf
+    }
+}
+
+proc suite_progress {line} {
+    global gf
+    if {[info exists gf] && $gf ne ""} {
+        puts $gf $line
+        flush $gf
+    }
+}
+
+proc suite_stop {why} {
+    global rf
+    suite_note "FAILED — $why"
+    if {[info exists rf] && $rf ne ""} {
+        catch { puts $rf "suite: $why"; flush $rf }
+    }
+    fail suite "std-suite-a64: $why"
+}
+
+proc suite_slow {line ms} {
+    foreach c [split $line ""] {
+        send -- $c
+        after $ms
+    }
+    send -- "\r"
+}
+
+proc suite_flake_ref {root} {
+    if {[file exists [file join $root .git]]} { return "git+file://$root" }
+    return "path:$root"
+}
+
+proc suite_repo_root {} {
+    global plan
+    # Prefer the checkout the gate was launched from (cargo xtask needs a
+    # writable target/ and the flake's devShell); the store copy the tail
+    # lives in is read-only.  Fall back to the tail's store root.
+    if {[info exists env(R9_ROOT)] && [file isfile [file join $env(R9_ROOT) Cargo.toml]]} {
+        return $env(R9_ROOT)
+    }
+    set cwd [pwd]
+    if {[file isfile [file join $cwd Cargo.toml]]} {
+        return $cwd
+    }
+    set driver $plan(driverPath)
+    set tail_dir [file dirname [file normalize $driver]]
+    return [file dirname [file dirname $tail_dir]]
+}
+
+proc suite_to_prompt {what} {
+    global suite_bad
+    expect {
+        -re $suite_bad { suite_stop "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting" }
+        -re {\n% } {}
+        timeout { suite_stop "TIMEOUT after $what" }
+        eof { suite_stop "qemu exited (EOF) after $what" }
+    }
+}
+
+proc suite_asked {line ms {soft 0}} {
+    global suite_bad expect_out
+    suite_slow $line $ms
+    expect {
+        -re $suite_bad { suite_stop "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting" }
+        -re {\n(.*?)\n% } { return $expect_out(1,string) }
+        timeout {
+            if {$soft} { return "" }
+            suite_stop "TIMEOUT after `$line'"
+        }
+        eof {
+            if {$soft} { return "" }
+            suite_stop "qemu exited (EOF) after `$line'"
+        }
+    }
+}
+
+proc tail_main {boot} {
+    global expect_out plan capture rf gf done wanted suite_bad
+
+    match_max 262144
+    set timeout $plan(stageTimeout)
+
+    set root [suite_repo_root]
+    set gate_dir [file dirname [file normalize $capture]]
+    set results [file join $gate_dir "std-suite-a64.results"]
+    if {[info exists env(R9_SUITE_RESULTS)] && $env(R9_SUITE_RESULTS) ne ""} {
+        set results $env(R9_SUITE_RESULTS)
+    }
+    if {![file isdirectory $gate_dir]} { file mkdir $gate_dir }
+    set rf [open $results w]
+    set gf ""
+    if {[info exists env(R9_SUITE_PROGRESS)] && $env(R9_SUITE_PROGRESS) ne ""} {
+        set gf [open $env(R9_SUITE_PROGRESS) w]
+    }
+
+    # --- step 2/4: what the gate runs: cargo xtask suite-args --arch aarch64 ---
+    set progfile [file join $gate_dir "std-suite-a64-programs.tsv"]
+    set flake_ref [suite_flake_ref $root]
+    set argv [list nix develop $flake_ref --command bash -c {cd "$1" && shift && exec "$@"} bash $root cargo xtask suite-args --arch aarch64]
+    if {[catch {exec {*}$argv > $progfile 2>@stderr} host_out]} {
+        suite_stop "cargo xtask suite-args --arch aarch64 failed — the gate's program table is xtask::std_upstream's"
+    }
+    if {![file isfile $progfile] || [file size $progfile] == 0} {
+        suite_stop "$progfile is empty — cargo xtask suite-args printed nothing"
+    }
+    set names {}
+    set pf [open $progfile r]
+    while {[gets $pf line] >= 0} {
+        set fields [split $line "\t"]
+        if {[llength $fields] < 2 || [lindex $fields 0] eq ""} {
+            continue
+        }
+        set name [lindex $fields 0]
+        lappend names $name
+        set prog_of($name) [lindex $fields 1]
+        set args_of($name) [expr {[llength $fields] > 2 ? [lindex $fields 2] : ""}]
+        set budget_of($name) [expr {[llength $fields] > 3 ? [lindex $fields 3] : 600}]
+    }
+    close $pf
+    file delete -force $progfile
+    if {[info exists env(R9_SUITE_BUDGET)]} {
+        foreach name $names {
+            set budget_of($name) $env(R9_SUITE_BUDGET)
+        }
+    }
+    set only [expr {[info exists env(R9_SUITE_ONLY)] ? $env(R9_SUITE_ONLY) : ""}]
+
+    # --- the boot prompt (the prelude has staged banner/root/version/ready) ---
+    expect {
+        -re $suite_bad { suite_stop "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting" }
+        -re {% } {}
+        timeout { suite_stop "TIMEOUT at the boot prompt" }
+        eof { suite_stop "qemu exited (EOF) at the boot prompt" }
+    }
+
+    set venue_ms 100
+    if {[info exists env(R9_STD_TYPE_MS)]} { set venue_ms $env(R9_STD_TYPE_MS) }
+    set type_ms 10
+    if {[info exists env(R9_PROBE_TYPE_MS)]} { set type_ms $env(R9_PROBE_TYPE_MS) }
+    set settle_ms 1500
+    if {[info exists env(R9_SUITE_SETTLE_MS)]} { set settle_ms $env(R9_SUITE_SETTLE_MS) }
+
+    # The venue, as the gate has it before its fs, net and service legs.
+    set timeout 120
+    suite_slow "/arm64/bin/ramfs" $venue_ms
+    suite_to_prompt "ramfs"
+    suite_slow "cat '#I0/ipifc/clone'" $venue_ms
+    suite_to_prompt "the ipifc clone"
+    suite_slow "echo bind loopback > '#I0/ipifc/0/ctl'" $venue_ms
+    suite_to_prompt "bind loopback"
+    suite_slow "echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'" $venue_ms
+    suite_to_prompt "add 127.0.0.1"
+    suite_slow "echo add ::1 /128 > '#I0/ipifc/0/ctl'" $venue_ms
+    suite_to_prompt "add ::1"
+    suite_note "stage ok — venue (ramfs on /tmp, the loopback bound, 127.0.0.1/8 and ::1 added)"
+    set accel_label "tcg"
+    set qi [lsearch -exact $plan(qemu) "-accel"]
+    if {$qi >= 0} { set accel_label [lindex $plan(qemu) [expr {$qi + 1}]] }
+    set cpu_label $plan(cpu)
+    suite_say "suite: booted ($accel_label, cpu $cpu_label, [clock format [clock seconds] -format {%Y-%m-%dT%H:%M:%SZ} -gmt 1], type ${type_ms}ms)"
+
+    # The live here-document leg (plan 11-12; CLI-01; research Pitfall 8).
+    suite_slow "x=ok" $venue_ms
+    suite_to_prompt "the here-document x"
+    suite_slow "echo 'cat <<TAG' > /tmp/heretest.rc" $venue_ms
+    suite_to_prompt "the here script's cat line"
+    suite_slow "echo 'echo r9-here-''ok-\$x' >> /tmp/heretest.rc" $venue_ms
+    suite_to_prompt "the here script's body line"
+    suite_slow "echo TAG >> /tmp/heretest.rc" $venue_ms
+    suite_to_prompt "the here script's tag line"
+    suite_slow "/bin/rc /tmp/heretest.rc && echo rc-here-^status-^ok" $type_ms
+    expect {
+        -re $suite_bad { suite_stop "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting" }
+        -re {rc-here-status-ok} {}
+        timeout { suite_stop "TIMEOUT at the here-document run (no rc-here-status-ok)" }
+        eof { suite_stop "qemu exited (EOF) at the here-document run" }
+    }
+    suite_to_prompt "the here-document run"
+    suite_note "stage ok — here document (/bin/rc ran a script whose cat <<TAG body expanded \$x)"
+
+    set ran 0
+    set done 0
+    set wanted 0
+    foreach name $names {
+        if {$only ne "" && [lsearch -exact $only $name] < 0} {
+            continue
+        }
+        incr wanted
+        set out "/tmp/$name.out"
+        set done_file "/tmp/$name.done"
+        set prog $prog_of($name)
+        set args $args_of($name)
+        set budget $budget_of($name)
+
+        if {$ran == 0} {
+            after $settle_ms
+        }
+        suite_slow "echo R9-SUITE-BEGIN'' $name" $type_ms
+        set timeout 60
+        suite_to_prompt "$name's BEGIN marker"
+        set t0 [clock milliseconds]
+        set run "$prog $args"
+        set cmd "$run >$out >\[2=1\] && echo 0 >$done_file || echo \$status >$done_file"
+        suite_slow $cmd $type_ms
+        incr ran
+
+        set exits 0
+        set timeout $budget
+        expect {
+            -re $suite_bad { suite_stop "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting" }
+            -re {\n% } {}
+            -re {\nprocess [0-9]+ exited:} {
+                incr exits
+                set ran_ms [expr {[clock milliseconds] - $t0}]
+                suite_progress "$name exit $exits at $ran_ms"
+                set left [expr {$budget - $ran_ms / 1000}]
+                if {$left <= 0} {
+                    set timeout 60
+                    suite_asked "cat $out" $type_ms 1
+                    suite_say "SU $name TIMEOUT after ${budget}s ($exits exits)"
+                    suite_stop "TIMEOUT at stage: $name — $run did not exit in ${budget}s ($exits processes exited meanwhile: many, a slow runner's day; none, a standstill; the guest is killed here; its output so far is in the capture)"
+                }
+                set timeout $left
+                exp_continue
+            }
+            timeout {
+                set timeout 60
+                suite_asked "cat $out" $type_ms 1
+                suite_say "SU $name TIMEOUT after ${budget}s ($exits exits)"
+                suite_stop "TIMEOUT at stage: $name — $run did not exit in ${budget}s ($exits processes exited meanwhile: many, a slow runner's day; none, a standstill; the guest is killed here; its output so far is in the capture)"
+            }
+            eof { suite_stop "qemu exited (EOF) at stage: $name" }
+        }
+        set ms [expr {[clock milliseconds] - $t0}]
+        set timeout 120
+        set status ""
+        foreach aline [split [suite_asked "cat $done_file" $type_ms] "\r\n"] {
+            if {[regexp {^[0-9]{1,3}$} $aline]} {
+                set status $aline
+            }
+        }
+        if {$status eq ""} {
+            suite_say "SU $name no status in $done_file"
+            suite_stop "FAILED at stage: $name — rc wrote no status to $done_file (the capture has what `cat` answered)"
+        }
+        set ms [expr {[clock milliseconds] - $t0}]
+        after $settle_ms
+        set timeout 120
+        suite_asked "cat $out" $type_ms
+        suite_asked "cat $out" $type_ms
+        after $settle_ms
+        suite_slow "echo R9-SUITE-END'' $name $status" $type_ms
+        set timeout 60
+        suite_to_prompt "$name's END marker"
+        incr done
+        suite_note "stage ok — $name ($ms ms, \$status $status)"
+        suite_say "SU $name $ms status=$status"
+    }
+
+    suite_say "suite: $done of $wanted binaries came back"
+    return
+}
+
+proc tail_capture {whole boot} {
+    global capture done wanted rf suite_bad
+
+    if {[string first "stacksmoke: depth 64 ok" $whole] < 0} {
+        suite_stop "missing boot marker: stacksmoke: depth 64 ok"
+    }
+    foreach bad {"WATCHDOG:" "KERNEL PANIC" "lock rank" "unresolvable fault" "proc: table full"} {
+        if {[string first $bad $whole] >= 0} {
+            suite_stop "forbidden marker '$bad' in the capture"
+        }
+    }
+    if {[regexp {\npanicked at} $whole]} {
+        suite_stop "the kernel's panic in the capture: a `panicked at` at the start of a line"
+    }
+    suite_note "stage ok — the capture: none of the kernel's failure words in it"
+    set here_body [regexp -all {r9-here-'ok} $whole]
+    if {$here_body != 1} {
+        suite_stop "the here document's body appears $here_body time(s) in the capture, want exactly 1"
+    }
+    if {[regexp -all {rc-here-status-ok} $whole] != 1} {
+        suite_stop "the here document's zero status is not in the capture exactly once"
+    }
+    suite_note "stage ok — here document (a ramfs /tmp, cat <<TAG with \$x expanded, the body once, status 0)"
+    suite_note "stage ok — $done of $wanted binaries came back (each to its pin is the checker's: cargo xtask suite-check)"
+    if {$done != $wanted} {
+        suite_stop "$done of $wanted binaries came back"
+    }
+    if {[info exists rf] && $rf ne ""} {
+        catch { close $rf }
+        set rf ""
+    }
+
+    # --- the pins: cargo xtask suite-check --arch aarch64 <capture> ---
+    set capture_abs [file normalize $capture]
+    set root [suite_repo_root]
+    set flake_ref [suite_flake_ref $root]
+    set argv [list nix develop $flake_ref --command bash -c {cd "$1" && shift && exec "$@"} bash $root cargo xtask suite-check --arch aarch64 $capture_abs]
+    if {[catch {exec {*}$argv 2>@stderr} out]} {
+        if {$out ne ""} { puts stdout $out }
+        suite_stop "suite FAILED — a binary is not at its pin (the checker named each above; capture: $capture)"
+    }
+    if {$out ne ""} { puts stdout $out }
+}

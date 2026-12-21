@@ -1321,12 +1321,7 @@ EARLY
           # entries and upstream's tests under /t).  Assembling the image
           # builds the rust members (cargo xtask image), so the app needs
           # the toolchain rust-src rides in.
-          boot-r9-std-suite-a64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-std-suite-a64" ./nix/gates/std-suite-a64.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-std-suite-a64";
-          };
+          boot-r9-std-suite-a64 = mkVmApp "boot-r9-std-suite-a64" "std-suite-a64.nix";
           # Plan 06-08 (DIST-15): the unprivileged two-guest mesh gate.
           boot-r9-mesh-two-vm-a64 = {
             type = "app";
