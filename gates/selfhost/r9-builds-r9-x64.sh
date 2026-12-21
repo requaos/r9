@@ -569,35 +569,131 @@ done
 # cc's tempfile module gates its only compile_error on unix/windows/motor;
 # the r9 target deliberately reports target_os = "r9" without unix, so the
 # cc crate (a build-dependency of blake3, even when blake3's pure/no_neon
-# features mean no C is compiled) must accept r9's std::fs path.  Patch the
-# staged vendor copy and its checksum, leaving the cached/upstream crate
+# features mean no C is compiled) must accept r9's std::fs path.  x25519-dalek's
+# deprecated #[zeroize(drop)] helper attribute is not visible through the r9
+# pipe proc-macro metadata path, so spell out the same Drop impls.  Patch the
+# staged vendor copies and checksums, leaving the cached/upstream crates
 # untouched.
 patch_vendor_for_r9() {
 	local out=$1
 	python3 - "$out" <<'PATCHVENDOR'
-import hashlib, json, os, sys
+import hashlib, json, os, sys, tomllib
 root = sys.argv[1]
-for name in sorted(os.listdir(root)):
-    if not name.startswith('cc-'):
-        continue
-    crate = os.path.join(root, name)
-    tf = os.path.join(crate, 'src', 'tempfile.rs')
-    if not os.path.isfile(tf):
-        continue
-    text = open(tf).read()
-    old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
-    new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
-    if old not in text:
-        continue
-    text = text.replace(old, new, 1)
-    open(tf, 'w').write(text)
+
+def rehash(crate, rel):
     ck = os.path.join(crate, '.cargo-checksum.json')
-    if os.path.isfile(ck):
-        data = json.load(open(ck))
-        files = data.get('files')
-        if isinstance(files, dict) and 'src/tempfile.rs' in files:
-            files['src/tempfile.rs'] = hashlib.sha256(open(tf, 'rb').read()).hexdigest()
-            json.dump(data, open(ck, 'w'))
+    if not os.path.isfile(ck):
+        return
+    data = json.load(open(ck))
+    files = data.get('files')
+    if isinstance(files, dict) and rel in files:
+        files[rel] = hashlib.sha256(open(os.path.join(crate, rel), 'rb').read()).hexdigest()
+        json.dump(data, open(ck, 'w'))
+
+def pkg_name(crate):
+    manifest = os.path.join(crate, 'Cargo.toml')
+    if not os.path.isfile(manifest):
+        return ''
+    try:
+        return tomllib.load(open(manifest, 'rb')).get('package', {}).get('name', '')
+    except Exception:
+        return ''
+
+for name in sorted(os.listdir(root)):
+    crate = os.path.join(root, name)
+    if not os.path.isdir(crate):
+        continue
+    package = pkg_name(crate)
+    if package == 'cc':
+        tf = os.path.join(crate, 'src', 'tempfile.rs')
+        if not os.path.isfile(tf):
+            continue
+        text = open(tf).read()
+        old = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor")))]'
+        new = '#[cfg(not(any(unix, target_family = "wasm", windows, target_os = "motor", target_os = "r9")))]'
+        if old not in text:
+            continue
+        open(tf, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/tempfile.rs')
+    elif package == 'x25519-dalek':
+        xf = os.path.join(crate, 'src', 'x25519.rs')
+        if not os.path.isfile(xf):
+            continue
+        text = open(xf).read()
+        line = '#[cfg_attr(feature = "zeroize", zeroize(drop))]\n'
+        if line not in text:
+            continue
+        text = text.replace(line, '')
+        if not text.endswith('\n'):
+            text += '\n'
+        text += '''
+#[cfg(feature = "zeroize")]
+impl Drop for EphemeralSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(all(feature = "reusable_secrets", feature = "zeroize"))]
+impl Drop for ReusableSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(all(feature = "static_secrets", feature = "zeroize"))]
+impl Drop for StaticSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl Drop for SharedSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+'''
+        open(xf, 'w').write(text)
+        rehash(crate, 'src/x25519.rs')
+    elif package == 'bitstruct_derive':
+        lp = os.path.join(crate, 'src', 'lib.rs')
+        if not os.path.isfile(lp):
+            continue
+        text = open(lp).read()
+        old = '''fn hexlit(typ: RawDef, value: u128) -> syn::LitInt {
+    let num_hex_chars = typ.bit_len() as usize / 4;'''
+        new = '''fn hexlit(typ: RawDef, value: u128) -> syn::LitInt {
+    let bits = typ.bit_len();
+    let value = if bits < 128 { value & ((1u128 << bits) - 1) } else { value };
+    let num_hex_chars = bits as usize / 4;'''
+        if old not in text:
+            continue
+        open(lp, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/lib.rs')
+    elif package == 'num_enum_derive':
+        pp = os.path.join(crate, 'src', 'parsing.rs')
+        if not os.path.isfile(pp):
+            continue
+        text = open(pp).read()
+        old = '''    pub(crate) fn default(&self) -> Option<&Ident> {
+        self.variants
+            .iter()
+            .find(|info| info.is_default)
+            .map(|info| &info.ident)
+    }'''
+        new = '''    pub(crate) fn default(&self) -> Option<&Ident> {
+        self.variants
+            .iter()
+            .find(|info| info.is_default)
+            .or_else(|| self.variants.iter().find(|info| !info.is_catch_all))
+            .map(|info| &info.ident)
+    }'''
+        if old not in text:
+            continue
+        open(pp, 'w').write(text.replace(old, new, 1))
+        rehash(crate, 'src/parsing.rs')
 PATCHVENDOR
 }
 
@@ -610,7 +706,25 @@ prepare_vendor() {
 		patch_vendor_for_r9 "$out"
 		return
 	fi
-	if [ -d "$CACHE/vendor-crates" ] && [ "${R9_VENDOR_REBUILD:-0}" != "1" ]; then
+	local stamp
+	stamp=$(python3 - "$ROOT" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+h = hashlib.sha256()
+for rel in [
+    'Cargo.toml', 'Cargo.lock',
+    'sys/src/libstd_r9/examples/rio/Cargo.toml',
+    'sys/src/libstd_r9/examples/rio/Cargo.lock',
+    'sys/src/libstd_r9/examples/fossilsrv/Cargo.toml',
+    'sys/src/libstd_r9/examples/fossilsrv/Cargo.lock',
+]:
+    h.update(rel.encode() + b'\0')
+    h.update(open(os.path.join(root, rel), 'rb').read())
+print(h.hexdigest())
+PY
+)
+	if [ -d "$CACHE/vendor-crates" ] && [ "${R9_VENDOR_REBUILD:-0}" != "1" ] \
+		&& [ "$(cat "$CACHE/vendor-crates.stamp" 2>/dev/null || true)" = "$stamp" ]; then
 		mkdir -p "$out"
 		cp -a "$CACHE/vendor-crates/." "$out/"
 		patch_vendor_for_r9 "$out"
@@ -618,7 +732,7 @@ prepare_vendor() {
 	fi
 	echo "== vendoring + pruning crates for kernel, fossilsrv and rio"
 	local vwork="$CACHE/vendor-work"
-	rm -rf "$vwork" "$CACHE/vendor-crates"
+	rm -rf "$vwork" "$CACHE/vendor-crates" "$CACHE/vendor-crates.stamp"
 	mkdir -p "$vwork"
 	(
 		export CARGO_NET_OFFLINE=true
@@ -696,16 +810,9 @@ for label, starts in [
                 needed.add(key)
             for dn, dv in deps:
                 stack.append((dn, dv))
-counts = {}
-for n, _ in needed:
-    counts[n] = counts.get(n, 0) + 1
-names, used = {}, set()
-for n, v in sorted(needed):
-    cand = n if counts[n] == 1 else f'{n}-{v}'
-    if cand in used:
-        cand = f'{n}-{v}'
-    used.add(cand)
-    names[(n, v)] = cand
+names = {}
+for i, key in enumerate(sorted(needed)):
+    names[key] = f'v{i:x}'
 missing = [k for k in sorted(needed) if k not in found]
 if missing:
     sys.exit(f'vendor prune: missing crate copies: {missing}')
@@ -719,6 +826,7 @@ est = sum(61 + len(x) for x in entries)
 if est >= 8192:
     sys.exit(f'vendor-crates directory listing too large ({est} bytes; libstd_r9 read_dir limit 8192)')
 PY
+	printf '%s\n' "$stamp" > "$CACHE/vendor-crates.stamp"
 	mkdir -p "$out"
 	cp -a "$CACHE/vendor-crates/." "$out/"
 	patch_vendor_for_r9 "$out"
@@ -845,6 +953,74 @@ if dirs:
 PY
 }
 
+prune_kernel_workspace() {
+	local root=$1 arch=$2
+	python3 - "$root" "$arch" <<'PY'
+import collections, os, re, sys
+root, arch = sys.argv[1:3]
+members = [arch, 'port', 'crypto', 'ds', 'venti', 'fossil']
+manifest = os.path.join(root, 'Cargo.toml')
+text = open(manifest).read()
+old = 'members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "crypto", "ds", "venti", "fossil"]'
+new = 'members = [' + ', '.join(f'"{m}"' for m in members) + ']'
+if old not in text:
+    sys.exit(f'{manifest}: unexpected workspace members line')
+open(manifest, 'w').write(text.replace(old, new, 1))
+
+if arch == 'aarch64':
+    vm = os.path.join(root, 'aarch64/src/vm.rs')
+    text = open(vm).read()
+    old = '    #[num_enum(default)]\n'
+    if old not in text:
+        sys.exit(f'{vm}: unexpected num_enum default attributes')
+    open(vm, 'w').write(text.replace(old, ''))
+
+lock = os.path.join(root, 'Cargo.lock')
+text = open(lock).read()
+header, *blocks = text.split('[[package]]')
+pkgs, order, byname = {}, [], collections.defaultdict(list)
+for block in blocks:
+    mn = re.search(r'^name = "([^"]+)"', block, re.M)
+    mv = re.search(r'^version = "([^"]+)"', block, re.M)
+    if not (mn and mv):
+        sys.exit(f'{lock}: package block without name/version')
+    key = (mn.group(1), mv.group(1))
+    order.append(key)
+    byname[key[0]].append(key[1])
+    deps = []
+    if 'dependencies = [' in block:
+        chunk = block.split('dependencies = [', 1)[1].split(']', 1)[0]
+        for line in chunk.splitlines():
+            line = line.strip()
+            if not line.startswith('"'):
+                continue
+            parts = line.strip('", ').split()
+            deps.append((parts[0], None if len(parts) == 1 else parts[1]))
+    pkgs[key] = (block, deps)
+
+def resolve(n, v):
+    if v is not None:
+        if (n, v) not in pkgs:
+            sys.exit(f'{lock}: missing edge {n} {v}')
+        return (n, v)
+    vs = byname.get(n, [])
+    if len(vs) != 1:
+        sys.exit(f'{lock}: ambiguous edge {n}: {vs}')
+    return (n, vs[0])
+
+seen, stack = set(), [(m, None) for m in members]
+while stack:
+    key = resolve(*stack.pop())
+    if key in seen:
+        continue
+    seen.add(key)
+    for dep in pkgs[key][1]:
+        stack.append(dep)
+open(lock, 'w').write(header + ''.join('[[package]]' + pkgs[k][0] for k in order if k in seen))
+print(f'kernel workspace: {len(seen)} lock packages for {", ".join(members)}')
+PY
+}
+
 assemble_stage() {
 	local stage=$1
 	rm -rf "$stage"
@@ -928,6 +1104,9 @@ assemble_stage() {
 		xtask/Cargo.toml xtask/Cargo.lock xtask/src \
 		Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.toml ) \
 		| tar -x -C "$stage/sys/src/r9"
+	# Cargo resolves every workspace member even when excluded, so keep only
+	# the members this guest builds and prune its lock to match.
+	prune_kernel_workspace "$stage/sys/src/r9" x86_64
 	prepare_vendor "$stage/sys/src/r9/vendor-crates"
 
 	cat >> "$stage/sys/src/r9/.cargo/config.toml" <<'CFG'
@@ -1085,7 +1264,7 @@ write_build_rc_kernel() {
 	local file="$stage/amd64/selfhost-gate/build.rc"
 	cat >> "$file" <<'RC'
 cd /devtool/kws
-/devtool/amd64/bin/cargo -Zhost-config build --offline --locked --workspace --exclude xtask --exclude aarch64 --exclude riscv64 -q
+/devtool/amd64/bin/cargo -Zhost-config -Ztarget-applies-to-host build --offline --locked --workspace --exclude xtask --exclude aarch64 --exclude riscv64 -q
 ST=$status
 if(~ $ST '') echo P5-BUILD-kernel-OK
 if not { echo P5-BUILD-kernel-FAIL $ST; exit 1 }
@@ -1172,16 +1351,6 @@ CFG
 rustc = "/devtool/amd64/bin/rustc"
 target = "/sys/src/r9/lib/x86_64-unknown-none-elf.json"
 target-dir = "/tmp/kernel-target"
-
-[host.x86_64-unknown-r9]
-linker = "/devtool/amd64/bin/rust-lld"
-rustflags = [
-  "--sysroot", "/amd64/r9-sysroot",
-  "-C", "link-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld",
-  "-C", "link-arg=-zmax-page-size=4096",
-  "-C", "link-arg=-znoexecstack",
-  "-C", "codegen-units=1",
-]
 
 [target.x86_64-unknown-none-elf]
 linker = "/devtool/amd64/bin/rust-lld"

@@ -8,9 +8,8 @@
 #   1. stages the pinned rust-lang/rust source, its vendored crate closure
 #      and the r9 static libLLVM*.a archives + headers on the C2 stage copy;
 #   2. boots r9, proves Stage-1 LLVM compiles and runs rhello, compiles a
-#      real rustc compiler crate (rustc_graphviz) with the serial cranelift
-#      mitigation profile, and builds Stage-2 rustc (cargo workspace
-#      compiler/rustc, --features llvm) natively inside r9;
+#      real rustc compiler crate (rustc_graphviz), and builds Stage-2 rustc
+#      (cargo workspace compiler/rustc, --features llvm) natively inside r9;
 #   3. extracts Stage-2 rustc, runs r9-elfcheck --deny-warnings, verifies
 #      both static backends, boots it from DEV_ROOT, runs it to compile
 #      rhello and the x86_64 kernel, and compares Stage-1/Stage-2 rhello
@@ -19,7 +18,8 @@
 # Practical non-kernel mitigations attempted here (see the live blocker
 # notes in the C3 report):
 #   * one compiler build per boot, serial cargo (--jobs 1) and -smp 1;
-#   * cranelift backend for the bootstrap build, -Zthreads=1,
+#   * LLVM backend for the bootstrap build (after the SELF-06 kernel
+#     shared-segment/promotion/exec fixes), -Zthreads=1,
 #     -Zno-parallel-backend, -Ccodegen-units=1, -Cdebuginfo=0 and
 #     RUST_MIN_STACK=2097152 to keep rustc thread stacks/allocations small;
 #   * cargo -Zhost-config/-Ztarget-applies-to-host so host build scripts get
@@ -37,16 +37,10 @@
 #     relative opens work from package cwd; avoids open-fid walk failures);
 #   * host linker rust-lld (ordinary build scripts) versus target r9-link
 #     (LLVM entry/alloc/APEX layout for the Stage-2 rustc binary).
-# The known kernel blocker (no kernel edits are permitted): the LLVM
-# backend's shared-segment 2 MiB promotion leaves a stale 4 KiB mapping
-# record in an RFMEM holder, so the next std::thread rfork fails in
-# vm::map_to with EntryIsNotTable (far_el1 / va near the 4 GiB shared
-# arena), and accumulated leaked RFMEM thread processes later halt in the
-# framestore DataAbortSameEl.  The cranelift serial mitigation avoids the
-# LLVM hit for small builds but reaches the same kernel halt once several
-# real rustc crates compile (observed after proc-macro2/quote/unicode-ident
-# while starting syn), or stalls under cargo.  This gate fails closed and
-# prints the exact diagnostic when it is hit; it never fakes GREEN.
+# The SELF-06 kernel fixes resolve the shared-segment 2 MiB promotion stale
+# mapping, rfork mapping_log overlap, MAX_ATTACHED/exec staging caps and
+# wedgedbg false-fire blockers; this gate still fails closed on any kernel
+# fault or missing Stage-2 marker and never fakes GREEN.
 #
 # Everything is written under R9_GATE_OUT (default
 # target/gates/selfhost-p5/rustc-bootstrap-x64); the C2 persistent stage,
@@ -68,9 +62,9 @@
 #   R9_STAGE0_SRC_CACHE     pinned rust + llvm-project source cache
 #   R9_RUST_SRC             pinned rust-lang/rust checkout
 #   R9_RUST_VENDOR          optional prebuilt vendor directory for the Cargo.lock
-#   R9_FOSSIL_SIZE_MIB      default 3072; R9_FOSSIL_BUDGET_MIB default 384
-#   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 4096M)
-#   R9_BOOTSTRAP_TIMEOUT    expect timeout seconds (default 2400)
+#   R9_FOSSIL_SIZE_MIB      default 12288; R9_FOSSIL_INDEX_MIB default 32; R9_FOSSIL_BUDGET_MIB default 384
+#   R9_QEMU R9_ACCEL R9_SMP (default 1) R9_MEM (default 16384M)
+#   R9_BOOTSTRAP_TIMEOUT    expect timeout seconds (default 10800)
 #
 # usage: nix develop -c gates/selfhost/rustc-bootstrap-x64.sh
 # exit 0 on all-pass; 1 on a blocked/failed stage; 2 on setup.
@@ -395,6 +389,92 @@ PY
 	fi
 fi
 
+VENDOR_LIB_CACHE="$CACHE/vendor-lib"
+if [ ! -f "$VENDOR_LIB_CACHE/.complete" ]; then
+	echo "== caching build-std library vendor crates"
+	rm -rf "$VENDOR_LIB_CACHE"
+	mkdir -p "$VENDOR_LIB_CACHE"
+	python3 - "$R9_RUST_SRC/library/Cargo.lock" "$VENDOR_LIB_CACHE" "${CARGO_HOME:-$HOME/.cargo}/registry/src" "$(uname -s)" <<'PY'
+import glob, hashlib, json, os, re, shutil, subprocess, sys
+lock, out, regroot, uname = sys.argv[1:5]
+regroots = [p for p in sorted(glob.glob(os.path.join(regroot, '*'))) if os.path.isdir(p)]
+pkgs = []
+for block in open(lock).read().split('[[package]]')[1:]:
+    mn = re.search(r'^name = "([^"]+)"', block, re.M)
+    mv = re.search(r'^version = "([^"]+)"', block, re.M)
+    src = re.search(r'^source = "([^"]+)"', block, re.M)
+    ck = re.search(r'^checksum = "([^"]+)"', block, re.M)
+    if mn and mv and src and ck:
+        pkgs.append((mn.group(1), mv.group(1), ck.group(1)))
+for n, v, ck in pkgs:
+    dn = f'{n}-{v}'
+    dst = os.path.join(out, dn)
+    src = None
+    for root in regroots:
+        cand = os.path.join(root, dn)
+        if os.path.isdir(cand):
+            src = cand
+            break
+    if src is None:
+        raise SystemExit(f'build-std vendor missing {dn} in host cargo registry')
+    if uname == 'Darwin':
+        subprocess.run(['/bin/cp', '-cR', src, dst], check=True)
+    else:
+        shutil.copytree(src, dst, symlinks=True)
+    files = {}
+    for dp, _, fns in os.walk(dst):
+        for fn in fns:
+            if fn == '.cargo-checksum.json':
+                continue
+            p = os.path.join(dp, fn)
+            rel = os.path.relpath(p, dst).replace(os.sep, '/')
+            files[rel] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+    open(os.path.join(dst, '.cargo-checksum.json'), 'w').write(
+        json.dumps({'files': files, 'package': ck}))
+print(f'build-std library vendor cache: {len(pkgs)} crates')
+PY
+	touch "$VENDOR_LIB_CACHE/.complete"
+fi
+echo "== staging build-std library vendor crates"
+python3 - "$VENDOR_LIB_CACHE" "$BST/library-vendor" "$STAGE/sys/src/r9/vendor-crates" "$(uname -s)" <<'PY'
+import os, shutil, subprocess, sys, tomllib
+cache, out, kernel_vendor, uname = sys.argv[1:5]
+have = set()
+for d in sorted(os.listdir(kernel_vendor)):
+    p = os.path.join(kernel_vendor, d, 'Cargo.toml')
+    if not os.path.isfile(p):
+        continue
+    try:
+        pkg = tomllib.loads(open(p).read()).get('package', {})
+    except Exception:
+        continue
+    if pkg.get('name') and pkg.get('version'):
+        have.add((pkg['name'], pkg['version']))
+shutil.rmtree(out, ignore_errors=True)
+os.makedirs(out)
+copied = skipped = 0
+for name in sorted(os.listdir(cache)):
+    src = os.path.join(cache, name)
+    if not os.path.isdir(src):
+        continue
+    try:
+        pkg = tomllib.loads(open(os.path.join(src, 'Cargo.toml')).read()).get('package', {})
+    except Exception:
+        continue
+    key = (pkg.get('name'), pkg.get('version'))
+    if key in have:
+        skipped += 1
+        continue
+    dst = os.path.join(out, name)
+    if uname == 'Darwin':
+        subprocess.run(['/bin/cp', '-cR', src, dst], check=True)
+    else:
+        shutil.copytree(src, dst, symlinks=True)
+    copied += 1
+print(f'build-std library vendor staged: copied={copied} skipped={skipped}')
+PY
+printf '\nbind -a /sys/src/r9/rustc-bootstrap/library-vendor /devtool/vendor-crates\n' >> "$STAGE/lib/namespace"
+
 echo "== building slim rust workspace Cargo.lock (host cargo, offline)"
 SLIM_HOST_HOME="$WORK/host-cargo-home"
 mkdir -p "$SLIM_HOST_HOME"
@@ -536,6 +616,13 @@ open(os.path.join(bst, 'crate-pkg.map'), 'w').write('\n'.join(sorted(lines)) + '
 print(f'crate-pkg.map entries={len(lines)}')
 CRATEMAP
 cp "$SELF_DIR/rustc-bootstrap-precreate.rs" "$BST/precreate.rs"
+cp "$SELF_DIR/rustc-bootstrap-ar.rs" "$BST/ar.rs"
+cp "$SELF_DIR/rustc-bootstrap-link.rs" "$BST/link.rs"
+cp "$SELF_DIR/rustc-bootstrap-cargo-run.rs" "$BST/cargo-run.rs"
+LLVM_WRAPPER_A=$(find "$R9_STAGE0_TARGET_DIR/stage0-rustc-llvm" -path '*/stage1-rustc/x86_64-unknown-r9/release/build/rustc_llvm-*/out/libllvm-wrapper.a' -print -quit 2>/dev/null || true)
+[ -f "$LLVM_WRAPPER_A" ] || err "Stage-1 llvm-wrapper archive missing under $R9_STAGE0_TARGET_DIR/stage0-rustc-llvm (needed for Stage-2 rustc_llvm)"
+cp "$LLVM_WRAPPER_A" "$BST/bin/libllvm-wrapper.a"
+chmod 0644 "$BST/bin/libllvm-wrapper.a"
 
 echo "== staging libLLVM*.a, LLVM headers and clang resource headers"
 copy_tree "$R9_LLVM_CLANG_OUT/lib" "$STAGE/sys/lib/llvm/lib"
@@ -602,9 +689,13 @@ cat > "$BST/bin/r9-link" <<'RC'
 if(~ $1 --version) { /devtool/amd64/bin/rust-lld $*; exit }
 if(~ $1 -v) { /devtool/amd64/bin/rust-lld $*; exit }
 if(~ $1 --help) { /devtool/amd64/bin/rust-lld $*; exit }
-/devtool/amd64/bin/rust-lld $* /sys/src/r9/rustc-bootstrap/bin/r9-llvm-entry.o /sys/src/r9/rustc-bootstrap/bin/r9-llvm-alloc.o -T/sys/src/r9/rustc-bootstrap/bin/r9-llvm-rustc.ld '-z' 'max-page-size=4096' '-z' 'noexecstack' '--build-id=none' --gc-sections --start-group /sys/lib/apex/lib/libapex.a /sys/lib/apex/lib/libc++.a /sys/lib/apex/lib/libc++abi.a /sys/lib/apex/lib/libclang_rt.builtins.a --end-group
+/tmp/r9-bootstrap-link /devtool/amd64/bin/rust-lld $* /sys/src/r9/rustc-bootstrap/bin/r9-llvm-entry.o /sys/src/r9/rustc-bootstrap/bin/r9-llvm-alloc.o -T/sys/src/r9/rustc-bootstrap/bin/r9-llvm-rustc.ld '-z' 'max-page-size=4096' '-z' 'noexecstack' '--build-id=none' --gc-sections --start-group /sys/lib/apex/lib/libapex.a /sys/lib/apex/lib/libc++.a /sys/lib/apex/lib/libc++abi.a /sys/lib/apex/lib/libclang_rt.builtins.a --end-group
 RC
-chmod 0755 "$BST/bin/llvm-config" "$BST/bin/r9-clang" "$BST/bin/r9-clang++" "$BST/bin/r9-link"
+cat > "$BST/bin/r9-host-link" <<'RC'
+#!/bin/rc
+/tmp/r9-bootstrap-link /devtool/amd64/bin/rust-lld $*
+RC
+chmod 0755 "$BST/bin/llvm-config" "$BST/bin/r9-clang" "$BST/bin/r9-clang++" "$BST/bin/r9-link" "$BST/bin/r9-host-link"
 
 cat > "$BST/cargo-config.toml" <<'EOF'
 [source.crates-io]
@@ -624,13 +715,13 @@ rustflags = [
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
   "-C", "debuginfo=0",
-  "-Z", "codegen-backend=cranelift",
+  "-Z", "codegen-backend=llvm",
   "-Z", "threads=1",
   "-Z", "no-parallel-backend",
 ]
 
 [host.x86_64-unknown-r9]
-linker = "/devtool/amd64/bin/rust-lld"
+linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
 rustflags = [
   "--sysroot", "/amd64/r9-sysroot",
   "-C", "link-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld",
@@ -638,7 +729,7 @@ rustflags = [
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
   "-C", "debuginfo=0",
-  "-Z", "codegen-backend=cranelift",
+  "-Z", "codegen-backend=llvm",
   "-Z", "threads=1",
   "-Z", "no-parallel-backend",
 ]
@@ -647,12 +738,11 @@ rustflags = [
 linker = "/sys/src/r9/rustc-bootstrap/bin/r9-link"
 rustflags = [
   "--sysroot", "/amd64/r9-sysroot",
-  "-C", "link-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld",
   "-C", "link-arg=-zmax-page-size=4096",
   "-C", "link-arg=-znoexecstack",
   "-C", "codegen-units=1",
   "-C", "debuginfo=0",
-  "-Z", "codegen-backend=cranelift",
+  "-Z", "codegen-backend=llvm",
   "-Z", "threads=1",
   "-Z", "no-parallel-backend",
 ]
@@ -678,6 +768,8 @@ CARGO_INCREMENTAL=0
 RUST_MIN_STACK=2097152
 RUSTC_WRAPPER=/devtool/amd64/bin/cargo
 R9_CARGO_RUSTC_WRAPPER=1
+AR=/tmp/r9-bootstrap-ar
+AR_x86_64_unknown_r9=/tmp/r9-bootstrap-ar
 PATH=/devtool/amd64/bin:/amd64/bin:/amd64/r9-sysroot/bin:/sys/src/r9/rustc-bootstrap/bin:/bin
 CC=/sys/src/r9/rustc-bootstrap/bin/r9-clang
 CXX=/sys/src/r9/rustc-bootstrap/bin/r9-clang++
@@ -688,8 +780,11 @@ LLVM_RUSTLLVM=1
 REAL_LIBRARY_PATH_VAR=LD_LIBRARY_PATH
 CFG_RELEASE=1.95.0-nightly
 CFG_RELEASE_CHANNEL=nightly
-CFG_VERSION='rustc 1.95.0-nightly (842bd5be2 2026-01-29)'
+CFG_VERSION='1.95.0-nightly (842bd5be2 2026-01-29)'
+CFG_COMPILER_HOST_TRIPLE=x86_64-unknown-r9
+CFG_COMPILER_BUILD_TRIPLE=x86_64-unknown-r9
 CFG_DEFAULT_CODEGEN_BACKEND=llvm
+RUSTC_INSTALL_BINDIR=bin
 CFG_LIBDIR_RELATIVE=lib
 CFG_VER_DATE=2026-01-29
 CFG_VER_HASH=842bd5be2
@@ -716,6 +811,14 @@ if(! test -f /tmp/rustc-bootstrap-leaf-target/x86_64-unknown-r9/debug/librustc_g
 echo R9-BOOTSTRAP-GRAPHVIZ-OK
 echo R9-BOOTSTRAP-STAGE2-START
 cd /devtool/uws/rustc-bootstrap/rust
+/devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-ar /sys/src/r9/rustc-bootstrap/ar.rs
+ST=$status
+echo R9-BOOTSTRAP-AR-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL ar-build $ST; exit 1 }
+/devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-link /sys/src/r9/rustc-bootstrap/link.rs
+ST=$status
+echo R9-BOOTSTRAP-LINK-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL link-build $ST; exit 1 }
 /devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-precreate /sys/src/r9/rustc-bootstrap/precreate.rs
 ST=$status
 echo R9-BOOTSTRAP-PRECREATE-BUILD $ST
@@ -724,7 +827,11 @@ if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL precreate-build $ST; exit 1 }
 ST=$status
 echo R9-BOOTSTRAP-PRECREATE-RUN $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL precreate-run $ST; exit 1 }
-/devtool/amd64/bin/cargo -Zhost-config -Ztarget-applies-to-host build --offline --locked --jobs 1 --manifest-path compiler/rustc/Cargo.toml --features llvm
+/devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-cargo-run /sys/src/r9/rustc-bootstrap/cargo-run.rs
+ST=$status
+echo R9-BOOTSTRAP-CARGO-RUN-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL cargo-run-build $ST; exit 1 }
+/tmp/r9-bootstrap-cargo-run /tmp/r9-bootstrap-cargo.log /devtool/amd64/bin/cargo -Zhost-config -Ztarget-applies-to-host build --offline --locked --jobs 1 --manifest-path compiler/rustc/Cargo.toml --features llvm
 ST=$status
 echo R9-BOOTSTRAP-STAGE2-RC $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL stage2-build $ST; exit 1 }
@@ -750,11 +857,24 @@ CARGO_HOME=/tmp/cargo-home
 CARGO_NET_OFFLINE=true
 RUSTC_BOOTSTRAP=1
 CARGO_INCREMENTAL=0
-RUST_MIN_STACK=2097152
-RUSTC_WRAPPER=/devtool/amd64/bin/cargo
-R9_CARGO_RUSTC_WRAPPER=1
+RUST_MIN_STACK=16777216
+AR=/tmp/r9-bootstrap-ar
+AR_x86_64_unknown_r9=/tmp/r9-bootstrap-ar
 PATH=/devtool/amd64/bin:/amd64/bin:/amd64/r9-sysroot/bin:/sys/src/r9/rustc-bootstrap/bin:/bin
+__CARGO_TESTS_ONLY_SRC_ROOT=/devtool/uws/rustc-bootstrap/rust/library
 mkdir -p /tmp/cargo-home /tmp/kernel-target /rustc-bootstrap-built/bin
+/devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-ar /sys/src/r9/rustc-bootstrap/ar.rs
+ST=$status
+echo R9-BOOTSTRAP-BOOT2-AR-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL boot2-ar-build $ST; exit 1 }
+/devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-link /sys/src/r9/rustc-bootstrap/link.rs
+ST=$status
+echo R9-BOOTSTRAP-BOOT2-LINK-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL boot2-link-build $ST; exit 1 }
+/devtool/amd64/bin/rustc '--edition=2021' --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/r9-bootstrap-cargo-run /sys/src/r9/rustc-bootstrap/cargo-run.rs
+ST=$status
+echo R9-BOOTSTRAP-BOOT2-CARGO-RUN-BUILD $ST
+if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL boot2-cargo-run-build $ST; exit 1 }
 echo R9-BOOTSTRAP-STAGE2-VERIFY-START
 /devtool/amd64/bin/rustc --target x86_64-unknown-r9 --sysroot /amd64/r9-sysroot '-Zcodegen-backend=llvm' '-Copt-level=0' '-Cdebuginfo=0' '-Clinker=/devtool/amd64/bin/rust-lld' '-Clink-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-Clink-arg=-zmax-page-size=4096' '-Clink-arg=-znoexecstack' -o /tmp/rhello-s1 /sys/src/r9/rustc-bootstrap/rhello.rs
 ST=$status
@@ -771,14 +891,14 @@ ST=$status
 echo R9-BOOTSTRAP-STAGE2-HELLO-RUN $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL stage2-hello-run $ST; exit 1 }
 echo R9-BOOTSTRAP-STAGE2-HELLO-OK
-H1=`{/amd64/bin/hsha1sum /tmp/rhello-s1}
-H2=`{/amd64/bin/hsha1sum /tmp/rhello-s2}
+H1=`{/amd64/bin/cat /tmp/rhello-s1 | /amd64/bin/hsha1sum}
+H2=`{/amd64/bin/cat /tmp/rhello-s2 | /amd64/bin/hsha1sum}
 echo R9-BOOTSTRAP-SHA1-S1 $H1
 echo R9-BOOTSTRAP-SHA1-S2 $H2
 if(~ $H1 $H2) { echo R9-BOOTSTRAP-HELLO-REPRO-OK }
 if not { echo R9-BOOTSTRAP-HELLO-REPRO-DIFF }
 cd /devtool/kws
-/devtool/amd64/bin/cargo --config 'build.rustc="/devtool/amd64/bin/rustc-stage2"' build --offline --locked --workspace --exclude xtask --exclude x86_64 --exclude riscv64 -q
+/tmp/r9-bootstrap-cargo-run /tmp/r9-bootstrap-cargo2.log /devtool/amd64/bin/cargo -Zhost-config -Ztarget-applies-to-host --config 'target-applies-to-host=false' --config 'build.rustc="/devtool/amd64/bin/rustc-stage2-host"' build --offline --locked --jobs 1 --workspace --exclude xtask --exclude x86_64 --exclude riscv64 '-Zbuild-std=core,alloc'
 ST=$status
 echo R9-BOOTSTRAP-STAGE2-KERNEL $ST
 if(! ~ $ST '') { echo R9-BOOTSTRAP-FAIL stage2-kernel $ST; exit 1 }
@@ -847,7 +967,7 @@ strip_symlinks "$STAGE/sys/lib/llvm"
 strip_symlinks "$STAGE/sys/lib/clang-resource"
 
 # Pack the persistent bootstrap image.
-R9_FOSSIL_SIZE_MIB="${R9_FOSSIL_SIZE_MIB:-4096}"
+R9_FOSSIL_SIZE_MIB="${R9_FOSSIL_SIZE_MIB:-12288}"
 R9_FOSSIL_INDEX_MIB="${R9_FOSSIL_INDEX_MIB:-32}"
 R9_FOSSIL_BUDGET_MIB="${R9_FOSSIL_BUDGET_MIB:-384}"
 echo "== packing persistent Fossil image ($R9_FOSSIL_SIZE_MIB MiB)"
@@ -878,8 +998,8 @@ case "$R9_ACCEL" in
 	*) err "R9_ACCEL=$R9_ACCEL: want auto|kvm|hvf|tcg" ;;
 esac
 R9_SMP="${R9_SMP:-1}"
-R9_MEM="${R9_MEM:-4096M}"
-R9_BOOTSTRAP_TIMEOUT="${R9_BOOTSTRAP_TIMEOUT:-2400}"
+R9_MEM="${R9_MEM:-16384M}"
+R9_BOOTSTRAP_TIMEOUT="${R9_BOOTSTRAP_TIMEOUT:-10800}"
 R9_KERNEL="${R9_KERNEL:-$ROOT/target/x86_64-unknown-none-elf/debug/x86_64}"
 [ -f "$R9_KERNEL" ] || err "baseline x86_64 kernel ELF missing at $R9_KERNEL"
 
@@ -904,6 +1024,14 @@ make_initrd() {
 	install -m 0755 "$rustc_bin" "$root/devtool/amd64/bin/rustc"
 	if [ -n "$stage2_bin" ]; then
 		install -m 0755 "$stage2_bin" "$root/devtool/amd64/bin/rustc-stage2"
+		cat > "$root/devtool/amd64/bin/rustc-stage2-host" <<'RC'
+#!/bin/rc
+for(i in $*) {
+	if(~ $i '--target') { exec /devtool/amd64/bin/rustc-stage2 $* }
+}
+exec /devtool/amd64/bin/rustc-stage2 '--sysroot' '/amd64/r9-sysroot' '-C' 'link-arg=-T/amd64/r9-sysroot/lib/rustlib/x86_64-unknown-r9/x86_64-r9-user.ld' '-C' 'link-arg=-zmax-page-size=4096' '-C' 'link-arg=-znoexecstack' '-C' 'codegen-units=1' '-C' 'debuginfo=0' '-Z' 'codegen-backend=llvm' $*
+RC
+		chmod 0755 "$root/devtool/amd64/bin/rustc-stage2-host"
 	fi
 	install -m 0755 "$R9_RUST_LLD" "$root/devtool/amd64/bin/rust-lld"
 	install -m 0755 "$R9_CARGO_BIN" "$root/devtool/amd64/bin/cargo"
@@ -951,13 +1079,25 @@ for ch in sorted(os.listdir(chunks)):
 PYM
 	cp "$BST/cargo-config.toml" "$root/devtool/.cargo/config.toml"
 	cat > "$root/devtool/kws/.cargo/config.toml" <<'CFG'
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/devtool/vendor-crates"
+
 [build]
 rustc = "/devtool/amd64/bin/rustc"
 target = "/sys/src/r9/lib/x86_64-unknown-none-elf.json"
 target-dir = "/tmp/kernel-target"
 
+[host.x86_64-unknown-r9]
+linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
+
+[target.x86_64-unknown-r9]
+linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
+
 [target.x86_64-unknown-none-elf]
-linker = "/devtool/amd64/bin/rust-lld"
+linker = "/sys/src/r9/rustc-bootstrap/bin/r9-host-link"
 rustflags = [
   "--cfg", "platform=\"q35\"",
   "--cfg", "dev_exec",
@@ -969,8 +1109,9 @@ rustflags = [
   "--cfg", "dev_sd",
   "--sysroot", "/amd64/r9-sysroot",
   "-C", "link-args=-T/sys/src/r9/selfhost/kernel-x64.ld",
-  "-C", "codegen-units=1",
+  "-C", "codegen-units=2",
   "-C", "debuginfo=0",
+  "-Z", "codegen-backend=llvm",
 ]
 CFG
 	"$R9_MKPAQFS" -b 65535 -o "$out" "$root"
@@ -1013,7 +1154,6 @@ fi
 echo "== extracting Stage-2 rustc from boot1 Fossil image"
 "$HELPER" extract "$WORK/fossil.img" "$WORK/isect.img" "$ART" \
 	"rustc-bootstrap-built/bin/rustc" rustc-stage2 \
-	"rustc-bootstrap-built/kernel-x64-s2.elf" kernel-x64-s2.elf \
 	>"$LOG/fossil-extract.log" 2>&1 \
 	|| { cat "$LOG/fossil-extract.log" >&2; err "extracting Stage-2 rustc from Fossil image failed"; }
 cat "$LOG/fossil-extract.log"

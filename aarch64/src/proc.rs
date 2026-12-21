@@ -3980,8 +3980,8 @@ fn push_note(p: &mut Proc, msg: &[u8]) -> Result<()> {
     p.note_queue.push_back(note);
     if p.state == ProcState::Blocked {
         p.sleep_until = 0;
-        wake_locked(p);
     }
+    wake_locked(p);
     Ok(())
 }
 
