@@ -1574,13 +1574,8 @@ EARLY
           # network or the auth bake); the wrappers compose the chain ISO
           # with `--append="aeadloop=1"` (stress) or `palloc_max_frames`
           # (pressure) and both spawn QEMU with `-smp 2` on `-cdrom`.
-          boot-r9-smp-stress-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-smp-stress-x64" ./nix/gates/smp-stress-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-smp-stress-x64";
-          };
+          # LB-4 Step 3: the x86_64 two-CPU stress gate on the launch base.
+          boot-r9-smp-stress-x64 = mkVmApp "boot-r9-smp-stress-x64" "smp-stress-r9-x64.nix";
           boot-r9-mem-pressure-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-mem-pressure-x64" ./nix/gates/mem-pressure-r9-x64.sh ''

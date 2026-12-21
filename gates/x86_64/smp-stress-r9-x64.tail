@@ -1,0 +1,96 @@
+# gates/x86_64/smp-stress-r9-x64.tail — the smp-stress-r9-x64 series' tail:
+# the retired smp-stress.expect's interactive #M legs and whole-capture
+# checks.  The prelude does the boot stages; the boot markers it consumes
+# before ready are checked in order in tail_capture.
+
+fail_on {WATCHDOG:|panic|lock rank|unresolvable fault}
+
+set smp_bad {WATCHDOG:|panic|lock rank|unresolvable fault}
+
+proc smp_stage {name re} {
+	global smp_bad expect_out timeout
+	expect {
+		-re $smp_bad {
+			puts stderr "smp-stress-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault) — aborting"
+			fail $name "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault)"
+		}
+		-re $re { puts stderr "smp-stress-r9-x64: stage ok — $name" }
+		timeout { fail $name "TIMEOUT at stage: $name" }
+		eof { fail $name "qemu exited (EOF) at stage: $name" }
+	}
+}
+
+proc strip_echoed_line {capture} {
+	set nl [string first "\n" $capture]
+	if {$nl < 0} { return $capture }
+	string range $capture [expr {$nl + 1}] end
+}
+
+proc tail_main {boot} {
+	global expect_out plan timeout
+	match_max 262144
+	set timeout $plan(stageTimeout)
+
+	smp_stage prompt {% }
+
+	send "ls '#M'\r"
+	smp_stage ls-prompt {% }
+	set lsout [strip_echoed_line $expect_out(buffer)]
+	foreach i {0 1 2 3 4 5 6 7} {
+		if {![regexp "\\mdata$i\\M" $lsout]} {
+			fail ls-M "ls '#M' missing 'data$i' (the loopback root did not enumerate the data files)"
+		}
+	}
+	puts stderr "smp-stress-r9-x64: stage ok — ls '#M' (data0..data7 present)"
+
+	send "for(i in 0 1 2 3 4 5 6 7) { cat '#M/data'\$i | wc -c }\r"
+	smp_stage read-prompt {% }
+	set rb [strip_echoed_line $expect_out(buffer)]
+	set hits [regexp -all {4096} $rb]
+	if {$hits < 8} {
+		fail read-pass "read pass returned $hits/8 files of 4096 bytes (the aead read path is broken)"
+	}
+	puts stderr "smp-stress-r9-x64: stage ok — read pass (8 files x 4096 authenticated bytes)"
+
+	send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { for(i in 0 1 2 3 4 5 6 7) { cat '#M/data'\$i | wc -c } } } &\r"
+	smp_stage workerA-prompt {% }
+	send "a=\$apid\r"
+	smp_stage workerA-pid-prompt {% }
+	send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { for(i in 0 1 2 3 4 5 6 7) { cat '#M/data'\$i | wc -c } } } &\r"
+	smp_stage workerB-prompt {% }
+	send "b=\$apid\r"
+	smp_stage workerB-pid-prompt {% }
+	send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { /bin/echo churn; /bin/ls /bin; /bin/cat /lib/namespace } } &\r"
+	smp_stage churn-prompt {% }
+	send "c=\$apid\r"
+	smp_stage churn-pid-prompt {% }
+
+	send "wait \$a; wait \$b; wait \$c; echo SMP_STRESS_OK\r"
+	smp_stage stress-echoed   {SMP_STRESS_OK}
+	smp_stage stress-response {SMP_STRESS_OK}
+	smp_stage stress-prompt   {% }
+}
+
+proc tail_capture {whole boot} {
+	set pos 0
+	foreach {name re} {
+		fpu-format {fpu: format=(fxsave|xsave|xsaveopt) avx2=(on|off)}
+		setops {setops: simd=(avx2|scalar) selftest=ok}
+		aeadloop {aeadloop: active device=#M dialect=9P2000\.aead}
+		smp-online {smp: cpu 1 online}
+		smp-shootdown {smp: tlb shootdown ok}
+	} {
+		if {![regexp -start $pos -indices $re $whole idx]} {
+			fail $name "missing (or out of order) boot marker: $re"
+		}
+		set pos [expr {[lindex $idx 1] + 1}]
+		puts stderr "smp-stress-r9-x64: stage ok — $name"
+	}
+	foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault"} {
+		if {[string first $bad $whole] >= 0} {
+			fail whole-capture "FAILED — forbidden marker '$bad' in the capture"
+		}
+	}
+	puts stderr "smp-stress-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault in the capture"
+	puts stderr "smp-stress-r9-x64: ALL STAGES PASS — boot (fpu/setops/aeadloop/smp), #M enumeration, 8x4096 read pass, concurrent read/clunk + exec-churn stress across 2 CPUs, SMP_STRESS_OK, no deadlock/panic/rank fault"
+}
