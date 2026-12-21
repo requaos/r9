@@ -70,6 +70,7 @@ pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &["boot-r9-smoke-x64"];
 pub const FULL_APPS_AARCH64_NO_SCRIPT: &[&str] = &[
     "boot-r9-smoke",
     "boot-r9-net-smoke",
+    "boot-r9-tier1",
     "boot-r9-cpu",
     "boot-r9-smp-stress",
 ];
