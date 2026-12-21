@@ -107,11 +107,12 @@ proc tail_capture {whole boot} {
 		"r9-system: ready gen-0001" \
 		"r9-hook system.activationScripts/desktop-services ok" \
 		"r9-sup: OK gen=gen-0001 kept=0 stopped=0 reloaded=0 started=6" \
-		"A2-SUP-CTL=present" \
 		"gpu: boot check PASS" \
 		"audio: boot check PASS"] {
 		need_line $lines $marker
 	}
+	# rc's line editor leaves its cursor escape before the first output line.
+	need_match $lines {A2-SUP-CTL=present$} "A2-SUP-CTL=present"
 	need_match $lines {^virtio-gpu: 2D scanout 1024x768 bound} "virtio-gpu: 2D scanout 1024x768 bound"
 	need_match $lines {^virtio-input: keyboard } "virtio-input: keyboard"
 	need_match $lines {^virtio-input: tablet } "virtio-input: tablet"
