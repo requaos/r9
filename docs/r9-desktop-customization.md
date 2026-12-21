@@ -259,7 +259,7 @@ The generation pins only the path. Point wallpapers at immutable files so that r
 
 | Kernel feature | Provides | On an older kernel |
 |---|---|---|
-| **B1** `/dev/draw/mousex` (54-byte records with a modifier byte and sequence number). arm64 virtio-input only. | Modifier-aware bindings | `rio` falls back to `/dev/mouse`. Modifier entries are ignored, and `rio: modifier mouse bindings ignored: pointer source reports no modifiers` is logged once. Bindings without modifiers still work. |
+| **B1** `/dev/draw/mousex` (54-byte records with a modifier byte and sequence number). `virtdesktop` (arm64) and `q35desktop` (x86_64) virtio-input. | Modifier-aware bindings | `rio` falls back to `/dev/mouse`. Modifier entries are ignored, and `rio: modifier mouse bindings ignored: pointer source reports no modifiers` is logged once. Bindings without modifiers still work. |
 | **B1** `REL_WHEEL` decoding (wheel pulses 8/16 on both mouse streams) | The wheel | No wheel events. |
 | **B2** `composite on` plus `/dev/draw/<cid>/damage` | Correct stacking of GUI windows under shells, menus and shadows; GUI opacity; redraw on GUI damage | One `rio: degraded GUI effects (<why>): named windows keep legacy presentation` line. GUI windows are drawn opaque and can paint over windows and menus above them. Shell effects still work. |
 
@@ -298,17 +298,17 @@ Config source selection: `rio -c PATH` > `R9_RIO_CONFIG` > `/cfg/r9/current` > b
 | `rio: degraded GUI effects (…)` / `rio: modifier mouse bindings ignored…` | The kernel lacks B2 / B1 (§9). |
 | Change not visible after `switch` | Wait at least 1 s and release all buttons; the swap is deferred during a gesture or while a menu is open. Check whether `rio` was started with a pinned `-c`/`R9_RIO_CONFIG`. For launch or enable changes, log in again. |
 | Performance check | `R9_RIO_STATS=1` makes `rio` log `rio: stats PerfCounters { frames, wallpaper_decodes, wallpaper_rescales, shadow_builds, scratch_allocs, blends, full_uploads, partial_uploads, upload_pixels, gui_draws, cursor_moves, damage_polls }` deltas whenever frames or cursor moves change. An unchanged redraw should show no decodes, rescales or shadow builds. |
-| Live evidence | `R9_KERNEL_PKG=<kernel-virt-desktop-release> bash nix/gates/desktop-evidence.sh` inside `nix develop` (without `R9_KERNEL_PKG` the script runs `nix build`). It boots the evidence image at 1024×768 and 1920×1080, drives `r9ev` and QMP input, and writes `target/gates/desktop-evidence/<utc>-<rev>/`. It records observations and never declares a pass. `R9_EVIDENCE_DISPLAY=none` is refused. |
+| Live evidence | `bash nix/gates/desktop-root-evidence.sh` inside `nix develop` composes each boot through `r9-vm --print` from `gates/nix/desktop-a64.nix` at 1024×768 and 1920×1080, drives `r9ev` and QMP input over the persistent Fossil root, and writes `target/gates/t8-6/root-evidence/<utc>-<rev>/`. On x86_64 Linux/KVM, `nix run .#boot-r9-desktop` (`gates/nix/desktop-x64.nix`) drives the GTK GL window under Xvfb. `R9_EVIDENCE_DISPLAY=none` is refused. |
 
 ## 12. Known limitations
 
 * **Evaluator subset.** The Rust evaluator supports `lib.mkDefault`, `mkForce`, `mkOverride`, `mkIf`, `mkMerge`, `optional` and `optionals`. It does **not** support `mkBefore`, `mkAfter` or `mkOrder`, floats or impure builtins. List definitions concatenate with imports first, then in definition order.
 * **acme page scroll.** The `acme` binary serves stdio and has no GPUI main loop, so its GPUI wheel and page-scroll path is exercised only in adapter tests, not in production.
 * **Transparent GUI pixels.** `windowOpacity` is the supported way to make a window translucent. Alpha below 255 inside a GUI client's own image is not a supported effect, and the compositor tests cover only opaque client images.
-* **Old kernels.** Without B2, GUI clients ignore Z-order and opacity. Without B1 there is no wheel and no modifier bindings. x86_64 q35 has no virtio-input device, so it never produces `mousex` events or wheel pulses.
+* **Old kernels.** Without B2, GUI clients ignore Z-order and opacity. Without B1 there is no wheel and no modifier bindings. Both desktop kernel profiles (`virtdesktop` on aarch64 and `q35desktop` on x86_64 since T5) wire virtio-input (`keyboard`, `tablet`, `/dev/draw/mousex`, and wheel pulses); non-desktop shell profiles omit virtio-input.
 * **Ordering limit (B1).** Modifiers are sampled when the device is polled. If a whole Ctrl press, click and release is already queued before the tablet is sampled, the original order cannot be recovered. The tick-driven pump makes this unlikely, not impossible.
 * **GPUI effects.** No r9-gpui presenter supports shadows, alpha or wallpaper textures yet, so these effects appear only through the native compositor. GPU-bound `#G` surfaces are always opaque and are outside B2's Z-order management.
-* **Fonts.** Only fixed-pitch, uncompressed Plan 9 bitmap faces are supported, with no scalable or TTF fonts. `family` must be `mono`.
+* **Fonts.** Native Plan 9 bitmap faces (`source = "plan9"`) and Phase 20 TTF/OTF faces (`source = "ttf"` via `fontdue`, with store-delivered `r9-fonts` and `r9-nerd-fonts`) are supported. `family` must be `mono`.
 * **Pointer parsing.** `r9-rebuild` reads `current` more loosely than `rio`. A hand-edited pointer that `r9-rebuild` accepts can still be rejected by `rio`, which then keeps the last good configuration.
 * **B2 details.** Unpublishing cuts child links only when no other alias publishes the same image. The existing shared `pending_flush` race and the `refresh` offset bug in devdraw are not fixed by B2.
 * **Rounding.** `guitools` `Rgba::over` truncates rather than rounds, so blended pixels can differ by one unit from an exact rounded result.

@@ -1,6 +1,6 @@
 # Declarative desktop and `rio` customization
 
-**Status:** implemented on `feat/declarative-desktop` (A, B1, B2, C, D integrated; B1/B2 diffs owner-approved). Independent review and live/performance gate evidence are still open; see [implementation status](#9-implementation-status) and the [operator guide](r9-desktop-customization.md). **Release target:** the native arm64 desktop, with both Nix evaluators and host-side consumers tested on both architecture profiles.
+**Status:** implemented and converged on both architectures (`aarch64` `virtdesktop` and `x86_64` `q35desktop`; B1/B2 diffs owner-approved; see [implementation status](#9-implementation-status), the [operator guide](r9-desktop-customization.md), and [desktop convergence plan](r9-desktop-convergence-plan.md)). **Release target:** both architectures (`aarch64` and `x86_64`) booting the shared declarative desktop (`gates/nix/desktop.nix`) from a Fossil root through `r9-vm` / `boot-r9-desktop`, with 2D scanout and Venus GL/3D on `virtio-gpu-gl-pci` (widened per Phase 14 D-03/D-09/S-C), and both Nix evaluators and host-side consumers tested on both architecture profiles.
 
 **Decision:** compile one versioned desktop file, resolve one immutable style/input snapshot in `rio`, and translate physical input exactly once, before window routing. Keep classic native pixels, immediate three-button input and one line per detent as defaults. Two kernel decisions are independent: **B1** supplies modifiers and wheel detents; **B2** gives the compositor control over named GUI images. Neither adds a syscall.
 
@@ -223,4 +223,4 @@ The design above is unchanged. This table records how it landed (first-parent me
 | E1–E3 integration, wsys, evidence venue | `f1ece22d`, `73b8691c`, `a8d6d249`, `e628bdf7`, `f66d8576`, `77977c1a` | Z-ordered damage-driven presentation; `R9_RIO_STATS=1` counters; opt-in `nix/gates/desktop-evidence.sh`. |
 | `input.scroll.wheel.enable` (contract amendment 2026-12-17) | `feat/scroll-wheel-option` | Optional key, omitted when `true`; rio's mapper drops detents from both sources. Evidence: `R9_EVIDENCE_NO_WHEEL=1` (`wheelstrip` over `/dev/mouse`) and the default run's wheel-off generation step. |
 
-Open: E4 independent review; live evidence run and performance-gate numbers (§7) not yet recorded in `.planning/desktop-milestone/TRACKER.md`; known limitations listed in the operator guide §12.
+Live Contract 6 evidence on the launch-base Fossil root (`nix/gates/desktop-root-evidence.sh`, `gates/nix/desktop-a64.nix`, `gates/nix/desktop-x64.nix`) is recorded in [`docs/r9-desktop-convergence-plan.md`](r9-desktop-convergence-plan.md) §9.2–§9.5. Open: E4 independent review and performance-gate benchmark numbers (§7); known limitations are listed in the operator guide §12.

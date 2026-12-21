@@ -32,13 +32,13 @@ nix run .#boot-r9-smoke
 
 The smoke test boots an ARM64 `virt` guest, runs commands in `rc`, creates and reaps 640 processes, then checks that `init` restarts the shell. Look for `smoke-r9: ALL STAGES PASS`. The default serial log is `target/gates/smoke-r9/smoke-r9.log`. To force software emulation, run `R9_ACCEL=tcg nix run .#boot-r9-smoke`.
 
-For an interactive ARM64 desktop on Apple silicon, run:
+For the declarative desktop on either architecture (`aarch64` or `x86_64-linux`), run:
 
 ```sh
-nix run .#boot-r9-desktop -- --resolution 1280x800
+nix run .#boot-r9-desktop
 ```
 
-The [desktop launcher](nix/gates/boot-r9-desktop.sh) uses the `virtdesktop` release kernel and [native desktop image](xtask/manifests/arm64/desktop.toml). It defaults to a 2D VirtIO GPU with a Cocoa window on macOS and a headless guest on Linux. The local `rio` session provides per-window `/dev` files, including `/dev/winname`.
+`boot-r9-desktop` aliases the `r9-vm` launcher (`nix run .#r9-vm -- gates/nix/desktop-a64.nix` on `aarch64`, `gates/nix/desktop-x64.nix` on `x86_64-linux`). Both architectures share [gates/nix/desktop.nix](gates/nix/desktop.nix) over a Fossil root built by `r9Image` (`virtdesktop` / `q35desktop` release kernels), with store-delivered desktop programs, fonts and wallpapers, supervised daemons, and session-owned `rio` providing per-window `/dev` files including `/dev/winname`. Pass `--set venue.display=cocoa,gl=off --set venue.gpuXres=1280 --set venue.gpuYres=800` (or `R9_XRES`/`R9_YRES`) for interactive overrides.
 
 ### Build and test
 

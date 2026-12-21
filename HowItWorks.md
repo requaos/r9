@@ -45,10 +45,15 @@ programs. The ABI and file protocols remain compatibility contracts.
    `cpurc` on a CPU server and restarts `/bin/rc` when it exits. See
    `sys/src/libstd_r9/examples/{boot,paqfs,init,rc}`.
 
-`nix run .#boot-r9-smoke` exercises the arm64 shell path. The interactive
-`nix run .#boot-r9-desktop` pairs the `virtdesktop` kernel with
-`xtask/manifests/arm64/desktop.toml`, including native `rio` and `acme`.
-The desktop uses 2D scanout; the Venus mapping interface is separate.
+`nix run .#boot-r9-smoke` exercises the arm64 shell path. `nix run .#boot-r9-desktop`
+aliases the `r9-vm` launcher to `gates/nix/desktop-a64.nix` on `aarch64` (`virtdesktop`
+release kernel) and `gates/nix/desktop-x64.nix` on `x86_64-linux` (`q35desktop` release
+kernel), booting a Fossil root assembled from the shared `gates/nix/desktop.nix` module
+and `xtask/manifests/{arm64,amd64}/desktop-base.toml` with store-delivered packages
+(including native `rio`, `acme`, `sam`, `plumber`, `netmgr`), `r9-fonts`/`r9-nerd-fonts`/
+`r9-wallpapers`, and resident-supervised `plumber`, `cpusrv`, and `crlsync` alongside
+session-owned `rio`. The Venus GL/3D path on `virtio-gpu-gl-pci` is exercised by
+`gates/nix/gfx05-a64.nix` (`nix run .#gfx05-a64`) and `gates/nix/gfx05-x64.nix`.
 `cargo xtask ureg-check` compares the two register layouts with the pinned
 `sys/bootstrap/{arm64,amd64}/include/ureg.h` headers (35 and 26 fields).
 
