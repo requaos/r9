@@ -1557,14 +1557,8 @@ EARLY
               export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-tier1-x64";
           };
-          boot-r9-churn-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-churn-x64" ./nix/gates/churn-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.r9-authdomain-gen}/bin/authdomain-gen"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-churn-x64";
-          };
+          # LB-4 Step 3: the x86_64 churn gate on the launch base.
+          boot-r9-churn-x64 = mkVmApp "boot-r9-churn-x64" "churn-r9-x64.nix";
           boot-r9-services-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-services-x64" ./nix/gates/services-r9-x64.sh ''
