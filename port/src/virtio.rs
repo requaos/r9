@@ -968,25 +968,16 @@ pub const BLK_ACCEPT_LO: u32 = (1 << VIRTIO_BLK_F_FLUSH)
     | (1 << VIRTIO_BLK_F_RO)
     | (1 << VIRTIO_BLK_F_DISCARD);
 
-/// Request types (virtio_blk.h:136-145, §5.2.6.1): IN reads data, OUT
-/// writes it, FLUSH pushes the device's cache to the medium, DISCARD trims
-/// sectors.
-pub const VIRTIO_BLK_T_IN: u32 = 0;
-pub const VIRTIO_BLK_T_OUT: u32 = 1;
-pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
-pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
+pub use crate::devsd::{
+    BLK_MAX_SECTORS, BLK_SECTOR, BlkReq, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH,
+    VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 
 /// The device's status byte (virtio_blk.h:198-200).
 pub const VIRTIO_BLK_S_OK: u8 = 0;
 pub const VIRTIO_BLK_S_IOERR: u8 = 1;
 pub const VIRTIO_BLK_S_UNSUP: u8 = 2;
 
-/// A sector, in bytes: the unit of `capacity` and of a request's sector
-/// field while BLK_SIZE is not negotiated (§5.2.4, §5.2.6.1).
-pub const BLK_SECTOR: u32 = 512;
-/// The most sectors one request carries: one 4 KiB page a request (the
-/// arch side's bounce page).
-pub const BLK_MAX_SECTORS: u32 = 8;
 /// The queue index: virtio-blk without MQ has exactly one (§5.2.2).
 pub const VIRTIO_BLK_QUEUE: u16 = 0;
 
@@ -1056,13 +1047,6 @@ pub fn blk_read_config(cfg: &impl CommonCfg, negotiated: &FeatureMask) -> BlkCon
 /// it (§5.2.6.3 makes the flush a request only a caching device needs).
 pub fn blk_set_writeback(cfg: &impl CommonCfg, writeback: u8) {
     cfg.write8(BLK_CFG_WCE, writeback);
-}
-
-/// Request type (IN, OUT, FLUSH or DISCARD) and header sector field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlkReq {
-    pub typ: u32,
-    pub sector: u64,
 }
 
 /// The one-request virtio-blk queue.  Descriptor 0 is the request header

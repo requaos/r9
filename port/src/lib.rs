@@ -162,72 +162,106 @@ pub mod ring;
 pub mod proclog;
 #[forbid(unsafe_code)] pub mod devvirtioport;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-virtio"))]
 pub mod virtio;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-dwc-pcie"))]
 pub mod dwc_pcie;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-nvme"))]
 pub mod nvme;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-phy-yt8531"))]
 pub mod phy_yt8531;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-uart16550"))]
 pub mod uart16550;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-dwmac4"))]
 pub mod dwmac4;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub mod rk3588_soc;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 pub mod rk3588_aux;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 pub mod gicv3_its;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-k1-aux"))]
 pub mod k1_aux;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-k1-emac"))]
 pub mod k1_emac;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-k1-soc"))]
 pub mod k1_soc;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-plic"))]
 pub mod plic;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-ap6256-bt-wpa"))]
 pub mod ap6256_bt_wpa;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-brcmfmac"))]
 pub mod brcmfmac;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-dw-mshc"))]
 pub mod dw_mshc;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-sdhci"))]
 pub mod sdhci;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 pub mod bcm_genet;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm2711-pcie"))]
 pub mod bcm2711_pcie;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-xhci"))]
 pub mod xhci;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 pub mod bcm2711_aux;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm2711-audio"))]
 pub mod bcm2711_audio;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm2711-bus"))]
 pub mod bcm2711_bus;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-dwc2"))]
 pub mod dwc2;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-phy-bcm54213"))]
 pub mod phy_bcm54213;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm2711-hevc"))]
 pub mod bcm2711_hevc;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-bcm2711-unicam"))]
 pub mod bcm2711_unicam;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-v3d"))]
 pub mod v3d;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-vc4-display"))]
 pub mod vc4_display;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub mod usb_hid;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-simplefb"))]
 pub mod simplefb;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-rk3588-thermal-fan"))]
 pub mod rk3588_thermal_fan;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-yt6801"))]
 pub mod yt6801;
 #[forbid(unsafe_code)]
+#[cfg(any(test, feature = "drv-es8388"))]
 pub mod es8388;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.

@@ -37,7 +37,7 @@
 //! I/O — one transfer at a time per unit.  The transfer takes the unit's
 //! ownership (a per-unit owner and waiter list under `XFER`, a sleep lock:
 //! the lock is never held across `block()`), then moves whole sectors in
-//! requests of at most 8 ([`virtio::BLK_MAX_SECTORS`]) through the
+//! requests of at most 8 ([`BLK_MAX_SECTORS`]) through the
 //! driver's slot page — a chunk the request covers whole goes straight
 //! from or to the caller's buffer, a partial one through a bounce page
 //! (at most two a transfer: the unaligned head and tail).  The owner
@@ -66,7 +66,28 @@ use crate::dat::{Chan, DEV_MESH, DEV_SD, OMASK, ORDWR, OREAD, Qid};
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::smp::LockRank;
 use crate::swap_blk::{BLOCK_SIZE, SwapBlkError, SwapBlockDev};
-use crate::virtio::{self, BlkReq};
+
+/// Request types (virtio_blk.h:136-145, §5.2.6.1): IN reads data, OUT
+/// writes it, FLUSH pushes the device's cache to the medium, DISCARD trims
+/// sectors.
+pub const VIRTIO_BLK_T_IN: u32 = 0;
+pub const VIRTIO_BLK_T_OUT: u32 = 1;
+pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
+pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
+
+/// A sector, in bytes: the unit of `capacity` and of a request's sector
+/// field while BLK_SIZE is not negotiated (§5.2.4, §5.2.6.1).
+pub const BLK_SECTOR: u32 = 512;
+/// The most sectors one request carries: one 4 KiB page a request (the
+/// arch side's bounce page).
+pub const BLK_MAX_SECTORS: u32 = 8;
+
+/// Request type (IN, OUT, FLUSH or DISCARD) and header sector field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlkReq {
+    pub typ: u32,
+    pub sector: u64,
+}
 
 /// The block/wake hooks (the devpipe idiom — registered once by the arch
 /// side before the first exec).  `current` names the calling proc; `block`
@@ -203,7 +224,7 @@ const NAME_MAX: usize = 64;
 /// A sector, in bytes (BLK_SIZE is never negotiated).
 const SECSIZE: u64 = 512;
 /// One request's data, in bytes.
-const BOUNCE_LEN: usize = (virtio::BLK_MAX_SECTORS * virtio::BLK_SECTOR) as usize;
+const BOUNCE_LEN: usize = (BLK_MAX_SECTORS * BLK_SECTOR) as usize;
 
 // The donor's error words (port/error.h), behind the device prefix.
 const EIO: &str = "devsd: i/o error";
@@ -644,15 +665,15 @@ fn devsd_complete_now(unit: usize, ok: bool) {
     }
 }
 
-/// Discard `sectors` at `sector` in at most [`virtio::BLK_MAX_SECTORS`]
+/// Discard `sectors` at `sector` in at most [`BLK_MAX_SECTORS`]
 /// requests.  The caller holds the unit.
 fn discard_sectors(ops: SdDriverOps, unit: usize, mut sector: u64, mut sectors: u32) -> Result<()> {
     while sectors > 0 {
-        let n = sectors.min(virtio::BLK_MAX_SECTORS);
+        let n = sectors.min(BLK_MAX_SECTORS);
         request(
             ops,
             unit,
-            BlkReq { typ: virtio::VIRTIO_BLK_T_DISCARD, sector },
+            BlkReq { typ: VIRTIO_BLK_T_DISCARD, sector },
             SdData::Discard { sectors: n },
         )?;
         sector = sector.saturating_add(u64::from(n));
@@ -753,7 +774,7 @@ pub(crate) fn next_chunk(
     if *left == 0 {
         return None;
     }
-    let nsec = (*left).min(u64::from(virtio::BLK_MAX_SECTORS));
+    let nsec = (*left).min(u64::from(BLK_MAX_SECTORS));
     let bytes = nsec * SECSIZE;
     let from = (t.offset.max(*region) - *region) as usize;
     let to = ((t.offset + t.len as u64).min(*region + bytes) - *region) as usize;
@@ -951,7 +972,7 @@ fn read_chunks(
     let (mut sector, mut left, mut region, mut pos) = (t.bno, t.nb, 0u64, 0usize);
     while let Some(chunk) = next_chunk(&t, &mut sector, &mut left, &mut region, &mut pos) {
         let bytes = chunk.bytes();
-        let req = BlkReq { typ: virtio::VIRTIO_BLK_T_IN, sector: chunk.sector };
+        let req = BlkReq { typ: VIRTIO_BLK_T_IN, sector: chunk.sector };
         let data = SdData::Read { len: bytes as u32 };
         if chunk.full {
             request(ops, unit, req, data)?;
@@ -984,7 +1005,7 @@ fn write_chunks(
     let (mut sector, mut left, mut region, mut pos) = (t.bno, t.nb, 0u64, 0usize);
     while let Some(chunk) = next_chunk(&t, &mut sector, &mut left, &mut region, &mut pos) {
         let bytes = chunk.bytes();
-        let req = BlkReq { typ: virtio::VIRTIO_BLK_T_OUT, sector: chunk.sector };
+        let req = BlkReq { typ: VIRTIO_BLK_T_OUT, sector: chunk.sector };
         if chunk.full {
             request(ops, unit, req, SdData::Write(&buf[chunk.pos..chunk.pos + bytes]))?;
         } else {
@@ -992,7 +1013,7 @@ fn write_chunks(
             request(
                 ops,
                 unit,
-                BlkReq { typ: virtio::VIRTIO_BLK_T_IN, sector: chunk.sector },
+                BlkReq { typ: VIRTIO_BLK_T_IN, sector: chunk.sector },
                 SdData::Read { len: bytes as u32 },
             )?;
             (ops.take)(unit, &mut bounce[..bytes])?;
@@ -1002,7 +1023,7 @@ fn write_chunks(
         }
     }
     if (ops.flush_after_write)(unit) {
-        request(ops, unit, BlkReq { typ: virtio::VIRTIO_BLK_T_FLUSH, sector: 0 }, SdData::None)?;
+        request(ops, unit, BlkReq { typ: VIRTIO_BLK_T_FLUSH, sector: 0 }, SdData::None)?;
     }
     Ok(t.len)
 }

@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, create_dir_all},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, exit},
 };
 
@@ -324,16 +324,363 @@ fn apply_build(cmd: &mut Command, rustflags: &mut Vec<String>, config: &Configur
     }
 }
 
-fn apply_platform_config(cmd: &mut Command, rustflags: &mut Vec<String>, config: &Configuration) {
-    if let Some(config) = &config.config {
-        if let Some(features) = &config.features {
-            let mut joined = features.join(",");
-            if !features.is_empty() && joined.is_empty() {
-                joined = features.first().unwrap().into();
-            }
-            cmd.arg(format!("--features={joined}"));
-        }
+#[derive(Debug, Clone, Default)]
+pub struct FeatureOverrides {
+    /// `--features <csv>`; `Some("")` explicitly selects an empty feature set.
+    pub features: Option<String>,
+    pub spec: Option<PathBuf>,
+}
 
+impl FeatureOverrides {
+    pub fn is_explicit(&self) -> bool {
+        self.features.is_some() || self.spec.is_some()
+    }
+}
+
+fn normalize_features<I: IntoIterator<Item = String>>(features: I) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for feature in features {
+        let feature = feature.trim();
+        if feature.is_empty() || out.iter().any(|f| f == feature) {
+            continue;
+        }
+        out.push(feature.to_string());
+    }
+    out
+}
+
+pub fn parse_features_csv(raw: &str) -> Vec<String> {
+    normalize_features(raw.split(',').map(str::to_string))
+}
+
+pub fn spec_kernel_features(path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read spec file `{}`: {e}", path.display()))?;
+    let root = JsonParser::new(&text)
+        .parse()
+        .map_err(|e| format!("invalid JSON in spec file `{}`: {e}", path.display()))?;
+    let hardware = match &root {
+        Json::Object(entries) => json_get(entries, "hardware"),
+        _ => None,
+    };
+    let Some(Json::Object(hardware)) = hardware else {
+        return Err(format!(
+            "spec file `{}`: missing `hardware` object",
+            path.display()
+        ));
+    };
+    let Some(kernel_features) = json_get(hardware, "kernelFeatures") else {
+        return Err(format!(
+            "spec file `{}`: missing `hardware.kernelFeatures` array",
+            path.display()
+        ));
+    };
+    let Json::Array(items) = kernel_features else {
+        return Err(format!(
+            "spec file `{}`: `hardware.kernelFeatures` must be an array of strings",
+            path.display()
+        ));
+    };
+    let mut features = Vec::with_capacity(items.len());
+    for item in items {
+        let Json::String(feature) = item else {
+            return Err(format!(
+                "spec file `{}`: `hardware.kernelFeatures` must be an array of strings",
+                path.display()
+            ));
+        };
+        features.push(feature.clone());
+    }
+    Ok(normalize_features(features))
+}
+
+pub fn resolve_features(
+    config: Option<&Configuration>,
+    overrides: &FeatureOverrides,
+) -> Result<Vec<String>, String> {
+    let spec_features = match &overrides.spec {
+        Some(path) => Some(spec_kernel_features(path)?),
+        None => None,
+    };
+    if let Some(raw) = &overrides.features {
+        return Ok(parse_features_csv(raw));
+    }
+    if let Some(features) = spec_features {
+        return Ok(features);
+    }
+    if let Some(features) =
+        config.and_then(|c| c.config.as_ref()).and_then(|c| c.features.as_ref())
+    {
+        return Ok(normalize_features(features.clone()));
+    }
+    Ok(Vec::new())
+}
+
+pub fn apply_features(cmd: &mut Command, features: &[String]) {
+    if features.is_empty() {
+        return;
+    }
+    cmd.arg("--no-default-features");
+    cmd.arg("--features");
+    cmd.arg(features.join(","));
+}
+
+fn json_get<'a>(entries: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    entries.iter().rev().find(|(k, _)| k == key).map(|(_, value)| value)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+struct JsonParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, bytes: input.as_bytes(), pos: 0 }
+    }
+
+    fn parse(mut self) -> Result<Json, String> {
+        self.skip_ws();
+        let value = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(self.err("trailing characters after JSON value"));
+        }
+        Ok(value)
+    }
+
+    fn err(&self, msg: &str) -> String {
+        format!("{msg} at byte {}", self.pos)
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, ch: u8) -> Result<(), String> {
+        if self.bytes.get(self.pos) == Some(&ch) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!("expected `{}` at byte {}", ch as char, self.pos))
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
+        if self.input[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            Ok(())
+        } else {
+            Err(self.err("invalid literal"))
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            None => Err(self.err("unexpected end of input")),
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => Ok(Json::String(self.parse_string()?)),
+            Some(b't') => {
+                self.expect_literal("true")?;
+                Ok(Json::Bool(true))
+            }
+            Some(b'f') => {
+                self.expect_literal("false")?;
+                Ok(Json::Bool(false))
+            }
+            Some(b'n') => {
+                self.expect_literal("null")?;
+                Ok(Json::Null)
+            }
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
+            Some(_) => Err(self.err("unexpected character")),
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Json, String> {
+        self.expect(b'{')?;
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(Json::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            let value = self.parse_value()?;
+            entries.push((key, value));
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Json::Object(entries));
+                }
+                _ => return Err(self.err("expected `,` or `}`")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<Json, String> {
+        self.expect(b'[')?;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(Json::Array(items));
+        }
+        loop {
+            let value = self.parse_value()?;
+            items.push(value);
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Json::Array(items));
+                }
+                _ => return Err(self.err("expected `,` or `]`")),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && !matches!(self.bytes[self.pos], b'"' | b'\\')
+                && self.bytes[self.pos] >= 0x20
+            {
+                self.pos += 1;
+            }
+            out.push_str(&self.input[start..self.pos]);
+            match self.bytes.get(self.pos).copied() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    let Some(esc) = self.bytes.get(self.pos).copied() else {
+                        return Err(self.err("unterminated escape"));
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let unit = self.parse_hex4()?;
+                            let code = if (0xD800..=0xDBFF).contains(&unit) {
+                                if self.input.get(self.pos..).is_none_or(|s| !s.starts_with("\\u"))
+                                {
+                                    return Err(self.err("invalid unicode surrogate"));
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(self.err("invalid unicode surrogate"));
+                                }
+                                0x10000
+                                    + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+                            } else {
+                                unit as u32
+                            };
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| self.err("invalid unicode code point"))?;
+                            out.push(ch);
+                        }
+                        _ => return Err(self.err("invalid escape sequence")),
+                    }
+                }
+                Some(_) => return Err(self.err("control character in string")),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let end = self.pos + 4;
+        let digits = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| self.err("truncated unicode escape"))?;
+        let text =
+            std::str::from_utf8(digits).map_err(|_| self.err("invalid unicode escape"))?;
+        let value =
+            u16::from_str_radix(text, 16).map_err(|_| self.err("invalid unicode escape"))?;
+        self.pos = end;
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos).copied() {
+            Some(b'0') => self.pos += 1,
+            Some(c) if c.is_ascii_digit() => {
+                while self.bytes.get(self.pos).copied().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !self.bytes.get(self.pos).copied().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(self.err("invalid number"));
+            }
+            while self.bytes.get(self.pos).copied().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos).copied(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos).copied(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.bytes.get(self.pos).copied().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(self.err("invalid number"));
+            }
+            while self.bytes.get(self.pos).copied().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        Ok(Json::Number(self.input[start..self.pos].to_string()))
+    }
+}
+
+fn apply_platform_config(rustflags: &mut Vec<String>, config: &Configuration) {
+    if let Some(config) = &config.config {
         if let Some(platform) = &config.platform {
             rustflags.push("--cfg".into());
             rustflags.push(format!("platform=\"{platform}\""));
@@ -703,10 +1050,17 @@ pub fn prepare_initrd_dtb(
     Ok(Some(patched))
 }
 
-pub fn apply_to_clippy_step(cmd: &mut Command, config: &Configuration) {
+pub fn apply_to_clippy_step(
+    cmd: &mut Command,
+    config: &Configuration,
+    overrides: &FeatureOverrides,
+) -> Result<(), String> {
+    let features = resolve_features(Some(config), overrides)?;
     let mut rustflags: Vec<String> = Vec::new();
-    apply_platform_config(cmd, &mut rustflags, config);
+    apply_platform_config(&mut rustflags, config);
+    apply_features(cmd, &features);
     apply_rustflags(cmd, &rustflags);
+    Ok(())
 }
 
 /// The host-test leg's cfg set: the profile's platform/dev/... cfgs only
@@ -714,8 +1068,11 @@ pub fn apply_to_clippy_step(cmd: &mut Command, config: &Configuration) {
 /// links against std).  Same flag source as the build step, so a test
 /// run under a profile sees exactly the cfgs that profile's kernel has.
 pub fn apply_to_test_step(cmd: &mut Command, config: &Configuration) {
+    let features = resolve_features(Some(config), &FeatureOverrides::default())
+        .expect("no overrides, TOML features cannot fail");
     let mut rustflags: Vec<String> = Vec::new();
-    apply_platform_config(cmd, &mut rustflags, config);
+    apply_platform_config(&mut rustflags, config);
+    apply_features(cmd, &features);
     apply_rustflags(cmd, &rustflags);
 }
 
@@ -725,13 +1082,26 @@ pub fn apply_to_build_step(
     target: &str,
     profile: &Profile,
     workspace_path: &str,
-) {
+    overrides: &FeatureOverrides,
+) -> Result<(), String> {
+    let features = resolve_features(Some(config), overrides)?;
     let mut rustflags: Vec<String> = Vec::new();
     apply_build(cmd, &mut rustflags, config);
-    apply_platform_config(cmd, &mut rustflags, config);
+    apply_platform_config(&mut rustflags, config);
+    apply_features(cmd, &features);
     apply_link(&mut rustflags, config, target, profile, workspace_path);
     apply_path_remap(&mut rustflags, workspace_path);
     apply_rustflags(cmd, &rustflags);
+    Ok(())
+}
+
+pub fn apply_to_check_step(cmd: &mut Command, overrides: &FeatureOverrides) -> Result<(), String> {
+    if !overrides.is_explicit() {
+        return Ok(());
+    }
+    let features = resolve_features(None, overrides)?;
+    apply_features(cmd, &features);
+    Ok(())
 }
 
 /// Reproducible kernel bytes: rustc embeds absolute source paths (panic
@@ -777,7 +1147,11 @@ pub fn apply_virt_netdev(cmd: &mut Command, config: &Configuration, pcap_path: &
 
 #[cfg(test)]
 mod tests {
-    use super::{Configuration, Initrd, QemuOverrides, apply_to_qemu_step_with_overrides};
+    use super::{
+        Configuration, FeatureOverrides, Initrd, QemuOverrides, apply_to_build_step,
+        apply_to_check_step, apply_to_clippy_step, apply_to_qemu_step_with_overrides,
+        parse_features_csv, resolve_features,
+    };
 
     /// Parse a TOML document and return the qemu argv it would emit.
     fn qemu_argv(toml_doc: &str) -> Vec<String> {
@@ -1288,5 +1662,241 @@ mod tests {
         assert_eq!(qemu.machine.as_deref(), Some("virt,gic-version=3"));
         assert_eq!(qemu.dtb.as_deref(), Some("aarch64/lib/virt-gicv3.dtb"));
         assert_eq!(overrides.cpu.as_deref(), Some("host"));
+    }
+
+    fn feature_flags(args: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--no-default-features" {
+                out.push(args[i].clone());
+            } else if args[i] == "--features" {
+                out.push(args[i].clone());
+                i += 1;
+                out.push(args.get(i).cloned().unwrap_or_default());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn build_args(toml_doc: &str, overrides: &FeatureOverrides) -> Result<Vec<String>, String> {
+        let config: Configuration = toml::from_str(toml_doc).expect("test TOML must parse");
+        let mut cmd = std::process::Command::new("cargo");
+        apply_to_build_step(
+            &mut cmd,
+            &config,
+            "aarch64-unknown-none-elf",
+            &crate::Profile::Debug,
+            "",
+            overrides,
+        )?;
+        Ok(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect())
+    }
+
+    fn temp_spec(name: &str, contents: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "xtask-spec-{}-{name}-{unique}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temp spec");
+        path
+    }
+
+    /// Dedup preserves first occurrence; feature flags emit no-default-features.
+    #[test]
+    fn toml_features_emit_no_default_features_and_csv() {
+        let args = build_args(
+            "[config]\nfeatures = [\"board-virt\", \" drv-virtio \", \"\", \"board-virt\"]\n",
+            &FeatureOverrides::default(),
+        )
+        .expect("build args");
+        assert_eq!(
+            feature_flags(&args),
+            vec!["--no-default-features", "--features", "board-virt,drv-virtio"]
+        );
+        assert_eq!(
+            parse_features_csv(" cli-a, ,cli-b,cli-a "),
+            vec!["cli-a".to_string(), "cli-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn bare_build_without_features_keeps_cargo_defaults() {
+        let args = build_args("[config]\nplatform = \"virt\"\n", &FeatureOverrides::default())
+            .expect("build args");
+        assert!(feature_flags(&args).is_empty(), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--no-default-features" || a == "--features"));
+    }
+
+    #[test]
+    fn cli_features_override_spec_and_toml() {
+        let spec = temp_spec(
+            "cli-override",
+            r#"{"hardware":{"kernelFeatures":["spec-a","spec-b"]}}"#,
+        );
+        let overrides = FeatureOverrides {
+            features: Some(" cli-a, ,cli-b,cli-a ".to_string()),
+            spec: Some(spec.clone()),
+        };
+        let config: Configuration =
+            toml::from_str("[config]\nfeatures = [\"toml-a\"]\n").expect("test TOML must parse");
+        assert_eq!(
+            resolve_features(Some(&config), &overrides).expect("features resolve"),
+            vec!["cli-a".to_string(), "cli-b".to_string()]
+        );
+        let args =
+            build_args("[config]\nfeatures = [\"toml-a\"]\n", &overrides).expect("build args");
+        assert_eq!(
+            feature_flags(&args),
+            vec!["--no-default-features", "--features", "cli-a,cli-b"]
+        );
+        let _ = std::fs::remove_file(spec);
+    }
+
+    #[test]
+    fn spec_kernel_features_override_toml() {
+        let spec = temp_spec(
+            "spec-override",
+            r#"{
+                "hardware": {"kernelFeatures": ["drv-virtio", " drv-nvme ", "drv-virtio"]},
+                "ignored": [1, 2.5e-3, true, false, null, {"nested": "ok"}]
+            }"#,
+        );
+        let overrides = FeatureOverrides { features: None, spec: Some(spec.clone()) };
+        let config: Configuration =
+            toml::from_str("[config]\nfeatures = [\"toml-a\"]\n").expect("test TOML must parse");
+        assert_eq!(
+            resolve_features(Some(&config), &overrides).expect("spec features resolve"),
+            vec!["drv-virtio".to_string(), "drv-nvme".to_string()]
+        );
+        let args =
+            build_args("[config]\nfeatures = [\"toml-a\"]\n", &overrides).expect("build args");
+        assert_eq!(
+            feature_flags(&args),
+            vec!["--no-default-features", "--features", "drv-virtio,drv-nvme"]
+        );
+        let _ = std::fs::remove_file(spec);
+    }
+
+    #[test]
+    fn feature_precedence_is_cli_then_spec_then_toml() {
+        let spec = temp_spec("precedence", r#"{"hardware":{"kernelFeatures":["spec-f"]}}"#);
+        let config: Configuration =
+            toml::from_str("[config]\nfeatures = [\"toml-f\"]\n").expect("test TOML must parse");
+
+        let all = FeatureOverrides { features: Some("cli-f".to_string()), spec: Some(spec.clone()) };
+        assert_eq!(resolve_features(Some(&config), &all).unwrap(), vec!["cli-f"]);
+        let spec_and_toml = FeatureOverrides { features: None, spec: Some(spec.clone()) };
+        assert_eq!(resolve_features(Some(&config), &spec_and_toml).unwrap(), vec!["spec-f"]);
+        assert_eq!(
+            resolve_features(Some(&config), &FeatureOverrides::default()).unwrap(),
+            vec!["toml-f"]
+        );
+        assert!(resolve_features(None, &FeatureOverrides::default()).unwrap().is_empty());
+
+        let empty_cli = FeatureOverrides { features: Some("".to_string()), spec: Some(spec.clone()) };
+        assert!(resolve_features(Some(&config), &empty_cli).unwrap().is_empty());
+        let args = build_args("[config]\nfeatures = [\"toml-f\"]\n", &empty_cli)
+            .expect("build args");
+        assert!(feature_flags(&args).is_empty(), "{args:?}");
+        let _ = std::fs::remove_file(spec);
+    }
+
+    #[test]
+    fn invalid_or_missing_spec_errors_cleanly() {
+        let missing = std::env::temp_dir().join("xtask-spec-does-not-exist-xyz.json");
+        let err = build_args(
+            "[config]\n",
+            &FeatureOverrides { features: None, spec: Some(missing.clone()) },
+        )
+        .expect_err("missing spec must fail");
+        assert!(err.contains("failed to read spec file"), "{err}");
+        assert!(err.contains("xtask-spec-does-not-exist-xyz.json"), "{err}");
+
+        for (name, contents, expected) in [
+            ("bad-json", "{ \"hardware\": ", "invalid JSON in spec file"),
+            ("no-hardware", "{}", "missing `hardware` object"),
+            ("hardware-array", r#"{"hardware":[]}"#, "missing `hardware` object"),
+            ("no-kernel-features", r#"{"hardware":{}}"#, "missing `hardware.kernelFeatures` array"),
+            (
+                "non-array",
+                r#"{"hardware":{"kernelFeatures":"drv-virtio"}}"#,
+                "must be an array of strings",
+            ),
+            (
+                "non-string-item",
+                r#"{"hardware":{"kernelFeatures":["drv-virtio",1]}}"#,
+                "must be an array of strings",
+            ),
+        ] {
+            let spec = temp_spec(name, contents);
+            let overrides = FeatureOverrides { features: None, spec: Some(spec.clone()) };
+            let err = resolve_features(None, &overrides).expect_err("invalid spec must fail");
+            assert!(err.contains(expected), "{name}: {err}");
+            assert!(err.contains(&spec.display().to_string()), "{name}: {err}");
+            let _ = std::fs::remove_file(spec);
+        }
+    }
+
+    #[test]
+    fn clippy_and_check_apply_effective_features() {
+        let config: Configuration = toml::from_str(
+            "[config]\nfeatures = [\"board-q35\"]\nplatform = \"q35\"\n",
+        )
+        .expect("test TOML must parse");
+        let mut clippy = std::process::Command::new("cargo");
+        apply_to_clippy_step(&mut clippy, &config, &FeatureOverrides::default())
+            .expect("clippy args");
+        let clippy_args: Vec<String> =
+            clippy.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            feature_flags(&clippy_args),
+            vec!["--no-default-features", "--features", "board-q35"]
+        );
+
+        let mut check = std::process::Command::new("cargo");
+        apply_to_check_step(&mut check, &FeatureOverrides::default()).expect("default check");
+        assert_eq!(check.get_args().count(), 0);
+
+        let mut check = std::process::Command::new("cargo");
+        apply_to_check_step(
+            &mut check,
+            &FeatureOverrides { features: Some("board-virt, drv-virtio".to_string()), spec: None },
+        )
+        .expect("explicit check features");
+        let check_args: Vec<String> =
+            check.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            feature_flags(&check_args),
+            vec!["--no-default-features", "--features", "board-virt,drv-virtio"]
+        );
+
+        let spec = temp_spec("check-spec", r#"{"hardware":{"kernelFeatures":["board-virt"]}}"#);
+        let mut check = std::process::Command::new("cargo");
+        apply_to_check_step(
+            &mut check,
+            &FeatureOverrides { features: None, spec: Some(spec.clone()) },
+        )
+        .expect("spec check features");
+        let check_args: Vec<String> =
+            check.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            feature_flags(&check_args),
+            vec!["--no-default-features", "--features", "board-virt"]
+        );
+        let _ = std::fs::remove_file(spec);
+
+        let mut check = std::process::Command::new("cargo");
+        apply_to_check_step(
+            &mut check,
+            &FeatureOverrides { features: Some(String::new()), spec: None },
+        )
+        .expect("empty check features");
+        assert_eq!(check.get_args().count(), 0);
     }
 }

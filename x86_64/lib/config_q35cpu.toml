@@ -38,6 +38,7 @@ script = 'x86_64/lib/kernel.ld'
 load-address = '0xffffffff80200000'
 
 [config]
+features = ["board-q35"]
 platform = "q35"
 # 19-03 adds "cap": the §15 remove leg's #¤/caphash round-trip needs
 # devcap in the kernel (the ported remove arm's named consumer —

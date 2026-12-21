@@ -9,35 +9,129 @@
 
 #![allow(dead_code)]
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 use alloc::boxed::Box;
+#[cfg(any(test, feature = "drv-nvme"))]
 use alloc::vec;
+#[cfg(any(test, feature = "drv-nvme", feature = "drv-usb-hid"))]
 use alloc::vec::Vec;
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 use core::cell::SyncUnsafeCell;
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(test, feature = "drv-rk3588-soc", feature = "drv-nvme"))]
 use port::Result;
 use port::fdt::DeviceTree;
-use port::mcslock::{IrqSpinLock, Lock, LockNode};
+#[cfg(any(test, feature = "drv-usb-hid"))]
+use port::mcslock::IrqSpinLock;
+#[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-nvme", feature = "drv-sdhci"))]
+use port::mcslock::Lock;
+#[cfg(any(
+    test,
+    feature = "drv-rk3588-aux",
+    feature = "drv-nvme",
+    feature = "drv-sdhci",
+    feature = "drv-usb-hid"
+))]
+use port::mcslock::LockNode;
+#[cfg(any(test, feature = "drv-rk3588-aux", feature = "drv-nvme"))]
 use port::mem::{PhysAddr, PhysRange};
+#[cfg(any(test, feature = "drv-usb-hid"))]
 use port::smp::LockRank;
 
-use port::devsd::{SdData, SdDriverOps};
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+use port::devsd::{
+    BlkReq, SdData, SdDriverOps, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_T_OUT,
+};
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-dw-mshc",
+        feature = "drv-brcmfmac",
+        feature = "drv-ap6256-bt-wpa",
+        feature = "drv-rk3588-soc"
+    )
+))]
 use port::dw_mshc::{
     BusConfig as MshcBusConfig, BusWidth as MshcBusWidth, ResponseType as MshcResponseType,
 };
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 use port::dwc_pcie::{
     self, AtuType, BarAllocator, LinkSpeed, OutboundRegion, RcConfig, PCI_BAR0_OFF,
 };
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 use port::nvme::{DsmRange, NvmeController, NvmeDma as _};
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 use port::rk3588_aux::{DwWdt, RkTrng};
-use port::rk3588_soc::{gpio_bank_base, CombPhy, GpioPin, GpioV2, PcieApb};
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
+use port::rk3588_soc::{GpioPin, GpioV2, gpio_bank_base};
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+use port::rk3588_soc::{CombPhy, PcieApb};
+#[cfg(any(test, feature = "drv-sdhci"))]
 use port::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
+#[cfg(any(test, feature = "drv-usb-hid"))]
 use port::usb_hid::{MouseSample, XhciHidHost};
-use port::virtio::{
-    BlkReq, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
-};
 
-use super::drivers::{alloc_contig_dma, map_block, ContigDma, Mmio, OpiDma, WifiSdioBus};
+#[cfg(any(
+    test,
+    feature = "drv-rk3588-aux",
+    feature = "drv-nvme",
+    feature = "drv-sdhci",
+    feature = "drv-dw-mshc",
+    feature = "drv-usb-hid"
+))]
+use super::drivers::{Mmio, map_block};
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+use super::drivers::{ContigDma, alloc_contig_dma};
+#[cfg(any(test, feature = "drv-usb-hid"))]
+use super::drivers::OpiDma;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-dw-mshc",
+        feature = "drv-brcmfmac",
+        feature = "drv-ap6256-bt-wpa",
+        feature = "drv-rk3588-soc"
+    )
+))]
+use super::drivers::WifiSdioBus;
 
 #[cfg(not(test))]
 use port::println;
@@ -82,10 +176,13 @@ pub const SDIO_IRQ_SPI: u32 = 204;
 pub const XHCI_IRQ_SPI: u32 = 220;
 
 /// PERST# for pcie2x1l1 NVMe: GPIO4_A2, active high per the board DT.
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_NVME_PERST: GpioPin = GpioPin::new(4, 0, 2, true);
 /// AP6256 WL_REG_ON: GPIO0_D0, active-low via sdio_pwrseq.
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_WIFI_WL_REG_ON: GpioPin = GpioPin::new(0, 3, 0, false);
 /// USB3 Type-A VBUS enable: GPIO0_C4, active high.
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_USB_VBUS: GpioPin = GpioPin::new(0, 2, 4, true);
 
 // pcie2x1l2 / YT6801 wiring reserved for Track 1 (WAVE2-HOOKUP).
@@ -98,7 +195,9 @@ pub const YT6801_BUS_END: u8 = 0x4F;
 pub const YT6801_MEM32_BASE: u64 = 0xF420_0000;
 pub const YT6801_MEM64_BASE: u64 = 0x0000_000A_0000_0000;
 pub const YT6801_LEGACY_INTID: u32 = 32 + 250;
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_ETH_POWER: GpioPin = GpioPin::new(3, 1, 7, true);
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub const GPIO_ETH_PERST: GpioPin = GpioPin::new(3, 3, 1, true);
 
 fn delay_ms(ms: u64) {
@@ -114,6 +213,7 @@ fn delay_ms(ms: u64) {
     }
 }
 
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 fn drive_gpio(pin: GpioPin, asserted: bool) -> Result<()> {
     let base = gpio_bank_base(pin.bank)?;
     let mmio = map_block("gpio", base, 0x100)?;
@@ -125,16 +225,20 @@ fn drive_gpio(pin: GpioPin, asserted: bool) -> Result<()> {
 // RK3588 TRNG (entropy)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 struct RngState {
     mmio: Mmio,
 }
 
 // SAFETY: RngState only contains a mapped MMIO range and is accessed under
 // the RNG_STATE Lock.
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 unsafe impl Send for RngState {}
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 static RNG_STATE: Lock<Option<RngState>> = Lock::new("orangepi5pro-rng", None);
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 fn find_reg_or(dt: &DeviceTree, compats: &[&str], fallback: (u64, usize)) -> (u64, usize) {
     for compat in compats {
         if let Some(node) = dt.find_compatible(compat).next()
@@ -150,6 +254,7 @@ fn find_reg_or(dt: &DeviceTree, compats: &[&str], fallback: (u64, usize)) -> (u6
     fallback
 }
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 fn init_rng(dt: &DeviceTree) {
     let (base, len) = find_reg_or(dt, &["rockchip,rk3588-rng", "rockchip,crypto-rng"], (TRNG_BASE, 4096));
     let Ok(mmio) = map_block("rk3588-trng", base, len) else {
@@ -164,6 +269,7 @@ fn init_rng(dt: &DeviceTree) {
 }
 
 /// Fill `out` from the RK3588 hardware TRNG; returns bytes written.
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 pub fn rng_fill(out: &mut [u8]) -> usize {
     if out.is_empty() {
         return 0;
@@ -187,13 +293,21 @@ pub fn rng_fill(out: &mut [u8]) -> usize {
     done
 }
 
+#[cfg(not(any(test, feature = "drv-rk3588-aux")))]
+pub fn rng_fill(_out: &mut [u8]) -> usize {
+    0
+}
+
 // ---------------------------------------------------------------------------
 // Synopsys DW watchdog (heartbeat)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 static WDT_MMIO: SyncUnsafeCell<Option<Mmio>> = SyncUnsafeCell::new(None);
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 static WDT_ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 fn init_watchdog(dt: &DeviceTree) {
     let (base, len) = find_reg_or(dt, &["snps,dw-wdt", "rockchip,rk3588-wdt"], (WDT_BASE, 4096));
     let Ok(mmio) = map_block("rk3588-wdt", base, len) else {
@@ -214,6 +328,7 @@ fn init_watchdog(dt: &DeviceTree) {
 }
 
 /// Kick the DW watchdog from the 1 kHz timer tick.
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 pub fn heartbeat() {
     if !WDT_ENABLED.load(Ordering::Relaxed) {
         return;
@@ -224,6 +339,9 @@ pub fn heartbeat() {
         DwWdt::new(mmio.clone()).kick();
     }
 }
+
+#[cfg(not(any(test, feature = "drv-rk3588-aux")))]
+pub fn heartbeat() {}
 
 // ---------------------------------------------------------------------------
 // NVMe on pcie2x1l1 -> #S (devsd)
@@ -238,16 +356,40 @@ const NVME_PRP_LIST_OFF: u64 = 0x5000;
 const NVME_DATA_OFF: u64 = 0x6000;
 const NVME_DMA_MAP_LEN: usize = 0x16000;
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 struct OpiNvmeDma {
     dma: ContigDma,
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 impl OpiNvmeDma {
     fn phys(&self, off: u64) -> u64 {
         self.dma.base_pa + off
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 impl port::nvme::NvmeDma for OpiNvmeDma {
     fn admin_sq_phys(&self) -> u64 {
         self.phys(NVME_ADMIN_SQ_OFF)
@@ -284,6 +426,14 @@ impl port::nvme::NvmeDma for OpiNvmeDma {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 struct LiveNvme {
     ctrl: NvmeController<Mmio, OpiNvmeDma>,
     sectors: u64,
@@ -293,10 +443,34 @@ struct LiveNvme {
 }
 
 // SAFETY: LiveNvme is exclusively accessed under the LIVE_NVME Lock.
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 unsafe impl Send for LiveNvme {}
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 static LIVE_NVME: Lock<Option<LiveNvme>> = Lock::new("orangepi5pro-nvme", None);
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_capacity(unit: usize) -> u64 {
     if unit != 0 {
         return 0;
@@ -305,10 +479,26 @@ fn nvme_capacity(unit: usize) -> u64 {
     LIVE_NVME.lock(&node).as_ref().map_or(0, |n| n.sectors)
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_flush_after_write(unit: usize) -> bool {
     unit == 0
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_queue_state(unit: usize) -> (bool, u16) {
     if unit != 0 {
         return (false, 0);
@@ -320,6 +510,14 @@ fn nvme_queue_state(unit: usize) -> (bool, u16) {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_poll(unit: usize) -> Option<bool> {
     if unit != 0 {
         return None;
@@ -332,6 +530,14 @@ fn nvme_poll(unit: usize) -> Option<bool> {
     Some(ok)
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_take(unit: usize, dst: &mut [u8]) -> Result<()> {
     if unit != 0 {
         return Err("nvme: bad unit");
@@ -346,6 +552,14 @@ fn nvme_take(unit: usize, dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_read_sectors(
     ctrl: &mut NvmeController<Mmio, OpiNvmeDma>,
     sector512: u64,
@@ -381,6 +595,14 @@ fn nvme_read_sectors(
     Err("nvme: unsupported LBA size")
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_write_sectors(
     ctrl: &mut NvmeController<Mmio, OpiNvmeDma>,
     sector512: u64,
@@ -416,6 +638,14 @@ fn nvme_write_sectors(
     Err("nvme: unsupported LBA size")
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
     if unit != 0 {
         return Err("nvme: bad unit");
@@ -451,6 +681,14 @@ fn nvme_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn nvme_write_dispatch(
     ctrl: &mut NvmeController<Mmio, OpiNvmeDma>,
     sector512: u64,
@@ -459,6 +697,14 @@ fn nvme_write_dispatch(
     nvme_write_sectors(ctrl, sector512, data)
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn program_cfg_target(dbi: &Mmio, bus: u8, dev: u8, func: u8) -> Result<()> {
     let target = (u64::from(bus) << 24) | (u64::from(dev & 0x1F) << 19) | (u64::from(func & 7) << 16);
     dwc_pcie::program_outbound_atu(
@@ -474,6 +720,14 @@ fn program_cfg_target(dbi: &Mmio, bus: u8, dev: u8, func: u8) -> Result<()> {
 }
 
 /// Probe and bind the M.2 NVMe drive on pcie2x1l1 into `#S`.
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn init_nvme(dt: &DeviceTree) {
     let _ = dt;
     // Hold PERST# (active-high line per the board DT) while power is stable.
@@ -699,19 +953,30 @@ fn init_nvme(dt: &DeviceTree) {
 
 /// Legacy INTx handler entry (polling path completes synchronously; kept for
 /// the future trap dispatch / MSI-X upgrade).
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
 pub fn nvme_irq() {}
 
 // ---------------------------------------------------------------------------
 // 128 GB eMMC (dwcmshc SDHCI @ 0xFE2E_0000)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 struct LiveEmmc {
     mmio: Mmio,
     sectors: u64,
 }
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 static LIVE_EMMC: Lock<Option<LiveEmmc>> = Lock::new("orangepi5pro-emmc", None);
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 fn init_emmc(dt: &DeviceTree) {
     let _ = dt;
     let mmio = match map_block("emmc", EMMC_BASE, 0x10000) {
@@ -788,6 +1053,7 @@ fn init_emmc(dt: &DeviceTree) {
 }
 
 /// eMMC capacity in 512-byte sectors (0 when absent).
+#[cfg(any(test, feature = "drv-sdhci"))]
 pub fn emmc_sectors() -> u64 {
     let node = LockNode::new();
     LIVE_EMMC.lock(&node).as_ref().map_or(0, |e| e.sectors)
@@ -797,6 +1063,15 @@ pub fn emmc_sectors() -> u64 {
 // AP6256 SDIO Wi-Fi prep (dw-mshc @ 0xFE2D_0000 + HYM8563 32 kHz LPO)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-dw-mshc",
+        feature = "drv-brcmfmac",
+        feature = "drv-ap6256-bt-wpa",
+        feature = "drv-rk3588-soc"
+    )
+))]
 pub fn init_sdio_wifi_prep(dt: &DeviceTree) {
     let _ = dt;
     // WL_REG_ON = GPIO0_D0 active-low; 200 ms post-power-on delay.
@@ -867,16 +1142,20 @@ pub fn init_sdio_wifi_prep(dt: &DeviceTree) {
 // xHCI USB 3.0/2.0 + HID (0xFC00_0000)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 struct LiveUsbHid {
     host: XhciHidHost<'static, Mmio, OpiDma>,
 }
 
 // SAFETY: LiveUsbHid is exclusively accessed under the LIVE_USB_HID IrqSpinLock.
+#[cfg(any(test, feature = "drv-usb-hid"))]
 unsafe impl Send for LiveUsbHid {}
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 static LIVE_USB_HID: IrqSpinLock<Option<LiveUsbHid>> =
     IrqSpinLock::new("orangepi5pro-usb-hid", LockRank::NetIrq, None);
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn poll_usb_hid() {
     let mut mouse_samples: Vec<MouseSample> = Vec::new();
     {
@@ -892,6 +1171,7 @@ pub fn poll_usb_hid() {
     }
 }
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn usb_kbd_read(out: &mut [u8]) -> usize {
     poll_usb_hid();
     let node = LockNode::new();
@@ -899,12 +1179,34 @@ pub fn usb_kbd_read(out: &mut [u8]) -> usize {
     guard.as_mut().map_or(0, |live| live.host.pop_kbd_bytes(out))
 }
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn usb_kbd_pending() -> bool {
     let node = LockNode::new();
     let guard = LIVE_USB_HID.lock(&node);
     guard.as_ref().is_some_and(|live| live.host.kbd_pending())
 }
 
+#[cfg(not(any(test, feature = "drv-usb-hid")))]
+pub fn poll_usb_hid() {}
+
+#[cfg(not(any(test, feature = "drv-usb-hid")))]
+pub fn usb_kbd_read(_out: &mut [u8]) -> usize {
+    0
+}
+
+#[cfg(not(any(test, feature = "drv-usb-hid")))]
+pub fn usb_kbd_pending() -> bool {
+    false
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-xhci",
+        feature = "drv-usb-hid",
+        feature = "drv-rk3588-soc"
+    )
+))]
 fn init_xhci(dt: &DeviceTree) {
     let _ = dt;
     let _ = drive_gpio(GPIO_USB_VBUS, true);
@@ -967,12 +1269,41 @@ fn init_simplefb_stub(dt: &DeviceTree) {
 
 /// Probe and register all live Orange Pi 5 Pro devices (pre-IRQ-unmask).
 pub fn init_devices(dt: &DeviceTree) {
-    init_rng(dt);
-    init_watchdog(dt);
+    #[cfg(any(test, feature = "drv-rk3588-aux"))]
+    {
+        init_rng(dt);
+        init_watchdog(dt);
+    }
     super::rtc::init(dt);
+    #[cfg(any(
+        test,
+        all(
+            feature = "drv-nvme",
+            feature = "drv-dwc-pcie",
+            feature = "drv-rk3588-soc"
+        )
+    ))]
     init_nvme(dt);
+    #[cfg(any(test, feature = "drv-sdhci"))]
     init_emmc(dt);
+    #[cfg(any(
+        test,
+        all(
+            feature = "drv-dw-mshc",
+            feature = "drv-brcmfmac",
+            feature = "drv-ap6256-bt-wpa",
+            feature = "drv-rk3588-soc"
+        )
+    ))]
     init_sdio_wifi_prep(dt);
+    #[cfg(any(
+        test,
+        all(
+            feature = "drv-xhci",
+            feature = "drv-usb-hid",
+            feature = "drv-rk3588-soc"
+        )
+    ))]
     init_xhci(dt);
     init_yt6801_stub();
     init_simplefb_stub(dt);

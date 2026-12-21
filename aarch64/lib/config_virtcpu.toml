@@ -24,6 +24,7 @@ script = 'aarch64/lib/kernel.ld'
 load-address = '0xffff800040080000'
 
 [config]
+features = ["board-virt"]
 platform = "virt"
 # no dtb key here: virt's DTB is qemu-facing, passed via [qemu].dtb
 # exec + bootchain + ether + ip: virtshell's set (see

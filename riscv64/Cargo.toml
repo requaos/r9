@@ -7,7 +7,7 @@ edition = "2024"
 default-target = "riscv64gc-unknown-none-elf"
 
 [dependencies]
-port = { path = "../port" }
+port = { path = "../port", default-features = false }
 
 # sbi-rt spells its ecall ABI in riscv64 asm unconditionally, so it is a
 # target dependency: the host test leg compiles this crate for the host
@@ -16,6 +16,51 @@ port = { path = "../port" }
 sbi-rt = "0.0.3"
 
 [features]
+default = ["all-drivers"]
+
+drv-virtio = ["port/drv-virtio"]
+drv-dwc-pcie = ["port/drv-dwc-pcie"]
+drv-bcm2711-pcie = ["port/drv-bcm2711-pcie"]
+drv-bcm2711-bus = ["port/drv-bcm2711-bus"]
+drv-xhci = ["port/drv-xhci"]
+drv-usb-hid = ["port/drv-usb-hid", "drv-xhci"]
+drv-dwc2 = ["port/drv-dwc2"]
+drv-nvme = ["port/drv-nvme"]
+drv-sdhci = ["port/drv-sdhci"]
+drv-dw-mshc = ["port/drv-dw-mshc"]
+drv-dwmac4 = ["port/drv-dwmac4"]
+drv-yt6801 = ["port/drv-yt6801", "drv-dwmac4", "drv-phy-yt8531"]
+drv-phy-yt8531 = ["port/drv-phy-yt8531"]
+drv-k1-emac = ["port/drv-k1-emac"]
+drv-bcm-genet = ["port/drv-bcm-genet"]
+drv-phy-bcm54213 = ["port/drv-phy-bcm54213"]
+drv-ap6256-bt-wpa = ["port/drv-ap6256-bt-wpa"]
+drv-brcmfmac = ["port/drv-brcmfmac", "drv-ap6256-bt-wpa"]
+drv-uart16550 = ["port/drv-uart16550"]
+drv-gicv3-its = ["port/drv-gicv3-its"]
+drv-plic = ["port/drv-plic"]
+drv-rk3588-soc = ["port/drv-rk3588-soc"]
+drv-rk3588-aux = ["port/drv-rk3588-aux"]
+drv-rk3588-thermal-fan = ["port/drv-rk3588-thermal-fan"]
+drv-k1-soc = ["port/drv-k1-soc"]
+drv-k1-aux = ["port/drv-k1-aux"]
+drv-bcm2711-aux = ["port/drv-bcm2711-aux"]
+drv-simplefb = ["port/drv-simplefb"]
+drv-vc4-display = ["port/drv-vc4-display"]
+drv-v3d = ["port/drv-v3d"]
+drv-bcm2711-hevc = ["port/drv-bcm2711-hevc"]
+drv-bcm2711-unicam = ["port/drv-bcm2711-unicam"]
+drv-es8388 = ["port/drv-es8388"]
+drv-bcm2711-audio = ["port/drv-bcm2711-audio"]
+
+board-virt = ["port/board-virt", "drv-virtio", "drv-nvme"]
+board-q35 = ["port/board-q35", "drv-virtio"]
+board-raspi3b = ["port/board-raspi3b"]
+board-raspi4b = ["port/board-raspi4b", "drv-bcm2711-aux", "drv-bcm2711-pcie", "drv-bcm2711-bus", "drv-bcm2711-audio", "drv-bcm-genet", "drv-phy-bcm54213", "drv-sdhci", "drv-brcmfmac", "drv-ap6256-bt-wpa", "drv-xhci", "drv-usb-hid", "drv-dwc2"]
+board-orangepi5pro = ["port/board-orangepi5pro", "drv-rk3588-soc", "drv-rk3588-aux", "drv-rk3588-thermal-fan", "drv-gicv3-its", "drv-uart16550", "drv-dwc-pcie", "drv-nvme", "drv-yt6801", "drv-dwmac4", "drv-phy-yt8531", "drv-sdhci", "drv-dw-mshc", "drv-brcmfmac", "drv-ap6256-bt-wpa", "drv-xhci", "drv-usb-hid", "drv-simplefb", "drv-es8388"]
+board-orangepi-rv2 = ["port/board-orangepi-rv2", "drv-k1-soc", "drv-k1-aux", "drv-plic", "drv-uart16550", "drv-dwc-pcie", "drv-nvme", "drv-k1-emac", "drv-phy-yt8531", "drv-sdhci", "drv-brcmfmac", "drv-ap6256-bt-wpa", "drv-xhci", "drv-usb-hid", "drv-simplefb", "drv-es8388"]
+all-drivers = ["port/all-drivers", "drv-virtio", "drv-dwc-pcie", "drv-bcm2711-pcie", "drv-bcm2711-bus", "drv-xhci", "drv-usb-hid", "drv-dwc2", "drv-nvme", "drv-sdhci", "drv-dw-mshc", "drv-dwmac4", "drv-yt6801", "drv-phy-yt8531", "drv-k1-emac", "drv-bcm-genet", "drv-phy-bcm54213", "drv-ap6256-bt-wpa", "drv-brcmfmac", "drv-uart16550", "drv-gicv3-its", "drv-plic", "drv-rk3588-soc", "drv-rk3588-aux", "drv-rk3588-thermal-fan", "drv-k1-soc", "drv-k1-aux", "drv-bcm2711-aux", "drv-simplefb", "drv-vc4-display", "drv-v3d", "drv-bcm2711-hevc", "drv-bcm2711-unicam", "drv-es8388", "drv-bcm2711-audio"]
+
 
 # The workspace check-cfg set does not know riscv64's `nezha`, so this
 # crate keeps its own declaration and opts into the unsafe-documentation

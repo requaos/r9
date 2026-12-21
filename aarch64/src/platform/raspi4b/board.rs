@@ -5,58 +5,156 @@
 //! SDHCI microSD (`#S` devsd), and BCM2711 PCIe + VL805 xHCI USB 3.0. Every
 //! device is tolerant on absence so headless or QEMU boots proceed cleanly.
 
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    feature = "drv-bcm-genet",
+    feature = "drv-sdhci",
+    feature = "drv-brcmfmac",
+    feature = "drv-usb-hid"
+))]
 use alloc::boxed::Box;
+#[cfg(any(test, feature = "drv-sdhci", feature = "drv-brcmfmac", feature = "drv-usb-hid"))]
 use alloc::vec::Vec;
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 use alloc::vec;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use core::cell::SyncUnsafeCell;
 
 use port::Result;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use port::bcm2711_aux::{
-    BCM2711_RNG_BASE, FbInfo, Rng200, build_framebuffer_request, build_notify_xhci_reset,
-    parse_framebuffer_response,
+    BCM2711_RNG_BASE, FbInfo, Rng200, build_framebuffer_request, parse_framebuffer_response,
 };
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-bcm2711-aux",
+        feature = "drv-bcm2711-pcie",
+        feature = "drv-xhci",
+        feature = "drv-usb-hid"
+    )
+))]
+use port::bcm2711_aux::build_notify_xhci_reset;
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-bcm2711-pcie",
+        feature = "drv-bcm2711-aux",
+        feature = "drv-xhci",
+        feature = "drv-usb-hid"
+    )
+))]
 use port::bcm2711_pcie::{OUTBOUND_CPU_BASE, PCIE_BASE};
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use port::devdraw::{Framebuffer2D, Rect};
 use port::fdt::DeviceTree;
-use port::mcslock::{IrqSpinLock, Lock, LockNode};
+#[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
+use port::mcslock::IrqSpinLock;
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    feature = "drv-sdhci",
+    feature = "drv-brcmfmac"
+))]
+use port::mcslock::Lock;
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    feature = "drv-sdhci",
+    feature = "drv-brcmfmac",
+    feature = "drv-usb-hid"
+))]
+use port::mcslock::LockNode;
 use port::mem::PhysRange;
+#[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
 use port::smp::LockRank;
+#[cfg(any(test, feature = "drv-usb-hid"))]
 use port::usb_hid::{MouseSample, XhciHidHost};
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 use port::bcm_genet::{
     GENET_BASE, Genet, INTRL2_0_RXDMA_DONE, INTRL2_0_TXDMA_DONE, Speed as GenetSpeed,
 };
-#[cfg(dev_sd)]
-use port::devsd::{SdData, SdDriverOps};
-#[cfg(dev_ether)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+use port::devsd::{
+    BlkReq, SdData, SdDriverOps, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN,
+    VIRTIO_BLK_T_OUT,
+};
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 use port::devether::EtherDriverOps;
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 use port::devether::{WifiDriverOps, WifiLinkInfo, WifiScanEntry, WifiSecurity};
-#[cfg(dev_ether)]
+#[cfg(all(
+    dev_ether,
+    any(test, feature = "drv-bcm-genet"),
+    any(test, feature = "drv-phy-bcm54213")
+))]
 use port::phy_bcm54213::{LinkSpeed, PHY_ADDR_BCM54213, read_link_state};
-#[cfg(dev_sd)]
-use port::sdhci::{BusVoltage, BusWidth, Command, OCR_BUSY, ResponseType, Sdhci};
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+use port::sdhci::{BusVoltage, BusWidth, Command, ResponseType, Sdhci};
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 use port::brcmfmac::Brcmf;
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 use super::drivers::WifiSdioBus;
-#[cfg(dev_sd)]
-use port::virtio::{VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
 
 #[cfg(not(test))]
 use port::println;
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use crate::deviceutil::map_device_register;
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    feature = "drv-bcm-genet",
+    feature = "drv-sdhci",
+    feature = "drv-brcmfmac",
+    feature = "drv-bcm2711-pcie"
+))]
 use crate::regblock::RegBlock;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use crate::vm::PageSize;
 
-#[cfg(dev_ether)]
-use super::drivers::{GenetMdio, init_phy};
-use super::drivers::{PiDma, RegBlockMmio, map_block};
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
+use super::drivers::GenetMdio;
+#[cfg(all(
+    dev_ether,
+    any(test, feature = "drv-bcm-genet"),
+    any(test, feature = "drv-phy-bcm54213")
+))]
+use super::drivers::init_phy;
+#[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
+use super::drivers::PiDma;
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    feature = "drv-sdhci",
+    feature = "drv-bcm2711-pcie",
+    feature = "drv-bcm-genet",
+    feature = "drv-brcmfmac"
+))]
+use super::drivers::{RegBlockMmio, map_block};
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 use super::gic;
+#[cfg(any(test, feature = "drv-bcm2711-aux", all(dev_ether, feature = "drv-bcm-genet")))]
 use super::mailbox;
 
 /// BCM2711 GENET v5 GIC SPI 157/158 -> INTID 189/190.
@@ -65,28 +163,46 @@ pub const GENET_IRQ_0: u32 = 32 + 157;
 #[cfg(dev_ether)]
 pub const GENET_IRQ_1: u32 = 32 + 158;
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 const EMMC2_FALLBACK_BASE: u64 = 0xFE34_0000;
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 const EMMC1_FALLBACK_BASE: u64 = 0xFE30_0000;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 const FB_DEFAULT_W: u32 = 1280;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 const FB_DEFAULT_H: u32 = 720;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 const FB_DEFAULT_DEPTH: u32 = 32;
 
 // ---------------------------------------------------------------------------
 // Hardware RNG200
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 struct RngState {
     #[cfg_attr(not(dev_exec), allow(dead_code))]
     mmio: &'static RegBlockMmio<'static>,
 }
 
 // SAFETY: RNG_STATE is only accessed under the RNG Lock below.
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 unsafe impl Send for RngState {}
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 static RNG_STATE: Lock<Option<RngState>> = Lock::new("raspi4b-rng", None);
 
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    all(dev_ether, feature = "drv-bcm-genet"),
+    all(dev_sd, feature = "drv-sdhci")
+))]
 fn find_reg(dt: &DeviceTree, compats: &[&str], fallback: (u64, usize)) -> (u64, usize) {
     for compat in compats {
         if let Some(node) = dt.find_compatible(compat).next()
@@ -102,6 +218,7 @@ fn find_reg(dt: &DeviceTree, compats: &[&str], fallback: (u64, usize)) -> (u64, 
     fallback
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 fn init_rng(dt: &DeviceTree) {
     let (base, len) = find_reg(dt, &["brcm,bcm2711-rng200"], (BCM2711_RNG_BASE as u64, 4096));
     let Ok(block) = map_block("rng200", base, len) else {
@@ -117,7 +234,7 @@ fn init_rng(dt: &DeviceTree) {
     println!("raspi4b: rng200 ready @ {base:#x}");
 }
 
-#[cfg(dev_exec)]
+#[cfg(all(dev_exec, any(test, feature = "drv-bcm2711-aux")))]
 pub fn rng_fill(out: &mut [u8]) -> usize {
     let node = LockNode::new();
     let guard = RNG_STATE.lock(&node);
@@ -128,17 +245,25 @@ pub fn rng_fill(out: &mut [u8]) -> usize {
     if rng.rng_fill(out).is_ok() { out.len() } else { 0 }
 }
 
+#[cfg(all(dev_exec, not(any(test, feature = "drv-bcm2711-aux"))))]
+pub fn rng_fill(_out: &mut [u8]) -> usize {
+    0
+}
+
 // ---------------------------------------------------------------------------
 // VideoCore Mailbox HDMI Linear Framebuffer -> #i (devdraw)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 struct LiveFb {
     va: usize,
     info: FbInfo,
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 static LIVE_FB: SyncUnsafeCell<Option<LiveFb>> = SyncUnsafeCell::new(None);
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     // SAFETY: LIVE_FB is published once during single-CPU boot before
     // set_scanout_hook exposes this callback; read-only thereafter.
@@ -176,6 +301,7 @@ fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 fn init_framebuffer() {
     let mut words = [0u32; 36];
     let Ok(nwords) = build_framebuffer_request(&mut words, FB_DEFAULT_W, FB_DEFAULT_H, FB_DEFAULT_DEPTH)
@@ -215,7 +341,7 @@ fn init_framebuffer() {
 // GENET v5 + BCM54213PE Gigabit Ethernet -> #l (devether)
 // ---------------------------------------------------------------------------
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 struct LiveGenet {
     dev: Genet<'static, RegBlockMmio<'static>, PiDma>,
     rx_intr: u32,
@@ -223,14 +349,14 @@ struct LiveGenet {
 }
 
 // SAFETY: LiveGenet is exclusively accessed under LIVE_GENET IrqSpinLock.
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 unsafe impl Send for LiveGenet {}
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 static LIVE_GENET: IrqSpinLock<Option<LiveGenet>> =
     IrqSpinLock::new("raspi4b-genet", LockRank::NetIrq, None);
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 fn genet_tx_post(frame: &[u8]) -> Result<bool> {
     let node = LockNode::new();
     let mut guard = LIVE_GENET.lock(&node);
@@ -245,7 +371,7 @@ fn genet_tx_post(frame: &[u8]) -> Result<bool> {
     }
 }
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 fn genet_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     let node = LockNode::new();
     let guard = LIVE_GENET.lock(&node);
@@ -255,7 +381,7 @@ fn genet_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     }
 }
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 pub fn genet_irq() {
     let mut rx_frames: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
     let mut tx_done = false;
@@ -286,7 +412,10 @@ pub fn genet_irq() {
     }
 }
 
-#[cfg(dev_ether)]
+#[cfg(all(dev_ether, not(any(test, feature = "drv-bcm-genet"))))]
+pub fn genet_irq() {}
+
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
 fn init_genet(dt: &DeviceTree) {
     let (base, len) = find_reg(dt, &["brcm,bcm2711-genet-v5"], (GENET_BASE as u64, 0x10000));
     let Ok(block) = map_block("genet", base, len) else {
@@ -300,10 +429,17 @@ fn init_genet(dt: &DeviceTree) {
     let m = mailbox::get_board_macaddr();
     let mac = [m.a, m.b, m.c, m.d, m.e, m.f];
 
+    #[cfg(any(test, feature = "drv-phy-bcm54213"))]
     let phy_id = init_phy(leaked_block);
+    #[cfg(any(test, feature = "drv-phy-bcm54213"))]
     let _ = super::drivers::disable_eee(leaked_block);
-    let mut mdio = GenetMdio::new(leaked_block);
-    let link = read_link_state(&mut mdio, PHY_ADDR_BCM54213).ok();
+    #[cfg(any(test, feature = "drv-phy-bcm54213"))]
+    let link = {
+        let mut mdio = GenetMdio::new(leaked_block);
+        read_link_state(&mut mdio, PHY_ADDR_BCM54213).ok()
+    };
+    #[cfg(not(any(test, feature = "drv-phy-bcm54213")))]
+    let phy_id: Result<u32> = Err("raspi4b: phy driver disabled");
 
     let mut dev = Genet::new(mmio, dma);
     if let Err(e) = dev.init_umac(mac) {
@@ -311,6 +447,7 @@ fn init_genet(dt: &DeviceTree) {
         return;
     }
     dev.configure_rgmii(true);
+    #[cfg(any(test, feature = "drv-phy-bcm54213"))]
     let (speed, fdx, up) = match link {
         Some(st) => {
             let sp = match st.speed {
@@ -322,6 +459,8 @@ fn init_genet(dt: &DeviceTree) {
         }
         None => (GenetSpeed::Mbps1000, true, true),
     };
+    #[cfg(not(any(test, feature = "drv-phy-bcm54213")))]
+    let (speed, fdx, up) = (GenetSpeed::Mbps1000, true, true);
     dev.configure_speed_duplex(speed, fdx);
     dev.set_rgmii_link(up);
     if let Err(e) = dev.init_tx_ring() {
@@ -356,7 +495,7 @@ fn init_genet(dt: &DeviceTree) {
 // EMMC2 SDHCI microSD -> #S (devsd)
 // ---------------------------------------------------------------------------
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 struct LiveSd {
     mmio: &'static RegBlockMmio<'static>,
     sectors: u64,
@@ -367,13 +506,13 @@ struct LiveSd {
 }
 
 // SAFETY: LiveSd is exclusively accessed under LIVE_SD Lock.
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 unsafe impl Send for LiveSd {}
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 static LIVE_SD: Lock<Option<LiveSd>> = Lock::new("raspi4b-sd", None);
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn sd_capacity(unit: usize) -> u64 {
     if unit != 0 {
         return 0;
@@ -382,8 +521,8 @@ fn sd_capacity(unit: usize) -> u64 {
     LIVE_SD.lock(&node).as_ref().map_or(0, |s| s.sectors)
 }
 
-#[cfg(dev_sd)]
-fn sd_post(unit: usize, req: port::virtio::BlkReq, data: SdData<'_>) -> Result<()> {
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+fn sd_post(unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
     if unit != 0 {
         return Err("sd: bad unit");
     }
@@ -409,7 +548,7 @@ fn sd_post(unit: usize, req: port::virtio::BlkReq, data: SdData<'_>) -> Result<(
     Ok(())
 }
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn sd_take(unit: usize, dst: &mut [u8]) -> Result<()> {
     if unit != 0 {
         return Err("sd: bad unit");
@@ -424,12 +563,12 @@ fn sd_take(unit: usize, dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn sd_flush_after_write(_unit: usize) -> bool {
     false
 }
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn sd_queue_state(unit: usize) -> (bool, u16) {
     if unit != 0 {
         return (false, 0);
@@ -441,7 +580,7 @@ fn sd_queue_state(unit: usize) -> (bool, u16) {
     }
 }
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn sd_poll(unit: usize) -> Option<bool> {
     if unit != 0 {
         return None;
@@ -454,7 +593,7 @@ fn sd_poll(unit: usize) -> Option<bool> {
     Some(ok)
 }
 
-#[cfg(dev_sd)]
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 fn init_emmc2(dt: &DeviceTree) {
     let (base, len) = find_reg(dt, &["brcm,bcm2711-emmc2"], (EMMC2_FALLBACK_BASE, 4096));
     let Ok(block) = map_block("emmc2", base, len) else {
@@ -548,7 +687,13 @@ fn init_emmc2(dt: &DeviceTree) {
 // minimal FAT32 boot-media reader for the firmware blobs.
 // ---------------------------------------------------------------------------
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn boot_read_sectors(lba: u64, buf: &mut [u8]) -> Result<()> {
     if buf.is_empty() || !buf.len().is_multiple_of(512) {
         return Err("boot: bad sector buffer");
@@ -568,17 +713,35 @@ fn boot_read_sectors(lba: u64, buf: &mut [u8]) -> Result<()> {
     host.read_blocks(card_lba, 512, buf)
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn le16_at(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn le32_at(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 struct Fat32 {
     sectors_per_cluster: u32,
     fat_lba: u64,
@@ -587,7 +750,13 @@ struct Fat32 {
     cluster_count: u32,
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 impl Fat32 {
     fn open() -> Result<Fat32> {
         let mut sec0 = alloc::vec![0u8; 512];
@@ -793,7 +962,13 @@ impl Fat32 {
     }
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 struct LiveWifi {
     dev: Brcmf<WifiSdioBus<'static>>,
     tx_count: u32,
@@ -801,17 +976,41 @@ struct LiveWifi {
 }
 
 // SAFETY: LiveWifi is exclusively accessed under the LIVE_WIFI Lock.
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 unsafe impl Send for LiveWifi {}
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 static LIVE_WIFI: Lock<Option<LiveWifi>> = Lock::new("raspi4b-wifi", None);
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 static WIFI_NONCE_SEQ: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_nonce() -> [u8; 32] {
     let mut out = [0u8; 32];
     #[cfg(dev_exec)]
@@ -833,14 +1032,26 @@ fn wifi_nonce() -> [u8; 32] {
     out
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn deliver_wifi_rx(frames: &[Vec<u8>]) {
     for frame in frames {
         port::devether::rx_ingress_if(1, frame);
     }
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_tx_post(frame: &[u8]) -> Result<bool> {
     let mut rx_frames = Vec::new();
     let result = {
@@ -873,7 +1084,13 @@ fn wifi_tx_post(frame: &[u8]) -> Result<bool> {
     result
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     let node = LockNode::new();
     let guard = LIVE_WIFI.lock(&node);
@@ -883,7 +1100,13 @@ fn wifi_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
     }
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
     let mut rx_frames = Vec::new();
     let result = {
@@ -911,7 +1134,13 @@ fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
     result
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_connect(
     essid: &[u8],
     security: WifiSecurity,
@@ -1006,7 +1235,13 @@ fn wifi_connect(
     result
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn wifi_disconnect() -> Result<()> {
     let node = LockNode::new();
     let mut guard = LIVE_WIFI.lock(&node);
@@ -1016,7 +1251,13 @@ fn wifi_disconnect() -> Result<()> {
     live.dev.disconnect()
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn load_wifi_blob(fat: &Fat32, name: &[u8]) -> Option<Vec<u8>> {
     let label = core::str::from_utf8(name).unwrap_or("?");
     match fat.read_named(name, 8 * 1024 * 1024) {
@@ -1032,7 +1273,13 @@ fn load_wifi_blob(fat: &Fat32, name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(all(dev_ether, dev_sd))]
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn init_wifi(dt: &DeviceTree) {
     let fat = match Fat32::open() {
         Ok(f) => f,
@@ -1073,7 +1320,7 @@ fn init_wifi(dt: &DeviceTree) {
     let mut ready = false;
     for _ in 0..1000 {
         if let Ok(ocr) = host.sdio_send_op_cond(false) {
-            if ocr & OCR_BUSY != 0 {
+            if ocr & port::sdhci::OCR_BUSY != 0 {
                 ready = true;
                 break;
             }
@@ -1135,16 +1382,20 @@ fn init_wifi(dt: &DeviceTree) {
 // BCM2711 PCIe + VL805 xHCI USB 3.0/2.0 + HID (Logitech K400+ / Unifying)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 struct LiveUsbHid {
     host: XhciHidHost<'static, RegBlockMmio<'static>, PiDma>,
 }
 
 // SAFETY: LiveUsbHid is exclusively accessed under LIVE_USB_HID IrqSpinLock.
+#[cfg(any(test, feature = "drv-usb-hid"))]
 unsafe impl Send for LiveUsbHid {}
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 static LIVE_USB_HID: IrqSpinLock<Option<LiveUsbHid>> =
     IrqSpinLock::new("raspi4b-usb-hid", LockRank::NetIrq, None);
 
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn poll_usb_hid() {
     let mut mouse_samples: Vec<MouseSample> = Vec::new();
     {
@@ -1160,7 +1411,10 @@ pub fn poll_usb_hid() {
     }
 }
 
-#[cfg(dev_exec)]
+#[cfg(not(any(test, feature = "drv-usb-hid")))]
+pub fn poll_usb_hid() {}
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
 pub fn usb_kbd_read(out: &mut [u8]) -> usize {
     poll_usb_hid();
     let node = LockNode::new();
@@ -1168,13 +1422,32 @@ pub fn usb_kbd_read(out: &mut [u8]) -> usize {
     guard.as_mut().map_or(0, |live| live.host.pop_kbd_bytes(out))
 }
 
-#[cfg(dev_exec)]
+#[cfg(all(dev_exec, not(any(test, feature = "drv-usb-hid"))))]
+pub fn usb_kbd_read(_out: &mut [u8]) -> usize {
+    0
+}
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
 pub fn usb_kbd_pending() -> bool {
     let node = LockNode::new();
     let guard = LIVE_USB_HID.lock(&node);
     guard.as_ref().is_some_and(|live| live.host.kbd_pending())
 }
 
+#[cfg(all(dev_exec, not(any(test, feature = "drv-usb-hid"))))]
+pub fn usb_kbd_pending() -> bool {
+    false
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-bcm2711-pcie",
+        feature = "drv-bcm2711-aux",
+        feature = "drv-xhci",
+        feature = "drv-usb-hid"
+    )
+))]
 fn init_pcie_xhci(dt: &DeviceTree) {
     let (base, len) = find_reg(dt, &["brcm,bcm2711-pcie"], (PCIE_BASE, 0x9310));
     let Ok(block) = map_block("bcm2711-pcie", base, len) else {
@@ -1217,13 +1490,31 @@ fn init_pcie_xhci(dt: &DeviceTree) {
 
 /// Probe and register all live Raspberry Pi 4B devices (pre-IRQ-unmask).
 pub fn init_devices(dt: &DeviceTree) {
-    init_rng(dt);
-    init_framebuffer();
-    #[cfg(dev_ether)]
+    #[cfg(any(test, feature = "drv-bcm2711-aux"))]
+    {
+        init_rng(dt);
+        init_framebuffer();
+    }
+    #[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
     init_genet(dt);
-    #[cfg(dev_sd)]
+    #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
     init_emmc2(dt);
-    #[cfg(all(dev_ether, dev_sd))]
+    #[cfg(all(
+        dev_ether,
+        dev_sd,
+        any(test, feature = "drv-sdhci"),
+        any(test, feature = "drv-brcmfmac"),
+        any(test, feature = "drv-ap6256-bt-wpa")
+    ))]
     init_wifi(dt);
+    #[cfg(any(
+        test,
+        all(
+            feature = "drv-bcm2711-pcie",
+            feature = "drv-bcm2711-aux",
+            feature = "drv-xhci",
+            feature = "drv-usb-hid"
+        )
+    ))]
     init_pcie_xhci(dt);
 }

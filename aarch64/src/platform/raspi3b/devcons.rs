@@ -27,6 +27,7 @@ use port::println;
 // - UART2 PL011 (rpi4)
 // - UART3 PL011 (rpi4)
 
+#[allow(dead_code)]
 pub fn init(dt: &DeviceTree) {
     Console::set_uart(|| {
         let uart = MiniUart::new_with_map_ranges(dt);

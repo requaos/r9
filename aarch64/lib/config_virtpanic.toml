@@ -21,6 +21,7 @@ script = 'aarch64/lib/kernel.ld'
 load-address = '0xffff800040080000'
 
 [config]
+features = ["board-virt"]
 platform = "virt"
 # The only difference from config_virt.toml: the existing generic dev
 # mechanism (xtask/src/config.rs) maps this to `--cfg dev_panic`, which

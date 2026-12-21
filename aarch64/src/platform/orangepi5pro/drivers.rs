@@ -361,6 +361,7 @@ impl OpiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-xhci"))]
 impl port::xhci::XhciDma for OpiDma {
     fn alloc(&mut self, size: usize, _align: usize) -> Result<port::xhci::DmaBuf> {
         let alloc = self.alloc_store(size.max(1))?;
@@ -408,6 +409,7 @@ impl port::xhci::XhciDma for OpiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 impl port::sdhci::SdhciDma for OpiDma {
     fn prepare_dma(&self, buf: &[u8], _dir: port::sdhci::DmaDirection) -> Result<u64> {
         let alloc = self.alloc_store(buf.len().max(1))?;
@@ -449,6 +451,7 @@ impl port::sdhci::SdhciDma for OpiDma {
 // Port trait implementations over Mmio
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
 impl port::rk3588_soc::Mmio32 for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -458,6 +461,7 @@ impl port::rk3588_soc::Mmio32 for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 impl port::rk3588_aux::Mmio32 for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -467,6 +471,7 @@ impl port::rk3588_aux::Mmio32 for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-dwmac4"))]
 impl port::dwmac4::DwmacRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -476,6 +481,7 @@ impl port::dwmac4::DwmacRegs for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-uart16550"))]
 impl port::uart16550::UartIo for Mmio {
     fn read_reg(&self, reg_index: usize) -> u32 {
         Mmio::read32(self, reg_index << 2)
@@ -485,6 +491,7 @@ impl port::uart16550::UartIo for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-dwc-pcie"))]
 impl port::dwc_pcie::DwcDbi for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -494,6 +501,7 @@ impl port::dwc_pcie::DwcDbi for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-dwc-pcie"))]
 impl port::dwc_pcie::DwcAtu for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -503,6 +511,7 @@ impl port::dwc_pcie::DwcAtu for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-dwc-pcie"))]
 impl port::dwc_pcie::DwcCfgWindow for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -512,6 +521,7 @@ impl port::dwc_pcie::DwcCfgWindow for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-nvme"))]
 impl port::nvme::NvmeRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -527,6 +537,7 @@ impl port::nvme::NvmeRegs for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-gicv3-its"))]
 impl port::gicv3_its::ItsRegs for Mmio {
     fn read32(&self, offset: usize) -> u32 {
         Mmio::read32(self, offset)
@@ -542,6 +553,7 @@ impl port::gicv3_its::ItsRegs for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-dw-mshc"))]
 impl port::dw_mshc::DwMshcRegs for Mmio {
     fn read32(&self, off: usize) -> u32 {
         Mmio::read32(self, off)
@@ -551,6 +563,7 @@ impl port::dw_mshc::DwMshcRegs for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 impl port::sdhci::SdhciRegs for Mmio {
     fn read8(&self, off: usize) -> u8 {
         Mmio::read8(self, off)
@@ -572,6 +585,7 @@ impl port::sdhci::SdhciRegs for Mmio {
     }
 }
 
+#[cfg(any(test, feature = "drv-xhci"))]
 impl port::xhci::XhciRegs for Mmio {
     fn read8(&self, off: usize) -> u8 {
         Mmio::read8(self, off)
@@ -598,8 +612,10 @@ impl port::xhci::XhciRegs for Mmio {
 // ---------------------------------------------------------------------------
 
 /// Dummy IDMAC seam for the PIO SDIO path (never used by cmd52/cmd53 PIO).
+#[cfg(any(test, feature = "drv-dw-mshc"))]
 pub struct NoDwDma;
 
+#[cfg(any(test, feature = "drv-dw-mshc"))]
 impl port::dw_mshc::DwMshcDma for NoDwDma {
     fn read_desc(&self, _phys: u64) -> port::dw_mshc::IdmacDesc {
         port::dw_mshc::IdmacDesc::default()
@@ -610,10 +626,12 @@ impl port::dw_mshc::DwMshcDma for NoDwDma {
 }
 
 /// SDIO bus adapter over the RK3588 `dw-mshc` SDIO controller (PIO path).
+#[cfg(any(test, feature = "drv-dw-mshc"))]
 pub struct WifiSdioBus {
     host: port::dw_mshc::DwMshc<Mmio, NoDwDma>,
 }
 
+#[cfg(any(test, feature = "drv-dw-mshc"))]
 impl WifiSdioBus {
     pub fn new(regs: Mmio) -> Self {
         Self { host: port::dw_mshc::DwMshc::new(regs, NoDwDma) }
@@ -628,6 +646,7 @@ impl WifiSdioBus {
     }
 }
 
+#[cfg(any(test, all(feature = "drv-dw-mshc", feature = "drv-brcmfmac")))]
 impl port::brcmfmac::SdioBus for WifiSdioBus {
     fn cmd52_read(&mut self, func: u8, addr: u32) -> Result<u8> {
         let resp = self.host.sdio_cmd52(false, func, false, addr, 0)?;

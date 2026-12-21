@@ -5,11 +5,15 @@ use core::cell::{Cell, RefCell};
 use alloc::vec::Vec;
 
 use port::Result;
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 use port::bcm_genet::{GenetRegs, UMAC_MDIO_CMD};
 use port::mem::PhysAddr;
 use port::mem::PhysRange;
+#[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
 use port::phy_bcm54213::BcmMdio;
+#[cfg(any(test, feature = "drv-sdhci"))]
 use port::sdhci::{DmaDirection, SdhciDma, SdhciRegs};
+#[cfg(any(test, feature = "drv-xhci"))]
 use port::xhci::{DmaBuf, XhciDma, XhciRegs};
 
 use crate::deviceutil::map_device_register;
@@ -32,6 +36,17 @@ impl<'a> RegBlockMmio<'a> {
     }
 }
 
+impl RegBlockMmio<'_> {
+    pub fn read64(&self, off: usize) -> u64 {
+        self.block.read64(off)
+    }
+
+    pub fn write64(&self, off: usize, val: u64) {
+        self.block.write64(off, val);
+    }
+}
+
+#[cfg(any(test, feature = "drv-bcm2711-pcie"))]
 impl port::bcm2711_pcie::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
@@ -42,6 +57,7 @@ impl port::bcm2711_pcie::Mmio32 for RegBlockMmio<'_> {
     }
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 impl port::bcm2711_aux::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
@@ -52,6 +68,7 @@ impl port::bcm2711_aux::Mmio32 for RegBlockMmio<'_> {
     }
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-bus"))]
 impl port::bcm2711_bus::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
@@ -62,6 +79,7 @@ impl port::bcm2711_bus::Mmio32 for RegBlockMmio<'_> {
     }
 }
 
+#[cfg(any(test, feature = "drv-dwc2"))]
 impl port::dwc2::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
@@ -72,6 +90,7 @@ impl port::dwc2::Mmio32 for RegBlockMmio<'_> {
     }
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-audio"))]
 impl port::bcm2711_audio::Mmio32 for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
@@ -82,6 +101,7 @@ impl port::bcm2711_audio::Mmio32 for RegBlockMmio<'_> {
     }
 }
 
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 impl GenetRegs for RegBlockMmio<'_> {
     fn read32(&self, off: usize) -> u32 {
         self.block.read(off)
@@ -92,6 +112,7 @@ impl GenetRegs for RegBlockMmio<'_> {
     }
 }
 
+#[cfg(any(test, feature = "drv-xhci"))]
 impl XhciRegs for RegBlockMmio<'_> {
     fn read8(&self, off: usize) -> u8 {
         self.block.read8(off)
@@ -106,7 +127,7 @@ impl XhciRegs for RegBlockMmio<'_> {
     }
 
     fn read64(&self, off: usize) -> u64 {
-        self.block.read64(off)
+        RegBlockMmio::read64(self, off)
     }
 
     fn write32(&self, off: usize, val: u32) {
@@ -114,10 +135,11 @@ impl XhciRegs for RegBlockMmio<'_> {
     }
 
     fn write64(&self, off: usize, val: u64) {
-        self.block.write64(off, val);
+        RegBlockMmio::write64(self, off, val);
     }
 }
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 impl SdhciRegs for RegBlockMmio<'_> {
     fn read8(&self, off: usize) -> u8 {
         self.block.read8(off)
@@ -150,12 +172,14 @@ pub fn map_block(id: &'static str, base: u64, len: usize) -> Result<RegBlock> {
     Ok(RegBlock::new(virt))
 }
 
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 pub struct GenetMdio<'a> {
     block: &'a RegBlock,
     poll_limit: usize,
     cycles_per_us: u32,
 }
 
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 impl<'a> GenetMdio<'a> {
     pub const fn new(block: &'a RegBlock) -> Self {
         Self { block, poll_limit: port::bcm_genet::POLL_LIMIT, cycles_per_us: 1500 }
@@ -188,6 +212,7 @@ impl<'a> GenetMdio<'a> {
     }
 }
 
+#[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
 impl BcmMdio for GenetMdio<'_> {
     fn read(&mut self, phy: u8, reg: u8) -> Result<u16> {
         Self::check(phy, reg)?;
@@ -222,6 +247,7 @@ impl BcmMdio for GenetMdio<'_> {
     }
 }
 
+#[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
 pub fn init_phy(regs: &RegBlock) -> Result<u32> {
     let mut mdio = GenetMdio::new(regs);
     port::phy_bcm54213::init_bcm54213(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
@@ -358,6 +384,7 @@ impl PiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 impl port::bcm_genet::GenetDma for PiDma {
     fn alloc_frame(&self, len: usize) -> Result<u64> {
         Ok(self.alloc_store(len.max(1), 4)?.phys)
@@ -388,6 +415,7 @@ impl port::bcm_genet::GenetDma for PiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-xhci"))]
 impl XhciDma for PiDma {
     fn alloc(&mut self, size: usize, align: usize) -> Result<DmaBuf> {
         let alloc = self.alloc_store(size.max(1), align)?;
@@ -435,6 +463,7 @@ impl XhciDma for PiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 impl SdhciDma for PiDma {
     fn prepare_dma(&self, buf: &[u8], _dir: DmaDirection) -> Result<u64> {
         let alloc = self.alloc_store(buf.len().max(1), 4)?;
@@ -462,6 +491,7 @@ impl SdhciDma for PiDma {
     }
 }
 
+#[cfg(any(test, feature = "drv-bcm-genet"))]
 pub fn genet<'a>(
     regs: &'a RegBlockMmio<'a>,
     dma: &'a PiDma,
@@ -469,52 +499,63 @@ pub fn genet<'a>(
     port::bcm_genet::Genet::new(regs, dma)
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-pcie"))]
 pub fn pcie<'a>(
     regs: &'a RegBlockMmio<'a>,
 ) -> port::bcm2711_pcie::Bcm2711Pcie<'a, RegBlockMmio<'a>> {
     port::bcm2711_pcie::Bcm2711Pcie::new(regs)
 }
 
+#[cfg(any(test, feature = "drv-xhci"))]
 pub fn xhci_caps(regs: &RegBlockMmio<'_>) -> port::xhci::Caps {
     port::xhci::Caps::probe(regs)
 }
 
+#[cfg(any(test, feature = "drv-sdhci"))]
 pub fn sdhci_caps(regs: &RegBlockMmio<'_>) -> port::sdhci::SdhciCaps {
     port::sdhci::Sdhci::new(regs).capabilities()
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 pub fn gpio<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_aux::Gpio<RegBlockMmio<'a>> {
     port::bcm2711_aux::Gpio::new(*regs)
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 pub fn rng200<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_aux::Rng200<RegBlockMmio<'a>> {
     port::bcm2711_aux::Rng200::new(*regs)
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 pub fn pm_watchdog<'a>(
     regs: &'a RegBlockMmio<'a>,
 ) -> port::bcm2711_aux::PmWatchdog<RegBlockMmio<'a>> {
     port::bcm2711_aux::PmWatchdog::new(*regs)
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-bus"))]
 pub fn bsc<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_bus::Bsc<RegBlockMmio<'a>> {
     port::bcm2711_bus::Bsc::new(*regs)
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-bus"))]
 pub fn spi<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_bus::Spi<RegBlockMmio<'a>> {
     port::bcm2711_bus::Spi::new(*regs)
 }
 
+#[cfg(any(test, feature = "drv-dwc2"))]
 pub fn dwc2<'a>(regs: &'a RegBlockMmio<'a>) -> port::dwc2::Dwc2<'a, RegBlockMmio<'a>> {
     port::dwc2::Dwc2::new(regs)
 }
 
+#[cfg(any(test, feature = "drv-bcm2711-audio"))]
 pub fn pwm_audio<'a>(
     regs: &'a RegBlockMmio<'a>,
 ) -> port::bcm2711_audio::PwmAudio<RegBlockMmio<'a>> {
     port::bcm2711_audio::PwmAudio::new(*regs)
 }
 
+#[cfg(any(test, all(feature = "drv-bcm-genet", feature = "drv-phy-bcm54213")))]
 pub fn disable_eee(regs: &RegBlock) -> Result<()> {
     let mut mdio = GenetMdio::new(regs);
     port::phy_bcm54213::disable_eee(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
@@ -522,10 +563,12 @@ pub fn disable_eee(regs: &RegBlock) -> Result<()> {
 
 /// SDIO bus adapter over the SDHCI controller (PIO path): EMMC1's
 /// BCM43455 WiFi uses byte/block CMD52/CMD53 transfers.
+#[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 pub struct WifiSdioBus<'a> {
     host: port::sdhci::Sdhci<'a, RegBlockMmio<'a>, port::sdhci::NoDma>,
 }
 
+#[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 impl<'a> WifiSdioBus<'a> {
     pub fn new(regs: &'a RegBlockMmio<'a>) -> Self {
         Self { host: port::sdhci::Sdhci::new(regs) }
@@ -536,6 +579,7 @@ impl<'a> WifiSdioBus<'a> {
     }
 }
 
+#[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 impl port::brcmfmac::SdioBus for WifiSdioBus<'_> {
     fn cmd52_read(&mut self, func: u8, addr: u32) -> Result<u8> {
         self.host.sdio_read_byte(func, addr)

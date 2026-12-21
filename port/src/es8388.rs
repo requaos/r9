@@ -129,6 +129,7 @@ impl<T: I2cBus + ?Sized> I2cBus for &T {
     }
 }
 
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
 impl<M: crate::rk3588_aux::Mmio32> I2cBus for crate::rk3588_aux::RkI2c<M> {
     fn write(&self, addr7: u8, data: &[u8]) -> Result<()> {
         crate::rk3588_aux::RkI2c::write(self, addr7, data)
@@ -139,6 +140,7 @@ impl<M: crate::rk3588_aux::Mmio32> I2cBus for crate::rk3588_aux::RkI2c<M> {
     }
 }
 
+#[cfg(any(test, feature = "drv-k1-aux"))]
 impl<'a, M: crate::k1_aux::Mmio32> I2cBus for crate::k1_aux::K1I2c<'a, M> {
     fn write(&self, addr7: u8, data: &[u8]) -> Result<()> {
         self.write_bytes(addr7, data)

@@ -11,4 +11,5 @@ script = 'aarch64/lib/kernel.ld'
 load-address = '0xffff800002080000'
 
 [config]
+features = ["board-orangepi5pro"]
 platform = "orangepi5pro"

@@ -13,6 +13,7 @@ script = 'aarch64/lib/kernel.ld'
 load-address = '0xffff800040080000'
 
 [config]
+features = ["board-virt"]
 platform = "virt"
 dev = ["gpu"]
 

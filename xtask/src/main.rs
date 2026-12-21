@@ -1,7 +1,7 @@
 use xtask::config::{
-    Configuration, QemuOverrides, apply_netdev, apply_to_build_step, apply_to_clippy_step,
-    apply_to_qemu_step_with_overrides, apply_to_test_step, apply_virt_netdev, prepare_initrd_dtb,
-    virt_resolved,
+    Configuration, FeatureOverrides, QemuOverrides, apply_netdev, apply_to_build_step,
+    apply_to_check_step, apply_to_clippy_step, apply_to_qemu_step_with_overrides,
+    apply_to_test_step, apply_virt_netdev, prepare_initrd_dtb, virt_resolved,
 };
 use xtask::{Arch, DynError, Profile, Result, bootstrap, env_or, image, uregcheck};
 use std::{
@@ -97,6 +97,8 @@ fn main() {
                 clap::arg!(--config <name> "Configuration")
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
                     .default_value("default"),
+                clap::arg!(--features <csv> "Comma-separated Cargo feature names for kernel crates; overrides --spec and [config].features"),
+                clap::arg!(--spec <path> "Path to normalizedSpec.json whose hardware.kernelFeatures array selects kernel features"),
                 clap::arg!(--verbose "Print commands"),
             ]),
         )
@@ -145,11 +147,15 @@ fn main() {
                 clap::arg!(--config <name> "Configuration")
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
                     .default_value("default"),
+                clap::arg!(--features <csv> "Comma-separated Cargo feature names for kernel crates; overrides --spec and [config].features"),
+                clap::arg!(--spec <path> "Path to normalizedSpec.json whose hardware.kernelFeatures array selects kernel features"),
                 clap::arg!(--verbose "Print commands"),
             ]),
         )
         .subcommand(clap::Command::new("check").about("Runs check").args(&[
             clap::arg!(--json "Output messages as json"),
+            clap::arg!(--features <csv> "Comma-separated Cargo feature names for kernel crates; overrides --spec"),
+            clap::arg!(--spec <path> "Path to normalizedSpec.json whose hardware.kernelFeatures array selects kernel features"),
             clap::arg!(--verbose "Print commands"),
         ]))
         .subcommand(
@@ -550,10 +556,18 @@ fn verbose(matches: &clap::ArgMatches) -> bool {
     matches.get_flag("verbose")
 }
 
+fn feature_overrides(matches: &clap::ArgMatches) -> FeatureOverrides {
+    FeatureOverrides {
+        features: matches.try_get_one::<String>("features").ok().flatten().cloned(),
+        spec: matches.try_get_one::<String>("spec").ok().flatten().map(PathBuf::from),
+    }
+}
+
 struct BuildStep {
     arch: Arch,
     config: Configuration,
     profile: Profile,
+    overrides: FeatureOverrides,
     verbose: bool,
 }
 
@@ -562,9 +576,10 @@ impl BuildStep {
         let arch = Arch::from(matches);
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
+        let overrides = feature_overrides(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, verbose }
+        Self { arch, config, profile, overrides, verbose }
     }
 
     fn run(self) -> Result<()> {
@@ -577,7 +592,8 @@ impl BuildStep {
             &self.arch.target(),
             &self.profile,
             workspace().to_str().unwrap(),
-        );
+            &self.overrides,
+        )?;
 
         cmd.current_dir(workspace());
         cmd.arg("--workspace");
@@ -3230,6 +3246,7 @@ struct ClippyStep {
     arch: Arch,
     config: Configuration,
     profile: Profile,
+    overrides: FeatureOverrides,
     verbose: bool,
 }
 
@@ -3238,16 +3255,17 @@ impl ClippyStep {
         let arch = Arch::from(matches);
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
+        let overrides = feature_overrides(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, verbose }
+        Self { arch, config, profile, overrides, verbose }
     }
 
     fn run(self) -> Result<()> {
         let mut cmd = Command::new(cargo());
         cmd.arg("clippy");
 
-        apply_to_clippy_step(&mut cmd, &self.config);
+        apply_to_clippy_step(&mut cmd, &self.config, &self.overrides)?;
 
         cmd.current_dir(workspace());
         cmd.arg("--workspace");
@@ -3285,7 +3303,7 @@ impl ClippyStep {
         if self.arch == Arch::Aarch64 {
             let mut kernel = Command::new(cargo());
             kernel.arg("clippy");
-            apply_to_clippy_step(&mut kernel, &self.config);
+            apply_to_clippy_step(&mut kernel, &self.config, &self.overrides)?;
             kernel.current_dir(workspace());
             kernel.arg("--package").arg("aarch64").arg("--bins");
             kernel.arg("--target").arg("aarch64-unknown-none");
@@ -3303,7 +3321,7 @@ impl ClippyStep {
         if self.arch == Arch::X86_64 {
             let mut kernel = Command::new(cargo());
             kernel.arg("clippy");
-            apply_to_clippy_step(&mut kernel, &self.config);
+            apply_to_clippy_step(&mut kernel, &self.config, &self.overrides)?;
             kernel.current_dir(workspace());
             kernel.arg("--package").arg("x86_64").arg("--bins");
             kernel.arg("--target").arg("x86_64-unknown-none");
@@ -3321,7 +3339,7 @@ impl ClippyStep {
         if self.arch == Arch::Riscv64 {
             let mut kernel = Command::new(cargo());
             kernel.arg("clippy");
-            apply_to_clippy_step(&mut kernel, &self.config);
+            apply_to_clippy_step(&mut kernel, &self.config, &self.overrides)?;
             kernel.current_dir(workspace());
             kernel.arg("--package").arg("riscv64").arg("--bins");
             kernel.arg("--target").arg("riscv64gc-unknown-none-elf");
@@ -3345,15 +3363,17 @@ impl ClippyStep {
 /// for any arch we care about.
 struct CheckStep {
     json_output: bool,
+    overrides: FeatureOverrides,
     verbose: bool,
 }
 
 impl CheckStep {
     fn new(matches: &clap::ArgMatches) -> Self {
         let json_output = matches.get_flag("json");
+        let overrides = feature_overrides(matches);
         let verbose = verbose(matches);
 
-        Self { json_output, verbose }
+        Self { json_output, overrides, verbose }
     }
 
     fn run(self) -> Result<()> {
@@ -3482,7 +3502,14 @@ impl CheckStep {
 
         for cmd_args in [bins_lib_package_cmd_args, benches_tests_package_cmd_args].concat() {
             let mut cmd = Command::new(cargo());
-            cmd.args(cmd_args);
+            let applies_features = cmd_args.windows(2).any(|w| {
+                w[0] == "--package"
+                    && matches!(w[1].as_str(), "aarch64" | "riscv64" | "x86_64" | "port")
+            });
+            cmd.args(&cmd_args);
+            if applies_features {
+                apply_to_check_step(&mut cmd, &self.overrides)?;
+            }
             if self.json_output {
                 cmd.arg("--message-format=json").arg("--quiet");
             }

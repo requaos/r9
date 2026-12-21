@@ -7,3 +7,6 @@ buildflags = [
 [link]
 script = 'x86_64/lib/kernel.ld'
 load-address = '0xffffffff80200000'
+
+[config]
+features = ["board-q35"]
