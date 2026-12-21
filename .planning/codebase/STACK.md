@@ -279,4 +279,37 @@ Harvey's C Plan 9 userland (and, since Phase 9, Rust `std` programs) under QEMU.
 
 ---
 
-*Stack analysis: 2026-11-30*
+## Update 2026-12-21 — launch base, desktop and GPU stack
+
+- **Nix launch layer:** `nix/launch/{image,venue,plan,vm}.nix`, `r9-vm.sh` and
+  `prelude.expect`; `r9Image` builds Fossil root disks with `pkg-publish`,
+  `mkfossil --verify` and optional host-realized `gen-0001`; `gates/nix/*.nix`
+  declare gates as configurations; `flake.nix` exposes `r9-vm`, `r9Image`,
+  `boot-r9-*` (many as `mkVmApp` aliases), `gfx05-a64` and
+  `checks.venus-oracle`.
+- **Desktop and graphics userland:** `sys/src/lib/r9-venus` (Venus protocol
+  writer, ringless client, transport), `sys/src/libstd_r9/examples/gfx05`
+  (Vulkan/Venus triangle), `sys/src/lib/r9-desktop-config` + `rio` desktop
+  configuration/startup, and the pure-Rust examples (`rio`, `acme`, `sam`,
+  `guitools`, `games`, `factotum`, `r9-rebuild`, `netmgr`, …).
+  `nix/modules/r9/desktop-apps.nix` and `nix/modules/r9-node-options.nix`
+  project the options; `docs/r9-nix-options-reference.md` reads 395 leaves at
+  this tree (regenerate through `R9_UPDATE_OPTION_DOCS=1` on
+  `sys/src/lib/r9-nixcfg`'s options test).
+- **Kernels:** `x86_64/lib/config_q35desktop.toml` and
+  `kernel-q35-desktop-release` (T5); `aarch64/lib/config_virtdesktop.toml` and
+  `kernel-virt-desktop-release`; `virtdesktop-debug` /
+  `kernel-virt-desktop-debug` for the current `gfx05-a64` gate (`36c760a6`).
+- **QEMU:** stock devshell QEMU 11.1.2 for x86_64 KVM/GL
+  (`virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M`, `egl-headless` or
+  GTK GL under Xvfb); `nix/qemu-virgl.nix` packages QEMU 11.1.2 with
+  virglrenderer 1.3.0 + MoltenVK and Cocoa GL on Darwin
+  (`nix/qemu-virgl-{cocoa-gl-listener,darwin-no-map-fixed}.patch`,
+  `nix/virglrenderer-macos-venus-inprocess.patch`).
+- **Records/options:** `docs/r9-desktop-convergence-plan.md`,
+  `docs/r9-x64-gate-venues.md`, `docs/r9-nix-options-reference.md` (395 leaves;
+  regeneration command in `14-02-SUMMARY.md`).
+
+---
+
+*Stack analysis: 2026-11-30; launch-base and Phase 14 update: 2026-12-21*

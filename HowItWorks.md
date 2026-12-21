@@ -54,8 +54,39 @@ and `xtask/manifests/{arm64,amd64}/desktop-base.toml` with store-delivered packa
 `r9-wallpapers`, and resident-supervised `plumber`, `cpusrv`, and `crlsync` alongside
 session-owned `rio`. The Venus GL/3D path on `virtio-gpu-gl-pci` is exercised by
 `gates/nix/gfx05-a64.nix` (`nix run .#gfx05-a64`) and `gates/nix/gfx05-x64.nix`.
+Most other `boot-r9-*` gates now boot a Fossil root from an r9 Nix configuration
+through the launch base (`nix/launch/r9-vm.sh`, `gates/nix/*.nix`): the
+bootstrap named in the boot string runs `r9-rebuild install` on a fresh root
+(or `boot-activate` on a root that has a generation), and the resident
+supervisor runs the configuration's hooks and units. `r9Image`
+(`nix/launch/image.nix`) packs the base tree, signed package index, store
+blobs and source trees into the root image.
 `cargo xtask ureg-check` compares the two register layouts with the pinned
 `sys/bootstrap/{arm64,amd64}/include/ureg.h` headers (35 and 26 fields).
+
+### The launch base (LB-1 … LB-4)
+
+A gate on the common base is an r9 Nix configuration under `gates/nix/` (a
+node module and a venue). `nix/launch/plan.nix` composes the boot string, root
+disk and QEMU arguments from the node and `nix/launch/venue.nix`;
+`nix/launch/r9-vm.sh` runs `prelude.expect`, which spawns QEMU, records the
+console, fails on a panic, `r9-system: FAIL` or timeout, and prints the boot
+wall clock before handing over to the series' tail (`gates/<arch>/*.tail`).
+`r9Image` builds the Fossil root from the configuration: the base tree,
+`/cfg/r9/{configuration.nix,pkgs.idx,pkgs-store/}` and
+`environment.sourceTrees`. At boot the bootstrap (`init=/rc/bin/r9-bootstrap`)
+installs `gen-0001` when `/cfg/r9/current` is absent and execs `init`; the
+launch base's `termrc`/`cpurc` start `r9-rebuild boot-activate`, the resident
+supervisor at `/srv/r9-sup.ctl`. It binds the generation's `sw/<objtype>/bin`
+before `/bin`, runs the three hook phases (`boot.preActivationCommands`,
+`system.activationScripts.<name>` in name order, `boot.postBootCommands`), and
+keeps units alive. A root with no `/cfg/r9` gets no bootstrap, so paqfs gates
+stay unchanged. LB-1 landed the activation, hooks and supervisor; the wave-2
+work (boot unsealing, key genesis, fleet agent) is in `r9-rebuild`'s
+`nvram.rs`, `bootstrap.rs` and `agent.rs`; LB-3 landed `r9Image`, the venue,
+`r9-vm` and the prelude; LB-4 moves the 54 `boot-r9-*` apps one at a time to
+this base. The current wave records are in `docs/launch-base/` and
+`docs/r9-x64-gate-venues.md`.
 
 ## aarch64
 
@@ -1152,6 +1183,36 @@ off its 9P dispatch loop.
 Both depend on the transport keeping initialized memory stable and exclusive
 until detach. Range checks and a mutable borrow of the wrapper alone cannot
 establish that another mapping does not alias it.
+
+#### VirtIO-GPU, Venus and the desktop (Phase 14)
+
+`port/src/virtio.rs` carries the modern virtio-gpu transport and synchronous
+controlq; both architectures bind `1af4:1050`, negotiate
+`VIRGL | RESOURCE_BLOB | CONTEXT_INIT` and take the Venus capset-4 branch
+when the host offers it (`decode_capset_info_resp` reads QEMU's 40-byte reply
+and `select_venus_capset` stops at its zero entries). The hostmem aperture is
+BAR 4; `RESOURCE_CREATE_BLOB`/`RESOURCE_MAP_BLOB` through it backs
+host-mappable staging blobs and the boot-time `devgpu: blob map selftest` and
+`devgpu: readback selftest` markers. T5's `x86_64/lib/config_q35desktop.toml`
+adds virtio-input (keyboard runes to `/dev/cons`, tablet to `/dev/draw/mousex`),
+host-mode scanout and live resize; both desktop kernels bind the same B8G8R8A8
+scanout format. `#G` and `#I` enforce Plan 9 owner/permission checks and, for
+a bound principal session, `mesh.authority.groups` capabilities (`gpu` for
+`#G` clone: `port/src/devperm.rs`).
+
+`sys/src/lib/r9-venus` speaks the Venus command stream directly
+(`protocol`, `ringless`); `sys/src/libstd_r9/examples/gfx05` creates a
+host-visible `VkDeviceMemory`, exports it as a `#G` blob, renders the triangle,
+waits for its fence inside the submission, reads the blob back through `#G`'s
+`load`, and presents it into a rio window. The kernel's present protocol
+(`HostBlit::blit`) returns the copy's rows into the destination image as well
+as the scanout; `#G`'s ctl `blit` remains the root draw. The Venus oracle
+(`gates/gpu/venus-oracle`, flake check `venus-oracle`) decodes the same streams
+with virglrenderer's own `vkr_cs` in `r9-venus`'s and `gfx05`'s tests. The
+desktop configuration is shared (`gates/nix/desktop.nix`; per-arch nodes differ
+in `system.arch` and `boot.kernelProfile`), booted by `desktop-a64.nix` and
+`desktop-x64.nix`; the shared evidence rules and their results are Contract 6
+in `docs/r9-desktop-convergence-plan.md` §9.2–§9.4.
 
 ### devsd
 

@@ -678,4 +678,46 @@ assert!(buf.iter().all(|&b| b == 0xa5), "an overflow refusal must leave the buff
 
 ---
 
-*Testing analysis: 2026-11-30*
+## Update 2026-12-21 — launch-base gates, desktop and GPU evidence
+
+- **Common-base gates (LB-1/LB-3/LB-4).** Moved `boot-r9-*` apps keep their app
+  name, pass marker and CI job; the app becomes a one-line `mkVmApp` alias to
+  `nix run .#r9-vm -- gates/nix/<gate>.nix`. The prelude
+  (`nix/launch/prelude.expect`) owns spawn, capture, timeout, panic and
+  `r9-system: FAIL` checks, the whole-capture check and the wall-clock line;
+  each series keeps a tail under `gates/<arch>/*.tail`. Each moved gate is
+  proven by two green runs and normalized capture parity against its retired
+  script's baseline (`docs/r9-x64-gate-venues.md`: LB-3 Task 6, LB-4 Steps
+  1–2). `cargo xtask gate`'s full-tier app pin exempted the `r9-vm` smoke app
+  (`a0b8abe0`).
+- **Desktop evidence rules (Contract 6).**
+  `docs/r9-desktop-convergence-plan.md` §9.2 is the shared rule table
+  (E-BOOT-1/2, E-LOGIN-1, E-RES-1, E-LIVE-1..3, E-INPUT-1..3, E-FALLBACK-1,
+  E-ACME-1, E-PLUMB-1, E-SAM-1, E-PROGS-1). `nix/gates/desktop-evidence.sh` is
+  the paqfs baseline (records observations, never declares a pass);
+  `nix/gates/desktop-root-evidence.sh` boots launch-base roots through the
+  `r9-vm` plan and writes meta/captures under `target/gates/`.
+  `nix run .#r9-vm -- gates/nix/desktop-a64.nix` and `desktop-x64.nix` are the
+  declaring gates (manual/local only, D-32; no CI jobs). The tails
+  `gates/aarch64/desktop-a64.tail` (two-boot convergence markers) and
+  `gates/x86_64/desktop-x64.tail` (QMP/pixel-driven seat) apply them.
+- **GPU/Venus gates.** `gates/gpu/gpu-smoke.sh` runs the 2D/GL device on both
+  architectures (`qemu-virgl` on Darwin for the cocoa legs);
+  `gates/gpu/desktop-smoke-x64.sh` is T5's q35 desktop kernel gate (KVM/TCG
+  legs: bootargs, host, resize, control); `gates/nix/gfx05-x64.nix` runs via
+  `gates/x86_64/gfx05-x64-window.sh <hook|software> nix run .#r9-vm --
+  gates/nix/gfx05-x64.nix` with `gates/x86_64/gfx05-x64-count.py` reading
+  grabs; `gfx05-a64` is a flake app over `gates/nix/gfx05-a64.nix`.
+  `checks.<system>.venus-oracle` runs 19 `r9-venus` + 4 `gfx05` tests against
+  `gates/gpu/venus-oracle`.
+- **Known test gaps (this tree):** the `x86_64` crate's test targets do not
+  compile under a q35 cfg set with `dev_exec` and `dev_ether` (the desktop
+  profile; unfixed, plan 14-02 §7 gap 8b); no CI job runs the desktop or GL
+  gates (D-32); `tools/mig-verify` does not compile since T3 removed the old
+  `host_blit` trait method (plan 14-02 T7 finding 7); LB-4 Step 2's three
+  blocked gates (`boot-r9-tier1`, `boot-r9-mem-pressure`,
+  `boot-r9-std-suite-a64`) remain on their legacy apps.
+
+---
+
+*Testing analysis: 2026-11-30; launch-base and Phase 14 update: 2026-12-21*

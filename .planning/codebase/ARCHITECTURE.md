@@ -329,4 +329,47 @@ so ordinary `std` programs run as static ELF64 (until plan 09-18, as Plan 9 `a.o
 
 ---
 
-*Architecture analysis: 2026-11-30*
+## Update 2026-12-21 — launch base, desktop convergence and Phase 14
+
+The sections above are the 2026-11-30 map. Material changes since:
+
+- **Launch base (LB-1/LB-3).** `gates/nix/*.nix` are r9 Nix configurations (a
+  node module plus a host-side venue); `nix/launch/image.nix` (`r9Image`)
+  builds a Fossil root disk (`root.img`, `index.img`) from a configuration,
+  base manifest, signed package index, store blobs and source trees.
+  `nix/launch/{venue,plan,vm}.nix`, `nix/launch/r9-vm.sh` and
+  `prelude.expect` compose the boot string, artifact and QEMU argv and drive a
+  series tail (`gates/<arch>/*.tail`) with capture, panic, timeout and
+  whole-capture checks plus a wall clock. At boot `/rc/bin/r9-bootstrap`
+  (`init=`) runs `r9-rebuild install` when `/cfg/r9/current` is absent and then
+  execs the architecture's `init`; `r9-rebuild boot-activate` is the resident
+  supervisor at `/srv/r9-sup.ctl`, running `boot.preActivationCommands`,
+  `system.activationScripts.<name>` (name order) and `boot.postBootCommands`
+  hooks and units. See `docs/launch-base/README.md`. Moved `boot-r9-*` apps
+  keep their names and markers; per-gate shell scripts are retired one at a
+  time (LB-4 Steps 1–2 in `docs/r9-x64-gate-venues.md`).
+- **Desktop configuration and gates.** One shared module
+  `gates/nix/desktop.nix` with `desktop-a64-node.nix` and
+  `desktop-x64-node.nix` (differing only in `system.arch` and
+  `boot.kernelProfile`), and gate files `desktop-a64.nix` (HVF, 2D) and
+  `desktop-x64.nix` (KVM, GL/Venus on a GTK GL window under Xvfb). Both boot a
+  Fossil root and install `gen-0001` on boot 1; both are manual/local only
+  (D-32; no CI job). Evidence rules (Contract 6) and runs are in
+  `docs/r9-desktop-convergence-plan.md` §9.2–§9.4. The desktop userland is
+  r9's own Rust programs; the desktop manifests resolve no Harvey tree.
+- **GPU / Venus paths.** Modern virtio-gpu transport (`port/src/virtio.rs`)
+  with Venus capset-4 decode (40-byte reply), hostmem BAR 4
+  `RESOURCE_MAP_BLOB` aperture, host-mappable blob selftests, readback into the
+  2D scanout, and T5's `x86_64/lib/config_q35desktop.toml` (virtio-input,
+  host-mode scanout, live resize; both desktop kernels bind B8G8R8A8).
+  `sys/src/lib/r9-venus` (`protocol`, `ringless`) and `gfx05` render, export
+  and present a triangle through `#G` and devdraw's present protocol
+  (`HostBlit::blit` returns rows into the destination image; `#G` ctl `blit`
+  is the root draw). `#G`/`#I` enforce Plan 9 owner/permission checks
+  (`port/src/devperm.rs`) and bound-principal capabilities (`gpu`, etc.).
+  `gates/gpu/venus-oracle` and flake check `venus-oracle` decode the Venus
+  streams in `r9-venus`/`gfx05` tests.
+
+---
+
+*Architecture analysis: 2026-11-30; launch-base and Phase 14 update: 2026-12-21*

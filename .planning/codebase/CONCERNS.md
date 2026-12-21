@@ -853,4 +853,41 @@ rank and watchdog checks (`port/src/smp.rs:578-587`); raspi3b boots are unverifi
 
 ---
 
-*Concerns audit: 2026-11-30*
+## Update 2026-12-21 — Phase 14 and launch-base open items
+
+- **T6 / Contract 6 on x86_64 (desktop-x64 gate, manual only):** E-BOOT-1/2,
+  E-LOGIN-1, E-RES-1 and E-PROGS-1 as written are met; E-INPUT-3 is partly met
+  ("named clients intact" not checked); E-LIVE-1..3, E-INPUT-1/2,
+  E-FALLBACK-1, E-ACME-1, E-PLUMB-1 and E-SAM-1 are NOT RUN; T5's resize rule
+  is NOT MET (recorded, not enforced — the desktop keeps its boot-time extent
+  after the GTK window grows); E-PROGS-1's 93+2 names are not reconciled with
+  the 99-file/35-crate baseline. The gate has no flake app or CI job and its
+  first boot is 738–807 s on a Fossil root under KVM (plan 14-02 T6
+  table/notes).
+- **S-C is open:** `boot-r9-desktop` is still the arm64 paqfs script;
+  `desktop.paq` and `nix/gates/boot-r9-desktop.sh` await retirement; the
+  convergence test has not been green twice on each venue under all Contract 6
+  rules.
+- **T7:** `gfx05` has no desktop manifest entry yet; `gates/nix/gfx05-a64.nix`
+  currently boots the debug desktop kernel (`36c760a6`; the release desktop
+  kernel crashes at boot on the Venus readback selftest due to a `port/src`
+  stack buffer, and the follow-up branch `083d1347` is not merged at this
+  tree); the `x86_64` crate's tests do not compile under a q35 desktop cfg set
+  (plan 14-02 §7 gap 8b) and `tools/mig-verify` does not compile since T3
+  removed the old `host_blit` trait method. The T7.2 `#G` owner-check note is
+  addressed in-tree by `81e44241`/`931baffa`; the plan text predates them.
+- **LB-4 Step 2 blockers:** `boot-r9-tier1` fails on union `create` in
+  `/lib/tier1` (fix on unmerged branch `fix/namec-mcreate-tier1`, `d8a425b1`);
+  `boot-r9-mem-pressure` hits `fossilsrv` OOM at the 8 MiB cap (Fossil heap
+  floor 32 MiB + 4 MiB cache); `boot-r9-std-suite-a64` fails two Fossil-owner
+  metadata pins plus one pre-existing main red — all recorded in
+  `docs/r9-x64-gate-venues.md` ("LB-4 Step 2 — gates stopped on blockers").
+  No CI leg runs the desktop or GL device (D-32).
+- **Records stale until final fold-in:** `docs/r9-x64-gate-venues.md` closing
+  rewrite, the final 54-app count and retired-script list, and the regenerated
+  `docs/r9-nix-options-reference.md`; owner ticks in `REQUIREMENTS.md` /
+  `ROADMAP.md` (see `14-02-SUMMARY.md`).
+
+---
+
+*Concerns audit: 2026-11-30; launch-base and Phase 14 update: 2026-12-21*

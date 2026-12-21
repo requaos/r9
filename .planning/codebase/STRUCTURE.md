@@ -327,4 +327,45 @@ r9/
 
 ---
 
-*Structure analysis: 2026-11-30*
+## Update 2026-12-21 — launch base and Phase 14 layout
+
+New or moved paths since the 2026-11-30 map:
+
+- `nix/launch/`: `image.nix` (`r9Image`), `venue.nix`, `plan.nix`, `vm.nix`,
+  `r9-vm.sh`, `prelude.expect`.
+- `gates/nix/`: declarative gate configurations (node modules and host-side
+  venue files), including `desktop.nix`, `desktop-{a64,x64}.nix` and their
+  nodes, `gfx05-{a64,x64}.nix`, `fossil-root-*`, `r9pkgs-switch-*`,
+  `smoke-*`, `net-smoke-a64`, `smp-stress-a64`, `std-a64`, `std-suite-x64`.
+  Many `boot-r9-*` apps in `flake.nix` are one-line `mkVmApp` aliases to
+  `gates/nix/*.nix`; the matching `nix/gates/*.sh` scripts retire as their
+  last apps move.
+- `gates/<arch>/*.tail`: series tails used by `prelude.expect` (for example
+  `desktop-a64.tail`, `desktop-x64.tail`, `gfx05-{a64,x64}.tail`,
+  `smoke-x64-{chain,cpu}.tail`). Drivers not yet moved remain
+  `gates/<arch>/*.expect`.
+- `xtask/manifests/{arm64,amd64}/desktop-base.toml`, `xtask/fixtures/desktop/`
+  and `xtask/fixtures/root/`: the desktop base tree, fixtures and launch-base
+  bootstrap/termrc/cpurc. `xtask/manifests/arm64/desktop.toml` still bakes the
+  paqfs desktop until S-C; `amd64` has no `desktop.toml` (the desktop package
+  set is declared in `gates/nix/desktop.nix`).
+- `sys/src/lib/r9-venus/` (Venus stream protocol, ringless client, transport),
+  `sys/src/libstd_r9/examples/gfx05/` (GFX-05 program),
+  `sys/src/libstd_r9/examples/netmgr/` (2026-12-21),
+  `sys/src/lib/r9-desktop-config/` and `nix/modules/r9/desktop-apps.nix`;
+  other desktop examples (`rio`, `acme`, `sam`, `guitools`, `games`,
+  `factotum`, `r9-rebuild`, `cpusrv`, `plumber`, …).
+- `gates/gpu/`: `gpu-smoke.sh`, `desktop-smoke-x64.sh`, `README.md`,
+  `venus-oracle/`; `nix/qemu-virgl.nix` plus
+  `nix/qemu-virgl-{cocoa-gl-listener,darwin-no-map-fixed}.patch` and
+  `nix/virglrenderer-macos-venus-inprocess.patch` on Darwin;
+  `nix/gates/desktop-evidence.sh` (paqfs baseline) and
+  `nix/gates/desktop-root-evidence.sh` (launch-base roots through the `r9-vm`
+  plan).
+- `docs/r9-desktop-convergence-plan.md`, `docs/r9-x64-gate-venues.md` and
+  `.planning/phases/14-guide-phase-7-graphics/14-02-{PLAN,SUMMARY}.md` record
+  the convergence work.
+
+---
+
+*Structure analysis: 2026-11-30; launch-base and Phase 14 update: 2026-12-21*

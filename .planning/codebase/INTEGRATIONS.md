@@ -271,4 +271,33 @@ substrate, the **GRUB2/xorriso/OVMF** boot-image chain, **GitHub Actions** CI, a
 
 ---
 
-*Integration audit: 2026-11-30*
+## Update 2026-12-21 — launch-base CI and Phase 14 venues
+
+- The CI and venue notes above are the 2026-11-30 snapshot.
+  `.github/workflows/gates.yml` now carries the five LB-3 launch-base jobs
+  (`boot-r9-fossil-root` first, `boot-r9-fossil-root-x64`,
+  `boot-r9-fossil-root-uefi-x64`, `boot-r9-r9pkgs-switch`,
+  `boot-r9-r9pkgs-switch-x64`; `8e067536`), and moved `boot-r9-*` jobs keep
+  their names and commands while running as `r9-vm` configurations
+  (`gates/nix/*.nix`, `nix/launch/*`). Desktop and GPU gates
+  (`desktop-a64.nix`, `desktop-x64.nix`, `gfx05-x64.nix`, `gfx05-a64`,
+  `desktop-evidence.sh`) are manual/local only (D-32; no CI job).
+  `gfx05-a64` is a flake app (`mkVmApp`); `desktop-x64` and `gfx05-x64` need
+  host tools outside the launcher closure (Xvfb, xdotool, ImageMagick
+  `import`, python3).
+- Venues/tools: the x86_64 KVM host (i7-1260P) is the GL/Venus measurement
+  venue; Apple Silicon `aarch64-darwin` with `nix/qemu-virgl.nix` (QEMU
+  11.1.2 + virglrenderer 1.3.0 + MoltenVK) runs the HVF 2D and Venus legs;
+  `desktop-x64` ran under KVM with a GTK GL window. Launch-base and desktop
+  images do not use the old `R9_HARVEY_*` supply: the desktop manifests are
+  pure Rust fixtures and `r9Image` builds root disks from configurations.
+  `qemu-virgl` is Darwin-only; the macOS Venus blob fixes are
+  `nix/qemu-virgl-{cocoa-gl-listener,darwin-no-map-fixed}.patch` and
+  `nix/virglrenderer-macos-venus-inprocess.patch`.
+- `docs/r9-x64-gate-venues.md` records the current wall clocks and
+  capture-parity rows; `docs/r9-desktop-convergence-plan.md` §3 records the
+  host split and contracts.
+
+---
+
+*Integration audit: 2026-11-30; launch-base and Phase 14 update: 2026-12-21*
