@@ -334,6 +334,41 @@ fn create_write_read_stat_readdir_and_remove() {
 }
 
 #[test]
+fn stat_records_answer_a_non_empty_muid_alongside_the_uid() {
+    let mut handler = fresh();
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            create(2, 0, b"owned", 0o644, r9_9p::ORDWR),
+            stat(3, 0),
+            clunk(4, 0),
+            attach(5, 1, b"1001"),
+            walk(6, 1, 2, &[b"adm"]),
+            stat(7, 2),
+            walk(8, 2, 3, &[b"ctl"]),
+            stat(9, 3),
+        ],
+    );
+    outcome.expect("clean");
+    for (tag, reply) in [(3, &replies[3]), (7, &replies[7]), (9, &replies[9])] {
+        let entry = stat_of(rstat_bytes(reply));
+        assert_eq!(entry.uid, b"1001".to_vec(), "tag {tag}: uid");
+        assert_eq!(entry.muid, entry.uid, "tag {tag}: muid does not repeat the uid");
+        assert!(!entry.muid.is_empty(), "tag {tag}: muid is empty");
+    }
+    let listed = listing(&mut handler);
+    assert!(listed.len() >= 2, "{listed:?}");
+    for entry in &listed {
+        let name = String::from_utf8_lossy(&entry.name);
+        assert_eq!(entry.uid, b"1001".to_vec(), "{name}: uid");
+        assert_eq!(entry.muid, entry.uid, "{name}: muid does not repeat the uid");
+        assert!(!entry.muid.is_empty(), "{name}: muid is empty");
+    }
+}
+
+#[test]
 fn a_2100_char_name_is_created_walked_listed_and_removed() {
     let mut handler = fresh();
     let name = vec![b'n'; 2_100];

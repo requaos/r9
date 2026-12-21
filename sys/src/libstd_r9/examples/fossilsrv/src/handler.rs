@@ -301,7 +301,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             name,
             uid: uid.to_vec(),
             gid: b"r9".to_vec(),
-            muid: Vec::new(),
+            muid: uid.to_vec(),
             ..Stat::default()
         }
     }
@@ -316,7 +316,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             name: last_name(&self.ctl),
             uid: uid.to_vec(),
             gid: b"r9".to_vec(),
-            muid: Vec::new(),
+            muid: uid.to_vec(),
             ..Stat::default()
         }
     }
@@ -329,7 +329,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             name: last_name(path),
             uid: uid.to_vec(),
             gid: b"r9".to_vec(),
-            muid: Vec::new(),
+            muid: uid.to_vec(),
             ..Stat::default()
         }
     }
@@ -344,7 +344,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             name: name.to_vec(),
             uid: uid.to_vec(),
             gid: b"r9".to_vec(),
-            muid: Vec::new(),
+            muid: uid.to_vec(),
             ..Stat::default()
         }
     }
