@@ -1286,7 +1286,13 @@ pub(crate) fn exec_prologue_with_bootargs(
         (b"nobootprompt", b"embed"),
         (b"readparts", b"0"),
     ];
-    seed.extend(bootconf.pairs().filter(|(k, _)| *k != b"meshscale"));
+    for (k, v) in bootconf.pairs().filter(|(k, _)| *k != b"meshscale" && !k.contains(&b'/')) {
+        if let Some(slot) = seed.iter_mut().find(|(ek, _)| *ek == k) {
+            slot.1 = v;
+        } else {
+            seed.push((k, v));
+        }
+    }
     seed.push((b"meshscale", meshscale.as_bytes()));
     let root_env = port::devenv::seed_root_group(&seed);
     println!("devenv: seeded cputype=arm64 nobootprompt=embed readparts=0");

@@ -7,13 +7,13 @@
 use port::fdt::DeviceTree;
 
 /// Reject oversized input rather than silently changing a value by
-/// truncation. The bound excludes the terminating NUL.
-pub const MAX_CMDLINE: usize = 256;
+/// truncation. The bound excludes the terminating NUL (2048 accommodates
+/// bare-metal firmware bootargs such as Pi 4B start4.elf + cmdline.txt).
+pub const MAX_CMDLINE: usize = 2048;
 
-/// The bootconf pair cap -- defensive headroom over the one- or
-/// two-pair lines the images actually carry (init= alone); exceeded is
-/// a loud named error like every other malformed-input class here.
-pub const MAX_BOOTCONF_PAIRS: usize = 32;
+/// The bootconf pair cap -- headroom over firmware-prepended parameters plus
+/// r9 bootconf pairs.
+pub const MAX_BOOTCONF_PAIRS: usize = 64;
 
 /// Property under /chosen containing the launcher-supplied boot string.
 const BOOTARGS_PROP: &str = "bootargs";
