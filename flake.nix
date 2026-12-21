@@ -1573,18 +1573,10 @@ EARLY
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-swap-tier2-x64";
           };
-          # Phase 13 (plan 13-01, STOR-14): the x86_64 virtio-blk
-          # persistence gate — two boots over one pair of disk images
-          # (the transitional device at slot 3, the modern-only at slot
-          # 4), QEMU killed outright after each, and each disk compared
-          # byte for byte with the host's own model.
-          boot-r9-sd-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-sd-x64" ./nix/gates/sd-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-sd-x64";
-          };
+          # LB-4 Step 4 (STOR-14): the x86_64 virtio-blk persistence gate on the
+          # launch base — Fossil root at slot 3 (#S/sdF0), transitional data disk
+          # at slot 4 (#S/sdF1) and modern-only data disk at slot 5 (#S/sdF2).
+          boot-r9-sd-x64 = mkVmApp "boot-r9-sd-x64" "sd-x64.nix";
           # STOR-13 / STOR-10: live two-boot x86_64 Fossil root gate (BIOS)
           # over the dual-disk Fossil image + R9VIDX01 index.
           boot-r9-fossil-root-x64 = mkVmApp "boot-r9-fossil-root-x64" "fossil-root-x64.nix";
