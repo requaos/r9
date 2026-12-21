@@ -27,6 +27,7 @@ pub use self::desktop_apps::{
     AudioMuxSpec, AudioRole, ChatSpec, DESKTOP_CUSTOMIZATION_GROUPS, DesktopBarSpec,
     DesktopFbconsSpec, DesktopPlumberSpec, DesktopRole, GpuRole, R9SlRole, UpasImapSpec,
     UpasSpec, WebfsSpec, desktop_customization_leaves, project_desktop_settings,
+    project_startup_windows,
 };
 use self::desktop_apps::{
     desktop_invariant, desktop_normalized, validate_audio_mux, validate_webfs,
@@ -77,6 +78,7 @@ pub enum LeafType {
     ListOfStr,
     ListOfInt,
     IntOrStr,
+    ListOfAttrs,
     Attrs,
     AttrsOfStr,
     AttrsOfInt,
@@ -1256,6 +1258,11 @@ impl NodeSpec {
         let vdbar_map = get_submap(&desktop_map, "vdbar")?;
         let desktop_raw = project_desktop_settings(&desktop_map)?;
         let desktop_checked = r9_desktop_config::validate(&desktop_raw);
+        let startup_windows = project_startup_windows(&desktop_map)?;
+        // When settings fail, spec.validate_invariants must see no startup
+        // windows so the settings error (rows 1-24) is reported first.
+        let startup_windows_for_spec =
+            if desktop_checked.is_ok() { startup_windows } else { Vec::new() };
         let bar_map = get_submap(&desktop_map, "bar")?;
         let plumber_map = get_submap(&desktop_map, "plumber")?;
         let fbcons_map = get_submap(&desktop_map, "fbcons")?;
@@ -1330,6 +1337,7 @@ impl NodeSpec {
                 font: opt_str(&fbcons_map, "services.desktop.fbcons.font", "font")?,
             },
             settings: desktop_checked.clone().unwrap_or_default(),
+            startup_windows: startup_windows_for_spec,
         };
 
         let gpu_map = get_submap(&services, "gpu")?;
@@ -1977,6 +1985,8 @@ impl NodeSpec {
         )?;
 
         r9_desktop_config::validate(&self.services.desktop.settings.to_raw())
+            .map_err(desktop_invariant)?;
+        r9_desktop_config::validate_startup_windows(&self.services.desktop.startup_windows)
             .map_err(desktop_invariant)?;
 
         Ok(())

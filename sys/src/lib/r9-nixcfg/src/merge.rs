@@ -732,7 +732,7 @@ fn is_attrs_leaf(leaf_type: LeafType) -> bool {
 }
 
 fn is_list_leaf(leaf_type: LeafType) -> bool {
-    matches!(leaf_type, LeafType::ListOfStr | LeafType::ListOfInt)
+    matches!(leaf_type, LeafType::ListOfStr | LeafType::ListOfInt | LeafType::ListOfAttrs)
 }
 
 fn is_scalar_value(value: &NixValue) -> bool {
@@ -755,6 +755,7 @@ fn expected_for_leaf(leaf_type: LeafType) -> &'static str {
         LeafType::Enum(_) => "enum string",
         LeafType::ListOfStr => "list of strings",
         LeafType::ListOfInt => "list of integers",
+        LeafType::ListOfAttrs => "list of attrsets",
         LeafType::IntOrStr => "int or string",
         LeafType::Attrs | LeafType::AttrsOfStr | LeafType::AttrsOfInt | LeafType::AttrsOfAttrs => {
             "attrset"

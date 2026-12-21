@@ -497,6 +497,18 @@ in
                     font = config.services.desktop.fbcons.font;
                   };
                   inherit (config.services.desktop) background effects input shell theme;
+                } // lib.optionalAttrs (builtins.length config.services.desktop.startupWindows > 0) {
+                  startupWindows = map
+                    (w: {
+                      command = w.command;
+                      x = w.x;
+                      y = w.y;
+                      width = w.width;
+                      height = w.height;
+                      label = w.label;
+                      workspace = w.workspace;
+                    })
+                    config.services.desktop.startupWindows;
                 };
                 audio = {
                   enable = config.services.audio.enable;

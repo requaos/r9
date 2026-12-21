@@ -241,7 +241,19 @@ pub fn lookup_pointer<'a>(
 ) -> Option<&'a serde_json::Value> {
     let mut current = value;
     for segment in pointer {
-        current = current.as_object()?.get(segment)?;
+        match current.as_object()?.get(segment) {
+            Some(next) => current = next,
+            None if pointer.len() == 3
+                && pointer[0] == "services"
+                && pointer[1] == "desktop"
+                && pointer[2] == "startupWindows" =>
+            {
+                // Contract C: startupWindows is omitted from canonical JSON when empty.
+                static OMITTED: serde_json::Value = serde_json::Value::Null;
+                return Some(&OMITTED);
+            }
+            None => return None,
+        }
     }
     Some(current)
 }
@@ -260,6 +272,7 @@ pub fn format_leaf_type(leaf_type: LeafType) -> String {
         }
         LeafType::ListOfStr => "list of str".to_owned(),
         LeafType::ListOfInt => "list of int".to_owned(),
+        LeafType::ListOfAttrs => "list of attrsets".to_owned(),
         LeafType::IntOrStr => "int or str".to_owned(),
         LeafType::Attrs => "attrs".to_owned(),
         LeafType::AttrsOfStr => "attrs of str".to_owned(),
@@ -486,6 +499,9 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
             add_code(&mut codes, "E_DESKTOP_CHORD_TIMING")
         }
         "services.desktop.input.scroll.linesPerStep" => add_code(&mut codes, "E_DESKTOP_SCROLL"),
+        "services.desktop.startupWindows" => {
+            add_code(&mut codes, "E_DESKTOP_STARTUP_WINDOW");
+        }
         "services.desktop.bar.position" => add_code(&mut codes, "E_DESKTOP_BAR_POS"),
         "services.audio.mux.sampleRate" => add_code(&mut codes, "E_AUDIO_SAMPLE_RATE"),
         "services.audio.mux.channels" => add_code(&mut codes, "E_AUDIO_CHANNELS"),
@@ -739,6 +755,9 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "services.desktop.vdbar.enable" => "Encoded as vdbar flag in svc/desktop.cfg.",
         "services.desktop.vdbar.localWorkspaces" => "Encoded as workspaces in svc/desktop.cfg.",
         "services.desktop.autoLaunch" => "Encoded as autolaunch lines in svc/desktop.cfg.",
+        "services.desktop.startupWindows" => {
+            "Encoded as startupWindow lines in svc/desktop.cfg."
+        }
         "services.desktop.exportRemoteRio" => "Emits beacon.rio unit.",
         "services.desktop.bar.enable" => "Emits bar daemon unit.",
         "services.desktop.bar.position"

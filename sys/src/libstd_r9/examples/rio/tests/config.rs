@@ -100,7 +100,12 @@ fn cfg(preset: &str, border: i64) -> Vec<u8> {
         ..RawDesktopSettings::default()
     };
     let settings = validate(&raw).expect("valid settings");
-    let launch = LaunchMeta { vdbar: true, workspaces: 4, autolaunch: vec!["acme".into()] };
+    let launch = LaunchMeta {
+        vdbar: true,
+        workspaces: 4,
+        autolaunch: vec!["acme".into()],
+        startup_windows: vec![],
+    };
     encode(&DesktopFile { launch, settings, legacy: false }).expect("encodable")
 }
 

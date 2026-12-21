@@ -50,14 +50,63 @@ let
   controlChars = map
     (n: builtins.fromJSON "\"\\u${lib.fixedWidthString 4 "0" (lib.toHexString n)}\"")
     (lib.range 1 31 ++ [ 127 ]);
+  stringHasControl = s:
+    builtins.any (c: builtins.elem c controlChars) (lib.stringToCharacters s);
   isGuestPath = s:
     let len = builtins.stringLength s;
     in len >= 2 && len <= 1024 && lib.hasPrefix "/" s
-      && !(builtins.any (c: builtins.elem c controlChars) (lib.stringToCharacters s))
+      && !(stringHasControl s)
       && builtins.all (c: c != "" && c != "." && c != "..")
         (lib.splitString "/" (builtins.substring 1 len s));
 
   inRange = lo: hi: v: v >= lo && v <= hi;
+
+  startupOffsetDigitsOk = digits:
+    digits != null
+      && builtins.stringLength digits <= 5
+      && builtins.fromJSON digits <= 16384;
+
+  isStartupXText = s:
+    builtins.match "(0|100|[1-9][0-9]?)%" s != null
+    || (
+      let m = builtins.match "(left|center|right)([+-](0|[1-9][0-9]*))?" s;
+      in m != null
+        && (builtins.elemAt m 1 == null || startupOffsetDigitsOk (builtins.elemAt m 2))
+    );
+  isStartupYText = s:
+    builtins.match "(0|100|[1-9][0-9]?)%" s != null
+    || (
+      let m = builtins.match "(top|middle|bottom)([+-](0|[1-9][0-9]*))?" s;
+      in m != null
+        && (builtins.elemAt m 1 == null || startupOffsetDigitsOk (builtins.elemAt m 2))
+    );
+  isStartupSizeText = s:
+    builtins.match "(100|[1-9][0-9]?)%" s != null
+    || (
+      let m = builtins.match "full([+-](0|[1-9][0-9]*))?" s;
+      in m != null
+        && (builtins.elemAt m 0 == null || startupOffsetDigitsOk (builtins.elemAt m 1))
+    );
+  isStartupAxis = v: textOk:
+    if builtins.isInt v then inRange (-16384) 16384 v
+    else if builtins.isString v then textOk v
+    else false;
+  isStartupSize = v:
+    if builtins.isInt v then inRange 1 16384 v
+    else if builtins.isString v then isStartupSizeText v
+    else false;
+  isStartupCommand = s:
+    builtins.isString s
+    && (
+      let len = builtins.stringLength s;
+      in len >= 1 && len <= 256 && !(stringHasControl s)
+    );
+  isStartupLabel = s:
+    builtins.isString s
+    && (
+      let len = builtins.stringLength s;
+      in len >= 1 && len <= 64 && !(stringHasControl s)
+    );
 
   desktopChecks =
     let
@@ -66,6 +115,7 @@ let
       font = d.shell.font;
       bindings = d.input.mouse.bindings;
       step = d.input.scroll.linesPerStep;
+      windows = d.startupWindows;
       check = code: path: ok: message: { inherit code path ok message; };
     in
     [
@@ -154,7 +204,34 @@ let
       (check "E_DESKTOP_SCROLL" "input.scroll.linesPerStep"
         (if builtins.isInt step then step >= 1 else step == "page")
         "must be a positive integer or \"page\"")
-    ];
+      (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows" (builtins.length windows <= 32)
+        "must hold at most 32 startup windows")
+    ]
+    ++ lib.concatLists (lib.imap0
+      (i: w: [
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].command"
+          (isStartupCommand w.command)
+          "must be 1..=256 bytes without control bytes")
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].x"
+          (isStartupAxis w.x isStartupXText)
+          "must be a valid x geometry")
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].y"
+          (isStartupAxis w.y isStartupYText)
+          "must be a valid y geometry")
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].width"
+          (isStartupSize w.width)
+          "must be a valid width geometry")
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].height"
+          (isStartupSize w.height)
+          "must be a valid height geometry")
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].label"
+          (w.label == null || isStartupLabel w.label)
+          "must be 1..=64 bytes without control bytes")
+        (check "E_DESKTOP_STARTUP_WINDOW" "startupWindows[${toString i}].workspace"
+          (inRange 0 64 w.workspace)
+          "must be 0..64")
+      ])
+      windows);
 
   # findFirst stops forcing checks at the first failure, so later checks may
   # assume earlier ones held and exactly one desktop assertion can be false.
@@ -239,6 +316,21 @@ in
         autoLaunch = mkOption {
           type = types.listOf types.str;
           default = [ "acme" ];
+        };
+        startupWindows = mkOption {
+          type = types.listOf (types.submodule {
+            options = {
+              command = mkOption { type = types.str; };
+              x = mkOption { type = types.either types.int types.str; };
+              y = mkOption { type = types.either types.int types.str; };
+              width = mkOption { type = types.either types.int types.str; };
+              height = mkOption { type = types.either types.int types.str; };
+              label = mkOption { type = types.nullOr types.str; default = null; };
+              workspace = mkOption { type = types.int; default = 0; };
+            };
+          });
+          default = [ ];
+          description = "Declarative rio startup windows (Contract C).";
         };
         exportRemoteRio = mkEnableOption "Export desktop over 9P2000.aead RRF1/RRI1";
         bar = {

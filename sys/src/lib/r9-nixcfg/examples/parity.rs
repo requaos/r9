@@ -19,6 +19,7 @@ const VALID_FIXTURES: &[&str] = &[
     "valid-desktop-bounds-max.nix",
     "valid-desktop-long-paths.nix",
     "valid-desktop-merge.nix",
+    "valid-desktop-startup-windows.nix",
 ];
 
 const INVALID_FIXTURES: &[(&str, &str)] = &[
@@ -30,6 +31,9 @@ const INVALID_FIXTURES: &[(&str, &str)] = &[
     ("invalid-desktop-scroll-zero.nix", "E_DESKTOP_SCROLL"),
     ("invalid-desktop-disabled.nix", "E_DESKTOP_COLOR"),
     ("invalid-desktop-binding-113.nix", "E_DESKTOP_BINDING_CONFLICT"),
+    ("invalid-desktop-startup-x-offset.nix", "E_DESKTOP_STARTUP_WINDOW"),
+    ("invalid-desktop-startup-count.nix", "E_DESKTOP_STARTUP_WINDOW"),
+    ("invalid-desktop-startup-first-order.nix", "E_DESKTOP_BORDER"),
 ];
 
 const ARCHES: &[&str] = &["x86_64", "aarch64"];

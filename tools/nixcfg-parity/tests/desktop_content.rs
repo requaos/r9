@@ -487,3 +487,37 @@ fn t8_6_paqfs_disk_bridge_is_retired_from_the_boot_script() {
     assert!(boot.contains("gpu_res="));
     assert!(boot.contains("desktop_autologin="));
 }
+#[test]
+fn desktop_startup_windows_host_nix_and_r9_nixcfg_agree() {
+    let root = repo_root();
+    let fixture = root.join("gates/nixcfg/fixtures/valid-desktop-startup-windows.nix");
+    let evaluated = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        fixture.to_str().expect("fixture path"),
+        "x86_64",
+    )
+    .expect("valid-desktop-startup-windows.nix evaluates");
+    let lock = fs::read_to_string(root.join("gates/nixcfg/flake.lock")).expect("flake.lock");
+    let lock: serde_json::Value = serde_json::from_str(&lock).expect("flake.lock JSON");
+    let rev = lock["nodes"]["nixpkgs"]["locked"]["rev"].as_str().expect("nixpkgs rev");
+    let fleet = root.join("nix/lib/eval-r9-fleet.nix");
+    let expr = format!(
+        "let nixpkgs = builtins.getFlake \"github:NixOS/nixpkgs/{rev}\"; \
+         fleetLib = import {} {{ inherit (nixpkgs) lib; }}; \
+         node = fleetLib.evalR9Node {{ module = {}; arch = \"x86_64\"; }}; \
+         in node.spec",
+        fleet.display(),
+        fixture.display()
+    );
+    let nix_spec = nix_eval_json(&root, &expr);
+    let rust_spec: serde_json::Value =
+        serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("rust JSON");
+    assert_eq!(nix_spec, rust_spec, "host Nix and r9-nixcfg startup window specs agree");
+    let windows = nix_spec["services"]["desktop"]["startupWindows"]
+        .as_array()
+        .expect("startupWindows array");
+    assert_eq!(windows.len(), 5);
+    assert_eq!(windows[2]["x"], "right+16384");
+    assert_eq!(windows[3]["x"], -16384);
+    assert_eq!(windows[3]["label"], serde_json::Value::Null);
+}

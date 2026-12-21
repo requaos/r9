@@ -23,7 +23,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use guitools::pixel::{Image, Rgba as Px};
-use r9_desktop_config::{LaunchMeta, Modifiers, ResolvedDesktop, Rgba, ScrollStep};
+use r9_desktop_config::{
+    GeometryValue, LaunchMeta, Modifiers, ResolvedDesktop, Rgba, ScrollStep, StartupWindow,
+};
 use r9_draw::color::{Color, RGBA32};
 use r9_draw::damage::{CompositeSupport, DamageReader};
 use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
@@ -995,13 +997,126 @@ pub fn prepare_style_with(
 pub struct LaunchPlan {
     pub workspaces: u32,
     pub autolaunch: Vec<String>,
+    pub startup_windows: Vec<StartupWindow>,
 }
 
 pub fn launch_plan(meta: Option<&LaunchMeta>) -> LaunchPlan {
     meta.map_or_else(LaunchPlan::default, |m| LaunchPlan {
         workspaces: m.workspaces,
         autolaunch: m.autolaunch.clone(),
+        startup_windows: m.startup_windows.clone(),
     })
+}
+
+fn signed_offset(rest: &str) -> i64 {
+    if rest.is_empty() {
+        return 0;
+    }
+    if let Some(digits) = rest.strip_prefix('+') {
+        digits.parse::<i64>().unwrap_or(0)
+    } else if let Some(digits) = rest.strip_prefix('-') {
+        -digits.parse::<i64>().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn text_percent(text: &str) -> Option<i64> {
+    text.strip_suffix('%')?.parse::<i64>().ok()
+}
+
+fn split_anchor(text: &str, anchors: &[&str]) -> Option<(usize, i64)> {
+    for (index, anchor) in anchors.iter().enumerate() {
+        if let Some(rest) = text.strip_prefix(*anchor) {
+            if rest.is_empty()
+                || rest.starts_with('+')
+                || rest.starts_with('-')
+            {
+                return Some((index, signed_offset(rest)));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_startup_size(value: &GeometryValue, dimension: i64) -> i64 {
+    let raw = match value {
+        GeometryValue::Px(n) => *n,
+        GeometryValue::Text(text) => {
+            if let Some(rest) = text.strip_prefix("full") {
+                dimension + signed_offset(rest)
+            } else if let Some(percent) = text_percent(text) {
+                dimension * percent / 100
+            } else {
+                dimension
+            }
+        }
+    };
+    raw.clamp(1, dimension.max(1))
+}
+
+fn resolve_startup_x(value: &GeometryValue, screen: Rectangle, width: i64) -> i64 {
+    let min_x = i64::from(screen.min.x);
+    let max_x = i64::from(screen.max.x);
+    let screen_width = i64::from(screen.dx());
+    match value {
+        GeometryValue::Px(n) => min_x + n,
+        GeometryValue::Text(text) => {
+            if let Some(percent) = text_percent(text) {
+                min_x + screen_width * percent / 100
+            } else if let Some((anchor, offset)) =
+                split_anchor(text, &["left", "center", "right"])
+            {
+                match anchor {
+                    0 => min_x + offset,
+                    1 => min_x + (screen_width - width) / 2 + offset,
+                    _ => max_x - width + offset,
+                }
+            } else {
+                min_x
+            }
+        }
+    }
+}
+
+fn resolve_startup_y(value: &GeometryValue, screen: Rectangle, height: i64) -> i64 {
+    let min_y = i64::from(screen.min.y);
+    let max_y = i64::from(screen.max.y);
+    let screen_height = i64::from(screen.dy());
+    match value {
+        GeometryValue::Px(n) => min_y + n,
+        GeometryValue::Text(text) => {
+            if let Some(percent) = text_percent(text) {
+                min_y + screen_height * percent / 100
+            } else if let Some((anchor, offset)) =
+                split_anchor(text, &["top", "middle", "bottom"])
+            {
+                match anchor {
+                    0 => min_y + offset,
+                    1 => min_y + (screen_height - height) / 2 + offset,
+                    _ => max_y - height + offset,
+                }
+            } else {
+                min_y
+            }
+        }
+    }
+}
+
+/// Resolve a validated startup window against the screen rectangle (Contract C).
+pub fn resolve_startup_rect(screen: Rectangle, window: &StartupWindow) -> Rectangle {
+    let screen = screen.canonical();
+    let width = i64::from(screen.dx());
+    let height = i64::from(screen.dy());
+    let w = resolve_startup_size(&window.width, width);
+    let h = resolve_startup_size(&window.height, height);
+    let min_x = i64::from(screen.min.x);
+    let max_x = i64::from(screen.max.x);
+    let min_y = i64::from(screen.min.y);
+    let max_y = i64::from(screen.max.y);
+    let x = resolve_startup_x(&window.x, screen, w).clamp(min_x, (max_x - w).max(min_x));
+    let y = resolve_startup_y(&window.y, screen, h).clamp(min_y, (max_y - h).max(min_y));
+    Rectangle::from_coords(x as i32, y as i32, (x + w) as i32, (y + h) as i32)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1115,6 +1230,8 @@ pub struct WindowedDesktop {
     capture_lost: bool,
     /// A sink that closed its mouse mid-gesture and is still owed a final zero.
     lost_sink: Option<WinId>,
+    /// The implicit initial window created for the legacy launch path.
+    implicit_initial: Option<WinId>,
 }
 
 impl WindowedDesktop {
@@ -1124,6 +1241,18 @@ impl WindowedDesktop {
     }
 
     pub fn with_style(screen: Rectangle, style: DesktopStyle) -> (Self, WinId) {
+        let (desktop, initial) =
+            Self::for_launch(screen, style, &LaunchPlan::default());
+        (desktop, initial.expect("the legacy launch plan creates an initial window"))
+    }
+
+    /// Build a desktop for `plan`: the legacy path creates its initial window,
+    /// while a plan with explicit startup windows starts empty.
+    pub fn for_launch(
+        screen: Rectangle,
+        style: DesktopStyle,
+        plan: &LaunchPlan,
+    ) -> (Self, Option<WinId>) {
         let screen = screen.canonical();
         let mut wm = WindowManager::native(screen);
         wm.apply_style(&style.resolved);
@@ -1145,10 +1274,16 @@ impl WindowedDesktop {
             last_pulse: None,
             capture_lost: false,
             lost_sink: None,
+            implicit_initial: None,
         };
-        let initial = desktop.initial_window_rect();
-        let id = desktop.alloc_term_window(Some(initial));
-        (desktop, id)
+        if plan.startup_windows.is_empty() {
+            let initial = desktop.initial_window_rect();
+            let id = desktop.alloc_term_window(Some(initial));
+            desktop.implicit_initial = Some(id);
+            (desktop, Some(id))
+        } else {
+            (desktop, None)
+        }
     }
 
     /// Swap the style between frames; shells, focus, Z-order, IDs and snarf are untouched.
@@ -1220,20 +1355,67 @@ impl WindowedDesktop {
     }
 
     pub fn alloc_term_window(&mut self, rect: Option<Rectangle>) -> WinId {
+        self.alloc_term_window_with_label(rect, None)
+    }
+
+    pub fn alloc_term_window_with_label(
+        &mut self,
+        rect: Option<Rectangle>,
+        label: Option<&str>,
+    ) -> WinId {
         let chosen = rect.unwrap_or_else(|| self.default_new_rect());
         let spec = format!("-r {} {} {} {}", chosen.min.x, chosen.min.y, chosen.max.x, chosen.max.y);
         let previous = self.wm.focused();
         let id = self.wm.alloc_window("rc", &spec);
         if let Some(win) = self.wm.window_mut(id) {
-            win.label = format!("rc {id}");
+            win.label = label.map_or_else(|| format!("rc {id}"), str::to_owned);
         }
         self.terms.insert(id, TermWindow::default());
         self.focus_lost(previous);
         id
     }
 
-    /// Create the workspaces and autolaunch windows a launch plan asks for.
+    /// Create the workspaces and startup windows a launch plan asks for.
     pub fn apply_launch(&mut self, plan: &LaunchPlan) -> Vec<DesktopAction> {
+        if !plan.startup_windows.is_empty() {
+            if let Some(initial) = self.implicit_initial.take()
+                && self.terms.len() == 1
+                && self.wm.windows().len() == 1
+            {
+                self.remove_window(initial);
+            }
+            let max_workspace = plan
+                .startup_windows
+                .iter()
+                .map(|window| window.workspace.max(0) as u32)
+                .max()
+                .unwrap_or(0)
+                .min(64);
+            let desk_count = plan.workspaces.max(max_workspace).min(64);
+            for n in 2..=desk_count {
+                let _ = self.wm.execute_vdesk_script(&format!("new local desk{n}"));
+            }
+            let mut actions = Vec::new();
+            for window in &plan.startup_windows {
+                let rect = resolve_startup_rect(self.wm.screen(), window);
+                let win_id =
+                    self.alloc_term_window_with_label(Some(rect), window.label.as_deref());
+                if window.workspace > 0 {
+                    let _ = self.wm.move_to_vdesk(win_id, window.workspace as u32);
+                }
+                let placed =
+                    self.wm.window(win_id).map_or_else(|| self.wm.screen(), |w| w.rect);
+                actions.push(DesktopAction::SpawnShell { win_id, rect: placed });
+                if window.command != "rc" {
+                    actions.push(DesktopAction::SendInput {
+                        win_id,
+                        data: format!("{}\n", window.command),
+                    });
+                }
+            }
+            return actions;
+        }
+        self.implicit_initial = None;
         for n in 2..=plan.workspaces.min(64) {
             let _ = self.wm.execute_vdesk_script(&format!("new local desk{n}"));
         }
@@ -3308,7 +3490,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
 
     let PreparedStyle { style, font, diagnostic, wallpaper } = prepared;
     log_all(diagnostic.map(|d| format!("rio: {d}")));
-    let (mut desktop, initial_win) = WindowedDesktop::with_style(screen, style);
+    let (mut desktop, initial_win) = WindowedDesktop::for_launch(screen, style, &launch);
     let mut renderer = SceneRenderer::new(FsAssets, font, &desktop.style.theme);
     if let Some(wallpaper) = wallpaper {
         renderer.install_wallpaper(wallpaper);
@@ -3340,8 +3522,10 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
 
-    let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
-    native.start_window_session(initial_win, initial_rect, &mut desktop);
+    if let Some(initial_win) = initial_win {
+        let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
+        native.start_window_session(initial_win, initial_rect, &mut desktop);
+    }
     let launch_actions = desktop.apply_launch(&launch);
     native.run(&mut desktop, launch_actions);
     native.sync_live_windows(&mut desktop);
@@ -3716,11 +3900,16 @@ impl Native {
         let draw_img = display.alloc_image(inner, RGBA32, false, Color::WHITE).ok().and_then(|img| {
             if display.publish_named(&img, &winname).is_ok() { Some(img) } else { None }
         });
+        let label = desktop
+            .wm
+            .window(win_id)
+            .map(|window| window.label.clone())
+            .unwrap_or_else(|| format!("rc {win_id}"));
         let shared = Arc::new(WinDevShared::new(
             win_id,
             winname,
             inner,
-            format!("rc {win_id}"),
+            label,
             Arc::clone(&desktop.snarf),
         ));
         shared.set_scroll_source(desktop.scroll_file.clone());
@@ -4409,5 +4598,366 @@ mod tests {
         let mut plain = Command::new("rc");
         apply_shell_env(&mut plain, false);
         assert_eq!(plain.get_envs().count(), 0);
+    }
+
+    fn startup_window(
+        command: &str,
+        x: GeometryValue,
+        y: GeometryValue,
+        width: GeometryValue,
+        height: GeometryValue,
+        label: Option<&str>,
+        workspace: i64,
+    ) -> StartupWindow {
+        StartupWindow {
+            command: command.into(),
+            x,
+            y,
+            width,
+            height,
+            label: label.map(str::to_owned),
+            workspace,
+        }
+    }
+
+    fn gtext(text: &str) -> GeometryValue {
+        GeometryValue::Text(text.into())
+    }
+
+    fn gpx(n: i64) -> GeometryValue {
+        GeometryValue::Px(n)
+    }
+
+    fn resolve(
+        screen: Rectangle,
+        x: GeometryValue,
+        y: GeometryValue,
+        width: GeometryValue,
+        height: GeometryValue,
+    ) -> Rectangle {
+        resolve_startup_rect(
+            screen,
+            &startup_window("rc", x, y, width, height, None, 0),
+        )
+    }
+
+    #[test]
+    fn startup_resolution_matches_contract_on_common_screens() {
+        let s = Rectangle::from_coords(0, 0, 1024, 768);
+        let cases = [
+            (
+                gtext("left+10"),
+                gtext("top+20"),
+                gtext("50%"),
+                gtext("50%"),
+                Rectangle::from_coords(10, 20, 522, 404),
+            ),
+            (
+                gtext("center"),
+                gtext("middle"),
+                gpx(512),
+                gpx(384),
+                Rectangle::from_coords(256, 192, 768, 576),
+            ),
+            (
+                gtext("right"),
+                gtext("bottom"),
+                gpx(512),
+                gpx(384),
+                Rectangle::from_coords(512, 384, 1024, 768),
+            ),
+            (
+                gtext("center+10"),
+                gtext("bottom-10"),
+                gpx(512),
+                gpx(384),
+                Rectangle::from_coords(266, 374, 778, 758),
+            ),
+            (
+                gtext("left"),
+                gtext("top"),
+                gtext("full+100"),
+                gtext("full-100"),
+                Rectangle::from_coords(0, 0, 1024, 668),
+            ),
+            (
+                gtext("100%"),
+                gtext("100%"),
+                gtext("50%"),
+                gtext("50%"),
+                Rectangle::from_coords(512, 384, 1024, 768),
+            ),
+            (
+                gtext("left-500"),
+                gtext("top-500"),
+                gpx(100),
+                gpx(100),
+                Rectangle::from_coords(0, 0, 100, 100),
+            ),
+            (
+                gtext("right+500"),
+                gtext("bottom+500"),
+                gpx(100),
+                gpx(100),
+                Rectangle::from_coords(924, 668, 1024, 768),
+            ),
+            (
+                gtext("left"),
+                gtext("top"),
+                gpx(2000),
+                gpx(2000),
+                Rectangle::from_coords(0, 0, 1024, 768),
+            ),
+            (
+                gtext("right"),
+                gtext("bottom"),
+                gpx(0),
+                gpx(-5),
+                Rectangle::from_coords(1023, 767, 1024, 768),
+            ),
+            (
+                gtext("50%"),
+                gtext("25%"),
+                gtext("1%"),
+                gtext("1%"),
+                Rectangle::from_coords(512, 192, 522, 199),
+            ),
+        ];
+        for (i, (x, y, w, h, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(resolve(s, x, y, w, h), expected, "1024x768 case {i}");
+        }
+
+        let s = Rectangle::from_coords(0, 0, 1920, 1080);
+        assert_eq!(
+            resolve(s, gtext("center+1"), gtext("middle-2"), gtext("50%"), gtext("50%")),
+            Rectangle::from_coords(481, 268, 1441, 808)
+        );
+        assert_eq!(
+            resolve(s, gtext("right-3"), gtext("bottom-4"), gtext("50%"), gtext("50%")),
+            Rectangle::from_coords(957, 536, 1917, 1076)
+        );
+        assert_eq!(
+            resolve(s, gtext("left"), gtext("top"), gtext("full-100"), gtext("full+100")),
+            Rectangle::from_coords(0, 0, 1820, 1080)
+        );
+        assert_eq!(
+            resolve(s, gtext("25%"), gtext("75%"), gtext("33%"), gtext("1%")),
+            Rectangle::from_coords(480, 810, 1113, 820)
+        );
+        assert_eq!(
+            resolve(s, gtext("right+16384"), gtext("bottom+16384"), gtext("50%"), gtext("50%")),
+            Rectangle::from_coords(960, 540, 1920, 1080)
+        );
+
+        let s = Rectangle::from_coords(0, 0, 3840, 2160);
+        assert_eq!(
+            resolve(s, gtext("center"), gtext("middle"), gtext("50%"), gtext("50%")),
+            Rectangle::from_coords(960, 540, 2880, 1620)
+        );
+        assert_eq!(
+            resolve(s, gtext("right"), gtext("bottom"), gtext("50%"), gtext("50%")),
+            Rectangle::from_coords(1920, 1080, 3840, 2160)
+        );
+        assert_eq!(
+            resolve(s, gtext("25%"), gtext("75%"), gtext("33%"), gtext("1%")),
+            Rectangle::from_coords(960, 1620, 2227, 1641)
+        );
+        assert_eq!(
+            resolve(s, gtext("center+100"), gtext("middle-100"), gtext("full+16384"), gtext("full-100")),
+            Rectangle::from_coords(0, 0, 3840, 2060)
+        );
+        assert_eq!(
+            resolve(s, gtext("left"), gtext("top"), gtext("full-100"), gtext("full-100")),
+            Rectangle::from_coords(0, 0, 3740, 2060)
+        );
+        assert_eq!(
+            resolve(s, gtext("left"), gtext("top"), gtext("full-16384"), gtext("50%")),
+            Rectangle::from_coords(0, 0, 1, 1080)
+        );
+    }
+
+    #[test]
+    fn startup_resolution_clamps_to_nonzero_screen_and_edges() {
+        let s = Rectangle::from_coords(100, 50, 1124, 818);
+        assert_eq!(
+            resolve(s, gtext("left+10"), gtext("top+20"), gtext("50%"), gtext("50%")),
+            Rectangle::from_coords(110, 70, 622, 454)
+        );
+        assert_eq!(
+            resolve(s, gtext("center"), gtext("middle"), gpx(512), gpx(384)),
+            Rectangle::from_coords(356, 242, 868, 626)
+        );
+        assert_eq!(
+            resolve(s, gtext("right"), gtext("bottom"), gpx(512), gpx(384)),
+            Rectangle::from_coords(612, 434, 1124, 818)
+        );
+        assert_eq!(
+            resolve(s, gtext("50%"), gtext("50%"), gpx(512), gpx(384)),
+            Rectangle::from_coords(612, 434, 1124, 818)
+        );
+        assert_eq!(
+            resolve(s, gpx(-500), gpx(5000), gpx(512), gpx(384)),
+            Rectangle::from_coords(100, 434, 612, 818)
+        );
+        assert_eq!(
+            resolve(s, gtext("left-16384"), gtext("bottom+16384"), gpx(0), gpx(1)),
+            Rectangle::from_coords(100, 817, 101, 818)
+        );
+        assert_eq!(
+            resolve(s, gtext("right+16384"), gtext("middle+16384"), gpx(512), gpx(384)),
+            Rectangle::from_coords(612, 434, 1124, 818)
+        );
+    }
+
+    #[test]
+    fn startup_launch_spawns_in_order_ignores_autolaunch_and_uses_workspaces() {
+        let screen = Rectangle::from_coords(0, 0, 1024, 768);
+        let plan = LaunchPlan {
+            workspaces: 4,
+            autolaunch: vec!["ignored".into()],
+            startup_windows: vec![
+                startup_window(
+                    "rc",
+                    gtext("left+0"),
+                    gtext("top+0"),
+                    gpx(512),
+                    gpx(384),
+                    Some("term"),
+                    0,
+                ),
+                startup_window(
+                    "acme -a b",
+                    gtext("center"),
+                    gtext("middle"),
+                    gtext("50%"),
+                    gtext("full-100"),
+                    None,
+                    2,
+                ),
+                startup_window(
+                    "rc",
+                    gtext("right"),
+                    gtext("bottom"),
+                    gtext("full"),
+                    gpx(200),
+                    Some("extra"),
+                    6,
+                ),
+            ],
+        };
+        let (mut desk, initial) = WindowedDesktop::for_launch(screen, DesktopStyle::classic(), &plan);
+        assert!(initial.is_none());
+        assert!(desk.wm.windows().is_empty());
+        assert!(!desk.wm.vdesk.has_slot(2));
+        let actions = desk.apply_launch(&plan);
+        assert_eq!(desk.wm.windows().len(), 3);
+        assert_eq!(actions.len(), 4);
+        let ids: Vec<WinId> = desk.wm.windows().keys().copied().collect();
+        assert_eq!(ids.len(), 3);
+        match &actions[0] {
+            DesktopAction::SpawnShell { win_id, rect } => {
+                assert_eq!(*win_id, ids[0]);
+                assert_eq!(*rect, Rectangle::from_coords(0, 0, 512, 384));
+            }
+            other => panic!("{other:?}"),
+        }
+        match &actions[1] {
+            DesktopAction::SpawnShell { win_id, rect } => {
+                assert_eq!(*win_id, ids[1]);
+                assert_eq!(*rect, Rectangle::from_coords(256, 50, 768, 718));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            actions[2],
+            DesktopAction::SendInput { win_id: ids[1], data: "acme -a b\n".into() }
+        );
+        match &actions[3] {
+            DesktopAction::SpawnShell { win_id, rect } => {
+                assert_eq!(*win_id, ids[2]);
+                assert_eq!(*rect, Rectangle::from_coords(0, 568, 1024, 768));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(desk.wm.window(ids[0]).unwrap().label, "term");
+        assert_eq!(desk.wm.window(ids[1]).unwrap().label, format!("rc {}", ids[1]));
+        assert_eq!(desk.wm.window(ids[2]).unwrap().label, "extra");
+        assert_eq!(desk.wm.window(ids[0]).unwrap().vdesk_id, 1);
+        assert_eq!(desk.wm.window(ids[1]).unwrap().vdesk_id, 2);
+        assert_eq!(desk.wm.window(ids[2]).unwrap().vdesk_id, 6);
+        assert!(desk.wm.vdesk.has_slot(4));
+        assert!(desk.wm.vdesk.has_slot(6));
+        assert!(!desk.wm.vdesk.has_slot(7));
+        assert!(actions.iter().all(|action| match action {
+            DesktopAction::SendInput { data, .. } => data != "ignored\n",
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn startup_plan_from_with_style_removes_only_the_pristine_initial_window() {
+        let screen = Rectangle::from_coords(0, 0, 1024, 768);
+        let plan = LaunchPlan {
+            workspaces: 1,
+            autolaunch: vec!["acme".into()],
+            startup_windows: vec![startup_window(
+                "rc",
+                gtext("left"),
+                gtext("top"),
+                gtext("50%"),
+                gtext("50%"),
+                Some("only"),
+                0,
+            )],
+        };
+        let (mut desk, initial) = WindowedDesktop::with_style(screen, DesktopStyle::classic());
+        assert_eq!(desk.wm.windows().len(), 1);
+        assert!(desk.wm.window(initial).is_some());
+        let actions = desk.apply_launch(&plan);
+        assert_eq!(desk.wm.windows().len(), 1);
+        assert_eq!(actions.len(), 1);
+        let window = desk.wm.windows().values().next().unwrap();
+        assert_eq!(window.label, "only");
+        assert_eq!(window.rect, Rectangle::from_coords(0, 0, 512, 384));
+        assert!(matches!(actions[0], DesktopAction::SpawnShell { .. }));
+    }
+
+    #[test]
+    fn legacy_launch_path_stays_unchanged() {
+        let screen = Rectangle::from_coords(0, 0, 1024, 768);
+        let plan = LaunchPlan {
+            workspaces: 3,
+            autolaunch: vec!["acme".into(), "stats".into()],
+            startup_windows: vec![],
+        };
+        let (mut desk, first) = WindowedDesktop::with_style(screen, DesktopStyle::classic());
+        assert_eq!(desk.wm.windows().len(), 1);
+        let initial_rect = desk.wm.window(first).unwrap().rect;
+        assert_eq!(desk.wm.window(first).unwrap().label, format!("rc {first}"));
+        let actions = desk.apply_launch(&plan);
+        assert_eq!(desk.wm.windows().len(), 3);
+        assert_eq!(actions.len(), 4);
+        let ids: Vec<WinId> = desk.wm.windows().keys().copied().collect();
+        assert!(ids.contains(&first));
+        assert_eq!(desk.wm.window(first).unwrap().rect, initial_rect);
+        let spawned: Vec<WinId> = actions
+            .iter()
+            .filter_map(|action| match action {
+                DesktopAction::SpawnShell { win_id, .. } => Some(*win_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spawned.len(), 2);
+        assert!(spawned.iter().all(|id| *id != first));
+        assert_eq!(
+            actions[1],
+            DesktopAction::SendInput { win_id: spawned[0], data: "acme\n".into() }
+        );
+        assert_eq!(
+            actions[3],
+            DesktopAction::SendInput { win_id: spawned[1], data: "stats\n".into() }
+        );
+        assert!(desk.wm.vdesk.has_slot(3));
+        assert!(!desk.wm.vdesk.has_slot(4));
     }
 }

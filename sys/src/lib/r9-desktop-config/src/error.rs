@@ -18,6 +18,7 @@ pub enum ErrorCode {
     BindingConflict,
     ChordTiming,
     Scroll,
+    StartupWindow,
 }
 
 impl ErrorCode {
@@ -37,6 +38,7 @@ impl ErrorCode {
             ErrorCode::BindingConflict => "E_DESKTOP_BINDING_CONFLICT",
             ErrorCode::ChordTiming => "E_DESKTOP_CHORD_TIMING",
             ErrorCode::Scroll => "E_DESKTOP_SCROLL",
+            ErrorCode::StartupWindow => "E_DESKTOP_STARTUP_WINDOW",
         }
     }
 }

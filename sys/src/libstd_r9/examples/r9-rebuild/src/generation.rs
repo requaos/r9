@@ -483,6 +483,7 @@ pub fn compile_units_with_packages(
                 vdbar: desktop.vdbar_enable,
                 workspaces: desktop.local_workspaces,
                 autolaunch: desktop.auto_launch.clone(),
+                startup_windows: desktop.startup_windows.clone(),
             },
             settings: desktop.settings.clone(),
             legacy: false,
@@ -3187,6 +3188,7 @@ mod desktop_tests {
                 vdbar: desktop.vdbar_enable,
                 workspaces: desktop.local_workspaces,
                 autolaunch: desktop.auto_launch.clone(),
+                startup_windows: desktop.startup_windows.clone(),
             },
             settings: desktop.settings.clone(),
             legacy: false,
@@ -3312,6 +3314,62 @@ mod desktop_tests {
         assert_eq!(first.blake3_digest, second.blake3_digest);
         let decoded = decode(first.service_files["desktop.cfg"].as_bytes()).unwrap();
         assert_eq!(decoded, expected_file(&evaluated));
+    }
+
+    #[test]
+    fn startup_windows_from_configuration_nix_reach_desktop_cfg() {
+        let mut loader = MemoryLoader::new();
+        loader.insert(
+            "/cfg/r9/configuration.nix",
+            r#"
+            { ... }:
+            {
+              networking = { sysname = "raspi4b"; domain = "glenda.r9"; };
+              mesh.authority = { enable = true; mode = "standalone"; };
+              services.desktop = {
+                enable = true;
+                autoLaunch = [ "acme" ];
+                startupWindows = [
+                  { command = "acme"; x = "left+0"; y = "top+0"; width = "100%"; height = "full";
+                    label = "acme"; workspace = 0; }
+                  { command = "rc"; x = 0; y = 0; width = "50%"; height = "full-24";
+                    label = "term"; workspace = 2; }
+                  { command = "stats -l"; x = "right+0"; y = "bottom-0"; width = "30%";
+                    height = "50%"; workspace = 0; }
+                ];
+              };
+              system.stateVersion = "2026.12";
+            }
+            "#,
+        );
+        let evaluated =
+            evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "aarch64")
+                .expect("valid raspi4b-style config");
+        assert_eq!(evaluated.spec.services.desktop.startup_windows.len(), 3);
+        assert_eq!(evaluated.spec.services.desktop.startup_windows[1].label.as_deref(), Some("term"));
+        let compiled = compile_units(12, &evaluated).unwrap();
+        let cfg = &compiled.service_files["desktop.cfg"];
+        let lines: Vec<&str> = cfg.lines().collect();
+        assert_eq!(
+            &lines[..7],
+            [
+                "version=1",
+                "vdbar=true",
+                "workspaces=4",
+                "autolaunch=acme",
+                "startupWindow=command=acme x=left+0 y=top+0 width=100%25 height=full label=acme workspace=0",
+                "startupWindow=command=rc x=0 y=0 width=50%25 height=full-24 label=term workspace=2",
+                "startupWindow=command=stats%20-l x=right+0 y=bottom-0 width=30%25 height=50%25 label= workspace=0",
+            ]
+        );
+        assert!(lines[7].starts_with("background.fit="), "{cfg}");
+        let decoded = decode(cfg.as_bytes()).expect("desktop.cfg decodes");
+        assert_eq!(
+            decoded.launch.startup_windows,
+            evaluated.spec.services.desktop.startup_windows
+        );
+        assert_eq!(decoded, expected_file(&evaluated));
+        assert_eq!(rio(&compiled).args, ["-c", "/cfg/r9/generations/gen-0012/svc/desktop.cfg"]);
     }
 }
 
