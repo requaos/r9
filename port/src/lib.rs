@@ -221,6 +221,14 @@ pub mod v3d;
 pub mod vc4_display;
 #[forbid(unsafe_code)]
 pub mod usb_hid;
+#[forbid(unsafe_code)]
+pub mod es8388;
+#[forbid(unsafe_code)]
+pub mod rk3588_thermal_fan;
+#[forbid(unsafe_code)]
+pub mod simplefb;
+#[forbid(unsafe_code)]
+pub mod yt6801;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -313,6 +321,14 @@ mod v3d_tests;
 mod vc4_display_tests;
 #[cfg(test)]
 mod usb_hid_tests;
+#[cfg(test)]
+mod es8388_tests;
+#[cfg(test)]
+mod rk3588_thermal_fan_tests;
+#[cfg(test)]
+mod simplefb_tests;
+#[cfg(test)]
+mod yt6801_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
