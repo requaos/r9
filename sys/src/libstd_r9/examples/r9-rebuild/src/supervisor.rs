@@ -784,6 +784,17 @@ pub fn send_term_note(proc_root: &str, pid: u32) -> std::io::Result<()> {
     file.flush()
 }
 
+/// Makes the log file exist before the unit opens it: Fossil's server
+/// buffers a freshly created file's writes until close, so a long-lived
+/// unit's log would stay empty until it exited.
+fn ensure_log_file(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 impl ProcessLauncher for HostProcessLauncher {
     fn start(&mut self, spec: &UnitSpec) -> Result<(), SupervisorError> {
         refuse_session_owned(spec)?;
@@ -792,6 +803,10 @@ impl ProcessLauncher for HostProcessLauncher {
             return Ok(());
         }
         let log_path = self.log_dir.join(format!("{}.log", spec.id));
+        ensure_log_file(&log_path).map_err(|e| SupervisorError::StartFailed {
+            id: spec.id.clone(),
+            message: format!("open {}: {e}", log_path.display()),
+        })?;
         let stdout = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1234,5 +1249,18 @@ mod tests {
         let mut launcher = HostProcessLauncher::new(std::env::temp_dir());
         assert!(launcher.start(&daemon("rio", "r1")).is_err());
         assert!(launcher.reload(&daemon("rio", "r1")).is_err());
+    }
+
+    #[test]
+    fn ensure_log_file_creates_an_absent_log_and_keeps_an_existing_one() {
+        let path = std::env::temp_dir().join(format!("r9-sup-log-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        ensure_log_file(&path).unwrap();
+        assert!(path.is_file());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        std::fs::write(&path, b"kept\n").unwrap();
+        ensure_log_file(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept\n");
+        let _ = std::fs::remove_file(&path);
     }
 }

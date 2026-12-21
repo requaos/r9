@@ -67,8 +67,16 @@ if (! test -s /n/dom/r9/revoked.roar)
 	fail crlsync-crl
 echo 'A2-CRLSYNC-CRL=ok'
 
+for (i in 1 2 3 4 5 6 7 8 9 10) {
+	if (! test -s /sys/log/cpusrv.log)
+		/bin/coreutils sleep 1
+}
 if (! test -s /sys/log/cpusrv.log)
 	fail cpusrv-log
+for (i in 1 2 3 4 5 6 7 8 9 10) {
+	if (! /bin/coreutils grep 'listening on 0.0.0.0:17010' /sys/log/cpusrv.log >/dev/null)
+		/bin/coreutils sleep 1
+}
 if (! /bin/coreutils grep 'listening on 0.0.0.0:17010' /sys/log/cpusrv.log >/dev/null)
 	fail cpusrv-listen
 echo 'A2-CPUSRV-LISTEN=ok'
