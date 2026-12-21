@@ -1409,19 +1409,8 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-a64";
           };
-          # The revoked-client direction of the same gate: A carries the
-          # inline mesh_crl for B's certificate serial, B's mount must be
-          # refused and no ELF64 runs.  The daemon-free CI twin of the
-          # signed-CRL host pin.
-          boot-r9-mesh-two-vm-stream-crl-a64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-stream-crl-a64" ./nix/gates/mesh-two-vm-l2-a64.sh ''
-              export R9_MESH_VENUE=stream
-              export R9_MESH_EXPECT=refused
-              export R9_MESH_REVOKE_B=1
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-crl-a64";
-          };
+          # LB-4 Step 5: revoked-client CRL refusal gate on the launch base.
+          boot-r9-mesh-two-vm-stream-crl-a64 = mkVmApp "boot-r9-mesh-two-vm-stream-crl-a64" "mesh-two-vm-stream-crl-a64.nix";
           # The live in-band re-key leg: B's send threshold is lowered to 8,
           # the mount/exec crosses it, and the gate asserts both ends' new
           # generation while the session keeps serving.

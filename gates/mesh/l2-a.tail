@@ -1,0 +1,42 @@
+# gates/mesh/l2-a.tail — Node A exporter tail for certified L2 mesh gates
+# (stream, vde, vmnet, auth-x64) over nix/launch/prelude.expect.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+
+proc tail_main {boot} {
+    global env
+    set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
+    if {[info exists env(R9_A_PROGRESS)]} {
+        start_progress A $env(R9_A_PROGRESS)
+    }
+    fresh_prompt prompt
+    puts stderr "A: ok prompt"
+    send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
+    mesh_stage A ramfs-start {\nRAMFS-STARTED\r}
+    mesh_stage A ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage A ramfs-mounted {\nramfs-ok\r}
+    mesh_stage A probe-prompt {\n% }
+    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    mesh_stage A factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+    mesh_stage A factotum {\nF-OK\r}
+    mesh_stage A rpc-prompt {\n% }
+    load_feed A $env(R9_A_FEED) A
+    send "cd /mnt && echo CD-OK\r"
+    mesh_stage A cd {\nCD-OK\r}
+    mesh_stage A cd-prompt {\n% }
+    send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0 && echo NET-OK\r"
+    mesh_stage A net {\nNET-OK\r}
+    mesh_stage A net-prompt {\n% }
+    send "cat /net/ipselftab\r"
+    mesh_stage A address "\n[string map {. \\.} $aip] "
+    mesh_stage A address-prompt {\n% }
+    send "echo export 564 factotum factotum/rpc mesh>'#m/ctl'\r"
+    mesh_stage A announce {mesh: announce ok}
+    startup_progress announced
+    exec touch $env(R9_READY)
+    puts stderr "A: noise exporter serving"
+    drain_until_stop 1
+}
