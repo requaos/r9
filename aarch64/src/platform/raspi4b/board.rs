@@ -1808,8 +1808,8 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
                         let hid_eps = host.enumerate_hid_devices();
                         let st = host.enum_stats();
                         println!(
-                            "raspi4b: usb-hid active endpoints={hid_eps} (root={} hubs={} devs={} err={:?})",
-                            st.root_connected, st.hubs_found, st.devices_probed, st.last_err
+                            "raspi4b: usb-hid active endpoints={hid_eps} (root={} hubs={} devs={} cc={} err={:?})",
+                            st.root_connected, st.hubs_found, st.devices_probed, st.last_cc, st.last_err
                         );
                         let node = LockNode::new();
                         *LIVE_USB_HID.lock(&node) = Some(LiveUsbHid { host });

@@ -685,6 +685,7 @@ pub struct HidEnumStats {
     pub hubs_found: usize,
     pub devices_probed: usize,
     pub endpoints: usize,
+    pub last_cc: u8,
     pub last_err: Option<&'static str>,
 }
 
@@ -821,6 +822,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     if ev.completion_code == COMPLETION_SUCCESS {
                         return Ok(ev);
                     }
+                    self.enum_stats.last_cc = ev.completion_code;
                     return Err("usb-hid: xhci command failed");
                 }
                 _ => continue,
@@ -838,6 +840,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     {
                         return Ok(());
                     }
+                    self.enum_stats.last_cc = ev.completion_code;
                     return Err("usb-hid: control transfer error");
                 }
                 _ => continue,
@@ -915,41 +918,38 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             bsr: false,
             flags: TrbFlags::NONE.with_slot(slot_id),
         }))?;
+        (self.delay_us)(2_000); // USB 2.0 §9.2.6.3 SetAddress recovery interval
 
         let ctrl_buf = self.xhci.dma_mut().alloc(512, 64)?;
-        // Per xHCI §4.3: fetch the first 8 bytes of Device Descriptor first so
-        // Full-Speed devices with bMaxPacketSize0 < 64 get EP0 updated via
-        // EvaluateContext before larger descriptors are requested.
-        let init_mps0 = route.ep0_max_packet_size();
-        let get_dev8 = Self::make_setup(
-            0x80,
-            USB_REQ_GET_DESCRIPTOR,
-            u16::from(USB_DESC_DEVICE) << 8,
-            0,
-            8,
-            SetupDataStage::In,
-        );
-        self.control_transfer(slot_id, &mut ep0_ring, get_dev8, Some(&ctrl_buf), true)?;
-        self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, 8);
-        let mut dev8 = [0u8; 8];
-        self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut dev8);
-        let actual_mps0 = if matches!(route.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
-            1u16.checked_shl(u32::from(dev8[7])).unwrap_or(512).max(512)
-        } else {
-            u16::from(dev8[7]).max(8)
-        };
-        if actual_mps0 != init_mps0 {
-            write_evaluate_ep0_mps_context(
-                self.xhci.dma_mut(),
-                input_ctx.id,
-                self.ctx_size,
-                actual_mps0,
+        // Per xHCI §4.3: Full-Speed devices may use bMaxPacketSize0 of 8/16/32/64;
+        // fetch 8 bytes first and update EP0 via EvaluateContext if < 64.
+        if matches!(route.speed, PortSpeed::Full) {
+            let get_dev8 = Self::make_setup(
+                0x80,
+                USB_REQ_GET_DESCRIPTOR,
+                u16::from(USB_DESC_DEVICE) << 8,
+                0,
+                8,
+                SetupDataStage::In,
             );
-            self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
-            let _ = self.run_command(Trb::EvaluateContextCommand(EvaluateContextCommandTrb {
-                input_context: input_ctx.phys,
-                flags: TrbFlags::NONE.with_slot(slot_id),
-            }));
+            self.control_transfer(slot_id, &mut ep0_ring, get_dev8, Some(&ctrl_buf), true)?;
+            self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, 8);
+            let mut dev8 = [0u8; 8];
+            self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut dev8);
+            let actual_mps0 = u16::from(dev8[7]);
+            if matches!(actual_mps0, 8 | 16 | 32) {
+                write_evaluate_ep0_mps_context(
+                    self.xhci.dma_mut(),
+                    input_ctx.id,
+                    self.ctx_size,
+                    actual_mps0,
+                );
+                self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
+                let _ = self.run_command(Trb::EvaluateContextCommand(EvaluateContextCommandTrb {
+                    input_context: input_ctx.phys,
+                    flags: TrbFlags::NONE.with_slot(slot_id),
+                }));
+            }
         }
 
         let get_dev = Self::make_setup(

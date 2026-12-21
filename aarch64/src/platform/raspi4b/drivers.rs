@@ -305,6 +305,9 @@ impl PiDma {
                     return Err(e);
                 }
             };
+            // Flush zero_frame()'s dirty cache lines to PoC before any non-coherent
+            // DMA master (VL805 PCIe xHCI, GENET) touches this page.
+            crate::cache::clean_invalidate_range(va, PAGE_SIZE_4K);
             let id = self.next_id.get();
             self.next_id.set(id + 1);
             return Ok(DmaAlloc { id, phys, va, len: size });
@@ -351,9 +354,15 @@ impl PiDma {
         unsafe { core::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), out.len()) };
     }
 
-    fn sync_phys(&self, phys: u64, len: usize) {
+    fn sync_for_dev_phys(&self, phys: u64, len: usize) {
         if let Ok((va, _)) = self.with_va(phys, len) {
             crate::cache::clean_invalidate_range(va, len);
+        }
+    }
+
+    fn sync_for_cpu_phys(&self, phys: u64, len: usize) {
+        if let Ok((va, _)) = self.with_va(phys, len) {
+            crate::cache::invalidate_range(va, len);
         }
     }
 
@@ -407,11 +416,11 @@ impl drivers::bcm_genet::GenetDma for PiDma {
     }
 
     fn sync_for_device(&self, phys: u64, len: usize) {
-        self.sync_phys(phys, len);
+        self.sync_for_dev_phys(phys, len);
     }
 
     fn sync_for_cpu(&self, phys: u64, len: usize) {
-        self.sync_phys(phys, len);
+        self.sync_for_cpu_phys(phys, len);
     }
 }
 
@@ -455,11 +464,11 @@ impl XhciDma for PiDma {
     }
 
     fn sync_for_device(&mut self, phys: u64, len: usize) {
-        self.sync_phys(phys, len);
+        self.sync_for_dev_phys(phys, len);
     }
 
     fn sync_for_cpu(&mut self, phys: u64, len: usize) {
-        self.sync_phys(phys, len);
+        self.sync_for_cpu_phys(phys, len);
     }
 }
 
@@ -484,7 +493,7 @@ impl SdhciDma for PiDma {
         let Ok(alloc) = self.find_range(dma_addr, buf.len()) else {
             return;
         };
-        crate::cache::clean_invalidate_range(alloc.va, buf.len());
+        crate::cache::invalidate_range(alloc.va, buf.len());
         if matches!(dir, DmaDirection::FromCard) {
             self.copy_out(alloc.va, buf);
         }

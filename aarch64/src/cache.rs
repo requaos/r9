@@ -29,8 +29,37 @@ pub fn clean_invalidate_range(addr: usize, len: usize) {
         }
         at += line;
     }
-    // SAFETY: this EL1 barrier completes maintenance in the inner-shareable domain.
+    // SAFETY: full-system barrier completes maintenance to PoC for DMA masters.
     unsafe {
-        asm!("dsb ish", options(nostack));
+        asm!("dsb sy", options(nostack));
+    }
+}
+
+/// Invalidate (without clean/writeback) cache lines covering `[addr, addr + len)`.
+/// Caller must ensure `[addr, addr + len)` is cache-line-aligned or owns the
+/// intersecting lines (e.g. dedicated 4 KiB DMA pages) with no unsynced CPU writes.
+#[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+pub fn invalidate_range(addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let ctr: u64;
+    // SAFETY: EL1 can read CTR_EL0.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+    }
+    let line = 4u64 << ((ctr >> 16) & 0xf);
+    let mut at = (addr as u64) & !(line - 1);
+    let end = addr as u64 + len as u64;
+    while at < end {
+        // SAFETY: the caller owns the intersecting lines of the DMA page.
+        unsafe {
+            asm!("dc ivac, {}", in(reg) at, options(nostack));
+        }
+        at += line;
+    }
+    // SAFETY: full-system barrier completes invalidation before CPU loads.
+    unsafe {
+        asm!("dsb sy", options(nostack));
     }
 }
