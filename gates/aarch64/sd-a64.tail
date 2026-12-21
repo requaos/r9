@@ -1,0 +1,340 @@
+# gates/aarch64/sd-a64.tail — the sd-r9 series' tail (aarch64 virtio-blk
+# persistence gate, LB-4 Step 4).
+#
+# Two boots over a fresh Fossil root at slot 3 (#S/sdF0, 1af4:1042) and one
+# persistent pair of 64 MiB data disks: slot 4 (#S/sdF1, transitional
+# 1af4:1001) and slot 5 (#S/sdF2, modern 1af4:1042).  The prelude sources
+# this file before spawning QEMU, so boot 1 seeds $run_dir/disk0.img with
+# the 1 MiB host pattern and zeros $run_dir/disk1.img; boot 2 leaves both
+# untouched.  After the prelude reaches `r9-system: ready`, tail_main runs
+# every interactive #S, /dev union, write, boundary, partition and readback
+# check; after QEMU is killed and reaped, tail_capture verifies the kernel
+# PCI/BAR4/IRQ evidence, any R9_SD_REQUIRE regexps, and a byte-for-byte cmp
+# of both host disk images against the model.
+
+fail_on {panic|Unhandled interrupt|unhandled IRQ|pushword but no argv}
+
+# ---------------------------------------------------------------------------
+# The host's model of each data disk.
+# ---------------------------------------------------------------------------
+
+set MIB 1048576
+set DISK [expr {64 * $MIB}]
+set sd_d0 "$run_dir/disk0.img"
+set sd_d1 "$run_dir/disk1.img"
+
+proc sector {s} {
+    set vals {}
+    for {set g 0} {$g < 32} {incr g} {
+        set v [expr {(($s * 131 + $g) & 0xFF) ^ 0x5C}]
+        if {$v > 127} { set v [expr {$v - 256}] }
+        for {set i 0} {$i < 16} {incr i} { lappend vals $v }
+    }
+    binary format c* $vals
+}
+
+proc base {disk} {
+    global MIB DISK
+    set zero [string repeat \0 $MIB]
+    set out ""
+    for {set at 0} {$at < $DISK} {incr at $MIB} { append out $zero }
+    if {$disk == 0} {
+        set pat {}
+        for {set s 0} {$s < 2048} {incr s} { append pat [sector $s] }
+        set out [string replace $out 0 [expr {$MIB - 1}] $pat]
+    }
+    return $out
+}
+
+# Boot 1's write legs: source disk, source byte offset, requested bytes,
+# target disk, target byte offset, landed bytes.
+set LEGS {
+    0        0      513   0      511      513
+    0        0  2097152   0  2097152  2097152
+    0        0  3145728   0  4194304  2097152
+    0        0  3145728   0 66060288  1048576
+    0  1048576     9216   0  2097152     8192
+    0        0     4096   1     4096     4096
+}
+
+proc model {} {
+    global LEGS
+    set m(0) [base 0]
+    set m(1) [base 1]
+    foreach {s soff ask t toff land} $LEGS {
+        set bytes [string range $m($s) $soff [expr {$soff + $land - 1}]]
+        set m($t) [string replace $m($t) $toff [expr {$toff + $land - 1}] $bytes]
+    }
+    list $m(0) $m(1)
+}
+
+proc write_bytes {path bytes} {
+    set f [open $path w]
+    fconfigure $f -translation binary
+    puts -nonewline $f $bytes
+    close $f
+}
+
+proc md5_of {bytes} {
+    global sd_d0
+    set tmp "$sd_d0.md5[pid]"
+    write_bytes $tmp $bytes
+    set sum [lindex [split [exec md5sum $tmp]] 0]
+    file delete $tmp
+    return $sum
+}
+
+if {$boot == 1} {
+    write_bytes $sd_d0 [base 0]
+    write_bytes $sd_d1 [base 1]
+}
+lassign [model] want_d0 want_d1
+
+# ---------------------------------------------------------------------------
+# Strict command/output/exit helpers (distinct from prelude's stage/run).
+# ---------------------------------------------------------------------------
+
+proc sd_stage {name re} {
+    expect {
+        -re $re { puts stderr "sd-r9: stage ok — $name" }
+        -re [bad] { fail $name "kernel panic, or an interrupt without a handler (the capture has the line)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc sd_digest {name path want} {
+    global expect_out
+    set re "(\[0-9a-f\]{32})\t$path"
+    if {$path eq ""} { set re "(\[0-9a-f\]{32})\r*\n" }
+    expect {
+        -re $re {
+            set got $expect_out(1,string)
+            if {$got ne $want} { fail $name "the guest read $got, the host's model is $want" }
+            puts stderr "sd-r9: stage ok — $name ($want)"
+        }
+        -re [bad] { fail $name "kernel panic, or an interrupt without a handler (the capture has the line)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc sd_cmd {line} {
+    after 200
+    send -- "$line\r"
+}
+
+set sd_noise {(?:(?:(?:fault|sched): [^\r\n]*|exec: releasing [0-9]+ attached segment\(s\), keeping [0-9]+)\r*\n)*}
+
+proc sd_run {name line lineArgs {status ""}} {
+    global sd_noise
+    set esc $line
+    regsub -all {[][(){}.*+?^$|\\]} $esc {\\&} esc
+    set re "% $esc\r*\n$sd_noise"
+    foreach pattern $lineArgs {
+        append re "$pattern\r*\n$sd_noise"
+    }
+    append re [string map [list STATUS $status] {process [0-9]+ exited: "STATUS"\r*\n}]
+    append re $sd_noise
+    sd_cmd $line
+    sd_stage $name $re
+}
+
+proc sd_at_prompt {name} { sd_stage $name {\r*\n(?=% )} }
+
+# ---------------------------------------------------------------------------
+# Interactive legs, run after `r9-system: ready`.
+# ---------------------------------------------------------------------------
+
+proc tail_main {boot} {
+    global MIB want_d0 want_d1
+
+    fresh_prompt prompt
+
+    set ctl_lines {{inquiry virtio-blk} {geometry 131072 512} {part data 0 131072}}
+
+    sd_run tree {ls -l '#S'} {
+        {d-r-xr-xr-x [^\r\n]* 0 [^\r\n]*'#S/sdF0'}
+        {d-r-xr-xr-x [^\r\n]* 0 [^\r\n]*'#S/sdF1'}
+        {d-r-xr-xr-x [^\r\n]* 0 [^\r\n]*'#S/sdF2'}
+        {--rw-r--r-- [^\r\n]* 0 [^\r\n]*'#S/sdctl'}
+    }
+
+    sd_run bind {bind -a '#S' /dev} {}
+    sd_run union-list {ls -p /dev} {
+        {bintime}
+        {cons}
+        {consctl}
+        {hostowner}
+        {mnt}
+        {null}
+        {pid}
+        {platformseed}
+        {principal}
+        {random}
+        {sdF0}
+        {sdF1}
+        {sdF2}
+        {sdctl}
+        {swap}
+        {sysname}
+        {sysstat}
+        {time}
+        {urandom}
+        {user}
+    }
+    sd_run bound {ls -ld /dev/sdF1 /dev/sdF2} {
+        {d-r-xr-xr-x [^\r\n]*/dev/sdF1}
+        {d-r-xr-xr-x [^\r\n]*/dev/sdF2}
+    }
+    sd_run unit-tree {ls -l /dev/sdF1} {
+        {--rw-r--r-- [^\r\n]* 0 [^\r\n]*/dev/sdF1/ctl}
+        {--rw-r----- [^\r\n]* 67108864[^\r\n]*/dev/sdF1/data}
+    }
+    sd_run ctl0 {cat /dev/sdF1/ctl} $ctl_lines
+    sd_run ctl1 {cat /dev/sdF2/ctl} $ctl_lines
+    sd_run sdctl {cat /dev/sdctl} {}
+
+    if {$boot == 1} {
+        set want_pat [md5_of [string range [base 0] 0 [expr {$MIB - 1}]]]
+        set want_zero [md5_of [string repeat \0 $MIB]]
+        sd_cmd "dd -if /dev/sdF1/data -bs 4096 -count 256 -quiet 1 | hmd5sum"
+        sd_digest pattern "" $want_pat
+        sd_at_prompt pattern-prompt
+        sd_cmd "dd -if /dev/sdF2/data -bs 4096 -count 256 -quiet 1 | hmd5sum"
+        sd_digest zeros "" $want_zero
+        sd_at_prompt zeros-prompt
+
+        sd_run w1 {dd -if /dev/sdF1/data -of /dev/sdF1/data -bs 513 -count 1 -oseekb 511 -trunc 0 -quiet 1} {}
+        sd_run w2 {dd -if /dev/sdF1/data -of /dev/sdF1/data -bs 2097152 -count 1 -oseekb 2097152 -trunc 0 -quiet 1} {}
+        sd_run w3 {dd -if /dev/sdF1/data -of /dev/sdF1/data -bs 3145728 -count 1 -oseekb 4194304 -trunc 0} {
+            {0\+1 records in}
+            {0\+1 records out}
+        }
+        sd_run w4 {dd -if /dev/sdF1/data -of /dev/sdF1/data -bs 3145728 -count 1 -oseekb 66060288 -trunc 0} {
+            {dd: write: devsd: i/o error \(os error 1\)}
+            {0\+1 records in}
+            {0\+1 records out}
+        } 1
+        sd_run end-read {dd -if /dev/sdF1/data -bs 4096 -count 1 -iseekb 67108864} {
+            {0\+0 records in}
+            {0\+0 records out}
+        }
+        sd_run end-write {dd -if /dev/sdF1/data -of /dev/sdF1/data -bs 4096 -count 1 -oseekb 67108864 -trunc 0} {
+            {dd: write: devsd: i/o error \(os error 1\)}
+            {1\+0 records in}
+            {0\+0 records out}
+        } 1
+
+        sd_run part {echo 'part p 4096 4112' > /dev/sdF1/ctl} {}
+        sd_run part-ctl {cat /dev/sdF1/ctl} {
+            {inquiry virtio-blk}
+            {geometry 131072 512}
+            {part data 0 131072}
+            {part p 4096 4112}
+        }
+        sd_run part-tree {ls -l /dev/sdF1} {
+            {--rw-r--r-- [^\r\n]* 0 [^\r\n]*/dev/sdF1/ctl}
+            {--rw-r----- [^\r\n]* 67108864[^\r\n]*/dev/sdF1/data}
+            {--rw-r----- [^\r\n]* 8192[^\r\n]*/dev/sdF1/p}
+        }
+        sd_run pw {dd -if /dev/sdF1/data -of /dev/sdF1/p -bs 9216 -count 1 -iseekb 1048576 -trunc 0} {
+            {dd: write: devsd: i/o error \(os error 1\)}
+            {1\+0 records in}
+            {0\+1 records out}
+        } 1
+        sd_run pend-read {dd -if /dev/sdF1/p -bs 4096 -count 1 -iseekb 8192} {
+            {0\+0 records in}
+            {0\+0 records out}
+        }
+        sd_run pend-write {dd -if /dev/sdF1/data -of /dev/sdF1/p -bs 4096 -count 1 -iseekb 1048576 -oseekb 8192 -trunc 0} {
+            {dd: write: devsd: i/o error \(os error 1\)}
+            {1\+0 records in}
+            {0\+0 records out}
+        } 1
+        sd_run delpart {echo 'delpart p' > /dev/sdF1/ctl} {}
+        sd_run del-tree {ls -l /dev/sdF1} {
+            {--rw-r--r-- [^\r\n]* 0 [^\r\n]*/dev/sdF1/ctl}
+            {--rw-r----- [^\r\n]* 67108864[^\r\n]*/dev/sdF1/data}
+        }
+        sd_run del-ctl {cat /dev/sdF1/ctl} $ctl_lines
+
+        sd_run w6 {dd -if /dev/sdF1/data -of /dev/sdF2/data -bs 4096 -count 1 -oseekb 4096 -trunc 0 -quiet 1} {}
+    }
+
+    sd_cmd "hmd5sum /dev/sdF1/data"
+    sd_digest readback-0 /dev/sdF1/data [md5_of $want_d0]
+    sd_at_prompt readback-0-prompt
+    sd_cmd "hmd5sum /dev/sdF2/data"
+    sd_digest readback-1 /dev/sdF2/data [md5_of $want_d1]
+    sd_at_prompt readback-1-prompt
+}
+
+# ---------------------------------------------------------------------------
+# Post-kill capture evidence and byte-for-byte host disk comparison.
+# ---------------------------------------------------------------------------
+
+proc tail_capture {whole boot} {
+    global env sd_d0 sd_d1 want_d0 want_d1
+
+    if {[string first "stacksmoke: depth 64 ok" $whole] < 0} {
+        fail "whole-capture" "stacksmoke: depth 64 ok is not in the capture"
+    }
+
+    foreach {name re} {
+        found-root         {pci: virtio-blk 1af4:1042 at 00:03\.0 rev 01}
+        found-transitional {pci: virtio-blk 1af4:1001 at 00:04\.0 rev 00}
+        found-modern       {pci: virtio-blk 1af4:1042 at 00:05\.0 rev 01}
+        bound-0            {\n#S/sdF1: virtio-blk: 131072 sectors \(64 MiB\), write-through}
+        bound-1            {\n#S/sdF2: virtio-blk: 131072 sectors \(64 MiB\), write-through}
+        bound-all          {\nvirtio-blk: 3 disks bound}
+    } {
+        if {![regexp -- $re $whole]} {
+            fail "evidence $name" "/$re/ is not in the capture"
+        }
+        puts stderr "sd-r9: stage ok — evidence $name"
+    }
+
+    if {![regexp {pci: bar4 pa 0x([0-9a-f]+) size 0x4000 readback 0x[0-9a-f]+} $whole -> nic_bar]} {
+        fail "evidence nic-bar" {the NIC's bar4 line is not in the capture}
+    }
+    foreach {label offset} {
+        bar-root 0x10000
+        bar-0    0x20000
+        bar-1    0x30000
+    } {
+        set at [expr {"0x$nic_bar" + $offset}]
+        set re "pci: bar4 pa [format %#x $at] size 0x4000 readback [format %#x $at]"
+        if {![regexp -- $re $whole]} {
+            fail "evidence $label" "/$re/ is not in the capture"
+        }
+        puts stderr "sd-r9: stage ok — evidence $label ([format %#x $at])"
+    }
+
+    set armed [llength [regexp -all -inline {virtio-blk: sdF[0-9]: interrupt intid [0-9]+ armed} $whole]]
+    if {$armed != 3} {
+        fail "evidence armed" "want three armed lines, one a disk; the capture has $armed"
+    }
+    puts stderr "sd-r9: stage ok — evidence armed (3 lines)"
+
+    foreach need [split [expr {[info exists env(R9_SD_REQUIRE)] ? $env(R9_SD_REQUIRE) : ""}] "|"] {
+        if {$need eq ""} { continue }
+        if {![regexp -- $need $whole]} {
+            fail "R9_SD_REQUIRE" "/$need/ does not match the capture"
+        }
+        puts stderr "sd-r9: stage ok — R9_SD_REQUIRE /$need/ matches"
+    }
+
+    foreach disk {0 1} image [list $sd_d0 $sd_d1] want [list $want_d0 $want_d1] {
+        set model "$image.expected"
+        write_bytes $model $want
+        if {![catch {exec cmp -s $image $model}]} {
+            puts stderr "sd-r9: stage ok — boot $boot, disk $disk: cmp, the disk is byte for byte the host's model"
+        } else {
+            set where [catch {exec cmp $image $model} out]
+            fail "boot $boot, disk $disk" "cmp: $out"
+        }
+    }
+
+    puts stderr "sd-r9: ALL STAGES PASS — boot $boot of 2 over one pair of disks (QEMU killed outright), the tree through the shell, [expr {$boot == 1 ? "the host's pattern, the writes and the partition verbs, " : "nothing written, "}]and both disks byte for byte the host's model"
+}

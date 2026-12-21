@@ -1286,18 +1286,10 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-swap-tier2";
           };
-          # Phase 13 (plan 13-01, STOR-14): the aarch64 virtio-blk
-          # persistence gate — `#S` over one pair of disks twice, QEMU
-          # killed outright after each boot, driven through the boot
-          # chain's own rc shell (nix/gates/sd-r9.sh).  The kernel-virt
-          # package is the virtshell profile, which declares the `sd`
-          # device.
-          boot-r9-sd = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-sd" ./nix/gates/sd-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-sd";
-          };
+          # LB-4 Step 4 (STOR-14): the aarch64 virtio-blk persistence gate on the
+          # launch base — Fossil root at slot 3 (#S/sdF0), transitional data disk
+          # at slot 4 (#S/sdF1) and modern-only data disk at slot 5 (#S/sdF2).
+          boot-r9-sd = mkVmApp "boot-r9-sd" "sd-a64.nix";
           # STOR-13 / STOR-10: live two-boot Fossil root gate — the minimal
           # boot-fossil initrd over a packed Fossil image plus its R9VIDX01
           # disk index (dual-disk arenas + isect), QEMU killed outright
