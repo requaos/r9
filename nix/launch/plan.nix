@@ -26,8 +26,12 @@ let
     if hasPrefix "aarch64-" supply.hostSystem then "aarch64" else "x86_64";
 
   fileSeries = lib.removeSuffix ".nix" (baseNameOf file);
+  wrapVenue = m:
+    if builtins.isAttrs m && !(m ? config || m ? options || m ? imports)
+    then { config = m; }
+    else m;
   overrideModules =
-    lib.mapAttrsToList (name: value: { ${name} = lib.mkForce value; }) overrides;
+    lib.mapAttrsToList (name: value: { config.${name} = lib.mkForce value; }) overrides;
 
   parseNodeSpec = n:
     if builtins.isPath n then
@@ -57,8 +61,8 @@ let
       v = (lib.evalModules {
         modules = [
           (import (supply.nixDir + "/launch/venue.nix"))
-          { series = lib.mkDefault fileSeries; }
-        ] ++ venueModules ++ overrideModules;
+          { config.series = lib.mkDefault fileSeries; }
+        ] ++ map wrapVenue venueModules ++ overrideModules;
       }).config;
 
       archName = if node.spec.arch == "aarch64" then "aarch64" else "x86_64";
@@ -379,8 +383,8 @@ if builtins.isAttrs loaded && loaded ? nodes then
     cv = (lib.evalModules {
       modules = [
         (import (supply.nixDir + "/launch/venue.nix"))
-        clusterVenueModule
-        { series = lib.mkDefault fileSeries; }
+        (wrapVenue clusterVenueModule)
+        { config.series = lib.mkDefault fileSeries; }
       ] ++ overrideModules;
     }).config;
 
