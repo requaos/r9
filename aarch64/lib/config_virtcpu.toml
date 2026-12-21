@@ -1,10 +1,11 @@
 # The virtcpu profile (20-15, ARM-09) — the arm64 cpu-fixture kernel:
-# virtshell's boot-chain dev set plus "cap", packaged as
-# r9.packages.kernel-virt-cpu for Harvey's boot-r9-cpu gate (20-16, the
+# virtshell's boot-chain dev set plus "cap" (LB-4 Step 6 adds "sd" for
+# the launch-base Fossil root at #S/sdF0/data), packaged as
+# r9.packages.kernel-virt-cpu for boot-r9-cpu (20-16, the
 # owner's separate-profile decision at 20-12).  "cap" compiles namec's
 # '#¤' registry arm (cfg(dev_cap)) and main's devcap tick hook; the
 # devcap pread/pwrite arms and port::devcap itself are compiled in every
-# profile, so this key is the only difference from virtshell.  The image
+# profile.  The image
 # (bootfs.paq) and the boot string (/chosen/bootargs, e.g.
 # init=/arm64/init -c) are delivered Harvey-side — the launcher's DTB
 # copy patched with fdtput — never by xtask's [qemu] keys.  The CONTROL
@@ -30,7 +31,9 @@ platform = "virt"
 # cap — 20-15: the '#¤' capability device (factotum's caphash post and
 # the capuse presentation; the cpu fixture's `rm '#¤/caphash'` leg is
 # its first named consumer, 20-16).
-dev = ["exec", "bootchain", "cap", "ether", "ip"]
+# sd — LB-4 Step 6: the '#S' storage device the launch base's Fossil root
+# needs at PCI slot 3; without the key the virtio-blk disk is unbound.
+dev = ["exec", "bootchain", "cap", "ether", "ip", "sd"]
 
 [qemu]
 machine = "virt,gic-version=2"
