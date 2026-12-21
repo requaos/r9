@@ -84,9 +84,12 @@ keeps units alive. A root with no `/cfg/r9` gets no bootstrap, so paqfs gates
 stay unchanged. LB-1 landed the activation, hooks and supervisor; the wave-2
 work (boot unsealing, key genesis, fleet agent) is in `r9-rebuild`'s
 `nvram.rs`, `bootstrap.rs` and `agent.rs`; LB-3 landed `r9Image`, the venue,
-`r9-vm` and the prelude; LB-4 moves the 54 `boot-r9-*` apps one at a time to
-this base. The current wave records are in `docs/launch-base/` and
-`docs/r9-x64-gate-venues.md`.
+`r9-vm` and the prelude. LB-4 moved the family: at the close the flake has 61
+`boot-r9-*` attrs, 38 on the `r9-vm` base (including the desktop aliases and
+`boot-r9-x64`'s release app) and 23 still on legacy scripts with the
+blockers/paqfs exceptions recorded in `docs/r9-x64-gate-venues.md`; S-C
+retired the legacy paqfs desktop path. The wave records are in
+`docs/launch-base/` and `docs/r9-x64-gate-venues.md`.
 
 ## aarch64
 
@@ -1211,8 +1214,10 @@ as the scanout; `#G`'s ctl `blit` remains the root draw. The Venus oracle
 with virglrenderer's own `vkr_cs` in `r9-venus`'s and `gfx05`'s tests. The
 desktop configuration is shared (`gates/nix/desktop.nix`; per-arch nodes differ
 in `system.arch` and `boot.kernelProfile`), booted by `desktop-a64.nix` and
-`desktop-x64.nix`; the shared evidence rules and their results are Contract 6
-in `docs/r9-desktop-convergence-plan.md` §9.2–§9.4.
+`desktop-x64.nix` through the `boot-r9-desktop` alias (the paqfs desktop was
+retired at S-C); `gfx05-a64` runs on the release `virtdesktop` kernel. The
+shared evidence rules and their results are Contract 6 in
+`docs/r9-desktop-convergence-plan.md` §9.2–§9.5.
 
 ### devsd
 

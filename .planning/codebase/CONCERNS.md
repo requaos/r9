@@ -860,33 +860,40 @@ rank and watchdog checks (`port/src/smp.rs:578-587`); raspi3b boots are unverifi
   ("named clients intact" not checked); E-LIVE-1..3, E-INPUT-1/2,
   E-FALLBACK-1, E-ACME-1, E-PLUMB-1 and E-SAM-1 are NOT RUN; T5's resize rule
   is NOT MET (recorded, not enforced — the desktop keeps its boot-time extent
-  after the GTK window grows); E-PROGS-1's 93+2 names are not reconciled with
-  the 99-file/35-crate baseline. The gate has no flake app or CI job and its
-  first boot is 738–807 s on a Fossil root under KVM (plan 14-02 T6
-  table/notes).
-- **S-C is open:** `boot-r9-desktop` is still the arm64 paqfs script;
-  `desktop.paq` and `nix/gates/boot-r9-desktop.sh` await retirement; the
-  convergence test has not been green twice on each venue under all Contract 6
-  rules.
-- **T7:** `gfx05` has no desktop manifest entry yet; `gates/nix/gfx05-a64.nix`
-  currently boots the debug desktop kernel (`36c760a6`; the release desktop
-  kernel crashes at boot on the Venus readback selftest due to a `port/src`
-  stack buffer, and the follow-up branch `083d1347` is not merged at this
-  tree); the `x86_64` crate's tests do not compile under a q35 desktop cfg set
-  (plan 14-02 §7 gap 8b) and `tools/mig-verify` does not compile since T3
-  removed the old `host_blit` trait method. The T7.2 `#G` owner-check note is
-  addressed in-tree by `81e44241`/`931baffa`; the plan text predates them.
-- **LB-4 Step 2 blockers:** `boot-r9-tier1` fails on union `create` in
-  `/lib/tier1` (fix on unmerged branch `fix/namec-mcreate-tier1`, `d8a425b1`);
-  `boot-r9-mem-pressure` hits `fossilsrv` OOM at the 8 MiB cap (Fossil heap
-  floor 32 MiB + 4 MiB cache); `boot-r9-std-suite-a64` fails two Fossil-owner
-  metadata pins plus one pre-existing main red — all recorded in
-  `docs/r9-x64-gate-venues.md` ("LB-4 Step 2 — gates stopped on blockers").
-  No CI leg runs the desktop or GL device (D-32).
-- **Records stale until final fold-in:** `docs/r9-x64-gate-venues.md` closing
-  rewrite, the final 54-app count and retired-script list, and the regenerated
-  `docs/r9-nix-options-reference.md`; owner ticks in `REQUIREMENTS.md` /
-  `ROADMAP.md` (see `14-02-SUMMARY.md`).
+  after the GTK window grows); the live `boot-r9-desktop-x64` proof reconciles
+  the 99-name manifest row while S-C computes E-PROGS-1 from the node as 100
+  catalog bins (+ `/bin/ip/ipconfig`). The gate has no flake app or CI job and
+  its first boot is 738–807 s on a Fossil root under KVM (plan 14-02 T6).
+  S-C action still open on the x86_64 KVM host: re-run `desktop-x64` and
+  `gfx05-x64` 2× GREEN on the post-D-33/`netmgr`/S-C tree (§9.5).
+- **S-C is done (2026-12-21):** `boot-r9-desktop` aliases `r9-vm` for both
+  arches (`desktop-a64` / `desktop-x64`); the legacy paqfs desktop path and
+  manifests/scripts retired; `gfx05-a64` release 2× GREEN; `desktop-a64` 2×
+  GREEN on `a762a18f`. The aarch64 GL/Venus override stall at boot 2's
+  live-switch leg is recorded in §9.5 (`desktop-a64.nix` remains HVF 2D).
+- **T7:** release `gfx05-a64` fix is in `main` (`68a39824`; 1-line
+  `port/src/devgpu.rs` heap allocation flagged for owner diff review); the
+  oracle check and `#G`/`#I` owner/RBAC checks (`81e44241`, `931baffa`) are
+  in-tree; `gfx05` is not enabled in the default desktop set (the release app
+  enables `programs.gfx05.enable`); `tools/mig-verify` does not compile since
+  T3 removed `host_blit` (plan T7 finding 7); the `x86_64` crate's tests do
+  not compile under a q35 desktop cfg (plan §7 gap 8b).
+- **LB-4 remaining legacy apps (23 of 61 attrs):** `boot-r9-mem-pressure`
+  stays legacy on the documented paqfs exception (owner chose `r9-vm` with
+  `boot.root.method = "paqfs"`, but no flake derivation supplies arm64
+  `bootfs.paq` and `r9-vm` cannot build it; same gap holds
+  `boot-r9-mem-pressure-x64`); `boot-r9-legacy-9p-x64` stays off base by
+  design; four swap gates blocked on resident-daemon footprint; `boot-r9-bootstrap`
+  / `-x64` LB-2 legacy; 11 Step 5 multi-guest/cpu-session apps (ten
+  `mesh.rs:1278 RootVfs` blockers, `cpu-session-x64` venue); Step 3 held
+  `boot-r9-services-x64` (pre-existing H20 `B-cs-5`/`B-cs-7`/sentinel
+  shadowing), `boot-r9-tier1-x64` and `boot-r9-std-suite-x64` unblocked by
+  `9e01afbd` + Lane C fixes but not moved. No CI leg runs the desktop or GL
+  device (D-32). Full tables: `docs/r9-x64-gate-venues.md`.
+- **Closing records:** `docs/r9-x64-gate-venues.md` has the LB-4 closing
+  counts and retired-script list; `docs/r9-nix-options-reference.md`
+  regenerated at 395 leaves and verified; owner ticks remain in
+  `REQUIREMENTS.md`/`ROADMAP.md` (lines in `14-02-SUMMARY.md`).
 
 ---
 

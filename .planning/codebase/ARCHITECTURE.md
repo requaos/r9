@@ -345,18 +345,25 @@ The sections above are the 2026-11-30 map. Material changes since:
   execs the architecture's `init`; `r9-rebuild boot-activate` is the resident
   supervisor at `/srv/r9-sup.ctl`, running `boot.preActivationCommands`,
   `system.activationScripts.<name>` (name order) and `boot.postBootCommands`
-  hooks and units. See `docs/launch-base/README.md`. Moved `boot-r9-*` apps
-  keep their names and markers; per-gate shell scripts are retired one at a
-  time (LB-4 Steps 1–2 in `docs/r9-x64-gate-venues.md`).
+  hooks and units. See `docs/launch-base/README.md`. At the LB-4 close 38 of
+  the 61 `boot-r9-*` attrs run on `r9-vm` (24 `mkVmApp`, 2 `mkSmokeX64App`,
+  12 shell wrappers) and 23 remain legacy scripts with the blockers/paqfs
+  exceptions recorded in `docs/r9-x64-gate-venues.md` ("LB-4 closing"); 26
+  gate scripts and 9 expect drivers were retired.
 - **Desktop configuration and gates.** One shared module
   `gates/nix/desktop.nix` with `desktop-a64-node.nix` and
   `desktop-x64-node.nix` (differing only in `system.arch` and
   `boot.kernelProfile`), and gate files `desktop-a64.nix` (HVF, 2D) and
-  `desktop-x64.nix` (KVM, GL/Venus on a GTK GL window under Xvfb). Both boot a
-  Fossil root and install `gen-0001` on boot 1; both are manual/local only
-  (D-32; no CI job). Evidence rules (Contract 6) and runs are in
-  `docs/r9-desktop-convergence-plan.md` §9.2–§9.4. The desktop userland is
-  r9's own Rust programs; the desktop manifests resolve no Harvey tree.
+  `desktop-x64.nix` (KVM, GL/Venus on a GTK GL window under Xvfb), booted by
+  the `boot-r9-desktop` alias for both architectures after S-C retired the
+  paqfs desktop path. `desktop-x64-release.nix` is the interactive release
+  app (`boot-r9-desktop-x64`). Both desktop gates boot a Fossil root and
+  install `gen-0001` on boot 1 (the release app uses a host-realized
+  generation); all are manual/local only (D-32; no CI job). Evidence rules
+  (Contract 6) and runs are in `docs/r9-desktop-convergence-plan.md`
+  §9.2–§9.5. The desktop userland is r9's own Rust programs (40 packages/100
+  catalog bins at S-C, including real Nerd Fonts); the desktop manifests
+  resolve no Harvey tree.
 - **GPU / Venus paths.** Modern virtio-gpu transport (`port/src/virtio.rs`)
   with Venus capset-4 decode (40-byte reply), hostmem BAR 4
   `RESOURCE_MAP_BLOB` aperture, host-mappable blob selftests, readback into the
@@ -365,7 +372,9 @@ The sections above are the 2026-11-30 map. Material changes since:
   `sys/src/lib/r9-venus` (`protocol`, `ringless`) and `gfx05` render, export
   and present a triangle through `#G` and devdraw's present protocol
   (`HostBlit::blit` returns rows into the destination image; `#G` ctl `blit`
-  is the root draw). `#G`/`#I` enforce Plan 9 owner/permission checks
+  is the root draw). `gfx05-a64` runs on the release `virtdesktop` kernel
+  after the readback image in `port/src/devgpu.rs` was heap-allocated
+  (`68a39824`). `#G`/`#I` enforce Plan 9 owner/permission checks
   (`port/src/devperm.rs`) and bound-principal capabilities (`gpu`, etc.).
   `gates/gpu/venus-oracle` and flake check `venus-oracle` decode the Venus
   streams in `r9-venus`/`gfx05` tests.

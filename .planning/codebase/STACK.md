@@ -283,9 +283,11 @@ Harvey's C Plan 9 userland (and, since Phase 9, Rust `std` programs) under QEMU.
 
 - **Nix launch layer:** `nix/launch/{image,venue,plan,vm}.nix`, `r9-vm.sh` and
   `prelude.expect`; `r9Image` builds Fossil root disks with `pkg-publish`,
-  `mkfossil --verify` and optional host-realized `gen-0001`; `gates/nix/*.nix`
+  `mkfossil --verify` and optional host-realized `gen-0001`; multi-guest
+  orchestration/L2 transports, paqfs install initrd/two-stage boots and
+  data-disk/rootInPlace/audio options (LB-4 Steps 4/5/7); `gates/nix/*.nix`
   declare gates as configurations; `flake.nix` exposes `r9-vm`, `r9Image`,
-  `boot-r9-*` (many as `mkVmApp` aliases), `gfx05-a64` and
+  61 `boot-r9-*` attrs (38 on `r9-vm`, 23 legacy scripts), `gfx05-a64` and
   `checks.venus-oracle`.
 - **Desktop and graphics userland:** `sys/src/lib/r9-venus` (Venus protocol
   writer, ringless client, transport), `sys/src/libstd_r9/examples/gfx05`
@@ -293,13 +295,15 @@ Harvey's C Plan 9 userland (and, since Phase 9, Rust `std` programs) under QEMU.
   configuration/startup, and the pure-Rust examples (`rio`, `acme`, `sam`,
   `guitools`, `games`, `factotum`, `r9-rebuild`, `netmgr`, …).
   `nix/modules/r9/desktop-apps.nix` and `nix/modules/r9-node-options.nix`
-  project the options; `docs/r9-nix-options-reference.md` reads 395 leaves at
-  this tree (regenerate through `R9_UPDATE_OPTION_DOCS=1` on
-  `sys/src/lib/r9-nixcfg`'s options test).
+  project the options; `docs/r9-nix-options-reference.md` reads **395** leaves
+  at this tree (regenerated with `R9_UPDATE_OPTION_DOCS=1`; pinned by
+  `r9-nixcfg` and `tools/nixcfg-parity` options tests).
 - **Kernels:** `x86_64/lib/config_q35desktop.toml` and
   `kernel-q35-desktop-release` (T5); `aarch64/lib/config_virtdesktop.toml` and
-  `kernel-virt-desktop-release`; `virtdesktop-debug` /
-  `kernel-virt-desktop-debug` for the current `gfx05-a64` gate (`36c760a6`).
+  `kernel-virt-desktop-release`; `aarch64/lib/config_virtcpu.toml` now carries
+  `sd` for `boot-r9-cpu` (kernel `a786eaee`/`28eb7dc7`). `gfx05-a64` runs on
+  release `virtdesktop` after `68a39824` heap-allocates the readback image
+  (`kernel-virt-desktop-debug` remains available for debug).
 - **QEMU:** stock devshell QEMU 11.1.2 for x86_64 KVM/GL
   (`virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M`, `egl-headless` or
   GTK GL under Xvfb); `nix/qemu-virgl.nix` packages QEMU 11.1.2 with

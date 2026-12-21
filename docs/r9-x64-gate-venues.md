@@ -306,20 +306,38 @@ hook-vs-prompt command echo ordering, capture file naming/location, and the
 | `boot-r9-smp-stress` (HVF) | legacy 268 s; run1 260 s (after RED→fix), run2 24 s | run1 2.1 s / 18 s; run2 2.1 s / 17 s | 1647/1664 legacy normalized lines common; 17 legacy-only + 244 modern-only all expected (Fossil/activation/slot-3 disk/generation-overlay `ls /bin` 10x/worker-pid wait); 0 unexpected substantive diffs; all checks preserved (RED bare `wait` fixed to `wait $a/$b/$c`); `smp-stress-r9.sh` retired |
 | `boot-r9-std-a64` (HVF) | fresh main run failed at `timetest` under earlier host load (255 s: 100 ms sleeps measured 150 ms); existing Dec 17 HVF capture PASS 125.5 ms used for parity | run1 469 s (cold build), run2 26 s (two consecutive PASS on retry after host load dropped; earlier 5 draft attempts RED only at `timetest` 139.7–148.7 ms) | run1 3.7 s / 21 s; run2 2.3 s / 17 s | 663/687 legacy normalized lines common (687 legacy / 712 modern); 24 legacy-only + 49 modern-only all expected (Fossil/activation/slot-3 disk/activation-process `wedgedbg` lines, plus Dec 17 capture predating `/dev/platformseed` and `principal` and old devroot error wording); 0 unexpected substantive diffs; all checks preserved, timetest PASS 11 (run1 126.8/125.8 ms, run2 125.1/125.8 ms); `std-r9-a64.sh` retired |
 | `boot-r9-tier1` (HVF) | legacy 274 s; run1 2587 s (cold Nix kernel/initrd build under concurrent host load), run2 52 s | run1 17.2 s / 19 s; run2 17.5 s / 19 s | 220/234 legacy normalized lines common (234 legacy / 240 modern); 14 legacy-only + 20 modern-only all expected (Fossil/activation/slot-3 disk/bootconf/prompt); 0 unexpected substantive diffs; exact 44 T1-OK + 23 T1-SKIP + 9/9 writeprobe (`WP-OK union-create`) + `stacksmoke: depth 64 ok` parity after `port/src/namec.rs::create_chan_union` MCREATE fix; `tier1-r9.sh` retired |
+| `boot-r9-cpu` (HVF) | legacy Dec 17 HVF capture; `nix build .#kernel-virt-cpu` cold 26:39.72 (final commit cached 1.02 s) | run1 1058 s (cold kernel/initrd/image rebuild; ready 3.4 s, boot 5 s), run2 30 s (ready 3.5 s, boot 5 s) | kernel `a786eaee` (`28eb7dc7` on `main`) adds `sd` to `virtcpu`; 78/89 normalized legacy lines common; 11 legacy-only + 18 modern-only all expected; 0 unexpected substantive diffs. Checks changed: root paqfs→fossil; bootconf line re-keyed to the launch-base bootstrap string plus `bootconf-order`; fixture `cpurc` staged at `rc/bin/cpurc-fixture` via `venue.extraFiles` and run as `boot.postBootCommands` (the tail stages seven markers); stat probe runs `rfork n` + `bind /dev/time` over `/lib/namespace` to keep the wstat/remove refusals; capture is `target/gates/cpu-r9/cpu-r9-boot1.log`; venue default `accel = "tcg"` (HVF via `R9_ACCEL=hvf`), pass line `R9-VM-PASS`; `cpu-r9.sh` retired |
+| `boot-r9-std-suite-a64` (HVF) | legacy Dec 20 HVF capture; pins 156/0 | runA 3733 s (cold build; ready 2.6 s, boot 275 s), runB 287 s (ready 2.2 s, boot 275 s) | 29/29 held; `stdsuite` 156 passed / 0 failed / 16 ignored; parity runA 1941/2080 legacy normalized lines common (93.3%; 139 legacy-only + 41 modern-only all expected), runB 1931/2080 (92.8%; runA vs runB 1971 common, 11 legacy-only + 3 modern-only volatile). Check change: main `5eb0dc41` lets notes interrupt rendezvous waiters; replaced the stale `stdsuite` pin `limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous` with `a_kill_note_ends_a_process_parked_in_rendezvous` (156/0 unchanged), with comments updated in `thread.rs`, `process.rs` and `std_upstream.rs`; `std-suite-a64.sh` retired |
 
+Housekeeping from the same pass (no gate moved): the `xtask` error
+(`gates/aarch64` typo in `xtask/src/gate.rs`) was a stale path; the actual
+retired driver was `gates/aarch64/drive-r9.expect`, deleted with
+`FULL_APPS_AARCH64_NO_SCRIPT` added for the moved scriptless apps (`090061a4`).
+`cargo test -p xtask` green in 64.8 s.
 
 ### LB-4 Step 2 — gates stopped on blockers (not moved)
 
-Each stopped gate was left on its retired legacy app (the drafted config,
-node and tail remain untracked); no check was weakened and no red gate was
-committed.  Full evidence and root-cause notes are in
+Each stopped gate was left on its legacy app; no check was weakened and no
+red gate was committed.  Full evidence and root-cause notes are in
 `target/gates/lb4-step2/<gate>-blocker.txt`; red captures/logs are under
 `target/gates/lb4-step2/`.
 
 | Gate | Legacy baseline | Draft run (command wall s) | Blocker |
 |---|---|---|---|
-| `boot-r9-mem-pressure` (HVF) | PASS, 262 s | run1 409 s, RED before ready | `fossilsrv` (pid 4) `user fault: out of memory: nothing to page` with `palloc: managed_frames=2048` (8 MiB cap): Fossil heap store needs venti index floor 32 MiB + 4 MiB block cache; retired paqfs root had no guest fossilsrv |
-| `boot-r9-std-suite-a64` (HVF) | FAILED at pins, 537 s (28/29 held; pre-existing main red) | red1 670 s (tail `suite_bad` scope bug, fixed); red2 525 s (28/29 held) | `stdsuite` NOT HELD (153 passed / 3 failed vs pin 156/0): 1 pre-existing main red `process::a_failed_exec_returns_the_kernel_s_reason_and_the_child_lives` (kernel says "file does not exist", test expects "name not found", fails on legacy too); 2 Fossil-root metadata owners failures (`os_r9::metadata_ext_answers_the_record_s_fixed_fields`, `os_r9::a_directory_entry_answers_its_name_and_its_owners_in_one_pass`) because fossilsrv stat records carry empty muid for root files (legacy devroot answered non-empty) |
+| `boot-r9-mem-pressure` (HVF) | PASS, 262 s; capture `wt-lb4-a64/target/gates/lb4-step2/boot-r9-mem-pressure-legacy-capture/mem-pressure-r9.log` (`managed_frames=2048`, `evict_calls=53`, `reclaimed=1270`, `dropped_text=1215`, `dropped_data=55`, `free_failures=0`) | run1 409 s, RED before ready | **Documented paqfs-root exception** (owner decision: `r9-vm` with `boot.root.method = "paqfs"` planned, but the arm64 `bootfs.paq` supply does not exist in `r9-vm`). On the Fossil-root base `fossilsrv` (pid 4) hit `user fault: out of memory: nothing to page` at `palloc: managed_frames=2048` (8 MiB cap): the Fossil heap store needs the venti index floor 32 MiB + 4 MiB block cache; the retired paqfs root had no guest `fossilsrv`. See the escalation below. |
+
+**Escalation — why `boot-r9-mem-pressure` stays legacy.** The owner decided
+`r9-vm` with `boot.root.method = "paqfs"` (the documented paqfs exception
+alongside `boot-r9-legacy-9p-x64` and the installer medium). The gap:
+`flake.nix` carries only `initrd-fossil-{x64,a64}` (`boot-fossil.paq`, three
+files, no userland); no flake package/derivation supplies arm64 `bootfs.paq`
+(`cargo xtask image --arch aarch64 --image bootfs`); `nix/launch/{vm,plan}.nix`
+know only the boot-fossil/install initrds and build only the flake supply (no
+checkout/cargo), so paqfs `bootfs` cannot boot; `plan.nix` also always attaches
+the slot-3 root disk unless `isFossil`; `venue.memory = "256M"` already causes
+QEMU to rewrite `/memory@40000000` to 256 MiB; `palloc_max_frames=2048` is
+carried via `boot.kernelParams`; `bootstrap = false` is needed. `boot-r9-mem-pressure-x64`
+is held by the same paqfs-initrd gap.
 
 ## Launching the x86_64 desktop — `boot-r9-desktop-x64` (2026-12-20)
 
@@ -348,6 +366,61 @@ A QEMU window (GTK, GL) opens with the r9 desktop: the release desktop kernel (`
 **Recorded** (tree `95b78256`, under KVM): two full sessions ended by the window — under Xvfb (5.1 s to ready, 72 s) and on the display `:0` (12.7 s to ready, 82 s) — each with `/bin` holding 109 distinct names, every one of the arm64 desktop manifest's 96 under it (`aux/samterm` in its subdirectory), no `GFX05` line before gfx05 was typed, and gfx05 by hand `GFX05-OK` with the triangle read from a grab; one session interrupted (the launcher ended 1 in about a second, no QEMU left); one on the gate-style, guest-installed root through the same launcher. The evidence log is plan 14-02's.
 
 **Recorded (tree `7752ccb8`, under KVM, 2026-12-21).** The gate's first-boot path through the launcher (`--set venue.imageBootstrap=true`, the release node with gfx05): two runs — `Installed gen-0001 … units=7`, `r9-system: ready` at 830.9 s and 853.2 s (the gate's boot 1 was 738–807 s), the desktop up, `/bin/gfx05` listed, the window closed, the launcher ended 0. A kept disk (`R9_DESKTOP_DISK`): a file written in session 1 was read in session 2 in two clean pairs; an interrupted session (launcher ended 1) left a disk the next launch booted and read; the stamp's warning after the image changed printed and the disk still booted. Audio: the null sink's monitor recorded silence on `venue.audioBackend = none` and the tone on `pa` (twice), `pipewire` and `alsa`.
+
+## LB-4 Step 3 — x86_64 single-guest gates (2026-12-21)
+
+One commit per gate; each moved gate is 2× GREEN under the container x86_64
+TCG venue (`linux/amd64` Docker over Rosetta, `R9_ACCEL=tcg`; host Apple M5
+Max, `aarch64-darwin`).  Command wall clocks include Nix evaluation/builds.
+
+| Gate | Runs (command wall s) | Boot ready / wall clocks |
+|---|---|---|
+| `boot-r9-x64` | 1535 / 85 | 44.9 / 39.6 s ready; 75 / 71 s boot |
+| `boot-r9-churn-x64` | 974 / 491 | 38.7 / 30.1 s ready; 577 / 468 s boot |
+| `boot-r9-smp-stress-x64` | 622 / 318 | 27.8 / 27.0 s ready; 298 / 302 s boot |
+| `boot-r9-std-x64` | 2858 / 2538 | 28.4 / 31.1 s ready; 2546 / 2513 s boot |
+| `boot-r9-large-memory-x64` | 868 / 533 | 24.2 / 23.2 s ready; 600 / 509 s boot; 8G guest |
+| `boot-r9-net-smoke-x64` (base) | 473 / 211 | 25.3 / 25.7 s ready; 205 / 204 s boot |
+| `boot-r9-net-smoke-high-bar-x64` (`nicbar`) | 210 / 210 | 24.6 / 24.8 s ready; 201 / 202 s boot |
+| `boot-r9-net-smoke-high-frames-x64` (`palloc_high_first`) | 230 / 218 | 27.6 / 25.6 s ready; 220 / 210 s boot |
+| `boot-r9-net-smoke-iommu-x64` | 208 / 217 | 24.4 / 26.4 s ready; 198 / 209 s boot |
+| `boot-r9-net-smoke-uefi-x64` | 208 / 211 | 26.8 / 27.3 s ready; 198 / 202 s boot |
+| `boot-r9-net-smoke-heap-growth-x64` (`heapselftest`) | 218 / 217 | 27.1 / 27.0 s ready; 209 / 209 s boot |
+| `boot-r9-net-soak-x64` (`R9_ACCEL=tcg R9_NET=tap`) | 715 / 444 | 24.7 / 26.5 s ready; 422 / 436 s boot |
+| `boot-r9-stress-x64` (default tap venue) | 609 / 327 | 33.2 / 34.4 s ready; 312 / 318 s boot |
+
+The six `boot-r9-net-smoke*` apps run one configuration
+(`gates/nix/smoke-r9-net-x64.nix`) with venue overrides.  Retired scripts (8):
+`nix/gates/{boot-r9-x64,churn-r9-x64,smp-stress-r9-x64,std-r9-x64,large-memory-r9-x64,smoke-r9-net-x64,soak-r9-net-x64,stress-r9-net-x64}.sh`.
+Retired drivers (7):
+`gates/x86_64/{churn-r9,large-memory,netsoak-r9,smoke-r9-net,smp-stress,std-r9,stress-r9}.expect`.
+
+**Parity.** Only `boot-r9-net-smoke-x64` had a legacy green baseline
+(`r9/target/gates/is4-approved-x64/.../HEAD-73f6a23c/tcg/net-smoke.out/smoke-r9-net.log`):
+legacy 360 normalized line occurrences, new 382, 353 common; 7 legacy-only +
+29 modern-only all expected launch-base/venue differences; no stage/check
+dropped.  The other x64 gates had no legacy green baseline; checks were
+preserved and their changes recorded: `std-x64` kept 355 stage patterns
+(`NotFound` wording accepts both, `/dev` platformseed expectation, Tcl/global/ELF
+resolver fixes); `smp-stress` replaced bare `wait` with explicit waits + PID
+staging; `large-memory` capture naming; `net-smoke` uses one config and
+compact `--set venue.qemuArgs=<json>` (finding: `r9-vm.sh`'s `R9_QEMU_ARGV`
+uses `jq -Rn` non-compact output, breaking multi-token env overrides — left
+untouched); `soak`/`stress` capture names; the rest is the general TCG
+default/prelude naming.
+
+**Held / blocked.** `boot-r9-services-x64` is held RED on the pre-existing H20
+`B-cs-5` `!attr=rattr` ndb/cs missing failure (`devmnt: server error` fatal in
+the prelude), `B-cs-7` cs host `*`, and `/boot/sentinel.txt` shadowed by the
+initrd `/boot`; no check was weakened (drafts under
+`target/gates/lb4-s3/services-blocker`).  `boot-r9-tier1-x64` and
+`boot-r9-std-suite-x64` are unblocked by main's namec MCREATE `9e01afbd` and
+Lane C's fixes but were not moved in this pass; `boot-r9-mem-pressure-x64` is
+blocked by the paqfs initrd gap recorded under Step 2.  `xtask/src/gate.rs`
+(`68268f38`) exempts `boot-r9-x64`, `boot-r9-smoke-x64`, `boot-r9-net-smoke-x64`,
+`boot-r9-churn-x64`, `boot-r9-smp-stress-x64` in `FULL_APPS_X86_64_NO_SCRIPT`
+and `boot-r9-net-soak-x64` / `boot-r9-stress-x64` in
+`TAP_APPS_X86_64_NO_SCRIPT`; `cargo test -p xtask` green in 58 s.
 
 ## LB-4 Step 4 — Data disks and `venti-scale-x64` (2026-12-21)
 
@@ -406,3 +479,62 @@ verification and live HVF transport evidence under `target/gates/lb4-step5/`.
 | `boot-r9-mesh-discovery-a64` | `stream` (HVF) | `target/gates/lb4-step5/mesh-discovery-a64-blocker/` — `meshscale=10`, `groups=0x4` + `sign=` feeds, `MOUNT-OK` at `/n/remote` | `port/src/mesh.rs:1278`: `cat: can't open /n/remote/lib/namespace: '/n/remote/lib' no such file (os error 1)` |
 | `boot-r9-mesh-two-vm-x64`, `boot-r9-mesh-discovery-x64`, `boot-r9-auth-x64` | `slirp-hostfwd` / `stream` (`x86_64-linux`) | `nix eval` plans verified for `x86_64-linux` (109–122 B boot strings, 1 deduplicated `r9Image`) | `port/src/mesh.rs:1278` (positive mounts) + `x86_64-linux`-only `iso-builder` (`grub2` unavailable on `aarch64-darwin`) |
 | `boot-r9-cpu-session-x64` | `stream` (`x86_64-linux`) | `nix eval` plan verified for `x86_64-linux` (2 images: cpu + terminal; 109 B boot string) | Not affected by `RootVfs` (uses userspace `cpusrv` on TCP 17010); venue-blocked on `aarch64-darwin` (`iso-builder` / `grub2` is `x86_64-linux`-only) |
+
+## LB-4 Step 7 — installer medium (2026-12-21)
+
+The two-stage installer medium landed as `boot-r9-installer` and
+`boot-r9-installer-x64`, both `mkVmApp` configurations over
+`gates/nix/installer-{a64,x64}.nix` (boot 1 boots the paqfs install initrd
+with `boot.root.method = "paqfs"` and `boot.initrd.profile = "install"`; `inst`
+formats a blank Fossil disk and runs `r9-rebuild install --yes`; boot 2
+reboots onto the installed Fossil root via boot-fossil).  Supporting pieces:
+`nix/launch` paqfs-install initrd / blank slot-3 disk / two-stage boot
+support, `xtask/manifests/{arm64,amd64}/install.toml` and the install rc
+fixtures, and `inst --root --fossil-root --non-interactive`
+(`a27751cd`, `14f4f0d2`, `82616e64`, `2e791186`).  No wall-clock/parity row for
+Step 7 is recorded in this document.
+
+## LB-4 closing — app count and retired files (2026-12-21)
+
+At `main` `68268f38` (the rebased closing tree) the flake has **61**
+`boot-r9-*` app attributes.  **38** run on the `r9-vm` base: 24 `mkVmApp`
+configurations (including `boot-r9-desktop`/`boot-r9-desktop-a64`, the
+installer pair, the desktop/S-C aliases and the moved single-guest gates), 2
+`mkSmokeX64App` apps (`boot-r9-smoke-x64`, `boot-r9-smoke-x64-release`), and
+12 shell wrappers invoking `r9-vm` (`boot-r9-desktop-x64` interactive desktop,
+`boot-r9-venti-scale-x64` manual gate, `boot-r9-std-x64`,
+`boot-r9-large-memory-x64`, the six `boot-r9-net-smoke*` apps,
+`boot-r9-net-soak-x64`, `boot-r9-stress-x64`).  **23** remain on legacy
+scripts: `boot-r9-mem-pressure` (documented paqfs exception);
+`boot-r9-mem-pressure-x64`, `boot-r9-legacy-9p-x64`, `boot-r9-swap`,
+`boot-r9-swap-tier2`, `boot-r9-swap-x64`, `boot-r9-swap-tier2-x64` (paqfs/9P
+or Step 4 blockers); `boot-r9-bootstrap`, `boot-r9-bootstrap-x64` (LB-2
+legacy scripts); the Step 5 multi-guest apps `boot-r9-mesh-two-vm-a64`,
+`boot-r9-mesh-two-vm-stream-a64`, `boot-r9-mesh-two-vm-stream-rekey-a64`,
+`boot-r9-mesh-three-vm-vde-a64`, `boot-r9-mesh-three-vm-vde-star-a64`,
+`boot-r9-mesh-discovery-a64`, `boot-r9-mesh-two-vm-vmnet-a64`,
+`boot-r9-mesh-two-vm-x64`, `boot-r9-mesh-discovery-x64`, `boot-r9-auth-x64`
+and `boot-r9-cpu-session-x64`; and the Step 3 held x86_64 apps
+`boot-r9-tier1-x64`, `boot-r9-services-x64`, `boot-r9-std-suite-x64`
+(`boot-r9-mem-pressure-x64` is counted above).
+
+Compared with the wave's opening inventory (54 apps, two expected to stay off
+the base), only `boot-r9-legacy-9p-x64` stays off the base by design; the
+installer medium is on `r9-vm` (Step 7) and `boot-r9-mem-pressure` is the
+documented paqfs exception (it did not move), with the remaining legacy apps
+held by the blockers recorded under Steps 2–5.
+
+**Retired gate scripts (26).**
+- LB-3 (4): `nix/gates/{fossil-root-r9,fossil-root-r9-x64,r9pkgs-switch-r9,r9pkgs-switch-r9-x64}.sh`
+- Step 1 (1): `nix/gates/smoke-r9-x64.sh`
+- Step 2 (8): `nix/gates/{boot-r9,smoke-r9,smoke-r9-net,smp-stress-r9,std-r9-a64,tier1-r9,cpu-r9,std-suite-a64}.sh`
+- Step 3 (8): `nix/gates/{boot-r9-x64,churn-r9-x64,smp-stress-r9-x64,std-r9-x64,large-memory-r9-x64,smoke-r9-net-x64,soak-r9-net-x64,stress-r9-net-x64}.sh`
+- Step 4 (3): `nix/gates/{sd-r9,sd-r9-x64,venti-scale-x64}.sh`
+- S-C/T8.8 (2): `nix/gates/{boot-r9-desktop,desktop-evidence}.sh`
+
+Also retired: the T8.6 bridge pin `nix/gates/tests/test_t8_6_bridge.sh`;
+the 9 expect drivers `gates/aarch64/drive-r9.expect` and
+`gates/x86_64/{churn-r9,large-memory,netsoak-r9,smoke-r9-net,smoke-r9,
+smp-stress,std-r9,stress-r9}.expect`; and at S-C
+`xtask/manifests/arm64/{desktop,desktop-evidence}.toml` plus the legacy
+desktop fixtures.

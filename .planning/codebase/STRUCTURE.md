@@ -332,23 +332,33 @@ r9/
 New or moved paths since the 2026-11-30 map:
 
 - `nix/launch/`: `image.nix` (`r9Image`), `venue.nix`, `plan.nix`, `vm.nix`,
-  `r9-vm.sh`, `prelude.expect`.
+  `r9-vm.sh`, `prelude.expect`; multi-guest orchestration/L2 transports,
+  paqfs install initrd/two-stage boots, sparse/transitional/in-place data
+  disks, `rootInPlace` and audio-backend selection (LB-4 Steps 4/5/7 and the
+  desktop-launcher work).
 - `gates/nix/`: declarative gate configurations (node modules and host-side
-  venue files), including `desktop.nix`, `desktop-{a64,x64}.nix` and their
-  nodes, `gfx05-{a64,x64}.nix`, `fossil-root-*`, `r9pkgs-switch-*`,
-  `smoke-*`, `net-smoke-a64`, `smp-stress-a64`, `std-a64`, `std-suite-x64`.
-  Many `boot-r9-*` apps in `flake.nix` are one-line `mkVmApp` aliases to
-  `gates/nix/*.nix`; the matching `nix/gates/*.sh` scripts retire as their
-  last apps move.
+  venue files), including `desktop.nix`, `desktop-{a64,x64}.nix`,
+  `desktop-x64-release.nix`, their nodes and `gfx05-{a64,x64}.nix`,
+  `installer-{a64,x64}.nix` + `installer-target-*`, `fossil-root-*`,
+  `r9pkgs-switch-*`, `smoke-*`, `net-smoke-a64`, `net-x64-node`,
+  `smp-stress-*`, `std-*`, `std-suite-*`, `sd-*`, `venti-scale-x64`,
+  `mesh-*`, `boot-r9-x64`, `churn-r9-x64`, `large-memory-r9-x64`,
+  `soak-r9-net-x64`, `stress-r9-net-x64`. Flake `boot-r9-*` apps are
+  `mkVmApp` aliases, `mkSmokeX64App`, or `r9-vm` shell wrappers (38 of 61
+  attrs at the LB-4 close); the remaining 23 legacy script apps and the
+  retired-script list are in `docs/r9-x64-gate-venues.md`.
 - `gates/<arch>/*.tail`: series tails used by `prelude.expect` (for example
-  `desktop-a64.tail`, `desktop-x64.tail`, `gfx05-{a64,x64}.tail`,
-  `smoke-x64-{chain,cpu}.tail`). Drivers not yet moved remain
-  `gates/<arch>/*.expect`.
-- `xtask/manifests/{arm64,amd64}/desktop-base.toml`, `xtask/fixtures/desktop/`
-  and `xtask/fixtures/root/`: the desktop base tree, fixtures and launch-base
-  bootstrap/termrc/cpurc. `xtask/manifests/arm64/desktop.toml` still bakes the
-  paqfs desktop until S-C; `amd64` has no `desktop.toml` (the desktop package
-  set is declared in `gates/nix/desktop.nix`).
+  `desktop-a64.tail`, `desktop-x64.tail`, `desktop-x64-release.tail`,
+  `gfx05-{a64,x64}.tail`, `smoke-x64-{chain,cpu}.tail`, `installer-*`,
+  `mesh/*.tail`). Drivers not yet moved remain `gates/<arch>/*.expect`.
+- `xtask/manifests/{arm64,amd64}/desktop-base.toml` and `install.toml`,
+  `xtask/fixtures/desktop/` and `xtask/fixtures/root/`: desktop base tree,
+  installer media manifests/rc fixtures, desktop fixtures and launch-base
+  bootstrap/termrc/cpurc. The legacy paqfs desktop manifests
+  (`xtask/manifests/arm64/{desktop,desktop-evidence}.toml`) and their
+  evidence fixtures were retired at S-C; the desktop package set is declared
+  in `gates/nix/desktop.nix`, and `gfx05`/install work uses the config option
+  or installer manifests as applicable.
 - `sys/src/lib/r9-venus/` (Venus stream protocol, ringless client, transport),
   `sys/src/libstd_r9/examples/gfx05/` (GFX-05 program),
   `sys/src/libstd_r9/examples/netmgr/` (2026-12-21),
@@ -359,9 +369,8 @@ New or moved paths since the 2026-11-30 map:
   `venus-oracle/`; `nix/qemu-virgl.nix` plus
   `nix/qemu-virgl-{cocoa-gl-listener,darwin-no-map-fixed}.patch` and
   `nix/virglrenderer-macos-venus-inprocess.patch` on Darwin;
-  `nix/gates/desktop-evidence.sh` (paqfs baseline) and
-  `nix/gates/desktop-root-evidence.sh` (launch-base roots through the `r9-vm`
-  plan).
+  `nix/gates/desktop-root-evidence.sh` (launch-base roots through the
+  `r9-vm` plan; `desktop-evidence.sh` retired at S-C).
 - `docs/r9-desktop-convergence-plan.md`, `docs/r9-x64-gate-venues.md` and
   `.planning/phases/14-guide-phase-7-graphics/14-02-{PLAN,SUMMARY}.md` record
   the convergence work.
