@@ -195,6 +195,14 @@ pub mod brcmfmac;
 pub mod dw_mshc;
 #[forbid(unsafe_code)]
 pub mod sdhci;
+#[forbid(unsafe_code)]
+pub mod bcm_genet;
+#[forbid(unsafe_code)]
+pub mod bcm2711_pcie;
+#[forbid(unsafe_code)]
+pub mod xhci;
+#[forbid(unsafe_code)]
+pub mod bcm2711_aux;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -261,6 +269,14 @@ mod brcmfmac_tests;
 mod dw_mshc_tests;
 #[cfg(test)]
 mod sdhci_tests;
+#[cfg(test)]
+mod bcm_genet_tests;
+#[cfg(test)]
+mod bcm2711_pcie_tests;
+#[cfg(test)]
+mod xhci_tests;
+#[cfg(test)]
+mod bcm2711_aux_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
