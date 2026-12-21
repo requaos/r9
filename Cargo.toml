@@ -26,7 +26,7 @@ undocumented_unsafe_blocks = "deny"
 # Profiles with `sd` also need `exec` to install the block/wake hooks.
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(platform, values("virt", "raspi3b", "raspi4b", "q35"))',
+    'cfg(platform, values("virt", "raspi3b", "raspi4b", "orangepi5pro", "q35"))',
     'cfg(dev_panic)',
     'cfg(dev_exec)',
     'cfg(dev_bootchain)',

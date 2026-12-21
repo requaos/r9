@@ -16,6 +16,11 @@ pub mod raspi4b;
 #[cfg(platform = "raspi4b")]
 pub use crate::platform::raspi4b::*;
 
+#[cfg(platform = "orangepi5pro")]
+pub mod orangepi5pro;
+#[cfg(platform = "orangepi5pro")]
+pub use crate::platform::orangepi5pro::*;
+
 #[cfg(any(test, not(platform = "virt")))]
 pub mod raspi3b;
 // The test arm is narrowed to non-virt builds: under the virtshell cfg
@@ -25,6 +30,6 @@ pub mod raspi3b;
 #[cfg(any(
     all(test, not(platform = "virt")),
     platform = "raspi3b",
-    not(any(platform = "virt", platform = "raspi4b"))
+    not(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))
 ))]
 pub use crate::platform::raspi3b::*;
