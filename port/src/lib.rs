@@ -203,6 +203,14 @@ pub mod bcm2711_pcie;
 pub mod xhci;
 #[forbid(unsafe_code)]
 pub mod bcm2711_aux;
+#[forbid(unsafe_code)]
+pub mod bcm2711_audio;
+#[forbid(unsafe_code)]
+pub mod bcm2711_bus;
+#[forbid(unsafe_code)]
+pub mod dwc2;
+#[forbid(unsafe_code)]
+pub mod phy_bcm54213;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -277,6 +285,14 @@ mod bcm2711_pcie_tests;
 mod xhci_tests;
 #[cfg(test)]
 mod bcm2711_aux_tests;
+#[cfg(test)]
+mod bcm2711_audio_tests;
+#[cfg(test)]
+mod bcm2711_bus_tests;
+#[cfg(test)]
+mod dwc2_tests;
+#[cfg(test)]
+mod phy_bcm54213_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
