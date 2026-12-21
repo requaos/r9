@@ -372,3 +372,37 @@ All four swap gates remain on their legacy paqfs apps without weakening any asse
 | `boot-r9-swap-tier2-x64` | TCG (Rosetta): boot ready 62.1 s, `bigblock: PASS`, `swapstress: tier2 attached #S/sdF2/data as fd 4`, RED at `dirtied` | `swapstress`'s 1.4× (5,732-page) workload on top of the ~2,727-frame resident daemon footprint exhausts reclaimable frames during text `page-in` over 9P/`fossilsrv`, hitting `user fault: out of memory: nothing to page` and killing `r9-rebuild`, `rc`, and `init` |
 | `boot-r9-swap-tier2` (aarch64) | HVF: boot ready 6.4 s (`indexDevice = "#S/sdF1/data"`, `budgetMiB = 2`), `bigblock: PASS`, `swapstress: tier2 attached #S/sdF2/data as fd 4`, RED at `dirtied` | Identical to `boot-r9-swap-tier2-x64`: `user fault: out of memory: nothing to page` kills `r9-rebuild` (pid 11), `rc` (pid 7), `init` (pid 1), and `swapstress` (pid 89) inside `palloc_max_frames=4096` |
 | `boot-r9-swap` (aarch64) | Same `palloc_max_frames=4096 zram=8M` resident-daemon conflict as `boot-r9-swap-x64` | Same `0/N swap` / `zram: bytes=0 arenas=0` resident-daemon blocker; additionally requires host `xtask symbolize` over the built `elftest.elf`, which `r9Image` does not yet expose as an output artifact |
+
+## LB-4 Step 5 — multi-guest mesh gates
+
+Multi-guest cluster orchestration, packaged host `domctl` (`packages.<system>.domctl`),
+prelude-adapted `gates/mesh/l2-common.tcl`, and all four transports (`slirp-hostfwd`
+with ephemeral TCP ports, `stream`, `vde` via unprivileged `vde_switch` in short
+`/tmp/r9m.XXXXXX` socket dirs, and macOS `vmnet` via `socket_vmnet_client`) landed
+in `nix/launch/` with zero kernel edits.
+
+| Gate | Runs (command wall s) | Boot ready / wall clocks | Status & parity |
+|---|---|---|---|
+| `boot-r9-mesh-two-vm-stream-crl-a64` (HVF) | run1 1216 s (cold commit-tagged kernel+initrd build), run2 67 s | node A ready 1.9 s / wall 16 s; node B ready 1.7–1.9 s / wall 10 s | **2× GREEN** (`6c38e857`); Fossil root on both nodes (slot 3, zero `paqfs...`), `mesh: bulkpage pager selftest ok`, `ramfs` + `factotum -s` + prompt-paced feed readback (4/4, 5/5), server-side CRL refusal (`mesh: bootstrap refused` ×3 on A), zero local factotum refusal, zero `hello from std`; expected diffs are Fossil/activation lines and `RAMFS-STARTED` prompt-sync echo |
+
+### LB-4 Step 5 — gates stopped on kernel/venue blockers (not moved in `flake.nix`)
+
+Ten of the twelve Step 5 gates hit a single kernel blocker on the Fossil-root
+launch base: `port/src/mesh.rs:1278` (`RootVfs::new`) hardcodes
+`crate::devroot::root().attach_root()`, exporting the three-file `boot-fossil`
+initrd (`bin`, `boot`, `dev`, `env`, `fd`, `proc`, `root`, `srv`) instead of the
+exporting process's Fossil root `/`.  Per the launch-base isolation guarantee, no
+kernel bytes were edited; all 11 remaining apps stay on their working legacy
+scripts in `flake.nix`, while their multi-guest configurations and tails are
+staged under `gates/nix/` and `gates/mesh/` with `--print` / `nix eval` plan
+verification and live HVF transport evidence under `target/gates/lb4-step5/`.
+
+| Gate(s) | Transport / Venue | Probe evidence | Blocker |
+|---|---|---|---|
+| `boot-r9-mesh-two-vm-a64` | `slirp-hostfwd` (HVF) | `target/gates/lb4-step5/mesh-two-vm-a64-blocker/` — A ready 1.8 s, announced 564 on ephemeral host port 50957; B dialed and mounted | `port/src/mesh.rs:1278`: `/mnt/arm64/bin/rhello: '/mnt/arm64' no such file (os error 3)` |
+| `boot-r9-mesh-two-vm-stream-a64`, `-rekey-a64` | `stream` (HVF) | `stream` + `domctl` + `factotum` + Noise IK proved 2× GREEN on `-crl-a64`; `--print` plans verified | `port/src/mesh.rs:1278`: positive mount execs `/mnt/arm64/bin/rhello` from exported root |
+| `boot-r9-mesh-three-vm-vde-a64`, `-star-a64` | `vde` (HVF) | `target/gates/lb4-step5/mesh-three-vm-vde-star-a64-blocker/` — `vde_switch` started, B & C mounted A concurrently (`MOUNT-OK` on both) | `port/src/mesh.rs:1278`: `/tmp/arm64/bin/rhello: '/tmp/arm64' no such file (os error 4)` |
+| `boot-r9-mesh-two-vm-vmnet-a64` | `vmnet` (Darwin HVF) | `target/gates/lb4-step5/mesh-two-vm-vmnet-a64-blocker/` — `socket_vmnet_client` launched both guests, B got `MOUNT-OK` | `port/src/mesh.rs:1278`: `/mnt/arm64/bin/rhello: '/mnt/arm64' no such file (os error 4)` |
+| `boot-r9-mesh-discovery-a64` | `stream` (HVF) | `target/gates/lb4-step5/mesh-discovery-a64-blocker/` — `meshscale=10`, `groups=0x4` + `sign=` feeds, `MOUNT-OK` at `/n/remote` | `port/src/mesh.rs:1278`: `cat: can't open /n/remote/lib/namespace: '/n/remote/lib' no such file (os error 1)` |
+| `boot-r9-mesh-two-vm-x64`, `boot-r9-mesh-discovery-x64`, `boot-r9-auth-x64` | `slirp-hostfwd` / `stream` (`x86_64-linux`) | `nix eval` plans verified for `x86_64-linux` (109–122 B boot strings, 1 deduplicated `r9Image`) | `port/src/mesh.rs:1278` (positive mounts) + `x86_64-linux`-only `iso-builder` (`grub2` unavailable on `aarch64-darwin`) |
+| `boot-r9-cpu-session-x64` | `stream` (`x86_64-linux`) | `nix eval` plan verified for `x86_64-linux` (2 images: cpu + terminal; 109 B boot string) | Not affected by `RootVfs` (uses userspace `cpusrv` on TCP 17010); venue-blocked on `aarch64-darwin` (`iso-builder` / `grub2` is `x86_64-linux`-only) |
