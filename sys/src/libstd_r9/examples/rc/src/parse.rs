@@ -1466,6 +1466,23 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_2_before_a_redirection_is_an_argument_and_a_second_stdout_redirect() {
+        // rc's grammar is Plan 9's (`redir: REDIR word | DUP`): `2>g` is the
+        // word `2` followed by a second stdout redirect, not a stderr
+        // redirect — that is `>[2]g` or `>[2=1]`.
+        assert_eq!(
+            line(b"cmd >f 2>g\n"),
+            Ast::Simple {
+                words: vec![lit(b"cmd"), lit(b"2")],
+                redirs: vec![
+                    Redir { kind: RedirKind::Write, fd0: 1, fd1: 0, target: Some(lit(b"f")) },
+                    Redir { kind: RedirKind::Write, fd0: 1, fd1: 0, target: Some(lit(b"g")) },
+                ],
+            }
+        );
+    }
+
+    #[test]
     #[allow(clippy::type_complexity)]
     fn the_redirection_kinds_carry_their_decorations() {
         let cases: &[(&[u8], RedirKind, u32, u32, Option<&[u8]>)] = &[

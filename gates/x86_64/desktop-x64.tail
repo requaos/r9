@@ -497,11 +497,13 @@ proc t6_legs_devices {} {
 
     # The named clients' damage files: whichever numbered clients the
     # session has (the baseline's probe prints each `#i/<n>/damage` that
-    # exists; ls's refusals are on the wire too, and it prints the names
-    # it lists quoted).
-    set out [t6_wait_line damage {ls -l '#i'/0/damage '#i'/1/damage '#i'/2/damage '#i'/3/damage >'#c/cons' 2>'#c/cons'; echo LISTED-DAMAGE >'#c/cons'} {LISTED-DAMAGE}]
+    # exists; ls's refusals are on the wire too through rc's `>[2=1]`, and
+    # it prints the names it lists quoted).  A refusal line starts `ls:`
+    # and is not a name.
+    set out [t6_wait_line damage {ls -l '#i'/0/damage '#i'/1/damage '#i'/2/damage '#i'/3/damage >'#c/cons' >[2=1]; echo LISTED-DAMAGE >'#c/cons'} {LISTED-DAMAGE}]
     set named {}
     foreach line [t6_output_lines $out LISTED-DAMAGE] {
+        if {[string match {ls:*} $line]} { continue }
         if {[regexp {#i/[0-9]+/damage} $line name]} { lappend named $name }
     }
     if {![llength $named]} {
@@ -523,23 +525,28 @@ proc t6_legs_hostowner {} {
 
 # E-PROGS-1: every name of the desktop set under /bin.  The set is the
 # arm64 baseline's (docs/r9-desktop-convergence-plan.md §9.2): the bins
-# of the 35 crates gates/nix/desktop.nix lists, two of them in a
-# subdirectory of /bin.
+# of the 35 crates gates/nix/desktop.nix lists, the 18 games in
+# /bin/games/<tool> (the games multicall's layout since origin/main
+# 2026-12-21) and two in subdirectories of /bin.
 set t6_progs {
-    4s 5s abaco acme ana astro awd bar bind blabs bmp cat catclock clock
+    abaco acme astro awd bar bind bmp cat clock
     colors coreutils cpu cpusrv crop crlsync domctl echo exportfs faces
-    factotum fbcons festoon games getmap git gif graph guitools gview ico
-    import ipconfig jpg juggle jukebox jukefs kbmap lens life ls mahjongg
-    map mclock memo migctl migd mount mp3dec mp3enc mug page paint
-    playlistfs plot plumb plumber png ppm r9-git r9-starship ramfs rc
-    resample rio sam scat screenlock session sokoban starship stats sudoku
+    factotum fbcons games getmap git gif graph guitools gview ico
+    import ipconfig jpg kbmap lens ls
+    map mclock migctl migd mount mug page paint
+    plot plumb plumber png ppm r9-git r9-starship ramfs rc
+    resample rio sam scat screenlock session starship stats
     tga togif toico topng toppm tweak v210 vncs vncv vt vwhois wc webfs
-    winwatch xs yuv
+    winwatch yuv
 }
 set t6_progs_subdirs {aux/samterm ip/ipconfig}
+set t6_progs_games {
+    4s 5s ana blabs catclock festoon juggle jukebox jukefs life
+    mahjongg memo mp3dec mp3enc playlistfs sokoban sudoku xs
+}
 
 proc t6_legs_progs {} {
-    global t6_progs t6_progs_subdirs
+    global t6_progs t6_progs_subdirs t6_progs_games
     set out [t6_wait_line progs {ls /bin >'#c/cons'; echo PROGS-LISTED >'#c/cons'} {PROGS-LISTED}]
     set missing {}
     foreach p $t6_progs {
@@ -555,7 +562,21 @@ proc t6_legs_progs {} {
             fail progs "/bin/$p is not listed: [t6_output_lines $out PROGS-SUBDIRS]"
         }
     }
-    puts stderr "r9-vm: stage ok — progs ([llength $t6_progs] names under /bin, [llength $t6_progs_subdirs] in its subdirectories)"
+    # The 18 games under /bin/games/<tool>, six paths to a typed line (the
+    # gate types four characters a piece, a pause after each).
+    for {set at 0} {$at < [llength $t6_progs_games]} {incr at 6} {
+        set chunk [lrange $t6_progs_games $at [expr {$at + 5}]]
+        set paths {}
+        foreach p $chunk { lappend paths "/bin/games/$p" }
+        set cmd "ls $paths >'#c/cons'; echo PROGS-GAMES >'#c/cons'"
+        set out [t6_wait_line progs-games $cmd {PROGS-GAMES}]
+        foreach p $chunk {
+            if {[lsearch -exact [t6_output_lines $out PROGS-GAMES] "/bin/games/$p"] < 0} {
+                fail progs "/bin/games/$p is not listed: [t6_output_lines $out PROGS-GAMES]"
+            }
+        }
+    }
+    puts stderr "r9-vm: stage ok — progs ([llength $t6_progs] names under /bin, [llength $t6_progs_subdirs] in its subdirectories, [llength $t6_progs_games] games under /bin/games)"
 }
 
 # D-29: the three source trees the store publishes are realized in the
@@ -581,10 +602,13 @@ proc t6_count_procs {} {
 }
 
 # E-PROGS-1's second half — one of each kind starts from the seat: the
-# analog clock (a GUI app) and catclock (the game that is a clock), by
+# analog clock (a GUI app) and catclock (the game that is a clock, at
+# /bin/games/catclock since the games multicall's /bin/games layout), by
 # ONE typed line (a window that opens takes the focus, so a second line
 # could not be typed; rc lets a command follow `&`).  Their stderr is on
-# the wire (a start that fails says why), the grabs must differ by more
+# the wire through rc's `>[2=1]` (a start that fails says why; rc has no
+# `2>file` — that is the argument `2` and a second stdout redirect), the
+# grabs must differ by more
 # than a window's worth of pixels, and the seconds after carry no word
 # from either.  This is the last typed leg (the seat ends covered).  Not
 # `>/dev/null`: in this session /dev/null is not openable for writing by
@@ -596,7 +620,7 @@ proc t6_legs_started {} {
     set out [t6_wait_line null-mode {ls -l /dev/null >'#c/cons'; echo NULL-LISTED >'#c/cons'} {NULL-LISTED}]
     set null [join [t6_output_lines $out NULL-LISTED] {; }]
     set before [t6_grab]
-    set out [t6_wait_line started {clock >'#c/cons' 2>'#c/cons' &; catclock >'#c/cons' 2>'#c/cons' &; echo STARTED >'#c/cons'} {STARTED}]
+    set out [t6_wait_line started {clock >'#c/cons' >[2=1] &; /bin/games/catclock >'#c/cons' >[2=1] &; echo STARTED >'#c/cons'} {STARTED}]
     set rest $expect_out(buffer)
     after 4000
     set after [t6_grab]

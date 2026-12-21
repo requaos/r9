@@ -448,6 +448,34 @@ fn builtins_and_diagnostics_route_through_active_redirections() {
 }
 
 #[test]
+fn a_bare_2_before_a_redirection_is_an_argument_and_a_second_stdout_redirect() {
+    // `cmd >f 2>g` in rc is the argument `2` and a second stdout redirect;
+    // the stderr redirect is `>[2]g` or `>[2=1]`.
+    let out = run("echo hi >f 2>g");
+    assert_eq!(
+        out.argv(),
+        vec![vec![b"echo".to_vec(), b"hi".to_vec(), b"2".to_vec()]],
+        "2 is an argument of the command, not a descriptor"
+    );
+    let log = out.log();
+    let redirs = log
+        .forks
+        .iter()
+        .find_map(|child| match child {
+            crate::sys::Child::Exec { redirs, .. } => Some(redirs.clone()),
+            crate::sys::Child::Run { .. } => None,
+        })
+        .expect("the command forked");
+    assert_eq!(redirs.len(), 2, "two redirects: {redirs:?}");
+    for redir in &redirs {
+        assert!(
+            matches!(redir, crate::sys::Redir::Open { to, .. } if *to == crate::sys::Fd(1)),
+            "each redirect opens onto stdout: {redir:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_dot_scripts_preserve_outer_heredoc_handles_and_distinct_files() {
     let (_, log, store) = crate::harness::session(
         Flags::default(),
