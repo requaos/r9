@@ -271,13 +271,29 @@ in
       type = types.listOf (types.submodule {
         options = {
           image = mkOption {
-            type = absolutePath;
-            description = "The disk image.";
+            type = types.nullOr absolutePath;
+            default = null;
+            description = "The disk image (null when size creates a sparse raw disk).";
+          };
+          size = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = "Sparse raw disk size for truncate -s (e.g. \"64M\", \"128M\", \"300T\") when image is null.";
+          };
+          device = mkOption {
+            type = types.enum [ "virtio-blk-pci-non-transitional" "virtio-blk-pci" ];
+            default = "virtio-blk-pci-non-transitional";
+            description = "The QEMU virtio-blk PCI device model for this data disk.";
           };
           persist = mkOption {
             type = types.bool;
             default = false;
             description = "The boots of one run share one copy of it.";
+          };
+          inPlace = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Attach image directly without copying into the run directory (for huge pre-made sparse files).";
           };
         };
       });

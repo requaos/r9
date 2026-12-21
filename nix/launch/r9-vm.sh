@@ -326,6 +326,28 @@ disk_copy() { # disk_copy IMAGE COPY PERSIST BOOT
 	cp --reflink=auto "$1" "$2" || err "copying $1 to $2 failed"
 	chmod u+w "$2" || err "making $2 writable failed"
 }
+disk_prepare() { # disk_prepare IMAGE SIZE COPY PERSIST INPLACE BOOT
+	local image="$1" size="$2" copy="$3" persist="$4" inplace="$5" boot="$6"
+	if [ "$inplace" = true ]; then
+		[ -f "$copy" ] || err "in-place disk $copy does not exist"
+		return 0
+	fi
+	if [ "$boot" -ne 1 ] && [ "$persist" = true ] && [ -e "$copy" ]; then
+		return 0
+	fi
+	if [ -n "$image" ] && [ "$image" != null ]; then
+		cp --reflink=auto "$image" "$copy" || err "copying $image to $copy failed"
+		chmod u+w "$copy" || err "making $copy writable failed"
+	elif [ -n "$size" ] && [ "$size" != null ]; then
+		rm -f "$copy"
+		if ! truncate -s "$size" "$copy" 2>"$run_dir/truncate.err"; then
+			cat "$run_dir/truncate.err" >&2
+			err "truncate -s $size $copy failed — this filesystem cannot back a $size sparse file"
+		fi
+	else
+		err "disk $copy has neither image nor size"
+	fi
+}
 marker=$(jq -r .passMarker <<<"$plan_json")
 for n in $(seq "$first" "$last"); do
 	capture="$gate_out/$series-boot$n.log"
@@ -334,10 +356,15 @@ for n in $(seq "$first" "$last"); do
 		disk_copy "$(jq -r .rootImage <<<"$plan_json")" "$(jq -r .rootCopy <<<"$plan_json")" \
 			"$(jq -r .persistRoot <<<"$plan_json")" "$n"
 	fi
-	jq -c '.disks[]' <<<"$plan_json" | while IFS= read -r disk; do
-		disk_copy "$(jq -r .image <<<"$disk")" "$(jq -r .copy <<<"$disk")" \
-			"$(jq -r .persist <<<"$disk")" "$n"
-	done
+	while IFS= read -r disk; do
+		disk_prepare \
+			"$(jq -r '.image // ""' <<<"$disk")" \
+			"$(jq -r '.size // ""' <<<"$disk")" \
+			"$(jq -r .copy <<<"$disk")" \
+			"$(jq -r .persist <<<"$disk")" \
+			"$(jq -r .inPlace <<<"$disk")" \
+			"$n"
+	done < <(jq -c '.disks[]' <<<"$plan_json")
 	echo "== r9-vm: $series boot $n of $boots — capture $capture"
 	set +e
 	expect "$R9_LAUNCH_PRELUDE" "$run_dir" "$capture" "$n"

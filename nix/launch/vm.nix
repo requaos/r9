@@ -96,6 +96,7 @@ pkgs.writeShellApplication {
   runtimeInputs = [
     pkgs.bash
     pkgs.coreutils
+    pkgs.diffutils
     pkgs.gnused
     pkgs.jq
     pkgs.nix

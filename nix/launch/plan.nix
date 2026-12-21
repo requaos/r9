@@ -210,18 +210,23 @@ let
     else "@RUN_DIR@/root.img";
   imageIndexDisk = lib.optional (imageNeeded && indexDevice != null) {
     image = imageIndex;
+    size = null;
+    device = "virtio-blk-pci-non-transitional";
     persist = v.persistRoot;
+    inPlace = false;
   };
   dataDisks = lib.imap0 (i: disk: rec {
-    inherit (disk) persist;
-    image = toString disk.image;
-    copy = "@RUN_DIR@/disk${toString i}.img";
+    inherit (disk) persist device size inPlace;
+    image = if disk.image == null then null else toString disk.image;
+    copy =
+      if disk.inPlace && disk.image != null then toString disk.image
+      else "@RUN_DIR@/disk${toString i}.img";
     slot = 4 + i;
   }) (imageIndexDisk ++ v.disks);
 
-  diskArgs = id: slot: file: [
+  diskArgs = id: device: slot: file: [
     "-drive" "file=${file},format=raw,if=none,id=${id},cache=writeback"
-    "-device" "virtio-blk-pci-non-transitional,drive=${id},addr=0x${toString slot}"
+    "-device" "${device},drive=${id},addr=0x${toString slot}"
   ];
 
   # --- the machine ---
@@ -247,8 +252,8 @@ let
       "-netdev" "user,id=n0"
       "-device" "virtio-net-pci-non-transitional,netdev=n0"
     ]
-    ++ diskArgs "sd0" 3 rootCopy
-    ++ lib.concatMap (d: diskArgs "sd${toString (d.slot - 3)}" d.slot d.copy) dataDisks
+    ++ diskArgs "sd0" "virtio-blk-pci-non-transitional" 3 rootCopy
+    ++ lib.concatMap (d: diskArgs "sd${toString (d.slot - 3)}" d.device d.slot d.copy) dataDisks
     ++ displayArgs
     ++ lib.optionals (gpuDevice != null) [ "-device" gpuDevice ]
     ++ lib.optionals v.input [
@@ -302,6 +307,13 @@ let
     ovmf =
       if firmware != "uefi" || (supply.ovmf or null) != null then null
       else "r9-vm: ${supply.hostSystem} carries no OVMF, and firmware uefi boots through it";
+    disks =
+      let
+        bad = lib.findFirst (d: (d.image == null && d.size == null) || (d.inPlace && d.image == null)) null dataDisks;
+      in
+      if bad == null then null
+      else if bad.inPlace && bad.image == null then "r9-vm: disk at slot ${toString bad.slot} sets inPlace without image"
+      else "r9-vm: disk at slot ${toString bad.slot} must set image or size";
   };
   failed = filter (e: e != null) [
     bootStringError
@@ -314,6 +326,7 @@ let
     checks.accelerator
     checks.isoBuilder
     checks.ovmf
+    checks.disks
   ];
 
 in
