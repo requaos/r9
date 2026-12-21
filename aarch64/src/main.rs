@@ -178,7 +178,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     // parse (08-06 — the parse runs at the first /dev/random read, off
     // this recorded address; the DTB is reserved in pagealloc below and
     // its KZERO+PA mapping is never torn down).
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     platform::devcons::set_dtb_va(dtb_va);
 
     // Parse the DTB before we set up memory so we can correctly map it.
@@ -630,9 +630,59 @@ pub extern "C" fn main9(dtb_va: usize) {
         platform::gic::enable(smp::SGI_SHOOTDOWN as u32, 0xA0);
         platform::timer::init(&dt);
         port::console::set_clock(&CONSOLE_CLOCK);
-        trap::unmask_irq();
-        start_secondaries_and_self_check(&dt);
-        trap::park_forever()
+        platform::pl011::init_rx();
+        platform::gic::enable(platform::pl011::AUX_UART_INTID, 0xA0);
+        platform::board::init_devices(&dt);
+
+        #[cfg(not(dev_exec))]
+        {
+            trap::unmask_irq();
+            start_secondaries_and_self_check(&dt);
+            trap::park_forever()
+        }
+
+        #[cfg(all(not(test), dev_exec, any(not(dev_churn), dev_bootchain)))]
+        {
+            let (fresh, stale, rounds) = textcopy::selftest();
+            println!(
+                "icache: rfork text-copy selftest {fresh}/{rounds} fresh (control without maintenance: {stale}/{rounds} stale)"
+            );
+            if fresh != rounds {
+                panic!(
+                    "icache: rfork text-copy selftest FAILED, {fresh}/{rounds} fresh — a fork child would run stale instructions (WINDOWS #49)"
+                );
+            }
+        }
+        #[cfg(dev_exec)]
+        match fpu::selftest() {
+            Ok(sum) => println!(
+                "fpu: kernel-SIMD selftest ok (user state parked and restored across the section; xor_fold16 {sum:#034x})"
+            ),
+            Err(why) => panic!("fpu: kernel-SIMD selftest FAILED: {why}"),
+        }
+        #[cfg(dev_exec)]
+        {
+            port::setops::register_simd_guard(|f| fpu::with_simd(|_| f()));
+            port::setops::enable_simd(true);
+            if !port::setops::selftest_simd_matches_scalar() {
+                panic!("setops: NEON kernel disagrees with the scalar reference (MEM-17)");
+            }
+            println!("setops: simd=neon selftest=ok");
+        }
+        #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
+        {
+            let bootargs = platform::bootconf::read_bootargs(&dt);
+            debugflags::arm(bootargs.as_bytes());
+            if debugflags::vm_dump() {
+                vmdebug::print_recursive_tables(RootPageTableType::Kernel);
+            }
+            if port::aead_loop::maybe_start_from_cmdline(
+                core::str::from_utf8(bootargs.as_bytes()).unwrap_or(""),
+            ) {
+                println!("aeadloop: active device=#M dialect=9P2000.aead");
+            }
+            exec_bootstrap(&dt, initrd_img, bootargs);
+        }
     }
 }
 
@@ -757,7 +807,7 @@ fn console_now_us() -> Option<u64> {
 /// The cons echo sink — the cooked-mode input echo
 /// writes byte-exact through the device-write path (write_bytes's
 /// Console-lock precedent; devcons never calls it under the INPUT lock).
-#[cfg(all(dev_exec, platform = "virt"))]
+#[cfg(all(dev_exec, any(platform = "virt", platform = "raspi4b")))]
 fn cons_echo(bytes: &[u8]) {
     port::console::write_bytes(bytes);
 }
@@ -1173,7 +1223,7 @@ pub(crate) fn exec_prologue_with_bootargs(
 
     // Combine PL011 and VirtIO input. Post DEL to the readers' note groups and
     // echo only after dropping the input lock.
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     port::devcons::set_cons_hooks(port::devcons::ConsHooks {
         current: proc::current_pid,
         drain_rx: platform::devcons::cons_read,
@@ -1184,7 +1234,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     });
     // Register the DTB seed and timer jitter sources before the first
     // `/dev/random` read.
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     {
         port::devcons::set_random_hooks(port::devcons::RandomHooks {
             rng_seed: platform::devcons::rng_seed_read,

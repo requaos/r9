@@ -48,7 +48,7 @@ pub const TEXT_MAP_BASE: usize = 0x10000;
 const TOS_SIZE: usize = 88;
 /// `cyclefreq` follows the 40-byte `prof` structure. On virt the kernel
 /// publishes the generic counter rate for `Instant` to scale CNTVCT_EL0.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 const TOS_CYCLEFREQ: usize = 40;
 /// Eager stack depth, including the top Tos page. The seed accommodates a
 /// large argument block and early frames; the full growth limit is USTKSIZE.
@@ -949,7 +949,7 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     let tos_va = (USTACKTOP - TOS_SIZE) & !0xf;
     // virt is the userland venue (dev_exec); the other boards compile this
     // loader for their host-test leg and have no generic timer module.
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     {
         let cyclefreq = crate::platform::timer::raw_counter_freq();
         // SAFETY: map_one_user_page installed the writable kernel alias. The

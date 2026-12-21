@@ -279,3 +279,29 @@ pub fn get_board_serial() -> u64 {
     let res: [u32; 2] = request(0, &tags);
     ((res[0] as u64) << 32) | res[1] as u64
 }
+
+/// Round-trip a pre-encoded VideoCore property tag buffer through channel 8.
+#[allow(dead_code)]
+pub fn raw_property_call(words: &mut [u32]) -> Result<()> {
+    let byte_len = core::mem::size_of_val(words);
+    if byte_len == 0 || byte_len > vm::PageSize::Page4K.size() {
+        return Err("mailbox: property buffer out of range");
+    }
+    let node = LockNode::new();
+    let mut guard = MAILBOX.lock(&node);
+    let mb = guard.as_mut().ok_or("mailbox: not initialised")?;
+    let page_va = mb.req_buffer_va.start() as *mut u32;
+    for (idx, &w) in words.iter().enumerate() {
+        // SAFETY: page_va points to the mailbox's 4 KiB mapped device page
+        // and byte_len <= 4096 was verified above; MAILBOX lock guarantees
+        // exclusive access for the full round-trip.
+        unsafe { core::ptr::write_volatile(page_va.add(idx), w) };
+    }
+    mb.request();
+    for (idx, slot) in words.iter_mut().enumerate() {
+        // SAFETY: VideoCore wrote the response back into the same 4 KiB page
+        // before mb.request() returned; idx < words.len() stays within bounds.
+        *slot = unsafe { core::ptr::read_volatile(page_va.add(idx)) };
+    }
+    Ok(())
+}

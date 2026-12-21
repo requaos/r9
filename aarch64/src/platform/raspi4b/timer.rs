@@ -108,6 +108,14 @@ pub fn tick() {
     }
     #[cfg(dev_exec)]
     if cpu0 {
+        crate::platform::pl011::cons_rx_poll();
+        crate::platform::board::poll_usb_hid();
+        if crate::platform::pl011::cons_rx_pending()
+            || crate::platform::board::usb_kbd_pending()
+            || port::devdraw::mouse_pending()
+        {
+            crate::proc::cons_input_wake();
+        }
         crate::proc::tick_timeouts(n + 1);
         port::pageout::on_cpu0_tick(n + 1);
         #[cfg(dev_ip)]

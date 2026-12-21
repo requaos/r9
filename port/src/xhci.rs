@@ -282,7 +282,8 @@ pub const TRB_BEI: u32 = 1 << 9;
 pub const TRB_TYPE_SHIFT: u32 = 10;
 pub const TRB_TYPE_MASK: u32 = 0x3F << TRB_TYPE_SHIFT;
 pub const TRB_CONTROL_MASK: u32 = TRB_CYCLE | TRB_ENT | TRB_ISP | TRB_NS | TRB_CH | TRB_IOC | TRB_IDT | TRB_BEI;
-pub const TRB_CMD_FLAG_MASK: u32 = TRB_CYCLE | TRB_ENT | TRB_ISP | TRB_NS | TRB_CH | TRB_IOC | TRB_IDT;
+pub const TRB_CMD_FLAG_MASK: u32 =
+    TRB_CYCLE | TRB_ENT | TRB_ISP | TRB_NS | TRB_CH | TRB_IOC | TRB_IDT | (0xFF << 24);
 
 pub const TRB_LEN_MASK: u32 = 0x1FFFF;
 pub const TRB_TD_SIZE_SHIFT: u32 = 17;
@@ -350,6 +351,10 @@ impl TrbFlags {
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    pub const fn with_slot(self, slot_id: u8) -> Self {
+        Self((self.0 & 0x00FF_FFFF) | ((slot_id as u32) << 24))
     }
 }
 

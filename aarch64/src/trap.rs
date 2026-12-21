@@ -479,6 +479,13 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         // feed under dev_exec
         #[cfg(platform = "virt")]
         33 => platform::pl011::rx_irq(),
+        // BCM2711 AUX Mini UART RX (SPI 93 -> INTID 125) and GENET v5 (SPI 157/158).
+        #[cfg(platform = "raspi4b")]
+        i if i == platform::pl011::AUX_UART_INTID => platform::pl011::rx_irq(),
+        #[cfg(all(dev_ether, platform = "raspi4b"))]
+        i if i == platform::board::GENET_IRQ_0 || i == platform::board::GENET_IRQ_1 => {
+            platform::board::genet_irq()
+        }
         // virtio-net and virtio-blk (dev_ether/dev_sd configs): keyed on
         // the INTIDs pci.rs published at bind (0 = unbound — the guard
         // never matches, so a stray line falls to the unhandled print);

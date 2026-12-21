@@ -1,0 +1,15 @@
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'aarch64/lib/kernel.ld'
+load-address = '0xffff800000100000 - 0x80000'
+
+[config]
+platform = "raspi4b"
+dev = ["exec", "bootchain", "ether", "ip", "sd", "cap"]
+
+[qemu]
+machine = "raspi4b"
+dtb = "aarch64/lib/bcm2711-rpi-4-b.dtb"

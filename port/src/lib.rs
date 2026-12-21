@@ -219,6 +219,8 @@ pub mod bcm2711_unicam;
 pub mod v3d;
 #[forbid(unsafe_code)]
 pub mod vc4_display;
+#[forbid(unsafe_code)]
+pub mod usb_hid;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -309,6 +311,8 @@ mod bcm2711_unicam_tests;
 mod v3d_tests;
 #[cfg(test)]
 mod vc4_display_tests;
+#[cfg(test)]
+mod usb_hid_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 

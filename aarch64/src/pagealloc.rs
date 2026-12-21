@@ -144,7 +144,7 @@ pub fn init_page_allocator(
 /// is deliberately gated to `#[cfg(all(platform = "virt", any(test,
 /// dev_exec)))]`, so a non-virt `cargo xtask check` or a `--config virt`,
 /// `virtpanic`, `virtlowecam` build must not name it.
-#[cfg(all(platform = "virt", any(test, dev_exec)))]
+#[cfg(all(any(platform = "virt", platform = "raspi4b"), any(test, dev_exec)))]
 fn max_frames_from_dtb(dt: &DeviceTree) -> Option<usize> {
     let bootargs = crate::platform::bootconf::read_bootargs(dt);
     core::str::from_utf8(bootargs.as_bytes())
@@ -152,12 +152,12 @@ fn max_frames_from_dtb(dt: &DeviceTree) -> Option<usize> {
         .and_then(palloc::parse_max_frames_bootarg)
 }
 
-#[cfg(not(all(platform = "virt", any(test, dev_exec))))]
+#[cfg(not(all(any(platform = "virt", platform = "raspi4b"), any(test, dev_exec))))]
 fn max_frames_from_dtb(_dt: &DeviceTree) -> Option<usize> {
     None
 }
 
-#[cfg(all(platform = "virt", any(test, dev_exec)))]
+#[cfg(all(any(platform = "virt", platform = "raspi4b"), any(test, dev_exec)))]
 fn block_reserve_from_dtb(dt: &DeviceTree) -> Option<usize> {
     let bootargs = crate::platform::bootconf::read_bootargs(dt);
     core::str::from_utf8(bootargs.as_bytes())
@@ -165,7 +165,7 @@ fn block_reserve_from_dtb(dt: &DeviceTree) -> Option<usize> {
         .and_then(palloc::parse_block_reserve_bootarg)
 }
 
-#[cfg(not(all(platform = "virt", any(test, dev_exec))))]
+#[cfg(not(all(any(platform = "virt", platform = "raspi4b"), any(test, dev_exec))))]
 fn block_reserve_from_dtb(_dt: &DeviceTree) -> Option<usize> {
     None
 }
