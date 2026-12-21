@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **394** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **395** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -13,7 +13,7 @@ Total leaf options: **394** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time` | 3 |
 | `mesh` | 22 |
 | `security` | 10 |
-| `services` | 172 |
+| `services` | 173 |
 | `programs` | 141 |
 | `users` | 2 |
 
@@ -131,7 +131,7 @@ Total leaf options: **394** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `security.rbac.policyPath` | null or str | null | [E_RBAC_POLICY_REQUIRED], [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.trustKeyPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 
-## services (172)
+## services (173)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -209,6 +209,7 @@ Total leaf options: **394** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.desktop.shell.font.source` | str | "builtin" | [E_DESKTOP_FONT_SOURCE] | Projected into canonical spec and generation digest. |
 | `services.desktop.shell.font.weight` | str | "normal" | [E_DESKTOP_FONT_WEIGHT] | Projected into canonical spec and generation digest. |
 | `services.desktop.shell.trueColor` | bool | true | — | Written as shell.trueColor in svc/desktop.cfg and exports COLORTERM=truecolor. |
+| `services.desktop.startupWindows` | list of attrsets | [  ] | [E_DESKTOP_STARTUP_WINDOW] | Encoded as startupWindow lines in svc/desktop.cfg. |
 | `services.desktop.theme.borderWidth` | int | 4 | [E_DESKTOP_BORDER] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.cursor` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.desktop` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |

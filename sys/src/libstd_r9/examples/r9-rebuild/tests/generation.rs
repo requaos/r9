@@ -321,6 +321,7 @@ fn desktop_file(evaluated: &r9_nixcfg::EvaluatedGeneration) -> DesktopFile {
             vdbar: desktop.vdbar_enable,
             workspaces: desktop.local_workspaces,
             autolaunch: desktop.auto_launch.clone(),
+            startup_windows: desktop.startup_windows.clone(),
         },
         settings: desktop.settings.clone(),
         legacy: false,

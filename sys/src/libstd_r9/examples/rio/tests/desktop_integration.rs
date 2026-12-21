@@ -9,8 +9,8 @@ use std::io::{self, Read};
 
 use guitools::pixel::{Image, Rgba as Px};
 use r9_desktop_config::{
-    ColorRole, DesktopFile, LaunchMeta, MouseBinding, Palette, Preset, RawDesktopSettings,
-    ResolvedDesktop, encode, resolve, validate,
+    ColorRole, DesktopFile, GeometryValue, LaunchMeta, MouseBinding, Palette, Preset,
+    RawDesktopSettings, ResolvedDesktop, StartupWindow, decode, encode, resolve, validate,
 };
 use r9_draw::fontfile::StdFontSource;
 use r9_draw::geom::{Point, Rectangle};
@@ -637,7 +637,12 @@ fn cfg(preset: &str, border: i64) -> Vec<u8> {
         theme_border_width: border,
         ..RawDesktopSettings::default()
     };
-    let launch = LaunchMeta { vdbar: true, workspaces: 2, autolaunch: vec!["acme".into()] };
+    let launch = LaunchMeta {
+        vdbar: true,
+        workspaces: 2,
+        autolaunch: vec!["acme".into()],
+        startup_windows: vec![],
+    };
     encode(&DesktopFile { launch, settings: validate(&raw).unwrap(), legacy: false }).unwrap()
 }
 
@@ -781,4 +786,71 @@ fn shells_survive_a_style_swap() {
     renderer.render(&mut img, desk);
     let r = desk.wm.window(sc.w2).unwrap().rect;
     assert_eq!(img.pixels[(r.min.y as u32 * img.width + r.min.x as u32 + 20) as usize], px(desk.style.theme.window_bg));
+}
+
+#[test]
+fn startup_windows_config_decodes_to_launch_plan_and_apply_launch() {
+    let startup_windows = vec![
+        StartupWindow {
+            command: "rc".into(),
+            x: GeometryValue::Text("left+0".into()),
+            y: GeometryValue::Text("top+0".into()),
+            width: GeometryValue::Px(240),
+            height: GeometryValue::Px(160),
+            label: Some("term".into()),
+            workspace: 0,
+        },
+        StartupWindow {
+            command: "acme".into(),
+            x: GeometryValue::Text("center".into()),
+            y: GeometryValue::Text("middle".into()),
+            width: GeometryValue::Text("50%".into()),
+            height: GeometryValue::Text("full-20".into()),
+            label: None,
+            workspace: 2,
+        },
+    ];
+    let file = DesktopFile {
+        launch: LaunchMeta {
+            vdbar: true,
+            workspaces: 2,
+            autolaunch: vec!["legacy".into()],
+            startup_windows: startup_windows.clone(),
+        },
+        settings: validate(&RawDesktopSettings::default()).unwrap(),
+        legacy: false,
+    };
+    let bytes = encode(&file).expect("encode startup windows");
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.contains("startupWindow=command=rc x=left+0 y=top+0 width=240 height=160 label=term workspace=0\n"));
+    assert!(text.contains("startupWindow=command=acme x=center y=middle width=50%25 height=full-20 label= workspace=2\n"));
+    let decoded = decode(&bytes).expect("decode startup windows");
+    assert_eq!(decoded, file);
+    assert_eq!(decoded.launch.startup_windows, startup_windows);
+    let plan = rio::desktop::launch_plan(Some(&decoded.launch));
+    assert_eq!(plan.startup_windows, startup_windows);
+    let (mut desk, initial) =
+        WindowedDesktop::for_launch(SCREEN, DesktopStyle::classic(), &plan);
+    assert!(initial.is_none());
+    assert!(desk.wm.windows().is_empty());
+    let actions = desk.apply_launch(&plan);
+    assert_eq!(desk.wm.windows().len(), 2);
+    assert_eq!(actions.len(), 3);
+    let ids: Vec<WinId> = desk.wm.windows().keys().copied().collect();
+    assert_eq!(
+        actions[0],
+        DesktopAction::SpawnShell { win_id: ids[0], rect: Rectangle::from_coords(0, 0, 240, 160) }
+    );
+    assert_eq!(
+        actions[1],
+        DesktopAction::SpawnShell {
+            win_id: ids[1],
+            rect: Rectangle::from_coords(120, 10, 360, 310)
+        }
+    );
+    assert_eq!(actions[2], DesktopAction::SendInput { win_id: ids[1], data: "acme\n".into() });
+    assert_eq!(desk.wm.window(ids[0]).unwrap().label, "term");
+    assert_eq!(desk.wm.window(ids[1]).unwrap().label, format!("rc {}", ids[1]));
+    assert_eq!(desk.wm.window(ids[0]).unwrap().vdesk_id, 1);
+    assert_eq!(desk.wm.window(ids[1]).unwrap().vdesk_id, 2);
 }

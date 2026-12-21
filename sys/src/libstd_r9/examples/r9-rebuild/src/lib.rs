@@ -410,8 +410,15 @@ fn launch_list(root: &GenerationRoot, gen_num: u32) -> Vec<String> {
     std::fs::read_to_string(root.gen_path(gen_num).join("svc/desktop.cfg"))
         .map(|text| {
             text.lines()
-                .filter_map(|line| line.strip_prefix("autolaunch="))
-                .map(str::to_owned)
+                .filter_map(|line| {
+                    if let Some(app) = line.strip_prefix("autolaunch=") {
+                        Some(app.to_owned())
+                    } else if line.starts_with("startupWindow=") {
+                        Some(line.to_owned())
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1193,6 +1200,28 @@ mod tests {
         let disabled = tree.run("switch", None, true);
         assert!(has(&disabled, "desktop: session reload pending (gen-0003)"), "{disabled:?}");
         assert!(has(&disabled, "desktop: disable takes effect at next login (gen-0003)"));
+    }
+
+    #[test]
+    fn launch_list_includes_startup_window_lines() {
+        let tree = Tree::new("startup-list");
+        let gens = GenerationRoot::new(tree.root());
+        let gen_dir = gens.gen_path(1).join("svc");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::write(
+            gen_dir.join("desktop.cfg"),
+            "version=1\nvdbar=true\nworkspaces=4\nautolaunch=acme\n\
+             startupWindow=command=rc x=left+0 y=top+0 width=50%25 height=full label=term workspace=2\n\
+             startupWindow=command=acme x=right+0 y=bottom+0 width=50%25 height=full workspace=0\n\
+             background.fit=cover\n",
+        )
+        .unwrap();
+        let list = launch_list(&gens, 1);
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0], "acme");
+        assert!(list[1].starts_with("startupWindow=command=rc "), "{list:?}");
+        assert!(list[2].starts_with("startupWindow=command=acme "), "{list:?}");
+        let _ = std::fs::remove_dir_all(&tree.dir);
     }
 
     #[test]

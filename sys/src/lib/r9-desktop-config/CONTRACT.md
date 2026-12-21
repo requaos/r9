@@ -188,3 +188,45 @@ One optional key is added to v1; `version` stays `1`.
   tests enable it through a self dev-dependency; the validated and resolved
   types always carry `ShellFont::fallback_paths` and `Shell::true_color`, and
   codec encode/decode emit and validate them in either configuration.
+
+## Amendment 2026-12-21: declarative rio startup windows (owner-approved)
+
+`version` stays `1`. Every existing fixture here remains byte-identical and
+decodes; an empty `startupWindows` list emits no lines. Full contract:
+`docs/netmgr-and-startup-layout-contract.md` Contract C.
+
+* Exported additions: `GeometryValue { Px(i64), Text(String) }`,
+  `StartupWindow { command, x, y, width, height, label: Option<String>, workspace: i64 }`,
+  `LaunchMeta::startup_windows: Vec<StartupWindow>`, and
+  `validate_startup_windows(&[StartupWindow]) -> Result<(), DesktopError>`.
+  `DesktopSettings` and `RawDesktopSettings` are unchanged.
+* Validation rows 25+ (code `E_DESKTOP_STARTUP_WINDOW`, paths relative to
+  `services.desktop`): row 25 `startupWindows` length ≤ 32; row 26 for each
+  index `i` in list order: `command` (1..=256 bytes, no byte < 0x20 or 0x7F),
+  `x`, `y`, `width`, `height`, then `label` when non-null (1..=64 bytes, same
+  control-byte rule), then `workspace` (0..=64).  Anything else in an entry
+  is rejected by the typed option layer (`r9-nixcfg` / Nix submodule) before
+  validation.
+* Geometry grammar (whole string, canonical decimal, no leading zeros except
+  `0`): `x` text `^(left|center|right)([+-](0|[1-9][0-9]*))?$` with captured
+  offset absolute value ≤ 16384, or `^(0|100|[1-9][0-9]?)%$`; `y` text the
+  same with `top|middle|bottom`; `width`/`height` text
+  `^full([+-](0|[1-9][0-9]*))?$` with offset ≤ 16384, or
+  `^(100|[1-9][0-9]?)%$`.  Integers: `x`/`y` in −16384..=16384,
+  `width`/`height` in 1..=16384.
+* Wire: one line per window in list order after all `autolaunch=` lines and
+  before sorted scalar keys:
+  `startupWindow=command=<field> x=<geom> y=<geom> width=<geom> height=<geom> label=<field> workspace=<int>`.
+  `<field>` (`escape_field`/`unescape_field`) escapes `%`, every byte
+  `<= 0x20` (including space), and `0x7F` as uppercase `%HH`; other UTF-8
+  bytes stay literal.  Geometry is canonical base-10 integer for `Px`, else
+  `escape_field(raw text)`; label is escaped or empty for `null`; workspace
+  is canonical decimal.  Omitted entirely when empty.
+* Decoder: legacy (headerless) rejects `startupWindow` as `UnknownKey`.  v1
+  accepts repeated `startupWindow` lines; each must have exactly seven
+  single-space-separated `key=value` fields in the canonical order, else
+  `BadValue { key: "startupWindow" }` (including bad escapes and bad
+  canonical integers).  Startup windows are re-validated after settings
+  validation; failure is `CodecError::Invalid(DesktopError)`.  Encode
+  re-validates settings then startup windows (`Invalid`); a legacy encode
+  with non-empty startup windows is `LegacyCustomized`.

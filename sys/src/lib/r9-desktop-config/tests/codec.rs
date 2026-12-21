@@ -8,7 +8,12 @@ const EXAMPLE: &[u8] = include_bytes!("../fixtures/example-dark.cfg");
 const LEGACY: &[u8] = include_bytes!("../fixtures/legacy.cfg");
 
 fn launch() -> LaunchMeta {
-    LaunchMeta { vdbar: true, workspaces: 4, autolaunch: vec!["acme".into()] }
+    LaunchMeta {
+        vdbar: true,
+        workspaces: 4,
+        autolaunch: vec!["acme".into()],
+        startup_windows: vec![],
+    }
 }
 
 fn file(settings: DesktopSettings) -> DesktopFile {
@@ -135,7 +140,12 @@ fn legacy_fixture_round_trips() {
     assert_eq!(f.settings, DesktopSettings::default());
     assert_eq!(
         f.launch,
-        LaunchMeta { vdbar: false, workspaces: 2, autolaunch: vec!["acme".into(), "stats".into()] }
+        LaunchMeta {
+            vdbar: false,
+            workspaces: 2,
+            autolaunch: vec!["acme".into(), "stats".into()],
+            startup_windows: vec![],
+        }
     );
     assert_eq!(encode(&f).unwrap(), LEGACY);
 }
@@ -159,6 +169,7 @@ fn every_key_non_default() {
             vdbar: false,
             workspaces: u32::MAX,
             autolaunch: vec!["acme".into(), "".into(), "a=b".into()],
+            startup_windows: vec![],
         },
         settings,
         legacy: false,

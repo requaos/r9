@@ -1072,6 +1072,37 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
             if services.desktop.export_remote_rio {
                 out.push_str("      exportRemoteRio = true;\n");
             }
+            if !services.desktop.startup_windows.is_empty() {
+                out.push_str("      startupWindows = [\n");
+                for window in &services.desktop.startup_windows {
+                    out.push_str("        { ");
+                    out.push_str(&format!(
+                        "command = {}; ",
+                        format_nix_value(&NixValue::Str(window.command.clone()), 0)
+                    ));
+                    out.push_str(&format!("x = {}; ", format_startup_geometry(&window.x)));
+                    out.push_str(&format!("y = {}; ", format_startup_geometry(&window.y)));
+                    out.push_str(&format!(
+                        "width = {}; ",
+                        format_startup_geometry(&window.width)
+                    ));
+                    out.push_str(&format!(
+                        "height = {}; ",
+                        format_startup_geometry(&window.height)
+                    ));
+                    if let Some(label) = &window.label {
+                        out.push_str(&format!(
+                            "label = {}; ",
+                            format_nix_value(&NixValue::Str(label.clone()), 0)
+                        ));
+                    }
+                    if window.workspace != 0 {
+                        out.push_str(&format!("workspace = {}; ", window.workspace));
+                    }
+                    out.push_str("}\n");
+                }
+                out.push_str("      ];\n");
+            }
             let bar = &services.desktop.bar;
             if bar.enable
                 || bar.position != "br"
@@ -1710,7 +1741,8 @@ fn desktop_legacy_custom(desktop: &DesktopRole) -> bool {
 }
 
 fn desktop_extra_custom(desktop: &DesktopRole) -> bool {
-    desktop.window_manager != "rio-gpui"
+    !desktop.startup_windows.is_empty()
+        || desktop.window_manager != "rio-gpui"
         || desktop.bar != crate::schema::DesktopBarSpec {
             enable: false,
             position: "br".to_owned(),
@@ -1737,6 +1769,17 @@ fn r9sl_kernel_default(arch: Arch) -> &'static str {
 
 fn opt_nv_str(value: &Option<String>) -> NixValue {
     value.clone().map_or(NixValue::Null, NixValue::Str)
+}
+
+fn format_startup_geometry(value: &crate::r9_desktop_config::GeometryValue) -> String {
+    match value {
+        crate::r9_desktop_config::GeometryValue::Px(n) => {
+            format_nix_value(&NixValue::Int(*n), 0)
+        }
+        crate::r9_desktop_config::GeometryValue::Text(text) => {
+            format_nix_value(&NixValue::Str(text.clone()), 0)
+        }
+    }
 }
 
 fn opt_nix_str_text(value: &Option<String>) -> String {

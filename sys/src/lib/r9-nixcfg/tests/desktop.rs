@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use r9_nixcfg::r9_desktop_config::{
-    ColorRole, Fit, FontSource, FontWeight, Preset, RawDesktopSettings, RawScrollStep, ScrollStep,
+    ColorRole, Fit, FontSource, FontWeight, GeometryValue, Preset, RawDesktopSettings,
+    RawScrollStep, ScrollStep, StartupWindow,
 };
 use r9_nixcfg::{
     EvaluatedGeneration, MemoryLoader, NixCfgError, NixValue, NodeSpec, emit_configuration_nix,
@@ -683,4 +684,272 @@ fn lossless_patches_edit_nested_and_dotted_desktop_leaves() {
     assert_eq!(r.theme_colors.get(&ColorRole::Cursor).map(String::as_str), Some("#FFCA68"));
     assert_eq!(r.scroll_lines_per_step, RawScrollStep::Str("page".to_owned()));
     assert_eq!(r.mouse_bindings, ["ctrl+right=button2"]);
+}
+
+#[test]
+fn startup_windows_project_types_and_canonical_json() {
+    let node = spec(r##"
+  services.desktop = {
+    enable = true;
+    startupWindows = [
+      { command = "acme -a b"; x = "left+4"; y = "top"; width = "50%"; height = "full-10";
+        label = "term"; workspace = 2; }
+      { command = "rc"; x = 10; y = -5; width = 320; height = "100%"; }
+    ];
+  };
+"##);
+    let windows = &node.services.desktop.startup_windows;
+    assert_eq!(
+        windows,
+        &vec![
+            StartupWindow {
+                command: "acme -a b".into(),
+                x: GeometryValue::Text("left+4".into()),
+                y: GeometryValue::Text("top".into()),
+                width: GeometryValue::Text("50%".into()),
+                height: GeometryValue::Text("full-10".into()),
+                label: Some("term".into()),
+                workspace: 2,
+            },
+            StartupWindow {
+                command: "rc".into(),
+                x: GeometryValue::Px(10),
+                y: GeometryValue::Px(-5),
+                width: GeometryValue::Px(320),
+                height: GeometryValue::Text("100%".into()),
+                label: None,
+                workspace: 0,
+            },
+        ]
+    );
+    let json = desktop_json(&node);
+    assert!(
+        json.contains(concat!(
+            r##""startupWindows":[{"command":"acme -a b","height":"full-10","label":"term","width":"50%","workspace":2,"x":"left+4","y":"top"},"##,
+            r##"{"command":"rc","height":"100%","label":null,"width":320,"workspace":0,"x":10,"y":-5}]"##
+        )),
+        "{json}"
+    );
+    assert!(!desktop_json(&spec("")).contains("startupWindows"));
+}
+
+#[test]
+fn startup_window_type_errors_and_missing_fields_are_structural() {
+    let err = structural(r#"services.desktop.startupWindows = "x";"#);
+    assert!(
+        matches!(err, NixCfgError::TypeMismatch { ref attr_path, .. }
+        if attr_path == "services.desktop.startupWindows"),
+        "{err}"
+    );
+    let err = structural("services.desktop.startupWindows = [ 1 ];");
+    assert!(
+        matches!(err, NixCfgError::TypeMismatch { ref attr_path, expected, .. }
+        if attr_path == "services.desktop.startupWindows[0]" && expected == "attrset"),
+        "{err}"
+    );
+    for (field, body) in [
+        (
+            "command",
+            r#"services.desktop.startupWindows = [ { x = 0; y = 0; width = 1; height = 1; } ];"#,
+        ),
+        (
+            "x",
+            r#"services.desktop.startupWindows = [ { command = "rc"; y = 0; width = 1; height = 1; } ];"#,
+        ),
+        (
+            "y",
+            r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; width = 1; height = 1; } ];"#,
+        ),
+        (
+            "width",
+            r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; height = 1; } ];"#,
+        ),
+        (
+            "height",
+            r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; } ];"#,
+        ),
+    ] {
+        let err = structural(body);
+        let path = format!("services.desktop.startupWindows[0].{field}");
+        assert!(
+            matches!(err, NixCfgError::TypeMismatch { ref attr_path, .. } if *attr_path == path),
+            "{field}: {err}"
+        );
+    }
+    for (body, path) in [
+        (
+            r#"services.desktop.startupWindows = [ { command = "rc"; x = true; y = 0; width = 1; height = 1; } ];"#,
+            "services.desktop.startupWindows[0].x",
+        ),
+        (
+            r#"services.desktop.startupWindows = [ { command = 7; x = 0; y = 0; width = 1; height = 1; } ];"#,
+            "services.desktop.startupWindows[0].command",
+        ),
+        (
+            r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; label = 3; } ];"#,
+            "services.desktop.startupWindows[0].label",
+        ),
+        (
+            r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; workspace = "desk"; } ];"#,
+            "services.desktop.startupWindows[0].workspace",
+        ),
+    ] {
+        let err = structural(body);
+        assert!(
+            matches!(err, NixCfgError::TypeMismatch { ref attr_path, .. } if attr_path == path),
+            "{path}: {err}"
+        );
+    }
+    let err = structural(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; bogus = 1; } ];"#,
+    );
+    assert!(
+        matches!(err, NixCfgError::UnknownOption { ref attr_path, .. }
+        if attr_path == "services.desktop.startupWindows[0].bogus"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("does not exist"), "{err}");
+}
+
+#[test]
+fn startup_window_invariants_and_first_failure_order() {
+    let invalid = |body: &str, path: &str| {
+        let err = eval(body).expect_err(body);
+        assert_eq!(err.schema_code(), Some("E_DESKTOP_STARTUP_WINDOW"), "{body}: {err}");
+        assert!(err.to_string().contains(path), "{body}: {err}");
+    };
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = "left+16385"; y = 0; width = 1; height = 1; } ];"#,
+        "startupWindows[0].x",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = "top+01"; width = 1; height = 1; } ];"#,
+        "startupWindows[0].y",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = "0%"; height = 1; } ];"#,
+        "startupWindows[0].width",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = "full+16385"; } ];"#,
+        "startupWindows[0].height",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = ""; x = 0; y = 0; width = 1; height = 1; } ];"#,
+        "startupWindows[0].command",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; label = "a\tb"; } ];"#,
+        "startupWindows[0].label",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; workspace = -1; } ];"#,
+        "startupWindows[0].workspace",
+    );
+    invalid(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; workspace = 65; } ];"#,
+        "startupWindows[0].workspace",
+    );
+    let mut many = String::from("services.desktop.startupWindows = [\n");
+    for i in 0..33 {
+        many.push_str(&format!(
+            "  {{ command = \"w{i}\"; x = 0; y = 0; width = 1; height = 1; }}\n"
+        ));
+    }
+    many.push_str("];");
+    invalid(&many, "startupWindows");
+    assert_eq!(
+        code(r#"services.desktop = { startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; workspace = 65; } ]; theme.borderWidth = 17; };"#),
+        "E_DESKTOP_BORDER"
+    );
+    assert_eq!(
+        code(r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = "full+16385"; height = 1; workspace = 64; label = "ok"; } ];"#),
+        "E_DESKTOP_STARTUP_WINDOW"
+    );
+    let valid = spec(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = "right-3"; y = "bottom+2"; width = "full"; height = 100%; label = null; workspace = 64; } ];"#,
+    );
+    assert_eq!(valid.services.desktop.startup_windows[0].workspace, 64);
+}
+
+#[test]
+fn startup_windows_emit_and_round_trip() {
+    let body = r##"services.desktop = {
+    enable = true;
+    startupWindows = [
+      { command = "acme -a b"; x = "left+4"; y = "top"; width = "50%"; height = "full-10";
+        label = "term"; workspace = 2; }
+      { command = "rc"; x = 10; y = -5; width = 320; height = "100%"; }
+    ];
+  };"##;
+    let node = spec(body);
+    let emitted = emit_configuration_nix(&node);
+    assert!(
+        emitted.contains(concat!(
+            "      startupWindows = [\n",
+            "        { command = \"acme -a b\"; x = \"left+4\"; y = \"top\"; width = \"50%\"; height = \"full-10\"; label = \"term\"; workspace = 2; }\n",
+            "        { command = \"rc\"; x = 10; y = -5; width = 320; height = \"100%\"; }\n",
+            "      ];\n"
+        )),
+        "{emitted}"
+    );
+    round_trip(body);
+    let disabled = spec(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; } ];"#,
+    );
+    let emitted = emit_configuration_nix(&disabled);
+    assert!(emitted.contains("    desktop = {\n      startupWindows = ["), "{emitted}");
+    assert!(!emit_configuration_nix(&spec("")).contains("startupWindows"));
+    round_trip(
+        r#"services.desktop.startupWindows = [ { command = "rc"; x = 0; y = 0; width = 1; height = 1; } ];"#,
+    );
+}
+
+#[test]
+fn startup_window_parity_fixtures_evaluate_and_reject() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .expect("repo root")
+        .join("gates/nixcfg/fixtures");
+    let path = root.join("valid-desktop-startup-windows.nix");
+    let evaluated = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        path.to_str().unwrap(),
+        "x86_64",
+    )
+    .expect("valid startup fixture");
+    let json = desktop_json(&evaluated.spec);
+    assert!(
+        json.contains(concat!(
+            r##""startupWindows":[{"command":"acme -a b","height":"full","label":"acme","width":"100%","workspace":0,"x":"left+0","y":"top+0"},"##,
+            r##"{"command":"rc","height":"full-10","label":"term","width":"50%","workspace":2,"x":"center-100","y":"middle+50"},"##,
+            r##"{"command":"stats","height":"1%","label":null,"width":"full+16384","workspace":4,"x":"right+16384","y":"bottom-16384"},"##
+        )),
+        "{json}"
+    );
+    assert!(
+        json.contains(
+            r##"{"command":"rc","height":16384,"label":null,"width":1,"workspace":0,"x":-16384,"y":16384}"##
+        ),
+        "{json}"
+    );
+    for (fixture, expected) in [
+        ("invalid-desktop-startup-command.nix", "E_DESKTOP_STARTUP_WINDOW"),
+        ("invalid-desktop-startup-x-offset.nix", "E_DESKTOP_STARTUP_WINDOW"),
+        ("invalid-desktop-startup-width-percent.nix", "E_DESKTOP_STARTUP_WINDOW"),
+        ("invalid-desktop-startup-label.nix", "E_DESKTOP_STARTUP_WINDOW"),
+        ("invalid-desktop-startup-workspace.nix", "E_DESKTOP_STARTUP_WINDOW"),
+        ("invalid-desktop-startup-count.nix", "E_DESKTOP_STARTUP_WINDOW"),
+        ("invalid-desktop-startup-first-order.nix", "E_DESKTOP_BORDER"),
+    ] {
+        let path = root.join(fixture);
+        let err = r9_nixcfg::evaluate_node_config(
+            &r9_nixcfg::StdFsLoader,
+            path.to_str().unwrap(),
+            "x86_64",
+        )
+        .expect_err(fixture);
+        assert_eq!(err.schema_code(), Some(expected), "{fixture}: {err}");
+    }
 }

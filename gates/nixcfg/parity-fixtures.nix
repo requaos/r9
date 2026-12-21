@@ -31,6 +31,7 @@ let
     "valid-desktop-bindings-112.nix"
     "valid-desktop-merge.nix"
     "valid-desktop-wheel-off.nix"
+    "valid-desktop-startup-windows.nix"
     "valid-pkgs-layers.nix"
     "valid-desktop-mig-autowire.nix"
     "valid-boot-storage-full.nix"
@@ -120,6 +121,13 @@ let
     "invalid-desktop-scroll-zero.nix" = "E_DESKTOP_SCROLL";
     "invalid-desktop-scroll-negative.nix" = "E_DESKTOP_SCROLL";
     "invalid-desktop-scroll-string.nix" = "E_DESKTOP_SCROLL";
+    "invalid-desktop-startup-command.nix" = "E_DESKTOP_STARTUP_WINDOW";
+    "invalid-desktop-startup-x-offset.nix" = "E_DESKTOP_STARTUP_WINDOW";
+    "invalid-desktop-startup-width-percent.nix" = "E_DESKTOP_STARTUP_WINDOW";
+    "invalid-desktop-startup-label.nix" = "E_DESKTOP_STARTUP_WINDOW";
+    "invalid-desktop-startup-workspace.nix" = "E_DESKTOP_STARTUP_WINDOW";
+    "invalid-desktop-startup-count.nix" = "E_DESKTOP_STARTUP_WINDOW";
+    "invalid-desktop-startup-first-order.nix" = "E_DESKTOP_BORDER";
     "invalid-desktop-disabled.nix" = "E_DESKTOP_COLOR";
     "invalid-desktop-first-all.nix" = "E_DESKTOP_PATH";
     "invalid-desktop-first-fit-color.nix" = "E_DESKTOP_FIT";

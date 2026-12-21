@@ -4,6 +4,7 @@ use crate::color::ColorRole;
 use crate::settings::{
     DesktopSettings, RawDesktopSettings, RawScrollStep, validate, validate_fallback_paths,
 };
+use crate::startup::{GeometryValue, StartupWindow, validate_startup_windows};
 use core::fmt;
 
 pub const WIRE_VERSION: u32 = 1;
@@ -15,6 +16,7 @@ pub struct LaunchMeta {
     pub vdbar: bool,
     pub workspaces: u32,
     pub autolaunch: Vec<String>,
+    pub startup_windows: Vec<StartupWindow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,9 +153,54 @@ const COLOR_KEYS: [&str; ColorRole::COUNT] = [
 
 const BINDINGS_KEY: &str = "input.mouse.bindings";
 const FALLBACK_PATHS_KEY: &str = "shell.font.fallbackPaths";
+const STARTUP_WINDOW_KEY: &str = "startupWindow";
+const STARTUP_WINDOW_FIELDS: [&str; 7] =
+    ["command", "x", "y", "width", "height", "label", "workspace"];
 
 fn needs_escape(b: u8) -> bool {
     b == b'%' || b < 0x20 || b == 0x7F
+}
+
+fn needs_escape_field(b: u8) -> bool {
+    b == b'%' || b <= 0x20 || b == 0x7F
+}
+
+fn escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() && needs_escape_field(c as u8) {
+            out.push_str(&format!("%{:02X}", c as u8));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unescape_field(v: &str) -> Result<String, ()> {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let hi = bytes.get(i + 1).copied().and_then(hex_digit);
+            let lo = bytes.get(i + 2).copied().and_then(hex_digit);
+            match (hi, lo) {
+                (Some(hi), Some(lo)) if needs_escape_field(hi << 4 | lo) => {
+                    out.push(hi << 4 | lo);
+                }
+                _ => return Err(()),
+            }
+            i += 3;
+        } else if needs_escape_field(b) {
+            return Err(());
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
 }
 
 fn escape(s: &str) -> String {
@@ -293,11 +340,72 @@ fn launch_header(launch: &LaunchMeta) -> String {
     format!("vdbar={}\nworkspaces={}\n", launch.vdbar, launch.workspaces)
 }
 
+fn encode_geometry(value: &GeometryValue) -> String {
+    match value {
+        GeometryValue::Px(n) => n.to_string(),
+        GeometryValue::Text(text) => escape_field(text),
+    }
+}
+
+fn encode_startup_window(window: &StartupWindow) -> String {
+    let label = window.label.as_deref().map(escape_field).unwrap_or_default();
+    format!(
+        "{STARTUP_WINDOW_KEY}=command={} x={} y={} width={} height={} label={} workspace={}",
+        escape_field(&window.command),
+        encode_geometry(&window.x),
+        encode_geometry(&window.y),
+        encode_geometry(&window.width),
+        encode_geometry(&window.height),
+        label,
+        window.workspace,
+    )
+}
+
+fn decode_geometry(v: &str) -> Result<GeometryValue, ()> {
+    if let Some(n) = parse_int(v) {
+        Ok(GeometryValue::Px(n))
+    } else {
+        Ok(GeometryValue::Text(unescape_field(v)?))
+    }
+}
+
+fn decode_startup_window(v: &str, line: usize) -> Result<StartupWindow, CodecError> {
+    let bad = || CodecError::BadValue { line, key: STARTUP_WINDOW_KEY.into() };
+    let fields: Vec<&str> = v.split(' ').collect();
+    if fields.len() != STARTUP_WINDOW_FIELDS.len() {
+        return Err(bad());
+    }
+    let mut values = [""; 7];
+    for ((expected, field), slot) in
+        STARTUP_WINDOW_FIELDS.iter().zip(fields.iter()).zip(values.iter_mut())
+    {
+        let (key, value) = field.split_once('=').ok_or_else(bad)?;
+        if key != *expected {
+            return Err(bad());
+        }
+        *slot = value;
+    }
+    let command = unescape_field(values[0]).map_err(|_| bad())?;
+    let x = decode_geometry(values[1]).map_err(|_| bad())?;
+    let y = decode_geometry(values[2]).map_err(|_| bad())?;
+    let width = decode_geometry(values[3]).map_err(|_| bad())?;
+    let height = decode_geometry(values[4]).map_err(|_| bad())?;
+    let label = if values[5].is_empty() {
+        None
+    } else {
+        Some(unescape_field(values[5]).map_err(|_| bad())?)
+    };
+    let workspace = parse_int(values[6]).ok_or_else(bad)?;
+    Ok(StartupWindow { command, x, y, width, height, label, workspace })
+}
+
 /// Deterministic bytes; same input → same output on every host.  A
 /// `legacy` file is written in the exact headerless pre-v1 form.
 pub fn encode(file: &DesktopFile) -> Result<Vec<u8>, CodecError> {
     if file.legacy {
-        if file.settings != DesktopSettings::default() {
+        if file.settings != DesktopSettings::default()
+            || !file.launch.startup_windows.is_empty()
+        {
             return Err(CodecError::LegacyCustomized);
         }
         let mut text = launch_header(&file.launch);
@@ -313,10 +421,15 @@ pub fn encode(file: &DesktopFile) -> Result<Vec<u8>, CodecError> {
     validate(&raw).map_err(CodecError::Invalid)?;
     validate_fallback_paths(&file.settings.shell.font.fallback_paths)
         .map_err(CodecError::Invalid)?;
+    validate_startup_windows(&file.launch.startup_windows).map_err(CodecError::Invalid)?;
     let mut text = format!("version={WIRE_VERSION}\n");
     text.push_str(&launch_header(&file.launch));
     for app in &file.launch.autolaunch {
         text.push_str(&format!("autolaunch={}\n", escape(app)));
+    }
+    for window in &file.launch.startup_windows {
+        text.push_str(&encode_startup_window(window));
+        text.push('\n');
     }
     for (key, value) in scalars(&raw, &file.settings) {
         let value = match value {
@@ -417,6 +530,7 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
     let mut vdbar = None;
     let mut workspaces = None;
     let mut autolaunch = Vec::new();
+    let mut startup_windows = Vec::new();
     // Omittable leaves start at their defaults (null, wheel on), bindings empty; required scalars are checked below.
     let mut raw = RawDesktopSettings::default();
     let mut seen = std::collections::BTreeSet::new();
@@ -449,6 +563,9 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
             "autolaunch" => autolaunch.push(unescape(v, line, key)?),
             "version" if !legacy => return Err(dup()),
             _ if legacy => return Err(CodecError::UnknownKey { line, key: key.to_string() }),
+            STARTUP_WINDOW_KEY => {
+                startup_windows.push(decode_startup_window(v, line)?);
+            }
             BINDINGS_KEY => raw.mouse_bindings.push(unescape(v, line, key)?),
             FALLBACK_PATHS_KEY => fallback_paths.push(unescape(v, line, key)?),
             "shell.trueColor" if !legacy => {
@@ -493,6 +610,11 @@ pub fn decode(bytes: &[u8]) -> Result<DesktopFile, CodecError> {
         validate_fallback_paths(&fallback_paths).map_err(CodecError::Invalid)?;
         settings.shell.font.fallback_paths = fallback_paths;
         settings.shell.true_color = true_color.unwrap_or(true);
+        validate_startup_windows(&startup_windows).map_err(CodecError::Invalid)?;
     }
-    Ok(DesktopFile { launch: LaunchMeta { vdbar, workspaces, autolaunch }, settings, legacy })
+    Ok(DesktopFile {
+        launch: LaunchMeta { vdbar, workspaces, autolaunch, startup_windows },
+        settings,
+        legacy,
+    })
 }

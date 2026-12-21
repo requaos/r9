@@ -10,6 +10,7 @@ pub mod color;
 pub mod error;
 pub mod resolve;
 pub mod settings;
+pub mod startup;
 
 pub use binding::{
     BindingSyntaxError, Buttons, MAX_BINDINGS, Modifiers, MouseBinding, Trigger, parse_list,
@@ -26,4 +27,8 @@ pub use settings::{
     Background, ColorValue, DesktopSettings, DropShadow, Effects, Fit, FontSource, FontWeight,
     MouseInput, Preset, RawDesktopSettings, RawScrollStep, Scroll, ScrollStep, Shell, ShellFont,
     Theme, validate, validate_guest_path,
+};
+pub use startup::{
+    GeometryValue, MAX_GEOMETRY_OFFSET, MAX_STARTUP_COMMAND_BYTES, MAX_STARTUP_LABEL_BYTES,
+    MAX_STARTUP_WINDOWS, StartupWindow, validate_startup_windows,
 };

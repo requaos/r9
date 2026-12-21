@@ -1,7 +1,9 @@
 //! GPU, desktop, audio and r9sl option trees, types, and desktop projection helpers.
 use std::collections::BTreeMap;
 
-use r9_desktop_config::{ColorRole, DesktopError, RawDesktopSettings, RawScrollStep};
+use r9_desktop_config::{
+    ColorRole, DesktopError, GeometryValue, RawDesktopSettings, RawScrollStep, StartupWindow,
+};
 
 use crate::error::{NixCfgError, SourceSpan};
 use crate::value::{AnnotatedValue, NixValue};
@@ -142,6 +144,7 @@ pub(super) const DESKTOP: OptionNode = group(&[
     ("windowManager", leaf(LeafType::Enum(&["rio-gpui"]), DefaultRule::Str("rio-gpui"))),
     ("vdbar", DESKTOP_VDBAR),
     ("autoLaunch", leaf(LeafType::ListOfStr, DefaultRule::List(&["acme"]))),
+    ("startupWindows", leaf(LeafType::ListOfAttrs, DefaultRule::List(&[]))),
     ("exportRemoteRio", leaf(LeafType::Bool, DefaultRule::Bool(false))),
     ("bar", DESKTOP_BAR),
     ("plumber", DESKTOP_PLUMBER),
@@ -259,6 +262,7 @@ pub struct DesktopRole {
     pub plumber: DesktopPlumberSpec,
     pub fbcons: DesktopFbconsSpec,
     pub settings: r9_desktop_config::DesktopSettings,
+    pub startup_windows: Vec<StartupWindow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -469,6 +473,56 @@ pub(super) fn desktop_normalized(desktop: &DesktopRole) -> NixValue {
     for (path, value) in desktop_customization_leaves(&desktop.settings.to_raw()) {
         insert_dotted(&mut map, &path.split('.').collect::<Vec<_>>(), value);
     }
+    if !desktop.startup_windows.is_empty() {
+        let span = || SourceSpan::synthetic("<normalized>");
+        let windows: Vec<NixValue> = desktop
+            .startup_windows
+            .iter()
+            .map(|window| {
+                let geometry = |value: &GeometryValue| match value {
+                    GeometryValue::Px(n) => NixValue::Int(*n),
+                    GeometryValue::Text(text) => NixValue::Str(text.clone()),
+                };
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "command".to_owned(),
+                    AnnotatedValue { value: NixValue::Str(window.command.clone()), span: span() },
+                );
+                fields.insert(
+                    "x".to_owned(),
+                    AnnotatedValue { value: geometry(&window.x), span: span() },
+                );
+                fields.insert(
+                    "y".to_owned(),
+                    AnnotatedValue { value: geometry(&window.y), span: span() },
+                );
+                fields.insert(
+                    "width".to_owned(),
+                    AnnotatedValue { value: geometry(&window.width), span: span() },
+                );
+                fields.insert(
+                    "height".to_owned(),
+                    AnnotatedValue { value: geometry(&window.height), span: span() },
+                );
+                fields.insert(
+                    "label".to_owned(),
+                    AnnotatedValue {
+                        value: window
+                            .label
+                            .clone()
+                            .map_or(NixValue::Null, NixValue::Str),
+                        span: span(),
+                    },
+                );
+                fields.insert(
+                    "workspace".to_owned(),
+                    AnnotatedValue { value: NixValue::Int(window.workspace), span: span() },
+                );
+                NixValue::Attrs(fields)
+            })
+            .collect();
+        insert_dotted(&mut map, &["startupWindows"], NixValue::List(windows));
+    }
     NixValue::Attrs(map)
 }
 
@@ -660,6 +714,115 @@ pub fn validate_webfs(webfs: &BTreeMap<String, AnnotatedValue>) -> Result<(), Ni
         ));
     }
     Ok(())
+}
+
+/// Typed projection of `services.desktop.startupWindows` (Contract C).
+pub fn project_startup_windows(
+    desktop: &BTreeMap<String, AnnotatedValue>,
+) -> Result<Vec<StartupWindow>, NixCfgError> {
+    let Some(annotated) = desktop.get("startupWindows") else {
+        return Ok(Vec::new());
+    };
+    let NixValue::List(items) = &annotated.value else {
+        return Err(NixCfgError::TypeMismatch {
+            attr_path: "services.desktop.startupWindows".to_owned(),
+            expected: "list of attrsets",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        });
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let prefix = format!("services.desktop.startupWindows[{index}]");
+        let NixValue::Attrs(fields) = item else {
+            return Err(NixCfgError::TypeMismatch {
+                attr_path: prefix,
+                expected: "attrset",
+                found: item.type_name().to_owned(),
+                span: Some(annotated.span.clone()),
+            });
+        };
+        const FIELDS: [&str; 7] =
+            ["command", "x", "y", "width", "height", "label", "workspace"];
+        if let Some((key, field)) =
+            fields.iter().find(|(key, _)| !FIELDS.contains(&key.as_str()))
+        {
+            return Err(NixCfgError::UnknownOption {
+                attr_path: format!("{prefix}.{key}"),
+                span: Some(field.span.clone()),
+            });
+        }
+        let command = match fields.get("command") {
+            Some(AnnotatedValue { value: NixValue::Str(text), .. }) => text.clone(),
+            None => {
+                return Err(NixCfgError::TypeMismatch {
+                    attr_path: format!("{prefix}.command"),
+                    expected: "non-null string",
+                    found: "unset".to_owned(),
+                    span: None,
+                });
+            }
+            Some(annotated) => {
+                return Err(NixCfgError::TypeMismatch {
+                    attr_path: format!("{prefix}.command"),
+                    expected: "string",
+                    found: annotated.value.type_name().to_owned(),
+                    span: Some(annotated.span.clone()),
+                });
+            }
+        };
+        let geometry = |field: &str| -> Result<GeometryValue, NixCfgError> {
+            let path = format!("{prefix}.{field}");
+            let Some(annotated) = fields.get(field) else {
+                return Err(NixCfgError::TypeMismatch {
+                    attr_path: path,
+                    expected: "int or string",
+                    found: "unset".to_owned(),
+                    span: None,
+                });
+            };
+            match &annotated.value {
+                NixValue::Int(number) => Ok(GeometryValue::Px(*number)),
+                NixValue::Str(text) => Ok(GeometryValue::Text(text.clone())),
+                other => Err(NixCfgError::TypeMismatch {
+                    attr_path: path,
+                    expected: "int or string",
+                    found: other.type_name().to_owned(),
+                    span: Some(annotated.span.clone()),
+                }),
+            }
+        };
+        let x = geometry("x")?;
+        let y = geometry("y")?;
+        let width = geometry("width")?;
+        let height = geometry("height")?;
+        let label = match fields.get("label") {
+            None | Some(AnnotatedValue { value: NixValue::Null, .. }) => None,
+            Some(AnnotatedValue { value: NixValue::Str(text), .. }) => Some(text.clone()),
+            Some(annotated) => {
+                return Err(NixCfgError::TypeMismatch {
+                    attr_path: format!("{prefix}.label"),
+                    expected: "null or string",
+                    found: annotated.value.type_name().to_owned(),
+                    span: Some(annotated.span.clone()),
+                });
+            }
+        };
+        let workspace = match fields.get("workspace") {
+            None => 0,
+            Some(AnnotatedValue { value: NixValue::Int(number), .. }) => *number,
+            Some(annotated) => {
+                return Err(NixCfgError::TypeMismatch {
+                    attr_path: format!("{prefix}.workspace"),
+                    expected: "int",
+                    found: annotated.value.type_name().to_owned(),
+                    span: Some(annotated.span.clone()),
+                });
+            }
+        };
+        out.push(StartupWindow { command, x, y, width, height, label, workspace });
+    }
+    Ok(out)
 }
 
 /// Typed projection of the evaluated customization tree.  Every type is
