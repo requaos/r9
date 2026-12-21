@@ -1733,12 +1733,22 @@ EARLY
           # the image builds it (cargo xtask std: the overlay, build-std,
           # the ELF64 it links), so the app needs the toolchain rust-src
           # rides in.
+          # LB-4 Step 3: the x86_64 std gate on the launch base (host symbolize xtask built for the tail).
           boot-r9-std-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-std-x64" ./nix/gates/std-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-std-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-std-x64";
+              runtimeInputs = bootR9X64RuntimeInputs ++ [ pkgs.stdenv.cc ];
+              text = ''
+                export R9_ROOT="''${R9_ROOT:-$PWD}"
+                export R9_GATE_OUT="''${R9_GATE_OUT:-$R9_ROOT/target/gates/std-r9-x64}"
+                if [ -z "''${R9_XTASK:-}" ] || [ ! -x "''${R9_XTASK:-}" ]; then
+                  ( cd "$R9_ROOT" && cargo build --locked --package xtask --bin xtask )
+                  export R9_XTASK="$R9_ROOT/target/debug/xtask"
+                fi
+                exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/std-r9-x64.nix "$@"
+              '';
+            }}/bin/boot-r9-std-x64";
           };
           # Plan 09-13 (STD-07): the suite gate — the std's own test suite
           # and upstream's own tests of the std, each held to what is

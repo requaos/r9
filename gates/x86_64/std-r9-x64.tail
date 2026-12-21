@@ -1,0 +1,976 @@
+# gates/x86_64/std-r9-x64.tail — the std-r9-x64 series' tail: the retired
+# std-r9.expect's interactive legs (typed slowly as the console requires),
+# its host symbolization leg, and its whole-capture checks.  The prelude
+# does the boot stages; the clock lines are checked here in order.
+
+fail_on {WATCHDOG:|panic|lock rank|unresolvable fault|proc: table full}
+
+set std_bad {WATCHDOG:|panic|lock rank|unresolvable fault|proc: table full}
+
+set type_ms [expr {[info exists env(R9_STD_TYPE_MS)] ? $env(R9_STD_TYPE_MS) : 100}]
+set R9_ACCEL [expr {([info exists env(R9_ACCEL)] && $env(R9_ACCEL) ne "") ? $env(R9_ACCEL) : "tcg"}]
+
+proc std_fail {name msg} {
+	puts stderr "std-r9-x64: $msg"
+	fail $name $msg
+}
+
+proc std_stage {name re} {
+	global std_bad
+	expect {
+		-re $std_bad {
+			puts stderr "std-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting"
+			fail $name "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full)"
+		}
+		-re $re { puts stderr "std-r9-x64: stage ok — $name" }
+		timeout { puts stderr "std-r9-x64: TIMEOUT at stage: $name"; fail $name "TIMEOUT at stage: $name" }
+		eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: $name"; fail $name "qemu exited (EOF) at stage: $name" }
+	}
+}
+
+proc std_stage_take {name re} {
+	global std_bad expect_out
+	expect {
+		-re $std_bad {
+			puts stderr "std-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting"
+			fail $name "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full)"
+		}
+		-re $re {
+			puts stderr "std-r9-x64: stage ok — $name"
+			return $expect_out(1,string)
+		}
+		timeout { puts stderr "std-r9-x64: TIMEOUT at stage: $name"; fail $name "TIMEOUT at stage: $name" }
+		eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: $name"; fail $name "qemu exited (EOF) at stage: $name" }
+	}
+}
+
+proc std_slow {line} {
+	global type_ms
+	foreach c [split $line ""] {
+		send -- $c
+		after $type_ms
+	}
+	send -- "\r"
+}
+
+proc sleep_ok {ms} {
+	global R9_ACCEL
+	set late [expr {$R9_ACCEL eq "kvm" ? 120 : 133}]
+	return [expr {double($ms) >= 80.0 && double($ms) <= double($late)}]
+}
+proc sleep_late {} {
+	global R9_ACCEL
+	return [expr {$R9_ACCEL eq "kvm" ? 120 : 133}]
+}
+
+proc std_resolve_base_elf {run_dir} {
+    set result ""
+    if {[catch {
+        set f [open "$run_dir/plan.json" r]
+        set pj [read $f]
+        close $f
+        if {![regexp {"image":[ \t\r\n]*\{[^\}]*"drv":[ \t\r\n]*"([^"]+)"} $pj -> image_drv]} { error "no image drv" }
+        set refs [exec nix-store -q --references $image_drv]
+        set stage_drv ""
+        foreach r [split $refs "\n"] {
+            if {[string match "*-r9-image-stage-*.drv" $r]} { set stage_drv $r }
+        }
+        if {$stage_drv eq ""} { error "no stage drv" }
+        set srefs [exec nix-store -q --references $stage_drv]
+        set base_drv ""
+        foreach r [split $srefs "\n"] {
+            if {[string match "*-r9-base-*-amd64-0.drv" $r]} { set base_drv $r }
+        }
+        if {$base_drv eq ""} { error "no base drv" }
+        set base_out [string trim [exec nix-store -q --outputs $base_drv]]
+        set elf "$base_out/elfs/elftest.elf"
+        if {[file isfile $elf] && [file size $elf] > 0} { set result $elf } else { error "no elf" }
+    } err]} { return "" }
+    return $result
+}
+
+proc tail_main {boot} {
+	global timeout expect_out R9_ACCEL run_dir env std_bad
+	global by_instant by_system kill_ms at_once_ms fault_pc named_by
+	global net_ttl net_burst alloc_ratio alloc_cut alloc_freed alloc_took
+	match_max 262144
+	set timeout 120
+
+std_stage boot-prompt {% }
+# After the prompt every stage is the program's own line or the shell's
+# answer, a second or two under TCG: a leg that waits longer than this has
+# lost its typed line, and says which.
+set timeout 120
+
+# --- 2. the program, bare: every line, a clean exit, a live shell ------
+std_slow "/bin/rhello"
+std_stage rhello-banner {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+std_stage rhello-heap {heap works: 100 elements, sum 14950}
+std_stage rhello-hashmap {hashmap works: m\[answer\] = 42}
+std_stage rhello-stderr {stderr works too}
+std_stage rhello-exited {process [0-9]+ exited: ""}
+std_stage rhello-prompt {% }
+
+# --- 3. an argument reaches it -----------------------------------------
+std_slow "/bin/rhello extra"
+std_stage rhello-two-args {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+std_stage rhello-stderr-again {stderr works too}
+std_stage rhello-prompt-again {% }
+
+# --- 4. the exit code, as rc sees it -----------------------------------
+std_slow "/bin/rhello 7"
+std_stage rhello-code-banner {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+std_stage rhello-code-exited {process [0-9]+ exited: "7"}
+std_stage rhello-code-prompt {% }
+# The shell's own report of the last status: 7 (a failure to rc: non-empty).
+std_slow {echo $status}
+# The console ends a line with CR CR LF, and the kernel may print whole
+# lines between the echoed command and the shell's answer: under TCG a tick
+# can preempt rc between its fork and its wait, and pick_next then prints
+# "sched: switch N->M" (measured 2026-11-30, a timeout on this stage).
+# The answer is the first line that is `7` alone; anything else may stand
+# before it.
+std_stage rhello-status {echo \$status\r+\n(?:[^\n]*\n)*?7\r+\n}
+std_stage rhello-status-prompt {% }
+
+# --- 3d. the standard input (09-01's second finding) ---------------------
+# The program is reading before the line is typed: the banner is its
+# proof, and the line's bytes are the program's own afterwards (the
+# kernel echoes the typed line too — the program's line names the count).
+std_slow "/bin/rhello read"
+std_stage stdin-read-banner {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+std_slow "one line"
+std_stage stdin-read-line {read: 9 bytes: \[6f, 6e, 65, 20, 6c, 69, 6e, 65, 0a\]}
+std_stage stdin-read-prompt {% }
+std_slow "/bin/rhello readline"
+std_stage stdin-readline-banner {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+std_slow "typed text"
+std_stage stdin-readline-line {readline: 11 bytes: \[74, 79, 70, 65, 64, 20, 74, 65, 78, 74, 0a\]}
+std_stage stdin-readline-prompt {% }
+
+# --- 4. the segattach family (plan 09-05, STD-K03) ----------------------
+# /bin/segtest is a RAW program — no std, its own entry, the overlay's
+# syscall floor included by path — and what it does is what a std thread
+# will (its stacks are attached segments with a one-page read-only
+# segment at the foot).  The kernel's own line for the child's death is required
+# with the program's: the kill is NAMED, where every other write fault
+# says "write".  (The line is not "unresolvable fault", the fatal marker
+# below: that is a kernel-side diagnosis, this a user process's.)
+std_slow "/bin/segtest"
+std_stage segtest-attached {segtest: a stack of 4 pages at 0x[0-9a-f]+, a read-only guard below it}
+std_stage segtest-pages {segtest: the guard page reads 0, the stack's first page keeps 0x5a5a1234}
+std_stage segtest-guard-kill {user fault: unresolvable addr=0x[0-9a-f]+ pc=0x[0-9a-f]+ write to a read-only segment pid=[0-9]+ name=segtest}
+std_stage segtest-reaped {segtest: the child on the guard page: [0-9]+ 0 0 0 fault}
+std_stage segtest-segfree {segtest: segfree answered 0, its page fills with zeros: reads 0}
+std_stage segtest-shared {segtest: a shared segment shows the child's write: 0xfeedface}
+std_stage segtest-refusals {segtest: refusals -1 -1 -1: bad arg in system call \| segments overlap \| bad arg in system call}
+std_stage segtest-detached {segtest: detached 0 0}
+std_stage segtest-exited {process [0-9]+ exited: ""}
+std_stage segtest-prompt {% }
+
+# --- 4b. a lazily shared segment (plan 09-05b, STD-K03) -----------------
+# /bin/segshare is the image's third r9-built member, raw as segtest.  A
+# shared segment twice the guest's memory is attached and forked: the fork
+# costs the pages resident in the parent, never the segment's size (until
+# this plan the kernel materialised the whole segment, and the fork of a
+# 2 GiB segment on a 1 GiB guest failed).  Then the child's writes are the
+# parent's to read, the child's segfree frees the page for the parent too,
+# and the segment lives while one holder does.
+std_slow "/bin/segshare"
+std_stage segshare-attached {segshare: a shared segment of 2147483648 bytes at 0x[0-9a-f]+}
+std_stage segshare-forked {segshare: forked}
+std_stage segshare-cross {segshare: the child's page 1 reads 0xfeedface, its page 700 reads 0xbeef0700}
+std_stage segshare-freed {segshare: the child freed page 1: the parent reads 0}
+std_stage segshare-detached {segshare: the parent detached 0}
+# The child's detach is the big segment's last handle: the kernel says
+# what went — four pages (0, the last and 700, and page 1 again: the
+# parent's read after the free is a touch, and a fresh zero page), four
+# frames — and the signals' segment goes with the parent's.
+std_stage segshare-released {shared segment [0-9]+\.[0-9]+: released, pages 4, frames back 4}
+std_stage segshare-child {segshare: the child freed page 1 \(0\) and reads 0; after the parent's detach its page 700 reads 0xbeef0700; detached 0}
+std_stage segshare-exited {process [0-9]+ exited: ""}
+std_stage segshare-signals {shared segment [0-9]+\.[0-9]+: released, pages 1, frames back 1}
+std_stage segshare-prompt {% }
+
+# --- 4c. std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02) --
+# ramfs, run bare, mounts itself on /tmp and says nothing; fstest then
+# runs its checks there and on the kernel's devices (/dev, bound from #c,
+# and /env, bound from #e).  A refusal ramfs answers reaches the program
+# in ramfs's own words (Harvey's devmnt: error(r->reply.ename)).
+std_slow "ramfs"
+std_stage fs-ramfs-prompt {% }
+std_slow "/bin/fstest"
+std_stage fs-missing {fstest: open /tmp/no-such-file: '/tmp/no-such-file' file does not exist \(os error [0-9]+\)}
+std_stage fs-truncate {fstest: ok create-truncates}
+std_stage fs-exists {fstest: create_new /tmp/fstest\.txt: create: file exists \(os error [0-9]+\)}
+std_stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD only \(os error [0-9]+\)}
+std_stage fs-listing {fstest: /tmp holds: fstest\.d/ fstest\.txt}
+std_stage fs-many {fstest: /tmp/fstest\.d listed 200 files across its directory reads}
+std_stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: directory not empty \(os error [0-9]+\)}
+std_stage fs-rename {fstest: rename onto /tmp/fstest\.txt: file exists \(os error [0-9]+\)\r+\n(?:[^\n]*\n)*?fstest: ok rename\r}
+std_stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
+std_stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
+std_stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
+std_stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner mnt null pid platformseed principal random swap sysname sysstat time urandom user}
+std_stage fs-env {fstest: /env/fstest is a file of 8 bytes, modified 0 s after the epoch}
+std_stage fs-terminal {fstest: the standard streams are the console}
+std_stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
+std_stage fs-pass {fstest: PASS 32 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+std_stage fs-prompt {% }
+
+# --- 4c2. Plan 9's word count (2026-12-06, the backport plan's Initiative 3) --
+# /bin/wc is the first userland port as a pure core and a thin shell: a
+# library over the readers and writers it is handed, its pins run on the
+# host (`cargo xtask test-user`: 14 checks, every count what Harvey's own
+# `wc` counts), and a shell that returns the core's ExitCode from main —
+# the shape every port of the plan takes.  So these stages are also the
+# entry's: until this day `_start` dropped what main returned and exited
+# with the empty message, and a failing command read as success to rc.
+# A count's line is matched past a line end, never by its digits alone
+# (the kernel's lines carry numbers too); its form is the C's — each
+# count in seven columns, the blank before the first cut.  The files are
+# made in the ramfs /tmp.
+std_slow "echo one two | /bin/wc"
+std_stage wc-stdin {(\r|\n)+[ ]+1[ ]+2[ ]+8\r}
+std_stage wc-stdin-prompt {% }
+std_slow "echo -n hello > /tmp/wc-one"
+std_stage wc-made-one {% }
+std_slow "echo -n 'a b' > /tmp/wc-two"
+std_stage wc-made-two {% }
+std_slow "/bin/wc /tmp/wc-one /tmp/wc-two"
+std_stage wc-one {(\r|\n)+[ ]+0[ ]+1[ ]+5 /tmp/wc-one\r}
+std_stage wc-two {(\r|\n)+[ ]+0[ ]+2[ ]+3 /tmp/wc-two\r}
+std_stage wc-total {(\r|\n)+[ ]+0[ ]+3[ ]+8 total\r}
+std_stage wc-files-prompt {% }
+std_slow "/bin/wc -w /tmp/wc-one"
+std_stage wc-letter {(\r|\n)+[ ]+1 /tmp/wc-one\r}
+std_stage wc-letter-prompt {% }
+# A file that is not there: said as the C says it (the name, the error),
+# the rest counted — and the exit's code 1, what main returned, to rc.
+std_slow "/bin/wc /tmp/wc-none /tmp/wc-one"
+std_stage wc-missing {(\r|\n)+/tmp/wc-none: [^\r\n]+\r}
+std_stage wc-after-missing {(\r|\n)+[ ]+0[ ]+1[ ]+5 /tmp/wc-one\r}
+std_stage wc-total-after-missing {(\r|\n)+[ ]+0[ ]+1[ ]+5 total\r}
+std_stage wc-failed {process [0-9]+ exited: "1"}
+std_stage wc-failed-prompt {% }
+std_slow {echo $status}
+std_stage wc-status {echo \$status\r+\n(?:[^\n]*\n)*?1\r+\n}
+std_stage wc-status-prompt {% }
+# An unknown letter: the usage, nothing counted, and the same exit.
+std_slow "/bin/wc -q"
+std_stage wc-usage {(\r|\n)+Usage: wc \[-lwrbc\] \[file ...\]\r}
+std_stage wc-usage-exited {process [0-9]+ exited: "1"}
+std_stage wc-usage-prompt {% }
+
+# --- 4c3. the image of an ELF64 (plan 09-18, STD-K06): /bin/elftest --------
+# Every r9-built member of this image is an ELF64 since plan 09-18, which
+# the kernel loads by its program headers; elftest, a RAW program, looks at
+# what it was made into.  Bare, it states its image: the data at their
+# addresses (read through volatile loads, so that no compiler folded the
+# initializers in), the bss zero, the rodata as a fold of its bytes, and
+# the heap from the page after `_end` — it grows, is zero, takes a write,
+# and does not go below that page.  Then a permission a child, killed by
+# the kernel and reaped: a write to the rodata (the kernel's line names
+# the page's kind), a write to the text, and a call into the data — whose
+# first word is a return, so that a kernel that let the data execute
+# would see the child come back and say so.  Each child's pid is a line of
+# the program's, and each kernel line is matched by it.  The rodata
+# writer's pc, a function of its own, is then named through the image's
+# symbols on the host — the built xtask (R9_XTASK) on the ELF the assembler
+# staged (R9_STD_ELF) — and must be `elftest::write_rodata`: what a
+# shipped program keeps its symbols for.
+# Then `elftest refuse /bin/elftest`: a patched copy of its own file in
+# the ramfs /tmp for each of the 25 images r9 does not run — the kinds of
+# ELF64, the program headers the kernel cannot honour, the loads its table
+# refuses — each exec'd through a child whose exit message must carry the
+# kernel's words; and last the unpatched file run from /tmp, an ELF read
+# through a mount and not the boot image.  (The fault lines here are the
+# leg's own, matched by pid: "unresolvable addr", where the fast-fail
+# marker is the kernel-side "unresolvable fault".)
+std_slow "/bin/elftest"
+std_stage elf-data {elftest: data \(1024 words\) ok}
+std_stage elf-bss {elftest: bss ok}
+std_stage elf-rodata {elftest: rodata \(folds to 0xe9f19decf70fcab0\) ok}
+std_stage elf-heap {elftest: heap ok}
+std_stage elf-heap-line {elftest: the heap begins at 0x[0-9a-f]+: brk above answers 0, its three pages are zero: true, and keep a write: true; brk below answers -1: [^\r\n]+\r}
+set rodata_pid [std_stage_take elf-rodata-pid {elftest: the rodata writer is pid ([0-9]+)\r}]
+set fault_pc [std_stage_take elf-rodata-fault "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=(0x\[0-9a-f\]+) write to read-only data pid=$rodata_pid name=elftest\r"]
+std_stage elf-rodata-died "elftest: the rodata writer died: $rodata_pid 0 0 0 fault\r"
+std_stage elf-rodata-ok {elftest: rodata is read-only ok}
+set text_pid [std_stage_take elf-text-pid {elftest: the text writer is pid ([0-9]+)\r}]
+std_stage elf-text-fault "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ (write|text write) pid=$text_pid name=elftest\r"
+std_stage elf-text-died "elftest: the text writer died: $text_pid 0 0 0 fault\r"
+std_stage elf-text-ok {elftest: text is read-only ok}
+# The fetch faults at the address it went to for: the data's first word.
+# (These stages are double-quoted, as the driver writes a pattern that
+# carries a captured value: `\1` reaches the regex as its back reference.)
+set data_pid [std_stage_take elf-data-pid {elftest: the data runner is pid ([0-9]+)\r}]
+std_stage elf-data-fault "user fault: unresolvable addr=(0x\[0-9a-f\]+) pc=\\1 access pid=$data_pid name=elftest\r"
+std_stage elf-data-died "elftest: the data runner died: $data_pid 0 0 0 fault\r"
+std_stage elf-data-ok {elftest: data does not execute ok}
+std_stage elf-pass {elftest: PASS\r}
+std_stage elf-exited {process [0-9]+ exited: ""}
+std_stage elf-prompt {% }
+# The fault's pc through the image's symbols, on the host.  The report's
+# first line counts the table; the second is the address's.
+if {![info exists env(R9_STD_ELF)] || $env(R9_STD_ELF) eq ""} {
+    set resolved [std_resolve_base_elf $run_dir]
+    if {$resolved ne ""} { set env(R9_STD_ELF) $resolved }
+}
+if {![info exists env(R9_XTASK)] || ![info exists env(R9_STD_ELF)]} {
+    puts stderr "std-r9-x64: R9_XTASK and R9_STD_ELF unset — the symbolize leg needs the built xtask and the staged ELF"
+    fail symbolize "R9_XTASK and R9_STD_ELF unset"
+}
+if {[catch {exec $env(R9_XTASK) symbolize $env(R9_STD_ELF) pc=$fault_pc} named]} {
+    std_fail symbolize "symbolize failed on $env(R9_STD_ELF): $named"
+}
+set named_line [lindex [split $named "\n"] 1]
+set named_by [lindex $named_line 1]
+if {![string match "elftest::write_rodata*" $named_by]} {
+    std_fail symbolize "the rodata writer's pc=$fault_pc is not elftest::write_rodata in $env(R9_STD_ELF): $named_line"
+}
+puts stderr "std-r9-x64: stage ok — elf-fault-named (pc=$fault_pc is $named_by)"
+# The refusals: five of the twenty-five are stages, each child's message
+# the kernel's words; the sound copy's run; then the count of all
+# twenty-five over the whole capture.
+std_slow "/bin/elftest refuse /bin/elftest"
+std_stage elf-refuse-source {elftest: refuse: /bin/elftest as linked: [0-9]+ bytes, program headers at 0x[0-9a-f]+\r}
+std_stage elf-refuse-short {elftest: refuse short ok: the child said [0-9]+ 0 0 0 'exec: short ELF64 header'\r}
+std_stage elf-refuse-dyn {elftest: refuse dyn ok: the child said [0-9]+ 0 0 0 'exec: a position-independent executable \(ET_DYN\)'\r}
+std_stage elf-refuse-tls {elftest: refuse tls ok: the child said [0-9]+ 0 0 0 'exec: the image has thread-local storage \(PT_TLS\)'\r}
+std_stage elf-refuse-write-exec {elftest: refuse write-exec ok: the child said [0-9]+ 0 0 0 'exec: segment is writable and executable'\r}
+std_stage elf-refuse-entry {elftest: refuse entry ok: the child said [0-9]+ 0 0 0 'exec: entry outside an executable segment'\r}
+std_stage elf-refuse-ran {elftest: the unpatched file from /tmp ran ok: the child said [0-9]+ 0 0 0 'elftest ran: the image was not refused'\r}
+std_stage elf-refuse-count {elftest: 25 of 25 refusals by the kernel's words\r}
+std_stage elf-refuse-pass {elftest: PASS\r}
+std_stage elf-refuse-exited {process [0-9]+ exited: ""}
+std_stage elf-refuse-prompt {% }
+
+# --- 4d. std::thread and thread-local storage (plan 09-08, STD-04) -----
+# A thread is a process the std forks with RFMEM: the kernel prints a line
+# at each thread's exit, so its lines stand between the program's.  The
+# guard thread's death is named by the kernel, by the pid the program
+# printed the line before — the two stages take the pid from the first.
+std_slow "/bin/thrtest"
+set timeout 600                    ;# 98 forks of a std program, TCG-sized
+std_stage thr-join {thrtest: ok spawn-join}
+std_stage thr-heap {thrtest: ok shared-heap}
+std_stage thr-name {thrtest: ok name}
+std_stage thr-tls-inherit {thrtest: ok tls-inherit}
+std_stage thr-tls-own {thrtest: ok tls-own}
+std_stage thr-eight {thrtest: ok eight}
+std_stage thr-ids {thrtest: ok ids}
+std_stage thr-dtors {thrtest: ok tls-dtors}
+std_stage thr-nested {thrtest: ok nested}
+std_stage thr-scope-write {thrtest: ok scope-write}
+std_stage thr-scope-read {thrtest: ok scope-read}
+std_stage thr-scope-thread {thrtest: ok scope-thread}
+std_stage thr-scope-nested {thrtest: ok scope-nested}
+std_stage thr-stack {thrtest: ok stack-size}
+std_stage thr-sleep {thrtest: ok sleep-yield}
+std_stage thr-sequential {thrtest: ok sequential}
+std_stage thr-detached {thrtest: ok detached}
+# Plan 9's #c/sysstat at -smp 2 (cons(3): a line a processor): the std
+# counts its lines, and a write resets the counts (the number is this
+# check's own system calls, bounded in the program).
+std_stage thr-parallelism {thrtest: available_parallelism = 2 \(#c/sysstat holds 2 lines\)\r}
+std_stage thr-sysstat-reset {thrtest: after a write #c/sysstat counts [0-9]+ system calls \(it counted [0-9]+\)\r}
+std_stage thr-sysstat-ok {thrtest: ok sysstat-reset\r}
+# The number is anchored at its end: a `[0-9]+` alone matches the first
+# digit of a pid that is still arriving over the console (measured: `1`
+# taken for `104`, and the kernel's full-pid line never matched).
+set guard_pid [std_stage_take thr-guard-pid {thrtest: the guard thread is pid ([0-9]+)\r}]
+std_stage thr-guard-kill "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ write to a read-only segment pid=$guard_pid name=thrtest"
+std_stage thr-guard-dead "process $guard_pid exited: \"fault\""
+std_stage thr-guard-ok {thrtest: ok guard-death}
+# Plan 09-13: the join answers, and the exit ends the threads.  A thread
+# that died without its last step — a panic aborts it, its guard page
+# kills it, a kill note ends it — is an `Err` to the join that waited for
+# it (until the plan, the joiner waited for good), and the kernel names
+# each end by the pid the program printed the line before.  The aborting
+# thread's own message is taken by a hook, and the program's lines say
+# `abort`, not `panic`: this gate's net is the bare word `panic`, it reads
+# the word out of `panicking`, and an `expect_before` pattern wins over a
+# stage's own even when the stage's starts earlier in the buffer (both
+# measured, p9-13/net/net.tcl; the first run of these stages died on
+# `the panicking thread is pid`, p9-13/std-gate-s3-kvm.log).
+set abort_pid [std_stage_take thr-abort-pid {thrtest: the aborting thread is pid ([0-9]+)\r}]
+std_stage thr-abort-exited "process $abort_pid exited: \"rust: abort\""
+std_stage thr-join-abort {thrtest: ok join-abort\r}
+set join_guard_pid [std_stage_take thr-join-guard-pid {thrtest: the join's guard thread is pid ([0-9]+)\r}]
+std_stage thr-join-guard-kill "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ write to a read-only segment pid=$join_guard_pid name=thrtest"
+std_stage thr-join-guard-dead "process $join_guard_pid exited: \"fault\""
+std_stage thr-join-guard {thrtest: ok join-guard\r}
+set thr_killed_pid [std_stage_take thr-join-kill-pid {thrtest: the killed thread is pid ([0-9]+)\r}]
+std_stage thr-join-kill-dead "process $thr_killed_pid exited: \"kill\""
+std_stage thr-join-kill-answered {thrtest: a killed thread's join answered in [0-9]+ ms\r}
+std_stage thr-join-kill {thrtest: ok join-kill\r}
+# The exit: a child with a thread asleep for eight seconds, exiting and
+# aborting, each answered inside four — a thread that outlived the exit
+# would hold the pipes the parent reads.
+std_stage thr-exit-ends {thrtest: the child exit-with-thread ended in [0-9]+ ms with exit status: 7\r}
+std_stage thr-exit-ok {thrtest: ok exit-ends-threads\r}
+std_stage thr-abort-ends {thrtest: the child abort-with-thread ended in [0-9]+ ms with exit message: rust: abort\r}
+std_stage thr-abort-ok {thrtest: ok abort-ends-threads\r}
+std_stage thr-pass {thrtest: PASS 25 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage thr-prompt {% }
+
+# --- 4e. std::sync (plan 09-09, STD-04) ----------------------------------
+# Upstream's futex-shaped locks over the kernel's rendezvous: every waiter
+# sleeps on a tag only it uses, and the queue a waker picks from is plain
+# memory under one spin lock.  The kernel prints a line at each thread's
+# exit, so its lines stand between the program's; each stage is one of
+# the program's own lines.  A waiter nobody wakes is a TIMEOUT here, and
+# the first line missing names the check that hung.
+std_slow "/bin/synctest"
+set timeout 600                    ;# 30 threads and 80,000 contended raises, TCG-sized
+std_stage sync-mutex-uncontended {synctest: ok mutex-uncontended}
+std_stage sync-rwlock-uncontended {synctest: ok rwlock-uncontended}
+std_stage sync-once-uncontended {synctest: ok once-uncontended}
+std_stage sync-mutex-contended {synctest: ok mutex-contended}
+# Anchored at the line's end: `condvar-wake` is the head of the timed
+# check's name too.
+std_stage sync-condvar-wake {synctest: ok condvar-wake\r}
+std_stage sync-condvar-timeout {synctest: ok condvar-timeout}
+std_stage sync-condvar-wake-timed {synctest: ok condvar-wake-timed}
+std_stage sync-rwlock-contended {synctest: ok rwlock-contended}
+std_stage sync-once-contended {synctest: ok once-contended}
+std_stage sync-mpsc {synctest: ok mpsc}
+std_stage sync-mpsc-recv-timeout {synctest: ok mpsc-recv-timeout}
+std_stage sync-park-unpark {synctest: ok park-unpark}
+std_stage sync-note-stack-bounds {synctest: ok note-stack-bounds}
+std_stage sync-pass {synctest: PASS 13 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage sync-prompt {% }
+
+# --- 4e2. semacquire and semrelease under contention ---------------------
+# Four processes on one semaphore word (libc `Lock`'s two calls).  With
+# exclusion holding, every pass of the word is a context switch, and a
+# process left asleep is the `finished` count.  The stages are the
+# program's own lines: its start, its three counts, its PASS.
+std_slow "/bin/semrace"
+set timeout 600                    ;# 8,000 handoffs, TCG-sized
+std_stage semrace-begin {semrace: 4 processes, 2000 cycles each, one word}
+std_stage semrace-counts {semrace: word 1 held 0 overlap 0 acquires 8000 releases 8000 finished 4 of 4 in [0-9]+ ns}
+std_stage semrace-pass {semrace: PASS\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage semrace-prompt {% }
+
+# --- 4f. std::time (plan 09-10, STD-06) -----------------------------------
+# The kernel's two clocks through the std: Instant is the TSC at the rate
+# the kernel publishes in the Tos, and SystemTime is #c/bintime's
+# nanoseconds since the epoch.  Each check's `ok` line is a stage, and the
+# gate judges the readings itself — the shortest of five 100 ms sleeps as
+# each clock read it, and the wall clock's seconds.  The kernel prints a
+# line at each thread's exit, so its lines stand between the program's.
+std_slow "/bin/timetest"
+set timeout 600                    ;# ten sleeps and 2,000 clock reads, TCG-sized
+# The bounds on a 100 ms sleep, read by a clock.  A sleep ends at a tick
+# boundary (`sys_sleep` arms ticks + ms/10), so it is up to one tick —
+# 10 ms — SHORT of its length; and the host may keep the guest's processor
+# from waking it longer, which is the host's doing and not the clock's.
+# The program measures the shortest of five, which a late sleep cannot
+# lengthen.  Measured 91.5-100.8 ms over 15 guests of an idle host, both
+# accelerators, both clocks.  The early bound, 80, says the clock is not
+# fast; the late bound says it is not slow: 120 under KVM (the plan's
+# ±20 ms), and 133 under TCG, where a shared runner's load can hold each
+# of five sleeps a little.
+# The number is anchored at both ends: `as ` before the list, and
+# `: shortest <reading>` after it — a reading still arriving is not taken.
+set by_instant [std_stage_take time-instant-sleeps {timetest: measured five 100 ms sleeps as (?:[0-9]+\.[0-9] ){4}[0-9]+\.[0-9] ms by Instant: shortest ([0-9]+\.[0-9])\r}]
+if {![sleep_ok $by_instant]} {
+    std_fail stage "FAILED — the shortest of five 100 ms sleeps measured $by_instant ms by Instant: want 80.0 to [sleep_late] under $R9_ACCEL"
+}
+std_stage time-instant-advances {timetest: ok instant-advances}
+std_stage time-instant-monotone {timetest: ok instant-never-goes-back}
+std_stage time-instant-arith {timetest: ok instant-arith-is-durations}
+std_stage time-instant-elapsed {timetest: ok instant-elapsed}
+# The wall clock's seconds since the epoch, judged here as the program
+# judged them: 2020-01-01 (1,577,836,800) or later, before 2100
+# (4,102,444,801).
+set wall [std_stage_take time-wall-clock {timetest: measured SystemTime is ([0-9]+) s past the epoch}]
+if {$wall < 1577836800 || $wall >= 4102444801} {
+    std_fail stage "FAILED — SystemTime is $wall s past the epoch: want 1577836800 (2020) or later, before 4102444801 (2100)"
+}
+std_stage time-systemtime-past-2020 {timetest: ok systemtime-past-2020}
+set by_system [std_stage_take time-systemtime-sleeps {timetest: measured five 100 ms sleeps as (?:[0-9]+\.[0-9] ){4}[0-9]+\.[0-9] ms by SystemTime: shortest ([0-9]+\.[0-9])\r}]
+if {![sleep_ok $by_system]} {
+    std_fail stage "FAILED — the shortest of five 100 ms sleeps measured $by_system ms by SystemTime: want 80.0 to [sleep_late] under $R9_ACCEL"
+}
+std_stage time-systemtime-advances {timetest: ok systemtime-advances}
+std_stage time-systemtime-arith {timetest: ok systemtime-arith}
+# The kernel's half of the plan: the three writes, and what is no command.
+std_stage time-bintime-writes {timetest: ok bintime-writes}
+std_stage time-bintime-refuses {timetest: ok bintime-refuses}
+std_stage time-recv-timeout {timetest: ok recv-timeout}
+std_stage time-park-timeout {timetest: ok park-timeout}
+# What each clock costs: said for the record (the capture keeps it).
+std_stage time-costs {timetest: measured Instant::now is [0-9]+ ns and SystemTime::now is [0-9]+ ns}
+std_stage time-pass {timetest: PASS 11 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage time-prompt {% }
+
+# --- 4g. the exit sweep (plan 09-02, STD-K01) ----------------------------
+# rc's function `f` forks twice at every level and prints `spawn` at each
+# leaf; its argument list loses one word per level.  Eleven words are
+# 2**11 = 2,048 leaves and seven more are 128: 2,176 processes born and
+# exited in one boot, 128 more than the table holds.  Until the sweep a
+# slot was never used again: the forks past the 2,048th failed with
+# "proc: table full" — a fatal marker above.  (The line is one command
+# list; rc runs the second call when the first has returned.)
+std_slow {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
+std_stage spawn-fn-def {% }
+std_slow {f a a a a a a a a a a a;f a a a a a a a}
+# On hosted TCG each leaf can take 1.5 s. Only a complete leaf resets the idle timer.
+set leaves 0
+set deadline [expr {[clock seconds] + 4500}]
+expect {
+    -re $std_bad {
+        puts stderr "std-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting"
+        fail spawn-loop "FATAL marker on the wire"
+    }
+    -re {(?:^|\n)spawn\r*\n} {
+        incr leaves
+        if {$leaves > 2176 || [clock seconds] >= $deadline} {
+            std_fail spawn-loop "FAILED spawn-loop: $leaves leaves, sweep limit exceeded"
+        }
+        if {$leaves % 128 == 0} { puts stderr "std-r9-x64: spawn-loop $leaves/2176" }
+        exp_continue
+    }
+    -re {% } {
+        if {$leaves != 2176} {
+            std_fail spawn-loop "FAILED spawn-loop: $leaves leaves, want 2176"
+        }
+        puts stderr "std-r9-x64: stage ok — spawn-loop"
+    }
+    timeout { std_fail spawn-loop "TIMEOUT at stage: spawn-loop ($leaves/2176)" }
+    eof { std_fail spawn-loop "qemu exited (EOF) at stage: spawn-loop" }
+}
+
+# --- 4h. std::process, std::env and pipes (plan 09-11, STD-05) ----------
+# A child is a fork and an exec: the backend's waiter thread forks it, it
+# dup's its streams, closes every other descriptor, sets its directory and
+# environment in groups of its own, and execs; the exec's close-on-exec
+# sweep of the status descriptor ends the spawn, and the waiter awaits the
+# child.  The kernel prints a line at each thread's and process's exit
+# (and one per exec that releases attached segments — a std child's
+# thread stacks are attached close-on-exec), so its lines stand between
+# the program's; each stage is one of the program's own lines, or the
+# kernel's line for a child the program named.
+std_slow "/bin/proctest"
+set timeout 600                    ;# thirteen spawns and 400 KiB through pipes, TCG-sized
+std_stage proc-banner {proctest: processes, the environment and pipes}
+std_stage proc-spawn-piped {proctest: ok spawn-piped}
+# The second child inherits the console: its line is on the wire itself.
+std_stage proc-inherited-line {proctest: the child wrote this on the console it inherited}
+std_stage proc-spawn-inherits {proctest: ok spawn-inherits-stdio}
+std_stage proc-env-clear {proctest: ok env-clear}
+std_stage proc-two-children {proctest: ok two-children-reverse-order}
+# The kill: the note is delivered to a child with no handler for it (the
+# std installs none until the sync backend's first timed park), and the
+# child ends with the note's text as its exit message.  The pid is
+# anchored at both ends, as the time leg's readings are.
+set killed_pid [std_stage_take proc-kill-note {note: pid ([0-9]+) has no notify handler}]
+std_stage proc-killed-exit "process $killed_pid exited: \"kill\""
+set kill_ms [std_stage_take proc-kill-ms {proctest: measured kill to wait ([0-9]+) ms; the killed child's exit .*, `exit message: kill`\r}]
+if {$kill_ms >= 1500} {
+    std_fail stage "FAILED — a kill took $kill_ms ms to the child's exit: want under 1500"
+}
+std_stage proc-try-wait-kill {proctest: ok try-wait-and-kill}
+# A kill posted at once after the spawn, twenty times over (plan 09-11's
+# kernel half: the exec resets its note machinery BEFORE its
+# close-on-exec sweep, so a note the parent posts when the sweep ends the
+# spawn is not dropped with the old image's — after it, 23 of 40 were).
+# The program judges each child's end; the gate judges the longest time.
+set at_once_ms [std_stage_take proc-kill-at-once {proctest: measured [0-9]+ kills posted at once, the longest to the wait ([0-9]+) ms\r}]
+if {$at_once_ms >= 1500} {
+    std_fail stage "FAILED — the longest of the kills at once took $at_once_ms ms to the child's exit: want under 1500"
+}
+std_stage proc-kill-at-once-ok {proctest: ok kill-at-once}
+# What the owner asked of a child keeping descriptors 0, 1 and 2 alone.
+std_stage proc-grandchild {proctest: ok grandchild}
+std_stage proc-status-to-a-file {proctest: ok status-to-a-file}
+# The two failed spawns, in the kernel's own words as the spawn answers
+# them: a program that is not there, and a directory that is not there.
+std_stage proc-spawn-missing {proctest: measured a missing program spawns as '/bin/no-such-progtest' file does not exist \(os error [0-9]+\)\r}
+std_stage proc-spawn-missing-ok {proctest: ok spawn-missing}
+std_stage proc-bad-dir {proctest: measured a missing directory spawns as .*\{ kind: NotFound, error: "the child's directory: '/no' (?:devroot: name not found|file does not exist)" .*\}\r}
+std_stage proc-spawn-bad-dir {proctest: ok spawn-bad-dir}
+std_stage proc-no-sibling-leak {proctest: ok no-sibling-pipe-leak}
+std_stage proc-flood {proctest: ok flood-two-pipes}
+std_stage proc-pipe-roundtrip {proctest: ok pipe-roundtrip}
+std_stage proc-env-roundtrip {proctest: ok env-roundtrip}
+std_stage proc-env-slash {proctest: ok env-refuses-slash}
+std_stage proc-current-exe {proctest: ok current-exe-is-argv0}
+std_stage proc-pass {proctest: PASS 16 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage proc-prompt {% }
+# The same from the shell: rc opens the file, the program's stdout is it,
+# and a status's message is what the file holds.  (The program's line on
+# stderr — `status on stderr: …` — is another text, so the stage can only
+# be the file's.)
+std_slow "/bin/proctest --child of quick 7 > /tmp/proctest-rc-status"
+set timeout 120
+std_stage proc-rc-file-prompt {% }
+std_slow "cat /tmp/proctest-rc-status"
+std_stage proc-rc-file {status: exit status: 7\r}
+std_stage proc-rc-file-prompt {% }
+
+# --- 4i. std::net (plan 09-12, STD-03) -----------------------------------
+# The venue, through the kernel's device names (the header's 4i).  The
+# clone's number comes with no newline, and each command is a process of
+# rc's, so the kernel's lines stand between: each stage after a command
+# is the kernel's own line, or the prompt that ends the command.
+std_slow "cat '#I0/ipifc/clone'"
+std_stage net-venue-clone {#I0: devip attached}
+std_stage net-venue-clone-prompt {% }
+std_slow "echo bind loopback > '#I0/ipifc/0/ctl'"
+std_stage net-venue-loopback {devip: medium loopback bound}
+std_stage net-venue-loopback-prompt {% }
+std_slow "echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'"
+std_stage net-venue-v4 {% }
+std_slow "echo add ::1 /128 > '#I0/ipifc/0/ctl'"
+std_stage net-venue-v6 {% }
+std_slow "cat '#I0/ipselftab'"
+std_stage net-venue-selftab {\n::1 +1 6u}
+std_stage net-venue-selftab-prompt {% }
+# The fifteen checks, each line a stage, and the two measurements read by
+# shape (the numbers are the kernel's; the pass prints them).
+std_slow "/bin/nettest"
+set timeout 600                    ;# 64 KiB of lockstep echo and a burst, TCG-sized
+std_stage net-banner {nettest: std::net over /net conversations}
+std_stage net-tcp-echo-v4 {nettest: ok tcp-echo-v4}
+std_stage net-tcp-echo-v6 {nettest: ok tcp-echo-v6}
+std_stage net-tcp-blocked-write {nettest: ok tcp-blocked-write}
+std_stage net-tcp-two-in-turn {nettest: ok tcp-two-in-turn}
+std_stage net-tcp-try-clone {nettest: ok tcp-try-clone}
+std_stage net-tcp-refused {nettest: ok tcp-refused}
+set net_ttl [std_stage_take net-ttl {nettest: measured a stream's time to live as the kernel builds it: ([0-9]+)\r}]
+std_stage net-tcp-options {nettest: ok tcp-options}
+std_stage net-tcp-refuses-what-has-no-verb {nettest: ok tcp-refuses-what-has-no-verb}
+std_stage net-udp-roundtrip-v4 {nettest: ok udp-roundtrip-v4}
+std_stage net-udp-roundtrip-v6 {nettest: ok udp-roundtrip-v6}
+std_stage net-udp-connected {nettest: ok udp-connected}
+std_stage net-udp-datagram-at-once {nettest: ok udp-datagram-at-once}
+set net_burst [std_stage_take net-burst {nettest: measured a burst of 32 datagrams sent before any was read: ([0-9]+) arrived\r}]
+std_stage net-udp-burst {nettest: ok udp-burst}
+std_stage net-udp-refuses-what-has-no-verb {nettest: ok udp-refuses-what-has-no-verb}
+std_stage net-lookup-refuses-names {nettest: ok lookup-refuses-names}
+std_stage net-pass {nettest: PASS 15 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage net-prompt {% }
+
+# --- 5. the allocator leg (plan 09-17, STD-06): /bin/alloctest ----------
+# Twelve checks, each `ok` line a stage, and the measurements read by
+# shape: the numbers are the kernel's; the pass prints them.  The kernel
+# prints an exit line per thread and per child, so its lines stand
+# between the program's.
+std_slow "/bin/alloctest"
+set timeout 600                    ;# 1,025 buffers and eighteen forks, TCG-sized
+std_stage alloc-banner {alloctest: std::alloc's large buffers over a shared segment}
+set alloc_ratio [std_stage_take alloc-fork-cost-measured {alloctest: measured the median of 9 spawns at [^\r\n]* without, ([0-9]+\.[0-9]) times\r}]
+std_stage alloc-fork-cost {alloctest: ok fork-cost}
+std_stage alloc-realloc-grow-measured {alloctest: measured a 4 MiB buffer grown to 8 MiB stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+\r}
+std_stage alloc-realloc-grow {alloctest: ok realloc-grow}
+std_stage alloc-realloc-neighbour-measured {alloctest: measured a 2 MiB buffer grown over its freed neighbour stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+\r}
+std_stage alloc-realloc-neighbour {alloctest: ok realloc-neighbour}
+set alloc_cut [std_stage_take alloc-cut {alloctest: measured a 4 MiB buffer cut to 3 MiB stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+, and gave back ([0-9]+) pages \(the kernel's user pages [0-9]+ then [0-9]+\)\r}]
+std_stage alloc-realloc-shrink {alloctest: ok realloc-shrink}
+std_stage alloc-zero-fresh {alloctest: ok zero-fresh}
+set alloc_freed [std_stage_take alloc-released-measured {alloctest: measured a 32 MiB buffer freed gave back ([0-9]+) of the [0-9]+ pages it took \(the kernel's user pages [0-9]+, [0-9]+, [0-9]+\)\r}]
+std_stage alloc-released {alloctest: ok released}
+std_stage alloc-zero-again-measured {alloctest: measured a 32 MiB zeroed buffer taken over a freed one, the kernel's user pages at [0-9]+\r}
+std_stage alloc-zero-again {alloctest: ok zero-again}
+std_stage alloc-above-stacks-measured {alloctest: measured a large buffer at 0x[0-9a-f]+ and a thread's stack at 0x[0-9a-f]+\r}
+std_stage alloc-above-stacks {alloctest: ok above-stacks}
+std_stage alloc-threads {alloctest: ok threads}
+std_stage alloc-realloc-cross-measured {alloctest: measured a 1 MiB buffer of the heap's grown to 3 MiB stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+\r}
+std_stage alloc-realloc-cross {alloctest: ok realloc-cross}
+std_stage alloc-align-fallback-measured {alloctest: measured a 2 MiB layout aligned to 64 KiB stands at 0x[0-9a-f]+\r}
+std_stage alloc-align-fallback {alloctest: ok align-fallback}
+set alloc_took [std_stage_take alloc-table-full-measured {alloctest: measured 1025 large buffers: the kernel's user pages [0-9]+ before, [0-9]+ with every buffer reserved untouched, [0-9]+ with one byte of each written \(([0-9]+) for their pages\), and [0-9]+ once freed \([0-9]+ given back\)\r}]
+std_stage alloc-table-full {alloctest: ok table-full}
+std_stage alloc-pass {alloctest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage alloc-prompt {% }
+
+# --- 6. the service leg (plan 09-19, STD-02): /bin/srvtest ----------------
+# Twenty-eight checks, each `ok` line a stage, and the line before each
+# read by shape: the numbers are the kernel's (a pid, a descriptor), and a
+# refusal's words are the kernel's own.  The fork opens the leg — its two
+# checks run while the program has the one thread.  The kernel prints an
+# exit line per child and per thread, so its lines stand between the
+# program's.  The union directory's listing is the donor's (plan 13-01's
+# deferred item 1): /dev with the environment bound after it lists every
+# member (this image has no disk, so #S — the lookup's member — has
+# nothing to list).  A mount leaves by its point and by the file its
+# service was posted at (plan 13-01's deferred item 5).  The kernel's
+# end of a mounted pipe goes with the mount (plan 13-01's deferred item
+# 6): the server's read returns (the program waits up to five seconds
+# for it).
+std_slow "/bin/srvtest"
+set timeout 300                    ;# a fork, children, threads, and the five seconds at its end, TCG-sized
+std_stage srv-banner {srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork\r}
+std_stage srv-fork-line {srvtest: fork gave [0-9]+; the child said `[0-9]+ waited none`; wait\(\) gave pid [0-9]+ with the message `7`, the code Some\(7\), and then that no child is left\r}
+std_stage srv-fork {srvtest: ok fork-child-is-waited\r}
+std_stage srv-arenas-line {srvtest: a large buffer filled before the fork is whole after the child \(true\), and one taken zeroed after it holds zeros \(true\); the child's own, of a segment of its own, ended in cd\r}
+std_stage srv-arenas {srvtest: ok fork-arenas-apart\r}
+std_stage srv-fd-kernels-line {srvtest: fd [0-9]+ read `012`, and #d/[0-9]+ read on: `3456789`\r}
+std_stage srv-fd-kernels {srvtest: ok fd-is-the-kernels\r}
+std_stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `34`: the clone began where the original stood, and the two share one offset\r}
+std_stage srv-fd-clone {srvtest: ok fd-owned-clone-is-dup\r}
+std_stage srv-fd-round-trip-line {srvtest: fd [0-9]+ through OwnedFd, a raw number, a borrow and a File again: `0123456789`, its clone [0-9]+\r}
+std_stage srv-fd-round-trip {srvtest: ok fd-file-owned-round-trip\r}
+std_stage srv-fd-closed-line {srvtest: fds [0-9]+ and [0-9]+ open, [0-9]+ dropped, and the next open is [0-9]+\r}
+std_stage srv-fd-closed {srvtest: ok fd-dropped-owned-is-closed\r}
+std_stage srv-fd-stdio-line {srvtest: the standard streams, raw and borrowed, locked and not: \(0, 1, 2, 0, 1, 2\)\r}
+std_stage srv-fd-stdio {srvtest: ok fd-stdio-are-012\r}
+std_stage srv-fd-pipe-line {srvtest: a pipe's ends through OwnedFd carry `through an OwnedFd`\r}
+std_stage srv-fd-pipe {srvtest: ok fd-pipe-through-owned\r}
+std_stage srv-fd-many-pipes-line {srvtest: 40 pipes open at once, highest fd [0-9]+\r}
+std_stage srv-fd-many-pipes {srvtest: ok fd-many-pipes\r}
+std_stage srv-fd-child-line {srvtest: a ChildStdout read `fd-child`, a ChildStdin from an OwnedFd wrote `a child's standard input`\r}
+std_stage srv-fd-child {srvtest: ok fd-child-streams\r}
+std_stage srv-fd-terminal-line {srvtest: IsTerminal of stdin, stdout, stderr, /dev/null and an OwnedFd of it: \(true, true, true, false, false, false\)\r}
+std_stage srv-fd-terminal {srvtest: ok fd-terminal\r}
+std_stage srv-fd-option {srvtest: ok fd-option-is-4\r}
+std_stage srv-fd-sockets-line {srvtest: a listener's ctl is fd [0-9]+, a stream's data [0-9]+, a socket's [0-9]+, the listener's clone [0-9]+\r}
+std_stage srv-fd-sockets {srvtest: ok fd-sockets\r}
+std_stage srv-ns-thread-line {srvtest: a thread opened fd [0-9]+, and #d/[0-9]+ opens here: true\r}
+std_stage srv-ns-thread {srvtest: ok ns-thread-fd-is-the-familys\r}
+std_stage srv-ns-fdg-line {srvtest: a thread took a descriptor table of its own and opened fd [0-9]+; #d/[0-9]+ opens here: false\r}
+std_stage srv-ns-fdg {srvtest: ok ns-rfork-fdg\r}
+std_stage srv-ns-nameg-line {srvtest: a thread bound #S after /dev in a name space of its own; /dev/sdctl opens here: false\r}
+std_stage srv-ns-nameg {srvtest: ok ns-rfork-nameg\r}
+# The union's read is the donor's unionread: with #e bound after /dev, it
+# lists the head's names, then the environment's, and nothing else (plan
+# 13-01's deferred item 1 — the kernel listed the head alone until
+# 2026-12-08).  /dev/sdctl is a lookup through #S, which falls through
+# the chain all along.
+std_stage srv-ns-bind-line {srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists [0-9]+ names, the head's, then the environment's, and nothing else: true\r}
+std_stage srv-ns-bind {srvtest: ok ns-bind-after\r}
+std_stage srv-ns-bind-flags {srvtest: bind before and after at once: bind: bad flags \(os error [0-9]+\)\r}
+std_stage srv-ns-bind-missing {srvtest: bind of a source that is not there: '/no-such-device' (?:devroot: name not found|file does not exist) \(os error [0-9]+\)\r}
+std_stage srv-ns-bind-nul {srvtest: bind of a name with a NUL in it: file name contained an unexpected NUL byte\r}
+std_stage srv-ns-bind-unmount {srvtest: unmount of a bind that is not there: unmount: name not in union \(os error [0-9]+\)\r}
+std_stage srv-ns-bind-refuses {srvtest: ok ns-bind-refuses\r}
+std_stage srv-ns-post-line {srvtest: /srv/srvtest's mode word is 600; a client's write through it read `a client's bytes` at the pipe's other end\r}
+std_stage srv-ns-post-kept {srvtest: the posting dropped with its clone alive, /srv lists srvtest: true; the clone dropped, it lists it: false\r}
+std_stage srv-ns-post {srvtest: ok ns-post-service\r}
+std_stage srv-ns-post-slash {srvtest: post_service of a name with a slash in it: a service's name is one component under /srv\r}
+std_stage srv-ns-post-exists {srvtest: post_service of a name already posted: create: file exists \(os error [0-9]+\)\r}
+std_stage srv-ns-post-refuses {srvtest: ok ns-post-refuses\r}
+std_stage srv-ns-openoptions-line {srvtest: in the ramfs a file asked 0600 is 600 and one unasked 664 \(its root is 0775\); in the kernel's service device, which keeps the bits, one unasked is 666; an /env file opened remove-on-close is there with its dup alive: true, and with the dup gone: true; a mode word reads 644 and takes 20000000600\r}
+std_stage srv-ns-openoptions {srvtest: ok ns-openoptions\r}
+std_stage srv-ns-close-on-exec-line {srvtest: cat's stdin from the file said `from a file of /tmp`; from the file opened close-on-exec `` \(the child's words on stderr: `cat: error reading <stdin>: pread: bad fd \(os error [0-9]+\)`\)\r}
+std_stage srv-ns-close-on-exec {srvtest: ok ns-close-on-exec\r}
+std_stage srv-ns-mount-not-9p {srvtest: mount of a file that is no conversation: mount: fd is not a 9P connection \(os error [0-9]+\)\r}
+std_stage srv-ns-mount-auth {srvtest: mount with an auth fd: mount: auth fd unsupported this era \(D-02\) \(os error [0-9]+\)\r}
+std_stage srv-ns-mount-refuses {srvtest: ok ns-mount-refuses\r}
+# The service: the kernel mounted the server over the pipe.
+std_stage srv-mounted-line {srvtest: /srv/srvtest posted and mounted on /mnt: /mnt holds \["empty", "hello", "sixty", "sub"\]; /mnt/hello says `hello from the service`; /mnt/empty holds 0 bytes\r}
+std_stage srv-mounted {srvtest: ok srv-mounted\r}
+std_stage srv-fs-line {srvtest: through the mount: /mnt/made read back `written through the mount`; its metadata says 25 bytes, a directory: false; /mnt/sub holds \["one", "two"\], its metadata a directory: true; /mnt/made removed, /mnt holds \["empty", "hello", "sixty", "sub"\], and read again: '/mnt/made' made: does not exist \(os error [0-9]+\); /mnt/sixty's mode word is 644\r}
+std_stage srv-fs {srvtest: ok srv-fs\r}
+std_stage srv-sixty-four-line {srvtest: 65536 bytes written through the mount and read back whole: true; the seeded 65536 read whole: true \(65536 bytes\)\r}
+std_stage srv-sixty-four {srvtest: ok srv-sixty-four\r}
+# The mount leaves by the file its service was posted at (the donor's
+# cunmount — plan 13-01's deferred item 5; until 2026-12-08 the name was
+# refused, `unmount: name not in union`), and the service mounts again
+# over the same pipe for the checks that follow.
+std_stage srv-unmount-by-name-line {srvtest: unmount\(/srv/srvtest, /mnt\) says `nothing: it was not refused`; /mnt/hello then reads: '/mnt/hello' (?:devroot: name not found|file does not exist) \(os error [0-9]+\); mounted again over the same pipe, /mnt/hello is the service's: Ok\(true\) \(nothing\)\r}
+std_stage srv-unmount-by-name {srvtest: ok srv-unmount-by-name\r}
+std_stage srv-unmounted-line {srvtest: unmounted; /mnt/hello reads: '/mnt/hello' (?:devroot: name not found|file does not exist) \(os error [0-9]+\)\r}
+std_stage srv-unmounted {srvtest: ok srv-unmounted\r}
+# The kernel's end of the pipe goes with the mount (plan 13-01's deferred
+# item 5 — until 2026-12-08 it never closed, and the server's read never
+# returned): the server's read returns within the five seconds, at the
+# end of its file, having answered two attaches (the mount and the one
+# after the unmount by name).
+std_stage srv-the-end-line {srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: yes: at end of file; it answered attach 2, [^\r\n]*\r}
+std_stage srv-the-end {srvtest: ok srv-the-end\r}
+std_stage srv-pass {srvtest: PASS 29 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage srv-prompt {% }
+
+# --- 6b. the factotum leg (plan 06-01, USER-05): /bin/factotum & /bin/factotumtest ---
+# First start `/bin/factotum -s factotum` from `rc` (the exact `cpurc`
+# contract: parent posts /srv/factotum, forks the daemon child, mounts
+# /mnt MBEFORE, and exits 0 only once /mnt/factotum is live).  Then
+# `/bin/factotumtest` runs twelve checks over the rc-mounted instance, a
+# second `-a 127.0.0.1!<port>` instance talking to a loopback TCP mock
+# `authsrv`, and `#¤/caphash` -> `#¤/capuse`.
+std_slow "/bin/factotum -s factotum"
+std_stage factotum-start-exited {process [0-9]+ exited: ""}
+std_stage factotum-start-prompt {% }
+std_slow "/bin/factotumtest"
+set timeout 300
+std_stage factotum-banner {factotumtest: live Rust /bin/factotum over r9 9P, loopback TCP authsrv, and #¤/capuse\r}
+std_stage factotum-rc-mounted {factotumtest: ok rc-mounted-factotum\r}
+std_stage factotum-spawn-srv {factotumtest: ok spawn-and-srv-mount\r}
+std_stage factotum-ctl-masking {factotumtest: ok ctl-masking-and-delkey\r}
+std_stage factotum-pass-proto {factotumtest: ok pass-protocol\r}
+std_stage factotum-p9any-p9sk1 {factotumtest: ok p9any-p9sk1-tcp-authsrv\r}
+std_stage factotum-p9any-v2 {factotumtest: ok p9any-v2-client\r}
+std_stage factotum-wrong-pw {factotumtest: ok wrong-password-disables\r}
+std_stage factotum-tampered {factotumtest: ok tampered-ticket-rejected\r}
+std_stage factotum-self-ticket {factotumtest: ok mkserverticket-fallback\r}
+std_stage factotum-dmexcl {factotumtest: ok dmexcl-lock\r}
+std_stage factotum-g-getkey {factotumtest: ok g-getkey-agent\r}
+std_stage factotum-capuse {factotumtest: ok caphash-capuse-uid-transition\r}
+std_stage factotum-pass {factotumtest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+std_stage factotum-prompt {% }
+
+}
+
+proc tail_capture {whole boot} {
+	global by_instant by_system kill_ms at_once_ms fault_pc named_by
+	global net_ttl net_burst alloc_ratio alloc_cut alloc_freed alloc_took
+
+	set clock_pos 0
+	foreach {cname cre} [list \
+		clock-epoch {clock: 20(2[1-9]|[3-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]) [0-9][0-9]:[0-9][0-9]:[0-9][0-9] UTC read once from the mc146818 RTC} \
+		clock-nsec {clock: nsec\(\) answers [1-9][0-9]+} \
+		clock-bintime {clock: #c/bintime answers [0-9]+ ns, [0-9]+ ticks at [0-9]+ Hz, then [0-9]+ ns and [0-9]+ ticks two milliseconds on — advancing}] {
+		if {![regexp -start $clock_pos -indices $cre $whole cidx]} {
+			fail $cname "missing (or out of order) boot clock marker: $cre"
+		}
+		set clock_pos [expr {[lindex $cidx 1] + 1}]
+		puts stderr "std-r9-x64: stage ok — $cname"
+	}
+
+foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault" "proc: table full"} {
+    if {[string first $bad $whole] >= 0} {
+        std_fail whole-capture "FAILED — forbidden marker '$bad' in the capture"
+    }
+}
+puts stderr "std-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault/table-full in the capture"
+# fstest's count: each of its 32 checks printed its `ok` line (each alone
+# on a line of the capture), and none printed a FAIL.
+set fs_okd [regexp -all {(?:^|\n)fstest: ok [a-z-]+\r*\n} $whole]
+if {$fs_okd != 32} {
+    std_fail whole-capture "FAILED — $fs_okd fstest ok lines in the capture, want 32 (a check that did not run prints none)"
+}
+if {[string first "fstest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a fstest check failed in the capture"
+}
+puts stderr "std-r9-x64: fs ok — 32 checks over a 9P-served /tmp and the kernel's devices, none failed"
+# thrtest's count, the same way: each of its 25 checks printed its `ok`
+# line, and none printed a FAIL.
+set thr_okd [regexp -all {(?:^|\n)thrtest: ok [a-z-]+\r*\n} $whole]
+if {$thr_okd != 25} {
+    std_fail whole-capture "FAILED — $thr_okd thrtest ok lines in the capture, want 25 (a check that did not run prints none)"
+}
+if {[string first "thrtest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a thrtest check failed in the capture"
+}
+puts stderr "std-r9-x64: threads ok — 25 checks over rfork, RFSTACK and the Tos page, the join answered and the exit ended the threads, none failed"
+# synctest's count, the same way: each of its 13 checks printed its `ok`
+# line, and none printed a FAIL.
+set sync_okd [regexp -all {(?:^|\n)synctest: ok [a-z-]+\r*\n} $whole]
+if {$sync_okd != 13} {
+    std_fail whole-capture "FAILED — $sync_okd synctest ok lines in the capture, want 13 (a check that did not run prints none)"
+}
+if {[string first "synctest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a synctest check failed in the capture"
+}
+puts stderr "std-r9-x64: sync ok — 13 checks including note stack bounds, none failed"
+# semrace's refusal: its stages are presence assertions, and a FAIL line
+# anywhere in the capture is one.
+if {[string first "semrace: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a semrace count failed in the capture"
+}
+puts stderr "std-r9-x64: semrace ok — the word, who is inside, and that everyone finished"
+# timetest's count, the same way: each of its 11 checks printed its `ok`
+# line, and none printed a FAIL.  (A name here holds digits too —
+# `systemtime-past-2020` — where the other legs' do not.)
+set time_okd [regexp -all {(?:^|\n)timetest: ok [a-z0-9-]+\r*\n} $whole]
+if {$time_okd != 11} {
+    std_fail whole-capture "FAILED — $time_okd timetest ok lines in the capture, want 11 (a check that did not run prints none)"
+}
+if {[string first "timetest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a timetest check failed in the capture"
+}
+puts stderr "std-r9-x64: time ok — 11 checks over the TSC and #c/bintime, its three writes among them (a 100 ms sleep measured $by_instant ms by Instant and $by_system ms by SystemTime, the shortest of five), none failed"
+# proctest's count, the same way: each of its 16 checks printed its `ok`
+# line, and none printed a FAIL.  (A name here holds digits too —
+# `current-exe-is-argv0`.)  The kernel prints its `note: pid N has no
+# notify handler` line at the kill: the capture keeps it, and the stage
+# above read the pid from it.
+set proc_okd [regexp -all {(?:^|\n)proctest: ok [a-z0-9-]+\r*\n} $whole]
+if {$proc_okd != 16} {
+    std_fail whole-capture "FAILED — $proc_okd proctest ok lines in the capture, want 16 (a check that did not run prints none)"
+}
+if {[string first "proctest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a proctest check failed in the capture"
+}
+puts stderr "std-r9-x64: process ok — 16 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit; the longest of twenty posted at once, $at_once_ms ms; a child of a child's line and code came up; a status's message reached a file three ways), none failed"
+# nettest's count, the same way: each of its 15 checks printed its `ok`
+# line, and none printed a FAIL.  (Names here hold digits too —
+# `tcp-echo-v4`.)  The two measurements' numbers were read by the stages
+# above; they are the kernel's, and the pass prints what they were.
+set net_okd [regexp -all {(?:^|\n)nettest: ok [a-z0-9-]+\r*\n} $whole]
+if {$net_okd != 15} {
+    std_fail whole-capture "FAILED — $net_okd nettest ok lines in the capture, want 15 (a check that did not run prints none)"
+}
+if {[string first "nettest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a nettest check failed in the capture"
+}
+puts stderr "std-r9-x64: net ok — 15 checks over the kernel's conversations through #I0 (the time to live as the kernel builds a stream, $net_ttl; of a burst of 32 datagrams sent before any was read, $net_burst arrived), none failed"
+# alloctest's count, the same way: each of its 12 checks printed its `ok`
+# line, and none printed a FAIL.  The measurements' numbers were read by
+# the stages above; they are the kernel's, and the pass prints what they
+# were.
+set alloc_okd [regexp -all {(?:^|\n)alloctest: ok [a-z0-9-]+\r*\n} $whole]
+if {$alloc_okd != 12} {
+    std_fail whole-capture "FAILED — $alloc_okd alloctest ok lines in the capture, want 12 (a check that did not run prints none)"
+}
+if {[string first "alloctest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — an alloctest check failed in the capture"
+}
+puts stderr "std-r9-x64: alloc ok — 12 checks of std::alloc over one shared segment (a spawn with 64 MiB of large buffers alive cost $alloc_ratio times one without, a buffer cut to 3 MiB gave back $alloc_cut pages, a 32 MiB buffer's free gave back $alloc_freed, and a byte written into each of 1,025 buffers took the kernel $alloc_took frames), none failed"
+# srvtest's count, the same way: each of its 29 checks printed its `ok`
+# line, and none printed a FAIL.  (A name here holds digits too —
+# `fd-stdio-are-012`, `fd-option-is-4`.)
+set srv_okd [regexp -all {(?:^|\n)srvtest: ok [a-z0-9-]+\r*\n} $whole]
+if {$srv_okd != 29} {
+    std_fail whole-capture "FAILED — $srv_okd srvtest ok lines in the capture, want 29 (a check that did not run prints none)"
+}
+if {[string first "srvtest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a srvtest check failed in the capture"
+}
+puts stderr "std-r9-x64: srvtest ok — 29 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (the union directory's listing is the donor's, a mount leaves by its service's name, and the kernel's end of a mounted pipe goes with the mount), none failed"
+# factotumtest's count, the same way: each of its 12 checks printed its `ok`
+# line, and none printed a FAIL.
+set factotum_okd [regexp -all {(?:^|\n)factotumtest: ok [a-z0-9-]+\r*\n} $whole]
+if {$factotum_okd != 12} {
+    std_fail whole-capture "FAILED — $factotum_okd factotumtest ok lines in the capture, want 12 (a check that did not run prints none)"
+}
+if {[string first "factotumtest: FAIL" $whole] >= 0} {
+    std_fail whole-capture "FAILED — a factotumtest check failed in the capture"
+}
+puts stderr "std-r9-x64: factotum ok — 12 checks: live Rust /bin/factotum mounted from rc and /srv, ctl masking, pass, p9any v1/v2 + p9sk1 over loopback TCP authsrv, wrong-password disable, tampered-ticket refusal, mkserverticket fallback, DMEXCL, -g getkey prompt, and #¤/caphash -> #¤/capuse uid transition, none failed"
+# elftest's refusal count, the same way: each of its 25 refusals printed
+# its `ok` line with the kernel's words in the child's message, and none
+# printed a FAIL.  (The image leg's seven `ok` lines were each a stage.)
+set elf_refused [regexp -all {(?:^|\n)elftest: refuse [a-z0-9-]+ ok: the child said [0-9]+ 0 0 0 'exec: [^\r\n]+\r*\n} $whole]
+if {$elf_refused != 25} {
+    std_fail whole-capture "FAILED — $elf_refused elftest refusal lines in the capture, want 25 (a refusal that did not come by its words prints a FAIL line instead)"
+}
+if {[string first "elftest: FAIL" $whole] >= 0 || [string first "elftest failed" $whole] >= 0} {
+    std_fail whole-capture "FAILED — an elftest check failed in the capture"
+}
+puts stderr "std-r9-x64: elf ok — an ELF64's loads held their bytes and their permissions (the rodata writer's pc=$fault_pc named $named_by through the symbols), and 25 images r9 does not run were each refused by the kernel's words from a 9P-served /tmp, the unpatched one run from there"
+# The sweep's count: every fork printed its line (each alone on a line of
+# the capture).  The console ends a line with CR CR LF, and Tcl's file
+# channel has translated it to a newline by the time it is read (the
+# default `auto` translation), so no CR is matched here.
+set spawned [regexp -all {(?:^|\n)spawn\r*\n} $whole]
+if {$spawned != 2176} {
+    std_fail whole-capture "FAILED — $spawned spawn lines in the capture, want 2176 (a fork that failed prints none)"
+}
+puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (25 checks; a guard page's kill named by its pid, `thread::scope` lent a frame's local across one fork and two, a join answered a thread that a panic, a guard page and a kill note each ended, and a program's exit ended its threads), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them, and a note with SP forged into the heap or rodata was refused by the kernel's stack check while a note on a real stack was answered (13 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), std::os::fd and std::os::r9 named the kernel's descriptors and changed its name space, forked and waited, and a Rust 9P server was posted, mounted on /mnt and read and written through std::fs, 64 KiB each way (29 checks; three kernel findings pinned as the kernel has them), Rust factotum mounted from rc and /srv, masked ctl secrets, served pass and p9any v1/v2 + p9sk1 over loopback TCP authsrv, disabled wrong keys, refused tampered tickets, fell back to mkserverticket, enforced DMEXCL, loaded a -g prompted key, and minted a #¤/caphash capability accepted once by #¤/capuse (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+}
