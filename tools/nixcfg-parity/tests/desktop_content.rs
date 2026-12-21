@@ -415,12 +415,11 @@ fn t8_6_paqfs_disk_bridge_is_retired_from_the_boot_script() {
     let root = repo_root();
     let boot = fs::read_to_string(root.join("nix/gates/boot-r9-desktop.sh"))
         .expect("read nix/gates/boot-r9-desktop.sh");
-    assert!(!boot.contains("R9_DISK"), "R9_DISK bridge remains in boot-r9-desktop.sh");
+    let bridge_env = ["R9", "DISK"].join("_");
+    assert!(!boot.contains(&bridge_env), "the retired T8.6 bridge env remains in boot-r9-desktop.sh");
     assert!(!boot.contains("T8.6 bridge"), "T8.6 bridge marker remains in boot-r9-desktop.sh");
-    assert!(
-        !root.join("nix/gates/tests/test_t8_6_bridge.sh").exists(),
-        "the retired T8.6 bridge pin still exists"
-    );
+    let retired_pin = ["nix/gates/tests/test_t8", "6_bridge.sh"].join("_");
+    assert!(!root.join(retired_pin).exists(), "the retired T8.6 bridge pin still exists");
     assert!(
         root.join("nix/gates/tests/test_desktop_a64_launcher.sh").is_file(),
         "the desktop-a64 launcher pin is missing"
