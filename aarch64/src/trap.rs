@@ -54,6 +54,7 @@ pub fn init() {
 /// this immediately after init() on raspi — the point where the combined
 /// trap::init always unmasked — while virt defers it until its GIC, timer and
 /// UART RX handlers are armed.
+#[allow(dead_code)]
 #[cfg(not(all(platform = "virt", dev_exec)))]
 pub fn unmask_irq() {
     #[cfg(not(test))]

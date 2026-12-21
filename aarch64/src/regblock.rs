@@ -18,6 +18,7 @@ pub struct RegBlock {
     range: VirtRange,
 }
 
+#[allow(dead_code)]
 impl RegBlock {
     /// Wrap a mapped register range (deviceutil's product).
     pub fn new(range: VirtRange) -> RegBlock {

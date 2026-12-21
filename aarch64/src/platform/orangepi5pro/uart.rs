@@ -173,9 +173,10 @@ pub fn rx_irq_cons_buffer() {
         let mut buf = CONS_RX.lock(&node);
         let uart = Uart16550::new(mmio, uart_config());
         uart.handle_irq(|b| {
-            let next = (buf.head + 1) % CONS_RX_CAP;
+            let head = buf.head;
+            let next = (head + 1) % CONS_RX_CAP;
             if next != buf.tail {
-                buf.data[buf.head] = b;
+                buf.data[head] = b;
                 buf.head = next;
             } else {
                 buf.overruns += 1;

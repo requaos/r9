@@ -343,7 +343,6 @@ pub extern "C" fn main9(dtb_va: usize) {
         }
     };
     // Consumed only by the dev_exec exec orchestration below.
-    #[cfg(not(dev_exec))]
     let _ = initrd_img;
 
     print_stacks();
@@ -929,6 +928,7 @@ fn exec_bootstrap(
     // before userland: pid 1 has never run when it fires.  IRQs stay
     // masked through this — wait_cpu_online's spin budget is wall-clock
     // (CNTPCT), built for the masked dev_exec tail.
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     start_secondaries_and_self_check(dt);
     // SAFETY: frame_ptr names the seeded forkret frame on the proc's
     // kstack (exec_into's construction); this CPU's cur_kstack/cur_frame
