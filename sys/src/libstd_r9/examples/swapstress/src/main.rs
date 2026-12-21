@@ -318,14 +318,41 @@ fn dec_u64(mut value: u64, out: &mut [u8]) -> usize {
     n
 }
 
-/// Attach `#S/sdF0/data` as the authenticated Tier-2 tier through
-/// `#c/swap`'s decimal-fd write.  The disk is bound by the `sd` config.
-fn attach_tier2(out: &mut Out) -> bool {
-    let devfd = raw::open(b"#S/sdF0/data\0", ORDWR);
+/// Copy argv[index] into `buf` with a trailing NUL, returning its byte length
+/// excluding the NUL (or `None` if absent, empty, or too long).
+fn arg_cstr(argv: *const *const u8, index: usize, buf: &mut [u8]) -> Option<usize> {
+    if argv.is_null() || buf.len() < 2 {
+        return None;
+    }
+    let ptr = unsafe { *argv.add(index) };
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0;
+    while len + 1 < buf.len() {
+        let b = unsafe { *ptr.add(len) };
+        if b == 0 {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    if len == 0 || unsafe { *ptr.add(len) } != 0 {
+        return None;
+    }
+    buf[len] = 0;
+    Some(len)
+}
+
+/// Attach `dev_cstr` (NUL-terminated, default `#S/sdF0/data`) as the
+/// authenticated Tier-2 tier through `#c/swap`'s decimal-fd write.
+fn attach_tier2(out: &mut Out, dev_cstr: &[u8]) -> bool {
+    let dev_name = core::str::from_utf8(&dev_cstr[..dev_cstr.len().saturating_sub(1)]).unwrap_or("?");
+    let devfd = raw::open(dev_cstr, ORDWR);
     let mut why = [0u8; raw::ERRMAX];
     if devfd < 0 {
         let said = errstr(&mut why);
-        let _ = write!(out, "swapstress: tier2: open #S/sdF0/data failed: {said}\n");
+        let _ = write!(out, "swapstress: tier2: open {dev_name} failed: {said}\n");
         return false;
     }
     let swapfd = raw::open(b"#c/swap\0", OWRITE);
@@ -346,7 +373,7 @@ fn attach_tier2(out: &mut Out) -> bool {
         let _ = write!(out, "swapstress: tier2: #c/swap attach failed: {said}\n");
         return false;
     }
-    let _ = write!(out, "swapstress: tier2 attached #S/sdF0/data as fd {devfd}\n");
+    let _ = write!(out, "swapstress: tier2 attached {dev_name} as fd {devfd}\n");
     true
 }
 
@@ -491,11 +518,26 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
         parse_first_u64(&status_buf[..n]).filter(|&b| b > 0).unwrap_or(4096 * PAGE as u64);
     let managed_frames = (total_mem_bytes / PAGE as u64).max(1024) as usize;
 
-    // Optional `swapstress tier2`: attach the raw disk the gate bound and
-    // run the ordinary workload against the authenticated tier.
+    // Optional `swapstress tier2 [<dev>]`: attach the raw disk the gate bound
+    // (default `#S/sdF0/data`) and run the ordinary workload against Tier 2.
     let tier2 = argc > 1 && arg_is(argv, 1, b"tier2");
-    if tier2 && !attach_tier2(&mut out) {
-        raw::exits(b"swapstress: tier2 attach failed");
+    if tier2 {
+        let mut dev_buf = [0u8; 128];
+        let dev_cstr: &[u8] = if argc > 2 {
+            match arg_cstr(argv, 2, &mut dev_buf) {
+                Some(len) => &dev_buf[..len + 1],
+                None => {
+                    let _ = write!(out, "swapstress: tier2: bad device argument\n");
+                    out.flush();
+                    raw::exits(b"swapstress: tier2 bad device");
+                }
+            }
+        } else {
+            b"#S/sdF0/data\0"
+        };
+        if !attach_tier2(&mut out, dev_cstr) {
+            raw::exits(b"swapstress: tier2 attach failed");
+        }
     }
     out.flush();
 
