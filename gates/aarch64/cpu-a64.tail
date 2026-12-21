@@ -1,0 +1,73 @@
+# gates/aarch64/cpu-a64.tail — the cpu-r9 series' tail (LB-4 Step 6).
+#
+# The prelude does the boot stages (banner, fossil root, version, the
+# activation's ready line).  The retired cpu fixture cpurc is staged at
+# /rc/bin/cpurc-fixture and run as the node's post-boot hook, so its seven
+# markers arrive in emission order before ready; tail_activation stages
+# them, then tail_main takes init's own rc round after the launch-base
+# cpurc returns.  tail_capture is the retired driver's whole-capture
+# post-passes: zero cpurc: FAIL, zero panic, the re-keyed bootconf line
+# (the launch base's bootstrap boot string) present and between the banner
+# and the Fossil root mount, each of the seven markers exactly once, no
+# 'hooks not registered' and no 'unknown device'.  The old boot stage
+# `paqfs...` is the prelude's Fossil-root stage (fossil... present,
+# paqfs... fails the boot).
+
+fail_on {panic}
+fail_on {pushword but no argv}
+fail_on {cpurc: FAIL}
+
+proc tail_activation {boot} {
+	stage cpurc-ran {cpurc: RAN}
+	stage shebang {SHEBANG-OK}
+	stage stat {STAT-OK}
+	stage cap {CAP-OK}
+	stage remove {REMOVE-OK}
+	stage ssl {SSL-OK}
+	stage cpurc-done {cpurc: DONE}
+}
+
+proc tail_main {boot} {
+	stage init-rc {init: starting /bin/rc}
+	stage prompt {% }
+}
+
+proc tail_capture {whole boot} {
+	global plan
+	if {[string first "cpurc: FAIL" $whole] >= 0} {
+		fail whole-capture "no-cpurc-fail FAILED — a 'cpurc: FAIL' line is present in the capture"
+	}
+	puts stderr "cpu-r9: stage ok — no-cpurc-fail"
+	if {[regexp {panic|Unhandled interrupt} $whole]} {
+		fail whole-capture "no-panic FAILED — a panic marker is present in the capture"
+	}
+	puts stderr "cpu-r9: stage ok — no-panic"
+	set bootconf_line "devenv: bootconf $plan(bootString)"
+	if {[string first $bootconf_line $whole] < 0} {
+		fail whole-capture "bootconf-present FAILED — no '$bootconf_line' line in the capture"
+	}
+	puts stderr "cpu-r9: stage ok — bootconf-present"
+	set at_bc [string first $bootconf_line $whole]
+	set at_banner [string first "r9 from the Internet" $whole]
+	set at_root [string first "fossil..." $whole]
+	if {$at_banner < 0 || at_root < 0 || $at_bc < $at_banner || $at_bc > $at_root} {
+		fail whole-capture "bootconf-order FAILED — the bootconf line is not between the banner and the Fossil root mount"
+	}
+	puts stderr "cpu-r9: stage ok — bootconf-order"
+	foreach m {{cpurc: RAN} SHEBANG-OK STAT-OK CAP-OK REMOVE-OK SSL-OK {cpurc: DONE}} {
+		set n [regexp -all -- $m $whole]
+		if {$n != 1} {
+			fail whole-capture "marker-once FAILED — '$m' appears $n times in the capture (want exactly 1)"
+		}
+	}
+	puts stderr "cpu-r9: stage ok — marker-once (each of the seven markers exactly once)"
+	if {[string first "hooks not registered" $whole] >= 0} {
+		fail whole-capture "user-hooks-registered FAILED — a 'hooks not registered' line is present in the capture"
+	}
+	puts stderr "cpu-r9: stage ok — user-hooks-registered"
+	if {[string first "unknown device" $whole] >= 0} {
+		fail whole-capture "no-unknown-device FAILED — an 'unknown device' line is present in the capture"
+	}
+	puts stderr "cpu-r9: stage ok — no-unknown-device"
+	puts stderr "cpu-r9: ALL STAGES PASS — banner, bootconf, fossil root, cpurc-ran, shebang, stat, cap, remove, ssl, cpurc-done, init-rc, prompt, no-cpurc-fail, no-panic, bootconf-present, bootconf-order, marker-once, user-hooks-registered, no-unknown-device"
+}

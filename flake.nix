@@ -1249,12 +1249,7 @@ EARLY
           # no lima.
           # LB-4 Step 2: the aarch64 composed net smoke on the launch base.
           boot-r9-net-smoke = mkVmApp "boot-r9-net-smoke" "net-smoke-a64.nix";
-          boot-r9-cpu = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-cpu" ./nix/gates/cpu-r9.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-cpu}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-cpu";
-          };
+          boot-r9-cpu = mkVmApp "boot-r9-cpu" "cpu-a64.nix";
           # 05-21 (SMP-08/SMP-09/MEM-15/D-24/D-27): the packaged aarch64
           # two-CPU stress and small-memory pressure gates (drivers and
           # wrappers authored by Plan 05-27).  Same supply contract as the
