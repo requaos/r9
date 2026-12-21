@@ -1,5 +1,5 @@
 % /bin/ventitest mount 64
-ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: device #S/sdF1/data: 329853488332800 bytes
 ventitest: a device read past its end is refused ok
 ventitest: trim is unsupported (no DISCARD was negotiated) ok
 ventitest: format: 4955731456 blocks of 64 KiB, arena shift 24 ok
@@ -19,7 +19,7 @@ ventitest: the user root is set and read back ok
 ventitest: elapsed mount 3
 ventitest: PASS mount
 % /bin/ventitest scale 64
-ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: device #S/sdF1/data: 329853488332800 bytes
 ventitest: block_count = 4955731456 (store 329853488332800 bytes)
 ventitest: the block count is past u32::MAX ok
 ventitest: the file is 1103807643648 bytes (1103807643648 = 1 TiB + 4 GiB + 1 MiB)
@@ -37,11 +37,11 @@ ventitest: /big is gone ok
 ventitest: elapsed scale 320835
 ventitest: PASS scale
 % /bin/ventitest names 64
-ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: device #S/sdF1/data: 329853488332800 bytes
 ventitest: elapsed names 7
 ventitest: PASS names
 % /bin/ventitest dirs 64
-ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: device #S/sdF1/data: 329853488332800 bytes
 ventitest: elapsed dirs 22469
 ventitest: PASS dirs
 GATE-PASS venti-scale

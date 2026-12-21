@@ -1640,23 +1640,62 @@ EARLY
           # LB-4 Step 4: high-frames and BAR4-above-4-GiB venue over sd-x64-node.nix
           # (8G guest, palloc_high_first=1, blkbar=0x300000000, all 3 disks above 4 GiB).
           boot-r9-sd-high-frames-x64 = mkVmApp "boot-r9-sd-high-frames-x64" "sd-high-frames-x64.nix";
-          # Plan 13-09 (STOR-09/11/12): the live 300 TiB Venti/Fossil
-          # gate — one boot over a 300 TiB raw sparse image at
-          # virtio-blk slot 3, /bin/ventitest's four legs typed at rc
-          # (mount 64, scale 64, names 64, dirs 64), every PASS pinned,
-          # QEMU killed and the image removed on pass.  The chain image
-          # stages /amd64/bin/ventitest and /lib/THIRD_PARTY_LICENSES.md
-          # (13-08); the app supplies coreutils' truncate and expect.
-          # MANUAL ONLY by the owner's word of 2026-12-12: the owner has
-          # no hardware that backs a 300 TiB image and CI must stay fast
-          # and cheap, so no CI job runs it and the 1 TiB read-back is
-          # not run there.  R9_VENTI_IMG names a pre-made image.
+          # LB-4 Step 4 (STOR-09/11/12): the manual 300 TiB Venti/Fossil scale
+          # gate on the launch base — Fossil root at slot 3 (#S/sdF0), 300 TiB
+          # sparse Venti store at slot 4 (#S/sdF1), sized against LB-3 Task 6
+          # measurements (512M RAM, 600 s boot timeout).  MANUAL ONLY (D-35):
+          # no CI job runs it; R9_VENTI_IMG names a pre-made 300 TiB raw image,
+          # and R9_VENTI_CHECK_CAPTURE runs the capture pins over a file.
           boot-r9-venti-scale-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-venti-scale-x64" ./nix/gates/venti-scale-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-venti-scale-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-venti-scale-x64";
+              runtimeInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.jq ];
+              text = ''
+                err() { echo "error: $*" >&2; exit 1; }
+                check_capture() {
+                  local log=$1
+                  [ -f "$log" ] || err "capture $log missing"
+                  if grep -q 'ventitest: FAIL' "$log"; then
+                    err "$log carries a ventitest: FAIL line"
+                  fi
+                  local passes
+                  passes=$(grep -cE 'ventitest: PASS (mount|scale|names|dirs)' "$log" || true)
+                  [ "$passes" -eq 4 ] || err "$log has $passes of the four ventitest: PASS lines"
+                  local leg
+                  for leg in mount scale names dirs; do
+                    grep -q "ventitest: PASS $leg" "$log" || err "$log is missing ventitest: PASS $leg"
+                    grep -qE "ventitest: elapsed $leg [0-9]+" "$log" || err "$log is missing the elapsed $leg line"
+                  done
+                  grep -Fq 'ventitest: device #S/sdF1/data: 329853488332800 bytes' "$log" ||
+                    err "$log does not show the guest's 300 TiB device (#S/sdF1/data)"
+                  grep -qE 'ventitest: venti: index [0-9]+: heads [0-9]+ \(' "$log" ||
+                    err "$log is missing the mount report's venti: index line"
+                  grep -Fq 'ventitest: gc: presence 2097152 per arena' "$log" ||
+                    err "$log is missing the mount report's gc: presence line"
+                  grep -Fq 'ventitest: read 16842768 chunks back (524288 written bytes and 1103807119360 zero bytes compared) ok' "$log" ||
+                    err "$log does not carry the full 1 TiB read-back (16,842,768 chunks, 524,288 written and 1,103,807,119,360 zero bytes)"
+                  grep -Fq 'GATE-PASS venti-scale' "$log" ||
+                    err "$log is missing GATE-PASS venti-scale"
+                  echo "== capture ok: four legs, the 300 TiB device (#S/sdF1/data), the mount report and the full 1 TiB read-back"
+                }
+                if [ -n "''${R9_VENTI_CHECK_CAPTURE:-}" ]; then
+                  check_capture "$R9_VENTI_CHECK_CAPTURE"
+                  echo "GATE-PASS venti-scale (capture check)"
+                  exit 0
+                fi
+                ARGS=()
+                if [ -n "''${R9_VENTI_IMG:-}" ]; then
+                  [ -f "$R9_VENTI_IMG" ] || err "R9_VENTI_IMG=$R9_VENTI_IMG is not a file"
+                  IMG_SIZE=$(stat -c %s "$R9_VENTI_IMG")
+                  [ "$IMG_SIZE" = "329853488332800" ] ||
+                    err "$R9_VENTI_IMG is $IMG_SIZE bytes; the gate needs exactly 329,853,488,332,800 (300 TiB)"
+                  DISK_JSON=$(jq -cn --arg img "$R9_VENTI_IMG" '[{"image":$img,"device":"virtio-blk-pci","inPlace":true}]')
+                  ARGS+=(--set "venue.disks=$DISK_JSON")
+                fi
+                exec ${self.packages.${system}.r9-vm}/bin/r9-vm "''${ARGS[@]}" ${self.outPath}/gates/nix/venti-scale-x64.nix "$@"
+              '';
+            }}/bin/boot-r9-venti-scale-x64";
           };
           # Phase 9 (STD-01, STD-K05): the std gate — a program written with
           # ordinary std runs on r9.  The chain image carries it as an

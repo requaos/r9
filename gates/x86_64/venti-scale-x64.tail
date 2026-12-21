@@ -1,0 +1,148 @@
+# gates/x86_64/venti-scale-x64.tail — driver tail for boot-r9-venti-scale-x64 (STOR-09/11/12, LB-4 Step 4).
+# Boot timeout (stageTimeout = 600) covers LB-3 Task 6 TCG boot-to-ready (31-36.4 s std-suite, 67-122 s fossil-root).
+# Per-leg timeouts follow 13-08/13-09 measurements: mount 3 ms -> 120 s, scale 320.8 s -> 5000 s, names 7 ms -> 300 s, dirs 22.5 s -> 600 s.
+
+set T_MOUNT 120
+set T_SCALE 5000
+set T_NAMES 300
+set T_DIRS 600
+
+fail_on {ventitest: FAIL}
+
+proc venti_fail {name why} {
+    puts stderr "venti-scale-x64: FAIL ($name) — $why"
+    fail $name $why
+}
+
+proc venti_stage {name re} {
+    global timeout
+    expect {
+        -re $re { puts stderr "venti-scale-x64: stage ok — $name" }
+        -re {ventitest: block_count = [0-9]+ \(store [0-9]+ bytes\)} {
+            venti_fail $name "the block count is not 4,955,731,456 over the 300 TiB store (the capture has the line)"
+        }
+        -re {ventitest: read [0-9]+ chunks back[^\r\n]*} {
+            venti_fail $name "the read-back is not the full 1 TiB (the capture has the line)"
+        }
+        -re {ventitest: FAIL[^\r\n]*} {
+            set timeout 5
+            expect -re {ventitest: (PASS|FAIL)\r?} {}
+            venti_fail $name "the program failed (its FAIL lines are in the capture)"
+        }
+        -re [bad] {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            venti_fail $name "kernel panic/fault"
+        }
+        -re {ventitest panicked|ventitest failed} {
+            venti_fail $name "the program died"
+        }
+        -re {namec: [^\r\n]*|/bin/ventitest:[^\r\n]*(not found|does not exist)} {
+            venti_fail $name "the shell refused the program (its words are in the capture)"
+        }
+        -re {ventitest: PASS [a-z]+} {
+            venti_fail $name "a PASS line this stage did not expect (the capture has it)"
+        }
+        eof     { venti_fail $name "qemu exited early" }
+        timeout { venti_fail $name "timed out" }
+    }
+}
+
+proc venti_leg {cmd} {
+    foreach ch [split $cmd ""] {
+        send -- $ch
+        after 15
+    }
+    send -- "\r"
+}
+
+proc tail_main {boot} {
+    global timeout T_MOUNT T_SCALE T_NAMES T_DIRS
+    match_max 1048576
+
+    fresh_prompt prompt
+    venti_stage prompt {% }
+
+    venti_leg "VENTITEST_DEVICE='#S/sdF1/data'"
+    venti_stage env-prompt {% }
+
+    set timeout $T_MOUNT
+    venti_leg "/bin/ventitest mount 64"
+    venti_stage mount-device {ventitest: device #S/sdF1/data: 329853488332800 bytes}
+    venti_stage mount-format {ventitest: format: 4955731456 blocks of 64 KiB, arena shift 24 ok}
+    venti_stage mount-index {ventitest: venti: index [0-9]+: heads [0-9]+ \([0-9]+ two-byte heads; floor [0-9]+\), pool [0-9]+ \([0-9]+ banks, [0-9]+ entries; store wants 4955731456\)}
+    venti_stage mount-presence {ventitest: gc: presence 2097152 per arena \(16777216 blocks; one arena at a time\)}
+    venti_stage mount-elapsed {ventitest: elapsed mount [0-9]+}
+    venti_stage mount-pass {ventitest: PASS mount}
+    venti_stage prompt-after-mount {% }
+
+    set timeout $T_SCALE
+    venti_leg "/bin/ventitest scale 64"
+    venti_stage scale-blocks {ventitest: block_count = 4955731456 \(store 329853488332800 bytes\)}
+    venti_stage scale-file {ventitest: the file is 1103807643648 bytes \(1103807643648 = 1 TiB \+ 4 GiB \+ 1 MiB\)}
+    venti_stage scale-read {ventitest: read 16842768 chunks back \(524288 written bytes and 1103807119360 zero bytes compared\) ok}
+    venti_stage scale-elapsed {ventitest: elapsed scale [0-9]+}
+    venti_stage scale-pass {ventitest: PASS scale}
+    venti_stage prompt-after-scale {% }
+
+    set timeout $T_NAMES
+    venti_leg "/bin/ventitest names 64"
+    venti_stage names-elapsed {ventitest: elapsed names [0-9]+}
+    venti_stage names-pass {ventitest: PASS names}
+    venti_stage prompt-after-names {% }
+
+    set timeout $T_DIRS
+    venti_leg "/bin/ventitest dirs 64"
+    venti_stage dirs-elapsed {ventitest: elapsed dirs [0-9]+}
+    venti_stage dirs-pass {ventitest: PASS dirs}
+}
+
+proc tail_capture {whole boot} {
+    foreach line [split $whole "\n"] {
+        set line [string trim $line]
+        if {[string match "ventitest: *" $line]} {
+            puts stderr "venti-scale-x64: reading — $line"
+        }
+    }
+
+    if {[string first "ventitest: FAIL" $whole] >= 0} {
+        venti_fail "whole-capture" "capture carries a ventitest: FAIL line"
+    }
+
+    set passes [regexp -all -inline {ventitest: PASS (?:mount|scale|names|dirs)} $whole]
+    if {[llength $passes] != 4} {
+        venti_fail "whole-capture" "capture has [llength $passes] of the four ventitest: PASS lines"
+    }
+    foreach leg_name {mount scale names dirs} {
+        if {[string first "ventitest: PASS $leg_name" $whole] < 0} {
+            venti_fail "whole-capture" "capture is missing ventitest: PASS $leg_name"
+        }
+        if {![regexp -- "ventitest: elapsed $leg_name \[0-9\]+" $whole]} {
+            venti_fail "whole-capture" "capture is missing the elapsed $leg_name line"
+        }
+    }
+
+    if {[string first "ventitest: device #S/sdF1/data: 329853488332800 bytes" $whole] < 0} {
+        venti_fail "whole-capture" "capture does not show the guest's 300 TiB device (#S/sdF1/data)"
+    }
+    if {[string first "ventitest: format: 4955731456 blocks of 64 KiB, arena shift 24 ok" $whole] < 0} {
+        venti_fail "whole-capture" "capture is missing the 300 TiB format line"
+    }
+    if {![regexp -- {ventitest: venti: index [0-9]+: heads [0-9]+ \([0-9]+ two-byte heads; floor [0-9]+\), pool [0-9]+ \([0-9]+ banks, [0-9]+ entries; store wants 4955731456\)} $whole]} {
+        venti_fail "whole-capture" "capture is missing the mount report's venti: index line"
+    }
+    if {[string first "ventitest: gc: presence 2097152 per arena (16777216 blocks; one arena at a time)" $whole] < 0} {
+        venti_fail "whole-capture" "capture is missing the mount report's gc: presence line"
+    }
+    if {[string first "ventitest: block_count = 4955731456 (store 329853488332800 bytes)" $whole] < 0} {
+        venti_fail "whole-capture" "capture is missing the 300 TiB block_count line"
+    }
+    if {[string first "ventitest: the file is 1103807643648 bytes (1103807643648 = 1 TiB + 4 GiB + 1 MiB)" $whole] < 0} {
+        venti_fail "whole-capture" "capture is missing the 1 TiB + 4 GiB + 1 MiB file size line"
+    }
+    if {[string first "ventitest: read 16842768 chunks back (524288 written bytes and 1103807119360 zero bytes compared) ok" $whole] < 0} {
+        venti_fail "whole-capture" "capture does not carry the full 1 TiB read-back (16,842,768 chunks, 524,288 written and 1,103,807,119,360 zero bytes)"
+    }
+
+    puts stderr "venti-scale-x64: ALL STAGES PASS — one boot, four legs (mount, scale, names, dirs), the 300 TiB image (#S/sdF1/data), the exact 1 TiB read-back"
+}
