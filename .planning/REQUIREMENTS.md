@@ -249,7 +249,7 @@ The owner's scale target for storage (set 2026-11-27, recorded here 2026-11-28).
 - [x] **SELF-03**: APEX (Harvey-OS/apex, MIT, musl-based, no `mmap`) is vendored at `vendor/apex/` with syscall stubs generated from `sys/src/libc/9syscall/sys.h` (`36370f26` vendored runtime + `39b8adf1` live APEX gate; IG-D06)
 - [x] **SELF-04**: Modern C++/LLVM tooling builds via Clang against `vendor/apex/` and runs on r9 (IG-D06, IG-T01) — native aarch64/x86_64 clang/clang++ + `libLLVM*.a` (`dcdeaea7`/`4fa01487`), live C11 + C++17 STL gate 2x GREEN (`5c392841`), dual-backend `rustc_codegen_llvm` + live `-O3` gate 2x GREEN (`e3ae1718`/`b0c6832b`), R9PKG01 `pkgs.clang`/`pkgs.rustc-llvm` indexes verified
 - [x] **SELF-05**: Harvey's `6c`/`6a`/`6l` and classic APE run on r9 as carried bootstrap and compatibility binaries and still build native Plan 9 C software; they are not rewritten in Rust, and the two C runtimes are never mixed in one binary (`600d6d0c` SELF-05 gate + license audit, vendored under `sys/bootstrap/` in `e96f4be2`; IG-D06; amended 2026-11-25 by the v3.0 compendium section 7)
-- [ ] **SELF-06**: r9 compiles its own kernel and userland on r9, and the result boots to rio (IG section 8 gate) — persistent Fossil+Venti image + Stage-1/2 gates landed (`211733a0`, `11d4945c`, `a7506264`); live self-compile and Stage-2 rustc bootstrap blocked by kernel framestore `DataAbortSameEl` / sharedseg-rfork `EntryIsNotTable` faults (owner-authorized kernel fix required)
+- [x] **SELF-06**: r9 compiles its own kernel and userland on r9, and the result boots to rio (IG section 8 gate) — persistent Fossil+Venti image + `r9-builds-r9-a64.sh` 2x GREEN (`R9-BUILDS-R9-PASS`, all boot1/boot2 and rio checks; `01035c23`/`2d9ca340`); Stage-1 builds Stage-2 rustc on r9 and `rustc-bootstrap-a64.sh` 2x GREEN (`RUSTC-BOOTSTRAP-PASS`, 326,988,944-byte Stage-2 ELF, rhello + kernel + Stage-1==Stage-2 reproducibility; `2eb5ecfc`); kernel fixes `291b682a`/`a49fdbba`/`c84a76ce`/`76da8863`/`e6d301e8`; x86_64 gates 7/7 ELF checks + `GATE-VENUE not-linux`
 
 ### Harvey Retirement (Final)
 
@@ -438,7 +438,7 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | SELF-03 | Phase 15 | Complete (`36370f26` `vendor/apex/`, `39b8adf1` live APEX gate) |
 | SELF-04 | Phase 15 | Complete (native clang/clang++ + `rustc_codegen_llvm` live gates `5c392841`/`b0c6832b`; R9PKG01 indexes verified) |
 | SELF-05 | Phase 15 | Complete (`600d6d0c` SELF-05 gate + license audit; `sys/bootstrap/` vendored in `e96f4be2`) |
-| SELF-06 | Phase 15 | Blocked (persistent Fossil image + gates `211733a0`/`11d4945c`/`a7506264`; kernel framestore/sharedseg-rfork faults prevent live self-compile/Stage-2 rustc; owner kernel-fix approval required) |
+| SELF-06 | Phase 15 | Complete (`r9-builds-r9-a64` 2x GREEN `01035c23`/`2d9ca340`; Stage-2 rustc bootstrap 2x GREEN `2eb5ecfc`; kernel fixes `291b682a`/`a49fdbba`/`c84a76ce`/`76da8863`/`e6d301e8`; x64 ELF + venue gates) |
 | RETIRE-01 | Phase 16 | Complete (`tools/retire-check --strict` 5/5 PASS) |
 | RETIRE-02 | Phase 16 | Complete (`5ec783d0`, `e96f4be2`, `tools/retire-check --strict` 5/5 PASS) |
 | RETIRE-03 | Phase 16 | Complete for carried bootstrap & APEX without Harvey (`db9bb523`, `5b2de77e`, `retire-check --strict` 5/5 PASS; native `rustc`/`rust-lld`/Clang self-hosting tracked under `SELF-01/02/04/06`) |
