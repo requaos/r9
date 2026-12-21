@@ -65,6 +65,14 @@ pub const TAP_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
 /// witness-map equality and the full capture loop) stay untouched.
 pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &["boot-r9-smoke-x64"];
 
+/// Full-tier aarch64 apps whose `nix/gates/<dir>.sh` scripts were retired
+/// with the `r9-vm` move; their out-dir entries stay.
+pub const FULL_APPS_AARCH64_NO_SCRIPT: &[&str] = &[
+    "boot-r9-smoke",
+    "boot-r9-net-smoke",
+    "boot-r9-smp-stress",
+];
+
 pub const FULL_APP_OUT_DIRS_AARCH64: &[(&str, &str)] = &[
     ("boot-r9-smoke", "smoke-r9"),
     ("boot-r9-net-smoke", "smoke-r9-net"),
@@ -399,7 +407,12 @@ mod tests {
                     if arch == Arch::X86_64 { "x86_64" } else { "aarch64" }
                 );
                 let dir = app_out_dir(arch, app);
-                if arch == Arch::X86_64 && FULL_APPS_X86_64_NO_SCRIPT.contains(&app) {
+                let no_script = match arch {
+                    Arch::X86_64 => FULL_APPS_X86_64_NO_SCRIPT,
+                    Arch::Aarch64 => FULL_APPS_AARCH64_NO_SCRIPT,
+                    Arch::Riscv64 => &[],
+                };
+                if no_script.contains(&app) {
                     // LB-4 Step 1: the app runs through r9-vm and its
                     // R9_GATE_OUT default lives in the flake app; only the
                     // script assertions are exempt — the map entry stays.
