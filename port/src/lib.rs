@@ -187,6 +187,14 @@ pub mod k1_emac;
 pub mod k1_soc;
 #[forbid(unsafe_code)]
 pub mod plic;
+#[forbid(unsafe_code)]
+pub mod ap6256_bt_wpa;
+#[forbid(unsafe_code)]
+pub mod brcmfmac;
+#[forbid(unsafe_code)]
+pub mod dw_mshc;
+#[forbid(unsafe_code)]
+pub mod sdhci;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -245,6 +253,14 @@ mod k1_emac_tests;
 mod k1_soc_tests;
 #[cfg(test)]
 mod plic_tests;
+#[cfg(test)]
+mod ap6256_bt_wpa_tests;
+#[cfg(test)]
+mod brcmfmac_tests;
+#[cfg(test)]
+mod dw_mshc_tests;
+#[cfg(test)]
+mod sdhci_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
