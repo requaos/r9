@@ -82,6 +82,28 @@ const MAX_INPUT_DEVICES: usize = 2;
 /// INTA, the pin the standard boot's NIC raises.
 const INTA: u8 = 1;
 
+/// PCI class code bytes for NVMe Express: class 01h (mass storage),
+/// subclass 08h (non-volatile memory), programming interface 02h (NVMe).
+const PCI_CLASS_STORAGE: u32 = 0x01;
+const PCI_CLASS_STORAGE_NVME: u32 = 0x08;
+const PCI_PROGIF_NVME: u32 = 0x02;
+
+/// Whether a function's config dword at 0x08 (revision in bits 7:0,
+/// programming interface 15:8, subclass 23:16, base class 31:24) is an
+/// NVMe Express controller.  Pure: pinned beside the walk.
+fn is_nvme_class(class_rev: u32) -> bool {
+    (class_rev >> 24) & 0xff == PCI_CLASS_STORAGE
+        && (class_rev >> 16) & 0xff == PCI_CLASS_STORAGE_NVME
+        && (class_rev >> 8) & 0xff == PCI_PROGIF_NVME
+}
+
+/// Whether a PCI BAR's low dword names a 64-bit memory BAR (bit 0 clear,
+/// type bits 2:1 == 0b10).  Pure: pinned beside the BAR sizing.
+#[cfg(any(test, dev_sd))]
+fn bar_is_64(bar_low: u32) -> bool {
+    bar_low & 0x1 == 0 && (bar_low >> 1) & 0x3 == 0x2
+}
+
 /// Whether a virtio function at `device` is a disk this kernel binds
 /// (`cfg(dev_sd)` decides whether it then does).  Pure: pinned beside
 /// the walk.
@@ -185,9 +207,29 @@ pub struct VirtioBlkDiscovery {
     pub flags: u32,
 }
 
+/// What the walk learned of one NVMe Express controller (class 01:08:02).
+#[cfg(dev_sd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvmeDiscovery {
+    /// The slot the controller occupies on bus 0 (function 0).
+    pub dev: u32,
+    pub vendor: u32,
+    pub device: u32,
+    pub rev: u8,
+    /// The decoded INTA route from the DTB's interrupt-map: GIC SPI number
+    /// and its flags cell.  The polling driver records the route but does
+    /// not arm the line.
+    pub spi: u32,
+    pub flags: u32,
+}
+
 /// The disks this kernel binds — `#S`'s unit slots, in the walk's order.
 #[cfg(any(test, dev_sd))]
 pub const MAX_BLK_DEVICES: usize = port::devsd::MAX_UNITS;
+
+/// The most NVMe controllers this kernel records (bounded by `#S`'s units).
+#[cfg(any(test, dev_sd))]
+pub const MAX_NVME_DEVICES: usize = port::devsd::MAX_UNITS;
 
 /// One bus's ECAM span: (bus<<20) | (dev<<15) | (fn<<12) | reg.
 const BUS_SPAN: u64 = 1 << 20;
@@ -275,6 +317,8 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
     let mut found: Option<(u32, u8)> = None;
     #[cfg(dev_sd)]
     let mut blk: [Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES] = [None; MAX_BLK_DEVICES];
+    #[cfg(dev_sd)]
+    let mut nvme: [Option<NvmeDiscovery>; MAX_NVME_DEVICES] = [None; MAX_NVME_DEVICES];
     #[cfg(dev_gpu)]
     let mut gpu: Option<VirtioGpuDiscovery> = None;
     #[cfg(dev_vport)]
@@ -290,7 +334,35 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
         if vendor == 0xffff {
             continue;
         }
-        let rev = (read_reg(&ecam, cfg_off + 0x08) & 0xff) as u8;
+        let class_rev = read_reg(&ecam, cfg_off + 0x08);
+        let rev = (class_rev & 0xff) as u8;
+        if is_nvme_class(class_rev) {
+            println!(
+                "pci: nvme {vendor:04x}:{device:04x} at 00:{dev:02x}.0 class 01:08:02 rev {rev:02x}"
+            );
+            let Some((spi, flags)) = decode_inta(dt, node, dev) else {
+                println!("pci: nvme at 00:{dev:02x}.0 is not bound without its interrupt route");
+                continue;
+            };
+            #[cfg(dev_sd)]
+            {
+                let d = NvmeDiscovery { dev, vendor, device, rev, spi, flags };
+                match nvme.iter_mut().find(|slot| slot.is_none()) {
+                    Some(slot) => *slot = Some(d),
+                    None => println!(
+                        "pci: nvme at 00:{dev:02x}.0 is past the {MAX_NVME_DEVICES} controllers this kernel binds — skipped"
+                    ),
+                }
+            }
+            #[cfg(not(dev_sd))]
+            {
+                let _ = (spi, flags);
+                println!(
+                    "pci: nvme at 00:{dev:02x}.0 is not bound: this kernel's profile declares no `sd` device"
+                );
+            }
+            continue;
+        }
         if vendor != VIRTIO_VENDOR {
             continue;
         }
@@ -481,6 +553,10 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
     if blk.iter().all(Option::is_none) {
         println!("pci: no virtio-blk device found");
     }
+    #[cfg(dev_sd)]
+    if nvme.iter().all(Option::is_none) {
+        println!("pci: no nvme device found");
+    }
     // The disks' facts and the ECAM mapping go to their bind before any
     // step below can end the NIC's discovery: a NIC-less machine with
     // disks binds them.
@@ -488,6 +564,12 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<NetDiscovery> {
     #[cfg(dev_sd)]
     unsafe {
         *PCI_BLK_DISCOVERY.get() = Some((blk, ecam.clone()))
+    }
+    // SAFETY: publish-once — discovery runs once in boot context before
+    // the storage bind and IRQ unmask; the cell is never written again.
+    #[cfg(dev_sd)]
+    unsafe {
+        *PCI_NVME_DISCOVERY.get() = Some((nvme, ecam.clone()))
     }
     #[cfg(dev_gpu)]
     if gpu.is_none() {
@@ -582,6 +664,13 @@ static PCI_BLK_DISCOVERY: SyncUnsafeCell<
     Option<([Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES], VirtRange)>,
 > = SyncUnsafeCell::new(None);
 
+/// The NVMe controllers the walk found, in its order, + the same ECAM
+/// mapping — kept for the storage bind path (publish-once, as above).
+#[cfg(dev_sd)]
+static PCI_NVME_DISCOVERY: SyncUnsafeCell<
+    Option<([Option<NvmeDiscovery>; MAX_NVME_DEVICES], VirtRange)>,
+> = SyncUnsafeCell::new(None);
+
 /// The virtio-gpu device the walk found, + the ECAM mapping.
 #[cfg(dev_gpu)]
 static PCI_GPU_DISCOVERY: SyncUnsafeCell<Option<(VirtioGpuDiscovery, VirtRange)>> =
@@ -617,7 +706,7 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_OFF_COMMAND: usize = 0x04;
 /// BARn's config-space dword (BAR0 at 0x10, four bytes apart).
-#[cfg(dev_gpu)]
+#[cfg(any(dev_gpu, dev_sd))]
 const PCI_OFF_BAR0: usize = 0x10;
 #[cfg(any(dev_ether, dev_sd, dev_vport, dev_audio))]
 const PCI_OFF_BAR4: usize = 0x20;
@@ -629,7 +718,7 @@ const PCI_OFF_BAR4: usize = 0x20;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 #[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_COMMAND_MASTER: u16 = 1 << 2;
-#[cfg(any(dev_gpu, dev_vport, dev_audio))]
+#[cfg(any(dev_gpu, dev_vport, dev_audio, dev_sd))]
 const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 
 /// One 4 KiB page per RX buffer (12-byte header + 1514 max frame fits
@@ -1603,6 +1692,9 @@ pub struct BlkFacts {
     pub flush_after_write: bool,
     pub read_only: bool,
     pub discard: bool,
+    /// True when the unit is served by the NVMe backend instead of
+    /// virtio-blk; the shared `#S` ops dispatch on it.
+    pub nvme: bool,
 }
 
 /// The data page's size: the device's one request is eight sectors.
@@ -1635,7 +1727,7 @@ static VIRTIO_BLK: IrqSpinLock<[Option<BlkDisk>; MAX_BLK_DEVICES]> =
 /// read by its two ops.
 #[cfg(dev_sd)]
 static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::new(
-    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false };
+    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false, nvme: false };
         MAX_BLK_DEVICES],
 );
 
@@ -1644,6 +1736,13 @@ static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::
 /// at bind, read lock-free from the trap dispatch thereafter.
 #[cfg(dev_sd)]
 static VIRTIO_BLK_INTIDS: SyncUnsafeCell<[u32; MAX_BLK_DEVICES]> =
+    SyncUnsafeCell::new([0; MAX_BLK_DEVICES]);
+
+/// Each bound NVMe unit's interrupt-map INTID (0 = none), recorded at bind
+/// for the polled driver's evidence surface.  The controller's INTx is
+/// masked at the PCI command register; completions are polled.
+#[cfg(dev_sd)]
+static NVME_INTIDS: SyncUnsafeCell<[u32; MAX_BLK_DEVICES]> =
     SyncUnsafeCell::new([0; MAX_BLK_DEVICES]);
 
 /// Whether `intid` belongs to the bound NIC, a bound disk, or both:
@@ -1730,11 +1829,19 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
         println!("virtio-blk: no discovery — bind skipped");
         return Ok(());
     };
-    if disc.iter().all(Option::is_none) {
+    // SAFETY: as PCI_BLK_DISCOVERY — written once by discover_and_print
+    // before the storage bind in this boot context.
+    let nvme_found = unsafe { &*PCI_NVME_DISCOVERY.get() };
+    let empty_nvme = [None; MAX_NVME_DEVICES];
+    let nvme_disc: &[Option<NvmeDiscovery>; MAX_NVME_DEVICES] = match nvme_found.as_ref() {
+        Some((nvme, _)) => nvme,
+        None => &empty_nvme,
+    };
+    if disc.iter().all(Option::is_none) && nvme_disc.iter().all(Option::is_none) {
         println!("#S: virtio-blk: no disk in discovery — no unit");
         return Ok(());
     }
-    // The window every BAR4 is assigned from: read from the DTB, never a
+    // The window every BAR is assigned from: read from the DTB, never a
     // constant (the NIC's rule).
     let node = dt
         .find_device_type("pci")
@@ -1744,12 +1851,25 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
     let (win_base, win_size) =
         mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
 
-    let mut facts =
-        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false };
-            MAX_BLK_DEVICES];
+    let mut facts = [BlkFacts {
+        sectors: 0,
+        flush_after_write: false,
+        read_only: false,
+        discard: false,
+        nvme: false,
+    }; MAX_BLK_DEVICES];
     let mut intids = [0u32; MAX_BLK_DEVICES];
+    let mut nvme_intids = [0u32; MAX_BLK_DEVICES];
     let mut units = 0usize;
+    let mut virtio_units = 0usize;
     for (n, d) in disc.iter().flatten().enumerate() {
+        if units >= MAX_BLK_DEVICES {
+            println!(
+                "virtio-blk: disk {:04x} at 00:{:02x}.0 is past the {MAX_BLK_DEVICES} units this kernel binds — skipped",
+                d.device, d.dev
+            );
+            continue;
+        }
         match bind_one(ecam, d, n, win_base, win_size) {
             Ok((state, f, intid)) => {
                 {
@@ -1769,6 +1889,7 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
                 facts[units] = f;
                 intids[units] = intid;
                 units += 1;
+                virtio_units += 1;
             }
             Err(msg) => println!(
                 "virtio-blk: disk {:04x} at 00:{:02x}.0: not bound: {msg}",
@@ -1776,13 +1897,57 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
             ),
         }
     }
+    if virtio_units > 0 {
+        println!(
+            "virtio-blk: {virtio_units} {} bound",
+            if virtio_units == 1 { "disk" } else { "disks" }
+        );
+    }
+    let mut nvme_units = 0usize;
+    for (n, d) in nvme_disc.iter().flatten().enumerate() {
+        if units >= MAX_BLK_DEVICES {
+            println!(
+                "nvme: controller {:04x}:{:04x} at 00:{:02x}.0 is past the {MAX_BLK_DEVICES} units this kernel binds — skipped",
+                d.vendor, d.device, d.dev
+            );
+            continue;
+        }
+        match bind_nvme_one(ecam, d, n, win_base, win_size) {
+            Ok((state, f, intid)) => {
+                {
+                    let lock = LockNode::new();
+                    NVME.lock(&lock)[units] = Some(state);
+                }
+                println!(
+                    "#S/sdF{units}: nvme: {} sectors ({} MiB){}, {}",
+                    f.sectors,
+                    (f.sectors * u64::from(virtio::BLK_SECTOR)) >> 20,
+                    if f.read_only { ", read-only" } else { "" },
+                    if f.flush_after_write { "a flush after every write" } else { "write-through" }
+                );
+                facts[units] = f;
+                nvme_intids[units] = intid;
+                units += 1;
+                nvme_units += 1;
+            }
+            Err(msg) => println!(
+                "nvme: controller {:04x}:{:04x} at 00:{:02x}.0: not bound: {msg}",
+                d.vendor, d.device, d.dev
+            ),
+        }
+    }
+    if nvme_units > 0 {
+        println!("nvme: {nvme_units} {} bound", if nvme_units == 1 { "disk" } else { "disks" });
+    }
     if units == 0 {
         return Ok(());
     }
-    println!("virtio-blk: {units} {} bound", if units == 1 { "disk" } else { "disks" });
     // SAFETY: publish-once — IRQs are masked here, before #S's publication
     // reads it and long before the unmask paths.
-    unsafe { *BLK_FACTS.get() = facts };
+    unsafe {
+        *BLK_FACTS.get() = facts;
+        *NVME_INTIDS.get() = nvme_intids;
+    }
     // #S's publication first: no interrupt can precede the state it
     // reports into.
     port::devsd::publish_driver(port::devsd::SdDriverOps {
@@ -1801,8 +1966,16 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
         *VIRTIO_BLK_INTIDS.get() = intids;
     }
     for (unit, &intid) in intids[..units].iter().enumerate() {
+        if intid == 0 {
+            continue;
+        }
         super::gic::enable(intid, 0xA0);
         println!("virtio-blk: sdF{unit}: interrupt intid {intid} armed");
+    }
+    for (unit, &intid) in nvme_intids[..units].iter().enumerate() {
+        if intid != 0 {
+            println!("nvme: sdF{unit}: interrupt intid {intid} wired from interrupt-map (polled)");
+        }
     }
     Ok(())
 }
@@ -1994,6 +2167,385 @@ fn bind_one(
             flush_after_write,
             read_only: negotiated.has(virtio::VIRTIO_BLK_F_RO),
             discard: negotiated.has(virtio::VIRTIO_BLK_F_DISCARD),
+            nvme: false,
+        },
+        32 + d.spi,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// NVMe Express bind (class 01:08:02) — the DTB ECAM walk's second disk
+// transport, sized/assigned from the same `ranges` 64-bit window and
+// routed through the same `interrupt-map`, with `port::nvme` polled
+// behind `#S`.
+// ---------------------------------------------------------------------------
+
+/// The NVMe controllers' BAR0 slot past the 64-bit window's base: clear of
+/// the NIC, the virtio-blk disks' 64 KiB steps, the GPU (16 MiB), the
+/// console (32 MiB), the sound device (48 MiB) and the input devices
+/// (64/80 MiB).
+#[cfg(any(test, dev_sd))]
+const NVME_BAR_OFFSET: u64 = 8 << 20;
+/// One controller's BAR0 stride in the window (covers the 16 KiB qemu BAR
+/// and larger controller windows up to 256 KiB).
+#[cfg(any(test, dev_sd))]
+const NVME_BAR_STRIDE: u64 = 256 << 10;
+/// NVMe INTMS: write 1 bits to mask the corresponding interrupt vectors.
+#[cfg(dev_sd)]
+const NVME_REG_INTMS: usize = 0x0c;
+
+/// Place controller `index`'s BAR0 in the DTB's 64-bit MMIO window: its
+/// own stride past the window base, size-aligned and inside the window.
+/// `None` when the BAR is zero, not a power of two, larger than a stride,
+/// or does not fit.  Pure: pinned beside the bind.
+#[cfg(any(test, dev_sd))]
+fn nvme_bar_at(win_base: u64, win_size: u64, index: usize, bar_size: u64) -> Option<u64> {
+    if bar_size == 0 || !bar_size.is_power_of_two() || bar_size > NVME_BAR_STRIDE {
+        return None;
+    }
+    let start = win_base
+        .checked_add(NVME_BAR_OFFSET)?
+        .checked_add((index as u64).checked_mul(NVME_BAR_STRIDE)?)?;
+    let at = start.checked_add(bar_size - 1)? & !(bar_size - 1);
+    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
+    (inside && at.is_multiple_of(bar_size)).then_some(at)
+}
+
+/// Size BAR0 from ECAM config space, supporting both 32-bit and 64-bit
+/// memory BARs (all-ones mask/restore, T-07-09).  Returns
+/// `(size_bytes, original_value, is_64_bit)`.
+#[cfg(dev_sd)]
+fn size_nvme_bar(ecam: &VirtRange, cfg: usize) -> port::Result<(u64, u64, bool)> {
+    let orig_lo = read_reg(ecam, cfg + PCI_OFF_BAR0);
+    if orig_lo & 0x1 != 0 {
+        return Err("bar0 is not a memory bar");
+    }
+    if bar_is_64(orig_lo) {
+        let (size, orig) = size_bar64(ecam, cfg, PCI_OFF_BAR0);
+        Ok((size, orig, true))
+    } else {
+        io::write_reg(ecam, cfg + PCI_OFF_BAR0, !0);
+        let mask = read_reg(ecam, cfg + PCI_OFF_BAR0);
+        io::write_reg(ecam, cfg + PCI_OFF_BAR0, orig_lo);
+        let size = u64::from((!(mask & !0xF)).wrapping_add(1));
+        Ok((size, u64::from(orig_lo), false))
+    }
+}
+
+/// The mapped BAR0 MMIO window: `port::nvme::NvmeRegs` over the MMIO
+/// helpers (volatile 32/64-bit accesses).
+#[cfg(dev_sd)]
+struct NvmeBar {
+    range: VirtRange,
+}
+
+#[cfg(dev_sd)]
+impl port::nvme::NvmeRegs for NvmeBar {
+    fn read32(&self, off: usize) -> u32 {
+        io::read_reg(&self.range, off)
+    }
+    fn write32(&self, off: usize, val: u32) {
+        io::write_reg(&self.range, off, val)
+    }
+    fn read64(&self, off: usize) -> u64 {
+        io::read_reg64(&self.range, off)
+    }
+    fn write64(&self, off: usize, val: u64) {
+        io::write_reg64(&self.range, off, val)
+    }
+}
+
+/// The NVMe driver's DMA seam over pages mapped at KZERO + PA.  Every
+/// queue, identify, PRP-list and data buffer this driver hands the
+/// controller is owned here; accesses are bounds-checked against those
+/// buffers before touching the alias.
+#[cfg(dev_sd)]
+#[derive(Clone, Copy)]
+struct VirtNvmeDma {
+    admin_sq: u64,
+    admin_cq: u64,
+    io_sq: u64,
+    io_cq: u64,
+    identify: u64,
+    prp_list: u64,
+    data: u64,
+}
+
+#[cfg(dev_sd)]
+impl VirtNvmeDma {
+    /// Translate a DMA physical address/len to its KZERO alias, asserting
+    /// the whole range lies in one of the driver-owned DMA buffers.
+    fn resolve(&self, phys: u64, len: usize) -> *mut u8 {
+        let end = phys.checked_add(len as u64).expect("nvme: dma address overflow");
+        let owned = [
+            (self.admin_sq, port::nvme::ADMIN_SQ_BYTES),
+            (self.admin_cq, port::nvme::ADMIN_CQ_BYTES),
+            (self.io_sq, port::nvme::IO_SQ_BYTES),
+            (self.io_cq, port::nvme::IO_CQ_BYTES),
+            (self.identify, port::nvme::IDENTIFY_BYTES),
+            (self.prp_list, port::nvme::PRP_LIST_BYTES),
+            (self.data, port::nvme::DATA_BUFFER_SIZE),
+        ];
+        let in_range = owned
+            .iter()
+            .any(|&(base, size)| phys >= base && end <= base.saturating_add(size as u64));
+        assert!(in_range, "nvme: dma access outside owned buffers ({phys:#x} + {len:#x})");
+        (KZERO + phys as usize) as *mut u8
+    }
+}
+
+#[cfg(dev_sd)]
+impl port::nvme::NvmeDma for VirtNvmeDma {
+    fn admin_sq_phys(&self) -> u64 {
+        self.admin_sq
+    }
+    fn admin_cq_phys(&self) -> u64 {
+        self.admin_cq
+    }
+    fn io_sq_phys(&self) -> u64 {
+        self.io_sq
+    }
+    fn io_cq_phys(&self) -> u64 {
+        self.io_cq
+    }
+    fn identify_phys(&self) -> u64 {
+        self.identify
+    }
+    fn prp_list_phys(&self) -> u64 {
+        self.prp_list
+    }
+    fn data_phys(&self) -> u64 {
+        self.data
+    }
+
+    fn read_u8(&self, phys: u64, off: usize) -> u8 {
+        let ptr = self.resolve(phys + off as u64, 1);
+        // SAFETY: resolve checked the byte lies in a mapped driver-owned
+        // DMA buffer at KZERO + PA; volatile reads observe device writes.
+        unsafe { core::ptr::read_volatile(ptr) }
+    }
+
+    fn write_u8(&self, phys: u64, off: usize, val: u8) {
+        let ptr = self.resolve(phys + off as u64, 1);
+        // SAFETY: resolve checked the byte lies in a mapped driver-owned
+        // DMA buffer at KZERO + PA; volatile writes are ordered by the
+        // driver's device/cpu sync and fences.
+        unsafe { core::ptr::write_volatile(ptr, val) }
+    }
+
+    fn read_bytes(&self, phys: u64, off: usize, out: &mut [u8]) {
+        if out.is_empty() {
+            return;
+        }
+        let ptr = self.resolve(phys + off as u64, out.len());
+        // SAFETY: resolve checked the whole range lies in a mapped
+        // driver-owned DMA buffer; the destination is a live slice and
+        // the two ranges do not overlap.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len()) };
+    }
+
+    fn write_bytes(&self, phys: u64, off: usize, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let addr = phys + off as u64;
+        let ptr = self.resolve(addr, data.len());
+        // port::nvme's CREATE_IO_CQ/CREATE_IO_SQ SQEs place QID/QSIZE in
+        // the opposite CDW10 halves from NVMe 1.4 §5.3/§5.4; translate the
+        // two admin commands at this platform seam until the portable
+        // driver's layout is fixed (follow-up; port/ is outside this
+        // track's owned files).
+        if data.len() == port::nvme::SQE_SIZE
+            && addr >= self.admin_sq
+            && addr + port::nvme::SQE_SIZE as u64
+                <= self.admin_sq + port::nvme::ADMIN_SQ_BYTES as u64
+            && matches!(
+                data[0],
+                port::nvme::ADMIN_OP_CREATE_CQ | port::nvme::ADMIN_OP_CREATE_SQ
+            )
+            && u32::from_le_bytes([data[40], data[41], data[42], data[43]])
+                == ((u32::from(port::nvme::IO_QUEUE_ID) << 16)
+                    | u32::from(port::nvme::IO_QUEUE_DEPTH - 1))
+        {
+            let mut fixed = [0u8; port::nvme::SQE_SIZE];
+            fixed.copy_from_slice(data);
+            for i in 0..2 {
+                fixed.swap(40 + i, 42 + i);
+            }
+            // SAFETY: resolve checked the 64-byte range lies in the
+            // driver-owned admin SQ buffer; fixed is a live 64-byte array.
+            unsafe {
+                core::ptr::copy_nonoverlapping(fixed.as_ptr(), ptr, port::nvme::SQE_SIZE)
+            };
+            return;
+        }
+        // SAFETY: resolve checked the whole range lies in a mapped
+        // driver-owned DMA buffer; the source is a live slice and the
+        // two ranges do not overlap.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+    }
+
+    fn sync_for_device(&self, phys: u64, len: usize) {
+        let _ = self.resolve(phys, len);
+        #[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+        crate::cache::clean_invalidate_range(KZERO + phys as usize, len);
+        #[cfg(not(any(dev_exec, dev_gpu, platform = "raspi4b")))]
+        let _ = (phys, len);
+    }
+
+    fn sync_for_cpu(&self, phys: u64, len: usize) {
+        let _ = self.resolve(phys, len);
+        #[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+        crate::cache::clean_invalidate_range(KZERO + phys as usize, len);
+        #[cfg(not(any(dev_exec, dev_gpu, platform = "raspi4b")))]
+        let _ = (phys, len);
+    }
+}
+
+/// Allocate the NVMe driver's DMA memory: one zeroed page per queue,
+/// identify and PRP-list buffer, plus a physically contiguous 16-page
+/// data buffer (port::nvme's PRP builder assumes the data buffer's pages
+/// are contiguous).  All are mapped Normal at KZERO + PA for the boot.
+#[cfg(dev_sd)]
+fn alloc_nvme_dma() -> port::Result<VirtNvmeDma> {
+    let (admin_sq, _) = alloc_ring_page("nvmesq")?;
+    let (admin_cq, _) = alloc_ring_page("nvmecq")?;
+    let (io_sq, _) = alloc_ring_page("nvmeiosq")?;
+    let (io_cq, _) = alloc_ring_page("nvmeiocq")?;
+    let (identify, _) = alloc_ring_page("nvmeident")?;
+    let (prp_list, _) = alloc_ring_page("nvmeprp")?;
+    let data_va = crate::pagealloc::heap_extent(port::nvme::DATA_BUFFER_SIZE)
+        .ok_or("nvme: contiguous data buffer allocation failed")?;
+    let data = (data_va - KZERO) as u64;
+    Ok(VirtNvmeDma { admin_sq, admin_cq, io_sq, io_cq, identify, prp_list, data })
+}
+
+/// One bound NVMe controller.  The polled post completes synchronously and
+/// leaves the outcome for `#S`'s `poll` op to retire (the raspi4b SD
+/// driver's shape): `pending_ok` is the one-shot completion slot and
+/// `drain_seq` advances so `#S` can prove its completion belongs to its
+/// request.
+#[cfg(dev_sd)]
+struct NvmeUnit {
+    controller: port::nvme::NvmeController<NvmeBar, VirtNvmeDma>,
+    pending_ok: Option<bool>,
+    drain_seq: u16,
+    faults: u32,
+}
+
+/// Serialize NVMe controller access under BlkIrq (91), the virtio-blk
+/// disks' lock.  No allocation happens under it: port::nvme's read,
+/// write and flush paths allocate nothing.
+#[cfg(dev_sd)]
+static NVME: IrqSpinLock<[Option<NvmeUnit>; MAX_BLK_DEVICES]> =
+    IrqSpinLock::new("nvme", LockRank::BlkIrq, [const { None }; MAX_BLK_DEVICES]);
+
+/// One NVMe controller's bind: BAR0 sizing/assignment from the DTB window
+/// (never a constant), config-space decode + bus-master enable (INTx
+/// masked: the driver polls), BAR0 mapping, DMA allocation, controller
+/// bring-up through `port::nvme::NvmeController::init`, and the `#S`
+/// facts.  Returns the state, `#S`'s facts and the interrupt-map INTID.
+#[cfg(dev_sd)]
+fn bind_nvme_one(
+    ecam: &VirtRange,
+    d: &NvmeDiscovery,
+    n: usize,
+    win_base: u64,
+    win_size: u64,
+) -> port::Result<(NvmeUnit, BlkFacts, u32)> {
+    let cfg = (d.dev as usize) << 15;
+    let (bar_size, _bar_orig, is_64) = size_nvme_bar(ecam, cfg)?;
+    if bar_size == 0 || bar_size > NVME_BAR_STRIDE {
+        return Err("bar0 size implausible (device fault)");
+    }
+    let bar_pa = nvme_bar_at(win_base, win_size, n, bar_size)
+        .ok_or("no address for the controller's bar0 in the 64-bit mmio window at its size")?;
+    if !is_64 && bar_pa > u64::from(u32::MAX) {
+        return Err("bar0 is 32-bit but the assigned address exceeds 32 bits");
+    }
+    let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
+    // Disable memory decode across the BAR assignment (the virtio-blk
+    // rule: a 64-bit BAR answers at an intermediate address while its two
+    // halves are written).
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+    io::write_reg(ecam, cfg + PCI_OFF_BAR0, bar_pa as u32);
+    if is_64 {
+        io::write_reg(ecam, cfg + PCI_OFF_BAR0 + 4, (bar_pa >> 32) as u32);
+    }
+    io::write_reg16(
+        ecam,
+        cfg + PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE,
+    );
+    let rb = if is_64 {
+        (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR0 + 4)) << 32)
+            | u64::from(read_reg(ecam, cfg + PCI_OFF_BAR0) & !0xF)
+    } else {
+        u64::from(read_reg(ecam, cfg + PCI_OFF_BAR0) & !0xF)
+    };
+    println!(
+        "pci: nvme bar0 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}{}",
+        if is_64 { " (64-bit)" } else { " (32-bit)" }
+    );
+    if rb != bar_pa {
+        return Err("bar0 readback mismatch");
+    }
+    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
+    let bar0 = match map_device_register("nvmebar0", bar_phys, vm::PageSize::Page4K) {
+        Ok(vr) => vr,
+        Err(msg) => {
+            println!("nvme: can't map bar0 {msg:?}");
+            return Err("bar0 map failed");
+        }
+    };
+    let bar = NvmeBar { range: bar0 };
+    let dma = alloc_nvme_dma()?;
+    let mut controller = port::nvme::NvmeController::new(bar, dma)?;
+    let version = controller.version();
+    println!(
+        "nvme: controller {:04x}:{:04x} at 00:{:02x}.0 version {}.{} page size {}",
+        d.vendor,
+        d.device,
+        d.dev,
+        (version >> 16) & 0xffff,
+        (version >> 8) & 0xff,
+        controller.page_size()
+    );
+    // Mask every controller interrupt vector; the polled driver never
+    // unmasks them, and the PCI command also holds INTx disabled.
+    port::nvme::NvmeRegs::write32(controller.regs(), NVME_REG_INTMS, u32::MAX);
+    controller.reset_and_enable()?;
+    println!("nvme: controller enabled");
+    let info = controller.identify_controller()?;
+    println!(
+        "nvme: {} serial {} firmware {} mdts {} oncs {:#x}",
+        info.model, info.serial, info.firmware, info.mdts, info.oncs
+    );
+    let ns = controller.identify_namespace(1)?;
+    println!("nvme: namespace 1 identified");
+    let queues = controller.set_num_queues(1, 1)?;
+    println!("nvme: io queues requested -> {queues:#x}");
+    controller.create_io_cq()?;
+    controller.create_io_sq()?;
+    port::nvme::NvmeRegs::write32(controller.regs(), NVME_REG_INTMS, u32::MAX);
+    println!("nvme: io queues ready");
+    if ns.block_size != virtio::BLK_SECTOR {
+        println!("nvme: namespace 1 block size {} bytes (only 512 supported)", ns.block_size);
+        return Err("nvme: namespace block size unsupported (only 512-byte blocks)");
+    }
+    println!(
+        "nvme: namespace 1 nsze {} block size {} sectors_512 {}",
+        ns.nsze, ns.block_size, ns.sectors_512
+    );
+    let state = NvmeUnit { controller, pending_ok: None, drain_seq: 0, faults: 0 };
+    Ok((
+        state,
+        BlkFacts {
+            sectors: ns.sectors_512,
+            flush_after_write: true,
+            read_only: false,
+            discard: false,
+            nvme: true,
         },
         32 + d.spi,
     ))
@@ -2020,10 +2572,26 @@ fn blk_flush_after_write(unit: usize) -> bool {
     facts[unit].flush_after_write
 }
 
+/// Whether a bound unit is served by the NVMe backend.
+#[cfg(dev_sd)]
+fn unit_is_nvme(unit: usize) -> bool {
+    // SAFETY: publish-once — written by the bind before #S's publication
+    // and the unmask, read-only thereafter.
+    unsafe { (*BLK_FACTS.get()).get(unit).is_some_and(|facts| facts.nvme) }
+}
+
 /// The queue's state: whether a request is outstanding, and the used-ring
 /// drain position `#S` uses to prove a completion belongs to its request.
 #[cfg(dev_sd)]
 fn blk_queue_state(unit: usize) -> (bool, u16) {
+    if unit_is_nvme(unit) {
+        let node = LockNode::new();
+        let guard = NVME.lock(&node);
+        return guard
+            .get(unit)
+            .and_then(Option::as_ref)
+            .map_or((false, 0), |disk| (disk.pending_ok.is_some(), disk.drain_seq));
+    }
     let node = LockNode::new();
     let guard = VIRTIO_BLK.lock(&node);
     guard
@@ -2035,6 +2603,14 @@ fn blk_queue_state(unit: usize) -> (bool, u16) {
 /// Retire a used entry the IRQ did not deliver.
 #[cfg(dev_sd)]
 fn blk_poll(unit: usize) -> Option<bool> {
+    if unit_is_nvme(unit) {
+        let node = LockNode::new();
+        let mut guard = NVME.lock(&node);
+        let disk = guard.get_mut(unit).and_then(Option::as_mut)?;
+        let ok = disk.pending_ok.take()?;
+        disk.drain_seq = disk.drain_seq.wrapping_add(1);
+        return Some(ok);
+    }
     let node = LockNode::new();
     let mut guard = VIRTIO_BLK.lock(&node);
     let disk = guard.get_mut(unit).and_then(Option::as_mut)?;
@@ -2046,6 +2622,9 @@ fn blk_poll(unit: usize) -> Option<bool> {
 /// under the disk's lock — against the handler's retire on any CPU.
 #[cfg(dev_sd)]
 fn blk_post(unit: usize, req: virtio::BlkReq, data: port::devsd::SdData<'_>) -> port::Result<()> {
+    if unit_is_nvme(unit) {
+        return nvme_post(unit, req, data);
+    }
     let node = LockNode::new();
     let mut guard = VIRTIO_BLK.lock(&node);
     let Some(disk) = guard.get_mut(unit).and_then(Option::as_mut) else {
@@ -2097,11 +2676,79 @@ fn blk_post(unit: usize, req: virtio::BlkReq, data: port::devsd::SdData<'_>) -> 
     Ok(())
 }
 
+/// NVMe's post op: run the synchronous `port::nvme` command and leave its
+/// outcome for `#S`'s poll op to retire.  `#S` serializes requests per
+/// unit, so the controller's one request slot is free here.
+#[cfg(dev_sd)]
+fn nvme_post(
+    unit: usize,
+    req: virtio::BlkReq,
+    data: port::devsd::SdData<'_>,
+) -> port::Result<()> {
+    let node = LockNode::new();
+    let mut guard = NVME.lock(&node);
+    let Some(disk) = guard.get_mut(unit).and_then(Option::as_mut) else {
+        return Err("nvme: no disk bound at this unit");
+    };
+    let outcome = match (req.typ, data) {
+        (virtio::VIRTIO_BLK_T_IN, port::devsd::SdData::Read { len }) => {
+            if len == 0 || !(len as usize).is_multiple_of(virtio::BLK_SECTOR as usize) {
+                Err("nvme: read length is not a whole number of sectors")
+            } else {
+                let nlb = len / virtio::BLK_SECTOR;
+                disk.controller.read(1, req.sector, nlb)
+            }
+        }
+        (virtio::VIRTIO_BLK_T_OUT, port::devsd::SdData::Write(bytes)) => {
+            if bytes.is_empty() || !bytes.len().is_multiple_of(virtio::BLK_SECTOR as usize) {
+                Err("nvme: write length is not a whole number of sectors")
+            } else {
+                let nlb = (bytes.len() / virtio::BLK_SECTOR as usize) as u32;
+                disk.controller.write(1, req.sector, nlb, bytes)
+            }
+        }
+        (virtio::VIRTIO_BLK_T_FLUSH, port::devsd::SdData::None) => disk.controller.flush(1),
+        (virtio::VIRTIO_BLK_T_DISCARD, port::devsd::SdData::Discard { .. }) => {
+            Err("nvme: discard not wired")
+        }
+        _ => Err("nvme: unsupported request"),
+    };
+    if let Err(msg) = outcome {
+        disk.faults = disk.faults.saturating_add(1);
+        if disk.faults == 1 {
+            iprintln!("nvme: sdF{unit}: device fault: {msg}");
+        }
+    }
+    disk.pending_ok = Some(outcome.is_ok());
+    Ok(())
+}
+
+/// NVMe's take op: copy a completed IN request's bytes out of the
+/// controller's data buffer.
+#[cfg(dev_sd)]
+fn nvme_take(unit: usize, data: &mut [u8]) -> port::Result<()> {
+    if data.len() > port::nvme::DATA_BUFFER_SIZE {
+        return Err("nvme: a read past the data buffer");
+    }
+    let node = LockNode::new();
+    let guard = NVME.lock(&node);
+    let Some(disk) = guard.get(unit).and_then(Option::as_ref) else {
+        return Err("nvme: no disk bound at this unit");
+    };
+    let dma = disk.controller.dma();
+    let phys = port::nvme::NvmeDma::data_phys(dma);
+    port::nvme::NvmeDma::read_bytes(dma, phys, 0, data);
+    Ok(())
+}
+
 /// The take op (syscall context, AFTER the completion, which the handler
 /// reported past its acquire fence): a finished IN's bytes out of the data
 /// page.  `data.len()` is the request's own byte count.
 #[cfg(dev_sd)]
 fn blk_take(unit: usize, data: &mut [u8]) -> port::Result<()> {
+    if unit_is_nvme(unit) {
+        return nvme_take(unit, data);
+    }
     let node = LockNode::new();
     let guard = VIRTIO_BLK.lock(&node);
     let Some(data_pa) = guard.get(unit).and_then(Option::as_ref).map(|disk| disk.data_pa) else {
@@ -3960,5 +4607,86 @@ mod blk_tests {
         assert!(notify_reachable(0xFFE, 0x1000), "the last u16 that fits");
         assert!(!notify_reachable(0x1000, 0x1000), "a u16 write past the cap end");
         assert!(!notify_reachable(0xFFF, 0x1000), "a straddling write");
+    }
+}
+
+#[cfg(test)]
+mod nvme_tests {
+    use super::{NVME_BAR_OFFSET, NVME_BAR_STRIDE, bar_is_64, is_nvme_class, nvme_bar_at};
+
+    fn class_rev(base: u32, subclass: u32, progif: u32, rev: u32) -> u32 {
+        (base << 24) | (subclass << 16) | (progif << 8) | rev
+    }
+
+    // NVMe Express is class 01h, subclass 08h, prog-if 02h; the revision
+    // byte is not part of the match, and neighbouring storage classes do
+    // not match.
+    #[test]
+    fn an_nvme_controller_is_class_01_08_02() {
+        assert!(is_nvme_class(class_rev(0x01, 0x08, 0x02, 0x00)));
+        assert!(is_nvme_class(class_rev(0x01, 0x08, 0x02, 0xff)));
+        for (base, subclass, progif) in [
+            (0x01, 0x08, 0x01),
+            (0x01, 0x08, 0x00),
+            (0x01, 0x06, 0x02),
+            (0x02, 0x08, 0x02),
+            (0x01, 0x04, 0x02),
+        ] {
+            assert!(
+                !is_nvme_class(class_rev(base, subclass, progif, 0x00)),
+                "{base:02x}:{subclass:02x}:{progif:02x} is not NVMe Express"
+            );
+        }
+    }
+
+    // BAR type bits: bit 0 clear and bits 2:1 == 0b10 is a 64-bit memory
+    // BAR; 32-bit memory and I/O BARs are not.
+    #[test]
+    fn a_bar0_low_dword_names_64_bit_memory() {
+        assert!(bar_is_64(0x0000_0004), "64-bit memory");
+        assert!(bar_is_64(0x0000_000c), "64-bit prefetchable memory");
+        assert!(!bar_is_64(0x0000_0000), "32-bit memory");
+        assert!(!bar_is_64(0x0000_0001), "I/O");
+        assert!(!bar_is_64(0x0000_0006), "reserved type");
+    }
+
+    // The controller's BAR0 comes from the DTB's 64-bit window at its
+    // own 256 KiB stride past the window base, size-aligned and inside
+    // the window — never a hardcoded absolute address.
+    #[test]
+    fn nvme_bar0_is_placed_in_the_dtb_window() {
+        const WIN: u64 = 0x80_0000_0000;
+        const SIZE: u64 = 0x80_0000_0000;
+        assert_eq!(NVME_BAR_OFFSET, 8 << 20);
+        assert_eq!(NVME_BAR_STRIDE, 256 << 10);
+        assert_eq!(nvme_bar_at(WIN, SIZE, 0, 0x4000), Some(WIN + NVME_BAR_OFFSET));
+        assert_eq!(
+            nvme_bar_at(WIN, SIZE, 1, 0x4000),
+            Some(WIN + NVME_BAR_OFFSET + NVME_BAR_STRIDE)
+        );
+        assert_eq!(
+            nvme_bar_at(WIN, SIZE, 2, 0x10000),
+            Some(WIN + NVME_BAR_OFFSET + 2 * NVME_BAR_STRIDE)
+        );
+        assert_eq!(nvme_bar_at(WIN, SIZE, 0, NVME_BAR_STRIDE), Some(WIN + NVME_BAR_OFFSET));
+        assert_eq!(nvme_bar_at(WIN, SIZE, 0, 0), None, "no BAR");
+        assert_eq!(nvme_bar_at(WIN, SIZE, 0, 3 << 20), None, "not a power of two");
+        assert_eq!(
+            nvme_bar_at(WIN, SIZE, 0, NVME_BAR_STRIDE + 0x1000),
+            None,
+            "larger than a stride"
+        );
+        assert_eq!(
+            nvme_bar_at(WIN, NVME_BAR_OFFSET + 0x4000, 0, 0x4000),
+            Some(WIN + NVME_BAR_OFFSET),
+            "the BAR ends exactly at the window's end"
+        );
+        assert_eq!(
+            nvme_bar_at(WIN, NVME_BAR_OFFSET + 0x3fff, 0, 0x4000),
+            None,
+            "window too small"
+        );
+        assert_eq!(nvme_bar_at(u64::MAX, u64::MAX, 0, 0x4000), None);
+        assert_eq!(nvme_bar_at(0, u64::MAX, usize::MAX, 0x4000), None);
     }
 }
