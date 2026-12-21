@@ -615,6 +615,24 @@ impl EnableSlotCommandTrb {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisableSlotCommandTrb {
+    pub flags: TrbFlags,
+}
+
+impl DisableSlotCommandTrb {
+    pub fn to_trb(self) -> [u32; 4] {
+        let d3 = (self.flags.bits() & TRB_CMD_FLAG_MASK)
+            | ((TRB_TYPE_DISABLE_SLOT_CMD as u32) << TRB_TYPE_SHIFT);
+        [0, 0, 0, d3]
+    }
+
+    pub fn from_trb(words: [u32; 4]) -> Result<Self> {
+        check_type(words[3], TRB_TYPE_DISABLE_SLOT_CMD)?;
+        Ok(Self { flags: TrbFlags(words[3] & TRB_CMD_FLAG_MASK) })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressDeviceCommandTrb {
     pub input_context: u64,
     pub bsr: bool,
@@ -842,6 +860,7 @@ trb_byte_codec!(
     StatusStageTrb,
     LinkTrb,
     EnableSlotCommandTrb,
+    DisableSlotCommandTrb,
     AddressDeviceCommandTrb,
     ConfigureEndpointCommandTrb,
     EvaluateContextCommandTrb,
@@ -859,6 +878,7 @@ pub enum Trb {
     StatusStage(StatusStageTrb),
     Link(LinkTrb),
     EnableSlotCommand(EnableSlotCommandTrb),
+    DisableSlotCommand(DisableSlotCommandTrb),
     AddressDeviceCommand(AddressDeviceCommandTrb),
     ConfigureEndpointCommand(ConfigureEndpointCommandTrb),
     EvaluateContextCommand(EvaluateContextCommandTrb),
@@ -878,6 +898,7 @@ impl Trb {
             Self::StatusStage(_) => TRB_TYPE_STATUS_STAGE,
             Self::Link(_) => TRB_TYPE_LINK,
             Self::EnableSlotCommand(_) => TRB_TYPE_ENABLE_SLOT_CMD,
+            Self::DisableSlotCommand(_) => TRB_TYPE_DISABLE_SLOT_CMD,
             Self::AddressDeviceCommand(_) => TRB_TYPE_ADDRESS_DEVICE_CMD,
             Self::ConfigureEndpointCommand(_) => TRB_TYPE_CONFIGURE_ENDPOINT_CMD,
             Self::EvaluateContextCommand(_) => TRB_TYPE_EVALUATE_CONTEXT_CMD,
@@ -897,6 +918,7 @@ impl Trb {
             Self::StatusStage(t) => t.to_trb(),
             Self::Link(t) => t.to_trb(),
             Self::EnableSlotCommand(t) => t.to_trb(),
+            Self::DisableSlotCommand(t) => t.to_trb(),
             Self::AddressDeviceCommand(t) => t.to_trb(),
             Self::ConfigureEndpointCommand(t) => t.to_trb(),
             Self::EvaluateContextCommand(t) => t.to_trb(),
@@ -918,6 +940,9 @@ impl Trb {
             TRB_TYPE_LINK => Self::Link(LinkTrb::from_trb(words)?),
             TRB_TYPE_ENABLE_SLOT_CMD => {
                 Self::EnableSlotCommand(EnableSlotCommandTrb::from_trb(words)?)
+            }
+            TRB_TYPE_DISABLE_SLOT_CMD => {
+                Self::DisableSlotCommand(DisableSlotCommandTrb::from_trb(words)?)
             }
             TRB_TYPE_ADDRESS_DEVICE_CMD => {
                 Self::AddressDeviceCommand(AddressDeviceCommandTrb::from_trb(words)?)

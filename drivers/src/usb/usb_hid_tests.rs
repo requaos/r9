@@ -8,11 +8,13 @@ use crate::usb_hid::{
     R9_MOD_ALT, R9_MOD_CTRL, R9_MOD_META, R9_MOD_SHIFT, USB_CLASS_HID, USB_PROTO_KEYBOARD,
     USB_PROTO_MOUSE, USB_SUBCLASS_BOOT, UsbRoute, decode_pointer_report, discover_hid_interfaces,
     hid_buttons_to_plan9, hid_modifiers_to_r9, hid_usage_to_char, write_address_device_context,
-    write_configure_int_in_context, xhci_dci_in, xhci_interrupt_interval,
+    write_configure_hub_context, write_configure_int_in_context, xhci_dci_in,
+    xhci_interrupt_interval,
 };
 use crate::xhci::{
-    ConfigDescriptor, DmaBuf, EndpointDescriptor, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE,
-    HID_MOUSE_BTN_RIGHT, InterfaceDescriptor, PortSpeed, XhciDma,
+    ConfigDescriptor, DisableSlotCommandTrb, DmaBuf, EndpointDescriptor, HID_MOUSE_BTN_LEFT,
+    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, InterfaceDescriptor, PortSpeed, Trb, TrbFlags,
+    XhciDma,
 };
 
 struct MockDma {
@@ -248,4 +250,23 @@ fn xhci_contexts_encode_tt_hub_slot_and_route_for_pi4_usb2_receiver() {
     let ep_off = 32 * (usize::from(dci) + 1);
     assert_eq!((dma.read32(ctx.id, ep_off) >> 16) & 0xFF, 6);
     assert_eq!((dma.read32(ctx.id, ep_off + 4) >> 3) & 0x7, 7); // Interrupt IN
+}
+
+#[test]
+fn hub_configure_context_clears_a1_and_disable_slot_roundtrips() {
+    let mut dma = MockDma::new();
+    let ctx = dma.alloc(32 * 33, 64).unwrap();
+    let hub_route = UsbRoute::root(1, PortSpeed::High);
+    write_configure_hub_context(&mut dma, ctx.id, 32, hub_route, 4, 2, Some((3, 0x4000_0000, 1, 12)));
+    // Input Control Context: Slot (bit 0) + status-change DCI 3 (bit 3), A1/EP0 must be 0.
+    assert_eq!(dma.read32(ctx.id, 4), (1 << 0) | (1 << 3));
+    let sc0 = dma.read32(ctx.id, 32);
+    assert_eq!((sc0 >> 27) & 0x1F, 3); // Context Entries = 3
+    assert_ne!(sc0 & (1 << 26), 0); // Hub flag set
+    assert_eq!((dma.read32(ctx.id, 36) >> 24) & 0xFF, 4); // 4 ports
+    assert_eq!((dma.read32(ctx.id, 40) >> 16) & 0x3, 2); // TTT = 2
+
+    let trb = Trb::DisableSlotCommand(DisableSlotCommandTrb { flags: TrbFlags::NONE.with_slot(5) });
+    let decoded = Trb::from_trb(trb.to_trb()).unwrap();
+    assert_eq!(decoded, trb);
 }

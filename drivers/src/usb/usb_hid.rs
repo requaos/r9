@@ -10,11 +10,12 @@ use port::Result;
 use crate::xhci::{
     AddressDeviceCommandTrb, BootKeyboard, COMPLETION_SHORT_PACKET, COMPLETION_SUCCESS,
     CommandCompletionEventTrb, ConfigDescriptor, ConfigureEndpointCommandTrb, DataStageTrb,
-    Descriptor, DeviceDescriptor, DmaBuf, EnableSlotCommandTrb, EndpointTransferType,
-    EvaluateContextCommandTrb, EventRing, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE,
-    HID_MOUSE_BTN_RIGHT, InitConfig, InterfaceDescriptor, NormalTrb, PORTSC_CCS, PORTSC_PED,
-    PortSpeed, SetupDataStage, SetupStageTrb, StatusStageTrb, Trb, TrbFlags, TrbRing,
-    USB_DESC_CONFIGURATION, USB_DESC_DEVICE, Xhci, XhciDma, XhciRegs, walk_descriptors,
+    Descriptor, DeviceDescriptor, DisableSlotCommandTrb, DmaBuf, EnableSlotCommandTrb,
+    EndpointTransferType, EvaluateContextCommandTrb, EventRing, HID_MOUSE_BTN_LEFT,
+    HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, InitConfig, InterfaceDescriptor, NormalTrb,
+    PORTSC_CCS, PORTSC_CSC, PORTSC_PEC, PORTSC_PED, PORTSC_PRC, PortSpeed, SetupDataStage,
+    SetupStageTrb, StatusStageTrb, Trb, TrbFlags, TrbRing, USB_DESC_CONFIGURATION,
+    USB_DESC_DEVICE, Xhci, XhciDma, XhciRegs, walk_descriptors,
 };
 
 pub const USB_CLASS_HID: u8 = 0x03;
@@ -45,6 +46,9 @@ pub const HUB_DESC_TYPE_USB3: u8 = 0x2A;
 pub const HUB_PORT_FEATURE_RESET: u16 = 4;
 pub const HUB_PORT_FEATURE_POWER: u16 = 8;
 pub const HUB_PORT_FEATURE_C_CONNECTION: u16 = 16;
+pub const HUB_PORT_FEATURE_C_ENABLE: u16 = 17;
+pub const HUB_PORT_FEATURE_C_SUSPEND: u16 = 18;
+pub const HUB_PORT_FEATURE_C_OVER_CURRENT: u16 = 19;
 pub const HUB_PORT_FEATURE_C_RESET: u16 = 20;
 pub const HUB_PORT_STATUS_CONNECTION: u16 = 1 << 0;
 pub const HUB_PORT_STATUS_ENABLE: u16 = 1 << 1;
@@ -677,6 +681,23 @@ struct ActiveHidEndpoint {
     kbd: BootKeyboard,
 }
 
+struct ActiveHub {
+    slot_id: u8,
+    route: UsbRoute,
+    nports: u8,
+    ep0_ring: TrbRing,
+    ctrl_buf: DmaBuf,
+    status_dci: u8,
+    status_ring: TrbRing,
+    status_buf: DmaBuf,
+    status_mps: u16,
+    status_armed: bool,
+    /// Active xHCI slot ID per 1-based downstream port (`0` = empty).
+    port_slots: [u8; 8],
+    /// Bitmask of 1-based downstream hub ports (`1 << hp`) needing hot-plug service.
+    dirty_ports: u16,
+}
+
 fn noop_delay(_us: u32) {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -690,7 +711,7 @@ pub struct HidEnumStats {
 }
 
 /// High-level xHCI USB HID host supporting direct and hub-attached keyboards,
-/// mice, and Logitech K400+ Unifying receivers (`046d:c52b`).
+/// mice, Logitech K400+ Unifying receivers (`046d:c52b`), and live hot-plugging.
 pub struct XhciHidHost<'a, R: XhciRegs, D: XhciDma> {
     xhci: Xhci<'a, R, D>,
     cmd_ring: TrbRing,
@@ -699,7 +720,10 @@ pub struct XhciHidHost<'a, R: XhciRegs, D: XhciDma> {
     ctx_size: usize,
     delay_us: fn(u32),
     enum_stats: HidEnumStats,
+    hubs: Vec<ActiveHub>,
     endpoints: Vec<ActiveHidEndpoint>,
+    root_slots: [u8; 32],
+    dirty_root_ports: u32,
     kbd_bytes: VecDeque<u8>,
     media_events: VecDeque<MediaKey>,
     cursor: CursorState,
@@ -719,7 +743,10 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             ctx_size,
             delay_us: noop_delay,
             enum_stats: HidEnumStats::default(),
+            hubs: Vec::new(),
             endpoints: Vec::new(),
+            root_slots: [0u8; 32],
+            dirty_root_ports: 0,
             kbd_bytes: VecDeque::new(),
             media_events: VecDeque::new(),
             cursor: CursorState::default(),
@@ -736,6 +763,10 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
 
     pub fn active_endpoint_count(&self) -> usize {
         self.endpoints.len()
+    }
+
+    pub fn hotplug_pending(&self) -> bool {
+        self.dirty_root_ports != 0 || self.hubs.iter().any(|h| h.dirty_ports != 0)
     }
 
     pub fn set_screen(&mut self, width: u32, height: u32) {
@@ -767,6 +798,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         let max_ports = self.xhci.caps().max_ports;
         for port in 1..=max_ports {
             let Ok(portsc) = self.xhci.read_portsc(port) else { continue };
+            let _ = self.xhci.clear_port_change_bits(port, PORTSC_CSC | PORTSC_PEC | PORTSC_PRC);
             if portsc & PORTSC_CCS == 0 {
                 continue;
             }
@@ -786,8 +818,15 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                 }
             };
             let speed = PortSpeed::from_portsc(post);
-            if let Err(e) = self.probe_device(UsbRoute::root(port, speed), true) {
-                self.enum_stats.last_err = Some(e);
+            match self.probe_device(UsbRoute::root(port, speed), true) {
+                Ok(slot_id) => {
+                    if usize::from(port) <= self.root_slots.len() {
+                        self.root_slots[usize::from(port) - 1] = slot_id;
+                    }
+                }
+                Err(e) => {
+                    self.enum_stats.last_err = Some(e);
+                }
             }
         }
         self.enum_stats.endpoints = self.endpoints.len();
@@ -888,7 +927,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         self.wait_transfer(slot_id)
     }
 
-    fn probe_device(&mut self, route: UsbRoute, recurse_hub: bool) -> Result<()> {
+    fn probe_device(&mut self, route: UsbRoute, recurse_hub: bool) -> Result<u8> {
         let enable_ev =
             self.run_command(Trb::EnableSlotCommand(EnableSlotCommandTrb { flags: TrbFlags::NONE }))?;
         let slot_id = enable_ev.slot_id;
@@ -1030,8 +1069,10 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                 let ttt = (hub_raw[3] >> 5) & 0x3;
                 let pwr_on_us = u32::from(hub_raw[5]).saturating_mul(2_000).saturating_add(20_000).max(100_000);
                 // Find the hub's status-change Interrupt-IN endpoint so ConfigureEndpoint
-                // has a valid endpoint context alongside Slot (with A1/EP0 = 0).
+                // has a valid endpoint context alongside Slot (with A1/EP0 = 0), and keep
+                // its ring so live hot-plugging can watch downstream port-change bitmaps.
                 let mut hub_int_ep = None;
+                let mut hub_status_ep: Option<(u8, TrbRing, u16)> = None;
                 for item in walk_descriptors(&cfg_blob).flatten() {
                     if let Descriptor::Endpoint(ep) = item
                         && ep.direction_in()
@@ -1039,12 +1080,14 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     {
                         if let Ok(ring) = self.xhci.alloc_trb_ring(16) {
                             let dci = xhci_dci_in(ep.endpoint_number());
+                            let mps = ep.max_packet_size().max(1);
                             hub_int_ep = Some((
                                 dci,
                                 ring.buf.phys,
-                                ep.max_packet_size().max(1),
+                                mps,
                                 ep.b_interval.max(1),
                             ));
+                            hub_status_ep = Some((dci, ring, mps));
                         }
                         break;
                     }
@@ -1081,9 +1124,11 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     let _ = self.control_transfer(slot_id, &mut ep0_ring, pwr, None, false);
                 }
                 (self.delay_us)(pwr_on_us);
+                let mut port_slots = [0u8; 8];
                 for hp in 1..=nports {
                     let Some(child_speed) = self.reset_hub_port(slot_id, &mut ep0_ring, &ctrl_buf, hp)
                     else {
+                        self.clear_hub_port_changes(slot_id, &mut ep0_ring, hp);
                         continue;
                     };
                     let tt_slot = if matches!(route.speed, PortSpeed::High)
@@ -1094,12 +1139,43 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                         0
                     };
                     let child_route = UsbRoute::behind_hub(route.root_port, hp, tt_slot, child_speed);
-                    if let Err(e) = self.probe_device(child_route, false) {
-                        self.enum_stats.last_err = Some(e);
+                    match self.probe_device(child_route, false) {
+                        Ok(child_slot) => {
+                            if usize::from(hp) <= port_slots.len() {
+                                port_slots[usize::from(hp) - 1] = child_slot;
+                            }
+                        }
+                        Err(e) => {
+                            self.enum_stats.last_err = Some(e);
+                        }
                     }
+                    self.clear_hub_port_changes(slot_id, &mut ep0_ring, hp);
+                }
+                if let Some((status_dci, status_ring, status_mps)) = hub_status_ep
+                    && let Ok(status_buf) =
+                        self.xhci.dma_mut().alloc(usize::from(status_mps).max(8), 64)
+                {
+                    let mut hub = ActiveHub {
+                        slot_id,
+                        route,
+                        nports,
+                        ep0_ring,
+                        ctrl_buf,
+                        status_dci,
+                        status_ring,
+                        status_buf,
+                        status_mps,
+                        status_armed: false,
+                        port_slots,
+                        dirty_ports: 0,
+                    };
+                    if self.arm_hub_status(&mut hub).is_ok() {
+                        hub.status_armed = true;
+                    }
+                    self.hubs.push(hub);
                 }
             }
-            return Ok(());
+            return Ok(slot_id);
         }
 
         // HID branch: discover Keyboard & Mouse/Trackpad interfaces (Logitech K400+ has both).
@@ -1164,7 +1240,178 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                 self.endpoints.push(ep);
             }
         }
-        Ok(())
+        Ok(slot_id)
+    }
+
+    fn clear_hub_port_changes(&mut self, hub_slot: u8, ep0_ring: &mut TrbRing, port: u8) {
+        for feat in [
+            HUB_PORT_FEATURE_C_CONNECTION,
+            HUB_PORT_FEATURE_C_ENABLE,
+            HUB_PORT_FEATURE_C_SUSPEND,
+            HUB_PORT_FEATURE_C_OVER_CURRENT,
+            HUB_PORT_FEATURE_C_RESET,
+        ] {
+            let clr = Self::make_setup(
+                0x23,
+                USB_REQ_CLEAR_FEATURE,
+                feat,
+                u16::from(port),
+                0,
+                SetupDataStage::NoData,
+            );
+            let _ = self.control_transfer(hub_slot, ep0_ring, clr, None, false);
+        }
+    }
+
+    fn arm_hub_status(&mut self, hub: &mut ActiveHub) -> Result<()> {
+        let trb = NormalTrb {
+            buffer: hub.status_buf.phys,
+            length: u32::from(hub.status_mps),
+            td_size: 0,
+            flags: TrbFlags::IOC | TrbFlags::ISP,
+        };
+        self.xhci.submit_transfer(&mut hub.status_ring, &[Trb::Normal(trb)], hub.slot_id, hub.status_dci)
+    }
+
+    /// Tear down all HID endpoints belonging to `slot_id` and issue `DisableSlot`.
+    /// Returns the number of endpoints removed.
+    fn disable_slot(&mut self, slot_id: u8) -> usize {
+        if slot_id == 0 {
+            return 0;
+        }
+        let before = self.endpoints.len();
+        self.endpoints.retain(|ep| ep.slot_id != slot_id);
+        let removed = before - self.endpoints.len();
+        let _ = self.run_command(Trb::DisableSlotCommand(DisableSlotCommandTrb {
+            flags: TrbFlags::NONE.with_slot(slot_id),
+        }));
+        self.xhci.dma_mut().write64(self.dcbaa.id, usize::from(slot_id) * 8, 0);
+        self.xhci.dma_mut().sync_for_device(self.dcbaa.phys, self.dcbaa.len);
+        removed
+    }
+
+    /// Service any pending root-port or hub-port hot-plug changes outside IRQ context.
+    /// Returns `(added_endpoints, removed_endpoints)`.
+    pub fn service_hotplug(&mut self) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+
+        // 1. Downstream hub ports (e.g. Raspberry Pi 4B's 4 physical USB-A ports).
+        let mut hubs = core::mem::take(&mut self.hubs);
+        for hub in &mut hubs {
+            let dirty = hub.dirty_ports;
+            if dirty == 0 && hub.status_armed {
+                continue;
+            }
+            hub.dirty_ports = 0;
+            for hp in 1..=hub.nports {
+                if dirty & (1u16 << hp) == 0 {
+                    continue;
+                }
+                let get_st = Self::make_setup(
+                    0xA3,
+                    USB_REQ_GET_STATUS,
+                    0,
+                    u16::from(hp),
+                    4,
+                    SetupDataStage::In,
+                );
+                let connected = if self
+                    .control_transfer(hub.slot_id, &mut hub.ep0_ring, get_st, Some(&hub.ctrl_buf), true)
+                    .is_ok()
+                {
+                    self.xhci.dma_mut().sync_for_cpu(hub.ctrl_buf.phys, 4);
+                    let mut raw = [0u8; 4];
+                    self.xhci.dma_mut().read_bytes(hub.ctrl_buf.id, 0, &mut raw);
+                    let status = u16::from_le_bytes([raw[0], raw[1]]);
+                    status & HUB_PORT_STATUS_CONNECTION != 0
+                } else {
+                    false
+                };
+                self.clear_hub_port_changes(hub.slot_id, &mut hub.ep0_ring, hp);
+
+                let slot_idx = usize::from(hp) - 1;
+                if slot_idx < hub.port_slots.len() && hub.port_slots[slot_idx] != 0 {
+                    let old_slot = hub.port_slots[slot_idx];
+                    hub.port_slots[slot_idx] = 0;
+                    removed += self.disable_slot(old_slot);
+                }
+
+                if connected {
+                    // USB 2.0 §7.1.7.3 attachment debounce (TATTDB >= 100 ms).
+                    (self.delay_us)(100_000);
+                    if let Some(child_speed) =
+                        self.reset_hub_port(hub.slot_id, &mut hub.ep0_ring, &hub.ctrl_buf, hp)
+                    {
+                        let tt_slot = if matches!(hub.route.speed, PortSpeed::High)
+                            && matches!(child_speed, PortSpeed::Low | PortSpeed::Full)
+                        {
+                            hub.slot_id
+                        } else {
+                            0
+                        };
+                        let child_route =
+                            UsbRoute::behind_hub(hub.route.root_port, hp, tt_slot, child_speed);
+                        let eps_before = self.endpoints.len();
+                        if let Ok(new_slot) = self.probe_device(child_route, false) {
+                            if slot_idx < hub.port_slots.len() {
+                                hub.port_slots[slot_idx] = new_slot;
+                            }
+                            added += self.endpoints.len().saturating_sub(eps_before);
+                        }
+                    }
+                    self.clear_hub_port_changes(hub.slot_id, &mut hub.ep0_ring, hp);
+                }
+            }
+            if !hub.status_armed && self.arm_hub_status(hub).is_ok() {
+                hub.status_armed = true;
+            }
+        }
+        self.hubs = hubs;
+
+        // 2. Root-hub ports (USB 3.0 ports 2..5 on VL805 or direct ports on other boards).
+        let dirty_roots = self.dirty_root_ports;
+        self.dirty_root_ports = 0;
+        let max_ports = self.xhci.caps().max_ports.min(31);
+        for port in 1..=max_ports {
+            if dirty_roots & (1u32 << port) == 0 {
+                continue;
+            }
+            let Ok(portsc) = self.xhci.read_portsc(port) else { continue };
+            let _ = self.xhci.clear_port_change_bits(port, PORTSC_CSC | PORTSC_PEC | PORTSC_PRC);
+            let is_active_hub = self.hubs.iter().any(|h| h.route.root_port == port);
+            if is_active_hub && portsc & PORTSC_CCS != 0 {
+                continue;
+            }
+            let ridx = usize::from(port) - 1;
+            if self.root_slots[ridx] != 0 {
+                let old_slot = self.root_slots[ridx];
+                self.root_slots[ridx] = 0;
+                removed += self.disable_slot(old_slot);
+            }
+            if portsc & PORTSC_CCS != 0 {
+                (self.delay_us)(100_000);
+                let post = if portsc & PORTSC_PED != 0 {
+                    portsc
+                } else {
+                    match self.xhci.port_enable(port) {
+                        Ok(p) => {
+                            (self.delay_us)(10_000);
+                            p
+                        }
+                        Err(_) => continue,
+                    }
+                };
+                let speed = PortSpeed::from_portsc(post);
+                let eps_before = self.endpoints.len();
+                if let Ok(new_slot) = self.probe_device(UsbRoute::root(port, speed), true) {
+                    self.root_slots[ridx] = new_slot;
+                    added += self.endpoints.len().saturating_sub(eps_before);
+                }
+            }
+        }
+
+        (added, removed)
     }
 
     fn reset_hub_port(
@@ -1235,62 +1482,109 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         self.xhci.submit_transfer(&mut ep.ring, &[Trb::Normal(trb)], ep.slot_id, ep.dci)
     }
 
-    /// Non-blocking poll of pending xHCI Transfer Events; appends decoded
-    /// keyboard UTF-8 bytes internally and emits clamped mouse samples.
+    /// Non-blocking poll of pending xHCI Transfer and Port Status Change Events;
+    /// appends decoded keyboard UTF-8 bytes internally, emits clamped mouse samples,
+    /// and flags any root/hub port hot-plug events for `service_hotplug()`.
     pub fn poll(&mut self, mouse_out: &mut Vec<MouseSample>) {
         for _ in 0..32 {
             let Ok(Some(ev)) = self.xhci.next_event(&mut self.event_ring) else {
                 break;
             };
-            let Trb::TransferEvent(te) = ev else { continue };
-            let Some(idx) = self.endpoints.iter().position(|ep| {
-                ep.slot_id == te.slot_id
-                    && te.trb_pointer >= ep.ring.buf.phys
-                    && te.trb_pointer < ep.ring.buf.phys + ep.ring.buf.len as u64
-            }) else {
-                continue;
-            };
-            let mut raw = [0u8; 64];
-            let mps = usize::from(self.endpoints[idx].mps).min(raw.len());
-            let phys = self.endpoints[idx].data_buf.phys;
-            let buf_id = self.endpoints[idx].data_buf.id;
-            if te.completion_code == COMPLETION_SUCCESS || te.completion_code == COMPLETION_SHORT_PACKET {
-                let xferred = mps.saturating_sub(te.length as usize).min(mps);
-                self.xhci.dma_mut().sync_for_cpu(phys, mps);
-                self.xhci.dma_mut().read_bytes(buf_id, 0, &mut raw[..mps]);
-                let slice = if xferred > 0 { &raw[..xferred] } else { &raw[..mps] };
-                let role = self.endpoints[idx].role;
-                let report_proto = self.endpoints[idx].report_protocol;
-                match role {
-                    HidRole::Keyboard => {
-                        if let Ok(delta) = self.endpoints[idx].kbd.update(slice) {
-                            self.cursor.mods = hid_modifiers_to_r9(delta.modifiers);
-                            for &usage in delta.pressed.as_slice() {
-                                if let Some(ch) = hid_usage_to_char(usage, delta.modifiers) {
-                                    let mut enc = [0u8; 4];
-                                    let s = ch.encode_utf8(&mut enc);
-                                    for &b in s.as_bytes() {
-                                        self.kbd_bytes.push_back(b);
+            match ev {
+                Trb::PortStatusChangeEvent(psc) => {
+                    if psc.port_id >= 1 && psc.port_id < 32 {
+                        self.dirty_root_ports |= 1u32 << psc.port_id;
+                    }
+                    continue;
+                }
+                Trb::TransferEvent(te) => {
+                    // Check active hubs' Interrupt-IN status-change endpoints first.
+                    if let Some(hidx) = self.hubs.iter().position(|h| {
+                        h.slot_id == te.slot_id
+                            && te.trb_pointer >= h.status_ring.buf.phys
+                            && te.trb_pointer < h.status_ring.buf.phys + h.status_ring.buf.len as u64
+                    }) {
+                        self.hubs[hidx].status_armed = false;
+                        if te.completion_code == COMPLETION_SUCCESS
+                            || te.completion_code == COMPLETION_SHORT_PACKET
+                        {
+                            let mut bitmap = [0u8; 2];
+                            let len = usize::from(self.hubs[hidx].status_mps).min(bitmap.len());
+                            let phys = self.hubs[hidx].status_buf.phys;
+                            let id = self.hubs[hidx].status_buf.id;
+                            self.xhci.dma_mut().sync_for_cpu(phys, len);
+                            self.xhci.dma_mut().read_bytes(id, 0, &mut bitmap[..len]);
+                            let mask = u16::from_le_bytes(bitmap) & 0x01FE; // bits 1..=8
+                            if mask != 0 {
+                                self.hubs[hidx].dirty_ports |= mask;
+                            } else {
+                                // Spurious zero bitmap: immediately re-arm.
+                                let mut hub = self.hubs.swap_remove(hidx);
+                                if self.arm_hub_status(&mut hub).is_ok() {
+                                    hub.status_armed = true;
+                                }
+                                self.hubs.push(hub);
+                            }
+                        }
+                        continue;
+                    }
+
+                    let Some(idx) = self.endpoints.iter().position(|ep| {
+                        ep.slot_id == te.slot_id
+                            && te.trb_pointer >= ep.ring.buf.phys
+                            && te.trb_pointer < ep.ring.buf.phys + ep.ring.buf.len as u64
+                    }) else {
+                        continue;
+                    };
+                    let mut raw = [0u8; 64];
+                    let mps = usize::from(self.endpoints[idx].mps).min(raw.len());
+                    let phys = self.endpoints[idx].data_buf.phys;
+                    let buf_id = self.endpoints[idx].data_buf.id;
+                    let ok = te.completion_code == COMPLETION_SUCCESS
+                        || te.completion_code == COMPLETION_SHORT_PACKET;
+                    if ok {
+                        let xferred = mps.saturating_sub(te.length as usize).min(mps);
+                        self.xhci.dma_mut().sync_for_cpu(phys, mps);
+                        self.xhci.dma_mut().read_bytes(buf_id, 0, &mut raw[..mps]);
+                        let slice = if xferred > 0 { &raw[..xferred] } else { &raw[..mps] };
+                        let role = self.endpoints[idx].role;
+                        let report_proto = self.endpoints[idx].report_protocol;
+                        match role {
+                            HidRole::Keyboard => {
+                                if let Ok(delta) = self.endpoints[idx].kbd.update(slice) {
+                                    self.cursor.mods = hid_modifiers_to_r9(delta.modifiers);
+                                    for &usage in delta.pressed.as_slice() {
+                                        if let Some(ch) = hid_usage_to_char(usage, delta.modifiers) {
+                                            let mut enc = [0u8; 4];
+                                            let s = ch.encode_utf8(&mut enc);
+                                            for &b in s.as_bytes() {
+                                                self.kbd_bytes.push_back(b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HidRole::Mouse => {
+                                if let Ok(ev) = decode_pointer_report(slice, report_proto) {
+                                    match ev {
+                                        HidPointerEvent::Pointer(p) => {
+                                            self.cursor.apply(p, mouse_out)
+                                        }
+                                        HidPointerEvent::Media(m) => self.media_events.push_back(m),
+                                        HidPointerEvent::None => {}
                                     }
                                 }
                             }
                         }
-                    }
-                    HidRole::Mouse => {
-                        if let Ok(ev) = decode_pointer_report(slice, report_proto) {
-                            match ev {
-                                HidPointerEvent::Pointer(p) => self.cursor.apply(p, mouse_out),
-                                HidPointerEvent::Media(m) => self.media_events.push_back(m),
-                                HidPointerEvent::None => {}
-                            }
-                        }
+                        // Re-arm interrupt-IN transfer for the next report (skip on error
+                        // so a disconnected device doesn't storm the event ring).
+                        let mut ep = self.endpoints.swap_remove(idx);
+                        let _ = self.arm_interrupt_in(&mut ep);
+                        self.endpoints.push(ep);
                     }
                 }
+                _ => continue,
             }
-            // Re-arm interrupt-IN transfer for the next report.
-            let mut ep = self.endpoints.swap_remove(idx);
-            let _ = self.arm_interrupt_in(&mut ep);
-            self.endpoints.push(ep);
         }
     }
 }

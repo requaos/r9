@@ -453,9 +453,10 @@ pub extern "C" fn init_vm(dtb_pa: u64) {
 
     // Preset memory attributes.  This register stores 8 8-bit presets that are
     // referenced by index in the page table entries:
-    //  [0] 0xff - Normal
-    //  [1] 0x00 - Device (Non-gathering, non-reordering, no early write acknowledgement (most restrictive))
-    MAIR_EL1.set(0x00ff);
+    //  [0] 0xff - Normal (Write-Back, Read/Write Allocate)
+    //  [1] 0x00 - Device-nGnRnE (most restrictive MMIO)
+    //  [2] 0x44 - Normal Non-Cacheable (Write-Combining for framebuffers)
+    MAIR_EL1.set(0x0044_00ff);
 
     // https://forum.osdev.org/viewtopic.php?t=36412&p=303237
     #[cfg(not(test))]

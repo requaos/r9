@@ -618,6 +618,48 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
         Ok(())
     }
 
+    pub fn set_high_speed(&self, enable: bool) -> Result<()> {
+        let mut ctrl = self.regs.read8(REG_HOST_CONTROL1);
+        if enable {
+            ctrl |= HOST_CONTROL1_HIGH_SPEED;
+        } else {
+            ctrl &= !HOST_CONTROL1_HIGH_SPEED;
+        }
+        self.regs.write8(REG_HOST_CONTROL1, ctrl);
+        Ok(())
+    }
+
+    /// Switch an SD card to 4-bit bus width (CMD55 + ACMD6(2)) and update HOST_CONTROL1.
+    pub fn set_sd_bus_width_4bit(&self, rca: u16) -> Result<()> {
+        self.app_cmd(rca)?;
+        self.send_command(Command::new(6, 2, ResponseType::R1))?;
+        self.set_bus_width(BusWidth::Bits4)
+    }
+
+    /// Switch an SD card to 50 MHz High-Speed mode via CMD6 (SWITCH_FUNC).
+    /// Returns `Ok(true)` if the card confirmed Function 1 (High-Speed) and
+    /// `HOST_CONTROL1_HIGH_SPEED` was enabled.
+    pub fn switch_high_speed(&self) -> Result<bool> {
+        let mut status = [0u8; 64];
+        // Mode 1 (switch), Group 1 = Function 1 (High-Speed 50 MHz), Groups 2..6 = 0xF (no change).
+        let cmd = Command::new(6, 0x80FF_FFF1, ResponseType::R1).with_data(true);
+        let spec = TransferSpec {
+            block_len: status.len(),
+            block_count: 1,
+            multi: false,
+            from_card: true,
+            send_stop: false,
+        };
+        self.data_transfer(cmd, spec, &mut status)?;
+        // SD Physical Spec Table 4-11: bits [379:376] (byte 16 low nibble) = Group 1 selection.
+        if (status[16] & 0x0F) == 1 {
+            self.set_high_speed(true)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn set_1v8_signaling(&self, enable: bool) -> Result<()> {
         let mut ctrl = self.regs.read16(REG_HOST_CONTROL2);
         if enable {

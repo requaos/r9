@@ -152,6 +152,7 @@ pub enum Mair {
     #[num_enum(default)]
     Normal = 0,
     Device = 1,
+    NormalNc = 2,
 }
 
 #[derive(Debug, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
@@ -242,6 +243,17 @@ impl Entry {
             .with_uxn(true)
             .with_pxn(true)
             .with_mair_index(Mair::Device)
+            .with_valid(true)
+    }
+
+    pub fn rw_normal_nc() -> Self {
+        Entry(0)
+            .with_access_permission(AccessPermission::PrivRw)
+            .with_shareable(Shareable::Outer)
+            .with_accessed(true)
+            .with_uxn(true)
+            .with_pxn(true)
+            .with_mair_index(Mair::NormalNc)
             .with_valid(true)
     }
 

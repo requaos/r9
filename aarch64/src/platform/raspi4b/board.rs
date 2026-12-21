@@ -125,7 +125,7 @@ use super::drivers::WifiSdioBus;
 use port::println;
 
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-use crate::deviceutil::map_device_register;
+use crate::deviceutil::map_normal_nc;
 #[cfg(any(
     test,
     feature = "drv-bcm2711-aux",
@@ -322,20 +322,23 @@ fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     let src_w = fb.width() as usize;
     let pixels = fb.pixels();
     let pitch = live.info.pitch as usize;
+    let x_start = x0 as usize;
+    let x_len = (x1 - x0) as usize;
     for y in y0..y1 {
-        let row_va = live.va + (y as usize) * pitch;
-        let src_row = (y as usize) * src_w;
-        for x in x0..x1 {
-            let rgba = pixels[src_row + x as usize];
-            let r = (rgba >> 24) & 0xFF;
-            let g = (rgba >> 16) & 0xFF;
-            let b = (rgba >> 8) & 0xFF;
-            let rgbx = r | (g << 8) | (b << 16);
-            let dst = (row_va + (x as usize) * 4) as *mut u32;
-            // SAFETY: x < live.info.width, y < live.info.height, and live.va
-            // maps live.info.size bytes of VideoCore framebuffer memory.
-            unsafe { core::ptr::write_volatile(dst, rgbx) };
+        let row_va = live.va + (y as usize) * pitch + x_start * 4;
+        let src_start = (y as usize) * src_w + x_start;
+        let src_row = &pixels[src_start..src_start + x_len];
+        // SAFETY: live.va maps live.info.size bytes of Normal Non-Cacheable
+        // (Write-Combining) framebuffer memory aligned to 4 bytes.
+        let dst_row = unsafe { core::slice::from_raw_parts_mut(row_va as *mut u32, x_len) };
+        for (dst, &rgba) in dst_row.iter_mut().zip(src_row.iter()) {
+            *dst = rgba.swap_bytes() & 0x00FF_FFFF;
         }
+    }
+    // SAFETY: flush write-combining buffers to SDRAM for VideoCore HDMI scanout.
+    #[cfg(not(test))]
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
     Ok(())
 }
@@ -361,7 +364,7 @@ fn init_framebuffer() {
         return;
     }
     let phys = PhysRange::with_len(u64::from(info.phys_addr), info.size as usize);
-    let Ok(vr) = map_device_register("raspi4b-fb", phys, PageSize::Page4K) else {
+    let Ok(vr) = map_normal_nc("raspi4b-fb", phys, PageSize::Page4K) else {
         println!("raspi4b: fb map failed");
         return;
     };
@@ -727,8 +730,39 @@ fn init_emmc2(dt: &DeviceTree) {
         return;
     }
     let _ = host.set_block_len(512);
-    let _ = host.set_bus_width(BusWidth::Bits1);
     let _ = host.set_clock_divider(run_div);
+    let mut bus_width = if host.set_sd_bus_width_4bit(rca).is_ok() {
+        4u8
+    } else {
+        let _ = host.set_bus_width(BusWidth::Bits1);
+        1u8
+    };
+    let mut hs_enabled = false;
+    let mut active_div = run_div;
+    if host.switch_high_speed().unwrap_or(false) {
+        let hs_div = sdhci_clock_divider(base_clk, 50_000_000, 1);
+        if host.set_clock_divider(hs_div).is_ok() {
+            wait_us(1_000);
+            hs_enabled = true;
+            active_div = hs_div;
+        }
+    }
+    let mut mbr = [0u8; 512];
+    if host.read_blocks(0, 512, &mut mbr).is_err() {
+        // Fall back to safe 25 MHz (and 1-bit if still failing) if a card rejects 50 MHz HS.
+        if hs_enabled {
+            let _ = host.set_high_speed(false);
+            let _ = host.set_clock_divider(run_div);
+            hs_enabled = false;
+            active_div = run_div;
+        }
+        if host.read_blocks(0, 512, &mut mbr).is_err() && bus_width == 4 {
+            let _ = host.app_cmd(rca).and_then(|_| host.send_command(Command::new(6, 0, ResponseType::R1)));
+            let _ = host.set_bus_width(BusWidth::Bits1);
+            bus_width = 1;
+            let _ = host.read_blocks(0, 512, &mut mbr);
+        }
+    }
     {
         let node = LockNode::new();
         *LIVE_SD.lock(&node) = Some(LiveSd {
@@ -749,11 +783,12 @@ fn init_emmc2(dt: &DeviceTree) {
         queue_state: sd_queue_state,
         poll: sd_poll,
     });
-    let mut mbr = [0u8; 512];
-    if host.read_blocks(0, 512, &mut mbr).is_ok() {
+    if mbr[510] == 0x55 && mbr[511] == 0xAA {
         port::devsd::register_mbr_partitions(0, &mbr);
     }
-    println!("raspi4b: emmc2 sd0 ready @ {base:#x} sectors={sectors} sdhc={sdhc}");
+    println!(
+        "raspi4b: emmc2 sd0 ready @ {base:#x} sectors={sectors} sdhc={sdhc} width={bus_width} hs={hs_enabled} div={active_div}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1692,18 +1727,95 @@ static LIVE_USB_HID: IrqSpinLock<Option<LiveUsbHid>> =
     IrqSpinLock::new("raspi4b-usb-hid", LockRank::NetIrq, None);
 
 #[cfg(any(test, feature = "drv-usb-hid"))]
+static USB_HOTPLUG_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+static USB_HOTPLUG_PID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+static USB_HOTPLUG_STARTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+fn usb_hotplug_worker() -> ! {
+    if let Ok(pid) = port::kproc::current_pid() {
+        USB_HOTPLUG_PID.store(pid, core::sync::atomic::Ordering::Release);
+    }
+    loop {
+        if USB_HOTPLUG_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            let taken = {
+                let node = LockNode::new();
+                LIVE_USB_HID.lock(&node).take()
+            };
+            if let Some(mut live) = taken {
+                let (added, removed) = live.host.service_hotplug();
+                let total = live.host.active_endpoint_count();
+                let more = live.host.hotplug_pending();
+                {
+                    let node = LockNode::new();
+                    *LIVE_USB_HID.lock(&node) = Some(live);
+                }
+                if added > 0 || removed > 0 {
+                    println!(
+                        "raspi4b: usb-hid hotplug +{added} -{removed} (active endpoints={total})"
+                    );
+                }
+                if more {
+                    USB_HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                    continue;
+                }
+            }
+        }
+        if port::kproc::sleep_ms(200).is_err() {
+            wait_us(200_000);
+        }
+    }
+}
+
+#[cfg(all(dev_exec, any(test, feature = "drv-usb-hid")))]
+pub fn start_usb_hotplug_kproc() {
+    let has_usb = {
+        let node = LockNode::new();
+        LIVE_USB_HID.lock(&node).is_some()
+    };
+    if !has_usb || USB_HOTPLUG_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = port::kproc::kproc_create("usb-hotplug", usb_hotplug_worker) {
+        USB_HOTPLUG_STARTED.store(false, core::sync::atomic::Ordering::Release);
+        println!("raspi4b: usb hotplug worker unavailable ({e})");
+    }
+}
+
+#[cfg(not(all(dev_exec, any(test, feature = "drv-usb-hid"))))]
+pub fn start_usb_hotplug_kproc() {}
+
+#[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn poll_usb_hid() {
     let mut mouse_samples: Vec<MouseSample> = Vec::new();
-    {
+    let hotplug = {
         let node = LockNode::new();
         let mut guard = LIVE_USB_HID.lock(&node);
         let Some(live) = guard.as_mut() else { return };
         let (w, h) = port::devdraw::live_screen_size();
         live.host.set_screen(w, h);
         live.host.poll(&mut mouse_samples);
-    }
+        live.host.hotplug_pending()
+    };
     for s in mouse_samples {
         port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);
+    }
+    if hotplug {
+        USB_HOTPLUG_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        #[cfg(dev_exec)]
+        {
+            let pid = USB_HOTPLUG_PID.load(core::sync::atomic::Ordering::Acquire);
+            if pid != 0 {
+                crate::proc::pipe_wake(&[pid]);
+            }
+        }
     }
 }
 
