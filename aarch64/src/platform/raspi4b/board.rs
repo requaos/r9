@@ -353,10 +353,11 @@ fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 fn init_framebuffer() {
     let mut words = [0u32; 36];
-    let Ok(nwords) = build_framebuffer_request(&mut words, FB_DEFAULT_W, FB_DEFAULT_H, FB_DEFAULT_DEPTH)
+    let Ok(nbytes) = build_framebuffer_request(&mut words, FB_DEFAULT_W, FB_DEFAULT_H, FB_DEFAULT_DEPTH)
     else {
         return;
     };
+    let nwords = nbytes / 4;
     if mailbox::raw_property_call(&mut words[..nwords]).is_err() {
         println!("raspi4b: fb mailbox request failed");
         return;
@@ -662,8 +663,8 @@ fn init_emmc2(dt: &DeviceTree) {
         println!("raspi4b: emmc2 host init failed");
         return;
     }
-    if host.go_idle_state().is_err() {
-        println!("raspi4b: emmc2 no card");
+    if let Err(e) = host.go_idle_state() {
+        println!("raspi4b: emmc2 no card ({e})");
         return;
     }
     let _ = host.send_if_cond(1, 0xAA);
@@ -1744,8 +1745,8 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
     let mmio = RegBlockMmio::new(&block);
     let rc = drivers::bcm2711_pcie::Bcm2711Pcie::new(&mmio);
     let mut mbox_buf = [0u32; 8];
-    if let Ok(n) = build_notify_xhci_reset(&mut mbox_buf) {
-        let _ = mailbox::raw_property_call(&mut mbox_buf[..n]);
+    if let Ok(nbytes) = build_notify_xhci_reset(&mut mbox_buf) {
+        let _ = mailbox::raw_property_call(&mut mbox_buf[..nbytes / 4]);
     }
     match rc.bring_up_vl805() {
         Ok(vl) => {

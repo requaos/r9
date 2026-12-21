@@ -550,7 +550,15 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
     }
 
     pub fn reset_all(&self) -> Result<()> {
-        self.reset_mask(SW_RESET_ALL)
+        self.reset_mask(SW_RESET_ALL)?;
+        // SW_RESET_ALL clears interrupt status enables and timeout control;
+        // re-enable polling status bits (keeping signal enables off) and max data timeout.
+        self.regs.write8(REG_TIMEOUT_CONTROL, 0x0E);
+        self.regs.write16(REG_NORMAL_INT_STAT_ENABLE, 0x00FF);
+        self.regs.write16(REG_ERROR_INT_STAT_ENABLE, 0xFFFF);
+        self.regs.write16(REG_NORMAL_INT_SIGNAL_ENABLE, 0);
+        self.regs.write16(REG_ERROR_INT_SIGNAL_ENABLE, 0);
+        Ok(())
     }
 
     pub fn reset_cmd(&self) -> Result<()> {

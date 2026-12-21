@@ -86,10 +86,13 @@ impl Mailbox {
             core::hint::spin_loop();
         }
 
-        // Write the request address combined with the channel to the write register
+        // VideoCore accesses ARM RAM < 1 GiB uncached via the 0xC000_0000 bus alias.
         let channel = ChannelId::ArmToVc as u32;
-        let uart_mbox_u32 = self.req_buffer_pa.start().addr() as u32;
-        let r = (uart_mbox_u32 & !0xF) | channel;
+        let vc_bus_addr = 0xC000_0000u32 | (self.req_buffer_pa.start().addr() as u32 & 0x3FFF_FFFF);
+        let r = (vc_bus_addr & !0xF) | channel;
+        #[cfg(not(test))]
+        // SAFETY: dsb sy ensures request buffer writes reach DRAM before doorbell.
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
         self.mbox.write(MBOX_WRITE, r);
 
         // Wait for response
@@ -100,6 +103,9 @@ impl Mailbox {
             }
             let response = self.mbox.read(MBOX_READ);
             if response == r {
+                #[cfg(not(test))]
+                // SAFETY: dsb sy orders VideoCore response reads after mailbox ack.
+                unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
                 return;
             }
         }
