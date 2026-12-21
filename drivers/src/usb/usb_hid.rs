@@ -1,0 +1,1098 @@
+//! USB HID host driver core for xHCI — covers generic USB keyboards/mice,
+//! 1-level USB 2.0/3.0 hubs (required behind Raspberry Pi 4B's VL805 internal
+//! VLI hub), and composite Logitech Unifying receivers (`046d:c52b`, e.g.
+//! Logitech K400+ keyboard + trackpad + media buttons).
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use port::Result;
+use crate::xhci::{
+    AddressDeviceCommandTrb, BootKeyboard, COMPLETION_SHORT_PACKET, COMPLETION_SUCCESS,
+    CommandCompletionEventTrb, ConfigDescriptor, ConfigureEndpointCommandTrb, DataStageTrb,
+    Descriptor, DeviceDescriptor, DmaBuf, EnableSlotCommandTrb, EndpointTransferType, EventRing,
+    HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, InitConfig, InterfaceDescriptor,
+    NormalTrb, PORTSC_CCS, PortSpeed, SetupDataStage, SetupStageTrb, StatusStageTrb, Trb, TrbFlags,
+    TrbRing, USB_DESC_CONFIGURATION, USB_DESC_DEVICE, Xhci, XhciDma, XhciRegs, walk_descriptors,
+};
+
+pub const USB_CLASS_HID: u8 = 0x03;
+pub const USB_CLASS_HUB: u8 = 0x09;
+pub const USB_SUBCLASS_BOOT: u8 = 0x01;
+pub const USB_PROTO_KEYBOARD: u8 = 0x01;
+pub const USB_PROTO_MOUSE: u8 = 0x02;
+
+pub const LOGITECH_VENDOR_ID: u16 = 0x046D;
+pub const LOGITECH_UNIFYING_PID: u16 = 0xC52B;
+pub const LOGITECH_UNIFYING_ALT_PID: u16 = 0xC532;
+pub const LOGITECH_NANO_PID: u16 = 0xC52F;
+
+/// Standard USB / HID / Hub setup request codes.
+pub const USB_REQ_GET_STATUS: u8 = 0x00;
+pub const USB_REQ_CLEAR_FEATURE: u8 = 0x01;
+pub const USB_REQ_SET_FEATURE: u8 = 0x03;
+pub const USB_REQ_GET_DESCRIPTOR: u8 = 0x06;
+pub const USB_REQ_SET_CONFIGURATION: u8 = 0x09;
+pub const HID_REQ_SET_IDLE: u8 = 0x0A;
+pub const HID_REQ_SET_PROTOCOL: u8 = 0x0B;
+
+pub const HID_PROTOCOL_BOOT: u16 = 0;
+pub const HID_PROTOCOL_REPORT: u16 = 1;
+
+pub const HUB_DESC_TYPE_USB2: u8 = 0x29;
+pub const HUB_DESC_TYPE_USB3: u8 = 0x2A;
+pub const HUB_PORT_FEATURE_RESET: u16 = 4;
+pub const HUB_PORT_FEATURE_POWER: u16 = 8;
+pub const HUB_PORT_FEATURE_C_CONNECTION: u16 = 16;
+pub const HUB_PORT_FEATURE_C_RESET: u16 = 20;
+pub const HUB_PORT_STATUS_CONNECTION: u16 = 1 << 0;
+pub const HUB_PORT_STATUS_ENABLE: u16 = 1 << 1;
+pub const HUB_PORT_STATUS_RESET: u16 = 1 << 4;
+pub const HUB_PORT_STATUS_LOW_SPEED: u16 = 1 << 9;
+pub const HUB_PORT_STATUS_HIGH_SPEED: u16 = 1 << 10;
+
+/// Modifier bitmask positions in a USB HID Boot Keyboard report byte 0.
+pub const MOD_LCTRL: u8 = 1 << 0;
+pub const MOD_LSHIFT: u8 = 1 << 1;
+pub const MOD_LALT: u8 = 1 << 2;
+pub const MOD_LGUI: u8 = 1 << 3;
+pub const MOD_RCTRL: u8 = 1 << 4;
+pub const MOD_RSHIFT: u8 = 1 << 5;
+pub const MOD_RALT: u8 = 1 << 6;
+pub const MOD_RGUI: u8 = 1 << 7;
+
+/// Plan 9 / `devdraw` mouse modifier bits (matching `virtio::MOD_*` and `rio::pointer::Modifiers`).
+pub const R9_MOD_CTRL: u8 = 1 << 0;
+pub const R9_MOD_ALT: u8 = 1 << 1;
+pub const R9_MOD_SHIFT: u8 = 1 << 2;
+pub const R9_MOD_META: u8 = 1 << 3;
+
+/// Convert USB HID boot-keyboard modifier byte (`L/R Ctrl, Shift, Alt, GUI`)
+/// into `devdraw::push_mouse`'s 4-bit Plan r9 modifier mask.
+pub const fn hid_modifiers_to_r9(hid_mods: u8) -> u8 {
+    let mut out = 0u8;
+    if hid_mods & (MOD_LCTRL | MOD_RCTRL) != 0 {
+        out |= R9_MOD_CTRL;
+    }
+    if hid_mods & (MOD_LALT | MOD_RALT) != 0 {
+        out |= R9_MOD_ALT;
+    }
+    if hid_mods & (MOD_LSHIFT | MOD_RSHIFT) != 0 {
+        out |= R9_MOD_SHIFT;
+    }
+    if hid_mods & (MOD_LGUI | MOD_RGUI) != 0 {
+        out |= R9_MOD_META;
+    }
+    out
+}
+
+/// Plan 9 mouse button mask bits (matching `devdraw` / `virtio-input`).
+pub const P9_BTN_LEFT: i32 = 1 << 0;
+pub const P9_BTN_MIDDLE: i32 = 1 << 1;
+pub const P9_BTN_RIGHT: i32 = 1 << 2;
+pub const P9_BTN_WHEEL_UP: i32 = 1 << 3;
+pub const P9_BTN_WHEEL_DOWN: i32 = 1 << 4;
+
+/// Logitech K400+ / Unifying HID Consumer Control media buttons (Report ID 0x03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKey {
+    Mute,
+    VolumeUp,
+    VolumeDown,
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+    Home,
+    Other(u16),
+}
+
+impl MediaKey {
+    pub fn from_consumer_usage(usage: u16) -> Option<Self> {
+        match usage {
+            0x0000 => None,
+            0x00E2 => Some(Self::Mute),
+            0x00E9 => Some(Self::VolumeUp),
+            0x00EA => Some(Self::VolumeDown),
+            0x00CD => Some(Self::PlayPause),
+            0x00B5 => Some(Self::NextTrack),
+            0x00B6 => Some(Self::PrevTrack),
+            0x0223 => Some(Self::Home),
+            other => Some(Self::Other(other)),
+        }
+    }
+}
+
+/// Decoded relative pointer report (Boot Mouse or Logitech K400+ Report ID 0x02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PointerDelta {
+    /// Plan 9 button mask (bit 0 = left, bit 1 = middle, bit 2 = right).
+    pub buttons: i32,
+    pub dx: i16,
+    pub dy: i16,
+    pub wheel: i8,
+    pub pan: i8,
+}
+
+/// Screen-clamped absolute cursor sample ready for `port::devdraw::push_mouse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseSample {
+    pub x: i32,
+    pub y: i32,
+    pub buttons: i32,
+    pub mods: u8,
+}
+
+/// Decoded report from a mouse/trackpad/media interface (Logitech Unifying Interface 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidPointerEvent {
+    Pointer(PointerDelta),
+    Media(MediaKey),
+    None,
+}
+
+/// Convert USB HID mouse button bits (`0=L, 1=R, 2=M`) to Plan 9 mask (`0=L, 1=M, 2=R`).
+pub const fn hid_buttons_to_plan9(hid_buttons: u8) -> i32 {
+    let mut p9 = 0;
+    if hid_buttons & HID_MOUSE_BTN_LEFT != 0 {
+        p9 |= P9_BTN_LEFT;
+    }
+    if hid_buttons & HID_MOUSE_BTN_MIDDLE != 0 {
+        p9 |= P9_BTN_MIDDLE;
+    }
+    if hid_buttons & HID_MOUSE_BTN_RIGHT != 0 {
+        p9 |= P9_BTN_RIGHT;
+    }
+    p9
+}
+
+fn sign_extend_12(raw: u16) -> i16 {
+    let v = raw & 0x0FFF;
+    if v & 0x0800 != 0 { (v | 0xF000) as i16 } else { v as i16 }
+}
+
+/// Decode a Logitech Unifying Interface 1 report (Report Protocol):
+/// - Report ID `0x02`: 12-bit signed X/Y trackpad/mouse (`[0x02, btns, x_lo, y_lo|x_hi, y_hi, wheel, pan]`)
+/// - Report ID `0x03`: 16-bit Consumer Control media usage (`[0x03, usage_lo, usage_hi, ...]`)
+/// Also accepts standard 3/4-byte Boot Mouse reports when `report_protocol == false`.
+pub fn decode_pointer_report(bytes: &[u8], report_protocol: bool) -> Result<HidPointerEvent> {
+    if bytes.is_empty() {
+        return Ok(HidPointerEvent::None);
+    }
+    if report_protocol {
+        match bytes[0] {
+            0x02 => {
+                if bytes.len() < 6 {
+                    return Err("usb-hid: short logitech mouse report");
+                }
+                let buttons = hid_buttons_to_plan9(bytes[1]);
+                let x_raw = u16::from(bytes[2]) | ((u16::from(bytes[3]) & 0x0F) << 8);
+                let y_raw = (u16::from(bytes[3]) >> 4) | (u16::from(bytes[4]) << 4);
+                let wheel = bytes[5] as i8;
+                let pan = bytes.get(6).copied().unwrap_or(0) as i8;
+                Ok(HidPointerEvent::Pointer(PointerDelta {
+                    buttons,
+                    dx: sign_extend_12(x_raw),
+                    dy: sign_extend_12(y_raw),
+                    wheel,
+                    pan,
+                }))
+            }
+            0x03 => {
+                if bytes.len() < 3 {
+                    return Err("usb-hid: short consumer report");
+                }
+                let usage = u16::from_le_bytes([bytes[1], bytes[2]]);
+                Ok(match MediaKey::from_consumer_usage(usage) {
+                    Some(k) => HidPointerEvent::Media(k),
+                    None => HidPointerEvent::None,
+                })
+            }
+            _ => Ok(HidPointerEvent::None),
+        }
+    } else {
+        if bytes.len() < 3 {
+            return Err("usb-hid: short boot mouse report");
+        }
+        let buttons = hid_buttons_to_plan9(bytes[0]);
+        let dx = i16::from(bytes[1] as i8);
+        let dy = i16::from(bytes[2] as i8);
+        let wheel = bytes.get(3).copied().unwrap_or(0) as i8;
+        Ok(HidPointerEvent::Pointer(PointerDelta { buttons, dx, dy, wheel, pan: 0 }))
+    }
+}
+
+/// Translate a USB HID Usage Page 0x07 keycode + modifier byte to a Plan 9 char.
+pub fn hid_usage_to_char(usage: u8, modifiers: u8) -> Option<char> {
+    let shift = modifiers & (MOD_LSHIFT | MOD_RSHIFT) != 0;
+    let ctrl = modifiers & (MOD_LCTRL | MOD_RCTRL) != 0;
+
+    let ch = match usage {
+        0x04..=0x1D => {
+            let base = b'a' + (usage - 0x04);
+            if ctrl {
+                return Some(((base & 0x1F) as u8) as char);
+            }
+            (if shift { base.to_ascii_uppercase() } else { base }) as char
+        }
+        0x1E..=0x27 => {
+            const PLAIN: &[u8; 10] = b"1234567890";
+            const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
+            let idx = usize::from(usage - 0x1E);
+            (if shift { SHIFTED[idx] } else { PLAIN[idx] }) as char
+        }
+        0x28 => '\n',
+        0x29 => '\x1B',
+        0x2A => '\x08',
+        0x2B => '\t',
+        0x2C => ' ',
+        0x2D => if shift { '_' } else { '-' },
+        0x2E => if shift { '+' } else { '=' },
+        0x2F => {
+            if ctrl {
+                '\x1B'
+            } else if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        0x30 => if shift { '}' } else { ']' },
+        0x31 | 0x32 => if shift { '|' } else { '\\' },
+        0x33 => if shift { ':' } else { ';' },
+        0x34 => if shift { '"' } else { '\'' },
+        0x35 => if shift { '~' } else { '`' },
+        0x36 => if shift { '<' } else { ',' },
+        0x37 => if shift { '>' } else { '.' },
+        0x38 => if shift { '?' } else { '/' },
+        0x49 => '\u{F014}', // Plan 9 Kins
+        0x4A => '\u{F00D}', // Plan 9 Khome
+        0x4B => '\u{F00F}', // Plan 9 Kpgup
+        0x4C => '\x7F',     // Delete
+        0x4D => '\u{F018}', // Plan 9 Kend
+        0x4E => '\u{F013}', // Plan 9 Kpgdown
+        0x4F => '\u{F012}', // Plan 9 Kright
+        0x50 => '\u{F011}', // Plan 9 Kleft
+        0x51 => '\u{F800}', // Plan 9 Kdown
+        0x52 => '\u{F00E}', // Plan 9 Kup
+        _ => return None,
+    };
+    Some(ch)
+}
+
+/// Relative-to-absolute screen cursor accumulator for trackpads and mice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorState {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub buttons: i32,
+    pub mods: u8,
+}
+
+impl Default for CursorState {
+    fn default() -> Self {
+        Self::new(1280, 720)
+    }
+}
+
+impl CursorState {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = (width.max(1)) as i32;
+        let h = (height.max(1)) as i32;
+        Self { x: w / 2, y: h / 2, width: w, height: h, buttons: 0, mods: 0 }
+    }
+
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.width = width as i32;
+            self.height = height as i32;
+            self.x = self.x.clamp(0, self.width - 1);
+            self.y = self.y.clamp(0, self.height - 1);
+        }
+    }
+
+    /// Apply a pointer delta and emit 1 (or 2 when wheel scroll pulses) Plan 9 mouse samples.
+    pub fn apply(&mut self, delta: PointerDelta, out: &mut Vec<MouseSample>) {
+        self.x = (self.x + i32::from(delta.dx)).clamp(0, self.width - 1);
+        self.y = (self.y + i32::from(delta.dy)).clamp(0, self.height - 1);
+        self.buttons = delta.buttons;
+
+        if delta.wheel != 0 {
+            let wheel_bit = if delta.wheel > 0 { P9_BTN_WHEEL_UP } else { P9_BTN_WHEEL_DOWN };
+            out.push(MouseSample {
+                x: self.x,
+                y: self.y,
+                buttons: self.buttons | wheel_bit,
+                mods: self.mods,
+            });
+        }
+        out.push(MouseSample { x: self.x, y: self.y, buttons: self.buttons, mods: self.mods });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Composite HID Interface Discovery (supports Logitech Unifying 046d:c52b)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidRole {
+    Keyboard,
+    Mouse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidInterfaceBinding {
+    pub interface_num: u8,
+    pub role: HidRole,
+    pub ep_num: u8,
+    pub max_packet_size: u16,
+    pub interval: u8,
+    /// Use Report Protocol (1) on Logitech Unifying mouse/media interface so
+    /// both trackpad 12-bit XY (ID 0x02) and K400+ media keys (ID 0x03) work.
+    pub use_report_protocol: bool,
+}
+
+pub fn is_logitech_unifying(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == LOGITECH_VENDOR_ID
+        && matches!(
+            product_id,
+            LOGITECH_UNIFYING_PID | LOGITECH_UNIFYING_ALT_PID | LOGITECH_NANO_PID
+        )
+}
+
+/// Scan a raw USB Configuration Descriptor blob and extract all HID Keyboard
+/// and Mouse/Trackpad Interrupt-IN interfaces (supporting composite receivers
+/// like the Logitech K400+ Unifying receiver `046d:c52b`).
+pub fn discover_hid_interfaces(
+    vendor_id: u16,
+    product_id: u16,
+    config_blob: &[u8],
+) -> Result<(u8, Vec<HidInterfaceBinding>)> {
+    let mut config_value = 1u8;
+    let mut cur_iface: Option<InterfaceDescriptor> = None;
+    let mut bindings = Vec::new();
+    let unifying = is_logitech_unifying(vendor_id, product_id);
+
+    for item in walk_descriptors(config_blob) {
+        match item? {
+            Descriptor::Configuration(cfg) => {
+                config_value = cfg.b_configuration_value;
+            }
+            Descriptor::Interface(iface) => {
+                cur_iface = Some(iface);
+            }
+            Descriptor::Endpoint(ep) => {
+                let Some(iface) = cur_iface else { continue };
+                if iface.b_interface_class != USB_CLASS_HID
+                    || !ep.direction_in()
+                    || ep.transfer_type() != EndpointTransferType::Interrupt
+                {
+                    continue;
+                }
+                let role = match (iface.b_interface_subclass, iface.b_interface_protocol) {
+                    (USB_SUBCLASS_BOOT, USB_PROTO_KEYBOARD) => HidRole::Keyboard,
+                    (USB_SUBCLASS_BOOT, USB_PROTO_MOUSE) => HidRole::Mouse,
+                    _ => continue,
+                };
+                if bindings.iter().any(|b: &HidInterfaceBinding| b.interface_num == iface.b_interface_number)
+                {
+                    continue;
+                }
+                bindings.push(HidInterfaceBinding {
+                    interface_num: iface.b_interface_number,
+                    role,
+                    ep_num: ep.endpoint_number(),
+                    max_packet_size: ep.max_packet_size().max(8),
+                    interval: ep.b_interval.max(1),
+                    use_report_protocol: unifying && role == HidRole::Mouse,
+                });
+            }
+            Descriptor::Device(_) | Descriptor::Other { .. } => {}
+        }
+    }
+    Ok((config_value, bindings))
+}
+
+// ---------------------------------------------------------------------------
+// xHCI Input Context Builders (32B / 64B contexts + Hub Route String / TT)
+// ---------------------------------------------------------------------------
+
+/// Topology of a USB device attached either directly to a root port or 1 hop
+/// downstream of a USB Hub (such as Pi 4B's VL805 internal VLI USB 2.0 hub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbRoute {
+    pub root_port: u8,
+    /// Downstream hub port (0 when directly attached to root hub).
+    pub hub_port: u8,
+    /// xHCI Slot ID of parent High-Speed hub (0 when directly attached or High/Super speed).
+    pub tt_hub_slot_id: u8,
+    pub speed: PortSpeed,
+}
+
+impl UsbRoute {
+    pub const fn root(root_port: u8, speed: PortSpeed) -> Self {
+        Self { root_port, hub_port: 0, tt_hub_slot_id: 0, speed }
+    }
+
+    pub const fn behind_hub(
+        root_port: u8,
+        hub_port: u8,
+        tt_hub_slot_id: u8,
+        speed: PortSpeed,
+    ) -> Self {
+        Self { root_port, hub_port, tt_hub_slot_id, speed }
+    }
+
+    pub const fn route_string(self) -> u32 {
+        (self.hub_port as u32) & 0xF
+    }
+
+    pub const fn ep0_max_packet_size(self) -> u16 {
+        match self.speed {
+            PortSpeed::Low => 8,
+            PortSpeed::Full | PortSpeed::High => 64,
+            PortSpeed::Super | PortSpeed::SuperPlus => 512,
+            PortSpeed::Undefined => 8,
+        }
+    }
+}
+
+/// Convert USB 2.0 `bInterval` (ms for FS/LS, exponent for HS/SS) to xHCI
+/// Endpoint Context Interval (`125 µs * 2^interval`).
+pub fn xhci_interrupt_interval(speed: PortSpeed, b_interval: u8) -> u8 {
+    let b = b_interval.max(1);
+    match speed {
+        PortSpeed::High | PortSpeed::Super | PortSpeed::SuperPlus => (b - 1).min(15),
+        PortSpeed::Low | PortSpeed::Full | PortSpeed::Undefined => {
+            // b ms = b * 8 microframes; pick floor(log2(b * 8)) in [3..=10].
+            let microframes = u32::from(b) * 8;
+            let mut exp = 3u8;
+            while exp < 10 && (1u32 << (exp + 1)) <= microframes {
+                exp += 1;
+            }
+            exp
+        }
+    }
+}
+
+/// xHCI Device Context Index (DCI) for an IN endpoint (`1..=15` -> `3, 5, ..., 31`).
+pub const fn xhci_dci_in(ep_num: u8) -> u8 {
+    ep_num * 2 + 1
+}
+
+/// Populate an xHCI Input Context buffer for `AddressDevice` (Slot + EP0).
+pub fn write_address_device_context(
+    dma: &mut impl XhciDma,
+    ctx_id: usize,
+    ctx_size: usize,
+    route: UsbRoute,
+    ep0_ring_phys: u64,
+    ep0_mps: u16,
+    is_hub: bool,
+    hub_ports: u8,
+) {
+    // Zero Input Control (idx 0), Slot (idx 1), EP0 (idx 2).
+    for w in 0..(ctx_size * 3 / 4) {
+        dma.write32(ctx_id, w * 4, 0);
+    }
+    // Input Control Context: Add Slot (bit 0) + EP0 (bit 1).
+    dma.write32(ctx_id, 4, (1 << 0) | (1 << 1));
+
+    // Slot Context (index 1).
+    let slot_off = ctx_size;
+    let mut sc0 = (1u32 << 27) // Context Entries = 1 (EP0)
+        | ((u32::from(route.speed.code()) & 0xF) << 20)
+        | (route.route_string() & 0xF_FFFF);
+    if is_hub {
+        sc0 |= 1 << 26; // Hub flag
+    }
+    let mut sc1 = u32::from(route.root_port) << 16;
+    if is_hub {
+        sc1 |= u32::from(hub_ports) << 24;
+    }
+    let mut sc2 = 0u32;
+    if route.tt_hub_slot_id != 0
+        && matches!(route.speed, PortSpeed::Low | PortSpeed::Full)
+    {
+        sc2 |= u32::from(route.tt_hub_slot_id) | (u32::from(route.hub_port) << 8);
+    }
+    dma.write32(ctx_id, slot_off, sc0);
+    dma.write32(ctx_id, slot_off + 4, sc1);
+    dma.write32(ctx_id, slot_off + 8, sc2);
+
+    // EP0 Context (index 2): Control Bidirectional (EP Type = 4), CErr = 3.
+    let ep0_off = ctx_size * 2;
+    let ep1 = (3u32 << 1) | (4u32 << 3) | (u32::from(ep0_mps) << 16);
+    dma.write32(ctx_id, ep0_off + 4, ep1);
+    dma.write64(ctx_id, ep0_off + 8, (ep0_ring_phys & !0xF) | 1); // DCS = 1
+    dma.write32(ctx_id, ep0_off + 16, 8); // Average TRB length = 8
+}
+
+/// Populate an xHCI Input Context buffer for `ConfigureEndpoint` adding an Interrupt-IN endpoint.
+pub fn write_configure_int_in_context(
+    dma: &mut impl XhciDma,
+    ctx_id: usize,
+    ctx_size: usize,
+    route: UsbRoute,
+    dci: u8,
+    ring_phys: u64,
+    mps: u16,
+    interval: u8,
+) {
+    let total_ctxs = usize::from(dci) + 2;
+    for w in 0..(ctx_size * total_ctxs / 4) {
+        dma.write32(ctx_id, w * 4, 0);
+    }
+    // Input Control Context: Add Slot (bit 0) + target DCI.
+    dma.write32(ctx_id, 4, (1u32 << 0) | (1u32 << dci));
+
+    // Slot Context (index 1): Context Entries = max(1, dci).
+    let slot_off = ctx_size;
+    let sc0 = (u32::from(dci) << 27)
+        | ((u32::from(route.speed.code()) & 0xF) << 20)
+        | (route.route_string() & 0xF_FFFF);
+    let sc1 = u32::from(route.root_port) << 16;
+    let mut sc2 = 0u32;
+    if route.tt_hub_slot_id != 0
+        && matches!(route.speed, PortSpeed::Low | PortSpeed::Full)
+    {
+        sc2 |= u32::from(route.tt_hub_slot_id) | (u32::from(route.hub_port) << 8);
+    }
+    dma.write32(ctx_id, slot_off, sc0);
+    dma.write32(ctx_id, slot_off + 4, sc1);
+    dma.write32(ctx_id, slot_off + 8, sc2);
+
+    // Target Endpoint Context (index dci + 1): Interrupt IN (EP Type = 7), CErr = 3.
+    let ep_off = ctx_size * (usize::from(dci) + 1);
+    let ep0 = u32::from(xhci_interrupt_interval(route.speed, interval)) << 16;
+    let ep1 = (3u32 << 1) | (7u32 << 3) | (u32::from(mps) << 16);
+    let ep4 = u32::from(mps) | (u32::from(mps) << 16); // Avg TRB len + Max ESIT Payload Lo
+    dma.write32(ctx_id, ep_off, ep0);
+    dma.write32(ctx_id, ep_off + 4, ep1);
+    dma.write64(ctx_id, ep_off + 8, (ring_phys & !0xF) | 1);
+    dma.write32(ctx_id, ep_off + 16, ep4);
+}
+
+// ---------------------------------------------------------------------------
+// Live xHCI HID Host Manager (Root Ports + 1-Level Hubs + Composite K400+)
+// ---------------------------------------------------------------------------
+
+struct ActiveHidEndpoint {
+    slot_id: u8,
+    dci: u8,
+    role: HidRole,
+    report_protocol: bool,
+    mps: u16,
+    ring: TrbRing,
+    data_buf: DmaBuf,
+    kbd: BootKeyboard,
+}
+
+/// High-level xHCI USB HID host supporting direct and hub-attached keyboards,
+/// mice, and Logitech K400+ Unifying receivers (`046d:c52b`).
+pub struct XhciHidHost<'a, R: XhciRegs, D: XhciDma> {
+    xhci: Xhci<'a, R, D>,
+    cmd_ring: TrbRing,
+    event_ring: EventRing,
+    dcbaa: DmaBuf,
+    ctx_size: usize,
+    endpoints: Vec<ActiveHidEndpoint>,
+    kbd_bytes: VecDeque<u8>,
+    media_events: VecDeque<MediaKey>,
+    cursor: CursorState,
+}
+
+impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
+    pub fn init(regs: &'a R, dma: &'a mut D) -> Result<Self> {
+        let mut xhci = Xhci::new(regs, dma);
+        let cfg = InitConfig::default();
+        let info = xhci.init(&cfg)?;
+        let ctx_size = usize::from(xhci.caps().context_size);
+        Ok(Self {
+            xhci,
+            cmd_ring: info.cmd_ring,
+            event_ring: info.event_ring,
+            dcbaa: info.dcbaa,
+            ctx_size,
+            endpoints: Vec::new(),
+            kbd_bytes: VecDeque::new(),
+            media_events: VecDeque::new(),
+            cursor: CursorState::default(),
+        })
+    }
+
+    pub fn active_endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        self.cursor.set_screen(width, height);
+    }
+
+    pub fn kbd_pending(&self) -> bool {
+        !self.kbd_bytes.is_empty()
+    }
+
+    pub fn pop_kbd_bytes(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            let Some(b) = self.kbd_bytes.pop_front() else { break };
+            out[n] = b;
+            n += 1;
+        }
+        n
+    }
+
+    pub fn pop_media_key(&mut self) -> Option<MediaKey> {
+        self.media_events.pop_front()
+    }
+
+    /// Scan all root ports, enumerate connected USB hubs (1 level deep, as on
+    /// Pi 4B's VL805 internal VLI hub), and bind all HID Keyboard/Mouse endpoints.
+    pub fn enumerate_hid_devices(&mut self) -> usize {
+        let max_ports = self.xhci.caps().max_ports;
+        for port in 1..=max_ports {
+            let Ok(portsc) = self.xhci.read_portsc(port) else { continue };
+            if portsc & PORTSC_CCS == 0 {
+                continue;
+            }
+            let Ok(post) = self.xhci.port_enable(port) else { continue };
+            let speed = PortSpeed::from_portsc(post);
+            let _ = self.probe_device(UsbRoute::root(port, speed), true);
+        }
+        self.endpoints.len()
+    }
+
+    fn make_setup(
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        w_length: u16,
+        trt: SetupDataStage,
+    ) -> SetupStageTrb {
+        SetupStageTrb {
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            w_length,
+            transfer_length: 8,
+            trt,
+            flags: TrbFlags::IDT,
+        }
+    }
+
+    fn run_command(&mut self, cmd: Trb) -> Result<CommandCompletionEventTrb> {
+        self.xhci.submit_command(&mut self.cmd_ring, &cmd)?;
+        for _ in 0..64 {
+            match self.xhci.wait_event(&mut self.event_ring)? {
+                Trb::CommandCompletionEvent(ev) => {
+                    if ev.completion_code == COMPLETION_SUCCESS {
+                        return Ok(ev);
+                    }
+                    return Err("usb-hid: xhci command failed");
+                }
+                _ => continue,
+            }
+        }
+        Err("usb-hid: command completion timeout")
+    }
+
+    fn wait_transfer(&mut self, slot_id: u8) -> Result<()> {
+        for _ in 0..64 {
+            match self.xhci.wait_event(&mut self.event_ring)? {
+                Trb::TransferEvent(ev) if ev.slot_id == slot_id => {
+                    if ev.completion_code == COMPLETION_SUCCESS
+                        || ev.completion_code == COMPLETION_SHORT_PACKET
+                    {
+                        return Ok(());
+                    }
+                    return Err("usb-hid: control transfer error");
+                }
+                _ => continue,
+            }
+        }
+        Err("usb-hid: transfer timeout")
+    }
+
+    fn control_transfer(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut TrbRing,
+        setup: SetupStageTrb,
+        data_buf: Option<&DmaBuf>,
+        dir_in: bool,
+    ) -> Result<()> {
+        let status = StatusStageTrb {
+            direction_in: !(dir_in && setup.w_length > 0),
+            flags: TrbFlags::IOC,
+        };
+        if let Some(buf) = data_buf
+            && setup.w_length > 0
+        {
+            let data = DataStageTrb {
+                buffer: buf.phys,
+                length: u32::from(setup.w_length),
+                td_size: 0,
+                direction_in: dir_in,
+                flags: TrbFlags::NONE,
+            };
+            self.xhci.submit_transfer(
+                ep0_ring,
+                &[Trb::SetupStage(setup), Trb::DataStage(data), Trb::StatusStage(status)],
+                slot_id,
+                1,
+            )?;
+        } else {
+            self.xhci.submit_transfer(
+                ep0_ring,
+                &[Trb::SetupStage(setup), Trb::StatusStage(status)],
+                slot_id,
+                1,
+            )?;
+        }
+        self.wait_transfer(slot_id)
+    }
+
+    fn probe_device(&mut self, route: UsbRoute, recurse_hub: bool) -> Result<()> {
+        let enable_ev =
+            self.run_command(Trb::EnableSlotCommand(EnableSlotCommandTrb { flags: TrbFlags::NONE }))?;
+        let slot_id = enable_ev.slot_id;
+        if slot_id == 0 {
+            return Err("usb-hid: invalid slot id");
+        }
+
+        let dev_ctx = self.xhci.dma_mut().alloc(self.ctx_size * 32, 64)?;
+        let input_ctx = self.xhci.dma_mut().alloc(self.ctx_size * 33, 64)?;
+        let mut ep0_ring = self.xhci.alloc_trb_ring(32)?;
+        self.xhci.dma_mut().write64(self.dcbaa.id, usize::from(slot_id) * 8, dev_ctx.phys);
+        self.xhci.dma_mut().sync_for_device(self.dcbaa.phys, self.dcbaa.len);
+
+        write_address_device_context(
+            self.xhci.dma_mut(),
+            input_ctx.id,
+            self.ctx_size,
+            route,
+            ep0_ring.buf.phys,
+            route.ep0_max_packet_size(),
+            false,
+            0,
+        );
+        self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
+        self.run_command(Trb::AddressDeviceCommand(AddressDeviceCommandTrb {
+            input_context: input_ctx.phys,
+            bsr: false,
+            flags: TrbFlags::NONE.with_slot(slot_id),
+        }))?;
+
+        let ctrl_buf = self.xhci.dma_mut().alloc(256, 64)?;
+        let get_dev = Self::make_setup(
+            0x80,
+            USB_REQ_GET_DESCRIPTOR,
+            u16::from(USB_DESC_DEVICE) << 8,
+            0,
+            18,
+            SetupDataStage::In,
+        );
+        self.control_transfer(slot_id, &mut ep0_ring, get_dev, Some(&ctrl_buf), true)?;
+        self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, 18);
+        let mut raw_dev = [0u8; 18];
+        self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut raw_dev);
+        let dev_desc = DeviceDescriptor::parse(&raw_dev)?;
+
+        // Read full Configuration 0 descriptor.
+        let get_cfg_hdr = Self::make_setup(
+            0x80,
+            USB_REQ_GET_DESCRIPTOR,
+            u16::from(USB_DESC_CONFIGURATION) << 8,
+            0,
+            9,
+            SetupDataStage::In,
+        );
+        self.control_transfer(slot_id, &mut ep0_ring, get_cfg_hdr, Some(&ctrl_buf), true)?;
+        self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, 9);
+        let mut raw_cfg_hdr = [0u8; 9];
+        self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut raw_cfg_hdr);
+        let cfg_hdr = ConfigDescriptor::parse(&raw_cfg_hdr)?;
+        let total_len = usize::from(cfg_hdr.w_total_length).min(256);
+        let get_cfg_all = Self::make_setup(
+            0x80,
+            USB_REQ_GET_DESCRIPTOR,
+            u16::from(USB_DESC_CONFIGURATION) << 8,
+            0,
+            total_len as u16,
+            SetupDataStage::In,
+        );
+        self.control_transfer(slot_id, &mut ep0_ring, get_cfg_all, Some(&ctrl_buf), true)?;
+        self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, total_len);
+        let mut cfg_blob = alloc::vec![0u8; total_len];
+        self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut cfg_blob);
+
+        let set_cfg = Self::make_setup(
+            0x00,
+            USB_REQ_SET_CONFIGURATION,
+            u16::from(cfg_hdr.b_configuration_value),
+            0,
+            0,
+            SetupDataStage::NoData,
+        );
+        self.control_transfer(slot_id, &mut ep0_ring, set_cfg, None, false)?;
+
+        // Hub branch: enumerate 1 hop of downstream ports (VL805 internal VLI hub).
+        if dev_desc.b_device_class == USB_CLASS_HUB && recurse_hub {
+            let desc_type = if matches!(route.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
+                HUB_DESC_TYPE_USB3
+            } else {
+                HUB_DESC_TYPE_USB2
+            };
+            let get_hub = Self::make_setup(
+                0xA0,
+                USB_REQ_GET_DESCRIPTOR,
+                u16::from(desc_type) << 8,
+                0,
+                9,
+                SetupDataStage::In,
+            );
+            if self.control_transfer(slot_id, &mut ep0_ring, get_hub, Some(&ctrl_buf), true).is_ok()
+            {
+                self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, 9);
+                let mut hub_raw = [0u8; 9];
+                self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut hub_raw);
+                let nports = hub_raw[2].min(8);
+                write_address_device_context(
+                    self.xhci.dma_mut(),
+                    input_ctx.id,
+                    self.ctx_size,
+                    route,
+                    ep0_ring.buf.phys,
+                    u16::from(dev_desc.b_max_packet_size0.max(8)),
+                    true,
+                    nports,
+                );
+                self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
+                let _ = self.run_command(Trb::ConfigureEndpointCommand(
+                    ConfigureEndpointCommandTrb {
+                        input_context: input_ctx.phys,
+                        deconfigure: false,
+                        flags: TrbFlags::NONE.with_slot(slot_id),
+                    },
+                ));
+
+                for hp in 1..=nports {
+                    let pwr = Self::make_setup(
+                        0x23,
+                        USB_REQ_SET_FEATURE,
+                        HUB_PORT_FEATURE_POWER,
+                        u16::from(hp),
+                        0,
+                        SetupDataStage::NoData,
+                    );
+                    let _ = self.control_transfer(slot_id, &mut ep0_ring, pwr, None, false);
+                }
+                for hp in 1..=nports {
+                    let Some(child_speed) = self.reset_hub_port(slot_id, &mut ep0_ring, &ctrl_buf, hp)
+                    else {
+                        continue;
+                    };
+                    let tt_slot = if matches!(route.speed, PortSpeed::High)
+                        && matches!(child_speed, PortSpeed::Low | PortSpeed::Full)
+                    {
+                        slot_id
+                    } else {
+                        0
+                    };
+                    let child_route = UsbRoute::behind_hub(route.root_port, hp, tt_slot, child_speed);
+                    let _ = self.probe_device(child_route, false);
+                }
+            }
+            return Ok(());
+        }
+
+        // HID branch: discover Keyboard & Mouse/Trackpad interfaces (Logitech K400+ has both).
+        let (_, bindings) = discover_hid_interfaces(dev_desc.id_vendor, dev_desc.id_product, &cfg_blob)?;
+        for b in bindings {
+            let proto = if b.use_report_protocol { HID_PROTOCOL_REPORT } else { HID_PROTOCOL_BOOT };
+            let set_proto = Self::make_setup(
+                0x21,
+                HID_REQ_SET_PROTOCOL,
+                proto,
+                u16::from(b.interface_num),
+                0,
+                SetupDataStage::NoData,
+            );
+            let _ = self.control_transfer(slot_id, &mut ep0_ring, set_proto, None, false);
+            let set_idle = Self::make_setup(
+                0x21,
+                HID_REQ_SET_IDLE,
+                0,
+                u16::from(b.interface_num),
+                0,
+                SetupDataStage::NoData,
+            );
+            let _ = self.control_transfer(slot_id, &mut ep0_ring, set_idle, None, false);
+
+            let dci = xhci_dci_in(b.ep_num);
+            let ring = self.xhci.alloc_trb_ring(16)?;
+            let data_buf = self.xhci.dma_mut().alloc(usize::from(b.max_packet_size).max(16), 64)?;
+            write_configure_int_in_context(
+                self.xhci.dma_mut(),
+                input_ctx.id,
+                self.ctx_size,
+                route,
+                dci,
+                ring.buf.phys,
+                b.max_packet_size,
+                b.interval,
+            );
+            self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
+            if self
+                .run_command(Trb::ConfigureEndpointCommand(ConfigureEndpointCommandTrb {
+                    input_context: input_ctx.phys,
+                    deconfigure: false,
+                    flags: TrbFlags::NONE.with_slot(slot_id),
+                }))
+                .is_ok()
+            {
+                let mut ep = ActiveHidEndpoint {
+                    slot_id,
+                    dci,
+                    role: b.role,
+                    report_protocol: b.use_report_protocol,
+                    mps: b.max_packet_size,
+                    ring,
+                    data_buf,
+                    kbd: BootKeyboard::new(),
+                };
+                self.arm_interrupt_in(&mut ep)?;
+                self.endpoints.push(ep);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_hub_port(
+        &mut self,
+        hub_slot: u8,
+        ep0_ring: &mut TrbRing,
+        buf: &DmaBuf,
+        port: u8,
+    ) -> Option<PortSpeed> {
+        let get_st =
+            Self::make_setup(0xA3, USB_REQ_GET_STATUS, 0, u16::from(port), 4, SetupDataStage::In);
+        self.control_transfer(hub_slot, ep0_ring, get_st, Some(buf), true).ok()?;
+        self.xhci.dma_mut().sync_for_cpu(buf.phys, 4);
+        let mut raw = [0u8; 4];
+        self.xhci.dma_mut().read_bytes(buf.id, 0, &mut raw);
+        let status = u16::from_le_bytes([raw[0], raw[1]]);
+        if status & HUB_PORT_STATUS_CONNECTION == 0 {
+            return None;
+        }
+        let rst = Self::make_setup(
+            0x23,
+            USB_REQ_SET_FEATURE,
+            HUB_PORT_FEATURE_RESET,
+            u16::from(port),
+            0,
+            SetupDataStage::NoData,
+        );
+        self.control_transfer(hub_slot, ep0_ring, rst, None, false).ok()?;
+        for _ in 0..64 {
+            self.control_transfer(hub_slot, ep0_ring, get_st, Some(buf), true).ok()?;
+            self.xhci.dma_mut().sync_for_cpu(buf.phys, 4);
+            self.xhci.dma_mut().read_bytes(buf.id, 0, &mut raw);
+            let st = u16::from_le_bytes([raw[0], raw[1]]);
+            if st & HUB_PORT_STATUS_RESET == 0 && st & HUB_PORT_STATUS_ENABLE != 0 {
+                for feat in [HUB_PORT_FEATURE_C_CONNECTION, HUB_PORT_FEATURE_C_RESET] {
+                    let clr = Self::make_setup(
+                        0x23,
+                        USB_REQ_CLEAR_FEATURE,
+                        feat,
+                        u16::from(port),
+                        0,
+                        SetupDataStage::NoData,
+                    );
+                    let _ = self.control_transfer(hub_slot, ep0_ring, clr, None, false);
+                }
+                return Some(if st & HUB_PORT_STATUS_LOW_SPEED != 0 {
+                    PortSpeed::Low
+                } else if st & HUB_PORT_STATUS_HIGH_SPEED != 0 {
+                    PortSpeed::High
+                } else {
+                    PortSpeed::Full
+                });
+            }
+        }
+        None
+    }
+
+    fn arm_interrupt_in(&mut self, ep: &mut ActiveHidEndpoint) -> Result<()> {
+        let trb = NormalTrb {
+            buffer: ep.data_buf.phys,
+            length: u32::from(ep.mps),
+            td_size: 0,
+            flags: TrbFlags::IOC | TrbFlags::ISP,
+        };
+        self.xhci.submit_transfer(&mut ep.ring, &[Trb::Normal(trb)], ep.slot_id, ep.dci)
+    }
+
+    /// Non-blocking poll of pending xHCI Transfer Events; appends decoded
+    /// keyboard UTF-8 bytes internally and emits clamped mouse samples.
+    pub fn poll(&mut self, mouse_out: &mut Vec<MouseSample>) {
+        for _ in 0..32 {
+            let Ok(Some(ev)) = self.xhci.next_event(&mut self.event_ring) else {
+                break;
+            };
+            let Trb::TransferEvent(te) = ev else { continue };
+            let Some(idx) = self.endpoints.iter().position(|ep| {
+                ep.slot_id == te.slot_id
+                    && te.trb_pointer >= ep.ring.buf.phys
+                    && te.trb_pointer < ep.ring.buf.phys + ep.ring.buf.len as u64
+            }) else {
+                continue;
+            };
+            let mut raw = [0u8; 64];
+            let mps = usize::from(self.endpoints[idx].mps).min(raw.len());
+            let phys = self.endpoints[idx].data_buf.phys;
+            let buf_id = self.endpoints[idx].data_buf.id;
+            if te.completion_code == COMPLETION_SUCCESS || te.completion_code == COMPLETION_SHORT_PACKET {
+                let xferred = mps.saturating_sub(te.length as usize).min(mps);
+                self.xhci.dma_mut().sync_for_cpu(phys, mps);
+                self.xhci.dma_mut().read_bytes(buf_id, 0, &mut raw[..mps]);
+                let slice = if xferred > 0 { &raw[..xferred] } else { &raw[..mps] };
+                let role = self.endpoints[idx].role;
+                let report_proto = self.endpoints[idx].report_protocol;
+                match role {
+                    HidRole::Keyboard => {
+                        if let Ok(delta) = self.endpoints[idx].kbd.update(slice) {
+                            self.cursor.mods = hid_modifiers_to_r9(delta.modifiers);
+                            for &usage in delta.pressed.as_slice() {
+                                if let Some(ch) = hid_usage_to_char(usage, delta.modifiers) {
+                                    let mut enc = [0u8; 4];
+                                    let s = ch.encode_utf8(&mut enc);
+                                    for &b in s.as_bytes() {
+                                        self.kbd_bytes.push_back(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HidRole::Mouse => {
+                        if let Ok(ev) = decode_pointer_report(slice, report_proto) {
+                            match ev {
+                                HidPointerEvent::Pointer(p) => self.cursor.apply(p, mouse_out),
+                                HidPointerEvent::Media(m) => self.media_events.push_back(m),
+                                HidPointerEvent::None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            // Re-arm interrupt-IN transfer for the next report.
+            let mut ep = self.endpoints.swap_remove(idx);
+            let _ = self.arm_interrupt_in(&mut ep);
+            self.endpoints.push(ep);
+        }
+    }
+}

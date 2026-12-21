@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "crypto", "ds", "venti", "fossil"]
+members = ["aarch64", "x86_64", "port", "drivers", "riscv64", "xtask", "crypto", "ds", "venti", "fossil"]
 # Standalone userland libraries under sys/src/lib keep their own workspace
 # roots; fossil consumes r9-rbac as a path dependency.
 exclude = [

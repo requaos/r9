@@ -21,20 +21,20 @@ pub struct Caller {
 
 impl Caller {
     pub fn current() -> Caller {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             if let Some(caller) = testing::get() {
                 return caller;
             }
             return Caller::single_user();
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             Caller::from_hooks()
         }
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     pub(crate) fn from_hooks() -> Caller {
         match crate::devcons::current_user() {
             Ok(user) => Caller {
@@ -201,8 +201,8 @@ pub fn require_admin(caller: &Caller, capability: &str) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testing {
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
     use super::Caller;
     use std::cell::RefCell;
 
@@ -214,7 +214,7 @@ pub(crate) mod testing {
         CALLER.with(|slot| slot.borrow().clone())
     }
 
-    pub(crate) fn caller(user: &[u8], is_eve: bool, pid: u64, noteid: u64) -> Caller {
+    pub fn caller(user: &[u8], is_eve: bool, pid: u64, noteid: u64) -> Caller {
         Caller {
             user: user.to_vec(),
             is_eve,
@@ -239,7 +239,7 @@ pub(crate) mod testing {
         CallerGuard { prev }
     }
 
-    pub(crate) fn with<R>(caller: Caller, f: impl FnOnce() -> R) -> R {
+    pub fn with<R>(caller: Caller, f: impl FnOnce() -> R) -> R {
         let _guard = enter(caller);
         f()
     }

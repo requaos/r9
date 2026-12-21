@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::{MutexGuard, Once};
 
 use crate::dat::{Chan, ORDWR, OREAD, OWRITE};
-use crate::virtio::BlkReq;
+use crate::devsd::BlkReq;
 use crate::{Result, devsd};
 
 const EIO: &str = "devsd: i/o error";

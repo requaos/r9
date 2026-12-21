@@ -34,7 +34,7 @@ use std::cell::{Cell, RefCell};
 
 use port::dat::{Chan, ORDWR, OREAD, OWRITE};
 use port::smp::{LockRank, SmpArch, rank_after_release, rank_before_acquire, register_arch};
-use port::virtio::BlkReq;
+use port::devsd::BlkReq;
 use port::{Result, devcons, devsd};
 
 const SECTOR: usize = 512;

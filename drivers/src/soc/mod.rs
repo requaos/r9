@@ -1,0 +1,30 @@
+#[cfg(any(test, feature = "drv-rk3588-soc"))]
+pub mod rk3588_soc;
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
+pub mod rk3588_aux;
+#[cfg(any(test, feature = "drv-rk3588-thermal-fan"))]
+pub mod rk3588_thermal_fan;
+#[cfg(any(test, feature = "drv-k1-soc"))]
+pub mod k1_soc;
+#[cfg(any(test, feature = "drv-k1-aux"))]
+pub mod k1_aux;
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
+pub mod bcm2711_aux;
+
+#[cfg(test)]
+mod rk3588_soc_tests;
+
+#[cfg(test)]
+mod rk3588_aux_tests;
+
+#[cfg(test)]
+mod rk3588_thermal_fan_tests;
+
+#[cfg(test)]
+mod k1_soc_tests;
+
+#[cfg(test)]
+mod k1_aux_tests;
+
+#[cfg(test)]
+mod bcm2711_aux_tests;

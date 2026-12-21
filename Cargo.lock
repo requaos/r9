@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "aarch64-cpu",
  "bitstruct",
+ "drivers",
  "num_enum",
  "port",
 ]
@@ -409,6 +410,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "drivers"
+version = "0.1.0"
+dependencies = [
+ "port",
+]
+
+[[package]]
 name = "ds"
 version = "0.1.0"
 dependencies = [
@@ -722,6 +730,7 @@ dependencies = [
 name = "riscv64"
 version = "0.1.0"
 dependencies = [
+ "drivers",
  "port",
  "sbi-rt",
 ]
@@ -1182,6 +1191,7 @@ version = "0.1.0"
 dependencies = [
  "bit_field",
  "bitstruct",
+ "drivers",
  "port",
  "seq-macro",
  "static_assertions",

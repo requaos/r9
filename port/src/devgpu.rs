@@ -3372,8 +3372,8 @@ fn host_blit_inner<B: GpuBackend>(
     .map(|_| ())
 }
 
-#[cfg(test)]
-pub(crate) fn host_blit_for_test<B: GpuBackend>(
+#[cfg(any(test, feature = "test-support"))]
+pub fn host_blit_for_test<B: GpuBackend>(
     device: &mut GpuDevice<B>,
     cmd: &crate::devdraw::BlitCmd,
     rows: &mut alloc::vec::Vec<u8>,

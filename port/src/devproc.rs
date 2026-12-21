@@ -178,7 +178,7 @@ fn note_group_hooks() -> Result<NoteGroupHooks> {
 }
 
 /// The calling process's note group, when the arch hooks are installed.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 pub(crate) fn current_noteid() -> Option<u64> {
     let hooks = {
         let node = LockNode::new();

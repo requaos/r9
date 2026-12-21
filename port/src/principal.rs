@@ -249,7 +249,7 @@ pub fn of(pid: u64) -> Option<Principal> {
 /// Whether a bound, verified principal session for `pid` carries `capability`.
 /// `None` means no principal session is bound (single-user / unbound hostowner).
 pub(crate) fn current_allows(pid: u64, capability: &str) -> Option<bool> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(allowed) = test_support::lookup(pid, capability) {
         return Some(allowed);
     }
@@ -535,8 +535,8 @@ pub(crate) fn reset() {
     t.members = RoaringBitmap::new();
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use alloc::vec::Vec;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -573,7 +573,7 @@ pub(crate) mod test_support {
         CapabilityGuard { pid, prev }
     }
 
-    pub(crate) fn with<R>(pid: u64, allowed: &[&str], f: impl FnOnce() -> R) -> R {
+    pub fn with<R>(pid: u64, allowed: &[&str], f: impl FnOnce() -> R) -> R {
         let _guard = bind(pid, allowed);
         f()
     }
