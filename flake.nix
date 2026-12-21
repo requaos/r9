@@ -1926,13 +1926,25 @@ EARLY
         # (iso-builder) is the q35 channel's venue (X64-05) and the tap
         # venue is Linux's.
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # LB-4 Step 3: boot-r9-net-smoke-x64 on the launch base (one net-smoke config, venue overrides).
           boot-r9-net-smoke-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke-x64" ./nix/gates/smoke-r9-net-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-smoke-x64";
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps pkgs.jq ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-''${R9_ROOT:-$PWD}}/target/gates/smoke-r9-net-x64"
+                SLIRP_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:17010-:17010,hostfwd=tcp:127.0.0.1:5670-:567 -device virtio-net-pci-non-transitional,netdev=n0"
+                USER_QEMU_ARGV="''${R9_QEMU_ARGV:-}"
+                unset R9_QEMU_ARGV
+                if [ -n "$USER_QEMU_ARGV" ]; then
+                  QEMU_ARGS=$(jq -nc --arg s "$USER_QEMU_ARGV $SLIRP_ARGS" '$s | split(" ") | map(select(length > 0))')
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm --set "venue.qemuArgs=$QEMU_ARGS" ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                else
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                fi
+              '';
+            }}/bin/boot-r9-net-smoke-x64";
           };
           # SCALE-AUDIT M8, the first leg: device memory above the 4 GiB
           # alias.  The net gate with the nicbar= token placing the NIC's
@@ -1940,82 +1952,123 @@ EARLY
           # the line that says so.  (A second leg needs no app: at 8G and
           # above SeaBIOS itself places the BAR high — 448 GiB on the KVM
           # host — and the high-frames app below runs on that.)
+          # LB-4 Step 3: boot-r9-net-smoke-high-bar-x64 on the launch base (one net-smoke config, venue overrides).
           boot-r9-net-smoke-high-bar-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke-high-bar-x64" ./nix/gates/smoke-r9-net-x64.sh ''
-                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-high-bar-x64"
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_ISO_APPEND="nicbar=0x180000000"
-              export R9_REQUIRE="pci: bar4 0x180000000+0x4000 above the 4 GiB alias: mapped"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-bar-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-smoke-high-bar-x64";
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps pkgs.jq ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-''${R9_ROOT:-$PWD}}/target/gates/net-smoke-high-bar-x64"
+                export R9_ISO_APPEND="nicbar=0x180000000"
+                export R9_REQUIRE="pci: bar4 0x180000000+0x4000 above the 4 GiB alias: mapped"
+                SLIRP_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:17010-:17010,hostfwd=tcp:127.0.0.1:5670-:567 -device virtio-net-pci-non-transitional,netdev=n0"
+                USER_QEMU_ARGV="''${R9_QEMU_ARGV:-}"
+                unset R9_QEMU_ARGV
+                if [ -n "$USER_QEMU_ARGV" ]; then
+                  QEMU_ARGS=$(jq -nc --arg s "$USER_QEMU_ARGV $SLIRP_ARGS" '$s | split(" ") | map(select(length > 0))')
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm --set "venue.qemuArgs=$QEMU_ARGS" ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                else
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                fi
+              '';
+            }}/bin/boot-r9-net-smoke-high-bar-x64";
           };
           # SCALE-AUDIT M12: DMA reaches every frame the allocator manages.
           # The net gate on an 8G guest with palloc_high_first=1 — every
           # frame the kernel hands out lies above 4 GiB, the NIC's rings
           # and buffers among them — and the driver requires the line that
           # says the first such frame was handed out.
+          # LB-4 Step 3: boot-r9-net-smoke-high-frames-x64 on the launch base (one net-smoke config, venue overrides).
           boot-r9-net-smoke-high-frames-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke-high-frames-x64" ./nix/gates/smoke-r9-net-x64.sh ''
-                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-high-frames-x64"
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_MEM="8G"
-              export R9_ISO_APPEND="palloc_high_first=1"
-              export R9_REQUIRE="palloc: first frame above 4 GiB handed out"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-frames-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-smoke-high-frames-x64";
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps pkgs.jq ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-''${R9_ROOT:-$PWD}}/target/gates/net-smoke-high-frames-x64"
+                export R9_MEM="8G"
+                export R9_ISO_APPEND="palloc_high_first=1"
+                export R9_REQUIRE="palloc: first frame above 4 GiB handed out"
+                SLIRP_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:17010-:17010,hostfwd=tcp:127.0.0.1:5670-:567 -device virtio-net-pci-non-transitional,netdev=n0"
+                USER_QEMU_ARGV="''${R9_QEMU_ARGV:-}"
+                unset R9_QEMU_ARGV
+                if [ -n "$USER_QEMU_ARGV" ]; then
+                  QEMU_ARGS=$(jq -nc --arg s "$USER_QEMU_ARGV $SLIRP_ARGS" '$s | split(" ") | map(select(length > 0))')
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm --set "venue.qemuArgs=$QEMU_ARGS" ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                else
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                fi
+              '';
+            }}/bin/boot-r9-net-smoke-high-frames-x64";
           };
           # SCALE-AUDIT M12, the IOMMU check: the net gate with qemu's
           # emulated Intel IOMMU between the devices and the memory.  The
           # kernel reads the DMAR table and each unit's status, says
           # whether it is translating, and its physical DMA addresses
           # reach their frames through the untranslated unit.
+          # LB-4 Step 3: boot-r9-net-smoke-iommu-x64 on the launch base (one net-smoke config, venue overrides).
           boot-r9-net-smoke-iommu-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke-iommu-x64" ./nix/gates/smoke-r9-net-x64.sh ''
-                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-iommu-x64"
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_QEMU_ARGV="-machine kernel-irqchip=split -device intel-iommu"
-              export R9_REQUIRE="q35: iommu: DMAR"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-iommu-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-smoke-iommu-x64";
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps pkgs.jq ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-''${R9_ROOT:-$PWD}}/target/gates/net-smoke-iommu-x64"
+                export R9_REQUIRE="q35: iommu: DMAR"
+                SLIRP_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:17010-:17010,hostfwd=tcp:127.0.0.1:5670-:567 -device virtio-net-pci-non-transitional,netdev=n0"
+                QEMU_ARGS=$(jq -nc --arg s "-machine kernel-irqchip=split -device intel-iommu $SLIRP_ARGS" '$s | split(" ") | map(select(length > 0))')
+                unset R9_QEMU_ARGV
+                exec ${self.packages.${system}.r9-vm}/bin/r9-vm --set "venue.qemuArgs=$QEMU_ARGS" ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+              '';
+            }}/bin/boot-r9-net-smoke-iommu-x64";
           };
           # SCALE-AUDIT M13: UEFI.  The net gate with an ISO that boots by
           # EFI too, on OVMF: the kernel reads the EFI system table the
           # loader hands over and the driver requires the line that says
           # so.  (The BIOS ISO of every other gate is byte-identical to
           # before: --efi adds the entry, it changes nothing else.)
+          # LB-4 Step 3: boot-r9-net-smoke-uefi-x64 on the launch base (one net-smoke config, venue overrides).
           boot-r9-net-smoke-uefi-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke-uefi-x64" ./nix/gates/smoke-r9-net-x64.sh ''
-                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-uefi-x64"
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_UEFI="1"
-              export R9_QEMU_ARGV="-bios ${pkgs.OVMF.fd}/FV/OVMF.fd"
-              export R9_REQUIRE="q35: boot: efi system table"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-uefi-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-smoke-uefi-x64";
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps pkgs.jq ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-''${R9_ROOT:-$PWD}}/target/gates/net-smoke-uefi-x64"
+                export R9_REQUIRE="q35: boot: efi system table"
+                export R9_UEFI="1"
+                unset R9_QEMU_ARGV
+                exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+              '';
+            }}/bin/boot-r9-net-smoke-uefi-x64";
           };
           # SCALE-AUDIT M6: the kernel heap grows from the frame allocator.
           # The net gate with the heapselftest=1 boot token: more blocks
           # live at once than the 32 MiB arena holds, every one freed at
           # once (more headers than the side table used to have), as many
           # taken back; the driver requires the line that says so.
+          # LB-4 Step 3: boot-r9-net-smoke-heap-growth-x64 on the launch base (one net-smoke config, venue overrides).
           boot-r9-net-smoke-heap-growth-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-smoke-heap-growth-x64" ./nix/gates/smoke-r9-net-x64.sh ''
-              export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-heap-growth-x64"
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_ISO_APPEND="heapselftest=1"
-              export R9_REQUIRE="heap: selftest ok"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-heap-growth-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-smoke-heap-growth-x64";
+              runtimeInputs = [ pkgs.iproute2 pkgs.procps pkgs.jq ];
+              text = ''
+                export R9_GATE_OUT="''${R9_GATE_OUT:-''${R9_ROOT:-$PWD}}/target/gates/net-smoke-heap-growth-x64"
+                export R9_ISO_APPEND="heapselftest=1"
+                export R9_REQUIRE="heap: selftest ok"
+                SLIRP_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:17010-:17010,hostfwd=tcp:127.0.0.1:5670-:567 -device virtio-net-pci-non-transitional,netdev=n0"
+                USER_QEMU_ARGV="''${R9_QEMU_ARGV:-}"
+                unset R9_QEMU_ARGV
+                if [ -n "$USER_QEMU_ARGV" ]; then
+                  QEMU_ARGS=$(jq -nc --arg s "$USER_QEMU_ARGV $SLIRP_ARGS" '$s | split(" ") | map(select(length > 0))')
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm --set "venue.qemuArgs=$QEMU_ARGS" ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                else
+                  exec ${self.packages.${system}.r9-vm}/bin/r9-vm ${self.outPath}/gates/nix/smoke-r9-net-x64.nix "$@"
+                fi
+              '';
+            }}/bin/boot-r9-net-smoke-heap-growth-x64";
           };
           boot-r9-net-soak-x64 = {
             type = "app";
