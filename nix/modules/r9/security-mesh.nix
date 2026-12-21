@@ -327,6 +327,11 @@ in
           default = 60;
           description = "CRL poll interval in seconds.";
         };
+        keyFile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Optional key file passed as crlsync -k; null uses /mnt/factotum/ctl.";
+        };
         sources = mkOption {
           type = types.listOf types.str;
           default = [ ];

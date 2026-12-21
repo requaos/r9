@@ -56,6 +56,7 @@
   services.crlsync = {
     enable = true;
     pollIntervalSec = 60;
+    keyFile = "/adm/mesh/login.keys";
     sources = [ "/n/dom/acme.r9/revoked.roar" ];
     targetPath = "/cfg/r9/revoked.roar";
   };

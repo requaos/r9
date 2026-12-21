@@ -445,7 +445,12 @@ fn valid_fixtures_emit_real_service_units_and_config_files() {
     let security = fixture_compiled("valid-sec-roads-mig.nix");
     assert_eq!(service_unit(&security, "roadssrv").bin, "/bin/roadssrv");
     assert_eq!(service_unit(&security, "enrollsrv").bin, "/bin/enrollsrv");
-    assert_eq!(service_unit(&security, "crlsync").bin, "/bin/crlsync");
+    let crlsync = service_unit(&security, "crlsync");
+    assert_eq!(crlsync.bin, "/bin/crlsync");
+    assert_eq!(
+        crlsync.args,
+        ["-i", "60", "-k", "/adm/mesh/login.keys", "/n/dom/acme.r9/revoked.roar"]
+    );
     let migd = service_unit(&security, "migd");
     assert_eq!(migd.args, ["--serve", "--live", "--listen", "0.0.0.0:17039"]);
     assert!(security.service_files["plan9.ini.frag"].contains("meshscale=2"));
@@ -483,6 +488,40 @@ fn valid_fixtures_emit_real_service_units_and_config_files() {
     assert!(git_users.service_files.contains_key("env.seed"));
     assert!(git_users.service_files.contains_key("namespace.extra"));
     assert_eq!(service_unit(&git_users, "discover").bin, "/bin/discover");
+}
+
+#[test]
+fn desktop_cpusrv_unit_is_emitted_only_with_the_package() {
+    let config = |packages: &str| {
+        format!(
+            r#"
+            {{ ... }}:
+            {{
+              networking = {{ sysname = "desk"; domain = "r9"; }};
+              mesh.authority.enable = true;
+              services.desktop.enable = true;
+              environment.systemPackages = [ {packages} ];
+              system.stateVersion = "2026.12";
+            }}
+            "#
+        )
+    };
+    let compile = |packages: &str| {
+        let mut loader = MemoryLoader::new();
+        loader.insert("/cfg/r9/configuration.nix", &config(packages));
+        let evaluated =
+            evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "aarch64").unwrap();
+        compile_units(1, &evaluated).unwrap()
+    };
+    let with = compile("\"cpusrv\"");
+    let unit = service_unit(&with, "cpusrv");
+    assert_eq!(unit.bin, "/bin/cpusrv");
+    assert_eq!(
+        unit.args,
+        ["serve", "addr=0.0.0.0:17010", "dom=r9", "factotum_rpc=/mnt/factotum/rpc"]
+    );
+    let without = compile("");
+    assert!(!without.units.iter().any(|unit| unit.id == "cpusrv"));
 }
 
 #[test]

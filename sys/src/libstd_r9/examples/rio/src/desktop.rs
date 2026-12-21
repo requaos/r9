@@ -3291,7 +3291,9 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let display = Display::<FsDrawTransport>::connect_root()?;
     let screen = display.screen_rect();
     // #i/mousex has one opener: take it before any client starts (acme once won it).
-    let physical = !seat.as_ref().is_some_and(|s| s.virtual_only);
+    // A headless session lease sets R9_RIO_NO_INPUT so rio owns no console input.
+    let physical = !seat.as_ref().is_some_and(|s| s.virtual_only)
+        && std::env::var_os("R9_RIO_NO_INPUT").is_none();
     let mousex = physical.then(|| File::open(MOUSEX_PATH));
     // Startup may decode before the loop exists.
     let (mut watcher, prepared) = ConfigWatcher::start(

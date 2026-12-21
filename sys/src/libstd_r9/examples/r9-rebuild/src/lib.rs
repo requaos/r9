@@ -1117,7 +1117,7 @@ mod tests {
                 arenas = [ "/dev/sd0/arenas" ];
                 index = [ "/dev/sd0/isect" ];
               }};
-              services.cpu.enable = true;
+              services.cpu.enable = false;
               {block}
               system.stateVersion = "2026.12";
             }}"#

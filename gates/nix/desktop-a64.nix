@@ -21,5 +21,12 @@
     imageBootstrap = true;
     stageTimeout = 600;
     driver = ../aarch64/desktop-a64.tail;
+
+    extraConfigs = {
+      "cfg/r9/configuration-gen2.nix" = { module = ./desktop-a64-gen2-node.nix; };
+    };
+    extraFiles = {
+      "cfg/r9/check-a2.rc" = ./desktop-a64-check.rc;
+    };
   };
 }

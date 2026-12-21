@@ -125,6 +125,7 @@ pub(super) const ENROLLSRV: OptionNode = group(&[
 pub(super) const CRLSYNC: OptionNode = group(&[
     ("enable", leaf(LeafType::Bool, DefaultRule::CrlsyncEnable)),
     ("pollIntervalSec", leaf(LeafType::Int, DefaultRule::Int(60))),
+    ("keyFile", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("sources", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("targetPath", leaf(LeafType::Str, DefaultRule::Str("/cfg/r9/revoked.roar"))),
 ]);
@@ -295,6 +296,7 @@ pub struct EnrollsrvSpec {
 pub struct CrlsyncSpec {
     pub enable: bool,
     pub poll_interval_sec: u32,
+    pub key_file: Option<String>,
     pub sources: Vec<String>,
     pub target_path: String,
 }
@@ -508,6 +510,7 @@ pub(super) fn extract_identity_services(
                 "pollIntervalSec",
             )?
             .unwrap_or(60),
+            key_file: opt_str(&crlsync_map, "services.crlsync.keyFile", "keyFile")?,
             sources: opt_str_list(&crlsync_map, "services.crlsync.sources", "sources")?
                 .unwrap_or_default(),
             target_path: opt_str(&crlsync_map, "services.crlsync.targetPath", "targetPath")?
@@ -785,9 +788,13 @@ mod tests {
             DefaultRule::Bool(true),
         );
 
-        assert_child_names(&CRLSYNC, &["enable", "pollIntervalSec", "sources", "targetPath"]);
+        assert_child_names(
+            &CRLSYNC,
+            &["enable", "pollIntervalSec", "keyFile", "sources", "targetPath"],
+        );
         assert_eq!(child(&CRLSYNC, "enable").kind, OptionKind::Leaf(LeafType::Bool));
         assert_leaf(child(&CRLSYNC, "pollIntervalSec"), LeafType::Int, DefaultRule::Int(60));
+        assert_leaf(child(&CRLSYNC, "keyFile"), LeafType::NullOrStr, DefaultRule::Null);
         assert_leaf(child(&CRLSYNC, "sources"), LeafType::ListOfStr, DefaultRule::List(&[]));
         assert_leaf(
             child(&CRLSYNC, "targetPath"),
@@ -891,6 +898,7 @@ mod tests {
         assert!(identity.enrollsrv.offline_v2_enable);
         assert!(identity.crlsync.enable);
         assert_eq!(identity.crlsync.poll_interval_sec, 60);
+        assert_eq!(identity.crlsync.key_file.as_deref(), Some("/adm/mesh/login.keys"));
         assert_eq!(identity.crlsync.sources, vec!["/n/dom/acme.r9/revoked.roar".to_owned()]);
         assert_eq!(identity.crlsync.target_path, "/cfg/r9/revoked.roar");
 
@@ -952,6 +960,7 @@ mod tests {
         assert!(identity.enrollsrv.offline_v2_enable);
         assert!(!identity.crlsync.enable);
         assert_eq!(identity.crlsync.poll_interval_sec, 60);
+        assert_eq!(identity.crlsync.key_file, None);
         assert!(identity.crlsync.sources.is_empty());
         assert_eq!(identity.crlsync.target_path, "/cfg/r9/revoked.roar");
 

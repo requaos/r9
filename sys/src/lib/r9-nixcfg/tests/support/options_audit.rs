@@ -790,6 +790,7 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "services.crlsync.pollIntervalSec" | "services.crlsync.sources" => {
             "Maps to crlsync -i and source arguments."
         }
+        "services.crlsync.keyFile" => "Maps to the crlsync -k argument.",
         "services.crlsync.targetPath" => "Projected into canonical spec and generation digest.",
         "services.webfs.enable" => "Emits webfs daemon unit.",
         "services.webfs.mountPoint" | "services.webfs.srvName" | "services.webfs.userAgent" => {

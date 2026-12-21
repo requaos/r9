@@ -528,8 +528,26 @@ pub fn compile_units_with_packages(
             "plumber",
             UnitKind::Daemon,
             "/bin/plumber",
-            vec!["-p".to_owned(), format!("{svc_dir}/plumbing")],
+            vec!["-f".to_owned(), "-p".to_owned(), format!("{svc_dir}/plumbing")],
             &plumbing,
+        )?;
+    }
+    if spec.services.desktop.enable
+        && spec.environment.system_packages.iter().any(|package| package == "cpusrv")
+    {
+        push_unit(
+            &mut units,
+            &gen_dir,
+            "cpusrv",
+            UnitKind::Daemon,
+            "/bin/cpusrv",
+            vec![
+                "serve".to_owned(),
+                "addr=0.0.0.0:17010".to_owned(),
+                format!("dom={}", spec.domain),
+                "factotum_rpc=/mnt/factotum/rpc".to_owned(),
+            ],
+            "",
         )?;
     }
     if spec.services.desktop.bar.enable {
@@ -716,6 +734,10 @@ pub fn compile_units_with_packages(
             "-i".to_owned(),
             spec.services.crlsync.poll_interval_sec.to_string(),
         ];
+        if let Some(key_file) = &spec.services.crlsync.key_file {
+            args.push("-k".to_owned());
+            args.push(key_file.clone());
+        }
         if spec.services.crlsync.sources.is_empty() {
             args.push(spec.domain.clone());
         } else {

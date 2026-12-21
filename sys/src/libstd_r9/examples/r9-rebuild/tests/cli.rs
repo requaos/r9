@@ -285,6 +285,10 @@ fn desktop_config(desktop: Option<(u32, &str)>) -> String {
         None => String::new(),
     };
     config(false).replacen(
+        "services.cpu.enable = true;",
+        "services.cpu.enable = false;",
+        1,
+    ).replacen(
         "system.stateVersion",
         &format!("{block}\n          system.stateVersion"),
         1,

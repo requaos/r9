@@ -774,6 +774,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
         || !services.enrollsrv.offline_v2_enable;
     let crlsync_custom = services.crlsync.enable != spec.join.enable
         || services.crlsync.poll_interval_sec != 60
+        || services.crlsync.key_file.is_some()
         || !services.crlsync.sources.is_empty()
         || services.crlsync.target_path != "/cfg/r9/revoked.roar";
     let webfs_custom = services.webfs.enable != services.desktop.enable
@@ -1317,6 +1318,12 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
                 out.push_str(&format!(
                     "      pollIntervalSec = {};\n",
                     services.crlsync.poll_interval_sec
+                ));
+            }
+            if let Some(key_file) = &services.crlsync.key_file {
+                out.push_str(&format!(
+                    "      keyFile = {};\n",
+                    escape_nix_string(key_file)
                 ));
             }
             if !services.crlsync.sources.is_empty() {

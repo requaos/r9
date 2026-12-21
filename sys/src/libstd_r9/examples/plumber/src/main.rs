@@ -1,10 +1,17 @@
-//! `plumber [-p plumbfile]`: read the rules, post and mount the plumber's
-//! file server on `/mnt/plumb`, and return; the server serves on.
+//! `plumber [-f] [-p plumbfile]`: read the rules, post and mount the
+//! plumber's file server on `/mnt/plumb`, and return; the server serves on.
+//! With `-f` the process itself posts `/srv/plumb.$user.$pid` and serves in
+//! the foreground (the resident supervisor's daemon form).
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
 use plumber::Rules;
+
+struct Cli {
+    file: Option<String>,
+    foreground: bool,
+}
 
 fn error(msg: &str) -> ! {
     eprintln!("plumber: {msg}");
@@ -21,9 +28,9 @@ fn exit(_msg: &[u8]) -> ! {
     std::process::exit(1)
 }
 
-/// ARGBEGIN with one case: `-p file`; other flags are passed over.
-fn plumbfile(args: &[String]) -> Option<String> {
-    let mut file = None;
+/// ARGBEGIN with `-p file` and `-f` (foreground); other flags are passed over.
+fn parse_cli(args: &[String]) -> Cli {
+    let mut cli = Cli { file: None, foreground: false };
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -36,30 +43,35 @@ fn plumbfile(args: &[String]) -> Option<String> {
         let flags: Vec<char> = a[1..].chars().collect();
         let mut j = 0;
         while j < flags.len() {
-            if flags[j] == 'p' {
-                let rest: String = flags[j + 1..].iter().collect();
-                if !rest.is_empty() {
-                    file = Some(rest);
-                } else if i + 1 < args.len() {
-                    i += 1;
-                    file = Some(args[i].clone());
+            match flags[j] {
+                'p' => {
+                    let rest: String = flags[j + 1..].iter().collect();
+                    if !rest.is_empty() {
+                        cli.file = Some(rest);
+                    } else if i + 1 < args.len() {
+                        i += 1;
+                        cli.file = Some(args[i].clone());
+                    }
+                    break;
                 }
-                break;
+                'f' => cli.foreground = true,
+                _ => {}
             }
             j += 1;
         }
         i += 1;
     }
-    file
+    cli
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (child, args) = r9_9p::post::split_child(&args);
+    let cli = parse_cli(args);
     let (Ok(user), Ok(home)) = (std::env::var("user"), std::env::var("home")) else {
         error("can't initialize $user or $home: not set")
     };
-    let file = plumbfile(args).unwrap_or_else(|| format!("{home}/lib/plumbing"));
+    let file = cli.file.unwrap_or_else(|| format!("{home}/lib/plumbing"));
     let data = match std::fs::read(&file) {
         Ok(data) => data,
         Err(err) => error(&format!("can't open rules file {file}: {err}")),
@@ -72,8 +84,35 @@ fn main() {
     rules.printerrors = false;
     match child {
         Some(child) => serve(&child, rules, &user),
+        None if cli.foreground => {
+            if let Err(err) = serve_foreground(&user, rules) {
+                error(&err);
+            }
+        }
         None => start(&user, &file),
     }
+}
+
+/// Foreground supervisor form: post `/srv/plumb.$user.$pid` and serve on
+/// the posted pipe in this process until stopped.
+#[cfg(target_os = "r9")]
+fn serve_foreground(user: &str, rules: Rules) -> Result<(), String> {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::r9::post_service;
+
+    let (server, client) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let client = OwnedFd::from(client);
+    let srvname = format!("plumb.{user}.{}", std::process::id());
+    let _posting = post_service(&srvname, client.as_fd())
+        .map_err(|e| format!("post /srv/{srvname}: {e}"))?;
+    let mut conn = std::fs::File::from(OwnedFd::from(server));
+    let mut fsys = plumber::Fsys::new(rules, user, Box::new(execproc));
+    plumber::serve(&mut conn, &mut fsys).map_err(|e| format!("serve: {e}"))
+}
+
+#[cfg(not(target_os = "r9"))]
+fn serve_foreground(_user: &str, _rules: Rules) -> Result<(), String> {
+    Err("foreground plumber is r9-only".into())
 }
 
 /// `startfsys`'s caller half: `$plumbsrv`, then the server re-run with

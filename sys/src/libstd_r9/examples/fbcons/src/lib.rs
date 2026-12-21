@@ -221,15 +221,21 @@ mod tests {
             let want = if *name == "other" { "norbert" } else { "alice" };
             assert_eq!(user, want, "{name}");
         }
-        // termrc starts the boot factotum before fbcons and takes the
-        // session user from the renamed hostowner once fbcons succeeds.
+        // The desktop generation's activation starts the boot factotum
+        // before termrc runs fbcons; the session takes its user from the
+        // renamed hostowner once fbcons succeeds and ends in rio.
         let termrc = include_str!("../../../../../../xtask/fixtures/desktop/termrc");
-        let factotum = termrc.find("factotum -s factotum -m /mnt").expect("termrc starts factotum");
+        let desktop = include_str!("../../../../../../gates/nix/desktop.nix");
+        let factotum =
+            desktop.find("factotum -s factotum -m /mnt").expect("desktop activation starts factotum");
+        let activation = desktop.find("system.activationScripts").expect("desktop activation hook");
         let login = termrc.find("while (! fbcons").expect("termrc runs fbcons");
         let user = termrc.find("user=`{cat '#c/hostowner'}").expect("user from #c/hostowner");
         let rio = termrc.find("exec rio").expect("termrc ends in rio");
-        assert!(factotum < login && login < user && user < rio, "the termrc order");
-        assert_eq!(termrc.matches("factotum -s factotum").count(), 1, "one boot factotum");
+        assert!(activation < factotum, "the desktop activation hook starts factotum");
+        assert!(login < user && user < rio, "the termrc login order");
+        assert_eq!(desktop.matches("factotum -s factotum").count(), 1, "one boot factotum");
+        assert_eq!(termrc.matches("factotum -s factotum").count(), 0, "termrc starts no factotum");
     }
 
     #[test]

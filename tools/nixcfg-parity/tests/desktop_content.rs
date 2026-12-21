@@ -262,26 +262,46 @@ fn activation_prologue_is_shared_by_both_sessions_and_desktop_session_is_unchang
 
     let desktop = fs::read_to_string(root.join("xtask/fixtures/desktop/termrc"))
         .expect("read desktop termrc");
+    let config = fs::read_to_string(root.join("gates/nix/desktop.nix"))
+        .expect("read desktop configuration");
     let prologue = desktop.find("r9_activate").expect("desktop termrc calls the prologue");
     let headless = desktop.find("desktop_autologin").expect("headless escape");
-    let factotum = desktop.find("factotum -s factotum -m /mnt").expect("factotum");
     let login = desktop.find("while (! fbcons").expect("fbcons");
     let user = desktop.find("user=`{cat '#c/hostowner'}").expect("hostowner");
     let rio = desktop.find("exec rio").expect("rio");
-    assert!(prologue < headless && headless < factotum && factotum < login && login < user && user < rio);
+    assert!(prologue < headless && headless < login && login < user && user < rio);
     for needle in [
-        "ramfs -m /n/dom",
-        "crlsync -1 -k /adm/mesh/login.keys 'r9=/adm/mesh'",
-        "bind '#i' /dev/draw",
-        "ipconfig -D ether /net/ether0",
-        "cpusrv serve 'addr=0.0.0.0:17010'",
-        "plumber",
+        "plumbsrv=",
+        "mount $plumbsrv /mnt/plumb",
         "exec rio",
     ] {
         assert!(desktop.contains(needle), "desktop termrc lost {needle}");
     }
-    assert_eq!(desktop.matches("factotum -s factotum").count(), 1);
+    for moved in [
+        "factotum -s factotum",
+        "ramfs -m /n/dom",
+        "crlsync",
+        "cpusrv",
+        "bind '#i' /dev/draw",
+        "ipconfig -D ether /net/ether0",
+        "\nplumber\n",
+    ] {
+        assert!(!desktop.contains(moved), "desktop termrc still has {moved}");
+    }
     assert!(!desktop.contains("r9-rebuild"), "desktop termrc uses the shared prologue");
+    // D-33 step 2: the service namespace and daemons live in the generation.
+    assert_eq!(config.matches("factotum -s factotum -m /mnt").count(), 1);
+    for needle in [
+        "ramfs -m /n/dom",
+        "bind -a '#l' /net",
+        "bind -a '#I' /net",
+        "bind '#i/mouse' /dev/mouse",
+        "ipconfig loopback",
+        "ipconfig -D ether /net/ether0",
+        "system.activationScripts",
+    ] {
+        assert!(config.contains(needle), "desktop.nix missing service setup: {needle}");
+    }
 }
 
 fn nix_eval_json(root: &PathBuf, expr: &str) -> serde_json::Value {
@@ -333,11 +353,24 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
         "boots = 2;",
         "persistRoot = true;",
         "imageBootstrap = true;",
+        "stageTimeout = 600;",
         "driver = ../aarch64/desktop-a64.tail;",
+        "extraConfigs = {",
+        "\"cfg/r9/configuration-gen2.nix\" = { module = ./desktop-a64-gen2-node.nix; };",
+        "extraFiles = {",
+        "\"cfg/r9/check-a2.rc\" = ./desktop-a64-check.rc;",
     ] {
         assert!(a64_gate.contains(field), "desktop-a64.nix venue missing {field}");
     }
     assert!(desktop.contains("services.desktop.enable = true"));
+    assert!(desktop.contains("services.desktop.plumber.enable = true"));
+    assert!(desktop.contains("services.desktop.plumber.rulesFiles = [ \"/usr/glenda/lib/plumbing\" ];"));
+    assert!(desktop.contains("services.crlsync.enable = true"));
+    assert!(desktop.contains("services.crlsync.keyFile = \"/adm/mesh/login.keys\";"));
+    assert!(desktop.contains("services.crlsync.sources = [ \"r9=/adm/mesh\" ];"));
+    assert!(desktop.contains("user = \"glenda\";"));
+    assert!(desktop.contains("home = \"/usr/glenda\";"));
+    assert!(desktop.contains("domain = \"r9\";"));
     assert!(desktop.contains("programs = {"));
     assert!(desktop.contains("rc.enable = true;"));
     assert!(desktop.contains("starship.enable = true;"));
@@ -386,10 +419,19 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
         );
     }
     assert!(spec.environment.system_packages.iter().any(|p| p == "audiomux"));
-    // D-33 first root-disk boot: plumber/crlsync stay in termrc, and the
-    // package-less discover unit is off.
-    assert!(!spec.services.desktop.plumber.enable);
-    assert!(!spec.services.crlsync.enable);
+    // D-33 step 2: the desktop daemons run under the resident supervisor;
+    // the package-less discover unit stays off.
+    assert!(spec.services.desktop.plumber.enable);
+    assert_eq!(spec.services.desktop.plumber.rules_files, vec!["/usr/glenda/lib/plumbing"]);
+    assert!(spec.services.crlsync.enable);
+    assert_eq!(spec.services.crlsync.key_file.as_deref(), Some("/adm/mesh/login.keys"));
+    assert_eq!(spec.services.crlsync.sources, vec!["r9=/adm/mesh"]);
+    assert_eq!(spec.environment.variables.get("user").map(String::as_str), Some("glenda"));
+    assert_eq!(
+        spec.environment.variables.get("home").map(String::as_str),
+        Some("/usr/glenda")
+    );
+    assert_eq!(spec.domain, "r9");
     assert!(!spec.discover.enable);
 
     let lock = fs::read_to_string(root.join("gates/nixcfg/flake.lock")).expect("flake.lock");

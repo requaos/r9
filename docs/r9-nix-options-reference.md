@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **393** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **394** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -13,7 +13,7 @@ Total leaf options: **393** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time` | 3 |
 | `mesh` | 22 |
 | `security` | 10 |
-| `services` | 171 |
+| `services` | 172 |
 | `programs` | 141 |
 | `users` | 2 |
 
@@ -131,7 +131,7 @@ Total leaf options: **393** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `security.rbac.policyPath` | null or str | null | [E_RBAC_POLICY_REQUIRED], [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.trustKeyPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 
-## services (171)
+## services (172)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -159,6 +159,7 @@ Total leaf options: **393** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.cpu.migration.stopAndCopyThresholdPages` | int | 256 | — | Projected into canonical spec and generation digest. |
 | `services.cpu.requiredGroups` | list of str | [ "compute" ] | — | Resolves compute beacon group mask. |
 | `services.crlsync.enable` | bool | mesh.join.enable | — | Emits crlsync daemon unit. |
+| `services.crlsync.keyFile` | null or str | null | — | Maps to the crlsync -k argument. |
 | `services.crlsync.pollIntervalSec` | int | 60 | — | Maps to crlsync -i and source arguments. |
 | `services.crlsync.sources` | list of str | [  ] | — | Maps to crlsync -i and source arguments. |
 | `services.crlsync.targetPath` | str | "/cfg/r9/revoked.roar" | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec and generation digest. |

@@ -8,7 +8,7 @@
 {
   networking = {
     sysname = "desktop";
-    domain = "glenda.r9";
+    domain = "r9";
   };
 
   # The image builder writes the package publisher's public key into
@@ -34,15 +34,42 @@
     starship.enable = true;
   };
 
-  # D-33, first root-disk boot: plumber, cpusrv and crlsync stay in the
-  # termrc session; their supervisor units are not started yet.  The
-  # desktop package set carries no discover binary, so the default
-  # discovery unit is off too.
+  # D-33 step 2: plumber, cpusrv and crlsync are resident-supervisor units
+  # (cpusrv is emitted because the desktop package set carries it); rio stays
+  # session-owned.  The desktop package set carries no discover binary, so
+  # the default discovery unit is off.
   mesh.discover.enable = false;
-  services.crlsync.enable = false;
-  services.desktop.plumber.enable = false;
+  services.crlsync.enable = true;
+  services.crlsync.keyFile = "/adm/mesh/login.keys";
+  services.crlsync.sources = [ "r9=/adm/mesh" ];
+  services.desktop.plumber.enable = true;
+  services.desktop.plumber.rulesFiles = [ "/usr/glenda/lib/plumbing" ];
+
+  # Unit processes see a copy of the activation's name space and environment,
+  # so the service namespace is set up before the supervisor starts them.
+  system.activationScripts.desktop-services = ''
+    /bin/bind -a '#l' /net || echo -n
+    /bin/bind -a '#I' /net || echo -n
+    /bin/bind -a '#G' /dev || echo -n
+    /bin/bind -a '#A' /dev || echo -n
+    /bin/bind '#i/mouse' /dev/mouse || echo -n
+    /bin/ipconfig loopback /dev/null || echo -n
+    if(! /bin/ipconfig -D ether /net/ether0)
+        echo 'desktop-services: DHCP unavailable; continuing offline'
+    if(! /bin/factotum -s factotum -m /mnt)
+        exit 'desktop-services: factotum mount failed'
+    if(! /bin/ramfs -m /n/dom)
+        exit 'desktop-services: /n/dom ramfs failed'
+    if(! /bin/ramfs)
+        exit 'desktop-services: /tmp ramfs failed'
+    /bin/bind -c /tmp /n/tmp || echo -n
+  '';
 
   environment = {
+    variables = {
+      user = "glenda";
+      home = "/usr/glenda";
+    };
     # The full arm64 desktop manifest's builds (D-08, D-28): every
     # /arm64/bin name of xtask/manifests/arm64/desktop.toml is a bin of
     # these packages (the multicall aliases are bins of games/guitools,

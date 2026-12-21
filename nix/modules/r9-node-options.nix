@@ -543,6 +543,7 @@ in
                 crlsync = {
                   enable = config.services.crlsync.enable;
                   pollIntervalSec = config.services.crlsync.pollIntervalSec;
+                  keyFile = config.services.crlsync.keyFile;
                   sources = config.services.crlsync.sources;
                   targetPath = config.services.crlsync.targetPath;
                 };

@@ -2454,6 +2454,7 @@ impl NodeSpec {
         ]);
         let crlsync_json = json_object(vec![
             ("enable", services.crlsync.enable.to_string()),
+            ("keyFile", json_opt_str(&services.crlsync.key_file)),
             ("pollIntervalSec", services.crlsync.poll_interval_sec.to_string()),
             ("sources", json_str_list(&services.crlsync.sources)),
             ("targetPath", json_str(&services.crlsync.target_path)),

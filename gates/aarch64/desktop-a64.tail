@@ -2,6 +2,7 @@
 # convergence markers, the fresh/hard-reboot E-BOOT-2 proof and the guest-side
 # D-29 source-tree checks (r9-fonts, r9-nerd-fonts, r9-wallpapers).
 fail_on {D29-FAIL}
+fail_on {A2-FAIL}
 
 set fatal {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault|sync exception from EL1|Unhandled interrupt|unhandled IRQ|devmnt: server error|r9-system: FAIL}
 
@@ -20,7 +21,7 @@ proc need_match {lines re what} {
 
 proc tail_activation {boot} {
 	if {$boot == 1} {
-		stage install {Installed gen-0001 [^\r\n]*\r*\n}
+		stage install {Installed gen-0001 [^\r\n]*units=7\r*\n}
 	}
 }
 
@@ -83,6 +84,11 @@ proc tail_main {boot} {
 	drun lib-wallpaper-shore {ls /lib/wallpaper} {test-shore.png}
 	drun lib-wallpaper-alpha {ls /lib/wallpaper} {test-alpha.png}
 	drun lib-wallpaper-check {ls /lib/wallpaper} {test-check.tga}
+	if {$boot == 1} {
+		drun check-a2-boot1 {rc /cfg/r9/check-a2.rc boot1} {{A2-BOOT1-OK}}
+	} else {
+		drun check-a2-boot2 {rc /cfg/r9/check-a2.rc boot2} {{A2-BOOT2-OK}}
+	}
 }
 
 proc tail_capture {whole boot} {
@@ -99,6 +105,9 @@ proc tail_capture {whole boot} {
 	}
 	foreach marker [list \
 		"r9-system: ready gen-0001" \
+		"r9-hook system.activationScripts/desktop-services ok" \
+		"r9-sup: OK gen=gen-0001 kept=0 stopped=0 reloaded=0 started=6" \
+		"A2-SUP-CTL=present" \
 		"gpu: boot check PASS" \
 		"audio: boot check PASS"] {
 		need_line $lines $marker
