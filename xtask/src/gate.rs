@@ -63,7 +63,19 @@ pub const TAP_APP_OUT_DIRS_X86_64: &[(&str, &str)] = &[
 /// in the flake app (mkSmokeX64App), and the app keeps writing the same
 /// `target/gates/<dir>` the map names, so the out-dir entry (and the
 /// witness-map equality and the full capture loop) stay untouched.
-pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &["boot-r9-smoke-x64"];
+pub const FULL_APPS_X86_64_NO_SCRIPT: &[&str] = &[
+    "boot-r9-x64",
+    "boot-r9-smoke-x64",
+    "boot-r9-net-smoke-x64",
+    "boot-r9-churn-x64",
+    "boot-r9-smp-stress-x64",
+];
+
+/// Tap-venue x86_64 apps moved onto `r9-vm` whose scripts were retired.
+pub const TAP_APPS_X86_64_NO_SCRIPT: &[&str] = &[
+    "boot-r9-net-soak-x64",
+    "boot-r9-stress-x64",
+];
 
 /// Full-tier aarch64 apps whose `nix/gates/<dir>.sh` scripts were retired
 /// with the `r9-vm` move; their out-dir entries stay.
@@ -444,6 +456,9 @@ mod tests {
                 !FULL_APPS_X86_64.contains(app),
                 "{app}: the tap-venue apps are not full-tier apps"
             );
+            if TAP_APPS_X86_64_NO_SCRIPT.contains(app) {
+                continue;
+            }
             let dir = app_out_dir(Arch::X86_64, app);
             let script = root.join(format!("nix/gates/{dir}.sh"));
             let text =
