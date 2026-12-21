@@ -168,6 +168,24 @@ in
         builds.  The kept disk persists across launches.
       '';
     };
+    blankRootMiB = mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      description = ''
+        Size in MiB of a blank raw disk created at PCI slot 3 (#S/sdF0/data)
+        when boot.root.method is paqfs and rootImage is null (e.g. an
+        installer medium formatting a blank target disk).
+      '';
+    };
+    stage2 = mkOption {
+      type = types.nullOr absolutePath;
+      default = null;
+      description = ''
+        Optional second-stage gate configuration booted after stage 1 against
+        the slot-3 root disk stage 1 wrote (e.g. an installer medium rebooting
+        onto its newly installed Fossil root with boot-fossil.paq).
+      '';
+    };
     bootstrap = mkOption {
       type = types.bool;
       default = true;

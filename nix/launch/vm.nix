@@ -81,6 +81,10 @@ let
           x86_64 = supply "initrd-fossil-x64";
           aarch64 = supply "initrd-fossil-a64";
         };
+        installInitrds = {
+          x86_64 = supply "initrd-install-x64";
+          aarch64 = supply "initrd-install-a64";
+        };
       };
     } {
       file = builtins.getEnv "R9_VM_FILE";

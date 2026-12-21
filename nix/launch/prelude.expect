@@ -239,6 +239,14 @@ if {$plan(rootMethod) eq "fossil"} {
         eof     { fail root "qemu exited early" }
         timeout { fail root "timed out" }
     }
+} elseif {$plan(rootMethod) eq "paqfs"} {
+    expect {
+        -re {paqfs\.\.\.} { puts stderr "r9-vm: stage ok — root" }
+        -re {fossil\.\.\.} { fail root "fossil... appeared — booted from Fossil, not the paqfs root" }
+        -re [bad] { fail root "a kernel panic before the root was mounted (the capture has the line)" }
+        eof     { fail root "qemu exited early" }
+        timeout { fail root "timed out" }
+    }
 }
 stage version {version\.\.\.}
 # What comes before the activation's line is the series' to check when it
@@ -287,6 +295,10 @@ if {$plan(rootMethod) eq "fossil" && [regexp -- {paqfs\.\.\.} $whole]} {
     puts stderr "r9-vm: FAIL (whole-capture) — paqfs... appears in the capture ($capture)"
     exit 1
 }
+set total_boots $plan(boots)
+if {[info exists env(R9_VM_TOTAL_BOOTS)] && $env(R9_VM_TOTAL_BOOTS) ne ""} {
+    set total_boots $env(R9_VM_TOTAL_BOOTS)
+}
 puts stderr "== boot $boot wall clock: [expr {[clock seconds] - $t0}]s"
-puts stderr "R9-VM: $plan(series) boot $boot of $plan(boots) PASS"
+puts stderr "R9-VM: $plan(series) boot $boot of $total_boots PASS"
 exit 0

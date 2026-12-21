@@ -122,10 +122,14 @@ let
   kernelDir = if v.kernelPackage == null then kernelPkg.package else toString v.kernelPackage;
   kernelElf = "${kernelDir}/${kernelPkg.elf}";
 
-  initrdSupply = supply.initrds.${archName};
+  useInstallInitrd = !isFossil && c.boot.initrd.profile == "install";
+  initrdSupply =
+    if useInstallInitrd then supply.installInitrds.${archName}
+    else supply.initrds.${archName};
+  initrdFile = if useInstallInitrd then "install.paq" else "boot-fossil.paq";
   initrd =
     if v.initrd != null then toString v.initrd
-    else initrdSupply.package + "/boot-fossil.paq";
+    else initrdSupply.package + "/" + initrdFile;
 
   firmware =
     if v.firmware != null then v.firmware else c.boot.loader.firmware;
@@ -205,6 +209,7 @@ let
   # The plan names the run directory and the run tag by place-holders
   # (@RUN_DIR@, @RUN_TAG@): it is a function of the configuration, the venue
   # and the environment alone, and the launcher fills them in per run.
+  hasRootDisk = isFossil || v.rootImage != null || v.blankRootMiB != null;
   rootCopy =
     if isFossil && v.rootInPlace && v.rootImage != null then toString v.rootImage
     else "@RUN_DIR@/root.img";
@@ -252,7 +257,7 @@ let
       "-netdev" "user,id=n0"
       "-device" "virtio-net-pci-non-transitional,netdev=n0"
     ]
-    ++ diskArgs "sd0" "virtio-blk-pci-non-transitional" 3 rootCopy
+    ++ lib.optionals hasRootDisk (diskArgs "sd0" "virtio-blk-pci-non-transitional" 3 rootCopy)
     ++ lib.concatMap (d: diskArgs "sd${toString (d.slot - 3)}" d.device d.slot d.copy) dataDisks
     ++ displayArgs
     ++ lib.optionals (gpuDevice != null) [ "-device" gpuDevice ]
@@ -337,6 +342,7 @@ if failed != [ ] then throw (concatStringsSep "\n" failed) else {
   sysname = c.networking.sysname;
   kernelProfile = c.boot.kernelProfile;
   rootMethod = method;
+  initrdProfile = c.boot.initrd.profile;
   inherit bootString;
   bootStringPairs = pairs;
   bootStringBytes = lib.stringLength bootString;
@@ -345,9 +351,11 @@ if failed != [ ] then throw (concatStringsSep "\n" failed) else {
   bootstrap = v.bootstrap;
 
   rootImage =
-    if !isFossil then null
-    else if v.rootImage != null then toString v.rootImage
-    else imageRoot;
+    if v.rootImage != null then toString v.rootImage
+    else if isFossil then imageRoot
+    else null;
+  blankRootMiB = v.blankRootMiB;
+  stage2 = if v.stage2 == null then null else toString v.stage2;
   image =
     if imageNeeded then {
       drv = imageDrv.drvPath;

@@ -349,12 +349,33 @@ disk_prepare() { # disk_prepare IMAGE SIZE COPY PERSIST INPLACE BOOT
 	fi
 }
 marker=$(jq -r .passMarker <<<"$plan_json")
+root_method=$(jq -r .rootMethod <<<"$plan_json")
+root_image=$(jq -r '.rootImage // empty' <<<"$plan_json")
+root_copy=$(jq -r .rootCopy <<<"$plan_json")
+persist_root=$(jq -r .persistRoot <<<"$plan_json")
+blank_mib=$(jq -r '.blankRootMiB // empty' <<<"$plan_json")
+boot_num_override="${R9_VM_BOOT_NUM:-0}"
+stage2=$(jq -r '.stage2 // empty' <<<"$plan_json")
+total_boots="${R9_VM_TOTAL_BOOTS:-$boots}"
+if [ -n "$stage2" ] && [ "$boot" -eq 0 ] && [ "$total_boots" -eq "$boots" ]; then
+	total_boots=$((boots + 1))
+fi
 for n in $(seq "$first" "$last"); do
-	capture="$gate_out/$series-boot$n.log"
+	log_n=$n
+	if [ "$boot_num_override" -gt 0 ]; then
+		log_n=$boot_num_override
+	fi
+	capture="$gate_out/$series-boot$log_n.log"
 	rm -f "$capture"
-	if [ "$(jq -r .rootMethod <<<"$plan_json")" = fossil ] && [ "$root_in_place" != true ]; then
-		disk_copy "$(jq -r .rootImage <<<"$plan_json")" "$(jq -r .rootCopy <<<"$plan_json")" \
-			"$(jq -r .persistRoot <<<"$plan_json")" "$n"
+	if [ "$root_in_place" = true ]; then
+		:
+	elif [ "$root_method" = fossil ] || [ -n "$root_image" ]; then
+		disk_copy "$root_image" "$root_copy" "$persist_root" "$n"
+	elif [ -n "$blank_mib" ]; then
+		if [ "$n" -eq 1 ] || [ "$persist_root" != true ] || [ ! -e "$root_copy" ]; then
+			rm -f "$root_copy"
+			truncate -s "${blank_mib}M" "$root_copy" || err "creating blank ${blank_mib}M disk $root_copy failed"
+		fi
 	fi
 	while IFS= read -r disk; do
 		disk_prepare \
@@ -365,15 +386,34 @@ for n in $(seq "$first" "$last"); do
 			"$(jq -r .inPlace <<<"$disk")" \
 			"$n"
 	done < <(jq -c '.disks[]' <<<"$plan_json")
-	echo "== r9-vm: $series boot $n of $boots — capture $capture"
+	echo "== r9-vm: $series boot $log_n of $total_boots — capture $capture"
 	set +e
-	expect "$R9_LAUNCH_PRELUDE" "$run_dir" "$capture" "$n"
+	R9_VM_TOTAL_BOOTS="$total_boots" expect "$R9_LAUNCH_PRELUDE" "$run_dir" "$capture" "$log_n"
 	rc=$?
 	set -e
 	if [ "$rc" -ne 0 ]; then
-		err "$series FAILED at boot $n (capture: $capture, run directory: $run_dir)"
+		err "$series FAILED at boot $log_n (capture: $capture, run directory: $run_dir)"
 	fi
 done
 
-echo "== $series PASS — captures: $gate_out/$series-boot{$first..$last}.log"
-echo "$marker"
+if [ -n "$stage2" ] && [ "$boot" -eq 0 ]; then
+	stage2_args=()
+	[ "$arch" = null ] || stage2_args+=(--arch "$arch")
+	for one in ${sets[@]+"${sets[@]}"}; do
+		stage2_args+=(--set "$one")
+	done
+	stage2_args+=(
+		--set "venue.rootImage=$root_copy"
+		--set "venue.series=$series"
+		--set "venue.passMarker=$marker"
+	)
+	stage2_boot=$((last + 1))
+	R9_GATE_OUT="$gate_out" R9_VM_BOOT_NUM="$stage2_boot" R9_VM_TOTAL_BOOTS="$total_boots" R9_VM_SUBSTAGE=1 \
+		"$0" "${stage2_args[@]}" "$stage2" || err "$series FAILED at stage 2 ($stage2)"
+	last=$stage2_boot
+fi
+
+if [ "${R9_VM_SUBSTAGE:-0}" -eq 0 ]; then
+	echo "== $series PASS — captures: $gate_out/$series-boot{$first..$last}.log"
+	echo "$marker"
+fi
