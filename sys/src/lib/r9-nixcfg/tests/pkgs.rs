@@ -428,19 +428,19 @@ fn desktop_manifest_bin_names_are_all_catalog_bins() {
         assert!(provided.contains(path), "desktop.toml {path} is not a catalog bin");
         checked += 1;
     }
-    assert_eq!(checked, 97, "the arm64 desktop manifest's /arm64/bin names");
+    assert_eq!(checked, 96, "the arm64 desktop manifest's /arm64/bin names");
 }
 
 #[test]
 fn desktop_remaining_names_are_bins_of_their_providing_packages() {
     let games = pkgs::lookup("games").unwrap();
     assert_eq!(games.binary_crate, Some("games"));
-    assert_eq!(games.bins[0], "/<objtype>/bin/games");
+    assert!(!games.bins.contains(&"/<objtype>/bin/games"));
     for alias in [
         "4s", "5s", "ana", "blabs", "catclock", "festoon", "jukebox", "jukefs", "juggle", "life",
         "mahjongg", "memo", "mp3dec", "mp3enc", "playlistfs", "sokoban", "sudoku", "xs",
     ] {
-        let bin = format!("/<objtype>/bin/{alias}");
+        let bin = format!("/<objtype>/bin/games/{alias}");
         assert!(games.bins.contains(&bin.as_str()), "games bins missing {alias}");
         let record = pkgs::lookup(alias).unwrap_or_else(|| panic!("missing alias {alias}"));
         assert_eq!(record.binary_crate, Some("games"));

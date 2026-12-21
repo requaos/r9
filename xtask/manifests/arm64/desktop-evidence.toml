@@ -192,13 +192,9 @@ source = "rust"
 from = "target/std/aarch64/domctl.elf"
 mode = "0755"
 
-# The 18 games, one multi-call binary.  As `games <tool> …` it names the
-# tool first; `-l` lists the names.
-[[file]]
+# The 18 games live under /arm64/bin/games/<tool> (one multi-call binary).
+[[dir]]
 path = "/arm64/bin/games"
-source = "rust"
-from = "target/std/aarch64/games.elf"
-mode = "0755"
 
 # The image codecs and graphical tools (png/gif/jpeg/tga/vt/vnc/...).
 [[file]]
@@ -614,112 +610,111 @@ source = "rust"
 from = "target/std/aarch64/wc.elf"
 mode = "0755"
 
-# The games suite's 18 tool names, each the multi-call ELF under the name
-# it dispatches on (the same alias shape the images give their suites).
+# The games suite's 18 tool names under /arm64/bin/games/<tool>.
 [[file]]
-path = "/arm64/bin/4s"
+path = "/arm64/bin/games/4s"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/5s"
+path = "/arm64/bin/games/5s"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/ana"
+path = "/arm64/bin/games/ana"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/blabs"
+path = "/arm64/bin/games/blabs"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/catclock"
+path = "/arm64/bin/games/catclock"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/festoon"
+path = "/arm64/bin/games/festoon"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/jukebox"
+path = "/arm64/bin/games/jukebox"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/jukefs"
+path = "/arm64/bin/games/jukefs"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/juggle"
+path = "/arm64/bin/games/juggle"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/life"
+path = "/arm64/bin/games/life"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/mahjongg"
+path = "/arm64/bin/games/mahjongg"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/memo"
+path = "/arm64/bin/games/memo"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/mp3dec"
+path = "/arm64/bin/games/mp3dec"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/mp3enc"
+path = "/arm64/bin/games/mp3enc"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/playlistfs"
+path = "/arm64/bin/games/playlistfs"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/sokoban"
+path = "/arm64/bin/games/sokoban"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/sudoku"
+path = "/arm64/bin/games/sudoku"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/xs"
+path = "/arm64/bin/games/xs"
 source = "rust"
 from = "target/std/aarch64/games.elf"
 mode = "0755"

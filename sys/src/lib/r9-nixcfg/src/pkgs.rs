@@ -76,25 +76,24 @@ const GAMES_ALIASES: &[&str] = &[
 ];
 
 const GAMES_BINS: &[&str] = &[
-    "/<objtype>/bin/games",
-    "/<objtype>/bin/4s",
-    "/<objtype>/bin/5s",
-    "/<objtype>/bin/ana",
-    "/<objtype>/bin/blabs",
-    "/<objtype>/bin/catclock",
-    "/<objtype>/bin/festoon",
-    "/<objtype>/bin/jukebox",
-    "/<objtype>/bin/jukefs",
-    "/<objtype>/bin/juggle",
-    "/<objtype>/bin/life",
-    "/<objtype>/bin/mahjongg",
-    "/<objtype>/bin/memo",
-    "/<objtype>/bin/mp3dec",
-    "/<objtype>/bin/mp3enc",
-    "/<objtype>/bin/playlistfs",
-    "/<objtype>/bin/sokoban",
-    "/<objtype>/bin/sudoku",
-    "/<objtype>/bin/xs",
+    "/<objtype>/bin/games/4s",
+    "/<objtype>/bin/games/5s",
+    "/<objtype>/bin/games/ana",
+    "/<objtype>/bin/games/blabs",
+    "/<objtype>/bin/games/catclock",
+    "/<objtype>/bin/games/festoon",
+    "/<objtype>/bin/games/jukebox",
+    "/<objtype>/bin/games/jukefs",
+    "/<objtype>/bin/games/juggle",
+    "/<objtype>/bin/games/life",
+    "/<objtype>/bin/games/mahjongg",
+    "/<objtype>/bin/games/memo",
+    "/<objtype>/bin/games/mp3dec",
+    "/<objtype>/bin/games/mp3enc",
+    "/<objtype>/bin/games/playlistfs",
+    "/<objtype>/bin/games/sokoban",
+    "/<objtype>/bin/games/sudoku",
+    "/<objtype>/bin/games/xs",
 ];
 
 const RUSTC_SYSROOT_FILES: &[&str] = &[
@@ -143,7 +142,7 @@ macro_rules! gui_pkg {
 
 macro_rules! game_pkg {
     ($name:literal) => {
-        pkg($name, Some("games"), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/", $name)], &[])
+        pkg($name, Some("games"), SYSTEM_LAYERS, &[concat!("/<objtype>/bin/games/", $name)], &[])
     };
 }
 
@@ -667,11 +666,13 @@ mod tests {
     fn games_aliases_point_at_games_crate() {
         let games = lookup("games").unwrap();
         assert_eq!(games.binary_crate, Some("games"));
-        assert!(games.bins.contains(&"/<objtype>/bin/games"));
+        assert!(!games.bins.contains(&"/<objtype>/bin/games"));
+        assert_eq!(games.bins.len(), GAME_ALIAS_NAMES.len());
         for alias in GAME_ALIAS_NAMES {
             let record = lookup(alias).unwrap();
             assert_eq!(record.binary_crate, Some("games"));
             assert_eq!(record.bins.len(), 1);
+            assert!(record.bins[0].starts_with("/<objtype>/bin/games/"));
             assert!(record.bins[0].ends_with(alias));
             assert!(games.bins.contains(&record.bins[0]));
         }

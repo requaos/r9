@@ -200,7 +200,7 @@ fn ev_dumpreader {
 
 fn ev_snarf { cat /dev/snarf || echo 'snarf=unavailable' }
 
-fn ev_clock { catclock }
+fn ev_clock { games/catclock }
 
 # The acme case (R9_EVIDENCE_CASE=acme): every rio window's label and wctl rectangle.
 # One echo per window, so kernel console lines cannot split a record.

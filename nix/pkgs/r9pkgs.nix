@@ -224,7 +224,7 @@ let
         if name == "init" then [ "/<objtype>/init" ]
         else if name == "cpusrv" then [ "/<objtype>/bin/cpusrv" "/<objtype>/bin/cpu" "/<objtype>/bin/import" ]
         else if name == "sam" then [ "/<objtype>/bin/sam" "/<objtype>/bin/aux/samterm" ]
-        else if name == "games" then [ "/<objtype>/bin/games" ] ++ map (alias: "/<objtype>/bin/${alias}") gamesAliases
+        else if name == "games" then map (alias: "/<objtype>/bin/games/${alias}") gamesAliases
         else if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ]
         else if name == "r9-starship" then [ "/<objtype>/bin/r9-starship" "/bin/starship" ]
         else binFor name;
@@ -270,7 +270,7 @@ let
       inherit name;
       binary_crate = "games";
       allowed_layers = [ "system" ];
-      bins = [ "/<objtype>/bin/${name}" ];
+      bins = [ "/<objtype>/bin/games/${name}" ];
     })
     gamesAliases;
 

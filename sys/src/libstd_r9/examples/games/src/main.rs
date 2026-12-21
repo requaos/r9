@@ -51,7 +51,8 @@ mod tests {
 
     #[test]
     fn the_program_name_is_the_tool_name() {
-        assert_eq!(basename("/bin/4s"), "4s");
+        assert_eq!(basename("/bin/games/4s"), "4s");
+        assert_eq!(basename("/bin/games/sudoku"), "sudoku");
         assert_eq!(basename("life"), "life");
         assert_eq!(basename("/bin/games/"), "games");
     }
