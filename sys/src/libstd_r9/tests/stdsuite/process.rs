@@ -536,7 +536,11 @@ fn a_failed_exec_returns_the_kernel_s_reason_and_the_child_lives() {
     .unwrap();
     let mut said = String::new();
     reader.read_to_string(&mut said).unwrap();
-    assert!(said.contains("name not found"), "a failed exec said {said:?}");
+    assert!(
+        said.contains("'/no'")
+            && (said.contains("file does not exist") || said.contains("name not found")),
+        "a failed exec said {said:?}"
+    );
     let told = r9::wait().unwrap().expect("the child's record");
     assert_eq!(told.message(), b"exec refused", "the child did not outlive its exec");
 }
