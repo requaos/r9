@@ -1074,7 +1074,7 @@ pub fn readback<B: GpuBackend + ?Sized>(
     dst_y: u32,
     blob_len: u64,
 ) -> Result<Option<GpuRect>> {
-    readback_rows(backend, src, src_rect, stride, dst_x, dst_y, blob_len, None)
+    readback_rows(backend, src, src_rect, stride, Some((dst_x, dst_y)), blob_len, None)
 }
 
 /// [`readback`], and the rectangle's rows into `rows` when one is given:
@@ -1082,14 +1082,18 @@ pub fn readback<B: GpuBackend + ?Sized>(
 /// scanout's memory order — the part the scanout's edge takes away too,
 /// and when nothing of it lands inside the scanout at all.  The blob is
 /// read once, for the scanout and the caller together.
+///
+/// `dst` is the destination's place in the 2D scanout when the destination
+/// IS the scanout's resource (`Some((x, y))`); `None` for a destination
+/// image that is not the scanout — then the rows go only to `rows` and the
+/// scanout is left alone.
 #[allow(clippy::too_many_arguments)]
 pub fn readback_rows<B: GpuBackend + ?Sized>(
     backend: &mut B,
     src: u32,
     src_rect: GpuRect,
     stride: u32,
-    dst_x: u32,
-    dst_y: u32,
+    dst: Option<(u32, u32)>,
     blob_len: u64,
     mut rows: Option<&mut alloc::vec::Vec<u8>>,
 ) -> Result<Option<GpuRect>> {
@@ -1110,14 +1114,18 @@ pub fn readback_rows<B: GpuBackend + ?Sized>(
     if last_byte > blob_len {
         return Err("devgpu: the rectangle is outside the blob");
     }
-    // What lands inside the scanout: from the rectangle's top-left pixel as
-    // far as the scanout's right and bottom edges.
+    // What lands inside the scanout: only a destination that is the
+    // scanout's resource; from the rectangle's top-left pixel as far as the
+    // scanout's right and bottom edges.
     let size = backend.scanout_size();
-    let shown = size.and_then(|(scan_w, scan_h)| {
-        let inside = |at: u32, len: u32, scan: u32| if at >= scan { 0 } else { len.min(scan - at) };
-        let w = inside(dst_x, src_rect.width, scan_w);
-        let h = inside(dst_y, src_rect.height, scan_h);
-        (w != 0 && h != 0).then(|| GpuRect::new(dst_x, dst_y, w, h))
+    let shown = dst.and_then(|(dst_x, dst_y)| {
+        size.and_then(|(scan_w, scan_h)| {
+            let inside =
+                |at: u32, len: u32, scan: u32| if at >= scan { 0 } else { len.min(scan - at) };
+            let w = inside(dst_x, src_rect.width, scan_w);
+            let h = inside(dst_y, src_rect.height, scan_h);
+            (w != 0 && h != 0).then(|| GpuRect::new(dst_x, dst_y, w, h))
+        })
     });
     if shown.is_none() && rows.is_none() {
         if size.is_none() {
@@ -1146,6 +1154,7 @@ pub fn readback_rows<B: GpuBackend + ?Sized>(
         if let Some(rect) = shown
             && y < rect.height
         {
+            let (dst_x, dst_y) = dst.expect("a shown rectangle has a destination");
             backend.scanout_store(dst_x, dst_y + y, &row[..rect.width as usize * 4])?;
         }
     }
@@ -3333,14 +3342,16 @@ fn host_blit_inner<B: GpuBackend>(
         cmd.src_rect.dx().unsigned_abs(),
         cmd.src_rect.dy().unsigned_abs(),
     );
-    // A destination that is a host resource is a place in the scanout.
-    let (dst_x, dst_y) = match cmd.dst_res {
-        0 => (0, 0),
+    // A destination that is a host resource is a place in the scanout; an
+    // image with none is not the scanout — its rows go back to devdraw only,
+    // and the 2D scanout is left alone.
+    let dst = match cmd.dst_res {
+        0 => None,
         _ => {
             let dst = |at: i32| {
                 u32::try_from(at).map_err(|_| "devgpu: the destination is outside the scanout")
             };
-            (dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?)
+            Some((dst(cmd.dst_point.x)?, dst(cmd.dst_point.y)?))
         }
     };
     if cmd.dst_res != 0 && device.backend().scanout_resource() != Some(cmd.dst_res) {
@@ -3354,8 +3365,7 @@ fn host_blit_inner<B: GpuBackend>(
         cmd.src_res,
         src,
         cmd.src_stride,
-        dst_x,
-        dst_y,
+        dst,
         blob_len,
         Some(rows),
     )

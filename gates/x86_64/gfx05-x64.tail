@@ -50,19 +50,36 @@ proc gfx05_window_id {} {
 	return $win
 }
 
+# The frame's place in the scanout, from gfx05's window line in the capture:
+# `GFX05: rio window WxH at x0,y0..x1,y1; the frame at X,Y` (X,Y is the
+# window's top-left plus FRAME_AT (16, 48)).
+proc gfx05_frame_place {} {
+	global capture
+	set f [open $capture r]
+	fconfigure $f -translation binary
+	set text [read $f]
+	close $f
+	if {![regexp {GFX05: rio window [0-9]+x[0-9]+ at [0-9]+,[0-9]+\.\.[0-9]+,[0-9]+; the frame at ([0-9]+),([0-9]+)} $text -> fx fy]} {
+		fail frame "no `the frame at X,Y' line in $capture"
+	}
+	return [list $fx $fy]
+}
+
 # One grab of the QEMU window, read by the pixel reader beside this tail in
 # the store.  The reader refuses a grab that does not hold the triangle's
-# pixels at the window's place; the scanout's frame can reach the window a
-# beat after the guest's OK line (TCG's slower refresh: the first green
-# software run's t0 landed before the frame and t1..final held it whole), so
-# a refused grab is re-taken a second later, up to four attempts.  A run
-# whose grabs never hold the frame still fails here, on the last refusal.
+# pixels at the window's place (the scanout place gfx05 named); the
+# scanout's frame can reach the window a beat after the guest's OK line
+# (TCG's slower refresh: the first green software run's t0 landed before the
+# frame and t1..final held it whole), so a refused grab is re-taken a second
+# later, up to four attempts.  A run whose grabs never hold the frame still
+# fails here, on the last refusal.
 proc gfx05_grab_and_check {name} {
 	global capture plan
 	set dir "[file rootname $capture]-grabs"
 	file mkdir $dir
 	set ppm $dir/$name.ppm
 	set reader [file dirname $plan(driverPath)]/gfx05-x64-count.py
+	lassign [gfx05_frame_place] fx fy
 	set attempt 1
 	while {1} {
 		set win [gfx05_window_id]
@@ -70,7 +87,7 @@ proc gfx05_grab_and_check {name} {
 			fail grab "$name: import failed: $why"
 		}
 		puts stderr "gfx05-x64.tail: grab $name (attempt $attempt) — $ppm"
-		if {[catch {exec python3 $reader $ppm} out]} {
+		if {[catch {exec python3 $reader $ppm $fx $fy} out]} {
 			if {$attempt >= 4} {
 				fail grab "[file tail $ppm]: the reader refused the grab after $attempt attempts: $out"
 			}

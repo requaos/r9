@@ -2063,8 +2063,7 @@ fn a_readback_hands_its_rows_to_the_caller() {
         blob.gpu_res_id,
         rect,
         64,
-        252,
-        252,
+        Some((252, 252)),
         4096,
         Some(&mut rows),
     )
@@ -2088,8 +2087,7 @@ fn a_readback_hands_its_rows_to_the_caller() {
         blob.gpu_res_id,
         rect,
         64,
-        300,
-        300,
+        Some((300, 300)),
         4096,
         Some(&mut rows),
     )
@@ -2359,4 +2357,43 @@ fn a_readback_clipped_at_the_edge_keeps_the_top_left_of_its_rectangle() {
         .expect("a transfer");
     let (_, offset, _, rect) = devgpu::decode_transfer_to_host_2d(transfer).expect("the transfer");
     assert_eq!((offset, rect), (252 * 1024 + 252 * 4, GpuRect::new(252, 252, 4, 4)));
+}
+
+/// A host blit whose destination is not the scanout's resource hands its
+/// rows back to devdraw and leaves the 2D scanout alone: the frame of a
+/// window image belongs in the window, not at the scanout's corner.
+#[test]
+fn a_host_blit_to_a_destination_without_the_scanout_resource_leaves_the_scanout_alone() {
+    use crate::devdraw::{BlitCmd, Point};
+    let sim = SimDevice::new(2);
+    let aperture = Mem::aperture(&sim, APERTURE);
+    let dma = MockDma::new(256, 256);
+    let backing = Rc::clone(&dma.bytes);
+    let backend = readback_backend(&sim, &aperture, dma, 256, 256);
+    let mut device = GpuDevice::new(Box::new(backend)).expect("Venus device");
+    let ctx = open_context(&mut device);
+    let blob = device
+        .alloc_blob(ctx, 4096, devgpu::BlobUsage::HostMappableStaging, None)
+        .expect("mapped blob");
+    let image = readback_image(64);
+    device.blob_store(ctx, blob.gpu_res_id, 0, &image).expect("store");
+    let cmd = BlitCmd {
+        src_res: blob.gpu_res_id,
+        dst_res: 0,
+        src_rect: Rect::from_coords(1, 2, 9, 6),
+        dst_point: Point::new(16, 48),
+        src_stride: 64,
+        src_origin: Point::new(0, 0),
+    };
+    let mut rows = Vec::new();
+    crate::devgpu::host_blit_for_test(&mut device, &cmd, &mut rows)
+        .expect("a destination without a host resource still gets its rows");
+    assert_eq!(rows.len(), 8 * 4 * 4);
+    let from = 2 * 64 + 4;
+    assert_eq!(&rows[0..4], &image[from..from + 4], "the first row's first pixel");
+    assert_eq!(
+        scanout_pixel(&backing, 0, 0),
+        [0, 0, 0, 0],
+        "dst_res 0 is not the scanout: the hook must not lay the rows into its corner"
+    );
 }

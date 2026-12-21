@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gfx05-x64-count.py PPM — the gfx05-x64 gate's pixel reader.
+"""gfx05-x64-count.py PPM [FRAME_X FRAME_Y] — the gfx05-x64 gate's pixel reader.
 
 Reads a grab of the GTK window after gfx05 presented the frame in the rio
 window, and refuses a grab that does not hold the triangle's pixels at the
@@ -8,12 +8,22 @@ half-integer scale of the frame's 128 side), its corner clear, its centre
 the triangle's, the pixels just outside it the window's and not the frame's
 or the triangle's, and the triangle's width along the frame's centre row.
 
+With FRAME_X FRAME_Y (the scanout coordinates of gfx05's `the frame at
+X,Y` line, the window's top-left plus its (16, 48) inset), the reader also
+requires the clear-colour rectangle to be at that place: the grab's scanout
+origin is the top-left of the GTK window's content under its 48-px menubar
+at the host's scale 2, so the frame's top-left in the grab is (X*s, 48+Y*s).
+A copy at the scanout's corner (the hook's readback laying its rows into the
+2D scanout when the destination image is not the scanout) fails the place.
+
 The grab is ImageMagick's PPM (a `#` comment in its header; 8- or 16-bit
 samples, a 16-bit one's value in its LOW byte).  The window shows the
 scanout scaled (GTK's own scale); everything here is found by colour, so
 the scale need not be known in advance.
 """
 import sys
+
+MENUBAR = 48                     # the GTK window's menubar, at the host's scale 2
 
 CLEAR = (0x00, 0x00, 0x40)       # the frame's clear colour, as R, G, B
 CENTRE = (0x75, 0x79, 0x7F)      # the triangle's centre pixel
@@ -62,6 +72,9 @@ def near(a, b, tolerance):
 
 def main():
     path = sys.argv[1]
+    expect_frame = None
+    if len(sys.argv) >= 4:
+        expect_frame = (int(sys.argv[2]), int(sys.argv[3]))
     width, height, px = read_ppm(path)
     print(f"GRAB: {path}: {width}x{height}")
     clear = tri = 0
@@ -84,8 +97,7 @@ def main():
     w, h = x1 - x0 + 1, y1 - y0 + 1
     scale = w / SIDE
     print(f"GRAB: the clear-colour rectangle is at ({x0}, {y0}), {w}x{h}: "
-          f"scale {scale:.3f}; expected at ({FRAME_AT[0]}, {FRAME_AT[1]}) in the "
-          f"window, {SIDE}x{SIDE}")
+          f"scale {scale:.3f}; {SIDE}x{SIDE}")
     nonclear = 0
     for y in range(y0, y1 + 1):
         for x in range(x0, x1 + 1):
@@ -97,6 +109,15 @@ def main():
         print("GRAB-FAIL: the rectangle is not square at a half-integer scale")
         ok = False
     s = round(scale * 2) / 2
+    if expect_frame is not None:
+        fx, fy = expect_frame
+        ex, ey = fx * s, MENUBAR + fy * s
+        print(f"GRAB: the window's frame place: scanout ({fx}, {fy}) -> grab "
+              f"({ex:.1f}, {ey:.1f}); found ({x0}, {y0})")
+        if abs(x0 - ex) > 3 or abs(y0 - ey) > 3:
+            print(f"GRAB-FAIL: the frame is not at the window's place: the clear rectangle is "
+                  f"at grab ({x0}, {y0}), expected ({ex:.1f}, {ey:.1f}) for scanout ({fx}, {fy})")
+            ok = False
     corner = pixel(px, width, x0 + int(s), y0 + int(s))
     middle = pixel(px, width, x0 + int(64 * s), y0 + int(64 * s))
     outside = pixel(px, width, max(x0 - int(2 * s), 0), max(y0 - int(2 * s), 0))
