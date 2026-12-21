@@ -85,6 +85,7 @@ let
           x86_64 = supply "initrd-install-x64";
           aarch64 = supply "initrd-install-a64";
         };
+        domctl = supply "domctl";
       };
     } {
       file = builtins.getEnv "R9_VM_FILE";
@@ -101,6 +102,7 @@ pkgs.writeShellApplication {
     pkgs.bash
     pkgs.coreutils
     pkgs.diffutils
+    pkgs.gnugrep
     pkgs.gnused
     pkgs.jq
     pkgs.nix
@@ -108,11 +110,16 @@ pkgs.writeShellApplication {
     pkgs.dtc
     qemuPkg
     pkgs.procps
+    pkgs.vde2
+  ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+    pkgs.socket-vmnet
   ];
   text = ''
     export R9_LAUNCH_PLAN=${planEntry}
     export R9_LAUNCH_LIB=${nixpkgsSource}/lib
     export R9_LAUNCH_PRELUDE=${./prelude.expect}
+    export R9_LAUNCH_VDE_SWITCH="${pkgs.vde2}/bin/vde_switch"
+    ${optionalString pkgs.stdenv.hostPlatform.isDarwin ''export R9_LAUNCH_SOCKET_VMNET_CLIENT="${pkgs.socket-vmnet}/bin/socket_vmnet_client"''}
     ${builtins.readFile ./r9-vm.sh}
   '';
 }

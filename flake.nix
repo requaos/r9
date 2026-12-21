@@ -969,6 +969,11 @@ EARLY
           # (01-14's R9_AUTHDOMAIN_GEN; the archive builder is built in).
           r9-mkpaqfs = r9Mkpaqfs;
           r9-authdomain-gen = r9AuthdomainGen;
+          domctl = import ./nix/r9-domctl.nix {
+            inherit pkgs toolchain;
+            lib = nixpkgs.lib;
+            root = ./.;
+          };
           r9term = r9term;
           "r9term-${system}" = r9term;
           venus-oracle = venusOracleFor pkgs;

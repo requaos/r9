@@ -111,12 +111,21 @@ if {$plan(driverPath) ne "null"} {
 set f [open $capture w]
 close $f
 log_file -noappend $capture
-match_max 262144
+if {[info exists plan(matchMax)] && $plan(matchMax) ne ""} {
+    match_max $plan(matchMax)
+} else {
+    match_max 262144
+}
 # The boot's clock, from QEMU's start: the retired drivers' own line, for
 # the wave's measurement.
 set t0 [clock seconds]
 set t0_ms [clock milliseconds]
-spawn {*}$plan(qemu)
+if {[info exists plan(wrapVmnet)] && ($plan(wrapVmnet) eq "true" || $plan(wrapVmnet) eq "1")} {
+    spawn /bin/sh -c {for fd in $(seq 3 255); do eval "exec $fd>&-" 2>/dev/null; done; exec "$@"} -- \
+        $env(R9_SOCKET_VMNET_CLIENT) $env(R9_SOCKET_VMNET) {*}$plan(qemu)
+} else {
+    spawn {*}$plan(qemu)
+}
 set spawn_pid [exp_pid]
 
 proc cleanup {} {

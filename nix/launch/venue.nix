@@ -125,9 +125,29 @@ in
       '';
     };
     network = mkOption {
-      type = types.enum [ "user" "none" ];
+      type = types.enum [ "user" "none" "slirp-hostfwd" "stream" "vde" "vmnet" ];
       default = "user";
-      description = "user: QEMU's user-mode stack on a virtio-net device, as every gate boots it.";
+      description = "NIC backend: user (slirp), none, slirp-hostfwd, stream (Unix socket L2), vde (vde_switch L2), or vmnet (socket_vmnet L2).";
+    };
+    netId = mkOption {
+      type = types.str;
+      default = "mesh0";
+      description = "QEMU netdev id for multi-guest links.";
+    };
+    netServer = mkOption {
+      type = types.bool;
+      default = false;
+      description = "For network = \"stream\": server=on when true, server=off when false.";
+    };
+    netMac = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Explicit guest NIC MAC address for L2 links.";
+    };
+    netHostfwd = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "For network = \"slirp-hostfwd\": QEMU user netdev hostfwd rule (e.g. tcp:127.0.0.1:@MESH_PORT@-:564).";
     };
     machine = mkOption {
       type = types.nullOr types.str;
@@ -376,6 +396,26 @@ in
         Exact strings, each of which must be in the capture before the boot
         may pass (R9_REQUIRE, |-separated).
       '';
+    };
+    env = mkOption {
+      type = types.attrsOf types.str;
+      default = { };
+      description = "Extra environment variables exported to the expect driver (placeholders expanded by r9-vm).";
+    };
+    matchMax = mkOption {
+      type = types.ints.positive;
+      default = 262144;
+      description = "Expect match_max buffer size.";
+    };
+    captureName = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional capture filename under gateOut (default: <series>-boot<N>.log).";
+    };
+    nodeTag = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional suffix appended to QEMU -name (@RUN_TAG@-<nodeTag>).";
     };
   };
 }
