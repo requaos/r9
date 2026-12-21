@@ -652,6 +652,89 @@ EARLY
               mainProgram = "r9term";
             };
           };
+          # LB-4 Step 7: installer medium paqfs initrd (boot.initrd.profile = "install"
+          # plus minimal base OS to format a blank Fossil root and run `inst` ->
+          # `r9-rebuild install --yes`).
+          installSource = builtins.path {
+            path = ./.;
+            name = "r9-install-source";
+            filter = path: _type:
+              if toString path == toString ./. then true
+              else
+                let
+                  rel = nixpkgs.lib.removePrefix ((toString ./.) + "/") (toString path);
+                  parts = nixpkgs.lib.splitString "/" rel;
+                  base = nixpkgs.lib.head parts;
+                in !(base == "nix" || base == "gates" || base == "docs"
+                  || base == ".planning" || base == ".github" || base == ".claude"
+                  || rel == "flake.nix" || rel == "flake.lock"
+                  || builtins.any (c: c == "target" || c == ".git") parts);
+          };
+          installLockHasSources = lf:
+            let lock = builtins.fromTOML (builtins.readFile lf); in
+            builtins.any (p: p ? source) (lock.package or [ ]);
+          installVendorLocks = builtins.filter
+            (lf: builtins.pathExists lf && installLockHasSources lf)
+            ([
+              ./Cargo.lock
+              "${toolchain}/lib/rustlib/src/rust/library/Cargo.lock"
+            ] ++ map (c: ./sys/src/libstd_r9/examples + "/${c}/Cargo.lock") [
+              "bind" "boot" "cat" "coreutils" "echo" "factotum" "fossilsrv"
+              "init" "inst" "ls" "mount" "paqfs" "r9-rebuild" "ramfs" "rc"
+              "ventisrv"
+            ]);
+          installVendorDirs = map
+            (lockFile: pkgs.rustPlatform.importCargoLock { inherit lockFile; })
+            installVendorLocks;
+          installVendor = pkgs.runCommand "cargo-vendor-install" { } ''
+            set -euo pipefail
+            mkdir -p "$out"
+            for d in ${nixpkgs.lib.concatMapStringsSep " " (d: nixpkgs.lib.escapeShellArg "${d}") installVendorDirs}; do
+              for c in "$d"/*; do
+                [ -e "$c" ] || continue
+                b=$(basename "$c")
+                [ "$b" = "Cargo.lock" ] && continue
+                if [ ! -e "$out/$b" ]; then
+                  ln -s "$c" "$out/$b"
+                fi
+              done
+            done
+          '';
+          mkInstallInitrd = { suffix, xtaskArch, archDir }: pkgs.stdenv.mkDerivation {
+            pname = "r9-initrd-install-${suffix}";
+            version = self.shortRev or "wip";
+            src = installSource;
+            nativeBuildInputs = [ toolchain ];
+            dontFixup = true;
+            buildPhase = ''
+              runHook preBuild
+              set -euo pipefail
+              export CARGO_NET_OFFLINE=true
+              mkdir -p .cargo
+              cat > .cargo/config.toml <<EOF
+              [source.crates-io]
+              replace-with = "vendored-sources"
+
+              [source.vendored-sources]
+              directory = "${installVendor}"
+              EOF
+              _r9_objcopy=""
+              for _r9_c in ${toolchain}/lib/rustlib/*/bin/llvm-objcopy; do
+                if [ -e "$_r9_c" ]; then _r9_objcopy="$_r9_c"; break; fi
+              done
+              export OBJCOPY="$_r9_objcopy"
+              cargo build --release --locked --package xtask --bin xtask
+              "$PWD/target/release/xtask" image --arch ${xtaskArch} --image install \
+                --mkpaqfs ${r9Mkpaqfs}/bin/mkpaqfs
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp target/images/${archDir}/install.paq "$out/install.paq"
+              runHook postInstall
+            '';
+          };
         in
         {
           kernel-virt = pkgs.stdenv.mkDerivation {
@@ -785,6 +868,17 @@ EARLY
               cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
               runHook postInstall
             '';
+          };
+          # LB-4 Step 7: installer medium paqfs initrds.
+          initrd-install-x64 = mkInstallInitrd {
+            suffix = "x64";
+            xtaskArch = "x86-64";
+            archDir = "x86_64";
+          };
+          initrd-install-a64 = mkInstallInitrd {
+            suffix = "a64";
+            xtaskArch = "aarch64";
+            archDir = "aarch64";
           };
           # LB-3 (2026-12-19): the launch base's initrd as a store object —
           # the three-file boot-fossil (boot, fossilsrv, paqfs: no init, no
@@ -1265,6 +1359,11 @@ EARLY
           # r9-rebuild boot-activate and switched, tested, confirmed and
           # rolled back through the resident supervisor, in three boots.
           boot-r9-r9pkgs-switch = mkVmApp "boot-r9-r9pkgs-switch" "r9pkgs-switch-a64.nix";
+          # LB-4 Step 7: two-stage installer medium gate — boot 1 boots the
+          # paqfs install medium (boot.initrd.profile = "install"), formats a
+          # blank Fossil disk and runs `inst` -> `r9-rebuild install --yes`;
+          # boot 2 reboots onto the newly installed Fossil root via boot-fossil.
+          boot-r9-installer = mkVmApp "boot-r9-installer" "installer-a64.nix";
           # LB-2: the launch base's first-boot path — scenario 1B install,
           # sealed r9nvram unsealing, live webfs-role switch and rollback.
           boot-r9-bootstrap = {
@@ -1575,6 +1674,8 @@ EARLY
               '';
             }}/bin/boot-r9-desktop-x64";
           };
+          # LB-4 Step 7: x86_64 twin of boot-r9-installer.
+          boot-r9-installer-x64 = mkVmApp "boot-r9-installer-x64" "installer-x64.nix";
           # LB-2: the x86_64 twin of boot-r9-bootstrap, over the ISO.
           boot-r9-bootstrap-x64 = {
             type = "app";

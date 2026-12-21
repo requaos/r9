@@ -1,0 +1,35 @@
+# gates/aarch64/installer-a64.tail — Stage 1 of the two-stage installer gate:
+# boot the paqfs install medium, format a blank virtio-blk disk as Fossil,
+# seed the base OS tree, and run `inst` -> `r9-rebuild install --yes`.
+fail_on {R9-INSTALL-ROOT-FAIL}
+fail_on {process [0-9]+ exited: "[^1"]}
+
+proc tail_main {boot} {
+	at_prompt prompt
+	run tools {ls /bin/fossilsrv /bin/inst /bin/r9-rebuild /bin/ramfs /bin/ventisrv} {
+		{/bin/fossilsrv}
+		{/bin/inst}
+		{/bin/r9-rebuild}
+		{/bin/ramfs}
+		{/bin/ventisrv}
+	}
+	run install-root {/rc/bin/r9-install-root arm64 inst01 glenda.r9 '#S/sdF0/data'} {
+		{fossilsrv: root [0-9a-f]{64} \(0 snapshots\)}
+		{Installed gen-0001 sysname=inst01 digest=[0-9a-f]{64} units=0}
+		{OK sysname=inst01 arch=aarch64 digest=[0-9a-f]{64} stage=/n/target/cfg/r9}
+		{invoking /bin/r9-rebuild install}
+		{installed generation [0-9a-f]{64}}
+		{R9-INSTALL-ROOT-OK}
+	}
+	run check-current {cat /n/target/cfg/r9/current} {{gen-0001}}
+	run boot1-ok {echo BOOT1-INSTALL-OK} {{BOOT1-INSTALL-OK}}
+}
+
+proc tail_capture {whole boot} {
+	if {![regexp -- {paqfs\.\.\.} $whole]} {
+		fail "whole-capture" "paqfs... missing from installer medium boot capture"
+	}
+	if {[regexp -- {R9-INSTALL-ROOT-FAIL} $whole]} {
+		fail "whole-capture" "R9-INSTALL-ROOT-FAIL appears in capture"
+	}
+}

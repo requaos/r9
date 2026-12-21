@@ -1,0 +1,36 @@
+# gates/aarch64/installer-target-a64.tail — Stage 2 of the two-stage installer
+# gate: boot the newly installed Fossil disk via boot-fossil.paq and verify
+# r9-system: ready gen-0001, supervisor status, generations, config, and R/W FS.
+fail_on {process [0-9]+ exited: "[^1"]}
+
+proc tail_main {boot} {
+	fresh_prompt prompt
+	run current {cat /cfg/r9/current} {{gen-0001}}
+	run status {r9-rebuild status} {
+		{STATUS gen=gen-0001 desired=gen-0001 previous=- state=stable session=synced units=}
+	}
+	run generations {r9-rebuild generations} {
+		{\* gen-0001 sysname=inst01 arch=aarch64 digest=[0-9a-f]{64}}
+	}
+	run check-cfg {r9-rebuild check --config /cfg/r9/configuration.nix} {
+		{OK sysname=inst01 domain=glenda\.r9 arch=aarch64 digest=[0-9a-f]{64} units=0}
+	}
+	run verify-sysname {grep 'sysname = "inst01"' /cfg/r9/configuration.nix} {
+		{sysname = "inst01";}
+	}
+	run verify-root {grep 'device = "#S/sdF0/data"' /cfg/r9/configuration.nix} {
+		{device = "#S/sdF0/data";}
+	}
+	run write-rw {echo installed-rw-ok > /usr/glenda/install-verify.txt} {}
+	run read-rw {cat /usr/glenda/install-verify.txt} {{installed-rw-ok}}
+	run boot2-ok {echo BOOT2-TARGET-OK} {{BOOT2-TARGET-OK}}
+}
+
+proc tail_capture {whole boot} {
+	if {[regexp -- {paqfs\.\.\.} $whole]} {
+		fail "whole-capture" "paqfs... appears in stage 2 Fossil root capture"
+	}
+	if {![regexp -- {r9-system: ready gen-0001} $whole]} {
+		fail "whole-capture" "r9-system: ready gen-0001 missing from stage 2 capture"
+	}
+}
