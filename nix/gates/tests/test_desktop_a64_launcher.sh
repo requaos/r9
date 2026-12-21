@@ -21,15 +21,26 @@ trap 'rm -rf "$TMP"' EXIT
 	exit 1
 }
 
-python3 -I - "$TMP/run" <<'PY'
+( cd "$ROOT" && nix run .#boot-r9-desktop -- --print --run-dir "$TMP/alias" ) \
+	>"$TMP/alias-out.log" 2>"$TMP/alias-err.log" || {
+	echo "pin: boot-r9-desktop --print failed:" >&2
+	cat "$TMP/alias-err.log" >&2
+	exit 1
+}
+
+python3 -I - "$TMP/run" "$TMP/alias" <<'PY'
 import json, pathlib, sys
 run = pathlib.Path(sys.argv[1])
+alias = pathlib.Path(sys.argv[2])
 plan = json.loads((run / "plan.json").read_text())
+alias_plan = json.loads((alias / "plan.json").read_text())
 argv = (run / "qemu.argv").read_text().splitlines()
 bootargs = (run / "bootargs").read_text().strip()
 def need(cond, what):
     if not cond:
         raise SystemExit(f"pin: FAIL: {what}")
+for key in ("series", "passMarker", "archName", "kernelProfile", "machine", "cpu", "gpu", "display", "boots", "persistRoot", "bootString"):
+    need(alias_plan[key] == plan[key], f"boot-r9-desktop alias mismatch on {key}: {alias_plan[key]} != {plan[key]}")
 need(plan["series"] == "desktop-a64", f"series: {plan['series']}")
 need(plan["passMarker"] == "DESKTOP-A64-PASS", f"passMarker: {plan['passMarker']}")
 need(plan["driverPath"].endswith("/gates/aarch64/desktop-a64.tail"), f"driver: {plan['driverPath']}")

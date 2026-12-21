@@ -335,7 +335,6 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         let root = workspace();
         for (arch, manifest, elf) in [
-            ("arm64", "xtask/manifests/arm64/desktop.toml", "target/std/aarch64/r9-git.elf"),
             ("amd64", "xtask/manifests/amd64/cpu.toml", "target/std/x86_64/r9-git.elf"),
         ] {
             let text = fs::read_to_string(root.join(manifest)).unwrap();

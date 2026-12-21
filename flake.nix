@@ -10,7 +10,6 @@
     let
       # Intel-Mac tuple deliberately omitted — out of project scope (REQUIREMENTS.md)
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
-      defaultResolution = "1024x768";
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: import nixpkgs {
         inherit system;
@@ -1111,31 +1110,6 @@ EARLY
             # supply, never the runner's.
             pkgs.diffutils
           ];
-          # The desktop app's supply: qemu-virgl on Darwin (Cocoa GLES,
-          # ANGLE, VirGL + Venus), stock qemu elsewhere, plus the same
-          # image/DTB tools bootR9RuntimeInputs carries.  A Harvey-free
-          # image means no tree and no mkpaqfs are exported.
-          desktopQemu =
-            if pkgs.stdenv.hostPlatform.isDarwin
-            then self.packages.${system}.qemu-virgl
-            else pkgs.qemu;
-          bootR9DesktopRuntimeInputs = [
-            toolchain
-            pkgs.bash
-            pkgs.coreutils
-            pkgs.gawk
-            pkgs.gnugrep
-            pkgs.gnused
-            pkgs.findutils
-            desktopQemu
-            pkgs.dtc
-            pkgs.git
-            pkgs.expect
-            pkgs.diffutils
-          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-            # R9_VMNET=1 wraps qemu in socket_vmnet_client on macOS only.
-            pkgs.socket-vmnet
-          ];
           # The moved x86_64 composed gate apps' runtime inputs (01-23):
           # qemu and expect as Harvey's had, procps for the EXIT trap's
           # survivor sweep and iproute2 for the smoke gate's hostfwd
@@ -1388,18 +1362,12 @@ EARLY
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-discovery-a64";
           };
-          # 2026-12-13: the interactive desktop boot — the release
-          # GPU/audio kernel plus the Harvey-free arm64 desktop image,
-          # on qemu-virgl (Darwin) or stock qemu (Linux).  No Harvey
-          # tree, no mkpaqfs: `cargo xtask image` bakes the paq.
-          boot-r9-desktop = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-desktop" ./nix/gates/boot-r9-desktop.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-desktop-release}"
-              export R9_QEMU="${desktopQemu}/bin/qemu-system-aarch64"
-              export R9_DEFAULT_RESOLUTION="${defaultResolution}"
-            '' bootR9DesktopRuntimeInputs}/bin/boot-r9-desktop";
-          };
+          # S-C: the desktop launcher alias for both architectures — r9-vm over
+          # desktop-a64.nix on aarch64 and desktop-x64.nix on x86_64-linux.
+          boot-r9-desktop = mkVmApp "boot-r9-desktop" (
+            if system == "x86_64-linux" then "desktop-x64.nix" else "desktop-a64.nix"
+          );
+          boot-r9-desktop-a64 = mkVmApp "boot-r9-desktop-a64" "desktop-a64.nix";
           # LB-3: the launcher, on every host a configuration boots on.
           # nix run .#r9-vm -- <configuration.nix> (packages.<system>.r9-vm).
           r9-vm = {

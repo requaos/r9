@@ -81,10 +81,9 @@
       user = "glenda";
       home = "/usr/glenda";
     };
-    # The full arm64 desktop manifest's builds (D-08, D-28): every
-    # /arm64/bin name of xtask/manifests/arm64/desktop.toml is a bin of
-    # these packages (the multicall aliases are bins of games/guitools,
-    # session is a bin of factotum, and ipconfig carries both its paths).
+    # The full desktop program set (D-08, D-28): every desktop binary is a
+    # catalog bin of these packages (multicall aliases on games/guitools,
+    # session on factotum, both ipconfig paths, plus auto-wired desktop pkgs).
     systemPackages = [
       "acme"
       "auxtools"

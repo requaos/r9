@@ -3661,32 +3661,36 @@ from = \"target/std/x86_64/stale.aout\"
     /// (Harvey fsys.c / rio filsysmount); a missing directory fails every acme command.
     #[test]
     fn arm64_manifests_with_acme_or_rio_carry_their_mount_points() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests/arm64");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
         let mut checked = 0;
-        for entry in fs::read_dir(&root).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "toml") {
-                continue;
-            }
-            let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
-            let ships = |bin: &str| manifest.file.iter().any(|f| f.path == format!("/arm64/bin/{bin}"));
-            let has_dir = |dir: &str| manifest.dir.iter().any(|d| d.path == dir);
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if ships("acme") {
-                assert!(has_dir("/mnt/acme"), "{name} ships acme without /mnt/acme");
-                checked += 1;
-            }
-            if ships("rio") {
-                assert!(has_dir("/mnt/wsys"), "{name} ships rio without /mnt/wsys");
-                checked += 1;
+        for arch in ["amd64", "arm64"] {
+            for entry in fs::read_dir(root.join(arch)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "toml") {
+                    continue;
+                }
+                let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
+                let ships = |bin: &str| {
+                    manifest.file.iter().any(|f| f.path == format!("/{arch}/bin/{bin}"))
+                };
+                let has_dir = |dir: &str| manifest.dir.iter().any(|d| d.path == dir);
+                let name = format!("{arch}/{}", manifest.image);
+                if ships("acme") || manifest.image == "desktop-base" {
+                    assert!(has_dir("/mnt/acme"), "{name} requires /mnt/acme");
+                    checked += 1;
+                }
+                if ships("rio") || manifest.image == "desktop-base" {
+                    assert!(has_dir("/mnt/wsys"), "{name} requires /mnt/wsys");
+                    checked += 1;
+                }
             }
         }
-        assert!(checked >= 4, "desktop and desktop-evidence ship acme and rio");
+        assert!(checked >= 4, "desktop-base (both arches) carries /mnt/acme and /mnt/wsys");
     }
 
     /// The plumber mounts on /mnt/plumb and reads $home/lib/plumbing, which
     /// includes /sys/lib/plumb/basic and fileaddr (Harvey plumber.c, fsys.c);
-    /// an image shipping it ships plumb, the mount point and the rules.
+    /// an image shipping it (or the desktop-base root) carries the mount point and rules.
     #[test]
     fn manifests_with_the_plumber_carry_its_mount_point_and_rules() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
@@ -3699,15 +3703,21 @@ from = \"target/std/x86_64/stale.aout\"
                 }
                 let manifest = parse_manifest(&fs::read_to_string(&path).unwrap()).unwrap();
                 let file = |p: &str| manifest.file.iter().find(|f| f.path == p);
-                let Some(plumber) = file(&format!("/{arch}/bin/plumber")) else { continue };
+                let plumber = file(&format!("/{arch}/bin/plumber"));
+                let is_desktop_base = manifest.image == "desktop-base";
+                if plumber.is_none() && !is_desktop_base {
+                    continue;
+                }
                 let name = format!("{arch}/{}", manifest.image);
-                let elf = |tool: &str| {
-                    let dir = if arch == "amd64" { "x86_64" } else { "aarch64" };
-                    Some(format!("target/std/{dir}/{tool}.elf"))
-                };
-                assert_eq!(plumber.from, elf("plumber"), "{name}: plumber is plumber.elf");
-                let plumb = file(&format!("/{arch}/bin/plumb"));
-                assert_eq!(plumb.and_then(|f| f.from.clone()), elf("plumb"), "{name}: plumb");
+                if let Some(plumber) = plumber {
+                    let elf = |tool: &str| {
+                        let dir = if arch == "amd64" { "x86_64" } else { "aarch64" };
+                        Some(format!("target/std/{dir}/{tool}.elf"))
+                    };
+                    assert_eq!(plumber.from, elf("plumber"), "{name}: plumber is plumber.elf");
+                    let plumb = file(&format!("/{arch}/bin/plumb"));
+                    assert_eq!(plumb.and_then(|f| f.from.clone()), elf("plumb"), "{name}: plumb");
+                }
                 assert!(manifest.dir.iter().any(|d| d.path == "/mnt/plumb"), "{name}: /mnt/plumb");
                 for rules in
                     ["/usr/glenda/lib/plumbing", "/sys/lib/plumb/basic", "/sys/lib/plumb/fileaddr"]
@@ -3718,7 +3728,7 @@ from = \"target/std/x86_64/stale.aout\"
             }
         }
         checked.sort();
-        assert_eq!(checked, ["amd64/cpu", "arm64/desktop", "arm64/desktop-evidence"]);
+        assert_eq!(checked, ["amd64/cpu", "amd64/desktop-base", "arm64/desktop-base"]);
     }
 
     /// The reference comparison reports an r9-built member and does not

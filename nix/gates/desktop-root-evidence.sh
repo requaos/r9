@@ -331,6 +331,8 @@ fn ev_rootinfo {
 	ls /bin
 	echo '--- bin_aux'
 	ls /bin/aux
+	echo '--- bin_ip'
+	ls /bin/ip
 	echo '--- font'
 	ls /lib/font
 	echo '--- font_bit'
@@ -1187,9 +1189,22 @@ PY
 	fi
 	ev rootinfo
 	cp "$LAST_FILE" "$RUN/rootinfo.txt"
-	if python3 -I - "$R9_ROOT/xtask/manifests/arm64/desktop.toml" "$RUN/rootinfo.txt" >>"$RUN/meta.txt" <<'PY'
-import pathlib, sys, tomllib
-manifest = tomllib.load(open(sys.argv[1], "rb"))
+	local closure_json
+	closure_json=$(cd "$R9_ROOT" && nix eval --json --offline --impure --expr '
+let
+  lock = builtins.fromJSON (builtins.readFile ./gates/nixcfg/flake.lock);
+  rev = lock.nodes.nixpkgs.locked.rev;
+  nixpkgs = builtins.getFlake "github:NixOS/nixpkgs/${rev}";
+  fleetLib = import ./nix/lib/eval-r9-fleet.nix { inherit (nixpkgs) lib; };
+  r9pkgs = import ./nix/pkgs/r9pkgs.nix;
+  node = fleetLib.evalR9Node { module = ./gates/nix/desktop-a64-node.nix; arch = "aarch64"; };
+  pkgs = node.spec.environment.systemPackages;
+  bins = nixpkgs.lib.unique (builtins.concatMap (p: (r9pkgs.catalog.${p}).bins or []) pkgs);
+  crates = nixpkgs.lib.unique (builtins.filter (c: c != null) (map (p: (r9pkgs.catalog.${p}).binary_crate or null) pkgs));
+in { inherit bins crates; }')
+	if python3 -I - "$closure_json" "$RUN/rootinfo.txt" >>"$RUN/meta.txt" <<'PY'
+import json, sys
+closure = json.loads(sys.argv[1])
 text = open(sys.argv[2]).read().replace("\r", "")
 sections = {}
 current = None
@@ -1202,30 +1217,35 @@ for line in text.splitlines():
         continue
     if current is not None:
         sections[current].append(line)
-progs = [f for f in manifest.get("file", []) if f.get("source") == "rust"]
+progs = closure.get("bins", [])
+crates = sorted(closure.get("crates", []))
 def names(section):
     return {line.strip().rstrip("/").rsplit("/", 1)[-1]
             for line in sections.get(section, []) if line.strip()}
 bin_names = names("bin")
 bin_aux = names("bin_aux")
+bin_ip = names("bin_ip")
 init_lines = sections.get("init", [])
 init_ok = any("/arm64/init" in line and "does not exist" not in line for line in init_lines)
-crates = sorted({pathlib.Path(f.get("from", "")).name for f in progs})
 missing = []
-for f in progs:
-    path = f["path"]
+for raw in progs:
+    path = raw.replace("/<objtype>", "/arm64")
+    if path.startswith("/bin/"):
+        path = "/arm64" + path
     if path == "/arm64/init":
         ok = init_ok
     elif path.startswith("/arm64/bin/aux/"):
         ok = path.rsplit("/", 1)[1] in bin_aux
+    elif path.startswith("/arm64/bin/ip/"):
+        ok = path.rsplit("/", 1)[1] in bin_ip
     else:
         ok = path.rsplit("/", 1)[1] in bin_names
     if not ok:
         missing.append(path)
 if progs and not missing:
-    print(f"E_PROGS_1=PASS: manifest={len(progs)} crates={len(crates)} all_present={len(progs)}/{len(progs)} bin_names={len(bin_names)} init={init_ok}")
+    print(f"E_PROGS_1=PASS: catalog={len(progs)} crates={len(crates)} all_present={len(progs)}/{len(progs)} bin_names={len(bin_names)} init={init_ok}")
 else:
-    print(f"E_PROGS_1=FAIL: manifest={len(progs)} crates={len(crates)} present={len(progs)-len(missing)}/{len(progs)} missing={' '.join(missing)}")
+    print(f"E_PROGS_1=FAIL: catalog={len(progs)} crates={len(crates)} present={len(progs)-len(missing)}/{len(progs)} missing={' '.join(missing)}")
 print(f"E_PROGS_1_crates={len(crates)}: {' '.join(crates)}")
 font = names("font")
 font_bit = names("font_bit")

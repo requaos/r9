@@ -222,13 +222,19 @@ fn desktop_base_namespace_remounts_boot_with_mrepl_for_fossil_roots() {
         "Fossil root must be the MBEFORE head of / before root paths are bound to /bin and devcons tails /dev"
     );
 
-    // T8.3's paqfs desktop path keeps the shared MAFTER namespace.
-    let desktop = fs::read_to_string(root.join("xtask/manifests/arm64/desktop.toml"))
-        .expect("read desktop.toml");
-    assert!(desktop.contains("from = \"xtask/fixtures/desktop/namespace\""));
-    let shared = fs::read_to_string(root.join("xtask/fixtures/desktop/namespace"))
-        .expect("read the shared desktop namespace");
-    assert!(shared.lines().any(|l| l.trim() == "mount -a #s/boot /root"));
+    // S-C retired the legacy paqfs desktop manifests and MAFTER namespace.
+    assert!(
+        !root.join("xtask/manifests/arm64/desktop.toml").exists(),
+        "xtask/manifests/arm64/desktop.toml should be retired at S-C"
+    );
+    assert!(
+        !root.join("xtask/manifests/arm64/desktop-evidence.toml").exists(),
+        "xtask/manifests/arm64/desktop-evidence.toml should be retired at S-C"
+    );
+    assert!(
+        !root.join("xtask/fixtures/desktop/namespace").exists(),
+        "legacy paqfs xtask/fixtures/desktop/namespace should be retired at S-C"
+    );
 }
 
 #[test]
@@ -462,18 +468,67 @@ fn desktop_configuration_is_shared_and_evaluates_on_both_sides() {
     let rust_spec: serde_json::Value =
         serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("rust JSON");
     assert_eq!(nix_spec, rust_spec, "host Nix and r9-nixcfg desktop-a64 specs agree");
+
+    // Contract 2 symmetry: desktop-x64-node.nix imports the same desktop.nix
+    // with system.arch and boot.kernelProfile alone, and matches host Nix.
+    let x64_path = root.join("gates/nix/desktop-x64-node.nix");
+    let x64 = fs::read_to_string(&x64_path).expect("read gates/nix/desktop-x64-node.nix");
+    assert!(x64.contains("imports = [ ./desktop.nix ];"));
+    let x64_assignments = x64
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && line.contains('=') && !line.starts_with("imports"))
+        .count();
+    assert_eq!(x64_assignments, 2, "desktop-x64-node.nix sets two options only");
+    let x64_eval = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        x64_path.to_str().expect("path"),
+        "x86_64",
+    )
+    .expect("desktop-x64-node.nix evaluates");
+    assert_eq!(x64_eval.spec.arch, r9_nixcfg::Arch::X86_64);
+    assert_eq!(x64_eval.spec.boot_activation.kernel_profile, "q35desktop");
+    assert_eq!(x64_eval.spec.environment.system_packages, spec.environment.system_packages);
+    assert_eq!(x64_eval.spec.environment.source_trees, spec.environment.source_trees);
+    let x64_expr = format!(
+        "let nixpkgs = builtins.getFlake \"github:NixOS/nixpkgs/{rev}\"; \
+         fleetLib = import {} {{ inherit (nixpkgs) lib; }}; \
+         node = fleetLib.evalR9Node {{ module = {}; arch = \"x86_64\"; }}; \
+         in node.spec",
+        fleet.display(),
+        x64_path.display()
+    );
+    let x64_nix_spec = nix_eval_json(&root, &x64_expr);
+    let x64_rust_spec: serde_json::Value =
+        serde_json::from_str(&x64_eval.spec.to_canonical_json()).expect("rust JSON");
+    assert_eq!(x64_nix_spec, x64_rust_spec, "host Nix and r9-nixcfg desktop-x64 specs agree");
 }
 
 #[test]
-fn t8_6_paqfs_disk_bridge_is_retired_from_the_boot_script() {
+fn sc_legacy_paqfs_desktop_and_boot_script_are_retired() {
     let root = repo_root();
-    let boot = fs::read_to_string(root.join("nix/gates/boot-r9-desktop.sh"))
-        .expect("read nix/gates/boot-r9-desktop.sh");
-    let bridge_env = ["R9", "DISK"].join("_");
-    assert!(!boot.contains(&bridge_env), "the retired T8.6 bridge env remains in boot-r9-desktop.sh");
-    assert!(!boot.contains("T8.6 bridge"), "T8.6 bridge marker remains in boot-r9-desktop.sh");
-    let retired_pin = ["nix/gates/tests/test_t8", "6_bridge.sh"].join("_");
-    assert!(!root.join(retired_pin).exists(), "the retired T8.6 bridge pin still exists");
+    for retired in [
+        "nix/gates/boot-r9-desktop.sh",
+        "nix/gates/desktop-evidence.sh",
+        "nix/gates/tests/test_t8_6_bridge.sh",
+        "xtask/manifests/arm64/desktop.toml",
+        "xtask/manifests/arm64/desktop-evidence.toml",
+        "xtask/fixtures/desktop/evidence/overlay.toml",
+        "xtask/fixtures/desktop/evidence/termrc",
+        "xtask/fixtures/desktop/namespace",
+    ] {
+        assert!(!root.join(retired).exists(), "retired S-C artifact still exists: {retired}");
+    }
+    let flake = fs::read_to_string(root.join("flake.nix")).expect("read flake.nix");
+    assert!(!flake.contains("boot-r9-desktop.sh"), "flake.nix still references boot-r9-desktop.sh");
+    assert!(
+        flake.contains("boot-r9-desktop = mkVmApp \"boot-r9-desktop\""),
+        "flake.nix must alias boot-r9-desktop to r9-vm"
+    );
+    assert!(
+        flake.contains("desktop-a64.nix") && flake.contains("desktop-x64.nix"),
+        "flake.nix must wire boot-r9-desktop for both architectures"
+    );
     assert!(
         root.join("nix/gates/tests/test_desktop_a64_launcher.sh").is_file(),
         "the desktop-a64 launcher pin is missing"
@@ -482,10 +537,6 @@ fn t8_6_paqfs_disk_bridge_is_retired_from_the_boot_script() {
         root.join("gates/aarch64/desktop-a64.tail").is_file(),
         "the desktop-a64 tail is missing"
     );
-    // The paqfs path keeps its image selection and bootarg filtering.
-    assert!(boot.contains("R9_DESKTOP_IMAGE"));
-    assert!(boot.contains("gpu_res="));
-    assert!(boot.contains("desktop_autologin="));
 }
 #[test]
 fn desktop_startup_windows_host_nix_and_r9_nixcfg_agree() {

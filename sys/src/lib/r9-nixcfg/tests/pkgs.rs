@@ -393,42 +393,51 @@ fn every_catalog_package_is_selectable_for_both_architectures_and_backed_by_real
 }
 
 #[test]
-fn desktop_manifest_bin_names_are_all_catalog_bins() {
+fn desktop_configuration_provides_every_desktop_bin_on_both_arches() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(4)
         .expect("repo root");
-    let text = std::fs::read_to_string(root.join("xtask/manifests/arm64/desktop.toml"))
-        .expect("read desktop.toml");
-    let mut provided = std::collections::BTreeSet::new();
-    for record in pkgs::CATALOG {
-        for bin in record.bins {
-            let expanded = if let Some(rest) = bin.strip_prefix("/<objtype>") {
-                format!("/arm64{rest}")
-            } else if bin.starts_with("/bin/") {
-                format!("/arm64{bin}")
-            } else {
-                (*bin).to_owned()
-            };
-            provided.insert(expanded);
+    for (node, arch, objtype) in [
+        ("gates/nix/desktop-a64-node.nix", "aarch64", "arm64"),
+        ("gates/nix/desktop-x64-node.nix", "x86_64", "amd64"),
+    ] {
+        let path = root.join(node);
+        let evaluated = evaluate_node_config(
+            &r9_nixcfg::StdFsLoader,
+            path.to_str().expect("node path"),
+            arch,
+        )
+        .unwrap_or_else(|e| panic!("{node}: {e}"));
+        let mut provided = std::collections::BTreeSet::new();
+        for pkg_name in &evaluated.spec.environment.system_packages {
+            let record = pkgs::lookup(pkg_name)
+                .unwrap_or_else(|| panic!("{node}: unknown catalog package {pkg_name}"));
+            for bin in record.bins {
+                let expanded = if let Some(rest) = bin.strip_prefix("/<objtype>") {
+                    format!("/{objtype}{rest}")
+                } else if bin.starts_with("/bin/") {
+                    format!("/{objtype}{bin}")
+                } else {
+                    (*bin).to_owned()
+                };
+                provided.insert(expanded);
+            }
         }
+        assert!(provided.contains(&format!("/{objtype}/init")), "{node}: missing init");
+        for required in [
+            "acme", "audiomux", "aux/samterm", "auxtools", "bar", "bind", "cat", "clock",
+            "coreutils", "cpu", "cpusrv", "crlsync", "domctl", "echo", "exportfs", "factotum",
+            "fbcons", "games/catclock", "git", "guitools", "import", "ip/ipconfig", "ipconfig",
+            "ls", "migctl", "migd", "mount", "netmgr", "nettools", "paint", "plumb", "plumber",
+            "r9-git", "r9-starship", "ramfs", "rc", "rio", "sam", "session", "starship", "stats",
+            "vwhois", "wc", "webfs",
+        ] {
+            let full = format!("/{objtype}/bin/{required}");
+            assert!(provided.contains(&full), "{node}: missing catalog bin {full}");
+        }
+        assert_eq!(provided.len(), 99, "{node}: expected 99 desktop catalog bins");
     }
-    let mut checked = 0;
-    let mut is_file = false;
-    for line in text.lines() {
-        if let Some(header) = line.strip_prefix("[[") {
-            is_file = header.starts_with("file]]");
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("path = \"") else { continue };
-        let Some(path) = rest.strip_suffix('"') else { continue };
-        if !is_file || !path.starts_with("/arm64/bin/") {
-            continue;
-        }
-        assert!(provided.contains(path), "desktop.toml {path} is not a catalog bin");
-        checked += 1;
-    }
-    assert_eq!(checked, 96, "the arm64 desktop manifest's /arm64/bin names");
 }
 
 #[test]
