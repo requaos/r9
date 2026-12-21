@@ -239,6 +239,188 @@ pub fn q4_block(scale: f32, values: &[i8; 32]) -> Vec<u8> {
     out
 }
 
+/// Build one Q4_K super-block from explicit 6-bit scales/mins and 256
+/// nibble values in element order.
+pub fn q4_k_block(
+    d: f32,
+    dmin: f32,
+    scales: &[u8; 8],
+    mins: &[u8; 8],
+    values: &[u8; 256],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(144);
+    out.extend_from_slice(&f16_bits(d).to_le_bytes());
+    out.extend_from_slice(&f16_bits(dmin).to_le_bytes());
+    let mut packed_scales = [0u8; 12];
+    for index in 0..4 {
+        packed_scales[index] = scales[index] & 0x3f;
+        packed_scales[4 + index] = mins[index] & 0x3f;
+        packed_scales[index] |= ((scales[4 + index] >> 4) & 0x03) << 6;
+        packed_scales[4 + index] |= ((mins[4 + index] >> 4) & 0x03) << 6;
+        packed_scales[8 + index] = (scales[4 + index] & 0x0f) | ((mins[4 + index] & 0x0f) << 4);
+    }
+    out.extend_from_slice(&packed_scales);
+    for group in 0..4 {
+        for index in 0..32 {
+            let low = values[group * 64 + index] & 0x0f;
+            let high = values[group * 64 + 32 + index] & 0x0f;
+            out.push(low | (high << 4));
+        }
+    }
+    out
+}
+
+pub fn quantize_q8_0(values: &[f32]) -> Vec<u8> {
+    assert!(values.len().is_multiple_of(32));
+    let mut out = Vec::with_capacity(values.len() / 32 * 34);
+    for chunk in values.chunks_exact(32) {
+        let max = chunk.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let raw_scale = if max == 0.0 { 0.0 } else { max / 127.0 };
+        let bits = f16_bits(raw_scale);
+        out.extend_from_slice(&bits.to_le_bytes());
+        let scale = r9_infer::gguf::f16_to_f32(bits);
+        for value in chunk {
+            let quant =
+                if scale == 0.0 { 0i8 } else { (value / scale).round().clamp(-127.0, 127.0) as i8 };
+            out.push(quant as u8);
+        }
+    }
+    out
+}
+
+pub fn quantize_q4_0(values: &[f32]) -> Vec<u8> {
+    assert!(values.len().is_multiple_of(32));
+    let mut out = Vec::with_capacity(values.len() / 32 * 18);
+    for chunk in values.chunks_exact(32) {
+        let max = chunk.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let raw_scale = if max == 0.0 { 0.0 } else { max / 7.0 };
+        let bits = f16_bits(raw_scale);
+        out.extend_from_slice(&bits.to_le_bytes());
+        let scale = r9_infer::gguf::f16_to_f32(bits);
+        let mut quants = [0i8; 32];
+        for (index, value) in chunk.iter().enumerate() {
+            quants[index] =
+                if scale == 0.0 { 0 } else { (value / scale).round().clamp(-8.0, 7.0) as i8 };
+        }
+        for index in 0..16 {
+            let low = (quants[index] + 8) as u8;
+            let high = (quants[index + 16] + 8) as u8;
+            out.push(low | (high << 4));
+        }
+    }
+    out
+}
+
+pub fn quantized_llama(config: TinyLlama, seed: u64, kind: TensorKind) -> GgufBuilder {
+    llama_builder(config, seed, Some(kind))
+}
+
+pub fn llama_builder(config: TinyLlama, seed: u64, kind: Option<TensorKind>) -> GgufBuilder {
+    let mut builder = GgufBuilder::default()
+        .meta("general.architecture", MetaValue::String("llama".into()))
+        .meta("llama.block_count", MetaValue::U32(config.layers as u32))
+        .meta("llama.attention.head_count", MetaValue::U32(config.heads as u32))
+        .meta("llama.attention.head_count_kv", MetaValue::U32(config.kv_heads as u32))
+        .meta("llama.embedding_length", MetaValue::U32(config.hidden as u32))
+        .meta("llama.feed_forward_length", MetaValue::U32(config.ffn as u32))
+        .meta("llama.context_length", MetaValue::U32(config.max_seq as u32))
+        .meta("llama.attention.layer_norm_rms_epsilon", MetaValue::F32(1e-5))
+        .meta("llama.rope.freq_base", MetaValue::F32(10_000.0));
+    let mut rng = TinyLcg(seed);
+    let hidden = config.hidden;
+    let kv = config.kv_heads * (hidden / config.heads);
+    let quantize = |kind: TensorKind, values: &[f32]| -> Vec<u8> {
+        match kind {
+            TensorKind::Q8_0 => quantize_q8_0(values),
+            TensorKind::Q4_0 => quantize_q4_0(values),
+            TensorKind::Q4_K => {
+                assert!(values.len().is_multiple_of(256));
+                let mut out = Vec::new();
+                for (block_index, block) in values.chunks_exact(256).enumerate() {
+                    let mut nibbles = [0u8; 256];
+                    for (index, value) in block.iter().enumerate() {
+                        nibbles[index] = ((value * 60.0 + 128.0).round().clamp(0.0, 15.0)) as u8;
+                    }
+                    let scales =
+                        std::array::from_fn(|index| 1u8 + ((block_index + index) % 7) as u8);
+                    let mins =
+                        std::array::from_fn(|index| 10u8 + ((block_index + index) % 5) as u8);
+                    out.extend_from_slice(&q4_k_block(0.02, 0.01, &scales, &mins, &nibbles));
+                }
+                out
+            }
+            TensorKind::F32 | TensorKind::F16 => panic!("fixture needs a quantized kind"),
+        }
+    };
+    let tensor = |name: &str, dims: &[u64], values: Vec<f32>| -> TensorSpec {
+        match kind {
+            Some(quantized) => TensorSpec::raw(name, dims, quantized, quantize(quantized, &values)),
+            None => TensorSpec::f32(name, dims, &values),
+        }
+    };
+    builder = builder.tensor(tensor(
+        "token_embd.weight",
+        &[hidden as u64, config.vocab as u64],
+        rng.fill(hidden * config.vocab, 0.05),
+    ));
+    builder =
+        builder.tensor(TensorSpec::f32("output_norm.weight", &[hidden as u64], &vec![1.0; hidden]));
+    builder = builder.tensor(tensor(
+        "output.weight",
+        &[hidden as u64, config.vocab as u64],
+        rng.fill(config.vocab * hidden, 0.05),
+    ));
+    for layer in 0..config.layers {
+        let prefix = format!("blk.{layer}.");
+        builder = builder.tensor(TensorSpec::f32(
+            &format!("{prefix}attn_norm.weight"),
+            &[hidden as u64],
+            &vec![1.0; hidden],
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}attn_q.weight"),
+            &[hidden as u64, hidden as u64],
+            rng.fill(hidden * hidden, 0.05),
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}attn_k.weight"),
+            &[hidden as u64, kv as u64],
+            rng.fill(kv * hidden, 0.05),
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}attn_v.weight"),
+            &[hidden as u64, kv as u64],
+            rng.fill(kv * hidden, 0.05),
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}attn_output.weight"),
+            &[hidden as u64, hidden as u64],
+            rng.fill(hidden * hidden, 0.05),
+        ));
+        builder = builder.tensor(TensorSpec::f32(
+            &format!("{prefix}ffn_norm.weight"),
+            &[hidden as u64],
+            &vec![1.0; hidden],
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}ffn_gate.weight"),
+            &[hidden as u64, config.ffn as u64],
+            rng.fill(config.ffn * hidden, 0.05),
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}ffn_up.weight"),
+            &[hidden as u64, config.ffn as u64],
+            rng.fill(config.ffn * hidden, 0.05),
+        ));
+        builder = builder.tensor(tensor(
+            &format!("{prefix}ffn_down.weight"),
+            &[config.ffn as u64, hidden as u64],
+            rng.fill(hidden * config.ffn, 0.05),
+        ));
+    }
+    builder
+}
+
 /// A syntactically whole tiny Llama GGUF: two layers, width eight.
 pub fn simple_llama() -> GgufBuilder {
     let config = TinyLlama::default();
