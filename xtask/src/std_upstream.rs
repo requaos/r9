@@ -328,10 +328,10 @@ impl Counts {
 /// left out.  Two things the first run stood on are answered in the std:
 /// the rendezvous channel's packet is in the heap the family shares (the
 /// overlay's edits to `sync/mpmc/zero.rs`), and the exit closes the
-/// program's descriptors where the kernel's note leaves a thread parked
-/// (`pal/r9/os.rs`).  The kernel's fact stands — a rendezvous sleeper
-/// takes no note — and the std's own suite pins it
-/// (`thread::limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous`).
+/// program's descriptors where a thread is left parked (`pal/r9/os.rs`).
+/// The kernel's fact stands — a note interrupts a rendezvous sleeper and
+/// its `kill` ends the process — and the std's own suite pins it
+/// (`thread::a_kill_note_ends_a_process_parked_in_rendezvous`).
 pub fn args(name: &str) -> Vec<&'static str> {
     if target(name).is_none_or(|target| !target.harness) {
         return Vec::new();

@@ -2,7 +2,7 @@
 //! for process exit through the kernel.
 
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::os::r9::fs::PermissionsExt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -164,9 +164,8 @@ fn scope_child_a_thread_that_panics() {
 /// A `thread::scope` cannot return if a thread skips its last step: the
 /// scope counts a packet only that step closes.  A scope that returns is
 /// done in milliseconds; the child is still running two seconds in.  It
-/// cannot be ended (the pin after this one says why), so it is given no
-/// stream of the harness's: it holds nothing the suite waits for, and it
-/// stays until the guest's end.
+/// is given no stream of the harness's: it holds nothing the suite waits
+/// for, and it stays until the guest's end.
 #[test]
 fn limit_a_scope_does_not_return_round_a_thread_that_died_without_its_last_step() {
     let mut child = support::again("thread::scope_child_a_thread_that_panics")
@@ -190,34 +189,54 @@ fn limit_a_scope_does_not_return_round_a_thread_that_died_without_its_last_step(
     }
 }
 
-/// The child of the pin below: parked for good.
+/// The child of the pin below: says it is about to park, then parks for
+/// good.
 #[test]
-#[ignore = "the child of limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous: that test runs it"]
+#[ignore = "the child of a_kill_note_ends_a_process_parked_in_rendezvous: that test runs it"]
 fn child_parks() {
+    println!("parking");
+    io::stdout().flush().expect("the child's word is flushed");
     loop {
         thread::park();
     }
 }
 
-/// Untimed parks use `rendezvous(2)`. A note can wake the process but
-/// does not remove its rendezvous entry, so it sleeps again instead of
-/// acting on `Child::kill`.
+/// Untimed parks use `rendezvous(2)`, and a note interrupts a rendezvous
+/// waiter: the kernel withdraws the parked entry and returns
+/// `rendezvous: interrupted`, then delivers the `kill` note as the
+/// process comes back from the syscall.  A child parked for good ends
+/// with the note as its status.
 #[test]
-fn limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous() {
+fn a_kill_note_ends_a_process_parked_in_rendezvous() {
     let mut child = support::again("thread::child_parks")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("the child");
-    // Given time to reach its park: nothing else is on its way.
-    thread::sleep(Duration::from_millis(200));
+    // The fixture's word says it is about to park; the kernel's status
+    // says it is in the park (Blocked): the note is sent to a process
+    // parked in rendezvous(2), not one still on its way there.
+    let mut word = String::new();
+    let mut out = io::BufReader::new(child.stdout.take().expect("the child's stdout"));
+    out.read_line(&mut word).expect("the child's word");
+    assert_eq!(word, "parking\n", "the child's word before its park");
+    support::wait_blocked(child.id());
     child.kill().expect("the note is posted");
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(1) {
-        assert!(child.try_wait().expect("the child is asked").is_none(), "the killed child ended");
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child is asked") {
+            break status;
+        }
+        assert!(
+            start.elapsed() < support::ANSWER,
+            "the killed child is still parked after {:?}: the note did not interrupt rendezvous",
+            start.elapsed()
+        );
         thread::sleep(Duration::from_millis(20));
-    }
+    };
+    assert!(status.code().is_none(), "a killed child exited with a code: {status}");
+    assert!(status.to_string().contains("kill"), "{status}");
 }
 
 /// Pipe creation and `fstat` race on the family's shared fd table. Pipe

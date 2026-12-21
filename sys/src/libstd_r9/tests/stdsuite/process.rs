@@ -96,8 +96,7 @@ fn child_aborts_with_a_thread_asleep() {
 }
 
 /// A fixture's thread: it tells its pid, then parks for good in a channel's
-/// receive — where the exit's `kill` does not reach it (the kernel's fact
-/// `thread`'s pin names).
+/// receive — a thread the exit's descriptors must not wait on.
 fn park_a_thread() -> impl FnOnce() {
     let (tell, told) = std::sync::mpsc::channel();
     // The sender goes WITH the thread: the channel is never disconnected,
@@ -132,7 +131,7 @@ fn child_leaves_a_thread_parked() {
 /// spawner the `kill` takes on its fork's return never names what it
 /// forked (a slot is reserved before the fork and filled after it
 /// answers), and a second spawner taken before its own fork leaves the
-/// sender never dropped: the receiver parks for good, in no kill's way.
+/// sender never dropped: the receiver parks for good.
 #[test]
 #[ignore = "the child of a_child_that_leaves_a_thread_its_thread_spawned_answers_output_whole_at_its_exit: that test runs it"]
 fn child_leaves_a_thread_its_thread_spawned() {
@@ -425,8 +424,8 @@ fn a_child_s_abort_ends_its_threads_too() {
     );
 }
 
-/// Exit must close the shared descriptors even if `kill` cannot wake a
-/// parked thread, or `output()` will never see EOF.
+/// Exit must close the shared descriptors even if a thread is left
+/// parked, or `output()` will never see EOF.
 #[test]
 fn a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_exit() {
     let output = support::again("process::child_leaves_a_thread_parked")
