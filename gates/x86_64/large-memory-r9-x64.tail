@@ -1,0 +1,176 @@
+# gates/x86_64/large-memory-r9-x64.tail — the large-memory-r9-x64 series'
+# tail: the retired large-memory.expect's load leg, pool read, and
+# whole-capture checks.  The boot markers the prelude consumes before ready
+# are checked in tail_capture; the result summary is written for the app
+# wrapper's across-sizes heap-spread check.
+
+fail_on {WATCHDOG:|panic|lock rank|unresolvable fault}
+
+set lm_bad {WATCHDOG:|panic|lock rank|unresolvable fault}
+
+proc lm_mem_bytes {size} {
+	if {![regexp {^\s*([0-9]+)\s*([KkMmGgTt]?)[Bb]?\s*$} $size -> n unit]} {
+		puts stderr "large-memory-r9-x64: R9_MEM=$size is not a size (a number with K, M, G or T)"
+		exit 2
+	}
+	switch -- [string toupper $unit] {
+		"" { set mult 1 }
+		K { set mult 1024 }
+		M { set mult [expr {1024 * 1024}] }
+		G { set mult [expr {1024 * 1024 * 1024}] }
+		T { set mult [expr {1024 * 1024 * 1024 * 1024}] }
+	}
+	return [expr {$n * $mult}]
+}
+
+set lm_mem_size [expr {[info exists env(R9_MEM)] && $env(R9_MEM) ne "" ? $env(R9_MEM) : "8G"}]
+set lm_mem_bytes [lm_mem_bytes $lm_mem_size]
+if {$lm_mem_bytes < [expr {6 * 1024 * 1024 * 1024}]} {
+	puts stderr "large-memory-r9-x64: R9_MEM=$lm_mem_size is below 6G — this gate proves a machine's RAM above 4 GiB; run the mem-pressure gate for a small pool"
+	exit 2
+}
+set lm_load 1
+if {[info exists env(R9_LARGEMEM_LOAD)]} { set lm_load $env(R9_LARGEMEM_LOAD) }
+if {$lm_load ni {0 1}} {
+	puts stderr "large-memory-r9-x64: R9_LARGEMEM_LOAD=$lm_load — want 0 (the boot leg only) or 1 (with the 1 GiB load)"
+	exit 2
+}
+
+proc lm_fail {msg} {
+	puts stderr "large-memory-r9-x64: FAILED — $msg"
+	fail whole-capture $msg
+}
+
+proc lm_stage {name re} {
+	global expect_out timeout lm_bad
+	expect {
+		-re $lm_bad {
+			puts stderr "large-memory-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault) — aborting"
+			fail $name "FATAL marker on the wire"
+		}
+		-re $re { puts stderr "large-memory-r9-x64: stage ok — $name" }
+		timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: $name"; fail $name "TIMEOUT at stage: $name" }
+		eof { puts stderr "large-memory-r9-x64: qemu exited (EOF) at stage: $name"; fail $name "qemu exited (EOF) at stage: $name" }
+	}
+}
+
+proc tail_main {boot} {
+	global timeout expect_out plan lm_load lm_bad
+	match_max 262144
+	set timeout $plan(stageTimeout)
+
+	lm_stage prompt {% }
+
+	if {$lm_load} {
+		send {awk 'BEGIN{s="x";for(i=0;i<30;i++)s=s s;n=length(s);if(substr(s,1,n/2)==substr(s,n/2+1))print"MEM-" "OK",n;else print"MEM-" "BAD"}'}
+		send "\r"
+		set timeout 2700
+		expect {
+			-re $lm_bad {
+				fail load "FATAL marker on the wire"
+			}
+			-re {MEM-OK 1073741824} {
+				puts stderr "large-memory-r9-x64: stage ok — a process owns 1 GiB and reads it back intact"
+			}
+			-re {MEM-BAD \d+} {
+				lm_fail "the 1 GiB string's halves differ (MEM-BAD): bytes were not read back intact"
+			}
+			timeout { fail load "TIMEOUT at stage: the 1 GiB load (after 2700s)" }
+			eof { fail load "qemu exited (EOF) at stage: the 1 GiB load" }
+		}
+		set timeout $plan(stageTimeout)
+		lm_stage load-prompt {% }
+	} else {
+		puts stderr "large-memory-r9-x64: the boot leg only (R9_LARGEMEM_LOAD=0) — the 1 GiB load and the frames-above-1-GiB/4-GiB lines are not required of it"
+	}
+
+	send "cat '#c/swap'\r"
+	lm_stage counters-prompt {% }
+	send "echo LARGE_MEMORY_OK\r"
+	lm_stage done-echoed   {LARGE_MEMORY_OK}
+	lm_stage done-response {LARGE_MEMORY_OK}
+	lm_stage done-prompt   {% }
+}
+
+proc tail_capture {whole boot} {
+	global lm_mem_size lm_mem_bytes lm_load env
+
+	set pos 0
+	set palloc_line [regexp -start $pos -inline {palloc: managed_frames=[0-9]+ low_water=[0-9]+} $whole]
+	if {$palloc_line eq ""} {
+		lm_fail "the palloc line did not parse"
+	}
+	if {![regexp {managed_frames=([0-9]+) low_water=([0-9]+)} $palloc_line -> frames low_water]} {
+		lm_fail "the palloc line did not parse (got: $palloc_line)"
+	}
+	set frames_min [expr {$lm_mem_bytes / 4096 * 9 / 10}]
+	if {$frames < $frames_min} {
+		lm_fail "the kernel manages $frames frames of a $lm_mem_size guest — fewer than the $frames_min that are nine tenths of its RAM"
+	}
+	puts stderr "large-memory-r9-x64: stage ok — palloc"
+	puts stderr "large-memory-r9-x64: palloc — managed_frames=$frames low_water=$low_water ($lm_mem_size guest, at least $frames_min expected)"
+	foreach {name re} {
+		directmap {directmap: spans=\d+ mapped=0x[0-9a-f]+}
+		smp-online {smp: cpu 1 online}
+	} {
+		if {![regexp -start $pos -indices $re $whole idx]} {
+			lm_fail "missing (or out of order) boot marker: $re"
+		}
+		set pos [expr {[lindex $idx 1] + 1}]
+		puts stderr "large-memory-r9-x64: stage ok — $name"
+	}
+
+	foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault" "phys page alloc failed" "kernel heap"} {
+		if {[string first $bad $whole] >= 0} {
+			lm_fail "forbidden marker '$bad' in the capture"
+		}
+	}
+	puts stderr "large-memory-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault/alloc-failure in the capture"
+
+	if {$lm_load} {
+		foreach marker {"palloc: first frame above 1 GiB handed out" "palloc: first frame above 4 GiB handed out"} {
+			if {[string first $marker $whole] < 0} {
+				lm_fail "no '$marker' line in the capture — frames above that boundary were never handed out"
+			}
+		}
+		puts stderr "large-memory-r9-x64: stage ok — frames above 1 GiB and above 4 GiB were handed out"
+	} else {
+		set above ""
+		foreach marker {"palloc: first frame above 1 GiB handed out" "palloc: first frame above 4 GiB handed out"} {
+			if {[string first $marker $whole] >= 0} { lappend above $marker }
+		}
+		puts stderr "large-memory-r9-x64: boot leg — 'frames above' lines seen in the capture: [llength $above] of 2 (not required of it)"
+	}
+
+	set heap_used -1
+	set heap_total 0
+	foreach line [split $whole "\n"] {
+		if {[regexp {churngate: heap exit (\d+) (\d+)} $line -> used total]} {
+			set heap_used $used
+			set heap_total $total
+		}
+	}
+	if {$heap_used < 0} {
+		lm_fail "no 'churngate: heap exit' line in the capture — the kernel heap's cursor was not reported"
+	}
+	if {$heap_used > $heap_total * 3 / 4} {
+		lm_fail "the kernel heap's cursor is $heap_used of $heap_total bytes — past three quarters of the arena"
+	}
+	puts stderr "large-memory-r9-x64: heap — cursor $heap_used of $heap_total bytes at the last exit"
+
+	if {[info exists env(R9_LARGEMEM_RESULT)]} {
+		set rf [open $env(R9_LARGEMEM_RESULT) w]
+		puts $rf "mem=$lm_mem_size"
+		puts $rf "frames=$frames"
+		puts $rf "low_water=$low_water"
+		puts $rf "heap_cursor=$heap_used"
+		puts $rf "heap_total=$heap_total"
+		close $rf
+	}
+
+	if {$lm_load} {
+		puts stderr "large-memory-r9-x64: ALL STAGES PASS — $lm_mem_size guest: $frames frames managed, a process owns 1 GiB intact, frames above 1 GiB and 4 GiB handed out, kernel heap cursor $heap_used of $heap_total"
+	} else {
+		puts stderr "large-memory-r9-x64: ALL STAGES PASS — $lm_mem_size guest, the boot leg: $frames frames managed, the machine mapped, kernel heap cursor $heap_used of $heap_total at the last exit (the 1 GiB load not run: R9_LARGEMEM_LOAD=0)"
+	}
+}

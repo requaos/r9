@@ -1769,12 +1769,138 @@ EARLY
           # a sparse file, or refuses before any boot; CI runs the boot leg
           # (R9_LARGEMEM_LOAD=0).  Not in the full tier: the sizes above 8G
           # and the 1 GiB load need a host that can back them.
+          # LB-4 Step 3: the x86_64 large-memory gate on the launch base (per-size boots over the one config).
           boot-r9-large-memory-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-large-memory-x64" ./nix/gates/large-memory-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-large-memory-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-large-memory-x64";
+              runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.gnused pkgs.findutils pkgs.jq ];
+              text = ''
+                export R9_ROOT="''${R9_ROOT:-$PWD}"
+                export R9_GATE_OUT="''${R9_GATE_OUT:-$R9_ROOT/target/gates/large-memory-r9-x64}"
+                R9_MEM_SIZES="''${R9_MEM_SIZES:-8G}"
+                R9_HEAP_CURSOR_SPREAD="''${R9_HEAP_CURSOR_SPREAD:-$((8 * 1024 * 1024))}"
+                R9_LARGEMEM_LOAD="''${R9_LARGEMEM_LOAD:-1}"
+                R9_LARGEMEM_BACKING="''${R9_LARGEMEM_BACKING:-auto}"
+                export R9_MEM_SIZES R9_HEAP_CURSOR_SPREAD R9_LARGEMEM_LOAD R9_LARGEMEM_BACKING
+                unset R9_MEM_PATH
+                R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
+                GATES="${self.outPath}/gates/nix"
+                err() { echo "error: $*" >&2; exit 1; }
+                case "$R9_LARGEMEM_LOAD" in
+                	0|1) ;;
+                	*) err "R9_LARGEMEM_LOAD=$R9_LARGEMEM_LOAD: want 0 (the boot leg) or 1 (with the 1 GiB load)" ;;
+                esac
+                case "$R9_LARGEMEM_BACKING" in
+                	auto|mem|file) ;;
+                	*) err "R9_LARGEMEM_BACKING=$R9_LARGEMEM_BACKING: want auto|mem|file" ;;
+                esac
+                HOST_HEADROOM=$((2 * 1024 * 1024 * 1024))
+                BOOT_SET=$((1 * 1024 * 1024 * 1024))
+                LOAD_SET=$((4 * 1024 * 1024 * 1024))
+                if [ "$R9_LARGEMEM_LOAD" = 1 ]; then leg_set=$LOAD_SET; else leg_set=$BOOT_SET; fi
+                size_bytes() {
+                	local s=$1 n unit
+                	case "$s" in
+                		*[KkMmGgTt]) n=''${s%?}; unit=$(printf '%s' "''${s: -1}" | tr '[:lower:]' '[:upper:]') ;;
+                		*) n=$s; unit="" ;;
+                	esac
+                	case "$n" in ""|*[!0-9]*) return 1 ;; esac
+                	case "$unit" in
+                		"") printf '%s' "$n" ;;
+                		K) printf '%s' "$((n * 1024))" ;;
+                		M) printf '%s' "$((n * 1024 * 1024))" ;;
+                		G) printf '%s' "$((n * 1024 * 1024 * 1024))" ;;
+                		T) printf '%s' "$((n * 1024 * 1024 * 1024 * 1024))" ;;
+                		*) return 1 ;;
+                	esac
+                }
+                gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
+                host_avail() {
+                	if [ -n "''${R9_LARGEMEM_HOST_MEM:-}" ]; then
+                		size_bytes "$R9_LARGEMEM_HOST_MEM" || err "R9_LARGEMEM_HOST_MEM=$R9_LARGEMEM_HOST_MEM is not a size (a number with K, M, G or T)"
+                	else
+                		awk '/^MemAvailable:/ { print $2 * 1024; exit }' /proc/meminfo
+                	fi
+                }
+                disk_free() { df -Pk "$R9_GATE_OUT" | awk 'NR == 2 { print $4 * 1024 }'; }
+                for s in $R9_MEM_SIZES; do
+                	size_bytes "$s" > /dev/null || err "R9_MEM_SIZES: $s is not a size (a number with K, M, G or T)"
+                done
+                mkdir -p "$R9_GATE_OUT"
+                TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
+                cleanup() {
+                	status=$?
+                	rm -rf "$TMPD"
+                	exit "$status"
+                }
+                trap cleanup EXIT
+                cursor_min=""
+                cursor_max=""
+                for size in $R9_MEM_SIZES; do
+                	avail=$(host_avail)
+                	disk=$(disk_free)
+                	backing="$R9_LARGEMEM_BACKING"
+                	bytes=$(size_bytes "$size")
+                	if [ "$backing" = auto ]; then
+                		if [ "$bytes" -le $((avail - HOST_HEADROOM)) ]; then
+                			backing="mem"
+                		elif [ "$leg_set" -le $((avail - HOST_HEADROOM)) ] && [ "$leg_set" -le $((disk - HOST_HEADROOM)) ]; then
+                			backing="file"
+                		else
+                			err "large-memory will not run at $size on this host, and refuses before any boot: $(gib "$avail") of memory available, of which the host keeps $(gib "$HOST_HEADROOM"); $(gib "$disk") of disk free under $R9_GATE_OUT.  The guest would be $(gib "$bytes") and the leg touches about $(gib "$leg_set") (R9_LARGEMEM_LOAD=$R9_LARGEMEM_LOAD).  Run the boot leg (R9_LARGEMEM_LOAD=0) or a smaller size, or — on a host that knows better — force one (R9_LARGEMEM_BACKING=file)"
+                		fi
+                	fi
+                	qargs=()
+                	backing_file=""
+                	if [ "$backing" = file ]; then
+                		backing_file="$TMPD/guest-$size.img"
+                		truncate -s "$size" "$backing_file"
+                		qargs_json=$(jq -nc --arg size "$size" --arg path "$backing_file" '["-object", ("memory-backend-file,id=mem,size=" + $size + ",mem-path=" + $path + ",share=on"), "-machine", "memory-backend=mem"]')
+                		qargs=(--set "venue.qemuArgs=$qargs_json")
+                		backing_words="a sparse file"
+                	else
+                		unset R9_MEM_PATH
+                		backing_words="memory"
+                	fi
+                	result="$TMPD/result-$size"
+                	log="$R9_GATE_OUT/large-memory-r9-x64-$size-boot1.log"
+                	rm -f "$result" "$log"
+                	echo "== step 3/3: $size guest, backed by $backing_words — $(gib "$avail") of memory available, $(gib "$disk") of disk free"
+                	echo "== capture: $log"
+                	export R9_MEM="$size"
+                	export R9_LARGEMEM_RESULT="$result"
+                	if ! "$R9_VM" "''${qargs[@]}" --set "venue.memory=$size" --set "venue.series=large-memory-r9-x64-$size" "$GATES/large-memory-r9-x64.nix"; then
+                		err "large-memory FAILED at $size (the r9-vm leg exited nonzero; capture: $log)"
+                	fi
+                	if [ ! -s "$result" ]; then
+                		err "large-memory FAILED at $size — the driver's result file is incomplete (capture: $log)"
+                	fi
+                	mem=""; frames=""; low_water=""; heap_cursor=""; heap_total=""
+                	while read -r kv; do
+                		case "$kv" in
+                			mem=*) mem="''${kv#mem=}" ;;
+                			frames=*) frames="''${kv#frames=}" ;;
+                			low_water=*) low_water="''${kv#low_water=}" ;;
+                			heap_cursor=*) heap_cursor="''${kv#heap_cursor=}" ;;
+                			heap_total=*) heap_total="''${kv#heap_total=}" ;;
+                		esac
+                	done < "$result"
+                	if [ -z "$frames" ] || [ -z "$heap_cursor" ]; then
+                		err "large-memory FAILED at $size — the driver's result file is incomplete (capture: $log)"
+                	fi
+                	echo "== $size: mem=$mem frames=$frames low_water=$low_water heap_cursor=$heap_cursor heap_total=$heap_total"
+                	if [ -z "$cursor_min" ] || [ "$heap_cursor" -lt "$cursor_min" ]; then cursor_min=$heap_cursor; fi
+                	if [ -z "$cursor_max" ] || [ "$heap_cursor" -gt "$cursor_max" ]; then cursor_max=$heap_cursor; fi
+                	if [ -n "$backing_file" ]; then rm -f "$backing_file"; fi
+                done
+                if [ $((cursor_max - cursor_min)) -gt "$R9_HEAP_CURSOR_SPREAD" ]; then
+                	err "large-memory FAILED — the kernel heap's cursor follows the machine's RAM: $cursor_min bytes at the smallest size, $cursor_max at the largest (R9_HEAP_CURSOR_SPREAD=$R9_HEAP_CURSOR_SPREAD)"
+                fi
+                echo "== kernel heap cursor: $cursor_min..$cursor_max bytes across $R9_MEM_SIZES (spread at most $R9_HEAP_CURSOR_SPREAD)"
+                echo "== large-memory PASS — $R9_MEM_SIZES: captures retained under $R9_GATE_OUT"
+              '';
+            }}/bin/boot-r9-large-memory-x64";
           };
         }
         # 01-24 (D-07/D-09/HARN-08): the net-doctor preflight app —
