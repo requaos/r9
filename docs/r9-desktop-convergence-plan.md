@@ -71,10 +71,10 @@ Each file has one owner until §6 joins the two. A file both need is a contract 
 |---|---|---|
 | The package set: the 21 names still missing (`07586096` took the other twenty) in `sys/src/lib/r9-nixcfg/src/pkgs.rs`, `nix/pkgs/r9pkgs.nix`, `sys/src/lib/r9-nixcfg/tests/pkgs.rs` | owns (T8.4.1) | consumes |
 | The base tree of a desktop root: `xtask/manifests/arm64/desktop-base.toml`, `xtask/fixtures/desktop/**`, the desktop's `termrc` and the activation prologue under `xtask/fixtures/root/rc/` | owns (T8.4.2, T8.4.3) | mirrors into `xtask/manifests/amd64/desktop-base.toml` once it lands |
-| The configuration: `gates/nix/desktop.nix` (one module for both) and `gates/nix/desktop-a64.nix` | owns (T8.4.4) | `gates/nix/desktop-x64.nix`: the module, `system.arch = "amd64"`, `boot.kernelProfile = "q35desktop"`, nothing else |
+| The configuration: `gates/nix/desktop.nix` (one module for both), the per-arch node modules (`desktop-a64-node.nix`) and the host-side gate file `desktop-a64.nix` (venue, T8.7) | owns (T8.4.4, T8.7) | `gates/nix/desktop-x64-node.nix`: the module, `system.arch = "amd64"`, `boot.kernelProfile = "q35desktop"`, nothing else; `desktop-x64.nix` carries its venue |
 | The image builder `nix/launch/image.nix` (`r9Image`) and its function in `flake.nix` | owns (T8.5 — LB-3's Task 1) | consumes |
 | The venue, the launcher `r9-vm`, the driver prelude (`nix/launch/venue.nix`, `vm.nix`, `prelude.expect`), the `boot-r9-*` alias lines of `flake.nix`, the five configurations of `wave-3-image-venue-launcher.md` Task 4, the CI jobs | consumes (T8.7) | owns |
-| `nix/gates/boot-r9-desktop.sh` as a bridge to a root disk, and its driver | owns (T8.6) | — ; retired into the venue at S-C |
+| `nix/gates/boot-r9-desktop.sh` (paqfs path) and the desktop evidence drivers (`desktop-root-evidence.sh` boots through the `r9-vm` plan since T8.7) | owns (T8.6, T8.7) | — ; the script retires into the venue at S-C |
 | The evidence rules (T8.3) and the driver that declares a pass | owns; drafts the rules from its baseline | applies them to x86_64 |
 | x86_64: `rio`'s first boot, `desktop-x64.nix`, the input evidence, GFX-05's program and gate | — | owns |
 | Kernel bytes | none expected; any is shown to the owner first (§3.3) | none expected; the same |
@@ -87,7 +87,7 @@ Branches, one per area, each from `main`: `feat/14-02-t8-desktop-content` (T8.4)
 A change to one is a new line here, on the host that needs it, before the other host builds on it.
 
 1. **One package set, by catalog name.** A name joins in `pkgs.rs` and `r9pkgs.nix` together, proven by `tools/nixcfg-parity`. The names are the architecture's own paths (`/<objtype>/bin/<name>`), so the set is the same file on both sides.
-2. **One configuration.** `gates/nix/desktop.nix` is a module; `desktop-a64.nix` and `desktop-x64.nix` import it and differ in `system.arch` and `boot.kernelProfile` alone. Anything else that differs between the two is a defect in the split.
+2. **One configuration.** `gates/nix/desktop.nix` is a module; `desktop-a64-node.nix` and `desktop-x64-node.nix` import it and differ in `system.arch` and `boot.kernelProfile` alone. Anything else that differs between the two is a defect in the split. The gate files `desktop-a64.nix` and `desktop-x64.nix` carry the node plus the host-side venue only.
 3. **One base tree, the same paths on both sides.** `desktop-base.toml` on each side stages the same paths from the same fixtures. A file one side needs and the other does not is written in §9's log before it is added.
 4. **One session.** The logged-in `termrc` session owns `rio` — the declarative desktop's rule (`docs/r9-desktop-customization.md` §10): `rio` follows `/cfg/r9/current`, and a switch never stops, starts or restarts it. On the launch base the session begins with the activation and ends in `exec rio`. `desktop_autologin=1` stays the headless escape to `rc -i`.
 5. **The image builder's interface** is `docs/launch-base/README.md` §2 ("The root disk", "The venue") and `wave-3-image-venue-launcher.md` Task 1: in — the configuration, the architecture, the kernel profile; out — the root disk, and what the launcher needs to boot it. The desktop's image has `bootstrap = true`.
@@ -165,13 +165,13 @@ As `docs/launch-base/wave-3-image-venue-launcher.md` Task 1 writes it, with its 
 
 ### T8.6 — The aarch64 desktop from a root disk (the bridge)
 
-Until the launcher lands, `nix/gates/boot-r9-desktop.sh` carries two additions, marked as the bridge and removed at T8.7: `R9_DISK=<root.img>` (virtio-blk at PCI slot 3, `addr=0x3`, as both switch gates attach it), and the Fossil root's boot string through the `R9_BOOTARGS` it already passes — `bootargs=fossil!#S/sdF0/data fossilbudget=128 init=/rc/bin/r9-bootstrap -t r9_config=/cfg/r9/configuration.nix` — with the three-file initrd (`R9_DESKTOP_IMAGE=boot-fossil` gives `target/images/aarch64/boot-fossil.paq`). The GL device is `R9_GPU_DEVICE`; input and sound are the script's.
+Until the launcher lands, `nix/gates/boot-r9-desktop.sh` carries two additions, marked as the bridge and removed at T8.7: a root disk attached as virtio-blk at PCI slot 3 (`addr=0x3`, as both switch gates attach it), and the Fossil root's boot string through the bootargs it already passes — `bootargs=fossil!#S/sdF0/data fossilbudget=128 init=/rc/bin/r9-bootstrap -t r9_config=/cfg/r9/configuration.nix` — with the three-file initrd (`boot-fossil` gives `target/images/aarch64/boot-fossil.paq`). The GL device and input/sound are the script's; the bridge and its pin were removed at T8.7, and `desktop.paq` stays until S-C.
 
 Proof, twice: `r9-system: ready gen-0001` on a fresh image; the login; `rio`; the rules of T8.3 at both sizes; a hard reboot that finds the generation and installs nothing; `r9-rebuild switch` changing the desktop without restarting `rio` (the declarative desktop's live switch, now on the launch base); and the writes §7's gap 2 predicts, each recorded as it is met.
 
 ### T8.7 — Through the launcher (at S-B)
 
-When `r9-vm` is on `main`: `nix run .#r9-vm -- gates/nix/desktop-a64.nix`, twice, the same proof as T8.6; the bridge is removed from `boot-r9-desktop.sh`. `desktop.paq` stays until S-C.
+**Done (2026-12-20, `aarch64-darwin`):** `gates/nix/desktop-a64.nix` is the gate file (`node = ./desktop-a64-node.nix; venue = {...}`), its driver is `gates/aarch64/desktop-a64.tail`, and `nix run .#r9-vm -- gates/nix/desktop-a64.nix` boots the two-boot HVF 2D desktop gate. The T8.6 bridge and its pin are removed from `boot-r9-desktop.sh`; `desktop-root-evidence.sh` composes each boot from the same launcher plan (`r9-vm --print`). `desktop.paq` stays until S-C. Evidence is in §9.3.
 
 ### T8.8 — The records
 
@@ -189,7 +189,7 @@ The `14-02-SUMMARY.md` draft; `HowItWorks.md`; the codebase map. The lines that 
 | | On `main` | Then |
 |---|---|---|
 | **S-A** | T8.4: the package set, the arm64 base tree, the session, `desktop.nix` | The x86_64 host's T6 starts: the mirror, `desktop-x64.nix` |
-| **S-B** | `r9Image` (T8.5) and `r9-vm` (the launcher half) | T8.7: the desktop boots through the launcher on aarch64; the bridge is removed |
+| **S-B** | `r9Image` (T8.5) and `r9-vm` (the launcher half) | T8.7 done 2026-12-20: the desktop boots through the launcher on aarch64; the bridge is removed |
 | **S-C** | Both `desktop-a64.nix` and `desktop-x64.nix` boot through `r9-vm`, the convergence test of §2 green twice on each venue | `boot-r9-desktop` is the launcher's alias for both architectures; `desktop.paq`, `nix/gates/boot-r9-desktop.sh` and the bridge are retired; the records (T8.8), the owner's ticks |
 
 Whichever is ready lands first, one branch at a time, each rebased onto `main` before its fast-forward.
@@ -231,10 +231,10 @@ One line per task as it starts and as it ends: the commit each run was taken at,
 | T8.1 The arm64 pass | **done** (2026-12-19) | `6dc4c675` | All 9 runs PASS under `target/gates/t8/`: `boot-r9-smoke` HVF 297s, `boot-r9-net-smoke` HVF 289s, `boot-r9-cpu` HVF 253s, `boot-r9-tier1` HVF 311s, `boot-r9-tier1` TCG 381s; `gates/gpu/gpu-smoke.sh` aarch64 2D (`virtio-gpu-pci`) HVF ×2 (189s incl. build, 122s; actual boot <2s before `R9_GPU_TIMEOUT=120`) and TCG ×2 (123s, 122s). |
 | T8.2 The GL device on the Mac | **done** (2026-12-19; **unblocked 2026-12-20**) | `6dc4c675` → `57a5cc93`+ | Initial `6dc4c675` run failed `RESOURCE_CREATE_BLOB` with `EINVAL`. **Fixed 2026-12-20** in `nix/qemu-virgl.nix` (in-process Venus init + Darwin `SOCK_STREAM` socketpair + `-Drender-server-worker=thread` + disabling `VIRGL_HAS_MAP_FIXED` on Darwin HVF): `gates/gpu/gpu-smoke.sh` (`virtio-gpu-gl-pci,blob=true,venus=true,hostmem=256M`, `cocoa,gl=es`) now **PASS ×2 on HVF** and **PASS on TCG** with `devgpu: blob map selftest ok` and `devgpu: readback selftest ok`. See §9.1. |
 | T8.3 The baseline and the rules | **done** (2026-12-19) | `6dc4c675` | `desktop-evidence.sh` on HVF (`cocoa,gl=off`): default `1024x768` + `1920x1080` (965s, 0/40 & 0/56 retypes, 38+8 screenshots, 79/79 mouse traces with 0 anomalies, all live switch/rollback/wheel/fallback checks recorded); `acme` leg (396s, **19/19 PASS**, 0/11 retypes); `samplumb` leg (418s, **7/11 PASS**, 4 baseline findings recorded, 0/16 retypes). Shared evidence rules table (Contract 6) in §9.2. |
-| T8.4 The content on the store | not begun | | |
-| T8.5 `r9Image` | not begun | | |
-| T8.6 From a root disk | not begun | | |
-| T8.7 Through the launcher | not begun | waits for S-B | |
+| T8.4 The content on the store | **done** (2026-12-19) | `e37adae6`, `af6b2697`, `c06d8878`, `24dd0d2c`; D-29 `942d83a5`..`f267a0c3` | Shared `desktop.nix`, arm64 `desktop-base.toml`/fixtures/termrc, catalog names (`e37adae6`), and D-29 source-tree publication/realization (`r9-fonts`, `r9-nerd-fonts`, `r9-wallpapers`); `tools/nixcfg-parity` desktop-content checks green. Guest realization verified on the T8.7 boots (§9.3). |
+| T8.5 `r9Image` | **done** (2026-12-19) | `c80c2383`, `171ed279`, `4efb786c`, `f32e8481`; wired by `d2056491` | `nix/launch/image.nix` (`r9Image`): the desktop image packs the base tree, index, store blobs and D-29 source trees under `/cfg/r9`; bootstrap=true leaves gen-0001 for the guest; `pkg-publish` fails a missing blob at build, never the boot. |
+| T8.6 From a root disk | **done** (2026-12-19/20; bridge retired T8.7) | `73b7484e`, `be0a990c`, `018b4c16`, `6084cc2a`..`a30cd222`; removal `223225cb` | Built the T8.6 root-disk bridge in `boot-r9-desktop.sh` and the 2,048-line `desktop-root-evidence.sh`; the bridge and its pin were removed at T8.7 (`223225cb`; paqfs `desktop.paq` stays until S-C). The driver now boots through the launcher plan; its T8.7 runs are in §9.3. |
+| T8.7 Through the launcher | **done** (2026-12-20/21) | `223225cb`, `86db7146`, `ad0309e9` | Gate file/venue (`desktop-a64.nix` + `desktop-a64-node.nix`), `gates/aarch64/desktop-a64.tail`, bridge removal and evidence-driver rewire; 2× GREEN gate and Contract 6 evidence in §9.3. |
 | T8.8 The records | not begun | | |
 
 ### 9.1 T8.2 — The GL device on the Mac (2026-12-19, `6dc4c675`)
@@ -304,3 +304,142 @@ Every desktop boot on the launch base (`desktop-a64.nix` and `desktop-x64.nix`) 
 | **E-PLUMB-1** | `plumber` posts `/srv/plumb.<user>.<pid>`, sets `$plumbsrv`, mounts `/mnt/plumb` (10 entries), and executes `Local` rule | `desktop-evidence.sh` (`samplumb`) | PASS (`srv`, `mnt`, `local` PASS; *baseline note:* `rules` readback & `edit` reader currently FAIL on `main` — track, do not regress) |
 | **E-SAM-1** | `sam` + `samterm` draw file layer, open/dismiss B3 menu, accept keyboard typing, and receive `plumb -d edit` into `samterm` | `desktop-evidence.sh` (`samplumb`) | PASS (`draws`, `b3_menu`, `typing`, `running`, `plumb` PASS; *baseline note:* `write` to `/tmp/r9ev/sam.txt` & 2 lingering `samterm` procs after `q` currently FAIL on `main` — track, do not regress) |
 | **E-PROGS-1** | Every program of the desktop manifest set (`desktop.toml`: 99 program files across 35 crates, including Phase 20's `rc` & `r9-starship`, `guitools`, `games`, `bar`, `paint`, `vwhois`, `webfs`, `r9-git`) is present by name under `/bin`, and one of each kind starts from `rio` | §2.1 + `desktop.toml` | Baseline set: 99 files / 35 crates on `desktop.paq` (21 names remaining for T8.4(1)) |
+
+### 9.3 T8.7 — Through the launcher, 2× GREEN (2026-12-20, `aarch64-darwin`)
+
+**What landed.** `gates/nix/desktop-a64.nix` is now the host-side gate file:
+`node = ./desktop-a64-node.nix;` (the shared `desktop.nix` module plus
+`system.arch = "arm64"` and `boot.kernelProfile = "virtdesktop"`, unchanged)
+and a `venue` declaring the desktop-a64 series, HVF, 4 CPUs, 1024 MiB, the 2D
+`virtio-gpu-pci` at 1024x768, virtio keyboard/tablet and sound, headless
+`display = "none"` with `gpu_res=1024x768 desktop_autologin=1`, two boots over
+a persistent root, `imageBootstrap = true`, `stageTimeout = 600` and
+`driver = ../aarch64/desktop-a64.tail`. The tail checks the desktop convergence
+markers on both boots, the fresh-`gen-0001` install on boot 1, its absence on
+the hard reboot, and the guest-side D-29 trees. The T8.6 bridge and its pin
+are removed from `nix/gates/boot-r9-desktop.sh` and the tree; `desktop.paq`
+and the paqfs path stay until S-C. The launcher pin is
+`nix/gates/tests/test_desktop_a64_launcher.sh` (RED before the gate file,
+GREEN). `tools/nixcfg-parity/tests/desktop_content.rs` evaluates
+`desktop-a64-node.nix` and asserts the wrapper/venue shape and the bridge's
+retirement; the desktop-content tests are 2× GREEN.
+
+**The gate — 2× GREEN.** Both runs were the declarative command
+`nix run .#r9-vm -- gates/nix/desktop-a64.nix` from the worktree at commit
+`223225cb` (the tail fix was amended into that commit before these runs):
+
+- Run 1: 2026-12-20T14:20:05Z → 14:22:07Z, wall 122 s; boot 1 ready at 44.1 s
+  (wall 53 s), boot 2 ready at 1.6 s (wall 11 s). Log
+  `target/gates/desktop-a64-green1.log`; captures
+  `target/gates/desktop-a64/run1-green/desktop-a64-boot{1,2}.log`.
+- Run 2: 2026-12-20T14:22:09Z → 14:23:54Z, wall 105 s; boot 1 ready at 44.3 s
+  (wall 53 s), boot 2 ready at 2.1 s (wall 10 s). Log
+  `target/gates/desktop-a64-green2.log`; captures
+  `target/gates/desktop-a64/run2-green/desktop-a64-boot{1,2}.log`.
+
+Both runs print `R9-VM: desktop-a64 boot 1 of 2 PASS`, `... boot 2 of 2 PASS`
+and `DESKTOP-A64-PASS`. Each boot's capture carries `gpu: boot check PASS`,
+`audio: boot check PASS`, `virtio-input: keyboard (Keyboard)` / `tablet
+(Pointer)`, `virtio-gpu: 2D scanout 1024x768 bound (resource 1)`, and
+`r9-system: ready gen-0001`; zero panic/fault/FAIL lines. Boot 1 prints
+`Installed gen-0001 sysname=desktop digest=6fe55fc9... units=4`; boot 2 on the
+persistent root prints no install line.
+
+**D-29 guest verification (on both gate boots and both evidence runs).**
+`cat /cfg/r9/current` is `gen-0001`; under
+`/cfg/r9/generations/gen-0001/`: `lib/font` = `bit ttf`, `lib/font/bit` =
+`fixed jis lucm misc shinonome`, `lib/font/ttf` = `tiny-fallback.ttf
+tiny-primary.ttf`, `lib/wallpaper` = `test-alpha.png test-check.tga
+test-shore.png`; the bound `/lib/font`, `/lib/font/bit`, `/lib/font/ttf` and
+`/lib/wallpaper` expose the same trees. `svc/namespace.extra` carries
+`bind /cfg/r9/generations/gen-0001/lib/font /lib/font` and
+`bind /cfg/r9/generations/gen-0001/lib/wallpaper /lib/wallpaper` (the
+`r9-nerd-fonts` root `/lib/font/ttf` is nested under the `/lib/font` bind by
+`source_tree_guest_roots`). The evidence meta records
+`D29_SOURCE_TREES=PASS ... lib_ok=True gen_ok=True namespace_ok=True`,
+`D29_GENERATION_TREES=PASS current=gen-0001 ...` and
+`D29_NAMESPACE_EXTRA=PASS: ...` on every boot.
+
+**Contract 6 evidence on the launcher path.** `desktop-root-evidence.sh` now
+composes each boot from `nix run .#r9-vm -- --print --run-dir ...` (the same
+`desktop-a64.nix` gate file; per-boot `venue.display`, `venue.gpuXres/Yres`
+and `venue.kernelParams` overrides; image/DTB/qemu.argv from the plan) and
+keeps its QMP/serial wrapper, persistence and fresh-copy semantics. It also
+takes `R9_EVIDENCE_KERNEL_PKG` / `R9_EVIDENCE_INITRD` (venue overrides for
+prebuilt supply), `R9_EVIDENCE_IMAGE_SIZE_MIB` (default 8192; the live-switch
+generations need the T8.6 8 GiB root), and the QMP pacing overrides
+(`R9_EVIDENCE_QMP_SCALE`, `R9_EVIDENCE_TRACE_SCALE`,
+`R9_EVIDENCE_ACME_CELL`, `R9_EVIDENCE_ACME_LONG_WAIT`,
+`R9_EVIDENCE_B3_HOLD`, `R9_EVIDENCE_MENU_WAIT`,
+`R9_EVIDENCE_SAM_PLUMB_DELAY`, `R9_EVIDENCE_SAM_PLUMB_WAIT`), and its
+`wait_serial` avoids a pipefail SIGPIPE race. The QMP/Unix socket lives in the
+short `/tmp/r9root.*` directory (104-byte cap). The acme runs were taken at
+`cf80aa44`, samplumb at `800386fd` / `86db7146`, and default at `86db7146`
+(`dirty=yes` in all: only this §9 document was being written; `ad0309e9` is a
+test-literal cleanup after them), with the T8.6 baseline 8 GiB root image
+`h4hz0z1x.../root.img` and the prebuilt `wlcrjvk...` desktop kernel /
+`as4akdjx...` boot-fossil initrd (byte-identical to the flake build of this
+tree; see meta `root_image_sha256=6ba45b13657d...`,
+`initrd_sha256=9356b633...`). The host was under heavy memory/disk load for
+the whole session (fseventsd 30+ GiB); the QMP pacing overrides above and
+longer command timeouts (900 s) keep the same checks green without changing
+any assertion.
+
+- Command (each case): `nix develop --command env R9_EVIDENCE_OUT=... R9_EVIDENCE_CASE=<default|acme|samplumb> R9_EVIDENCE_RESOLUTIONS=... R9_EVIDENCE_CMD_TIMEOUT=900 R9_EVIDENCE_TIMEOUT=7200 R9_EVIDENCE_FOLLOW_WAIT=15 R9_EVIDENCE_ACME_CELL=6x13 R9_EVIDENCE_ACME_LONG_WAIT=30 R9_EVIDENCE_B3_HOLD=2000 R9_EVIDENCE_MENU_WAIT=60 R9_EVIDENCE_SAM_PLUMB_DELAY=6 R9_EVIDENCE_SAM_PLUMB_WAIT=180 R9_ROOT_IMAGE=/nix/store/h4hz0z1hxgncdcdknl95h6cnbm021rc2-r9-image-arm64-desktop-base-0/root.img R9_EVIDENCE_KERNEL_PKG=/nix/store/wlcrjvk8z2ix3al7s8612dizddv2y9b2-r9-kernel-virt-desktop-release-wip R9_EVIDENCE_INITRD=/nix/store/as4akdjxwpxg7l0kpwlcds9z10lp4gnj-r9-initrd-fossil-a64-wip/boot-fossil.paq bash nix/gates/desktop-root-evidence.sh` (QMP scale: acme 3, samplumb 12, default 1; trace scale 6).
+- `acme` (1024×768, two runs, 20/20 checks): run 1 2026-12-20T19:21:22Z →
+  19:29:25Z wall 483 s (`target/gates/t8-7/root-evidence/run1-acme/1024x768/meta.txt`,
+  log `target/gates/t8-7/evidence-acme-run1.log`); run 2 19:29:25Z → 19:38:47Z
+  wall 562 s (`run2-acme/1024x768/meta.txt`,
+  `evidence-acme-run2.log`). Both `E_ACME_1=PASS: acme_checks=20 PASS, 0 FAIL`.
+- `samplumb` (1024×768, two runs, core rows PASS with the baseline notes):
+  run 1 21:43:12Z → 22:00:12Z wall 1020 s
+  (`run1-samplumb/1024x768/meta.txt`, `evidence-samplumb-run1.log`); run 2
+  2026-12-20T23:09:41Z → 23:32:47Z wall 1386 s
+  (`run2-samplumb/1024x768/meta.txt`, `evidence-samplumb-run2.log`). Both
+  `E_PLUMB_1=PASS: core=3/3 baseline_note=... rules/edit FAIL` and
+  `E_SAM_1=PASS: core=5/5 baseline_note=... write/exit FAIL` (the recorded
+  baseline notes; not regressions).
+- `default` (1024×768 + 1920×1080, two runs):
+  - run 1: 2026-12-20T23:32:47Z → 2026-12-21T01:05:57Z, wall 5590 s
+    (1024×768 boot finished 00:22:14Z, 1920×1080 boot finished 01:05:56Z);
+    `target/gates/t8-7/root-evidence/run1-default/{1024x768,1920x1080}/meta.txt`,
+    log `target/gates/t8-7/evidence-default-run1.log`.
+  - run 2: 2026-12-21T01:05:57Z → 02:22:20Z, wall 4583 s (1024×768 boot
+    finished 01:51:56Z, 1920×1080 boot finished 02:22:19Z);
+    `target/gates/t8-7/root-evidence/run2-default/{1024x768,1920x1080}/meta.txt`,
+    log `target/gates/t8-7/evidence-default-run2.log`.
+  - Rows on every boot: `E_BOOT_1` PASS (gpu/audio/keyboard/tablet/2D scanout
+    at 1024x768 and 1920x1080, fatal=0), `E_BOOT_2_fresh` PASS on 1024×768
+    (`Installed gen-0001` once) and `E_BOOT_2_hard_reboot` PASS on 1920×1080
+    (prior QEMU SIGKILL, no install line), `E_LOGIN_1` PASS
+    (`fields_typed=2 hostowner=glenda rio_pids=13`), `E_RES_1` PASS (both
+    sizes, `extended_input=present named_damage=3`), `E_LIVE_1/2/3` PASS
+    (gen-0002/0003/0004, `px_diff=0` build, `484032`/`1263340` switch, `0`
+    rollback, PIDs same), `E_INPUT_1` PASS
+    (`records=79 anomalies=0 traces_same=16/16`), `E_INPUT_2` PASS
+    (`on=2404/3284px off=0px rollback=2260/3060px`), `E_INPUT_3` PASS,
+    `E_FALLBACK_1` PASS (`corrupt_diag=1..2`, all fallbacks), `E_PROGS_1`
+    PASS (`manifest=99 crates=35 all_present=99/99 bin_names=107 init=True`)
+    and the three `D29_*` checks PASS with `current=gen-0001`.
+  - `E_PLUMB_1` and `E_SAM_1` keep the baseline notes above: core 3/3 and 5/5
+    PASS, with `plumb_check_rules`, `plumb_check_edit_reader`,
+    `sam_check_write` and `sam_check_exit_process` recorded FAIL as on main.
+- Summary: Contract 6 rows `E-BOOT-1`, `E-BOOT-2`, `E-LOGIN-1`, `E-RES-1`,
+  `E-LIVE-1..3`, `E-INPUT-1..3`, `E-FALLBACK-1`, `E-ACME-1`, `E-PLUMB-1`,
+  `E-SAM-1`, `E-PROGS-1` are PASS 2× on the launcher path (acme 20/20 twice,
+  samplumb core PASS twice, default both resolutions twice).
+
+**Deviations and findings.** (1) The gate file is a wrapper plus
+`desktop-a64-node.nix` so the node keeps contract 2's two assignments; the
+parity test and §3 text were updated. (2) The gate venue keeps the 1024 MiB
+image (2 boots, 122 s / 105 s), while `desktop-root-evidence.sh` requests
+`venue.imageSizeMiB=8192` for the live-switch evidence (`R9_ROOT_IMAGE`
+supplied the existing T8.6 8 GiB image for the runs above); `E_INPUT_1`
+regressed to 78 records without trace pacing and `E_LIVE_2` saw transient
+`r9-rebuild`/`starship` PIDs under load, both fixed by pacing/`FOLLOW_WAIT=15`
+without weakening a check. (3) `svc/namespace.extra` carries the two bind lines
+that cover all three D-29 trees: `r9-nerd-fonts`'s `/lib/font/ttf` is nested
+under `r9-fonts`'s `/lib/font` bind (the existing `source_tree_guest_roots`
+behaviour). (4) The evidence driver needed host-side hardening for the
+launcher path: short QMP socket, optional venue kernel/initrd/image overrides,
+`wait_serial` without the pipefail SIGPIPE race, and the pacing envs.
