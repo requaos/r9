@@ -1,0 +1,79 @@
+# gates/x86_64/desktop-x64-release.tail — the desktop-x64-release series'
+# tail: no leg and no check.  The prelude (nix/launch/prelude.expect) does
+# what every boot does — banner, the Fossil root, version, the activation's
+# `r9-system: ready gen-NNNN` — and this tail then leaves the machine to
+# the person at the window until QEMU leaves.
+#
+#   nix run .#boot-r9-desktop-x64
+#
+# The desktop is the GTK GL window (venue.gpuDisplay); the seat is the
+# guest's own — the fbcons login, then rio — and nothing is typed there
+# from here.  The serial console is only the capture.
+#
+# How a session ends, by QEMU's exit status (wait's word, read here):
+#
+#   the window closed    QEMU exits 0: the boot passes, and the launcher
+#                        ends 0 and prints the series' marker.
+#   an interrupt (the    QEMU is killed by the signal — it is in the
+#   terminal's ctrl-C)   launcher's own process group: the boot ends 1 and
+#                        the launcher keeps the run directory — a session
+#                        cut short is not a pass.
+#
+# What ends the session early: a kernel panic, and nothing else.  Until
+# `ready` the prelude's own failure patterns hold (a panic, a failed
+# activation, a server's refusal in the boot's own words); from `ready`
+# on, a fault or a refusal is a line a desktop in use prints in the
+# ordinary way, and is left to the person reading it.
+#
+# The prelude's cleanup assumes QEMU is alive when a tail returns (it
+# kills it, then reads the spawn's eof): a session that ended by its own
+# window has already spent the eof, so this tail replaces cleanup, from
+# tail_main on, with the same steps each kept under catch.
+
+proc tail_main {boot} {
+	global capture
+
+	puts stderr "r9-vm: the desktop is up — it is in the QEMU window (the console capture: $capture)"
+	puts stderr "r9-vm: log in there: glenda / glenda; rio starts, and acme opens over its shell window —"
+	puts stderr "r9-vm:   press the part of the shell window acme leaves visible, and type there"
+	puts stderr "r9-vm: gfx05 is in the image and starts by hand, in a shell window: gfx05 --base '#G' --window hook"
+	puts stderr "r9-vm: close the window to end the session; an interrupt here ends it too, and keeps the run directory"
+
+	# From here only a kernel panic ends the boot.
+	proc bad {} {
+		return {(?:KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION)}
+	}
+	proc cleanup {} {
+		global spawn_pid
+		catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+		catch { exec kill -KILL $spawn_pid 2>/dev/null }
+		catch {
+			set timeout 10
+			expect { eof {} timeout {} }
+		}
+		catch { wait }
+	}
+
+	expect {
+		eof {
+			# {pid spawnid os_error status}, and CHILDKILLED, the signal and
+			# its name when a signal ended it.
+			set w [wait]
+			lassign $w wpid wid werr wstatus
+			if {$werr == 0 && $wstatus == 0 && [llength $w] == 4} {
+				puts stderr "r9-vm: the window closed — the session ended"
+				return
+			}
+			cleanup
+			log_file
+			if {[llength $w] >= 7} {
+				puts stderr "r9-vm: the session was cut short — QEMU was killed by [lindex $w 6]; the capture is $capture"
+			} else {
+				puts stderr "r9-vm: QEMU left with status $wstatus; the capture is $capture"
+			}
+			exit 1
+		}
+		-re [bad] { fail session "a kernel panic (the capture has the line)" }
+		timeout { exp_continue }
+	}
+}

@@ -1593,6 +1593,13 @@ EARLY
           # LB-1: the launch base's gate on x86_64 — the aarch64
           # boot-r9-r9pkgs-switch's twin, over the boot-fossil ISO.
           boot-r9-r9pkgs-switch-x64 = mkVmApp "boot-r9-r9pkgs-switch-x64" "r9pkgs-switch-x64.nix";
+          # The desktop a person sits at (plan 14-02, on the launch base):
+          # the desktop-x64 gate's configuration and KVM venue — the full
+          # program set, the GL/Venus device in a GTK GL window — with
+          # gfx05 in the set and NO test: the tail leaves the seat to the
+          # window until it closes.  The image's generation is realized at
+          # build, so a launch boots in seconds.  No CI job (D-32).
+          boot-r9-desktop-x64 = mkVmApp "boot-r9-desktop-x64" "desktop-x64-release.nix";
           # LB-2: the x86_64 twin of boot-r9-bootstrap, over the ISO.
           boot-r9-bootstrap-x64 = {
             type = "app";
