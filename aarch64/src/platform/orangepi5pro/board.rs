@@ -22,6 +22,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(test, feature = "drv-rk3588-soc", feature = "drv-nvme"))]
 use port::Result;
+use port::driver_registry::{
+    FdtDriver, PciDevice, PciDriver, PciMatch, ProbePriority, probe_fdt_table_cmdline,
+    probe_pci_table_cmdline,
+};
 use port::fdt::DeviceTree;
 #[cfg(any(test, feature = "drv-usb-hid"))]
 use port::mcslock::IrqSpinLock;
@@ -1267,14 +1271,93 @@ fn init_simplefb_stub(dt: &DeviceTree) {
 // Device bring-up entry
 // ---------------------------------------------------------------------------
 
-/// Probe and register all live Orange Pi 5 Pro devices (pre-IRQ-unmask).
-pub fn init_devices(dt: &DeviceTree) {
-    #[cfg(any(test, feature = "drv-rk3588-aux"))]
-    {
-        init_rng(dt);
-        init_watchdog(dt);
-    }
-    super::rtc::init(dt);
+const YT6801_DEVICE: PciDevice = PciDevice {
+    vendor: 0x1F0A,
+    device: 0x6801,
+    class: 0x02,
+    subclass: 0x00,
+    prog_if: 0x00,
+};
+
+fn chosen_bootargs<'a>(dt: &'a DeviceTree<'_>) -> &'a str {
+    let Some(chosen) = dt.find_by_path("/chosen") else { return "" };
+    let Some(prop) = dt.property(&chosen, "bootargs") else { return "" };
+    let Some(raw) = dt.property_value_bytes(&prop) else { return "" };
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    core::str::from_utf8(&raw[..end]).unwrap_or("")
+}
+
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
+fn probe_rng(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_rng(dt);
+    Ok(())
+}
+
+#[cfg(any(test, feature = "drv-rk3588-aux"))]
+fn probe_watchdog(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_watchdog(dt);
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-nvme",
+        feature = "drv-dwc-pcie",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn probe_nvme(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_nvme(dt);
+    Ok(())
+}
+
+#[cfg(any(test, feature = "drv-sdhci"))]
+fn probe_emmc(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_emmc(dt);
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-dw-mshc",
+        feature = "drv-brcmfmac",
+        feature = "drv-ap6256-bt-wpa",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn probe_sdio_wifi_prep(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_sdio_wifi_prep(dt);
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-xhci",
+        feature = "drv-usb-hid",
+        feature = "drv-rk3588-soc"
+    )
+))]
+fn probe_xhci(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_xhci(dt);
+    Ok(())
+}
+
+#[cfg(any(test, feature = "drv-simplefb"))]
+fn probe_simplefb(_ctx: &mut (), dt: &DeviceTree<'_>, _node: usize) -> port::Result<()> {
+    init_simplefb_stub(dt);
+    Ok(())
+}
+
+#[cfg(any(test, feature = "drv-yt6801"))]
+fn probe_yt6801(_ctx: &mut (), _dev: &PciDevice) -> port::Result<()> {
+    init_yt6801_stub();
+    Ok(())
+}
+
+const FDT_DRIVERS: &[FdtDriver<()>] = &[
     #[cfg(any(
         test,
         all(
@@ -1283,9 +1366,12 @@ pub fn init_devices(dt: &DeviceTree) {
             feature = "drv-rk3588-soc"
         )
     ))]
-    init_nvme(dt);
-    #[cfg(any(test, feature = "drv-sdhci"))]
-    init_emmc(dt);
+    FdtDriver {
+        name: "dwc_pcie",
+        compatibles: &["rockchip,rk3588-pcie", "rockchip,rk3568-pcie", "snps,dwc-pcie"],
+        priority: ProbePriority::BusController,
+        probe: probe_nvme,
+    },
     #[cfg(any(
         test,
         all(
@@ -1295,7 +1381,37 @@ pub fn init_devices(dt: &DeviceTree) {
             feature = "drv-rk3588-soc"
         )
     ))]
-    init_sdio_wifi_prep(dt);
+    FdtDriver {
+        name: "dw_mshc",
+        compatibles: &["rockchip,rk3588-dw-mshc", "rockchip,rk3288-dw-mshc"],
+        priority: ProbePriority::BusController,
+        probe: probe_sdio_wifi_prep,
+    },
+    #[cfg(any(test, feature = "drv-rk3588-aux"))]
+    FdtDriver {
+        name: "rk3588_aux",
+        compatibles: &["rockchip,rk3588-rng", "rockchip,crypto-rng"],
+        priority: ProbePriority::Device,
+        probe: probe_rng,
+    },
+    #[cfg(any(test, feature = "drv-rk3588-aux"))]
+    FdtDriver {
+        name: "rk3588_wdt",
+        compatibles: &["snps,dw-wdt", "rockchip,rk3588-wdt"],
+        priority: ProbePriority::Device,
+        probe: probe_watchdog,
+    },
+    #[cfg(any(test, feature = "drv-sdhci"))]
+    FdtDriver {
+        name: "sdhci",
+        compatibles: &[
+            "rockchip,rk3588-dwcmshc",
+            "rockchip,rk3568-dwcmshc",
+            "snps,dwcmshc-sdhci",
+        ],
+        priority: ProbePriority::Device,
+        probe: probe_emmc,
+    },
     #[cfg(any(
         test,
         all(
@@ -1304,9 +1420,52 @@ pub fn init_devices(dt: &DeviceTree) {
             feature = "drv-rk3588-soc"
         )
     ))]
-    init_xhci(dt);
-    init_yt6801_stub();
-    init_simplefb_stub(dt);
+    FdtDriver {
+        name: "xhci",
+        compatibles: &[
+            "rockchip,rk3588-dwc3",
+            "rockchip,rk3568-dwc3",
+            "snps,dwc3",
+            "generic-xhci",
+        ],
+        priority: ProbePriority::Device,
+        probe: probe_xhci,
+    },
+    #[cfg(any(test, feature = "drv-simplefb"))]
+    FdtDriver {
+        name: "simplefb",
+        compatibles: &[
+            "simple-framebuffer",
+            "allwinner,simple-framebuffer",
+            "amlogic,simple-framebuffer",
+        ],
+        priority: ProbePriority::Device,
+        probe: probe_simplefb,
+    },
+];
+
+const PCI_DRIVERS: &[PciDriver<(), PciDevice>] = &[
+    #[cfg(any(test, feature = "drv-yt6801"))]
+    PciDriver {
+        name: "yt6801",
+        matcher: PciMatch {
+            vendor: Some(0x1F0A),
+            device: Some(0x6801),
+            class: None,
+            subclass: None,
+            prog_if: None,
+        },
+        probe: probe_yt6801,
+    },
+];
+
+/// Probe and register all live Orange Pi 5 Pro devices (pre-IRQ-unmask).
+pub fn init_devices(dt: &DeviceTree) {
+    let cmdline = chosen_bootargs(dt);
+    let mut ctx = ();
+    super::rtc::init(dt);
+    let _ = probe_fdt_table_cmdline(dt, FDT_DRIVERS, &mut ctx, cmdline);
+    let _ = probe_pci_table_cmdline(&[YT6801_DEVICE], PCI_DRIVERS, &mut ctx, cmdline);
     // Console RX is SPI 333 -> INTID 365; arm it for the future trap dispatch.
     super::gic::enable(super::uart::CONSOLE_INTID, 0xA0);
 }

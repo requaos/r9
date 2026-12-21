@@ -82,6 +82,8 @@ pub mod fdgrp;
 #[forbid(unsafe_code)]
 pub mod fdt;
 #[forbid(unsafe_code)]
+pub mod driver_registry;
+#[forbid(unsafe_code)]
 pub mod fid;
 pub mod globalalloc;
 #[forbid(unsafe_code)]
@@ -267,6 +269,8 @@ pub mod es8388;
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
 mod allocator_tests;
+#[cfg(test)]
+mod driver_registry_tests;
 #[cfg(test)]
 mod virtio_tests;
 #[cfg(test)]

@@ -45,9 +45,13 @@ use port::bcm2711_aux::build_notify_xhci_reset;
         feature = "drv-usb-hid"
     )
 ))]
-use port::bcm2711_pcie::{OUTBOUND_CPU_BASE, PCIE_BASE};
+use port::bcm2711_pcie::OUTBOUND_CPU_BASE;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use port::devdraw::{Framebuffer2D, Rect};
+use port::driver_registry::{
+    FdtDriver, PciDevice, PciDriver, ProbePriority, probe_fdt_table_cmdline,
+    probe_pci_table_cmdline,
+};
 use port::fdt::DeviceTree;
 #[cfg(any(test, feature = "drv-bcm-genet", feature = "drv-usb-hid"))]
 use port::mcslock::IrqSpinLock;
@@ -1448,8 +1452,7 @@ pub fn usb_kbd_pending() -> bool {
         feature = "drv-usb-hid"
     )
 ))]
-fn init_pcie_xhci(dt: &DeviceTree) {
-    let (base, len) = find_reg(dt, &["brcm,bcm2711-pcie"], (PCIE_BASE, 0x9310));
+fn init_pcie_xhci_at(base: u64, len: usize) {
     let Ok(block) = map_block("bcm2711-pcie", base, len) else {
         println!("raspi4b: pcie map failed");
         return;
@@ -1488,25 +1491,67 @@ fn init_pcie_xhci(dt: &DeviceTree) {
     }
 }
 
-/// Probe and register all live Raspberry Pi 4B devices (pre-IRQ-unmask).
-pub fn init_devices(dt: &DeviceTree) {
-    #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-    {
-        init_rng(dt);
-        init_framebuffer();
-    }
-    #[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
+#[allow(dead_code)]
+struct BoardCtx {
+    pcie_base: u64,
+    pcie_len: usize,
+}
+
+const VL805_DEVICE: PciDevice = PciDevice {
+    vendor: 0x1106,
+    device: 0x3483,
+    class: 0x0c,
+    subclass: 0x03,
+    prog_if: 0x30,
+};
+
+fn chosen_bootargs<'a>(dt: &'a DeviceTree<'_>) -> &'a str {
+    let Some(chosen) = dt.find_by_path("/chosen") else { return "" };
+    let Some(prop) = dt.property(&chosen, "bootargs") else { return "" };
+    let Some(raw) = dt.property_value_bytes(&prop) else { return "" };
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    core::str::from_utf8(&raw[..end]).unwrap_or("")
+}
+
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
+fn probe_rng(_ctx: &mut BoardCtx, dt: &DeviceTree<'_>, _node: usize) -> Result<()> {
+    init_rng(dt);
+    Ok(())
+}
+
+#[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
+fn probe_genet(_ctx: &mut BoardCtx, dt: &DeviceTree<'_>, _node: usize) -> Result<()> {
     init_genet(dt);
-    #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+    Ok(())
+}
+
+#[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+fn probe_emmc2(_ctx: &mut BoardCtx, dt: &DeviceTree<'_>, _node: usize) -> Result<()> {
     init_emmc2(dt);
-    #[cfg(all(
-        dev_ether,
-        dev_sd,
-        any(test, feature = "drv-sdhci"),
-        any(test, feature = "drv-brcmfmac"),
-        any(test, feature = "drv-ap6256-bt-wpa")
-    ))]
-    init_wifi(dt);
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-bcm2711-pcie",
+        feature = "drv-bcm2711-aux",
+        feature = "drv-xhci",
+        feature = "drv-usb-hid"
+    )
+))]
+fn probe_pcie_reg(ctx: &mut BoardCtx, dt: &DeviceTree<'_>, node: usize) -> Result<()> {
+    if let Some(n) = dt.nodes().nth(node)
+        && let Some(reg) = dt.property_translated_reg_iter(n).next().and_then(|r| r.regblock())
+    {
+        let range = PhysRange::from(&reg);
+        ctx.pcie_base = range.start().addr();
+        ctx.pcie_len = (range.size() as usize).max(4096);
+    }
+    Ok(())
+}
+
+const FDT_DRIVERS: &[FdtDriver<BoardCtx>] = &[
     #[cfg(any(
         test,
         all(
@@ -1516,5 +1561,86 @@ pub fn init_devices(dt: &DeviceTree) {
             feature = "drv-usb-hid"
         )
     ))]
-    init_pcie_xhci(dt);
+    FdtDriver {
+        name: "bcm2711_pcie",
+        compatibles: &["brcm,bcm2711-pcie"],
+        priority: ProbePriority::BusController,
+        probe: probe_pcie_reg,
+    },
+    #[cfg(any(test, feature = "drv-bcm2711-aux"))]
+    FdtDriver {
+        name: "rng200",
+        compatibles: &["brcm,bcm2711-rng200"],
+        priority: ProbePriority::Device,
+        probe: probe_rng,
+    },
+    #[cfg(all(dev_ether, any(test, feature = "drv-bcm-genet")))]
+    FdtDriver {
+        name: "bcm_genet",
+        compatibles: &["brcm,bcm2711-genet-v5", "brcm,genet-v5"],
+        priority: ProbePriority::Device,
+        probe: probe_genet,
+    },
+    #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
+    FdtDriver {
+        name: "sdhci",
+        compatibles: &["brcm,bcm2711-emmc2"],
+        priority: ProbePriority::Device,
+        probe: probe_emmc2,
+    },
+];
+
+#[cfg(any(
+    test,
+    all(
+        feature = "drv-bcm2711-pcie",
+        feature = "drv-bcm2711-aux",
+        feature = "drv-xhci",
+        feature = "drv-usb-hid"
+    )
+))]
+fn probe_xhci(ctx: &mut BoardCtx, _dev: &PciDevice) -> Result<()> {
+    init_pcie_xhci_at(ctx.pcie_base, ctx.pcie_len);
+    Ok(())
+}
+
+const PCI_DRIVERS: &[PciDriver<BoardCtx, PciDevice>] = &[
+    #[cfg(any(
+        test,
+        all(
+            feature = "drv-bcm2711-pcie",
+            feature = "drv-bcm2711-aux",
+            feature = "drv-xhci",
+            feature = "drv-usb-hid"
+        )
+    ))]
+    PciDriver {
+        name: "xhci",
+        matcher: port::driver_registry::PciMatch {
+            vendor: Some(0x1106),
+            device: Some(0x3483),
+            class: None,
+            subclass: None,
+            prog_if: None,
+        },
+        probe: probe_xhci,
+    },
+];
+
+/// Probe and register all live Raspberry Pi 4B devices (pre-IRQ-unmask).
+pub fn init_devices(dt: &DeviceTree) {
+    let cmdline = chosen_bootargs(dt);
+    let mut ctx = BoardCtx { pcie_base: 0xFD50_0000, pcie_len: 0x9310 };
+    let _ = probe_fdt_table_cmdline(dt, FDT_DRIVERS, &mut ctx, cmdline);
+    #[cfg(any(test, feature = "drv-bcm2711-aux"))]
+    init_framebuffer();
+    #[cfg(all(
+        dev_ether,
+        dev_sd,
+        any(test, feature = "drv-sdhci"),
+        any(test, feature = "drv-brcmfmac"),
+        any(test, feature = "drv-ap6256-bt-wpa")
+    ))]
+    init_wifi(dt);
+    let _ = probe_pci_table_cmdline(&[VL805_DEVICE], PCI_DRIVERS, &mut ctx, cmdline);
 }
