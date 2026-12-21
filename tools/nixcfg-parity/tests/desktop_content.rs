@@ -521,3 +521,69 @@ fn desktop_startup_windows_host_nix_and_r9_nixcfg_agree() {
     assert_eq!(windows[3]["x"], -16384);
     assert_eq!(windows[3]["label"], serde_json::Value::Null);
 }
+
+#[test]
+fn raspi4b_profile_startup_layout_matches_host_nix_and_emits_desktop_cfg() {
+    let root = repo_root();
+    let profile = root.join("nix/profiles/raspi4b.nix");
+    let evaluated = r9_nixcfg::evaluate_node_config(
+        &r9_nixcfg::StdFsLoader,
+        profile.to_str().expect("profile path"),
+        "aarch64",
+    )
+    .expect("nix/profiles/raspi4b.nix evaluates");
+    let lock = fs::read_to_string(root.join("gates/nixcfg/flake.lock")).expect("flake.lock");
+    let lock: serde_json::Value = serde_json::from_str(&lock).expect("flake.lock JSON");
+    let rev = lock["nodes"]["nixpkgs"]["locked"]["rev"].as_str().expect("nixpkgs rev");
+    let fleet = root.join("nix/lib/eval-r9-fleet.nix");
+    let expr = format!(
+        "let nixpkgs = builtins.getFlake \"github:NixOS/nixpkgs/{rev}\"; \
+         fleetLib = import {} {{ inherit (nixpkgs) lib; }}; \
+         node = fleetLib.evalR9Node {{ module = {}; arch = \"aarch64\"; }}; \
+         in node.spec",
+        fleet.display(),
+        profile.display()
+    );
+    let nix_spec = nix_eval_json(&root, &expr);
+    let rust_spec: serde_json::Value =
+        serde_json::from_str(&evaluated.spec.to_canonical_json()).expect("rust JSON");
+    assert_eq!(nix_spec, rust_spec, "host Nix and r9-nixcfg raspi4b specs agree");
+
+    let windows = nix_spec["services"]["desktop"]["startupWindows"]
+        .as_array()
+        .expect("startupWindows array");
+    let commands: Vec<&str> = windows
+        .iter()
+        .map(|window| window["command"].as_str().expect("command"))
+        .collect();
+    assert_eq!(commands, ["netmgr", "clock", "stats", "rc"]);
+    assert_eq!(windows[0]["x"], "right");
+    assert_eq!(windows[0]["width"], 240);
+    assert_eq!(windows[1]["x"], "right-248");
+    assert_eq!(windows[2]["width"], "full-496");
+    assert_eq!(windows[3]["y"], "top+52");
+    assert_eq!(windows[3]["height"], "full-52");
+    assert_eq!(nix_spec["services"]["desktop"]["autoLaunch"], serde_json::json!([]));
+    assert!(nix_spec["environment"]["systemPackages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .any(|package| package == "netmgr"));
+
+    let compiled = r9_rebuild::generation::compile_units(1, &evaluated)
+        .expect("raspi4b profile compiles");
+    let cfg = compiled.service_files.get("desktop.cfg").expect("desktop.cfg");
+    let decoded = r9_nixcfg::r9_desktop_config::decode(cfg.as_bytes()).expect("decode desktop.cfg");
+    assert_eq!(decoded.launch.startup_windows.len(), 4);
+    assert!(decoded.launch.autolaunch.is_empty());
+    for line in [
+        "startupWindow=command=netmgr x=right y=top width=240 height=44 label=netmgr workspace=0\n",
+        "startupWindow=command=clock x=right-248 y=top width=240 height=44 label=clock workspace=0\n",
+        "startupWindow=command=stats x=left y=top width=full-496 height=44 label=stats workspace=0\n",
+        "startupWindow=command=rc x=left y=top+52 width=full height=full-52 label=rc workspace=0\n",
+    ] {
+        assert!(cfg.contains(line), "desktop.cfg missing {line:?}\n{cfg}");
+    }
+    let reencoded = r9_nixcfg::r9_desktop_config::encode(&decoded).expect("re-encode");
+    assert_eq!(reencoded, cfg.as_bytes(), "desktop.cfg roundtrip is byte-exact");
+}

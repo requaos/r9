@@ -9,6 +9,7 @@ KERNEL_BIN=""
 RELEASE=0
 INITRD=""
 FIRMWARE_DIR=""
+WIFI_FIRMWARE_DIR=""
 FETCH_FIRMWARE=0
 OUTPUT="${REPO_ROOT}/target/r9-rpi4.img"
 BOOT_MB=128
@@ -25,7 +26,9 @@ Options:
   --kernel <path>         Use a prebuilt flat kernel binary instead of running cargo xtask dist
   --initrd <path>         Bundle bootfs.paq and add 'initramfs bootfs.paq followkernel' to config.txt
   --firmware-dir <dir>    Directory containing start4.elf and fixup4.dat (and optional bcm2711-rpi-4-b.dtb)
-  --fetch-firmware        Download start4.elf, fixup4.dat, and bcm2711-rpi-4-b.dtb from raspberrypi/firmware
+  --wifi-firmware-dir <dir>
+                          Directory with BCM43455 Wi-Fi blobs (brcmfmac43455-sdio.bin, .txt, .clm_blob)
+  --fetch-firmware        Download start4.elf, fixup4.dat, bcm2711-rpi-4-b.dtb and Wi-Fi blobs from raspberrypi/firmware
   --cmdline <text>        Write cmdline.txt (passed by VideoCore as /chosen/bootargs)
   --boot-mb <N>           FAT32 boot partition size in MiB (default: 128)
   --data-mb <N>           Optional raw Partition 2 size in MiB for Venti/Fossil (default: 0)
@@ -41,6 +44,7 @@ while [[ $# -gt 0 ]]; do
         --kernel) KERNEL_BIN="$2"; shift 2 ;;
         --initrd) INITRD="$2"; shift 2 ;;
         --firmware-dir) FIRMWARE_DIR="$2"; shift 2 ;;
+        --wifi-firmware-dir) WIFI_FIRMWARE_DIR="$2"; shift 2 ;;
         --fetch-firmware) FETCH_FIRMWARE=1; shift ;;
         --cmdline) CMDLINE="$2"; shift 2 ;;
         --boot-mb) BOOT_MB="$2"; shift 2 ;;
@@ -81,6 +85,7 @@ cp "$KERNEL_BIN" "${BOOT_DIR}/kernel8.img"
 
 # 2. Obtain Raspberry Pi 4B VideoCore firmware (start4.elf + fixup4.dat) and DTB.
 FW_CACHE="${REPO_ROOT}/target/rpi4-firmware"
+WIFI_BLOBS=(brcmfmac43455-sdio.bin brcmfmac43455-sdio.txt brcmfmac43455-sdio.clm_blob)
 if [[ "$FETCH_FIRMWARE" -eq 1 ]]; then
     mkdir -p "$FW_CACHE"
     BASE_URL="https://github.com/raspberrypi/firmware/raw/master/boot"
@@ -88,6 +93,15 @@ if [[ "$FETCH_FIRMWARE" -eq 1 ]]; then
         if [[ ! -f "${FW_CACHE}/${f}" ]]; then
             echo "==> Downloading ${f}"
             curl -fsSL -o "${FW_CACHE}/${f}" "${BASE_URL}/${f}"
+        fi
+    done
+    for f in "${WIFI_BLOBS[@]}"; do
+        if [[ ! -f "${FW_CACHE}/${f}" ]]; then
+            echo "==> Downloading ${f}"
+            if ! curl -fsSL -o "${FW_CACHE}/${f}" "${BASE_URL}/${f}"; then
+                rm -f "${FW_CACHE}/${f}"
+                echo "warning: ${f} unavailable; the image will boot Ethernet-only" >&2
+            fi
         fi
     done
     FIRMWARE_DIR="$FW_CACHE"
@@ -115,6 +129,29 @@ if [[ -f "${FIRMWARE_DIR}/bcm2711-rpi-4-b.dtb" ]]; then
     cp "${FIRMWARE_DIR}/bcm2711-rpi-4-b.dtb" "${BOOT_DIR}/bcm2711-rpi-4-b.dtb"
 else
     cp "${REPO_ROOT}/aarch64/lib/bcm2711-rpi-4-b.dtb" "${BOOT_DIR}/bcm2711-rpi-4-b.dtb"
+fi
+
+# 2b. Optional BCM43455 SDIO Wi-Fi firmware/NVRAM/CLM blobs. The kernel
+# reads them from the FAT32 boot root; when absent it degrades to Ethernet.
+WIFI_SOURCE=""
+if [[ -n "$WIFI_FIRMWARE_DIR" ]]; then
+    for f in "${WIFI_BLOBS[@]}"; do
+        if [[ ! -f "${WIFI_FIRMWARE_DIR}/${f}" ]]; then
+            echo "error: missing ${WIFI_FIRMWARE_DIR}/${f}" >&2
+            exit 1
+        fi
+    done
+    WIFI_SOURCE="$WIFI_FIRMWARE_DIR"
+elif [[ -f "${FIRMWARE_DIR}/brcmfmac43455-sdio.bin" && -f "${FIRMWARE_DIR}/brcmfmac43455-sdio.txt" && -f "${FIRMWARE_DIR}/brcmfmac43455-sdio.clm_blob" ]]; then
+    WIFI_SOURCE="$FIRMWARE_DIR"
+fi
+if [[ -n "$WIFI_SOURCE" ]]; then
+    for f in "${WIFI_BLOBS[@]}"; do
+        cp "${WIFI_SOURCE}/${f}" "${BOOT_DIR}/${f}"
+    done
+    echo "==> BCM43455 Wi-Fi firmware staged (${WIFI_SOURCE})"
+else
+    echo "==> BCM43455 Wi-Fi firmware not staged — raspi4b will boot Ethernet-only"
 fi
 
 # 3. Optional initrd (bootfs.paq) + config.txt / cmdline.txt.

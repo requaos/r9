@@ -57,6 +57,7 @@ fn catalog_has_required_names_and_guitools_aliases() {
         "stats",
         "bar",
         "paint",
+        "netmgr",
         "vwhois",
         "webfs",
         "audiomux",
@@ -171,7 +172,7 @@ fn role_auto_wiring_adds_migration_and_desktop_packages() {
     );
     for name in [
         "migd", "migctl", "rio", "acme", "sam", "plumber", "stats", "clock", "winwatch", "colors",
-        "bar", "paint", "vwhois", "webfs",
+        "bar", "paint", "netmgr", "vwhois", "webfs",
     ] {
         assert!(spec.environment.system_packages.contains(&name.to_owned()), "missing {name}");
     }
@@ -427,7 +428,7 @@ fn desktop_manifest_bin_names_are_all_catalog_bins() {
         assert!(provided.contains(path), "desktop.toml {path} is not a catalog bin");
         checked += 1;
     }
-    assert_eq!(checked, 96, "the arm64 desktop manifest's /arm64/bin names");
+    assert_eq!(checked, 97, "the arm64 desktop manifest's /arm64/bin names");
 }
 
 #[test]

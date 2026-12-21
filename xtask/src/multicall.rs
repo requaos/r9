@@ -57,6 +57,7 @@ const SINGLE: &[&str] = &[
     "markerinit",
     "migd",
     "migctl",
+    "netmgr",
     "paint",
     "r9-git",
     "r9-starship",

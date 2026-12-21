@@ -144,6 +144,7 @@ let
     "games"
     "bar"
     "paint"
+    "netmgr"
     "vwhois"
     "webfs"
   ];
@@ -347,6 +348,7 @@ let
     "colors"
     "bar"
     "paint"
+    "netmgr"
     "vwhois"
     "webfs"
   ];

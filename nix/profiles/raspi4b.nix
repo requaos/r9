@@ -30,6 +30,45 @@
     input.mouse.bindings = lib.mkDefault [
       "ctrl+right=button2"
     ];
+
+    # Declarative startup layout: compact status widgets share the top
+    # 44px strip (stats left, clock/netmgr right); the rc shell fills the
+    # workspace below it. Anchors/offsets resolve on any HDMI resolution.
+    autoLaunch = lib.mkDefault [ ];
+    startupWindows = lib.mkDefault [
+      {
+        command = "netmgr";
+        x = "right";
+        y = "top";
+        width = 240;
+        height = 44;
+        label = "netmgr";
+      }
+      {
+        command = "clock";
+        x = "right-248";
+        y = "top";
+        width = 240;
+        height = 44;
+        label = "clock";
+      }
+      {
+        command = "stats";
+        x = "left";
+        y = "top";
+        width = "full-496";
+        height = 44;
+        label = "stats";
+      }
+      {
+        command = "rc";
+        x = "left";
+        y = "top+52";
+        width = "full";
+        height = "full-52";
+        label = "rc";
+      }
+    ];
   };
 
   programs = {

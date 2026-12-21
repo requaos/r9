@@ -17,7 +17,7 @@ use r9_nixcfg::schema::{
     Arch, AudioMuxSpec, AudioRole, AuthorityMode, AuthoritySpec, BootDebugSpec, BootLoaderSpec,
     BootRootSpec, BootSwapSpec, ChatSpec, CpuRole, CrlsyncSpec, DesktopBarSpec, DesktopFbconsSpec,
     DesktopPlumberSpec, DesktopRole, DiscoverSpec, DmzRoles, EnrollsrvSpec, EnrollmentMethod,
-    FactotumSpec, FactotumVaultVersion, FossilRole, GitSpec, GpuRole, JoinSpec, MigrationMode,
+    FactotumSpec, FactotumVaultVersion, FossilRole, Gfx05Spec, GitSpec, GpuRole, JoinSpec, MigrationMode,
     MigrationSpec, NodeSpec, ProgramsSpec, R9SlRole, RbacSpec, RcSpec, RoadsSpec, SecuritySpec,
     ServiceRoles, StarshipSpec, ToolchainSpec, UnlockPolicy, UpasImapSpec, UpasSpec, UsersSpec,
     VentiRole, WebfsSpec,
@@ -604,6 +604,7 @@ impl WizardCore {
             auto_upgrade: join,
             git: true,
             starship: false,
+            gfx05: false,
             user_packages: Vec::new(),
         };
         let mut system_packages: Vec<String> =
@@ -770,6 +771,7 @@ impl WizardCore {
                 },
                 rc: RcSpec::default(),
                 starship: StarshipSpec::default(),
+                gfx05: Gfx05Spec::default(),
             },
             users: UsersSpec { principals: BTreeMap::new(), users: BTreeMap::new() },
             services: ServiceRoles {
@@ -834,6 +836,7 @@ impl WizardCore {
                     vdbar_enable: true,
                     local_workspaces: 4,
                     auto_launch: vec!["acme".to_owned()],
+                    startup_windows: Vec::new(),
                     export_remote_rio: false,
                     bar: DesktopBarSpec {
                         enable: false,
@@ -899,6 +902,7 @@ impl WizardCore {
                 crlsync: CrlsyncSpec {
                     enable: join,
                     poll_interval_sec: 60,
+                    key_file: None,
                     sources: Vec::new(),
                     target_path: "/cfg/r9/revoked.roar".to_owned(),
                 },

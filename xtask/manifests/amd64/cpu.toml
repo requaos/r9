@@ -363,6 +363,13 @@ mode = "0755"
 
 # r9pkgs system/desktop package binary.
 [[file]]
+path = "/amd64/bin/netmgr"
+source = "rust"
+from = "target/std/x86_64/netmgr.elf"
+mode = "0755"
+
+# r9pkgs system/desktop package binary.
+[[file]]
 path = "/amd64/bin/vwhois"
 source = "rust"
 from = "target/std/x86_64/vwhois.elf"

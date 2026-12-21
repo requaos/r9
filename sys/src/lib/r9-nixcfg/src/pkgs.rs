@@ -244,6 +244,7 @@ pub const CATALOG: &[PackageRecord] = &[
     pkg("games", Some("games"), SYSTEM_LAYERS, GAMES_BINS, &[]),
     sys_pkg!("bar"),
     sys_pkg!("paint"),
+    sys_pkg!("netmgr"),
     sys_pkg!("vwhois"),
     sys_pkg!("webfs"),
     pkg("cpu", Some("cpusrv"), SYSTEM_LAYERS, &["/<objtype>/bin/cpu"], &[]),
@@ -350,7 +351,7 @@ pub const BASE_SYSTEM_PACKAGES: &[&str] =
 
 pub const DESKTOP_SYSTEM_PACKAGES: &[&str] = &[
     "rio", "acme", "sam", "plumber", "plumb", "stats", "clock", "winwatch", "colors", "bar",
-    "paint", "vwhois", "webfs",
+    "paint", "netmgr", "vwhois", "webfs",
 ];
 
 pub const DESKTOP_SOURCE_TREES: &[&str] = &["r9-fonts"];
@@ -585,6 +586,7 @@ mod tests {
             "stats",
             "bar",
             "paint",
+            "netmgr",
             "vwhois",
             "webfs",
             "audiomux",
