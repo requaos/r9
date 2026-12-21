@@ -1,0 +1,9 @@
+# gates/x86_64/boot-r9-x64.tail — the boot-r9-x64 series' tail.
+# The retired gate was an interactive foreground QEMU boot with no driver
+# and no checks: boot to the rc prompt.  The prelude does the boot stages;
+# this tail waits for the activation's line and a fresh prompt.
+
+proc tail_main {boot} {
+	stage ready {r9-system: ready gen-[0-9]{4}\r*\n}
+	fresh_prompt prompt
+}

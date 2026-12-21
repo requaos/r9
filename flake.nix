@@ -1929,15 +1929,8 @@ EARLY
         # prebuilt store package).  x86_64-linux only: the BIOS ISO
         # machinery (iso-builder) is the q35 channel's venue (X64-05).
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          boot-r9-x64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-x64" ./nix/gates/boot-r9-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-x64";
-          };
+          # LB-4 Step 3: the x86_64 boot gate on the launch base.
+          boot-r9-x64 = mkVmApp "boot-r9-x64" "boot-r9-x64.nix";
           boot-r9-auth-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-auth-x64" ./nix/gates/smoke-r9-auth-x64.sh ''
