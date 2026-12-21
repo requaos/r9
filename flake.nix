@@ -2070,15 +2070,112 @@ EARLY
               '';
             }}/bin/boot-r9-net-smoke-heap-growth-x64";
           };
+          # LB-4 Step 3: the x86_64 net soak gate on the launch base (tap preflight, peer, per-run pcap qemuArgs).
           boot-r9-net-soak-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-net-soak-x64" ./nix/gates/soak-r9-net-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
-              export HOST_ECHO_X64="${hostEchoX64Pkg}/bin/host-echo"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-soak-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-net-soak-x64";
+              runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.gnused pkgs.jq pkgs.procps pkgs.iproute2 ];
+              text = ''
+                export R9_ROOT="''${R9_ROOT:-$PWD}"
+                export R9_GATE_OUT="''${R9_GATE_OUT:-$R9_ROOT/target/gates/soak-r9-net-x64}"
+                R9_FIXTURE_ROOT="''${R9_FIXTURE_ROOT:-$R9_ROOT/xtask/fixtures/root}"
+                R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
+                GATES="${self.outPath}/gates/nix"
+                NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+                NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
+                HOST_ECHO_X64="${hostEchoX64Pkg}/bin/host-echo"
+                err() { echo "error: $*" >&2; exit 1; }
+                case "$(uname -s)" in
+                	Linux)	VENUE=linux ;;
+                	Darwin)	VENUE=darwin ;;
+                	*) err "uname $(uname -s): unsupported venue for --net (want linux|darwin)" ;;
+                esac
+                NET_FLAG=
+                for ARG in "$@"; do
+                	case "$ARG" in
+                	--net=*)
+                		[ -z "$NET_FLAG" ] || err "duplicate --net ('$ARG' after '$NET_FLAG') — one net mode per run"
+                		NET_FLAG="$ARG"
+                		;;
+                	*) err "unknown argument '$ARG' — the accepted form is --net=<mode> (usage: nix run .#boot-r9-net-soak-x64 -- --net=tap)" ;;
+                	esac
+                done
+                if [ -n "$NET_FLAG" ]; then
+                	NET_MODE="''${NET_FLAG#--net=}"
+                else
+                	NET_MODE="''${R9_NET:-slirp}"
+                fi
+                case "$NET_MODE" in
+                	slirp)
+                		err "slirp evidence not accepted — the NETIP-08 soak verdict is the tap leg's (slirp is not L2 truth by contract and its captures say so); want --net=tap / R9_NET=tap; refusing before any assembly or boot (D-11's venue-honesty control)"
+                		;;
+                	tap)
+                		[ "$VENUE" = linux ] || err "--net=tap on $VENUE: cross-venue (tap is the linux leg; $VENUE's valid net modes: slirp vmnet)"
+                		;;
+                	vmnet)
+                		[ "$VENUE" = darwin ] || err "--net=vmnet on $VENUE: cross-venue (vmnet is darwin's manual leg, HNET-04; $VENUE's valid net modes: slirp tap)"
+                		;;
+                	*) err "--net/R9_NET=$NET_MODE: want slirp|tap|vmnet (the valid net modes; this gate runs tap only)" ;;
+                esac
+                echo "== fixture root:   $R9_FIXTURE_ROOT"
+                echo "== r9 root:        $R9_ROOT"
+                echo "== gate output:    $R9_GATE_OUT"
+                echo "   netdev emitter: $NETDEV_EMITTER"
+                echo "   net doctor:    $NET_DOCTOR"
+                echo "   host peer:     $HOST_ECHO_X64"
+                echo "   shape:         q35 accel=''${R9_ACCEL:-tcg} cpu=''${R9_CPU:-} net=$NET_MODE (slirp refused upstream of here)"
+                mkdir -p "$R9_GATE_OUT"
+                EVIDD=$(mktemp -d "$R9_GATE_OUT/evidence.XXXXXX")
+                PEER_PID=
+                cleanup() {
+                	status=$?
+                	if [ -n "''${PEER_PID:-}" ]; then
+                		kill "$PEER_PID" 2>/dev/null || true
+                	fi
+                	echo "== soak evidence scratch retained: $EVIDD (netsoak.pcap + hostecho.log — this run's evidence)"
+                	exit "$status"
+                }
+                trap cleanup EXIT
+                DOCTOR_RC=0
+                DOCTOR_OUT=$(HARVEY="$R9_FIXTURE_ROOT" "$NET_DOCTOR" --mode tap) || DOCTOR_RC=$?
+                printf '%s\n' "$DOCTOR_OUT"
+                if [ "$DOCTOR_RC" -ne 0 ]; then
+                	err "tap prereqs unmet — the doctor's findings + per-issue remediation blocks are above; full report: nix run .#net-doctor -- --mode tap (the doctor is read-only: the human applies the remediations — the exact 'allow br0' line etc. — then the gate runs; no silent downgrade, ever)"
+                fi
+                echo "== doctor preflight PASS (tap mode)"
+                SEAM_PATH="''${HARVEY_NETADDR_SEAM:-$R9_FIXTURE_ROOT/build/x86_64/root-tree/lib/netaddr.rc}"
+                [ -f "$SEAM_PATH" ] || err "the netaddr seam is missing: $SEAM_PATH — set HARVEY_NETADDR_SEAM or keep the committed fixture root (the peer binds the seam's tap_gwv4, the guest dials it)"
+                eval "$(grep -E '^(tap_gwv4|blastport)=' "$SEAM_PATH" || true)"
+                [ -n "''${tap_gwv4:-}" ] || err "seam $SEAM_PATH: no tap_gwv4 key (16-02's tap leg expected)"
+                [ -n "''${blastport:-}" ] || err "seam $SEAM_PATH: no blastport key"
+                TAP_GWV4=$tap_gwv4
+                BLASTPORT=$blastport
+                echo "== seam: tap_gwv4=$TAP_GWV4 blastport=$BLASTPORT ($SEAM_PATH)"
+                NETDEV_ARGV=$("$NETDEV_EMITTER" --mode tap --pcap "$EVIDD/netsoak.pcap") \
+                	|| err "the netdev emitter failed for mode tap (its diagnostics are above; the argv comes only from the pinned r9 TOML — D-05)"
+                [ -n "$NETDEV_ARGV" ] || err "the netdev emitter printed no netdev argv for mode tap"
+                echo "== netdev argv (emitter, tap): $NETDEV_ARGV"
+                echo "== pcap capture: $EVIDD/netsoak.pcap"
+                "$HOST_ECHO_X64" "$TAP_GWV4" "$BLASTPORT" >"$EVIDD/hostecho.log" 2>&1 &
+                PEER_PID=$!
+                PEER_WAIT=0
+                while ! grep -q 'hostecho: listening' "$EVIDD/hostecho.log" 2>/dev/null; do
+                	if ! kill -0 "$PEER_PID" 2>/dev/null; then
+                		err "the host echo peer exited early — its log: $EVIDD/hostecho.log (bind/listen failure? the doctor's blastport-free check passed moments ago)"
+                	fi
+                	PEER_WAIT=$((PEER_WAIT + 1))
+                	[ "$PEER_WAIT" -gt 100 ] && err "the host echo peer did not announce listening within ~10s — log: $EVIDD/hostecho.log"
+                	sleep 0.1
+                done
+                echo "== host echo peer up: pid $PEER_PID at $TAP_GWV4:$BLASTPORT (dies with this gate)"
+                QARGS=$(jq -nc --arg s "$NETDEV_ARGV" '$s | split(" ") | map(select(length > 0))')
+                if ! "$R9_VM" --set "venue.qemuArgs=$QARGS" "$GATES/soak-r9-net-x64.nix"; then
+                	err "soak gate FAILED (capture: $R9_GATE_OUT/soak-r9-net-x64-boot1.log, peer log: $EVIDD/hostecho.log)"
+                fi
+                echo "== soak gate PASS — capture retained at $R9_GATE_OUT/soak-r9-net-x64-boot1.log; pcap + peer log at $EVIDD"
+              '';
+            }}/bin/boot-r9-net-soak-x64";
           };
           boot-r9-stress-x64 = {
             type = "app";

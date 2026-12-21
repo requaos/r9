@@ -1,0 +1,92 @@
+# gates/x86_64/soak-r9-net-x64.tail — the soak-r9-net-x64 series' tail:
+# the retired netsoak-r9.expect's tap soak legs and whole-capture checks.
+
+fail_on {panic|Unhandled interrupt}
+fail_on {netip: FAIL}
+
+set stage_timeout 600
+set soak_stage_timeout 2700
+set overall_budget 3600
+set baseline_rounds 2048
+set burst_count 8
+
+proc soak_stage {name re {tmo 0}} {
+	global expect_out deadline stage_timeout soak_stage_timeout overall_budget timeout
+	set remaining [expr {$deadline - [clock seconds]}]
+	if {$remaining <= 0} {
+		soak_bail $name "OVERALL budget (${overall_budget}s) exhausted before stage: $name — a stall is the finding; the tail names where"
+	}
+	set tm $stage_timeout
+	if {$tmo > $stage_timeout} { set tm $tmo }
+	if {$remaining < $tm} { set tm $remaining }
+	set timeout $tm
+	expect {
+		-re {panic|Unhandled interrupt} {
+			soak_bail $name "kernel panic marker on the wire — aborting"
+		}
+		-re {netip: FAIL} {
+			soak_bail $name "a fixture printed netip: FAIL — aborting (the failing stage is named on the wire)"
+		}
+		-re $re { puts stderr "netsoak-r9-x64: stage ok — $name" }
+		timeout { soak_bail $name "TIMEOUT at stage: $name (per-stage ${tm}s, overall budget ${overall_budget}s) — the tail names where the wire went quiet" }
+		eof { soak_bail $name "qemu exited (EOF) at stage: $name" }
+	}
+}
+
+proc soak_bail {name msg} {
+	puts stderr "netsoak-r9-x64: $msg"
+	fail $name $msg
+}
+
+proc tail_main {boot} {
+	global timeout deadline stage_timeout soak_stage_timeout overall_budget
+	set timeout $stage_timeout
+	set deadline [expr {[clock seconds] + $overall_budget}]
+	match_max 262144
+
+	soak_stage prompt {% }
+	send "rc /lib/netip-tap.rc $::baseline_rounds $::burst_count\r"
+	soak_stage soak-static  {netip: static ok}
+	soak_stage soak-arp     {netip: arp view ok}
+	soak_stage soak-venue   {netip: L2-TRUTH tap venue}
+	soak_stage burst-wait   {netsoak: burst wait returned} $soak_stage_timeout
+	soak_stage soak-stats   {netip: soak stats ok}
+	soak_stage soak-ok      {netip: soak ok}
+	soak_stage soak-done    {netip: NETIP-DONE}
+	soak_stage soak-prompt  {% }
+}
+
+proc count_occurrences {haystack needle} {
+	set n 0
+	set pos 0
+	while {1} {
+		set idx [string first $needle $haystack $pos]
+		if {$idx < 0} { break }
+		incr n
+		set pos [expr {$idx + [string length $needle]}]
+	}
+	return $n
+}
+
+proc tail_capture {whole boot} {
+	global burst_count baseline_rounds
+	set done_count [count_occurrences $whole "tcpblast: done"]
+	set want_done [expr {1 + $burst_count}]
+	if {$done_count != $want_done} {
+		soak_bail whole-capture "tcpblast: done COUNT FAILED — got $done_count, want exactly $want_done (baseline 1 + burst $burst_count): short names a lost/failed blast, long names a duplicate"
+	}
+	puts stderr "netsoak-r9-x64: post-pass ok — tcpblast: done x $done_count (1 baseline + $burst_count burst)"
+	set fail_count [count_occurrences $whole "netip: FAIL"]
+	if {$fail_count != 0} {
+		soak_bail whole-capture "netip: FAIL COUNT FAILED — $fail_count occurrence(s) in the whole capture (the fast-fail arm should have caught the first; this is the whole-file backstop)"
+	}
+	puts stderr "netsoak-r9-x64: post-pass ok — zero netip: FAIL occurrences"
+	if {![string match "*netip: arp view ok*" $whole]} {
+		soak_bail whole-capture "the ARP L2-truth marker (netip: arp view ok) is absent from the whole capture — the real host's ARP answer is the evidence NETIP-08 exists for"
+	}
+	if {![string match "*netip: L2-TRUTH tap venue*" $whole]} {
+		soak_bail whole-capture "the tap venue label (netip: L2-TRUTH tap venue) is absent from the whole capture — the verdict evidence must be venue-labeled"
+	}
+	puts stderr "netsoak-r9-x64: post-pass ok — ARP L2-truth marker + L2-TRUTH tap venue label present"
+	puts stderr "netsoak-r9-x64: ALL STAGES PASS — chain boot, netip-tap fixture (static + ARP L2-truth + venue label), baseline $baseline_rounds rounds + burst $burst_count x 512 rounds (counted $want_done tcpblast: done), stats reconciliation, zero FAIL, completion"
+}
