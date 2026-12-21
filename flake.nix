@@ -1321,12 +1321,8 @@ EARLY
           # examples each come to their own PASS line.  The bootfs image
           # carries them; assembling it builds the rust members, so the
           # app needs the toolchain rust-src rides in.
-          boot-r9-std-a64 = {
-            type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-std-a64" ./nix/gates/std-r9-a64.sh ''
-              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
-            '' bootR9RuntimeInputs}/bin/boot-r9-std-a64";
-          };
+          # LB-4 Step 2: the aarch64 std gate on the launch base.
+          boot-r9-std-a64 = mkVmApp "boot-r9-std-a64" "std-a64.nix";
           # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 suite gate — the
           # std's own test suite and upstream's own tests of the std, each
           # held to what is pinned for it, on the suite image (bootfs's

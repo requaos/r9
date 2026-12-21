@@ -1,0 +1,148 @@
+# gates/aarch64/std-a64.tail — the std-r9-a64 series' tail.
+#
+# The prelude boots the Fossil root, checks the banner and version, runs
+# the node's stacksmoke post-boot hook and reaches `r9-system: ready`.
+# Everything the retired driver typed at the prompt stays here, line for
+# line: the ramfs/loopback venue, rhello (streams, heap, HashMap, args,
+# exit code and $status), each std example's PASS line, the Rust factotum
+# start and factotumtest's twelve checks.  This gate's captures legitimately
+# contain `user fault: unresolvable ...` lines (thrtest/elftest) and the
+# prelude's `[bad]` matches bare `user fault` and `panicked at`; the local
+# expect below therefore uses the retired driver's own patterns (line-start
+# `\npanicked at`, never bare) instead of the prelude's stage/run helpers.
+
+fail_on {WATCHDOG:|\npanicked at|KERNEL PANIC|lock rank|unresolvable fault|proc: table full}
+
+set std_bad {WATCHDOG:|\npanicked at|KERNEL PANIC|lock rank|unresolvable fault|proc: table full|\n[^\n]*: FAIL }
+
+proc std_stage {name re} {
+    global std_bad
+    expect {
+        -re $std_bad {
+            puts stderr "std-r9-a64: FAILED — FATAL marker on the wire — aborting"
+            fail $name "FATAL marker on the wire"
+        }
+        -re $re { puts stderr "std-r9-a64: stage ok — $name" }
+        timeout {
+            puts stderr "std-r9-a64: FAILED — TIMEOUT at stage: $name"
+            fail $name "TIMEOUT at stage: $name"
+        }
+        eof {
+            puts stderr "std-r9-a64: FAILED — qemu exited (EOF) at stage: $name"
+            fail $name "qemu exited (EOF) at stage: $name"
+        }
+    }
+}
+
+proc std_slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+proc tail_main {boot} {
+    global plan
+
+    match_max 1048576
+    set timeout $plan(stageTimeout)
+
+    std_stage prompt {% }
+
+    # The venue (the x86_64 std gate's): a writable ramfs on /tmp, the
+    # loopback medium, 127.0.0.1/8 and ::1.
+    std_slow "/arm64/bin/ramfs"
+    std_stage ramfs-prompt {% }
+    std_slow "cat '#I0/ipifc/clone'"
+    std_stage ipifc-clone {% }
+    std_slow "echo bind loopback > '#I0/ipifc/0/ctl'"
+    std_stage bind-loopback {% }
+    std_slow "echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'"
+    std_stage add-v4 {% }
+    std_slow "echo add ::1 /128 > '#I0/ipifc/0/ctl'"
+    std_stage add-v6 {% }
+
+    # rhello: the standard streams, the heap, a HashMap, args and the code.
+    std_slow "/arm64/bin/rhello"
+    std_stage rhello-banner {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+    std_stage rhello-heap {heap works: 100 elements, sum 14950}
+    std_stage rhello-hashmap {hashmap works: m\[answer\] = 42}
+    std_stage rhello-stderr {stderr works too}
+    std_stage rhello-exited {process [0-9]+ exited: ""}
+    std_stage rhello-prompt {% }
+    std_slow "/arm64/bin/rhello extra"
+    std_stage rhello-two-args {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+    std_stage rhello-two-exited {process [0-9]+ exited: ""}
+    std_stage rhello-two-prompt {% }
+    std_slow "/arm64/bin/rhello 7"
+    std_stage rhello-code {process [0-9]+ exited: "7"}
+    std_stage rhello-code-prompt {% }
+    std_slow "echo \$status"
+    std_stage rhello-status {7}
+    std_stage rhello-status-prompt {% }
+
+    # The std's examples, each its own PASS line.
+    std_slow "/arm64/bin/thrtest"
+    std_stage thrtest-pass {thrtest: PASS 25 checks}
+    std_stage thrtest-prompt {% }
+    std_slow "/arm64/bin/timetest"
+    std_stage timetest-pass {timetest: PASS 11 checks}
+    std_stage timetest-prompt {% }
+    std_slow "/arm64/bin/synctest"
+    std_stage synctest-pass {synctest: PASS 13 checks}
+    std_stage synctest-prompt {% }
+    std_slow "/arm64/bin/fstest"
+    std_stage fstest-pass {fstest: PASS 32 checks}
+    std_stage fstest-prompt {% }
+    std_slow "/arm64/bin/alloctest"
+    std_stage alloctest-pass {alloctest: PASS 12 checks}
+    std_stage alloctest-prompt {% }
+    std_slow "/arm64/bin/proctest"
+    std_stage proctest-pass {proctest: PASS 16 checks}
+    std_stage proctest-prompt {% }
+    std_slow "/arm64/bin/nettest"
+    std_stage nettest-pass {nettest: PASS 15 checks}
+    std_stage nettest-prompt {% }
+    std_slow "/arm64/bin/srvtest"
+    std_stage srvtest-pass {srvtest: PASS 29 checks}
+    std_stage srvtest-prompt {% }
+    std_slow "/arm64/bin/semrace"
+    std_stage semrace-pass {semrace: PASS}
+    std_stage semrace-prompt {% }
+    std_slow "/arm64/bin/elftest"
+    std_stage elftest-pass {elftest: PASS}
+    std_stage elftest-prompt {% }
+
+    # --- 5b. the factotum leg (plan 06-02, USER-05): Rust factotum & its 12 checks ---
+    std_slow "/arm64/bin/factotum -s factotum"
+    std_stage factotum-start {process [0-9]+ exited: ""}
+    std_stage factotum-prompt {% }
+    std_slow "/arm64/bin/factotumtest"
+    set timeout 300
+    std_stage factotum-banner {factotumtest: live Rust /bin/factotum over r9 9P, loopback TCP authsrv, and #¤/capuse\r}
+    std_stage factotum-rc-mounted {factotumtest: ok rc-mounted-factotum\r}
+    std_stage factotum-spawn-srv {factotumtest: ok spawn-and-srv-mount\r}
+    std_stage factotum-ctl-masking {factotumtest: ok ctl-masking-and-delkey\r}
+    std_stage factotum-pass-proto {factotumtest: ok pass-protocol\r}
+    std_stage factotum-p9any-p9sk1 {factotumtest: ok p9any-p9sk1-tcp-authsrv\r}
+    std_stage factotum-p9any-v2 {factotumtest: ok p9any-v2-client\r}
+    std_stage factotum-wrong-pw {factotumtest: ok wrong-password-disables\r}
+    std_stage factotum-tampered {factotumtest: ok tampered-ticket-rejected\r}
+    std_stage factotum-self-ticket {factotumtest: ok mkserverticket-fallback\r}
+    std_stage factotum-dmexcl {factotumtest: ok dmexcl-lock\r}
+    std_stage factotum-g-getkey {factotumtest: ok g-getkey-agent\r}
+    std_stage factotum-capuse {factotumtest: ok caphash-capuse-uid-transition\r}
+    std_stage factotum-pass {factotumtest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+    set timeout 120
+    std_stage factotum-prompt2 {% }
+
+    puts stderr "std-r9-a64: ALL STAGES PASS"
+    puts stderr "std-r9-a64: capture at $::capture"
+}
+
+proc tail_capture {whole boot} {
+    if {[string first "stacksmoke: depth 64 ok" $whole] < 0} {
+        fail whole-capture "missing boot marker: stacksmoke: depth 64 ok"
+    }
+    if {[regexp -- $::std_bad $whole]} {
+        fail whole-capture "a forbidden marker appears in the capture"
+    }
+}
