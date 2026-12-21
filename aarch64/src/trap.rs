@@ -1,6 +1,6 @@
 use core::fmt;
 
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 use crate::platform;
 use crate::fault;
 use crate::proc;
@@ -414,20 +414,20 @@ pub extern "C" fn trap_unsafe(frame: *mut TrapFrame) {
 }
 
 // Interrupt-type constants, matching the .equ block in trap.S (lines 17-35).
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 const IRQ_INVALID_EL1T: u64 = 1;
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 const IRQ_INVALID_EL1H: u64 = 5;
 /// IRQ while at EL0 (64-bit) — arrives once a process runs under dev_exec
 /// (the timer tick preempts userland).  Inert elsewhere: with no EL0 in
 /// existence the vector never fires.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 const IRQ_INVALID_EL0_64: u64 = 9;
 
 /// Acknowledge through the GIC, service the device, then EOI before any
 /// context switch. Spurious INTID 1023 never enters service and must not
 /// receive EOI. Retire unknown active lines too.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 fn dispatch_irq(frame: &TrapFrame) -> bool {
     if frame.interrupt_type != IRQ_INVALID_EL1T
         && frame.interrupt_type != IRQ_INVALID_EL1H
@@ -477,6 +477,7 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         }
         // PL011 UART RX (SPI 1 -> INTID 32+1): the devcons read-buffer
         // feed under dev_exec
+        #[cfg(platform = "virt")]
         33 => platform::pl011::rx_irq(),
         // virtio-net and virtio-blk (dev_ether/dev_sd configs): keyed on
         // the INTIDs pci.rs published at bind (0 = unbound — the guard
@@ -485,7 +486,7 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         // are shared: the dispatch runs every device handler on the line
         // so each ISR reads-to-ack and the level line drops before the
         // EOI below.
-        #[cfg(any(dev_ether, dev_sd))]
+        #[cfg(all(any(dev_ether, dev_sd), platform = "virt"))]
         i if platform::virt::pci::is_virtio_irq_intid(i) => {
             platform::virt::pci::dispatch_virtio_irq(i)
         }
@@ -509,7 +510,7 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
 }
 
 /// Non-virt boards leave IRQs to the unhandled trap path.
-#[cfg(not(platform = "virt"))]
+#[cfg(not(any(platform = "virt", platform = "raspi4b")))]
 fn dispatch_irq(_frame: &TrapFrame) -> bool {
     false
 }

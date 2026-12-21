@@ -1,0 +1,521 @@
+#![allow(dead_code)]
+
+use core::cell::{Cell, RefCell};
+
+use alloc::vec::Vec;
+
+use port::Result;
+use port::bcm_genet::{GenetRegs, UMAC_MDIO_CMD};
+use port::mem::PhysAddr;
+use port::mem::PhysRange;
+use port::phy_bcm54213::BcmMdio;
+use port::sdhci::{DmaDirection, SdhciDma, SdhciRegs};
+use port::xhci::{DmaBuf, XhciDma, XhciRegs};
+
+use crate::deviceutil::map_device_register;
+use crate::fault::map_kernel_alias;
+use crate::pagealloc::{allocate_physpage, deallocate_physpage};
+use crate::platform::mem::DMA_LOW_LIMIT;
+use crate::regblock::RegBlock;
+use crate::vm::PageSize;
+
+pub const PAGE_SIZE_4K: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub struct RegBlockMmio<'a> {
+    block: &'a RegBlock,
+}
+
+impl<'a> RegBlockMmio<'a> {
+    pub const fn new(block: &'a RegBlock) -> Self {
+        Self { block }
+    }
+}
+
+impl port::bcm2711_pcie::Mmio32 for RegBlockMmio<'_> {
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+impl port::bcm2711_aux::Mmio32 for RegBlockMmio<'_> {
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+impl port::bcm2711_bus::Mmio32 for RegBlockMmio<'_> {
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+impl port::dwc2::Mmio32 for RegBlockMmio<'_> {
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+impl port::bcm2711_audio::Mmio32 for RegBlockMmio<'_> {
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+impl GenetRegs for RegBlockMmio<'_> {
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+impl XhciRegs for RegBlockMmio<'_> {
+    fn read8(&self, off: usize) -> u8 {
+        self.block.read8(off)
+    }
+
+    fn read16(&self, off: usize) -> u16 {
+        self.block.read16(off)
+    }
+
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn read64(&self, off: usize) -> u64 {
+        self.block.read64(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+
+    fn write64(&self, off: usize, val: u64) {
+        self.block.write64(off, val);
+    }
+}
+
+impl SdhciRegs for RegBlockMmio<'_> {
+    fn read8(&self, off: usize) -> u8 {
+        self.block.read8(off)
+    }
+
+    fn write8(&self, off: usize, val: u8) {
+        self.block.write8(off, val);
+    }
+
+    fn read16(&self, off: usize) -> u16 {
+        self.block.read16(off)
+    }
+
+    fn write16(&self, off: usize, val: u16) {
+        self.block.write16(off, val);
+    }
+
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
+pub fn map_block(id: &'static str, base: u64, len: usize) -> Result<RegBlock> {
+    let range = PhysRange::with_len(base, len);
+    let virt = map_device_register(id, range, PageSize::Page4K)?;
+    Ok(RegBlock::new(virt))
+}
+
+pub struct GenetMdio<'a> {
+    block: &'a RegBlock,
+    poll_limit: usize,
+    cycles_per_us: u32,
+}
+
+impl<'a> GenetMdio<'a> {
+    pub const fn new(block: &'a RegBlock) -> Self {
+        Self { block, poll_limit: port::bcm_genet::POLL_LIMIT, cycles_per_us: 1500 }
+    }
+
+    pub const fn with_poll_limit(mut self, poll_limit: usize) -> Self {
+        self.poll_limit = poll_limit;
+        self
+    }
+
+    pub const fn with_cycles_per_us(mut self, cycles_per_us: u32) -> Self {
+        self.cycles_per_us = cycles_per_us;
+        self
+    }
+
+    fn wait_idle(&self) -> Result<()> {
+        for _ in 0..self.poll_limit {
+            if self.block.read(UMAC_MDIO_CMD) & port::bcm_genet::MDIO_START_BUSY == 0 {
+                return Ok(());
+            }
+        }
+        Err(port::bcm_genet::ERR_MDIO_TIMEOUT)
+    }
+
+    fn check(phy: u8, reg: u8) -> Result<()> {
+        if phy > 0x1F || reg > 0x1F {
+            return Err(port::bcm_genet::ERR_MDIO_RANGE);
+        }
+        Ok(())
+    }
+}
+
+impl BcmMdio for GenetMdio<'_> {
+    fn read(&mut self, phy: u8, reg: u8) -> Result<u16> {
+        Self::check(phy, reg)?;
+        self.wait_idle()?;
+        let cmd = port::bcm_genet::MDIO_READ
+            | (u32::from(phy) << port::bcm_genet::MDIO_PMD_SHIFT)
+            | (u32::from(reg) << port::bcm_genet::MDIO_REG_SHIFT)
+            | port::bcm_genet::MDIO_START_BUSY;
+        self.block.write(UMAC_MDIO_CMD, cmd);
+        self.wait_idle()?;
+        let val = self.block.read(UMAC_MDIO_CMD);
+        if val & port::bcm_genet::MDIO_READ_FAIL != 0 {
+            return Err(port::bcm_genet::ERR_MDIO_READ_FAIL);
+        }
+        Ok((val & port::bcm_genet::MDIO_DATA_MASK) as u16)
+    }
+
+    fn write(&mut self, phy: u8, reg: u8, val: u16) -> Result<()> {
+        Self::check(phy, reg)?;
+        self.wait_idle()?;
+        let cmd = port::bcm_genet::MDIO_WRITE
+            | (u32::from(phy) << port::bcm_genet::MDIO_PMD_SHIFT)
+            | (u32::from(reg) << port::bcm_genet::MDIO_REG_SHIFT)
+            | u32::from(val)
+            | port::bcm_genet::MDIO_START_BUSY;
+        self.block.write(UMAC_MDIO_CMD, cmd);
+        self.wait_idle()
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        crate::io::delay(us.saturating_mul(self.cycles_per_us));
+    }
+}
+
+pub fn init_phy(regs: &RegBlock) -> Result<u32> {
+    let mut mdio = GenetMdio::new(regs);
+    port::phy_bcm54213::init_bcm54213(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
+}
+
+#[derive(Clone, Copy)]
+struct DmaAlloc {
+    id: usize,
+    phys: u64,
+    va: usize,
+    len: usize,
+}
+
+pub struct PiDma {
+    allocs: RefCell<Vec<DmaAlloc>>,
+    next_id: Cell<usize>,
+    max_attempts: usize,
+}
+
+impl Default for PiDma {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PiDma {
+    pub fn new() -> Self {
+        Self { allocs: RefCell::new(Vec::new()), next_id: Cell::new(1), max_attempts: 64 }
+    }
+
+    pub const fn with_max_attempts(mut self, max_attempts: usize) -> Self {
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    fn alloc_page(&self, size: usize, align: usize) -> Result<DmaAlloc> {
+        if size == 0 || size > PAGE_SIZE_4K {
+            return Err("pi-dma: allocation size out of range");
+        }
+        if align == 0 || !align.is_power_of_two() || align > PAGE_SIZE_4K {
+            return Err("pi-dma: alignment out of range");
+        }
+        for _ in 0..self.max_attempts {
+            let pa = allocate_physpage().map_err(|_| "pi-dma: out of DMA frames")?;
+            let phys = pa.addr();
+            let end = phys.checked_add(size as u64).ok_or("pi-dma: address overflow")?;
+            if end > DMA_LOW_LIMIT {
+                let _ = deallocate_physpage(pa);
+                continue;
+            }
+            let va = match map_kernel_alias(pa) {
+                Ok(ptr) => ptr as usize,
+                Err(e) => {
+                    let _ = deallocate_physpage(pa);
+                    return Err(e);
+                }
+            };
+            let id = self.next_id.get();
+            self.next_id.set(id + 1);
+            return Ok(DmaAlloc { id, phys, va, len: size });
+        }
+        Err("pi-dma: no low DMA frame available")
+    }
+
+    fn alloc_store(&self, size: usize, align: usize) -> Result<DmaAlloc> {
+        let alloc = self.alloc_page(size, align)?;
+        self.allocs.borrow_mut().push(alloc);
+        Ok(alloc)
+    }
+
+    fn find_id(&self, id: usize) -> Result<DmaAlloc> {
+        self.allocs.borrow().iter().find(|a| a.id == id).copied().ok_or("pi-dma: unknown buffer id")
+    }
+
+    fn find_range(&self, phys: u64, len: usize) -> Result<DmaAlloc> {
+        let end = phys.checked_add(len as u64).ok_or("pi-dma: range overflow")?;
+        self.allocs
+            .borrow()
+            .iter()
+            .find(|a| phys >= a.phys && end <= a.phys + PAGE_SIZE_4K as u64)
+            .copied()
+            .ok_or("pi-dma: physical range not allocated")
+    }
+
+    fn with_va(&self, phys: u64, len: usize) -> Result<(usize, usize)> {
+        let alloc = self.find_range(phys, len)?;
+        let offset = (phys - alloc.phys) as usize;
+        if offset + len > PAGE_SIZE_4K {
+            return Err("pi-dma: range exceeds page");
+        }
+        Ok((alloc.va + offset, offset))
+    }
+
+    fn copy_in(&self, va: usize, data: &[u8]) {
+        // SAFETY: va names the live kernel alias of an allocated DMA page.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len()) };
+    }
+
+    fn copy_out(&self, va: usize, out: &mut [u8]) {
+        // SAFETY: va names the live kernel alias of an allocated DMA page.
+        unsafe { core::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), out.len()) };
+    }
+
+    fn sync_phys(&self, phys: u64, len: usize) {
+        if let Ok((va, _)) = self.with_va(phys, len) {
+            crate::cache::clean_invalidate_range(va, len);
+        }
+    }
+
+    fn free_phys(&self, phys: u64) {
+        let mut allocs = self.allocs.borrow_mut();
+        if let Some(pos) = allocs.iter().position(|a| a.phys == phys) {
+            allocs.remove(pos);
+            let _ = deallocate_physpage(PhysAddr::new(phys));
+        }
+    }
+
+    fn write_bytes_at(&self, id: usize, offset: usize, data: &[u8]) -> Result<()> {
+        let alloc = self.find_id(id)?;
+        if offset + data.len() > PAGE_SIZE_4K {
+            return Err("pi-dma: write out of range");
+        }
+        self.copy_in(alloc.va + offset, data);
+        Ok(())
+    }
+
+    fn read_bytes_at(&self, id: usize, offset: usize, out: &mut [u8]) -> Result<()> {
+        let alloc = self.find_id(id)?;
+        if offset + out.len() > PAGE_SIZE_4K {
+            return Err("pi-dma: read out of range");
+        }
+        self.copy_out(alloc.va + offset, out);
+        Ok(())
+    }
+}
+
+impl port::bcm_genet::GenetDma for PiDma {
+    fn alloc_frame(&self, len: usize) -> Result<u64> {
+        Ok(self.alloc_store(len.max(1), 4)?.phys)
+    }
+
+    fn free_frame(&self, phys: u64) {
+        self.free_phys(phys);
+    }
+
+    fn read_frame(&self, phys: u64, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let (va, _) = self.with_va(phys, offset.saturating_add(dst.len()))?;
+        self.copy_out(va + offset, dst);
+        Ok(())
+    }
+
+    fn write_frame(&self, phys: u64, src: &[u8]) -> Result<()> {
+        let (va, _) = self.with_va(phys, src.len())?;
+        self.copy_in(va, src);
+        Ok(())
+    }
+
+    fn sync_for_device(&self, phys: u64, len: usize) {
+        self.sync_phys(phys, len);
+    }
+
+    fn sync_for_cpu(&self, phys: u64, len: usize) {
+        self.sync_phys(phys, len);
+    }
+}
+
+impl XhciDma for PiDma {
+    fn alloc(&mut self, size: usize, align: usize) -> Result<DmaBuf> {
+        let alloc = self.alloc_store(size.max(1), align)?;
+        Ok(DmaBuf { phys: alloc.phys, id: alloc.id, len: size })
+    }
+
+    fn write32(&mut self, id: usize, offset: usize, val: u32) {
+        let _ = self.write_bytes_at(id, offset, &val.to_le_bytes());
+    }
+
+    fn read32(&self, id: usize, offset: usize) -> u32 {
+        let mut bytes = [0u8; 4];
+        let _ = self.read_bytes_at(id, offset, &mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+
+    fn write64(&mut self, id: usize, offset: usize, val: u64) {
+        let _ = self.write_bytes_at(id, offset, &val.to_le_bytes());
+    }
+
+    fn read64(&self, id: usize, offset: usize) -> u64 {
+        let mut bytes = [0u8; 8];
+        let _ = self.read_bytes_at(id, offset, &mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn write_bytes(&mut self, id: usize, offset: usize, data: &[u8]) {
+        let _ = self.write_bytes_at(id, offset, data);
+    }
+
+    fn read_bytes(&self, id: usize, offset: usize, out: &mut [u8]) {
+        let _ = self.read_bytes_at(id, offset, out);
+    }
+
+    fn phys(&self, id: usize) -> u64 {
+        self.find_id(id).map_or(0, |a| a.phys)
+    }
+
+    fn sync_for_device(&mut self, phys: u64, len: usize) {
+        self.sync_phys(phys, len);
+    }
+
+    fn sync_for_cpu(&mut self, phys: u64, len: usize) {
+        self.sync_phys(phys, len);
+    }
+}
+
+impl SdhciDma for PiDma {
+    fn prepare_dma(&self, buf: &[u8], _dir: DmaDirection) -> Result<u64> {
+        let alloc = self.alloc_store(buf.len().max(1), 4)?;
+        Ok(alloc.phys)
+    }
+
+    fn sync_for_device(&self, buf: &mut [u8], dma_addr: u64, dir: DmaDirection) {
+        let Ok(alloc) = self.find_range(dma_addr, buf.len()) else {
+            return;
+        };
+        if matches!(dir, DmaDirection::ToCard) {
+            self.copy_in(alloc.va, buf);
+        }
+        crate::cache::clean_invalidate_range(alloc.va, buf.len());
+    }
+
+    fn sync_for_cpu(&self, buf: &mut [u8], dma_addr: u64, dir: DmaDirection) {
+        let Ok(alloc) = self.find_range(dma_addr, buf.len()) else {
+            return;
+        };
+        crate::cache::clean_invalidate_range(alloc.va, buf.len());
+        if matches!(dir, DmaDirection::FromCard) {
+            self.copy_out(alloc.va, buf);
+        }
+    }
+}
+
+pub fn genet<'a>(
+    regs: &'a RegBlockMmio<'a>,
+    dma: &'a PiDma,
+) -> port::bcm_genet::Genet<'a, RegBlockMmio<'a>, PiDma> {
+    port::bcm_genet::Genet::new(regs, dma)
+}
+
+pub fn pcie<'a>(
+    regs: &'a RegBlockMmio<'a>,
+) -> port::bcm2711_pcie::Bcm2711Pcie<'a, RegBlockMmio<'a>> {
+    port::bcm2711_pcie::Bcm2711Pcie::new(regs)
+}
+
+pub fn xhci_caps(regs: &RegBlockMmio<'_>) -> port::xhci::Caps {
+    port::xhci::Caps::probe(regs)
+}
+
+pub fn sdhci_caps(regs: &RegBlockMmio<'_>) -> port::sdhci::SdhciCaps {
+    port::sdhci::Sdhci::new(regs).capabilities()
+}
+
+pub fn gpio<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_aux::Gpio<RegBlockMmio<'a>> {
+    port::bcm2711_aux::Gpio::new(*regs)
+}
+
+pub fn rng200<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_aux::Rng200<RegBlockMmio<'a>> {
+    port::bcm2711_aux::Rng200::new(*regs)
+}
+
+pub fn pm_watchdog<'a>(
+    regs: &'a RegBlockMmio<'a>,
+) -> port::bcm2711_aux::PmWatchdog<RegBlockMmio<'a>> {
+    port::bcm2711_aux::PmWatchdog::new(*regs)
+}
+
+pub fn bsc<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_bus::Bsc<RegBlockMmio<'a>> {
+    port::bcm2711_bus::Bsc::new(*regs)
+}
+
+pub fn spi<'a>(regs: &'a RegBlockMmio<'a>) -> port::bcm2711_bus::Spi<RegBlockMmio<'a>> {
+    port::bcm2711_bus::Spi::new(*regs)
+}
+
+pub fn dwc2<'a>(regs: &'a RegBlockMmio<'a>) -> port::dwc2::Dwc2<'a, RegBlockMmio<'a>> {
+    port::dwc2::Dwc2::new(regs)
+}
+
+pub fn pwm_audio<'a>(
+    regs: &'a RegBlockMmio<'a>,
+) -> port::bcm2711_audio::PwmAudio<RegBlockMmio<'a>> {
+    port::bcm2711_audio::PwmAudio::new(*regs)
+}
+
+pub fn disable_eee(regs: &RegBlock) -> Result<()> {
+    let mut mdio = GenetMdio::new(regs);
+    port::phy_bcm54213::disable_eee(&mut mdio, port::phy_bcm54213::PHY_ADDR_BCM54213)
+}

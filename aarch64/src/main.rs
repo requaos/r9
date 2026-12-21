@@ -92,7 +92,9 @@ fn print_pi_name(board_revision: u32) {
     let name = match board_revision {
         0xa21041 => "Raspberry Pi 2B",
         0xa02082 => "Raspberry Pi 3B",
-        0xb03115 => "Raspberry Pi 4B",
+        0xb03114 | 0xb03115 => "Raspberry Pi 4B",
+        0xc03111..=0xc03115 => "Raspberry Pi 4B",
+        0xd03114 | 0xd03115 => "Raspberry Pi 4B (8 GB)",
         0xa220a0 => "Raspberry Compute Module 3",
         _ => "Unrecognised",
     };
@@ -161,7 +163,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     // Raspi has no interrupt handlers to arm, so unmask at the point the
     // combined trap::init always unmasked.  Virt deliberately does NOT unmask
     // here — it calls unmask_irq() after GIC + timer + UART RX are armed.
-    #[cfg(not(platform = "virt"))]
+    #[cfg(not(any(platform = "virt", platform = "raspi4b")))]
     trap::unmask_irq();
 
     // Virt ELF boot: qemu 11.1.2 passes x0 = 0 and loads no DTB for ELF
@@ -267,6 +269,8 @@ pub extern "C" fn main9(dtb_va: usize) {
     platform::devcons::init(&dt);
     #[cfg(not(platform = "virt"))]
     platform::mailbox::init(&dt);
+    #[cfg(platform = "raspi4b")]
+    platform::mailbox::set_clock_rate(3, 1_500_000_000, 0);
 
     println!();
     println!("r9 from the Internet");
@@ -612,10 +616,23 @@ pub extern "C" fn main9(dtb_va: usize) {
         }
     }
 
-    #[cfg(not(platform = "virt"))]
+    #[cfg(all(not(platform = "virt"), not(platform = "raspi4b")))]
     {
         #[allow(clippy::empty_loop)]
         loop {}
+    }
+
+    #[cfg(platform = "raspi4b")]
+    {
+        platform::gic::init(&dt);
+        platform::gic::enable(platform::timer::CNTP_INTID, 0xA0);
+        platform::gic::enable(smp::SGI_RESCHED as u32, 0xA0);
+        platform::gic::enable(smp::SGI_SHOOTDOWN as u32, 0xA0);
+        platform::timer::init(&dt);
+        port::console::set_clock(&CONSOLE_CLOCK);
+        trap::unmask_irq();
+        start_secondaries_and_self_check(&dt);
+        trap::park_forever()
     }
 }
 
@@ -626,7 +643,7 @@ pub extern "C" fn main9(dtb_va: usize) {
 /// cannot advance.  5 s is orders of magnitude past the real
 /// microsecond-scale bring-up; a miss means the started CPU wedged,
 /// which the caller names loudly rather than hanging the boot on it.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 fn wait_cpu_online(cpu_id: usize) -> bool {
     let budget = platform::timer::raw_counter_freq().saturating_mul(5);
     let start = platform::timer::raw_counter();
@@ -652,7 +669,7 @@ fn wait_cpu_online(cpu_id: usize) -> bool {
 /// `-smp 1` against the 2-CPU static DTBs) start nothing and skip the
 /// self-check cleanly; a STARTED secondary that never publishes online
 /// is a bring-up bug and panics by name.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 pub(crate) fn start_secondaries_and_self_check(dt: &port::fdt::DeviceTree) {
     core::sync::atomic::fence(Ordering::Release);
     let started = smp::start_secondaries(dt);
@@ -685,7 +702,7 @@ pub(crate) fn start_secondaries_and_self_check(dt: &port::fdt::DeviceTree) {
 pub extern "C" fn secondary_main(cpu_id: usize) -> ! {
     // Only virt starts secondary CPUs via PSCI; each needs its GIC interface and
     // generic timer armed before entering the scheduler.
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     {
         // Mirror init_vm's CPACR_EL1.FPEN fix-up on this CPU: PSCI CPU_ON
         // enters the secondary at EL1 with FPEN at its reset value (trap
@@ -727,10 +744,10 @@ mod runtime;
 /// The console's clock (`port::console`): what an `iprint!` bounds its
 /// wait for its lock by — the generic counter (CNTPCT_EL0) in
 /// microseconds at CNTFRQ_EL0, the counter `#c/bintime` reads.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
 
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 fn console_now_us() -> Option<u64> {
     let hz = u128::from(platform::timer::raw_counter_freq());
     // u128: a counter a few hours up, times a million, overflows u64.

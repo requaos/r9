@@ -81,19 +81,26 @@ pub fn init_page_allocator(
     dt: &DeviceTree,
     used_ranges: impl Iterator<Item = PhysRange>,
 ) -> Result<(), PageAllocError> {
-    let Some(available_mem) = dt
-        .find_device_type("memory")
-        .flat_map(|memory| dt.property_translated_reg_iter(memory).flat_map(|r| r.regblock()))
-        .map(|memory| PhysRange::from(&memory))
-        .next()
-    else {
-        panic!("error:pagealloc:free_unused_ranges: can't get memory from dtb\n");
+    #[cfg(platform = "raspi4b")]
+    let (available_mem, bank_holes) = crate::platform::mem::memory_span_and_holes(dt)
+        .unwrap_or_else(|err| panic!("error:pagealloc:free_unused_ranges: {err}\n"));
+    #[cfg(not(platform = "raspi4b"))]
+    let (available_mem, bank_holes): (PhysRange, alloc::vec::Vec<PhysRange>) = {
+        let Some(available_mem) = dt
+            .find_device_type("memory")
+            .flat_map(|memory| dt.property_translated_reg_iter(memory).flat_map(|r| r.regblock()))
+            .map(|memory| PhysRange::from(&memory))
+            .next()
+        else {
+            panic!("error:pagealloc:free_unused_ranges: can't get memory from dtb\n");
+        };
+        (available_mem, alloc::vec::Vec::new())
     };
 
     let max_frames = max_frames_from_dtb(dt);
     let block_reserve = block_reserve_from_dtb(dt);
     let alloc = alloc::boxed::Box::new(PageAlloc::new());
-    alloc.init_ranges(available_mem, used_ranges, max_frames)?;
+    alloc.init_ranges(available_mem, bank_holes.into_iter().chain(used_ranges), max_frames)?;
     if let Some(blocks) = block_reserve {
         alloc.set_block_reserve(blocks);
     }

@@ -36,7 +36,7 @@ use core::cell::Cell;
 #[cfg(test)]
 use std::boxed::Box;
 
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 use port::fdt::DeviceTree;
 #[cfg(platform = "virt")]
 use port::println;
@@ -483,18 +483,23 @@ pub fn start_secondaries(dt: &DeviceTree) -> usize {
     started
 }
 
+#[cfg(platform = "raspi4b")]
+pub fn start_secondaries(dt: &DeviceTree) -> usize {
+    crate::platform::smp::start_secondaries(dt, crate::platform::smp::secondary_start_pa())
+}
+
 // ---------------------------------------------------------------------------
 // SGI IPIs, IRQ mask/restore and TLB flush + SmpArch registration.
 // ---------------------------------------------------------------------------
 
 /// SGI 0 — the reschedule IPI.  `port::sched`'s `enqueue` reports
 /// an idle cpu to kick; `send_resched_ipi` delivers it.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 pub const SGI_RESCHED: u8 = 0;
 /// SGI 1 — the TLB shootdown IPI.  `port::smp`'s
 /// `request_shootdown` sends it; the IRQ handler services it via
 /// `service_shootdown_ipi`.
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 pub const SGI_SHOOTDOWN: u8 = 1;
 
 fn current_cpu_id() -> usize {
@@ -540,20 +545,20 @@ fn irq_restore(saved: usize) {
     }
 }
 
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 fn send_resched_ipi(cpu: usize) {
     crate::platform::gic::send_sgi(cpu, SGI_RESCHED);
 }
 
-#[cfg(not(platform = "virt"))]
+#[cfg(not(any(platform = "virt", platform = "raspi4b")))]
 fn send_resched_ipi(_cpu: usize) {}
 
-#[cfg(platform = "virt")]
+#[cfg(any(platform = "virt", platform = "raspi4b"))]
 fn send_shootdown_ipi(cpu: usize) {
     crate::platform::gic::send_sgi(cpu, SGI_SHOOTDOWN);
 }
 
-#[cfg(not(platform = "virt"))]
+#[cfg(not(any(platform = "virt", platform = "raspi4b")))]
 fn send_shootdown_ipi(_cpu: usize) {}
 
 /// Flush the calling CPU's TLB.  `None` = full flush
@@ -600,11 +605,11 @@ fn local_tlb_flush(va: Option<usize>) {
 
 /// The watchdog uses the virt millisecond clock. Other boards return zero.
 fn arch_ticks() -> u64 {
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     {
         crate::platform::timer::ticks()
     }
-    #[cfg(not(platform = "virt"))]
+    #[cfg(not(any(platform = "virt", platform = "raspi4b")))]
     {
         0
     }
@@ -613,11 +618,11 @@ fn arch_ticks() -> u64 {
 /// Load, idle and IRQ accounting sample CNTPCT_EL0 on virt. Other boards
 /// return zero.
 fn arch_cycles() -> u64 {
-    #[cfg(platform = "virt")]
+    #[cfg(any(platform = "virt", platform = "raspi4b"))]
     {
         crate::platform::timer::raw_counter()
     }
-    #[cfg(not(platform = "virt"))]
+    #[cfg(not(any(platform = "virt", platform = "raspi4b")))]
     {
         0
     }
