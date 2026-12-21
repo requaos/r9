@@ -1,0 +1,49 @@
+#!/bin/rc
+# Format a blank Fossil disk, seed the launch-base OS tree from the paqfs
+# installer medium, and run `inst` -> `r9-rebuild install --yes`.
+# usage: r9-install-root <objtype> <sysname> <domain> <device>
+
+if(! ~ $#* 4){
+	echo 'usage: r9-install-root <objtype> <sysname> <domain> <device>'
+	exit usage
+}
+obj=$1
+sysname=$2
+domain=$3
+dev=$4
+arch=aarch64
+if(~ $obj amd64) arch=x86_64
+
+fn fail {
+	echo R9-INSTALL-ROOT-FAIL $*
+	exit fail
+}
+
+if(! bind -a '#S' /dev) fail bind-S
+if(! ramfs) fail ramfs
+if(! fossilsrv --dev $dev --format --budget 64 --ctl /r9instctl --post-srv target) fail fossilsrv-format
+if(! mount -c /srv/target /n/target) fail mount-target
+
+for(d in /adm /adm/timezone /$obj /$obj/bin /bin /boot /cfg /cfg/r9 /cfg/r9/generations /dev /env /fd /lib /mnt /n /net /proc /rc /rc/bin /rc/lib /root /srv /sys /sys/log /tmp /usr /usr/glenda){
+	if(! mkdir /n/target^$d) fail mkdir-$d
+}
+
+if(! cp /$obj/init /n/target/$obj/init) fail cp-init
+for(b in rc r9-rebuild factotum bind cat echo ls test cp dd grep mkdir){
+	if(! cp /$obj/bin/$b /n/target/$obj/bin/$b) fail cp-bin-$b
+}
+
+if(! cp /rc/lib/rcmain /n/target/rc/lib/rcmain) fail cp-rcmain
+if(! cp /lib/namespace /n/target/lib/namespace) fail cp-namespace
+if(! cp /adm/timezone/local /n/target/adm/timezone/local) fail cp-timezone
+if(! cp /adm/users /n/target/adm/users) fail cp-users
+for(f in r9-bootstrap termrc cpurc){
+	if(! cp /lib/install-base/rc/bin/$f /n/target/rc/bin/$f) fail cp-rc-$f
+}
+
+if(! /bin/inst --non-interactive --stage-dir /n/target/cfg/r9 --root /n/target --fossil-root $dev --topology 2 --sysname $sysname --domain $domain --arch $arch --yes) fail inst
+
+echo snap > /tmp/install-snap
+if(! dd -if /tmp/install-snap -of /n/target/r9instctl -trunc 0 -quiet 1) fail fossil-snap
+
+echo R9-INSTALL-ROOT-OK
