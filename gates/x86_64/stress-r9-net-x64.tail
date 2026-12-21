@@ -1,0 +1,104 @@
+# gates/x86_64/stress-r9-net-x64.tail — the stress-r9-net-x64 series' tail:
+# the retired stress-r9.expect's reduced-stress legs and whole-capture
+# checks.
+
+fail_on {panic|Unhandled interrupt}
+fail_on {netstress: FAIL}
+
+set stage_timeout 600
+set stress_stage_timeout 2700
+set overall_budget 3600
+set baseline_rounds [expr {[info exists env(R9_STRESS_ROUNDS)] ? $env(R9_STRESS_ROUNDS) : 1}]
+set burst_count [expr {[info exists env(R9_STRESS_BURSTN)] ? $env(R9_STRESS_BURSTN) : 8}]
+set burst_rounds [expr {[info exists env(R9_STRESS_BURSTROUNDS)] ? $env(R9_STRESS_BURSTROUNDS) : 512}]
+set venue [expr {[info exists env(R9_STRESS_VENUE)] && $env(R9_STRESS_VENUE) ne "" ? $env(R9_STRESS_VENUE) : "tap"}]
+
+proc stress_bail {name msg} {
+	puts stderr "stress-r9-x64: $msg"
+	fail $name $msg
+}
+
+proc stress_stage {name re {tmo 0}} {
+	global expect_out deadline stage_timeout stress_stage_timeout overall_budget timeout
+	set remaining [expr {$deadline - [clock seconds]}]
+	if {$remaining <= 0} {
+		stress_bail $name "OVERALL budget (${overall_budget}s) exhausted before stage: $name — a stall is the finding; the tail names where"
+	}
+	set tm $stage_timeout
+	if {$tmo > $stage_timeout} { set tm $tmo }
+	if {$remaining < $tm} { set tm $remaining }
+	set timeout $tm
+	expect {
+		-re {panic|Unhandled interrupt} {
+			stress_bail $name "kernel panic marker on the wire — aborting"
+		}
+		-re {netstress: FAIL} {
+			stress_bail $name "the fixture printed netstress: FAIL — aborting (the failing stage is named on the wire)"
+		}
+		-re {SeaBIOS|GRUB|r9 from the Internet} {
+			stress_bail $name "GUEST RESET mid-run — the #66 signature (boot chain reappearance post-prompt, no kernel trap dump); the -D cascade file beside this capture holds the qemu exception record"
+		}
+		-re $re { puts stderr "stress-r9-x64: stage ok — $name" }
+		timeout { stress_bail $name "TIMEOUT at stage: $name (per-stage ${tm}s, overall budget ${overall_budget}s) — the tail names where the wire went quiet" }
+		eof { stress_bail $name "qemu exited (EOF) at stage: $name" }
+	}
+}
+
+proc tail_main {boot} {
+	global timeout deadline stage_timeout stress_stage_timeout overall_budget venue baseline_rounds burst_count burst_rounds
+	set timeout $stage_timeout
+	set deadline [expr {[clock seconds] + $overall_budget}]
+	match_max 262144
+
+	stress_stage prompt {% }
+	send "rc /lib/netstress.rc $venue $baseline_rounds $burst_count $burst_rounds\r"
+	stress_stage stress-static {netstress: static ok}
+	if {$venue eq "tap"} {
+		stress_stage stress-venue {netstress: venue tap}
+		stress_stage stress-arp   {netstress: arp view ok}
+	} else {
+		stress_stage stress-venue {netstress: RACE-STRESS slirp venue}
+	}
+	stress_stage burst-wait    {netstress: burst wait returned} $stress_stage_timeout
+	stress_stage stress-stats  {netstress: stats ok}
+	stress_stage stress-done   {netstress: STRESS-DONE}
+	stress_stage stress-prompt {% }
+}
+
+proc count_occurrences {haystack needle} {
+	set n 0
+	set pos 0
+	while {1} {
+		set idx [string first $needle $haystack $pos]
+		if {$idx < 0} { break }
+		incr n
+		set pos [expr {$idx + [string length $needle]}]
+	}
+	return $n
+}
+
+proc tail_capture {whole boot} {
+	global venue baseline_rounds burst_count burst_rounds
+	set done_count [count_occurrences $whole "tcpblast: done"]
+	set want_done [expr {1 + $burst_count}]
+	if {$done_count != $want_done} {
+		stress_bail whole-capture "tcpblast: done COUNT FAILED — got $done_count, want exactly $want_done (baseline 1 + burst $burst_count): short names a lost/failed blast, long names a duplicate"
+	}
+	puts stderr "stress-r9-x64: post-pass ok — tcpblast: done x $done_count (1 baseline + $burst_count burst)"
+	set fail_count [count_occurrences $whole "netstress: FAIL"]
+	if {$fail_count != 0} {
+		stress_bail whole-capture "netstress: FAIL COUNT FAILED — $fail_count occurrence(s) in the whole capture (the fast-fail arm should have caught the first; this is the whole-file backstop)"
+	}
+	puts stderr "stress-r9-x64: post-pass ok — zero netstress: FAIL occurrences"
+	if {$venue eq "tap"} {
+		if {![string match "*netstress: venue tap*" $whole]} {
+			stress_bail whole-capture "the tap venue label (netstress: venue tap...) is absent from the whole capture — the race evidence must be venue-labeled"
+		}
+	} else {
+		if {![string match "*netstress: RACE-STRESS slirp venue*" $whole]} {
+			stress_bail whole-capture "the slirp venue label (netstress: RACE-STRESS slirp venue) is absent from the whole capture — a slirp capture must carry the RACE-STRESS label, never an L2-truth claim"
+		}
+	}
+	puts stderr "stress-r9-x64: post-pass ok — venue label present ($venue)"
+	puts stderr "stress-r9-x64: ALL STAGES PASS — chain boot, netstress fixture ($venue: static + venue label + baseline $baseline_rounds + burst $burst_count x $burst_rounds, counted $want_done tcpblast: done), stats reconciliation, zero FAIL, completion"
+}

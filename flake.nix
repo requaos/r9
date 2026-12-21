@@ -2177,15 +2177,121 @@ EARLY
               '';
             }}/bin/boot-r9-net-soak-x64";
           };
+          # LB-4 Step 3: the x86_64 net stress gate on the launch base (tap/slirp venue, peer, qemu -d cascade qemuArgs).
           boot-r9-stress-x64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-stress-x64" ./nix/gates/stress-r9-net-x64.sh ''
-              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
-              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
-              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
-              export R9_NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
-              export HOST_ECHO_X64="${hostEchoX64Pkg}/bin/host-echo"
-            '' bootR9X64RuntimeInputs}/bin/boot-r9-stress-x64";
+            program = "${pkgs.writeShellApplication {
+              name = "boot-r9-stress-x64";
+              runtimeInputs = [ pkgs.bash pkgs.coreutils pkgs.gawk pkgs.gnugrep pkgs.gnused pkgs.jq pkgs.procps pkgs.iproute2 ];
+              text = ''
+                export R9_ROOT="''${R9_ROOT:-$PWD}"
+                export R9_GATE_OUT="''${R9_GATE_OUT:-$R9_ROOT/target/gates/stress-r9-net-x64}"
+                R9_FIXTURE_ROOT="''${R9_FIXTURE_ROOT:-$R9_ROOT/xtask/fixtures/root}"
+                R9_VM="${self.packages.${system}.r9-vm}/bin/r9-vm"
+                GATES="${self.outPath}/gates/nix"
+                NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+                NET_DOCTOR="${netDoctorPkg}/bin/r9-net-doctor"
+                HOST_ECHO_X64="${hostEchoX64Pkg}/bin/host-echo"
+                err() { echo "error: $*" >&2; exit 1; }
+                case "$(uname -s)" in
+                	Linux)	VENUE=linux ;;
+                	Darwin)	VENUE=darwin ;;
+                	*) err "uname $(uname -s): unsupported venue for --net (want linux|darwin)" ;;
+                esac
+                NET_FLAG=
+                for ARG in "$@"; do
+                	case "$ARG" in
+                	--net=*)
+                		[ -z "$NET_FLAG" ] || err "duplicate --net ('$ARG' after '$NET_FLAG') — one net mode per run"
+                		NET_FLAG="$ARG"
+                		;;
+                	*) err "unknown argument '$ARG' — the accepted form is --net=<mode> (usage: nix run .#boot-r9-stress-x64 -- --net=tap|--net=slirp)" ;;
+                	esac
+                done
+                if [ -n "$NET_FLAG" ]; then
+                	NET_MODE="''${NET_FLAG#--net=}"
+                else
+                	NET_MODE="''${R9_NET:-tap}"
+                fi
+                case "$NET_MODE" in
+                	tap)
+                		[ "$VENUE" = linux ] || err "--net=tap on $VENUE: cross-venue (tap is the linux leg; $VENUE's valid net modes: slirp vmnet)"
+                		;;
+                	slirp) ;;
+                	vmnet) err "--net=vmnet: darwin's manual leg is not a stress venue (want tap|slirp)" ;;
+                	*) err "--net/R9_NET=$NET_MODE: want tap|slirp (tap is the preferred stress venue, doctor-gated; slirp is the RACE-STRESS-labeled fallback)" ;;
+                esac
+                echo "== fixture root:   $R9_FIXTURE_ROOT"
+                echo "== r9 root:        $R9_ROOT"
+                echo "== gate output:    $R9_GATE_OUT"
+                echo "   netdev emitter: $NETDEV_EMITTER"
+                echo "   net doctor:    $NET_DOCTOR"
+                echo "   host peer:     $HOST_ECHO_X64"
+                echo "   shape:         q35 accel=''${R9_ACCEL:-tcg} cpu=''${R9_CPU:-} net=$NET_MODE (slirp runs carry the RACE-STRESS label on the wire)"
+                mkdir -p "$R9_GATE_OUT"
+                EVIDD=$(mktemp -d "$R9_GATE_OUT/evidence.XXXXXX")
+                R9_RUN_TAG="r9x64stress-$$-$(date +%s)"
+                QEMU_DBG="$EVIDD/qemu-int-$R9_RUN_TAG.log"
+                PEER_PID=
+                cleanup() {
+                	status=$?
+                	if [ -n "''${PEER_PID:-}" ]; then
+                		kill "$PEER_PID" 2>/dev/null || true
+                	fi
+                	echo "== stress evidence scratch retained: $EVIDD (qemu -d cascade: qemu-int-*.log$( [ "$NET_MODE" = tap ] && echo ' + netstress.pcap' ) + hostecho.log)"
+                	exit "$status"
+                }
+                trap cleanup EXIT
+                if [ "$NET_MODE" = tap ]; then
+                	DOCTOR_RC=0
+                	DOCTOR_OUT=$(HARVEY="$R9_FIXTURE_ROOT" "$NET_DOCTOR" --mode tap) || DOCTOR_RC=$?
+                	printf '%s\n' "$DOCTOR_OUT"
+                	if [ "$DOCTOR_RC" -ne 0 ]; then
+                		err "tap prereqs unmet — the doctor's findings + per-issue remediation blocks are above; remediate and rerun, or use --net=slirp (the RACE-STRESS-labeled fallback — race evidence only, never L2 truth); no silent downgrade, ever"
+                	fi
+                	echo "== doctor preflight PASS (tap mode — the preferred stress venue, #66's own)"
+                fi
+                SEAM_PATH="''${HARVEY_NETADDR_SEAM:-$R9_FIXTURE_ROOT/build/x86_64/root-tree/lib/netaddr.rc}"
+                [ -f "$SEAM_PATH" ] || err "the netaddr seam is missing: $SEAM_PATH — set HARVEY_NETADDR_SEAM or keep the committed fixture root"
+                eval "$(grep -E '^(tap_gwv4|blastport)=' "$SEAM_PATH" || true)"
+                [ -n "''${tap_gwv4:-}" ] || err "seam $SEAM_PATH: no tap_gwv4 key (the tap leg expected)"
+                [ -n "''${blastport:-}" ] || err "seam $SEAM_PATH: no blastport key"
+                TAP_GWV4=$tap_gwv4
+                BLASTPORT=$blastport
+                if [ "$NET_MODE" = tap ]; then PEER_ADDR=$TAP_GWV4; else PEER_ADDR=127.0.0.1; fi
+                echo "== seam: tap_gwv4=$TAP_GWV4 blastport=$BLASTPORT ($SEAM_PATH); peer binds $PEER_ADDR (venue $NET_MODE)"
+                if [ "$NET_MODE" = tap ]; then
+                	NETDEV_ARGV=$("$NETDEV_EMITTER" --mode tap --pcap "$EVIDD/netstress.pcap") \
+                		|| err "the netdev emitter failed for mode tap (its diagnostics are above; the argv comes only from the pinned r9 TOML — D-05)"
+                	echo "== pcap capture: $EVIDD/netstress.pcap"
+                else
+                	NETDEV_ARGV=$("$NETDEV_EMITTER" --mode slirp) \
+                		|| err "the netdev emitter failed for mode slirp (its diagnostics are above)"
+                fi
+                [ -n "$NETDEV_ARGV" ] || err "the netdev emitter printed no netdev argv for mode $NET_MODE"
+                echo "== netdev argv (emitter, $NET_MODE): $NETDEV_ARGV"
+                "$HOST_ECHO_X64" "$PEER_ADDR" "$BLASTPORT" >"$EVIDD/hostecho.log" 2>&1 &
+                PEER_PID=$!
+                PEER_WAIT=0
+                while ! grep -q 'hostecho: listening' "$EVIDD/hostecho.log" 2>/dev/null; do
+                	if ! kill -0 "$PEER_PID" 2>/dev/null; then
+                		err "the host echo peer exited early — its log: $EVIDD/hostecho.log (bind/listen failure at $PEER_ADDR:$BLASTPORT?)"
+                	fi
+                	PEER_WAIT=$((PEER_WAIT + 1))
+                	[ "$PEER_WAIT" -gt 100 ] && err "the host echo peer did not announce listening within ~10s — log: $EVIDD/hostecho.log"
+                	sleep 0.1
+                done
+                echo "== host echo peer up: pid $PEER_PID at $PEER_ADDR:$BLASTPORT (dies with this gate)"
+                export R9_STRESS_VENUE="$NET_MODE"
+                QEMU_EXTRA="-d int,guest_errors -D $QEMU_DBG"
+                if [ -n "''${R9_QEMU_APPEND:-}" ]; then QEMU_EXTRA="$QEMU_EXTRA $R9_QEMU_APPEND"; fi
+                QARGS=$(jq -nc --arg s "$NETDEV_ARGV $QEMU_EXTRA" '$s | split(" ") | map(select(length > 0))')
+                if ! "$R9_VM" --set "venue.qemuArgs=$QARGS" "$GATES/stress-r9-net-x64.nix"; then
+                	err "stress gate FAILED (capture: $R9_GATE_OUT/stress-r9-net-x64-boot1.log, qemu cascade: $QEMU_DBG, peer log: $EVIDD/hostecho.log)"
+                fi
+                echo "== stress gate PASS — capture retained at $R9_GATE_OUT/stress-r9-net-x64-boot1.log; cascade + peer log at $EVIDD"
+              '';
+            }}/bin/boot-r9-stress-x64";
           };
         }
         # 01-31 (D-07/D-09/HARN-08): the last two moved x86_64 composed
