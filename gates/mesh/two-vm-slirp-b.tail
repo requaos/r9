@@ -1,0 +1,14 @@
+# gates/mesh/two-vm-slirp-b.tail — Node B client for the unprivileged
+# slirp+hostfwd two-guest mesh gate (aarch64 and x86_64).
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+
+proc tail_main {boot} {
+    global env
+    set target [expr {[info exists env(R9_MOUNT)] ? $env(R9_MOUNT) : "/mnt"}]
+    fresh_prompt prompt
+    send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
+    mesh_stage B net-prompt {\n% }
+    send "echo mount 10.0.2.2 $env(R9_MESH_PORT) $target>'#m/ctl';$env(R9_BIN)\r"
+    mesh_stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+}

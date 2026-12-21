@@ -1,0 +1,90 @@
+# gates/mesh/discovery-b.tail — Node B discovery client tail for the two-guest
+# mesh discovery, lifecycle and roaming gate over nix/launch/prelude.expect.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+
+proc tail_main {boot} {
+    global env log_pos
+    set anode $env(R9_A_NODE)
+    set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
+    set bip [expr {[info exists env(R9_B_IP)] ? $env(R9_B_IP) : "169.254.9.2"}]
+    start_progress B "$env(R9_B_LOG).stages"
+
+    fresh_prompt prompt
+    puts stderr "B: ok prompt"
+    send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
+    mesh_stage B ramfs-start {\nRAMFS-STARTED\r}
+    mesh_stage B ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage B ramfs-mounted {\nramfs-ok\r}
+    mesh_stage B probe-prompt {\n% }
+    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    mesh_stage B factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+    mesh_stage B factotum {\nF-OK\r}
+    mesh_stage B rpc-prompt {\n% }
+    load_feed B $env(R9_B_FEED) B
+    send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
+    mesh_stage B cd {\nCD-OK\r}
+    send "mkdir /tmp/srv && bind -c /tmp/srv /srv && bind -a '#s' /srv && echo SRV-OK\r"
+    mesh_stage B srv {\nSRV-OK\r}
+    send "mkdir /tmp/n && mkdir /tmp/n/dom && bind -c /tmp/n /n && mkdir /n/remote && echo N-OK\r"
+    mesh_stage B n {\nN-OK\r}
+    send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
+    mesh_stage B net {\nNET-OK\r}
+    send "cat /net/ether0/ifstats\r"
+    mesh_stage B ifstats {link: 1}
+    mesh_stage B ifstats-prompt {\n% }
+    wait_file $env(R9_A_READY)
+    send "echo mount $aip 564 factotum factotum/rpc mesh $anode /n/remote >'#m/ctl' && echo MOUNT-OK\r"
+    mesh_stage B mount {\nMOUNT-OK\r}
+    mesh_stage B mounted {\n% }
+    send "cat /n/remote/lib/namespace >/dev/null && echo M-OK\r"
+    mesh_stage B mok {\nM-OK\r}
+
+    send "discover -d mesh -m 1 -g 0x4 & echo D-OK\r"
+    mesh_stage B dok {\nD-OK\r}
+    wait_marker $env(R9_B_LOG) {discover: joined 239\.9\.9\.9 on } B joined
+    exec touch $env(R9_PHASE_MOUNTED)
+
+    wait_marker $env(R9_B_LOG) "discover: srv ${anode}_gpu_compute fd=" B srv
+    wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute healthy" B status1
+    wait_marker $env(R9_B_LOG) "discover: health replica=1 up" B health1
+    wait_marker $env(R9_B_LOG) "discover: healthy node=$anode srv=${anode}_gpu_compute project=/n/dom/mesh/services/gpu/compute/$anode" B healthy
+    exec touch $env(R9_PHASE_STOP1)
+
+    wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute unhealthy" B unhealthy
+    wait_marker $env(R9_B_LOG) "discover: health replica=1 down" B health2down
+    exec touch $env(R9_PHASE_RESTART1)
+    wait_marker $env(R9_B_LOG) "discover: status ${anode}_gpu_compute healthy" B healthy2
+    wait_marker $env(R9_B_LOG) "discover: health replica=1 up" B health2up
+    exec touch $env(R9_PHASE_STOP2)
+
+    wait_marker $env(R9_B_LOG) "discover: pruned srv ${anode}_gpu_compute" B dead
+    wait_marker $env(R9_B_LOG) "discover: pruned /n/dom/mesh/services/gpu/compute/$anode" B gonedom
+    exec touch $env(R9_PHASE_RESTART2)
+
+    wait_marker $env(R9_B_LOG) "discover: healthy node=$anode" B healthy3
+    exec touch $env(R9_PHASE_ROAM)
+    wait_marker $env(R9_B_LOG) "discover: roaming node=$anode endpoint=169\\.254\\.9\\.11!564" B roaming
+    wait_marker $env(R9_B_LOG) "discover: rebound mount=1 node=$anode" B rebound
+    after 2000
+    send "cat /n/remote/lib/namespace >/dev/null && echo ROAM-OK\r"
+    wait_marker $env(R9_B_LOG) {\nROAM-OK} B roamok
+    send "test -f /srv/${anode}_gpu_compute && echo PRESENT-REV\r"
+    wait_marker $env(R9_B_LOG) {\nPRESENT-REV} B present
+
+    set crl_pos $log_pos
+    send "echo 'key proto=mesh_crl dom=mesh serials=1 floor=0' > /mnt/factotum/ctl && echo CRL-OK\r"
+    wait_marker $env(R9_B_LOG) {\nCRL-OK} B crl
+    set log_pos $crl_pos
+    wait_marker $env(R9_B_LOG) "discover: pruned srv ${anode}_gpu_compute" B revoked
+    send "if(test -f /srv/${anode}_gpu_compute) echo STILL-REV; if not echo GONE-REV\r"
+    wait_marker $env(R9_B_LOG) {\nGONE-REV} B gonerev
+
+    send "echo ALL-OK\r"
+    wait_marker $env(R9_B_LOG) {\nALL-OK} B all
+    startup_progress complete
+    after 1000
+}

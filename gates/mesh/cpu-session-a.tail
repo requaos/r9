@@ -1,0 +1,36 @@
+# gates/mesh/cpu-session-a.tail — Server half of the x86_64 cpusrv session gate
+# over nix/launch/prelude.expect.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+fail_on {cpurc: FAIL}
+
+proc tail_activation {boot} {
+    mesh_stage A ether {cpurc: ETHER-OK}
+    mesh_stage A factotum {cpurc: FACTOTUM-OK}
+    mesh_stage A cpusrv {cpurc: CPUSRV-LISTEN}
+    mesh_stage A cpurc-done {cpurc: DONE}
+}
+
+proc tail_main {boot} {
+    global env
+    fresh_prompt prompt
+    send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
+    mesh_stage A ramfs-start {\nRAMFS-STARTED\r}
+    mesh_stage A ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage A ramfs-mounted {\nramfs-ok\r}
+    mesh_stage A probe-prompt {\n% }
+    load_feed A $env(R9_A_FEED) A
+    exec touch $env(R9_READY)
+    puts stderr "A: cpusrv serving with the mesh server identity loaded"
+    drain_until_stop 2
+}
+
+proc tail_capture {whole boot} {
+    if {[string first "devenv: bootconf" $whole] < 0
+        || [string first "init=/rc/bin/r9-bootstrap -c" $whole] < 0} {
+        puts stderr "A: bootconf seed line missing init=/rc/bin/r9-bootstrap -c"
+        exit 1
+    }
+}

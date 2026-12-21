@@ -1,0 +1,14 @@
+# gates/mesh/two-vm-slirp-a.tail — Node A exporter for the unprivileged
+# slirp+hostfwd two-guest mesh gate (aarch64 and x86_64).
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+
+proc tail_main {boot} {
+    global env
+    fresh_prompt prompt
+    send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0;echo export 564>'#m/ctl'\r"
+    mesh_stage A announce {mesh: announce ok}
+    after 1500
+    exec touch $env(R9_READY)
+    drain_until_stop 1
+}

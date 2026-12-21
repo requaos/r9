@@ -1,0 +1,31 @@
+# gates/mesh/cpu-session-b.tail — Client half of the x86_64 cpusrv session gate
+# over nix/launch/prelude.expect.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+
+proc tail_main {boot} {
+    global env
+    fresh_prompt prompt
+    send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
+    mesh_stage B ramfs-start {\nRAMFS-STARTED\r}
+    mesh_stage B ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage B ramfs-mounted {\nramfs-ok\r}
+    mesh_stage B probe-prompt {\n% }
+    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    after 2000
+    send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
+    mesh_stage B factotum {\nF-OK\r}
+    mesh_stage B rpc-prompt {\n% }
+    load_feed B $env(R9_B_FEED) B
+    send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $env(R9_B_IP) 255.255.255.0;echo NET-OK\r"
+    mesh_stage B net {\nNET-OK\r}
+    mesh_stage B net-prompt {\n% }
+    send "$env(R9_CPU_CMD)\r"
+    mesh_stage B session {\nCPU-SESSION-ok}
+    mesh_stage B session-prompt {\n% }
+    send "exit\r"
+    after 1000
+    puts stderr "B: remote command ran over the cpusrv noise_ik session"
+}

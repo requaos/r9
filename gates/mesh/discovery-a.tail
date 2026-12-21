@@ -1,0 +1,64 @@
+# gates/mesh/discovery-a.tail — Node A exporter + beacon tail for the two-guest
+# mesh discovery, lifecycle and roaming gate over nix/launch/prelude.expect.
+source [file join [file dirname [info script]] l2-common.tcl]
+fail_on {panic}
+fail_on {uart16550: WARNING: RX byte loss}
+
+proc beacon_start {} {
+    send "beacon -r gpu:compute -p 564 -g 0x4 -s 1 -d mesh &\r"
+    mesh_stage A emitting {beacon: emitted nonce=}
+}
+
+proc beacon_stop {} {
+    send "echo kill > /proc/\$apid/note && echo STOP-OK\r"
+    mesh_stage A stopped {\nSTOP-OK\r}
+}
+
+proc tail_main {boot} {
+    global env
+    set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
+    set roam_ip [expr {[info exists env(R9_ROAM_IP)] ? $env(R9_ROAM_IP) : "169.254.9.11"}]
+    start_progress A "$env(R9_A_LOG).stages"
+
+    fresh_prompt prompt
+    puts stderr "A: ok prompt"
+    send "$env(R9_RAMFS) && echo RAMFS-STARTED\r"
+    mesh_stage A ramfs-start {\nRAMFS-STARTED\r}
+    mesh_stage A ramfs-prompt {\n% }
+    send "echo ramfs-ok >/tmp/ramfs.probe; cat /tmp/ramfs.probe\r"
+    mesh_stage A ramfs-mounted {\nramfs-ok\r}
+    mesh_stage A probe-prompt {\n% }
+    send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
+    mesh_stage A factotum-prompt {\n% }
+    send "ls /mnt/factotum/rpc >/dev/null && echo F-OK\r"
+    mesh_stage A factotum {\nF-OK\r}
+    mesh_stage A rpc-prompt {\n% }
+    load_feed A $env(R9_A_FEED) A
+    send "cd /mnt; echo -n 10 > /env/meshscale; echo CD-OK\r"
+    mesh_stage A cd {\nCD-OK\r}
+    send "bind -a '#l' /net; bind -a '#I' /net; $env(R9_IPCONFIG) ether /net/ether0 add $aip 255.255.0.0; cat /net/ipselftab; echo NET-OK\r"
+    mesh_stage A net {\nNET-OK\r}
+
+    send "echo export 564 factotum factotum/rpc mesh>'#m/ctl' &\r"
+    mesh_stage A announce {mesh: announce ok}
+    exec touch $env(R9_A_READY)
+
+    if {![wait_file $env(R9_PHASE_MOUNTED)]} { return }
+    beacon_start
+    if {![wait_file $env(R9_PHASE_STOP1)]} { return }
+    beacon_stop
+    if {![wait_file $env(R9_PHASE_RESTART1)]} { return }
+    beacon_start
+    if {![wait_file $env(R9_PHASE_STOP2)]} { return }
+    beacon_stop
+    if {![wait_file $env(R9_PHASE_RESTART2)]} { return }
+    beacon_start
+    if {![wait_file $env(R9_PHASE_ROAM)]} { return }
+    beacon_stop
+    send "echo remove $aip 255.255.0.0 > /net/ipifc/0/ctl && echo REMOVED\r"
+    mesh_stage A remove {\nREMOVED\r}
+    send "echo add $roam_ip 255.255.0.0 > /net/ipifc/0/ctl && echo ADDED\r"
+    mesh_stage A add {\nADDED\r}
+    beacon_start
+    drain_until_stop 1
+}
