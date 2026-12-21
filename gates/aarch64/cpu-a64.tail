@@ -2,10 +2,13 @@
 #
 # The prelude does the boot stages (banner, fossil root, version, the
 # activation's ready line).  The retired cpu fixture cpurc is staged at
-# /rc/bin/cpurc-fixture and run as the node's post-boot hook, so its seven
-# markers arrive in emission order before ready; tail_activation stages
-# them, then tail_main takes init's own rc round after the launch-base
-# cpurc returns.  tail_capture is the retired driver's whole-capture
+# /rc/bin/cpurc-fixture and run as the node's post-boot hook (after a
+# private namespace copy binds /dev/time over /lib/namespace so its stat
+# probes see the kernel's wstat/remove refusals, not the writable Fossil
+# root), so its seven markers arrive in emission order before ready;
+# tail_activation stages them, then tail_main takes init's own rc round
+# after the launch-base cpurc returns.  tail_capture is the retired driver's
+# whole-capture
 # post-passes: zero cpurc: FAIL, zero panic, the re-keyed bootconf line
 # (the launch base's bootstrap boot string) present and between the banner
 # and the Fossil root mount, each of the seven markers exactly once, no

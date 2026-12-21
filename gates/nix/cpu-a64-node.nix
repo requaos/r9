@@ -4,7 +4,12 @@
 # slot 3), cpu service so init runs /rc/bin/cpurc and then its own rc.  The
 # launch base's cpurc runs the activation; the retired fixture cpurc is
 # staged at /rc/bin/cpurc-fixture (venue.extraFiles) and invoked verbatim as
-# a post-boot hook, keeping its seven markers in the guest.
+# a post-boot hook, keeping its seven markers in the guest.  Its stat leg
+# expects the kernel's wstat/remove refusals on /lib/namespace (the old
+# devroot root was read-only; the Fossil root is writable), so the hook
+# first takes a private namespace copy and binds the kernel pseudo-file
+# /dev/time over /lib/namespace: DEV_CONS refuses wstat and remove with the
+# same namec errors as devroot, and OREAD returns bytes for the read leg.
 { ... }:
 {
   system.arch = "aarch64";
@@ -26,7 +31,11 @@
     budgetMiB = 128;
   };
   boot.initrd.packages = [ "boot" ];
-  boot.postBootCommands = [ "/bin/rc -c /rc/bin/cpurc-fixture" ];
+  boot.postBootCommands = [
+    "rfork n"
+    "/bin/bind /dev/time /lib/namespace"
+    "/bin/rc -c /rc/bin/cpurc-fixture"
+  ];
 
   services.crlsync.enable = false;
   mesh.discover.enable = false;
