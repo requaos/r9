@@ -13,6 +13,8 @@ pub const RC_CFG_SIZE: usize = 0x1000;
 
 // RC registers.
 pub const PCIE_MISC_MISC_CTRL: usize = 0x4008;
+pub const MISC_CTRL_PCIE_RCB_64B_MODE: u32 = 1 << 7;
+pub const MISC_CTRL_PCIE_RCB_MPS_MODE: u32 = 1 << 10;
 pub const MISC_CTRL_SCB_ACCESS_EN: u32 = 1 << 12;
 pub const MISC_CTRL_CFG_READ_UR_MODE: u32 = 1 << 13;
 pub const MISC_CTRL_MAX_BURST_SIZE_MASK: u32 = 0x3 << 20;
@@ -39,7 +41,7 @@ pub const PCIE_MISC_UBUS_BAR2_CONFIG_REMAP: usize = 0x40B4;
 pub const UBUS_BAR2_ACCESS_EN: u32 = 1 << 0;
 pub const RC_BAR_CONFIG_SIZE_MASK: u32 = 0x1F;
 pub const RC_BAR_MIN_SIZE: u64 = 4 * 1024;
-pub const RC_BAR_MAX_SIZE: u64 = 1u64 << 41;
+pub const RC_BAR_MAX_SIZE: u64 = 1u64 << 36;
 
 pub const INBOUND_DMA_BASE: u64 = 0;
 pub const INBOUND_DMA_SIZE: u64 = 0xC000_0000;
@@ -98,20 +100,22 @@ pub const VL805_CLASS_CODE: u32 = 0x0C_03_30;
 pub const VL805_BUS: u8 = 1;
 pub const VL805_BAR0_BASE: u64 = 0xF800_0000;
 
-/// Non-linear inbound BAR size encoding (4 KiB..64 MiB, 128 MiB..2 TiB).
+/// Non-linear inbound BAR size encoding (matches Linux `brcm_pcie_encode_ibar_size`):
+/// - 4 KiB..32 KiB (`log2` 12..=15) -> `0x1C..=0x1F`
+/// - 64 KiB..64 GiB (`log2` 16..=36) -> `log2 - 15` (`0x01..=0x15`)
 /// Non-powers-of-two round up; sizes below 4 KiB round up to 4 KiB.
 pub fn rc_bar_size(bytes: u64) -> Result<u32> {
     if bytes == 0 {
         return Err("bcm2711-pcie: zero BAR size");
     }
     if bytes > RC_BAR_MAX_SIZE {
-        return Err("bcm2711-pcie: BAR size exceeds 2 TiB");
+        return Err("bcm2711-pcie: BAR size exceeds 64 GiB");
     }
     if bytes <= RC_BAR_MIN_SIZE {
-        return Ok(0x11);
+        return Ok(0x1C);
     }
     let exp = 64 - (bytes - 1).leading_zeros();
-    if exp <= 26 { Ok(0x11 + (exp - 12)) } else { Ok(0x01 + (exp - 27)) }
+    if exp <= 15 { Ok(0x1C + (exp - 12)) } else { Ok(exp - 15) }
 }
 
 /// Alias for [`rc_bar_size`].
@@ -188,6 +192,16 @@ impl<'a, M: Mmio32 + ?Sized> Bcm2711Pcie<'a, M> {
         self.regs.write32(PCIE_RGR1_SW_INIT_1, v | SW_INIT_1_RESET_MASK);
     }
 
+    pub fn deassert_bridge_reset(&self) {
+        let v = self.regs.read32(PCIE_RGR1_SW_INIT_1);
+        self.regs.write32(PCIE_RGR1_SW_INIT_1, v & !SW_INIT_1_INIT);
+    }
+
+    pub fn deassert_perst(&self) {
+        let v = self.regs.read32(PCIE_RGR1_SW_INIT_1);
+        self.regs.write32(PCIE_RGR1_SW_INIT_1, v & !SW_INIT_1_PERST);
+    }
+
     pub fn deassert_reset(&self) {
         let v = self.regs.read32(PCIE_RGR1_SW_INIT_1);
         self.regs.write32(PCIE_RGR1_SW_INIT_1, v & !SW_INIT_1_RESET_MASK);
@@ -196,6 +210,8 @@ impl<'a, M: Mmio32 + ?Sized> Bcm2711Pcie<'a, M> {
     pub fn configure_misc(&self) {
         let v = self.regs.read32(PCIE_MISC_MISC_CTRL);
         let v = (v & !(MISC_CTRL_SCB0_SIZE_MASK | MISC_CTRL_MAX_BURST_SIZE_MASK))
+            | MISC_CTRL_PCIE_RCB_64B_MODE
+            | MISC_CTRL_PCIE_RCB_MPS_MODE
             | MISC_CTRL_SCB_ACCESS_EN
             | MISC_CTRL_CFG_READ_UR_MODE
             | MISC_CTRL_MAX_BURST_SIZE_128
@@ -206,8 +222,11 @@ impl<'a, M: Mmio32 + ?Sized> Bcm2711Pcie<'a, M> {
     pub fn program_inbound_window(&self, base: u64, size: u64) -> Result<()> {
         let code = rc_bar_size(size)?;
         let lo = ((base as u32) & !RC_BAR_CONFIG_SIZE_MASK) | code;
+        // Disable unused inbound BAR1 and BAR3 so only BAR2 maps DMA.
+        self.regs.write32(PCIE_MISC_RC_BAR1_CONFIG_LO, 0);
         self.regs.write32(PCIE_MISC_RC_BAR2_CONFIG_LO, lo);
         self.regs.write32(PCIE_MISC_RC_BAR2_CONFIG_HI, (base >> 32) as u32);
+        self.regs.write32(PCIE_MISC_RC_BAR3_CONFIG_LO, 0);
         // Enable UBUS inbound DMA translation on BCM2711.
         self.regs.write32(PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN);
         Ok(())

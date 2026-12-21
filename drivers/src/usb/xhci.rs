@@ -1259,7 +1259,8 @@ impl<'a, R: XhciRegs, D: XhciDma> Xhci<'a, R, D> {
         if slot_id == 0 || slot_id > limit {
             return Err("xhci: invalid slot id");
         }
-        Ok(self.caps.doorbell_base() + 4 * (slot_id as usize + 1))
+        // xHCI §5.6: DB0 = Host Controller, DBn = Device Slot n (1..=MaxSlots).
+        Ok(self.caps.doorbell_base() + 4 * (slot_id as usize))
     }
 
     pub fn ring_host_doorbell(&mut self) {

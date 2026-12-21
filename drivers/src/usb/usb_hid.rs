@@ -10,10 +10,11 @@ use port::Result;
 use crate::xhci::{
     AddressDeviceCommandTrb, BootKeyboard, COMPLETION_SHORT_PACKET, COMPLETION_SUCCESS,
     CommandCompletionEventTrb, ConfigDescriptor, ConfigureEndpointCommandTrb, DataStageTrb,
-    Descriptor, DeviceDescriptor, DmaBuf, EnableSlotCommandTrb, EndpointTransferType, EventRing,
-    HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, InitConfig, InterfaceDescriptor,
-    NormalTrb, PORTSC_CCS, PortSpeed, SetupDataStage, SetupStageTrb, StatusStageTrb, Trb, TrbFlags,
-    TrbRing, USB_DESC_CONFIGURATION, USB_DESC_DEVICE, Xhci, XhciDma, XhciRegs, walk_descriptors,
+    Descriptor, DeviceDescriptor, DmaBuf, EnableSlotCommandTrb, EndpointTransferType,
+    EvaluateContextCommandTrb, EventRing, HID_MOUSE_BTN_LEFT, HID_MOUSE_BTN_MIDDLE,
+    HID_MOUSE_BTN_RIGHT, InitConfig, InterfaceDescriptor, NormalTrb, PORTSC_CCS, PORTSC_PED,
+    PortSpeed, SetupDataStage, SetupStageTrb, StatusStageTrb, Trb, TrbFlags, TrbRing,
+    USB_DESC_CONFIGURATION, USB_DESC_DEVICE, Xhci, XhciDma, XhciRegs, walk_descriptors,
 };
 
 pub const USB_CLASS_HID: u8 = 0x03;
@@ -529,7 +530,76 @@ pub fn write_address_device_context(
     dma.write32(ctx_id, ep0_off + 16, 8); // Average TRB length = 8
 }
 
+/// Populate an xHCI Input Context buffer for `EvaluateContext` updating EP0 MaxPacketSize.
+pub fn write_evaluate_ep0_mps_context(
+    dma: &mut impl XhciDma,
+    ctx_id: usize,
+    ctx_size: usize,
+    ep0_mps: u16,
+) {
+    for w in 0..(ctx_size * 3 / 4) {
+        dma.write32(ctx_id, w * 4, 0);
+    }
+    // Input Control Context: Evaluate EP0 only (bit 1).
+    dma.write32(ctx_id, 4, 1u32 << 1);
+    let ep0_off = ctx_size * 2;
+    let ep1 = (3u32 << 1) | (4u32 << 3) | (u32::from(ep0_mps) << 16);
+    dma.write32(ctx_id, ep0_off + 4, ep1);
+    dma.write32(ctx_id, ep0_off + 16, 8);
+}
+
+/// Populate an xHCI Input Context buffer for `ConfigureEndpoint` marking a USB Hub slot.
+/// Per xHCI §4.6.6, A1 (EP0) is always 0 for `ConfigureEndpoint`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_configure_hub_context(
+    dma: &mut impl XhciDma,
+    ctx_id: usize,
+    ctx_size: usize,
+    route: UsbRoute,
+    hub_ports: u8,
+    ttt: u8,
+    int_ep: Option<(u8, u64, u16, u8)>,
+) {
+    let ctx_entries = int_ep.map_or(1, |(dci, _, _, _)| dci.max(1));
+    let total_ctxs = usize::from(ctx_entries) + 2;
+    for w in 0..(ctx_size * total_ctxs / 4) {
+        dma.write32(ctx_id, w * 4, 0);
+    }
+    let mut add_flags = 1u32 << 0; // Slot Context (A1/EP0 stays 0)
+    if let Some((dci, _, _, _)) = int_ep {
+        add_flags |= 1u32 << dci;
+    }
+    dma.write32(ctx_id, 4, add_flags);
+
+    let slot_off = ctx_size;
+    let sc0 = (u32::from(ctx_entries) << 27)
+        | (1u32 << 26) // Hub flag
+        | ((u32::from(route.speed.code()) & 0xF) << 20)
+        | (route.route_string() & 0xF_FFFF);
+    let sc1 = (u32::from(hub_ports) << 24) | (u32::from(route.root_port) << 16);
+    let sc2 = if matches!(route.speed, PortSpeed::High) {
+        (u32::from(ttt) & 0x3) << 16
+    } else {
+        0
+    };
+    dma.write32(ctx_id, slot_off, sc0);
+    dma.write32(ctx_id, slot_off + 4, sc1);
+    dma.write32(ctx_id, slot_off + 8, sc2);
+
+    if let Some((dci, ring_phys, mps, interval)) = int_ep {
+        let ep_off = ctx_size * (usize::from(dci) + 1);
+        let ep0 = u32::from(xhci_interrupt_interval(route.speed, interval)) << 16;
+        let ep1 = (3u32 << 1) | (7u32 << 3) | (u32::from(mps) << 16);
+        let ep4 = u32::from(mps) | (u32::from(mps) << 16);
+        dma.write32(ctx_id, ep_off, ep0);
+        dma.write32(ctx_id, ep_off + 4, ep1);
+        dma.write64(ctx_id, ep_off + 8, (ring_phys & !0xF) | 1);
+        dma.write32(ctx_id, ep_off + 16, ep4);
+    }
+}
+
 /// Populate an xHCI Input Context buffer for `ConfigureEndpoint` adding an Interrupt-IN endpoint.
+#[allow(clippy::too_many_arguments)]
 pub fn write_configure_int_in_context(
     dma: &mut impl XhciDma,
     ctx_id: usize,
@@ -540,6 +610,24 @@ pub fn write_configure_int_in_context(
     mps: u16,
     interval: u8,
 ) {
+    write_configure_int_in_context_entries(
+        dma, ctx_id, ctx_size, route, dci, dci, ring_phys, mps, interval,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_configure_int_in_context_entries(
+    dma: &mut impl XhciDma,
+    ctx_id: usize,
+    ctx_size: usize,
+    route: UsbRoute,
+    dci: u8,
+    context_entries: u8,
+    ring_phys: u64,
+    mps: u16,
+    interval: u8,
+) {
+    let entries = context_entries.max(dci);
     let total_ctxs = usize::from(dci) + 2;
     for w in 0..(ctx_size * total_ctxs / 4) {
         dma.write32(ctx_id, w * 4, 0);
@@ -547,9 +635,9 @@ pub fn write_configure_int_in_context(
     // Input Control Context: Add Slot (bit 0) + target DCI.
     dma.write32(ctx_id, 4, (1u32 << 0) | (1u32 << dci));
 
-    // Slot Context (index 1): Context Entries = max(1, dci).
+    // Slot Context (index 1): Context Entries = max(previous, dci).
     let slot_off = ctx_size;
-    let sc0 = (u32::from(dci) << 27)
+    let sc0 = (u32::from(entries) << 27)
         | ((u32::from(route.speed.code()) & 0xF) << 20)
         | (route.route_string() & 0xF_FFFF);
     let sc1 = u32::from(route.root_port) << 16;
@@ -589,6 +677,17 @@ struct ActiveHidEndpoint {
     kbd: BootKeyboard,
 }
 
+fn noop_delay(_us: u32) {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidEnumStats {
+    pub root_connected: usize,
+    pub hubs_found: usize,
+    pub devices_probed: usize,
+    pub endpoints: usize,
+    pub last_err: Option<&'static str>,
+}
+
 /// High-level xHCI USB HID host supporting direct and hub-attached keyboards,
 /// mice, and Logitech K400+ Unifying receivers (`046d:c52b`).
 pub struct XhciHidHost<'a, R: XhciRegs, D: XhciDma> {
@@ -597,6 +696,8 @@ pub struct XhciHidHost<'a, R: XhciRegs, D: XhciDma> {
     event_ring: EventRing,
     dcbaa: DmaBuf,
     ctx_size: usize,
+    delay_us: fn(u32),
+    enum_stats: HidEnumStats,
     endpoints: Vec<ActiveHidEndpoint>,
     kbd_bytes: VecDeque<u8>,
     media_events: VecDeque<MediaKey>,
@@ -615,11 +716,21 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             event_ring: info.event_ring,
             dcbaa: info.dcbaa,
             ctx_size,
+            delay_us: noop_delay,
+            enum_stats: HidEnumStats::default(),
             endpoints: Vec::new(),
             kbd_bytes: VecDeque::new(),
             media_events: VecDeque::new(),
             cursor: CursorState::default(),
         })
+    }
+
+    pub fn set_delay_us(&mut self, delay_us: fn(u32)) {
+        self.delay_us = delay_us;
+    }
+
+    pub fn enum_stats(&self) -> HidEnumStats {
+        self.enum_stats
     }
 
     pub fn active_endpoint_count(&self) -> usize {
@@ -651,16 +762,34 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
     /// Scan all root ports, enumerate connected USB hubs (1 level deep, as on
     /// Pi 4B's VL805 internal VLI hub), and bind all HID Keyboard/Mouse endpoints.
     pub fn enumerate_hid_devices(&mut self) -> usize {
+        self.enum_stats = HidEnumStats::default();
         let max_ports = self.xhci.caps().max_ports;
         for port in 1..=max_ports {
             let Ok(portsc) = self.xhci.read_portsc(port) else { continue };
             if portsc & PORTSC_CCS == 0 {
                 continue;
             }
-            let Ok(post) = self.xhci.port_enable(port) else { continue };
+            self.enum_stats.root_connected += 1;
+            let post = if portsc & PORTSC_PED != 0 {
+                portsc
+            } else {
+                match self.xhci.port_enable(port) {
+                    Ok(p) => {
+                        (self.delay_us)(10_000);
+                        p
+                    }
+                    Err(e) => {
+                        self.enum_stats.last_err = Some(e);
+                        continue;
+                    }
+                }
+            };
             let speed = PortSpeed::from_portsc(post);
-            let _ = self.probe_device(UsbRoute::root(port, speed), true);
+            if let Err(e) = self.probe_device(UsbRoute::root(port, speed), true) {
+                self.enum_stats.last_err = Some(e);
+            }
         }
+        self.enum_stats.endpoints = self.endpoints.len();
         self.endpoints.len()
     }
 
@@ -787,7 +916,42 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             flags: TrbFlags::NONE.with_slot(slot_id),
         }))?;
 
-        let ctrl_buf = self.xhci.dma_mut().alloc(256, 64)?;
+        let ctrl_buf = self.xhci.dma_mut().alloc(512, 64)?;
+        // Per xHCI §4.3: fetch the first 8 bytes of Device Descriptor first so
+        // Full-Speed devices with bMaxPacketSize0 < 64 get EP0 updated via
+        // EvaluateContext before larger descriptors are requested.
+        let init_mps0 = route.ep0_max_packet_size();
+        let get_dev8 = Self::make_setup(
+            0x80,
+            USB_REQ_GET_DESCRIPTOR,
+            u16::from(USB_DESC_DEVICE) << 8,
+            0,
+            8,
+            SetupDataStage::In,
+        );
+        self.control_transfer(slot_id, &mut ep0_ring, get_dev8, Some(&ctrl_buf), true)?;
+        self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, 8);
+        let mut dev8 = [0u8; 8];
+        self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut dev8);
+        let actual_mps0 = if matches!(route.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
+            1u16.checked_shl(u32::from(dev8[7])).unwrap_or(512).max(512)
+        } else {
+            u16::from(dev8[7]).max(8)
+        };
+        if actual_mps0 != init_mps0 {
+            write_evaluate_ep0_mps_context(
+                self.xhci.dma_mut(),
+                input_ctx.id,
+                self.ctx_size,
+                actual_mps0,
+            );
+            self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
+            let _ = self.run_command(Trb::EvaluateContextCommand(EvaluateContextCommandTrb {
+                input_context: input_ctx.phys,
+                flags: TrbFlags::NONE.with_slot(slot_id),
+            }));
+        }
+
         let get_dev = Self::make_setup(
             0x80,
             USB_REQ_GET_DESCRIPTOR,
@@ -801,6 +965,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         let mut raw_dev = [0u8; 18];
         self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut raw_dev);
         let dev_desc = DeviceDescriptor::parse(&raw_dev)?;
+        self.enum_stats.devices_probed += 1;
 
         // Read full Configuration 0 descriptor.
         let get_cfg_hdr = Self::make_setup(
@@ -816,7 +981,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         let mut raw_cfg_hdr = [0u8; 9];
         self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut raw_cfg_hdr);
         let cfg_hdr = ConfigDescriptor::parse(&raw_cfg_hdr)?;
-        let total_len = usize::from(cfg_hdr.w_total_length).min(256);
+        let total_len = usize::from(cfg_hdr.w_total_length).min(512);
         let get_cfg_all = Self::make_setup(
             0x80,
             USB_REQ_GET_DESCRIPTOR,
@@ -842,6 +1007,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
 
         // Hub branch: enumerate 1 hop of downstream ports (VL805 internal VLI hub).
         if dev_desc.b_device_class == USB_CLASS_HUB && recurse_hub {
+            self.enum_stats.hubs_found += 1;
             let desc_type = if matches!(route.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
                 HUB_DESC_TYPE_USB3
             } else {
@@ -861,24 +1027,47 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                 let mut hub_raw = [0u8; 9];
                 self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut hub_raw);
                 let nports = hub_raw[2].min(8);
-                write_address_device_context(
+                let ttt = (hub_raw[3] >> 5) & 0x3;
+                let pwr_on_us = u32::from(hub_raw[5]).saturating_mul(2_000).saturating_add(20_000).max(100_000);
+                // Find the hub's status-change Interrupt-IN endpoint so ConfigureEndpoint
+                // has a valid endpoint context alongside Slot (with A1/EP0 = 0).
+                let mut hub_int_ep = None;
+                for item in walk_descriptors(&cfg_blob).flatten() {
+                    if let Descriptor::Endpoint(ep) = item
+                        && ep.direction_in()
+                        && ep.transfer_type() == EndpointTransferType::Interrupt
+                    {
+                        if let Ok(ring) = self.xhci.alloc_trb_ring(16) {
+                            let dci = xhci_dci_in(ep.endpoint_number());
+                            hub_int_ep = Some((
+                                dci,
+                                ring.buf.phys,
+                                ep.max_packet_size().max(1),
+                                ep.b_interval.max(1),
+                            ));
+                        }
+                        break;
+                    }
+                }
+                write_configure_hub_context(
                     self.xhci.dma_mut(),
                     input_ctx.id,
                     self.ctx_size,
                     route,
-                    ep0_ring.buf.phys,
-                    u16::from(dev_desc.b_max_packet_size0.max(8)),
-                    true,
                     nports,
+                    ttt,
+                    hub_int_ep,
                 );
                 self.xhci.dma_mut().sync_for_device(input_ctx.phys, input_ctx.len);
-                let _ = self.run_command(Trb::ConfigureEndpointCommand(
+                if let Err(e) = self.run_command(Trb::ConfigureEndpointCommand(
                     ConfigureEndpointCommandTrb {
                         input_context: input_ctx.phys,
                         deconfigure: false,
                         flags: TrbFlags::NONE.with_slot(slot_id),
                     },
-                ));
+                )) {
+                    self.enum_stats.last_err = Some(e);
+                }
 
                 for hp in 1..=nports {
                     let pwr = Self::make_setup(
@@ -891,6 +1080,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     );
                     let _ = self.control_transfer(slot_id, &mut ep0_ring, pwr, None, false);
                 }
+                (self.delay_us)(pwr_on_us);
                 for hp in 1..=nports {
                     let Some(child_speed) = self.reset_hub_port(slot_id, &mut ep0_ring, &ctrl_buf, hp)
                     else {
@@ -904,7 +1094,9 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                         0
                     };
                     let child_route = UsbRoute::behind_hub(route.root_port, hp, tt_slot, child_speed);
-                    let _ = self.probe_device(child_route, false);
+                    if let Err(e) = self.probe_device(child_route, false) {
+                        self.enum_stats.last_err = Some(e);
+                    }
                 }
             }
             return Ok(());
@@ -912,6 +1104,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
 
         // HID branch: discover Keyboard & Mouse/Trackpad interfaces (Logitech K400+ has both).
         let (_, bindings) = discover_hid_interfaces(dev_desc.id_vendor, dev_desc.id_product, &cfg_blob)?;
+        let mut max_dci = 1u8;
         for b in bindings {
             let proto = if b.use_report_protocol { HID_PROTOCOL_REPORT } else { HID_PROTOCOL_BOOT };
             let set_proto = Self::make_setup(
@@ -934,14 +1127,16 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             let _ = self.control_transfer(slot_id, &mut ep0_ring, set_idle, None, false);
 
             let dci = xhci_dci_in(b.ep_num);
+            max_dci = max_dci.max(dci);
             let ring = self.xhci.alloc_trb_ring(16)?;
             let data_buf = self.xhci.dma_mut().alloc(usize::from(b.max_packet_size).max(16), 64)?;
-            write_configure_int_in_context(
+            write_configure_int_in_context_entries(
                 self.xhci.dma_mut(),
                 input_ctx.id,
                 self.ctx_size,
                 route,
                 dci,
+                max_dci,
                 ring.buf.phys,
                 b.max_packet_size,
                 b.interval,
@@ -998,6 +1193,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             SetupDataStage::NoData,
         );
         self.control_transfer(hub_slot, ep0_ring, rst, None, false).ok()?;
+        (self.delay_us)(20_000);
         for _ in 0..64 {
             self.control_transfer(hub_slot, ep0_ring, get_st, Some(buf), true).ok()?;
             self.xhci.dma_mut().sync_for_cpu(buf.phys, 4);
@@ -1015,6 +1211,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     );
                     let _ = self.control_transfer(hub_slot, ep0_ring, clr, None, false);
                 }
+                (self.delay_us)(10_000);
                 return Some(if st & HUB_PORT_STATUS_LOW_SPEED != 0 {
                     PortSpeed::Low
                 } else if st & HUB_PORT_STATUS_HIGH_SPEED != 0 {
@@ -1023,6 +1220,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     PortSpeed::Full
                 });
             }
+            (self.delay_us)(2_000);
         }
         None
     }

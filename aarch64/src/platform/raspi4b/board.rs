@@ -1753,7 +1753,7 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
     let rc = drivers::bcm2711_pcie::Bcm2711Pcie::new(&mmio);
     rc.assert_reset();
     wait_us(1_000);
-    rc.deassert_reset();
+    rc.deassert_bridge_reset();
     wait_us(1_000);
     rc.configure_misc();
     if let Err(e) = rc.program_inbound_dma().and_then(|_| rc.program_outbound_mem()) {
@@ -1761,6 +1761,7 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
         return;
     }
     rc.set_clkreq_debug(true);
+    rc.deassert_perst();
     let mut linked = false;
     for _ in 0..250 {
         if rc.link_up() {
@@ -1802,8 +1803,14 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
                 let xdma: &'static mut PiDma = Box::leak(Box::new(PiDma::new()));
                 match XhciHidHost::init(xmmio, xdma) {
                     Ok(mut host) => {
+                        host.set_delay_us(|us| wait_us(u64::from(us)));
+                        wait_us(150_000);
                         let hid_eps = host.enumerate_hid_devices();
-                        println!("raspi4b: usb-hid active endpoints={hid_eps}");
+                        let st = host.enum_stats();
+                        println!(
+                            "raspi4b: usb-hid active endpoints={hid_eps} (root={} hubs={} devs={} err={:?})",
+                            st.root_connected, st.hubs_found, st.devices_probed, st.last_err
+                        );
                         let node = LockNode::new();
                         *LIVE_USB_HID.lock(&node) = Some(LiveUsbHid { host });
                         port::devdraw::set_mouse_poll_hook(poll_usb_hid);

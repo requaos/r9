@@ -829,9 +829,9 @@ fn doorbell_offsets_and_targets() {
     {
         let mut x = Xhci::new(&regs, &mut dma);
         assert_eq!(x.host_doorbell_off(), DB);
-        assert_eq!(x.device_doorbell_off(1).unwrap(), DB + 8);
-        assert_eq!(x.device_doorbell_off(2).unwrap(), DB + 12);
-        assert_eq!(x.device_doorbell_off(8).unwrap(), DB + 4 * 9);
+        assert_eq!(x.device_doorbell_off(1).unwrap(), DB + 4);
+        assert_eq!(x.device_doorbell_off(2).unwrap(), DB + 8);
+        assert_eq!(x.device_doorbell_off(8).unwrap(), DB + 4 * 8);
         assert_eq!(x.device_doorbell_off(0), Err("xhci: invalid slot id"));
         assert_eq!(x.device_doorbell_off(9), Err("xhci: invalid slot id"));
         log.borrow_mut().clear();
@@ -841,8 +841,8 @@ fn doorbell_offsets_and_targets() {
         assert_eq!(x.ring_device_doorbell(0, 1), Err("xhci: invalid slot id"));
         let logb = log.borrow();
         assert_eq!(reg_writes(&logb, DB), vec![0]);
-        assert_eq!(reg_writes(&logb, DB + 8), vec![1]);
-        assert_eq!(reg_writes(&logb, DB + 12), vec![3]);
+        assert_eq!(reg_writes(&logb, DB + 4), vec![1]);
+        assert_eq!(reg_writes(&logb, DB + 8), vec![3]);
     }
 }
 
@@ -1156,7 +1156,7 @@ fn control_transfer_trb_sequence_with_ring_wrap() {
                 .unwrap();
             let doorbell_pos = logb
                 .iter()
-                .position(|e| matches!(e, Ev::RegWrite(_, o, v) if *o == DB + 8 && *v == 1))
+                .position(|e| matches!(e, Ev::RegWrite(_, o, v) if *o == DB + 4 && *v == 1))
                 .unwrap();
             let last_dma = logb.iter().rposition(|e| matches!(e, Ev::DmaWrite(..))).unwrap();
             assert!(last_dma < sync_pos && sync_pos < doorbell_pos);
@@ -1174,7 +1174,7 @@ fn control_transfer_trb_sequence_with_ring_wrap() {
             let logb = log.borrow();
             assert_eq!(dma_writes(&logb, id, 12, 4), vec![0x0000_0840]); // TRT=no data, cycle 0
             assert_eq!(dma_writes(&logb, id, 16 + 12, 4), vec![0x0001_1020]);
-            assert_eq!(reg_writes(&logb, DB + 12), vec![1]); // slot 2 doorbell
+            assert_eq!(reg_writes(&logb, DB + 8), vec![1]); // slot 2 doorbell
         }
 
         // Transfer 3: wraps mid-transfer: setup at slot 2 (cycle 0), then
@@ -1202,7 +1202,7 @@ fn control_transfer_trb_sequence_with_ring_wrap() {
             let sync_pos = logb.iter().rposition(|e| matches!(e, Ev::SyncDev(..))).unwrap();
             let doorbell_pos = logb
                 .iter()
-                .rposition(|e| matches!(e, Ev::RegWrite(_, o, v) if *o == DB + 8 && *v == 2))
+                .rposition(|e| matches!(e, Ev::RegWrite(_, o, v) if *o == DB + 4 && *v == 2))
                 .unwrap();
             assert!(sync_pos < doorbell_pos);
         }
@@ -1217,7 +1217,7 @@ fn control_transfer_trb_sequence_with_ring_wrap() {
             // slot 2 was next; pushing it wraps the ring: link cycle 1, then enqueue 0 cycle 0.
             assert_eq!(dma_writes(&logb, id, 32 + 12, 4), vec![0x0000_0421]);
             assert_eq!(dma_writes(&logb, id, 48 + 12, 4), vec![0x1803]);
-            assert_eq!(reg_writes(&logb, DB + 8), vec![3]);
+            assert_eq!(reg_writes(&logb, DB + 4), vec![3]);
         }
         assert_eq!(x.submit_transfer(&mut ring, &[], 1, 1), Err("xhci: empty transfer"));
         assert_eq!(x.submit_transfer(&mut ring, &[normal], 0, 1), Err("xhci: invalid slot id"));

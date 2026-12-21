@@ -153,44 +153,44 @@ fn install_vl805(mmio: &MockMmio) {
 #[test]
 fn rc_bar_size_table_matches_bcm2711_encoding() {
     let table = [
-        (4 * 1024, 0x11),
-        (8 * 1024, 0x12),
-        (16 * 1024, 0x13),
-        (32 * 1024, 0x14),
-        (64 * 1024, 0x15),
-        (128 * 1024, 0x16),
-        (256 * 1024, 0x17),
-        (512 * 1024, 0x18),
-        (1 << 20, 0x19),
-        (2 << 20, 0x1A),
-        (4 << 20, 0x1B),
-        (8 << 20, 0x1C),
-        (16 << 20, 0x1D),
-        (32 << 20, 0x1E),
-        (64 << 20, 0x1F),
-        (128 << 20, 0x01),
-        (256 << 20, 0x02),
-        (512 << 20, 0x03),
-        (1 << 30, 0x04),
-        (2 << 30, 0x05),
-        (4 << 30, 0x06),
-        (8 << 30, 0x07),
-        (16 << 30, 0x08),
-        (1u64 << 41, 0x0F),
+        (4 * 1024, 0x1C),
+        (8 * 1024, 0x1D),
+        (16 * 1024, 0x1E),
+        (32 * 1024, 0x1F),
+        (64 * 1024, 0x01),
+        (128 * 1024, 0x02),
+        (256 * 1024, 0x03),
+        (512 * 1024, 0x04),
+        (1 << 20, 0x05),
+        (2 << 20, 0x06),
+        (4 << 20, 0x07),
+        (8 << 20, 0x08),
+        (16 << 20, 0x09),
+        (32 << 20, 0x0A),
+        (64 << 20, 0x0B),
+        (128 << 20, 0x0C),
+        (256 << 20, 0x0D),
+        (512 << 20, 0x0E),
+        (1 << 30, 0x0F),
+        (2 << 30, 0x10),
+        (4 << 30, 0x11),
+        (8 << 30, 0x12),
+        (16 << 30, 0x13),
+        (1u64 << 36, 0x15),
     ];
     for (size, code) in table {
         assert_eq!(rc_bar_size(size), Ok(code));
     }
-    assert_eq!(rc_bar_size(3 << 30), Ok(0x06));
-    assert_eq!(rc_bar_size(1), Ok(0x11));
-    assert_eq!(rc_bar_size(4097), Ok(0x12));
-    assert_eq!(rc_bar_size((64 << 20) + 1), Ok(0x01));
-    assert_eq!(rc_bar_size((3u64 << 30) + 1), Ok(0x06));
-    assert_eq!(rc_bar_size((4u64 << 30) + 1), Ok(0x07));
-    assert_eq!(encode_rc_bar_size(4 << 20), Ok(0x1B));
+    assert_eq!(rc_bar_size(3 << 30), Ok(0x11));
+    assert_eq!(rc_bar_size(1), Ok(0x1C));
+    assert_eq!(rc_bar_size(4097), Ok(0x1D));
+    assert_eq!(rc_bar_size((32 << 10) + 1), Ok(0x01));
+    assert_eq!(rc_bar_size((3u64 << 30) + 1), Ok(0x11));
+    assert_eq!(rc_bar_size((4u64 << 30) + 1), Ok(0x12));
+    assert_eq!(encode_rc_bar_size(4 << 20), Ok(0x07));
     assert_eq!(rc_bar_size(0), Err("bcm2711-pcie: zero BAR size"));
-    assert_eq!(rc_bar_size((1u64 << 41) + 1), Err("bcm2711-pcie: BAR size exceeds 2 TiB"));
-    assert_eq!(rc_bar_size(u64::MAX), Err("bcm2711-pcie: BAR size exceeds 2 TiB"));
+    assert_eq!(rc_bar_size((1u64 << 36) + 1), Err("bcm2711-pcie: BAR size exceeds 64 GiB"));
+    assert_eq!(rc_bar_size(u64::MAX), Err("bcm2711-pcie: BAR size exceeds 64 GiB"));
 }
 
 #[test]
@@ -222,9 +222,11 @@ fn init_sequence_programs_windows_and_waits_for_link() {
         vec![
             (PCIE_RGR1_SW_INIT_1, SW_INIT_1_RESET_MASK),
             (PCIE_RGR1_SW_INIT_1, 0),
-            (PCIE_MISC_MISC_CTRL, 0x8800_3000),
-            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x06),
+            (PCIE_MISC_MISC_CTRL, 0x8800_3480),
+            (PCIE_MISC_RC_BAR1_CONFIG_LO, 0),
+            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x11),
             (PCIE_MISC_RC_BAR2_CONFIG_HI, 0),
+            (PCIE_MISC_RC_BAR3_CONFIG_LO, 0),
             (PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN),
             (PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LO, 0xF800_0000),
             (PCIE_MISC_CPU_2_PCIE_MEM_WIN0_HI, 0),
@@ -287,16 +289,18 @@ fn misc_ctrl_and_inbound_dma_window() {
     let pcie = Bcm2711Pcie::new(&mmio);
 
     pcie.configure_misc();
-    assert_eq!(mmio.get(PCIE_MISC_MISC_CTRL), Some(0x8800_3080));
+    assert_eq!(mmio.get(PCIE_MISC_MISC_CTRL), Some(0x8800_3480));
 
     mmio.clear_log();
-    assert_eq!(rc_bar_size(INBOUND_DMA_SIZE), Ok(0x06));
+    assert_eq!(rc_bar_size(INBOUND_DMA_SIZE), Ok(0x11));
     pcie.program_inbound_dma().unwrap();
     assert_eq!(
         mmio.writes(),
         vec![
-            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x06),
+            (PCIE_MISC_RC_BAR1_CONFIG_LO, 0),
+            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x11),
             (PCIE_MISC_RC_BAR2_CONFIG_HI, 0),
+            (PCIE_MISC_RC_BAR3_CONFIG_LO, 0),
             (PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN),
         ]
     );
@@ -306,8 +310,10 @@ fn misc_ctrl_and_inbound_dma_window() {
     assert_eq!(
         mmio.writes(),
         vec![
-            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x01),
+            (PCIE_MISC_RC_BAR1_CONFIG_LO, 0),
+            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x0C),
             (PCIE_MISC_RC_BAR2_CONFIG_HI, 0x1),
+            (PCIE_MISC_RC_BAR3_CONFIG_LO, 0),
             (PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN),
         ]
     );
