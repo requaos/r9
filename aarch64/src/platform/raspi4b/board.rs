@@ -1760,10 +1760,12 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
     }
     match rc.bring_up_vl805() {
         Ok(vl) => {
-            // Notify VideoCore to load VL805 firmware on PCIe bus 1, dev 0, func 0.
+            // Notify VideoCore to load VL805 firmware on PCIe bus 1, dev 0, func 0,
+            // then re-enable BAR0 + BME/MSE because the firmware reset clears them.
             let mut mbox_buf = [7 * 4, 0, 0x0003_0058, 4, 4, 0x0010_0000, 0];
             let _ = mailbox::raw_property_call(&mut mbox_buf);
-            wait_us(20_000);
+            wait_us(50_000);
+            let _ = rc.bring_up_vl805();
             if let Ok(xblock) = map_block("vl805-xhci", OUTBOUND_CPU_BASE, 0x4000) {
                 let leaked_block: &'static RegBlock = Box::leak(Box::new(xblock));
                 let xmmio: &'static RegBlockMmio<'static> =

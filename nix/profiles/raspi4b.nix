@@ -28,8 +28,11 @@
     };
   };
 
+  services.audio.mux.enable = lib.mkDefault false;
+
   services.desktop = {
     enable = lib.mkDefault true;
+    fbcons.enable = lib.mkDefault true;
     plumber.enable = lib.mkDefault false;
     effects.dropShadow.enable = lib.mkDefault true;
     input.mouse.bindings = lib.mkDefault [
@@ -80,4 +83,16 @@
     rc.enable = lib.mkDefault true;
     starship.enable = lib.mkDefault true;
   };
+
+  system.activationScripts.desktop-services = ''
+    /bin/bind -a '#l' /net || echo -n
+    /bin/bind -a '#I' /net || echo -n
+    /bin/bind '#i/mouse' /dev/mouse || echo -n
+    /bin/ipconfig loopback /dev/null || echo -n
+    if(! /bin/ipconfig -D ether /net/ether0)
+        echo 'desktop-services: DHCP unavailable; continuing offline'
+    if(! /bin/ramfs)
+        echo 'desktop-services: /tmp ramfs failed'
+    /bin/bind -c /tmp /n/tmp || echo -n
+  '';
 }

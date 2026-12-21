@@ -225,6 +225,7 @@ fn init_sequence_programs_windows_and_waits_for_link() {
             (PCIE_MISC_MISC_CTRL, 0x8800_3000),
             (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x06),
             (PCIE_MISC_RC_BAR2_CONFIG_HI, 0),
+            (PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN),
             (PCIE_MISC_CPU_2_PCIE_MEM_WIN0_LO, 0xF800_0000),
             (PCIE_MISC_CPU_2_PCIE_MEM_WIN0_HI, 0),
             (PCIE_MISC_CPU_2_PCIE_MEM_WIN0_BASE_LIMIT, 0x03F0_0000),
@@ -293,14 +294,22 @@ fn misc_ctrl_and_inbound_dma_window() {
     pcie.program_inbound_dma().unwrap();
     assert_eq!(
         mmio.writes(),
-        vec![(PCIE_MISC_RC_BAR2_CONFIG_LO, 0x06), (PCIE_MISC_RC_BAR2_CONFIG_HI, 0)]
+        vec![
+            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x06),
+            (PCIE_MISC_RC_BAR2_CONFIG_HI, 0),
+            (PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN),
+        ]
     );
 
     mmio.clear_log();
     pcie.program_inbound_window(0x1_0000_0000, 128 << 20).unwrap();
     assert_eq!(
         mmio.writes(),
-        vec![(PCIE_MISC_RC_BAR2_CONFIG_LO, 0x01), (PCIE_MISC_RC_BAR2_CONFIG_HI, 0x1)]
+        vec![
+            (PCIE_MISC_RC_BAR2_CONFIG_LO, 0x01),
+            (PCIE_MISC_RC_BAR2_CONFIG_HI, 0x1),
+            (PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN),
+        ]
     );
 }
 

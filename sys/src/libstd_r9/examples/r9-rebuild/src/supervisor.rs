@@ -788,6 +788,9 @@ pub fn send_term_note(proc_root: &str, pid: u32) -> std::io::Result<()> {
 /// buffers a freshly created file's writes until close, so a long-lived
 /// unit's log would stay empty until it exited.
 fn ensure_log_file(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),

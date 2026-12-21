@@ -35,6 +35,8 @@ pub const PCIE_MISC_RC_BAR2_CONFIG_LO: usize = 0x4034;
 pub const PCIE_MISC_RC_BAR2_CONFIG_HI: usize = 0x4038;
 pub const PCIE_MISC_RC_BAR3_CONFIG_LO: usize = 0x403C;
 pub const PCIE_MISC_RC_BAR3_CONFIG_HI: usize = 0x4040;
+pub const PCIE_MISC_UBUS_BAR2_CONFIG_REMAP: usize = 0x40B4;
+pub const UBUS_BAR2_ACCESS_EN: u32 = 1 << 0;
 pub const RC_BAR_CONFIG_SIZE_MASK: u32 = 0x1F;
 pub const RC_BAR_MIN_SIZE: u64 = 4 * 1024;
 pub const RC_BAR_MAX_SIZE: u64 = 1u64 << 41;
@@ -206,6 +208,8 @@ impl<'a, M: Mmio32 + ?Sized> Bcm2711Pcie<'a, M> {
         let lo = ((base as u32) & !RC_BAR_CONFIG_SIZE_MASK) | code;
         self.regs.write32(PCIE_MISC_RC_BAR2_CONFIG_LO, lo);
         self.regs.write32(PCIE_MISC_RC_BAR2_CONFIG_HI, (base >> 32) as u32);
+        // Enable UBUS inbound DMA translation on BCM2711.
+        self.regs.write32(PCIE_MISC_UBUS_BAR2_CONFIG_REMAP, UBUS_BAR2_ACCESS_EN);
         Ok(())
     }
 
