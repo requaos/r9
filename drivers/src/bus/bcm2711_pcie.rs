@@ -444,7 +444,20 @@ impl<'a, M: Mmio32 + ?Sized> Bcm2711Pcie<'a, M> {
         self.cfg_write16(bus, dev, func, PCI_COMMAND_OFF, cmd | PCI_COMMAND_BME | PCI_COMMAND_MSE);
     }
 
+    pub fn configure_root_bridge(&self, mem_base: u32, mem_limit: u32) {
+        // Primary bus 0, secondary bus 1, subordinate bus 1.
+        self.cfg_write32(0, 0, 0, 0x18, 0x0001_0100);
+        // Non-prefetchable memory base/limit (top 12 bits of 1 MiB-aligned addresses).
+        let base_field = (mem_base >> 16) & 0xFFF0;
+        let limit_field = (mem_limit >> 16) & 0xFFF0;
+        self.cfg_write32(0, 0, 0, 0x20, (limit_field << 16) | base_field);
+        self.enable_bme_mse(0, 0, 0);
+    }
+
     pub fn setup_vl805(&self, bar0_base: u64) -> Result<Vl805Info> {
+        let mem_base = OUTBOUND_PCIE_BASE as u32;
+        let mem_limit = (OUTBOUND_PCIE_BASE + OUTBOUND_SIZE - 1) as u32;
+        self.configure_root_bridge(mem_base, mem_limit);
         let mut info = self.find_vl805()?;
         let assignment = self.assign_bar0(info.bus, info.dev, info.func, bar0_base)?;
         self.enable_bme_mse(info.bus, info.dev, info.func);

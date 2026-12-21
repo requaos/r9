@@ -30,16 +30,6 @@ use drivers::bcm2711_aux::{
 #[cfg(any(
     test,
     all(
-        feature = "drv-bcm2711-aux",
-        feature = "drv-bcm2711-pcie",
-        feature = "drv-xhci",
-        feature = "drv-usb-hid"
-    )
-))]
-use drivers::bcm2711_aux::build_notify_xhci_reset;
-#[cfg(any(
-    test,
-    all(
         feature = "drv-bcm2711-pcie",
         feature = "drv-bcm2711-aux",
         feature = "drv-xhci",
@@ -1768,22 +1758,30 @@ fn init_pcie_xhci_at(base: u64, len: usize) {
         println!("raspi4b: pcie init skipped (link-up timeout)");
         return;
     }
-    let mut mbox_buf = [0u32; 8];
-    if let Ok(nbytes) = build_notify_xhci_reset(&mut mbox_buf) {
-        let _ = mailbox::raw_property_call(&mut mbox_buf[..nbytes / 4]);
-    }
-    wait_us(20_000);
     match rc.bring_up_vl805() {
         Ok(vl) => {
+            // Notify VideoCore to load VL805 firmware on PCIe bus 1, dev 0, func 0.
+            let mut mbox_buf = [7 * 4, 0, 0x0003_0058, 4, 4, 0x0010_0000, 0];
+            let _ = mailbox::raw_property_call(&mut mbox_buf);
+            wait_us(20_000);
             if let Ok(xblock) = map_block("vl805-xhci", OUTBOUND_CPU_BASE, 0x4000) {
                 let leaked_block: &'static RegBlock = Box::leak(Box::new(xblock));
                 let xmmio: &'static RegBlockMmio<'static> =
                     Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
                 let caps = drivers::xhci::Caps::probe(xmmio);
                 println!(
-                    "raspi4b: pcie vl805 {:04x}:{:04x} xhci v{:#x} slots={} ports={}",
-                    vl.vendor_id, vl.device_id, caps.hci_version, caps.max_slots, caps.max_ports
+                    "raspi4b: pcie vl805 {:04x}:{:04x} xhci v{:#x} cap={:#x} slots={} ports={}",
+                    vl.vendor_id, vl.device_id, caps.hci_version, caps.caplength, caps.max_slots, caps.max_ports
                 );
+                if caps.caplength < 0x10
+                    || (caps.caplength & 3) != 0
+                    || caps.hci_version == 0
+                    || caps.hci_version == 0xFFFF
+                    || caps.hci_version == 0xDEAD
+                {
+                    println!("raspi4b: xhci BAR0 invalid — skipping USB HID");
+                    return;
+                }
                 let xdma: &'static mut PiDma = Box::leak(Box::new(PiDma::new()));
                 match XhciHidHost::init(xmmio, xdma) {
                     Ok(mut host) => {
