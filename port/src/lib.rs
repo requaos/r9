@@ -211,6 +211,14 @@ pub mod bcm2711_bus;
 pub mod dwc2;
 #[forbid(unsafe_code)]
 pub mod phy_bcm54213;
+#[forbid(unsafe_code)]
+pub mod bcm2711_hevc;
+#[forbid(unsafe_code)]
+pub mod bcm2711_unicam;
+#[forbid(unsafe_code)]
+pub mod v3d;
+#[forbid(unsafe_code)]
+pub mod vc4_display;
 
 // Test arenas need raw pointers outside `allocator`'s unsafe-code ban.
 #[cfg(test)]
@@ -293,6 +301,14 @@ mod bcm2711_bus_tests;
 mod dwc2_tests;
 #[cfg(test)]
 mod phy_bcm54213_tests;
+#[cfg(test)]
+mod bcm2711_hevc_tests;
+#[cfg(test)]
+mod bcm2711_unicam_tests;
+#[cfg(test)]
+mod v3d_tests;
+#[cfg(test)]
+mod vc4_display_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
