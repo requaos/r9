@@ -64,6 +64,17 @@ impl Uart16550 {
         }
     }
 
+    /// Enable the received-data-available interrupt after init (the DLAB
+    /// divisor write shares IER and leaves RDI clear).
+    pub fn enable_rx_irq(&mut self) {
+        let ptr = self.ns16550a_reg.addr as *mut u8;
+        // SAFETY: addr is the UART MMIO base; offset 1 is IER.
+        unsafe {
+            let ier = ptr.add(1).read_volatile();
+            ptr.add(1).write_volatile(ier | 1);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn get(&mut self) -> Option<u8> {
         let ptr = self.ns16550a_reg.addr as *mut u8;
