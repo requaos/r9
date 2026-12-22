@@ -1490,6 +1490,10 @@ fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
             return Err("wifi: not initialized");
         };
         let res = live.dev.scan_blocking(5000);
+        match &res {
+            Ok(list) => println!("raspi4b: wifi scan ok ({} networks)", list.len()),
+            Err(e) => println!("raspi4b: wifi scan err: {e}"),
+        }
         drain_wifi_rx_locked(live, &mut rx_frames);
         res
     };

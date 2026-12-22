@@ -1156,6 +1156,59 @@ fn parse_bss_info_and_escan_results() {
     assert!(parse_bcm_event(&bad_event).is_err());
 }
 
+#[test]
+fn parse_real_bcm43455_bcdc_bcmeth_v109_escan_event() {
+    // Build a real BCM43455 version-109 brcmf_bss_info_le (128B header + RSN IE).
+    let rsn_ie: &[u8] = &[
+        48, 20, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 2,
+        0, 0,
+    ];
+    let mut bss = vec![0u8; 128 + rsn_ie.len()];
+    let bss_len = bss.len() as u32;
+    put_le32(&mut bss, 0, 109);
+    put_le32(&mut bss, 4, bss_len);
+    bss[8..14].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    put_le16(&mut bss, 16, CAPABILITY_PRIVACY);
+    let ssid = b"Plan9Home";
+    bss[18] = ssid.len() as u8;
+    bss[19..19 + ssid.len()].copy_from_slice(ssid);
+    put_le16(&mut bss, 72, 36); // chanspec
+    bss[78..80].copy_from_slice(&(-52i16).to_le_bytes()); // RSSI
+    bss[88] = 36; // ctl_ch
+    put_le16(&mut bss, 116, 128); // ie_offset
+    put_le32(&mut bss, 120, rsn_ie.len() as u32); // ie_length
+    bss[128..].copy_from_slice(rsn_ie);
+
+    let escan = escan_result_payload(1, &[bss]);
+
+    // Build real SDPCM_EVENT_CHANNEL payload:
+    // 4B BCDC + 14B Ethernet(0x886C) + 10B bcmeth_hdr(OUI 00:10:18 @ [5..8]) +
+    // 48B big-endian wl_event_msg_t + escan data.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[BCDC_DATA_FLAGS, 0, 0, 0]);
+    raw.extend_from_slice(&[0u8; 12]);
+    raw.extend_from_slice(&[0x88, 0x6C]);
+    raw.extend_from_slice(&[0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x18, 0x00, 0x01]);
+    let mut ev = vec![0u8; BCM_EVENT_HDR_LEN];
+    ev[0..2].copy_from_slice(&2u16.to_be_bytes());
+    ev[4..8].copy_from_slice(&BRCMF_E_ESCAN_RESULT.to_be_bytes());
+    ev[8..12].copy_from_slice(&8u32.to_be_bytes()); // BRCMF_E_STATUS_PARTIAL
+    ev[20..24].copy_from_slice(&(escan.len() as u32).to_be_bytes());
+    raw.extend_from_slice(&ev);
+    raw.extend_from_slice(&escan);
+
+    let parsed = parse_event_payload(&raw).expect("real bcm43455 event");
+    let BrcmfEvent::EscanResult(entries) = parsed else {
+        panic!("expected EscanResult, got {parsed:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].essid, b"Plan9Home");
+    assert_eq!(entries[0].bssid, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    assert_eq!(entries[0].channel, 36);
+    assert_eq!(entries[0].rssi, -52);
+    assert_eq!(entries[0].security, WifiSecurity::Wpa2);
+}
+
 
 #[test]
 fn scan_events_dedup_sort_and_scan_blocking() {

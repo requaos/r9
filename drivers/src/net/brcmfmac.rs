@@ -440,23 +440,40 @@ fn get_be32(buf: &[u8], off: usize) -> u32 {
 }
 
 /// Parse one Broadcom firmware event frame: accepts both real BCM43455
-/// frames (`[14B 0x886C eth] + 10B bcmeth_hdr(OUI 00:10:18) + 48B big-endian
-/// wl_event_msg_t + payload`) and the compact little-endian test format.
+/// frames (`[optional BCDC] + [14B 0x886C eth] + 10B bcmeth_hdr(OUI 00:10:18
+/// at offset 5) + 48B big-endian wl_event_msg_t + payload`) and the compact
+/// little-endian test format.
 pub fn parse_bcm_event(payload: &[u8]) -> Result<(BcmEventHeader, Vec<u8>)> {
-    let body = if payload.len() >= ETH_HDR_LEN
-        && payload[12] == 0x88
-        && payload[13] == 0x6C
+    let after_bcdc = if payload.len() >= BCDC_DATA_HDR_LEN + ETH_HDR_LEN
+        && (payload[0] & BCDC_FLAG_VER_MASK) == BCDC_DATA_FLAGS
     {
-        &payload[ETH_HDR_LEN..]
+        let skip = BCDC_DATA_HDR_LEN + usize::from(payload[3]) * 4;
+        if payload.len() >= skip + ETH_HDR_LEN
+            && payload[skip + 12] == 0x88
+            && payload[skip + 13] == 0x6C
+        {
+            &payload[skip..]
+        } else {
+            payload
+        }
     } else {
         payload
     };
-    // Real Broadcom firmware prepends a 10-byte bcmeth_hdr with OUI 00:10:18
-    // before the big-endian wl_event_msg_t.
+    let body = if after_bcdc.len() >= ETH_HDR_LEN
+        && after_bcdc[12] == 0x88
+        && after_bcdc[13] == 0x6C
+    {
+        &after_bcdc[ETH_HDR_LEN..]
+    } else {
+        after_bcdc
+    };
+    // Real Broadcom firmware prepends a 10-byte bcmeth_hdr before the
+    // big-endian wl_event_msg_t: subtype(2) + length(2) + version(1) +
+    // oui(3 = 00:10:18 at offsets 5..8) + usr_subtype(2).
     let (buf, big_endian) = if body.len() >= 10 + BCM_EVENT_HDR_LEN
-        && body[4] == 0x00
-        && body[5] == 0x10
-        && body[6] == 0x18
+        && body[5] == 0x00
+        && body[6] == 0x10
+        && body[7] == 0x18
     {
         (&body[10..], true)
     } else {
@@ -591,13 +608,17 @@ fn security_from_bss(capability: u16, ies: &[u8]) -> WifiSecurity {
     security
 }
 
-/// Parse one fixed Broadcom BSS info record.  The fixed header is 64 bytes
-/// (version/length/BSSID/beacon/capability/SSID_len/SSID/pad/rateset_count/
-/// chanspec/RSSI/reserved); any remaining bytes are IEs.
+/// Parse one Broadcom BSS info record: supports both real firmware
+/// `brcmf_bss_info_le` (`version == 109`, 124+ byte header with `ie_offset` /
+/// `ie_length`) and the compact 64-byte fixture layout used in unit tests.
 pub fn parse_bss_info_le(record: &[u8]) -> Result<BrcmfBssInfo> {
+    const BRCMF_BSS_INFO_VERSION: u32 = 109;
+    const BSS_INFO_V109_MIN_LEN: usize = 124;
+
     if record.len() < BSS_INFO_HDR_LEN {
         return Err("brcmf: short bss info");
     }
+    let version = get_le32(record, 0);
     let length = get_le32(record, 4) as usize;
     if length < BSS_INFO_HDR_LEN || length > record.len() {
         return Err("brcmf: bad bss info length");
@@ -610,13 +631,32 @@ pub fn parse_bss_info_le(record: &[u8]) -> Result<BrcmfBssInfo> {
         return Err("brcmf: bad bss ssid length");
     }
     let ssid = record[19..19 + ssid_len].to_vec();
-    let chanspec = get_le32(record, 56);
-    let mut channel = (chanspec & 0xFF) as u16;
-    if channel == 0 {
-        channel = (chanspec & 0x3FF) as u16;
-    }
-    let rssi = i32::from(record[60] as i8);
-    let ies = if length > BSS_INFO_HDR_LEN { &record[BSS_INFO_HDR_LEN..length] } else { &[] };
+    let (channel, rssi, ies) = if version == BRCMF_BSS_INFO_VERSION
+        && length >= BSS_INFO_V109_MIN_LEN
+    {
+        let chanspec = get_le16(record, 72);
+        let ctl_ch = u16::from(record[88]);
+        let ch = if ctl_ch != 0 { ctl_ch } else { chanspec & 0xFF };
+        let rssi = i32::from(i16::from_le_bytes([record[78], record[79]]));
+        let ie_off = usize::from(get_le16(record, 116));
+        let ie_len = get_le32(record, 120) as usize;
+        let ies = if ie_off >= BSS_INFO_V109_MIN_LEN && ie_off <= length {
+            let ie_end = ie_off.saturating_add(ie_len).min(length);
+            &record[ie_off..ie_end]
+        } else {
+            &[]
+        };
+        (ch, rssi, ies)
+    } else {
+        let chanspec = get_le32(record, 56);
+        let mut ch = (chanspec & 0xFF) as u16;
+        if ch == 0 {
+            ch = (chanspec & 0x3FF) as u16;
+        }
+        let rssi = i32::from(record[60] as i8);
+        let ies = if length > BSS_INFO_HDR_LEN { &record[BSS_INFO_HDR_LEN..length] } else { &[] };
+        (ch, rssi, ies)
+    };
     let security = security_from_bss(capability, ies);
     Ok(BrcmfBssInfo { bssid, ssid, rssi, channel, security })
 }
@@ -1146,7 +1186,11 @@ impl<B: SdioBus> Brcmf<B> {
         let first = total.min(SDPCM_RX_FIRST_READ);
         frame[..first].copy_from_slice(&head[..first]);
         if total > SDPCM_RX_FIRST_READ {
-            self.f2_read(&mut frame[SDPCM_RX_FIRST_READ..])?;
+            let rem = total - SDPCM_RX_FIRST_READ;
+            let read_rem = (rem + 3) & !3;
+            let mut tail = vec![0u8; read_rem];
+            self.f2_read(&mut tail)?;
+            frame[SDPCM_RX_FIRST_READ..].copy_from_slice(&tail[..rem]);
         }
         self.flow_ctrl = hdr.flow_ctrl;
         self.tx_max = hdr.max_seq;
