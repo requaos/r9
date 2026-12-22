@@ -209,6 +209,30 @@ fn stats_flags_select_metrics_and_toggle_menu_updates_visible_graphs() {
     let mut exit_history = StatsHistory::new(all_metrics_flags());
     assert!(exit_history.apply_menu_item(8));
     assert_eq!(exit_history.visible().len(), Metric::ALL.len());
+
+    // Per-core cpu0..cpuN meters appear dynamically in the right-click menu and toggle independently.
+    let mut per_core = StatsHistory::new(StatsFlags::parse_args(&["-l".to_string()]).unwrap());
+    per_core.observe_with_gpu(&sys1, &swap1, None, Some(&gpu1), 1.0);
+    per_core.observe_with_gpu(&sys2, &swap2, None, Some(&gpu2), 1.0);
+    assert_eq!(per_core.cpu_count(), 2);
+    assert_eq!(
+        per_core.menu_items(),
+        vec!["load", "mem", "gpu", "swap", "syscall", "intr", "fault", "ether", "cpu0", "cpu1", "exit"]
+    );
+    assert!(per_core.visible_cpus().is_empty());
+    let cpu0_idx = per_core.menu_items().iter().position(|s| s == "cpu0").unwrap();
+    let cpu1_idx = per_core.menu_items().iter().position(|s| s == "cpu1").unwrap();
+    let exit_idx = per_core.menu_items().iter().position(|s| s == "exit").unwrap();
+    let before_cpu = per_core.render(320, 200).wire_rgba();
+    assert!(!per_core.apply_dynamic_menu_item(cpu0_idx));
+    assert_eq!(per_core.visible_cpus(), vec![0]);
+    assert_ne!(before_cpu, per_core.render(320, 200).wire_rgba());
+    assert!(!per_core.apply_dynamic_menu_item(cpu1_idx));
+    assert_eq!(per_core.visible_cpus(), vec![0, 1]);
+    assert!((per_core.latest_cpu(0).unwrap() - 0.30).abs() < 0.001);
+    assert!(!per_core.apply_dynamic_menu_item(cpu0_idx));
+    assert_eq!(per_core.visible_cpus(), vec![1]);
+    assert!(per_core.apply_dynamic_menu_item(exit_idx));
 }
 
 fn assert_eq_f32(left: f32, right: f32) {

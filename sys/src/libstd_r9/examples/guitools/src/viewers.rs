@@ -738,6 +738,7 @@ pub struct StatsFlags {
     pub load: bool,
     pub mem: bool,
     pub gpu: bool,
+    pub per_cpu: bool,
     pub swap: bool,
     pub syscall: bool,
     pub intr: bool,
@@ -754,6 +755,7 @@ impl Default for StatsFlags {
             load: true,
             mem: true,
             gpu: false,
+            per_cpu: false,
             swap: false,
             syscall: false,
             intr: false,
@@ -772,6 +774,7 @@ impl StatsFlags {
             load: false,
             mem: false,
             gpu: false,
+            per_cpu: false,
             swap: false,
             syscall: false,
             intr: false,
@@ -805,6 +808,10 @@ impl StatsFlags {
                     }
                     'g' => {
                         flags.gpu = true;
+                        selected = true;
+                    }
+                    'p' => {
+                        flags.per_cpu = true;
                         selected = true;
                     }
                     'e' => {
@@ -930,6 +937,8 @@ pub struct StatsHistory {
     pub theme: Theme,
     pub cap: usize,
     histories: [VecDeque<f32>; 9],
+    cpu_histories: Vec<VecDeque<f32>>,
+    enabled_cpus: Vec<bool>,
     pub last: StatsRates,
     pub total_samples: usize,
     prev_sys: Option<SysStat>,
@@ -949,6 +958,8 @@ impl StatsHistory {
             theme,
             cap: STATS_HISTORY_CAP,
             histories: std::array::from_fn(|_| VecDeque::new()),
+            cpu_histories: Vec::new(),
+            enabled_cpus: Vec::new(),
             last: StatsRates::default(),
             total_samples: 0,
             prev_sys: None,
@@ -1020,6 +1031,20 @@ impl StatsHistory {
             }
             history.push_back(metric.value(&rates));
         }
+        if sys.cpus.len() > self.cpu_histories.len() {
+            let default_on = self.flags.per_cpu;
+            while self.cpu_histories.len() < sys.cpus.len() {
+                self.cpu_histories.push(VecDeque::new());
+                self.enabled_cpus.push(default_on);
+            }
+        }
+        for (cpu, history) in self.cpu_histories.iter_mut().enumerate() {
+            let busy = sys.live_busy_cpu(cpu).unwrap_or(0.0);
+            if history.len() >= cap {
+                history.pop_front();
+            }
+            history.push_back(busy);
+        }
         self.last = rates;
         self.total_samples += 1;
         self.prev_sys = Some(sys.clone());
@@ -1047,6 +1072,69 @@ impl StatsHistory {
 
     pub fn toggle_metric(&mut self, metric: Metric) {
         self.flags.toggle(metric);
+    }
+
+    pub fn cpu_count(&self) -> usize {
+        self.cpu_histories.len()
+    }
+
+    pub fn cpu_enabled(&self, cpu: usize) -> bool {
+        self.enabled_cpus.get(cpu).copied().unwrap_or(false)
+    }
+
+    pub fn toggle_cpu(&mut self, cpu: usize) {
+        if let Some(slot) = self.enabled_cpus.get_mut(cpu) {
+            *slot = !*slot;
+        }
+    }
+
+    pub fn toggle_all_cpus(&mut self) {
+        let turn_on = self.enabled_cpus.iter().any(|&on| !on);
+        for slot in &mut self.enabled_cpus {
+            *slot = turn_on;
+        }
+    }
+
+    pub fn visible_cpus(&self) -> Vec<usize> {
+        self.enabled_cpus
+            .iter()
+            .enumerate()
+            .filter_map(|(cpu, &on)| on.then_some(cpu))
+            .collect()
+    }
+
+    pub fn cpu_history(&self, cpu: usize) -> Option<&VecDeque<f32>> {
+        self.cpu_histories.get(cpu)
+    }
+
+    pub fn latest_cpu(&self, cpu: usize) -> Option<f32> {
+        self.cpu_histories.get(cpu)?.back().copied()
+    }
+
+    /// Dynamic right-click menu entries: standard meters, each detected core
+    /// (`cpu0`..`cpuN`), and `exit`.
+    pub fn menu_items(&self) -> Vec<String> {
+        let mut items: Vec<String> =
+            STATS_MENU[..STATS_MENU.len() - 1].iter().map(|s| (*s).to_string()).collect();
+        for cpu in 0..self.cpu_histories.len() {
+            items.push(format!("cpu{cpu}"));
+        }
+        items.push("exit".to_string());
+        items
+    }
+
+    /// Apply a choice from [`Self::menu_items`]; returns true for `exit`.
+    pub fn apply_dynamic_menu_item(&mut self, item: usize) -> bool {
+        let base_count = STATS_MENU.len() - 1;
+        if item < base_count {
+            return self.apply_menu_item(item);
+        }
+        let cpu = item - base_count;
+        if cpu < self.cpu_histories.len() {
+            self.toggle_cpu(cpu);
+            return false;
+        }
+        cpu == self.cpu_histories.len()
     }
 
     /// Apply a choice from [`STATS_MENU`]; returns true for `exit`.
@@ -1089,42 +1177,40 @@ impl StatsHistory {
         }
     }
 
-    pub fn chart_rects(&self, width: u32, height: u32) -> Vec<(Metric, (i32, i32, u32, u32))> {
-        let metrics = self.flags.visible();
-        if metrics.is_empty() || width == 0 || height == 0 {
+    fn layout_slots(count: usize, width: u32, height: u32) -> Vec<(i32, i32, u32, u32)> {
+        if count == 0 || width == 0 || height == 0 {
             return Vec::new();
         }
         let header_height = if height > 32 { 16u32 } else { 0 };
         let content_height = height.saturating_sub(header_height).max(1);
-        let count = metrics.len() as u32;
-        let mut rects = Vec::with_capacity(metrics.len());
-        if width >= height.saturating_mul(3) && count > 1 {
+        let count_u32 = count as u32;
+        let mut rects = Vec::with_capacity(count);
+        if width >= height.saturating_mul(3) && count_u32 > 1 {
             let total_w = width.saturating_sub(8).max(1);
             let gap = 4u32;
-            let cell_w = total_w.saturating_sub(gap * (count - 1)) / count;
-            let cell_w = cell_w.max(1);
+            let cell_w = (total_w.saturating_sub(gap * (count_u32 - 1)) / count_u32).max(1);
             let y = header_height as i32;
             let h = content_height.saturating_sub(4).max(1);
             let mut x = 4i32;
-            for (index, metric) in metrics.iter().enumerate() {
-                let w = if index + 1 == metrics.len() {
+            for index in 0..count {
+                let w = if index + 1 == count {
                     (width as i32 - 4 - x).max(1) as u32
                 } else {
                     cell_w
                 };
-                rects.push((*metric, (x, y, w, h)));
+                rects.push((x, y, w, h));
                 x += (cell_w + gap) as i32;
             }
             return rects;
         }
-        let base_height = (content_height / count).max(1);
+        let base_height = (content_height / count_u32).max(1);
         let mut y = header_height as i32;
-        for (index, metric) in metrics.iter().enumerate() {
+        for index in 0..count {
             let remaining = height as i32 - y;
             if remaining <= 0 {
                 break;
             }
-            let cell_height = if index + 1 == metrics.len() {
+            let cell_height = if index + 1 == count {
                 remaining.max(1)
             } else {
                 (base_height as i32).min(remaining)
@@ -1132,19 +1218,35 @@ impl StatsHistory {
             let x = 4i32;
             let w = width.saturating_sub(8).max(1);
             let h = (cell_height as u32).saturating_sub(2).max(1);
-            rects.push((*metric, (x, y, w, h)));
+            rects.push((x, y, w, h));
             y += cell_height;
         }
         rects
     }
 
+    pub fn chart_rects(&self, width: u32, height: u32) -> Vec<(Metric, (i32, i32, u32, u32))> {
+        let metrics = self.flags.visible();
+        metrics
+            .into_iter()
+            .zip(Self::layout_slots(self.flags.visible().len(), width, height))
+            .collect()
+    }
+
     pub fn render(&self, width: u32, height: u32) -> Image {
+        enum Panel {
+            Metric(Metric),
+            Cpu(usize),
+        }
+
         let width = width.max(1);
         let height = height.max(1);
         let theme = &self.theme;
         let mut image = Image::filled(width, height, theme.bg);
-        let rects = self.chart_rects(width, height);
-        if rects.is_empty() {
+        let mut panels: Vec<Panel> = self.flags.visible().into_iter().map(Panel::Metric).collect();
+        for cpu in self.visible_cpus() {
+            panels.push(Panel::Cpu(cpu));
+        }
+        if panels.is_empty() {
             image.text(6, 6, "stats: no metrics (button 3)", 1, theme.muted);
             return image;
         }
@@ -1153,7 +1255,8 @@ impl StatsHistory {
             image.text(4, 3, &header, 1, theme.accent);
         }
         let grid = theme.graph_grid;
-        for (metric, (rx, ry, rw, rh)) in rects {
+        let slots = Self::layout_slots(panels.len(), width, height);
+        for (panel, (rx, ry, rw, rh)) in panels.into_iter().zip(slots) {
             image.fill_rect(rx, ry, rw as i32, rh as i32, theme.graph_bg);
             for quarter in 1..4 {
                 let gy = ry + (rh as i32 * quarter) / 4;
@@ -1165,14 +1268,49 @@ impl StatsHistory {
                 gx += 20;
             }
             image.frame_rect(rx, ry, rw as i32, rh as i32, 1, theme.graph_border);
-            let color = metric.color_for(theme);
-            let values = &self.histories[metric.index()];
+            let (color, values, is_fraction, name, label): (
+                Rgba,
+                &VecDeque<f32>,
+                bool,
+                String,
+                String,
+            ) = match panel {
+                Panel::Metric(metric) => {
+                    let values = &self.histories[metric.index()];
+                    let latest = values.back().copied().unwrap_or(0.0);
+                    let label = format!(
+                        "{} {}",
+                        metric.name(),
+                        metric.format_value(latest, self.last.swap_used)
+                    );
+                    (
+                        metric.color_for(theme),
+                        values,
+                        metric.is_fraction(),
+                        metric.name().to_string(),
+                        label,
+                    )
+                }
+                Panel::Cpu(cpu) => {
+                    let values = &self.cpu_histories[cpu];
+                    let latest = values.back().copied().unwrap_or(0.0);
+                    let tint = match cpu % 4 {
+                        0 => theme.ok,
+                        1 => mix(theme.ok, theme.accent, 35),
+                        2 => mix(theme.ok, theme.warning, 35),
+                        _ => mix(theme.accent, theme.ok, 65),
+                    };
+                    let name = format!("cpu{cpu}");
+                    let label = format!("cpu{cpu} {:.0}%", latest * 100.0);
+                    (tint, values, true, name, label)
+                }
+            };
             if values.is_empty() {
-                image.text(rx + 4, ry + 2, metric.name(), 1, color);
+                image.text(rx + 4, ry + 2, &name, 1, color);
                 continue;
             }
             let scale = self.flags.scale.max(0.0001);
-            let max_value = if metric.is_fraction() {
+            let max_value = if is_fraction {
                 1.0
             } else {
                 let peak = values.iter().copied().fold(0.0f32, f32::max) * scale;
@@ -1200,12 +1338,6 @@ impl StatsHistory {
                     image.fill_rect(x, plot_bottom - bar_h, column_w, bar_h, color);
                 }
             }
-            let latest = values.back().copied().unwrap_or(0.0);
-            let label = format!(
-                "{} {}",
-                metric.name(),
-                metric.format_value(latest, self.last.swap_used)
-            );
             image.fill_rect(rx + 2, ry + 1, crate::canvas::text_width(&label, 1) + 4, 9, theme.graph_bg);
             image.text(rx + 4, ry + 2, &label, 1, color);
         }

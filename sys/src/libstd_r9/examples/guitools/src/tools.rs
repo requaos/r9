@@ -831,7 +831,8 @@ fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
     let duration = flags.duration_secs;
     let mut history = viewers::StatsHistory::with_theme(flags, Theme::active());
     sample_live_stats(&mut history);
-    let mut menu = Menu::new(&viewers::STATS_MENU);
+    let mut menu_cpu_count = history.cpu_count();
+    let mut menu = Menu::new(&history.menu_items());
     let mut open: Option<MenuHit> = None;
     let mut ticks: u64 = 0;
     paint_stats_window(&mut display, &history, &open, &menu)?;
@@ -856,11 +857,13 @@ fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
                         'l' => history.toggle_metric(viewers::Metric::Load),
                         'm' => history.toggle_metric(viewers::Metric::Mem),
                         'g' => history.toggle_metric(viewers::Metric::Gpu),
+                        'p' => history.toggle_all_cpus(),
                         'w' => history.toggle_metric(viewers::Metric::Swap),
                         's' => history.toggle_metric(viewers::Metric::Syscall),
                         'i' => history.toggle_metric(viewers::Metric::Intr),
                         'f' => history.toggle_metric(viewers::Metric::Fault),
                         'e' => history.toggle_metric(viewers::Metric::Ether),
+                        '0'..='9' => history.toggle_cpu((ch as u8 - b'0') as usize),
                         _ => {}
                     }
                     dirty = true;
@@ -874,7 +877,7 @@ fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
                         match hit.track(&mut menu, &m) {
                             MenuEvent::Tracking => open = Some(hit),
                             MenuEvent::Chosen(item) => {
-                                if history.apply_menu_item(item) {
+                                if history.apply_dynamic_menu_item(item) {
                                     exit = true;
                                 }
                                 dirty = true;
@@ -882,6 +885,10 @@ fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
                             MenuEvent::Cancelled => {}
                         }
                     } else if (m.buttons & BUTTON_3) != 0 {
+                        if history.cpu_count() != menu_cpu_count {
+                            menu_cpu_count = history.cpu_count();
+                            menu = Menu::new(&history.menu_items());
+                        }
                         let rect = display.screen_rect();
                         open = Some(MenuHit::start(
                             3,
