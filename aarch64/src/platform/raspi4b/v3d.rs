@@ -741,6 +741,7 @@ impl PlatformNative {
         ACTIVE_FENCE.store(0, Ordering::Release);
         FENCE_KIND.store(0, Ordering::Release);
         JOB_START_TICKS.store(0, Ordering::Release);
+        let _ = super::mailbox::set_virtual_offset(0, 0);
         recover_after_fault(self.dev)
     }
 

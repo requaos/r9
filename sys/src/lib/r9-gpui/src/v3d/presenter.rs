@@ -47,7 +47,7 @@ fn tile_alloc_size(width: u32, height: u32) -> u32 {
     let tiles_x = width.max(1).div_ceil(64);
     let tiles_y = height.max(1).div_ceil(64);
     let initial = align_up(64 * tiles_x * tiles_y, 4096);
-    initial + 8192 + 512 * 1024
+    initial + 8192 + 1024 * 1024
 }
 
 /// One GPU buffer object exposed by the native device.
@@ -600,9 +600,11 @@ fn draw_shadow(fb: &mut FrameBuilder, shadow: &Shadow) {
     }
     // Smooth multi-ring Gaussian-like feathering across [-blur .. +0.35*blur]
     // so the outermost edge starts at ~1-2% opacity with no hard step line.
-    let layers: usize = if shadow.blur_radius >= 6.0 { 10 } else { 6 };
+    // Keep shadow quads at the window's corner_radius (2 triangles per layer
+    // for square Plan 9 windows) so V3D 4.2 stays fast and never overflows VPM/PTB.
+    let layers: usize = if shadow.blur_radius >= 6.0 { 6 } else { 4 };
     let target_a = (shadow.color.a() as f32 / 255.0).clamp(0.01, 0.99);
-    let mut weights = [0.0f32; 10];
+    let mut weights = [0.0f32; 6];
     let mut weight_sum = 0.0f32;
     for i in 0..layers {
         let t = (i as f32 + 0.5) / layers as f32;
@@ -611,6 +613,7 @@ fn draw_shadow(fb: &mut FrameBuilder, shadow: &Shadow) {
         weight_sum += w;
     }
     let keep = 1.0 - target_a;
+    let radii = [shadow.corner_radius; 4];
     for i in 0..layers {
         let t = (i as f32 + 0.5) / layers as f32;
         // Negative inset expands outward to +blur_radius on outer rings,
@@ -624,9 +627,7 @@ fn draw_shadow(fb: &mut FrameBuilder, shadow: &Shadow) {
         let layer_a = (1.0 - keep.powf(frac)) * 255.0;
         let alpha = (layer_a.round() as u32).clamp(2, 255) as u8;
         let color = shadow.color.with_alpha(alpha);
-        let outset = (-inset).max(0.0);
-        let r = (shadow.corner_radius + outset * 0.75).max(0.0);
-        let points = rounded_rect_points(rect, [r; 4]);
+        let points = rounded_rect_points(rect, radii);
         let clip = clip_rect(rect, shadow.clip, fb.width, fb.height);
         fb.solid_draw(clip, &points, color);
     }
@@ -997,6 +998,10 @@ impl V3dPresenter {
 impl Drop for V3dPresenter {
     fn drop(&mut self) {
         let Ok(mut device) = self.device.try_borrow_mut() else { return };
+        if self.scanout_back {
+            let _ = device.flip(false);
+            self.scanout_back = false;
+        }
         for bo in [
             Some(self.code_bo),
             Some(self.data_bo),
