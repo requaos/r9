@@ -8,16 +8,26 @@ path=(/bin /arm64/bin /rc/bin .)
 prompt=('term% ' '	')
 
 # D-33 step 2: the plumber is a supervisor unit; the session mounts the
-# service it posts and exports $plumbsrv to rio and its windows.
+# service it posts and exports $plumbsrv to rio and its windows.  When the
+# active generation's manifest omits the unit, skip the bounded wait
+# entirely; an absent manifest (legacy/fixture boot) keeps it.
+plumber_wait=1
+if (test -e /cfg/r9/current/service.manifest) {
+	plumber_wait=0
+	if (coreutils grep -s '^UNIT id=plumber ' /cfg/r9/current/service.manifest >/dev/null)
+		plumber_wait=1
+}
 plumbsrv=()
-for (i in 1 2 3 4 5 6 7 8 9 10) {
-	if (~ $#plumbsrv 0) {
-		for (f in /srv/plumb.*) {
-			if (test -e $f)
-				plumbsrv=$f
+if (~ $plumber_wait 1) {
+	for (i in 1 2 3 4 5 6 7 8 9 10) {
+		if (~ $#plumbsrv 0) {
+			for (f in /srv/plumb.*) {
+				if (test -e $f)
+					plumbsrv=$f
+			}
+			if (~ $#plumbsrv 0)
+				/bin/coreutils sleep 1
 		}
-		if (~ $#plumbsrv 0)
-			/bin/coreutils sleep 1
 	}
 }
 if (! ~ $#plumbsrv 0)
