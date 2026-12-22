@@ -1080,15 +1080,6 @@ impl PlatformNative {
         Ok(())
     }
 
-    fn invalidate_all(&self) {
-        for bo in &self.bos {
-            crate::cache::invalidate_range(
-                crate::param::KZERO + bo.phys as usize,
-                bo.len as usize,
-            );
-        }
-    }
-
     fn release_overflow(&mut self) {
         clear_overflow_publish();
         for bo in self.overflow.drain(..) {
@@ -1473,7 +1464,11 @@ impl NativeV3dBackend for PlatformNative {
                 ACTIVE_FENCE.store(0, Ordering::Release);
                 FENCE_KIND.store(0, Ordering::Release);
                 self.release_overflow();
-                self.invalidate_all();
+                // No blanket BO invalidation: submit cleaned only the BOs the
+                // CPU wrote (write_bos), and the GPU writes the scanout/tile
+                // storage that the CPU does not read. CPU reads of a BO go
+                // through read_bo(), which invalidates exactly the requested
+                // range; explicit `sync` still cleans/invalidates a single BO.
                 return Ok(());
             }
             if FAULT_PENDING.load(Ordering::Acquire) {
