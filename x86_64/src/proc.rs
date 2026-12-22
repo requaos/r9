@@ -4233,12 +4233,12 @@ pub(crate) fn dump_proc_states() {
 /// while the sched loop runs, and its wake enqueues it — the pop finds
 /// it; the old skip-current scan bug of the cons read path has no
 /// analogue here).
-/// The marker's budget: the first cross-process switches print `sched: switch`
+/// The marker's budget: a few cross-process switches print `sched: switch`
 /// (the gates' and xtask's preemption proof).  Same-pid tick re-picks are
-/// silent: the per-byte port write under the console lock would otherwise
-/// stall boot at 115200 baud, and an unbounded marker becomes the eight-CPU
-/// tick convoy; steady-state switches stay silent.
-const SWITCH_MARKER_LIMIT: u64 = 64;
+/// silent, and the per-byte port write under the console lock would otherwise
+/// stall boot at 115200 baud; an unbounded marker becomes the eight-CPU tick
+/// convoy, so steady-state switches stay silent.
+const SWITCH_MARKER_LIMIT: u64 = 4;
 static SWITCH_MARKERS: AtomicU64 = AtomicU64::new(0);
 
 fn switch_marker_logged() -> bool {

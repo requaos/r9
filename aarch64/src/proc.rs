@@ -3252,12 +3252,12 @@ pub(crate) fn dump_proc_states() {
 /// Run queues: the static table, or a host test's private copy so one
 /// test's enqueues never meet another's on the global queues (tests run
 /// in parallel).
-/// The marker's budget: the first cross-process switches print `sched: switch`
+/// The marker's budget: a few cross-process switches print `sched: switch`
 /// (the gates' and xtask's preemption proof).  Same-pid tick re-picks are
-/// silent: the per-byte port write under the console lock would otherwise
-/// stall boot at 115200 baud, and an unbounded marker becomes the eight-CPU
-/// tick convoy; steady-state switches stay silent.
-const SWITCH_MARKER_LIMIT: u64 = 64;
+/// silent, and the per-byte port write under the console lock would otherwise
+/// stall boot at 115200 baud; an unbounded marker becomes the eight-CPU tick
+/// convoy, so steady-state switches stay silent.
+const SWITCH_MARKER_LIMIT: u64 = 4;
 static SWITCH_MARKERS: AtomicU64 = AtomicU64::new(0);
 
 fn switch_marker_logged() -> bool {
