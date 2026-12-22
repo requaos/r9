@@ -780,10 +780,9 @@ unsafe extern "C" fn note_handler() -> ! {
 #[unsafe(naked)]
 unsafe extern "C" fn note_handler() -> ! {
     core::arch::naked_asm!(
-        "ldr x0, [sp, #16]", // the note's text: the second argument
-        "mov x9, #-16",      // 16-byte align the stack for the call
-        "mov x10, sp",
-        "and x9, x10, x9",
+        "mov x10, sp",       // copy sp before any load (safe even if sp were 8-byte aligned)
+        "ldr x0, [x10, #16]", // the note's text: the second argument
+        "and x9, x10, #-16", // 16-byte align the stack for the call
         "mov sp, x9",
         // The call never returns: what stands after it is only for form.
         "bl {}",

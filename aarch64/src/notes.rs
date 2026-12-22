@@ -167,10 +167,11 @@ pub fn plan_delivery(
     }
     // The donor layout, arithmetic checked at every step (a pathological
     // user sp must refuse, never wrap into a "valid" low address):
-    //   nureg = sp - 256 - sizeof(Ureg), aligned down;
+    //   nureg = sp - 256 - sizeof(Ureg), 16-byte aligned so final_sp
+    //           (= nureg - 160) satisfies AArch64 SP_EL0 16-byte alignment;
     //   msg   = nureg - (8 + ERRMAX);
     //   sp    = msg - 3 words.
-    let nureg = sp.checked_sub(PRESERVE + frame_size).ok_or(NoteError::BadStack)? & !7u64;
+    let nureg = sp.checked_sub(PRESERVE + frame_size).ok_or(NoteError::BadStack)? & !15u64;
     let msg_va = nureg.checked_sub(CHAIN + err_max).ok_or(NoteError::BadStack)?;
     let final_sp = msg_va.checked_sub(HOMES).ok_or(NoteError::BadStack)?;
     let window_end = nureg.checked_add(frame_size).ok_or(NoteError::BadStack)?;
@@ -272,6 +273,7 @@ mod tests {
             .expect("the top stack page takes a note frame");
         assert_eq!(frame.stack, StackRange::new(TOS_END as u64, STACK_TOP as u64));
         assert!(frame.final_sp >= TOS_END as u64, "the window stays off the Tos page");
+        assert_eq!(frame.final_sp & 15, 0, "handler SP_EL0 must be 16-byte aligned");
 
         let sp = (TOS - 64) as u64;
         let frame = plan_delivery(sp, FRAME_SIZE, 128, true, &set)

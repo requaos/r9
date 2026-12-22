@@ -408,7 +408,7 @@ pub fn discover_hid_interfaces(
                     interface_num: iface.b_interface_number,
                     role,
                     ep_num: ep.endpoint_number(),
-                    max_packet_size: ep.max_packet_size().max(8),
+                    max_packet_size: ep.max_packet_size().max(3),
                     interval: ep.b_interval.max(1),
                     use_report_protocol: unifying && role == HidRole::Mouse,
                 });
