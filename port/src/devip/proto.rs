@@ -709,16 +709,16 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
             Ok(())
         }
         Proto::Udp => {
-            let (laddr, lport, raddr, ttl) = {
+            let (laddr, lport, raddr, ttl, ifindex) = {
                 let node = LockNode::new();
                 let t = conv::TABLES.lock(&node);
                 let c = &t.table(p)[id];
-                (c.laddr, c.lport, c.raddr, c.ttl)
+                (c.laddr, c.lport, c.raddr, c.ttl, c.ifindex)
             };
             let targets = if raddr == super::IP_NOADDR {
-                announce_targets(&laddr)
+                announce_targets(&laddr, ifindex)
             } else {
-                alloc::vec![select_core(&laddr, &raddr)]
+                alloc::vec![select_core_scoped(&laddr, &raddr, ifindex)]
             };
             let mut sockets: Vec<(stack::CoreSel, smoltcp::iface::SocketHandle)> = Vec::new();
             for &sel in &targets {
@@ -879,10 +879,24 @@ fn select_core(laddr: &[u8; 16], raddr: &[u8; 16]) -> stack::CoreSel {
     }
 }
 
+fn select_core_scoped(
+    laddr: &[u8; 16],
+    raddr: &[u8; 16],
+    ifindex: Option<usize>,
+) -> stack::CoreSel {
+    match ifindex {
+        Some(index) => stack::CoreSel::Ether(index),
+        None => select_core(laddr, raddr),
+    }
+}
+
 /// Wildcard announce targets: every bound Ethernet interface in
 /// deterministic interface-priority order; loopback when no Ethernet
-/// interface is bound.  An explicit local address selects just its core.
-fn announce_targets(laddr: &[u8; 16]) -> Vec<stack::CoreSel> {
+/// interface is bound. An explicit interface or local address selects one core.
+fn announce_targets(laddr: &[u8; 16], ifindex: Option<usize>) -> Vec<stack::CoreSel> {
+    if let Some(index) = ifindex {
+        return alloc::vec![stack::CoreSel::Ether(index)];
+    }
     if !is_unspecified_devip(laddr) {
         return alloc::vec![select_core(laddr, &super::IP_NOADDR)];
     }
@@ -911,7 +925,7 @@ fn announce_proto(p: Proto, id: usize) -> Result<()> {
                 let t = conv::TABLES.lock(&node);
                 (t.table(p)[id].lport, t.table(p)[id].laddr)
             };
-            let targets = announce_targets(&laddr);
+            let targets = announce_targets(&laddr, None);
             let mut pools: Vec<stack::AcceptPool> = Vec::new();
             for &sel in &targets {
                 match stack::AcceptPool::announce(stack::ACCEPT_POOL_DEPTH, lport, sel) {
@@ -1388,15 +1402,38 @@ fn udp_socket(laddr: [u8; 16], lport: u16, ttl: u32) -> Result<udp::Socket<'stat
     Ok(s)
 }
 
-/// udp's own ctl verb (udpctl, udp.c:513-526): `headers` sets the
-/// 52-byte prefix mode (headers = 7, "new headers format").  Anything
-/// else is the generic dispatch's unknown-verb error.
+fn udp_interface_index(text: &[u8]) -> Option<usize> {
+    let digits = text.strip_prefix(b"ether")?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    digits.iter().try_fold(0usize, |value, digit| {
+        value.checked_mul(10)?.checked_add(usize::from(*digit - b'0'))
+    })
+}
+
+/// udp's own ctl verbs: `headers` enables the 52-byte prefix mode and
+/// `interface etherN` scopes a subsequent connect/announce to one NIC.
 fn udp_ctl(id: usize, verb: &[u8], args: &[&[u8]]) -> Result<()> {
     match verb {
         b"headers" if args.is_empty() => {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
             t.table_mut(Proto::Udp)[id].headers = 7;
+            Ok(())
+        }
+        b"interface" if args.len() == 1 => {
+            let index = udp_interface_index(args[0]).ok_or("bad interface")?;
+            let node = LockNode::new();
+            let mut t = conv::TABLES.lock(&node);
+            let c = &mut t.table_mut(Proto::Udp)[id];
+            if c.state != conv::ConvState::Idle {
+                return Err("connection in use");
+            }
+            if !stack::ether_bound_if(index) {
+                return Err("devip: no bound medium");
+            }
+            c.ifindex = Some(index);
             Ok(())
         }
         _ => Err("unknown control request"),
@@ -1594,7 +1631,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     // source port at connect/announce — the man's "the kernel overrides
     // the user-specified local port with the announced one" is thus
     // enforced by construction on every write.)
-    let (own_socks, own_sel, raddr, rport, laddr, lport, headers, announcer) = {
+    let (own_socks, own_sel, raddr, rport, laddr, lport, headers, announcer, ifindex) = {
         let node = LockNode::new();
         let t = conv::TABLES.lock(&node);
         let c = &t.table(Proto::Udp)[id];
@@ -1610,6 +1647,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
             c.lport,
             c.headers == 7,
             c.announcer,
+            c.ifindex,
         )
     };
     let spawned = own_socks.is_empty();
@@ -1662,7 +1700,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     let desired_sel = if spawned {
         own_sel
     } else {
-        select_core(&laddr16, &daddr16)
+        select_core_scoped(&laddr16, &daddr16, ifindex)
     };
     let (sel, h) = candidates
         .iter()
@@ -1682,7 +1720,16 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     let dst = ip_of(&daddr16);
     let local = local_of(&laddr16)
         .filter(|l| l.version() == dst.version())
-        .or_else(|| local_of(&super::ipifc::find_local_ip(&daddr16)));
+        .filter(|_| {
+            ifindex.is_none() || super::ipifc::core_for_local(&laddr16) == Some(sel)
+        })
+        .or_else(|| {
+            let selected = match ifindex {
+                Some(index) => super::ipifc::find_local_ip_if(index, &daddr16),
+                None => super::ipifc::find_local_ip(&daddr16),
+            };
+            local_of(&selected)
+        });
     // With no configured address, smoltcp drops a send whose local_address
     // is None. The DHCP accept-all marker permits an explicit unspecified
     // source (0.0.0.0 or ::) only when the conversation has no local address

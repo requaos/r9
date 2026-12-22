@@ -6050,6 +6050,112 @@ fn simultaneous_default_routes_precede_deterministically_and_use_prefer() {
 }
 
 #[test]
+fn scoped_udp_dhcp_clients_share_port_68_across_nics() {
+    use crate::devip::{arp, conv, ipifc, proto, route};
+    let _serial = fresh_scripted_stack();
+    arp::test_flush();
+    route::ctl(b"flush").expect("pin (dhcp-scope): flush routes");
+    install_scripted_pair(false);
+    let (id0, id1) = join_and_bind_pair();
+    ipifc::ctl(id0, b"add", &[b"10.0.0.10", b"255.255.255.0"])
+        .expect("pin (dhcp-scope): configure wired IPv4");
+    ipifc::ctl(id1, b"add", &[b"::", b"::"])
+        .expect("pin (dhcp-scope): wireless DHCP preconfig");
+
+    let dhcp0 = conv::conv_alloc(Proto::Udp).expect("pin (dhcp-scope): wired conv");
+    proto::ctl_write(Proto::Udp, dhcp0, b"interface ether0")
+        .expect("pin (dhcp-scope): scope wired conv");
+    proto::ctl_write(Proto::Udp, dhcp0, b"announce *!68")
+        .expect("pin (dhcp-scope): wired port 68");
+    proto::ctl_write(Proto::Udp, dhcp0, b"headers").expect("pin (dhcp-scope): wired headers");
+
+    let dhcp1 = conv::conv_alloc(Proto::Udp).expect("pin (dhcp-scope): wireless conv");
+    proto::ctl_write(Proto::Udp, dhcp1, b"interface ether1")
+        .expect("pin (dhcp-scope): scope wireless conv");
+    proto::ctl_write(Proto::Udp, dhcp1, b"announce *!68")
+        .expect("pin (dhcp-scope): wireless port 68 on a distinct NIC");
+    proto::ctl_write(Proto::Udp, dhcp1, b"headers").expect("pin (dhcp-scope): wireless headers");
+
+    let duplicate = conv::conv_alloc(Proto::Udp).expect("pin (dhcp-scope): duplicate conv");
+    proto::ctl_write(Proto::Udp, duplicate, b"interface ether1")
+        .expect("pin (dhcp-scope): scope duplicate conv");
+    assert!(
+        proto::ctl_write(Proto::Udp, duplicate, b"announce *!68").is_err(),
+        "the same NIC must still reject a duplicate port-68 announcement"
+    );
+    let wildcard = conv::conv_alloc(Proto::Udp).expect("pin (dhcp-scope): wildcard conv");
+    assert!(
+        proto::ctl_write(Proto::Udp, wildcard, b"announce *!68").is_err(),
+        "a wildcard announcement overlaps both scoped DHCP sockets"
+    );
+
+    let peer_mac0 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x50];
+    let peer_mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x51];
+    let peer_ip0 = Ipv4Address::new(10, 0, 0, 1);
+    let peer_ip1 = Ipv4Address::new(10, 0, 1, 1);
+    let mut discover = alloc_vec(52);
+    discover[0..16].copy_from_slice(&mapped(Ipv4Address::BROADCAST));
+    discover[48..50].copy_from_slice(&67u16.to_be_bytes());
+    discover[50..52].copy_from_slice(&68u16.to_be_bytes());
+    discover.extend_from_slice(b"discover");
+    let base0 = eth_tx_log(0).len();
+    let base1 = eth_tx_log(1).len();
+    proto::udp_write_data(dhcp1, &discover).expect("pin (dhcp-scope): wireless discovery write");
+    stack::drive_stack();
+    assert_eq!(eth_tx_log(0).len(), base0, "wireless DHCP must not transmit on ether0");
+    let log1 = eth_tx_log(1);
+    let frame = log1[base1..]
+        .iter()
+        .rev()
+        .find(|frame| frame.len() >= 14 && frame[12..14] == [0x08, 0x00])
+        .expect("pin (dhcp-scope): discovery frame on ether1");
+    let (src, dst, sport, dport, payload) = parse_udp4(&frame[14..]);
+    assert_eq!(src, Ipv4Address::UNSPECIFIED, "pre-lease wireless DHCP source");
+    assert_eq!(dst, Ipv4Address::BROADCAST);
+    assert_eq!((sport, dport), (68, 67));
+    assert_eq!(payload, b"discover");
+
+    ipifc::ctl(id1, b"remove", &[b"::", b"::"])
+        .expect("pin (dhcp-scope): remove wireless preconfig");
+    ipifc::ctl(id1, b"add", &[b"10.0.1.20", b"255.255.255.0"])
+        .expect("pin (dhcp-scope): wireless lease");
+    let base1 = eth_tx_log(1).len();
+    proto::udp_write_data(dhcp1, &discover).expect("pin (dhcp-scope): wireless renewal write");
+    stack::drive_stack();
+    let log1 = eth_tx_log(1);
+    let frame = log1[base1..]
+        .iter()
+        .rev()
+        .find(|frame| frame.len() >= 14 && frame[12..14] == [0x08, 0x00])
+        .expect("pin (dhcp-scope): renewal frame on ether1");
+    let (src, _, sport, dport, _) = parse_udp4(&frame[14..]);
+    assert_eq!(src, NIC1_IP, "post-lease wireless DHCP source");
+    assert_eq!((sport, dport), (68, 67));
+
+    push_eth_rx(
+        0,
+        1,
+        eth_udp4(NIC0_MAC, peer_mac0, peer_ip0, NIC0_IP, 67, 68, b"offer0"),
+    );
+    push_eth_rx(
+        1,
+        1,
+        eth_udp4(NIC1_MAC, peer_mac1, peer_ip1, NIC1_IP, 67, 68, b"offer1"),
+    );
+    let mut buf = alloc_vec(256);
+    let n = proto::udp_read_data(dhcp0, &mut buf).expect("pin (dhcp-scope): wired reply") as usize;
+    assert_eq!(&buf[52..n], b"offer0");
+    let n = proto::udp_read_data(dhcp1, &mut buf).expect("pin (dhcp-scope): wireless reply") as usize;
+    assert_eq!(&buf[52..n], b"offer1");
+
+    conv::conv_close(Proto::Udp, wildcard);
+    conv::conv_close(Proto::Udp, duplicate);
+    conv::conv_close(Proto::Udp, dhcp1);
+    conv::conv_close(Proto::Udp, dhcp0);
+    leave_and_unbind_pair(id0, id1);
+}
+
+#[test]
 fn outbound_selection_and_inbound_demux_per_interface() {
     use crate::devip::{arp, conv, ipifc, proto, route};
     let _serial = fresh_scripted_stack();

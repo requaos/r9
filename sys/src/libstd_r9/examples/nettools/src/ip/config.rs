@@ -454,9 +454,18 @@ pub fn cmd_ipconfig(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wr
         let mut net = RealNet::new(mtpt.as_str());
         let host = cfg.hostname.clone().unwrap_or_else(|| "r9".into());
         let xid = std::process::id() ^ 0x4448_4350;
+        let dhcp_iface = lifecycle::iface_name(&cfg.dev);
         let mut transport = || {
-            super::dhcp::NetDhcpTransport::on(RealNet::new(mtpt.as_str()), "255.255.255.255")
-                .map(|t| Box::new(t) as Box<dyn super::dhcp::DhcpTransport>)
+            if dhcp_iface.is_empty() {
+                super::dhcp::NetDhcpTransport::on(RealNet::new(mtpt.as_str()), "255.255.255.255")
+            } else {
+                super::dhcp::NetDhcpTransport::on_interface(
+                    RealNet::new(mtpt.as_str()),
+                    "255.255.255.255",
+                    &dhcp_iface,
+                )
+            }
+            .map(|t| Box::new(t) as Box<dyn super::dhcp::DhcpTransport>)
         };
         match dhcp_configure(&mut net, cfg.clone(), &host, xid, &mut transport) {
             Ok((leased, lease)) => {
@@ -684,8 +693,12 @@ fn run_lifecycle(mut base: IfaceConfig, host: String, mtpt: String, stderr: &mut
     let configurator = NetConfigurator::new(RealNet::new(mtpt.as_str()), base.clone(), host.clone());
     let mac = fallback_mac(&ifname);
     let net_root = mtpt.clone();
-    let transport = move |_iface: &str| -> Result<Box<dyn super::dhcp::DhcpTransport>, String> {
-        let t = super::dhcp::NetDhcpTransport::on(RealNet::new(net_root.as_str()), "255.255.255.255")?;
+    let transport = move |iface: &str| -> Result<Box<dyn super::dhcp::DhcpTransport>, String> {
+        let t = super::dhcp::NetDhcpTransport::on_interface(
+            RealNet::new(net_root.as_str()),
+            "255.255.255.255",
+            iface,
+        )?;
         Ok(Box::new(t))
     };
     let monitor = RealLinkMonitor::new(&mtpt, &ifname);

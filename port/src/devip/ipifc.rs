@@ -1159,6 +1159,15 @@ pub(crate) fn find_local_ip(raddr: &[u8; 16]) -> [u8; 16] {
     IP_NOADDR
 }
 
+/// Select a source address on one explicitly scoped Ethernet interface.
+pub(crate) fn find_local_ip_if(index: usize, raddr: &[u8; 16]) -> [u8; 16] {
+    let node = LockNode::new();
+    let guard = IFC.lock(&node);
+    guard.ethers.get(index).and_then(|slot| slot.as_ref()).map_or(IP_NOADDR, |ifc| {
+        find_local_ip_on(ifc, raddr)
+    })
+}
+
 /// ipforme (ipifc.c:1083-1098): is the address one of ours (the
 /// self-table), Runi-typed?  Used by setladdrport's "not a local IP
 /// address" check.

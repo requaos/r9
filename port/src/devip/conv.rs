@@ -241,6 +241,8 @@ pub(crate) struct Conv {
     pub(crate) sock: Option<SocketHandle>,
     /// Core selected at socket creation. The accept pool records its own selection.
     pub(crate) sel: super::stack::CoreSel,
+    /// Optional interface scope selected before a UDP connect/announce.
+    pub(crate) ifindex: Option<usize>,
     /// Extra sockets for a wildcard announce bound across interfaces;
     /// `sock`/`sel` remain the primary (first) interface's socket.
     pub(crate) extra_socks: Vec<(super::stack::CoreSel, SocketHandle)>,
@@ -311,6 +313,7 @@ impl Conv {
             maxfragsize: 0,
             sock: None,
             sel: super::stack::CoreSel::Loopback,
+            ifindex: None,
             extra_socks: Vec::new(),
             errq: VecDeque::new(),
             incall: VecDeque::new(),
@@ -839,22 +842,28 @@ pub(crate) fn setlport(t: &mut ConvTables, p: Proto, id: usize) -> Result<()> {
 }
 
 /// The quad-uniqueness check (setluniqueport, devip.c:731-759): another
-/// Connected/Announced conv with the same quad → "address in use".
+/// Connected/Announced conv with the same quad and overlapping interface
+/// scope → "address in use". Distinct explicitly scoped NICs may share a port.
 pub(crate) fn setluniqueport(t: &mut ConvTables, p: Proto, id: usize, lport: u16) -> Result<()> {
-    let (raddr, rport, laddr) = {
+    let (raddr, rport, laddr, ifindex) = {
         let c = &t.table(p)[id];
-        (c.raddr, c.rport, c.laddr)
+        (c.raddr, c.rport, c.laddr, c.ifindex)
     };
     for (x, xp) in t.table(p).iter().enumerate() {
         if x == id {
             continue;
         }
+        let scopes_overlap = match (ifindex, xp.ifindex) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
         if xp.inuse > 0
             && matches!(xp.state, ConvState::Connected | ConvState::Announced)
             && xp.lport == lport
             && xp.rport == rport
             && xp.raddr == raddr
             && xp.laddr == laddr
+            && scopes_overlap
         {
             return Err("address in use");
         }

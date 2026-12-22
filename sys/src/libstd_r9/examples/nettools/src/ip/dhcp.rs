@@ -536,11 +536,31 @@ impl NetDhcpTransport {
         NetDhcpTransport::on(crate::netio::RealNet::net(), server)
     }
 
-    pub fn on(mut net: crate::netio::RealNet, server: &str) -> Result<NetDhcpTransport, String> {
+    pub fn on(net: crate::netio::RealNet, server: &str) -> Result<NetDhcpTransport, String> {
+        Self::on_scoped(net, server, None)
+    }
+
+    pub fn on_interface(
+        net: crate::netio::RealNet,
+        server: &str,
+        iface: &str,
+    ) -> Result<NetDhcpTransport, String> {
+        Self::on_scoped(net, server, Some(iface))
+    }
+
+    fn on_scoped(
+        mut net: crate::netio::RealNet,
+        server: &str,
+        iface: Option<&str>,
+    ) -> Result<NetDhcpTransport, String> {
         use crate::netio::NetFs as _;
         let server: Ip = server.parse().map_err(|_| format!("dhcp: bad server address {server}"))?;
-        let conv = net
-            .announce("udp", &format!("*!{DHCP_CLIENT_PORT}"))
+        let conv = net.open_conv("udp").map_err(|e| format!("dhcp announce: {e}"))?;
+        if let Some(iface) = iface {
+            net.write_str(&format!("{conv}/ctl"), &format!("interface {iface}"))
+                .map_err(|e| format!("dhcp interface {iface}: {e}"))?;
+        }
+        net.write_str(&format!("{conv}/ctl"), &format!("announce *!{DHCP_CLIENT_PORT}"))
             .map_err(|e| format!("dhcp announce: {e}"))?;
         net.write_str(&format!("{conv}/ctl"), "headers")
             .map_err(|e| format!("dhcp headers: {e}"))?;
