@@ -669,6 +669,7 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
     };
     let mut env = Env(state.clone(), TestEnv(42));
     let mut core = Core::new(3, &[]);
+    let mut vault = None;
     let mut ctx = CoreCtx {
         ring: &mut core.ring,
         owner: "glenda",
@@ -680,6 +681,7 @@ fn noise_grant_and_cpu_admission_use_the_same_witnessed_snapshot() {
         log: &mut core.log,
         last_err: &mut core.err,
         env: &mut env,
+        vault: &mut vault,
     };
     let first = |x| client.start(NOW, v2::Secret::new([x; 32]), v2::Salt::new([x; 8])).unwrap();
     let (pending, msg) = first(11);

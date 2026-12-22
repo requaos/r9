@@ -78,6 +78,7 @@ struct Local {
     err: String,
     convs: Vec<FsState>,
     said: Vec<Vec<u8>>,
+    vault: Option<factotum::vault::VaultSession>,
 }
 
 impl Local {
@@ -91,6 +92,7 @@ impl Local {
             err: String::new(),
             convs: Vec::new(),
             said: Vec::new(),
+            vault: None,
         }
     }
 
@@ -120,6 +122,7 @@ macro_rules! ctx {
             log: &mut $s.log,
             last_err: &mut $s.err,
             env: &mut $s.env,
+            vault: &mut $s.vault,
         }
     };
 }

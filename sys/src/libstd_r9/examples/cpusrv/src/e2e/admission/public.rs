@@ -45,6 +45,7 @@ fn with_agent<T>(
 ) -> T {
     let mut core = Core::new(seed, &[]);
     let mut env = Agent(Arc::new(Mutex::new(resident)), TestEnv(seed));
+    let mut vault = None;
     run(&mut CoreCtx {
         ring: &mut core.ring,
         owner: "glenda",
@@ -56,6 +57,7 @@ fn with_agent<T>(
         log: &mut core.log,
         last_err: &mut core.err,
         env: &mut env,
+        vault: &mut vault,
     })
 }
 

@@ -73,6 +73,7 @@ impl Core {
     }
 
     fn ctl(&mut self, line: &str) {
+        let mut vault = None;
         let mut ctx = CoreCtx {
             ring: &mut self.ring,
             owner: "glenda",
@@ -84,6 +85,7 @@ impl Core {
             log: &mut self.log,
             last_err: &mut self.err,
             env: &mut self.env,
+            vault: &mut vault,
         };
         ctl_write(&mut ctx, line, false).expect("ctl");
     }
@@ -91,6 +93,7 @@ impl Core {
 
 impl RpcLine for Core {
     fn rpc(&mut self, line: &[u8]) -> Result<Vec<u8>, String> {
+        let mut vault = None;
         let mut ctx = CoreCtx {
             ring: &mut self.ring,
             owner: "glenda",
@@ -102,6 +105,7 @@ impl RpcLine for Core {
             log: &mut self.log,
             last_err: &mut self.err,
             env: &mut self.env,
+            vault: &mut vault,
         };
         rpc_write(&mut self.fss, line)?;
         let mut out = vec![0u8; 4096];

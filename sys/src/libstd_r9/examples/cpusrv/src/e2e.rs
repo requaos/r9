@@ -83,6 +83,7 @@ macro_rules! ctx {
             log: &mut $s.log,
             last_err: &mut $s.err,
             env: &mut $s.env,
+            vault: &mut None,
         }
     };
 }
