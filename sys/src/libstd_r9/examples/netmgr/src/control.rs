@@ -221,7 +221,7 @@ pub fn format_auto_status(status: &AutoStatus) -> String {
         status.pid,
         status.heartbeat_ms,
         status.ack,
-        status.result,
+        escape_wifi_value(&status.result),
         status.phase,
         status.adapter,
         bool_text(status.suppressed),
@@ -254,7 +254,10 @@ pub fn parse_auto_status(text: &str) -> AutoStatus {
             "pid" => status.pid = value.parse().unwrap_or(0),
             "heartbeat_ms" => status.heartbeat_ms = value.parse().unwrap_or(0),
             "ack" => status.ack = value.parse().unwrap_or(0),
-            "result" => status.result = value.to_string(),
+            "result" => {
+                status.result =
+                    unescape_wifi_value(value).unwrap_or_else(|_| value.to_string())
+            }
             "phase" => status.phase = value.to_string(),
             "adapter" => status.adapter = value.to_string(),
             "suppressed" => status.suppressed = parse_bool(value),

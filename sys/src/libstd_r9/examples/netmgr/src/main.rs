@@ -1,11 +1,20 @@
 //! `netmgr`: live rio GUI window for the network manager engine; `--once`
-//! prints a text status snapshot and exits.
+//! prints a text status snapshot and exits; `--auto` runs the serialized
+//! post-login sticky Wi-Fi controller.
+//!
+//! Service contract (`netmgr --auto`): automation owns all network mutations
+//! and writes `/tmp/netmgr.auto.status` (key=value, heartbeat every 500ms,
+//! command ack id/result, association vs DHCP-bound fields).  Manual clients
+//! write `/tmp/netmgr.auto.ctl` (`seq=N`, `op=connect|disconnect|forget|
+//! reconnect|refresh`, escaped values, never secrets) and wait for `ack=N`.
+//! The GUI forwards connect/disconnect/forget/refresh to an active daemon;
+//! with no active daemon the GUI is the sole manual owner (no automation).
 
 #![forbid(unsafe_code)]
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -13,14 +22,18 @@ use std::time::Duration;
 
 use netmgr::engine::UiAction;
 use netmgr::{
-    BackendSnapshot, FactotumBackend, LiveFactotumBackend, LiveNetBackend, MockFactotumBackend,
-    MockNetBackend, NetBackend, NetMgr, SecretString, poll_snapshot,
+    AUTO_POLL_MS, AutoStatus, BackendSnapshot, Controller, ControllerEvent, ControlCommand,
+    ControlRequest, DEFAULT_CONTROL_PATH, DEFAULT_STATUS_PATH, DhcpStatus, FactotumBackend,
+    LiveFactotumBackend, LiveNetBackend, MockFactotumBackend, MockNetBackend, NetBackend, NetMgr,
+    STATUS_MAX_AGE_MS, SecretString, format_auto_status, poll_snapshot, read_auto_status,
+    read_control_request, status_is_active, wall_clock_ms, write_auto_status,
+    write_control_request,
 };
 use r9_draw::Rectangle;
 use r9_draw::display::{Display, FsDrawTransport};
 use r9_draw::input::{BUTTON_1, BUTTON_3, Keyboardctl, MouseEvent, Mousectl};
 
-const USAGE: &str = "usage: netmgr [-w width] [-h height] [--demo] [--once]";
+const USAGE: &str = "usage: netmgr [-w width] [-h height] [--demo] [--once] [--auto]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Options {
@@ -28,11 +41,12 @@ struct Options {
     height: Option<i32>,
     demo: bool,
     once: bool,
+    auto: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { width: None, height: None, demo: false, once: false }
+        Self { width: None, height: None, demo: false, once: false, auto: false }
     }
 }
 
@@ -63,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--demo" => options.demo = true,
             "--once" => options.once = true,
+            "--auto" => options.auto = true,
             other => return Err(format!("netmgr: unknown argument {other:?}\n{USAGE}")),
         }
         index += 1;
@@ -151,6 +166,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.auto && options.once {
+        return run_auto_once(options.demo);
+    }
+    if options.auto {
+        return match run_auto(options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("netmgr: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if options.once {
         let mut engine = NetMgr::new();
         if options.demo {
@@ -176,6 +203,324 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("netmgr: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn auto_backends(
+    demo: bool,
+    demo_net: &Arc<Mutex<MockNetBackend>>,
+    demo_fact: &Arc<Mutex<MockFactotumBackend>>,
+) -> (Box<dyn NetBackend>, Box<dyn FactotumBackend>) {
+    if demo {
+        (Box::new(SharedNet(demo_net.clone())), Box::new(SharedFactotum(demo_fact.clone())))
+    } else {
+        (Box::new(LiveNetBackend::new()), Box::new(LiveFactotumBackend::new()))
+    }
+}
+
+fn auto_status(
+    controller: &Controller,
+    state: &str,
+    pid: u32,
+    heartbeat_ms: u64,
+    ack: u64,
+    result: &str,
+) -> AutoStatus {
+    let mut status = AutoStatus::from_report(controller.report().as_ref());
+    status.state = state.to_string();
+    status.pid = pid;
+    status.heartbeat_ms = heartbeat_ms;
+    status.ack = ack;
+    status.result = result.to_string();
+    status
+}
+
+fn log_events(events: &[ControllerEvent]) {
+    for event in events {
+        if event.is_error {
+            eprintln!("netmgr-auto: error: {}", event.text);
+        } else {
+            eprintln!("netmgr-auto: {}", event.text);
+        }
+    }
+}
+
+fn run_auto_once(demo: bool) -> ExitCode {
+    let (demo_net, demo_fact) = demo_backends();
+    let (mut net, mut fact) = auto_backends(demo, &demo_net, &demo_fact);
+    let mut controller = Controller::new();
+    let now = wall_clock_ms();
+    let events = controller.tick(net.as_mut(), fact.as_mut(), now);
+    log_events(&events);
+    let status = auto_status(&controller, "once", std::process::id(), now, 0, "");
+    print!("{}", format_auto_status(&status));
+    ExitCode::SUCCESS
+}
+
+fn run_auto(options: Options) -> Result<(), String> {
+    stop::install();
+    let (demo_net, demo_fact) = demo_backends();
+    let (mut net, mut fact) = auto_backends(options.demo, &demo_net, &demo_fact);
+    let ctl_path = PathBuf::from(DEFAULT_CONTROL_PATH);
+    let status_path = PathBuf::from(DEFAULT_STATUS_PATH);
+    let existing = read_auto_status(&status_path);
+    if let Some(status) = &existing
+        && status_is_active(status, wall_clock_ms(), STATUS_MAX_AGE_MS)
+    {
+        return Err("another netmgr --auto controller is already running".to_string());
+    }
+    let mut last_acked = existing.as_ref().map(|status| status.ack).unwrap_or(0);
+    if existing.is_none()
+        && let Ok(Some(stale)) = read_control_request(&ctl_path)
+    {
+        last_acked = stale.seq;
+    }
+    let mut last_result = existing.as_ref().map(|status| status.result.clone()).unwrap_or_default();
+    let mut controller = Controller::new();
+    let pid = std::process::id();
+    let mut last_ctl_error: Option<String> = None;
+    let initial = auto_status(&controller, "running", pid, wall_clock_ms(), last_acked, &last_result);
+    let _ = write_auto_status(&status_path, &initial);
+
+    loop {
+        let now = wall_clock_ms();
+        if stop::requested() {
+            let status = auto_status(&controller, "stopped", pid, now, last_acked, &last_result);
+            let _ = write_auto_status(&status_path, &status);
+            eprintln!("netmgr-auto: stopping");
+            return Ok(());
+        }
+
+        match read_control_request(&ctl_path) {
+            Ok(Some(request)) if request.seq > last_acked => {
+                last_ctl_error = None;
+                let events = controller.apply_manual(
+                    request.command.to_manual(),
+                    net.as_mut(),
+                    fact.as_mut(),
+                    now,
+                );
+                last_result = events
+                    .iter()
+                    .find(|event| event.is_error)
+                    .map(|event| format!("error: {}", event.text))
+                    .unwrap_or_else(|| "ok".to_string());
+                last_acked = request.seq;
+                log_events(&events);
+            }
+            Ok(_) => {
+                last_ctl_error = None;
+            }
+            Err(error) => {
+                if last_ctl_error.as_deref() != Some(error.as_str()) {
+                    eprintln!("netmgr-auto: control: {error}");
+                    last_ctl_error = Some(error);
+                }
+            }
+        }
+
+        let events = controller.tick(net.as_mut(), fact.as_mut(), now);
+        log_events(&events);
+        let status = auto_status(&controller, "running", pid, now, last_acked, &last_result);
+        if let Err(error) = write_auto_status(&status_path, &status)
+            && last_ctl_error.as_deref() != Some(error.as_str())
+        {
+            eprintln!("netmgr-auto: status: {error}");
+            last_ctl_error = Some(error);
+        }
+        std::thread::sleep(Duration::from_millis(AUTO_POLL_MS));
+    }
+}
+
+#[allow(unexpected_cfgs)]
+mod stop {
+    #[cfg(target_os = "r9")]
+    mod imp {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::os::r9::note::{Action, on_note};
+
+        static STOP: AtomicBool = AtomicBool::new(false);
+
+        fn handler(_note: &[u8]) -> Action {
+            STOP.store(true, Ordering::SeqCst);
+            Action::Continue
+        }
+
+        pub fn install() {
+            let _ = on_note(handler);
+        }
+
+        pub fn requested() -> bool {
+            STOP.load(Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(not(target_os = "r9"))]
+    mod imp {
+        pub fn install() {}
+        pub fn requested() -> bool {
+            false
+        }
+    }
+
+    pub use imp::{install, requested};
+}
+
+fn auto_daemon_active() -> bool {
+    read_auto_status(Path::new(DEFAULT_STATUS_PATH))
+        .is_some_and(|status| status_is_active(&status, wall_clock_ms(), STATUS_MAX_AGE_MS))
+}
+
+struct ForwardControl {
+    ctl_path: PathBuf,
+    status_path: PathBuf,
+    next_seq: u64,
+}
+
+impl ForwardControl {
+    fn new() -> Self {
+        let status = read_auto_status(Path::new(DEFAULT_STATUS_PATH));
+        let ack = status.as_ref().map(|status| status.ack).unwrap_or(0);
+        let ctl_seq = read_control_request(Path::new(DEFAULT_CONTROL_PATH))
+            .ok()
+            .flatten()
+            .map(|request| request.seq)
+            .unwrap_or(0);
+        Self {
+            ctl_path: PathBuf::from(DEFAULT_CONTROL_PATH),
+            status_path: PathBuf::from(DEFAULT_STATUS_PATH),
+            next_seq: ack.max(ctl_seq).saturating_add(1),
+        }
+    }
+
+    fn send(&mut self, command: ControlCommand) -> Result<(), String> {
+        let Some(status) = read_auto_status(&self.status_path) else {
+            return Err("auto controller status unavailable".to_string());
+        };
+        if !status_is_active(&status, wall_clock_ms(), STATUS_MAX_AGE_MS) {
+            return Err("auto controller is not running".to_string());
+        }
+        let seq = self.next_seq.max(status.ack.saturating_add(1));
+        let request = ControlRequest { seq, command };
+        write_control_request(&self.ctl_path, &request)
+            .map_err(|error| format!("auto control: {error}"))?;
+        self.next_seq = seq.saturating_add(1);
+        let deadline = wall_clock_ms().saturating_add(2_500);
+        loop {
+            if let Some(status) = read_auto_status(&self.status_path)
+                && status.ack >= seq
+            {
+                if status.result.is_empty() || status.result == "ok" {
+                    return Ok(());
+                }
+                let text = status.result.strip_prefix("error: ").unwrap_or(&status.result);
+                return Err(text.to_string());
+            }
+            if wall_clock_ms() >= deadline {
+                return Err("auto controller did not acknowledge command".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+struct ForwardingNetBackend {
+    live: LiveNetBackend,
+    control: Arc<Mutex<ForwardControl>>,
+}
+
+impl ForwardingNetBackend {
+    fn new(control: Arc<Mutex<ForwardControl>>) -> Self {
+        Self { live: LiveNetBackend::new(), control }
+    }
+}
+
+impl NetBackend for ForwardingNetBackend {
+    fn list_adapters(&mut self) -> Result<Vec<netmgr::Adapter>, String> {
+        self.live.list_adapters()
+    }
+
+    fn scan_wifi(&mut self, adapter: &str) -> Result<Vec<netmgr::ScanEntry>, String> {
+        self.live.scan_wifi(adapter)
+    }
+
+    fn trigger_scan(&mut self, adapter: &str) -> Result<(), String> {
+        if auto_daemon_active() {
+            lock(&self.control).send(ControlCommand::Refresh {
+                adapter: Some(adapter.to_string()),
+            })
+        } else {
+            self.live.trigger_scan(adapter)
+        }
+    }
+
+    fn connect_wifi(
+        &mut self,
+        adapter: &str,
+        essid: &str,
+        security: netmgr::WifiSecurity,
+        psk: Option<&SecretString>,
+    ) -> Result<(), String> {
+        if auto_daemon_active() {
+            lock(&self.control).send(ControlCommand::Connect {
+                adapter: adapter.to_string(),
+                essid: essid.to_string(),
+                security,
+            })
+        } else {
+            self.live.connect_wifi(adapter, essid, security, psk)
+        }
+    }
+
+    fn disconnect_wifi(&mut self, adapter: &str) -> Result<(), String> {
+        if auto_daemon_active() {
+            lock(&self.control).send(ControlCommand::Disconnect {
+                adapter: adapter.to_string(),
+            })
+        } else {
+            self.live.disconnect_wifi(adapter)
+        }
+    }
+
+    fn start_ip_config(&mut self, _adapter: &str, _generation: u64) -> Result<(), String> {
+        Err("IP configuration is owned by the netmgr --auto controller".to_string())
+    }
+
+    fn dhcp_status(&mut self, adapter: &str) -> Result<Option<DhcpStatus>, String> {
+        self.live.dhcp_status(adapter)
+    }
+}
+
+struct ForwardingFactotumBackend {
+    live: LiveFactotumBackend,
+    control: Arc<Mutex<ForwardControl>>,
+}
+
+impl ForwardingFactotumBackend {
+    fn new(control: Arc<Mutex<ForwardControl>>) -> Self {
+        Self { live: LiveFactotumBackend::new(), control }
+    }
+}
+
+impl FactotumBackend for ForwardingFactotumBackend {
+    fn list_saved(&mut self) -> Result<Vec<String>, String> {
+        self.live.list_saved()
+    }
+
+    fn retrieve(&mut self, essid: &str) -> Result<SecretString, String> {
+        self.live.retrieve(essid)
+    }
+
+    fn store(&mut self, essid: &str, secret: &SecretString) -> Result<(), String> {
+        self.live.store(essid, secret)
+    }
+
+    fn forget(&mut self, essid: &str) -> Result<(), String> {
+        if auto_daemon_active() {
+            lock(&self.control).send(ControlCommand::Forget { essid: essid.to_string() })
+        } else {
+            self.live.forget(essid)
         }
     }
 }
@@ -207,12 +552,18 @@ fn run(options: Options) -> Result<(), String> {
         Display::<FsDrawTransport>::connect().map_err(|error| format!("draw: {error}"))?;
 
     let (demo_net, demo_fact) = demo_backends();
-    let (mut ui_net, mut ui_fact): (Box<dyn NetBackend>, Box<dyn FactotumBackend>) = if options.demo
-    {
-        (Box::new(SharedNet(demo_net.clone())), Box::new(SharedFactotum(demo_fact.clone())))
-    } else {
-        (Box::new(LiveNetBackend::new()), Box::new(LiveFactotumBackend::new()))
-    };
+    let (mut ui_net, mut ui_fact): (Box<dyn NetBackend>, Box<dyn FactotumBackend>) =
+        if options.demo {
+            (Box::new(SharedNet(demo_net.clone())), Box::new(SharedFactotum(demo_fact.clone())))
+        } else {
+            // Mutations forward to the --auto daemon whenever its status is
+            // active; without a daemon this process is the sole manual owner.
+            let control = Arc::new(Mutex::new(ForwardControl::new()));
+            (
+                Box::new(ForwardingNetBackend::new(control.clone())),
+                Box::new(ForwardingFactotumBackend::new(control)),
+            )
+        };
 
     let mut engine = NetMgr::with_theme(netmgr::Theme::active());
     let screen = display.screen_rect();
@@ -499,5 +850,22 @@ mod tests {
         let cur = Rectangle::from_coords(944, 0, 1184, 88);
         let expanded = compute_expanded_rect(cur, screen, 396, 335);
         assert_eq!(expanded, Rectangle::from_coords(788, 0, 1184, 335));
+    }
+
+    #[test]
+    fn parse_args_supports_auto_once_demo_and_geometry() {
+        let args = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        let defaults = parse_args(&[]).unwrap();
+        assert!(!defaults.auto && !defaults.once && !defaults.demo);
+        let auto = parse_args(&args(&["--auto"])).unwrap();
+        assert!(auto.auto && !auto.once);
+        let once = parse_args(&args(&["--auto", "--once", "--demo"])).unwrap();
+        assert!(once.auto && once.once && once.demo);
+        let geometry = parse_args(&args(&["-w", "320", "-h", "200"])).unwrap();
+        assert_eq!((geometry.width, geometry.height), (Some(320), Some(200)));
+        assert!(parse_args(&args(&["--bogus"])).is_err());
+        assert!(parse_args(&args(&["-w", "0"])).is_err());
+        assert!(parse_args(&args(&["-w"])).is_err());
+        assert!(USAGE.contains("--auto"));
     }
 }
