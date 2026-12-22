@@ -191,6 +191,9 @@ pub struct V3dDesktopDiagnostics {
     pub gui_partial_reads: u64,
     pub gui_read_pixels: u64,
     pub gui_oversized_fallbacks: u64,
+    pub scene_rebuilds: u64,
+    pub pointer_only_frames: u64,
+    pub terminal_emits: u64,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -211,6 +214,8 @@ pub(super) struct V3dPerf {
     pub atlas_evictions: u64,
     pub atlas_uploads: u64,
     pub atlas_bytes: u64,
+    pub scene_rebuilds: u64,
+    pub pointer_only_frames: u64,
     pub bo_allocs: u64,
     pub bo_frees: u64,
     pub first_frame: bool,
@@ -242,6 +247,10 @@ pub(super) struct V3dDesktop {
     gui_partial_reads: u64,
     gui_read_pixels: u64,
     gui_oversized_fallbacks: u64,
+    base_scene: Option<Scene>,
+    scene_rebuilds: u64,
+    pointer_only_frames: u64,
+    terminal_emits: u64,
 }
 
 impl V3dDesktop {
@@ -294,6 +303,10 @@ impl V3dDesktop {
             gui_partial_reads: 0,
             gui_read_pixels: 0,
             gui_oversized_fallbacks: 0,
+            base_scene: None,
+            scene_rebuilds: 0,
+            pointer_only_frames: 0,
+            terminal_emits: 0,
         }
     }
 
@@ -343,6 +356,9 @@ impl V3dDesktop {
             gui_partial_reads: self.gui_partial_reads,
             gui_read_pixels: self.gui_read_pixels,
             gui_oversized_fallbacks: self.gui_oversized_fallbacks,
+            scene_rebuilds: self.scene_rebuilds,
+            pointer_only_frames: self.pointer_only_frames,
+            terminal_emits: self.terminal_emits,
         }
     }
 
@@ -358,7 +374,7 @@ impl V3dDesktop {
         let damaged_rects: Vec<Rectangle> = match &self.snapshot {
             Some(old) if !self.full => match old.damage(&snap) {
                 Some(mut found) => {
-                    found.append(&mut self.damage);
+                    found.append(&mut std::mem::take(&mut self.damage));
                     found
                 }
                 None => {
@@ -388,6 +404,30 @@ impl V3dDesktop {
             return Ok(None);
         }
 
+        let snapshot_unchanged = self.snapshot.as_ref() == Some(&snap);
+        let pointer_only = !full
+            && damaged_rects.is_empty()
+            && snapshot_unchanged
+            && self.base_scene.is_some();
+        if pointer_only {
+            let resets_before = self.poly_resets;
+            let cursor_tile = self.ensure_cursor_tile(&pointer);
+            if self.poly_resets == resets_before
+                && let Some(base) = self.base_scene.as_ref()
+            {
+                let mut scene = base.clone();
+                self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
+                let presented = self.presenter.render(&scene)?;
+                self.frames += 1;
+                self.pointer_only_frames += 1;
+                self.last_size = Some((presented.width, presented.height));
+                self.cursor = Some((origin, pointer));
+                self.snapshot = Some(snap);
+                return Ok(Some(presented));
+            }
+            self.base_scene = None;
+        }
+
         // Invalidate the monochrome glyph atlas if font metrics changed (config reload).
         let cell = desk.style.cell;
         let metrics = (cell.width, cell.height);
@@ -396,6 +436,7 @@ impl V3dDesktop {
             self.mono_resets += 1;
             self.font_epoch = self.font_epoch.wrapping_add(1).max(1);
             self.font_metrics = metrics;
+            self.base_scene = None;
         }
 
         // Prune closed GUI windows from the polychrome cache.
@@ -524,7 +565,28 @@ impl V3dDesktop {
             self.emit_menu(&mut scene, theme, menu, shadow, &mut font);
         }
 
+        self.base_scene = Some(scene.clone());
+        self.scene_rebuilds += 1;
+
         // Pointer cursor on top.
+        self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
+
+        let presented = self.presenter.render(&scene)?;
+        self.frames += 1;
+        self.last_size = Some((presented.width, presented.height));
+        self.cursor = Some((origin, pointer));
+        self.snapshot = Some(snap);
+        Ok(Some(presented))
+    }
+
+    fn append_pointer(
+        &self,
+        scene: &mut Scene,
+        screen: Rectangle,
+        origin: Point,
+        pointer: &Image,
+        cursor_tile: Option<AtlasTile>,
+    ) {
         if let Some(tile) = cursor_tile {
             let bounds = Rectangle::from_coords(
                 origin.x,
@@ -536,13 +598,6 @@ impl V3dDesktop {
             sprite.clip = screen;
             scene.push(ScenePrimitive::PolychromeSprite(sprite));
         }
-
-        let presented = self.presenter.render(&scene)?;
-        self.frames += 1;
-        self.last_size = Some((presented.width, presented.height));
-        self.cursor = Some((origin, pointer));
-        self.snapshot = Some(snap);
-        Ok(Some(presented))
     }
 
     fn emit_terminal(
@@ -554,6 +609,7 @@ impl V3dDesktop {
         term: &super::TermWindow,
         font: &mut ShellFont,
     ) {
+        self.terminal_emits += 1;
         let theme = &desk.style.theme;
         let sb = geom.scroll();
         if !sb.is_empty() {
@@ -838,6 +894,7 @@ impl V3dDesktop {
         self.poly_resets += 1;
         self.gui_cache.clear();
         self.cursor_tile = None;
+        self.base_scene = None;
     }
 
     fn read_gui_full(
@@ -1354,6 +1411,8 @@ impl V3dRecovery {
             atlas_evictions: presenter.atlas_evictions,
             atlas_uploads: presenter.atlas_uploads,
             atlas_bytes: presenter.atlas_bytes,
+            scene_rebuilds: self.desktop.as_ref().map_or(0, |d| d.scene_rebuilds),
+            pointer_only_frames: self.desktop.as_ref().map_or(0, |d| d.pointer_only_frames),
             bo_allocs: presenter.bo_allocations,
             bo_frees: presenter.bo_frees,
             first_frame: self.first_hardware_frame_at_ms.is_some(),
@@ -2437,6 +2496,97 @@ mod tests {
     fn assert_eq_clears(d: &V3dDesktopDiagnostics) {
         assert_eq!(d.presenter.atlas_poly_clears, 0);
         assert_eq!(d.presenter.atlas_clears, 1, "only the initial mono font-metric clear");
+    }
+
+
+    #[test]
+    fn v3d_pointer_only_moves_reuse_cached_base_scene() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, desk, gui) = test_env();
+        let first = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap().unwrap();
+        let d0 = v3d.diagnostics();
+        assert_eq!(d0.scene_rebuilds, 1);
+        assert_eq!(d0.pointer_only_frames, 0);
+        let emits0 = d0.terminal_emits;
+        assert!(emits0 >= 1);
+        let inserts0 = d0.presenter.atlas_inserts;
+        let base_after_first = v3d.base_scene.clone().expect("base scene cached");
+
+        // Pointer-only move: no scene rebuild, no terminal glyph re-emission.
+        let moved = v3d.present(&mut renderer, &desk, &gui, Point::new(320, 210)).unwrap().unwrap();
+        assert_eq!(moved.primitives, first.primitives);
+        assert_eq!(moved.draw_calls, first.draw_calls);
+        assert_eq!(state.borrow().submits, 2);
+        let d1 = v3d.diagnostics();
+        assert_eq!(d1.scene_rebuilds, 1, "pointer-only move reused cached base scene");
+        assert_eq!(d1.pointer_only_frames, 1);
+        assert_eq!(d1.terminal_emits, emits0, "terminal emission skipped");
+        assert_eq!(d1.presenter.atlas_inserts, inserts0);
+        assert_eq!(v3d.base_scene.as_ref(), Some(&base_after_first));
+
+        // Small damage forces one rebuild, then subsequent pointer moves reuse it.
+        let dirty = Rectangle::from_coords(30, 30, 60, 60);
+        v3d.invalidate(dirty);
+        let rebuilt = v3d.present(&mut renderer, &desk, &gui, Point::new(321, 211)).unwrap().unwrap();
+        assert_eq!(rebuilt.primitives, first.primitives);
+        let d2 = v3d.diagnostics();
+        assert_eq!(d2.scene_rebuilds, 2);
+        assert_eq!(d2.pointer_only_frames, 1);
+        assert_eq!(d2.terminal_emits, emits0 + 1);
+        let moves = 8;
+        for i in 0..moves {
+            let frame = v3d
+                .present(&mut renderer, &desk, &gui, Point::new(330 + i, 220 + i))
+                .unwrap();
+            assert!(frame.is_some());
+        }
+        let d3 = v3d.diagnostics();
+        assert_eq!(d3.scene_rebuilds, 2, "invalidation was consumed once");
+        assert_eq!(d3.pointer_only_frames, 1 + moves as u64);
+        assert_eq!(d3.terminal_emits, emits0 + 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_v3d_pointer_only_scene_cache() {
+        use std::time::Instant;
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, mut desk, gui) = test_env();
+        let text: String = (0..80).map(|i| format!("line {i:02}: the quick brown fox jumps over the lazy dog\n")).collect();
+        let id = desk.wm.visible_windows().first().copied().unwrap();
+        desk.apply_shell_output(id, &text);
+        let _ = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+        let moves = 200i32;
+        let start = Instant::now();
+        for i in 0..moves {
+            let at = Point::new(100 + i % 400, 100 + (i / 20) % 300);
+            let frame = v3d.present(&mut renderer, &desk, &gui, at).unwrap();
+            assert!(frame.is_some());
+        }
+        let cached = start.elapsed();
+        let d_cached = v3d.diagnostics();
+        // Baseline: force the old full scene rebuild on every pointer move.
+        let rebuilds_before = d_cached.scene_rebuilds;
+        let start = Instant::now();
+        for i in 0..moves {
+            v3d.base_scene = None;
+            let at = Point::new(110 + i % 400, 105 + (i / 20) % 300);
+            let frame = v3d.present(&mut renderer, &desk, &gui, at).unwrap();
+            assert!(frame.is_some());
+        }
+        let rebuilt = start.elapsed();
+        let d_rebuilt = v3d.diagnostics();
+        eprintln!(
+            "pointer-only scene cache {moves} moves: cached {:?} ({} rebuilds) vs forced rebuild {:?} ({} rebuilds)",
+            cached,
+            d_cached.scene_rebuilds - rebuilds_before,
+            rebuilt,
+            d_rebuilt.scene_rebuilds - rebuilds_before
+        );
+        assert_eq!(d_cached.scene_rebuilds - rebuilds_before, 0, "no scene rebuilds during pointer-only moves");
+        assert_eq!(d_rebuilt.scene_rebuilds - rebuilds_before, u64::from(moves as u32));
     }
 
 }

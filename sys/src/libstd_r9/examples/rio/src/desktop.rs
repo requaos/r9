@@ -2454,6 +2454,8 @@ pub struct PerfCounters {
     pub atlas_evictions: u64,
     pub atlas_uploads: u64,
     pub atlas_bytes: u64,
+    pub scene_rebuilds: u64,
+    pub pointer_only_frames: u64,
     pub v3d_bo_allocs: u64,
     pub v3d_bo_frees: u64,
     pub v3d_first_frame: bool,
@@ -2494,6 +2496,8 @@ impl PerfCounters {
             atlas_evictions: self.atlas_evictions - earlier.atlas_evictions,
             atlas_uploads: self.atlas_uploads - earlier.atlas_uploads,
             atlas_bytes: self.atlas_bytes - earlier.atlas_bytes,
+            scene_rebuilds: self.scene_rebuilds - earlier.scene_rebuilds,
+            pointer_only_frames: self.pointer_only_frames - earlier.pointer_only_frames,
             v3d_bo_allocs: self.v3d_bo_allocs - earlier.v3d_bo_allocs,
             v3d_bo_frees: self.v3d_bo_frees - earlier.v3d_bo_frees,
             v3d_first_frame: self.v3d_first_frame && !earlier.v3d_first_frame,
@@ -3922,6 +3926,8 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             perf.atlas_evictions = v3d.atlas_evictions;
             perf.atlas_uploads = v3d.atlas_uploads;
             perf.atlas_bytes = v3d.atlas_bytes;
+            perf.scene_rebuilds = v3d.scene_rebuilds;
+            perf.pointer_only_frames = v3d.pointer_only_frames;
             perf.v3d_bo_allocs = v3d.bo_allocs;
             perf.v3d_bo_frees = v3d.bo_frees;
             perf.v3d_first_frame = v3d.first_frame;
