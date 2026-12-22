@@ -1,6 +1,8 @@
 //! Fixed-cell shell font (design §6 "Font"): the builtin 5×7 face in a 6×8
 //! design box or a Plan 9 `.font` face, scaled into one cell per rune and
-//! cached as coverage masks.  Faces are read once in [`ShellFont::from_spec`].
+//! cached as coverage masks.  The primary face is read once in
+//! [`ShellFont::from_spec`]; fallback TTF faces load only when a rune is
+//! missing from every face already loaded.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -167,9 +169,30 @@ impl TtfFace {
     }
 }
 
+struct LazyFace {
+    path: String,
+    attempted: bool,
+    loaded: Option<TtfFace>,
+}
+
+impl LazyFace {
+    fn new(path: &str) -> Self {
+        Self { path: path.to_string(), attempted: false, loaded: None }
+    }
+
+    fn font(&mut self) -> Option<&TtfFace> {
+        if !self.attempted {
+            self.attempted = true;
+            self.loaded = TtfFace::load(&self.path).ok();
+        }
+        self.loaded.as_ref()
+    }
+}
+
 pub struct ShellFont {
     face: Option<FontFace>,
     ttf_faces: Vec<TtfFace>,
+    lazy_faces: Vec<LazyFace>,
     native_w: i32,
     native_h: i32,
     native_ascent: i32,
@@ -186,6 +209,10 @@ impl fmt::Debug for ShellFont {
             .field(
                 "ttf_faces",
                 &self.ttf_faces.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            )
+            .field(
+                "lazy_faces",
+                &self.lazy_faces.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             )
             .field("metrics", &self.metrics)
             .field("antialias", &self.antialias)
@@ -207,29 +234,26 @@ impl ShellFont {
     pub fn from_spec(spec: &FontSpec, source: &dyn FontAssetSource) -> (Self, Option<FontDiagnostic>) {
         match spec {
             FontSpec::Builtin { scale, size, line_spacing, padding, weight, antialias } => {
-                let font = Self::build(None, Vec::new(), None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
+                let font = Self::build(None, Vec::new(), Vec::new(), None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
                 (font, None)
             }
             FontSpec::Ttf { path, fallback_paths, scale, size, line_spacing, padding, weight, antialias } => {
                 let fail = |reason: String| FontDiagnostic { path: path.clone(), reason };
-                let (faces, native, diag) = match TtfFace::load(path) {
+                let (faces, lazy_faces, native, diag) = match TtfFace::load(path) {
                     Ok(primary) => {
                         let native = primary.native_metrics();
-                        let mut faces = vec![primary];
-                        for fallback in fallback_paths {
-                            if let Ok(face) = TtfFace::load(fallback) {
-                                faces.push(face);
-                            }
-                        }
-                        (faces, native, None)
+                        let lazy_faces =
+                            fallback_paths.iter().map(|fallback| LazyFace::new(fallback)).collect();
+                        (vec![primary], lazy_faces, native, None)
                     }
                     Err(reason) => {
-                        (Vec::new(), (BUILTIN_W, BUILTIN_H, BUILTIN_ASCENT), Some(fail(reason)))
+                        (Vec::new(), Vec::new(), (BUILTIN_W, BUILTIN_H, BUILTIN_ASCENT), Some(fail(reason)))
                     }
                 };
                 let font = Self::build(
                     None,
                     faces,
+                    lazy_faces,
                     Some(native),
                     *scale,
                     *size,
@@ -255,7 +279,7 @@ impl ShellFont {
                     Ok(face) => (Some(face), None),
                     Err(diag) => (None, Some(diag)),
                 };
-                let font = Self::build(face, Vec::new(), None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
+                let font = Self::build(face, Vec::new(), Vec::new(), None, *scale, *size, *line_spacing, *padding, *weight, *antialias);
                 (font, diag)
             }
         }
@@ -265,6 +289,7 @@ impl ShellFont {
     fn build(
         face: Option<FontFace>,
         ttf_faces: Vec<TtfFace>,
+        lazy_faces: Vec<LazyFace>,
         native: Option<(i32, i32, i32)>,
         scale: u32,
         size: u32,
@@ -291,6 +316,7 @@ impl ShellFont {
         Self {
             face,
             ttf_faces,
+            lazy_faces,
             native_w: nw,
             native_h: nh,
             native_ascent: na,
@@ -343,9 +369,27 @@ impl ShellFont {
         mask
     }
 
-    fn ttf_mask(&self, ch: char) -> Option<GlyphMask> {
-        let face = self.ttf_faces.iter().find(|face| face.has_glyph(ch))?;
+    fn ttf_mask(&mut self, ch: char) -> Option<GlyphMask> {
         let (w, h, ascent) = (self.metrics.width, self.metrics.height, self.metrics.ascent);
+        if !self.ttf_faces.iter().any(|face| face.has_glyph(ch)) {
+            let face = self.lazy_faces.iter_mut().find_map(|lazy| {
+                let face = lazy.font()?;
+                face.has_glyph(ch).then_some(face)
+            })?;
+            return Some(Self::rasterize_ttf(face, ch, w, h, ascent, self.antialias));
+        }
+        let face = self.ttf_faces.iter().find(|face| face.has_glyph(ch))?;
+        Some(Self::rasterize_ttf(face, ch, w, h, ascent, self.antialias))
+    }
+
+    fn rasterize_ttf(
+        face: &TtfFace,
+        ch: char,
+        w: i32,
+        h: i32,
+        ascent: i32,
+        antialias: bool,
+    ) -> GlyphMask {
         let (m, bitmap) = face.font.rasterize(ch, h.max(1) as f32);
         let mut cov = vec![0u8; (w * h) as usize];
         let top = ascent - m.ymin - m.height as i32;
@@ -361,14 +405,13 @@ impl ShellFont {
                     continue;
                 }
                 let Some(&value) = bitmap.get(base + col) else { continue };
-                let value =
-                    if self.antialias { value } else if value >= 128 { 255 } else { 0 };
+                let value = if antialias { value } else if value >= 128 { 255 } else { 0 };
                 if value != 0 {
                     cov[(dy * w + dx) as usize] = value;
                 }
             }
         }
-        Some(GlyphMask { width: w as u32, height: h as u32, coverage: cov })
+        GlyphMask { width: w as u32, height: h as u32, coverage: cov }
     }
 
     fn face_native(&mut self, ch: char) -> Option<Native> {

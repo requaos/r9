@@ -480,6 +480,52 @@ fn ttf_fallback_chain_resolves_pua_glyphs() {
 }
 
 #[test]
+fn ttf_fallbacks_load_only_when_a_rune_is_missing() {
+    let dir = TempDir::new();
+    let primary = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let fallback = dir.0.join("tiny-fallback.ttf");
+    let fallback_path = fallback.to_str().unwrap().to_string();
+
+    // The fallback file does not exist when the font is built; a lazy font
+    // reads it only when the missing rune is first requested.
+    let (mut font, diag) = ShellFont::from_spec(
+        &ttf(&primary, vec![fallback_path.clone()], 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert!(diag.is_none());
+    assert!(font.mask('A').coverage.iter().any(|&c| c > 0));
+    fs::write(&fallback, TTF_FALLBACK).unwrap();
+    let (mut fallback_only, _) = ShellFont::from_spec(
+        &ttf(&fallback_path, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    let icon = font.mask('\u{E0B0}');
+    assert!(icon.coverage.iter().any(|&c| c > 0));
+    assert_eq!(icon.coverage, fallback_only.mask('\u{E0B0}').coverage);
+
+    // A fallback present at construction is not opened either: deleting it
+    // before the missing rune leaves the primary replacement glyph intact.
+    let dir = TempDir::new();
+    let primary = dir.write("tiny-primary.ttf", TTF_PRIMARY);
+    let fallback_path = dir.write("tiny-fallback.ttf", TTF_FALLBACK);
+    let (mut font, diag) = ShellFont::from_spec(
+        &ttf(&primary, vec![fallback_path.clone()], 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert!(diag.is_none());
+    fs::remove_file(&fallback_path).unwrap();
+    let (mut primary_only, _) = ShellFont::from_spec(
+        &ttf(&primary, Vec::new(), 1, 0, FontWeight::Normal, true),
+        &MemSource::default(),
+    );
+    assert_eq!(
+        font.mask('\u{E0B0}').coverage,
+        primary_only.mask('\u{E0B0}').coverage,
+        "fallback was opened before the missing rune request"
+    );
+}
+
+#[test]
 fn ttf_pua_glyph_is_clamped_to_cell_bounds() {
     let dir = TempDir::new();
     let fallback_path = dir.write("tiny-fallback.ttf", TTF_FALLBACK);
