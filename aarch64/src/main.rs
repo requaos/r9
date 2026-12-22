@@ -927,6 +927,8 @@ fn exec_bootstrap(
     #[cfg(platform = "raspi4b")]
     platform::board::start_usb_hotplug_kproc();
     #[cfg(platform = "raspi4b")]
+    platform::board::start_wifi_kproc();
+    #[cfg(platform = "raspi4b")]
     platform::board::start_wifi_poller();
     // SMP-04/SMP-07 (D-26): start the DTB-declared secondaries only NOW —
     // after the bootstrap proc is built AND claimed (activate_first

@@ -4233,10 +4233,11 @@ pub(crate) fn dump_proc_states() {
 /// while the sched loop runs, and its wake enqueues it — the pop finds
 /// it; the old skip-current scan bug of the cons read path has no
 /// analogue here).
-/// The marker's budget: the first switches print `sched: switch` (the
-/// gates' and xtask's preemption proof).  The print is a per-byte port
-/// write under the console lock, so an unbounded marker becomes the
-/// eight-CPU tick convoy; steady-state switches stay silent.
+/// The marker's budget: the first cross-process switches print `sched: switch`
+/// (the gates' and xtask's preemption proof).  Same-pid tick re-picks are
+/// silent: the per-byte port write under the console lock would otherwise
+/// stall boot at 115200 baud, and an unbounded marker becomes the eight-CPU
+/// tick convoy; steady-state switches stay silent.
 const SWITCH_MARKER_LIMIT: u64 = 64;
 static SWITCH_MARKERS: AtomicU64 = AtomicU64::new(0);
 
@@ -4318,7 +4319,7 @@ fn pick_next() -> Option<*mut swtch::Context> {
         // preempted proc's pid when it published this switch's source.
         // PROC_TABLE → Console is the documented nesting order.
         let from = crate::dat::this_mach().sched_from.swap(0, Ordering::Relaxed);
-        if from != 0 && switch_marker_logged() {
+        if from != 0 && from != p.pid && switch_marker_logged() {
             println!("sched: switch {from}->{}", p.pid);
         }
         return Some(&mut p.context as *mut swtch::Context);

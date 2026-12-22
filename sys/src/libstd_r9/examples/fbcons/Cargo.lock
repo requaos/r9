@@ -403,6 +403,7 @@ dependencies = [
  "r9-9p",
  "r9-desktop-config",
  "r9-draw",
+ "r9-font",
  "vte",
 ]
 
@@ -617,6 +618,14 @@ version = "0.1.0"
 [[package]]
 name = "r9-draw"
 version = "0.1.0"
+
+[[package]]
+name = "r9-font"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "r9-desktop-config",
+]
 
 [[package]]
 name = "r9-identity-store"

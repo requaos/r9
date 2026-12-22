@@ -61,19 +61,21 @@ SECTIONS {
 	PROVIDE(edata_pa = LOADADDR(.data) + SIZEOF(.data));
 
 
-	.bss : ALIGN(4096) {
-		*(.bss*)
-		*(COMMON)
-		. = ALIGN(4096);
-	}
-
-	/* Reserve section for early pagetables. */
+	/* Reserve section for early pagetables.  Keep it before .bss: a
+	   PROGBITS section placed after the large NOBITS .bss pulls the whole
+	   .bss gap into the flat kernel8.img.  l.S zeroes this range before
+	   enabling the MMU, and vminit re-zeroes it from the allocator. */
 	.earlyvm_pagetables : ALIGN(4096) {
 		. += 32 * 4096;
 	}
 	PROVIDE(earlyvm_pagetables_pa = LOADADDR(.earlyvm_pagetables));
 	PROVIDE(eearlyvm_pagetables_pa = LOADADDR(.earlyvm_pagetables) + SIZEOF(.earlyvm_pagetables));
 
+	.bss : ALIGN(4096) {
+		*(.bss*)
+		*(COMMON)
+		. = ALIGN(4096);
+	}
 
 /* TODO Should this be here???  Better to put into the bss section later */
 	.end : ALIGN(2097152) {}

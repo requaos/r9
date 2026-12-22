@@ -1756,6 +1756,86 @@ fn load_wifi_blob(fat: &Fat32, names: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 #[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_INIT_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_INIT_LEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_INIT_STARTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn wifi_init_worker() -> ! {
+    let base = WIFI_INIT_BASE.load(core::sync::atomic::Ordering::Acquire);
+    let len = WIFI_INIT_LEN.load(core::sync::atomic::Ordering::Acquire) as usize;
+    init_wifi_at(base, len);
+    loop {
+        if port::kproc::sleep_ms(60_000).is_err() {
+            wait_us(60_000_000);
+        }
+    }
+}
+
+#[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+pub fn start_wifi_kproc() {
+    if WIFI_INIT_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if WIFI_INIT_BASE.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        WIFI_INIT_STARTED.store(false, core::sync::atomic::Ordering::Release);
+        return;
+    }
+    if let Err(e) = port::kproc::kproc_create("wifi-init", wifi_init_worker) {
+        WIFI_INIT_STARTED.store(false, core::sync::atomic::Ordering::Release);
+        println!("raspi4b: wifi init worker unavailable ({e}) — ethernet only");
+    }
+}
+
+#[cfg(not(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+)))]
+pub fn start_wifi_kproc() {}
+
+#[cfg(all(
     dev_ether,
     dev_sd,
     any(test, feature = "drv-sdhci"),
@@ -1763,6 +1843,24 @@ fn load_wifi_blob(fat: &Fat32, names: &[&[u8]]) -> Option<Vec<u8>> {
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 fn init_wifi(dt: &DeviceTree) {
+    let (base, len) = find_reg(dt, &["brcm,bcm2835-sdhci"], (EMMC1_FALLBACK_BASE, 0x100));
+    #[cfg(dev_exec)]
+    {
+        WIFI_INIT_BASE.store(base, core::sync::atomic::Ordering::Release);
+        WIFI_INIT_LEN.store(len as u64, core::sync::atomic::Ordering::Release);
+    }
+    #[cfg(not(dev_exec))]
+    init_wifi_at(base, len);
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn init_wifi_at(base: u64, len: usize) {
     let fat = match Fat32::open() {
         Ok(f) => f,
         Err(e) => {
@@ -1796,7 +1894,6 @@ fn init_wifi(dt: &DeviceTree) {
         println!("raspi4b: wifi power reset warn: {e} — probing emmc1 anyway");
     }
 
-    let (base, len) = find_reg(dt, &["brcm,bcm2835-sdhci"], (EMMC1_FALLBACK_BASE, 0x100));
     let Ok(block) = map_block("emmc1-wifi", base, len.max(0x100)) else {
         println!("raspi4b: wifi emmc1 map failed — ethernet only");
         return;
@@ -1819,7 +1916,8 @@ fn init_wifi(dt: &DeviceTree) {
         }
     };
     let init_div = sdhci_clock_divider(base_clk, 400_000, 312);
-    let run_div = sdhci_clock_divider(base_clk, 12_500_000, 10);
+    let fast_div = sdhci_clock_divider(base_clk, 25_000_000, 5);
+    let slow_div = sdhci_clock_divider(base_clk, 12_500_000, 10);
     if host.reset_all().is_err()
         || host.set_bus_power(BusVoltage::V3_3).is_err()
         || host.set_clock_divider(init_div).is_err()
@@ -1878,9 +1976,13 @@ fn init_wifi(dt: &DeviceTree) {
         return;
     }
     let _ = host.set_bus_width(BusWidth::Bits1);
-    if host.set_clock_divider(run_div).is_err() {
-        println!("raspi4b: wifi sdio clock switch failed — ethernet only");
-        return;
+    let mut run_div = fast_div;
+    if host.set_clock_divider(fast_div).is_err() {
+        run_div = slow_div;
+        if host.set_clock_divider(slow_div).is_err() {
+            println!("raspi4b: wifi sdio clock switch failed — ethernet only");
+            return;
+        }
     }
     let mut dev = Brcmf::with_config(
         WifiSdioBus::new(mmio),
@@ -1969,8 +2071,19 @@ fn init_wifi(dt: &DeviceTree) {
             }
             let _ = Sdhci::new(mmio).set_card_interrupt_enable(true);
             gic::enable(EMMC1_WIFI_IRQ, 0xA0);
+            ensure_wifi_poller();
+            let width = if drivers::sdhci::SdhciRegs::read8(
+                mmio,
+                drivers::sdhci::REG_HOST_CONTROL1,
+            ) & drivers::sdhci::HOST_CONTROL1_4BIT
+                != 0
+            {
+                4
+            } else {
+                1
+            };
             println!(
-                "raspi4b: wifi ether1 @ {base:#x} irq={EMMC1_WIFI_IRQ} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} fw={} nvram={} clm={}",
+                "raspi4b: wifi ether1 @ {base:#x} irq={EMMC1_WIFI_IRQ} width={width} div={run_div} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} fw={} nvram={} clm={}",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fw.len(), nvram.len(), clm.len()
             );
         }

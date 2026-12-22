@@ -29,8 +29,14 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
+struct LazyFace {
+    path: String,
+    loaded: Option<Font>,
+}
+
 pub struct UiFont {
-    faces: Vec<Font>,
+    primary: Option<Font>,
+    fallbacks: Mutex<Vec<LazyFace>>,
     configured_px: f32,
     antialias: bool,
     cache: Mutex<HashMap<(char, u16), Arc<CachedGlyph>>>,
@@ -64,19 +70,52 @@ impl UiFont {
     }
 
     pub fn from_paths(paths: &[String], configured_px: f32, antialias: bool) -> Self {
-        let mut faces = Vec::new();
+        let mut primary = None;
+        let mut fallbacks = Vec::new();
         for path in paths {
-            if let Ok(bytes) = fs::read(path)
-                && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
-            {
-                faces.push(font);
+            if primary.is_none() {
+                if let Ok(bytes) = fs::read(path)
+                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+                {
+                    primary = Some(font);
+                }
+            } else {
+                fallbacks.push(LazyFace { path: path.clone(), loaded: None });
             }
         }
-        Self { faces, configured_px, antialias, cache: Mutex::new(HashMap::new()) }
+        Self {
+            primary,
+            fallbacks: Mutex::new(fallbacks),
+            configured_px,
+            antialias,
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn has_ttf(&self) -> bool {
-        !self.faces.is_empty()
+        self.primary.is_some()
+    }
+
+    fn rasterize(&self, ch: char, px: f32) -> Option<(fontdue::Metrics, Vec<u8>)> {
+        let primary = self.primary.as_ref()?;
+        if primary.lookup_glyph_index(ch) != 0 {
+            return Some(primary.rasterize(ch, px));
+        }
+        let mut fallbacks = self.fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in fallbacks.iter_mut() {
+            if entry.loaded.is_none()
+                && let Ok(bytes) = fs::read(&entry.path)
+                && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+            {
+                entry.loaded = Some(font);
+            }
+            if let Some(font) = &entry.loaded
+                && font.lookup_glyph_index(ch) != 0
+            {
+                return Some(font.rasterize(ch, px));
+            }
+        }
+        Some(primary.rasterize(ch, px))
     }
 
     pub fn configured_px(&self) -> f32 {
@@ -94,7 +133,7 @@ impl UiFont {
     }
 
     fn glyph(&self, ch: char, px: f32) -> Option<Arc<CachedGlyph>> {
-        if self.faces.is_empty() {
+        if self.primary.is_none() {
             return None;
         }
         let px = px.clamp(6.0, 96.0);
@@ -105,12 +144,7 @@ impl UiFont {
                 return Some(Arc::clone(hit));
             }
         }
-        let face = self
-            .faces
-            .iter()
-            .find(|f| f.lookup_glyph_index(ch) != 0)
-            .unwrap_or(&self.faces[0]);
-        let (metrics, mut bitmap) = face.rasterize(ch, px);
+        let (metrics, mut bitmap) = self.rasterize(ch, px)?;
         if !self.antialias {
             for a in &mut bitmap {
                 *a = if *a >= 128 { 255 } else { 0 };
@@ -134,7 +168,7 @@ impl UiFont {
 
     /// Measure `text` pixel width at `px`, or `None` when no TTF is loaded.
     pub fn measure_width(&self, px: f32, text: &str) -> Option<i32> {
-        if self.faces.is_empty() {
+        if self.primary.is_none() {
             return None;
         }
         let mut w = 0.0f32;
@@ -157,10 +191,8 @@ impl UiFont {
         text: &str,
         mut plot: impl FnMut(i32, i32, u8),
     ) -> Option<i32> {
-        if self.faces.is_empty() {
-            return None;
-        }
-        let ascent = self.faces[0]
+        let primary = self.primary.as_ref()?;
+        let ascent = primary
             .horizontal_line_metrics(px)
             .map(|m| m.ascent.ceil() as i32)
             .unwrap_or((px * 0.8) as i32);
@@ -239,5 +271,22 @@ mod tests {
         let font = UiFont::from_paths(&[], 16.0, true);
         assert!(font.px_for_scale(1) >= 10.0 && font.px_for_scale(1) <= 12.0);
         assert!(font.px_for_scale(2) >= 14.0 && font.px_for_scale(2) <= 16.0);
+    }
+
+    #[test]
+    fn fallback_face_loads_only_for_missing_primary_glyph() {
+        let fixtures = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../libstd_r9/examples/rio/tests/fixtures"
+        );
+        let primary = format!("{fixtures}/tiny-primary.ttf");
+        let fallback = format!("{fixtures}/tiny-fallback.ttf");
+        let font = UiFont::from_paths(&[primary, fallback], 16.0, true);
+        assert!(font.has_ttf());
+        assert!(font.fallbacks.lock().unwrap().iter().all(|f| f.loaded.is_none()));
+        assert!(font.measure_width(12.0, "AB").is_some());
+        assert!(font.fallbacks.lock().unwrap().iter().all(|f| f.loaded.is_none()));
+        assert!(font.measure_width(12.0, "\u{E0B0}").is_some());
+        assert!(font.fallbacks.lock().unwrap().iter().any(|f| f.loaded.is_some()));
     }
 }

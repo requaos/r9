@@ -3,8 +3,9 @@
 //! DejaVu Sans Mono Nerd Font fallback) with graceful bitmap fallback.
 
 use std::fs;
+use std::sync::Mutex;
 
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use guitools::canvas::Draw;
 use guitools::pixel::{Image, Rgba};
 use r9_desktop_config::{FontSpec, load_active_resolved};
@@ -12,8 +13,14 @@ use r9_desktop_config::{FontSpec, load_active_resolved};
 pub const DEFAULT_FONT_PATH: &str = "/lib/font/ttf/HackNerdFontMono-Regular.ttf";
 pub const DEFAULT_FALLBACK_PATH: &str = "/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf";
 
+struct LazyFace {
+    path: String,
+    loaded: Option<Font>,
+}
+
 pub struct ConsoleFont {
-    faces: Vec<Font>,
+    primary: Option<Font>,
+    fallbacks: Mutex<Vec<LazyFace>>,
     base_px: f32,
 }
 
@@ -38,23 +45,50 @@ impl ConsoleFont {
     }
 
     pub fn from_paths(paths: &[String], base_px: f32) -> Self {
-        let mut faces = Vec::new();
+        let mut primary = None;
+        let mut fallbacks = Vec::new();
         for path in paths {
-            if let Ok(bytes) = fs::read(path)
-                && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
-            {
-                faces.push(font);
+            if primary.is_none() {
+                if let Ok(bytes) = fs::read(path)
+                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+                {
+                    primary = Some(font);
+                }
+            } else {
+                fallbacks.push(LazyFace { path: path.clone(), loaded: None });
             }
         }
-        Self { faces, base_px }
+        Self { primary, fallbacks: Mutex::new(fallbacks), base_px }
     }
 
     pub fn has_ttf(&self) -> bool {
-        !self.faces.is_empty()
+        self.primary.is_some()
     }
 
     pub fn base_px(&self) -> f32 {
         self.base_px
+    }
+
+    fn rasterize(&self, ch: char, px: f32) -> Option<(Metrics, Vec<u8>)> {
+        let primary = self.primary.as_ref()?;
+        if primary.lookup_glyph_index(ch) != 0 {
+            return Some(primary.rasterize(ch, px));
+        }
+        let mut fallbacks = self.fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in fallbacks.iter_mut() {
+            if entry.loaded.is_none()
+                && let Ok(bytes) = fs::read(&entry.path)
+                && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+            {
+                entry.loaded = Some(font);
+            }
+            if let Some(font) = &entry.loaded
+                && font.lookup_glyph_index(ch) != 0
+            {
+                return Some(font.rasterize(ch, px));
+            }
+        }
+        Some(primary.rasterize(ch, px))
     }
 
     /// Draw `text` at `(x, top_y)` with pixel size `px` (or scaled bitmap fallback),
@@ -69,23 +103,18 @@ impl ConsoleFont {
         text: &str,
         color: Rgba,
     ) -> i32 {
-        if self.faces.is_empty() {
+        let Some(primary) = self.primary.as_ref() else {
             raster.text(x, top_y, text, bitmap_scale, color);
             return x + text.chars().count() as i32 * 6 * bitmap_scale.max(1);
-        }
-        let ascent = self.faces[0]
+        };
+        let ascent = primary
             .horizontal_line_metrics(px)
             .map(|m| m.ascent.ceil() as i32)
             .unwrap_or((px * 0.8) as i32);
         let baseline = top_y + ascent;
         let mut pen_x = x as f32;
         for ch in text.chars() {
-            let face = self
-                .faces
-                .iter()
-                .find(|f| f.lookup_glyph_index(ch) != 0)
-                .unwrap_or(&self.faces[0]);
-            let (metrics, bitmap) = face.rasterize(ch, px);
+            let Some((metrics, bitmap)) = self.rasterize(ch, px) else { continue };
             let gx = pen_x.round() as i32 + metrics.xmin;
             let gy = baseline - metrics.height as i32 - metrics.ymin;
             blend_glyph(raster, gx, gy, metrics.width, metrics.height, &bitmap, color);
@@ -96,8 +125,7 @@ impl ConsoleFont {
 
     /// Width of one monospace cell at `px` for cursor underline sizing.
     pub fn cell_width(&self, px: f32, bitmap_scale: i32) -> i32 {
-        if let Some(face) = self.faces.first() {
-            let (metrics, _) = face.rasterize('M', px);
+        if let Some((metrics, _)) = self.rasterize('M', px) {
             metrics.advance_width.round().max(6.0) as i32
         } else {
             6 * bitmap_scale.max(1)
@@ -145,5 +173,27 @@ fn blend_glyph(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_face_loads_only_for_missing_primary_glyph() {
+        let fixtures = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../rio/tests/fixtures"
+        );
+        let primary = format!("{fixtures}/tiny-primary.ttf");
+        let fallback = format!("{fixtures}/tiny-fallback.ttf");
+        let font = ConsoleFont::from_paths(&[primary, fallback], 16.0);
+        assert!(font.has_ttf());
+        assert!(font.fallbacks.lock().unwrap().iter().all(|f| f.loaded.is_none()));
+        assert!(font.rasterize('A', 16.0).is_some());
+        assert!(font.fallbacks.lock().unwrap().iter().all(|f| f.loaded.is_none()));
+        assert!(font.rasterize('\u{E0B0}', 16.0).is_some());
+        assert!(font.fallbacks.lock().unwrap().iter().any(|f| f.loaded.is_some()));
     }
 }

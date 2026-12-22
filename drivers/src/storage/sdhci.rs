@@ -727,12 +727,13 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
     }
 
     fn wait_present(&self, mask: u32) -> Result<()> {
+        // Fast path: present state is one MMIO read; only inspect status on stall.
         for _ in 0..self.poll_limit {
-            let normal = self.regs.read16(REG_NORMAL_INT_STAT);
-            self.check_error(normal)?;
             if self.regs.read32(REG_PRESENT_STATE) & mask != 0 {
                 return Ok(());
             }
+            let normal = self.regs.read16(REG_NORMAL_INT_STAT);
+            self.check_error(normal)?;
         }
         Err("sdhci buffer timeout")
     }
