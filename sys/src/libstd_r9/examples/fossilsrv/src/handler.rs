@@ -786,7 +786,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             copy_out(&self.ctl_output, offset as usize, buf)
         } else if self.is_synthetic_dir(&path) {
             let listing = self.listing(fid)?;
-            copy_out(&listing, offset as usize, buf)
+            copy_dir_out(&listing, offset as usize, buf)
         } else {
             let is_dir = {
                 let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
@@ -794,7 +794,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             };
             if is_dir {
                 let listing = self.listing(fid)?;
-                copy_out(&listing, offset as usize, buf)
+                copy_dir_out(&listing, offset as usize, buf)
             } else {
                 self.read_file(fid, offset, buf)?
             }
@@ -1087,6 +1087,21 @@ fn qid_for(path: &[u8], directory: bool, size: u64, mtime: u64) -> Qid {
 fn copy_out(bytes: &[u8], offset: usize, buf: &mut [u8]) -> usize {
     let Some(rest) = bytes.get(offset..) else { return 0 };
     let n = rest.len().min(buf.len());
+    buf[..n].copy_from_slice(&rest[..n]);
+    n
+}
+
+/// 9P2000 read(5): directory reads must return an integral number of stat(5) records.
+fn copy_dir_out(bytes: &[u8], offset: usize, buf: &mut [u8]) -> usize {
+    let Some(rest) = bytes.get(offset..) else { return 0 };
+    let mut n = 0usize;
+    while n + 2 <= rest.len() {
+        let rec = 2 + u16::from_le_bytes([rest[n], rest[n + 1]]) as usize;
+        if n + rec > rest.len() || n + rec > buf.len() {
+            break;
+        }
+        n += rec;
+    }
     buf[..n].copy_from_slice(&rest[..n]);
     n
 }

@@ -390,19 +390,28 @@ impl UnionRead {
         self.seen.clear();
     }
 
-    /// Filter stat(5) records in `buf[..n]` in place, dropping any entry whose
-    /// name was already yielded by an earlier (higher-priority) union member.
-    fn dedup_stat_records(&mut self, buf: &mut [u8], n: usize) -> usize {
+    /// Filter complete stat(5) records in `buf[..n]` in place, dropping any entry
+    /// whose name was already yielded by an earlier (higher-priority) union member.
+    /// Returns `(consumed, kept)`: `consumed` stops at the last whole stat record
+    /// so a member that slices directory listings mid-record is re-read cleanly on
+    /// the next call instead of leaking a truncated record to userland.
+    fn dedup_stat_records(&mut self, buf: &mut [u8], n: usize) -> (usize, usize) {
         let mut pos = 0usize;
         let mut out = 0usize;
         while pos + 2 <= n {
             let rec_size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
             let total = 2 + rec_size;
-            if rec_size < 41 || pos + total > n {
-                // Unexpected trailing/non-stat bytes: keep verbatim.
-                let rem = n - pos;
-                buf.copy_within(pos..n, out);
-                return out + rem;
+            if rec_size < 41 {
+                if pos == 0 {
+                    return (n, n);
+                }
+                break;
+            }
+            if pos + total > n {
+                if pos == 0 {
+                    return (n, n);
+                }
+                break;
             }
             let name_len = u16::from_le_bytes([buf[pos + 41], buf[pos + 42]]) as usize;
             let keep = if 43 + name_len <= total {
@@ -424,7 +433,7 @@ impl UnionRead {
             }
             pos += total;
         }
-        out
+        (pos, out)
     }
 
     /// unionread: the next bytes of the union — the member's own read at
@@ -438,13 +447,17 @@ impl UnionRead {
                     continue;
                 }
             }
-            let Some(member) = self.umc.as_mut() else {
-                continue;
+            let n = {
+                let Some(member) = self.umc.as_mut() else {
+                    continue;
+                };
+                dev_read(member, buf, member.offset).unwrap_or(0)
             };
-            let n = dev_read(member, buf, member.offset).unwrap_or(0);
             if n > 0 {
-                member.offset += n;
-                let kept = self.dedup_stat_records(buf, n as usize);
+                let (consumed, kept) = self.dedup_stat_records(buf, n as usize);
+                if let Some(member) = self.umc.as_mut() {
+                    member.offset += if consumed > 0 { consumed as u64 } else { n };
+                }
                 if kept > 0 {
                     return kept as u64;
                 }

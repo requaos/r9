@@ -145,6 +145,8 @@ impl V3dDma for PlatformDma {
     fn alloc_buffer(&self, len: usize, align: usize) -> Result<u64> {
         let (phys, frames) = allocate_contiguous(len, align)
             .ok_or("v3d: contiguous DMA allocation failed")?;
+        let addr = crate::param::KZERO + phys.addr() as usize;
+        crate::cache::clean_invalidate_range(addr, frames * 4096);
         let alloc = DmaAlloc { phys: phys.addr(), frames, len };
         let node = LockNode::new();
         self.allocs.lock(&node).push(alloc);
@@ -391,6 +393,18 @@ fn wait_core(dev: &'static PlatformV3d, mask: u32, timeout_ms: u64, poll: bool) 
             return Ok(());
         }
         if super::timer::raw_counter().wrapping_sub(start) >= timeout {
+            let ct0cs = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0CS);
+            let ct0ca = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0CA);
+            let ct0ea = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0EA);
+            let ct1cs = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CS);
+            let ct1ca = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CA);
+            let ct1ea = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1EA);
+            let c_int = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CTL_INT_STS);
+            let h_int = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_INT_STS);
+            let vio = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_MMU_VIO_ADDR);
+            port::println!(
+                "raspi4b: v3d timeout want={mask:#x} done={bits:#x} ct0=[{ct0cs:#x},{ct0ca:#x},{ct0ea:#x}] ct1=[{ct1cs:#x},{ct1ca:#x},{ct1ea:#x}] int=[{c_int:#x},{h_int:#x}] vio={vio:#x}"
+            );
             return Err("v3d: GPU job timeout");
         }
         core::hint::spin_loop();
@@ -423,6 +437,7 @@ fn clear_rcl_selftest(dev: &'static PlatformV3d) -> Result<()> {
     let bcl = alloc_bo(dev, 4096, 64)?;
     let rcl = alloc_bo(dev, 4096, 64)?;
     let tile_alloc = alloc_bo(dev, 65536, 64)?;
+    let tile_state = alloc_bo(dev, 65536, 4096)?;
     let bcl_bytes = build_bcl(&BclConfig {
         width,
         height,
@@ -461,8 +476,8 @@ fn clear_rcl_selftest(dev: &'static PlatformV3d) -> Result<()> {
             dma_len: bcl.len,
             qma: Some(tile_alloc.gpu_va),
             qms: tile_alloc.len as u32,
-            enable_qts: false,
-            qts: 0,
+            enable_qts: true,
+            qts: tile_state.gpu_va,
         })?;
         wait_core(dev, V3D_INT_FLDONE, 500, true)?;
         v3d.submit_rcl(&job)?;
@@ -492,6 +507,7 @@ fn clear_rcl_selftest(dev: &'static PlatformV3d) -> Result<()> {
     free_bo(dev, output);
     free_bo(dev, bcl);
     free_bo(dev, rcl);
+    free_bo(dev, tile_state);
     free_bo(dev, tile_alloc);
     result
 }

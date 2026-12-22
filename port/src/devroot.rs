@@ -220,7 +220,14 @@ impl DevRoot {
             }
             let start = (off as usize).min(listing.len());
             let avail = &listing[start..];
-            let n = avail.len().min(buf.len());
+            let mut n = 0usize;
+            while n + 2 <= avail.len() {
+                let rec = 2 + u16::from_le_bytes([avail[n], avail[n + 1]]) as usize;
+                if n + rec > avail.len() || n + rec > buf.len() {
+                    break;
+                }
+                n += rec;
+            }
             buf[..n].copy_from_slice(&avail[..n]);
             n as u64
         } else if dir.qid == RAWIMG_QID {

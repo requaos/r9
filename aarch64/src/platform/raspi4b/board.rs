@@ -1648,41 +1648,42 @@ fn wifi_gpio_pinmux() -> Result<()> {
 ))]
 fn wifi_power_reset() -> Result<()> {
     use drivers::bcm2711_aux::{
-        build_set_gpio_config_request, build_set_gpio_state_request,
-        parse_set_gpio_config_response, parse_set_gpio_state_response,
+        MBOX_RESPONSE_BIT, build_set_gpio_config_request, build_set_gpio_state_request,
     };
     const WL_ON_EXPGPIO: u32 = 128 + 1;
+    // Always complete both 0 -> 1 transitions so WL_ON is never left powered off.
     let mut cfg_ok = true;
     for state in [0u32, 1] {
         let mut words = [0u32; 12];
         let bytes = build_set_gpio_config_request(&mut words, WL_ON_EXPGPIO, 1, 0, 0, 0, state)?;
         let len = bytes / 4;
         if mailbox::raw_property_call(&mut words[..len]).is_err()
-            || parse_set_gpio_config_response(&words[..len]).is_err()
+            || words[1] & MBOX_RESPONSE_BIT == 0
+            || words[5] != 0
         {
             cfg_ok = false;
-            break;
         }
         wait_us(if state == 0 { 20_000 } else { 200_000 });
     }
     if cfg_ok {
         return Ok(());
     }
+    let mut state_ok = true;
     for state in [0u32, 1] {
         let mut words = [0u32; 8];
         let bytes = build_set_gpio_state_request(&mut words, WL_ON_EXPGPIO, state)?;
         let len = bytes / 4;
         mailbox::raw_property_call(&mut words[..len])?;
-        if let Err(e) = parse_set_gpio_state_response(&words[..len]) {
+        if words[1] & MBOX_RESPONSE_BIT == 0 || words[5] != 0 {
+            state_ok = false;
             println!(
                 "raspi4b: wifi gpio mbox state={state} resp=[{:#x},{:#x},{:#x},{:#x},{:#x}]",
                 words[1], words[2], words[4], words[5], words[6]
             );
-            return Err(e);
         }
         wait_us(if state == 0 { 20_000 } else { 200_000 });
     }
-    Ok(())
+    if state_ok { Ok(()) } else { Err("bcm2711 mbox: wl_on gpio failed") }
 }
 
 #[cfg(all(
@@ -1784,9 +1785,13 @@ fn init_wifi(dt: &DeviceTree) {
         return;
     }
     wait_us(10_000);
-    let _ = host.go_idle_state();
+    if host.go_idle_state().is_err() {
+        let _ = host.reset_cmd();
+    }
     // SDIO §3.2: initial CMD5(arg=0) queries card OCR window before powering I/O.
-    let _ = host.send_command(Command::new(5, 0, ResponseType::R4));
+    if host.send_command(Command::new(5, 0, ResponseType::R4)).is_err() {
+        let _ = host.reset_cmd();
+    }
     let mut ready = false;
     let mut failures = 0u32;
     let mut last_err: Option<&'static str> = None;
@@ -1802,6 +1807,7 @@ fn init_wifi(dt: &DeviceTree) {
                 }
             }
             Err(e) => {
+                let _ = host.reset_cmd();
                 last_err = Some(e);
                 failures += 1;
                 if failures >= 16 {
