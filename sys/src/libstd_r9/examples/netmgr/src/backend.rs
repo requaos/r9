@@ -590,8 +590,37 @@ impl LiveNetBackend {
         self.status_dir.join(format!("ipconfig-{adapter}.status"))
     }
 
+    fn lock_path(&self, adapter: &str) -> PathBuf {
+        self.status_dir.join(format!("ipconfig-{adapter}.lock"))
+    }
+
     fn log_path(&self, adapter: &str) -> PathBuf {
         self.log_dir.join(format!("netmgr-ipconfig-{adapter}.log"))
+    }
+
+    /// Adopt an existing lifecycle daemon (normally the declarative network
+    /// hook's `ipconfig -L -6`) instead of spawning a competing configurator.
+    fn existing_lifecycle_active(&self, adapter: &str) -> bool {
+        let lock = self.lock_path(adapter);
+        let text = match read_text_file(&lock) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        if !std::path::Path::new("/proc").is_dir() {
+            return true;
+        }
+        let pid = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pid="))
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        match pid {
+            Some(pid) if std::path::Path::new(&format!("/proc/{pid}/status")).is_file() => true,
+            _ => {
+                let _ = fs::remove_file(&lock);
+                false
+            }
+        }
     }
 
     fn check_child(&mut self, adapter: &str) {
@@ -860,6 +889,9 @@ impl NetBackend for LiveNetBackend {
         if self.ether_root(adapter).is_none() {
             return Err(format!("no such interface {adapter}"));
         }
+        if self.existing_lifecycle_active(adapter) {
+            return Ok(());
+        }
         self.stop_child(adapter);
         self.exits.remove(adapter);
         fs::create_dir_all(&self.log_dir)
@@ -880,7 +912,7 @@ impl NetBackend for LiveNetBackend {
             .map_err(|error| format!("ipconfig log {}: {error}", log_path.display()))?;
         let mut command = Command::new(&self.ipconfig_bin);
         command
-            .args(["-L", "-h", &self.host, "ether", &format!("/net/{adapter}")])
+            .args(["-L", "-6", "-h", &self.host, "ether", &format!("/net/{adapter}")])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr_log));

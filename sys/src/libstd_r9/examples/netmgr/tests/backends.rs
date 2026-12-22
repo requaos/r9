@@ -228,6 +228,18 @@ fn live_net_backend_connect_does_not_spawn_dhcp_and_reads_linkgen_and_status() {
     let err = backend.start_ip_config("ether1", 1).unwrap_err();
     assert!(err.contains("ipconfig spawn"), "{err}");
     assert!(backend.start_ip_config("ether9", 1).unwrap_err().contains("no such interface"));
+
+    // The declarative network hook's lifecycle daemon is adopted, not doubled.
+    tree.write("state/ipconfig-ether1.lock", "pid=424242\n");
+    let adopted_logs = tree.path("adopted-logs");
+    let mut adopting = LiveNetBackend::with_roots([tree.root_str()]).with_ipconfig(
+        tree.path("no-such-ipconfig"),
+        &state_dir,
+        &adopted_logs,
+        "testhost",
+    );
+    adopting.start_ip_config("ether1", 2).unwrap();
+    assert!(!adopted_logs.exists(), "adopted lifecycle must not spawn a competing child");
 }
 
 #[cfg(unix)]
@@ -268,10 +280,16 @@ fn live_net_backend_start_ip_config_runs_long_lifecycle_redirects_log_and_report
     }
     let status = status.expect("child exit failure surfaced by dhcp_status");
     assert_eq!(status.state, "error");
-    assert!(status.error.as_deref().unwrap().contains("fake-ipconfig -L -h testhost ether /net/ether1"));
+    assert!(
+        status
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("fake-ipconfig -L -6 -h testhost ether /net/ether1")
+    );
     let log = tree.read("logs/netmgr-ipconfig-ether1.log");
     assert!(log.contains("starting ipconfig generation 5 for /net/ether1"));
-    assert!(log.contains("fake-ipconfig -L -h testhost ether /net/ether1"));
+    assert!(log.contains("fake-ipconfig -L -6 -h testhost ether /net/ether1"));
 }
 
 #[test]
