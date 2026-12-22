@@ -8,7 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::{Fsys, Rules};
-use r9_9p::{Msg, NOFID, Qid, Stat, read_message, write_message};
+use r9_9p::{
+    COMPOUND_ENOENT, COMPOUND_OK, Exts, FID_CURRENT, Msg, NOFID, Qid, Stat, STREAM_CREDIT,
+    STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ, VERSION_EXTENDED, VolatilityClass, decode_ext_msg,
+    encode_ext_msg, read_message, write_message,
+};
 use r9_plumb::{Plumbattr, Plumbmsg, pack, unpack};
 
 struct Duplex {
@@ -55,6 +59,19 @@ plumb client page $1\n";
 
 impl Client {
     fn new(rules: &str) -> Client {
+        let mut c = Client::new_version(rules, b"9P2000");
+        let r = c.rpc(Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: NOFID,
+            uname: b"glenda".to_vec(),
+            aname: Vec::new(),
+        });
+        assert!(matches!(r, Msg::Rattach { .. }), "{r:?}");
+        c
+    }
+
+    fn new_version(rules: &str, version: &[u8]) -> Client {
         let mut r = Rules::new();
         r.readrules("test", rules.as_bytes().to_vec()).unwrap();
         let started: Started = Arc::default();
@@ -71,17 +88,29 @@ impl Client {
             crate::serve(&mut conn, &mut fsys)
         });
         let mut c = Client { conn: Duplex { rx: crx, tx: ctx }, started, server: Some(server) };
-        let r = c.rpc(Msg::Tversion { tag: 0xffff, msize: 8192 + 24, version: b"9P2000".to_vec() });
-        assert!(matches!(r, Msg::Rversion { .. }), "{r:?}");
-        let r = c.rpc(Msg::Tattach {
+        let r = c.rpc(Msg::Tversion { tag: 0xffff, msize: 8192 + 24, version: version.to_vec() });
+        match r {
+            Msg::Rversion { version: got, .. } if version == VERSION_EXTENDED => {
+                assert_eq!(got, VERSION_EXTENDED)
+            }
+            Msg::Rversion { version: got, .. } => assert_eq!(got, b"9P2000".to_vec()),
+            other => panic!("version: {other:?}"),
+        }
+        c
+    }
+
+    fn new_extended(rules: &str) -> Client {
+        Client::new_version(rules, VERSION_EXTENDED)
+    }
+
+    fn attach_ext(&mut self, fid: u32) -> (Msg, Exts) {
+        self.rpc_ext(Msg::Tattach {
             tag: 1,
-            fid: 0,
+            fid,
             afid: NOFID,
             uname: b"glenda".to_vec(),
             aname: Vec::new(),
-        });
-        assert!(matches!(r, Msg::Rattach { .. }), "{r:?}");
-        c
+        })
     }
 
     fn send(&mut self, m: Msg) {
@@ -96,6 +125,38 @@ impl Client {
     fn rpc(&mut self, m: Msg) -> Msg {
         self.send(m);
         self.recv()
+    }
+
+    fn send_ext(&mut self, m: &Msg) {
+        let bytes = encode_ext_msg(m, &Exts::default()).expect("extended request");
+        write_message(&mut self.conn, &bytes).unwrap();
+    }
+
+    fn recv_ext(&mut self) -> (Msg, Exts) {
+        let bytes = read_message(&mut self.conn, 65536).unwrap().expect("a reply");
+        let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let (msg, frame) = decode_ext_msg(&bytes[..size]).expect("extended reply");
+        (msg, frame.exts.clone())
+    }
+
+    fn rpc_ext(&mut self, m: Msg) -> (Msg, Exts) {
+        self.send_ext(&m);
+        self.recv_ext()
+    }
+
+    fn walk_ext(&mut self, fid: u32, from: u32, name: &str) -> (Msg, Exts) {
+        self.rpc_ext(Msg::Twalk {
+            tag: 2,
+            fid: from,
+            newfid: fid,
+            wname: vec![name.as_bytes().to_vec()],
+        })
+    }
+
+    fn open_ext(&mut self, fid: u32, from: u32, name: &str, mode: u8) -> (Msg, Exts) {
+        let (r, _) = self.walk_ext(fid, from, name);
+        assert!(matches!(r, Msg::Rwalk { .. }), "walk {name}: {r:?}");
+        self.rpc_ext(Msg::Topen { tag: 3, fid, mode })
     }
 
     fn walk(&mut self, fid: u32, name: &str) -> Msg {
@@ -343,4 +404,284 @@ fn a_click_is_expanded_before_the_port_sees_it() {
     let got = unpack(&data).unwrap();
     assert_eq!((got.data, got.attr), (b"main.c".to_vec(), Vec::new()));
     assert!(matches!(c.recv(), Msg::Rwrite { .. }));
+}
+
+fn stream_msg(
+    tag: u16,
+    fid: u32,
+    stream_id: u32,
+    offset: u64,
+    count: u32,
+    flags: u16,
+) -> Msg {
+    Msg::Tstream {
+        tag,
+        fid_handle: (fid as u64).to_le_bytes(),
+        stream_id,
+        offset,
+        count,
+        flags,
+        data: Vec::new(),
+    }
+}
+
+fn compound_msg(tag: u16, ops: &[Msg]) -> Msg {
+    let mut op_stream = Vec::new();
+    for op in ops {
+        op_stream.extend_from_slice(&op.to_vec().unwrap());
+    }
+    Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream }
+}
+
+#[test]
+fn extended_version_carries_volatility_and_rules_revokes() {
+    let mut c = Client::new_extended(RULES);
+    let (r, exts) = c.attach_ext(0);
+    assert!(matches!(r, Msg::Rattach { .. }), "{r:?}");
+    let qv = exts.qid_volatility.expect("attach volatility");
+    assert_eq!(qv.class(), Some(VolatilityClass::Leased));
+    assert!(qv.lease_gen > 0);
+
+    let (r, exts) = c.walk_ext(1, 0, "rules");
+    assert!(matches!(r, Msg::Rwalk { .. }), "{r:?}");
+    let qv = exts.qid_volatility.expect("rules walk volatility");
+    assert_eq!(qv.class(), Some(VolatilityClass::Leased));
+    let (r, exts) = c.rpc_ext(Msg::Topen { tag: 3, fid: 1, mode: 0 });
+    assert!(matches!(r, Msg::Ropen { .. }), "{r:?}");
+    let qv = exts.qid_volatility.expect("rules open volatility");
+    assert_eq!(qv.class(), Some(VolatilityClass::Leased));
+    assert_eq!(qv.granted_mode, 1);
+    assert_eq!(qv.lease_gen, 1);
+    assert!(exts.stream_prio.is_none());
+
+    let (r, exts) = c.walk_ext(2, 0, "edit");
+    assert!(matches!(r, Msg::Rwalk { .. }), "{r:?}");
+    let qv = exts.qid_volatility.expect("port walk volatility");
+    assert_eq!(qv.class(), Some(VolatilityClass::Volatile));
+    assert_eq!(qv.lease_gen, 0);
+    assert!(exts.stream_prio.is_some());
+    let (r, exts) = c.rpc_ext(Msg::Topen { tag: 3, fid: 2, mode: 0 });
+    assert!(matches!(r, Msg::Ropen { .. }), "{r:?}");
+    let qv = exts.qid_volatility.expect("port open volatility");
+    assert_eq!(qv.class(), Some(VolatilityClass::Volatile));
+    assert_eq!(qv.granted_mode, 1);
+    let (tier, credit) = r9_9p::tlv::stream_prio_parts(exts.stream_prio.expect("stream mark"));
+    assert_eq!(tier, 2);
+    assert!(credit > 0);
+
+    let (r, _) = c.open_ext(3, 0, "rules", 1);
+    assert!(matches!(r, Msg::Ropen { .. }), "{r:?}");
+    let (r, exts) = c.rpc_ext(Msg::Twrite {
+        tag: 4,
+        fid: 3,
+        offset: 0,
+        data: b"type is text\nplumb to web\n\n".to_vec(),
+    });
+    assert!(matches!(r, Msg::Rwrite { .. }), "{r:?}");
+    assert!(!exts.qid_volatility.is_some());
+    let (revoke, _) = c.recv_ext();
+    match revoke {
+        Msg::TleaseRevoke { qid_path, lease_gen, target_mode, .. } => {
+            assert_eq!(qid_path, 1);
+            assert_eq!(lease_gen, 2);
+            assert_eq!(target_mode, 2);
+        }
+        other => panic!("expected rules lease revoke, got {other:?}"),
+    }
+    let (root_revoke, _) = c.recv_ext();
+    match root_revoke {
+        Msg::TleaseRevoke { qid_path, lease_gen, .. } => {
+            assert_eq!(qid_path, 0);
+            assert_eq!(lease_gen, 2);
+        }
+        other => panic!("expected root lease revoke, got {other:?}"),
+    }
+}
+
+#[test]
+fn extended_compound_reads_rules_and_root_listing() {
+    let mut c = Client::new_extended(RULES);
+    let (r, _) = c.attach_ext(0);
+    assert!(matches!(r, Msg::Rattach { .. }), "{r:?}");
+
+    let ops = [
+        Msg::Twalk {
+            tag: 10,
+            fid: 0,
+            newfid: FID_CURRENT,
+            wname: vec![b"rules".to_vec()],
+        },
+        Msg::Tstat { tag: 11, fid: FID_CURRENT },
+        Msg::Topen { tag: 12, fid: FID_CURRENT, mode: 0 },
+        Msg::Tread { tag: 13, fid: FID_CURRENT, offset: 0, count: 4096 },
+        Msg::Tclunk { tag: 14, fid: FID_CURRENT },
+    ];
+    let (reply, _) = c.rpc_ext(compound_msg(20, &ops));
+    let results = compound_results(&reply);
+    assert_eq!(results.len(), 5);
+    match &results[1] {
+        Msg::Rstat { stat, .. } => {
+            let (record, _) = Stat::decode(stat).unwrap();
+            assert_eq!(record.name, b"rules");
+        }
+        other => panic!("expected Rstat, got {other:?}"),
+    }
+    match &results[3] {
+        Msg::Rread { data, .. } => {
+            let text = String::from_utf8_lossy(data);
+            assert!(text.contains("plumb to edit"), "{text}");
+        }
+        other => panic!("expected Rread, got {other:?}"),
+    }
+
+    let ops = [
+        Msg::Twalk { tag: 30, fid: 0, newfid: FID_CURRENT, wname: Vec::new() },
+        Msg::Tstat { tag: 31, fid: FID_CURRENT },
+        Msg::Topen { tag: 32, fid: FID_CURRENT, mode: 0 },
+        Msg::Tread { tag: 33, fid: FID_CURRENT, offset: 0, count: 4096 },
+        Msg::Tclunk { tag: 34, fid: FID_CURRENT },
+    ];
+    let (reply, _) = c.rpc_ext(compound_msg(30, &ops));
+    let results = compound_results(&reply);
+    match &results[3] {
+        Msg::Rread { data, .. } => {
+            let mut rest = data.as_slice();
+            let mut names = Vec::new();
+            while let Some((stat, took)) = Stat::decode(rest) {
+                names.push(String::from_utf8_lossy(&stat.name).into_owned());
+                rest = &rest[took..];
+            }
+            for want in ["rules", "send", "edit"] {
+                assert!(names.contains(&want.to_string()), "{names:?}");
+            }
+        }
+        other => panic!("expected Rread, got {other:?}"),
+    }
+
+    let ops = [
+        Msg::Twalk {
+            tag: 40,
+            fid: 0,
+            newfid: FID_CURRENT,
+            wname: vec![b"nosuch".to_vec()],
+        },
+        Msg::Tstat { tag: 41, fid: FID_CURRENT },
+    ];
+    let (reply, _) = c.rpc_ext(compound_msg(40, &ops));
+    match reply {
+        Msg::Rcompound { num_completed, status, result_stream, .. } => {
+            assert_eq!((num_completed, status), (0, COMPOUND_ENOENT));
+            assert!(result_stream.is_empty());
+        }
+        other => panic!("expected Rcompound, got {other:?}"),
+    }
+}
+
+fn compound_results(reply: &Msg) -> Vec<Msg> {
+    let Msg::Rcompound { num_completed, status, result_stream, .. } = reply else {
+        panic!("expected Rcompound, got {reply:?}");
+    };
+    assert_eq!(*status, COMPOUND_OK);
+    let mut results = Vec::new();
+    let mut rest = result_stream.as_slice();
+    while !rest.is_empty() {
+        let (msg, took) = Msg::decode(rest).expect("compound result decodes");
+        results.push(msg);
+        rest = &rest[took..];
+    }
+    assert_eq!(results.len() as u16, *num_completed);
+    results
+}
+
+#[test]
+fn extended_tstream_parks_for_a_port_message_and_keeps_classic_fallback() {
+    let mut c = Client::new_extended(RULES);
+    let (r, _) = c.attach_ext(0);
+    assert!(matches!(r, Msg::Rattach { .. }), "{r:?}");
+    let (r, _) = c.open_ext(1, 0, "send", 1);
+    assert!(matches!(r, Msg::Ropen { .. }), "{r:?}");
+    let (r, exts) = c.open_ext(2, 0, "edit", 0);
+    assert!(matches!(r, Msg::Ropen { .. }), "{r:?}");
+    assert!(exts.stream_prio.is_some());
+
+    let (r, exts) = c.rpc_ext(stream_msg(30, 2, 7, 0, 0, STREAM_OPEN_READ));
+    match r {
+        Msg::Rstream { stream_id, chunk_seq, data, .. } => {
+            assert_eq!((stream_id, chunk_seq), (7, 0));
+            assert!(data.is_empty());
+        }
+        other => panic!("expected Rstream open, got {other:?}"),
+    }
+    let (tier, credit) = r9_9p::tlv::stream_prio_parts(exts.stream_prio.expect("stream credit"));
+    assert_eq!(tier, 2);
+    assert_eq!(credit, 64 * 1024);
+    assert_eq!(
+        exts.qid_volatility.unwrap().class(),
+        Some(VolatilityClass::Volatile)
+    );
+
+    // A stream read with no queued message parks until the send arrives.
+    c.send_ext(&stream_msg(31, 2, 7, 0, 8192, STREAM_OPEN_READ | STREAM_DATA));
+    c.send_ext(&Msg::Twrite { tag: 40, fid: 1, offset: 0, data: pack(&text("main.c")) });
+    let (r, exts) = c.recv_ext();
+    let data = match r {
+        Msg::Rstream { tag, stream_id, chunk_seq, data } => {
+            assert_eq!((tag, stream_id), (31, 7));
+            assert_eq!(chunk_seq, data.len() as u64);
+            data
+        }
+        other => panic!("expected parked Rstream, got {other:?}"),
+    };
+    let mut want = text("main.c");
+    want.dst = b"edit".to_vec();
+    assert_eq!(unpack(&data), Some(want));
+    let (_, left) = r9_9p::tlv::stream_prio_parts(exts.stream_prio.unwrap());
+    assert_eq!(left, credit - data.len() as u32);
+    let (r, _) = c.recv_ext();
+    assert!(matches!(r, Msg::Rwrite { tag: 40, .. }), "{r:?}");
+
+    let (r, exts) = c.rpc_ext(stream_msg(32, 2, 7, 0, 0, STREAM_CREDIT));
+    assert!(matches!(r, Msg::Rstream { stream_id: 7, data, .. } if data.is_empty()));
+    assert_eq!(
+        r9_9p::tlv::stream_prio_parts(exts.stream_prio.unwrap()).1,
+        credit
+    );
+    let (r, _) = c.rpc_ext(stream_msg(33, 2, 7, 0, 0, STREAM_FIN));
+    assert!(matches!(r, Msg::Rstream { stream_id: 7, data, .. } if data.is_empty()));
+    let (r, _) = c.rpc_ext(stream_msg(34, 2, 7, 0, 16, STREAM_DATA));
+    match r {
+        Msg::Rerror { ename, .. } => assert_eq!(ename, b"stream is not open"),
+        other => panic!("expected Rerror, got {other:?}"),
+    }
+
+    // Classic Tread still works on the same port fid in an extended session.
+    c.send_ext(&Msg::Tread { tag: 35, fid: 2, offset: 0, count: 8192 });
+    c.send_ext(&Msg::Twrite { tag: 41, fid: 1, offset: 0, data: pack(&text("x.c")) });
+    let (r, _) = c.recv_ext();
+    let Msg::Rread { tag: 35, data } = r else { panic!("{r:?}") };
+    let mut want = text("x.c");
+    want.dst = b"edit".to_vec();
+    assert_eq!(unpack(&data), Some(want));
+    let (r, _) = c.recv_ext();
+    assert!(matches!(r, Msg::Rwrite { tag: 41, .. }), "{r:?}");
+}
+
+#[test]
+fn classic_version_fallback_keeps_classic_frames() {
+    let mut c = Client::new_version(RULES, b"9P2000.L");
+    let r = c.rpc(Msg::Tattach {
+        tag: 1,
+        fid: 0,
+        afid: NOFID,
+        uname: b"glenda".to_vec(),
+        aname: Vec::new(),
+    });
+    assert!(matches!(r, Msg::Rattach { .. }), "{r:?}");
+    let r = c.rpc(Msg::Twalk { tag: 2, fid: 0, newfid: 1, wname: vec![b"edit".to_vec()] });
+    assert!(matches!(r, Msg::Rwalk { .. }), "{r:?}");
+    let ops = [Msg::Tstat { tag: 3, fid: FID_CURRENT }];
+    let r = c.rpc(compound_msg(4, &ops));
+    assert_eq!(ename(&r), "bad fcall type");
+    let r = c.rpc(stream_msg(5, 1, 1, 0, 0, STREAM_OPEN_READ));
+    assert_eq!(ename(&r), "bad fcall type");
 }

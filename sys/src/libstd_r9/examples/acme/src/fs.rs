@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 use r9_draw::geom::Rectangle;
 
 use crate::addr::{RuneRange, TextBuf, eval_address};
@@ -800,6 +800,7 @@ pub const EBADEVENT: &str = "bad event syntax";
 /// event arrives, as Harvey's `xfideventread` sleeps.
 pub const EVENT_WAIT: &str = "acme: event read waits";
 const MAX_EVENTS: usize = 4096;
+const STREAM_CREDIT_WINDOW: u32 = 64 * 1024;
 
 // Up to `count` bytes of queued events; a split line keeps its tail.
 fn take_events(events: &mut VecDeque<String>, count: usize) -> P9Result<Vec<u8>> {
@@ -1041,6 +1042,50 @@ impl Handler for AcmeFs {
         let node =
             fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
         Ok(self.stat_of(node))
+    }
+
+    fn volatility(&self, fid: &Fid<Self::Aux>) -> VolatilityClass {
+        let Some(node) = fid.aux.as_ref().and_then(|aux| aux.node) else {
+            return VolatilityClass::Volatile;
+        };
+        match node {
+            AcmeNode::Root
+            | AcmeNode::Index
+            | AcmeNode::New
+            | AcmeNode::WinDir(_) => VolatilityClass::Leased,
+            AcmeNode::Cons | AcmeNode::Log => VolatilityClass::Volatile,
+            AcmeNode::WinFile(_, AcmeFile::Event | AcmeFile::Errors) => VolatilityClass::Volatile,
+            AcmeNode::WinFile(_, _) => VolatilityClass::Leased,
+        }
+    }
+
+    fn stream_marked(&self, fid: &Fid<Self::Aux>) -> bool {
+        matches!(
+            fid.aux.as_ref().and_then(|aux| aux.node),
+            Some(AcmeNode::Log) | Some(AcmeNode::WinFile(_, AcmeFile::Event))
+        )
+    }
+
+    fn stream_open(
+        &mut self,
+        fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        _flags: u16,
+        _offset: u64,
+    ) -> P9Result<u32> {
+        if !self.stream_marked(fid) {
+            return Err(String::from("stream not supported"));
+        }
+        Ok(STREAM_CREDIT_WINDOW)
+    }
+
+    fn stream_credit(
+        &mut self,
+        _fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        count: u32,
+    ) -> P9Result<u32> {
+        Ok(if count == 0 { STREAM_CREDIT_WINDOW } else { count.min(STREAM_CREDIT_WINDOW) })
     }
 }
 
