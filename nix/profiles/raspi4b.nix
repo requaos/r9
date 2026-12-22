@@ -97,8 +97,7 @@
     /bin/bind -a '#I' /net || echo -n
     /bin/bind '#i/mouse' /dev/mouse || echo -n
     /bin/ipconfig loopback /dev/null || echo -n
-    if(! /bin/ipconfig -D ether /net/ether0)
-        echo 'desktop-services: DHCP unavailable; continuing offline'
+    /bin/ipconfig -D ether /net/ether0 >/dev/null >[2=1] &
     if(! /bin/factotum -s factotum -m /mnt)
         echo 'desktop-services: factotum mount failed'
     if(! /bin/ramfs -m /n/dom)
