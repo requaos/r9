@@ -41,3 +41,13 @@ fn title_bar_reaches_the_screen_without_a_red_blue_swap() {
     assert_eq!(&decoded[..4], &[30, 48, 68, 255], "title bar");
     assert_eq!(&decoded[16..20], &[14, 20, 30, 255], "background");
 }
+
+#[test]
+fn console_font_falls_back_cleanly_when_ttf_is_absent() {
+    let font = fbcons::font::ConsoleFont::from_paths(&["/no/such/font.ttf".to_string()], 16.0);
+    assert!(!font.has_ttf());
+    let mut raster = Image::filled(200, 40, Rgba::new(14, 20, 30));
+    let end_x = font.draw_text(&mut raster, 10, 10, 16.0, 2, "user: ", Rgba::WHITE);
+    assert_eq!(end_x, 10 + 6 * 12);
+    assert!(raster.pixels.iter().any(|&p| p == Rgba::WHITE));
+}

@@ -11,7 +11,9 @@ description = "Fail-closed graphical mesh login console for r9"
 
 [dependencies]
 factotum = { path = "../factotum" }
+fontdue = { version = "0.9.5", default-features = false, features = ["std"] }
 guitools = { path = "../guitools" }
+r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-draw = { path = "../../../lib/r9-draw" }
 
 [profile.dev]

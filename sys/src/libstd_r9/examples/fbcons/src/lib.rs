@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod font;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 
