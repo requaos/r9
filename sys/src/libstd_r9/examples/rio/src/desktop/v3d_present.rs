@@ -307,7 +307,8 @@ impl V3dDesktop {
 
         // Context menu overlay.
         if let Some(menu) = &desk.menu {
-            self.emit_menu(&mut scene, theme, menu);
+            let mut font = renderer.font_mut();
+            self.emit_menu(&mut scene, theme, menu, &mut font);
         }
 
         // Pointer cursor on top.
@@ -500,11 +501,20 @@ impl V3dDesktop {
         }
     }
 
-    fn emit_menu(&mut self, scene: &mut Scene, theme: &crate::theme::Theme, menu: &super::ContextMenu) {
+    fn emit_menu(
+        &mut self,
+        scene: &mut Scene,
+        theme: &crate::theme::Theme,
+        menu: &super::ContextMenu,
+        font: &mut ShellFont,
+    ) {
         let mr = menu.rect();
         scene.push(ScenePrimitive::Quad(Quad::new(mr, to_draw_color(theme.menu_bg))));
         emit_frame_outline(scene, mr, 2, to_draw_color(theme.menu_border));
-        let max_chars = ((mr.dx() - 16) / SMALL_CHAR_W).max(1) as usize;
+        let metrics = font.metrics();
+        let use_shell_font = !font.is_builtin() && metrics.height <= MENU_ITEM_H;
+        let step_w = if use_shell_font { metrics.width.max(1) } else { SMALL_CHAR_W };
+        let max_chars = ((mr.dx() - 16) / step_w).max(1) as usize;
         for (idx, item) in menu.items.iter().enumerate() {
             let iy = mr.min.y + 2 + idx as i32 * MENU_ITEM_H;
             let hovered = menu.hovered == Some(idx);
@@ -513,17 +523,23 @@ impl V3dDesktop {
                 scene.push(ScenePrimitive::Quad(Quad::new(row, to_draw_color(theme.menu_hover))));
             }
             let fg = to_draw_color(if hovered { theme.menu_hover_text } else { theme.menu_text });
-            let mut cx = mr.min.x + 8;
-            for ch in item.label.chars().take(max_chars) {
-                if ch != ' '
-                    && let Some(tile) = self.ensure_menu_glyph(ch)
-                {
-                    let bounds = Rectangle::from_coords(cx, iy + 7, cx + 5, iy + 14);
-                    let mut sprite = MonochromeSprite::new(bounds, tile, fg);
-                    sprite.clip = mr;
-                    scene.push(ScenePrimitive::MonochromeSprite(sprite));
+            let label: String = item.label.chars().take(max_chars).collect();
+            if use_shell_font {
+                let ty = iy + ((MENU_ITEM_H - metrics.height) / 2).max(1);
+                self.emit_shell_text(scene, mr, mr.min.x + 8, ty, &label, fg, false, font);
+            } else {
+                let mut cx = mr.min.x + 8;
+                for ch in label.chars() {
+                    if ch != ' '
+                        && let Some(tile) = self.ensure_menu_glyph(ch)
+                    {
+                        let bounds = Rectangle::from_coords(cx, iy + 7, cx + 5, iy + 14);
+                        let mut sprite = MonochromeSprite::new(bounds, tile, fg);
+                        sprite.clip = mr;
+                        scene.push(ScenePrimitive::MonochromeSprite(sprite));
+                    }
+                    cx += SMALL_CHAR_W;
                 }
-                cx += SMALL_CHAR_W;
             }
         }
     }

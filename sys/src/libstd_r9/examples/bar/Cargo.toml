@@ -12,6 +12,7 @@ description = "Virtual desktop pager bar pinned across all rio desktops"
 [dependencies]
 r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-draw = { path = "../../../lib/r9-draw" }
+r9-font = { path = "../../../lib/r9-font" }
 
 [profile.dev]
 panic = "abort"

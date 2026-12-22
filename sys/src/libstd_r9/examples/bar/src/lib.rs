@@ -576,6 +576,10 @@ pub fn draw_menu_overlay(
 }
 
 pub fn text_width(text: &str, scale: i32) -> i32 {
+    let font = r9_font::UiFont::active();
+    if let Some(w) = font.measure_width(font.px_for_scale(scale), text) {
+        return w;
+    }
     text.chars().count() as i32 * 6 * scale.max(1)
 }
 
@@ -614,6 +618,13 @@ fn draw_text(
     scale: i32,
     color: [u8; 4],
 ) {
+    let font = r9_font::UiFont::active();
+    if font
+        .draw_rgba(pixels, w, h, x, y, font.px_for_scale(scale), text, color)
+        .is_some()
+    {
+        return;
+    }
     let s = scale.max(1);
     for (idx, ch) in text.chars().enumerate() {
         let x0 = x + idx as i32 * 6 * s;

@@ -591,25 +591,42 @@ fn draw_shadow(fb: &mut FrameBuilder, shadow: &Shadow) {
     if shadow.bounds.is_empty() || shadow.color.a() == 0 {
         return;
     }
-    let layers = if shadow.blur_radius > 0.5 { 3 } else { 1 };
+    if shadow.blur_radius <= 0.5 {
+        let radii = [shadow.corner_radius; 4];
+        let points = rounded_rect_points(shadow.bounds, radii);
+        let clip = clip_rect(shadow.bounds, shadow.clip, fb.width, fb.height);
+        fb.solid_draw(clip, &points, shadow.color);
+        return;
+    }
+    // Smooth multi-ring Gaussian-like feathering across [-blur .. +0.35*blur]
+    // so the outermost edge starts at ~1-2% opacity with no hard step line.
+    let layers: usize = if shadow.blur_radius >= 6.0 { 10 } else { 6 };
+    let target_a = (shadow.color.a() as f32 / 255.0).clamp(0.01, 0.99);
+    let mut weights = [0.0f32; 10];
+    let mut weight_sum = 0.0f32;
     for i in 0..layers {
-        let inset = if layers > 1 {
-            shadow.blur_radius * (i as f32 / layers as f32)
-        } else {
-            0.0
-        };
+        let t = (i as f32 + 0.5) / layers as f32;
+        let w = t * t;
+        weights[i] = w;
+        weight_sum += w;
+    }
+    let keep = 1.0 - target_a;
+    for i in 0..layers {
+        let t = (i as f32 + 0.5) / layers as f32;
+        // Negative inset expands outward to +blur_radius on outer rings,
+        // feathering inward to +0.35*blur_radius at the shadow core.
+        let inset = shadow.blur_radius * (1.35 * t - 1.0);
         let rect = inset_rect(shadow.bounds, inset, inset, inset, inset);
         if rect.is_empty() {
             continue;
         }
-        let alpha = if layers == 1 {
-            shadow.color.a()
-        } else {
-            ((u32::from(shadow.color.a()) * 2) / (layers as u32 * 2)).max(8) as u8
-        };
+        let frac = weights[i] / weight_sum;
+        let layer_a = (1.0 - keep.powf(frac)) * 255.0;
+        let alpha = (layer_a.round() as u32).clamp(2, 255) as u8;
         let color = shadow.color.with_alpha(alpha);
-        let radii = [shadow.corner_radius; 4];
-        let points = rounded_rect_points(rect, radii);
+        let outset = (-inset).max(0.0);
+        let r = (shadow.corner_radius + outset * 0.75).max(0.0);
+        let points = rounded_rect_points(rect, [r; 4]);
         let clip = clip_rect(rect, shadow.clip, fb.width, fb.height);
         fb.solid_draw(clip, &points, color);
     }

@@ -100,6 +100,34 @@ impl Draw for Image {
     }
 
     fn text(&mut self, x: i32, y: i32, text: &str, scale: i32, color: Rgba) {
+        let font = r9_font::UiFont::active();
+        if font.has_ttf() {
+            let px = font.px_for_scale(scale);
+            let w = self.width as i32;
+            let h = self.height as i32;
+            let _ = font.draw_alpha(x, y, px, text, |px_x, px_y, alpha| {
+                if px_x < 0 || px_y < 0 || px_x >= w || px_y >= h {
+                    return;
+                }
+                if alpha == 255 {
+                    self.set(px_x as u32, px_y as u32, color);
+                } else {
+                    let bg = self.pixel(px_x as u32, px_y as u32);
+                    let a = alpha as u32;
+                    let inv = 255 - a;
+                    self.set(
+                        px_x as u32,
+                        px_y as u32,
+                        Rgba::new(
+                            ((color.r as u32 * a + bg.r as u32 * inv + 127) / 255) as u8,
+                            ((color.g as u32 * a + bg.g as u32 * inv + 127) / 255) as u8,
+                            ((color.b as u32 * a + bg.b as u32 * inv + 127) / 255) as u8,
+                        ),
+                    );
+                }
+            });
+            return;
+        }
         let step = 6 * scale.max(1);
         for (index, ch) in text.chars().enumerate() {
             self.char(x + index as i32 * step, y, ch, scale, color);
@@ -120,6 +148,10 @@ impl Draw for Image {
 }
 
 pub fn text_width(text: &str, scale: i32) -> i32 {
+    let font = r9_font::UiFont::active();
+    if let Some(w) = font.measure_width(font.px_for_scale(scale), text) {
+        return w;
+    }
     text.chars().count() as i32 * 6 * scale.max(1)
 }
 

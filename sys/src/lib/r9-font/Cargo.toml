@@ -1,0 +1,19 @@
+[package]
+name = "r9-font"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shared Nix-configured TrueType UI font rasterizer for Plan r9 desktop applications"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+fontdue = { version = "0.9.5", default-features = false, features = ["std"] }
+r9-desktop-config = { path = "../r9-desktop-config", features = ["shell-ext"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
