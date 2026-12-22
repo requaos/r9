@@ -49,6 +49,10 @@ user=`{cat '#c/hostowner'}
 home=/usr/$user
 path=(/bin /arm64/bin /rc/bin $home/bin/rc $home/bin/$cputype .)
 
+# Post-login: the factotum vault is unlocked, so start the sticky Wi-Fi
+# controller before rio's GUI netmgr window attaches to it.
+/bin/netmgr --auto >/tmp/netmgr.auto.log >[2=1] &
+
 # Login step 10: with $meshfs set, rio's name space gains /lib/namespace.mesh,
 # sealed mesh mounts made with the logged-in user's key.  $factotum is set
 # only now, so remote sessions never take this factotum.

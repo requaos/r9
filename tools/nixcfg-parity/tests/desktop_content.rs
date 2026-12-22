@@ -274,8 +274,10 @@ fn activation_prologue_is_shared_by_both_sessions_and_desktop_session_is_unchang
     let headless = desktop.find("desktop_autologin").expect("headless escape");
     let login = desktop.find("while (! fbcons").expect("fbcons");
     let user = desktop.find("user=`{cat '#c/hostowner'}").expect("hostowner");
+    let netmgr = desktop.find("/bin/netmgr --auto").expect("post-login netmgr --auto");
     let rio = desktop.find("exec rio").expect("rio");
-    assert!(prologue < headless && headless < login && login < user && user < rio);
+    assert!(prologue < headless && headless < login && login < user && user < netmgr && netmgr < rio);
+    assert!(desktop.contains(">/tmp/netmgr.auto.log >[2=1] &"));
     for needle in [
         "plumbsrv=()",
         "mount $plumbsrv /mnt/plumb",
