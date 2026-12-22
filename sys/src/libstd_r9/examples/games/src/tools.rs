@@ -239,8 +239,15 @@ fn sudoku_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
 fn mahjongg_cli(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let seed = flag_value(args, "-s").and_then(|value| value.parse().ok()).unwrap_or(1);
     let layout = harvey_layout(flag_value(args, "-l"));
+    let tileset = flag_value(args, "-t");
+    let bg = flag_value(args, "-b");
     if should_run_windowed(args) {
-        return crate::gui::run(crate::play::MahjonggGui::new(layout, seed));
+        let custom_art = if tileset.is_some() || bg.is_some() {
+            crate::render::MahjonggArt::load(tileset, bg)
+        } else {
+            None
+        };
+        return crate::gui::run(crate::play::MahjonggGui::with_art(layout, seed, custom_art));
     }
     let board = Board::new(layout, seed);
     let _ = writeln!(stdout, "tiles {} free hint {:?}", board.remaining(), board.hint());

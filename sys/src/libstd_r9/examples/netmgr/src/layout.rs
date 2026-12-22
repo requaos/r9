@@ -182,6 +182,34 @@ impl Layout {
 }
 
 impl NetMgr {
+    /// Minimum rio window `(width, height)` needed to show the expanded
+    /// adapter info panel (and scan rows for wireless adapters) without clipping.
+    pub fn expanded_min_size(&self) -> Option<(i32, i32)> {
+        let name = self.expanded.as_deref()?;
+        let state = self.adapter_state(name)?;
+        let adapter = &state.adapter;
+        let tiles_w = MARGIN * 2
+            + (self.adapter_states.len().max(1) as i32) * (TILE_W + TILE_GAP);
+        let min_w = if adapter.is_wireless() {
+            tiles_w.max(380)
+        } else {
+            tiles_w.max(320)
+        };
+        let config_n = config_lines(adapter).len() as i32;
+        let mut h = TOP_H + 6 + 12 + config_n * LINE_H + 4 + RESCAN_H + 4;
+        if adapter.is_wireless() {
+            h += 12;
+            if state.scan_error.is_some() {
+                h += LINE_H;
+            }
+            let visible_rows = (state.scan.len() as i32).clamp(1, 6);
+            h += visible_rows * ROW_H + 8;
+        }
+        // Room for status line, panel padding, and rio window borders.
+        h += STATUS_H + MARGIN * 2 + 16;
+        Some((min_w + 16, h))
+    }
+
     pub fn layout_for(&self, width: i32, height: i32) -> Layout {
         let width = width.max(1);
         let height = height.max(1);

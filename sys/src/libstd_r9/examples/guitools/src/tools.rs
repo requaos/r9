@@ -257,6 +257,7 @@ fn clock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let explicit_m = flag_value(args, "-m").and_then(|value| value.parse().ok());
     let explicit_s = flag_value(args, "-s").and_then(|value| value.parse().ok());
     if should_run_windowed(args) {
+        ensure_initial_square_window();
         let theme = Theme::active();
         let base_secs: u64 = if explicit_h.is_some() || explicit_m.is_some() || explicit_s.is_some() {
             u64::from(explicit_h.unwrap_or(12)) * 3600
@@ -573,6 +574,27 @@ fn center_on_canvas(src: &Image, w: u32, h: u32, bg: Rgba) -> Image {
         }
     }
     out
+}
+
+fn ensure_initial_square_window() {
+    let Ok(text) = std::fs::read_to_string("/dev/wctl") else {
+        return;
+    };
+    let mut nums = text.split_whitespace().filter_map(|t| t.parse::<i32>().ok());
+    let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+        (nums.next(), nums.next(), nums.next(), nums.next())
+    else {
+        return;
+    };
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 || (w - h).abs() <= 2 {
+        return;
+    }
+    let side = w.min(h).clamp(88, 220);
+    if let Ok(mut wctl) = std::fs::OpenOptions::new().write(true).open("/dev/wctl") {
+        let _ = writeln!(wctl, "resize -r {} {} {} {}", x0, y0, x0 + side, y0 + side);
+    }
 }
 
 fn run_win_gui(

@@ -128,6 +128,10 @@ fn sudoku_and_mahjongg_render_their_boards() {
     let board = Board::new(mahjongg::rectangular_layout(8, 4, 1), 5);
     let canvas = render_mahjongg(&board, 480, 320);
     paint_and_check(&canvas);
+    let art = games::render::MahjonggArt::default_cached().expect("embedded Harvey tileset decodes");
+    assert_eq!((art.tileset.width, art.tileset.height), (486, 340));
+    let bg = art.background.as_ref().expect("embedded Harvey background decodes");
+    assert_eq!((bg.width, bg.height), (924, 604));
 }
 
 #[test]

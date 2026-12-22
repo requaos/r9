@@ -24,15 +24,15 @@ const USAGE: &str = "usage: netmgr [-w width] [-h height] [--demo] [--once]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Options {
-    width: i32,
-    height: i32,
+    width: Option<i32>,
+    height: Option<i32>,
     demo: bool,
     once: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { width: 640, height: 480, demo: false, once: false }
+        Self { width: None, height: None, demo: false, once: false }
     }
 }
 
@@ -49,7 +49,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 if !(1..=16384).contains(&width) {
                     return Err(format!("netmgr: bad width {value:?}"));
                 }
-                options.width = width;
+                options.width = Some(width);
             }
             "-h" => {
                 index += 1;
@@ -59,7 +59,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 if !(1..=16384).contains(&height) {
                     return Err(format!("netmgr: bad height {value:?}"));
                 }
-                options.height = height;
+                options.height = Some(height);
             }
             "--demo" => options.demo = true,
             "--once" => options.once = true,
@@ -176,11 +176,19 @@ enum Event {
 }
 
 fn run(options: Options) -> Result<(), String> {
-    if Path::new("/dev/winname").exists()
-        && let Ok(root) = Display::<FsDrawTransport>::connect_root()
+    let root_screen = if Path::new("/dev/winname").exists() {
+        Display::<FsDrawTransport>::connect_root().ok().map(|root| root.screen_rect())
+    } else {
+        None
+    };
+    if (options.width.is_some() || options.height.is_some())
+        && let Some(screen) = root_screen
     {
-        let screen = root.screen_rect();
-        let rect = initial_window_rect(screen, options.width, options.height);
+        let rect = initial_window_rect(
+            screen,
+            options.width.unwrap_or(640),
+            options.height.unwrap_or(480),
+        );
         wctl_resize(rect);
     }
 
@@ -246,8 +254,13 @@ fn run(options: Options) -> Result<(), String> {
     let mut prev_buttons = 0i32;
     let mut menu_tracking = false;
     let mut dirty = true;
+    let mut prev_expanded: Option<String> = None;
+    let mut collapsed_rect: Option<Rectangle> = None;
 
     loop {
+        if let Some(root) = root_screen {
+            sync_window_expansion(&engine, root, &mut prev_expanded, &mut collapsed_rect);
+        }
         if dirty {
             let rect = display.screen_rect();
             if rect.dx() > 0 && rect.dy() > 0 {
@@ -344,9 +357,98 @@ fn initial_window_rect(screen: Rectangle, width: i32, height: i32) -> Rectangle 
     Rectangle::from_coords(x0, y0, x0 + w, y0 + h)
 }
 
+fn read_wctl_rect() -> Option<Rectangle> {
+    let text = std::fs::read_to_string("/dev/wctl").ok()?;
+    let mut nums = text.split_whitespace().filter_map(|t| t.parse::<i32>().ok());
+    let (x0, y0, x1, y1) = (nums.next()?, nums.next()?, nums.next()?, nums.next()?);
+    if x1 > x0 && y1 > y0 {
+        Some(Rectangle::from_coords(x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+fn compute_expanded_rect(
+    current: Rectangle,
+    screen: Rectangle,
+    min_w: i32,
+    min_h: i32,
+) -> Rectangle {
+    let screen = screen.canon();
+    let sw = screen.dx().max(1);
+    let sh = screen.dy().max(1);
+    let w = current.dx().max(min_w).min(sw);
+    let h = current.dy().max(min_h).min(sh);
+    let x0 = if current.min.x + w <= screen.max.x {
+        current.min.x.max(screen.min.x)
+    } else {
+        (current.max.x.min(screen.max.x) - w).max(screen.min.x)
+    };
+    let y0 = if current.min.y + h <= screen.max.y {
+        current.min.y.max(screen.min.y)
+    } else {
+        (screen.max.y - h).max(screen.min.y)
+    };
+    Rectangle::from_coords(x0, y0, (x0 + w).min(screen.max.x), (y0 + h).min(screen.max.y))
+}
+
+fn sync_window_expansion(
+    engine: &NetMgr,
+    root_screen: Rectangle,
+    prev_expanded: &mut Option<String>,
+    collapsed_rect: &mut Option<Rectangle>,
+) {
+    let was_expanded = prev_expanded.is_some();
+    let is_expanded = engine.expanded.is_some();
+    if is_expanded {
+        if !was_expanded {
+            *collapsed_rect = read_wctl_rect();
+        }
+        if let (Some((min_w, min_h)), Some(cur)) = (engine.expanded_min_size(), read_wctl_rect()) {
+            let target = compute_expanded_rect(cur, root_screen, min_w, min_h);
+            if target != cur {
+                wctl_resize(target);
+            }
+        }
+    } else if was_expanded {
+        if let Some(orig) = collapsed_rect.take() {
+            wctl_resize(orig);
+        }
+    }
+    if *prev_expanded != engine.expanded {
+        *prev_expanded = engine.expanded.clone();
+    }
+}
+
 fn wctl_resize(rect: Rectangle) {
     if let Ok(mut wctl) = OpenOptions::new().write(true).open("/dev/wctl") {
         let _ =
             writeln!(wctl, "resize -r {} {} {} {}", rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_rect_grows_down_and_clamps_to_right_edge() {
+        let screen = Rectangle::from_coords(0, 0, 1920, 1080);
+        // Compact window near top-right (as launched by startupWindows).
+        let cur = Rectangle::from_coords(1584, 0, 1824, 88);
+        let expanded = compute_expanded_rect(cur, screen, 400, 320);
+        assert_eq!(expanded.dx(), 400);
+        assert_eq!(expanded.dy(), 320);
+        assert!(expanded.min.x >= screen.min.x && expanded.max.x <= screen.max.x);
+        assert_eq!(expanded.min.y, 0);
+        assert_eq!(expanded.max.y, 320);
+    }
+
+    #[test]
+    fn expanded_rect_never_shrinks_already_large_window() {
+        let screen = Rectangle::from_coords(0, 0, 1920, 1080);
+        let cur = Rectangle::from_coords(100, 100, 800, 600);
+        let expanded = compute_expanded_rect(cur, screen, 380, 300);
+        assert_eq!(expanded, cur);
     }
 }

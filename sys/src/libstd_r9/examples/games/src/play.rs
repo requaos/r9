@@ -726,10 +726,15 @@ pub struct MahjonggGui {
     pub hint: Vec<usize>,
     clickety: bool,
     menu: Menu,
+    custom_art: Option<render::MahjonggArt>,
 }
 
 impl MahjonggGui {
     pub fn new(layout: Vec<Slot>, seed: u64) -> Self {
+        Self::with_art(layout, seed, None)
+    }
+
+    pub fn with_art(layout: Vec<Slot>, seed: u64, custom_art: Option<render::MahjonggArt>) -> Self {
         let board = Board::new(layout.clone(), seed);
         Self {
             layout,
@@ -739,6 +744,7 @@ impl MahjonggGui {
             hint: Vec::new(),
             clickety: false,
             menu: Menu::new(&["deselect", "new", "restart", "resize", "exit"]),
+            custom_art,
         }
     }
 
@@ -774,7 +780,11 @@ impl MahjonggGui {
 
 impl GameGui for MahjonggGui {
     fn render(&self, w: i32, h: i32) -> Canvas {
-        let mut c = render::render_mahjongg_lit(&self.board, w, h, &self.hint);
+        let art = match &self.custom_art {
+            Some(a) => Some(a),
+            None => render::MahjonggArt::default_cached(),
+        };
+        let mut c = render::render_mahjongg_with_art(&self.board, w, h, &self.hint, art);
         if self.done {
             let label = "GAME OVER";
             let tw = Canvas::text_width(label, 4);

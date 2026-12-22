@@ -48,40 +48,40 @@
     ];
 
     # Declarative startup layout: compact status widgets share the top
-    # 44px strip (stats left, clock/netmgr right); the rc shell fills the
-    # workspace below it. Anchors/offsets resolve on any HDMI resolution.
+    # 88px strip (stats left, netmgr + square clock right); the rc shell fills
+    # the workspace below it. Anchors/offsets resolve on any HDMI resolution.
     autoLaunch = lib.mkDefault [ ];
     startupWindows = lib.mkDefault [
       {
-        command = "netmgr";
+        command = "clock";
         x = "right";
         y = "top";
-        width = 240;
-        height = 44;
-        label = "netmgr";
+        width = 88;
+        height = 88;
+        label = "clock";
       }
       {
-        command = "clock";
-        x = "right-248";
+        command = "netmgr";
+        x = "right-96";
         y = "top";
         width = 240;
-        height = 44;
-        label = "clock";
+        height = 88;
+        label = "netmgr";
       }
       {
         command = "stats";
         x = "left";
         y = "top";
-        width = "full-496";
-        height = 44;
+        width = "full-344";
+        height = 88;
         label = "stats";
       }
       {
         command = "rc";
         x = "left";
-        y = "top+52";
+        y = "top+96";
         width = "full";
-        height = "full-52";
+        height = "full-96";
         label = "rc";
       }
     ];

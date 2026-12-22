@@ -270,27 +270,177 @@ fn tile_color(tile: Tile) -> Rgba {
     }
 }
 
+/// Harvey's `default.tileset` sprite dimensions (`Facex × Facey`, 9 cols × 5 rows = 486×340).
+const MJ_FACE_W: u32 = 54;
+const MJ_FACE_H: u32 = 68;
+const MJ_DEFAULT_TILESET_PATH: &str = "/sys/games/lib/mahjongg/tilesets/default.tileset";
+const MJ_DEFAULT_BG_PATH: &str = "/sys/games/lib/mahjongg/backgrounds/default.bit";
+const MJ_EMBEDDED_TILESET: &[u8] =
+    include_bytes!("../../../../../games/lib/mahjongg/tilesets/default.tileset");
+const MJ_EMBEDDED_BG: &[u8] =
+    include_bytes!("../../../../../games/lib/mahjongg/backgrounds/default.bit");
+
+/// Decoded RGBA bitmap from a Plan 9 `image(6)` file.
+#[derive(Clone, Debug)]
+pub struct DecodedArt {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Graphical Mahjongg tileset + optional background loaded from Harvey's Plan 9 assets.
+#[derive(Clone, Debug)]
+pub struct MahjonggArt {
+    pub tileset: DecodedArt,
+    pub background: Option<DecodedArt>,
+}
+
+fn decode_plan9_image(bytes: &[u8]) -> Option<DecodedArt> {
+    let img = r9_draw::imagefile::read_image(bytes, 16 << 20).ok()?;
+    let chan = r9_draw::color::Channel::from_ctl_name(&img.header.chan)?;
+    let rgba = chan.unpack_rgba(img.header.rect, &img.pixels)?;
+    let width = img.header.rect.dx().max(0) as u32;
+    let height = img.header.rect.dy().max(0) as u32;
+    if width == 0 || height == 0 || rgba.len() != (width as usize * height as usize * 4) {
+        return None;
+    }
+    Some(DecodedArt { width, height, rgba })
+}
+
+impl MahjonggArt {
+    /// Load a tileset/background from explicit paths, falling back to
+    /// `/sys/games/lib/mahjongg` and finally the embedded Harvey assets.
+    pub fn load(tileset_path: Option<&str>, bg_path: Option<&str>) -> Option<Self> {
+        let tileset_bytes = tileset_path
+            .and_then(|p| std::fs::read(p).ok())
+            .or_else(|| std::fs::read(MJ_DEFAULT_TILESET_PATH).ok());
+        let tileset = tileset_bytes
+            .as_deref()
+            .and_then(decode_plan9_image)
+            .or_else(|| decode_plan9_image(MJ_EMBEDDED_TILESET))?;
+        let bg_bytes = bg_path
+            .and_then(|p| std::fs::read(p).ok())
+            .or_else(|| std::fs::read(MJ_DEFAULT_BG_PATH).ok());
+        let background = bg_bytes
+            .as_deref()
+            .and_then(decode_plan9_image)
+            .or_else(|| decode_plan9_image(MJ_EMBEDDED_BG));
+        Some(Self { tileset, background })
+    }
+
+    pub fn default_cached() -> Option<&'static Self> {
+        static CACHE: std::sync::OnceLock<Option<MahjonggArt>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Self::load(None, None)).as_ref()
+    }
+}
+
+/// Sprite `(col, row)` in Harvey's 9×5 `default.tileset` (`level.c:indexpt`).
+fn tile_sprite_cell(tile: Tile) -> (u32, u32) {
+    match tile {
+        Tile::Character(n) => ((n.saturating_sub(1) as u32).min(8), 0),
+        Tile::Bamboo(n) => ((n.saturating_sub(1) as u32).min(8), 1),
+        Tile::Circle(n) => ((n.saturating_sub(1) as u32).min(8), 2),
+        Tile::Season(n) => ((n as u32).min(3), 3),
+        Tile::Wind(n) => (4 + (n as u32).min(3), 3),
+        Tile::Flower(n) => ((n as u32).min(3), 4),
+        Tile::Dragon(n) => (4 + (n as u32).min(2), 4),
+    }
+}
+
+fn blit_scaled_art(
+    canvas: &mut Canvas,
+    src: &DecodedArt,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+) {
+    if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 || sx + sw > src.width || sy + sh > src.height {
+        return;
+    }
+    let src_stride = src.width as usize * 4;
+    for row in 0..dh {
+        let py = dy + row;
+        if py < 0 || py >= canvas.height() {
+            continue;
+        }
+        let fy = (row as u64 * sh as u64 * 256) / dh as u64;
+        let y0 = (fy >> 8) as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy & 255) as u32;
+        let row0 = (sy + y0) as usize * src_stride;
+        let row1 = (sy + y1) as usize * src_stride;
+        for col in 0..dw {
+            let px = dx + col;
+            if px < 0 || px >= canvas.width() {
+                continue;
+            }
+            let fx = (col as u64 * sw as u64 * 256) / dw as u64;
+            let x0 = (fx >> 8) as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx & 255) as u32;
+            let i00 = row0 + (sx + x0) as usize * 4;
+            let i10 = row0 + (sx + x1) as usize * 4;
+            let i01 = row1 + (sx + x0) as usize * 4;
+            let i11 = row1 + (sx + x1) as usize * 4;
+            let w00 = (256 - wx) * (256 - wy);
+            let w10 = wx * (256 - wy);
+            let w01 = (256 - wx) * wy;
+            let w11 = wx * wy;
+            let b = |c: usize| -> u8 {
+                ((src.rgba[i00 + c] as u32 * w00
+                    + src.rgba[i10 + c] as u32 * w10
+                    + src.rgba[i01 + c] as u32 * w01
+                    + src.rgba[i11 + c] as u32 * w11
+                    + 32768)
+                    >> 16) as u8
+            };
+            canvas.set(px, py, Rgba::new(b(0), b(1), b(2)));
+        }
+    }
+}
+
 /// Each live tile's rectangle `(index, x, y, w, h)`, bottom layer first.
+/// Uses Harvey's portrait `54:68` tile proportions and upward-left 3D stacking.
 pub fn mahjongg_rects(board: &Board, width: i32, height: i32) -> Vec<(usize, i32, i32, i32, i32)> {
-    let tile_w = 34;
-    let tile_h = 24;
-    let layer_dx = 4;
-    let layer_dy = -4;
     let max_x = board.slots.iter().map(|slot| slot.x).max().unwrap_or(0) + 2;
     let max_y = board.slots.iter().map(|slot| slot.y).max().unwrap_or(0) + 2;
-    let scale_x = ((width - 40) / max_x.max(1)).clamp(6, tile_w);
-    let scale_y = ((height - 60) / max_y.max(1)).clamp(5, tile_h);
-    let offset_x = (width - max_x * scale_x) / 2;
-    let offset_y = (height - max_y * scale_y) / 2;
+    let max_layer = board.slots.iter().map(|slot| slot.layer).max().unwrap_or(0);
+    let pad_x = 16;
+    let pad_top = 24;
+    let pad_bot = 12;
+    let avail_w = (width - pad_x * 2).max(16);
+    let avail_h = (height - pad_top - pad_bot).max(16);
+    // Board spans `max_x / 2` tile widths + layer offset, and `max_y / 2` tile heights + layer offset.
+    let eff_cols = max_x as f32 * 0.5 + max_layer as f32 * (6.0 / 54.0);
+    let eff_rows = max_y as f32 * 0.5 + max_layer as f32 * (6.0 / 68.0);
+    let scale = (avail_w as f32 / (eff_cols.max(1.0) * MJ_FACE_W as f32))
+        .min(avail_h as f32 / (eff_rows.max(1.0) * MJ_FACE_H as f32));
+    let tile_w = ((MJ_FACE_W as f32 * scale).floor() as i32).clamp(12, 81);
+    let tile_h = ((MJ_FACE_H as f32 * scale).floor() as i32).clamp(15, 102);
+    let layer_dx = -((tile_w + 4) / 9).max(2);
+    let layer_dy = -((tile_h + 5) / 11).max(2);
+    let board_w = (max_x * tile_w) / 2 + max_layer * (-layer_dx);
+    let board_h = (max_y * tile_h) / 2 + max_layer * (-layer_dy);
+    let offset_x = (width - board_w) / 2 + max_layer * (-layer_dx);
+    let offset_y = pad_top + (avail_h - board_h).max(0) / 2 + max_layer * (-layer_dy);
+
     let mut order: Vec<usize> = (0..board.len()).filter(|i| board.tile(*i).is_some()).collect();
-    order.sort_by_key(|index| board.slots[*index].layer);
+    order.sort_by_key(|index| {
+        let s = board.slots[*index];
+        (s.layer, s.y, s.x)
+    });
     order
         .into_iter()
         .map(|index| {
             let slot = board.slots[index];
-            let x = offset_x + slot.x * scale_x / 2 + slot.layer * layer_dx;
-            let y = offset_y + slot.y * scale_y / 2 + slot.layer * layer_dy;
-            (index, x, y, scale_x + 2, scale_y + 2)
+            let x = offset_x + (slot.x * tile_w) / 2 + slot.layer * layer_dx;
+            let y = offset_y + (slot.y * tile_h) / 2 + slot.layer * layer_dy;
+            (index, x, y, tile_w, tile_h)
         })
         .collect()
 }
@@ -310,21 +460,55 @@ pub fn render_mahjongg(board: &Board, width: i32, height: i32) -> Canvas {
 
 /// Mahjongg with the tiles in `lit` outlined, as Harvey marks a hint.
 pub fn render_mahjongg_lit(board: &Board, width: i32, height: i32, lit: &[usize]) -> Canvas {
+    render_mahjongg_with_art(board, width, height, lit, MahjonggArt::default_cached())
+}
+
+/// Render Mahjongg using Harvey's graphical tileset/background when available.
+pub fn render_mahjongg_with_art(
+    board: &Board,
+    width: i32,
+    height: i32,
+    lit: &[usize],
+    art: Option<&MahjonggArt>,
+) -> Canvas {
     let mut canvas = Canvas::new(width, height);
-    canvas.clear(Rgba::new(18, 50, 28));
+    if let Some(bg) = art.and_then(|a| a.background.as_ref()) {
+        blit_scaled_art(&mut canvas, bg, 0, 0, bg.width, bg.height, 0, 0, width, height);
+    } else {
+        canvas.clear(Rgba::new(18, 50, 28));
+    }
     for (index, x, y, w, h) in mahjongg_rects(board, width, height) {
         let Some(tile) = board.tile(index) else { continue };
-        let base = tile_color(tile);
-        canvas.fill_rect(x + 2, y + 2, w, h, Rgba::new(0, 0, 0).with_alpha(90));
-        canvas.fill_rect(x, y, w, h, Rgba::new(245, 240, 225));
-        canvas.frame_rect(x, y, w, h, 1, Rgba::new(140, 130, 110));
-        canvas.fill_rect(x + 3, y + 3, (w - 6).max(1), (h - 6).max(1), base);
-        canvas.text(x + 4, y + (h - 7) / 2, &tile.label(), 1, Rgba::BLACK);
-        if board.selected == Some(index) || lit.contains(&index) {
-            canvas.frame_rect(x - 1, y - 1, w + 2, h + 2, 2, Rgba::new(255, 230, 80));
+        // Subtle 3D drop shadow under each tile.
+        canvas.fill_rect(x + 2, y + 2, w, h, Rgba::new(0, 0, 0).with_alpha(95));
+        if let Some(tileset) = art.map(|a| &a.tileset) {
+            let (col, row) = tile_sprite_cell(tile);
+            let sx = col * MJ_FACE_W;
+            let sy = row * MJ_FACE_H;
+            blit_scaled_art(&mut canvas, tileset, sx, sy, MJ_FACE_W, MJ_FACE_H, x, y, w, h);
+        } else {
+            let base = tile_color(tile);
+            canvas.fill_rect(x, y, w, h, Rgba::new(245, 240, 225));
+            canvas.frame_rect(x, y, w, h, 1, Rgba::new(140, 130, 110));
+            canvas.fill_rect(x + 3, y + 3, (w - 6).max(1), (h - 6).max(1), base);
+            canvas.text(x + 4, y + (h - 7) / 2, &tile.label(), 1, Rgba::BLACK);
+        }
+        if board.selected == Some(index) {
+            // Harvey's pale-blue-green translucent selection tint + gold outline.
+            for py in y.max(0)..(y + h).min(height) {
+                for px in x.max(0)..(x + w).min(width) {
+                    canvas.blend(px, py, Rgba::new(120, 210, 210).with_alpha(96));
+                }
+            }
+            canvas.frame_rect(x, y, w, h, 2, Rgba::new(255, 230, 80));
+        } else if lit.contains(&index) {
+            canvas.frame_rect(x, y, w, h, 2, Rgba::new(80, 235, 110));
         }
     }
-    canvas.text(8, 8, &format!("LEFT {}  MATCHES {}", board.remaining(), board.matches), 1, Rgba::WHITE);
+    let hud = format!("LEFT {}  MATCHES {}", board.remaining(), board.matches);
+    let hud_w = Canvas::text_width(&hud, 1) + 10;
+    canvas.fill_rect(4, 4, hud_w, 15, Rgba::new(12, 24, 18).with_alpha(200));
+    canvas.text(9, 8, &hud, 1, Rgba::WHITE);
     canvas
 }
 

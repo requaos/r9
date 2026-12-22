@@ -94,6 +94,8 @@ pub fn rectangular_layout(cols: i32, rows: i32, levels: i32) -> Vec<Slot> {
 
 /// Harvey's default layout file.
 pub const DEFAULT_LAYOUT: &str = "/sys/games/lib/mahjongg/layouts/default.layout";
+/// Embedded copy of Harvey's default layout for systems without `/sys/games/lib/mahjongg`.
+const EMBEDDED_DEFAULT_LAYOUT: &str = include_str!("../../../../../games/lib/mahjongg/layouts/default.layout");
 
 /// Rows of quarter-tile cells per layer in a layout file (`Ly`).
 const LAYOUT_LY: usize = 16;
@@ -153,6 +155,10 @@ pub fn harvey_layout(path: Option<&str>) -> Vec<Slot> {
         .ok()
         .map(|text| parse_layout(&text))
         .filter(|slots| slots.len() == 144)
+        .or_else(|| {
+            let slots = parse_layout(EMBEDDED_DEFAULT_LAYOUT);
+            (slots.len() == 144).then_some(slots)
+        })
         .unwrap_or_else(classic_layout)
 }
 
