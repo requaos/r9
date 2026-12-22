@@ -999,6 +999,81 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
     }
 }
 
+/// Maximum time multiplier for a job whose control list is still advancing.
+pub const PROGRESS_TIMEOUT_MAX_MULTIPLIER: u32 = 4;
+
+/// Control-list executor progress registers sampled by the job watchdog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlListProgress {
+    pub ct0cs: u32,
+    pub ct0ca: u32,
+    pub ct0ra: u32,
+    pub ct0ea: u32,
+    pub ct1cs: u32,
+    pub ct1ca: u32,
+    pub ct1ra: u32,
+    pub ct1ea: u32,
+}
+
+/// Decision returned by [`ProgressWatchdog::check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressWatchdogAction {
+    Continue,
+    TimedOut,
+}
+
+/// Progress-aware timeout watchdog: advancing control lists extend the
+/// deadline, stalled lists time out at the base deadline, and the total
+/// extension is bounded by `max_multiplier * base_timeout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressWatchdog {
+    base_timeout: u64,
+    max_elapsed: u64,
+    deadline: u64,
+    last: ControlListProgress,
+}
+
+impl ProgressWatchdog {
+    pub fn new(base_timeout: u64, max_multiplier: u32, initial: ControlListProgress) -> Self {
+        let base_timeout = base_timeout.max(1);
+        let max_elapsed = base_timeout.saturating_mul(u64::from(max_multiplier.max(1)));
+        Self {
+            base_timeout,
+            max_elapsed,
+            deadline: base_timeout,
+            last: initial,
+        }
+    }
+
+    pub const fn deadline(&self) -> u64 {
+        self.deadline
+    }
+
+    pub const fn max_elapsed(&self) -> u64 {
+        self.max_elapsed
+    }
+
+    pub fn check(&mut self, elapsed: u64, progress: ControlListProgress) -> ProgressWatchdogAction {
+        if elapsed < self.deadline {
+            return ProgressWatchdogAction::Continue;
+        }
+        let advanced = progress != self.last;
+        self.last = progress;
+        if !advanced || elapsed >= self.max_elapsed {
+            return ProgressWatchdogAction::TimedOut;
+        }
+        let next = self
+            .deadline
+            .saturating_add(self.base_timeout)
+            .min(self.max_elapsed);
+        if next <= elapsed || next <= self.deadline {
+            return ProgressWatchdogAction::TimedOut;
+        }
+        self.deadline = next;
+        ProgressWatchdogAction::Continue
+    }
+}
+
 fn permission_pfn(paddr: u64) -> Result<u32> {
     let pfn = paddr >> V3D_MMU_PAGE_SHIFT;
     if pfn > u64::from(u32::MAX) {

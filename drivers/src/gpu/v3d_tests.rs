@@ -1447,3 +1447,99 @@ fn shader_programs_match_expected_signals_and_uniform_streams() {
             < assemble_textured_fragment_shader(false).len()
     );
 }
+
+#[test]
+fn progress_watchdog_extends_only_while_control_list_advances() {
+    let initial = ControlListProgress {
+        ct0cs: 1,
+        ct0ca: 0x1000,
+        ct0ea: 0x2000,
+        ..ControlListProgress::default()
+    };
+    let mut watchdog = ProgressWatchdog::new(100, 4, initial);
+    assert_eq!(watchdog.max_elapsed(), 400);
+    assert_eq!(watchdog.check(99, initial), ProgressWatchdogAction::Continue);
+    assert_eq!(watchdog.check(100, initial), ProgressWatchdogAction::TimedOut);
+
+    // Address changes at the base deadline extend once per interval.
+    let mut watchdog = ProgressWatchdog::new(100, 4, initial);
+    let step1 = ControlListProgress { ct0ca: 0x1100, ..initial };
+    let step2 = ControlListProgress { ct0ca: 0x1200, ..initial };
+    let step3 = ControlListProgress { ct0ca: 0x1300, ..initial };
+    let step4 = ControlListProgress { ct0ca: 0x1400, ..initial };
+    assert_eq!(watchdog.deadline(), 100);
+    assert_eq!(watchdog.check(100, step1), ProgressWatchdogAction::Continue);
+    assert_eq!(watchdog.deadline(), 200);
+    assert_eq!(watchdog.check(199, step1), ProgressWatchdogAction::Continue);
+    // Unchanged addresses stall at the next deadline.
+    assert_eq!(watchdog.check(200, step1), ProgressWatchdogAction::TimedOut);
+
+    // Continuous progress still hits the bounded total cap.
+    let mut watchdog = ProgressWatchdog::new(100, 4, initial);
+    assert_eq!(watchdog.check(100, step1), ProgressWatchdogAction::Continue);
+    assert_eq!(watchdog.check(200, step2), ProgressWatchdogAction::Continue);
+    assert_eq!(watchdog.check(300, step3), ProgressWatchdogAction::Continue);
+    assert_eq!(watchdog.deadline(), 400);
+    assert_eq!(watchdog.check(400, step4), ProgressWatchdogAction::TimedOut);
+}
+
+#[test]
+fn textured_selftest_program_and_pixel_verifier() {
+    use super::v3d_qpu::{assemble_coordinate_shader, assemble_textured_fragment_shader};
+    use super::v3d_selftest::*;
+
+    let code_va = 0x1000_0000u32;
+    let data_va = 0x1000_1000u32;
+    let texture_va = 0x1000_2000u32;
+    let output_va = 0x1000_3000u32;
+    let tile_alloc_va = 0x1000_4000u32;
+    let rcl_va = 0x1000_5000u32;
+    let program = build_program(
+        code_va,
+        data_va,
+        texture_va,
+        output_va,
+        STRIDE,
+        tile_alloc_va,
+        rcl_va,
+    )
+    .expect("selftest program");
+    assert_eq!(program.width, WIDTH);
+    assert_eq!(program.height, HEIGHT);
+    assert_eq!(program.stride, STRIDE);
+    assert_eq!(program.clear_color, CLEAR_COLOR);
+    let cs_word = assemble_coordinate_shader()[0].to_le_bytes();
+    assert_eq!(&program.code[0..8], &cs_word);
+    let poly_off = 1024usize;
+    let poly_word = assemble_textured_fragment_shader(false)[0].to_le_bytes();
+    assert_eq!(&program.code[poly_off..poly_off + 8], &poly_word);
+    let tex_state = u32::from_le_bytes(program.data[192..196].try_into().unwrap()) & !0x3f;
+    assert_eq!(tex_state, texture_va);
+    assert_eq!(program.texture.len(), 4096);
+    let blend_enables = super::v3d_cl::OP_BLEND_ENABLES;
+    let blend_cfg = super::v3d_cl::OP_BLEND_CFG;
+    let gl_shader = super::v3d_cl::OP_GL_SHADER_STATE;
+    assert!(program.bcl.contains(&blend_enables));
+    assert!(program.bcl.contains(&blend_cfg));
+    assert!(program.bcl.contains(&gl_shader));
+    assert_eq!(program.rcl.bytes[0], super::v3d_cl::OP_TILE_RENDERING_MODE_CFG);
+    let _ = (output_va, tile_alloc_va, rcl_va, code_va, data_va);
+
+    assert_eq!(
+        expected_blend([32, 64, 96, 255], COLOR_RED, TINT_ALPHA),
+        [144, 32, 48, 255]
+    );
+    assert_eq!(expected_blend([32, 64, 96, 255], COLOR_RED, 0), [32, 64, 96, 255]);
+    assert_eq!(expected_blend([32, 64, 96, 255], COLOR_RED, 255), COLOR_RED);
+
+    let expected = expected_output();
+    verify_output(&expected, STRIDE).expect("expected output verifies");
+    let mut bad_border = expected.clone();
+    bad_border[4 * STRIDE as usize + 4 * 4] ^= 0xff;
+    assert!(verify_output(&bad_border, STRIDE).is_err());
+    let mut bad_sample = expected.clone();
+    let sample_off = (16 + 24) as usize * STRIDE as usize + (16 + 24) as usize * 4;
+    bad_sample[sample_off] ^= 0x80;
+    assert!(verify_output(&bad_sample, STRIDE).is_err());
+    assert!(verify_output(&expected[..STRIDE as usize], STRIDE).is_err());
+}
