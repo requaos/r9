@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 
 /// The compound-file magic.
 pub const MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
@@ -171,6 +171,10 @@ impl Handler for OleFs {
     fn stat(&mut self, fid: &Fid<String>) -> P9Result<Stat> {
         Ok(self.stat_of(fid.aux.as_deref().unwrap_or("/")))
     }
+
+    fn volatility(&self, _fid: &Fid<String>) -> VolatilityClass {
+        VolatilityClass::Immutable
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +217,107 @@ mod tests {
         bytes[0] = 0;
         assert!(OleFile::parse(&bytes).is_err());
         assert!(OleFile::parse(&[0u8; 1024]).is_err());
+    }
+
+    fn compound_result(
+        server: &mut r9_9p::Server<OleFs>,
+        fs: &mut OleFs,
+        tag: u16,
+        ops: &[r9_9p::Msg],
+    ) -> (u16, u16, Vec<r9_9p::Msg>) {
+        let mut op_stream = Vec::new();
+        for op in ops {
+            op_stream.extend_from_slice(&op.to_vec().unwrap());
+        }
+        let (reply, _) = server.handle_extended(
+            r9_9p::Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream },
+            fs,
+        );
+        let r9_9p::Msg::Rcompound { num_completed, status, result_stream, .. } = reply else {
+            panic!("expected Rcompound, got {reply:?}");
+        };
+        let mut results = Vec::new();
+        let mut rest = result_stream.as_slice();
+        while !rest.is_empty() {
+            let (message, took) = r9_9p::Msg::decode(rest).unwrap();
+            results.push(message);
+            rest = &rest[took..];
+        }
+        (num_completed, status, results)
+    }
+
+    #[test]
+    fn extended_compound_and_immutable_volatility() {
+        use r9_9p::{
+            FID_CURRENT, Msg, NOFID, NOTAG, OREAD, Server, VERSION_EXTENDED,
+        };
+        let mut fs = OleFs::parse(&compound()).unwrap();
+        let mut server = Server::new();
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        let (reply, _) = server.handle_extended(version, &mut fs);
+        assert!(
+            matches!(reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED)
+        );
+        let attach = Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: NOFID,
+            uname: b"u".to_vec(),
+            aname: Vec::new(),
+        };
+        let (reply, exts) = server.handle_extended(attach, &mut fs);
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Immutable));
+
+        let walk = Msg::Twalk {
+            tag: 2,
+            fid: 0,
+            newfid: 1,
+            wname: vec![b"Docs".to_vec(), b"notes.txt".to_vec()],
+        };
+        let (reply, exts) = server.handle_extended(walk, &mut fs);
+        assert!(matches!(reply, Msg::Rwalk { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Immutable));
+        let (reply, exts) =
+            server.handle_extended(Msg::Topen { tag: 3, fid: 1, mode: OREAD }, &mut fs);
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Immutable));
+        assert!(exts.stream_prio.is_none());
+
+        let ops = [
+            Msg::Twalk {
+                tag: 20,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"Docs".to_vec(), b"Embedded".to_vec(), b"hello".to_vec()],
+            },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Tclunk { tag: 22, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound_result(&mut server, &mut fs, 23, &ops);
+        assert_eq!((completed, status), (3, r9_9p::COMPOUND_OK));
+        assert!(matches!(results[0], Msg::Rwalk { .. }));
+        assert!(matches!(results[1], Msg::Rstat { .. }));
+        assert!(matches!(results[2], Msg::Rclunk { .. }));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 30,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"Docs".to_vec(), b"Embedded".to_vec(), b"hello".to_vec()],
+            },
+            Msg::Topen { tag: 31, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 32, fid: FID_CURRENT, offset: 0, count: 100 },
+            Msg::Tclunk { tag: 33, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound_result(&mut server, &mut fs, 34, &ops);
+        assert_eq!((completed, status), (4, r9_9p::COMPOUND_OK));
+        assert!(matches!(&results[2], Msg::Rread { data, .. } if data == b"hello"));
     }
 
     #[test]

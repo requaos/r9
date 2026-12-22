@@ -1,7 +1,7 @@
 //! `aux/disksim`: a 9P RAM disk that accounts for reads, writes and
 //! configured per-operation latency.
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 
 /// A simulated disk node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +248,13 @@ impl Handler for DiskSim {
     fn stat(&mut self, fid: &Fid<Node>) -> P9Result<Stat> {
         Ok(self.stat_of(fid.aux.ok_or_else(|| String::from("unknown fid"))?))
     }
+
+    fn volatility(&self, fid: &Fid<Node>) -> VolatilityClass {
+        match fid.aux {
+            Some(Node::Data) => VolatilityClass::Leased,
+            _ => VolatilityClass::Volatile,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +270,33 @@ mod tests {
             &mut fs,
         );
         (fs, server)
+    }
+
+    fn compound_result(
+        server: &mut Server<DiskSim>,
+        fs: &mut DiskSim,
+        tag: u16,
+        ops: &[Msg],
+    ) -> (u16, u16, Vec<Msg>) {
+        let mut op_stream = Vec::new();
+        for op in ops {
+            op_stream.extend_from_slice(&op.to_vec().unwrap());
+        }
+        let (reply, _) = server.handle_extended(
+            Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream },
+            fs,
+        );
+        let Msg::Rcompound { num_completed, status, result_stream, .. } = reply else {
+            panic!("expected Rcompound, got {reply:?}");
+        };
+        let mut results = Vec::new();
+        let mut rest = result_stream.as_slice();
+        while !rest.is_empty() {
+            let (message, took) = Msg::decode(rest).unwrap();
+            results.push(message);
+            rest = &rest[took..];
+        }
+        (num_completed, status, results)
     }
 
     #[test]
@@ -329,5 +363,86 @@ mod tests {
             panic!()
         };
         assert!(String::from_utf8_lossy(&data).contains("read_latency_us 50"));
+    }
+
+    #[test]
+    fn extended_compound_and_leased_volatility() {
+        use r9_9p::{FID_CURRENT, NOTAG, OREAD, OWRITE, VERSION_EXTENDED};
+        let mut fs = DiskSim::new(1024);
+        let mut server = Server::new();
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        let (reply, _) = server.handle_extended(version, &mut fs);
+        assert!(
+            matches!(reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED)
+        );
+        let attach = Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: NOFID,
+            uname: b"u".to_vec(),
+            aname: Vec::new(),
+        };
+        let (reply, exts) = server.handle_extended(attach, &mut fs);
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+        for (tag, name, fid, class) in [
+            (2u16, "data", 1u32, VolatilityClass::Leased),
+            (3, "ctl", 2, VolatilityClass::Volatile),
+            (4, "stat", 3, VolatilityClass::Volatile),
+        ] {
+            let walk = Msg::Twalk {
+                tag,
+                fid: 0,
+                newfid: fid,
+                wname: vec![name.as_bytes().to_vec()],
+            };
+            let (reply, exts) = server.handle_extended(walk, &mut fs);
+            assert!(matches!(reply, Msg::Rwalk { .. }));
+            assert_eq!(exts.qid_volatility.unwrap().class(), Some(class));
+        }
+
+        let (reply, exts) =
+            server.handle_extended(Msg::Topen { tag: 5, fid: 1, mode: OWRITE }, &mut fs);
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Leased));
+        let write = Msg::Twrite { tag: 6, fid: 1, offset: 0, data: b"disk".to_vec() };
+        let (reply, _) = server.handle_extended(write, &mut fs);
+        assert!(matches!(reply, Msg::Rwrite { count: 4, .. }));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 20,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"data".to_vec()],
+            },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Tclunk { tag: 22, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound_result(&mut server, &mut fs, 23, &ops);
+        assert_eq!((completed, status), (3, r9_9p::COMPOUND_OK));
+        assert!(matches!(results[0], Msg::Rwalk { .. }));
+        assert!(matches!(results[1], Msg::Rstat { .. }));
+        assert!(matches!(results[2], Msg::Rclunk { .. }));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 30,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"data".to_vec()],
+            },
+            Msg::Topen { tag: 31, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 32, fid: FID_CURRENT, offset: 0, count: 100 },
+            Msg::Tclunk { tag: 33, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound_result(&mut server, &mut fs, 34, &ops);
+        assert_eq!((completed, status), (4, r9_9p::COMPOUND_OK));
+        assert!(matches!(&results[2], Msg::Rread { data, .. } if data == b"disk"));
     }
 }

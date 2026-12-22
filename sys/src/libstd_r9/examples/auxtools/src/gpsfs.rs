@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 
 /// One parsed fix.
 #[derive(Clone, Debug, PartialEq)]
@@ -299,12 +299,50 @@ impl Handler for GpsFs {
     fn stat(&mut self, fid: &Fid<Node>) -> P9Result<Stat> {
         Ok(self.stat_of(fid.aux.ok_or_else(|| String::from("unknown fid"))?))
     }
+
+    fn volatility(&self, _fid: &Fid<Node>) -> VolatilityClass {
+        VolatilityClass::Volatile
+    }
+
+    fn stream_marked(&self, fid: &Fid<Node>) -> bool {
+        fid.aux == Some(Node::Fix)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r9_9p::{Msg, NOFID, Server};
+    use r9_9p::{
+        FID_CURRENT, Msg, NOFID, NOTAG, OREAD, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ, Server,
+        VERSION_EXTENDED,
+    };
+
+    fn compound(
+        server: &mut Server<GpsFs>,
+        fs: &mut GpsFs,
+        tag: u16,
+        ops: &[Msg],
+    ) -> (u16, u16, Vec<Msg>) {
+        let mut op_stream = Vec::new();
+        for op in ops {
+            op_stream.extend_from_slice(&op.to_vec().unwrap());
+        }
+        let (reply, _) = server.handle_extended(
+            Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream },
+            fs,
+        );
+        let Msg::Rcompound { num_completed, status, result_stream, .. } = reply else {
+            panic!("expected Rcompound, got {reply:?}");
+        };
+        let mut results = Vec::new();
+        let mut rest = result_stream.as_slice();
+        while !rest.is_empty() {
+            let (message, took) = Msg::decode(rest).unwrap();
+            results.push(message);
+            rest = &rest[took..];
+        }
+        (num_completed, status, results)
+    }
 
     const GGA: &str = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47";
     const RMC: &str = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A";
@@ -367,5 +405,128 @@ mod tests {
         assert_eq!(fs.sentences, 1);
         fs.feed("garbage\n");
         assert!(fs.last_error.is_some());
+    }
+
+    #[test]
+    fn extended_nmea_stream_compound_and_volatility() {
+        let mut fs = GpsFs::new();
+        fs.feed(GGA);
+        let mut server = Server::new();
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        let (reply, _) = server.handle_extended(version, &mut fs);
+        assert!(matches!(reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED));
+        let attach = Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: NOFID,
+            uname: b"u".to_vec(),
+            aname: Vec::new(),
+        };
+        let (reply, exts) = server.handle_extended(attach, &mut fs);
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+        for (tag, name, fid) in [(2u16, "fix", 1u32), (3, "stats", 2), (4, "ctl", 3)] {
+            let walk = Msg::Twalk {
+                tag,
+                fid: 0,
+                newfid: fid,
+                wname: vec![name.as_bytes().to_vec()],
+            };
+            let (reply, exts) = server.handle_extended(walk, &mut fs);
+            assert!(matches!(reply, Msg::Rwalk { .. }));
+            assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+        }
+
+        let (reply, exts) =
+            server.handle_extended(Msg::Topen { tag: 5, fid: 1, mode: OREAD }, &mut fs);
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert!(exts.stream_prio.is_some());
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+        let handle = 1u64.to_le_bytes();
+        let (reply, exts) = server.handle_extended(
+            Msg::Tstream {
+                tag: 6,
+                fid_handle: handle,
+                stream_id: 1,
+                offset: 0,
+                count: 0,
+                flags: STREAM_OPEN_READ,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+        assert!(matches!(reply, Msg::Rstream { .. }));
+        assert!(exts.stream_prio.is_some());
+        let (reply, _) = server.handle_extended(
+            Msg::Tstream {
+                tag: 7,
+                fid_handle: handle,
+                stream_id: 1,
+                offset: 0,
+                count: 4096,
+                flags: STREAM_OPEN_READ | STREAM_DATA,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+        let Msg::Rstream { data, .. } = reply else { panic!() };
+        let text = String::from_utf8(data).unwrap();
+        assert!(text.starts_with("123519 48.117300 11.516667 545.4 8"));
+        server.handle_extended(
+            Msg::Tstream {
+                tag: 8,
+                fid_handle: handle,
+                stream_id: 1,
+                offset: 0,
+                count: 0,
+                flags: STREAM_FIN,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+
+        let read = Msg::Tread { tag: 9, fid: 1, offset: 0, count: 4096 };
+        let Msg::Rread { data, .. } = server.handle(read, &mut fs) else { panic!() };
+        assert!(String::from_utf8(data).unwrap().starts_with("123519 48.117300"));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 20,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"fix".to_vec()],
+            },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Tclunk { tag: 22, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound(&mut server, &mut fs, 23, &ops);
+        assert_eq!((completed, status), (3, r9_9p::COMPOUND_OK));
+        assert!(matches!(results[0], Msg::Rwalk { .. }));
+        assert!(matches!(results[1], Msg::Rstat { .. }));
+        assert!(matches!(results[2], Msg::Rclunk { .. }));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 30,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"fix".to_vec()],
+            },
+            Msg::Topen { tag: 31, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 32, fid: FID_CURRENT, offset: 0, count: 4096 },
+            Msg::Tclunk { tag: 33, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound(&mut server, &mut fs, 34, &ops);
+        assert_eq!((completed, status), (4, r9_9p::COMPOUND_OK));
+        assert!(matches!(
+            &results[2],
+            Msg::Rread { data, .. } if String::from_utf8_lossy(data).starts_with("123519")
+        ));
     }
 }

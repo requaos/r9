@@ -46,13 +46,35 @@ impl<H: Handler> Read for Loopback<H> {
 
 impl<H: Handler> Write for Loopback<H> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some((message, took)) = Msg::decode(buf) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a 9P message"));
+        let was_extended = self.server.is_extended();
+        let (message, _request_exts, took) = if was_extended {
+            let Some(head) = buf.get(..4) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "short 9P message"));
+            };
+            let size = u32::from_le_bytes(head.try_into().expect("4")) as usize;
+            if size < 4 || size > buf.len() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a 9P message"));
+            }
+            let Some((message, frame)) = r9_9p::decode_ext_msg(&buf[..size]) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a 9P message"));
+            };
+            (message, frame.exts, size)
+        } else {
+            let Some((message, took)) = Msg::decode(buf) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a 9P message"));
+            };
+            (message, r9_9p::Exts::default(), took)
         };
-        let reply = self.server.handle(message, &mut self.handler);
-        let bytes = reply
-            .to_vec()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reply cannot be encoded"))?;
+        let (reply, reply_exts) = self.server.handle_extended(message, &mut self.handler);
+        let now_extended = self.server.is_extended();
+        let bytes = if !was_extended && now_extended && matches!(reply, Msg::Rversion { .. }) {
+            reply.to_vec()
+        } else if now_extended {
+            r9_9p::encode_ext_msg(&reply, &reply_exts)
+        } else {
+            reply.to_vec()
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reply cannot be encoded"))?;
         self.output.clear();
         self.at = 0;
         self.output.extend_from_slice(&bytes);
@@ -370,5 +392,79 @@ mod tests {
         let mut client = Client::new(stream);
         assert!(client.attach(0, "glenda", "").is_ok());
         assert!(matches!(client.open(9, 0), Err(Error::Protocol(_)) | Err(Error::Refused(_))));
+    }
+
+    #[test]
+    fn loopback_serves_classic_fallback_and_extended_frames() {
+        use r9_9p::{
+            Exts, FID_CURRENT, NOFID, NOTAG, VERSION, VERSION_EXTENDED, VolatilityClass,
+            decode_ext_msg, encode_ext_msg, read_message, write_message,
+        };
+
+        let mut classic = Loopback::new(TestFs { file: b"classic".to_vec() });
+        let version = Msg::Tversion { tag: NOTAG, msize: 8192, version: VERSION.to_vec() };
+        write_message(&mut classic, &version.to_vec().unwrap()).unwrap();
+        let bytes = read_message(&mut classic, 8192).unwrap().unwrap();
+        let (rv, took) = Msg::decode(&bytes).unwrap();
+        assert_eq!(took, bytes.len());
+        assert_eq!(rv, Msg::Rversion { tag: NOTAG, msize: 8192, version: VERSION.to_vec() });
+        let compound =
+            Msg::Tcompound { tag: 1, num_ops: 0, op_stream: Vec::new() }.to_vec().unwrap();
+        write_message(&mut classic, &compound).unwrap();
+        let bytes = read_message(&mut classic, 8192).unwrap().unwrap();
+        assert!(matches!(Msg::decode(&bytes).unwrap().0, Msg::Rerror { tag: 1, .. }));
+
+        let mut extended = Loopback::new(TestFs { file: b"extended".to_vec() });
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        write_message(&mut extended, &version.to_vec().unwrap()).unwrap();
+        let bytes = read_message(&mut extended, 8192).unwrap().unwrap();
+        let (rv, _) = Msg::decode(&bytes).unwrap();
+        assert_eq!(
+            rv,
+            Msg::Rversion { tag: NOTAG, msize: 8192, version: VERSION_EXTENDED.to_vec() }
+        );
+        let attach = Msg::Tattach {
+            tag: 2,
+            fid: 0,
+            afid: NOFID,
+            uname: b"u".to_vec(),
+            aname: Vec::new(),
+        };
+        let frame = encode_ext_msg(&attach, &Exts::default()).unwrap();
+        write_message(&mut extended, &frame).unwrap();
+        let bytes = read_message(&mut extended, 8192).unwrap().unwrap();
+        let (reply, frame) = decode_ext_msg(&bytes).unwrap();
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert_eq!(frame.exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+        let mut op_stream = Vec::new();
+        for op in [
+            Msg::Twalk {
+                tag: 10,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"hello".to_vec()],
+            },
+            Msg::Tstat { tag: 11, fid: FID_CURRENT },
+            Msg::Tclunk { tag: 12, fid: FID_CURRENT },
+        ] {
+            op_stream.extend_from_slice(&op.to_vec().unwrap());
+        }
+        let compound = encode_ext_msg(
+            &Msg::Tcompound { tag: 3, num_ops: 3, op_stream },
+            &Exts::default(),
+        )
+        .unwrap();
+        write_message(&mut extended, &compound).unwrap();
+        let bytes = read_message(&mut extended, 8192).unwrap().unwrap();
+        let (reply, _) = decode_ext_msg(&bytes).unwrap();
+        assert!(matches!(
+            reply,
+            Msg::Rcompound { num_completed: 3, status: 0, .. }
+        ));
     }
 }

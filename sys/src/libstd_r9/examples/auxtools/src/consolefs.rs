@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 
 /// One console's buffers.
 #[derive(Clone, Debug, Default)]
@@ -283,12 +283,50 @@ impl Handler for ConsoleFs {
     fn stat(&mut self, fid: &Fid<Node>) -> P9Result<Stat> {
         Ok(self.stat_of(&self.node(fid)?))
     }
+
+    fn volatility(&self, _fid: &Fid<Node>) -> VolatilityClass {
+        VolatilityClass::Volatile
+    }
+
+    fn stream_marked(&self, fid: &Fid<Node>) -> bool {
+        matches!(fid.aux, Some(Node::In(_)) | Some(Node::Out(_)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r9_9p::{Msg, NOFID, Server};
+    use r9_9p::{
+        FID_CURRENT, Msg, NOFID, NOTAG, OREAD, OWRITE, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ,
+        STREAM_OPEN_WRITE, Server, VERSION_EXTENDED,
+    };
+
+    fn compound(
+        server: &mut Server<ConsoleFs>,
+        fs: &mut ConsoleFs,
+        tag: u16,
+        ops: &[Msg],
+    ) -> (u16, u16, Vec<Msg>) {
+        let mut op_stream = Vec::new();
+        for op in ops {
+            op_stream.extend_from_slice(&op.to_vec().unwrap());
+        }
+        let (reply, _) = server.handle_extended(
+            Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream },
+            fs,
+        );
+        let Msg::Rcompound { num_completed, status, result_stream, .. } = reply else {
+            panic!("expected Rcompound, got {reply:?}");
+        };
+        let mut results = Vec::new();
+        let mut rest = result_stream.as_slice();
+        while !rest.is_empty() {
+            let (message, took) = Msg::decode(rest).unwrap();
+            results.push(message);
+            rest = &rest[took..];
+        }
+        (num_completed, status, results)
+    }
 
     fn walk(server: &mut Server<ConsoleFs>, fs: &mut ConsoleFs, from: u32, to: u32, name: &[u8]) {
         let walk = Msg::Twalk { tag: 2, fid: from, newfid: to, wname: vec![name.to_vec()] };
@@ -364,5 +402,174 @@ mod tests {
         server
             .handle(Msg::Twrite { tag: 4, fid: 2, offset: 0, data: b"reset\n".to_vec() }, &mut fs);
         assert!(fs.consoles()["c"].output.is_empty());
+    }
+
+    #[test]
+    fn extended_streams_compound_and_volatility() {
+        let mut fs = ConsoleFs::new();
+        fs.add("console0");
+        let mut server = Server::new();
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        let (reply, _) = server.handle_extended(version.clone(), &mut fs);
+        assert_eq!(
+            reply,
+            Msg::Rversion {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec()
+            }
+        );
+        assert!(server.is_extended());
+
+        let attach = Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: NOFID,
+            uname: b"u".to_vec(),
+            aname: Vec::new(),
+        };
+        let (reply, exts) = server.handle_extended(attach, &mut fs);
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+        let walk_in = Msg::Twalk {
+            tag: 2,
+            fid: 0,
+            newfid: 1,
+            wname: vec![b"console0".to_vec(), b"in".to_vec()],
+        };
+        let (reply, exts) = server.handle_extended(walk_in, &mut fs);
+        assert!(matches!(reply, Msg::Rwalk { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+        let (reply, exts) =
+            server.handle_extended(Msg::Topen { tag: 3, fid: 1, mode: OWRITE }, &mut fs);
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert!(exts.stream_prio.is_some());
+
+        let handle = 1u64.to_le_bytes();
+        let (reply, exts) = server.handle_extended(
+            Msg::Tstream {
+                tag: 4,
+                fid_handle: handle,
+                stream_id: 1,
+                offset: 0,
+                count: 0,
+                flags: STREAM_OPEN_WRITE,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+        assert!(matches!(reply, Msg::Rstream { .. }));
+        assert!(exts.stream_prio.is_some());
+        let (reply, _) = server.handle_extended(
+            Msg::Tstream {
+                tag: 5,
+                fid_handle: handle,
+                stream_id: 1,
+                offset: 0,
+                count: 5,
+                flags: STREAM_OPEN_WRITE | STREAM_DATA,
+                data: b"hello".to_vec(),
+            },
+            &mut fs,
+        );
+        assert!(matches!(reply, Msg::Rstream { .. }));
+        assert_eq!(fs.consoles()["console0"].input, b"hello");
+        assert_eq!(fs.consoles()["console0"].output, b"hello");
+        server.handle_extended(
+            Msg::Tstream {
+                tag: 6,
+                fid_handle: handle,
+                stream_id: 1,
+                offset: 0,
+                count: 0,
+                flags: STREAM_FIN,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+
+        let walk_out = Msg::Twalk {
+            tag: 7,
+            fid: 0,
+            newfid: 2,
+            wname: vec![b"console0".to_vec(), b"out".to_vec()],
+        };
+        let (reply, exts) = server.handle_extended(walk_out, &mut fs);
+        assert!(matches!(reply, Msg::Rwalk { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+        let (reply, exts) =
+            server.handle_extended(Msg::Topen { tag: 8, fid: 2, mode: OREAD }, &mut fs);
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert!(exts.stream_prio.is_some());
+
+        let handle = 2u64.to_le_bytes();
+        let (reply, exts) = server.handle_extended(
+            Msg::Tstream {
+                tag: 9,
+                fid_handle: handle,
+                stream_id: 2,
+                offset: 0,
+                count: 0,
+                flags: STREAM_OPEN_READ,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+        assert!(matches!(reply, Msg::Rstream { .. }));
+        assert!(exts.stream_prio.unwrap() & 0x3fff_ffff > 0);
+        let (reply, exts) = server.handle_extended(
+            Msg::Tstream {
+                tag: 10,
+                fid_handle: handle,
+                stream_id: 2,
+                offset: 0,
+                count: 5,
+                flags: STREAM_OPEN_READ | STREAM_DATA,
+                data: Vec::new(),
+            },
+            &mut fs,
+        );
+        assert!(matches!(&reply, Msg::Rstream { data, .. } if data == b"hello"));
+        assert!(exts.stream_prio.is_some());
+
+        let read = Msg::Tread { tag: 11, fid: 2, offset: 0, count: 100 };
+        let Msg::Rread { data, .. } = server.handle(read, &mut fs) else { panic!() };
+        assert_eq!(data, b"hello");
+
+        let ops = [
+            Msg::Twalk {
+                tag: 20,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"console0".to_vec()],
+            },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Tclunk { tag: 22, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound(&mut server, &mut fs, 23, &ops);
+        assert_eq!((completed, status), (3, r9_9p::COMPOUND_OK));
+        assert!(matches!(results[0], Msg::Rwalk { .. }));
+        assert!(matches!(results[1], Msg::Rstat { .. }));
+        assert!(matches!(results[2], Msg::Rclunk { .. }));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 30,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"console0".to_vec(), b"out".to_vec()],
+            },
+            Msg::Topen { tag: 31, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 32, fid: FID_CURRENT, offset: 0, count: 100 },
+            Msg::Tclunk { tag: 33, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound(&mut server, &mut fs, 34, &ops);
+        assert_eq!((completed, status), (4, r9_9p::COMPOUND_OK));
+        assert!(matches!(&results[2], Msg::Rread { data, .. } if data == b"hello"));
     }
 }

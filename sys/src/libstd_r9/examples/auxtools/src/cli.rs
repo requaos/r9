@@ -232,7 +232,11 @@ pub fn dispatch(tool: &str, args: &[String]) -> i32 {
 
 fn serve<H: r9_9p::Handler>(handler: &mut H) -> i32 {
     let mut conn = Stdio;
-    match r9_9p::serve(&mut conn, handler) {
+    serve_stream(&mut conn, handler)
+}
+
+fn serve_stream<S: Read + Write, H: r9_9p::Handler>(conn: &mut S, handler: &mut H) -> i32 {
+    match r9_9p::serve(conn, handler) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("9p: {error}");
@@ -1148,6 +1152,136 @@ pub fn clock() -> i64 {
 /// Read a namespace file, for tests.
 pub fn namespace(path: &Path) -> io::Result<Namespace> {
     Namespace::load(path)
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use r9_9p::{
+        Exts, Msg, NOFID, NOTAG, VERSION, VERSION_EXTENDED, VolatilityClass, decode_ext_msg,
+        encode_ext_msg, read_message, write_message,
+    };
+
+    struct Duplex {
+        inbox: Vec<u8>,
+        at: usize,
+        outbox: Vec<u8>,
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.at >= self.inbox.len() {
+                return Ok(0);
+            }
+            let count = (self.inbox.len() - self.at).min(buf.len());
+            buf[..count].copy_from_slice(&self.inbox[self.at..self.at + count]);
+            self.at += count;
+            Ok(count)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.outbox.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn push_classic(input: &mut Vec<u8>, msg: Msg) {
+        write_message(input, &msg.to_vec().unwrap()).unwrap();
+    }
+
+    fn push_extended(input: &mut Vec<u8>, msg: Msg) {
+        let frame = encode_ext_msg(&msg, &Exts::default()).unwrap();
+        write_message(input, &frame).unwrap();
+    }
+
+    #[test]
+    fn serve_stream_falls_back_to_classic_and_negotiates_extended() {
+        let mut classic_input = Vec::new();
+        push_classic(
+            &mut classic_input,
+            Msg::Tversion { tag: NOTAG, msize: 8192, version: VERSION.to_vec() },
+        );
+        push_classic(
+            &mut classic_input,
+            Msg::Tattach {
+                tag: 1,
+                fid: 0,
+                afid: NOFID,
+                uname: b"u".to_vec(),
+                aname: Vec::new(),
+            },
+        );
+        push_classic(&mut classic_input, Msg::Tcompound { tag: 2, num_ops: 0, op_stream: Vec::new() });
+        let mut console = ConsoleFs::new();
+        console.add("c");
+        let mut conn = Duplex { inbox: classic_input, at: 0, outbox: Vec::new() };
+        assert_eq!(serve_stream(&mut conn, &mut console), 0);
+        let mut rest = conn.outbox.as_slice();
+        let bytes = read_message(&mut rest, 8192).unwrap().unwrap();
+        let (rv, _) = Msg::decode(&bytes).unwrap();
+        assert_eq!(rv, Msg::Rversion { tag: NOTAG, msize: 8192, version: VERSION.to_vec() });
+        let bytes = read_message(&mut rest, 8192).unwrap().unwrap();
+        assert!(matches!(Msg::decode(&bytes).unwrap().0, Msg::Rattach { .. }));
+        let bytes = read_message(&mut rest, 8192).unwrap().unwrap();
+        assert!(matches!(Msg::decode(&bytes).unwrap().0, Msg::Rerror { tag: 2, .. }));
+        assert!(rest.is_empty());
+
+        let mut extended_input = Vec::new();
+        push_classic(
+            &mut extended_input,
+            Msg::Tversion {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+            },
+        );
+        push_extended(
+            &mut extended_input,
+            Msg::Tattach {
+                tag: 1,
+                fid: 0,
+                afid: NOFID,
+                uname: b"u".to_vec(),
+                aname: Vec::new(),
+            },
+        );
+        push_extended(
+            &mut extended_input,
+            Msg::Twalk {
+                tag: 2,
+                fid: 0,
+                newfid: 1,
+                wname: vec![b"c".to_vec(), b"out".to_vec()],
+            },
+        );
+        let mut console = ConsoleFs::new();
+        console.add("c");
+        let mut conn = Duplex { inbox: extended_input, at: 0, outbox: Vec::new() };
+        assert_eq!(serve_stream(&mut conn, &mut console), 0);
+        let mut rest = conn.outbox.as_slice();
+        let bytes = read_message(&mut rest, 8192).unwrap().unwrap();
+        let (rv, _) = Msg::decode(&bytes).unwrap();
+        assert_eq!(
+            rv,
+            Msg::Rversion { tag: NOTAG, msize: 8192, version: VERSION_EXTENDED.to_vec() }
+        );
+        let bytes = read_message(&mut rest, 8192).unwrap().unwrap();
+        let (attach, frame) = decode_ext_msg(&bytes).unwrap();
+        assert!(matches!(attach, Msg::Rattach { .. }));
+        assert_eq!(frame.exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+        let bytes = read_message(&mut rest, 8192).unwrap().unwrap();
+        let (walk, frame) = decode_ext_msg(&bytes).unwrap();
+        assert!(matches!(walk, Msg::Rwalk { .. }));
+        assert_eq!(frame.exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+        assert!(frame.exts.stream_prio.is_some());
+        assert!(rest.is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! `usb/disk`: USB mass storage over the Bulk-Only Transport (BOT) and a
 //! small SCSI command set, with a block-oriented 9P view.
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 
 use crate::usb::{UsbEndpoint, UsbError, le32};
 
@@ -407,6 +407,13 @@ impl<E: UsbEndpoint> Handler for DiskFs<E> {
     fn stat(&mut self, fid: &Fid<Node>) -> P9Result<Stat> {
         Ok(self.stat_of(fid.aux.unwrap_or(Node::Root)))
     }
+
+    fn volatility(&self, fid: &Fid<Node>) -> VolatilityClass {
+        match fid.aux {
+            Some(Node::Data) => VolatilityClass::Leased,
+            _ => VolatilityClass::Volatile,
+        }
+    }
 }
 
 impl<E: UsbEndpoint> DiskFs<E> {
@@ -519,6 +526,119 @@ mod tests {
         endpoint.queue(0x81, bad);
         let mut bot = Bot::new(endpoint);
         assert!(matches!(bot.test_unit_ready(), Err(UsbError::Protocol(_))));
+    }
+
+    fn compound_result(
+        server: &mut r9_9p::Server<DiskFs<MockEndpoint>>,
+        fs: &mut DiskFs<MockEndpoint>,
+        tag: u16,
+        ops: &[r9_9p::Msg],
+    ) -> (u16, u16, Vec<r9_9p::Msg>) {
+        let mut op_stream = Vec::new();
+        for op in ops {
+            op_stream.extend_from_slice(&op.to_vec().unwrap());
+        }
+        let (reply, _) = server.handle_extended(
+            r9_9p::Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream },
+            fs,
+        );
+        let r9_9p::Msg::Rcompound { num_completed, status, result_stream, .. } = reply else {
+            panic!("expected Rcompound, got {reply:?}");
+        };
+        let mut results = Vec::new();
+        let mut rest = result_stream.as_slice();
+        while !rest.is_empty() {
+            let (message, took) = r9_9p::Msg::decode(rest).unwrap();
+            results.push(message);
+            rest = &rest[took..];
+        }
+        (num_completed, status, results)
+    }
+
+    #[test]
+    fn extended_compound_and_leased_volatility() {
+        use r9_9p::{FID_CURRENT, Msg, NOFID, NOTAG, OREAD, Server, VERSION_EXTENDED};
+        let mut endpoint = MockEndpoint::default();
+        endpoint.queue(0x81, vec![0x22; 512]);
+        endpoint.queue(0x81, csw(1));
+        let mut fs = DiskFs::new(Bot::new(endpoint));
+        fs.capacity = Some(Capacity { last_lba: 9, block_size: 512 });
+        let mut server = Server::new();
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+        let (reply, _) = server.handle_extended(version, &mut fs);
+        assert!(
+            matches!(reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED)
+        );
+        let attach = Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: NOFID,
+            uname: b"u".to_vec(),
+            aname: Vec::new(),
+        };
+        let (reply, exts) = server.handle_extended(attach, &mut fs);
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+        for (tag, name, fid, class) in [
+            (2u16, "data", 1u32, VolatilityClass::Leased),
+            (3, "ctl", 2, VolatilityClass::Volatile),
+            (4, "stat", 3, VolatilityClass::Volatile),
+        ] {
+            let walk = Msg::Twalk {
+                tag,
+                fid: 0,
+                newfid: fid,
+                wname: vec![name.as_bytes().to_vec()],
+            };
+            let (reply, exts) = server.handle_extended(walk, &mut fs);
+            assert!(matches!(reply, Msg::Rwalk { .. }));
+            assert_eq!(exts.qid_volatility.unwrap().class(), Some(class));
+        }
+        let (reply, exts) =
+            server.handle_extended(Msg::Topen { tag: 5, fid: 1, mode: OREAD }, &mut fs);
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Leased));
+        assert!(exts.stream_prio.is_none());
+        server.handle(Msg::Tclunk { tag: 6, fid: 1 }, &mut fs);
+
+        let ops = [
+            Msg::Twalk {
+                tag: 20,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"data".to_vec()],
+            },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Tclunk { tag: 22, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound_result(&mut server, &mut fs, 23, &ops);
+        assert_eq!((completed, status), (3, r9_9p::COMPOUND_OK));
+        assert!(matches!(results[0], Msg::Rwalk { .. }));
+        assert!(matches!(results[1], Msg::Rstat { .. }));
+        assert!(matches!(results[2], Msg::Rclunk { .. }));
+
+        let ops = [
+            Msg::Twalk {
+                tag: 30,
+                fid: 0,
+                newfid: FID_CURRENT,
+                wname: vec![b"data".to_vec()],
+            },
+            Msg::Topen { tag: 31, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 32, fid: FID_CURRENT, offset: 0, count: 512 },
+            Msg::Tclunk { tag: 33, fid: FID_CURRENT },
+        ];
+        let (completed, status, results) = compound_result(&mut server, &mut fs, 34, &ops);
+        assert_eq!((completed, status), (4, r9_9p::COMPOUND_OK));
+        assert!(matches!(
+            &results[2],
+            Msg::Rread { data, .. } if data.len() == 512 && data.iter().all(|byte| *byte == 0x22)
+        ));
     }
 
     #[test]
