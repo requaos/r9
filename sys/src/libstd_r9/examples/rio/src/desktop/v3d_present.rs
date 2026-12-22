@@ -6,14 +6,19 @@
 //! [`V3dPresenter`].  Falls back cleanly to `/dev/draw` if `#G/v3d` is absent
 //! or returns an error.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use guitools::canvas::glyph_rows;
 use r9_desktop_config::ShadowSpec;
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphKey};
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
-use r9_gpui::{PresentedFrame, PresenterError, ScenePresenter, V3dPresenter};
+use r9_gpui::{
+    PresentedFrame, PresenterError, ScenePresenter, V3dDevice, V3dDeviceInfo, V3dPresenter,
+    V3dPresenterStats, V3dStats,
+};
 
 use super::{
     AssetSource, ConsoleLayout, Image, MENU_ITEM_H, Px, SMALL_CHAR_W, SceneRenderer,
@@ -60,7 +65,160 @@ struct CachedGui {
     tiles: Vec<(Rectangle, GlyphKey, AtlasTile)>,
 }
 
+/// Bounded V3D software-to-hardware recovery state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum V3dState {
+    Hardware,
+    TemporarySoftware {
+        reason: String,
+        attempts: u32,
+        next_retry_at: u64,
+    },
+    PersistentSoftware {
+        reason: String,
+        attempts: u32,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+impl V3dState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::TemporarySoftware { .. } => "temporary_software",
+            Self::PersistentSoftware { .. } => "persistent_software",
+            Self::Unavailable { .. } => "unavailable",
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Hardware => None,
+            Self::TemporarySoftware { reason, .. }
+            | Self::PersistentSoftware { reason, .. }
+            | Self::Unavailable { reason } => Some(reason),
+        }
+    }
+}
+
+/// Retry bounds and optional on-demand hardware self-test.
+#[derive(Clone, Debug)]
+pub(super) struct V3dRecoveryConfig {
+    pub max_attempts: u32,
+    pub backoff_ms: Vec<u64>,
+    pub selftest: bool,
+}
+
+impl Default for V3dRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            backoff_ms: vec![500, 1000, 2000],
+            selftest: false,
+        }
+    }
+}
+
+impl V3dRecoveryConfig {
+    pub(super) fn from_env() -> Self {
+        let retry_max = std::env::var("R9_RIO_V3D_RETRY_MAX").ok();
+        let retry_ms = std::env::var("R9_RIO_V3D_RETRY_MS").ok();
+        let selftest = std::env::var_os("R9_RIO_V3D_SELFTEST");
+        Self::from_values(
+            retry_max.as_deref(),
+            retry_ms.as_deref(),
+            selftest.as_deref().and_then(|value| value.to_str()),
+        )
+    }
+
+    fn from_values(retry_max: Option<&str>, retry_ms: Option<&str>, selftest: Option<&str>) -> Self {
+        let mut config = Self::default();
+        if let Some(value) = retry_max
+            && let Ok(attempts) = value.trim().parse::<u32>()
+        {
+            config.max_attempts = attempts;
+        }
+        if let Some(value) = retry_ms {
+            let parsed: Vec<u64> = value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u64>().ok())
+                .collect();
+            if !parsed.is_empty() {
+                config.backoff_ms = parsed;
+            }
+        }
+        config.selftest = selftest == Some("1");
+        config
+    }
+
+    fn delay_ms(&self, attempt: u32) -> u64 {
+        if self.backoff_ms.is_empty() {
+            return 0;
+        }
+        let index = (attempt as usize).min(self.backoff_ms.len() - 1);
+        self.backoff_ms[index]
+    }
+}
+
+/// Point-in-time diagnostics for the V3D controller and presenters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct V3dDiagnostics {
+    pub state: V3dState,
+    pub reason: String,
+    pub hardware_reason: String,
+    pub hardware_frames: u64,
+    pub software_frames: u64,
+    pub temporary_software_frames: u64,
+    pub persistent_software_frames: u64,
+    pub unavailable_software_frames: u64,
+    pub resets: u64,
+    pub retries: u64,
+    pub recoveries: u64,
+    pub first_hardware_frame_at_ms: Option<u64>,
+    pub presenter: V3dPresenterStats,
+}
+
+/// Desktop-level presenter and atlas-reset diagnostics.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct V3dDesktopDiagnostics {
+    pub presenter: V3dPresenterStats,
+    pub mono_resets: u64,
+    pub poly_resets: u64,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct V3dPerf {
+    pub hardware_frames: u64,
+    pub software_frames: u64,
+    pub temporary_software_frames: u64,
+    pub persistent_software_frames: u64,
+    pub unavailable_software_frames: u64,
+    pub resets: u64,
+    pub waits: u64,
+    pub retries: u64,
+    pub recoveries: u64,
+    pub atlas_resets: u64,
+    pub atlas_mono_resets: u64,
+    pub atlas_poly_resets: u64,
+    pub atlas_exhaustions: u64,
+    pub atlas_uploads: u64,
+    pub atlas_bytes: u64,
+    pub bo_allocs: u64,
+    pub bo_frees: u64,
+    pub first_frame: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum V3dPresentOutcome {
+    Hardware,
+    Software,
+}
+
 pub(super) struct V3dDesktop {
+    #[allow(dead_code)]
+    device: Rc<RefCell<Box<dyn V3dDevice>>>,
     presenter: V3dPresenter,
     snapshot: Option<SceneSnapshot>,
     cursor: Option<(Point, Image)>,
@@ -71,57 +229,44 @@ pub(super) struct V3dDesktop {
     damage: Vec<Rectangle>,
     full: bool,
     frames: u64,
+    last_size: Option<(u32, u32)>,
+    mono_resets: u64,
+    poly_resets: u64,
 }
 
 impl V3dDesktop {
-    #[cfg(target_os = "r9")]
-    pub(super) fn try_open(width: u32, height: u32) -> Option<Self> {
-        use std::path::Path;
-        use r9_gpui::NamespaceV3dDevice;
-
-        let mut last_err = None;
-        for prefix in ["/dev/gpu", "#G"] {
-            match NamespaceV3dDevice::open(Path::new(prefix)) {
-                Ok(device) => match V3dPresenter::new(Box::new(device), width, height) {
-                    Ok(presenter) => {
-                        let info = presenter.device_info();
-                        let mode = if info.back_gpu_va.is_some() {
-                            "double-buffered"
-                        } else {
-                            "single-buffered"
-                        };
-                        eprintln!(
-                            "rio: v3d 4.2 hardware presenter active ({}x{} {mode} via {prefix}/v3d)",
-                            info.width, info.height
-                        );
-                        crate::timing::mark("rio-v3d-ready");
-                        return Some(Self::with_presenter(presenter));
-                    }
-                    Err(err) => {
-                        eprintln!("rio: v3d init via {prefix}/v3d failed: {err}");
-                        return None;
-                    }
-                },
-                Err(PresenterError::NoGpu) => {}
-                Err(err) => last_err = Some((prefix, err)),
-            }
-        }
-        if let Some((prefix, err)) = last_err {
-            eprintln!("rio: v3d probe via {prefix}/v3d failed: {err}");
-        } else {
-            eprintln!("rio: v3d unavailable on /dev/gpu and #G; using /dev/draw software presenter");
-        }
-        None
+    #[allow(dead_code)]
+    pub(super) fn from_shared_device(
+        device: Rc<RefCell<Box<dyn V3dDevice>>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PresenterError> {
+        let presenter = V3dPresenter::from_shared(Rc::clone(&device), width, height)?;
+        Ok(Self::with_presenter_device(presenter, device))
     }
 
-    #[cfg(not(target_os = "r9"))]
-    pub(super) fn try_open(_width: u32, _height: u32) -> Option<Self> {
-        None
+    #[allow(dead_code)]
+    pub(super) fn from_device(
+        device: Box<dyn V3dDevice>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PresenterError> {
+        let shared: Rc<RefCell<Box<dyn V3dDevice>>> = Rc::new(RefCell::new(device));
+        Self::from_shared_device(shared, width, height)
     }
 
     #[allow(dead_code)]
     pub(super) fn with_presenter(presenter: V3dPresenter) -> Self {
+        let device = presenter.shared_device();
+        Self::with_presenter_device(presenter, device)
+    }
+
+    fn with_presenter_device(
+        presenter: V3dPresenter,
+        device: Rc<RefCell<Box<dyn V3dDevice>>>,
+    ) -> Self {
         Self {
+            device,
             presenter,
             snapshot: None,
             cursor: None,
@@ -132,6 +277,9 @@ impl V3dDesktop {
             damage: Vec::new(),
             full: true,
             frames: 0,
+            last_size: None,
+            mono_resets: 0,
+            poly_resets: 0,
         }
     }
 
@@ -153,6 +301,31 @@ impl V3dDesktop {
     #[allow(dead_code)]
     pub(super) fn frames(&self) -> u64 {
         self.frames
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.last_size.unwrap_or_else(|| {
+            let info = self.presenter.device_info();
+            (info.width, info.height)
+        })
+    }
+
+    pub(super) fn device_info(&self) -> V3dDeviceInfo {
+        self.presenter.device_info()
+    }
+
+    pub(super) fn presenter_stats(&self) -> V3dPresenterStats {
+        self.presenter.stats()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn diagnostics(&self) -> V3dDesktopDiagnostics {
+        V3dDesktopDiagnostics {
+            presenter: self.presenter.stats(),
+            mono_resets: self.mono_resets,
+            poly_resets: self.poly_resets,
+        }
     }
 
     pub(super) fn present<S: AssetSource>(
@@ -202,6 +375,7 @@ impl V3dDesktop {
         let metrics = (cell.width, cell.height);
         if self.font_metrics != metrics {
             self.presenter.atlas_mut().clear_plane(AtlasKind::Monochrome);
+            self.mono_resets += 1;
             self.font_epoch = self.font_epoch.wrapping_add(1).max(1);
             self.font_metrics = metrics;
         }
@@ -327,10 +501,8 @@ impl V3dDesktop {
         }
 
         let presented = self.presenter.render(&scene)?;
-        if self.frames == 0 {
-            crate::timing::mark("rio-first-hardware-frame");
-        }
         self.frames += 1;
+        self.last_size = Some((presented.width, presented.height));
         self.cursor = Some((origin, pointer));
         self.snapshot = Some(snap);
         Ok(Some(presented))
@@ -500,6 +672,7 @@ impl V3dDesktop {
             Ok(tile) => Some(tile),
             Err(AtlasError::Exhausted) => {
                 self.presenter.atlas_mut().clear_plane(AtlasKind::Monochrome);
+                self.mono_resets += 1;
                 self.presenter.atlas_mut().insert(key, w, h, pixels).ok()
             }
             Err(_) => None,
@@ -573,6 +746,7 @@ impl V3dDesktop {
             Ok(tile) => Some(tile),
             Err(AtlasError::Exhausted) => {
                 self.presenter.atlas_mut().clear_plane(AtlasKind::Monochrome);
+                self.mono_resets += 1;
                 self.presenter.atlas_mut().insert(key, 5, 7, &cov).ok()
             }
             Err(_) => None,
@@ -619,6 +793,7 @@ impl V3dDesktop {
 
     fn reset_polychrome(&mut self) {
         self.presenter.atlas_mut().clear_plane(AtlasKind::Polychrome);
+        self.poly_resets += 1;
         self.gui_cache.clear();
         self.cursor_tile = None;
     }
@@ -702,6 +877,505 @@ impl V3dDesktop {
     }
 }
 
+pub(super) struct V3dRecovery {
+    device: Option<Rc<RefCell<Box<dyn V3dDevice>>>>,
+    desktop: Option<V3dDesktop>,
+    state: V3dState,
+    config: V3dRecoveryConfig,
+    width: u32,
+    height: u32,
+    attempts: u32,
+    retired: V3dPresenterStats,
+    hardware_frames: u64,
+    software_frames: u64,
+    temporary_software_frames: u64,
+    persistent_software_frames: u64,
+    unavailable_software_frames: u64,
+    resets: u64,
+    retries: u64,
+    recoveries: u64,
+    first_hardware_frame_at_ms: Option<u64>,
+    hardware_reason: String,
+    software_invalidate: bool,
+    software_frame_logged: bool,
+}
+
+impl V3dRecovery {
+    fn new_base(width: u32, height: u32, config: V3dRecoveryConfig) -> Self {
+        Self {
+            device: None,
+            desktop: None,
+            state: V3dState::Unavailable { reason: String::new() },
+            config,
+            width: width.max(1),
+            height: height.max(1),
+            attempts: 0,
+            retired: V3dPresenterStats::default(),
+            hardware_frames: 0,
+            software_frames: 0,
+            temporary_software_frames: 0,
+            persistent_software_frames: 0,
+            unavailable_software_frames: 0,
+            resets: 0,
+            retries: 0,
+            recoveries: 0,
+            first_hardware_frame_at_ms: None,
+            hardware_reason: String::from("initial"),
+            software_invalidate: false,
+            software_frame_logged: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn unavailable(reason: impl Into<String>) -> Self {
+        let mut recovery = Self::new_base(1, 1, V3dRecoveryConfig::default());
+        recovery.enter_unavailable(reason.into());
+        recovery
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn from_device(
+        device: Box<dyn V3dDevice>,
+        width: u32,
+        height: u32,
+        config: V3dRecoveryConfig,
+        now_ms: u64,
+    ) -> Self {
+        let shared: Rc<RefCell<Box<dyn V3dDevice>>> = Rc::new(RefCell::new(device));
+        Self::open_with(width, height, config, now_ms, move || Ok(shared))
+    }
+
+    pub(super) fn open_with<F>(
+        width: u32,
+        height: u32,
+        config: V3dRecoveryConfig,
+        now_ms: u64,
+        probe: F,
+    ) -> Self
+    where
+        F: FnOnce() -> Result<Rc<RefCell<Box<dyn V3dDevice>>>, PresenterError>,
+    {
+        let mut recovery = Self::new_base(width, height, config);
+        match probe() {
+            Ok(shared) => recovery.start_shared(shared, width, height),
+            Err(err) => {
+                let reason = match err {
+                    PresenterError::NoGpu => "v3d hardware unavailable (NoGpu)".to_owned(),
+                    other => format!("v3d probe failed: {other}"),
+                };
+                recovery.enter_unavailable(reason);
+            }
+        }
+        let _ = now_ms;
+        recovery
+    }
+
+    pub(super) fn open_system(
+        width: u32,
+        height: u32,
+        config: V3dRecoveryConfig,
+        now_ms: u64,
+    ) -> Self {
+        #[cfg(target_os = "r9")]
+        {
+            Self::open_with(width, height, config, now_ms, || {
+                use std::path::Path;
+                use r9_gpui::NamespaceV3dDevice;
+                let mut last_err = None;
+                for prefix in ["/dev/gpu", "#G"] {
+                    match NamespaceV3dDevice::open(Path::new(prefix)) {
+                        Ok(device) => {
+                            eprintln!("rio: v3d device opened via {prefix}/v3d");
+                            let shared: Rc<RefCell<Box<dyn V3dDevice>>> =
+                                Rc::new(RefCell::new(Box::new(device) as Box<dyn V3dDevice>));
+                            return Ok(shared);
+                        }
+                        Err(PresenterError::NoGpu) => {}
+                        Err(err) => last_err = Some((prefix, err)),
+                    }
+                }
+                if let Some((prefix, err)) = last_err {
+                    eprintln!("rio: v3d probe via {prefix}/v3d failed: {err}");
+                    Err(PresenterError::Io(std::io::Error::other(format!(
+                        "probe via {prefix}/v3d failed: {err}"
+                    ))))
+                } else {
+                    eprintln!(
+                        "rio: v3d unavailable on /dev/gpu and #G; using /dev/draw software presenter"
+                    );
+                    Err(PresenterError::NoGpu)
+                }
+            })
+        }
+        #[cfg(not(target_os = "r9"))]
+        {
+            let _ = (width, height, config, now_ms);
+            Self::unavailable("v3d is not supported on this host")
+        }
+    }
+
+    fn start_shared(
+        &mut self,
+        shared: Rc<RefCell<Box<dyn V3dDevice>>>,
+        width: u32,
+        height: u32,
+    ) {
+        match Self::build_hardware(&shared, width, height, self.config.selftest) {
+            Ok(desktop) => {
+                let info = desktop.device_info();
+                let mode = if info.back_gpu_va.is_some() {
+                    "double-buffered"
+                } else {
+                    "single-buffered"
+                };
+                eprintln!(
+                    "rio: v3d 4.2 hardware presenter active ({}x{} {mode})",
+                    info.width, info.height
+                );
+                crate::timing::mark("rio-v3d-ready");
+                self.device = Some(shared);
+                self.desktop = Some(desktop);
+                self.attempts = 0;
+                self.enter_hardware("initial");
+            }
+            Err(reason) => self.enter_unavailable(format!("v3d init failed: {reason}")),
+        }
+    }
+
+    fn build_hardware(
+        device: &Rc<RefCell<Box<dyn V3dDevice>>>,
+        width: u32,
+        height: u32,
+        selftest: bool,
+    ) -> Result<V3dDesktop, String> {
+        if selftest {
+            let result = { device.borrow_mut().selftest() };
+            result.map_err(|err| format!("selftest failed: {err}"))?;
+        }
+        V3dDesktop::from_shared_device(Rc::clone(device), width, height)
+            .map_err(|err| format!("presenter init failed: {err}"))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn state(&self) -> &V3dState {
+        &self.state
+    }
+
+    pub(super) fn state_label(&self) -> &'static str {
+        self.state.label()
+    }
+
+    pub(super) fn reason(&self) -> &str {
+        match &self.state {
+            V3dState::Hardware => &self.hardware_reason,
+            V3dState::TemporarySoftware { reason, .. }
+            | V3dState::PersistentSoftware { reason, .. }
+            | V3dState::Unavailable { reason } => reason,
+        }
+    }
+
+    pub(super) fn attempts(&self) -> u32 {
+        match &self.state {
+            V3dState::TemporarySoftware { attempts, .. }
+            | V3dState::PersistentSoftware { attempts, .. } => *attempts,
+            V3dState::Hardware | V3dState::Unavailable { .. } => 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn first_hardware_frame_at_ms(&self) -> Option<u64> {
+        self.first_hardware_frame_at_ms
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<u64> {
+        match &self.state {
+            V3dState::TemporarySoftware { next_retry_at, .. } => Some(*next_retry_at),
+            _ => None,
+        }
+    }
+
+    pub(super) fn state_log_line(&self) -> String {
+        match &self.state {
+            V3dState::Hardware => format!(
+                "state=hardware reason={:?} attempts={}",
+                self.hardware_reason, self.attempts
+            ),
+            V3dState::TemporarySoftware { reason, attempts, next_retry_at } => format!(
+                "state=temporary_software reason={reason:?} attempts={attempts} next_retry_at_ms={next_retry_at}"
+            ),
+            V3dState::PersistentSoftware { reason, attempts } => format!(
+                "state=persistent_software reason={reason:?} attempts={attempts}"
+            ),
+            V3dState::Unavailable { reason } => {
+                format!("state=unavailable reason={reason:?}")
+            }
+        }
+    }
+
+    fn enter_hardware(&mut self, reason: &str) {
+        self.hardware_reason = reason.to_owned();
+        self.software_frame_logged = false;
+        let line = format!(
+            "state=hardware reason={:?} attempts={}",
+            self.hardware_reason, self.attempts
+        );
+        eprintln!("rio: v3d {line}");
+        self.state = V3dState::Hardware;
+    }
+
+    fn enter_temporary(&mut self, reason: String, attempts: u32, next_retry_at: u64) {
+        self.software_frame_logged = false;
+        let state = V3dState::TemporarySoftware { reason, attempts, next_retry_at };
+        eprintln!("rio: v3d {}", self.line_for(&state));
+        self.state = state;
+    }
+
+    fn enter_persistent(&mut self, reason: String, attempts: u32) {
+        self.software_frame_logged = false;
+        let state = V3dState::PersistentSoftware { reason, attempts };
+        eprintln!("rio: v3d {}", self.line_for(&state));
+        self.state = state;
+    }
+
+    fn enter_unavailable(&mut self, reason: String) {
+        self.software_frame_logged = false;
+        let state = V3dState::Unavailable { reason };
+        eprintln!("rio: v3d {}; using /dev/draw software presenter", self.line_for(&state));
+        self.state = state;
+    }
+
+    fn line_for(&self, state: &V3dState) -> String {
+        match state {
+            V3dState::Hardware => {
+                format!("state=hardware reason={:?} attempts={}", self.hardware_reason, self.attempts)
+            }
+            V3dState::TemporarySoftware { reason, attempts, next_retry_at } => format!(
+                "state=temporary_software reason={reason:?} attempts={attempts} next_retry_at_ms={next_retry_at}"
+            ),
+            V3dState::PersistentSoftware { reason, attempts } => format!(
+                "state=persistent_software reason={reason:?} attempts={attempts}"
+            ),
+            V3dState::Unavailable { reason } => format!("state=unavailable reason={reason:?}"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn diagnostics(&self) -> V3dDiagnostics {
+        V3dDiagnostics {
+            state: self.state.clone(),
+            reason: self.reason().to_owned(),
+            hardware_reason: self.hardware_reason.clone(),
+            hardware_frames: self.hardware_frames,
+            software_frames: self.software_frames,
+            temporary_software_frames: self.temporary_software_frames,
+            persistent_software_frames: self.persistent_software_frames,
+            unavailable_software_frames: self.unavailable_software_frames,
+            resets: self.resets,
+            retries: self.retries,
+            recoveries: self.recoveries,
+            first_hardware_frame_at_ms: self.first_hardware_frame_at_ms,
+            presenter: self.presenter_totals(),
+        }
+    }
+
+    pub(super) fn perf(&self) -> V3dPerf {
+        let presenter = self.presenter_totals();
+        V3dPerf {
+            hardware_frames: self.hardware_frames,
+            software_frames: self.software_frames,
+            temporary_software_frames: self.temporary_software_frames,
+            persistent_software_frames: self.persistent_software_frames,
+            unavailable_software_frames: self.unavailable_software_frames,
+            resets: self.resets,
+            waits: presenter.fences_waited,
+            retries: self.retries,
+            recoveries: self.recoveries,
+            atlas_resets: presenter.atlas_clears,
+            atlas_mono_resets: presenter.atlas_mono_clears,
+            atlas_poly_resets: presenter.atlas_poly_clears,
+            atlas_exhaustions: presenter.atlas_exhaustions,
+            atlas_uploads: presenter.atlas_uploads,
+            atlas_bytes: presenter.atlas_bytes,
+            bo_allocs: presenter.bo_allocations,
+            bo_frees: presenter.bo_frees,
+            first_frame: self.first_hardware_frame_at_ms.is_some(),
+        }
+    }
+
+    fn presenter_totals(&self) -> V3dPresenterStats {
+        let mut total = self.retired.clone();
+        if let Some(desktop) = &self.desktop {
+            total.merge(&desktop.presenter_stats());
+        }
+        total
+    }
+
+    pub(super) fn device_stats(&mut self) -> Option<V3dStats> {
+        let device = self.device.clone()?;
+        let result = { device.borrow_mut().stats() };
+        result.ok()
+    }
+
+    pub(super) fn take_software_invalidate(&mut self) -> bool {
+        std::mem::take(&mut self.software_invalidate)
+    }
+
+    pub(super) fn invalidate(&mut self, rect: Rectangle) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.invalidate(rect);
+        }
+    }
+
+    pub(super) fn resize(&mut self, width: u32, height: u32, now_ms: u64) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let result = match self.desktop.as_mut() {
+            Some(desktop) => desktop.resize(self.width, self.height),
+            None => Ok(()),
+        };
+        if let Err(err) = result {
+            self.fail_hardware(format!("resize failed: {err}"), now_ms);
+        }
+    }
+
+    pub(super) fn present<S: AssetSource>(
+        &mut self,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        gui: &dyn GuiPixels,
+        at: Point,
+        now_ms: u64,
+    ) -> Result<V3dPresentOutcome, PresenterError> {
+        self.maybe_retry(now_ms);
+        let result = match self.desktop.as_mut() {
+            Some(desktop) => Some(desktop.present(renderer, desk, gui, at)),
+            None => None,
+        };
+        if let Some(result) = result {
+            match result {
+                Ok(presented) => {
+                    if let Some(frame) = presented {
+                        self.note_hardware_frame(&frame, now_ms);
+                    }
+                    return Ok(V3dPresentOutcome::Hardware);
+                }
+                Err(err) => self.fail_hardware(format!("render failed: {err}"), now_ms),
+            }
+        }
+        Ok(V3dPresentOutcome::Software)
+    }
+
+    fn maybe_retry(&mut self, now_ms: u64) {
+        let due = matches!(
+            &self.state,
+            V3dState::TemporarySoftware { next_retry_at, .. } if now_ms >= *next_retry_at
+        );
+        if due {
+            self.attempt_retry(now_ms);
+        }
+    }
+
+    fn attempt_retry(&mut self, now_ms: u64) {
+        let Some(device) = self.device.clone() else { return };
+        let attempts = self.attempts.saturating_add(1);
+        self.attempts = attempts;
+        self.retries += 1;
+        match Self::build_hardware(&device, self.width, self.height, self.config.selftest) {
+            Ok(desktop) => {
+                let info = desktop.device_info();
+                let mode = if info.back_gpu_va.is_some() {
+                    "double-buffered"
+                } else {
+                    "single-buffered"
+                };
+                eprintln!(
+                    "rio: v3d hardware presenter reconstructed ({}x{} {mode})",
+                    info.width, info.height
+                );
+                self.desktop = Some(desktop);
+                let reason = format!("reconstructed after failure attempt {attempts}");
+                self.enter_hardware(&reason);
+            }
+            Err(reason) => {
+                let full = format!("reconstruction failed: {reason}");
+                if attempts >= self.config.max_attempts {
+                    self.enter_persistent(full, attempts);
+                } else {
+                    let delay = self.config.delay_ms(attempts);
+                    let next_retry_at = now_ms.saturating_add(delay);
+                    self.enter_temporary(full, attempts, next_retry_at);
+                }
+            }
+        }
+    }
+
+    fn fail_hardware(&mut self, reason: String, now_ms: u64) {
+        eprintln!("rio: v3d hardware presenter failed: {reason}");
+        if let Some(desktop) = self.desktop.take() {
+            let stats = desktop.presenter_stats();
+            self.retired.merge(&stats);
+        }
+        self.software_invalidate = true;
+        self.software_frame_logged = false;
+        if let Some(device) = self.device.clone() {
+            let result = { device.borrow_mut().reset() };
+            self.resets += 1;
+            if let Err(err) = result {
+                eprintln!("rio: v3d reset failed: {err}");
+            }
+        }
+        let attempts = self.attempts;
+        if attempts >= self.config.max_attempts {
+            self.enter_persistent(reason, attempts);
+            return;
+        }
+        let delay = self.config.delay_ms(attempts);
+        let next_retry_at = now_ms.saturating_add(delay);
+        self.enter_temporary(reason, attempts, next_retry_at);
+    }
+
+    fn note_hardware_frame(&mut self, frame: &PresentedFrame, now_ms: u64) {
+        if frame.software {
+            return;
+        }
+        self.hardware_frames += 1;
+        if self.first_hardware_frame_at_ms.is_none() {
+            self.first_hardware_frame_at_ms = Some(now_ms);
+            crate::timing::mark("rio-first-hardware-frame");
+            eprintln!(
+                "rio: first-v3d-frame at_ms={now_ms} frame={} fence={:?}",
+                self.hardware_frames, frame.fence
+            );
+        }
+        if self.attempts > 0 {
+            let attempts = self.attempts;
+            self.attempts = 0;
+            self.recoveries += 1;
+            self.hardware_reason = String::from("recovered");
+            eprintln!("rio: v3d state=hardware reason=\"recovered\" attempts={attempts}");
+        }
+    }
+
+    pub(super) fn note_software_frame(&mut self, now_ms: u64) {
+        self.software_frames += 1;
+        match &self.state {
+            V3dState::TemporarySoftware { .. } => self.temporary_software_frames += 1,
+            V3dState::PersistentSoftware { .. } => self.persistent_software_frames += 1,
+            V3dState::Unavailable { .. } => self.unavailable_software_frames += 1,
+            V3dState::Hardware => {}
+        }
+        if !self.software_frame_logged {
+            self.software_frame_logged = true;
+            let label = self.state.label();
+            let reason = self.reason().to_owned();
+            eprintln!(
+                "rio: v3d software-frame at_ms={now_ms} state={label} reason={reason:?} hardware_frames={}",
+                self.hardware_frames
+            );
+        }
+    }
+}
+
 fn extract_subrect(rgba: &[u8], full_w: u32, full_rect: Rectangle, sub: Rectangle) -> Vec<u8> {
     let tw = (sub.dx() as usize) * 4;
     let th = sub.dy() as usize;
@@ -755,7 +1429,7 @@ mod tests {
     use std::collections::HashMap;
     use std::rc::Rc;
 
-    use r9_gpui::{PresenterError, V3dBo, V3dDevice, V3dDeviceInfo, V3dPresenter, V3dSubmit};
+    use r9_gpui::{PresenterError, V3dBo, V3dDevice, V3dDeviceInfo, V3dSubmit};
 
     use super::*;
     use crate::desktop::{FsAssets, LaunchPlan, PreparedStyle, WindowedDesktop};
@@ -766,12 +1440,45 @@ mod tests {
         bos: HashMap<u32, Vec<u8>>,
         submits: u32,
         flips: u32,
+        reset_calls: u32,
+        selftest_calls: u32,
+        stats_calls: u32,
+        fail_submit: bool,
+        fail_submit_remaining: u32,
+        fail_info: bool,
+        fail_selftest: bool,
+        fail_alloc: bool,
+        stats: V3dStats,
+    }
+
+    impl MockV3dState {
+        fn new() -> Self {
+            Self {
+                next_id: 1,
+                next_va: 0x0010_0000,
+                bos: HashMap::new(),
+                submits: 0,
+                flips: 0,
+                reset_calls: 0,
+                selftest_calls: 0,
+                stats_calls: 0,
+                fail_submit: false,
+                fail_submit_remaining: 0,
+                fail_info: false,
+                fail_selftest: false,
+                fail_alloc: false,
+                stats: V3dStats::default(),
+            }
+        }
     }
 
     struct MockV3d(Rc<RefCell<MockV3dState>>);
 
     impl V3dDevice for MockV3d {
         fn info(&mut self) -> Result<V3dDeviceInfo, PresenterError> {
+            if self.0.borrow().fail_info {
+                return Err(PresenterError::Io(std::io::Error::other("mock info failure")));
+            }
             Ok(V3dDeviceInfo {
                 width: 800,
                 height: 600,
@@ -783,6 +1490,9 @@ mod tests {
 
         fn alloc_bo(&mut self, size: u32, _align: u32) -> Result<V3dBo, PresenterError> {
             let mut s = self.0.borrow_mut();
+            if s.fail_alloc {
+                return Err(PresenterError::Io(std::io::Error::other("mock alloc failure")));
+            }
             let id = s.next_id;
             s.next_id += 1;
             let len = size.div_ceil(4096) * 4096;
@@ -814,6 +1524,13 @@ mod tests {
         fn submit(&mut self, _submit: &V3dSubmit) -> Result<u64, PresenterError> {
             let mut s = self.0.borrow_mut();
             s.submits += 1;
+            if s.fail_submit {
+                return Err(PresenterError::Io(std::io::Error::other("mock submit failure")));
+            }
+            if s.fail_submit_remaining > 0 {
+                s.fail_submit_remaining -= 1;
+                return Err(PresenterError::Io(std::io::Error::other("mock submit failure")));
+            }
             Ok(u64::from(s.submits))
         }
 
@@ -823,6 +1540,26 @@ mod tests {
 
         fn flip(&mut self, _back: bool) -> Result<(), PresenterError> {
             self.0.borrow_mut().flips += 1;
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), PresenterError> {
+            self.0.borrow_mut().reset_calls += 1;
+            Ok(())
+        }
+
+        fn stats(&mut self) -> Result<V3dStats, PresenterError> {
+            let mut s = self.0.borrow_mut();
+            s.stats_calls += 1;
+            Ok(s.stats)
+        }
+
+        fn selftest(&mut self) -> Result<(), PresenterError> {
+            let mut s = self.0.borrow_mut();
+            s.selftest_calls += 1;
+            if s.fail_selftest {
+                return Err(PresenterError::Io(std::io::Error::other("mock selftest failure")));
+            }
             Ok(())
         }
     }
@@ -839,33 +1576,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn v3d_desktop_renders_terminal_and_gui_and_skips_idle_frames() {
-        let state = Rc::new(RefCell::new(MockV3dState {
-            next_id: 1,
-            next_va: 0x0010_0000,
-            bos: HashMap::new(),
-            submits: 0,
-            flips: 0,
-        }));
-        let presenter = V3dPresenter::new(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
-        let mut v3d = V3dDesktop::with_presenter(presenter);
-
+    fn test_env() -> (SceneRenderer<FsAssets>, WindowedDesktop, MockGui) {
         let screen = Rectangle::from_coords(0, 0, 800, 600);
         let resolved = r9_desktop_config::ResolvedDesktop::default();
-        let PreparedStyle { style, font, .. } =
-            super::super::prepare_style_with(&resolved, &r9_draw::fontfile::StdFontSource, &FsAssets, Some((800, 600)));
+        let PreparedStyle { style, font, .. } = super::super::prepare_style_with(
+            &resolved,
+            &r9_draw::fontfile::StdFontSource,
+            &FsAssets,
+            Some((800, 600)),
+        );
         let (mut desk, win) = WindowedDesktop::for_launch(screen, style, &LaunchPlan::default());
         if let Some(id) = win {
             desk.apply_shell_output(id, "hello v3d\n");
         }
-        let mut renderer = SceneRenderer::new(FsAssets, font, &desk.style.theme);
-        let gui = MockGui(HashMap::new());
+        let renderer = SceneRenderer::new(FsAssets, font, &desk.style.theme);
+        (renderer, desk, MockGui(HashMap::new()))
+    }
+
+    fn config(max_attempts: u32, backoff_ms: &[u64], selftest: bool) -> V3dRecoveryConfig {
+        V3dRecoveryConfig {
+            max_attempts,
+            backoff_ms: backoff_ms.to_vec(),
+            selftest,
+        }
+    }
+
+    #[test]
+    fn v3d_desktop_renders_terminal_and_gui_and_skips_idle_frames() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, desk, gui) = test_env();
 
         let first = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
         assert!(first.is_some());
         assert!(first.unwrap().draw_calls > 0);
         assert_eq!(state.borrow().submits, 1);
+        let first_stats = v3d.diagnostics();
+        assert_eq!(first_stats.mono_resets, 1);
+        assert_eq!(first_stats.presenter.frames_rendered, 1);
+        assert_eq!(first_stats.presenter.atlas_mono_clears, 1);
+        assert!(first_stats.presenter.atlas_uploads > 0);
 
         // Idle frame: nothing changed, cursor unchanged -> zero GPU submits.
         let idle = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
@@ -877,5 +1627,307 @@ mod tests {
         assert!(moved.is_some());
         assert_eq!(state.borrow().submits, 2);
         assert_eq!(state.borrow().flips, 1);
+
+        v3d.reset_polychrome();
+        let stats = v3d.diagnostics();
+        assert_eq!(stats.poly_resets, 1);
+        assert_eq!(stats.presenter.atlas_poly_clears, 1);
+        assert_eq!(stats.presenter.atlas_clears, 2);
+        assert_eq!(stats.presenter.frames_rendered, 2);
+    }
+
+    #[test]
+    fn v3d_recovery_falls_back_then_recovers_from_transient_render_error() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        state.borrow_mut().fail_submit_remaining = 1;
+        let mut recovery = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        assert_eq!(recovery.state(), &V3dState::Hardware);
+        assert_eq!(state.borrow().selftest_calls, 0);
+        let (mut renderer, desk, gui) = test_env();
+
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert_eq!(state.borrow().submits, 1, "failed hardware submit attempted");
+        recovery.note_software_frame(0);
+        match recovery.state() {
+            V3dState::TemporarySoftware { reason, attempts, next_retry_at } => {
+                assert!(reason.contains("render failed"), "{reason}");
+                assert!(reason.contains("mock submit failure"), "{reason}");
+                assert_eq!(*attempts, 0);
+                assert_eq!(*next_retry_at, 100);
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert!(recovery.state_log_line().contains("state=temporary_software"));
+        assert!(recovery.state_log_line().contains("reason="));
+        let diagnostics = recovery.diagnostics();
+        assert!(diagnostics.reason.contains("render failed"));
+        assert_eq!(diagnostics.hardware_frames, 0);
+        assert_eq!(diagnostics.software_frames, 1);
+        assert_eq!(diagnostics.temporary_software_frames, 1);
+        assert_eq!(diagnostics.first_hardware_frame_at_ms, None);
+        assert_eq!(diagnostics.resets, 1);
+        assert_eq!(recovery.next_deadline(), Some(100));
+
+        // Before the retry deadline no reconstruction is attempted.
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 99)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert_eq!(recovery.diagnostics().retries, 0);
+
+        // At the deadline the presenter is rebuilt from the same device and
+        // the first genuine hardware frame is recorded at t=100.
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 100)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.state(), &V3dState::Hardware);
+        let diagnostics = recovery.diagnostics();
+        assert_eq!(diagnostics.hardware_frames, 1);
+        assert_eq!(diagnostics.retries, 1);
+        assert_eq!(diagnostics.recoveries, 1);
+        assert_eq!(diagnostics.first_hardware_frame_at_ms, Some(100));
+        assert_eq!(diagnostics.presenter.frames_rendered, 1);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert_eq!(state.borrow().selftest_calls, 0);
+        assert_eq!(recovery.next_deadline(), None);
+    }
+
+    #[test]
+    fn v3d_recovery_persistent_failure_is_bounded() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        state.borrow_mut().fail_submit = true;
+        let mut recovery = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        recovery.note_software_frame(0);
+        assert_eq!(state.borrow().reset_calls, 1);
+        assert_eq!(recovery.next_deadline(), Some(100));
+
+        let mut deadlines = Vec::new();
+        for _ in 0..3 {
+            let due = recovery.next_deadline().expect("retry deadline");
+            deadlines.push(due);
+            let outcome = recovery
+                .present(&mut renderer, &desk, &gui, Point::new(40, 40), due)
+                .expect("present");
+            assert_eq!(outcome, V3dPresentOutcome::Software);
+            recovery.note_software_frame(due);
+        }
+        assert_eq!(deadlines, vec![100, 300, 700]);
+        match recovery.state() {
+            V3dState::PersistentSoftware { reason, attempts } => {
+                assert!(reason.contains("render failed"), "{reason}");
+                assert!(reason.contains("mock submit failure"), "{reason}");
+                assert_eq!(*attempts, 3);
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        let resets = state.borrow().reset_calls;
+        assert_eq!(resets, 4, "initial failure plus one reset per retry failure");
+        assert_eq!(state.borrow().submits, 4);
+        let diagnostics = recovery.diagnostics();
+        assert_eq!(diagnostics.retries, 3);
+        assert_eq!(diagnostics.recoveries, 0);
+        assert_eq!(diagnostics.hardware_frames, 0);
+        assert_eq!(diagnostics.software_frames, 4);
+        assert_eq!(diagnostics.temporary_software_frames, 3);
+        assert_eq!(diagnostics.persistent_software_frames, 1);
+        assert_eq!(diagnostics.first_hardware_frame_at_ms, None);
+        assert!(recovery.state_log_line().contains("state=persistent_software"));
+        assert!(recovery.state_log_line().contains("reason="));
+        assert_eq!(recovery.next_deadline(), None);
+        assert!(state.borrow().bos.is_empty(), "failed presenters free their BOs");
+
+        // Persistent fallback never retries or resets in a tight loop.
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 100_000)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        assert_eq!(state.borrow().reset_calls, resets);
+        assert_eq!(state.borrow().submits, 4);
+        assert_eq!(recovery.diagnostics().retries, 3);
+        assert!(matches!(recovery.state(), V3dState::PersistentSoftware { .. }));
+    }
+
+    #[test]
+    fn v3d_recovery_recovers_from_resize_failure_at_new_size() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut recovery = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        let (mut renderer, desk, gui) = test_env();
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        assert_eq!(recovery.diagnostics().first_hardware_frame_at_ms, Some(0));
+
+        state.borrow_mut().fail_info = true;
+        recovery.resize(400, 300, 10);
+        assert_eq!(state.borrow().reset_calls, 1);
+        match recovery.state() {
+            V3dState::TemporarySoftware { reason, attempts, next_retry_at } => {
+                assert!(reason.contains("resize failed"), "{reason}");
+                assert!(reason.contains("mock info failure"), "{reason}");
+                assert_eq!(*attempts, 0);
+                assert_eq!(*next_retry_at, 110);
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(recovery.next_deadline(), Some(110));
+
+        state.borrow_mut().fail_info = false;
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 110)
+            .expect("present");
+        assert_eq!(outcome, V3dPresentOutcome::Hardware);
+        let diagnostics = recovery.diagnostics();
+        assert_eq!(diagnostics.hardware_frames, 2);
+        assert_eq!(diagnostics.retries, 1);
+        assert_eq!(diagnostics.recoveries, 1);
+        assert_eq!(diagnostics.first_hardware_frame_at_ms, Some(0));
+        assert_eq!(state.borrow().reset_calls, 1);
+        let desktop = recovery.desktop.as_ref().expect("recovered desktop");
+        assert_eq!(desktop.size(), (400, 300));
+    }
+
+    #[test]
+    fn v3d_recovery_initial_unavailable_is_permanent() {
+        let recovery = V3dRecovery::open_with(
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+            || Err(PresenterError::NoGpu),
+        );
+        match recovery.state() {
+            V3dState::Unavailable { reason } => assert!(reason.contains("NoGpu"), "{reason}"),
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(recovery.next_deadline(), None);
+        assert!(recovery.state_log_line().contains("state=unavailable"));
+        assert!(recovery.state_log_line().contains("reason="));
+        assert_eq!(recovery.diagnostics().hardware_frames, 0);
+        assert_eq!(recovery.diagnostics().software_frames, 0);
+
+        let mut recovery = recovery;
+        let (mut renderer, desk, gui) = test_env();
+        let outcome = recovery
+            .present(&mut renderer, &desk, &gui, Point::new(40, 40), 0)
+            .expect("software present");
+        assert_eq!(outcome, V3dPresentOutcome::Software);
+        recovery.note_software_frame(0);
+        let diagnostics = recovery.diagnostics();
+        assert_eq!(diagnostics.software_frames, 1);
+        assert_eq!(diagnostics.unavailable_software_frames, 1);
+        assert_eq!(diagnostics.first_hardware_frame_at_ms, None);
+    }
+
+    #[test]
+    fn v3d_recovery_config_parses_env_overrides() {
+        let defaults = V3dRecoveryConfig::from_values(None, None, None);
+        assert_eq!(defaults.max_attempts, 3);
+        assert_eq!(defaults.backoff_ms, vec![500, 1000, 2000]);
+        assert!(!defaults.selftest);
+
+        let tuned = V3dRecoveryConfig::from_values(Some(" 2 "), Some("10, 20"), Some("1"));
+        assert_eq!(tuned.max_attempts, 2);
+        assert_eq!(tuned.backoff_ms, vec![10, 20]);
+        assert!(tuned.selftest);
+        assert_eq!(tuned.delay_ms(0), 10);
+        assert_eq!(tuned.delay_ms(1), 20);
+        assert_eq!(tuned.delay_ms(9), 20);
+    }
+
+    #[test]
+    fn v3d_recovery_initial_init_failure_is_unavailable() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        state.borrow_mut().fail_alloc = true;
+        let recovery = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        match recovery.state() {
+            V3dState::Unavailable { reason } => {
+                assert!(reason.contains("init failed"), "{reason}");
+                assert!(reason.contains("mock alloc failure"), "{reason}");
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert!(state.borrow().bos.is_empty());
+        assert_eq!(recovery.next_deadline(), None);
+    }
+
+    #[test]
+    fn v3d_recovery_selftest_is_env_gated_and_blocks_failed_backend() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let ready = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], false),
+            0,
+        );
+        assert_eq!(ready.state(), &V3dState::Hardware);
+        assert_eq!(state.borrow().selftest_calls, 0, "no boot latency by default");
+
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let checked = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], true),
+            0,
+        );
+        assert_eq!(checked.state(), &V3dState::Hardware);
+        assert_eq!(state.borrow().selftest_calls, 1);
+
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        state.borrow_mut().fail_selftest = true;
+        let failed = V3dRecovery::from_device(
+            Box::new(MockV3d(state.clone())),
+            800,
+            600,
+            config(3, &[100, 200, 400], true),
+            0,
+        );
+        match failed.state() {
+            V3dState::Unavailable { reason } => {
+                assert!(reason.contains("selftest failed"), "{reason}");
+                assert!(reason.contains("mock selftest failure"), "{reason}");
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(state.borrow().selftest_calls, 1);
+        assert!(state.borrow().bos.is_empty());
     }
 }

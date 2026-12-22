@@ -2438,6 +2438,24 @@ pub struct PerfCounters {
     pub gui_draws: u64,
     pub cursor_moves: u64,
     pub damage_polls: u64,
+    pub v3d_frames: u64,
+    pub v3d_software_frames: u64,
+    pub v3d_temporary_software_frames: u64,
+    pub v3d_persistent_software_frames: u64,
+    pub v3d_unavailable_software_frames: u64,
+    pub v3d_resets: u64,
+    pub v3d_waits: u64,
+    pub v3d_retries: u64,
+    pub v3d_recoveries: u64,
+    pub atlas_resets: u64,
+    pub atlas_mono_resets: u64,
+    pub atlas_poly_resets: u64,
+    pub atlas_exhaustions: u64,
+    pub atlas_uploads: u64,
+    pub atlas_bytes: u64,
+    pub v3d_bo_allocs: u64,
+    pub v3d_bo_frees: u64,
+    pub v3d_first_frame: bool,
 }
 
 impl PerfCounters {
@@ -2456,6 +2474,27 @@ impl PerfCounters {
             gui_draws: self.gui_draws - earlier.gui_draws,
             cursor_moves: self.cursor_moves - earlier.cursor_moves,
             damage_polls: self.damage_polls - earlier.damage_polls,
+            v3d_frames: self.v3d_frames - earlier.v3d_frames,
+            v3d_software_frames: self.v3d_software_frames - earlier.v3d_software_frames,
+            v3d_temporary_software_frames: self.v3d_temporary_software_frames
+                - earlier.v3d_temporary_software_frames,
+            v3d_persistent_software_frames: self.v3d_persistent_software_frames
+                - earlier.v3d_persistent_software_frames,
+            v3d_unavailable_software_frames: self.v3d_unavailable_software_frames
+                - earlier.v3d_unavailable_software_frames,
+            v3d_resets: self.v3d_resets - earlier.v3d_resets,
+            v3d_waits: self.v3d_waits - earlier.v3d_waits,
+            v3d_retries: self.v3d_retries - earlier.v3d_retries,
+            v3d_recoveries: self.v3d_recoveries - earlier.v3d_recoveries,
+            atlas_resets: self.atlas_resets - earlier.atlas_resets,
+            atlas_mono_resets: self.atlas_mono_resets - earlier.atlas_mono_resets,
+            atlas_poly_resets: self.atlas_poly_resets - earlier.atlas_poly_resets,
+            atlas_exhaustions: self.atlas_exhaustions - earlier.atlas_exhaustions,
+            atlas_uploads: self.atlas_uploads - earlier.atlas_uploads,
+            atlas_bytes: self.atlas_bytes - earlier.atlas_bytes,
+            v3d_bo_allocs: self.v3d_bo_allocs - earlier.v3d_bo_allocs,
+            v3d_bo_frees: self.v3d_bo_frees - earlier.v3d_bo_frees,
+            v3d_first_frame: self.v3d_first_frame && !earlier.v3d_first_frame,
         }
     }
 }
@@ -3533,11 +3572,12 @@ struct Native {
     probe_tx: mpsc::Sender<PointerProbe>,
     watcher: ConfigWatcher<PreparedStyle>,
     plumb: PlumbPort,
-    v3d: Option<v3d_present::V3dDesktop>,
+    v3d: v3d_present::V3dRecovery,
 }
 
 mod session_view;
 mod v3d_present;
+pub use v3d_present::{V3dDesktopDiagnostics, V3dDiagnostics, V3dState};
 
 pub fn serve_session(selection: Selection, detached: bool) -> io::Result<()> {
     serve(selection, Some(session_view::Seat::open(detached)?))
@@ -3587,11 +3627,17 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let devs = WinDevRegistry::new();
     let dev_srv = spawn_window_server(devs.clone(), tx.clone());
     let plumb = PlumbPort::default();
+    let v3d_config = v3d_present::V3dRecoveryConfig::from_env();
     let v3d = if physical && std::env::var_os("R9_RIO_NO_V3D").is_none() {
         let (sw, sh) = screen_size(screen);
-        v3d_present::V3dDesktop::try_open(sw, sh)
+        v3d_present::V3dRecovery::open_system(sw, sh, v3d_config, elapsed_ms(clock))
     } else {
-        None
+        let reason = if !physical {
+            "software-only session or console input disabled"
+        } else {
+            "disabled by R9_RIO_NO_V3D"
+        };
+        v3d_present::V3dRecovery::unavailable(reason)
     };
     let mut native = Native {
         managed: seat.is_some(),
@@ -3608,6 +3654,8 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
+    let mut last_v3d_state_line: Option<String> = None;
+    let mut next_hw_stats_at = 0u64;
     let mut last_pointer: Option<PointerKey> = None;
 
     if let Some(initial_win) = initial_win {
@@ -3619,7 +3667,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     native.sync_live_windows(&mut desktop);
     crate::timing::mark("rio-startup-children-spawned");
     let mut pointer_at = desktop.mouse.xy;
-    native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
+    native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, elapsed_ms(clock))?;
 
     if let Some(mousex) = mousex {
         let keyboard_tx = tx.clone();
@@ -3647,6 +3695,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             input.next_deadline(),
             native.watcher.next_deadline(),
             composite.deadline(gui_active),
+            native.v3d.next_deadline(),
             seat.as_ref().map(|_| elapsed_ms(clock) + 40),
         ]
         .into_iter()
@@ -3699,13 +3748,8 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         desktop.resize_screen(rect);
                         device.resize(&mut native.display, rect)?;
                         presenter.invalidate_all();
-                        if let Some(v3d) = native.v3d.as_mut() {
-                            let (sw, sh) = screen_size(rect);
-                            if let Err(err) = v3d.resize(sw, sh) {
-                                eprintln!("rio: v3d resize failed ({err}); falling back to /dev/draw");
-                                native.v3d = None;
-                            }
-                        }
+                        let (sw, sh) = screen_size(rect);
+                        native.v3d.resize(sw, sh, elapsed_ms(clock));
                     }
                     native.run(&mut desktop, fb.actions);
                 }
@@ -3851,20 +3895,66 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
 
         for rect in composite.poll(now, desktop.terms.values().any(|t| t.gui_active)) {
             presenter.invalidate(rect);
-            if let Some(v3d) = native.v3d.as_mut() {
-                v3d.invalidate(rect);
-            }
+            native.v3d.invalidate(rect);
         }
         native.sync_live_windows(&mut desktop);
-        native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
+        native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at, now)?;
         if let Some(seat)=seat.as_mut() {seat.paint(&mut native.display,&mut device,pointer_at)?;}
         log_all(renderer.take_diagnostics());
         if stats {
-            let perf = PerfCounters { damage_polls: composite.polls(), ..presenter.perf(&renderer) };
-            if perf.frames != last_perf.frames || perf.cursor_moves != last_perf.cursor_moves {
+            let mut perf = PerfCounters { damage_polls: composite.polls(), ..presenter.perf(&renderer) };
+            let v3d = native.v3d.perf();
+            perf.v3d_frames = v3d.hardware_frames;
+            perf.v3d_software_frames = v3d.software_frames;
+            perf.v3d_temporary_software_frames = v3d.temporary_software_frames;
+            perf.v3d_persistent_software_frames = v3d.persistent_software_frames;
+            perf.v3d_unavailable_software_frames = v3d.unavailable_software_frames;
+            perf.v3d_resets = v3d.resets;
+            perf.v3d_waits = v3d.waits;
+            perf.v3d_retries = v3d.retries;
+            perf.v3d_recoveries = v3d.recoveries;
+            perf.atlas_resets = v3d.atlas_resets;
+            perf.atlas_mono_resets = v3d.atlas_mono_resets;
+            perf.atlas_poly_resets = v3d.atlas_poly_resets;
+            perf.atlas_exhaustions = v3d.atlas_exhaustions;
+            perf.atlas_uploads = v3d.atlas_uploads;
+            perf.atlas_bytes = v3d.atlas_bytes;
+            perf.v3d_bo_allocs = v3d.bo_allocs;
+            perf.v3d_bo_frees = v3d.bo_frees;
+            perf.v3d_first_frame = v3d.first_frame;
+            if perf != last_perf {
                 eprintln!("rio: stats {:?}", perf.since(&last_perf));
             }
             last_perf = perf;
+            let v3d_line = native.v3d.state_log_line();
+            let state_changed = last_v3d_state_line.as_deref() != Some(v3d_line.as_str());
+            if state_changed {
+                eprintln!("rio: v3d {v3d_line}");
+                last_v3d_state_line = Some(v3d_line);
+            }
+            if state_changed || now >= next_hw_stats_at {
+                if let Some(hw) = native.v3d.device_stats() {
+                    eprintln!(
+                        "rio: v3d stats state={} reason={:?} retry_attempts={} attempted={} completed={} failed={} busy_ns={} bin_ns={} render_ns={} resets={} overflows={} faults={} timeouts={} recoveries={} recover_failed={}",
+                        native.v3d.state_label(),
+                        native.v3d.reason(),
+                        native.v3d.attempts(),
+                        hw.attempted,
+                        hw.completed,
+                        hw.failed,
+                        hw.busy_ns,
+                        hw.bin_ns,
+                        hw.render_ns,
+                        hw.resets,
+                        hw.overflows,
+                        hw.faults,
+                        hw.timeouts,
+                        hw.recoveries,
+                        hw.recover_failed
+                    );
+                }
+                next_hw_stats_at = now.saturating_add(5_000);
+            }
         }
     }
     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "both input streams closed"))
@@ -3878,23 +3968,37 @@ impl Native {
         renderer: &mut SceneRenderer<S>,
         desktop: &WindowedDesktop,
         at: Point,
+        now_ms: u64,
     ) -> io::Result<()> {
-        if let Some(v3d) = self.v3d.as_mut() {
-            let gui = v3d_present::DrawGuiPixels {
-                imgs: self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect(),
-            };
-            match v3d.present(renderer, desktop, &gui, at) {
-                Ok(_) => return Ok(()),
-                Err(err) => {
-                    eprintln!("rio: v3d render failed ({err}); falling back to /dev/draw software presenter");
-                    self.v3d = None;
-                    presenter.invalidate_all();
-                }
+        let gui = v3d_present::DrawGuiPixels {
+            imgs: self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect(),
+        };
+        let outcome = self
+            .v3d
+            .present(renderer, desktop, &gui, at, now_ms)
+            .map_err(io::Error::other)?;
+        let invalidate_software = self.v3d.take_software_invalidate();
+        if outcome == v3d_present::V3dPresentOutcome::Hardware {
+            if invalidate_software {
+                presenter.invalidate_all();
             }
+            return Ok(());
+        }
+        if invalidate_software {
+            presenter.invalidate_all();
         }
         let gui = self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect();
         let mut target = DrawTarget::new(device, &mut self.display, gui);
-        presenter.present(&mut target, renderer, desktop, at)
+        let frames_before = presenter.counters.frames;
+        let cursor_before = presenter.counters.cursor_moves;
+        let result = presenter.present(&mut target, renderer, desktop, at);
+        if result.is_ok()
+            && (presenter.counters.frames != frames_before
+                || presenter.counters.cursor_moves != cursor_before)
+        {
+            self.v3d.note_software_frame(now_ms);
+        }
+        result
     }
 
     fn sync_live_windows(&mut self, desktop: &mut WindowedDesktop) {
