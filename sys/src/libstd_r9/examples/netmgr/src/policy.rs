@@ -219,6 +219,9 @@ impl StickyWifiPolicy {
             _ => false,
         };
         let mut dhcp_error = dhcp.and_then(|s| s.error.clone());
+        if dhcp_error.is_none() && dhcp.is_some_and(|s| s.is_error()) {
+            dhcp_error = Some("ipconfig reported an error state".to_string());
+        }
         if dhcp_error.is_none() && stale_link {
             let link = association.and_then(|a| a.link_generation).unwrap_or(0);
             let dhcp_gen = dhcp.and_then(|s| s.link_gen).unwrap_or(0);

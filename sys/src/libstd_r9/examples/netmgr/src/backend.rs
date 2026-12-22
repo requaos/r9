@@ -65,7 +65,9 @@ impl DhcpStatus {
     }
 
     pub fn is_error(&self) -> bool {
-        self.error.is_some() || self.state.eq_ignore_ascii_case("error")
+        self.error.is_some()
+            || self.state.eq_ignore_ascii_case("error")
+            || self.state.eq_ignore_ascii_case("failed")
     }
 
     pub fn summary(&self) -> String {

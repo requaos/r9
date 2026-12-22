@@ -600,6 +600,66 @@ fn dhcp_bound_and_dhcp_failures_are_distinct_from_association() {
 }
 
 #[test]
+fn manual_association_loss_resumes_automatic_selection() {
+    let networks = vec![
+        entry("home", "aa:bb:cc:dd:ee:01", -40, 6, WifiSecurity::Wpa2),
+        entry("cafe", "aa:bb:cc:dd:ee:02", -75, 11, WifiSecurity::Wpa2),
+    ];
+    let (mut controller, mut net, mut fact) =
+        setup(networks, &[("home", "pw"), ("cafe", "pw2")]);
+    let mut now = 0;
+    controller.apply_manual(
+        ManualCommand::Connect {
+            adapter: ADAPTER.to_string(),
+            essid: "cafe".to_string(),
+            security: WifiSecurity::Wpa2,
+        },
+        &mut net,
+        &mut fact,
+        now,
+    );
+    assert_eq!(net.connect_calls[0].essid, "cafe");
+    now += 1;
+    controller.tick(&mut net, &mut fact, now);
+    assert_eq!(controller.report().unwrap().essid.as_deref(), Some("cafe"));
+    assert_eq!(controller.report().unwrap().desired.as_deref(), Some("cafe"));
+
+    lose_connection(&mut net);
+    now += 10;
+    controller.tick(&mut net, &mut fact, now);
+    now += SCAN_SETTLE_MS;
+    controller.tick(&mut net, &mut fact, now);
+    assert_eq!(net.connect_calls.len(), 2);
+    assert_eq!(net.connect_calls[1].essid, "home");
+    now += 1;
+    controller.tick(&mut net, &mut fact, now);
+    assert_eq!(net.start_ip_config_calls.len(), 2);
+}
+
+#[test]
+fn credential_backend_errors_wait_without_scanning_or_connecting() {
+    let networks = vec![entry("home", "aa:bb:cc:dd:ee:01", -40, 6, WifiSecurity::Wpa2)];
+    let (mut controller, mut net, mut fact) = setup(networks, &[("home", "pw")]);
+    fact.fail_list = Some("factotum locked".to_string());
+    let mut now = 0;
+    controller.tick(&mut net, &mut fact, now);
+    now += 5000;
+    controller.tick(&mut net, &mut fact, now);
+    assert!(net.trigger_scan_calls.is_empty());
+    assert!(net.connect_calls.is_empty());
+    let report = controller.report().unwrap();
+    assert_eq!(report.phase, "waiting-for-credentials");
+    assert!(report.last_error.as_deref().unwrap().contains("factotum locked"));
+
+    fact.fail_list = None;
+    controller.tick(&mut net, &mut fact, now);
+    assert_eq!(net.trigger_scan_calls.len(), 1);
+    now += SCAN_SETTLE_MS;
+    controller.tick(&mut net, &mut fact, now);
+    assert_eq!(net.connect_calls.len(), 1);
+}
+
+#[test]
 fn controller_policy_command_api_emits_deterministic_actions() {
     let mut policy = StickyWifiPolicy::new();
     let actions = policy.command(

@@ -26,9 +26,20 @@ impl ControllerEvent {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TransitionState {
+    phase: String,
+    essid: String,
+    bssid: String,
+    dhcp_state: String,
+    dhcp_bound: bool,
+    dhcp_error: String,
+    last_error: String,
+}
+
 pub struct Controller {
     policy: StickyWifiPolicy,
-    last_transition: BTreeMap<String, String>,
+    last_transition: BTreeMap<String, TransitionState>,
 }
 
 impl Default for Controller {
@@ -205,17 +216,28 @@ impl Controller {
         let mut next_transition = BTreeMap::new();
         for report in &reports {
             let adapter = report.adapter.clone().unwrap_or_default();
-            let key = format!(
-                "{}|{}|{}|{}|{}|{}",
-                report.phase,
-                report.essid.clone().unwrap_or_default(),
-                report.bssid.clone().unwrap_or_default(),
-                report.dhcp_state.clone().unwrap_or_default(),
-                report.dhcp_bound,
-                report.dhcp_error.clone().unwrap_or_default(),
-            );
+            let current = TransitionState {
+                phase: report.phase.clone(),
+                essid: report.essid.clone().unwrap_or_default(),
+                bssid: report.bssid.clone().unwrap_or_default(),
+                dhcp_state: report.dhcp_state.clone().unwrap_or_default(),
+                dhcp_bound: report.dhcp_bound,
+                dhcp_error: report.dhcp_error.clone().unwrap_or_default(),
+                last_error: report.last_error.clone().unwrap_or_default(),
+            };
             let previous = self.last_transition.get(&adapter).cloned();
-            if previous.as_deref() != Some(key.as_str()) {
+            let phase_changed = previous.as_ref().is_none_or(|old| {
+                old.phase != current.phase
+                    || old.essid != current.essid
+                    || old.bssid != current.bssid
+            });
+            let dhcp_changed = previous.as_ref().is_none_or(|old| {
+                old.dhcp_error != current.dhcp_error
+                    || old.dhcp_bound != current.dhcp_bound
+                    || old.dhcp_state != current.dhcp_state
+            });
+            let error_changed = previous.as_ref().is_none_or(|old| old.last_error != current.last_error);
+            if phase_changed {
                 match report.phase.as_str() {
                     "waiting-for-credentials" => events.push(ControllerEvent::info(format!(
                         "{adapter}: waiting for factotum Wi-Fi credentials"
@@ -247,18 +269,17 @@ impl Controller {
                     }
                     _ => {}
                 }
-                if let Some(error) = &report.dhcp_error {
-                    events.push(ControllerEvent::error(format!(
-                        "{adapter}: DHCP error: {error}"
-                    )));
-                }
-                if let Some(error) = &report.last_error
-                    && (error.starts_with("factotum:") || error.starts_with("adapters:"))
-                {
-                    events.push(ControllerEvent::error(format!("{adapter}: {error}")));
-                }
             }
-            next_transition.insert(adapter, key);
+            if dhcp_changed && let Some(error) = &report.dhcp_error {
+                events.push(ControllerEvent::error(format!("{adapter}: DHCP error: {error}")));
+            }
+            if error_changed
+                && let Some(error) = &report.last_error
+                && (error.starts_with("factotum:") || error.starts_with("adapters:"))
+            {
+                events.push(ControllerEvent::error(format!("{adapter}: {error}")));
+            }
+            next_transition.insert(adapter, current);
         }
         self.last_transition = next_transition;
         events
