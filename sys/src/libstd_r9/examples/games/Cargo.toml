@@ -14,6 +14,7 @@ description = "Pure-Rust Plan 9 games, music filesystems and audio tools"
 nanomp3 = { version = "0.2", default-features = false, features = ["std", "layer12"] }
 r9-9p = { path = "../r9-9p" }
 r9-draw = { path = "../../../lib/r9-draw" }
+r9-font = { path = "../../../lib/r9-font" }
 
 [profile.dev]
 panic = "abort"

@@ -265,6 +265,17 @@ impl Canvas {
     }
 
     pub fn text(&mut self, x: i32, y: i32, text: &str, scale: i32, color: Rgba) {
+        let font = r9_font::UiFont::active();
+        if font.has_ttf() {
+            let px = font.px_for_scale(scale);
+            let _ = font.draw_alpha(x, y, px, text, |px_x, px_y, alpha| {
+                let a = ((color.a as u32 * alpha as u32 + 127) / 255) as u8;
+                if a != 0 {
+                    self.blend(px_x, px_y, color.with_alpha(a));
+                }
+            });
+            return;
+        }
         let step = 6 * scale.max(1);
         for (i, ch) in text.chars().enumerate() {
             self.char(x + i as i32 * step, y, ch, scale, color);
@@ -272,6 +283,10 @@ impl Canvas {
     }
 
     pub fn text_width(text: &str, scale: i32) -> i32 {
+        let font = r9_font::UiFont::active();
+        if let Some(w) = font.measure_width(font.px_for_scale(scale), text) {
+            return w;
+        }
         text.chars().count() as i32 * 6 * scale.max(1)
     }
 

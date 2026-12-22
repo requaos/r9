@@ -12,6 +12,7 @@ description = "Interactive r9-draw bitmap painter with a host-tested canvas and 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "pnm"] }
 r9-draw = { path = "../../../lib/r9-draw" }
+r9-font = { path = "../../../lib/r9-font" }
 
 [profile.dev]
 panic = "abort"
