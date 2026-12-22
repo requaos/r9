@@ -112,14 +112,27 @@ pub const BRCMF_C_DISASSOC: u32 = 52;
 pub const BRCMF_C_GET_BSSID: u32 = 23;
 pub const BRCMF_C_GET_SSID: u32 = 25;
 pub const BRCMF_C_SET_WSEC: u32 = 134;
+pub const BRCMF_C_SET_WPA_AUTH: u32 = 165;
 pub const BRCMF_C_GET_VAR: u32 = 262;
 pub const BRCMF_C_SET_VAR: u32 = 263;
+pub const BRCMF_C_SET_WSEC_PMK: u32 = 268;
+pub const BRCMF_WSEC_PASSPHRASE: u16 = 1;
 
+pub const BRCMF_E_SET_SSID: u32 = 0;
+pub const BRCMF_E_AUTH: u32 = 3;
+pub const BRCMF_E_ASSOC: u32 = 7;
+pub const BRCMF_E_LINK: u32 = 16;
 pub const BRCMF_E_SCAN_COMPLETE: u32 = 31;
 pub const BRCMF_E_SCAN_COMPLETE_V2: u32 = 26;
+pub const BRCMF_E_PSK_SUP: u32 = 46;
 pub const BRCMF_E_ESCAN_RESULT: u32 = 69;
 pub const BRCMF_E_STATUS_SUCCESS: u32 = 0;
+pub const BRCMF_E_STATUS_NO_NETWORKS: u32 = 3;
 pub const BRCMF_E_STATUS_PARTIAL: u32 = 8;
+pub const BRCMF_EVENT_MSG_LINK: u16 = 1 << 0;
+pub const BRCMF_SUP_KEYED: u32 = 6;
+pub const BRCMF_SUP_BAD_KEY: u32 = 10;
+pub const BRCMF_SUP_TIMEOUT: u32 = 11;
 pub const BCM_EVENT_HDR_LEN: usize = 48;
 pub const ESCAN_RESULT_HDR_LEN: usize = 12;
 pub const BSS_INFO_HDR_LEN: usize = 64;
@@ -758,6 +771,12 @@ pub struct Brcmf<B: SdioBus> {
     scan_results: Vec<WifiScanEntry>,
     scan_complete: bool,
     wpa: Option<Wpa2Session>,
+    fwsup_active: bool,
+    fwsup_ssid: Vec<u8>,
+    link_up: bool,
+    psk_keyed: bool,
+    assoc_error: Option<&'static str>,
+    last_event: Option<(u32, u32, u32, u16)>,
     connected: bool,
     bssid: Option<[u8; 6]>,
     link_rssi: i32,
@@ -786,6 +805,12 @@ impl<B: SdioBus> Brcmf<B> {
             scan_results: Vec::new(),
             scan_complete: false,
             wpa: None,
+            fwsup_active: false,
+            fwsup_ssid: Vec::new(),
+            link_up: false,
+            psk_keyed: false,
+            assoc_error: None,
+            last_event: None,
             connected: false,
             bssid: None,
             link_rssi: 0,
@@ -1421,6 +1446,52 @@ impl<B: SdioBus> Brcmf<B> {
 
     /// Process one firmware event payload (BCM event header + data).
     pub fn handle_event_payload(&mut self, payload: &[u8]) -> Result<BrcmfEvent> {
+        let (hdr, _data) = parse_bcm_event(payload)?;
+        self.last_event = Some((hdr.event_type, hdr.status, hdr.reason, hdr.flags));
+        match hdr.event_type {
+            BRCMF_E_SET_SSID => {
+                if hdr.status == BRCMF_E_STATUS_SUCCESS {
+                    if hdr.addr != [0u8; 6] {
+                        self.bssid = Some(hdr.addr);
+                    }
+                    self.refresh_link_metrics_from_scan();
+                    if !self.fwsup_active && self.wpa.is_none() {
+                        self.connected = true;
+                    }
+                } else if self.fwsup_active && hdr.status == BRCMF_E_STATUS_NO_NETWORKS {
+                    self.assoc_error = Some("wifi: network not found");
+                }
+            }
+            BRCMF_E_LINK => {
+                if hdr.flags & BRCMF_EVENT_MSG_LINK != 0 {
+                    self.link_up = true;
+                    if hdr.addr != [0u8; 6] {
+                        self.bssid = Some(hdr.addr);
+                    }
+                    self.refresh_link_metrics_from_scan();
+                    if self.fwsup_active && self.psk_keyed {
+                        self.connected = true;
+                    }
+                } else {
+                    self.link_up = false;
+                }
+            }
+            BRCMF_E_PSK_SUP => {
+                if hdr.status == BRCMF_SUP_KEYED {
+                    self.psk_keyed = true;
+                    if hdr.addr != [0u8; 6] {
+                        self.bssid = Some(hdr.addr);
+                    }
+                    self.refresh_link_metrics_from_scan();
+                    self.connected = true;
+                } else if hdr.status == BRCMF_SUP_BAD_KEY {
+                    self.assoc_error = Some("wifi: bad passphrase");
+                } else if hdr.status == BRCMF_SUP_TIMEOUT {
+                    self.assoc_error = Some("wifi: 4-way handshake timeout");
+                }
+            }
+            _ => {}
+        }
         let event = parse_event_payload(payload)?;
         match &event {
             BrcmfEvent::EscanResult(entries) => {
@@ -1431,6 +1502,33 @@ impl<B: SdioBus> Brcmf<B> {
             BrcmfEvent::Other { .. } => {}
         }
         Ok(event)
+    }
+
+    fn refresh_link_metrics_from_scan(&mut self) {
+        if let Some(bssid) = self.bssid
+            && let Some(e) = self.scan_results.iter().find(|e| e.bssid == bssid)
+        {
+            self.link_rssi = e.rssi;
+            self.link_channel = e.channel;
+            return;
+        }
+        if !self.fwsup_ssid.is_empty()
+            && let Some(e) = self.scan_results.iter().find(|e| e.essid == self.fwsup_ssid)
+        {
+            if self.bssid.is_none() {
+                self.bssid = Some(e.bssid);
+            }
+            self.link_rssi = e.rssi;
+            self.link_channel = e.channel;
+        }
+    }
+
+    pub fn take_last_event(&mut self) -> Option<(u32, u32, u32, u16)> {
+        self.last_event.take()
+    }
+
+    pub fn assoc_error(&self) -> Option<&'static str> {
+        self.assoc_error
     }
 
     /// Upload the Broadcom CLM regulatory blob via `clmload` iovar chunks.
@@ -1473,7 +1571,7 @@ impl<B: SdioBus> Brcmf<B> {
         let _ = self.upload_clm(clm);
         let _ = self.iovar_set("mpc", &0u32.to_le_bytes());
         let mut mask = [0u8; 16];
-        for bit in [0usize, 3, 5, 6, 11, 12, 16, 26, 31, 69] {
+        for bit in [0usize, 3, 5, 6, 7, 11, 12, 16, 26, 31, 46, 69] {
             mask[bit / 8] |= 1u8 << (bit % 8);
         }
         let _ = self.iovar_set("event_msgs", &mask);
@@ -1591,6 +1689,56 @@ impl<B: SdioBus> Brcmf<B> {
         Ok(())
     }
 
+    /// Upload a WPA2 passphrase (8..=63 bytes, firmware runs PBKDF2) or
+    /// 64-hex-char raw PMK to BCM43455's on-chip supplicant (`BRCMF_C_SET_WSEC_PMK`).
+    pub fn set_wsec_pmk(&mut self, psk: &[u8]) -> Result<()> {
+        if psk.len() < 8 || psk.len() > 64 {
+            return Err("brcmf: invalid psk length");
+        }
+        let is_hex_pmk = psk.len() == 64 && psk.iter().all(|b| b.is_ascii_hexdigit());
+        if psk.len() == 64 && !is_hex_pmk {
+            return Err("brcmf: invalid hex psk");
+        }
+        let mut payload = [0u8; 68];
+        payload[0..2].copy_from_slice(&(psk.len() as u16).to_le_bytes());
+        let flags = if is_hex_pmk { 0u16 } else { BRCMF_WSEC_PASSPHRASE };
+        payload[2..4].copy_from_slice(&flags.to_le_bytes());
+        payload[4..4 + psk.len()].copy_from_slice(psk);
+        self.bcdc_control(BRCMF_C_SET_WSEC_PMK, true, &payload)?;
+        Ok(())
+    }
+
+    /// Associate with a WPA2-PSK AP using BCM43455's on-chip 4-way supplicant
+    /// (`sup_wpa=1` + `BRCMF_C_SET_WSEC_PMK`). Completion arrives via
+    /// `BRCMF_E_PSK_SUP` (`status == 6` / `WLC_SUP_KEYED`) and `BRCMF_E_LINK`.
+    pub fn connect_wpa2_psk_fwsup(&mut self, ssid: &[u8], psk: &[u8]) -> Result<()> {
+        if ssid.is_empty() || ssid.len() > SSID_MAX_LEN {
+            return Err("brcmf: invalid ssid length");
+        }
+        let _ = self.iovar_set("sup_wpa", &1u32.to_le_bytes());
+        let _ = self.iovar_set("sup_wpa2_eapver", &(-1i32).to_le_bytes());
+        let _ = self.iovar_set("sup_wpa_tmo", &2500u32.to_le_bytes());
+        self.set_infra(true)?;
+        self.set_auth(0)?;
+        self.set_wsec(AES_ENABLED | TKIP_ENABLED)?;
+        let _ = self.cmd_u32(BRCMF_C_SET_WPA_AUTH, WPA2_AUTH_PSK);
+        let _ = self.set_wpa_auth(WPA2_AUTH_PSK);
+        self.set_wsec_pmk(psk)?;
+        self.wpa = None;
+        self.fwsup_active = true;
+        self.fwsup_ssid = ssid.to_vec();
+        self.link_up = false;
+        self.psk_keyed = false;
+        self.assoc_error = None;
+        self.last_event = None;
+        self.connected = false;
+        self.bssid = None;
+        self.link_rssi = 0;
+        self.link_channel = 0;
+        self.set_ssid(ssid)?;
+        Ok(())
+    }
+
     /// Configure a WPA2-PSK association and arm the 4-way handshake
     /// state machine.  `psk` is either a 64-hex-digit raw PSK or an
     /// 8..=63 byte passphrase.
@@ -1703,6 +1851,11 @@ impl<B: SdioBus> Brcmf<B> {
     pub fn disconnect(&mut self) -> Result<()> {
         self.bcdc_control(BRCMF_C_DISASSOC, true, &[])?;
         self.wpa = None;
+        self.fwsup_active = false;
+        self.fwsup_ssid.clear();
+        self.link_up = false;
+        self.psk_keyed = false;
+        self.assoc_error = None;
         self.connected = false;
         self.bssid = None;
         self.link_rssi = 0;

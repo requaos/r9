@@ -1386,6 +1386,22 @@ fn wpa2_psk_hex_and_invalid_paths() {
 }
 
 #[test]
+fn wpa2_fwsup_sets_pmk_and_completes_on_psk_sup_keyed() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.connect_wpa2_psk_fwsup(b"HomeWiFi", b"supersecret").unwrap();
+    assert!(!d.is_connected());
+    assert!(d.bus().dcmd_reqs.iter().any(|r| r.cmd == BRCMF_C_SET_WSEC_PMK && r.payload.len() == 68));
+    assert!(d.bus().dcmd_reqs.iter().any(|r| r.cmd == BRCMF_C_SET_WPA_AUTH));
+
+    // Simulate BRCMF_E_PSK_SUP(status = BRCMF_SUP_KEYED = 6) with AP BSSID.
+    let mut ev = event_payload(BRCMF_E_PSK_SUP, BRCMF_SUP_KEYED, &[]);
+    ev[24..30].copy_from_slice(&AA);
+    d.handle_event_payload(&ev).unwrap();
+    assert!(d.is_connected());
+    assert_eq!(d.link_info().unwrap().bssid, AA);
+}
+
+#[test]
 fn enable_sdio_irq_sets_cccr_intx_bits() {
     let mut d = Brcmf::new(MockSdio::new());
     d.enable_sdio_irq().unwrap();

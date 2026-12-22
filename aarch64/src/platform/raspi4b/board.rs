@@ -1194,6 +1194,7 @@ static WIFI_NONCE_SEQ: core::sync::atomic::AtomicU64 =
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
+#[allow(dead_code)]
 fn wifi_nonce() -> [u8; 32] {
     let mut out = [0u8; 32];
     #[cfg(dev_exec)]
@@ -1544,12 +1545,28 @@ fn wifi_connect(
                 }
                 WifiSecurity::Wpa2 | WifiSecurity::Wpa3 => {
                     let psk = psk.ok_or("wifi: psk required")?;
-                    let spa = live.dev.get_mac()?;
-                    let snonce = wifi_nonce();
-                    live.dev.connect_wpa2_psk(essid, psk, spa, snonce)?;
+                    live.dev.connect_wpa2_psk_fwsup(essid, psk)?;
                     let mut connected = false;
-                    for _ in 0..2000 {
-                        drain_wifi_rx_locked(live, &mut rx_frames);
+                    for _ in 0..10_000 {
+                        match live.dev.rx_next_frame() {
+                            Ok(Some(f)) => {
+                                live.rx_count = live.rx_count.wrapping_add(1);
+                                rx_frames.push(f);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                println!("raspi4b: wifi connect rx err: {e}");
+                            }
+                        }
+                        if let Some((ev, st, reason, flags)) = live.dev.take_last_event() {
+                            println!(
+                                "raspi4b: wifi ev type={ev} status={st} reason={reason} flags=0x{flags:x}"
+                            );
+                        }
+                        if let Some(err) = live.dev.assoc_error() {
+                            let _ = live.dev.disconnect();
+                            return Err(err);
+                        }
                         if live.dev.is_connected() {
                             connected = true;
                             break;
@@ -1582,6 +1599,17 @@ fn wifi_connect(
                             channel: e.channel,
                         };
                     }
+                    println!(
+                        "raspi4b: wifi connected bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} rssi={}",
+                        info.bssid[0],
+                        info.bssid[1],
+                        info.bssid[2],
+                        info.bssid[3],
+                        info.bssid[4],
+                        info.bssid[5],
+                        info.channel,
+                        info.rssi,
+                    );
                     Ok(info)
                 }
             }
