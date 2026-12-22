@@ -27,6 +27,10 @@ use std::fmt;
 /// `VERSION9P`: what a version exchange answers.
 pub const VERSION: &[u8] = b"9P2000";
 
+/// The local unsealed extended dialect: classic Tversion, then the
+/// 9P2000.aead envelope layout without MACs or encryption.
+pub const VERSION_EXTENDED: &[u8] = b"9P2000.aead-local";
+
 /// `MAXWELEM`: the names a walk may ask for, and the qids it may answer.
 pub const MAX_WELEM: usize = 16;
 
@@ -36,8 +40,88 @@ pub const NOTAG: u16 = 0xffff;
 /// `NOFID`: no fid — an attach's `afid` when it authenticates with none.
 pub const NOFID: u32 = 0xffff_ffff;
 
+/// The active-handle register inside `Tcompound` (RFC §4.3).
+pub const FID_CURRENT: u32 = 0xffff_fffe;
+
+/// The fixed length of the local extended envelope header.
+pub const EXT_HEADER_LEN: usize = 28;
+
 /// `IOHDRSZ`: the room a read's or a write's head takes over its data.
 pub const IO_HDR_SZ: usize = 24;
+
+/// Envelope header plus worst-case extension TLVs and an `Rread` count.
+pub const EXT_IO_HDR_SZ: usize = EXT_HEADER_LEN + 16 + 4;
+
+/// `Tstream`/`Rstream` stream flags (RFC §6.3.2).
+pub const STREAM_OPEN_READ: u16 = 0x01;
+pub const STREAM_OPEN_WRITE: u16 = 0x02;
+pub const STREAM_DATA: u16 = 0x04;
+pub const STREAM_CREDIT: u16 = 0x08;
+pub const STREAM_FIN: u16 = 0x10;
+
+/// The 20-byte `StreamParamBlock` following `fid_handle` in `Tstream`.
+pub const STREAM_PARAM_LEN: usize = 20;
+
+/// The 20-byte `stream_id[4] offset[8] count[4] flags[2] reserved[2]` block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamParamBlock {
+    pub stream_id: u32,
+    pub offset: u64,
+    pub count: u32,
+    pub flags: u16,
+    pub reserved: u16,
+}
+
+impl StreamParamBlock {
+    pub fn to_bytes(&self) -> [u8; STREAM_PARAM_LEN] {
+        let mut out = [0u8; STREAM_PARAM_LEN];
+        out[0..4].copy_from_slice(&self.stream_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.offset.to_le_bytes());
+        out[12..16].copy_from_slice(&self.count.to_le_bytes());
+        out[16..18].copy_from_slice(&self.flags.to_le_bytes());
+        out[18..20].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; STREAM_PARAM_LEN]) -> StreamParamBlock {
+        StreamParamBlock {
+            stream_id: u32::from_le_bytes(bytes[0..4].try_into().expect("4")),
+            offset: u64::from_le_bytes(bytes[4..12].try_into().expect("8")),
+            count: u32::from_le_bytes(bytes[12..16].try_into().expect("4")),
+            flags: u16::from_le_bytes(bytes[16..18].try_into().expect("2")),
+            reserved: u16::from_le_bytes(bytes[18..20].try_into().expect("2")),
+        }
+    }
+}
+
+/// The volatility class carried by `EXT_QID_VOLATILITY` (D-27).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolatilityClass {
+    Immutable = 0x20,
+    Leased = 0x40,
+    Volatile = 0x80,
+}
+
+impl VolatilityClass {
+    pub fn from_byte(byte: u8) -> Option<VolatilityClass> {
+        match byte {
+            0x20 => Some(VolatilityClass::Immutable),
+            0x40 => Some(VolatilityClass::Leased),
+            0x80 => Some(VolatilityClass::Volatile),
+            _ => None,
+        }
+    }
+
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+impl Default for VolatilityClass {
+    fn default() -> Self {
+        VolatilityClass::Volatile
+    }
+}
 
 /// The head every message begins with: `size[4] type[1] tag[2]`.
 pub const HEADER_LEN: usize = 4 + 1 + 2;
@@ -77,10 +161,16 @@ pub enum Type {
     Rstat,
     Twstat,
     Rwstat,
+    Tcompound = 130,
+    Rcompound,
+    Tstream,
+    Rstream,
+    TleaseRevoke,
+    RleaseAck,
 }
 
 impl Type {
-    /// The type of the byte `n`: `None` for every number but the twenty-seven.
+    /// The type of the byte `n`: `None` for every number in the registry.
     pub fn from_u8(n: u8) -> Option<Type> {
         Some(match n {
             100 => Type::Tversion,
@@ -111,6 +201,12 @@ impl Type {
             125 => Type::Rstat,
             126 => Type::Twstat,
             127 => Type::Rwstat,
+            130 => Type::Tcompound,
+            131 => Type::Rcompound,
+            132 => Type::Tstream,
+            133 => Type::Rstream,
+            134 => Type::TleaseRevoke,
+            135 => Type::RleaseAck,
             _ => return None,
         })
     }
@@ -161,6 +257,12 @@ impl Type {
             Type::Rstat => "Rstat",
             Type::Twstat => "Twstat",
             Type::Rwstat => "Rwstat",
+            Type::Tcompound => "Tcompound",
+            Type::Rcompound => "Rcompound",
+            Type::Tstream => "Tstream",
+            Type::Rstream => "Rstream",
+            Type::TleaseRevoke => "Tlease_revoke",
+            Type::RleaseAck => "Rlease_ack",
         }
     }
 }
@@ -242,6 +344,27 @@ pub enum Msg {
     Rstat { tag: u16, stat: Vec<u8> },
     Twstat { tag: u16, fid: u32, stat: Vec<u8> },
     Rwstat { tag: u16 },
+    Tcompound { tag: u16, num_ops: u16, op_stream: Vec<u8> },
+    Rcompound { tag: u16, num_completed: u16, status: u16, result_stream: Vec<u8> },
+    Tstream {
+        tag: u16,
+        fid_handle: [u8; 8],
+        stream_id: u32,
+        offset: u64,
+        count: u32,
+        flags: u16,
+        data: Vec<u8>,
+    },
+    Rstream { tag: u16, stream_id: u32, chunk_seq: u64, data: Vec<u8> },
+    TleaseRevoke {
+        tag: u16,
+        qid_path: u64,
+        lease_gen: u64,
+        target_mode: u8,
+        num_blocks: u32,
+        block_ranges: Vec<u8>,
+    },
+    RleaseAck { tag: u16, qid_path: u64, lease_gen: u64, client_status: u8 },
 }
 
 /// The reader's place in a buffer: what `convM2S` keeps in `p` and `ep`.
@@ -274,6 +397,11 @@ impl<'a> Cursor<'a> {
     /// A 64-bit field as the donor's `vlong`: the wire's bits, signed.
     pub(crate) fn i64(&mut self) -> Option<i64> {
         Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    /// A 64-bit unsigned field.
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
     /// `gqid`: thirteen bytes.
@@ -353,6 +481,10 @@ pub(crate) fn put_i64(t: &mut Target<'_>, v: i64) -> Option<()> {
     t.room(8).then(|| t.put(&v.to_le_bytes()))
 }
 
+pub(crate) fn put_u64(t: &mut Target<'_>, v: u64) -> Option<()> {
+    t.room(8).then(|| t.put(&v.to_le_bytes()))
+}
+
 /// `pqid`: type[1] vers[4] path[8].
 pub(crate) fn put_qid(t: &mut Target<'_>, q: &Qid) -> Option<()> {
     put_u8(t, q.r#type)?;
@@ -399,6 +531,12 @@ impl Msg {
             Msg::Rstat { .. } => Type::Rstat,
             Msg::Twstat { .. } => Type::Twstat,
             Msg::Rwstat { .. } => Type::Rwstat,
+            Msg::Tcompound { .. } => Type::Tcompound,
+            Msg::Rcompound { .. } => Type::Rcompound,
+            Msg::Tstream { .. } => Type::Tstream,
+            Msg::Rstream { .. } => Type::Rstream,
+            Msg::TleaseRevoke { .. } => Type::TleaseRevoke,
+            Msg::RleaseAck { .. } => Type::RleaseAck,
         }
     }
 
@@ -431,7 +569,13 @@ impl Msg {
             | Msg::Tstat { tag, .. }
             | Msg::Rstat { tag, .. }
             | Msg::Twstat { tag, .. }
-            | Msg::Rwstat { tag } => *tag,
+            | Msg::Rwstat { tag }
+            | Msg::Tcompound { tag, .. }
+            | Msg::Rcompound { tag, .. }
+            | Msg::Tstream { tag, .. }
+            | Msg::Rstream { tag, .. }
+            | Msg::TleaseRevoke { tag, .. }
+            | Msg::RleaseAck { tag, .. } => *tag,
         }
     }
 
@@ -464,7 +608,13 @@ impl Msg {
             | Msg::Tstat { tag, .. }
             | Msg::Rstat { tag, .. }
             | Msg::Twstat { tag, .. }
-            | Msg::Rwstat { tag } => tag,
+            | Msg::Rwstat { tag }
+            | Msg::Tcompound { tag, .. }
+            | Msg::Rcompound { tag, .. }
+            | Msg::Tstream { tag, .. }
+            | Msg::Rstream { tag, .. }
+            | Msg::TleaseRevoke { tag, .. }
+            | Msg::RleaseAck { tag, .. } => tag,
         } = tag;
     }
 
@@ -481,16 +631,25 @@ impl Msg {
         if size < HEADER_LEN || size > buf.len() {
             return None;
         }
-        c.buf = &buf[..size];
         let number = c.u8()?;
         let tag = c.u16()?;
-        let msg = match Type::from_u8(number)? {
+        let body = buf.get(HEADER_LEN..size)?;
+        let msg = Msg::decode_body(number, tag, body)?;
+        Some((msg, size))
+    }
+
+    /// Decode a message body (no `size/type/tag` head) with its tag.
+    pub fn decode_body(typ: u8, tag: u16, body: &[u8]) -> Option<Msg> {
+        let mut c = Cursor { buf: body, p: 0 };
+        let kind = Type::from_u8(typ)?;
+        let msg = match kind {
             Type::Tversion | Type::Rversion => {
                 let msize = c.u32()?;
                 let version = c.string()?;
-                match Type::from_u8(number) {
-                    Some(Type::Tversion) => Msg::Tversion { tag, msize, version },
-                    _ => Msg::Rversion { tag, msize, version },
+                if kind == Type::Tversion {
+                    Msg::Tversion { tag, msize, version }
+                } else {
+                    Msg::Rversion { tag, msize, version }
                 }
             }
             Type::Tauth => {
@@ -555,9 +714,10 @@ impl Msg {
             Type::Ropen | Type::Rcreate => {
                 let qid = c.qid()?;
                 let iounit = c.u32()?;
-                match Type::from_u8(number) {
-                    Some(Type::Ropen) => Msg::Ropen { tag, qid, iounit },
-                    _ => Msg::Rcreate { tag, qid, iounit },
+                if kind == Type::Ropen {
+                    Msg::Ropen { tag, qid, iounit }
+                } else {
+                    Msg::Rcreate { tag, qid, iounit }
                 }
             }
             Type::Tcreate => {
@@ -615,18 +775,70 @@ impl Msg {
                 Msg::Twstat { tag, fid, stat }
             }
             Type::Rwstat => Msg::Rwstat { tag },
+            Type::Tcompound => {
+                let num_ops = c.u16()?;
+                let op_stream = c.take(c.buf.len() - c.p)?.to_vec();
+                Msg::Tcompound { tag, num_ops, op_stream }
+            }
+            Type::Rcompound => {
+                let num_completed = c.u16()?;
+                let status = c.u16()?;
+                let result_stream = c.take(c.buf.len() - c.p)?.to_vec();
+                Msg::Rcompound { tag, num_completed, status, result_stream }
+            }
+            Type::Tstream => {
+                let handle = c.take(8)?;
+                let mut fid_handle = [0u8; 8];
+                fid_handle.copy_from_slice(handle);
+                let stream_id = c.u32()?;
+                let offset = c.u64()?;
+                let count = c.u32()?;
+                let flags = c.u16()?;
+                let reserved = c.u16()?;
+                if reserved != 0 {
+                    return None;
+                }
+                let data = if c.p == c.buf.len() {
+                    Vec::new()
+                } else {
+                    c.take(count as usize)?.to_vec()
+                };
+                Msg::Tstream { tag, fid_handle, stream_id, offset, count, flags, data }
+            }
+            Type::Rstream => {
+                let stream_id = c.u32()?;
+                let chunk_seq = c.u64()?;
+                let count = c.u32()? as usize;
+                let data = c.take(count)?.to_vec();
+                Msg::Rstream { tag, stream_id, chunk_seq, data }
+            }
+            Type::TleaseRevoke => {
+                let qid_path = c.u64()?;
+                let lease_gen = c.u64()?;
+                let target_mode = c.u8()?;
+                let num_blocks = c.u32()?;
+                let block_ranges = c.take(c.buf.len() - c.p)?.to_vec();
+                Msg::TleaseRevoke {
+                    tag,
+                    qid_path,
+                    lease_gen,
+                    target_mode,
+                    num_blocks,
+                    block_ranges,
+                }
+            }
+            Type::RleaseAck => {
+                let qid_path = c.u64()?;
+                let lease_gen = c.u64()?;
+                let client_status = c.u8()?;
+                Msg::RleaseAck { tag, qid_path, lease_gen, client_status }
+            }
         };
-        (c.p == size).then_some((msg, size))
+        (c.p == body.len()).then_some(msg)
     }
 
-    /// The head and the fields, in the wire's order, to wherever the
-    /// target keeps them: how many bytes the message is, or `None` for
-    /// what the wire cannot say — a string over [`MAX_STRING`] bytes, more
-    /// than [`MAX_WELEM`] names or qids, a count over thirty-two bits.
-    fn write(&self, t: &mut Target<'_>) -> Option<usize> {
-        put_u32(t, 0)?; // the size, put back by the caller once it is known
-        put_u8(t, self.kind().number())?;
-        put_u16(t, self.tag())?;
+    /// The body fields without the `size/type/tag` head.
+    fn write_body(&self, t: &mut Target<'_>) -> Option<()> {
         match self {
             Msg::Tversion { msize, version, .. } | Msg::Rversion { msize, version, .. } => {
                 put_u32(t, *msize)?;
@@ -710,20 +922,86 @@ impl Msg {
                 put_u16(t, u16::try_from(stat.len()).ok()?)?;
                 t.room(stat.len()).then(|| t.put(stat))?;
             }
+            Msg::Tcompound { num_ops, op_stream, .. } => {
+                put_u16(t, *num_ops)?;
+                t.room(op_stream.len()).then(|| t.put(op_stream))?;
+            }
+            Msg::Rcompound { num_completed, status, result_stream, .. } => {
+                put_u16(t, *num_completed)?;
+                put_u16(t, *status)?;
+                t.room(result_stream.len()).then(|| t.put(result_stream))?;
+            }
+            Msg::Tstream { fid_handle, stream_id, offset, count, flags, data, .. } => {
+                if !data.is_empty() && data.len() as u32 != *count {
+                    return None;
+                }
+                t.room(8).then(|| t.put(fid_handle))?;
+                put_u32(t, *stream_id)?;
+                put_u64(t, *offset)?;
+                put_u32(t, *count)?;
+                put_u16(t, *flags)?;
+                put_u16(t, 0)?;
+                t.room(data.len()).then(|| t.put(data))?;
+            }
+            Msg::Rstream { stream_id, chunk_seq, data, .. } => {
+                put_u32(t, *stream_id)?;
+                put_u64(t, *chunk_seq)?;
+                put_u32(t, u32::try_from(data.len()).ok()?)?;
+                t.room(data.len()).then(|| t.put(data))?;
+            }
+            Msg::TleaseRevoke {
+                qid_path,
+                lease_gen,
+                target_mode,
+                num_blocks,
+                block_ranges,
+                ..
+            } => {
+                put_u64(t, *qid_path)?;
+                put_u64(t, *lease_gen)?;
+                put_u8(t, *target_mode)?;
+                put_u32(t, *num_blocks)?;
+                t.room(block_ranges.len()).then(|| t.put(block_ranges))?;
+            }
+            Msg::RleaseAck { qid_path, lease_gen, client_status, .. } => {
+                put_u64(t, *qid_path)?;
+                put_u64(t, *lease_gen)?;
+                put_u8(t, *client_status)?;
+            }
         }
+        Some(())
+    }
+
+    /// The message's body bytes without the classic head.
+    pub fn encode_body_vec(&self) -> Option<Vec<u8>> {
+        let mut t = Target::Count(0);
+        self.write_body(&mut t)?;
+        let mut bytes = vec![0u8; t.len()];
+        let mut w = Target::Write { out: &mut bytes, p: 0 };
+        self.write_body(&mut w)?;
+        Some(bytes)
+    }
+
+    /// The head and the fields, in the wire's order, to wherever the
+    /// target keeps them: how many bytes the message is, or `None` for
+    /// what the wire cannot say — a string over [`MAX_STRING`] bytes, more
+    /// than [`MAX_WELEM`] names or qids, a count over thirty-two bits.
+    fn write(&self, t: &mut Target<'_>) -> Option<usize> {
+        put_u32(t, 0)?; // the size, put back by the caller once it is known
+        put_u8(t, self.kind().number())?;
+        put_u16(t, self.tag())?;
+        self.write_body(t)?;
         Some(t.len())
     }
 
-    /// `sizeS2M`: how many bytes the message is on the wire — or `None`
-    /// for what the wire cannot say (the module's last rule).
+    /// `sizeS2M`: how many bytes the message is on the wire.
     pub fn encoded_size(&self) -> Option<usize> {
         let mut t = Target::Count(0);
         let size = self.write(&mut t)?;
         usize::try_from(u32::try_from(size).ok()?).ok()
     }
 
-    /// `convS2M`: the message into `out`'s start, and how many bytes it
-    /// took — `None` when it does not fit or cannot be said.
+    /// `convS2M`: the message into `out`'s start.
     pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
         let size = self.encoded_size()?;
         if size > out.len() {
@@ -735,7 +1013,7 @@ impl Msg {
         Some(written)
     }
 
-    /// The message's bytes — `None` where [`Msg::encoded_size`] is.
+    /// The message's bytes.
     pub fn to_vec(&self) -> Option<Vec<u8>> {
         let mut bytes = vec![0u8; self.encoded_size()?];
         self.encode_into(&mut bytes)?;
@@ -794,6 +1072,46 @@ mod tests {
             Msg::Rstat { tag: 12, stat: vec![1, 2, 3] },
             Msg::Twstat { tag: 13, fid: 1, stat: vec![9] },
             Msg::Rwstat { tag: 13 },
+            Msg::Tcompound {
+                tag: 14,
+                num_ops: 2,
+                op_stream: vec![7, 0, 0, 0, 110, 14, 0],
+            },
+            Msg::Rcompound {
+                tag: 14,
+                num_completed: 2,
+                status: 0,
+                result_stream: vec![7, 0, 0, 0, 111, 14, 0],
+            },
+            Msg::Tstream {
+                tag: 15,
+                fid_handle: [1, 2, 3, 4, 5, 6, 7, 8],
+                stream_id: 9,
+                offset: 10,
+                count: 4,
+                flags: STREAM_DATA,
+                data: b"abcd".to_vec(),
+            },
+            Msg::Rstream {
+                tag: 15,
+                stream_id: 9,
+                chunk_seq: 14,
+                data: b"wxyz".to_vec(),
+            },
+            Msg::TleaseRevoke {
+                tag: 0x8000,
+                qid_path: 0x1122_3344_5566_7788,
+                lease_gen: 2,
+                target_mode: 2,
+                num_blocks: 1,
+                block_ranges: vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+            },
+            Msg::RleaseAck {
+                tag: 0x8000,
+                qid_path: 0x1122_3344_5566_7788,
+                lease_gen: 2,
+                client_status: 0,
+            },
         ]
     }
 
@@ -803,25 +1121,28 @@ mod tests {
             "Tversion", "Rversion", "Tauth", "Rauth", "Tattach", "Rattach", "Rerror", "Tflush",
             "Rflush", "Twalk", "Rwalk", "Topen", "Ropen", "Tcreate", "Rcreate", "Tread", "Rread",
             "Twrite", "Rwrite", "Tclunk", "Rclunk", "Tremove", "Rremove", "Tstat", "Rstat",
-            "Twstat", "Rwstat",
+            "Twstat", "Rwstat", "Tcompound", "Rcompound", "Tstream", "Rstream", "Tlease_revoke",
+            "Rlease_ack",
         ];
         let mut seen = Vec::new();
         for n in 0..=255u8 {
             match Type::from_u8(n) {
                 Some(t) => seen.push((n, t.name())),
-                None => assert!(!(100..=127).contains(&n) || n == 106, "{n} is a type"),
+                None => assert!(
+                    !(100..=127).contains(&n) || n == 106,
+                    "unexpected base type {n}"
+                ),
             }
         }
-        assert_eq!(
-            seen.iter().map(|&(n, _)| n).collect::<Vec<_>>(),
-            (100..=127).filter(|&n| n != 106).collect::<Vec<_>>()
-        );
+        let mut expected: Vec<u8> = (100..=127).filter(|&n| n != 106).collect();
+        expected.extend(130..=135);
+        assert_eq!(seen.iter().map(|&(n, _)| n).collect::<Vec<_>>(), expected);
         assert_eq!(seen.iter().map(|&(_, name)| name).collect::<Vec<_>>(), names.to_vec());
-        for t in [Type::Tversion, Type::Tattach, Type::Twstat] {
+        for t in [Type::Tversion, Type::Tattach, Type::Twstat, Type::Tcompound, Type::Tstream] {
             assert!(t.is_request());
             assert_eq!(t.reply().map(|r| r.number()), Some(t.number() + 1));
         }
-        for t in [Type::Rerror, Type::Rwstat] {
+        for t in [Type::Rerror, Type::Rwstat, Type::Rcompound, Type::Rstream, Type::RleaseAck] {
             assert!(!t.is_request());
             assert_eq!(t.reply(), None);
         }
@@ -989,4 +1310,71 @@ mod tests {
         assert!(Qid::new(Qid::QTDIR | Qid::QTAPPEND, 0, 0).is_dir());
         assert!(!Qid::new(Qid::QTAPPEND, 0, 0).is_dir());
     }
+    #[test]
+    fn extended_messages_pin_the_oracle_wire_bytes() {
+        let msg = Msg::Tstream {
+            tag: 15,
+            fid_handle: [1, 2, 3, 4, 5, 6, 7, 8],
+            stream_id: 9,
+            offset: 10,
+            count: 4,
+            flags: STREAM_DATA,
+            data: b"abcd".to_vec(),
+        };
+        assert_eq!(
+            hex(&msg.to_vec().unwrap()),
+            "27000000840f000102030405060708090000000a00000000000000040000000400000061626364"
+        );
+        let msg = Msg::TleaseRevoke {
+            tag: 0x8000,
+            qid_path: 0x1122_3344_5566_7788,
+            lease_gen: 2,
+            target_mode: 2,
+            num_blocks: 1,
+            block_ranges: vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        };
+        assert_eq!(
+            hex(&msg.to_vec().unwrap()),
+            "2400000086008088776655443322110200000000000000020100000000000000ffffffff"
+        );
+        let block = StreamParamBlock {
+            stream_id: 0x0a0b_0c0d,
+            offset: 0x1122_3344_5566_7788,
+            count: 0x0102_0304,
+            flags: 0x0102,
+            reserved: 0,
+        };
+        let bytes = block.to_bytes();
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(StreamParamBlock::from_bytes(&bytes), block);
+    }
+
+    #[test]
+    fn tlv_records_round_trip_and_pin_the_oracle_layout() {
+        use crate::tlv::*;
+        let exts = Exts {
+            deadline: Some(0x0102_0304_0506_0708),
+            qid_volatility: Some(QidVolatility {
+                class: 0x40,
+                lease_gen: 0x1122_3344_5566_7788,
+                granted_mode: 2,
+            }),
+            stream_prio: Some((2u32 << 30) | 4096),
+            obinary: true,
+            ..Exts::default()
+        };
+        let mut bytes = Vec::new();
+        encode(&exts, &mut bytes);
+        assert_eq!(hex(&bytes), "0000080008070605040302010000000002000a0040887766554433221102000003000400001000800400000000000000");
+        let back = parse(exts.mask(), &bytes).unwrap();
+        assert_eq!(back, exts);
+        assert_eq!(stream_prio_parts(exts.stream_prio.unwrap()), (2, 4096));
+        // A deadline of zero is already expired.
+        let mut bad = bytes.clone();
+        bad[4..12].fill(0);
+        assert!(parse(EXT_DEADLINE, &bad[..16]).is_err());
+        // Unknown mandatory bits fail closed.
+        assert!(parse(0x0080, &[]).is_err());
+    }
+
 }

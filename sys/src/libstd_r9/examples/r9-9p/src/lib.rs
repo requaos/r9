@@ -20,20 +20,31 @@
 #![allow(unexpected_cfgs)]
 
 pub mod client;
+mod ext;
 mod fcall;
 mod frame;
 pub mod post;
 pub mod postmount;
 mod serve;
 mod stat;
+pub mod tlv;
 
+pub use ext::{
+    ExtFrame, decode_ext_frame, decode_ext_msg, encode_ext_frame, encode_ext_msg,
+};
 pub use fcall::{
-    HEADER_LEN, IO_HDR_SZ, MAX_STRING, MAX_WELEM, Msg, NOFID, NOTAG, Qid, Type, VERSION,
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, MAX_STRING, MAX_WELEM,
+    Msg, NOFID, NOTAG, Qid, STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ,
+    STREAM_OPEN_WRITE, STREAM_PARAM_LEN, StreamParamBlock, Type, VERSION, VERSION_EXTENDED,
+    VolatilityClass,
 };
 pub use frame::{BAD_LENGTH, read_message, write_message};
 pub use serve::{
-    Fid, Handler, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Result, Server, serve,
+    COMPOUND_EINVAL, COMPOUND_ENOENT, COMPOUND_EIO, COMPOUND_OK, CallbackQueue, Fid, Handler,
+    MAX_COMPOUND_OPS, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Result, Server,
+    STREAM_DEFAULT_CREDIT, STREAM_TIER_BULK, serve,
 };
 pub use stat::{
     DMAPPEND, DMDIR, DMEXCL, DMEXEC, DMREAD, DMTMP, DMWRITE, STAT_FIXED_LEN, Stat, stat_check,
 };
+pub use tlv::{Exts, QidVolatility};

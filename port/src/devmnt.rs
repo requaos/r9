@@ -36,7 +36,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crypto::lane::{LaneKeys, MeshLane};
 
@@ -45,7 +45,9 @@ use crate::lease::LeaseCache;
 use crate::pager_bridge::{BulkPagePager, StagedBulk};
 
 use crate::Result;
+use crate::chan::HEADER_LEN;
 use crate::chan::msg::{self, Msg};
+use crate::chan::tlv::{self as chan_tlv, Exts};
 use crate::chan::wire;
 use crate::chan::transport::{
     ExchangeStep, Handshake, LaneScheduler, Role, Session, SessionExchange,
@@ -86,6 +88,7 @@ const RSTAT: u8 = 125;
 const TWSTAT: u8 = 126;
 const RWSTAT: u8 = 127;
 const TCOMPOUND: u8 = 130;
+const RCOMPOUND: u8 = 131;
 const TSTREAM: u8 = 132;
 const RSTREAM: u8 = 133;
 const TLEASE_REVOKE: u8 = 134;
@@ -108,6 +111,10 @@ const MAXWELEM: usize = 16;
 
 /// The version string (fcall.h VERSION9P).
 pub const VERSION9P: &[u8] = b"9P2000";
+
+/// The local cleartext extended dialect: classic Tversion, then the
+/// 9P2000.aead envelope layout with no MAC or encryption.
+pub const VERSION_AEAD_LOCAL: &[u8] = b"9P2000.aead-local";
 
 /// An Rerror whose words [`SERVER_WORDS`] lacks (or that does not decode).
 pub const ESERVER: &str = "devmnt: server error";
@@ -600,6 +607,321 @@ impl Volatility {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExtPendingNew {
+    fid: u32,
+    expected_walks: Option<u16>,
+}
+
+impl ExtPendingNew {
+    fn succeeded(self, message: &Msg) -> bool {
+        match (self.expected_walks, message) {
+            (None, Msg::Rattach { .. }) => true,
+            (Some(n), Msg::Rwalk { wqid }) => wqid.len() == n as usize,
+            _ => false,
+        }
+    }
+}
+
+struct LocalExtShared {
+    volatility: Arc<Volatility>,
+    pending_new: Lock<Vec<(u16, ExtPendingNew)>>,
+    pending_fid: Lock<Vec<(u16, u32)>>,
+    credits: Lock<BTreeMap<u32, u32>>,
+    marks: Lock<BTreeMap<u32, u32>>,
+}
+
+impl LocalExtShared {
+    fn new(volatility: Arc<Volatility>) -> Self {
+        LocalExtShared {
+            volatility,
+            pending_new: Lock::new("mnt-ext-pending-new", Vec::new()),
+            pending_fid: Lock::new("mnt-ext-pending-fid", Vec::new()),
+            credits: Lock::new("mnt-ext-credits", BTreeMap::new()),
+            marks: Lock::new("mnt-ext-marks", BTreeMap::new()),
+        }
+    }
+
+    fn record_request(&self, typ: u8, tag: u16, body: &[u8]) {
+        let Ok(message) = msg::decode_body(typ, body) else { return };
+        let node = LockNode::new();
+        match message {
+            Msg::Tattach { fid, .. } => {
+                self.pending_new.lock(&node).push((tag, ExtPendingNew { fid, expected_walks: None }));
+            }
+            Msg::Twalk { newfid, wname, .. } => {
+                self.pending_new.lock(&node).push((
+                    tag,
+                    ExtPendingNew { fid: newfid, expected_walks: Some(wname.len() as u16) },
+                ));
+            }
+            Msg::Topen { fid, .. } | Msg::Tcreate { fid, .. } => {
+                self.pending_fid.lock(&node).push((tag, fid));
+            }
+            Msg::Tclunk { fid } | Msg::Tremove { fid } => {
+                self.marks.lock(&node).remove(&fid);
+            }
+            _ => {}
+        }
+    }
+
+    fn take_pending_new(&self, tag: u16) -> Option<ExtPendingNew> {
+        let node = LockNode::new();
+        let mut guard = self.pending_new.lock(&node);
+        let pos = guard.iter().position(|(pending, _)| *pending == tag)?;
+        Some(guard.remove(pos).1)
+    }
+
+    fn take_pending_fid(&self, tag: u16) -> Option<u32> {
+        let node = LockNode::new();
+        let mut guard = self.pending_fid.lock(&node);
+        let pos = guard.iter().position(|(pending, _)| *pending == tag)?;
+        Some(guard.remove(pos).1)
+    }
+
+    fn record_reply(&self, typ: u8, tag: u16, body: &[u8], exts: &Exts) -> Result<()> {
+        let message = msg::decode_body(typ, body)?;
+        if matches!(message, Msg::Rerror { .. }) {
+            let _ = self.take_pending_new(tag);
+            let _ = self.take_pending_fid(tag);
+            return Ok(());
+        }
+        let new_fid = self
+            .take_pending_new(tag)
+            .filter(|entry| entry.succeeded(&message))
+            .map(|entry| entry.fid);
+        let pending_fid = self.take_pending_fid(tag);
+        let open_fid = if matches!(message, Msg::Ropen { .. } | Msg::Rcreate { .. }) {
+            pending_fid
+        } else {
+            None
+        };
+        let fid = new_fid.or(open_fid);
+        let qid = match &message {
+            Msg::Rwalk { wqid } => wqid.last().copied(),
+            Msg::Ropen { qid, .. } | Msg::Rcreate { qid, .. } => Some(*qid),
+            Msg::Rattach { qid } => Some(*qid),
+            _ => None,
+        };
+        if let Some(fid) = fid {
+            if let Some(qid) = qid {
+                self.volatility.note_fid(fid, qid.path);
+            }
+            if let Some(value) = exts.qid_volatility {
+                self.volatility.set_fid_class(fid, value.class, value.lease_gen);
+            }
+            if matches!(message, Msg::Ropen { .. } | Msg::Rcreate { .. }) {
+                let node = LockNode::new();
+                let mut marks = self.marks.lock(&node);
+                if let Some(prio) = exts.stream_prio {
+                    marks.insert(fid, prio & 0x3fff_ffff);
+                } else {
+                    marks.remove(&fid);
+                }
+            }
+        }
+        if let Msg::Rstream { stream_id, .. } = &message {
+            let node = LockNode::new();
+            let mut credits = self.credits.lock(&node);
+            if let Some(prio) = exts.stream_prio {
+                credits.insert(*stream_id, prio & 0x3fff_ffff);
+            } else {
+                credits.remove(stream_id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StreamCredit for LocalExtShared {
+    fn credit(&self, stream_id: u32) -> Option<u32> {
+        let node = LockNode::new();
+        self.credits.lock(&node).get(&stream_id).copied()
+    }
+
+    fn stream_marked(&self, fid: u32) -> bool {
+        let node = LockNode::new();
+        self.marks.lock(&node).contains_key(&fid)
+    }
+
+    fn stream_mark_credit(&self, fid: u32) -> Option<u32> {
+        let node = LockNode::new();
+        self.marks.lock(&node).get(&fid).copied()
+    }
+}
+
+struct LocalExtWriteIo {
+    raw: Box<dyn MntIo>,
+    shared: Arc<LocalExtShared>,
+}
+
+impl LocalExtWriteIo {
+    fn new(raw: Box<dyn MntIo>, shared: Arc<LocalExtShared>) -> LocalExtWriteIo {
+        LocalExtWriteIo { raw, shared }
+    }
+}
+
+impl MntIo for LocalExtWriteIo {
+    fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+        if buf.len() < 7 {
+            return Err("devmnt: malformed request frame");
+        }
+        let size = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        if size != buf.len() {
+            return Err("devmnt: request size disagrees with its frame");
+        }
+        let typ = buf[4];
+        let tag = u16::from_le_bytes([buf[5], buf[6]]);
+        let body = &buf[7..];
+        let mut handle = [0u8; 8];
+        if typ == wire::TSTREAM && body.len() >= 8 {
+            handle.copy_from_slice(&body[..8]);
+        }
+        let flags = if body.is_empty() {
+            0
+        } else {
+            wire::FrameFlags::HAS_PAYLOAD
+        };
+        let header = wire::Header {
+            size: (HEADER_LEN + body.len()) as u32,
+            typ,
+            tag,
+            flags,
+            fid_handle: handle,
+            seq: 0,
+            ext_mask: 0,
+            ext_len: 0,
+        };
+        let mut frame = Vec::with_capacity(header.size as usize);
+        let mut hdr = [0u8; HEADER_LEN];
+        header.encode(&mut hdr);
+        frame.extend_from_slice(&hdr);
+        frame.extend_from_slice(body);
+        let written = self.raw.write_msg(&frame)?;
+        if written as usize != frame.len() {
+            return Err("devmnt: short write on the 9P connection");
+        }
+        self.shared.record_request(typ, tag, body);
+        Ok(buf.len() as u64)
+    }
+
+    fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+        Err("devmnt: write half cannot read")
+    }
+
+    fn close_chan(&mut self) {
+        self.raw.close_chan();
+    }
+}
+
+struct LocalExtReadIo {
+    raw: Box<dyn MntIo>,
+    shared: Arc<LocalExtShared>,
+    pending: Vec<u8>,
+    at: usize,
+}
+
+impl LocalExtReadIo {
+    fn new(raw: Box<dyn MntIo>, shared: Arc<LocalExtShared>) -> LocalExtReadIo {
+        LocalExtReadIo { raw, shared, pending: Vec::new(), at: 0 }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = self.raw.read_deadline(&mut buf[got..], timeout_ms)? as usize;
+            if n == 0 {
+                return Ok(got);
+            }
+            got += n;
+        }
+        Ok(got)
+    }
+
+    fn fill_one(&mut self, timeout_ms: u64) -> Result<bool> {
+        let mut hdr = [0u8; HEADER_LEN];
+        let got = self.read_exact(&mut hdr, timeout_ms)?;
+        if got == 0 {
+            return Ok(false);
+        }
+        if got < HEADER_LEN {
+            return Err("devmnt: eof mid-header");
+        }
+        let header = wire::Header::decode(&hdr);
+        let size = header.size as usize;
+        if size < HEADER_LEN {
+            return Err("devmnt: runt extended reply");
+        }
+        let ext_len = header.ext_len as usize;
+        if ext_len % 8 != 0 {
+            return Err("devmnt: TLV area length is not a multiple of 8");
+        }
+        if (header.ext_mask == 0) != (ext_len == 0) {
+            return Err("devmnt: ExtMask disagrees with TLV length");
+        }
+        if size < HEADER_LEN.saturating_add(ext_len) {
+            return Err("devmnt: TLV area runs past the packet");
+        }
+        let rest_len = size - HEADER_LEN;
+        let mut rest = alloc::vec![0u8; rest_len];
+        let got_rest = self.read_exact(&mut rest, timeout_ms)?;
+        if got_rest != rest_len {
+            return Err("devmnt: eof mid-message");
+        }
+        let exts = chan_tlv::parse(header.ext_mask, &rest[..ext_len])?;
+        let body = &rest[ext_len..];
+        wire::FrameFlags::validate(header.flags)?;
+        if wire::opcode_name(header.typ).is_none() {
+            return Err("devmnt: unknown opcode");
+        }
+        if header.tag == 0 {
+            return Err("devmnt: tag 0 is not a valid correlation identifier");
+        }
+        if wire::FrameFlags::has_payload(header.flags) != !body.is_empty() {
+            return Err("devmnt: HAS_PAYLOAD disagrees with body length");
+        }
+        self.shared.record_reply(header.typ, header.tag, body, &exts)?;
+        let mut plain = Vec::with_capacity(7 + body.len());
+        plain.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
+        plain.push(header.typ);
+        plain.extend_from_slice(&header.tag.to_le_bytes());
+        plain.extend_from_slice(body);
+        self.pending = plain;
+        self.at = 0;
+        Ok(true)
+    }
+}
+
+impl MntIo for LocalExtReadIo {
+    fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+        Err("devmnt: read half cannot write")
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+        self.read_deadline(buf, 0)
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            if self.at >= self.pending.len() && !self.fill_one(timeout_ms)? {
+                break;
+            }
+            let take = (self.pending.len() - self.at).min(buf.len() - done);
+            if take > 0 {
+                buf[done..done + take].copy_from_slice(&self.pending[self.at..self.at + take]);
+                self.at += take;
+                done += take;
+            }
+        }
+        Ok(done as u64)
+    }
+
+    fn close_chan(&mut self) {
+        self.raw.close_chan();
+    }
+}
+
 /// One client-side stream's send state: the last granted window and the
 /// last committed byte offset.
 #[derive(Clone, Copy, Debug, Default)]
@@ -623,6 +945,14 @@ impl StreamSend {
 pub trait StreamCredit: Send + Sync {
     /// The last credit window the receiver advertised for `stream_id`.
     fn credit(&self, stream_id: u32) -> Option<u32>;
+    /// Whether the server marked `fid`'s open reply as stream-capable.
+    fn stream_marked(&self, _fid: u32) -> bool {
+        false
+    }
+    /// The initial stream credit the open reply advertised.
+    fn stream_mark_credit(&self, _fid: u32) -> Option<u32> {
+        None
+    }
 }
 
 /// The sealed adapter's handle/token view: the 8-byte server handle a fid
@@ -765,6 +1095,12 @@ pub struct Mnt {
     id: u32,
     /// Per-stream sender state, keyed by (fid, stream id).
     streams: Lock<BTreeMap<(u32, u32), StreamSend>>,
+    /// Whether this session negotiated an extended dialect.
+    extended: bool,
+    /// Lazy read/write stream ids for stream-marked fids.
+    auto_read_streams: Lock<BTreeMap<u32, u32>>,
+    auto_write_streams: Lock<BTreeMap<u32, u32>>,
+    next_stream_id: AtomicU32,
     /// The sealed adapter's credit records (None for a plain mount).
     stream_credit: Option<Arc<dyn StreamCredit>>,
     /// Egress lane queues and O(1) scheduler under one lock.
@@ -905,6 +1241,9 @@ pub enum Dialect {
     Plain,
     /// `9P2000.aead`: an agreed session is handed to the sealed engine.
     Aead,
+    /// `9P2000.aead-local`: the unsealed extended envelope over a local pipe;
+    /// a server answering plain `9P2000` falls back cleanly.
+    LocalExt,
 }
 
 /// Result of dialect negotiation.
@@ -914,6 +1253,8 @@ pub enum Negotiated {
     /// An agreed `9P2000.aead` session handed to the sealed engine with the
     /// two io halves, the negotiated msize and the exact handshake bytes.
     Aead(crate::chan::transport::Handoff),
+    /// A local extended session (or its plain fallback).
+    Extended(Mnt),
 }
 
 impl Mnt {
@@ -1417,8 +1758,38 @@ impl Mnt {
     pub fn negotiate(io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>, offer: u32) -> Result<Mnt> {
         match Self::negotiate_dialect(io_r, io_w, offer, Dialect::Plain)? {
             Negotiated::Plain(mnt) => Ok(mnt),
-            Negotiated::Aead(_) => Err("devmnt: a plain negotiation returned an aead session"),
+            Negotiated::Aead(_) | Negotiated::Extended(_) => {
+                Err("devmnt: a plain negotiation returned an extended session")
+            }
         }
+    }
+
+    /// Negotiate the local extended dialect with a classic plain fallback.
+    pub fn negotiate_local(
+        io_r: Box<dyn MntIo>,
+        io_w: Box<dyn MntIo>,
+        offer: u32,
+    ) -> Result<Mnt> {
+        match Self::negotiate_dialect(io_r, io_w, offer, Dialect::LocalExt)? {
+            Negotiated::Extended(mnt) | Negotiated::Plain(mnt) => Ok(mnt),
+            Negotiated::Aead(_) => Err("devmnt: local negotiation returned a sealed session"),
+        }
+    }
+
+    fn local_ext_session(
+        io_r: Box<dyn MntIo>,
+        io_w: Box<dyn MntIo>,
+        msize: u32,
+    ) -> Mnt {
+        let volatility = Arc::new(Volatility::new());
+        let shared = Arc::new(LocalExtShared::new(Arc::clone(&volatility)));
+        let io_r = MntIoBox(Box::new(LocalExtReadIo::new(io_r, Arc::clone(&shared))));
+        let io_w = MntIoBox(Box::new(LocalExtWriteIo::new(io_w, Arc::clone(&shared))));
+        let mut mnt = Self::plain_session(io_r, io_w, msize, VERSION_AEAD_LOCAL.to_vec());
+        mnt.extended = true;
+        mnt.volatility = Some(volatility);
+        mnt.stream_credit = Some(shared);
+        mnt
     }
 
     /// Build the negotiated plain session: the two io halves, the allocators,
@@ -1441,6 +1812,10 @@ impl Mnt {
                 id
             },
             streams: Lock::new("mnt-streams", BTreeMap::new()),
+            extended: false,
+            auto_read_streams: Lock::new("mnt-auto-read", BTreeMap::new()),
+            auto_write_streams: Lock::new("mnt-auto-write", BTreeMap::new()),
+            next_stream_id: AtomicU32::new(1),
             stream_credit: None,
             tx: Lock::new("mnt-tx", TxQueues::new()),
             volatility: None,
@@ -1559,6 +1934,7 @@ impl Mnt {
             msize,
             crate::chan::VERSION_AEAD.to_vec(),
         );
+        mnt.extended = true;
         mnt.rekey = rekey;
         mnt.stream_credit = stream_credit;
         mnt.volatility = volatility;
@@ -1628,6 +2004,7 @@ impl Mnt {
         let offered: &[u8] = match want {
             Dialect::Plain => VERSION9P,
             Dialect::Aead => crate::chan::VERSION_AEAD,
+            Dialect::LocalExt => VERSION_AEAD_LOCAL,
         };
         // The Mnt does not exist yet, so the version exchange runs directly on
         // the two halves: one synchronous write and one framed reply, exactly
@@ -1683,6 +2060,17 @@ impl Mnt {
                     tversion,
                     rversion,
                 }))
+            }
+            Dialect::LocalExt => {
+                if version == VERSION_AEAD_LOCAL {
+                    Ok(Negotiated::Extended(Self::local_ext_session(
+                        io_r.0, io_w.0, msize,
+                    )))
+                } else if version == VERSION9P {
+                    Ok(Negotiated::Plain(Self::plain_session(io_r, io_w, msize, version)))
+                } else {
+                    Err("devmnt: bad 9P version returned from server")
+                }
             }
         }
     }
@@ -1827,11 +2215,106 @@ impl Mnt {
         }
     }
 
+    fn stream_marked(&self, fid: u32) -> bool {
+        self.extended && self.stream_credit.as_ref().is_some_and(|credit| credit.stream_marked(fid))
+    }
+
+    fn alloc_stream_id(&self) -> u32 {
+        loop {
+            let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn auto_stream_id(&self, fid: u32, write: bool, flags: u16) -> Result<Option<u32>> {
+        if !self.stream_marked(fid) {
+            return Ok(None);
+        }
+        let map = if write { &self.auto_write_streams } else { &self.auto_read_streams };
+        {
+            let node = LockNode::new();
+            if let Some(id) = map.lock(&node).get(&fid).copied() {
+                return Ok(Some(id));
+            }
+        }
+        let id = self.alloc_stream_id();
+        match self.stream_open(fid, id, flags) {
+            Ok(_) => {
+                let node = LockNode::new();
+                map.lock(&node).insert(fid, id);
+                Ok(Some(id))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn finish_auto_streams(&self, fid: u32) {
+        let node = LockNode::new();
+        let read_id = self.auto_read_streams.lock(&node).remove(&fid);
+        let write_id = self.auto_write_streams.lock(&node).remove(&fid);
+        for id in read_id.into_iter().chain(write_id) {
+            let _ = self.stream_fin(fid, id);
+        }
+    }
+
+    /// Run a prefix-atomic `Tcompound` script and return its status and
+    /// decoded result frames.
+    pub fn compound(&self, ops: &[Msg]) -> Result<(u16, u16, Vec<Msg>)> {
+        if !self.extended {
+            return Err("devmnt: Tcompound on a plain mount");
+        }
+        if ops.is_empty() || ops.len() > 16 {
+            return Err("devmnt: invalid compound op count");
+        }
+        let tag = self.alloc_tag();
+        let mut op_stream = Vec::new();
+        for (index, op) in ops.iter().enumerate() {
+            let mut body = Vec::new();
+            msg::encode_body(op, &mut body)?;
+            let inner_tag = (index + 1) as u16;
+            op_stream.extend_from_slice(&tmsg(msg::opcode(op), inner_tag, &body));
+        }
+        let mut body = Vec::new();
+        msg::encode_body(
+            &Msg::Tcompound { num_ops: ops.len() as u16, op_stream },
+            &mut body,
+        )?;
+        let reply = self.rpc(&tmsg(TCOMPOUND, tag, &body), RCOMPOUND, tag)?;
+        let mut cur = RepCur::new(&reply[7..]);
+        let num_completed = cur.u16()?;
+        let status = cur.u16()?;
+        let result_stream = cur.bytes(cur.remaining())?.to_vec();
+        cur.done()?;
+        let mut results = Vec::new();
+        let mut rest = result_stream.as_slice();
+        while !rest.is_empty() {
+            if rest.len() < 7 {
+                return Err("devmnt: malformed compound result");
+            }
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            if size < 7 || size > rest.len() {
+                return Err("devmnt: malformed compound result");
+            }
+            let typ = rest[4];
+            let result = msg::decode_body(typ, &rest[7..size])?;
+            results.push(result);
+            rest = &rest[size..];
+        }
+        Ok((num_completed, status, results))
+    }
+
     /// One Tread RPC (donor mntrdwr's inner loop): the CHAN-level read
     /// clamps count to the era's per-RPC bound; the reply's count must
     /// exactly cover the message body (convM2S's exact-size check) and is
     /// clamped to the request (the donor's silent clamp).
     pub fn read(&self, fid: u32, off: u64, count: u32) -> Result<Vec<u8>> {
+        if count > 0 && self.stream_marked(fid) {
+            if let Some(id) = self.auto_stream_id(fid, false, msg::STREAM_OPEN_READ)? {
+                return self.stream_read(fid, id, off, count);
+            }
+        }
         if let Some(volatility) = &self.volatility {
             if let Some(data) = volatility.cached(fid, off, count) {
                 return Ok(data);
@@ -1886,6 +2369,11 @@ impl Mnt {
     /// by the caller to the era's per-RPC bound; the reply's count is
     /// clamped to the request (the donor's silent clamp).
     pub fn write(&self, fid: u32, off: u64, data: &[u8]) -> Result<u32> {
+        if !data.is_empty() && self.stream_marked(fid) {
+            if let Some(id) = self.auto_stream_id(fid, true, msg::STREAM_OPEN_WRITE)? {
+                return self.stream_write(fid, id, off, data);
+            }
+        }
         if self.sealed_transport.is_some() && data.len() > self.sealed_capacity(fid, TWRITE) as usize {
             return Err("devmnt: sealed write exceeds msize");
         }
@@ -2045,6 +2533,12 @@ impl Mnt {
         self.stream_control(fid, stream_id, crate::chan::msg::STREAM_FIN, 0, 0)?;
         let node = LockNode::new();
         self.streams.lock(&node).remove(&(fid, stream_id));
+        if self.auto_read_streams.lock(&node).get(&fid) == Some(&stream_id) {
+            self.auto_read_streams.lock(&node).remove(&fid);
+        }
+        if self.auto_write_streams.lock(&node).get(&fid) == Some(&stream_id) {
+            self.auto_write_streams.lock(&node).remove(&fid);
+        }
         Ok(())
     }
 
@@ -2149,6 +2643,23 @@ impl Mnt {
     /// stat(5) image WITH its own 2-byte prefix, whose value must be
     /// nstat-2 — the malformation check).
     pub fn stat(&self, fid: u32) -> Result<Vec<u8>> {
+        if self.extended {
+            if let Ok((completed, status, results)) = self.compound(&[Msg::Tstat { fid }]) {
+                if completed == 1 && status == 0 {
+                    if let Some(Msg::Rstat { stat: payload }) = results.into_iter().next() {
+                        if payload.len() < 2 {
+                            return Err("devmnt: malformed stat reply");
+                        }
+                        let nstat = payload.len();
+                        let inner = u16::from_le_bytes(payload[0..2].try_into().unwrap()) as usize;
+                        if inner != nstat - 2 {
+                            return Err("devmnt: malformed stat reply (bad inner prefix)");
+                        }
+                        return Ok(payload);
+                    }
+                }
+            }
+        }
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -2175,6 +2686,7 @@ impl Mnt {
     /// clunks the fid server-side whether or not the remove succeeds
     /// (remove(5)), so the caller must never Tclunk it afterwards.
     pub fn remove(&self, fid: u32) -> Result<()> {
+        self.finish_auto_streams(fid);
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -2202,6 +2714,7 @@ impl Mnt {
 
     /// Tclunk (donor mntclunk): release the fid server-side.
     pub fn clunk(&self, fid: u32) -> Result<()> {
+        self.finish_auto_streams(fid);
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -2294,7 +2807,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     // fd closes at init's closefds).
     let io_r = ChanIo { chan: chan.dup() };
     let io_w = ChanIo { chan: chan.dup() };
-    let mnt = Arc::new(Mnt::negotiate(Box::new(io_r), Box::new(io_w), offer)?);
+    let mnt = Arc::new(Mnt::negotiate_local(Box::new(io_r), Box::new(io_w), offer)?);
     if let Some(pipe) = &chan.pipe {
         crate::devpipe::set_shared_mnt_session(pipe, chan.qid.path, mnt.clone());
     }

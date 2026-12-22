@@ -1,47 +1,16 @@
-//! The serve loop — lib9p's `srv()` (sys/src/lib9p/srv.c) without its
-//! threads: one conversation, one message at a time, in safe Rust.
-//!
-//! [`serve`] reads a message from the connection, keeps the fids, and
-//! makes the checks the donor's `s*` functions make before it asks the
-//! [`Handler`] — the donor's `Srv`'s functions — and writes the reply.
-//! The words of a refusal are the donor's: `unknown fid`, `duplicate
-//! fid`, `9P protocol botch`, `is a directory`, `walk in non-directory`,
-//! `bad offset`, and the rest.  A synchronous server has no request
-//! pending to flush, so `Tflush` is answered at once.
-//!
-//! However the conversation ends, the loop hands every fid it still holds
-//! to [`Handler::clunked`] and calls [`Handler::ended`].  At end of file
-//! it returns `Ok(())`.  What the donor passes over in silence or dies
-//! of is an error here: a message that does not decode (the donor ends
-//! the session), a reply-type message arriving as a request and a reply
-//! that will not fit the negotiated msize (the donor kills its process:
-//! `respond` asserts, or aborts), a read or a write that fails.
-//!
-//! Four corners of the donor's are not carried:
-//!
-//! * A `Tflush` whose oldtag is its own tag: lib9p queues the flush on
-//!   itself and never answers it, and its tag is then `duplicate tag` to
-//!   every later request that carries it.  A synchronous server has
-//!   nothing outstanding, so the flush is answered here.
-//! * A walk from an authentication fid to a new one: lib9p copies the
-//!   fid's uid, which it never gave an authentication fid, and faults.
-//!   The uid is empty here, and the clone is answered.
-//! * A `Tread` under a negotiated msize under [`IO_HDR_SZ`]: the donor's
-//!   cut of the count compares against a negative number read as
-//!   unsigned, and cuts nothing — it gives its handler the whole count,
-//!   and aborts on any answer that does not fit.  The buffer here is what
-//!   an `Rread` could carry.
-//! * What a server must give.  [`Handler::attach`], [`Handler::walk1`],
-//!   [`Handler::read`] and [`Handler::write`] have no defaults, where
-//!   lib9p answers a server without them by its own words (`no
-//!   srv->read`) or not at all (`sysfatal`).
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
 
-use crate::fcall::{HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid, VERSION};
+use crate::ext::{decode_ext_msg, encode_ext_msg, HAS_PAYLOAD};
+use crate::fcall::{
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid,
+    STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ, STREAM_OPEN_WRITE,
+    VERSION, VERSION_EXTENDED, VolatilityClass,
+};
 use crate::frame::{read_message, write_message};
 use crate::stat::{DMDIR, Stat};
+use crate::tlv::{Exts, QidVolatility};
 
 /// A handler's answer: the value, or the words of the refusal — an
 /// `Rerror`'s `ename`.
@@ -62,6 +31,19 @@ pub const OCEXEC: u8 = 32;
 /// `ORCLOSE`.
 pub const ORCLOSE: u8 = 64;
 
+/// Maximum operations in one `Tcompound` script.
+pub const MAX_COMPOUND_OPS: usize = 16;
+/// `Rcompound.status` values.
+pub const COMPOUND_OK: u16 = 0;
+pub const COMPOUND_EINVAL: u16 = 22;
+pub const COMPOUND_ENOENT: u16 = 2;
+pub const COMPOUND_EIO: u16 = 5;
+/// The default stream credit ceiling when a handler grants none.
+pub const STREAM_DEFAULT_CREDIT: u32 = 256 * 1024;
+/// The BulkPage priority tier in `EXT_STREAM_PRIO`.
+pub const STREAM_TIER_BULK: u32 = 2;
+const BULK_BATCH_BYTES: usize = 8 * 4096;
+
 /// What a server is allowed to do with a fid: the donor's `A…` bits.
 const AREAD: u8 = 1;
 const AWRITE: u8 = 2;
@@ -75,9 +57,7 @@ pub struct Fid<A> {
     /// Where the fid is: the qid of its attach, its last walk, its open
     /// or its create.
     pub qid: Qid,
-    /// The open mode, or -1 for a fid not open.  This is the donor's
-    /// `char omode`: an open mode over 127 is kept as a negative number,
-    /// and 0xff is -1 again, a fid not open.
+    /// The open mode, or -1 for a fid not open.
     pub omode: i8,
     /// The user who attached the fid.
     pub uid: Vec<u8>,
@@ -106,6 +86,83 @@ impl<A> Fid<A> {
     }
 }
 
+const CALLBACK_TAG_FIRST: u16 = 0x8000;
+const CALLBACK_TAG_LAST: u16 = 0xFFFE;
+
+struct CallbackState {
+    next_tag: u16,
+    pending: VecDeque<Msg>,
+}
+
+/// A server-pushed `Tlease_revoke` queue.  A handler keeps one clone and
+/// pushes callbacks; `serve` (or [`Server::drain_callbacks`]) drains it
+/// and writes the frames under callback tags `0x8000..=0xFFFE`.
+#[derive(Clone)]
+pub struct CallbackQueue {
+    inner: Arc<Mutex<CallbackState>>,
+}
+
+impl Default for CallbackQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallbackQueue {
+    pub fn new() -> CallbackQueue {
+        CallbackQueue {
+            inner: Arc::new(Mutex::new(CallbackState {
+                next_tag: CALLBACK_TAG_FIRST,
+                pending: VecDeque::new(),
+            })),
+        }
+    }
+
+    pub fn push_lease_revoke(
+        &self,
+        qid_path: u64,
+        lease_gen: u64,
+        target_mode: u8,
+        ranges: &[(u32, u32)],
+    ) -> u16 {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = state.next_tag;
+        state.next_tag = if tag >= CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
+        let mut block_ranges = Vec::with_capacity(ranges.len() * 8);
+        for (start, end) in ranges {
+            block_ranges.extend_from_slice(&start.to_le_bytes());
+            block_ranges.extend_from_slice(&end.to_le_bytes());
+        }
+        state.pending.push_back(Msg::TleaseRevoke {
+            tag,
+            qid_path,
+            lease_gen,
+            target_mode,
+            num_blocks: ranges.len() as u32,
+            block_ranges,
+        });
+        tag
+    }
+
+    /// Invalidate every block of one qid.
+    pub fn push_whole_file_revoke(&self, qid_path: u64, lease_gen: u64, target_mode: u8) -> u16 {
+        self.push_lease_revoke(qid_path, lease_gen, target_mode, &[(0, u32::MAX)])
+    }
+
+    pub fn push(&self, msg: Msg) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back(msg);
+    }
+
+    pub fn drain(&self) -> Vec<Msg> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.drain(..).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+    }
+}
+
 /// A 9P server: the donor's `Srv`'s functions, one a method.  Each is
 /// called after the loop's own checks, with the fid as the loop keeps
 /// it; each answers the reply's fields or the words of a refusal.
@@ -120,18 +177,14 @@ pub trait Handler {
     }
 
     /// `Tauth` for `uname` at `aname`: the new fid's, to keep something
-    /// in, and the qid of the authentication file.  The default is the
-    /// donor's answer of a server with no `auth`: `<name>:
-    /// authentication not required`.
+    /// in, and the qid of the authentication file.
     fn auth(&mut self, fid: &mut Fid<Self::Aux>, uname: &[u8], aname: &[u8]) -> Result<Qid> {
         let _ = (fid, uname, aname);
         Err(format!("{}: authentication not required", self.name()))
     }
 
     /// `Tattach`: where the fid begins.  The qid answered is the
-    /// reply's and becomes the fid's.  (The donor's loop leaves the fid's
-    /// qid alone for a server without a file tree — the server's `attach`
-    /// sets both itself.)
+    /// reply's and becomes the fid's.
     fn attach(&mut self, fid: &mut Fid<Self::Aux>, uname: &[u8], aname: &[u8]) -> Result<Qid>;
 
     /// A walk to a new fid: the handler's copy of what it kept for the
@@ -145,15 +198,13 @@ pub trait Handler {
     /// becomes its.  A refusal leaves it where it was.
     fn walk1(&mut self, fid: &mut Fid<Self::Aux>, name: &[u8]) -> Result<Qid>;
 
-    /// `Topen`: the qid answered and the iounit.  The default is the
-    /// donor's server with no `open`: the fid's qid and no iounit.
+    /// `Topen`: the qid answered and the iounit.
     fn open(&mut self, fid: &mut Fid<Self::Aux>, mode: u8) -> Result<(Qid, u32)> {
         let _ = mode;
         Ok((fid.qid, 0))
     }
 
-    /// `Tcreate`: the new file's qid and the iounit.  The default is the
-    /// donor's `create prohibited`.
+    /// `Tcreate`: the new file's qid and the iounit.
     fn create(
         &mut self,
         fid: &mut Fid<Self::Aux>,
@@ -172,53 +223,151 @@ pub trait Handler {
     /// `Twrite`: take `data` at `offset`, and say how much.
     fn write(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, data: &[u8]) -> Result<u32>;
 
-    /// `Tremove`.  The fid is already gone from the loop's table.  The
-    /// default is the donor's `remove prohibited`.
+    /// `Tremove`.  The fid is already gone from the loop's table.
     fn remove(&mut self, fid: &mut Fid<Self::Aux>) -> Result<()> {
         let _ = fid;
         Err("remove prohibited".into())
     }
 
-    /// `Tstat`: the record.  The default is the donor's `stat prohibited`.
+    /// `Tstat`: the record.
     fn stat(&mut self, fid: &Fid<Self::Aux>) -> Result<Stat> {
         let _ = fid;
         Err("stat prohibited".into())
     }
 
-    /// Whether the server takes [`Handler::wstat`] — the donor's
-    /// `srv->wstat != nil`.  It is not, by default: a `Twstat` is then
-    /// refused `wstat prohibited` before its record is read, as the
-    /// donor's is.
+    /// Whether the server takes [`Handler::wstat`].
     fn has_wstat(&self) -> bool {
         false
     }
 
     /// `Twstat`: `stat` is the record read, its "don't touch" values as
-    /// they came, and whole by the donor's rules — it is called only when
-    /// [`Handler::has_wstat`] says so.
+    /// they came, and whole by the donor's rules.
     fn wstat(&mut self, fid: &mut Fid<Self::Aux>, stat: &Stat) -> Result<()> {
         let _ = (fid, stat);
         Err("wstat prohibited".into())
     }
 
     /// A fid went — clunked, removed, refused at its attach or its walk,
-    /// or left when the conversation ended.  Every fid the loop made is
-    /// handed over exactly once.
+    /// or left when the conversation ended.
     fn clunked(&mut self, fid: Fid<Self::Aux>) {
         let _ = fid;
     }
 
     /// The conversation ended: end of file on the connection.
     fn ended(&mut self) {}
+
+    /// The volatility class for a fid.  The default is the conservative
+    /// `Volatile`: never cache unless the server says otherwise.
+    fn volatility(&self, _fid: &Fid<Self::Aux>) -> VolatilityClass {
+        VolatilityClass::Volatile
+    }
+
+    /// Whether `Tstream`/`Rstream` traffic is accepted for this fid.  A
+    /// marked fid's `Ropen`/`Rcreate` carries `EXT_STREAM_PRIO`.
+    fn stream_marked(&self, _fid: &Fid<Self::Aux>) -> bool {
+        false
+    }
+
+    /// Open a stream on an open fid; returns the initial byte-credit window.
+    fn stream_open(
+        &mut self,
+        _fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        _flags: u16,
+        _offset: u64,
+    ) -> Result<u32> {
+        Ok(0)
+    }
+
+    /// Read one stream chunk at `offset` (at most `count` bytes).
+    fn stream_read(
+        &mut self,
+        fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        offset: u64,
+        count: u32,
+        _deadline_ns: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; count as usize];
+        let offset = i64::try_from(offset).map_err(|_| "bad offset".to_string())?;
+        let n = self.read(fid, offset, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Write one stream chunk at `offset`; returns the accepted byte count.
+    fn stream_write(
+        &mut self,
+        fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        offset: u64,
+        data: &[u8],
+        _deadline_ns: Option<u64>,
+    ) -> Result<u32> {
+        let offset = i64::try_from(offset).map_err(|_| "bad offset".to_string())?;
+        self.write(fid, offset, data)
+    }
+
+    /// Replenish or query a stream's credit window; returns the new window.
+    fn stream_credit(
+        &mut self,
+        _fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        count: u32,
+    ) -> Result<u32> {
+        Ok(count)
+    }
+
+    /// Finish one stream.
+    fn stream_fin(&mut self, _fid: &mut Fid<Self::Aux>, _stream_id: u32) -> Result<()> {
+        Ok(())
+    }
+
+    /// The handler's server callback queue, when it pushes lease revokes.
+    fn callback_queue(&self) -> Option<CallbackQueue> {
+        None
+    }
+
+    /// The client acknowledged a `Tlease_revoke`.
+    fn lease_acked(&mut self, _qid_path: u64, _lease_gen: u64, _client_status: u8) {}
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreamRuntime {
+    fid: u32,
+    qid_path: u64,
+    readable: bool,
+    writable: bool,
+    ceiling: u32,
+    credit: u32,
+    committed: u64,
+}
+
+fn lease_gen_value(map: &mut BTreeMap<u64, u64>, qid_path: u64, class: VolatilityClass) -> u64 {
+    if class == VolatilityClass::Leased {
+        *map.entry(qid_path).or_insert(1)
+    } else {
+        0
+    }
+}
+
+fn stream_mark_exts<H: Handler>(msize: usize, handler: &H, fid: &Fid<H::Aux>, exts: &mut Exts) {
+    if handler.stream_marked(fid) {
+        let credit = (msize as u32).min(0x3fff_ffff).max(1);
+        exts.stream_prio = Some((STREAM_TIER_BULK << 30) | credit);
+    }
 }
 
 /// A synchronous server's state across messages: the fid table and the
-/// negotiated msize, without the socket loop.  [`serve`] is this state
-/// plus [`read_message`]/[`write_message`]; a VirtIO-9P backend that
-/// carries one message per descriptor chain uses [`Server::handle`].
+/// negotiated msize, without the socket loop.
 pub struct Server<H: Handler> {
     msize: usize,
     fids: BTreeMap<u32, Fid<H::Aux>>,
+    extended: bool,
+    streams: BTreeMap<u32, StreamRuntime>,
+    lease_gens: BTreeMap<u64, u64>,
+    callbacks: VecDeque<Msg>,
+    next_cb_tag: u16,
 }
 
 impl<H: Handler> Default for Server<H> {
@@ -230,11 +379,24 @@ impl<H: Handler> Default for Server<H> {
 impl<H: Handler> Server<H> {
     /// A fresh server: lib9p's default 16 KiB plus a head's room.
     pub fn new() -> Self {
-        Self { msize: 16 * 1024 + IO_HDR_SZ, fids: BTreeMap::new() }
+        Server {
+            msize: 16 * 1024 + IO_HDR_SZ,
+            fids: BTreeMap::new(),
+            extended: false,
+            streams: BTreeMap::new(),
+            lease_gens: BTreeMap::new(),
+            callbacks: VecDeque::new(),
+            next_cb_tag: CALLBACK_TAG_FIRST,
+        }
     }
 
     pub fn msize(&self) -> usize {
         self.msize
+    }
+
+    /// Whether the extended dialect was negotiated on this session.
+    pub fn is_extended(&self) -> bool {
+        self.extended
     }
 
     /// Answer one request.  A reply type handed in as a request is
@@ -243,16 +405,743 @@ impl<H: Handler> Server<H> {
         if !message.kind().is_request() {
             return Msg::Rerror { tag: message.tag(), ename: b"a reply is not a request".to_vec() };
         }
-        step(&mut self.msize, &mut self.fids, handler, message)
+        self.handle_extended(message, handler).0
+    }
+
+    /// Answer one request and return the reply's extension TLVs.
+    pub fn handle_extended(&mut self, message: Msg, handler: &mut H) -> (Msg, Exts) {
+        if !message.kind().is_request() {
+            return (
+                Msg::Rerror { tag: message.tag(), ename: b"a reply is not a request".to_vec() },
+                Exts::default(),
+            );
+        }
+        self.step_ext(handler, message, &Exts::default())
+    }
+
+    /// Drain queued lease-revoke callbacks from the server and handler.
+    pub fn drain_callbacks(&mut self, handler: &mut H) -> Vec<Msg> {
+        let mut out: Vec<Msg> = self.callbacks.drain(..).collect();
+        if let Some(queue) = handler.callback_queue() {
+            out.extend(queue.drain());
+        }
+        out
     }
 
     /// Clunk every fid still open and tell the handler the conversation
     /// ended.
     pub fn close(&mut self, handler: &mut H) {
+        self.streams.clear();
         for (_, fid) in std::mem::take(&mut self.fids) {
             handler.clunked(fid);
         }
         handler.ended();
+    }
+
+    fn next_callback_tag(&mut self) -> u16 {
+        let tag = self.next_cb_tag;
+        self.next_cb_tag = if tag >= CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
+        tag
+    }
+
+    fn enqueue_revoke(&mut self, qid_path: u64, target_mode: u8) {
+        let lease_gen = {
+            let entry = self.lease_gens.entry(qid_path).or_insert(1);
+            *entry = entry.wrapping_add(1);
+            if *entry == 0 {
+                *entry = 2;
+            }
+            *entry
+        };
+        let tag = self.next_callback_tag();
+        let mut block_ranges = Vec::with_capacity(8);
+        block_ranges.extend_from_slice(&0u32.to_le_bytes());
+        block_ranges.extend_from_slice(&u32::MAX.to_le_bytes());
+        self.callbacks.push_back(Msg::TleaseRevoke {
+            tag,
+            qid_path,
+            lease_gen,
+            target_mode,
+            num_blocks: 1,
+            block_ranges,
+        });
+    }
+
+    fn volatility_exts(&mut self, handler: &H, fid: &Fid<H::Aux>, granted_mode: u8) -> Exts {
+        let class = handler.volatility(fid);
+        let lease_gen = lease_gen_value(&mut self.lease_gens, fid.qid.path, class);
+        Exts {
+            qid_volatility: Some(QidVolatility::new(class, lease_gen, granted_mode)),
+            ..Exts::default()
+        }
+    }
+
+    fn clunk_current(&mut self, handler: &mut H) {
+        if let Some(fid) = self.fids.remove(&FID_CURRENT) {
+            handler.clunked(fid);
+        }
+    }
+
+    fn step_ext(&mut self, handler: &mut H, message: Msg, request_exts: &Exts) -> (Msg, Exts) {
+        let tag = message.tag();
+        let refusal = |ename: &str| (Msg::Rerror { tag, ename: ename.as_bytes().to_vec() }, Exts::default());
+        if !self.extended
+            && matches!(
+                message,
+                Msg::Tcompound { .. } | Msg::Tstream { .. } | Msg::TleaseRevoke { .. }
+            )
+        {
+            return refusal("bad fcall type");
+        }
+        let revoke = match &message {
+            Msg::Twrite { fid, .. }
+            | Msg::Twstat { fid, .. }
+            | Msg::Tremove { fid, .. }
+            | Msg::Tcreate { fid, .. } => self.fids.get(fid).and_then(|f| {
+                (handler.volatility(f) == VolatilityClass::Leased).then_some((f.qid.path, 2u8))
+            }),
+            Msg::Topen { fid, mode, .. } if mode & OTRUNC != 0 => self.fids.get(fid).and_then(|f| {
+                (handler.volatility(f) == VolatilityClass::Leased).then_some((f.qid.path, 2u8))
+            }),
+            _ => None,
+        };
+        let mut reply_exts = Exts::default();
+        if request_exts.obinary {
+            reply_exts.obinary = true;
+        }
+        let reply = match message {
+            Msg::Tversion { msize: asked, version, .. } => {
+                if version == VERSION_EXTENDED {
+                    self.extended = true;
+                    self.msize = asked as usize;
+                    Msg::Rversion { tag, msize: asked, version: VERSION_EXTENDED.to_vec() }
+                } else if version.starts_with(b"9P") {
+                    self.extended = false;
+                    self.msize = asked as usize;
+                    Msg::Rversion { tag, msize: asked, version: VERSION.to_vec() }
+                } else {
+                    self.extended = false;
+                    self.msize = 0;
+                    Msg::Rversion { tag, msize: 0, version: b"unknown".to_vec() }
+                }
+            }
+            Msg::Tauth { afid, uname, aname, .. } => {
+                if self.fids.contains_key(&afid) {
+                    return refusal("duplicate fid");
+                }
+                let mut fid = Fid::new(afid);
+                match handler.auth(&mut fid, &uname, &aname) {
+                    Ok(aqid) => {
+                        self.fids.insert(afid, fid);
+                        Msg::Rauth { tag, aqid }
+                    }
+                    Err(words) => {
+                        handler.clunked(fid);
+                        return refusal(&words);
+                    }
+                }
+            }
+            Msg::Tattach { fid: number, afid, uname, aname, .. } => {
+                if self.fids.contains_key(&number) {
+                    return refusal("duplicate fid");
+                }
+                let mut fid = Fid::new(number);
+                fid.uid = uname.clone();
+                if afid != NOFID && afid != number && !self.fids.contains_key(&afid) {
+                    handler.clunked(fid);
+                    return refusal("unknown fid");
+                }
+                match handler.attach(&mut fid, &uname, &aname) {
+                    Ok(qid) => {
+                        fid.qid = qid;
+                        let exts = self.volatility_exts(handler, &fid, 0);
+                        stream_mark_exts(self.msize, handler, &fid, &mut reply_exts);
+                        self.fids.insert(number, fid);
+                        reply_exts.qid_volatility = exts.qid_volatility;
+                        Msg::Rattach { tag, qid }
+                    }
+                    Err(words) => {
+                        handler.clunked(fid);
+                        return refusal(&words);
+                    }
+                }
+            }
+            Msg::Tflush { .. } => Msg::Rflush { tag },
+            Msg::Twalk { fid: from, newfid: to, wname, .. } => {
+                let Some(old) = self.fids.get(&from) else {
+                    return refusal("unknown fid");
+                };
+                let (old_qid, old_omode) = (old.qid, old.omode);
+                if old_omode != -1 {
+                    return refusal("cannot clone open fid");
+                }
+                if !wname.is_empty() && !old_qid.is_dir() {
+                    return refusal("walk in non-directory");
+                }
+                let mut new = if from == to {
+                    self.fids.remove(&from).unwrap_or_else(|| Fid::new(to))
+                } else {
+                    if self.fids.contains_key(&to) {
+                        return refusal("duplicate fid");
+                    }
+                    let old = self.fids.get(&from).unwrap();
+                    let mut new = Fid::new(to);
+                    new.qid = old.qid;
+                    new.uid = old.uid.clone();
+                    if let Err(words) = handler.clone(old, &mut new) {
+                        handler.clunked(new);
+                        return refusal(&words);
+                    }
+                    new
+                };
+                let mut wqid = Vec::with_capacity(wname.len());
+                let mut failure = None;
+                if from == to && wname.len() > 1 {
+                    failure = Some("lib9p: unused documented feature not implemented".to_string());
+                } else {
+                    for name in &wname {
+                        match handler.walk1(&mut new, name) {
+                            Ok(qid) => new.qid = qid,
+                            Err(words) => {
+                                failure = Some(words);
+                                break;
+                            }
+                        }
+                        wqid.push(new.qid);
+                    }
+                }
+                let walked = wqid.len();
+                match (failure, walked) {
+                    (None, _) => {
+                        new.qid = if wqid.is_empty() { old_qid } else { wqid[walked - 1] };
+                        let exts = self.volatility_exts(handler, &new, 0);
+                        stream_mark_exts(self.msize, handler, &new, &mut reply_exts);
+                        self.fids.insert(to, new);
+                        reply_exts.qid_volatility = exts.qid_volatility;
+                        Msg::Rwalk { tag, wqid }
+                    }
+                    (Some(_), n) if n > 0 => {
+                        if from == to {
+                            self.fids.insert(to, new);
+                        } else {
+                            handler.clunked(new);
+                        }
+                        Msg::Rwalk { tag, wqid }
+                    }
+                    (Some(words), _) => {
+                        if from == to {
+                            self.fids.insert(to, new);
+                        } else {
+                            handler.clunked(new);
+                        }
+                        return refusal(&words);
+                    }
+                }
+            }
+            Msg::Topen { fid: number, mode, .. } => {
+                let Some(fid) = self.fids.get_mut(&number) else {
+                    return refusal("unknown fid");
+                };
+                if fid.omode != -1 {
+                    return refusal("9P protocol botch");
+                }
+                if fid.qid.is_dir() && mode & !ORCLOSE != OREAD {
+                    return refusal("is a directory");
+                }
+                let access = match mode & 3 {
+                    OREAD => AREAD,
+                    OWRITE => AWRITE,
+                    ORDWR => AREAD | AWRITE,
+                    _ => AEXEC,
+                } | if mode & OTRUNC != 0 { AWRITE } else { 0 };
+                if fid.qid.is_dir() && access != AREAD {
+                    return refusal("permission denied");
+                }
+                match handler.open(fid, mode) {
+                    Ok((qid, iounit)) => {
+                        fid.omode = mode as i8;
+                        fid.qid = qid;
+                        if qid.is_dir() {
+                            fid.diroffset = 0;
+                        }
+                        let granted = match mode & 3 {
+                            OREAD => 1,
+                            OWRITE | ORDWR => 2,
+                            _ => 0,
+                        };
+                        let class = handler.volatility(fid);
+                        let lease_path = fid.qid.path;
+                        stream_mark_exts(self.msize, handler, fid, &mut reply_exts);
+                        let lease_gen = lease_gen_value(&mut self.lease_gens, lease_path, class);
+                        reply_exts.qid_volatility = Some(QidVolatility::new(class, lease_gen, granted));
+                        Msg::Ropen { tag, qid, iounit }
+                    }
+                    Err(words) => return refusal(&words),
+                }
+            }
+            Msg::Tcreate { fid: number, name, perm, mode, .. } => {
+                let Some(fid) = self.fids.get_mut(&number) else {
+                    return refusal("unknown fid");
+                };
+                if fid.omode != -1 {
+                    return refusal("9P protocol botch");
+                }
+                if !fid.qid.is_dir() {
+                    return refusal("create in non-directory");
+                }
+                match handler.create(fid, &name, perm, mode) {
+                    Ok((qid, iounit)) => {
+                        fid.omode = mode as i8;
+                        fid.qid = qid;
+                        if qid.is_dir() {
+                            fid.diroffset = 0;
+                        }
+                        let granted = match mode & 3 {
+                            OREAD => 1,
+                            OWRITE | ORDWR => 2,
+                            _ => 0,
+                        };
+                        let class = handler.volatility(fid);
+                        let lease_path = fid.qid.path;
+                        stream_mark_exts(self.msize, handler, fid, &mut reply_exts);
+                        let lease_gen = lease_gen_value(&mut self.lease_gens, lease_path, class);
+                        reply_exts.qid_volatility = Some(QidVolatility::new(class, lease_gen, granted));
+                        Msg::Rcreate { tag, qid, iounit }
+                    }
+                    Err(words) => return refusal(&words),
+                }
+            }
+            Msg::Tread { fid: number, offset, count, .. } => {
+                let Some(fid) = self.fids.get_mut(&number) else {
+                    return refusal("unknown fid");
+                };
+                if i32::try_from(count).is_err() {
+                    return refusal("9P protocol botch");
+                }
+                if offset < 0 || (fid.qid.is_dir() && offset != 0 && offset != fid.diroffset) {
+                    return refusal("bad offset");
+                }
+                let hdr = if self.extended { EXT_IO_HDR_SZ } else { IO_HDR_SZ };
+                let room = match self.msize.checked_sub(hdr) {
+                    Some(room) => (count as usize).min(room),
+                    None => (count as usize).min(self.msize.saturating_sub(
+                        if self.extended { EXT_HEADER_LEN + 4 } else { HEADER_LEN + 4 },
+                    )),
+                };
+                if !matches!(fid.access(), OREAD | ORDWR | OEXEC) {
+                    return refusal("9P protocol botch");
+                }
+                let mut buf = vec![0u8; room];
+                match handler.read(fid, offset, &mut buf) {
+                    Ok(n) if n <= room => {
+                        let is_dir = fid.qid.is_dir();
+                        if is_dir {
+                            fid.diroffset = offset.saturating_add(n as i64);
+                        }
+                        buf.truncate(n);
+                        Msg::Rread { tag, data: buf }
+                    }
+                    Ok(_) => return refusal("read answered more than its buffer holds"),
+                    Err(words) => return refusal(&words),
+                }
+            }
+            Msg::Twrite { fid: number, offset, data, .. } => {
+                let Some(fid) = self.fids.get_mut(&number) else {
+                    return refusal("unknown fid");
+                };
+                if i32::try_from(data.len()).is_err() || offset < 0 {
+                    return refusal("9P protocol botch");
+                }
+                let hdr = if self.extended { EXT_IO_HDR_SZ } else { IO_HDR_SZ };
+                let room = data.len().min(self.msize.saturating_sub(hdr));
+                if !matches!(fid.access(), OWRITE | ORDWR) {
+                    let words = format!("write on fid with open mode 0x{}x", fid.omode as i32 as u32);
+                    return (Msg::Rerror { tag, ename: words.into_bytes() }, Exts::default());
+                }
+                match handler.write(fid, offset, &data[..room]) {
+                    Ok(count) => Msg::Rwrite { tag, count },
+                    Err(words) => return refusal(&words),
+                }
+            }
+            Msg::Tclunk { fid: number, .. } => match self.fids.remove(&number) {
+                Some(fid) => {
+                    handler.clunked(fid);
+                    Msg::Rclunk { tag }
+                }
+                None => return refusal("unknown fid"),
+            },
+            Msg::Tremove { fid: number, .. } => match self.fids.remove(&number) {
+                None => return refusal("unknown fid"),
+                Some(mut fid) => {
+                    let reply = match handler.remove(&mut fid) {
+                        Ok(()) => Msg::Rremove { tag },
+                        Err(words) => Msg::Rerror { tag, ename: words.into_bytes() },
+                    };
+                    handler.clunked(fid);
+                    if matches!(reply, Msg::Rerror { .. }) {
+                        return (reply, Exts::default());
+                    }
+                    reply
+                }
+            },
+            Msg::Tstat { fid: number, .. } => {
+                let Some(fid) = self.fids.get(&number) else {
+                    return refusal("unknown fid");
+                };
+                match handler.stat(fid) {
+                    Ok(stat) => match stat.to_vec() {
+                        Some(bytes) => Msg::Rstat { tag, stat: bytes },
+                        None => return refusal("convD2M fails"),
+                    },
+                    Err(words) => return refusal(&words),
+                }
+            }
+            Msg::Twstat { fid: number, stat, .. } => {
+                let Some(fid) = self.fids.get_mut(&number) else {
+                    return refusal("unknown fid");
+                };
+                if !H::has_wstat(handler) {
+                    return refusal("wstat prohibited");
+                }
+                let record = if stat.is_empty() {
+                    Stat::default()
+                } else {
+                    let Some((record, took)) = Stat::decode(&stat) else {
+                        return refusal("bad directory in wstat");
+                    };
+                    if took != stat.len() {
+                        return refusal("bad directory in wstat");
+                    }
+                    record
+                };
+                if record.r#type != 0xffff {
+                    return refusal("wstat -- attempt to change type");
+                }
+                if record.dev != 0xffff_ffff {
+                    return refusal("wstat -- attempt to change dev");
+                }
+                if record.qid.r#type != 0xff
+                    || record.qid.vers != 0xffff_ffff
+                    || record.qid.path != u64::MAX
+                {
+                    return refusal("wstat -- attempt to change qid");
+                }
+                if record.muid.first().is_some_and(|&b| b != 0) {
+                    return refusal("wstat -- attempt to change muid");
+                }
+                if record.mode != 0xffff_ffff
+                    && (record.mode & DMDIR) >> 24 != u32::from(fid.qid.r#type & Qid::QTDIR)
+                {
+                    return refusal("wstat -- attempt to change DMDIR bit");
+                }
+                match handler.wstat(fid, &record) {
+                    Ok(()) => Msg::Rwstat { tag },
+                    Err(words) => return refusal(&words),
+                }
+            }
+            Msg::Tcompound { num_ops, op_stream, .. } => {
+                let (num_completed, status, result_stream) =
+                    self.handle_compound(num_ops, &op_stream, handler);
+                Msg::Rcompound { tag, num_completed, status, result_stream }
+            }
+            Msg::Tstream { .. } => {
+                let (reply, exts) = self.handle_stream(message, request_exts, handler);
+                if !matches!(reply, Msg::Rerror { .. }) {
+                    let _ = revoke;
+                }
+                return (reply, exts);
+            }
+            Msg::TleaseRevoke { .. } | Msg::RleaseAck { .. } => return refusal("bad fcall type"),
+            _ => unreachable!("a reply is not a request"),
+        };
+        if !matches!(reply, Msg::Rerror { .. })
+            && let Some((path, mode)) = revoke
+        {
+            self.enqueue_revoke(path, mode);
+        }
+        (reply, reply_exts)
+    }
+
+    fn handle_compound(
+        &mut self,
+        num_ops: u16,
+        op_stream: &[u8],
+        handler: &mut H,
+    ) -> (u16, u16, Vec<u8>) {
+        if num_ops as usize > MAX_COMPOUND_OPS {
+            return (0, COMPOUND_EINVAL, Vec::new());
+        }
+        let mut ops = Vec::new();
+        let mut rest = op_stream;
+        while !rest.is_empty() {
+            if rest.len() < 7 {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            if size < 7 || size > rest.len() {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            let Some((message, took)) = Msg::decode(&rest[..size]) else {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            };
+            if took != size || !message.kind().is_request() {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            ops.push(message);
+            rest = &rest[size..];
+        }
+        if ops.len() != num_ops as usize {
+            return (0, COMPOUND_EINVAL, Vec::new());
+        }
+        let mut seen_mutator = false;
+        let mut trailing = false;
+        for message in &ops {
+            let is_prefix = matches!(message, Msg::Twalk { .. } | Msg::Tstat { .. });
+            let is_mutator = matches!(
+                message,
+                Msg::Topen { .. }
+                    | Msg::Tcreate { .. }
+                    | Msg::Twrite { .. }
+                    | Msg::Tremove { .. }
+                    | Msg::Twstat { .. }
+            );
+            let is_trailing = matches!(
+                message,
+                Msg::Tread { fid, .. } | Msg::Tclunk { fid, .. } if *fid == FID_CURRENT
+            );
+            if !is_prefix && !is_mutator && !is_trailing {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            if is_trailing {
+                trailing = true;
+                continue;
+            }
+            if trailing {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            if is_mutator {
+                if seen_mutator {
+                    return (0, COMPOUND_EINVAL, Vec::new());
+                }
+                seen_mutator = true;
+            } else if seen_mutator {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+        }
+        if let Some(fid) = self.fids.remove(&FID_CURRENT) {
+            handler.clunked(fid);
+        }
+        let mut results = Vec::new();
+        let mut completed = 0u16;
+        for message in ops {
+            let (reply, _) = self.step_ext(handler, message, &Exts::default());
+            if matches!(reply, Msg::Rerror { .. }) {
+                let status = match &reply {
+                    Msg::Rerror { ename, .. } => match ename.as_slice() {
+                        b"file does not exist"
+                        | b"file not found"
+                        | b"unknown fid"
+                        | b"no such file"
+                        | b"bad fid" => COMPOUND_ENOENT,
+                        _ => COMPOUND_EIO,
+                    },
+                    _ => COMPOUND_EIO,
+                };
+                self.clunk_current(handler);
+                return (completed, status, results);
+            }
+            let Some(frame) = reply.to_vec() else {
+                self.clunk_current(handler);
+                return (completed, COMPOUND_EIO, results);
+            };
+            results.extend_from_slice(&frame);
+            completed += 1;
+        }
+        (completed, COMPOUND_OK, results)
+    }
+
+    fn handle_stream(
+        &mut self,
+        message: Msg,
+        request_exts: &Exts,
+        handler: &mut H,
+    ) -> (Msg, Exts) {
+        let Msg::Tstream { tag, fid_handle, stream_id, flags, offset, count, data, .. } = message
+        else {
+            return (
+                Msg::Rerror { tag: 0, ename: b"not a Tstream".to_vec() },
+                Exts::default(),
+            );
+        };
+        let refusal = |ename: &str| {
+            (Msg::Rerror { tag, ename: ename.as_bytes().to_vec() }, Exts::default())
+        };
+        let handle = u64::from_le_bytes(fid_handle);
+        let Ok(fid_num) = u32::try_from(handle) else {
+            return refusal("bad stream handle");
+        };
+        let open = flags & (STREAM_OPEN_READ | STREAM_OPEN_WRITE);
+        let batch = self
+            .msize
+            .saturating_sub(EXT_IO_HDR_SZ + 16)
+            .min(BULK_BATCH_BYTES)
+            .max(1) as u32;
+        if open != 0 && flags & (STREAM_DATA | STREAM_CREDIT) == 0 {
+            let Some(fid) = self.fids.get_mut(&fid_num) else {
+                return refusal("unknown fid");
+            };
+            let class = handler.volatility(fid);
+            let qid_path = fid.qid.path;
+            let credit = match handler.stream_open(fid, stream_id, flags, offset) {
+                Ok(0) => self.msize.saturating_sub(EXT_IO_HDR_SZ + 16).min(STREAM_DEFAULT_CREDIT as usize).max(1) as u32,
+                Ok(credit) => credit.min(0x3fff_ffff),
+                Err(words) => return refusal(&words),
+            };
+            self.streams.insert(
+                stream_id,
+                StreamRuntime {
+                    fid: fid_num,
+                    qid_path,
+                    readable: flags & STREAM_OPEN_READ != 0,
+                    writable: flags & STREAM_OPEN_WRITE != 0,
+                    ceiling: credit,
+                    credit,
+                    committed: offset,
+                },
+            );
+            let exts = Exts {
+                stream_prio: Some((STREAM_TIER_BULK << 30) | credit),
+                qid_volatility: (class == VolatilityClass::Volatile).then(|| {
+                    QidVolatility::new(VolatilityClass::Volatile, 0, 0)
+                }),
+                ..Exts::default()
+            };
+            return (Msg::Rstream { tag, stream_id, chunk_seq: offset, data: Vec::new() }, exts);
+        }
+        let Some(mut runtime) = self.streams.get(&stream_id).copied() else {
+            return refusal("stream is not open");
+        };
+        let Some(fid) = self.fids.get_mut(&fid_num) else {
+            return refusal("unknown fid");
+        };
+        if runtime.fid != fid_num || runtime.qid_path != fid.qid.path {
+            return refusal("stream file mismatch");
+        }
+        let class = handler.volatility(fid);
+        let exts_for = |credit: u32| Exts {
+            stream_prio: Some((STREAM_TIER_BULK << 30) | credit),
+            qid_volatility: (class == VolatilityClass::Volatile).then(|| {
+                QidVolatility::new(VolatilityClass::Volatile, 0, 0)
+            }),
+            ..Exts::default()
+        };
+        if flags & STREAM_CREDIT != 0 {
+            let new_credit = match handler.stream_credit(fid, stream_id, count) {
+                Ok(0) if count == 0 => runtime.ceiling,
+                Ok(0) => runtime.ceiling,
+                Ok(credit) => credit.min(0x3fff_ffff),
+                Err(words) => return refusal(&words),
+            };
+            runtime.credit = new_credit;
+            self.streams.insert(stream_id, runtime);
+            return (
+                Msg::Rstream {
+                    tag,
+                    stream_id,
+                    chunk_seq: runtime.committed,
+                    data: Vec::new(),
+                },
+                exts_for(new_credit),
+            );
+        }
+        if flags & STREAM_FIN != 0 {
+            if let Err(words) = handler.stream_fin(fid, stream_id) {
+                return refusal(&words);
+            }
+            self.streams.remove(&stream_id);
+            return (
+                Msg::Rstream {
+                    tag,
+                    stream_id,
+                    chunk_seq: runtime.committed,
+                    data: Vec::new(),
+                },
+                exts_for(0),
+            );
+        }
+        if flags & STREAM_DATA == 0 {
+            return refusal("stream flag has no data");
+        }
+        if count > runtime.credit {
+            return refusal("stream credit exceeded");
+        }
+        if offset.checked_add(count as u64).is_none() {
+            return refusal("stream offset overflow");
+        }
+        let (reply_data, accepted) = if !data.is_empty() {
+            if !runtime.writable {
+                return refusal("stream is not open for writing");
+            }
+            if offset != runtime.committed {
+                return refusal("stream write cursor mismatch");
+            }
+            if data.len() != count as usize {
+                return refusal("stream write count does not match the payload");
+            }
+            let written = match handler.stream_write(
+                fid,
+                stream_id,
+                offset,
+                &data,
+                request_exts.deadline,
+            ) {
+                Ok(written) => written,
+                Err(words) => return refusal(&words),
+            };
+            if written > count {
+                return refusal("stream write exceeds requested count");
+            }
+            runtime.committed += written as u64;
+            (Vec::new(), written)
+        } else {
+            if !runtime.readable {
+                return refusal("stream is not open for reading");
+            }
+            let want = count.min(batch);
+            let read = match handler.stream_read(
+                fid,
+                stream_id,
+                offset,
+                want,
+                request_exts.deadline,
+            ) {
+                Ok(data) => data,
+                Err(words) => return refusal(&words),
+            };
+            if read.len() > want as usize {
+                return refusal("stream read exceeds requested count");
+            }
+            let read_len = read.len() as u32;
+            if !runtime.writable && read_len != 0 {
+                runtime.committed = offset + read_len as u64;
+            }
+            (read, read_len)
+        };
+        runtime.credit -= accepted;
+        if accepted != 0 && runtime.credit == 0 {
+            if let Ok(credit) = handler.stream_credit(fid, stream_id, 0)
+                && credit != 0
+            {
+                runtime.credit = credit.min(runtime.ceiling).min(0x3fff_ffff);
+            }
+        }
+        let credit = runtime.credit;
+        let committed = runtime.committed;
+        self.streams.insert(stream_id, runtime);
+        (
+            Msg::Rstream { tag, stream_id, chunk_seq: committed, data: reply_data },
+            exts_for(credit),
+        )
     }
 }
 
@@ -262,37 +1151,67 @@ where
     S: Read + Write,
     H: Handler,
 {
-    // lib9p's default: 16 KiB and a head's room.
-    let mut msize = 16 * 1024 + IO_HDR_SZ;
-    let mut fids: BTreeMap<u32, Fid<H::Aux>> = BTreeMap::new();
-    let outcome = loop {
-        // A message that is not one ends the conversation: the donor's
-        // `getreq` returns nil and says nothing.
-        let bytes = match read_message(conn, msize) {
+    let mut server: Server<H> = Server::new();
+    let mut extended = false;
+    let outcome = 'serve: loop {
+        let bytes = match read_message(conn, server.msize()) {
             Err(e) => break Err(e),
             Ok(None) => break Ok(()),
             Ok(Some(bytes)) => bytes,
         };
-        let Some((message, _)) = Msg::decode(&bytes) else {
-            break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+        let (message, request_exts) = if extended {
+            let Some((message, frame)) = decode_ext_msg(&bytes) else {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            };
+            if frame.flags & HAS_PAYLOAD == 0 && !frame.body.is_empty() {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            }
+            (message, frame.exts)
+        } else {
+            let Some((message, _)) = Msg::decode(&bytes) else {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            };
+            if !message.kind().is_request() {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a reply's type as a request: {}", message.kind()),
+                ));
+            }
+            (message, Exts::default())
         };
+        if extended && let Msg::RleaseAck { qid_path, lease_gen, client_status, .. } = message {
+            handler.lease_acked(qid_path, lease_gen, client_status);
+            let callbacks = server.drain_callbacks(handler);
+            for callback in callbacks {
+                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                };
+                if let Err(e) = write_message(conn, &bytes) {
+                    break 'serve Err(e);
+                }
+            }
+            continue;
+        }
         if !message.kind().is_request() {
             break Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("a reply's type as a request: {}", message.kind()),
             ));
         }
-        let reply = step(&mut msize, &mut fids, handler, message);
-        let bytes = reply.to_vec().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "a reply the wire cannot say")
-        });
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(e) => break Err(e),
+        let was_extended = server.is_extended();
+        let (reply, reply_exts) = server.step_ext(handler, message, &request_exts);
+        let now_extended = server.is_extended();
+        let reply_bytes = if now_extended && !was_extended && matches!(reply, Msg::Rversion { .. }) {
+            reply.to_vec()
+        } else if now_extended {
+            encode_ext_msg(&reply, &reply_exts)
+        } else {
+            reply.to_vec()
         };
-        // `respond`: a reply the negotiated size cannot carry.  The donor
-        // aborts here; the conversation ends.
-        if bytes.len() > msize {
+        let Some(bytes) = reply_bytes else {
+            break Err(io::Error::new(io::ErrorKind::InvalidData, "a reply the wire cannot say"));
+        };
+        if bytes.len() > server.msize() {
             break Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a reply the negotiated msize cannot carry",
@@ -301,344 +1220,27 @@ where
         if let Err(e) = write_message(conn, &bytes) {
             break Err(e);
         }
+        extended = now_extended;
+        let callbacks = server.drain_callbacks(handler);
+        if extended {
+            for callback in callbacks {
+                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                };
+                if bytes.len() > server.msize() {
+                    break 'serve Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a reply the negotiated msize cannot carry",
+                    ));
+                }
+                if let Err(e) = write_message(conn, &bytes) {
+                    break 'serve Err(e);
+                }
+            }
+        }
     };
-    for (_, fid) in fids {
-        handler.clunked(fid);
-    }
-    handler.ended();
+    server.close(handler);
     outcome
-}
-
-/// One request: the donor's `s*` checks, the handler, and its `r*`.
-fn step<H: Handler>(
-    msize: &mut usize,
-    fids: &mut BTreeMap<u32, Fid<H::Aux>>,
-    handler: &mut H,
-    message: Msg,
-) -> Msg {
-    let tag = message.tag();
-    let refusal = |ename: &str| Msg::Rerror { tag, ename: ename.as_bytes().to_vec() };
-    match message {
-        Msg::Tversion { msize: asked, version, .. } => {
-            // `sversion`: "9P" or nothing; `rversion` then makes the
-            // server's buffer the size answered — none, for "unknown".
-            if version.starts_with(b"9P") {
-                *msize = asked as usize;
-                Msg::Rversion { tag, msize: asked, version: VERSION.to_vec() }
-            } else {
-                *msize = 0;
-                Msg::Rversion { tag, msize: 0, version: b"unknown".to_vec() }
-            }
-        }
-        Msg::Tauth { afid, uname, aname, .. } => {
-            if fids.contains_key(&afid) {
-                return refusal("duplicate fid");
-            }
-            let mut fid = Fid::new(afid);
-            match handler.auth(&mut fid, &uname, &aname) {
-                Ok(aqid) => {
-                    fids.insert(afid, fid);
-                    Msg::Rauth { tag, aqid }
-                }
-                Err(words) => {
-                    handler.clunked(fid);
-                    refusal(&words)
-                }
-            }
-        }
-        Msg::Tattach { fid: number, afid, uname, aname, .. } => {
-            if fids.contains_key(&number) {
-                return refusal("duplicate fid");
-            }
-            let mut fid = Fid::new(number);
-            fid.uid = uname.clone();
-            // The donor allocates the fid before it looks the afid up: a
-            // fid attached in its own name is known to itself.
-            if afid != NOFID && afid != number && !fids.contains_key(&afid) {
-                handler.clunked(fid);
-                return refusal("unknown fid");
-            }
-            match handler.attach(&mut fid, &uname, &aname) {
-                Ok(qid) => {
-                    fid.qid = qid;
-                    fids.insert(number, fid);
-                    Msg::Rattach { tag, qid }
-                }
-                Err(words) => {
-                    handler.clunked(fid);
-                    refusal(&words)
-                }
-            }
-        }
-        // A synchronous server has answered every request it has read.
-        Msg::Tflush { .. } => Msg::Rflush { tag },
-        Msg::Twalk { fid: from, newfid: to, wname, .. } => {
-            let Some(old) = fids.get(&from) else {
-                return refusal("unknown fid");
-            };
-            let (old_qid, old_omode) = (old.qid, old.omode);
-            if old_omode != -1 {
-                return refusal("cannot clone open fid");
-            }
-            if !wname.is_empty() && !old_qid.is_dir() {
-                return refusal("walk in non-directory");
-            }
-            // The new fid is the old one's: its qid, its uid, not open.
-            let mut new = if from == to {
-                fids.remove(&from).unwrap_or_else(|| Fid::new(to))
-            } else {
-                if fids.contains_key(&to) {
-                    return refusal("duplicate fid");
-                }
-                let mut new = Fid::new(to);
-                new.qid = old_qid;
-                new.uid = old.uid.clone();
-                if let Err(words) = handler.clone(old, &mut new) {
-                    handler.clunked(new);
-                    return refusal(&words);
-                }
-                new
-            };
-            // `walkandclone`.
-            let mut wqid = Vec::with_capacity(wname.len());
-            let mut failure = None;
-            if from == to && wname.len() > 1 {
-                failure = Some("lib9p: unused documented feature not implemented".to_string());
-            } else {
-                for name in &wname {
-                    match handler.walk1(&mut new, name) {
-                        Ok(qid) => new.qid = qid,
-                        Err(words) => {
-                            failure = Some(words);
-                            break;
-                        }
-                    }
-                    wqid.push(new.qid);
-                }
-            }
-            let walked = wqid.len();
-            match (failure, walked) {
-                // A whole walk, or a clone: `rwalk` leaves the new fid
-                // where the last qid says.
-                (None, _) => {
-                    new.qid = if wqid.is_empty() { old_qid } else { wqid[walked - 1] };
-                    fids.insert(to, new);
-                    Msg::Rwalk { tag, wqid }
-                }
-                // A partial walk answers its qids, and the new fid is
-                // dropped all the same; one walked in place keeps its
-                // place, as far as it got.
-                (Some(_), n) if n > 0 => {
-                    if from == to {
-                        fids.insert(to, new);
-                    } else {
-                        handler.clunked(new);
-                    }
-                    Msg::Rwalk { tag, wqid }
-                }
-                (Some(words), _) => {
-                    if from == to {
-                        fids.insert(to, new);
-                    } else {
-                        handler.clunked(new);
-                    }
-                    refusal(&words)
-                }
-            }
-        }
-        Msg::Topen { fid: number, mode, .. } => {
-            let Some(fid) = fids.get_mut(&number) else {
-                return refusal("unknown fid");
-            };
-            if fid.omode != -1 {
-                return refusal("9P protocol botch");
-            }
-            if fid.qid.is_dir() && mode & !ORCLOSE != OREAD {
-                return refusal("is a directory");
-            }
-            // `sopen`'s access: the two low bits, and truncation a write.
-            let access = match mode & 3 {
-                OREAD => AREAD,
-                OWRITE => AWRITE,
-                ORDWR => AREAD | AWRITE,
-                _ => AEXEC,
-            } | if mode & OTRUNC != 0 { AWRITE } else { 0 };
-            if fid.qid.is_dir() && access != AREAD {
-                return refusal("permission denied");
-            }
-            match handler.open(fid, mode) {
-                Ok((qid, iounit)) => {
-                    fid.omode = mode as i8;
-                    fid.qid = qid;
-                    if qid.is_dir() {
-                        fid.diroffset = 0;
-                    }
-                    Msg::Ropen { tag, qid, iounit }
-                }
-                Err(words) => refusal(&words),
-            }
-        }
-        Msg::Tcreate { fid: number, name, perm, mode, .. } => {
-            let Some(fid) = fids.get_mut(&number) else {
-                return refusal("unknown fid");
-            };
-            if fid.omode != -1 {
-                return refusal("9P protocol botch");
-            }
-            if !fid.qid.is_dir() {
-                return refusal("create in non-directory");
-            }
-            match handler.create(fid, &name, perm, mode) {
-                Ok((qid, iounit)) => {
-                    fid.omode = mode as i8;
-                    fid.qid = qid;
-                    if qid.is_dir() {
-                        fid.diroffset = 0;
-                    }
-                    Msg::Rcreate { tag, qid, iounit }
-                }
-                Err(words) => refusal(&words),
-            }
-        }
-        Msg::Tread { fid: number, offset, count, .. } => {
-            let Some(fid) = fids.get_mut(&number) else {
-                return refusal("unknown fid");
-            };
-            if i32::try_from(count).is_err() {
-                return refusal("9P protocol botch");
-            }
-            if offset < 0 || (fid.qid.is_dir() && offset != 0 && offset != fid.diroffset) {
-                return refusal("bad offset");
-            }
-            // `sread`: the count is cut to the room a reply has.  Under an
-            // msize that leaves none the donor's cut compares against a
-            // negative number read as unsigned, and cuts nothing: a small
-            // read is answered.  There the room is what an Rread's own
-            // head leaves — the most its reply could carry.
-            let room = match msize.checked_sub(IO_HDR_SZ) {
-                Some(room) => (count as usize).min(room),
-                None => (count as usize).min(msize.saturating_sub(HEADER_LEN + 4)),
-            };
-            if !matches!(fid.access(), OREAD | ORDWR | OEXEC) {
-                return refusal("9P protocol botch");
-            }
-            let mut buf = vec![0u8; room];
-            match handler.read(fid, offset, &mut buf) {
-                Ok(n) if n <= room => {
-                    let is_dir = fid.qid.is_dir();
-                    if is_dir {
-                        fid.diroffset = offset.saturating_add(n as i64);
-                    }
-                    buf.truncate(n);
-                    Msg::Rread { tag, data: buf }
-                }
-                Ok(_) => refusal("read answered more than its buffer holds"),
-                Err(words) => refusal(&words),
-            }
-        }
-        Msg::Twrite { fid: number, offset, data, .. } => {
-            let Some(fid) = fids.get_mut(&number) else {
-                return refusal("unknown fid");
-            };
-            if i32::try_from(data.len()).is_err() || offset < 0 {
-                return refusal("9P protocol botch");
-            }
-            let room = data.len().min(msize.saturating_sub(IO_HDR_SZ));
-            if !matches!(fid.access(), OWRITE | ORDWR) {
-                // The donor prints its `char` as an unsigned int — and its
-                // format ends `%ux`: the number in decimal, then an x.
-                let words = format!("write on fid with open mode 0x{}x", fid.omode as i32 as u32);
-                return Msg::Rerror { tag, ename: words.into_bytes() };
-            }
-            match handler.write(fid, offset, &data[..room]) {
-                Ok(count) => Msg::Rwrite { tag, count },
-                Err(words) => refusal(&words),
-            }
-        }
-        Msg::Tclunk { fid: number, .. } => match fids.remove(&number) {
-            Some(fid) => {
-                handler.clunked(fid);
-                Msg::Rclunk { tag }
-            }
-            None => refusal("unknown fid"),
-        },
-        Msg::Tremove { fid: number, .. } => match fids.remove(&number) {
-            None => refusal("unknown fid"),
-            Some(mut fid) => {
-                // The fid is gone whatever the handler says.
-                let reply = match handler.remove(&mut fid) {
-                    Ok(()) => Msg::Rremove { tag },
-                    Err(words) => Msg::Rerror { tag, ename: words.into_bytes() },
-                };
-                handler.clunked(fid);
-                reply
-            }
-        },
-        Msg::Tstat { fid: number, .. } => {
-            let Some(fid) = fids.get(&number) else {
-                return refusal("unknown fid");
-            };
-            match handler.stat(fid) {
-                Ok(stat) => match stat.to_vec() {
-                    Some(bytes) => Msg::Rstat { tag, stat: bytes },
-                    None => refusal("convD2M fails"),
-                },
-                Err(words) => refusal(&words),
-            }
-        }
-        Msg::Twstat { fid: number, stat, .. } => {
-            let Some(fid) = fids.get_mut(&number) else {
-                return refusal("unknown fid");
-            };
-            // `swstat`: a server with no wstat is told so before its
-            // record is read.
-            if !H::has_wstat(handler) {
-                return refusal("wstat prohibited");
-            }
-            // `swstat`: what convM2D reads must be the whole record.  Of
-            // no record convM2D reads none — and that is the whole of it:
-            // the donor goes on with the Dir as its request was allocated,
-            // all zero, and refuses that as a change of type.
-            let record = if stat.is_empty() {
-                Stat::default()
-            } else {
-                let Some((record, took)) = Stat::decode(&stat) else {
-                    return refusal("bad directory in wstat");
-                };
-                if took != stat.len() {
-                    return refusal("bad directory in wstat");
-                }
-                record
-            };
-            // `swstat`: what may not change must say so.
-            if record.r#type != 0xffff {
-                return refusal("wstat -- attempt to change type");
-            }
-            if record.dev != 0xffff_ffff {
-                return refusal("wstat -- attempt to change dev");
-            }
-            if record.qid.r#type != 0xff
-                || record.qid.vers != 0xffff_ffff
-                || record.qid.path != u64::MAX
-            {
-                return refusal("wstat -- attempt to change qid");
-            }
-            // The donor reads a C string: a zero first is empty.
-            if record.muid.first().is_some_and(|&b| b != 0) {
-                return refusal("wstat -- attempt to change muid");
-            }
-            if record.mode != 0xffff_ffff
-                && (record.mode & DMDIR) >> 24 != u32::from(fid.qid.r#type & Qid::QTDIR)
-            {
-                return refusal("wstat -- attempt to change DMDIR bit");
-            }
-            match handler.wstat(fid, &record) {
-                Ok(()) => Msg::Rwstat { tag },
-                Err(words) => refusal(&words),
-            }
-        }
-        _ => unreachable!("a reply is not a request: step is called after serve's check"),
-    }
 }
 
 #[cfg(test)]
@@ -1828,4 +2430,249 @@ mod tests {
         }
         assert_eq!(lines, 78);
     }
+    struct ExtSample {
+        lease: CallbackQueue,
+        acked: Vec<(u64, u64, u8)>,
+    }
+
+    impl ExtSample {
+        fn new() -> Self {
+            Self { lease: CallbackQueue::new(), acked: Vec::new() }
+        }
+        fn path_qid(&self, path: u64) -> Qid {
+            let typ = if path == 1 { Qid::QTDIR } else { Qid::QTFILE };
+            Qid::new(typ, 0, path)
+        }
+    }
+
+    impl Handler for ExtSample {
+        type Aux = ();
+        fn attach(&mut self, fid: &mut Fid<()>, _u: &[u8], _a: &[u8]) -> Result<Qid> {
+            fid.qid = self.path_qid(1);
+            Ok(fid.qid)
+        }
+        fn walk1(&mut self, fid: &mut Fid<()>, name: &[u8]) -> Result<Qid> {
+            fid.qid = match name {
+                b"leased" => self.path_qid(2),
+                b"stream" => self.path_qid(3),
+                _ => return Err("file does not exist".into()),
+            };
+            Ok(fid.qid)
+        }
+        fn read(&mut self, _fid: &mut Fid<()>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+            let data = b"hello extended";
+            let start = offset.max(0) as usize;
+            if start >= data.len() {
+                return Ok(0);
+            }
+            let n = (data.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            Ok(n)
+        }
+        fn write(&mut self, _fid: &mut Fid<()>, _off: i64, data: &[u8]) -> Result<u32> {
+            Ok(data.len() as u32)
+        }
+        fn stat(&mut self, fid: &Fid<()>) -> Result<Stat> {
+            Ok(Stat { qid: fid.qid, mode: 0o644, name: b"x".to_vec(), ..Stat::default() })
+        }
+        fn volatility(&self, fid: &Fid<()>) -> VolatilityClass {
+            match fid.qid.path {
+                2 => VolatilityClass::Leased,
+                3 => VolatilityClass::Volatile,
+                _ => VolatilityClass::Leased,
+            }
+        }
+        fn stream_marked(&self, fid: &Fid<()>) -> bool {
+            fid.qid.path == 3
+        }
+        fn stream_open(&mut self, _fid: &mut Fid<()>, _id: u32, _flags: u16, _off: u64) -> Result<u32> {
+            Ok(16)
+        }
+        fn stream_read(
+            &mut self,
+            _fid: &mut Fid<()>,
+            _id: u32,
+            offset: u64,
+            count: u32,
+            _deadline: Option<u64>,
+        ) -> Result<Vec<u8>> {
+            let data = b"stream-data";
+            let start = offset as usize;
+            if start >= data.len() {
+                return Ok(Vec::new());
+            }
+            let n = (data.len() - start).min(count as usize);
+            Ok(data[start..start + n].to_vec())
+        }
+        fn callback_queue(&self) -> Option<CallbackQueue> {
+            Some(self.lease.clone())
+        }
+        fn lease_acked(&mut self, qid_path: u64, lease_gen: u64, status: u8) {
+            self.acked.push((qid_path, lease_gen, status));
+        }
+    }
+
+    fn classic(msg: &Msg) -> Vec<u8> {
+        msg.to_vec().unwrap()
+    }
+
+    fn ext(msg: &Msg, exts: &Exts) -> Vec<u8> {
+        encode_ext_msg(msg, exts).unwrap()
+    }
+
+    #[test]
+    fn extended_conversation_serves_tlvs_compound_stream_and_revoke() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&classic(&Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        }));
+        input.extend_from_slice(&ext(
+            &Msg::Tattach { tag: 1, fid: 1, afid: NOFID, uname: b"glenda".to_vec(), aname: b"".to_vec() },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"leased".to_vec()] },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::Topen { tag: 3, fid: 2, mode: OWRITE },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::Twrite { tag: 4, fid: 2, offset: 0, data: b"abc".to_vec() },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::RleaseAck { tag: 0x8000, qid_path: 2, lease_gen: 2, client_status: 0 },
+            &Exts::default(),
+        ));
+        // Tcompound: walk stream -> open -> read -> clunk on FID_CURRENT.
+        let mut ops = Vec::new();
+        for (tag, msg) in [
+            (10u16, Msg::Twalk { tag: 10, fid: 1, newfid: FID_CURRENT, wname: vec![b"stream".to_vec()] }),
+            (11, Msg::Topen { tag: 11, fid: FID_CURRENT, mode: OREAD }),
+            (12, Msg::Tread { tag: 12, fid: FID_CURRENT, offset: 0, count: 5 }),
+            (13, Msg::Tclunk { tag: 13, fid: FID_CURRENT }),
+        ] {
+            ops.extend_from_slice(&classic(&msg));
+            let _ = tag;
+        }
+        input.extend_from_slice(&ext(
+            &Msg::Tcompound { tag: 20, num_ops: 4, op_stream: ops },
+            &Exts::default(),
+        ));
+        // Walk and open the stream-marked file, then stream read and fin.
+        input.extend_from_slice(&ext(
+            &Msg::Twalk { tag: 30, fid: 1, newfid: 3, wname: vec![b"stream".to_vec()] },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::Topen { tag: 31, fid: 3, mode: OREAD },
+            &Exts::default(),
+        ));
+        let handle = 3u64.to_le_bytes();
+        input.extend_from_slice(&ext(
+            &Msg::Tstream {
+                tag: 32,
+                fid_handle: handle,
+                stream_id: 7,
+                offset: 0,
+                count: 0,
+                flags: STREAM_OPEN_READ,
+                data: Vec::new(),
+            },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::Tstream {
+                tag: 33,
+                fid_handle: handle,
+                stream_id: 7,
+                offset: 0,
+                count: 4,
+                flags: STREAM_OPEN_READ | STREAM_DATA,
+                data: Vec::new(),
+            },
+            &Exts::default(),
+        ));
+        input.extend_from_slice(&ext(
+            &Msg::Tstream {
+                tag: 34,
+                fid_handle: handle,
+                stream_id: 7,
+                offset: 0,
+                count: 0,
+                flags: STREAM_FIN,
+                data: Vec::new(),
+            },
+            &Exts::default(),
+        ));
+
+        let mut conn = Duplex { inbox: input, at: 0, outbox: Vec::new() };
+        let mut handler = ExtSample::new();
+        serve(&mut conn, &mut handler).unwrap();
+        assert_eq!(handler.acked, vec![(2, 2, 0)]);
+
+        let mut rest = conn.outbox.as_slice();
+        let (rv, took) = Msg::decode(rest).unwrap();
+        assert!(matches!(&rv, Msg::Rversion { version, .. } if version == VERSION_EXTENDED));
+        rest = &rest[took..];
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (msg, frame) = decode_ext_msg(&rest[..size]).unwrap();
+            replies.push((msg, frame.exts));
+            rest = &rest[size..];
+        }
+        assert!(matches!(replies[0].0, Msg::Rattach { .. }));
+        assert_eq!(replies[0].1.qid_volatility.unwrap().class, 0x40);
+        assert!(matches!(replies[1].0, Msg::Rwalk { .. }));
+        assert_eq!(replies[1].1.qid_volatility.unwrap().class, 0x40);
+        assert!(matches!(replies[2].0, Msg::Ropen { .. }));
+        assert_eq!(replies[2].1.qid_volatility.unwrap().granted_mode, 2);
+        assert!(matches!(replies[3].0, Msg::Rwrite { .. }));
+        let (revoke, _) = &replies[4];
+        match revoke {
+            Msg::TleaseRevoke { tag, qid_path, lease_gen, target_mode, .. } => {
+                assert_eq!(*tag, 0x8000);
+                assert_eq!(*qid_path, 2);
+                assert_eq!(*lease_gen, 2);
+                assert_eq!(*target_mode, 2);
+            }
+            other => panic!("expected revoke callback, got {other:?}"),
+        }
+        match &replies[5].0 {
+            Msg::Rcompound { num_completed, status, result_stream, .. } => {
+                assert_eq!((*num_completed, *status), (4, COMPOUND_OK));
+                let mut results = result_stream.as_slice();
+                let mut count = 0;
+                while !results.is_empty() {
+                    let (m, took) = Msg::decode(results).unwrap();
+                    if count == 2 {
+                        assert!(matches!(m, Msg::Rread { data, .. } if data == b"hello"));
+                    }
+                    count += 1;
+                    results = &results[took..];
+                }
+                assert_eq!(count, 4);
+            }
+            other => panic!("expected Rcompound, got {other:?}"),
+        }
+        assert!(matches!(replies[6].0, Msg::Rwalk { .. }));
+        assert_eq_stream_mark(&replies[7]);
+        assert!(matches!(replies[8].0, Msg::Rstream { .. }));
+        assert_eq!(replies[8].1.stream_prio.unwrap() & 0x3fff_ffff, 16);
+        assert!(matches!(&replies[9].0, Msg::Rstream { data, .. } if data == b"stre"));
+        assert_eq!(replies[9].1.stream_prio.unwrap() & 0x3fff_ffff, 12);
+        assert!(matches!(replies[10].0, Msg::Rstream { .. }));
+    }
+
+    fn assert_eq_stream_mark(reply: &(Msg, Exts)) {
+        assert!(matches!(reply.0, Msg::Ropen { .. }));
+        let (_, credit) = crate::tlv::stream_prio_parts(reply.1.stream_prio.unwrap());
+        assert!(credit > 0);
+    }
+
 }

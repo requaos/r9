@@ -1040,6 +1040,7 @@ pub(crate) struct ClientSealed {
     plain: Lock<VecDeque<u8>>,
     stream_credit: Lock<BTreeMap<u32, u32>>,
     stream_reads: Lock<BTreeMap<u16, PendingStreamRead>>,
+    stream_marks: Lock<BTreeMap<u32, u32>>,
     volatility: Option<Arc<Volatility>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
     tokens: Lock<Vec<(u32, [u8; 32])>>,
@@ -1066,6 +1067,7 @@ impl ClientSealed {
             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
             stream_reads: Lock::new("aeadloop-client-stream-reads", BTreeMap::new()),
+            stream_marks: Lock::new("aeadloop-client-marks", BTreeMap::new()),
             volatility,
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
@@ -1182,6 +1184,15 @@ impl ClientSealed {
         }
         if let Some(token) = exts.cap_token {
             self.set_token(fid, *token);
+        }
+        if matches!(message, Msg::Ropen { .. } | Msg::Rcreate { .. }) {
+            let node = LockNode::new();
+            let mut marks = self.stream_marks.lock(&node);
+            if let Some(prio) = exts.stream_prio {
+                marks.insert(fid, prio & 0x3fff_ffff);
+            } else {
+                marks.remove(&fid);
+            }
         }
     }
 
@@ -1562,6 +1573,16 @@ impl StreamCredit for ClientSealed {
     fn credit(&self, stream_id: u32) -> Option<u32> {
         let node = LockNode::new();
         self.stream_credit.lock(&node).get(&stream_id).copied()
+    }
+
+    fn stream_marked(&self, fid: u32) -> bool {
+        let node = LockNode::new();
+        self.stream_marks.lock(&node).contains_key(&fid)
+    }
+
+    fn stream_mark_credit(&self, fid: u32) -> Option<u32> {
+        let node = LockNode::new();
+        self.stream_marks.lock(&node).get(&fid).copied()
     }
 }
 

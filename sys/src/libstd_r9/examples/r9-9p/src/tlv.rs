@@ -1,0 +1,323 @@
+//! The `9P2000.aead` `ExtMask` bits and `ExtTLVs` record codec.
+
+use crate::fcall::{VolatilityClass, EXT_HEADER_LEN};
+
+/// The mandatory ExtMask zone.
+pub const EXT_MANDATORY_MASK: u16 = 0x00FF;
+/// The advisory ExtMask zone.
+pub const EXT_ADVISORY_MASK: u16 = 0xFF00;
+/// `EXT_DEADLINE`: an 8-byte relative nanosecond budget.
+pub const EXT_DEADLINE: u16 = 1 << 0;
+/// `EXT_CAP_TOKEN`: the 32-byte capability token.
+pub const EXT_CAP_TOKEN: u16 = 1 << 1;
+/// `EXT_QID_VOLATILITY`: the volatility class record.
+pub const EXT_QID_VOLATILITY: u16 = 1 << 2;
+/// `EXT_STREAM_PRIO`: the stream priority record.
+pub const EXT_STREAM_PRIO: u16 = 1 << 3;
+/// `EXT_OBINARY`: the binary-open marker.
+pub const EXT_OBINARY: u16 = 1 << 4;
+/// `EXT_STATELESS_CAP`: the 36-byte stateless capability.
+pub const EXT_STATELESS_CAP: u16 = 1 << 5;
+/// `EXT_BULK_LAYOUT`: the optional bulk layout record.
+pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// Every mandatory bit this dialect knows.
+pub const EXT_KNOWN: u16 = 0x007F;
+
+/// The fixed record header length: `type[1] reserved[1] len[2]`.
+pub const TLV_HEADER_LEN: usize = 4;
+pub const LEN_DEADLINE: usize = 8;
+pub const LEN_CAP_TOKEN: usize = 32;
+pub const LEN_QID_VOLATILITY: usize = 10;
+pub const LEN_STREAM_PRIO: usize = 4;
+pub const LEN_OBINARY: usize = 0;
+pub const LEN_STATELESS_CAP: usize = 36;
+
+/// The `EXT_QID_VOLATILITY` value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QidVolatility {
+    pub class: u8,
+    pub lease_gen: u64,
+    pub granted_mode: u8,
+}
+
+impl QidVolatility {
+    pub fn new(class: VolatilityClass, lease_gen: u64, granted_mode: u8) -> QidVolatility {
+        QidVolatility { class: class.as_byte(), lease_gen, granted_mode }
+    }
+
+    pub fn class(&self) -> Option<VolatilityClass> {
+        VolatilityClass::from_byte(self.class)
+    }
+}
+
+/// The extension values a packet carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exts {
+    pub deadline: Option<u64>,
+    pub cap_token: Option<[u8; LEN_CAP_TOKEN]>,
+    pub qid_volatility: Option<QidVolatility>,
+    pub stream_prio: Option<u32>,
+    pub obinary: bool,
+    pub stateless_cap: Option<[u8; LEN_STATELESS_CAP]>,
+    pub bulk_layout: Option<Vec<u8>>,
+    pub skipped_advisory_mask: u16,
+}
+
+impl Exts {
+    pub fn mask(&self) -> u16 {
+        let mut mask = 0;
+        if self.deadline.is_some() {
+            mask |= EXT_DEADLINE;
+        }
+        if self.cap_token.is_some() {
+            mask |= EXT_CAP_TOKEN;
+        }
+        if self.qid_volatility.is_some() {
+            mask |= EXT_QID_VOLATILITY;
+        }
+        if self.stream_prio.is_some() {
+            mask |= EXT_STREAM_PRIO;
+        }
+        if self.obinary {
+            mask |= EXT_OBINARY;
+        }
+        if self.stateless_cap.is_some() {
+            mask |= EXT_STATELESS_CAP;
+        }
+        if self.bulk_layout.is_some() {
+            mask |= EXT_BULK_LAYOUT;
+        }
+        mask
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        let mut len = 0;
+        if self.deadline.is_some() {
+            len += record_len(LEN_DEADLINE);
+        }
+        if self.cap_token.is_some() {
+            len += record_len(LEN_CAP_TOKEN);
+        }
+        if self.qid_volatility.is_some() {
+            len += record_len(LEN_QID_VOLATILITY);
+        }
+        if self.stream_prio.is_some() {
+            len += record_len(LEN_STREAM_PRIO);
+        }
+        if self.obinary {
+            len += record_len(LEN_OBINARY);
+        }
+        if self.stateless_cap.is_some() {
+            len += record_len(LEN_STATELESS_CAP);
+        }
+        if let Some(layout) = &self.bulk_layout {
+            len += record_len(layout.len());
+        }
+        len
+    }
+}
+
+pub const fn record_len(value_len: usize) -> usize {
+    (TLV_HEADER_LEN + value_len).next_multiple_of(8)
+}
+
+fn fixed_value_len(bit: u16) -> Option<usize> {
+    match bit {
+        EXT_DEADLINE => Some(LEN_DEADLINE),
+        EXT_CAP_TOKEN => Some(LEN_CAP_TOKEN),
+        EXT_QID_VOLATILITY => Some(LEN_QID_VOLATILITY),
+        EXT_STREAM_PRIO => Some(LEN_STREAM_PRIO),
+        EXT_OBINARY => Some(LEN_OBINARY),
+        EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
+        _ => None,
+    }
+}
+
+/// Parse the ExtTLVs area named by `mask`.
+pub fn parse(mask: u16, area: &[u8]) -> Result<Exts, &'static str> {
+    if mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
+        return Err("tlv: unknown mandatory extension bit");
+    }
+    if area.len() % 8 != 0 {
+        return Err("tlv: area length is not a multiple of 8");
+    }
+    let mut exts = Exts::default();
+    let mut pos = 0usize;
+    let mut seen_mask = 0u16;
+    let mut prev_type: Option<u8> = None;
+    while pos < area.len() {
+        let Some(header) = area.get(pos..pos + TLV_HEADER_LEN) else {
+            return Err("tlv: trailing bytes");
+        };
+        let rec_type = header[0];
+        let reserved = header[1];
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if reserved != 0 {
+            return Err("tlv: nonzero reserved byte");
+        }
+        if rec_type >= 16 {
+            return Err("tlv: record type outside 0..=15");
+        }
+        if let Some(prev) = prev_type {
+            if rec_type == prev {
+                return Err("tlv: duplicate record type");
+            }
+            if rec_type < prev {
+                return Err("tlv: record type out of order");
+            }
+        }
+        let rec_bit = 1u16 << rec_type;
+        if rec_bit & mask == 0 {
+            return Err("tlv: record type not in mask");
+        }
+        if fixed_value_len(rec_bit).is_some_and(|expected| len != expected) {
+            return Err("tlv: wrong value length");
+        }
+        let padded = record_len(len);
+        let Some(rec_end) = pos.checked_add(padded) else {
+            return Err("tlv: record length overflow");
+        };
+        let Some(record) = area.get(pos..rec_end) else {
+            return Err("tlv: record value truncated");
+        };
+        if record[TLV_HEADER_LEN + len..].iter().any(|&b| b != 0) {
+            return Err("tlv: nonzero padding byte");
+        }
+        let value = &record[TLV_HEADER_LEN..TLV_HEADER_LEN + len];
+        match rec_bit {
+            EXT_DEADLINE => {
+                let bytes: [u8; LEN_DEADLINE] = value.try_into().map_err(|_| "tlv: wrong value length")?;
+                let budget = u64::from_le_bytes(bytes);
+                if budget == 0 {
+                    return Err("tlv: deadline is already expired");
+                }
+                exts.deadline = Some(budget);
+            }
+            EXT_CAP_TOKEN => {
+                let bytes: [u8; LEN_CAP_TOKEN] = value.try_into().map_err(|_| "tlv: wrong value length")?;
+                exts.cap_token = Some(bytes);
+            }
+            EXT_QID_VOLATILITY => {
+                let class = value[0];
+                if VolatilityClass::from_byte(class).is_none() {
+                    return Err("tlv: invalid volatility class");
+                }
+                exts.qid_volatility = Some(QidVolatility {
+                    class,
+                    lease_gen: u64::from_le_bytes(value[1..9].try_into().expect("8")),
+                    granted_mode: value[9],
+                });
+            }
+            EXT_STREAM_PRIO => {
+                let bytes: [u8; LEN_STREAM_PRIO] = value.try_into().map_err(|_| "tlv: wrong value length")?;
+                exts.stream_prio = Some(u32::from_le_bytes(bytes));
+            }
+            EXT_OBINARY => exts.obinary = true,
+            EXT_STATELESS_CAP => {
+                let bytes: [u8; LEN_STATELESS_CAP] =
+                    value.try_into().map_err(|_| "tlv: wrong value length")?;
+                exts.stateless_cap = Some(bytes);
+            }
+            EXT_BULK_LAYOUT => {
+                if value.len() < 10 || value.len() > 24 || (value.len() - 8) % 2 != 0 || value[0] != 1 {
+                    return Err("tlv: bad bulk layout");
+                }
+                let chunks = u16::from_le_bytes([value[2], value[3]]) as usize;
+                if chunks == 0 || chunks > 8 || 8 + 2 * chunks != value.len() {
+                    return Err("tlv: bad bulk layout");
+                }
+                exts.bulk_layout = Some(value.to_vec());
+            }
+            _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
+                exts.skipped_advisory_mask |= rec_bit;
+            }
+            _ => return Err("tlv: unknown mandatory extension bit"),
+        }
+        seen_mask |= rec_bit;
+        prev_type = Some(rec_type);
+        pos = rec_end;
+    }
+    if seen_mask != mask {
+        if mask & !seen_mask != 0 {
+            return Err("tlv: set bit has no record");
+        }
+        return Err("tlv: trailing bytes");
+    }
+    Ok(exts)
+}
+
+/// Subtract local residence nanoseconds from a relative `EXT_DEADLINE` record.
+pub fn deduct_deadline(area: &mut [u8], mask: u16, elapsed_ns: u64) -> Result<u64, &'static str> {
+    if mask & EXT_DEADLINE == 0 {
+        return Ok(u64::MAX);
+    }
+    let mut pos = 0usize;
+    while pos + TLV_HEADER_LEN <= area.len() {
+        let rec_type = area[pos];
+        let len = u16::from_le_bytes([area[pos + 2], area[pos + 3]]) as usize;
+        let rec_len = record_len(len);
+        if pos + rec_len > area.len() {
+            return Err("tlv: truncated record");
+        }
+        if rec_type == EXT_DEADLINE.trailing_zeros() as u8 {
+            if len != LEN_DEADLINE {
+                return Err("tlv: wrong deadline length");
+            }
+            let mut bytes = [0u8; LEN_DEADLINE];
+            bytes.copy_from_slice(&area[pos + TLV_HEADER_LEN..pos + TLV_HEADER_LEN + len]);
+            let remaining = u64::from_le_bytes(bytes).saturating_sub(elapsed_ns);
+            if remaining == 0 {
+                return Err("tlv: deadline expired at this hop");
+            }
+            area[pos + TLV_HEADER_LEN..pos + TLV_HEADER_LEN + len].copy_from_slice(&remaining.to_le_bytes());
+            return Ok(remaining);
+        }
+        pos += rec_len;
+    }
+    Err("tlv: deadline bit set but no record")
+}
+
+/// Append the encoded records for `exts` to `out`, in ascending type order.
+pub fn encode(exts: &Exts, out: &mut Vec<u8>) {
+    if let Some(value) = exts.deadline {
+        push_record(out, EXT_DEADLINE.trailing_zeros() as u8, &value.to_le_bytes());
+    }
+    if let Some(value) = exts.cap_token {
+        push_record(out, EXT_CAP_TOKEN.trailing_zeros() as u8, &value);
+    }
+    if let Some(value) = exts.qid_volatility {
+        let mut bytes = [0u8; LEN_QID_VOLATILITY];
+        bytes[0] = value.class;
+        bytes[1..9].copy_from_slice(&value.lease_gen.to_le_bytes());
+        bytes[9] = value.granted_mode;
+        push_record(out, EXT_QID_VOLATILITY.trailing_zeros() as u8, &bytes);
+    }
+    if let Some(value) = exts.stream_prio {
+        push_record(out, EXT_STREAM_PRIO.trailing_zeros() as u8, &value.to_le_bytes());
+    }
+    if exts.obinary {
+        push_record(out, EXT_OBINARY.trailing_zeros() as u8, &[]);
+    }
+    if let Some(value) = exts.stateless_cap {
+        push_record(out, EXT_STATELESS_CAP.trailing_zeros() as u8, &value);
+    }
+    if let Some(value) = &exts.bulk_layout {
+        push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, value);
+    }
+}
+
+fn push_record(out: &mut Vec<u8>, type_index: u8, value: &[u8]) {
+    let start = out.len();
+    out.push(type_index);
+    out.push(0);
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
+    out.resize(start + record_len(value.len()), 0);
+}
+
+pub fn stream_prio_parts(value: u32) -> (u8, u32) {
+    ((value >> 30) as u8, value & 0x3fff_ffff)
+}
+
+/// The worst-case extension area reserved for one reply.
+pub const EXT_HEADER_RESERVE: usize = EXT_HEADER_LEN + 32;
