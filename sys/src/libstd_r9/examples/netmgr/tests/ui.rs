@@ -511,16 +511,26 @@ fn assert_eq_psks(psk: &Option<SecretString>, expected: Option<&str>) {
 }
 
 #[test]
-fn b3_on_tiles_or_outside_rows_closes_like_bar() {
+fn b3_on_tiles_or_outside_rows_opens_refresh_exit_menu() {
     let (mut engine, mut net, mut fact) = setup_engine();
-    // B3 on a tile closes.
+    // B3 on a tile opens the window menu (refresh / exit) instead of closing immediately.
     let (tx, ty) = tile_center(&engine, "ether0");
-    assert_eq!(engine.press(tx, ty, MOUSE_RIGHT, &mut net, &mut fact), UiAction::Close);
+    assert_eq!(engine.press(tx, ty, MOUSE_RIGHT, &mut net, &mut fact), UiAction::None);
+    let menu = engine.menu.clone().expect("window menu on tile");
+    assert_eq!(menu.items, vec![MenuAction::Refresh, MenuAction::Exit]);
+    let layout = engine.layout().menu.expect("window menu layout");
+    assert_eq!(layout.items[0].label, "refresh");
+    assert_eq!(layout.items[1].label, "exit");
+
+    // Choosing "refresh" keeps netmgr open and dismisses the menu.
+    let (rx, ry) = layout.items[0].rect.center();
+    assert_eq!(engine.menu_release(rx, ry, &mut net, &mut fact), UiAction::None);
     assert!(engine.menu.is_none());
 
-    // B3 on empty space closes.
-    assert_eq!(engine.press(500, 300, MOUSE_RIGHT, &mut net, &mut fact), UiAction::Close);
-    assert_eq!(engine.press(2, 2, MOUSE_RIGHT, &mut net, &mut fact), UiAction::Close);
+    // B3 on empty space opens the same window menu, and releasing on "exit" closes.
+    assert_eq!(engine.press(500, 300, MOUSE_RIGHT, &mut net, &mut fact), UiAction::None);
+    let exit_center = engine.layout().menu.expect("window menu").items[1].rect.center();
+    assert_eq!(engine.menu_release(exit_center.0, exit_center.1, &mut net, &mut fact), UiAction::Close);
     assert!(engine.menu.is_none());
 }
 
@@ -998,8 +1008,8 @@ fn layout_tiles_panel_rows_menu_and_prompt_geometry_are_consistent() {
     }
     // Menu clamps inside a small viewport.
     engine.press(5, 5, MOUSE_RIGHT, &mut net, &mut fact);
-    // B3 at top-left isn't a row, so it returns Close and doesn't open.
-    assert!(engine.menu.is_none());
+    // B3 at top-left isn't a row, so it opens the window menu (refresh / exit).
+    assert_eq!(engine.menu.as_ref().map(|m| m.items.len()), Some(2));
     let row = engine.layout().panel.unwrap().rows[0].rect;
     engine.press(row.max_x() - 1, row.max_y() - 1, MOUSE_RIGHT, &mut net, &mut fact);
     let small_layout = engine.layout_for(200, 150);

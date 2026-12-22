@@ -49,6 +49,8 @@ pub enum MenuAction {
     Connect,
     Disconnect,
     Forget,
+    Refresh,
+    Exit,
 }
 
 impl MenuAction {
@@ -57,6 +59,8 @@ impl MenuAction {
             Self::Connect => "connect",
             Self::Disconnect => "disconnect",
             Self::Forget => "forget",
+            Self::Refresh => "refresh",
+            Self::Exit => "exit",
         }
     }
 }
@@ -242,6 +246,7 @@ impl NetMgr {
                     self.prompt = None;
                 }
                 if let Some(menu) = &self.menu
+                    && !menu.adapter.is_empty()
                     && self.adapter_state(&menu.adapter).is_none()
                 {
                     self.menu = None;
@@ -343,10 +348,25 @@ impl NetMgr {
         true
     }
 
+    pub fn open_window_menu(&mut self, anchor: (i32, i32)) {
+        self.menu = Some(ContextMenu {
+            adapter: String::new(),
+            row: 0,
+            essid: String::new(),
+            security: WifiSecurity::Open,
+            anchor,
+            items: vec![MenuAction::Refresh, MenuAction::Exit],
+            hover: None,
+        });
+    }
+
     fn refresh_open_menu_items(&mut self) {
         let Some(menu) = &self.menu else {
             return;
         };
+        if menu.adapter.is_empty() {
+            return;
+        }
         let adapter_name = menu.adapter.clone();
         let essid = menu.essid.clone();
         let Some(state) = self.adapter_state(&adapter_name) else {
@@ -397,14 +417,12 @@ impl NetMgr {
             menu.hover = hover;
         }
         match hover {
-            Some(index) => {
-                self.menu_choose(index, net, fact);
-            }
+            Some(index) => self.menu_choose(index, net, fact),
             None => {
                 self.menu = None;
+                UiAction::None
             }
         }
-        UiAction::None
     }
 
     pub fn menu_choose(
@@ -433,6 +451,13 @@ impl NetMgr {
             }
             MenuAction::Forget => {
                 self.forget_essid(&menu.essid, fact);
+            }
+            MenuAction::Refresh => {
+                self.refresh(net, fact);
+                self.refresh_expanded(net, fact);
+            }
+            MenuAction::Exit => {
+                return UiAction::Close;
             }
         }
         UiAction::None
@@ -503,6 +528,8 @@ impl NetMgr {
                 self.menu = None;
                 if let Some((adapter, row)) = self.row_at(x, y) {
                     self.open_context_menu(&adapter, row, (x, y));
+                } else {
+                    self.open_window_menu((x, y));
                 }
                 return UiAction::None;
             }
@@ -530,9 +557,10 @@ impl NetMgr {
         if button == MOUSE_RIGHT {
             if let Some((adapter, row)) = self.row_at(x, y) {
                 self.open_context_menu(&adapter, row, (x, y));
-                return UiAction::None;
+            } else {
+                self.open_window_menu((x, y));
             }
-            return UiAction::Close;
+            return UiAction::None;
         }
         UiAction::None
     }
