@@ -885,12 +885,57 @@ fn le32_at(buf: &[u8], off: usize) -> u32 {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-struct Fat32 {
-    sectors_per_cluster: u32,
-    fat_lba: u64,
-    data_lba: u64,
-    root_cluster: u32,
-    cluster_count: u32,
+const FAT_SECTOR_SIZE: usize = 512;
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const FAT_CACHE_CAPACITY: usize = 8;
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const DIR_CACHE_MAX_DIRS: usize = 4;
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const DIR_CACHE_MAX_BYTES: usize = 256 * 1024;
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const DIR_READ_MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const MAX_CHAIN_READ_BYTES: usize = 64 * 1024;
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+trait SectorSource {
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<()>;
 }
 
 #[cfg(all(
@@ -900,10 +945,75 @@ struct Fat32 {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-impl Fat32 {
-    fn open() -> Result<Fat32> {
-        let mut sec0 = alloc::vec![0u8; 512];
-        boot_read_sectors(0, &mut sec0)?;
+struct SdSectorSource;
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+impl SectorSource for SdSectorSource {
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        boot_read_sectors(lba, buf)
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+struct FatSectorCache {
+    lba: u64,
+    data: [u8; FAT_SECTOR_SIZE],
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+struct DirCacheEntry {
+    cluster: u32,
+    chain: Vec<u32>,
+    data: Vec<u8>,
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+struct Fat32<S: SectorSource> {
+    source: S,
+    sectors_per_cluster: u32,
+    fat_lba: u64,
+    data_lba: u64,
+    root_cluster: u32,
+    cluster_count: u32,
+    fat_cache: Vec<FatSectorCache>,
+    dir_cache: Vec<DirCacheEntry>,
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+impl<S: SectorSource> Fat32<S> {
+    fn open(mut source: S) -> Result<Fat32<S>> {
+        let mut sec0 = alloc::vec![0u8; FAT_SECTOR_SIZE];
+        source.read_sectors(0, &mut sec0)?;
         let mut part_lba = 0u64;
         if sec0[510] == 0x55 && sec0[511] == 0xAA {
             let ptype = sec0[446 + 4];
@@ -912,11 +1022,11 @@ impl Fat32 {
                 part_lba = lba;
             }
         }
-        let mut bpb = alloc::vec![0u8; 512];
+        let mut bpb = alloc::vec![0u8; FAT_SECTOR_SIZE];
         if part_lba == 0 {
             bpb.copy_from_slice(&sec0);
         } else {
-            boot_read_sectors(part_lba, &mut bpb)?;
+            source.read_sectors(part_lba, &mut bpb)?;
         }
         if le16_at(&bpb, 11) != 512 {
             return Err("boot: unsupported sector size");
@@ -946,20 +1056,40 @@ impl Fat32 {
             return Err("boot: bad cluster count");
         }
         Ok(Fat32 {
+            source,
             sectors_per_cluster: spc,
             fat_lba,
             data_lba,
             root_cluster,
             cluster_count: clusters as u32,
+            fat_cache: Vec::new(),
+            dir_cache: Vec::new(),
         })
     }
 
-    fn next_cluster(&self, cluster: u32) -> Result<Option<u32>> {
+    fn cluster_bytes(&self) -> usize {
+        self.sectors_per_cluster as usize * FAT_SECTOR_SIZE
+    }
+
+    fn fat_entry(&mut self, lba: u64, idx: usize) -> Result<u32> {
+        if let Some(pos) = self.fat_cache.iter().position(|e| e.lba == lba) {
+            return Ok(le32_at(&self.fat_cache[pos].data, idx));
+        }
+        let mut data = [0u8; FAT_SECTOR_SIZE];
+        self.source.read_sectors(lba, &mut data)?;
+        let val = le32_at(&data, idx);
+        if self.fat_cache.len() >= FAT_CACHE_CAPACITY {
+            self.fat_cache.remove(0);
+        }
+        self.fat_cache.push(FatSectorCache { lba, data });
+        Ok(val)
+    }
+
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>> {
         let off = u64::from(cluster) * 4;
-        let sec = self.fat_lba + off / 512;
-        let mut buf = alloc::vec![0u8; 512];
-        boot_read_sectors(sec, &mut buf)?;
-        let val = le32_at(&buf, (off % 512) as usize) & 0x0FFF_FFFF;
+        let sec = self.fat_lba + off / FAT_SECTOR_SIZE as u64;
+        let idx = (off % FAT_SECTOR_SIZE as u64) as usize;
+        let val = self.fat_entry(sec, idx)? & 0x0FFF_FFFF;
         if val >= 0x0FFF_FFF8 {
             return Ok(None);
         }
@@ -969,25 +1099,26 @@ impl Fat32 {
         Ok(Some(val))
     }
 
-    fn read_chain(&self, start: u32, limit: usize) -> Result<Vec<u8>> {
-        let cluster_bytes = self.sectors_per_cluster as usize * 512;
-        let mut out = Vec::new();
+    fn collect_chain(&mut self, start: u32, limit: Option<usize>) -> Result<Vec<u32>> {
+        let cluster_bytes = self.cluster_bytes();
+        let mut chain = Vec::new();
         let mut cluster = start;
-        let mut visited = 0u32;
         loop {
             if cluster < 2 || cluster >= self.cluster_count + 2 {
                 return Err("boot: bad cluster");
             }
-            if out.len() + cluster_bytes > limit {
-                return Err("boot: file too large");
+            if let Some(limit) = limit {
+                let bytes = chain
+                    .len()
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(cluster_bytes))
+                    .ok_or("boot: file too large")?;
+                if bytes > limit {
+                    return Err("boot: file too large");
+                }
             }
-            let lba = self.data_lba
-                + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster);
-            let old = out.len();
-            out.resize(old + cluster_bytes, 0);
-            boot_read_sectors(lba, &mut out[old..])?;
-            visited += 1;
-            if visited > self.cluster_count {
+            chain.push(cluster);
+            if chain.len() > self.cluster_count as usize {
                 return Err("boot: cluster loop");
             }
             match self.next_cluster(cluster)? {
@@ -995,88 +1126,77 @@ impl Fat32 {
                 None => break,
             }
         }
+        Ok(chain)
+    }
+
+    fn read_chain_data(&mut self, chain: &[u32], limit: usize) -> Result<Vec<u8>> {
+        let cluster_bytes = self.cluster_bytes();
+        let total = chain.len().checked_mul(cluster_bytes).ok_or("boot: file too large")?;
+        if total > limit {
+            return Err("boot: file too large");
+        }
+        let mut out = alloc::vec![0u8; total];
+        let max_run_clusters = (MAX_CHAIN_READ_BYTES / cluster_bytes).max(1);
+        let mut i = 0usize;
+        while i < chain.len() {
+            let first = chain[i];
+            let mut run = 1usize;
+            while i + run < chain.len() && run < max_run_clusters {
+                let expect = first.wrapping_add(run as u32);
+                if chain[i + run] != expect {
+                    break;
+                }
+                run += 1;
+            }
+            let lba = self.data_lba
+                + u64::from(first - 2) * u64::from(self.sectors_per_cluster);
+            let byte_off = i * cluster_bytes;
+            let byte_len = run * cluster_bytes;
+            self.source.read_sectors(lba, &mut out[byte_off..byte_off + byte_len])?;
+            i += run;
+        }
         Ok(out)
     }
 
-    fn find_in_dir(&self, dir_cluster: u32, target: &[u8]) -> Result<Option<(bool, u32, u32)>> {
-        let data = self.read_chain(dir_cluster, 4 * 1024 * 1024)?;
-        let mut lfn_chunks: Vec<[u16; 13]> = Vec::new();
-        let mut pos = 0usize;
-        while pos + 32 <= data.len() {
-            let e = &data[pos..pos + 32];
-            pos += 32;
-            if e[0] == 0 {
-                break;
-            }
-            if e[0] == 0xE5 {
-                lfn_chunks.clear();
-                continue;
-            }
-            let attr = e[11];
-            if attr == 0x0F {
-                let seq = usize::from(e[0] & 0x1F);
-                if e[0] & 0x40 != 0 {
-                    lfn_chunks.clear();
-                    lfn_chunks.resize(seq, [0u16; 13]);
-                }
-                if seq >= 1 && seq <= lfn_chunks.len() {
-                    let mut chars = [0u16; 13];
-                    let mut ci = 0usize;
-                    for range in [1..11, 14..26, 28..32] {
-                        for j in range.step_by(2) {
-                            if ci < 13 {
-                                chars[ci] = u16::from_le_bytes([e[j], e[j + 1]]);
-                                ci += 1;
-                            }
-                        }
-                    }
-                    lfn_chunks[seq - 1] = chars;
-                }
-                continue;
-            }
-            if attr & 0x08 != 0 {
-                lfn_chunks.clear();
-                continue;
-            }
-            let mut lfn_name = Vec::new();
-            if !lfn_chunks.is_empty() {
-                'outer: for chunk in &lfn_chunks {
-                    for &c in chunk {
-                        if c == 0 || c == 0xFFFF {
-                            break 'outer;
-                        }
-                        lfn_name.push(if c < 128 { c as u8 } else { b'?' });
-                    }
-                }
-            }
-            let mut short_name = Vec::new();
-            let base = &e[0..8];
-            let base_end = base.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-            if e[0] != 0 {
-                short_name.extend_from_slice(&base[..base_end]);
-            }
-            let ext = &e[8..11];
-            let ext_end = ext.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-            if ext_end > 0 {
-                short_name.push(b'.');
-                short_name.extend_from_slice(&ext[..ext_end]);
-            }
-            let is_dir = attr & 0x10 != 0;
-            let cluster = (u32::from(le16_at(e, 20)) << 16) | u32::from(le16_at(e, 26));
-            let size = le32_at(e, 28);
-            let matches = |name: &[u8]| {
-                name.len() == target.len()
-                    && name.iter().zip(target.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
-            };
-            if matches(&lfn_name) || matches(&short_name) {
-                return Ok(Some((is_dir, cluster, size)));
-            }
-            lfn_chunks.clear();
-        }
-        Ok(None)
+    fn read_chain(&mut self, start: u32, limit: usize) -> Result<Vec<u8>> {
+        let chain = self.collect_chain(start, Some(limit))?;
+        self.read_chain_data(&chain, limit)
     }
 
-    fn read_named(&self, name: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
+    fn evict_dir_cache(&mut self, incoming: usize) {
+        let cluster_bytes = self.cluster_bytes();
+        while !self.dir_cache.is_empty() {
+            let total: usize = self
+                .dir_cache
+                .iter()
+                .map(|e| e.chain.len().saturating_mul(cluster_bytes))
+                .sum();
+            if self.dir_cache.len() < DIR_CACHE_MAX_DIRS
+                && total.saturating_add(incoming) <= DIR_CACHE_MAX_BYTES
+            {
+                break;
+            }
+            self.dir_cache.remove(0);
+        }
+    }
+
+    fn find_in_dir(&mut self, dir_cluster: u32, target: &[u8]) -> Result<Option<(bool, u32, u32)>> {
+        if let Some(pos) = self.dir_cache.iter().position(|e| e.cluster == dir_cluster) {
+            let found = find_in_dir_data(&self.dir_cache[pos].data, target);
+            return Ok(found);
+        }
+        let chain = self.collect_chain(dir_cluster, Some(DIR_READ_MAX_BYTES))?;
+        let data = self.read_chain_data(&chain, DIR_READ_MAX_BYTES)?;
+        let found = find_in_dir_data(&data, target);
+        let bytes = data.len();
+        if bytes <= DIR_CACHE_MAX_BYTES {
+            self.evict_dir_cache(bytes);
+            self.dir_cache.push(DirCacheEntry { cluster: dir_cluster, chain, data });
+        }
+        Ok(found)
+    }
+
+    fn read_named(&mut self, name: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
         let mut dirs = Vec::new();
         dirs.push(self.root_cluster);
         if let Some((true, boot_cluster, _)) = self.find_in_dir(self.root_cluster, b"boot")? {
@@ -1104,7 +1224,7 @@ impl Fat32 {
         Ok(None)
     }
 
-    fn read_first(&self, names: &[&[u8]], limit: usize) -> Result<Option<Vec<u8>>> {
+    fn read_first(&mut self, names: &[&[u8]], limit: usize) -> Result<Option<Vec<u8>>> {
         for name in names {
             if let Some(data) = self.read_named(name, limit)? {
                 return Ok(Some(data));
@@ -1121,10 +1241,95 @@ impl Fat32 {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
+fn find_in_dir_data(data: &[u8], target: &[u8]) -> Option<(bool, u32, u32)> {
+    let mut lfn_chunks: Vec<[u16; 13]> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 32 <= data.len() {
+        let e = &data[pos..pos + 32];
+        pos += 32;
+        if e[0] == 0 {
+            break;
+        }
+        if e[0] == 0xE5 {
+            lfn_chunks.clear();
+            continue;
+        }
+        let attr = e[11];
+        if attr == 0x0F {
+            let seq = usize::from(e[0] & 0x1F);
+            if e[0] & 0x40 != 0 {
+                lfn_chunks.clear();
+                lfn_chunks.resize(seq, [0u16; 13]);
+            }
+            if seq >= 1 && seq <= lfn_chunks.len() {
+                let mut chars = [0u16; 13];
+                let mut ci = 0usize;
+                for range in [1..11, 14..26, 28..32] {
+                    for j in range.step_by(2) {
+                        if ci < 13 {
+                            chars[ci] = u16::from_le_bytes([e[j], e[j + 1]]);
+                            ci += 1;
+                        }
+                    }
+                }
+                lfn_chunks[seq - 1] = chars;
+            }
+            continue;
+        }
+        if attr & 0x08 != 0 {
+            lfn_chunks.clear();
+            continue;
+        }
+        let mut lfn_name = Vec::new();
+        if !lfn_chunks.is_empty() {
+            'outer: for chunk in &lfn_chunks {
+                for &c in chunk {
+                    if c == 0 || c == 0xFFFF {
+                        break 'outer;
+                    }
+                    lfn_name.push(if c < 128 { c as u8 } else { b'?' });
+                }
+            }
+        }
+        let mut short_name = Vec::new();
+        let base = &e[0..8];
+        let base_end = base.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+        if e[0] != 0 {
+            short_name.extend_from_slice(&base[..base_end]);
+        }
+        let ext = &e[8..11];
+        let ext_end = ext.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+        if ext_end > 0 {
+            short_name.push(b'.');
+            short_name.extend_from_slice(&ext[..ext_end]);
+        }
+        let is_dir = attr & 0x10 != 0;
+        let cluster = (u32::from(le16_at(e, 20)) << 16) | u32::from(le16_at(e, 26));
+        let size = le32_at(e, 28);
+        let matches = |name: &[u8]| {
+            name.len() == target.len()
+                && name.iter().zip(target.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        if matches(&lfn_name) || matches(&short_name) {
+            return Some((is_dir, cluster, size));
+        }
+        lfn_chunks.clear();
+    }
+    None
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 struct LiveWifi {
     dev: Brcmf<WifiSdioBus<'static>>,
     tx_count: u32,
     rx_count: u32,
+    rx_errors: u32,
 }
 
 // SAFETY: LiveWifi is exclusively accessed under the LIVE_WIFI Lock.
@@ -1164,6 +1369,16 @@ static WIFI_EMMC1_MMIO: IrqSpinLock<Option<&'static Emmc1Mmio32<'static>>> =
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 static WIFI_IRQ_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+static WIFI_CONNECTING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(all(
@@ -1236,6 +1451,77 @@ fn deliver_wifi_rx(frames: &[Vec<u8>]) {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
+#[derive(Clone, Copy, Default)]
+struct WifiLinkSignal {
+    lost: bool,
+    change: Option<bool>,
+    generation: u64,
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn collect_wifi_link_signal_locked(live: &mut LiveWifi) -> WifiLinkSignal {
+    if WIFI_CONNECTING.load(core::sync::atomic::Ordering::Acquire) {
+        return WifiLinkSignal::default();
+    }
+    WifiLinkSignal {
+        lost: live.dev.take_link_lost(),
+        change: live.dev.take_link_change(),
+        generation: live.dev.association_generation(),
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn apply_wifi_link_signal(signal: WifiLinkSignal) {
+    if signal.lost {
+        // WS-B hook: clears the published association (not while
+        // Associating), advances link generation, notifies devip, and
+        // preserves scan results.
+        let handled = port::devether::on_wifi_link_lost_if(1);
+        if !handled {
+            port::devether::on_link_change_if(1, false);
+        }
+        println!(
+            "raspi4b: wifi link lost (assoc_gen={} handled={handled})",
+            signal.generation
+        );
+    } else if let Some(up) = signal.change {
+        port::devether::on_link_change_if(1, up);
+        println!("raspi4b: wifi link change up={up} (assoc_gen={})", signal.generation);
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn wifi_wait_ms(ms: u64) {
+    if port::kproc::sleep_ms(ms).is_err() {
+        wait_us(ms.saturating_mul(1000));
+    }
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
 fn drain_wifi_rx_locked(live: &mut LiveWifi, frames: &mut Vec<Vec<u8>>) {
     while frames.len() < 64 {
         match live.dev.rx_next_frame() {
@@ -1243,7 +1529,14 @@ fn drain_wifi_rx_locked(live: &mut LiveWifi, frames: &mut Vec<Vec<u8>>) {
                 live.rx_count = live.rx_count.wrapping_add(1);
                 frames.push(f);
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(e) => {
+                live.rx_errors = live.rx_errors.wrapping_add(1);
+                if live.rx_errors <= 8 || live.rx_errors.is_power_of_two() {
+                    println!("raspi4b: wifi rx err: {e}");
+                }
+                break;
+            }
         }
     }
 }
@@ -1257,13 +1550,15 @@ fn drain_wifi_rx_locked(live: &mut LiveWifi, frames: &mut Vec<Vec<u8>>) {
 ))]
 fn pump_wifi_rx() {
     let mut rx_frames = Vec::new();
-    {
+    let signal = {
         let node = LockNode::new();
         let mut guard = LIVE_WIFI.lock(&node);
         let Some(live) = guard.as_mut() else { return };
         drain_wifi_rx_locked(live, &mut rx_frames);
-    }
+        collect_wifi_link_signal_locked(live)
+    };
     deliver_wifi_rx(&rx_frames);
+    apply_wifi_link_signal(signal);
 }
 
 #[cfg(all(
@@ -1439,22 +1734,25 @@ pub fn start_wifi_poller() {}
 fn wifi_tx_post(frame: &[u8]) -> Result<bool> {
     ensure_wifi_poller();
     let mut rx_frames = Vec::new();
-    let result = {
+    let (result, signal) = {
         let node = LockNode::new();
         let mut guard = LIVE_WIFI.lock(&node);
         let Some(live) = guard.as_mut() else {
             return Err("wifi: not initialized");
         };
         drain_wifi_rx_locked(live, &mut rx_frames);
-        match live.dev.tx_frame(frame) {
+        let signal = collect_wifi_link_signal_locked(live);
+        let result = match live.dev.tx_frame(frame) {
             Ok(()) => {
                 live.tx_count = live.tx_count.wrapping_add(1);
                 Ok(true)
             }
             Err(e) => Err(e),
-        }
+        };
+        (result, signal)
     };
     deliver_wifi_rx(&rx_frames);
+    apply_wifi_link_signal(signal);
     result
 }
 
@@ -1483,6 +1781,40 @@ fn wifi_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
 ))]
 fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
     ensure_wifi_poller();
+    {
+        let node = LockNode::new();
+        let mut guard = LIVE_WIFI.lock(&node);
+        let Some(live) = guard.as_mut() else {
+            return Err("wifi: not initialized");
+        };
+        if let Err(e) = live.dev.start_scan() {
+            println!("raspi4b: wifi scan start err: {e}");
+            return Err(e);
+        }
+    }
+    let mut done = false;
+    for attempt in 0..5000u32 {
+        let mut step_frames = Vec::new();
+        let (complete, signal) = {
+            let node = LockNode::new();
+            let mut guard = LIVE_WIFI.lock(&node);
+            let Some(live) = guard.as_mut() else {
+                return Err("wifi: not initialized");
+            };
+            drain_wifi_rx_locked(live, &mut step_frames);
+            let signal = collect_wifi_link_signal_locked(live);
+            (live.dev.scan_complete(), signal)
+        };
+        deliver_wifi_rx(&step_frames);
+        apply_wifi_link_signal(signal);
+        if complete {
+            done = true;
+            break;
+        }
+        if attempt + 1 < 5000 {
+            wifi_wait_ms(1);
+        }
+    }
     let mut rx_frames = Vec::new();
     let result = {
         let node = LockNode::new();
@@ -1490,16 +1822,61 @@ fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
         let Some(live) = guard.as_mut() else {
             return Err("wifi: not initialized");
         };
-        let res = live.dev.scan_blocking(5000);
-        match &res {
-            Ok(list) => println!("raspi4b: wifi scan ok ({} networks)", list.len()),
-            Err(e) => println!("raspi4b: wifi scan err: {e}"),
-        }
+        let res = if done {
+            Ok(live.dev.scan_results().to_vec())
+        } else {
+            Err("brcmf: scan timeout")
+        };
         drain_wifi_rx_locked(live, &mut rx_frames);
         res
     };
     deliver_wifi_rx(&rx_frames);
+    match &result {
+        Ok(list) => println!("raspi4b: wifi scan ok ({} networks)", list.len()),
+        Err(e) => println!("raspi4b: wifi scan err: {e}"),
+    }
     result
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+const WIFI_CONNECT_TIMEOUT_MS: u32 = 10_000;
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+fn wifi_link_info_locked(live: &mut LiveWifi, essid: &[u8]) -> Result<WifiLinkInfo> {
+    let mut info = live.dev.link_info().ok_or("wifi: no link info")?;
+    if info.bssid == [0u8; 6]
+        && let Ok(st) = live.dev.query_status()
+    {
+        if st.bssid != [0u8; 6] {
+            info.bssid = st.bssid;
+        }
+        info.rssi = st.rssi;
+        if st.channel != 0 {
+            info.channel = st.channel;
+        }
+    }
+    if info.bssid == [0u8; 6]
+        && let Some(e) = live.dev.scan_results().iter().find(|e| e.essid == essid)
+    {
+        info = WifiLinkInfo {
+            bssid: e.bssid,
+            rssi: e.rssi,
+            channel: e.channel,
+        };
+    }
+    Ok(info)
 }
 
 #[cfg(all(
@@ -1515,107 +1892,139 @@ fn wifi_connect(
     psk: Option<&[u8]>,
 ) -> Result<WifiLinkInfo> {
     ensure_wifi_poller();
-    let mut rx_frames = Vec::new();
-    let result = {
-        let node = LockNode::new();
-        let mut guard = LIVE_WIFI.lock(&node);
-        let Some(live) = guard.as_mut() else {
-            return Err("wifi: not initialized");
-        };
-        (|| -> Result<WifiLinkInfo> {
+    WIFI_CONNECTING.store(true, core::sync::atomic::Ordering::Release);
+    let result = (|| -> Result<WifiLinkInfo> {
+        {
+            let node = LockNode::new();
+            let mut guard = LIVE_WIFI.lock(&node);
+            let Some(live) = guard.as_mut() else {
+                return Err("wifi: not initialized");
+            };
             match security {
-                WifiSecurity::Open => {
-                    live.dev.connect_open(essid)?;
-                    let mut info = live.dev.link_info().unwrap_or(WifiLinkInfo {
-                        bssid: [0u8; 6],
-                        rssi: 0,
-                        channel: 0,
-                    });
-                    if info.bssid == [0u8; 6]
-                        && let Some(e) =
-                            live.dev.scan_results().iter().find(|e| e.essid == essid)
-                    {
-                        info = WifiLinkInfo {
-                            bssid: e.bssid,
-                            rssi: e.rssi,
-                            channel: e.channel,
-                        };
-                    }
-                    Ok(info)
-                }
+                WifiSecurity::Open => live.dev.connect_open(essid)?,
                 WifiSecurity::Wpa2 | WifiSecurity::Wpa3 => {
                     let psk = psk.ok_or("wifi: psk required")?;
                     live.dev.connect_wpa2_psk_fwsup(essid, psk)?;
-                    let mut connected = false;
-                    for _ in 0..10_000 {
-                        match live.dev.rx_next_frame() {
-                            Ok(Some(f)) => {
-                                live.rx_count = live.rx_count.wrapping_add(1);
-                                rx_frames.push(f);
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                println!("raspi4b: wifi connect rx err: {e}");
-                            }
-                        }
-                        if let Some((ev, st, reason, flags)) = live.dev.take_last_event() {
-                            println!(
-                                "raspi4b: wifi ev type={ev} status={st} reason={reason} flags=0x{flags:x}"
-                            );
-                        }
-                        if let Some(err) = live.dev.assoc_error() {
-                            let _ = live.dev.disconnect();
-                            return Err(err);
-                        }
-                        if live.dev.is_connected() {
-                            connected = true;
-                            break;
-                        }
-                        wait_us(1000);
-                    }
-                    if !connected {
-                        let _ = live.dev.disconnect();
-                        return Err("wifi: association timeout");
-                    }
-                    let mut info = live.dev.link_info().ok_or("wifi: no link info")?;
-                    if info.bssid == [0u8; 6]
-                        && let Ok(st) = live.dev.query_status()
-                    {
-                        if st.bssid != [0u8; 6] {
-                            info.bssid = st.bssid;
-                        }
-                        info.rssi = st.rssi;
-                        if st.channel != 0 {
-                            info.channel = st.channel;
-                        }
-                    }
-                    if info.bssid == [0u8; 6]
-                        && let Some(e) =
-                            live.dev.scan_results().iter().find(|e| e.essid == essid)
-                    {
-                        info = WifiLinkInfo {
-                            bssid: e.bssid,
-                            rssi: e.rssi,
-                            channel: e.channel,
-                        };
-                    }
-                    println!(
-                        "raspi4b: wifi connected bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} rssi={}",
-                        info.bssid[0],
-                        info.bssid[1],
-                        info.bssid[2],
-                        info.bssid[3],
-                        info.bssid[4],
-                        info.bssid[5],
-                        info.channel,
-                        info.rssi,
-                    );
-                    Ok(info)
                 }
             }
-        })()
-    };
-    deliver_wifi_rx(&rx_frames);
+        }
+        let mut connected = false;
+        let mut rx_errors_logged = 0u32;
+        for attempt in 0..WIFI_CONNECT_TIMEOUT_MS {
+            enum WaitOutcome {
+                Pending,
+                Connected,
+                Failed(&'static str),
+            }
+            let mut step_frames = Vec::new();
+            let outcome = {
+                let node = LockNode::new();
+                let mut guard = LIVE_WIFI.lock(&node);
+                let Some(live) = guard.as_mut() else {
+                    return Err("wifi: not initialized");
+                };
+                for _ in 0..64 {
+                    match live.dev.rx_next_frame() {
+                        Ok(Some(f)) => {
+                            live.rx_count = live.rx_count.wrapping_add(1);
+                            step_frames.push(f);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            if rx_errors_logged < 8 {
+                                println!("raspi4b: wifi connect rx err: {e}");
+                                rx_errors_logged += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+                while let Some((ev, st, reason, flags)) = live.dev.take_last_event() {
+                    println!(
+                        "raspi4b: wifi ev type={ev} status={st} reason={reason} flags=0x{flags:x}"
+                    );
+                }
+                let lost = live.dev.take_link_lost();
+                let _ = live.dev.take_link_change();
+                if let Some(err) = live.dev.assoc_error() {
+                    if let Err(e) = live.dev.disconnect() {
+                        println!("raspi4b: wifi connect cleanup err: {e}");
+                    }
+                    WaitOutcome::Failed(err)
+                } else if lost {
+                    if let Err(e) = live.dev.disconnect() {
+                        println!("raspi4b: wifi connect cleanup err: {e}");
+                    }
+                    WaitOutcome::Failed("wifi: link lost during association")
+                } else if live.dev.is_connected() && live.dev.link_up() {
+                    WaitOutcome::Connected
+                } else {
+                    WaitOutcome::Pending
+                }
+            };
+            deliver_wifi_rx(&step_frames);
+            match outcome {
+                WaitOutcome::Connected => {
+                    connected = true;
+                    break;
+                }
+                WaitOutcome::Failed(err) => {
+                    println!("raspi4b: wifi connect failed: {err}");
+                    return Err(err);
+                }
+                WaitOutcome::Pending => {}
+            }
+            if attempt + 1 < WIFI_CONNECT_TIMEOUT_MS {
+                wifi_wait_ms(1);
+            }
+        }
+        if !connected {
+            {
+                let node = LockNode::new();
+                let mut guard = LIVE_WIFI.lock(&node);
+                if let Some(live) = guard.as_mut()
+                    && let Err(e) = live.dev.disconnect()
+                {
+                    println!("raspi4b: wifi connect cleanup err: {e}");
+                }
+            }
+            println!("raspi4b: wifi connect timeout after {WIFI_CONNECT_TIMEOUT_MS} ms");
+            return Err("wifi: association timeout");
+        }
+        let info = {
+            let node = LockNode::new();
+            let mut guard = LIVE_WIFI.lock(&node);
+            let Some(live) = guard.as_mut() else {
+                return Err("wifi: not initialized");
+            };
+            match wifi_link_info_locked(live, essid) {
+                Ok(info) => info,
+                Err(e) => {
+                    println!("raspi4b: wifi connect link info err: {e}");
+                    let _ = live.dev.disconnect();
+                    return Err(e);
+                }
+            }
+        };
+        println!(
+            "raspi4b: wifi connected bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} rssi={}",
+            info.bssid[0],
+            info.bssid[1],
+            info.bssid[2],
+            info.bssid[3],
+            info.bssid[4],
+            info.bssid[5],
+            info.channel,
+            info.rssi,
+        );
+        Ok(info)
+    })();
+    if let Err(e) = &result
+        && *e != "wifi: association timeout"
+    {
+        println!("raspi4b: wifi connect err: {e}");
+    }
+    WIFI_CONNECTING.store(false, core::sync::atomic::Ordering::Release);
     result
 }
 
@@ -1633,7 +2042,11 @@ fn wifi_disconnect() -> Result<()> {
     let Some(live) = guard.as_mut() else {
         return Err("wifi: not initialized");
     };
-    live.dev.disconnect()
+    let res = live.dev.disconnect();
+    if let Err(e) = &res {
+        println!("raspi4b: wifi disconnect err: {e}");
+    }
+    res
 }
 
 #[cfg(all(
@@ -1695,7 +2108,7 @@ fn wifi_power_reset() -> Result<()> {
         {
             cfg_ok = false;
         }
-        wait_us(if state == 0 { 20_000 } else { 200_000 });
+        wifi_wait_ms(if state == 0 { 20 } else { 200 });
     }
     if cfg_ok {
         return Ok(());
@@ -1713,7 +2126,7 @@ fn wifi_power_reset() -> Result<()> {
                 words[1], words[2], words[4], words[5], words[6]
             );
         }
-        wait_us(if state == 0 { 20_000 } else { 200_000 });
+        wifi_wait_ms(if state == 0 { 20 } else { 200 });
     }
     if state_ok { Ok(()) } else { Err("bcm2711 mbox: wl_on gpio failed") }
 }
@@ -1737,7 +2150,7 @@ fn wifi_power_reset() -> Result<()> {
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-fn load_wifi_blob(fat: &Fat32, names: &[&[u8]]) -> Option<Vec<u8>> {
+fn load_wifi_blob<S: SectorSource>(fat: &mut Fat32<S>, names: &[&[u8]]) -> Option<Vec<u8>> {
     let label = names
         .first()
         .and_then(|name| core::str::from_utf8(name).ok())
@@ -1861,19 +2274,19 @@ fn init_wifi(dt: &DeviceTree) {
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 fn init_wifi_at(base: u64, len: usize) {
-    let fat = match Fat32::open() {
+    let mut fat = match Fat32::open(SdSectorSource) {
         Ok(f) => f,
         Err(e) => {
             println!("raspi4b: wifi boot media unavailable ({e}) — ethernet only");
             return;
         }
     };
-    let fw = match load_wifi_blob(&fat, &[b"brcmfmac43455-sdio.bin"]) {
+    let fw = match load_wifi_blob(&mut fat, &[b"brcmfmac43455-sdio.bin"]) {
         Some(v) => v,
         None => return,
     };
     let nvram = match load_wifi_blob(
-        &fat,
+        &mut fat,
         &[
             b"brcmfmac43455-sdio.txt",
             b"brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
@@ -1882,7 +2295,7 @@ fn init_wifi_at(base: u64, len: usize) {
         Some(v) => v,
         None => return,
     };
-    let clm = match load_wifi_blob(&fat, &[b"brcmfmac43455-sdio.clm_blob"]) {
+    let clm = match load_wifi_blob(&mut fat, &[b"brcmfmac43455-sdio.clm_blob"]) {
         Some(v) => v,
         None => return,
     };
@@ -1925,7 +2338,7 @@ fn init_wifi_at(base: u64, len: usize) {
         println!("raspi4b: wifi emmc1 host init failed — ethernet only");
         return;
     }
-    wait_us(10_000);
+    wifi_wait_ms(10);
     if host.go_idle_state().is_err() {
         let _ = host.reset_cmd();
     }
@@ -1956,7 +2369,7 @@ fn init_wifi_at(base: u64, len: usize) {
                 }
             }
         }
-        wait_us(5_000);
+        wifi_wait_ms(5);
     }
     if !ready {
         let sts = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_PRESENT_STATE);
@@ -2053,7 +2466,12 @@ fn init_wifi_at(base: u64, len: usize) {
     let _ = dev.enable_sdio_irq();
     {
         let node = LockNode::new();
-        *LIVE_WIFI.lock(&node) = Some(LiveWifi { dev, tx_count: 0, rx_count: 0 });
+        *LIVE_WIFI.lock(&node) = Some(LiveWifi {
+            dev,
+            tx_count: 0,
+            rx_count: 0,
+            rx_errors: 0,
+        });
     }
     let ops = WifiDriverOps {
         mac,
@@ -2491,4 +2909,194 @@ pub fn init_devices(dt: &DeviceTree) {
     ))]
     init_wifi(dt);
     let _ = probe_pci_table_cmdline(&[VL805_DEVICE], PCI_DRIVERS, &mut ctx, cmdline);
+}
+
+#[cfg(all(
+    test,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+mod wifi_fat_tests {
+    use super::*;
+
+    struct MockDisk {
+        data: Vec<u8>,
+        reads: Vec<(u64, usize)>,
+    }
+
+    impl MockDisk {
+        fn new(data: Vec<u8>) -> Self {
+            Self { data, reads: Vec::new() }
+        }
+    }
+
+    impl SectorSource for MockDisk {
+        fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+            if buf.is_empty() || !buf.len().is_multiple_of(FAT_SECTOR_SIZE) {
+                return Err("mock disk: bad sector buffer");
+            }
+            let start = usize::try_from(lba)
+                .ok()
+                .and_then(|l| l.checked_mul(FAT_SECTOR_SIZE))
+                .ok_or("mock disk: lba overflow")?;
+            let end = start.checked_add(buf.len()).ok_or("mock disk: range overflow")?;
+            if end > self.data.len() {
+                return Err("mock disk: out of range");
+            }
+            buf.copy_from_slice(&self.data[start..end]);
+            self.reads.push((lba, buf.len()));
+            Ok(())
+        }
+    }
+
+    const SECTORS: usize = 256;
+    const FAT_LBA: u64 = 1;
+    const FAT_SIZE_SECTORS: u32 = 2;
+    const RESERVED_SECTORS: u16 = 1;
+    const ROOT_CLUSTER: u32 = 2;
+    const FILE_CLUSTER: u32 = 3;
+    const DATA_LBA: u64 = FAT_LBA + FAT_SIZE_SECTORS as u64;
+
+    fn lba_of_cluster(cluster: u32) -> u64 {
+        DATA_LBA + u64::from(cluster - 2)
+    }
+
+    fn set_fat_entry(disk: &mut [u8], cluster: u32, value: u32) {
+        let off = u64::from(cluster) * 4;
+        let sector = FAT_LBA + off / FAT_SECTOR_SIZE as u64;
+        let idx = (off % FAT_SECTOR_SIZE as u64) as usize;
+        let start = sector as usize * FAT_SECTOR_SIZE + idx;
+        disk[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn fat32_disk(payload: u8) -> Vec<u8> {
+        let mut disk = alloc::vec![0u8; SECTORS * FAT_SECTOR_SIZE];
+        let bpb = &mut disk[..FAT_SECTOR_SIZE];
+        bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+        bpb[13] = 1;
+        bpb[14..16].copy_from_slice(&RESERVED_SECTORS.to_le_bytes());
+        bpb[16] = 1;
+        bpb[32..36].copy_from_slice(&(SECTORS as u32).to_le_bytes());
+        bpb[36..40].copy_from_slice(&FAT_SIZE_SECTORS.to_le_bytes());
+        bpb[44..48].copy_from_slice(&ROOT_CLUSTER.to_le_bytes());
+        set_fat_entry(&mut disk, 0, 0x0FFF_FFF8);
+        set_fat_entry(&mut disk, 1, 0x0FFF_FFFF);
+        set_fat_entry(&mut disk, ROOT_CLUSTER, 0x0FFF_FFFF);
+        set_fat_entry(&mut disk, FILE_CLUSTER, FILE_CLUSTER + 1);
+        set_fat_entry(&mut disk, FILE_CLUSTER + 1, 0x0FFF_FFFF);
+        set_fat_entry(&mut disk, 130, 0x0FFF_FFFF);
+
+        let root = lba_of_cluster(ROOT_CLUSTER) as usize * FAT_SECTOR_SIZE;
+        let e = &mut disk[root..root + 32];
+        e[0..8].copy_from_slice(b"FW      ");
+        e[8..11].copy_from_slice(b"BIN");
+        e[11] = 0x20;
+        e[26..28].copy_from_slice(&(FILE_CLUSTER as u16).to_le_bytes());
+        e[28..32].copy_from_slice(&1024u32.to_le_bytes());
+
+        let c3 = lba_of_cluster(FILE_CLUSTER) as usize * FAT_SECTOR_SIZE;
+        disk[c3..c3 + FAT_SECTOR_SIZE].fill(payload);
+        let c4 = lba_of_cluster(FILE_CLUSTER + 1) as usize * FAT_SECTOR_SIZE;
+        disk[c4..c4 + FAT_SECTOR_SIZE].fill(payload.wrapping_add(1));
+        disk
+    }
+
+    #[test]
+    fn fat32_caches_directory_and_fat_sectors() {
+        let mut fat = Fat32::open(MockDisk::new(fat32_disk(0xA5))).unwrap();
+        assert_eq!(fat.source.reads, [(0, FAT_SECTOR_SIZE)]);
+
+        let found = fat.find_in_dir(ROOT_CLUSTER, b"FW.BIN").unwrap().unwrap();
+        assert_eq!(found, (false, FILE_CLUSTER, 1024));
+        assert!(fat.source.reads.iter().any(|&(lba, len)| lba == FAT_LBA && len == 512));
+        assert!(
+            fat.source
+                .reads
+                .iter()
+                .any(|&(lba, len)| lba == lba_of_cluster(ROOT_CLUSTER) && len == 512)
+        );
+        assert_eq!(fat.dir_cache.len(), 1);
+        assert_eq!(fat.dir_cache[0].cluster, ROOT_CLUSTER);
+        assert_eq!(fat.dir_cache[0].chain, vec![ROOT_CLUSTER]);
+
+        let after_first = fat.source.reads.len();
+        let again = fat.find_in_dir(ROOT_CLUSTER, b"FW.BIN").unwrap().unwrap();
+        assert_eq!(again, found);
+        assert_eq!(fat.find_in_dir(ROOT_CLUSTER, b"MISSING.BIN").unwrap(), None);
+        assert_eq!(
+            fat.source.reads.len(),
+            after_first,
+            "cached directory lookups must not issue disk reads"
+        );
+
+        let before_chain = fat.source.reads.len();
+        let data = fat.read_chain(FILE_CLUSTER, 4096).unwrap();
+        assert_eq!(data.len(), 1024);
+        assert!(data[..512].iter().all(|&b| b == 0xA5));
+        assert!(data[512..].iter().all(|&b| b == 0xA6));
+        assert_eq!(
+            &fat.source.reads[before_chain..],
+            &[(lba_of_cluster(FILE_CLUSTER), 1024)],
+            "contiguous clusters are read as one run and FAT entries hit the cache"
+        );
+
+        let before_repeat = fat.source.reads.len();
+        let data2 = fat.read_chain(FILE_CLUSTER, 4096).unwrap();
+        assert_eq!(data, data2);
+        assert_eq!(
+            &fat.source.reads[before_repeat..],
+            &[(lba_of_cluster(FILE_CLUSTER), 1024)]
+        );
+
+        // Same FAT sector hits; a different FAT sector misses once then hits.
+        let before_fat = fat.source.reads.len();
+        assert_eq!(fat.next_cluster(FILE_CLUSTER).unwrap(), Some(FILE_CLUSTER + 1));
+        assert_eq!(fat.next_cluster(FILE_CLUSTER).unwrap(), Some(FILE_CLUSTER + 1));
+        assert_eq!(fat.source.reads.len(), before_fat);
+
+        let before_other = fat.source.reads.len();
+        assert_eq!(fat.next_cluster(130).unwrap(), None);
+        assert_eq!(fat.source.reads.len(), before_other + 1);
+        assert_eq!(fat.source.reads.last().copied(), Some((FAT_LBA + 1, 512)));
+        assert_eq!(fat.next_cluster(130).unwrap(), None);
+        assert_eq!(fat.source.reads.len(), before_other + 1);
+    }
+
+    #[test]
+    fn fat32_fat_cache_is_bounded() {
+        let mut fat = Fat32 {
+            source: MockDisk::new(alloc::vec![0u8; 32 * FAT_SECTOR_SIZE]),
+            sectors_per_cluster: 1,
+            fat_lba: FAT_LBA,
+            data_lba: DATA_LBA,
+            root_cluster: ROOT_CLUSTER,
+            cluster_count: 64,
+            fat_cache: Vec::new(),
+            dir_cache: Vec::new(),
+        };
+        for i in 0..(FAT_CACHE_CAPACITY + 4) as u64 {
+            fat.fat_entry(FAT_LBA + i, 0).unwrap();
+        }
+        assert_eq!(fat.fat_cache.len(), FAT_CACHE_CAPACITY);
+        assert_eq!(fat.fat_cache[0].lba, FAT_LBA + 4);
+        assert_eq!(
+            fat.fat_cache.last().unwrap().lba,
+            FAT_LBA + (FAT_CACHE_CAPACITY + 3) as u64
+        );
+    }
+
+    #[test]
+    fn fat32_cache_is_per_instance() {
+        let mut a = Fat32::open(MockDisk::new(fat32_disk(0x11))).unwrap();
+        let mut b = Fat32::open(MockDisk::new(fat32_disk(0x22))).unwrap();
+        let da = a.read_chain(FILE_CLUSTER, 4096).unwrap();
+        let db = b.read_chain(FILE_CLUSTER, 4096).unwrap();
+        assert!(da[..512].iter().all(|&x| x == 0x11));
+        assert!(db[..512].iter().all(|&x| x == 0x22));
+        assert!(b.source.reads.iter().any(|&(lba, _)| lba == FAT_LBA));
+        assert!(b.source.reads.iter().any(|&(lba, _)| lba == lba_of_cluster(FILE_CLUSTER)));
+    }
 }
