@@ -140,6 +140,17 @@ fn upper_shadow_stays_visible_over_a_gui_window() {
     let p = m.at(at.x, at.y);
     assert!(near(p, MAGENTA.over(Px::rgba(0, 0, 0, 128))), "{p:?}");
     assert_eq!(m.at(290, 230), MAGENTA);
+
+    // The context menu casts the same drop shadow over the GUI client below it.
+    m.desk.handle_mouse(mouse(60, 60, 4));
+    let menu = m.desk.menu.as_ref().unwrap().rect();
+    m.present(FAR);
+    let cast = Point::new(menu.max.x + 3, menu.min.y + 10);
+    assert!(m.desk.geometry(m.gui).unwrap().publish().unwrap().contains(cast));
+    assert!(!menu.contains(cast));
+    let p = m.at(cast.x, cast.y);
+    assert!(near(p, MAGENTA.over(Px::rgba(0, 0, 0, 128))), "menu shadow {p:?}");
+    assert_eq!(m.at(menu.max.x + 9, menu.min.y + 10), MAGENTA);
 }
 
 #[test]

@@ -577,9 +577,14 @@ fn center_on_canvas(src: &Image, w: u32, h: u32, bg: Rgba) -> Image {
 }
 
 fn ensure_initial_square_window() {
-    let Ok(text) = std::fs::read_to_string("/dev/wctl") else {
+    let Ok(mut wctl) = std::fs::File::open("/dev/wctl") else {
         return;
     };
+    let mut buf = [0u8; 128];
+    let Ok(n) = std::io::Read::read(&mut wctl, &mut buf) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
     let mut nums = text.split_whitespace().filter_map(|t| t.parse::<i32>().ok());
     let (Some(x0), Some(y0), Some(x1), Some(y1)) =
         (nums.next(), nums.next(), nums.next(), nums.next())
@@ -593,7 +598,8 @@ fn ensure_initial_square_window() {
     }
     let side = w.min(h).clamp(88, 220);
     if let Ok(mut wctl) = std::fs::OpenOptions::new().write(true).open("/dev/wctl") {
-        let _ = writeln!(wctl, "resize -r {} {} {} {}", x0, y0, x0 + side, y0 + side);
+        let command = format!("resize -r {} {} {} {}\n", x0, y0, x0 + side, y0 + side);
+        let _ = std::io::Write::write_all(&mut wctl, command.as_bytes());
     }
 }
 

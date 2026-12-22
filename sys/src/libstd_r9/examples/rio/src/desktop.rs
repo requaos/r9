@@ -2058,7 +2058,7 @@ fn frame_strips(r: Rectangle, t: i32) -> Vec<Rectangle> {
 pub fn gui_pieces(desk: &WindowedDesktop) -> Vec<(WinId, Rectangle)> {
     let mut covers: Vec<Rectangle> = Vec::new();
     if let Some(menu) = &desk.menu {
-        covers.push(menu.rect());
+        covers.push(window_extent(menu.rect(), desk.style.resolved.shadow.as_ref()));
     }
     if let Some(sweep) = desk.sweep_frame() {
         covers.extend(frame_strips(sweep, 2));
@@ -2598,8 +2598,16 @@ impl<S: AssetSource> SceneRenderer<S> {
             compositor.paint_layer(frame, clip, Layer::Frame { rect, thickness: 2, color: px(theme.sweep) });
         }
         if let Some(menu) = &desk.menu {
+            let mr = menu.rect();
+            if let Some(spec) = style.resolved.shadow.as_ref() {
+                compositor.paint_layer(
+                    frame,
+                    clip,
+                    Layer::Shadow { window: mr, spec: spec.clone() },
+                );
+            }
             let mut paint = menu_painter(theme, menu);
-            compositor.paint_layer(frame, clip, Layer::Overlay { rect: menu.rect(), paint: paint.as_mut() });
+            compositor.paint_layer(frame, clip, Layer::Overlay { rect: mr, paint: paint.as_mut() });
         }
     }
 }
@@ -2916,7 +2924,12 @@ impl SceneSnapshot {
             }
         }
         if self.menu != new.menu {
-            out.extend(self.menu.iter().chain(&new.menu).map(ContextMenu::rect));
+            out.extend(
+                self.menu
+                    .iter()
+                    .chain(&new.menu)
+                    .map(|menu| ext(menu.rect())),
+            );
         }
         if self.sweep != new.sweep {
             out.extend(self.sweep.iter().chain(&new.sweep).copied());

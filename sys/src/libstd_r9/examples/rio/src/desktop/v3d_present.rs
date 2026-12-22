@@ -308,7 +308,8 @@ impl V3dDesktop {
         // Context menu overlay.
         if let Some(menu) = &desk.menu {
             let mut font = renderer.font_mut();
-            self.emit_menu(&mut scene, theme, menu, &mut font);
+            let shadow = desk.style.resolved.shadow.as_ref();
+            self.emit_menu(&mut scene, theme, menu, shadow, &mut font);
         }
 
         // Pointer cursor on top.
@@ -506,9 +507,15 @@ impl V3dDesktop {
         scene: &mut Scene,
         theme: &crate::theme::Theme,
         menu: &super::ContextMenu,
+        shadow: Option<&ShadowSpec>,
         font: &mut ShellFont,
     ) {
         let mr = menu.rect();
+        if let Some(spec) = shadow
+            && let Some(shadow) = make_shadow(mr, spec)
+        {
+            scene.push(ScenePrimitive::Shadow(shadow));
+        }
         scene.push(ScenePrimitive::Quad(Quad::new(mr, to_draw_color(theme.menu_bg))));
         emit_frame_outline(scene, mr, 2, to_draw_color(theme.menu_border));
         let metrics = font.metrics();

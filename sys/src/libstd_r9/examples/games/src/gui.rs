@@ -152,7 +152,8 @@ fn paint_menu(canvas: &mut Canvas, ops: &[MenuPaint], origin: Point) {
 pub fn wctl_resize(dx: i32, dy: i32) {
     use std::io::Write;
     if let Ok(mut wctl) = std::fs::OpenOptions::new().write(true).open("/dev/wctl") {
-        let _ = write!(wctl, "resize -dx {dx} -dy {dy}");
+        let command = format!("resize -dx {dx} -dy {dy}\n");
+        let _ = wctl.write_all(command.as_bytes());
     }
 }
 

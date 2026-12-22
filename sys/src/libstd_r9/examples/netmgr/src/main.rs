@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -259,7 +259,13 @@ fn run(options: Options) -> Result<(), String> {
 
     loop {
         if let Some(root) = root_screen {
-            sync_window_expansion(&engine, root, &mut prev_expanded, &mut collapsed_rect);
+            sync_window_expansion(
+                &engine,
+                root,
+                Some(display.screen_rect()),
+                &mut prev_expanded,
+                &mut collapsed_rect,
+            );
         }
         if dirty {
             let rect = display.screen_rect();
@@ -357,8 +363,7 @@ fn initial_window_rect(screen: Rectangle, width: i32, height: i32) -> Rectangle 
     Rectangle::from_coords(x0, y0, x0 + w, y0 + h)
 }
 
-fn read_wctl_rect() -> Option<Rectangle> {
-    let text = std::fs::read_to_string("/dev/wctl").ok()?;
+fn parse_wctl_rect(text: &str) -> Option<Rectangle> {
     let mut nums = text.split_whitespace().filter_map(|t| t.parse::<i32>().ok());
     let (x0, y0, x1, y1) = (nums.next()?, nums.next()?, nums.next()?, nums.next()?);
     if x1 > x0 && y1 > y0 {
@@ -366,6 +371,13 @@ fn read_wctl_rect() -> Option<Rectangle> {
     } else {
         None
     }
+}
+
+fn read_wctl_rect() -> Option<Rectangle> {
+    let mut wctl = std::fs::File::open("/dev/wctl").ok()?;
+    let mut buf = [0u8; 128];
+    let n = wctl.read(&mut buf).ok()?;
+    parse_wctl_rect(&String::from_utf8_lossy(&buf[..n]))
 }
 
 fn compute_expanded_rect(
@@ -395,16 +407,23 @@ fn compute_expanded_rect(
 fn sync_window_expansion(
     engine: &NetMgr,
     root_screen: Rectangle,
+    display_rect: Option<Rectangle>,
     prev_expanded: &mut Option<String>,
     collapsed_rect: &mut Option<Rectangle>,
 ) {
+    let current_rect = || {
+        read_wctl_rect()
+            .or_else(|| display_rect.filter(|r| r.dx() > 0 && r.dy() > 0))
+    };
     let was_expanded = prev_expanded.is_some();
     let is_expanded = engine.expanded.is_some();
     if is_expanded {
         if !was_expanded {
-            *collapsed_rect = read_wctl_rect();
+            *collapsed_rect = current_rect();
         }
-        if let (Some((min_w, min_h)), Some(cur)) = (engine.expanded_min_size(), read_wctl_rect()) {
+        if let (Some((min_w, min_h)), Some(cur)) =
+            (engine.expanded_min_size(), current_rect())
+        {
             let target = compute_expanded_rect(cur, root_screen, min_w, min_h);
             if target != cur {
                 wctl_resize(target);
@@ -422,8 +441,9 @@ fn sync_window_expansion(
 
 fn wctl_resize(rect: Rectangle) {
     if let Ok(mut wctl) = OpenOptions::new().write(true).open("/dev/wctl") {
-        let _ =
-            writeln!(wctl, "resize -r {} {} {} {}", rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+        let command =
+            format!("resize -r {} {} {} {}\n", rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+        let _ = wctl.write_all(command.as_bytes());
     }
 }
 
@@ -450,5 +470,23 @@ mod tests {
         let cur = Rectangle::from_coords(100, 100, 800, 600);
         let expanded = compute_expanded_rect(cur, screen, 380, 300);
         assert_eq!(expanded, cur);
+    }
+
+    #[test]
+    fn wctl_rect_parser_accepts_native_and_wsys_reads() {
+        let native = parse_wctl_rect(" 944           0        1184          88 notcurrent visible\n")
+            .unwrap();
+        assert_eq!(native, Rectangle::from_coords(944, 0, 1184, 88));
+        let wsys = parse_wctl_rect("r 944 0 1184 88\n").unwrap();
+        assert_eq!(wsys, native);
+        assert!(parse_wctl_rect("r 10 10 5 5\n").is_none());
+    }
+
+    #[test]
+    fn expanded_rect_expands_leftward_on_1280_screen() {
+        let screen = Rectangle::from_coords(0, 0, 1280, 720);
+        let cur = Rectangle::from_coords(944, 0, 1184, 88);
+        let expanded = compute_expanded_rect(cur, screen, 396, 335);
+        assert_eq!(expanded, Rectangle::from_coords(788, 0, 1184, 335));
     }
 }

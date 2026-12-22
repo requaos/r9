@@ -397,6 +397,7 @@ pub fn build_ip_details(
 
 pub struct LiveNetBackend {
     roots: Vec<String>,
+    dhcp_after_connect: bool,
 }
 
 impl Default for LiveNetBackend {
@@ -407,7 +408,7 @@ impl Default for LiveNetBackend {
 
 impl LiveNetBackend {
     pub fn new() -> Self {
-        Self { roots: vec!["#l".to_string(), "/net".to_string()] }
+        Self { roots: vec!["#l".to_string(), "/net".to_string()], dhcp_after_connect: true }
     }
 
     pub fn with_roots<I, S>(roots: I) -> Self
@@ -415,7 +416,26 @@ impl LiveNetBackend {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self { roots: roots.into_iter().map(Into::into).collect() }
+        Self {
+            roots: roots.into_iter().map(Into::into).collect(),
+            dhcp_after_connect: false,
+        }
+    }
+
+    fn spawn_dhcp(&self, adapter: &str) {
+        let dev = format!("/net/{adapter}");
+        let mut command = std::process::Command::new("/bin/ipconfig");
+        command
+            .args(["-D", "ether", &dev])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let Ok(mut child) = command.spawn() else { return };
+        let _ = std::thread::Builder::new()
+            .name("netmgr-dhcp".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 
     fn ether_root(&self, adapter: &str) -> Option<String> {
@@ -597,6 +617,9 @@ impl NetBackend for LiveNetBackend {
             .map_err(|e| e.to_string())?;
         let result = self.write_ether(adapter, "wifictl", &line);
         zeroize_string(&mut line);
+        if result.is_ok() && self.dhcp_after_connect {
+            self.spawn_dhcp(adapter);
+        }
         result
     }
 
