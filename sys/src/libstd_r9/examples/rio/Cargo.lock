@@ -114,6 +114,7 @@ dependencies = [
  "html5gum",
  "image",
  "r9-9p",
+ "r9-desktop-config",
  "r9-draw",
  "vte",
 ]
