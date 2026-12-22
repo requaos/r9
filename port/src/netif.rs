@@ -1776,6 +1776,24 @@ pub(crate) fn wifi_disconnect_state(index: usize) -> Result<()> {
     Ok(())
 }
 
+/// Clear a published association after unexpected link loss.  Only an
+/// actually-associated interface transitions; explicit connect's
+/// temporary Associating state and idle/scanning interfaces are no-ops.
+pub(crate) fn wifi_link_lost(index: usize) -> bool {
+    if index >= MAX_ETHERS {
+        return false;
+    }
+    let node = LockNode::new();
+    let mut ng = NETIF.lock(&node);
+    let Some(nif) = ng.slots[index].as_mut() else { return false };
+    let Some(w) = nif.wifi.as_mut() else { return false };
+    if !(w.associated || w.state == WifiLinkState::Connected) {
+        return false;
+    }
+    w.reset_disconnected();
+    true
+}
+
 /// Host-test probe: the current Wi-Fi link state string for interface `index`.
 #[cfg(test)]
 pub(crate) fn wifi_state_for_test(index: usize) -> Option<&'static str> {

@@ -1091,6 +1091,59 @@ fn wifictl_status_connect_disconnect_scan() {
 }
 
 #[test]
+fn wifi_link_lost_clears_only_an_established_association() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_multi_fixtures();
+    reset_wifi_fixtures();
+    let root = devether::attach(b"1").expect("attach ether1");
+
+    // Idle/disconnected: no-op.
+    assert!(!devether::on_wifi_link_lost_if(1));
+    assert!(!netif::link_up_if(1));
+
+    // Explicit connect in progress (Associating inside the driver call):
+    // an unexpected link-lost must not touch the published association.
+    assert!(netif::wifi_begin_connect(1, b"as", WifiSecurity::Open).is_ok());
+    assert_eq!(netif::wifi_state_for_test(1), Some("associating"));
+    assert!(!devether::on_wifi_link_lost_if(1), "Associating is not established association");
+    assert_eq!(netif::wifi_state_for_test(1), Some("associating"));
+    netif::wifi_finish_connect(1, Ok(WifiLinkInfo { bssid: [1; 6], rssi: -40, channel: 1 }))
+        .expect("finish connect");
+    devether::on_link_change_if(1, true);
+    netif::wifi_begin_scan(1).expect("scan");
+    let _ = netif::wifi_finish_scan(
+        1,
+        Ok(vec![WifiScanEntry {
+            essid: b"Saved".to_vec(),
+            bssid: [9; 6],
+            rssi: -50,
+            channel: 6,
+            security: WifiSecurity::Open,
+        }]),
+    );
+    assert_eq!(netif::wifi_state_for_test(1), Some("connected"), "scan restores connected");
+
+    // Established association: clears state and preserves scan results.
+    let before = netif::link_generation_if(1);
+    assert!(devether::on_wifi_link_lost_if(1));
+    assert_eq!(netif::wifi_state_for_test(1), Some("disconnected"));
+    assert!(!netif::link_up_if(1));
+    assert_eq!(netif::link_generation_if(1), before + 1);
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifistatus").unwrap(),
+        b"state=disconnected\nessid=\nbssid=\nrssi=0\nchannel=0\nsecurity=open\nlink=down\n".to_vec()
+    );
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifiscan").unwrap(),
+        b"Saved\t09:09:09:09:09:09\t-50\t6\topen\t0\n".to_vec()
+    );
+    // Second call is a no-op.
+    let after = netif::link_generation_if(1);
+    assert!(!devether::on_wifi_link_lost_if(1));
+    assert_eq!(netif::link_generation_if(1), after);
+}
+
+#[test]
 fn per_interface_conversations_stats_and_link_are_isolated() {
     let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
     ensure_multi_fixtures();

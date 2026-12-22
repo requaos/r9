@@ -90,6 +90,18 @@ pub fn on_link_change_if(index: usize, up: bool) {
     }
 }
 
+/// Unexpected Wi-Fi association loss for interface `index`: clear the
+/// published association and, when it actually cleared one, drop link
+/// state through the normal per-interface link-change path.  Explicit
+/// connect's temporary Associating state and idle interfaces are no-ops.
+pub fn on_wifi_link_lost_if(index: usize) -> bool {
+    if !crate::netif::wifi_link_lost(index) {
+        return false;
+    }
+    on_link_change_if(index, false);
+    true
+}
+
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
