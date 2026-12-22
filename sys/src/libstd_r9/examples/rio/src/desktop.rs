@@ -3403,6 +3403,66 @@ enum InputEvent {
     Failed(String),
 }
 
+const MAX_DRAIN: usize = 1024;
+type PointerKey = (i32, Option<u8>);
+
+fn push_input_event(
+    event: InputEvent,
+    batch: &mut Vec<InputEvent>,
+    motion_tail: &mut Option<usize>,
+    last_pointer: &mut Option<PointerKey>,
+) {
+    match event {
+        InputEvent::Pointer { sample, at } => {
+            let key = (sample.event.buttons, sample.modifiers);
+            let pure = sample.reset.is_none()
+                && !sample.event.resized
+                && sample.event.buttons & 0x18 == 0;
+            let same = *last_pointer == Some(key);
+            if pure
+                && same
+                && *motion_tail == Some(batch.len().saturating_sub(1))
+                && let Some(InputEvent::Pointer { sample: tail, at: tail_at }) = batch.last_mut()
+            {
+                *tail = sample;
+                *tail_at = at;
+                *last_pointer = Some(key);
+                return;
+            }
+            let mergeable = pure && same;
+            *last_pointer = Some(key);
+            batch.push(InputEvent::Pointer { sample, at });
+            *motion_tail = mergeable.then_some(batch.len() - 1);
+        }
+        other => {
+            batch.push(other);
+            *motion_tail = None;
+        }
+    }
+}
+
+fn drain_input_events(
+    rx: &mpsc::Receiver<InputEvent>,
+    first: Option<InputEvent>,
+    last_pointer: &mut Option<PointerKey>,
+) -> Vec<InputEvent> {
+    let mut batch = Vec::new();
+    let mut motion_tail = None;
+    if let Some(event) = first {
+        push_input_event(event, &mut batch, &mut motion_tail, last_pointer);
+    }
+    for _ in 0..MAX_DRAIN {
+        if batch.len() >= MAX_BATCH {
+            break;
+        }
+        match rx.try_recv() {
+            Ok(event) => push_input_event(event, &mut batch, &mut motion_tail, last_pointer),
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
 fn elapsed_ms(clock: Instant) -> u64 {
     u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -3521,6 +3581,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
+    let mut last_pointer: Option<PointerKey> = None;
 
     if let Some(initial_win) = initial_win {
         let initial_rect = desktop.wm.window(initial_win).map(|w| w.rect).unwrap_or(screen);
@@ -3577,13 +3638,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                 Err(_) => break,
             },
         };
-        let mut batch: Vec<InputEvent> = first.into_iter().collect();
-        while batch.len() < MAX_BATCH {
-            match rx.try_recv() {
-                Ok(event) => batch.push(event),
-                Err(_) => break,
-            }
-        }
+        let mut batch = drain_input_events(&rx, first, &mut last_pointer);
 
         if let Some(seat) = seat.as_mut() {
             seat.sync(
@@ -4458,6 +4513,55 @@ mod tests {
         assert_eq!(row.spans[0].style.fg, Some(StyleColor::Rgb(1, 2, 3)));
         assert_eq!(row.spans[0].style.bg, None);
         assert_eq!(row.spans[1].style.bg, Some(StyleColor::Indexed(196)));
+    }
+
+    #[test]
+    fn drain_input_events_coalesces_pure_motion_and_preserves_transitions() {
+        let (tx, rx) = mpsc::channel();
+        let sample = |x: i32, buttons: i32, mods: Option<u8>| PointerSample {
+            event: MouseEvent { xy: Point::new(x, 10), buttons, msec: x as u32, resized: false },
+            modifiers: mods,
+            reset: None,
+            seq: None,
+        };
+        tx.send(InputEvent::Pointer { sample: sample(1, 1, Some(0)), at: 1 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(2, 1, Some(0)), at: 2 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(3, 1, Some(0)), at: 3 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(4, 3, Some(0)), at: 4 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(5, 3, Some(0)), at: 5 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(6, 3, Some(4)), at: 6 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(7, 3 | 8, Some(4)), at: 7 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(8, 3, Some(4)), at: 8 }).unwrap();
+        tx.send(InputEvent::Rune('a')).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(9, 3, Some(4)), at: 9 }).unwrap();
+        tx.send(InputEvent::Pointer { sample: sample(10, 3, Some(4)), at: 10 }).unwrap();
+        drop(tx);
+        let mut last_pointer = None;
+        let batch = drain_input_events(&rx, None, &mut last_pointer);
+        let pointer_events: Vec<(i32, i32, Option<u8>, u64)> = batch
+            .iter()
+            .filter_map(|event| match event {
+                InputEvent::Pointer { sample, at } => {
+                    Some((sample.event.xy.x, sample.event.buttons, sample.modifiers, *at))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pointer_events,
+            vec![
+                (1, 1, Some(0), 1),
+                (3, 1, Some(0), 3),
+                (4, 3, Some(0), 4),
+                (5, 3, Some(0), 5),
+                (6, 3, Some(4), 6),
+                (7, 3 | 8, Some(4), 7),
+                (8, 3, Some(4), 8),
+                (10, 3, Some(4), 10),
+            ]
+        );
+        assert!(matches!(batch[7], InputEvent::Rune('a')));
+        assert_eq!(last_pointer, Some((3, Some(4))));
     }
 
     #[test]
