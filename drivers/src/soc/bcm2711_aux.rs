@@ -448,12 +448,25 @@ pub fn build_framebuffer_request(
     height: u32,
     depth: u32,
 ) -> Result<usize> {
-    if width == 0 || height == 0 || depth == 0 {
+    build_framebuffer_request_virtual(buf, width, height, width, height, depth)
+}
+
+/// Build a framebuffer request whose virtual surface may be taller than the
+/// physical display, enabling mailbox `SET_VIRTUAL_OFFSET` page flipping.
+pub fn build_framebuffer_request_virtual(
+    buf: &mut [u32],
+    width: u32,
+    height: u32,
+    virt_width: u32,
+    virt_height: u32,
+    depth: u32,
+) -> Result<usize> {
+    if width == 0 || height == 0 || virt_width == 0 || virt_height == 0 || depth == 0 {
         return Err("bcm2711 mbox: invalid framebuffer geometry");
     }
     let mut b = PropertyBuilder::new(buf)?;
     b.push_tag(TAG_SET_PHYS_SIZE, 8, 8, &[width, height])?;
-    b.push_tag(TAG_SET_VIRT_SIZE, 8, 8, &[width, height])?;
+    b.push_tag(TAG_SET_VIRT_SIZE, 8, 8, &[virt_width, virt_height])?;
     b.push_tag(TAG_SET_DEPTH, 4, 4, &[depth])?;
     b.push_tag(TAG_SET_PIXEL_ORDER, 4, 4, &[PIXEL_ORDER_RGB])?;
     b.push_tag(TAG_ALLOCATE_BUFFER, 8, 8, &[FRAMEBUFFER_ALIGNMENT, 0])?;

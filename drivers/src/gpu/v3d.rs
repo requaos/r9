@@ -15,12 +15,14 @@ pub const V3D_REV_2: u32 = 2;
 
 // Hub control & identification registers (V3dBlock::Hub).
 pub const V3D_HUB_AXICFG: usize = 0x0000;
+pub const V3D_HUB_AXICFG_MAX_LEN_MASK: u32 = 0xF;
 pub const V3D_HUB_UIFCFG: usize = 0x0004;
 pub const V3D_HUB_IDENT0: usize = 0x0008;
 pub const V3D_HUB_IDENT1: usize = 0x000C;
 pub const V3D_HUB_IDENT2: usize = 0x0010;
 pub const V3D_HUB_IDENT3: usize = 0x0014;
 
+pub const V3D_HUB_IDENT1_TVER_SHIFT: u32 = 0;
 pub const V3D_HUB_IDENT1_TVER_MASK: u32 = 0xF;
 pub const V3D_HUB_IDENT1_REV_SHIFT: u32 = 4;
 pub const V3D_HUB_IDENT1_REV_MASK: u32 = 0xF << V3D_HUB_IDENT1_REV_SHIFT;
@@ -33,9 +35,11 @@ pub const V3D_HUB_IDENT1_WITH_TFU: u32 = 1 << 17;
 pub const V3D_HUB_IDENT1_WITH_TSY: u32 = 1 << 18;
 pub const V3D_HUB_IDENT1_WITH_MSO: u32 = 1 << 19;
 
+pub const V3D_HUB_IDENT2_L3C_NKB_SHIFT: u32 = 0;
 pub const V3D_HUB_IDENT2_L3C_NKB_MASK: u32 = 0xFF;
 pub const V3D_HUB_IDENT2_WITH_MMU: u32 = 1 << 8;
 
+pub const V3D_HUB_IDENT3_IPIDX_SHIFT: u32 = 0;
 pub const V3D_HUB_IDENT3_IPIDX_MASK: u32 = 0xFF;
 pub const V3D_HUB_IDENT3_IPREV_SHIFT: u32 = 8;
 pub const V3D_HUB_IDENT3_IPREV_MASK: u32 = 0xFF << V3D_HUB_IDENT3_IPREV_SHIFT;
@@ -48,7 +52,9 @@ pub const V3D_HUB_INT_MSK_STS: usize = 0x005C;
 pub const V3D_HUB_INT_MSK_SET: usize = 0x0060;
 pub const V3D_HUB_INT_MSK_CLR: usize = 0x0064;
 
-pub const V3D_HUB_INT_TFUC: u32 = 1 << 2;
+pub const V3D_HUB_INT_TFUF: u32 = 1 << 0;
+pub const V3D_HUB_INT_TFUC: u32 = 1 << 1;
+pub const V3D_HUB_INT_MSO: u32 = 1 << 2;
 pub const V3D_HUB_INT_MMU_CAP: u32 = 1 << 3;
 pub const V3D_HUB_INT_MMU_PTI: u32 = 1 << 4;
 pub const V3D_HUB_INT_MMU_WRV: u32 = 1 << 5;
@@ -82,6 +88,7 @@ pub const V3D_MMUC_CONTROL: usize = 0x1000;
 pub const V3D_MMUC_CONTROL_ENABLE: u32 = 1 << 0;
 pub const V3D_MMUC_CONTROL_FLUSH: u32 = 1 << 1;
 pub const V3D_MMUC_CONTROL_FLUSHING: u32 = 1 << 2;
+pub const V3D_MMUC_CONTROL_CLEAR: u32 = 1 << 3;
 
 pub const V3D_MMU_CTL: usize = 0x1200;
 pub const V3D_MMU_PT_PA_BASE: usize = 0x1204;
@@ -92,9 +99,12 @@ pub const V3D_MMU_ADDR_CAP: usize = 0x1214;
 pub const V3D_MMU_SHOOT_DOWN: usize = 0x1218;
 pub const V3D_MMU_BYPASS_START: usize = 0x121C;
 pub const V3D_MMU_BYPASS_END: usize = 0x1220;
-pub const V3D_MMU_VIO_ADDR: usize = 0x122C;
+/// AXI ID of the access that faulted.
+pub const V3D_MMU_VIO_ID: usize = 0x122C;
+/// Address for illegal PTEs to return.
 pub const V3D_MMU_ILLEGAL_ADDR: usize = 0x1230;
-pub const V3D_MMU_VIO_ID: usize = 0x1234;
+/// Address that faulted.
+pub const V3D_MMU_VIO_ADDR: usize = 0x1234;
 pub const V3D_MMU_DEBUG_INFO: usize = 0x1238;
 
 pub const V3D_MMU_CTL_ENABLE: u32 = 1 << 0;
@@ -125,14 +135,25 @@ pub const V3D_MMU_CTL_INIT: u32 = V3D_MMU_CTL_ENABLE
     | V3D_MMU_CTL_CAP_EXCEEDED_INT
     | V3D_MMU_CTL_CAP_EXCEEDED_ABORT;
 
+pub const V3D_MMU_ILLEGAL_ADDR_ENABLE: u32 = 1 << 31;
+
 pub const V3D_MMU_PAGE_SHIFT: usize = 12;
 pub const V3D_MMU_PAGE_SIZE: usize = 1 << V3D_MMU_PAGE_SHIFT;
 pub const V3D_MMU_PT_ENTRIES: usize = 1 << 20;
 pub const V3D_MMU_PT_BYTES: usize = V3D_MMU_PT_ENTRIES * 4;
 
-pub const V3D_PTE_VALID: u32 = 1 << 29;
-pub const V3D_PTE_WRITEABLE: u32 = 1 << 28;
+pub const V3D_PTE_VALID: u32 = 1 << 28;
+pub const V3D_PTE_WRITEABLE: u32 = 1 << 29;
+pub const V3D_PTE_BIGPAGE: u32 = 1 << 30;
+pub const V3D_PTE_SUPERPAGE: u32 = 1 << 31;
 pub const V3D_PTE_PFN_MASK: u32 = (1 << 28) - 1;
+
+pub const V3D_MMU_PA_WIDTH_SHIFT: u32 = 8;
+pub const V3D_MMU_PA_WIDTH_MASK: u32 = 0xF << V3D_MMU_PA_WIDTH_SHIFT;
+pub const V3D_MMU_VA_WIDTH_SHIFT: u32 = 4;
+pub const V3D_MMU_VA_WIDTH_MASK: u32 = 0xF << V3D_MMU_VA_WIDTH_SHIFT;
+pub const V3D_MMU_VERSION_SHIFT: u32 = 0;
+pub const V3D_MMU_VERSION_MASK: u32 = 0xF;
 
 // Core identification & control registers (V3dBlock::Core0).
 pub const V3D_CORE_IDENT0: usize = 0x0000;
@@ -142,6 +163,8 @@ pub const V3D_CTL_IDENT0: usize = V3D_CORE_IDENT0;
 pub const V3D_CTL_IDENT1: usize = V3D_CORE_IDENT1;
 pub const V3D_CTL_IDENT2: usize = V3D_CORE_IDENT2;
 
+pub const V3D_IDENT0_VER_SHIFT: u32 = 24;
+pub const V3D_IDENT0_VER_MASK: u32 = 0xFF << V3D_IDENT0_VER_SHIFT;
 pub const V3D_IDENT1_REV_MASK: u32 = 0xF;
 pub const V3D_IDENT1_NSLC_SHIFT: u32 = 4;
 pub const V3D_IDENT1_NSLC_MASK: u32 = 0xF << V3D_IDENT1_NSLC_SHIFT;
@@ -149,12 +172,33 @@ pub const V3D_IDENT1_QUPS_SHIFT: u32 = 8;
 pub const V3D_IDENT1_QUPS_MASK: u32 = 0xF << V3D_IDENT1_QUPS_SHIFT;
 pub const V3D_IDENT1_NTMU_SHIFT: u32 = 12;
 pub const V3D_IDENT1_NTMU_MASK: u32 = 0xF << V3D_IDENT1_NTMU_SHIFT;
+pub const V3D_IDENT1_NSEM_SHIFT: u32 = 16;
+pub const V3D_IDENT1_NSEM_MASK: u32 = 0xFF << V3D_IDENT1_NSEM_SHIFT;
+pub const V3D_IDENT1_VPM_SIZE_SHIFT: u32 = 28;
+pub const V3D_IDENT1_VPM_SIZE_MASK: u32 = 0xF << V3D_IDENT1_VPM_SIZE_SHIFT;
+pub const V3D_VPM_SIZE_UNIT: u32 = 8192;
 
 pub const V3D_CTL_MISCCFG: usize = 0x0018;
+pub const V3D_MISCCFG_QRMAXCNT_SHIFT: u32 = 1;
+pub const V3D_MISCCFG_QRMAXCNT_MASK: u32 = 0x7 << V3D_MISCCFG_QRMAXCNT_SHIFT;
 pub const V3D_MISCCFG_OVRTMUOUT: u32 = 1 << 0;
 pub const V3D_CTL_L2CACTL: usize = 0x0020;
+pub const V3D_L2CACTL_L2CCLR: u32 = 1 << 2;
+pub const V3D_L2CACTL_L2CDIS: u32 = 1 << 1;
+pub const V3D_L2CACTL_L2CENA: u32 = 1 << 0;
 pub const V3D_CTL_SLCACTL: usize = 0x0024;
+pub const V3D_SLCACTL_TVCCS_SHIFT: u32 = 24;
+pub const V3D_SLCACTL_TDCCS_SHIFT: u32 = 16;
+pub const V3D_SLCACTL_UCC_SHIFT: u32 = 8;
+pub const V3D_SLCACTL_ICC_SHIFT: u32 = 0;
 pub const V3D_CTL_L2TCACTL: usize = 0x0030;
+pub const V3D_L2TCACTL_TMUWCF: u32 = 1 << 8;
+pub const V3D_L2TCACTL_FLM_SHIFT: u32 = 1;
+pub const V3D_L2TCACTL_FLM_MASK: u32 = 0x3 << V3D_L2TCACTL_FLM_SHIFT;
+pub const V3D_L2TCACTL_FLM_FLUSH: u32 = 0;
+pub const V3D_L2TCACTL_FLM_CLEAR: u32 = 1;
+pub const V3D_L2TCACTL_FLM_CLEAN: u32 = 2;
+pub const V3D_L2TCACTL_L2TFLS: u32 = 1 << 0;
 pub const V3D_CTL_L2TFLSTA: usize = 0x0034;
 pub const V3D_CTL_L2TFLEND: usize = 0x0038;
 
@@ -170,10 +214,14 @@ pub const V3D_INT_FRDONE: u32 = 1 << 0;
 pub const V3D_INT_FLDONE: u32 = 1 << 1;
 pub const V3D_INT_OUTOMEM: u32 = 1 << 2;
 pub const V3D_INT_SPILLUSE: u32 = 1 << 3;
+pub const V3D_INT_TRFB: u32 = 1 << 4;
 pub const V3D_INT_GMPV: u32 = 1 << 5;
 pub const V3D_INT_CSDDONE: u32 = 1 << 7;
-pub const V3D_CORE_IRQS: u32 =
-    V3D_INT_FRDONE | V3D_INT_FLDONE | V3D_INT_OUTOMEM | V3D_INT_SPILLUSE | V3D_INT_GMPV | V3D_INT_CSDDONE;
+pub const V3D_CORE_IRQS: u32 = V3D_INT_FRDONE
+    | V3D_INT_FLDONE
+    | V3D_INT_OUTOMEM
+    | V3D_INT_GMPV
+    | V3D_INT_CSDDONE;
 
 // Control List Executor (CLE) registers (V3dBlock::Core0).
 pub const V3D_CLE_CT0CS: usize = 0x0100;
@@ -182,10 +230,23 @@ pub const V3D_CLE_CT0EA: usize = 0x0108;
 pub const V3D_CLE_CT1EA: usize = 0x010C;
 pub const V3D_CLE_CT0CA: usize = 0x0110;
 pub const V3D_CLE_CT1CA: usize = 0x0114;
+pub const V3D_CLE_CT0RA: usize = 0x0118;
+pub const V3D_CLE_CT1RA: usize = 0x011C;
 pub const V3D_CLE_CT0LC: usize = 0x0120;
 pub const V3D_CLE_CT1LC: usize = 0x0124;
+pub const V3D_CLE_CT0PC: usize = 0x0128;
+pub const V3D_CLE_CT1PC: usize = 0x012C;
+pub const V3D_CLE_PCS: usize = 0x0130;
 pub const V3D_CLE_BFC: usize = 0x0134;
 pub const V3D_CLE_RFC: usize = 0x0138;
+pub const V3D_CLE_TFBC: usize = 0x013C;
+pub const V3D_CLE_TFIT: usize = 0x0140;
+pub const V3D_CLE_CT1CFG: usize = 0x0144;
+pub const V3D_CLE_CT1TILECT: usize = 0x0148;
+pub const V3D_CLE_CT1TSKIP: usize = 0x014C;
+pub const V3D_CLE_CT1PTCT: usize = 0x0150;
+pub const V3D_CLE_CT0SYNC: usize = 0x0154;
+pub const V3D_CLE_CT1SYNC: usize = 0x0158;
 pub const V3D_CLE_CT0QTS: usize = 0x015C;
 pub const V3D_CLE_CT0QBA: usize = 0x0160;
 pub const V3D_CLE_CT1QBA: usize = 0x0164;
@@ -193,6 +254,11 @@ pub const V3D_CLE_CT0QEA: usize = 0x0168;
 pub const V3D_CLE_CT1QEA: usize = 0x016C;
 pub const V3D_CLE_CT0QMA: usize = 0x0170;
 pub const V3D_CLE_CT0QMS: usize = 0x0174;
+pub const V3D_CLE_CT1QCFG: usize = 0x0178;
+
+pub const V3D_CLE_QCFG_ETFILT: u32 = 1 << 7;
+pub const V3D_CLE_QCFG_ETPROC: u32 = 1 << 6;
+pub const V3D_CLE_QCFG_MCDIS: u32 = 1 << 0;
 
 pub const V3D_CTNCS_CTERR: u32 = 1 << 3;
 pub const V3D_CTNCS_CTRUN: u32 = 1 << 5;
@@ -204,6 +270,12 @@ pub const V3D_PTB_BPCA: usize = 0x0300;
 pub const V3D_PTB_BPCS: usize = 0x0304;
 pub const V3D_PTB_BPOA: usize = 0x0308;
 pub const V3D_PTB_BPOS: usize = 0x030C;
+pub const V3D_PTB_BXCF: usize = 0x0310;
+
+// Performance counter registers (V3dBlock::Core0).
+pub const V3D_PCTR_0_EN: usize = 0x0650;
+pub const V3D_PCTR_0_CLR: usize = 0x0654;
+pub const V3D_PCTR_0_OVERFLOW: usize = 0x0658;
 
 // Compute Shader Dispatch (CSD) registers (V3dBlock::Core0).
 pub const V3D_CSD_STATUS: usize = 0x0900;
@@ -215,6 +287,7 @@ pub const V3D_CSD_QUEUED_CFG4: usize = 0x0914;
 pub const V3D_CSD_QUEUED_CFG5: usize = 0x0918;
 pub const V3D_CSD_QUEUED_CFG6: usize = 0x091C;
 pub const V3D_CSD_CURRENT_CFG0: usize = 0x0920;
+pub const V3D_CSD_CURRENT_CFG6: usize = 0x0938;
 pub const V3D_CSD_CURRENT_ID0: usize = 0x093C;
 pub const V3D_CSD_CURRENT_ID1: usize = 0x0940;
 
@@ -233,6 +306,7 @@ pub const ERR_BAD_MAGIC: &str = "v3d: invalid IDENT0 magic";
 pub const ERR_UNSUPPORTED_VER: &str = "v3d: expected V3D 4.2 hardware";
 pub const ERR_NO_CORES: &str = "v3d: hub reports zero cores";
 pub const ERR_NO_MMU: &str = "v3d: hub reports no MMU";
+pub const ERR_NO_QPU: &str = "v3d: core reports zero QPUs";
 pub const ERR_PT_ALIGN: &str = "v3d: page table physical address not 4 KiB aligned";
 pub const ERR_PT_RANGE: &str = "v3d: page table physical address exceeds 44-bit limit";
 pub const ERR_PTE_ALIGN: &str = "v3d: physical page not 4 KiB aligned";
@@ -249,6 +323,8 @@ pub const ERR_CSD_FLAGS: &str = "v3d: CSD shader flags exceed 3 bits";
 pub const ERR_CSD_BUSY: &str = "v3d: CSD queue full";
 pub const ERR_TFU_ADDR: &str = "v3d: TFU input/output GPU addresses must be non-zero";
 pub const ERR_TFU_BUSY: &str = "v3d: TFU queue full";
+pub const ERR_WAIT_TIMEOUT: &str = "v3d: GPU job timeout";
+pub const ERR_GPU_FAULT: &str = "v3d: GPU fault";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V3dBlock {
@@ -283,6 +359,10 @@ pub trait V3dDma {
     fn fence(&self, order: Ordering) {
         core::sync::atomic::fence(order);
     }
+    /// Physical address of the MMU scratch page for illegal accesses.
+    fn mmu_scratch_paddr(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +375,8 @@ pub struct V3dIdent {
     pub core_ident1: u32,
     pub core_ident2: u32,
     pub version: u32,
+    pub rev: u32,
+    pub core_major: u32,
     pub ncores: u32,
     pub with_mmu: bool,
     pub with_tfu: bool,
@@ -302,7 +384,20 @@ pub struct V3dIdent {
     pub l3c_kb: u32,
     pub nslc: u32,
     pub qups: u32,
+    pub qpu_count: u32,
     pub ntmu: u32,
+    pub nsem: u32,
+    pub vpm_size: u32,
+}
+
+impl V3dIdent {
+    pub const fn tech_ver(&self) -> u32 {
+        self.version / 10
+    }
+
+    pub const fn tech_rev(&self) -> u32 {
+        self.version % 10
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +436,7 @@ pub struct BclJob {
     pub qma: Option<u32>,
     pub qms: u32,
     pub enable_qts: bool,
+    pub qts: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,7 +510,7 @@ pub const fn encode_csd_cfg3(
     let base = (wg_size as u32)
         | (((wgs_per_sg & 0xF) as u32) << 8)
         | ((batches_per_sg_m1 as u32) << 12)
-        | (((max_sg_id & 0xF) as u32) << 20);
+        | (((max_sg_id & 0x3F) as u32) << 20);
     if overlap_with_prev {
         base | V3D_CSD_CFG3_OVERLAP_WITH_PREV
     } else {
@@ -448,9 +544,9 @@ pub const fn decode_pte(pte: u32) -> Option<(u64, bool)> {
 }
 
 pub struct V3d<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> {
-    regs: &'a R,
-    dma: &'a D,
-    poll_limit: usize,
+    pub(crate) regs: &'a R,
+    pub(crate) dma: &'a D,
+    pub(crate) poll_limit: usize,
 }
 
 impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
@@ -480,7 +576,7 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
             return Err(ERR_BAD_MAGIC);
         }
 
-        let tver = hub_ident1 & V3D_HUB_IDENT1_TVER_MASK;
+        let tver = (hub_ident1 & V3D_HUB_IDENT1_TVER_MASK) >> V3D_HUB_IDENT1_TVER_SHIFT;
         let rev = (hub_ident1 & V3D_HUB_IDENT1_REV_MASK) >> V3D_HUB_IDENT1_REV_SHIFT;
         let version = tver * 10 + rev;
         if version != V3D_VERSION_42 {
@@ -504,8 +600,18 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
         if (core_ident0 & V3D_IDENT0_MAGIC_MASK) != V3D_IDENT0_MAGIC {
             return Err(ERR_BAD_MAGIC);
         }
+        let core_major = (core_ident0 & V3D_IDENT0_VER_MASK) >> V3D_IDENT0_VER_SHIFT;
+        if core_major != V3D_TVER_4 {
+            return Err(ERR_UNSUPPORTED_VER);
+        }
         if (core_ident1 & V3D_IDENT1_REV_MASK) != V3D_REV_2 {
             return Err(ERR_UNSUPPORTED_VER);
+        }
+        let nslc = (core_ident1 & V3D_IDENT1_NSLC_MASK) >> V3D_IDENT1_NSLC_SHIFT;
+        let qups = (core_ident1 & V3D_IDENT1_QUPS_MASK) >> V3D_IDENT1_QUPS_SHIFT;
+        let qpu_count = nslc * qups;
+        if qpu_count == 0 {
+            return Err(ERR_NO_QPU);
         }
 
         Ok(V3dIdent {
@@ -517,14 +623,20 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
             core_ident1,
             core_ident2,
             version,
+            rev,
+            core_major,
             ncores,
             with_mmu,
             with_tfu: (hub_ident1 & V3D_HUB_IDENT1_WITH_TFU) != 0,
             with_l3c: (hub_ident1 & V3D_HUB_IDENT1_WITH_L3C) != 0,
-            l3c_kb: hub_ident2 & V3D_HUB_IDENT2_L3C_NKB_MASK,
-            nslc: (core_ident1 & V3D_IDENT1_NSLC_MASK) >> V3D_IDENT1_NSLC_SHIFT,
-            qups: (core_ident1 & V3D_IDENT1_QUPS_MASK) >> V3D_IDENT1_QUPS_SHIFT,
+            l3c_kb: (hub_ident2 & V3D_HUB_IDENT2_L3C_NKB_MASK) >> V3D_HUB_IDENT2_L3C_NKB_SHIFT,
+            nslc,
+            qups,
+            qpu_count,
             ntmu: (core_ident1 & V3D_IDENT1_NTMU_MASK) >> V3D_IDENT1_NTMU_SHIFT,
+            nsem: (core_ident1 & V3D_IDENT1_NSEM_MASK) >> V3D_IDENT1_NSEM_SHIFT,
+            vpm_size: ((core_ident1 & V3D_IDENT1_VPM_SIZE_MASK) >> V3D_IDENT1_VPM_SIZE_SHIFT)
+                * V3D_VPM_SIZE_UNIT,
         })
     }
 
@@ -532,11 +644,38 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
         let ident = self.probe()?;
         self.disable_irqs();
         self.reset_cle();
+        self.init_core();
         self.configure_mmu()?;
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CTL_MISCCFG, V3D_MISCCFG_OVRTMUOUT);
         self.enable_irqs();
         Ok(ident)
+    }
+
+    pub fn init_core(&self) {
+        self.regs.write32(V3dBlock::Core0, V3D_CTL_L2TFLSTA, 0);
+        self.regs
+            .write32(V3dBlock::Core0, V3D_CTL_L2TFLEND, u32::MAX);
+    }
+
+    /// Invalidate the texture and slice caches before starting a job.
+    pub fn invalidate_caches(&self) {
+        self.regs.write32(
+            V3dBlock::Core0,
+            V3D_CTL_L2TCACTL,
+            V3D_L2TCACTL_L2TFLS | (V3D_L2TCACTL_FLM_FLUSH << V3D_L2TCACTL_FLM_SHIFT),
+        );
+        self.regs.write32(
+            V3dBlock::Core0,
+            V3D_CTL_SLCACTL,
+            (0xf << V3D_SLCACTL_TVCCS_SHIFT)
+                | (0xf << V3D_SLCACTL_TDCCS_SHIFT)
+                | (0xf << V3D_SLCACTL_UCC_SHIFT)
+                | (0xf << V3D_SLCACTL_ICC_SHIFT),
+        );
+    }
+
+    /// Reinitialize hardware state after a platform GPU reset.
+    pub fn resume_after_reset(&self) -> Result<V3dIdent> {
+        self.init()
     }
 
     pub fn reset_cle(&self) {
@@ -558,13 +697,16 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
 
     pub fn enable_irqs(&self) {
         self.regs
-            .write32(V3dBlock::Hub, V3D_HUB_INT_CLR, V3D_HUB_IRQS);
-        self.regs
             .write32(V3dBlock::Core0, V3D_CTL_INT_CLR, V3D_CORE_IRQS);
+        self.regs.write32(V3dBlock::Hub, V3D_HUB_INT_CLR, V3D_HUB_IRQS);
         self.regs
-            .write32(V3dBlock::Hub, V3D_HUB_INT_MSK_CLR, V3D_HUB_IRQS);
+            .write32(V3dBlock::Core0, V3D_CTL_INT_MSK_SET, !V3D_CORE_IRQS);
         self.regs
             .write32(V3dBlock::Core0, V3D_CTL_INT_MSK_CLR, V3D_CORE_IRQS);
+        self.regs
+            .write32(V3dBlock::Hub, V3D_HUB_INT_MSK_SET, !V3D_HUB_IRQS);
+        self.regs
+            .write32(V3dBlock::Hub, V3D_HUB_INT_MSK_CLR, V3D_HUB_IRQS);
     }
 
     pub fn configure_mmu(&self) -> Result<()> {
@@ -584,6 +726,17 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
             .write32(V3dBlock::Hub, V3D_MMU_PT_PA_BASE, pt_pfn as u32);
         self.regs
             .write32(V3dBlock::Hub, V3D_MMU_CTL, V3D_MMU_CTL_INIT);
+        if let Some(scratch) = self.dma.mmu_scratch_paddr() {
+            if (scratch & (V3D_MMU_PAGE_SIZE as u64 - 1)) != 0 {
+                return Err(ERR_PT_ALIGN);
+            }
+            let scratch_pfn = permission_pfn(scratch)?;
+            self.regs.write32(
+                V3dBlock::Hub,
+                V3D_MMU_ILLEGAL_ADDR,
+                scratch_pfn | V3D_MMU_ILLEGAL_ADDR_ENABLE,
+            );
+        }
         self.regs
             .write32(V3dBlock::Hub, V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_ENABLE);
         self.flush_mmu_tlb()
@@ -598,19 +751,17 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
     }
 
     pub fn flush_mmu_tlb(&self) -> Result<()> {
-        self.poll_mmu_bit_clear(V3D_MMU_CTL, V3D_MMU_CTL_TLB_CLEARING)?;
-
-        let ctl = self.regs.read32(V3dBlock::Hub, V3D_MMU_CTL);
-        self.regs
-            .write32(V3dBlock::Hub, V3D_MMU_CTL, ctl | V3D_MMU_CTL_TLB_CLEAR);
         self.regs.write32(
             V3dBlock::Hub,
             V3D_MMUC_CONTROL,
             V3D_MMUC_CONTROL_FLUSH | V3D_MMUC_CONTROL_ENABLE,
         );
-
-        self.poll_mmu_bit_clear(V3D_MMU_CTL, V3D_MMU_CTL_TLB_CLEARING)?;
         self.poll_mmu_bit_clear(V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_FLUSHING)?;
+
+        let ctl = self.regs.read32(V3dBlock::Hub, V3D_MMU_CTL);
+        self.regs
+            .write32(V3dBlock::Hub, V3D_MMU_CTL, ctl | V3D_MMU_CTL_TLB_CLEAR);
+        self.poll_mmu_bit_clear(V3D_MMU_CTL, V3D_MMU_CTL_TLB_CLEARING)?;
         Ok(())
     }
 
@@ -623,111 +774,15 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
         Err(ERR_MMU_FLUSH_TIMEOUT)
     }
 
-    pub fn map_pages(&self, gpu_va: u32, phys_pages: &[u64], writeable: bool) -> Result<()> {
-        if (gpu_va as usize & (V3D_MMU_PAGE_SIZE - 1)) != 0 {
-            return Err(ERR_VA_ALIGN);
-        }
-        if phys_pages.is_empty() {
-            return Ok(());
-        }
-        let start_idx = (gpu_va as usize) >> V3D_MMU_PAGE_SHIFT;
-        let end_idx = start_idx
-            .checked_add(phys_pages.len())
-            .ok_or(ERR_VA_RANGE)?;
-        if end_idx > V3D_MMU_PT_ENTRIES {
-            return Err(ERR_VA_RANGE);
-        }
-
-        // Validate every physical page before mutating the page table.
-        for &paddr in phys_pages {
-            let _ = encode_pte(paddr, writeable)?;
-        }
-        for (i, &paddr) in phys_pages.iter().enumerate() {
-            let pte = encode_pte(paddr, writeable)?;
-            self.dma.write_pte(start_idx + i, pte)?;
-        }
-
-        self.sync_pt_range(start_idx, phys_pages.len());
-        self.flush_mmu_tlb()
-    }
-
-    pub fn map_range(
-        &self,
-        gpu_va: u32,
-        phys_base: u64,
-        size: usize,
-        writeable: bool,
-    ) -> Result<()> {
-        if (gpu_va as usize & (V3D_MMU_PAGE_SIZE - 1)) != 0
-            || (size & (V3D_MMU_PAGE_SIZE - 1)) != 0
-        {
-            return Err(ERR_VA_ALIGN);
-        }
-        if (phys_base & (V3D_MMU_PAGE_SIZE as u64 - 1)) != 0 {
-            return Err(ERR_PTE_ALIGN);
-        }
-        if size == 0 {
-            return Ok(());
-        }
-
-        let pages = size >> V3D_MMU_PAGE_SHIFT;
-        let start_idx = (gpu_va as usize) >> V3D_MMU_PAGE_SHIFT;
-        let end_idx = start_idx.checked_add(pages).ok_or(ERR_VA_RANGE)?;
-        if end_idx > V3D_MMU_PT_ENTRIES {
-            return Err(ERR_VA_RANGE);
-        }
-        let last_paddr = phys_base
-            .checked_add(((pages - 1) as u64) << V3D_MMU_PAGE_SHIFT)
-            .ok_or(ERR_PTE_RANGE)?;
-        let _ = encode_pte(last_paddr, writeable)?;
-
-        for i in 0..pages {
-            let paddr = phys_base + ((i as u64) << V3D_MMU_PAGE_SHIFT);
-            let pte = encode_pte(paddr, writeable)?;
-            self.dma.write_pte(start_idx + i, pte)?;
-        }
-
-        self.sync_pt_range(start_idx, pages);
-        self.flush_mmu_tlb()
-    }
-
-    pub fn unmap_range(&self, gpu_va: u32, size: usize) -> Result<()> {
-        if (gpu_va as usize & (V3D_MMU_PAGE_SIZE - 1)) != 0
-            || (size & (V3D_MMU_PAGE_SIZE - 1)) != 0
-        {
-            return Err(ERR_VA_ALIGN);
-        }
-        if size == 0 {
-            return Ok(());
-        }
-
-        let pages = size >> V3D_MMU_PAGE_SHIFT;
-        let start_idx = (gpu_va as usize) >> V3D_MMU_PAGE_SHIFT;
-        let end_idx = start_idx.checked_add(pages).ok_or(ERR_VA_RANGE)?;
-        if end_idx > V3D_MMU_PT_ENTRIES {
-            return Err(ERR_VA_RANGE);
-        }
-
-        for i in 0..pages {
-            self.dma.write_pte(start_idx + i, 0)?;
-        }
-
-        self.sync_pt_range(start_idx, pages);
-        self.flush_mmu_tlb()
-    }
-
-    fn sync_pt_range(&self, start_idx: usize, count: usize) {
-        let pt_pa = self.dma.page_table_paddr();
-        let off = (start_idx as u64) * 4;
-        self.dma.sync_for_device(pt_pa + off, count * 4);
-        self.dma.fence(Ordering::Release);
-    }
-
     pub fn mmu_violation_info(&self) -> MmuViolation {
         MmuViolation {
             addr: self.regs.read32(V3dBlock::Hub, V3D_MMU_VIO_ADDR),
             id: self.regs.read32(V3dBlock::Hub, V3D_MMU_VIO_ID),
         }
+    }
+
+    pub fn mmu_debug_info(&self) -> u32 {
+        self.regs.read32(V3dBlock::Hub, V3D_MMU_DEBUG_INFO)
     }
 
     pub fn submit_bcl(&self, job: &BclJob) -> Result<()> {
@@ -741,16 +796,20 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
 
         self.dma.sync_for_device(job.dma_phys, job.dma_len);
         self.dma.fence(Ordering::Release);
+        self.invalidate_caches();
+        self.regs.write32(V3dBlock::Core0, V3D_PTB_BPOS, 0);
 
         if let Some(qma) = job.qma {
             self.regs.write32(V3dBlock::Core0, V3D_CLE_CT0QMA, qma);
             self.regs.write32(V3dBlock::Core0, V3D_CLE_CT0QMS, job.qms);
         }
         if job.enable_qts {
-            self.regs
-                .write32(V3dBlock::Core0, V3D_CLE_CT0QTS, V3D_CLE_CT0QTS_ENABLE);
+            self.regs.write32(
+                V3dBlock::Core0,
+                V3D_CLE_CT0QTS,
+                V3D_CLE_CT0QTS_ENABLE | job.qts,
+            );
         }
-        // Writing CT0QEA triggers execution of the binning command list.
         self.regs.write32(V3dBlock::Core0, V3D_CLE_CT0QBA, job.qba);
         self.regs.write32(V3dBlock::Core0, V3D_CLE_CT0QEA, job.qea);
         Ok(())
@@ -767,8 +826,8 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
 
         self.dma.sync_for_device(job.dma_phys, job.dma_len);
         self.dma.fence(Ordering::Release);
+        self.invalidate_caches();
 
-        // Writing CT1QEA triggers execution of the rendering command list.
         self.regs.write32(V3dBlock::Core0, V3D_CLE_CT1QBA, job.qba);
         self.regs.write32(V3dBlock::Core0, V3D_CLE_CT1QEA, job.qea);
         Ok(())
@@ -798,20 +857,12 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
             self.dma.sync_for_device(phys, len);
         }
         self.dma.fence(Ordering::Release);
+        self.invalidate_caches();
 
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG1, cfgs[1]);
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG2, cfgs[2]);
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG3, cfgs[3]);
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG4, cfgs[4]);
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG5, cfgs[5]);
-        self.regs
-            .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG6, cfgs[6]);
-        // Writing CFG0 kicks off the CSD job on V3D 4.2.
+        for (i, &cfg) in cfgs.iter().enumerate().skip(1) {
+            self.regs
+                .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG0 + i * 4, cfg);
+        }
         self.regs
             .write32(V3dBlock::Core0, V3D_CSD_QUEUED_CFG0, cfgs[0]);
         Ok(())
@@ -843,7 +894,6 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
             self.regs.write32(V3dBlock::Hub, V3D_TFU_COEF2, job.coef[2]);
             self.regs.write32(V3dBlock::Hub, V3D_TFU_COEF3, job.coef[3]);
         }
-        // Writing ICFG with IOC set submits the TFU job and requests TFUC completion IRQ.
         self.regs
             .write32(V3dBlock::Hub, V3D_TFU_ICFG, job.icfg | V3D_TFU_ICFG_IOC);
         Ok(())
@@ -901,8 +951,56 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
         }
     }
 
+    /// Poll core interrupt status for `mask` (without acknowledging) or service MMU faults.
+    pub fn wait_core_irq(&self, mask: u32, limit: usize) -> Result<CoreIrqStatus> {
+        for _ in 0..limit {
+            let hub = self.regs.read32(V3dBlock::Hub, V3D_HUB_INT_STS);
+            if hub & V3D_HUB_INT_MMU_MASK != 0 {
+                let _ = self.handle_hub_irq();
+                return Err(ERR_GPU_FAULT);
+            }
+            let raw = self.regs.read32(V3dBlock::Core0, V3D_CTL_INT_STS);
+            if raw & V3D_INT_OUTOMEM != 0 {
+                let _ = self.handle_core_irq();
+                return Err(ERR_GPU_FAULT);
+            }
+            if raw & V3D_INT_GMPV != 0 {
+                let _ = self.handle_core_irq();
+                return Err(ERR_GPU_FAULT);
+            }
+            if raw & mask != 0 {
+                return Ok(self.handle_core_irq());
+            }
+            core::hint::spin_loop();
+        }
+        Err(ERR_WAIT_TIMEOUT)
+    }
+
+    pub fn wait_tfu_done(&self, limit: usize) -> Result<HubIrqStatus> {
+        for _ in 0..limit {
+            let raw = self.regs.read32(V3dBlock::Hub, V3D_HUB_INT_STS);
+            if raw & V3D_HUB_INT_MMU_MASK != 0 {
+                let _ = self.handle_hub_irq();
+                return Err(ERR_GPU_FAULT);
+            }
+            if raw & V3D_HUB_INT_TFUC != 0 {
+                return Ok(self.handle_hub_irq());
+            }
+            core::hint::spin_loop();
+        }
+        Err(ERR_WAIT_TIMEOUT)
+    }
+
     pub fn sync_output_for_cpu(&self, phys: u64, len: usize) {
         self.dma.fence(Ordering::Acquire);
         self.dma.sync_for_cpu(phys, len);
     }
+}
+
+fn permission_pfn(paddr: u64) -> Result<u32> {
+    let pfn = paddr >> V3D_MMU_PAGE_SHIFT;
+    if pfn > u64::from(u32::MAX) {
+        return Err(ERR_PT_RANGE);
+    }
+    Ok(pfn as u32)
 }

@@ -129,6 +129,8 @@ pub struct SharedSegment {
     /// segment; Pass A pager scans skip the segment while non-zero so page-out
     /// never races with promotion or demotion.
     promo_in_flight: core::sync::atomic::AtomicUsize,
+    /// Non-zero while a native GPU BO owns the segment's pages.
+    external_refs: core::sync::atomic::AtomicUsize,
 }
 
 impl SharedSegment {
@@ -304,6 +306,7 @@ pub(crate) fn attach() -> Result<SharedId, &'static str> {
         pages: ProcLog::new(),
         promo: IrqSpinLock::new("segpromo", LockRank::VmShared, PromoState::new()),
         promo_in_flight: core::sync::atomic::AtomicUsize::new(0),
+        external_refs: core::sync::atomic::AtomicUsize::new(0),
     });
     let node = LockNode::new();
     let mut slots = SHARED_SEGMENTS.lock(&node);
@@ -569,6 +572,38 @@ fn pin_for_pager(id: SharedId) -> Option<(&'static SharedSegment, PromoFlight<'s
     Some((seg, PromoFlight(seg)))
 }
 
+/// Create a native GPU BO segment backed by `frames` (one record per 4 KiB
+/// page). The segment is externally owned until [`release_gpu_bo`].
+#[cfg(dev_exec)]
+pub(crate) fn gpu_bo_attach(frames: &[u64]) -> Result<SharedId, &'static str> {
+    let id = attach()?;
+    let Some(seg) = segment(id) else {
+        return Err("gpu-bo: segment vanished");
+    };
+    for (i, &frame) in frames.iter().enumerate() {
+        let page = i * PAGE_SIZE_4K;
+        let placed = seg.pages.get_or_insert(PageRecord::page(page, frame));
+        if !matches!(placed, Ok(found) if !found.is_block && found.frame == frame) {
+            for j in 0..i {
+                let _ = seg.pages.remove(j * PAGE_SIZE_4K);
+            }
+            release(id);
+            return Err("gpu-bo: page map allocation failed");
+        }
+    }
+    seg.external_refs.store(1, core::sync::atomic::Ordering::Release);
+    Ok(id)
+}
+
+/// Drop the native GPU BO's external reference to a segment.
+#[cfg(dev_exec)]
+pub(crate) fn release_gpu_bo(id: SharedId) {
+    let Some(seg) = segment(id) else { return };
+    if seg.external_refs.swap(0, core::sync::atomic::Ordering::AcqRel) > 0 {
+        release(id);
+    }
+}
+
 /// Release a handle: with no holder left, the segment goes — its frames,
 /// then its map's — and says so, in the exit sweep's style.  The caller
 /// has taken the handle off its own list first.
@@ -607,6 +642,9 @@ pub(crate) fn release(id: SharedId) {
             #[cfg(test)]
             core::hint::spin_loop();
             continue;
+        }
+        if seg.external_refs.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            return;
         }
         break slot.segment.take();
     };

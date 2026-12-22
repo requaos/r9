@@ -36,7 +36,8 @@ drv-k1-aux = []
 drv-bcm2711-aux = []
 drv-simplefb = []
 drv-vc4-display = []
-drv-v3d = []
+drv-bcm2711-v3d = []
+drv-v3d = ["drv-bcm2711-v3d"]
 drv-bcm2711-hevc = []
 drv-bcm2711-unicam = []
 drv-es8388 = []
@@ -72,6 +73,7 @@ all-drivers = [
     "drv-bcm2711-aux",
     "drv-simplefb",
     "drv-vc4-display",
+    "drv-bcm2711-v3d",
     "drv-v3d",
     "drv-bcm2711-hevc",
     "drv-bcm2711-unicam",
@@ -86,6 +88,7 @@ board-q35 = ["drv-virtio"]
 board-raspi3b = []
 board-raspi4b = [
     "drv-bcm2711-aux",
+    "drv-bcm2711-v3d",
     "drv-bcm2711-pcie",
     "drv-bcm2711-bus",
     "drv-bcm2711-audio",

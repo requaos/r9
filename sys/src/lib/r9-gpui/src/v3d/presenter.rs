@@ -1,0 +1,1152 @@
+//! The native V3D scene presenter and its device transport seam.
+
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+
+use r9_draw::{Color, Rectangle};
+
+use crate::atlas::{AtlasKind, AtlasRect, AtlasTile, AtlasUpload, GlyphAtlas};
+use crate::presenter::{
+    GpuWindowFactory, PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter,
+};
+use crate::scene::{Quad, Scene, ScenePrimitive, Shadow};
+
+use super::cl::{
+    self, AttributeRecord, BclConfig, BclDraw, RclClearConfig, ShaderStateRecord,
+    ATTRIBUTE_FLOAT, PRIM_TRIANGLES, sampler_state, texture_shader_state,
+    tmu_config_parameter_0, tmu_config_parameter_1, tmu_config_parameter_2,
+};
+use super::qpu::{
+    UNIFORM_PREFETCH_GUARD, assemble_coordinate_shader, assemble_solid_fragment_shader,
+    assemble_textured_fragment_shader, assemble_vertex_shader,
+};
+
+const ATLAS_DIM: u32 = 1024;
+const ATLAS_BPP_POLY: u32 = 4;
+const ATLAS_BPP_MONO: u32 = 1;
+
+const CODE_OFF_CS: u32 = 0;
+const CODE_OFF_VS: u32 = 256;
+const CODE_OFF_SOLID_FS: u32 = 512;
+const CODE_OFF_MONO_FS: u32 = 1024;
+const CODE_OFF_POLY_FS: u32 = 2048;
+const CODE_BO_SIZE: u32 = 4096;
+
+const OFF_ZERO_UNIFORMS: u32 = 0;
+const OFF_DEFAULTS: u32 = 64;
+const OFF_SAMPLER_STATE: u32 = 128;
+const OFF_MONO_TEX_STATE: u32 = 192;
+const OFF_POLY_TEX_STATE: u32 = 256;
+const DATA_HEADER_BYTES: u32 = 512;
+
+const TLB_CONFIG_RGBA8_F16: u32 = 0xffff_ffff;
+const VCM_BATCHES: u8 = 2;
+
+fn tile_alloc_size(width: u32, height: u32) -> u32 {
+    let tiles_x = width.max(1).div_ceil(64);
+    let tiles_y = height.max(1).div_ceil(64);
+    let initial = align_up(64 * tiles_x * tiles_y, 4096);
+    initial + 8192 + 512 * 1024
+}
+
+/// One GPU buffer object exposed by the native device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct V3dBo {
+    pub id: u32,
+    pub gpu_va: u32,
+    pub size: u32,
+}
+
+/// A submitted control list and its end offset inside the BO.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct V3dJobBo {
+    pub bo: V3dBo,
+    pub end: u32,
+}
+
+/// One native V3D submission.
+#[derive(Clone, Debug)]
+pub struct V3dSubmit {
+    pub bcl: Option<V3dJobBo>,
+    pub rcl: V3dJobBo,
+    /// BOs the CPU wrote for this submission (cache clean before GPU use).
+    pub write_bos: Vec<V3dBo>,
+    pub target_gpu_va: u32,
+    pub tile_alloc_gpu_va: u32,
+    pub tile_alloc_size: u32,
+}
+
+/// The live scanout geometry exported by the native device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct V3dDeviceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub front_gpu_va: u32,
+    pub back_gpu_va: Option<u32>,
+}
+
+/// The safe transport seam between the presenter and the native V3D
+/// kernel/userland device.
+pub trait V3dDevice {
+    fn info(&mut self) -> Result<V3dDeviceInfo, PresenterError>;
+    fn alloc_bo(&mut self, size: u32, align: u32) -> Result<V3dBo, PresenterError>;
+    fn free_bo(&mut self, bo: &V3dBo) -> Result<(), PresenterError>;
+    fn write_bo(&mut self, bo: &V3dBo, offset: u32, data: &[u8]) -> Result<(), PresenterError>;
+    fn read_bo(&mut self, bo: &V3dBo, offset: u32, out: &mut [u8]) -> Result<(), PresenterError>;
+    fn submit(&mut self, submit: &V3dSubmit) -> Result<u64, PresenterError>;
+    fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError>;
+    fn flip(&mut self, back: bool) -> Result<(), PresenterError>;
+}
+
+fn io_error(msg: impl Into<String>) -> PresenterError {
+    PresenterError::Io(io::Error::other(msg.into()))
+}
+
+fn frame_error(msg: &'static str) -> PresenterError {
+    io_error(msg)
+}
+
+fn align_up(v: u32, align: u32) -> u32 {
+    let align = align.max(1);
+    (v + align - 1) & !(align - 1)
+}
+
+fn f32_bytes(v: f32) -> [u8; 4] {
+    v.to_bits().to_le_bytes()
+}
+
+fn color_rgba(c: Color) -> [f32; 4] {
+    [
+        c.r() as f32 / 255.0,
+        c.g() as f32 / 255.0,
+        c.b() as f32 / 255.0,
+        c.a() as f32 / 255.0,
+    ]
+}
+
+fn color_clear_word(c: Color) -> u32 {
+    u32::from(c.r()) | (u32::from(c.g()) << 8) | (u32::from(c.b()) << 16) | (u32::from(c.a()) << 24)
+}
+
+fn rect_intersect(a: Rectangle, b: Rectangle) -> Rectangle {
+    Rectangle::from_coords(
+        a.min.x.max(b.min.x),
+        a.min.y.max(b.min.y),
+        a.max.x.min(b.max.x),
+        a.max.y.min(b.max.y),
+    )
+}
+
+fn clip_rect(bounds: Rectangle, clip: Rectangle, width: u32, height: u32) -> Rectangle {
+    let screen = Rectangle::from_coords(0, 0, width as i32, height as i32);
+    rect_intersect(rect_intersect(bounds, clip), screen)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Vertex {
+    x: f32,
+    y: f32,
+}
+
+fn rounded_rect_points(rect: Rectangle, radii: [f32; 4]) -> Vec<Vertex> {
+    let x0 = rect.min.x as f32;
+    let y0 = rect.min.y as f32;
+    let x1 = rect.max.x as f32;
+    let y1 = rect.max.y as f32;
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let r = radii.map(|r| r.max(0.0).min(max_r));
+    let mut pts = Vec::new();
+    let segments = 6u32;
+    if r[0] > 0.01 {
+        push_arc(&mut pts, x0 + r[0], y0 + r[0], r[0], 180.0, 270.0, segments);
+    } else {
+        pts.push(Vertex { x: x0, y: y0 });
+    }
+    if r[1] > 0.01 {
+        push_arc(&mut pts, x1 - r[1], y0 + r[1], r[1], 270.0, 360.0, segments);
+    } else {
+        pts.push(Vertex { x: x1, y: y0 });
+    }
+    if r[2] > 0.01 {
+        push_arc(&mut pts, x1 - r[2], y1 - r[2], r[2], 0.0, 90.0, segments);
+    } else {
+        pts.push(Vertex { x: x1, y: y1 });
+    }
+    if r[3] > 0.01 {
+        push_arc(&mut pts, x0 + r[3], y1 - r[3], r[3], 90.0, 180.0, segments);
+    } else {
+        pts.push(Vertex { x: x0, y: y1 });
+    }
+    pts
+}
+
+fn push_arc(
+    pts: &mut Vec<Vertex>,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    start: f32,
+    end: f32,
+    segments: u32,
+) {
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let a = (start + (end - start) * t).to_radians();
+        pts.push(Vertex { x: cx + rad * a.cos(), y: cy + rad * a.sin() });
+    }
+}
+
+struct FrameBuilder {
+    data: Vec<u8>,
+    data_va: u32,
+    width: u32,
+    height: u32,
+    code_va: u32,
+    sampler_va: u32,
+    mono_tex_va: u32,
+    poly_tex_va: u32,
+    draws: Vec<BclDraw>,
+}
+
+impl FrameBuilder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        data_va: u32,
+        width: u32,
+        height: u32,
+        code_va: u32,
+        mono_tex_va: u32,
+        poly_tex_va: u32,
+        mono_base: u32,
+        poly_base: u32,
+    ) -> Self {
+        let mut data = vec![0u8; DATA_HEADER_BYTES as usize];
+        let sampler_va = data_va + OFF_SAMPLER_STATE;
+        let sampler = sampler_state(true, true, false, 1, 1, 1, 0.0, 0.0);
+        data[OFF_SAMPLER_STATE as usize..OFF_SAMPLER_STATE as usize + 24].copy_from_slice(&sampler);
+        let mono = texture_shader_state(
+            mono_base,
+            ATLAS_DIM as u16,
+            ATLAS_DIM as u16,
+            1,
+            cl::TEXTURE_DATA_FORMAT_R8,
+            2,
+            2,
+            2,
+            2,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        data[OFF_MONO_TEX_STATE as usize..OFF_MONO_TEX_STATE as usize + 24].copy_from_slice(&mono);
+        let poly = texture_shader_state(
+            poly_base,
+            ATLAS_DIM as u16,
+            ATLAS_DIM as u16,
+            1,
+            cl::TEXTURE_DATA_FORMAT_RGBA8,
+            2,
+            3,
+            4,
+            5,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        data[OFF_POLY_TEX_STATE as usize..OFF_POLY_TEX_STATE as usize + 24].copy_from_slice(&poly);
+        Self {
+            data,
+            data_va,
+            width,
+            height,
+            code_va,
+            sampler_va,
+            mono_tex_va,
+            poly_tex_va,
+            draws: Vec::new(),
+        }
+    }
+
+    fn align(&mut self, align: u32) {
+        let next = align_up(self.data.len() as u32, align) as usize;
+        if next > self.data.len() {
+            self.data.resize(next, 0);
+        }
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> u32 {
+        let off = self.data.len() as u32;
+        self.data.extend_from_slice(bytes);
+        off
+    }
+
+    fn append_vertices(&mut self, points: &[Vertex]) -> (u32, u32) {
+        self.align(16);
+        let off = self.data.len() as u32;
+        if points.len() < 3 {
+            return (off, 0);
+        }
+        let p0 = points[0];
+        let mut count = 0u32;
+        for i in 1..points.len() - 1 {
+            for p in [p0, points[i], points[i + 1]] {
+                let clip_x = p.x / self.width as f32 * 2.0 - 1.0;
+                let clip_y = p.y / self.height as f32 * 2.0 - 1.0;
+                let vpx = ((p.x - self.width as f32 * 0.5) * 256.0).floor() as i32;
+                let vpy = ((p.y - self.height as f32 * 0.5) * 256.0).floor() as i32;
+                let mut vertex = [0u8; 24];
+                vertex[0..4].copy_from_slice(&f32_bytes(clip_x));
+                vertex[4..8].copy_from_slice(&f32_bytes(clip_y));
+                vertex[8..12].copy_from_slice(&f32_bytes(0.5));
+                vertex[12..16].copy_from_slice(&f32_bytes(1.0));
+                vertex[16..20].copy_from_slice(&vpx.to_le_bytes());
+                vertex[20..24].copy_from_slice(&vpy.to_le_bytes());
+                self.data.extend_from_slice(&vertex);
+                count += 1;
+            }
+        }
+        (off, count)
+    }
+
+    fn record_offset(&mut self) -> u32 {
+        self.align(32);
+        self.data.len() as u32
+    }
+
+    fn append_shader_state(
+        &mut self,
+        vertex_gpu_va: u32,
+        _vertex_count: u32,
+        fs_code_off: u32,
+        fs_uniforms: &[u32],
+    ) -> u32 {
+        let record_off = self.record_offset();
+        self.data.resize(record_off as usize + 36 + 32, 0);
+        let uniform_off = align_up(record_off + 68, 4);
+        let uniform_va = self.data_va + uniform_off;
+        let mut record = ShaderStateRecord::new();
+        record.enable_clipping = true;
+        record.disable_implicit_point_line_varyings = true;
+        record.number_of_varyings_in_fragment_shader = 0;
+        record.coordinate_shader_code_address = self.code_va + CODE_OFF_CS;
+        record.vertex_shader_code_address = self.code_va + CODE_OFF_VS;
+        record.fragment_shader_code_address = self.code_va + fs_code_off;
+        record.coordinate_shader_uniforms_address = self.data_va + OFF_ZERO_UNIFORMS;
+        record.vertex_shader_uniforms_address = self.data_va + OFF_ZERO_UNIFORMS;
+        record.fragment_shader_uniforms_address = uniform_va;
+        record.address_of_default_attribute_values = self.data_va + OFF_DEFAULTS;
+        record.coordinate_shader_start_in_final_thread_section = true;
+        record.vertex_shader_start_in_final_thread_section = true;
+        record.fragment_shader_start_in_final_thread_section = false;
+        record.coordinate_shader_4_way_threadable = true;
+        record.vertex_shader_4_way_threadable = true;
+        record.fragment_shader_4_way_threadable = true;
+        record.coordinate_shader_propagate_nans = true;
+        record.vertex_shader_propagate_nans = true;
+        record.fragment_shader_propagate_nans = true;
+        record.coordinate_shader_output_vpm_segment_size = 1;
+        record.vertex_shader_output_vpm_segment_size = 1;
+        record.coordinate_shader_input_vpm_segment_size = 1;
+        record.vertex_shader_input_vpm_segment_size = 1;
+        record.min_coord_shader_input_segments_required_in_play = 1;
+        record.min_vertex_shader_input_segments_required_in_play = 1;
+        record.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = 0;
+        record.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = 0;
+        record.turn_off_early_z_test = true;
+        record.fragment_shader_does_z_writes = false;
+        let record_bytes = record.pack();
+        self.data[record_off as usize..record_off as usize + 36].copy_from_slice(&record_bytes);
+        let attr0 = AttributeRecord {
+            address: vertex_gpu_va,
+            vec_size: 0,
+            kind: ATTRIBUTE_FLOAT,
+            signed_int_type: false,
+            normalized_int_type: false,
+            read_as_int_uint: false,
+            values_read_by_coordinate_shader: 4,
+            values_read_by_vertex_shader: 4,
+            instance_divisor: 0,
+            stride: 24,
+            maximum_index: 0x00ff_ffff,
+        };
+        let attr1 = AttributeRecord {
+            address: vertex_gpu_va + 16,
+            vec_size: 2,
+            kind: ATTRIBUTE_FLOAT,
+            signed_int_type: false,
+            normalized_int_type: false,
+            read_as_int_uint: false,
+            values_read_by_coordinate_shader: 2,
+            values_read_by_vertex_shader: 2,
+            instance_divisor: 0,
+            stride: 24,
+            maximum_index: 0x00ff_ffff,
+        };
+        let attr_off = record_off as usize + 36;
+        self.data[attr_off..attr_off + 16].copy_from_slice(&attr0.pack());
+        self.data[attr_off + 16..attr_off + 32].copy_from_slice(&attr1.pack());
+        let mut words = Vec::with_capacity(fs_uniforms.len());
+        words.extend_from_slice(fs_uniforms);
+        words.resize(fs_uniforms.len() + UNIFORM_PREFETCH_GUARD, 0);
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        if self.data.len() < uniform_off as usize {
+            self.data.resize(uniform_off as usize, 0);
+        }
+        self.append_bytes(&bytes);
+        record_off
+    }
+
+    fn push_clip_draw(
+        &mut self,
+        clip: Rectangle,
+        record_off: u32,
+        vertex_count: u32,
+        blending: bool,
+    ) {
+        let width = clip.dx().max(0) as u32;
+        let height = clip.dy().max(0) as u32;
+        if width == 0 || height == 0 || vertex_count == 0 {
+            return;
+        }
+        self.draws.push(BclDraw {
+            clip_left: clip.min.x.max(0) as u16,
+            clip_bottom: clip.min.y.max(0) as u16,
+            clip_width: width.min(u16::MAX as u32) as u16,
+            clip_height: height.min(u16::MAX as u32) as u16,
+            shader_state_gpu_va: self.data_va + record_off,
+            attribute_count: 2,
+            primitive_mode: PRIM_TRIANGLES,
+            vertex_first: 0,
+            vertex_count,
+            blending,
+        });
+    }
+
+    fn solid_draw(&mut self, clip: Rectangle, points: &[Vertex], color: Color) {
+        if clip.is_empty() || color.a() == 0 {
+            return;
+        }
+        let (vertex_off, vertex_count) = self.append_vertices(points);
+        if vertex_count == 0 {
+            return;
+        }
+        let rgba = color_rgba(color);
+        let uniforms = [
+            rgba[0].to_bits(),
+            rgba[1].to_bits(),
+            rgba[2].to_bits(),
+            rgba[3].to_bits(),
+            TLB_CONFIG_RGBA8_F16,
+        ];
+        let record_off = self.append_shader_state(
+            self.data_va + vertex_off,
+            vertex_count,
+            CODE_OFF_SOLID_FS,
+            &uniforms,
+        );
+        self.push_clip_draw(clip, record_off, vertex_count, color.a() < 255);
+    }
+
+    fn textured_draw(
+        &mut self,
+        clip: Rectangle,
+        points: &[Vertex],
+        kind: AtlasKind,
+        tile: AtlasRect,
+        tint: Color,
+    ) {
+        if clip.is_empty() || tint.a() == 0 {
+            return;
+        }
+        let (vertex_off, vertex_count) = self.append_vertices(points);
+        if vertex_count == 0 {
+            return;
+        }
+        let bounds = points_bounds(points);
+        let w = ((bounds.max.x - bounds.min.x) as f32).max(1.0);
+        let h = ((bounds.max.y - bounds.min.y) as f32).max(1.0);
+        let dim = ATLAS_DIM as f32;
+        let u_scale = (tile.width.max(1) as f32 / dim) / w;
+        let v_scale = (tile.height.max(1) as f32 / dim) / h;
+        let u_offset = tile.x as f32 / dim - bounds.min.x as f32 * u_scale;
+        let v_offset = tile.y as f32 / dim - bounds.min.y as f32 * v_scale;
+        let mono = kind == AtlasKind::Monochrome;
+        let (tex_va, return_words, code_off, tint_rgba) = if mono {
+            (self.mono_tex_va, 0x1u8, CODE_OFF_MONO_FS, color_rgba(tint))
+        } else {
+            (
+                self.poly_tex_va,
+                0xf,
+                CODE_OFF_POLY_FS,
+                [1.0, 1.0, 1.0, tint.a() as f32 / 255.0],
+            )
+        };
+        let p0 = u32::from_le_bytes(tmu_config_parameter_0(tex_va, return_words));
+        let p1 = u32::from_le_bytes(tmu_config_parameter_1(self.sampler_va, true, false, true));
+        let p2 = u32::from_le_bytes(tmu_config_parameter_2(
+            15, 0, 0, 0, false, 0, false, 0, false, false, false,
+        ));
+        let uniforms = [
+            u_scale.to_bits(),
+            u_offset.to_bits(),
+            v_scale.to_bits(),
+            v_offset.to_bits(),
+            tint_rgba[0].to_bits(),
+            tint_rgba[1].to_bits(),
+            tint_rgba[2].to_bits(),
+            tint_rgba[3].to_bits(),
+            p0,
+            p1,
+            p2,
+            TLB_CONFIG_RGBA8_F16,
+        ];
+        let record_off = self.append_shader_state(
+            self.data_va + vertex_off,
+            vertex_count,
+            code_off,
+            &uniforms,
+        );
+        self.push_clip_draw(clip, record_off, vertex_count, true);
+    }
+}
+
+fn points_bounds(points: &[Vertex]) -> Rectangle {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in points {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    if points.is_empty() {
+        return Rectangle::from_coords(0, 0, 0, 0);
+    }
+    Rectangle::from_coords(
+        min_x.floor() as i32,
+        min_y.floor() as i32,
+        max_x.ceil() as i32,
+        max_y.ceil() as i32,
+    )
+}
+
+fn inset_rect(rect: Rectangle, l: f32, t: f32, r: f32, b: f32) -> Rectangle {
+    Rectangle::from_coords(
+        rect.min.x + l.round() as i32,
+        rect.min.y + t.round() as i32,
+        rect.max.x - r.round() as i32,
+        rect.max.y - b.round() as i32,
+    )
+}
+
+fn draw_quad(fb: &mut FrameBuilder, quad: &Quad) {
+    if quad.bounds.is_empty() {
+        return;
+    }
+    let max_border = quad.border_widths.iter().copied().fold(0.0f32, f32::max);
+    let has_border =
+        max_border > 0.0 && quad.border.a() > 0 && quad.border_widths.iter().any(|w| *w > 0.0);
+    let bg_points = rounded_rect_points(quad.bounds, quad.corner_radii);
+    let clip = clip_rect(quad.bounds, quad.clip, fb.width, fb.height);
+    if has_border {
+        let border_clip = clip;
+        fb.solid_draw(border_clip, &bg_points, quad.border);
+        if quad.background.a() > 0 {
+            let [top, right, bottom, left] = quad.border_widths;
+            let inner = inset_rect(quad.bounds, left, top, right, bottom);
+            if !inner.is_empty() {
+                let radii = quad
+                    .corner_radii
+                    .map(|r| (r - max_border).max(0.0));
+                let inner_points = rounded_rect_points(inner, radii);
+                let inner_clip = clip_rect(inner, quad.clip, fb.width, fb.height);
+                fb.solid_draw(inner_clip, &inner_points, quad.background);
+            }
+        }
+    } else {
+        fb.solid_draw(clip, &bg_points, quad.background);
+    }
+}
+
+fn draw_shadow(fb: &mut FrameBuilder, shadow: &Shadow) {
+    if shadow.bounds.is_empty() || shadow.color.a() == 0 {
+        return;
+    }
+    let layers = if shadow.blur_radius > 0.5 { 3 } else { 1 };
+    for i in 0..layers {
+        let inset = if layers > 1 {
+            shadow.blur_radius * (i as f32 / layers as f32)
+        } else {
+            0.0
+        };
+        let rect = inset_rect(shadow.bounds, inset, inset, inset, inset);
+        if rect.is_empty() {
+            continue;
+        }
+        let alpha = if layers == 1 {
+            shadow.color.a()
+        } else {
+            ((u32::from(shadow.color.a()) * 2) / (layers as u32 * 2)).max(8) as u8
+        };
+        let color = shadow.color.with_alpha(alpha);
+        let radii = [shadow.corner_radius; 4];
+        let points = rounded_rect_points(rect, radii);
+        let clip = clip_rect(rect, shadow.clip, fb.width, fb.height);
+        fb.solid_draw(clip, &points, color);
+    }
+}
+
+fn draw_sprite(
+    fb: &mut FrameBuilder,
+    bounds: Rectangle,
+    clip: Rectangle,
+    tile: AtlasTile,
+    kind: AtlasKind,
+    tint: Color,
+) {
+    if bounds.is_empty() {
+        return;
+    }
+    let points = rounded_rect_points(bounds, [0.0; 4]);
+    let clip = clip_rect(bounds, clip, fb.width, fb.height);
+    fb.textured_draw(clip, &points, kind, tile.rect, tint);
+}
+
+/// A native V3D 4.2 renderer implementing [`ScenePresenter`].
+pub struct V3dPresenter {
+    device: Rc<RefCell<Box<dyn V3dDevice>>>,
+    info: V3dDeviceInfo,
+    width: u32,
+    height: u32,
+    atlas: GlyphAtlas,
+    code_bo: V3dBo,
+    data_bo: V3dBo,
+    bcl_bo: V3dBo,
+    rcl_bo: V3dBo,
+    tile_alloc_bo: V3dBo,
+    mono_bo: Option<V3dBo>,
+    poly_bo: Option<V3dBo>,
+    frame_index: u32,
+    scanout_back: bool,
+}
+
+impl V3dPresenter {
+    pub fn new(
+        device: Box<dyn V3dDevice>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PresenterError> {
+        Self::from_shared(Rc::new(RefCell::new(device)), width, height)
+    }
+
+    pub fn from_shared(
+        device: Rc<RefCell<Box<dyn V3dDevice>>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PresenterError> {
+        let info = device.borrow_mut().info()?;
+        if info.width == 0 || info.height == 0 || info.pitch < info.width * 4 {
+            return Err(frame_error("v3d: invalid scanout geometry"));
+        }
+        let width = width.max(1).min(info.width);
+        let height = height.max(1).min(info.height);
+        let code_bo = device.borrow_mut().alloc_bo(CODE_BO_SIZE, 64)?;
+        let data_bo = device.borrow_mut().alloc_bo(256 * 1024, 64)?;
+        let bcl_bo = device.borrow_mut().alloc_bo(64 * 1024, 64)?;
+        let rcl_bo = device.borrow_mut().alloc_bo(64 * 1024, 64)?;
+        let tile_alloc_bo = device
+            .borrow_mut()
+            .alloc_bo(tile_alloc_size(info.width, info.height), 64)?;
+        let mut presenter = Self {
+            device,
+            info,
+            width,
+            height,
+            atlas: GlyphAtlas::with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+            code_bo,
+            data_bo,
+            bcl_bo,
+            rcl_bo,
+            tile_alloc_bo,
+            mono_bo: None,
+            poly_bo: None,
+            frame_index: 0,
+            scanout_back: false,
+        };
+        presenter.upload_shaders()?;
+        Ok(presenter)
+    }
+
+    pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
+        &mut self.atlas
+    }
+
+    pub fn device_info(&self) -> V3dDeviceInfo {
+        self.info
+    }
+
+    fn upload_shaders(&mut self) -> Result<(), PresenterError> {
+        let programs: [(u32, Vec<u64>); 5] = [
+            (CODE_OFF_CS, assemble_coordinate_shader()),
+            (CODE_OFF_VS, assemble_vertex_shader()),
+            (CODE_OFF_SOLID_FS, assemble_solid_fragment_shader()),
+            (CODE_OFF_MONO_FS, assemble_textured_fragment_shader(true)),
+            (CODE_OFF_POLY_FS, assemble_textured_fragment_shader(false)),
+        ];
+        let mut image = vec![0u8; self.code_bo.size as usize];
+        for (off, code) in programs {
+            let end = off as usize + code.len() * 8;
+            if end > image.len() {
+                return Err(frame_error("v3d: shader code exceeds code BO"));
+            }
+            for (i, word) in code.iter().enumerate() {
+                let at = off as usize + i * 8;
+                image[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        self.device.borrow_mut().write_bo(&self.code_bo, 0, &image)?;
+        Ok(())
+    }
+
+    fn ensure_atlas_bo(&mut self, kind: AtlasKind) -> Result<V3dBo, PresenterError> {
+        let slot = match kind {
+            AtlasKind::Monochrome => &mut self.mono_bo,
+            AtlasKind::Polychrome => &mut self.poly_bo,
+        };
+        if let Some(bo) = *slot {
+            return Ok(bo);
+        }
+        let size = ATLAS_DIM * ATLAS_DIM * match kind {
+            AtlasKind::Monochrome => ATLAS_BPP_MONO,
+            AtlasKind::Polychrome => ATLAS_BPP_POLY,
+        };
+        let bo = self.device.borrow_mut().alloc_bo(size, 64)?;
+        *slot = Some(bo);
+        Ok(bo)
+    }
+
+    fn upload_atlas(&mut self, upload: AtlasUpload) -> Result<(), PresenterError> {
+        let bo = self.ensure_atlas_bo(upload.kind)?;
+        let bpp = match upload.kind {
+            AtlasKind::Monochrome => 1usize,
+            AtlasKind::Polychrome => 4usize,
+        };
+        let rect = upload.rect;
+        if rect.width == 0 || rect.height == 0 {
+            return Ok(());
+        }
+        let expected = rect.width as usize * rect.height as usize * bpp;
+        if upload.bytes.len() != expected {
+            return Err(frame_error("v3d: atlas upload size mismatch"));
+        }
+        let mut device = self.device.borrow_mut();
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let px = rect.x + x;
+                let py = rect.y + y;
+                if px >= ATLAS_DIM || py >= ATLAS_DIM {
+                    continue;
+                }
+                let off = uif_pixel_offset(bpp as u32, ATLAS_DIM, px, py);
+                if off + bpp as u32 > bo.size {
+                    continue;
+                }
+                let src = ((y * rect.width + x) as usize) * bpp;
+                device.write_bo(&bo, off, &upload.bytes[src..src + bpp])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn grow_data_bo(&mut self, needed: usize) -> Result<(), PresenterError> {
+        let mut size = self.data_bo.size.max(256 * 1024);
+        while (size as usize) < needed {
+            size = size.checked_mul(2).ok_or_else(|| frame_error("v3d: data BO overflow"))?;
+        }
+        let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
+        let old = self.data_bo;
+        self.data_bo = new_bo;
+        let _ = self.device.borrow_mut().free_bo(&old);
+        Ok(())
+    }
+
+    fn set_size(&mut self, width: u32, height: u32) {
+        self.width = width.max(1).min(self.info.width);
+        self.height = height.max(1).min(self.info.height);
+    }
+
+    fn build_frame(
+        &mut self,
+        scene: &Scene,
+    ) -> Result<(FrameBuilder, cl::RclProgram, Vec<u8>), PresenterError> {
+        let mono_bo = self.mono_bo.map_or(0, |b| b.gpu_va);
+        let poly_bo = self.poly_bo.map_or(0, |b| b.gpu_va);
+        loop {
+            let data_va = self.data_bo.gpu_va;
+            let mut fb = FrameBuilder::new(
+                data_va,
+                self.width,
+                self.height,
+                self.code_bo.gpu_va,
+                data_va + OFF_MONO_TEX_STATE,
+                data_va + OFF_POLY_TEX_STATE,
+                mono_bo,
+                poly_bo,
+            );
+            self.emit_scene(&mut fb, scene)?;
+            if fb.data.len() > self.data_bo.size as usize {
+                let needed = fb.data.len();
+                self.grow_data_bo(needed)?;
+                continue;
+            }
+            let draws = fb.draws.clone();
+            let bcl_bytes = cl::build_bcl(&BclConfig {
+                width: self.width as u16,
+                height: self.height as u16,
+                vcm_batches: VCM_BATCHES,
+                draws,
+            })
+            .map_err(|e| io_error(e))?;
+            if bcl_bytes.is_empty() {
+                return Err(frame_error("v3d: empty BCL"));
+            }
+            if bcl_bytes.len() > self.bcl_bo.size as usize {
+                let size =
+                    (bcl_bytes.len() as u32).next_power_of_two().max(64 * 1024);
+                let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
+                let old = self.bcl_bo;
+                self.bcl_bo = new_bo;
+                let _ = self.device.borrow_mut().free_bo(&old);
+                continue;
+            }
+            let output_va = self.target_gpu_va();
+            let cfg = RclClearConfig {
+                width: self.width as u16,
+                height: self.height as u16,
+                clear_color: color_clear_word(scene.background),
+                output_gpu_va: output_va,
+                output_stride: self.info.pitch,
+                tile_alloc_gpu_va: self.tile_alloc_bo.gpu_va,
+                rcl_gpu_va: self.rcl_bo.gpu_va,
+            };
+            let program = cl::build_rcl_clear(&cfg).map_err(|e| io_error(e))?;
+            if program.bytes.len() > self.rcl_bo.size as usize {
+                let size = (program.bytes.len() as u32).next_power_of_two().max(64 * 1024);
+                let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
+                let old = self.rcl_bo;
+                self.rcl_bo = new_bo;
+                let _ = self.device.borrow_mut().free_bo(&old);
+                continue;
+            }
+            return Ok((fb, program, bcl_bytes));
+        }
+    }
+
+    fn emit_scene(
+        &mut self,
+        fb: &mut FrameBuilder,
+        scene: &Scene,
+    ) -> Result<(), PresenterError> {
+        let needs_mono = scene.primitives().iter().any(|p| {
+            matches!(p, ScenePrimitive::MonochromeSprite(_))
+        });
+        let needs_poly = scene.primitives().iter().any(|p| {
+            matches!(p, ScenePrimitive::PolychromeSprite(_))
+        });
+        if needs_mono {
+            let _ = self.ensure_atlas_bo(AtlasKind::Monochrome)?;
+        }
+        if needs_poly {
+            let _ = self.ensure_atlas_bo(AtlasKind::Polychrome)?;
+        }
+        let data_va = self.data_bo.gpu_va;
+        let sampler = sampler_state(true, true, false, 1, 1, 1, 0.0, 0.0);
+        fb.data[OFF_SAMPLER_STATE as usize..OFF_SAMPLER_STATE as usize + 24]
+            .copy_from_slice(&sampler);
+        let mono_base = self.mono_bo.map_or(0, |b| b.gpu_va);
+        let poly_base = self.poly_bo.map_or(0, |b| b.gpu_va);
+        let mono = texture_shader_state(
+            mono_base,
+            ATLAS_DIM as u16,
+            ATLAS_DIM as u16,
+            1,
+            cl::TEXTURE_DATA_FORMAT_R8,
+            2,
+            2,
+            2,
+            2,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        fb.data[OFF_MONO_TEX_STATE as usize..OFF_MONO_TEX_STATE as usize + 24]
+            .copy_from_slice(&mono);
+        let poly = texture_shader_state(
+            poly_base,
+            ATLAS_DIM as u16,
+            ATLAS_DIM as u16,
+            1,
+            cl::TEXTURE_DATA_FORMAT_RGBA8,
+            2,
+            3,
+            4,
+            5,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        fb.data[OFF_POLY_TEX_STATE as usize..OFF_POLY_TEX_STATE as usize + 24]
+            .copy_from_slice(&poly);
+        fb.data_va = data_va;
+        fb.sampler_va = data_va + OFF_SAMPLER_STATE;
+        fb.mono_tex_va = data_va + OFF_MONO_TEX_STATE;
+        fb.poly_tex_va = data_va + OFF_POLY_TEX_STATE;
+        let screen = Rectangle::from_coords(0, 0, self.width as i32, self.height as i32);
+        for primitive in scene.primitives() {
+            match primitive {
+                ScenePrimitive::Quad(quad) => draw_quad(fb, quad),
+                ScenePrimitive::Shadow(shadow) => draw_shadow(fb, shadow),
+                ScenePrimitive::MonochromeSprite(sprite) => {
+                    draw_sprite(
+                        fb,
+                        sprite.bounds,
+                        rect_intersect(sprite.clip, screen),
+                        sprite.tile,
+                        AtlasKind::Monochrome,
+                        sprite.color,
+                    );
+                }
+                ScenePrimitive::PolychromeSprite(sprite) => {
+                    draw_sprite(
+                        fb,
+                        sprite.bounds,
+                        rect_intersect(sprite.clip, screen),
+                        sprite.tile,
+                        AtlasKind::Polychrome,
+                        Color::WHITE.with_alpha(
+                            (sprite.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ),
+                    );
+                }
+                ScenePrimitive::Underline(underline) => {
+                    let clip = clip_rect(underline.bounds, underline.clip, fb.width, fb.height);
+                    let points = rounded_rect_points(underline.bounds, [0.0; 4]);
+                    fb.solid_draw(clip, &points, underline.color);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn target_gpu_va(&self) -> u32 {
+        if self.frame_index % 2 == 1
+            && let Some(back) = self.info.back_gpu_va
+        {
+            return back;
+        }
+        self.info.front_gpu_va
+    }
+}
+
+impl Drop for V3dPresenter {
+    fn drop(&mut self) {
+        let Ok(mut device) = self.device.try_borrow_mut() else { return };
+        for bo in [
+            Some(self.code_bo),
+            Some(self.data_bo),
+            Some(self.bcl_bo),
+            Some(self.rcl_bo),
+            Some(self.tile_alloc_bo),
+            self.mono_bo,
+            self.poly_bo,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = device.free_bo(&bo);
+        }
+    }
+}
+
+impl ScenePresenter for V3dPresenter {
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), PresenterError> {
+        self.set_size(width, height);
+        Ok(())
+    }
+
+    fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        let uploads = self.atlas.take_uploads();
+        let atlas_uploads = uploads.len();
+        for upload in uploads {
+            self.upload_atlas(upload)?;
+        }
+        let (fb, program, bcl_bytes) = self.build_frame(scene)?;
+        let data_len = fb.data.len();
+        let draw_calls = fb.draws.len();
+        let target_gpu_va = self.target_gpu_va();
+        {
+            let mut device = self.device.borrow_mut();
+            device.write_bo(&self.data_bo, 0, &fb.data[..data_len])?;
+            device.write_bo(&self.bcl_bo, 0, &bcl_bytes)?;
+            device.write_bo(&self.rcl_bo, 0, &program.bytes)?;
+            let mut write_bos = vec![
+                self.code_bo,
+                self.data_bo,
+                self.bcl_bo,
+                self.rcl_bo,
+                self.tile_alloc_bo,
+            ];
+            if let Some(bo) = self.mono_bo {
+                write_bos.push(bo);
+            }
+            if let Some(bo) = self.poly_bo {
+                write_bos.push(bo);
+            }
+            let submit = V3dSubmit {
+                bcl: Some(V3dJobBo {
+                    bo: self.bcl_bo,
+                    end: bcl_bytes.len() as u32,
+                }),
+                rcl: V3dJobBo { bo: self.rcl_bo, end: program.rcl_end as u32 },
+                write_bos,
+                target_gpu_va,
+                tile_alloc_gpu_va: self.tile_alloc_bo.gpu_va,
+                tile_alloc_size: self.tile_alloc_bo.size,
+            };
+            let fence = device.submit(&submit)?;
+            device.wait_fence(fence)?;
+            let using_back = target_gpu_va != self.info.front_gpu_va;
+            if using_back != self.scanout_back {
+                device.flip(using_back)?;
+                self.scanout_back = using_back;
+            }
+            self.frame_index = self.frame_index.wrapping_add(1);
+            return Ok(PresentedFrame {
+                gpu_res_id: Some(target_gpu_va),
+                width: self.width,
+                height: self.height,
+                fence: Some(fence),
+                software: false,
+                primitives: scene.len(),
+                draw_calls,
+                atlas_uploads,
+            });
+        }
+    }
+
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
+    fn capabilities(&self) -> PresenterCapabilities {
+        PresenterCapabilities::ALL
+    }
+}
+
+fn uif_pixel_offset(cpp: u32, image_h: u32, x: u32, y: u32) -> u32 {
+    let (utile_w, utile_h) = match cpp {
+        1 | 2 => (8, 8),
+        4 | 8 => (4, 4),
+        _ => (2, 2),
+    };
+    let mb_w = utile_w * 2;
+    let mb_h = utile_h * 2;
+    let mb_x = x / mb_w;
+    let mb_y = y / mb_h;
+    let px = x % mb_w;
+    let py = y % mb_h;
+    let mb_h_count = align_up(image_h, mb_h) / mb_h;
+    let mb_id = (mb_x / 4) * ((mb_h_count - 1) * 4) + mb_x + mb_y * 4;
+    let mb_base = mb_id * 256;
+    let top = py < utile_h;
+    let left = px < utile_w;
+    let tile_off = if !top { 128 } else { 0 } + if !left { 64 } else { 0 };
+    let ux = px & (utile_w - 1);
+    let uy = py & (utile_h - 1);
+    let utile_off = ux * cpp + uy * utile_w * cpp;
+    mb_base + tile_off + utile_off
+}
+
+/// Shared-device factory for native V3D presenters. When no device is
+/// present, [`GpuWindowFactory::create`] returns [`PresenterError::NoGpu`]
+/// so `R9Window` falls back to [`crate::SoftwareScenePresenter`].
+pub struct V3dWindowFactory {
+    device: Option<Rc<RefCell<Box<dyn V3dDevice>>>>,
+}
+
+impl V3dWindowFactory {
+    pub fn new(device: Rc<RefCell<Box<dyn V3dDevice>>>) -> Self {
+        Self { device: Some(device) }
+    }
+
+    pub fn unavailable() -> Self {
+        Self { device: None }
+    }
+
+    pub fn device(&self) -> Option<&Rc<RefCell<Box<dyn V3dDevice>>>> {
+        self.device.as_ref()
+    }
+
+    /// Open `<prefix>/v3d` on a live r9 namespace.
+    #[cfg(target_os = "r9")]
+    pub fn open(prefix: &std::path::Path) -> Result<Self, PresenterError> {
+        let device = super::namespace::NamespaceV3dDevice::open(prefix)?;
+        let device: Box<dyn V3dDevice> = Box::new(device);
+        Ok(Self::new(Rc::new(RefCell::new(device))))
+    }
+
+    /// Use the namespace's native V3D device when one is present, else
+    /// return an unavailable factory for the software fallback.
+    #[cfg(target_os = "r9")]
+    pub fn system() -> Self {
+        for prefix in ["/dev/gpu", "#G"] {
+            if let Ok(factory) = Self::open(std::path::Path::new(prefix)) {
+                return factory;
+            }
+        }
+        Self::unavailable()
+    }
+}
+
+impl GpuWindowFactory for V3dWindowFactory {
+    fn create(&self, width: u32, height: u32) -> Result<Box<dyn ScenePresenter>, PresenterError> {
+        let Some(device) = self.device.as_ref() else {
+            return Err(PresenterError::NoGpu);
+        };
+        Ok(Box::new(V3dPresenter::from_shared(Rc::clone(device), width, height)?))
+    }
+}
+
+/// Probe a `#G` mount for the native V3D device node.
+pub fn v3d_available(prefix: &std::path::Path) -> bool {
+    prefix.join("v3d").join("info").exists()
+}

@@ -56,6 +56,12 @@ pub const NODE_FENCE: u8 = 0x06;
 /// The synthetic `R9GPUST1` migration snapshot.
 pub const NODE_STATE_BIN: u8 = 0x07;
 
+/// Native V3D device namespace nodes under `/v3d`.
+pub const NODE_V3D: u8 = 0x20;
+pub const NODE_V3D_CTL: u8 = 0x21;
+pub const NODE_V3D_INFO: u8 = 0x22;
+pub const NODE_V3D_FENCE: u8 = 0x23;
+
 /// Pack the 24-bit context id above the node byte.
 pub const fn qid_path(ctx_id: u32, node_type: u8) -> u64 {
     (((ctx_id & 0x00FF_FFFF) as u64) << 8) | ((node_type as u64) & 0xFF)
@@ -867,6 +873,441 @@ pub fn decode_display_info_resp(buf: &[u8]) -> Result<Vec<DisplayMode>> {
         });
     }
     Ok(modes)
+}
+
+// ---------------------------------------------------------------------------
+// Native V3D backend seam and `/v3d` namespace
+// ---------------------------------------------------------------------------
+
+/// The scanout geometry and GPU addresses of the live HDMI framebuffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeV3dInfo {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub front_gpu_va: u32,
+    pub back_gpu_va: Option<u32>,
+}
+
+/// One native V3D buffer object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeV3dBo {
+    pub slot: u32,
+    pub gpu_va: u32,
+    pub size: u32,
+}
+
+/// One native V3D BCL/RCL submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeV3dSubmit {
+    pub bcl: Option<(u32, u32)>,
+    pub rcl: (u32, u32),
+    pub target_gpu_va: u32,
+    pub tile_alloc_gpu_va: u32,
+    pub tile_alloc_size: u32,
+}
+
+/// The arch-provided native V3D device behind `#G/v3d`.
+pub trait NativeV3dBackend {
+    fn info(&mut self) -> Result<NativeV3dInfo>;
+    fn alloc_bo(&mut self, size: u32, align: u32) -> Result<NativeV3dBo>;
+    fn free_bo(&mut self, slot: u32) -> Result<()>;
+    fn write_bo(&mut self, slot: u32, offset: u32, data: &[u8]) -> Result<()>;
+    fn read_bo(&mut self, slot: u32, offset: u32, out: &mut [u8]) -> Result<()>;
+    fn sync_bo(&mut self, slot: u32) -> Result<()>;
+    fn submit(&mut self, submit: &NativeV3dSubmit) -> Result<u64>;
+    /// Submit a compute-shader dispatch with the seven CSD config words.
+    fn submit_csd(&mut self, _cfgs: [u32; 7]) -> Result<u64> {
+        Err("devgpu: native CSD submit not supported")
+    }
+    fn fence_completed(&mut self, fence: u64) -> Result<bool>;
+    fn wait_fence(&mut self, fence: u64) -> Result<()>;
+    fn flip(&mut self, back: bool) -> Result<()>;
+    /// The shared segment backing a BO for `segattach_fd` (`v3d-bo-<slot>`).
+    fn bo_segment(&mut self, _slot: u32) -> Option<crate::attach::SharedId> {
+        None
+    }
+    fn reset(&mut self) -> Result<()> {
+        Err("devgpu: native reset not supported")
+    }
+}
+
+struct NativeLive {
+    backend: alloc::boxed::Box<dyn NativeV3dBackend>,
+    replies: VecDeque<Vec<u8>>,
+    last_fence: u64,
+    completed_fence: u64,
+}
+
+static LIVE_NATIVE: Lock<Option<NativeLive>> = Lock::new("devgpu-native", None);
+
+/// Publish the native V3D backend once.
+pub fn publish_native_v3d(backend: alloc::boxed::Box<dyn NativeV3dBackend>) -> Result<()> {
+    let node = LockNode::new();
+    let mut guard = LIVE_NATIVE.lock(&node);
+    if guard.is_some() {
+        return Err("devgpu: native V3D backend published twice");
+    }
+    *guard = Some(NativeLive {
+        backend,
+        replies: VecDeque::new(),
+        last_fence: 0,
+        completed_fence: 0,
+    });
+    Ok(())
+}
+
+/// Whether a native V3D backend is published.
+pub fn native_v3d_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_NATIVE.lock(&node).is_some()
+}
+
+fn native_live<R>(f: impl FnOnce(&mut NativeLive) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = LIVE_NATIVE.lock(&node);
+    let Some(live) = guard.as_mut() else {
+        return Err("devgpu: no native V3D device");
+    };
+    f(live)
+}
+
+fn is_native_node(node: u8) -> bool {
+    matches!(node, NODE_V3D | NODE_V3D_CTL | NODE_V3D_INFO | NODE_V3D_FENCE)
+}
+
+fn native_walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    let node = qid_node(c.qid.path);
+    let (path, typ) = match node {
+        NODE_V3D => {
+            let child = match name {
+                b"ctl" => NODE_V3D_CTL,
+                b"info" => NODE_V3D_INFO,
+                b"fence" => NODE_V3D_FENCE,
+                _ => return Err("devgpu: no such file"),
+            };
+            (qid_path(0, child), QTFILE)
+        }
+        _ => return Err("devgpu: not a directory"),
+    };
+    let mut nc = Chan::new(DEV_GPU, Qid { path, vers: 0, typ }, 0);
+    nc.path = c.path.clone();
+    nc.path.push(b'/');
+    nc.path.extend_from_slice(name);
+    Ok(nc)
+}
+
+fn native_root_chan() -> Chan {
+    let mut c =
+        Chan::new(DEV_GPU, Qid { path: qid_path(0, NODE_ROOT), vers: 0, typ: QTDIR }, 0);
+    c.path = Vec::from(&b"#G"[..]);
+    c
+}
+
+fn native_open(c: &Chan, mode: u32) -> Result<Chan> {
+    let node = qid_node(c.qid.path);
+    let access = mode & OMASK;
+    match node {
+        NODE_V3D_INFO => {
+            if access != OREAD && access != ORDWR {
+                return Err("devgpu: info opens OREAD or ORDWR");
+            }
+        }
+        NODE_V3D_CTL | NODE_V3D_FENCE => {
+            if access != OREAD && access != ORDWR {
+                return Err("devgpu: v3d node opens OREAD or ORDWR");
+            }
+        }
+        _ => return Err("devgpu: not a file"),
+    }
+    let mut nc = c.dup();
+    nc.mode = mode;
+    Ok(nc)
+}
+
+fn parse_hex_bytes(text: &str) -> Result<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("devgpu: hex payload has odd length");
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0]).ok_or("devgpu: bad hex digit")?;
+        let lo = hex_nibble(pair[1]).ok_or("devgpu: bad hex digit")?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2 + 1);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s.push('\n');
+    s
+}
+
+fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
+    let text = core::str::from_utf8(buf).map_err(|_| "devgpu: v3d ctl is text")?;
+    for line in text.lines() {
+        let mut words = line.split_ascii_whitespace();
+        let Some(verb) = words.next() else { continue };
+        match verb {
+            "alloc" => {
+                let size = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d alloc takes a size")?;
+                let align = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .unwrap_or(64);
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d alloc argument");
+                }
+                let bo = live.backend.alloc_bo(size, align)?;
+                live.replies.push_back(
+                    alloc::format!("{} {} {}\n", bo.slot, bo.gpu_va, bo.size).into_bytes(),
+                );
+            }
+            "free" => {
+                let slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d free takes a slot")?;
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d free argument");
+                }
+                live.backend.free_bo(slot)?;
+            }
+            "write" => {
+                let slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d write takes a slot")?;
+                let offset = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d write takes an offset")?;
+                let hex = words.next().ok_or("devgpu: v3d write takes hex bytes")?;
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d write argument");
+                }
+                let bytes = parse_hex_bytes(hex)?;
+                live.backend.write_bo(slot, offset, &bytes)?;
+            }
+            "read" => {
+                let slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d read takes a slot")?;
+                let offset = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d read takes an offset")?;
+                let len = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d read takes a length")?;
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d read argument");
+                }
+                if len > 16 * 1024 * 1024 {
+                    return Err("devgpu: v3d read too large");
+                }
+                let mut out = alloc::vec![0u8; len as usize];
+                live.backend.read_bo(slot, offset, &mut out)?;
+                live.replies.push_back(format_hex(&out).into_bytes());
+            }
+            "sync" => {
+                let slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d sync takes a slot")?;
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d sync argument");
+                }
+                live.backend.sync_bo(slot)?;
+            }
+            "submit" => {
+                let bcl_slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes bcl slot")?;
+                let bcl_end = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes bcl end")?;
+                let rcl_slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes rcl slot")?;
+                let rcl_end = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes rcl end")?;
+                let target = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes target gpu va")?;
+                let tile_alloc_gpu_va = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes tile alloc gpu va")?;
+                let tile_alloc_size = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit takes tile alloc size")?;
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d submit argument");
+                }
+                let fence = live.backend.submit(&NativeV3dSubmit {
+                    bcl: Some((bcl_slot, bcl_end)),
+                    rcl: (rcl_slot, rcl_end),
+                    target_gpu_va: target,
+                    tile_alloc_gpu_va,
+                    tile_alloc_size,
+                })?;
+                live.last_fence = fence;
+                live.replies.push_back(alloc::format!("{fence}\n").into_bytes());
+            }
+            "submit-rcl" => {
+                let rcl_slot = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit-rcl takes rcl slot")?;
+                let rcl_end = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit-rcl takes rcl end")?;
+                let target = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d submit-rcl takes target gpu va")?;
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d submit-rcl argument");
+                }
+                let fence = live.backend.submit(&NativeV3dSubmit {
+                    bcl: None,
+                    rcl: (rcl_slot, rcl_end),
+                    target_gpu_va: target,
+                    tile_alloc_gpu_va: 0,
+                    tile_alloc_size: 0,
+                })?;
+                live.last_fence = fence;
+                live.replies.push_back(alloc::format!("{fence}\n").into_bytes());
+            }
+            "submit-csd" => {
+                let mut cfgs = [0u32; 7];
+                for slot in &mut cfgs {
+                    *slot = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: v3d submit-csd takes seven config words")?;
+                }
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d submit-csd argument");
+                }
+                let fence = live.backend.submit_csd(cfgs)?;
+                live.last_fence = fence;
+                live.replies.push_back(alloc::format!("{fence}\n").into_bytes());
+            }
+            "flip" => {
+                let back = words
+                    .next()
+                    .and_then(|w| parse_dec_u32(w.as_bytes()))
+                    .ok_or("devgpu: v3d flip takes 0 or 1")?;
+                if back > 1 || words.next().is_some() {
+                    return Err("devgpu: v3d flip takes 0 or 1");
+                }
+                live.backend.flip(back == 1)?;
+            }
+            "reset" => {
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d reset argument");
+                }
+                live.backend.reset()?;
+            }
+            _ => return Err("devgpu: unknown v3d ctl verb"),
+        }
+    }
+    Ok(())
+}
+
+fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8>> {
+    match node {
+        NODE_V3D_INFO => {
+            let info = live.backend.info()?;
+            let back = info.back_gpu_va.map_or(0, |va| va as u64);
+            Ok(alloc::format!(
+                "v3d 4.2 width {} height {} pitch {} front {} back {}\n",
+                info.width,
+                info.height,
+                info.pitch,
+                info.front_gpu_va,
+                back
+            )
+            .into_bytes())
+        }
+        NODE_V3D_FENCE => {
+            while live.completed_fence < live.last_fence
+                && live.backend.fence_completed(live.completed_fence + 1)?
+            {
+                live.completed_fence += 1;
+            }
+            Ok(alloc::format!("{} {}\n", live.completed_fence, live.last_fence).into_bytes())
+        }
+        NODE_V3D_CTL => {
+            let Some(reply) = live.replies.front() else {
+                return Err("devgpu: no v3d reply pending");
+            };
+            let mut out = reply.clone();
+            live.replies.pop_front();
+            if out.len() > buf.len() {
+                // Leave the tail queued for the next read.
+                let rest = out.split_off(buf.len());
+                live.replies.push_front(rest);
+            }
+            Ok(out)
+        }
+        _ => Err("devgpu: node is not readable"),
+    }
+}
+
+fn native_fence_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
+    let text = core::str::from_utf8(buf).map_err(|_| "devgpu: v3d fence is text")?;
+    for line in text.lines() {
+        let mut words = line.split_ascii_whitespace();
+        let Some(verb) = words.next() else { continue };
+        match verb {
+            "wait" => {
+                let fence = match words.next() {
+                    Some(w) => parse_dec_u64(w.as_bytes()).ok_or("devgpu: bad fence id")?,
+                    None => live.last_fence,
+                };
+                if words.next().is_some() {
+                    return Err("devgpu: trailing fence wait argument");
+                }
+                live.backend.wait_fence(fence)?;
+                if fence > live.completed_fence {
+                    live.completed_fence = fence;
+                }
+            }
+            "reset" => live.backend.reset()?,
+            _ => return Err("devgpu: unknown v3d fence verb"),
+        }
+    }
+    Ok(())
+}
+
+/// The shared segment behind a native V3D BO slot.
+pub fn native_bo_segment(slot: u32) -> Option<crate::attach::SharedId> {
+    let node = LockNode::new();
+    let mut guard = LIVE_NATIVE.lock(&node);
+    guard.as_mut()?.backend.bo_segment(slot)
 }
 
 // ---------------------------------------------------------------------------
@@ -3254,35 +3695,130 @@ pub fn poll_resize() -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a live VirtIO `#G` backend is published.
+fn live_gpu_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_GPU.lock(&node).is_some()
+}
+
 /// `#G`'s attach (namec's registry arm).
 pub fn attach() -> Result<Chan> {
-    live_device(|device| Ok(device.attach()))
+    if live_gpu_bound() {
+        live_device(|device| Ok(device.attach()))
+    } else if native_v3d_bound() {
+        Ok(native_root_chan())
+    } else {
+        Err("devgpu: no GPU bound (#G)")
+    }
 }
 
 /// One walk component.
 pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    let node = qid_node(c.qid.path);
+    if is_native_node(node) {
+        return native_walk(c, name);
+    }
+    if node == NODE_ROOT && name == b"v3d" && native_v3d_bound() {
+        let mut nc = Chan::new(
+            DEV_GPU,
+            Qid { path: qid_path(0, NODE_V3D), vers: 0, typ: QTDIR },
+            0,
+        );
+        nc.path = c.path.clone();
+        nc.path.push(b'/');
+        nc.path.extend_from_slice(name);
+        return Ok(nc);
+    }
+    if !live_gpu_bound() {
+        return Err("devgpu: no such file");
+    }
     live_device(|device| device.walk(c, name))
 }
 
 /// Open a walked node.
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    let node = qid_node(c.qid.path);
+    if is_native_node(node) {
+        return native_open(c, mode);
+    }
+    if node == NODE_ROOT && !live_gpu_bound() {
+        return if mode & OMASK == OREAD {
+            Ok(c.dup())
+        } else {
+            Err("devgpu: directory is read-only")
+        };
+    }
     live_device(|device| device.open(c, mode))
 }
 
 /// Read a node at an offset.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    let node = qid_node(c.qid.path);
+    if is_native_node(node) {
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
+        if node == NODE_V3D_CTL {
+            return native_live(|live| {
+                let Some(reply) = live.replies.front() else {
+                    return Err("devgpu: no v3d reply pending");
+                };
+                let start = usize::try_from(eff_offset).unwrap_or(usize::MAX);
+                if start >= reply.len() {
+                    live.replies.pop_front();
+                    c.offset = 0;
+                    return Ok(0);
+                }
+                let n = core::cmp::min(buf.len(), reply.len() - start);
+                buf[..n].copy_from_slice(&reply[start..start + n]);
+                if start + n == reply.len() {
+                    live.replies.pop_front();
+                    c.offset = 0;
+                } else {
+                    c.offset = eff_offset.saturating_add(n as u64);
+                }
+                Ok(n as u64)
+            });
+        }
+        let bytes = native_live(|live| native_read(live, node, buf))?;
+        let start = match usize::try_from(eff_offset) {
+            Ok(v) => v,
+            Err(_) => return Ok(0),
+        };
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let n = core::cmp::min(buf.len(), bytes.len() - start);
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        c.offset = eff_offset.saturating_add(n as u64);
+        return Ok(n as u64);
+    }
     let _ = poll_resize();
     live_device(|device| device.read(c, buf, offset))
 }
 
 /// Write a node at an offset.
 pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    let node = qid_node(c.qid.path);
+    if is_native_node(node) {
+        match node {
+            NODE_V3D_CTL => native_live(|live| native_ctl_write(live, buf))?,
+            NODE_V3D_FENCE => {
+                native_live(|live| native_fence_write(live, buf))?;
+                c.offset = 0;
+            }
+            _ => return Err("devgpu: file is not writable"),
+        }
+        return Ok(buf.len() as u64);
+    }
     let _ = poll_resize();
     live_device(|device| device.write(c, buf, offset))
 }
 
 /// Close one open reference.
 pub fn close(c: &Chan) {
+    if is_native_node(qid_node(c.qid.path)) || (qid_node(c.qid.path) == NODE_ROOT && !live_gpu_bound())
+    {
+        return;
+    }
     let _ = live_device(|device| {
         device.close(c);
         Ok(())
@@ -3292,11 +3828,46 @@ pub fn close(c: &Chan) {
 /// Bump a context's open count for a dup'd chan or an fd op's hold
 /// (queued: both run under the fd-group spin lock).
 pub fn ref_open(path: u64) {
+    if is_native_node(qid_node(path)) {
+        return;
+    }
     DEFERRED_REFS.push(path);
 }
 
 /// Stat a node.
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    let node = qid_node(c.qid.path);
+    if is_native_node(node) || (node == NODE_ROOT && !live_gpu_bound()) {
+        let dir = c.qid.typ == QTDIR;
+        let name: &[u8] = match node {
+            NODE_ROOT => b"#G",
+            NODE_V3D => b"v3d",
+            NODE_V3D_CTL => b"ctl",
+            NODE_V3D_INFO => b"info",
+            NODE_V3D_FENCE => b"fence",
+            _ => return Err("devgpu: stat of unknown file"),
+        };
+        let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+        if sb.len() < need {
+            return Err("devgpu: stat buffer too small");
+        }
+        let mode = if dir { 0x8000_0000 | 0o555 } else { 0o666 };
+        let mut w = crate::dat::StatWriter::new(sb);
+        w.u16(0);
+        w.u32(DEV_GPU as u32);
+        w.u8(if dir { QTDIR } else { QTFILE });
+        w.u32(c.qid.vers);
+        w.u64(c.qid.path);
+        w.u32(mode);
+        w.u32(0);
+        w.u32(0);
+        w.u64(0);
+        w.string(name);
+        w.string(b"glenda");
+        w.string(b"glenda");
+        w.string(b"glenda");
+        return Ok(w.finish());
+    }
     live_device(|device| device.stat(c, sb))
 }
 

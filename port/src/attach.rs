@@ -32,9 +32,9 @@ pub enum Class {
     /// `ring`: a file-backed shared segment named by the fd argument
     /// (`segattach_fd`); the pages are the ring node's own.
     Ring,
-    /// `gpu` / `gpu-blob-<ctx>-<slot>`: a `#G` host-mappable blob's
-    /// staging segment named by the fd argument (the same shared pages
-    /// the GPU DMA-reads).
+    /// `gpu` / `gpu-blob-<ctx>-<slot>` / `v3d-bo-<slot>`: a `#G`
+    /// host-mappable buffer's staging segment named by the fd argument
+    /// (the same shared pages the GPU DMA-reads).
     Gpu,
     /// `vm`: the guest RAM segment behind `/dev/vm/<id>/mem`, named by the
     /// fd argument (the shared pages the hypervisor maps into the guest).
@@ -51,6 +51,7 @@ impl Class {
             b"gpu" => Some(Class::Gpu),
             b"vm" => Some(Class::Vm),
             _ if name.starts_with(b"gpu-blob-") => Some(Class::Gpu),
+            _ if name.starts_with(b"v3d-bo-") => Some(Class::Gpu),
             _ => None,
         }
     }
@@ -294,6 +295,13 @@ pub fn gpu_blob_class(name: &[u8]) -> Option<(u32, u32)> {
     let ctx = core::str::from_utf8(&rest[..dash]).ok()?.parse().ok()?;
     let slot = core::str::from_utf8(&rest[dash + 1..]).ok()?.parse().ok()?;
     Some((ctx, slot))
+}
+
+/// Parse a native V3D BO segment class name: `v3d-bo-<slot>`.
+pub fn v3d_bo_slot(name: &[u8]) -> Option<u32> {
+    let rest = name.strip_prefix(b"v3d-bo-")?;
+    let rest = rest.strip_suffix(&[0]).unwrap_or(rest);
+    core::str::from_utf8(rest).ok()?.parse().ok()
 }
 
 /// Round an address down to its page.

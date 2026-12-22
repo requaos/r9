@@ -25,7 +25,8 @@ use core::cell::SyncUnsafeCell;
 use port::Result;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 use drivers::bcm2711_aux::{
-    BCM2711_RNG_BASE, FbInfo, Rng200, build_framebuffer_request, parse_framebuffer_response,
+    BCM2711_RNG_BASE, FbInfo, Rng200, build_framebuffer_request_virtual,
+    parse_framebuffer_response,
 };
 #[cfg(any(
     test,
@@ -193,6 +194,15 @@ pub const GENET_IRQ_1: u32 = 32 + 158;
 /// BCM2711 EMMC1/EMMC2 shared GIC SPI 126 -> INTID 158 (SDIO Wi-Fi card IRQ).
 #[cfg(dev_ether)]
 pub const EMMC1_WIFI_IRQ: u32 = 32 + 126;
+
+/// BCM2711 V3D shared hub/core GIC SPI 74 -> INTID 106.
+#[cfg(any(test, feature = "drv-bcm2711-v3d"))]
+pub const V3D_IRQ: u32 = super::v3d::V3D_IRQ;
+
+#[cfg(any(test, feature = "drv-bcm2711-v3d"))]
+pub fn v3d_irq() {
+    super::v3d::irq();
+}
 
 #[cfg(all(dev_sd, any(test, feature = "drv-sdhci")))]
 const EMMC2_FALLBACK_BASE: u64 = 0xFE34_0000;
@@ -369,10 +379,23 @@ fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
 }
 
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
+fn live_fb_info() -> Option<FbInfo> {
+    // SAFETY: LIVE_FB is published once during single-CPU boot; read-only thereafter.
+    let live = unsafe { &*LIVE_FB.get() };
+    live.as_ref().map(|l| l.info)
+}
+
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
 fn init_framebuffer() {
     let mut words = [0u32; 36];
-    let Ok(nbytes) = build_framebuffer_request(&mut words, FB_DEFAULT_W, FB_DEFAULT_H, FB_DEFAULT_DEPTH)
-    else {
+    let Ok(nbytes) = build_framebuffer_request_virtual(
+        &mut words,
+        FB_DEFAULT_W,
+        FB_DEFAULT_H,
+        FB_DEFAULT_W,
+        FB_DEFAULT_H * 2,
+        FB_DEFAULT_DEPTH,
+    ) else {
         return;
     };
     let nwords = nbytes / 4;
@@ -2200,6 +2223,20 @@ pub fn init_devices(dt: &DeviceTree) {
     let _ = probe_fdt_table_cmdline(dt, FDT_DRIVERS, &mut ctx, cmdline);
     #[cfg(any(test, feature = "drv-bcm2711-aux"))]
     init_framebuffer();
+    #[cfg(any(test, feature = "drv-bcm2711-v3d"))]
+    {
+        let fb = live_fb_info().map(|info| super::v3d::V3dFramebuffer {
+            phys_addr: u64::from(info.phys_addr),
+            size: info.size,
+            width: info.width,
+            height: info.height,
+            pitch: info.pitch,
+        });
+        super::v3d::init(fb);
+        if super::v3d::ready() {
+            super::gic::enable(V3D_IRQ, 0xA0);
+        }
+    }
     #[cfg(all(
         dev_ether,
         dev_sd,

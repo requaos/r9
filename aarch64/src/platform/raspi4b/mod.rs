@@ -14,3 +14,6 @@ pub mod pl011;
 pub mod rtc;
 pub mod smp;
 pub mod timer;
+
+#[cfg(any(test, feature = "drv-bcm2711-v3d"))]
+pub mod v3d;

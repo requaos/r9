@@ -170,6 +170,8 @@ mod devether_tests;
 #[cfg(test)]
 mod close_inflight_tests;
 #[cfg(test)]
+mod devgpu_native_tests;
+#[cfg(test)]
 mod devip_tests;
 #[cfg(test)]
 mod namec_tests;

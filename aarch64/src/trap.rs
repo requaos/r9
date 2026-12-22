@@ -493,6 +493,8 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
             platform::board::wifi_irq();
             resched = true;
         }
+        #[cfg(all(platform = "raspi4b", feature = "drv-bcm2711-v3d"))]
+        i if i == platform::board::V3D_IRQ => platform::board::v3d_irq(),
         // virtio-net and virtio-blk (dev_ether/dev_sd configs): keyed on
         // the INTIDs pci.rs published at bind (0 = unbound — the guard
         // never matches, so a stray line falls to the unhandled print);

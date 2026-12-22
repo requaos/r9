@@ -320,6 +320,60 @@ pub(crate) fn heap_extent(bytes: usize) -> Option<usize> {
     Some(KZERO + first.addr() as usize)
 }
 
+/// Allocate a physically contiguous, zeroed, page-mapped DMA buffer.
+/// Returns the base physical address and frame count.
+pub fn allocate_contiguous(bytes: usize, align: usize) -> Option<(PhysAddr, usize)> {
+    let frames = bytes.max(1).div_ceil(FRAME_SIZE);
+    if frames == 0 {
+        return None;
+    }
+    let align = align.max(FRAME_SIZE).next_power_of_two();
+    let align_frames = align.div_ceil(FRAME_SIZE).max(1);
+    let extra = if align > FRAME_SIZE { align_frames - 1 } else { 0 };
+    let first = page_alloc().take_run(frames + extra)?;
+    let first_pfn = first.addr() / FRAME_SIZE as u64;
+    let skew = if align > FRAME_SIZE {
+        ((align_frames as u64 - (first_pfn % align_frames as u64)) % align_frames as u64) as usize
+    } else {
+        0
+    };
+    let base_pfn = first_pfn + skew as u64;
+    let base = PhysAddr::new(base_pfn * FRAME_SIZE as u64);
+    for i in 0..skew {
+        let pa = PhysAddr::new(first.addr() + (i as u64) * FRAME_SIZE as u64);
+        let _ = page_alloc().free_frame(pa);
+    }
+    for i in skew + frames..frames + extra {
+        let pa = PhysAddr::new(first.addr() + (i as u64) * FRAME_SIZE as u64);
+        let _ = page_alloc().free_frame(pa);
+    }
+    for i in 0..frames as u64 {
+        let pa = PhysAddr::new(base.addr() + i * FRAME_SIZE as u64);
+        let Ok(alias) = crate::fault::map_kernel_alias(pa) else {
+            for rollback in 0..frames as u64 {
+                let pa = PhysAddr::new(base.addr() + rollback * FRAME_SIZE as u64);
+                let _ = page_alloc().free_frame(pa);
+            }
+            return None;
+        };
+        // SAFETY: map_kernel_alias maps this exclusively owned frame r/w at
+        // KZERO+PA; the write covers exactly that 4 KiB page.
+        unsafe { core::ptr::write_bytes(alias, 0, PAGE_SIZE_4K) };
+        #[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+        crate::cache::clean_invalidate_range(alias as usize, PAGE_SIZE_4K);
+    }
+    ALLOCATED_FRAMES.fetch_add(frames, Ordering::Relaxed);
+    Some((base, frames))
+}
+
+/// Return a contiguous allocation from [`allocate_contiguous`].
+pub fn deallocate_contiguous(first: PhysAddr, frames: usize) {
+    for i in 0..frames as u64 {
+        let pa = PhysAddr::new(first.addr() + i * FRAME_SIZE as u64);
+        let _ = deallocate_physpage(pa);
+    }
+}
+
 /// Allocate one 2 MiB-aligned, zeroed block of 512 frames.
 pub fn allocate_physblock() -> Result<PhysAddr, PageAllocError> {
     let pa = page_alloc().alloc_block(zero_frame)?;

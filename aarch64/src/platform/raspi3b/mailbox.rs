@@ -215,6 +215,13 @@ struct SetClockRateResponse {
     rate_hz: u32,
 }
 
+/// Move the HDMI scanout's virtual offset within the allocated framebuffer.
+pub fn set_virtual_offset(x: u32, y: u32) -> port::Result<()> {
+    // 8 words: total size, request code, tag, buffer size, value size, x, y, end.
+    let mut words = [8u32 * 4, 0, 0x0004_8009, 8, 0, x, y, 0];
+    raw_property_call(&mut words)
+}
+
 pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_setting_turbo: u32) {
     let tags = Tag::<SetClockRateRequest> {
         tag_id0: TagId::SetClockRate,

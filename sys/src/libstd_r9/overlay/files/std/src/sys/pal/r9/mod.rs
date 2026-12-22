@@ -139,6 +139,74 @@ pub(crate) fn fd2path(fd: usize) -> io::Result<PathBuf> {
     Ok(if name.as_os_str().is_empty() { PathBuf::from("/") } else { name })
 }
 
+/// A file-backed segment attached with `segattach_fd(2)`: the mapping is
+/// alive for this value's lifetime and detaches on drop.
+pub struct MappedSegment {
+    base: usize,
+    len: usize,
+}
+
+impl MappedSegment {
+    /// Attach `class` (NUL-terminated) over `fd` for `len` bytes.
+        pub fn attach_fd(
+        fd: crate::os::fd::BorrowedFd<'_>,
+        class: &[u8],
+        len: usize,
+    ) -> io::Result<Self> {
+        use crate::os::fd::AsRawFd;
+        if len == 0 || len > isize::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "segattach: invalid length"));
+        }
+        if class.last() != Some(&0) || class[..class.len().saturating_sub(1)].contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segattach: class must be NUL-terminated",
+            ));
+        }
+        let base = cvt(raw::segattach_fd(0, class, 0, len, fd.as_raw_fd() as usize))?;
+        Ok(Self { base, len })
+    }
+
+        pub fn len(&self) -> usize {
+        self.len
+    }
+
+        pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+        pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `attach_fd` validated a non-zero range `[base, base+len)`
+        // and the mapping stays valid until this value's `Drop`; `&self`
+        // keeps that borrow alive across the returned slice.
+        unsafe {
+            crate::slice::from_raw_parts(
+                crate::ptr::with_exposed_provenance::<u8>(self.base),
+                self.len,
+            )
+        }
+    }
+
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as in `as_slice`; `&mut self` gives exclusive access to
+        // the mapping for the returned slice's lifetime.
+        unsafe {
+            crate::slice::from_raw_parts_mut(
+                crate::ptr::with_exposed_provenance_mut::<u8>(self.base),
+                self.len,
+            )
+        }
+    }
+}
+
+impl Drop for MappedSegment {
+    fn drop(&mut self) {
+        // SAFETY: `self.base` is the live attachment from `attach_fd` and no
+        // borrow of its bytes can outlive `&mut self` here.
+        let _ = unsafe { raw::segdetach(self.base) };
+    }
+}
+
 /// A spin lock over `T`, for the platform layer's own tables (`futex`'s
 /// waiter table): a spin, because the table is what `std`'s locks sleep
 /// through — nothing here can wait on one of them — and its sections hold

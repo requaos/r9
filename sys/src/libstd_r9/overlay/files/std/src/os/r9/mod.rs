@@ -69,6 +69,42 @@ pub mod fs;
 pub mod note;
 pub mod process;
 
+/// A file-backed segment attached with `segattach_fd(2)`: the mapping is
+/// alive for this value's lifetime and detaches on drop.
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub struct MappedSegment {
+    inner: crate::sys::MappedSegment,
+}
+
+#[stable(feature = "r9_ext", since = "1.95.0")]
+impl MappedSegment {
+    /// Attach `class` (NUL-terminated) over `fd` for `len` bytes.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn attach_fd(fd: BorrowedFd<'_>, class: &[u8], len: usize) -> io::Result<Self> {
+        crate::sys::MappedSegment::attach_fd(fd, class, len).map(|inner| Self { inner })
+    }
+
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn as_slice(&self) -> &[u8] {
+        self.inner.as_slice()
+    }
+
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.inner.as_mut_slice()
+    }
+}
+
 use fs::OpenOptionsExt;
 
 // Both `wait` and the process backend parse the same `await(2)` record.

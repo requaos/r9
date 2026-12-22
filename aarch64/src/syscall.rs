@@ -2507,6 +2507,15 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         let blob_fd_ctx = (chan.dev == port::dat::DEV_GPU
             && port::devgpu::qid_node(chan.qid.path) == port::devgpu::NODE_BLOB)
             .then(|| port::devgpu::qid_ctx(chan.qid.path));
+        let v3d_slot = port::attach::v3d_bo_slot(&class_name);
+        let v3d_fd = chan.dev == port::dat::DEV_GPU
+            && matches!(
+                port::devgpu::qid_node(chan.qid.path),
+                port::devgpu::NODE_V3D
+                    | port::devgpu::NODE_V3D_CTL
+                    | port::devgpu::NODE_V3D_INFO
+                    | port::devgpu::NODE_V3D_FENCE
+            );
         // The `vm` class's fd must be that VM's `<id>/mem` node.
         let vm_fd_mem = chan.dev == port::dat::DEV_VM
             && port::devvm::qid_node(chan.qid.path) == port::devvm::NODE_MEM;
@@ -2515,12 +2524,16 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // `gpu-blob-<ctx>-<slot>` names the context's blob by identity; a
         // bare `gpu` falls back to the fd's last allocation.
         let id = if class == Class::Gpu {
-            match port::attach::gpu_blob_class(&class_name) {
-                Some((ctx, slot)) if blob_fd_ctx == Some(ctx) => {
-                    port::devgpu::blob_segment(ctx, slot)
+            if let Some(slot) = v3d_slot {
+                if v3d_fd { port::devgpu::native_bo_segment(slot) } else { None }
+            } else {
+                match port::attach::gpu_blob_class(&class_name) {
+                    Some((ctx, slot)) if blob_fd_ctx == Some(ctx) => {
+                        port::devgpu::blob_segment(ctx, slot)
+                    }
+                    Some(_) => None,
+                    None => chan_id,
                 }
-                Some(_) => None,
-                None => chan_id,
             }
         } else if class == Class::Vm {
             vm_fd_mem.then_some(chan_id).flatten()

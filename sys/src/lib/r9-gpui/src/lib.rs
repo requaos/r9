@@ -9,6 +9,7 @@
 //! same scene. Errors publishing a rendered frame to `wctl` propagate.
 
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 pub mod atlas;
 pub mod display;
@@ -21,6 +22,7 @@ pub mod presenter;
 pub mod scene;
 pub mod software;
 pub mod sync;
+pub mod v3d;
 pub mod window;
 pub mod wsys;
 
@@ -45,6 +47,10 @@ pub use scene::{
 };
 pub use software::{SoftwareScenePresenter, SoftwareSurface};
 pub use sync::{R9Semaphore, Rendezvous, WakeHandle};
+pub use v3d::namespace::{NamespaceV3dDevice, V3dMapping, V3dNamespaceIo};
+pub use v3d::presenter::{
+    V3dBo, V3dDevice, V3dDeviceInfo, V3dJobBo, V3dPresenter, V3dSubmit, V3dWindowFactory,
+};
 pub use window::{PlatformWindow, R9Window, WindowRenderPath};
 pub use wsys::{
     FsWsysBackend, WindowRequest, WsysBackend, WsysHandle, bind_gpu_command, resize_command,
