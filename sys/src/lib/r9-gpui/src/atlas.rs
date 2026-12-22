@@ -81,6 +81,8 @@ pub enum AtlasError {
     InvalidPixels { expected: usize, actual: usize },
     /// A zero-sized tile was requested.
     EmptyTile,
+    /// A sub-tile update extends past the placed tile's rectangle.
+    OutOfBounds,
 }
 
 impl fmt::Display for AtlasError {
@@ -91,6 +93,7 @@ impl fmt::Display for AtlasError {
                 write!(f, "atlas tile has {actual} bytes, expected {expected}")
             }
             Self::EmptyTile => f.write_str("atlas tile is empty"),
+            Self::OutOfBounds => f.write_str("atlas update region is out of bounds"),
         }
     }
 }
@@ -293,6 +296,57 @@ impl GlyphAtlas {
         Ok(tile)
     }
 
+    /// Overwrite a sub-rectangle of an existing tile and queue only that
+    /// region's upload. Coordinates are relative to the tile's top-left.
+    pub fn update_region(
+        &mut self,
+        key: GlyphKey,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<AtlasTile, AtlasError> {
+        let tile = *self.tiles.get(&key).ok_or(AtlasError::EmptyTile)?;
+        if width == 0 || height == 0 {
+            return Err(AtlasError::EmptyTile);
+        }
+        if x > tile.rect.width
+            || y > tile.rect.height
+            || width > tile.rect.width - x
+            || height > tile.rect.height - y
+        {
+            return Err(AtlasError::OutOfBounds);
+        }
+        let bpp = key.kind.bytes_per_pixel();
+        let expected = width as usize * height as usize * bpp;
+        if pixels.len() != expected {
+            return Err(AtlasError::InvalidPixels { expected, actual: pixels.len() });
+        }
+        let plane = match key.kind {
+            AtlasKind::Monochrome => &mut self.mono,
+            AtlasKind::Polychrome => &mut self.poly,
+        };
+        let stride = plane.width as usize * bpp;
+        let dst_x = (tile.rect.x + x) as usize * bpp;
+        let dst_y = tile.rect.y + y;
+        for row in 0..height as usize {
+            let source = row * width as usize * bpp;
+            let destination = (dst_y as usize + row) * stride + dst_x;
+            plane.pixels[destination..destination + width as usize * bpp]
+                .copy_from_slice(&pixels[source..source + width as usize * bpp]);
+        }
+        let upload_rect = AtlasRect::new(tile.rect.x + x, tile.rect.y + y, width, height);
+        self.pending.push(AtlasUpload {
+            image: plane.image,
+            kind: key.kind,
+            rect: upload_rect,
+            bytes: pixels.to_vec(),
+        });
+        self.stats.updates += 1;
+        Ok(tile)
+    }
+
     /// Reset one atlas plane and drop its cached keys (used when dynamic
     /// surfaces resize or the shelf fills up).
     pub fn clear_plane(&mut self, kind: AtlasKind) {
@@ -321,5 +375,40 @@ impl GlyphAtlas {
 
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_region_queues_only_the_damaged_subrect() {
+        let mut atlas = GlyphAtlas::with_size(1, 2, 32, 32);
+        let key = GlyphKey::new(1, 7, 12, AtlasKind::Polychrome);
+        let full = vec![0x10; 8 * 8 * 4];
+        let tile = atlas.insert(key, 8, 8, &full).expect("tile");
+        let _ = atlas.take_uploads();
+        let patch = vec![0x99; 3 * 2 * 4];
+        let same = atlas.update_region(key, 2, 3, 3, 2, &patch).expect("region");
+        assert_eq!(same, tile);
+        let uploads = atlas.take_uploads();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].rect, AtlasRect::new(tile.rect.x + 2, tile.rect.y + 3, 3, 2));
+        assert_eq!(uploads[0].bytes, patch);
+        let bpp = 4usize;
+        let stride = 32 * bpp;
+        for row in 0..2 {
+            let at = (tile.rect.y as usize + 3 + row) * stride + (tile.rect.x as usize + 2) * bpp;
+            assert_eq!(&atlas.poly.pixels[at..at + 3 * bpp], &patch[row * 3 * bpp..(row + 1) * 3 * bpp]);
+        }
+        assert_eq!(
+            atlas.update_region(key, 7, 7, 2, 1, &[0; 8]),
+            Err(AtlasError::OutOfBounds)
+        );
+        assert!(matches!(
+            atlas.update_region(key, 0, 0, 2, 2, &[0; 3]),
+            Err(AtlasError::InvalidPixels { .. })
+        ));
     }
 }

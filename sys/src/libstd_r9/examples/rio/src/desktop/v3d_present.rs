@@ -186,6 +186,9 @@ pub struct V3dDesktopDiagnostics {
     pub presenter: V3dPresenterStats,
     pub mono_resets: u64,
     pub poly_resets: u64,
+    pub gui_full_reads: u64,
+    pub gui_partial_reads: u64,
+    pub gui_read_pixels: u64,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -232,6 +235,9 @@ pub(super) struct V3dDesktop {
     last_size: Option<(u32, u32)>,
     mono_resets: u64,
     poly_resets: u64,
+    gui_full_reads: u64,
+    gui_partial_reads: u64,
+    gui_read_pixels: u64,
 }
 
 impl V3dDesktop {
@@ -280,6 +286,9 @@ impl V3dDesktop {
             last_size: None,
             mono_resets: 0,
             poly_resets: 0,
+            gui_full_reads: 0,
+            gui_partial_reads: 0,
+            gui_read_pixels: 0,
         }
     }
 
@@ -325,6 +334,9 @@ impl V3dDesktop {
             presenter: self.presenter.stats(),
             mono_resets: self.mono_resets,
             poly_resets: self.poly_resets,
+            gui_full_reads: self.gui_full_reads,
+            gui_partial_reads: self.gui_partial_reads,
+            gui_read_pixels: self.gui_read_pixels,
         }
     }
 
@@ -384,19 +396,35 @@ impl V3dDesktop {
         self.gui_cache.retain(|&id, _| snap.windows.iter().any(|w| w.id == id && w.live_gui));
 
         // Update any new, resized, or damaged GUI windows in the polychrome atlas.
+        // Full frames/resizes read and upload the whole publish rect; steady
+        // windows read only damaged subrects and queue sub-tile atlas updates.
         let mut reset_happened = false;
         for w in snap.windows.iter().filter(|w| w.live_gui) {
             let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
-            let needs_upload = full
-                || reset_happened
-                || self.gui_cache.get(&w.id).is_none_or(|c| c.rect != publish)
-                || damaged_rects.iter().any(|d| d.intersect(publish).is_some());
-            if needs_upload
-                && let Some(rgba) = gui.read_rgba(w.id, publish)
-            {
-                if self.upload_gui_window(w.id, publish, &rgba) {
-                    reset_happened = true;
+            let cache_matches = self.gui_cache.get(&w.id).is_some_and(|c| c.rect == publish);
+            if full || reset_happened || !cache_matches {
+                if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
+                    if self.upload_gui_window(w.id, publish, &rgba) {
+                        reset_happened = true;
+                    }
                 }
+                continue;
+            }
+            let hits: Vec<Rectangle> = damaged_rects
+                .iter()
+                .filter_map(|d| d.intersect(publish))
+                .filter(|r| !r.is_empty())
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            let hits = merge_gui_damage(hits);
+            if hits.iter().any(|hit| *hit == publish) {
+                if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
+                    let _ = self.upload_gui_window(w.id, publish, &rgba);
+                }
+            } else {
+                self.update_gui_damage(w.id, &hits, gui);
             }
         }
         if reset_happened {
@@ -405,7 +433,7 @@ impl V3dDesktop {
                     continue;
                 }
                 let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
-                if let Some(rgba) = gui.read_rgba(w.id, publish) {
+                if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
                     let _ = self.upload_gui_window(w.id, publish, &rgba);
                 }
             }
@@ -796,6 +824,53 @@ impl V3dDesktop {
         self.poly_resets += 1;
         self.gui_cache.clear();
         self.cursor_tile = None;
+    }
+
+    fn read_gui_full(
+        &mut self,
+        win_id: WinId,
+        rect: Rectangle,
+        gui: &dyn GuiPixels,
+    ) -> Option<Vec<u8>> {
+        let rgba = gui.read_rgba(win_id, rect)?;
+        self.gui_full_reads += 1;
+        self.gui_read_pixels += rect.dx().max(0) as u64 * rect.dy().max(0) as u64;
+        Some(rgba)
+    }
+
+    fn update_gui_damage(
+        &mut self,
+        win_id: WinId,
+        hits: &[Rectangle],
+        gui: &dyn GuiPixels,
+    ) {
+        let Some(cached) = self.gui_cache.get(&win_id) else { return };
+        let tiles = cached.tiles.clone();
+        for (tile_rect, key, _) in tiles {
+            for hit in hits {
+                let Some(inter) = hit.intersect(tile_rect) else { continue };
+                if inter.is_empty() {
+                    continue;
+                }
+                let Some(rgba) = gui.read_rgba(win_id, inter) else { continue };
+                let width = inter.dx() as u32;
+                let height = inter.dy() as u32;
+                if rgba.len() != (width as usize * height as usize * 4) {
+                    continue;
+                }
+                let lx = (inter.min.x - tile_rect.min.x) as u32;
+                let ly = (inter.min.y - tile_rect.min.y) as u32;
+                if self
+                    .presenter
+                    .atlas_mut()
+                    .update_region(key, lx, ly, width, height, &rgba)
+                    .is_ok()
+                {
+                    self.gui_partial_reads += 1;
+                    self.gui_read_pixels += u64::from(width) * u64::from(height);
+                }
+            }
+        }
     }
 
     fn upload_gui_window(&mut self, win_id: WinId, rect: Rectangle, rgba: &[u8]) -> bool {
@@ -1376,6 +1451,17 @@ impl V3dRecovery {
     }
 }
 
+fn merge_gui_damage(mut rects: Vec<Rectangle>) -> Vec<Rectangle> {
+    let mut out: Vec<Rectangle> = Vec::new();
+    for mut r in rects.drain(..) {
+        while let Some(i) = out.iter().position(|o| o.intersect(r).is_some()) {
+            r = r.union(out.swap_remove(i));
+        }
+        out.push(r);
+    }
+    out
+}
+
 fn extract_subrect(rgba: &[u8], full_w: u32, full_rect: Rectangle, sub: Rectangle) -> Vec<u8> {
     let tw = (sub.dx() as usize) * 4;
     let th = sub.dy() as usize;
@@ -1564,15 +1650,50 @@ mod tests {
         }
     }
 
-    struct MockGui(HashMap<WinId, Vec<u8>>);
+    struct MockGui {
+        windows: HashMap<WinId, (Rectangle, Vec<u8>)>,
+        requests: RefCell<Vec<(WinId, Rectangle)>>,
+    }
+
+    impl MockGui {
+        fn new() -> Self {
+            Self { windows: HashMap::new(), requests: RefCell::new(Vec::new()) }
+        }
+
+        fn set_window(&mut self, win: WinId, rect: Rectangle, rgba: Vec<u8>) {
+            assert_eq!(rgba.len(), (rect.dx() * rect.dy() * 4) as usize);
+            self.windows.insert(win, (rect, rgba));
+        }
+
+        fn take_requests(&self) -> Vec<(WinId, Rectangle)> {
+            std::mem::take(&mut *self.requests.borrow_mut())
+        }
+    }
 
     impl GuiPixels for MockGui {
         fn has(&self, win: WinId) -> bool {
-            self.0.contains_key(&win)
+            self.windows.contains_key(&win)
         }
 
-        fn read_rgba(&self, win: WinId, _rect: Rectangle) -> Option<Vec<u8>> {
-            self.0.get(&win).cloned()
+        fn read_rgba(&self, win: WinId, rect: Rectangle) -> Option<Vec<u8>> {
+            let (full_rect, pixels) = self.windows.get(&win)?;
+            let r = rect.intersect(*full_rect)?;
+            if r.is_empty() {
+                return None;
+            }
+            self.requests.borrow_mut().push((win, r));
+            let full_w = full_rect.dx() as u32;
+            let sub_w = r.dx() as usize;
+            let sub_h = r.dy() as usize;
+            let sx = (r.min.x - full_rect.min.x) as usize * 4;
+            let stride = full_w as usize * 4;
+            let mut out = Vec::with_capacity(sub_w * sub_h * 4);
+            for row in 0..sub_h {
+                let sy = (r.min.y - full_rect.min.y) as usize + row;
+                let start = sy * stride + sx;
+                out.extend_from_slice(&pixels[start..start + sub_w * 4]);
+            }
+            Some(out)
         }
     }
 
@@ -1590,7 +1711,7 @@ mod tests {
             desk.apply_shell_output(id, "hello v3d\n");
         }
         let renderer = SceneRenderer::new(FsAssets, font, &desk.style.theme);
-        (renderer, desk, MockGui(HashMap::new()))
+        (renderer, desk, MockGui::new())
     }
 
     fn config(max_attempts: u32, backoff_ms: &[u64], selftest: bool) -> V3dRecoveryConfig {
@@ -1930,4 +2051,155 @@ mod tests {
         assert_eq!(state.borrow().selftest_calls, 1);
         assert!(state.borrow().bos.is_empty());
     }
+
+    fn test_uif_offset_rgba(x: u32, y: u32) -> u32 {
+        let mb_x = x / 8;
+        let mb_y = y / 8;
+        let px = x % 8;
+        let py = y % 8;
+        let mb_h_count = 1024 / 8;
+        let mb_id = (mb_x / 4) * ((mb_h_count - 1) * 4) + mb_x + mb_y * 4;
+        let mb_base = mb_id * 256;
+        let top = py < 4;
+        let left = px < 4;
+        let tile_off = if top { 0 } else { 128 } + if left { 0 } else { 64 };
+        let ux = px & 3;
+        let uy = py & 3;
+        mb_base + tile_off + ux * 4 + uy * 4 * 4
+    }
+
+    fn gui_pixels(rect: Rectangle, seed: u8) -> Vec<u8> {
+        let n = (rect.dx() * rect.dy()) as usize;
+        let mut out = vec![0u8; n * 4];
+        for (i, px) in out.chunks_exact_mut(4).enumerate() {
+            px[0] = (i as u8).wrapping_mul(7).wrapping_add(seed);
+            px[1] = (i as u8).wrapping_mul(13).wrapping_add(seed);
+            px[2] = (i as u8).wrapping_mul(29).wrapping_add(seed);
+            px[3] = 0xff;
+        }
+        out
+    }
+
+    #[test]
+    fn v3d_desktop_reads_and_uploads_only_damaged_gui_subrects() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, mut desk, mut gui) = test_env();
+        let id = desk.alloc_term_window(Some(Rectangle::from_coords(100, 90, 420, 300)));
+        desk.terms.get_mut(&id).unwrap().gui_active = true;
+        let publish = desk.geometry(id).and_then(|g| g.publish()).unwrap();
+        assert!(publish.dx() > 256, "window spans multiple GUI tiles: {publish:?}");
+        let mut pixels = gui_pixels(publish, 11);
+        gui.set_window(id, publish, pixels.clone());
+
+        let first = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+        assert!(first.is_some());
+        assert_eq!(gui.take_requests(), vec![(id, publish)]);
+        let d0 = v3d.diagnostics();
+        assert_eq!(d0.gui_full_reads, 1);
+        assert_eq!(d0.gui_partial_reads, 0);
+        assert_eq!(d0.gui_read_pixels, (publish.dx() * publish.dy()) as u64);
+        let uploads_after_first = d0.presenter.atlas_uploads;
+
+        // Damage a small rect crossing the 256px GUI tile boundary.
+        let damage = Rectangle::from_coords(
+            publish.min.x + 250,
+            publish.min.y + 5,
+            publish.min.x + 270,
+            publish.min.y + 13,
+        )
+        .intersect(publish)
+        .unwrap();
+        for y in damage.min.y..damage.max.y {
+            for x in damage.min.x..damage.max.x {
+                let idx = (((y - publish.min.y) * publish.dx() + (x - publish.min.x)) * 4) as usize;
+                pixels[idx] = 0xAA;
+                pixels[idx + 1] = 0xBB;
+                pixels[idx + 2] = 0xCC;
+                pixels[idx + 3] = 0xDD;
+            }
+        }
+        gui.set_window(id, publish, pixels.clone());
+        v3d.invalidate(damage);
+        let second = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+        assert!(second.is_some());
+        let requests = gui.take_requests();
+        assert_eq!(requests.len(), 2, "one read per affected tile: {requests:?}");
+        assert!(requests.iter().all(|(win, _)| *win == id));
+        for (_, rect) in &requests {
+            assert_eq!(rect.intersect(damage), Some(*rect), "request {rect:?} outside damage {damage:?}");
+            assert_ne!(*rect, publish, "partial damage must not read the whole window");
+        }
+        let covered: i64 = requests
+            .iter()
+            .map(|(_, r)| i64::from(r.dx()) * i64::from(r.dy()))
+            .sum();
+        assert_eq!(covered, i64::from(damage.dx()) * i64::from(damage.dy()));
+        let d1 = v3d.diagnostics();
+        assert_eq!(d1.gui_full_reads, 1, "no full window read on partial damage");
+        assert_eq!(d1.gui_partial_reads, 2);
+        assert_eq!(
+            d1.gui_read_pixels,
+            d0.gui_read_pixels + u64::from(damage.dx() as u32 * damage.dy() as u32)
+        );
+        assert_eq!(d1.presenter.atlas_uploads, uploads_after_first + 2);
+
+        // The damaged pixels reached the GPU atlas BO via sub-tile uploads.
+        let st = state.borrow();
+        let (_, poly_mem) = st
+            .bos
+            .iter()
+            .find(|(_, mem)| mem.len() == 4 * 1024 * 1024)
+            .expect("poly atlas BO");
+        let col = (damage.min.x - publish.min.x) / GUI_TILE_MAX as i32;
+        let row = (damage.min.y - publish.min.y) / GUI_TILE_MAX as i32;
+        let tiles_x = (publish.dx() + GUI_TILE_MAX as i32 - 1) / GUI_TILE_MAX as i32;
+        let tile_index = (row * tiles_x + col) as u16;
+        let tile_w = (publish.dx() - col * GUI_TILE_MAX as i32).min(GUI_TILE_MAX as i32) as u32;
+        let tile_h = (publish.dy() - row * GUI_TILE_MAX as i32).min(GUI_TILE_MAX as i32) as u32;
+        let key = GlyphKey::new(
+            GUI_FONT_BASE.wrapping_add(id),
+            (tile_w << 16) | (tile_h & 0xFFFF),
+            tile_index,
+            AtlasKind::Polychrome,
+        );
+        let tile = v3d.presenter.atlas_mut().tile(&key).expect("tile");
+        let tx0 = publish.min.x + col * GUI_TILE_MAX as i32;
+        let ty0 = publish.min.y + row * GUI_TILE_MAX as i32;
+        let local = |px: i32, py: i32| -> (u32, u32) {
+            (tile.rect.x + (px - tx0) as u32, tile.rect.y + (py - ty0) as u32)
+        };
+        let (ax, ay) = local(damage.min.x, damage.min.y);
+        let off = test_uif_offset_rgba(ax, ay) as usize;
+        assert_eq!(&poly_mem[off..off + 4], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        let (ux, uy) = local(damage.min.x - 10, damage.min.y + 2);
+        let off2 = test_uif_offset_rgba(ux, uy) as usize;
+        let src = (((damage.min.y + 2 - publish.min.y) * publish.dx()
+            + (damage.min.x - 10 - publish.min.x))
+            * 4) as usize;
+        assert_eq!(&poly_mem[off2..off2 + 4], &pixels[src..src + 4]);
+        drop(st);
+
+        // Full redraw still reads and uploads the whole publish rect.
+        let full_pixels = gui_pixels(publish, 77);
+        gui.set_window(id, publish, full_pixels.clone());
+        v3d.invalidate_all();
+        v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+        assert_eq!(gui.take_requests(), vec![(id, publish)]);
+        let d2 = v3d.diagnostics();
+        assert_eq!(d2.gui_full_reads, 2);
+        assert_eq!(d2.gui_partial_reads, 2);
+        let st = state.borrow();
+        let (_, poly_mem) = st
+            .bos
+            .iter()
+            .find(|(_, mem)| mem.len() == 4 * 1024 * 1024)
+            .expect("poly atlas BO");
+        let off = test_uif_offset_rgba(ax, ay) as usize;
+        let dmg_src = (((damage.min.y - publish.min.y) * publish.dx()
+            + (damage.min.x - publish.min.x))
+            * 4) as usize;
+        assert_eq!(&poly_mem[off..off + 4], &full_pixels[dmg_src..dmg_src + 4]);
+    }
+
 }
