@@ -1212,6 +1212,18 @@ fn stage_full_with(
             copy_with_mode(&canonical_src, &dest, mode)?;
         }
     }
+    normalize_stage_dirs(stage_dir)?;
+    Ok(())
+}
+
+fn normalize_stage_dirs(dir: &Path) -> Result<()> {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            normalize_stage_dirs(&entry.path())?;
+        }
+    }
     Ok(())
 }
 
