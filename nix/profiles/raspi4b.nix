@@ -115,6 +115,7 @@
     };
     systemPackages = lib.mkDefault [
       "acme"
+      "archivetools"
       "auxtools"
       "bar"
       "bind"
@@ -122,11 +123,14 @@
       "clock"
       "coreutils"
       "cpusrv"
+      "devtools"
+      "doctools"
       "domctl"
       "echo"
       "exportfs"
       "factotum"
       "fbcons"
+      "fstools"
       "games"
       "guitools"
       "init"

@@ -86,6 +86,76 @@ let
     "xs"
   ];
 
+  coreutilsAliases = [
+    "cp" "mv" "rm" "mkdir" "grep" "sed" "sort" "uniq" "head" "tail" "tr" "seq"
+    "sleep" "date" "ps" "kill" "ns" "diff" "unmount" "chgrp" "chmod" "cleanname"
+    "pwd" "pbd" "walk" "test" "tee" "touch" "read" "srv" "mntgen" "syscall"
+    "lock" "mtime" "seconds" "time" "ecp" "fcp" "pump" "dd" "du" "cmp" "comm"
+    "basename" "split" "bsplit" "strings" "sum" "md5sum" "sha1sum" "xd" "file"
+    "idiff" "iconv" "awk" "ed" "bc" "dc" "cal" "calendar" "units" "fmt" "join"
+    "look" "pr" "col" "mc" "p" "ascii" "unicode" "factor" "primes" "freq"
+    "histogram" "fortune" "random"
+  ];
+
+  archivetoolsAliases = [
+    "gzip" "gunzip" "bzip2" "bunzip2" "lzip" "compress" "uncompress" "tar"
+    "tarsplit" "vac" "unvac" "vacfs" "tarfs" "zipfs" "cpiofs" "v6fs" "v10fs"
+    "32vfs" "tpfs" "tapfs"
+  ];
+
+  auxtoolsAliases = [
+    "9pcon" "antiword" "audio" "clog" "consolefs" "cron" "data2s" "depend"
+    "disk" "disksim" "ether" "flashfs" "getflags" "gpsfs" "htmlsanitize" "kb"
+    "lines" "mklatinkbd" "mkflashfs" "mouse" "msexceltables" "mswordstrings"
+    "newns" "olefs" "portmap" "print" "rdwr" "reboot" "searchfs" "secstore"
+    "secstored" "serial" "statusbar" "stub" "timesync" "usbd" "usb/audio"
+    "usb/disk" "usb/ether" "usb/kb" "usb/print" "usb/serial" "usb/usbd" "zero"
+  ];
+
+  # Omits "git" which is provided by r9-git at /bin/git.
+  devtoolsAliases = [
+    "cpp" "mk" "yacc" "lex" "cb" "calls" "ar" "nm" "size" "strip" "hoc"
+    "ratrace" "iostats" "snap" "acid" "db" "prof" "tprof" "kprof" "ktrace"
+    "trace" "rdbfs" "spin"
+  ];
+
+  doctoolsAliases = [
+    "deroff" "dict" "eqn" "grap" "html2ms" "htmlfmt" "htmlroff" "lpdaemon"
+    "lpdsend" "lpsend" "ms2html" "p9bitpost" "pic" "postprint" "postreverse"
+    "proof" "spell" "tbl" "tcs" "text2post" "tonet" "tr2post" "troff"
+    "troff2html"
+  ];
+
+  fstoolsAliases = [
+    "fdisk" "prep" "partfs" "mbr" "format" "mkfs" "mkext" "exsort" "dump9660"
+    "mk9660" "9660srv" "dossrv" "ext2srv" "srvfs" "pipefile" "archfs" "lnfs"
+    "unlnfs" "wikifs" "history" "cdfs" "cfs" "cifs" "aquarela" "cwfs" "fscfs"
+    "ramcfs" "ratfs" "srvold9p" "9nfs" "nfs" "applychanges" "applylog"
+    "compactdb" "updatedb"
+  ];
+
+  # Omits "ipconfig" and "webfs" which are provided by their own packages.
+  nettoolsAliases = [
+    "dhcpclient" "dhcpd" "dhcpleases" "linklocal" "ping" "gping" "traceroute"
+    "udpecho" "hogports" "wol" "snoopy" "netstat" "rarpd" "6in4" "ppp" "pppoe"
+    "pptp" "pptpd" "query" "ipquery" "mkdb" "mkhash" "mkhosts" "inform"
+    "csquery" "dnsquery" "dnsdebug" "cs" "dns" "dnstcp" "listen" "listen1"
+    "aan" "rx" "rexexec" "telnet" "telnetd" "rlogind" "con" "hayes" "xms"
+    "xmr" "at" "drain" "expect" "pass" "tlsclient" "tlssrv" "ssh2" "hget"
+    "httpfile" "webfsget" "webcookies" "httpd" "imagemap" "man2html" "webls"
+    "websocket" "save" "wikipost" "netlib_find" "netlib_history" "ftpd"
+    "ftpfs" "tftpd" "iscsisrv"
+  ];
+
+  upasToolsAliases = [
+    "addhash" "aliasmail" "bayes" "deliver" "filter" "imap4d" "list" "marshal"
+    "mlmgr" "mlowner" "msgtok" "nedmail" "news" "nntpfs" "pop3" "qer" "runq"
+    "scanmail" "send" "smtp" "smtpd" "token" "unesc" "vf"
+  ];
+
+  multicallBins = name: aliases:
+    [ "/<objtype>/bin/${name}" ] ++ map (alias: "/<objtype>/bin/${alias}") aliases;
+
   initrdNames = [
     "boot"
     "fossilsrv"
@@ -222,6 +292,14 @@ let
       allowed_layers = [ "system" ];
       bins =
         if name == "init" then [ "/<objtype>/init" ]
+        else if name == "coreutils" then multicallBins "coreutils" coreutilsAliases
+        else if name == "archivetools" then multicallBins "archivetools" archivetoolsAliases
+        else if name == "auxtools" then multicallBins "auxtools" auxtoolsAliases
+        else if name == "devtools" then multicallBins "devtools" devtoolsAliases
+        else if name == "doctools" then multicallBins "doctools" doctoolsAliases
+        else if name == "fstools" then multicallBins "fstools" fstoolsAliases
+        else if name == "nettools" then multicallBins "nettools" nettoolsAliases
+        else if name == "upas-tools" then multicallBins "upas-tools" upasToolsAliases
         else if name == "cpusrv" then [ "/<objtype>/bin/cpusrv" "/<objtype>/bin/cpu" "/<objtype>/bin/import" ]
         else if name == "sam" then [ "/<objtype>/bin/sam" "/<objtype>/bin/aux/samterm" ]
         else if name == "games" then map (alias: "/<objtype>/bin/games/${alias}") gamesAliases

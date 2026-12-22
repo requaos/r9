@@ -427,16 +427,17 @@ fn desktop_configuration_provides_every_desktop_bin_on_both_arches() {
         assert!(provided.contains(&format!("/{objtype}/init")), "{node}: missing init");
         for required in [
             "acme", "audiomux", "aux/samterm", "auxtools", "bar", "bind", "cat", "clock",
-            "coreutils", "cpu", "cpusrv", "crlsync", "domctl", "echo", "exportfs", "factotum",
-            "fbcons", "games/catclock", "git", "guitools", "import", "ip/ipconfig", "ipconfig",
-            "ls", "migctl", "migd", "mount", "netmgr", "nettools", "paint", "plumb", "plumber",
-            "r9-git", "r9-starship", "ramfs", "rc", "rio", "sam", "session", "starship", "stats",
+            "coreutils", "cp", "cpu", "cpusrv", "crlsync", "domctl", "echo", "exportfs",
+            "factotum", "fbcons", "games/catclock", "git", "grep", "guitools", "import",
+            "ip/ipconfig", "ipconfig", "ls", "migctl", "migd", "mkdir", "mount", "mv", "netmgr",
+            "nettools", "newns", "paint", "ping", "plumb", "plumber", "ps", "r9-git",
+            "r9-starship", "ramfs", "rc", "rio", "rm", "sam", "session", "starship", "stats",
             "vwhois", "wc", "webfs",
         ] {
             let full = format!("/{objtype}/bin/{required}");
             assert!(provided.contains(&full), "{node}: missing catalog bin {full}");
         }
-        assert_eq!(provided.len(), 99, "{node}: expected 99 desktop catalog bins");
+        assert_eq!(provided.len(), 285, "{node}: expected 285 desktop catalog bins");
     }
 }
 
