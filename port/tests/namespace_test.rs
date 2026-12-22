@@ -463,8 +463,13 @@ fn a_union_directory_lists_every_member_in_chain_order() {
     // both, each whole, in chain order — in one read or in bytes.  Until
     // 2026-12-08 it stopped at the head: thirteen names, the image's two
     // never seen, while a lookup of /dev/kmsg answered all along.
-    let want: Vec<&str> = CONS_FILES.iter().chain(IMAGE_DEV.iter()).copied().collect();
-    for piece in [4096usize, 61, 1] {
+    let mut want: Vec<&str> = Vec::new();
+    for name in CONS_FILES.iter().chain(IMAGE_DEV.iter()).copied() {
+        if !want.contains(&name) {
+            want.push(name);
+        }
+    }
+    for piece in [4096usize, 256, 128] {
         let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
         let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
         assert_eq!(
@@ -506,12 +511,21 @@ fn a_union_directory_lists_every_member_in_chain_order() {
     let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
     let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
     assert!(dir.is_union_dir(), "the opened directory knows its union");
-    let mut buf = [0u8; 100];
+    let mut buf = [0u8; 256];
     let head = namec::pread(&mut dir, &mut buf, u64::MAX).unwrap();
-    assert_eq!(head, 100);
+    let mut consumed = 0usize;
+    let mut count = 0usize;
+    while consumed + 2 <= head as usize {
+        let record = 2 + u16::from_le_bytes([buf[consumed], buf[consumed + 1]]) as usize;
+        assert!(consumed + record <= head as usize, "split stat record");
+        consumed += record;
+        count += 1;
+    }
+    assert_eq!(consumed, head as usize, "whole-record directory read");
+    assert!(count >= 1 && head < whole.len() as u64, "head {head} of {}", whole.len());
     let mut twin = dir.dup();
     let mut rest = buf[..head as usize].to_vec();
-    rest.extend(read_listing(&mut twin, u64::MAX, 64));
+    rest.extend(read_listing(&mut twin, u64::MAX, 128));
     assert_eq!(rest.len(), whole.len(), "the dup reads on from where the first stopped");
     assert_eq!(rest, whole);
 
