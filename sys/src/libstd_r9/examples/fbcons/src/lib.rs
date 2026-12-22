@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod font;
+pub mod screen;
 
 use std::fs::OpenOptions;
 use std::io::Write;

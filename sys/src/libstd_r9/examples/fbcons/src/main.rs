@@ -9,8 +9,7 @@ use std::io::{self, Write};
 use factotum::login::FileFactotum;
 use fbcons::Mode;
 use fbcons::font::ConsoleFont;
-use guitools::canvas;
-use guitools::pixel::{Image, Rgba};
+use fbcons::screen::ConsoleScreen;
 use r9_draw::display::{Display, DrawTransport, FsDrawTransport};
 use r9_draw::input::Keyboardctl;
 
@@ -83,8 +82,8 @@ fn run() -> io::Result<String> {
     let mut display = Display::<FsDrawTransport>::connect()
         .map_err(|error| io::Error::new(error.kind(), format!("open /dev/draw: {error}")))?;
     let rect = display.screen_rect();
-    let mut raster = Image::filled(rect.dx().max(1) as u32, rect.dy().max(1) as u32, Rgba::DARK);
     let font = ConsoleFont::load_default();
+    let mut screen = ConsoleScreen::new(rect, &font);
     // Raw mode suppresses kernel echo. Unlike Keyboardctl::open's optional
     // consctl handling, login refuses to continue unless rawon succeeds.
     let _raw_console = RawConsole::enable()
@@ -96,7 +95,7 @@ fn run() -> io::Result<String> {
     if let Err(error) = fbcons::load_login_keys(&mut factotum) {
         let _ = paint(
             &mut display,
-            &mut raster,
+            &mut screen,
             &font,
             "mesh login keys unavailable; authentication closed",
             "",
@@ -108,7 +107,7 @@ fn run() -> io::Result<String> {
     loop {
         let user = read_line(
             &mut display,
-            &mut raster,
+            &mut screen,
             &font,
             &mut keyboard,
             fbcons::USER_PROMPT,
@@ -117,18 +116,18 @@ fn run() -> io::Result<String> {
         )?;
         let mut passphrase = read_line(
             &mut display,
-            &mut raster,
+            &mut screen,
             &font,
             &mut keyboard,
             fbcons::PASSPHRASE_PROMPT,
             false,
             &status,
         )?;
-        paint(&mut display, &mut raster, &font, "unlocking vault...", "", "")?;
+        paint(&mut display, &mut screen, &font, "unlocking vault...", "", "")?;
         let attempt = fbcons::attempt(&mut factotum, &mut fbcons::ConsHost, &user, &passphrase);
         passphrase.replace_range(.., &"\0".repeat(passphrase.len()));
         status = attempt.status;
-        paint(&mut display, &mut raster, &font, &status, "", "")?;
+        paint(&mut display, &mut screen, &font, &status, "", "")?;
         if attempt.accepted {
             eprintln!("fbcons: {status}");
             return Ok(user);
@@ -138,7 +137,7 @@ fn run() -> io::Result<String> {
 
 fn read_line<T: DrawTransport + 'static>(
     display: &mut Display<T>,
-    raster: &mut Image,
+    screen: &mut ConsoleScreen,
     font: &ConsoleFont,
     keyboard: &mut Keyboardctl,
     prompt: &str,
@@ -146,7 +145,7 @@ fn read_line<T: DrawTransport + 'static>(
     status: &str,
 ) -> io::Result<String> {
     let mut line = String::new();
-    paint(display, raster, font, status, prompt, "")?;
+    paint(display, screen, font, status, prompt, "")?;
     loop {
         let rune = keyboard
             .read_rune()
@@ -164,31 +163,17 @@ fn read_line<T: DrawTransport + 'static>(
             _ => {}
         }
         let visible = if echo { line.as_str() } else { "" };
-        paint(display, raster, font, status, prompt, visible)?;
+        paint(display, screen, font, status, prompt, visible)?;
     }
 }
 
 fn paint<T: DrawTransport + 'static>(
     display: &mut Display<T>,
-    raster: &mut Image,
+    screen: &mut ConsoleScreen,
     font: &ConsoleFont,
     status: &str,
     prompt: &str,
     input: &str,
 ) -> io::Result<()> {
-    let body_px = font.base_px().max(16.0);
-    let title_px = (body_px + 4.0).min(24.0);
-    let status_px = (body_px - 2.0).max(13.0);
-    raster.clear(Rgba::new(14, 20, 30));
-    raster.fill_rect(0, 0, raster.width as i32, 42, Rgba::new(30, 48, 68));
-    font.draw_text(raster, 18, 10, title_px, 2, "R9 GRAPHICAL CONSOLE", Rgba::new(220, 235, 245));
-    font.draw_text(raster, 18, 64, body_px, 2, "boot complete -- local login required", Rgba::WHITE);
-    font.draw_text(raster, 18, 102, status_px, 1, status, Rgba::new(150, 190, 210));
-    if !prompt.is_empty() {
-        let x = font.draw_text(raster, 18, 144, body_px, 2, prompt, Rgba::new(215, 225, 220));
-        let cursor_x = font.draw_text(raster, x, 144, body_px, 2, input, Rgba::new(215, 225, 220));
-        let cell_w = font.cell_width(body_px, 2);
-        raster.fill_rect(cursor_x, 165, cell_w, 2, Rgba::new(90, 220, 180));
-    }
-    canvas::paint(display, raster)
+    screen.paint(display, font, status, prompt, input)
 }
