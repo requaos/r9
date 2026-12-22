@@ -6,7 +6,12 @@
 //! the device parameters and the sink commands; `/dev/audiostat` reads the
 //! 64-byte binary record at offset zero and the text status from offset 64.
 
-use r9_9p::{DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat};
+use std::collections::BTreeMap;
+
+use r9_9p::{
+    DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, STREAM_OPEN_READ, STREAM_OPEN_WRITE,
+    Stat, VolatilityClass,
+};
 
 use crate::mixer::Mixer;
 use crate::ring::PcmFormat;
@@ -29,11 +34,34 @@ pub const STAT_TEXT_OFFSET: usize = RECORD_LEN;
 #[derive(Clone, Debug)]
 pub enum OpenFile {
     /// A mixer stream.
-    Audio { stream: u32 },
+    Audio { stream: u32, readable: bool, writable: bool },
     /// A control file with a partial line pending.
     Ctl { pending: Vec<u8> },
     /// A telemetry file.
     Stat,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenStream {
+    fid: u32,
+    mixer_stream: u32,
+    readable: bool,
+    writable: bool,
+    committed: u64,
+}
+
+/// The 30-bit credit field of `EXT_STREAM_PRIO`.
+const MAX_STREAM_CREDIT: u32 = 0x3fff_ffff;
+
+fn credit_from_bytes(bytes: usize) -> u32 {
+    u32::try_from(bytes.min(MAX_STREAM_CREDIT as usize)).unwrap_or(MAX_STREAM_CREDIT)
+}
+
+fn check_deadline(deadline_ns: Option<u64>) -> Result<()> {
+    if deadline_ns == Some(0) {
+        return Err("stream deadline expired".into());
+    }
+    Ok(())
 }
 
 /// The device behind the files: a mixer feeding a synchronized set of
@@ -135,6 +163,11 @@ impl AudioServer {
     /// Queue PCM from one open stream.
     pub fn write(&mut self, stream: u32, pcm: &[u8]) -> usize {
         self.mixer.write(stream, pcm)
+    }
+
+    /// The ring room left on one open stream, in bytes.
+    pub fn stream_free_bytes(&self, stream: u32) -> Option<usize> {
+        self.mixer.free_bytes(stream)
     }
 
     /// Mix one epoch of client audio, fan it out to the endpoints, and
@@ -288,6 +321,7 @@ impl AudioServer {
 pub struct AudioVfs {
     server: AudioServer,
     next_stream: u32,
+    streams: BTreeMap<u32, OpenStream>,
 }
 
 impl AudioVfs {
@@ -304,6 +338,7 @@ impl AudioVfs {
         Ok(AudioVfs {
             server: AudioServer::with_sinks(format, sinks, DEFAULT_SAFETY_NS)?,
             next_stream: 1,
+            streams: BTreeMap::new(),
         })
     }
 
@@ -359,6 +394,22 @@ impl AudioVfs {
             muid: Vec::new(),
             ..Stat::default()
         }
+    }
+
+    fn stream_fields(&self, fid: &Fid<OpenFile>, stream_id: u32) -> Result<OpenStream> {
+        if fid.qid.path != Q_AUDIO {
+            return Err("streams are only supported on /dev/audio".into());
+        }
+        let Some(OpenFile::Audio { stream, .. }) = fid.aux.as_ref() else {
+            return Err("fid is not an open audio file".into());
+        };
+        let Some(entry) = self.streams.get(&stream_id).copied() else {
+            return Err("stream is not open".into());
+        };
+        if entry.fid != fid.number || entry.mixer_stream != *stream {
+            return Err("stream file mismatch".into());
+        }
+        Ok(entry)
     }
 
     fn read_stat(&self, offset: usize, buf: &mut [u8]) -> usize {
@@ -422,7 +473,11 @@ impl Handler for AudioVfs {
                 let stream = self.next_stream;
                 self.next_stream = self.next_stream.wrapping_add(1).max(1);
                 self.server.open_stream(stream);
-                fid.aux = Some(OpenFile::Audio { stream });
+                fid.aux = Some(OpenFile::Audio {
+                    stream,
+                    readable: access == ORDWR,
+                    writable: matches!(access, OWRITE | ORDWR),
+                });
             }
             Q_CTL => {
                 fid.aux = Some(OpenFile::Ctl { pending: Vec::new() });
@@ -450,7 +505,10 @@ impl Handler for AudioVfs {
             return Ok(count);
         }
         match &fid.aux {
-            Some(OpenFile::Audio { .. }) => {
+            Some(OpenFile::Audio { readable, .. }) => {
+                if !*readable {
+                    return Err("permission denied".into());
+                }
                 buf.fill(0);
                 Ok(buf.len())
             }
@@ -470,7 +528,10 @@ impl Handler for AudioVfs {
 
     fn write(&mut self, fid: &mut Fid<OpenFile>, _offset: i64, data: &[u8]) -> Result<u32> {
         match fid.aux.as_mut() {
-            Some(OpenFile::Audio { stream }) => {
+            Some(OpenFile::Audio { stream, writable, .. }) => {
+                if !*writable {
+                    return Err("permission denied".into());
+                }
                 let stream = *stream;
                 Ok(self.server.write(stream, data) as u32)
             }
@@ -505,8 +566,144 @@ impl Handler for AudioVfs {
         Ok(self.file_stat(fid.qid.path, name, &fid.uid))
     }
 
+    fn volatility(&self, _fid: &Fid<OpenFile>) -> VolatilityClass {
+        VolatilityClass::Volatile
+    }
+
+    fn stream_marked(&self, fid: &Fid<OpenFile>) -> bool {
+        fid.qid.path == Q_AUDIO && matches!(fid.aux.as_ref(), Some(OpenFile::Audio { .. }))
+    }
+
+    fn stream_open(
+        &mut self,
+        fid: &mut Fid<OpenFile>,
+        stream_id: u32,
+        flags: u16,
+        offset: u64,
+    ) -> Result<u32> {
+        let open = flags & (STREAM_OPEN_READ | STREAM_OPEN_WRITE);
+        if open == 0 || flags & !(STREAM_OPEN_READ | STREAM_OPEN_WRITE) != 0 {
+            return Err("invalid stream open flags".into());
+        }
+        if self.streams.contains_key(&stream_id) {
+            return Err("stream is already open".into());
+        }
+        let (mixer_stream, readable, writable) = {
+            if fid.qid.path != Q_AUDIO {
+                return Err("streams are only supported on /dev/audio".into());
+            }
+            let Some(OpenFile::Audio { stream, readable, writable }) = fid.aux.as_ref() else {
+                return Err("fid is not an open audio file".into());
+            };
+            (*stream, *readable, *writable)
+        };
+        let want_read = open & STREAM_OPEN_READ != 0;
+        let want_write = open & STREAM_OPEN_WRITE != 0;
+        if want_read && !readable {
+            return Err("stream is not open for reading".into());
+        }
+        if want_write && !writable {
+            return Err("stream is not open for writing".into());
+        }
+        let Some(free) = self.server.stream_free_bytes(mixer_stream) else {
+            return Err("unknown audio stream".into());
+        };
+        if free == 0 {
+            return Err("stream buffer full".into());
+        }
+        self.streams.insert(
+            stream_id,
+            OpenStream {
+                fid: fid.number,
+                mixer_stream,
+                readable: want_read,
+                writable: want_write,
+                committed: offset,
+            },
+        );
+        Ok(credit_from_bytes(free))
+    }
+
+    fn stream_read(
+        &mut self,
+        fid: &mut Fid<OpenFile>,
+        stream_id: u32,
+        _offset: u64,
+        count: u32,
+        deadline_ns: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        check_deadline(deadline_ns)?;
+        let entry = self.stream_fields(fid, stream_id)?;
+        if !entry.readable {
+            return Err("stream is not open for reading".into());
+        }
+        Ok(vec![0u8; count as usize])
+    }
+
+    fn stream_write(
+        &mut self,
+        fid: &mut Fid<OpenFile>,
+        stream_id: u32,
+        offset: u64,
+        data: &[u8],
+        deadline_ns: Option<u64>,
+    ) -> Result<u32> {
+        check_deadline(deadline_ns)?;
+        let entry = self.stream_fields(fid, stream_id)?;
+        if !entry.writable {
+            return Err("stream is not open for writing".into());
+        }
+        if offset != entry.committed {
+            return Err("stream write cursor mismatch".into());
+        }
+        let frame_bytes = self.server.format.frame_bytes();
+        if !data.len().is_multiple_of(frame_bytes) {
+            return Err("stream write is not a whole number of sample frames".into());
+        }
+        let Some(free) = self.server.stream_free_bytes(entry.mixer_stream) else {
+            return Err("unknown audio stream".into());
+        };
+        if data.len() > free {
+            return Err("stream buffer full".into());
+        }
+        let written = self.server.write(entry.mixer_stream, data);
+        if written != data.len() {
+            return Err("stream write exceeded the ring".into());
+        }
+        let written =
+            u32::try_from(written).map_err(|_| "stream write is too large".to_string())?;
+        if let Some(entry) = self.streams.get_mut(&stream_id) {
+            entry.committed = entry.committed.saturating_add(written as u64);
+        }
+        Ok(written)
+    }
+
+    fn stream_credit(
+        &mut self,
+        fid: &mut Fid<OpenFile>,
+        stream_id: u32,
+        _count: u32,
+    ) -> Result<u32> {
+        let entry = self.stream_fields(fid, stream_id)?;
+        let Some(free) = self.server.stream_free_bytes(entry.mixer_stream) else {
+            return Err("unknown audio stream".into());
+        };
+        if free == 0 {
+            // serve maps Ok(0) back to the ceiling, so report no room as an error.
+            return Err("stream buffer full".into());
+        }
+        Ok(credit_from_bytes(free))
+    }
+
+    fn stream_fin(&mut self, fid: &mut Fid<OpenFile>, stream_id: u32) -> Result<()> {
+        self.stream_fields(fid, stream_id)?;
+        self.streams.remove(&stream_id);
+        Ok(())
+    }
+
     fn clunked(&mut self, fid: Fid<OpenFile>) {
-        if let Some(OpenFile::Audio { stream }) = fid.aux {
+        if let Some(OpenFile::Audio { stream, .. }) = fid.aux {
+            self.streams.retain(|_, entry| entry.fid != fid.number && entry.mixer_stream != stream);
             self.server.close_stream(stream);
         }
     }

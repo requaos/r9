@@ -61,6 +61,11 @@ impl Mixer {
         self.streams.remove(&id).is_some()
     }
 
+    /// The bytes of ring room left on one stream.
+    pub fn free_bytes(&self, id: u32) -> Option<usize> {
+        self.streams.get(&id).map(|stream| stream.ring.free() * self.format.frame_bytes())
+    }
+
     /// Queue wire-format PCM on one stream. The answer is the whole-frame
     /// bytes taken; an unknown stream takes nothing.
     pub fn write(&mut self, id: u32, pcm: &[u8]) -> usize {
