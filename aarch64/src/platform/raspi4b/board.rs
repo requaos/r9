@@ -120,7 +120,7 @@ use drivers::brcmfmac::{Brcmf, BrcmfConfig};
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-use super::drivers::WifiSdioBus;
+use super::drivers::{Emmc1Mmio32, WifiSdioBus};
 
 #[cfg(not(test))]
 use port::println;
@@ -1153,7 +1153,7 @@ static LIVE_WIFI: Lock<Option<LiveWifi>> = Lock::new("raspi4b-wifi", None);
     any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
-static WIFI_EMMC1_MMIO: IrqSpinLock<Option<&'static RegBlockMmio<'static>>> =
+static WIFI_EMMC1_MMIO: IrqSpinLock<Option<&'static Emmc1Mmio32<'static>>> =
     IrqSpinLock::new("raspi4b-wifi-irq", LockRank::NetIrq, None);
 
 #[cfg(all(
@@ -1769,8 +1769,8 @@ fn init_wifi(dt: &DeviceTree) {
         return;
     };
     let leaked_block: &'static RegBlock = Box::leak(Box::new(block));
-    let mmio: &'static RegBlockMmio<'static> =
-        Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
+    let mmio: &'static Emmc1Mmio32<'static> =
+        Box::leak(Box::new(Emmc1Mmio32::new(leaked_block)));
     let mut host = Sdhci::new(mmio);
     host.set_poll_limit(200_000);
     let base_clk = host.capabilities().base_clock_hz;
@@ -1812,8 +1812,10 @@ fn init_wifi(dt: &DeviceTree) {
         wait_us(5_000);
     }
     if !ready {
+        let sts = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_PRESENT_STATE);
+        let ctl1 = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_CLOCK_CONTROL);
         println!(
-            "raspi4b: wifi sdio card not ready (base={base:#x} clk={base_clk} div={init_div} ocr={last_ocr:#x} err={last_err:?}) — ethernet only"
+            "raspi4b: wifi sdio card not ready (base={base:#x} clk={base_clk} div={init_div} sts={sts:#x} ctl1={ctl1:#x} ocr={last_ocr:#x} err={last_err:?}) — ethernet only"
         );
         return;
     }

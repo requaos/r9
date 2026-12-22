@@ -9,6 +9,7 @@ pub const V3D_CORE0_BASE: usize = 0xFEC0_4000;
 
 pub const V3D_IDENT0_MAGIC_MASK: u32 = 0x00FF_FFFF;
 pub const V3D_IDENT0_MAGIC: u32 = 0x0044_3356; // "V3D"
+pub const V3D_HUB_IDENT0_MAGIC: u32 = 0x4255_4856; // "VHUB" on BCM2711 V3D 4.2
 pub const V3D_VERSION_42: u32 = 42;
 pub const V3D_TVER_4: u32 = 4;
 pub const V3D_REV_2: u32 = 2;
@@ -572,7 +573,9 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
         let hub_ident2 = self.regs.read32(V3dBlock::Hub, V3D_HUB_IDENT2);
         let hub_ident3 = self.regs.read32(V3dBlock::Hub, V3D_HUB_IDENT3);
 
-        if (hub_ident0 & V3D_IDENT0_MAGIC_MASK) != V3D_IDENT0_MAGIC {
+        if hub_ident0 != V3D_HUB_IDENT0_MAGIC
+            && (hub_ident0 & V3D_IDENT0_MAGIC_MASK) != V3D_IDENT0_MAGIC
+        {
             return Err(ERR_BAD_MAGIC);
         }
 

@@ -166,6 +166,79 @@ impl SdhciRegs for RegBlockMmio<'_> {
     }
 }
 
+/// 32-bit-only SDHCI MMIO wrapper for BCM2835 legacy EMMC1 (`0xFE30_0000`).
+/// Sub-32-bit stores corrupt adjacent halfwords on the legacy APB bus, and
+/// `REG_TRANSFER_MODE` (0x0C) must be shadowed until `REG_COMMAND` (0x0E) fires.
+#[cfg(any(test, feature = "drv-sdhci"))]
+pub struct Emmc1Mmio32<'a> {
+    block: &'a RegBlock,
+    shadow_tm: core::sync::atomic::AtomicU16,
+}
+
+#[cfg(any(test, feature = "drv-sdhci"))]
+impl<'a> Emmc1Mmio32<'a> {
+    pub const fn new(block: &'a RegBlock) -> Self {
+        Self { block, shadow_tm: core::sync::atomic::AtomicU16::new(0) }
+    }
+}
+
+#[cfg(any(test, feature = "drv-sdhci"))]
+impl SdhciRegs for Emmc1Mmio32<'_> {
+    fn read8(&self, off: usize) -> u8 {
+        let word = self.block.read(off & !3);
+        ((word >> ((off & 3) * 8)) & 0xFF) as u8
+    }
+
+    fn write8(&self, off: usize, val: u8) {
+        let aligned = off & !3;
+        let shift = (off & 3) * 8;
+        let cur = self.block.read(aligned);
+        let next = (cur & !(0xFFu32 << shift)) | (u32::from(val) << shift);
+        self.block.write(aligned, next);
+    }
+
+    fn read16(&self, off: usize) -> u16 {
+        if off == drivers::sdhci::REG_TRANSFER_MODE {
+            return self.shadow_tm.load(core::sync::atomic::Ordering::Relaxed);
+        }
+        let word = self.block.read(off & !3);
+        ((word >> ((off & 3) * 8)) & 0xFFFF) as u16
+    }
+
+    fn write16(&self, off: usize, val: u16) {
+        match off {
+            drivers::sdhci::REG_TRANSFER_MODE => {
+                self.shadow_tm.store(val, core::sync::atomic::Ordering::Relaxed);
+            }
+            drivers::sdhci::REG_COMMAND => {
+                let tm = self.shadow_tm.load(core::sync::atomic::Ordering::Relaxed);
+                self.block.write(0x0C, (u32::from(val) << 16) | u32::from(tm));
+            }
+            drivers::sdhci::REG_NORMAL_INT_STAT => {
+                self.block.write(0x30, u32::from(val));
+            }
+            drivers::sdhci::REG_ERROR_INT_STAT => {
+                self.block.write(0x30, u32::from(val) << 16);
+            }
+            _ => {
+                let aligned = off & !3;
+                let shift = (off & 3) * 8;
+                let cur = self.block.read(aligned);
+                let next = (cur & !(0xFFFFu32 << shift)) | (u32::from(val) << shift);
+                self.block.write(aligned, next);
+            }
+        }
+    }
+
+    fn read32(&self, off: usize) -> u32 {
+        self.block.read(off)
+    }
+
+    fn write32(&self, off: usize, val: u32) {
+        self.block.write(off, val);
+    }
+}
+
 pub fn map_block(id: &'static str, base: u64, len: usize) -> Result<RegBlock> {
     let range = PhysRange::with_len(base, len);
     let virt = map_device_register(id, range, PageSize::Page4K)?;
@@ -574,17 +647,17 @@ pub fn disable_eee(regs: &RegBlock) -> Result<()> {
 /// BCM43455 WiFi uses byte/block CMD52/CMD53 transfers.
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 pub struct WifiSdioBus<'a> {
-    regs: &'a RegBlockMmio<'a>,
-    host: drivers::sdhci::Sdhci<'a, RegBlockMmio<'a>, drivers::sdhci::NoDma>,
+    regs: &'a Emmc1Mmio32<'a>,
+    host: drivers::sdhci::Sdhci<'a, Emmc1Mmio32<'a>, drivers::sdhci::NoDma>,
 }
 
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 impl<'a> WifiSdioBus<'a> {
-    pub fn new(regs: &'a RegBlockMmio<'a>) -> Self {
+    pub fn new(regs: &'a Emmc1Mmio32<'a>) -> Self {
         Self { regs, host: drivers::sdhci::Sdhci::new(regs) }
     }
 
-    pub fn host(&self) -> &drivers::sdhci::Sdhci<'a, RegBlockMmio<'a>, drivers::sdhci::NoDma> {
+    pub fn host(&self) -> &drivers::sdhci::Sdhci<'a, Emmc1Mmio32<'a>, drivers::sdhci::NoDma> {
         &self.host
     }
 }

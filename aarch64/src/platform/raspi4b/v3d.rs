@@ -267,6 +267,9 @@ fn asb_disable(asb: &RegBlock, reg: usize) -> Result<()> {
 }
 
 fn power_up(pm: &RegBlock, asb: &RegBlock) -> Result<()> {
+    // Enable V3D clock via VideoCore property mailbox (SET_CLOCK_STATE = 0x0003_8001).
+    let mut clk_on = [8u32 * 4, 0, 0x0003_8001, 8, 0, V3D_CLOCK_ID, 1, 0];
+    let _ = super::mailbox::raw_property_call(&mut clk_on);
     super::mailbox::set_clock_rate(V3D_CLOCK_ID, V3D_CLOCK_HZ, 1);
     let _ = asb_disable(asb, ASB_V3D_S_CTRL);
     let _ = asb_disable(asb, ASB_V3D_M_CTRL);
@@ -547,7 +550,14 @@ pub fn init(fb: Option<V3dFramebuffer>) {
     let ident = match probe_v3d.probe() {
         Ok(ident) => ident,
         Err(e) => {
-            port::println!("raspi4b: v3d probe failed: {e}");
+            let h0 = regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_IDENT0);
+            let h1 = regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_IDENT1);
+            let h2 = regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_IDENT2);
+            let c0 = regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CORE_IDENT0);
+            let c1 = regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CORE_IDENT1);
+            port::println!(
+                "raspi4b: v3d probe failed: {e} (hub=[{h0:#x},{h1:#x},{h2:#x}] core=[{c0:#x},{c1:#x}])"
+            );
             return;
         }
     };
