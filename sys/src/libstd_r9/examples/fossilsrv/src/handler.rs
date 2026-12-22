@@ -25,7 +25,9 @@ use fossil::FossilError;
 use fossil::dir::{DirEntry, KIND_DIR};
 use fossil::fs::{Fs, FsOptions};
 use fossil::rbac::{OpenHandle, RbacCaller, RbacEnforcer, canonical_path};
-use r9_9p::{DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat};
+use r9_9p::{
+    DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat, VolatilityClass,
+};
 use r9_rbac::{ANON_UID, FEDERATED_UID_HIGH_BIT, PermMask};
 use venti::blockdev::BlockDevice;
 use venti::compress::CompressLevel;
@@ -36,6 +38,32 @@ use crate::policy;
 
 /// The default synthetic control file.
 pub const DEFAULT_CTL: &[u8] = b"/adm/ctl";
+
+/// The synthetic read-only snapshot namespace: `/snap/<name>/...`.
+pub const SNAPSHOT_DIR: &[u8] = b"/snap";
+
+/// Split `/snap/<name>[/<rest>]` into its snapshot name and relative path.
+fn snapshot_parts(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = path.strip_prefix(SNAPSHOT_DIR)?.strip_prefix(b"/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.iter().position(|byte| *byte == b'/') {
+        Some(at) => {
+            let name = &rest[..at];
+            (!name.is_empty()).then_some((name, &rest[at + 1..]))
+        }
+        None => Some((rest, &b""[..])),
+    }
+}
+
+fn is_snapshot_namespace(path: &[u8]) -> bool {
+    path == SNAPSHOT_DIR
+}
+
+fn is_snapshot_area(path: &[u8]) -> bool {
+    is_snapshot_namespace(path) || snapshot_parts(path).is_some()
+}
 
 /// Where a directory record keeps the permission bits, matching mkfossil.
 const MODE_SHIFT: u32 = 52;
@@ -349,6 +377,123 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
         }
     }
 
+    fn stat_of_snapshot_namespace(&self, uid: &[u8]) -> Stat {
+        let count = self
+            .fs_ref()
+            .ok()
+            .and_then(|fs| fs.snapshots().ok())
+            .map(|rows| rows.len() as i64)
+            .unwrap_or(0);
+        Stat {
+            qid: qid_for(SNAPSHOT_DIR, true, 0, 0),
+            mode: DMDIR | 0o555,
+            atime: 0,
+            mtime: 0,
+            length: count,
+            name: b"snap".to_vec(),
+            uid: uid.to_vec(),
+            gid: b"r9".to_vec(),
+            muid: uid.to_vec(),
+            ..Stat::default()
+        }
+    }
+
+    fn snapshot_root(&self, name: &[u8]) -> Result<[u8; 32]> {
+        let fs = self.fs_ref()?;
+        let rows = fs.snapshots().map_err(words)?;
+        rows.iter()
+            .rev()
+            .find(|row| row.name == name)
+            .map(|row| row.root)
+            .ok_or_else(|| "file does not exist".to_string())
+    }
+
+    fn snapshot_lookup(&self, path: &[u8]) -> Result<DirEntry> {
+        let (name, rel) = snapshot_parts(path).ok_or_else(|| "file does not exist".to_string())?;
+        let root = self.snapshot_root(name)?;
+        let fs = self.fs_ref()?;
+        let view = fs.at(root).map_err(words)?;
+        view.lookup(rel).map_err(words)
+    }
+
+    fn snapshot_entries(&self, path: &[u8]) -> Result<Vec<DirEntry>> {
+        if is_snapshot_namespace(path) {
+            let fs = self.fs_ref()?;
+            let rows = fs.snapshots().map_err(words)?;
+            return Ok(rows
+                .into_iter()
+                .rev()
+                .map(|row| DirEntry::dir(row.name, row.root, 0, row.epoch))
+                .collect());
+        }
+        let (name, rel) = snapshot_parts(path).ok_or_else(|| "file does not exist".to_string())?;
+        let root = self.snapshot_root(name)?;
+        let fs = self.fs_ref()?;
+        let view = fs.at(root).map_err(words)?;
+        let mut entries = Vec::new();
+        view.list(rel, |entry| entries.push(entry.clone())).map_err(words)?;
+        Ok(entries)
+    }
+
+    fn snapshot_qid(&self, path: &[u8]) -> Result<Qid> {
+        if is_snapshot_namespace(path) {
+            return Ok(qid_for(path, true, 0, 0));
+        }
+        let entry = self.snapshot_lookup(path)?;
+        Ok(qid_for(path, entry.kind == KIND_DIR, entry.size, entry.mtime))
+    }
+
+    fn snapshot_stat(&self, path: &[u8], uid: &[u8]) -> Result<Stat> {
+        if is_snapshot_namespace(path) {
+            return Ok(self.stat_of_snapshot_namespace(uid));
+        }
+        let entry = self.snapshot_lookup(path)?;
+        let mut stat = self.stat_of_entry(path, &entry, uid);
+        stat.mode &= !0o222;
+        Ok(stat)
+    }
+
+    fn snapshot_listing(&self, path: &[u8], uid: &[u8]) -> Result<Vec<u8>> {
+        let entries = self.snapshot_entries(path)?;
+        let mut out = Vec::new();
+        for entry in &entries {
+            let child = join_path(path, &entry.name);
+            let stat = if is_snapshot_namespace(path) {
+                Stat {
+                    qid: qid_for(&child, true, 0, entry.mtime),
+                    mode: DMDIR | 0o555,
+                    atime: entry.mtime as u32,
+                    mtime: entry.mtime as u32,
+                    length: 0,
+                    name: entry.name.clone(),
+                    uid: uid.to_vec(),
+                    gid: b"r9".to_vec(),
+                    muid: uid.to_vec(),
+                    ..Stat::default()
+                }
+            } else {
+                let mut stat = self.stat_of_entry(&child, entry, uid);
+                stat.mode &= !0o222;
+                stat
+            };
+            let bytes = stat.to_vec().ok_or("a stat record the wire cannot say")?;
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    fn snapshot_read(&self, path: &[u8], offset: i64, buf: &mut [u8]) -> Result<usize> {
+        let (name, rel) = snapshot_parts(path).ok_or_else(|| "file does not exist".to_string())?;
+        let root = self.snapshot_root(name)?;
+        let fs = self.fs_ref()?;
+        let view = fs.at(root).map_err(words)?;
+        view.read(rel, offset as u64, buf).map_err(words)
+    }
+
+    fn has_snapshots(&self) -> bool {
+        self.fs_ref().ok().and_then(|fs| fs.snapshots().ok()).is_some_and(|rows| !rows.is_empty())
+    }
+
     /// The next walk's target from `base`.
     fn walk_target(&self, base: &[u8], name: &[u8]) -> Result<Vec<u8>> {
         match name {
@@ -394,6 +539,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
             if let Some((name, file)) = self.ctl_child(&path) {
                 entries.push(self.stat_of_ctl_child(&path, &name, file, &uid));
             }
+        }
+        if path == b"/" && self.has_snapshots() {
+            entries.push(self.stat_of_snapshot_namespace(&uid));
         }
         let mut out = Vec::new();
         for stat in entries {
@@ -614,17 +762,23 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         if self.is_ctl(&path) {
             return Err("not a directory".to_string());
         }
-        if !self.is_synthetic_dir(&path) {
+        let qid = if is_snapshot_area(&path) {
+            if !is_snapshot_namespace(&path)
+                && self.snapshot_lookup(&path)?.kind != KIND_DIR
+            {
+                return Err("not a directory".to_string());
+            }
+            self.authorize_walk(principal, &path)?;
+            self.snapshot_qid(&path)?
+        } else if self.is_synthetic_dir(&path) {
+            self.authorize_walk(principal, &path)?;
+            self.qid_of(&path, None)
+        } else {
             let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
             if entry.kind != KIND_DIR {
                 return Err("not a directory".to_string());
             }
-        }
-        self.authorize_walk(principal, &path)?;
-        let qid = if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
-            self.qid_of(&path, None)
-        } else {
-            let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+            self.authorize_walk(principal, &path)?;
             self.qid_of(&path, Some(&entry))
         };
         if self.connection.is_none() {
@@ -648,7 +802,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         };
         let target = self.walk_target(&base, name)?;
         self.authorize_walk(principal, &target)?;
-        let qid = if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
+        let qid = if is_snapshot_area(&target) {
+            self.snapshot_qid(&target)?
+        } else if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
             self.qid_of(&target, None)
         } else {
             let entry = self.fs_mut()?.lookup(fs_path(&target)).map_err(words)?;
@@ -667,11 +823,25 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
         };
-        if mode & r9_9p::OTRUNC != 0 {
-            return Err("truncate on open is not supported".to_string());
-        }
+        let truncate = mode & r9_9p::OTRUNC != 0;
         let requested = requested_perms(mode)?;
+        if is_snapshot_area(&path) {
+            let access = mode & 3;
+            if truncate || access == OWRITE || access == ORDWR {
+                return Err(FossilError::ReadOnly.to_string());
+            }
+            self.authorize(principal, &path, requested)?;
+            let qid = self.snapshot_qid(&path)?;
+            if let Some(aux) = fid.aux.as_mut() {
+                aux.open = None;
+            }
+            self.stats.opens += 1;
+            return Ok((qid, 0));
+        }
         if self.is_ctl(&path) {
+            if truncate {
+                return Err("truncate prohibited in the control namespace".to_string());
+            }
             self.authorize(principal, &path, requested)?;
             let qid = self.qid_of(&path, None);
             if let Some(aux) = fid.aux.as_mut() {
@@ -681,6 +851,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             return Ok((qid, 0));
         }
         if self.is_synthetic_dir(&path) {
+            if truncate {
+                return Err("truncate prohibited in the control namespace".to_string());
+            }
             self.authorize(principal, &path, PermMask::READ)?;
             let qid = self.qid_of(&path, None);
             if let Some(aux) = fid.aux.as_mut() {
@@ -689,7 +862,15 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             self.stats.opens += 1;
             return Ok((qid, 0));
         }
-        let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+        let mut entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+        if truncate {
+            if entry.kind == KIND_DIR {
+                return Err("is a directory".to_string());
+            }
+            self.authorize(principal, &path, requested.union(PermMask::WRITE))?;
+            self.truncate_to_zero(principal, &path)?;
+            entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+        }
         let opened = {
             let fs = self.fs_mut()?;
             fs.open_as(principal, fs_path(&path), requested)
@@ -720,6 +901,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
         };
+        if is_snapshot_area(&base) {
+            return Err(FossilError::ReadOnly.to_string());
+        }
         if self.is_ctl(&base) || self.is_synthetic_dir(&base) {
             return Err("create prohibited in the control namespace".to_string());
         }
@@ -727,6 +911,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             return Err("bad file name".to_string());
         }
         let path = join_path(&base, name);
+        if is_snapshot_area(&path) {
+            return Err(FossilError::ReadOnly.to_string());
+        }
         if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
             return Err("create prohibited in the control namespace".to_string());
         }
@@ -781,7 +968,17 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
         };
-        let n = if self.is_ctl(&path) {
+        let n = if is_snapshot_area(&path) {
+            self.authorize(principal, &path, PermMask::READ)?;
+            let is_dir = is_snapshot_namespace(&path)
+                || self.snapshot_lookup(&path)?.kind == KIND_DIR;
+            if is_dir {
+                let listing = self.snapshot_listing(&path, &fid.uid)?;
+                copy_dir_out(&listing, offset as usize, buf)
+            } else {
+                self.snapshot_read(&path, offset, buf)?
+            }
+        } else if self.is_ctl(&path) {
             self.authorize(principal, &path, PermMask::READ)?;
             copy_out(&self.ctl_output, offset as usize, buf)
         } else if self.is_synthetic_dir(&path) {
@@ -811,6 +1008,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
         };
+        if is_snapshot_area(&path) {
+            return Err(FossilError::ReadOnly.to_string());
+        }
         if self.is_ctl(&path) {
             if offset != 0 {
                 return Err("bad offset".to_string());
@@ -865,6 +1065,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
         };
+        if is_snapshot_area(&path) {
+            return Err(FossilError::ReadOnly.to_string());
+        }
         if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
             return Err("remove prohibited".to_string());
         }
@@ -889,6 +1092,12 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         let aux = fid.aux.as_ref().ok_or("unknown fid")?;
         let path = aux.path.clone();
         let principal = aux.principal;
+        if is_snapshot_area(&path) {
+            self.authorize(principal, &path, PermMask::STAT)?;
+            let stat = self.snapshot_stat(&path, &fid.uid)?;
+            self.stats.stats += 1;
+            return Ok(stat);
+        }
         if self.is_ctl(&path) {
             self.authorize(principal, &path, PermMask::STAT)?;
             self.stats.stats += 1;
@@ -920,6 +1129,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             let aux = fid.aux.as_ref().ok_or("unknown fid")?;
             (aux.path.clone(), aux.principal)
         };
+        if is_snapshot_area(&path) {
+            return Err(FossilError::ReadOnly.to_string());
+        }
         if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
             return Err("wstat prohibited in the control namespace".to_string());
         }
@@ -933,6 +1145,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         {
             return Err("wstat: only a rename or truncation is supported".to_string());
         }
+        if stat.length != -1 {
+            if stat.length != 0 {
+                return Err("wstat: length can only be truncated to zero".to_string());
+            }
+            if fid.aux.as_ref().is_some_and(|aux| aux.open.is_some()) {
+                return Err("wstat: truncate a closed fid".to_string());
+            }
+        }
         let mut current = path;
         if !stat.name.is_empty() {
             if current == b"/" {
@@ -942,6 +1162,9 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
                 return Err("wstat: bad name".to_string());
             }
             let target = join_path(&parent_of(&current), &stat.name);
+            if is_snapshot_area(&target) {
+                return Err(FossilError::ReadOnly.to_string());
+            }
             if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
                 return Err("wstat: target is the control namespace".to_string());
             }
@@ -953,12 +1176,6 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
             current = target;
         }
         if stat.length != -1 {
-            if stat.length != 0 {
-                return Err("wstat: length can only be truncated to zero".to_string());
-            }
-            if fid.aux.as_ref().is_some_and(|aux| aux.open.is_some()) {
-                return Err("wstat: truncate a closed fid".to_string());
-            }
             self.truncate_to_zero(principal, &current)?;
         }
         if let Some(aux) = fid.aux.as_mut() {
@@ -966,6 +1183,22 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
         }
         self.stats.wstats += 1;
         Ok(())
+    }
+
+    fn volatility(&self, fid: &Fid<FidState>) -> VolatilityClass {
+        let Some(aux) = fid.aux.as_ref() else {
+            return VolatilityClass::Volatile;
+        };
+        if self.is_ctl(&aux.path)
+            || self.is_synthetic_dir(&aux.path)
+            || is_snapshot_namespace(&aux.path)
+        {
+            VolatilityClass::Volatile
+        } else if snapshot_parts(&aux.path).is_some() {
+            VolatilityClass::Immutable
+        } else {
+            VolatilityClass::Leased
+        }
     }
 
     fn clunked(&mut self, mut fid: Fid<FidState>) {
@@ -1119,25 +1352,23 @@ fn hex32(score: &[u8; 32]) -> String {
 }
 
 #[cfg(test)]
-mod lease_pin_tests {
+mod lease_volatility_tests {
     use super::*;
     use fossil::fs::Fs;
-    use r9_9p::{Fid, Handler, OREAD, Qid};
+    use r9_9p::{
+        Exts, Fid, Handler, Msg, NOFID, NOTAG, OREAD, Qid, VERSION_EXTENDED, decode_ext_msg,
+        encode_ext_msg,
+    };
+    use std::io::{self, Read, Write};
     use venti::blockdev::SparseDevice;
 
     const MIB: u64 = 1024 * 1024;
+    const LIVE: &[u8] = b"/n/dom/acme.r9/nodes/gpu04.nix";
+    const COMPONENTS: [&[u8]; 5] = [b"n", b"dom", b"acme.r9", b"nodes", b"gpu04.nix"];
+    const SNAP_COMPONENTS: [&[u8]; 7] =
+        [b"snap", b"first", b"n", b"dom", b"acme.r9", b"nodes", b"gpu04.nix"];
 
-    /// Task 1b pin: what a client is granted today for
-    /// `/n/dom/<dom>/nodes/<sysname>.nix` over the plaintext 9P2000 server
-    /// `fossilsrv` speaks is an ordinary `QTFILE` qid — type 0x00, no lease
-    /// class, and no `EXT_QID_VOLATILITY` record (that record belongs to
-    /// the sealed 9P2000.aead wire `port/src/exportfs.rs` serves, not to
-    /// `r9-9p`).  A `QTLEASED` qid cannot be spelled in this protocol:
-    /// `Qid::QTAPPEND` is 0x40 in 9P2000 and D-27 moved volatility out of
-    /// the qid type byte entirely.  Until a sealed export carries the file,
-    /// the agent polls on its interval.
-    #[test]
-    fn nodes_nix_today_is_a_plain_qtfile_with_no_lease_grant() {
+    fn fixture() -> (FossilHandler<SparseDevice, ds::tpht::store::BoxedStore<WORDS>>, FsOptions) {
         let options = FsOptions::new(64 * MIB, 4 * 4096);
         let mut fs = Fs::format(SparseDevice::new(64 * MIB), options).expect("formats");
         for dir in [
@@ -1148,26 +1379,162 @@ mod lease_pin_tests {
         ] {
             fs.mkdir(dir).expect("mkdir");
         }
-        fs.create(b"/n/dom/acme.r9/nodes/gpu04.nix").expect("create");
-        fs.write(b"/n/dom/acme.r9/nodes/gpu04.nix", 0, b"{ ... }: { }").expect("write");
-        let mut handler =
-            FossilHandler::new(fs, options, DEFAULT_CTL.to_vec(), None);
+        fs.create(LIVE).expect("create");
+        fs.write(LIVE, 0, b"{ ... }: { }").expect("write");
+        fs.commit(b"first", 1, CompressLevel::Three).expect("snapshot");
+        let handler = FossilHandler::new(fs, options, DEFAULT_CTL.to_vec(), None);
+        (handler, options)
+    }
+
+    #[derive(Default)]
+    struct Duplex {
+        inbox: Vec<u8>,
+        at: usize,
+        outbox: Vec<u8>,
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.inbox.len().saturating_sub(self.at));
+            buf[..n].copy_from_slice(&self.inbox[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.outbox.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn live_files_are_leased_control_is_volatile_and_snapshots_are_immutable() {
+        let (mut handler, _) = fixture();
         let mut root_fid: Fid<FidState> = Fid::new(1);
         handler.attach(&mut root_fid, b"glenda", b"").expect("attach");
-        let components: [&[u8]; 5] = [b"n", b"dom", b"acme.r9", b"nodes", b"gpu04.nix"];
-        for (index, name) in components.iter().enumerate() {
-            let qid = handler.walk1(&mut root_fid, name).expect("walk");
-            if index + 1 == components.len() {
-                assert_eq!(qid.r#type & 0x80, 0, "not a directory");
-                assert_eq!(qid.r#type, Qid::QTFILE, "plain QTFILE (0x00), no lease class");
-                assert_ne!(qid.r#type, Qid::QTAPPEND, "0x40 is QTAPPEND in 9P2000");
-            }
+        for name in COMPONENTS {
+            handler.walk1(&mut root_fid, name).expect("walk");
         }
-        let (opened, _iounit) = handler.open(&mut root_fid, OREAD).expect("open");
+        assert_eq!(root_fid.qid.r#type, Qid::QTFILE, "the qid type stays plain QTFILE");
+        assert_eq!(handler.volatility(&root_fid), VolatilityClass::Leased);
+        let (opened, _) = handler.open(&mut root_fid, OREAD).expect("open live");
         assert_eq!(opened.r#type, Qid::QTFILE);
-        // r9-9p's message set carries no TLV extension and no Tlease_revoke;
-        // the grant would have to ride a sealed 9P2000.aead export.
-        let has_volatility_class = opened.r#type == 0x40;
-        assert!(!has_volatility_class);
+        let mut buf = [0u8; 64];
+        let n = handler.read(&mut root_fid, 0, &mut buf).expect("read live");
+        assert_eq!(&buf[..n], b"{ ... }: { }");
+
+        let mut ctl_fid: Fid<FidState> = Fid::new(2);
+        handler.attach(&mut ctl_fid, b"glenda", b"").expect("attach ctl");
+        handler.walk1(&mut ctl_fid, b"adm").expect("walk adm");
+        assert_eq!(handler.volatility(&ctl_fid), VolatilityClass::Volatile);
+        handler.walk1(&mut ctl_fid, b"ctl").expect("walk ctl");
+        assert_eq!(handler.volatility(&ctl_fid), VolatilityClass::Volatile);
+
+        let mut snap_fid: Fid<FidState> = Fid::new(3);
+        handler.attach(&mut snap_fid, b"glenda", b"").expect("attach snap");
+        handler.walk1(&mut snap_fid, b"snap").expect("walk snap namespace");
+        assert_eq!(handler.volatility(&snap_fid), VolatilityClass::Volatile);
+        for name in &SNAP_COMPONENTS[1..7] {
+            handler.walk1(&mut snap_fid, name).expect("walk snapshot");
+        }
+        assert_eq!(handler.volatility(&snap_fid), VolatilityClass::Immutable);
+        let (snap_qid, _) = handler.open(&mut snap_fid, OREAD).expect("open snapshot");
+        assert_eq!(snap_qid.r#type, Qid::QTFILE);
+        let n = handler.read(&mut snap_fid, 0, &mut buf).expect("read snapshot");
+        assert_eq!(&buf[..n], b"{ ... }: { }");
+        assert!(handler.write(&mut snap_fid, 0, b"changed").is_err());
+        assert!(handler.remove(&mut snap_fid).is_err());
+    }
+
+    #[test]
+    fn extended_serve_emits_qid_volatility_and_revokes_on_write() {
+        let (mut handler, _) = fixture();
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            &Msg::Tversion { tag: NOTAG, msize: 8192, version: VERSION_EXTENDED.to_vec() }
+                .to_vec()
+                .unwrap(),
+        );
+        let walk_live = Msg::Twalk {
+            tag: 2,
+            fid: 1,
+            newfid: 2,
+            wname: COMPONENTS.iter().map(|name| name.to_vec()).collect(),
+        };
+        let walk_snap = Msg::Twalk {
+            tag: 4,
+            fid: 1,
+            newfid: 3,
+            wname: SNAP_COMPONENTS[..7].iter().map(|name| name.to_vec()).collect(),
+        };
+        for request in [
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: Vec::new(),
+            },
+            walk_live,
+            Msg::Topen { tag: 3, fid: 2, mode: OWRITE },
+            walk_snap,
+            Msg::Twrite { tag: 5, fid: 2, offset: 0, data: b"updated".to_vec() },
+        ] {
+            input.extend_from_slice(&encode_ext_msg(&request, &Exts::default()).unwrap());
+        }
+        let mut conn = Duplex { inbox: input, ..Duplex::default() };
+        r9_9p::serve(&mut conn, &mut handler).expect("extended serve");
+        let mut rest = conn.outbox.as_slice();
+        let (version, took) = Msg::decode(rest).expect("classic Rversion");
+        assert!(matches!(
+            version,
+            Msg::Rversion { version, .. } if version == VERSION_EXTENDED
+        ));
+        rest = &rest[took..];
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (msg, frame) = decode_ext_msg(&rest[..size]).expect("extended reply");
+            replies.push((msg, frame.exts));
+            rest = &rest[size..];
+        }
+        assert_eq!(replies.len(), 6, "{replies:?}");
+        assert_eq!(
+            replies[0].1.qid_volatility.unwrap().class,
+            VolatilityClass::Leased.as_byte()
+        );
+        assert_eq!(
+            replies[1].1.qid_volatility.unwrap().class,
+            VolatilityClass::Leased.as_byte()
+        );
+        assert_eq!(
+            replies[2].1.qid_volatility.unwrap().class,
+            VolatilityClass::Leased.as_byte()
+        );
+        assert_eq!(replies[2].1.qid_volatility.unwrap().granted_mode, 2);
+        assert_eq!(
+            replies[3].1.qid_volatility.unwrap().class,
+            VolatilityClass::Immutable.as_byte()
+        );
+        assert_eq!(replies[3].1.qid_volatility.unwrap().lease_gen, 0);
+        assert!(matches!(replies[4].0, Msg::Rwrite { .. }));
+        let opened_path = match &replies[2].0 {
+            Msg::Ropen { qid, .. } => qid.path,
+            other => panic!("expected Ropen, got {other:?}"),
+        };
+        match &replies[5].0 {
+            Msg::TleaseRevoke { qid_path, lease_gen, target_mode, .. } => {
+                assert_eq!(*qid_path, opened_path);
+                assert_eq!(*lease_gen, 2);
+                assert_eq!(*target_mode, 2);
+            }
+            other => panic!("expected Tlease_revoke, got {other:?}"),
+        }
     }
 }

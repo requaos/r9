@@ -10,7 +10,10 @@ use fossil::dir::MAX_NAME;
 use fossil::fs::{Fs, FsOptions};
 use fossil::rbac::RbacEnforcer;
 use fossilsrv::handler::{DEFAULT_CTL, FossilHandler};
-use r9_9p::{Msg, NOFID, NOTAG, Stat, VERSION, stat_check};
+use r9_9p::{
+    Exts, FID_CURRENT, Msg, NOFID, NOTAG, Stat, VERSION, VERSION_EXTENDED, decode_ext_frame,
+    encode_ext_msg, stat_check,
+};
 use r9_rbac::{
     ANON_ROLE_ID, ClaimMapRecord, DecodedPolicy, PermMask, PolicyTables, PrincipalRecord,
     ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry, SigningParams, UserScopeOverride,
@@ -205,6 +208,58 @@ fn talk(handler: &mut TestHandler, requests: &[Msg]) -> (io::Result<()>, Vec<Msg
 
 fn version(tag: u16) -> Msg {
     Msg::Tversion { tag, msize: MSIZE, version: VERSION.to_vec() }
+}
+
+fn compound_ops(ops: &[Msg]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for op in ops {
+        stream.extend_from_slice(&op.to_vec().expect("compound op encodes"));
+    }
+    stream
+}
+
+fn compound_results(bytes: &[u8]) -> Vec<Msg> {
+    let mut results = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (msg, took) = Msg::decode(rest).expect("a compound result frame");
+        results.push(msg);
+        rest = &rest[took..];
+    }
+    results
+}
+
+fn extended_replies(bytes: &[u8]) -> Vec<(Msg, Exts)> {
+    let mut replies = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let frame = decode_ext_frame(&rest[..size]).expect("an extended frame");
+        let message = Msg::decode_body(frame.typ, frame.tag, frame.body).expect("a frame body");
+        replies.push((message, frame.exts));
+        rest = &rest[size..];
+    }
+    replies
+}
+
+fn talk_extended(
+    handler: &mut TestHandler,
+    requests: &[Msg],
+) -> (io::Result<()>, Msg, Vec<(Msg, Exts)>) {
+    let mut inbox = Msg::Tversion { tag: NOTAG, msize: MSIZE, version: VERSION_EXTENDED.to_vec() }
+        .to_vec()
+        .expect("Tversion encodes");
+    for request in requests {
+        inbox.extend_from_slice(
+            &encode_ext_msg(request, &Exts::default()).expect("extended request encodes"),
+        );
+    }
+    let mut conn = Duplex { inbox, ..Duplex::default() };
+    let outcome = r9_9p::serve(&mut conn, handler);
+    let mut rest = conn.outbox.as_slice();
+    let (version_reply, took) = Msg::decode(rest).expect("classic Rversion");
+    rest = &rest[took..];
+    (outcome, version_reply, extended_replies(rest))
 }
 
 fn attach(tag: u16, fid: u32, uname: &[u8]) -> Msg {
@@ -900,6 +955,122 @@ fn fresh_disk() -> TestHandler {
     )
     .expect("the disk-index filesystem formats");
     FossilHandler::new(fs, options, DEFAULT_CTL.to_vec(), None)
+}
+
+#[test]
+fn extended_compound_scripts_walk_open_read_and_walk_stat_clunk() {
+    let mut handler = fresh();
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            create(2, 0, b"hello", 0o644, r9_9p::ORDWR),
+            Msg::Twrite { tag: 3, fid: 0, offset: 0, data: b"hello, fossil".to_vec() },
+            clunk(4, 0),
+        ],
+    );
+    outcome.expect("setup conversation is clean");
+    assert!(matches!(replies[3], Msg::Rwrite { count: 13, .. }), "{replies:?}");
+
+    let read_ops = compound_ops(&[
+        Msg::Twalk {
+            tag: 10,
+            fid: 1,
+            newfid: FID_CURRENT,
+            wname: vec![b"hello".to_vec()],
+        },
+        Msg::Topen { tag: 11, fid: FID_CURRENT, mode: r9_9p::OREAD },
+        Msg::Tread { tag: 12, fid: FID_CURRENT, offset: 0, count: 64 },
+        Msg::Tclunk { tag: 13, fid: FID_CURRENT },
+    ]);
+    let stat_ops = compound_ops(&[
+        Msg::Twalk {
+            tag: 20,
+            fid: 1,
+            newfid: FID_CURRENT,
+            wname: vec![b"hello".to_vec()],
+        },
+        Msg::Tstat { tag: 21, fid: FID_CURRENT },
+        Msg::Tclunk { tag: 22, fid: FID_CURRENT },
+    ]);
+    let (outcome, version_reply, extended) = talk_extended(
+        &mut handler,
+        &[
+            attach(1, 1, b"1001"),
+            Msg::Tcompound { tag: 2, num_ops: 4, op_stream: read_ops },
+            Msg::Tcompound { tag: 3, num_ops: 3, op_stream: stat_ops },
+        ],
+    );
+    outcome.expect("compound conversation is clean");
+    assert!(matches!(
+        version_reply,
+        Msg::Rversion { version, .. } if version == VERSION_EXTENDED
+    ));
+    assert!(matches!(extended[0].0, Msg::Rattach { .. }), "{extended:?}");
+    assert_eq!(extended[0].1.qid_volatility.unwrap().class(), Some(r9_9p::VolatilityClass::Leased));
+
+    match &extended[1].0 {
+        Msg::Rcompound { num_completed, status, result_stream, .. } => {
+            assert_eq!((*num_completed, *status), (4, r9_9p::COMPOUND_OK));
+            let results = compound_results(result_stream);
+            assert_eq!(results.len(), 4);
+            assert!(matches!(results[0], Msg::Rwalk { .. }), "{results:?}");
+            assert!(matches!(results[1], Msg::Ropen { .. }));
+            assert!(matches!(&results[2], Msg::Rread { data, .. } if data == b"hello, fossil"));
+            assert!(matches!(results[3], Msg::Rclunk { .. }));
+        }
+        other => panic!("expected Rcompound, got {other:?}"),
+    }
+    match &extended[2].0 {
+        Msg::Rcompound { num_completed, status, result_stream, .. } => {
+            assert_eq!((*num_completed, *status), (3, r9_9p::COMPOUND_OK));
+            let results = compound_results(result_stream);
+            assert_eq!(results.len(), 3);
+            assert!(matches!(results[0], Msg::Rwalk { .. }), "{results:?}");
+            let stat = match &results[1] {
+                Msg::Rstat { stat, .. } => stat_of(stat),
+                other => panic!("expected Rstat, got {other:?}"),
+            };
+            assert_eq!(stat.name, b"hello".to_vec());
+            assert_eq!(stat.length, 13);
+            assert!(matches!(results[2], Msg::Rclunk { .. }));
+        }
+        other => panic!("expected Rcompound, got {other:?}"),
+    }
+}
+
+#[test]
+fn classic_fallback_serves_plain_9p2000_and_refuses_compound() {
+    let mut handler = fresh();
+    let compound = compound_ops(&[Msg::Tstat { tag: 6, fid: 0 }]);
+    let (outcome, replies) = talk(
+        &mut handler,
+        &[
+            version(NOTAG),
+            attach(1, 0, b"1001"),
+            create(2, 0, b"plain", 0o644, r9_9p::ORDWR),
+            Msg::Twrite { tag: 3, fid: 0, offset: 0, data: b"classic".to_vec() },
+            clunk(4, 0),
+            attach(5, 1, b"1001"),
+            walk(6, 1, 2, &[b"plain"]),
+            open(7, 2, r9_9p::OREAD),
+            read(8, 2, 0, 64),
+            clunk(9, 2),
+            Msg::Tcompound { tag: 10, num_ops: 1, op_stream: compound },
+        ],
+    );
+    outcome.expect("classic conversation is clean");
+    assert!(matches!(
+        &replies[0],
+        Msg::Rversion { version, .. } if version == VERSION
+    ));
+    assert_eq!(data(&replies[8]), b"classic");
+    assert!(matches!(replies[9], Msg::Rclunk { .. }));
+    match &replies[10] {
+        Msg::Rerror { ename, .. } => assert_eq!(ename, b"bad fcall type"),
+        other => panic!("expected classic Rerror for Tcompound, got {other:?}"),
+    }
 }
 
 #[test]
