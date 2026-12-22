@@ -389,8 +389,6 @@ fn probe_and_init_v3d42_succeeds() {
             Event::RegRead(V3dBlock::Core0, V3D_CORE_IDENT0),
             Event::RegRead(V3dBlock::Core0, V3D_CORE_IDENT1),
             Event::RegRead(V3dBlock::Core0, V3D_CORE_IDENT2),
-            Event::RegWrite(V3dBlock::Core0, V3D_CLE_CT0CS, V3D_CTNCS_CTRSTA),
-            Event::RegWrite(V3dBlock::Core0, V3D_CLE_CT1CS, V3D_CTNCS_CTRSTA),
             Event::RegWrite(V3dBlock::Core0, V3D_CTL_L2TFLSTA, 0),
             Event::RegWrite(V3dBlock::Core0, V3D_CTL_L2TFLEND, u32::MAX),
             Event::SyncDevice(0x1000_0000, V3D_MMU_PT_BYTES),

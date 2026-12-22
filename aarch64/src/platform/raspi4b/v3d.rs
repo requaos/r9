@@ -415,7 +415,6 @@ fn recover_after_fault(dev: &'static PlatformV3d) -> Result<()> {
     let v3d = V3d::new(&dev.regs, &dev.dma);
     v3d.disable_irqs();
     power_up(&dev.pm, &dev.asb)?;
-    v3d.reset_cle();
     v3d.init_core();
     v3d.configure_mmu()?;
     v3d.enable_irqs();

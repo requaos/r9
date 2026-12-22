@@ -676,18 +676,6 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
         {
             self.host.set_bus_width(drivers::sdhci::BusWidth::Bits4)?;
         }
-        if func == drivers::brcmfmac::SDIO_FUNC0
-            && addr == drivers::brcmfmac::CCCR_HIGH_SPEED
-            && val & drivers::brcmfmac::HIGH_SPEED_ENABLE != 0
-        {
-            let ctrl =
-                drivers::sdhci::SdhciRegs::read8(self.regs, drivers::sdhci::REG_HOST_CONTROL1);
-            drivers::sdhci::SdhciRegs::write8(
-                self.regs,
-                drivers::sdhci::REG_HOST_CONTROL1,
-                ctrl | drivers::sdhci::HOST_CONTROL1_HIGH_SPEED,
-            );
-        }
         Ok(())
     }
 

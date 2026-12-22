@@ -646,7 +646,6 @@ impl<'a, R: V3dRegs + ?Sized, D: V3dDma + ?Sized> V3d<'a, R, D> {
     pub fn init(&self) -> Result<V3dIdent> {
         let ident = self.probe()?;
         self.disable_irqs();
-        self.reset_cle();
         self.init_core();
         self.configure_mmu()?;
         self.enable_irqs();

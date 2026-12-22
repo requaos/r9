@@ -814,7 +814,7 @@ impl<B: SdioBus> Brcmf<B> {
             FBR_FUNC2_BLOCK_SIZE_HI,
             SDIO_F2_BLOCK_SIZE,
         )?;
-        self.enable_backplane_clock()
+        self.enable_alp_clock()
     }
 
     fn write_block_size(&mut self, lo: u32, hi: u32, size: u16) -> Result<()> {
@@ -823,7 +823,8 @@ impl<B: SdioBus> Brcmf<B> {
         Ok(())
     }
 
-    pub fn enable_backplane_clock(&mut self) -> Result<()> {
+    /// Enable the ALP backplane clock (sufficient for chip probe and firmware upload).
+    pub fn enable_alp_clock(&mut self) -> Result<()> {
         self.bus.cmd52_write(
             SDIO_FUNC1,
             SBSDIO_FUNC1_CHIPCLKCSR,
@@ -836,6 +837,11 @@ impl<B: SdioBus> Brcmf<B> {
             SBSDIO_ALP_AVAIL,
             "brcmf: ALP clock timeout",
         )?;
+        Ok(())
+    }
+
+    /// Request the High-Throughput backplane clock (available once CR4 firmware runs).
+    pub fn enable_ht_clock(&mut self) -> Result<()> {
         self.bus.cmd52_write(SDIO_FUNC1, SBSDIO_FUNC1_CHIPCLKCSR, SBSDIO_HT_AVAIL_REQ)?;
         self.poll_cmd52(
             SDIO_FUNC1,
@@ -845,6 +851,11 @@ impl<B: SdioBus> Brcmf<B> {
             "brcmf: HT clock timeout",
         )?;
         Ok(())
+    }
+
+    pub fn enable_backplane_clock(&mut self) -> Result<()> {
+        self.enable_alp_clock()?;
+        self.enable_ht_clock()
     }
 
     pub fn set_backplane_window(&mut self, addr: u32) -> Result<()> {
@@ -964,6 +975,7 @@ impl<B: SdioBus> Brcmf<B> {
         self.probe_chip()?;
         let rstvec = self.upload_firmware(fw, nvram_txt)?;
         self.release_cr4(rstvec)?;
+        let _ = self.enable_ht_clock();
         self.wait_f2_ready()
     }
 

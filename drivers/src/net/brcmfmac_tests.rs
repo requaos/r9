@@ -372,14 +372,20 @@ fn sdio_init_configures_cccr_blocksizes_and_clock() {
     assert_eq!(f1, SDIO_F1_BLOCK_SIZE);
     assert_eq!(f2, SDIO_F2_BLOCK_SIZE);
     assert_eq!(
-        m.reg(SDIO_FUNC1, SBSDIO_FUNC1_CHIPCLKCSR) & (SBSDIO_ALP_AVAIL | SBSDIO_HT_AVAIL),
-        SBSDIO_ALP_AVAIL | SBSDIO_HT_AVAIL
+        m.reg(SDIO_FUNC1, SBSDIO_FUNC1_CHIPCLKCSR) & SBSDIO_ALP_AVAIL,
+        SBSDIO_ALP_AVAIL
     );
     assert!(m.log.contains(&Op::Cmd52Write(
         SDIO_FUNC1,
         SBSDIO_FUNC1_CHIPCLKCSR,
         SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_ALP_AVAIL_REQ
     )));
+    d.enable_ht_clock().unwrap();
+    let m = d.bus();
+    assert_eq!(
+        m.reg(SDIO_FUNC1, SBSDIO_FUNC1_CHIPCLKCSR) & (SBSDIO_ALP_AVAIL | SBSDIO_HT_AVAIL),
+        SBSDIO_ALP_AVAIL | SBSDIO_HT_AVAIL
+    );
     assert!(m.log.contains(&Op::Cmd52Write(
         SDIO_FUNC1,
         SBSDIO_FUNC1_CHIPCLKCSR,
