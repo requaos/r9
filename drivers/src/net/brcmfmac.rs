@@ -120,7 +120,11 @@ pub const BRCMF_WSEC_PASSPHRASE: u16 = 1;
 
 pub const BRCMF_E_SET_SSID: u32 = 0;
 pub const BRCMF_E_AUTH: u32 = 3;
+pub const BRCMF_E_DEAUTH: u32 = 5;
+pub const BRCMF_E_DEAUTH_IND: u32 = 6;
 pub const BRCMF_E_ASSOC: u32 = 7;
+pub const BRCMF_E_DISASSOC: u32 = 11;
+pub const BRCMF_E_DISASSOC_IND: u32 = 12;
 pub const BRCMF_E_LINK: u32 = 16;
 pub const BRCMF_E_SCAN_COMPLETE: u32 = 31;
 pub const BRCMF_E_SCAN_COMPLETE_V2: u32 = 26;
@@ -778,6 +782,13 @@ pub struct Brcmf<B: SdioBus> {
     assoc_error: Option<&'static str>,
     last_event: Option<(u32, u32, u32, u16)>,
     connected: bool,
+    associating: bool,
+    open_assoc: bool,
+    ssid_set_ok: bool,
+    assoc_ssid: Vec<u8>,
+    link_lost_pending: bool,
+    link_change_pending: Option<bool>,
+    assoc_generation: u64,
     bssid: Option<[u8; 6]>,
     link_rssi: i32,
     link_channel: u16,
@@ -812,6 +823,13 @@ impl<B: SdioBus> Brcmf<B> {
             assoc_error: None,
             last_event: None,
             connected: false,
+            associating: false,
+            open_assoc: false,
+            ssid_set_ok: false,
+            assoc_ssid: Vec::new(),
+            link_lost_pending: false,
+            link_change_pending: None,
+            assoc_generation: 0,
             bssid: None,
             link_rssi: 0,
             link_channel: 0,
@@ -861,6 +879,77 @@ impl<B: SdioBus> Brcmf<B> {
     pub fn tx_credits(&self) -> u8 {
         let diff = self.tx_max.wrapping_sub(self.tx_seq);
         if diff > 0x7F { 0 } else { diff }
+    }
+
+    pub fn link_up(&self) -> bool {
+        self.link_up
+    }
+
+    pub fn association_generation(&self) -> u64 {
+        self.assoc_generation
+    }
+
+    /// Consume a one-shot unexpected established-link loss signal.
+    pub fn take_link_lost(&mut self) -> bool {
+        core::mem::take(&mut self.link_lost_pending)
+    }
+
+    /// Consume the last established-link transition (Some(true) = up,
+    /// Some(false) = down).
+    pub fn take_link_change(&mut self) -> Option<bool> {
+        self.link_change_pending.take()
+    }
+
+    fn clear_association_state(&mut self) {
+        self.connected = false;
+        self.associating = false;
+        self.open_assoc = false;
+        self.ssid_set_ok = false;
+        self.link_up = false;
+        self.psk_keyed = false;
+        self.wpa = None;
+        self.fwsup_active = false;
+        self.fwsup_ssid.clear();
+        self.assoc_ssid.clear();
+        self.bssid = None;
+        self.link_rssi = 0;
+        self.link_channel = 0;
+    }
+
+    fn mark_established(&mut self) {
+        let was_connected = self.connected;
+        self.connected = true;
+        self.associating = false;
+        self.open_assoc = false;
+        self.ssid_set_ok = false;
+        self.assoc_error = None;
+        if !was_connected {
+            self.assoc_generation = self.assoc_generation.wrapping_add(1);
+            self.link_change_pending = Some(true);
+        }
+    }
+
+    fn handle_link_down(&mut self) {
+        let was_connected = self.connected;
+        self.link_up = false;
+        if was_connected {
+            self.clear_association_state();
+            self.link_lost_pending = true;
+            self.link_change_pending = Some(false);
+            self.assoc_generation = self.assoc_generation.wrapping_add(1);
+            return;
+        }
+        // Not an established association: either an explicit association
+        // attempt (temporary link-down consumed without reporting loss) or
+        // stale state while disconnected.
+        self.bssid = None;
+        self.link_rssi = 0;
+        self.link_channel = 0;
+        if !self.associating {
+            self.psk_keyed = false;
+            self.ssid_set_ok = false;
+            self.open_assoc = false;
+        }
     }
 
     fn poll_cmd52(
@@ -1454,12 +1543,17 @@ impl<B: SdioBus> Brcmf<B> {
                     if hdr.addr != [0u8; 6] {
                         self.bssid = Some(hdr.addr);
                     }
+                    self.ssid_set_ok = true;
                     self.refresh_link_metrics_from_scan();
-                    if !self.fwsup_active && self.wpa.is_none() {
-                        self.connected = true;
+                    if self.open_assoc && self.link_up {
+                        self.mark_established();
                     }
                 } else if self.fwsup_active && hdr.status == BRCMF_E_STATUS_NO_NETWORKS {
                     self.assoc_error = Some("wifi: network not found");
+                } else if self.open_assoc && hdr.status == BRCMF_E_STATUS_NO_NETWORKS {
+                    self.assoc_error = Some("wifi: network not found");
+                } else if self.associating {
+                    self.assoc_error = Some("wifi: association failed");
                 }
             }
             BRCMF_E_LINK => {
@@ -1469,11 +1563,26 @@ impl<B: SdioBus> Brcmf<B> {
                         self.bssid = Some(hdr.addr);
                     }
                     self.refresh_link_metrics_from_scan();
-                    if self.fwsup_active && self.psk_keyed {
-                        self.connected = true;
+                    if self.open_assoc {
+                        self.mark_established();
+                    } else if self.fwsup_active && self.psk_keyed {
+                        self.mark_established();
                     }
                 } else {
+                    self.handle_link_down();
+                }
+            }
+            BRCMF_E_DEAUTH
+            | BRCMF_E_DEAUTH_IND
+            | BRCMF_E_DISASSOC
+            | BRCMF_E_DISASSOC_IND => {
+                if self.connected {
+                    self.handle_link_down();
+                } else if self.associating {
                     self.link_up = false;
+                    self.assoc_error = Some("wifi: association rejected");
+                } else {
+                    self.handle_link_down();
                 }
             }
             BRCMF_E_PSK_SUP => {
@@ -1483,12 +1592,17 @@ impl<B: SdioBus> Brcmf<B> {
                         self.bssid = Some(hdr.addr);
                     }
                     self.refresh_link_metrics_from_scan();
-                    self.connected = true;
+                    if self.fwsup_active && self.link_up {
+                        self.mark_established();
+                    }
                 } else if hdr.status == BRCMF_SUP_BAD_KEY {
                     self.assoc_error = Some("wifi: bad passphrase");
                 } else if hdr.status == BRCMF_SUP_TIMEOUT {
                     self.assoc_error = Some("wifi: 4-way handshake timeout");
                 }
+            }
+            BRCMF_E_AUTH if hdr.status != BRCMF_E_STATUS_SUCCESS && self.associating => {
+                self.assoc_error = Some("wifi: authentication failed");
             }
             _ => {}
         }
@@ -1512,8 +1626,8 @@ impl<B: SdioBus> Brcmf<B> {
             self.link_channel = e.channel;
             return;
         }
-        if !self.fwsup_ssid.is_empty()
-            && let Some(e) = self.scan_results.iter().find(|e| e.essid == self.fwsup_ssid)
+        if !self.assoc_ssid.is_empty()
+            && let Some(e) = self.scan_results.iter().find(|e| e.essid == self.assoc_ssid)
         {
             if self.bssid.is_none() {
                 self.bssid = Some(e.bssid);
@@ -1680,12 +1794,29 @@ impl<B: SdioBus> Brcmf<B> {
         self.set_auth(0)?;
         self.set_wsec(0)?;
         self.set_wpa_auth(WPA_AUTH_DISABLED)?;
-        self.set_ssid(ssid)?;
         self.wpa = None;
-        self.connected = true;
+        self.fwsup_active = false;
+        self.fwsup_ssid.clear();
+        self.connected = false;
+        self.associating = true;
+        self.open_assoc = true;
+        self.ssid_set_ok = false;
+        self.assoc_ssid = ssid.to_vec();
+        self.link_up = false;
+        self.psk_keyed = false;
+        self.assoc_error = None;
+        self.last_event = None;
         self.bssid = None;
         self.link_rssi = 0;
         self.link_channel = 0;
+        self.link_lost_pending = false;
+        self.link_change_pending = None;
+        if let Err(e) = self.set_ssid(ssid) {
+            self.associating = false;
+            self.open_assoc = false;
+            self.assoc_ssid.clear();
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1727,15 +1858,27 @@ impl<B: SdioBus> Brcmf<B> {
         self.wpa = None;
         self.fwsup_active = true;
         self.fwsup_ssid = ssid.to_vec();
+        self.assoc_ssid = ssid.to_vec();
+        self.connected = false;
+        self.associating = true;
+        self.open_assoc = false;
+        self.ssid_set_ok = false;
         self.link_up = false;
         self.psk_keyed = false;
         self.assoc_error = None;
         self.last_event = None;
-        self.connected = false;
         self.bssid = None;
         self.link_rssi = 0;
         self.link_channel = 0;
-        self.set_ssid(ssid)?;
+        self.link_lost_pending = false;
+        self.link_change_pending = None;
+        if let Err(e) = self.set_ssid(ssid) {
+            self.fwsup_active = false;
+            self.fwsup_ssid.clear();
+            self.assoc_ssid.clear();
+            self.associating = false;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1764,10 +1907,22 @@ impl<B: SdioBus> Brcmf<B> {
             aa: None,
             phase: Wpa2Phase::WaitMsg1,
         });
+        self.fwsup_active = false;
+        self.fwsup_ssid.clear();
+        self.assoc_ssid = ssid.to_vec();
         self.connected = false;
+        self.associating = true;
+        self.open_assoc = false;
+        self.ssid_set_ok = false;
+        self.link_up = false;
+        self.psk_keyed = false;
+        self.assoc_error = None;
+        self.last_event = None;
         self.bssid = None;
         self.link_rssi = 0;
         self.link_channel = 0;
+        self.link_lost_pending = false;
+        self.link_change_pending = None;
         Ok(())
     }
 
@@ -1834,7 +1989,7 @@ impl<B: SdioBus> Brcmf<B> {
             if let Some((gtk, key_id)) = keys.gtk {
                 self.set_key(key_id, &gtk, false)?;
             }
-            self.connected = true;
+            self.link_up = true;
             self.bssid = Some(aa);
             if let Some(entry) = self.scan_results.iter().find(|e| e.bssid == aa) {
                 self.link_rssi = entry.rssi;
@@ -1843,23 +1998,20 @@ impl<B: SdioBus> Brcmf<B> {
                 self.link_rssi = entry.rssi;
                 self.link_channel = entry.channel;
             }
+            self.mark_established();
             return Ok(Some(keys));
         }
         Ok(None)
     }
 
     pub fn disconnect(&mut self) -> Result<()> {
-        self.bcdc_control(BRCMF_C_DISASSOC, true, &[])?;
-        self.wpa = None;
-        self.fwsup_active = false;
-        self.fwsup_ssid.clear();
-        self.link_up = false;
-        self.psk_keyed = false;
+        let res = self.bcdc_control(BRCMF_C_DISASSOC, true, &[]);
+        self.clear_association_state();
         self.assoc_error = None;
-        self.connected = false;
-        self.bssid = None;
-        self.link_rssi = 0;
-        self.link_channel = 0;
+        self.last_event = None;
+        self.link_lost_pending = false;
+        self.link_change_pending = None;
+        res?;
         Ok(())
     }
 
@@ -1892,7 +2044,9 @@ impl<B: SdioBus> Brcmf<B> {
         }
         let mut bssid = [0u8; 6];
         bssid.copy_from_slice(&data[..6]);
-        self.bssid = Some(bssid);
+        if self.connected {
+            self.bssid = Some(bssid);
+        }
         Ok(bssid)
     }
 
@@ -1912,7 +2066,7 @@ impl<B: SdioBus> Brcmf<B> {
         let rssi = self.query_rssi()?;
         let bssid = self.query_bssid()?;
         let ssid = self.query_ssid()?;
-        let connected = self.connected || bssid != [0u8; 6];
+        let connected = self.connected;
         let channel = self
             .scan_results
             .iter()

@@ -1028,16 +1028,33 @@ fn escan_result_payload(sync_id: u16, records: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn event_payload(event_type: u32, status: u32, data: &[u8]) -> Vec<u8> {
+    event_payload_ex(event_type, status, 0, [0u8; 6], data)
+}
+
+fn event_payload_ex(
+    event_type: u32,
+    status: u32,
+    flags: u16,
+    addr: [u8; 6],
+    data: &[u8],
+) -> Vec<u8> {
     let mut out = vec![0u8; BCM_EVENT_HDR_LEN + data.len()];
     put_le16(&mut out, 0, 1);
+    put_le16(&mut out, 2, flags);
     put_le32(&mut out, 4, event_type);
     put_le32(&mut out, 8, status);
     put_le32(&mut out, 20, data.len() as u32);
+    out[24..30].copy_from_slice(&addr);
     out[30..35].copy_from_slice(b"wlan0");
     out[46] = 0;
     out[47] = 0;
     out[BCM_EVENT_HDR_LEN..].copy_from_slice(data);
     out
+}
+
+fn link_event(up: bool, addr: [u8; 6]) -> Vec<u8> {
+    let flags = if up { BRCMF_EVENT_MSG_LINK } else { 0 };
+    event_payload_ex(BRCMF_E_LINK, 0, flags, addr, &[])
 }
 
 fn eapol_eth(dst: [u8; 6], src: [u8; 6], eapol: &[u8]) -> Vec<u8> {
@@ -1281,6 +1298,19 @@ fn status_rssi_disconnect_queries() {
     assert_eq!(d.query_rssi().unwrap(), -47);
     assert_eq!(d.query_bssid().unwrap(), [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
     assert_eq!(d.query_ssid().unwrap(), b"HomeNet".to_vec());
+    d.connect_open(b"OpenNet").unwrap();
+    assert!(!d.is_connected());
+    let set_ssid = event_payload_ex(
+        BRCMF_E_SET_SSID,
+        BRCMF_E_STATUS_SUCCESS,
+        0,
+        [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+        &[],
+    );
+    d.handle_event_payload(&set_ssid).unwrap();
+    assert!(!d.is_connected());
+    d.handle_event_payload(&link_event(true, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60])).unwrap();
+    assert!(d.is_connected());
     let st = d.query_status().unwrap();
     assert_eq!(
         st,
@@ -1297,8 +1327,19 @@ fn status_rssi_disconnect_queries() {
     assert!(reqs.iter().any(|r| r.cmd == BRCMF_C_GET_BSSID && !r.set));
     assert!(reqs.iter().any(|r| r.cmd == BRCMF_C_GET_SSID && !r.set));
 
+    d.disconnect().unwrap();
+    assert!(!d.is_connected());
+    assert!(d.link_info().is_none());
+    let last = d.bus().dcmd_reqs.last().unwrap();
+    assert_eq!(last.cmd, BRCMF_C_DISASSOC);
+    assert!(last.set);
+
+    let mut m2 = MockSdio::new();
+    m2.rssi = -47;
+    m2.bssid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    m2.ssid = b"HomeNet".to_vec();
+    let mut d = Brcmf::new(m2);
     d.connect_open(b"OpenNet").unwrap();
-    assert!(d.is_connected());
     let reqs = &d.bus().dcmd_reqs;
     let tail = &reqs[reqs.len() - 5..];
     assert_eq!(tail[0].cmd, BRCMF_C_SET_INFRA);
@@ -1310,13 +1351,6 @@ fn status_rssi_disconnect_queries() {
     assert_eq!(tail[4].cmd, BRCMF_C_SET_SSID);
     assert_eq!(&tail[4].payload[4..11], b"OpenNet");
     assert!(d.connect_open(&[b'x'; 33]).is_err());
-
-    d.disconnect().unwrap();
-    assert!(!d.is_connected());
-    assert!(d.link_info().is_none());
-    let last = d.bus().dcmd_reqs.last().unwrap();
-    assert_eq!(last.cmd, BRCMF_C_DISASSOC);
-    assert!(last.set);
 }
 
 #[test]
@@ -1386,19 +1420,281 @@ fn wpa2_psk_hex_and_invalid_paths() {
 }
 
 #[test]
-fn wpa2_fwsup_sets_pmk_and_completes_on_psk_sup_keyed() {
+fn wpa2_fwsup_requires_psk_sup_keyed_and_link_up() {
     let mut d = Brcmf::new(MockSdio::new());
     d.connect_wpa2_psk_fwsup(b"HomeWiFi", b"supersecret").unwrap();
     assert!(!d.is_connected());
+    assert!(!d.link_up());
     assert!(d.bus().dcmd_reqs.iter().any(|r| r.cmd == BRCMF_C_SET_WSEC_PMK && r.payload.len() == 68));
     assert!(d.bus().dcmd_reqs.iter().any(|r| r.cmd == BRCMF_C_SET_WPA_AUTH));
 
-    // Simulate BRCMF_E_PSK_SUP(status = BRCMF_SUP_KEYED = 6) with AP BSSID.
-    let mut ev = event_payload(BRCMF_E_PSK_SUP, BRCMF_SUP_KEYED, &[]);
-    ev[24..30].copy_from_slice(&AA);
+    // PSK_SUP KEYED alone is not enough: wait for the real link-up event.
+    let ev = event_payload_ex(BRCMF_E_PSK_SUP, BRCMF_SUP_KEYED, 0, AA, &[]);
     d.handle_event_payload(&ev).unwrap();
+    assert!(!d.is_connected());
+    assert!(d.link_info().is_none());
+    assert_eq!(d.take_link_change(), None);
+    assert!(!d.take_link_lost());
+
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d.is_connected());
+    assert!(d.link_up());
+    assert_eq!(d.link_info().unwrap().bssid, AA);
+    assert_eq!(d.take_link_change(), Some(true));
+    assert_eq!(d.association_generation(), 1);
+
+    // Link-up before PSK_SUP also completes once both are present.
+    let mut d2 = Brcmf::new(MockSdio::new());
+    d2.connect_wpa2_psk_fwsup(b"HomeWiFi", b"supersecret").unwrap();
+    d2.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(!d2.is_connected(), "link up without PSK KEYED is not associated");
+    d2.handle_event_payload(&event_payload_ex(BRCMF_E_PSK_SUP, BRCMF_SUP_KEYED, 0, AA, &[]))
+        .unwrap();
+    assert!(d2.is_connected());
+    assert_eq!(d2.link_info().unwrap().bssid, AA);
+}
+
+#[test]
+fn parse_link_and_psk_sup_event_fields() {
+    let up = link_event(true, AA);
+    let (hdr, data) = parse_bcm_event(&up).unwrap();
+    assert_eq!(hdr.event_type, BRCMF_E_LINK);
+    assert_eq!(hdr.flags & BRCMF_EVENT_MSG_LINK, BRCMF_EVENT_MSG_LINK);
+    assert_eq!(hdr.addr, AA);
+    assert!(data.is_empty());
+    assert_eq!(
+        parse_event_payload(&up).unwrap(),
+        BrcmfEvent::Other { event_type: BRCMF_E_LINK, status: 0 }
+    );
+
+    let down = link_event(false, [0u8; 6]);
+    let (hdr, _) = parse_bcm_event(&down).unwrap();
+    assert_eq!(hdr.event_type, BRCMF_E_LINK);
+    assert_eq!(hdr.flags & BRCMF_EVENT_MSG_LINK, 0);
+    assert_eq!(hdr.addr, [0u8; 6]);
+
+    let psk = event_payload_ex(BRCMF_E_PSK_SUP, BRCMF_SUP_KEYED, 0, AA, &[]);
+    let (hdr, _) = parse_bcm_event(&psk).unwrap();
+    assert_eq!(hdr.event_type, BRCMF_E_PSK_SUP);
+    assert_eq!(hdr.status, BRCMF_SUP_KEYED);
+    assert_eq!(hdr.addr, AA);
+    assert_eq!(
+        parse_event_payload(&psk).unwrap(),
+        BrcmfEvent::Other { event_type: BRCMF_E_PSK_SUP, status: BRCMF_SUP_KEYED }
+    );
+}
+
+#[test]
+fn open_connect_requires_real_link_before_connected() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.connect_open(b"OpenNet").unwrap();
+    assert!(!d.is_connected());
+    assert!(!d.link_up());
+    assert!(d.link_info().is_none());
+    assert_eq!(d.take_link_change(), None);
+    assert_eq!(d.association_generation(), 0);
+
+    // SET_SSID success alone must not claim association.
+    let set_ssid = event_payload_ex(
+        BRCMF_E_SET_SSID,
+        BRCMF_E_STATUS_SUCCESS,
+        0,
+        AA,
+        &[],
+    );
+    d.handle_event_payload(&set_ssid).unwrap();
+    assert!(!d.is_connected());
+    assert!(d.link_info().is_none());
+
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d.is_connected());
+    assert!(d.link_up());
+    let info = d.link_info().unwrap();
+    assert_eq!(info.bssid, AA);
+    assert_eq!(d.take_link_change(), Some(true));
+    assert_eq!(d.association_generation(), 1);
+
+    // Link-up alone also completes an explicit open association.
+    let mut d2 = Brcmf::new(MockSdio::new());
+    d2.connect_open(b"OpenNet").unwrap();
+    d2.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d2.is_connected());
+    assert_eq!(d2.link_info().unwrap().bssid, AA);
+}
+
+#[test]
+fn firmware_link_down_after_established_connection_reports_loss() {
+    let mut m = MockSdio::new();
+    let rec = bss_record([0xAA; 6], b"HomeWiFi", -55, 6, CAPABILITY_PRIVACY, &[]);
+    let escan = escan_result_payload(1, &[rec]);
+    m.push_f2_rx(rx_sdpcm(
+        0,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_ESCAN_RESULT, 0, &escan),
+    ));
+    m.push_f2_rx(rx_sdpcm(
+        1,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_SCAN_COMPLETE, 0, &[]),
+    ));
+    let mut d = Brcmf::new(m);
+    d.scan_blocking(1).unwrap();
+    assert_eq!(d.scan_results().len(), 1);
+
+    d.connect_open(b"HomeWiFi").unwrap();
+    d.handle_event_payload(&event_payload_ex(
+        BRCMF_E_SET_SSID,
+        BRCMF_E_STATUS_SUCCESS,
+        0,
+        AA,
+        &[],
+    ))
+    .unwrap();
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d.is_connected());
+    assert_eq!(d.take_link_change(), Some(true));
+    assert_eq!(d.link_info().unwrap().bssid, AA);
+
+    d.handle_event_payload(&link_event(false, [0u8; 6])).unwrap();
+    assert!(!d.is_connected());
+    assert!(!d.link_up());
+    assert!(d.link_info().is_none());
+    assert!(d.take_link_lost(), "established link loss must be reported");
+    assert!(!d.take_link_lost(), "loss signal is one-shot");
+    assert_eq!(d.take_link_change(), Some(false));
+    assert_eq!(d.association_generation(), 2);
+    assert_eq!(d.scan_results().len(), 1, "scan results survive link loss");
+    let st = d.query_status().unwrap();
+    assert!(!st.connected);
+    assert_eq!(st.bssid, [0u8; 6]);
+
+    // Deauth/disassoc indications after an established link also produce loss.
+    d.connect_open(b"HomeWiFi").unwrap();
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d.is_connected());
+    d.take_link_change();
+    d.handle_event_payload(&event_payload(BRCMF_E_DEAUTH_IND, 0, &[])).unwrap();
+    assert!(!d.is_connected());
+    assert!(d.take_link_lost());
+    assert_eq!(d.take_link_change(), Some(false));
+}
+
+#[test]
+fn link_down_while_associating_is_not_reported_as_loss() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.connect_wpa2_psk_fwsup(b"HomeWiFi", b"supersecret").unwrap();
+    d.handle_event_payload(&link_event(false, [0u8; 6])).unwrap();
+    assert!(!d.is_connected());
+    assert!(!d.take_link_lost());
+    assert_eq!(d.take_link_change(), None);
+
+    // Still associating: a real link up + PSK KEYED completes normally.
+    d.handle_event_payload(&event_payload_ex(BRCMF_E_PSK_SUP, BRCMF_SUP_KEYED, 0, AA, &[]))
+        .unwrap();
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d.is_connected());
+    assert!(!d.take_link_lost());
+    assert_eq!(d.take_link_change(), Some(true));
+
+    // Explicit open association: link-down is temporary too, not loss.
+    let mut d2 = Brcmf::new(MockSdio::new());
+    d2.connect_open(b"OpenNet").unwrap();
+    d2.handle_event_payload(&link_event(false, [0u8; 6])).unwrap();
+    assert!(!d2.is_connected());
+    assert!(!d2.take_link_lost());
+    assert_eq!(d2.take_link_change(), None);
+
+    // Deauth while associating is a connect error, not established loss.
+    let mut d3 = Brcmf::new(MockSdio::new());
+    d3.connect_open(b"OpenNet").unwrap();
+    d3.handle_event_payload(&event_payload(BRCMF_E_DEAUTH_IND, 0, &[])).unwrap();
+    assert!(!d3.is_connected());
+    assert!(!d3.take_link_lost());
+    assert_eq!(d3.assoc_error(), Some("wifi: association rejected"));
+}
+
+#[test]
+fn rx_next_frame_folds_link_events_and_preserves_scan() {
+    let mut m = MockSdio::new();
+    let rec = bss_record(AA, b"HomeWiFi", -55, 6, CAPABILITY_PRIVACY, &[]);
+    let escan = escan_result_payload(1, &[rec]);
+    m.push_f2_rx(rx_sdpcm(
+        0,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_ESCAN_RESULT, 0, &escan),
+    ));
+    m.push_f2_rx(rx_sdpcm(
+        1,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_SCAN_COMPLETE, 0, &[]),
+    ));
+    let mut d = Brcmf::new(m);
+    d.scan_blocking(1).unwrap();
+    assert_eq!(d.scan_results().len(), 1);
+
+    d.connect_open(b"HomeWiFi").unwrap();
+    d.bus_mut().push_f2_rx(rx_sdpcm(
+        2,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload_ex(BRCMF_E_SET_SSID, BRCMF_E_STATUS_SUCCESS, 0, AA, &[]),
+    ));
+    d.bus_mut().push_f2_rx(rx_sdpcm(
+        3,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &link_event(true, AA),
+    ));
+    assert_eq!(d.rx_next_frame().unwrap(), None);
     assert!(d.is_connected());
     assert_eq!(d.link_info().unwrap().bssid, AA);
+
+    d.bus_mut().push_f2_rx(rx_sdpcm(
+        4,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &link_event(false, [0u8; 6]),
+    ));
+    assert_eq!(d.rx_next_frame().unwrap(), None);
+    assert!(!d.is_connected());
+    assert!(!d.link_up());
+    assert!(d.take_link_lost());
+    assert_eq!(d.take_link_change(), Some(false));
+    assert_eq!(d.scan_results().len(), 1);
+}
+
+#[test]
+fn disconnect_clears_loss_and_transition_signals() {
+    let mut d = Brcmf::new(MockSdio::new());
+    d.connect_open(b"OpenNet").unwrap();
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    assert!(d.is_connected());
+    d.take_link_change();
+    d.disconnect().unwrap();
+    assert!(!d.is_connected());
+    assert!(!d.link_up());
+    assert!(!d.take_link_lost());
+    assert_eq!(d.take_link_change(), None);
+    assert_eq!(d.association_generation(), 1);
+
+    // disconnect after a pending unexpected loss must clear the signal.
+    d.connect_open(b"OpenNet").unwrap();
+    d.handle_event_payload(&link_event(true, AA)).unwrap();
+    d.handle_event_payload(&link_event(false, [0u8; 6])).unwrap();
+    d.disconnect().unwrap();
+    assert!(!d.take_link_lost());
+    assert_eq!(d.take_link_change(), None);
 }
 
 #[test]
