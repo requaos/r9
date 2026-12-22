@@ -3,7 +3,11 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use r9_9p::{Msg, ORDWR, OREAD, OWRITE, Stat, read_message, write_message};
+use r9_9p::{
+    Exts, Msg, ORDWR, OREAD, OWRITE, STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ,
+    Stat, VERSION, VERSION_EXTENDED, VolatilityClass, decode_ext_msg, encode_ext_msg, read_message,
+    write_message,
+};
 use r9_draw::geom::Point;
 use r9_draw::input::{MouseEvent, encode_mouse_packet, parse_mouse_packet};
 use wheelstrip::{Device, Opener, Strip, WheelStrip, parse_args};
@@ -93,10 +97,9 @@ impl Conn {
             r9_9p::serve(&mut server, &mut WheelStrip::new(opener))
         });
         let mut conn = Conn { stream, opens, written };
-        assert!(matches!(
-            conn.call(Msg::Tversion { tag: 0xffff, msize: 8216, version: b"9P2000".to_vec() }),
-            Msg::Rversion { .. }
-        ));
+        let reply =
+            conn.call(Msg::Tversion { tag: 0xffff, msize: 8216, version: VERSION.to_vec() });
+        assert!(matches!(reply, Msg::Rversion { ref version, .. } if version == VERSION));
         let attach =
             Msg::Tattach { tag: 1, fid: 0, afid: !0, uname: b"glenda".to_vec(), aname: vec![] };
         assert!(matches!(conn.call(attach), Msg::Rattach { .. }));
@@ -181,4 +184,156 @@ fn the_root_lists_mouse_and_nothing_else_exists() {
     let walk = Msg::Twalk { tag: 2, fid: 0, newfid: 9, wname: vec![b"cursor".to_vec()] };
     assert!(matches!(c.call(walk), Msg::Rerror { .. }));
     assert!(c.opens.lock().unwrap().is_empty(), "listing opens no source");
+}
+
+struct ExtConn {
+    stream: UnixStream,
+    opens: Arc<Mutex<Vec<u8>>>,
+    written: Arc<Mutex<Vec<u8>>>,
+    attach_exts: Exts,
+}
+
+impl ExtConn {
+    fn new(source: Vec<u8>) -> ExtConn {
+        let (mut server, stream) = UnixStream::pair().unwrap();
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (o, w) = (opens.clone(), written.clone());
+        thread::spawn(move || {
+            let opener: Opener = Box::new(move |access| {
+                o.lock().unwrap().push(access);
+                Ok(Box::new(Fake { input: Cursor::new(source.clone()), written: w.clone() })
+                    as Box<dyn Device>)
+            });
+            r9_9p::serve(&mut server, &mut WheelStrip::new(opener))
+        });
+        let mut conn = ExtConn { stream, opens, written, attach_exts: Exts::default() };
+        let version =
+            Msg::Tversion { tag: 0xffff, msize: 8216, version: VERSION_EXTENDED.to_vec() };
+        write_message(&mut conn.stream, &version.to_vec().unwrap()).unwrap();
+        let bytes = read_message(&mut conn.stream, 1 << 16).unwrap().unwrap();
+        let (reply, _) = Msg::decode(&bytes).unwrap();
+        assert!(
+            matches!(&reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED),
+            "{reply:?}"
+        );
+        let (reply, exts) = conn.call(Msg::Tattach {
+            tag: 1,
+            fid: 0,
+            afid: !0,
+            uname: b"glenda".to_vec(),
+            aname: vec![],
+        });
+        assert!(matches!(reply, Msg::Rattach { .. }), "{reply:?}");
+        conn.attach_exts = exts;
+        conn
+    }
+
+    fn call(&mut self, m: Msg) -> (Msg, Exts) {
+        let frame = encode_ext_msg(&m, &Exts::default()).expect("ext frame");
+        write_message(&mut self.stream, &frame).unwrap();
+        let bytes = read_message(&mut self.stream, 1 << 16).unwrap().unwrap();
+        let (reply, frame) = decode_ext_msg(&bytes).expect("ext reply");
+        (reply, frame.exts.clone())
+    }
+}
+
+#[test]
+fn extended_stream_serves_filtered_mouse_with_priority_and_volatile_tlv() {
+    let source = wire(&[ev(5, 6, 0, 1), ev(5, 6, 8, 2), ev(5, 6, 0, 3), ev(7, 6, 1 | 16, 4)]);
+    let mut c = ExtConn::new(source);
+    let attach = c.attach_exts.clone();
+    assert_eq!(attach.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+    let (reply, exts) =
+        c.call(Msg::Twalk { tag: 2, fid: 0, newfid: 1, wname: vec![b"mouse".to_vec()] });
+    assert!(matches!(reply, Msg::Rwalk { ref wqid, .. } if wqid.len() == 1), "{reply:?}");
+    assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+    let (reply, exts) = c.call(Msg::Topen { tag: 3, fid: 1, mode: OREAD });
+    assert!(matches!(reply, Msg::Ropen { .. }), "{reply:?}");
+    assert!(exts.stream_prio.is_some(), "Ropen must carry EXT_STREAM_PRIO");
+    assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+    let handle = 1u64.to_le_bytes();
+    let (reply, exts) = c.call(Msg::Tstream {
+        tag: 4,
+        fid_handle: handle,
+        stream_id: 7,
+        offset: 0,
+        count: 0,
+        flags: STREAM_OPEN_READ,
+        data: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rstream { .. }), "{reply:?}");
+    assert!(exts.stream_prio.is_some());
+    assert_eq!(exts.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+
+    let (reply, _) = c.call(Msg::Tstream {
+        tag: 5,
+        fid_handle: handle,
+        stream_id: 7,
+        offset: 0,
+        count: 49,
+        flags: STREAM_OPEN_READ | STREAM_DATA,
+        data: Vec::new(),
+    });
+    let Msg::Rstream { data, .. } = reply else { panic!("expected Rstream") };
+    assert_eq!(parse_mouse_packet(&data).unwrap(), ev(5, 6, 0, 1));
+
+    let (reply, _) = c.call(Msg::Tstream {
+        tag: 6,
+        fid_handle: handle,
+        stream_id: 7,
+        offset: 49,
+        count: 49,
+        flags: STREAM_OPEN_READ | STREAM_DATA,
+        data: Vec::new(),
+    });
+    let Msg::Rstream { data, .. } = reply else { panic!("expected Rstream") };
+    assert_eq!(parse_mouse_packet(&data).unwrap(), ev(7, 6, 1, 4));
+
+    let (reply, exts) = c.call(Msg::Tstream {
+        tag: 7,
+        fid_handle: handle,
+        stream_id: 7,
+        offset: 0,
+        count: 8,
+        flags: STREAM_CREDIT,
+        data: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rstream { ref data, .. } if data.is_empty()));
+    assert_eq!(exts.stream_prio.unwrap() & 0x3fff_ffff, 8);
+    let (reply, _) = c.call(Msg::Tstream {
+        tag: 8,
+        fid_handle: handle,
+        stream_id: 7,
+        offset: 0,
+        count: 9,
+        flags: STREAM_OPEN_READ | STREAM_DATA,
+        data: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rerror { ref ename, .. } if ename == b"stream credit exceeded"));
+
+    let (reply, _) = c.call(Msg::Tstream {
+        tag: 9,
+        fid_handle: handle,
+        stream_id: 7,
+        offset: 0,
+        count: 0,
+        flags: STREAM_FIN,
+        data: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rstream { .. }));
+    assert_eq!(*c.opens.lock().unwrap(), [OREAD]);
+    assert!(c.written.lock().unwrap().is_empty());
+}
+
+#[test]
+fn classic_negotiation_falls_back_to_tread() {
+    let mut c = Conn::new(wire(&[ev(4, 5, 16, 1)]));
+    c.open_mouse(1, OREAD);
+    let got = parse_mouse_packet(&c.read(1, 49)).unwrap();
+    assert_eq!(got, ev(4, 5, 0, 1));
+    assert_eq!(*c.opens.lock().unwrap(), [OREAD]);
 }

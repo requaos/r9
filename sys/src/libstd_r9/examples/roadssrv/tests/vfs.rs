@@ -9,7 +9,10 @@ use std::io::{self, Read, Write};
 use crypto::cert::{CertFlags, DalekEd25519, MeshCert, NoRevocations, hash_auth_domain};
 use crypto::mac::blake3_keyed;
 use crypto::noise_ik::{Dh25519, X25519};
-use r9_9p::{Msg, NOFID, ORDWR, OREAD, OWRITE, Stat, VERSION};
+use r9_9p::{
+    Exts, FID_CURRENT, Msg, NOFID, ORDWR, OREAD, OWRITE, Stat, VERSION, VERSION_EXTENDED,
+    VolatilityClass, decode_ext_msg, encode_ext_msg,
+};
 use r9_rbac::PermMask;
 use r9_roads::{FederationError, ProviderRegistry, TrustedProvider, verify_federated_cert};
 use roadssrv::frost::{self, KeyPackage, SigningPackage};
@@ -751,4 +754,142 @@ fn claim_rejects_zero_x25519_without_burning_ticket_and_open_rejects_oexec_otrun
         replies.iter().any(|r| matches!(r, Msg::Rerror { tag: 7, .. })),
         "opening crl with OEXEC must be refused"
     );
+}
+
+fn ext_converse(handler: &mut RoadsVfs, requests: &[Msg]) -> (Msg, Vec<(Msg, Exts)>) {
+    let mut stream = Vec::new();
+    for (index, request) in requests.iter().enumerate() {
+        let bytes = if index == 0 {
+            request.to_vec().expect("classic request encodes")
+        } else {
+            encode_ext_msg(request, &Exts::default()).expect("extended request encodes")
+        };
+        stream.extend_from_slice(&bytes);
+    }
+    let mut conn = Duplex { inbox: stream, at: 0, outbox: Vec::new() };
+    r9_9p::serve(&mut conn, handler).expect("the extended conversation ends at eof");
+    let mut rest = conn.outbox.as_slice();
+    let (version_reply, took) = Msg::decode(rest).expect("Rversion");
+    rest = &rest[took..];
+    let mut replies = Vec::new();
+    while !rest.is_empty() {
+        let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let (msg, frame) = decode_ext_msg(&rest[..size]).expect("a whole extended reply");
+        replies.push((msg, frame.exts.clone()));
+        rest = &rest[size..];
+    }
+    (version_reply, replies)
+}
+
+fn compound_ops(ops: &[Msg]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for op in ops {
+        stream.extend_from_slice(&op.to_vec().expect("compound op encodes"));
+    }
+    stream
+}
+
+fn decode_compound_results(stream: &[u8]) -> Vec<Msg> {
+    let mut rest = stream;
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (msg, took) = Msg::decode(rest).expect("compound result decodes");
+        out.push(msg);
+        rest = &rest[took..];
+    }
+    out
+}
+
+#[test]
+fn extended_version_tlvs_and_compound_stat_read() {
+    let (mut vfs, _) = single_vfs(600_000);
+    let actions = compound_ops(&[
+        Msg::Twalk {
+            tag: 10,
+            fid: 0,
+            newfid: FID_CURRENT,
+            wname: vec![b"status".to_vec(), b"info".to_vec()],
+        },
+        Msg::Tstat { tag: 11, fid: FID_CURRENT },
+        Msg::Topen { tag: 12, fid: FID_CURRENT, mode: OREAD },
+        Msg::Tread { tag: 13, fid: FID_CURRENT, offset: 0, count: 4096 },
+        Msg::Tclunk { tag: 14, fid: FID_CURRENT },
+    ]);
+    let (version_reply, replies) = ext_converse(
+        &mut vfs,
+        &[
+            Msg::Tversion { tag: 0, msize: 64 * 1024, version: VERSION_EXTENDED.to_vec() },
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"claim"]),
+            walk(3, 0, 2, &[b"crl"]),
+            walk(4, 0, 3, &[b"status", b"info"]),
+            walk(5, 0, 4, &[b"frost", b"info"]),
+            walk(6, 0, 5, &[b"frost", b"operators"]),
+            walk(7, 0, 6, &[b"frost", b"propose"]),
+            Msg::Tcompound { tag: 8, num_ops: 5, op_stream: actions },
+        ],
+    );
+    assert!(
+        matches!(&version_reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED),
+        "{version_reply:?}"
+    );
+    assert!(matches!(replies[0].0, Msg::Rattach { .. }));
+    assert_eq!(replies[0].1.qid_volatility.unwrap().class(), Some(VolatilityClass::Volatile));
+    let expected = [
+        (1usize, VolatilityClass::Volatile),
+        (2, VolatilityClass::Leased),
+        (3, VolatilityClass::Volatile),
+        (4, VolatilityClass::Immutable),
+        (5, VolatilityClass::Immutable),
+        (6, VolatilityClass::Volatile),
+    ];
+    for (index, class) in expected {
+        let (reply, exts) = &replies[index];
+        assert!(matches!(reply, Msg::Rwalk { .. }), "{reply:?}");
+        assert_eq!(exts.qid_volatility.unwrap().class(), Some(class));
+    }
+
+    let Msg::Rcompound { num_completed, status, result_stream, .. } = &replies[7].0 else {
+        panic!("expected Rcompound, got {:?}", replies[7].0);
+    };
+    assert_eq!((*num_completed, *status), (5, r9_9p::COMPOUND_OK));
+    let results = decode_compound_results(result_stream);
+    assert_eq!(results.len(), 5);
+    assert!(matches!(results[0], Msg::Rwalk { .. }));
+    let Msg::Rstat { stat, .. } = &results[1] else {
+        panic!("expected Rstat, got {:?}", results[1]);
+    };
+    let (record, _) = Stat::decode(stat).expect("stat record");
+    assert_eq!(record.name, b"info");
+    assert!(matches!(results[2], Msg::Ropen { .. }));
+    let Msg::Rread { data, .. } = &results[3] else {
+        panic!("expected Rread, got {:?}", results[3]);
+    };
+    let text = String::from_utf8(data.clone()).unwrap();
+    assert!(text.contains("mode=single"), "{text}");
+    assert!(text.contains("domain=litho-jv.roads"), "{text}");
+    assert!(matches!(results[4], Msg::Rclunk { .. }));
+
+    let crl_actions = compound_ops(&[
+        Msg::Twalk { tag: 30, fid: 0, newfid: FID_CURRENT, wname: vec![b"crl".to_vec()] },
+        Msg::Tstat { tag: 31, fid: FID_CURRENT },
+        Msg::Topen { tag: 32, fid: FID_CURRENT, mode: OREAD },
+        Msg::Tread { tag: 33, fid: FID_CURRENT, offset: 0, count: 8192 },
+        Msg::Tclunk { tag: 34, fid: FID_CURRENT },
+    ]);
+    let (_, replies) = ext_converse(
+        &mut vfs,
+        &[
+            Msg::Tversion { tag: 0, msize: 64 * 1024, version: VERSION_EXTENDED.to_vec() },
+            attach(1, 0, b"roads:500"),
+            Msg::Tcompound { tag: 2, num_ops: 5, op_stream: crl_actions },
+        ],
+    );
+    assert!(matches!(replies[0].0, Msg::Rattach { .. }));
+    let Msg::Rcompound { num_completed, status, result_stream, .. } = &replies[1].0 else {
+        panic!("expected Rcompound, got {:?}", replies[1].0);
+    };
+    assert_eq!((*num_completed, *status), (5, r9_9p::COMPOUND_OK));
+    let results = decode_compound_results(result_stream);
+    assert!(matches!(results[3], Msg::Rread { .. }));
 }

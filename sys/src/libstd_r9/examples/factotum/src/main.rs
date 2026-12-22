@@ -14,6 +14,8 @@
 //! via `r9_9p::serve`, and mounts `/mnt` (`MBEFORE`) in the parent before
 //! exiting 0.
 
+#![allow(unexpected_cfgs)]
+
 #[cfg(target_os = "r9")]
 mod r9_shell {
     use std::fs::{File, OpenOptions};

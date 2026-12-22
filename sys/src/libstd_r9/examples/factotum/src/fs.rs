@@ -13,7 +13,7 @@
 //!     `-- log     (QLOG=6, DMEXCL|0400)
 //! ```
 
-use r9_9p::{DMDIR, DMEXCL, Fid, Handler, OTRUNC, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, DMEXCL, Fid, Handler, OTRUNC, Qid, Result as P9Result, Stat, VolatilityClass};
 
 use crate::attr::AttrList;
 use crate::env::Env;
@@ -376,6 +376,14 @@ impl<E: Env> Handler for FactotumFs<E> {
             }
         }
     }
+
+    fn volatility(&self, fid: &Fid<FsState>) -> VolatilityClass {
+        match fid.qid.path {
+            QROOT | QFACTOTUM | QPROTOLIST => VolatilityClass::Immutable,
+            QRPC | QCONFIRM | QLOG | QCTL | QNEEDKEY => VolatilityClass::Volatile,
+            _ => VolatilityClass::Volatile,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -383,7 +391,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{self, Read, Write};
 
-    use r9_9p::{Msg, NOFID, ORDWR, OREAD, OWRITE, VERSION, read_message, serve, write_message};
+    use r9_9p::{
+        COMPOUND_OK, Exts, FID_CURRENT, Msg, NOFID, ORDWR, OREAD, OWRITE, VERSION,
+        VERSION_EXTENDED, VolatilityClass, decode_ext_msg, encode_ext_msg, read_message, serve,
+        write_message,
+    };
 
     use super::*;
     use crate::cap::{self, SHA1_LEN};
@@ -980,5 +992,158 @@ mod tests {
         fs.ctl_write("key proto=p9sk1 dom=D user=bootes role=server !password=pw").unwrap();
         let mut fid = rpc_fid(&mut fs, 40);
         assert_eq!(rpc_call(&mut fs, &mut fid, b"start proto=p9sk1 role=server"), b"ok");
+    }
+
+    fn run_extended(fs: &mut FactotumFs<TestEnv>, reqs: &[Msg]) -> (Msg, Vec<(Msg, Exts)>) {
+        let mut stream = Vec::new();
+        for (index, msg) in reqs.iter().enumerate() {
+            let bytes = if index == 0 {
+                msg.to_vec().expect("classic request")
+            } else {
+                encode_ext_msg(msg, &Exts::default()).expect("extended request")
+            };
+            stream.extend_from_slice(&bytes);
+        }
+        let mut conn = Duplex { in_buf: stream, pos: 0, out_buf: Vec::new() };
+        serve(&mut conn, fs).expect("extended 9P serve");
+        let mut rest = conn.out_buf.as_slice();
+        let (version, took) = Msg::decode(rest).expect("Rversion");
+        rest = &rest[took..];
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (msg, frame) = decode_ext_msg(&rest[..size]).expect("extended reply");
+            replies.push((msg, frame.exts.clone()));
+            rest = &rest[size..];
+        }
+        (version, replies)
+    }
+
+    fn attach_owner(tag: u16, fid: u32) -> Msg {
+        Msg::Tattach { tag, fid, afid: NOFID, uname: b"glenda".to_vec(), aname: vec![] }
+    }
+
+    fn compound(ops: &[Msg]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for op in ops {
+            stream.extend_from_slice(&op.to_vec().expect("compound op"));
+        }
+        stream
+    }
+
+    fn decode_results(stream: &[u8]) -> Vec<Msg> {
+        let mut rest = stream;
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let (msg, took) = Msg::decode(rest).expect("compound result");
+            out.push(msg);
+            rest = &rest[took..];
+        }
+        out
+    }
+
+    #[test]
+    fn extended_tversion_tlvs_and_node_volatility_classes() {
+        let mut fs = FactotumFs::new(FactotumConfig::new("glenda"), TestEnv::new());
+        let version =
+            Msg::Tversion { tag: 0xffff, msize: 8192, version: VERSION_EXTENDED.to_vec() };
+        let names: [&[u8]; 6] = [b"rpc", b"ctl", b"confirm", b"needkey", b"log", b"proto"];
+        let mut reqs = vec![version, attach_owner(1, 1)];
+        for (index, name) in names.iter().enumerate() {
+            reqs.push(Msg::Twalk {
+                tag: 2 + index as u16,
+                fid: 1,
+                newfid: 2 + index as u32,
+                wname: vec![b"factotum".to_vec(), name.to_vec()],
+            });
+        }
+        let (version_reply, replies) = run_extended(&mut fs, &reqs);
+        assert!(
+            matches!(&version_reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED),
+            "{version_reply:?}"
+        );
+        assert!(matches!(replies[0].0, Msg::Rattach { .. }));
+        assert_eq!(replies[0].1.qid_volatility.unwrap().class(), Some(VolatilityClass::Immutable));
+        let expected = [
+            VolatilityClass::Volatile,
+            VolatilityClass::Volatile,
+            VolatilityClass::Volatile,
+            VolatilityClass::Volatile,
+            VolatilityClass::Volatile,
+            VolatilityClass::Immutable,
+        ];
+        for (index, class) in expected.into_iter().enumerate() {
+            let (reply, exts) = &replies[1 + index];
+            assert!(matches!(reply, Msg::Rwalk { .. }), "{reply:?}");
+            assert_eq!(
+                exts.qid_volatility.unwrap().class(),
+                Some(class),
+                "walk to {}",
+                String::from_utf8_lossy(names[index])
+            );
+        }
+    }
+
+    #[test]
+    fn compound_stat_and_read_safe_static_nodes() {
+        let mut fs = FactotumFs::new(FactotumConfig::new("glenda"), TestEnv::new());
+        let version =
+            Msg::Tversion { tag: 0xffff, msize: 8192, version: VERSION_EXTENDED.to_vec() };
+        let proto_ops = compound(&[
+            Msg::Twalk {
+                tag: 10,
+                fid: 1,
+                newfid: FID_CURRENT,
+                wname: vec![b"factotum".to_vec(), b"proto".to_vec()],
+            },
+            Msg::Tstat { tag: 11, fid: FID_CURRENT },
+            Msg::Topen { tag: 12, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 13, fid: FID_CURRENT, offset: 0, count: 4096 },
+            Msg::Tclunk { tag: 14, fid: FID_CURRENT },
+        ]);
+        let root_ops = compound(&[
+            Msg::Twalk { tag: 20, fid: 1, newfid: FID_CURRENT, wname: vec![] },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Topen { tag: 22, fid: FID_CURRENT, mode: OREAD },
+            Msg::Tread { tag: 23, fid: FID_CURRENT, offset: 0, count: 4096 },
+            Msg::Tclunk { tag: 24, fid: FID_CURRENT },
+        ]);
+        let (_, replies) = run_extended(
+            &mut fs,
+            &[
+                version,
+                attach_owner(1, 1),
+                Msg::Tcompound { tag: 2, num_ops: 5, op_stream: proto_ops },
+                Msg::Tcompound { tag: 3, num_ops: 5, op_stream: root_ops },
+            ],
+        );
+        assert!(matches!(replies[0].0, Msg::Rattach { .. }));
+
+        let cases: [(usize, &[u8], &[u8]); 2] = [(1, b"proto", b"pass\n"), (2, b"/", b"factotum")];
+        for (index, expected_name, expected_data) in cases {
+            let Msg::Rcompound { num_completed, status, result_stream, .. } = &replies[index].0
+            else {
+                panic!("expected Rcompound, got {:?}", replies[index].0);
+            };
+            assert_eq!((*num_completed, *status), (5, COMPOUND_OK));
+            let results = decode_results(result_stream);
+            assert_eq!(results.len(), 5);
+            assert!(matches!(results[0], Msg::Rwalk { .. }));
+            let Msg::Rstat { stat, .. } = &results[1] else {
+                panic!("expected Rstat, got {:?}", results[1]);
+            };
+            let (record, _) = Stat::decode(stat).expect("stat record");
+            assert_eq!(record.name.as_slice(), expected_name);
+            assert!(matches!(results[2], Msg::Ropen { .. }));
+            let Msg::Rread { data, .. } = &results[3] else {
+                panic!("expected Rread, got {:?}", results[3]);
+            };
+            assert!(
+                data.windows(expected_data.len()).any(|window| window == expected_data),
+                "read {expected_data:?} in {:?}",
+                String::from_utf8_lossy(data)
+            );
+            assert!(matches!(results[4], Msg::Rclunk { .. }));
+        }
     }
 }

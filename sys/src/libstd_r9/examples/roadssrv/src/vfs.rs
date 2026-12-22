@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crypto::cert::{MESH_CERT_LEN, MeshCert};
 use crypto::mac::blake3_hash;
-use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat, VolatilityClass};
 
 use crate::pop_registry::{IssuedUserRecord, PopError, PopRegistry, SerialLifecycle};
 use crate::signing::{AuthoritySigner, CeremonyStatus, SigningError};
@@ -631,12 +631,7 @@ impl RoadsVfs {
         }
     }
 
-    fn propose(
-        &mut self,
-        data: &[u8],
-        session: SessionIdentity,
-        now_ms: u64,
-    ) -> Result<[u8; 16]> {
+    fn propose(&mut self, data: &[u8], session: SessionIdentity, now_ms: u64) -> Result<[u8; 16]> {
         if data.len() != PROPOSE_LEN {
             return Err(format!("proposal must be exactly {PROPOSE_LEN} bytes"));
         }
@@ -1094,6 +1089,28 @@ impl Handler for RoadsVfs {
 
     fn remove(&mut self, _fid: &mut Fid<Aux>) -> Result<()> {
         Err("remove prohibited".into())
+    }
+
+    fn volatility(&self, fid: &Fid<Aux>) -> VolatilityClass {
+        let Some(node) = fid.aux.as_ref().and_then(|aux| aux.node.as_ref()) else {
+            return VolatilityClass::Volatile;
+        };
+        match node {
+            Node::Crl => VolatilityClass::Leased,
+            Node::FrostInfo | Node::FrostOperators => VolatilityClass::Immutable,
+            Node::Root
+            | Node::Claim
+            | Node::Pop
+            | Node::Status
+            | Node::StatusInfo
+            | Node::StatusSerial(_)
+            | Node::IssuePairwise
+            | Node::Frost
+            | Node::FrostPending
+            | Node::FrostPropose
+            | Node::PendingReq(_)
+            | Node::PendingFile { .. } => VolatilityClass::Volatile,
+        }
     }
 }
 

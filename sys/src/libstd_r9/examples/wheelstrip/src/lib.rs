@@ -11,7 +11,7 @@
 
 use std::io::{self, Read, Write};
 
-use r9_9p::{DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat, VolatilityClass};
 use r9_draw::input::{
     MOUSE_PACKET_LEN, MouseEvent, SCROLL_DOWN, SCROLL_UP, encode_mouse_packet, parse_mouse_packet,
 };
@@ -194,6 +194,47 @@ impl Handler for WheelStrip {
             Some(Node::Mouse(_)) => Ok(stat_of(MOUSE)),
             None => Err("file does not exist".into()),
         }
+    }
+
+    fn volatility(&self, fid: &Fid<Node>) -> VolatilityClass {
+        match fid.aux {
+            Some(Node::Root) | Some(Node::Mouse(_)) => VolatilityClass::Volatile,
+            None => VolatilityClass::Volatile,
+        }
+    }
+
+    fn stream_marked(&self, fid: &Fid<Node>) -> bool {
+        matches!(fid.aux, Some(Node::Mouse(_)))
+    }
+
+    fn stream_read(
+        &mut self,
+        fid: &mut Fid<Node>,
+        _stream_id: u32,
+        _offset: u64,
+        count: u32,
+        _deadline_ns: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; count as usize];
+        let n = self.read(fid, 0, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    fn stream_write(
+        &mut self,
+        fid: &mut Fid<Node>,
+        _stream_id: u32,
+        offset: u64,
+        data: &[u8],
+        _deadline_ns: Option<u64>,
+    ) -> Result<u32> {
+        let offset = i64::try_from(offset).map_err(|_| "bad offset".to_string())?;
+        self.write(fid, offset, data)
+    }
+
+    fn stream_credit(&mut self, _fid: &mut Fid<Node>, _stream_id: u32, count: u32) -> Result<u32> {
+        Ok(count)
     }
 }
 

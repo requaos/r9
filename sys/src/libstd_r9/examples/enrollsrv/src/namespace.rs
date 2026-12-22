@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat, VolatilityClass};
 
 use crate::pop_tracker::PopOutcome;
 use crate::service::EnrollmentService;
@@ -222,6 +222,13 @@ impl Handler for EnrollHandler {
     fn stat(&mut self, fid: &Fid<Aux>) -> Result<Stat> {
         Ok(self.stat_for(fid.aux.as_ref().ok_or("unknown fid")?))
     }
+
+    fn volatility(&self, fid: &Fid<Aux>) -> VolatilityClass {
+        match fid.aux.as_ref().map(|aux| aux.node) {
+            Some(Node::Root) => VolatilityClass::Immutable,
+            Some(Node::Claim) | Some(Node::Pop) | None => VolatilityClass::Volatile,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +239,12 @@ mod tests {
     };
     use crypto::mac::{Blake3, blake3_keyed};
     use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+    use r9_9p::{
+        COMPOUND_OK, Exts, FID_CURRENT, Msg, NOFID, VERSION_EXTENDED, VolatilityClass,
+        decode_ext_msg, encode_ext_msg,
+    };
     use std::fs;
+    use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
 
     const TOKEN: [u8; 32] = [0xA5; 32];
@@ -385,5 +397,139 @@ mod tests {
         let listing = &buf[..n];
         assert!(listing.windows(5).any(|w| w == b"claim"));
         assert!(listing.windows(3).any(|w| w == b"pop"));
+    }
+
+    struct Duplex {
+        inbox: Vec<u8>,
+        at: usize,
+        outbox: Vec<u8>,
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.inbox.len() - self.at);
+            buf[..n].copy_from_slice(&self.inbox[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.outbox.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_extended(handler: &mut EnrollHandler, requests: &[Msg]) -> (Msg, Vec<(Msg, Exts)>) {
+        let mut stream = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            let bytes = if index == 0 {
+                request.to_vec().expect("classic request")
+            } else {
+                encode_ext_msg(request, &Exts::default()).expect("extended request")
+            };
+            stream.extend_from_slice(&bytes);
+        }
+        let mut conn = Duplex { inbox: stream, at: 0, outbox: Vec::new() };
+        r9_9p::serve(&mut conn, handler).expect("extended serve");
+        let mut rest = conn.outbox.as_slice();
+        let (version_reply, took) = Msg::decode(rest).expect("Rversion");
+        rest = &rest[took..];
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (msg, frame) = decode_ext_msg(&rest[..size]).expect("extended reply");
+            replies.push((msg, frame.exts.clone()));
+            rest = &rest[size..];
+        }
+        (version_reply, replies)
+    }
+
+    fn compound_ops(ops: &[Msg]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for op in ops {
+            stream.extend_from_slice(&op.to_vec().expect("compound op"));
+        }
+        stream
+    }
+
+    #[test]
+    fn extended_tversion_tlvs_and_compound_stat_read() {
+        let dir = scratch("extended");
+        let mut handler = handler(&dir);
+        let root_ops = compound_ops(&[
+            Msg::Twalk { tag: 10, fid: 0, newfid: FID_CURRENT, wname: vec![] },
+            Msg::Tstat { tag: 11, fid: FID_CURRENT },
+            Msg::Topen { tag: 12, fid: FID_CURRENT, mode: 0 },
+            Msg::Tread { tag: 13, fid: FID_CURRENT, offset: 0, count: 4096 },
+            Msg::Tclunk { tag: 14, fid: FID_CURRENT },
+        ]);
+        let claim_ops = compound_ops(&[
+            Msg::Twalk { tag: 20, fid: 0, newfid: FID_CURRENT, wname: vec![b"claim".to_vec()] },
+            Msg::Tstat { tag: 21, fid: FID_CURRENT },
+            Msg::Topen { tag: 22, fid: FID_CURRENT, mode: 0 },
+            Msg::Tread { tag: 23, fid: FID_CURRENT, offset: 0, count: 4096 },
+            Msg::Tclunk { tag: 24, fid: FID_CURRENT },
+        ]);
+        let attach =
+            Msg::Tattach { tag: 1, fid: 0, afid: NOFID, uname: b"glenda".to_vec(), aname: vec![] };
+        let (version_reply, replies) = run_extended(
+            &mut handler,
+            &[
+                Msg::Tversion { tag: 0xffff, msize: 8192, version: VERSION_EXTENDED.to_vec() },
+                attach,
+                Msg::Twalk { tag: 2, fid: 0, newfid: 1, wname: vec![b"claim".to_vec()] },
+                Msg::Twalk { tag: 3, fid: 0, newfid: 2, wname: vec![b"pop".to_vec()] },
+                Msg::Tcompound { tag: 4, num_ops: 5, op_stream: root_ops },
+                Msg::Tcompound { tag: 5, num_ops: 5, op_stream: claim_ops },
+            ],
+        );
+        assert!(
+            matches!(&version_reply, Msg::Rversion { version, .. } if version == VERSION_EXTENDED),
+            "{version_reply:?}"
+        );
+        assert!(matches!(replies[0].0, Msg::Rattach { .. }));
+        assert_eq!(replies[0].1.qid_volatility.unwrap().class(), Some(VolatilityClass::Immutable));
+        for (index, class) in [(1usize, VolatilityClass::Volatile), (2, VolatilityClass::Volatile)]
+        {
+            let (reply, exts) = &replies[index];
+            assert!(matches!(reply, Msg::Rwalk { .. }), "{reply:?}");
+            assert_eq!(exts.qid_volatility.unwrap().class(), Some(class));
+        }
+
+        let Msg::Rcompound { num_completed, status, result_stream, .. } = &replies[3].0 else {
+            panic!("expected Rcompound, got {:?}", replies[3].0);
+        };
+        assert_eq!((*num_completed, *status), (5, COMPOUND_OK));
+        let mut rest = result_stream.as_slice();
+        let mut results = Vec::new();
+        while !rest.is_empty() {
+            let (msg, took) = Msg::decode(rest).expect("compound result");
+            results.push(msg);
+            rest = &rest[took..];
+        }
+        assert_eq!(results.len(), 5);
+        assert!(matches!(results[0], Msg::Rwalk { .. }));
+        let Msg::Rstat { stat, .. } = &results[1] else {
+            panic!("expected Rstat, got {:?}", results[1]);
+        };
+        let (record, _) = Stat::decode(stat).expect("stat record");
+        assert_eq!(record.name, b"enroll");
+        let Msg::Rread { data, .. } = &results[3] else {
+            panic!("expected Rread, got {:?}", results[3]);
+        };
+        assert!(data.windows(5).any(|window| window == b"claim"));
+        assert!(data.windows(3).any(|window| window == b"pop"));
+        assert!(matches!(results[4], Msg::Rclunk { .. }));
+
+        let Msg::Rcompound { num_completed, status, .. } = &replies[4].0 else {
+            panic!("expected Rcompound, got {:?}", replies[4].0);
+        };
+        assert_eq!((*num_completed, *status), (5, COMPOUND_OK));
     }
 }
