@@ -355,12 +355,16 @@ fn dir_reads_serve_the_four_string_listing() {
     assert_eq!(i, n, "the listing parses to the last byte");
     assert_eq!(names, ["boot", "rootfs.img"], "the real child + the synthesized raw node");
 
-    // The streaming offset advanced; an explicit-offset window re-reads a
-    // slice of the SAME listing bytes.
-    let mut tail = [0u8; 64];
-    let m = root.read(&mut rd, &mut tail, 2).expect("offset window") as usize;
-    assert_eq!(m, 64);
-    assert_eq!(&tail[..], &listing[2..66], "the explicit-offset window slices the listing");
+    // The streaming offset advanced; an explicit-offset read at a record
+    // boundary re-reads the remaining records whole, and a buffer smaller
+    // than one record never splits a record.
+    let first_rec = 2 + u16::from_le_bytes([listing[0], listing[1]]) as usize;
+    let mut small = [0u8; 16];
+    assert_eq!(root.read(&mut rd, &mut small, 0).expect("short dir read"), 0);
+    let mut tail = [0u8; 256];
+    let m = root.read(&mut rd, &mut tail, first_rec as u64).expect("offset window") as usize;
+    assert_eq!(m, n - first_rec);
+    assert_eq!(&tail[..m], &listing[first_rec..n], "whole-record explicit-offset slice");
 
     // A subdirectory lists its own children (no raw node below the root).
     let bootdir = root.walk(&attach, b"boot").expect("walk boot dir");
