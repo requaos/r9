@@ -4,8 +4,9 @@
 //! processes button edges first, then asks [`ScrollPolicy::route`] where one
 //! detent goes.  The policy never raises or focuses a window.
 
-use std::sync::Arc;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use r9_desktop_config::{InputSpec, ScrollStep};
 use r9_draw::geom::Point;
@@ -176,27 +177,52 @@ pub fn render_scroll(step: ScrollStep) -> String {
     }
 }
 
+type ScrollListener = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct ScrollInner {
+    value: AtomicU64,
+    listeners: Mutex<Vec<ScrollListener>>,
+}
+
 /// One `linesPerStep` value shared by every window; `rio` updates it on reload.
-#[derive(Clone, Debug)]
-pub struct SharedScroll(Arc<AtomicU64>);
+#[derive(Clone)]
+pub struct SharedScroll(Arc<ScrollInner>);
+
+impl fmt::Debug for SharedScroll {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedScroll").field(&self.get()).finish()
+    }
+}
 
 // 0 encodes page; valid line steps are positive.
 const PAGE: u64 = 0;
 
 impl SharedScroll {
     pub fn new(step: ScrollStep) -> Self {
-        Self(Arc::new(AtomicU64::new(encode(step))))
+        Self(Arc::new(ScrollInner {
+            value: AtomicU64::new(encode(step)),
+            listeners: Mutex::new(Vec::new()),
+        }))
     }
 
     pub fn get(&self) -> ScrollStep {
-        match self.0.load(Ordering::Acquire) {
+        match self.0.value.load(Ordering::Acquire) {
             PAGE => ScrollStep::Page,
             n => ScrollStep::Lines(n),
         }
     }
 
     pub fn set(&self, step: ScrollStep) {
-        self.0.store(encode(step), Ordering::Release);
+        let encoded = encode(step);
+        if self.0.value.swap(encoded, Ordering::AcqRel) == encoded {
+            return;
+        }
+        let mut listeners = self.0.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|listener| listener());
+    }
+
+    pub fn subscribe(&self, listener: ScrollListener) {
+        self.0.listeners.lock().unwrap_or_else(|e| e.into_inner()).push(listener);
     }
 
     pub fn render(&self) -> String {

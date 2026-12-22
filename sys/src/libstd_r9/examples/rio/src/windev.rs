@@ -11,12 +11,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 
 use r9_9p::{
-    DMDIR, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid, Stat, VERSION, read_message, write_message,
+    COMPOUND_EINVAL, COMPOUND_ENOENT, COMPOUND_EIO, COMPOUND_OK, CallbackQueue, DMDIR,
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, Exts, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, MAX_COMPOUND_OPS, Msg,
+    NOFID, Qid, QidVolatility, STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ,
+    STREAM_OPEN_WRITE, STREAM_TIER_BULK, Stat, Type, VERSION, VERSION_EXTENDED, VolatilityClass,
+    decode_ext_msg, encode_ext_msg, read_message, write_message,
 };
 use r9_draw::geom::Rectangle;
 use r9_draw::input::MouseEvent;
@@ -109,6 +114,7 @@ enum DevNode {
     Wsys,
     Vdesk,
     VdeskMap,
+    VdeskEvent,
 }
 
 impl DevNode {
@@ -171,6 +177,7 @@ impl DevNode {
             Self::Wsys => "wsys",
             Self::Vdesk => "vdesk",
             Self::VdeskMap => "vdeskmap",
+            Self::VdeskEvent => "vdeskevent",
         }
     }
 
@@ -192,7 +199,26 @@ impl DevNode {
                 | Self::Text
                 | Self::Wsys
                 | Self::VdeskMap
+                | Self::VdeskEvent
         )
+    }
+
+    /// Files whose snapshot changes are advertised with `Leased` volatility.
+    fn leased(self) -> bool {
+        matches!(
+            self,
+            Self::Vdesk
+                | Self::VdeskMap
+                | Self::WinName
+                | Self::Wctl
+                | Self::Label
+                | Self::Scroll
+        )
+    }
+
+    /// Files served as credit-paced `Tstream`s in the extended dialect.
+    fn streamable(self) -> bool {
+        matches!(self, Self::Mouse | Self::Cons)
     }
 
     fn qid_path(self, win_id: WinId) -> u64 {
@@ -215,6 +241,7 @@ impl DevNode {
             Self::Wsys => 16,
             Self::Vdesk => 17,
             Self::VdeskMap => 18,
+            Self::VdeskEvent => 19,
         };
         (u64::from(win_id) << 16) | code
     }
@@ -233,7 +260,8 @@ impl DevNode {
             | Self::Scroll
             | Self::Screen
             | Self::Text
-            | Self::VdeskMap => 0o444,
+            | Self::VdeskMap
+            | Self::VdeskEvent => 0o444,
             Self::Wctl
             | Self::Cons
             | Self::ConsCtl
@@ -312,6 +340,8 @@ struct WinDevInner {
     /// Harvey's `w->dir`: the window's working directory.
     dir: String,
     cursor: Option<WinCursor>,
+    /// Monotonic change counter for `/dev/wsys/vdeskevent` readers.
+    events: u64,
 }
 
 impl WinDevInner {
@@ -330,7 +360,10 @@ pub struct WinDevShared {
     inner: Mutex<WinDevInner>,
     mouse_cv: Condvar,
     cons_cv: Condvar,
+    event_cv: Condvar,
     snarf: Arc<Mutex<Vec<u8>>>,
+    hub: Mutex<Option<Arc<LeaseHub>>>,
+    scroll_subscribed: AtomicBool,
 }
 
 impl WinDevShared {
@@ -363,10 +396,14 @@ impl WinDevShared {
                 text: String::new(),
                 dir: "/".into(),
                 cursor: None,
+                events: 0,
             }),
             mouse_cv: Condvar::new(),
             cons_cv: Condvar::new(),
+            event_cv: Condvar::new(),
             snarf,
+            hub: Mutex::new(None),
+            scroll_subscribed: AtomicBool::new(false),
         }
     }
 
@@ -427,6 +464,7 @@ impl WinDevShared {
     pub fn set_window_state(&self, inner_rect: Rectangle, focused: bool, hidden: bool) {
         let mut g = self.lock();
         let resized = g.inner_rect != inner_rect;
+        let changed = resized || g.focused != focused || g.hidden != hidden;
         g.inner_rect = inner_rect;
         g.focused = focused;
         g.hidden = hidden;
@@ -435,11 +473,62 @@ impl WinDevShared {
             g.mouse.push(&ev);
             self.mouse_cv.notify_all();
         }
+        drop(g);
+        if changed {
+            self.changed_nodes(&[DevNode::Wctl]);
+        }
     }
 
     /// The window's outer rectangle, as `wctl` reads report it.
     pub fn set_screen_rect(&self, screen_rect: Rectangle) {
-        self.lock().screen_rect = Some(screen_rect);
+        let mut g = self.lock();
+        if g.screen_rect == Some(screen_rect) {
+            return;
+        }
+        g.screen_rect = Some(screen_rect);
+        drop(g);
+        self.changed_nodes(&[DevNode::Wctl]);
+    }
+
+    fn attach_hub(self: &Arc<Self>, hub: Arc<LeaseHub>) {
+        *self.hub.lock().unwrap_or_else(|e| e.into_inner()) = Some(hub);
+        if !self.scroll_subscribed.swap(true, Ordering::AcqRel) {
+            let weak = Arc::downgrade(self);
+            let source = self.scroll_source();
+            source.subscribe(Arc::new(move || match weak.upgrade() {
+                Some(shared) => {
+                    shared.revoke_node(DevNode::Scroll);
+                    true
+                }
+                None => false,
+            }));
+        }
+    }
+
+    fn changed_nodes(&self, nodes: &[DevNode]) {
+        let win_id = self.win_id();
+        let hub = self.hub.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hub) = hub {
+            for &node in nodes {
+                hub.revoke_path(node.qid_path(win_id));
+            }
+        }
+        self.bump_event();
+    }
+
+    fn revoke_node(&self, node: DevNode) {
+        self.changed_nodes(&[node]);
+    }
+
+    fn bump_event(&self) {
+        let mut g = self.lock();
+        g.events = g.events.wrapping_add(1);
+        drop(g);
+        self.event_cv.notify_all();
+    }
+
+    fn current_event(&self) -> u64 {
+        self.lock().events
     }
 
     /// Deliver one pointer sample under the shared [`MouseQueue`] policy.
@@ -478,6 +567,7 @@ impl WinDevShared {
         g.readers.clear();
         self.mouse_cv.notify_all();
         self.cons_cv.notify_all();
+        self.event_cv.notify_all();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -507,7 +597,8 @@ impl WinDevShared {
         fid: u32,
         tag: u16,
         count: usize,
-        writer: &Mutex<W>,
+        reply: &ReadReply,
+        conn: &Conn<W>,
     ) -> io::Result<()> {
         let reader = u64::from(fid);
         loop {
@@ -524,7 +615,7 @@ impl WinDevShared {
                     g = self.mouse_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
             }
-            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = conn.writer.lock().unwrap_or_else(|e| e.into_inner());
             let mut g = self.lock();
             if g.flushed.contains(&serial) {
                 g.finish_read(serial);
@@ -536,20 +627,57 @@ impl WinDevShared {
             }
             g.finish_read(serial);
             drop(g);
-            return write_msg(&mut *w, &Msg::Rread { tag, data });
+            return write_worker_reply(&mut *w, conn, fid, tag, data, reply);
         }
     }
 
     fn serve_cons_read<W: Write>(
         &self,
         serial: u64,
+        fid: u32,
         tag: u16,
         count: usize,
-        writer: &Mutex<W>,
+        reply: &ReadReply,
+        conn: &Conn<W>,
     ) -> io::Result<()> {
         let Some(data) = self.read_cons_blocking(serial, count) else { return Ok(()) };
-        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-        write_msg(&mut *w, &Msg::Rread { tag, data })
+        let mut w = conn.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_worker_reply(&mut *w, conn, fid, tag, data, reply)
+    }
+
+    fn serve_event_read<W: Write>(
+        &self,
+        serial: u64,
+        tag: u16,
+        count: usize,
+        seen: &mut u64,
+        extended: bool,
+        conn: &Conn<W>,
+    ) -> io::Result<()> {
+        let Some(data) = self.read_event_blocking(serial, count, seen) else { return Ok(()) };
+        let mut w = conn.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_frame(&mut *w, &Msg::Rread { tag, data }, &Exts::default(), extended)
+    }
+
+    fn read_event_blocking(&self, serial: u64, count: usize, seen: &mut u64) -> Option<Vec<u8>> {
+        let mut g = self.lock();
+        let res = loop {
+            if g.flushed.contains(&serial) {
+                break None;
+            }
+            if g.events != *seen {
+                *seen = g.events;
+                let text = format!("{}\n", *seen).into_bytes();
+                let n = count.min(text.len());
+                break Some(text[..n].to_vec());
+            }
+            if g.closed {
+                break Some(Vec::new());
+            }
+            g = self.event_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        };
+        g.finish_read(serial);
+        res
     }
 
     fn read_cons_blocking(&self, serial: u64, count: usize) -> Option<Vec<u8>> {
@@ -580,6 +708,7 @@ impl WinDevShared {
             g.flushed.extend(hits);
             self.mouse_cv.notify_all();
             self.cons_cv.notify_all();
+            self.event_cv.notify_all();
         }
     }
 
@@ -638,12 +767,15 @@ impl WinDevShared {
             | DevNode::Screen
             | DevNode::Wsys
             | DevNode::Vdesk
-            | DevNode::VdeskMap => Vec::new(),
+            | DevNode::VdeskMap
+            | DevNode::VdeskEvent => Vec::new(),
         }
     }
 
     fn stat_for(&self, node: DevNode) -> Stat {
-        let len = if node.is_dir() || matches!(node, DevNode::Mouse | DevNode::Cons) {
+        let len = if node.is_dir()
+            || matches!(node, DevNode::Mouse | DevNode::Cons | DevNode::VdeskEvent)
+        {
             0
         } else {
             self.snapshot_bytes(node).len() as i64
@@ -672,6 +804,245 @@ fn node_stat(win_id: WinId, node: DevNode, length: i64) -> Stat {
 pub const EDELETED: &str = "window deleted";
 const EUNKID: &[u8] = b"unknown id in attach";
 
+trait LeaseSink: Send + Sync {
+    fn revoke_path(&self, qid_path: u64);
+}
+
+#[derive(Default)]
+struct LeaseHub {
+    sinks: Mutex<Vec<Weak<dyn LeaseSink>>>,
+}
+
+impl LeaseHub {
+    fn register(&self, sink: Weak<dyn LeaseSink>) {
+        let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+        sinks.retain(|existing| existing.strong_count() > 0);
+        sinks.push(sink);
+    }
+
+    fn revoke_path(&self, qid_path: u64) {
+        let sinks: Vec<Arc<dyn LeaseSink>> = {
+            let mut guard = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|existing| existing.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        for sink in sinks {
+            sink.revoke_path(qid_path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LeaseEntry {
+    generation: u64,
+    refs: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StreamRt {
+    fid: u32,
+    win_id: WinId,
+    node: DevNode,
+    readable: bool,
+    writable: bool,
+    ceiling: u32,
+    credit: u32,
+    committed: u64,
+}
+
+struct Conn<W: Write> {
+    writer: Mutex<W>,
+    extended: AtomicBool,
+    callbacks: CallbackQueue,
+    leases: Mutex<BTreeMap<u64, LeaseEntry>>,
+    streams: Mutex<BTreeMap<u32, StreamRt>>,
+}
+
+fn frame_bytes(msg: &Msg, exts: &Exts, extended: bool) -> io::Result<Vec<u8>> {
+    if extended {
+        encode_ext_msg(msg, exts).ok_or_else(|| io::Error::other("9p extended encode"))
+    } else {
+        msg.to_vec().ok_or_else(|| io::Error::other("9p encode"))
+    }
+}
+
+fn write_frame<W: Write>(to: &mut W, msg: &Msg, exts: &Exts, extended: bool) -> io::Result<()> {
+    let bytes = frame_bytes(msg, exts, extended)?;
+    write_message(to, &bytes)?;
+    to.flush()
+}
+
+fn write_worker_reply<W: Write>(
+    writer: &mut W,
+    conn: &Conn<W>,
+    fid: u32,
+    tag: u16,
+    data: Vec<u8>,
+    reply: &ReadReply,
+) -> io::Result<()> {
+    match reply {
+        ReadReply::Classic { extended } => {
+            write_frame(writer, &Msg::Rread { tag, data }, &Exts::default(), *extended)
+        }
+        ReadReply::Stream { stream_id, offset } => {
+            let accepted = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            let (committed, credit) = conn
+                .stream_read_done(*stream_id, fid, *offset, accepted)
+                .unwrap_or((offset.saturating_add(u64::from(accepted)), 0));
+            let msg = Msg::Rstream { tag, stream_id: *stream_id, chunk_seq: committed, data };
+            write_frame(writer, &msg, &stream_exts(credit), true)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReadReply {
+    Classic { extended: bool },
+    Stream { stream_id: u32, offset: u64 },
+}
+
+struct ReadReq {
+    shared: Arc<WinDevShared>,
+    serial: u64,
+    fid: u32,
+    tag: u16,
+    count: usize,
+    reply: ReadReply,
+}
+
+fn stream_exts(credit: u32) -> Exts {
+    Exts {
+        stream_prio: Some((STREAM_TIER_BULK << 30) | credit.min(0x3fff_ffff)),
+        qid_volatility: Some(QidVolatility::new(VolatilityClass::Volatile, 0, 0)),
+        ..Exts::default()
+    }
+}
+
+fn stream_ceiling(msize: u32) -> u32 {
+    let overhead = EXT_HEADER_LEN as u32 + 32 + 16;
+    msize.saturating_sub(overhead).clamp(1, 0x3fff_ffff)
+}
+
+impl<W: Write> Conn<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+            extended: AtomicBool::new(false),
+            callbacks: CallbackQueue::new(),
+            leases: Mutex::new(BTreeMap::new()),
+            streams: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn is_extended(&self) -> bool {
+        self.extended.load(Ordering::Acquire)
+    }
+
+    fn write_msg(&self, msg: &Msg, exts: &Exts, extended: bool) -> io::Result<()> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_frame(&mut *writer, msg, exts, extended)
+    }
+
+    fn acquire_lease(&self, path: u64) -> u64 {
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = leases.entry(path).or_insert(LeaseEntry { generation: 1, refs: 0 });
+        entry.refs += 1;
+        entry.generation
+    }
+
+    fn ensure_lease(&self, path: u64) -> u64 {
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases.entry(path).or_insert(LeaseEntry { generation: 1, refs: 0 }).generation
+    }
+
+    fn release_lease(&self, path: u64) {
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = leases.get_mut(&path) {
+            entry.refs = entry.refs.saturating_sub(1);
+        }
+    }
+
+    fn clear_session_state(&self) {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.leases.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let _ = self.callbacks.drain();
+    }
+
+    fn flush_callbacks(&self) {
+        if !self.is_extended() {
+            let _ = self.callbacks.drain();
+            return;
+        }
+        let callbacks = self.callbacks.drain();
+        if callbacks.is_empty() {
+            return;
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        for callback in callbacks {
+            let Ok(bytes) = frame_bytes(&callback, &Exts::default(), true) else { continue };
+            if write_message(&mut *writer, &bytes).is_err() {
+                break;
+            }
+        }
+        let _ = writer.flush();
+    }
+
+    fn stream_read_done(
+        &self,
+        stream_id: u32,
+        fid: u32,
+        offset: u64,
+        accepted: u32,
+    ) -> Option<(u64, u32)> {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = streams.get_mut(&stream_id)?;
+        if runtime.fid != fid {
+            return None;
+        }
+        runtime.credit = runtime.credit.saturating_sub(accepted);
+        if !runtime.writable && accepted != 0 {
+            runtime.committed = offset.saturating_add(u64::from(accepted));
+        }
+        if accepted != 0 && runtime.credit == 0 {
+            runtime.credit = runtime.ceiling;
+        }
+        Some((runtime.committed, runtime.credit))
+    }
+
+    fn stream_write_done(&self, stream_id: u32, fid: u32, accepted: u32) -> Option<(u64, u32)> {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = streams.get_mut(&stream_id)?;
+        if runtime.fid != fid {
+            return None;
+        }
+        runtime.credit = runtime.credit.saturating_sub(accepted);
+        runtime.committed = runtime.committed.saturating_add(u64::from(accepted));
+        if accepted != 0 && runtime.credit == 0 {
+            runtime.credit = runtime.ceiling;
+        }
+        Some((runtime.committed, runtime.credit))
+    }
+}
+
+impl<W: Write + Send + 'static> LeaseSink for Conn<W> {
+    fn revoke_path(&self, qid_path: u64) {
+        if !self.is_extended() {
+            return;
+        }
+        let generation = {
+            let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = leases.get_mut(&qid_path) else { return };
+            entry.generation = if entry.generation >= u64::MAX - 1 { 2 } else { entry.generation + 1 };
+            if entry.refs == 0 {
+                return;
+            }
+            entry.generation
+        };
+        self.callbacks.push_whole_file_revoke(qid_path, generation, 2);
+        self.flush_callbacks();
+    }
+}
+
 #[derive(Default)]
 struct Windows {
     live: BTreeMap<WinId, Arc<WinDevShared>>,
@@ -683,8 +1054,17 @@ struct Windows {
 
 /// The windows one `/dev` connection serves, attached by id; a window taken
 /// out is deleted for every fid that still names it.
-#[derive(Clone, Default)]
-pub struct WinDevRegistry(Arc<Mutex<Windows>>);
+#[derive(Clone)]
+pub struct WinDevRegistry {
+    inner: Arc<Mutex<Windows>>,
+    hub: Arc<LeaseHub>,
+}
+
+impl Default for WinDevRegistry {
+    fn default() -> Self {
+        Self { inner: Arc::new(Mutex::new(Windows::default())), hub: Arc::new(LeaseHub::default()) }
+    }
+}
 
 impl WinDevRegistry {
     pub fn new() -> Self {
@@ -700,11 +1080,12 @@ impl WinDevRegistry {
     }
 
     fn lock(&self) -> MutexGuard<'_, Windows> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn insert(&self, shared: Arc<WinDevShared>) {
         let id = shared.win_id();
+        shared.attach_hub(Arc::clone(&self.hub));
         self.lock().live.insert(id, shared);
     }
 
@@ -738,9 +1119,36 @@ impl WinDevRegistry {
     }
 
     pub fn set_vdesk_snapshots(&self, table: String, map: String) {
-        let mut g = self.lock();
-        g.vdesk_table = table;
-        g.vdesk_map = map;
+        let (table_changed, map_changed, shares) = {
+            let mut g = self.lock();
+            let table_changed = g.vdesk_table != table;
+            let map_changed = g.vdesk_map != map;
+            if table_changed {
+                g.vdesk_table = table;
+            }
+            if map_changed {
+                g.vdesk_map = map;
+            }
+            let shares = if table_changed || map_changed {
+                g.live.values().cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (table_changed, map_changed, shares)
+        };
+        if shares.is_empty() {
+            return;
+        }
+        let mut nodes = Vec::with_capacity(2);
+        if table_changed {
+            nodes.push(DevNode::Vdesk);
+        }
+        if map_changed {
+            nodes.push(DevNode::VdeskMap);
+        }
+        for shared in shares {
+            shared.changed_nodes(&nodes);
+        }
     }
 
     fn vdesk_table(&self) -> Vec<u8> {
@@ -815,16 +1223,6 @@ fn encode_stat(stat: &Stat) -> Vec<u8> {
     buf
 }
 
-fn write_msg<W: Write>(to: &mut W, msg: &Msg) -> io::Result<()> {
-    let size = msg.encoded_size().ok_or_else(|| io::Error::other("9p encode size"))?;
-    let mut buf = vec![0u8; size];
-    let n = msg.encode_into(&mut buf).ok_or_else(|| io::Error::other("9p encode"))?;
-    write_message(to, &buf[..n])?;
-    to.flush()
-}
-
-type ReadReq = (Arc<WinDevShared>, u64, u16, usize);
-
 struct OpenFid {
     win_id: WinId,
     node: DevNode,
@@ -847,25 +1245,48 @@ fn wsys_entry(win_id: WinId) -> Stat {
 }
 
 fn spawn_read_worker<W: Write + Send + 'static>(
-    writer: &Arc<Mutex<W>>,
+    conn: &Arc<Conn<W>>,
     inflight: &Arc<Inflight>,
     win_id: WinId,
     fid: u32,
     node: DevNode,
+    initial_event: u64,
 ) -> io::Result<(Sender<ReadReq>, JoinHandle<()>)> {
     let (tx, rx) = channel::<ReadReq>();
-    let writer = Arc::clone(writer);
+    let conn = Arc::clone(conn);
     let inflight = Arc::clone(inflight);
     let handle = std::thread::Builder::new().name(format!("rio-dev-{win_id}-{fid}")).spawn(
         move || {
-            while let Ok((shared, serial, tag, count)) = rx.recv() {
-                let sent = if node == DevNode::Mouse {
-                    shared.serve_mouse_read(serial, fid, tag, count, &writer)
-                } else {
-                    shared.serve_cons_read(serial, tag, count, &writer)
+            let mut event_seen = initial_event;
+            while let Ok(req) = rx.recv() {
+                let sent = match node {
+                    DevNode::Mouse => {
+                        req.shared.serve_mouse_read(
+                            req.serial, req.fid, req.tag, req.count, &req.reply, &conn,
+                        )
+                    }
+                    DevNode::Cons => {
+                        req.shared.serve_cons_read(
+                            req.serial, req.fid, req.tag, req.count, &req.reply, &conn,
+                        )
+                    }
+                    _ => {
+                        let extended = match req.reply {
+                            ReadReply::Classic { extended } => extended,
+                            ReadReply::Stream { .. } => true,
+                        };
+                        req.shared.serve_event_read(
+                            req.serial,
+                            req.tag,
+                            req.count,
+                            &mut event_seen,
+                            extended,
+                            &conn,
+                        )
+                    }
                 };
-                inflight.finish(serial);
-                drop(shared);
+                inflight.finish(req.serial);
+                drop(req.shared);
                 if sent.is_err() {
                     break;
                 }
@@ -881,12 +1302,14 @@ fn close_fid(
     fid: u32,
     ofid: OpenFid,
     notify: &dyn Fn(WinDevNotice),
-) {
+) -> bool {
     inflight.cancel(&|f, _| f == fid);
-    let Some(shared) = windows.get(ofid.win_id) else { return };
+    let Some(shared) = windows.get(ofid.win_id) else { return false };
     shared.lock().readers.remove(&fid);
     if ofid.opened {
-        release_open(&shared, fid, ofid.node, notify);
+        release_open(&shared, fid, ofid.node, notify)
+    } else {
+        false
     }
 }
 
@@ -907,93 +1330,211 @@ where
     served
 }
 
-/// Serve every window in `windows` over one 9P2000 connection until EOF, each
-/// attached by its id, dispatching blocking `mouse`/`cons` reads on worker threads.
-pub fn serve_windows<R, W, F>(
-    mut reader: R,
-    writer: W,
+enum Action {
+    Reply(Msg, Exts),
+    NoReply,
+}
+
+struct DevServer<W: Write, F: Fn(WinDevNotice) + Send + Sync + 'static> {
     windows: WinDevRegistry,
-    notify: F,
-) -> io::Result<()>
-where
-    R: Read,
-    W: Write + Send + 'static,
-    F: Fn(WinDevNotice) + Send + Sync + 'static,
-{
-    let writer = Arc::new(Mutex::new(writer));
-    let notify = Arc::new(notify);
-    let inflight = Arc::new(Inflight::default());
-    let io_hdr = IO_HDR_SZ as u32;
-    let mut msize: u32 = 8192 + io_hdr;
-    let mut fids: BTreeMap<u32, OpenFid> = BTreeMap::new();
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    notify: Arc<F>,
+    inflight: Arc<Inflight>,
+    conn: Arc<Conn<W>>,
+    msize: u32,
+    extended: bool,
+    fids: BTreeMap<u32, OpenFid>,
+    workers: Vec<JoinHandle<()>>,
+    changes: Vec<(WinId, Vec<DevNode>)>,
+}
 
-    let send = |writer: &Arc<Mutex<W>>, msg: &Msg| -> io::Result<()> {
-        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-        write_msg(&mut *w, msg)
-    };
-    let deleted = |tag: u16| Msg::Rerror { tag, ename: EDELETED.as_bytes().to_vec() };
+impl<W: Write + Send + 'static, F: Fn(WinDevNotice) + Send + Sync + 'static> DevServer<W, F> {
+    fn io_hdr(&self) -> u32 {
+        if self.extended { EXT_IO_HDR_SZ as u32 } else { IO_HDR_SZ as u32 }
+    }
 
-    loop {
-        let raw = match read_message(&mut reader, msize as usize) {
-            Ok(Some(raw)) => raw,
-            Ok(None) => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        let Some((msg, _)) = Msg::decode(&raw) else {
-            break;
-        };
-        match msg {
-            Msg::Tversion { tag, msize: req, version } => {
-                msize = req.clamp(HEADER_LEN as u32 + 64, 65_536);
-                let reply_ver = if version.starts_with(b"9P2000") {
+    fn vol_exts(&self, node: DevNode, win_id: WinId, granted_mode: u8) -> Exts {
+        if node.leased() {
+            let generation = self.conn.ensure_lease(node.qid_path(win_id));
+            Exts {
+                qid_volatility: Some(QidVolatility::new(
+                    VolatilityClass::Leased,
+                    generation,
+                    granted_mode,
+                )),
+                ..Exts::default()
+            }
+        } else {
+            Exts {
+                qid_volatility: Some(QidVolatility::new(VolatilityClass::Volatile, 0, granted_mode)),
+                ..Exts::default()
+            }
+        }
+    }
+
+    fn mark_stream(&self, node: DevNode, exts: &mut Exts) {
+        if self.extended && node.streamable() {
+            exts.stream_prio = Some((STREAM_TIER_BULK << 30) | stream_ceiling(self.msize));
+        }
+    }
+
+    fn add_fid(&mut self, fid: u32, win_id: WinId, node: DevNode) {
+        if node.leased() {
+            self.conn.acquire_lease(node.qid_path(win_id));
+        }
+        self.fids.insert(fid, OpenFid::new(win_id, node));
+    }
+
+    fn remove_fid(&mut self, fid: u32) -> Option<OpenFid> {
+        let ofid = self.fids.remove(&fid)?;
+        if ofid.node.leased() {
+            self.conn.release_lease(ofid.node.qid_path(ofid.win_id));
+        }
+        Some(ofid)
+    }
+
+    fn defer_change(&mut self, win_id: WinId, node: DevNode) {
+        if let Some((last_win, nodes)) = self.changes.last_mut()
+            && *last_win == win_id
+        {
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
+            return;
+        }
+        self.changes.push((win_id, vec![node]));
+    }
+
+    fn flush_changes(&mut self) {
+        let changes = std::mem::take(&mut self.changes);
+        for (win_id, nodes) in changes {
+            if let Some(shared) = self.windows.get(win_id) {
+                shared.changed_nodes(&nodes);
+            }
+        }
+    }
+
+    fn clunk_current(&mut self) {
+        if let Some(ofid) = self.remove_fid(FID_CURRENT) {
+            let _ = close_fid(
+                &self.windows,
+                &self.inflight,
+                FID_CURRENT,
+                ofid,
+                &*self.notify,
+            );
+        }
+    }
+
+    fn reset_session(&mut self) {
+        for (fid, ofid) in std::mem::take(&mut self.fids) {
+            let _ = close_fid(&self.windows, &self.inflight, fid, ofid, &*self.notify);
+        }
+        self.conn.clear_session_state();
+        self.changes.clear();
+    }
+
+    fn run<R: Read>(&mut self, mut reader: R) -> io::Result<()> {
+        loop {
+            let raw = match read_message(&mut reader, self.msize as usize) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(()),
+            };
+            let classic = raw.len() >= 7 && raw[4] == Type::Tversion.number();
+            let (msg, request_exts) = if classic || !self.extended {
+                let Some((msg, _)) = Msg::decode(&raw) else { return Ok(()) };
+                (msg, Exts::default())
+            } else {
+                let Some((msg, frame)) = decode_ext_msg(&raw) else { return Ok(()) };
+                (msg, frame.exts)
+            };
+            if matches!(msg, Msg::RleaseAck { .. }) {
+                continue;
+            }
+            if let Msg::Tversion { tag, msize: req, version } = msg {
+                let extended = version == VERSION_EXTENDED;
+                let reply_version = if extended {
+                    VERSION_EXTENDED.to_vec()
+                } else if version.starts_with(b"9P") {
                     VERSION.to_vec()
                 } else {
                     b"unknown".to_vec()
                 };
-                for (fid, ofid) in std::mem::take(&mut fids) {
-                    close_fid(&windows, &inflight, fid, ofid, &*notify);
+                self.reset_session();
+                self.msize = req.clamp(HEADER_LEN as u32 + 64, 65_536);
+                let reply = Msg::Rversion { tag, msize: self.msize, version: reply_version };
+                self.conn.write_msg(&reply, &Exts::default(), false)?;
+                self.extended = extended;
+                self.conn.extended.store(extended, Ordering::Release);
+                continue;
+            }
+            if !msg.kind().is_request() {
+                let reply =
+                    Msg::Rerror { tag: 0, ename: b"9P protocol botch".to_vec() };
+                self.conn.write_msg(&reply, &Exts::default(), self.extended)?;
+                continue;
+            }
+            match self.dispatch(msg, &request_exts, false) {
+                Action::Reply(reply, exts) => {
+                    self.conn.write_msg(&reply, &exts, self.extended)?;
                 }
-                send(&writer, &Msg::Rversion { tag, msize, version: reply_ver })?;
+                Action::NoReply => {}
             }
-            Msg::Tauth { tag, .. } => {
-                send(&writer, &Msg::Rerror { tag, ename: b"no auth".to_vec() })?;
+            self.flush_changes();
+        }
+    }
+
+    fn dispatch(&mut self, msg: Msg, request_exts: &Exts, compound: bool) -> Action {
+        let tag = msg.tag();
+        match self.dispatch_inner(msg, request_exts, compound) {
+            Ok(action) => action,
+            Err(ename) => {
+                Action::Reply(Msg::Rerror { tag, ename: ename.into_bytes() }, Exts::default())
             }
-            Msg::Tattach { tag, fid, afid, aname, .. } => {
+        }
+    }
+
+    fn dispatch_inner(
+        &mut self,
+        msg: Msg,
+        request_exts: &Exts,
+        compound: bool,
+    ) -> Result<Action, String> {
+        let _ = request_exts;
+        let tag = msg.tag();
+        match msg {
+            Msg::Tversion { .. } => Err("bad fcall type".into()),
+            Msg::Tauth { .. } => Err("no auth".into()),
+            Msg::Tattach { fid, afid, aname, .. } => {
                 if afid != NOFID {
-                    send(&writer, &Msg::Rerror { tag, ename: b"no auth".to_vec() })?;
-                    continue;
+                    return Err("no auth".into());
                 }
-                if fids.contains_key(&fid) {
-                    send(&writer, &Msg::Rerror { tag, ename: b"duplicate fid".to_vec() })?;
-                    continue;
+                if self.fids.contains_key(&fid) {
+                    return Err("duplicate fid".into());
                 }
-                let Some(win_id) = windows.attach_id(&aname) else {
-                    send(&writer, &Msg::Rerror { tag, ename: EUNKID.to_vec() })?;
-                    continue;
+                let Some(win_id) = self.windows.attach_id(&aname) else {
+                    return Err(String::from_utf8_lossy(EUNKID).into_owned());
                 };
-                fids.insert(fid, OpenFid::new(win_id, DevNode::Root));
-                send(&writer, &Msg::Rattach { tag, qid: DevNode::Root.qid(win_id) })?;
+                self.add_fid(fid, win_id, DevNode::Root);
+                let exts = self.vol_exts(DevNode::Root, win_id, 0);
+                Ok(Action::Reply(Msg::Rattach { tag, qid: DevNode::Root.qid(win_id) }, exts))
             }
-            Msg::Tflush { tag, oldtag } => {
-                inflight.cancel(&|_, t| t == oldtag);
-                send(&writer, &Msg::Rflush { tag })?;
+            Msg::Tflush { oldtag, .. } => {
+                self.inflight.cancel(&|_, t| t == oldtag);
+                Ok(Action::Reply(Msg::Rflush { tag }, Exts::default()))
             }
-            Msg::Twalk { tag, fid, newfid, wname } => {
+            Msg::Twalk { fid, newfid, wname, .. } => {
                 let Some((win_id, base_node, base_open)) =
-                    fids.get(&fid).map(|f| (f.win_id, f.node, f.opened))
+                    self.fids.get(&fid).map(|f| (f.win_id, f.node, f.opened))
                 else {
-                    send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
-                    continue;
+                    return Err("unknown fid".into());
                 };
                 if base_open {
-                    send(&writer, &Msg::Rerror { tag, ename: b"walk of open fid".to_vec() })?;
-                    continue;
+                    return Err("walk of open fid".into());
                 }
-                if newfid != fid && fids.contains_key(&newfid) {
-                    send(&writer, &Msg::Rerror { tag, ename: b"duplicate fid".to_vec() })?;
-                    continue;
+                if newfid != fid && self.fids.contains_key(&newfid) {
+                    return Err("duplicate fid".into());
                 }
                 let mut cur = base_node;
                 let mut cur_win = win_id;
@@ -1004,13 +1545,16 @@ where
                     let next = match (&*s, cur) {
                         (".", DevNode::Wsys) => Some((cur_win, DevNode::Wsys)),
                         (".", _) | ("..", _) => Some((cur_win, DevNode::Root)),
-                        (name, DevNode::Root) => DevNode::from_name(name).map(|n| (cur_win, n)),
+                        (name, DevNode::Root) => {
+                            DevNode::from_name(name).map(|n| (cur_win, n))
+                        }
                         ("vdesk", DevNode::Wsys) => Some((cur_win, DevNode::Vdesk)),
                         ("vdeskmap", DevNode::Wsys) => Some((cur_win, DevNode::VdeskMap)),
+                        ("vdeskevent", DevNode::Wsys) => Some((cur_win, DevNode::VdeskEvent)),
                         (name, DevNode::Wsys) => name
                             .parse::<WinId>()
                             .ok()
-                            .filter(|id| windows.get(*id).is_some())
+                            .filter(|id| self.windows.get(*id).is_some())
                             .map(|id| (id, DevNode::Root)),
                         _ => None,
                     };
@@ -1024,159 +1568,207 @@ where
                     }
                 }
                 if failed && wqid.is_empty() {
-                    send(&writer, &Msg::Rerror { tag, ename: b"file does not exist".to_vec() })?;
-                    continue;
+                    return Err("file does not exist".into());
                 }
-                if !failed {
-                    fids.insert(newfid, OpenFid::new(cur_win, cur));
-                }
-                send(&writer, &Msg::Rwalk { tag, wqid })?;
-            }
-            Msg::Topen { tag, fid, mode } => {
-                let Some(ofid) = fids.get_mut(&fid) else {
-                    send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
-                    continue;
+                let exts = if !failed {
+                    if newfid == fid {
+                        let _ = self.remove_fid(fid);
+                    }
+                    self.add_fid(newfid, cur_win, cur);
+                    self.vol_exts(cur, cur_win, 0)
+                } else {
+                    Exts::default()
                 };
-                let Some(shared) = windows.get(ofid.win_id) else {
-                    send(&writer, &deleted(tag))?;
-                    continue;
+                Ok(Action::Reply(Msg::Rwalk { tag, wqid }, exts))
+            }
+            Msg::Topen { fid, mode, .. } => {
+                let Some((win_id, node, opened)) =
+                    self.fids.get(&fid).map(|f| (f.win_id, f.node, f.opened))
+                else {
+                    return Err("unknown fid".into());
+                };
+                let Some(shared) = self.windows.get(win_id) else {
+                    return Err(EDELETED.into());
                 };
                 let access = mode & 3;
-                if ofid.node.read_only() && access != 0 {
-                    send(&writer, &Msg::Rerror { tag, ename: b"permission denied".to_vec() })?;
-                    continue;
+                if node.read_only() && access != 0 {
+                    return Err("permission denied".into());
                 }
-                if ofid.node == DevNode::Screen && !ofid.opened {
-                    let Some(image) = windows.screen() else {
-                        send(&writer, &Msg::Rerror { tag, ename: b"no top-level screen".to_vec() })?;
-                        continue;
+                if node == DevNode::Screen && !opened {
+                    let Some(image) = self.windows.screen() else {
+                        return Err("no top-level screen".into());
                     };
-                    ofid.screen = Some(Arc::new(image));
+                    if let Some(ofid) = self.fids.get_mut(&fid) {
+                        ofid.screen = Some(Arc::new(image));
+                    }
                 }
-                if !ofid.opened {
-                    if matches!(ofid.node, DevNode::Mouse | DevNode::Cons) {
-                        let Ok((tx, handle)) =
-                            spawn_read_worker(&writer, &inflight, ofid.win_id, fid, ofid.node)
-                        else {
-                            send(&writer, &Msg::Rerror { tag, ename: b"no reader".to_vec() })?;
-                            continue;
+                if !opened {
+                    if matches!(node, DevNode::Mouse | DevNode::Cons | DevNode::VdeskEvent) {
+                        let initial_event = shared.current_event();
+                        let Ok((tx, handle)) = spawn_read_worker(
+                            &self.conn,
+                            &self.inflight,
+                            win_id,
+                            fid,
+                            node,
+                            initial_event,
+                        ) else {
+                            return Err("no reader".into());
                         };
                         shared.add_reader(fid, tx);
-                        workers.retain(|h| !h.is_finished());
-                        workers.push(handle);
+                        self.workers.retain(|h| !h.is_finished());
+                        self.workers.push(handle);
                     }
-                    match ofid.node {
+                    match node {
                         DevNode::Mouse => {
                             for n in shared.open_mouse() {
-                                notify(n);
+                                (self.notify)(n);
                             }
+                            self.defer_change(win_id, DevNode::Wctl);
                         }
                         DevNode::ConsCtl => shared.lock().consctl_opens += 1,
                         _ => {}
                     }
-                    ofid.opened = true;
+                    if let Some(ofid) = self.fids.get_mut(&fid) {
+                        ofid.opened = true;
+                    }
                 }
-                let qid = ofid.node.qid(ofid.win_id);
-                send(&writer, &Msg::Ropen { tag, qid, iounit: msize.saturating_sub(io_hdr) })?;
+                let granted = match mode & 3 {
+                    0 => 1,
+                    1 | 2 => 2,
+                    _ => 0,
+                };
+                let mut exts = self.vol_exts(node, win_id, granted);
+                self.mark_stream(node, &mut exts);
+                Ok(Action::Reply(
+                    Msg::Ropen {
+                        tag,
+                        qid: node.qid(win_id),
+                        iounit: self.msize.saturating_sub(self.io_hdr()),
+                    },
+                    exts,
+                ))
             }
-            Msg::Tread { tag, fid, offset, count } => {
-                let Some(ofid) = fids.get(&fid) else {
-                    send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
-                    continue;
+            Msg::Tread { fid, offset, count, .. } => {
+                let Some((win_id, node, opened)) =
+                    self.fids.get(&fid).map(|f| (f.win_id, f.node, f.opened))
+                else {
+                    return Err("unknown fid".into());
                 };
-                let Some(shared) = windows.get(ofid.win_id) else {
-                    send(&writer, &deleted(tag))?;
-                    continue;
+                let Some(shared) = self.windows.get(win_id) else {
+                    return Err(EDELETED.into());
                 };
-                let max_count = (count.min(msize.saturating_sub(io_hdr))) as usize;
-                match ofid.node {
+                let max_count =
+                    (count.min(self.msize.saturating_sub(self.io_hdr()))) as usize;
+                match node {
                     DevNode::Root => {
                         let mut dir_bytes = Vec::new();
                         for child in DevNode::CHILDREN {
                             dir_bytes.extend_from_slice(&encode_stat(&shared.stat_for(child)));
                         }
                         let data = slice_at(&dir_bytes, offset, max_count);
-                        send(&writer, &Msg::Rread { tag, data })?;
+                        Ok(Action::Reply(Msg::Rread { tag, data }, Exts::default()))
                     }
                     DevNode::Wsys => {
                         let mut dir_bytes = Vec::new();
-                        let vdesk = windows.vdesk_table();
+                        let vdesk = self.windows.vdesk_table();
                         if !vdesk.is_empty() {
                             dir_bytes.extend_from_slice(&encode_stat(&node_stat(
                                 0,
                                 DevNode::Vdesk,
                                 vdesk.len() as i64,
                             )));
-                            let vmap = windows.vdesk_map();
+                            let vmap = self.windows.vdesk_map();
                             dir_bytes.extend_from_slice(&encode_stat(&node_stat(
                                 0,
                                 DevNode::VdeskMap,
                                 vmap.len() as i64,
                             )));
+                            dir_bytes.extend_from_slice(&encode_stat(&node_stat(
+                                0,
+                                DevNode::VdeskEvent,
+                                0,
+                            )));
                         }
-                        for id in windows.ids() {
+                        for id in self.windows.ids() {
                             dir_bytes.extend_from_slice(&encode_stat(&wsys_entry(id)));
                         }
                         let data = slice_at(&dir_bytes, offset, max_count);
-                        send(&writer, &Msg::Rread { tag, data })?;
+                        Ok(Action::Reply(Msg::Rread { tag, data }, Exts::default()))
                     }
                     DevNode::Vdesk => {
-                        let bytes = windows.vdesk_table();
+                        let bytes = self.windows.vdesk_table();
                         let data = slice_at(&bytes, offset, max_count);
-                        send(&writer, &Msg::Rread { tag, data })?;
+                        Ok(Action::Reply(Msg::Rread { tag, data }, Exts::default()))
                     }
                     DevNode::VdeskMap => {
-                        let bytes = windows.vdesk_map();
+                        let bytes = self.windows.vdesk_map();
                         let data = slice_at(&bytes, offset, max_count);
-                        send(&writer, &Msg::Rread { tag, data })?;
+                        Ok(Action::Reply(Msg::Rread { tag, data }, Exts::default()))
                     }
-                    DevNode::Cursor => {
-                        let ename = b"cursor read not implemented".to_vec();
-                        send(&writer, &Msg::Rerror { tag, ename })?;
-                    }
+                    DevNode::Cursor => Err("cursor read not implemented".into()),
                     DevNode::Screen => {
-                        let data = match &ofid.screen {
+                        let data = match self.fids.get(&fid).and_then(|f| f.screen.as_ref()) {
                             Some(image) => slice_at(image, offset, max_count),
                             None => Vec::new(),
                         };
-                        send(&writer, &Msg::Rread { tag, data })?;
+                        Ok(Action::Reply(Msg::Rread { tag, data }, Exts::default()))
                     }
-                    node @ (DevNode::Mouse | DevNode::Cons) => {
-                        let Some(tx) = shared.reader(fid).filter(|_| ofid.opened) else {
-                            send(&writer, &Msg::Rerror { tag, ename: b"fid not open".to_vec() })?;
-                            continue;
+                    node @ (DevNode::Mouse | DevNode::Cons | DevNode::VdeskEvent) => {
+                        if compound {
+                            return Err("blocking read in compound".into());
+                        }
+                        let Some(tx) = shared.reader(fid).filter(|_| opened) else {
+                            return Err("fid not open".into());
                         };
                         if node == DevNode::Mouse && max_count == 0 {
-                            send(&writer, &Msg::Rread { tag, data: Vec::new() })?;
-                            continue;
+                            return Ok(Action::Reply(
+                                Msg::Rread { tag, data: Vec::new() },
+                                Exts::default(),
+                            ));
                         }
-                        let serial = inflight.start(&shared, fid, tag);
-                        if tx.send((shared, serial, tag, max_count)).is_err() {
-                            inflight.finish(serial);
+                        if node == DevNode::VdeskEvent && max_count == 0 {
+                            return Ok(Action::Reply(
+                                Msg::Rread { tag, data: Vec::new() },
+                                Exts::default(),
+                            ));
                         }
+                        let serial = self.inflight.start(&shared, fid, tag);
+                        let req = ReadReq {
+                            shared: Arc::clone(&shared),
+                            serial,
+                            fid,
+                            tag,
+                            count: max_count,
+                            reply: ReadReply::Classic { extended: self.extended },
+                        };
+                        if tx.send(req).is_err() {
+                            self.inflight.finish(serial);
+                            return Ok(Action::NoReply);
+                        }
+                        Ok(Action::NoReply)
                     }
                     other => {
                         let bytes = shared.snapshot_bytes(other);
                         let data = slice_at(&bytes, offset, max_count);
-                        send(&writer, &Msg::Rread { tag, data })?;
+                        Ok(Action::Reply(Msg::Rread { tag, data }, Exts::default()))
                     }
                 }
             }
-            Msg::Twrite { tag, fid, data, .. } => {
-                let Some((win_id, node)) = fids.get(&fid).map(|f| (f.win_id, f.node)) else {
-                    send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
-                    continue;
+            Msg::Twrite { fid, data, .. } => {
+                let Some((win_id, node)) =
+                    self.fids.get(&fid).map(|f| (f.win_id, f.node))
+                else {
+                    return Err("unknown fid".into());
                 };
-                let Some(shared) = windows.get(win_id) else {
-                    send(&writer, &deleted(tag))?;
-                    continue;
+                let Some(shared) = self.windows.get(win_id) else {
+                    return Err(EDELETED.into());
                 };
                 let count = data.len() as u32;
                 match node {
                     DevNode::Cons => {
                         let text = String::from_utf8_lossy(&data).into_owned();
-                        notify(WinDevNotice::ConsWrite { win_id, text });
-                        send(&writer, &Msg::Rwrite { tag, count })?;
+                        (self.notify)(WinDevNotice::ConsWrite { win_id, text });
                     }
                     DevNode::ConsCtl => {
                         let text = String::from_utf8_lossy(&data);
@@ -1194,93 +1786,425 @@ where
                             if was != now { Some(now) } else { None }
                         };
                         if let Some(active) = changed {
-                            notify(WinDevNotice::GuiChanged { win_id, active });
+                            (self.notify)(WinDevNotice::GuiChanged { win_id, active });
+                            self.defer_change(win_id, DevNode::Wctl);
                         }
-                        send(&writer, &Msg::Rwrite { tag, count })?;
                     }
                     DevNode::Wctl => {
                         let command = String::from_utf8_lossy(&data).trim().to_owned();
                         if !command.is_empty() {
-                            notify(WinDevNotice::Wctl { win_id, command });
+                            (self.notify)(WinDevNotice::Wctl { win_id, command });
                         }
-                        send(&writer, &Msg::Rwrite { tag, count })?;
+                        self.defer_change(win_id, DevNode::Wctl);
                     }
                     DevNode::Vdesk => {
                         let command = String::from_utf8_lossy(&data).trim().to_owned();
                         if !command.is_empty() {
-                            notify(WinDevNotice::Vdesk { command });
+                            (self.notify)(WinDevNotice::Vdesk { command });
                         }
-                        send(&writer, &Msg::Rwrite { tag, count })?;
+                        self.defer_change(win_id, DevNode::Vdesk);
+                        self.defer_change(win_id, DevNode::VdeskMap);
                     }
                     DevNode::Label => {
                         let label = String::from_utf8_lossy(&data).trim().to_owned();
-                        {
-                            shared.lock().label = label.clone();
-                        }
-                        notify(WinDevNotice::Label { win_id, label });
-                        send(&writer, &Msg::Rwrite { tag, count })?;
+                        shared.lock().label = label.clone();
+                        (self.notify)(WinDevNotice::Label { win_id, label });
+                        self.defer_change(win_id, DevNode::Label);
                     }
                     DevNode::Snarf => {
                         *shared.snarf.lock().unwrap_or_else(|e| e.into_inner()) = data;
-                        send(&writer, &Msg::Rwrite { tag, count })?;
                     }
                     DevNode::Wdir => {
                         let mut g = shared.lock();
                         if let Some(dir) = apply_wdir(&g.dir, &data) {
                             g.dir = dir;
                         }
-                        drop(g);
-                        send(&writer, &Msg::Rwrite { tag, count })?;
                     }
                     DevNode::Cursor => {
                         let cursor = WinCursor::parse(&data);
                         shared.lock().cursor = cursor;
-                        notify(WinDevNotice::Cursor { win_id, cursor });
-                        send(&writer, &Msg::Rwrite { tag, count })?;
+                        (self.notify)(WinDevNotice::Cursor { win_id, cursor });
                     }
-                    _ => {
-                        send(&writer, &Msg::Rerror { tag, ename: b"permission denied".to_vec() })?;
+                    _ => return Err("permission denied".into()),
+                }
+                Ok(Action::Reply(Msg::Rwrite { tag, count }, Exts::default()))
+            }
+            Msg::Tclunk { fid, .. } => {
+                match self.remove_fid(fid) {
+                    Some(ofid) => {
+                        let win_id = ofid.win_id;
+                        if close_fid(&self.windows, &self.inflight, fid, ofid, &*self.notify) {
+                            self.defer_change(win_id, DevNode::Wctl);
+                        }
                     }
+                    None => self.inflight.cancel(&|f, _| f == fid),
                 }
+                Ok(Action::Reply(Msg::Rclunk { tag }, Exts::default()))
             }
-            Msg::Tclunk { tag, fid } => {
-                match fids.remove(&fid) {
-                    Some(ofid) => close_fid(&windows, &inflight, fid, ofid, &*notify),
-                    None => inflight.cancel(&|f, _| f == fid),
-                }
-                send(&writer, &Msg::Rclunk { tag })?;
-            }
-            Msg::Tstat { tag, fid } => {
-                let Some((win_id, node)) = fids.get(&fid).map(|f| (f.win_id, f.node)) else {
-                    send(&writer, &Msg::Rerror { tag, ename: b"unknown fid".to_vec() })?;
-                    continue;
+            Msg::Tstat { fid, .. } => {
+                let Some((win_id, node)) =
+                    self.fids.get(&fid).map(|f| (f.win_id, f.node))
+                else {
+                    return Err("unknown fid".into());
                 };
-                let stat = match windows.get(win_id) {
+                let stat = match self.windows.get(win_id) {
                     Some(shared) => shared.stat_for(node),
                     None => node_stat(win_id, node, 0),
                 };
-                send(&writer, &Msg::Rstat { tag, stat: encode_stat(&stat) })?;
+                Ok(Action::Reply(
+                    Msg::Rstat { tag, stat: encode_stat(&stat) },
+                    Exts::default(),
+                ))
             }
-            Msg::Tcreate { tag, .. } | Msg::Tremove { tag, .. } | Msg::Twstat { tag, .. } => {
-                send(&writer, &Msg::Rerror { tag, ename: b"permission denied".to_vec() })?;
+            Msg::Tcreate { .. } | Msg::Tremove { .. } | Msg::Twstat { .. } => {
+                Err("permission denied".into())
             }
-            _ => {
-                send(&writer, &Msg::Rerror { tag: 0, ename: b"9P protocol botch".to_vec() })?;
+            Msg::Tcompound { num_ops, op_stream, .. } => {
+                if !self.extended {
+                    return Err("bad fcall type".into());
+                }
+                let (num_completed, status, result_stream) =
+                    self.handle_compound(num_ops, &op_stream);
+                Ok(Action::Reply(
+                    Msg::Rcompound { tag, num_completed, status, result_stream },
+                    Exts::default(),
+                ))
             }
+            Msg::Tstream { fid_handle, stream_id, offset, count, flags, data, .. } => {
+                if !self.extended {
+                    return Err("bad fcall type".into());
+                }
+                self.handle_stream(
+                    tag, fid_handle, stream_id, offset, count, flags, data, compound,
+                )
+            }
+            _ => Err("bad fcall type".into()),
         }
     }
 
-    for (fid, ofid) in std::mem::take(&mut fids) {
-        close_fid(&windows, &inflight, fid, ofid, &*notify);
+    fn handle_stream(
+        &mut self,
+        tag: u16,
+        fid_handle: [u8; 8],
+        stream_id: u32,
+        offset: u64,
+        count: u32,
+        flags: u16,
+        data: Vec<u8>,
+        compound: bool,
+    ) -> Result<Action, String> {
+        let handle = u64::from_le_bytes(fid_handle);
+        let fid = u32::try_from(handle).map_err(|_| "bad stream handle".to_string())?;
+        let Some((win_id, node, opened)) =
+            self.fids.get(&fid).map(|f| (f.win_id, f.node, f.opened))
+        else {
+            return Err("unknown fid".into());
+        };
+        if !node.streamable() {
+            return Err("not a stream file".into());
+        }
+        let open_bits = flags & (STREAM_OPEN_READ | STREAM_OPEN_WRITE);
+        if open_bits != 0 && flags & (STREAM_DATA | STREAM_CREDIT) == 0 {
+            if !opened {
+                return Err("fid not open".into());
+            }
+            if node == DevNode::Mouse && open_bits & STREAM_OPEN_WRITE != 0 {
+                return Err("permission denied".into());
+            }
+            let ceiling = stream_ceiling(self.msize);
+            let runtime = StreamRt {
+                fid,
+                win_id,
+                node,
+                readable: open_bits & STREAM_OPEN_READ != 0,
+                writable: open_bits & STREAM_OPEN_WRITE != 0,
+                ceiling,
+                credit: ceiling,
+                committed: offset,
+            };
+            self.conn
+                .streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stream_id, runtime);
+            return Ok(Action::Reply(
+                Msg::Rstream { tag, stream_id, chunk_seq: offset, data: Vec::new() },
+                stream_exts(ceiling),
+            ));
+        }
+        let Some(mut runtime) = self
+            .conn
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&stream_id)
+            .copied()
+        else {
+            return Err("stream is not open".into());
+        };
+        if runtime.fid != fid || runtime.win_id != win_id || runtime.node != node {
+            return Err("stream file mismatch".into());
+        }
+        if flags & STREAM_CREDIT != 0 {
+            let credit = if count == 0 {
+                runtime.ceiling
+            } else {
+                count.min(runtime.ceiling)
+            };
+            runtime.credit = credit;
+            self.conn
+                .streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stream_id, runtime);
+            return Ok(Action::Reply(
+                Msg::Rstream {
+                    tag,
+                    stream_id,
+                    chunk_seq: runtime.committed,
+                    data: Vec::new(),
+                },
+                stream_exts(credit),
+            ));
+        }
+        if flags & STREAM_FIN != 0 {
+            self.conn
+                .streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&stream_id);
+            return Ok(Action::Reply(
+                Msg::Rstream {
+                    tag,
+                    stream_id,
+                    chunk_seq: runtime.committed,
+                    data: Vec::new(),
+                },
+                stream_exts(0),
+            ));
+        }
+        if flags & STREAM_DATA == 0 {
+            return Err("stream flag has no data".into());
+        }
+        if count > runtime.credit {
+            return Err("stream credit exceeded".into());
+        }
+        if offset.checked_add(u64::from(count)).is_none() {
+            return Err("stream offset overflow".into());
+        }
+        if !data.is_empty() {
+            if !runtime.writable {
+                return Err("stream is not open for writing".into());
+            }
+            if offset != runtime.committed {
+                return Err("stream write cursor mismatch".into());
+            }
+            if data.len() != count as usize {
+                return Err("stream write count does not match the payload".into());
+            }
+            let Some(shared) = self.windows.get(win_id) else {
+                return Err(EDELETED.into());
+            };
+            let accepted = match node {
+                DevNode::Cons => {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    (self.notify)(WinDevNotice::ConsWrite { win_id, text });
+                    data.len() as u32
+                }
+                _ => return Err("permission denied".into()),
+            };
+            let (committed, credit) = self
+                .conn
+                .stream_write_done(stream_id, fid, accepted)
+                .unwrap_or((runtime.committed.saturating_add(u64::from(accepted)), 0));
+            let _ = shared;
+            return Ok(Action::Reply(
+                Msg::Rstream { tag, stream_id, chunk_seq: committed, data: Vec::new() },
+                stream_exts(credit),
+            ));
+        }
+        if !runtime.readable {
+            return Err("stream is not open for reading".into());
+        }
+        if count == 0 {
+            return Ok(Action::Reply(
+                Msg::Rstream {
+                    tag,
+                    stream_id,
+                    chunk_seq: runtime.committed,
+                    data: Vec::new(),
+                },
+                stream_exts(runtime.credit),
+            ));
+        }
+        if compound {
+            return Err("blocking stream read in compound".into());
+        }
+        let Some(shared) = self.windows.get(win_id) else {
+            return Err(EDELETED.into());
+        };
+        let Some(tx) = shared.reader(fid).filter(|_| opened) else {
+            return Err("fid not open".into());
+        };
+        let want = count.min(stream_ceiling(self.msize));
+        let serial = self.inflight.start(&shared, fid, tag);
+        let req = ReadReq {
+            shared: Arc::clone(&shared),
+            serial,
+            fid,
+            tag,
+            count: want as usize,
+            reply: ReadReply::Stream { stream_id, offset },
+        };
+        if tx.send(req).is_err() {
+            self.inflight.finish(serial);
+            return Err("no reader".into());
+        }
+        Ok(Action::NoReply)
     }
-    for h in workers {
-        let _ = h.join();
+
+    fn handle_compound(&mut self, num_ops: u16, op_stream: &[u8]) -> (u16, u16, Vec<u8>) {
+        if num_ops as usize > MAX_COMPOUND_OPS {
+            return (0, COMPOUND_EINVAL, Vec::new());
+        }
+        let mut ops = Vec::new();
+        let mut rest = op_stream;
+        while !rest.is_empty() {
+            if rest.len() < 7 {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            if size < 7 || size > rest.len() {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            let Some((message, took)) = Msg::decode(&rest[..size]) else {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            };
+            if took != size || !message.kind().is_request() {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            ops.push(message);
+            rest = &rest[size..];
+        }
+        if ops.len() != num_ops as usize {
+            return (0, COMPOUND_EINVAL, Vec::new());
+        }
+        let mut seen_mutator = false;
+        let mut trailing = false;
+        for message in &ops {
+            let is_prefix = matches!(message, Msg::Twalk { .. } | Msg::Tstat { .. });
+            let is_mutator = matches!(
+                message,
+                Msg::Topen { .. }
+                    | Msg::Tcreate { .. }
+                    | Msg::Twrite { .. }
+                    | Msg::Tremove { .. }
+                    | Msg::Twstat { .. }
+            );
+            let is_trailing = matches!(
+                message,
+                Msg::Tread { fid, .. } | Msg::Tclunk { fid, .. } if *fid == FID_CURRENT
+            );
+            if !is_prefix && !is_mutator && !is_trailing {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            if is_trailing {
+                trailing = true;
+                continue;
+            }
+            if trailing {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            if is_mutator {
+                if seen_mutator {
+                    return (0, COMPOUND_EINVAL, Vec::new());
+                }
+                seen_mutator = true;
+            } else if seen_mutator {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+        }
+        self.clunk_current();
+        let mut results = Vec::new();
+        let mut completed = 0u16;
+        for message in ops {
+            match self.dispatch(message, &Exts::default(), true) {
+                Action::Reply(reply, _) => {
+                    if let Msg::Rerror { ref ename, .. } = reply {
+                        let status = match ename.as_slice() {
+                            b"file does not exist"
+                            | b"file not found"
+                            | b"unknown fid"
+                            | b"no such file"
+                            | b"bad fid" => COMPOUND_ENOENT,
+                            _ => COMPOUND_EIO,
+                        };
+                        self.clunk_current();
+                        return (completed, status, results);
+                    }
+                    let Some(frame) = reply.to_vec() else {
+                        self.clunk_current();
+                        return (completed, COMPOUND_EIO, results);
+                    };
+                    results.extend_from_slice(&frame);
+                    completed += 1;
+                }
+                Action::NoReply => {
+                    self.clunk_current();
+                    return (completed, COMPOUND_EIO, results);
+                }
+            }
+        }
+        (completed, COMPOUND_OK, results)
     }
-    Ok(())
 }
 
-fn release_open(shared: &WinDevShared, fid: u32, node: DevNode, notify: &dyn Fn(WinDevNotice)) {
+/// Serve every window in `windows` over one 9P2000 connection until EOF, each
+/// attached by its id, dispatching blocking `mouse`/`cons` reads on worker threads.
+pub fn serve_windows<R, W, F>(
+    reader: R,
+    writer: W,
+    windows: WinDevRegistry,
+    notify: F,
+) -> io::Result<()>
+where
+    R: Read,
+    W: Write + Send + 'static,
+    F: Fn(WinDevNotice) + Send + Sync + 'static,
+{
+    let notify = Arc::new(notify);
+    let inflight = Arc::new(Inflight::default());
+    let conn = Arc::new(Conn::new(writer));
+    let sink: Arc<dyn LeaseSink> = conn.clone();
+    windows.hub.register(Arc::downgrade(&sink));
+    drop(sink);
+    let mut server = DevServer {
+        windows,
+        notify,
+        inflight,
+        conn: Arc::clone(&conn),
+        msize: 8192 + IO_HDR_SZ as u32,
+        extended: false,
+        fids: BTreeMap::new(),
+        workers: Vec::new(),
+        changes: Vec::new(),
+    };
+    let outcome = server.run(reader);
+    server.reset_session();
+    for h in server.workers.drain(..) {
+        let _ = h.join();
+    }
+    outcome
+}
+
+fn release_open(
+    shared: &WinDevShared,
+    fid: u32,
+    node: DevNode,
+    notify: &dyn Fn(WinDevNotice),
+) -> bool {
     let mut notices = Vec::new();
+    let mut lifecycle_changed = false;
     {
         let mut g = shared.lock();
         let win_id = g.win_id;
@@ -1290,6 +2214,7 @@ fn release_open(shared: &WinDevShared, fid: u32, node: DevNode, notify: &dyn Fn(
             DevNode::Mouse => {
                 g.mouse.close_reader(u64::from(fid));
                 g.mouse_opens = g.mouse_opens.saturating_sub(1);
+                lifecycle_changed = true;
                 if g.mouse_opens == 0 {
                     g.mouse.clear();
                     mouse_closed = true;
@@ -1301,6 +2226,7 @@ fn release_open(shared: &WinDevShared, fid: u32, node: DevNode, notify: &dyn Fn(
                 if g.consctl_opens == 0 {
                     g.cons_raw = false;
                 }
+                lifecycle_changed = true;
             }
             _ => {}
         }
@@ -1318,6 +2244,7 @@ fn release_open(shared: &WinDevShared, fid: u32, node: DevNode, notify: &dyn Fn(
     for n in notices {
         notify(n);
     }
+    lifecycle_changed
 }
 
 fn slice_at(bytes: &[u8], offset: i64, count: usize) -> Vec<u8> {
@@ -1359,7 +2286,7 @@ mod tests {
         });
 
         let mut rpc = |msg: Msg| -> Msg {
-            write_msg(&mut c_write, &msg).unwrap();
+            write_frame(&mut c_write, &msg, &Exts::default(), false).unwrap();
             let raw = read_message(&mut c_read, 16384).unwrap().unwrap();
             Msg::decode(&raw).unwrap().0
         };

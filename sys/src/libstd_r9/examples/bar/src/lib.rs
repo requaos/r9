@@ -16,6 +16,41 @@ pub const DEFAULT_BAR_HEIGHT: i32 = 56;
 pub const PAD: i32 = 4;
 pub const TILE_GAP: i32 = 6;
 
+/// Adaptive fallback poll cadence (used only when the desktop event file is
+/// unavailable): poll quickly after activity, then back off while idle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PollPolicy {
+    pub fast_ms: u64,
+    pub max_ms: u64,
+    current_ms: u64,
+}
+
+impl PollPolicy {
+    pub fn new(fast_ms: u64, max_ms: u64) -> Self {
+        let fast_ms = fast_ms.max(1);
+        let max_ms = max_ms.max(fast_ms);
+        Self { fast_ms, max_ms, current_ms: fast_ms }
+    }
+
+    pub fn interval_ms(&self) -> u64 {
+        self.current_ms
+    }
+
+    pub fn changed(&mut self) {
+        self.current_ms = self.fast_ms;
+    }
+
+    pub fn idle(&mut self) {
+        self.current_ms = self.current_ms.saturating_mul(2).min(self.max_ms);
+    }
+}
+
+impl Default for PollPolicy {
+    fn default() -> Self {
+        Self::new(250, 2_000)
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Placement {
     Tl,

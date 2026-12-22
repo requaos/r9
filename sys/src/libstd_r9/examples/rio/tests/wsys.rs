@@ -3,7 +3,10 @@
 
 use std::io::{self, Read, Write};
 
-use r9_9p::{Msg, NOFID, Stat, serve};
+use r9_9p::{
+    COMPOUND_OK, Exts, FID_CURRENT, Msg, NOFID, Stat, VERSION_EXTENDED, decode_ext_msg,
+    encode_ext_msg, serve,
+};
 use r9_draw::geom::Rectangle;
 use r9_draw::input::{MouseEvent, parse_mouse_packet};
 use rio::wsys::{CaptureTransport, Compositor};
@@ -53,6 +56,29 @@ fn talk(fs: &mut WsysFs, requests: &[Msg]) -> Vec<Msg> {
         let (reply, took) = Msg::decode(rest).expect("a whole reply");
         replies.push(reply);
         rest = &rest[took..];
+    }
+    replies
+}
+
+fn talk_ext(fs: &mut WsysFs, requests: &[Msg]) -> Vec<(Msg, Exts)> {
+    let mut inbox = Msg::Tversion { tag: 0xffff, msize: 8216, version: VERSION_EXTENDED.to_vec() }
+        .to_vec()
+        .unwrap();
+    for request in requests {
+        inbox.extend_from_slice(&encode_ext_msg(request, &Exts::default()).unwrap());
+    }
+    let mut conn = Duplex { inbox, ..Duplex::default() };
+    serve(&mut conn, fs).expect("the extended conversation ends cleanly");
+    let mut replies = Vec::new();
+    let mut rest = conn.outbox.as_slice();
+    let (version, took) = Msg::decode(rest).expect("classic Rversion");
+    assert!(matches!(version, Msg::Rversion { .. }));
+    rest = &rest[took..];
+    while !rest.is_empty() {
+        let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let (reply, frame) = decode_ext_msg(&rest[..size]).expect("extended reply");
+        replies.push((reply, frame.exts));
+        rest = &rest[size..];
     }
     replies
 }
@@ -434,6 +460,65 @@ fn the_compositor_draws_visible_windows_and_external_surfaces() {
     // Damage is cleared and a second pass draws the window without damage.
     let second = compositor.compose(&mut fs.wm).unwrap();
     assert_eq!(second.damaged, 0);
+}
+
+#[test]
+fn extended_dialect_reports_volatility_and_serves_vdesk_compound() {
+    let mut fs = WsysFs::new(800, 600);
+    let mut ops = Vec::new();
+    for msg in [
+        Msg::Twalk {
+            tag: 10,
+            fid: 0,
+            newfid: FID_CURRENT,
+            wname: vec![b"vdesk".to_vec()],
+        },
+        Msg::Topen { tag: 11, fid: FID_CURRENT, mode: r9_9p::OREAD },
+        Msg::Tread { tag: 12, fid: FID_CURRENT, offset: 0, count: 512 },
+        Msg::Tclunk { tag: 13, fid: FID_CURRENT },
+    ] {
+        ops.extend_from_slice(&msg.to_vec().unwrap());
+    }
+    let replies = talk_ext(
+        &mut fs,
+        &[
+            attach(1, 0),
+            walk(2, 0, 1, &["vdesk"]),
+            open(3, 1, r9_9p::ORDWR),
+            walk(4, 0, 2, &["label"]),
+            open(5, 2, r9_9p::OREAD),
+            Msg::Tcompound { tag: 6, num_ops: 4, op_stream: ops },
+            write(7, 1, "new local build\n"),
+        ],
+    );
+    assert_eq!(replies[0].1.qid_volatility.expect("attach volatility").class, 0x80);
+    let vol = replies[1].1.qid_volatility.expect("vdesk walk volatility");
+    assert_eq!((vol.class, vol.lease_gen), (0x40, 1));
+    let vol = replies[2].1.qid_volatility.expect("vdesk open volatility");
+    assert_eq!((vol.class, vol.lease_gen, vol.granted_mode), (0x40, 1, 2));
+    assert_eq!(
+        replies[3].1.qid_volatility.expect("label walk volatility").class,
+        0x80
+    );
+    match &replies[5].0 {
+        Msg::Rcompound { num_completed, status, result_stream, .. } => {
+            assert_eq!((*num_completed, *status), (4, COMPOUND_OK));
+            let mut rest = result_stream.as_slice();
+            let (_, took) = Msg::decode(rest).unwrap();
+            rest = &rest[took..];
+            let (_, took) = Msg::decode(rest).unwrap();
+            rest = &rest[took..];
+            let (read, _) = Msg::decode(rest).unwrap();
+            assert!(matches!(read, Msg::Rread { data, .. } if data == b"1 local * 1 - main\n"));
+        }
+        other => panic!("expected Rcompound, got {other:?}"),
+    }
+    // The leased vdesk write queues a revoke after the write reply.
+    assert!(matches!(replies[6].0, Msg::Rwrite { .. }));
+    assert!(matches!(
+        &replies[7].0,
+        Msg::TleaseRevoke { tag: 0x8000, qid_path: 4, lease_gen: 2, target_mode: 2, .. }
+    ));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat, VolatilityClass};
 use r9_desktop_config::ResolvedDesktop;
 use r9_draw::color::{Channel, Color, RGB24};
 use r9_draw::display::{Display, DrawTransport};
@@ -634,6 +634,13 @@ impl Handler for WsysFs {
         let node =
             fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
         Ok(self.stat_of(node))
+    }
+
+    fn volatility(&self, fid: &Fid<Self::Aux>) -> VolatilityClass {
+        match fid.aux.as_ref().and_then(|aux| aux.node) {
+            Some(WsysNode::Vdesk) => VolatilityClass::Leased,
+            _ => VolatilityClass::Volatile,
+        }
     }
 
     fn clunked(&mut self, fid: Fid<Self::Aux>) {

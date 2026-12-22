@@ -1,7 +1,7 @@
 use bar::{
-    BarTheme, DesktopKind, DesktopSlot, MenuCommand, PagerModel, Placement, build_context_menu,
-    hit_tile, merge_discovered_remotes, parse_args, parse_vdesk_map, parse_vdesk_table,
-    placement_rect, project_outline, render_pager, tile_rects,
+    BarTheme, DesktopKind, DesktopSlot, MenuCommand, PagerModel, Placement, PollPolicy,
+    build_context_menu, hit_tile, merge_discovered_remotes, parse_args, parse_vdesk_map,
+    parse_vdesk_table, placement_rect, project_outline, render_pager, tile_rects,
 };
 use r9_desktop_config::Preset;
 use r9_draw::Rectangle;
@@ -26,6 +26,26 @@ fn cli_parses_placement_and_width() {
     assert_eq!(opts.placement, Some(Placement::Tl));
     assert!(parse_args(&args(&["-p", "bad"])).is_err());
     assert!(parse_args(&args(&["-w", "0"])).is_err());
+}
+
+#[test]
+fn adaptive_poll_backs_off_when_idle_and_resets_on_change() {
+    let mut policy = PollPolicy::default();
+    assert_eq!(policy.interval_ms(), 250);
+    policy.idle();
+    assert_eq!(policy.interval_ms(), 500);
+    policy.idle();
+    assert_eq!(policy.interval_ms(), 1_000);
+    policy.idle();
+    assert_eq!(policy.interval_ms(), 2_000);
+    policy.idle();
+    assert_eq!(policy.interval_ms(), 2_000, "idle cadence is capped");
+    policy.changed();
+    assert_eq!(policy.interval_ms(), 250);
+
+    let clamped = PollPolicy::new(0, 1);
+    assert_eq!(clamped.fast_ms, 1);
+    assert_eq!(clamped.interval_ms(), 1);
 }
 
 #[test]
