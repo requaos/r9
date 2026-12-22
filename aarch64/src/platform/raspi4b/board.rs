@@ -1648,15 +1648,38 @@ fn wifi_gpio_pinmux() -> Result<()> {
 ))]
 fn wifi_power_reset() -> Result<()> {
     use drivers::bcm2711_aux::{
-        build_set_gpio_state_request, parse_set_gpio_state_response,
+        build_set_gpio_config_request, build_set_gpio_state_request,
+        parse_set_gpio_config_response, parse_set_gpio_state_response,
     };
     const WL_ON_EXPGPIO: u32 = 128 + 1;
+    let mut cfg_ok = true;
+    for state in [0u32, 1] {
+        let mut words = [0u32; 12];
+        let bytes = build_set_gpio_config_request(&mut words, WL_ON_EXPGPIO, 1, 0, 0, 0, state)?;
+        let len = bytes / 4;
+        if mailbox::raw_property_call(&mut words[..len]).is_err()
+            || parse_set_gpio_config_response(&words[..len]).is_err()
+        {
+            cfg_ok = false;
+            break;
+        }
+        wait_us(if state == 0 { 20_000 } else { 200_000 });
+    }
+    if cfg_ok {
+        return Ok(());
+    }
     for state in [0u32, 1] {
         let mut words = [0u32; 8];
         let bytes = build_set_gpio_state_request(&mut words, WL_ON_EXPGPIO, state)?;
         let len = bytes / 4;
         mailbox::raw_property_call(&mut words[..len])?;
-        parse_set_gpio_state_response(&words[..len])?;
+        if let Err(e) = parse_set_gpio_state_response(&words[..len]) {
+            println!(
+                "raspi4b: wifi gpio mbox state={state} resp=[{:#x},{:#x},{:#x},{:#x},{:#x}]",
+                words[1], words[2], words[4], words[5], words[6]
+            );
+            return Err(e);
+        }
         wait_us(if state == 0 { 20_000 } else { 200_000 });
     }
     Ok(())
@@ -1737,8 +1760,7 @@ fn init_wifi(dt: &DeviceTree) {
         return;
     }
     if let Err(e) = wifi_power_reset() {
-        println!("raspi4b: wifi power reset failed: {e} — ethernet only");
-        return;
+        println!("raspi4b: wifi power reset warn: {e} — probing emmc1 anyway");
     }
 
     let (base, len) = find_reg(dt, &["brcm,bcm2835-sdhci"], (EMMC1_FALLBACK_BASE, 0x100));
@@ -1750,9 +1772,9 @@ fn init_wifi(dt: &DeviceTree) {
     let mmio: &'static RegBlockMmio<'static> =
         Box::leak(Box::new(RegBlockMmio::new(leaked_block)));
     let mut host = Sdhci::new(mmio);
-    host.set_poll_limit(20_000);
+    host.set_poll_limit(200_000);
     let base_clk = host.capabilities().base_clock_hz;
-    let init_div = sdhci_clock_divider(base_clk, 400_000, 128);
+    let init_div = sdhci_clock_divider(base_clk, 400_000, 256);
     let run_div = sdhci_clock_divider(base_clk, 25_000_000, 4);
     if host.reset_all().is_err()
         || host.set_bus_power(BusVoltage::V3_3).is_err()
@@ -1763,20 +1785,26 @@ fn init_wifi(dt: &DeviceTree) {
     }
     wait_us(10_000);
     let _ = host.go_idle_state();
+    // SDIO §3.2: initial CMD5(arg=0) queries card OCR window before powering I/O.
+    let _ = host.send_command(Command::new(5, 0, ResponseType::R4));
     let mut ready = false;
     let mut failures = 0u32;
+    let mut last_err: Option<&'static str> = None;
+    let mut last_ocr = 0u32;
     for _ in 0..100 {
         match host.sdio_send_op_cond(false) {
             Ok(ocr) => {
                 failures = 0;
+                last_ocr = ocr;
                 if ocr & drivers::sdhci::OCR_BUSY != 0 {
                     ready = true;
                     break;
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                last_err = Some(e);
                 failures += 1;
-                if failures >= 8 {
+                if failures >= 16 {
                     break;
                 }
             }
@@ -1784,7 +1812,9 @@ fn init_wifi(dt: &DeviceTree) {
         wait_us(5_000);
     }
     if !ready {
-        println!("raspi4b: wifi sdio card not ready — ethernet only");
+        println!(
+            "raspi4b: wifi sdio card not ready (base={base:#x} clk={base_clk} div={init_div} ocr={last_ocr:#x} err={last_err:?}) — ethernet only"
+        );
         return;
     }
     let Ok(resp) = host.send_command(Command::new(3, 0, ResponseType::R6)) else {

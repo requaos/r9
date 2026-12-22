@@ -700,22 +700,29 @@ fn set_gpio_state_request_and_response() {
     let mut req = [0xDEAD_BEEFu32; 9];
     let bytes = build_set_gpio_state_request(&mut req, 128 + 1, 0).unwrap();
     assert_eq!(bytes, 32);
-    assert_eq!(&req[..8], &[32, 0, 0x0003_8041, 8, 8, 129, 0, 0]);
+    assert_eq!(&req[..8], &[32, 0, 0x0003_8041, 8, 0, 129, 0, 0]);
     assert_eq!(req[8], 0xDEAD_BEEF);
 
     let bytes = build_set_gpio_state_request(&mut req, 128 + 1, 1).unwrap();
     assert_eq!(bytes, 32);
-    assert_eq!(&req[..8], &[32, 0, 0x0003_8041, 8, 8, 129, 1, 0]);
+    assert_eq!(&req[..8], &[32, 0, 0x0003_8041, 8, 0, 129, 1, 0]);
     assert!(build_set_gpio_state_request(&mut req, 129, 2).is_err());
 
-    let resp = [32, MBOX_RESPONSE_BIT, TAG_SET_GPIO_STATE, 8, 0x8000_0008, 129, 1, 0];
+    let resp = [32, MBOX_RESPONSE_BIT, TAG_SET_GPIO_STATE, 8, 0x8000_0008, 0, 1, 0];
     parse_set_gpio_state_response(&resp).unwrap();
     let mut failed = resp;
-    failed[4] = 8;
+    failed[4] = 0;
     assert!(parse_set_gpio_state_response(&failed).is_err());
     let mut missing = resp;
     missing[2] = 0x0003_9999;
     assert!(parse_set_gpio_state_response(&missing).is_err());
+
+    let mut cfg = [0u32; 12];
+    let cfg_bytes = build_set_gpio_config_request(&mut cfg, 129, 1, 0, 0, 0, 1).unwrap();
+    assert_eq!(cfg_bytes, 48);
+    assert_eq!(&cfg[..12], &[48, 0, TAG_SET_GPIO_CONFIG, 24, 0, 129, 1, 0, 0, 0, 1, 0]);
+    let cfg_resp = [48, MBOX_RESPONSE_BIT, TAG_SET_GPIO_CONFIG, 24, 0x8000_0004, 0, 1, 0, 0, 0, 1, 0];
+    parse_set_gpio_config_response(&cfg_resp).unwrap();
 }
 
 #[test]

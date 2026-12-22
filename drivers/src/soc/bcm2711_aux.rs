@@ -288,6 +288,7 @@ pub const ARM_PHYS_MASK: u32 = !VC_BUS_ALIAS_MASK;
 pub const TAG_GET_BOARD_MAC: u32 = 0x0001_0003;
 pub const TAG_SET_POWER_STATE: u32 = 0x0002_8001;
 pub const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
+pub const TAG_SET_GPIO_CONFIG: u32 = 0x0003_8043;
 pub const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
 pub const TAG_NOTIFY_XHCI_RESET: u32 = 0x0003_0058;
 pub const TAG_ALLOCATE_BUFFER: u32 = 0x0004_0001;
@@ -604,7 +605,7 @@ pub fn build_set_gpio_state_request(
         return Err("bcm2711 mbox: invalid gpio state");
     }
     let mut b = PropertyBuilder::new(buf)?;
-    b.push_tag(TAG_SET_GPIO_STATE, 8, 8, &[gpio, state])?;
+    b.push_tag(TAG_SET_GPIO_STATE, 8, 0, &[gpio, state])?;
     b.finish()
 }
 
@@ -612,13 +613,51 @@ pub fn parse_set_gpio_state_response(buf: &[u32]) -> Result<()> {
     let mut seen = false;
     walk_tags(buf, |tag| {
         if tag.id == TAG_SET_GPIO_STATE {
-            require_tag(&tag, 8)?;
+            require_tag(&tag, 4)?;
             seen = true;
         }
         Ok(())
     })?;
     if !seen {
         return Err("bcm2711 mbox: missing gpio state tag");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_set_gpio_config_request(
+    buf: &mut [u32],
+    gpio: u32,
+    direction: u32,
+    polarity: u32,
+    term_en: u32,
+    term_pull_up: u32,
+    state: u32,
+) -> Result<usize> {
+    if direction > 1 || polarity > 1 || term_en > 1 || term_pull_up > 1 || state > 1 {
+        return Err("bcm2711 mbox: invalid gpio config");
+    }
+    let mut b = PropertyBuilder::new(buf)?;
+    b.push_tag(
+        TAG_SET_GPIO_CONFIG,
+        24,
+        0,
+        &[gpio, direction, polarity, term_en, term_pull_up, state],
+    )?;
+    b.finish()
+}
+
+pub fn parse_set_gpio_config_response(buf: &[u32]) -> Result<()> {
+    let mut seen = false;
+    walk_tags(buf, |tag| {
+        if tag.id == TAG_SET_GPIO_CONFIG {
+            require_tag(&tag, 4)?;
+            seen = true;
+        }
+        Ok(())
+    })?;
+    if !seen {
+        return Err("bcm2711 mbox: missing gpio config tag");
     }
     Ok(())
 }

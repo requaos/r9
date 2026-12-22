@@ -34,6 +34,7 @@
 //! devroot.rs's header); the registry is a plain match over attach fns,
 //! the established free-function device idiom.
 
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -370,12 +371,14 @@ pub struct UnionRead {
     uri: usize,
     /// That member, opened OREAD once it is read.
     umc: Option<Chan>,
+    /// Entry names already yielded by earlier (higher-priority) union members.
+    seen: BTreeSet<Vec<u8>>,
 }
 
 impl UnionRead {
     /// The union before its first read.
     fn new(members: Vec<Chan>) -> UnionRead {
-        UnionRead { members, uri: 0, umc: None }
+        UnionRead { members, uri: 0, umc: None, seen: BTreeSet::new() }
     }
 
     /// unionrewind: back to the first member, the one open closed.
@@ -384,13 +387,48 @@ impl UnionRead {
             close_chan(&umc);
         }
         self.uri = 0;
+        self.seen.clear();
+    }
+
+    /// Filter stat(5) records in `buf[..n]` in place, dropping any entry whose
+    /// name was already yielded by an earlier (higher-priority) union member.
+    fn dedup_stat_records(&mut self, buf: &mut [u8], n: usize) -> usize {
+        let mut pos = 0usize;
+        let mut out = 0usize;
+        while pos + 2 <= n {
+            let rec_size = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+            let total = 2 + rec_size;
+            if rec_size < 41 || pos + total > n {
+                // Unexpected trailing/non-stat bytes: keep verbatim.
+                let rem = n - pos;
+                buf.copy_within(pos..n, out);
+                return out + rem;
+            }
+            let name_len = u16::from_le_bytes([buf[pos + 41], buf[pos + 42]]) as usize;
+            let keep = if 43 + name_len <= total {
+                let name = &buf[pos + 43..pos + 43 + name_len];
+                if self.seen.contains(name) {
+                    false
+                } else {
+                    self.seen.insert(name.to_vec());
+                    true
+                }
+            } else {
+                true
+            };
+            if keep {
+                if out != pos {
+                    buf.copy_within(pos..pos + total, out);
+                }
+                out += total;
+            }
+            pos += total;
+        }
+        out
     }
 
     /// unionread: the next bytes of the union — the member's own read at
-    /// the member's offset.  A member at its end, or one that refuses to
-    /// open or to read (the donor's `waserror` there: "Error causes
-    /// component of union to be skipped"), gives way to the next; past
-    /// the last there are none.
+    /// the member's offset, deduplicating names shadowed by earlier members.
     fn read(&mut self, buf: &mut [u8]) -> u64 {
         while self.uri < self.members.len() {
             if self.umc.is_none() {
@@ -406,7 +444,11 @@ impl UnionRead {
             let n = dev_read(member, buf, member.offset).unwrap_or(0);
             if n > 0 {
                 member.offset += n;
-                return n;
+                let kept = self.dedup_stat_records(buf, n as usize);
+                if kept > 0 {
+                    return kept as u64;
+                }
+                continue;
             }
             if let Some(spent) = self.umc.take() {
                 close_chan(&spent);
