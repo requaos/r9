@@ -12,8 +12,8 @@ use r9_gpui::scene::{
 use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::{
     GpuWindowFactory, PresentedFrame, PresenterError, R9Platform, ScenePresenter,
-    V3dBo, V3dDevice, V3dDeviceInfo, V3dJobBo, V3dPresenter, V3dSubmit, V3dWindowFactory,
-    WindowOptions, WindowRenderPath,
+    V3dBo, V3dDevice, V3dDeviceInfo, V3dJobBo, V3dPresenter, V3dStats, V3dSubmit,
+    V3dWindowFactory, WindowOptions, WindowRenderPath,
 };
 
 #[derive(Default)]
@@ -21,11 +21,19 @@ struct MockState {
     next_id: u32,
     mem: HashMap<u32, Vec<u8>>,
     sizes: HashMap<u32, u32>,
+    allocs: Vec<(u32, u32)>,
     submits: Vec<V3dSubmit>,
     flips: Vec<bool>,
     waited: Vec<u64>,
     next_fence: u64,
     fail_submit: bool,
+    fail_info: bool,
+    fail_alloc_all: bool,
+    fail_alloc_at_least: Option<u32>,
+    reset_calls: u32,
+    stats_calls: u32,
+    selftest_calls: u32,
+    stats: V3dStats,
 }
 
 struct MockDevice {
@@ -49,11 +57,20 @@ impl MockDevice {
 
 impl V3dDevice for MockDevice {
     fn info(&mut self) -> Result<V3dDeviceInfo, PresenterError> {
+        if self.state.borrow().fail_info {
+            return Err(PresenterError::Io(std::io::Error::other("mock info failure")));
+        }
         Ok(self.info)
     }
 
-    fn alloc_bo(&mut self, size: u32, _align: u32) -> Result<V3dBo, PresenterError> {
+    fn alloc_bo(&mut self, size: u32, align: u32) -> Result<V3dBo, PresenterError> {
         let mut state = self.state.borrow_mut();
+        state.allocs.push((size, align));
+        if state.fail_alloc_all
+            || state.fail_alloc_at_least.is_some_and(|min| size >= min)
+        {
+            return Err(PresenterError::Io(std::io::Error::other("mock alloc failure")));
+        }
         state.next_id += 1;
         let id = state.next_id;
         let gpu_va = 0x1000_0000 + id * 0x0100_0000;
@@ -129,6 +146,22 @@ impl V3dDevice for MockDevice {
 
     fn flip(&mut self, back: bool) -> Result<(), PresenterError> {
         self.state.borrow_mut().flips.push(back);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        self.state.borrow_mut().reset_calls += 1;
+        Ok(())
+    }
+
+    fn stats(&mut self) -> Result<V3dStats, PresenterError> {
+        let mut state = self.state.borrow_mut();
+        state.stats_calls += 1;
+        Ok(state.stats)
+    }
+
+    fn selftest(&mut self) -> Result<(), PresenterError> {
+        self.state.borrow_mut().selftest_calls += 1;
         Ok(())
     }
 }
@@ -246,6 +279,10 @@ use std::io;
 
 use r9_gpui::{NamespaceV3dDevice, V3dMapping, V3dNamespaceIo};
 
+fn zero_stats_line() -> String {
+    "attempted 0 completed 0 failed 0 busy_ns 0 bin_ns 0 render_ns 0 resets 0 overflows 0 faults 0 timeouts 0 recoveries 0 recover_failed 0\n".to_owned()
+}
+
 #[derive(Default)]
 struct NsState {
     commands: Vec<String>,
@@ -257,6 +294,9 @@ struct NsState {
     fence: u64,
     flips: Vec<bool>,
     mapped: Vec<(u32, usize)>,
+    stats: String,
+    stats_reads: u32,
+    selftest_calls: u32,
 }
 
 struct NsMapping {
@@ -282,7 +322,14 @@ struct MockIo {
 
 impl MockIo {
     fn new(info: &str) -> (Self, Rc<RefCell<NsState>>) {
-        let state = Rc::new(RefCell::new(NsState::default()));
+        Self::new_with_stats(info, &zero_stats_line())
+    }
+
+    fn new_with_stats(info: &str, stats: &str) -> (Self, Rc<RefCell<NsState>>) {
+        let state = Rc::new(RefCell::new(NsState {
+            stats: stats.to_owned(),
+            ..NsState::default()
+        }));
         (
             Self {
                 state: Rc::clone(&state),
@@ -328,6 +375,12 @@ impl V3dNamespaceIo for MockIo {
                     let back: u32 = words.next().unwrap().parse().unwrap();
                     state.flips.push(back == 1);
                 }
+                Some("selftest") => {
+                    if words.next().is_some() {
+                        return Err(io::Error::other("mock: trailing selftest args"));
+                    }
+                    state.selftest_calls += 1;
+                }
                 Some(other) => return Err(io::Error::other(format!("mock: unknown verb {other}"))),
                 None => {}
             }
@@ -362,6 +415,15 @@ impl V3dNamespaceIo for MockIo {
         }
         *sent = true;
         let bytes = self.info.as_bytes();
+        let n = out.len().min(bytes.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn read_stats(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let mut state = self.state.borrow_mut();
+        state.stats_reads += 1;
+        let bytes = state.stats.as_bytes();
         let n = out.len().min(bytes.len());
         out[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
@@ -429,7 +491,7 @@ fn namespace_device_speaks_v3d_protocol_and_maps_bos() {
         vec![
             "alloc 4096 64",
             "alloc 4096 64",
-            "submit 1 64 2 128 536870912 268435456 524288",
+            "submit 1 64 2 128 536870912 268435456 524288 write",
             "flip 1",
             "free 2",
             "free 1",
@@ -439,6 +501,107 @@ fn namespace_device_speaks_v3d_protocol_and_maps_bos() {
     assert_eq!(state.flips, vec![true]);
     assert_eq!(state.mapped, vec![(1, 4096), (2, 4096)]);
     assert!(state.backend_bos.is_empty());
+}
+
+#[test]
+fn namespace_device_emits_explicit_deduped_write_list() {
+    let info = "v3d 4.2 width 64 height 64 pitch 256 front 1 back 0\n";
+    let (io, state) = MockIo::new(info);
+    let mut dev = NamespaceV3dDevice::with_io(io).expect("device");
+    let bcl = dev.alloc_bo(4096, 64).expect("bcl");
+    let rcl = dev.alloc_bo(4096, 64).expect("rcl");
+    let data = dev.alloc_bo(1024, 64).expect("data");
+    let fence = dev
+        .submit(&V3dSubmit {
+            bcl: Some(V3dJobBo { bo: bcl, end: 64 }),
+            rcl: V3dJobBo { bo: rcl, end: 128 },
+            write_bos: vec![data, data, rcl, bcl],
+            target_gpu_va: 0x2000_0000,
+            tile_alloc_gpu_va: 0x1000_0000,
+            tile_alloc_size: 0x80000,
+        })
+        .expect("submit");
+    assert_eq!(fence, 1);
+    let fence2 = dev
+        .submit(&V3dSubmit {
+            bcl: None,
+            rcl: V3dJobBo { bo: rcl, end: 32 },
+            write_bos: Vec::new(),
+            target_gpu_va: 0x2000_0000,
+            tile_alloc_gpu_va: 0,
+            tile_alloc_size: 0,
+        })
+        .expect("submit-rcl");
+    assert_eq!(fence2, 2);
+    let bogus = V3dBo { id: 99, gpu_va: 0x9000_0000, size: 64 };
+    let before = state.borrow().commands.len();
+    assert!(dev
+        .submit(&V3dSubmit {
+            bcl: Some(V3dJobBo { bo: bcl, end: 64 }),
+            rcl: V3dJobBo { bo: rcl, end: 128 },
+            write_bos: vec![bogus],
+            target_gpu_va: 0x2000_0000,
+            tile_alloc_gpu_va: 0,
+            tile_alloc_size: 0,
+        })
+        .is_err());
+    assert_eq!(state.borrow().commands.len(), before, "unknown write BO emits no ctl line");
+    assert_eq!(
+        state.borrow().commands,
+        vec![
+            "alloc 4096 64",
+            "alloc 4096 64",
+            "alloc 1024 64",
+            "submit 1 64 2 128 536870912 268435456 524288 write 3 2 1",
+            "submit-rcl 2 32 536870912 write",
+        ]
+    );
+}
+
+#[test]
+fn namespace_device_reads_stats_runs_selftest_and_fence_reset() {
+    let info = "v3d 4.2 width 64 height 64 pitch 256 front 1 back 0\n";
+    let stats = "attempted 9 completed 8 failed 1 busy_ns 111 bin_ns 222 render_ns 333 resets 4 overflows 5 faults 6 timeouts 7 recoveries 2 recover_failed 1\n";
+    let (io, state) = MockIo::new_with_stats(info, stats);
+    let mut dev = NamespaceV3dDevice::with_io(io).expect("device");
+    let expected = V3dStats {
+        attempted: 9,
+        completed: 8,
+        failed: 1,
+        busy_ns: 111,
+        bin_ns: 222,
+        render_ns: 333,
+        resets: 4,
+        overflows: 5,
+        faults: 6,
+        timeouts: 7,
+        recoveries: 2,
+        recover_failed: 1,
+    };
+    assert_eq!(dev.stats().expect("stats"), expected);
+    state.borrow_mut().stats = stats.replace("attempted 9", "attempted 10");
+    let refreshed = dev.stats().expect("fresh stats");
+    assert_eq!(refreshed.attempted, 10);
+    assert_eq!(state.borrow().stats_reads, 2);
+
+    dev.selftest().expect("selftest");
+    assert_eq!(state.borrow().selftest_calls, 1);
+    dev.reset().expect("reset");
+    assert_eq!(state.borrow().fence_cmds, vec!["reset"]);
+    assert_eq!(state.borrow().commands, vec!["selftest"]);
+
+    let (io, _) = MockIo::new_with_stats(info, "attempted 1 completed 1\n");
+    let mut dev = NamespaceV3dDevice::with_io(io).expect("device");
+    assert!(matches!(dev.stats(), Err(PresenterError::Io(_))));
+    let (io, _) = MockIo::new_with_stats(info, &stats.replace("resets 4", "resets nope"));
+    let mut dev = NamespaceV3dDevice::with_io(io).expect("device");
+    assert!(matches!(dev.stats(), Err(PresenterError::Io(_))));
+    let (io, _) = MockIo::new_with_stats(info, &stats.replace("resets 4", "resets 4"));
+    let mut dev = NamespaceV3dDevice::with_io(io).expect("device");
+    assert!(dev.stats().is_ok());
+    let (io, _) = MockIo::new_with_stats(info, &format!("{stats}attempted 1\n"));
+    let mut dev = NamespaceV3dDevice::with_io(io).expect("device");
+    assert!(matches!(dev.stats(), Err(PresenterError::Io(_))));
 }
 
 #[test]
@@ -465,7 +628,10 @@ fn namespace_device_rejects_bad_info_and_unknown_bo() {
         })
         .expect("submit-rcl");
     assert_eq!(err, 1);
-    assert!(state.borrow().commands.contains(&"submit-rcl 1 32 1".to_owned()));
+    assert!(state
+        .borrow()
+        .commands
+        .contains(&"submit-rcl 1 32 1 write".to_owned()));
 }
 
 #[test]
@@ -481,6 +647,8 @@ fn namespace_device_drives_v3d_presenter_and_flips_scanout() {
         Rc::new(RefCell::new(Box::new(device) as Box<dyn V3dDevice>));
     let mut presenter = V3dPresenter::from_shared(Rc::clone(&shared), 1280, 720).expect("presenter");
     let _factory = V3dWindowFactory::new(shared);
+    assert!(state.borrow().commands.iter().any(|c| c == "alloc 1048576 64"));
+    assert!(state.borrow().commands.iter().any(|c| c == "alloc 4194304 64"));
     let key = GlyphKey::new(3, 67, 16, AtlasKind::Monochrome);
     let tile = presenter
         .atlas_mut()
@@ -511,6 +679,18 @@ fn namespace_device_drives_v3d_presenter_and_flips_scanout() {
     assert_eq!(observed.fence_cmds, vec!["wait 1", "wait 2", "wait 3"]);
     assert_eq!(observed.commands.iter().filter(|c| c.starts_with("submit ")).count(), 3);
     assert!(observed.commands.iter().any(|c| c.starts_with("alloc 1048576 64")));
+    let submits: Vec<&String> = observed
+        .commands
+        .iter()
+        .filter(|c| c.starts_with("submit "))
+        .collect();
+    assert!(submits_ends(submits[0], "write 1 2 3 4 6"), "{}", submits[0]);
+    assert!(submits_ends(submits[1], "write 2 3 4"), "{}", submits[1]);
+    assert!(submits_ends(submits[2], "write 2 3 4"), "{}", submits[2]);
+}
+
+fn submits_ends(command: &str, suffix: &str) -> bool {
+    command.ends_with(&format!(" {suffix}"))
 }
 
 
@@ -590,8 +770,14 @@ fn v3d_presenter_emits_valid_bcl_records_and_uniform_streams() {
     let state = state.borrow();
     let submit = &state.submits[0];
     let bcl = submit.bcl.expect("bcl");
-    let data_bo = submit.write_bos[1];
+    let data_bo = submit
+        .write_bos
+        .iter()
+        .find(|bo| bo.size == 256 * 1024)
+        .copied()
+        .expect("data BO is written");
     assert_eq!(data_bo.id, 2, "data BO is the second allocation");
+    assert!(!submit.write_bos.iter().any(|bo| bo.id == 5), "tile alloc is GPU-owned");
     let bcl_bytes = &state.mem[&bcl.bo.id][..bcl.end as usize];
 
     // BCL packet stream: viewport and clipper state precede two draws.
@@ -712,8 +898,12 @@ fn v3d_presenter_emits_valid_bcl_records_and_uniform_streams() {
     assert_eq!(p0 & 0xf, 1, "one return word");
     let mono_state_va = p0 & !0xf;
     assert_eq!(mono_state_va, data_va + 192);
-    let mono_bo = submit.write_bos[5];
-    assert_eq!(mono_bo.size, 1024 * 1024);
+    let mono_bo = *submit
+        .write_bos
+        .iter()
+        .find(|bo| bo.size == 1024 * 1024)
+        .expect("dirty mono atlas is written first frame");
+    assert_eq!(mono_bo.id, 6);
     let p1 = read_u32(data, u1 + 36);
     assert_eq!(p1 & !0x7, data_va + 128);
     assert_eq!(p1 & 0x7, 0b101, "per-pixel mask and 32-bit output");
@@ -755,11 +945,228 @@ fn v3d_presenter_grows_data_and_bcl_buffers() {
     let bcl = submit.bcl.expect("bcl");
     assert!(state.mem[&bcl.bo.id].len() > 64 * 1024);
     assert_eq!(bcl.end as usize, 33 * 2000 + 54 + 1);
-    let data_bo = submit.write_bos[1];
+    let data_bo = submit
+        .write_bos
+        .iter()
+        .find(|bo| bo.size >= 512 * 1024)
+        .copied()
+        .expect("grown data BO is written");
     assert!(state.mem[&data_bo.id].len() >= 512 * 1024);
     assert_eq!(state.mem.len(), state.sizes.len());
-    assert_eq!(state.next_id, 7, "five initial BOs plus data and BCL growth");
-    assert_eq!(state.mem.len(), 5, "grown old BOs were freed");
+    assert_eq!(state.next_id, 9, "seven initial BOs plus data and BCL growth");
+    assert_eq!(state.mem.len(), 7, "grown old BOs were freed");
+}
+
+#[test]
+fn v3d_presenter_preallocates_atlases_and_survives_fragmentation() {
+    let (device, state) = MockDevice::new();
+    let mut presenter = V3dPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    {
+        let observed = state.borrow();
+        assert_eq!(observed.allocs.len(), 7, "core BOs plus both atlases allocated up front");
+        assert!(observed.allocs.iter().all(|&(_, align)| align == 64));
+        assert!(observed.sizes.values().any(|&size| size == 1024 * 1024));
+        assert!(observed.sizes.values().any(|&size| size == 4 * 1024 * 1024));
+    }
+    let initial = presenter.stats();
+    assert_eq!(initial.atlas_bo_allocations, 2);
+    assert_eq!(initial.bo_allocations, 7);
+    assert_eq!(initial.bo_frees, 0);
+
+    let mono_key = GlyphKey::new(1, 65, 16, AtlasKind::Monochrome);
+    let mono = presenter
+        .atlas_mut()
+        .insert(mono_key, 2, 2, &[0x40, 0x80, 0xc0, 0xff])
+        .expect("mono glyph");
+    let poly_key = GlyphKey::new(2, 66, 16, AtlasKind::Polychrome);
+    let poly = presenter
+        .atlas_mut()
+        .insert(poly_key, 2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])
+        .expect("poly glyph");
+    // Fragment the allocator after initialization: frames must not need new BOs.
+    state.borrow_mut().fail_alloc_all = true;
+    let frame = presenter.render(&test_scene(mono, poly)).expect("first frame");
+    assert_eq!(frame.atlas_uploads, 2);
+    assert_eq!(state.borrow().allocs.len(), 7, "no allocations on first frame");
+    let stats = presenter.stats();
+    assert_eq!(stats.frames_rendered, 1);
+    assert_eq!(stats.gpu_submits, 1);
+    assert_eq!(stats.fences_waited, 1);
+    assert_eq!(stats.atlas_uploads, 2);
+    assert_eq!(stats.atlas_bytes, 4 + 16);
+    assert_eq!(stats.last_error, None);
+}
+
+#[test]
+fn v3d_presenter_init_fails_when_polychrome_atlas_allocation_fails() {
+    let (device, state) = MockDevice::new();
+    state.borrow_mut().fail_alloc_at_least = Some(4 * 1024 * 1024);
+    let err = V3dPresenter::new(Box::new(device), 1280, 720)
+        .err()
+        .expect("polychrome atlas failure must fail init");
+    assert!(err.to_string().contains("mock alloc failure"), "{err}");
+    let observed = state.borrow();
+    assert_eq!(observed.allocs.len(), 7, "poly allocation attempted after six successes");
+    assert!(observed.mem.is_empty(), "earlier BOs freed on failed init");
+    assert!(observed.sizes.is_empty());
+}
+
+#[test]
+fn v3d_presenter_write_bos_tracks_dirty_resources_only() {
+    let (device, state) = MockDevice::new();
+    let mut presenter = V3dPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    let mut scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    scene.background = Color::BLACK;
+    scene.push(ScenePrimitive::Quad(Quad::new(
+        Rectangle::from_coords(0, 0, 32, 32),
+        Color::WHITE,
+    )));
+    presenter.render(&scene).expect("initial frame");
+    {
+        let observed = state.borrow();
+        let ids: Vec<u32> = observed.submits[0].write_bos.iter().map(|bo| bo.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4], "first frame syncs code+data+bcl+rcl only");
+    }
+
+    scene.push(ScenePrimitive::Quad(Quad::new(
+        Rectangle::from_coords(32, 32, 64, 64),
+        Color::RED,
+    )));
+    presenter.render(&scene).expect("steady frame");
+    {
+        let observed = state.borrow();
+        let ids: Vec<u32> = observed.submits[1].write_bos.iter().map(|bo| bo.id).collect();
+        assert_eq!(ids, vec![2, 3, 4], "steady frame syncs only data+bcl+rcl");
+        assert!(!ids.contains(&1) && !ids.contains(&5) && !ids.contains(&6) && !ids.contains(&7));
+    }
+
+    let mono = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(1, 65, 16, AtlasKind::Monochrome), 2, 2, &[0x40, 0x80, 0xc0, 0xff])
+        .expect("mono glyph");
+    let mut mono_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    mono_scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(10, 10, 20, 20),
+        mono,
+        Color::WHITE,
+    )));
+    presenter.render(&mono_scene).expect("mono upload frame");
+    {
+        let observed = state.borrow();
+        let ids: Vec<u32> = observed.submits[2].write_bos.iter().map(|bo| bo.id).collect();
+        assert_eq!(ids, vec![2, 3, 4, 6], "only mono atlas added");
+    }
+    mono_scene.push(ScenePrimitive::Quad(Quad::new(
+        Rectangle::from_coords(0, 0, 4, 4),
+        Color::WHITE,
+    )));
+    presenter.render(&mono_scene).expect("steady mono frame");
+    {
+        let observed = state.borrow();
+        let ids: Vec<u32> = observed.submits[3].write_bos.iter().map(|bo| bo.id).collect();
+        assert_eq!(ids, vec![2, 3, 4], "mono stays clean after submit");
+    }
+
+    let poly_pixels = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    let poly = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(2, 66, 16, AtlasKind::Polychrome), 2, 2, &poly_pixels)
+        .expect("poly glyph");
+    let mut poly_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    poly_scene.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+        Rectangle::from_coords(10, 10, 20, 20),
+        poly,
+    )));
+    presenter.render(&poly_scene).expect("poly upload frame");
+    {
+        let observed = state.borrow();
+        let ids: Vec<u32> = observed.submits[4].write_bos.iter().map(|bo| bo.id).collect();
+        assert_eq!(ids, vec![2, 3, 4, 7], "only poly atlas added");
+    }
+
+    let mono2 = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(3, 67, 16, AtlasKind::Monochrome), 2, 2, &[1, 2, 3, 4])
+        .expect("mono glyph 2");
+    let poly2 = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(4, 68, 16, AtlasKind::Polychrome), 2, 2, &[9; 16])
+        .expect("poly glyph 2");
+    let mut both = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    both.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(0, 0, 10, 10),
+        mono2,
+        Color::WHITE,
+    )));
+    both.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+        Rectangle::from_coords(20, 20, 30, 30),
+        poly2,
+    )));
+    presenter.render(&both).expect("both atlases upload");
+    {
+        let observed = state.borrow();
+        let ids: Vec<u32> = observed.submits[5].write_bos.iter().map(|bo| bo.id).collect();
+        assert_eq!(ids, vec![2, 3, 4, 6, 7], "both dirty atlases in stable order");
+    }
+    let stats = presenter.stats();
+    assert_eq!(stats.atlas_uploads, 4);
+    assert_eq!(stats.atlas_inserts, 4);
+    assert_eq!(stats.frames_rendered, 6);
+}
+
+#[test]
+fn v3d_presenter_stats_track_atlas_and_render_failures() {
+    let (device, state) = MockDevice::new();
+    let sample_stats = V3dStats {
+        attempted: 7,
+        completed: 6,
+        failed: 1,
+        busy_ns: 1234,
+        bin_ns: 12,
+        render_ns: 34,
+        resets: 3,
+        overflows: 2,
+        faults: 1,
+        timeouts: 1,
+        recoveries: 1,
+        recover_failed: 0,
+    };
+    state.borrow_mut().stats = sample_stats;
+    let mut presenter = V3dPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    assert_eq!(presenter.device_stats().expect("device stats"), sample_stats);
+    assert_eq!(state.borrow().stats_calls, 1);
+
+    let huge = vec![0u8; 2048];
+    let exhausted = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(9, 1, 8, AtlasKind::Monochrome), 2048, 1, &huge);
+    assert!(matches!(exhausted, Err(r9_gpui::AtlasError::Exhausted)));
+    presenter.atlas_mut().clear_plane(AtlasKind::Polychrome);
+    let stats = presenter.stats();
+    assert_eq!(stats.atlas_exhaustions, 1);
+    assert_eq!(stats.atlas_clears, 1);
+    assert_eq!(stats.atlas_mono_clears, 0);
+    assert_eq!(stats.atlas_poly_clears, 1);
+
+    state.borrow_mut().fail_submit = true;
+    let err = presenter
+        .render(&Scene::new(Rectangle::from_coords(0, 0, 1280, 720)))
+        .expect_err("submit failure");
+    assert!(err.to_string().contains("mock submit failure"));
+    let stats = presenter.stats();
+    assert_eq!(stats.render_calls, 1);
+    assert_eq!(stats.render_failures, 1);
+    assert_eq!(stats.frames_rendered, 0);
+    assert_eq!(stats.gpu_submits, 0);
+    assert_eq!(stats.fences_waited, 0);
+    assert_eq!(stats.last_error.as_deref(), Some("mock submit failure"));
+
+    let shared = presenter.shared_device();
+    shared.borrow_mut().reset().expect("reset");
+    shared.borrow_mut().selftest().expect("selftest");
+    let observed = state.borrow();
+    assert_eq!(observed.reset_calls, 1);
+    assert_eq!(observed.selftest_calls, 1);
 }
 
 #[test]

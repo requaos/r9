@@ -97,6 +97,17 @@ impl fmt::Display for AtlasError {
 
 impl std::error::Error for AtlasError {}
 
+/// Cumulative atlas placement, exhaustion, and reset counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AtlasStats {
+    pub inserts: u64,
+    pub updates: u64,
+    pub exhausted: u64,
+    pub clears: u64,
+    pub mono_clears: u64,
+    pub poly_clears: u64,
+}
+
 struct Plane {
     width: u32,
     height: u32,
@@ -145,6 +156,7 @@ pub struct GlyphAtlas {
     poly: Plane,
     tiles: HashMap<GlyphKey, AtlasTile>,
     pending: Vec<AtlasUpload>,
+    stats: AtlasStats,
 }
 
 impl GlyphAtlas {
@@ -160,7 +172,12 @@ impl GlyphAtlas {
             poly: Plane::new(width, height, poly_image, 4),
             tiles: HashMap::new(),
             pending: Vec::new(),
+            stats: AtlasStats::default(),
         }
+    }
+
+    pub fn stats(&self) -> AtlasStats {
+        self.stats
     }
 
     pub fn is_empty(&self) -> bool {
@@ -196,16 +213,32 @@ impl GlyphAtlas {
             return Err(AtlasError::InvalidPixels { expected, actual: pixels.len() });
         }
 
+        let Some(padded_width) = width.checked_add(2) else {
+            self.stats.exhausted += 1;
+            return Err(AtlasError::Exhausted);
+        };
+        let Some(padded_height) = height.checked_add(2) else {
+            self.stats.exhausted += 1;
+            return Err(AtlasError::Exhausted);
+        };
+        let position = {
+            let plane = match key.kind {
+                AtlasKind::Monochrome => &mut self.mono,
+                AtlasKind::Polychrome => &mut self.poly,
+            };
+            plane.allocate(padded_width, padded_height)
+        };
+        let Some((x, y)) = position else {
+            self.stats.exhausted += 1;
+            return Err(AtlasError::Exhausted);
+        };
+        let tile_x = x + 1;
+        let tile_y = y + 1;
+
         let plane = match key.kind {
             AtlasKind::Monochrome => &mut self.mono,
             AtlasKind::Polychrome => &mut self.poly,
         };
-        let padded_width = width.checked_add(2).ok_or(AtlasError::Exhausted)?;
-        let padded_height = height.checked_add(2).ok_or(AtlasError::Exhausted)?;
-        let (x, y) = plane.allocate(padded_width, padded_height).ok_or(AtlasError::Exhausted)?;
-        let tile_x = x + 1;
-        let tile_y = y + 1;
-
         let stride = plane.width as usize * bpp;
         for row in 0..height as usize {
             let source = row * width as usize * bpp;
@@ -226,6 +259,7 @@ impl GlyphAtlas {
             bytes: pixels.to_vec(),
         });
         self.tiles.insert(key, tile);
+        self.stats.inserts += 1;
         Ok(tile)
     }
 
@@ -255,22 +289,30 @@ impl GlyphAtlas {
             rect: tile.rect,
             bytes: pixels.to_vec(),
         });
+        self.stats.updates += 1;
         Ok(tile)
     }
 
     /// Reset one atlas plane and drop its cached keys (used when dynamic
     /// surfaces resize or the shelf fills up).
     pub fn clear_plane(&mut self, kind: AtlasKind) {
-        let plane = match kind {
-            AtlasKind::Monochrome => &mut self.mono,
-            AtlasKind::Polychrome => &mut self.poly,
-        };
-        plane.cursor_x = 0;
-        plane.cursor_y = 0;
-        plane.row_height = 0;
-        plane.pixels.fill(0);
+        {
+            let plane = match kind {
+                AtlasKind::Monochrome => &mut self.mono,
+                AtlasKind::Polychrome => &mut self.poly,
+            };
+            plane.cursor_x = 0;
+            plane.cursor_y = 0;
+            plane.row_height = 0;
+            plane.pixels.fill(0);
+        }
         self.tiles.retain(|k, _| k.kind != kind);
         self.pending.retain(|u| u.kind != kind);
+        self.stats.clears += 1;
+        match kind {
+            AtlasKind::Monochrome => self.stats.mono_clears += 1,
+            AtlasKind::Polychrome => self.stats.poly_clears += 1,
+        }
     }
 
     pub fn take_uploads(&mut self) -> Vec<AtlasUpload> {

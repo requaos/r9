@@ -25,6 +25,8 @@ use super::qpu::{
 const ATLAS_DIM: u32 = 1024;
 const ATLAS_BPP_POLY: u32 = 4;
 const ATLAS_BPP_MONO: u32 = 1;
+const ATLAS_MONO_BYTES: u32 = ATLAS_DIM * ATLAS_DIM * ATLAS_BPP_MONO;
+const ATLAS_POLY_BYTES: u32 = ATLAS_DIM * ATLAS_DIM * ATLAS_BPP_POLY;
 
 const CODE_OFF_CS: u32 = 0;
 const CODE_OFF_VS: u32 = 256;
@@ -65,6 +67,70 @@ pub struct V3dJobBo {
     pub end: u32,
 }
 
+/// Kernel-side native V3D counters exported by `#G/v3d/stats`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct V3dStats {
+    pub attempted: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub busy_ns: u64,
+    pub bin_ns: u64,
+    pub render_ns: u64,
+    pub resets: u64,
+    pub overflows: u64,
+    pub faults: u64,
+    pub timeouts: u64,
+    pub recoveries: u64,
+    pub recover_failed: u64,
+}
+
+/// Cumulative userland presenter and atlas diagnostics.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct V3dPresenterStats {
+    pub render_calls: u64,
+    pub frames_rendered: u64,
+    pub render_failures: u64,
+    pub gpu_submits: u64,
+    pub fences_waited: u64,
+    pub atlas_uploads: u64,
+    pub atlas_bytes: u64,
+    pub atlas_bo_allocations: u64,
+    pub bo_allocations: u64,
+    pub bo_frees: u64,
+    pub atlas_inserts: u64,
+    pub atlas_updates: u64,
+    pub atlas_exhaustions: u64,
+    pub atlas_clears: u64,
+    pub atlas_mono_clears: u64,
+    pub atlas_poly_clears: u64,
+    pub last_error: Option<String>,
+}
+
+impl V3dPresenterStats {
+    /// Fold another presenter's cumulative counters into this snapshot.
+    pub fn merge(&mut self, other: &Self) {
+        self.render_calls += other.render_calls;
+        self.frames_rendered += other.frames_rendered;
+        self.render_failures += other.render_failures;
+        self.gpu_submits += other.gpu_submits;
+        self.fences_waited += other.fences_waited;
+        self.atlas_uploads += other.atlas_uploads;
+        self.atlas_bytes += other.atlas_bytes;
+        self.atlas_bo_allocations += other.atlas_bo_allocations;
+        self.bo_allocations += other.bo_allocations;
+        self.bo_frees += other.bo_frees;
+        self.atlas_inserts += other.atlas_inserts;
+        self.atlas_updates += other.atlas_updates;
+        self.atlas_exhaustions += other.atlas_exhaustions;
+        self.atlas_clears += other.atlas_clears;
+        self.atlas_mono_clears += other.atlas_mono_clears;
+        self.atlas_poly_clears += other.atlas_poly_clears;
+        if other.last_error.is_some() {
+            self.last_error = other.last_error.clone();
+        }
+    }
+}
+
 /// One native V3D submission.
 #[derive(Clone, Debug)]
 pub struct V3dSubmit {
@@ -98,6 +164,21 @@ pub trait V3dDevice {
     fn submit(&mut self, submit: &V3dSubmit) -> Result<u64, PresenterError>;
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError>;
     fn flip(&mut self, back: bool) -> Result<(), PresenterError>;
+
+    /// Reset the GPU job/fault state without discarding client BO mappings.
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        Err(io_error("v3d: reset unsupported"))
+    }
+
+    /// Read the kernel's `#G/v3d/stats` snapshot.
+    fn stats(&mut self) -> Result<V3dStats, PresenterError> {
+        Err(io_error("v3d: stats unsupported"))
+    }
+
+    /// Run the kernel's textured/blended draw self-test on demand.
+    fn selftest(&mut self) -> Result<(), PresenterError> {
+        Err(io_error("v3d: selftest unsupported"))
+    }
 }
 
 fn io_error(msg: impl Into<String>) -> PresenterError {
@@ -649,6 +730,29 @@ fn draw_sprite(
     fb.textured_draw(clip, &points, kind, tile.rect, tint);
 }
 
+fn alloc_cleanup(
+    device: &Rc<RefCell<Box<dyn V3dDevice>>>,
+    allocated: &mut Vec<V3dBo>,
+    size: u32,
+    align: u32,
+) -> Result<V3dBo, PresenterError> {
+    let result = { device.borrow_mut().alloc_bo(size, align) };
+    match result {
+        Ok(bo) => {
+            allocated.push(bo);
+            Ok(bo)
+        }
+        Err(err) => {
+            if let Ok(mut dev) = device.try_borrow_mut() {
+                for bo in allocated.drain(..).rev() {
+                    let _ = dev.free_bo(&bo);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 /// A native V3D 4.2 renderer implementing [`ScenePresenter`].
 pub struct V3dPresenter {
     device: Rc<RefCell<Box<dyn V3dDevice>>>,
@@ -661,10 +765,14 @@ pub struct V3dPresenter {
     bcl_bo: V3dBo,
     rcl_bo: V3dBo,
     tile_alloc_bo: V3dBo,
-    mono_bo: Option<V3dBo>,
-    poly_bo: Option<V3dBo>,
+    mono_bo: V3dBo,
+    poly_bo: V3dBo,
     frame_index: u32,
     scanout_back: bool,
+    code_dirty: bool,
+    mono_dirty: bool,
+    poly_dirty: bool,
+    stats: V3dPresenterStats,
 }
 
 impl V3dPresenter {
@@ -687,13 +795,22 @@ impl V3dPresenter {
         }
         let width = width.max(1).min(info.width);
         let height = height.max(1).min(info.height);
-        let code_bo = device.borrow_mut().alloc_bo(CODE_BO_SIZE, 64)?;
-        let data_bo = device.borrow_mut().alloc_bo(256 * 1024, 64)?;
-        let bcl_bo = device.borrow_mut().alloc_bo(64 * 1024, 64)?;
-        let rcl_bo = device.borrow_mut().alloc_bo(64 * 1024, 64)?;
-        let tile_alloc_bo = device
-            .borrow_mut()
-            .alloc_bo(tile_alloc_size(info.width, info.height), 64)?;
+        let mut allocated = Vec::with_capacity(7);
+        let code_bo = alloc_cleanup(&device, &mut allocated, CODE_BO_SIZE, 64)?;
+        let data_bo = alloc_cleanup(&device, &mut allocated, 256 * 1024, 64)?;
+        let bcl_bo = alloc_cleanup(&device, &mut allocated, 64 * 1024, 64)?;
+        let rcl_bo = alloc_cleanup(&device, &mut allocated, 64 * 1024, 64)?;
+        let tile_alloc_bo = alloc_cleanup(
+            &device,
+            &mut allocated,
+            tile_alloc_size(info.width, info.height),
+            64,
+        )?;
+        let mono_bo = alloc_cleanup(&device, &mut allocated, ATLAS_MONO_BYTES, 64)?;
+        let poly_bo = alloc_cleanup(&device, &mut allocated, ATLAS_POLY_BYTES, 64)?;
+        let mut stats = V3dPresenterStats::default();
+        stats.bo_allocations = allocated.len() as u64;
+        stats.atlas_bo_allocations = 2;
         let mut presenter = Self {
             device,
             info,
@@ -705,11 +822,16 @@ impl V3dPresenter {
             bcl_bo,
             rcl_bo,
             tile_alloc_bo,
-            mono_bo: None,
-            poly_bo: None,
+            mono_bo,
+            poly_bo,
             frame_index: 0,
             scanout_back: false,
+            code_dirty: false,
+            mono_dirty: false,
+            poly_dirty: false,
+            stats,
         };
+        // On shader upload failure, dropping `presenter` frees all allocations.
         presenter.upload_shaders()?;
         Ok(presenter)
     }
@@ -720,6 +842,30 @@ impl V3dPresenter {
 
     pub fn device_info(&self) -> V3dDeviceInfo {
         self.info
+    }
+
+    pub fn shared_device(&self) -> Rc<RefCell<Box<dyn V3dDevice>>> {
+        Rc::clone(&self.device)
+    }
+
+    pub fn stats(&self) -> V3dPresenterStats {
+        let mut stats = self.stats.clone();
+        let atlas = self.atlas.stats();
+        stats.atlas_inserts = atlas.inserts;
+        stats.atlas_updates = atlas.updates;
+        stats.atlas_exhaustions = atlas.exhausted;
+        stats.atlas_clears = atlas.clears;
+        stats.atlas_mono_clears = atlas.mono_clears;
+        stats.atlas_poly_clears = atlas.poly_clears;
+        stats
+    }
+
+    pub fn atlas_stats(&self) -> crate::atlas::AtlasStats {
+        self.atlas.stats()
+    }
+
+    pub fn device_stats(&mut self) -> Result<V3dStats, PresenterError> {
+        self.device.borrow_mut().stats()
     }
 
     fn upload_shaders(&mut self) -> Result<(), PresenterError> {
@@ -742,57 +888,60 @@ impl V3dPresenter {
             }
         }
         self.device.borrow_mut().write_bo(&self.code_bo, 0, &image)?;
+        self.code_dirty = true;
         Ok(())
     }
 
-    fn ensure_atlas_bo(&mut self, kind: AtlasKind) -> Result<V3dBo, PresenterError> {
-        let slot = match kind {
-            AtlasKind::Monochrome => &mut self.mono_bo,
-            AtlasKind::Polychrome => &mut self.poly_bo,
+    fn upload_atlas(&mut self, upload: AtlasUpload) -> Result<bool, PresenterError> {
+        let bo = match upload.kind {
+            AtlasKind::Monochrome => self.mono_bo,
+            AtlasKind::Polychrome => self.poly_bo,
         };
-        if let Some(bo) = *slot {
-            return Ok(bo);
-        }
-        let size = ATLAS_DIM * ATLAS_DIM * match kind {
-            AtlasKind::Monochrome => ATLAS_BPP_MONO,
-            AtlasKind::Polychrome => ATLAS_BPP_POLY,
-        };
-        let bo = self.device.borrow_mut().alloc_bo(size, 64)?;
-        *slot = Some(bo);
-        Ok(bo)
-    }
-
-    fn upload_atlas(&mut self, upload: AtlasUpload) -> Result<(), PresenterError> {
-        let bo = self.ensure_atlas_bo(upload.kind)?;
         let bpp = match upload.kind {
             AtlasKind::Monochrome => 1usize,
             AtlasKind::Polychrome => 4usize,
         };
         let rect = upload.rect;
         if rect.width == 0 || rect.height == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let expected = rect.width as usize * rect.height as usize * bpp;
         if upload.bytes.len() != expected {
             return Err(frame_error("v3d: atlas upload size mismatch"));
         }
-        let mut device = self.device.borrow_mut();
-        for y in 0..rect.height {
-            for x in 0..rect.width {
-                let px = rect.x + x;
-                let py = rect.y + y;
-                if px >= ATLAS_DIM || py >= ATLAS_DIM {
-                    continue;
+        let mut wrote = false;
+        let mut bytes_written = 0u64;
+        {
+            let mut device = self.device.borrow_mut();
+            for y in 0..rect.height {
+                for x in 0..rect.width {
+                    let px = rect.x + x;
+                    let py = rect.y + y;
+                    if px >= ATLAS_DIM || py >= ATLAS_DIM {
+                        continue;
+                    }
+                    let off = uif_pixel_offset(bpp as u32, ATLAS_DIM, px, py);
+                    if off + bpp as u32 > bo.size {
+                        continue;
+                    }
+                    let src = ((y * rect.width + x) as usize) * bpp;
+                    device.write_bo(&bo, off, &upload.bytes[src..src + bpp])?;
+                    wrote = true;
+                    bytes_written += bpp as u64;
                 }
-                let off = uif_pixel_offset(bpp as u32, ATLAS_DIM, px, py);
-                if off + bpp as u32 > bo.size {
-                    continue;
-                }
-                let src = ((y * rect.width + x) as usize) * bpp;
-                device.write_bo(&bo, off, &upload.bytes[src..src + bpp])?;
             }
         }
-        Ok(())
+        self.stats.atlas_bytes += bytes_written;
+        Ok(wrote)
+    }
+
+    fn realloc_bo(&mut self, old: V3dBo, size: u32) -> Result<V3dBo, PresenterError> {
+        let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
+        self.stats.bo_allocations += 1;
+        if self.device.borrow_mut().free_bo(&old).is_ok() {
+            self.stats.bo_frees += 1;
+        }
+        Ok(new_bo)
     }
 
     fn grow_data_bo(&mut self, needed: usize) -> Result<(), PresenterError> {
@@ -800,10 +949,8 @@ impl V3dPresenter {
         while (size as usize) < needed {
             size = size.checked_mul(2).ok_or_else(|| frame_error("v3d: data BO overflow"))?;
         }
-        let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
         let old = self.data_bo;
-        self.data_bo = new_bo;
-        let _ = self.device.borrow_mut().free_bo(&old);
+        self.data_bo = self.realloc_bo(old, size)?;
         Ok(())
     }
 
@@ -816,8 +963,8 @@ impl V3dPresenter {
         &mut self,
         scene: &Scene,
     ) -> Result<(FrameBuilder, cl::RclProgram, Vec<u8>), PresenterError> {
-        let mono_bo = self.mono_bo.map_or(0, |b| b.gpu_va);
-        let poly_bo = self.poly_bo.map_or(0, |b| b.gpu_va);
+        let mono_bo = self.mono_bo.gpu_va;
+        let poly_bo = self.poly_bo.gpu_va;
         loop {
             let data_va = self.data_bo.gpu_va;
             let mut fb = FrameBuilder::new(
@@ -850,10 +997,8 @@ impl V3dPresenter {
             if bcl_bytes.len() > self.bcl_bo.size as usize {
                 let size =
                     (bcl_bytes.len() as u32).next_power_of_two().max(64 * 1024);
-                let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
                 let old = self.bcl_bo;
-                self.bcl_bo = new_bo;
-                let _ = self.device.borrow_mut().free_bo(&old);
+                self.bcl_bo = self.realloc_bo(old, size)?;
                 continue;
             }
             let output_va = self.target_gpu_va();
@@ -869,10 +1014,8 @@ impl V3dPresenter {
             let program = cl::build_rcl_clear(&cfg).map_err(|e| io_error(e))?;
             if program.bytes.len() > self.rcl_bo.size as usize {
                 let size = (program.bytes.len() as u32).next_power_of_two().max(64 * 1024);
-                let new_bo = self.device.borrow_mut().alloc_bo(size, 64)?;
                 let old = self.rcl_bo;
-                self.rcl_bo = new_bo;
-                let _ = self.device.borrow_mut().free_bo(&old);
+                self.rcl_bo = self.realloc_bo(old, size)?;
                 continue;
             }
             return Ok((fb, program, bcl_bytes));
@@ -884,24 +1027,12 @@ impl V3dPresenter {
         fb: &mut FrameBuilder,
         scene: &Scene,
     ) -> Result<(), PresenterError> {
-        let needs_mono = scene.primitives().iter().any(|p| {
-            matches!(p, ScenePrimitive::MonochromeSprite(_))
-        });
-        let needs_poly = scene.primitives().iter().any(|p| {
-            matches!(p, ScenePrimitive::PolychromeSprite(_))
-        });
-        if needs_mono {
-            let _ = self.ensure_atlas_bo(AtlasKind::Monochrome)?;
-        }
-        if needs_poly {
-            let _ = self.ensure_atlas_bo(AtlasKind::Polychrome)?;
-        }
         let data_va = self.data_bo.gpu_va;
         let sampler = sampler_state(true, true, false, 1, 1, 1, 0.0, 0.0);
         fb.data[OFF_SAMPLER_STATE as usize..OFF_SAMPLER_STATE as usize + 24]
             .copy_from_slice(&sampler);
-        let mono_base = self.mono_bo.map_or(0, |b| b.gpu_va);
-        let poly_base = self.poly_bo.map_or(0, |b| b.gpu_va);
+        let mono_base = self.mono_bo.gpu_va;
+        let poly_base = self.poly_bo.gpu_va;
         let mono = texture_shader_state(
             mono_base,
             ATLAS_DIM as u16,
@@ -985,6 +1116,89 @@ impl V3dPresenter {
         Ok(())
     }
 
+    fn resize_inner(&mut self, width: u32, height: u32) -> Result<(), PresenterError> {
+        let info = self.device.borrow_mut().info()?;
+        if info.width == 0 || info.height == 0 || info.pitch < info.width * 4 {
+            return Err(frame_error("v3d: invalid scanout geometry"));
+        }
+        self.info = info;
+        self.set_size(width, height);
+        Ok(())
+    }
+
+    fn render_inner(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        let uploads = self.atlas.take_uploads();
+        let atlas_uploads = uploads.len();
+        self.stats.atlas_uploads += atlas_uploads as u64;
+        for upload in uploads {
+            let kind = upload.kind;
+            if self.upload_atlas(upload)? {
+                match kind {
+                    AtlasKind::Monochrome => self.mono_dirty = true,
+                    AtlasKind::Polychrome => self.poly_dirty = true,
+                }
+            }
+        }
+        let (fb, program, bcl_bytes) = self.build_frame(scene)?;
+        let data_len = fb.data.len();
+        let draw_calls = fb.draws.len();
+        let target_gpu_va = self.target_gpu_va();
+        let mut write_bos = Vec::new();
+        if self.code_dirty {
+            write_bos.push(self.code_bo);
+        }
+        write_bos.push(self.data_bo);
+        write_bos.push(self.bcl_bo);
+        write_bos.push(self.rcl_bo);
+        if self.mono_dirty {
+            write_bos.push(self.mono_bo);
+        }
+        if self.poly_dirty {
+            write_bos.push(self.poly_bo);
+        }
+        let (fence, using_back) = {
+            let mut device = self.device.borrow_mut();
+            device.write_bo(&self.data_bo, 0, &fb.data[..data_len])?;
+            device.write_bo(&self.bcl_bo, 0, &bcl_bytes)?;
+            device.write_bo(&self.rcl_bo, 0, &program.bytes)?;
+            let submit = V3dSubmit {
+                bcl: Some(V3dJobBo {
+                    bo: self.bcl_bo,
+                    end: bcl_bytes.len() as u32,
+                }),
+                rcl: V3dJobBo { bo: self.rcl_bo, end: program.rcl_end as u32 },
+                write_bos,
+                target_gpu_va,
+                tile_alloc_gpu_va: self.tile_alloc_bo.gpu_va,
+                tile_alloc_size: self.tile_alloc_bo.size,
+            };
+            let fence = device.submit(&submit)?;
+            self.stats.gpu_submits += 1;
+            device.wait_fence(fence)?;
+            self.stats.fences_waited += 1;
+            let using_back = target_gpu_va != self.info.front_gpu_va;
+            if using_back != self.scanout_back {
+                device.flip(using_back)?;
+            }
+            (fence, using_back)
+        };
+        self.scanout_back = using_back;
+        self.code_dirty = false;
+        self.mono_dirty = false;
+        self.poly_dirty = false;
+        self.frame_index = self.frame_index.wrapping_add(1);
+        Ok(PresentedFrame {
+            gpu_res_id: Some(target_gpu_va),
+            width: self.width,
+            height: self.height,
+            fence: Some(fence),
+            software: false,
+            primitives: scene.len(),
+            draw_calls,
+            atlas_uploads,
+        })
+    }
+
     fn target_gpu_va(&self) -> u32 {
         if self.frame_index % 2 == 1
             && let Some(back) = self.info.back_gpu_va
@@ -1003,17 +1217,14 @@ impl Drop for V3dPresenter {
             self.scanout_back = false;
         }
         for bo in [
-            Some(self.code_bo),
-            Some(self.data_bo),
-            Some(self.bcl_bo),
-            Some(self.rcl_bo),
-            Some(self.tile_alloc_bo),
+            self.code_bo,
+            self.data_bo,
+            self.bcl_bo,
+            self.rcl_bo,
+            self.tile_alloc_bo,
             self.mono_bo,
             self.poly_bo,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        ] {
             let _ = device.free_bo(&bo);
         }
     }
@@ -1021,67 +1232,27 @@ impl Drop for V3dPresenter {
 
 impl ScenePresenter for V3dPresenter {
     fn resize(&mut self, width: u32, height: u32) -> Result<(), PresenterError> {
-        self.set_size(width, height);
-        Ok(())
+        match self.resize_inner(width, height) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.stats.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     fn render(&mut self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
-        let uploads = self.atlas.take_uploads();
-        let atlas_uploads = uploads.len();
-        for upload in uploads {
-            self.upload_atlas(upload)?;
-        }
-        let (fb, program, bcl_bytes) = self.build_frame(scene)?;
-        let data_len = fb.data.len();
-        let draw_calls = fb.draws.len();
-        let target_gpu_va = self.target_gpu_va();
-        {
-            let mut device = self.device.borrow_mut();
-            device.write_bo(&self.data_bo, 0, &fb.data[..data_len])?;
-            device.write_bo(&self.bcl_bo, 0, &bcl_bytes)?;
-            device.write_bo(&self.rcl_bo, 0, &program.bytes)?;
-            let mut write_bos = vec![
-                self.code_bo,
-                self.data_bo,
-                self.bcl_bo,
-                self.rcl_bo,
-                self.tile_alloc_bo,
-            ];
-            if let Some(bo) = self.mono_bo {
-                write_bos.push(bo);
+        self.stats.render_calls += 1;
+        match self.render_inner(scene) {
+            Ok(frame) => {
+                self.stats.frames_rendered += 1;
+                Ok(frame)
             }
-            if let Some(bo) = self.poly_bo {
-                write_bos.push(bo);
+            Err(err) => {
+                self.stats.render_failures += 1;
+                self.stats.last_error = Some(err.to_string());
+                Err(err)
             }
-            let submit = V3dSubmit {
-                bcl: Some(V3dJobBo {
-                    bo: self.bcl_bo,
-                    end: bcl_bytes.len() as u32,
-                }),
-                rcl: V3dJobBo { bo: self.rcl_bo, end: program.rcl_end as u32 },
-                write_bos,
-                target_gpu_va,
-                tile_alloc_gpu_va: self.tile_alloc_bo.gpu_va,
-                tile_alloc_size: self.tile_alloc_bo.size,
-            };
-            let fence = device.submit(&submit)?;
-            device.wait_fence(fence)?;
-            let using_back = target_gpu_va != self.info.front_gpu_va;
-            if using_back != self.scanout_back {
-                device.flip(using_back)?;
-                self.scanout_back = using_back;
-            }
-            self.frame_index = self.frame_index.wrapping_add(1);
-            return Ok(PresentedFrame {
-                gpu_res_id: Some(target_gpu_va),
-                width: self.width,
-                height: self.height,
-                fence: Some(fence),
-                software: false,
-                primitives: scene.len(),
-                draw_calls,
-                atlas_uploads,
-            });
         }
     }
 

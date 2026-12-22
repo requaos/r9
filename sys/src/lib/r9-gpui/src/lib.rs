@@ -29,7 +29,9 @@ pub mod wsys;
 /// Re-export the Plan 9 watcher used by editor and config reload paths.
 pub use notify_r9 as notify;
 
-pub use atlas::{AtlasError, AtlasKind, AtlasRect, AtlasTile, AtlasUpload, GlyphAtlas, GlyphKey};
+pub use atlas::{
+    AtlasError, AtlasKind, AtlasRect, AtlasStats, AtlasTile, AtlasUpload, GlyphAtlas, GlyphKey,
+};
 pub use display::{DisplayId, PlatformDisplay, R9Display};
 pub use event::{
     Chord, ChordEvent, ChordTracker, ClickDetector, EventLoop, MouseButton, MouseDownEvent,
@@ -49,7 +51,8 @@ pub use software::{SoftwareScenePresenter, SoftwareSurface};
 pub use sync::{R9Semaphore, Rendezvous, WakeHandle};
 pub use v3d::namespace::{NamespaceV3dDevice, V3dMapping, V3dNamespaceIo};
 pub use v3d::presenter::{
-    V3dBo, V3dDevice, V3dDeviceInfo, V3dJobBo, V3dPresenter, V3dSubmit, V3dWindowFactory,
+    V3dBo, V3dDevice, V3dDeviceInfo, V3dJobBo, V3dPresenter, V3dPresenterStats, V3dStats,
+    V3dSubmit, V3dWindowFactory,
 };
 pub use window::{PlatformWindow, R9Window, WindowRenderPath};
 pub use wsys::{

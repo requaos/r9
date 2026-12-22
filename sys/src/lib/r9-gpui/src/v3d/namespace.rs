@@ -10,13 +10,14 @@
 use std::collections::HashMap;
 use std::io;
 #[cfg(target_os = "r9")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::presenter::PresenterError;
-use super::presenter::{V3dBo, V3dDevice, V3dDeviceInfo, V3dSubmit};
+use super::presenter::{V3dBo, V3dDevice, V3dDeviceInfo, V3dStats, V3dSubmit};
 
 const INFO_MAX: usize = 512;
 const REPLY_MAX: usize = 4096;
+const STATS_MAX: usize = 2048;
 
 /// One mapped buffer object.
 pub trait V3dMapping {
@@ -32,6 +33,8 @@ pub trait V3dNamespaceIo {
     fn read_ctl(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn write_fence(&mut self, data: &[u8]) -> io::Result<()>;
     fn read_info(&mut self, out: &mut [u8]) -> io::Result<usize>;
+    /// Read the whole `#G/v3d/stats` snapshot (stateless: offset starts at 0).
+    fn read_stats(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn map_bo(&mut self, slot: u32, len: usize) -> io::Result<Self::Mapping>;
 }
 
@@ -41,6 +44,7 @@ pub struct StdV3dIo {
     ctl: std::fs::File,
     fence: std::fs::File,
     info: std::fs::File,
+    stats_path: PathBuf,
 }
 
 #[cfg(target_os = "r9")]
@@ -51,7 +55,11 @@ impl StdV3dIo {
         let ctl = OpenOptions::new().read(true).write(true).open(v3d.join("ctl"))?;
         let fence = OpenOptions::new().read(true).write(true).open(v3d.join("fence"))?;
         let info = OpenOptions::new().read(true).open(v3d.join("info"))?;
-        Ok(Self { ctl, fence, info })
+        let stats_path = v3d.join("stats");
+        // Validate the read-only stats node now; reads reopen it because
+        // synthetic namespace files track an offset and have no seek.
+        OpenOptions::new().read(true).open(&stats_path)?;
+        Ok(Self { ctl, fence, info, stats_path })
     }
 }
 
@@ -91,6 +99,13 @@ impl V3dNamespaceIo for StdV3dIo {
     fn read_info(&mut self, out: &mut [u8]) -> io::Result<usize> {
         use std::io::Read;
         self.info.read(out)
+    }
+
+    fn read_stats(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use std::fs::OpenOptions;
+        use std::io::Read;
+        let mut stats = OpenOptions::new().read(true).open(&self.stats_path)?;
+        stats.read(out)
     }
 
     fn map_bo(&mut self, slot: u32, len: usize) -> io::Result<Self::Mapping> {
@@ -247,6 +262,42 @@ fn parse_alloc_reply(line: &str) -> Result<V3dBo, PresenterError> {
     Ok(V3dBo { id: slot, gpu_va, size })
 }
 
+fn parse_stats(text: &str) -> Result<V3dStats, PresenterError> {
+    let mut stats = V3dStats::default();
+    let mut seen = [false; 12];
+    let mut tokens = text.split_ascii_whitespace();
+    while let Some(key) = tokens.next() {
+        let value = tokens
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| ProtocolError::new("v3d: bad stats value"))?;
+        let (slot, index) = match key {
+            "attempted" => (&mut stats.attempted, 0usize),
+            "completed" => (&mut stats.completed, 1),
+            "failed" => (&mut stats.failed, 2),
+            "busy_ns" => (&mut stats.busy_ns, 3),
+            "bin_ns" => (&mut stats.bin_ns, 4),
+            "render_ns" => (&mut stats.render_ns, 5),
+            "resets" => (&mut stats.resets, 6),
+            "overflows" => (&mut stats.overflows, 7),
+            "faults" => (&mut stats.faults, 8),
+            "timeouts" => (&mut stats.timeouts, 9),
+            "recoveries" => (&mut stats.recoveries, 10),
+            "recover_failed" => (&mut stats.recover_failed, 11),
+            _ => return Err(ProtocolError::new("v3d: unknown stats field").into()),
+        };
+        if seen[index] {
+            return Err(ProtocolError::new("v3d: duplicate stats field").into());
+        }
+        seen[index] = true;
+        *slot = value;
+    }
+    if !seen.iter().all(|&seen| seen) {
+        return Err(ProtocolError::new("v3d: incomplete stats line").into());
+    }
+    Ok(stats)
+}
+
 impl<I: V3dNamespaceIo> V3dDevice for NamespaceV3dDevice<I> {
     fn info(&mut self) -> Result<V3dDeviceInfo, PresenterError> {
         Ok(self.info)
@@ -311,9 +362,18 @@ impl<I: V3dNamespaceIo> V3dDevice for NamespaceV3dDevice<I> {
         {
             return Err(ProtocolError::new("v3d: BCL BO is not allocated").into());
         }
-        let line = if let Some(bcl) = submit.bcl {
+        let mut write_slots = Vec::new();
+        for bo in &submit.write_bos {
+            if !self.bos.contains_key(&bo.id) {
+                return Err(ProtocolError::new("v3d: write BO is not allocated").into());
+            }
+            if !write_slots.contains(&bo.id) {
+                write_slots.push(bo.id);
+            }
+        }
+        let mut line = if let Some(bcl) = submit.bcl {
             format!(
-                "submit {} {} {} {} {} {} {}\n",
+                "submit {} {} {} {} {} {} {}",
                 bcl.bo.id,
                 bcl.end,
                 submit.rcl.bo.id,
@@ -324,10 +384,15 @@ impl<I: V3dNamespaceIo> V3dDevice for NamespaceV3dDevice<I> {
             )
         } else {
             format!(
-                "submit-rcl {} {} {}\n",
+                "submit-rcl {} {} {}",
                 submit.rcl.bo.id, submit.rcl.end, submit.target_gpu_va
             )
         };
+        line.push_str(" write");
+        for slot in write_slots {
+            line.push_str(&format!(" {slot}"));
+        }
+        line.push('\n');
         self.ctl(&line)?;
         let reply = self.read_reply()?;
         reply
@@ -347,6 +412,31 @@ impl<I: V3dNamespaceIo> V3dDevice for NamespaceV3dDevice<I> {
 
     fn flip(&mut self, back: bool) -> Result<(), PresenterError> {
         self.ctl(if back { "flip 1\n" } else { "flip 0\n" })
+    }
+
+    fn reset(&mut self) -> Result<(), PresenterError> {
+        // Fence reset keeps the wait/reset sequence on one atomic control
+        // path; the kernel also accepts `reset` on ctl.
+        self.io
+            .write_fence(b"reset\n")
+            .map_err(PresenterError::Io)
+    }
+
+    fn stats(&mut self) -> Result<V3dStats, PresenterError> {
+        let mut buf = [0u8; STATS_MAX];
+        let n = self.io.read_stats(&mut buf).map_err(PresenterError::Io)?;
+        if n == 0 {
+            return Err(ProtocolError::new("v3d: empty stats reply").into());
+        }
+        let text = core::str::from_utf8(&buf[..n])
+            .map_err(|_| ProtocolError::new("v3d: stats is not text"))?;
+        parse_stats(text)
+    }
+
+    fn selftest(&mut self) -> Result<(), PresenterError> {
+        // Success is acknowledged by writing `selftest`; failures are
+        // reported as a ctl write error by the kernel node.
+        self.ctl("selftest\n")
     }
 }
 
