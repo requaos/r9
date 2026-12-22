@@ -239,6 +239,7 @@ static VA_SPACE: Lock<drivers::v3d_mmu::MmuAddressSpace> =
 static CORE_DONE: AtomicU32 = AtomicU32::new(0);
 static HUB_DONE: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_FENCE: AtomicU64 = AtomicU64::new(0);
+static WAIT_PID: AtomicU64 = AtomicU64::new(0);
 static FENCE_KIND: AtomicU32 = AtomicU32::new(0);
 static FENCE_DONE: AtomicU64 = AtomicU64::new(0);
 static FAULT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -482,6 +483,46 @@ pub fn irq() {
     service_irq(dev);
 }
 
+fn arm_waiter() -> Option<u64> {
+    let pid = port::kproc::current_pid().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    // Clear any stale wake flag BEFORE publishing the waiter so a completion
+    // IRQ that fires after publication is observed by block().
+    port::smp::prepare_block();
+    WAIT_PID.store(pid, Ordering::Release);
+    Some(pid)
+}
+
+fn clear_waiter(waiter: &mut Option<u64>) {
+    if let Some(pid) = waiter.take() {
+        let _ = WAIT_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+fn wake_waiter() {
+    let pid = WAIT_PID.swap(0, Ordering::AcqRel);
+    if pid != 0 {
+        // IRQ-context wake through the same IRQ-safe PROC_TABLE path used by
+        // other Raspi device IRQs.
+        crate::proc::pipe_wake(&[pid]);
+    }
+}
+
+fn park_waiter(waiter: &mut Option<u64>) {
+    if let Some(pid) = *waiter {
+        port::smp::prepare_block();
+        WAIT_PID.store(pid, Ordering::Release);
+        // Interrupt-backed wait: the V3D IRQ wakes this process as soon as
+        // the fence/status changes. The 1 ms timer bound also keeps the
+        // progress watchdog and lost-wakeup race fallback bounded.
+        let _ = port::kproc::sleep_ms(1);
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 fn service_irq(dev: &'static PlatformV3d) {
     let v3d = V3d::new(&dev.regs, &dev.dma);
     let core = v3d.handle_core_irq();
@@ -539,6 +580,9 @@ fn service_irq(dev: &'static PlatformV3d) {
     }
     if fault_seen {
         FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    if core.raw != 0 || hub.raw != 0 || fault_seen {
+        wake_waiter();
     }
 }
 
@@ -660,6 +704,7 @@ fn recover_after_fault(dev: &'static PlatformV3d) -> Result<()> {
         }
         Err(e) => {
             FAULT_PENDING.store(true, Ordering::Release);
+            WAIT_PID.store(0, Ordering::Release);
             record_diag(DIAG_RECOVER_FAIL, 0, 0);
             Err(e)
         }
@@ -1458,9 +1503,11 @@ impl NativeV3dBackend for PlatformNative {
             PROGRESS_TIMEOUT_MAX_MULTIPLIER,
             control_list_progress(dev),
         );
+        let mut waiter = arm_waiter();
         loop {
             service_irq(dev);
             if FENCE_DONE.load(Ordering::Acquire) >= fence {
+                clear_waiter(&mut waiter);
                 ACTIVE_FENCE.store(0, Ordering::Release);
                 FENCE_KIND.store(0, Ordering::Release);
                 self.release_overflow();
@@ -1472,6 +1519,7 @@ impl NativeV3dBackend for PlatformNative {
                 return Ok(());
             }
             if FAULT_PENDING.load(Ordering::Acquire) {
+                clear_waiter(&mut waiter);
                 let addr = LAST_FAULT_ADDR.load(Ordering::Acquire);
                 let id = LAST_FAULT_ID.load(Ordering::Acquire);
                 port::println!("raspi4b: v3d fence fault addr={addr:#x} id={id:#x}");
@@ -1484,9 +1532,10 @@ impl NativeV3dBackend for PlatformNative {
             if elapsed >= watchdog.deadline() {
                 let snap = control_list_progress(dev);
                 if watchdog.check(elapsed, snap) == ProgressWatchdogAction::Continue {
-                    core::hint::spin_loop();
+                    park_waiter(&mut waiter);
                     continue;
                 }
+                clear_waiter(&mut waiter);
                 let c_int = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CTL_INT_STS);
                 let h_int = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_INT_STS);
                 let vio = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_MMU_VIO_ADDR);
@@ -1508,7 +1557,7 @@ impl NativeV3dBackend for PlatformNative {
                     Err(e) => Err(e),
                 };
             }
-            core::hint::spin_loop();
+            park_waiter(&mut waiter);
         }
     }
 

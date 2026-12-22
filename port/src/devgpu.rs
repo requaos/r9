@@ -964,11 +964,15 @@ pub trait NativeV3dBackend {
 }
 
 struct NativeLive {
-    backend: alloc::boxed::Box<dyn NativeV3dBackend>,
+    /// Taken out while a blocking fence wait releases `LIVE_NATIVE` so a
+    /// sleeping syscall never holds the MCS lock across a scheduler switch.
+    backend: Option<alloc::boxed::Box<dyn NativeV3dBackend>>,
     replies: VecDeque<Vec<u8>>,
     last_fence: u64,
     completed_fence: u64,
 }
+
+const NATIVE_BACKEND_BUSY: &str = "devgpu: native V3D device busy waiting for a fence";
 
 static LIVE_NATIVE: Lock<Option<NativeLive>> = Lock::new("devgpu-native", None);
 
@@ -980,7 +984,7 @@ pub fn publish_native_v3d(backend: alloc::boxed::Box<dyn NativeV3dBackend>) -> R
         return Err("devgpu: native V3D backend published twice");
     }
     *guard = Some(NativeLive {
-        backend,
+        backend: Some(backend),
         replies: VecDeque::new(),
         last_fence: 0,
         completed_fence: 0,
@@ -1100,6 +1104,7 @@ fn parse_write_list(
 }
 
 fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
+    let backend = live.backend.as_mut().ok_or(NATIVE_BACKEND_BUSY)?;
     let text = core::str::from_utf8(buf).map_err(|_| "devgpu: v3d ctl is text")?;
     for line in text.lines() {
         let mut words = line.split_ascii_whitespace();
@@ -1117,7 +1122,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d alloc argument");
                 }
-                let bo = live.backend.alloc_bo(size, align)?;
+                let bo = backend.alloc_bo(size, align)?;
                 live.replies.push_back(
                     alloc::format!("{} {} {}\n", bo.slot, bo.gpu_va, bo.size).into_bytes(),
                 );
@@ -1130,7 +1135,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d free argument");
                 }
-                live.backend.free_bo(slot)?;
+                backend.free_bo(slot)?;
             }
             "write" => {
                 let slot = words
@@ -1146,7 +1151,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     return Err("devgpu: trailing v3d write argument");
                 }
                 let bytes = parse_hex_bytes(hex)?;
-                live.backend.write_bo(slot, offset, &bytes)?;
+                backend.write_bo(slot, offset, &bytes)?;
             }
             "read" => {
                 let slot = words
@@ -1168,7 +1173,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     return Err("devgpu: v3d read too large");
                 }
                 let mut out = alloc::vec![0u8; len as usize];
-                live.backend.read_bo(slot, offset, &mut out)?;
+                backend.read_bo(slot, offset, &mut out)?;
                 live.replies.push_back(format_hex(&out).into_bytes());
             }
             "sync" => {
@@ -1179,7 +1184,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d sync argument");
                 }
-                live.backend.sync_bo(slot)?;
+                backend.sync_bo(slot)?;
             }
             "submit" => {
                 let bcl_slot = words
@@ -1211,7 +1216,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     .and_then(|w| parse_dec_u32(w.as_bytes()))
                     .ok_or("devgpu: v3d submit takes tile alloc size")?;
                 let (write_list, write_bos) = parse_write_list(&mut words)?;
-                let fence = live.backend.submit(&NativeV3dSubmit {
+                let fence = backend.submit(&NativeV3dSubmit {
                     bcl: Some((bcl_slot, bcl_end)),
                     rcl: (rcl_slot, rcl_end),
                     target_gpu_va: target,
@@ -1237,7 +1242,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     .and_then(|w| parse_dec_u32(w.as_bytes()))
                     .ok_or("devgpu: v3d submit-rcl takes target gpu va")?;
                 let (write_list, write_bos) = parse_write_list(&mut words)?;
-                let fence = live.backend.submit(&NativeV3dSubmit {
+                let fence = backend.submit(&NativeV3dSubmit {
                     bcl: None,
                     rcl: (rcl_slot, rcl_end),
                     target_gpu_va: target,
@@ -1260,7 +1265,7 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d submit-csd argument");
                 }
-                let fence = live.backend.submit_csd(cfgs)?;
+                let fence = backend.submit_csd(cfgs)?;
                 live.last_fence = fence;
                 live.replies.push_back(alloc::format!("{fence}\n").into_bytes());
             }
@@ -1272,19 +1277,19 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                 if back > 1 || words.next().is_some() {
                     return Err("devgpu: v3d flip takes 0 or 1");
                 }
-                live.backend.flip(back == 1)?;
+                backend.flip(back == 1)?;
             }
             "reset" => {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d reset argument");
                 }
-                live.backend.reset()?;
+                backend.reset()?;
             }
             "selftest" => {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d selftest argument");
                 }
-                live.backend.selftest()?;
+                backend.selftest()?;
             }
             _ => return Err("devgpu: unknown v3d ctl verb"),
         }
@@ -1293,9 +1298,10 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
 }
 
 fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8>> {
+    let backend = live.backend.as_mut().ok_or(NATIVE_BACKEND_BUSY)?;
     match node {
         NODE_V3D_INFO => {
-            let info = live.backend.info()?;
+            let info = backend.info()?;
             let back = info.back_gpu_va.map_or(0, |va| va as u64);
             Ok(alloc::format!(
                 "v3d 4.2 width {} height {} pitch {} front {} back {}\n",
@@ -1309,14 +1315,14 @@ fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8
         }
         NODE_V3D_FENCE => {
             while live.completed_fence < live.last_fence
-                && live.backend.fence_completed(live.completed_fence + 1)?
+                && backend.fence_completed(live.completed_fence + 1)?
             {
                 live.completed_fence += 1;
             }
             Ok(alloc::format!("{} {}\n", live.completed_fence, live.last_fence).into_bytes())
         }
         NODE_V3D_STATS => {
-            let st = live.backend.stats();
+            let st = backend.stats();
             Ok(alloc::format!(
                 "attempted {} completed {} failed {} busy_ns {} bin_ns {} render_ns {} resets {} overflows {} faults {} timeouts {} recoveries {} recover_failed {}\n",
                 st.attempted,
@@ -1351,7 +1357,7 @@ fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8
     }
 }
 
-fn native_fence_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
+fn native_fence_write(buf: &[u8]) -> Result<()> {
     let text = core::str::from_utf8(buf).map_err(|_| "devgpu: v3d fence is text")?;
     for line in text.lines() {
         let mut words = line.split_ascii_whitespace();
@@ -1360,21 +1366,20 @@ fn native_fence_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
             "wait" => {
                 let fence = match words.next() {
                     Some(w) => parse_dec_u64(w.as_bytes()).ok_or("devgpu: bad fence id")?,
-                    None => live.last_fence,
+                    None => native_live(|live| Ok(live.last_fence))?,
                 };
                 if words.next().is_some() {
                     return Err("devgpu: trailing fence wait argument");
                 }
-                live.backend.wait_fence(fence)?;
-                if fence > live.completed_fence {
-                    live.completed_fence = fence;
-                }
+                native_wait_fence(fence)?;
             }
             "reset" => {
                 if words.next().is_some() {
                     return Err("devgpu: trailing v3d fence reset argument");
                 }
-                live.backend.reset()?;
+                native_live(|live| {
+                    live.backend.as_mut().ok_or(NATIVE_BACKEND_BUSY)?.reset()
+                })?;
             }
             _ => return Err("devgpu: unknown v3d fence verb"),
         }
@@ -1382,11 +1387,32 @@ fn native_fence_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn native_wait_fence(fence: u64) -> Result<()> {
+    // Release LIVE_NATIVE across the blocking wait: the backend sleep/wake
+    // path must not hold an MCS lock while the process is descheduled.
+    let mut backend = {
+        let node = LockNode::new();
+        let mut guard = LIVE_NATIVE.lock(&node);
+        let live = guard.as_mut().ok_or("devgpu: no native V3D device")?;
+        live.backend.take().ok_or(NATIVE_BACKEND_BUSY)?
+    };
+    let result = backend.wait_fence(fence);
+    let node = LockNode::new();
+    let mut guard = LIVE_NATIVE.lock(&node);
+    if let Some(live) = guard.as_mut() {
+        if result.is_ok() && fence > live.completed_fence {
+            live.completed_fence = fence;
+        }
+        live.backend = Some(backend);
+    }
+    result
+}
+
 /// The shared segment behind a native V3D BO slot.
 pub fn native_bo_segment(slot: u32) -> Option<crate::attach::SharedId> {
     let node = LockNode::new();
     let mut guard = LIVE_NATIVE.lock(&node);
-    guard.as_mut()?.backend.bo_segment(slot)
+    guard.as_mut()?.backend.as_mut()?.bo_segment(slot)
 }
 
 // ---------------------------------------------------------------------------
@@ -3881,7 +3907,7 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         match node {
             NODE_V3D_CTL => native_live(|live| native_ctl_write(live, buf))?,
             NODE_V3D_FENCE => {
-                native_live(|live| native_fence_write(live, buf))?;
+                native_fence_write(buf)?;
                 c.offset = 0;
             }
             _ => return Err("devgpu: file is not writable"),
