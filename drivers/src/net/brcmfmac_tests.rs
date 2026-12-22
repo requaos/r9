@@ -362,7 +362,7 @@ fn sdio_init_configures_cccr_blocksizes_and_clock() {
     let mut d = Brcmf::new(MockSdio::new());
     d.init_sdio().unwrap();
     let m = d.bus();
-    assert_eq!(m.reg(SDIO_FUNC0, CCCR_IOEX) & (IOEX_FUNC1 | IOEX_FUNC2), IOEX_FUNC1 | IOEX_FUNC2);
+    assert_eq!(m.reg(SDIO_FUNC0, CCCR_IOEX) & (IOEX_FUNC1 | IOEX_FUNC2), IOEX_FUNC1);
     assert_eq!(m.reg(SDIO_FUNC0, CCCR_BUS_IF_CTRL) & BUS_IF_CTRL_4BIT, BUS_IF_CTRL_4BIT);
     assert_eq!(m.reg(SDIO_FUNC0, CCCR_HIGH_SPEED) & HIGH_SPEED_ENABLE, HIGH_SPEED_ENABLE);
     let f1 = u16::from(m.reg(SDIO_FUNC0, FBR_FUNC1_BLOCK_SIZE_LO))
@@ -427,7 +427,7 @@ fn backplane_window_switching_and_32bit_rw() {
             Op::Cmd53Read {
                 func: SDIO_FUNC1,
                 addr: SBSDIO_SB_ACCESS_2_4B_FLAG,
-                incr: false,
+                incr: true,
                 block_mode: false,
                 len: 4,
             }

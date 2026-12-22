@@ -1774,9 +1774,20 @@ fn init_wifi(dt: &DeviceTree) {
         Box::leak(Box::new(Emmc1Mmio32::new(leaked_block)));
     let mut host = Sdhci::new(mmio);
     host.set_poll_limit(200_000);
-    let base_clk = host.capabilities().base_clock_hz;
-    let init_div = sdhci_clock_divider(base_clk, 400_000, 256);
-    let run_div = sdhci_clock_divider(base_clk, 25_000_000, 4);
+    let cap_clk = host.capabilities().base_clock_hz;
+    // BCM2835 legacy EMMC1 often reports CAP0=0; query VideoCore GET_CLOCK_RATE (EMMC=1).
+    let base_clk = if cap_clk != 0 {
+        cap_clk
+    } else {
+        let mut msg = [8u32 * 4, 0, 0x0003_0002, 8, 0, 1, 0, 0];
+        if mailbox::raw_property_call(&mut msg).is_ok() && msg[6] != 0 {
+            msg[6]
+        } else {
+            250_000_000
+        }
+    };
+    let init_div = sdhci_clock_divider(base_clk, 400_000, 312);
+    let run_div = sdhci_clock_divider(base_clk, 12_500_000, 10);
     if host.reset_all().is_err()
         || host.set_bus_power(BusVoltage::V3_3).is_err()
         || host.set_clock_divider(init_div).is_err()
@@ -1851,7 +1862,12 @@ fn init_wifi(dt: &DeviceTree) {
         let chip = dev.probe_chip().map_err(|e| {
             let sts = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_PRESENT_STATE);
             let irq = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_NORMAL_INT_STAT);
-            println!("raspi4b: wifi step=probe_chip err={e} sts={sts:#x} irq={irq:#x}");
+            let ctl0 = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_HOST_CONTROL1);
+            let ctl1 = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_CLOCK_CONTROL);
+            let blks = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_BLOCK_SIZE);
+            println!(
+                "raspi4b: wifi step=probe_chip err={e} clk={base_clk} div={run_div} sts={sts:#x} irq={irq:#x} ctl0={ctl0:#x} ctl1={ctl1:#x} blks={blks:#x}"
+            );
             e
         })?;
         println!("raspi4b: wifi chip={chip:#x}");

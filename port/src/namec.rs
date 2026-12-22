@@ -160,7 +160,6 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // Part B): a ctl file starts the kernel listener or dials +
         // mounts into the caller's namespace.
         'm' => crate::mesh::attach(spec),
-        #[cfg(dev_gpu)]
         'G' => crate::devgpu::attach(),
         #[cfg(dev_vport)]
         'P' => crate::devvirtioport::attach(),

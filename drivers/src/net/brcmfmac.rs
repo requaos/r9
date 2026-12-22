@@ -791,7 +791,7 @@ impl<B: SdioBus> Brcmf<B> {
 
     pub fn init_sdio(&mut self) -> Result<()> {
         let ioex = self.bus.cmd52_read(SDIO_FUNC0, CCCR_IOEX)?;
-        self.bus.cmd52_write(SDIO_FUNC0, CCCR_IOEX, ioex | IOEX_FUNC1 | IOEX_FUNC2)?;
+        self.bus.cmd52_write(SDIO_FUNC0, CCCR_IOEX, ioex | IOEX_FUNC1)?;
         self.poll_cmd52(
             SDIO_FUNC0,
             CCCR_IORX,
@@ -801,7 +801,8 @@ impl<B: SdioBus> Brcmf<B> {
         )?;
         let _ = self.bus.cmd52_read(SDIO_FUNC0, CCCR_INTX)?;
         let ifc = self.bus.cmd52_read(SDIO_FUNC0, CCCR_BUS_IF_CTRL)?;
-        self.bus.cmd52_write(SDIO_FUNC0, CCCR_BUS_IF_CTRL, ifc | BUS_IF_CTRL_4BIT)?;
+        // Set 4-bit bus width and CD_DISABLE (0x80) to disconnect DAT3 card-detect pull-up.
+        self.bus.cmd52_write(SDIO_FUNC0, CCCR_BUS_IF_CTRL, ifc | BUS_IF_CTRL_4BIT | 0x80)?;
         let hs = self.bus.cmd52_read(SDIO_FUNC0, CCCR_HIGH_SPEED)?;
         self.bus.cmd52_write(SDIO_FUNC0, CCCR_HIGH_SPEED, hs | HIGH_SPEED_ENABLE)?;
         self.write_block_size(
@@ -875,14 +876,14 @@ impl<B: SdioBus> Brcmf<B> {
         self.set_backplane_window(addr)?;
         let off = (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG;
         let mut buf = [0u8; 4];
-        self.bus.cmd53_read(SDIO_FUNC1, off, false, false, &mut buf)?;
+        self.bus.cmd53_read(SDIO_FUNC1, off, true, false, &mut buf)?;
         Ok(u32::from_le_bytes(buf))
     }
 
     pub fn backplane_write32(&mut self, addr: u32, val: u32) -> Result<()> {
         self.set_backplane_window(addr)?;
         let off = (addr & SBSDIO_SB_OFT_ADDR_MASK) | SBSDIO_SB_ACCESS_2_4B_FLAG;
-        self.bus.cmd53_write(SDIO_FUNC1, off, false, false, &val.to_le_bytes())
+        self.bus.cmd53_write(SDIO_FUNC1, off, true, false, &val.to_le_bytes())
     }
 
     pub fn backplane_read(&mut self, mut addr: u32, buf: &mut [u8]) -> Result<()> {
@@ -966,6 +967,8 @@ impl<B: SdioBus> Brcmf<B> {
     }
 
     pub fn wait_f2_ready(&mut self) -> Result<()> {
+        let ioex = self.bus.cmd52_read(SDIO_FUNC0, CCCR_IOEX)?;
+        self.bus.cmd52_write(SDIO_FUNC0, CCCR_IOEX, ioex | IOEX_FUNC1 | IOEX_FUNC2)?;
         self.poll_cmd52(SDIO_FUNC0, CCCR_IORX, F2_READY, F2_READY, "brcmf: F2 ready timeout")?;
         Ok(())
     }

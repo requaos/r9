@@ -835,11 +835,26 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
         Ok(count as u16)
     }
 
-    fn pio_transfer(&self, from_card: bool, block_len: usize, buf: &mut [u8]) -> Result<()> {
+    fn wait_pio_ready(&self, from_card: bool) -> Result<()> {
         let ready_bit = if from_card { NORMAL_INT_BUF_READ_READY } else { NORMAL_INT_BUF_WRITE_READY };
+        let present_bit = if from_card { PRESENT_BUF_READ_ENABLE } else { PRESENT_BUF_WRITE_ENABLE };
+        for _ in 0..self.poll_limit {
+            let normal = self.regs.read16(REG_NORMAL_INT_STAT);
+            self.check_error(normal)?;
+            if normal & ready_bit != 0 {
+                self.regs.write16(REG_NORMAL_INT_STAT, ready_bit);
+                return Ok(());
+            }
+            if self.regs.read32(REG_PRESENT_STATE) & present_bit != 0 {
+                return Ok(());
+            }
+        }
+        Err("sdhci buffer timeout")
+    }
+
+    fn pio_transfer(&self, from_card: bool, block_len: usize, buf: &mut [u8]) -> Result<()> {
         for chunk in buf.chunks_mut(block_len.max(1)) {
-            self.wait_bits(ready_bit)
-                .map_err(|e| if e == "sdhci poll timeout" { "sdhci buffer timeout" } else { e })?;
+            self.wait_pio_ready(from_card)?;
             let words = chunk.len().div_ceil(4);
             if from_card {
                 for index in 0..words {
@@ -868,6 +883,9 @@ impl<'a, R: SdhciRegs, D: SdhciDma> Sdhci<'a, R, D> {
     fn data_transfer(&self, cmd: Command, spec: TransferSpec, buf: &mut [u8]) -> Result<()> {
         let dir = if spec.from_card { DmaDirection::FromCard } else { DmaDirection::ToCard };
         self.wait_inhibit(true)?;
+        // Clear any stale interrupt status bits (e.g. XFER_COMPLETE from a prior R1b CMD7).
+        self.regs.write16(REG_NORMAL_INT_STAT, 0x00FF);
+        self.regs.write16(REG_ERROR_INT_STAT, 0xFFFF);
         let dma = self.dma;
         let dma_addr = if let Some(seam) = dma {
             let raw = seam.prepare_dma(buf, dir)?;

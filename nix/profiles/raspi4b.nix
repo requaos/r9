@@ -96,6 +96,7 @@
     /bin/bind -a '#l' /net || echo -n
     /bin/bind -a '#I' /net || echo -n
     /bin/bind '#i/mouse' /dev/mouse || echo -n
+    /bin/bind '#G' /dev/gpu || echo -n
     /bin/ipconfig loopback /dev/null || echo -n
     if(! /bin/ipconfig -D ether /net/ether0)
         echo 'desktop-services: DHCP unavailable; continuing offline'

@@ -107,6 +107,8 @@ impl V3dDesktop {
         }
         if let Some((prefix, err)) = last_err {
             eprintln!("rio: v3d probe via {prefix}/v3d failed: {err}");
+        } else {
+            eprintln!("rio: v3d unavailable on /dev/gpu and #G; using /dev/draw software presenter");
         }
         None
     }
