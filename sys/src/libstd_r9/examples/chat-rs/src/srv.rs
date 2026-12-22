@@ -8,9 +8,12 @@
 //! Tier-0 principal sees no room metadata and no transcript bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use r9_9p::{DMDIR, Fid, Handler, OREAD, Qid, Result as P9Result, Stat};
+use r9_9p::{
+    DMDIR, Fid, Handler, OREAD, Qid, Result as P9Result, STREAM_OPEN_READ, Stat, VolatilityClass,
+};
 use r9_rbac::{
     DecodedPolicy, DecodedRbacHeader, PermMask, PolicyScopeIndex, PrincipalRecord, ProviderRecord,
     ScopeMode, ScopeRecord, ScopeRuleEntry,
@@ -28,6 +31,7 @@ const FIRST_ROOM_SCOPE: u16 = 16;
 const ROLE_BASE: u16 = 1;
 const ROLE_PUBLIC: u16 = 2;
 const FIRST_ROOM_ROLE: u16 = 0x0100;
+const STREAM_CREDIT_WINDOW: u32 = 64 * 1024;
 
 /// A verified R9RBAC01 image.  The evaluator only needs the folded tables.
 pub type CompiledPolicy = DecodedPolicy;
@@ -47,18 +51,27 @@ pub struct ChatState {
     acl_seq: u64,
     next_message: u64,
     clock: u64,
+    changed: Arc<Condvar>,
 }
 
 impl ChatState {
     fn empty() -> Self {
         let rooms = BTreeMap::new();
         let acl = Acl::compile(&rooms, 1);
-        Self { rooms, acl, acl_seq: 1, next_message: 1, clock: 1 }
+        Self {
+            rooms,
+            acl,
+            acl_seq: 1,
+            next_message: 1,
+            clock: 1,
+            changed: Arc::new(Condvar::new()),
+        }
     }
 
     fn rebuild(&mut self) {
         self.acl_seq = self.acl_seq.saturating_add(1);
         self.acl = Acl::compile(&self.rooms, self.acl_seq);
+        self.changed.notify_all();
     }
 
     fn create_room(&mut self, owner: u32, name: &str, mode: RoomMode) -> Result<RoomInfo, String> {
@@ -142,6 +155,7 @@ impl ChatState {
         };
         some_room.messages.push(message.clone());
         some_room.info.messages = some_room.messages.len();
+        self.changed.notify_all();
         Ok(message)
     }
 
@@ -725,14 +739,8 @@ impl Handler for ChatServer {
                 if !state.room_readable(principal, room) {
                     return Err(String::from("permission denied"));
                 }
-                let mut text = String::new();
-                for message in state
-                    .transcript(principal, room)
+                room_log_bytes(&state, principal, room)
                     .map_err(|_| String::from("permission denied"))?
-                {
-                    text.push_str(&message.encode());
-                }
-                text.into_bytes()
             }
             ChatNode::RoomPost(_) => return Err(String::from("write only")),
             ChatNode::RoomMembers(room) => {
@@ -850,6 +858,104 @@ impl Handler for ChatServer {
         }
         Ok(self.stat_record(&state, node, principal))
     }
+
+    fn volatility(&self, _fid: &Fid<Self::Aux>) -> VolatilityClass {
+        // Every chat node reflects shared live state: transcripts grow and
+        // listings/metadata change with posts, membership and room edits.
+        VolatilityClass::Volatile
+    }
+
+    fn stream_marked(&self, fid: &Fid<Self::Aux>) -> bool {
+        matches!(
+            fid.aux.as_ref().and_then(|aux| aux.node.as_ref()),
+            Some(ChatNode::RoomLog(_))
+        )
+    }
+
+    fn stream_open(
+        &mut self,
+        fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        flags: u16,
+        _offset: u64,
+    ) -> P9Result<u32> {
+        let node = fid
+            .aux
+            .as_ref()
+            .and_then(|aux| aux.node.as_ref())
+            .cloned()
+            .ok_or_else(|| String::from("unknown fid"))?;
+        if !matches!(node, ChatNode::RoomLog(_)) {
+            return Err(String::from("stream not supported"));
+        }
+        if flags & STREAM_OPEN_READ == 0 {
+            return Err(String::from("stream is not open for reading"));
+        }
+        Ok(STREAM_CREDIT_WINDOW)
+    }
+
+    fn stream_read(
+        &mut self,
+        fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        offset: u64,
+        count: u32,
+        deadline_ns: Option<u64>,
+    ) -> P9Result<Vec<u8>> {
+        let aux = fid.aux.as_ref().ok_or_else(|| String::from("unknown fid"))?;
+        let node = aux.node.clone().ok_or_else(|| String::from("unknown fid"))?;
+        let principal = aux.principal;
+        if principal.is_anonymous() {
+            return Err(String::from("permission denied"));
+        }
+        let ChatNode::RoomLog(room) = node else {
+            let offset = i64::try_from(offset).map_err(|_| String::from("bad offset"))?;
+            let mut buf = vec![0u8; count as usize];
+            let n = self.read(fid, offset, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        };
+        let started = Instant::now();
+        let budget = deadline_ns.map(Duration::from_nanos);
+        loop {
+            let state = self.state();
+            if !state.room_readable(principal, &room) {
+                return Err(String::from("permission denied"));
+            }
+            let bytes = room_log_bytes(&state, principal, &room)
+                .map_err(|_| String::from("permission denied"))?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            if start < bytes.len() {
+                let end = start.saturating_add(count as usize).min(bytes.len());
+                return Ok(bytes[start..end].to_vec());
+            }
+            let Some(budget) = budget else {
+                return Ok(Vec::new());
+            };
+            let remaining = budget.checked_sub(started.elapsed()).unwrap_or(Duration::ZERO);
+            if remaining.is_zero() {
+                return Ok(Vec::new());
+            }
+            let changed = Arc::clone(&state.changed);
+            let (state, _) = changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(state);
+        }
+    }
+
+    fn stream_credit(
+        &mut self,
+        _fid: &mut Fid<Self::Aux>,
+        _stream_id: u32,
+        count: u32,
+    ) -> P9Result<u32> {
+        Ok(if count == 0 { STREAM_CREDIT_WINDOW } else { count.min(STREAM_CREDIT_WINDOW) })
+    }
+
+    fn stream_fin(&mut self, _fid: &mut Fid<Self::Aux>, _stream_id: u32) -> P9Result<()> {
+        Ok(())
+    }
 }
 
 impl ChatServer {
@@ -961,6 +1067,18 @@ fn members_text(state: &ChatState, room: &str) -> String {
         out.push_str(&format!("uid {} {} {rights}\n", uid, crate::model::name_for_uid(*uid)));
     }
     out
+}
+
+fn room_log_bytes(
+    state: &ChatState,
+    principal: Principal,
+    room: &str,
+) -> Result<Vec<u8>, String> {
+    let mut text = String::new();
+    for message in state.transcript(principal, room)? {
+        text.push_str(&message.encode());
+    }
+    Ok(text.into_bytes())
 }
 
 fn slice_at(data: &[u8], offset: i64, count: usize) -> Vec<u8> {

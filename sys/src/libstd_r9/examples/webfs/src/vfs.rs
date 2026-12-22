@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use r9_9p::{DMDIR, Fid, Handler, Qid, Result, Stat};
+use r9_9p::{
+    DMDIR, Fid, Handler, Qid, Result, STREAM_OPEN_READ, Stat, VolatilityClass,
+};
 
 use crate::http::{self, FetchRequest, Method};
 use crate::url::{Url, validate_url_text};
@@ -11,6 +13,7 @@ const DEFAULT_USER_AGENT: &str = "webfs";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_REDIRECTS: usize = 10;
 const MAX_CTL_LINE: usize = 4096;
+const STREAM_CREDIT_WINDOW: u32 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParsedField {
@@ -645,5 +648,67 @@ impl Handler for WebFs {
     fn stat(&mut self, fid: &Fid<Node>) -> Result<Stat> {
         let node = Self::node_of(fid);
         Ok(self.stat_of(&node, &fid.uid))
+    }
+
+    fn volatility(&self, _fid: &Fid<Node>) -> VolatilityClass {
+        // Bodies, ctl replies, parsed fields and fetched headers are all
+        // synthetic snapshots of mutable connection state.
+        VolatilityClass::Volatile
+    }
+
+    fn stream_marked(&self, fid: &Fid<Node>) -> bool {
+        matches!(Self::node_of(fid), Node::Body(_))
+    }
+
+    fn stream_open(
+        &mut self,
+        fid: &mut Fid<Node>,
+        _stream_id: u32,
+        flags: u16,
+        _offset: u64,
+    ) -> Result<u32> {
+        let Node::Body(id) = Self::node_of(fid) else {
+            return Err("stream not supported".into());
+        };
+        if flags & STREAM_OPEN_READ == 0 {
+            return Err("stream is not open for reading".into());
+        }
+        self.ensure_fetched(id)?;
+        Ok(STREAM_CREDIT_WINDOW)
+    }
+
+    fn stream_read(
+        &mut self,
+        fid: &mut Fid<Node>,
+        _stream_id: u32,
+        offset: u64,
+        count: u32,
+        _deadline_ns: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let Node::Body(id) = Self::node_of(fid) else {
+            return Err("stream not supported".into());
+        };
+        self.ensure_fetched(id)?;
+        let conn = self.conns.get(&id).ok_or_else(|| format!("webfs: no connection {id}"))?;
+        let body = conn.fetched.as_deref().unwrap_or(&[]);
+        let start = usize::try_from(offset).map_err(|_| "bad offset".to_string())?;
+        if start >= body.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(count as usize).min(body.len());
+        Ok(body[start..end].to_vec())
+    }
+
+    fn stream_credit(
+        &mut self,
+        _fid: &mut Fid<Node>,
+        _stream_id: u32,
+        count: u32,
+    ) -> Result<u32> {
+        Ok(if count == 0 { STREAM_CREDIT_WINDOW } else { count.min(STREAM_CREDIT_WINDOW) })
+    }
+
+    fn stream_fin(&mut self, _fid: &mut Fid<Node>, _stream_id: u32) -> Result<()> {
+        Ok(())
     }
 }
