@@ -731,37 +731,23 @@ fn init_emmc2(dt: &DeviceTree) {
     }
     let _ = host.set_block_len(512);
     let _ = host.set_clock_divider(run_div);
+    // BCM2711 EMMC2 carries Linux's SDHCI_QUIRK_NO_HISPD_BIT (setting
+    // HOST_CONTROL1_HIGH_SPEED violates HS50 data hold time on writes), so run
+    // at 4-bit 25 MHz Default Speed: 4x faster than 1-bit with clean write margins.
     let mut bus_width = if host.set_sd_bus_width_4bit(rca).is_ok() {
         4u8
     } else {
         let _ = host.set_bus_width(BusWidth::Bits1);
         1u8
     };
-    let mut hs_enabled = false;
-    let mut active_div = run_div;
-    if host.switch_high_speed().unwrap_or(false) {
-        let hs_div = sdhci_clock_divider(base_clk, 50_000_000, 1);
-        if host.set_clock_divider(hs_div).is_ok() {
-            wait_us(1_000);
-            hs_enabled = true;
-            active_div = hs_div;
-        }
-    }
     let mut mbr = [0u8; 512];
-    if host.read_blocks(0, 512, &mut mbr).is_err() {
-        // Fall back to safe 25 MHz (and 1-bit if still failing) if a card rejects 50 MHz HS.
-        if hs_enabled {
-            let _ = host.set_high_speed(false);
-            let _ = host.set_clock_divider(run_div);
-            hs_enabled = false;
-            active_div = run_div;
-        }
-        if host.read_blocks(0, 512, &mut mbr).is_err() && bus_width == 4 {
-            let _ = host.app_cmd(rca).and_then(|_| host.send_command(Command::new(6, 0, ResponseType::R1)));
-            let _ = host.set_bus_width(BusWidth::Bits1);
-            bus_width = 1;
-            let _ = host.read_blocks(0, 512, &mut mbr);
-        }
+    if host.read_blocks(0, 512, &mut mbr).is_err() && bus_width == 4 {
+        let _ = host
+            .app_cmd(rca)
+            .and_then(|_| host.send_command(Command::new(6, 0, ResponseType::R1)));
+        let _ = host.set_bus_width(BusWidth::Bits1);
+        bus_width = 1;
+        let _ = host.read_blocks(0, 512, &mut mbr);
     }
     {
         let node = LockNode::new();
@@ -787,7 +773,7 @@ fn init_emmc2(dt: &DeviceTree) {
         port::devsd::register_mbr_partitions(0, &mbr);
     }
     println!(
-        "raspi4b: emmc2 sd0 ready @ {base:#x} sectors={sectors} sdhc={sdhc} width={bus_width} hs={hs_enabled} div={active_div}"
+        "raspi4b: emmc2 sd0 ready @ {base:#x} sectors={sectors} sdhc={sdhc} width={bus_width} hs=false div={run_div}"
     );
 }
 
