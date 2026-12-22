@@ -58,6 +58,7 @@ struct Core {
     log: LogBuf,
     err: String,
     fss: FsState,
+    vault: Option<::factotum::vault::VaultSession>,
 }
 
 impl Core {
@@ -70,6 +71,7 @@ impl Core {
             log: LogBuf::new(),
             err: String::new(),
             fss: FsState::new("glenda".into()),
+            vault: None,
         };
         for k in keys {
             let mut ctx = c.ctx();
@@ -90,12 +92,14 @@ impl Core {
             log: &mut self.log,
             last_err: &mut self.err,
             env: &mut self.env,
+            vault: &mut self.vault,
         }
     }
 }
 
 impl RpcLine for Core {
     fn rpc(&mut self, line: &[u8]) -> Result<Vec<u8>, String> {
+        let mut vault = None;
         let mut ctx = CoreCtx {
             ring: &mut self.ring,
             owner: "glenda",
@@ -107,6 +111,7 @@ impl RpcLine for Core {
             log: &mut self.log,
             last_err: &mut self.err,
             env: &mut self.env,
+            vault: &mut vault,
         };
         rpc_write(&mut self.fss, line)?;
         let mut out = vec![0u8; 4096];
