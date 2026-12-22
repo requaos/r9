@@ -101,6 +101,7 @@ pub struct V3dPresenterStats {
     pub atlas_inserts: u64,
     pub atlas_updates: u64,
     pub atlas_exhaustions: u64,
+    pub atlas_evictions: u64,
     pub atlas_clears: u64,
     pub atlas_mono_clears: u64,
     pub atlas_poly_clears: u64,
@@ -124,6 +125,7 @@ impl V3dPresenterStats {
         self.atlas_inserts += other.atlas_inserts;
         self.atlas_updates += other.atlas_updates;
         self.atlas_exhaustions += other.atlas_exhaustions;
+        self.atlas_evictions += other.atlas_evictions;
         self.atlas_clears += other.atlas_clears;
         self.atlas_mono_clears += other.atlas_mono_clears;
         self.atlas_poly_clears += other.atlas_poly_clears;
@@ -856,6 +858,7 @@ impl V3dPresenter {
         stats.atlas_inserts = atlas.inserts;
         stats.atlas_updates = atlas.updates;
         stats.atlas_exhaustions = atlas.exhausted;
+        stats.atlas_evictions = atlas.evictions;
         stats.atlas_clears = atlas.clears;
         stats.atlas_mono_clears = atlas.mono_clears;
         stats.atlas_poly_clears = atlas.poly_clears;

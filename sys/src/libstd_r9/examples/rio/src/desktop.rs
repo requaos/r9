@@ -2451,6 +2451,7 @@ pub struct PerfCounters {
     pub atlas_mono_resets: u64,
     pub atlas_poly_resets: u64,
     pub atlas_exhaustions: u64,
+    pub atlas_evictions: u64,
     pub atlas_uploads: u64,
     pub atlas_bytes: u64,
     pub v3d_bo_allocs: u64,
@@ -2490,6 +2491,7 @@ impl PerfCounters {
             atlas_mono_resets: self.atlas_mono_resets - earlier.atlas_mono_resets,
             atlas_poly_resets: self.atlas_poly_resets - earlier.atlas_poly_resets,
             atlas_exhaustions: self.atlas_exhaustions - earlier.atlas_exhaustions,
+            atlas_evictions: self.atlas_evictions - earlier.atlas_evictions,
             atlas_uploads: self.atlas_uploads - earlier.atlas_uploads,
             atlas_bytes: self.atlas_bytes - earlier.atlas_bytes,
             v3d_bo_allocs: self.v3d_bo_allocs - earlier.v3d_bo_allocs,
@@ -3917,6 +3919,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
             perf.atlas_mono_resets = v3d.atlas_mono_resets;
             perf.atlas_poly_resets = v3d.atlas_poly_resets;
             perf.atlas_exhaustions = v3d.atlas_exhaustions;
+            perf.atlas_evictions = v3d.atlas_evictions;
             perf.atlas_uploads = v3d.atlas_uploads;
             perf.atlas_bytes = v3d.atlas_bytes;
             perf.v3d_bo_allocs = v3d.bo_allocs;

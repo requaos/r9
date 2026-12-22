@@ -1,9 +1,11 @@
-//! CPU-side glyph and icon atlas with shelf packing.
+//! CPU-side glyph and icon atlas with best-fit rectangle packing and LRU
+//! eviction.
 //!
 //! The renderer uploads the returned tiles into the `#G` atlas textures;
 //! the atlas itself is pure safe Rust so the fallback path can still use
 //! tile metadata.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -75,7 +77,7 @@ pub struct AtlasUpload {
 /// A failed atlas placement.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum AtlasError {
-    /// The shelf allocator ran out of room.
+    /// The allocator ran out of room.
     Exhausted,
     /// The pixel buffer is not `width * height * bpp`.
     InvalidPixels { expected: usize, actual: usize },
@@ -100,12 +102,13 @@ impl fmt::Display for AtlasError {
 
 impl std::error::Error for AtlasError {}
 
-/// Cumulative atlas placement, exhaustion, and reset counters.
+/// Cumulative atlas placement, exhaustion, eviction, and reset counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AtlasStats {
     pub inserts: u64,
     pub updates: u64,
     pub exhausted: u64,
+    pub evictions: u64,
     pub clears: u64,
     pub mono_clears: u64,
     pub poly_clears: u64,
@@ -116,9 +119,7 @@ struct Plane {
     height: u32,
     image: u64,
     pixels: Vec<u8>,
-    cursor_x: u32,
-    cursor_y: u32,
-    row_height: u32,
+    free: Vec<AtlasRect>,
 }
 
 impl Plane {
@@ -128,37 +129,116 @@ impl Plane {
             height,
             image,
             pixels: vec![0; width as usize * height as usize * bpp],
-            cursor_x: 0,
-            cursor_y: 0,
-            row_height: 0,
+            free: vec![AtlasRect::new(0, 0, width, height)],
         }
     }
 
     fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        if width > self.width || height > self.height {
+        if width == 0 || height == 0 || width > self.width || height > self.height {
             return None;
         }
-        if self.cursor_x + width > self.width {
-            self.cursor_x = 0;
-            self.cursor_y = self.cursor_y.saturating_add(self.row_height);
-            self.row_height = 0;
+        let mut best: Option<(usize, u64)> = None;
+        for (i, r) in self.free.iter().enumerate() {
+            if r.width >= width && r.height >= height {
+                let waste = u64::from(r.width) * u64::from(r.height)
+                    - u64::from(width) * u64::from(height);
+                if best.is_none_or(|(_, best_waste)| waste < best_waste) {
+                    best = Some((i, waste));
+                }
+            }
         }
-        if self.cursor_y + height > self.height {
-            return None;
+        let (idx, _) = best?;
+        let rect = self.free.swap_remove(idx);
+        let right_w = rect.width - width;
+        let bottom_h = rect.height - height;
+        if right_w > 0 {
+            self.free.push(AtlasRect::new(rect.x + width, rect.y, right_w, height));
         }
-        let position = (self.cursor_x, self.cursor_y);
-        self.cursor_x += width;
-        self.row_height = self.row_height.max(height);
-        Some(position)
+        if bottom_h > 0 {
+            self.free.push(AtlasRect::new(rect.x, rect.y + height, rect.width, bottom_h));
+        }
+        self.coalesce_free();
+        Some((rect.x, rect.y))
+    }
+
+    fn release(&mut self, rect: AtlasRect) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        self.free.push(rect);
+        self.coalesce_free();
+    }
+
+    fn coalesce_free(&mut self) {
+        loop {
+            let mut merged = false;
+            'outer: for i in 0..self.free.len() {
+                for j in (i + 1)..self.free.len() {
+                    let a = self.free[i];
+                    let b = self.free[j];
+                    let union = if a.x == b.x
+                        && a.width == b.width
+                        && (a.y.saturating_add(a.height) == b.y
+                            || b.y.saturating_add(b.height) == a.y)
+                    {
+                        Some(AtlasRect::new(
+                            a.x,
+                            a.y.min(b.y),
+                            a.width,
+                            a.height.saturating_add(b.height),
+                        ))
+                    } else if a.y == b.y
+                        && a.height == b.height
+                        && (a.x.saturating_add(a.width) == b.x
+                            || b.x.saturating_add(b.width) == a.x)
+                    {
+                        Some(AtlasRect::new(
+                            a.x.min(b.x),
+                            a.y,
+                            a.width.saturating_add(b.width),
+                            a.height,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(union) = union {
+                        self.free.swap_remove(j);
+                        self.free[i] = union;
+                        merged = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
     }
 }
 
-/// A 1-pixel padded shelf-packed atlas.
+struct AtlasEntry {
+    tile: AtlasTile,
+    last_used: Cell<u64>,
+}
+
+fn rects_intersect(a: AtlasRect, b: AtlasRect) -> bool {
+    u64::from(a.x) < u64::from(b.x) + u64::from(b.width)
+        && u64::from(b.x) < u64::from(a.x) + u64::from(a.width)
+        && u64::from(a.y) < u64::from(b.y) + u64::from(b.height)
+        && u64::from(b.y) < u64::from(a.y) + u64::from(a.height)
+}
+
+fn key_order(a: &GlyphKey, b: &GlyphKey) -> std::cmp::Ordering {
+    (a.font_id, a.glyph_id, a.size_px).cmp(&(b.font_id, b.glyph_id, b.size_px))
+}
+
+/// A 1-pixel padded rectangle-packed atlas with LRU eviction.
 pub struct GlyphAtlas {
     mono: Plane,
     poly: Plane,
-    tiles: HashMap<GlyphKey, AtlasTile>,
+    tiles: HashMap<GlyphKey, AtlasEntry>,
     pending: Vec<AtlasUpload>,
+    epoch: Cell<u64>,
     stats: AtlasStats,
 }
 
@@ -175,6 +255,7 @@ impl GlyphAtlas {
             poly: Plane::new(width, height, poly_image, 4),
             tiles: HashMap::new(),
             pending: Vec::new(),
+            epoch: Cell::new(0),
             stats: AtlasStats::default(),
         }
     }
@@ -191,12 +272,38 @@ impl GlyphAtlas {
         self.tiles.len()
     }
 
-    pub fn tile(&self, key: &GlyphKey) -> Option<AtlasTile> {
-        self.tiles.get(key).copied()
+    pub fn dimensions(&self, kind: AtlasKind) -> (u32, u32) {
+        let plane = match kind {
+            AtlasKind::Monochrome => &self.mono,
+            AtlasKind::Polychrome => &self.poly,
+        };
+        (plane.width, plane.height)
     }
 
-    /// Place a rasterized tile and queue its upload.  Existing keys are
-    /// stable, so a shaped line never moves under the renderer.
+    pub fn contains(&self, key: &GlyphKey) -> bool {
+        self.tiles.contains_key(key)
+    }
+
+    fn next_epoch(&self) -> u64 {
+        let next = self.epoch.get().wrapping_add(1).max(1);
+        self.epoch.set(next);
+        next
+    }
+
+    fn touch_entry(&self, entry: &AtlasEntry) {
+        entry.last_used.set(self.next_epoch());
+    }
+
+    pub fn tile(&self, key: &GlyphKey) -> Option<AtlasTile> {
+        let entry = self.tiles.get(key)?;
+        self.touch_entry(entry);
+        Some(entry.tile)
+    }
+
+    /// Place a rasterized tile and queue its upload. Existing keys are
+    /// stable, so a shaped line never moves under the renderer. Exhaustion
+    /// does not evict; use [`insert_with_evict`](Self::insert_with_evict)
+    /// when LRU replacement is acceptable.
     pub fn insert(
         &mut self,
         key: GlyphKey,
@@ -204,8 +311,35 @@ impl GlyphAtlas {
         height: u32,
         pixels: &[u8],
     ) -> Result<AtlasTile, AtlasError> {
-        if let Some(tile) = self.tiles.get(&key) {
-            return Ok(*tile);
+        self.insert_inner(key, width, height, pixels, &[], false)
+    }
+
+    /// Place a tile, evicting least-recently-used entries of the same kind
+    /// that are not named in `protect` when the plane is full.
+    pub fn insert_with_evict(
+        &mut self,
+        key: GlyphKey,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        protect: &[GlyphKey],
+    ) -> Result<AtlasTile, AtlasError> {
+        self.insert_inner(key, width, height, pixels, protect, true)
+    }
+
+    fn insert_inner(
+        &mut self,
+        key: GlyphKey,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        protect: &[GlyphKey],
+        allow_evict: bool,
+    ) -> Result<AtlasTile, AtlasError> {
+        if let Some(entry) = self.tiles.get(&key) {
+            let tile = entry.tile;
+            self.touch_entry(entry);
+            return Ok(tile);
         }
         if width == 0 || height == 0 {
             return Err(AtlasError::EmptyTile);
@@ -215,7 +349,6 @@ impl GlyphAtlas {
         if pixels.len() != expected {
             return Err(AtlasError::InvalidPixels { expected, actual: pixels.len() });
         }
-
         let Some(padded_width) = width.checked_add(2) else {
             self.stats.exhausted += 1;
             return Err(AtlasError::Exhausted);
@@ -224,51 +357,139 @@ impl GlyphAtlas {
             self.stats.exhausted += 1;
             return Err(AtlasError::Exhausted);
         };
-        let position = {
+        loop {
+            let position = {
+                let plane = match key.kind {
+                    AtlasKind::Monochrome => &mut self.mono,
+                    AtlasKind::Polychrome => &mut self.poly,
+                };
+                plane.allocate(padded_width, padded_height)
+            };
+            let Some((x, y)) = position else {
+                if allow_evict {
+                    if let Some(victim) = self.oldest_evictable(key.kind, protect, Some(&key)) {
+                        self.remove_internal(&victim, true);
+                        continue;
+                    }
+                }
+                self.stats.exhausted += 1;
+                return Err(AtlasError::Exhausted);
+            };
+            let tile_x = x + 1;
+            let tile_y = y + 1;
             let plane = match key.kind {
                 AtlasKind::Monochrome => &mut self.mono,
                 AtlasKind::Polychrome => &mut self.poly,
             };
-            plane.allocate(padded_width, padded_height)
-        };
-        let Some((x, y)) = position else {
-            self.stats.exhausted += 1;
-            return Err(AtlasError::Exhausted);
-        };
-        let tile_x = x + 1;
-        let tile_y = y + 1;
+            let stride = plane.width as usize * bpp;
+            for row in 0..height as usize {
+                let source = row * width as usize * bpp;
+                let destination =
+                    (tile_y as usize + row) * stride + tile_x as usize * bpp;
+                plane.pixels[destination..destination + width as usize * bpp]
+                    .copy_from_slice(&pixels[source..source + width as usize * bpp]);
+            }
+            let tile = AtlasTile {
+                kind: key.kind,
+                rect: AtlasRect::new(tile_x, tile_y, width, height),
+                image: plane.image,
+            };
+            self.pending.push(AtlasUpload {
+                image: plane.image,
+                kind: key.kind,
+                rect: tile.rect,
+                bytes: pixels.to_vec(),
+            });
+            let epoch = self.next_epoch();
+            self.tiles.insert(key, AtlasEntry { tile, last_used: Cell::new(epoch) });
+            self.stats.inserts += 1;
+            return Ok(tile);
+        }
+    }
 
-        let plane = match key.kind {
+    fn oldest_evictable(
+        &self,
+        kind: AtlasKind,
+        protect: &[GlyphKey],
+        exclude: Option<&GlyphKey>,
+    ) -> Option<GlyphKey> {
+        let mut best: Option<(u64, GlyphKey)> = None;
+        for (key, entry) in &self.tiles {
+            if key.kind != kind || protect.contains(key) || exclude == Some(key) {
+                continue;
+            }
+            let used = entry.last_used.get();
+            let better = match &best {
+                None => true,
+                Some((best_used, best_key)) => {
+                    used < *best_used || (used == *best_used && key_order(key, best_key).is_lt())
+                }
+            };
+            if better {
+                best = Some((used, *key));
+            }
+        }
+        best.map(|(_, key)| key)
+    }
+
+    fn remove_internal(&mut self, key: &GlyphKey, count_eviction: bool) -> bool {
+        let Some(entry) = self.tiles.remove(key) else { return false };
+        let tile = entry.tile;
+        let padded = AtlasRect::new(
+            tile.rect.x.saturating_sub(1),
+            tile.rect.y.saturating_sub(1),
+            tile.rect.width.saturating_add(2),
+            tile.rect.height.saturating_add(2),
+        );
+        let plane = match tile.kind {
             AtlasKind::Monochrome => &mut self.mono,
             AtlasKind::Polychrome => &mut self.poly,
         };
-        let stride = plane.width as usize * bpp;
-        for row in 0..height as usize {
-            let source = row * width as usize * bpp;
-            let destination = (tile_y as usize + row) * stride + tile_x as usize * bpp;
-            plane.pixels[destination..destination + width as usize * bpp]
-                .copy_from_slice(&pixels[source..source + width as usize * bpp]);
-        }
-
-        let tile = AtlasTile {
-            kind: key.kind,
-            rect: AtlasRect::new(tile_x, tile_y, width, height),
-            image: plane.image,
-        };
-        self.pending.push(AtlasUpload {
-            image: plane.image,
-            kind: key.kind,
-            rect: tile.rect,
-            bytes: pixels.to_vec(),
+        plane.release(padded);
+        self.pending.retain(|upload| {
+            !(upload.kind == tile.kind && rects_intersect(upload.rect, tile.rect))
         });
-        self.tiles.insert(key, tile);
-        self.stats.inserts += 1;
-        Ok(tile)
+        if count_eviction {
+            self.stats.evictions += 1;
+        }
+        true
+    }
+
+    /// Remove one tile, releasing its cell and dropping queued uploads for it.
+    pub fn remove(&mut self, key: &GlyphKey) -> bool {
+        self.remove_internal(key, true)
+    }
+
+    /// Remove one tile without counting it as an LRU eviction (e.g. cleanup
+    /// after a failed multi-tile placement or a superseded geometry).
+    pub fn discard(&mut self, key: &GlyphKey) -> bool {
+        self.remove_internal(key, false)
+    }
+
+    /// Evict up to `max_count` least-recently-used tiles of `kind`, skipping
+    /// keys in `protect`. Returns the number of tiles evicted.
+    pub fn evict_lru(
+        &mut self,
+        kind: AtlasKind,
+        max_count: usize,
+        protect: &[GlyphKey],
+    ) -> usize {
+        let mut evicted = 0usize;
+        while evicted < max_count {
+            let Some(victim) = self.oldest_evictable(kind, protect, None) else { break };
+            if !self.remove_internal(&victim, true) {
+                break;
+            }
+            evicted += 1;
+        }
+        evicted
     }
 
     /// Overwrite an existing tile's pixels in-place and queue its upload.
     pub fn update(&mut self, key: GlyphKey, pixels: &[u8]) -> Result<AtlasTile, AtlasError> {
-        let tile = *self.tiles.get(&key).ok_or(AtlasError::EmptyTile)?;
+        let entry = self.tiles.get(&key).ok_or(AtlasError::EmptyTile)?;
+        let tile = entry.tile;
+        self.touch_entry(entry);
         let bpp = key.kind.bytes_per_pixel();
         let expected = tile.rect.width as usize * tile.rect.height as usize * bpp;
         if pixels.len() != expected {
@@ -307,7 +528,9 @@ impl GlyphAtlas {
         height: u32,
         pixels: &[u8],
     ) -> Result<AtlasTile, AtlasError> {
-        let tile = *self.tiles.get(&key).ok_or(AtlasError::EmptyTile)?;
+        let entry = self.tiles.get(&key).ok_or(AtlasError::EmptyTile)?;
+        let tile = entry.tile;
+        self.touch_entry(entry);
         if width == 0 || height == 0 {
             return Err(AtlasError::EmptyTile);
         }
@@ -348,16 +571,15 @@ impl GlyphAtlas {
     }
 
     /// Reset one atlas plane and drop its cached keys (used when dynamic
-    /// surfaces resize or the shelf fills up).
+    /// surfaces resize or the allocator truly cannot satisfy a request).
     pub fn clear_plane(&mut self, kind: AtlasKind) {
         {
             let plane = match kind {
                 AtlasKind::Monochrome => &mut self.mono,
                 AtlasKind::Polychrome => &mut self.poly,
             };
-            plane.cursor_x = 0;
-            plane.cursor_y = 0;
-            plane.row_height = 0;
+            plane.free.clear();
+            plane.free.push(AtlasRect::new(0, 0, plane.width, plane.height));
             plane.pixels.fill(0);
         }
         self.tiles.retain(|k, _| k.kind != kind);
@@ -410,5 +632,81 @@ mod tests {
             atlas.update_region(key, 0, 0, 2, 2, &[0; 3]),
             Err(AtlasError::InvalidPixels { .. })
         ));
+    }
+
+    fn fill_plane(atlas: &mut GlyphAtlas, kind: AtlasKind, count: u32, size: u32) {
+        let bpp = kind.bytes_per_pixel();
+        let pixels = vec![0xABu8; (size * size * bpp as u32) as usize];
+        for i in 0..count {
+            atlas
+                .insert(
+                    GlyphKey::new(1, i, 8, kind),
+                    size,
+                    size,
+                    &pixels,
+                )
+                .expect("tile fits");
+        }
+    }
+
+    #[test]
+    fn lru_eviction_reclaims_space_without_clearing_the_plane() {
+        let mut atlas = GlyphAtlas::with_size(1, 2, 64, 64);
+        let kind = AtlasKind::Polychrome;
+        let bpp = 4usize;
+        let pixels = vec![0x7Fu8; (16 * 16 * bpp) as usize];
+        // 3x3 cells of 18x18 padded fit in 64x64 (54x54) but not 16 of them.
+        for i in 0..9u32 {
+            atlas.insert(GlyphKey::new(1, i, 8, kind), 16, 16, &pixels).unwrap();
+        }
+        let old = GlyphKey::new(1, 0, 8, kind);
+        let mid = GlyphKey::new(1, 4, 8, kind);
+        // Touch the middle key so the oldest is no longer key 0.
+        assert!(atlas.tile(&mid).is_some());
+        assert!(atlas.contains(&old));
+        let keep = [old, mid];
+        let next = GlyphKey::new(1, 100, 8, kind);
+        let protect_only_old = [old];
+        let _ = protect_only_old;
+        // Evict only the oldest non-protected (key 0 is protected here).
+        let tile = atlas
+            .insert_with_evict(next, 16, 16, &pixels, &keep)
+            .expect("evicted older entries make room");
+        assert_ne!(tile.rect.width, 0);
+        assert!(atlas.contains(&next));
+        assert!(atlas.contains(&old), "protected oldest key survives");
+        assert!(atlas.contains(&mid), "protected recently touched key survives");
+        assert!(atlas.stats().evictions >= 1);
+        assert_eq!(atlas.stats().clears, 0);
+        let _ = keep;
+    }
+
+    #[test]
+    fn eviction_cleans_pending_uploads_and_preserves_coalescing() {
+        let mut atlas = GlyphAtlas::with_size(1, 2, 32, 32);
+        let kind = AtlasKind::Monochrome;
+        let a = GlyphKey::new(1, 1, 8, kind);
+        let b = GlyphKey::new(1, 2, 8, kind);
+        let pa = vec![1u8; 14 * 14];
+        let pb = vec![2u8; 14 * 14];
+        atlas.insert(a, 14, 14, &pa).unwrap();
+        atlas.insert(b, 14, 14, &pb).unwrap();
+        assert_eq!(atlas.pending_len(), 2);
+        atlas.remove(&a);
+        assert!(atlas.pending_len() <= 1);
+        assert!(atlas.tile(&b).is_some());
+        assert_eq!(atlas.stats().evictions, 1);
+        let c = GlyphKey::new(1, 3, 8, kind);
+        let pc = vec![3u8; 14 * 14];
+        let tile = atlas.insert(c, 14, 14, &pc).expect("freed cell reused");
+        assert_eq!(tile.rect.x, 1);
+        assert_eq!(tile.rect.y, 1);
+    }
+
+    #[test]
+    fn fill_plane_helper_compiles() {
+        let mut atlas = GlyphAtlas::with_size(1, 2, 64, 64);
+        fill_plane(&mut atlas, AtlasKind::Monochrome, 4, 10);
+        assert_eq!(atlas.len(), 4);
     }
 }

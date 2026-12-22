@@ -33,7 +33,7 @@ use crate::window::WinId;
 const MENU_FONT_ID: u32 = 0xFFFF_0001;
 const CURSOR_FONT_ID: u32 = 0xFFFF_0002;
 const GUI_FONT_BASE: u32 = 0x8000_0000;
-const GUI_TILE_MAX: u32 = 256;
+const GUI_TILE_MAX: u32 = 128;
 
 /// Source of live `/dev/draw` GUI sub-window pixels (`clock`, `stats`, `netmgr`).
 pub(super) trait GuiPixels {
@@ -63,6 +63,7 @@ impl GuiPixels for DrawGuiPixels<'_> {
 struct CachedGui {
     rect: Rectangle,
     tiles: Vec<(Rectangle, GlyphKey, AtlasTile)>,
+    oversized: bool,
 }
 
 /// Bounded V3D software-to-hardware recovery state.
@@ -189,6 +190,7 @@ pub struct V3dDesktopDiagnostics {
     pub gui_full_reads: u64,
     pub gui_partial_reads: u64,
     pub gui_read_pixels: u64,
+    pub gui_oversized_fallbacks: u64,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -206,6 +208,7 @@ pub(super) struct V3dPerf {
     pub atlas_mono_resets: u64,
     pub atlas_poly_resets: u64,
     pub atlas_exhaustions: u64,
+    pub atlas_evictions: u64,
     pub atlas_uploads: u64,
     pub atlas_bytes: u64,
     pub bo_allocs: u64,
@@ -238,6 +241,7 @@ pub(super) struct V3dDesktop {
     gui_full_reads: u64,
     gui_partial_reads: u64,
     gui_read_pixels: u64,
+    gui_oversized_fallbacks: u64,
 }
 
 impl V3dDesktop {
@@ -289,6 +293,7 @@ impl V3dDesktop {
             gui_full_reads: 0,
             gui_partial_reads: 0,
             gui_read_pixels: 0,
+            gui_oversized_fallbacks: 0,
         }
     }
 
@@ -337,6 +342,7 @@ impl V3dDesktop {
             gui_full_reads: self.gui_full_reads,
             gui_partial_reads: self.gui_partial_reads,
             gui_read_pixels: self.gui_read_pixels,
+            gui_oversized_fallbacks: self.gui_oversized_fallbacks,
         }
     }
 
@@ -398,15 +404,25 @@ impl V3dDesktop {
         // Update any new, resized, or damaged GUI windows in the polychrome atlas.
         // Full frames/resizes read and upload the whole publish rect; steady
         // windows read only damaged subrects and queue sub-tile atlas updates.
-        let mut reset_happened = false;
         for w in snap.windows.iter().filter(|w| w.live_gui) {
             let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
-            let cache_matches = self.gui_cache.get(&w.id).is_some_and(|c| c.rect == publish);
-            if full || reset_happened || !cache_matches {
+            let cached = self.gui_cache.get(&w.id);
+            let cache_matches = cached.is_some_and(|c| c.rect == publish);
+            if cache_matches && cached.is_some_and(|c| c.oversized) {
+                continue;
+            }
+            if full || !cache_matches {
+                if self.gui_window_oversized(publish) {
+                    self.gui_cache.insert(
+                        w.id,
+                        CachedGui { rect: publish, tiles: Vec::new(), oversized: true },
+                    );
+                    self.gui_oversized_fallbacks += 1;
+                    continue;
+                }
+                let protect = self.gui_protected_keys(&snap, Some(w.id));
                 if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
-                    if self.upload_gui_window(w.id, publish, &rgba) {
-                        reset_happened = true;
-                    }
+                    self.upload_gui_window(w.id, publish, &rgba, &protect);
                 }
                 continue;
             }
@@ -420,22 +436,12 @@ impl V3dDesktop {
             }
             let hits = merge_gui_damage(hits);
             if hits.iter().any(|hit| *hit == publish) {
+                let protect = self.gui_protected_keys(&snap, Some(w.id));
                 if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
-                    let _ = self.upload_gui_window(w.id, publish, &rgba);
+                    self.upload_gui_window(w.id, publish, &rgba, &protect);
                 }
             } else {
                 self.update_gui_damage(w.id, &hits, gui);
-            }
-        }
-        if reset_happened {
-            for w in snap.windows.iter().filter(|w| w.live_gui) {
-                if self.gui_cache.contains_key(&w.id) {
-                    continue;
-                }
-                let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
-                if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
-                    let _ = self.upload_gui_window(w.id, publish, &rgba);
-                }
             }
         }
 
@@ -478,7 +484,10 @@ impl V3dDesktop {
                             scene.push(ScenePrimitive::Quad(Quad::new(margin, bg_color)));
                         }
                     }
-                    if let Some(cached) = self.gui_cache.get(&w.id) {
+                    if let Some(cached) = self.gui_cache.get(&w.id)
+                        && !cached.tiles.is_empty()
+                        && !cached.oversized
+                    {
                         let alpha = (opacity.min(100) as f32) / 100.0;
                         for &(tile_rect, _, tile) in &cached.tiles {
                             let mut sprite = PolychromeSprite::new(tile_rect, tile);
@@ -794,7 +803,7 @@ impl V3dDesktop {
             && *cw == w
             && *ch == h
         {
-            if *prev == bytes {
+            if *prev == bytes && self.presenter.atlas_mut().contains(key) {
                 return Some(*tile);
             }
             if let Ok(updated) = self.presenter.atlas_mut().update(*key, &bytes) {
@@ -804,7 +813,12 @@ impl V3dDesktop {
             }
         }
         let key = GlyphKey::new(CURSOR_FONT_ID, (w << 16) | (h & 0xFFFF), 0, AtlasKind::Polychrome);
-        match self.presenter.atlas_mut().insert(key, w, h, &bytes) {
+        let protect: Vec<GlyphKey> = self
+            .gui_cache
+            .values()
+            .flat_map(|cached| cached.tiles.iter().map(|(_, key, _)| *key))
+            .collect();
+        match self.presenter.atlas_mut().insert_with_evict(key, w, h, &bytes, &protect) {
             Ok(tile) => {
                 self.cursor_tile = Some((w, h, key, tile, bytes));
                 Some(tile)
@@ -873,7 +887,52 @@ impl V3dDesktop {
         }
     }
 
-    fn upload_gui_window(&mut self, win_id: WinId, rect: Rectangle, rgba: &[u8]) -> bool {
+    fn gui_window_oversized(&mut self, rect: Rectangle) -> bool {
+        let (w, h) = self.presenter.atlas_mut().dimensions(AtlasKind::Polychrome);
+        let mut total = 0u64;
+        let mut y = rect.min.y;
+        while y < rect.max.y {
+            let y1 = (y + GUI_TILE_MAX as i32).min(rect.max.y);
+            let th = (y1 - y) as u64;
+            let mut x = rect.min.x;
+            while x < rect.max.x {
+                let x1 = (x + GUI_TILE_MAX as i32).min(rect.max.x);
+                let tw = (x1 - x) as u64;
+                total = total.saturating_add((tw + 2).saturating_mul(th + 2));
+                x = x1;
+            }
+            y = y1;
+        }
+        total > u64::from(w) * u64::from(h)
+    }
+
+    fn gui_protected_keys(
+        &self,
+        snap: &SceneSnapshot,
+        exclude: Option<WinId>,
+    ) -> Vec<GlyphKey> {
+        let mut protect = Vec::new();
+        for (id, cached) in &self.gui_cache {
+            if Some(*id) == exclude || cached.oversized || cached.tiles.is_empty() {
+                continue;
+            }
+            if snap.windows.iter().any(|w| w.id == *id && w.live_gui) {
+                protect.extend(cached.tiles.iter().map(|(_, key, _)| *key));
+            }
+        }
+        if let Some((_, _, key, _, _)) = &self.cursor_tile {
+            protect.push(*key);
+        }
+        protect
+    }
+
+    fn upload_gui_window(
+        &mut self,
+        win_id: WinId,
+        rect: Rectangle,
+        rgba: &[u8],
+        protect: &[GlyphKey],
+    ) -> bool {
         let w = rect.dx().max(0) as u32;
         let h = rect.dy().max(0) as u32;
         if w == 0 || h == 0 || rgba.len() != (w as usize * h as usize * 4) {
@@ -882,6 +941,7 @@ impl V3dDesktop {
         // Fast path: same geometry -> overwrite existing tiles in-place.
         if let Some(cached) = self.gui_cache.get(&win_id)
             && cached.rect == rect
+            && !cached.oversized
         {
             let mut ok = true;
             for &(tile_rect, key, _) in &cached.tiles {
@@ -895,60 +955,82 @@ impl V3dDesktop {
                 return false;
             }
         }
-        // Allocate (or reallocate) shelf-packed tiles <= 512x512.
-        let mut did_reset = false;
-        for attempt in 0..2 {
-            let mut tiles = Vec::new();
-            let mut exhausted = false;
-            let mut tile_idx = 0u16;
-            let mut y = rect.min.y;
-            while y < rect.max.y {
-                let y1 = (y + GUI_TILE_MAX as i32).min(rect.max.y);
-                let mut x = rect.min.x;
-                while x < rect.max.x {
-                    let x1 = (x + GUI_TILE_MAX as i32).min(rect.max.x);
-                    let sub_rect = Rectangle::from_coords(x, y, x1, y1);
-                    let tw = (x1 - x) as u32;
-                    let th = (y1 - y) as u32;
-                    let sub = extract_subrect(rgba, w, rect, sub_rect);
-                    // Encode dimensions into glyph_id so resized windows never collide.
-                    let key = GlyphKey::new(
-                        GUI_FONT_BASE.wrapping_add(win_id),
-                        (tw << 16) | (th & 0xFFFF),
-                        tile_idx,
-                        AtlasKind::Polychrome,
-                    );
-                    let res = if self.presenter.atlas_mut().tile(&key).is_some() {
-                        self.presenter.atlas_mut().update(key, &sub)
-                    } else {
-                        self.presenter.atlas_mut().insert(key, tw, th, &sub)
-                    };
-                    match res {
-                        Ok(tile) => tiles.push((sub_rect, key, tile)),
-                        Err(AtlasError::Exhausted) => {
-                            exhausted = true;
-                            break;
+        let old_keys: Vec<GlyphKey> = self
+            .gui_cache
+            .get(&win_id)
+            .map(|c| c.tiles.iter().map(|(_, key, _)| *key).collect())
+            .unwrap_or_default();
+        let mut keep = protect.to_vec();
+        let mut new_keys = Vec::new();
+        let mut tiles = Vec::new();
+        let mut exhausted = false;
+        let mut tile_idx = 0u16;
+        let mut y = rect.min.y;
+        while y < rect.max.y && !exhausted {
+            let y1 = (y + GUI_TILE_MAX as i32).min(rect.max.y);
+            let mut x = rect.min.x;
+            while x < rect.max.x {
+                let x1 = (x + GUI_TILE_MAX as i32).min(rect.max.x);
+                let sub_rect = Rectangle::from_coords(x, y, x1, y1);
+                let tw = (x1 - x) as u32;
+                let th = (y1 - y) as u32;
+                let sub = extract_subrect(rgba, w, rect, sub_rect);
+                // Encode dimensions into glyph_id so resized windows never collide.
+                let key = GlyphKey::new(
+                    GUI_FONT_BASE.wrapping_add(win_id),
+                    (tw << 16) | (th & 0xFFFF),
+                    tile_idx,
+                    AtlasKind::Polychrome,
+                );
+                let existed = self.presenter.atlas_mut().contains(&key);
+                let res = if existed {
+                    self.presenter.atlas_mut().update(key, &sub)
+                } else {
+                    self.presenter.atlas_mut().insert_with_evict(key, tw, th, &sub, &keep)
+                };
+                match res {
+                    Ok(tile) => {
+                        if !existed {
+                            new_keys.push(key);
+                            keep.push(key);
                         }
-                        Err(_) => return did_reset,
+                        tiles.push((sub_rect, key, tile));
                     }
-                    tile_idx = tile_idx.wrapping_add(1);
-                    x = x1;
+                    Err(AtlasError::Exhausted) => {
+                        exhausted = true;
+                        break;
+                    }
+                    Err(_) => {
+                        for key in &new_keys {
+                            self.presenter.atlas_mut().discard(key);
+                        }
+                        return false;
+                    }
                 }
-                if exhausted {
-                    break;
-                }
-                y = y1;
+                tile_idx = tile_idx.wrapping_add(1);
+                x = x1;
             }
-            if !exhausted {
-                self.gui_cache.insert(win_id, CachedGui { rect, tiles });
-                return did_reset;
+            y = y1;
+        }
+        if exhausted {
+            for key in &new_keys {
+                self.presenter.atlas_mut().discard(key);
             }
-            if attempt == 0 {
-                self.reset_polychrome();
-                did_reset = true;
+            self.gui_cache
+                .insert(win_id, CachedGui { rect, tiles: Vec::new(), oversized: false });
+            return false;
+        }
+        let used_keys: Vec<GlyphKey> = tiles.iter().map(|(_, key, _)| *key).collect();
+        for key in &old_keys {
+            if !used_keys.contains(key) {
+                self.presenter.atlas_mut().discard(key);
             }
         }
-        did_reset
+        self.gui_cache.insert(
+            win_id,
+            CachedGui { rect, tiles, oversized: false },
+        );
+        false
     }
 }
 
@@ -1269,6 +1351,7 @@ impl V3dRecovery {
             atlas_mono_resets: presenter.atlas_mono_clears,
             atlas_poly_resets: presenter.atlas_poly_clears,
             atlas_exhaustions: presenter.atlas_exhaustions,
+            atlas_evictions: presenter.atlas_evictions,
             atlas_uploads: presenter.atlas_uploads,
             atlas_bytes: presenter.atlas_bytes,
             bo_allocs: presenter.bo_allocations,
@@ -2200,6 +2283,160 @@ mod tests {
             + (damage.min.x - publish.min.x))
             * 4) as usize;
         assert_eq!(&poly_mem[off..off + 4], &full_pixels[dmg_src..dmg_src + 4]);
+    }
+
+
+    fn verify_gui_pixel(
+        state: &Rc<RefCell<MockV3dState>>,
+        v3d: &mut V3dDesktop,
+        win: WinId,
+        publish: Rectangle,
+        pixels: &[u8],
+        px: i32,
+        py: i32,
+    ) {
+        let col = (px - publish.min.x) / GUI_TILE_MAX as i32;
+        let row = (py - publish.min.y) / GUI_TILE_MAX as i32;
+        let tiles_x = (publish.dx() + GUI_TILE_MAX as i32 - 1) / GUI_TILE_MAX as i32;
+        let tile_index = (row * tiles_x + col) as u16;
+        let tile_w = (publish.dx() - col * GUI_TILE_MAX as i32).min(GUI_TILE_MAX as i32) as u32;
+        let tile_h = (publish.dy() - row * GUI_TILE_MAX as i32).min(GUI_TILE_MAX as i32) as u32;
+        let key = GlyphKey::new(
+            GUI_FONT_BASE.wrapping_add(win),
+            (tile_w << 16) | (tile_h & 0xFFFF),
+            tile_index,
+            AtlasKind::Polychrome,
+        );
+        let tile = v3d.presenter.atlas_mut().tile(&key).expect("tile present");
+        let tx0 = publish.min.x + col * GUI_TILE_MAX as i32;
+        let ty0 = publish.min.y + row * GUI_TILE_MAX as i32;
+        let ax = tile.rect.x + (px - tx0) as u32;
+        let ay = tile.rect.y + (py - ty0) as u32;
+        let off = test_uif_offset_rgba(ax, ay) as usize;
+        let src = (((py - publish.min.y) * publish.dx() + (px - publish.min.x)) * 4) as usize;
+        let st = state.borrow();
+        let (_, poly_mem) = st
+            .bos
+            .iter()
+            .find(|(_, mem)| mem.len() == 4 * 1024 * 1024)
+            .expect("poly atlas BO");
+        assert_eq!(&poly_mem[off..off + 4], &pixels[src..src + 4]);
+    }
+
+    #[test]
+    fn v3d_gui_large_window_tiles_correctly_without_resets() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, mut desk, mut gui) = test_env();
+        let id = desk.alloc_term_window(Some(Rectangle::from_coords(10, 10, 790, 590)));
+        desk.terms.get_mut(&id).unwrap().gui_active = true;
+        let publish = desk.geometry(id).and_then(|g| g.publish()).unwrap();
+        assert!(publish.dx() > 600 && publish.dy() > 500, "{publish:?}");
+        let pixels = gui_pixels(publish, 23);
+        gui.set_window(id, publish, pixels.clone());
+        v3d.invalidate_all();
+        let first = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+        assert!(first.is_some());
+        let expected_tiles = ((publish.dx() + GUI_TILE_MAX as i32 - 1) / GUI_TILE_MAX as i32)
+            * ((publish.dy() + GUI_TILE_MAX as i32 - 1) / GUI_TILE_MAX as i32);
+        let inserts_after_first = v3d.diagnostics().presenter.atlas_inserts;
+        assert!(
+            inserts_after_first >= expected_tiles as u64 + 1,
+            "large GUI tiles ({expected_tiles}) plus cursor tile/initial glyphs inserted"
+        );
+        for _ in 1..20 {
+            v3d.invalidate_all();
+            let frame = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+            assert!(frame.is_some());
+        }
+        let d = v3d.diagnostics();
+        assert_eq!(d.poly_resets, 0);
+        assert_eq!(d.presenter.atlas_poly_clears, 0);
+        assert_eq!(d.presenter.atlas_clears, 1, "only the initial mono font-metric clear");
+        assert_eq!(d.presenter.atlas_mono_clears, 1);
+        assert_eq!(d.presenter.atlas_exhaustions, 0);
+        assert_eq!(
+            d.presenter.atlas_inserts, inserts_after_first,
+            "in-place full redraws reuse existing tiles"
+        );
+        assert_eq!(d.gui_full_reads, 20, "in-place full redraws reuse existing tiles");
+        verify_gui_pixel(&state, &mut v3d, id, publish, &pixels, publish.min.x + 3, publish.min.y + 4);
+        verify_gui_pixel(
+            &state,
+            &mut v3d,
+            id,
+            publish,
+            &pixels,
+            publish.max.x - 3,
+            publish.max.y - 4,
+        );
+    }
+
+    #[test]
+    fn v3d_gui_lru_evicts_closed_windows_without_reset_storm() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, mut desk, mut gui) = test_env();
+        let mut last = None;
+        for round in 0..5u8 {
+            let id = desk.alloc_term_window(Some(Rectangle::from_coords(40, 30, 680, 530)));
+            desk.terms.get_mut(&id).unwrap().gui_active = true;
+            let publish = desk.geometry(id).and_then(|g| g.publish()).unwrap();
+            let pixels = gui_pixels(publish, 31 + round * 9);
+            gui.set_window(id, publish, pixels.clone());
+            v3d.invalidate_all();
+            let frame = v3d.present(&mut renderer, &desk, &gui, Point::new(20, 20)).unwrap();
+            assert!(frame.is_some());
+            last = Some((id, publish, pixels));
+            if let Some((old, _, _)) = last
+                && old == id
+                && round < 4
+            {
+                // Close this window before opening the next to exercise LRU
+                // reclamation of stale tiles.
+                assert!(desk.remove_window(id));
+                let _ = v3d.present(&mut renderer, &desk, &gui, Point::new(20, 20)).unwrap();
+            }
+        }
+        let (id, publish, pixels) = last.unwrap();
+        let d = v3d.diagnostics();
+        assert_eq!(d.poly_resets, 0, "LRU eviction must prevent reset storms");
+        assert_eq!(d.presenter.atlas_poly_clears, 0);
+        assert_eq!(d.presenter.atlas_exhaustions, 0);
+        assert!(d.presenter.atlas_evictions > 0, "closed window tiles were reclaimed by LRU");
+        verify_gui_pixel(&state, &mut v3d, id, publish, &pixels, publish.min.x + 2, publish.min.y + 2);
+        verify_gui_pixel(&state, &mut v3d, id, publish, &pixels, publish.max.x - 2, publish.max.y - 2);
+    }
+
+    #[test]
+    fn v3d_gui_oversized_window_falls_back_without_reset_loop() {
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state.clone())), 800, 600).unwrap();
+        let (mut renderer, mut desk, mut gui) = test_env();
+        let id = desk.alloc_term_window(Some(Rectangle::from_coords(0, 0, 200, 200)));
+        desk.terms.get_mut(&id).unwrap().gui_active = true;
+        let huge = Rectangle::from_coords(0, 0, 1150, 1150);
+        desk.wm.window_mut(id).unwrap().rect = huge;
+        let publish = desk.geometry(id).and_then(|g| g.publish()).unwrap();
+        assert!(publish.dx() > 1024 && publish.dy() > 1024, "{publish:?}");
+        let pixels = gui_pixels(publish, 5);
+        gui.set_window(id, publish, pixels);
+        for _ in 0..12 {
+            v3d.invalidate_all();
+            let frame = v3d.present(&mut renderer, &desk, &gui, Point::new(40, 40)).unwrap();
+            assert!(frame.is_some());
+        }
+        let d = v3d.diagnostics();
+        assert_eq!(d.poly_resets, 0);
+        assert_eq_clears(&d);
+        assert_eq!(d.gui_oversized_fallbacks, 1);
+        assert_eq!(d.gui_full_reads, 0, "oversized window is rejected before readback");
+        assert!(gui.take_requests().is_empty());
+    }
+
+    fn assert_eq_clears(d: &V3dDesktopDiagnostics) {
+        assert_eq!(d.presenter.atlas_poly_clears, 0);
+        assert_eq!(d.presenter.atlas_clears, 1, "only the initial mono font-metric clear");
     }
 
 }
