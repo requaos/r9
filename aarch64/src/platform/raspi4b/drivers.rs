@@ -211,7 +211,7 @@ impl SdhciRegs for Emmc1Mmio32<'_> {
                 self.shadow_tm.store(val, core::sync::atomic::Ordering::Relaxed);
             }
             drivers::sdhci::REG_COMMAND => {
-                let tm = self.shadow_tm.load(core::sync::atomic::Ordering::Relaxed);
+                let tm = self.shadow_tm.swap(0, core::sync::atomic::Ordering::Relaxed);
                 self.block.write(0x0C, (u32::from(val) << 16) | u32::from(tm));
             }
             drivers::sdhci::REG_NORMAL_INT_STAT => {
@@ -654,7 +654,9 @@ pub struct WifiSdioBus<'a> {
 #[cfg(any(test, all(feature = "drv-sdhci", feature = "drv-brcmfmac")))]
 impl<'a> WifiSdioBus<'a> {
     pub fn new(regs: &'a Emmc1Mmio32<'a>) -> Self {
-        Self { regs, host: drivers::sdhci::Sdhci::new(regs) }
+        let mut host = drivers::sdhci::Sdhci::new(regs);
+        host.set_poll_limit(500_000);
+        Self { regs, host }
     }
 
     pub fn host(&self) -> &drivers::sdhci::Sdhci<'a, Emmc1Mmio32<'a>, drivers::sdhci::NoDma> {
@@ -669,6 +671,10 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
     }
 
     fn cmd52_write(&mut self, func: u8, addr: u32, val: u8) -> Result<()> {
+        // Keep BCM43455 in Default Speed (25 MHz) to match BCM2835 EMMC1's NO_HISPD_BIT bus.
+        if func == drivers::brcmfmac::SDIO_FUNC0 && addr == drivers::brcmfmac::CCCR_HIGH_SPEED {
+            return Ok(());
+        }
         let _ = self.host.sdio_write_byte(func, addr, val)?;
         if func == drivers::brcmfmac::SDIO_FUNC0
             && addr == drivers::brcmfmac::CCCR_BUS_IF_CTRL

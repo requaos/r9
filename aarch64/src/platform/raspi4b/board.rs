@@ -1843,7 +1843,34 @@ fn init_wifi(dt: &DeviceTree) {
         WifiSdioBus::new(mmio),
         BrcmfConfig { ctrl_poll_limit: 256, ..BrcmfConfig::default() },
     );
-    if let Err(e) = dev.boot(&fw, &nvram) {
+    let boot_res: Result<()> = (|| {
+        dev.init_sdio().map_err(|e| {
+            println!("raspi4b: wifi step=init_sdio err={e}");
+            e
+        })?;
+        let chip = dev.probe_chip().map_err(|e| {
+            let sts = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_PRESENT_STATE);
+            let irq = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_NORMAL_INT_STAT);
+            println!("raspi4b: wifi step=probe_chip err={e} sts={sts:#x} irq={irq:#x}");
+            e
+        })?;
+        println!("raspi4b: wifi chip={chip:#x}");
+        let rstvec = dev.upload_firmware(&fw, &nvram).map_err(|e| {
+            println!("raspi4b: wifi step=upload_firmware err={e}");
+            e
+        })?;
+        dev.release_cr4(rstvec).map_err(|e| {
+            println!("raspi4b: wifi step=release_cr4 err={e}");
+            e
+        })?;
+        let _ = dev.enable_ht_clock();
+        dev.wait_f2_ready().map_err(|e| {
+            println!("raspi4b: wifi step=wait_f2_ready err={e}");
+            e
+        })?;
+        Ok(())
+    })();
+    if let Err(e) = boot_res {
         println!("raspi4b: wifi firmware boot failed: {e} — ethernet only");
         return;
     }
