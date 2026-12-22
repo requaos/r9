@@ -9,6 +9,19 @@
   networking = {
     sysname = lib.mkDefault "raspi4b";
     domain = lib.mkDefault "glenda.r9";
+    # Wired ether0 and wireless ether1 both run IPv4 DHCP and per-NIC IPv6
+    # SLAAC/RA. The generation's declarative network hook realizes these
+    # declarations; Wi-Fi association is owned by post-login netmgr --auto.
+    interfaces = {
+      ether0 = {
+        ipv4 = "dhcp";
+        ipv6LinkLocal = true;
+      };
+      ether1 = {
+        ipv4 = "dhcp";
+        ipv6LinkLocal = true;
+      };
+    };
   };
 
   mesh.join.enable = lib.mkDefault true;
@@ -93,11 +106,7 @@
   };
 
   system.activationScripts.desktop-services = ''
-    /bin/bind -a '#l' /net || echo -n
-    /bin/bind -a '#I' /net || echo -n
     /bin/bind '#i/mouse' /dev/mouse || echo -n
-    /bin/ipconfig loopback /dev/null || echo -n
-    /bin/ipconfig -D ether /net/ether0 >/dev/null >[2=1] &
     if(! /bin/factotum -s factotum -m /mnt)
         echo 'desktop-services: factotum mount failed'
     if(! /bin/ramfs -m /n/dom)

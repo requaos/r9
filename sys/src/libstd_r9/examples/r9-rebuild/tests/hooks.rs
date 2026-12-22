@@ -111,6 +111,50 @@ fn hook_text_is_the_lines_of_its_phase_or_the_script_verbatim() {
 }
 
 #[test]
+fn networking_interfaces_compile_a_generated_network_hook() {
+    let body = r#"
+      networking = {
+        interfaces = {
+          ether0.ipv4 = "dhcp";
+          ether1 = { ipv4 = "dhcp"; ipv6LinkLocal = true; };
+          ether2 = { ipv4 = { address = "10.20.0.4/24"; gateway = "10.20.0.1"; }; ipv6LinkLocal = false; };
+          ether3 = { ipv4 = "none"; ipv6LinkLocal = true; };
+        };
+      };
+    "#;
+    let evaluated = evaluate(body);
+    let hooks = compile_hooks(&evaluated.spec);
+    let network = hooks
+        .iter()
+        .find(|hook| hook.hook.name.as_deref() == Some("r9-network"))
+        .expect("generated network hook");
+    assert_eq!(network.hook.phase, PHASE_ACTIVATION);
+    let text = &network.text;
+    for needle in [
+        "if(! /bin/test -e /net/ipifc){",
+        "/bin/bind -a '#l' /net || echo -n",
+        "/bin/bind -a '#I' /net || echo -n",
+        "/bin/ipconfig loopback /dev/null || echo -n",
+        "/bin/ipconfig -L -6 -h hook01 ether /net/ether0 >/tmp/ipconfig-ether0.log >[2=1] &",
+        "/bin/ipconfig -L -6 -h hook01 ether /net/ether1 >/tmp/ipconfig-ether1.log >[2=1] &",
+        "/bin/ipconfig -g \"10.20.0.1\" -h hook01 ether /net/ether2 add \"10.20.0.4\" \"24\" || echo 'r9-network: ether2 configure failed'",
+        "/bin/ipconfig -6 -h hook01 ether /net/ether3 || echo 'r9-network: ether3 ipv6 failed'",
+    ] {
+        assert!(text.contains(needle), "network hook missing {needle:?}\n{text}");
+    }
+    assert!(!text.contains("ether2 -6"), "ipv6LinkLocal=false disables per-interface -6");
+    assert!(!text.contains("/net/ether2 >/tmp/ipconfig"), "static ether2 is configured synchronously");
+    // The generated hook is ordered with the other activation scripts.
+    let hook_ids: Vec<String> = hooks.iter().map(|hook| hook.hook.id()).collect();
+    assert_eq!(hook_ids, ["system.activationScripts/r9-network"]);
+    let combined = hooks_of(&format!("{body} system.activationScripts = {{ motd = \"echo hi\"; }};"));
+    assert_eq!(
+        ids(&combined),
+        ["system.activationScripts/motd", "system.activationScripts/r9-network"]
+    );
+}
+
+#[test]
 fn a_generation_writes_its_hooks_and_a_manifest_that_reads_back() {
     let root = temp_root("disk");
     let evaluated = evaluate(HOOKS);

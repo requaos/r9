@@ -607,19 +607,50 @@ fn raspi4b_profile_startup_layout_matches_host_nix_and_emits_desktop_cfg() {
         .iter()
         .map(|window| window["command"].as_str().expect("command"))
         .collect();
-    assert_eq!(commands, ["netmgr", "clock", "stats", "rc"]);
+    assert_eq!(commands, ["clock", "netmgr", "stats -lmg", "rc"]);
     assert_eq!(windows[0]["x"], "right");
-    assert_eq!(windows[0]["width"], 240);
-    assert_eq!(windows[1]["x"], "right-248");
-    assert_eq!(windows[2]["width"], "full-496");
-    assert_eq!(windows[3]["y"], "top+52");
-    assert_eq!(windows[3]["height"], "full-52");
+    assert_eq!(windows[0]["y"], "top");
+    assert_eq!(windows[0]["width"], 88);
+    assert_eq!(windows[0]["height"], 88);
+    assert_eq!(windows[1]["x"], "right-96");
+    assert_eq!(windows[1]["width"], 240);
+    assert_eq!(windows[1]["height"], 88);
+    assert_eq!(windows[2]["x"], "left");
+    assert_eq!(windows[2]["width"], "full-344");
+    assert_eq!(windows[2]["height"], 88);
+    assert_eq!(windows[3]["x"], "left");
+    assert_eq!(windows[3]["y"], "top+96");
+    assert_eq!(windows[3]["width"], "full");
+    assert_eq!(windows[3]["height"], "full-96");
     assert_eq!(nix_spec["services"]["desktop"]["autoLaunch"], serde_json::json!([]));
     assert!(nix_spec["environment"]["systemPackages"]
         .as_array()
         .expect("packages")
         .iter()
         .any(|package| package == "netmgr"));
+
+    // The Pi declares both wired and wireless interfaces for IPv4 DHCP and
+    // per-NIC IPv6 SLAAC/RA, and the runtime consumer compiles them into a
+    // generation hook rather than only projecting them into the spec.
+    for name in ["ether0", "ether1"] {
+        let iface = &nix_spec["networking"]["interfaces"][name];
+        assert_eq!(iface["ipv4"], "dhcp", "{name} ipv4");
+        assert_eq!(iface["ipv6LinkLocal"], true, "{name} ipv6");
+    }
+    let profile_text = fs::read_to_string(&profile).expect("read profile");
+    assert!(!profile_text.contains("ipconfig -D"), "profile must not hardcode DHCP");
+    assert!(profile_text.contains("networking = {"));
+    let hooks = r9_rebuild::generation::compile_hooks(&evaluated.spec);
+    let network_hook = hooks
+        .iter()
+        .find(|hook| hook.hook.name.as_deref() == Some("r9-network"))
+        .expect("generated network hook");
+    for line in [
+        "/bin/ipconfig -L -6 -h raspi4b ether /net/ether0 >/tmp/ipconfig-ether0.log >[2=1] &",
+        "/bin/ipconfig -L -6 -h raspi4b ether /net/ether1 >/tmp/ipconfig-ether1.log >[2=1] &",
+    ] {
+        assert!(network_hook.text.contains(line), "network hook missing {line:?}\n{}", network_hook.text);
+    }
 
     let compiled = r9_rebuild::generation::compile_units(1, &evaluated)
         .expect("raspi4b profile compiles");
@@ -628,10 +659,10 @@ fn raspi4b_profile_startup_layout_matches_host_nix_and_emits_desktop_cfg() {
     assert_eq!(decoded.launch.startup_windows.len(), 4);
     assert!(decoded.launch.autolaunch.is_empty());
     for line in [
-        "startupWindow=command=netmgr x=right y=top width=240 height=44 label=netmgr workspace=0\n",
-        "startupWindow=command=clock x=right-248 y=top width=240 height=44 label=clock workspace=0\n",
-        "startupWindow=command=stats x=left y=top width=full-496 height=44 label=stats workspace=0\n",
-        "startupWindow=command=rc x=left y=top+52 width=full height=full-52 label=rc workspace=0\n",
+        "startupWindow=command=clock x=right y=top width=88 height=88 label=clock workspace=0\n",
+        "startupWindow=command=netmgr x=right-96 y=top width=240 height=88 label=netmgr workspace=0\n",
+        "startupWindow=command=stats%20-lmg x=left y=top width=full-344 height=88 label=stats workspace=0\n",
+        "startupWindow=command=rc x=left y=top+96 width=full height=full-96 label=rc workspace=0\n",
     ] {
         assert!(cfg.contains(line), "desktop.cfg missing {line:?}\n{cfg}");
     }
