@@ -69,7 +69,7 @@
         label = "netmgr";
       }
       {
-        command = "stats";
+        command = "stats -lmg";
         x = "left";
         y = "top";
         width = "full-344";

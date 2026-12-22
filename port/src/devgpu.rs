@@ -61,6 +61,7 @@ pub const NODE_V3D: u8 = 0x20;
 pub const NODE_V3D_CTL: u8 = 0x21;
 pub const NODE_V3D_INFO: u8 = 0x22;
 pub const NODE_V3D_FENCE: u8 = 0x23;
+pub const NODE_V3D_STATS: u8 = 0x24;
 
 /// Pack the 24-bit context id above the node byte.
 pub const fn qid_path(ctx_id: u32, node_type: u8) -> u64 {
@@ -907,6 +908,14 @@ pub struct NativeV3dSubmit {
     pub tile_alloc_size: u32,
 }
 
+/// Native V3D runtime utilization counters exported by `#G/v3d/stats`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct NativeV3dStats {
+    pub jobs: u64,
+    pub busy_ns: u64,
+    pub resets: u32,
+}
+
 /// The arch-provided native V3D device behind `#G/v3d`.
 pub trait NativeV3dBackend {
     fn info(&mut self) -> Result<NativeV3dInfo>;
@@ -929,6 +938,9 @@ pub trait NativeV3dBackend {
     }
     fn reset(&mut self) -> Result<()> {
         Err("devgpu: native reset not supported")
+    }
+    fn stats(&mut self) -> NativeV3dStats {
+        NativeV3dStats::default()
     }
 }
 
@@ -973,7 +985,7 @@ fn native_live<R>(f: impl FnOnce(&mut NativeLive) -> Result<R>) -> Result<R> {
 }
 
 fn is_native_node(node: u8) -> bool {
-    matches!(node, NODE_V3D | NODE_V3D_CTL | NODE_V3D_INFO | NODE_V3D_FENCE)
+    matches!(node, NODE_V3D | NODE_V3D_CTL | NODE_V3D_INFO | NODE_V3D_FENCE | NODE_V3D_STATS)
 }
 
 fn native_walk(c: &Chan, name: &[u8]) -> Result<Chan> {
@@ -984,6 +996,7 @@ fn native_walk(c: &Chan, name: &[u8]) -> Result<Chan> {
                 b"ctl" => NODE_V3D_CTL,
                 b"info" => NODE_V3D_INFO,
                 b"fence" => NODE_V3D_FENCE,
+                b"stats" => NODE_V3D_STATS,
                 _ => return Err("devgpu: no such file"),
             };
             (qid_path(0, child), QTFILE)
@@ -1008,7 +1021,7 @@ fn native_open(c: &Chan, mode: u32) -> Result<Chan> {
     let node = qid_node(c.qid.path);
     let access = mode & OMASK;
     match node {
-        NODE_V3D_INFO => {
+        NODE_V3D_INFO | NODE_V3D_STATS => {
             if access != OREAD && access != ORDWR {
                 return Err("devgpu: info opens OREAD or ORDWR");
             }
@@ -1259,6 +1272,11 @@ fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8
                 live.completed_fence += 1;
             }
             Ok(alloc::format!("{} {}\n", live.completed_fence, live.last_fence).into_bytes())
+        }
+        NODE_V3D_STATS => {
+            let st = live.backend.stats();
+            Ok(alloc::format!("jobs {} busy_ns {} resets {}\n", st.jobs, st.busy_ns, st.resets)
+                .into_bytes())
         }
         NODE_V3D_CTL => {
             let Some(reply) = live.replies.front() else {
@@ -3845,6 +3863,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
             NODE_V3D_CTL => b"ctl",
             NODE_V3D_INFO => b"info",
             NODE_V3D_FENCE => b"fence",
+            NODE_V3D_STATS => b"stats",
             _ => return Err("devgpu: stat of unknown file"),
         };
         let need = 41 + (2 + name.len()) + 3 * (2 + 6);

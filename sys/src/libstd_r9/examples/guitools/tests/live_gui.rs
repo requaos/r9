@@ -1,8 +1,8 @@
 //! Host tests for the live windowed GUI modes and their pure backends.
 
 use guitools::viewers::{
-    EtherStat, Metric, STATS_HISTORY_CAP, STATS_MENU, StatsFlags, StatsHistory, SwapStat, SysStat,
-    WinWatch,
+    EtherStat, GpuStat, Metric, STATS_HISTORY_CAP, STATS_MENU, StatsFlags, StatsHistory, SwapStat,
+    SysStat, WinWatch,
 };
 
 const SYSSTAT_1: &str = "\
@@ -160,21 +160,33 @@ fn stats_flags_select_metrics_and_toggle_menu_updates_visible_graphs() {
     assert_eq!(combined.visible(), vec![Metric::Syscall, Metric::Ether]);
     let swap = StatsFlags::parse_args(&["-w".to_string()]).unwrap();
     assert_eq!(swap.visible(), vec![Metric::Swap]);
+    let lmg = StatsFlags::parse_args(&["-lmg".to_string()]).unwrap();
+    assert_eq!(lmg.visible(), vec![Metric::Load, Metric::Mem, Metric::Gpu]);
     assert!(StatsFlags::parse_args(&["-Z".to_string()]).is_err());
 
     assert_eq!(
         STATS_MENU,
-        ["load", "mem", "swap", "syscall", "intr", "fault", "ether", "exit"]
+        ["load", "mem", "gpu", "swap", "syscall", "intr", "fault", "ether", "exit"]
     );
 
     let sys1 = SysStat::parse(SYSSTAT_1).unwrap();
     let sys2 = SysStat::parse(SYSSTAT_2).unwrap();
     let swap1 = SwapStat::parse(SWAP_1).unwrap();
     let swap2 = SwapStat::parse(SWAP_2).unwrap();
+    let gpu1 = GpuStat::parse("jobs 10 busy_ns 100000000 resets 0\n").unwrap();
+    let gpu2 = GpuStat::parse("jobs 25 busy_ns 350000000 resets 0\n").unwrap();
     let mut history = StatsHistory::new(StatsFlags::parse_args(&[]).unwrap());
-    history.observe(&sys1, &swap1, None, 1.0);
-    history.observe(&sys2, &swap2, None, 1.0);
-    history.observe(&sys2, &swap2, None, 1.0);
+    history.observe_with_gpu(&sys1, &swap1, None, Some(&gpu1), 1.0);
+    let rates = history.observe_with_gpu(&sys2, &swap2, None, Some(&gpu2), 1.0);
+    assert_eq_f32(rates.gpu, 0.25);
+    history.observe_with_gpu(&sys2, &swap2, None, Some(&gpu2), 1.0);
+
+    // Wide strip lays meters out side-by-side horizontally.
+    let strip = StatsHistory::new(lmg);
+    let strip_rects = strip.chart_rects(936, 88);
+    assert_eq!(strip_rects.len(), 3);
+    assert!(strip_rects[0].1.0 < strip_rects[1].1.0 && strip_rects[1].1.0 < strip_rects[2].1.0);
+    assert_eq!(strip_rects[0].1.1, strip_rects[1].1.1);
 
     let before = history.render(320, 200).wire_rgba();
     assert_eq!(history.visible(), vec![Metric::Load, Metric::Mem]);
@@ -182,16 +194,20 @@ fn stats_flags_select_metrics_and_toggle_menu_updates_visible_graphs() {
     assert_eq!(history.visible(), vec![Metric::Load]);
     let after_off = history.render(320, 200).wire_rgba();
     assert_ne!(before, after_off);
-    assert!(!history.apply_menu_item(2), "swap toggles on");
-    assert_eq!(history.visible(), vec![Metric::Load, Metric::Swap]);
+    assert!(!history.apply_menu_item(2), "gpu toggles on");
+    assert_eq!(history.visible(), vec![Metric::Load, Metric::Gpu]);
     assert!(!history.apply_menu_item(2));
     assert_eq!(history.visible(), vec![Metric::Load]);
+    assert!(!history.apply_menu_item(3), "swap toggles on");
+    assert_eq!(history.visible(), vec![Metric::Load, Metric::Swap]);
     assert!(!history.apply_menu_item(3));
+    assert_eq!(history.visible(), vec![Metric::Load]);
+    assert!(!history.apply_menu_item(4));
     assert!(history.flags.enabled(Metric::Syscall));
     assert!(!history.apply_menu_item(0));
     assert!(!history.flags.enabled(Metric::Load));
     let mut exit_history = StatsHistory::new(all_metrics_flags());
-    assert!(exit_history.apply_menu_item(7));
+    assert!(exit_history.apply_menu_item(8));
     assert_eq!(exit_history.visible().len(), Metric::ALL.len());
 }
 

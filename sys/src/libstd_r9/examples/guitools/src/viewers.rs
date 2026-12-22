@@ -581,10 +581,56 @@ impl EtherStat {
     }
 }
 
+/// GPU busy-time and job telemetry parsed from `#G/v3d/stats`
+/// (`jobs <n> busy_ns <ns> resets <n>`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuStat {
+    pub jobs: u64,
+    pub busy_ns: u64,
+    pub resets: u32,
+}
+
+impl GpuStat {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut stat = Self::default();
+        let mut saw_any = false;
+        let mut tokens = text.split_whitespace();
+        while let Some(key) = tokens.next() {
+            let Some(val) = tokens.next() else { break };
+            match key {
+                "jobs" => {
+                    stat.jobs = val.parse().map_err(|_| format!("gpu stats: bad jobs {val}"))?;
+                    saw_any = true;
+                }
+                "busy_ns" => {
+                    stat.busy_ns =
+                        val.parse().map_err(|_| format!("gpu stats: bad busy_ns {val}"))?;
+                    saw_any = true;
+                }
+                "resets" => {
+                    stat.resets =
+                        val.parse().map_err(|_| format!("gpu stats: bad resets {val}"))?;
+                    saw_any = true;
+                }
+                _ => {}
+            }
+        }
+        if !saw_any {
+            return Err("no gpu stats".into());
+        }
+        Ok(stat)
+    }
+
+    pub fn busy_ns_delta(&self, prev: &GpuStat) -> u64 {
+        self.busy_ns.saturating_sub(prev.busy_ns)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum Metric {
     Load,
     Mem,
+    Gpu,
     Swap,
     Syscall,
     Intr,
@@ -595,13 +641,14 @@ pub enum Metric {
 
 pub const STATS_HISTORY_CAP: usize = 1024;
 
-pub const STATS_MENU: [&str; 8] =
-    ["load", "mem", "swap", "syscall", "intr", "fault", "ether", "exit"];
+pub const STATS_MENU: [&str; 9] =
+    ["load", "mem", "gpu", "swap", "syscall", "intr", "fault", "ether", "exit"];
 
 impl Metric {
-    pub const ALL: [Metric; 8] = [
+    pub const ALL: [Metric; 9] = [
         Metric::Load,
         Metric::Mem,
+        Metric::Gpu,
         Metric::Swap,
         Metric::Syscall,
         Metric::Intr,
@@ -614,12 +661,13 @@ impl Metric {
         match self {
             Metric::Load => 0,
             Metric::Mem => 1,
-            Metric::Swap => 2,
-            Metric::Syscall => 3,
-            Metric::Intr => 4,
-            Metric::Fault => 5,
-            Metric::Ctx => 6,
-            Metric::Ether => 7,
+            Metric::Gpu => 2,
+            Metric::Swap => 3,
+            Metric::Syscall => 4,
+            Metric::Intr => 5,
+            Metric::Fault => 6,
+            Metric::Ctx => 7,
+            Metric::Ether => 8,
         }
     }
 
@@ -627,6 +675,7 @@ impl Metric {
         match self {
             Metric::Load => "load",
             Metric::Mem => "mem",
+            Metric::Gpu => "gpu",
             Metric::Swap => "swap",
             Metric::Syscall => "syscall",
             Metric::Intr => "intr",
@@ -644,6 +693,7 @@ impl Metric {
         match self {
             Metric::Load => theme.ok,
             Metric::Mem => theme.accent,
+            Metric::Gpu => mix(theme.ok, theme.warning, 50),
             Metric::Swap => theme.warning,
             Metric::Syscall => mix(theme.accent, theme.warning, 50),
             Metric::Intr => mix(theme.accent, theme.error, 50),
@@ -654,13 +704,14 @@ impl Metric {
     }
 
     pub fn is_fraction(self) -> bool {
-        matches!(self, Metric::Load | Metric::Mem)
+        matches!(self, Metric::Load | Metric::Mem | Metric::Gpu)
     }
 
     fn value(self, rates: &StatsRates) -> f32 {
         match self {
             Metric::Load => rates.load,
             Metric::Mem => rates.mem,
+            Metric::Gpu => rates.gpu,
             Metric::Swap => rates.swap,
             Metric::Syscall => rates.syscall,
             Metric::Intr => rates.intr,
@@ -672,7 +723,7 @@ impl Metric {
 
     fn format_value(self, value: f32, swap_used: f32) -> String {
         match self {
-            Metric::Load | Metric::Mem => format!("{:.0}%", value * 100.0),
+            Metric::Load | Metric::Mem | Metric::Gpu => format!("{:.0}%", value * 100.0),
             Metric::Swap => format!("{:.0}/s {:.0}% used", value, swap_used * 100.0),
             Metric::Syscall | Metric::Intr | Metric::Fault | Metric::Ctx => {
                 format!("{:.0}/s", value)
@@ -686,6 +737,7 @@ impl Metric {
 pub struct StatsFlags {
     pub load: bool,
     pub mem: bool,
+    pub gpu: bool,
     pub swap: bool,
     pub syscall: bool,
     pub intr: bool,
@@ -701,6 +753,7 @@ impl Default for StatsFlags {
         Self {
             load: true,
             mem: true,
+            gpu: false,
             swap: false,
             syscall: false,
             intr: false,
@@ -718,6 +771,7 @@ impl StatsFlags {
         let mut flags = StatsFlags {
             load: false,
             mem: false,
+            gpu: false,
             swap: false,
             syscall: false,
             intr: false,
@@ -747,6 +801,10 @@ impl StatsFlags {
                     }
                     'm' => {
                         flags.mem = true;
+                        selected = true;
+                    }
+                    'g' => {
+                        flags.gpu = true;
                         selected = true;
                     }
                     'e' => {
@@ -819,6 +877,7 @@ impl StatsFlags {
         match metric {
             Metric::Load => self.load,
             Metric::Mem => self.mem,
+            Metric::Gpu => self.gpu,
             Metric::Swap => self.swap,
             Metric::Syscall => self.syscall,
             Metric::Intr => self.intr,
@@ -832,6 +891,7 @@ impl StatsFlags {
         match metric {
             Metric::Load => self.load = on,
             Metric::Mem => self.mem = on,
+            Metric::Gpu => self.gpu = on,
             Metric::Swap => self.swap = on,
             Metric::Syscall => self.syscall = on,
             Metric::Intr => self.intr = on,
@@ -854,6 +914,7 @@ impl StatsFlags {
 pub struct StatsRates {
     pub load: f32,
     pub mem: f32,
+    pub gpu: f32,
     pub swap: f32,
     pub swap_used: f32,
     pub syscall: f32,
@@ -868,12 +929,13 @@ pub struct StatsHistory {
     pub flags: StatsFlags,
     pub theme: Theme,
     pub cap: usize,
-    histories: [VecDeque<f32>; 8],
+    histories: [VecDeque<f32>; 9],
     pub last: StatsRates,
     pub total_samples: usize,
     prev_sys: Option<SysStat>,
     prev_swap: Option<SwapStat>,
     prev_ether: Option<EtherStat>,
+    prev_gpu: Option<GpuStat>,
 }
 
 impl StatsHistory {
@@ -892,6 +954,7 @@ impl StatsHistory {
             prev_sys: None,
             prev_swap: None,
             prev_ether: None,
+            prev_gpu: None,
         }
     }
 
@@ -904,6 +967,17 @@ impl StatsHistory {
         sys: &SysStat,
         swap: &SwapStat,
         ether: Option<&EtherStat>,
+        dt_secs: f32,
+    ) -> StatsRates {
+        self.observe_with_gpu(sys, swap, ether, None, dt_secs)
+    }
+
+    pub fn observe_with_gpu(
+        &mut self,
+        sys: &SysStat,
+        swap: &SwapStat,
+        ether: Option<&EtherStat>,
+        gpu: Option<&GpuStat>,
         dt_secs: f32,
     ) -> StatsRates {
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 { dt_secs } else { 1.0 };
@@ -919,9 +993,17 @@ impl StatsHistory {
             (Some(prev), Some(current)) => current.packet_delta(prev),
             _ => 0,
         };
+        let gpu_busy = match (&self.prev_gpu, gpu) {
+            (Some(prev), Some(current)) => {
+                let busy_ns = current.busy_ns_delta(prev) as f32;
+                (busy_ns / (dt * 1_000_000_000.0)).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        };
         let rates = StatsRates {
             load: sys.live_busy(),
             mem: swap.memory_fraction(),
+            gpu: gpu_busy,
             swap: swap_pages as f32 / dt,
             swap_used: swap.fraction(),
             syscall: delta.syscalls as f32 / dt,
@@ -944,6 +1026,9 @@ impl StatsHistory {
         self.prev_swap = Some(swap.clone());
         if let Some(ether) = ether {
             self.prev_ether = Some(ether.clone());
+        }
+        if let Some(gpu) = gpu {
+            self.prev_gpu = Some(*gpu);
         }
         rates
     }
@@ -976,26 +1061,30 @@ impl StatsHistory {
                 false
             }
             2 => {
-                self.flags.toggle(Metric::Swap);
+                self.flags.toggle(Metric::Gpu);
                 false
             }
             3 => {
-                self.flags.toggle(Metric::Syscall);
+                self.flags.toggle(Metric::Swap);
                 false
             }
             4 => {
-                self.flags.toggle(Metric::Intr);
+                self.flags.toggle(Metric::Syscall);
                 false
             }
             5 => {
-                self.flags.toggle(Metric::Fault);
+                self.flags.toggle(Metric::Intr);
                 false
             }
             6 => {
+                self.flags.toggle(Metric::Fault);
+                false
+            }
+            7 => {
                 self.flags.toggle(Metric::Ether);
                 false
             }
-            7 => true,
+            8 => true,
             _ => false,
         }
     }
@@ -1008,8 +1097,27 @@ impl StatsHistory {
         let header_height = if height > 32 { 16u32 } else { 0 };
         let content_height = height.saturating_sub(header_height).max(1);
         let count = metrics.len() as u32;
-        let base_height = (content_height / count).max(1);
         let mut rects = Vec::with_capacity(metrics.len());
+        if width >= height.saturating_mul(3) && count > 1 {
+            let total_w = width.saturating_sub(8).max(1);
+            let gap = 4u32;
+            let cell_w = total_w.saturating_sub(gap * (count - 1)) / count;
+            let cell_w = cell_w.max(1);
+            let y = header_height as i32;
+            let h = content_height.saturating_sub(4).max(1);
+            let mut x = 4i32;
+            for (index, metric) in metrics.iter().enumerate() {
+                let w = if index + 1 == metrics.len() {
+                    (width as i32 - 4 - x).max(1) as u32
+                } else {
+                    cell_w
+                };
+                rects.push((*metric, (x, y, w, h)));
+                x += (cell_w + gap) as i32;
+            }
+            return rects;
+        }
+        let base_height = (content_height / count).max(1);
         let mut y = header_height as i32;
         for (index, metric) in metrics.iter().enumerate() {
             let remaining = height as i32 - y;

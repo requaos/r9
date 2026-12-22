@@ -783,13 +783,25 @@ fn read_live_ether() -> Option<viewers::EtherStat> {
     None
 }
 
+fn read_live_gpu() -> Option<viewers::GpuStat> {
+    for path in ["/dev/gpu/v3d/stats", "#G/v3d/stats"] {
+        if let Some(text) = read_live_file(path)
+            && let Ok(stat) = viewers::GpuStat::parse(&text)
+        {
+            return Some(stat);
+        }
+    }
+    None
+}
+
 fn sample_live_stats(history: &mut viewers::StatsHistory) {
     let sys = viewers::SysStat::parse(&read_live_file("/dev/sysstat").unwrap_or_default())
         .unwrap_or_default();
     let swap = viewers::SwapStat::parse(&read_live_file("/dev/swap").unwrap_or_default())
         .unwrap_or_default();
     let ether = read_live_ether();
-    history.observe(&sys, &swap, ether.as_ref(), 1.0);
+    let gpu = read_live_gpu();
+    history.observe_with_gpu(&sys, &swap, ether.as_ref(), gpu.as_ref(), 1.0);
 }
 
 fn paint_stats_window(
@@ -843,6 +855,7 @@ fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
                     match ch {
                         'l' => history.toggle_metric(viewers::Metric::Load),
                         'm' => history.toggle_metric(viewers::Metric::Mem),
+                        'g' => history.toggle_metric(viewers::Metric::Gpu),
                         'w' => history.toggle_metric(viewers::Metric::Swap),
                         's' => history.toggle_metric(viewers::Metric::Syscall),
                         'i' => history.toggle_metric(viewers::Metric::Intr),

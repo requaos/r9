@@ -17,7 +17,7 @@ use drivers::v3d::{
 };
 use port::attach::SharedId;
 use port::devgpu::{
-    NativeV3dBackend, NativeV3dBo, NativeV3dInfo, NativeV3dSubmit,
+    NativeV3dBackend, NativeV3dBo, NativeV3dInfo, NativeV3dStats, NativeV3dSubmit,
 };
 use drivers::v3d_cl::{build_bcl, build_rcl_clear, BclConfig, RclClearConfig};
 use port::mcslock::{Lock, LockNode};
@@ -224,6 +224,9 @@ static FAULT_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
 static LAST_FAULT_ID: AtomicU32 = AtomicU32::new(0);
 static RESET_COUNT: AtomicU32 = AtomicU32::new(0);
+static JOBS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static BUSY_NS: AtomicU64 = AtomicU64::new(0);
+static JOB_START_TICKS: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static TILE_STATE_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_GPU_VA: AtomicU32 = AtomicU32::new(0);
@@ -317,6 +320,13 @@ fn service_irq(dev: &'static PlatformV3d) {
     }
     let kind = FENCE_KIND.load(Ordering::Acquire);
     if (core.rcl_done && kind == 1) || (core.csd_done && kind == 2) {
+        let start = JOB_START_TICKS.swap(0, Ordering::AcqRel);
+        if start != 0 {
+            let delta = super::timer::raw_counter().wrapping_sub(start);
+            let freq = super::timer::raw_counter_freq().max(1);
+            let ns = (u128::from(delta).saturating_mul(1_000_000_000) / u128::from(freq)) as u64;
+            BUSY_NS.fetch_add(ns, Ordering::Relaxed);
+        }
         let fence = ACTIVE_FENCE.load(Ordering::Acquire);
         if fence != 0 && fence > FENCE_DONE.load(Ordering::Acquire) {
             FENCE_DONE.store(fence, Ordering::Release);
@@ -730,6 +740,7 @@ impl PlatformNative {
     fn recover(&mut self) -> Result<()> {
         ACTIVE_FENCE.store(0, Ordering::Release);
         FENCE_KIND.store(0, Ordering::Release);
+        JOB_START_TICKS.store(0, Ordering::Release);
         recover_after_fault(self.dev)
     }
 
@@ -874,6 +885,8 @@ impl NativeV3dBackend for PlatformNative {
             V3D_CTL_L2TCACTL,
             V3D_L2TCACTL_L2TFLS | (V3D_L2TCACTL_FLM_FLUSH << V3D_L2TCACTL_FLM_SHIFT),
         );
+        JOB_START_TICKS.store(super::timer::raw_counter().max(1), Ordering::Release);
+        JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
         let v3d = V3d::new(&self.dev.regs, &self.dev.dma);
         if let Some((bcl_slot, bcl_end)) = submit.bcl {
             let bcl = self.find(bcl_slot)?;
@@ -948,10 +961,13 @@ impl NativeV3dBackend for PlatformNative {
             uniform_dma: None,
         };
         let v3d = V3d::new(&self.dev.regs, &self.dev.dma);
+        JOB_START_TICKS.store(super::timer::raw_counter().max(1), Ordering::Release);
+        JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
         let fence = self.launch_fence(2);
         if let Err(e) = v3d.submit_csd(&job) {
             ACTIVE_FENCE.store(0, Ordering::Release);
             FENCE_KIND.store(0, Ordering::Release);
+            JOB_START_TICKS.store(0, Ordering::Release);
             return Err(e);
         }
         Ok(fence)
@@ -1015,5 +1031,21 @@ impl NativeV3dBackend for PlatformNative {
 
     fn reset(&mut self) -> Result<()> {
         self.recover()
+    }
+
+    fn stats(&mut self) -> NativeV3dStats {
+        let mut busy_ns = BUSY_NS.load(Ordering::Relaxed);
+        let inflight = JOB_START_TICKS.load(Ordering::Acquire);
+        if inflight != 0 {
+            let delta = super::timer::raw_counter().wrapping_sub(inflight);
+            let freq = super::timer::raw_counter_freq().max(1);
+            let live = (u128::from(delta).saturating_mul(1_000_000_000) / u128::from(freq)) as u64;
+            busy_ns = busy_ns.saturating_add(live);
+        }
+        NativeV3dStats {
+            jobs: JOBS_SUBMITTED.load(Ordering::Relaxed),
+            busy_ns,
+            resets: RESET_COUNT.load(Ordering::Acquire),
+        }
     }
 }
