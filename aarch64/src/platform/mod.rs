@@ -28,7 +28,7 @@ pub mod raspi3b;
 // arm glob-imported raspi3b beside virt and made `devcons` ambiguous
 // (E0659).  The raspi3b module itself still compiles under test.
 #[cfg(any(
-    all(test, not(platform = "virt")),
+    all(test, not(any(platform = "virt", platform = "raspi4b"))),
     platform = "raspi3b",
     not(any(platform = "virt", platform = "raspi4b", platform = "orangepi5pro"))
 ))]
