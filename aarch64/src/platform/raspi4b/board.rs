@@ -324,15 +324,29 @@ fn fb_scanout_flush(fb: &Framebuffer2D, dirty: Option<Rect>) -> Result<()> {
     let pitch = live.info.pitch as usize;
     let x_start = x0 as usize;
     let x_len = (x1 - x0) as usize;
+    let pixel = |rgba: u32| rgba.swap_bytes() & 0x00FF_FFFF;
     for y in y0..y1 {
         let row_va = live.va + (y as usize) * pitch + x_start * 4;
         let src_start = (y as usize) * src_w + x_start;
         let src_row = &pixels[src_start..src_start + x_len];
         // SAFETY: live.va maps live.info.size bytes of Normal Non-Cacheable
         // (Write-Combining) framebuffer memory aligned to 4 bytes.
-        let dst_row = unsafe { core::slice::from_raw_parts_mut(row_va as *mut u32, x_len) };
-        for (dst, &rgba) in dst_row.iter_mut().zip(src_row.iter()) {
-            *dst = rgba.swap_bytes() & 0x00FF_FFFF;
+        let mut dst = row_va as *mut u32;
+        let mut at = 0usize;
+        if (dst as usize) & 7 != 0 && at < src_row.len() {
+            unsafe { core::ptr::write_volatile(dst, pixel(src_row[at])) };
+            dst = unsafe { dst.add(1) };
+            at += 1;
+        }
+        while at + 1 < src_row.len() {
+            let pair = u64::from(pixel(src_row[at]))
+                | (u64::from(pixel(src_row[at + 1])) << 32);
+            unsafe { core::ptr::write_volatile(dst as *mut u64, pair) };
+            dst = unsafe { dst.add(2) };
+            at += 2;
+        }
+        if at < src_row.len() {
+            unsafe { core::ptr::write_volatile(dst, pixel(src_row[at])) };
         }
     }
     // SAFETY: flush write-combining buffers to SDRAM for VideoCore HDMI scanout.

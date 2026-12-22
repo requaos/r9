@@ -15,7 +15,7 @@ use crate::xhci::{
     HID_MOUSE_BTN_MIDDLE, HID_MOUSE_BTN_RIGHT, InitConfig, InterfaceDescriptor, NormalTrb,
     PORTSC_CCS, PORTSC_CSC, PORTSC_PEC, PORTSC_PED, PORTSC_PRC, PortSpeed, SetupDataStage,
     SetupStageTrb, StatusStageTrb, Trb, TrbFlags, TrbRing, USB_DESC_CONFIGURATION,
-    USB_DESC_DEVICE, Xhci, XhciDma, XhciRegs, walk_descriptors,
+    USB_DESC_DEVICE, USB_DESC_HID_REPORT, Xhci, XhciDma, XhciRegs, walk_descriptors,
 };
 
 pub const USB_CLASS_HID: u8 = 0x03;
@@ -226,6 +226,321 @@ pub fn decode_pointer_report(bytes: &[u8], report_protocol: bool) -> Result<HidP
     }
 }
 
+/// Bit layout of the standard pointer fields in a HID Report Protocol report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseReportLayout {
+    /// Report ID byte prefixed to each report, when the descriptor uses IDs.
+    pub report_id: Option<u8>,
+    pub button_offset: u16,
+    pub button_bits: u8,
+    pub x_offset: u16,
+    pub x_bits: u8,
+    pub y_offset: u16,
+    pub y_bits: u8,
+    pub wheel_offset: Option<u16>,
+    pub wheel_bits: u8,
+    pub pan_offset: Option<u16>,
+    pub pan_bits: u8,
+}
+
+impl MouseReportLayout {
+    /// Standard 3/4-byte relative mouse report `[buttons, dx, dy, (wheel)]`.
+    pub const fn fallback() -> Self {
+        Self {
+            report_id: None,
+            button_offset: 0,
+            button_bits: 8,
+            x_offset: 8,
+            x_bits: 8,
+            y_offset: 16,
+            y_bits: 8,
+            wheel_offset: Some(24),
+            wheel_bits: 8,
+            pan_offset: None,
+            pan_bits: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MouseLayoutBuilder {
+    report_id: Option<u8>,
+    button: Option<(u16, u8)>,
+    x: Option<(u16, u8)>,
+    y: Option<(u16, u8)>,
+    wheel: Option<(u16, u8)>,
+    pan: Option<(u16, u8)>,
+}
+
+impl MouseLayoutBuilder {
+    fn finish(self) -> Option<MouseReportLayout> {
+        let (button_offset, button_bits) = self.button?;
+        let (x_offset, x_bits) = self.x?;
+        let (y_offset, y_bits) = self.y?;
+        Some(MouseReportLayout {
+            report_id: self.report_id,
+            button_offset,
+            button_bits,
+            x_offset,
+            x_bits,
+            y_offset,
+            y_bits,
+            wheel_offset: self.wheel.map(|v| v.0),
+            wheel_bits: self.wheel.map_or(0, |v| v.1),
+            pan_offset: self.pan.map(|v| v.0),
+            pan_bits: self.pan.map_or(0, |v| v.1),
+        })
+    }
+
+}
+
+#[derive(Clone, Copy, Default)]
+struct HidGlobalState {
+    report_size: u32,
+    report_count: u32,
+    report_id: Option<u8>,
+    usage_page: u16,
+}
+
+fn hid_item_value(data: &[u8]) -> u32 {
+    let mut val = 0u32;
+    for (i, &b) in data.iter().take(4).enumerate() {
+        val |= u32::from(b) << (i * 8);
+    }
+    val
+}
+
+fn resolved_usage(value: u32, size: u8, usage_page: u16) -> u32 {
+    if size == 4 {
+        value
+    } else {
+        (u32::from(usage_page) << 16) | (value & 0xFFFF)
+    }
+}
+
+/// Parse a HID Report Descriptor (`GET_DESCRIPTOR(0x22)`) and extract the
+/// pointer report's button/X/Y/wheel bit offsets.
+pub fn parse_mouse_report_descriptor(bytes: &[u8]) -> Option<MouseReportLayout> {
+    let mut global = HidGlobalState::default();
+    let mut stack: Vec<HidGlobalState> = Vec::new();
+    let mut usages: Vec<u32> = Vec::new();
+    let mut usage_min: Option<u32> = None;
+    let mut usage_max: Option<u32> = None;
+    let mut bit_offset = 0u32;
+    let mut current = MouseLayoutBuilder::default();
+    let mut candidates: Vec<MouseReportLayout> = Vec::new();
+    let mut at = 0usize;
+
+    while at < bytes.len() {
+        let prefix = bytes[at];
+        if prefix == 0 {
+            break;
+        }
+        at += 1;
+        if prefix == 0xFE {
+            if at + 2 > bytes.len() {
+                break;
+            }
+            let size = usize::from(bytes[at]);
+            at += 2;
+            if at + size > bytes.len() {
+                break;
+            }
+            at += size;
+            continue;
+        }
+        let size_code = prefix & 0x3;
+        let size = match size_code {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let item_type = (prefix >> 2) & 0x3;
+        let tag = prefix >> 4;
+        if at + usize::from(size) > bytes.len() {
+            break;
+        }
+        let data = &bytes[at..at + usize::from(size)];
+        at += usize::from(size);
+        let value = hid_item_value(data);
+
+        match item_type {
+            0 => {
+                // Main item: Input/Output/Feature/Collection/End Collection.
+                if tag == 0x8 {
+                    let constant = value & 0x1 != 0;
+                    let variable = value & 0x2 != 0;
+                    let bits = global.report_size.saturating_mul(global.report_count);
+                    if !constant && variable && global.report_size > 0 && global.report_count > 0 {
+                        let field_size = global.report_size.min(32) as u8;
+                        for i in 0..global.report_count {
+                            let usage = if let Some(&u) = usages.get(i as usize) {
+                                u
+                            } else if !usages.is_empty() {
+                                *usages.last().unwrap_or(&0)
+                            } else if let (Some(min), Some(max)) = (usage_min, usage_max) {
+                                let u = min.saturating_add(i);
+                                if u <= max { u } else { break }
+                            } else {
+                                break;
+                            };
+                            let page = (usage >> 16) as u16;
+                            let usage_id = usage & 0xFFFF;
+                            let field_bit = bit_offset
+                                .saturating_add(i.saturating_mul(global.report_size));
+                            let offset = u16::try_from(field_bit).unwrap_or(u16::MAX);
+                            match (page, usage_id) {
+                                (0x09, _) => {
+                                    if current.button.is_none() {
+                                        current.button = Some((
+                                            u16::try_from(bit_offset).unwrap_or(u16::MAX),
+                                            bits.min(32) as u8,
+                                        ));
+                                        break;
+                                    }
+                                }
+                                (0x01, 0x30) if current.x.is_none() => {
+                                    current.x = Some((offset, field_size));
+                                }
+                                (0x01, 0x31) if current.y.is_none() => {
+                                    current.y = Some((offset, field_size));
+                                }
+                                (0x01, 0x38) if current.wheel.is_none() => {
+                                    current.wheel = Some((offset, field_size));
+                                }
+                                (0x0C, 0x0238) if current.pan.is_none() => {
+                                    current.pan = Some((offset, field_size));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    bit_offset = bit_offset.saturating_add(bits);
+                }
+                usages.clear();
+                usage_min = None;
+                usage_max = None;
+            }
+            1 => match tag {
+                0x0 => global.usage_page = value as u16,
+                0x7 => global.report_size = value,
+                0x8 => {
+                    let id = value as u8;
+                    if let Some(layout) = core::mem::take(&mut current).finish() {
+                        candidates.push(layout);
+                    }
+                    global.report_id = Some(id);
+                    current = MouseLayoutBuilder { report_id: Some(id), ..Default::default() };
+                    bit_offset = 0;
+                }
+                0x9 => global.report_count = value,
+                0xA => stack.push(global),
+                0xB => {
+                    if let Some(prev) = stack.pop() {
+                        global = prev;
+                    }
+                }
+                _ => {}
+            },
+            2 => match tag {
+                0x0 => usages.push(resolved_usage(value, size, global.usage_page)),
+                0x1 => usage_min = Some(resolved_usage(value, size, global.usage_page)),
+                0x2 => usage_max = Some(resolved_usage(value, size, global.usage_page)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if let Some(layout) = core::mem::take(&mut current).finish() {
+        candidates.push(layout);
+    }
+    candidates
+        .iter()
+        .find(|layout| layout.wheel_offset.is_some())
+        .or_else(|| candidates.first())
+        .copied()
+}
+
+fn extract_hid_bits(bytes: &[u8], bit_offset: u16, bits: u8) -> Option<u32> {
+    if bits == 0 {
+        return Some(0);
+    }
+    if bits > 32 {
+        return None;
+    }
+    let start = usize::from(bit_offset);
+    let count = usize::from(bits);
+    if start.checked_add(count)? > bytes.len().checked_mul(8)? {
+        return None;
+    }
+    let mut value = 0u32;
+    for i in 0..count {
+        let bit_at = start + i;
+        let byte = bytes[bit_at / 8];
+        if byte & (1 << (bit_at % 8)) != 0 {
+            value |= 1u32 << i;
+        }
+    }
+    Some(value)
+}
+
+fn extract_hid_signed(bytes: &[u8], bit_offset: u16, bits: u8) -> Option<i32> {
+    let value = extract_hid_bits(bytes, bit_offset, bits)?;
+    if bits == 0 {
+        return Some(0);
+    }
+    if bits < 32 && value & (1u32 << (bits - 1)) != 0 {
+        Some((value | (!0u32 << bits)) as i32)
+    } else {
+        Some(value as i32)
+    }
+}
+
+/// Decode a HID Report Protocol mouse report using descriptor-derived offsets.
+pub fn decode_mouse_report(
+    bytes: &[u8],
+    layout: &MouseReportLayout,
+) -> Result<HidPointerEvent> {
+    if bytes.is_empty() {
+        return Ok(HidPointerEvent::None);
+    }
+    let payload = match layout.report_id {
+        Some(id) => {
+            if bytes[0] != id {
+                return Ok(HidPointerEvent::None);
+            }
+            &bytes[1..]
+        }
+        None => bytes,
+    };
+    if payload.is_empty() {
+        return Ok(HidPointerEvent::None);
+    }
+    let raw_buttons = extract_hid_bits(payload, layout.button_offset, layout.button_bits)
+        .ok_or("usb-hid: short mouse report")?;
+    let buttons = hid_buttons_to_plan9(raw_buttons as u8);
+    let dx = extract_hid_signed(payload, layout.x_offset, layout.x_bits)
+        .ok_or("usb-hid: short mouse report")?;
+    let dy = extract_hid_signed(payload, layout.y_offset, layout.y_bits)
+        .ok_or("usb-hid: short mouse report")?;
+    let wheel = layout
+        .wheel_offset
+        .and_then(|offset| extract_hid_signed(payload, offset, layout.wheel_bits))
+        .unwrap_or(0);
+    let pan = layout
+        .pan_offset
+        .and_then(|offset| extract_hid_signed(payload, offset, layout.pan_bits))
+        .unwrap_or(0);
+    Ok(HidPointerEvent::Pointer(PointerDelta {
+        buttons,
+        dx: dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        dy: dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        wheel: wheel.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+        pan: pan.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+    }))
+}
+
 /// Translate a USB HID Usage Page 0x07 keycode + modifier byte to a Plan 9 char.
 pub fn hid_usage_to_char(usage: u8, modifiers: u8) -> Option<char> {
     let shift = modifiers & (MOD_LSHIFT | MOD_RSHIFT) != 0;
@@ -353,8 +668,9 @@ pub struct HidInterfaceBinding {
     pub ep_num: u8,
     pub max_packet_size: u16,
     pub interval: u8,
-    /// Use Report Protocol (1) on Logitech Unifying mouse/media interface so
-    /// both trackpad 12-bit XY (ID 0x02) and K400+ media keys (ID 0x03) work.
+    /// Mice stay in Report Protocol so standard 4-byte reports keep the wheel
+    /// byte (Boot Protocol omits it); Logitech Unifying needs both trackpad
+    /// 12-bit XY (ID 0x02) and K400+ media keys (ID 0x03).
     pub use_report_protocol: bool,
 }
 
@@ -377,7 +693,7 @@ pub fn discover_hid_interfaces(
     let mut config_value = 1u8;
     let mut cur_iface: Option<InterfaceDescriptor> = None;
     let mut bindings = Vec::new();
-    let unifying = is_logitech_unifying(vendor_id, product_id);
+    let _ = (vendor_id, product_id);
 
     for item in walk_descriptors(config_blob) {
         match item? {
@@ -410,7 +726,7 @@ pub fn discover_hid_interfaces(
                     ep_num: ep.endpoint_number(),
                     max_packet_size: ep.max_packet_size().max(3),
                     interval: ep.b_interval.max(1),
-                    use_report_protocol: unifying && role == HidRole::Mouse,
+                    use_report_protocol: role == HidRole::Mouse,
                 });
             }
             Descriptor::Device(_) | Descriptor::Other { .. } => {}
@@ -675,6 +991,7 @@ struct ActiveHidEndpoint {
     dci: u8,
     role: HidRole,
     report_protocol: bool,
+    mouse_layout: Option<MouseReportLayout>,
     mps: u16,
     ring: TrbRing,
     data_buf: DmaBuf,
@@ -1179,6 +1496,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
         }
 
         // HID branch: discover Keyboard & Mouse/Trackpad interfaces (Logitech K400+ has both).
+        let unifying = is_logitech_unifying(dev_desc.id_vendor, dev_desc.id_product);
         let (_, bindings) = discover_hid_interfaces(dev_desc.id_vendor, dev_desc.id_product, &cfg_blob)?;
         let mut max_dci = 1u8;
         for b in bindings {
@@ -1201,6 +1519,15 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                 SetupDataStage::NoData,
             );
             let _ = self.control_transfer(slot_id, &mut ep0_ring, set_idle, None, false);
+
+            let mouse_layout = if b.role == HidRole::Mouse && !unifying {
+                Some(
+                    self.fetch_mouse_layout(slot_id, &mut ep0_ring, &ctrl_buf, b.interface_num)
+                        .unwrap_or_else(MouseReportLayout::fallback),
+                )
+            } else {
+                None
+            };
 
             let dci = xhci_dci_in(b.ep_num);
             max_dci = max_dci.max(dci);
@@ -1231,6 +1558,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                     dci,
                     role: b.role,
                     report_protocol: b.use_report_protocol,
+                    mouse_layout,
                     mps: b.max_packet_size,
                     ring,
                     data_buf,
@@ -1241,6 +1569,35 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
             }
         }
         Ok(slot_id)
+    }
+
+    fn fetch_mouse_layout(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut TrbRing,
+        ctrl_buf: &DmaBuf,
+        interface_num: u8,
+    ) -> Option<MouseReportLayout> {
+        let len = ctrl_buf.len.min(512);
+        if len < 64 {
+            return None;
+        }
+        let zeros = alloc::vec![0u8; len];
+        self.xhci.dma_mut().write_bytes(ctrl_buf.id, 0, &zeros);
+        self.xhci.dma_mut().sync_for_device(ctrl_buf.phys, len);
+        let get_report = Self::make_setup(
+            0x81,
+            USB_REQ_GET_DESCRIPTOR,
+            u16::from(USB_DESC_HID_REPORT) << 8,
+            u16::from(interface_num),
+            len as u16,
+            SetupDataStage::In,
+        );
+        self.control_transfer(slot_id, ep0_ring, get_report, Some(ctrl_buf), true).ok()?;
+        self.xhci.dma_mut().sync_for_cpu(ctrl_buf.phys, len);
+        let mut raw = alloc::vec![0u8; len];
+        self.xhci.dma_mut().read_bytes(ctrl_buf.id, 0, &mut raw);
+        parse_mouse_report_descriptor(&raw)
     }
 
     fn clear_hub_port_changes(&mut self, hub_slot: u8, ep0_ring: &mut TrbRing, port: u8) {
@@ -1549,6 +1906,7 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                         let slice = if xferred > 0 { &raw[..xferred] } else { &raw[..mps] };
                         let role = self.endpoints[idx].role;
                         let report_proto = self.endpoints[idx].report_protocol;
+                        let mouse_layout = self.endpoints[idx].mouse_layout;
                         match role {
                             HidRole::Keyboard => {
                                 if let Ok(delta) = self.endpoints[idx].kbd.update(slice) {
@@ -1565,7 +1923,11 @@ impl<'a, R: XhciRegs, D: XhciDma> XhciHidHost<'a, R, D> {
                                 }
                             }
                             HidRole::Mouse => {
-                                if let Ok(ev) = decode_pointer_report(slice, report_proto) {
+                                let decoded = match mouse_layout {
+                                    Some(layout) => decode_mouse_report(slice, &layout),
+                                    None => decode_pointer_report(slice, report_proto),
+                                };
+                                if let Ok(ev) = decoded {
                                     match ev {
                                         HidPointerEvent::Pointer(p) => {
                                             self.cursor.apply(p, mouse_out)

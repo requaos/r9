@@ -1078,6 +1078,7 @@ impl DrawDevice {
         let width = width.clamp(1, MAX_IMAGE_DIM as u32);
         let height = height.clamp(1, MAX_IMAGE_DIM as u32);
         let rect = Rect::from_coords(0, 0, width as i32, height as i32);
+        self.pending_flush = None;
         self.width = width;
         self.height = height;
         self.scanout_res = Some(res);
@@ -1099,6 +1100,7 @@ impl DrawDevice {
         }
         let mut x = self.cons_x;
         let mut y = self.cons_y;
+        self.pending_flush = None;
         let client = self.clients.get_mut(&0).expect("boot console client");
         for &byte in bytes {
             match byte {
@@ -1525,6 +1527,27 @@ impl DrawDevice {
     }
 
     fn apply_packet(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
+        if packet.first() == Some(&b'v') {
+            return self.apply_packet_inner(client_id, packet);
+        }
+        let pending = self.pending_flush.take();
+        let owner_rect = pending.as_ref().and_then(|(fb, rect)| {
+            self.clients
+                .iter()
+                .find(|(_, client)| Arc::ptr_eq(&client.fb, fb))
+                .map(|(&id, _)| (id, *rect))
+        });
+        drop(pending);
+        let result = self.apply_packet_inner(client_id, packet);
+        if let Some((owner, rect)) = owner_rect
+            && let Some(client) = self.clients.get(&owner)
+        {
+            self.pending_flush = Some((Arc::clone(&client.fb), rect));
+        }
+        result
+    }
+
+    fn apply_packet_inner(&mut self, client_id: u32, packet: &[u8]) -> Result<()> {
         let Some(&op) = packet.first() else {
             return Err(DrawError::Truncated.message());
         };
@@ -3508,6 +3531,29 @@ impl<const N: usize> MouseStream<N> {
         self.partial.is_some() || self.len != 0
     }
 
+    fn coalesce_motion(
+        &mut self,
+        opcode: u8,
+        buttons: i32,
+        matches: impl FnOnce(&[u8; N]) -> bool,
+        rewrite: impl FnOnce(&mut [u8; N]),
+    ) -> bool {
+        if opcode != b'm' || buttons & 0x18 != 0 || self.len == 0 {
+            return false;
+        }
+        let at = (self.head + self.len - 1) % self.records.len();
+        let tail = &mut self.records[at];
+        if tail[0] != b'm' {
+            return false;
+        }
+        let tail_buttons = record_mouse_buttons(&tail[..49]);
+        if tail_buttons != buttons || tail_buttons & 0x18 != 0 || !matches(tail) {
+            return false;
+        }
+        rewrite(tail);
+        true
+    }
+
     fn read_into(&mut self, buf: &mut [u8]) -> Option<usize> {
         let (record, mut at) = match self.partial.take() {
             Some(partial) => partial,
@@ -3521,6 +3567,31 @@ impl<const N: usize> MouseStream<N> {
         }
         Some(n)
     }
+}
+
+fn record_mouse_buttons(record: &[u8]) -> i32 {
+    let mut value = 0i64;
+    let mut negative = false;
+    let mut started = false;
+    for &byte in &record[25..37] {
+        match byte {
+            b' ' if !started => {}
+            b'-' if !started => {
+                negative = true;
+                started = true;
+            }
+            b'0'..=b'9' => {
+                started = true;
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(i64::from(byte - b'0'))
+                    .min(i64::from(i32::MAX) + 1);
+            }
+            _ => break,
+        }
+    }
+    let signed = if negative { -value } else { value };
+    signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 pub const MOUSEX_RECORD: usize = 54;
@@ -3589,6 +3660,17 @@ impl MouseX {
             (self.x, self.y, self.mods) = (x, y, mods & 0x0F);
         }
         if self.opens == 0 {
+            return;
+        }
+        let mods = self.mods;
+        if self.ring.coalesce_motion(
+            opcode,
+            buttons,
+            |tail| tail[49] == mods,
+            |tail| {
+                tail[..49].copy_from_slice(&mouse_record(b'm', x, y, buttons, i64::from(ms)));
+            },
+        ) {
             return;
         }
         if self.ring.len == self.ring.records.len() {
@@ -3670,8 +3752,16 @@ fn queue_mouse(opcode: u8, x: i32, y: i32, buttons: i32, mods: u8) {
         let node = LockNode::new();
         let mut mouse = MOUSE.lock(&node);
         mouse.msec = mouse.msec.wrapping_add(1);
-        let record = mouse_record(opcode, x, y, buttons, i64::from(mouse.msec as i32));
-        mouse.push(record);
+        let msec = mouse.msec;
+        if !mouse.coalesce_motion(
+            opcode,
+            buttons,
+            |tail| tail[0] == b'm',
+            |tail| *tail = mouse_record(b'm', x, y, buttons, i64::from(msec as i32)),
+        ) {
+            let record = mouse_record(opcode, x, y, buttons, i64::from(msec as i32));
+            mouse.push(record);
+        }
     }
     let ms = crate::smp::ticks() as u32;
     let node = LockNode::new();
@@ -4397,6 +4487,36 @@ mod resize_tests {
     }
 
     #[test]
+    fn mousex_coalesces_pure_motion_without_gaps() {
+        let mut x = MouseX::new();
+        x.open(0).expect("open");
+        read_all(&mut x.ring);
+        x.record(b'm', 10, 20, 1, 0x01, 100);
+        x.record(b'm', 11, 21, 1, 0x01, 101);
+        x.record(b'm', 12, 22, 1, 0x01, 102);
+        let records = read_all(&mut x.ring);
+        assert_eq!(records.len(), 1);
+        assert_eq!(&records[0][..49], &mouse_record(b'm', 12, 22, 1, 102));
+        assert_eq!(records[0][49], 0x01);
+        assert_eq!(seq(&records[0]), 1);
+
+        x.record(b'm', 13, 23, 1, 0x02, 103);
+        x.record(b'm', 14, 24, 5, 0x02, 104);
+        x.record(b'm', 15, 25, 5 | 8, 0x02, 105);
+        x.record(b'm', 16, 26, 5, 0x02, 106);
+        x.record(b'm', 17, 27, 5, 0x02, 107);
+        let records = read_all(&mut x.ring);
+        assert_eq!(records.len(), 4);
+        assert_eq!(&records[0][..49], &mouse_record(b'm', 13, 23, 1, 103));
+        assert_eq!(records[0][49], 0x02);
+        assert_eq!(&records[1][..49], &mouse_record(b'm', 14, 24, 5, 104));
+        assert_eq!(&records[2][..49], &mouse_record(b'm', 15, 25, 5 | 8, 105));
+        assert_eq!(&records[3][..49], &mouse_record(b'm', 17, 27, 5, 107));
+        let seqs: Vec<u32> = records.iter().map(seq).collect();
+        assert_eq!(seqs.windows(2).map(|w| w[1] == w[0] + 1).collect::<Vec<_>>(), [true, true, true]);
+    }
+
+    #[test]
     fn mousex_sequence_wraps_and_overflow_resets_with_a_gap() {
         let mut x = MouseX::new();
         x.ring.msec = u32::MAX;
@@ -4406,7 +4526,8 @@ mod resize_tests {
         assert_eq!(seqs, [u32::MAX, 0]);
         x.record(b'r', 800, 600, 0, 0, 2);
         for n in 0..300 {
-            x.record(b'm', n, n, 1, 0x04, 3);
+            let buttons = 1 + ((n & 1) << 1);
+            x.record(b'm', n, n, buttons, 0x04, 3);
         }
         let records = read_all(&mut x.ring);
         let reset = records.iter().rposition(|r| r[49] & MOUSEX_RESET != 0).expect("reset");
@@ -4988,6 +5109,21 @@ mod composite_tests {
 
     /// Harvey drawflush: a `v` scans out the screen rects drawn since the last
     /// one, and nothing when none were; off-screen images are never flushed.
+    #[test]
+    fn pending_flush_does_not_force_framebuffer_copy_on_later_draws() {
+        let mut f = fixture(false);
+        f.dev.write(&mut f.owner_data, &alloc(2, WIN, false, RED), 0).expect("alloc");
+        let r = Rect::from_coords(1, 1, 5, 5);
+        f.dev.write(&mut f.owner_data, &load(2, r, RED), 0).expect("load");
+        f.dev.write(&mut f.owner_data, &draw(0, 2, r), 0).expect("show");
+        f.dev.write(&mut f.owner_data, b"v", 0).expect("flush");
+        assert!(f.dev.pending_flush.is_some());
+        let before = fb_of(&f.dev, f.owner);
+        let shown = Rect::from_coords(2, 2, 6, 6);
+        f.dev.write(&mut f.owner_data, &draw(0, 2, shown), 0).expect("second show");
+        assert_eq!(fb_of(&f.dev, f.owner), before, "pending weak flush forced a copy");
+    }
+
     #[test]
     fn flush_scans_out_only_screen_rects() {
         let mut f = fixture(false);
