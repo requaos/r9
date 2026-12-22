@@ -1101,29 +1101,57 @@ fn wifi_link_lost_clears_only_an_established_association() {
     assert!(!devether::on_wifi_link_lost_if(1));
     assert!(!netif::link_up_if(1));
 
-    // Explicit connect in progress (Associating inside the driver call):
-    // an unexpected link-lost must not touch the published association.
+    // Explicit connect in progress (Associating): a link-down during the
+    // temporary associating state must not clear/mark the association lost.
     assert!(netif::wifi_begin_connect(1, b"as", WifiSecurity::Open).is_ok());
     assert_eq!(netif::wifi_state_for_test(1), Some("associating"));
+    devether::on_link_change_if(1, true);
+    let gen_up = netif::link_generation_if(1);
+    devether::on_link_change_if(1, false);
+    assert_eq!(netif::link_generation_if(1), gen_up + 1, "one bump per state change");
+    devether::on_link_change_if(1, false);
+    assert_eq!(netif::link_generation_if(1), gen_up + 1, "repeat link-down does not bump");
+    let gen_before = netif::link_generation_if(1);
     assert!(!devether::on_wifi_link_lost_if(1), "Associating is not established association");
     assert_eq!(netif::wifi_state_for_test(1), Some("associating"));
+    assert_eq!(netif::link_generation_if(1), gen_before);
     netif::wifi_finish_connect(1, Ok(WifiLinkInfo { bssid: [1; 6], rssi: -40, channel: 1 }))
         .expect("finish connect");
-    devether::on_link_change_if(1, true);
-    netif::wifi_begin_scan(1).expect("scan");
-    let _ = netif::wifi_finish_scan(
-        1,
-        Ok(vec![WifiScanEntry {
-            essid: b"Saved".to_vec(),
-            bssid: [9; 6],
-            rssi: -50,
-            channel: 6,
-            security: WifiSecurity::Open,
-        }]),
-    );
-    assert_eq!(netif::wifi_state_for_test(1), Some("connected"), "scan restores connected");
+    assert_eq!(netif::wifi_state_for_test(1), Some("connected"));
 
-    // Established association: clears state and preserves scan results.
+    // Driver-like published state: connect and scan through wifictl.
+    *WIFI_CONNECT_RESULT.lock().unwrap() = Some(Ok(WifiLinkInfo {
+        bssid: [1, 2, 3, 4, 5, 6],
+        rssi: -40,
+        channel: 1,
+    }));
+    write_named(
+        &root,
+        b"ether1",
+        b"wifictl",
+        b"connect essid=home security=wpa2 psk=12345678\n",
+    )
+    .expect("wifictl connect");
+    assert_eq!(netif::wifi_state_for_test(1), Some("connected"));
+    assert!(netif::link_up_if(1));
+    let gen_conn = netif::link_generation_if(1);
+    devether::on_link_change_if(1, true);
+    assert_eq!(netif::link_generation_if(1), gen_conn, "repeat link-up does not bump");
+    *WIFI_SCAN_RESULT.lock().unwrap() = Some(Ok(vec![WifiScanEntry {
+        essid: b"Saved".to_vec(),
+        bssid: [9; 6],
+        rssi: -50,
+        channel: 6,
+        security: WifiSecurity::Open,
+    }]));
+    write_named(&root, b"ether1", b"wifictl", b"scan\n").expect("wifictl scan");
+    assert_eq!(
+        read_named(&root, b"ether1", b"wifiscan").unwrap(),
+        b"Saved\t09:09:09:09:09:09\t-50\t6\topen\t0\n".to_vec()
+    );
+
+    // Established association loss: clears state, drops link and advances
+    // generation exactly once, preserving scan results; devip hook runs.
     let before = netif::link_generation_if(1);
     assert!(devether::on_wifi_link_lost_if(1));
     assert_eq!(netif::wifi_state_for_test(1), Some("disconnected"));
@@ -1137,10 +1165,14 @@ fn wifi_link_lost_clears_only_an_established_association() {
         read_named(&root, b"ether1", b"wifiscan").unwrap(),
         b"Saved\t09:09:09:09:09:09\t-50\t6\topen\t0\n".to_vec()
     );
-    // Second call is a no-op.
+    // Board may also report the link transition: no double bump.
+    devether::on_link_change_if(1, false);
+    assert_eq!(netif::link_generation_if(1), before + 1);
+    // Second loss call is a no-op.
     let after = netif::link_generation_if(1);
     assert!(!devether::on_wifi_link_lost_if(1));
     assert_eq!(netif::link_generation_if(1), after);
+    assert!(!devether::on_wifi_link_lost_if(0), "wired/no-wifi interface is a no-op");
 }
 
 #[test]

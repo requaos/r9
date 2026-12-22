@@ -16,10 +16,12 @@
 //!
 //! The surface (arp.c:425-556): reads emit fixed 90-byte lines
 //! `"%-6.6s %-8.8s %-40.40I %-32.32s\n"` (medium, state[OK|WAIT], ip,
-//! mac); a read with `offset % 90 != 0` returns 0.  The table is
-//! NCACHE=256 entries, LRU, NO timeout (entries never expire); writes are
-//! `flush` / `add ether <ip> <mac>` / `add <ip> <mac>` (the 3-field
-//! form's route-mediated medium pick) / `del <ip>`.  The medium must name
+//! mac); a non-legacy entry prints its interface as `ether0`..`ether3`,
+//! while legacy `add ether` keeps the donor's `ether` label; a read with
+//! `offset % 90 != 0` returns 0.  Entries are keyed per interface
+//! (NCACHE=256 across the view, LRU, no timeout); writes are `flush` /
+//! `add ether <ip> <mac>` / `add etherN <ip> <mac>` / `add <ip> <mac>`
+//! (the 3-field form's route-mediated interface pick) / `del <ip>`.  The medium must name
 //! one with ARP machinery — only ether has it this era (the donor's
 //! `type->ares == nil` arm: `add loopback`/`add null` error "bad arp").
 
@@ -44,11 +46,19 @@ struct ArpEntry {
     mac: [u8; 6],
     /// state: true = OK, false = WAIT (the donor's arpstate[]).
     ok: bool,
-    /// The medium name printed in the line's first field.
-    medium: &'static [u8],
+    /// The receiving/owning `#l` interface index.
+    ifindex: usize,
+    /// Legacy `arp add ether` displays the historical 5-char label.
+    legacy_ether: bool,
     /// The LRU stamp (the monotonic feed/write counter — never the wall
     /// clock; the table has no timeout semantics).
     last: u64,
+}
+
+fn medium_name(ifindex: usize) -> &'static [u8] {
+    const NAMES: [&[u8]; crate::netif::MAX_ETHERS] =
+        [b"ether0", b"ether1", b"ether2", b"ether3"];
+    NAMES.get(ifindex).copied().unwrap_or(b"ether0")
 }
 
 struct ArpTable {
@@ -76,12 +86,12 @@ fn insert(g: &mut ArpTable, e: ArpEntry) {
 
 /// Feed an entry: refresh the stamp on a hit (a reply completes a WAIT);
 /// insert otherwise.  `mac` present → (ip→mac, OK); absent → (ip, WAIT).
-fn feed(ip: [u8; 16], mac: Option<[u8; 6]>, medium: &'static [u8]) {
+fn feed(ifindex: usize, ip: [u8; 16], mac: Option<[u8; 6]>, legacy_ether: bool) {
     let node = LockNode::new();
     let mut g = ARP.lock(&node);
     g.clock += 1;
     let stamp = g.clock;
-    if let Some(e) = g.entries.iter_mut().find(|e| e.ip == ip) {
+    if let Some(e) = g.entries.iter_mut().find(|e| e.ip == ip && e.ifindex == ifindex) {
         e.last = stamp;
         if let Some(m) = mac {
             e.mac = m;
@@ -90,8 +100,21 @@ fn feed(ip: [u8; 16], mac: Option<[u8; 6]>, medium: &'static [u8]) {
         return;
     }
     let ok = mac.is_some();
-    let e = ArpEntry { ip, mac: mac.unwrap_or([0; 6]), ok, medium, last: stamp };
+    let e = ArpEntry {
+        ip,
+        mac: mac.unwrap_or([0; 6]),
+        ok,
+        ifindex,
+        legacy_ether,
+        last: stamp,
+    };
     insert(&mut g, e);
+}
+
+/// The snoop feed for interface 0.
+#[allow(dead_code)]
+pub(crate) fn snoop_frame(frame: &[u8], tx: bool) {
+    snoop_frame_if(0, frame, tx);
 }
 
 /// The snoop feed (phyadapt's ether adapter calls here from BOTH
@@ -101,7 +124,7 @@ fn feed(ip: [u8; 16], mac: Option<[u8; 6]>, medium: &'static [u8]) {
 /// a protocol engine, never a hand-rolled offset); an unparseable frame
 /// is skipped silently (the frame itself still flows — the view is
 /// observational, never a gate on delivery).
-pub(crate) fn snoop_frame(frame: &[u8], tx: bool) {
+pub(crate) fn snoop_frame_if(ifindex: usize, frame: &[u8], tx: bool) {
     use smoltcp::wire::{
         ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol, Icmpv6Packet, Icmpv6Repr,
         IpProtocol, Ipv6Packet, NdiscRepr,
@@ -125,19 +148,19 @@ pub(crate) fn snoop_frame(frame: &[u8], tx: bool) {
             match operation {
                 // A reply/announcement: learn the sender (the donor's
                 // arpenter learns from any arp packet's sender fields).
-                ArpOperation::Reply => feed(spa, Some(source_hardware_addr.0), b"ether"),
+                ArpOperation::Reply => feed(ifindex, spa, Some(source_hardware_addr.0), false),
                 ArpOperation::Request => {
                     if source_protocol_addr == target_protocol_addr {
                         // The gratuitous announcement (spa == tpa —
                         // sendgarp's shape): record the announcer.
-                        feed(spa, Some(source_hardware_addr.0), b"ether");
+                        feed(ifindex, spa, Some(source_hardware_addr.0), false);
                     } else if tx {
                         // Our own solicitation: the TARGET is pending
                         // (WAIT) until a reply completes it.
-                        feed(v4prefix_of(&target_protocol_addr.octets()), None, b"ether");
+                        feed(ifindex, v4prefix_of(&target_protocol_addr.octets()), None, false);
                     } else {
                         // Someone else's solicitation: learn the sender.
-                        feed(spa, Some(source_hardware_addr.0), b"ether");
+                        feed(ifindex, spa, Some(source_hardware_addr.0), false);
                     }
                 }
                 _ => {} // ArpOperation is #[non_exhaustive]
@@ -161,13 +184,13 @@ pub(crate) fn snoop_frame(frame: &[u8], tx: bool) {
                 Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit { target_addr, lladdr }) => {
                     if tx {
                         // Our own NS: the target is pending.
-                        feed(target_addr.octets(), None, b"ether");
+                        feed(ifindex, target_addr.octets(), None, false);
                     } else if let Some(ll) = lladdr {
                         // Someone else's NS carrying a source-lladdr
                         // option: learn the solicitor (keyed by the v6
                         // SOURCE address, not the target).
                         if let Ok(mac) = <[u8; 6]>::try_from(ll.as_bytes()) {
-                            feed(v6.src_addr().octets(), Some(mac), b"ether");
+                            feed(ifindex, v6.src_addr().octets(), Some(mac), false);
                         }
                     }
                 }
@@ -176,7 +199,7 @@ pub(crate) fn snoop_frame(frame: &[u8], tx: bool) {
                     if let Some(ll) = lladdr
                         && let Ok(mac) = <[u8; 6]>::try_from(ll.as_bytes())
                     {
-                        feed(target_addr.octets(), Some(mac), b"ether");
+                        feed(ifindex, target_addr.octets(), Some(mac), false);
                     }
                 }
                 _ => {}
@@ -219,7 +242,8 @@ fn content() -> Vec<u8> {
     let mut out = Vec::new();
     for e in &g.entries {
         let mut line = Vec::new();
-        line.extend_from_slice(&super::pad_right(e.medium, 6));
+        let medium = if e.legacy_ether { b"ether".as_slice() } else { medium_name(e.ifindex) };
+        line.extend_from_slice(&super::pad_right(medium, 6));
         line.push(b' ');
         line.extend_from_slice(&super::pad_right(if e.ok { b"OK" } else { b"WAIT" }, 8));
         line.push(b' ');
@@ -269,40 +293,50 @@ pub(crate) fn write(buf: &[u8]) -> Result<u64> {
             Ok(n as u64)
         }
         b"add" => {
-            let (ip_s, mac_s) = match fields.len() {
+            let (ip_s, mac_s, ifindex, legacy) = match fields.len() {
                 3 => {
                     // The 3-field form: the medium pick is route-mediated
                     // (the donor's v4lookup/v6lookup → r->ifc->medium).
                     let ip = parse_ip(fields[1]).ok_or("bad ip address syntax")?;
-                    let Some(_r) = super::route::lookup(&ip) else {
+                    let Some(r) = super::route::lookup(&ip) else {
                         return Err("Destination unreachable");
                     };
                     // A found route to a real address rides the ether
                     // medium this era (the only one with ares); the
                     // ether ifc must be bound.
-                    if !super::ipifc::ether_bound() {
-                        return Err("bad arp"); // the ares == nil arm
-                    }
-                    (fields[1], fields[2])
+                    let ifindex = match r.ifindex {
+                        Some(i) if super::ipifc::ether_bound_if(i) => i,
+                        Some(_) => return Err("bad arp"),
+                        None if !r.ifc_id.is_some() && super::ipifc::ether_bound() => 0,
+                        None if super::ipifc::ether_bound() => 0,
+                        None => return Err("bad arp"),
+                    };
+                    (fields[1], fields[2], ifindex, false)
                 }
                 4 => {
                     // The documented form: the medium name must resolve
                     // (ipfindmedium, nil → Ebadarp) AND carry ARP
                     // machinery (the donor's `type->ares == nil` arm —
                     // only ether has it this era).
-                    if !super::medium::is_known(fields[1]) {
-                        return Err("bad arp");
-                    }
-                    if fields[1] != b"ether" {
+                    let (ifindex, legacy) = if fields[1] == b"ether" {
+                        let ip = parse_ip(fields[2]).ok_or("bad ip address syntax")?;
+                        let r = super::route::lookup(&ip);
+                        let idx = r.as_ref().and_then(|r| r.ifindex).unwrap_or(0);
+                        (idx, idx == 0 && r.is_none())
+                    } else if let Some(i) = super::medium::ether_name_index(fields[1]) {
+                        (i, false)
+                    } else if super::medium::is_known(fields[1]) {
                         return Err("bad arp"); // ares == nil on loopback/null
-                    }
-                    (fields[2], fields[3])
+                    } else {
+                        return Err("bad arp");
+                    };
+                    (fields[2], fields[3], ifindex, legacy)
                 }
                 _ => return Err("bad arg in system call"),
             };
             let ip = parse_ip(ip_s).ok_or("bad ip address syntax")?;
             let mac = parse_mac(mac_s).ok_or("bad arp")?;
-            feed(ip, Some(mac), b"ether");
+            feed(ifindex, ip, Some(mac), legacy);
             Ok(n as u64)
         }
         b"del" => {
@@ -351,11 +385,19 @@ fn parse_mac(s: &[u8]) -> Option<[u8; 6]> {
 // Host tests serialize access to the global ARP table.
 // ---------------------------------------------------------------------------
 
-/// Flush every neighbor-view entry (link change / address removal).
+/// Flush every neighbor-view entry.
+#[allow(dead_code)]
 pub(crate) fn flush_all() {
     let node = LockNode::new();
     let mut g = ARP.lock(&node);
     g.entries.clear();
+}
+
+/// Flush interface `ifindex`'s neighbor-view entries only.
+pub(crate) fn flush_if(ifindex: usize) {
+    let node = LockNode::new();
+    let mut g = ARP.lock(&node);
+    g.entries.retain(|e| e.ifindex != ifindex);
 }
 
 /// Flush the view table (pin setup — the static survives across pins).
@@ -371,19 +413,39 @@ pub(crate) fn test_flush() {
 pub(crate) fn test_lookup(ip: &[u8; 16]) -> Option<([u8; 6], bool)> {
     let node = LockNode::new();
     let g = ARP.lock(&node);
-    g.entries.iter().find(|e| &e.ip == ip).map(|e| (e.mac, e.ok))
+    g.entries
+        .iter()
+        .find(|e| &e.ip == ip)
+        .map(|e| (e.mac, e.ok))
+}
+
+/// The entry for an address on a specific interface.
+#[cfg(test)]
+pub(crate) fn test_lookup_if(ifindex: usize, ip: &[u8; 16]) -> Option<([u8; 6], bool)> {
+    let node = LockNode::new();
+    let g = ARP.lock(&node);
+    g.entries
+        .iter()
+        .find(|e| e.ifindex == ifindex && &e.ip == ip)
+        .map(|e| (e.mac, e.ok))
 }
 
 /// Seed the view table (pin setup).
 #[cfg(test)]
 pub(crate) fn test_seed(ip: [u8; 4], mac: [u8; 6]) {
+    test_seed_if(0, ip, mac);
+}
+
+/// Seed interface `ifindex`'s view table (pin setup).
+#[cfg(test)]
+pub(crate) fn test_seed_if(ifindex: usize, ip: [u8; 4], mac: [u8; 6]) {
     let mut v6 = [0u8; 16];
     v6[10] = 0xff;
     v6[11] = 0xff;
     v6[12..16].copy_from_slice(&ip);
     let node = LockNode::new();
     let mut g = ARP.lock(&node);
-    g.entries.push(ArpEntry { ip: v6, mac, ok: true, medium: b"ether", last: 1 });
+    g.entries.push(ArpEntry { ip: v6, mac, ok: true, ifindex, legacy_ether: false, last: 1 });
 }
 
 /// The entry count (the pin's table assertions).

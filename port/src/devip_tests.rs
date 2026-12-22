@@ -1766,7 +1766,7 @@ fn tcp_conv_snapshot(id: usize) -> (ConvState, [u8; 16], u16, [u8; 16], u16, boo
         c.raddr,
         c.rport,
         c.hangup.is_some(),
-        c.pool.as_ref().map(|p| p.members().len()),
+        if c.pools.is_empty() { None } else { Some(c.pools.iter().map(|p| p.members().len()).sum()) },
         c.estab,
     )
 }
@@ -1775,7 +1775,12 @@ fn tcp_conv_snapshot(id: usize) -> (ConvState, [u8; 16], u16, [u8; 16], u16, boo
 fn tcp_pool_listening(id: usize) -> Option<usize> {
     let node = crate::mcslock::LockNode::new();
     let t = crate::devip::conv::TABLES.lock(&node);
-    t.table(Proto::Tcp)[id].pool.as_ref().map(|p| p.listening_count())
+    let c = &t.table(Proto::Tcp)[id];
+    if c.pools.is_empty() {
+        None
+    } else {
+        Some(c.pools.iter().map(|p| p.listening_count()).sum())
+    }
 }
 
 /// The live smoltcp state of the conv's socket (None = socket-less).
@@ -2684,15 +2689,17 @@ fn tcp_pool_members_carry_the_donor_tcp_shape() {
     let handles = {
         let node = crate::mcslock::LockNode::new();
         let t = crate::devip::conv::TABLES.lock(&node);
-        let pool = t.table(Proto::Tcp)[id]
-            .pool
-            .as_ref()
-            .expect("pin (pool-shape): the announced conv owns its pool");
-        assert!(
-            !pool.members().is_empty(),
-            "pin (pool-shape): the pool spawned members"
-        );
-        pool.members().to_vec()
+        let pools = &t.table(Proto::Tcp)[id].pools;
+        assert!(!pools.is_empty(), "pin (pool-shape): the announced conv owns its pool");
+        let mut handles = Vec::new();
+        for pool in pools {
+            assert!(
+                !pool.members().is_empty(),
+                "pin (pool-shape): the pool spawned members"
+            );
+            handles.extend_from_slice(pool.members());
+        }
+        handles
     };
     let g = stack::enter_stack();
     let core = g.core.as_ref().expect("pin (pool-shape): stack installed");
@@ -3047,7 +3054,7 @@ fn iproute_default_recorded_before_bind_lands_at_bind() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3390,12 +3397,12 @@ fn gratuitous_arp_emission_content_on_add() {
     // the sendgarp).
     {
         let mut g = stack::enter_stack();
-        let core = g.core_mut(stack::CoreSel::Ether).expect("pin (garp): the ether core");
+        let core = g.core_mut(stack::CoreSel::Ether(0)).expect("pin (garp): the ether core");
         core.dev.send_gratuitous_arp(GUEST4.octets());
     }
     let frame = {
         let g = stack::enter_stack();
-        let core = g.core_ref(stack::CoreSel::Ether).expect("pin (garp): the ether core");
+        let core = g.core_ref(stack::CoreSel::Ether(0)).expect("pin (garp): the ether core");
         let crate::devip::phyadapt::StackDev::ScriptedEther(dev) = &core.dev else {
             panic!("pin (garp): not the scripted ether device");
         };
@@ -3461,10 +3468,10 @@ fn address_class_demux_loopback_vs_ether() {
         let g = stack::enter_stack();
         assert_eq!(g.demux(&lo), stack::CoreSel::Loopback, "pin (demux): 127/8 → loopback (ether bound)");
         assert_eq!(g.demux(&v6lo), stack::CoreSel::Loopback, "pin (demux): ::1 → loopback (ether bound)");
-        assert_eq!(g.demux(&other), stack::CoreSel::Ether, "pin (demux): other v4 → ether");
-        assert_eq!(g.demux(&v6other), stack::CoreSel::Ether, "pin (demux): other v6 → ether");
+        assert_eq!(g.demux(&other), stack::CoreSel::Ether(0), "pin (demux): other v4 → ether");
+        assert_eq!(g.demux(&v6other), stack::CoreSel::Ether(0), "pin (demux): other v6 → ether");
         // The wildcard (announce's noaddr) rides the ether core when bound.
-        assert_eq!(g.demux(&[0; 16]), stack::CoreSel::Ether, "pin (demux): wildcard → ether when bound");
+        assert_eq!(g.demux(&[0; 16]), stack::CoreSel::Ether(0), "pin (demux): wildcard → ether when bound");
     }
 }
 
@@ -3486,7 +3493,7 @@ fn ipifc_add_remove_boundary_values_follow_the_contract() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3540,7 +3547,7 @@ fn ipifc_add_v4_multicast_and_broadcast_absorb_without_panic() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3586,7 +3593,7 @@ fn ipifc_unbind_orphans_convs_on_the_dying_core() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3642,7 +3649,7 @@ fn ipifc_bind_rejects_a_conv_already_bound_to_another_medium() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3677,7 +3684,7 @@ fn ipifc_clone_never_reissues_a_bound_conv() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3721,7 +3728,7 @@ fn ipifc_remove_keeps_shared_selftab_entries_for_surviving_lifcs() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -3785,7 +3792,7 @@ fn ipifc_dhcp_preconfig_absorbs_with_zero_iface_addresses_and_a_netlog_note() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc, netlog};
@@ -3848,7 +3855,7 @@ fn dhcp_broadcast_tx_shape_through_the_devip_file_surface() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc, proto};
@@ -4016,7 +4023,7 @@ fn icmpv6_full_packet_round_trip_through_the_bridge() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc, proto};
@@ -4120,7 +4127,7 @@ fn icmpv6_headers_mode_prefix_shape() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc, proto};
@@ -4201,7 +4208,7 @@ fn ipifc_v6_verbs_add6_ra6_try() {
     {
         let mut g = stack::enter_stack();
         g.core = None;
-        g.ether = None;
+        g.ethers = [None, None, None, None];
     }
     crate::devip::arp::test_flush();
     use crate::devip::{conv, ipifc};
@@ -4241,7 +4248,7 @@ fn ipifc_v6_verbs_add6_ra6_try() {
     ];
     {
         let g = stack::enter_stack();
-        let core = g.core_ref(stack::CoreSel::Ether).expect("pin (verbs): the ether core");
+        let core = g.core_ref(stack::CoreSel::Ether(0)).expect("pin (verbs): the ether core");
         assert!(
             core.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address() == smoltcp::wire::Ipv6Address::from(eui64))),
             "pin (verbs): the EUI-64 address reached the ether iface — got {:?}",
@@ -4276,7 +4283,7 @@ fn ipifc_v6_verbs_add6_ra6_try() {
     ipifc::ctl(et_id, b"try", &[try6.as_bytes(), b"/64"]).expect("pin (verbs): try");
     {
         let g = stack::enter_stack();
-        let core = g.core_ref(stack::CoreSel::Ether).expect("pin (verbs): the ether core");
+        let core = g.core_ref(stack::CoreSel::Ether(0)).expect("pin (verbs): the ether core");
         assert!(
             !core.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address() == smoltcp::wire::Ipv6Address::from(try6_addr))),
             "pin (verbs): a tentative address is NEVER pushed to smoltcp (the DAD window)"
@@ -4291,10 +4298,11 @@ fn ipifc_v6_verbs_add6_ra6_try() {
     ipifc::ctl(et_id, b"add", &[try6.as_bytes(), b"/64"]).expect("pin (verbs): the confirming add");
     {
         let g = stack::enter_stack();
-        let core = g.core_ref(stack::CoreSel::Ether).expect("pin (verbs): the ether core");
+        let core = g.core_ref(stack::CoreSel::Ether(0)).expect("pin (verbs): the ether core");
         assert!(
             core.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address() == smoltcp::wire::Ipv6Address::from(try6_addr))),
-            "pin (verbs): the confirming add pushed the address"
+            "pin (verbs): the confirming add pushed the address; got {:?}",
+            core.iface.ip_addrs()
         );
     }
 
@@ -4948,7 +4956,7 @@ fn ipifc_remove_hangs_up_tcp_bound_to_the_removed_address() {
         let node = crate::mcslock::LockNode::new();
         let mut t = crate::devip::conv::TABLES.lock(&node);
         let c = &mut t.table_mut(Proto::Tcp)[tcp];
-        c.sel = stack::CoreSel::Ether;
+        c.sel = stack::CoreSel::Ether(0);
         c.laddr[10] = 0xff;
         c.laddr[11] = 0xff;
         c.laddr[12] = 10;
@@ -5003,7 +5011,7 @@ fn ipifc_remove_tears_down_announced_tcp_accept_pool_and_wakes_via_hooks() {
         .expect("announce on 10.0.0.1!8080");
     {
         let g = stack::enter_stack();
-        let ether = g.ether.as_ref().expect("ether core");
+        let ether = g.ethers[0].as_ref().expect("ether core");
         assert!(
             ether.sockets.iter().count() > 0,
             "AcceptPool listening sockets must exist in ether core"
@@ -5021,7 +5029,7 @@ fn ipifc_remove_tears_down_announced_tcp_accept_pool_and_wakes_via_hooks() {
 
     {
         let g = stack::enter_stack();
-        let ether = g.ether.as_ref().expect("ether core");
+        let ether = g.ethers[0].as_ref().expect("ether core");
         assert_eq!(
             ether.sockets.iter().count(),
             0,
@@ -5593,4 +5601,813 @@ fn failed_announce_and_two_arg_connect_rollback_conv_state_to_idle() {
     crate::devip::conv::conv_close(Proto::Tcp, dialer);
     crate::devip::conv::conv_close(Proto::Tcp, retry_ann);
     crate::devip::conv::conv_close(Proto::Tcp, held);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-NIC: indexed bind paths, per-interface state, routing, ARP/ND and
+// wildcard announce across simultaneously bound interfaces.
+// ---------------------------------------------------------------------------
+
+const NIC0_MAC: [u8; 6] = GUEST_MAC;
+const NIC1_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x35, 0x56];
+const NIC0_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 10);
+const NIC1_IP: Ipv4Address = Ipv4Address::new(10, 0, 1, 20);
+
+fn install_scripted_pair(slaac: bool) {
+    let mk = |index: usize, mac: [u8; 6]| {
+        let dev = crate::devip::phyadapt::ScriptedEtherDev::new_if(index, mac);
+        if slaac {
+            StackCore::new_scripted_ether_slaac(dev)
+        } else {
+            StackCore::new_scripted_ether(dev)
+        }
+    };
+    stack::install_test_ether_at(0, mk(0, NIC0_MAC));
+    stack::install_test_ether_at(1, mk(1, NIC1_MAC));
+}
+
+fn join_and_bind_pair() -> (usize, usize) {
+    use crate::devip::{conv, ipifc};
+    let id0 = conv::conv_alloc(Proto::Ipifc).expect("pin (pair): ifc0");
+    let id1 = conv::conv_alloc(Proto::Ipifc).expect("pin (pair): ifc1");
+    ipifc::test_bind_ether_if(id0, 0);
+    ipifc::test_bind_ether_if(id1, 1);
+    (id0, id1)
+}
+
+fn leave_and_unbind_pair(id0: usize, id1: usize) {
+    use crate::devip::{conv, ipifc};
+    let _ = ipifc::ctl(id0, b"unbind", &[]);
+    let _ = ipifc::ctl(id1, b"unbind", &[]);
+    conv::conv_close(Proto::Ipifc, id0);
+    conv::conv_close(Proto::Ipifc, id1);
+}
+
+fn push_eth_rx(index: usize, seq: u64, frame: Vec<u8>) {
+    {
+        let mut g = stack::enter_stack();
+        let core = g.ethers[index].as_mut().expect("pin: ether core");
+        match &mut core.dev {
+            crate::devip::phyadapt::StackDev::ScriptedEther(dev) => dev.push_rx(seq, frame),
+            _ => panic!("pin: not a scripted ether core"),
+        }
+    }
+    stack::drive_stack();
+}
+
+fn eth_tx_log(index: usize) -> Vec<Vec<u8>> {
+    let g = stack::enter_stack();
+    let core = g.ethers[index].as_ref().expect("pin: ether core");
+    match &core.dev {
+        crate::devip::phyadapt::StackDev::ScriptedEther(dev) => dev.tx_log.clone(),
+        _ => panic!("pin: not a scripted ether core"),
+    }
+}
+
+fn eth_wrap(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    use smoltcp::wire::{EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr};
+    let mut frame = alloc_vec(14 + payload.len());
+    {
+        let mut ef = EthernetFrame::new_unchecked(&mut frame[..]);
+        let proto = match ethertype {
+            0x0800 => EthernetProtocol::Ipv4,
+            0x0806 => EthernetProtocol::Arp,
+            0x86dd => EthernetProtocol::Ipv6,
+            _ => panic!("pin: ethertype"),
+        };
+        EthernetRepr {
+            src_addr: EthernetAddress(src),
+            dst_addr: EthernetAddress(dst),
+            ethertype: proto,
+        }
+        .emit(&mut ef);
+    }
+    frame[14..].copy_from_slice(payload);
+    frame
+}
+
+fn eth_arp_reply(dst: [u8; 6], sha: [u8; 6], spa: Ipv4Address, tpa: Ipv4Address) -> Vec<u8> {
+    use smoltcp::wire::{
+        ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+        EthernetRepr,
+    };
+    let repr = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Reply,
+        source_hardware_addr: EthernetAddress(sha),
+        source_protocol_addr: spa,
+        target_hardware_addr: EthernetAddress(dst),
+        target_protocol_addr: tpa,
+    };
+    let mut frame = alloc_vec(14 + 28);
+    {
+        let mut ef = EthernetFrame::new_unchecked(&mut frame[..]);
+        EthernetRepr {
+            src_addr: EthernetAddress(sha),
+            dst_addr: EthernetAddress(dst),
+            ethertype: EthernetProtocol::Arp,
+        }
+        .emit(&mut ef);
+        let mut pkt = ArpPacket::new_unchecked(ef.payload_mut());
+        repr.emit(&mut pkt);
+    }
+    frame
+}
+
+fn eth_udp4(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    src: Ipv4Address,
+    dst: Ipv4Address,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    eth_wrap(dst_mac, src_mac, 0x0800, &udp4_frame(src, dst, sport, dport, payload))
+}
+
+fn conv_sel(p: Proto, id: usize) -> stack::CoreSel {
+    let node = crate::mcslock::LockNode::new();
+    let t = crate::devip::conv::TABLES.lock(&node);
+    t.table(p)[id].sel
+}
+
+fn eth_ra_frame(
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    router: smoltcp::wire::Ipv6Address,
+    prefix: smoltcp::wire::Ipv6Address,
+) -> Vec<u8> {
+    use smoltcp::wire::{
+        Icmpv6Packet, Icmpv6Repr, Ipv6Packet, Ipv6Repr, NdiscPrefixInfoFlags,
+        NdiscPrefixInformation, NdiscRepr, NdiscRouterFlags,
+    };
+    let prefix_info = NdiscPrefixInformation {
+        prefix_len: 64,
+        flags: NdiscPrefixInfoFlags::ADDRCONF,
+        valid_lifetime: smoltcp::time::Duration::from_secs(600),
+        preferred_lifetime: smoltcp::time::Duration::from_secs(300),
+        prefix,
+    };
+    let nd = NdiscRepr::RouterAdvert {
+        hop_limit: 64,
+        flags: NdiscRouterFlags::empty(),
+        router_lifetime: smoltcp::time::Duration::from_secs(1800),
+        reachable_time: smoltcp::time::Duration::ZERO,
+        retrans_time: smoltcp::time::Duration::ZERO,
+        lladdr: None,
+        mtu: None,
+        prefix_info: Some(prefix_info),
+    };
+    let repr = Icmpv6Repr::Ndisc(nd);
+    let dst = smoltcp::wire::Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+    let mut ip = alloc_vec(40 + repr.buffer_len());
+    {
+        let mut pkt = Ipv6Packet::new_unchecked(&mut ip);
+        Ipv6Repr {
+            src_addr: router,
+            dst_addr: dst,
+            next_header: IpProtocol::Icmpv6,
+            payload_len: repr.buffer_len(),
+            hop_limit: 255,
+        }
+        .emit(&mut pkt);
+    }
+    {
+        let mut pkt = Icmpv6Packet::new_unchecked(&mut ip[40..]);
+        repr.emit(&router, &dst, &mut pkt, &ChecksumCapabilities::default());
+    }
+    eth_wrap(dst_mac, src_mac, 0x86dd, &ip)
+}
+
+#[test]
+fn ether_bind_paths_validate_indexed_forms() {
+    use crate::devip::medium::{parse_ether_path, resolve_bind, BindTarget, MediumKind};
+    assert_eq!(parse_ether_path(None).unwrap(), 0);
+    for (path, idx) in [
+        (&b"#l0"[..], 0),
+        (&b"/net/ether0"[..], 0),
+        (&b"ether0"[..], 0),
+        (&b"#l1"[..], 1),
+        (&b"/net/ether2"[..], 2),
+        (&b"ether3"[..], 3),
+    ] {
+        assert_eq!(parse_ether_path(Some(path)).unwrap(), idx, "path {:?}", String::from_utf8_lossy(path));
+    }
+    for bad in [
+        &b"#l"[..],
+        &b"#l4"[..],
+        &b"#l01"[..],
+        &b"/net/ether"[..],
+        &b"/net/ether4"[..],
+        &b"/net/ether01"[..],
+        &b"ether4"[..],
+        &b"ether01"[..],
+        &b"/dev/ether0"[..],
+        &b"bogus"[..],
+    ] {
+        assert_eq!(
+            parse_ether_path(Some(bad)).err().as_deref(),
+            Some("unknown interface type"),
+            "bad path {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    assert_eq!(parse_ether_path(None).unwrap(), 0);
+    assert!(matches!(resolve_bind(MediumKind::Loopback, None), Ok(BindTarget::Loopback)));
+    assert!(matches!(resolve_bind(MediumKind::Ether, Some(b"ether1")), Ok(BindTarget::Ether(1))));
+    // The bind verb rejects a bad path before touching the driver seam.
+    let _serial = fresh_scripted_stack();
+    let id = crate::devip::conv::conv_alloc(Proto::Ipifc).expect("pin (path): ifc conv");
+    let e = crate::devip::ipifc::ctl(id, b"bind", &[b"ether", b"/net/ether9"])
+        .expect_err("pin (path): bad ether path");
+    assert_eq!(e, "unknown interface type");
+    crate::devip::conv::conv_close(Proto::Ipifc, id);
+}
+
+#[test]
+fn two_bound_nics_have_isolated_state_and_unbind_only_one() {
+    use crate::devip::{arp, conv, ipifc, route};
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    route::ctl(b"flush").expect("pin (pair): flush routes");
+    install_scripted_pair(false);
+    let (id0, id1) = join_and_bind_pair();
+    assert!(stack::ether_bound(), "any ether bound");
+    assert!(stack::ether_bound_if(0) && stack::ether_bound_if(1));
+
+    // Device names and per-interface addresses/lifcs.
+    let st0 = String::from_utf8_lossy(&ipifc::status(id0)).into_owned();
+    let st1 = String::from_utf8_lossy(&ipifc::status(id1)).into_owned();
+    assert!(st0.contains("device ether0 "), "{st0:?}");
+    assert!(st1.contains("device ether1 "), "{st1:?}");
+    ipifc::ctl(id0, b"add", &[b"10.0.0.10", b"255.255.255.0"]).expect("pin (pair): add0");
+    ipifc::ctl(id1, b"add", &[b"10.0.1.20", b"255.255.255.0"]).expect("pin (pair): add1");
+    let st0 = String::from_utf8_lossy(&ipifc::status(id0)).into_owned();
+    let st1 = String::from_utf8_lossy(&ipifc::status(id1)).into_owned();
+    assert!(st0.contains("10.0.0.10"), "{st0:?}");
+    assert!(!st0.contains("10.0.1.20"));
+    assert!(st1.contains("10.0.1.20"), "{st1:?}");
+    assert!(!st1.contains("10.0.0.10"));
+    // Per-interface link-local lifcs derive from each MAC.
+    let ll0 = stack::link_local_addr(NIC0_MAC);
+    let ll1 = stack::link_local_addr(NIC1_MAC);
+    assert_ne!(ll0, ll1);
+    let ll0_text = String::from_utf8_lossy(&crate::devip::format_ip(&ll0)).into_owned();
+    let ll1_text = String::from_utf8_lossy(&crate::devip::format_ip(&ll1)).into_owned();
+    assert!(st0.contains(&ll0_text), "{st0:?}");
+    assert!(st1.contains(&ll1_text), "{st1:?}");
+    {
+        let g = stack::enter_stack();
+        let c0 = g.ethers[0].as_ref().unwrap();
+        let c1 = g.ethers[1].as_ref().unwrap();
+        assert_eq!(c0.dev.mac(), Some(NIC0_MAC));
+        assert_eq!(c1.dev.mac(), Some(NIC1_MAC));
+        assert!(c0.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == NIC0_IP.octets())));
+        assert!(!c0.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == NIC1_IP.octets())));
+        assert!(c1.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == NIC1_IP.octets())));
+        assert!(!c1.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == NIC0_IP.octets())));
+    }
+    // Routes carry interface indices.
+    let target0 = mapped(Ipv4Address::new(10, 0, 0, 5));
+    let target1 = mapped(Ipv4Address::new(10, 0, 1, 5));
+    assert_eq!(route::lookup(&target0).unwrap().ifindex, Some(0));
+    assert_eq!(route::lookup(&target1).unwrap().ifindex, Some(1));
+    assert_eq!(stack::enter_stack().demux(&target0), stack::CoreSel::Ether(0));
+    assert_eq!(stack::enter_stack().demux(&target1), stack::CoreSel::Ether(1));
+
+    // Per-interface ARP/ND snoop entries with deterministic media names.
+    let gw = Ipv4Address::new(10, 0, 1, 1);
+    let gw16 = mapped(gw);
+    push_eth_rx(
+        0,
+        1,
+        eth_arp_reply(NIC0_MAC, [0xaa, 0, 0, 0, 0, 0], gw, NIC0_IP),
+    );
+    push_eth_rx(
+        1,
+        2,
+        eth_arp_reply(NIC1_MAC, [0xbb, 0, 0, 0, 0, 1], gw, NIC1_IP),
+    );
+    assert_eq!(arp::test_lookup_if(0, &gw16), Some(([0xaa, 0, 0, 0, 0, 0], true)));
+    assert_eq!(arp::test_lookup_if(1, &gw16), Some(([0xbb, 0, 0, 0, 0, 1], true)));
+    {
+        let mut chan = crate::dat::Chan::new(
+            crate::dat::DEV_IP,
+            crate::dat::Qid { path: crate::devip::qid(0, 0, crate::devip::QARP), vers: 0, typ: 0 },
+            0,
+        );
+        let mut buf = alloc_vec(90 * 4);
+        let n = arp::read(&mut chan, &mut buf, 0).expect("pin (pair): arp read") as usize;
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(text.contains("ether0"), "{text:?}");
+        assert!(text.contains("ether1"), "{text:?}");
+    }
+
+    // One conv on each core; unbinding ether0 orphans only ether0's conv.
+    let u0 = conv::conv_alloc(Proto::Udp).expect("pin (pair): udp0");
+    let u1 = conv::conv_alloc(Proto::Udp).expect("pin (pair): udp1");
+    crate::devip::proto::ctl_write(Proto::Udp, u0, b"connect 10.0.0.2!7000 10.0.0.10!7000")
+        .expect("pin (pair): udp0 connect");
+    crate::devip::proto::ctl_write(Proto::Udp, u1, b"connect 10.0.1.2!7000 10.0.1.20!7000")
+        .expect("pin (pair): udp1 connect");
+    assert_eq!(conv_sel(Proto::Udp, u0), stack::CoreSel::Ether(0));
+    assert_eq!(conv_sel(Proto::Udp, u1), stack::CoreSel::Ether(1));
+    ipifc::ctl(id0, b"unbind", &[]).expect("pin (pair): unbind0");
+    assert!(!stack::ether_bound_if(0));
+    assert!(stack::ether_bound_if(1));
+    {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        let c0 = &t.table(Proto::Udp)[u0];
+        let c1 = &t.table(Proto::Udp)[u1];
+        assert!(c0.sock.is_none() && c0.hangup.is_some(), "ether0 conv orphaned");
+        assert!(c1.sock.is_some() && c1.hangup.is_none(), "ether1 conv untouched");
+    }
+    assert!(arp::test_lookup_if(0, &gw16).is_none(), "ether0 neighbor view flushed on unbind");
+    assert_eq!(arp::test_lookup_if(1, &gw16), Some(([0xbb, 0, 0, 0, 0, 1], true)));
+    assert!(route::lookup(&target0).is_none(), "ether0 interface routes removed");
+    assert_eq!(route::lookup(&target1).unwrap().ifindex, Some(1));
+
+    conv::conv_close(Proto::Udp, u0);
+    conv::conv_close(Proto::Udp, u1);
+    ipifc::ctl(id1, b"unbind", &[]).expect("pin (pair): unbind1");
+    conv::conv_close(Proto::Ipifc, id0);
+    conv::conv_close(Proto::Ipifc, id1);
+    assert!(!stack::ether_bound());
+}
+
+#[test]
+fn simultaneous_default_routes_precede_deterministically_and_use_prefer() {
+    use crate::devip::{conv, ipifc, route};
+    use smoltcp::wire::IpAddress as SAddr;
+    let _serial = fresh_scripted_stack();
+    route::ctl(b"flush").expect("pin (routes): flush");
+    install_scripted_pair(false);
+    let (id0, id1) = join_and_bind_pair();
+    ipifc::ctl(id0, b"add", &[b"10.0.0.10", b"255.255.255.0"]).expect("pin (routes): add0");
+    ipifc::ctl(id1, b"add", &[b"10.0.1.20", b"255.255.255.0"]).expect("pin (routes): add1");
+
+    route::ctl(b"add 0.0.0.0 0.0.0.0 10.0.0.1").expect("pin (routes): default0");
+    route::ctl(b"add 0.0.0.0 0.0.0.0 10.0.1.1").expect("pin (routes): default1");
+    let ext = mapped(Ipv4Address::new(203, 0, 113, 7));
+    let r0 = route::lookup(&ext).expect("pin (routes): lookup default");
+    assert_eq!(r0.ifindex, Some(0), "lower interface index wins tie");
+    assert_eq!(r0.nexthop, mapped(Ipv4Address::new(10, 0, 0, 1)));
+    {
+        let g = stack::enter_stack();
+        let c0 = g.ethers[0].as_ref().unwrap();
+        let c1 = g.ethers[1].as_ref().unwrap();
+        assert_eq!(c0.iface.routes().get_default_ipv4_route().unwrap().via_router, SAddr::Ipv4(Ipv4Address::new(10, 0, 0, 1)));
+        assert_eq!(c1.iface.routes().get_default_ipv4_route().unwrap().via_router, SAddr::Ipv4(Ipv4Address::new(10, 0, 1, 1)));
+    }
+    // Both defaults coexist in the read format; ifc column stays "-".
+    let text = String::from_utf8(route::content()).expect("pin (routes): utf8");
+    let defaults: Vec<&str> = text.lines().filter(|l| l.starts_with("0.0.0.0")).collect();
+    assert_eq!(defaults.len(), 2, "two per-interface defaults survive: {text:?}");
+    for (line, gw, conv) in [
+        (defaults[0], "10.0.0.1", id0.to_string()),
+        (defaults[1], "10.0.1.1", id1.to_string()),
+    ] {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(fields.len(), 6, "route columns parse as target mask nexthop flags tag ifc: {line:?}");
+        assert_eq!(fields[2], gw, "{line:?}");
+        assert_eq!(fields[5], conv, "ifc column maps to owning ipifc conv: {line:?}");
+    }
+
+    route::ctl(b"prefer ether1").expect("pin (routes): prefer ether1");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(1));
+    route::ctl(b"prefer ether0 ether1").expect("pin (routes): prefer list");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(0));
+    assert_eq!(route::ctl(b"prefer ether9").err().as_deref(), Some("bad arg in system call"));
+    route::ctl(b"prefer").expect("pin (routes): clear prefer");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(0));
+
+    // A bare two-field remove drops only the least-preferred matching
+    // default (ether1), preserving the higher-priority ether0 default.
+    route::ctl(b"remove 0.0.0.0 0.0.0.0").expect("pin (routes): bare remove");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(0));
+    {
+        let g = stack::enter_stack();
+        assert!(g.ethers[0].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_some());
+        assert!(g.ethers[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_none());
+    }
+    route::ctl(b"add 0.0.0.0 0.0.0.0 10.0.1.1").expect("pin (routes): re-add default1");
+    // Removing by old gateway (DHCP lifecycle form) removes only that route.
+    route::ctl(b"remove 0.0.0.0 0.0.0.0 10.0.1.1").expect("pin (routes): remove by gateway");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(0));
+    {
+        let g = stack::enter_stack();
+        assert!(g.ethers[0].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_some());
+        assert!(g.ethers[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_none());
+    }
+    route::ctl(b"add 0.0.0.0 0.0.0.0 10.0.1.1").expect("pin (routes): re-add default1 again");
+
+    // Removing one interface's default falls back to the other.
+    route::ctl(b"remove 0.0.0.0 0.0.0.0 ether0").expect("pin (routes): remove default0");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(1));
+    {
+        let g = stack::enter_stack();
+        assert!(g.ethers[0].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_none());
+        assert!(g.ethers[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_some());
+    }
+    // Explicit interface syntax can install a default too, and removing it
+    // leaves the remaining route.
+    route::ctl(b"add 0.0.0.0 0.0.0.0 203.0.113.254 ether0").expect("pin (routes): explicit iface default");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(0));
+    route::ctl(b"remove 0.0.0.0 0.0.0.0 ether0").expect("pin (routes): remove explicit");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(1));
+    // Flush removes defaults but keeps interface routes.
+    route::ctl(b"flush").expect("pin (routes): flush");
+    assert!(route::lookup(&ext).is_none());
+    assert_eq!(route::lookup(&mapped(Ipv4Address::new(10, 0, 1, 5))).unwrap().ifindex, Some(1));
+    {
+        let g = stack::enter_stack();
+        assert!(g.ethers[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_none());
+    }
+
+    leave_and_unbind_pair(id0, id1);
+
+    // Wireless-only interface: a default on ether1 installs and selects it.
+    let _ = route::ctl(b"flush");
+    stack::install_test_ether_at(
+        1,
+        StackCore::new_scripted_ether(crate::devip::phyadapt::ScriptedEtherDev::new_if(1, NIC1_MAC)),
+    );
+    let id = conv::conv_alloc(Proto::Ipifc).expect("pin (routes): single ether1 ifc");
+    ipifc::test_bind_ether_if(id, 1);
+    ipifc::ctl(id, b"add", &[b"10.0.1.20", b"255.255.255.0"]).expect("pin (routes): single add1");
+    route::ctl(b"add 0.0.0.0 0.0.0.0 10.0.1.1").expect("pin (routes): single default1");
+    assert_eq!(route::lookup(&ext).unwrap().ifindex, Some(1));
+    {
+        let g = stack::enter_stack();
+        assert!(g.ethers[0].is_none());
+        assert!(g.ethers[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_some());
+    }
+    assert_eq!(stack::enter_stack().demux(&ext), stack::CoreSel::Ether(1));
+    route::ctl(b"flush").expect("pin (routes): cleanup flush");
+    ipifc::ctl(id, b"unbind", &[]).expect("pin (routes): unbind single");
+    conv::conv_close(Proto::Ipifc, id);
+}
+
+#[test]
+fn outbound_selection_and_inbound_demux_per_interface() {
+    use crate::devip::{arp, conv, ipifc, proto, route};
+    let _serial = fresh_scripted_stack();
+    arp::test_flush();
+    route::ctl(b"flush").expect("pin (multi): flush routes");
+    install_scripted_pair(false);
+    let (id0, id1) = join_and_bind_pair();
+    ipifc::ctl(id0, b"add", &[b"10.0.0.10", b"255.255.255.0"]).expect("pin (multi): add0");
+    ipifc::ctl(id1, b"add", &[b"10.0.1.20", b"255.255.255.0"]).expect("pin (multi): add1");
+    let base0 = eth_tx_log(0).len();
+    let base1 = eth_tx_log(1).len();
+
+    let peer_mac0 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x50];
+    let peer_mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x51];
+    let peer_ip1 = Ipv4Address::new(10, 0, 1, 99);
+    let peer_ip0 = Ipv4Address::new(10, 0, 0, 99);
+
+    // Route-driven UDP connect picks ether1 and source 10.0.1.20.
+    let u = conv::conv_alloc(Proto::Udp).expect("pin (multi): udp");
+    proto::ctl_write(Proto::Udp, u, b"connect 10.0.1.99!7000").expect("pin (multi): udp connect");
+    let snap = udp_conv_snapshot(u);
+    assert_eq!(snap.2, mapped(NIC1_IP), "source address from ether1 lifc");
+    assert_eq!(conv_sel(Proto::Udp, u), stack::CoreSel::Ether(1));
+    proto::udp_write_data(u, b"hi").expect("pin (multi): udp write initial");
+    // ARP request leaves ether1 only; snoop entry keyed to ether1.
+    let log0 = eth_tx_log(0);
+    let log1 = eth_tx_log(1);
+    assert_eq!(log0.len(), base0, "ether0 emitted nothing");
+    assert!(
+        log1[base1..].iter().any(|f| f.len() >= 14 && f[12..14] == [0x08, 0x06]),
+        "ether1 emitted an ARP request"
+    );
+    assert_eq!(arp::test_lookup_if(1, &mapped(peer_ip1)), Some(([0; 6], false)));
+    assert_eq!(arp::test_lookup_if(0, &mapped(peer_ip1)), None);
+    // Answer ARP on ether1; the UDP datagram leaves ether1 from 10.0.1.20.
+    push_eth_rx(1, 1, eth_arp_reply(NIC1_MAC, peer_mac1, peer_ip1, NIC1_IP));
+    stack::drive_stack();
+    let log1 = eth_tx_log(1);
+    let udp_frame = log1[base1..]
+        .iter()
+        .rev()
+        .find(|f| f.len() >= 14 && f[12..14] == [0x08, 0x00])
+        .expect("pin (multi): UDP frame on ether1");
+    let inner = &udp_frame[14..];
+    let (src, dst, sport, dport, payload) = parse_udp4(inner);
+    assert_eq!((src, dst), (NIC1_IP, peer_ip1));
+    assert_eq!(dport, 7000);
+    assert_eq!(payload, b"hi");
+    assert!(sport != 0);
+    assert_eq!(eth_tx_log(0).len(), base0);
+    assert_eq!(arp::test_lookup_if(1, &mapped(peer_ip1)), Some((peer_mac1, true)));
+
+    // Explicit local address selects the owning interface and core.
+    let u_exp = conv::conv_alloc(Proto::Udp).expect("pin (multi): udp explicit");
+    proto::ctl_write(Proto::Udp, u_exp, b"connect 10.0.1.99!7001 10.0.0.10!7001")
+        .expect("pin (multi): explicit connect");
+    assert_eq!(udp_conv_snapshot(u_exp).2, mapped(NIC0_IP));
+    assert_eq!(conv_sel(Proto::Udp, u_exp), stack::CoreSel::Ether(0));
+
+    // Explicit announce on ether1 receives only its interface's frame.
+    let ann = conv::conv_alloc(Proto::Udp).expect("pin (multi): udp announce");
+    proto::ctl_write(Proto::Udp, ann, b"announce 10.0.1.20!8080").expect("pin (multi): announce1");
+    proto::ctl_write(Proto::Udp, ann, b"headers").expect("pin (multi): headers1");
+    push_eth_rx(
+        1,
+        2,
+        eth_udp4(NIC1_MAC, peer_mac1, peer_ip1, NIC1_IP, 4000, 8080, b"in1"),
+    );
+    let mut buf = alloc_vec(256);
+    let n = proto::udp_read_data(ann, &mut buf).expect("pin (multi): read ann1") as usize;
+    assert_eq!(&buf[52..n], b"in1");
+    assert_eq!(&buf[32..48], &mapped(NIC1_IP), "receiving address ether1");
+
+    // Wildcard announce binds both Ethernet interfaces.
+    let wc = conv::conv_alloc(Proto::Udp).expect("pin (multi): wildcard");
+    proto::ctl_write(Proto::Udp, wc, b"announce *!9090").expect("pin (multi): wildcard announce");
+    proto::ctl_write(Proto::Udp, wc, b"headers").expect("pin (multi): wildcard headers");
+    let (wc_sel, wc_extras) = {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        let c = &t.table(Proto::Udp)[wc];
+        (c.sel, c.extra_socks.len())
+    };
+    assert_eq!(wc_sel, stack::CoreSel::Ether(0));
+    assert_eq!(wc_extras, 1, "wildcard UDP socket also bound on ether1");
+    push_eth_rx(
+        0,
+        3,
+        eth_udp4(NIC0_MAC, peer_mac0, peer_ip0, NIC0_IP, 5000, 9090, b"from0"),
+    );
+    push_eth_rx(
+        1,
+        4,
+        eth_udp4(NIC1_MAC, peer_mac1, peer_ip1, NIC1_IP, 5000, 9090, b"from1"),
+    );
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let mut rbuf = alloc_vec(256);
+        let n = proto::udp_read_data(wc, &mut rbuf).expect("pin (multi): wildcard read") as usize;
+        let ifc = rbuf[32..48].to_vec();
+        let payload = rbuf[52..n].to_vec();
+        got.push((ifc, payload));
+    }
+    assert!(got.iter().any(|(ifc, p)| ifc == &mapped(NIC0_IP) && p == b"from0"), "{got:?}");
+    assert!(got.iter().any(|(ifc, p)| ifc == &mapped(NIC1_IP) && p == b"from1"), "{got:?}");
+
+    // Headers-mode wildcard write chooses the outbound interface by route.
+    let mut wbuf = alloc_vec(52);
+    wbuf[0..16].copy_from_slice(&mapped(peer_ip1));
+    wbuf[48..50].copy_from_slice(&7000u16.to_be_bytes());
+    wbuf[50..52].copy_from_slice(&9090u16.to_be_bytes());
+    wbuf.extend_from_slice(b"out1");
+    let wc_base0 = eth_tx_log(0).len();
+    let wc_base1 = eth_tx_log(1).len();
+    proto::udp_write_data(wc, &wbuf).expect("pin (multi): wildcard write");
+    stack::drive_stack();
+    let log1 = eth_tx_log(1);
+    let out_frame = log1[wc_base1..]
+        .iter()
+        .rev()
+        .find(|f| f.len() >= 14 && f[12..14] == [0x08, 0x00])
+        .expect("pin (multi): outbound wildcard frame");
+    assert_eq!(eth_tx_log(0).len(), wc_base0, "wildcard routed write used ether1 only");
+    let (src, dst, sport, dport, payload) = parse_udp4(&out_frame[14..]);
+    assert_eq!((src, dst), (NIC1_IP, peer_ip1));
+    assert_eq!((sport, dport), (9090, 7000));
+    assert_eq!(payload, b"out1");
+
+    // TCP wildcard announce pools both interfaces; a SYN on ether1 is
+    // accepted into an accepted conv on ether1.
+    let tcp = conv::conv_alloc(Proto::Tcp).expect("pin (multi): tcp announce");
+    proto::ctl_write(Proto::Tcp, tcp, b"announce *!7070").expect("pin (multi): tcp wildcard");
+    let pool_sels: Vec<stack::CoreSel> = {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        t.table(Proto::Tcp)[tcp].pools.iter().map(|p| p.sel()).collect()
+    };
+    assert_eq!(pool_sels, vec![stack::CoreSel::Ether(0), stack::CoreSel::Ether(1)]);
+    // Neighbor answer for the caller on ether1, then the SYN.
+    push_eth_rx(1, 5, eth_arp_reply(NIC1_MAC, peer_mac1, peer_ip1, NIC1_IP));
+    let syn_ip = tcp4_frame(
+        peer_ip1,
+        NIC1_IP,
+        12345,
+        7070,
+        100,
+        None,
+        TcpControl::Syn,
+        &[],
+    );
+    push_eth_rx(1, 6, eth_wrap(NIC1_MAC, peer_mac1, 0x0800, &syn_ip));
+    assert!(eth_tx_log(0).iter().all(|f| !(f.len() >= 14 && f[12..14] == [0x08, 0x00] && {
+        let ip = Ipv4Packet::new_checked(&f[14..]).ok();
+        ip.map_or(false, |ip| ip.next_header() == IpProtocol::Tcp)
+    })));
+    assert!(eth_tx_log(1).iter().any(|f| {
+        f.len() >= 14
+            && f[12..14] == [0x08, 0x00]
+            && Ipv4Packet::new_checked(&f[14..])
+                .ok()
+                .map_or(false, |ip| ip.next_header() == IpProtocol::Tcp)
+    }));
+    let listen = tcp_listen_chan(tcp);
+    let nc = crate::devip::open(&listen, crate::dat::OREAD).expect("pin (multi): listen pop");
+    let nid = crate::devip::qconv(nc.qid.path) as usize;
+    assert_eq!(conv_sel(Proto::Tcp, nid), stack::CoreSel::Ether(1), "accepted conv lives on announcer interface");
+    assert_eq!(udp_conv_snapshot(ann).2, mapped(NIC1_IP));
+    crate::devip::close(&nc);
+
+    conv::conv_close(Proto::Tcp, tcp);
+    conv::conv_close(Proto::Udp, u);
+    conv::conv_close(Proto::Udp, u_exp);
+    conv::conv_close(Proto::Udp, ann);
+    conv::conv_close(Proto::Udp, wc);
+    leave_and_unbind_pair(id0, id1);
+}
+
+#[test]
+fn per_interface_slaac_link_local_and_ra_are_independent() {
+    use crate::devip::ipifc;
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    crate::devip::route::ctl(b"flush").expect("pin (slaac): flush");
+    install_scripted_pair(true);
+    let (id0, id1) = join_and_bind_pair();
+
+    let ll0 = stack::link_local_addr(NIC0_MAC);
+    let ll1 = stack::link_local_addr(NIC1_MAC);
+    {
+        let g = stack::enter_stack();
+        for (i, ll) in [(0usize, ll0), (1usize, ll1)] {
+            let core = g.ethers[i].as_ref().unwrap();
+            assert!(
+                core.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address().octets() == ll && c.prefix_len() == 64)),
+                "ether{i} has its own EUI-64 link-local"
+            );
+            assert!(core.iface.has_multicast_group(smoltcp::wire::Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1)));
+        }
+    }
+    // Per-interface RA parameters do not share state.
+    ipifc::ctl(id1, b"ra6", &[b"recvra", b"1", b"ttl", b"61"]).expect("pin (slaac): ra6 ether1");
+    let s0 = String::from_utf8_lossy(&ipifc::status(id0)).into_owned();
+    let s1 = String::from_utf8_lossy(&ipifc::status(id1)).into_owned();
+    assert!(s0.contains("recvra 0") && s0.contains("ttl 255"), "{s0:?}");
+    assert!(s1.contains("recvra 1") && s1.contains("ttl 61"), "{s1:?}");
+    // DHCPv4 preconfig on ether0 doesn't affect SLAAC on ether1.
+    ipifc::ctl(id0, b"add", &[b"0.0.0.0", b"0.0.0.0"]).expect("pin (slaac): preconfig ether0");
+    let prefix = smoltcp::wire::Ipv6Address::new(0x2001, 0xdb8, 0x1, 0, 0, 0, 0, 0);
+    let router = smoltcp::wire::Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    push_eth_rx(
+        1,
+        1,
+        eth_ra_frame([0x33, 0x33, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2], router, prefix),
+    );
+    stack::drive_stack();
+    let mut expected = prefix.octets();
+    expected[8] = NIC1_MAC[0] ^ 0x02;
+    expected[9..11].copy_from_slice(&NIC1_MAC[1..3]);
+    expected[11] = 0xff;
+    expected[12] = 0xfe;
+    expected[13..16].copy_from_slice(&NIC1_MAC[3..6]);
+    {
+        let g = stack::enter_stack();
+        let c0 = g.ethers[0].as_ref().unwrap();
+        let c1 = g.ethers[1].as_ref().unwrap();
+        assert!(
+            c1.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address().octets() == expected)),
+            "ether1 learned the SLAAC prefix address: {:?}",
+            c1.iface.ip_addrs()
+        );
+        assert!(
+            !c0.iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address().octets()[0..8] == expected[0..8])),
+            "ether0 did not learn ether1's prefix: {:?}",
+            c0.iface.ip_addrs()
+        );
+    }
+    ipifc::ctl(id0, b"remove", &[b"0.0.0.0", b"0.0.0.0"]).expect("pin (slaac): remove preconfig");
+    leave_and_unbind_pair(id0, id1);
+}
+
+#[test]
+fn link_change_flushes_only_its_interface_neighbor_view() {
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    crate::devip::arp::test_seed_if(0, [10, 0, 0, 2], [0xaa, 0, 0, 0, 0, 2]);
+    crate::devip::arp::test_seed_if(1, [10, 0, 1, 2], [0xbb, 0, 0, 0, 0, 2]);
+    crate::devip::stack::link_changed_if(1);
+    crate::devip::stack::drain_link_debt_index_for_test(1);
+    assert_eq!(
+        crate::devip::arp::test_lookup_if(0, &mapped(Ipv4Address::new(10, 0, 0, 2))),
+        Some(([0xaa, 0, 0, 0, 0, 2], true)),
+        "ether0's neighbor view survives"
+    );
+    assert_eq!(
+        crate::devip::arp::test_lookup_if(1, &mapped(Ipv4Address::new(10, 0, 1, 2))),
+        None,
+        "ether1's neighbor view flushes"
+    );
+    crate::devip::arp::test_flush();
+}
+
+#[test]
+fn arp_ether_interface_medium_spelling_and_per_interface_flush() {
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    crate::devip::arp::write(b"add ether1 10.9.9.9 aa:bb:cc:dd:ee:ff").expect("pin (arp-if): add ether1");
+    let mut chan = crate::dat::Chan::new(
+        crate::dat::DEV_IP,
+        crate::dat::Qid { path: crate::devip::qid(0, 0, crate::devip::QARP), vers: 0, typ: 0 },
+        0,
+    );
+    let mut buf = alloc_vec(90);
+    let n = crate::devip::arp::read(&mut chan, &mut buf, 0).expect("pin (arp-if): read") as usize;
+    assert_eq!(n, 90);
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("ether1 "));
+    crate::devip::arp::flush_if(1);
+    assert_eq!(crate::devip::arp::test_len(), 0);
+}
+
+
+#[test]
+fn ipv6_default_routes_are_per_interface_and_distinct_from_ipv4() {
+    use crate::devip::{ipifc, route};
+    use smoltcp::wire::{IpAddress as SAddr, Ipv6Address};
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    route::ctl(b"flush").expect("pin (v6route): flush");
+    install_scripted_pair(false);
+    let (id0, id1) = join_and_bind_pair();
+    assert!(
+        ipifc::ctl(id0, b"add", &[b"fec0:1::10", b"/64"]).is_ok(),
+        "pin (v6route): v6 add0"
+    );
+    assert!(
+        ipifc::ctl(id1, b"add", &[b"fec0:2::20", b"/64"]).is_ok(),
+        "pin (v6route): v6 add1"
+    );
+    let gw0 = Ipv6Address::new(0xfec0, 1, 0, 0, 0, 0, 0, 1);
+    let gw1 = Ipv6Address::new(0xfec0, 2, 0, 0, 0, 0, 0, 1);
+    let mut cmd = b"add :: :: ".to_vec();
+    cmd.extend_from_slice(format!("{gw0}").as_bytes());
+    route::ctl(&cmd).expect("pin (v6route): default0");
+    let mut cmd = b"add :: :: ".to_vec();
+    cmd.extend_from_slice(format!("{gw1}").as_bytes());
+    route::ctl(&cmd).expect("pin (v6route): default1");
+    let ext6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99).octets();
+    assert_eq!(route::lookup(&ext6).unwrap().ifindex, Some(0));
+    assert!(route::lookup(&mapped(Ipv4Address::new(8, 8, 8, 8))).is_none(), "v6 default does not match v4");
+    {
+        let g = stack::enter_stack();
+        let c0 = g.ethers[0].as_ref().unwrap();
+        let c1 = g.ethers[1].as_ref().unwrap();
+        assert_eq!(
+            c0.iface.routes().get_default_ipv6_route().unwrap().via_router,
+            SAddr::Ipv6(gw0)
+        );
+        assert_eq!(
+            c1.iface.routes().get_default_ipv6_route().unwrap().via_router,
+            SAddr::Ipv6(gw1)
+        );
+    }
+    route::ctl(b"prefer ether1").expect("pin (v6route): prefer ether1");
+    assert_eq!(route::lookup(&ext6).unwrap().ifindex, Some(1));
+    route::ctl(b"remove :: :: ether0").expect("pin (v6route): remove default0");
+    assert_eq!(route::lookup(&ext6).unwrap().ifindex, Some(1));
+    route::ctl(b"prefer").expect("pin (v6route): clear prefer");
+    route::ctl(b"flush").expect("pin (v6route): flush");
+    assert!(route::lookup(&ext6).is_none());
+    leave_and_unbind_pair(id0, id1);
+}
+
+#[test]
+fn ipifc_remove_address_is_scoped_to_its_interface() {
+    use crate::devip::{ipifc, route};
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    route::ctl(b"flush").expect("pin (rmif): flush");
+    install_scripted_pair(false);
+    let (id0, id1) = join_and_bind_pair();
+    ipifc::ctl(id0, b"add", &[b"10.5.5.10", b"255.255.255.0"]).expect("pin (rmif): add0");
+    ipifc::ctl(id1, b"add", &[b"10.5.5.10", b"255.255.255.0"]).expect("pin (rmif): add1");
+    let s0 = String::from_utf8_lossy(&ipifc::status(id0)).into_owned();
+    let s1 = String::from_utf8_lossy(&ipifc::status(id1)).into_owned();
+    assert!(s0.contains("10.5.5.10") && s1.contains("10.5.5.10"));
+    ipifc::ctl(id0, b"remove", &[b"10.5.5.10", b"255.255.255.0"]).expect("pin (rmif): remove0");
+    let s0 = String::from_utf8_lossy(&ipifc::status(id0)).into_owned();
+    let s1 = String::from_utf8_lossy(&ipifc::status(id1)).into_owned();
+    assert!(!s0.contains("10.5.5.10"), "ether0 address removed: {s0:?}");
+    assert!(s1.contains("10.5.5.10"), "ether1 address untouched: {s1:?}");
+    assert_eq!(
+        route::lookup(&mapped(Ipv4Address::new(10, 5, 5, 7))).unwrap().ifindex,
+        Some(1),
+        "only ether1's local route remains"
+    );
+    {
+        let g = stack::enter_stack();
+        assert!(!g.ethers[0].as_ref().unwrap().iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == [10, 5, 5, 10])));
+        assert!(g.ethers[1].as_ref().unwrap().iface.ip_addrs().iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == [10, 5, 5, 10])));
+    }
+    leave_and_unbind_pair(id0, id1);
 }

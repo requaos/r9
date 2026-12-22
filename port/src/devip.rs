@@ -851,18 +851,20 @@ fn listen_wait(c: &Chan, p: Proto, id: usize, mode: u32, caller: &crate::devperm
             // smoltcp's set_state fires the recv waker (socket/tcp.rs).
             // The slot is the announcing conv's own RX slot (it never
             // reads data itself, so no conflict with the data path).
-            if p == Proto::Tcp
-                && let Some(pool) = cv.pool.as_ref()
-            {
-                let sel = cv.sel;
+            if p == Proto::Tcp && !cv.pools.is_empty() {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
-                if let Some(core) = g.core_mut(sel) {
-                    for &h in pool.members() {
-                        TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
-                        core.sockets
-                            .get_mut::<smoltcp::socket::tcp::Socket>(h)
-                            .register_recv_waker(&crate::devip_waker::waker_for(&TCP_RX_SLOTS[id]));
+                for pool in &cv.pools {
+                    let sel = pool.sel();
+                    if let Some(core) = g.core_mut(sel) {
+                        for &h in pool.members() {
+                            TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
+                            core.sockets
+                                .get_mut::<smoltcp::socket::tcp::Socket>(h)
+                                .register_recv_waker(&crate::devip_waker::waker_for(
+                                    &TCP_RX_SLOTS[id],
+                                ));
+                        }
                     }
                 }
             }
@@ -903,20 +905,13 @@ fn tcp_listen_pop(
         if cv.hangup.is_some() || cv.state != conv::ConvState::Announced {
             return Err("listen hungup");
         }
-        match cv.pool.as_mut() {
-            Some(pool) => pool.take_connected(),
-            None => None,
-        }
+        cv.pools
+            .iter_mut()
+            .find_map(|pool| pool.take_connected().map(|h| (pool.sel(), h)))
     };
-    let Some(h) = popped else { return Ok(None) };
+    let Some((sel, h)) = popped else { return Ok(None) };
     // The member's bound quad + handshake progress (read-only stack visit).
     let (raddr, rport, laddr, lport, established) = {
-        // Pool handles belong to the announcing conversation's core.
-        let sel = {
-            let node = LockNode::new();
-            let t = conv::TABLES.lock(&node);
-            t.table(Proto::Tcp)[id].sel
-        };
         let node = LockNode::new();
         let g = stack::STACK.lock(&node);
         let Some(core) = g.core_ref(sel) else {
@@ -935,11 +930,10 @@ fn tcp_listen_pop(
     let nid = {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
-        let Some(nid) = conv::fs_new_call_tcp(&mut t, id, h, raddr, rport, laddr, lport) else {
+        let Some(nid) = conv::fs_new_call_tcp(&mut t, id, sel, h, raddr, rport, laddr, lport) else {
             // Table full: abort the incoming call and drop the member
             // (the donor drops on a full incall); the listen errors
             // Enodev (the clone-exhaustion string, contract §3).
-            let sel = t.table(Proto::Tcp)[id].sel;
             let node = LockNode::new();
             let mut g = stack::STACK.lock(&node);
             if let Some(core) = g.core_mut(sel) {
@@ -958,7 +952,7 @@ fn tcp_listen_pop(
     {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
-        if let Some(pool) = t.table_mut(Proto::Tcp)[id].pool.as_mut() {
+        for pool in t.table_mut(Proto::Tcp)[id].pools.iter_mut() {
             pool.refill()?;
         }
     }
@@ -1078,19 +1072,20 @@ fn conv_file_mode(p: Proto, id: usize, tag: u64) -> (u32, u64) {
             // udp conv's is its socket (headers mode included).
             let mut n: u64 = 0;
             let direct = p != Proto::Udp || c.announcer.is_none() || c.headers == 7;
-            if direct && let Some(h) = c.sock {
-                let sel = c.sel;
+            if direct {
                 let node = LockNode::new();
                 let g = stack::STACK.lock(&node);
-                if let Some(core) = g.core_ref(sel) {
-                    n = match p {
-                        Proto::Icmp | Proto::Icmp6 => {
-                            core.sockets.get::<smoltcp::socket::icmp::Socket>(h).recv_queue() as u64
-                        }
-                        Proto::Tcp => core.sockets.get::<smoltcp::socket::tcp::Socket>(h).recv_queue() as u64,
-                        Proto::Udp => core.sockets.get::<smoltcp::socket::udp::Socket>(h).recv_queue() as u64,
-                        Proto::Ipifc => 0,
-                    };
+                for (sel, h) in c.sockets() {
+                    if let Some(core) = g.core_ref(sel) {
+                        n += match p {
+                            Proto::Icmp | Proto::Icmp6 => {
+                                core.sockets.get::<smoltcp::socket::icmp::Socket>(h).recv_queue() as u64
+                            }
+                            Proto::Tcp => core.sockets.get::<smoltcp::socket::tcp::Socket>(h).recv_queue() as u64,
+                            Proto::Udp => core.sockets.get::<smoltcp::socket::udp::Socket>(h).recv_queue() as u64,
+                            Proto::Ipifc => 0,
+                        };
+                    }
                 }
             }
             if p == Proto::Udp {

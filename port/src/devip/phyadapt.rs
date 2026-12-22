@@ -271,6 +271,8 @@ pub(crate) fn craft_gratuitous_arp(mac: [u8; 6], ip: [u8; 4]) -> Vec<u8> {
 
 /// The ether Device over the netif conversations.
 pub struct EtherDev {
+    /// The `#l` interface index this adapter is bound to.
+    ifindex: usize,
     /// The three conversation ids ([IPv4, ARP, IPv6] lane order).
     convs: [usize; 3],
     /// The negotiated MAC (the Interface's hardware addr + the
@@ -285,22 +287,21 @@ pub struct EtherDev {
 }
 
 impl EtherDev {
-    /// The ethermedium bind: allocate + connect the three conversations
-    /// and capture the driver ops.  Errors roll the partial allocation
-    /// back (a half-bound adapter never leaks convs).  `devether: no
-    /// ether0` when the driver never published (the attach-era error
-    /// shape, surfaced at bind).
-    pub(crate) fn bind() -> crate::Result<EtherDev> {
-        let ops = crate::devether::driver_ops()?;
+    /// The ethermedium bind for interface `ifindex`: allocate + connect
+    /// the three conversations on that interface and capture its driver
+    /// ops.  Errors roll the partial allocation back (a half-bound
+    /// adapter never leaks convs).
+    pub(crate) fn bind_if(ifindex: usize) -> crate::Result<EtherDev> {
+        let ops = crate::devether::driver_ops_if(ifindex)?;
         let mut convs = [0usize; 3];
         let mut n = 0;
         for (i, &etype) in ETHER_LANES.iter().enumerate() {
-            match crate::netif::conv_alloc() {
+            match crate::netif::conv_alloc_if(ifindex) {
                 Ok(id) => {
-                    if let Err(e) = crate::netif::conv_connect(id, etype) {
-                        crate::netif::conv_close(id);
+                    if let Err(e) = crate::netif::conv_connect_if(ifindex, id, etype) {
+                        crate::netif::conv_close_if(ifindex, id);
                         for &id in &convs[..n] {
-                            crate::netif::conv_close(id);
+                            crate::netif::conv_close_if(ifindex, id);
                         }
                         return Err(e);
                     }
@@ -309,13 +310,33 @@ impl EtherDev {
                 }
                 Err(e) => {
                     for &id in &convs[..n] {
-                        crate::netif::conv_close(id);
+                        crate::netif::conv_close_if(ifindex, id);
                     }
                     return Err(e);
                 }
             }
         }
-        Ok(EtherDev { convs, mac: ops.mac, tx_post: ops.tx_post, staged: None, dropped: 0 })
+        // Software RX filter needs the IPv6 all-nodes and link-local
+        // solicited-node multicast MACs for RA/ND on this interface.
+        crate::netif::add_multicast_if(ifindex, [0x33, 0x33, 0, 0, 0, 1]);
+        let ll = super::stack::link_local_addr(ops.mac);
+        if let Some(g) = crate::netif::multicast_mac(&ll) {
+            crate::netif::add_multicast_if(ifindex, g);
+        }
+        Ok(EtherDev {
+            ifindex,
+            convs,
+            mac: ops.mac,
+            tx_post: ops.tx_post,
+            staged: None,
+            dropped: 0,
+        })
+    }
+
+    /// The `#l` interface index.
+    #[allow(dead_code)]
+    pub(crate) fn ifindex(&self) -> usize {
+        self.ifindex
     }
 
     /// The negotiated MAC (the ether core's Config hardware addr).
@@ -327,25 +348,33 @@ impl EtherDev {
     pub(crate) fn flush_tx(&mut self) {
         let Some(frame) = self.staged.take() else { return };
         match (self.tx_post)(&frame) {
-            Ok(true) => {}
+            Ok(true) => {
+                super::ipifc::note_pkt_out(self.ifindex);
+                crate::netif::tx_posted_if(self.ifindex);
+            }
             Ok(false) => self.staged = Some(frame),
-            Err(_) => self.dropped += 1,
+            Err(_) => {
+                self.dropped += 1;
+                super::ipifc::note_pkt_err_out(self.ifindex);
+            }
         }
     }
 
     /// Frames queued for ingress across the three lanes (the drive
     /// loop's progress check).
     pub(crate) fn rx_pending(&self) -> bool {
-        self.convs.iter().any(|&id| crate::netif::head_seq(id).is_some())
+        let i = self.ifindex;
+        self.convs.iter().any(|&id| crate::netif::head_seq_if(i, id).is_some())
     }
 
     /// Pop the next frame in ARRIVAL order across the three lanes (the
     /// global ingress stamps — the lane with the smallest head stamp
     /// wins).
     fn pop_merged(&mut self) -> Option<Vec<u8>> {
+        let ifindex = self.ifindex;
         let mut best: Option<(usize, u64)> = None;
         for (lane, &id) in self.convs.iter().enumerate() {
-            if let Some(seq) = crate::netif::head_seq(id) {
+            if let Some(seq) = crate::netif::head_seq_if(ifindex, id) {
                 if best.map_or(true, |(_, s)| seq < s) {
                     best = Some((lane, seq));
                 }
@@ -353,7 +382,8 @@ impl EtherDev {
         }
         let (lane, _) = best?;
         let mut buf = alloc::vec![0u8; ETHER_MTU];
-        match crate::netif::pop_frame(self.convs[lane], &mut buf) {
+        match crate::netif::pop_frame_if(ifindex, self.convs[lane], &mut buf) {
+
             crate::netif::Pop::Frame(n) => {
                 buf.truncate(n as usize);
                 Some(buf)
@@ -366,11 +396,17 @@ impl EtherDev {
 
     /// Snoop outgoing frames before posting. A full ring stages the frame.
     fn emit(&mut self, frame: Vec<u8>) {
-        super::arp::snoop_frame(&frame, true);
+        super::arp::snoop_frame_if(self.ifindex, &frame, true);
         match (self.tx_post)(&frame) {
-            Ok(true) => {}
+            Ok(true) => {
+                super::ipifc::note_pkt_out(self.ifindex);
+                crate::netif::tx_posted_if(self.ifindex);
+            }
             Ok(false) => self.staged = Some(frame),
-            Err(_) => self.dropped += 1,
+            Err(_) => {
+                self.dropped += 1;
+                super::ipifc::note_pkt_err_out(self.ifindex);
+            }
         }
     }
 
@@ -391,7 +427,7 @@ impl Drop for EtherDev {
     /// and wakes blocked readers to EOF.
     fn drop(&mut self) {
         for &id in &self.convs {
-            crate::netif::conv_close(id);
+            crate::netif::conv_close_if(self.ifindex, id);
         }
     }
 }
@@ -431,7 +467,8 @@ impl Device for EtherDev {
         let frame = self.pop_merged()?;
         // The RX-side snoop (replies/announcements complete the view's
         // WAIT entries) — the frame then flows into smoltcp.
-        super::arp::snoop_frame(&frame, false);
+        super::ipifc::note_pkt_in(self.ifindex);
+        super::arp::snoop_frame_if(self.ifindex, &frame, false);
         Some((EtherRx { frame }, EtherTx { dev: self }))
     }
 
@@ -459,6 +496,8 @@ impl Device for EtherDev {
 /// controls arrival order exactly.
 #[cfg(test)]
 pub struct ScriptedEtherDev {
+    /// The `#l` interface index this scripted adapter stands in for.
+    pub ifindex: usize,
     /// The three lanes (0x800/0x806/0x86dd order) of (seq, frame).
     pub lanes: [VecDeque<(u64, Vec<u8>)>; 3],
     /// The captured TX frames.
@@ -470,7 +509,16 @@ pub struct ScriptedEtherDev {
 #[cfg(test)]
 impl ScriptedEtherDev {
     pub fn new(mac: [u8; 6]) -> ScriptedEtherDev {
-        ScriptedEtherDev { lanes: [VecDeque::new(), VecDeque::new(), VecDeque::new()], tx_log: Vec::new(), mac }
+        ScriptedEtherDev::new_if(0, mac)
+    }
+
+    pub fn new_if(ifindex: usize, mac: [u8; 6]) -> ScriptedEtherDev {
+        ScriptedEtherDev {
+            ifindex,
+            lanes: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            tx_log: Vec::new(),
+            mac,
+        }
     }
 
     /// Push a scripted inbound frame on the lane for its ethertype
@@ -498,7 +546,8 @@ impl ScriptedEtherDev {
     /// then capture into tx_log.
     pub fn send_gratuitous_arp(&mut self, ip: [u8; 4]) {
         let frame = craft_gratuitous_arp(self.mac, ip);
-        super::arp::snoop_frame(&frame, true);
+        super::arp::snoop_frame_if(self.ifindex, &frame, true);
+        super::ipifc::note_pkt_out(self.ifindex);
         self.tx_log.push(frame);
     }
 
@@ -540,7 +589,8 @@ impl TxToken for ScriptEtherTx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut buf = alloc::vec![0u8; len];
         let r = f(&mut buf);
-        super::arp::snoop_frame(&buf, true);
+        super::arp::snoop_frame_if(self.dev.ifindex, &buf, true);
+        super::ipifc::note_pkt_out(self.dev.ifindex);
         self.dev.tx_log.push(buf);
         r
     }
@@ -553,7 +603,8 @@ impl Device for ScriptedEtherDev {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(ScriptEtherRx, ScriptEtherTx<'_>)> {
         let frame = self.pop_merged()?;
-        super::arp::snoop_frame(&frame, false);
+        super::ipifc::note_pkt_in(self.ifindex);
+        super::arp::snoop_frame_if(self.ifindex, &frame, false);
         Some((ScriptEtherRx { frame }, ScriptEtherTx { dev: self }))
     }
 

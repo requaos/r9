@@ -75,7 +75,16 @@ use super::phyadapt::{EtherDev, LoopbackDev, StackDev};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CoreSel {
     Loopback,
-    Ether,
+    Ether(usize),
+}
+
+impl CoreSel {
+    pub(crate) fn ifindex(self) -> Option<usize> {
+        match self {
+            CoreSel::Loopback => None,
+            CoreSel::Ether(i) => Some(i),
+        }
+    }
 }
 
 /// The address class (contract §12.4): 127/8 (v4-mapped) and ::1 are the
@@ -396,9 +405,11 @@ pub fn net_deadline() -> Option<u64> {
     }
 }
 
-/// A link-state change is pending: the devip poller flushes the address-
-/// dependent caches and drives before the next idle park.
-static LINK_DEBT: AtomicBool = AtomicBool::new(false);
+/// Per-interface link-state changes are pending: the devip poller
+/// flushes that interface's address-dependent caches and drives before
+/// the next idle park.
+static LINK_DEBT: [AtomicBool; crate::netif::MAX_ETHERS] =
+    [const { AtomicBool::new(false) }; crate::netif::MAX_ETHERS];
 
 /// The devip poller kproc (0 = not spawned), its enable latch and the
 /// wake flag that closes the check-then-park window.
@@ -409,10 +420,18 @@ static POLLER_WAKE: AtomicBool = AtomicBool::new(false);
 /// RX or timer work left for the poller or the next devip operation.
 pub static STACK_DEBT: AtomicBool = AtomicBool::new(false);
 
-/// Mark a link-state change.  IRQ-safe: atomics only, then the poller
-/// wake.  The flush/drive runs in the poller's kernel context.
+/// Mark a link-state change on interface 0.
 pub fn link_changed() {
-    LINK_DEBT.store(true, Ordering::Release);
+    link_changed_if(0);
+}
+
+/// Mark a link-state change on interface `index`.  IRQ-safe: atomics
+/// only, then the poller wake.  The flush/drive runs in the poller's
+/// kernel context.
+pub fn link_changed_if(index: usize) {
+    if index < crate::netif::MAX_ETHERS {
+        LINK_DEBT[index].store(true, Ordering::Release);
+    }
     wake_poller();
 }
 
@@ -448,20 +467,31 @@ pub(crate) fn drain_link_debt_for_test() {
     drain_link_debt();
 }
 
+#[cfg(test)]
+pub(crate) fn drain_link_debt_index_for_test(index: usize) {
+    drain_link_debt_index(index);
+}
+
 fn drain_link_debt() {
-    if !LINK_DEBT.swap(false, Ordering::AcqRel) {
+    for index in 0..crate::netif::MAX_ETHERS {
+        drain_link_debt_index(index);
+    }
+}
+
+fn drain_link_debt_index(index: usize) {
+    if index >= crate::netif::MAX_ETHERS || !LINK_DEBT[index].swap(false, Ordering::AcqRel) {
         return;
     }
     {
         let node = LockNode::new();
         let mut guard = STACK.lock(&node);
-        if let Some(core) = guard.ether.as_mut() {
-            // update_ip_addrs flushes smoltcp's neighbor cache; the empty
-            // closure leaves the address list unchanged.
+        if let Some(core) = guard.ethers[index].as_mut() {
+            // update_ip_addrs flushes smoltcp's neighbor cache; the
+            // empty closure leaves the address list unchanged.
             core.iface.update_ip_addrs(|_| {});
         }
     }
-    super::arp::flush_all();
+    super::arp::flush_if(index);
 }
 
 /// The idle-guest poller: on every RX/deadline/link wake it flushes
@@ -539,10 +569,15 @@ pub struct StackCore {
     /// core (an unbind drops both), so an entry's handle can never name
     /// a successor core's SocketSet.
     pub(crate) linger: Vec<SocketHandle>,
+    /// Whether devip mirrored a default route into this core's Routes
+    /// for each family (so removing/replaying the devip record only
+    /// clears routes devip installed, preserving SLAAC routes).
+    pub(crate) mirrored_default_v4: bool,
+    pub(crate) mirrored_default_v6: bool,
 }
 
 /// The Ethernet EUI-64 link-local address for `mac` (`fe80::/64`).
-fn link_local_addr(mac: [u8; 6]) -> [u8; 16] {
+pub(crate) fn link_local_addr(mac: [u8; 6]) -> [u8; 16] {
     let mut addr = [0u8; 16];
     addr[0] = 0xfe;
     addr[1] = 0x80;
@@ -562,7 +597,7 @@ pub(crate) fn link_local_addr_for_test(mac: [u8; 6]) -> [u8; 16] {
     link_local_addr(mac)
 }
 
-/// Install the link-local address once (idempotent across a re-bind).
+/// Install the link-local address and join the IPv6 all-nodes group.
 fn add_link_local(iface: &mut Interface, mac: [u8; 6]) {
     let addr = link_local_addr(mac);
     iface.update_ip_addrs(|addrs| {
@@ -576,6 +611,7 @@ fn add_link_local(iface: &mut Interface, mac: [u8; 6]) {
             )));
         }
     });
+    let _ = iface.join_multicast_group(smoltcp::wire::Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1));
 }
 
 impl StackCore {
@@ -595,7 +631,7 @@ impl StackCore {
         let mut dev = dev;
         let mut iface = Interface::new(cfg, &mut dev, instant_now());
         add_link_local(&mut iface, mac);
-        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::Ether(dev), linger: Vec::new() }
+        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::Ether(dev), linger: Vec::new(), mirrored_default_v4: false, mirrored_default_v6: false }
     }
 
     /// Construct the scripted-test core (host pins only).
@@ -604,7 +640,8 @@ impl StackCore {
         Self::new(StackDev::Scripted(dev))
     }
 
-    /// Scripted Ethernet captures TX and keeps ARP snooping active, with SLAAC disabled.
+    /// Scripted Ethernet captures TX and keeps ARP/ND snooping active
+    /// with SLAAC disabled (the baseline pin device).
     #[cfg(test)]
     pub(crate) fn new_scripted_ether(dev: super::phyadapt::ScriptedEtherDev) -> StackCore {
         let mac = dev.mac;
@@ -613,7 +650,21 @@ impl StackCore {
         cfg.slaac = false;
         let mut dev = dev;
         let iface = Interface::new(cfg, &mut dev, instant_now());
-        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::ScriptedEther(dev), linger: Vec::new() }
+        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::ScriptedEther(dev), linger: Vec::new(), mirrored_default_v4: false, mirrored_default_v6: false }
+    }
+
+    /// Scripted Ethernet with the live adapter's per-interface SLAAC and
+    /// EUI-64 link-local address.
+    #[cfg(test)]
+    pub(crate) fn new_scripted_ether_slaac(dev: super::phyadapt::ScriptedEtherDev) -> StackCore {
+        let mac = dev.mac;
+        let mut cfg = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(mac)));
+        cfg.random_seed = 0x9e37_79b9_7f4a_7c15;
+        cfg.slaac = true;
+        let mut dev = dev;
+        let mut iface = Interface::new(cfg, &mut dev, instant_now());
+        add_link_local(&mut iface, mac);
+        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::ScriptedEther(dev), linger: Vec::new(), mirrored_default_v4: false, mirrored_default_v6: false }
     }
 
     fn new(dev: StackDev) -> StackCore {
@@ -626,27 +677,72 @@ impl StackCore {
         cfg.random_seed = ticks_now() ^ 0x9e37_79b9_7f4a_7c15;
         cfg.slaac = false; // Out-of-Scope (REQUIREMENTS; contract §12)
         let iface = Interface::new(cfg, &mut dev, instant_now());
-        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev, linger: Vec::new() }
+        StackCore { iface, sockets: SocketSet::new(Vec::new()), dev, linger: Vec::new(), mirrored_default_v4: false, mirrored_default_v6: false }
     }
 }
 
 /// The seam's owned state: one core per bound medium (contract §12.4).
-/// Both are `None` at boot; `bind loopback` / `bind ether` install them.
+/// One loopback core and up to `MAX_ETHERS` per-interface Ethernet cores.
+/// All are `None` at boot; `bind loopback` / `bind ether <path>` install them.
 pub struct StackState {
     /// Loopback core.
     pub core: Option<StackCore>,
-    /// Ethernet core.
-    pub ether: Option<StackCore>,
+    /// Per-interface Ethernet cores, indexed by `#l` interface index.
+    pub ethers: [Option<StackCore>; crate::netif::MAX_ETHERS],
 }
 
 impl StackState {
-    /// Route 127/8 and ::1 to loopback. Other destinations use Ethernet
-    /// when bound and fall back to loopback otherwise.
+    /// The preferred bound Ethernet interface index under the default
+    /// route policy (wired before wireless, then lower index, with the
+    /// configurable `prefer` order winning).
+    fn preferred_bound_ether(&self) -> Option<usize> {
+        let mut best: Option<(usize, (u32, u8, usize))> = None;
+        for (i, slot) in self.ethers.iter().enumerate() {
+            if slot.is_none() {
+                continue;
+            }
+            let rank = super::route::iface_priority(i);
+            if best.map_or(true, |(_, r)| rank < r) {
+                best = Some((i, rank));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Is Ethernet interface `index` bound?
+    pub(crate) fn ether_bound_at(&self, index: usize) -> bool {
+        self.ethers.get(index).is_some_and(|s| s.is_some())
+    }
+
+    /// All bound Ethernet interfaces as (index, CoreSel) pairs.
+    pub(crate) fn ethers_targets(&self) -> Vec<(usize, CoreSel)> {
+        self.ethers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|_| (i, CoreSel::Ether(i))))
+            .collect()
+    }
+
+    /// Route 127/8 and ::1 to loopback.  Other destinations follow the
+    /// route table's interface (longest match, then the deterministic
+    /// default-interface policy), falling back to the preferred bound
+    /// Ethernet core, then loopback.
     pub(crate) fn demux(&self, addr: &[u8; 16]) -> CoreSel {
         if is_loopback_class(addr) {
-            CoreSel::Loopback
-        } else if self.ether.is_some() {
-            CoreSel::Ether
+            return CoreSel::Loopback;
+        }
+        if let Some(r) = super::route::lookup(addr) {
+            if let Some(i) = r.ifindex
+                && self.ether_bound_at(i)
+            {
+                return CoreSel::Ether(i);
+            }
+            if r.ifindex.is_none() && r.ifc_id.is_some() && self.core.is_some() {
+                return CoreSel::Loopback;
+            }
+        }
+        if let Some(i) = self.preferred_bound_ether() {
+            CoreSel::Ether(i)
         } else {
             CoreSel::Loopback
         }
@@ -656,7 +752,7 @@ impl StackState {
     pub(crate) fn core_mut(&mut self, sel: CoreSel) -> Option<&mut StackCore> {
         match sel {
             CoreSel::Loopback => self.core.as_mut(),
-            CoreSel::Ether => self.ether.as_mut(),
+            CoreSel::Ether(i) => self.ethers.get_mut(i)?.as_mut(),
         }
     }
 
@@ -664,15 +760,18 @@ impl StackState {
     pub(crate) fn core_ref(&self, sel: CoreSel) -> Option<&StackCore> {
         match sel {
             CoreSel::Loopback => self.core.as_ref(),
-            CoreSel::Ether => self.ether.as_ref(),
+            CoreSel::Ether(i) => self.ethers.get(i)?.as_ref(),
         }
     }
 }
 
 /// `conv::TABLES` is unranked, so callers must enforce TABLES → STACK.
 /// `STACK` (DevNetStack, 14) may nest NetIrq (90). Drop it before blocking.
-pub(crate) static STACK: Lock<StackState> =
-    Lock::new_ranked("devip_stack", LockRank::DevNetStack, StackState { core: None, ether: None });
+pub(crate) static STACK: Lock<StackState> = Lock::new_ranked(
+    "devip_stack",
+    LockRank::DevNetStack,
+    StackState { core: None, ethers: [const { None }; crate::netif::MAX_ETHERS] },
+);
 
 /// Ingress budget per round of a drive. Loopback TX can trigger another round.
 pub const RX_DRIVE_CAP: usize = 64;
@@ -695,10 +794,9 @@ pub fn drive_stack() {
         let node = LockNode::new();
         let mut guard = STACK.lock(&node);
         let mut next: Option<u64> = None; // the earliest armed deadline across the cores
-        // Destructure the guard to borrow the two slots disjointly (an
-        // array of &mut to both fields would double-borrow `guard`).
-        let StackState { core: lb, ether: eth } = &mut *guard;
-        for core in [lb, eth].into_iter().flatten() {
+        // Destructure the guard to borrow the slots disjointly.
+        let StackState { core: lb, ethers } = &mut *guard;
+        for core in core::iter::once(lb).chain(ethers.iter_mut()).flatten() {
             // Retry staged Ethernet TX before accepting more work.
             core.dev.flush_tx();
             // THE LOOPBACK-FEEDBACK LOOP (and the ether queues' drain): a
@@ -802,7 +900,9 @@ pub(crate) fn install_test_stack(core: StackCore) {
         let node = LockNode::new();
         let mut guard = STACK.lock(&node);
         guard.core = Some(core);
-        guard.ether = None;
+        for slot in guard.ethers.iter_mut() {
+            *slot = None;
+        }
     }
     NET_DEADLINE.store(DEADLINE_DISARMED, Ordering::Release);
     STACK_DEBT.store(false, Ordering::Release);
@@ -819,19 +919,36 @@ pub(crate) fn install_test_stack(core: StackCore) {
     }
 }
 
-/// Install a scripted Ethernet core alongside the test loopback core.
+/// Install a scripted Ethernet core at interface 0 alongside the test
+/// loopback core.
 #[cfg(test)]
 pub(crate) fn install_test_ether(core: StackCore) {
-    let node = LockNode::new();
-    let mut guard = STACK.lock(&node);
-    guard.ether = Some(core);
+    install_test_ether_at(0, core);
 }
 
-/// Whether the ETHER core is bound (a mesh listener must announce on it,
+/// Install a scripted Ethernet core at interface `index`.
+#[cfg(test)]
+pub(crate) fn install_test_ether_at(index: usize, core: StackCore) {
+    if index >= crate::netif::MAX_ETHERS {
+        panic!("pin: bad test ether index");
+    }
+    let node = LockNode::new();
+    let mut guard = STACK.lock(&node);
+    guard.ethers[index] = Some(core);
+}
+
+/// Whether any ETHER core is bound (a mesh listener must announce on it,
 /// never on the loopback fallback).
 pub fn ether_bound() -> bool {
     let node = LockNode::new();
-    STACK.lock(&node).ether.is_some()
+    let g = STACK.lock(&node);
+    g.ethers.iter().any(|s| s.is_some())
+}
+
+/// Whether ETHER interface `index` is bound.
+pub fn ether_bound_if(index: usize) -> bool {
+    let node = LockNode::new();
+    STACK.lock(&node).ether_bound_at(index)
 }
 
 /// Host tests leak one lock node per call so the guard can borrow it
@@ -979,6 +1096,11 @@ impl AcceptPool {
         s.set_ack_delay(None);
         s.listen(port).map_err(|_| "devip: listen failed")?;
         Ok(core.sockets.add(s))
+    }
+
+    /// The core this pool's listening sockets live in.
+    pub(crate) fn sel(&self) -> CoreSel {
+        self.sel
     }
 
     /// The pool's current members (the listen open arms their recv wakers

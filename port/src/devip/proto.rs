@@ -145,14 +145,16 @@ pub(crate) fn ctl_write(p: Proto, id: usize, buf: &[u8]) -> Result<u64> {
             // file-visible value regardless (the donor allows ttl 0;
             // the wire value keeps the last valid one — a recorded
             // mapping corner).
-            if v > 0 && v <= 255
-                && let Some(h) = t.table(p)[id].sock
-            {
-                let sel = t.table(p)[id].sel;
-                let node = LockNode::new();
-                let mut g = stack::STACK.lock(&node);
-                if let Some(core) = g.core_mut(sel) {
-                    apply_hop_limit(core, p, h, v as u8);
+            if v > 0 && v <= 255 {
+                let socks = t.table(p)[id].sockets();
+                if !socks.is_empty() {
+                    let node = LockNode::new();
+                    let mut g = stack::STACK.lock(&node);
+                    for (sel, h) in socks {
+                        if let Some(core) = g.core_mut(sel) {
+                            apply_hop_limit(core, p, h, v as u8);
+                        }
+                    }
                 }
             }
         }
@@ -452,9 +454,7 @@ fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
 /// (smoltcp reports no ether core; the filter has no netif either).
 fn join_group(group: [u8; 16]) {
     let sel = demux_addr(&group);
-    if sel != stack::CoreSel::Ether {
-        return;
-    }
+    let Some(ifindex) = sel.ifindex() else { return };
     let addr = if let Some(v4) = v4_of(&group) {
         smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from(v4))
     } else {
@@ -467,15 +467,13 @@ fn join_group(group: [u8; 16]) {
     }
     drop(g);
     if let Some(mac) = crate::netif::multicast_mac(&group) {
-        crate::netif::add_multicast(mac);
+        crate::netif::add_multicast_if(ifindex, mac);
     }
 }
 
 fn leave_group(group: [u8; 16]) {
     let sel = demux_addr(&group);
-    if sel != stack::CoreSel::Ether {
-        return;
-    }
+    let Some(ifindex) = sel.ifindex() else { return };
     let addr = if let Some(v4) = v4_of(&group) {
         smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from(v4))
     } else {
@@ -488,7 +486,7 @@ fn leave_group(group: [u8; 16]) {
     }
     drop(g);
     if let Some(mac) = crate::netif::multicast_mac(&group) {
-        crate::netif::remove_multicast(mac);
+        crate::netif::remove_multicast_if(ifindex, mac);
     }
 }
 
@@ -678,15 +676,13 @@ const ICMP_BUF: usize = 64 * 1024;
 fn connect_proto(p: Proto, id: usize) -> Result<()> {
     match p {
         Proto::Icmp | Proto::Icmp6 => {
-            let (lport, ttl, raddr) = {
+            let (laddr, lport, ttl, raddr) = {
                 let node = LockNode::new();
                 let t = conv::TABLES.lock(&node);
                 let c = &t.table(p)[id];
-                (c.lport, c.ttl, c.raddr)
+                (c.laddr, c.lport, c.ttl, c.raddr)
             };
-            // The address-class demux (contract §12.4): the conv's core
-            // is picked from the REMOTE address class and recorded.
-            let sel = demux_addr(&raddr);
+            let sel = select_core(&laddr, &raddr);
             // The icmp socket is dual-family (the destination's family
             // selects v4/v6 at dispatch) — icmp AND icmpv6 convs build
             // the identical shape (Ident(lport), hop limit 255).
@@ -719,21 +715,46 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 let c = &t.table(p)[id];
                 (c.laddr, c.lport, c.raddr, c.ttl)
             };
-            // The demux: a connected conv rides its remote's class; an
-            // announcing conv (raddr cleared) rides the local's.
-            let sel = demux_addr(if raddr == super::IP_NOADDR { &laddr } else { &raddr });
-            let s = udp_socket(laddr, lport, ttl)?;
-            let h = {
-                let node = LockNode::new();
-                let mut g = stack::STACK.lock(&node);
-                let core = g.core_mut(sel).ok_or("devip: no bound medium")?;
-                core.sockets.add(s)
+            let targets = if raddr == super::IP_NOADDR {
+                announce_targets(&laddr)
+            } else {
+                alloc::vec![select_core(&laddr, &raddr)]
             };
+            let mut sockets: Vec<(stack::CoreSel, smoltcp::iface::SocketHandle)> = Vec::new();
+            for &sel in &targets {
+                let s = udp_socket(laddr, lport, ttl)?;
+                let added = {
+                    let node = LockNode::new();
+                    let mut g = stack::STACK.lock(&node);
+                    match g.core_mut(sel) {
+                        Some(core) => Some(core.sockets.add(s)),
+                        None => None,
+                    }
+                };
+                match added {
+                    Some(h) => sockets.push((sel, h)),
+                    None => {
+                        for (esel, h) in sockets {
+                            let node = LockNode::new();
+                            let mut g = stack::STACK.lock(&node);
+                            if let Some(core) = g.core_mut(esel) {
+                                core.sockets.remove(h);
+                            }
+                        }
+                        return Err("devip: no bound medium");
+                    }
+                }
+            }
+            let Some((primary_sel, primary_h)) = sockets.first().copied() else {
+                return Err("devip: no bound medium");
+            };
+            let extras = sockets[1..].to_vec();
             {
                 let node = LockNode::new();
                 let mut t = conv::TABLES.lock(&node);
-                t.table_mut(p)[id].sock = Some(h);
-                t.table_mut(p)[id].sel = sel;
+                t.table_mut(p)[id].sock = Some(primary_h);
+                t.table_mut(p)[id].sel = primary_sel;
+                t.table_mut(p)[id].extra_socks = extras;
             }
             Ok(())
         }
@@ -744,9 +765,7 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 let c = &t.table(p)[id];
                 (c.laddr, c.lport, c.raddr, c.rport, c.ttl)
             };
-            // The address-class demux (contract §12.4): the conv's core
-            // is picked from the REMOTE address class and recorded.
-            let sel = demux_addr(&raddr);
+            let sel = select_core(&laddr, &raddr);
             let mut s = tcp_socket(ttl);
             {
                 let node = LockNode::new();
@@ -837,6 +856,48 @@ fn demux_addr(addr: &[u8; 16]) -> stack::CoreSel {
     g.demux(addr)
 }
 
+fn is_unspecified_devip(a: &[u8; 16]) -> bool {
+    a == &IP_NOADDR || (is_v4(a) && v4_of(a) == Some([0, 0, 0, 0]))
+}
+
+/// Pick the conv's core: an explicit local address selects the interface
+/// owning it; otherwise the remote (or local for a wildcard announce)
+/// follows the route table and deterministic interface policy.
+fn select_core(laddr: &[u8; 16], raddr: &[u8; 16]) -> stack::CoreSel {
+    if stack::is_loopback_class(raddr) {
+        return stack::CoreSel::Loopback;
+    }
+    if !is_unspecified_devip(laddr) {
+        if let Some(sel) = super::ipifc::core_for_local(laddr) {
+            return sel;
+        }
+    }
+    if !is_unspecified_devip(raddr) {
+        demux_addr(raddr)
+    } else {
+        demux_addr(laddr)
+    }
+}
+
+/// Wildcard announce targets: every bound Ethernet interface in
+/// deterministic interface-priority order; loopback when no Ethernet
+/// interface is bound.  An explicit local address selects just its core.
+fn announce_targets(laddr: &[u8; 16]) -> Vec<stack::CoreSel> {
+    if !is_unspecified_devip(laddr) {
+        return alloc::vec![select_core(laddr, &super::IP_NOADDR)];
+    }
+    let mut targets: Vec<(usize, stack::CoreSel)> = {
+        let node = LockNode::new();
+        let g = stack::STACK.lock(&node);
+        g.ethers_targets()
+    };
+    if targets.is_empty() {
+        return alloc::vec![stack::CoreSel::Loopback];
+    }
+    targets.sort_by_key(|(i, _)| super::route::iface_priority(*i));
+    targets.into_iter().map(|(_, sel)| sel).collect()
+}
+
 /// The per-proto announce.  tcp's announce builds the ACCEPT POOL
 /// (contract §12.3: 128 listening sockets — smoltcp has no listen
 /// backlog, so devip's Maxincall maps onto the pool).
@@ -850,15 +911,26 @@ fn announce_proto(p: Proto, id: usize) -> Result<()> {
                 let t = conv::TABLES.lock(&node);
                 (t.table(p)[id].lport, t.table(p)[id].laddr)
             };
-            // The pool rides the announced address's class (a wildcard
-            // announce lands on the ether core when bound — the real
-            // network era — else the loopback core).
-            let sel = demux_addr(&laddr);
-            let pool = stack::AcceptPool::announce(stack::ACCEPT_POOL_DEPTH, lport, sel)?;
+            let targets = announce_targets(&laddr);
+            let mut pools: Vec<stack::AcceptPool> = Vec::new();
+            for &sel in &targets {
+                match stack::AcceptPool::announce(stack::ACCEPT_POOL_DEPTH, lport, sel) {
+                    Ok(pool) => pools.push(pool),
+                    Err(e) => {
+                        for pool in pools {
+                            pool.teardown();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let Some(primary_sel) = pools.first().map(|p| p.sel()) else {
+                return Err("devip: no bound medium");
+            };
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
-            t.table_mut(p)[id].pool = Some(pool);
-            t.table_mut(p)[id].sel = sel;
+            t.table_mut(p)[id].pools = pools;
+            t.table_mut(p)[id].sel = primary_sel;
             Ok(())
         }
         _ => Err("announce not supported"),
@@ -1147,36 +1219,39 @@ pub(crate) fn status(p: Proto, id: usize) -> Vec<u8> {
     let (qin, qout) = {
         let node = LockNode::new();
         let t = conv::TABLES.lock(&node);
-        match t.table(p)[id].sock {
-            Some(h) => {
-                let sel = t.table(p)[id].sel;
-                let node = LockNode::new();
-                let g = stack::STACK.lock(&node);
-                match g.core_ref(sel) {
-                    Some(core) => match p {
+        let c = &t.table(p)[id];
+        let socks = c.sockets();
+        if socks.is_empty() {
+            // A socket-less udp conv (a spawned incoming call) reports
+            // its devip-side queue depth.
+            if p == Proto::Udp {
+                (c.dataq.iter().map(|m| m.len()).sum(), 0)
+            } else {
+                (0, 0)
+            }
+        } else {
+            let mut qin = 0usize;
+            let mut qout = 0usize;
+            let node = LockNode::new();
+            let g = stack::STACK.lock(&node);
+            for (sel, h) in socks {
+                if let Some(core) = g.core_ref(sel) {
+                    match p {
                         Proto::Icmp | Proto::Icmp6 => {
                             let s = core.sockets.get::<icmp::Socket>(h);
-                            (s.recv_queue(), s.send_queue())
+                            qin += s.recv_queue();
+                            qout += s.send_queue();
                         }
                         Proto::Udp => {
                             let s = core.sockets.get::<udp::Socket>(h);
-                            (s.recv_queue(), s.send_queue())
+                            qin += s.recv_queue();
+                            qout += s.send_queue();
                         }
-                        _ => (0, 0),
-                    },
-                    None => (0, 0),
+                        _ => {}
+                    }
                 }
             }
-            None => {
-                // A socket-less udp conv (a spawned incoming call) reports
-                // its devip-side queue depth.
-                if p == Proto::Udp {
-                    let c = &t.table(p)[id];
-                    (c.dataq.iter().map(|m| m.len()).sum(), 0)
-                } else {
-                    (0, 0)
-                }
-            }
+            (qin, qout)
         }
     };
     let head: &[u8] = match p {
@@ -1340,7 +1415,7 @@ fn udp_try_recv(id: usize, buf: &mut [u8]) -> Result<Option<u64>> {
     udp_rx_drain();
     let node = LockNode::new();
     let mut t = conv::TABLES.lock(&node);
-    let (direct, sock, headers, laddr, lport, sel) = {
+    let (direct, socks, headers, laddr, lport) = {
         let c = &mut t.table_mut(Proto::Udp)[id];
         if c.hangup.is_some() {
             return Err("udp: hangup on advise");
@@ -1353,11 +1428,11 @@ fn udp_try_recv(id: usize, buf: &mut [u8]) -> Result<Option<u64>> {
             buf[..n].copy_from_slice(&msg[..n]);
             return Ok(Some(n as u64));
         }
-        (c.announcer.is_none(), c.sock, c.headers == 7, c.laddr, c.lport, c.sel)
+        (c.announcer.is_none(), c.sockets(), c.headers == 7, c.laddr, c.lport)
     };
-    // The direct-socket leg: recv from the conv's own socket.
+    // The direct-socket leg: recv from the conv's own sockets.
     if direct {
-        if let Some(h) = sock {
+        for (sel, h) in socks {
             let node = LockNode::new();
             let mut g = stack::STACK.lock(&node);
             if let Some(core) = g.core_mut(sel) {
@@ -1418,43 +1493,41 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
             // THE BLOCK SHAPE, asked under this one table lock: is a
             // datagram this conv's already — a drain on another CPU may
             // have queued one since the loop's last look — or waiting on
-            // the socket that feeds it?
-            let (sock, announcer, own_sel, queued) = {
+            // the socket(s) that feed it?
+            let (own_socks, announcer, own_sel, queued) = {
                 let c = &mut t.table_mut(Proto::Udp)[id];
                 c.waiters.register(pid);
-                (c.sock, c.announcer, c.sel, !c.dataq.is_empty())
+                (c.sockets(), c.announcer, c.sel, !c.dataq.is_empty())
             };
             stack::register_net_waiter(pid);
-            // The feeding socket AND its core — a spawned conv's feed is
-            // its announcer's socket, which lives in the announcer's core.
-            let (feed, feed_sel) = match announcer {
-                Some(aid) => (t.table(Proto::Udp)[aid].sock, t.table(Proto::Udp)[aid].sel),
-                None => (sock, own_sel),
-            };
-            // udp_rx_drain empties a feeding socket into the conv queues
-            // only while its announcer is an announced conv out of headers
-            // mode (the drain's own test), and it runs under this lock:
-            // asked here, the two halves below are one moment's answer.
-            // A socket the drain passes over — an announcer's slot since
-            // given to another conv — keeps what it holds, and a question
-            // that said "ready" of it would never let this reader sleep:
-            // of such a socket the answer is no.
-            let drainable = match announcer {
+            let (feeds, drainable) = match announcer {
                 Some(aid) => {
                     let a = &t.table(Proto::Udp)[aid];
-                    a.state == conv::ConvState::Announced && a.headers == 0
+                    let feeds: Vec<_> = a
+                        .sockets()
+                        .into_iter()
+                        .filter(|(s, _)| *s == own_sel)
+                        .collect();
+                    (
+                        if feeds.is_empty() { a.sockets() } else { feeds },
+                        a.state == conv::ConvState::Announced && a.headers == 0,
+                    )
                 }
-                None => true,
+                None => (own_socks, true),
             };
             ready = queued;
-            if let Some(h) = feed {
+            if !feeds.is_empty() {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
-                if let Some(core) = g.core_mut(feed_sel) {
-                    super::UDP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Udp, id));
-                    let s = core.sockets.get_mut::<udp::Socket>(h);
-                    s.register_recv_waker(&crate::devip_waker::waker_for(&super::UDP_RX_SLOTS[id]));
-                    ready = ready || (drainable && s.can_recv());
+                for (feed_sel, h) in feeds {
+                    if let Some(core) = g.core_mut(feed_sel) {
+                        super::UDP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Udp, id));
+                        let s = core.sockets.get_mut::<udp::Socket>(h);
+                        s.register_recv_waker(&crate::devip_waker::waker_for(
+                            &super::UDP_RX_SLOTS[id],
+                        ));
+                        ready = ready || (drainable && s.can_recv());
+                    }
                 }
             }
         }
@@ -1521,30 +1594,38 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     // source port at connect/announce — the man's "the kernel overrides
     // the user-specified local port with the announced one" is thus
     // enforced by construction on every write.)
-    let (sock, raddr, rport, laddr, lport, headers, sel, announcer) = {
+    let (own_socks, own_sel, raddr, rport, laddr, lport, headers, announcer) = {
         let node = LockNode::new();
         let t = conv::TABLES.lock(&node);
         let c = &t.table(Proto::Udp)[id];
         if c.hangup.is_some() {
             return Err("udp: hangup on advise");
         }
-        (c.sock, c.raddr, c.rport, c.laddr, c.lport, c.headers == 7, c.sel, c.announcer)
+        (
+            c.sockets(),
+            c.sel,
+            c.raddr,
+            c.rport,
+            c.laddr,
+            c.lport,
+            c.headers == 7,
+            c.announcer,
+        )
     };
-    // A spawned conversation has a remote quad but no socket. Reply
-    // through its announcer only while the slot is still Announced on
-    // the same port, so a recycled slot cannot send on an unrelated port.
-    let (h, sel) = match sock {
-        Some(h) => (h, sel),
-        None => match announcer {
+    let spawned = own_socks.is_empty();
+    let candidates: Vec<(stack::CoreSel, smoltcp::iface::SocketHandle)> = if spawned {
+        match announcer {
             Some(aid) => {
                 let a = {
                     let node = LockNode::new();
                     let t = conv::TABLES.lock(&node);
                     let a = &t.table(Proto::Udp)[aid];
-                    (a.sock, a.sel, a.state, a.lport)
+                    (a.sockets(), a.state, a.lport)
                 };
                 match a {
-                    (Some(h), asel, ConvState::Announced, aport) if aport == lport => (h, asel),
+                    (socks, ConvState::Announced, aport) if aport == lport && !socks.is_empty() => {
+                        socks
+                    }
                     _ => return Err("udp: no socket on spawned conv"),
                 }
             }
@@ -1555,7 +1636,9 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                 UDP_IN_ERRS.fetch_add(1, Ordering::Relaxed);
                 return Ok(n as u64);
             }
-        },
+        }
+    } else {
+        own_socks
     };
     let (daddr16, dport, laddr16, payload): ([u8; 16], u16, [u8; 16], &[u8]) = if headers {
         if n < 52 {
@@ -1576,6 +1659,16 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     } else {
         (raddr, rport, laddr, buf)
     };
+    let desired_sel = if spawned {
+        own_sel
+    } else {
+        select_core(&laddr16, &daddr16)
+    };
+    let (sel, h) = candidates
+        .iter()
+        .copied()
+        .find(|(s, _)| *s == desired_sel)
+        .unwrap_or(candidates[0]);
     // The permanent-full arm: a datagram larger than the socket's TX
     // payload buffer can NEVER enqueue (PacketBuffer::enqueue's capacity
     // arm returns Full forever) — error it now (the donor's Etoobig
@@ -1685,80 +1778,82 @@ pub(crate) fn udp_rx_drain() {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
         for id in 0..conv::NCONV {
-            let (state, headers, sock, laddr, lport, sel) = {
+            let (state, headers, socks, laddr, lport) = {
                 let c = &t.table(Proto::Udp)[id];
-                (c.state, c.headers, c.sock, c.laddr, c.lport, c.sel)
+                (c.state, c.headers, c.sockets(), c.laddr, c.lport)
             };
             if state != conv::ConvState::Announced || headers != 0 {
                 continue;
             }
-            let Some(h) = sock else { continue };
-            loop {
-                // Pop one staged datagram (copy it out — the socket
-                // borrow ends with the cell guard).
-                let next = {
-                    let node = LockNode::new();
-                    let mut g = stack::STACK.lock(&node);
-                    match g.core_mut(sel) {
-                        Some(core) => {
-                            let s = core.sockets.get_mut::<udp::Socket>(h);
-                            if !s.can_recv() {
-                                None
-                            } else {
-                                match s.recv() {
-                                    Ok((pkt, meta)) => Some((pkt.to_vec(), meta)),
-                                    Err(_) => None,
+            for (sel, h) in socks {
+                loop {
+                    // Pop one staged datagram (copy it out — the socket
+                    // borrow ends with the cell guard).
+                    let next = {
+                        let node = LockNode::new();
+                        let mut g = stack::STACK.lock(&node);
+                        match g.core_mut(sel) {
+                            Some(core) => {
+                                let s = core.sockets.get_mut::<udp::Socket>(h);
+                                if !s.can_recv() {
+                                    None
+                                } else {
+                                    match s.recv() {
+                                        Ok((pkt, meta)) => Some((pkt.to_vec(), meta)),
+                                        Err(_) => None,
+                                    }
                                 }
                             }
+                            None => None,
                         }
-                        None => None,
+                    };
+                    let Some((pkt, meta)) = next else { break };
+                    UDP_IN.fetch_add(1, Ordering::Relaxed);
+                    // Preserve the sender's IPv6 octets or map IPv4 into the same 16-byte field.
+                    let raddr = ip16(&meta.endpoint.addr);
+                    let rport = meta.endpoint.port;
+                    let local16 = meta.local_address.as_ref().map(ip16).filter(|l| l != &IP_NOADDR).unwrap_or(laddr);
+                    // Per-quad and per-interface demux: an existing
+                    // spawned conv of this announcer with this quad?
+                    let existing = t
+                        .table(Proto::Udp)
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| {
+                            c.inuse > 0
+                                && c.announcer == Some(id)
+                                && c.sel == sel
+                                && c.raddr == raddr
+                                && c.rport == rport
+                        })
+                        .map(|(i, _)| i);
+                    let nid = match existing {
+                        Some(nid) => nid,
+                        None => {
+                            let Some(nid) = conv::fs_new_call(
+                                &mut t, Proto::Udp, id, sel, raddr, rport, local16, lport,
+                            ) else {
+                                // Drop the datagram when the incoming-call table is full.
+                                break;
+                            };
+                            wakes.push(id); // the announcer's listenr wakes
+                            nid
+                        }
+                    };
+                    // Match the socket's datagram and byte limits. An unread
+                    // conversation must not grow the heap without bound. Count
+                    // drops without waking readers when nothing was queued.
+                    {
+                        let c = &mut t.table_mut(Proto::Udp)[nid];
+                        let qbytes: usize = c.dataq.iter().map(|m| m.len()).sum();
+                        if c.dataq.len() >= UDP_RX_META || qbytes + pkt.len() > UDP_BUF {
+                            UDP_IN_ERRS.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        c.dataq.push_back(pkt);
                     }
-                };
-                let Some((pkt, meta)) = next else { break };
-                UDP_IN.fetch_add(1, Ordering::Relaxed);
-                // Preserve the sender's IPv6 octets or map IPv4 into the same 16-byte field.
-                let raddr = ip16(&meta.endpoint.addr);
-                let rport = meta.endpoint.port;
-                let local16 = meta.local_address.as_ref().map(ip16).filter(|l| l != &IP_NOADDR).unwrap_or(laddr);
-                // Per-quad demux: an existing spawned conv of this
-                // announcer with this quad?
-                let existing = t
-                    .table(Proto::Udp)
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| {
-                        c.inuse > 0
-                            && c.announcer == Some(id)
-                            && c.raddr == raddr
-                            && c.rport == rport
-                    })
-                    .map(|(i, _)| i);
-                let nid = match existing {
-                    Some(nid) => nid,
-                    None => {
-                        let Some(nid) = conv::fs_new_call(
-                            &mut t, Proto::Udp, id, raddr, rport, local16, lport,
-                        ) else {
-                            // Drop the datagram when the incoming-call table is full.
-                            break;
-                        };
-                        wakes.push(id); // the announcer's listenr wakes
-                        nid
-                    }
-                };
-                // Match the socket's datagram and byte limits. An unread
-                // conversation must not grow the heap without bound. Count
-                // drops without waking readers when nothing was queued.
-                {
-                    let c = &mut t.table_mut(Proto::Udp)[nid];
-                    let qbytes: usize = c.dataq.iter().map(|m| m.len()).sum();
-                    if c.dataq.len() >= UDP_RX_META || qbytes + pkt.len() > UDP_BUF {
-                        UDP_IN_ERRS.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    c.dataq.push_back(pkt);
+                    wakes.push(nid); // the spawned conv's readers wake
                 }
-                wakes.push(nid); // the spawned conv's readers wake
             }
         }
     }
@@ -2612,24 +2707,28 @@ enum CloseKind {
 /// members have no conv to carry a graceful close).  On a connected conv:
 /// the socket close/abort per the kind.
 fn tcp_close_verb(id: usize, kind: CloseKind) -> Result<()> {
-    let (is_listener, sock, pool) = {
+    let (is_listener, sock, pools) = {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
         let c = &mut t.table_mut(Proto::Tcp)[id];
-        let is_listener = c.pool.is_some()
+        let is_listener = !c.pools.is_empty()
             || matches!(c.state, ConvState::Announced | ConvState::Announcing);
         if is_listener {
             c.hangup = Some(b"Hangup".to_vec());
             c.errq.push_back(b"Hangup".to_vec());
         }
         // The listener's own socket (it has none — defensive take) and the
-        // pool leave the conv; a CONNECTED conv KEEPS its socket handle —
+        // pools leave the conv; a CONNECTED conv KEEPS its socket handle —
         // the donor's close/hangup doesn't free the conv (the status file
         // still reads the closing state machine; conv_close owns the drop).
-        (is_listener, if is_listener { c.sock.take() } else { c.sock }, c.pool.take())
+        (
+            is_listener,
+            if is_listener { c.sock.take() } else { c.sock },
+            core::mem::take(&mut c.pools),
+        )
     };
     if is_listener {
-        if let Some(pool) = pool {
+        for pool in pools {
             pool.teardown();
         }
         if let Some(h) = sock {
@@ -3033,7 +3132,7 @@ pub(crate) fn tcp_status(id: usize) -> Vec<u8> {
             // The ANNOUNCED conv (the pool owner) IS the listener; an
             // Idle conv reads Closed (the donor's tcpcreate state).
             None => {
-                if c.pool.is_some() {
+                if !c.pools.is_empty() {
                     (b"Listen".as_ref(), 0, 0)
                 } else {
                     (b"Closed".as_ref(), 0, 0)

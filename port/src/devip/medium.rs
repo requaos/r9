@@ -9,11 +9,10 @@
 //! - `bind null` — errors EXACTLY `"cannot bind null device"`
 //!   (nullmedium.c:9-13).  That error IS the null-medium contract: the
 //!   name resolves, the bind fails.
-//! - `bind ether <path>` — validates the path names the one ether (the
-//!   r9 era's two spellings: `#l0` / `/net/ether0` — the adapter binds
-//!   the single published virtio-net device; an unknown path errors
-//!   "unknown interface type"), then installs the ether core over
-//!   `EtherDev` and prints `devip: medium ether bound #l0`.
+//! - `bind ether <path>` — accepts indexed paths `#l0..3`,
+//!   `/net/ether0..3`, or `ether0..3` (missing path defaults to 0);
+//!   invalid shapes/indices error "unknown interface type".  Installs
+//!   that interface's core over `EtherDev` and names it `etherN`.
 
 #![forbid(unsafe_code)]
 
@@ -52,20 +51,77 @@ pub(crate) fn find(name: &[u8]) -> Result<MediumKind> {
     }
 }
 
-/// The ether path spellings the era admits (the single published
-/// virtio-net device): `#l0` (the device's own path) and `/net/ether0`
-/// (its /net alias — ipconfig's default dev).  Anything else errors
-/// "unknown interface type"; only one Ethernet interface is published.
-fn ether_path_ok(path: &[u8]) -> bool {
-    matches!(path, b"#l0" | b"/net/ether0" | b"ether0")
+/// Parse the canonical ether interface name `etherN` (no leading zero,
+/// N < MAX_ETHERS).  Used by the arp medium resolution path.
+pub(crate) fn ether_name_index(name: &[u8]) -> Option<usize> {
+    let rest = name.strip_prefix(b"ether")?;
+    if rest.is_empty() || (rest.len() > 1 && rest[0] == b'0') {
+        return None;
+    }
+    let mut v: usize = 0;
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    (v < crate::netif::MAX_ETHERS).then_some(v)
+}
+
+/// Parse an indexed Ethernet bind path: `#l0..3`, `/net/ether0..3`, or
+/// `ether0..3`.  A missing path defaults to interface 0; anything else
+/// errors "unknown interface type".
+pub(crate) fn parse_ether_path(path: Option<&[u8]>) -> Result<usize> {
+    let Some(p) = path else { return Ok(0) };
+    let rest = if let Some(r) = p.strip_prefix(b"#l") {
+        r
+    } else if let Some(r) = p.strip_prefix(b"/net/ether") {
+        r
+    } else if let Some(r) = p.strip_prefix(b"ether") {
+        r
+    } else {
+        return Err("unknown interface type");
+    };
+    if rest.is_empty() || (rest.len() > 1 && rest[0] == b'0') {
+        return Err("unknown interface type");
+    }
+    let mut v: usize = 0;
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return Err("unknown interface type");
+        }
+        v = v
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(usize::from(b - b'0')))
+            .ok_or("unknown interface type")?;
+    }
+    if v >= crate::netif::MAX_ETHERS {
+        return Err("unknown interface type");
+    }
+    Ok(v)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BindTarget {
+    Loopback,
+    Ether(usize),
+}
+
+/// Resolve a `bind <medium> [path]` request to a concrete target,
+/// validating the path before any state changes or allocations.
+pub(crate) fn resolve_bind(kind: MediumKind, path: Option<&[u8]>) -> Result<BindTarget> {
+    match kind {
+        MediumKind::Loopback => Ok(BindTarget::Loopback),
+        MediumKind::Ether => Ok(BindTarget::Ether(parse_ether_path(path)?)),
+    }
 }
 
 /// The medium's bind action: install the medium's seam core and name
 /// the interface (the donor's `snprint(ifc->dev, "%s%d", medium->name,
 /// c->x)`).  Returns the devname for the ipifc record.
-pub(crate) fn bind_medium(kind: MediumKind, conv_id: usize, path: Option<&[u8]>) -> Result<Vec<u8>> {
-    match kind {
-        MediumKind::Loopback => {
+pub(crate) fn bind_medium(target: BindTarget, conv_id: usize) -> Result<Vec<u8>> {
+    match target {
+        BindTarget::Loopback => {
             {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
@@ -82,14 +138,7 @@ pub(crate) fn bind_medium(kind: MediumKind, conv_id: usize, path: Option<&[u8]>)
             name.extend_from_slice(&super::proto::dec(conv_id as u64));
             Ok(name)
         }
-        MediumKind::Ether => {
-            // The path validation BEFORE any allocation (an unknown
-            // path never allocates conversations).
-            if let Some(p) = path
-                && !ether_path_ok(p)
-            {
-                return Err("unknown interface type");
-            }
+        BindTarget::Ether(ifindex) => {
             // The double-bind check BEFORE the conv allocation (never
             // leak fresh convs on the "interface already bound" arm).
             // The IFC slot check in ipifc.rs's bind fires first (it
@@ -98,22 +147,24 @@ pub(crate) fn bind_medium(kind: MediumKind, conv_id: usize, path: Option<&[u8]>)
             {
                 let node = LockNode::new();
                 let g = stack::STACK.lock(&node);
-                if g.ether.is_some() {
+                if g.ether_bound_at(ifindex) {
                     return Err("interface already bound");
                 }
             }
             // The adapter's construction (the netif conv machinery +
             // the published driver ops) OUTSIDE the stack cell (netif's
             // own locks; the seam never holds STACK across them).
-            let dev = super::phyadapt::EtherDev::bind()?;
+            let dev = super::phyadapt::EtherDev::bind_if(ifindex)?;
             {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
-                g.ether = Some(stack::StackCore::new_ether(dev));
+                g.ethers[ifindex] = Some(stack::StackCore::new_ether(dev));
             }
-            // `#l0` and `/net/ether0` name the same NIC.
-            crate::println!("devip: medium ether bound #l0");
-            Ok(Vec::from(&b"ether0"[..]))
+            crate::println!("devip: medium ether{} bound #l{}", ifindex, ifindex);
+            let mut name = Vec::new();
+            name.extend_from_slice(b"ether");
+            name.extend_from_slice(&super::proto::dec(ifindex as u64));
+            Ok(name)
         }
     }
 }

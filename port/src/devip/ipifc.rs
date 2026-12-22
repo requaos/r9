@@ -25,6 +25,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use smoltcp::wire::{IpCidr, Ipv4Cidr};
 
@@ -73,8 +74,10 @@ pub(crate) struct Ifc {
     /// The binding ipifc conv id.
     conv: usize,
     medium: medium::MediumKind,
+    /// The `#l` interface index for Ethernet interfaces; None for loopback.
+    ifindex: Option<usize>,
     /// The bound device name (the donor's `ifc->dev`: medium name +
-    /// conv id — `loopback0`; ether's is the bound path's tail, `ether0`).
+    /// conv id — `loopback0`; ether's is `ether0`/`ether1`/...).
     devname: Vec<u8>,
     maxtu: u32,
     lifcs: Vec<Lifc>,
@@ -98,127 +101,111 @@ pub(crate) struct Ifc {
     errout: u64,
 }
 
-/// The bound interfaces: one slot per bound medium (the donor allows one
-/// binding PER CONV; the era's mediums are singletons — one loopback, one
-/// ether — so the slots are per-medium, and a re-bind of a bound medium
-/// errors "interface already bound").
+/// The bound interfaces: one loopback slot and one slot per Ethernet
+/// interface index.  A re-bind of a bound interface errors
+/// "interface already bound"; different interfaces bind simultaneously.
 struct Ifcs {
     loopback: Option<Ifc>,
-    ether: Option<Ifc>,
+    ethers: [Option<Ifc>; crate::netif::MAX_ETHERS],
 }
 
 impl Ifcs {
-    fn slot_mut(&mut self, kind: medium::MediumKind) -> &mut Option<Ifc> {
-        match kind {
-            medium::MediumKind::Loopback => &mut self.loopback,
-            medium::MediumKind::Ether => &mut self.ether,
-        }
-    }
-
-    /// The ifc OWNING conv `id` (the conv that bound it).
     fn for_conv(&self, id: usize) -> Option<&Ifc> {
-        [&self.loopback, &self.ether].into_iter().flatten().find(|i| i.conv == id)
+        core::iter::once(&self.loopback)
+            .chain(self.ethers.iter())
+            .flatten()
+            .find(|i| i.conv == id)
     }
 
     fn for_conv_mut(&mut self, id: usize) -> Option<&mut Ifc> {
-        [&mut self.loopback, &mut self.ether].into_iter().flatten().find(|i| i.conv == id)
+        core::iter::once(&mut self.loopback)
+            .chain(self.ethers.iter_mut())
+            .flatten()
+            .find(|i| i.conv == id)
+    }
+
+    fn any_ether(&self) -> bool {
+        self.ethers.iter().any(|s| s.is_some())
     }
 }
 
-static IFC: Lock<Ifcs> = Lock::new("devipifc", Ifcs { loopback: None, ether: None });
+static IFC: Lock<Ifcs> = Lock::new(
+    "devipifc",
+    Ifcs { loopback: None, ethers: [const { None }; crate::netif::MAX_ETHERS] },
+);
 
-/// Is the ether ifc bound?  (arp.rs's route-mediated medium pick for the
+static PKTIN: [AtomicU64; crate::netif::MAX_ETHERS] =
+    [const { AtomicU64::new(0) }; crate::netif::MAX_ETHERS];
+static PKTOUT: [AtomicU64; crate::netif::MAX_ETHERS] =
+    [const { AtomicU64::new(0) }; crate::netif::MAX_ETHERS];
+static ERRIN: [AtomicU64; crate::netif::MAX_ETHERS] =
+    [const { AtomicU64::new(0) }; crate::netif::MAX_ETHERS];
+static ERROUT: [AtomicU64; crate::netif::MAX_ETHERS] =
+    [const { AtomicU64::new(0) }; crate::netif::MAX_ETHERS];
+
+pub(crate) fn note_pkt_in(ifindex: usize) {
+    if let Some(c) = PKTIN.get(ifindex) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_pkt_out(ifindex: usize) {
+    if let Some(c) = PKTOUT.get(ifindex) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_pkt_err_out(ifindex: usize) {
+    if let Some(c) = ERROUT.get(ifindex) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn reset_pkt_counts(ifindex: usize) {
+    if ifindex < crate::netif::MAX_ETHERS {
+        PKTIN[ifindex].store(0, Ordering::Relaxed);
+        PKTOUT[ifindex].store(0, Ordering::Relaxed);
+        ERRIN[ifindex].store(0, Ordering::Relaxed);
+        ERROUT[ifindex].store(0, Ordering::Relaxed);
+    }
+}
+
+fn ether_pkt_counts(ifindex: usize) -> (u64, u64, u64, u64) {
+    if ifindex >= crate::netif::MAX_ETHERS {
+        return (0, 0, 0, 0);
+    }
+    (
+        PKTIN[ifindex].load(Ordering::Relaxed),
+        PKTOUT[ifindex].load(Ordering::Relaxed),
+        ERRIN[ifindex].load(Ordering::Relaxed),
+        ERROUT[ifindex].load(Ordering::Relaxed),
+    )
+}
+
+/// Is any ether ifc bound?  (arp.rs's route-mediated medium pick for the
 /// 3-field `add` — the era's ether medium is the only one with ARP
 /// machinery, and only when bound.)
 pub(crate) fn ether_bound() -> bool {
     let node = LockNode::new();
-    IFC.lock(&node).ether.is_some()
+    IFC.lock(&node).any_ether()
 }
 
-/// The host tests' Ethernet interface installation: the
-/// record mirrors bind()'s ether arm, but pairs with the pin's SCRIPTED
-/// ether core (stack::install_test_ether) — the live netif machinery is
-/// absent on the host.  The pin owns teardown via test_unbind_ether.
-#[cfg(test)]
-pub(crate) fn test_bind_ether(conv: usize) {
+/// Is Ethernet interface `ifindex` bound?
+pub(crate) fn ether_bound_if(ifindex: usize) -> bool {
     let node = LockNode::new();
-    let mut guard = IFC.lock(&node);
-    guard.ether = Some(Ifc {
+    IFC.lock(&node).ethers.get(ifindex).is_some_and(|s| s.is_some())
+}
+
+fn new_ifc(
+    conv: usize,
+    kind: medium::MediumKind,
+    ifindex: Option<usize>,
+    devname: Vec<u8>,
+) -> Ifc {
+    Ifc {
         conv,
-        medium: medium::MediumKind::Ether,
-        devname: Vec::from(&b"ether0"[..]),
-        maxtu: medium::maxtu(medium::MediumKind::Ether),
-        lifcs: Vec::new(),
-        recvra6: false,
-        sendra6: false,
-        mflag: false,
-        oflag: false,
-        maxraint: 600000,
-        minraint: 200000,
-        linkmtu: 0,
-        reachtime: 0,
-        rxmitra: 0,
-        ttl: conv::MAX_TTL,
-        routerlt: 3 * 600000,
-        pktin: 0,
-        pktout: 0,
-        errin: 0,
-        errout: 0,
-    });
-}
-
-/// The test ether-ifc teardown (the pin's cleanup — drops the record and
-/// its lifcs' table entries).
-#[cfg(test)]
-pub(crate) fn test_unbind_ether() {
-    let node = LockNode::new();
-    let mut guard = IFC.lock(&node);
-    if let Some(ifc) = guard.ether.take() {
-        for lifc in &ifc.lifcs {
-            remove_address(lifc);
-        }
-    }
-}
-
-/// The medium's seam-core selection (contract §12.4's per-ipifc
-/// Interface): the ifc's add/remove update_ip_addrs ride it.
-fn sel_of(kind: medium::MediumKind) -> stack::CoreSel {
-    match kind {
-        medium::MediumKind::Loopback => stack::CoreSel::Loopback,
-        medium::MediumKind::Ether => stack::CoreSel::Ether,
-    }
-}
-
-/// Bind the conv to a medium (`bind <type> [path]` — ipifcbind,
-/// ipifc.c:103-167).  The medium registry (medium.rs) resolves the name;
-/// the seam core install is the medium's bind action.
-pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
-    if args.is_empty() {
-        return Err("bad arg in system call");
-    }
-    let kind = medium::find(args[0])?;
-    let node = LockNode::new();
-    let mut guard = IFC.lock(&node);
-    if guard.slot_mut(kind).is_some() {
-        return Err("interface already bound");
-    }
-    // A free medium slot does not imply a free conversation: binding one
-    // conversation to both media would make `for_conv` ambiguous.
-    if guard.for_conv(id).is_some() {
-        return Err("interface already bound");
-    }
-    // The binding conv must be open (the ctl write arrived on it).
-    {
-        let node = LockNode::new();
-        let t = conv::TABLES.lock(&node);
-        if t.table(Proto::Ipifc)[id].inuse == 0 {
-            return Err("no free devices");
-        }
-    }
-    let devname = medium::bind_medium(kind, id, args.get(1).copied())?;
-    *guard.slot_mut(kind) = Some(Ifc {
-        conv: id,
         medium: kind,
+        ifindex,
         devname,
         maxtu: medium::maxtu(kind),
         lifcs: Vec::new(),
@@ -237,14 +224,165 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
         pktout: 0,
         errin: 0,
         errout: 0,
-    });
+    }
+}
+
+/// The host tests' Ethernet interface installation at index 0.
+#[cfg(test)]
+pub(crate) fn test_bind_ether(conv: usize) {
+    test_bind_ether_if(conv, 0);
+}
+
+/// The host tests' indexed Ethernet interface installation: the record
+/// mirrors bind()'s ether arm, paired with the pin's scripted ether core
+/// (stack::install_test_ether_at).
+#[cfg(test)]
+pub(crate) fn test_bind_ether_if(conv: usize, ifindex: usize) {
+    let node = LockNode::new();
+    let mut guard = IFC.lock(&node);
+    let mut name = Vec::from(&b"ether"[..]);
+    name.extend_from_slice(&super::proto::dec(ifindex as u64));
+    guard.ethers[ifindex] = Some(new_ifc(
+        conv,
+        medium::MediumKind::Ether,
+        Some(ifindex),
+        name,
+    ));
+    reset_pkt_counts(ifindex);
+    if let Some(ifc) = guard.ethers[ifindex].as_mut() {
+        push_link_local_lifc(ifc, conv);
+    }
+}
+
+/// The test ether-ifc teardown for interface 0.
+#[cfg(test)]
+pub(crate) fn test_unbind_ether() {
+    test_unbind_ether_if(0);
+}
+
+/// The indexed test ether-ifc teardown (drops the record and its
+/// lifcs' table entries).
+#[cfg(test)]
+pub(crate) fn test_unbind_ether_if(ifindex: usize) {
+    let node = LockNode::new();
+    let mut guard = IFC.lock(&node);
+    if let Some(ifc) = guard.ethers[ifindex].take() {
+        for lifc in &ifc.lifcs {
+            remove_address(lifc, ifc.ifindex);
+        }
+    }
+}
+
+/// Record the interface's EUI-64 link-local address as a lifc (the core
+/// already carries it in its smoltcp address list).
+fn push_link_local_lifc(ifc: &mut Ifc, conv_id: usize) {
+    let Some(ifindex) = ifc.ifindex else { return };
+    let sel = sel_of(ifc);
+    let mac = {
+        let node = LockNode::new();
+        let g = stack::STACK.lock(&node);
+        g.core_ref(sel).and_then(|core| core.dev.mac())
+    };
+    let Some(mac) = mac else { return };
+    let local = stack::link_local_addr(mac);
+    if ifc.lifcs.iter().any(|l| l.local == local) {
+        return;
+    }
+    let mut mask = [0u8; 16];
+    for b in &mut mask[..8] {
+        *b = 0xff;
+    }
+    let mut lifc = Lifc {
+        local,
+        mask,
+        remote: mask_ip(&local, &mask),
+        validlt: u64::MAX,
+        preflt: u64::MAX,
+        tentative: false,
+        absorbed: false,
+        onlink: true,
+        autoflag: true,
+        origint: 0,
+        links: Vec::new(),
+    };
+    if let Err(e) = add_address(conv_id, &mut lifc, Some(ifindex)) {
+        super::netlog::emit(
+            super::netlog::LOG_IP,
+            alloc::format!("ipifc: link-local setup failed ({e})").into_bytes(),
+        );
+    }
+    ifc.lifcs.push(lifc);
+}
+
+/// The ifc's seam-core selection (contract §12.4's per-ipifc
+/// Interface): the ifc's add/remove update_ip_addrs ride it.
+fn sel_of(ifc: &Ifc) -> stack::CoreSel {
+    match ifc.ifindex {
+        Some(i) => stack::CoreSel::Ether(i),
+        None => stack::CoreSel::Loopback,
+    }
+}
+
+/// Bind the conv to a medium (`bind <type> [path]` — ipifcbind,
+/// ipifc.c:103-167).  The medium registry (medium.rs) resolves the name;
+/// the seam core install is the medium's bind action.
+pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
+    if args.is_empty() {
+        return Err("bad arg in system call");
+    }
+    let kind = medium::find(args[0])?;
+    let target = medium::resolve_bind(kind, args.get(1).copied())?;
+    let node = LockNode::new();
+    let mut guard = IFC.lock(&node);
+    match target {
+        medium::BindTarget::Loopback => {
+            if guard.loopback.is_some() {
+                return Err("interface already bound");
+            }
+        }
+        medium::BindTarget::Ether(ifindex) => {
+            if guard.ethers[ifindex].is_some() {
+                return Err("interface already bound");
+            }
+        }
+    }
+    // A free medium slot does not imply a free conversation: binding one
+    // conversation to both media would make `for_conv` ambiguous.
+    if guard.for_conv(id).is_some() {
+        return Err("interface already bound");
+    }
+    // The binding conv must be open (the ctl write arrived on it).
+    {
+        let node = LockNode::new();
+        let t = conv::TABLES.lock(&node);
+        if t.table(Proto::Ipifc)[id].inuse == 0 {
+            return Err("no free devices");
+        }
+    }
+    let devname = medium::bind_medium(target, id)?;
+    let (ifindex, ifc) = match target {
+        medium::BindTarget::Loopback => (None, new_ifc(id, kind, None, devname)),
+        medium::BindTarget::Ether(ifindex) => {
+            (Some(ifindex), new_ifc(id, kind, Some(ifindex), devname))
+        }
+    };
+    match ifindex {
+        Some(i) => {
+            reset_pkt_counts(i);
+            guard.ethers[i] = Some(ifc);
+            if let Some(ifc) = guard.ethers[i].as_mut() {
+                push_link_local_lifc(ifc, id);
+            }
+        }
+        None => guard.loopback = Some(ifc),
+    }
     {
         let node = LockNode::new();
         conv::TABLES.lock(&node).table_mut(Proto::Ipifc)[id].bound = true;
     }
     // Replay default routes recorded before this core existed.
     super::route::replay_default_routes();
-    if kind == medium::MediumKind::Ether {
+    if ifindex.is_some() {
         stack::ensure_poller();
     }
     Ok(())
@@ -270,27 +408,35 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
     let node = LockNode::new();
     let mut guard = IFC.lock(&node);
     // Which slot owns this conv?
-    let kind = if guard.loopback.as_ref().is_some_and(|i| i.conv == id) {
-        medium::MediumKind::Loopback
-    } else if guard.ether.as_ref().is_some_and(|i| i.conv == id) {
-        medium::MediumKind::Ether
+    let ifindex = if guard.loopback.as_ref().is_some_and(|i| i.conv == id) {
+        None
+    } else if let Some((idx, _)) = guard
+        .ethers
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| slot.as_ref().is_some_and(|i| i.conv == id))
+    {
+        Some(idx)
     } else {
         return Err("ipifc not yet bound to device");
     };
-    let Some(ifc) = guard.slot_mut(kind).take() else {
+    let ifc = match ifindex {
+        Some(i) => guard.ethers[i].take(),
+        None => guard.loopback.take(),
+    };
+    let Some(ifc) = ifc else {
         return Err("ipifc not yet bound to device");
     };
     for lifc in &ifc.lifcs {
-        remove_address(lifc);
+        remove_address(lifc, ifc.ifindex);
     }
     drop(guard);
-    // The orphan sweep (above): TABLES → STACK is the documented nesting,
-    // but the sweep needs only TABLES (it clears CONV-side references; the
-    // sockets die with the core drop below).  The wake runs after every
-    // guard drops.
-    let sel = match kind {
-        medium::MediumKind::Loopback => stack::CoreSel::Loopback,
-        medium::MediumKind::Ether => stack::CoreSel::Ether,
+    // The orphan sweep: TABLES → STACK is the documented nesting, but the
+    // sweep needs only TABLES (it clears CONV-side references; the sockets
+    // die with the core drop below).  The wake runs after every guard drops.
+    let sel = match ifindex {
+        Some(i) => stack::CoreSel::Ether(i),
+        None => stack::CoreSel::Loopback,
     };
     let mut pids: Vec<u64> = Vec::new();
     {
@@ -300,21 +446,50 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
         t.table_mut(Proto::Ipifc)[id].bound = false;
         for p in Proto::ALL {
             for c in t.table_mut(p).iter_mut() {
-                if c.sel == sel && (c.sock.is_some() || c.pool.is_some()) {
-                    c.sock = None;
-                    c.pool = None; // the pool's member sockets die with the core drop
-                    let msg: Vec<u8> = b"devip: medium unbound".to_vec();
-                    if c.hangup.is_none() {
-                        c.hangup = Some(msg.clone());
-                    }
-                    c.errq.push_back(msg);
-                    c.waiters.drain_into(&mut pids);
+                if !c.touches_sel(sel) || !c.has_socket_state() {
+                    continue;
                 }
+                let primary_sel = c.sel;
+                if let Some(h) = c.sock.take()
+                    && primary_sel != sel
+                {
+                    let node = LockNode::new();
+                    let mut g = stack::STACK.lock(&node);
+                    if let Some(core) = g.core_mut(primary_sel) {
+                        core.sockets.remove(h);
+                    }
+                }
+                let extras = core::mem::take(&mut c.extra_socks);
+                for (esel, h) in extras {
+                    if esel != sel {
+                        let node = LockNode::new();
+                        let mut g = stack::STACK.lock(&node);
+                        if let Some(core) = g.core_mut(esel) {
+                            core.sockets.remove(h);
+                        }
+                    }
+                }
+                let pools = core::mem::take(&mut c.pools);
+                for pool in pools {
+                    if pool.sel() != sel {
+                        pool.teardown();
+                    }
+                }
+                let msg: Vec<u8> = b"devip: medium unbound".to_vec();
+                if c.hangup.is_none() {
+                    c.hangup = Some(msg.clone());
+                }
+                c.errq.push_back(msg);
+                c.waiters.drain_into(&mut pids);
             }
         }
     }
-    if kind == medium::MediumKind::Ether {
-        stack::stop_poller();
+    if let Some(i) = ifindex {
+        super::route::remove_interface_ifindex(i);
+        super::arp::flush_if(i);
+        if !ether_bound() {
+            stack::stop_poller();
+        }
     }
     // The seam core goes away — TAKEN out of the cell and dropped only
     // after the guard drops: ether's Drop closes the adapter's netif
@@ -325,12 +500,15 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
     let taken = {
         let node = LockNode::new();
         let mut g = stack::STACK.lock(&node);
-        match kind {
-            medium::MediumKind::Loopback => g.core.take(),
-            medium::MediumKind::Ether => g.ether.take(),
+        match ifindex {
+            Some(i) => g.ethers[i].take(),
+            None => g.core.take(),
         }
     };
     drop(taken);
+    // Interface removal changes which bound core owns an interface-less
+    // default mirror.
+    super::route::replay_default_routes();
     // The orphaned convs' blocked readers/writers wake to the hangup
     // error — AFTER every guard drops (the wake-after-drop discipline).
     if !pids.is_empty()
@@ -393,7 +571,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
         let m = ifc.lifcs[pos].mask;
         ifc.lifcs[pos].tentative = tentative && !is_v4(&ip);
         if was && !tentative && !absorbed && !is_v4(&ip) {
-            let sel = sel_of(ifc.medium);
+            let sel = sel_of(ifc);
             // The P-F cap at the confirm push (the try consumed no slot).
             let pushed = ifc.lifcs.iter().filter(|l| !l.absorbed && !l.tentative).count();
             if pushed >= IFACE_MAX_ADDR_COUNT {
@@ -445,7 +623,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     if !absorb && ifc.lifcs.iter().filter(|l| !l.absorbed && !l.tentative).count() >= IFACE_MAX_ADDR_COUNT {
         return Err("devip: too many addresses");
     }
-    let sel = sel_of(ifc.medium);
+    let sel = sel_of(ifc);
     let mut lifc = Lifc {
         local: ip,
         mask,
@@ -483,7 +661,13 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     // The devip-visible tables (the donor's addselfcache/v4addroute
     // tails), then the lifc joins the interface record.
     let pushed = !lifc.absorbed && !lifc.tentative;
-    add_address(id, &mut lifc)?;
+    if pushed && !is_v4(&ip)
+        && let Some(i) = ifc.ifindex
+        && let Some(mac) = crate::netif::multicast_mac(&solicited_node(&ip))
+    {
+        crate::netif::add_multicast_if(i, mac);
+    }
+    add_address(id, &mut lifc, ifc.ifindex)?;
     ifc.lifcs.push(lifc);
     // The donor's areg=sendgarp (contract §10): a gratuitous ARP on
     // every new ether address (the who-has-own-address request, emitted
@@ -493,12 +677,13 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     // documented nesting — but the garp's tx_post is a driver op, no
     // port lock; STACK is held here for the dev access).  A tentative
     // (DAD-pending) or absorbed address was never pushed — no garp.
-    if pushed && sel == stack::CoreSel::Ether
+    if pushed
+        && sel.ifindex().is_some()
         && let Some(v4) = v4_of(&ip)
     {
         let node = LockNode::new();
         let mut g = stack::STACK.lock(&node);
-        if let Some(core) = g.core_mut(stack::CoreSel::Ether) {
+        if let Some(core) = g.core_mut(sel) {
             core.dev.send_gratuitous_arp(v4);
         }
     }
@@ -524,9 +709,10 @@ fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
             if let Some(handle) = c.sock.take() {
                 removed.push(handle);
             }
-            if let Some(pool) = c.pool.take() {
-                pools.push(pool);
+            for (_, handle) in core::mem::take(&mut c.extra_socks) {
+                removed.push(handle);
             }
+            pools.extend(core::mem::take(&mut c.pools));
             if c.estab {
                 c.estab = false;
                 estab_dec += 1;
@@ -581,8 +767,8 @@ pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
         return Err("devip: no such local address");
     };
     let lifc = ifc.lifcs.remove(pos);
-    let sel = sel_of(ifc.medium);
-    remove_address(&lifc);
+    let sel = sel_of(ifc);
+    remove_address(&lifc, ifc.ifindex);
     // smoltcp's address list drops the address too (only when it was
     // PUSHED — an absorbed or tentative lifc never reached smoltcp) —
     // on the ifc's own core for either address family.
@@ -610,7 +796,7 @@ pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
             }
         }
     }
-    if !lifc.absorbed && !lifc.tentative && sel == stack::CoreSel::Ether {
+    if !lifc.absorbed && !lifc.tentative && sel.ifindex().is_some() {
         abort_local(sel, &lifc.local);
     }
     Ok(())
@@ -693,7 +879,7 @@ fn add6(id: usize, args: &[&[u8]]) -> Result<()> {
         let Some(ifc) = guard.for_conv(id) else {
             return Err("ipifc not yet bound to device");
         };
-        let sel = sel_of(ifc.medium);
+        let sel = sel_of(ifc);
         let node = LockNode::new();
         let g = stack::STACK.lock(&node);
         g.core_ref(sel).and_then(|core| core.dev.mac())
@@ -748,7 +934,7 @@ fn add6_record(
             let was = l.tentative;
             l.tentative = false;
             let absorbed = l.absorbed;
-            let sel = sel_of(ifc.medium);
+            let sel = sel_of(ifc);
             if was && !absorbed {
                 let pushed = ifc.lifcs.iter().filter(|l| !l.absorbed && !l.tentative).count();
                 if pushed >= IFACE_MAX_ADDR_COUNT {
@@ -780,7 +966,7 @@ fn add6_record(
         if !absorb && ifc.lifcs.iter().filter(|l| !l.absorbed && !l.tentative).count() >= IFACE_MAX_ADDR_COUNT {
             return Err("devip: too many addresses");
         }
-        let sel = sel_of(ifc.medium);
+        let sel = sel_of(ifc);
         let mut lifc = Lifc {
             local: addr,
             mask,
@@ -805,7 +991,13 @@ fn add6_record(
                 )));
             });
         }
-        add_address(id, &mut lifc)?;
+        if !lifc.absorbed
+            && let Some(i) = ifc.ifindex
+            && let Some(mac) = crate::netif::multicast_mac(&solicited_node(&addr))
+        {
+            crate::netif::add_multicast_if(i, mac);
+        }
+        add_address(id, &mut lifc, ifc.ifindex)?;
         ifc.lifcs.push(lifc);
     }
     Ok(())
@@ -858,47 +1050,110 @@ fn ra6(id: usize, args: &[&[u8]]) -> Result<()> {
     Ok(())
 }
 
+fn is_v6_link_local(a: &[u8; 16]) -> bool {
+    a[0] == 0xfe && (a[1] & 0xc0) == 0x80
+}
+
+/// Choose a source address on one ifc for `raddr`: same-family lifcs,
+/// preferring the same subnet/on-link, then the first non-tentative,
+/// non-absorbed address (non-link-local v6 before link-local fallback).
+fn find_local_ip_on(ifc: &Ifc, raddr: &[u8; 16]) -> [u8; 16] {
+    let mut first: Option<[u8; 16]> = None;
+    let mut first_ll: Option<[u8; 16]> = None;
+    for l in &ifc.lifcs {
+        if l.absorbed || l.tentative || l.local == IP_NOADDR {
+            continue;
+        }
+        if is_v4(&l.local) != is_v4(raddr) {
+            continue;
+        }
+        if mask_ip(raddr, &l.mask) == mask_ip(&l.local, &l.mask) {
+            return l.local;
+        }
+        if !is_v4(&l.local) && is_v6_link_local(&l.local) {
+            if is_v6_link_local(raddr) && first_ll.is_none() {
+                first_ll = Some(l.local);
+            }
+        } else if first.is_none() {
+            first = Some(l.local);
+        }
+    }
+    first.or(first_ll).unwrap_or(IP_NOADDR)
+}
+
+/// The core owning an explicitly configured local address, if any.
+pub(crate) fn core_for_local(local: &[u8; 16]) -> Option<stack::CoreSel> {
+    let node = LockNode::new();
+    let guard = IFC.lock(&node);
+    for ifc in core::iter::once(&guard.loopback).chain(guard.ethers.iter()).flatten() {
+        if ifc
+            .lifcs
+            .iter()
+            .any(|l| !l.absorbed && !l.tentative && &l.local == local)
+        {
+            return Some(sel_of(ifc));
+        }
+    }
+    None
+}
+
 /// findlocalip (devip.c:723-726): the local address closest to the
-/// remote.  Address-class demux (contract §12.4): 127/8 → the loopback
-/// iface's v4 address and ::1 → its v6 one; a v4 remote → the first
-/// configured v4 address; a real-v6 remote → the first configured v6
-/// address. Loopback selection must match the remote family even when
-/// both 127.0.0.1 and ::1 are configured. Unconfigured interfaces yield IPnoaddr.
+/// remote.  127/8 and ::1 select the loopback iface's same-family
+/// address.  Other destinations follow the route-selected interface,
+/// then the preferred bound interface, selecting a same-subnet lifc
+/// first and otherwise the first usable same-family lifc.
 pub(crate) fn find_local_ip(raddr: &[u8; 16]) -> [u8; 16] {
     let node = LockNode::new();
     let guard = IFC.lock(&node);
     let loopback = stack::is_loopback_class(raddr);
-    for ifc in [&guard.loopback, &guard.ether].into_iter().flatten() {
-        for l in &ifc.lifcs {
-            if l.absorbed || l.tentative {
-                continue;
+    if loopback {
+        if let Some(ifc) = guard.loopback.as_ref() {
+            for l in &ifc.lifcs {
+                if l.absorbed || l.tentative {
+                    continue;
+                }
+                if stack::is_loopback_class(&l.local) && is_v4(&l.local) == is_v4(raddr) {
+                    return l.local;
+                }
             }
-            if loopback && stack::is_loopback_class(&l.local) && is_v4(&l.local) == is_v4(raddr) {
-                return l.local;
+        }
+        return IP_NOADDR;
+    }
+    if let Some(r) = super::route::lookup(raddr) {
+        if let Some(i) = r.ifindex {
+            if let Some(ifc) = guard.ethers.get(i).and_then(|s| s.as_ref()) {
+                return find_local_ip_on(ifc, raddr);
+            }
+        } else if r.ifc_id.is_some() {
+            if let Some(ifc) = guard.loopback.as_ref() {
+                return find_local_ip_on(ifc, raddr);
             }
         }
     }
-    if is_v4(raddr) {
-        for ifc in [&guard.loopback, &guard.ether].into_iter().flatten() {
-            for l in &ifc.lifcs {
-                if l.absorbed || l.tentative {
-                    continue;
-                }
-                if is_v4(&l.local) {
-                    return l.local;
-                }
-            }
+    let mut best: Option<(usize, (u32, u8, usize))> = None;
+    for (i, slot) in guard.ethers.iter().enumerate() {
+        let ifc = match slot {
+            Some(ifc) => ifc,
+            None => continue,
+        };
+        let rank = super::route::iface_priority(i);
+        if best.map_or(true, |(_, r)| rank < r) {
+            best = Some((i, rank));
         }
-    } else if !loopback {
-        for ifc in [&guard.loopback, &guard.ether].into_iter().flatten() {
-            for l in &ifc.lifcs {
-                if l.absorbed || l.tentative {
-                    continue;
-                }
-                if !is_v4(&l.local) && l.local != IP_NOADDR {
-                    return l.local;
-                }
-            }
+        let _ = ifc;
+    }
+    if let Some((i, _)) = best
+        && let Some(ifc) = guard.ethers[i].as_ref()
+    {
+        let a = find_local_ip_on(ifc, raddr);
+        if a != IP_NOADDR {
+            return a;
+        }
+    }
+    for ifc in core::iter::once(&guard.loopback).chain(guard.ethers.iter()).flatten() {
+        let a = find_local_ip_on(ifc, raddr);
+        if a != IP_NOADDR {
+            return a;
         }
     }
     IP_NOADDR
@@ -955,14 +1210,18 @@ pub(crate) fn status(id: usize) -> Vec<u8> {
     out.extend_from_slice(&super::proto::dec(u64::from(ifc.ttl)));
     out.extend_from_slice(b" routerlt ");
     out.extend_from_slice(&super::proto::dec(u64::from(ifc.routerlt)));
+    let (pktin, pktout, errin, errout) = match ifc.ifindex {
+        Some(i) => ether_pkt_counts(i),
+        None => (ifc.pktin, ifc.pktout, ifc.errin, ifc.errout),
+    };
     out.extend_from_slice(b" pktin ");
-    out.extend_from_slice(&super::proto::dec(ifc.pktin));
+    out.extend_from_slice(&super::proto::dec(pktin));
     out.extend_from_slice(b" pktout ");
-    out.extend_from_slice(&super::proto::dec(ifc.pktout));
+    out.extend_from_slice(&super::proto::dec(pktout));
     out.extend_from_slice(b" errin ");
-    out.extend_from_slice(&super::proto::dec(ifc.errin));
+    out.extend_from_slice(&super::proto::dec(errin));
     out.extend_from_slice(b" errout ");
-    out.extend_from_slice(&super::proto::dec(ifc.errout));
+    out.extend_from_slice(&super::proto::dec(errout));
     out.push(b'\n');
     for l in &ifc.lifcs {
         // "\t%-40I %-10M %-40I %-12lud %-12lud\n" (slineformat)
@@ -1051,12 +1310,18 @@ fn route_kind(kind: SelKind) -> super::route::Kind {
 /// of an address already linked to THIS lifc (the v4 class-mask
 /// duplicates) adds nothing — the donor's lp->ref++ has no new link, and
 /// the display count is links, not refs.
-fn add_self_link(id: usize, lifc: &mut Lifc, addr: [u8; 16], kind: SelKind) -> Result<()> {
+fn add_self_link(
+    id: usize,
+    lifc: &mut Lifc,
+    addr: [u8; 16],
+    kind: SelKind,
+    ifindex: Option<usize>,
+) -> Result<()> {
     if lifc.links.contains(&addr) {
         return Ok(());
     }
     super::selftab_add(addr, kind);
-    super::route::add_self(addr, self_host_mask(&addr), addr, Some(id), route_kind(kind))?;
+    super::route::add_self(addr, self_host_mask(&addr), addr, Some(id), ifindex, route_kind(kind))?;
     lifc.links.push(addr);
     Ok(())
 }
@@ -1067,12 +1332,12 @@ fn add_self_link(id: usize, lifc: &mut Lifc, addr: [u8; 16], kind: SelKind) -> R
 /// solicited-node groups.  The local route add can only fail on
 /// smoltcp's route-table overflow (never mirrored — it is not a default
 /// route); propagate honestly.
-fn add_address(id: usize, lifc: &mut Lifc) -> Result<()> {
+fn add_address(id: usize, lifc: &mut Lifc, ifindex: Option<usize>) -> Result<()> {
     // The local route (ipifcadd's v4addroute: target = remote (the
     // net), mask, nexthop = remote, Rifc|Runi), refcounted across lifcs.
-    super::route::add(lifc.remote, lifc.mask, lifc.remote, Some(id))?;
+    super::route::add(lifc.remote, lifc.mask, lifc.remote, Some(id), ifindex)?;
     // addselfcache: the unicast self, then the family's derived entries.
-    add_self_link(id, lifc, lifc.local, SelKind::Uni)?;
+    add_self_link(id, lifc, lifc.local, SelKind::Uni, ifindex)?;
     if is_v4(&lifc.local) || lifc.local == IP_NOADDR {
         // ipifc.c:481-504: subnet-directed broadcast + network with the
         // GIVEN mask, network-directed with the class mask, and the
@@ -1080,22 +1345,22 @@ fn add_address(id: usize, lifc: &mut Lifc) -> Result<()> {
         let mask = lifc.mask;
         let bcast1 = bor_not(&lifc.local, &mask);
         let net1 = mask_ip(&lifc.local, &mask);
-        add_self_link(id, lifc, bcast1, SelKind::Bcast)?;
-        add_self_link(id, lifc, net1, SelKind::Bcast)?;
+        add_self_link(id, lifc, bcast1, SelKind::Bcast, ifindex)?;
+        add_self_link(id, lifc, net1, SelKind::Bcast, ifindex)?;
         let dm = defmask(&lifc.local);
         let bcast2 = bor_not(&lifc.local, &dm);
         let net2 = mask_ip(&lifc.local, &dm);
-        add_self_link(id, lifc, bcast2, SelKind::Bcast)?;
-        add_self_link(id, lifc, net2, SelKind::Bcast)?;
-        add_self_link(id, lifc, v4prefix_of(&[255, 255, 255, 255]), SelKind::Bcast)?;
+        add_self_link(id, lifc, bcast2, SelKind::Bcast, ifindex)?;
+        add_self_link(id, lifc, net2, SelKind::Bcast, ifindex)?;
+        add_self_link(id, lifc, v4prefix_of(&[255, 255, 255, 255]), SelKind::Bcast, ifindex)?;
     } else {
         // ipifc.c:503-525: the all-nodes multicasts (node-local for ::1)
         // and the solicited-node group.
         if lifc.local == V6_LOOPBACK {
-            add_self_link(id, lifc, V6_ALLNODES_N, SelKind::Multi)?;
+            add_self_link(id, lifc, V6_ALLNODES_N, SelKind::Multi, ifindex)?;
         }
-        add_self_link(id, lifc, V6_ALLNODES_L, SelKind::Multi)?;
-        add_self_link(id, lifc, solicited_node(&lifc.local), SelKind::Multi)?;
+        add_self_link(id, lifc, V6_ALLNODES_L, SelKind::Multi, ifindex)?;
+        add_self_link(id, lifc, solicited_node(&lifc.local), SelKind::Multi, ifindex)?;
     }
     Ok(())
 }
@@ -1103,12 +1368,12 @@ fn add_address(id: usize, lifc: &mut Lifc) -> Result<()> {
 /// Remove the lifc's entries (ipifcremlifc's shape): every linked self
 /// address (the last implier drops the shared entry and host route) and
 /// the lifc's local route.
-fn remove_address(lifc: &Lifc) {
+fn remove_address(lifc: &Lifc, ifindex: Option<usize>) {
     for addr in &lifc.links {
         super::selftab_remove(*addr);
-        super::route::remove_ref(*addr, self_host_mask(addr));
+        super::route::remove_ref(*addr, self_host_mask(addr), ifindex);
     }
-    super::route::remove_ref(lifc.remote, lifc.mask);
+    super::route::remove_ref(lifc.remote, lifc.mask, ifindex);
 }
 
 /// addmulti's self-cache arm (ipifcaddmulti): a membership on interface
@@ -1118,9 +1383,10 @@ fn remove_address(lifc: &Lifc) {
 pub(crate) fn add_multi_self(ia: &[u8; 16], ma: &[u8; 16]) {
     let node = LockNode::new();
     let mut guard = IFC.lock(&node);
-    let Ifcs { loopback, ether } = &mut *guard;
-    for ifc in [loopback, ether].into_iter().flatten() {
+    let Ifcs { loopback, ethers } = &mut *guard;
+    for ifc in core::iter::once(loopback).chain(ethers.iter_mut()).flatten() {
         let conv = ifc.conv;
+        let ifindex = ifc.ifindex;
         if let Some(l) = ifc.lifcs.iter_mut().find(|l| l.local == *ia)
             && !l.links.contains(ma)
         {
@@ -1130,6 +1396,7 @@ pub(crate) fn add_multi_self(ia: &[u8; 16], ma: &[u8; 16]) {
                 self_host_mask(ma),
                 *ma,
                 Some(conv),
+                ifindex,
                 super::route::Kind::Multi,
             );
             l.links.push(*ma);
@@ -1141,14 +1408,15 @@ pub(crate) fn add_multi_self(ia: &[u8; 16], ma: &[u8; 16]) {
 pub(crate) fn remove_multi_self(ia: &[u8; 16], ma: &[u8; 16]) {
     let node = LockNode::new();
     let mut guard = IFC.lock(&node);
-    let Ifcs { loopback, ether } = &mut *guard;
-    for ifc in [loopback, ether].into_iter().flatten() {
+    let Ifcs { loopback, ethers } = &mut *guard;
+    for ifc in core::iter::once(loopback).chain(ethers.iter_mut()).flatten() {
+        let ifindex = ifc.ifindex;
         if let Some(l) = ifc.lifcs.iter_mut().find(|l| l.local == *ia)
             && let Some(pos) = l.links.iter().position(|a| a == ma)
         {
             l.links.remove(pos);
             super::selftab_remove(*ma);
-            super::route::remove_ref(*ma, self_host_mask(ma));
+            super::route::remove_ref(*ma, self_host_mask(ma), ifindex);
         }
     }
 }

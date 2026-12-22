@@ -236,11 +236,14 @@ pub(crate) struct Conv {
     /// 40-byte prefix mode. Selected by the protocol's `headers` verb.
     pub(crate) headers: u8,
     pub(crate) maxfragsize: u32,
-    /// The conv's smoltcp socket (the seam's SocketSet), once connected
-    /// or announced.
+    /// The conv's primary smoltcp socket (the seam's SocketSet), once
+    /// connected or announced.
     pub(crate) sock: Option<SocketHandle>,
     /// Core selected at socket creation. The accept pool records its own selection.
     pub(crate) sel: super::stack::CoreSel,
+    /// Extra sockets for a wildcard announce bound across interfaces;
+    /// `sock`/`sel` remain the primary (first) interface's socket.
+    pub(crate) extra_socks: Vec<(super::stack::CoreSel, SocketHandle)>,
     /// The per-conv error queue (Qmsg — one message per read).  UDP
     /// ICMP advice hangups land here (§6); read blocks when empty.
     pub(crate) errq: VecDeque<Vec<u8>>,
@@ -270,12 +273,11 @@ pub(crate) struct Conv {
     /// reason, the announcer's close/hangup — the donor's qhangup(rq)
     /// arm; the listen open's "listen hungup" re-check reads it).
     pub(crate) hangup: Option<Vec<u8>>,
-    /// tcp's accept pool (contract §12.3): the ANNOUNCED conv owns the
-    /// pool of listening sockets; the listen-file open pops a connected
-    /// member and the pool refills.  Torn down at conv close (and at the
-    /// announcer's close/hangup ctl) — a dropped pool NEVER leaves live
-    /// sockets in the seam's SocketSet.
-    pub(crate) pool: Option<super::stack::AcceptPool>,
+    /// tcp's accept pools (contract §12.3): the ANNOUNCED conv owns one
+    /// pool per announced interface; the listen-file open pops a
+    /// connected member and its pool refills.  Torn down at conv close
+    /// (and at the announcer's close/hangup ctl).
+    pub(crate) pools: Vec<super::stack::AcceptPool>,
     /// tcp: the bridge observed Established on this conv (the CurrEstab
     /// stats bookkeeping — set at connect-wait success and at accept-pop,
     /// decremented at conv close).
@@ -309,6 +311,7 @@ impl Conv {
             maxfragsize: 0,
             sock: None,
             sel: super::stack::CoreSel::Loopback,
+            extra_socks: Vec::new(),
             errq: VecDeque::new(),
             incall: VecDeque::new(),
             waiters: WaitPids::new(),
@@ -317,7 +320,7 @@ impl Conv {
             announcer: None,
             dataq: VecDeque::new(),
             hangup: None,
-            pool: None,
+            pools: Vec::new(),
             estab: false,
             nochecksum: false,
             bound: false,
@@ -337,6 +340,28 @@ impl Conv {
         self.allocated = was;
         self.bound = bound;
         self.inuse = 1;
+    }
+
+    /// All of this conv's sockets, primary first.
+    pub(crate) fn sockets(&self) -> Vec<(super::stack::CoreSel, SocketHandle)> {
+        let mut out = Vec::with_capacity(1 + self.extra_socks.len());
+        if let Some(h) = self.sock {
+            out.push((self.sel, h));
+        }
+        out.extend_from_slice(&self.extra_socks);
+        out
+    }
+
+    /// Whether any socket/pool of this conv lives on `sel`.
+    pub(crate) fn touches_sel(&self, sel: super::stack::CoreSel) -> bool {
+        (self.sock.is_some() && self.sel == sel)
+            || self.extra_socks.iter().any(|(s, _)| *s == sel)
+            || self.pools.iter().any(|p| p.sel() == sel)
+    }
+
+    /// Whether this conv holds any socket or accept pool.
+    pub(crate) fn has_socket_state(&self) -> bool {
+        self.sock.is_some() || !self.extra_socks.is_empty() || !self.pools.is_empty()
     }
 
     /// The close-time reset (closeconv): same surface, inuse stays 0,
@@ -480,6 +505,7 @@ pub(crate) fn fs_new_call(
     t: &mut ConvTables,
     p: Proto,
     announcer: usize,
+    sel: super::stack::CoreSel,
     raddr: [u8; 16],
     rport: u16,
     laddr: [u8; 16],
@@ -508,6 +534,7 @@ pub(crate) fn fs_new_call(
         c.lport = lport;
         c.state = ConvState::Connected;
         c.announcer = Some(announcer);
+        c.sel = sel;
     }
     t.table_mut(p)[announcer].incall.push_back(id);
     Some(id)
@@ -523,6 +550,7 @@ pub(crate) fn fs_new_call(
 pub(crate) fn fs_new_call_tcp(
     t: &mut ConvTables,
     announcer: usize,
+    sel: super::stack::CoreSel,
     sock: SocketHandle,
     raddr: [u8; 16],
     rport: u16,
@@ -541,8 +569,7 @@ pub(crate) fn fs_new_call_tcp(
         free?
     };
     {
-        // The accepted socket stays in the announcer's `SocketSet`.
-        let sel = t.table(Proto::Tcp)[announcer].sel;
+        // The accepted socket stays in its announcer pool's core.
         let owner = t.table(Proto::Tcp)[announcer].owner.clone();
         let c = &mut t.table_mut(Proto::Tcp)[id];
         c.reset();
@@ -640,16 +667,17 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
         }
         // TABLES → STACK (the documented nesting): drop the conv's
         // socket while the table guard is held.
-        let (sock, pool, sel, mcast) = {
+        let (sock, extras, pools, sel, mcast) = {
             let table = t.table_mut(p);
-            let (incall, sock, pool, estab, sel, mcast) = {
+            let (incall, sock, extras, pools, estab, sel, mcast) = {
                 let c = &mut table[id];
                 cursor = 0;
                 nwake = c.waiters.take_from(&mut cursor, &mut pids);
                 (
                     core::mem::take(&mut c.incall),
                     c.sock.take(),
-                    c.pool.take(),
+                    core::mem::take(&mut c.extra_socks),
+                    core::mem::take(&mut c.pools),
                     c.estab,
                     c.sel,
                     core::mem::take(&mut c.mcast),
@@ -666,7 +694,7 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
             if p == Proto::Tcp && estab {
                 super::proto::tcp_curr_estab_dec();
             }
-            (sock, pool, sel, mcast)
+            (sock, extras, pools, sel, mcast)
         };
         mcast_members = mcast;
         // The proto close hook BEFORE the reset (the donor's
@@ -681,8 +709,15 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
         // aborted + removed, never a live-socket leak (the donor's
         // closeconv sweeps its incall convs; r9's pool members are
         // sockets until popped).
-        if let Some(pool) = pool {
+        for pool in pools {
             pool.teardown();
+        }
+        for (esel, h) in extras {
+            let node = LockNode::new();
+            let mut g = super::stack::STACK.lock(&node);
+            if let Some(core) = g.core_mut(esel) {
+                core.sockets.remove(h);
+            }
         }
         // Drop the conv's socket from the seam's SocketSet (the
         // TABLES → STACK nesting — the cell is entered, the socket

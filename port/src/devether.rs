@@ -86,7 +86,7 @@ pub fn on_link_change_if(index: usize, up: bool) {
     let before = crate::netif::link_generation_if(index);
     crate::netif::on_link_change_if(index, up);
     if crate::netif::link_generation_if(index) != before {
-        crate::devip::stack::link_changed();
+        crate::devip::stack::link_changed_if(index);
     }
 }
 
@@ -238,13 +238,6 @@ fn driver_for(index: usize) -> Result<DriverSeam> {
     }
 }
 
-fn driver() -> Result<EtherDriverOps> {
-    match driver_for(0)? {
-        DriverSeam::Wired(ops) => Ok(ops),
-        DriverSeam::Wireless(_) => Err("devether: no ether0"),
-    }
-}
-
 /// The host tests' form of [`publish_driver`]: one process, so whichever
 /// test needs the driver first publishes it (netif's `set_hooks_if_absent`
 /// shape).  Whether this call was the one that published.
@@ -292,10 +285,21 @@ pub(crate) fn publish_wireless_if_absent(index: usize, ops: WifiDriverOps) -> bo
     true
 }
 
-/// Driver operations for kernel Ethernet clients. Returns
-/// "devether: no ether0" until the bind publishes.
+/// Driver operations for interface 0. Returns "devether: no ether0"
+/// until the bind publishes.
 pub fn driver_ops() -> Result<EtherDriverOps> {
-    driver()
+    match driver_for(0)? {
+        DriverSeam::Wired(ops) => Ok(ops),
+        DriverSeam::Wireless(_) => Err("devether: no ether0"),
+    }
+}
+
+/// Driver operations for interface `index` (wired or wireless).  The
+/// per-interface Ethernet adapter binds its netif conversations and TX
+/// path through this seam.
+pub fn driver_ops_if(index: usize) -> Result<EtherDriverOps> {
+    let seam = driver_for(index)?;
+    Ok(EtherDriverOps { mac: seam.mac(), tx_post: seam.tx_post(), ifstats: seam.ifstats() })
 }
 
 // ---------------------------------------------------------------------------

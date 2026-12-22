@@ -867,6 +867,7 @@ pub(crate) fn hooks() -> Result<EtherHooks> {
 // ---------------------------------------------------------------------------
 
 /// The clone-open allocation for interface 0.
+#[allow(dead_code)]
 pub(crate) fn conv_alloc() -> Result<usize> {
     conv_alloc_if(0)
 }
@@ -977,6 +978,7 @@ pub(crate) fn conv_ref(qid_path: u64) {
 }
 
 /// The last-close reset for interface 0.
+#[allow(dead_code)]
 pub(crate) fn conv_close(id: usize) {
     conv_close_if(0, id);
 }
@@ -1035,6 +1037,7 @@ pub(crate) fn conv_close_if(index: usize, id: usize) {
 }
 
 /// `connect N` on interface 0.
+#[allow(dead_code)]
 pub(crate) fn conv_connect(id: usize, typ: i32) -> Result<()> {
     conv_connect_if(0, id, typ)
 }
@@ -1114,6 +1117,7 @@ pub fn multicast_mac(ip: &[u8; 16]) -> Option<[u8; 6]> {
 }
 
 /// Subscribe one multicast MAC on interface 0 (devether's `addmulti`).  Idempotent.
+#[allow(dead_code)]
 pub(crate) fn add_multicast(mac: [u8; 6]) {
     add_multicast_if(0, mac);
 }
@@ -1137,6 +1141,7 @@ pub(crate) fn add_multicast_if(index: usize, mac: [u8; 6]) {
 }
 
 /// Drop one multicast MAC subscription on interface 0 (devether's `remmulti`).
+#[allow(dead_code)]
 pub(crate) fn remove_multicast(mac: [u8; 6]) {
     remove_multicast_if(0, mac);
 }
@@ -1287,6 +1292,7 @@ pub(crate) enum Pop {
     Closed,
 }
 
+#[allow(dead_code)]
 pub(crate) fn pop_frame(id: usize, buf: &mut [u8]) -> Pop {
     pop_frame_if(0, id, buf)
 }
@@ -1344,6 +1350,7 @@ pub(crate) fn pop_frame_or_register_if(
 
 /// The head frame's global ingress stamp on conversation `id` of
 /// interface 0 (None when empty).
+#[allow(dead_code)]
 pub(crate) fn head_seq(id: usize) -> Option<u64> {
     head_seq_if(0, id)
 }
