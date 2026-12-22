@@ -6291,6 +6291,56 @@ fn per_interface_slaac_link_local_and_ra_are_independent() {
 }
 
 #[test]
+fn dual_stack_dhcp_ipv4_and_slaac_ipv6_coexist_on_one_interface() {
+    use crate::devip::ipifc;
+    let _serial = fresh_scripted_stack();
+    crate::devip::arp::test_flush();
+    crate::devip::route::ctl(b"flush").expect("pin (dual): flush");
+    install_scripted_pair(true);
+    let (id0, id1) = join_and_bind_pair();
+    ipifc::ctl(id0, b"add", &[b"10.0.0.10", b"255.255.255.0"]).expect("pin (dual): dhcp v4");
+    ipifc::ctl(id0, b"add6", &[b"fec0::", b"64"]).expect("pin (dual): explicit v6");
+    let prefix = smoltcp::wire::Ipv6Address::new(0x2001, 0xdb8, 0x2, 0, 0, 0, 0, 0);
+    let router = smoltcp::wire::Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    push_eth_rx(
+        0,
+        1,
+        eth_ra_frame([0x33, 0x33, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2], router, prefix),
+    );
+    stack::drive_stack();
+    let mut slaac = prefix.octets();
+    slaac[8] = NIC0_MAC[0] ^ 0x02;
+    slaac[9..11].copy_from_slice(&NIC0_MAC[1..3]);
+    slaac[11] = 0xff;
+    slaac[12] = 0xfe;
+    slaac[13..16].copy_from_slice(&NIC0_MAC[3..6]);
+    let ll0 = stack::link_local_addr(NIC0_MAC);
+    {
+        let g = stack::enter_stack();
+        let c0 = g.ethers[0].as_ref().unwrap();
+        let addrs = c0.iface.ip_addrs();
+        assert!(
+            addrs.iter().any(|a| matches!(a, IpCidr::Ipv4(c) if c.address().octets() == [10, 0, 0, 10])),
+            "DHCP IPv4 retained beside IPv6: {addrs:?}"
+        );
+        assert!(
+            addrs.iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address().octets() == ll0 && c.prefix_len() == 64)),
+            "EUI-64 link-local retained: {addrs:?}"
+        );
+        assert!(
+            addrs.iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.address().octets() == slaac)),
+            "SLAAC global learned: {addrs:?}"
+        );
+        assert!(
+            addrs.iter().any(|a| matches!(a, IpCidr::Ipv6(c) if c.prefix_len() == 64 && c.address().octets()[0..2] == [0xfe, 0xc0])),
+            "explicit add6 retained: {addrs:?}"
+        );
+        assert!(addrs.len() >= 4, "all four dual-stack addresses fit: {addrs:?}");
+    }
+    leave_and_unbind_pair(id0, id1);
+}
+
+#[test]
 fn link_change_flushes_only_its_interface_neighbor_view() {
     let _serial = fresh_scripted_stack();
     crate::devip::arp::test_flush();
