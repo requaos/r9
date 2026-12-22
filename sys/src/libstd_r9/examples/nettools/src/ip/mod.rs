@@ -4,6 +4,7 @@ pub mod config;
 pub mod dhcp;
 pub mod icmp;
 pub mod ipv6;
+pub mod lifecycle;
 pub mod misc;
 pub mod netstat;
 pub mod pppoe;

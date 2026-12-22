@@ -147,9 +147,15 @@ impl DhcpMessage {
     }
 
     pub fn lease_time(&self) -> Option<u32> {
-        self.option(OPT_LEASE_TIME).and_then(|v| {
-            (v.len() == 4).then(|| u32::from_be_bytes(v.try_into().unwrap()))
-        })
+        self.option(OPT_LEASE_TIME).and_then(parse_u32)
+    }
+
+    pub fn renewal_time(&self) -> Option<u32> {
+        self.option(OPT_RENEWAL).and_then(parse_u32)
+    }
+
+    pub fn rebinding_time(&self) -> Option<u32> {
+        self.option(OPT_REBINDING).and_then(parse_u32)
     }
 
     pub fn hostname(&self) -> Option<String> {
@@ -264,25 +270,83 @@ pub struct Lease {
     pub dns: Vec<Ip>,
     pub domain: Option<String>,
     pub lease_secs: u32,
+    pub t1_secs: u32,
+    pub t2_secs: u32,
 }
 
 impl Lease {
     pub fn from_ack(ack: &DhcpMessage) -> Result<Lease, String> {
-        let ip = ack.yiaddr;
+        Lease::from_ack_with_previous(ack, None)
+    }
+
+    /// Renewal/rebinding ACKs may omit some parameters; keep the previous
+    /// lease's values when the server does not repeat them.
+    pub fn from_ack_with_previous(ack: &DhcpMessage, previous: Option<&Lease>) -> Result<Lease, String> {
+        let ip = if ack.yiaddr.is_unspecified() {
+            previous.map(|p| p.ip).ok_or_else(|| "dhcp ack has no address".to_string())?
+        } else {
+            ack.yiaddr
+        };
         if ip.is_unspecified() {
             return Err("dhcp ack has no address".into());
         }
-        let server = ack.server_id().unwrap_or(ack.siaddr);
-        let mask = ack.option(OPT_SUBNET_MASK).and_then(parse_v4);
-        let routers = ack.option(OPT_ROUTER).map(parse_v4_list).unwrap_or_default();
-        let dns = ack.option(OPT_DNS).map(parse_v4_list).unwrap_or_default();
-        let domain = ack.option(OPT_DOMAIN).map(|v| String::from_utf8_lossy(v).into_owned());
-        Ok(Lease { ip, server, mask, routers, dns, domain, lease_secs: ack.lease_time().unwrap_or(3600) })
+        let server = ack
+            .server_id()
+            .or_else(|| (!ack.siaddr.is_unspecified()).then_some(ack.siaddr))
+            .or_else(|| previous.map(|p| p.server))
+            .unwrap_or(ack.siaddr);
+        let mask = ack
+            .option(OPT_SUBNET_MASK)
+            .and_then(parse_v4)
+            .or_else(|| previous.and_then(|p| p.mask));
+        let routers = match ack.option(OPT_ROUTER) {
+            Some(v) => parse_v4_list(v),
+            None => previous.map(|p| p.routers.clone()).unwrap_or_default(),
+        };
+        let dns = match ack.option(OPT_DNS) {
+            Some(v) => parse_v4_list(v),
+            None => previous.map(|p| p.dns.clone()).unwrap_or_default(),
+        };
+        let domain = ack
+            .option(OPT_DOMAIN)
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .or_else(|| previous.and_then(|p| p.domain.clone()));
+        let lease_secs = ack
+            .lease_time()
+            .map(|v| v.max(1))
+            .or_else(|| previous.map(|p| p.lease_secs))
+            .unwrap_or(3600);
+        let (t1_secs, t2_secs) = lease_timers(lease_secs, ack.renewal_time(), ack.rebinding_time());
+        Ok(Lease { ip, server, mask, routers, dns, domain, lease_secs, t1_secs, t2_secs })
     }
 }
 
 fn parse_v4_list(b: &[u8]) -> Vec<Ip> {
     b.chunks_exact(4).map(ip4).collect()
+}
+
+fn parse_u32(b: &[u8]) -> Option<u32> {
+    (b.len() == 4).then(|| u32::from_be_bytes(b.try_into().unwrap()))
+}
+
+/// T1/T2 seconds from the lease and options 58/59, with RFC 2131 default
+/// half/seven-eighths fractions and clamps into `1..=lease`.
+pub fn lease_timers(lease_secs: u32, renewal_opt: Option<u32>, rebinding_opt: Option<u32>) -> (u32, u32) {
+    let lease = lease_secs.max(1);
+    let default_t1 = (lease / 2).max(1).min(lease);
+    let default_t2 = ((lease as u64 * 7) / 8).max(default_t1 as u64).min(lease as u64) as u32;
+    let mut t1 = renewal_opt.map(|v| v.clamp(1, lease)).unwrap_or(default_t1);
+    if t1 >= lease && lease > 1 {
+        t1 = lease - 1;
+    }
+    let mut t2 = rebinding_opt.map(|v| v.clamp(1, lease)).unwrap_or(default_t2);
+    if t2 <= t1 {
+        t2 = default_t2.max(t1.saturating_add(1)).min(lease);
+    }
+    if t2 <= t1 {
+        t2 = t1;
+    }
+    (t1, t2)
 }
 
 /// Sends per DORA step; the donor resends every 4 s within a 10 s window.
@@ -313,6 +377,46 @@ pub fn dora(
     Ok((ack, lease))
 }
 
+/// A DHCPREQUEST for a bound lease: `ciaddr` is the client's address and,
+/// per RFC 2131 RENEWING/REBINDING, neither requested IP nor server id is
+/// filled in.  Renewal is unicast-shaped (flags clear); rebinding broadcasts.
+pub fn renewal_request(lease: &Lease, mac: Mac, host: &str, xid: u32, rebind: bool) -> DhcpMessage {
+    let mut req = DhcpMessage::client(DHCPREQUEST, xid, mac, host);
+    req.ciaddr = lease.ip;
+    if !rebind {
+        req.flags = 0;
+    }
+    req
+}
+
+/// T1 renewal: DHCPREQUEST(ciaddr) for the current lease.
+pub fn renew(
+    transport: &mut dyn DhcpTransport,
+    mac: Mac,
+    host: &str,
+    xid: u32,
+    lease: &Lease,
+) -> Result<(DhcpMessage, Lease), String> {
+    let req = renewal_request(lease, mac, host, xid, false);
+    let ack = exchange(transport, &req.encode(), xid, DHCPACK)?;
+    let renewed = Lease::from_ack_with_previous(&ack, Some(lease))?;
+    Ok((ack, renewed))
+}
+
+/// T2 rebinding: broadcast DHCPREQUEST(ciaddr) for the current lease.
+pub fn rebind(
+    transport: &mut dyn DhcpTransport,
+    mac: Mac,
+    host: &str,
+    xid: u32,
+    lease: &Lease,
+) -> Result<(DhcpMessage, Lease), String> {
+    let req = renewal_request(lease, mac, host, xid, true);
+    let ack = exchange(transport, &req.encode(), xid, DHCPACK)?;
+    let rebound = Lease::from_ack_with_previous(&ack, Some(lease))?;
+    Ok((ack, rebound))
+}
+
 fn exchange(transport: &mut dyn DhcpTransport, packet: &[u8], xid: u32, kind: u8) -> Result<DhcpMessage, String> {
     let mut last = String::new();
     for _ in 0..DHCP_TRIES {
@@ -327,6 +431,11 @@ fn exchange(transport: &mut dyn DhcpTransport, packet: &[u8], xid: u32, kind: u8
 }
 
 pub const DHCP_TIMEOUT: &str = "dhcp recv: timeout";
+pub const DHCP_NAK: &str = "dhcp request refused";
+
+pub fn is_dhcp_nak(err: &str) -> bool {
+    err == DHCP_NAK || err.contains("request refused")
+}
 
 fn recv_matching(transport: &mut dyn DhcpTransport, xid: u32, kind: u8) -> Result<DhcpMessage, String> {
     for _ in 0..8 {
@@ -336,7 +445,7 @@ fn recv_matching(transport: &mut dyn DhcpTransport, xid: u32, kind: u8) -> Resul
             continue;
         }
         match msg.msg_type() {
-            Some(DHCPNAK) => return Err("dhcp request refused".into()),
+            Some(DHCPNAK) => return Err(DHCP_NAK.into()),
             Some(k) if k == kind => return Ok(msg),
             _ => continue,
         }
@@ -642,9 +751,29 @@ impl LeaseTable {
                     if mine != Some(requested) && self.leases.contains_key(&requested) {
                         return Some(reply(DHCPNAK, Ip::V4([0; 4]), self));
                     }
+                    let ip = self.allocate(mac, &host, Some(requested), now)?;
+                    Some(reply(DHCPACK, ip, self))
+                } else if !req.ciaddr.is_unspecified() {
+                    // RENEWING/REBINDING: ciaddr names the lease being extended.
+                    let ciaddr = req.ciaddr;
+                    self.prune(now);
+                    let owned = self.find_mac(mac).map(|l| l.ip);
+                    if owned == Some(ciaddr) {
+                        self.allocate(mac, &host, Some(ciaddr), now)?;
+                        Some(reply(DHCPACK, ciaddr, self))
+                    } else if self.in_range(ciaddr) && !self.leases.contains_key(&ciaddr) {
+                        if let Some(old) = owned {
+                            self.leases.remove(&old);
+                        }
+                        self.bind(ciaddr, mac, &host, now);
+                        Some(reply(DHCPACK, ciaddr, self))
+                    } else {
+                        Some(reply(DHCPNAK, Ip::V4([0; 4]), self))
+                    }
+                } else {
+                    let ip = self.allocate(mac, &host, None, now)?;
+                    Some(reply(DHCPACK, ip, self))
                 }
-                let ip = self.allocate(mac, &host, req.requested_ip(), now)?;
-                Some(reply(DHCPACK, ip, self))
             }
             DHCPRELEASE => {
                 self.release(mac);
@@ -838,5 +967,178 @@ mod tests {
         table.release(Mac([1, 0, 0, 0, 0, 1]));
         assert!(table.allocate(Mac([1, 0, 0, 0, 0, 3]), "c", None, 0).is_some());
         assert!(table.allocate(Mac([1, 0, 0, 0, 0, 3]), "c", None, 61).is_some());
+    }
+
+    #[test]
+    fn lease_timers_default_options_and_clamps() {
+        assert_eq!(lease_timers(1200, None, None), (600, 1050));
+        assert_eq!(lease_timers(1200, Some(100), Some(200)), (100, 200));
+        assert_eq!(lease_timers(1200, Some(1500), Some(2000)), (1199, 1200));
+        assert_eq!(lease_timers(1200, Some(700), Some(600)), (700, 1050));
+        assert_eq!(lease_timers(4, None, None), (2, 3));
+        assert_eq!(lease_timers(1, None, None), (1, 1));
+        assert_eq!(lease_timers(0, None, None), (1, 1));
+    }
+
+    #[test]
+    fn renewal_and_rebinding_requests_carry_ciaddr_only() {
+        let lease = Lease {
+            ip: "10.0.0.50".parse().unwrap(),
+            server: "10.0.0.1".parse().unwrap(),
+            mask: Some("255.255.255.0".parse().unwrap()),
+            routers: vec!["10.0.0.1".parse().unwrap()],
+            dns: Vec::new(),
+            domain: None,
+            lease_secs: 1200,
+            t1_secs: 600,
+            t2_secs: 1050,
+        };
+        let renew_msg = renewal_request(&lease, mac(), "host", 77, false);
+        let back = DhcpMessage::decode(&renew_msg.encode()).unwrap();
+        assert_eq!(back.msg_type(), Some(DHCPREQUEST));
+        assert_eq!(back.ciaddr, lease.ip);
+        assert_eq!(back.flags, 0);
+        assert_eq!(back.requested_ip(), None);
+        assert_eq!(back.server_id(), None);
+        let rebind_msg = renewal_request(&lease, mac(), "host", 78, true);
+        assert_eq!(rebind_msg.ciaddr, lease.ip);
+        assert_eq!(rebind_msg.flags, 0x8000);
+        assert_eq!(rebind_msg.requested_ip(), None);
+        assert_eq!(rebind_msg.server_id(), None);
+    }
+
+    struct RenewScript {
+        reply: Vec<u8>,
+        seen: Vec<DhcpMessage>,
+    }
+
+    impl DhcpTransport for RenewScript {
+        fn send(&mut self, packet: &[u8]) -> Result<(), String> {
+            self.seen.push(DhcpMessage::decode(packet)?);
+            Ok(())
+        }
+
+        fn recv(&mut self, _timeout_ms: u64) -> Result<Vec<u8>, String> {
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[test]
+    fn renew_and_rebind_accept_acks() {
+        let lease = Lease {
+            ip: "10.0.0.50".parse().unwrap(),
+            server: "10.0.0.1".parse().unwrap(),
+            mask: Some("255.255.255.0".parse().unwrap()),
+            routers: vec!["10.0.0.1".parse().unwrap()],
+            dns: vec!["10.0.0.53".parse().unwrap()],
+            domain: Some("lab".into()),
+            lease_secs: 1200,
+            t1_secs: 600,
+            t2_secs: 1050,
+        };
+        let mut ack = DhcpMessage {
+            op: BOOTREPLY,
+            xid: 5,
+            ciaddr: lease.ip,
+            yiaddr: lease.ip,
+            ..DhcpMessage::default()
+        };
+        ack.push_u8(OPT_MESSAGE_TYPE, DHCPACK);
+        ack.push_ip(OPT_SERVER_ID, "10.0.0.1".parse().unwrap());
+        ack.push_u32(OPT_LEASE_TIME, 2400);
+        ack.push_u32(OPT_RENEWAL, 300);
+        ack.push_u32(OPT_REBINDING, 900);
+        let mut t = RenewScript { reply: ack.encode(), seen: Vec::new() };
+        let (_, renewed) = renew(&mut t, mac(), "host", 5, &lease).unwrap();
+        assert_eq!(renewed.ip, lease.ip);
+        assert_eq!(renewed.lease_secs, 2400);
+        assert_eq!((renewed.t1_secs, renewed.t2_secs), (300, 900));
+        assert_eq!(renewed.mask, lease.mask, "omitted options retain the old lease");
+        assert_eq!(renewed.dns, lease.dns);
+        assert_eq!(t.seen[0].ciaddr, lease.ip);
+        assert_eq!(t.seen[0].flags, 0);
+
+        ack.xid = 6;
+        let mut t = RenewScript { reply: ack.encode(), seen: Vec::new() };
+        let (_, rebound) = rebind(&mut t, mac(), "host", 6, &lease).unwrap();
+        assert_eq!(rebound.lease_secs, 2400);
+        assert_eq!(t.seen[0].ciaddr, lease.ip);
+        assert_eq!(t.seen[0].flags, 0x8000);
+    }
+
+    #[test]
+    fn renew_reports_a_nak() {
+        let lease = Lease {
+            ip: "10.0.0.50".parse().unwrap(),
+            server: "10.0.0.1".parse().unwrap(),
+            mask: None,
+            routers: Vec::new(),
+            dns: Vec::new(),
+            domain: None,
+            lease_secs: 60,
+            t1_secs: 30,
+            t2_secs: 52,
+        };
+        let mut nak = DhcpMessage {
+            op: BOOTREPLY,
+            xid: 9,
+            ..DhcpMessage::default()
+        };
+        nak.push_u8(OPT_MESSAGE_TYPE, DHCPNAK);
+        let mut t = RenewScript { reply: nak.encode(), seen: Vec::new() };
+        let err = renew(&mut t, mac(), "host", 9, &lease).unwrap_err();
+        assert!(is_dhcp_nak(&err), "{err}");
+        assert_eq!(err, DHCP_NAK);
+    }
+
+    fn request_msg_from(from: Mac, ciaddr: Ip, requested: Option<Ip>) -> Vec<u8> {
+        let mut m = DhcpMessage::client(DHCPREQUEST, 11, from, "client");
+        m.ciaddr = ciaddr;
+        if let Some(ip) = requested {
+            m.push_ip(OPT_REQUESTED_IP, ip);
+        }
+        m.encode()
+    }
+
+    fn request_msg(ciaddr: Ip, requested: Option<Ip>) -> Vec<u8> {
+        request_msg_from(mac(), ciaddr, requested)
+    }
+
+    #[test]
+    fn server_renews_ciaddr_and_naks_foreign_addresses() {
+        let mut table = LeaseTable::new(
+            "10.0.0.10".parse().unwrap(),
+            "10.0.0.20".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+            600,
+        );
+        let server: Ip = "10.0.0.1".parse().unwrap();
+        let ip = table.allocate(mac(), "client", None, 10).unwrap();
+        let first_expiry = table.find_mac(mac()).unwrap().expires;
+        let ack = DhcpMessage::decode(&table.answer(&request_msg(ip, None), 100, server).unwrap()).unwrap();
+        assert_eq!(ack.msg_type(), Some(DHCPACK));
+        assert_eq!(ack.yiaddr, ip);
+        assert!(table.find_mac(mac()).unwrap().expires > first_expiry);
+
+        let other = Mac([1, 0, 0, 0, 0, 9]);
+        let other_ip = table.allocate(other, "other", None, 100).unwrap();
+        let nak = DhcpMessage::decode(
+            &table.answer(&request_msg(other_ip, None), 100, server).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nak.msg_type(), Some(DHCPNAK));
+        let nak = DhcpMessage::decode(
+            &table.answer(&request_msg("10.0.0.99".parse().unwrap(), None), 100, server).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nak.msg_type(), Some(DHCPNAK));
+
+        // Rebind after the server forgot the lease honors a free in-range ciaddr.
+        let old = table.find_mac(mac()).unwrap().ip;
+        table.leases.clear();
+        let ack = DhcpMessage::decode(&table.answer(&request_msg(old, None), 200, server).unwrap()).unwrap();
+        assert_eq!(ack.msg_type(), Some(DHCPACK));
+        assert_eq!(ack.yiaddr, old);
+        assert_eq!(table.find_mac(mac()).unwrap().ip, old);
     }
 }

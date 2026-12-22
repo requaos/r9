@@ -55,6 +55,9 @@ pub trait NetFs {
     fn open_conv(&mut self, proto: &str) -> io::Result<String> {
         self.clone_conv(proto)
     }
+
+    /// Drop held clone descriptors, releasing the conversations they pin.
+    fn release_held(&mut self) {}
 }
 
 /// The mounted tree, normally `/net`.
@@ -153,6 +156,10 @@ impl NetFs for RealNet {
         }
         self.held.push(clone);
         Ok(format!("{proto}/{n}"))
+    }
+
+    fn release_held(&mut self) {
+        self.held.clear();
     }
 }
 
