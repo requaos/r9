@@ -10,10 +10,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use drivers::gpu::v3d_selftest;
 use drivers::v3d::{
-    BclJob, CsdJob, RclJob, V3d, V3dBlock, V3dDma, V3dRegs, V3D_CTL_L2TCACTL,
-    V3D_INT_FLDONE, V3D_INT_FRDONE, V3D_L2TCACTL_FLM_FLUSH, V3D_L2TCACTL_FLM_SHIFT,
-    V3D_L2TCACTL_L2TFLS, V3D_MMU_PT_BYTES, V3D_MMU_PT_ENTRIES,
+    BclJob, ControlListProgress, CsdJob, ProgressWatchdog, ProgressWatchdogAction, RclJob, V3d,
+    V3dBlock, V3dDma, V3dRegs, V3D_CLE_CT0CA, V3D_CLE_CT0CS, V3D_CLE_CT0EA, V3D_CLE_CT0RA,
+    V3D_CLE_CT1CA, V3D_CLE_CT1CS, V3D_CLE_CT1EA, V3D_CLE_CT1RA, V3D_CTL_L2TCACTL,
+    V3D_INT_CSDDONE, V3D_INT_FLDONE, V3D_INT_FRDONE, V3D_L2TCACTL_FLM_FLUSH, V3D_L2TCACTL_FLM_SHIFT,
+    V3D_L2TCACTL_L2TFLS, V3D_MMU_PT_BYTES, V3D_MMU_PT_ENTRIES, PROGRESS_TIMEOUT_MAX_MULTIPLIER,
 };
 use port::attach::SharedId;
 use port::devgpu::{
@@ -48,6 +51,24 @@ const V3D_CLOCK_ID: u32 = 5;
 const V3D_CLOCK_HZ: u32 = 500_000_000;
 
 const OVERFLOW_SIZE: usize = 256 * 1024;
+const OVERFLOW_POOL_BUFFERS: usize = 2;
+
+const JOB_IDLE: u32 = 0;
+const JOB_BIN: u32 = 1;
+const JOB_RENDER: u32 = 2;
+const JOB_CSD: u32 = 3;
+
+const DIAG_RING_LEN: usize = 8;
+const DIAG_FAULT: u8 = 1;
+const DIAG_FAULT_GMP: u8 = 2;
+const DIAG_TIMEOUT: u8 = 3;
+const DIAG_RESET: u8 = 4;
+const DIAG_RECOVER_FAIL: u8 = 5;
+const DIAG_OVERFLOW: u8 = 6;
+const DIAG_OVERFLOW_EXHAUSTED: u8 = 7;
+const DIAG_OVERFLOW_SUPPLY_FAIL: u8 = 8;
+const DIAG_OVERFLOW_ALLOC_FAIL: u8 = 9;
+const DIAG_SELFTEST_FAIL: u8 = 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct V3dFramebuffer {
@@ -224,16 +245,169 @@ static FAULT_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
 static LAST_FAULT_ID: AtomicU32 = AtomicU32::new(0);
 static RESET_COUNT: AtomicU32 = AtomicU32::new(0);
-static JOBS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static ATTEMPTED: AtomicU64 = AtomicU64::new(0);
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
 static BUSY_NS: AtomicU64 = AtomicU64::new(0);
+static BIN_NS: AtomicU64 = AtomicU64::new(0);
+static RENDER_NS: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_COUNT: AtomicU32 = AtomicU32::new(0);
+static FAULT_COUNT: AtomicU32 = AtomicU32::new(0);
+static TIMEOUT_COUNT: AtomicU32 = AtomicU32::new(0);
+static RECOVERIES: AtomicU32 = AtomicU32::new(0);
+static RECOVER_FAILED: AtomicU32 = AtomicU32::new(0);
+static JOB_STATE: AtomicU32 = AtomicU32::new(JOB_IDLE);
 static JOB_START_TICKS: AtomicU64 = AtomicU64::new(0);
-static OVERFLOW_GPU_VA: AtomicU32 = AtomicU32::new(0);
+static OVERFLOW_POOL_SIZE: AtomicU32 = AtomicU32::new(0);
+static OVERFLOW_NEXT: AtomicU32 = AtomicU32::new(0);
+static OVERFLOW_VAS: [AtomicU32; OVERFLOW_POOL_BUFFERS] =
+    [AtomicU32::new(0), AtomicU32::new(0)];
+static OVERFLOW_SIZES: [AtomicU32; OVERFLOW_POOL_BUFFERS] =
+    [AtomicU32::new(0), AtomicU32::new(0)];
+static OVERFLOW_ALLOC_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
+static DIAG_RING: [AtomicU64; DIAG_RING_LEN] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static DIAG_NEXT: AtomicU32 = AtomicU32::new(0);
 static TILE_STATE_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_BACK_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
 static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static FB_STRIDE: AtomicU32 = AtomicU32::new(0);
+
+fn record_diag(kind: u8, aux: u8, detail: u32) {
+    let packed = (u64::from(kind) << 56) | (u64::from(aux) << 48) | u64::from(detail);
+    let seq = DIAG_NEXT.fetch_add(1, Ordering::Relaxed);
+    let slot = (seq as usize) % DIAG_RING_LEN;
+    DIAG_RING[slot].store(packed, Ordering::Release);
+}
+
+fn print_diag_ring() {
+    let next = DIAG_NEXT.load(Ordering::Acquire);
+    let start = next.saturating_sub(DIAG_RING_LEN as u32);
+    for seq in start..next {
+        let slot = (seq as usize) % DIAG_RING_LEN;
+        let packed = DIAG_RING[slot].load(Ordering::Acquire);
+        if packed == 0 {
+            continue;
+        }
+        let kind = (packed >> 56) as u8;
+        let aux = ((packed >> 48) & 0xff) as u8;
+        let detail = packed as u32;
+        port::println!("raspi4b: v3d diag seq={seq} kind={kind} aux={aux} detail={detail:#x}");
+    }
+}
+
+fn ticks_to_ns(delta: u64) -> u64 {
+    let freq = super::timer::raw_counter_freq().max(1);
+    (u128::from(delta).saturating_mul(1_000_000_000) / u128::from(freq)) as u64
+}
+
+fn elapsed_ns_since(start: u64) -> u64 {
+    ticks_to_ns(super::timer::raw_counter().wrapping_sub(start))
+}
+
+fn stop_phase_timing(state: u32) {
+    let start = JOB_START_TICKS.swap(0, Ordering::AcqRel);
+    if start == 0 {
+        return;
+    }
+    let ns = elapsed_ns_since(start);
+    if ns == 0 {
+        return;
+    }
+    BUSY_NS.fetch_add(ns, Ordering::Relaxed);
+    if state == JOB_BIN {
+        BIN_NS.fetch_add(ns, Ordering::Relaxed);
+    } else if state == JOB_RENDER {
+        RENDER_NS.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+fn start_job_state(state: u32) {
+    JOB_START_TICKS.store(super::timer::raw_counter().max(1), Ordering::Release);
+    JOB_STATE.store(state, Ordering::Release);
+}
+
+fn finish_bin_phase_begin_render() {
+    stop_phase_timing(JOB_BIN);
+    JOB_START_TICKS.store(super::timer::raw_counter().max(1), Ordering::Release);
+    JOB_STATE.store(JOB_RENDER, Ordering::Release);
+}
+
+fn fail_active_job() -> bool {
+    let state = JOB_STATE.swap(JOB_IDLE, Ordering::AcqRel);
+    stop_phase_timing(state);
+    JOB_START_TICKS.store(0, Ordering::Release);
+    ACTIVE_FENCE.store(0, Ordering::Release);
+    FENCE_KIND.store(0, Ordering::Release);
+    if state != JOB_IDLE {
+        FAILED.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn complete_active_job(expected_state: u32) -> bool {
+    if JOB_STATE
+        .compare_exchange(expected_state, JOB_IDLE, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    stop_phase_timing(expected_state);
+    JOB_START_TICKS.store(0, Ordering::Release);
+    let fence = ACTIVE_FENCE.swap(0, Ordering::AcqRel);
+    FENCE_KIND.store(0, Ordering::Release);
+    if fence != 0 && fence > FENCE_DONE.load(Ordering::Acquire) {
+        FENCE_DONE.store(fence, Ordering::Release);
+    }
+    COMPLETED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn clear_overflow_publish() {
+    OVERFLOW_POOL_SIZE.store(0, Ordering::Release);
+    OVERFLOW_NEXT.store(0, Ordering::Release);
+    for i in 0..OVERFLOW_POOL_BUFFERS {
+        OVERFLOW_VAS[i].store(0, Ordering::Release);
+        OVERFLOW_SIZES[i].store(0, Ordering::Release);
+    }
+}
+
+fn publish_overflow_pool(pool: &[Bo]) {
+    for i in 0..OVERFLOW_POOL_BUFFERS {
+        let va = pool.get(i).map_or(0, |bo| bo.gpu_va);
+        let size = pool.get(i).map_or(0, |bo| bo.len as u32);
+        OVERFLOW_VAS[i].store(va, Ordering::Release);
+        OVERFLOW_SIZES[i].store(size, Ordering::Release);
+    }
+    OVERFLOW_NEXT.store(0, Ordering::Release);
+    OVERFLOW_POOL_SIZE
+        .store(pool.len().min(OVERFLOW_POOL_BUFFERS) as u32, Ordering::Release);
+}
+
+fn control_list_progress(dev: &'static PlatformV3d) -> ControlListProgress {
+    ControlListProgress {
+        ct0cs: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT0CS),
+        ct0ca: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT0CA),
+        ct0ra: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT0RA),
+        ct0ea: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT0EA),
+        ct1cs: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT1CS),
+        ct1ca: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT1CA),
+        ct1ra: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT1RA),
+        ct1ea: dev.regs.read32(V3dBlock::Core0, V3D_CLE_CT1EA),
+    }
+}
 
 fn delay_us(us: u64) {
     let freq = super::timer::raw_counter_freq();
@@ -319,35 +493,56 @@ fn service_irq(dev: &'static PlatformV3d) {
         HUB_DONE.fetch_or(hub.raw, Ordering::Release);
     }
     let kind = FENCE_KIND.load(Ordering::Acquire);
-    if (core.rcl_done && kind == 1) || (core.csd_done && kind == 2) {
-        let start = JOB_START_TICKS.swap(0, Ordering::AcqRel);
-        if start != 0 {
-            let delta = super::timer::raw_counter().wrapping_sub(start);
-            let freq = super::timer::raw_counter_freq().max(1);
-            let ns = (u128::from(delta).saturating_mul(1_000_000_000) / u128::from(freq)) as u64;
-            BUSY_NS.fetch_add(ns, Ordering::Relaxed);
-        }
-        let fence = ACTIVE_FENCE.load(Ordering::Acquire);
-        if fence != 0 && fence > FENCE_DONE.load(Ordering::Acquire) {
-            FENCE_DONE.store(fence, Ordering::Release);
-        }
+    if core.rcl_done && kind == 1 && complete_active_job(JOB_RENDER) {
+        CORE_DONE.fetch_and(!V3D_INT_FRDONE, Ordering::AcqRel);
+    }
+    if core.csd_done && kind == 2 && complete_active_job(JOB_CSD) {
+        CORE_DONE.fetch_and(!V3D_INT_CSDDONE, Ordering::AcqRel);
     }
     if core.out_of_mem {
-        let va = OVERFLOW_GPU_VA.load(Ordering::Relaxed);
-        if va != 0 {
-            let _ = v3d.supply_binner_overflow(va, OVERFLOW_SIZE as u32);
+        OVERFLOW_COUNT.fetch_add(1, Ordering::Relaxed);
+        let pool_size = OVERFLOW_POOL_SIZE.load(Ordering::Acquire);
+        let idx = OVERFLOW_NEXT.fetch_add(1, Ordering::AcqRel);
+        if pool_size == 0 || idx >= pool_size {
+            record_diag(
+                DIAG_OVERFLOW_EXHAUSTED,
+                pool_size.min(255) as u8,
+                idx,
+            );
+        } else {
+            let slot = idx as usize;
+            let va = OVERFLOW_VAS[slot].load(Ordering::Acquire);
+            let size = OVERFLOW_SIZES[slot].load(Ordering::Acquire);
+            if va == 0 || size == 0 {
+                record_diag(DIAG_OVERFLOW_EXHAUSTED, idx as u8, 0);
+            } else if v3d.supply_binner_overflow(va, size).is_err() {
+                record_diag(DIAG_OVERFLOW_SUPPLY_FAIL, idx as u8, va);
+            } else {
+                record_diag(DIAG_OVERFLOW, idx as u8, va);
+            }
         }
     }
+    let mut fault_seen = false;
     if let Some(v) = hub.mmu_violation {
         LAST_FAULT_ADDR.store(v.addr, Ordering::Release);
         LAST_FAULT_ID.store(v.id, Ordering::Release);
         FAULT_PENDING.store(true, Ordering::Release);
+        record_diag(DIAG_FAULT, v.id as u8, v.addr);
+        fault_seen = true;
     }
     if core.gmp_violation {
+        LAST_FAULT_ADDR.store(0, Ordering::Release);
+        LAST_FAULT_ID.store(u32::MAX, Ordering::Release);
         FAULT_PENDING.store(true, Ordering::Release);
+        record_diag(DIAG_FAULT_GMP, 0, 0);
+        fault_seen = true;
+    }
+    if fault_seen {
+        FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
 
+#[derive(Clone, Copy)]
 struct Bo {
     phys: u64,
     gpu_va: u32,
@@ -387,7 +582,12 @@ fn free_bo(dev: &'static PlatformV3d, bo: Bo) {
 fn wait_core(dev: &'static PlatformV3d, mask: u32, timeout_ms: u64, poll: bool) -> Result<()> {
     let freq = super::timer::raw_counter_freq().max(1);
     let start = super::timer::raw_counter();
-    let timeout = freq.saturating_mul(timeout_ms) / 1000;
+    let base_timeout = (freq.saturating_mul(timeout_ms) / 1000).max(1);
+    let mut watchdog = ProgressWatchdog::new(
+        base_timeout,
+        PROGRESS_TIMEOUT_MAX_MULTIPLIER,
+        control_list_progress(dev),
+    );
     loop {
         if poll {
             service_irq(dev);
@@ -396,6 +596,7 @@ fn wait_core(dev: &'static PlatformV3d, mask: u32, timeout_ms: u64, poll: bool) 
             let addr = LAST_FAULT_ADDR.load(Ordering::Acquire);
             let id = LAST_FAULT_ID.load(Ordering::Acquire);
             port::println!("raspi4b: v3d fault addr={addr:#x} id={id:#x}");
+            fail_active_job();
             return Err("v3d: GPU fault");
         }
         let bits = CORE_DONE.load(Ordering::Acquire);
@@ -403,19 +604,30 @@ fn wait_core(dev: &'static PlatformV3d, mask: u32, timeout_ms: u64, poll: bool) 
             CORE_DONE.fetch_and(!mask, Ordering::AcqRel);
             return Ok(());
         }
-        if super::timer::raw_counter().wrapping_sub(start) >= timeout {
-            let ct0cs = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0CS);
-            let ct0ca = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0CA);
-            let ct0ea = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0EA);
-            let ct1cs = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CS);
-            let ct1ca = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CA);
-            let ct1ea = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1EA);
+        let elapsed = super::timer::raw_counter().wrapping_sub(start);
+        if elapsed >= watchdog.deadline() {
+            let snap = control_list_progress(dev);
+            if watchdog.check(elapsed, snap) == ProgressWatchdogAction::Continue {
+                core::hint::spin_loop();
+                continue;
+            }
             let c_int = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CTL_INT_STS);
             let h_int = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_INT_STS);
             let vio = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_MMU_VIO_ADDR);
             port::println!(
-                "raspi4b: v3d timeout want={mask:#x} done={bits:#x} ct0=[{ct0cs:#x},{ct0ca:#x},{ct0ea:#x}] ct1=[{ct1cs:#x},{ct1ca:#x},{ct1ea:#x}] int=[{c_int:#x},{h_int:#x}] vio={vio:#x}"
+                "raspi4b: v3d timeout want={mask:#x} done={bits:#x} ct0=[{:#x},{:#x},{:#x},{:#x}] ct1=[{:#x},{:#x},{:#x},{:#x}] int=[{c_int:#x},{h_int:#x}] vio={vio:#x}",
+                snap.ct0cs,
+                snap.ct0ca,
+                snap.ct0ra,
+                snap.ct0ea,
+                snap.ct1cs,
+                snap.ct1ca,
+                snap.ct1ra,
+                snap.ct1ea
             );
+            TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed);
+            record_diag(DIAG_TIMEOUT, JOB_STATE.load(Ordering::Acquire) as u8, mask);
+            fail_active_job();
             return Err("v3d: GPU job timeout");
         }
         core::hint::spin_loop();
@@ -425,15 +637,33 @@ fn wait_core(dev: &'static PlatformV3d, mask: u32, timeout_ms: u64, poll: bool) 
 fn recover_after_fault(dev: &'static PlatformV3d) -> Result<()> {
     let v3d = V3d::new(&dev.regs, &dev.dma);
     v3d.disable_irqs();
-    power_up(&dev.pm, &dev.asb)?;
-    v3d.init_core();
-    v3d.configure_mmu()?;
-    v3d.enable_irqs();
-    CORE_DONE.store(0, Ordering::Release);
-    HUB_DONE.store(0, Ordering::Release);
-    FAULT_PENDING.store(false, Ordering::Release);
-    RESET_COUNT.fetch_add(1, Ordering::AcqRel);
-    Ok(())
+    let result = (|| -> Result<()> {
+        power_up(&dev.pm, &dev.asb)?;
+        v3d.init_core();
+        v3d.configure_mmu()?;
+        v3d.enable_irqs();
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            CORE_DONE.store(0, Ordering::Release);
+            HUB_DONE.store(0, Ordering::Release);
+            FAULT_PENDING.store(false, Ordering::Release);
+            ACTIVE_FENCE.store(0, Ordering::Release);
+            FENCE_KIND.store(0, Ordering::Release);
+            JOB_STATE.store(JOB_IDLE, Ordering::Release);
+            JOB_START_TICKS.store(0, Ordering::Release);
+            clear_overflow_publish();
+            let resets = RESET_COUNT.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            record_diag(DIAG_RESET, 0, resets);
+            Ok(())
+        }
+        Err(e) => {
+            FAULT_PENDING.store(true, Ordering::Release);
+            record_diag(DIAG_RECOVER_FAIL, 0, 0);
+            Err(e)
+        }
+    }
 }
 
 fn clear_rcl_selftest(dev: &'static PlatformV3d) -> Result<()> {
@@ -522,6 +752,85 @@ fn clear_rcl_selftest(dev: &'static PlatformV3d) -> Result<()> {
     result
 }
 
+fn alloc_tracked(
+    dev: &'static PlatformV3d,
+    list: &mut Vec<Bo>,
+    len: usize,
+    align: usize,
+) -> Result<Bo> {
+    let bo = alloc_bo(dev, len, align)?;
+    list.push(bo);
+    Ok(bo)
+}
+
+fn textured_selftest(dev: &'static PlatformV3d) -> Result<()> {
+    CORE_DONE.store(0, Ordering::Release);
+    HUB_DONE.store(0, Ordering::Release);
+    let mut allocated: Vec<Bo> = Vec::new();
+    let result = (|| -> Result<()> {
+        let pixel_bytes = v3d_selftest::STRIDE as usize * v3d_selftest::HEIGHT as usize;
+        let output = alloc_tracked(dev, &mut allocated, pixel_bytes, 4096)?;
+        let bcl = alloc_tracked(dev, &mut allocated, 4096, 64)?;
+        let rcl = alloc_tracked(dev, &mut allocated, 4096, 64)?;
+        let code = alloc_tracked(dev, &mut allocated, 4096, 64)?;
+        let data = alloc_tracked(dev, &mut allocated, 4096, 64)?;
+        let texture = alloc_tracked(dev, &mut allocated, 4096, 64)?;
+        let tile_alloc = alloc_tracked(dev, &mut allocated, 256 * 1024, 64)?;
+        let tile_state = alloc_tracked(dev, &mut allocated, 128 * 1024, 4096)?;
+        let program = v3d_selftest::build_program(
+            code.gpu_va,
+            data.gpu_va,
+            texture.gpu_va,
+            output.gpu_va,
+            v3d_selftest::STRIDE,
+            tile_alloc.gpu_va,
+            rcl.gpu_va,
+        )?;
+        if program.bcl.len() > bcl.len || program.rcl.bytes.len() > rcl.len {
+            return Err("v3d: selftest program exceeds control-list BO");
+        }
+        dev.dma.write_buffer(code.phys, 0, &program.code)?;
+        dev.dma.write_buffer(data.phys, 0, &program.data)?;
+        dev.dma.write_buffer(texture.phys, 0, &program.texture)?;
+        dev.dma.write_buffer(bcl.phys, 0, &program.bcl)?;
+        dev.dma.write_buffer(rcl.phys, 0, &program.rcl.bytes)?;
+        for bo in [code, data, texture, output, bcl, rcl, tile_alloc, tile_state] {
+            dev.dma.sync_for_device(bo.phys, bo.len);
+        }
+        let v3d = V3d::new(&dev.regs, &dev.dma);
+        let bcl_job = BclJob {
+            qba: bcl.gpu_va,
+            qea: bcl.gpu_va + program.bcl.len() as u32,
+            dma_phys: bcl.phys,
+            dma_len: bcl.len,
+            qma: Some(tile_alloc.gpu_va),
+            qms: tile_alloc.len as u32,
+            enable_qts: true,
+            qts: tile_state.gpu_va,
+        };
+        v3d.submit_bcl(&bcl_job)?;
+        wait_core(dev, V3D_INT_FLDONE, 1000, true)?;
+        let rcl_job = RclJob {
+            qba: rcl.gpu_va,
+            qea: rcl.gpu_va + program.rcl.rcl_end as u32,
+            dma_phys: rcl.phys,
+            dma_len: rcl.len,
+        };
+        v3d.submit_rcl(&rcl_job)?;
+        wait_core(dev, V3D_INT_FRDONE, 1000, true)?;
+        v3d.sync_output_for_cpu(output.phys, output.len);
+        let base = crate::param::KZERO + output.phys as usize;
+        // SAFETY: output is a live kernel mapping of exactly pixel_bytes bytes.
+        let pixels = unsafe { core::slice::from_raw_parts(base as *const u8, pixel_bytes) };
+        v3d_selftest::verify_output(pixels, v3d_selftest::STRIDE)?;
+        Ok(())
+    })();
+    for bo in allocated {
+        free_bo(dev, bo);
+    }
+    result
+}
+
 fn map_framebuffer(dev: &'static PlatformV3d, fb: V3dFramebuffer) -> Result<()> {
     let v3d = V3d::new(&dev.regs, &dev.dma);
     let size = fb.size as usize & !0xfff;
@@ -606,6 +915,7 @@ pub fn init(fb: Option<V3dFramebuffer>) {
     let v3d = V3d::new(&dev.regs, &dev.dma);
     if let Err(e) = v3d.init() {
         port::println!("raspi4b: v3d init failed: {e}");
+        // SAFETY: single-CPU boot before IRQ unmask; clear the probe publication.
         unsafe { *DEVICE.get() = None };
         return;
     }
@@ -616,18 +926,10 @@ pub fn init(fb: Option<V3dFramebuffer>) {
             Err(e) => port::println!("raspi4b: v3d framebuffer map failed: {e}"),
         }
     }
-    match alloc_bo(dev, OVERFLOW_SIZE, 64) {
-        Ok(bo) => {
-            OVERFLOW_GPU_VA.store(bo.gpu_va, Ordering::Release);
-            // Keep the overflow BO resident for the lifetime of the kernel.
-            core::mem::forget(bo);
-        }
-        Err(e) => port::println!("raspi4b: v3d overflow allocation failed: {e}"),
-    }
     match alloc_bo(dev, 128 * 1024, 4096) {
         Ok(bo) => {
             TILE_STATE_GPU_VA.store(bo.gpu_va, Ordering::Release);
-            core::mem::forget(bo);
+            let _ = bo;
         }
         Err(e) => port::println!("raspi4b: v3d tile state allocation failed: {e}"),
     }
@@ -641,16 +943,44 @@ pub fn init(fb: Option<V3dFramebuffer>) {
         ident.qpu_count
     );
 
-    match clear_rcl_selftest(dev) {
-        Ok(()) => port::println!("raspi4b: v3d selftest ok (rcl clear 256x128)"),
-        Err(e) => {
-            port::println!("raspi4b: v3d selftest failed: {e}");
-            if let Err(re) = recover_after_fault(dev) {
+    let mut selftest = clear_rcl_selftest(dev);
+    if let Err(e) = selftest {
+        port::println!("raspi4b: v3d selftest failed: {e}");
+        record_diag(DIAG_SELFTEST_FAIL, 0, 0);
+        match recover_after_fault(dev) {
+            Ok(()) => {
+                RECOVERIES.fetch_add(1, Ordering::Relaxed);
+                port::println!(
+                    "raspi4b: v3d reset recovery complete (resets={})",
+                    RESET_COUNT.load(Ordering::Acquire)
+                );
+                selftest = clear_rcl_selftest(dev);
+                if let Err(e2) = selftest {
+                    port::println!("raspi4b: v3d selftest failed after recovery: {e2}");
+                    record_diag(DIAG_SELFTEST_FAIL, 1, 0);
+                }
+            }
+            Err(re) => {
+                RECOVER_FAILED.fetch_add(1, Ordering::Relaxed);
                 port::println!("raspi4b: v3d reset recovery failed: {re}");
-            } else {
-                port::println!("raspi4b: v3d reset recovery complete (resets={})", RESET_COUNT.load(Ordering::Acquire));
+                print_diag_ring();
+                // SAFETY: single-CPU boot before IRQ unmask; clear the probe
+                // publication so ready() is false and the native backend stays absent.
+                unsafe { *DEVICE.get() = None };
+                return;
             }
         }
+    }
+    if let Err(e) = selftest {
+        // SAFETY: see above; do not publish V3D after an unrecovered selftest failure.
+        unsafe { *DEVICE.get() = None };
+        port::println!("raspi4b: v3d selftest unrecovered ({e}); native backend disabled");
+        return;
+    }
+    if RESET_COUNT.load(Ordering::Acquire) != 0 {
+        port::println!("raspi4b: v3d selftest ok after reset (rcl clear 256x128)");
+    } else {
+        port::println!("raspi4b: v3d selftest ok (rcl clear 256x128)");
     }
     if let Err(e) = port::devgpu::publish_native_v3d(Box::new(PlatformNative::new(dev))) {
         port::println!("raspi4b: v3d native #G publish failed: {e}");
@@ -678,6 +1008,7 @@ struct PlatformNative {
     bos: Vec<NativeBo>,
     next_slot: u32,
     next_fence: u64,
+    overflow: Vec<Bo>,
 }
 
 fn make_bo_segment(phys: u64, frames: usize) -> Option<SharedId> {
@@ -708,7 +1039,13 @@ fn free_bo_frames(phys: u64, frames: usize, segment: Option<SharedId>) {
 
 impl PlatformNative {
     fn new(dev: &'static PlatformV3d) -> Self {
-        Self { dev, bos: Vec::new(), next_slot: 1, next_fence: 1 }
+        Self {
+            dev,
+            bos: Vec::new(),
+            next_slot: 1,
+            next_fence: 1,
+            overflow: Vec::new(),
+        }
     }
 
     fn find(&self, slot: u32) -> Result<NativeBo> {
@@ -728,6 +1065,21 @@ impl PlatformNative {
         }
     }
 
+    fn sync_for_submit(&self, submit: &NativeV3dSubmit) -> Result<()> {
+        if submit.write_list {
+            for &slot in &submit.write_bos {
+                let bo = self.find(slot)?;
+                crate::cache::clean_invalidate_range(
+                    crate::param::KZERO + bo.phys as usize,
+                    bo.len as usize,
+                );
+            }
+        } else {
+            self.sync_all();
+        }
+        Ok(())
+    }
+
     fn invalidate_all(&self) {
         for bo in &self.bos {
             crate::cache::invalidate_range(
@@ -737,12 +1089,67 @@ impl PlatformNative {
         }
     }
 
+    fn release_overflow(&mut self) {
+        clear_overflow_publish();
+        for bo in self.overflow.drain(..) {
+            free_bo(self.dev, bo);
+        }
+    }
+
+    fn alloc_overflow_pool(&self) -> Result<Vec<Bo>> {
+        let first = alloc_bo(self.dev, OVERFLOW_SIZE, 64)?;
+        self.dev.dma.sync_for_device(first.phys, first.len);
+        let mut pool = Vec::with_capacity(OVERFLOW_POOL_BUFFERS);
+        pool.push(first);
+        if OVERFLOW_POOL_BUFFERS > 1 {
+            match alloc_bo(self.dev, OVERFLOW_SIZE, 64) {
+                Ok(second) => {
+                    self.dev.dma.sync_for_device(second.phys, second.len);
+                    pool.push(second);
+                }
+                Err(_) => {
+                    record_diag(DIAG_OVERFLOW_ALLOC_FAIL, 1, OVERFLOW_SIZE as u32);
+                }
+            }
+        }
+        Ok(pool)
+    }
+
+    fn ensure_idle_for_new_job(&mut self) -> Result<()> {
+        if JOB_STATE.load(Ordering::Acquire) != JOB_IDLE
+            || ACTIVE_FENCE.load(Ordering::Acquire) != 0
+        {
+            return Err("v3d: GPU job already active");
+        }
+        if FAULT_PENDING.load(Ordering::Acquire) {
+            return Err("v3d: GPU fault pending");
+        }
+        if !self.overflow.is_empty() {
+            self.release_overflow();
+        }
+        Ok(())
+    }
+
     fn recover(&mut self) -> Result<()> {
+        fail_active_job();
         ACTIVE_FENCE.store(0, Ordering::Release);
         FENCE_KIND.store(0, Ordering::Release);
         JOB_START_TICKS.store(0, Ordering::Release);
+        clear_overflow_publish();
         let _ = super::mailbox::set_virtual_offset(0, 0);
-        recover_after_fault(self.dev)
+        match recover_after_fault(self.dev) {
+            Ok(()) => {
+                self.release_overflow();
+                RECOVERIES.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                RECOVER_FAILED.fetch_add(1, Ordering::Relaxed);
+                port::println!("raspi4b: v3d reset recovery failed: {e}");
+                print_diag_ring();
+                Err(e)
+            }
+        }
     }
 
     fn launch_fence(&mut self, kind: u32) -> u64 {
@@ -876,41 +1283,101 @@ impl NativeV3dBackend for PlatformNative {
     }
 
     fn submit(&mut self, submit: &NativeV3dSubmit) -> Result<u64> {
-        let rcl = self.find(submit.rcl.0)?;
+        ATTEMPTED.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = self.ensure_idle_for_new_job() {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        let rcl = match self.find(submit.rcl.0) {
+            Ok(bo) => bo,
+            Err(e) => {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
         if submit.rcl.1 == 0 || submit.rcl.1 as usize > rcl.len as usize {
+            FAILED.fetch_add(1, Ordering::Relaxed);
             return Err("v3d: invalid RCL range");
         }
-        self.sync_all();
-        self.dev.regs.write32(
+        let rcl_qea = match rcl.gpu_va.checked_add(submit.rcl.1) {
+            Some(v) => v,
+            None => {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return Err("v3d: RCL address overflow");
+            }
+        };
+        let bcl_data = match submit.bcl {
+            Some((bcl_slot, bcl_end)) => {
+                let bcl = match self.find(bcl_slot) {
+                    Ok(bo) => bo,
+                    Err(e) => {
+                        FAILED.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                if bcl_end == 0 || bcl_end as usize > bcl.len as usize {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    return Err("v3d: invalid BCL range");
+                }
+                let tile_alloc = match self
+                    .bos
+                    .iter()
+                    .find(|bo| bo.gpu_va == submit.tile_alloc_gpu_va)
+                    .copied()
+                {
+                    Some(bo) => bo,
+                    None => {
+                        FAILED.fetch_add(1, Ordering::Relaxed);
+                        return Err("v3d: unknown tile allocation pool");
+                    }
+                };
+                if submit.tile_alloc_size == 0 || submit.tile_alloc_size > tile_alloc.len {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    return Err("v3d: invalid tile allocation size");
+                }
+                let qba = bcl.gpu_va;
+                let qea = match qba.checked_add(bcl_end) {
+                    Some(v) => v,
+                    None => {
+                        FAILED.fetch_add(1, Ordering::Relaxed);
+                        return Err("v3d: BCL address overflow");
+                    }
+                };
+                Some((bcl, qba, qea))
+            }
+            None => None,
+        };
+        if let Err(e) = self.sync_for_submit(submit) {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        if bcl_data.is_some() {
+            match self.alloc_overflow_pool() {
+                Ok(pool) => {
+                    publish_overflow_pool(&pool);
+                    self.overflow = pool;
+                }
+                Err(e) => {
+                    record_diag(DIAG_OVERFLOW_ALLOC_FAIL, 0, OVERFLOW_SIZE as u32);
+                    if !OVERFLOW_ALLOC_FAIL_LOGGED.swap(true, Ordering::AcqRel) {
+                        port::println!("raspi4b: v3d per-job overflow allocation failed: {e}");
+                    }
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        let dev = self.dev;
+        let v3d = V3d::new(&dev.regs, &dev.dma);
+        dev.regs.write32(
             V3dBlock::Core0,
             V3D_CTL_L2TCACTL,
             V3D_L2TCACTL_L2TFLS | (V3D_L2TCACTL_FLM_FLUSH << V3D_L2TCACTL_FLM_SHIFT),
         );
-        JOB_START_TICKS.store(super::timer::raw_counter().max(1), Ordering::Release);
-        JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
-        let v3d = V3d::new(&self.dev.regs, &self.dev.dma);
-        if let Some((bcl_slot, bcl_end)) = submit.bcl {
-            let bcl = self.find(bcl_slot)?;
-            if bcl_end == 0 || bcl_end as usize > bcl.len as usize {
-                return Err("v3d: invalid BCL range");
-            }
-            let Some(tile_alloc) = self
-                .bos
-                .iter()
-                .find(|bo| bo.gpu_va == submit.tile_alloc_gpu_va)
-                .copied()
-            else {
-                return Err("v3d: unknown tile allocation pool");
-            };
-            if submit.tile_alloc_size == 0
-                || submit.tile_alloc_size > tile_alloc.len
-            {
-                return Err("v3d: invalid tile allocation size");
-            }
-            let qba = bcl.gpu_va;
-            let qea = qba.checked_add(bcl_end).ok_or("v3d: BCL address overflow")?;
+        if let Some((bcl, qba, qea)) = bcl_data {
+            start_job_state(JOB_BIN);
             let qts = TILE_STATE_GPU_VA.load(Ordering::Acquire);
-            v3d.submit_bcl(&BclJob {
+            let job = BclJob {
                 qba,
                 qea,
                 dma_phys: bcl.phys,
@@ -919,16 +1386,22 @@ impl NativeV3dBackend for PlatformNative {
                 qms: submit.tile_alloc_size,
                 enable_qts: qts != 0,
                 qts,
-            })?;
-            if let Err(e) = wait_core(self.dev, V3D_INT_FLDONE, 2000, true) {
-                let _ = self.recover();
+            };
+            if let Err(e) = v3d.submit_bcl(&job) {
+                fail_active_job();
+                self.release_overflow();
                 return Err(e);
             }
+            if let Err(e) = wait_core(dev, V3D_INT_FLDONE, 2000, true) {
+                fail_active_job();
+                self.recover()?;
+                return Err(e);
+            }
+            clear_overflow_publish();
+            finish_bin_phase_begin_render();
+        } else {
+            start_job_state(JOB_RENDER);
         }
-        let rcl_qea = rcl
-            .gpu_va
-            .checked_add(submit.rcl.1)
-            .ok_or("v3d: RCL address overflow")?;
         let fence = self.launch_fence(1);
         let res = v3d.submit_rcl(&RclJob {
             qba: rcl.gpu_va,
@@ -937,14 +1410,19 @@ impl NativeV3dBackend for PlatformNative {
             dma_len: rcl.len as usize,
         });
         if let Err(e) = res {
-            ACTIVE_FENCE.store(0, Ordering::Release);
-            FENCE_KIND.store(0, Ordering::Release);
+            fail_active_job();
+            self.release_overflow();
             return Err(e);
         }
         Ok(fence)
     }
 
     fn submit_csd(&mut self, cfgs: [u32; 7]) -> Result<u64> {
+        ATTEMPTED.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = self.ensure_idle_for_new_job() {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
         self.sync_all();
         let job = CsdJob {
             wg_x: (cfgs[0] >> 16) as u16,
@@ -961,14 +1439,12 @@ impl NativeV3dBackend for PlatformNative {
             shader_dma: None,
             uniform_dma: None,
         };
-        let v3d = V3d::new(&self.dev.regs, &self.dev.dma);
-        JOB_START_TICKS.store(super::timer::raw_counter().max(1), Ordering::Release);
-        JOBS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+        let dev = self.dev;
+        let v3d = V3d::new(&dev.regs, &dev.dma);
+        start_job_state(JOB_CSD);
         let fence = self.launch_fence(2);
         if let Err(e) = v3d.submit_csd(&job) {
-            ACTIVE_FENCE.store(0, Ordering::Release);
-            FENCE_KIND.store(0, Ordering::Release);
-            JOB_START_TICKS.store(0, Ordering::Release);
+            fail_active_job();
             return Err(e);
         }
         Ok(fence)
@@ -982,14 +1458,21 @@ impl NativeV3dBackend for PlatformNative {
         if fence == 0 {
             return Ok(());
         }
+        let dev = self.dev;
         let freq = super::timer::raw_counter_freq().max(1);
         let start = super::timer::raw_counter();
-        let timeout = freq.saturating_mul(2);
+        let base_timeout = freq.saturating_mul(2).max(1);
+        let mut watchdog = ProgressWatchdog::new(
+            base_timeout,
+            PROGRESS_TIMEOUT_MAX_MULTIPLIER,
+            control_list_progress(dev),
+        );
         loop {
-            service_irq(self.dev);
+            service_irq(dev);
             if FENCE_DONE.load(Ordering::Acquire) >= fence {
                 ACTIVE_FENCE.store(0, Ordering::Release);
                 FENCE_KIND.store(0, Ordering::Release);
+                self.release_overflow();
                 self.invalidate_all();
                 return Ok(());
             }
@@ -997,22 +1480,38 @@ impl NativeV3dBackend for PlatformNative {
                 let addr = LAST_FAULT_ADDR.load(Ordering::Acquire);
                 let id = LAST_FAULT_ID.load(Ordering::Acquire);
                 port::println!("raspi4b: v3d fence fault addr={addr:#x} id={id:#x}");
-                let _ = self.recover();
-                return Err("v3d: GPU fault");
+                return match self.recover() {
+                    Ok(()) => Err("v3d: GPU fault"),
+                    Err(e) => Err(e),
+                };
             }
-            if super::timer::raw_counter().wrapping_sub(start) >= timeout {
-                let ct0cs = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0CS);
-                let ct1cs = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CS);
-                let ct1ca = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CA);
-                let ct1ea = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1EA);
-                let c_int = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CTL_INT_STS);
-                let h_int = self.dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_INT_STS);
-                let vio = self.dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_MMU_VIO_ADDR);
+            let elapsed = super::timer::raw_counter().wrapping_sub(start);
+            if elapsed >= watchdog.deadline() {
+                let snap = control_list_progress(dev);
+                if watchdog.check(elapsed, snap) == ProgressWatchdogAction::Continue {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let c_int = dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CTL_INT_STS);
+                let h_int = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_INT_STS);
+                let vio = dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_MMU_VIO_ADDR);
                 port::println!(
-                    "raspi4b: v3d fence timeout fence={fence} ct0cs={ct0cs:#x} ct1=[{ct1cs:#x},{ct1ca:#x},{ct1ea:#x}] int=[{c_int:#x},{h_int:#x}] vio={vio:#x}"
+                    "raspi4b: v3d fence timeout fence={fence} ct0=[{:#x},{:#x},{:#x},{:#x}] ct1=[{:#x},{:#x},{:#x},{:#x}] int=[{c_int:#x},{h_int:#x}] vio={vio:#x}",
+                    snap.ct0cs,
+                    snap.ct0ca,
+                    snap.ct0ra,
+                    snap.ct0ea,
+                    snap.ct1cs,
+                    snap.ct1ca,
+                    snap.ct1ra,
+                    snap.ct1ea
                 );
-                let _ = self.recover();
-                return Err("v3d: GPU job timeout");
+                TIMEOUT_COUNT.fetch_add(1, Ordering::Relaxed);
+                record_diag(DIAG_TIMEOUT, JOB_STATE.load(Ordering::Acquire) as u8, fence as u32);
+                return match self.recover() {
+                    Ok(()) => Err("v3d: GPU job timeout"),
+                    Err(e) => Err(e),
+                };
             }
             core::hint::spin_loop();
         }
@@ -1034,19 +1533,56 @@ impl NativeV3dBackend for PlatformNative {
         self.recover()
     }
 
-    fn stats(&mut self) -> NativeV3dStats {
-        let mut busy_ns = BUSY_NS.load(Ordering::Relaxed);
-        let inflight = JOB_START_TICKS.load(Ordering::Acquire);
-        if inflight != 0 {
-            let delta = super::timer::raw_counter().wrapping_sub(inflight);
-            let freq = super::timer::raw_counter_freq().max(1);
-            let live = (u128::from(delta).saturating_mul(1_000_000_000) / u128::from(freq)) as u64;
-            busy_ns = busy_ns.saturating_add(live);
+    fn selftest(&mut self) -> Result<()> {
+        if JOB_STATE.load(Ordering::Acquire) != JOB_IDLE || ACTIVE_FENCE.load(Ordering::Acquire) != 0
+        {
+            return Err("v3d: device busy");
         }
+        if FAULT_PENDING.load(Ordering::Acquire) {
+            return Err("v3d: GPU fault pending");
+        }
+        if !self.overflow.is_empty() {
+            self.release_overflow();
+        }
+        if let Err(e) = textured_selftest(self.dev) {
+            record_diag(DIAG_SELFTEST_FAIL, 2, 0);
+            port::println!("raspi4b: v3d textured selftest failed: {e}");
+            return match self.recover() {
+                Ok(()) => Err(e),
+                Err(re) => Err(re),
+            };
+        }
+        Ok(())
+    }
+
+    fn stats(&mut self) -> NativeV3dStats {
+        let state = JOB_STATE.load(Ordering::Acquire);
+        let inflight = JOB_START_TICKS.load(Ordering::Acquire);
+        let live = if state != JOB_IDLE && inflight != 0 {
+            elapsed_ns_since(inflight)
+        } else {
+            0
+        };
+        let busy_ns = BUSY_NS.load(Ordering::Relaxed).saturating_add(live);
+        let bin_ns = BIN_NS
+            .load(Ordering::Relaxed)
+            .saturating_add(if state == JOB_BIN { live } else { 0 });
+        let render_ns = RENDER_NS
+            .load(Ordering::Relaxed)
+            .saturating_add(if state == JOB_RENDER { live } else { 0 });
         NativeV3dStats {
-            jobs: JOBS_SUBMITTED.load(Ordering::Relaxed),
+            attempted: ATTEMPTED.load(Ordering::Relaxed),
+            completed: COMPLETED.load(Ordering::Relaxed),
+            failed: FAILED.load(Ordering::Relaxed),
             busy_ns,
+            bin_ns,
+            render_ns,
             resets: RESET_COUNT.load(Ordering::Acquire),
+            overflows: OVERFLOW_COUNT.load(Ordering::Relaxed),
+            faults: FAULT_COUNT.load(Ordering::Relaxed),
+            timeouts: TIMEOUT_COUNT.load(Ordering::Relaxed),
+            recoveries: RECOVERIES.load(Ordering::Relaxed),
+            recover_failed: RECOVER_FAILED.load(Ordering::Relaxed),
         }
     }
 }
