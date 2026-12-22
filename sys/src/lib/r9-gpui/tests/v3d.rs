@@ -33,6 +33,8 @@ struct MockState {
     reset_calls: u32,
     stats_calls: u32,
     selftest_calls: u32,
+    record_writes: bool,
+    writes: Vec<(u32, u32, Vec<u8>)>,
     stats: V3dStats,
 }
 
@@ -88,6 +90,10 @@ impl V3dDevice for MockDevice {
 
     fn write_bo(&mut self, bo: &V3dBo, offset: u32, data: &[u8]) -> Result<(), PresenterError> {
         let mut state = self.state.borrow_mut();
+        let record = state.record_writes;
+        if record {
+            state.writes.push((bo.id, offset, data.to_vec()));
+        }
         let mem = state
             .mem
             .get_mut(&bo.id)
@@ -1202,4 +1208,211 @@ fn v3d_window_falls_back_to_software_when_device_submit_fails() {
     let again = window.draw(&scene).expect("sticky software");
     assert!(again.software);
     assert_eq!(window.render_path(), WindowRenderPath::SoftwareFallback);
+}
+
+
+fn test_uif_pixel_offset(cpp: u32, image_h: u32, x: u32, y: u32) -> u32 {
+    let (utile_w, utile_h) = match cpp {
+        1 | 2 => (8, 8),
+        4 | 8 => (4, 4),
+        _ => (2, 2),
+    };
+    let mb_w = utile_w * 2;
+    let mb_h = utile_h * 2;
+    let mb_x = x / mb_w;
+    let mb_y = y / mb_h;
+    let px = x % mb_w;
+    let py = y % mb_h;
+    let mb_h_count = image_h.div_ceil(mb_h);
+    let mb_id = (mb_x / 4) * ((mb_h_count - 1) * 4) + mb_x + mb_y * 4;
+    let mb_base = mb_id * 256;
+    let top = py < utile_h;
+    let left = px < utile_w;
+    let tile_off = if !top { 128 } else { 0 } + if !left { 64 } else { 0 };
+    let ux = px & (utile_w - 1);
+    let uy = py & (utile_h - 1);
+    let utile_off = ux * cpp + uy * utile_w * cpp;
+    mb_base + tile_off + utile_off
+}
+
+fn atlas_bo_id(state: &MockState, size: u32) -> u32 {
+    state
+        .sizes
+        .iter()
+        .find_map(|(&id, &sz)| (sz == size).then_some(id))
+        .expect("atlas BO allocated")
+}
+
+fn apply_writes(size: usize, writes: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut image = vec![0u8; size];
+    for (_, offset, data) in writes {
+        let start = *offset as usize;
+        assert!(start + data.len() <= image.len(), "write out of BO range");
+        image[start..start + data.len()].copy_from_slice(data);
+    }
+    image
+}
+
+#[test]
+fn v3d_atlas_upload_batches_writes_and_matches_pixel_reference() {
+    let (device, state) = MockDevice::new();
+    let mut presenter = V3dPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    let mono_pixels: Vec<u8> = (0..(8 * 16)).map(|i| (i * 13 + 7) as u8).collect();
+    let mono = presenter
+        .atlas_mut()
+        .insert(GlyphKey::new(1, 65, 16, AtlasKind::Monochrome), 8, 16, &mono_pixels)
+        .expect("mono glyph");
+    state.borrow_mut().record_writes = true;
+    let mut mono_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    mono_scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(10, 10, 18, 26),
+        mono,
+        Color::WHITE,
+    )));
+    presenter.render(&mono_scene).expect("mono frame");
+    let mono_id = atlas_bo_id(&state.borrow(), 1024 * 1024);
+    {
+        let st = state.borrow();
+        let writes: Vec<_> =
+            st.writes.iter().filter(|(id, _, _)| *id == mono_id).cloned().collect();
+        assert!(!writes.is_empty());
+        assert!(
+            writes.len() * 8 <= mono_pixels.len(),
+            "8x16 mono glyph upload should be >=8x fewer writes: {} writes for {} pixels",
+            writes.len(),
+            mono_pixels.len()
+        );
+        assert!(
+            writes.iter().map(|w| w.2.len()).sum::<usize>() >= mono_pixels.len(),
+            "batched write bytes cover every source pixel"
+        );
+        let image = apply_writes(1024 * 1024, &writes);
+        for y in 0..16u32 {
+            for x in 0..8u32 {
+                let off = test_uif_pixel_offset(1, 1024, mono.rect.x + x, mono.rect.y + y);
+                let src = (y * 8 + x) as usize;
+                assert_eq!(
+                    &image[off as usize..off as usize + 1],
+                    &mono_pixels[src..src + 1],
+                    "mono pixel ({x},{y}) matches per-pixel UIF reference"
+                );
+            }
+        }
+    }
+
+    let poly_w = 64u32;
+    let poly_h = 32u32;
+    let poly_pixels: Vec<u8> = (0..(poly_w * poly_h * 4))
+        .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+        .collect();
+    let poly = presenter
+        .atlas_mut()
+        .insert(
+            GlyphKey::new(2, 66, 16, AtlasKind::Polychrome),
+            poly_w,
+            poly_h,
+            &poly_pixels,
+        )
+        .expect("poly tile");
+    state.borrow_mut().writes.clear();
+    let mut poly_scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    poly_scene.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+        Rectangle::from_coords(20, 20, 84, 52),
+        poly,
+    )));
+    presenter.render(&poly_scene).expect("poly frame");
+    let poly_id = atlas_bo_id(&state.borrow(), 4 * 1024 * 1024);
+    let st = state.borrow();
+    let writes: Vec<_> =
+        st.writes.iter().filter(|(id, _, _)| *id == poly_id).cloned().collect();
+    assert!(
+        writes.len() * 8 <= (poly_w * poly_h) as usize,
+        "64x32 poly upload should be >=8x fewer writes: {} writes for {} pixels",
+        writes.len(),
+        poly_w * poly_h
+    );
+    assert!(
+        writes.iter().map(|w| w.2.len()).sum::<usize>() >= (poly_w * poly_h * 4) as usize
+    );
+    let image = apply_writes(4 * 1024 * 1024, &writes);
+    for y in 0..poly_h {
+        for x in 0..poly_w {
+            let off = test_uif_pixel_offset(4, 1024, poly.rect.x + x, poly.rect.y + y);
+            let src = ((y * poly_w + x) * 4) as usize;
+            assert_eq!(
+                &image[off as usize..off as usize + 4],
+                &poly_pixels[src..src + 4],
+                "poly pixel ({x},{y}) matches per-pixel UIF reference"
+            );
+        }
+    }
+    let stats = presenter.stats();
+    assert!(stats.atlas_write_calls > 0);
+    assert_eq!(stats.atlas_bytes, mono_pixels.len() as u64 + (poly_w * poly_h * 4) as u64);
+}
+
+#[test]
+#[ignore]
+fn bench_v3d_atlas_upload_batching() {
+    use std::time::Instant;
+    let rect_w = 64u32;
+    let rect_h = 32u32;
+    let pixels: Vec<u8> = (0..(rect_w * rect_h * 4)).map(|i| (i * 7) as u8).collect();
+    let iterations = 32u32;
+
+    // Baseline: one write_bo per pixel (the pre-batching implementation).
+    let (mut dev, _state) = MockDevice::new();
+    let bo = dev.alloc_bo(4 * 1024 * 1024, 64).expect("bo");
+    let start = Instant::now();
+    for _ in 0..iterations {
+        for y in 0..rect_h {
+            for x in 0..rect_w {
+                let off = test_uif_pixel_offset(4, 1024, 12 + x, 7 + y);
+                let src = ((y * rect_w + x) * 4) as usize;
+                dev.write_bo(&bo, off, &pixels[src..src + 4]).expect("pixel write");
+            }
+        }
+    }
+    let baseline = start.elapsed();
+    let baseline_calls = u64::from(iterations) * u64::from(rect_w * rect_h);
+
+    // Batched path through the real presenter atlas upload (render only;
+    // presenter construction happens before the timed region).
+    let (device, state) = MockDevice::new();
+    let mut presenter = V3dPresenter::new(Box::new(device), 1280, 720).expect("presenter");
+    let mut first_tile = None;
+    for i in 0..iterations {
+        let tile = presenter
+            .atlas_mut()
+            .insert(
+                GlyphKey::new(1, i + 1, 16, AtlasKind::Polychrome),
+                rect_w,
+                rect_h,
+                &pixels,
+            )
+            .expect("tile");
+        if first_tile.is_none() {
+            first_tile = Some(tile);
+        }
+    }
+    state.borrow_mut().record_writes = true;
+    let mut scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
+    scene.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(
+        Rectangle::from_coords(0, 0, rect_w as i32, rect_h as i32),
+        first_tile.expect("tile"),
+    )));
+    let start = Instant::now();
+    presenter.render(&scene).expect("frame");
+    let batched = start.elapsed();
+    let st = state.borrow();
+    let poly_id = atlas_bo_id(&st, 4 * 1024 * 1024);
+    let batched_calls: u64 =
+        st.writes.iter().filter(|(id, _, _)| *id == poly_id).count() as u64;
+    eprintln!(
+        "atlas upload bench 64x32 RGBA x{iterations}: baseline {baseline_calls} write_bo calls {:?} vs batched {batched_calls} calls {:?} ({:.1}x fewer calls)",
+        baseline,
+        batched,
+        baseline_calls as f64 / batched_calls.max(1) as f64
+    );
+    assert!(batched_calls * 8 <= baseline_calls);
 }

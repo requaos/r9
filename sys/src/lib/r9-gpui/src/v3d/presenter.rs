@@ -94,6 +94,7 @@ pub struct V3dPresenterStats {
     pub fences_waited: u64,
     pub atlas_uploads: u64,
     pub atlas_bytes: u64,
+    pub atlas_write_calls: u64,
     pub atlas_bo_allocations: u64,
     pub bo_allocations: u64,
     pub bo_frees: u64,
@@ -116,6 +117,7 @@ impl V3dPresenterStats {
         self.fences_waited += other.fences_waited;
         self.atlas_uploads += other.atlas_uploads;
         self.atlas_bytes += other.atlas_bytes;
+        self.atlas_write_calls += other.atlas_write_calls;
         self.atlas_bo_allocations += other.atlas_bo_allocations;
         self.bo_allocations += other.bo_allocations;
         self.bo_frees += other.bo_frees;
@@ -909,29 +911,26 @@ impl V3dPresenter {
         if upload.bytes.len() != expected {
             return Err(frame_error("v3d: atlas upload size mismatch"));
         }
-        let mut wrote = false;
-        let mut bytes_written = 0u64;
-        {
+        let (runs, source_bytes) = {
             let mut device = self.device.borrow_mut();
-            for y in 0..rect.height {
-                for x in 0..rect.width {
-                    let px = rect.x + x;
-                    let py = rect.y + y;
-                    if px >= ATLAS_DIM || py >= ATLAS_DIM {
-                        continue;
-                    }
-                    let off = uif_pixel_offset(bpp as u32, ATLAS_DIM, px, py);
-                    if off + bpp as u32 > bo.size {
-                        continue;
-                    }
-                    let src = ((y * rect.width + x) as usize) * bpp;
-                    device.write_bo(&bo, off, &upload.bytes[src..src + bpp])?;
-                    wrote = true;
-                    bytes_written += bpp as u64;
-                }
+            let (runs, source_bytes) = uif_upload_runs(
+                &upload.bytes,
+                rect,
+                bpp as u32,
+                ATLAS_DIM,
+                bo.size,
+                |offset, buf| device.read_bo(&bo, offset, buf),
+            )?;
+            let mut calls = 0u64;
+            for run in &runs {
+                device.write_bo(&bo, run.offset, &run.bytes)?;
+                calls += 1;
             }
-        }
-        self.stats.atlas_bytes += bytes_written;
+            self.stats.atlas_write_calls += calls;
+            (runs, source_bytes)
+        };
+        let wrote = !runs.is_empty();
+        self.stats.atlas_bytes += source_bytes;
         Ok(wrote)
     }
 
@@ -1265,6 +1264,233 @@ impl ScenePresenter for V3dPresenter {
     }
 }
 
+
+struct AtlasWriteRun {
+    offset: u32,
+    bytes: Vec<u8>,
+}
+
+/// Group an atlas update into contiguous destination writes in UIF layout.
+///
+/// `bytes` is the source rectangle in row-major order. Adjacent pixels inside
+/// each utile tile are contiguous in UIF memory, and the four utiles of an
+/// 8x8 (RGBA) or 16x16 (R8) microtile block form one 256-byte region. We build
+/// those regions from the covered pixels, coalesce touching regions in
+/// destination order, and clip the result to `image_dim` and `bo_size`.
+fn uif_upload_runs<F>(
+    bytes: &[u8],
+    rect: AtlasRect,
+    bpp: u32,
+    image_dim: u32,
+    bo_size: u32,
+    mut read_existing: F,
+) -> Result<(Vec<AtlasWriteRun>, u64), PresenterError>
+where
+    F: FnMut(u32, &mut [u8]) -> Result<(), PresenterError>,
+{
+    let bpp_usize = bpp as usize;
+    if bpp == 0 || rect.width == 0 || rect.height == 0 || image_dim == 0 || bo_size == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let expected = rect.width as usize * rect.height as usize * bpp_usize;
+    if bytes.len() < expected {
+        return Ok((Vec::new(), 0));
+    }
+    let x0 = rect.x.min(image_dim);
+    let y0 = rect.y.min(image_dim);
+    let x1 = rect.x.saturating_add(rect.width).min(image_dim);
+    let y1 = rect.y.saturating_add(rect.height).min(image_dim);
+    if x0 >= x1 || y0 >= y1 {
+        return Ok((Vec::new(), 0));
+    }
+    let (utile_w, utile_h) = match bpp {
+        1 | 2 => (8u32, 8u32),
+        4 | 8 => (4u32, 4u32),
+        _ => (2u32, 2u32),
+    };
+    let mb_w = utile_w * 2;
+    let mb_h = utile_h * 2;
+    let mb_h_count = align_up(image_dim, mb_h) / mb_h;
+    let mut raw: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut source_bytes = 0u64;
+    let mb_y0 = y0 / mb_h;
+    let mb_y1 = (y1 - 1) / mb_h;
+    let mb_x0 = x0 / mb_w;
+    let mb_x1 = (x1 - 1) / mb_w;
+    for mb_y in mb_y0..=mb_y1 {
+        let mpy0 = mb_y * mb_h;
+        let ry0 = y0.max(mpy0);
+        let ry1 = y1.min(mpy0 + mb_h);
+        for mb_x in mb_x0..=mb_x1 {
+            let mpx0 = mb_x * mb_w;
+            let rx0 = x0.max(mpx0);
+            let rx1 = x1.min(mpx0 + mb_w);
+            if rx0 >= rx1 || ry0 >= ry1 {
+                continue;
+            }
+            let mb_id = (mb_x / 4)
+                .wrapping_mul((mb_h_count.saturating_sub(1)) * 4)
+                .wrapping_add(mb_x)
+                .wrapping_add(mb_y * 4);
+            let Some(mb_base_u64) = u64::from(mb_id).checked_mul(256) else { continue };
+            if mb_base_u64 >= u64::from(bo_size) {
+                continue;
+            }
+            let mb_base = mb_base_u64 as u32;
+            let valid_mb_len = (u64::from(bo_size) - mb_base_u64).min(256) as usize;
+            let mut local = [0u8; 256];
+            let mut covered = [false; 256];
+            for py in ry0..ry1 {
+                for px in rx0..rx1 {
+                    let px_in = px - mpx0;
+                    let py_in = py - mpy0;
+                    let top = py_in < utile_h;
+                    let left = px_in < utile_w;
+                    let tile_off = if top { 0 } else { 128 } + if left { 0 } else { 64 };
+                    let ux = px_in & (utile_w - 1);
+                    let uy = py_in & (utile_h - 1);
+                    let off = (tile_off + ux * bpp + uy * utile_w * bpp) as usize;
+                    let src = (((py - rect.y) * rect.width + (px - rect.x)) as usize) * bpp_usize;
+                    if off + bpp_usize <= valid_mb_len && src + bpp_usize <= bytes.len() {
+                        local[off..off + bpp_usize].copy_from_slice(&bytes[src..src + bpp_usize]);
+                        covered[off..off + bpp_usize].fill(true);
+                        source_bytes += bpp as u64;
+                    }
+                }
+            }
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0usize;
+            while i < valid_mb_len {
+                if !covered[i] {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < valid_mb_len && covered[i] {
+                    i += 1;
+                }
+                runs.push((start, i));
+            }
+            if runs.is_empty() {
+                continue;
+            }
+            if runs.len() == 1 {
+                let (start, end) = runs[0];
+                let Some(off) = mb_base.checked_add(start as u32) else { continue };
+                raw.push((off, local[start..end].to_vec()));
+            } else {
+                // Partial microtile coverage: read the existing bytes so the
+                // surrounding atlas pixels are preserved, patch the covered
+                // pixels, and write the whole contiguous block once.
+                let mut block = vec![0u8; valid_mb_len];
+                read_existing(mb_base, &mut block)?;
+                for (start, end) in runs {
+                    block[start..end].copy_from_slice(&local[start..end]);
+                }
+                raw.push((mb_base, block));
+            }
+        }
+    }
+    raw.sort_by_key(|(off, _)| *off);
+    let mut runs: Vec<AtlasWriteRun> = Vec::new();
+    for (off, seg) in raw {
+        if off >= bo_size || seg.is_empty() {
+            continue;
+        }
+        let max_len = (bo_size - off) as usize;
+        let seg = if seg.len() > max_len { &seg[..max_len] } else { &seg[..] };
+        if let Some(last) = runs.last_mut()
+            && u64::from(last.offset) + last.bytes.len() as u64 == u64::from(off)
+        {
+            last.bytes.extend_from_slice(seg);
+            continue;
+        }
+        runs.push(AtlasWriteRun { offset: off, bytes: seg.to_vec() });
+    }
+    Ok((runs, source_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runs_no_read(
+        bytes: &[u8],
+        rect: AtlasRect,
+        bpp: u32,
+        image_dim: u32,
+        bo_size: u32,
+    ) -> (Vec<AtlasWriteRun>, u64) {
+        uif_upload_runs(bytes, rect, bpp, image_dim, bo_size, |_, _| Ok(())).unwrap()
+    }
+
+    #[test]
+    fn uif_upload_runs_clip_to_image_and_bo_bounds() {
+        let edge = AtlasRect::new(1020, 1020, 8, 8);
+        let bytes = vec![0xAB; 8 * 8 * 4];
+        let (clipped, source) = runs_no_read(&bytes, edge, 4, 1024, ATLAS_POLY_BYTES);
+        assert!(!clipped.is_empty());
+        assert_eq!(source, 4 * 4 * 4);
+        for run in &clipped {
+            assert!(u64::from(run.offset) + run.bytes.len() as u64 <= u64::from(ATLAS_POLY_BYTES));
+        }
+        assert!(runs_no_read(&bytes, AtlasRect::new(1024, 0, 4, 4), 4, 1024, ATLAS_POLY_BYTES).0.is_empty());
+        assert!(runs_no_read(&bytes, edge, 4, 1024, 0).0.is_empty());
+        let origin = AtlasRect::new(0, 0, 8, 8);
+        let (full, source) = runs_no_read(&bytes, origin, 4, 1024, 64);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].offset, 0);
+        assert_eq!(full[0].bytes.len(), 64);
+        assert_eq!(source, 64);
+        let (partial, source) = runs_no_read(&bytes, origin, 4, 1024, 10);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].bytes.len(), 8);
+        assert_eq!(source, 8);
+        let (clipped_bo, source) = runs_no_read(&bytes, origin, 4, 1024, 200);
+        assert_eq!(clipped_bo.len(), 1);
+        assert_eq!(clipped_bo[0].bytes.len(), 200);
+        assert_eq!(source, 200);
+    }
+
+    #[test]
+    fn uif_upload_runs_match_pixel_offsets_for_scattered_rect() {
+        let rect = AtlasRect::new(3, 5, 5, 6);
+        let bytes: Vec<u8> = (0..(5 * 6 * 4) as u8).map(|b| b.wrapping_mul(7)).collect();
+        let existing = vec![0x5A; 1024 * 1024 * 4];
+        let (runs, source) = uif_upload_runs(
+            &bytes,
+            rect,
+            4,
+            1024,
+            ATLAS_POLY_BYTES,
+            |offset, buf| {
+                buf.copy_from_slice(&existing[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(source, (5 * 6 * 4) as u64);
+        let mut reconstructed = existing.clone();
+        let mut written = vec![false; existing.len()];
+        for run in &runs {
+            reconstructed[run.offset as usize..run.offset as usize + run.bytes.len()]
+                .copy_from_slice(&run.bytes);
+            written[run.offset as usize..run.offset as usize + run.bytes.len()].fill(true);
+        }
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let off = uif_pixel_offset(4, 1024, rect.x + x, rect.y + y) as usize;
+                let src = ((y * rect.width + x) as usize) * 4;
+                assert_eq!(&reconstructed[off..off + 4], &bytes[src..src + 4]);
+                assert!(written[off] && written[off + 3]);
+            }
+        }
+        // Uncovered atlas pixels inside patched microtile blocks survive.
+        assert_eq!(reconstructed[0], 0x5A);
+    }
+}
+
+#[allow(dead_code)]
 fn uif_pixel_offset(cpp: u32, image_h: u32, x: u32, y: u32) -> u32 {
     let (utile_w, utile_h) = match cpp {
         1 | 2 => (8, 8),
