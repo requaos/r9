@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use netmgr::backend::{
-    ConnectCall, FactotumBackend, LiveFactotumBackend, LiveNetBackend, MockFactotumBackend,
-    MockNetBackend, NetBackend, build_ip_details, normalize_mac, parse_ether_stats,
-    parse_ip_mode_hint, parse_ipifc_local, parse_ipifc_status, parse_iproute, parse_ndb,
-    poll_snapshot,
+    ConnectCall, DhcpStatus, FactotumBackend, LiveFactotumBackend, LiveNetBackend,
+    MockFactotumBackend, MockNetBackend, NetBackend, build_ip_details, normalize_mac,
+    parse_ether_stats, parse_ip_mode_hint, parse_ipconfig_status, parse_ipifc_local,
+    parse_ipifc_status, parse_iproute, parse_ndb, poll_snapshot,
 };
 use netmgr::{Adapter, IpMode, Media, SecretString, WifiSecurity, WifiState};
 
@@ -175,6 +175,139 @@ fn live_net_backend_reads_ether_tree_ipifc_config_and_scan() {
     assert!(backend.scan_wifi("ether9").is_err());
     assert!(backend.trigger_scan("ether9").is_err());
     assert!(backend.disconnect_wifi("ether9").is_err());
+}
+
+#[test]
+fn live_net_backend_connect_does_not_spawn_dhcp_and_reads_linkgen_and_status() {
+    let tree = TempTree::new("live-no-dhcp");
+    tree.mkdir("ether1");
+    tree.write("ether1/media", "wireless\n");
+    tree.write("ether1/addr", "d8:3a:dd:11:22:33\n");
+    tree.write("ether1/stats", "link: 1\n");
+    tree.write("ether1/ifstats", "link: 1\nlinkgen: 7\n");
+    tree.write(
+        "ether1/wifistatus",
+        "state=connected\nessid=home\nbssid=aa:bb:cc:dd:ee:01\nrssi=-50\nchannel=6\nsecurity=wpa2\nlink=up\n",
+    );
+    tree.write("ether1/wifictl", "");
+    tree.write("ether1/wifiscan", "home\taa:bb:cc:dd:ee:01\t-50\t6\twpa2\t1\n");
+    let state_dir = tree.path("state");
+    let log_dir = tree.path("logs");
+    let mut backend = LiveNetBackend::with_roots([tree.root_str()]).with_ipconfig(
+        tree.path("no-such-ipconfig"),
+        &state_dir,
+        &log_dir,
+        "testhost",
+    );
+    let adapters = backend.list_adapters().unwrap();
+    assert_eq!(adapters[0].link_generation, Some(7));
+    assert_eq!(adapters[0].dhcp, None);
+
+    backend
+        .connect_wifi("ether1", "home", WifiSecurity::Wpa2, Some(&SecretString::new("secret")))
+        .unwrap();
+    assert_eq!(
+        tree.read("ether1/wifictl"),
+        "connect essid=home security=wpa2 psk=secret\n"
+    );
+    // Connecting is association only: no DHCP child/log/status is created.
+    assert!(!log_dir.exists());
+    assert_eq!(backend.dhcp_status("ether1").unwrap(), None);
+
+    tree.write(
+        "state/ipconfig-ether1.status",
+        "iface=ether1\nstate=bound\nlink_gen=7\nip=10.0.0.24\nmask=255.255.255.0\ngateway=10.0.0.1\nlease_secs=3600\nerror=\n",
+    );
+    let status = backend.dhcp_status("ether1").unwrap().unwrap();
+    assert!(status.is_bound());
+    assert_eq!(status.ip.as_deref(), Some("10.0.0.24"));
+    assert_eq!(status.link_gen, Some(7));
+    let adapters = backend.list_adapters().unwrap();
+    assert_eq!(adapters[0].dhcp.as_ref().unwrap().state, "bound");
+
+    let err = backend.start_ip_config("ether1", 1).unwrap_err();
+    assert!(err.contains("ipconfig spawn"), "{err}");
+    assert!(backend.start_ip_config("ether9", 1).unwrap_err().contains("no such interface"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_net_backend_start_ip_config_runs_long_lifecycle_redirects_log_and_reports_exit_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tree = TempTree::new("live-ipconfig");
+    tree.mkdir("ether1");
+    tree.write("ether1/media", "wireless\n");
+    tree.write("ether1/addr", "d8:3a:dd:11:22:33\n");
+    tree.write("ether1/stats", "link: 1\n");
+    let script = tree.path("fake-ipconfig");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'fake-ipconfig %s\\n' \"$*\"\nexit 3\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let state_dir = tree.path("state");
+    let log_dir = tree.path("logs");
+    let mut backend = LiveNetBackend::with_roots([tree.root_str()])
+        .with_ipconfig(&script, &state_dir, &log_dir, "testhost");
+    backend.start_ip_config("ether1", 5).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut status = None;
+    while Instant::now() < deadline {
+        if let Some(found) = backend.dhcp_status("ether1").unwrap() {
+            if found.error.as_deref().is_some_and(|e| e.contains("generation 5 exited with status 3")) {
+                status = Some(found);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = status.expect("child exit failure surfaced by dhcp_status");
+    assert_eq!(status.state, "error");
+    assert!(status.error.as_deref().unwrap().contains("fake-ipconfig -L -h testhost ether /net/ether1"));
+    let log = tree.read("logs/netmgr-ipconfig-ether1.log");
+    assert!(log.contains("starting ipconfig generation 5 for /net/ether1"));
+    assert!(log.contains("fake-ipconfig -L -h testhost ether /net/ether1"));
+}
+
+#[test]
+fn ipconfig_status_parser_is_tolerant_and_distinguishes_bound_from_error() {
+    let bound = parse_ipconfig_status(
+        "iface=/net/ether1\nstate=bound\nlink_gen=4\nip=10.0.0.5\nmask=255.255.255.0\ngateway=10.0.0.1\nlease_secs=600\nerror=\n",
+        "ether1",
+    );
+    assert_eq!(bound.iface.as_deref(), Some("/net/ether1"));
+    assert_eq!(bound.state, "bound");
+    assert_eq!(bound.link_gen, Some(4));
+    assert_eq!(bound.ip.as_deref(), Some("10.0.0.5"));
+    assert_eq!(bound.mask.as_deref(), Some("255.255.255.0"));
+    assert_eq!(bound.gateway.as_deref(), Some("10.0.0.1"));
+    assert_eq!(bound.lease_secs, Some(600));
+    assert!(bound.is_bound());
+    assert!(!bound.is_error());
+
+    let garbage = parse_ipconfig_status(
+        "not a key value line\nstate=\nlink_gen=bad\nlease_secs=x\nunknown=ignored\n",
+        "ether1",
+    );
+    assert_eq!(garbage.state, "unknown");
+    assert!(garbage.link_gen.is_none());
+    assert_eq!(garbage.lease_secs, None);
+    assert!(!garbage.is_bound());
+
+    let failed = parse_ipconfig_status("iface=ether1\nstate=error\nerror=DORA timeout\n", "ether1");
+    assert!(failed.is_error());
+    assert!(!failed.is_bound());
+    assert_eq!(failed.error.as_deref(), Some("DORA timeout"));
+    assert!(failed.summary().contains("DORA timeout"));
+
+    let stale = parse_ipconfig_status("iface=ether0\nstate=bound\nip=10.0.0.2\n", "ether1");
+    assert!(!stale.is_bound());
+    assert!(stale.error.as_deref().unwrap().contains("does not match ether1"));
 }
 
 #[test]
@@ -413,6 +546,26 @@ fn mock_net_backend_connect_disconnect_and_failures() {
     assert!(net.trigger_scan("ether1").is_err());
     net.fail_scan.insert("ether1".to_string(), "scan failed".to_string());
     assert!(net.scan_wifi("ether1").is_err());
+    net.start_ip_config("ether1", 3).unwrap();
+    net.start_ip_config("ether1", 4).unwrap();
+    assert_eq!(
+        net.start_ip_config_calls,
+        vec![("ether1".to_string(), 3), ("ether1".to_string(), 4)]
+    );
+    net.fail_start_ip_config = Some("spawn denied".to_string());
+    assert_eq!(net.start_ip_config("ether1", 5).unwrap_err(), "spawn denied");
+    net.fail_start_ip_config = None;
+    assert!(net.start_ip_config("ether9", 6).is_err());
+    let mut bound = DhcpStatus::default();
+    bound.iface = Some("ether1".to_string());
+    bound.state = "bound".to_string();
+    bound.ip = Some("10.0.0.24".to_string());
+    net.dhcp_statuses.insert("ether1".to_string(), bound.clone());
+    assert_eq!(net.dhcp_status("ether1").unwrap(), Some(bound));
+    assert_eq!(net.dhcp_status("ether9").unwrap(), None);
+    net.fail_dhcp_status.insert("ether1".to_string(), "status read failed".to_string());
+    assert_eq!(net.dhcp_status("ether1").unwrap_err(), "status read failed");
+    net.fail_dhcp_status.clear();
     net.fail_list_adapters = Some("no interfaces".to_string());
     assert!(net.list_adapters().is_err());
     let calls: &[ConnectCall] = &net.connect_calls;

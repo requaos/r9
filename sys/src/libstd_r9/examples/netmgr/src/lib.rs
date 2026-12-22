@@ -20,8 +20,8 @@ pub mod theme;
 pub mod wire;
 
 pub use backend::{
-    BackendSnapshot, FactotumBackend, LiveFactotumBackend, LiveNetBackend, MockFactotumBackend,
-    MockNetBackend, NetBackend, poll_snapshot,
+    BackendSnapshot, DhcpStatus, FactotumBackend, LiveFactotumBackend, LiveNetBackend,
+    MockFactotumBackend, MockNetBackend, NetBackend, parse_ipconfig_status, poll_snapshot,
 };
 pub use engine::{
     AdapterState, ContextMenu, MenuAction, NetMgr, PasswordPrompt, StatusMessage, UiAction,

@@ -98,6 +98,17 @@ impl NetBackend for SharedNet {
     fn disconnect_wifi(&mut self, adapter: &str) -> Result<(), String> {
         lock(&self.0).disconnect_wifi(adapter)
     }
+
+    fn start_ip_config(&mut self, adapter: &str, generation: u64) -> Result<(), String> {
+        lock(&self.0).start_ip_config(adapter, generation)
+    }
+
+    fn dhcp_status(
+        &mut self,
+        adapter: &str,
+    ) -> Result<Option<netmgr::DhcpStatus>, String> {
+        lock(&self.0).dhcp_status(adapter)
+    }
 }
 
 struct SharedFactotum(Arc<Mutex<MockFactotumBackend>>);

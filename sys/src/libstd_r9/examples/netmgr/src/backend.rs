@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 
 use crate::model::{Adapter, IpMode, Media};
 use crate::secret::{SecretString, zeroize_string, zeroize_vec};
@@ -34,6 +35,101 @@ fn read_text_file(path: &PathBuf) -> std::io::Result<String> {
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not UTF-8"))
 }
 
+/// Parsed `/tmp/ipconfig-<adapter>.status` record written by WS-D's
+/// persistent `ipconfig -L` lifecycle (key=value lines).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DhcpStatus {
+    pub iface: Option<String>,
+    pub state: String,
+    pub link_gen: Option<u64>,
+    pub ip: Option<String>,
+    pub mask: Option<String>,
+    pub gateway: Option<String>,
+    pub lease_secs: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl DhcpStatus {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self { state: "error".to_string(), error: Some(message.into()), ..Self::default() }
+    }
+
+    /// True only when the status file reports an applied IPv4 lease; an
+    /// association alone is never reported as IP connectivity.
+    pub fn is_bound(&self) -> bool {
+        if self.error.is_some() || self.ip.is_none() {
+            return false;
+        }
+        let state = self.state.to_ascii_lowercase();
+        state == "bound" || state == "renewing" || state == "rebinding"
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.error.is_some() || self.state.eq_ignore_ascii_case("error")
+    }
+
+    pub fn summary(&self) -> String {
+        let state = if self.state.is_empty() { "unknown" } else { self.state.as_str() };
+        let mut text = format!("dhcp: {state}");
+        if let Some(ip) = &self.ip {
+            text.push(' ');
+            text.push_str(ip);
+        }
+        if let Some(error) = &self.error {
+            text.push_str(" (");
+            text.push_str(error);
+            text.push(')');
+        }
+        text
+    }
+}
+
+fn iface_matches(status_iface: &str, adapter: &str) -> bool {
+    let base = status_iface.rsplit('/').next().unwrap_or(status_iface);
+    base.is_empty() || base == adapter
+}
+
+/// Parse the persistent ipconfig status file tolerantly: unknown keys,
+/// blank lines, malformed lines and malformed numeric fields are ignored;
+/// a missing state becomes `unknown`.  An `iface` naming another adapter is
+/// surfaced as an error rather than silently claiming that adapter's lease.
+pub fn parse_ipconfig_status(text: &str, adapter: &str) -> DhcpStatus {
+    let mut status = DhcpStatus::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "iface" if !value.is_empty() => status.iface = Some(value.to_string()),
+            "state" if !value.is_empty() => status.state = value.to_string(),
+            "link_gen" => status.link_gen = value.parse::<u64>().ok(),
+            "ip" if !value.is_empty() => status.ip = Some(value.to_string()),
+            "mask" if !value.is_empty() => status.mask = Some(value.to_string()),
+            "gateway" if !value.is_empty() => status.gateway = Some(value.to_string()),
+            "lease_secs" => status.lease_secs = value.parse::<u64>().ok(),
+            "error" if !value.is_empty() => status.error = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    if status.state.is_empty() {
+        status.state =
+            if status.error.is_some() { "error".to_string() } else { "unknown".to_string() };
+    }
+    if let Some(iface) = &status.iface
+        && !iface_matches(iface, adapter)
+        && status.error.is_none()
+    {
+        status.error = Some(format!("ipconfig status iface {iface} does not match {adapter}"));
+    }
+    status
+}
+
 pub trait NetBackend {
     fn list_adapters(&mut self) -> Result<Vec<Adapter>, String>;
     fn scan_wifi(&mut self, adapter: &str) -> Result<Vec<ScanEntry>, String>;
@@ -46,6 +142,12 @@ pub trait NetBackend {
         psk: Option<&SecretString>,
     ) -> Result<(), String>;
     fn disconnect_wifi(&mut self, adapter: &str) -> Result<(), String>;
+    /// Start one persistent IP configuration generation after a confirmed
+    /// association.  Implementations must not start DHCP before association.
+    fn start_ip_config(&mut self, adapter: &str, generation: u64) -> Result<(), String>;
+    /// Read the latest DHCP lifecycle status for an adapter.  `Ok(None)`
+    /// means no status file exists yet; I/O errors are returned as `Err`.
+    fn dhcp_status(&mut self, adapter: &str) -> Result<Option<DhcpStatus>, String>;
 }
 
 pub trait FactotumBackend {
@@ -64,10 +166,17 @@ pub struct BackendSnapshot {
 
 /// Collect one non-blocking polling snapshot from fresh backend calls.
 pub fn poll_snapshot(net: &mut dyn NetBackend, fact: &mut dyn FactotumBackend) -> BackendSnapshot {
-    let adapters = net.list_adapters();
+    let mut adapters = net.list_adapters();
     let mut scans = BTreeMap::new();
-    if let Ok(list) = &adapters {
-        for adapter in list {
+    if let Ok(list) = &mut adapters {
+        for adapter in list.iter_mut() {
+            match net.dhcp_status(&adapter.name) {
+                Ok(Some(status)) => adapter.dhcp = Some(status),
+                Ok(None) => adapter.dhcp = None,
+                Err(error) => {
+                    adapter.dhcp = Some(DhcpStatus::error(format!("ipconfig status: {error}")));
+                }
+            }
             if adapter.is_wireless() {
                 let result = net.scan_wifi(&adapter.name);
                 scans.insert(adapter.name.clone(), result);
@@ -95,6 +204,7 @@ pub struct EtherStats {
     pub link_up: Option<bool>,
     pub speed_mbps: Option<u32>,
     pub addr: Option<String>,
+    pub link_generation: Option<u64>,
 }
 
 pub fn parse_ether_stats(text: &str) -> EtherStats {
@@ -109,6 +219,7 @@ pub fn parse_ether_stats(text: &str) -> EtherStats {
             "link" => stats.link_up = value.parse::<i32>().ok().map(|v| v != 0),
             "mbps" => stats.speed_mbps = value.parse::<u32>().ok(),
             "addr" => stats.addr = Some(value.to_string()),
+            "linkgen" => stats.link_generation = value.parse::<u64>().ok(),
             _ => {}
         }
     }
@@ -395,9 +506,24 @@ pub fn build_ip_details(
 // Live backend: Contract A (#l / /net)
 // ---------------------------------------------------------------------------
 
+struct DhcpChild {
+    child: Child,
+    generation: u64,
+}
+
+struct DhcpExit {
+    _generation: u64,
+    error: Option<String>,
+}
+
 pub struct LiveNetBackend {
     roots: Vec<String>,
-    dhcp_after_connect: bool,
+    ipconfig_bin: PathBuf,
+    status_dir: PathBuf,
+    log_dir: PathBuf,
+    host: String,
+    children: BTreeMap<String, DhcpChild>,
+    exits: BTreeMap<String, DhcpExit>,
 }
 
 impl Default for LiveNetBackend {
@@ -406,9 +532,30 @@ impl Default for LiveNetBackend {
     }
 }
 
+impl Drop for LiveNetBackend {
+    fn drop(&mut self) {
+        let children = std::mem::take(&mut self.children);
+        for (_, mut running) in children {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+}
+
 impl LiveNetBackend {
     pub fn new() -> Self {
-        Self { roots: vec!["#l".to_string(), "/net".to_string()], dhcp_after_connect: true }
+        let host = std::env::var("sysname")
+            .or_else(|_| std::env::var("site"))
+            .unwrap_or_else(|_| "r9".to_string());
+        Self {
+            roots: vec!["#l".to_string(), "/net".to_string()],
+            ipconfig_bin: PathBuf::from("/bin/ipconfig"),
+            status_dir: PathBuf::from("/tmp"),
+            log_dir: PathBuf::from("/tmp"),
+            host,
+            children: BTreeMap::new(),
+            exits: BTreeMap::new(),
+        }
     }
 
     pub fn with_roots<I, S>(roots: I) -> Self
@@ -416,26 +563,95 @@ impl LiveNetBackend {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self {
-            roots: roots.into_iter().map(Into::into).collect(),
-            dhcp_after_connect: false,
+        let mut backend = Self::new();
+        backend.roots = roots.into_iter().map(Into::into).collect();
+        backend
+    }
+
+    /// Override the ipconfig executable, status/log directories and DHCP
+    /// hostname for host tests or alternate deployments.
+    pub fn with_ipconfig(
+        mut self,
+        bin: impl Into<PathBuf>,
+        status_dir: impl Into<PathBuf>,
+        log_dir: impl Into<PathBuf>,
+        host: impl Into<String>,
+    ) -> Self {
+        self.ipconfig_bin = bin.into();
+        self.status_dir = status_dir.into();
+        self.log_dir = log_dir.into();
+        self.host = host.into();
+        self
+    }
+
+    fn status_path(&self, adapter: &str) -> PathBuf {
+        self.status_dir.join(format!("ipconfig-{adapter}.status"))
+    }
+
+    fn log_path(&self, adapter: &str) -> PathBuf {
+        self.log_dir.join(format!("netmgr-ipconfig-{adapter}.log"))
+    }
+
+    fn check_child(&mut self, adapter: &str) {
+        let mut finished: Option<(u64, Option<i32>, bool, Option<String>)> = None;
+        if let Some(running) = self.children.get_mut(adapter) {
+            match running.child.try_wait() {
+                Ok(Some(status)) => {
+                    finished = Some((
+                        running.generation,
+                        status.code(),
+                        status.success(),
+                        None,
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    finished = Some((
+                        running.generation,
+                        None,
+                        false,
+                        Some(format!("ipconfig wait failed: {error}")),
+                    ));
+                }
+            }
+        }
+        if let Some((generation, code, success, wait_error)) = finished {
+            self.children.remove(adapter);
+            let mut error = wait_error;
+            if !success && error.is_none() {
+                error = Some(match code {
+                    Some(code) => {
+                        format!("ipconfig generation {generation} exited with status {code}")
+                    }
+                    None => "ipconfig terminated without exit status".to_string(),
+                });
+            }
+            self.exits.insert(
+                adapter.to_string(),
+                DhcpExit { _generation: generation, error },
+            );
         }
     }
 
-    fn spawn_dhcp(&self, adapter: &str) {
-        let dev = format!("/net/{adapter}");
-        let mut command = std::process::Command::new("/bin/ipconfig");
-        command
-            .args(["-D", "ether", &dev])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let Ok(mut child) = command.spawn() else { return };
-        let _ = std::thread::Builder::new()
-            .name("netmgr-dhcp".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
+    fn stop_child(&mut self, adapter: &str) {
+        if let Some(mut running) = self.children.remove(adapter) {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+
+    fn log_tail(&self, adapter: &str) -> Option<String> {
+        let text = read_text_file(&self.log_path(adapter)).ok()?;
+        let line = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        let mut out: String = line.chars().take(200).collect();
+        if out.len() < line.len() {
+            out.push_str("...");
+        }
+        Some(out)
     }
 
     fn ether_root(&self, adapter: &str) -> Option<String> {
@@ -500,18 +716,23 @@ impl LiveNetBackend {
         let media = Media::parse(&media_text).unwrap_or(Media::Wired);
         let mut adapter = Adapter::new(name, media);
         let addr_text = read_text_file(&dir.join("addr")).unwrap_or_default();
-        let stats_text = read_text_file(&dir.join("stats"))
-            .or_else(|_| read_text_file(&dir.join("ifstats")))
-            .unwrap_or_default();
+        let stats_text = read_text_file(&dir.join("stats")).unwrap_or_default();
+        let ifstats_text = read_text_file(&dir.join("ifstats")).unwrap_or_default();
         let stats = parse_ether_stats(&stats_text);
+        let ifstats = parse_ether_stats(&ifstats_text);
         let raw_mac = if !addr_text.trim().is_empty() {
             addr_text.trim().to_string()
         } else {
-            stats.addr.clone().unwrap_or_default()
+            stats.addr.clone().unwrap_or_else(|| ifstats.addr.clone().unwrap_or_default())
         };
         adapter.mac = normalize_mac(&raw_mac);
-        adapter.speed_mbps = stats.speed_mbps;
-        adapter.link_up = stats.link_up.unwrap_or(false);
+        adapter.speed_mbps = stats.speed_mbps.or(ifstats.speed_mbps);
+        adapter.link_generation = ifstats.link_generation.or(stats.link_generation);
+        adapter.link_up = stats.link_up.or(ifstats.link_up).unwrap_or(false);
+        match self.read_dhcp_status(name) {
+            Ok(status) => adapter.dhcp = status,
+            Err(error) => adapter.dhcp = Some(DhcpStatus::error(error)),
+        }
         if media == Media::Wireless {
             let status_text = read_text_file(&dir.join("wifistatus")).unwrap_or_default();
             let status = parse_wifi_status(&status_text).unwrap_or_else(|_| WifiStatus {
@@ -573,6 +794,15 @@ impl LiveNetBackend {
         let mode_hint = parse_ip_mode_hint(hint, adapter_name, ipv4_preview.as_deref());
         build_ip_details(&status, Some(conv), routes, records, mode_hint)
     }
+
+    fn read_dhcp_status(&self, adapter: &str) -> Result<Option<DhcpStatus>, String> {
+        let path = self.status_path(adapter);
+        match read_text_file(&path) {
+            Ok(text) => Ok(Some(parse_ipconfig_status(&text, adapter))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("ipconfig status {}: {error}", path.display())),
+        }
+    }
 }
 
 impl NetBackend for LiveNetBackend {
@@ -617,14 +847,73 @@ impl NetBackend for LiveNetBackend {
             .map_err(|e| e.to_string())?;
         let result = self.write_ether(adapter, "wifictl", &line);
         zeroize_string(&mut line);
-        if result.is_ok() && self.dhcp_after_connect {
-            self.spawn_dhcp(adapter);
-        }
         result
     }
 
     fn disconnect_wifi(&mut self, adapter: &str) -> Result<(), String> {
         self.write_ether(adapter, "wifictl", &format_wifictl_disconnect())
+    }
+
+    fn start_ip_config(&mut self, adapter: &str, generation: u64) -> Result<(), String> {
+        if self.ether_root(adapter).is_none() {
+            return Err(format!("no such interface {adapter}"));
+        }
+        self.stop_child(adapter);
+        self.exits.remove(adapter);
+        fs::create_dir_all(&self.log_dir)
+            .map_err(|error| format!("ipconfig log dir {}: {error}", self.log_dir.display()))?;
+        let log_path = self.log_path(adapter);
+        let mut log = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .map_err(|error| format!("ipconfig log {}: {error}", log_path.display()))?;
+        let _ = writeln!(
+            log,
+            "netmgr: starting ipconfig generation {generation} for /net/{adapter}"
+        );
+        let stderr_log = log
+            .try_clone()
+            .map_err(|error| format!("ipconfig log {}: {error}", log_path.display()))?;
+        let mut command = Command::new(&self.ipconfig_bin);
+        command
+            .args(["-L", "-h", &self.host, "ether", &format!("/net/{adapter}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr_log));
+        match command.spawn() {
+            Ok(child) => {
+                self.children.insert(adapter.to_string(), DhcpChild { child, generation });
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "ipconfig spawn {} failed: {error}",
+                self.ipconfig_bin.display()
+            )),
+        }
+    }
+
+    fn dhcp_status(&mut self, adapter: &str) -> Result<Option<DhcpStatus>, String> {
+        self.check_child(adapter);
+        let mut status = self.read_dhcp_status(adapter)?;
+        if let Some(exit) = self.exits.get(adapter) {
+            if let Some(failure) = exit.error.clone() {
+                let mut failed = status.take().unwrap_or_default();
+                let mut message = match failed.error.take() {
+                    Some(existing) if !existing.is_empty() => format!("{existing}; {failure}"),
+                    _ => failure,
+                };
+                if let Some(tail) = self.log_tail(adapter) {
+                    message.push_str(": ");
+                    message.push_str(&tail);
+                }
+                failed.state = "error".to_string();
+                failed.error = Some(message);
+                status = Some(failed);
+            }
+        }
+        Ok(status)
     }
 }
 
@@ -751,6 +1040,11 @@ pub struct MockNetBackend {
     pub fail_connect: Option<String>,
     pub fail_connect_for: BTreeMap<String, String>,
     pub fail_disconnect: Option<String>,
+    pub start_ip_config_calls: Vec<(String, u64)>,
+    pub fail_start_ip_config: Option<String>,
+    pub dhcp_status_calls: Vec<String>,
+    pub dhcp_statuses: BTreeMap<String, DhcpStatus>,
+    pub fail_dhcp_status: BTreeMap<String, String>,
 }
 
 impl Default for MockNetBackend {
@@ -775,6 +1069,11 @@ impl MockNetBackend {
             fail_connect: None,
             fail_connect_for: BTreeMap::new(),
             fail_disconnect: None,
+            start_ip_config_calls: Vec::new(),
+            fail_start_ip_config: None,
+            dhcp_status_calls: Vec::new(),
+            dhcp_statuses: BTreeMap::new(),
+            fail_dhcp_status: BTreeMap::new(),
         }
     }
 
@@ -955,6 +1254,25 @@ impl NetBackend for MockNetBackend {
         adapter_state.channel = None;
         self.mark_networks(adapter, None);
         Ok(())
+    }
+
+    fn start_ip_config(&mut self, adapter: &str, generation: u64) -> Result<(), String> {
+        self.start_ip_config_calls.push((adapter.to_string(), generation));
+        if let Some(error) = &self.fail_start_ip_config {
+            return Err(error.clone());
+        }
+        if !self.adapters.iter().any(|a| a.name == adapter) {
+            return Err(format!("no such interface {adapter}"));
+        }
+        Ok(())
+    }
+
+    fn dhcp_status(&mut self, adapter: &str) -> Result<Option<DhcpStatus>, String> {
+        self.dhcp_status_calls.push(adapter.to_string());
+        if let Some(error) = self.fail_dhcp_status.get(adapter) {
+            return Err(error.clone());
+        }
+        Ok(self.dhcp_statuses.get(adapter).cloned())
     }
 }
 

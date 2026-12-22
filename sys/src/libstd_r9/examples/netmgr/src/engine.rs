@@ -148,6 +148,14 @@ pub fn config_lines(adapter: &Adapter) -> Vec<String> {
             adapter.channel.map(|channel| channel.to_string()).unwrap_or_else(|| "-".to_string())
         ));
     }
+    if let Some(dhcp) = &adapter.dhcp {
+        lines.push(dhcp.summary());
+        if let Some(error) = &dhcp.error
+            && !dhcp.summary().contains(error)
+        {
+            lines.push(format!("dhcp-error: {error}"));
+        }
+    }
     lines
 }
 

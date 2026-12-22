@@ -1,5 +1,6 @@
 //! Adapter snapshot types shared by the backends, UI model and renderer.
 
+use crate::backend::DhcpStatus;
 use crate::wire::{WifiSecurity, WifiState};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -74,6 +75,8 @@ pub struct Adapter {
     pub essid: Option<String>,
     pub bssid: Option<String>,
     pub security: Option<WifiSecurity>,
+    pub link_generation: Option<u64>,
+    pub dhcp: Option<DhcpStatus>,
 }
 
 impl Adapter {
@@ -96,6 +99,8 @@ impl Adapter {
             essid: None,
             bssid: None,
             security: None,
+            link_generation: None,
+            dhcp: None,
         }
     }
 
