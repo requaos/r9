@@ -171,7 +171,18 @@ use super::drivers::{RegBlockMmio, map_block};
     )
 ))]
 use super::gic;
-#[cfg(any(test, feature = "drv-bcm2711-aux", all(dev_ether, feature = "drv-bcm-genet")))]
+#[cfg(any(
+    test,
+    feature = "drv-bcm2711-aux",
+    all(dev_ether, feature = "drv-bcm-genet"),
+    all(
+        dev_ether,
+        dev_sd,
+        any(test, feature = "drv-sdhci"),
+        any(test, feature = "drv-brcmfmac"),
+        any(test, feature = "drv-ap6256-bt-wpa")
+    )
+))]
 use super::mailbox;
 
 /// BCM2711 GENET v5 GIC SPI 157/158 -> INTID 189/190.
@@ -1367,6 +1378,34 @@ fn ensure_wifi_poller() {
 fn ensure_wifi_poller() {}
 
 #[cfg(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+))]
+pub fn start_wifi_poller() {
+    let has_wifi = {
+        let node = LockNode::new();
+        LIVE_WIFI.lock(&node).is_some()
+    };
+    if has_wifi {
+        ensure_wifi_poller();
+    }
+}
+
+#[cfg(not(all(
+    dev_exec,
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa")
+)))]
+pub fn start_wifi_poller() {}
+
+#[cfg(all(
     dev_ether,
     dev_sd,
     any(test, feature = "drv-sdhci"),
@@ -1547,6 +1586,76 @@ fn wifi_disconnect() -> Result<()> {
     dev_sd,
     any(test, feature = "drv-sdhci"),
     any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa"),
+    any(test, feature = "drv-bcm2711-aux")
+))]
+fn wifi_gpio_pinmux() -> Result<()> {
+    use drivers::bcm2711_aux::{BCM2711_GPIO_BASE, Gpio, PinFn, PinPull};
+    let block = map_block("bcm2711-gpio-wifi", BCM2711_GPIO_BASE as u64, 0x1000)?;
+    let gpio = Gpio::new(RegBlockMmio::new(&block));
+    gpio.set_pull(34, PinPull::None)?;
+    for pin in 35..=39 {
+        gpio.set_pull(pin, PinPull::PullUp)?;
+    }
+    for pin in 34..=39 {
+        gpio.set_fn(pin, PinFn::ALT3)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa"),
+    not(any(test, feature = "drv-bcm2711-aux"))
+))]
+fn wifi_gpio_pinmux() -> Result<()> {
+    Err("bcm2711 gpio driver unavailable")
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa"),
+    any(test, feature = "drv-bcm2711-aux")
+))]
+fn wifi_power_reset() -> Result<()> {
+    use drivers::bcm2711_aux::{
+        build_set_gpio_state_request, parse_set_gpio_state_response,
+    };
+    const WL_ON_EXPGPIO: u32 = 128 + 1;
+    for state in [0u32, 1] {
+        let mut words = [0u32; 8];
+        let bytes = build_set_gpio_state_request(&mut words, WL_ON_EXPGPIO, state)?;
+        let len = bytes / 4;
+        mailbox::raw_property_call(&mut words[..len])?;
+        parse_set_gpio_state_response(&words[..len])?;
+        wait_us(if state == 0 { 20_000 } else { 200_000 });
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
+    any(test, feature = "drv-ap6256-bt-wpa"),
+    not(any(test, feature = "drv-bcm2711-aux"))
+))]
+fn wifi_power_reset() -> Result<()> {
+    Err("bcm2711 mailbox driver unavailable")
+}
+
+#[cfg(all(
+    dev_ether,
+    dev_sd,
+    any(test, feature = "drv-sdhci"),
+    any(test, feature = "drv-brcmfmac"),
     any(test, feature = "drv-ap6256-bt-wpa")
 ))]
 fn load_wifi_blob(fat: &Fat32, names: &[&[u8]]) -> Option<Vec<u8>> {
@@ -1600,6 +1709,14 @@ fn init_wifi(dt: &DeviceTree) {
         Some(v) => v,
         None => return,
     };
+    if let Err(e) = wifi_gpio_pinmux() {
+        println!("raspi4b: wifi gpio pinmux failed: {e} — ethernet only");
+        return;
+    }
+    if let Err(e) = wifi_power_reset() {
+        println!("raspi4b: wifi power reset failed: {e} — ethernet only");
+        return;
+    }
 
     let (base, len) = find_reg(dt, &["brcm,bcm2835-sdhci"], (EMMC1_FALLBACK_BASE, 0x100));
     let Ok(block) = map_block("emmc1-wifi", base, len.max(0x100)) else {
@@ -1621,6 +1738,8 @@ fn init_wifi(dt: &DeviceTree) {
         println!("raspi4b: wifi emmc1 host init failed — ethernet only");
         return;
     }
+    wait_us(10_000);
+    let _ = host.go_idle_state();
     let mut ready = false;
     let mut failures = 0u32;
     for _ in 0..100 {
@@ -1654,7 +1773,6 @@ fn init_wifi(dt: &DeviceTree) {
         println!("raspi4b: wifi sdio select card failed — ethernet only");
         return;
     }
-    let _ = host.set_block_len(512);
     let _ = host.set_bus_width(BusWidth::Bits1);
     if host.set_clock_divider(run_div).is_err() {
         println!("raspi4b: wifi sdio clock switch failed — ethernet only");
