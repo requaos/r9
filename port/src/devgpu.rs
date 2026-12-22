@@ -899,21 +899,36 @@ pub struct NativeV3dBo {
 }
 
 /// One native V3D BCL/RCL submission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeV3dSubmit {
     pub bcl: Option<(u32, u32)>,
     pub rcl: (u32, u32),
     pub target_gpu_va: u32,
     pub tile_alloc_gpu_va: u32,
     pub tile_alloc_size: u32,
+    /// BOs the CPU wrote for this submission (cache cleaned before GPU use).
+    pub write_bos: Vec<u32>,
+    /// True when the request carried a `write` token, even with zero slots.
+    /// False preserves the legacy sync-all behavior.
+    pub write_list: bool,
 }
 
-/// Native V3D runtime utilization counters exported by `#G/v3d/stats`.
+/// Native V3D runtime utilization and recovery counters exported by
+/// `#G/v3d/stats`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct NativeV3dStats {
-    pub jobs: u64,
+    pub attempted: u64,
+    pub completed: u64,
+    pub failed: u64,
     pub busy_ns: u64,
+    pub bin_ns: u64,
+    pub render_ns: u64,
     pub resets: u32,
+    pub overflows: u32,
+    pub faults: u32,
+    pub timeouts: u32,
+    pub recoveries: u32,
+    pub recover_failed: u32,
 }
 
 /// The arch-provided native V3D device behind `#G/v3d`.
@@ -938,6 +953,10 @@ pub trait NativeV3dBackend {
     }
     fn reset(&mut self) -> Result<()> {
         Err("devgpu: native reset not supported")
+    }
+    /// Run the on-demand textured/alpha-blended draw self-test.
+    fn selftest(&mut self) -> Result<()> {
+        Err("devgpu: native selftest not supported")
     }
     fn stats(&mut self) -> NativeV3dStats {
         NativeV3dStats::default()
@@ -1063,6 +1082,23 @@ fn format_hex(bytes: &[u8]) -> String {
     s
 }
 
+fn parse_write_list(
+    words: &mut core::str::SplitAsciiWhitespace<'_>,
+) -> Result<(bool, Vec<u32>)> {
+    let Some(first) = words.next() else {
+        return Ok((false, Vec::new()));
+    };
+    if first != "write" {
+        return Err("devgpu: trailing v3d submit argument");
+    }
+    let mut slots = Vec::new();
+    for word in words.by_ref() {
+        let slot = parse_dec_u32(word.as_bytes()).ok_or("devgpu: bad v3d write slot")?;
+        slots.push(slot);
+    }
+    Ok((true, slots))
+}
+
 fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
     let text = core::str::from_utf8(buf).map_err(|_| "devgpu: v3d ctl is text")?;
     for line in text.lines() {
@@ -1174,15 +1210,15 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     .next()
                     .and_then(|w| parse_dec_u32(w.as_bytes()))
                     .ok_or("devgpu: v3d submit takes tile alloc size")?;
-                if words.next().is_some() {
-                    return Err("devgpu: trailing v3d submit argument");
-                }
+                let (write_list, write_bos) = parse_write_list(&mut words)?;
                 let fence = live.backend.submit(&NativeV3dSubmit {
                     bcl: Some((bcl_slot, bcl_end)),
                     rcl: (rcl_slot, rcl_end),
                     target_gpu_va: target,
                     tile_alloc_gpu_va,
                     tile_alloc_size,
+                    write_bos,
+                    write_list,
                 })?;
                 live.last_fence = fence;
                 live.replies.push_back(alloc::format!("{fence}\n").into_bytes());
@@ -1200,15 +1236,15 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     .next()
                     .and_then(|w| parse_dec_u32(w.as_bytes()))
                     .ok_or("devgpu: v3d submit-rcl takes target gpu va")?;
-                if words.next().is_some() {
-                    return Err("devgpu: trailing v3d submit-rcl argument");
-                }
+                let (write_list, write_bos) = parse_write_list(&mut words)?;
                 let fence = live.backend.submit(&NativeV3dSubmit {
                     bcl: None,
                     rcl: (rcl_slot, rcl_end),
                     target_gpu_va: target,
                     tile_alloc_gpu_va: 0,
                     tile_alloc_size: 0,
+                    write_bos,
+                    write_list,
                 })?;
                 live.last_fence = fence;
                 live.replies.push_back(alloc::format!("{fence}\n").into_bytes());
@@ -1244,6 +1280,12 @@ fn native_ctl_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                 }
                 live.backend.reset()?;
             }
+            "selftest" => {
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d selftest argument");
+                }
+                live.backend.selftest()?;
+            }
             _ => return Err("devgpu: unknown v3d ctl verb"),
         }
     }
@@ -1275,8 +1317,22 @@ fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8
         }
         NODE_V3D_STATS => {
             let st = live.backend.stats();
-            Ok(alloc::format!("jobs {} busy_ns {} resets {}\n", st.jobs, st.busy_ns, st.resets)
-                .into_bytes())
+            Ok(alloc::format!(
+                "attempted {} completed {} failed {} busy_ns {} bin_ns {} render_ns {} resets {} overflows {} faults {} timeouts {} recoveries {} recover_failed {}\n",
+                st.attempted,
+                st.completed,
+                st.failed,
+                st.busy_ns,
+                st.bin_ns,
+                st.render_ns,
+                st.resets,
+                st.overflows,
+                st.faults,
+                st.timeouts,
+                st.recoveries,
+                st.recover_failed,
+            )
+            .into_bytes())
         }
         NODE_V3D_CTL => {
             let Some(reply) = live.replies.front() else {
@@ -1314,7 +1370,12 @@ fn native_fence_write(live: &mut NativeLive, buf: &[u8]) -> Result<()> {
                     live.completed_fence = fence;
                 }
             }
-            "reset" => live.backend.reset()?,
+            "reset" => {
+                if words.next().is_some() {
+                    return Err("devgpu: trailing v3d fence reset argument");
+                }
+                live.backend.reset()?;
+            }
             _ => return Err("devgpu: unknown v3d fence verb"),
         }
     }

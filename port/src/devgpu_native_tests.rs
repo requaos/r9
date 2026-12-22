@@ -1,10 +1,11 @@
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::{Arc, Mutex, Once};
 
 use crate::attach::SharedId;
 use crate::devgpu::{
-    self, NativeV3dBackend, NativeV3dBo, NativeV3dInfo, NativeV3dSubmit,
+    self, NativeV3dBackend, NativeV3dBo, NativeV3dInfo, NativeV3dStats, NativeV3dSubmit,
 };
 
 struct MockState {
@@ -15,6 +16,11 @@ struct MockState {
     submits: Vec<NativeV3dSubmit>,
     csd: Vec<[u32; 7]>,
     flips: Vec<bool>,
+    resets: u32,
+    selftests: u32,
+    reset_fail: bool,
+    selftest_fail: bool,
+    stats: NativeV3dStats,
 }
 
 struct MockNative {
@@ -82,8 +88,15 @@ impl NativeV3dBackend for MockNative {
 
     fn submit(&mut self, submit: &NativeV3dSubmit) -> crate::Result<u64> {
         let mut state = self.state.lock().unwrap();
+        if submit.write_list {
+            for slot in &submit.write_bos {
+                if !state.bos.iter().any(|(s, _, _)| s == slot) {
+                    return Err("mock: unknown write BO");
+                }
+            }
+        }
         state.fence += 1;
-        state.submits.push(*submit);
+        state.submits.push(submit.clone());
         Ok(state.fence)
     }
 
@@ -115,6 +128,28 @@ impl NativeV3dBackend for MockNative {
     fn bo_segment(&mut self, _slot: u32) -> Option<SharedId> {
         None
     }
+
+    fn reset(&mut self) -> crate::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.reset_fail {
+            return Err("mock: reset failed");
+        }
+        state.resets += 1;
+        Ok(())
+    }
+
+    fn selftest(&mut self) -> crate::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.selftests += 1;
+        if state.selftest_fail {
+            return Err("mock: selftest failed");
+        }
+        Ok(())
+    }
+
+    fn stats(&mut self) -> NativeV3dStats {
+        self.state.lock().unwrap().stats
+    }
 }
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -131,6 +166,11 @@ fn publish() -> Arc<Mutex<MockState>> {
             submits: Vec::new(),
             csd: Vec::new(),
             flips: Vec::new(),
+            resets: 0,
+            selftests: 0,
+            reset_fail: false,
+            selftest_fail: false,
+            stats: NativeV3dStats::default(),
         }));
         *STATE.lock().unwrap() = Some(Arc::clone(&state));
         devgpu::publish_native_v3d(Box::new(MockNative { state })).expect("publish native");
@@ -138,16 +178,40 @@ fn publish() -> Arc<Mutex<MockState>> {
     Arc::clone(STATE.lock().unwrap().as_ref().unwrap())
 }
 
-fn read_text(chan: &mut crate::dat::Chan) -> alloc::string::String {
-    let mut buf = [0u8; 256];
+fn read_text(chan: &mut crate::dat::Chan) -> String {
+    let mut buf = [0u8; 512];
     let n = devgpu::read(chan, &mut buf, u64::MAX).expect("read") as usize;
-    alloc::string::String::from(core::str::from_utf8(&buf[..n]).unwrap())
+    String::from(core::str::from_utf8(&buf[..n]).unwrap())
+}
+
+fn open_native() -> (crate::dat::Chan, crate::dat::Chan, crate::dat::Chan) {
+    let root = devgpu::attach().expect("#G attach");
+    let v3d = devgpu::walk(&root, b"v3d").expect("walk v3d");
+    let ctl = devgpu::walk(&v3d, b"ctl").expect("walk ctl");
+    let fence = devgpu::walk(&v3d, b"fence").expect("walk fence");
+    (
+        devgpu::open(&ctl, crate::dat::ORDWR).expect("open ctl"),
+        devgpu::open(&fence, crate::dat::ORDWR).expect("open fence"),
+        v3d,
+    )
+}
+
+fn alloc_slot(ctl: &mut crate::dat::Chan, size: &str) -> (u32, u32) {
+    let cmd = alloc::format!("alloc {size} 64\n");
+    devgpu::write(ctl, cmd.as_bytes(), 0).expect("alloc");
+    let reply = read_text(ctl);
+    let mut words = reply.split_ascii_whitespace();
+    let slot: u32 = words.next().unwrap().parse().unwrap();
+    let gpu_va: u32 = words.next().unwrap().parse().unwrap();
+    assert_eq!(words.next(), Some(size));
+    (slot, gpu_va)
 }
 
 #[test]
 fn native_v3d_namespace_alloc_write_submit_fence_flip() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = publish();
+    let baseline = state.lock().unwrap().submits.len();
     let root = devgpu::attach().expect("#G attach");
     let v3d = devgpu::walk(&root, b"v3d").expect("walk v3d");
     let info = devgpu::walk(&v3d, b"info").expect("walk info");
@@ -193,26 +257,136 @@ fn native_v3d_namespace_alloc_write_submit_fence_flip() {
     devgpu::write(&mut ctl, free.as_bytes(), 0).expect("free");
 
     let state = state.lock().unwrap();
-    assert_eq!(state.submits.len(), 2);
-    assert!(state.submits[0].bcl.is_none());
-    assert_eq!(state.submits[0].rcl, (slot, 16));
-    assert_eq!(state.submits[0].target_gpu_va, gpu_va);
-    assert_eq!(state.submits[1].bcl, Some((slot, 16)));
-    assert_eq!(state.submits[1].tile_alloc_gpu_va, 186732544);
-    assert_eq!(state.submits[1].tile_alloc_size, 524288);
-    assert_eq!(state.csd, vec![[1, 2, 3, 4, 5, 6, 7]]);
-    assert_eq!(state.flips, vec![true]);
+    let submits = &state.submits[baseline..];
+    assert_eq!(submits.len(), 2);
+    assert!(submits[0].bcl.is_none());
+    assert_eq!(submits[0].rcl, (slot, 16));
+    assert_eq!(submits[0].target_gpu_va, gpu_va);
+    assert!(!submits[0].write_list);
+    assert!(submits[0].write_bos.is_empty());
+    assert_eq!(submits[1].bcl, Some((slot, 16)));
+    assert_eq!(submits[1].tile_alloc_gpu_va, 186732544);
+    assert_eq!(submits[1].tile_alloc_size, 524288);
+    assert!(!submits[1].write_list);
+    assert!(state.csd.contains(&[1, 2, 3, 4, 5, 6, 7]));
+    assert!(state.flips.contains(&true));
     assert!(state.bos.is_empty());
+}
+
+#[test]
+fn native_v3d_submit_write_list_parsing_and_errors() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = publish();
+    let (mut ctl, _fence, _v3d) = open_native();
+    let (slot, gpu_va) = alloc_slot(&mut ctl, "4096");
+    let (slot2, _) = alloc_slot(&mut ctl, "4096");
+
+    let baseline = state.lock().unwrap().submits.len();
+    let cmd = alloc::format!("submit-rcl {slot} 16 {gpu_va} write {slot}\n");
+    devgpu::write(&mut ctl, cmd.as_bytes(), 0).expect("submit-rcl write list");
+    let _: u64 = read_text(&mut ctl).trim().parse().unwrap();
+    let cmd = alloc::format!("submit {slot} 16 {slot} 16 {gpu_va} 186732544 524288 write\n");
+    devgpu::write(&mut ctl, cmd.as_bytes(), 0).expect("submit empty write list");
+    let _: u64 = read_text(&mut ctl).trim().parse().unwrap();
+    let cmd = alloc::format!(
+        "submit-rcl {slot} 16 {gpu_va}   write   {slot2}   {slot}   \n"
+    );
+    devgpu::write(&mut ctl, cmd.as_bytes(), 0).expect("submit-rcl multi write list");
+    let _: u64 = read_text(&mut ctl).trim().parse().unwrap();
+    {
+        let state = state.lock().unwrap();
+        let submits = &state.submits[baseline..];
+        assert_eq!(submits.len(), 3);
+        assert!(submits[0].write_list);
+        assert_eq!(submits[0].write_bos, vec![slot]);
+        assert!(submits[1].write_list);
+        assert!(submits[1].write_bos.is_empty());
+        assert!(submits[2].write_list);
+        assert_eq!(submits[2].write_bos, vec![slot2, slot]);
+    }
+
+    let malformed = [
+        alloc::format!("submit-rcl {slot} 16 {gpu_va} bogus\n"),
+        alloc::format!("submit {slot} 16 {slot} 16 {gpu_va} 186732544 524288 trailing\n"),
+        alloc::format!("submit-rcl {slot} 16 {gpu_va} write {slot} bogus\n"),
+        alloc::format!("submit-rcl {slot} 16 {gpu_va} write 4294967296\n"),
+        alloc::format!("submit {slot} 16 {slot} 16 {gpu_va} 186732544 524288 write -1\n"),
+        alloc::format!("submit-rcl {slot} 16 {gpu_va} write 999999\n"),
+    ];
+    for cmd in malformed {
+        assert!(devgpu::write(&mut ctl, cmd.as_bytes(), 0).is_err(), "{cmd}");
+    }
+    let baseline = state.lock().unwrap().submits.len();
+    let free = alloc::format!("free {slot}\nfree {slot2}\n");
+    devgpu::write(&mut ctl, free.as_bytes(), 0).expect("free");
+    assert_eq!(state.lock().unwrap().submits.len(), baseline);
+}
+
+#[test]
+fn native_v3d_stats_reset_and_selftest_verbs() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = publish();
+    let (mut ctl, mut fence, v3d) = open_native();
+
+    state.lock().unwrap().stats = NativeV3dStats {
+        attempted: 10,
+        completed: 9,
+        failed: 1,
+        busy_ns: 1000,
+        bin_ns: 400,
+        render_ns: 600,
+        resets: 2,
+        overflows: 3,
+        faults: 4,
+        timeouts: 5,
+        recoveries: 6,
+        recover_failed: 7,
+    };
+    let stats = devgpu::walk(&v3d, b"stats").expect("walk stats");
+    let mut stats = devgpu::open(&stats, crate::dat::OREAD).expect("open stats");
+    assert_eq!(
+        read_text(&mut stats),
+        "attempted 10 completed 9 failed 1 busy_ns 1000 bin_ns 400 render_ns 600 resets 2 overflows 3 faults 4 timeouts 5 recoveries 6 recover_failed 7\n"
+    );
+
+    let baseline = {
+        let state = state.lock().unwrap();
+        (state.resets, state.selftests)
+    };
+    devgpu::write(&mut ctl, b"reset\n", 0).expect("ctl reset");
+    devgpu::write(&mut fence, b"reset\n", 0).expect("fence reset");
+    devgpu::write(&mut ctl, b"selftest\n", 0).expect("ctl selftest");
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.resets, baseline.0 + 2);
+        assert_eq!(state.selftests, baseline.1 + 1);
+    }
+    assert!(devgpu::read(&mut ctl, &mut [0u8; 16], u64::MAX).is_err());
+
+    {
+        let mut state = state.lock().unwrap();
+        state.reset_fail = true;
+        state.selftest_fail = true;
+    }
+    assert!(devgpu::write(&mut ctl, b"selftest\n", 0).is_err());
+    assert!(devgpu::write(&mut ctl, b"reset\n", 0).is_err());
+    assert!(devgpu::write(&mut fence, b"reset\n", 0).is_err());
+    assert!(devgpu::write(&mut ctl, b"selftest extra\n", 0).is_err());
+    assert!(devgpu::write(&mut fence, b"reset extra\n", 0).is_err());
+    {
+        let mut state = state.lock().unwrap();
+        state.reset_fail = false;
+        state.selftest_fail = false;
+        assert_eq!(state.selftests, baseline.1 + 2);
+    }
+    assert!(devgpu::read(&mut ctl, &mut [0u8; 16], u64::MAX).is_err());
 }
 
 #[test]
 fn native_v3d_ctl_rejects_unknown_verbs_and_bad_hex() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     publish();
-    let root = devgpu::attach().expect("#G attach");
-    let v3d = devgpu::walk(&root, b"v3d").expect("walk v3d");
-    let ctl = devgpu::walk(&v3d, b"ctl").expect("walk ctl");
-    let mut ctl = devgpu::open(&ctl, crate::dat::ORDWR).expect("open ctl");
+    let (mut ctl, _fence, _v3d) = open_native();
     assert!(devgpu::write(&mut ctl, b"bogus\n", 0).is_err());
     devgpu::write(&mut ctl, b"alloc 64 64\n", 0).expect("alloc");
     let reply = read_text(&mut ctl);
