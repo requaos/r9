@@ -5,6 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use factotum::login::FileFactotum;
 use fbcons::Mode;
@@ -175,5 +176,10 @@ fn paint<T: DrawTransport + 'static>(
     prompt: &str,
     input: &str,
 ) -> io::Result<()> {
-    screen.paint(display, font, status, prompt, input)
+    screen.paint(display, font, status, prompt, input)?;
+    static PAINTED: AtomicBool = AtomicBool::new(false);
+    if !PAINTED.swap(true, Ordering::Relaxed) {
+        fbcons::timing::mark("login-first-paint");
+    }
+    Ok(())
 }

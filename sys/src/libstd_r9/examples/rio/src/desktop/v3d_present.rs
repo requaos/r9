@@ -94,6 +94,7 @@ impl V3dDesktop {
                             "rio: v3d 4.2 hardware presenter active ({}x{} {mode} via {prefix}/v3d)",
                             info.width, info.height
                         );
+                        crate::timing::mark("rio-v3d-ready");
                         return Some(Self::with_presenter(presenter));
                     }
                     Err(err) => {
@@ -326,6 +327,9 @@ impl V3dDesktop {
         }
 
         let presented = self.presenter.render(&scene)?;
+        if self.frames == 0 {
+            crate::timing::mark("rio-first-hardware-frame");
+        }
         self.frames += 1;
         self.cursor = Some((origin, pointer));
         self.snapshot = Some(snap);

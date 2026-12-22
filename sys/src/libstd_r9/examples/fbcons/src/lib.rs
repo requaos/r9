@@ -10,6 +10,7 @@
 
 pub mod font;
 pub mod screen;
+pub mod timing;
 
 use std::fs::OpenOptions;
 use std::io::Write;

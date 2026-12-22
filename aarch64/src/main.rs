@@ -8,6 +8,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod boot_time;
 mod cache;
 mod debugflags;
 mod deviceutil;
@@ -200,6 +201,7 @@ pub extern "C" fn main9(dtb_va: usize) {
             .unwrap()
     };
     let dtb_physrange = PhysRange::with_pa_len(PhysAddr::new((dtb_va - KZERO) as u64), dt.size());
+    boot_time::arm_from_dt(&dt);
 
     // Initrd discovery: the host places the image in
     // guest RAM via qemu's generic loader at a fixed PA — qemu's -initrd
@@ -275,10 +277,12 @@ pub extern "C" fn main9(dtb_va: usize) {
     allocator::heap_grows_from_the_page_allocator();
 
     platform::devcons::init(&dt);
+    boot_time::mark("kernel-console");
     println!();
     println!("r9 from the Internet");
     println!("DTB found at: {:#x}", dtb_va);
     println!("midr_el1: {:?}", registers::MidrEl1::read());
+    boot_time::mark("kernel-banner");
 
     #[cfg(not(platform = "virt"))]
     platform::mailbox::init(&dt);
@@ -353,6 +357,7 @@ pub extern "C" fn main9(dtb_va: usize) {
     // Consumed only by the dev_exec exec orchestration below.
     #[cfg(not(dev_exec))]
     let _ = initrd_img;
+    boot_time::mark("kernel-initrd");
 
     print_stacks();
 
@@ -449,6 +454,8 @@ pub extern "C" fn main9(dtb_va: usize) {
             Ok(()) => port::println!("gpu: boot check PASS"),
             Err(msg) => port::println!("gpu: boot check FAIL: {msg}"),
         }
+        #[cfg(dev_gpu)]
+        boot_time::mark("kernel-gpu");
 
         // The VirtIO-Sound bind (cfg(dev_audio)): four polled queues in
         // the same pre-unmask window; `#A/audiostat` is the gate's proof.
@@ -483,6 +490,7 @@ pub extern "C" fn main9(dtb_va: usize) {
             Ok(()) => port::println!("vm: boot check PASS"),
             Err(msg) => port::println!("vm: boot check FAIL: {msg}"),
         }
+        boot_time::mark("kernel-board-init");
 
         // Deliberate panic (dev_panic configs, e.g. --config virtpanic;
         // the hook itself is platform-agnostic): raise a sync exception
@@ -641,6 +649,12 @@ pub extern "C" fn main9(dtb_va: usize) {
         platform::pl011::init_rx();
         platform::gic::enable(platform::pl011::AUX_UART_INTID, 0xA0);
         platform::board::init_devices(&dt);
+        boot_time::mark("kernel-board-init");
+        boot_time::mark("kernel-gpu");
+        #[cfg(all(platform = "raspi4b", any(test, feature = "drv-bcm2711-v3d")))]
+        if platform::v3d::ready() {
+            boot_time::mark("kernel-v3d-ready");
+        }
 
         #[cfg(not(dev_exec))]
         {

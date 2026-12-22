@@ -3564,6 +3564,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         elapsed_ms(clock),
         |s: &Snapshot| prepare_snapshot(s, Some(screen_size(screen))),
     );
+    crate::timing::mark("rio-config-prepared");
     log_all(watcher.take_diagnostics());
     let launch = launch_plan(watcher.active().launch.as_ref());
 
@@ -3616,6 +3617,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let launch_actions = desktop.apply_launch(&launch);
     native.run(&mut desktop, launch_actions);
     native.sync_live_windows(&mut desktop);
+    crate::timing::mark("rio-startup-children-spawned");
     let mut pointer_at = desktop.mouse.xy;
     native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
 

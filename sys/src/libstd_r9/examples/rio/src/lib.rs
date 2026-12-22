@@ -19,6 +19,7 @@ pub mod scroll;
 pub mod shell_edit;
 pub mod shellfont;
 pub mod theme;
+pub mod timing;
 pub mod vdesk;
 pub mod wallpaper;
 pub mod wctl;

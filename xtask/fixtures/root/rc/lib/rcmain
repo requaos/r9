@@ -59,6 +59,10 @@ fn r9_activate {
 			}
 		}
 	}
+	if (~ $R9_BOOT_TIMING 1) {
+		if (/bin/test -x /bin/coreutils)
+			/bin/coreutils awk '{ if ($4 > 0) printf "rio: timing phase=activation-ready ms=%d\n", int($3 * 1000 / $4) }' '#c/time'
+	}
 }
 if(! ~ $#cflag 0){
 	if(flag l && /bin/test -r $home/lib/profile) . $home/lib/profile
