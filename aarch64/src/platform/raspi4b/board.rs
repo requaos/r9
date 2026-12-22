@@ -1852,7 +1852,12 @@ fn init_wifi(dt: &DeviceTree) {
     }
     let mut dev = Brcmf::with_config(
         WifiSdioBus::new(mmio),
-        BrcmfConfig { ctrl_poll_limit: 256, ..BrcmfConfig::default() },
+        BrcmfConfig {
+            poll_limit: 2000,
+            poll_delay_us: 1000,
+            ctrl_poll_limit: 512,
+            ..BrcmfConfig::default()
+        },
     );
     let boot_res: Result<()> = (|| {
         dev.init_sdio().map_err(|e| {
@@ -1869,35 +1874,30 @@ fn init_wifi(dt: &DeviceTree) {
             println!(
                 "raspi4b: wifi step=probe_chip err={e} clk={base_clk} div={run_div} r5={r5:#x} sts={sts:#x} irq={irq:#x} ctl0={ctl0:#x} ctl1={ctl1:#x} blks={blks:#x}"
             );
-            let _ = host.reset_dat();
-            let mut cccr = [0u8; 4];
-            let f0 = host.sdio_rw_extended(
-                drivers::sdhci::SdioRwExtended {
-                    write: false,
-                    func: 0,
-                    addr: 0,
-                    block_mode: false,
-                    increment: true,
-                    block_len: 4,
-                },
-                &mut cccr,
-            );
-            let f0_sts = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_PRESENT_STATE);
-            println!("raspi4b: wifi f0_cmd53={f0:?} cccr={cccr:02x?} sts={f0_sts:#x}");
             e
         })?;
-        println!("raspi4b: wifi chip={chip:#x}");
+        let wrap = dev.cr4_wrap_base();
+        println!("raspi4b: wifi chip={chip:#x} cr4_wrap={wrap:#x} fw={} nvram={}", fw.len(), nvram.len());
+        dev.halt_cr4().map_err(|e| {
+            println!("raspi4b: wifi step=halt_cr4 err={e}");
+            e
+        })?;
         let rstvec = dev.upload_firmware(&fw, &nvram).map_err(|e| {
             println!("raspi4b: wifi step=upload_firmware err={e}");
             e
         })?;
         dev.release_cr4(rstvec).map_err(|e| {
-            println!("raspi4b: wifi step=release_cr4 err={e}");
+            println!("raspi4b: wifi step=release_cr4 err={e} rstvec={rstvec:#x}");
             e
         })?;
-        let _ = dev.enable_ht_clock();
+        let ht = dev.enable_ht_clock();
         dev.wait_f2_ready().map_err(|e| {
-            println!("raspi4b: wifi step=wait_f2_ready err={e}");
+            let ioex = dev.bus().host().sdio_read_byte(0, drivers::brcmfmac::CCCR_IOEX).unwrap_or(0);
+            let iorx = dev.bus().host().sdio_read_byte(0, drivers::brcmfmac::CCCR_IORX).unwrap_or(0);
+            let clk = dev.bus().host().sdio_read_byte(1, drivers::brcmfmac::SBSDIO_FUNC1_CHIPCLKCSR).unwrap_or(0);
+            println!(
+                "raspi4b: wifi step=wait_f2_ready err={e} rstvec={rstvec:#x} ht={ht:?} ioex={ioex:#x} iorx={iorx:#x} clkcsr={clk:#x}"
+            );
             e
         })?;
         Ok(())

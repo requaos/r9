@@ -595,7 +595,8 @@ fn release_cr4_timeout_is_bounded() {
     let cfg = BrcmfConfig { poll_limit: 3, poll_delay_us: 5, ..BrcmfConfig::default() };
     let mut d = Brcmf::with_config(m, cfg);
     assert!(d.release_cr4(0).is_err());
-    let reset_off = BCMA_RESET_CTL | SBSDIO_SB_ACCESS_2_4B_FLAG;
+    let reset_off = ((BCM43456_CR4_WRAP_BASE + BCMA_RESET_CTL) & SBSDIO_SB_OFT_ADDR_MASK)
+        | SBSDIO_SB_ACCESS_2_4B_FLAG;
     let reads = d
         .bus()
         .log

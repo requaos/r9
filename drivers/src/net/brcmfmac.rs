@@ -58,6 +58,8 @@ pub const SBSDIO_SBWINDOW_MASK: u32 = 0xFFFF_8000;
 
 pub const CHIPCOMMON_BASE: u32 = 0x1800_0000;
 pub const CHIPCOMMON_CHIPID: u32 = CHIPCOMMON_BASE;
+pub const CHIPCOMMON_EROMPTR: u32 = CHIPCOMMON_BASE + 0xFC;
+pub const BCMA_CORE_ARM_CR4: u16 = 0x83E;
 pub const BCM43456_CHIP_ID: u32 = 0x4345;
 pub const CHIP_ID_MASK: u32 = 0xFFFF;
 pub const BCM43456_SOCRAM_BASE: u32 = 0x0019_8000;
@@ -69,7 +71,7 @@ pub const BCMA_RESET_CTL_RESET: u32 = 0x0001;
 pub const BCMA_IOCTL_CLK: u32 = 0x0001;
 pub const BCMA_IOCTL_FGC: u32 = 0x0002;
 pub const ARMCR4_BCMA_IOCTL_CPUHALT: u32 = 0x0020;
-pub const BCM43456_CR4_WRAP_BASE: u32 = 0x1810_0000;
+pub const BCM43456_CR4_WRAP_BASE: u32 = 0x1810_2000;
 
 pub const SDPCM_HW_HDR_LEN: usize = 4;
 pub const SDPCM_SW_HDR_LEN: usize = 8;
@@ -927,7 +929,83 @@ impl<B: SdioBus> Brcmf<B> {
             return Err("brcmf: unsupported chip id");
         }
         self.chip_id = Some(id);
+        if let Ok(Some(wrap)) = self.discover_cr4_wrap() {
+            self.cfg.cr4_wrap_base = wrap;
+        }
         Ok(id)
+    }
+
+    pub fn cr4_wrap_base(&self) -> u32 {
+        self.cfg.cr4_wrap_base
+    }
+
+    /// Walk the BCMA EROM pointed to by `CHIPCOMMON_EROMPTR` to locate the
+    /// ARM CR4 (`0x83E`) slave wrapper base address on real silicon.
+    pub fn discover_cr4_wrap(&mut self) -> Result<Option<u32>> {
+        let erom_base = self.backplane_read32(CHIPCOMMON_EROMPTR)?;
+        if erom_base < 0x1800_0000 || erom_base >= 0x1820_0000 || (erom_base & 3) != 0 {
+            return Ok(None);
+        }
+        let mut ptr = erom_base;
+        let mut cur_core: Option<u16> = None;
+        for _ in 0..256 {
+            let word = self.backplane_read32(ptr)?;
+            ptr = ptr.wrapping_add(4);
+            if word == 0xF || (word & 0x3) == 0 {
+                break;
+            }
+            let tag = word & 0x7;
+            if tag == 0x1 {
+                // Component Identifier A (CI_A): core id in bits [19:8].
+                let core_id = ((word >> 8) & 0xFFF) as u16;
+                cur_core = Some(core_id);
+                // Skip CI_B.
+                let _ = self.backplane_read32(ptr)?;
+                ptr = ptr.wrapping_add(4);
+            } else if tag == 0x5 {
+                // Address descriptor: type in bits [3:2] (2 = slave wrapper), 64-bit in bit 4,
+                // size type in bits [7:6] (3 = extra size word).
+                let addr_type = (word >> 2) & 0x3;
+                let is_64 = (word & (1 << 4)) != 0;
+                let size_type = (word >> 6) & 0x3;
+                let base = word & 0xFFFF_F000;
+                if is_64 {
+                    ptr = ptr.wrapping_add(4);
+                }
+                if size_type == 3 {
+                    let sz = self.backplane_read32(ptr)?;
+                    ptr = ptr.wrapping_add(4);
+                    if (sz & (1 << 4)) != 0 {
+                        ptr = ptr.wrapping_add(4);
+                    }
+                }
+                if cur_core == Some(BCMA_CORE_ARM_CR4) && addr_type == 2 && base != 0 {
+                    return Ok(Some(base));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Halt ARM CR4 in reset before uploading firmware into TCMA/SOCRAM.
+    pub fn halt_cr4(&mut self) -> Result<()> {
+        let wrap = self.cfg.cr4_wrap_base;
+        let ioctl = wrap + BCMA_IOCTL;
+        let reset_ctl = wrap + BCMA_RESET_CTL;
+        self.backplane_write32(ioctl, ARMCR4_BCMA_IOCTL_CPUHALT | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK)?;
+        self.backplane_write32(reset_ctl, BCMA_RESET_CTL_RESET)?;
+        self.bus.delay_us(10);
+        self.poll_backplane(
+            reset_ctl,
+            BCMA_RESET_CTL_RESET,
+            BCMA_RESET_CTL_RESET,
+            "brcmf: cr4 halt timeout",
+        )?;
+        self.backplane_write32(reset_ctl, 0)?;
+        self.bus.delay_us(10);
+        self.poll_backplane(reset_ctl, BCMA_RESET_CTL_RESET, 0, "brcmf: cr4 halt release timeout")?;
+        self.backplane_write32(ioctl, ARMCR4_BCMA_IOCTL_CPUHALT | BCMA_IOCTL_CLK)?;
+        Ok(())
     }
 
     pub fn upload_firmware(&mut self, fw: &[u8], nvram_txt: &[u8]) -> Result<u32> {

@@ -929,13 +929,25 @@ impl Mnt {
     }
 
     fn alloc_tag(&self) -> u16 {
-        let node = LockNode::new();
-        let mut a = self.alloc.lock(&node);
-        let tag = a.next_tag;
-        // NOTAG stays reserved; 0 is never issued (devmnt.c's mntreset);
-        // the callback space 0x8000..=0xFFFE is never a client tag.
-        a.next_tag = if tag == CLIENT_TAG_MAX { 1 } else { tag + 1 };
-        tag
+        let alloc_node = LockNode::new();
+        let mut a = self.alloc.lock(&alloc_node);
+        let q_node = LockNode::new();
+        let q = self.queue.lock(&q_node);
+        let start = a.next_tag;
+        let mut tag = start;
+        loop {
+            let next = if tag == CLIENT_TAG_MAX { 1 } else { tag + 1 };
+            if !q.iter().any(|s| s.tag == tag) {
+                a.next_tag = next;
+                return tag;
+            }
+            tag = next;
+            if tag == start {
+                // Every client tag is somehow outstanding; advance and return.
+                a.next_tag = if tag == CLIENT_TAG_MAX { 1 } else { tag + 1 };
+                return tag;
+            }
+        }
     }
 
     /// Serialize complete frames through the write token so concurrent
