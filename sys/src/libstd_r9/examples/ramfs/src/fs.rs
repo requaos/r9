@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use r9_9p::{
     DMDIR, DMEXCL, Fid, Handler, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, Qid, Result, Stat,
+    VolatilityClass,
 };
 
 /// `PATHMAX`: the longest path element a Plan 9 name may be.
@@ -623,6 +624,10 @@ impl Handler for RamFs {
         if aux.rclose {
             self.remove_at_clunk(aux.node);
         }
+    }
+
+    fn volatility(&self, _fid: &Fid<Aux>) -> VolatilityClass {
+        VolatilityClass::Leased
     }
 }
 

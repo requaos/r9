@@ -6,7 +6,9 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 
 use r9_9p::{
-    DMDIR, DMEXCL, Msg, ORCLOSE, ORDWR, OREAD, OWRITE, Qid, Stat, Type, read_message, write_message,
+    COMPOUND_OK, DMDIR, DMEXCL, Exts, FID_CURRENT, Msg, NOFID, NOTAG, ORCLOSE, ORDWR, OREAD,
+    OTRUNC, OWRITE, Qid, Stat, Type, VERSION_EXTENDED, VolatilityClass, decode_ext_msg,
+    encode_ext_msg, read_message, write_message,
 };
 use ramfs::RamFs;
 
@@ -624,4 +626,321 @@ fn std_set_times_records_set_the_mtime_and_leave_the_rest() {
     client.walk(3, 4, &[b"f"]).unwrap();
     assert!(client.wstat(4, times_record(None, Some(9))).is_err());
     assert_eq!(client.stat(1).unwrap().mtime, 6);
+}
+
+struct ExtClient {
+    stream: TcpStream,
+    tag: u16,
+}
+
+impl ExtClient {
+    fn connect() -> ExtClient {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut fs = RamFs::new();
+            let _ = r9_9p::serve(&mut stream, &mut fs);
+        });
+        let mut client = ExtClient { stream: TcpStream::connect(address).unwrap(), tag: 1 };
+        client.version_extended(128 * 1024);
+        client
+    }
+
+    fn tag(&mut self) -> u16 {
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        tag
+    }
+
+    fn version_extended(&mut self, msize: u32) {
+        let asked =
+            Msg::Tversion { tag: NOTAG, msize, version: VERSION_EXTENDED.to_vec() };
+        write_message(&mut self.stream, &asked.to_vec().unwrap()).unwrap();
+        let bytes = read_message(&mut self.stream, 256 * 1024).unwrap().expect("a version reply");
+        let (reply, took) = Msg::decode(&bytes).expect("a classic version reply");
+        assert_eq!(took, bytes.len());
+        match reply {
+            Msg::Rversion { msize: answered, version, .. } => {
+                assert_eq!(version, VERSION_EXTENDED);
+                assert_eq!(answered, msize);
+            }
+            other => panic!("version answered {other:?}"),
+        }
+    }
+
+    fn send_ext(&mut self, message: &Msg) {
+        let frame = encode_ext_msg(message, &Exts::default()).expect("an extended frame");
+        write_message(&mut self.stream, &frame).unwrap();
+    }
+
+    fn recv_ext(&mut self) -> (Msg, Exts) {
+        let bytes = read_message(&mut self.stream, 256 * 1024).unwrap().expect("a reply frame");
+        let (message, frame) = decode_ext_msg(&bytes).expect("a decoding extended reply");
+        (message, frame.exts)
+    }
+
+    fn call(&mut self, message: Msg) -> (Msg, Exts) {
+        self.send_ext(&message);
+        self.recv_ext()
+    }
+
+    fn call_with_tag(&mut self, make: impl FnOnce(u16) -> Msg) -> (Msg, Exts) {
+        let tag = self.tag();
+        self.call(make(tag))
+    }
+
+    fn recv_revoke(&mut self) -> (u16, u64, u64, u8) {
+        let (message, _) = self.recv_ext();
+        match message {
+            Msg::TleaseRevoke {
+                tag,
+                qid_path,
+                lease_gen,
+                target_mode,
+                num_blocks,
+                block_ranges,
+            } => {
+                assert!((0x8000..=0xFFFE).contains(&tag), "callback tag {tag:#x}");
+                assert_eq!(num_blocks, 1);
+                assert_eq!(block_ranges.len(), 8);
+                assert_eq!(&block_ranges[..4], &0u32.to_le_bytes());
+                assert_eq!(&block_ranges[4..], &u32::MAX.to_le_bytes());
+                (tag, qid_path, lease_gen, target_mode)
+            }
+            other => panic!("expected Tlease_revoke callback, got {other:?}"),
+        }
+    }
+
+    fn compound(&mut self, ops: &[Msg]) -> Msg {
+        let mut op_stream = Vec::new();
+        for op in ops {
+            op_stream.extend_from_slice(&op.to_vec().expect("a compound op"));
+        }
+        let tag = self.tag();
+        let (reply, _) =
+            self.call(Msg::Tcompound { tag, num_ops: ops.len() as u16, op_stream });
+        reply
+    }
+}
+
+fn volatility_class(exts: &Exts) -> u8 {
+    assert_eq!(exts.mask() & r9_9p::tlv::EXT_QID_VOLATILITY, r9_9p::tlv::EXT_QID_VOLATILITY);
+    exts.qid_volatility.expect("EXT_QID_VOLATILITY").class
+}
+
+fn compound_results(reply: Msg) -> Vec<Msg> {
+    match reply {
+        Msg::Rcompound { num_completed, status, result_stream, .. } => {
+            assert_eq!(status, COMPOUND_OK);
+            let mut results = Vec::new();
+            let mut rest = result_stream.as_slice();
+            while !rest.is_empty() {
+                let (message, took) = Msg::decode(rest).expect("a compound result");
+                results.push(message);
+                rest = &rest[took..];
+            }
+            assert_eq!(results.len() as u16, num_completed);
+            results
+        }
+        other => panic!("compound answered {other:?}"),
+    }
+}
+
+#[test]
+fn extended_dialect_reports_leased_and_emits_revoke_callbacks() {
+    let mut client = ExtClient::connect();
+    let (reply, exts) = client.call_with_tag(|tag| Msg::Tattach {
+        tag,
+        fid: 1,
+        afid: NOFID,
+        uname: b"glenda".to_vec(),
+        aname: Vec::new(),
+    });
+    let root_path = match reply {
+        Msg::Rattach { qid, .. } => qid.path,
+        other => panic!("attach answered {other:?}"),
+    };
+    assert_eq!(volatility_class(&exts), 0x40);
+    let volatility = exts.qid_volatility.unwrap();
+    assert_eq!(volatility.class, VolatilityClass::Leased.as_byte());
+    assert_eq!((volatility.lease_gen, volatility.granted_mode), (1, 0));
+
+    let (reply, exts) = client.call_with_tag(|tag| Msg::Twalk {
+        tag,
+        fid: 1,
+        newfid: 2,
+        wname: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rwalk { wqid, .. } if wqid.is_empty()));
+    assert_eq!(volatility_class(&exts), 0x40);
+    assert_eq!(exts.qid_volatility.unwrap().lease_gen, 1);
+
+    let (reply, exts) = client.call_with_tag(|tag| Msg::Tcreate {
+        tag,
+        fid: 2,
+        name: b"f".to_vec(),
+        perm: 0o666,
+        mode: ORDWR,
+    });
+    let file_path = match reply {
+        Msg::Rcreate { qid, .. } => qid.path,
+        other => panic!("create answered {other:?}"),
+    };
+    assert_eq!(volatility_class(&exts), 0x40);
+    let volatility = exts.qid_volatility.unwrap();
+    assert_eq!((volatility.lease_gen, volatility.granted_mode), (1, 2));
+    let (first_tag, path, lease_gen, target) = client.recv_revoke();
+    assert_eq!(first_tag, 0x8000);
+    assert_eq!((path, lease_gen, target), (root_path, 2, 2));
+
+    let (reply, exts) = client.call_with_tag(|tag| Msg::Twalk {
+        tag,
+        fid: 1,
+        newfid: 3,
+        wname: vec![b"f".to_vec()],
+    });
+    assert!(matches!(reply, Msg::Rwalk { wqid, .. } if wqid.len() == 1));
+    assert_eq!(volatility_class(&exts), 0x40);
+    assert_eq!(exts.qid_volatility.unwrap().lease_gen, 1);
+
+    let (reply, exts) = client.call_with_tag(|tag| Msg::Topen { tag, fid: 3, mode: ORDWR });
+    match reply {
+        Msg::Ropen { qid, .. } => assert_eq!(qid.path, file_path),
+        other => panic!("open answered {other:?}"),
+    }
+    assert_eq!(volatility_class(&exts), 0x40);
+    let volatility = exts.qid_volatility.unwrap();
+    assert_eq!((volatility.lease_gen, volatility.granted_mode), (1, 2));
+
+    let (reply, _) = client.call_with_tag(|tag| Msg::Twrite {
+        tag,
+        fid: 3,
+        offset: 0,
+        data: b"abc".to_vec(),
+    });
+    match reply {
+        Msg::Rwrite { count, .. } => assert_eq!(count, 3),
+        other => panic!("write answered {other:?}"),
+    }
+    let (write_tag, path, lease_gen, target) = client.recv_revoke();
+    assert_eq!(write_tag, 0x8001);
+    assert_eq!((path, lease_gen, target), (file_path, 2, 2));
+
+    let record = wstat_record(b"", Some(0o600)).unwrap();
+    let (reply, _) = client.call_with_tag(|tag| Msg::Twstat { tag, fid: 3, stat: record });
+    assert!(matches!(reply, Msg::Rwstat { .. }));
+    let (wstat_tag, path, lease_gen, target) = client.recv_revoke();
+    assert_eq!(wstat_tag, 0x8002);
+    assert_eq!((path, lease_gen, target), (file_path, 3, 2));
+
+    let (reply, exts) = client.call_with_tag(|tag| Msg::Twalk {
+        tag,
+        fid: 1,
+        newfid: 4,
+        wname: vec![b"f".to_vec()],
+    });
+    assert!(matches!(reply, Msg::Rwalk { .. }));
+    assert_eq!(exts.qid_volatility.unwrap().lease_gen, 3);
+    let (reply, exts) =
+        client.call_with_tag(|tag| Msg::Topen { tag, fid: 4, mode: OREAD | OTRUNC });
+    assert!(matches!(reply, Msg::Ropen { .. }));
+    assert_eq!(volatility_class(&exts), 0x40);
+    let (trunc_tag, path, lease_gen, target) = client.recv_revoke();
+    assert_eq!(trunc_tag, 0x8003);
+    assert_eq!((path, lease_gen, target), (file_path, 4, 2));
+
+    let (reply, _) = client.call_with_tag(|tag| Msg::Tremove { tag, fid: 4 });
+    assert!(matches!(reply, Msg::Rremove { .. }));
+    let (remove_tag, path, lease_gen, target) = client.recv_revoke();
+    assert_eq!(remove_tag, 0x8004);
+    assert_eq!((path, lease_gen, target), (file_path, 5, 2));
+
+    client.send_ext(&Msg::RleaseAck {
+        tag: remove_tag,
+        qid_path: path,
+        lease_gen,
+        client_status: 0,
+    });
+    let (reply, _) = client.call_with_tag(|tag| Msg::Tstat { tag, fid: 1 });
+    match reply {
+        Msg::Rstat { stat, .. } => assert_eq!(Stat::decode(&stat).unwrap().0.name, b"."),
+        other => panic!("stat after lease ack answered {other:?}"),
+    }
+    let (reply, _) = client.call_with_tag(|tag| Msg::Twalk {
+        tag,
+        fid: 1,
+        newfid: 5,
+        wname: vec![b"f".to_vec()],
+    });
+    match reply {
+        Msg::Rerror { ename, .. } => assert_eq!(ename, b"file does not exist"),
+        other => panic!("walk of removed file answered {other:?}"),
+    }
+}
+
+#[test]
+fn extended_compound_scripts_serve_walk_stat_and_read() {
+    let mut client = ExtClient::connect();
+    let (reply, _) = client.call_with_tag(|tag| Msg::Tattach {
+        tag,
+        fid: 1,
+        afid: NOFID,
+        uname: b"glenda".to_vec(),
+        aname: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rattach { .. }));
+    let (reply, _) = client.call_with_tag(|tag| Msg::Twalk {
+        tag,
+        fid: 1,
+        newfid: 2,
+        wname: Vec::new(),
+    });
+    assert!(matches!(reply, Msg::Rwalk { .. }));
+    let (reply, _) = client.call_with_tag(|tag| Msg::Tcreate {
+        tag,
+        fid: 2,
+        name: b"f".to_vec(),
+        perm: 0o666,
+        mode: ORDWR,
+    });
+    assert!(matches!(reply, Msg::Rcreate { .. }));
+    let _ = client.recv_revoke();
+    let (reply, _) = client.call_with_tag(|tag| Msg::Twrite {
+        tag,
+        fid: 2,
+        offset: 0,
+        data: b"hi".to_vec(),
+    });
+    assert!(matches!(reply, Msg::Rwrite { count: 2, .. }));
+    let _ = client.recv_revoke();
+
+    let results = compound_results(client.compound(&[
+        Msg::Twalk { tag: 100, fid: 1, newfid: FID_CURRENT, wname: vec![b"f".to_vec()] },
+        Msg::Tstat { tag: 101, fid: FID_CURRENT },
+        Msg::Tclunk { tag: 102, fid: FID_CURRENT },
+    ]));
+    assert!(matches!(&results[0], Msg::Rwalk { wqid, .. } if wqid.len() == 1));
+    match &results[1] {
+        Msg::Rstat { stat, .. } => {
+            let stat = Stat::decode(stat).unwrap().0;
+            assert_eq!((stat.name.as_slice(), stat.length), (&b"f"[..], 2));
+        }
+        other => panic!("compound stat result {other:?}"),
+    }
+    assert!(matches!(results[2], Msg::Rclunk { .. }));
+
+    let results = compound_results(client.compound(&[
+        Msg::Twalk { tag: 110, fid: 1, newfid: FID_CURRENT, wname: vec![b"f".to_vec()] },
+        Msg::Topen { tag: 111, fid: FID_CURRENT, mode: OREAD },
+        Msg::Tread { tag: 112, fid: FID_CURRENT, offset: 0, count: 10 },
+        Msg::Tclunk { tag: 113, fid: FID_CURRENT },
+    ]));
+    assert!(matches!(&results[0], Msg::Rwalk { wqid, .. } if wqid.len() == 1));
+    assert!(matches!(&results[1], Msg::Ropen { .. }));
+    match &results[2] {
+        Msg::Rread { data, .. } => assert_eq!(data, b"hi"),
+        other => panic!("compound read result {other:?}"),
+    }
+    assert!(matches!(results[3], Msg::Rclunk { .. }));
 }

@@ -1,7 +1,9 @@
 //! The 9P2000 server for a [`Archive`]: a tree built once, blocks read on
 //! demand, and every mutation refused with the donor's words.
 
-use r9_9p::{DMDIR, Fid, Handler, OEXEC, ORDWR, OREAD, OTRUNC, OWRITE, Qid, Result, Stat};
+use r9_9p::{
+    DMDIR, Fid, Handler, OEXEC, ORDWR, OREAD, OTRUNC, OWRITE, Qid, Result, Stat, VolatilityClass,
+};
 
 use crate::image::{Archive, Entry};
 
@@ -320,6 +322,10 @@ impl Handler for PaqFs {
     fn wstat(&mut self, fid: &mut Fid<Aux>, stat: &Stat) -> Result<()> {
         let _ = (fid, stat);
         Err(ERDONLY.into())
+    }
+
+    fn volatility(&self, _fid: &Fid<Aux>) -> VolatilityClass {
+        VolatilityClass::Immutable
     }
 }
 
