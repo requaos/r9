@@ -696,6 +696,11 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
         if buf.is_empty() {
             return Ok(());
         }
+        let fblk = if func == drivers::brcmfmac::SDIO_FUNC1 {
+            usize::from(drivers::brcmfmac::SDIO_F1_BLOCK_SIZE)
+        } else {
+            usize::from(drivers::brcmfmac::SDIO_F2_BLOCK_SIZE)
+        };
         if block_mode {
             let req = drivers::sdhci::SdioRwExtended {
                 write: false,
@@ -703,24 +708,39 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
                 addr,
                 block_mode: true,
                 increment: incr,
-                block_len: 512,
+                block_len: fblk,
             };
             return self.host.sdio_rw_extended(req, buf);
         }
         let mut done = 0usize;
         while done < buf.len() {
-            let n = (buf.len() - done).min(512);
+            let rem = buf.len() - done;
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
-            let req = drivers::sdhci::SdioRwExtended {
-                write: false,
-                func,
-                addr: chunk_addr,
-                block_mode: false,
-                increment: incr,
-                block_len: n,
-            };
-            self.host.sdio_rw_extended(req, &mut buf[done..done + n])?;
-            done += n;
+            if rem >= fblk {
+                let blocks = (rem / fblk).min(512);
+                let n = blocks * fblk;
+                let req = drivers::sdhci::SdioRwExtended {
+                    write: false,
+                    func,
+                    addr: chunk_addr,
+                    block_mode: true,
+                    increment: incr,
+                    block_len: fblk,
+                };
+                self.host.sdio_rw_extended(req, &mut buf[done..done + n])?;
+                done += n;
+            } else {
+                let req = drivers::sdhci::SdioRwExtended {
+                    write: false,
+                    func,
+                    addr: chunk_addr,
+                    block_mode: false,
+                    increment: incr,
+                    block_len: rem,
+                };
+                self.host.sdio_rw_extended(req, &mut buf[done..done + rem])?;
+                done += rem;
+            }
         }
         Ok(())
     }
@@ -736,23 +756,44 @@ impl drivers::brcmfmac::SdioBus for WifiSdioBus<'_> {
         if data.is_empty() {
             return Ok(());
         }
-        let mut scratch = [0u8; 512];
+        let fblk = if func == drivers::brcmfmac::SDIO_FUNC1 {
+            usize::from(drivers::brcmfmac::SDIO_F1_BLOCK_SIZE)
+        } else {
+            usize::from(drivers::brcmfmac::SDIO_F2_BLOCK_SIZE)
+        };
+        let mut scratch = [0u8; 4096];
         let mut done = 0usize;
         while done < data.len() {
-            let n = if block_mode { 512.min(data.len() - done) } else { (data.len() - done).min(512) };
-            if n > scratch.len() {
-                return Err("wifi-sdio: write chunk too large");
-            }
-            scratch[..n].copy_from_slice(&data[done..done + n]);
+            let rem = data.len() - done;
             let chunk_addr = if incr { addr.wrapping_add(done as u32) } else { addr };
-            let use_block = block_mode && n == 512;
+            if block_mode || rem >= fblk {
+                let max_blocks = (scratch.len() / fblk).min(512);
+                let blocks = (rem / fblk).min(max_blocks);
+                if blocks > 0 {
+                    let n = blocks * fblk;
+                    scratch[..n].copy_from_slice(&data[done..done + n]);
+                    let req = drivers::sdhci::SdioRwExtended {
+                        write: true,
+                        func,
+                        addr: chunk_addr,
+                        block_mode: true,
+                        increment: incr,
+                        block_len: fblk,
+                    };
+                    self.host.sdio_rw_extended(req, &mut scratch[..n])?;
+                    done += n;
+                    continue;
+                }
+            }
+            let n = rem.min(fblk);
+            scratch[..n].copy_from_slice(&data[done..done + n]);
             let req = drivers::sdhci::SdioRwExtended {
                 write: true,
                 func,
                 addr: chunk_addr,
-                block_mode: use_block,
+                block_mode: false,
                 increment: incr,
-                block_len: if use_block { 512 } else { n },
+                block_len: n,
             };
             self.host.sdio_rw_extended(req, &mut scratch[..n])?;
             done += n;

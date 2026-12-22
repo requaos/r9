@@ -229,28 +229,80 @@ impl Image {
     }
 
     /// Read back an R,G,B,A byte raster covering `r` via `'r'` (`unloadimage`).
+    /// Chunks large rectangles into horizontal strips <= 128 KiB so each reply
+    /// fits within the kernel's `MAX_IO_PIN` (256 KiB) read cap.
     pub fn unload_rgba(&self, r: Rectangle) -> io::Result<Vec<u8>> {
+        const MAX_UNLOAD_CHUNK: usize = 128 * 1024;
         let bpp = self.channel.bytes_per_pixel();
         if bpp == 0 || r.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unload_rgba: invalid rect or channel"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unload_rgba: invalid rect or channel",
+            ));
         }
-        let need = (r.dx() as usize)
-            .checked_mul(r.dy() as usize)
-            .and_then(|px| px.checked_mul(bpp))
+        let width = r.dx() as usize;
+        let height = r.dy() as usize;
+        let row_bytes = width
+            .checked_mul(bpp)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unload_rgba: row overflow"))?;
+        let total_raw = row_bytes
+            .checked_mul(height)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unload_rgba: size overflow"))?;
-        let packet = wire::encode_unload(self.id, r);
+        let mut raw = vec![0u8; total_raw];
         let mut inner = self.inner.borrow_mut();
-        inner.queue(&packet)?;
-        inner.flush_pending()?;
-        let mut raw = vec![0u8; need];
-        let mut filled = 0usize;
-        while filled < need {
-            let n = inner.read_reply(&mut raw[filled..])?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unload_rgba: short reply"));
+
+        let rows_per_chunk = (MAX_UNLOAD_CHUNK / row_bytes.max(1)).max(1) as i32;
+        if row_bytes <= MAX_UNLOAD_CHUNK {
+            let mut y = r.min.y;
+            while y < r.max.y {
+                let y1 = (y + rows_per_chunk).min(r.max.y);
+                let sub = Rectangle::from_coords(r.min.x, y, r.max.x, y1);
+                let need = (y1 - y) as usize * row_bytes;
+                let off = (y - r.min.y) as usize * row_bytes;
+                let packet = wire::encode_unload(self.id, sub);
+                inner.queue(&packet)?;
+                inner.flush_pending()?;
+                let mut filled = 0usize;
+                while filled < need {
+                    let n = inner.read_reply(&mut raw[off + filled..off + need])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unload_rgba: short reply",
+                        ));
+                    }
+                    filled += n;
+                }
+                y = y1;
             }
-            filled += n;
+        } else {
+            let strip_px = (MAX_UNLOAD_CHUNK / bpp).max(1) as i32;
+            for y in r.min.y..r.max.y {
+                let mut x = r.min.x;
+                while x < r.max.x {
+                    let x1 = (x + strip_px).min(r.max.x);
+                    let sub = Rectangle::from_coords(x, y, x1, y + 1);
+                    let need = (x1 - x) as usize * bpp;
+                    let off = (y - r.min.y) as usize * row_bytes + (x - r.min.x) as usize * bpp;
+                    let packet = wire::encode_unload(self.id, sub);
+                    inner.queue(&packet)?;
+                    inner.flush_pending()?;
+                    let mut filled = 0usize;
+                    while filled < need {
+                        let n = inner.read_reply(&mut raw[off + filled..off + need])?;
+                        if n == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unload_rgba: short reply",
+                            ));
+                        }
+                        filled += n;
+                    }
+                    x = x1;
+                }
+            }
         }
+        drop(inner);
         self.channel
             .unpack_rgba(r, &raw)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unload_rgba: unpack failed"))

@@ -1865,9 +1865,25 @@ fn init_wifi(dt: &DeviceTree) {
             let ctl0 = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_HOST_CONTROL1);
             let ctl1 = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_CLOCK_CONTROL);
             let blks = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_BLOCK_SIZE);
+            let r5 = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_RESPONSE0);
             println!(
-                "raspi4b: wifi step=probe_chip err={e} clk={base_clk} div={run_div} sts={sts:#x} irq={irq:#x} ctl0={ctl0:#x} ctl1={ctl1:#x} blks={blks:#x}"
+                "raspi4b: wifi step=probe_chip err={e} clk={base_clk} div={run_div} r5={r5:#x} sts={sts:#x} irq={irq:#x} ctl0={ctl0:#x} ctl1={ctl1:#x} blks={blks:#x}"
             );
+            let _ = host.reset_dat();
+            let mut cccr = [0u8; 4];
+            let f0 = host.sdio_rw_extended(
+                drivers::sdhci::SdioRwExtended {
+                    write: false,
+                    func: 0,
+                    addr: 0,
+                    block_mode: false,
+                    increment: true,
+                    block_len: 4,
+                },
+                &mut cccr,
+            );
+            let f0_sts = drivers::sdhci::SdhciRegs::read32(mmio, drivers::sdhci::REG_PRESENT_STATE);
+            println!("raspi4b: wifi f0_cmd53={f0:?} cccr={cccr:02x?} sts={f0_sts:#x}");
             e
         })?;
         println!("raspi4b: wifi chip={chip:#x}");

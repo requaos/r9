@@ -28,7 +28,7 @@ use crate::window::WinId;
 const MENU_FONT_ID: u32 = 0xFFFF_0001;
 const CURSOR_FONT_ID: u32 = 0xFFFF_0002;
 const GUI_FONT_BASE: u32 = 0x8000_0000;
-const GUI_TILE_MAX: u32 = 512;
+const GUI_TILE_MAX: u32 = 256;
 
 /// Source of live `/dev/draw` GUI sub-window pixels (`clock`, `stats`, `netmgr`).
 pub(super) trait GuiPixels {
@@ -209,15 +209,30 @@ impl V3dDesktop {
         self.gui_cache.retain(|&id, _| snap.windows.iter().any(|w| w.id == id && w.live_gui));
 
         // Update any new, resized, or damaged GUI windows in the polychrome atlas.
+        let mut reset_happened = false;
         for w in snap.windows.iter().filter(|w| w.live_gui) {
             let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
             let needs_upload = full
+                || reset_happened
                 || self.gui_cache.get(&w.id).is_none_or(|c| c.rect != publish)
                 || damaged_rects.iter().any(|d| d.intersect(publish).is_some());
             if needs_upload
                 && let Some(rgba) = gui.read_rgba(w.id, publish)
             {
-                self.upload_gui_window(w.id, publish, &rgba);
+                if self.upload_gui_window(w.id, publish, &rgba) {
+                    reset_happened = true;
+                }
+            }
+        }
+        if reset_happened {
+            for w in snap.windows.iter().filter(|w| w.live_gui) {
+                if self.gui_cache.contains_key(&w.id) {
+                    continue;
+                }
+                let Some(publish) = desk.geometry(w.id).and_then(|g| g.publish()) else { continue };
+                if let Some(rgba) = gui.read_rgba(w.id, publish) {
+                    let _ = self.upload_gui_window(w.id, publish, &rgba);
+                }
             }
         }
 
@@ -581,11 +596,11 @@ impl V3dDesktop {
         self.cursor_tile = None;
     }
 
-    fn upload_gui_window(&mut self, win_id: WinId, rect: Rectangle, rgba: &[u8]) {
+    fn upload_gui_window(&mut self, win_id: WinId, rect: Rectangle, rgba: &[u8]) -> bool {
         let w = rect.dx().max(0) as u32;
         let h = rect.dy().max(0) as u32;
         if w == 0 || h == 0 || rgba.len() != (w as usize * h as usize * 4) {
-            return;
+            return false;
         }
         // Fast path: same geometry -> overwrite existing tiles in-place.
         if let Some(cached) = self.gui_cache.get(&win_id)
@@ -600,10 +615,11 @@ impl V3dDesktop {
                 }
             }
             if ok {
-                return;
+                return false;
             }
         }
         // Allocate (or reallocate) shelf-packed tiles <= 512x512.
+        let mut did_reset = false;
         for attempt in 0..2 {
             let mut tiles = Vec::new();
             let mut exhausted = false;
@@ -636,7 +652,7 @@ impl V3dDesktop {
                             exhausted = true;
                             break;
                         }
-                        Err(_) => return,
+                        Err(_) => return did_reset,
                     }
                     tile_idx = tile_idx.wrapping_add(1);
                     x = x1;
@@ -648,12 +664,14 @@ impl V3dDesktop {
             }
             if !exhausted {
                 self.gui_cache.insert(win_id, CachedGui { rect, tiles });
-                return;
+                return did_reset;
             }
             if attempt == 0 {
                 self.reset_polychrome();
+                did_reset = true;
             }
         }
+        did_reset
     }
 }
 

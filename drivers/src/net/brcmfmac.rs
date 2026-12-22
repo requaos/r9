@@ -838,6 +838,12 @@ impl<B: SdioBus> Brcmf<B> {
             SBSDIO_ALP_AVAIL,
             "brcmf: ALP clock timeout",
         )?;
+        // Switch the backplane clock mux onto ALP so Func 1 CMD53 backplane reads complete.
+        self.bus.cmd52_write(
+            SDIO_FUNC1,
+            SBSDIO_FUNC1_CHIPCLKCSR,
+            SBSDIO_FORCE_HW_CLKREQ_OFF | SBSDIO_ALP_AVAIL_REQ | SBSDIO_FORCE_ALP,
+        )?;
         Ok(())
     }
 
