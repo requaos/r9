@@ -1188,8 +1188,11 @@ fn scan_events_dedup_sort_and_scan_blocking() {
     assert_eq!(entries[1].bssid, [1; 6]);
     assert_eq!(entries[1].rssi, -40);
     assert_eq!(entries[1].security, WifiSecurity::Open);
-    assert_eq!(d.bus().dcmd_reqs.last().unwrap().cmd, BRCMF_C_SCAN);
-    assert!(d.bus().dcmd_reqs.last().unwrap().set);
+    let last_req = d.bus().dcmd_reqs.last().unwrap();
+    assert_eq!(last_req.cmd, BRCMF_C_SET_VAR);
+    assert!(last_req.set);
+    assert!(last_req.payload.starts_with(b"escan\0"));
+    assert_eq!(last_req.payload.len(), 6 + 72);
     assert_eq!(d.scan_results(), &entries[..]);
 }
 

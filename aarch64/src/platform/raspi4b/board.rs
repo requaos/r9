@@ -1489,7 +1489,7 @@ fn wifi_scan() -> Result<Vec<WifiScanEntry>> {
         let Some(live) = guard.as_mut() else {
             return Err("wifi: not initialized");
         };
-        let res = live.dev.scan_blocking(2000);
+        let res = live.dev.scan_blocking(5000);
         drain_wifi_rx_locked(live, &mut rx_frames);
         res
     };
@@ -1913,6 +1913,9 @@ fn init_wifi(dt: &DeviceTree) {
             return;
         }
     };
+    if let Err(e) = dev.bring_up(&clm) {
+        println!("raspi4b: wifi bring_up warn: {e}");
+    }
     let _ = dev.enable_sdio_irq();
     {
         let node = LockNode::new();
