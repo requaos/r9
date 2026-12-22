@@ -229,6 +229,50 @@ impl GlyphAtlas {
         Ok(tile)
     }
 
+    /// Overwrite an existing tile's pixels in-place and queue its upload.
+    pub fn update(&mut self, key: GlyphKey, pixels: &[u8]) -> Result<AtlasTile, AtlasError> {
+        let tile = *self.tiles.get(&key).ok_or(AtlasError::EmptyTile)?;
+        let bpp = key.kind.bytes_per_pixel();
+        let expected = tile.rect.width as usize * tile.rect.height as usize * bpp;
+        if pixels.len() != expected {
+            return Err(AtlasError::InvalidPixels { expected, actual: pixels.len() });
+        }
+        let plane = match key.kind {
+            AtlasKind::Monochrome => &mut self.mono,
+            AtlasKind::Polychrome => &mut self.poly,
+        };
+        let stride = plane.width as usize * bpp;
+        for row in 0..tile.rect.height as usize {
+            let source = row * tile.rect.width as usize * bpp;
+            let destination =
+                (tile.rect.y as usize + row) * stride + tile.rect.x as usize * bpp;
+            plane.pixels[destination..destination + tile.rect.width as usize * bpp]
+                .copy_from_slice(&pixels[source..source + tile.rect.width as usize * bpp]);
+        }
+        self.pending.push(AtlasUpload {
+            image: plane.image,
+            kind: key.kind,
+            rect: tile.rect,
+            bytes: pixels.to_vec(),
+        });
+        Ok(tile)
+    }
+
+    /// Reset one atlas plane and drop its cached keys (used when dynamic
+    /// surfaces resize or the shelf fills up).
+    pub fn clear_plane(&mut self, kind: AtlasKind) {
+        let plane = match kind {
+            AtlasKind::Monochrome => &mut self.mono,
+            AtlasKind::Polychrome => &mut self.poly,
+        };
+        plane.cursor_x = 0;
+        plane.cursor_y = 0;
+        plane.row_height = 0;
+        plane.pixels.fill(0);
+        self.tiles.retain(|k, _| k.kind != kind);
+        self.pending.retain(|u| u.kind != kind);
+    }
+
     pub fn take_uploads(&mut self) -> Vec<AtlasUpload> {
         std::mem::take(&mut self.pending)
     }

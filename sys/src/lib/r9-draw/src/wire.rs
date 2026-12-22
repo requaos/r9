@@ -38,6 +38,7 @@ pub mod op {
     pub const PUBLIC_SCREEN: u8 = b'S';
     pub const TOP_WINDOWS: u8 = b't';
     pub const FLUSH: u8 = b'v';
+    pub const UNLOAD_PIXELS: u8 = b'r';
     pub const LOAD_PIXELS: u8 = b'y';
     pub const LOAD_COMPRESSED: u8 = b'Y';
 }
@@ -321,6 +322,15 @@ pub fn encode_porter_duff(operator: PorterDuff) -> [u8; 2] {
 /// Encode `'v'` (1 byte).
 pub const fn encode_flush() -> [u8; 1] {
     [op::FLUSH]
+}
+
+/// Encode `'r'` (21 bytes): request raw pixels of rectangle `r` from image `id`.
+pub fn encode_unload(id: u32, r: Rectangle) -> [u8; 21] {
+    let mut out = Vec::with_capacity(21);
+    out.push(op::UNLOAD_PIXELS);
+    out.extend_from_slice(&id.to_le_bytes());
+    push_rect(&mut out, r);
+    out.try_into().expect("21-byte unload message")
 }
 
 /// Encode `'y'` (21 + pixels): raw rectangle upload.

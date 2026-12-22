@@ -225,6 +225,7 @@ static LAST_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
 static LAST_FAULT_ID: AtomicU32 = AtomicU32::new(0);
 static RESET_COUNT: AtomicU32 = AtomicU32::new(0);
 static OVERFLOW_GPU_VA: AtomicU32 = AtomicU32::new(0);
+static TILE_STATE_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_BACK_GPU_VA: AtomicU32 = AtomicU32::new(0);
 static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
@@ -613,6 +614,13 @@ pub fn init(fb: Option<V3dFramebuffer>) {
         }
         Err(e) => port::println!("raspi4b: v3d overflow allocation failed: {e}"),
     }
+    match alloc_bo(dev, 128 * 1024, 4096) {
+        Ok(bo) => {
+            TILE_STATE_GPU_VA.store(bo.gpu_va, Ordering::Release);
+            core::mem::forget(bo);
+        }
+        Err(e) => port::println!("raspi4b: v3d tile state allocation failed: {e}"),
+    }
 
     port::println!(
         "raspi4b: v3d {}.{} ready @ hub={:#x} core0={:#x} qpus={} mmu=ok",
@@ -861,6 +869,11 @@ impl NativeV3dBackend for PlatformNative {
             return Err("v3d: invalid RCL range");
         }
         self.sync_all();
+        self.dev.regs.write32(
+            V3dBlock::Core0,
+            V3D_CTL_L2TCACTL,
+            V3D_L2TCACTL_L2TFLS | (V3D_L2TCACTL_FLM_FLUSH << V3D_L2TCACTL_FLM_SHIFT),
+        );
         let v3d = V3d::new(&self.dev.regs, &self.dev.dma);
         if let Some((bcl_slot, bcl_end)) = submit.bcl {
             let bcl = self.find(bcl_slot)?;
@@ -882,6 +895,7 @@ impl NativeV3dBackend for PlatformNative {
             }
             let qba = bcl.gpu_va;
             let qea = qba.checked_add(bcl_end).ok_or("v3d: BCL address overflow")?;
+            let qts = TILE_STATE_GPU_VA.load(Ordering::Acquire);
             v3d.submit_bcl(&BclJob {
                 qba,
                 qea,
@@ -889,8 +903,8 @@ impl NativeV3dBackend for PlatformNative {
                 dma_len: bcl.len as usize,
                 qma: Some(submit.tile_alloc_gpu_va),
                 qms: submit.tile_alloc_size,
-                enable_qts: false,
-                qts: 0,
+                enable_qts: qts != 0,
+                qts,
             })?;
             if let Err(e) = wait_core(self.dev, V3D_INT_FLDONE, 2000, true) {
                 let _ = self.recover();
@@ -963,10 +977,23 @@ impl NativeV3dBackend for PlatformNative {
                 return Ok(());
             }
             if FAULT_PENDING.load(Ordering::Acquire) {
+                let addr = LAST_FAULT_ADDR.load(Ordering::Acquire);
+                let id = LAST_FAULT_ID.load(Ordering::Acquire);
+                port::println!("raspi4b: v3d fence fault addr={addr:#x} id={id:#x}");
                 let _ = self.recover();
                 return Err("v3d: GPU fault");
             }
             if super::timer::raw_counter().wrapping_sub(start) >= timeout {
+                let ct0cs = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT0CS);
+                let ct1cs = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CS);
+                let ct1ca = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1CA);
+                let ct1ea = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CLE_CT1EA);
+                let c_int = self.dev.regs.read32(V3dBlock::Core0, drivers::v3d::V3D_CTL_INT_STS);
+                let h_int = self.dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_HUB_INT_STS);
+                let vio = self.dev.regs.read32(V3dBlock::Hub, drivers::v3d::V3D_MMU_VIO_ADDR);
+                port::println!(
+                    "raspi4b: v3d fence timeout fence={fence} ct0cs={ct0cs:#x} ct1=[{ct1cs:#x},{ct1ca:#x},{ct1ea:#x}] int=[{c_int:#x},{h_int:#x}] vio={vio:#x}"
+                );
                 let _ = self.recover();
                 return Err("v3d: GPU job timeout");
             }

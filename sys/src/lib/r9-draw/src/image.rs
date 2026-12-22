@@ -228,6 +228,34 @@ impl Image {
         self.load_pixels(r, &packed, bpp)
     }
 
+    /// Read back an R,G,B,A byte raster covering `r` via `'r'` (`unloadimage`).
+    pub fn unload_rgba(&self, r: Rectangle) -> io::Result<Vec<u8>> {
+        let bpp = self.channel.bytes_per_pixel();
+        if bpp == 0 || r.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unload_rgba: invalid rect or channel"));
+        }
+        let need = (r.dx() as usize)
+            .checked_mul(r.dy() as usize)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unload_rgba: size overflow"))?;
+        let packet = wire::encode_unload(self.id, r);
+        let mut inner = self.inner.borrow_mut();
+        inner.queue(&packet)?;
+        inner.flush_pending()?;
+        let mut raw = vec![0u8; need];
+        let mut filled = 0usize;
+        while filled < need {
+            let n = inner.read_reply(&mut raw[filled..])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unload_rgba: short reply"));
+            }
+            filled += n;
+        }
+        self.channel
+            .unpack_rgba(r, &raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unload_rgba: unpack failed"))
+    }
+
     /// `'c'`: change replication and the clip rectangle.
     pub fn set_clip(&mut self, replicated: bool, clipr: Rectangle) -> io::Result<()> {
         let packet = wire::encode_clip(self.id, replicated, clipr);

@@ -2492,6 +2492,10 @@ impl<S: AssetSource> SceneRenderer<S> {
         self.font = RefCell::new(font);
     }
 
+    pub(crate) fn font_mut(&self) -> std::cell::RefMut<'_, ShellFont> {
+        self.font.borrow_mut()
+    }
+
     /// Forget decoded assets (explicit reload); the prepared replacement is installed next.
     pub fn invalidate_assets(&mut self) {
         self.wallpaper.invalidate();
@@ -3516,9 +3520,11 @@ struct Native {
     probe_tx: mpsc::Sender<PointerProbe>,
     watcher: ConfigWatcher<PreparedStyle>,
     plumb: PlumbPort,
+    v3d: Option<v3d_present::V3dDesktop>,
 }
 
 mod session_view;
+mod v3d_present;
 
 pub fn serve_session(selection: Selection, detached: bool) -> io::Result<()> {
     serve(selection, Some(session_view::Seat::open(detached)?))
@@ -3567,6 +3573,12 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
     let devs = WinDevRegistry::new();
     let dev_srv = spawn_window_server(devs.clone(), tx.clone());
     let plumb = PlumbPort::default();
+    let v3d = if physical && std::env::var_os("R9_RIO_NO_V3D").is_none() {
+        let (sw, sh) = screen_size(screen);
+        v3d_present::V3dDesktop::try_open(sw, sh)
+    } else {
+        None
+    };
     let mut native = Native {
         managed: seat.is_some(),
         display,
@@ -3577,6 +3589,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         probe_tx,
         watcher,
         plumb,
+        v3d,
     };
     let mut presenter = Presenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
@@ -3671,6 +3684,13 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                         desktop.resize_screen(rect);
                         device.resize(&mut native.display, rect)?;
                         presenter.invalidate_all();
+                        if let Some(v3d) = native.v3d.as_mut() {
+                            let (sw, sh) = screen_size(rect);
+                            if let Err(err) = v3d.resize(sw, sh) {
+                                eprintln!("rio: v3d resize failed ({err}); falling back to /dev/draw");
+                                native.v3d = None;
+                            }
+                        }
                     }
                     native.run(&mut desktop, fb.actions);
                 }
@@ -3804,6 +3824,9 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
 
         for rect in composite.poll(now, desktop.terms.values().any(|t| t.gui_active)) {
             presenter.invalidate(rect);
+            if let Some(v3d) = native.v3d.as_mut() {
+                v3d.invalidate(rect);
+            }
         }
         native.sync_live_windows(&mut desktop);
         native.present(&mut device, &mut presenter, &mut renderer, &desktop, pointer_at)?;
@@ -3829,6 +3852,19 @@ impl Native {
         desktop: &WindowedDesktop,
         at: Point,
     ) -> io::Result<()> {
+        if let Some(v3d) = self.v3d.as_mut() {
+            let gui = v3d_present::DrawGuiPixels {
+                imgs: self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect(),
+            };
+            match v3d.present(renderer, desktop, &gui, at) {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    eprintln!("rio: v3d render failed ({err}); falling back to /dev/draw software presenter");
+                    self.v3d = None;
+                    presenter.invalidate_all();
+                }
+            }
+        }
         let gui = self.windows.iter().filter_map(|(&id, l)| Some((id, l.draw_img.as_ref()?))).collect();
         let mut target = DrawTarget::new(device, &mut self.display, gui);
         presenter.present(&mut target, renderer, desktop, at)

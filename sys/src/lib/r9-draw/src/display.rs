@@ -22,6 +22,10 @@ pub trait DrawTransport {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    fn read_reply(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "draw transport does not support reads"))
+    }
 }
 
 impl DrawTransport for Vec<u8> {
@@ -124,6 +128,10 @@ impl DrawTransport for FsDrawTransport {
     fn flush(&mut self) -> io::Result<()> {
         Write::flush(&mut &*self.data)
     }
+
+    fn read_reply(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Read::read(&mut &*self.data, buf)
+    }
 }
 
 /// A large clip bound used by off-screen images.
@@ -187,6 +195,11 @@ impl DisplayInner {
         self.transport.write_all(&self.pending)?;
         self.pending.clear();
         Ok(())
+    }
+
+    pub(crate) fn read_reply(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.flush_pending()?;
+        self.transport.read_reply(buf)
     }
 
     pub(crate) fn color_tile(&mut self, color: Color) -> io::Result<u32> {
