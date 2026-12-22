@@ -5,9 +5,13 @@ use netmgr::engine::{MOUSE_LEFT, MOUSE_RIGHT, MenuAction, UiAction};
 use netmgr::icons::*;
 use netmgr::layout::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MENU_ITEM_H, PROMPT_H, ROW_H};
 use netmgr::model::{Adapter, IpMode, Media};
+use netmgr::canvas::Rgba as CanvasRgba;
 use netmgr::render::{ACCENT, BG, ERROR, OK, ROW_SELECTED, TILE_SELECTED};
 use netmgr::wire::{ScanEntry, WifiSecurity, WifiState};
-use netmgr::{NetMgr, SecretString, config_lines};
+use netmgr::{NetMgr, SecretString, Theme, config_lines};
+use r9_desktop_config::{
+    ColorRole, DesktopSettings, Palette, Preset, RawDesktopSettings, resolve, validate,
+};
 
 fn wired_adapter() -> Adapter {
     let mut adapter = Adapter::new("ether0", Media::Wired);
@@ -902,6 +906,68 @@ fn rendering_smoke_covers_every_panel_menu_and_dialog() {
     engine.prompt_push_char('x');
     let typed = engine.render();
     assert!(typed.diff_pixels(&prompt) > 0);
+}
+
+fn resolved_for(preset: Preset) -> r9_desktop_config::ResolvedDesktop {
+    resolve(
+        &validate(&RawDesktopSettings {
+            theme_preset: preset.as_str().into(),
+            ..RawDesktopSettings::default()
+        })
+        .unwrap(),
+    )
+}
+
+fn canvas_rgba(c: r9_desktop_config::Rgba) -> CanvasRgba {
+    CanvasRgba { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+#[test]
+fn rendering_follows_resolved_light_dark_and_custom_palettes() {
+    let mut net = MockNetBackend::with_adapters(vec![wired_adapter(), wifi_adapter(true)]);
+    net.set_networks("ether1", sample_networks());
+    let mut fact = MockFactotumBackend::new();
+    fact.save_credential("Cafe Net", "hunter2");
+    for preset in [Preset::Plan9Classic, Preset::Dark, Preset::Light] {
+        let resolved = resolved_for(preset);
+        let theme = Theme::from_resolved(&resolved);
+        assert_eq!(theme.bg, canvas_rgba(resolved.palette.get(ColorRole::WindowBg)));
+        assert_eq!(
+            theme.accent,
+            canvas_rgba(resolved.palette.get(ColorRole::FocusBorder))
+        );
+        assert_eq!(theme.menu_bg, canvas_rgba(resolved.palette.get(ColorRole::MenuBg)));
+        let mut engine = NetMgr::with_theme(theme);
+        engine.refresh(&mut net, &mut fact);
+        assert_eq!(engine.render().pixel(0, 0), theme.bg);
+        expand(&mut engine, "ether1", &mut net, &mut fact);
+        let rendered = engine.render();
+        assert!(rendered.has_color(theme.tile_selected));
+        assert!(rendered.has_color(theme.row_selected));
+        assert!(rendered.has_color(theme.accent));
+        assert!(rendered.has_color(theme.fg));
+        let icons = render_icon_with(IconKind::Locked, &theme);
+        assert!(icons.has_color(theme.icon_lock));
+        assert!(icons.has_color(theme.icon_dark));
+    }
+    assert_ne!(Theme::preset(Preset::Light).bg, Theme::preset(Preset::Dark).bg);
+
+    let mut custom = DesktopSettings::default();
+    custom.theme.preset = Preset::Dark;
+    custom.theme.colors.insert(
+        ColorRole::WindowBg,
+        r9_desktop_config::ColorValue {
+            raw: "#102030".into(),
+            rgba: r9_desktop_config::Rgba::rgb(0x10, 0x20, 0x30),
+        },
+    );
+    let resolved = resolve(&custom);
+    let theme = Theme::from_resolved(&resolved);
+    assert_eq!(theme.bg, CanvasRgba::new(0x10, 0x20, 0x30));
+    let mut engine = NetMgr::with_theme(theme);
+    engine.refresh(&mut net, &mut fact);
+    assert_eq!(engine.render().pixel(0, 0), theme.bg);
+    assert_ne!(Palette::preset(Preset::Light), Palette::preset(Preset::Plan9Classic));
 }
 
 #[test]

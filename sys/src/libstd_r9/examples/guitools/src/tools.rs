@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use crate::canvas::Draw;
 use crate::codec::{self, Format};
 use crate::pixel::{Image, Rgba};
+use crate::theme::Theme;
 use crate::viewers;
 use crate::ops;
 
@@ -220,7 +221,12 @@ fn vt_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Res
     let mut terminal = crate::vt::Terminal::new(cols, rows);
     terminal.feed_str(&text);
     if let Some(path) = flag_value(args, "-o") {
-        std::fs::write(path, codec::encode(&crate::vt::render(&terminal), Format::Ppm)).map_err(|err| err.to_string())
+        let theme = Theme::active();
+        std::fs::write(
+            path,
+            codec::encode(&crate::vt::render_with_theme(&terminal, &theme), Format::Ppm),
+        )
+        .map_err(|err| err.to_string())
     } else {
         let _ = writeln!(stdout, "{}", terminal.text());
         Ok(())
@@ -242,7 +248,8 @@ fn page_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> R
     for _ in 0..next {
         viewer.next_page();
     }
-    write_output(args, stdout, &codec::encode(&viewer.render(500, 400), Format::Ppm))
+    let theme = Theme::active();
+    write_output(args, stdout, &codec::encode(&viewer.render_with_theme(500, 400, &theme), Format::Ppm))
 }
 
 fn clock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
@@ -250,6 +257,7 @@ fn clock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let explicit_m = flag_value(args, "-m").and_then(|value| value.parse().ok());
     let explicit_s = flag_value(args, "-s").and_then(|value| value.parse().ok());
     if should_run_windowed(args) {
+        let theme = Theme::active();
         let base_secs: u64 = if explicit_h.is_some() || explicit_m.is_some() || explicit_s.is_some() {
             u64::from(explicit_h.unwrap_or(12)) * 3600
                 + u64::from(explicit_m.unwrap_or(0)) * 60
@@ -266,19 +274,28 @@ fn clock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
             let mm = ((secs / 60) % 60) as u32;
             let ss = (secs % 60) as u32;
             let side = w.min(h).max(16);
-            let dial = viewers::clock_image(hh, mm, ss, side);
-            center_on_canvas(&dial, w, h, Rgba::WHITE)
+            let dial = viewers::clock_image_with_theme(hh, mm, ss, side, &theme);
+            center_on_canvas(&dial, w, h, theme.bg)
         });
     }
     let hour = explicit_h.unwrap_or(12);
     let minute = explicit_m.unwrap_or(0);
     let second = explicit_s.unwrap_or(0);
-    write_output(args, stdout, &codec::encode(&viewers::clock_image(hour, minute, second, 200), Format::Ppm))
+    let theme = Theme::active();
+    write_output(
+        args,
+        stdout,
+        &codec::encode(
+            &viewers::clock_image_with_theme(hour, minute, second, 200, &theme),
+            Format::Ppm,
+        ),
+    )
 }
 
 fn mclock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let zones = flag_value(args, "-z").map(|value| value.parse().unwrap_or(4)).unwrap_or(4);
     if should_run_windowed(args) {
+        let theme = Theme::active();
         let base_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -291,12 +308,17 @@ fn mclock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
             let mut clock =
                 viewers::Mclock::new(&[("UTC", 0), ("EST", -5), ("CET", 1), ("JST", 9)], hh, mm, ss);
             clock.zones_truncate(zones);
-            clock.render(w, h)
+            clock.render_with_theme(w, h, &theme)
         });
     }
     let mut clock = viewers::Mclock::new(&[("UTC", 0), ("EST", -5), ("CET", 1), ("JST", 9)], 12, 0, 0);
     clock.zones_truncate(zones);
-    write_output(args, stdout, &codec::encode(&clock.render(260, 40 + zones as u32 * 36), Format::Ppm))
+    let theme = Theme::active();
+    write_output(
+        args,
+        stdout,
+        &codec::encode(&clock.render_with_theme(260, 40 + zones as u32 * 36, &theme), Format::Ppm),
+    )
 }
 
 fn lens_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
@@ -330,7 +352,15 @@ fn stats_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> 
     let swap = viewers::SwapStat::parse(&text)
         .unwrap_or(viewers::SwapStat { used: 0, total: 1, ..Default::default() });
     if let Some(path) = flag_value(args, "-o") {
-        std::fs::write(path, codec::encode(&viewers::stats_image(&stat, &swap, 320, 140), Format::Ppm)).map_err(|err| err.to_string())
+        let theme = Theme::active();
+        std::fs::write(
+            path,
+            codec::encode(
+                &viewers::stats_image_with_theme(&stat, &swap, 320, 140, &theme),
+                Format::Ppm,
+            ),
+        )
+        .map_err(|err| err.to_string())
     } else {
         let _ = writeln!(stdout, "cpus {} busy {:.0}% swap {:.0}%", stat.cpus.len(), stat.aggregate_busy() * 100.0, swap.fraction() * 100.0);
         Ok(())
@@ -344,7 +374,12 @@ fn winwatch_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) 
     let text = read_text(args, stdin)?;
     let watch = viewers::WinWatch::parse(&text);
     if let Some(path) = flag_value(args, "-o") {
-        std::fs::write(path, codec::encode(&watch.render(200, 120, None), Format::Ppm)).map_err(|err| err.to_string())
+        let theme = Theme::active();
+        std::fs::write(
+            path,
+            codec::encode(&watch.render_with_theme(200, 120, None, &theme), Format::Ppm),
+        )
+        .map_err(|err| err.to_string())
     } else {
         for (id, label) in &watch.labels {
             let _ = writeln!(stdout, "{id} {label}");
@@ -356,12 +391,14 @@ fn winwatch_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) 
 fn faces_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
     let text = read_text(args, stdin)?;
     let faces = viewers::Faces::parse(&text);
-    write_output(args, stdout, &codec::encode(&faces.render(240, 160), Format::Ppm))
+    let theme = Theme::active();
+    write_output(args, stdout, &codec::encode(&faces.render_with_theme(240, 160, &theme), Format::Ppm))
 }
 
 fn screenlock_tool(args: &[String], stdout: &mut dyn Write) -> Result<(), String> {
     let lock = viewers::ScreenLock::new(flag_value(args, "-p").unwrap_or("secret"));
-    write_output(args, stdout, &codec::encode(&lock.render(320, 200), Format::Ppm))
+    let theme = Theme::active();
+    write_output(args, stdout, &codec::encode(&lock.render_with_theme(320, 200, &theme), Format::Ppm))
 }
 
 fn kbmap_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
@@ -392,7 +429,8 @@ fn gview_tool(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> 
     if let Some(zoom) = flag_value(args, "-z").and_then(|value| value.parse::<i32>().ok()) {
         view.zoom_by(zoom - 100);
     }
-    write_output(args, stdout, &codec::encode(&view.render(320, 240), Format::Ppm))
+    let theme = Theme::active();
+    write_output(args, stdout, &codec::encode(&view.render_with_theme(320, 240, &theme), Format::Ppm))
 }
 
 fn graph_tool(tool: &str, args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<(), String> {
@@ -402,7 +440,12 @@ fn graph_tool(tool: &str, args: &[String], stdin: &mut dyn Read, stdout: &mut dy
         graph.plot.series.push(viewers::Graph::function("sin", 0.0, std::f64::consts::TAU * 2.0, 128)?);
     }
     if let Some(path) = flag_value(args, "-o") {
-        std::fs::write(path, codec::encode(&graph.plot.render(400, 260), Format::Ppm)).map_err(|err| err.to_string())
+        let theme = Theme::active();
+        std::fs::write(
+            path,
+            codec::encode(&graph.plot.render_with_theme(400, 260, &theme), Format::Ppm),
+        )
+        .map_err(|err| err.to_string())
     } else {
         let _ = writeln!(stdout, "series {} points {}", graph.plot.series.len(), graph.plot.series.iter().map(|series| series.points.len()).sum::<usize>());
         Ok(())
@@ -752,7 +795,7 @@ fn run_stats_window(flags: viewers::StatsFlags) -> Result<(), String> {
 
     let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
     let duration = flags.duration_secs;
-    let mut history = viewers::StatsHistory::new(flags);
+    let mut history = viewers::StatsHistory::with_theme(flags, Theme::active());
     sample_live_stats(&mut history);
     let mut menu = Menu::new(&viewers::STATS_MENU);
     let mut open: Option<MenuHit> = None;
@@ -859,6 +902,7 @@ fn run_winwatch_window() -> Result<(), String> {
     use r9_draw::input::{BUTTON_1, BUTTON_3};
     use std::sync::mpsc;
 
+    let theme = Theme::active();
     let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
     let mut watch = poll_wsys();
     let mut active: Option<u32> = None;
@@ -874,8 +918,12 @@ fn run_winwatch_window() -> Result<(), String> {
         if dirty {
             let rect = display.screen_rect();
             if rect.dx() > 0 && rect.dy() > 0 {
-                let image =
-                    watch.render_tiles(rect.dx() as u32, rect.dy() as u32, active);
+                let image = watch.render_tiles_with_theme(
+                    rect.dx() as u32,
+                    rect.dy() as u32,
+                    active,
+                    &theme,
+                );
                 present_image(&mut display, &image)?;
             }
             dirty = false;
@@ -948,7 +996,13 @@ fn lens_source(path: Option<&str>) -> Image {
     image
 }
 
-fn render_lens_window(lens: &viewers::Lens, source: &Image, width: u32, height: u32) -> Image {
+fn render_lens_window(
+    lens: &viewers::Lens,
+    source: &Image,
+    width: u32,
+    height: u32,
+    theme: &Theme,
+) -> Image {
     let mut lens = lens.clone();
     lens.size = (width.max(1), height.max(1));
     let mut image = lens.magnify_with_grid(source, lens.grid);
@@ -963,9 +1017,10 @@ fn render_lens_window(lens: &viewers::Lens, source: &Image, width: u32, height: 
         0,
         crate::canvas::text_width(&status, 1) + 8,
         11,
-        Rgba::new(0, 0, 0),
+        theme.panel_bg,
     );
-    image.text(4, 2, &status, 1, Rgba::new(220, 230, 240));
+    image.text(4, 2, &status, 1, theme.fg);
+    image.frame_rect(0, 0, width as i32, height as i32, 1, theme.accent);
     image
 }
 
@@ -976,6 +1031,7 @@ fn run_lens_window(args: &[String], zoom: u32) -> Result<(), String> {
     use std::sync::mpsc;
 
     let path = operand(args).map(|path| path.to_string());
+    let theme = Theme::active();
     let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
     let mut lens = viewers::Lens::new(zoom);
     let mut source = lens_source(path.as_deref());
@@ -1004,6 +1060,7 @@ fn run_lens_window(args: &[String], zoom: u32) -> Result<(), String> {
                     &source,
                     rect.dx() as u32,
                     rect.dy() as u32,
+                    &theme,
                 );
                 if let Some(hit) = &open {
                     paint_menu_hit(&mut image, hit, &menu, rect);
@@ -1156,6 +1213,7 @@ fn render_live_page(
     mode: viewers::PageMode,
     width: u32,
     height: u32,
+    theme: &Theme,
 ) -> Image {
     let width = width.max(1);
     let height = height.max(1);
@@ -1169,25 +1227,25 @@ fn render_live_page(
             viewer.zoom = zoom;
             viewer.pan = pan;
             viewer.mode = mode;
-            let mut image = viewer.render(width, height);
+            let mut image = viewer.render_with_theme(width, height, theme);
             image.fill_rect(
                 0,
                 height as i32 - status_h,
                 width as i32,
                 status_h,
-                Rgba::new(20, 22, 28),
+                theme.panel_bg,
             );
             image.text(
                 8,
                 height as i32 - 13,
                 &format!("{}/{}  {}%  {:?}", index + 1, total, zoom, mode),
                 1,
-                Rgba::WHITE,
+                theme.fg,
             );
             image
         }
         PageContent::Image(source) => {
-            let mut image = Image::filled(width, height, Rgba::new(40, 44, 52));
+            let mut image = Image::filled(width, height, theme.bg);
             let avail_w = (width as f32 - 16.0).max(1.0);
             let avail_h = (height as f32 - status_h as f32 - 24.0).max(1.0);
             let fit = (avail_w / source.width.max(1) as f32)
@@ -1216,20 +1274,20 @@ fn render_live_page(
                     image.set(px as u32, py as u32, source.pixel(sx as u32, sy as u32));
                 }
             }
-            image.text(6, 2, &page.title, 1, Rgba::new(220, 228, 238));
+            image.text(6, 2, &page.title, 1, theme.fg);
             image.fill_rect(
                 0,
                 height as i32 - status_h,
                 width as i32,
                 status_h,
-                Rgba::new(20, 22, 28),
+                theme.panel_bg,
             );
             image.text(
                 8,
                 height as i32 - 13,
                 &format!("{}/{}  {}%  {:?}", index + 1, total, zoom, mode),
                 1,
-                Rgba::WHITE,
+                theme.fg,
             );
             image
         }
@@ -1243,6 +1301,7 @@ fn run_page_window(args: &[String]) -> Result<(), String> {
     use std::sync::mpsc;
 
     let pages = load_live_pages(args);
+    let theme = Theme::active();
     let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
     let mut current = 0usize;
     let mut zoom = 100u32;
@@ -1288,6 +1347,7 @@ fn run_page_window(args: &[String]) -> Result<(), String> {
                     mode,
                     rect.dx() as u32,
                     rect.dy() as u32,
+                    &theme,
                 );
                 if let Some(hit) = &open {
                     paint_menu_hit(&mut image, hit, &menu, rect);
@@ -1439,9 +1499,14 @@ fn run_page_window(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn render_vt_window(terminal: &crate::vt::Terminal, width: u32, height: u32) -> Image {
-    let frame = crate::vt::render(terminal);
-    center_on_canvas(&frame, width, height, Rgba::BLACK)
+fn render_vt_window(
+    terminal: &crate::vt::Terminal,
+    width: u32,
+    height: u32,
+    theme: &Theme,
+) -> Image {
+    let frame = crate::vt::render_with_theme(terminal, theme);
+    center_on_canvas(&frame, width, height, theme.bg)
 }
 
 fn run_vt_window(args: &[String]) -> Result<(), String> {
@@ -1465,6 +1530,7 @@ fn run_vt_window(args: &[String]) -> Result<(), String> {
         .spawn()
         .map_err(|err| format!("vt: cannot start {program}: {err}"))?;
     let child_stdin = Arc::new(Mutex::new(child.stdin.take()));
+    let theme = Theme::active();
     let mut display = Display::<FsDrawTransport>::connect().map_err(|e| format!("draw: {e}"))?;
     let rect = display.screen_rect();
     let mut cols = ((rect.dx().max(1) / 8) as usize).max(1);
@@ -1516,7 +1582,8 @@ fn run_vt_window(args: &[String]) -> Result<(), String> {
         if dirty {
             let rect = display.screen_rect();
             if rect.dx() > 0 && rect.dy() > 0 {
-                let mut image = render_vt_window(&terminal, rect.dx() as u32, rect.dy() as u32);
+                let mut image =
+                    render_vt_window(&terminal, rect.dx() as u32, rect.dy() as u32, &theme);
                 if let Some(hit) = &open {
                     paint_menu_hit(&mut image, hit, &menu, rect);
                 }

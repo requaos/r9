@@ -16,6 +16,7 @@ pub mod layout;
 pub mod model;
 pub mod render;
 pub mod secret;
+pub mod theme;
 pub mod wire;
 
 pub use backend::{
@@ -29,4 +30,5 @@ pub use engine::{
 pub use layout::{Layout, ViewButton};
 pub use model::{Adapter, IpMode, Media};
 pub use secret::SecretString;
+pub use theme::Theme;
 pub use wire::{CtlKey, ScanEntry, WifiSecurity, WifiState, WifiStatus};

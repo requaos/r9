@@ -34,6 +34,7 @@
     enable = lib.mkDefault true;
     fbcons.enable = lib.mkDefault false;
     plumber.enable = lib.mkDefault false;
+    theme.preset = lib.mkDefault "plan9-classic";
     effects.dropShadow.enable = lib.mkDefault true;
     shell.font = {
       source = lib.mkDefault "ttf";

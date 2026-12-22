@@ -21,6 +21,7 @@ pub mod pixel;
 pub mod png;
 pub mod ppm;
 pub mod tga;
+pub mod theme;
 pub mod tools;
 pub mod upstream;
 pub mod viewers;

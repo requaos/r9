@@ -4,21 +4,22 @@
 
 use crate::canvas::{Canvas, Rgba};
 use crate::model::Adapter;
+use crate::theme::Theme;
 use crate::wire::WifiSecurity;
 
 pub const ICON_SIZE: i32 = 16;
 
-pub const ICON_OFF: Rgba = Rgba::new(122, 132, 150);
-pub const ICON_DOWN: Rgba = Rgba::new(226, 74, 74);
-pub const ICON_UP: Rgba = Rgba::new(78, 208, 122);
-pub const ICON_WAVE_WEAK: Rgba = Rgba::new(230, 178, 72);
-pub const ICON_WAVE_MID: Rgba = Rgba::new(102, 190, 246);
-pub const ICON_WAVE_STRONG: Rgba = Rgba::new(78, 208, 122);
-pub const ICON_LOCK: Rgba = Rgba::new(250, 200, 76);
-pub const ICON_OPEN: Rgba = Rgba::new(152, 218, 228);
-pub const ICON_KEY: Rgba = Rgba::new(255, 206, 82);
-pub const ICON_CHECK: Rgba = Rgba::new(84, 228, 140);
-pub const ICON_DARK: Rgba = Rgba::new(18, 22, 30);
+pub const ICON_OFF: Rgba = Rgba::new(100, 116, 139);
+pub const ICON_DOWN: Rgba = Rgba::new(220, 48, 48);
+pub const ICON_UP: Rgba = Rgba::new(68, 136, 68);
+pub const ICON_WAVE_WEAK: Rgba = Rgba::new(144, 92, 58);
+pub const ICON_WAVE_MID: Rgba = Rgba::new(85, 170, 170);
+pub const ICON_WAVE_STRONG: Rgba = Rgba::new(68, 136, 68);
+pub const ICON_LOCK: Rgba = Rgba::new(144, 92, 58);
+pub const ICON_OPEN: Rgba = Rgba::new(85, 170, 170);
+pub const ICON_KEY: Rgba = Rgba::new(93, 59, 37);
+pub const ICON_CHECK: Rgba = Rgba::new(68, 136, 68);
+pub const ICON_DARK: Rgba = Rgba::new(0, 0, 0);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IconKind {
@@ -69,66 +70,65 @@ pub fn security_icon(security: WifiSecurity) -> IconKind {
 }
 
 pub fn render_icon(kind: IconKind) -> Canvas {
+    render_icon_with(kind, &Theme::default())
+}
+
+pub fn render_icon_with(kind: IconKind, theme: &Theme) -> Canvas {
     match kind {
-        IconKind::WiredDisconnected => wired_icon(false),
-        IconKind::WiredConnected => wired_icon(true),
-        IconKind::WirelessDisconnected => wireless_disconnected(),
-        IconKind::WifiSignal(level) => wireless_connected(level.clamp(1, 4)),
-        IconKind::Locked => lock_icon(true),
-        IconKind::Unlocked => lock_icon(false),
-        IconKind::Key => key_icon(),
-        IconKind::Check => check_icon(),
+        IconKind::WiredDisconnected => wired_icon(false, theme),
+        IconKind::WiredConnected => wired_icon(true, theme),
+        IconKind::WirelessDisconnected => wireless_disconnected(theme),
+        IconKind::WifiSignal(level) => wireless_connected(level.clamp(1, 4), theme),
+        IconKind::Locked => lock_icon(true, theme),
+        IconKind::Unlocked => lock_icon(false, theme),
+        IconKind::Key => key_icon(theme),
+        IconKind::Check => check_icon(theme),
     }
 }
 
-fn wired_icon(connected: bool) -> Canvas {
+fn wired_icon(connected: bool, theme: &Theme) -> Canvas {
     let mut c = Canvas::new(ICON_SIZE, ICON_SIZE);
-    let body = if connected { ICON_UP } else { ICON_OFF };
-    // Ethernet jack body with pins on top and cable stem below.
+    let body = if connected { theme.icon_up } else { theme.icon_off };
     c.frame_rect(3, 5, 10, 6, 1, body);
     c.fill_rect(5, 3, 1, 2, body);
     c.fill_rect(10, 3, 1, 2, body);
     c.fill_rect(7, 11, 2, 4, body);
     if connected {
-        // Bright link check inside the port.
-        c.line(5, 7, 6, 8, ICON_CHECK);
-        c.line(6, 8, 9, 6, ICON_CHECK);
-        c.set(6, 8, ICON_CHECK);
-        c.set(7, 8, ICON_CHECK);
+        c.line(5, 7, 6, 8, theme.icon_check);
+        c.line(6, 8, 9, 6, theme.icon_check);
+        c.set(6, 8, theme.icon_check);
+        c.set(7, 8, theme.icon_check);
     } else {
-        // Red cross: disconnected.
-        c.line(2, 2, 13, 13, ICON_DOWN);
-        c.line(13, 2, 2, 13, ICON_DOWN);
+        c.line(2, 2, 13, 13, theme.icon_down);
+        c.line(13, 2, 2, 13, theme.icon_down);
     }
     c
 }
 
-fn wireless_disconnected() -> Canvas {
+fn wireless_disconnected(theme: &Theme) -> Canvas {
     let mut c = Canvas::new(ICON_SIZE, ICON_SIZE);
-    // Antenna mast and base only, with a slash: distinct no-waves icon.
-    c.fill_rect(7, 8, 2, 5, ICON_OFF);
-    c.fill_rect(6, 13, 4, 1, ICON_OFF);
-    c.fill_rect(7, 4, 2, 2, ICON_OFF);
-    c.line(2, 2, 13, 13, ICON_DOWN);
-    c.line(13, 2, 2, 13, ICON_DOWN);
+    c.fill_rect(7, 8, 2, 5, theme.icon_off);
+    c.fill_rect(6, 13, 4, 1, theme.icon_off);
+    c.fill_rect(7, 4, 2, 2, theme.icon_off);
+    c.line(2, 2, 13, 13, theme.icon_down);
+    c.line(13, 2, 2, 13, theme.icon_down);
     c
 }
 
-fn wireless_connected(level: u8) -> Canvas {
+fn wireless_connected(level: u8, theme: &Theme) -> Canvas {
     let mut c = Canvas::new(ICON_SIZE, ICON_SIZE);
-    c.fill_rect(7, 10, 2, 3, ICON_WAVE_MID);
-    c.fill_rect(6, 13, 4, 1, ICON_WAVE_MID);
-    // Radiating arcs centered near the antenna base; level N draws N arcs.
+    c.fill_rect(7, 10, 2, 3, theme.icon_wave_mid);
+    c.fill_rect(6, 13, 4, 1, theme.icon_wave_mid);
     let cx = 8;
     let cy = 12;
     for arc in 1..=level {
         let radius = 2 + i32::from(arc) * 2;
         let color = if level >= 3 {
-            if arc == level { ICON_WAVE_STRONG } else { ICON_WAVE_MID }
+            if arc == level { theme.icon_wave_strong } else { theme.icon_wave_mid }
         } else if level == 2 {
-            if arc == 2 { ICON_WAVE_MID } else { ICON_WAVE_WEAK }
+            if arc == 2 { theme.icon_wave_mid } else { theme.icon_wave_weak }
         } else {
-            ICON_WAVE_WEAK
+            theme.icon_wave_weak
         };
         let r2 = radius * radius;
         let band: i32 = radius;
@@ -146,15 +146,12 @@ fn wireless_connected(level: u8) -> Canvas {
     c
 }
 
-fn lock_icon(locked: bool) -> Canvas {
+fn lock_icon(locked: bool, theme: &Theme) -> Canvas {
     let mut c = Canvas::new(ICON_SIZE, ICON_SIZE);
-    let color = if locked { ICON_LOCK } else { ICON_OPEN };
-    // Body.
+    let color = if locked { theme.icon_lock } else { theme.icon_open };
     c.fill_rect(3, 7, 10, 7, color);
-    // Keyhole.
-    c.fill_rect(7, 9, 2, 2, ICON_DARK);
-    c.fill_rect(7, 11, 2, 1, ICON_DARK);
-    // Shackle.
+    c.fill_rect(7, 9, 2, 2, theme.icon_dark);
+    c.fill_rect(7, 11, 2, 1, theme.icon_dark);
     if locked {
         c.fill_rect(5, 3, 6, 1, color);
         c.fill_rect(4, 4, 1, 4, color);
@@ -162,7 +159,6 @@ fn lock_icon(locked: bool) -> Canvas {
         c.set(5, 3, color);
         c.set(10, 3, color);
     } else {
-        // Open shackle: left leg only, top swung right.
         c.fill_rect(4, 4, 1, 4, color);
         c.fill_rect(5, 3, 4, 1, color);
         c.fill_rect(9, 2, 1, 1, color);
@@ -170,21 +166,21 @@ fn lock_icon(locked: bool) -> Canvas {
     c
 }
 
-fn key_icon() -> Canvas {
+fn key_icon(theme: &Theme) -> Canvas {
     let mut c = Canvas::new(ICON_SIZE, ICON_SIZE);
-    c.circle(4, 5, 3, 1, ICON_KEY);
-    c.fill_rect(4, 5, 1, 1, ICON_KEY);
-    c.line(6, 7, 13, 14, ICON_KEY);
-    c.line(7, 7, 13, 13, ICON_KEY);
-    c.fill_rect(10, 12, 2, 1, ICON_KEY);
-    c.fill_rect(8, 11, 1, 2, ICON_KEY);
-    c.fill_rect(12, 10, 1, 2, ICON_KEY);
+    c.circle(4, 5, 3, 1, theme.icon_key);
+    c.fill_rect(4, 5, 1, 1, theme.icon_key);
+    c.line(6, 7, 13, 14, theme.icon_key);
+    c.line(7, 7, 13, 13, theme.icon_key);
+    c.fill_rect(10, 12, 2, 1, theme.icon_key);
+    c.fill_rect(8, 11, 1, 2, theme.icon_key);
+    c.fill_rect(12, 10, 1, 2, theme.icon_key);
     c
 }
 
-fn check_icon() -> Canvas {
+fn check_icon(theme: &Theme) -> Canvas {
     let mut c = Canvas::new(ICON_SIZE, ICON_SIZE);
-    c.thick_line(2, 8, 6, 12, 2, ICON_CHECK);
-    c.thick_line(6, 12, 13, 3, 2, ICON_CHECK);
+    c.thick_line(2, 8, 6, 12, 2, theme.icon_check);
+    c.thick_line(6, 12, 13, 3, 2, theme.icon_check);
     c
 }

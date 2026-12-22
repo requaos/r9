@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod active;
 pub mod binding;
 pub mod codec;
 pub mod color;
@@ -12,6 +13,7 @@ pub mod resolve;
 pub mod settings;
 pub mod startup;
 
+pub use active::{CONFIG_ENV, DEFAULT_ROOT, load_active_resolved, load_resolved_at_root};
 pub use binding::{
     BindingSyntaxError, Buttons, MAX_BINDINGS, Modifiers, MouseBinding, Trigger, parse_list,
 };

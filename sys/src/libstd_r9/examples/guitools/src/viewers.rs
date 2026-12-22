@@ -6,13 +6,24 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::canvas::{Draw, text_width};
 use crate::pixel::{Image, Rgba};
+use crate::theme::{Theme, mix};
 
 pub fn clock_image(hour: u32, minute: u32, second: u32, size: u32) -> Image {
+    clock_image_with_theme(hour, minute, second, size, &Theme::default())
+}
+
+pub fn clock_image_with_theme(
+    hour: u32,
+    minute: u32,
+    second: u32,
+    size: u32,
+    theme: &Theme,
+) -> Image {
     let size = size.max(32);
-    let mut image = Image::filled(size, size, Rgba::new(238, 232, 218));
+    let mut image = Image::filled(size, size, theme.bg);
     let center = (size / 2) as i32;
     let radius = center - 4;
-    image.circle(center, center, radius, 2, Rgba::BLACK);
+    image.circle(center, center, radius, 2, theme.fg);
     for tick in 0..12 {
         let angle = tick as f32 * 30.0_f32.to_radians();
         let inner = radius as f32 - if tick % 3 == 0 { 10.0 } else { 5.0 };
@@ -21,7 +32,7 @@ pub fn clock_image(hour: u32, minute: u32, second: u32, size: u32) -> Image {
             center - (angle.cos() * inner) as i32,
             center + (angle.sin() * radius as f32) as i32,
             center - (angle.cos() * radius as f32) as i32,
-            Rgba::BLACK,
+            theme.fg,
         );
     }
     let hand = |degrees: f32, length: f32| -> (i32, i32) {
@@ -30,12 +41,12 @@ pub fn clock_image(hour: u32, minute: u32, second: u32, size: u32) -> Image {
     };
     let hour_angle = (hour % 12) as f32 * 30.0 + minute as f32 * 0.5;
     let (hx, hy) = hand(hour_angle, radius as f32 * 0.5);
-    image.thick_line(center, center, hx, hy, 4, Rgba::BLACK);
+    image.thick_line(center, center, hx, hy, 4, theme.fg);
     let (mx, my) = hand(minute as f32 * 6.0 + second as f32 * 0.1, radius as f32 * 0.75);
-    image.thick_line(center, center, mx, my, 2, Rgba::BLACK);
+    image.thick_line(center, center, mx, my, 2, theme.fg);
     let (sx, sy) = hand(second as f32 * 6.0, radius as f32 * 0.85);
-    image.line(center, center, sx, sy, Rgba::RED);
-    image.disc(center, center, 3, Rgba::BLACK);
+    image.line(center, center, sx, sy, theme.error);
+    image.disc(center, center, 3, theme.fg);
     image
 }
 
@@ -71,15 +82,19 @@ impl Mclock {
     }
 
     pub fn render(&self, width: u32, height: u32) -> Image {
-        let mut image = Image::filled(width, height, Rgba::new(24, 28, 36));
+        self.render_with_theme(width, height, &Theme::default())
+    }
+
+    pub fn render_with_theme(&self, width: u32, height: u32, theme: &Theme) -> Image {
+        let mut image = Image::filled(width, height, theme.bg);
         let cell_h = (height as i32 / self.zones.len().max(1) as i32).max(28);
         for (index, (name, offset)) in self.zones.iter().enumerate() {
             let (hour, minute, second) = self.local_time(*offset);
             let y = 8 + index as i32 * cell_h;
-            image.text(8, y, name, 1, Rgba::new(150, 180, 220));
-            image.text(8, y + 12, &format!("{hour:02}:{minute:02}:{second:02}"), 2, Rgba::WHITE);
+            image.text(8, y, name, 1, theme.accent);
+            image.text(8, y + 12, &format!("{hour:02}:{minute:02}:{second:02}"), 2, theme.fg);
             if y + cell_h < height as i32 {
-                image.fill_rect(8, y + cell_h - 6, width as i32 - 16, 1, Rgba::new(60, 70, 90));
+                image.fill_rect(8, y + cell_h - 6, width as i32 - 16, 1, theme.panel_border);
             }
         }
         image
@@ -206,13 +221,25 @@ impl PageViewer {
     }
 
     pub fn render(&self, width: u32, height: u32) -> Image {
-        let mut image = Image::filled(width, height, Rgba::new(60, 64, 72));
+        self.render_with_theme(width, height, &Theme::default())
+    }
+
+    pub fn render_with_theme(&self, width: u32, height: u32, theme: &Theme) -> Image {
+        let mut image = Image::filled(width, height, theme.panel_bg);
         let page = self.current_page();
         let margin = 24;
         let page_rect = (margin, margin, width as i32 - margin * 2, height as i32 - margin * 2);
-        image.fill_rect(page_rect.0, page_rect.1, page_rect.2, page_rect.3, Rgba::WHITE);
+        image.fill_rect(page_rect.0, page_rect.1, page_rect.2, page_rect.3, theme.bg);
+        image.frame_rect(
+            page_rect.0,
+            page_rect.1,
+            page_rect.2,
+            page_rect.3,
+            1,
+            theme.panel_border,
+        );
         if let Some(page) = page {
-            image.text(page_rect.0 + 8, page_rect.1 + 8, &page.title, 2, Rgba::BLACK);
+            image.text(page_rect.0 + 8, page_rect.1 + 8, &page.title, 2, theme.fg);
             let mut y = page_rect.1 + 32;
             for line in page.body.lines() {
                 if y + 10 > page_rect.1 + page_rect.3 {
@@ -223,18 +250,18 @@ impl PageViewer {
                     y + self.pan.1,
                     line,
                     1,
-                    Rgba::new(40, 40, 44),
+                    theme.fg,
                 );
                 y += 10;
             }
         }
-        image.fill_rect(0, height as i32 - 16, width as i32, 16, Rgba::new(20, 22, 28));
+        image.fill_rect(0, height as i32 - 16, width as i32, 16, theme.panel_bg);
         image.text(
             8,
             height as i32 - 13,
             &format!("{}/{}  {}%  {:?}", self.current + 1, self.pages.len(), self.zoom, self.mode),
             1,
-            Rgba::WHITE,
+            theme.fg,
         );
         image
     }
@@ -610,15 +637,19 @@ impl Metric {
     }
 
     pub fn color(self) -> Rgba {
+        self.color_for(&Theme::default())
+    }
+
+    pub fn color_for(self, theme: &Theme) -> Rgba {
         match self {
-            Metric::Load => Rgba::new(80, 200, 120),
-            Metric::Mem => Rgba::new(80, 180, 220),
-            Metric::Swap => Rgba::new(220, 140, 80),
-            Metric::Syscall => Rgba::new(220, 200, 80),
-            Metric::Intr => Rgba::new(200, 100, 220),
-            Metric::Fault => Rgba::new(220, 80, 80),
-            Metric::Ctx => Rgba::new(90, 140, 230),
-            Metric::Ether => Rgba::new(80, 220, 200),
+            Metric::Load => theme.ok,
+            Metric::Mem => theme.accent,
+            Metric::Swap => theme.warning,
+            Metric::Syscall => mix(theme.accent, theme.warning, 50),
+            Metric::Intr => mix(theme.accent, theme.error, 50),
+            Metric::Fault => theme.error,
+            Metric::Ctx => mix(theme.accent, theme.fg, 50),
+            Metric::Ether => mix(theme.accent, theme.ok, 50),
         }
     }
 
@@ -835,6 +866,7 @@ pub struct StatsRates {
 #[derive(Clone, Debug)]
 pub struct StatsHistory {
     pub flags: StatsFlags,
+    pub theme: Theme,
     pub cap: usize,
     histories: [VecDeque<f32>; 8],
     pub last: StatsRates,
@@ -846,8 +878,13 @@ pub struct StatsHistory {
 
 impl StatsHistory {
     pub fn new(flags: StatsFlags) -> Self {
+        Self::with_theme(flags, Theme::default())
+    }
+
+    pub fn with_theme(flags: StatsFlags, theme: Theme) -> Self {
         Self {
             flags,
+            theme,
             cap: STATS_HISTORY_CAP,
             histories: std::array::from_fn(|_| VecDeque::new()),
             last: StatsRates::default(),
@@ -856,6 +893,10 @@ impl StatsHistory {
             prev_swap: None,
             prev_ether: None,
         }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     pub fn observe(
@@ -992,19 +1033,20 @@ impl StatsHistory {
     pub fn render(&self, width: u32, height: u32) -> Image {
         let width = width.max(1);
         let height = height.max(1);
-        let mut image = Image::filled(width, height, Rgba::new(12, 14, 18));
+        let theme = &self.theme;
+        let mut image = Image::filled(width, height, theme.bg);
         let rects = self.chart_rects(width, height);
         if rects.is_empty() {
-            image.text(6, 6, "stats: no metrics (button 3)", 1, Rgba::new(180, 190, 200));
+            image.text(6, 6, "stats: no metrics (button 3)", 1, theme.muted);
             return image;
         }
         if height > 32 {
             let header = format!("stats {} samples  S={:.1}", self.total_samples, self.flags.scale);
-            image.text(4, 3, &header, 1, Rgba::new(160, 180, 210));
+            image.text(4, 3, &header, 1, theme.accent);
         }
-        let grid = Rgba::new(42, 50, 62);
+        let grid = theme.graph_grid;
         for (metric, (rx, ry, rw, rh)) in rects {
-            image.fill_rect(rx, ry, rw as i32, rh as i32, Rgba::new(20, 24, 30));
+            image.fill_rect(rx, ry, rw as i32, rh as i32, theme.graph_bg);
             for quarter in 1..4 {
                 let gy = ry + (rh as i32 * quarter) / 4;
                 image.fill_rect(rx, gy, rw as i32, 1, grid);
@@ -1014,8 +1056,8 @@ impl StatsHistory {
                 image.fill_rect(gx, ry, 1, rh as i32, grid);
                 gx += 20;
             }
-            image.frame_rect(rx, ry, rw as i32, rh as i32, 1, Rgba::new(70, 82, 100));
-            let color = metric.color();
+            image.frame_rect(rx, ry, rw as i32, rh as i32, 1, theme.graph_border);
+            let color = metric.color_for(theme);
             let values = &self.histories[metric.index()];
             if values.is_empty() {
                 image.text(rx + 4, ry + 2, metric.name(), 1, color);
@@ -1056,7 +1098,7 @@ impl StatsHistory {
                 metric.name(),
                 metric.format_value(latest, self.last.swap_used)
             );
-            image.fill_rect(rx + 2, ry + 1, crate::canvas::text_width(&label, 1) + 4, 9, Rgba::new(20, 24, 30));
+            image.fill_rect(rx + 2, ry + 1, crate::canvas::text_width(&label, 1) + 4, 9, theme.graph_bg);
             image.text(rx + 4, ry + 2, &label, 1, color);
         }
         image
@@ -1064,39 +1106,49 @@ impl StatsHistory {
 }
 
 pub fn stats_image(sys: &SysStat, swap: &SwapStat, width: u32, height: u32) -> Image {
-    let mut image = Image::filled(width, height, Rgba::new(16, 20, 24));
-    image.text(8, 6, "CPU", 1, Rgba::WHITE);
+    stats_image_with_theme(sys, swap, width, height, &Theme::default())
+}
+
+pub fn stats_image_with_theme(
+    sys: &SysStat,
+    swap: &SwapStat,
+    width: u32,
+    height: u32,
+    theme: &Theme,
+) -> Image {
+    let mut image = Image::filled(width, height, theme.bg);
+    image.text(8, 6, "CPU", 1, theme.fg);
     let graph_top = 20;
     let graph_height = (height as i32 - 44).max(10);
     for (index, cpu) in sys.cpus.iter().enumerate() {
         let busy = sys.busy(index).unwrap_or(0.0);
         let y = graph_top + index as i32 * (graph_height / sys.cpus.len().max(1) as i32);
-        image.fill_rect(8, y, width as i32 - 16, 8, Rgba::new(40, 44, 50));
+        image.fill_rect(8, y, width as i32 - 16, 8, theme.graph_bg);
         image.fill_rect(
             8,
             y,
             ((width as i32 - 16) as f32 * busy) as i32,
             8,
-            Rgba::new(80, 200, 120),
+            theme.ok,
         );
         image.text(
             12,
             y + 10,
             &format!("cpu{index} {:.0}%", busy * 100.0),
             1,
-            Rgba::new(180, 200, 220),
+            theme.muted,
         );
         let _ = cpu;
     }
     let swap_y = height as i32 - 22;
-    image.text(8, swap_y - 10, &format!("swap {:.0}%", swap.fraction() * 100.0), 1, Rgba::WHITE);
-    image.fill_rect(8, swap_y, width as i32 - 16, 6, Rgba::new(60, 40, 40));
+    image.text(8, swap_y - 10, &format!("swap {:.0}%", swap.fraction() * 100.0), 1, theme.fg);
+    image.fill_rect(8, swap_y, width as i32 - 16, 6, theme.graph_bg);
     image.fill_rect(
         8,
         swap_y,
         ((width as i32 - 16) as f32 * swap.fraction()) as i32,
         6,
-        Rgba::new(220, 120, 80),
+        theme.warning,
     );
     image
 }
@@ -1122,17 +1174,27 @@ impl WinWatch {
     }
 
     pub fn render(&self, width: u32, height: u32, active: Option<u32>) -> Image {
-        let mut image = Image::filled(width, height, Rgba::new(30, 34, 40));
-        image.text(6, 5, "WINDOWS", 1, Rgba::new(160, 180, 210));
+        self.render_with_theme(width, height, active, &Theme::default())
+    }
+
+    pub fn render_with_theme(
+        &self,
+        width: u32,
+        height: u32,
+        active: Option<u32>,
+        theme: &Theme,
+    ) -> Image {
+        let mut image = Image::filled(width, height, theme.bg);
+        image.text(6, 5, "WINDOWS", 1, theme.accent);
         let mut y = 20;
         for (id, label) in &self.labels {
             if y + 12 > height as i32 {
                 break;
             }
             if active == Some(*id) {
-                image.fill_rect(4, y - 2, width as i32 - 8, 13, Rgba::new(70, 100, 150));
+                image.fill_rect(4, y - 2, width as i32 - 8, 13, theme.selection_bg);
             }
-            image.text(8, y, &format!("{id} {label}"), 1, Rgba::WHITE);
+            image.text(8, y, &format!("{id} {label}"), 1, theme.fg);
             y += 14;
         }
         image
@@ -1186,30 +1248,41 @@ impl WinWatch {
     }
 
     pub fn render_tiles(&self, width: u32, height: u32, active: Option<u32>) -> Image {
+        self.render_tiles_with_theme(width, height, active, &Theme::default())
+    }
+
+    pub fn render_tiles_with_theme(
+        &self,
+        width: u32,
+        height: u32,
+        active: Option<u32>,
+        theme: &Theme,
+    ) -> Image {
         let width = width.max(1);
         let height = height.max(1);
-        let mut image = Image::filled(width, height, Rgba::new(22, 26, 32));
+        let mut image = Image::filled(width, height, theme.bg);
         if height >= 40 {
-            image.text(6, 4, "WINDOWS", 1, Rgba::new(160, 180, 210));
+            image.text(6, 4, "WINDOWS", 1, theme.accent);
         }
         let tiles = self.tile_rects(width, height);
         for (index, (id, x, y, w, h)) in tiles.into_iter().enumerate() {
             let is_active = active == Some(id);
-            let background = if is_active { Rgba::new(66, 104, 160) } else { Rgba::new(40, 46, 56) };
+            let background = if is_active { theme.selection_bg } else { theme.tile_bg };
             image.fill_rect(x, y, w as i32, h as i32, background);
-            let border = if is_active { Rgba::new(160, 200, 250) } else { Rgba::new(84, 94, 110) };
+            let border = if is_active { theme.accent } else { theme.panel_border };
             image.frame_rect(x, y, w as i32, h as i32, 1, border);
             let label = self.labels.get(index).map(|(_, label)| label.as_str()).unwrap_or("");
             let max_chars = ((w as i32 - 12) / 6).max(1) as usize;
             let title: String = format!("{id} {label}").chars().take(max_chars).collect();
-            image.text(x + 6, y + 6, &title, 1, Rgba::WHITE);
+            let text_color = if is_active { theme.selection_fg } else { theme.fg };
+            image.text(x + 6, y + 6, &title, 1, text_color);
             if h >= 34 {
                 let sub: String = label.chars().take(max_chars).collect();
-                image.text(x + 6, y + 20, &sub, 1, Rgba::new(170, 186, 208));
+                image.text(x + 6, y + 20, &sub, 1, theme.muted);
             }
         }
         if self.labels.is_empty() && height >= 40 {
-            image.text(6, 24, "no windows", 1, Rgba::new(150, 160, 175));
+            image.text(6, 24, "no windows", 1, theme.muted);
         }
         image
     }
@@ -1240,8 +1313,12 @@ impl Faces {
     }
 
     pub fn render(&self, width: u32, height: u32) -> Image {
+        self.render_with_theme(width, height, &Theme::default())
+    }
+
+    pub fn render_with_theme(&self, width: u32, height: u32, theme: &Theme) -> Image {
         use crate::canvas::Draw;
-        let mut image = Image::filled(width, height, Rgba::new(26, 26, 32));
+        let mut image = Image::filled(width, height, theme.bg);
         let cell = 48i32;
         let cols = (width as i32 / cell).max(1);
         for (index, (name, address)) in self.entries.iter().enumerate() {
@@ -1250,13 +1327,13 @@ impl Faces {
             if y + cell > height as i32 {
                 break;
             }
-            let hue = (index * 53) % 255;
-            image.fill_rect(x + 2, y + 2, cell - 4, cell - 4, Rgba::new(80, hue as u8, 140));
-            image.disc(x + cell / 2, y + cell / 2 - 4, 8, Rgba::new(230, 220, 200));
-            image.text(x + 3, y + cell - 14, name, 1, Rgba::WHITE);
+            let bg = mix(theme.tile_bg, theme.accent, 20);
+            image.fill_rect(x + 2, y + 2, cell - 4, cell - 4, bg);
+            image.disc(x + cell / 2, y + cell / 2 - 4, 8, theme.accent);
+            image.text(x + 3, y + cell - 14, name, 1, theme.fg);
             let _ = address;
         }
-        image.text(4, 3, &format!("{} FACES", self.entries.len()), 1, Rgba::new(160, 180, 210));
+        image.text(4, 3, &format!("{} FACES", self.entries.len()), 1, theme.accent);
         image
     }
 }
@@ -1298,21 +1375,26 @@ impl ScreenLock {
     }
 
     pub fn render(&self, width: u32, height: u32) -> Image {
-        let mut image = Image::filled(width, height, Rgba::new(8, 10, 18));
+        self.render_with_theme(width, height, &Theme::default())
+    }
+
+    pub fn render_with_theme(&self, width: u32, height: u32, theme: &Theme) -> Image {
+        let mut image = Image::filled(width, height, theme.bg);
         let box_w = (width as i32).min(360);
         let box_h = 140;
         let x = (width as i32 - box_w) / 2;
         let y = (height as i32 - box_h) / 2;
-        image.fill_rect(x, y, box_w, box_h, Rgba::new(28, 32, 44));
-        image.frame_rect(x, y, box_w, box_h, 1, Rgba::new(80, 100, 140));
-        image.text(x + 16, y + 16, "SCREEN LOCKED", 2, Rgba::WHITE);
-        image.text(x + 16, y + 48, "PASSWORD", 1, Rgba::new(150, 170, 200));
-        image.fill_rect(x + 16, y + 62, box_w - 32, 20, Rgba::new(12, 14, 20));
+        image.fill_rect(x, y, box_w, box_h, theme.dialog_bg);
+        image.frame_rect(x, y, box_w, box_h, 1, theme.dialog_border);
+        image.text(x + 16, y + 16, "SCREEN LOCKED", 2, theme.fg);
+        image.text(x + 16, y + 48, "PASSWORD", 1, theme.muted);
+        image.fill_rect(x + 16, y + 62, box_w - 32, 20, theme.input_bg);
+        image.frame_rect(x + 16, y + 62, box_w - 32, 20, 1, theme.button_border);
         for index in 0..self.attempts.min(20) {
-            image.disc(x + 26 + index as i32 * 8, y + 72, 2, Rgba::new(220, 180, 90));
+            image.disc(x + 26 + index as i32 * 8, y + 72, 2, theme.warning);
         }
         if self.exhausted() {
-            image.text(x + 16, y + 96, "TOO MANY ATTEMPTS", 1, Rgba::RED);
+            image.text(x + 16, y + 96, "TOO MANY ATTEMPTS", 1, theme.error);
         }
         image
     }
@@ -1450,7 +1532,11 @@ impl GView {
     }
 
     pub fn render(&self, width: u32, height: u32) -> Image {
-        let mut canvas = Image::filled(width, height, Rgba::new(24, 24, 28));
+        self.render_with_theme(width, height, &Theme::default())
+    }
+
+    pub fn render_with_theme(&self, width: u32, height: u32, theme: &Theme) -> Image {
+        let mut canvas = Image::filled(width, height, theme.bg);
         if let Some(source) = &self.image {
             let scale = self.zoom as f32 / 100.0;
             let target_w = (source.width as f32 * scale).max(1.0) as u32;
@@ -1459,13 +1545,13 @@ impl GView {
                 crate::ops::resample(source, target_w, target_h, crate::ops::Filter::Bilinear);
             canvas.blit(&scaled, self.offset.0, self.offset.1);
         }
-        canvas.fill_rect(0, height as i32 - 14, width as i32, 14, Rgba::new(12, 14, 18));
+        canvas.fill_rect(0, height as i32 - 14, width as i32, 14, theme.panel_bg);
         canvas.text(
             4,
             height as i32 - 11,
             &format!("{}%  {},{}", self.zoom, self.offset.0, self.offset.1),
             1,
-            Rgba::WHITE,
+            theme.fg,
         );
         canvas
     }
@@ -1539,7 +1625,11 @@ impl Plot {
     }
 
     pub fn render(&self, width: u32, height: u32) -> Image {
-        let mut image = Image::filled(width, height, Rgba::new(250, 250, 246));
+        self.render_with_theme(width, height, &Theme::default())
+    }
+
+    pub fn render_with_theme(&self, width: u32, height: u32, theme: &Theme) -> Image {
+        let mut image = Image::filled(width, height, theme.bg);
         let margin = 36i32;
         let plot_rect = Rect {
             x: margin,
@@ -1553,17 +1643,17 @@ impl Plot {
             plot_rect.w,
             plot_rect.h,
             1,
-            Rgba::new(60, 60, 60),
+            theme.graph_border,
         );
         if !self.title.is_empty() {
-            image.text(8, 4, &self.title, 1, Rgba::BLACK);
+            image.text(8, 4, &self.title, 1, theme.fg);
         }
         let ((x0, x1), (y0, y1)) = self.bounds();
         for grid in 1..5 {
             let gx = plot_rect.x + plot_rect.w * grid / 5;
             let gy = plot_rect.y + plot_rect.h * grid / 5;
-            image.fill_rect(gx, plot_rect.y, 1, plot_rect.h, Rgba::new(210, 210, 205));
-            image.fill_rect(plot_rect.x, gy, plot_rect.w, 1, Rgba::new(210, 210, 205));
+            image.fill_rect(gx, plot_rect.y, 1, plot_rect.h, theme.graph_grid);
+            image.fill_rect(plot_rect.x, gy, plot_rect.w, 1, theme.graph_grid);
         }
         let map = |x: f64, y: f64| -> (i32, i32) {
             let px = plot_rect.x as f64 + (x - x0) / (x1 - x0) * plot_rect.w as f64;
@@ -1582,9 +1672,9 @@ impl Plot {
             height as i32 - 12,
             &format!("{} {x0:.2}..{x1:.2}", self.x_label),
             1,
-            Rgba::BLACK,
+            theme.fg,
         );
-        image.text(4, 24, &self.y_label, 1, Rgba::BLACK);
+        image.text(4, 24, &self.y_label, 1, theme.fg);
         image
     }
 }
@@ -2103,7 +2193,8 @@ mod tests {
     use super::{
         Faces, GView, Graph, HtmlToken, Keymap, Lens, Mclock, Page, PageViewer, Plot, Projection,
         Rect, ScreenLock, Series, Style, SwapStat, SysStat, WinWatch, clock_image, layout_html,
-        map_image, place_windows, project, sky_image, stats_image, tokenize_html,
+        map_image, place_windows, project, sky_image, stats_image, stats_image_with_theme,
+        tokenize_html,
     };
     use crate::pixel::{Image, Rgba};
 
@@ -2160,6 +2251,25 @@ mod tests {
         assert_eq!(swap.fraction(), 0.25);
         assert!(SwapStat::parse("nothing").is_err());
         assert_eq!(stats_image(&stat, &swap, 240, 120).width, 240);
+
+        let light = crate::theme::Theme::preset(r9_desktop_config::Preset::Plan9Classic);
+        let dark = crate::theme::Theme::preset(r9_desktop_config::Preset::Dark);
+        assert_eq!(stats_image_with_theme(&stat, &swap, 240, 120, &light).pixel(0, 0), light.bg);
+        assert_eq!(stats_image_with_theme(&stat, &swap, 240, 120, &dark).pixel(0, 0), dark.bg);
+
+        let flags = crate::viewers::StatsFlags::default();
+        let mut history = crate::viewers::StatsHistory::with_theme(flags, light);
+        history.observe(&stat, &swap, None, 1.0);
+        history.observe(&stat, &swap, None, 1.0);
+        assert_eq!(history.render(240, 120).pixel(0, 0), light.bg);
+        let palette = r9_desktop_config::Palette::preset(r9_desktop_config::Preset::Dark);
+        let mut custom = r9_desktop_config::DesktopSettings::default();
+        custom.theme.preset = r9_desktop_config::Preset::Dark;
+        let resolved = r9_desktop_config::resolve(&custom);
+        assert_eq!(crate::theme::Theme::from_resolved(&resolved).bg, dark.bg);
+        assert_eq!(palette.get(r9_desktop_config::ColorRole::WindowBg).r, 0x22);
+        history.set_theme(crate::theme::Theme::from_resolved(&resolved));
+        assert_eq!(history.render(240, 120).pixel(0, 0), dark.bg);
     }
 
     #[test]

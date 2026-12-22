@@ -3,6 +3,7 @@
 
 use crate::canvas::Draw;
 use crate::pixel::{Image, Rgba};
+use crate::theme::Theme;
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum TermColor {
@@ -629,18 +630,28 @@ fn resolve_term_color(color: TermColor, default: u8) -> Rgba {
 }
 
 pub fn render(terminal: &Terminal) -> Image {
+    render_with_theme(terminal, &Theme::default())
+}
+
+pub fn render_with_theme(terminal: &Terminal, theme: &Theme) -> Image {
     let cell_w = 8i32;
     let cell_h = 14i32;
     let mut image = Image::filled(
         (terminal.cols as i32 * cell_w) as u32,
         (terminal.rows as i32 * cell_h) as u32,
-        Rgba::BLACK,
+        theme.bg,
     );
     for y in 0..terminal.rows {
         for x in 0..terminal.cols {
             let cell = terminal.cell(x, y);
-            let mut fg = resolve_term_color(cell.fg, 7);
-            let mut bg = resolve_term_color(cell.bg, 0);
+            let mut fg = match cell.fg {
+                TermColor::Default => theme.fg,
+                other => resolve_term_color(other, 7),
+            };
+            let mut bg = match cell.bg {
+                TermColor::Default => theme.bg,
+                other => resolve_term_color(other, 0),
+            };
             if cell.reverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -661,7 +672,7 @@ pub fn render(terminal: &Terminal) -> Image {
     if terminal.cursor_visible {
         let px = terminal.cursor_x as i32 * cell_w;
         let py = terminal.cursor_y as i32 * cell_h;
-        image.frame_rect(px, py, cell_w, cell_h, 1, Rgba::new(220, 220, 220));
+        image.frame_rect(px, py, cell_w, cell_h, 1, theme.accent);
     }
     image
 }
@@ -843,7 +854,13 @@ mod tests {
         let image = super::render(&terminal);
         assert_eq!((image.width, image.height), (32, 28));
         assert_eq!(image.pixel(0, 0), super::palette(1));
-        assert_eq!(image.pixel(10, 20), super::palette(0));
+        assert_eq!(image.pixel(10, 20), crate::theme::Theme::default().bg);
+
+        let dark = crate::theme::Theme::preset(r9_desktop_config::Preset::Dark);
+        let dark_image = super::render_with_theme(&terminal, &dark);
+        assert_eq!(dark_image.pixel(0, 0), super::palette(1));
+        assert_eq!(dark_image.pixel(10, 20), dark.bg);
+        assert_ne!(image.pixel(10, 20), dark_image.pixel(10, 20));
     }
 
     #[test]

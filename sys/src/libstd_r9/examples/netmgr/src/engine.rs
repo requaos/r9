@@ -9,6 +9,7 @@ use crate::icons::signal_level;
 use crate::layout::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Layout, Rect};
 use crate::model::Adapter;
 use crate::secret::SecretString;
+use crate::theme::Theme;
 use crate::wire::{ScanEntry, WifiSecurity};
 
 pub const MOUSE_LEFT: i32 = 1;
@@ -153,6 +154,7 @@ pub struct NetMgr {
     pub status: Option<StatusMessage>,
     pub menu: Option<ContextMenu>,
     pub prompt: Option<PasswordPrompt>,
+    pub theme: Theme,
     viewport: (i32, i32),
     status_from_refresh: bool,
 }
@@ -165,6 +167,10 @@ impl Default for NetMgr {
 
 impl NetMgr {
     pub fn new() -> Self {
+        Self::with_theme(Theme::default())
+    }
+
+    pub fn with_theme(theme: Theme) -> Self {
         Self {
             adapter_states: Vec::new(),
             saved: BTreeSet::new(),
@@ -172,9 +178,14 @@ impl NetMgr {
             status: None,
             menu: None,
             prompt: None,
+            theme,
             viewport: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
             status_from_refresh: false,
         }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     pub fn set_viewport(&mut self, width: i32, height: i32) {

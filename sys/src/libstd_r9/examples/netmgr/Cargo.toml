@@ -10,6 +10,7 @@ description = "r9 network manager GUI: wired/wireless adapter tiles, Wi-Fi scan 
 [workspace]
 
 [dependencies]
+r9-desktop-config = { path = "../../../lib/r9-desktop-config" }
 r9-draw = { path = "../../../lib/r9-draw" }
 r9-cmdlib = { path = "../cmdlib" }
 

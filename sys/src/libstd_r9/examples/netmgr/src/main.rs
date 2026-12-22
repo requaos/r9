@@ -195,7 +195,7 @@ fn run(options: Options) -> Result<(), String> {
         (Box::new(LiveNetBackend::new()), Box::new(LiveFactotumBackend::new()))
     };
 
-    let mut engine = NetMgr::new();
+    let mut engine = NetMgr::with_theme(netmgr::Theme::active());
     let screen = display.screen_rect();
     engine.set_viewport(screen.dx().max(1), screen.dy().max(1));
 
