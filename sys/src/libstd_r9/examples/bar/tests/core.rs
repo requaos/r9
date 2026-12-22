@@ -1,7 +1,9 @@
 use bar::{
-    Placement, StatusModel, bar_rect, format_date, format_line, parse_args,
-    parse_swap, parse_sysstat, placement_rect, render_bar, sysstat_load_delta,
+    BarTheme, DesktopKind, DesktopSlot, MenuCommand, PagerModel, Placement, build_context_menu,
+    hit_tile, merge_discovered_remotes, parse_args, parse_vdesk_map, parse_vdesk_table,
+    placement_rect, project_outline, render_pager, tile_rects,
 };
+use r9_desktop_config::Preset;
 use r9_draw::Rectangle;
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -9,189 +11,144 @@ fn args(list: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn cli_defaults_are_bottom_right_compact() {
+fn cli_parses_placement_and_width() {
     let opts = parse_args(&args(&[])).unwrap();
-    assert_eq!(opts.placement, Placement::Br);
+    assert_eq!(opts.placement, None);
     assert!(!opts.bottom_bar);
-    assert_eq!(opts.separator, " | ");
-    assert!(opts.date_format.contains("%H"));
     assert_eq!(opts.width, None);
-}
 
-#[test]
-fn cli_parses_every_flag() {
-    let opts = parse_args(&args(&[
-        "-b", "-d", "%H:%M", "-s", " : ", "-w", "320",
-    ]))
-    .unwrap();
+    let opts = parse_args(&args(&["-b", "-w", "320"])).unwrap();
     assert!(opts.bottom_bar);
-    assert_eq!(opts.placement, Placement::Bottom);
-    assert_eq!(opts.date_format, "%H:%M");
-    assert_eq!(opts.separator, " : ");
+    assert_eq!(opts.placement, Some(Placement::Bottom));
     assert_eq!(opts.width, Some(320));
 
     let opts = parse_args(&args(&["-p", "tl"])).unwrap();
-    assert_eq!(opts.placement, Placement::Tl);
-    assert!(!opts.bottom_bar);
+    assert_eq!(opts.placement, Some(Placement::Tl));
+    assert!(parse_args(&args(&["-p", "bad"])).is_err());
+    assert!(parse_args(&args(&["-w", "0"])).is_err());
 }
 
 #[test]
-fn cli_rejects_bad_input() {
-    assert!(parse_args(&args(&["-p", "nope"])).is_err());
-    assert!(parse_args(&args(&["-w", "abc"])).is_err());
-    assert!(parse_args(&args(&["-w"])).is_err());
-    assert!(parse_args(&args(&["-x"])).is_err());
-}
-
-#[test]
-fn date_formats_known_epochs() {
-    assert_eq!(format_date(0, "%Y-%m-%d %H:%M:%S"), "1970-01-01 00:00:00");
-    assert_eq!(
-        format_date(1_700_000_000, "%Y-%m-%d %H:%M:%S"),
-        "2023-11-14 22:13:20"
-    );
-    assert_eq!(format_date(1_700_000_000, "%a %b %d %H:%M"), "Tue Nov 14 22:13");
-    assert_eq!(format_date(0, "100%% %H"), "100% 00");
-}
-
-#[test]
-fn sysstat_parses_and_formats_load_percent() {
-    let text = "\
-           0          10          20          30          40           0           5         450          60          10
-           1          15          25          35          45           0           7         450          60          10
+fn parses_vdesk_table_and_remote_slots_and_window_outlines() {
+    let table = "\
+1 local * 2 - desk1
+2 local - 1 - desk2
+3 remote - 3 /n/dom/alpha/srv/rio.glenda.9 alpha
 ";
-    let sample = parse_sysstat(text).unwrap();
-    assert_eq!(sample.cpus, 2);
-    assert_eq!(sample.load_percent(), 45);
+    let mut slots = parse_vdesk_table(table);
+    assert_eq!(slots.len(), 3);
+    assert!(slots[0].active);
+    assert_eq!(slots[0].kind, DesktopKind::Local);
+    assert_eq!(slots[2].kind, DesktopKind::RemoteConnected);
+    assert_eq!(slots[2].label, "alpha");
 
-    let prev = parse_sysstat(
-        "\
-           0           1           1           1           1           0           1         100          90           1
-",
-    )
-    .unwrap();
-    let curr = parse_sysstat(
-        "\
-           0          50          50          50          50           0           5         800          20           1
-",
-    )
-    .unwrap();
-    assert_eq!(sysstat_load_delta(&prev, &curr), Some(80));
-    assert_eq!(sysstat_load_delta(&curr, &curr), None);
-    assert_eq!(parse_sysstat(""), None);
-    assert_eq!(parse_sysstat("not numbers"), None);
-}
-
-#[test]
-fn swap_parses_ram_and_swap_percentages() {
-    let text = "\
-4294967296 memory
-4096 pagesize
-1234 kernel
-250/1000 user
-10/100 swap
-20/40 kernel malloc
-0/0 kernel draw
-";
-    let usage = parse_swap(text).unwrap();
-    assert_eq!(usage.ram_pct, 25);
-    assert_eq!(usage.swap_pct, 10);
-    assert_eq!(parse_swap("nonsense\n"), None);
-    assert_eq!(parse_swap("0/0 user\n0/0 swap\n").unwrap().ram_pct, 0);
-}
-
-#[test]
-fn status_line_formats_all_segments_and_stdin_override() {
-    let opts = parse_args(&args(&["-d", "%Y-%m-%d %H:%M:%S"])).unwrap();
-    let mut model = StatusModel::default();
-    model.sysname = "glenda".into();
-    model.time_secs = 0;
-    model.load_pct = Some(42);
-    model.ram_pct = Some(25);
-    model.swap_pct = Some(10);
-    assert_eq!(
-        format_line(&model, &opts),
-        "1970-01-01 00:00:00 | glenda | cpu 42% | ram 25% | swap 10%"
+    merge_discovered_remotes(
+        &mut slots,
+        &[
+            ("/srv/rio.glenda.5".into(), "glenda.5".into()),
+            ("/n/dom/beta/srv/rio.glenda.7".into(), "beta".into()),
+        ],
+        Some("/srv/rio.glenda.5"),
     );
+    assert_eq!(slots.len(), 4);
+    assert_eq!(slots[3].kind, DesktopKind::RemoteDiscovered);
+    assert_eq!(slots[3].label, "beta");
 
-    model.set_stdin_line("music: playing");
-    assert_eq!(
-        format_line(&model, &opts),
-        "1970-01-01 00:00:00 | glenda | cpu 42% | ram 25% | swap 10% | music: playing"
-    );
-    model.set_stdin_line("music: paused");
-    let line = format_line(&model, &opts);
-    assert!(line.ends_with(" | music: paused"));
-    assert!(!line.contains("playing"));
-
-    model.set_stdin_line("   ");
-    assert_eq!(
-        format_line(&model, &opts),
-        "1970-01-01 00:00:00 | glenda | cpu 42% | ram 25% | swap 10%"
-    );
-}
-
-#[test]
-fn model_reads_sysstat_swap_and_sysname_deterministically() {
-    let mut model = StatusModel::default();
-    model.apply_sysstat(
+    let map = parse_vdesk_map(
         "\
-           0           1           1           1           1           0           1         500          50           0
+screen 1280 720
+win 1 1 0 96 1280 720 1
+win 2 2 100 100 600 400 0
 ",
     );
-    assert_eq!(model.load_pct, Some(50));
-    model.apply_swap("100/400 user\n5/50 swap\n");
-    assert_eq!(model.ram_pct, Some(25));
-    assert_eq!(model.swap_pct, Some(10));
-    model.set_sysname("cpu\n");
-    assert_eq!(model.sysname, "cpu");
+    assert_eq!((map.screen_w, map.screen_h), (1280, 720));
+    assert_eq!(map.windows.len(), 2);
+    assert!(map.windows[0].focused);
+    assert_eq!(map.windows[1].vdesk_id, 2);
 }
 
 #[test]
-fn placement_geometry_covers_all_six_positions() {
-    let screen = Rectangle::from_coords(0, 0, 1000, 800);
-    let cases = [
-        (Placement::Tl, (0, 0, 300, 24)),
-        (Placement::Tr, (700, 0, 1000, 24)),
-        (Placement::Bl, (0, 776, 300, 800)),
-        (Placement::Br, (700, 776, 1000, 800)),
-        (Placement::Top, (0, 0, 1000, 24)),
-        (Placement::Bottom, (0, 776, 1000, 800)),
-    ];
-    for (placement, (x0, y0, x1, y1)) in cases {
-        let r = placement_rect(placement, screen, 300, 24);
-        assert_eq!(r, Rectangle::from_coords(x0, y0, x1, y1), "{placement:?}");
-    }
+fn context_menu_allows_adding_and_removing_when_safe() {
+    let single = PagerModel {
+        slots: vec![DesktopSlot {
+            id: Some(1),
+            kind: DesktopKind::Local,
+            active: true,
+            window_count: 1,
+            target: "-".into(),
+            label: "desk1".into(),
+        }],
+        map: Default::default(),
+    };
+    let menu = build_context_menu(&single, Some(0));
+    assert_eq!(menu.labels, vec!["new desktop", "exit"]);
+
+    let multi = PagerModel {
+        slots: vec![
+            single.slots[0].clone(),
+            DesktopSlot {
+                id: Some(2),
+                kind: DesktopKind::Local,
+                active: false,
+                window_count: 2,
+                target: "-".into(),
+                label: "desk2".into(),
+            },
+        ],
+        map: Default::default(),
+    };
+    let menu = build_context_menu(&multi, Some(1));
+    assert_eq!(menu.labels, vec!["new desktop", "remove desk2", "exit"]);
+    assert_eq!(menu.actions[1], MenuCommand::RemoveDesktop { id: 2, remote: false });
 }
 
 #[test]
-fn bar_rect_respects_width_flag_and_bottom_full_width() {
-    let screen = Rectangle::from_coords(0, 0, 1000, 800);
+fn theme_tracks_light_and_dark_presets_and_renders_window_outlines_only() {
+    let light = BarTheme::preset(Preset::Plan9Classic);
+    let dark = BarTheme::preset(Preset::Dark);
+    assert_ne!(light.bg, dark.bg);
+    assert!(light.bg[0] > 180, "classic light bar should not be dark: {:?}", light.bg);
 
-    let opts = parse_args(&args(&["-p", "tr", "-w", "240"])).unwrap();
-    assert_eq!(
-        bar_rect(&opts, screen, 500, 20),
-        Rectangle::from_coords(760, 0, 1000, 20)
-    );
+    let model = PagerModel {
+        slots: vec![
+            DesktopSlot {
+                id: Some(1),
+                kind: DesktopKind::Local,
+                active: true,
+                window_count: 1,
+                target: "-".into(),
+                label: "desk1".into(),
+            },
+            DesktopSlot {
+                id: Some(2),
+                kind: DesktopKind::Local,
+                active: false,
+                window_count: 1,
+                target: "-".into(),
+                label: "desk2".into(),
+            },
+        ],
+        map: parse_vdesk_map("screen 1000 1000\nwin 1 1 100 100 900 900 1\nwin 2 2 200 200 800 800 0\n"),
+    };
 
-    let opts = parse_args(&args(&["-b"])).unwrap();
-    let r = bar_rect(&opts, screen, 123, 20);
-    assert_eq!(r, Rectangle::from_coords(0, 780, 1000, 800));
-}
+    let rects = tile_rects(2, 200, 60);
+    assert_eq!(rects.len(), 2);
+    assert_eq!(rects[0].dx(), rects[0].dy(), "desktop tiles should be square");
+    assert_eq!(hit_tile(2, 200, 60, rects[1].min.x + 4, rects[1].min.y + 4), Some(1));
 
-#[test]
-fn render_bar_produces_rgba_with_ink_pixels() {
-    let bg = bar::BACKGROUND_RGBA;
-    let blank = render_bar("", 40, 16);
-    assert_eq!(blank.len(), 40 * 16 * 4);
-    assert!(blank.chunks_exact(4).all(|p| p == bg));
+    let pixels = render_pager(&model, 200, 60, &light);
+    assert_eq!(pixels.len(), 200 * 60 * 4);
+    // Miniature outline projects cleanly inside the tile interior, leaving the interior unfilled.
+    let inner = Rectangle::from_coords(rects[1].min.x + 3, rects[1].min.y + 3, rects[1].max.x - 3, rects[1].max.y - 3);
+    let outline = project_outline(Rectangle::from_coords(200, 200, 800, 800), 1000, 1000, inner);
+    let cx = (outline.min.x + outline.max.x) / 2;
+    let cy = (outline.min.y + outline.max.y) / 2;
+    let center_off = (cy as usize * 200 + cx as usize) * 4;
+    assert_eq!(&pixels[center_off..center_off + 4], &light.slot_bg, "window interior must remain unfilled");
+    let edge_off = (outline.min.y as usize * 200 + cx as usize) * 4;
+    assert_eq!(&pixels[edge_off..edge_off + 4], &light.win_outline, "window outline edge must be drawn");
 
-    let rendered = render_bar("cpu 42%", 120, 16);
-    assert_eq!(rendered.len(), 120 * 16 * 4);
-    assert!(rendered.chunks_exact(4).any(|p| p != bg));
-    assert!(rendered.chunks_exact(4).all(|p| p[3] == 255));
-    assert_ne!(rendered, render_bar("ram 25%", 120, 16));
-
-    assert_eq!(render_bar("x", 0, 16).len(), 0);
-    assert_eq!(render_bar("x", 10, 0).len(), 0);
+    let screen = Rectangle::from_coords(0, 0, 1280, 720);
+    let bottom = placement_rect(Placement::Bottom, screen, 200, 56);
+    assert_eq!(bottom, Rectangle::from_coords(0, 664, 1280, 720));
 }

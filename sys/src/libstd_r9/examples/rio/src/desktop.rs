@@ -3782,10 +3782,22 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                                                 dirty = true;
                                             }
                                         }
+                                        WctlVerb::Sticky(sticky) => {
+                                            desktop.wm.set_sticky(win_id, sticky);
+                                            dirty = true;
+                                        }
+                                        WctlVerb::Vdesk(slot) => {
+                                            if desktop.wm.move_to_vdesk(win_id, slot).is_ok() {
+                                                dirty = true;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
                                 dirty
+                            }
+                            WinDevNotice::Vdesk { command } => {
+                                desktop.wm.execute_vdesk_script(&command).is_ok()
                             }
                         }
                     })();
@@ -3895,6 +3907,21 @@ impl Native {
                 live.text_stamp = stamp;
             }
         }
+        let table = desktop.wm.vdesk.format_vdesk_table();
+        let screen = desktop.wm.screen();
+        let mut map = format!("screen {} {}\n", screen.dx().max(1), screen.dy().max(1));
+        for (&id, win) in desktop.wm.windows() {
+            if win.sticky || win.hidden {
+                continue;
+            }
+            let r = win.rect;
+            let focused = u8::from(win.current);
+            map.push_str(&format!(
+                "win {id} {} {} {} {} {} {focused}\n",
+                win.vdesk_id, r.min.x, r.min.y, r.max.x, r.max.y
+            ));
+        }
+        self.devs.set_vdesk_snapshots(table, map);
     }
 
     /// Apply desktop actions; true when the scene changed.

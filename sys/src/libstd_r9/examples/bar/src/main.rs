@@ -1,24 +1,32 @@
-//! `bar`: live desktop status bar over `/dev/draw`, with stdin status text.
+//! `bar`: live virtual desktop pager pinned across all `rio` desktops.
 
 #![forbid(unsafe_code)]
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use bar::{DEFAULT_BAR_HEIGHT, Options, Placement, StatusModel};
-use r9_draw::Color;
+use bar::{
+    BarTheme, ContextMenuSpec, DEFAULT_BAR_HEIGHT, DesktopKind, DesktopSlot, MenuCommand, Options,
+    PagerModel, build_context_menu, draw_menu_overlay, hit_tile, merge_discovered_remotes,
+    parse_vdesk_map, parse_vdesk_table, placement_rect, render_pager, text_width,
+};
+use r9_draw::Rectangle;
 use r9_draw::display::{Display, FsDrawTransport};
-use r9_draw::input::{BUTTON_3, Keyboardctl, MouseEvent, Mousectl};
+use r9_draw::input::{BUTTON_1, BUTTON_3, Keyboardctl, MouseEvent, Mousectl};
+use r9_draw::menu::{Menu, MenuEvent, MenuHit};
+
+const VDESK_PATH: &str = "/dev/wsys/vdesk";
+const VDESKMAP_PATH: &str = "/dev/wsys/vdeskmap";
+const MENU_ITEM_H: i32 = 16;
 
 enum Event {
     Mouse(MouseEvent),
     Key(char),
     Tick,
-    Stdin(String),
 }
 
 fn main() -> ExitCode {
@@ -33,10 +41,8 @@ fn main() -> ExitCode {
         }
     };
     if once {
-        let mut model = StatusModel::default();
-        let mut prev_sysstat = None;
-        refresh(&mut model, &mut prev_sysstat);
-        println!("{}", bar::format_line(&model, &options));
+        let model = read_model();
+        println!("{}", bar::format_summary(&model));
         return ExitCode::SUCCESS;
     }
     match run(options) {
@@ -49,19 +55,29 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options) -> Result<(), String> {
-    let bar_width = options.width.unwrap_or(260).max(1);
-    if Path::new("/dev/winname").exists() {
-        if let Ok(root) = Display::<FsDrawTransport>::connect_root() {
-            let screen = root.screen_rect();
-            let rect = bar::bar_rect(&options, screen, bar_width, DEFAULT_BAR_HEIGHT);
-            wctl_resize(rect);
-        }
+    // Pin `bar` visible across every virtual desktop.
+    wctl_write("sticky\n");
+
+    if (options.placement.is_some() || options.width.is_some())
+        && Path::new("/dev/winname").exists()
+        && let Ok(root) = Display::<FsDrawTransport>::connect_root()
+    {
+        let screen = root.screen_rect();
+        let placement = options.placement.unwrap_or(bar::Placement::Br);
+        let width = options.width.unwrap_or(280).max(1);
+        let rect = placement_rect(placement, screen, width, DEFAULT_BAR_HEIGHT);
+        wctl_write(&format!(
+            "resize -r {} {} {} {}\n",
+            rect.min.x, rect.min.y, rect.max.x, rect.max.y
+        ));
     }
 
     let mut display =
         Display::<FsDrawTransport>::connect().map_err(|error| format!("draw: {error}"))?;
-    let mut model = StatusModel::default();
-    let mut prev_sysstat: Option<bar::SysstatSample> = None;
+    let mut theme = BarTheme::active();
+    let mut model = read_model();
+    let mut prev_buttons = 0i32;
+    let mut open_menu: Option<(ContextMenuSpec, Menu, MenuHit)> = None;
     let mut dirty = true;
 
     let (tx, rx) = mpsc::channel::<Event>();
@@ -90,35 +106,16 @@ fn run(options: Options) -> Result<(), String> {
 
     let tick_tx = tx.clone();
     let _ = std::thread::Builder::new().name("bar-tick".into()).spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_millis(250));
         if tick_tx.send(Event::Tick).is_err() {
             break;
-        }
-    });
-
-    let stdin_tx = tx.clone();
-    let _ = std::thread::Builder::new().name("bar-stdin".into()).spawn(move || {
-        let mut reader = BufReader::new(std::io::stdin());
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let text = line.trim_end_matches(['\r', '\n']).to_string();
-                    if stdin_tx.send(Event::Stdin(text)).is_err() {
-                        break;
-                    }
-                }
-            }
         }
     });
     drop(tx);
 
     loop {
         if dirty {
-            refresh(&mut model, &mut prev_sysstat);
-            paint(&mut display, &options, &model, bar_width)?;
+            paint(&mut display, &model, &theme, &open_menu)?;
             dirty = false;
         }
         let Ok(first) = rx.recv() else { return Ok(()) };
@@ -128,108 +125,227 @@ fn run(options: Options) -> Result<(), String> {
         }
         for event in batch {
             match event {
-                Event::Mouse(event) if event.resized => {
+                Event::Mouse(m) if m.resized => {
                     let _ = display.reattach_winname();
+                    open_menu = None;
+                    prev_buttons = 0;
                     dirty = true;
                 }
-                Event::Mouse(event) if event.has_button(BUTTON_3) => return Ok(()),
-                Event::Mouse(_) => {}
-                Event::Key(ch) if matches!(ch, 'q' | 'Q' | '\u{7f}' | '\u{1b}' | '\u{03}' | '\u{04}') => {
-                    return Ok(());
+                Event::Mouse(m) => {
+                    let rect = display.screen_rect();
+                    if let Some((spec, mut menu, mut hit)) = open_menu.take() {
+                        match hit.track(&mut menu, &m) {
+                            MenuEvent::Tracking => {
+                                open_menu = Some((spec, menu, hit));
+                                dirty = true;
+                            }
+                            MenuEvent::Chosen(item) => {
+                                if let Some(cmd) = spec.actions.get(item) {
+                                    if execute_menu_command(cmd, &model) {
+                                        return Ok(());
+                                    }
+                                    model = read_model();
+                                }
+                                dirty = true;
+                            }
+                            MenuEvent::Cancelled => {
+                                dirty = true;
+                            }
+                        }
+                        prev_buttons = m.buttons;
+                        continue;
+                    }
+                    let left_pressed = m.has_button(BUTTON_1) && (prev_buttons & BUTTON_1) == 0;
+                    let right_pressed = m.has_button(BUTTON_3) && (prev_buttons & BUTTON_3) == 0;
+                    let lx = m.xy.x - rect.min.x;
+                    let ly = m.xy.y - rect.min.y;
+                    let hovered = hit_tile(model.slots.len(), rect.dx(), rect.dy(), lx, ly);
+                    if left_pressed {
+                        if let Some(idx) = hovered
+                            && let Some(slot) = model.slots.get(idx)
+                        {
+                            activate_slot(slot);
+                            model = read_model();
+                            dirty = true;
+                        }
+                    } else if right_pressed {
+                        let spec = build_context_menu(&model, hovered);
+                        let mut menu = Menu::new(&spec.labels);
+                        let hit = MenuHit::start(
+                            3,
+                            &mut menu,
+                            |label| text_width(label, 1),
+                            MENU_ITEM_H,
+                            &m,
+                            rect,
+                        );
+                        open_menu = Some((spec, menu, hit));
+                        dirty = true;
+                    }
+                    prev_buttons = m.buttons;
                 }
-                Event::Key(_) => {}
-                Event::Tick => dirty = true,
-                Event::Stdin(line) => {
-                    model.set_stdin_line(&line);
-                    dirty = true;
+                Event::Key(ch) => match ch {
+                    'q' | 'Q' | '\u{7f}' | '\u{1b}' | '\u{03}' | '\u{04}' => return Ok(()),
+                    'n' | 'N' => {
+                        let next = model.next_local_number();
+                        vdesk_write(&format!("new local desk{next}\n"));
+                        model = read_model();
+                        dirty = true;
+                    }
+                    '1'..='9' => {
+                        let idx = (ch as u8 - b'1') as usize;
+                        if let Some(slot) = model.slots.get(idx) {
+                            activate_slot(slot);
+                            model = read_model();
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Tick => {
+                    let next_model = read_model();
+                    let next_theme = BarTheme::active();
+                    if next_model != model || next_theme != theme {
+                        model = next_model;
+                        theme = next_theme;
+                        dirty = true;
+                    }
                 }
             }
         }
     }
 }
 
-fn wctl_resize(rect: r9_draw::Rectangle) {
+fn activate_slot(slot: &DesktopSlot) {
+    match slot.id {
+        Some(id) => vdesk_write(&format!("focus {id}\n")),
+        None if slot.kind == DesktopKind::RemoteDiscovered => {
+            vdesk_write(&format!("mount {} {}\n", slot.target, slot.label));
+        }
+        None => {}
+    }
+}
+
+fn execute_menu_command(cmd: &MenuCommand, model: &PagerModel) -> bool {
+    match cmd {
+        MenuCommand::NewDesktop => {
+            let next = model.next_local_number();
+            vdesk_write(&format!("new local desk{next}\n"));
+            false
+        }
+        MenuCommand::RemoveDesktop { id, remote } => {
+            if *remote {
+                vdesk_write(&format!("unmount {id}\n"));
+            } else {
+                vdesk_write(&format!("close {id}\n"));
+            }
+            false
+        }
+        MenuCommand::Exit => true,
+    }
+}
+
+fn read_model() -> PagerModel {
+    let mut slots = fs::read_to_string(VDESK_PATH)
+        .map(|text| parse_vdesk_table(&text))
+        .unwrap_or_default();
+    if slots.is_empty() {
+        slots.push(DesktopSlot {
+            id: Some(1),
+            kind: DesktopKind::Local,
+            active: true,
+            window_count: 0,
+            target: "-".to_string(),
+            label: "desk1".to_string(),
+        });
+    }
+    let discovered = discover_remote_rios();
+    let local_wsys = std::env::var("wsys").ok();
+    merge_discovered_remotes(&mut slots, &discovered, local_wsys.as_deref());
+    let map = fs::read_to_string(VDESKMAP_PATH)
+        .map(|text| parse_vdesk_map(&text))
+        .unwrap_or_default();
+    PagerModel { slots, map }
+}
+
+fn discover_remote_rios() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // Local /srv peer rio exports (excluding our own $wsys, filtered in merge).
+    if let Ok(entries) = fs::read_dir("/srv") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("rio.") {
+                let endpoint = format!("/srv/{name}");
+                let label = name.strip_prefix("rio.").unwrap_or(&name).to_string();
+                out.push((endpoint, label));
+            }
+        }
+    }
+    // Mesh-mounted remote domains under /n/dom/<peer>/srv/rio.*
+    if let Ok(peers) = fs::read_dir("/n/dom") {
+        for peer in peers.flatten() {
+            let peer_name = peer.file_name().to_string_lossy().into_owned();
+            let srv_dir = peer.path().join("srv");
+            if let Ok(entries) = fs::read_dir(&srv_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("rio.") {
+                        let endpoint = format!("/n/dom/{peer_name}/srv/{name}");
+                        out.push((endpoint, peer_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn wctl_write(cmd: &str) {
     if let Ok(mut wctl) = OpenOptions::new().write(true).open("/dev/wctl") {
-        let _ = write!(
-            wctl,
-            "resize -r {} {} {} {}\n",
-            rect.min.x, rect.min.y, rect.max.x, rect.max.y
-        );
+        let _ = wctl.write_all(cmd.as_bytes());
     }
 }
 
-fn refresh(model: &mut StatusModel, prev_sysstat: &mut Option<bar::SysstatSample>) {
-    model.time_secs = read_time_secs();
-    if let Some(text) = read_first(&["#c/sysname", "/dev/sysname"]) {
-        model.set_sysname(&text);
+fn vdesk_write(cmd: &str) {
+    if let Ok(mut vdesk) = OpenOptions::new().write(true).open(VDESK_PATH) {
+        let _ = vdesk.write_all(cmd.as_bytes());
     }
-    if let Some(text) = read_first(&["/dev/sysstat", "#c/sysstat"]) {
-        if let Some(sample) = bar::parse_sysstat(&text) {
-            let pct = match prev_sysstat {
-                Some(prev) => bar::sysstat_load_delta(prev, &sample)
-                    .unwrap_or_else(|| sample.load_percent()),
-                None => sample.load_percent(),
-            };
-            model.load_pct = Some(pct);
-            *prev_sysstat = Some(sample);
-        }
-    }
-    if let Some(text) = read_first(&["/dev/swap", "#c/swap"]) {
-        model.apply_swap(&text);
-    }
-}
-
-fn read_time_secs() -> u64 {
-    if let Some(text) = read_first(&["#c/time", "/dev/time"]) {
-        if let Some(secs) = text
-            .split_whitespace()
-            .next()
-            .and_then(|field| field.parse::<u64>().ok())
-        {
-            return secs;
-        }
-    }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
-}
-
-fn read_first(paths: &[&str]) -> Option<String> {
-    for path in paths {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            return Some(content);
-        }
-    }
-    None
 }
 
 fn paint(
     display: &mut Display<FsDrawTransport>,
-    options: &Options,
-    model: &StatusModel,
-    bar_width: i32,
+    model: &PagerModel,
+    theme: &BarTheme,
+    open_menu: &Option<(ContextMenuSpec, Menu, MenuHit)>,
 ) -> Result<(), String> {
-    let screen = display.screen_rect();
-    if screen.dx() <= 0 || screen.dy() <= 0 {
+    let rect = display.screen_rect();
+    let width = rect.dx();
+    let height = rect.dy();
+    if width <= 0 || height <= 0 {
         return Ok(());
     }
-    let text = bar::format_line(model, options);
-    let content_width = (text.chars().count() as i32 + 1) * 6 + 6;
-    let rect = if matches!(options.placement, Placement::Top | Placement::Bottom)
-        || options.bottom_bar
-    {
-        bar::bar_rect(options, screen, content_width, DEFAULT_BAR_HEIGHT)
-    } else {
-        bar::bar_rect(options, screen, bar_width.max(content_width), DEFAULT_BAR_HEIGHT)
-    };
-    let pixels = bar::render_bar(&text, rect.dx(), rect.dy());
-    display
-        .fill_screen(screen, Color::rgba(16, 18, 24, 255))
-        .map_err(|error| error.to_string())?;
-    display
-        .screen
-        .load_rgba(rect, &pixels)
-        .map_err(|error| error.to_string())?;
-    display.flush().map_err(|error| error.to_string())
+    let mut pixels = render_pager(model, width, height, theme);
+    if let Some((spec, _, hit)) = open_menu {
+        let r = hit.layout.menur;
+        let local_rect = Rectangle::from_coords(
+            r.min.x - rect.min.x,
+            r.min.y - rect.min.y,
+            r.max.x - rect.min.x,
+            r.max.y - rect.min.y,
+        );
+        draw_menu_overlay(
+            &mut pixels,
+            width,
+            height,
+            local_rect,
+            &spec.labels,
+            hit.lasti,
+            MENU_ITEM_H,
+            theme,
+        );
+    }
+    display.screen.load_rgba(rect, &pixels).map_err(|error| format!("draw: {error}"))?;
+    display.flush().map_err(|error| format!("draw: {error}"))
 }

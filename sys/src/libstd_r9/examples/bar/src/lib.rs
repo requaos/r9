@@ -1,18 +1,20 @@
-//! `bar`: a 9front-style desktop status bar.  The pure core (CLI parsing,
-//! status formatting, placement geometry and RGBA rendering) is separated
-//! from the live `r9-draw` event loop in `main.rs`.
+//! `bar`: Plan 9 virtual desktop pager pinned across all `rio` desktops.
+//!
+//! Displays each local virtual desktop (plus any discovered remote `rio`
+//! desktops) as a miniature square containing only the outlines of the `rio`
+//! windows on that desktop — no window contents, no CPU/RAM/clock stats.
 
 #![forbid(unsafe_code)]
 
+use r9_desktop_config::{
+    ColorRole as R, Palette, Preset, ResolvedDesktop, Rgba as CfgRgba, load_active_resolved,
+};
 use r9_draw::Rectangle;
 
-pub const USAGE: &str =
-    "usage: bar [-b] [-p tl|tr|bl|br|t|b] [-d fmt] [-s sep] [-w width] [--once]";
-pub const BACKGROUND_RGBA: [u8; 4] = [16, 18, 24, 255];
-pub const FOREGROUND_RGBA: [u8; 4] = [232, 236, 244, 255];
-pub const DEFAULT_DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
-pub const DEFAULT_SEPARATOR: &str = " | ";
-pub const DEFAULT_BAR_HEIGHT: i32 = 20;
+pub const USAGE: &str = "usage: bar [-b] [-p tl|tr|bl|br|t|b] [-w width] [--once]";
+pub const DEFAULT_BAR_HEIGHT: i32 = 56;
+pub const PAD: i32 = 4;
+pub const TILE_GAP: i32 = 6;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Placement {
@@ -38,58 +40,11 @@ impl Placement {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Options {
-    pub placement: Placement,
-    pub bottom_bar: bool,
-    pub date_format: String,
-    pub separator: String,
-    pub width: Option<i32>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            placement: Placement::Br,
-            bottom_bar: false,
-            date_format: DEFAULT_DATE_FORMAT.into(),
-            separator: DEFAULT_SEPARATOR.into(),
-            width: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct StatusModel {
-    pub sysname: String,
-    pub time_secs: u64,
-    pub load_pct: Option<u32>,
-    pub ram_pct: Option<u32>,
-    pub swap_pct: Option<u32>,
-    pub std_in_line: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SysstatSample {
-    pub cpus: u32,
-    pub load_milli: u64,
-    pub counters_total: u64,
-}
-
-impl SysstatSample {
-    pub fn load_percent(&self) -> u32 {
-        if self.cpus == 0 {
-            return 0;
-        }
-        let percent = self.load_milli.saturating_mul(100) / (1000 * self.cpus as u64);
-        percent.min(100) as u32
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SwapUsage {
-    pub ram_pct: u32,
-    pub swap_pct: u32,
+pub struct Options {
+    pub placement: Option<Placement>,
+    pub bottom_bar: bool,
+    pub width: Option<i32>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -99,22 +54,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match args[i].as_str() {
             "-b" => {
                 options.bottom_bar = true;
-                options.placement = Placement::Bottom;
+                options.placement = Some(Placement::Bottom);
             }
             "-p" => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| USAGE.to_string())?;
-                options.placement = Placement::parse(value)?;
-            }
-            "-d" => {
-                i += 1;
-                let value = args.get(i).ok_or_else(|| USAGE.to_string())?;
-                options.date_format = value.clone();
-            }
-            "-s" => {
-                i += 1;
-                let value = args.get(i).ok_or_else(|| USAGE.to_string())?;
-                options.separator = value.clone();
+                options.placement = Some(Placement::parse(value)?);
             }
             "-w" => {
                 i += 1;
@@ -134,147 +79,322 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-pub fn format_date(secs: u64, fmt: &str) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let (year, month, day) = civil_from_days(days);
-    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let weekday = (days + 4).rem_euclid(7) as usize;
-    let mut out = String::new();
-    let mut chars = fmt.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BarTheme {
+    pub bg: [u8; 4],
+    pub slot_bg: [u8; 4],
+    pub slot_active_bg: [u8; 4],
+    pub slot_border: [u8; 4],
+    pub slot_active_border: [u8; 4],
+    pub remote_border: [u8; 4],
+    pub win_outline: [u8; 4],
+    pub win_focused_outline: [u8; 4],
+    pub text: [u8; 4],
+    pub menu_bg: [u8; 4],
+    pub menu_border: [u8; 4],
+    pub menu_hover: [u8; 4],
+    pub menu_text: [u8; 4],
+    pub menu_hover_text: [u8; 4],
+}
+
+fn to_rgba(c: CfgRgba) -> [u8; 4] {
+    [c.r, c.g, c.b, 255]
+}
+
+fn mix_rgba(a: [u8; 4], b: [u8; 4], num: u32, den: u32) -> [u8; 4] {
+    let inv = den - num;
+    [
+        ((a[0] as u32 * inv + b[0] as u32 * num) / den) as u8,
+        ((a[1] as u32 * inv + b[1] as u32 * num) / den) as u8,
+        ((a[2] as u32 * inv + b[2] as u32 * num) / den) as u8,
+        255,
+    ]
+}
+
+impl BarTheme {
+    pub fn from_palette(p: &Palette) -> Self {
+        let bg = to_rgba(p.get(R::WindowBg));
+        let slot_bg = to_rgba(p.get(R::Desktop));
+        let active_border = to_rgba(p.get(R::FocusBorder));
+        let idle_border = to_rgba(p.get(R::IdleBorder));
+        let text = to_rgba(p.get(R::WindowFg));
+        let slot_active_bg = mix_rgba(slot_bg, active_border, 1, 6);
+        let remote_border = to_rgba(p.get(R::SelectionBg));
+        Self {
+            bg,
+            slot_bg,
+            slot_active_bg,
+            slot_border: idle_border,
+            slot_active_border: active_border,
+            remote_border,
+            win_outline: mix_rgba(text, idle_border, 1, 2),
+            win_focused_outline: active_border,
+            text,
+            menu_bg: to_rgba(p.get(R::MenuBg)),
+            menu_border: to_rgba(p.get(R::MenuBorder)),
+            menu_hover: to_rgba(p.get(R::MenuHover)),
+            menu_text: to_rgba(p.get(R::MenuText)),
+            menu_hover_text: to_rgba(p.get(R::MenuHoverText)),
+        }
+    }
+
+    pub fn from_resolved(resolved: &ResolvedDesktop) -> Self {
+        Self::from_palette(&resolved.palette)
+    }
+
+    pub fn preset(preset: Preset) -> Self {
+        Self::from_palette(&Palette::preset(preset))
+    }
+
+    pub fn active() -> Self {
+        Self::from_resolved(&load_active_resolved())
+    }
+}
+
+impl Default for BarTheme {
+    fn default() -> Self {
+        Self::from_resolved(&ResolvedDesktop::default())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DesktopKind {
+    Local,
+    RemoteConnected,
+    RemoteStale,
+    RemoteDisconnected,
+    RemoteDiscovered,
+}
+
+impl DesktopKind {
+    pub fn is_remote(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopSlot {
+    pub id: Option<u32>,
+    pub kind: DesktopKind,
+    pub active: bool,
+    pub window_count: usize,
+    pub target: String,
+    pub label: String,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct WindowOutline {
+    pub win_id: u32,
+    pub vdesk_id: u32,
+    pub rect: Rectangle,
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopMap {
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub windows: Vec<WindowOutline>,
+}
+
+impl Default for DesktopMap {
+    fn default() -> Self {
+        Self { screen_w: 1280, screen_h: 720, windows: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PagerModel {
+    pub slots: Vec<DesktopSlot>,
+    pub map: DesktopMap,
+}
+
+impl PagerModel {
+    pub fn local_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.kind == DesktopKind::Local).count()
+    }
+
+    pub fn next_local_number(&self) -> u32 {
+        let max_id = self.slots.iter().filter_map(|s| s.id).max().unwrap_or(0);
+        max_id + 1
+    }
+
+    pub fn can_remove(&self, index: usize) -> bool {
+        let Some(slot) = self.slots.get(index) else { return false };
+        match slot.kind {
+            DesktopKind::Local => slot.id.is_some() && self.local_count() > 1,
+            DesktopKind::RemoteConnected
+            | DesktopKind::RemoteStale
+            | DesktopKind::RemoteDisconnected => slot.id.is_some(),
+            DesktopKind::RemoteDiscovered => false,
+        }
+    }
+}
+
+/// Parse `/dev/wsys/vdesk` lines: `<id> <kind> <*|-> <windows> <target> <label>`.
+pub fn parse_vdesk_table(text: &str) -> Vec<DesktopSlot> {
+    let mut slots = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(id) = words.next().and_then(|w| w.parse::<u32>().ok()) else {
+            continue;
+        };
+        let kind = match words.next().unwrap_or("local") {
+            "remote" => DesktopKind::RemoteConnected,
+            "remote-stale" => DesktopKind::RemoteStale,
+            "remote-disc" => DesktopKind::RemoteDisconnected,
+            _ => DesktopKind::Local,
+        };
+        let active = words.next() == Some("*");
+        let window_count = words.next().and_then(|w| w.parse::<usize>().ok()).unwrap_or(0);
+        let target = words.next().unwrap_or("-").to_string();
+        let label = words.collect::<Vec<_>>().join(" ");
+        let label = if label.is_empty() { format!("desk{id}") } else { label };
+        slots.push(DesktopSlot { id: Some(id), kind, active, window_count, target, label });
+    }
+    slots
+}
+
+/// Parse `/dev/wsys/vdeskmap` lines:
+/// `screen <w> <h>` and `win <id> <vdesk_id> <minx> <miny> <maxx> <maxy> <focused>`.
+pub fn parse_vdesk_map(text: &str) -> DesktopMap {
+    let mut map = DesktopMap::default();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("screen") => {
+                if let (Some(w), Some(h)) = (
+                    words.next().and_then(|v| v.parse::<i32>().ok()),
+                    words.next().and_then(|v| v.parse::<i32>().ok()),
+                ) {
+                    map.screen_w = w.max(1);
+                    map.screen_h = h.max(1);
+                }
+            }
+            Some("win") => {
+                let nums: Vec<i32> = words.filter_map(|v| v.parse::<i32>().ok()).collect();
+                if nums.len() >= 7 {
+                    let rect = Rectangle::from_coords(nums[2], nums[3], nums[4], nums[5]).canon();
+                    if !rect.is_empty() {
+                        map.windows.push(WindowOutline {
+                            win_id: nums[0] as u32,
+                            vdesk_id: nums[1] as u32,
+                            rect,
+                            focused: nums[6] != 0,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Append any discovered remote `rio` endpoints not already represented in `slots`.
+pub fn merge_discovered_remotes(
+    slots: &mut Vec<DesktopSlot>,
+    discovered: &[(String, String)],
+    local_wsys: Option<&str>,
+) {
+    for (endpoint, label) in discovered {
+        if local_wsys.is_some_and(|local| local == endpoint) {
             continue;
         }
-        let Some(spec) = chars.next() else {
-            out.push('%');
-            break;
-        };
-        match spec {
-            '%' => out.push('%'),
-            'Y' => out.push_str(&format!("{year:04}")),
-            'm' => out.push_str(&format!("{month:02}")),
-            'd' => out.push_str(&format!("{day:02}")),
-            'H' => out.push_str(&format!("{hour:02}")),
-            'M' => out.push_str(&format!("{minute:02}")),
-            'S' => out.push_str(&format!("{second:02}")),
-            'a' => out.push_str(WEEKDAYS[weekday]),
-            'b' => out.push_str(MONTHS[(month as usize).saturating_sub(1).min(11)]),
-            other => out.push(other),
+        if slots.iter().any(|s| s.target == *endpoint) {
+            continue;
         }
+        slots.push(DesktopSlot {
+            id: None,
+            kind: DesktopKind::RemoteDiscovered,
+            active: false,
+            window_count: 0,
+            target: endpoint.clone(),
+            label: label.clone(),
+        });
+    }
+}
+
+/// Compute square desktop tile rectangles inside a `width × height` bar.
+pub fn tile_rects(slot_count: usize, width: i32, height: i32) -> Vec<Rectangle> {
+    if slot_count == 0 || width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let inner_h = (height - 2 * PAD).max(16);
+    let max_per_slot = ((width - 2 * PAD - TILE_GAP * (slot_count as i32 - 1)) / slot_count as i32)
+        .max(16);
+    let side = inner_h.min(max_per_slot);
+    let y0 = ((height - side) / 2).max(0);
+    let mut out = Vec::with_capacity(slot_count);
+    let mut x = PAD;
+    for _ in 0..slot_count {
+        if x >= width {
+            break;
+        }
+        out.push(Rectangle::from_coords(x, y0, (x + side).min(width), (y0 + side).min(height)));
+        x += side + TILE_GAP;
     }
     out
 }
 
-// Howard Hinnant's civil_from_days, epoch 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let year = year + if month <= 2 { 1 } else { 0 };
-    (year, month, day)
+pub fn hit_tile(slot_count: usize, width: i32, height: i32, x: i32, y: i32) -> Option<usize> {
+    tile_rects(slot_count, width, height)
+        .into_iter()
+        .position(|r| x >= r.min.x && x < r.max.x && y >= r.min.y && y < r.max.y)
 }
 
-pub fn parse_sysstat(text: &str) -> Option<SysstatSample> {
-    let mut sample = SysstatSample::default();
-    for line in text.lines() {
-        let fields: Vec<u64> = line
-            .split_whitespace()
-            .filter_map(|field| field.parse::<u64>().ok())
-            .collect();
-        if fields.len() < 10 {
-            continue;
-        }
-        sample.cpus += 1;
-        sample.load_milli = sample.load_milli.saturating_add(fields[7]);
-        sample.counters_total = sample.counters_total.saturating_add(
-            fields[1]
-                .saturating_add(fields[2])
-                .saturating_add(fields[3])
-                .saturating_add(fields[4])
-                .saturating_add(fields[6]),
-        );
+/// Project a full-screen window rectangle into a miniature outline inside `inner`.
+pub fn project_outline(win: Rectangle, screen_w: i32, screen_h: i32, inner: Rectangle) -> Rectangle {
+    let sw = screen_w.max(1) as i64;
+    let sh = screen_h.max(1) as i64;
+    let iw = inner.dx().max(1) as i64;
+    let ih = inner.dy().max(1) as i64;
+    let x0 = inner.min.x + ((win.min.x.clamp(0, screen_w) as i64 * iw) / sw) as i32;
+    let y0 = inner.min.y + ((win.min.y.clamp(0, screen_h) as i64 * ih) / sh) as i32;
+    let mut x1 = inner.min.x + ((win.max.x.clamp(0, screen_w) as i64 * iw) / sw) as i32;
+    let mut y1 = inner.min.y + ((win.max.y.clamp(0, screen_h) as i64 * ih) / sh) as i32;
+    if x1 <= x0 + 2 {
+        x1 = (x0 + 3).min(inner.max.x);
     }
-    (sample.cpus > 0).then_some(sample)
+    if y1 <= y0 + 2 {
+        y1 = (y0 + 3).min(inner.max.y);
+    }
+    Rectangle::from_coords(
+        x0.clamp(inner.min.x, inner.max.x.saturating_sub(1)),
+        y0.clamp(inner.min.y, inner.max.y.saturating_sub(1)),
+        x1.clamp(inner.min.x + 1, inner.max.x),
+        y1.clamp(inner.min.y + 1, inner.max.y),
+    )
 }
 
-pub fn sysstat_load_delta(prev: &SysstatSample, curr: &SysstatSample) -> Option<u32> {
-    (curr.counters_total > prev.counters_total).then(|| curr.load_percent())
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MenuCommand {
+    NewDesktop,
+    RemoveDesktop { id: u32, remote: bool },
+    Exit,
 }
 
-pub fn parse_swap(text: &str) -> Option<SwapUsage> {
-    let mut ram_pct = None;
-    let mut swap_pct = None;
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(ratio) = parts.next() else { continue };
-        let Some(kind) = parts.next() else { continue };
-        if kind != "user" && kind != "swap" {
-            continue;
-        }
-        let mut numbers = ratio.split('/');
-        let Some(used) = numbers.next().and_then(|n| n.parse::<u64>().ok()) else {
-            continue;
-        };
-        let Some(total) = numbers.next().and_then(|n| n.parse::<u64>().ok()) else {
-            continue;
-        };
-        let pct = if total == 0 {
-            0
-        } else {
-            (used.saturating_mul(100) / total).min(100) as u32
-        };
-        if kind == "user" {
-            ram_pct = Some(pct);
-        } else {
-            swap_pct = Some(pct);
-        }
-    }
-    match (ram_pct, swap_pct) {
-        (None, None) => None,
-        (ram, swap) => Some(SwapUsage {
-            ram_pct: ram.unwrap_or(0),
-            swap_pct: swap.unwrap_or(0),
-        }),
-    }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextMenuSpec {
+    pub labels: Vec<String>,
+    pub actions: Vec<MenuCommand>,
 }
 
-pub fn format_line(model: &StatusModel, options: &Options) -> String {
-    let mut segments = Vec::new();
-    if !options.date_format.is_empty() {
-        segments.push(format_date(model.time_secs, &options.date_format));
+/// Build the right-click menu for `bar` (optionally targeting `hovered_slot`).
+pub fn build_context_menu(model: &PagerModel, hovered_slot: Option<usize>) -> ContextMenuSpec {
+    let mut labels = vec!["new desktop".to_string()];
+    let mut actions = vec![MenuCommand::NewDesktop];
+    if let Some(idx) = hovered_slot
+        && model.can_remove(idx)
+        && let Some(slot) = model.slots.get(idx)
+        && let Some(id) = slot.id
+    {
+        labels.push(format!("remove {}", slot.label));
+        actions.push(MenuCommand::RemoveDesktop { id, remote: slot.kind.is_remote() });
     }
-    let sysname = model.sysname.trim();
-    if !sysname.is_empty() {
-        segments.push(sysname.to_string());
-    }
-    if let Some(load) = model.load_pct {
-        segments.push(format!("cpu {load}%"));
-    }
-    if let Some(ram) = model.ram_pct {
-        segments.push(format!("ram {ram}%"));
-    }
-    if let Some(swap) = model.swap_pct {
-        segments.push(format!("swap {swap}%"));
-    }
-    if let Some(custom) = &model.std_in_line {
-        let custom = custom.trim();
-        if !custom.is_empty() {
-            segments.push(custom.to_string());
-        }
-    }
-    segments.join(&options.separator)
+    labels.push("exit".to_string());
+    actions.push(MenuCommand::Exit);
+    ContextMenuSpec { labels, actions }
 }
 
 pub fn placement_rect(
@@ -309,156 +429,217 @@ pub fn placement_rect(
     }
 }
 
-pub fn bar_rect(
-    options: &Options,
-    screen: Rectangle,
-    content_width: i32,
-    bar_height: i32,
-) -> Rectangle {
-    let width = options.width.unwrap_or(content_width.max(1));
-    if options.bottom_bar {
-        placement_rect(Placement::Bottom, screen, width, bar_height)
-    } else {
-        placement_rect(options.placement, screen, width, bar_height)
-    }
+pub fn format_summary(model: &PagerModel) -> String {
+    model
+        .slots
+        .iter()
+        .map(|s| {
+            let mark = if s.active { "*" } else { "" };
+            let tag = if s.kind.is_remote() { "remote:" } else { "" };
+            format!("{mark}{tag}{}({})", s.label, s.window_count)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-pub fn render_bar(text: &str, width: i32, height: i32) -> Vec<u8> {
+/// Render the virtual desktop pager into a `width × height` RGBA buffer.
+/// Each desktop square displays miniature outlines of its windows (no contents).
+pub fn render_pager(model: &PagerModel, width: i32, height: i32, theme: &BarTheme) -> Vec<u8> {
     if width <= 0 || height <= 0 {
         return Vec::new();
     }
     let w = width as usize;
     let h = height as usize;
     let mut pixels = vec![0u8; w * h * 4];
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&BACKGROUND_RGBA);
-    }
-    let scale = if height >= 28 { 2 } else { 1 };
-    let glyph_h = 7 * scale;
-    let cell_w = 6 * scale;
-    let top = ((height - glyph_h) / 2).max(0);
-    for (index, ch) in text.chars().enumerate() {
-        let x0 = 3 + index as i32 * cell_w;
-        if x0 >= width {
-            break;
-        }
-        let rows = glyph(ch);
-        for (row, bits) in rows.iter().enumerate() {
-            for col in 0..5 {
-                if bits & (1 << (4 - col)) == 0 {
-                    continue;
-                }
-                for sy in 0..scale {
-                    let y = top + row as i32 * scale + sy;
-                    if y < 0 || y >= height {
-                        continue;
-                    }
-                    for sx in 0..scale {
-                        let x = x0 + col * scale + sx;
-                        if x < 0 || x >= width {
-                            continue;
-                        }
-                        let off = ((y as usize) * w + x as usize) * 4;
-                        pixels[off..off + 4].copy_from_slice(&FOREGROUND_RGBA);
-                    }
+    fill_rect(&mut pixels, w, h, 0, 0, width, height, theme.bg);
+
+    let rects = tile_rects(model.slots.len(), width, height);
+    for (slot, r) in model.slots.iter().zip(rects) {
+        let tile_bg = if slot.active { theme.slot_active_bg } else { theme.slot_bg };
+        fill_rect(&mut pixels, w, h, r.min.x, r.min.y, r.dx(), r.dy(), tile_bg);
+
+        let border = if slot.active {
+            theme.slot_active_border
+        } else if slot.kind.is_remote() {
+            theme.remote_border
+        } else {
+            theme.slot_border
+        };
+        let border_w = if slot.active { 2 } else { 1 };
+        frame_rect(&mut pixels, w, h, r, border_w, border);
+
+        // Inner miniature desktop canvas (leaving 3px inside the tile border).
+        let inset = border_w + 2;
+        let inner = Rectangle::from_coords(
+            r.min.x + inset,
+            r.min.y + inset,
+            r.max.x - inset,
+            r.max.y - inset,
+        );
+        if inner.dx() >= 6 && inner.dy() >= 6 {
+            if let Some(slot_id) = slot.id {
+                for win in model.map.windows.iter().filter(|w| w.vdesk_id == slot_id) {
+                    let outline =
+                        project_outline(win.rect, model.map.screen_w, model.map.screen_h, inner);
+                    let color = if win.focused {
+                        theme.win_focused_outline
+                    } else {
+                        theme.win_outline
+                    };
+                    let thick = if win.focused && inner.dx() >= 20 { 2 } else { 1 };
+                    frame_rect(&mut pixels, w, h, outline, thick, color);
                 }
             }
         }
+
+        // Tiny desktop badge in top-left of tile (e.g. "1", "2", or "R" for remote).
+        let badge = if slot.kind.is_remote() {
+            format!("R:{}", slot.label.chars().take(4).collect::<String>())
+        } else if let Some(id) = slot.id {
+            id.to_string()
+        } else {
+            slot.label.chars().take(3).collect()
+        };
+        draw_text(&mut pixels, w, h, r.min.x + border_w + 2, r.min.y + border_w + 2, &badge, 1, theme.text);
     }
+
     pixels
 }
 
-impl StatusModel {
-    pub fn set_stdin_line(&mut self, line: &str) {
-        let trimmed = line.trim();
-        self.std_in_line = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
+pub fn draw_menu_overlay(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    menu_rect: Rectangle,
+    items: &[String],
+    selected: Option<usize>,
+    item_h: i32,
+    theme: &BarTheme,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    fill_rect(pixels, w, h, menu_rect.min.x, menu_rect.min.y, menu_rect.dx(), menu_rect.dy(), theme.menu_bg);
+    frame_rect(pixels, w, h, menu_rect, 1, theme.menu_border);
+    for (idx, label) in items.iter().enumerate() {
+        let y = menu_rect.min.y + 1 + idx as i32 * item_h;
+        let active = selected == Some(idx);
+        if active {
+            fill_rect(
+                pixels,
+                w,
+                h,
+                menu_rect.min.x + 1,
+                y,
+                (menu_rect.dx() - 2).max(0),
+                item_h,
+                theme.menu_hover,
+            );
+        }
+        let fg = if active { theme.menu_hover_text } else { theme.menu_text };
+        draw_text(pixels, w, h, menu_rect.min.x + 6, y + ((item_h - 7) / 2).max(0), label, 1, fg);
     }
+}
 
-    pub fn apply_sysstat(&mut self, text: &str) {
-        if let Some(sample) = parse_sysstat(text) {
-            self.load_pct = Some(sample.load_percent());
+pub fn text_width(text: &str, scale: i32) -> i32 {
+    text.chars().count() as i32 * 6 * scale.max(1)
+}
+
+fn fill_rect(pixels: &mut [u8], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, color: [u8; 4]) {
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + rw).min(w as i32).max(0) as usize;
+    let y1 = (y + rh).min(h as i32).max(0) as usize;
+    for row in y0..y1 {
+        let base = row * w;
+        for col in x0..x1 {
+            let off = (base + col) * 4;
+            pixels[off..off + 4].copy_from_slice(&color);
         }
     }
+}
 
-    pub fn apply_swap(&mut self, text: &str) {
-        if let Some(usage) = parse_swap(text) {
-            self.ram_pct = Some(usage.ram_pct);
-            self.swap_pct = Some(usage.swap_pct);
+fn frame_rect(pixels: &mut [u8], w: usize, h: usize, r: Rectangle, thick: i32, color: [u8; 4]) {
+    let t = thick.max(1);
+    fill_rect(pixels, w, h, r.min.x, r.min.y, r.dx(), t, color);
+    fill_rect(pixels, w, h, r.min.x, r.max.y - t, r.dx(), t, color);
+    fill_rect(pixels, w, h, r.min.x, r.min.y, t, r.dy(), color);
+    fill_rect(pixels, w, h, r.max.x - t, r.min.y, t, r.dy(), color);
+}
+
+fn draw_text(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    text: &str,
+    scale: i32,
+    color: [u8; 4],
+) {
+    let s = scale.max(1);
+    for (idx, ch) in text.chars().enumerate() {
+        let x0 = x + idx as i32 * 6 * s;
+        if x0 >= w as i32 {
+            break;
         }
-    }
-
-    pub fn set_sysname(&mut self, name: &str) {
-        self.sysname = name.trim().to_string();
+        let rows = glyph(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if bits & (1 << (4 - rx)) == 0 {
+                    continue;
+                }
+                fill_rect(pixels, w, h, x0 + rx * s, y + ry as i32 * s, s, s, color);
+            }
+        }
     }
 }
 
 fn glyph(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
-        '%' => [0b11000, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b00011],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
-        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
-        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
-        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
-        '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
-        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
-        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
-        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110],
-        '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
-        '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
-        ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
-        ' ' => [0; 7],
-        _ => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x00, 0x0E, 0x01, 0x06, 0x04, 0x00, 0x04],
     }
 }

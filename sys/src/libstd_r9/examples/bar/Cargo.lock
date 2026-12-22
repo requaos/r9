@@ -6,8 +6,13 @@ version = 4
 name = "bar"
 version = "0.1.0"
 dependencies = [
+ "r9-desktop-config",
  "r9-draw",
 ]
+
+[[package]]
+name = "r9-desktop-config"
+version = "0.1.0"
 
 [[package]]
 name = "r9-draw"

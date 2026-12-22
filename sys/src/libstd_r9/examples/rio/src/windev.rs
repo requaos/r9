@@ -40,6 +40,8 @@ pub enum WinDevNotice {
     Label { win_id: WinId, label: String },
     /// `/dev/cursor` was written: the window's cursor, or `None` for rio's arrow.
     Cursor { win_id: WinId, cursor: Option<WinCursor> },
+    /// A control command written to `/dev/wsys/vdesk`.
+    Vdesk { command: String },
 }
 
 /// A Plan 9 `Cursor` as `/dev/cursor` takes it: the hot-spot offset, then 16
@@ -105,6 +107,8 @@ enum DevNode {
     Text,
     Wdir,
     Wsys,
+    Vdesk,
+    VdeskMap,
 }
 
 impl DevNode {
@@ -165,6 +169,8 @@ impl DevNode {
             Self::Text => "text",
             Self::Wdir => "wdir",
             Self::Wsys => "wsys",
+            Self::Vdesk => "vdesk",
+            Self::VdeskMap => "vdeskmap",
         }
     }
 
@@ -185,6 +191,7 @@ impl DevNode {
                 | Self::Screen
                 | Self::Text
                 | Self::Wsys
+                | Self::VdeskMap
         )
     }
 
@@ -206,6 +213,8 @@ impl DevNode {
             Self::Text => 14,
             Self::Wdir => 15,
             Self::Wsys => 16,
+            Self::Vdesk => 17,
+            Self::VdeskMap => 18,
         };
         (u64::from(win_id) << 16) | code
     }
@@ -223,14 +232,16 @@ impl DevNode {
             | Self::Mouse
             | Self::Scroll
             | Self::Screen
-            | Self::Text => 0o444,
+            | Self::Text
+            | Self::VdeskMap => 0o444,
             Self::Wctl
             | Self::Cons
             | Self::ConsCtl
             | Self::Label
             | Self::Snarf
             | Self::Cursor
-            | Self::Wdir => 0o666,
+            | Self::Wdir
+            | Self::Vdesk => 0o666,
         }
     }
 }
@@ -625,7 +636,9 @@ impl WinDevShared {
             | DevNode::Cons
             | DevNode::Cursor
             | DevNode::Screen
-            | DevNode::Wsys => Vec::new(),
+            | DevNode::Wsys
+            | DevNode::Vdesk
+            | DevNode::VdeskMap => Vec::new(),
         }
     }
 
@@ -664,6 +677,8 @@ struct Windows {
     live: BTreeMap<WinId, Arc<WinDevShared>>,
     default: Option<WinId>,
     screen: Option<ScreenSource>,
+    vdesk_table: String,
+    vdesk_map: String,
 }
 
 /// The windows one `/dev` connection serves, attached by id; a window taken
@@ -720,6 +735,20 @@ impl WinDevRegistry {
     fn screen(&self) -> Option<Vec<u8>> {
         let source = self.lock().screen.clone()?;
         source()
+    }
+
+    pub fn set_vdesk_snapshots(&self, table: String, map: String) {
+        let mut g = self.lock();
+        g.vdesk_table = table;
+        g.vdesk_map = map;
+    }
+
+    fn vdesk_table(&self) -> Vec<u8> {
+        self.lock().vdesk_table.as_bytes().to_vec()
+    }
+
+    fn vdesk_map(&self) -> Vec<u8> {
+        self.lock().vdesk_map.as_bytes().to_vec()
     }
 
     fn ids(&self) -> Vec<WinId> {
@@ -976,6 +1005,8 @@ where
                         (".", DevNode::Wsys) => Some((cur_win, DevNode::Wsys)),
                         (".", _) | ("..", _) => Some((cur_win, DevNode::Root)),
                         (name, DevNode::Root) => DevNode::from_name(name).map(|n| (cur_win, n)),
+                        ("vdesk", DevNode::Wsys) => Some((cur_win, DevNode::Vdesk)),
+                        ("vdeskmap", DevNode::Wsys) => Some((cur_win, DevNode::VdeskMap)),
                         (name, DevNode::Wsys) => name
                             .parse::<WinId>()
                             .ok()
@@ -1069,10 +1100,34 @@ where
                     }
                     DevNode::Wsys => {
                         let mut dir_bytes = Vec::new();
+                        let vdesk = windows.vdesk_table();
+                        if !vdesk.is_empty() {
+                            dir_bytes.extend_from_slice(&encode_stat(&node_stat(
+                                0,
+                                DevNode::Vdesk,
+                                vdesk.len() as i64,
+                            )));
+                            let vmap = windows.vdesk_map();
+                            dir_bytes.extend_from_slice(&encode_stat(&node_stat(
+                                0,
+                                DevNode::VdeskMap,
+                                vmap.len() as i64,
+                            )));
+                        }
                         for id in windows.ids() {
                             dir_bytes.extend_from_slice(&encode_stat(&wsys_entry(id)));
                         }
                         let data = slice_at(&dir_bytes, offset, max_count);
+                        send(&writer, &Msg::Rread { tag, data })?;
+                    }
+                    DevNode::Vdesk => {
+                        let bytes = windows.vdesk_table();
+                        let data = slice_at(&bytes, offset, max_count);
+                        send(&writer, &Msg::Rread { tag, data })?;
+                    }
+                    DevNode::VdeskMap => {
+                        let bytes = windows.vdesk_map();
+                        let data = slice_at(&bytes, offset, max_count);
                         send(&writer, &Msg::Rread { tag, data })?;
                     }
                     DevNode::Cursor => {
@@ -1147,6 +1202,13 @@ where
                         let command = String::from_utf8_lossy(&data).trim().to_owned();
                         if !command.is_empty() {
                             notify(WinDevNotice::Wctl { win_id, command });
+                        }
+                        send(&writer, &Msg::Rwrite { tag, count })?;
+                    }
+                    DevNode::Vdesk => {
+                        let command = String::from_utf8_lossy(&data).trim().to_owned();
+                        if !command.is_empty() {
+                            notify(WinDevNotice::Vdesk { command });
                         }
                         send(&writer, &Msg::Rwrite { tag, count })?;
                     }
