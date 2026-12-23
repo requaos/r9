@@ -1204,6 +1204,9 @@ impl<'a> InstGui<'a> {
         if page != Page::Welcome {
             self.core.step = page.to_core_step();
         }
+        if page == Page::UserNetwork {
+            self.core.refresh_nics_from_hardware();
+        }
         if let Some(Control::Field(field)) = self.all_controls().first() {
             self.field_cursor = self.state.field_char_len(*field);
         }
@@ -1338,6 +1341,8 @@ impl<'a> InstGui<'a> {
             ButtonId::Next => self.move_page(1),
             ButtonId::Quit => GuiAction::Quit,
             ButtonId::WifiScan => {
+                self.core.refresh_nics_from_hardware();
+                self.state.refresh_from_core(self.core);
                 let result = {
                     let mut integration = self.network_integration.borrow_mut();
                     self.state.scan_wifi(self.core, integration.as_mut())
@@ -1353,6 +1358,8 @@ impl<'a> InstGui<'a> {
                 GuiAction::Changed
             }
             ButtonId::CheckConnectivity => {
+                self.core.refresh_nics_from_hardware();
+                self.state.refresh_from_core(self.core);
                 let result = {
                     let mut integration = self.network_integration.borrow_mut();
                     self.state.check_connectivity(self.core, integration.as_mut())

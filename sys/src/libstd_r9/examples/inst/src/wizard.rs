@@ -397,27 +397,28 @@ pub fn probe_system_hardware() -> HardwareInventory {
             }
         }
     }
-    // The gen-0000 installer namespace binds no #l/#I devices; bind them
-    // before reading /net/etherN so probed NICs (including Wi-Fi ether1)
-    // are visible to the wizard's network page.
+    inventory.nics = probe_net_nics();
+    inventory
+}
+
+/// Probe `/net/etherN` for live interfaces.  The gen-0000 installer namespace
+/// binds no #l/#I devices, so bind them first; the Wi-Fi interface is named
+/// ether1 and identified by its `media` file, not by a `wl` name.
+fn probe_net_nics() -> Vec<ProbedNic> {
     #[cfg(target_os = "r9")]
     let _ =
         crate::network::ensure_live_network_devices(Path::new("/net"), Path::new("/bin/ipconfig"));
+    let mut nics = Vec::new();
     for index in 0..8 {
         let name = format!("ether{index}");
         if let Ok(mac) = fs::read_to_string(format!("/net/{name}/addr")) {
             let wireless = fs::read_to_string(format!("/net/{name}/media"))
                 .map(|media| media.trim() == "wireless")
                 .unwrap_or_else(|_| name.starts_with("wl") || name.contains("wifi"));
-            inventory.nics.push(ProbedNic {
-                name,
-                mac: mac.trim().to_owned(),
-                link_up: true,
-                wireless,
-            });
+            nics.push(ProbedNic { name, mac: mac.trim().to_owned(), link_up: true, wireless });
         }
     }
-    inventory
+    nics
 }
 
 fn nix_escape(text: &str) -> String {
@@ -1909,8 +1910,30 @@ impl WizardCore {
     // ---- networking ----
 
     pub fn refresh_nics_from_hardware(&mut self) {
+        // Wi-Fi firmware upload runs in a background kproc; re-probe when the
+        // network page opens so ether1 appears once the radio has published.
+        #[cfg(target_os = "r9")]
+        {
+            for probed in probe_net_nics() {
+                if let Some(existing) = self.hw.nics.iter_mut().find(|nic| nic.name == probed.name)
+                {
+                    *existing = probed;
+                } else {
+                    self.hw.nics.push(probed);
+                }
+            }
+        }
         for probed in &self.hw.nics {
-            if self.network.nic(&probed.name).is_none() {
+            if let Some(nic) = self.network.nic_mut(&probed.name) {
+                if probed.wireless && nic.kind != NicLinkKind::Wireless {
+                    nic.kind = NicLinkKind::Wireless;
+                    nic.wifi.get_or_insert_with(Default::default);
+                }
+                nic.link_up = probed.link_up;
+                if !probed.mac.is_empty() {
+                    nic.mac = probed.mac.clone();
+                }
+            } else {
                 let nic = if probed.wireless {
                     NicConfig::new_wireless(probed.name.clone(), probed.mac.clone(), probed.link_up)
                 } else {
