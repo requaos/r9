@@ -1443,6 +1443,13 @@ impl V3dRecovery {
         }
     }
 
+    #[allow(dead_code)]
+    pub(super) fn invalidate_all(&mut self) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.invalidate_all();
+        }
+    }
+
     pub(super) fn resize(&mut self, width: u32, height: u32, now_ms: u64) {
         self.width = width.max(1);
         self.height = height.max(1);
