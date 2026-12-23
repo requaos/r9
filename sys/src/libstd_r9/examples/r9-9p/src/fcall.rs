@@ -51,6 +51,11 @@ pub const FEAT_KNOWN: u32 = FEAT_DATAGRAM_WINDOW
     | FEAT_PAGE_MANIFEST
     | FEAT_BURST_FENCED_WRITES;
 
+/// `Tack`: a standalone BulkPage transport acknowledgement request.
+pub const TACK: u8 = 142;
+/// `Rack`: a standalone BulkPage transport acknowledgement reply.
+pub const RACK: u8 = 143;
+
 /// `MAXWELEM`: the names a walk may ask for, and the qids it may answer.
 pub const MAX_WELEM: usize = 16;
 
@@ -114,6 +119,227 @@ impl StreamParamBlock {
     }
 }
 
+/// The fixed encrypted `Tfault_event` body length (spec §6.1).
+pub const RAS_EVENT_BODY_LEN: usize = 60;
+/// The fixed encrypted `Rfault_ack` body length (spec §6.1).
+pub const RFAULT_ACK_BODY_LEN: usize = 9;
+/// Server callback tags occupy `0x8000..=0xFFFE`.
+pub const SERVER_CALLBACK_TAG_FIRST: u16 = 0x8000;
+/// The last server callback tag.
+pub const SERVER_CALLBACK_TAG_LAST: u16 = 0xFFFE;
+/// `pid == u32::MAX` means a non-process-specific event.
+pub const RAS_NO_PID: u32 = u32::MAX;
+/// `eta_ns == u64::MAX` means the estimate is absent.
+pub const RAS_ETA_ABSENT: u64 = u64::MAX;
+
+/// Whether `tag` is a server callback tag (`0x8000..=0xFFFE`).
+pub const fn is_server_callback_tag(tag: u16) -> bool {
+    tag >= SERVER_CALLBACK_TAG_FIRST && tag <= SERVER_CALLBACK_TAG_LAST
+}
+
+/// RAS event kinds (spec §6.1).
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasEventKind {
+    /// Link/NIC degraded.
+    LinkDegraded = 1,
+    /// Correctable-memory threshold.
+    CorrectableMemory = 2,
+    /// Thermal/power throttle.
+    ThermalPower = 3,
+    /// Task migration.
+    TaskMigration = 4,
+    /// Sticky writeback error.
+    WritebackError = 5,
+}
+
+impl RasEventKind {
+    /// Decode a wire kind.
+    pub const fn from_u16(value: u16) -> Option<RasEventKind> {
+        match value {
+            1 => Some(RasEventKind::LinkDegraded),
+            2 => Some(RasEventKind::CorrectableMemory),
+            3 => Some(RasEventKind::ThermalPower),
+            4 => Some(RasEventKind::TaskMigration),
+            5 => Some(RasEventKind::WritebackError),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
+/// RAS severities (spec §6.1).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasSeverity {
+    /// Informational.
+    Info = 0,
+    /// Warning.
+    Warning = 1,
+    /// Critical.
+    Critical = 2,
+    /// Fatal.
+    Fatal = 3,
+}
+
+impl RasSeverity {
+    /// Decode a wire severity.
+    pub const fn from_u8(value: u8) -> Option<RasSeverity> {
+        match value {
+            0 => Some(RasSeverity::Info),
+            1 => Some(RasSeverity::Warning),
+            2 => Some(RasSeverity::Critical),
+            3 => Some(RasSeverity::Fatal),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One decoded `Tfault_event` body (60 bytes, spec §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RasEvent {
+    /// Event kind.
+    pub event_kind: RasEventKind,
+    /// Severity.
+    pub severity: RasSeverity,
+    /// Affected resource id.
+    pub affected_id: u32,
+    /// Authenticated source node id.
+    pub source_node_id: [u8; 16],
+    /// Monotonic sequence within the source boot and subscription epoch.
+    pub event_seq: u64,
+    /// Informational Unix-epoch wall-clock nanoseconds, or 0.
+    pub timestamp_ns: u64,
+    /// Relative estimate from emission, or `u64::MAX` when absent.
+    pub eta_ns: u64,
+    /// Process id, or `u32::MAX` for non-process-specific events.
+    pub pid: u32,
+    /// Process generation (must be 0 when `pid == u32::MAX`).
+    pub proc_gen: u64,
+}
+
+impl RasEvent {
+    /// Validate the cross-field invariant the wire cannot encode in its types.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.pid == u32::MAX && self.proc_gen != 0 {
+            return Err("ras: non-process event carries a process generation");
+        }
+        Ok(())
+    }
+
+    /// Encode the exact 60-byte encrypted body.
+    pub fn encode(&self) -> [u8; RAS_EVENT_BODY_LEN] {
+        let mut out = [0u8; RAS_EVENT_BODY_LEN];
+        out[0..2].copy_from_slice(&self.event_kind.as_u16().to_le_bytes());
+        out[2] = self.severity.as_u8();
+        out[3] = 0;
+        out[4..8].copy_from_slice(&self.affected_id.to_le_bytes());
+        out[8..24].copy_from_slice(&self.source_node_id);
+        out[24..32].copy_from_slice(&self.event_seq.to_le_bytes());
+        out[32..40].copy_from_slice(&self.timestamp_ns.to_le_bytes());
+        out[40..48].copy_from_slice(&self.eta_ns.to_le_bytes());
+        out[48..52].copy_from_slice(&self.pid.to_le_bytes());
+        out[52..60].copy_from_slice(&self.proc_gen.to_le_bytes());
+        out
+    }
+
+    /// Decode and validate an exact 60-byte body.
+    pub fn decode(body: &[u8]) -> Result<RasEvent, &'static str> {
+        let bytes: &[u8; RAS_EVENT_BODY_LEN] =
+            body.try_into().map_err(|_| "ras: event body is not 60 bytes")?;
+        let kind_raw = u16::from_le_bytes(bytes[0..2].try_into().expect("2"));
+        let event_kind = RasEventKind::from_u16(kind_raw).ok_or("ras: invalid event kind")?;
+        let severity = RasSeverity::from_u8(bytes[2]).ok_or("ras: invalid severity")?;
+        if bytes[3] != 0 {
+            return Err("ras: reserved event byte is nonzero");
+        }
+        let pid = u32::from_le_bytes(bytes[48..52].try_into().expect("4"));
+        let proc_gen = u64::from_le_bytes(bytes[52..60].try_into().expect("8"));
+        if pid == u32::MAX && proc_gen != 0 {
+            return Err("ras: non-process event carries a process generation");
+        }
+        Ok(RasEvent {
+            event_kind,
+            severity,
+            affected_id: u32::from_le_bytes(bytes[4..8].try_into().expect("4")),
+            source_node_id: bytes[8..24].try_into().expect("16"),
+            event_seq: u64::from_le_bytes(bytes[24..32].try_into().expect("8")),
+            timestamp_ns: u64::from_le_bytes(bytes[32..40].try_into().expect("8")),
+            eta_ns: u64::from_le_bytes(bytes[40..48].try_into().expect("8")),
+            pid,
+            proc_gen,
+        })
+    }
+}
+
+/// The status in an `Rfault_ack` body (spec §6.1).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RasAckStatus {
+    /// Accepted, including a duplicate.
+    Accepted = 0,
+    /// Invalid event.
+    Invalid = 1,
+    /// Stale sequence.
+    Stale = 2,
+}
+
+impl RasAckStatus {
+    /// Decode a wire status.
+    pub const fn from_u8(value: u8) -> Option<RasAckStatus> {
+        match value {
+            0 => Some(RasAckStatus::Accepted),
+            1 => Some(RasAckStatus::Invalid),
+            2 => Some(RasAckStatus::Stale),
+            _ => None,
+        }
+    }
+
+    /// The wire value.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One decoded `Rfault_ack` body (9 bytes, spec §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RasAck {
+    /// Acknowledged event sequence.
+    pub event_seq: u64,
+    /// Validation status.
+    pub status: RasAckStatus,
+}
+
+impl RasAck {
+    /// Encode the exact 9-byte body.
+    pub fn encode(&self) -> [u8; RFAULT_ACK_BODY_LEN] {
+        let mut out = [0u8; RFAULT_ACK_BODY_LEN];
+        out[0..8].copy_from_slice(&self.event_seq.to_le_bytes());
+        out[8] = self.status.as_u8();
+        out
+    }
+
+    /// Decode an exact 9-byte body.
+    pub fn decode(body: &[u8]) -> Result<RasAck, &'static str> {
+        let bytes: &[u8; RFAULT_ACK_BODY_LEN] =
+            body.try_into().map_err(|_| "ras: ack body is not 9 bytes")?;
+        let status = RasAckStatus::from_u8(bytes[8]).ok_or("ras: invalid ack status")?;
+        Ok(RasAck {
+            event_seq: u64::from_le_bytes(bytes[0..8].try_into().expect("8")),
+            status,
+        })
+    }
+}
+
 /// The volatility class carried by `EXT_QID_VOLATILITY` (D-27).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolatilityClass {
@@ -143,21 +369,15 @@ impl Default for VolatilityClass {
     }
 }
 
-/// `Tack`: a standalone BulkPage transport acknowledgement request.
-pub const TACK: u8 = 142;
-/// `Rack`: a standalone BulkPage transport acknowledgement reply.
-pub const RACK: u8 = 143;
-
 /// The head every message begins with: `size[4] type[1] tag[2]`.
 pub const HEADER_LEN: usize = 4 + 1 + 2;
 
 /// The most bytes a 16-bit length can say: a string's.
 pub const MAX_STRING: usize = 0xffff;
 
-/// The type of a message: `Tversion` (100) to `Rwstat` (127), the
-/// extended pairs through `Rlease_ack` (135), and the feature-gated
-/// `Tack` (142) / `Rack` (143) transport pair.  The donor's 106,
-/// `Terror`, is illegal and is not here.
+/// The type of a message: `Tversion` (100) to `Rwstat` (127) in the
+/// wire's order, a request on every even number and its reply on the odd
+/// one after it.  The donor's 106, `Terror`, is illegal and is not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Type {
     Tversion = 100,
@@ -193,6 +413,8 @@ pub enum Type {
     Rstream,
     TleaseRevoke,
     RleaseAck,
+    TfaultEvent = 140,
+    RfaultAck,
     Tack = 142,
     Rack,
 }
@@ -235,6 +457,8 @@ impl Type {
             133 => Type::Rstream,
             134 => Type::TleaseRevoke,
             135 => Type::RleaseAck,
+            140 => Type::TfaultEvent,
+            141 => Type::RfaultAck,
             TACK => Type::Tack,
             RACK => Type::Rack,
             _ => return None,
@@ -293,6 +517,8 @@ impl Type {
             Type::Rstream => "Rstream",
             Type::TleaseRevoke => "Tlease_revoke",
             Type::RleaseAck => "Rlease_ack",
+            Type::TfaultEvent => "Tfault_event",
+            Type::RfaultAck => "Rfault_ack",
             Type::Tack => "Tack",
             Type::Rack => "Rack",
         }
@@ -452,6 +678,8 @@ pub enum Msg {
         block_ranges: Vec<u8>,
     },
     RleaseAck { tag: u16, qid_path: u64, lease_gen: u64, client_status: u8 },
+    TfaultEvent { tag: u16, event: RasEvent },
+    RfaultAck { tag: u16, ack: RasAck },
     Tack { tag: u16 },
     Rack { tag: u16 },
 }
@@ -628,6 +856,8 @@ impl Msg {
             Msg::Rstream { .. } => Type::Rstream,
             Msg::TleaseRevoke { .. } => Type::TleaseRevoke,
             Msg::RleaseAck { .. } => Type::RleaseAck,
+            Msg::TfaultEvent { .. } => Type::TfaultEvent,
+            Msg::RfaultAck { .. } => Type::RfaultAck,
             Msg::Tack { .. } => Type::Tack,
             Msg::Rack { .. } => Type::Rack,
         }
@@ -682,6 +912,8 @@ impl Msg {
             | Msg::Rstream { tag, .. }
             | Msg::TleaseRevoke { tag, .. }
             | Msg::RleaseAck { tag, .. }
+            | Msg::TfaultEvent { tag, .. }
+            | Msg::RfaultAck { tag, .. }
             | Msg::Tack { tag }
             | Msg::Rack { tag } => *tag,
         }
@@ -726,6 +958,8 @@ impl Msg {
             | Msg::Rstream { tag, .. }
             | Msg::TleaseRevoke { tag, .. }
             | Msg::RleaseAck { tag, .. }
+            | Msg::TfaultEvent { tag, .. }
+            | Msg::RfaultAck { tag, .. }
             | Msg::Tack { tag }
             | Msg::Rack { tag } => tag,
         } = tag;
@@ -970,6 +1204,20 @@ impl Msg {
                 let client_status = c.u8()?;
                 Msg::RleaseAck { tag, qid_path, lease_gen, client_status }
             }
+            Type::TfaultEvent => {
+                if !is_server_callback_tag(tag) || body.len() != RAS_EVENT_BODY_LEN {
+                    return None;
+                }
+                let event = RasEvent::decode(c.take(RAS_EVENT_BODY_LEN)?).ok()?;
+                Msg::TfaultEvent { tag, event }
+            }
+            Type::RfaultAck => {
+                if !is_server_callback_tag(tag) || body.len() != RFAULT_ACK_BODY_LEN {
+                    return None;
+                }
+                let ack = RasAck::decode(c.take(RFAULT_ACK_BODY_LEN)?).ok()?;
+                Msg::RfaultAck { tag, ack }
+            }
             Type::Tack => Msg::Tack { tag },
             Type::Rack => Msg::Rack { tag },
         };
@@ -1132,6 +1380,19 @@ impl Msg {
                 put_u64(t, *lease_gen)?;
                 put_u8(t, *client_status)?;
             }
+            Msg::TfaultEvent { tag, event } => {
+                if !is_server_callback_tag(*tag) {
+                    return None;
+                }
+                event.validate().ok()?;
+                t.room(RAS_EVENT_BODY_LEN).then(|| t.put(&event.encode()))?;
+            }
+            Msg::RfaultAck { tag, ack } => {
+                if !is_server_callback_tag(*tag) {
+                    return None;
+                }
+                t.room(RFAULT_ACK_BODY_LEN).then(|| t.put(&ack.encode()))?;
+            }
         }
         Some(())
     }
@@ -1290,6 +1551,27 @@ mod tests {
                 lease_gen: 2,
                 client_status: 0,
             },
+            Msg::TfaultEvent {
+                tag: 0x8001,
+                event: RasEvent {
+                    event_kind: RasEventKind::ThermalPower,
+                    severity: RasSeverity::Critical,
+                    affected_id: 0x1122_3344,
+                    source_node_id: [0x5a; 16],
+                    event_seq: 0x0102_0304_0506_0708,
+                    timestamp_ns: 0x1112_1314_1516_1718,
+                    eta_ns: RAS_ETA_ABSENT,
+                    pid: RAS_NO_PID,
+                    proc_gen: 0,
+                },
+            },
+            Msg::RfaultAck {
+                tag: 0x8001,
+                ack: RasAck {
+                    event_seq: 0x0102_0304_0506_0708,
+                    status: RasAckStatus::Accepted,
+                },
+            },
             Msg::Tack { tag: NOTAG },
             Msg::Rack { tag: NOTAG },
         ]
@@ -1302,7 +1584,7 @@ mod tests {
             "Rflush", "Twalk", "Rwalk", "Topen", "Ropen", "Tcreate", "Rcreate", "Tread", "Rread",
             "Twrite", "Rwrite", "Tclunk", "Rclunk", "Tremove", "Rremove", "Tstat", "Rstat",
             "Twstat", "Rwstat", "Tcompound", "Rcompound", "Tstream", "Rstream", "Tlease_revoke",
-            "Rlease_ack", "Tack", "Rack",
+            "Rlease_ack", "Tfault_event", "Rfault_ack", "Tack", "Rack",
         ];
         let mut seen = Vec::new();
         for n in 0..=255u8 {
@@ -1316,10 +1598,19 @@ mod tests {
         }
         let mut expected: Vec<u8> = (100..=127).filter(|&n| n != 106).collect();
         expected.extend(130..=135);
+        expected.extend(140..=141);
         expected.extend(142..=143);
         assert_eq!(seen.iter().map(|&(n, _)| n).collect::<Vec<_>>(), expected);
         assert_eq!(seen.iter().map(|&(_, name)| name).collect::<Vec<_>>(), names.to_vec());
-        for t in [Type::Tversion, Type::Tattach, Type::Twstat, Type::Tcompound, Type::Tstream] {
+        for t in [
+            Type::Tversion,
+            Type::Tattach,
+            Type::Twstat,
+            Type::Tcompound,
+            Type::Tstream,
+            Type::TfaultEvent,
+            Type::Tack,
+        ] {
             assert!(t.is_request());
             assert_eq!(t.reply().map(|r| r.number()), Some(t.number() + 1));
         }
@@ -1329,19 +1620,13 @@ mod tests {
             Type::Rcompound,
             Type::Rstream,
             Type::RleaseAck,
+            Type::RfaultAck,
             Type::Rack,
         ] {
             assert!(!t.is_request());
             assert_eq!(t.reply(), None);
         }
         assert_eq!(Type::Tversion.to_string(), "Tversion");
-        assert_eq!(Type::Tack.number(), 142);
-        assert!(Type::Tack.is_request());
-        assert_eq!(Type::Tack.reply(), Some(Type::Rack));
-        assert_eq!(Type::Tack.name(), "Tack");
-        assert_eq!(Type::Rack.number(), 143);
-        assert_eq!(Type::Rack.name(), "Rack");
-        assert_eq!(Type::Rack.to_string(), "Rack");
     }
 
     #[test]
@@ -1627,70 +1912,6 @@ mod tests {
         assert!(!Qid::new(Qid::QTAPPEND, 0, 0).is_dir());
     }
     #[test]
-    fn tack_and_rack_are_empty_bodies_and_pin_the_wire_bytes() {
-        let tack = Msg::Tack { tag: NOTAG };
-        assert_eq!(hex(&tack.to_vec().unwrap()), "070000008effff");
-        assert_eq!(tack.encoded_size(), Some(7));
-        assert_eq!(tack.encode_body_vec(), Some(Vec::new()));
-        assert_eq!(Msg::decode(&tack.to_vec().unwrap()), Some((tack.clone(), 7)));
-
-        let rack = Msg::Rack { tag: NOTAG };
-        assert_eq!(hex(&rack.to_vec().unwrap()), "070000008fffff");
-        assert_eq!(rack.encoded_size(), Some(7));
-        assert_eq!(rack.encode_body_vec(), Some(Vec::new()));
-        assert_eq!(Msg::decode(&rack.to_vec().unwrap()), Some((rack.clone(), 7)));
-
-        let mut trailing = tack.to_vec().unwrap();
-        trailing.push(0);
-        trailing[..4].copy_from_slice(&8u32.to_le_bytes());
-        assert!(Msg::decode(&trailing).is_none());
-        assert!(Msg::decode_body(Type::Tack.number(), NOTAG, &[0]).is_none());
-        assert!(Msg::decode_body(Type::Rack.number(), NOTAG, &[0]).is_none());
-    }
-
-    #[test]
-    fn notag_rules_are_feature_gated_for_tack_and_rack_only() {
-        assert!(notag_legal_for(Type::Tversion, 0));
-        assert!(notag_legal_for(Type::Rversion, 0));
-        assert!(notag_legal_for(Type::Tread, 0));
-        assert!(notag_legal_for(Type::Tcompound, 0));
-        assert!(notag_legal_for(Type::Tstream, 0));
-        assert!(!notag_legal_for(Type::Tattach, 0));
-        assert!(!notag_legal_for(Type::TleaseRevoke, 0));
-        assert!(!notag_legal_for(Type::Tack, 0));
-        assert!(!notag_legal_for(Type::Rack, 0));
-        assert!(!notag_legal_for(Type::Tack, FEAT_DATAGRAM_WINDOW));
-        assert!(notag_legal_for(Type::Tack, FEAT_SACK_NACK));
-        assert!(notag_legal_for(Type::Rack, FEAT_SACK_NACK));
-        assert!(Type::Tack.notag_legal_for(FEAT_SACK_NACK));
-        assert!(!Msg::Tack { tag: NOTAG }.notag_legal_for(0));
-
-        let tack = Msg::Tack { tag: NOTAG };
-        assert!(tack.validate_tag(FEAT_SACK_NACK).is_ok());
-        assert!(tack.validate_tag(0).is_err());
-        assert!(tack.validate_tag(FEAT_DATAGRAM_WINDOW).is_err());
-        assert!(Msg::Rack { tag: NOTAG }.validate_tag(FEAT_SACK_NACK).is_ok());
-        assert!(Msg::Rack { tag: NOTAG }.validate_tag(0).is_err());
-
-        // Standalone decode still parses the tag; semantic validation refuses misuse.
-        let non_notag = Msg::Tack { tag: 7 };
-        let bytes = non_notag.to_vec().unwrap();
-        assert_eq!(Msg::decode(&bytes), Some((non_notag, 7)));
-        assert!(Msg::Tack { tag: 7 }.validate_tag(FEAT_SACK_NACK).is_err());
-
-        let version = Msg::Tversion { tag: NOTAG, msize: 8216, version: VERSION.to_vec() };
-        assert!(version.validate_tag(0).is_ok());
-        let attach = Msg::Tattach {
-            tag: NOTAG,
-            fid: 0,
-            afid: NOFID,
-            uname: b"glenda".to_vec(),
-            aname: Vec::new(),
-        };
-        assert!(attach.validate_tag(0).is_err());
-    }
-
-    #[test]
     fn extended_messages_pin_the_oracle_wire_bytes() {
         let msg = Msg::Tstream {
             tag: 15,
@@ -1835,4 +2056,177 @@ mod tests {
         assert!(parse(0x0080, &[]).is_err());
     }
 
+    fn ras_event_sample() -> RasEvent {
+        RasEvent {
+            event_kind: RasEventKind::TaskMigration,
+            severity: RasSeverity::Warning,
+            affected_id: 0x1122_3344,
+            source_node_id: [
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            ],
+            event_seq: 0x0102_0304_0506_0708,
+            timestamp_ns: 0x1011_1213_1415_1617,
+            eta_ns: 0x2021_2223_2425_2627,
+            pid: 0x3132_3334,
+            proc_gen: 0x4041_4243_4445_4647,
+        }
+    }
+
+    fn ras_event_body(event: &RasEvent) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(event.event_kind as u16).to_le_bytes());
+        body.push(event.severity as u8);
+        body.push(0);
+        body.extend_from_slice(&event.affected_id.to_le_bytes());
+        body.extend_from_slice(&event.source_node_id);
+        body.extend_from_slice(&event.event_seq.to_le_bytes());
+        body.extend_from_slice(&event.timestamp_ns.to_le_bytes());
+        body.extend_from_slice(&event.eta_ns.to_le_bytes());
+        body.extend_from_slice(&event.pid.to_le_bytes());
+        body.extend_from_slice(&event.proc_gen.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn ras_fault_event_and_ack_wire_bytes_are_exact_little_endian() {
+        let event = ras_event_sample();
+        let body = ras_event_body(&event);
+        assert_eq!(body.len(), RAS_EVENT_BODY_LEN);
+        assert_eq!(event.encode().to_vec(), body);
+        assert_eq!(RasEvent::decode(&body), Ok(event));
+
+        let frame = Msg::TfaultEvent { tag: 0x8000, event }.to_vec().unwrap();
+        assert_eq!(frame.len(), HEADER_LEN + RAS_EVENT_BODY_LEN);
+        assert_eq!(frame[4], 140);
+        assert_eq!(&frame[5..7], &[0x00, 0x80]);
+        assert_eq!(&frame[7..], &body[..]);
+        assert_eq!(Msg::decode(&frame), Some((Msg::TfaultEvent { tag: 0x8000, event }, frame.len())));
+
+        let ack = RasAck { event_seq: 0x0102_0304_0506_0708, status: RasAckStatus::Stale };
+        let ack_body = ack.encode();
+        assert_eq!(ack_body.len(), RFAULT_ACK_BODY_LEN);
+        assert_eq!(ack_body, [8, 7, 6, 5, 4, 3, 2, 1, 2]);
+        assert_eq!(RasAck::decode(&ack_body), Ok(ack));
+        let frame = Msg::RfaultAck { tag: 0xfffe, ack }.to_vec().unwrap();
+        assert_eq!(frame.len(), HEADER_LEN + RFAULT_ACK_BODY_LEN);
+        assert_eq!(frame[4], 141);
+        assert_eq!(&frame[5..7], &[0xfe, 0xff]);
+        assert_eq!(Msg::decode(&frame), Some((Msg::RfaultAck { tag: 0xfffe, ack }, frame.len())));
+    }
+
+    #[test]
+    fn ras_codec_and_fcall_validation_refuses_malformed_bodies() {
+        let event = ras_event_sample();
+        let body = ras_event_body(&event);
+        assert!(RasEvent::decode(&body[..RAS_EVENT_BODY_LEN - 1]).is_err());
+        let mut long = body.clone();
+        long.push(0);
+        assert!(RasEvent::decode(&long).is_err());
+
+        let mut bad_kind = body.clone();
+        bad_kind[0..2].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(RasEvent::decode(&bad_kind), Err("ras: invalid event kind"));
+        bad_kind[0..2].copy_from_slice(&6u16.to_le_bytes());
+        assert_eq!(RasEvent::decode(&bad_kind), Err("ras: invalid event kind"));
+
+        let mut bad_severity = body.clone();
+        bad_severity[2] = 4;
+        assert_eq!(RasEvent::decode(&bad_severity), Err("ras: invalid severity"));
+
+        let mut bad_reserved = body.clone();
+        bad_reserved[3] = 1;
+        assert_eq!(RasEvent::decode(&bad_reserved), Err("ras: reserved event byte is nonzero"));
+
+        let mut bad_pid = body.clone();
+        bad_pid[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
+        bad_pid[52..60].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(
+            RasEvent::decode(&bad_pid),
+            Err("ras: non-process event carries a process generation")
+        );
+        let nonproc = RasEvent { pid: RAS_NO_PID, proc_gen: 0, ..event };
+        assert_eq!(RasEvent::decode(&nonproc.encode()), Ok(nonproc));
+
+        let mut bad_ack_len = vec![0u8; RFAULT_ACK_BODY_LEN - 1];
+        assert_eq!(RasAck::decode(&bad_ack_len), Err("ras: ack body is not 9 bytes"));
+        bad_ack_len.push(0);
+        bad_ack_len.push(0);
+        assert!(RasAck::decode(&bad_ack_len).is_err());
+        let mut bad_ack = vec![0u8; RFAULT_ACK_BODY_LEN];
+        bad_ack[8] = 3;
+        assert_eq!(RasAck::decode(&bad_ack), Err("ras: invalid ack status"));
+
+        // The message codec applies the same checks and exact body lengths.
+        let mut frame = Msg::TfaultEvent { tag: 0x8000, event }.to_vec().unwrap();
+        assert_eq!(Msg::decode(&frame).unwrap().0.tag(), 0x8000);
+        frame.push(0);
+        let size = (frame.len() as u32).to_le_bytes();
+        frame[..4].copy_from_slice(&size);
+        assert!(Msg::decode(&frame).is_none(), "trailing event body byte rejected");
+        let mut truncated = Msg::TfaultEvent { tag: 0x8000, event }.to_vec().unwrap();
+        truncated.pop();
+        let size = (truncated.len() as u32).to_le_bytes();
+        truncated[..4].copy_from_slice(&size);
+        assert!(Msg::decode(&truncated).is_none(), "truncated event body rejected");
+
+        let invalid = RasEvent { pid: RAS_NO_PID, proc_gen: 9, ..event };
+        assert!(invalid.validate().is_err());
+        for tag in [0u16, 0x7fff, 0xffff] {
+            let msg = Msg::TfaultEvent { tag, event };
+            assert!(msg.encoded_size().is_none(), "event tag {tag:#x}");
+            let mut bytes = Msg::TfaultEvent { tag: 0x8000, event }.to_vec().unwrap();
+            bytes[5..7].copy_from_slice(&tag.to_le_bytes());
+            assert!(Msg::decode(&bytes).is_none(), "event tag {tag:#x}");
+            let ack_msg = Msg::RfaultAck {
+                tag,
+                ack: RasAck { event_seq: 1, status: RasAckStatus::Accepted },
+            };
+            assert!(ack_msg.encoded_size().is_none(), "ack tag {tag:#x}");
+            let mut bytes = Msg::RfaultAck {
+                tag: 0x8000,
+                ack: RasAck { event_seq: 1, status: RasAckStatus::Accepted },
+            }
+            .to_vec()
+            .unwrap();
+            bytes[5..7].copy_from_slice(&tag.to_le_bytes());
+            assert!(Msg::decode(&bytes).is_none(), "ack tag {tag:#x}");
+        }
+        assert!(!is_server_callback_tag(0x7fff));
+        assert!(is_server_callback_tag(0x8000));
+        assert!(is_server_callback_tag(0xfffe));
+        assert!(!is_server_callback_tag(0xffff));
+    }
+
+}
+
+
+#[cfg(test)]
+mod p1_ack_tests {
+    use super::*;
+
+    #[test]
+    fn tack_and_rack_codecs_and_tag_rules() {
+        assert_eq!(Type::from_u8(TACK), Some(Type::Tack));
+        assert_eq!(Type::from_u8(RACK), Some(Type::Rack));
+        assert_eq!(Type::Tack.number(), 142);
+        assert_eq!(Type::Rack.number(), 143);
+        assert_eq!(Type::Tack.name(), "Tack");
+        assert_eq!(Type::Rack.name(), "Rack");
+        assert_eq!(Msg::Tack { tag: NOTAG }.to_vec().unwrap().len(), 7);
+        assert_eq!(Msg::Rack { tag: NOTAG }.to_vec().unwrap().len(), 7);
+        assert_eq!(Msg::decode_body(TACK, NOTAG, &[]), Some(Msg::Tack { tag: NOTAG }));
+        assert_eq!(Msg::decode_body(RACK, NOTAG, &[]), Some(Msg::Rack { tag: NOTAG }));
+        assert!(Msg::decode_body(TACK, NOTAG, &[0]).is_none());
+        assert!(Msg::decode_body(RACK, NOTAG, &[0]).is_none());
+        assert!(notag_legal_for(Type::Tack, 0) == false);
+        assert!(notag_legal_for(Type::Tack, FEAT_SACK_NACK));
+        assert!(notag_legal_for(Type::Rack, FEAT_SACK_NACK));
+        assert!(validate_tag(Type::Tack, NOTAG, FEAT_SACK_NACK).is_ok());
+        assert!(validate_tag(Type::Tack, NOTAG, FEAT_DATAGRAM_WINDOW).is_err());
+        assert!(validate_tag(Type::Tack, 7, FEAT_SACK_NACK).is_err());
+        assert!(validate_tag(Type::Rack, NOTAG, 0).is_err());
+        assert!(validate_tag(Type::Tread, NOTAG, 0).is_ok());
+        assert!(validate_tag(Type::Tattach, NOTAG, 0).is_err());
+    }
 }

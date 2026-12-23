@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::ext::{decode_ext_msg, encode_ext_msg, HAS_PAYLOAD};
 use crate::fcall::{
-    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN, FEAT_MULTIPATH, FEAT_SACK_NACK,
-    FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid, STREAM_CREDIT, STREAM_DATA, STREAM_FIN,
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN, FEAT_MULTIPATH,
+    FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid,
+    RAS_EVENT_BODY_LEN, RasAck, RasAckStatus, RasEvent, STREAM_CREDIT, STREAM_DATA, STREAM_FIN,
     STREAM_OPEN_READ, STREAM_OPEN_WRITE, VERSION, VERSION_EXTENDED, VolatilityClass,
+    is_server_callback_tag,
 };
 use crate::frame::{read_message, write_message};
 use crate::stat::{DMDIR, Stat};
@@ -49,6 +51,113 @@ const AREAD: u8 = 1;
 const AWRITE: u8 = 2;
 const AEXEC: u8 = 4;
 
+/// The per-open format state negotiated by `EXT_OBINARY` on `Topen`/`Tcreate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenFormat {
+    /// The protocol's default textual view.
+    #[default]
+    Ascii,
+    /// The `EXT_OBINARY` binary view selected at open time.
+    Binary,
+}
+
+/// A versioned, bounds-checked binary `/proc/<pid>/status` payload (OBIN-01).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BinaryProcStatus {
+    pub pid: u32,
+    pub proc_gen: u64,
+    pub basepri: u32,
+    pub pri: u32,
+    pub name: Vec<u8>,
+    pub user: Vec<u8>,
+    pub state: Vec<u8>,
+}
+
+/// `BinaryProcStatus` magic.
+pub const BINARY_STATUS_MAGIC: [u8; 8] = *b"R9PSTAT1";
+/// The initial binary status wire version.
+pub const BINARY_STATUS_VERSION: u16 = 1;
+const BINARY_STATUS_HDR_LEN: usize = 44;
+
+#[allow(dead_code)]
+impl BinaryProcStatus {
+    /// Encode the versioned bounds-checked status record.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let name_len = u16::try_from(self.name.len()).ok()?;
+        let user_len = u16::try_from(self.user.len()).ok()?;
+        let state_len = u16::try_from(self.state.len()).ok()?;
+        let total = BINARY_STATUS_HDR_LEN
+            .checked_add(self.name.len())?
+            .checked_add(self.user.len())?
+            .checked_add(self.state.len())?;
+        let total = u32::try_from(total).ok()?;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&BINARY_STATUS_MAGIC);
+        out.extend_from_slice(&BINARY_STATUS_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&self.pid.to_le_bytes());
+        out.extend_from_slice(&self.proc_gen.to_le_bytes());
+        out.extend_from_slice(&self.basepri.to_le_bytes());
+        out.extend_from_slice(&self.pri.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&user_len.to_le_bytes());
+        out.extend_from_slice(&state_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.name);
+        out.extend_from_slice(&self.user);
+        out.extend_from_slice(&self.state);
+        Some(out)
+    }
+
+    /// Decode and validate an exact versioned binary status record.
+    pub fn decode(buf: &[u8]) -> Result<BinaryProcStatus, &'static str> {
+        if buf.len() < BINARY_STATUS_HDR_LEN {
+            return Err("status: truncated header");
+        }
+        if buf[0..8] != BINARY_STATUS_MAGIC {
+            return Err("status: bad magic");
+        }
+        let version = u16::from_le_bytes([buf[8], buf[9]]);
+        if version != BINARY_STATUS_VERSION {
+            return Err("status: unsupported version");
+        }
+        if u16::from_le_bytes([buf[10], buf[11]]) != 0 {
+            return Err("status: nonzero reserved field");
+        }
+        let total = u32::from_le_bytes(buf[12..16].try_into().expect("4")) as usize;
+        if total != buf.len() {
+            return Err("status: length mismatch");
+        }
+        if u16::from_le_bytes([buf[42], buf[43]]) != 0 {
+            return Err("status: nonzero reserved field");
+        }
+        let pid = u32::from_le_bytes(buf[16..20].try_into().expect("4"));
+        let proc_gen = u64::from_le_bytes(buf[20..28].try_into().expect("8"));
+        let basepri = u32::from_le_bytes(buf[28..32].try_into().expect("4"));
+        let pri = u32::from_le_bytes(buf[32..36].try_into().expect("4"));
+        let name_len = u16::from_le_bytes([buf[36], buf[37]]) as usize;
+        let user_len = u16::from_le_bytes([buf[38], buf[39]]) as usize;
+        let state_len = u16::from_le_bytes([buf[40], buf[41]]) as usize;
+        let expected = BINARY_STATUS_HDR_LEN
+            .checked_add(name_len)
+            .and_then(|n| n.checked_add(user_len))
+            .and_then(|n| n.checked_add(state_len))
+            .ok_or("status: length overflow")?;
+        if expected != buf.len() {
+            return Err("status: field lengths disagree with body");
+        }
+        let mut at = BINARY_STATUS_HDR_LEN;
+        let name = buf[at..at + name_len].to_vec();
+        at += name_len;
+        let user = buf[at..at + user_len].to_vec();
+        at += user_len;
+        let state = buf[at..at + state_len].to_vec();
+        Ok(BinaryProcStatus { pid, proc_gen, basepri, pri, name, user, state })
+    }
+}
+
 /// A fid as the loop keeps it — the donor's `Fid`, with what a handler
 /// may read and what it may keep.
 pub struct Fid<A> {
@@ -66,12 +175,22 @@ pub struct Fid<A> {
     /// The handler's own: whatever it keeps for this fid, handed back
     /// when the fid goes.
     pub aux: Option<A>,
+    /// The format selected at open/create time by `EXT_OBINARY`.
+    pub format: OpenFormat,
 }
 
 impl<A> Fid<A> {
     /// A fid as `allocfid` makes one: not open, nowhere.
     pub fn new(number: u32) -> Fid<A> {
-        Fid { number, qid: Qid::default(), omode: -1, uid: Vec::new(), diroffset: 0, aux: None }
+        Fid {
+            number,
+            qid: Qid::default(),
+            omode: -1,
+            uid: Vec::new(),
+            diroffset: 0,
+            aux: None,
+            format: OpenFormat::Ascii,
+        }
     }
 
     /// The low two bits of the open mode: which of read, write and exec
@@ -83,6 +202,11 @@ impl<A> Fid<A> {
     /// Whether the fid is open.
     pub fn is_open(&self) -> bool {
         self.omode != -1
+    }
+
+    /// Whether this open fid selected the binary view.
+    pub fn is_binary(&self) -> bool {
+        self.format == OpenFormat::Binary
     }
 }
 
@@ -141,6 +265,15 @@ impl CallbackQueue {
             num_blocks: ranges.len() as u32,
             block_ranges,
         });
+        tag
+    }
+
+    /// Queue one server-pushed `Tfault_event` under the next callback tag.
+    pub fn push_ras_event(&self, event: RasEvent) -> u16 {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = state.next_tag;
+        state.next_tag = if tag >= CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
+        state.pending.push_back(Msg::TfaultEvent { tag, event });
         tag
     }
 
@@ -330,6 +463,9 @@ pub trait Handler {
 
     /// The client acknowledged a `Tlease_revoke`.
     fn lease_acked(&mut self, _qid_path: u64, _lease_gen: u64, _client_status: u8) {}
+
+    /// The client acknowledged a correlated `Tfault_event`.
+    fn ras_acked(&mut self, _tag: u16, _event_seq: u64, _client_status: u8) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -381,6 +517,12 @@ fn negotiate_features(client_offer: u32, server_supported: u32) -> u32 {
     feature_dependency_closure(client_offer & server_supported)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingServerCallback {
+    LeaseRevoke,
+    RasEvent { event_seq: u64 },
+}
+
 /// A synchronous server's state across messages: the fid table and the
 /// negotiated msize, without the socket loop.
 pub struct Server<H: Handler> {
@@ -388,10 +530,11 @@ pub struct Server<H: Handler> {
     fids: BTreeMap<u32, Fid<H::Aux>>,
     extended: bool,
     epoch: u16,
+    features: u32,
     supported_features: u32,
-    negotiated_features: u32,
     streams: BTreeMap<u32, StreamRuntime>,
     lease_gens: BTreeMap<u64, u64>,
+    pending_callbacks: BTreeMap<u16, PendingServerCallback>,
     callbacks: VecDeque<Msg>,
     next_cb_tag: u16,
 }
@@ -410,10 +553,11 @@ impl<H: Handler> Server<H> {
             fids: BTreeMap::new(),
             extended: false,
             epoch: 0,
+            features: 0,
             supported_features: 0,
-            negotiated_features: 0,
             streams: BTreeMap::new(),
             lease_gens: BTreeMap::new(),
+            pending_callbacks: BTreeMap::new(),
             callbacks: VecDeque::new(),
             next_cb_tag: CALLBACK_TAG_FIRST,
         }
@@ -448,9 +592,20 @@ impl<H: Handler> Server<H> {
         self.supported_features = supported;
     }
 
-    /// The feature bits negotiated on this session; zero until negotiated.
+    /// The feature bits negotiated on this session.
     pub fn negotiated_features(&self) -> u32 {
-        self.negotiated_features
+        self.features
+    }
+
+    /// Whether negotiated `FEAT_RAS_CALLBACKS` establishes the session-wide
+    /// all-kind RAS subscription.
+    pub fn ras_subscribed(&self) -> bool {
+        self.features & FEAT_RAS_CALLBACKS != 0
+    }
+
+    /// The per-open format state of `fid`, if it exists.
+    pub fn open_format(&self, fid: u32) -> Option<OpenFormat> {
+        self.fids.get(&fid).map(|f| f.format)
     }
 
     fn negotiate_version(
@@ -473,19 +628,22 @@ impl<H: Handler> Server<H> {
             self.msize = 0;
             (b"unknown".to_vec(), 0)
         };
-        let negotiated = feature_mask
-            .map(|client_mask| negotiate_features(client_mask, self.supported_features))
-            .unwrap_or(0);
-        self.negotiated_features = negotiated;
         match feature_mask {
-            Some(_) => Msg::RversionFeature {
-                tag,
-                msize: reply_msize,
-                version: reply_version,
-                epoch: self.epoch,
-                feature_mask: negotiated,
-            },
-            None => Msg::Rversion { tag, msize: reply_msize, version: reply_version },
+            Some(client_mask) => {
+                let negotiated = negotiate_features(client_mask, self.supported_features);
+                self.features = negotiated;
+                Msg::RversionFeature {
+                    tag,
+                    msize: reply_msize,
+                    version: reply_version,
+                    epoch: self.epoch,
+                    feature_mask: negotiated,
+                }
+            }
+            None => {
+                self.features = 0;
+                Msg::Rversion { tag, msize: reply_msize, version: reply_version }
+            }
         }
     }
 
@@ -506,7 +664,7 @@ impl<H: Handler> Server<H> {
                 Exts::default(),
             );
         }
-        if let Err(reason) = message.validate_tag(self.negotiated_features) {
+        if let Err(reason) = message.validate_tag(self.negotiated_features()) {
             return (
                 Msg::Rerror { tag: message.tag(), ename: reason.as_bytes().to_vec() },
                 Exts::default(),
@@ -521,13 +679,65 @@ impl<H: Handler> Server<H> {
         self.step_ext(handler, message, &Exts::default())
     }
 
-    /// Drain queued lease-revoke callbacks from the server and handler.
+    /// Drain queued callbacks from the server and handler.  RAS events are
+    /// dropped until `FEAT_RAS_CALLBACKS` was negotiated; emitted events are
+    /// recorded in the pending table so their ACK correlates by tag and kind.
     pub fn drain_callbacks(&mut self, handler: &mut H) -> Vec<Msg> {
-        let mut out: Vec<Msg> = self.callbacks.drain(..).collect();
+        let mut queued: Vec<Msg> = self.callbacks.drain(..).collect();
         if let Some(queue) = handler.callback_queue() {
-            out.extend(queue.drain());
+            queued.extend(queue.drain());
+        }
+        let mut out = Vec::with_capacity(queued.len());
+        for msg in queued {
+            if let Msg::TfaultEvent { tag, event } = &msg {
+                if !self.ras_subscribed()
+                    || !is_server_callback_tag(*tag)
+                    || event.validate().is_err()
+                    || event.encode().len() != RAS_EVENT_BODY_LEN
+                {
+                    continue;
+                }
+                if !self.pending_callbacks.contains_key(tag) {
+                    self.pending_callbacks
+                        .insert(*tag, PendingServerCallback::RasEvent { event_seq: event.event_seq });
+                }
+            }
+            out.push(msg);
         }
         out
+    }
+
+    /// Queue one `Tfault_event` when `FEAT_RAS_CALLBACKS` was negotiated, under
+    /// a fresh callback tag tracked for ACK correlation.  Returns the tag.
+    pub fn push_ras_event(&mut self, event: RasEvent) -> Option<u16> {
+        if !self.ras_subscribed() || event.validate().is_err() {
+            return None;
+        }
+        let tag = self.next_callback_tag();
+        self.pending_callbacks
+            .insert(tag, PendingServerCallback::RasEvent { event_seq: event.event_seq });
+        self.callbacks.push_back(Msg::TfaultEvent { tag, event });
+        Some(tag)
+    }
+
+    /// Validate and retire a RAS acknowledgement by callback tag, kind and
+    /// echoed sequence.  Lease state is never touched.
+    pub fn take_ras_ack(&mut self, tag: u16, ack: &RasAck) -> Result<(), &'static str> {
+        if !self.ras_subscribed() {
+            return Err("ras callback not negotiated");
+        }
+        if !is_server_callback_tag(tag) {
+            return Err("bad callback tag");
+        }
+        match self.pending_callbacks.get(&tag).copied() {
+            Some(PendingServerCallback::RasEvent { event_seq }) if event_seq == ack.event_seq => {
+                self.pending_callbacks.remove(&tag);
+                Ok(())
+            }
+            Some(PendingServerCallback::RasEvent { .. }) => Err("ras ack sequence mismatch"),
+            Some(PendingServerCallback::LeaseRevoke) => Err("callback kind mismatch"),
+            None => Err("unknown callback tag"),
+        }
     }
 
     /// Clunk every fid still open and tell the handler the conversation
@@ -541,9 +751,20 @@ impl<H: Handler> Server<H> {
     }
 
     fn next_callback_tag(&mut self) -> u16 {
-        let tag = self.next_cb_tag;
-        self.next_cb_tag = if tag >= CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
-        tag
+        let start = self.next_cb_tag;
+        let mut tag = start;
+        loop {
+            if !self.pending_callbacks.contains_key(&tag) {
+                self.next_cb_tag = if tag >= CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
+                return tag;
+            }
+            tag = if tag >= CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
+            if tag == start {
+                // Every tag is occupied; reuse the next one (bounded session).
+                self.next_cb_tag = start;
+                return start;
+            }
+        }
     }
 
     fn enqueue_revoke(&mut self, qid_path: u64, target_mode: u8) {
@@ -559,6 +780,7 @@ impl<H: Handler> Server<H> {
         let mut block_ranges = Vec::with_capacity(8);
         block_ranges.extend_from_slice(&0u32.to_le_bytes());
         block_ranges.extend_from_slice(&u32::MAX.to_le_bytes());
+        self.pending_callbacks.insert(tag, PendingServerCallback::LeaseRevoke);
         self.callbacks.push_back(Msg::TleaseRevoke {
             tag,
             qid_path,
@@ -593,6 +815,8 @@ impl<H: Handler> Server<H> {
                 Msg::Tcompound { .. }
                     | Msg::Tstream { .. }
                     | Msg::TleaseRevoke { .. }
+                    | Msg::TfaultEvent { .. }
+                    | Msg::RfaultAck { .. }
                     | Msg::Tack { .. }
                     | Msg::Rack { .. }
             )
@@ -754,6 +978,8 @@ impl<H: Handler> Server<H> {
                 if fid.qid.is_dir() && access != AREAD {
                     return refusal("permission denied");
                 }
+                let old_format = fid.format;
+                fid.format = if request_exts.obinary { OpenFormat::Binary } else { OpenFormat::Ascii };
                 match handler.open(fid, mode) {
                     Ok((qid, iounit)) => {
                         fid.omode = mode as i8;
@@ -768,12 +994,16 @@ impl<H: Handler> Server<H> {
                         };
                         let class = handler.volatility(fid);
                         let lease_path = fid.qid.path;
+                        reply_exts.obinary = fid.format == OpenFormat::Binary;
                         stream_mark_exts(self.msize, handler, fid, &mut reply_exts);
                         let lease_gen = lease_gen_value(&mut self.lease_gens, lease_path, class);
                         reply_exts.qid_volatility = Some(QidVolatility::new(class, lease_gen, granted));
                         Msg::Ropen { tag, qid, iounit }
                     }
-                    Err(words) => return refusal(&words),
+                    Err(words) => {
+                        fid.format = old_format;
+                        return refusal(&words);
+                    }
                 }
             }
             Msg::Tcreate { fid: number, name, perm, mode, .. } => {
@@ -786,6 +1016,8 @@ impl<H: Handler> Server<H> {
                 if !fid.qid.is_dir() {
                     return refusal("create in non-directory");
                 }
+                let old_format = fid.format;
+                fid.format = if request_exts.obinary { OpenFormat::Binary } else { OpenFormat::Ascii };
                 match handler.create(fid, &name, perm, mode) {
                     Ok((qid, iounit)) => {
                         fid.omode = mode as i8;
@@ -800,12 +1032,16 @@ impl<H: Handler> Server<H> {
                         };
                         let class = handler.volatility(fid);
                         let lease_path = fid.qid.path;
+                        reply_exts.obinary = fid.format == OpenFormat::Binary;
                         stream_mark_exts(self.msize, handler, fid, &mut reply_exts);
                         let lease_gen = lease_gen_value(&mut self.lease_gens, lease_path, class);
                         reply_exts.qid_volatility = Some(QidVolatility::new(class, lease_gen, granted));
                         Msg::Rcreate { tag, qid, iounit }
                     }
-                    Err(words) => return refusal(&words),
+                    Err(words) => {
+                        fid.format = old_format;
+                        return refusal(&words);
+                    }
                 }
             }
             Msg::Tread { fid: number, offset, count, .. } => {
@@ -950,6 +1186,8 @@ impl<H: Handler> Server<H> {
             }
             Msg::TleaseRevoke { .. }
             | Msg::RleaseAck { .. }
+            | Msg::TfaultEvent { .. }
+            | Msg::RfaultAck { .. }
             | Msg::Tack { .. }
             | Msg::Rack { .. } => return refusal("bad fcall type"),
             _ => unreachable!("a reply is not a request"),
@@ -1245,148 +1483,85 @@ impl<H: Handler> Server<H> {
     }
 }
 
-impl<H: Handler> Server<H> {
-    /// `srv()`: answer the conversation on `conn` until end of file.
-    pub fn serve<S>(&mut self, conn: &mut S, handler: &mut H) -> io::Result<()>
-    where
-        S: Read + Write,
-    {
-        let mut extended = false;
-        let outcome = 'serve: loop {
-            let bytes = match read_message(conn, self.msize()) {
-                Err(e) => break Err(e),
-                Ok(None) => break Ok(()),
-                Ok(Some(bytes)) => bytes,
-            };
-            let (message, frame) = if extended {
-                let Some((message, frame)) = decode_ext_msg(&bytes) else {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a message that is not one",
-                    ));
-                };
-                if frame.flags & HAS_PAYLOAD == 0 && !frame.body.is_empty() {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a message that is not one",
-                    ));
-                }
-                (message, Some(frame))
-            } else {
-                let Some((message, _)) = Msg::decode(&bytes) else {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a message that is not one",
-                    ));
-                };
-                (message, None)
-            };
-            if let Err(reason) = message.validate_tag(self.negotiated_features()) {
-                break Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+/// Client-side RAS callback state: session-wide subscription, source
+/// validation and `(epoch, source_node_id, event_seq)` deduplication.  The
+/// state never touches lease state; duplicates are ACKed without enqueueing.
+#[allow(dead_code)]
+pub struct RasCallbackState {
+    subscribed: bool,
+    epoch: u16,
+    expected_source: Option<[u8; 16]>,
+    seen: BTreeSet<(u16, [u8; 16], u64)>,
+    high_water: BTreeMap<[u8; 16], u64>,
+    queue: VecDeque<RasEvent>,
+}
+
+#[allow(dead_code)]
+impl RasCallbackState {
+    /// Track a session subscription and its negotiated version epoch.
+    pub fn new(subscribed: bool, epoch: u16) -> RasCallbackState {
+        RasCallbackState {
+            subscribed,
+            epoch,
+            expected_source: None,
+            seen: BTreeSet::new(),
+            high_water: BTreeMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Bind the authenticated peer node id events must carry.
+    pub fn set_expected_source(&mut self, source: Option<[u8; 16]>) {
+        self.expected_source = source;
+    }
+
+    /// The subscription epoch.
+    pub fn epoch(&self) -> u16 {
+        self.epoch
+    }
+
+    /// Whether the session negotiated `FEAT_RAS_CALLBACKS`.
+    pub fn is_subscribed(&self) -> bool {
+        self.subscribed
+    }
+
+    /// Number of unique events waiting for a reader.
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Drain the accepted events in arrival order.
+    pub fn drain_queued(&mut self) -> Vec<RasEvent> {
+        self.queue.drain(..).collect()
+    }
+
+    /// Receive one `Tfault_event` and produce the correlated `Rfault_ack`.
+    /// Malformed/unsubscribed/wrong-source events are `Invalid`, exact
+    /// duplicates are `Accepted` without re-enqueueing, and older unseen
+    /// sequences are `Stale`.
+    pub fn receive_event(&mut self, tag: u16, event: RasEvent) -> RasAck {
+        let invalid = || RasAck { event_seq: event.event_seq, status: RasAckStatus::Invalid };
+        if !self.subscribed || !is_server_callback_tag(tag) || event.validate().is_err() {
+            return invalid();
+        }
+        if let Some(expected) = self.expected_source {
+            if expected != event.source_node_id {
+                return invalid();
             }
-            if let Some(frame) = &frame
-                && frame.exts.sack_nack.is_some()
-                && self.negotiated_features() & FEAT_SACK_NACK == 0
-            {
-                break Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "EXT_SACK_NACK was not negotiated",
-                ));
+        }
+        let key = (self.epoch, event.source_node_id, event.event_seq);
+        if self.seen.contains(&key) {
+            return RasAck { event_seq: event.event_seq, status: RasAckStatus::Accepted };
+        }
+        if let Some(&high) = self.high_water.get(&event.source_node_id) {
+            if event.event_seq < high {
+                return RasAck { event_seq: event.event_seq, status: RasAckStatus::Stale };
             }
-            if matches!(&message, Msg::Tack { .. } | Msg::Rack { .. }) {
-                if let Some(frame) = &frame
-                    && (frame.fid_handle != [0u8; 8]
-                        || frame.flags & HAS_PAYLOAD != 0
-                        || !frame.body.is_empty()
-                        || frame.exts.sack_nack.is_none())
-                {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bad transport ack frame",
-                    ));
-                }
-                continue;
-            }
-            let request_exts = frame.map(|frame| frame.exts).unwrap_or_default();
-            if extended && let Msg::RleaseAck { qid_path, lease_gen, client_status, .. } = message {
-                handler.lease_acked(qid_path, lease_gen, client_status);
-                let callbacks = self.drain_callbacks(handler);
-                for callback in callbacks {
-                    let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
-                        break 'serve Err(io::Error::other("a reply the wire cannot say"));
-                    };
-                    if let Err(e) = write_message(conn, &bytes) {
-                        break 'serve Err(e);
-                    }
-                }
-                continue;
-            }
-            if !message.kind().is_request() {
-                break Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("a reply's type as a request: {}", message.kind()),
-                ));
-            }
-            let was_extended = self.is_extended();
-            let (reply, reply_exts) = self.step_ext(handler, message, &request_exts);
-            let now_extended = self.is_extended();
-            if reply_exts.sack_nack.is_some()
-                && self.negotiated_features() & FEAT_SACK_NACK == 0
-            {
-                break Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "EXT_SACK_NACK was not negotiated",
-                ));
-            }
-            let reply_bytes = if now_extended
-                && !was_extended
-                && matches!(
-                    reply,
-                    Msg::Rversion { .. } | Msg::RversionEpoch { .. } | Msg::RversionFeature { .. }
-                )
-            {
-                reply.to_vec()
-            } else if now_extended {
-                encode_ext_msg(&reply, &reply_exts)
-            } else {
-                reply.to_vec()
-            };
-            let Some(bytes) = reply_bytes else {
-                break Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "a reply the wire cannot say",
-                ));
-            };
-            if bytes.len() > self.msize() {
-                break Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "a reply the negotiated msize cannot carry",
-                ));
-            }
-            if let Err(e) = write_message(conn, &bytes) {
-                break Err(e);
-            }
-            extended = now_extended;
-            let callbacks = self.drain_callbacks(handler);
-            if extended {
-                for callback in callbacks {
-                    let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
-                        break 'serve Err(io::Error::other("a reply the wire cannot say"));
-                    };
-                    if bytes.len() > self.msize() {
-                        break 'serve Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "a reply the negotiated msize cannot carry",
-                        ));
-                    }
-                    if let Err(e) = write_message(conn, &bytes) {
-                        break 'serve Err(e);
-                    }
-                }
-            }
-        };
-        self.close(handler);
-        outcome
+        }
+        self.seen.insert(key);
+        self.high_water.insert(event.source_node_id, event.event_seq);
+        self.queue.push_back(event);
+        RasAck { event_seq: event.event_seq, status: RasAckStatus::Accepted }
     }
 }
 
@@ -1396,7 +1571,196 @@ where
     S: Read + Write,
     H: Handler,
 {
-    Server::new().serve(conn, handler)
+    serve_with_features(conn, handler, 0)
+}
+
+/// `serve` with an explicit advertised feature policy (host/test seam).
+pub fn serve_with_features<S, H>(
+    conn: &mut S,
+    handler: &mut H,
+    supported_features: u32,
+) -> io::Result<()>
+where
+    S: Read + Write,
+    H: Handler,
+{
+    let mut server: Server<H> = Server::new();
+    server.set_supported_features(supported_features);
+    let mut extended = false;
+    let outcome = 'serve: loop {
+        let bytes = match read_message(conn, server.msize()) {
+            Err(e) => break Err(e),
+            Ok(None) => break Ok(()),
+            Ok(Some(bytes)) => bytes,
+        };
+        let (message, frame, request_exts) = if extended {
+            let Some((message, frame)) = decode_ext_msg(&bytes) else {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            };
+            if frame.flags & HAS_PAYLOAD == 0 && !frame.body.is_empty() {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            }
+            let exts = frame.exts.clone();
+            (message, Some(frame), exts)
+        } else {
+            let Some((message, _)) = Msg::decode(&bytes) else {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            };
+            if !message.kind().is_request() {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a reply's type as a request: {}", message.kind()),
+                ));
+            }
+            (message, None, Exts::default())
+        };
+        if let Err(reason) = message.validate_tag(server.negotiated_features()) {
+            break Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        }
+        if let Some(frame) = &frame
+            && frame.exts.sack_nack.is_some()
+            && server.negotiated_features() & FEAT_SACK_NACK == 0
+        {
+            break Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EXT_SACK_NACK was not negotiated",
+            ));
+        }
+        if matches!(&message, Msg::Tack { .. } | Msg::Rack { .. }) {
+            if let Some(frame) = &frame
+                && (frame.fid_handle != [0u8; 8]
+                    || frame.flags & HAS_PAYLOAD != 0
+                    || !frame.body.is_empty()
+                    || frame.exts.sack_nack.is_none())
+            {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bad transport ack frame",
+                ));
+            }
+            continue;
+        }
+        if extended
+            && let Msg::RleaseAck { tag, qid_path, lease_gen, client_status, .. } = message
+        {
+            if matches!(
+                server.pending_callbacks.get(&tag),
+                Some(PendingServerCallback::RasEvent { .. })
+            ) {
+                break 'serve Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "callback kind mismatch",
+                ));
+            }
+            if matches!(
+                server.pending_callbacks.get(&tag),
+                Some(PendingServerCallback::LeaseRevoke)
+            ) {
+                server.pending_callbacks.remove(&tag);
+            }
+            handler.lease_acked(qid_path, lease_gen, client_status);
+            let callbacks = server.drain_callbacks(handler);
+            for callback in callbacks {
+                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                };
+                if let Err(e) = write_message(conn, &bytes) {
+                    break 'serve Err(e);
+                }
+            }
+            continue;
+        }
+        if let Msg::RfaultAck { tag, ack } = message {
+            if !extended || !server.ras_subscribed() {
+                break 'serve Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ras callback not negotiated",
+                ));
+            }
+            if let Err(reason) = server.take_ras_ack(tag, &ack) {
+                break 'serve Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+            }
+            handler.ras_acked(tag, ack.event_seq, ack.status.as_u8());
+            let callbacks = server.drain_callbacks(handler);
+            for callback in callbacks {
+                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                };
+                if bytes.len() > server.msize() {
+                    break 'serve Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a reply the negotiated msize cannot carry",
+                    ));
+                }
+                if let Err(e) = write_message(conn, &bytes) {
+                    break 'serve Err(e);
+                }
+            }
+            continue;
+        }
+        if !message.kind().is_request() {
+            break Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a reply's type as a request: {}", message.kind()),
+            ));
+        }
+        let was_extended = server.is_extended();
+        let (reply, reply_exts) = server.step_ext(handler, message, &request_exts);
+        let now_extended = server.is_extended();
+        if reply_exts.sack_nack.is_some()
+            && server.negotiated_features() & FEAT_SACK_NACK == 0
+        {
+            break Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EXT_SACK_NACK was not negotiated",
+            ));
+        }
+        let reply_bytes = if now_extended
+            && !was_extended
+            && matches!(
+                reply,
+                Msg::Rversion { .. } | Msg::RversionEpoch { .. } | Msg::RversionFeature { .. }
+            )
+        {
+            reply.to_vec()
+        } else if now_extended {
+            encode_ext_msg(&reply, &reply_exts)
+        } else {
+            reply.to_vec()
+        };
+        let Some(bytes) = reply_bytes else {
+            break Err(io::Error::new(io::ErrorKind::InvalidData, "a reply the wire cannot say"));
+        };
+        if bytes.len() > server.msize() {
+            break Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a reply the negotiated msize cannot carry",
+            ));
+        }
+        if let Err(e) = write_message(conn, &bytes) {
+            break Err(e);
+        }
+        extended = now_extended;
+        let callbacks = server.drain_callbacks(handler);
+        if extended {
+            for callback in callbacks {
+                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                };
+                if bytes.len() > server.msize() {
+                    break 'serve Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a reply the negotiated msize cannot carry",
+                    ));
+                }
+                if let Err(e) = write_message(conn, &bytes) {
+                    break 'serve Err(e);
+                }
+            }
+        }
+    };
+    server.close(handler);
+    outcome
 }
 
 #[cfg(test)]
@@ -2730,11 +3094,12 @@ mod tests {
     struct ExtSample {
         lease: CallbackQueue,
         acked: Vec<(u64, u64, u8)>,
+        ras_acked: Vec<(u16, u64, u8)>,
     }
 
     impl ExtSample {
         fn new() -> Self {
-            Self { lease: CallbackQueue::new(), acked: Vec::new() }
+            Self { lease: CallbackQueue::new(), acked: Vec::new(), ras_acked: Vec::new() }
         }
         fn path_qid(&self, path: u64) -> Qid {
             let typ = if path == 1 { Qid::QTDIR } else { Qid::QTFILE };
@@ -2806,6 +3171,9 @@ mod tests {
         }
         fn lease_acked(&mut self, qid_path: u64, lease_gen: u64, status: u8) {
             self.acked.push((qid_path, lease_gen, status));
+        }
+        fn ras_acked(&mut self, tag: u16, event_seq: u64, status: u8) {
+            self.ras_acked.push((tag, event_seq, status));
         }
     }
 
@@ -2972,238 +3340,271 @@ mod tests {
         assert!(credit > 0);
     }
 
-    use crate::ext::encode_ext_frame;
-    use crate::tlv::{EXT_SACK_NACK, SackNack};
-
-    const SACK_NACK_RECORD_HEX: &str =
-        "0800180008070605040302011817161514131211ffffffffffffffff00000000";
-    const STANDALONE_ACK_HEADER_HEX: &str = "3c0000008effff000000000000000000000000000000000000012000";
-
-    fn ack_exts() -> Exts {
-        Exts {
-            sack_nack: Some(SackNack {
-                cum_ack_seq: 0x0102_0304_0506_0708,
-                sack_bitmap: 0x1112_1314_1516_1718,
-                nack_seq: u64::MAX,
-            }),
-            ..Exts::default()
+    fn ras_sample_event(seq: u64) -> RasEvent {
+        RasEvent {
+            event_kind: crate::fcall::RasEventKind::LinkDegraded,
+            severity: crate::fcall::RasSeverity::Warning,
+            affected_id: 7,
+            source_node_id: [0x11; 16],
+            event_seq: seq,
+            timestamp_ns: 0,
+            eta_ns: crate::fcall::RAS_ETA_ABSENT,
+            pid: crate::fcall::RAS_NO_PID,
+            proc_gen: 0,
         }
     }
 
-    fn feature_greeting(offer: u32, msize: u32) -> Vec<u8> {
-        classic(&Msg::TversionFeature {
-            tag: NOTAG,
-            msize,
-            version: VERSION_EXTENDED.to_vec(),
-            feature_mask: offer,
-        })
-    }
-
-    fn serve_ack_stream(
-        input: Vec<u8>,
-        supported: u32,
-    ) -> (io::Result<()>, Vec<u8>, u32) {
-        let mut conn = Duplex { inbox: input, at: 0, outbox: Vec::new() };
-        let mut server = Server::<ExtSample>::new();
-        server.set_supported_features(supported);
-        let mut handler = ExtSample::new();
-        let result = server.serve(&mut conn, &mut handler);
-        (result, conn.outbox, server.negotiated_features())
-    }
-
     #[test]
-    fn standalone_ack_envelope_is_exact_without_sealing() {
-        let exts = ack_exts();
-        assert_eq!(exts.encoded_len(), 32);
-        let frame = ext(&Msg::Tack { tag: NOTAG }, &exts);
-        assert_eq!(frame.len(), 60, "28-byte header + 32-byte record; the sealed frame adds a 16-byte MAC");
-        assert_eq!(hex(&frame[..28]), STANDALONE_ACK_HEADER_HEX);
-        assert_eq!(hex(&frame[28..]), SACK_NACK_RECORD_HEX);
-        let (msg, ext_frame) = decode_ext_msg(&frame).unwrap();
-        assert_eq!(msg, Msg::Tack { tag: NOTAG });
-        assert_eq!(ext_frame.typ, 142);
-        assert_eq!(ext_frame.tag, NOTAG);
-        assert_eq!(ext_frame.flags, 0);
-        assert_eq!(ext_frame.fid_handle, [0; 8]);
-        assert_eq!(ext_frame.ext_mask, EXT_SACK_NACK);
-        assert_eq!(ext_frame.ext_len, 32);
-        assert_eq!(ext_frame.exts, exts);
-        assert!(ext_frame.body.is_empty());
-    }
-
-    #[test]
-    fn extended_tack_and_rack_are_consumed_before_rpc_demux() {
-        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
-        let mut input = Vec::new();
-        input.extend_from_slice(&feature_greeting(features, 8192));
-        let exts = ack_exts();
-        input.extend_from_slice(&ext(&Msg::Tack { tag: NOTAG }, &exts));
-        input.extend_from_slice(&ext(&Msg::Rack { tag: NOTAG }, &exts));
-        input.extend_from_slice(&ext(
-            &Msg::Tattach {
-                tag: 1,
-                fid: 1,
-                afid: NOFID,
-                uname: b"glenda".to_vec(),
-                aname: b"".to_vec(),
-            },
-            &Exts::default(),
-        ));
-        let (result, outbox, negotiated) = serve_ack_stream(input, features);
-        result.unwrap();
-        assert_eq!(negotiated, features);
-
-        let mut rest = outbox.as_slice();
-        let (rv, took) = Msg::decode(rest).unwrap();
-        match rv {
-            Msg::RversionFeature { feature_mask, .. } => assert_eq!(feature_mask, features),
-            other => panic!("expected RversionFeature, got {other:?}"),
-        }
-        rest = &rest[took..];
-        let mut replies = Vec::new();
-        while !rest.is_empty() {
-            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            let (msg, frame) = decode_ext_msg(&rest[..size]).unwrap();
-            assert!(!matches!(msg, Msg::Tack { .. } | Msg::Rack { .. }));
-            assert_eq!(frame.ext_mask & EXT_SACK_NACK, 0);
-            assert!(frame.exts.sack_nack.is_none());
-            replies.push(msg);
-            rest = &rest[size..];
-        }
-        assert_eq!(replies.len(), 1, "Tack/Rack must never be acknowledged");
-        assert!(matches!(replies[0], Msg::Rattach { tag: 1, .. }));
-    }
-
-    #[test]
-    fn legacy_peers_never_receive_tack_rack_or_sack_extensions() {
-        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
-        let mut input = Vec::new();
-        input.extend_from_slice(&feature_greeting(0, 8192));
-        input.extend_from_slice(&ext(
-            &Msg::Tattach {
-                tag: 1,
-                fid: 1,
-                afid: NOFID,
-                uname: b"glenda".to_vec(),
-                aname: b"".to_vec(),
-            },
-            &Exts::default(),
-        ));
-        let (result, outbox, negotiated) = serve_ack_stream(input, features);
-        result.unwrap();
-        assert_eq!(negotiated, 0);
-
-        let mut rest = outbox.as_slice();
-        let (rv, took) = Msg::decode(rest).unwrap();
-        match rv {
-            Msg::RversionFeature { feature_mask, .. } => assert_eq!(feature_mask, 0),
-            other => panic!("expected RversionFeature, got {other:?}"),
-        }
-        rest = &rest[took..];
-        while !rest.is_empty() {
-            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            let (msg, frame) = decode_ext_msg(&rest[..size]).unwrap();
-            assert!(!matches!(msg, Msg::Tack { .. } | Msg::Rack { .. }));
-            assert_eq!(frame.ext_mask & EXT_SACK_NACK, 0);
-            assert!(frame.exts.sack_nack.is_none());
-            rest = &rest[size..];
-        }
-
-        // A legacy peer that tries to send EXT_SACK_NACK is refused.
-        let mut input = feature_greeting(0, 8192);
-        input.extend_from_slice(&ext(
-            &Msg::Tattach {
-                tag: 1,
-                fid: 1,
-                afid: NOFID,
-                uname: b"glenda".to_vec(),
-                aname: b"".to_vec(),
-            },
-            &ack_exts(),
-        ));
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "EXT_SACK_NACK was not negotiated");
-
-        // A legacy peer that tries to send Tack is refused before demux.
-        let mut input = feature_greeting(0, 8192);
-        input.extend_from_slice(&ext(&Msg::Tack { tag: NOTAG }, &ack_exts()));
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "tack/rack requires FEAT_SACK_NACK");
-    }
-
-    #[test]
-    fn malformed_tack_and_rack_frames_are_rejected() {
-        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
-
-        let mut input = feature_greeting(features, 8192);
-        input.extend_from_slice(&ext(&Msg::Tack { tag: 7 }, &ack_exts()));
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "tack/rack requires NOTAG");
-
-        let mut input = feature_greeting(features, 8192);
-        input.extend_from_slice(&ext(&Msg::Rack { tag: 7 }, &ack_exts()));
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "tack/rack requires NOTAG");
-
-        let mut input = feature_greeting(features, 8192);
-        input.extend_from_slice(
-            &encode_ext_frame(142, NOTAG, [1; 8], 0, 0, &ack_exts(), &[]).unwrap(),
-        );
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "bad transport ack frame");
-
-        let mut input = feature_greeting(features, 8192);
-        input.extend_from_slice(&ext(&Msg::Tack { tag: NOTAG }, &Exts::default()));
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "bad transport ack frame");
-
-        let mut input = feature_greeting(features, 8192);
-        input.extend_from_slice(&encode_ext_frame(142, NOTAG, [0; 8], 0, 0, &ack_exts(), &[1]).unwrap());
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "a message that is not one");
-
-        let mut input = feature_greeting(features, 8192);
-        let mut frame = ext(&Msg::Tack { tag: NOTAG }, &ack_exts());
-        frame[7] |= HAS_PAYLOAD;
-        input.extend_from_slice(&frame);
-        let (result, _, _) = serve_ack_stream(input, features);
-        assert_eq!(result.unwrap_err().to_string(), "a message that is not one");
-    }
-
-    #[test]
-    fn server_direct_handling_gates_tack_and_rack() {
+    fn ras_subscription_callback_and_ack_correlate_without_lease_mutation() {
         let mut server = Server::<Sample>::new();
-        assert_eq!(server.supported_features(), 0);
-        assert_eq!(server.negotiated_features(), 0);
-
-        // Direct RPC handling never dispatches or acknowledges Tack/Rack.
-        let (reply, exts) = server.handle_extended(Msg::Tack { tag: NOTAG }, &mut Sample::default());
-        assert_eq!(
-            reply,
-            Msg::Rerror { tag: NOTAG, ename: b"tack/rack requires FEAT_SACK_NACK".to_vec() }
-        );
-        assert_eq!(exts, Exts::default());
-
-        server.set_supported_features(FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK);
-        let offer = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        server.set_supported_features(FEAT_RAS_CALLBACKS);
+        assert!(!server.ras_subscribed());
         let (reply, _) = server.handle_extended(
             Msg::TversionFeature {
                 tag: NOTAG,
-                msize: 8216,
-                version: VERSION.to_vec(),
-                feature_mask: offer,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                feature_mask: FEAT_RAS_CALLBACKS,
             },
             &mut Sample::default(),
         );
-        assert!(matches!(reply, Msg::RversionFeature { feature_mask, .. } if feature_mask == offer));
-        assert_eq!(server.negotiated_features(), offer);
-
-        let (reply, exts) = server.handle_extended(Msg::Tack { tag: NOTAG }, &mut Sample::default());
-        assert_eq!(
+        assert!(matches!(
             reply,
-            Msg::Rerror { tag: NOTAG, ename: b"bad fcall type".to_vec() }
+            Msg::RversionFeature { feature_mask, .. } if feature_mask == FEAT_RAS_CALLBACKS
+        ));
+        assert!(server.ras_subscribed());
+
+        let event = ras_sample_event(9);
+        let tag = server.push_ras_event(event).expect("subscribed server queues RAS event");
+        assert_eq!(tag, 0x8000);
+        let mut handler = Sample::default();
+        let callbacks = server.drain_callbacks(&mut handler);
+        assert_eq!(callbacks, vec![Msg::TfaultEvent { tag, event }]);
+
+        // Correlation matches tag, kind and echoed sequence.
+        let wrong_seq = RasAck { event_seq: 8, status: RasAckStatus::Accepted };
+        assert_eq!(server.take_ras_ack(tag, &wrong_seq), Err("ras ack sequence mismatch"));
+        let ack = RasAck { event_seq: 9, status: RasAckStatus::Accepted };
+        assert_eq!(server.take_ras_ack(tag, &ack), Ok(()));
+        assert_eq!(server.take_ras_ack(tag, &ack), Err("unknown callback tag"));
+
+        // A lease callback tag cannot be acknowledged as RAS and vice versa.
+        server.enqueue_revoke(2, 2);
+        let revoke_tag = server
+            .pending_callbacks
+            .iter()
+            .find_map(|(tag, kind)| (*kind == PendingServerCallback::LeaseRevoke).then_some(*tag))
+            .expect("lease revoke is pending");
+        let lease_cb = server.lease_gens.get(&2).copied();
+        assert_eq!(
+            server.take_ras_ack(revoke_tag, &RasAck { event_seq: 9, status: RasAckStatus::Accepted }),
+            Err("callback kind mismatch")
         );
-        assert_eq!(exts, Exts::default());
+        assert_eq!(server.lease_gens.get(&2).copied(), lease_cb, "RAS ack never mutates lease state");
+
+        // Without negotiation the server must not emit or accept RAS callbacks.
+        let mut plain = Server::<ExtSample>::new();
+        assert!(plain.push_ras_event(ras_sample_event(1)).is_none());
+        let mut handler = ExtSample::new();
+        handler.lease.push_ras_event(ras_sample_event(1));
+        assert!(plain.drain_callbacks(&mut handler).is_empty());
+        assert_eq!(
+            plain.take_ras_ack(0x8000, &RasAck { event_seq: 1, status: RasAckStatus::Accepted }),
+            Err("ras callback not negotiated")
+        );
+    }
+
+    #[test]
+    fn ras_client_state_dedups_by_epoch_source_and_sequence_without_reenqueue() {
+        let mut state = RasCallbackState::new(true, 4);
+        state.set_expected_source(Some([0x22; 16]));
+        let mut event = ras_sample_event(5);
+        event.source_node_id = [0x22; 16];
+
+        assert_eq!(state.receive_event(0x8000, event).status, RasAckStatus::Accepted);
+        assert_eq!(state.queued_len(), 1);
+        let duplicate = state.receive_event(0x8001, event);
+        assert_eq!(duplicate.event_seq, 5);
+        assert_eq!(duplicate.status, RasAckStatus::Accepted);
+        assert_eq!(state.queued_len(), 1, "duplicate is ACKed without re-enqueueing");
+
+        let stale = state.receive_event(0x8002, RasEvent { event_seq: 4, ..event });
+        assert_eq!(stale.status, RasAckStatus::Stale);
+        assert_eq!(state.queued_len(), 1);
+
+        let wrong_source = state.receive_event(0x8003, RasEvent { source_node_id: [0x23; 16], ..event });
+        assert_eq!(wrong_source.status, RasAckStatus::Invalid);
+        let bad_tag = state.receive_event(0x7fff, RasEvent { event_seq: 6, ..event });
+        assert_eq!(bad_tag.status, RasAckStatus::Invalid);
+        assert_eq!(state.queued_len(), 1);
+
+        let next = state.receive_event(0x8004, RasEvent { event_seq: 6, ..event });
+        assert_eq!(next.status, RasAckStatus::Accepted);
+        assert_eq!(state.queued_len(), 2);
+        assert_eq!(state.drain_queued().len(), 2);
+
+        let mut unsubscribed = RasCallbackState::new(false, 4);
+        assert_eq!(
+            unsubscribed.receive_event(0x8000, event).status,
+            RasAckStatus::Invalid
+        );
+        assert_eq!(unsubscribed.queued_len(), 0);
+    }
+
+    #[test]
+    fn ras_callback_round_trip_through_serve_loop_correlates_ack() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&classic(&Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+            feature_mask: FEAT_RAS_CALLBACKS,
+        }));
+        input.extend_from_slice(&ext(
+            &Msg::RfaultAck {
+                tag: 0x8000,
+                ack: RasAck { event_seq: 7, status: RasAckStatus::Accepted },
+            },
+            &Exts::default(),
+        ));
+        let mut handler = ExtSample::new();
+        let event = ras_sample_event(7);
+        let pushed_tag = handler.lease.push_ras_event(event);
+        assert_eq!(pushed_tag, 0x8000);
+        let mut conn = Duplex { inbox: input, at: 0, outbox: Vec::new() };
+        serve_with_features(&mut conn, &mut handler, FEAT_RAS_CALLBACKS).unwrap();
+        assert_eq!(handler.ras_acked, vec![(0x8000, 7, RasAckStatus::Accepted.as_u8())]);
+        assert!(handler.acked.is_empty(), "RAS ack never calls lease_acked");
+
+        let mut rest = conn.outbox.as_slice();
+        let (rv, took) = Msg::decode(rest).unwrap();
+        assert!(matches!(rv, Msg::RversionFeature { .. }));
+        rest = &rest[took..];
+        let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let (callback, _) = decode_ext_msg(&rest[..size]).unwrap();
+        assert_eq!(callback, Msg::TfaultEvent { tag: 0x8000, event });
+    }
+
+    #[test]
+    fn ras_callbacks_are_dropped_and_unnegotiated_ack_refused() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&classic(&Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+            feature_mask: FEAT_RAS_CALLBACKS,
+        }));
+        let mut handler = ExtSample::new();
+        handler.lease.push_ras_event(ras_sample_event(1));
+        let mut conn = Duplex { inbox: input, at: 0, outbox: Vec::new() };
+        serve_with_features(&mut conn, &mut handler, 0).unwrap();
+        let mut rest = conn.outbox.as_slice();
+        let (_rv, took) = Msg::decode(rest).unwrap();
+        rest = &rest[took..];
+        assert!(rest.is_empty(), "unnegotiated RAS callback must not be emitted");
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&classic(&Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+            feature_mask: 0,
+        }));
+        input.extend_from_slice(&ext(
+            &Msg::RfaultAck {
+                tag: 0x8000,
+                ack: RasAck { event_seq: 1, status: RasAckStatus::Accepted },
+            },
+            &Exts::default(),
+        ));
+        let mut conn = Duplex { inbox: input, at: 0, outbox: Vec::new() };
+        let err = serve_with_features(&mut conn, &mut ExtSample::new(), FEAT_RAS_CALLBACKS)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "ras callback not negotiated");
+    }
+
+    #[test]
+    fn obinary_is_stored_per_open_and_binary_status_codec_is_versioned() {
+        let mut server = Server::<Sample>::new();
+        let mut handler = Sample::default();
+        let (reply, _) = server.handle_extended(
+            Msg::Tversion {
+                tag: NOTAG,
+                msize: 8216,
+                version: VERSION_EXTENDED.to_vec(),
+            },
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::Rversion { .. }));
+        assert!(server.handle_extended(attach(0, 1), &mut handler).0 == Msg::Rattach { tag: 1, qid: root() });
+        assert_eq!(
+            server.handle_extended(
+                Msg::Twalk { tag: 2, fid: 0, newfid: 1, wname: vec![b"ok".to_vec()] },
+                &mut handler,
+            )
+            .0,
+            Msg::Rwalk { tag: 2, wqid: vec![file2()] }
+        );
+        let obinary = Exts { obinary: true, ..Exts::default() };
+        let (reply, reply_exts) = server.step_ext(
+            &mut handler,
+            Msg::Topen { tag: 3, fid: 1, mode: OREAD },
+            &obinary,
+        );
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert!(reply_exts.obinary);
+        assert_eq!(server.open_format(1), Some(OpenFormat::Binary));
+
+        // A failed open leaves the previous format untouched, and an open
+        // without the marker selects the unchanged ASCII default.
+        let (reply, reply_exts) = server.step_ext(
+            &mut handler,
+            Msg::Topen { tag: 4, fid: 1, mode: OREAD },
+            &Exts::default(),
+        );
+        assert!(matches!(reply, Msg::Rerror { .. }));
+        assert!(!reply_exts.obinary);
+        assert_eq!(server.open_format(1), Some(OpenFormat::Binary));
+        server.handle_extended(Msg::Tclunk { tag: 5, fid: 1 }, &mut handler);
+        server.handle_extended(
+            Msg::Twalk { tag: 6, fid: 0, newfid: 2, wname: vec![b"ok".to_vec()] },
+            &mut handler,
+        );
+        let (reply, reply_exts) =
+            server.step_ext(&mut handler, Msg::Topen { tag: 7, fid: 2, mode: OREAD }, &Exts::default());
+        assert!(matches!(reply, Msg::Ropen { .. }));
+        assert!(!reply_exts.obinary);
+        assert_eq!(server.open_format(2), Some(OpenFormat::Ascii));
+
+        let status = BinaryProcStatus {
+            pid: 42,
+            proc_gen: 7,
+            basepri: 3,
+            pri: 5,
+            name: b"proc".to_vec(),
+            user: b"glenda".to_vec(),
+            state: b"Running".to_vec(),
+        };
+        let bytes = status.encode().unwrap();
+        assert_eq!(&bytes[0..8], b"R9PSTAT1");
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), BINARY_STATUS_VERSION);
+        assert_eq!(BinaryProcStatus::decode(&bytes), Ok(status));
+        assert_eq!(BinaryProcStatus::decode(&bytes[..bytes.len() - 1]), Err("status: length mismatch"));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        let trailing_len = trailing.len() as u32;
+        trailing[12..16].copy_from_slice(&trailing_len.to_le_bytes());
+        assert_eq!(BinaryProcStatus::decode(&trailing), Err("status: field lengths disagree with body"));
+        let mut wrong_version = bytes.clone();
+        wrong_version[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(BinaryProcStatus::decode(&wrong_version), Err("status: unsupported version"));
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(BinaryProcStatus::decode(&bad_magic), Err("status: bad magic"));
+        let mut reserved = bytes.clone();
+        reserved[10] = 1;
+        assert_eq!(BinaryProcStatus::decode(&reserved), Err("status: nonzero reserved field"));
+        assert_eq!(BinaryProcStatus::decode(&bytes[..10]), Err("status: truncated header"));
     }
 
 }
