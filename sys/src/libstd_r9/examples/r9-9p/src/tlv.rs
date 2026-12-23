@@ -321,3 +321,49 @@ pub fn stream_prio_parts(value: u32) -> (u8, u32) {
 
 /// The worst-case extension area reserved for one reply.
 pub const EXT_HEADER_RESERVE: usize = EXT_HEADER_LEN + 32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aead_userland_unknown_advisory_records_skip_cleanly() {
+        let mut area = Vec::new();
+        area.extend_from_slice(&[0, 0, 8, 0]);
+        area.extend_from_slice(&5_000_000u64.to_le_bytes());
+        area.extend_from_slice(&[0, 0, 0, 0]);
+        // An unknown advisory record, bit 10: type 10, reserved 0, len 4.
+        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let exts = parse(EXT_DEADLINE | (1 << 10), &area)
+            .expect("an unknown advisory record is skipped, not refused");
+        assert_eq!(exts.deadline, Some(5_000_000));
+        assert_eq!(exts.skipped_advisory_mask, 1 << 10);
+
+        let mut reserved = area.clone();
+        reserved[17] = 1;
+        assert_eq!(parse(EXT_DEADLINE | (1 << 10), &reserved), Err("tlv: nonzero reserved byte"));
+
+        let mut padding = area[..16].to_vec();
+        padding.extend_from_slice(&[10, 0, 1, 0, 0xA5, 1, 0, 0]);
+        assert_eq!(parse(EXT_DEADLINE | (1 << 10), &padding), Err("tlv: nonzero padding byte"));
+
+        let mut truncated = area.clone();
+        truncated[18] = 7;
+        assert_eq!(
+            parse(EXT_DEADLINE | (1 << 10), &truncated),
+            Err("tlv: record value truncated")
+        );
+        assert_eq!(parse(EXT_DEADLINE | (1 << 10), &area[..area.len() - 1]), Err("tlv: area length is not a multiple of 8"));
+        assert_eq!(parse(EXT_DEADLINE, &area), Err("tlv: record type not in mask"));
+        assert_eq!(parse(EXT_DEADLINE | (1 << 10), &area[..16]), Err("tlv: set bit has no record"));
+        assert_eq!(parse(EXT_DEADLINE | 0x0080, &[]), Err("tlv: unknown mandatory extension bit"));
+
+        let mut out_of_order = area[..16].to_vec();
+        out_of_order.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
+        out_of_order.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            parse(EXT_DEADLINE | (1 << 10) | (1 << 11), &out_of_order),
+            Err("tlv: record type out of order")
+        );
+    }
+}

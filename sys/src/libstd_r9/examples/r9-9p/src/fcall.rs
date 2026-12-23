@@ -1349,6 +1349,84 @@ mod tests {
         assert_eq!(StreamParamBlock::from_bytes(&bytes), block);
     }
 
+    fn tlease_revoke_bytes(num_blocks: u32, block_ranges: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        body.extend_from_slice(&2u64.to_le_bytes());
+        body.push(2);
+        body.extend_from_slice(&num_blocks.to_le_bytes());
+        body.extend_from_slice(block_ranges);
+        let mut bytes = Vec::with_capacity(HEADER_LEN + body.len());
+        bytes.extend_from_slice(&((HEADER_LEN + body.len()) as u32).to_le_bytes());
+        bytes.push(Type::TleaseRevoke.number());
+        bytes.extend_from_slice(&0x8000u16.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    #[test]
+    fn lease_revoke_accepts_exact_block_ranges() {
+        for (num_blocks, ranges) in [
+            (0u32, vec![]),
+            (1, vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
+            (2, vec![7; 16]),
+        ] {
+            let msg = Msg::TleaseRevoke {
+                tag: 0x8000,
+                qid_path: 0x1122_3344_5566_7788,
+                lease_gen: 2,
+                target_mode: 2,
+                num_blocks,
+                block_ranges: ranges.clone(),
+            };
+            let bytes = msg.to_vec().unwrap();
+            assert_eq!(bytes, tlease_revoke_bytes(num_blocks, &ranges));
+            assert_eq!(Msg::decode(&bytes), Some((msg, bytes.len())));
+        }
+    }
+
+    #[test]
+    fn lease_revoke_rejects_truncated_and_trailing_ranges() {
+        for (num_blocks, ranges) in [
+            (0u32, vec![0]),
+            (1, vec![]),
+            (1, vec![0; 7]),
+            (1, vec![0; 9]),
+            (2, vec![0; 15]),
+            (2, vec![0; 17]),
+        ] {
+            let bytes = tlease_revoke_bytes(num_blocks, &ranges);
+            assert!(Msg::decode(&bytes).is_none(), "decode {num_blocks}/{ranges:?}");
+            let msg = Msg::TleaseRevoke {
+                tag: 0x8000,
+                qid_path: 0x1122_3344_5566_7788,
+                lease_gen: 2,
+                target_mode: 2,
+                num_blocks,
+                block_ranges: ranges.clone(),
+            };
+            assert!(msg.encode_body_vec().is_none(), "encode_body {num_blocks}/{ranges:?}");
+            assert!(msg.encoded_size().is_none(), "encoded_size {num_blocks}/{ranges:?}");
+            assert!(msg.to_vec().is_none(), "to_vec {num_blocks}/{ranges:?}");
+        }
+    }
+
+    #[test]
+    fn lease_revoke_rejects_overflowing_block_count() {
+        let bytes = tlease_revoke_bytes(u32::MAX, &[0; 8]);
+        assert!(Msg::decode(&bytes).is_none());
+        let msg = Msg::TleaseRevoke {
+            tag: 0x8000,
+            qid_path: 0x1122_3344_5566_7788,
+            lease_gen: 2,
+            target_mode: 2,
+            num_blocks: u32::MAX,
+            block_ranges: vec![0; 8],
+        };
+        assert!(msg.encode_body_vec().is_none());
+        assert!(msg.to_vec().is_none());
+    }
+
     #[test]
     fn tlv_records_round_trip_and_pin_the_oracle_layout() {
         use crate::tlv::*;

@@ -1453,6 +1453,49 @@ mod tests {
     }
 
     #[test]
+    fn aead_userland_unknown_advisory_records_skip_cleanly() {
+        let mask = EXT_STREAM_PRIO | (1 << 10);
+        let mut area = Vec::new();
+        area.reserve(16);
+        area.extend_from_slice(&[3, 0, 4, 0, 0x78, 0x56, 0x34, 0x12]);
+        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let exts = parse_extensions(mask, &area)
+            .expect("an unknown advisory record is skipped after strict framing checks");
+        assert_eq!(exts.stream_prio, Some(0x1234_5678));
+
+        let mut reserved = area.clone();
+        reserved[9] = 1;
+        assert_eq!(parse_extensions(mask, &reserved), Err(MuxError::BadExtension));
+        let mut padding = vec![3, 0, 4, 0, 0x78, 0x56, 0x34, 0x12];
+        padding.extend_from_slice(&[10, 0, 1, 0, 0xA5, 1, 0, 0]);
+        assert_eq!(parse_extensions(mask, &padding), Err(MuxError::BadExtension));
+        let mut truncated = area.clone();
+        truncated[10] = 7;
+        assert_eq!(parse_extensions(mask, &truncated), Err(MuxError::BadExtension));
+        assert_eq!(parse_extensions(mask, &area[..area.len() - 1]), Err(MuxError::BadExtension));
+        assert_eq!(parse_extensions(EXT_STREAM_PRIO, &area), Err(MuxError::BadExtension));
+        let mut out_of_order = Vec::new();
+        out_of_order.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
+        out_of_order.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            parse_extensions((1 << 10) | (1 << 11), &out_of_order),
+            Err(MuxError::BadExtension)
+        );
+        assert_eq!(
+            parse_extensions(mask | (1 << 12), &area),
+            Err(MuxError::BadExtension)
+        );
+        assert_eq!(
+            parse_extensions(mask, &{
+                let mut outside = area.clone();
+                outside[8] = 16;
+                outside
+            }),
+            Err(MuxError::BadExtension)
+        );
+    }
+
+    #[test]
     fn stream_extensions_require_known_classes_exact_lengths_and_zero_padding() {
         let mut records = [0; 24];
         records[..5].copy_from_slice(&[2, 0, 10, 0, 0x80]);

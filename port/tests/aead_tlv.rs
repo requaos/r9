@@ -499,7 +499,7 @@ const _: [usize; 6] = [
 
 // --- Plan 06-03 (DIST-13): the advisory ExtMask zone -----------------------
 
-/// An unknown advisory-zone record (bit 9) is skipped cleanly after its
+/// An unknown advisory-zone record (bit 10) is skipped cleanly after its
 /// header, order, reserved and padding checks; the known records still parse.
 #[test]
 fn aead_tlv_advisory_zone_record_is_skipped() {
@@ -508,10 +508,10 @@ fn aead_tlv_advisory_zone_record_is_skipped() {
     area.extend_from_slice(&[0, 0, 8, 0]);
     area.extend_from_slice(&5_000_000u64.to_le_bytes());
     area.extend_from_slice(&[0, 0, 0, 0]);
-    // An unknown advisory record, bit 9: type 9, reserved 0, len 4, value 0xA5.
-    area.extend_from_slice(&[9, 0, 4, 0, 0xA5, 0x5A, 0x00, 0x00]);
+    // An unknown advisory record, bit 10: type 10, reserved 0, len 4, value 0xA5.
+    area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0x00, 0x00]);
 
-    let exts = tlv::parse(EXT_DEADLINE | (1 << 9), &area)
+    let exts = tlv::parse(EXT_DEADLINE | (1 << 10), &area)
         .expect("an unknown advisory record must be skipped, not refused");
     assert_eq!(exts.deadline, Some(5_000_000), "the known deadline still parses");
 }
