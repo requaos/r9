@@ -1060,8 +1060,15 @@ fn normal_install_switch_and_rollback_are_unchanged_and_do_not_reset() {
     assert!(node.root.join("usr/glenda/private.txt").is_file());
     assert_eq!(fs::read(&node.nvram).unwrap(), node.old_nvram);
     assert!(!node.root.join(RESET_STATE_REL).exists());
-    let old_marker = fs::read_to_string(node.root.join("cfg/r9/install-complete")).unwrap();
-    assert!(old_marker.starts_with("R9INSTALL01\ngen-0001\n") && old_marker.contains(&"aa".repeat(32)));
+    let marker = read_install_complete(&node.root).expect("install-complete refreshed to gen-0003");
+    assert_eq!(marker.gen_id, "gen-0003");
+    let gen3_digest = fs::read_to_string(node.root.join("cfg/r9/generations/gen-0003/digest.blake3"))
+        .unwrap_or_default();
+    if !gen3_digest.trim().is_empty() {
+        assert_eq!(marker.digest, gen3_digest.trim());
+    }
+    let install_menu = fs::read_to_string(node.root.join("n/9fat/plan9.ini")).unwrap();
+    assert!(install_menu.contains("menudefault=gen0003"), "{install_menu}");
 
     // switch builds gen-0004 and moves current.
     let switched = run_cli(&args(&[
@@ -1074,6 +1081,7 @@ fn normal_install_switch_and_rollback_are_unchanged_and_do_not_reset() {
     .unwrap();
     assert!(switched[0].starts_with("OK gen=gen-0004"), "{switched:?}");
     assert_eq!(GenerationRoot::new(&node.root).read_current(), Some(4));
+    assert_eq!(read_install_complete(&node.root).unwrap().gen_id, "gen-0004");
     assert!(node.root.join("usr/glenda/private.txt").is_file());
     assert_eq!(fs::read(&node.nvram).unwrap(), node.old_nvram);
 
@@ -1089,6 +1097,9 @@ fn normal_install_switch_and_rollback_are_unchanged_and_do_not_reset() {
     .unwrap();
     assert!(rolled[0].starts_with("Rolled back to gen-0003"), "{rolled:?}");
     assert_eq!(GenerationRoot::new(&node.root).read_current(), Some(3));
+    assert_eq!(read_install_complete(&node.root).unwrap().gen_id, "gen-0003");
+    let rollback_menu = fs::read_to_string(node.root.join("n/9fat/plan9.ini")).unwrap();
+    assert!(rollback_menu.contains("menudefault=gen0003"), "{rollback_menu}");
     assert!(node.root.join("adm/users").is_file());
     assert_eq!(fs::read(&node.nvram).unwrap(), node.old_nvram);
     assert!(!node.root.join(RESET_STATE_REL).exists());

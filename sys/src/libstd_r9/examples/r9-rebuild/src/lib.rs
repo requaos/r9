@@ -548,6 +548,24 @@ pub fn boot_string_defaults(
     (config.or_else(|| get("r9_config")), generation.or_else(|| get("r9_generation")), nvram.or_else(|| get("r9_nvram")))
 }
 
+
+/// Keeps the validated install-complete marker and rollback-menu default in
+/// step with `/cfg/r9/current` on installer-image roots.  Factory-reset
+/// promotion is owned by boot-activate's activation health check, so a
+/// pending reset never writes the marker here.
+fn refresh_boot_routing_after_pointer(
+    root: &GenerationRoot,
+    generations: usize,
+) -> Result<(), String> {
+    if !root.installer_present()
+        || factory::factory_reset_pending(root)
+        || !root.root().join("n/9fat").is_dir()
+    {
+        return Ok(());
+    }
+    root.refresh_boot_menu_for_current(generations).map_err(|e| e.to_string())
+}
+
 /// The counts a resident's answer to `SWITCH` carries.
 struct Switched {
     kept: String,
@@ -657,6 +675,7 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
             let plan =
                 compute_reconcile_plan(&active, &compiled.units).map_err(|e| e.to_string())?;
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
+            refresh_boot_routing_after_pointer(&root, generations)?;
             activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
             let mut lines = vec![format!(
                 "OK gen={} kept={} stopped={} reloaded={} started={}",
@@ -723,6 +742,7 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
                 }
             }
             root.write_current(compiled.gen_num).map_err(|e| e.to_string())?;
+            refresh_boot_routing_after_pointer(&root, generations)?;
             activate_bin_generation(root.root(), evaluated.spec.arch, previous, compiled.gen_num)?;
             let mut lines = vec![format!(
                 "Installed {} sysname={} digest={} units={}",
@@ -786,6 +806,7 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
             let target_arch = root.read_manifest(target).map_err(|e| e.to_string())?.arch;
             let plan = compute_reconcile_plan(&active, &desired).map_err(|e| e.to_string())?;
             root.write_current(target).map_err(|e| e.to_string())?;
+            refresh_boot_routing_after_pointer(&root, 10)?;
             activate_bin_generation(root.root(), target_arch, current, target)?;
             let mut lines = vec![format!(
                 "Rolled back to gen-{target:04} kept={} stopped={} reloaded={} started={}",
@@ -976,6 +997,9 @@ impl supervisor::ResidentSystem for RootedSystem {
     fn set_current(&mut self, gen_id: &str) -> Result<(), SupervisorError> {
         self.root.write_current(Self::number(gen_id)?).map_err(|error| {
             SupervisorError::PointerFailed { gen_id: gen_id.to_owned(), message: error.to_string() }
+        })?;
+        refresh_boot_routing_after_pointer(&self.root, 10).map_err(|message| {
+            SupervisorError::PointerFailed { gen_id: gen_id.to_owned(), message }
         })
     }
 
