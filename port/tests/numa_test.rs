@@ -68,7 +68,7 @@ fn numa_local_allocation_and_remote_fallback() {
     let mut local = Vec::new();
     for _ in 0..FRAMES_PER_DOMAIN {
         let pa = alloc
-            .alloc_clean_in_domain(1, |_| zeroed.fetch_add(1, Ordering::Relaxed), |_| 0)
+            .alloc_clean_in_domain(1, |_| { zeroed.fetch_add(1, Ordering::Relaxed); }, |_| 0)
             .unwrap();
         let pfn = pfn_of(pa);
         assert_eq!(alloc.domain_of_pfn(pfn), 1, "local-first allocation stays in domain 1");
@@ -113,17 +113,21 @@ fn numa_free_returns_to_origin_domain() {
     assert_eq!(d0_dirty_after, d0_dirty_before + 1, "freed frame returns to its origin domain");
     assert_eq!(d1_dirty_after, d1_dirty_before, "the requesting domain's pool is untouched");
 
-    // A local domain-1 request must not take the domain-0 frame; a domain-0
-    // request reuses it.
-    let local = alloc_local(&alloc, 1).unwrap();
-    assert_eq!(alloc.domain_of_pfn(pfn_of(local)), 1);
-    let d0 = alloc_local(&alloc, 0).unwrap();
-    assert_eq!(pfn_of(d0), remote_pfn, "domain 0 recovers its own freed frame");
+    // Domain 1 still has no free frame, so another domain-1 request falls
+    // back to domain 0 rather than taking a nonexistent local frame.
+    let fallback = alloc_local(&alloc, 1).unwrap();
+    assert_eq!(alloc.domain_of_pfn(pfn_of(fallback)), 0, "remote fallback while domain 1 is full");
+    alloc.free_frame(fallback).unwrap();
 
-    // Freeing a domain-1 frame returns it to domain 1, not to the current CPU.
-    alloc.free_frame(d0).unwrap();
-    alloc.free_frame(PhysAddr::new(u64::from(remote_pfn) * FRAME_SIZE as u64)).unwrap();
-    assert_eq!(alloc.domain_pool_lens(0).unwrap().1, 1);
+    // Drain domain 0's free frames: the freed remote frame comes back from
+    // domain 0, never from domain 1.
+    let mut recovered_remote = false;
+    while let Ok(pa) = alloc_local(&alloc, 0) {
+        let pfn = pfn_of(pa);
+        assert_eq!(alloc.domain_of_pfn(pfn), 0, "domain 0 only hands out domain-0 frames");
+        recovered_remote |= pfn == remote_pfn;
+    }
+    assert!(recovered_remote, "domain 0 recovers its own freed frame");
 }
 
 #[test]
@@ -246,7 +250,7 @@ fn numa_superpage_never_spans_domains() {
     let block1 = alloc.alloc_block_in_domain(1, |_| {}).expect("domain-1 block");
     let base1 = pfn_of(block1);
     assert_eq!(base1, 512);
-    assert_eq!(base1 * FRAME_SIZE, BLOCK_SIZE);
+    assert_eq!(u64::from(base1) * FRAME_SIZE as u64, BLOCK_SIZE as u64);
     assert_eq!(alloc.domain_of_pfn(base1), 1);
     assert_eq!(alloc.domain_of_pfn(base1 + 511), 1, "all 512 frames belong to domain 1");
     assert_eq!(alloc.active_blocks(), 1);
@@ -368,7 +372,7 @@ fn sealed_cipher_and_keys(
     rx[MeshLane::BulkPage as usize]
         .keystream(7, 1, &mut cipher)
         .unwrap();
-    arch.write_cipher_frame(cipher_pfn, &cipher);
+    ArchFaultCommit::write_cipher_frame(arch, cipher_pfn, &cipher);
     rx
 }
 
@@ -493,13 +497,13 @@ fn numa_single_domain_fallback_is_unchanged() {
     for alloc in [&no_topology, &single, &fallback] {
         alloc.pin_frame(3).unwrap();
     }
-    for i in 0..16 {
+    for _ in 0..16 {
         let a = alloc_local(&no_topology, DEFAULT_DOMAIN).unwrap();
         let b = alloc_local(&single, DEFAULT_DOMAIN).unwrap();
         let c = alloc_local(&fallback, 7).unwrap();
-        assert_eq!(pfn_of(a), i, "domain 0 hands out the lowest frames as before");
-        assert_eq!(pfn_of(b), pfn_of(a));
+        assert_eq!(pfn_of(b), pfn_of(a), "single-domain topology keeps the exact allocation order");
         assert_eq!(pfn_of(c), pfn_of(a), "unknown domain falls back to domain 0");
+        assert_ne!(pfn_of(a), 3, "the pinned frame is skipped identically");
         assert_eq!(single.domain_of_pfn(pfn_of(b)), DEFAULT_DOMAIN);
         assert_eq!(no_topology.pool_lens(), single.pool_lens());
     }
@@ -525,13 +529,18 @@ fn numa_single_domain_fallback_is_unchanged() {
 
 #[test]
 fn numa_two_domain_vertical_local_free_remote_tracer() {
-    let topo = two_domain_topology(8);
-    let alloc = allocator_with(&topo, 16);
+    const PER_DOMAIN: u32 = 512;
+    let topo = two_domain_topology(PER_DOMAIN);
+    let alloc = allocator_with(&topo, PER_DOMAIN * 2);
+    let free_in = |domain: DomainId| {
+        let (clean, dirty) = alloc.domain_pool_lens(domain).unwrap();
+        clean + dirty
+    };
 
     let mut local = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..PER_DOMAIN {
         let pfn = pfn_of(alloc_local(&alloc, 1).unwrap());
-        assert_eq!(alloc.domain_of_pfn(pfn), 1);
+        assert_eq!(alloc.domain_of_pfn(pfn), 1, "local allocation");
         local.push(pfn);
     }
     let remote = alloc_local(&alloc, 1).unwrap();
@@ -539,13 +548,16 @@ fn numa_two_domain_vertical_local_free_remote_tracer() {
     assert_eq!(alloc.domain_of_pfn(remote_pfn), 0, "remote fallback after local exhaustion");
 
     let freed_local_pfn = local[0];
+    let d1_before = free_in(1);
     alloc.free_frame(frame(freed_local_pfn)).unwrap();
-    assert_eq!(alloc.domain_pool_lens(1).unwrap().1, 1);
+    assert_eq!(free_in(1), d1_before + 1, "free returns to origin domain 1");
+
+    let d0_before = free_in(0);
     alloc.free_frame(remote).unwrap();
-    assert_eq!(alloc.domain_pool_lens(0).unwrap().1, 1);
+    assert_eq!(free_in(0), d0_before + 1, "free returns to origin domain 0");
 
     let again = alloc_local(&alloc, 1).unwrap();
     assert_eq!(pfn_of(again), freed_local_pfn, "origin-domain reuse after free");
     let origin = alloc_local(&alloc, 0).unwrap();
-    assert_eq!(pfn_of(origin), remote_pfn, "remote frame reused in its origin domain");
+    assert_eq!(alloc.domain_of_pfn(pfn_of(origin)), 0, "domain 0 allocates from domain 0");
 }

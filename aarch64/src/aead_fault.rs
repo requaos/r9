@@ -209,6 +209,10 @@ impl port::pager_bridge::ArchFaultCommit for KernelFrames {
         unsafe { commit_page(dst, plain_4k, hot_cache_line) };
     }
 
+    // Cipher frames are allocated at ingress/staging time and stay at that
+    // staging placement.  In-place materialization retains this frame and is
+    // excluded from the fault-local placement guarantee; out-of-place faults
+    // allocate their destination through the caller's consumer-domain hint.
     fn alloc_cipher_frame(&self) -> Option<u32> {
         crate::pagealloc::allocate_physpage()
             .ok()
@@ -220,6 +224,10 @@ impl port::pager_bridge::ArchFaultCommit for KernelFrames {
         if let Err(err) = crate::pagealloc::deallocate_physpage(pa) {
             port::println!("bulkpage: cipher frame {cipher_pfn} free failed: {err:?}");
         }
+    }
+
+    fn fault_domain_hint(&self) -> port::pager_bridge::DomainHint {
+        crate::pagealloc::fault_domain_hint()
     }
 }
 

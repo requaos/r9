@@ -807,6 +807,95 @@ mod epoch_wait_tests {
     }
 }
 
+/// Discover device-tree proximity domains: the `numa-node-id` property on
+/// `/memory` nodes maps their `reg` ranges to PFN domains, and the same
+/// property on `/cpus/cpu@*` nodes maps CPU indices (in boot discovery
+/// order) to domains.  Nodes without the property fall back to domain 0.
+/// Only firmware-provided affinity is used (never MPIDR bit slicing).
+/// Returns `None` when no proximity property is present or any property is
+/// malformed, so callers keep the single-domain domain-0 fallback.
+pub fn discover_numa(dt: &port::fdt::DeviceTree) -> Option<port::numa::NumaTopology> {
+    use alloc::vec::Vec;
+    use port::numa::{DEFAULT_DOMAIN, DomainId, NumaDomain, NumaTopology, PfnRange};
+
+    fn numa_node_id(
+        dt: &port::fdt::DeviceTree,
+        node: port::fdt::Node,
+    ) -> Result<Option<DomainId>, ()> {
+        let Some(prop) = dt.property(&node, "numa-node-id") else {
+            return Ok(None);
+        };
+        let bytes = dt.property_value_bytes(&prop).ok_or(())?;
+        if bytes.len() != 4 {
+            return Err(());
+        }
+        let raw = u32::from_be_bytes(bytes.try_into().map_err(|_| ())?);
+        match u16::try_from(raw) {
+            Ok(id) => Ok(Some(id)),
+            Err(_) => Err(()),
+        }
+    }
+
+    let mut saw_property = false;
+    let mut domains: Vec<NumaDomain> = Vec::new();
+    for node in dt.find_device_type("memory") {
+        let id = numa_node_id(dt, node).ok()?;
+        saw_property |= id.is_some();
+        let domain_id = id.unwrap_or(DEFAULT_DOMAIN);
+        let mut ranges = Vec::new();
+        for reg in dt.property_translated_reg_iter(node) {
+            let Some(reg) = reg.regblock() else { continue };
+            let Some(len) = reg.len else { continue };
+            if len == 0 {
+                continue;
+            }
+            let end = reg.addr.checked_add(len)?;
+            let start = (reg.addr >> 12).min(u64::from(u32::MAX)) as u32;
+            let end = (end >> 12).min(u64::from(u32::MAX)) as u32;
+            if let Some(range) = PfnRange::new(start, end) {
+                ranges.push(range);
+            }
+        }
+        if !ranges.is_empty() {
+            if let Some(domain) = domains.iter_mut().find(|domain| domain.id == domain_id) {
+                domain.ranges.extend(ranges);
+            } else {
+                domains.push(NumaDomain { id: domain_id, ranges });
+            }
+        }
+    }
+
+    let mut cpu_domains: Vec<DomainId> = Vec::new();
+    if let Some(cpus) = dt.find_by_path("/cpus") {
+        for child in dt.children(&cpus) {
+            let Some(name) = dt.node_name(&child) else { continue };
+            if !name.starts_with("cpu@") {
+                continue;
+            }
+            // Match the SMP discovery order: only cpu@ nodes carrying reg
+            // become logical CPUs.
+            if dt.property_reg_iter(child).next().is_none() {
+                continue;
+            }
+            let id = numa_node_id(dt, child).ok()?;
+            saw_property |= id.is_some();
+            let domain_id = id.unwrap_or(DEFAULT_DOMAIN);
+            if !domains.iter().any(|domain| domain.id == domain_id) {
+                domains.push(NumaDomain { id: domain_id, ranges: Vec::new() });
+            }
+            cpu_domains.push(domain_id);
+        }
+    }
+    if !saw_property {
+        return None;
+    }
+    if domains.is_empty() {
+        domains.push(NumaDomain { id: DEFAULT_DOMAIN, ranges: Vec::new() });
+    }
+    domains.sort_by_key(|domain| domain.id);
+    Some(NumaTopology::new(domains, cpu_domains))
+}
+
 /// Register the aarch64 `SmpArch` hooks with `port::smp`.
 /// Called once from main9 after [`init_bsp`], before CPU 1 is started.
 pub fn register_port_smp() {
@@ -823,4 +912,168 @@ pub fn register_port_smp() {
         prepare_block,
     };
     smp::register_arch(&ARCH);
+}
+
+#[cfg(test)]
+mod numa_tests {
+    use super::discover_numa;
+    use port::fdt::DeviceTree;
+
+    struct FdtBuilder {
+        structs: Vec<u8>,
+        strings: Vec<u8>,
+    }
+
+    impl FdtBuilder {
+        fn new() -> Self {
+            let mut b = Self { structs: Vec::new(), strings: Vec::new() };
+            b.begin_node("");
+            b
+        }
+
+        fn nameoff(&mut self, name: &str) -> u32 {
+            let needle = name.as_bytes();
+            let mut at = 0usize;
+            while at < self.strings.len() {
+                let end = self.strings[at..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| at + p)
+                    .unwrap_or(self.strings.len());
+                if &self.strings[at..end] == needle {
+                    return at as u32;
+                }
+                at = end.saturating_add(1);
+            }
+            let off = self.strings.len() as u32;
+            self.strings.extend_from_slice(needle);
+            self.strings.push(0);
+            off
+        }
+
+        fn pad4(&mut self) {
+            while self.structs.len() % 4 != 0 {
+                self.structs.push(0);
+            }
+        }
+
+        fn begin_node(&mut self, name: &str) {
+            self.structs.extend_from_slice(&1u32.to_be_bytes());
+            self.structs.extend_from_slice(name.as_bytes());
+            self.structs.push(0);
+            self.pad4();
+        }
+
+        fn end_node(&mut self) {
+            self.structs.extend_from_slice(&2u32.to_be_bytes());
+        }
+
+        fn prop(&mut self, name: &str, value: &[u8]) {
+            let nameoff = self.nameoff(name);
+            self.structs.extend_from_slice(&3u32.to_be_bytes());
+            self.structs.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            self.structs.extend_from_slice(&nameoff.to_be_bytes());
+            self.structs.extend_from_slice(value);
+            self.pad4();
+        }
+
+        fn prop_u32(&mut self, name: &str, value: u32) {
+            self.prop(name, &value.to_be_bytes());
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.end_node();
+            self.structs.extend_from_slice(&9u32.to_be_bytes());
+            let off_struct = 40u32;
+            let off_strings = off_struct + self.structs.len() as u32;
+            let totalsize = off_strings + self.strings.len() as u32;
+            let mut out = Vec::with_capacity(totalsize as usize);
+            for word in [
+                0xd00dfeed,
+                totalsize,
+                off_struct,
+                off_strings,
+                0,
+                17,
+                16,
+                0,
+                self.strings.len() as u32,
+                self.structs.len() as u32,
+            ] {
+                out.extend_from_slice(&word.to_be_bytes());
+            }
+            out.extend_from_slice(&self.structs);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+    }
+
+    fn two_domain_dt(with_numa: bool) -> Vec<u8> {
+        let mut b = FdtBuilder::new();
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("cpus");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 0);
+        for cpu in 0..2u32 {
+            b.begin_node(&format!("cpu@{cpu}"));
+            b.prop("device_type", b"cpu\0");
+            b.prop_u32("reg", cpu);
+            if with_numa {
+                b.prop_u32("numa-node-id", cpu);
+            }
+            b.end_node();
+        }
+        b.end_node();
+        for (domain, base) in [(0u32, 0x4000_0000u32), (1u32, 0x5000_0000u32)] {
+            b.begin_node(&format!("memory@{base:x}"));
+            b.prop("device_type", b"memory\0");
+            b.prop("reg", &[base.to_be_bytes(), 0x1000u32.to_be_bytes()].concat());
+            if with_numa {
+                b.prop_u32("numa-node-id", domain);
+            }
+            b.end_node();
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn device_tree_proximity_domains_map_memory_and_cpus() {
+        let blob = two_domain_dt(true);
+        let dt = DeviceTree::new(&blob).expect("synthetic DTB parses");
+        let topo = discover_numa(&dt).expect("numa-node-id builds a topology");
+        assert_eq!(topo.domains.len(), 2);
+        assert_eq!(topo.domains[0].id, 0);
+        assert_eq!(topo.domains[1].id, 1);
+        assert_eq!(topo.domains[0].ranges[0].start, 0x40000);
+        assert_eq!(topo.domains[0].ranges[0].end, 0x40001);
+        assert_eq!(topo.domains[1].ranges[0].start, 0x50000);
+        assert_eq!(topo.domains[1].ranges[0].end, 0x50001);
+        assert_eq!(topo.domain_of_pfn(0x40000), 0);
+        assert_eq!(topo.domain_of_pfn(0x50000), 1);
+        assert_eq!(topo.domain_of_pfn(0x60000), 0, "uncovered frames fall back to domain 0");
+        assert_eq!(topo.cpu_domains, vec![0, 1]);
+        assert_eq!(topo.domain_of_cpu(0), 0);
+        assert_eq!(topo.domain_of_cpu(1), 1);
+        assert_eq!(topo.consumer_hint(1), port::numa::DomainHint::new(1));
+    }
+
+    #[test]
+    fn absent_or_malformed_proximity_property_falls_back() {
+        let blob = two_domain_dt(false);
+        let dt = DeviceTree::new(&blob).expect("synthetic DTB parses");
+        assert!(discover_numa(&dt).is_none(), "no proximity property keeps single-domain fallback");
+
+        let mut b = FdtBuilder::new();
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+        b.begin_node("memory@40000000");
+        b.prop("device_type", b"memory\0");
+        b.prop("reg", &[0x4000_0000u32.to_be_bytes(), 0x1000u32.to_be_bytes()].concat());
+        b.prop("numa-node-id", &[0u8, 1]); // malformed 2-byte cell
+        b.end_node();
+        let blob = b.finish();
+        let dt = DeviceTree::new(&blob).expect("synthetic DTB parses");
+        assert!(discover_numa(&dt).is_none(), "malformed property falls back to domain 0");
+    }
 }

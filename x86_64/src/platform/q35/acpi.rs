@@ -64,6 +64,10 @@ pub const MAX_WALK_ERRORS: usize = 8;
 /// The most DMA-remapping units (the DMAR table's DRHD structures) the
 /// facts carry.
 pub const MAX_DMAR_UNITS: usize = 8;
+/// The most SRAT memory-affinity ranges the facts carry.
+pub const MAX_SRAT_MEM: usize = 32;
+/// The most SLIT localities the facts carry (16x16 distance matrix).
+pub const MAX_SLIT_LOCALITIES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -213,6 +217,60 @@ pub struct Dmar {
     pub nunits: usize,
 }
 
+/// One SRAT memory-affinity range (type 1): a proximity domain and a
+/// physical byte range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SratMemRange {
+    pub domain: u32,
+    pub base: u64,
+    pub len: u64,
+}
+
+impl SratMemRange {
+    const NONE: SratMemRange = SratMemRange { domain: 0, base: 0, len: 0 };
+}
+
+/// One SRAT processor-affinity entry (type 0 LAPIC or type 2 x2APIC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SratCpu {
+    pub apic_id: u32,
+    pub x2apic: bool,
+    pub domain: u32,
+}
+
+impl SratCpu {
+    const NONE: SratCpu = SratCpu { apic_id: 0, x2apic: false, domain: 0 };
+}
+
+/// Parsed SRAT facts: enabled memory ranges and processor affinities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Srat {
+    pub mem: [SratMemRange; MAX_SRAT_MEM],
+    pub nmem: usize,
+    pub cpus: [SratCpu; MAX_CPUS],
+    pub ncpus: usize,
+}
+
+/// Parsed SLIT relative-distance matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slit {
+    pub localities: usize,
+    pub distances: [u8; MAX_SLIT_LOCALITIES * MAX_SLIT_LOCALITIES],
+}
+
+impl Slit {
+    /// Matrix distance from `from` to `to`, when both are in the matrix.
+    #[allow(dead_code)]
+    pub fn distance(&self, from: u32, to: u32) -> Option<u8> {
+        let from = from as usize;
+        let to = to as usize;
+        if from >= self.localities || to >= self.localities {
+            return None;
+        }
+        self.distances.get(from * self.localities + to).copied()
+    }
+}
+
 /// The parsed ACPI facts, published by value.  Every Option absent is a
 /// fact the firmware did not provide or a table that failed its gate —
 /// the caller prints each absence loudly (loud-by-absence; the gates,
@@ -229,6 +287,11 @@ pub struct Acpi {
     /// MADT facts (present only when the whole MADT passed its gates —
     /// no partial table ever).
     pub madt: Option<Madt>,
+    /// SRAT facts (memory affinity ranges and processor proximity domains);
+    /// malformed tables fail closed to `None` (domain 0 fallback).
+    pub srat: Option<Srat>,
+    /// SLIT relative-distance matrix; absent on single-domain firmware.
+    pub slit: Option<Slit>,
     /// The HPET base (best-effort: any malformation is a plain absence,
     /// not a walk error — the timer calibrates without it).
     pub hpet: Option<u64>,
@@ -246,6 +309,8 @@ impl Acpi {
             dmar: None,
             ivrs: false,
             madt: None,
+            srat: None,
+            slit: None,
             hpet: None,
             errors: [( "", ParseError::NotFound); MAX_WALK_ERRORS],
             nerrors: 0,
@@ -499,6 +564,142 @@ fn record_cpu(madt: &mut Madt, cpu: MadtCpu) {
     }
 }
 
+/// Parse a fully-validated SRAT table (header included).  Memory-affinity
+/// entries (type 1) and processor-affinity entries (type 0 LAPIC / type 2
+/// x2APIC) are recorded when enabled; disabled entries are skipped.  Any
+/// truncated, overrunning, short, or out-of-range entry fails the whole
+/// table (`Err`), never a partial Srat — malformed firmware falls back to
+/// domain 0.
+pub fn parse_srat(bytes: &[u8]) -> Result<Srat, ParseError> {
+    const SRAT_FIRST_ENTRY: usize = SDT_HEADER_SIZE + 4; // u32 reserved
+    let len = bytes.len();
+    if len < SRAT_FIRST_ENTRY {
+        return Err(ParseError::BadLength);
+    }
+    let mut srat = Srat {
+        mem: [SratMemRange::NONE; MAX_SRAT_MEM],
+        nmem: 0,
+        cpus: [SratCpu::NONE; MAX_CPUS],
+        ncpus: 0,
+    };
+    let mut at = SRAT_FIRST_ENTRY;
+    while at < len {
+        let ty = bytes.get(at).copied().ok_or(ParseError::BadEntry)?;
+        let elen = usize::from(bytes.get(at + 1).copied().ok_or(ParseError::BadEntry)?);
+        if elen < 2 || at.checked_add(elen).is_none_or(|end| end > len) {
+            return Err(ParseError::BadEntry);
+        }
+        match ty {
+            0 => {
+                // Processor Local APIC Affinity, 16 bytes: {type, len,
+                // proximity_domain_lo@2, apic_id@3, flags@4, local_sapic_eid@8,
+                // proximity_domain_hi[3]@9, clock_domain@12}.
+                if elen < 16 {
+                    return Err(ParseError::BadEntry);
+                }
+                let flags = le_u32(bytes, at + 4).ok_or(ParseError::BadEntry)?;
+                if flags & 1 != 0 {
+                    let domain = u32::from(bytes[at + 2])
+                        | (u32::from(bytes[at + 9]) << 8)
+                        | (u32::from(bytes[at + 10]) << 16)
+                        | (u32::from(bytes[at + 11]) << 24);
+                    if domain > u32::from(u16::MAX) {
+                        return Err(ParseError::BadEntry);
+                    }
+                    if srat.ncpus == MAX_CPUS {
+                        return Err(ParseError::TooManyEntries);
+                    }
+                    srat.cpus[srat.ncpus] = SratCpu {
+                        apic_id: u32::from(bytes[at + 3]),
+                        x2apic: false,
+                        domain,
+                    };
+                    srat.ncpus += 1;
+                }
+            }
+            1 => {
+                // Memory Affinity, 40 bytes: {type, len, domain@2 u32,
+                // reserved@6, base@8 u64, length@16 u64, reserved@24,
+                // flags@28 u32, reserved@32 u64}.
+                if elen < 40 {
+                    return Err(ParseError::BadEntry);
+                }
+                let flags = le_u32(bytes, at + 28).ok_or(ParseError::BadEntry)?;
+                if flags & 1 != 0 {
+                    let domain = le_u32(bytes, at + 2).ok_or(ParseError::BadEntry)?;
+                    if domain > u32::from(u16::MAX) {
+                        return Err(ParseError::BadEntry);
+                    }
+                    let base = le_u64(bytes, at + 8).ok_or(ParseError::BadEntry)?;
+                    let mlen = le_u64(bytes, at + 16).ok_or(ParseError::BadEntry)?;
+                    if mlen == 0 || base.checked_add(mlen).is_none() {
+                        return Err(ParseError::BadEntry);
+                    }
+                    if srat.nmem == MAX_SRAT_MEM {
+                        return Err(ParseError::TooManyEntries);
+                    }
+                    srat.mem[srat.nmem] = SratMemRange { domain, base, len: mlen };
+                    srat.nmem += 1;
+                }
+            }
+            2 => {
+                // Processor Local x2APIC Affinity, 24 bytes: {type, len,
+                // reserved@2 u16, domain@4 u32, x2apic_id@8 u32,
+                // flags@12 u32, clock_domain@16 u32, reserved@20 u32}.
+                if elen < 24 {
+                    return Err(ParseError::BadEntry);
+                }
+                let flags = le_u32(bytes, at + 12).ok_or(ParseError::BadEntry)?;
+                if flags & 0b11 != 0 {
+                    let domain = le_u32(bytes, at + 4).ok_or(ParseError::BadEntry)?;
+                    if domain > u32::from(u16::MAX) {
+                        return Err(ParseError::BadEntry);
+                    }
+                    if srat.ncpus == MAX_CPUS {
+                        return Err(ParseError::TooManyEntries);
+                    }
+                    srat.cpus[srat.ncpus] = SratCpu {
+                        apic_id: le_u32(bytes, at + 8).ok_or(ParseError::BadEntry)?,
+                        x2apic: true,
+                        domain,
+                    };
+                    srat.ncpus += 1;
+                }
+            }
+            _ => {}
+        }
+        at += elen;
+    }
+    Ok(srat)
+}
+
+/// Parse a fully-validated SLIT table (header included): `num_localities`
+/// at offset 36 and its row-major `n * n` distance matrix at offset 44.
+/// Zero, oversized, or truncated matrices fail closed (`Err`).
+pub fn parse_slit(bytes: &[u8]) -> Result<Slit, ParseError> {
+    const SLIT_COUNT_OFF: usize = SDT_HEADER_SIZE;
+    const SLIT_MATRIX_OFF: usize = SDT_HEADER_SIZE + 8;
+    if bytes.len() < SLIT_MATRIX_OFF {
+        return Err(ParseError::BadLength);
+    }
+    let count = le_u64(bytes, SLIT_COUNT_OFF).ok_or(ParseError::BadLength)?;
+    let count = usize::try_from(count).map_err(|_| ParseError::BadLength)?;
+    if count == 0 {
+        return Err(ParseError::BadEntry);
+    }
+    if count > MAX_SLIT_LOCALITIES {
+        return Err(ParseError::TooManyEntries);
+    }
+    let cells = count.checked_mul(count).ok_or(ParseError::BadLength)?;
+    let end = SLIT_MATRIX_OFF.checked_add(cells).ok_or(ParseError::BadLength)?;
+    if bytes.len() < end {
+        return Err(ParseError::BadEntry);
+    }
+    let mut distances = [0u8; MAX_SLIT_LOCALITIES * MAX_SLIT_LOCALITIES];
+    distances[..cells].copy_from_slice(&bytes[SLIT_MATRIX_OFF..end]);
+    Ok(Slit { localities: count, distances })
+}
+
 /// The HPET base (best-effort): the GAS at table offset 40 must name
 /// system memory, with the u64 address at offset 44; any malformation or
 /// absence yields None — the loud-by-absence case the caller prints.
@@ -614,6 +815,24 @@ fn walk_root_table(mem: &impl PhysMem, root: AcpiRoot, via: &'static str, acpi: 
                 },
                 Ok(None) => {}
                 Err(e) => acpi.push_error("madt table", e),
+            }
+        } else if sig == *b"SRAT" {
+            match fetch_table(mem, pa, Some(b"SRAT"), &mut tbl) {
+                Ok(Some(tlen)) => match parse_srat(&tbl[..tlen]) {
+                    Ok(srat) => acpi.srat = Some(srat),
+                    Err(e) => acpi.push_error("srat table", e),
+                },
+                Ok(None) => {}
+                Err(e) => acpi.push_error("srat table", e),
+            }
+        } else if sig == *b"SLIT" {
+            match fetch_table(mem, pa, Some(b"SLIT"), &mut tbl) {
+                Ok(Some(tlen)) => match parse_slit(&tbl[..tlen]) {
+                    Ok(slit) => acpi.slit = Some(slit),
+                    Err(e) => acpi.push_error("slit table", e),
+                },
+                Ok(None) => {}
+                Err(e) => acpi.push_error("slit table", e),
             }
         } else if sig == *b"HPET" {
             // Best-effort: gate failures here are plain absences, not
@@ -1327,6 +1546,137 @@ mod tests {
             "truncated type-9 is loud, got {:?}",
             &acpi.errors[..acpi.nerrors]
         );
+    }
+
+    /// Type-0 Processor Local APIC Affinity (16 bytes): domain split into
+    /// low byte @2 and high 3 bytes @9..12.
+    fn srat_cpu_entry(domain: u32, apic_id: u8, flags: u32) -> Vec<u8> {
+        let mut e = vec![0u8, 16, (domain & 0xff) as u8, apic_id];
+        e.extend_from_slice(&flags.to_le_bytes());
+        e.push(0); // local SAPIC EID
+        e.push(((domain >> 8) & 0xff) as u8);
+        e.push(((domain >> 16) & 0xff) as u8);
+        e.push(((domain >> 24) & 0xff) as u8);
+        e.extend_from_slice(&0u32.to_le_bytes()); // clock domain
+        assert_eq!(e.len(), 16);
+        e
+    }
+
+    /// Type-1 Memory Affinity (40 bytes).
+    fn srat_mem_entry(domain: u32, base: u64, len: u64, flags: u32) -> Vec<u8> {
+        let mut e = vec![1u8, 40];
+        e.extend_from_slice(&domain.to_le_bytes());
+        e.extend_from_slice(&0u16.to_le_bytes());
+        e.extend_from_slice(&base.to_le_bytes());
+        e.extend_from_slice(&len.to_le_bytes());
+        e.extend_from_slice(&0u32.to_le_bytes());
+        e.extend_from_slice(&flags.to_le_bytes());
+        e.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(e.len(), 40);
+        e
+    }
+
+    /// Type-2 Processor Local x2APIC Affinity (24 bytes).
+    fn srat_x2apic_entry(domain: u32, x2apic_id: u32, flags: u32) -> Vec<u8> {
+        let mut e = vec![2u8, 24, 0, 0];
+        e.extend_from_slice(&domain.to_le_bytes());
+        e.extend_from_slice(&x2apic_id.to_le_bytes());
+        e.extend_from_slice(&flags.to_le_bytes());
+        e.extend_from_slice(&0u32.to_le_bytes());
+        e.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(e.len(), 24);
+        e
+    }
+
+    fn srat_table(entries: &[u8]) -> Vec<u8> {
+        let mut body = 0u32.to_le_bytes().to_vec();
+        body.extend_from_slice(entries);
+        sdt(b"SRAT", &body)
+    }
+
+    fn slit_table(localities: u64, distances: &[u8]) -> Vec<u8> {
+        let mut body = localities.to_le_bytes().to_vec();
+        body.extend_from_slice(distances);
+        sdt(b"SLIT", &body)
+    }
+
+    #[test]
+    fn golden_srat_and_slit_parse_memory_cpu_and_distance_maps() {
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&srat_cpu_entry(0, 0, 1));
+        entries.extend_from_slice(&srat_cpu_entry(1, 1, 0)); // disabled: skipped
+        entries.extend_from_slice(&srat_cpu_entry(1, 2, 1));
+        entries.extend_from_slice(&srat_x2apic_entry(1, 0x100, 1));
+        entries.extend_from_slice(&srat_mem_entry(0, 0x0, 0x4000_0000, 1));
+        entries.extend_from_slice(&srat_mem_entry(1, 0x4000_0000, 0x4000_0000, 1));
+        entries.extend_from_slice(&srat_mem_entry(1, 0, 0x1000, 0)); // disabled
+        let srat = parse_srat(&srat_table(&entries)).expect("golden SRAT parses");
+        assert_eq!(srat.nmem, 2);
+        assert_eq!(srat.mem[0], SratMemRange { domain: 0, base: 0, len: 0x4000_0000 });
+        assert_eq!(srat.mem[1], SratMemRange { domain: 1, base: 0x4000_0000, len: 0x4000_0000 });
+        assert_eq!(srat.ncpus, 3, "the disabled CPU entry is skipped");
+        assert_eq!(srat.cpus[0], SratCpu { apic_id: 0, x2apic: false, domain: 0 });
+        assert_eq!(srat.cpus[1], SratCpu { apic_id: 2, x2apic: false, domain: 1 });
+        assert_eq!(srat.cpus[2], SratCpu { apic_id: 0x100, x2apic: true, domain: 1 });
+
+        let slit = parse_slit(&slit_table(2, &[10, 20, 20, 10])).expect("golden SLIT parses");
+        assert_eq!(slit.localities, 2);
+        assert_eq!(slit.distance(0, 0), Some(10));
+        assert_eq!(slit.distance(0, 1), Some(20));
+        assert_eq!(slit.distance(1, 0), Some(20));
+        assert_eq!(slit.distance(2, 0), None);
+
+        // The root-table walk finds both tables through the validated XSDT.
+        const SRAT_PA: u64 = 0x100_0400;
+        const SLIT_PA: u64 = 0x100_0500;
+        let mut img = Image::new(0x100_1000);
+        img.put(SRAT_PA, &srat_table(&entries));
+        img.put(SLIT_PA, &slit_table(2, &[10, 20, 20, 10]));
+        img.put(XSDT_PA, &xsdt_table(&[SRAT_PA, SLIT_PA]));
+        img.put(0xE_0000, &rsdp_v2(XSDT_PA));
+        let acpi = discover(&img, None);
+        assert_eq!(acpi.nerrors, 0);
+        assert_eq!(acpi.srat, Some(srat));
+        assert_eq!(acpi.slit, Some(slit));
+    }
+
+    #[test]
+    fn malformed_srat_slit_fail_closed_to_domain_zero_fallback() {
+        // Truncated / overrunning entry.
+        let mut bad = 0u32.to_le_bytes().to_vec();
+        bad.extend_from_slice(&[0u8, 16, 0, 0, 0]);
+        assert_eq!(parse_srat(&sdt(b"SRAT", &bad)), Err(ParseError::BadEntry));
+        // Undersized memory-affinity entry (declared 16 < 40).
+        let mut short = 0u32.to_le_bytes().to_vec();
+        short.extend_from_slice(&[1u8, 16, 0, 0]);
+        assert_eq!(parse_srat(&sdt(b"SRAT", &short)), Err(ParseError::BadEntry));
+        // Proximity domain beyond u16::MAX is rejected, never truncated.
+        let mut entries = 0u32.to_le_bytes().to_vec();
+        entries.extend_from_slice(&srat_cpu_entry(0x1_0000, 0, 1));
+        assert_eq!(parse_srat(&sdt(b"SRAT", &entries)), Err(ParseError::BadEntry));
+        // Overflowing base + length.
+        let mut entries = 0u32.to_le_bytes().to_vec();
+        entries.extend_from_slice(&srat_mem_entry(0, u64::MAX - 0xfff, 0x2000, 1));
+        assert_eq!(parse_srat(&sdt(b"SRAT", &entries)), Err(ParseError::BadEntry));
+
+        // Zero, oversized, and truncated SLIT matrices.
+        assert_eq!(parse_slit(&slit_table(0, &[])), Err(ParseError::BadEntry));
+        assert_eq!(
+            parse_slit(&slit_table((MAX_SLIT_LOCALITIES + 1) as u64, &[])),
+            Err(ParseError::TooManyEntries)
+        );
+        assert_eq!(parse_slit(&slit_table(2, &[10, 20, 20])), Err(ParseError::BadEntry));
+
+        // A malformed SRAT table discovered through the root is a loud named
+        // error and leaves srat None (the domain-0 single-domain fallback).
+        const SRAT_PA: u64 = 0x100_0600;
+        let mut img = Image::new(0x100_1000);
+        img.put(SRAT_PA, &sdt(b"SRAT", &bad));
+        img.put(XSDT_PA, &xsdt_table(&[SRAT_PA]));
+        img.put(0xE_0000, &rsdp_v2(XSDT_PA));
+        let acpi = discover(&img, None);
+        assert_eq!(acpi.srat, None);
+        assert!(acpi.errors[..acpi.nerrors].contains(&("srat table", ParseError::BadEntry)));
     }
 
     // Test 9 (SMP-01, T-05-21): enabled CPUs beyond MAX_CPUS are counted

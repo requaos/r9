@@ -265,6 +265,104 @@ pub fn start_aps(madt: &acpi::Madt, bootpml4_pa: u64) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+/// Build the NUMA topology from the walked ACPI facts: SRAT memory ranges
+/// and processor affinities mapped through the MADT CPU order, optionally
+/// ordered by SLIT.  Firmware affinity is used verbatim (never inferred by
+/// slicing APIC bits); malformed/absent facts return `None`, leaving the
+/// single-domain domain-0 fallback unchanged.
+pub(crate) fn numa_topology(
+    acpi: &crate::platform::q35::acpi::Acpi,
+    bsp_apic_id: u32,
+) -> Option<port::numa::NumaTopology> {
+    use port::numa::{DEFAULT_DOMAIN, DomainId, NumaDomain, NumaTopology, PfnRange, Slit as PortSlit};
+
+    let srat = acpi.srat.as_ref()?;
+    let mut ids: alloc::vec::Vec<DomainId> = alloc::vec::Vec::new();
+    for m in &srat.mem[..srat.nmem] {
+        if m.domain > u32::from(u16::MAX) {
+            return None;
+        }
+        let id = m.domain as DomainId;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    for c in &srat.cpus[..srat.ncpus] {
+        if c.domain > u32::from(u16::MAX) {
+            return None;
+        }
+        let id = c.domain as DomainId;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    let mut domains: alloc::vec::Vec<NumaDomain> = ids
+        .iter()
+        .map(|&id| NumaDomain { id, ranges: alloc::vec::Vec::new() })
+        .collect();
+    let mut any_memory = false;
+    for m in &srat.mem[..srat.nmem] {
+        if m.len == 0 {
+            continue;
+        }
+        let end = m.base.checked_add(m.len)?;
+        let start_pfn = (m.base >> 12).min(u64::from(u32::MAX));
+        let end_pfn = (end >> 12).min(u64::from(u32::MAX));
+        let Some(range) = PfnRange::new(start_pfn as u32, end_pfn as u32) else {
+            continue;
+        };
+        if let Some(domain) = domains.iter_mut().find(|domain| domain.id == m.domain as DomainId) {
+            domain.ranges.push(range);
+            any_memory = true;
+        }
+    }
+    if !any_memory {
+        return None;
+    }
+
+    let domain_of_apic = |apic_id: u32, x2apic: bool| -> DomainId {
+        for c in &srat.cpus[..srat.ncpus] {
+            if c.apic_id == apic_id && c.x2apic == x2apic {
+                return c.domain as DomainId;
+            }
+        }
+        for c in &srat.cpus[..srat.ncpus] {
+            if c.apic_id == apic_id {
+                return c.domain as DomainId;
+            }
+        }
+        DEFAULT_DOMAIN
+    };
+    let mut cpu_domains: alloc::vec::Vec<DomainId> = alloc::vec::Vec::new();
+    if let Some(madt) = acpi.madt.as_ref() {
+        let bsp = madt.cpus[..madt.ncpus].iter().find(|c| c.apic_id == bsp_apic_id).copied();
+        let (bsp_id, bsp_x2apic) = match bsp {
+            Some(c) => (c.apic_id, c.x2apic),
+            None => (bsp_apic_id, false),
+        };
+        cpu_domains.push(domain_of_apic(bsp_id, bsp_x2apic));
+        for c in &madt.cpus[..madt.ncpus] {
+            if c.apic_id == bsp_apic_id {
+                continue;
+            }
+            cpu_domains.push(domain_of_apic(c.apic_id, c.x2apic));
+        }
+    } else {
+        cpu_domains.push(domain_of_apic(bsp_apic_id, false));
+    }
+    let mut topo = NumaTopology::new(domains, cpu_domains);
+    if let Some(slit) = acpi.slit.as_ref() {
+        let n = slit.localities;
+        let cells = n.saturating_mul(n);
+        let distances = slit.distances[..cells.min(slit.distances.len())].to_vec();
+        if let Some(port_slit) = PortSlit::new(n, distances) {
+            topo = topo.with_slit(port_slit);
+        }
+    }
+    Some(topo)
+}
+
 // The SmpArch hooks + registration (SMP-02, SMP-07; D-25).
 // ---------------------------------------------------------------------------
 
@@ -634,4 +732,105 @@ pub fn register_port_smp() {
         prepare_block,
     };
     smp::register_arch(&ARCH);
+}
+
+#[cfg(test)]
+mod numa_tests {
+    use super::numa_topology;
+    use crate::platform::q35::acpi::{
+        Acpi, IntSrcOverride, Madt, MadtCpu, ParseError, Slit, Srat, SratCpu, SratMemRange,
+        MAX_INTSRC_OVERRIDES, MAX_SRAT_MEM, MAX_WALK_ERRORS,
+    };
+    use port::smp::MAX_CPUS;
+
+    fn acpi_with(srat: Option<Srat>, slit: Option<Slit>, madt: Option<Madt>) -> Acpi {
+        Acpi {
+            root: None,
+            mcfg: None,
+            dmar: None,
+            ivrs: false,
+            madt,
+            srat,
+            slit,
+            hpet: None,
+            errors: [("", ParseError::NotFound); MAX_WALK_ERRORS],
+            nerrors: 0,
+        }
+    }
+
+    fn madt_with(cpus: &[MadtCpu]) -> Madt {
+        let none = MadtCpu { apic_id: 0, acpi_id: 0, x2apic: false };
+        let mut arr = [none; MAX_CPUS];
+        arr[..cpus.len()].copy_from_slice(cpus);
+        Madt {
+            local_intc: 0xFEE0_0000,
+            ioapic: None,
+            intsrc: [IntSrcOverride { bus: 0, source: 0, gsi: 0, flags: 0 }; MAX_INTSRC_OVERRIDES],
+            nintsrc: 0,
+            cpus: arr,
+            ncpus: cpus.len(),
+            dropped_cpus: 0,
+        }
+    }
+
+    #[test]
+    fn srat_slit_and_madt_build_firmware_derived_pfn_and_cpu_maps() {
+        let mut mem = [SratMemRange { domain: 0, base: 0, len: 0 }; MAX_SRAT_MEM];
+        mem[0] = SratMemRange { domain: 0, base: 0, len: 0x4000_0000 };
+        mem[1] = SratMemRange { domain: 1, base: 0x4000_0000, len: 0x4000_0000 };
+        let mut cpus = [SratCpu { apic_id: 0, x2apic: false, domain: 0 }; MAX_CPUS];
+        cpus[0] = SratCpu { apic_id: 0, x2apic: false, domain: 0 };
+        cpus[1] = SratCpu { apic_id: 2, x2apic: false, domain: 1 };
+        let srat = Srat { mem, nmem: 2, cpus, ncpus: 2 };
+        let mut distances = [0u8; 256];
+        distances[..4].copy_from_slice(&[10, 15, 25, 10]);
+        let slit = Slit { localities: 2, distances };
+        // MADT table order puts APIC 2 before the BSP APIC 0: the CPU map
+        // must follow the firmware ownership, not table position or bit
+        // slicing of the APIC ID.
+        let madt = madt_with(&[
+            MadtCpu { apic_id: 2, acpi_id: 1, x2apic: false },
+            MadtCpu { apic_id: 0, acpi_id: 0, x2apic: false },
+        ]);
+        let acpi = acpi_with(Some(srat), Some(slit), Some(madt));
+        let topo = numa_topology(&acpi, 0).expect("valid SRAT builds a topology");
+        assert_eq!(topo.domains.len(), 2);
+        assert_eq!(topo.domains[0].id, 0);
+        assert_eq!(topo.domains[1].id, 1);
+        assert_eq!(topo.domains[0].ranges.len(), 1);
+        assert_eq!(topo.domains[0].ranges[0].start, 0);
+        assert_eq!(topo.domains[0].ranges[0].end, 0x4_0000);
+        assert_eq!(topo.domains[1].ranges[0].start, 0x4_0000);
+        assert_eq!(topo.domains[1].ranges[0].end, 0x8_0000);
+        assert_eq!(topo.domain_of_pfn(0x4_0000), 1);
+        assert_eq!(topo.domain_of_pfn(0x7_ffff), 1);
+        assert_eq!(topo.domain_of_pfn(0x8_0000), 0, "outside firmware ranges falls back to domain 0");
+        assert_eq!(topo.cpu_domains, vec![0, 1]);
+        assert_eq_cpu_hints(&topo);
+        assert_eq!(topo.preference_order(1), vec![1, 0]);
+        assert_eq!(topo.preference_order(0), vec![0, 1]);
+        assert_eq!(topo.slit.as_ref().and_then(|s| s.distance(0, 1)), Some(15));
+    }
+
+    fn assert_eq_cpu_hints(topo: &port::numa::NumaTopology) {
+        assert_eq!(topo.domain_of_cpu(0), 0);
+        assert_eq!(topo.domain_of_cpu(1), 1);
+        assert_eq!(topo.domain_of_cpu(99), 0);
+        assert_eq!(topo.consumer_hint(1), port::numa::DomainHint::new(1));
+    }
+
+    #[test]
+    fn absent_or_empty_srat_keeps_domain_zero_fallback() {
+        let madt = madt_with(&[MadtCpu { apic_id: 0, acpi_id: 0, x2apic: false }]);
+        let acpi = acpi_with(None, None, Some(madt));
+        assert!(numa_topology(&acpi, 0).is_none());
+        let srat = Srat {
+            mem: [SratMemRange { domain: 0, base: 0, len: 0 }; MAX_SRAT_MEM],
+            nmem: 0,
+            cpus: [SratCpu { apic_id: 0, x2apic: false, domain: 0 }; MAX_CPUS],
+            ncpus: 0,
+        };
+        let acpi = acpi_with(Some(srat), None, Some(madt));
+        assert!(numa_topology(&acpi, 0).is_none(), "no memory ranges means no topology");
+    }
 }

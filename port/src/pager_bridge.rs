@@ -32,6 +32,7 @@ use crate::chan::msg;
 use crate::chan::transport::{Session, VerifiedPage};
 use crate::chan::wire::{self, FrameFlags, Verified};
 use crate::mcslock::Lock;
+pub use crate::numa::DomainHint;
 
 /// The largest parameter block of a page-aligned data body (one ChaCha20
 /// block, `msg::MAX_PARAMS_LEN`).
@@ -100,6 +101,33 @@ pub trait ArchFaultCommit: Send + Sync {
     /// Return a frame reserved by [`Self::alloc_cipher_frame`] whose page was
     /// never faulted.
     fn free_cipher_frame(&self, _cipher_pfn: u32) {}
+
+    /// Consumer-domain placement hint for a materialization fault on the
+    /// calling CPU.  `DomainHint::NONE` keeps the single-domain/no-hint path;
+    /// an architecture with a multi-domain topology returns the faulting
+    /// CPU's local domain.  The hint is applied to out-of-place fault-frame
+    /// allocation; in-place pages stay at their staging placement.
+    fn fault_domain_hint(&self) -> DomainHint {
+        DomainHint::NONE
+    }
+
+    /// Publish `plain_4k` into `dst_pfn`, threading the fault's consumer-domain
+    /// hint.  `out_of_place` is true only when `dst_pfn` was allocated by the
+    /// fault path (not the staging cipher frame): only those frames carry the
+    /// fault-local placement guarantee.  In-place materialization passes
+    /// `DomainHint::NONE` and retains the staging frame's placement.  The
+    /// default forwards to [`Self::commit_dual_path_and_scrub`] so existing
+    /// implementations keep their exact store/scrub behaviour.
+    fn commit_plaintext_frame(
+        &self,
+        dst_pfn: u32,
+        plain_4k: &[u8; PAGE_SIZE],
+        hot_cache_line: usize,
+        _hint: DomainHint,
+        _out_of_place: bool,
+    ) {
+        self.commit_dual_path_and_scrub(dst_pfn, plain_4k, hot_cache_line);
+    }
 }
 
 pub type PageReceiver<'a> = dyn FnMut(&mut [u8; PAGE_SIZE]) -> crate::Result<VerifiedPage> + 'a;
@@ -317,7 +345,13 @@ impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_,
             .keystream(ticket.packet_seq, counter, &mut page[..valid])
             .map_err(|_| PagerFaultError::FrameAllocFailed)?;
         page[valid..].fill(0);
-        self.arch.commit_dual_path_and_scrub(dst_pfn, &page, hot_cache_line.min(63));
+        // Out-of-place materialization writes into the fault path's frame
+        // (allocated with the consumer-domain hint); in-place materialization
+        // targets the ticket's staging cipher frame and has no fault-local
+        // placement guarantee.
+        let out_of_place = dst_pfn != ticket.cipher_pfn;
+        let hint = if out_of_place { self.arch.fault_domain_hint() } else { DomainHint::NONE };
+        self.arch.commit_plaintext_frame(dst_pfn, &page, hot_cache_line.min(63), hint, out_of_place);
         page.fill(0);
         Ok(())
     }
@@ -386,7 +420,10 @@ pub struct SealedSegmentPager<const PAGES: usize, A: ArchFaultCommit> {
     keys: Lock<Option<([LaneKeys; MeshLane::COUNT], u32)>>,
     arch: Arc<A>,
     /// Materialize a fault over the frame that holds the ciphertext (the
-    /// exec path owns one frame per staged page).
+    /// exec path owns one frame per staged page).  In-place pages stay at
+    /// their staging placement and are excluded from the fault-local
+    /// guarantee; out-of-place faults allocate `dst_pfn` in the consumer's
+    /// domain via the fault path's `DomainHint`.
     in_place: bool,
     image_len: Option<usize>,
     /// Pages whose materialized frame a user mapping now owns.

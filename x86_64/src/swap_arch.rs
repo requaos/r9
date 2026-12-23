@@ -10,6 +10,7 @@ use port::attach::SharedId;
 use port::devcons::{SwapHooks, SwapSnapshot};
 use port::mcslock::{Lock, LockNode};
 use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr};
+use port::numa::DomainHint;
 use port::pageout::{
     EvictCandidate, FALLBACK_BATCH_PAGES, HandleTableHooks, OOM_NOTHING_TO_PAGE, OOM_ZRAM_FULL,
     OwnerId, PAGER_BATCH_PAGES, PageInLookup, PageOutEngine, PagerHooks, PassBResult,
@@ -1561,46 +1562,75 @@ fn reclaim_anon_inline(target: usize) -> usize {
 /// 5. Fail with the exact D-13 death string (`OOM_ZRAM_FULL` or
 ///    `OOM_NOTHING_TO_PAGE`).
 pub(crate) fn alloc_phys_page_for_fault(proc: &mut Proc, exclude_va: usize) -> Result<u64, &'static str> {
-    if let Ok(pa) = alloc_phys_page() {
+    alloc_phys_page_for_fault_in_domain(proc, exclude_va, crate::pagealloc::fault_domain_hint())
+}
+
+/// Fault allocation with an explicit consumer-domain hint.  Out-of-place
+/// materialization keeps the allocated frame (local-first, remote fallback);
+/// in-place callers discard it and keep their staging frame's placement.
+pub(crate) fn alloc_phys_page_for_fault_in_domain(
+    proc: &mut Proc,
+    exclude_va: usize,
+    hint: DomainHint,
+) -> Result<u64, &'static str> {
+    if let Ok(pa) = alloc_fault_page(hint) {
         return Ok(pa);
     }
     // The slow path is a wait for frames: the proc is counted
     // (`Proc::frame_wait`) until it returns, whichever way.
     proc.frame_wait.fetch_add(1, Ordering::Relaxed);
-    let got = alloc_phys_page_for_fault_slow(proc, exclude_va);
+    let got = alloc_phys_page_for_fault_slow(proc, exclude_va, hint);
     proc.frame_wait.fetch_sub(1, Ordering::Relaxed);
     got
 }
 
-fn alloc_phys_page_for_fault_slow(proc: &mut Proc, exclude_va: usize) -> Result<u64, &'static str> {
+fn alloc_fault_page(hint: DomainHint) -> Result<u64, &'static str> {
+    #[cfg(not(test))]
+    {
+        crate::pagealloc::allocate_physpage_in_domain(hint)
+            .map(|pa| pa.addr())
+            .map_err(|_| "page alloc failed")
+    }
+    #[cfg(test)]
+    {
+        let _ = hint;
+        alloc_phys_page()
+    }
+}
+
+fn alloc_phys_page_for_fault_slow(
+    proc: &mut Proc,
+    exclude_va: usize,
+    hint: DomainHint,
+) -> Result<u64, &'static str> {
     let Some(e) = engine() else {
         return Err("fault: phys page alloc failed");
     };
 
     port::pageout::wake_pager();
-    if drain_quarantine_now() > 0 && let Ok(pa) = alloc_phys_page() {
+    if drain_quarantine_now() > 0 && let Ok(pa) = alloc_fault_page(hint) {
         return Ok(pa);
     }
 
     let (reclaimed, _saw_zram_full) = reclaim_own_anon_pages(e, proc, exclude_va, FALLBACK_BATCH_PAGES);
-    if reclaimed > 0 && let Ok(pa) = alloc_phys_page() {
+    if reclaimed > 0 && let Ok(pa) = alloc_fault_page(hint) {
         return Ok(pa);
     }
     if reclaimed == 0 {
         if page_out_one_block_for_self(e, proc, None)
-            && let Ok(pa) = alloc_phys_page()
+            && let Ok(pa) = alloc_fault_page(hint)
         {
             return Ok(pa);
         }
         let (shared_reclaimed, _) =
             reclaim_own_shared_pages(e, proc, exclude_va, FALLBACK_BATCH_PAGES);
-        if shared_reclaimed > 0 && let Ok(pa) = alloc_phys_page() {
+        if shared_reclaimed > 0 && let Ok(pa) = alloc_fault_page(hint) {
             return Ok(pa);
         }
     }
 
     if let Some(pa) = port::pageout::wait_for_pager_briefly(|| {
-        alloc_phys_page().ok().map(PhysAddr::new)
+        alloc_fault_page(hint).ok().map(PhysAddr::new)
     }) {
         return Ok(pa.addr());
     }

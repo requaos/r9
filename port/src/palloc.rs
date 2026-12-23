@@ -35,6 +35,14 @@
 //! `palloc_max_frames=<N>` caps the managed frame count so a small-memory
 //! `-smp 2` gate can drive the evictor deterministically while QEMU `-m`
 //! stays large enough for the static `.bss` and initrd.
+//!
+//! NUMA (P4B, spec §9): `clean` and `dirty` are per memory domain while
+//! `active`, `managed`, pins and 2 MiB blocks stay global and authoritative.
+//! Everything remains under the one `PAGE_ALLOC` (Rank 70) lock, so no new
+//! lock rank is needed.  Allocation is local-first with remote fallback,
+//! freeing returns a frame to its home (origin) domain, and only complete
+//! 2 MiB windows wholly inside one domain may promote to a block.  A system
+//! with no topology keeps one domain 0 pool and the original order.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -46,6 +54,7 @@ use ds::roaring::RoaringBitmap;
 
 use crate::mcslock::{IrqLockGuard, IrqSpinLock, LockNode, OnceStatic};
 use crate::mem::{PhysAddr, PhysRange};
+use crate::numa::{DEFAULT_DOMAIN, DomainHint, DomainId, DomainSpan, NumaTopology, PfnRange};
 use crate::pagealloc::PageAllocError;
 use crate::smp::{current_cpu_id, LockRank, MAX_CPUS};
 use crate::superpage::{self, SuperpageResidency};
@@ -413,10 +422,23 @@ pub(crate) fn stats_test_guard() -> std::sync::MutexGuard<'static, ()> {
     STATS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The mutable pool state, always taken under `PAGE_ALLOC` (Rank 70).
-struct PoolState {
+/// One domain's clean/dirty 4 KiB frame pools.  `active` and managed
+/// accounting stay global in [`PoolState`].
+struct DomainPool {
+    id: DomainId,
     clean: RoaringBitmap,
     dirty: RoaringBitmap,
+}
+
+/// The mutable pool state, always taken under `PAGE_ALLOC` (Rank 70).
+struct PoolState {
+    /// Per-domain clean/dirty pools in topology order.
+    domains: Vec<DomainPool>,
+    /// Topology for CPU-to-domain hints and preference ordering.
+    topology: NumaTopology,
+    /// Effective disjoint PFN spans (clipped to the managed extent with
+    /// uncovered gaps assigned to domain 0), sorted by start.
+    spans: Vec<DomainSpan>,
     active: RoaringBitmap,
     /// Every frame the allocator manages — the bound each frame number
     /// is checked against; empty before `init_ranges`.
@@ -429,7 +451,7 @@ struct PoolState {
     /// at boot, before the first frame moves.
     high_first: bool,
     /// Aligned 2 MiB window indices `w = pfn >> 9` whose 512 frames are all in
-    /// `managed`.
+    /// `managed` and all belong to one memory domain.
     complete_windows: RoaringBitmap,
     /// Free 2 MiB blocks (frames in no 4 KiB pool; `residency[w].is_empty()`).
     blocks_free: RoaringBitmap,
@@ -450,8 +472,9 @@ struct PoolState {
 impl PoolState {
     fn empty() -> Self {
         Self {
-            clean: RoaringBitmap::new(),
-            dirty: RoaringBitmap::new(),
+            domains: Vec::new(),
+            topology: NumaTopology::default(),
+            spans: Vec::new(),
             active: RoaringBitmap::new(),
             managed: RoaringBitmap::new(),
             total_managed: 0,
@@ -466,6 +489,60 @@ impl PoolState {
             residency: Vec::new(),
             block_reserve: DEFAULT_BLOCK_RESERVE,
         }
+    }
+
+    fn pool_index(&self, domain: DomainId) -> Option<usize> {
+        self.domains.iter().position(|pool| pool.id == domain)
+    }
+
+    /// The domain owning `pfn` by the effective spans, or domain 0.
+    fn domain_of_pfn(&self, pfn: u32) -> DomainId {
+        let at = self.spans.partition_point(|span| span.range.start <= pfn);
+        if let Some(span) = at.checked_sub(1).and_then(|idx| self.spans.get(idx))
+            && span.range.contains(pfn)
+        {
+            return span.domain;
+        }
+        DEFAULT_DOMAIN
+    }
+
+    fn clean_len(&self) -> u64 {
+        self.domains.iter().map(|pool| pool.clean.len()).sum()
+    }
+
+    fn dirty_len(&self) -> u64 {
+        self.domains.iter().map(|pool| pool.dirty.len()).sum()
+    }
+
+    fn dirty_union(&self) -> RoaringBitmap {
+        let mut out = RoaringBitmap::new();
+        for pool in &self.domains {
+            if !pool.dirty.is_empty() {
+                out = out.union(&pool.dirty);
+            }
+        }
+        out
+    }
+
+    /// Pool indices in local-first preference order.
+    fn preference_indices(&self, local: DomainId) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::with_capacity(self.domains.len());
+        for id in self.topology.preference_order(local) {
+            if let Some(idx) = self.pool_index(id)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        for idx in 0..self.domains.len() {
+            if self.domains[idx].id == DEFAULT_DOMAIN && !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        if out.is_empty() {
+            out.extend(0..self.domains.len());
+        }
+        out
     }
 
     fn residency_for(&self, w: u32) -> Option<&SuperpageResidency> {
@@ -490,25 +567,33 @@ impl PoolState {
     }
 
     fn clean_equiv_frames(&self) -> usize {
-        self.clean.len() as usize + self.clean_blocks_count() * FRAMES_PER_BLOCK
+        self.clean_len() as usize + self.clean_blocks_count() * FRAMES_PER_BLOCK
     }
 
     /// `pinned`: how many frames hold a pin, as [`PinCounts::total`]
     /// reads it (the counts are not under this lock).
     fn free_equiv_frames(&self, pinned: usize) -> usize {
-        self.clean.len() as usize
-            + self.dirty.len().saturating_sub(pinned as u64) as usize
+        self.clean_len() as usize
+            + self.dirty_len().saturating_sub(pinned as u64) as usize
             + (self.blocks_free.len() as usize) * FRAMES_PER_BLOCK
     }
 
-    /// Graduate window `w` into `blocks_free` if it is complete, has empty
-    /// residency, and all 512 frames are in `clean` with none pinned.
+    /// Graduate window `w` into `blocks_free` if it is complete, belongs to
+    /// one domain, has empty residency, and all 512 frames are in that
+    /// domain's clean pool with none pinned.
     fn try_form_block(&mut self, pins: &PinCounts, w: u32) -> bool {
         if !self.complete_windows.contains(w)
             || self.blocks_free.contains(w)
             || self.blocks_active.contains(w)
-            || self.clean.len() < FRAMES_PER_BLOCK as u64
         {
+            return false;
+        }
+        let base = w << BLOCK_SHIFT;
+        let end = base + FRAMES_PER_BLOCK as u32;
+        let Some(pool_idx) = self.pool_index(self.domain_of_pfn(base)) else {
+            return false;
+        };
+        if self.domains[pool_idx].clean.len() < FRAMES_PER_BLOCK as u64 {
             return false;
         }
         let Some(line) = self.residency_for(w) else {
@@ -517,23 +602,21 @@ impl PoolState {
         if !line.is_empty() {
             return false;
         }
-        let base = w << BLOCK_SHIFT;
-        let end = base + FRAMES_PER_BLOCK as u32;
-        if !self.clean.contains(base)
-            || !self.clean.contains(end - 1)
+        if !self.domains[pool_idx].clean.contains(base)
+            || !self.domains[pool_idx].clean.contains(end - 1)
             || pins.holds(base)
             || pins.holds(end - 1)
         {
             return false;
         }
         for pfn in base + 1..end - 1 {
-            if !self.clean.contains(pfn) || pins.holds(pfn) {
+            if !self.domains[pool_idx].clean.contains(pfn) || pins.holds(pfn) {
                 return false;
             }
         }
         let mut window_run = RoaringBitmap::new();
         window_run.insert_run(base..end);
-        self.clean.andnot(&window_run);
+        self.domains[pool_idx].clean.andnot(&window_run);
         self.blocks_free.insert(w);
         true
     }
@@ -780,60 +863,68 @@ impl PageAlloc {
     }
 
     /// Take `frames` consecutive managed frames for one owner (the kernel
-    /// heap's next extent).  They come from the dirty pool, never from the
-    /// clean one: those are the ready zeroed frames every allocation draws
-    /// on.  If no dirty run fits and `frames <= FRAMES_PER_BLOCK`, one free
-    /// block is carved so heap growth never stalls while blocks are free.
-    /// The frames are marked active; the caller zeroes them.  `None` when no
-    /// such run is free.
+    /// heap's next extent).  They come from one domain's dirty pool, never
+    /// from the clean one: those are the ready zeroed frames every allocation
+    /// draws on.  Local domain first, then remote fallback.  If no dirty run
+    /// fits and `frames <= FRAMES_PER_BLOCK`, one domain-local free block is
+    /// carved so heap growth never stalls while blocks are free.  The frames
+    /// are marked active; the caller zeroes them.  `None` when no such run is
+    /// free.
     pub fn take_run(&self, frames: usize) -> Option<PhysAddr> {
         if frames == 0 {
             return None;
         }
+        let local = self.local_domain();
         let node = LockNode::new();
         let mut state = self.enter(&node);
-        // The first run clear of `active`; it is the answer unless it met
-        // a pinned frame (no free frame is one), when the set is built and
-        // the search is exact.
-        let first = state.dirty.find_run_excluding(frames, &RoaringBitmap::new(), &state.active);
-        let first = match first {
-            Some(first) if (first..first + frames as u32).any(|pfn| self.pins.holds(pfn)) => {
-                let pinned = self.pins.frames();
-                state.dirty.find_run_excluding(frames, &pinned, &state.active)
+        let order = state.preference_indices(local);
+        for idx in &order {
+            let first = {
+                let pool = &state.domains[*idx];
+                let first = pool.dirty.find_run_excluding(frames, &RoaringBitmap::new(), &state.active);
+                match first {
+                    Some(first) if (first..first + frames as u32).any(|pfn| self.pins.holds(pfn)) => {
+                        let pinned = self.pins.frames();
+                        pool.dirty.find_run_excluding(frames, &pinned, &state.active)
+                    }
+                    other => other,
+                }
+            };
+            if let Some(first) = first {
+                for pfn in first..first + frames as u32 {
+                    state.domains[*idx].dirty.remove(pfn);
+                }
+                for pfn in first..first + frames as u32 {
+                    state.active.insert(pfn);
+                    state.set_residency(pfn);
+                }
+                return Some(pfn_to_phys(first));
             }
-            other => other,
-        };
-        if let Some(first) = first {
-            for pfn in first..first + frames as u32 {
-                state.dirty.remove(pfn);
-                state.active.insert(pfn);
-                state.set_residency(pfn);
-            }
-            return Some(pfn_to_phys(first));
         }
         if frames <= FRAMES_PER_BLOCK {
             let high_first = state.high_first;
-            let w = if high_first {
-                state.blocks_free.pop_last()
-            } else {
-                pop_first(&mut state.blocks_free)
-            }?;
-            let was_dirty = state.blocks_dirty.remove(w);
-            let first = w << BLOCK_SHIFT;
-            let taken_end = first + frames as u32;
-            let block_end = first + FRAMES_PER_BLOCK as u32;
-            state.active.insert_run(first..taken_end);
-            for pfn in first..taken_end {
-                state.set_residency(pfn);
-            }
-            if taken_end < block_end {
-                if was_dirty {
-                    state.dirty.insert_run(taken_end..block_end);
-                } else {
-                    state.clean.insert_run(taken_end..block_end);
+            for idx in order {
+                let domain = state.domains[idx].id;
+                let Some(w) = take_free_block_in_domain(&mut state, domain, high_first) else {
+                    continue;
+                };
+                let was_dirty = state.blocks_dirty.remove(w);
+                let first = w << BLOCK_SHIFT;
+                let taken_end = first + frames as u32;
+                let block_end = first + FRAMES_PER_BLOCK as u32;
+                state.active.insert_run(first..taken_end);
+                for pfn in first..taken_end {
+                    state.set_residency(pfn);
                 }
+                if taken_end < block_end {
+                    if was_dirty {
+                        state.domains[idx].dirty.insert_run(taken_end..block_end);
+                    } else {
+                        state.domains[idx].clean.insert_run(taken_end..block_end);
+                    }
+                }
+                return Some(pfn_to_phys(first));
             }
-            return Some(pfn_to_phys(first));
         }
         None
     }
@@ -841,19 +932,39 @@ impl PageAlloc {
     /// Seed the managed frames from `available_mem` minus `used_ranges`,
     /// optionally capped to `max_frames`.
     ///
-    /// Every managed frame starts in `dirty` (fresh RAM contents are
-    /// undefined until zeroed).  The boot path calls
+    /// Every managed frame starts in its domain's `dirty` pool (fresh RAM
+    /// contents are undefined until zeroed).  The boot path calls
     /// [`Self::refill_clean_pool`] with its real `zero_frame` once the
     /// allocator is installed; `alloc_clean` also refills on demand.
+    /// Without a topology every managed frame belongs to domain 0 and the
+    /// pool order is unchanged.
     pub fn init_ranges(
         &self,
         available_mem: PhysRange,
         used_ranges: impl Iterator<Item = PhysRange>,
         max_frames: Option<usize>,
     ) -> Result<(), PageAllocError> {
+        self.init_ranges_with_topology(
+            available_mem,
+            used_ranges,
+            max_frames,
+            &NumaTopology::default(),
+        )
+    }
+
+    /// Seed the managed frames and domain-aware clean/dirty pools from
+    /// `available_mem` minus `used_ranges`, optionally capped to `max_frames`,
+    /// using firmware-derived `topology` for PFN-to-domain ownership.
+    pub fn init_ranges_with_topology(
+        &self,
+        available_mem: PhysRange,
+        used_ranges: impl Iterator<Item = PhysRange>,
+        max_frames: Option<usize>,
+        topology: &NumaTopology,
+    ) -> Result<(), PageAllocError> {
         let start = available_mem.start().addr();
         let end = available_mem.end().addr();
-        if start % FRAME_SIZE as u64 != 0 || end % FRAME_SIZE as u64 != 0 {
+        if !start.is_multiple_of(FRAME_SIZE as u64) || !end.is_multiple_of(FRAME_SIZE as u64) {
             return Err(PageAllocError::MisalignedAddr);
         }
         let first = phys_to_pfn(PhysAddr::new(start))?;
@@ -907,12 +1018,11 @@ impl PageAlloc {
         } as usize;
 
         // Every managed frame starts dirty, and the managed set IS the
-        // dirty pool's.  Uncapped, that is the whole set (one clone,
-        // whatever the machine's size); capped, the first `total` frames,
-        // lowest first — the frames past a cap are not managed at all,
-        // on any path.
-        let (managed, dirty, stretches) = if total as u64 == managed.len() {
-            (managed.clone(), managed, stretches)
+        // dirty pool's union.  Uncapped, that is the whole set; capped, the
+        // first `total` frames, lowest first — frames past a cap are not
+        // managed at all, on any path.
+        let (managed, stretches) = if total as u64 == managed.len() {
+            (managed, stretches)
         } else {
             // The first `total` managed frames are the managed frames
             // below the frame the count reaches: the walk stops at the
@@ -946,17 +1056,97 @@ impl PageAlloc {
                 kept.insert_run(at..cut);
                 kept_stretches.push((at, cut));
             }
-            (kept.clone(), kept, kept_stretches)
+            (kept, kept_stretches)
         };
 
-        // Complete 2 MiB windows fully inside managed RAM, plus one 64-byte
-        // SuperpageResidency per window (allocated once outside PAGE_ALLOC).
+        // Effective domain spans clipped to the managed extent; uncovered
+        // gaps fall back to domain 0.
+        let mut spans: Vec<DomainSpan> = Vec::new();
+        if let (Some(&(managed_lo, _)), Some(&(_, managed_hi))) = (stretches.first(), stretches.last()) {
+            let raw = topology.domain_spans();
+            let mut cursor = managed_lo;
+            for span in raw {
+                if span.range.end <= managed_lo || span.range.start >= managed_hi {
+                    continue;
+                }
+                let span_start = span.range.start.max(managed_lo);
+                let span_end = span.range.end.min(managed_hi);
+                if span_start >= span_end {
+                    continue;
+                }
+                if cursor < span_start {
+                    push_span(&mut spans, DomainSpan {
+                        range: PfnRange { start: cursor, end: span_start },
+                        domain: DEFAULT_DOMAIN,
+                    });
+                }
+                if cursor < span_end {
+                    let start = cursor.max(span_start);
+                    push_span(&mut spans, DomainSpan {
+                        range: PfnRange { start, end: span_end },
+                        domain: span.domain,
+                    });
+                    cursor = span_end;
+                }
+            }
+            if cursor < managed_hi {
+                push_span(&mut spans, DomainSpan {
+                    range: PfnRange { start: cursor, end: managed_hi },
+                    domain: DEFAULT_DOMAIN,
+                });
+            }
+        }
+
+        // Domain pools in topology discovery order, plus domain 0 for the
+        // fallback.  Each managed stretch is split across the effective spans.
+        let mut domain_ids: Vec<DomainId> = Vec::new();
+        for domain in &topology.domains {
+            if !domain_ids.contains(&domain.id) {
+                domain_ids.push(domain.id);
+            }
+        }
+        for span in &spans {
+            if !domain_ids.contains(&span.domain) {
+                domain_ids.push(span.domain);
+            }
+        }
+        if !domain_ids.contains(&DEFAULT_DOMAIN) {
+            domain_ids.push(DEFAULT_DOMAIN);
+        }
+        let mut pools: Vec<DomainPool> = domain_ids
+            .into_iter()
+            .map(|id| DomainPool { id, clean: RoaringBitmap::new(), dirty: RoaringBitmap::new() })
+            .collect();
+        for &(seg_start, seg_end) in &stretches {
+            for span in &spans {
+                if span.range.end <= seg_start {
+                    continue;
+                }
+                if span.range.start >= seg_end {
+                    break;
+                }
+                let lo = seg_start.max(span.range.start);
+                let hi = seg_end.min(span.range.end);
+                if lo < hi
+                    && let Some(pool) = pools.iter_mut().find(|pool| pool.id == span.domain)
+                {
+                    pool.dirty.insert_run(lo..hi);
+                }
+            }
+        }
+
+        // Complete 2 MiB windows fully inside managed RAM AND wholly owned by
+        // one domain, plus one 64-byte SuperpageResidency per window.
         let mut complete_windows = RoaringBitmap::new();
         for &(seg_start, seg_end) in &stretches {
             let w_first = seg_start.div_ceil(FRAMES_PER_BLOCK as u32);
             let w_end = seg_end >> BLOCK_SHIFT;
-            if w_first < w_end {
-                complete_windows.insert_run(w_first..w_end);
+            for w in w_first..w_end {
+                let base = w << BLOCK_SHIFT;
+                let end = base + FRAMES_PER_BLOCK as u32;
+                if range_in_one_domain(&spans, base, end) {
+                    complete_windows.insert(w);
+                }
             }
         }
         let (window_base, residency) =
@@ -974,8 +1164,9 @@ impl PageAlloc {
 
         let node = LockNode::new();
         let mut state = self.enter(&node);
-        state.clean = RoaringBitmap::new();
-        state.dirty = dirty;
+        state.domains = pools;
+        state.topology = topology.clone();
+        state.spans = spans;
         state.active = RoaringBitmap::new();
         state.managed = managed;
         // The pin counts follow the new map: the index covers its chunks.
@@ -1008,6 +1199,44 @@ impl PageAlloc {
     pub fn high_first(&self) -> bool {
         let node = LockNode::new();
         self.enter(&node).high_first
+    }
+
+    /// The calling CPU's local domain from the installed topology (domain 0
+    /// fallback when no topology or CPU index is unmapped).
+    fn local_domain(&self) -> DomainId {
+        let node = LockNode::new();
+        let state = self.enter(&node);
+        state.topology.domain_of_cpu(current_cpu_id())
+    }
+
+    /// The local domain for `cpu` from the installed topology, falling back
+    /// to domain 0.
+    pub fn domain_of_cpu(&self, cpu: usize) -> DomainId {
+        let node = LockNode::new();
+        self.enter(&node).topology.domain_of_cpu(cpu)
+    }
+
+    /// The domain owning `pfn` from the installed topology/PFN map, falling
+    /// back to domain 0.
+    pub fn domain_of_pfn(&self, pfn: u32) -> DomainId {
+        let node = LockNode::new();
+        self.enter(&node).domain_of_pfn(pfn)
+    }
+
+    /// The consumer-domain placement hint for `cpu`; `None` on a
+    /// single-domain/fallback topology.
+    pub fn domain_hint_for_cpu(&self, cpu: usize) -> DomainHint {
+        let node = LockNode::new();
+        self.enter(&node).topology.consumer_hint(cpu)
+    }
+
+    /// Clean and dirty 4 KiB pool cardinalities for one domain, if that
+    /// domain has a pool.
+    pub fn domain_pool_lens(&self, domain: DomainId) -> Option<(u64, u64)> {
+        let node = LockNode::new();
+        let state = self.enter(&node);
+        let idx = state.pool_index(domain)?;
+        Some((state.domains[idx].clean.len(), state.domains[idx].dirty.len()))
     }
 
     /// The number of managed frames.
@@ -1089,8 +1318,8 @@ impl PageAlloc {
         let node = LockNode::new();
         let state = self.enter(&node);
         (
-            state.clean.len(),
-            state.dirty.len(),
+            state.clean_len(),
+            state.dirty_len(),
             state.active.len() + state.blocks_active.len() * FRAMES_PER_BLOCK as u64,
             self.pins.total() as u64,
         )
@@ -1102,7 +1331,7 @@ impl PageAlloc {
         let node = LockNode::new();
         let state = self.enter(&node);
         let pinned = self.pins.frames();
-        state.dirty.difference(&pinned.union(&state.active))
+        state.dirty_union().difference(&pinned.union(&state.active))
     }
 
     /// Add a holder of `pfn`. Only the first pin path may take `PAGE_ALLOC`
@@ -1170,9 +1399,9 @@ impl PageAlloc {
         self.pins.holds(pfn)
     }
 
-    /// Return a frame to the dirty pool.  Double-free, a pinned frame, a frame
-    /// inside an undemoted 2 MiB block, and an out-of-range frame are rejected
-    /// cleanly.
+    /// Return a frame to its origin (home) domain's dirty pool.  Double-free,
+    /// a pinned frame, a frame inside an undemoted 2 MiB block, and an
+    /// out-of-range frame are rejected cleanly.
     pub fn free_frame(&self, pa: PhysAddr) -> Result<(), PageAllocError> {
         let pfn = phys_to_pfn(pa)?;
         let node = LockNode::new();
@@ -1187,19 +1416,36 @@ impl PageAlloc {
             return Err(PageAllocError::NotAllocated);
         }
         state.clear_residency(pfn);
-        state.dirty.insert(pfn);
+        let domain = state.domain_of_pfn(pfn);
+        if let Some(idx) = state.pool_index(domain) {
+            state.domains[idx].dirty.insert(pfn);
+        }
         Ok(())
     }
 
     /// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).
     ///
-    /// Pops from `blocks_free` first (lowest first, or highest under
-    /// `palloc_high_first`); if `blocks_free` is empty, claims an unallocated,
-    /// unpinned complete window from `clean ∪ dirty`.  Any dirty frames are
-    /// zeroed via `zero_frame` *outside* `PAGE_ALLOC`.  Returns `OutOfSpace`
-    /// without invoking 4 KiB eviction so the caller can decide whether to
-    /// fall back to 4 KiB or page out another whole block (D-06).
+    /// Pops from `blocks_free` first (local domain first, then remote;
+    /// lowest first, or highest under `palloc_high_first`); if `blocks_free`
+    /// is empty, claims an unallocated, unpinned, single-domain complete
+    /// window from its domain's `clean ∪ dirty`.  Any dirty frames are zeroed
+    /// via `zero_frame` *outside* `PAGE_ALLOC`.  Returns `OutOfSpace` without
+    /// invoking 4 KiB eviction so the caller can decide whether to fall back
+    /// to 4 KiB or page out another whole block (D-06).
     pub fn alloc_block<Z>(&self, zero_frame: Z) -> Result<PhysAddr, PageAllocError>
+    where
+        Z: Fn(PhysAddr),
+    {
+        let local = self.local_domain();
+        self.alloc_block_in_domain(local, zero_frame)
+    }
+
+    /// Domain-hinted variant of [`Self::alloc_block`].
+    pub fn alloc_block_in_domain<Z>(
+        &self,
+        local: DomainId,
+        zero_frame: Z,
+    ) -> Result<PhysAddr, PageAllocError>
     where
         Z: Fn(PhysAddr),
     {
@@ -1213,11 +1459,15 @@ impl PageAlloc {
             let node = LockNode::new();
             let mut state = self.enter(&node);
             let high_first = state.high_first;
-            let popped = if high_first {
-                state.blocks_free.pop_last()
-            } else {
-                pop_first(&mut state.blocks_free)
-            };
+            let order = state.preference_indices(local);
+            let mut popped = None;
+            for &idx in &order {
+                let domain = state.domains[idx].id;
+                if let Some(w) = take_free_block_in_domain(&mut state, domain, high_first) {
+                    popped = Some(w);
+                    break;
+                }
+            }
             if let Some(w) = popped {
                 let was_dirty = state.blocks_dirty.remove(w);
                 state.blocks_active.insert(w);
@@ -1227,51 +1477,54 @@ impl PageAlloc {
                 let base = w << BLOCK_SHIFT;
                 Some(if was_dirty { Claim::AllDirty(base) } else { Claim::Clean(base) })
             } else {
-                let mut candidates = state.complete_windows.difference(&state.blocks_active);
+                let mut candidates: Vec<u32> = state.complete_windows.iter().collect();
+                if high_first {
+                    candidates.reverse();
+                }
                 let mut found = None;
-                loop {
-                    let next_w = if high_first {
-                        candidates.pop_last()
-                    } else {
-                        pop_first(&mut candidates)
-                    };
-                    let Some(w) = next_w else { break };
-                    if state.blocks_free.contains(w) {
-                        continue;
-                    }
-                    if !state.residency_for(w).is_some_and(SuperpageResidency::is_empty) {
-                        continue;
-                    }
-                    let base = w << BLOCK_SHIFT;
-                    let end = base + FRAMES_PER_BLOCK as u32;
-                    let mut dirty_mask = [0u64; superpage::WORDS];
-                    let mut all_free = true;
-                    for sub in 0..FRAMES_PER_BLOCK {
-                        let pfn = base + sub as u32;
-                        if self.pins.holds(pfn) {
-                            all_free = false;
-                            break;
+                'domains: for &idx in &order {
+                    let domain = state.domains[idx].id;
+                    for &w in &candidates {
+                        if state.domain_of_pfn(w << BLOCK_SHIFT) != domain {
+                            continue;
                         }
-                        if state.dirty.contains(pfn) {
-                            dirty_mask[sub / 64] |= 1u64 << (sub % 64);
-                        } else if !state.clean.contains(pfn) {
-                            all_free = false;
-                            break;
+                        if state.blocks_free.contains(w) || state.blocks_active.contains(w) {
+                            continue;
                         }
+                        if !state.residency_for(w).is_some_and(SuperpageResidency::is_empty) {
+                            continue;
+                        }
+                        let base = w << BLOCK_SHIFT;
+                        let end = base + FRAMES_PER_BLOCK as u32;
+                        let mut dirty_mask = [0u64; superpage::WORDS];
+                        let mut all_free = true;
+                        for sub in 0..FRAMES_PER_BLOCK {
+                            let pfn = base + sub as u32;
+                            if self.pins.holds(pfn) {
+                                all_free = false;
+                                break;
+                            }
+                            if state.domains[idx].dirty.contains(pfn) {
+                                dirty_mask[sub / 64] |= 1u64 << (sub % 64);
+                            } else if !state.domains[idx].clean.contains(pfn) {
+                                all_free = false;
+                                break;
+                            }
+                        }
+                        if !all_free {
+                            continue;
+                        }
+                        let mut window_run = RoaringBitmap::new();
+                        window_run.insert_run(base..end);
+                        state.domains[idx].clean.andnot(&window_run);
+                        state.domains[idx].dirty.andnot(&window_run);
+                        state.blocks_active.insert(w);
+                        if let Some(line) = state.residency_for(w) {
+                            line.set_all();
+                        }
+                        found = Some(Claim::PartialDirty(base, dirty_mask));
+                        break 'domains;
                     }
-                    if !all_free {
-                        continue;
-                    }
-                    let mut window_run = RoaringBitmap::new();
-                    window_run.insert_run(base..end);
-                    state.clean.andnot(&window_run);
-                    state.dirty.andnot(&window_run);
-                    state.blocks_active.insert(w);
-                    if let Some(line) = state.residency_for(w) {
-                        line.set_all();
-                    }
-                    found = Some(Claim::PartialDirty(base, dirty_mask));
-                    break;
                 }
                 found
             }
@@ -1376,23 +1629,40 @@ impl PageAlloc {
             let mut state = self.enter(&node);
             let high_first = state.high_first;
             let mut batch = Vec::new();
-            // The same order the pools hand frames out in: the lowest
-            // frames of the dirty pool, or its highest when `high_first`,
-            // taken straight off the pool.  A frame that is pinned or
-            // active — no free frame is, but the pools are not disjoint by
-            // type — is set aside and put back before the lock goes.
-            let mut aside = Vec::new();
-            while batch.len() < max_frames {
-                let next = if high_first { state.dirty.pop_last() } else { pop_first(&mut state.dirty) };
-                let Some(pfn) = next else { break };
-                if self.pins.holds(pfn) || state.active.contains(pfn) {
-                    aside.push(pfn);
-                } else {
-                    batch.push(pfn);
+            // Drain dirty frames round-robin across domains in the same
+            // per-domain order the pools hand out (lowest first, or highest
+            // when `high_first`).  A pinned or active frame — no free frame
+            // is, but the pools are not disjoint by type — is set aside and
+            // put back before the lock goes.
+            let mut aside: Vec<(usize, u32)> = Vec::new();
+            let count = state.domains.len();
+            let mut next = 0usize;
+            while count > 0 && batch.len() < max_frames {
+                let mut progressed = false;
+                for _ in 0..count {
+                    if batch.len() >= max_frames {
+                        break;
+                    }
+                    let idx = next;
+                    next = (next + 1) % count;
+                    loop {
+                        let popped = pop_end(&mut state.domains[idx].dirty, high_first);
+                        let Some(pfn) = popped else { break };
+                        if self.pins.holds(pfn) || state.active.contains(pfn) {
+                            aside.push((idx, pfn));
+                        } else {
+                            batch.push(pfn);
+                            progressed = true;
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
                 }
             }
-            for pfn in aside.drain(..) {
-                state.dirty.insert(pfn);
+            for (idx, pfn) in aside {
+                state.domains[idx].dirty.insert(pfn);
             }
             batch
         };
@@ -1404,15 +1674,20 @@ impl PageAlloc {
             let node = LockNode::new();
             let mut state = self.enter(&node);
             for pfn in &batch {
-                state.clean.insert(*pfn);
-            }
-            let mut last_w = u32::MAX;
-            for pfn in &batch {
-                let w = *pfn >> BLOCK_SHIFT;
-                if w != last_w {
-                    last_w = w;
-                    state.try_form_block(&self.pins, w);
+                let domain = state.domain_of_pfn(*pfn);
+                if let Some(idx) = state.pool_index(domain) {
+                    state.domains[idx].clean.insert(*pfn);
                 }
+            }
+            let mut windows: Vec<u32> = batch
+                .iter()
+                .map(|pfn| *pfn >> BLOCK_SHIFT)
+                .filter(|w| state.complete_windows.contains(*w))
+                .collect();
+            windows.sort_unstable();
+            windows.dedup();
+            for w in windows {
+                state.try_form_block(&self.pins, w);
             }
             moved += batch.len();
         }
@@ -1466,7 +1741,8 @@ impl PageAlloc {
         self.refill_clean_batch(want, zero_frame)
     }
 
-    /// Allocate one zeroed frame.
+    /// Allocate one zeroed frame, local-first to the calling CPU's domain
+    /// (the single-domain topology keeps the original domain-0 path).
     ///
     /// `zero_frame` zeroes a dirty frame (called outside `PAGE_ALLOC`);
     /// `evict_fn(target)` runs the arch evictor and returns how many frames
@@ -1476,11 +1752,36 @@ impl PageAlloc {
     /// before invoking `evict_fn`, which may acquire `PAGE_CACHE` (Rank 20)
     /// and `PROC_TABLE` (Rank 50) and re-enter `PAGE_ALLOC` (Rank 70) to
     /// return frames.
-    pub fn alloc_clean<Z, E>(&self, zero_frame: Z, mut evict_fn: E) -> Result<PhysAddr, PageAllocError>
+    pub fn alloc_clean<Z, E>(&self, zero_frame: Z, evict_fn: E) -> Result<PhysAddr, PageAllocError>
     where
         Z: Fn(PhysAddr),
         E: FnMut(usize) -> usize,
     {
+        let local = self.local_domain();
+        self.alloc_clean_in_domain(local, zero_frame, evict_fn)
+    }
+
+    /// Allocate one zeroed frame with an explicit local domain hint.
+    ///
+    /// Tries the local domain's clean then dirty pool first, then remote
+    /// domains in topology preference order (SLIT order when known), always
+    /// falling back remotely before eviction or OOM.  Active/managed/pin
+    /// accounting stays global.
+    pub fn alloc_clean_in_domain<Z, E>(
+        &self,
+        local: DomainId,
+        zero_frame: Z,
+        mut evict_fn: E,
+    ) -> Result<PhysAddr, PageAllocError>
+    where
+        Z: Fn(PhysAddr),
+        E: FnMut(usize) -> usize,
+    {
+        let order: Vec<usize> = {
+            let node = LockNode::new();
+            let state = self.enter(&node);
+            state.preference_indices(local)
+        };
         for attempt in 0..=MAX_EVICT_ATTEMPTS {
             let need = {
                 let node = LockNode::new();
@@ -1496,80 +1797,94 @@ impl PageAlloc {
                 self.refill_clean_batch(need, &zero_frame);
             }
 
-            // Fast path: hand out a ready clean 4 KiB frame.
-            {
-                let node = LockNode::new();
-                let mut state = self.enter(&node);
-                let popped = if state.high_first { state.clean.pop_last() } else { pop_first(&mut state.clean) };
+            for &idx in &order {
+                // Fast path: a ready clean 4 KiB frame in this domain.
+                let popped = {
+                    let node = LockNode::new();
+                    let mut state = self.enter(&node);
+                    let high_first = state.high_first;
+                    let popped = pop_end(&mut state.domains[idx].clean, high_first);
+                    if let Some(pfn) = popped {
+                        state.active.insert(pfn);
+                        state.set_residency(pfn);
+                    }
+                    popped
+                };
                 if let Some(pfn) = popped {
-                    state.active.insert(pfn);
-                    state.set_residency(pfn);
                     return Ok(pfn_to_phys(pfn));
                 }
-            }
 
-            // `clean` is empty (e.g., clean_equiv is held in `blocks_free`):
-            // pull a sub-block batch from `dirty` before ever carving a block.
-            // The frames come straight off `dirty`, lowest (or highest) first;
-            // one that is pinned or active — no free frame is, but the pools
-            // are not disjoint by type — is set aside and put back before the
-            // lock goes. This avoids materializing a machine-wide bitmap
-            // difference for each small refill.
-            let dirty_batch: Vec<u32> = {
-                let node = LockNode::new();
-                let mut state = self.enter(&node);
-                let high_first = state.high_first;
-                let mut batch = Vec::new();
-                let mut aside = Vec::new();
-                while batch.len() < SUB_BLOCK_REFILL_BATCH {
-                    let popped = if high_first { state.dirty.pop_last() } else { pop_first(&mut state.dirty) };
-                    let Some(pfn) = popped else { break };
-                    if self.pins.holds(pfn) || state.active.contains(pfn) {
-                        aside.push(pfn);
-                    } else {
-                        batch.push(pfn);
+                // This domain's clean pool is empty (e.g. clean_equiv is held
+                // in `blocks_free`): pull a sub-block batch from its dirty
+                // pool before moving to a remote domain.  The frames come
+                // straight off that domain's `dirty`, lowest (or highest)
+                // first; a pinned or active frame is set aside and put back
+                // before the lock goes.
+                let dirty_batch: Vec<u32> = {
+                    let node = LockNode::new();
+                    let mut state = self.enter(&node);
+                    let high_first = state.high_first;
+                    let mut batch = Vec::new();
+                    let mut aside = Vec::new();
+                    while batch.len() < SUB_BLOCK_REFILL_BATCH {
+                        let popped = pop_end(&mut state.domains[idx].dirty, high_first);
+                        let Some(pfn) = popped else { break };
+                        if self.pins.holds(pfn) || state.active.contains(pfn) {
+                            aside.push(pfn);
+                        } else {
+                            batch.push(pfn);
+                        }
                     }
-                }
-                for pfn in aside.drain(..) {
-                    state.dirty.insert(pfn);
-                }
-                batch
-            };
-            if !dirty_batch.is_empty() {
-                for pfn in &dirty_batch {
-                    zero_frame(pfn_to_phys(*pfn));
-                }
-                let first = dirty_batch[0];
-                let node = LockNode::new();
-                let mut state = self.enter(&node);
-                state.active.insert(first);
-                state.set_residency(first);
-                for &pfn in &dirty_batch[1..] {
-                    state.clean.insert(pfn);
-                }
-                let mut last_w = u32::MAX;
-                for &pfn in &dirty_batch[1..] {
-                    let w = pfn >> BLOCK_SHIFT;
-                    if w != last_w {
-                        last_w = w;
+                    for pfn in aside {
+                        state.domains[idx].dirty.insert(pfn);
+                    }
+                    batch
+                };
+                if !dirty_batch.is_empty() {
+                    for pfn in &dirty_batch {
+                        zero_frame(pfn_to_phys(*pfn));
+                    }
+                    let first = dirty_batch[0];
+                    let node = LockNode::new();
+                    let mut state = self.enter(&node);
+                    state.active.insert(first);
+                    state.set_residency(first);
+                    let domain = state.domains[idx].id;
+                    for &pfn in &dirty_batch[1..] {
+                        let pfn_domain = state.domain_of_pfn(pfn);
+                        let pool = if pfn_domain == domain {
+                            idx
+                        } else {
+                            state.pool_index(pfn_domain).unwrap_or(idx)
+                        };
+                        state.domains[pool].clean.insert(pfn);
+                    }
+                    let mut windows: Vec<u32> = Vec::new();
+                    for &pfn in &dirty_batch[1..] {
+                        let w = pfn >> BLOCK_SHIFT;
+                        if state.complete_windows.contains(w) && !windows.contains(&w) {
+                            windows.push(w);
+                        }
+                    }
+                    for w in windows {
                         state.try_form_block(&self.pins, w);
                     }
+                    return Ok(pfn_to_phys(first));
                 }
-                return Ok(pfn_to_phys(first));
             }
 
-            // Both 4 KiB pools are empty: carve one 2 MiB block into 512 clean
-            // frames (1 returned active, 511 left in `clean`).
+            // Both 4 KiB pools are empty in every domain: carve one 2 MiB
+            // block (local domain first) into 512 clean frames.
             let carved = {
                 let node = LockNode::new();
                 let mut state = self.enter(&node);
                 let high_first = state.high_first;
-                let popped = if high_first {
-                    state.blocks_free.pop_last()
-                } else {
-                    pop_first(&mut state.blocks_free)
-                };
-                if let Some(w) = popped {
+                let mut result = None;
+                for &idx in &order {
+                    let domain = state.domains[idx].id;
+                    let Some(w) = take_free_block_in_domain(&mut state, domain, high_first) else {
+                        continue;
+                    };
                     let was_dirty = state.blocks_dirty.remove(w);
                     let base = w << BLOCK_SHIFT;
                     let chosen = if high_first { base + FRAMES_PER_BLOCK as u32 - 1 } else { base };
@@ -1579,7 +1894,9 @@ impl PageAlloc {
                         base + 1..base + FRAMES_PER_BLOCK as u32
                     };
                     if !was_dirty {
-                        state.clean.insert_run(rest);
+                        let domain = state.domain_of_pfn(base);
+                        let pool = state.pool_index(domain).unwrap_or(idx);
+                        state.domains[pool].clean.insert_run(rest);
                         state.active.insert(chosen);
                         state.set_residency(chosen);
                         return Ok(pfn_to_phys(chosen));
@@ -1587,12 +1904,12 @@ impl PageAlloc {
                     if let Some(line) = state.residency_for(w) {
                         line.set_all();
                     }
-                    Some((w, base, chosen, rest))
-                } else {
-                    None
+                    result = Some((domain, w, base, chosen, rest));
+                    break;
                 }
+                result
             };
-            if let Some((w, base, chosen, rest)) = carved {
+            if let Some((domain, w, base, chosen, rest)) = carved {
                 for sub in 0..FRAMES_PER_BLOCK as u32 {
                     zero_frame(pfn_to_phys(base + sub));
                 }
@@ -1601,7 +1918,8 @@ impl PageAlloc {
                 if let Some(line) = state.residency_for(w) {
                     line.reset();
                 }
-                state.clean.insert_run(rest);
+                let pool = state.pool_index(domain).unwrap_or(0);
+                state.domains[pool].clean.insert_run(rest);
                 state.active.insert(chosen);
                 state.set_residency(chosen);
                 return Ok(pfn_to_phys(chosen));
@@ -1646,6 +1964,55 @@ impl PageAlloc {
         let state = self.enter(&node);
         state.target_clean.saturating_sub(state.free_equiv_frames(self.pins.total()))
     }
+}
+
+/// Pop from the low or high end of a pool according to the hand-out order.
+fn pop_end(bitmap: &mut RoaringBitmap, high_first: bool) -> Option<u32> {
+    if high_first { bitmap.pop_last() } else { pop_first(bitmap) }
+}
+
+/// Remove and return a free block window owned by `domain`, respecting the
+/// hand-out order.  Blocks are always single-domain complete windows.
+fn take_free_block_in_domain(state: &mut PoolState, domain: DomainId, high_first: bool) -> Option<u32> {
+    let mut chosen = None;
+    for w in state.blocks_free.iter() {
+        if state.domain_of_pfn(w << BLOCK_SHIFT) != domain {
+            continue;
+        }
+        chosen = Some(w);
+        if !high_first {
+            break;
+        }
+    }
+    if let Some(w) = chosen {
+        state.blocks_free.remove(w);
+    }
+    chosen
+}
+
+/// Append a domain span to an ascending list, merging adjacent spans of the
+/// same domain.
+fn push_span(spans: &mut Vec<DomainSpan>, span: DomainSpan) {
+    if span.range.start >= span.range.end {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.domain == span.domain
+        && last.range.end >= span.range.start
+    {
+        last.range.end = last.range.end.max(span.range.end);
+        return;
+    }
+    spans.push(span);
+}
+
+/// True when `[base, end)` lies wholly inside one domain span.
+fn range_in_one_domain(spans: &[DomainSpan], base: u32, end: u32) -> bool {
+    let at = spans.partition_point(|span| span.range.start <= base);
+    let Some(span) = at.checked_sub(1).and_then(|idx| spans.get(idx)) else {
+        return false;
+    };
+    span.range.contains(base) && span.range.end >= end
 }
 
 /// Remove and return the smallest member of `bitmap`.

@@ -452,7 +452,11 @@ fn page_in_bulkpage(
     page_va: usize,
     kind: SegKind,
 ) -> Result<(), &'static str> {
-    let allocated = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
+    // Consumer-domain hint for this fault.  Out-of-place materialization
+    // keeps this fault-allocated frame (local-first, remote fallback); an
+    // in-place pager ignores dst_pfn and retains its staging frame placement.
+    let hint = crate::pagealloc::fault_domain_hint();
+    let allocated = crate::swap_arch::alloc_phys_page_for_fault_in_domain(proc, page_va, hint)?;
     let dst_pfn = (allocated / PAGE_SIZE_4K as u64) as u32;
     let plain_pfn = match pager.resolve(fault_va, dst_pfn) {
         Ok(port::pager_bridge::FaultResolution::Materialized { plain_pfn })

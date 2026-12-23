@@ -16,6 +16,7 @@ use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use crate::param::KZERO;
 use port::pagealloc::PageAllocError;
+use port::numa::{DomainHint, DomainId};
 use port::palloc::{self as palloc, FRAME_SIZE, PageAlloc};
 use crate::maplog::ArchFrames;
 use port::pagecache::PageCache;
@@ -99,8 +100,17 @@ pub fn init_page_allocator(
 
     let max_frames = max_frames_from_dtb(dt);
     let block_reserve = block_reserve_from_dtb(dt);
+    let topology = crate::smp::discover_numa(dt);
     let alloc = alloc::boxed::Box::new(PageAlloc::new());
-    alloc.init_ranges(available_mem, bank_holes.into_iter().chain(used_ranges), max_frames)?;
+    match topology {
+        Some(topology) => alloc.init_ranges_with_topology(
+            available_mem,
+            bank_holes.into_iter().chain(used_ranges),
+            max_frames,
+            &topology,
+        )?,
+        None => alloc.init_ranges(available_mem, bank_holes.into_iter().chain(used_ranges), max_frames)?,
+    }
     if let Some(blocks) = block_reserve {
         alloc.set_block_reserve(blocks);
     }
@@ -186,12 +196,41 @@ pub fn free_4k_frames() -> usize {
     (clean + dirty) as usize
 }
 
-/// Try to allocate a zeroed physical page.  Reclaims re-readable pages (and
-/// under swap pressure, anonymous pages) instead of panicking.
+/// The consumer-domain placement hint for a fault on the calling CPU.
+/// `None` (single-domain/default) keeps the original allocator path.
+pub(crate) fn fault_domain_hint() -> DomainHint {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return DomainHint::NONE;
+    }
+    page_alloc().domain_hint_for_cpu(port::smp::current_cpu_id())
+}
+
+/// Try to allocate a zeroed physical page, local-first to the calling CPU's
+/// domain with remote fallback.  Reclaims re-readable pages (and under swap
+/// pressure, anonymous pages) instead of panicking.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     if crate::vm::holding_kernel_vm() {
         return allocate_physpage_no_evict();
     }
+    let local = page_alloc().domain_of_cpu(port::smp::current_cpu_id());
+    allocate_physpage_local(local)
+}
+
+/// Allocate one zeroed physical page with an explicit consumer-domain hint.
+/// A missing hint resolves to the calling CPU's topology domain; a local
+/// shortage falls back to remote domains before eviction or OOM.
+pub(crate) fn allocate_physpage_in_domain(hint: DomainHint) -> Result<PhysAddr, PageAllocError> {
+    if crate::vm::holding_kernel_vm() {
+        return allocate_physpage_no_evict();
+    }
+    let local = hint
+        .domain()
+        .unwrap_or_else(|| page_alloc().domain_of_cpu(port::smp::current_cpu_id()));
+    allocate_physpage_local(local)
+}
+
+fn allocate_physpage_local(local: DomainId) -> Result<PhysAddr, PageAllocError> {
     // Sample the pool once for both the reserve check and the pager wake. If
     // this allocation crosses the target, the periodic check catches the new
     // deficit.
@@ -199,7 +238,11 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     if below_target && free_4k_frames() <= SWAP_RESERVE_FRAMES {
         let _ = crate::swap_arch::evict_for_swap_reserve(32);
     }
-    let res = page_alloc().alloc_clean(zero_frame, crate::swap_arch::evict_re_readable_then_anon);
+    let res = page_alloc().alloc_clean_in_domain(
+        local,
+        zero_frame,
+        crate::swap_arch::evict_re_readable_then_anon,
+    );
     if below_target {
         port::pageout::wake_pager();
     }
