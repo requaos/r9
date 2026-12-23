@@ -252,6 +252,48 @@ mac\_tag is the first 16 bytes of Keyed\_BLAKE3(volume\_secret, "r9 stateless ca
 | **136** | **Treclaim** | **137** | **Rreclaim** | Control | Post-failover StatefulHandle recovery |
 | **138** | **Trekey** | **139** | **Rrekey** | Control | Coordinated multi-lane key generation cutover (Tag \= NOTAG) |
 
+#### **6.1.1 Version Tails and Feature-Mask Registry (P0)**
+
+**Locked optional tails, current in P0.** Tversion and Rversion retain their existing fields and accept optional little-endian tails after version\[string\]:
+
+```text
+Tversion: msize[4] version[string] [feature_mask_le[4]]
+Rversion: msize[4] version[string] [server_epoch_le[2] [feature_mask_le[4]]]
+```
+
+The accepted trailing lengths after version\[string\] are:
+
+| Message | Legacy / epoch-only | Feature-aware |
+|---|---:|---:|
+| Tversion | 0 | 4 (feature\_mask\_le\[4\]) |
+| Rversion | 0 or 2 (server\_epoch\_le\[2\]) | 6 (server\_epoch\_le\[2\] + feature\_mask\_le\[4\]) |
+
+Any other trailing length MUST be rejected as malformed. A missing mask means zero. The negotiated mask is the server's answer client\_mask & server\_mask & dependency\_closure(client\_mask & server\_mask); it MUST be a subset of the client offer. Unknown bits are ignored through intersection and MUST NOT be enabled by either peer.
+
+The feature-bit registry is bits 0..5:
+
+| Bit | Name | Meaning |
+|---:|---|---|
+| 0 | FEAT\_DATAGRAM\_WINDOW | Datagram sliding-window Metadata/BulkPage semantics |
+| 1 | FEAT\_SACK\_NACK | Reliable BulkPage ACK/NACK and retransmission |
+| 2 | FEAT\_MULTIPATH | BulkPage route affinity and same-session failover |
+| 3 | FEAT\_RAS\_CALLBACKS | RAS callback subscriptions |
+| 4 | FEAT\_PAGE\_MANIFEST | Authority-bound per-response page digest manifests |
+| 5 | FEAT\_BURST\_FENCED\_WRITES | Generation-fenced burst writes and durable Tsync |
+
+Dependencies are normative:
+
+```text
+FEAT_SACK_NACK => FEAT_DATAGRAM_WINDOW
+FEAT_MULTIPATH => FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK
+```
+
+Dependency closure clears a dependent bit when its prerequisites are absent.
+
+**Legacy handling and downgrade policy.** A new server receiving a legacy Tversion treats the offer as zero. A new client receiving a legacy Rversion treats the negotiated mask as zero. Because an old server can reject the new Tversion tail, a new client MAY reconnect once without the tail and continue with all features disabled. Mount policy MUST be able to require selected features so an active downgrade cannot silently disable a required guarantee; when a required bit is absent from the negotiated mask, the mount MUST fail closed.
+
+**P0 status and transcript.** Unsupported feature bits are disabled in P0: the current build advertises IMPLEMENTED\_FEATURES \= 0, every mask defaults to zero, and a peer MUST NOT emit a feature-specific opcode or TLV unless the corresponding feature was negotiated. The complete version frames, including optional tails, MUST be absorbed into the authenticated handshake transcript. Later feature bits and their extensions land only with their implementing phases as recorded in Appendix A.3; feature-specific opcodes for P1, P3 and P5A are reserved and not current.
+
 ### **6.2 Exact-length data and receiver-local alignment**
 
 **WIRE-COMPACT, adopted 2026-12-17.** Supersedes Phase 4 D-09's padded data area. Send exactly the operation's useful bytes. The eight-byte TLV record alignment in §4 is unchanged. Metadata and control bodies without a separate data field start at counter 0, with `PAGE_ALIGNED` clear. The existing handle rules for Rattach, Rwalk and Rcreate are unchanged.
@@ -291,9 +333,9 @@ The sender MUST bound each batch by the remaining request, advertised credit and
 
 #### **6.3.3 Tlease\_revoke / Rlease\_ack (134 / 135\)**
 
-Server-initiated callback emitted on Control with a server callback tag (0x8000..=0xFFFE). Its body is qid\_path\[8\], lease\_gen\[8\], target\_mode\[1\], num\_blocks\_le\[4\], followed by the remaining block-range bytes. Producers encode each affected 4 KB range as start\_le\[4\] followed by end\_le\[4\]. The current decoder takes all remaining bytes as block ranges; strict checked(num\_blocks \* 8) length validation is scheduled for P0 in `docs/9p2000-aead-improvements-implementation-plan.md`. Clients purge/flush matching blocks and reply with Rlease\_ack.
+Server-initiated callback emitted on Control with a server callback tag (0x8000..=0xFFFE). Its exact body is qid\_path\[8\], lease\_gen\[8\], target\_mode\[1\], num\_blocks\_le\[4\], followed by `num_blocks` block-range entries of 8 bytes each, in wire order start\_le\[4\] followed by end\_le\[4\] (each affected 4 KB range). The remaining block-range bytes MUST equal checked `num_blocks * 8`; a checked-arithmetic overflow, a truncated range list, or trailing bytes MUST be rejected. As of P0 the decoder enforces this exact length and rejects malformed frames while preserving valid existing frames. Clients purge/flush matching blocks and reply with Rlease\_ack.
 
-Rlease\_ack carries qid\_path\[8\], lease\_gen\[8\], and client\_status\[1\]. Current producers emit status 0. Generation and status validation is scheduled for P5A in the implementation plan.
+Rlease\_ack carries qid\_path\[8\], lease\_gen\[8\], and client\_status\[1\]. Current producers emit status 0. P0 correlates pending callbacks by tag and kind and validates lease acknowledgements against the pending QID and generation. Generation and status validation across lease state is scheduled for P5A in the implementation plan.
 
 > * **Per-Client Pooled Fencing:** If Rlease\_ack does not arrive within LEASE\_ACK\_TIMEOUT (default: 5 seconds), the server bumps the resource's lease\_generation and fences **only the unresponsive client\_id's lease table state**—preserving the shared node-to-node transport connection for all other pooled users and processes.
 
@@ -402,9 +444,32 @@ port/src/legacy\_9p.rs mediates cleartext connections negotiating "9P2000", "9P2
 > * **Mesh & factotum Consolidation (2026-12-06):** Added MeshRouteHeader and 3-lane HKDF separation (Control, Metadata, BulkPage) with 64-packet datagram replay window; added 16-byte pre-allocation Header MAC ("r9 hdr mac") and FrameFlags conditional 4 KB alignment; disambiguated AFID\_REKEY (0xFFFFFFFD), FID\_CURRENT (0xFFFFFFFE), NOFID (0xFFFFFFFF), and server callback tags (0x8000..=0xFFFE); widened StatelessCap to 36 bytes (128-bit tag \+ authority\_id); converted EXT\_DEADLINE to relative nanosecond hop budgets; split ExtMask into mandatory (0..=7) and skippable advisory (8..=15) zones; settled D-16 on Noise\_IKpsk2\_25519\_ChaChaBLAKE3\_BLAKE3 via libstd\_r9 factotum; added aarch64 memory/SIMD parity profile alongside x86\_64.
 
 > * **Wire Documentation Alignment (2026-12-23):** Documented the existing Tlease\_revoke num\_blocks/range encoding and Rlease\_ack client\_status field. This records the implemented wire fields and does not introduce a new opcode or feature; strict range validation and generation/status handling remain assigned to their implementing phases.
+> * **P0 Common Protocol Foundations (2026-12-23, P0.1-P0.11):** Corrected §6.3.3 Tlease\_revoke (num\_blocks\_le\[4\] plus block ranges) and Rlease\_ack (client\_status\[1\]) bodies with strict checked num\_blocks \* 8 range-length validation; added §6.1.1 locked optional Tversion/Rversion tails (trailing lengths 0/4 and 0/2/6), the bits 0..5 feature-mask registry, dependency closure, legacy retry, required-feature mount policy, and full-version-frame transcript absorption; added the Appendix A.3 status matrix (P0 foundations current; every later feature bit not implemented/disabled); pinned the six P0 gates in Appendix A.2. Feature-specific opcodes for P1, P3 and P5A remain reserved and are not current.
 
 ### **A.2 Normative Verification Gate Pins**
 
 > * **Key Schedule & Framing:** session\_derive\_known\_answer, aead\_transport\_lanes\_derive\_disjoint\_keystreams\_at\_seq\_zero, aead\_transport\_header\_mac\_rejects\_oversized\_msize\_before\_alloc, aead\_transport\_wire\_data\_pages\_decrypt\_alone\_at\_their\_block\_counter, aead\_transport\_datagram\_replay\_window\_accepts\_reordered\_4k\_pages.  
 > * **Handles & Capabilities:** aead\_fid\_layout\_stateful\_handle\_is\_never\_zero, aead\_fid\_resolve\_is\_one\_slot\_read\_and\_zero\_locks, aead\_fid\_resolve\_rejects\_wrong\_client\_epoch\_and\_shard, aead\_fid\_alloc\_routes\_cpu\_zero\_and\_spills\_over\_round\_robin, aead\_fid\_stateless\_cap\_verifies\_128bit\_volume\_scoped\_tag, aead\_negotiate\_end\_to\_end\_handle\_from\_another\_connection\_is\_refused.  
 > * **Handshake & In-Band Re-Keying:** noise\_ik\_roundtrip\_derives\_matching\_session\_secret\_and\_cap\_token, factotum\_ctl\_never\_echoes\_bang\_prefixed\_private\_fields, session\_rekey\_confirm\_is\_keyed\_blake3\_of\_label\_and\_generation, aead\_transport\_rekey\_control\_messages\_carry\_notag, aead\_transport\_rekey\_compound\_notag\_closes, aead\_negotiate\_live\_factotum\_noise\_ik\_mounts\_and\_rekeys.
+> * **P0 Foundations (Phase 21):** aead\_lease\_callback\_wire\_exact\_lengths, aead\_negotiate\_feature\_mask\_intersection\_and\_legacy\_fallback, aead\_negotiate\_required\_feature\_downgrade\_is\_refused, aead\_transport\_ingress\_reports\_stage\_generation\_lane\_and\_seq, aead\_control\_callback\_pump\_services\_idle\_client\_in\_order, aead\_userland\_unknown\_advisory\_records\_skip\_cleanly.
+
+### **A.3 Feature and Foundation Status Matrix (2026-12-23)**
+
+| Item | Status | Landing phase |
+| :---- | :---- | :---- |
+| P0 optional Tversion/Rversion tails, bits 0..5 feature mask, intersection/dependency closure, legacy retry, required-feature mount policy, transcript absorption | Implemented P0 foundation; feature bits remain zero/disabled | P0 (Phase 21) |
+| P0 exact Tlease\_revoke/Rlease\_ack bodies with strict checked num\_blocks \* 8 validation | Implemented in P0 | P0 (Phase 21) |
+| P0 detailed ingress outcomes (stage, generation, lane, sequence, duplicate, payload-MAC) | Implemented P0 foundation | P0 (Phase 21) |
+| P0 extension preservation boundary and callback pending-kind/ordered Control/idle-pump foundations | Implemented P0 foundation | P0 (Phase 21) |
+| P0 monotonic timers, explicit datagram configuration, r9term-proto advisory skip | Implemented P0 foundation | P0 (Phase 21) |
+| FEAT\_DATAGRAM\_WINDOW (bit 0) | Not implemented / disabled | P1 (Phase 22) |
+| FEAT\_SACK\_NACK (bit 1), EXT\_SACK\_NACK (bit 8), standalone ACK opcodes (reserved) | Not implemented / disabled | P1 (Phase 22) |
+| FEAT\_MULTIPATH (bit 2) | Not implemented / disabled | P2 (Phase 23) |
+| FEAT\_RAS\_CALLBACKS (bit 3), RAS callback opcodes (reserved) | Not implemented / disabled | P3 (Phase 24) |
+| FEAT\_PAGE\_MANIFEST (bit 4), EXT\_PAGE\_MANIFEST (bit 9) | Not implemented / disabled | P4A (Phase 25) |
+| NUMA-local allocation (no wire feature bit) | Not implemented | P4B (Phase 26) |
+| FEAT\_BURST\_FENCED\_WRITES (bit 5), EXT\_LEASE\_FENCE (bit 7), sync opcodes (reserved) | Not implemented / disabled | P5A (Phase 27), with burst use in P5B (Phase 28) |
+| NVMe burst journal and asynchronous drain | Not implemented | P5B (Phase 28) |
+| Rank-private checkpoint sharding | Not implemented | P6A (Phase 29) |
+| I/O forwarding aggregation | Not implemented | P6C (Phase 30) |
+| Shared-file reconstruction | Future work; requires separately locked manifest specification | P6B (future; no GSD phase assigned) |

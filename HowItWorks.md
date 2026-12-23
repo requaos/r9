@@ -1294,3 +1294,36 @@ pages as described under [Virtual Memory](#virtual-memory). This path deals
 with wire ciphertext, separate from anonymous memory and block swap.
 `pager_bridge::selftest` exercises a fault and a retirement drain at boot;
 `port/tests/aead_pager_test.rs` covers contention and rekeying on the host.
+
+## 9P2000.aead resilience P0 foundations (2026-12-23)
+
+P0 (Phase 21) establishes protocol foundations without enabling any new feature.
+`port/src/features.rs` carries the feature-mask type, the bits 0..5 registry with
+dependency closure and intersection, the mount/server policy API and
+`IMPLEMENTED_FEATURES = 0`. `Tversion`/`Rversion` parsing accepts the locked
+optional tails after `version[string]` (trailing lengths 0 or 4 for `Tversion`;
+0, 2 or 6 for `Rversion`; a missing mask means zero), with one legacy retry when
+an old server rejects the tail and full-version-frame absorption into the
+handshake transcript. Every negotiated mask stays zero, so legacy peers and the
+q35 boot-to-rio path are unchanged.
+
+Ingress rejection is structured: `port/src/chan/ingress.rs` reports the stage,
+generation, lane, optional sequence, duplicate status and `payload_mac_failed`
+flag, while callers that do not opt into lossy handling wrap it in the historic
+fail-closed `Closed` outcome. The sealed/local adapter boundary preserves
+authenticated extensions (`WireExtensions` and the `MntIo::take_extensions`
+read-half hook) instead of flattening them away.
+
+Callback correlation uses per-session tags with `CallbackKind` (`LeaseRevoke`
+now; `RasEvent` reserved for P3) in `port/src/callback.rs`; acknowledgements
+match tag and kind, and lease acknowledgements validate QID and generation. The
+ordered Control seal/write queue and asynchronous idle callback pump form the
+P0 callback foundations. `port/src/clock.rs` provides monotonic millisecond
+timers over `smp::ticks()` for ACK delay, RTO, revoke and rekey deadlines, and
+datagram mode is an explicit configuration choice rather than a constructor
+default. `r9term-proto` skips unknown advisory TLV records cleanly like `r9-9p`,
+and its tests no longer use bit 9.
+
+P0 enables no feature bit, new opcode, NACK, pager manifest, RAS event, burst
+journal, checkpoint sharding, or forwarding behavior; each lands only in its
+later program phase.

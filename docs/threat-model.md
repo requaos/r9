@@ -16,7 +16,9 @@ other protection below is a design intention with a delivering phase, given the 
 **Citation rule.** Every statement cites the document that makes it, or is marked as new.  The tags
 are `[AC n]` for a section of the v3.0 architecture compendium, `[RFC n.n]` for a section of the
 `9P2000.aead` RFC, `[IG n]` for a section of the v3.0 implementation guide, and `[PT §n.n]` or
-`[PT Test n.n]` for a section or a numbered test of the permissions and test plan.  The mark
+`[PT Test n.n]` for a section or a numbered test of the permissions and test plan.  For the
+2026-12-23 resilience program, `[SPEC §n.n]` cites `docs/9p2000-aead-improvements-spec.md` and
+`[PLAN Pn]` cites `docs/9p2000-aead-improvements-implementation-plan.md`.  The mark
 **[new]** means the statement is made first in this document and has no source; those are the
 statements a reviewer most needs to check.  A row that carries both a tag and **[new]** has a
 sourced part and an unsourced part, and says which is which.  The documents are listed under
@@ -204,6 +206,85 @@ none of which this document settles by itself:
 
 ---
 
+## 8. P0 resilience foundations (2026-12-23)
+
+**Status.** P0 lands common protocol foundations only.  Feature bits remain zero and disabled
+(`IMPLEMENTED_FEATURES = 0`); each feature bit is enabled only when its landing phase is present and
+gated: `FEAT_DATAGRAM_WINDOW` and `FEAT_SACK_NACK` in P1, `FEAT_MULTIPATH` in P2,
+`FEAT_RAS_CALLBACKS` in P3, `FEAT_PAGE_MANIFEST` in P4A, and `FEAT_BURST_FENCED_WRITES` with its
+P5A/P5B sync and burst work [SPEC §2.1] [PLAN §2].  No future feature, opcode or callback is claimed
+implemented by this section; the P0 foundations described below do not enable any of them.
+
+### 8.1 On-path replay-with-corruption and Stage-1-verified NACKs
+
+An on-path network adversary can replay a captured frame after corrupting its payload or ciphertext
+rather than forging a new frame from scratch.  The P1 NACK rule emits a NACK only after Stage 1
+Header MAC verification succeeds and Stage 2 Payload MAC verification fails; this resists off-path
+forgery but is **not spoof-proof**, because an on-path attacker who replays a Stage-1-valid frame with
+corrupted payload can provoke NACKs within the rate limits [SPEC §3.5] [SPEC §11.2].  Receivers are
+specified to deduplicate NACKs by the full transport identity `(session, direction, generation,
+BulkPage, seq_nonce)`, apply per-sequence cooldown and aggregate rate limits, suppress NACKs for
+already acknowledged sequences, and bound NACK-history state; a duplicate valid frame refreshes an
+ACK without redispatched VFS, stream, pager or application delivery [SPEC §3.1] [SPEC §3.5]
+[PLAN P1.5, P1.6].  P0 supplies only the detailed ingress outcome that distinguishes a
+Stage-1-pass/Stage-2-fail rejection (`payload_mac_failed`) from earlier failures while keeping
+fail-closed behavior for callers that do not opt in; P0 emits no NACK, and the feature bit stays
+disabled [PLAN P0.4] [RFC 4.4].  Status: P0 ingress foundation only; NACK generation and rate
+limiting are not implemented until P1 (Phase 22).
+
+### 8.2 Downgrade negotiation, required-feature mount policy and legacy retry
+
+An on-path adversary can strip or replace the optional `Tversion`/`Rversion` tails to force a legacy
+or zero feature mask and silently disable a guarantee a mount required.  The locked P0 encoding
+accepts only `Tversion` trailing lengths 0 or 4 and `Rversion` trailing lengths 0, 2 (epoch) or 6
+(epoch plus mask); a missing mask means zero; the negotiated mask is `client & server &
+dependency_closure(client & server)` and must be a subset of the client offer [SPEC §2.1]
+[RFC 6.1.1] [PLAN P0.2].  Unknown bits are ignored through intersection and are never enabled;
+dependency closure clears `FEAT_SACK_NACK` when `FEAT_DATAGRAM_WINDOW` is absent and
+`FEAT_MULTIPATH` when `FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK` is absent [SPEC §2.1]
+[RFC 6.1.1].  A new server treats a legacy offer as zero; a new client treats a legacy reply as
+zero; because an old server can reject the new `Tversion` tail, the client may reconnect once
+without the tail and continue with all features disabled.  Mount policy must be able to require
+selected features, and missing required bits fail closed (`RequiredMissing`) rather than proceeding
+with a downgraded mask [SPEC §2.1] [PLAN P0.3].  Complete version frames, including optional tails,
+are absorbed into the authenticated handshake transcript so the chosen mask is authenticated
+[SPEC §2.1].  Status: P0 negotiation, policy and transcript foundations in Phase 21; all bits
+default to zero and the feature-aware tails enable no feature in P0.
+
+### 8.3 Callback tag/kind confusion, QID/generation validation and lease bodies
+
+Server callbacks share the Control tag range `0x8000..=0xFFFE` between current lease revocations and
+the future RAS event pair, so a stale or malicious acknowledgement could otherwise retire a
+different pending callback or confuse producers.  P0 allocates callback tags per session with
+explicit `pending_kind = LeaseRevoke | RasEvent` tracking; acknowledgements match by tag and kind,
+and lease acknowledgements additionally validate the pending QID path and lease generation, rejecting
+tag, kind, QID or generation mismatches without mutating lease state [SPEC §6.2] [PLAN P0.6].  The
+same P0 landing makes the exact `Tlease_revoke` body (`qid_path[8]`, `lease_gen[8]`,
+`target_mode[1]`, `num_blocks_le[4]`, checked `num_blocks * 8` range bytes) and `Rlease_ack` body
+(`qid_path[8]`, `lease_gen[8]`, `client_status[1]`) current, rejecting checked-overflow, truncated
+or trailing range bytes [RFC 6.3.3] [PLAN P0.1].  RAS `Tfault_event`/`Rfault_ack` is future P3 work:
+the `RasEvent` pending kind exists so correlation is ready, but RAS dispatch, delivery and
+lease-isolation gates land in P3 (Phase 24) [SPEC §6.1-6.2] [PLAN P3].  Status: P0 callback
+correlation and lease-wire validation foundations; no RAS callback is implemented or enabled in P0.
+
+### 8.4 Asynchronous callback producer ordering and idle callback pump
+
+Concurrent Control producers (lease revocation now, RAS events later) could otherwise interleave
+sealing and writes, inverting sequence numbers or wire order; an idle client that services callbacks
+only before another RPC could also stall revocations or deadlock against ordinary RPCs.  P0 provides
+the ordered Control seal/write queue foundation, per-session pending-kind tracking and an
+asynchronous idle callback pump hook so callbacks are serviced while applications are idle, with no
+deadlock against ordinary RPCs and no sequence or write reordering among concurrent producers
+[SPEC §6.2] [PLAN P0.6, P0.7].  Monotonic timers for ACK delay, RTO, revocation and rekey deadlines
+run from the monotonic tick counter rather than a wall clock, and datagram mode is explicit
+configuration rather than a constructor default [PLAN P0.8].  The P0 gate
+`aead_control_callback_pump_services_idle_client_in_order` pins the idle-pump and ordering contract;
+the P3 gates repeat the proof with real RAS producers once that feature lands (Phase 24).  Status:
+P0 pump/queue/timer foundations; future RAS delivery and its concurrent-producer ordering are not
+implemented until P3.
+
+---
+
 ## Sources
 
 - AC: `docs/plan_r9_architecture_code_compendium_v3_0.md`, the v3.0 architecture compendium
@@ -213,8 +294,12 @@ none of which this document settles by itself:
 - IG: `docs/r9_implementation_guide_for_agentic_developers_v3_0.md`, the v3.0 implementation guide
   (2026-11-25).  `[IG 2]` is its realigned roadmap table.
 - RFC: `.planning/rfc-9p2000-aead.md`, the `9P2000.aead` protocol specification, as amended through
-  Phase 4.  Where its zero-copy paging and cryptographic-memory sections differ from the v3.0
-  documents, the v3.0 documents win.
+  Phase 4 and the 2026-12-23 P0 landing (§6.1.1, §6.3.3, Appendix A.3).  Where its zero-copy paging
+  and cryptographic-memory sections differ from the v3.0 documents, the v3.0 documents win.
+- SPEC: `docs/9p2000-aead-improvements-spec.md`, the locked 2026-12-23 `9P2000.aead` resilience
+  improvements specification.
+- PLAN: `docs/9p2000-aead-improvements-implementation-plan.md`, the 2026-12-23 detailed
+  implementation plan for the resilience program.
 - PT: `.planning/r9-permissions-and-test-plan.md`, the permissions and test plan.  Its
   cryptographic-memory tests (4.1, 4.2) are dropped with the rescope and are not cited here.
 - `.planning/PROJECT.md`: the Key Decisions table, including the 2026-11-25 rescope rows, and the
