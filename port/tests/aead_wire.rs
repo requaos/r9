@@ -210,6 +210,8 @@ const REGISTRY: [(u8, &str); 37] = [
     (137, "Rreclaim"),
     (138, "Trekey"),
     (139, "Rrekey"),
+    (140, "Tfault_event"),
+    (141, "Rfault_ack"),
 ];
 
 #[test]
@@ -232,7 +234,7 @@ fn aead_wire_registry_table_is_pinned() {
 
 #[test]
 fn aead_wire_registry_rejects_terror_and_gaps() {
-    for value in [106u8, 128, 129, 140] {
+    for value in [106u8, 128, 129, 146] {
         assert_eq!(wire::opcode_name(value), None, "opcode {value} must be unknown");
     }
     assert!(wire::opcode_name(107).is_some(), "Rerror (107) is in the base set (D-28)");
