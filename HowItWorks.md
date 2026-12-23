@@ -1436,3 +1436,43 @@ writeback-error production remains later work. P3 host gates (six pins in
 are green on `aead/integration` with the default and scalar backends; owner
 `port/src` diff approval/main landing is pending and q35 venue evidence remains
 outstanding.
+
+## 9P2000.aead resilience Wave 1 — P4B NUMA-local allocation (2026-12-23)
+
+P4B (Phase 26) lands on `aead/integration` as a local allocation optimization
+with no wire feature bit, so feature masks and legacy transports are unchanged.
+`port/src/numa.rs` carries the safe `NumaTopology`, PFN-range/domain-span, SLIT
+and `DomainHint` representation with domain 0 fallback. x86_64 discovers ACPI
+SRAT memory/processor affinity entries and optional SLIT distance matrices
+(`parse_srat`/`parse_slit` in `x86_64/src/platform/q35/acpi.rs`, assembled with
+MADT CPU order in `x86_64/src/smp.rs::numa_topology`; malformed/absent facts
+fall back). aarch64 parses device-tree `numa-node-id` properties on memory nodes
+and `/cpus/cpu@*` nodes in SMP discovery order (`aarch64/src/smp.rs::discover_numa`);
+malformed or absent properties keep the single-domain path. No affinity is
+inferred by slicing APIC/MPIDR bits.
+
+`port/src/palloc.rs` keeps per-domain clean and dirty 4 KiB Roaring pools while
+`active`, `managed`, pins, and 2 MiB block state stay global and authoritative
+under the existing `PAGE_ALLOC` lock rank (70). `alloc_clean_in_domain` and
+`alloc_block_in_domain` try the local domain first, then remote domains in
+topology preference order (SLIT-distance order when present) before invoking
+eviction or returning `OutOfSpace`, so a local shortage does not cause premature
+failure while remote memory is available. `free_frame` returns a frame to its
+origin (home) domain's dirty pool. High-water refill, dirty-frame zeroing,
+pin exclusion, eviction with `PAGE_ALLOC` released, and single-domain behavior
+are preserved. A 2 MiB superpage window promotes only when all 512 frames belong
+to one domain; demotion returns frames to their origin domain, so superpages
+never span domains.
+
+Fault placement threads `fault_domain_hint()` (the faulting CPU's local domain)
+through `alloc_phys_page_for_fault_in_domain` on x86_64 and aarch64 and through
+`ArchFaultCommit::fault_domain_hint`/`commit_plaintext_frame`. Only out-of-place
+materialization carries the fault-local guarantee; in-place materialization
+retains its staging cipher-frame placement and passes `DomainHint::NONE`, so
+in-place pages are explicitly excluded. NIC-DMA/device-aware placement was not
+added and remains future work. P4B host gates (six pins in
+`port/tests/numa_test.rs`, including simulated two-domain allocation, free,
+high-water/zeroing/eviction, superpage boundary, fault placement, and
+single-domain fallback) are green on `aead/integration` with the default and
+scalar backends; owner `port/src` diff approval/main landing is pending and
+q35 boot-to-rio venue evidence remains outstanding.
