@@ -965,6 +965,26 @@ EARLY
           r9term = r9term;
           "r9term-${system}" = r9term;
           venus-oracle = venusOracleFor pkgs;
+          # Raspberry Pi 4B first-boot installer images: the full offline
+          # package set and the tiny network-only image (gen-0000 Factory
+          # installer, no configured generation).  Bundle root.img as the
+          # SD card's Fossil root with mk-rpi4-sdcard --installer <mode>.
+          rpi4b-installer-full = self.r9Image.${system} {
+            configuration = ./nix/profiles/raspi4b.nix;
+            arch = "aarch64";
+            kernelProfile = "raspi4bshell";
+            bootstrap = true;
+            installerMode = "full";
+            baseManifest = "desktop-base";
+          };
+          rpi4b-installer-tiny = self.r9Image.${system} {
+            configuration = ./nix/profiles/raspi4b.nix;
+            arch = "aarch64";
+            kernelProfile = "raspi4bshell";
+            bootstrap = true;
+            installerMode = "tiny";
+            baseManifest = "desktop-base";
+          };
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           inherit (builder) iso-builder;

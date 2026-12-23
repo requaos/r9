@@ -116,6 +116,13 @@
     /bin/bind -c /tmp /n/tmp || echo -n
   '';
 
+  # Restore mesh identity, CRL/users and peer certificates after factotum is
+  # mounted and before the supervisor's cpusrv unit accepts sessions.
+  system.activationScripts.meshsetup-activate = ''
+    if(/bin/test -e /adm/mesh/active)
+      /bin/meshsetup activate --no-start-cpusrv || echo 'meshsetup-activate: failed (run meshsetup verify)'
+  '';
+
   environment = {
     variables = lib.mkDefault {
       user = "glenda";

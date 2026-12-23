@@ -649,6 +649,8 @@ EOF
             'generation=gen-0000' \
             'marker=/cfg/r9/install-complete' \
             > stage/cfg/r9/generations/gen-0000/installer.manifest
+          printf 'pkg_pubkey=%s\n' "$PUB" \
+            >> stage/cfg/r9/generations/gen-0000/installer.manifest
           chmod 0644 stage/cfg/r9/generations/gen-0000/installer.manifest
           printf '%s\n' \
             '# version=1 gen=0 sysname=installer domain=glenda.r9 arch=${ai.nixArch} nvram=ram-ephemeral rootfs= kernel= unlock=ephemeral digest=${installerDigest}' \
@@ -1119,6 +1121,8 @@ PY
       ${pkgs.gnugrep}/bin/grep -qx 'R9INSTALLER01' \
         stage/cfg/r9/generations/gen-0000/installer.manifest
       ${pkgs.gnugrep}/bin/grep -qx 'mode=${mode}' \
+        stage/cfg/r9/generations/gen-0000/installer.manifest
+      ${pkgs.gnugrep}/bin/grep -Eq '^pkg_pubkey=[0-9a-f]{64}$' \
         stage/cfg/r9/generations/gen-0000/installer.manifest
       test -f stage/cfg/r9/generations/gen-0000/service.manifest
       ${pkgs.gnugrep}/bin/grep -q 'gen=0 .*nvram=ram-ephemeral .*unlock=ephemeral' \

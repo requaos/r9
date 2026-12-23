@@ -34,6 +34,7 @@ OUTPUT="${REPO_ROOT}/target/r9-rpi4.img"
 BOOT_MB=128
 DATA_MB=0
 CMDLINE=""
+INSTALLER_MODE=""
 
 usage() {
     cat <<EOF
@@ -45,6 +46,10 @@ Options:
   --kernel <path>         Use a prebuilt flat kernel binary instead of running cargo xtask build
   --initrd <path>         Bundle bootfs.paq and add 'initramfs bootfs.paq followkernel' to config.txt
   --fossil-root <path>    Bundle a Venti/Fossil root.img as Partition 2 (retargeted via xtask flash-fossil)
+  --installer <full|tiny|none>
+                          Build and bundle the gen-0000 Factory installer
+                          root.img (full offline or tiny network-only) via
+                          nix build .#rpi4b-installer-<mode>
   --disk-bytes <N>        Target total disk size in bytes for Partition 2 retargeting (default: compact or auto-detected)
   --flash <device>        Smart-flash directly to raw disk (macOS: /dev/diskN; Linux: /dev/sdX or /dev/mmcblkN)
   --firmware-dir <dir>    Directory containing start4.elf and fixup4.dat (and optional bcm2711-rpi-4-b.dtb)
@@ -68,6 +73,7 @@ parse_common_args() {
             --kernel) KERNEL_BIN="$2"; shift 2 ;;
             --initrd) INITRD="$2"; shift 2 ;;
             --fossil-root) FOSSIL_ROOT="$2"; shift 2 ;;
+            --installer) INSTALLER_MODE="$2"; shift 2 ;;
             --disk-bytes) DISK_BYTES="$2"; shift 2 ;;
             --flash) FLASH_DEV="$2"; shift 2 ;;
             --firmware-dir) FIRMWARE_DIR="$2"; shift 2 ;;
@@ -272,6 +278,25 @@ kernel=kernel8.img
 kernel_address=0x80000
 ${initramfs_line}
 EOF
+
+    if [[ -n "$INSTALLER_MODE" ]]; then
+        case "$INSTALLER_MODE" in
+            full|tiny) ;;
+            none) INSTALLER_MODE="" ;;
+            *) echo "error: --installer must be full, tiny or none" >&2; exit 2 ;;
+        esac
+    fi
+    if [[ -n "$INSTALLER_MODE" ]]; then
+        if [[ -n "$FOSSIL_ROOT" ]]; then
+            echo "error: --installer and --fossil-root are mutually exclusive" >&2
+            exit 2
+        fi
+        command -v nix >/dev/null 2>&1 || { echo "error: --installer needs nix" >&2; exit 1; }
+        echo "==> Building gen-0000 installer root image (${INSTALLER_MODE})"
+        INSTALLER_OUT="$(cd "$REPO_ROOT" && nix build --no-link --print-out-paths ".#rpi4b-installer-${INSTALLER_MODE}")" \
+            || { echo "error: nix build .#rpi4b-installer-${INSTALLER_MODE} failed" >&2; exit 1; }
+        FOSSIL_ROOT="${INSTALLER_OUT}/root.img"
+    fi
 
     if [[ -n "$FOSSIL_ROOT" && ! -f "$FOSSIL_ROOT" ]]; then
         echo "error: fossil root image not found: ${FOSSIL_ROOT}" >&2
