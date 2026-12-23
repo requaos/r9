@@ -69,7 +69,9 @@ carries the full procedure/evidence columns.
   and `cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml e2e::`.
   Evidence: idempotent create/invite/activate/verify/join, restrictive modes,
   secret redaction, enrolled handshake presents stored cert/static secret,
-  pinned and `profile-v2` unchanged; real cpusrv e2e handshake suite passes.
+  pinned and `profile-v2` unchanged; `enrolled_cpusrv.rs` composes a stored
+  desktop enrolled profile against the real cpusrv responder, factotum core,
+  sealed Phase 2 and shell launch; real cpusrv e2e handshake suite passes.
 - **A34** — Networking and remote package negatives:
   `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test network --test remote_pkg`.
   Evidence: per-NIC DHCPv4, IPv6 SLAAC/RA, wired+wireless coexistence, route
