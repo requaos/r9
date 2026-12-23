@@ -135,11 +135,25 @@ operations:
 
 The installer maps its explicit destructive GUI/TUI confirmation to the
 separate factory-reset authorization instead of relying on the additive
-`--yes` flag. The exact `factory-reset` subcommand/flag spelling is owned by
-WS-D and is **integration pending** (assumed shape:
-`r9-rebuild factory-reset --config <path> --yes`); do not treat normal
-`r9-rebuild install` as a wipe. Normal `install`, `switch` and `rollback`
-behavior and tests remain unchanged.
+`--yes` flag. The primitive is:
+
+```text
+r9-rebuild factory-reset --stage-dir <dir> [--config <path>] [--root <root>]
+  [--disk <device>] [--nvram <device>] [--pkg-pubkey <64hex>]
+  --yes|--confirm-reset [--no-reboot|--reboot]
+```
+
+Before any destructive write it verifies the evaluated config, the signed
+`R9PKG01` index, target architecture, `pkgs.verified` manifest, every selected
+BLAKE3 blob and every source tree arch, plus unit compilation. It then zeros
+the complete 4 MiB NVRAM region, wipes/formats the disk and seeds the new root
+with `cfg/r9/installer/factory-reset.state` (`phase=seeded`), new
+config/hardware/index/blobs and any staged `adm/mesh` + first-user vault, with
+no `current` or `install-complete`. Live genesis uses the staged mesh identity
+so the new CA/PSK/server identity agree across `/adm/mesh`, NVRAM and the
+generation; `boot-activate` promotes only after health checks pass. Do not
+treat normal `r9-rebuild install` as a wipe; normal `install`, `switch` and
+`rollback` behavior and tests remain unchanged.
 
 ## 6. Pre-apply checklist
 
@@ -175,5 +189,13 @@ ls /cfg/r9
 # confirm the validated install-complete marker is absent/present as expected
 ```
 
-Exact marker path is **integration pending** (WS-A; examples assume
-`/cfg/r9/install-complete`). No bare-metal pass is claimed by this document.
+The validated marker is `/cfg/r9/install-complete`:
+
+```text
+R9INSTALL01
+gen-0001
+<64 lowercase hex BLAKE3 digest of that generation>
+```
+
+A missing, torn, gen-0000 or digest-unbound marker routes to `gen-0000`. No
+bare-metal pass is claimed by this document.

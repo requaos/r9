@@ -13,15 +13,10 @@ installer integration:
 [certified sessions](../certified-sessions.md) and
 [`domctl-qr-invite-design.md`](../domctl-qr-invite-design.md).
 
-> **Integration status.** `meshsetup`, `r9term-desktop enroll`/`connect` and
-> `Login::Enrolled` are being implemented by WS-A/WS-B on top of this contract.
-> The primary command spellings below come from the approved plan:
-> `meshsetup`, `meshsetup show|invite|verify|activate`,
-> `r9term-desktop enroll --name <name>`, and
-> `r9term-desktop connect --name <name>`. Plan-approved fallback spellings and
-> exact endpoint-override/non-interactive flags are **integration pending** and
-> must be reconciled by the orchestrator. The existing pinned and
-> `profile-v2` modes are already present and must remain unchanged.
+> **Status.** `meshsetup` (`sys/src/libstd_r9/examples/meshsetup`),
+> `r9term-desktop enroll`/`connect` and `Login::Enrolled` are implemented on
+> top of the frozen offline bundle contract. The existing pinned and
+> `profile-v2` modes remain unchanged. Exact flags are below.
 
 ## 1. Security boundaries
 
@@ -67,10 +62,8 @@ The wizard:
 
 1. Defaults the domain to **`glenda.r9`**, matching generated `cpusrv`.
 2. Defaults the CPU endpoint to the Pi's current wireless IPv4 address and
-   port **17010**, with an override for another NIC/address. The endpoint
-   override is available in the flow; its exact prompt/flag spelling is
-   **integration pending** with WS-A (assumed non-interactive spelling:
-   `--domain <domain>` / `--endpoint <ipv4:port>`).
+   port **17010**, with an override: `--address <ipv4>`, `--nic etherN`,
+   `--wireless`, `--wired`, `--port <port>`, and `--domain <domain>`.
 3. Creates the domain CA and `dom.psk` only if they do not already exist.
 4. Creates and certifies the Pi's server `NODE` identity only if absent.
 5. Creates the signed user directory and initial CRL, defaulting the first
@@ -107,8 +100,11 @@ meshsetup activate   # idempotently restore runtime state after reboot
   PSK and CRL; do **not** create or retain a local authority private key.
   Joining always requires newly issued enrollment material — it is not a
   credential-independent reinstall. `meshsetup show`/`verify`/`activate` operate
-  on the persisted joined state; any join-specific non-interactive flag
-  spelling is **integration pending** with WS-A/WS-E.
+  on the persisted joined state. Non-interactive provisioning supports
+  `meshsetup create` and `meshsetup join` with secrets read from files/stdin
+  (`--password-file`, `--psk-file`, `--crl`, `--users`, `--users-sig`,
+  `--server-key`, `--server-cert`, `--invite-file`, `--sas`); secrets are
+  never accepted as process arguments.
 
 Behavior and persistence:
 
@@ -179,6 +175,13 @@ nix run .#r9term-aarch64-darwin -- enroll --name my-mac
 nix run .#r9term-x86_64-linux -- enroll --name my-mac
 ```
 
+Non-interactive enrollment helpers (tests/scripted hosts; the URI file is
+secret and never passed as a `--uri` argument): `enroll --name <name>
+--uri-file <path> --sas <6digits> --no-connect`, with optional `--user`,
+`--domain`, `--epoch`, `--width`, `--height`. Profiles live under
+`$R9TERM_CONFIG_DIR` (or the platform config dir): `profiles/<name>/client.key`
+and `enrollment`, directories `0700`, files `0600`.
+
 The client:
 
 1. Creates or reuses a local profile directory with restrictive permissions
@@ -219,12 +222,10 @@ existing client without re-running enrollment or rotating keys:
 tools/r9term/target/release/r9term-desktop connect --name my-mac
 ```
 
-The approved fallback if subcommands are not preserved is
-`r9term-desktop --enrolled-profile my-mac` (**integration pending** with WS-B).
-Either spelling uses the saved enrolled profile (static secret, signed
-certificate, domain PSK, Pi server public key, domain, user and endpoint).
-Reconnecting never generates a new client key or asks the Pi to reissue a
-certificate.
+The equivalent flag form is `r9term-desktop --enrolled-profile my-mac`. Both
+use the saved enrolled profile (static secret, signed certificate, domain PSK,
+Pi server public key, domain, user and endpoint). Reconnecting never generates
+a new client key or asks the Pi to reissue a certificate.
 
 ## 5. Existing pinned and `profile-v2` modes are unchanged
 
@@ -295,9 +296,8 @@ Recovery steps:
 ## 8. Bare-metal acceptance procedure (hardware-pending)
 
 > **Status: hardware-pending.** No bare-metal pass is claimed in this branch.
-> The commands below are the required Pi + desktop procedure; the enrolled
-> subcommands and endpoint override must be reconciled with WS-A/WS-B before
-> execution.
+> The commands below are the required Pi + desktop procedure using the
+> implemented flags above.
 
 On the Pi (default image, serial console logged):
 

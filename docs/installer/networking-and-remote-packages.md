@@ -12,13 +12,14 @@ Authoritative design:
 [`r9pkgs/README.md`](../r9pkgs/README.md); multi-NIC/Wi-Fi interface contract:
 [`netmgr-and-startup-layout-contract.md`](../netmgr-and-startup-layout-contract.md).
 
-> **Integration status.** This guide describes the approved contract. The
-> remote package client, remote cache path/CLI flags, per-NIC SLAAC/RA schema
-> control (beyond the current `networking.ipv6.slaac` +
-> `networking.interfaces.<nic>.ipv6LinkLocal` fields) and exact wizard control
-> names are owned by WS-B/WS-G and are **integration pending**. The semantics
-> and safety boundaries below are normative; exact spellings are reconciled by
-> the orchestrator. No implementation-specific cache path is assumed here.
+> **Implementation.** The networking model/live seam is `inst::network`
+> (per-NIC DHCPv4/static IPv4, per-NIC IPv6 SLAAC/RA, Wi-Fi via netmgr/factotum
+> wire formats, route precedence, staged connectivity checks). Remote package
+> staging is `inst::remote_pkg` (signed `R9PKG01` verification, BLAKE3/source
+> tree checks, `.part` resume, atomic rename, `.r9-install-stage.lock`, free
+> space checks). Staged files are `pkgs.idx`, `pkgs-store/<64hex>` and
+> `pkgs.verified`; the trusted key comes from `system.pkgIndexPubkey` or
+> `--package-pubkey`, never from the untrusted index alone.
 
 ## 1. Per-NIC IPv4 and IPv6
 
@@ -62,11 +63,11 @@ path in this flow. Do not describe or test IPv6 behavior as DHCPv6; expected
 evidence is a SLAAC address derived from an RA and/or link-local address, and
 the per-NIC `ipv6LinkLocal`/global SLAAC declarations.
 
-> **Schema note (integration pending).** The plan specifies per-NIC IPv6
-> SLAAC/RA control. The current schema exposes `networking.ipv6.slaac` as a
-> global boolean and `networking.interfaces.<nic>.ipv6LinkLocal` per NIC; the
-> final per-NIC SLAAC/RA option spelling must be reconciled by WS-B/WS-G. This
-> does not change the no-stateful-DHCPv6 boundary.
+> **Schema note.** The Nix schema exposes `networking.ipv6.slaac` (global
+> boolean) and `networking.interfaces.<nic>.ipv6LinkLocal` per NIC; the
+> installer network model and live controller carry per-NIC SLAAC/RA state
+> (`NicConfig.ipv6_slaac` / `ipv6_ra`) and apply it per interface. This does
+> not change the no-stateful-DHCPv6 boundary.
 
 ## 2. Wired and wireless coexistence and route precedence
 
@@ -158,11 +159,13 @@ package client:
 The canonical `R9PKG01` record carries `magic = "R9PKG01"`, architecture
 (`amd64` / `arm64`), `created_unix`, sorted entries `(name, version,
 venti_score_hex64, layer, bins[], tree_root)` and a 64-byte Ed25519 signature
-over the canonical body. `system.pkgIndex` selects the index path (local path
-or `/n/dom/<dom>/pkgs/<arch>.idx`); the wizard selects whether that reference is
-satisfied locally or fetched remotely. The exact trust-anchor selection
-(authority/join root CA public key) and remote client CLI/cache path are WS-G
-integration points.
+over the canonical body. `system.pkgIndex` selects the local index path or
+`/n/dom/<dom>/pkgs/<arch>.idx`; the wizard selects local vs remote source. The
+trust anchor is `system.pkgIndexPubkey` (falling back to the existing
+mesh root CA pin for legacy images) or explicit `--package-pubkey`. The
+remote client is `inst::remote_pkg` (`PackageSource::local/venti/remote`,
+`stage_packages`, `verify_staged_packages`), with HTTPS through the existing
+rustls stack and an injectable local/Venti source for tests.
 
 #### Verification requirements
 

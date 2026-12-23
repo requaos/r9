@@ -23,15 +23,12 @@ Companion guides in this directory:
 - [Acceptance checklist and negative matrix](acceptance.md) — host, composed
   and bare-metal checks, including the hardware-pending Pi evidence.
 
-> **Integration status.** This documentation set is part of the parallel
-> installer test/documentation workstream. Any exact flag, path or command
-> marked *integration pending* below is an assumed spelling that the
-> implementing workstreams must reconcile; the semantics come from the plans.
-> In particular, the image full/tiny selector, the explicit factory-reset
-> primitive, the per-NIC SLAAC/RA option, `meshsetup` endpoint override and the
-> `r9term-desktop` enrolled subcommands are owned by their respective
-> workstreams. See the acceptance checklist for the evidence that remains
-> hardware-pending; this branch claims host checks only.
+> **Status.** The host implementation and composed Python/host seams for the
+> installer, factory reset, shared catalog, layout editor, enrolled `r9term`
+> login, `meshsetup`, networking and remote package staging are integrated and
+> covered by host tests. Raspberry Pi 4B QEMU/bare-metal evidence remains
+> **hardware-pending**; see [acceptance.md](acceptance.md). The semantics below
+> follow the approved plans and the implementation's exact flags are used.
 
 ## 1. Boot model: `gen-0000` vs configured generations
 
@@ -327,26 +324,44 @@ r9-rebuild generations
 r9-rebuild status
 ```
 
-The destructive primitive is an explicit `factory-reset` path separate from
-normal `r9-rebuild install` (WS-D; the assumed shape is
-`r9-rebuild factory-reset --config <path> --yes`, **integration pending** for
-the exact flag spelling). The installer maps its typed destructive
-confirmation to that authorization instead of relying on the existing additive
-`--yes` flag. Normal `install`, `switch` and `rollback` behavior remains
-unchanged.
+The destructive primitive is a separate `r9-rebuild factory-reset` path:
 
-The wizard's non-interactive/dry-run flags currently available to `inst` are:
+```text
+r9-rebuild factory-reset --stage-dir <dir> [--config <dir>/configuration.nix]
+  [--root <target-root>] [--disk <whole-disk-device>] [--nvram <device>]
+  [--pkg-pubkey <64hex>] [--arch <x86_64|aarch64>]
+  --yes|--confirm-reset [--no-reboot|--reboot]
+```
+
+It requires a complete pre-erasure stage (`configuration.nix`, `hardware.nix`,
+signed `pkgs.idx`, `pkgs.verified`, and every selected `pkgs-store/<score>`
+blob) and verifies all of it before any destructive write. `--yes` is this
+command's explicit confirmation; the installer passes `--confirm-reset` after
+the wizard's typed destructive confirmation and never treats the additive
+`install --yes` flag as factory-reset authorization. Normal `install`, `switch`
+and `rollback` behavior remains unchanged.
+
+The wizard's CLI flags include:
 
 ```text
 inst --tui | --gui | --non-interactive [--dry-run] [--stage-dir <dir>]
-     [--root <dir>] [--fossil-root <device>] [--sysname <name>]
-     [--domain <domain>] [--topology 1a|1b|2] [--disk <index>|--diskless]
-     [--arch <x86_64|aarch64>] [--r9-rebuild <path>] [--yes]
+     [--root <dir>] [--disk-device <device>] [--fossil-root <device>]
+     [--sysname <name>] [--domain <domain>] [--topology 1a|1b|2]
+     [--disk <index>|--diskless] [--arch <x86_64|aarch64>]
+     [--r9-rebuild <path>] [--yes]
+     [--factory-reset --confirm-reset ERASE] [--password-file <path>]
+     [--user <name>] [--uid <n>]
+     [--package-source-dir <dir> | --package-index-url <url>]
+     [--package-pubkey <64hex>] [--join-bundle <path>]
+     [--join-material-dir <dir>] [--mesh-endpoint <ipv4>]
 ```
 
 `--yes` authorizes the existing additive/normal install path; it is not the
-factory-reset confirmation. Use the `gen-0000` wizard (or the separate
-factory-reset primitive once its flags are finalized) for destructive work.
+factory-reset confirmation. Interactive GUI/TUI confirmation sets the explicit
+factory-reset authorization; non-interactive destructive runs require
+`--factory-reset --confirm-reset ERASE`. Package blobs and mesh identity are
+staged before `r9-rebuild factory-reset` is invoked; a staging/network failure
+never invokes the destructive command.
 
 ## 5. Host build and tests
 
@@ -377,18 +392,18 @@ staging only; it does not claim a QEMU guest or bare-metal pass.
 
 > **Status: hardware-pending.** The commands and expected evidence below are
 > the required bare-metal acceptance procedure. No hardware run is recorded in
-> this branch. The image full/tiny selector is **integration pending** (WS-A);
-> the `--installer full|tiny` spelling below is assumed for reconciliation with
-> the actual `mk-rpi4-sdcard`/image app.
+> this branch. The image selector builds `rpi4b-installer-full` or
+> `rpi4b-installer-tiny` and bundles its `root.img` with the SD card boot
+> partition.
 
 Build and flash a Raspberry Pi 4B SD card from the repository root with Nix:
 
 ```sh
-# Full offline installer image (assumed selector; reconcile with WS-A)
+# Full offline installer image (local package store, no network)
 nix run .#mk-rpi4-sdcard -- --config raspi4b --installer full \
   --fetch-firmware --flash /dev/diskN
 
-# Tiny network-only installer image (assumed selector; reconcile with WS-A)
+# Tiny network-only installer image (verified signed remote packages)
 nix run .#mk-rpi4-sdcard -- --config raspi4b --installer tiny \
   --fetch-firmware --flash /dev/diskN
 ```
@@ -425,8 +440,7 @@ path refuses the host root disk. The serial console is GPIO 14 (TX), GPIO 15
    # state=stable and selected services running
 
    ls /cfg/r9
-   # install-complete marker present (assumed path /cfg/r9/install-complete;
-   # exact WS-A path to reconcile)
+   # /cfg/r9/install-complete contains: R9INSTALL01 / gen-0001 / <digest>
    ```
 
    Verify the selected `services.desktop` values in `/cfg/r9/configuration.nix`

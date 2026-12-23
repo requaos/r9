@@ -132,7 +132,6 @@ evidence separately.
   `115200 8N1` on GPIO 14 TX / GPIO 15 RX / GND:
 
   ```sh
-  # Assumed full/tiny selectors pending WS-A reconciliation:
   nix run .#mk-rpi4-sdcard -- --config raspi4b --installer full \
     --fetch-firmware --flash /dev/diskN
   nix run .#mk-rpi4-sdcard -- --config raspi4b --installer tiny \
@@ -155,7 +154,8 @@ evidence separately.
   ls /cfg/r9                   # install-complete marker present
   ```
 
-  The marker path is assumed `/cfg/r9/install-complete` pending WS-A. Expected:
+  The marker `/cfg/r9/install-complete` is `R9INSTALL01` + passed gen-NNNN +
+  generation digest. Expected:
   new password login succeeds, selected `services.desktop` settings and
   auto-start windows appear in saved workspaces at scaled positions/sizes on
   the real desktop.
@@ -254,9 +254,13 @@ behavior, and preserved state/recovery.
   catalog/GUI/layout, WS-A/WS-B/WS-E mesh enrollment and r9term enrolled handshake,
   and the existing two-stage installer gate as regression. Rows marked
   `pending-integration` must not be reported as passed until those land.
+  Host-level composed seams (stage → verify → seed → genesis, package staging
+  negatives, meshsetup, layout editor, enrolled handshake, route/connectivity
+  models) are exercised by the focused host suites; guest/QEMU rows remain
+  pending until run.
 - **Bare-metal evidence** (A25–A31) is **hardware-pending**: no Pi 4B or
   macOS/Linux enrolled-client run is recorded in this branch. Exact commands
-  and expected serial/console/rc evidence are above; reconcile assumed
+  and expected serial/console/rc evidence are above; the implemented flags are
   `--installer full|tiny`, `/cfg/r9/install-complete`, `meshsetup` endpoint
-  override and `r9term-desktop enroll`/`connect` spellings with the
-  implementing branches before running.
+  override (`--address`/`--nic`/`--wireless`/`--wired`) and
+  `r9term-desktop enroll --name`/`connect --name`.
