@@ -3169,13 +3169,21 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
     let mut input = EventLoop::new();
     let mut view = InstGui::new(core, width, height);
     view.set_network_integration(Box::new(crate::net_bridge::LiveNetworkIntegration::new()));
+    let mut dirty = true;
     loop {
-        window.draw(&view.build_scene()).map_err(|err| err.to_string())?;
+        if dirty {
+            window.draw(&view.build_scene()).map_err(|err| err.to_string())?;
+            window.request_present();
+            dirty = false;
+        }
         let event = rx.recv().map_err(|_| "input closed".to_owned())?;
         match event {
             GuiInput::Key(key) => {
                 if let PlatformEvent::KeyDown(event) = input.push_key(key) {
                     let action = view.handle_key(&event);
+                    if action != GuiAction::None {
+                        dirty = true;
+                    }
                     if let Some(outcome) = gui_action(&mut view, action)? {
                         return Ok(outcome);
                     }
@@ -3188,10 +3196,14 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
                     if let Some((w, h)) = window.reattach().map_err(|err| err.to_string())? {
                         view.resize(w, h);
                     }
+                    dirty = true;
                     continue;
                 }
                 for event in window.handle_mouse(packet) {
                     let action = view.handle_platform_event(&event);
+                    if action != GuiAction::None {
+                        dirty = true;
+                    }
                     if let Some(outcome) = gui_action(&mut view, action)? {
                         return Ok(outcome);
                     }

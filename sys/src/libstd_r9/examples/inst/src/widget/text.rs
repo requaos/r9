@@ -9,8 +9,10 @@
 //! stores secret text in scene primitives.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use r9_draw::{Color, Rectangle};
+use r9_font::UiFont;
 use r9_gpui::atlas::{AtlasError, AtlasKind, AtlasTile, GlyphAtlas, GlyphKey};
 use r9_gpui::scene::{MonochromeSprite, Scene, ScenePrimitive};
 
@@ -95,11 +97,16 @@ fn byte_index(text: &str, char_index: usize) -> usize {
     text.char_indices().nth(char_index).map_or(text.len(), |(index, _)| index)
 }
 
-/// A 5x7 monochrome glyph cache that emits real [`MonochromeSprite`]
-/// primitives and remembers the visible text painted in the current frame.
+/// A monochrome glyph cache that emits real [`MonochromeSprite`] primitives
+/// and remembers the visible text painted in the current frame.  When the
+/// configured TTF face (`r9-font`: Hack Nerd Font Mono with lazy DejaVu
+/// fallback) is present, glyphs rasterize into one cell; otherwise the
+/// builtin 5x7 table is the fallback.
 pub struct TextPainter {
     atlas: RefCell<GlyphAtlas>,
     font_id: u32,
+    font: &'static UiFont,
+    glyphs: RefCell<HashMap<(char, i32), (AtlasTile, Vec<u8>, i32, i32)>>,
     log: RefCell<Vec<String>>,
 }
 
@@ -109,7 +116,17 @@ impl TextPainter {
     }
 
     pub fn with_atlas(atlas: GlyphAtlas) -> Self {
-        Self { atlas: RefCell::new(atlas), font_id: 1, log: RefCell::new(Vec::new()) }
+        Self::with_font(atlas, UiFont::active())
+    }
+
+    pub fn with_font(atlas: GlyphAtlas, font: &'static UiFont) -> Self {
+        Self {
+            atlas: RefCell::new(atlas),
+            font_id: 1,
+            font,
+            glyphs: RefCell::new(HashMap::new()),
+            log: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn begin_frame(&self) {
@@ -178,13 +195,13 @@ impl TextPainter {
             }
             if ch != ' '
                 && ch != '\n'
-                && let Some((tile, mask)) = self.glyph_tile(ch, scale)
+                && let Some((tile, mask, gw, gh)) = self.glyph_tile(ch, scale)
             {
                 let bounds = Rectangle::from_coords(
                     cx,
                     y,
-                    (cx + GLYPH_W * scale).min(clip.max.x),
-                    (y + GLYPH_H * scale).min(clip.max.y),
+                    (cx + gw).min(clip.max.x),
+                    (y + gh).min(clip.max.y),
                 );
                 if !bounds.is_empty() {
                     let mut sprite = MonochromeSprite::new(bounds, tile, color).with_mask(mask);
@@ -244,8 +261,30 @@ impl TextPainter {
         }
     }
 
-    fn glyph_tile(&self, ch: char, scale: i32) -> Option<(AtlasTile, Vec<u8>)> {
+    fn glyph_tile(&self, ch: char, scale: i32) -> Option<(AtlasTile, Vec<u8>, i32, i32)> {
+        if let Some((tile, mask, gw, gh)) = self.glyphs.borrow().get(&(ch, scale)).cloned() {
+            return Some((tile, mask, gw, gh));
+        }
         let key = GlyphKey::new(self.font_id, ch as u32, scale as u16, AtlasKind::Monochrome);
+        if self.font.has_ttf() {
+            let w = (CELL_W * scale) as u32;
+            let h = (CELL_H * scale) as u32;
+            let mut coverage = vec![0u8; (w * h) as usize];
+            let px = 9.0 * scale as f32;
+            let mut buf = [0u8; 4];
+            let text = ch.encode_utf8(&mut buf);
+            let rendered = self.font.draw_alpha(0, 0, px, text, |x, y, a| {
+                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
+                    let idx = (y as usize) * (w as usize) + x as usize;
+                    if a > coverage[idx] {
+                        coverage[idx] = a;
+                    }
+                }
+            });
+            if rendered.is_some() {
+                return self.store_glyph(ch, scale, key, w, h, coverage);
+            }
+        }
         let rows = glyph_rows(ch);
         let w = (GLYPH_W as u32) * scale as u32;
         let h = (GLYPH_H as u32) * scale as u32;
@@ -265,19 +304,34 @@ impl TextPainter {
                 }
             }
         }
+        self.store_glyph(ch, scale, key, w, h, coverage)
+    }
+
+    fn store_glyph(
+        &self,
+        ch: char,
+        scale: i32,
+        key: GlyphKey,
+        w: u32,
+        h: u32,
+        coverage: Vec<u8>,
+    ) -> Option<(AtlasTile, Vec<u8>, i32, i32)> {
         let mut atlas = self.atlas.borrow_mut();
-        if let Some(tile) = atlas.tile(&key) {
-            return Some((tile, coverage));
-        }
-        let inserted = atlas.insert(key, w, h, &coverage);
-        match inserted {
-            Ok(tile) => Some((tile, coverage)),
-            Err(AtlasError::Exhausted) => {
-                atlas.clear_plane(AtlasKind::Monochrome);
-                atlas.insert(key, w, h, &coverage).ok().map(|tile| (tile, coverage))
-            }
-            Err(_) => None,
-        }
+        let tile = match atlas.tile(&key) {
+            Some(tile) => tile,
+            None => match atlas.insert(key, w, h, &coverage) {
+                Ok(tile) => tile,
+                Err(AtlasError::Exhausted) => {
+                    atlas.clear_plane(AtlasKind::Monochrome);
+                    atlas.insert(key, w, h, &coverage).ok()?
+                }
+                Err(_) => return None,
+            },
+        };
+        let gw = w as i32;
+        let gh = h as i32;
+        self.glyphs.borrow_mut().insert((ch, scale), (tile, coverage.clone(), gw, gh));
+        Some((tile, coverage, gw, gh))
     }
 }
 
@@ -473,12 +527,48 @@ mod tests {
             .collect();
         assert_eq!(sprites.len(), 3);
         for sprite in &sprites {
-            assert_eq!(sprite.mask.len(), (GLYPH_W * GLYPH_H) as usize);
+            assert!(sprite.mask.len() >= (GLYPH_W * GLYPH_H) as usize);
             assert!(sprite.mask.iter().any(|&byte| byte != 0), "blank glyph mask");
         }
         assert!(scene.primitives().iter().all(|p| !matches!(p, ScenePrimitive::Quad(_))));
         assert!(painter.visible_text().contains("Aa1"));
         assert!(painter.atlas_pending() > 0);
+    }
+
+    #[test]
+    fn ttf_painter_uses_cell_masks_and_hack_descenders() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../../xtask/fixtures/fonts/nerd");
+        let font: &'static UiFont = Box::leak(Box::new(UiFont::from_paths(
+            &[
+                format!("{dir}/HackNerdFontMono-Regular.ttf"),
+                format!("{dir}/DejaVuSansMNerdFontMono-Regular.ttf"),
+            ],
+            16.0,
+            true,
+        )));
+        assert!(font.has_ttf(), "Hack Nerd Font Mono fixture did not load");
+        let painter = TextPainter::with_font(GlyphAtlas::with_size(1, 2, 1024, 1024), font);
+        let mut scene = Scene::new(rectangle_simple());
+        painter.begin_frame();
+        let clip = r9_draw::Rectangle::from_coords(0, 0, 200, 40);
+        painter.draw_text(&mut scene, clip, 2, 2, "pg", Color::WHITE, 1);
+        let sprites: Vec<_> = scene
+            .primitives()
+            .iter()
+            .filter_map(|primitive| match primitive {
+                ScenePrimitive::MonochromeSprite(sprite) => Some(sprite),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sprites.len(), 2);
+        for sprite in &sprites {
+            assert_eq!(sprite.mask.len(), (CELL_W * CELL_H) as usize);
+            assert!(sprite.mask.iter().any(|&byte| byte != 0), "blank glyph mask");
+        }
+        let g = &sprites[1];
+        let bottom_lit = (8..CELL_H as usize)
+            .any(|row| (0..CELL_W as usize).any(|col| g.mask[row * CELL_W as usize + col] != 0));
+        assert!(bottom_lit, "g has no descender pixels in the bottom rows");
     }
 
     fn rectangle_simple() -> r9_draw::Rectangle {

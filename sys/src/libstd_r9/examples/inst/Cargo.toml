@@ -21,6 +21,7 @@ r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
 r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
 meshsetup = { path = "../meshsetup" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
+r9-font = { path = "../../../lib/r9-font" }
 r9-draw = { path = "../../../lib/r9-draw" }
 crypto = { path = "../../../../../crypto" }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
