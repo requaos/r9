@@ -235,7 +235,7 @@ limiting are not implemented until P1 (Phase 22).
 ### 8.2 Downgrade negotiation, required-feature mount policy and legacy retry
 
 An on-path adversary can strip or replace the optional `Tversion`/`Rversion` tails to force a legacy
-or zero feature mask and silently disable a guarantee a mount required.  The locked P0 encoding
+or zero feature mask and silently disable a guarantee a mount required.  The approved P0 encoding
 accepts only `Tversion` trailing lengths 0 or 4 and `Rversion` trailing lengths 0, 2 (epoch) or 6
 (epoch plus mask); a missing mask means zero; the negotiated mask is `client & server &
 dependency_closure(client & server)` and must be a subset of the client offer [SPEC §2.1]
