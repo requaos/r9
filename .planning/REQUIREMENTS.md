@@ -277,6 +277,21 @@ The owner's scale target for storage (set 2026-11-27, recorded here 2026-11-28).
 - [x] **SHL-04**: Native `#![forbid(unsafe_code)]` `r9-starship` (`/bin/starship`) reads standard `starship.toml` (manual user file or Nix-generated `svc/starship.toml`), renders presets/palettes/24-bit styles/Nerd Font symbols/core + `r9_mesh`/`r9_generation` modules, and runs in both one-shot CLI and `/srv/starship` warm daemon modes with live TOML hot-reload
 - [x] **SHL-05**: `r9-starship` and `r9-nerd-fonts` are registered in `r9pkgs` (1:1 Nix/Rust parity), `programs.rc` and `programs.starship` (full `starship.toml` schema + `extraToml`) pass `tools/nixcfg-parity`, and `r9-rebuild` materializes deterministic `svc/rc.cfg`, `svc/starship.toml`, `svc/starship.rc`, and optional `starship` daemon supervisor unit
 
+### 9P2000.aead Resilience Program (Phases 21-30)
+
+*Added 2026-12-23 at P0.11 execution intake per `docs/9p2000-aead-improvements-spec.md` and `docs/9p2000-aead-improvements-implementation-plan.md`. Local program labels map P0 -> Phase 21, P1 -> Phase 22, P2 -> Phase 23, P3 -> Phase 24, P4A -> Phase 25, P4B -> Phase 26, P5A -> Phase 27, P5B -> Phase 28, P6A -> Phase 29, P6C -> Phase 30; all gates from the implementation plan are listed under the matching phases in `.planning/ROADMAP.md`. P6B (shared-file reconstruction) is future work requiring a separately locked manifest specification and has no requirement ID or GSD phase until then. All feature masks default to zero; P0 advertises no feature bit until its implementing phase lands.*
+
+- [ ] **AEAD-01**: P0 Common Protocol Foundations (Phase 21) — exact current wire documentation (including §6.3.3 lease body strict checked `num_blocks * 8` validation), locked `Tversion`/`Rversion` feature tails and negotiation/required-feature policy, detailed ingress outcomes, extension preservation, callback pending-kind/ordered Control and idle-pump foundations, monotonic timers, and `r9term-proto` advisory skip; feature bits remain zero/disabled; P0.11 execution intake done 2026-12-23, P0.10 docs/RFC/threat model done, P0 gates open
+- [ ] **AEAD-02**: P1 Reliable Datagram BulkPage (Phase 22) — authenticated cumulative/selective ACKs, Stage-1-verified NACKs, exact-byte retransmission, bounded retained memory, standalone/piggybacked Metadata ACKs, backoff, and safe bidirectional rekey drain/cancellation (Planned)
+- [ ] **AEAD-03**: P2 BulkPage Multipath Scheduling and Failover (Phase 23) — four-route authenticated `MeshPeer` table, per-stream/RPC affinity, one outstanding frame per stream, exact-inner-packet failover, rekey-only `path_epoch_le`, and global replay/byte windows (Planned)
+- [ ] **AEAD-04**: P3 RAS Callbacks and Binary Producers (Phase 24) — typed RAS callbacks over Control isolated from leases, tag/kind correlation, deduplication, bounded event ring and `/dev/ras`, plus `EXT_OBINARY` open-time producer paths (Planned)
+- [ ] **AEAD-05**: P4A Pager Integrity Manifests and Recovery (Phase 25) — authority-bound `EXT_PAGE_MANIFEST` verification of exact 4 KiB materialized pages, ticket sidecars, quarantine, and out-of-trap refetch (Planned)
+- [ ] **AEAD-06**: P4B NUMA-Local Allocation (Phase 26) — firmware-derived memory domains, domain-aware `port::palloc`, local-first allocation with remote fallback, and domain-safe superpages outside in-place guarantees (Planned)
+- [ ] **AEAD-07**: P5A Lease Correctness and Durable Sync (Phase 27) — real exclusive grants/revocation, complete dirty tracking, generation-fenced writes via `EXT_LEASE_FENCE`, and `Tsync`/`Rsync` four-tier durability with validated ACKs (Planned)
+- [ ] **AEAD-08**: P5B NVMe Burst Journal and Asynchronous Drain (Phase 28) — versioned persistent journal, flush/FUA propagation, local-commit `Rwrite`, bounded asynchronous drain, sticky errors, and recovery/quarantine (Planned)
+- [ ] **AEAD-09**: P6A Rank-Private Checkpoint Sharding (Phase 29) — deterministic rank/run/layer selection, create-then-stream compound mutation, rank isolation, and explicit non-reconstruction rule (Planned)
+- [ ] **AEAD-10**: P6C I/O Forwarding Aggregation (Phase 30) — bounded upstream forwarding proxy with per-principal isolation, ordering preservation, durability-tier semantics, and generation fences (Planned)
+
 
 ## Retired by the 2026-11-25 rescope
 
@@ -452,3 +467,15 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | SHL-03 | Phase 20 | Complete (`3d23f339`, `fac738ad`, `848d1811`: `$history` + completion autosuggestions, `fn prompt`, `$r9_cmd_ms`, ANSI width) |
 | SHL-04 | Phase 20 | Complete (`82d7c44e`, `0228efef`, `407525b1`, `2bff5123`: native `r9-starship` `starship.toml` engine, CLI + `/srv/starship` daemon hot reload) |
 | SHL-05 | Phase 20 | Complete (`6d23e74d`, `25190c76`, `bc7bf883`, `f06d8e2f`: `r9pkgs`/`r9-nixcfg` parity + `r9-rebuild` `rc.cfg`/`starship.toml`/`starship.rc` + unit; parity, licenses, retire-check, xtask and smoke gates PASS) |
+| AEAD-01 | Phase 21 | In progress — P0.11 execution intake registered 2026-12-23; P0.10 threat model/RFC status matrix/docs landed; P0 gates open; feature bits remain zero/disabled |
+| AEAD-02 | Phase 22 | Planned |
+| AEAD-03 | Phase 23 | Planned |
+| AEAD-04 | Phase 24 | Planned |
+| AEAD-05 | Phase 25 | Planned |
+| AEAD-06 | Phase 26 | Planned |
+| AEAD-07 | Phase 27 | Planned |
+| AEAD-08 | Phase 28 | Planned |
+| AEAD-09 | Phase 29 | Planned |
+| AEAD-10 | Phase 30 | Planned |
+
+*P6B (shared-file reconstruction) is future work requiring a separately locked manifest specification; it has no requirement ID or GSD phase in this milestone.*

@@ -30,6 +30,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
 - 🚧 **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 in-repo cutover & Phase 18 post-retirement audit complete; Phase 15 `SELF-03`/`SELF-05` complete, native self-hosting `SELF-01/02/04/06` remaining)
 - **v4.1 Datacenter Discovery, Binary Wire Producers, Telescope & Modern Shell** - Phases 19-20 (planned: Phase 19 `SITE-01`, `OBIN-01`, `TELE-01`; Phase 20 `SHL-01`..`SHL-05` modern `rc`, 24-bit/Nerd Font terminal, native `r9-starship`)
+- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (Phase 21 P0 foundations in progress at execution intake; Phases 22-30 planned; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -515,6 +516,206 @@ Plans:
 - [x] `20-03` (Wave 3) — Standalone `#![forbid(unsafe_code)]` `examples/r9-starship` crate: standard `starship.toml` parser, presets/palettes/24-bit styles, core + `r9_mesh`/`r9_generation` modules, CLI & `/srv/starship` daemon (`SHL-04`)
 - [x] `20-04` (Wave 4) — `r9pkgs` (`r9-starship`, `r9-nerd-fonts`), `r9-nixcfg` + `nix/modules/r9/` (`programs.rc`, `programs.starship`), `r9-rebuild` (`svc/rc.cfg`, `svc/starship.toml`, `svc/starship.rc`), `nixcfg-parity` & live `aarch64` desktop gate (`SHL-05`)
 
+### v4.2 9P2000.aead Resilience Program (Phase 21 In Progress; Phases 22-30 Planned)
+
+**Milestone Goal:** Deliver the locked 9P2000.aead resilience program in phases P0-P6C: common protocol foundations, reliable datagram BulkPage, BulkPage multipath, RAS callbacks and binary producers, pager integrity manifests, NUMA-local allocation, lease correctness and durable sync, NVMe burst journal and asynchronous drain, rank-private checkpoint sharding, and I/O forwarding aggregation, without weakening legacy transport or the q35 boot-to-rio golden invariant.
+
+**Documents:** locked specification [`docs/9p2000-aead-improvements-spec.md`](../docs/9p2000-aead-improvements-spec.md); detailed plan [`docs/9p2000-aead-improvements-implementation-plan.md`](../docs/9p2000-aead-improvements-implementation-plan.md); live status [`.planning/aead-execution-dashboard.md`](aead-execution-dashboard.md).
+
+**Execution intake (P0.11, 2026-12-23):** These are new sequential GSD phase numbers 21-30 appended after completed Phases 1-20; no completed phase number is reused and existing execution state is unchanged. Local program labels map to GSD phases as follows. All feature masks default to zero, and P0 advertises no feature bit until its implementing phase lands. **P6B (shared-file reconstruction) is future work requiring a separately locked manifest specification; it has no GSD phase number or requirement ID yet.**
+
+| Local label | GSD phase | Phase title | Requirement | Status |
+|-------------|-----------|-------------|-------------|--------|
+| P0 | 21 | Common Protocol Foundations | AEAD-01 | In progress (P0.11 execution intake done; P0.10 docs/RFC/threat model done; P0 gates open; feature bits zero) |
+| P1 | 22 | Reliable Datagram BulkPage | AEAD-02 | Planned |
+| P2 | 23 | BulkPage Multipath Scheduling and Failover | AEAD-03 | Planned |
+| P3 | 24 | RAS Callbacks and Binary Producers | AEAD-04 | Planned |
+| P4A | 25 | Pager Integrity Manifests and Recovery | AEAD-05 | Planned |
+| P4B | 26 | NUMA-Local Allocation | AEAD-06 | Planned |
+| P5A | 27 | Lease Correctness and Durable Sync | AEAD-07 | Planned |
+| P5B | 28 | NVMe Burst Journal and Asynchronous Drain | AEAD-08 | Planned |
+| P6A | 29 | Rank-Private Checkpoint Sharding | AEAD-09 | Planned |
+| P6C | 30 | I/O Forwarding Aggregation | AEAD-10 | Planned |
+| P6B | — (future) | Future Shared-File Reconstruction | — (future) | Future work; requires a separately locked manifest specification |
+
+- [ ] **Phase 21: P0 - Common Protocol Foundations** - exact wire documentation, feature-tail negotiation, detailed ingress outcomes, extension preservation, asynchronous callback infrastructure, and monotonic timer/config primitives; feature bits remain zero/disabled (`AEAD-01`; P0 in progress, P0.10 and P0.11 done 2026-12-23)
+- [ ] **Phase 22: P1 - Reliable Datagram BulkPage** - authenticated cumulative/selective ACKs, Stage-1-verified NACKs, exact-byte retransmission, bounded memory, standalone ACKs, backoff, and safe rekey draining (`AEAD-02`)
+- [ ] **Phase 23: P2 - BulkPage Multipath Scheduling and Failover** - four-route table per authenticated `MeshPeer`, per-stream/RPC affinity, one outstanding frame per stream, and exact-inner-packet failover (`AEAD-03`)
+- [ ] **Phase 24: P3 - RAS Callbacks and Binary Producers** - typed `Tfault_event`/`Rfault_ack` callbacks over Control, bounded client event ring, `/dev/ras` devices, and `EXT_OBINARY` producer paths (`AEAD-04`)
+- [ ] **Phase 25: P4A - Pager Integrity Manifests and Recovery** - authority-bound `EXT_PAGE_MANIFEST` digests, ticket sidecars, commit-time verification, quarantine, and out-of-trap refetch (`AEAD-05`)
+- [ ] **Phase 26: P4B - NUMA-Local Allocation** - firmware-derived memory domains, domain-aware `port::palloc` pools, local-first allocation with remote fallback, and superpage domain boundaries (`AEAD-06`)
+- [ ] **Phase 27: P5A - Lease Correctness and Durable Sync** - propagated lease generations, exclusive-owner revocation, complete dirty tracking, `EXT_LEASE_FENCE`, and `Tsync`/`Rsync` four-tier durability (`AEAD-07`)
+- [ ] **Phase 28: P5B - NVMe Burst Journal and Asynchronous Drain** - persistent block-journal format, flush/FUA propagation, journal-committed synthetic `Rwrite`, bounded drain worker, sticky errors, and recovery/quarantine (`AEAD-08`)
+- [ ] **Phase 29: P6A - Rank-Private Checkpoint Sharding** - deterministic rank/layer selection with domain-separated BLAKE3, compound create-then-stream mutation, and explicit non-reconstruction rule (`AEAD-09`)
+- [ ] **Phase 30: P6C - I/O Forwarding Aggregation** - upstream `ExportVfs` proxy with per-principal isolation, bounded forwarding queues, ordering, durability tiers, and generation fences (`AEAD-10`)
+
+#### Phase 21: P0 - Common Protocol Foundations
+**Goal**: Establish exact current wire documentation, feature negotiation, detailed ingress outcomes, extension preservation, asynchronous callback infrastructure, and timer/configuration primitives without enabling the new features.
+**Depends on**: None
+**Requirements**: AEAD-01
+**Success Criteria** (what must be TRUE):
+  1. Legacy mounts are unchanged, every advertised feature bit is zero unless its later feature is present, and all P0 gates pass twice (`aead_lease_callback_wire_exact_lengths`, `aead_negotiate_feature_mask_intersection_and_legacy_fallback`, `aead_negotiate_required_feature_downgrade_is_refused`, `aead_transport_ingress_reports_stage_generation_lane_and_seq`, `aead_control_callback_pump_services_idle_client_in_order`, `aead_userland_unknown_advisory_records_skip_cleanly`).
+  2. Callback and ingress foundations have no behavior change for existing lease traffic beyond malformed-input rejection, and the RFC §6.3.3 body correction with strict checked `num_blocks * 8` range-length validation is current.
+  3. The locked `Tversion`/`Rversion` optional tails (trailing lengths 0/4 and 0/2/6), feature-bit registry bits 0-5, intersection/dependency closure, legacy retry, and full-version-frame transcript absorption are documented; all feature bits remain disabled in P0.
+**Gates (from implementation plan)**:
+- `aead_lease_callback_wire_exact_lengths`
+- `aead_negotiate_feature_mask_intersection_and_legacy_fallback`
+- `aead_negotiate_required_feature_downgrade_is_refused`
+- `aead_transport_ingress_reports_stage_generation_lane_and_seq`
+- `aead_control_callback_pump_services_idle_client_in_order`
+- `aead_userland_unknown_advisory_records_skip_cleanly`
+**Plans**: In progress at execution intake (2026-12-23): P0.11 roadmap/requirements/state registration done; P0.10 threat model, RFC status matrix and docs done; P0.1-P0.9 tracked in `.planning/aead-execution-dashboard.md`.
+
+#### Phase 22: P1 - Reliable Datagram BulkPage
+**Goal**: Implement authenticated cumulative/selective ACKs, verified-payload NACKs, exact-byte retransmission, bounded memory, standalone Metadata ACKs, backoff, and safe rekey draining.
+**Depends on**: Phase 21 (P0)
+**Requirements**: AEAD-02
+**Success Criteria** (what must be TRUE):
+  1. All P1 scenarios pass twice on default/scalar backends, retained memory never exceeds policy, legacy peers never receive ACK opcodes/TLVs, and no application commit is inferred from transport ACK alone (`aead_transport_stage1_verified_nack_and_cum_ack`, `aead_transport_retransmit_exact_bytes_and_sequence_floor`, `aead_transport_sack_sentinel_and_retirement_arithmetic`, `aead_transport_standalone_ack_metadata_no_loop`, `aead_transport_duplicate_valid_frame_refreshes_ack_without_redispatch`, `aead_transport_retained_byte_and_sequence_backpressure`, `aead_transport_rekey_drains_client_and_server_bulk_directions`, `aead_transport_rekey_cancel_valid_in_either_direction_before_cutover`, `aead_transport_rekey_marker_cancel_crossing_fails_closed`, `aead_transport_rekey_never_resumes_cutover_generation`, `aead_transport_tlv_overhead_never_exceeds_msize`).
+  2. `FEAT_DATAGRAM_WINDOW` and `FEAT_SACK_NACK` are enabled only by explicit mount/server policy after their gates pass.
+**Gates (from implementation plan)**:
+- `aead_transport_stage1_verified_nack_and_cum_ack`
+- `aead_transport_retransmit_exact_bytes_and_sequence_floor`
+- `aead_transport_sack_sentinel_and_retirement_arithmetic`
+- `aead_transport_standalone_ack_metadata_no_loop`
+- `aead_transport_duplicate_valid_frame_refreshes_ack_without_redispatch`
+- `aead_transport_retained_byte_and_sequence_backpressure`
+- `aead_transport_rekey_drains_client_and_server_bulk_directions`
+- `aead_transport_rekey_cancel_valid_in_either_direction_before_cutover`
+- `aead_transport_rekey_marker_cancel_crossing_fails_closed`
+- `aead_transport_rekey_never_resumes_cutover_generation`
+- `aead_transport_tlv_overhead_never_exceeds_msize`
+**Plans**: Planned (not yet decomposed; see implementation plan §5).
+
+#### Phase 23: P2 - BulkPage Multipath Scheduling and Failover
+**Goal**: Stripe independent BulkPage streams/RPCs over multiple authenticated datagram routes and retransmit at most one outstanding frame per stream onto a healthy alternate route.
+**Depends on**: Phase 22 (P1)
+**Requirements**: AEAD-03
+**Success Criteria** (what must be TRUE):
+  1. Two-route fault-injection and relevant multi-VM tests pass twice; Metadata and TCP behavior are unchanged (`aead_transport_multipath_striping_and_route_failover`, `aead_transport_multipath_one_outstanding_per_stream`, `aead_transport_route_failover_replays_identical_inner_packet`, `aead_transport_path_epoch_changes_only_on_rekey`, `aead_transport_multipath_respects_global_replay_and_byte_windows`).
+  2. `path_epoch_le` changes only on rekey; route failover uses a separate local `route_epoch`, and `FEAT_MULTIPATH` enables only after P1 failover and replay tests pass.
+**Gates (from implementation plan)**:
+- `aead_transport_multipath_striping_and_route_failover`
+- `aead_transport_multipath_one_outstanding_per_stream`
+- `aead_transport_route_failover_replays_identical_inner_packet`
+- `aead_transport_path_epoch_changes_only_on_rekey`
+- `aead_transport_multipath_respects_global_replay_and_byte_windows`
+**Plans**: Planned (not yet decomposed; see implementation plan §6).
+
+#### Phase 24: P3 - RAS Callbacks and Binary Producers
+**Goal**: Deliver proactive, typed RAS events over Control without touching lease state, and expose bounded binary telemetry through the Phase 19 `OBIN-01` architecture.
+**Depends on**: Phase 21 (P0); Phase 19 `OBIN-01` interfaces landed first or the required minimal open-time subset explicitly pulled into P3
+**Requirements**: AEAD-04
+**Success Criteria** (what must be TRUE):
+  1. Simulated and available hardware events arrive asynchronously, no lease state changes, malformed/truncated binary reads fail cleanly, and ASCII behavior is unchanged (`aead_control_proactive_fault_callback_delivers_ras`, `aead_control_ras_ack_correlation_never_mutates_lease`, `aead_control_ras_duplicate_ack_without_reenqueue`, `aead_control_ras_ring_overflow_accounting`, `aead_control_concurrent_producers_preserve_sequence_write_order`, `aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads`).
+  2. `FEAT_RAS_CALLBACKS` is negotiated as a session-wide all-kind subscription; RAS events use dedicated callback dispatch and never call the lease broker.
+**Gates (from implementation plan)**:
+- `aead_control_proactive_fault_callback_delivers_ras`
+- `aead_control_ras_ack_correlation_never_mutates_lease`
+- `aead_control_ras_duplicate_ack_without_reenqueue`
+- `aead_control_ras_ring_overflow_accounting`
+- `aead_control_concurrent_producers_preserve_sequence_write_order`
+- `aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads`
+**Plans**: Planned (not yet decomposed; see implementation plan §7).
+
+#### Phase 25: P4A - Pager Integrity Manifests and Recovery
+**Goal**: Verify the exact materialized 4 KiB page against an authority-bound digest and recover from post-ingress corruption outside trap context.
+**Depends on**: Phase 21 (P0), Phase 22 (P1)
+**Requirements**: AEAD-05
+**Success Criteria** (what must be TRUE):
+  1. Corruption is never committed, recovery performs no trap-context RPC, unmanifested pager staging follows mount policy, and migration/sparse/LZ4 behavior is unchanged (`aead_pager_catches_post_ingress_dram_bit_flip`, `aead_pager_manifest_rejects_wrong_identity_index_or_valid_len`, `aead_pager_short_tail_digest_covers_canonical_zero_suffix`, `aead_pager_worker_refetch_runs_outside_trap_context`, `aead_pager_corrupted_ticket_cannot_retry_unchanged`, `aead_pager_retiring_generation_mismatch_fails_closed`, `aead_pager_manifest_overhead_never_exceeds_msize`).
+  2. `FEAT_PAGE_MANIFEST` and `EXT_PAGE_MANIFEST` are implemented only when this phase lands; no unmanifested page is lazily staged under a mount requiring manifest integrity.
+**Gates (from implementation plan)**:
+- `aead_pager_catches_post_ingress_dram_bit_flip`
+- `aead_pager_manifest_rejects_wrong_identity_index_or_valid_len`
+- `aead_pager_short_tail_digest_covers_canonical_zero_suffix`
+- `aead_pager_worker_refetch_runs_outside_trap_context`
+- `aead_pager_corrupted_ticket_cannot_retry_unchanged`
+- `aead_pager_retiring_generation_mismatch_fails_closed`
+- `aead_pager_manifest_overhead_never_exceeds_msize`
+**Plans**: Planned (not yet decomposed; see implementation plan §8).
+
+#### Phase 26: P4B - NUMA-Local Allocation
+**Goal**: Add firmware-derived memory domains and local-first consumer-frame allocation without changing correctness or claiming locality for in-place pages.
+**Depends on**: Phase 21 (P0); no wire feature depends on P4B
+**Requirements**: AEAD-06
+**Success Criteria** (what must be TRUE):
+  1. Simulated and available firmware-topology tests pass twice, single-domain behavior is unchanged, and no local-memory shortage causes premature failure while remote memory is available (`numa_local_allocation_and_remote_fallback`, `numa_free_returns_to_origin_domain`, `numa_pin_highwater_eviction_and_zeroing_preserved`, `numa_superpage_never_spans_domains`, `numa_out_of_place_fault_frame_is_fault_local`, `numa_single_domain_fallback_is_unchanged`).
+  2. NUMA has no wire-negotiation bit; in-place pages remain at staging placement and outside the fault-local guarantee.
+**Gates (from implementation plan)**:
+- `numa_local_allocation_and_remote_fallback`
+- `numa_free_returns_to_origin_domain`
+- `numa_pin_highwater_eviction_and_zeroing_preserved`
+- `numa_superpage_never_spans_domains`
+- `numa_out_of_place_fault_frame_is_fault_local`
+- `numa_single_domain_fallback_is_unchanged`
+**Plans**: Planned (not yet decomposed; see implementation plan §9).
+
+#### Phase 27: P5A - Lease Correctness and Durable Sync
+**Goal**: Establish real exclusive-write grants/revocation, complete dirty tracking, generation-fenced writes, and the four-tier durability contract before introducing asynchronous local completion.
+**Depends on**: Phase 21 (P0), Phase 22 (P1), Phase 24 (P3)
+**Requirements**: AEAD-07
+**Success Criteria** (what must be TRUE):
+  1. Synchronous writes still work, exclusive grants/revokes are real, stale generations are rejected, and `Rsync` cannot complete before the VFS durability hook succeeds (`aead_lease_exclusive_grant_and_revoke_roundtrip`, `aead_lease_ack_validates_tag_kind_qid_generation_and_status`, `aead_lease_fenced_write_rejects_stale_client_or_generation`, `aead_tsync_success_means_exportvfs_durable_commit`, `aead_lease_revoke_timeout_never_emits_false_success`).
+  2. `EXT_LEASE_FENCE` bit 7 and the future sync opcodes land only in this phase; old peers fail closed on unknown mandatory bit 7.
+**Gates (from implementation plan)**:
+- `aead_lease_exclusive_grant_and_revoke_roundtrip`
+- `aead_lease_ack_validates_tag_kind_qid_generation_and_status`
+- `aead_lease_fenced_write_rejects_stale_client_or_generation`
+- `aead_tsync_success_means_exportvfs_durable_commit`
+- `aead_lease_revoke_timeout_never_emits_false_success`
+**Plans**: Planned (not yet decomposed; see implementation plan §10).
+
+#### Phase 28: P5B - NVMe Burst Journal and Asynchronous Drain
+**Goal**: Complete eligible writes after persistent local journal commit, drain asynchronously, and preserve coherence, recovery, and durability under revocation and crashes.
+**Depends on**: Phase 27 (P5A)
+**Requirements**: AEAD-08
+**Success Criteria** (what must be TRUE):
+  1. Every locally acknowledged record is remotely durable, recoverable, or explicitly quarantined after every tested failure; no stale write reaches a newer owner and no false revoke/close/sync success is emitted (`aead_lease_burst_buffer_flushes_before_revoke_ack`, `aead_burst_rwrite_waits_for_persistent_local_commit`, `aead_burst_stale_generation_never_overwrites_new_owner`, `aead_burst_revoke_timeout_quarantines_without_false_ack`, `aead_burst_crash_recovers_or_quarantines_every_committed_record`, `aead_burst_overlapping_writes_preserve_order`, `aead_burst_sync_close_and_ras_surface_sticky_errors`, `aead_burst_capacity_and_backpressure_are_bounded`).
+  2. `FEAT_BURST_FENCED_WRITES` bit 5 and `MNT_BURST_BUFFER` semantics land only when this phase's dependencies and gates pass.
+**Gates (from implementation plan)**:
+- `aead_lease_burst_buffer_flushes_before_revoke_ack`
+- `aead_burst_rwrite_waits_for_persistent_local_commit`
+- `aead_burst_stale_generation_never_overwrites_new_owner`
+- `aead_burst_revoke_timeout_quarantines_without_false_ack`
+- `aead_burst_crash_recovers_or_quarantines_every_committed_record`
+- `aead_burst_overlapping_writes_preserve_order`
+- `aead_burst_sync_close_and_ras_surface_sticky_errors`
+- `aead_burst_capacity_and_backpressure_are_bounded`
+**Plans**: Planned (not yet decomposed; see implementation plan §11).
+
+#### Phase 29: P6A - Rank-Private Checkpoint Sharding
+**Goal**: Distribute independent rank segments deterministically across union targets without pretending to reconstruct a shared file.
+**Depends on**: Phase 28 (P5B) for checkpoint durability semantics; basic union routing may be prototyped after Phase 21 (P0) but must not land before final dependency review
+**Requirements**: AEAD-09
+**Success Criteria** (what must be TRUE):
+  1. Deterministic rank/run/layer selection, rank isolation, degraded-target errors, compound mutation count, and read-back of every rank segment are gated (`aead_checkpoint_rank_private_shard_mapping`, `aead_checkpoint_create_then_stream_preserves_compound_contract`, `aead_checkpoint_never_merges_same_name_file_contents`, `aead_checkpoint_degraded_selected_layer_fails_cleanly`).
+  2. Rank-private sharding makes no shared-file claim; P6B remains future work requiring a separately locked manifest specification.
+**Gates (from implementation plan)**:
+- `aead_checkpoint_rank_private_shard_mapping`
+- `aead_checkpoint_create_then_stream_preserves_compound_contract`
+- `aead_checkpoint_never_merges_same_name_file_contents`
+- `aead_checkpoint_degraded_selected_layer_fails_cleanly`
+**Plans**: Planned (not yet decomposed; see implementation plan §12).
+
+#### Phase 30: P6C - I/O Forwarding Aggregation
+**Goal**: Add bounded upstream forwarding proxies without weakening identity, ordering, or durability.
+**Depends on**: Phase 28 (P5B)
+**Requirements**: AEAD-10
+**Success Criteria** (what must be TRUE):
+  1. Queue bounds, per-user isolation, overlap ordering, upstream failure, proxy restart, stale generation rejection, and end-to-end sync durability are gated (`aead_forwarding_preserves_principal_and_overlap_order`, `aead_forwarding_queue_and_backpressure_are_bounded`, `aead_forwarding_tsync_waits_for_upstream_durable_commit`, `aead_forwarding_stale_generation_is_rejected`, `aead_forwarding_failure_never_returns_false_success`).
+  2. `Tsync` drains the proxy queue and completes only after upstream Durable Commit; proxy failures produce sticky errors rather than false success.
+**Gates (from implementation plan)**:
+- `aead_forwarding_preserves_principal_and_overlap_order`
+- `aead_forwarding_queue_and_backpressure_are_bounded`
+- `aead_forwarding_tsync_waits_for_upstream_durable_commit`
+- `aead_forwarding_stale_generation_is_rejected`
+- `aead_forwarding_failure_never_returns_false_success`
+**Plans**: Planned (not yet decomposed; see implementation plan §14).
+
+#### P6B - Future Shared-File Reconstruction (Not Planned; Separately Locked Manifest Required)
+P6B is intentionally not implementation-ready and has no GSD phase number or requirement ID. Before it is planned, a separate manifest specification must be locked covering logical-to-physical byte-range mapping, manifest versioning/authority/crash consistency/snapshot semantics, concurrent rank completion and publication, read assembly/short reads/holes/degraded shards, lease/generation and burst-buffer interaction, and recovery from partially published checkpoints. Roaring `(parent_qid, name)` filters or deterministic union hashing are not substitutes for that manifest.
+
 ### Parallel Tracks (Decoupled — May Execute Concurrently With Core Kernel Phases)
 
 These tracks build on already-landed Phase 6 Wave 1 primitives (`crypto/src/{lane,noise_ik,cert}.rs`, `port/src/chan/`, `sys/src/libstd_r9/examples/{factotum,domctl,r9-9p}/`, `sys/src/lib/r9-nixcfg/`) and live in standalone host/userland workspaces (`tools/r9term/`, `sys/src/libstd_r9/examples/{domctl,enrollsrv,cpusrv,roadssrv}/`, `sys/src/lib/r9-rbac/`). They do **not** block and are **not** blocked by Phases 6 Waves 2–4, 7, 8, or 10–12 (except where a specific storage or GUI integration point is noted).
@@ -574,5 +775,16 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 6/6 | Complete (all 5 waves `18-01`..`18-05` merged `ad074146..79513238`, 116 non-merge commits; `UNSAFE-AUDIT.md`/`HowItWorks.md`/`README.md`/`WINDOWS.md` & `graphify-out/` synced; `#28` & `#29` fixed in `8c748a77`/`38c8720b`; `#27` tracked in `WINDOWS.md`; `18-SUMMARY.md`) | 2026-12-15 |
 | 19. Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing | v4.1 | 0/TBD | Planned (`SITE-01`, `OBIN-01`, `TELE-01` promoted from v2 on 2026-12-15) | - |
 | 20. Modern `rc` Shell, True-Color / Nerd Font Terminal and Native `starship.toml` Prompt Engine | v4.1 | 4/4 | Complete on `main` (`SHL-01`..`SHL-05`; `tools/nixcfg-parity` 100% PASS, `cargo xtask check`/`test-user` PASS, `audit_licenses.py` 512/512 PASS, `retire-check --strict` 5/5 PASS, `nix run .#boot-r9-smoke` PASS) | 2026-12-19 |
+| 21. P0 - Common Protocol Foundations | v4.2 | P0.10, P0.11 done / P0 in progress | In progress at execution intake 2026-12-23 (`AEAD-01`; P0.11 registration done, P0.10 docs/RFC/threat model done; feature bits zero; P0 gates open) | - |
+| 22. P1 - Reliable Datagram BulkPage | v4.2 | 0/TBD | Planned (`AEAD-02`) | - |
+| 23. P2 - BulkPage Multipath Scheduling and Failover | v4.2 | 0/TBD | Planned (`AEAD-03`) | - |
+| 24. P3 - RAS Callbacks and Binary Producers | v4.2 | 0/TBD | Planned (`AEAD-04`) | - |
+| 25. P4A - Pager Integrity Manifests and Recovery | v4.2 | 0/TBD | Planned (`AEAD-05`) | - |
+| 26. P4B - NUMA-Local Allocation | v4.2 | 0/TBD | Planned (`AEAD-06`) | - |
+| 27. P5A - Lease Correctness and Durable Sync | v4.2 | 0/TBD | Planned (`AEAD-07`) | - |
+| 28. P5B - NVMe Burst Journal and Asynchronous Drain | v4.2 | 0/TBD | Planned (`AEAD-08`) | - |
+| 29. P6A - Rank-Private Checkpoint Sharding | v4.2 | 0/TBD | Planned (`AEAD-09`) | - |
+| 30. P6C - I/O Forwarding Aggregation | v4.2 | 0/TBD | Planned (`AEAD-10`) | - |
+| P6B. Future Shared-File Reconstruction | v4.2 (future) | - | Future work; requires a separately locked manifest specification; no GSD phase or requirement ID yet | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 7/TBD | Merged to `main` 2026-12-11 (`track-m/mesh-enrollment`): `cert::verify_chain`, `domctl invite`, `enrollsrv`, `r9term-{proto,draw,vfs,android-ffi}` host cores, `cpusrv` bootstrap/clone core; Android UI, sealed mux, `#|` bridge and wgpu/r9-draw presenters remain | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac`, `domctl rbac`, `r9-roads` provider/CRL verifier and `roadssrv` wire/PENDING_POP/pairwise/CRL/single-operator core landed 2026-12-11; FROST, 9P VFS and `exportfs` integration next; Fossil enforcement wires into Phase 13) | - |

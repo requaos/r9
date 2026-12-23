@@ -1199,3 +1199,9 @@ Resume file: .planning/phases/09-milestone-std-libstd-r9-native-standard-library
   (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and
   decides the four points the roadmap lists under the phase's open questions against `.planning/SCALE-AUDIT.md`
   section 9.
+
+## 9P2000.aead Resilience Program — P0.11 execution intake (2026-12-23)
+
+P0.11 is done at execution intake. This note is append-only and does not revise the existing Phase 1-20 execution state, completed phase numbers, or parallel tracks. The 9P2000.aead Resilience Program is registered as milestone v4.2 in `.planning/ROADMAP.md` as new sequential GSD phases 21-30, with local program labels mapped P0 -> Phase 21, P1 -> Phase 22, P2 -> Phase 23, P3 -> Phase 24, P4A -> Phase 25, P4B -> Phase 26, P5A -> Phase 27, P5B -> Phase 28, P6A -> Phase 29, and P6C -> Phase 30. P6B (shared-file reconstruction) remains future work requiring a separately locked manifest specification and has no GSD phase number or requirement ID yet.
+
+Requirement IDs `AEAD-01` through `AEAD-10` are registered in `.planning/REQUIREMENTS.md`, one per phase outcome, with traceability rows; all phase gate names from the implementation plan are listed under the corresponding phases in `.planning/ROADMAP.md`. Phase 21 (P0) is in progress: P0.10 (threat model, RFC negotiation/status landing, `HowItWorks.md`) and P0.11 (this registration) are done on `aead/p0-docs`; P0.1-P0.9 remain in flight and all P0 gates are open. All feature bits remain zero/disabled until their landing phases. Live status: `.planning/aead-execution-dashboard.md`.
