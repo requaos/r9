@@ -1588,3 +1588,70 @@ host gates (seven pins plus the scope pin in
 `port/tests/aead_p4a_pager.rs`) are green on `aead/integration` with the
 default and scalar backends; owner `port/src` diff approval/main landing is
 pending and q35 boot-to-rio venue evidence remains outstanding.
+
+## 9P2000.aead resilience Wave 2 — P5A lease correctness and durable sync (2026-12-23)
+
+P5A (Phase 27) lands on `aead/integration` behind the negotiated
+`FEAT_BURST_FENCED_WRITES` feature bit. `IMPLEMENTED_FEATURES` remains zero and
+default mount/server policies remain zero, so legacy sessions negotiate no
+fenced writes, fence TLV, or sync opcode and synchronous writes stay on the
+legacy path; an explicit policy selects the feature. The new wire surface is
+the mandatory `EXT_LEASE_FENCE` bit 7 (12-byte value `client_id_le[4]` +
+`lease_generation_le[8]`, 16-byte padded record with msize accounting) and
+`Tsync`/`Rsync` (144/145) on Metadata with ordinary client tags, an 8-byte
+`lease_generation_le[8]` request body, and an empty reply. Bit 7 is a known
+mandatory bit in this revision; older peers fail closed on it, and new peers
+require the negotiated feature for both the fence record and sync opcodes.
+`r9-9p` mirrors the codecs, exact lengths, ordinary-tag/feature gating, and
+lease-fence/sync validation hooks.
+
+On the server, `port/src/lease.rs` now implements real exclusive-write grants,
+revocation, and exclusive-owner downgrade to shared read: conflicting access
+produces a revoke plan carrying tag, QID, lease generation, target mode, and
+block range, and the table tracks the pending requester/targets with a
+five-second `LEASE_ACK_TIMEOUT_MS` deadline. Successful grants bump the
+generation and propagate nonzero `lease_generation` plus `granted_mode` (`1`
+SharedRead, `2` ExclusiveWrite) through `EXT_QID_VOLATILITY`; `devmnt` records
+the class, generation, mode, and owner per fid and uses that generation for
+fences and `Tsync`. `Rlease_ack` validation checks pending tag/kind, QID,
+generation, target, and status (only status 0 accepted; unknown/kind-mismatched
+tags never retire; QID/generation mismatches stay pending; invalid status
+never mutates lease state). A timeout fences only the silent client ids, bumps
+the generation, unblocks the requester, rejects late writes from the old
+generation as stale, and ignores late ACKs. Dirty tracking uses a bounded
+merging `DirtyRangeSet` (up to 1024 disjoint ranges) and `LeaseCache` dirty
+ranges with `quiesce_writes`/resume around complete snapshots; `Volatility`
+barriers wait for pending writers and only clear dirty ranges on durable
+success. Fenced writes/Tsync validate `client_id` against the authenticated
+pooled-client context and fid owner: stale/below-current is rejected as stale,
+above-current as invalid, mismatched client/owner or non-exclusive write as
+permission denied, and a missing fence as `lease fence required`.
+
+`Tsync` is a whole-FID Metadata operation. The client `Mnt::sync`/`sync_fid`
+quiesces and drains dirty ranges, sends `Tsync` with the fid/revoke lease
+generation, accepts only a matching-tag empty `Rsync`, and clears dirty/sticky
+state only after success. The server `handle_tsync` validates handle, owner,
+generation, and fence, then calls `ExportVfs::sync`; only `Ok(())` produces
+`Rsync` (Durable Commit), while hook failure or the default
+`exportfs: sync unsupported` returns `Rerror`. This keeps the four tiers
+distinct: Transport ACK, Remote Write Completion, Authoritative Commit, and
+Durable Commit. Under the feature, a dirty close or a close with a sticky
+writeback error runs the drain + `Tsync` barrier before `Tclunk`; failure
+emits no wire `Tclunk` and retains the local handle and dirty/sticky state. A
+revoke barrier similarly drains plus `Tsync` before `Rlease_ack`; failure sets
+the sticky writeback error, retains dirty ranges, publishes RAS kind-5
+telemetry through `publish_writeback_error` (critical, non-process-specific),
+and emits no success `Rlease_ack`, leaving the server timeout to fence the
+stale generation. Success clears drained dirty ranges and emits status 0 only
+after `Rsync`. The loop server's `LoopVfs::sync` is wired through the same
+hook contract.
+
+P5A does not implement the P5B NVMe burst journal, `MNT_BURST_BUFFER`
+journal-committed synthetic `Rwrite`, asynchronous local completion/drain
+worker, or persistent crash recovery/quarantine interface; those remain
+Phase 28. Synchronous writes remain the legacy synchronous `Twrite`/`Tstream`
+path with fence validation, and the failed-close retention is of local
+in-memory handle/dirty state, not a persistent journal. P5A host gates (five
+pins in `port/tests/aead_p5a_lease.rs`) are green on `aead/integration` with
+the default and scalar backends; owner `port/src` diff approval/main landing
+is pending and q35 boot-to-rio venue evidence remains outstanding.
