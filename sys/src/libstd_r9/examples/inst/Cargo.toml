@@ -40,6 +40,8 @@ r9-rebuild = { path = "../r9-rebuild" }
 
 [profile.dev]
 panic = "abort"
-opt-level = 1
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 debug = 0
 strip = "none"
