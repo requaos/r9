@@ -2187,12 +2187,25 @@ const PCI_DRIVERS: &[PciDriver<(), PciDevice>] = &[
 ];
 
 /// Probe and register all live Orange Pi 5 Pro devices (pre-IRQ-unmask).
+#[allow(unexpected_cfgs)]
 pub fn init_devices(dt: &DeviceTree) {
     let cmdline = chosen_bootargs(dt);
     let mut ctx = ();
     super::rtc::init(dt);
     let _ = probe_fdt_table_cmdline(dt, FDT_DRIVERS, &mut ctx, cmdline);
     let _ = probe_pci_table_cmdline(&[YT6801_DEVICE], PCI_DRIVERS, &mut ctx, cmdline);
+    #[cfg(any(
+        feature = "drv-mali",
+        feature = "drv-vop2",
+        feature = "drv-rockchip-hdmi",
+        feature = "drv-rockchip-dp",
+        feature = "drv-lt8711uxd",
+        feature = "drv-rknn"
+    ))]
+    {
+        let inventory = drivers::soc::rk3588_accel::inventory(dt);
+        println!("orangepi5pro: accel fdt {}", inventory.summary());
+    }
     // Console RX is SPI 333 -> INTID 365; arm it for the future trap dispatch.
     super::gic::enable(super::uart::CONSOLE_INTID, 0xA0);
 }
