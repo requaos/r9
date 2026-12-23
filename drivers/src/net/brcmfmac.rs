@@ -461,29 +461,33 @@ fn get_be32(buf: &[u8], off: usize) -> u32 {
 /// at offset 5) + 48B big-endian wl_event_msg_t + payload`) and the compact
 /// little-endian test format.
 pub fn parse_bcm_event(payload: &[u8]) -> Result<(BcmEventHeader, Vec<u8>)> {
-    let after_bcdc = if payload.len() >= BCDC_DATA_HDR_LEN + ETH_HDR_LEN
+    parse_bcm_event_packet(payload)?.ok_or("brcmf: short event header")
+}
+
+/// Like [`parse_bcm_event`], but a short packet (firmware sends frames that
+/// Linux's brcmfmac silently drops before the full event header) returns
+/// `Ok(None)` instead of an error.
+fn parse_bcm_event_packet(payload: &[u8]) -> Result<Option<(BcmEventHeader, Vec<u8>)>> {
+    // BCDC data header (4 bytes) + data_offset words, as pulled by Linux's
+    // brcmf_proto_bcdc_hdrpull.  The compact test format starts with a
+    // little-endian version (1 or 2) so its high nibble never matches.
+    let after_bcdc = if payload.len() >= BCDC_DATA_HDR_LEN
         && (payload[0] & BCDC_FLAG_VER_MASK) == BCDC_DATA_FLAGS
     {
         let skip = BCDC_DATA_HDR_LEN + usize::from(payload[3]) * 4;
-        if payload.len() >= skip + ETH_HDR_LEN
-            && payload[skip + 12] == 0x88
-            && payload[skip + 13] == 0x6C
-        {
-            &payload[skip..]
-        } else {
-            payload
+        if payload.len() < skip {
+            return Ok(None);
         }
+        &payload[skip..]
     } else {
         payload
     };
-    let body = if after_bcdc.len() >= ETH_HDR_LEN
-        && after_bcdc[12] == 0x88
-        && after_bcdc[13] == 0x6C
-    {
-        &after_bcdc[ETH_HDR_LEN..]
-    } else {
-        after_bcdc
-    };
+    let body =
+        if after_bcdc.len() >= ETH_HDR_LEN && after_bcdc[12] == 0x88 && after_bcdc[13] == 0x6C {
+            &after_bcdc[ETH_HDR_LEN..]
+        } else {
+            after_bcdc
+        };
     // Real Broadcom firmware prepends a 10-byte bcmeth_hdr before the
     // big-endian wl_event_msg_t: subtype(2) + length(2) + version(1) +
     // oui(3 = 00:10:18 at offsets 5..8) + usr_subtype(2).
@@ -497,7 +501,7 @@ pub fn parse_bcm_event(payload: &[u8]) -> Result<(BcmEventHeader, Vec<u8>)> {
         (body, false)
     };
     if buf.len() < BCM_EVENT_HDR_LEN {
-        return Err("brcmf: short event header");
+        return Ok(None);
     }
     let (version, flags, event_type, status, reason, auth_type, data_len) = if big_endian {
         (
@@ -533,7 +537,7 @@ pub fn parse_bcm_event(payload: &[u8]) -> Result<(BcmEventHeader, Vec<u8>)> {
         return Err("brcmf: short event data");
     }
     let data = buf[BCM_EVENT_HDR_LEN..end].to_vec();
-    Ok((
+    Ok(Some((
         BcmEventHeader {
             version,
             flags,
@@ -548,7 +552,7 @@ pub fn parse_bcm_event(payload: &[u8]) -> Result<(BcmEventHeader, Vec<u8>)> {
             bsscfgidx,
         },
         data,
-    ))
+    )))
 }
 
 fn rsn_security(body: &[u8]) -> Option<WifiSecurity> {
@@ -713,16 +717,14 @@ pub fn parse_escan_result(data: &[u8]) -> Result<EscanResult> {
     Ok(EscanResult { sync_id, bss_count, entries })
 }
 
-/// Parse one event payload into its high-level event.
-pub fn parse_event_payload(payload: &[u8]) -> Result<BrcmfEvent> {
-    let (hdr, data) = parse_bcm_event(payload)?;
+fn classify_event(hdr: &BcmEventHeader, data: &[u8]) -> Result<BrcmfEvent> {
     match hdr.event_type {
         BRCMF_E_ESCAN_RESULT => {
             if hdr.status == BRCMF_E_STATUS_SUCCESS && data.len() < ESCAN_RESULT_HDR_LEN {
                 return Ok(BrcmfEvent::ScanComplete);
             }
             if data.len() >= ESCAN_RESULT_HDR_LEN {
-                let escan = parse_escan_result(&data)?;
+                let escan = parse_escan_result(data)?;
                 if hdr.status == BRCMF_E_STATUS_SUCCESS && escan.entries.is_empty() {
                     return Ok(BrcmfEvent::ScanComplete);
                 }
@@ -733,6 +735,12 @@ pub fn parse_event_payload(payload: &[u8]) -> Result<BrcmfEvent> {
         BRCMF_E_SCAN_COMPLETE | BRCMF_E_SCAN_COMPLETE_V2 => Ok(BrcmfEvent::ScanComplete),
         _ => Ok(BrcmfEvent::Other { event_type: hdr.event_type, status: hdr.status }),
     }
+}
+
+/// Parse one event payload into its high-level event.
+pub fn parse_event_payload(payload: &[u8]) -> Result<BrcmfEvent> {
+    let (hdr, data) = parse_bcm_event(payload)?;
+    classify_event(&hdr, &data)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1535,7 +1543,9 @@ impl<B: SdioBus> Brcmf<B> {
 
     /// Process one firmware event payload (BCM event header + data).
     pub fn handle_event_payload(&mut self, payload: &[u8]) -> Result<BrcmfEvent> {
-        let (hdr, _data) = parse_bcm_event(payload)?;
+        let Some((hdr, data)) = parse_bcm_event_packet(payload)? else {
+            return Ok(BrcmfEvent::Other { event_type: 0, status: 0 });
+        };
         self.last_event = Some((hdr.event_type, hdr.status, hdr.reason, hdr.flags));
         match hdr.event_type {
             BRCMF_E_SET_SSID => {
@@ -1606,7 +1616,7 @@ impl<B: SdioBus> Brcmf<B> {
             }
             _ => {}
         }
-        let event = parse_event_payload(payload)?;
+        let event = classify_event(&hdr, &data)?;
         match &event {
             BrcmfEvent::EscanResult(entries) => {
                 self.scan_results.extend(entries.iter().cloned());
@@ -1684,21 +1694,23 @@ impl<B: SdioBus> Brcmf<B> {
     pub fn bring_up(&mut self, clm: &[u8]) -> Result<()> {
         let _ = self.upload_clm(clm);
         let _ = self.iovar_set("mpc", &0u32.to_le_bytes());
+        let _ = self.bcdc_control(BRCMF_C_SET_INFRA, true, &1u32.to_le_bytes());
+        self.bcdc_control(BRCMF_C_UP, true, &[])?;
         let mut mask = [0u8; 16];
         for bit in [0usize, 3, 5, 6, 7, 11, 12, 16, 26, 31, 46, 69] {
             mask[bit / 8] |= 1u8 << (bit % 8);
         }
-        let _ = self.iovar_set("event_msgs", &mask);
-        let _ = self.bcdc_control(BRCMF_C_SET_INFRA, true, &1u32.to_le_bytes());
-        self.bcdc_control(BRCMF_C_UP, true, &[])?;
+        self.iovar_set("event_msgs", &mask)?;
         Ok(())
     }
 
-    /// Issue a firmware `escan` request (72-byte `brcmf_escan_params_le`).
+    /// Issue a firmware `escan` request (74-byte `brcmf_escan_params_le`
+    /// for a wildcard v1 scan: 8-byte escan header + 64-byte scan params +
+    /// 2-byte channel_list padding, matching Linux's request size).
     pub fn start_scan(&mut self) -> Result<()> {
         self.scan_results.clear();
         self.scan_complete = false;
-        let mut params = [0u8; 72];
+        let mut params = [0u8; 74];
         // escan header: version=1, action=1 (START), sync_id=1.
         params[0..4].copy_from_slice(&1u32.to_le_bytes());
         params[4..6].copy_from_slice(&1u16.to_le_bytes());

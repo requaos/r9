@@ -1262,8 +1262,29 @@ fn scan_events_dedup_sort_and_scan_blocking() {
     assert_eq!(last_req.cmd, BRCMF_C_SET_VAR);
     assert!(last_req.set);
     assert!(last_req.payload.starts_with(b"escan\0"));
-    assert_eq!(last_req.payload.len(), 6 + 72);
+    assert_eq!(last_req.payload.len(), 6 + 74);
     assert_eq!(d.scan_results(), &entries[..]);
+}
+
+#[test]
+fn short_event_frames_are_ignored_and_do_not_stall_rx() {
+    let mut m = MockSdio::new();
+    // A short event-channel packet (BDC header plus a few bytes, no full
+    // wl_event_msg_t): real firmware sends these and Linux drops them.
+    let short = [BCDC_DATA_FLAGS, 0, 0, 0, 1, 2, 3, 4];
+    m.push_f2_rx(rx_sdpcm(0, SDPCM_EVENT_CHANNEL, 0, 8, &short));
+    let escan = escan_result_payload(1, &[bss_record([1; 6], b"Alpha", -40, 1, 0, &[])]);
+    m.push_f2_rx(rx_sdpcm(
+        1,
+        SDPCM_EVENT_CHANNEL,
+        0,
+        8,
+        &event_payload(BRCMF_E_ESCAN_RESULT, 0, &escan),
+    ));
+    let mut d = Brcmf::new(m);
+    assert_eq!(d.rx_next_frame().unwrap(), None);
+    assert_eq!(d.scan_results().len(), 1);
+    assert_eq!(d.scan_results()[0].essid, b"Alpha".to_vec());
 }
 
 #[test]
