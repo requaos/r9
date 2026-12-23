@@ -59,6 +59,32 @@ if($bin/test -e $installer){
 			}
 		}
 	}
+	# Factory-reset seeded root: run live-root genesis once on the fresh NVRAM
+	# and uninstalled root, then let rcmain activate it.  A recorded last_error
+	# means activation already failed: do not retry or resurrect anything; the
+	# installer generation stays the only recovery path.
+	state=/cfg/r9/installer/factory-reset.state
+	if($bin/test -e $state){
+		phase=()
+		failed=0
+		for(line in `{$bin/cat $state}){
+			if(~ $line phase=seeded) phase=seeded
+			if(~ $line last_error=*) failed=1
+		}
+		if(~ $phase seeded){
+			if(~ $failed 0){
+				if(! $bin/test -e /cfg/r9/current){
+					config=/cfg/r9/configuration.nix
+					if($bin/test -e '#e/r9_config') config=`{$bin/cat '#e/r9_config'}
+					if(! ~ $#config 1) config=/cfg/r9/configuration.nix
+					if($bin/test -e $config){
+						if(! $bin/r9-rebuild install --config $config --yes)
+							$bin/echo r9-system: FAIL live-genesis: r9-rebuild install $config
+					}
+				}
+			}
+		}
+	}
 	exec $init $*
 }
 

@@ -11,11 +11,14 @@ state=/cfg/r9/installer/factory-reset.state
 if(! /bin/test -e $state)
 	exit
 phase=()
+failed=0
 for(line in `{/bin/cat $state}){
-	if(~ $line phase=*)
-		phase=`{/bin/echo $line | /bin/sed 's/^phase=//'}
+	if(~ $line phase=seeded) phase=seeded
+	if(~ $line last_error=*) failed=1
 }
-if(! ~ $phase(1) seeded)
+if(! ~ $phase seeded)
+	exit
+if(~ $failed 1)
 	exit
 if(! /bin/test -e /cfg/r9/current){
 	if(! /bin/r9-rebuild install --config /cfg/r9/configuration.nix --yes){

@@ -413,3 +413,34 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
         assert!(image.contains(needle), "image.nix missing {needle}");
     }
 }
+
+#[test]
+fn factory_reset_seeded_roots_run_live_genesis_without_retrying_failed_activation() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).expect("repo root");
+    for arch in ["aarch64", "x86_64"] {
+        let script =
+            fs::read_to_string(repo.join(format!("xtask/fixtures/root/build/{arch}/r9-bootstrap")))
+                .unwrap();
+        assert!(script.contains("/cfg/r9/installer/factory-reset.state"), "{arch}");
+        assert!(script.contains("phase=seeded"), "{arch}");
+        assert!(script.contains("last_error=*"), "{arch}");
+        assert!(script.contains("r9-rebuild install --config $config --yes"), "{arch}");
+        let installer_guard = script.find("if($bin/test -e $installer)").unwrap();
+        let live_genesis = script.find("/cfg/r9/installer/factory-reset.state").unwrap();
+        let init_exec = script.rfind("exec $init $*").unwrap();
+        assert!(installer_guard < live_genesis && live_genesis < init_exec, "{arch}");
+    }
+    let rcmain = fs::read_to_string(repo.join("xtask/fixtures/root/rc/lib/rcmain")).unwrap();
+    for needle in [
+        "/cfg/r9/installer/factory-reset.state",
+        "phase=seeded",
+        "last_error=*",
+        "r9_boot_factory_seeded",
+    ] {
+        assert!(rcmain.contains(needle), "rcmain missing {needle}");
+    }
+    let live =
+        fs::read_to_string(repo.join("xtask/fixtures/root/rc/install/r9-live-genesis")).unwrap();
+    assert!(live.contains("last_error"));
+    assert!(live.contains("r9-rebuild install"));
+}
