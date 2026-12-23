@@ -1888,3 +1888,45 @@ test (the restart/reconnect pins are in-process), and GATE-VENUE is
 outstanding; P6C adds no P6B shared-file reconstruction, no metadata multipath,
 no asynchronous pager prefetch, and no fake asynchronous success. Owner
 `port/src` diff approval and `main` landing are pending.
+
+## Orange Pi 5 Pro accelerator scaffolding (P0, 2026-12-23)
+
+P0 adds scaffolding, firmware packaging, and read-only discovery only; it does
+not initialize Mali, VOP2, HDMI, DP, LT8711UXD, or the NPU, and claims no
+hardware success. The six accelerator drivers/features (`drv-mali`,
+`drv-vop2`, `drv-rockchip-hdmi`, `drv-rockchip-dp`, `drv-lt8711uxd`,
+`drv-rknn`) are independent Cargo features with matching default-off Nix
+driver keys. None joins a board or `all-drivers` bundle before its phase gate
+passes, and SimpleFB remains the default fallback. An all-off Orange Pi build
+keeps SimpleFB and omits the accelerator drivers from the ELF.
+
+The driver registry is capability-tagged (`AcceleratorKind`, capability bits,
+and descriptors) rather than another hard-coded native backend beside V3D.
+Mali capabilities cover render/compute/DMA/fence/texture/display/present; NPU
+capabilities cover compute/DMA/model/tensor/fence only.
+
+Firmware packaging provides `arm/mali/arch10.8/mali_csffw.bin` with a pinned
+SHA-256 and the Arm EULA (`LICENCE.mali_csffw`). No `libmali` or `librknnrt`
+is packaged without a separate owner/license decision. The firmware is not
+loaded or validated by P0.
+
+FDT inventory parses the Mali, VOP2, HDMI QP, DP, LT8711UXD (when described),
+and three RKNN core nodes and resolves clocks, resets, power domains, IOMMUs,
+and IRQs from phandles without MMIO access or hardware enablement. Its Orange
+Pi boot logging is compiled under the accelerator features only; P0 does not
+map accelerator MMIO, enable clocks/resets/power/IOMMUs, install IRQ handlers,
+or publish a native `#G` device.
+
+When the namespace scaffolding lands, `#G` gains `mali` and `npu` scaffolding
+with owner-checked per-context state seams; landing the `port/src` changes
+requires owner approval of the diff. `#G/npu` is compute-only: the context
+nodes are `ctl`, `info`, `model`, `tensor`, `submit`, `fence`, and `stats`, and
+there is no drawing, rendering, presentation, scanout, blit, `bind-gpu`, `mode`,
+`edid`, or `damage` API. The NPU has no presenter or `devdraw` hook, no Venus
+capsets or VirtIO packet emulation, no display endpoints in its FDT description,
+and no migration format. Constructed drawing/render/present requests are
+rejected by negative tests, cross-context tensor access is denied, and last
+close drains device-owned work before release. Physical Orange Pi 5 Pro
+evidence remains pending and is tracked in
+[`docs/orangepi5pro-gpu-npu/VERIFICATION.md`](docs/orangepi5pro-gpu-npu/VERIFICATION.md);
+host mocks do not establish hardware completion.

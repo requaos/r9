@@ -1,9 +1,16 @@
 # Orange Pi 5 Pro GPU, Display, and Compute-Only NPU Plan
 
-**Status:** Implementation handoff baseline  
-**Date:** 2026-12-23  
-**Target:** Orange Pi 5 Pro 16 GB, Rockchip RK3588S  
+**Status:** Implementation handoff baseline; P0 scaffolding dispatched, not yet integrated
+**Date:** 2026-12-23
+**Target:** Orange Pi 5 Pro 16 GB, Rockchip RK3588S
 **Execution prompt:** [HANDOFF.md](HANDOFF.md)
+**P0 records:** [STATUS.md](STATUS.md) · [VERIFICATION.md](VERIFICATION.md)
+
+**P0 defaults:** all six accelerator drivers/features (`drv-mali`, `drv-vop2`,
+`drv-rockchip-hdmi`, `drv-rockchip-dp`, `drv-lt8711uxd`, `drv-rknn`) are
+independent and disabled by default. SimpleFB remains the default fallback.
+No hardware success or P1–P5 completion is claimed; physical Orange Pi 5 Pro
+evidence is pending.
 
 ## 1. Objective and scope
 
@@ -300,3 +307,31 @@ Every phase runs its host tests twice from clean worktrees. Full completion also
 - [HDMI QP implementation](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c)
 - [LT8711UXD bridge patch](https://lkml.iu.edu/2604.3/08926.html)
 - [Orange Pi 5 Pro DTS](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3588s-orangepi-5-pro.dts)
+
+## P0 implementation notes (2026-12-23)
+
+P0 is scaffolding and firmware packaging only. It does not initialize or enable
+Mali, VOP2, HDMI, DP, LT8711UXD, or the NPU, and it claims no physical hardware
+success. All six accelerator flags remain disabled by default and SimpleFB
+remains the default fallback until their phase gates pass.
+
+P0 components:
+
+- A capability-tagged accelerator registry (`AcceleratorKind`, capability bits,
+  descriptors) rather than another hard-coded native backend beside V3D.
+- CSF firmware packaging with a pinned SHA-256 and the Arm EULA; no `libmali`
+  or `librknnrt` is added without a separate owner/license decision.
+- Read-only FDT inventory of accelerators, clocks, resets, power domains,
+  IOMMUs, and IRQs without MMIO access or hardware enablement.
+- `#G/mali` and `#G/npu` namespace scaffolding, with compute-only NPU
+  isolation: no drawing, rendering, presentation, scanout, blit, `bind-gpu`,
+  mode, EDID, or damage API; no presenter or devdraw hook; no Venus capsets
+  or VirtIO packet emulation; no migration format. Cross-context tensor access
+  is denied and last close drains device-owned work.
+- Owner approval of the `port/src` diff is required before namespace changes
+  land; no push without explicit owner approval.
+
+Host tests prove the portable cores and configuration plumbing only. Physical
+Orange Pi 5 Pro evidence is required for final completion and remains pending
+in [VERIFICATION.md](VERIFICATION.md). See [STATUS.md](STATUS.md) for workstream
+status, decisions, and owner stops.
