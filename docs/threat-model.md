@@ -332,7 +332,8 @@ extend the scope boundary in section 1 or claim live hardware validation.
 - IG: `docs/r9_implementation_guide_for_agentic_developers_v3_0.md`, the v3.0 implementation guide
   (2026-11-25).  `[IG 2]` is its realigned roadmap table.
 - RFC: `.planning/rfc-9p2000-aead.md`, the `9P2000.aead` protocol specification, as amended through
-  Phase 4 and the 2026-12-23 P0 landing (§6.1.1, §6.3.3, Appendix A.3).  Where its zero-copy paging
+  Phase 4 and the 2026-12-23 Wave 1 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
+  P3 §§4.5.2/6.1.3/6.3.7, P4B §9.2.1, Appendix A.3).  Where its zero-copy paging
   and cryptographic-memory sections differ from the v3.0 documents, the v3.0 documents win.
 - SPEC: `docs/9p2000-aead-improvements-spec.md`, the approved 2026-12-23 `9P2000.aead` resilience
   improvements specification.
