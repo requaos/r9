@@ -534,3 +534,23 @@ fn wire_accepts_startup_lines_anywhere_in_v1_and_keeps_order() {
     let pos_scalar = reencoded.find("background.fit=").unwrap();
     assert!(pos_first < pos_second && pos_second < pos_scalar);
 }
+
+#[test]
+fn gen0000_installer_fixture_decodes_to_the_full_screen_inst_startup_window() {
+    const GEN0000: &[u8] = include_bytes!("../fixtures/gen-0000-installer.cfg");
+    let file = decode(GEN0000).expect("decode gen-0000 installer config");
+    assert!(!file.legacy);
+    assert!(!file.launch.vdbar);
+    assert_eq!(file.launch.workspaces, 1);
+    assert!(file.launch.autolaunch.is_empty());
+    assert_eq!(file.launch.startup_windows.len(), 1);
+    let window = &file.launch.startup_windows[0];
+    assert_eq!(window.command, "inst");
+    assert_eq!(window.x, text("left+0"));
+    assert_eq!(window.y, text("top+0"));
+    assert_eq!(window.width, text("full"));
+    assert_eq!(window.height, text("full"));
+    assert_eq!(window.label.as_deref(), Some("installer"));
+    assert_eq!(window.workspace, 0);
+    assert_eq!(encode(&file).expect("re-encode"), GEN0000);
+}

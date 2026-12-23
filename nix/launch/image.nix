@@ -393,16 +393,16 @@ let
 
       # gen-0000 installer binaries are the minimal wizard runtime, not the
       # configured package closure: inst, factotum, meshsetup, nettools
-      # (installed also as ipconfig for DHCP/static/SLAAC configuration) and
-      # rio (the window system the r9-gpui wizard draws in on a display) when
-      # their example crates exist (the orchestrator adds meshsetup to
-      # r9pkgs/profile).
+      # (installed also as ipconfig for DHCP/static/SLAAC configuration), rio
+      # (the window system the r9-gpui wizard draws in on a display) and ls
+      # (a shell's basic listing when the wizard is quit) when their example
+      # crates exist (the orchestrator adds meshsetup to r9pkgs/profile).
       installerPrograms =
         if !installerEnabled then [ ]
         else lib.filter
           (prog: builtins.pathExists
             (root + "/sys/src/libstd_r9/examples/${prog}/Cargo.toml"))
-          [ "inst" "factotum" "meshsetup" "nettools" "rio" ];
+          [ "inst" "factotum" "meshsetup" "nettools" "rio" "ls" ];
       installerProgramLocks =
         if !installerEnabled then [ ]
         else lib.filter (path: builtins.pathExists path)
@@ -696,12 +696,11 @@ bind /cfg/r9/generations/gen-0000/sw/$objtype/bin /bin
 EOF
           chmod 0644 stage/cfg/r9/generations/gen-0000/svc/plan9.ini.frag \
             stage/cfg/r9/generations/gen-0000/svc/installer.namespace
-          cat > stage/cfg/r9/generations/gen-0000/svc/desktop.cfg <<'EOF'
-version=1
-vdbar=false
-workspaces=1
-startupWindow=command=inst x=left+0 y=top+0 width=full height=full label=installer workspace=0
-EOF
+          # The full v1 desktop.cfg the codec validates (the fixture is
+          # decoded and round-tripped by r9-desktop-config's startup test):
+          # one full-screen startup window running `inst` in its rio shell.
+          cp sys/src/lib/r9-desktop-config/fixtures/gen-0000-installer.cfg \
+            stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
           chmod 0644 stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
           if [ -d sys/src/libstd_r9/examples/inst/assets ]; then
             mkdir -p stage/cfg/r9/generations/gen-0000/inst
@@ -1160,12 +1159,14 @@ PY
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ipconfig
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ip/ipconfig
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/rio
+      test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ls
       test -f stage/cfg/r9/generations/gen-0000/svc/installer.namespace
       test -f stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
       ${pkgs.gnugrep}/bin/grep -q '^startupWindow=command=inst ' \
         stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
-      if ${pkgs.gnugrep}/bin/grep -Eq '#(I|l)' \
-        stage/cfg/r9/generations/gen-0000/svc/installer.namespace; then
+      if ${pkgs.gnugrep}/bin/grep -Ev '^[[:space:]]*#' \
+        stage/cfg/r9/generations/gen-0000/svc/installer.namespace \
+        | ${pkgs.gnugrep}/bin/grep -Eq '#(I|l)'; then
         echo "r9Image installer pin: gen-0000 namespace has network binds" >&2
         exit 1
       fi
