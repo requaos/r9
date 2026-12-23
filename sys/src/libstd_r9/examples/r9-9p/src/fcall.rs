@@ -55,6 +55,44 @@ pub const FEAT_KNOWN: u32 = FEAT_DATAGRAM_WINDOW
 pub const TACK: u8 = 142;
 /// `Rack`: a standalone BulkPage transport acknowledgement reply.
 pub const RACK: u8 = 143;
+/// `Tsync`: a durable whole-FID sync request (spec §7.3).
+pub const TSYNC: u8 = 144;
+/// `Rsync`: a durable whole-FID sync reply.
+pub const RSYNC: u8 = 145;
+
+/// The only accepted `Rlease_ack` client status byte.
+pub const LEASE_ACK_ACCEPTED: u8 = 0;
+
+/// The status in an `Rlease_ack` body. Only status 0 is defined accepted.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseAckStatus {
+    /// The client drained and purged the revoked ranges.
+    Accepted = 0,
+}
+
+impl LeaseAckStatus {
+    /// Decode a wire client status; nonzero values are invalid.
+    pub const fn from_u8(value: u8) -> Option<LeaseAckStatus> {
+        match value {
+            0 => Some(LeaseAckStatus::Accepted),
+            _ => None,
+        }
+    }
+
+    /// The wire byte.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Validate an `Rlease_ack` client status byte.
+pub const fn validate_lease_ack_status(status: u8) -> Result<LeaseAckStatus, &'static str> {
+    match LeaseAckStatus::from_u8(status) {
+        Some(accepted) => Ok(accepted),
+        None => Err("lease: invalid client status"),
+    }
+}
 
 /// `MAXWELEM`: the names a walk may ask for, and the qids it may answer.
 pub const MAX_WELEM: usize = 16;
@@ -419,6 +457,8 @@ pub enum Type {
     RfaultAck,
     Tack = 142,
     Rack,
+    Tsync = 144,
+    Rsync,
 }
 
 impl Type {
@@ -463,6 +503,8 @@ impl Type {
             141 => Type::RfaultAck,
             TACK => Type::Tack,
             RACK => Type::Rack,
+            TSYNC => Type::Tsync,
+            RSYNC => Type::Rsync,
             _ => return None,
         })
     }
@@ -523,6 +565,8 @@ impl Type {
             Type::RfaultAck => "Rfault_ack",
             Type::Tack => "Tack",
             Type::Rack => "Rack",
+            Type::Tsync => "Tsync",
+            Type::Rsync => "Rsync",
         }
     }
 
@@ -564,6 +608,15 @@ pub fn validate_tag(kind: Type, tag: u16, feature_mask: u32) -> Result<(), &'sta
         }
         if tag != NOTAG {
             return Err("tack/rack requires NOTAG");
+        }
+        return Ok(());
+    }
+    if matches!(kind, Type::Tsync | Type::Rsync) {
+        if feature_mask & FEAT_BURST_FENCED_WRITES == 0 {
+            return Err("tsync/rsync requires FEAT_BURST_FENCED_WRITES");
+        }
+        if tag == NOTAG {
+            return Err("tsync/rsync requires an ordinary tag");
         }
         return Ok(());
     }
@@ -684,6 +737,8 @@ pub enum Msg {
     RfaultAck { tag: u16, ack: RasAck },
     Tack { tag: u16 },
     Rack { tag: u16 },
+    Tsync { tag: u16, lease_generation: u64 },
+    Rsync { tag: u16 },
 }
 
 /// The reader's place in a buffer: what `convM2S` keeps in `p` and `ep`.
@@ -862,6 +917,8 @@ impl Msg {
             Msg::RfaultAck { .. } => Type::RfaultAck,
             Msg::Tack { .. } => Type::Tack,
             Msg::Rack { .. } => Type::Rack,
+            Msg::Tsync { .. } => Type::Tsync,
+            Msg::Rsync { .. } => Type::Rsync,
         }
     }
 
@@ -917,7 +974,9 @@ impl Msg {
             | Msg::TfaultEvent { tag, .. }
             | Msg::RfaultAck { tag, .. }
             | Msg::Tack { tag }
-            | Msg::Rack { tag } => *tag,
+            | Msg::Rack { tag }
+            | Msg::Tsync { tag, .. }
+            | Msg::Rsync { tag } => *tag,
         }
     }
 
@@ -963,7 +1022,9 @@ impl Msg {
             | Msg::TfaultEvent { tag, .. }
             | Msg::RfaultAck { tag, .. }
             | Msg::Tack { tag }
-            | Msg::Rack { tag } => tag,
+            | Msg::Rack { tag }
+            | Msg::Tsync { tag, .. }
+            | Msg::Rsync { tag } => tag,
         } = tag;
     }
 
@@ -1222,6 +1283,19 @@ impl Msg {
             }
             Type::Tack => Msg::Tack { tag },
             Type::Rack => Msg::Rack { tag },
+            Type::Tsync => {
+                if body.len() != 8 {
+                    return None;
+                }
+                let lease_generation = c.u64()?;
+                Msg::Tsync { tag, lease_generation }
+            }
+            Type::Rsync => {
+                if !body.is_empty() {
+                    return None;
+                }
+                Msg::Rsync { tag }
+            }
         };
         (c.p == body.len()).then_some(msg)
     }
@@ -1269,7 +1343,8 @@ impl Msg {
             | Msg::Rremove { .. }
             | Msg::Rwstat { .. }
             | Msg::Tack { .. }
-            | Msg::Rack { .. } => {}
+            | Msg::Rack { .. }
+            | Msg::Rsync { .. } => {}
             Msg::Twalk { fid, newfid, wname, .. } => {
                 put_u32(t, *fid)?;
                 put_u32(t, *newfid)?;
@@ -1395,6 +1470,7 @@ impl Msg {
                 }
                 t.room(RFAULT_ACK_BODY_LEN).then(|| t.put(&ack.encode()))?;
             }
+            Msg::Tsync { lease_generation, .. } => put_u64(t, *lease_generation)?,
         }
         Some(())
     }
@@ -1576,6 +1652,8 @@ mod tests {
             },
             Msg::Tack { tag: NOTAG },
             Msg::Rack { tag: NOTAG },
+            Msg::Tsync { tag: 16, lease_generation: 0x0102_0304_0506_0708 },
+            Msg::Rsync { tag: 16 },
         ]
     }
 
@@ -1586,7 +1664,7 @@ mod tests {
             "Rflush", "Twalk", "Rwalk", "Topen", "Ropen", "Tcreate", "Rcreate", "Tread", "Rread",
             "Twrite", "Rwrite", "Tclunk", "Rclunk", "Tremove", "Rremove", "Tstat", "Rstat",
             "Twstat", "Rwstat", "Tcompound", "Rcompound", "Tstream", "Rstream", "Tlease_revoke",
-            "Rlease_ack", "Tfault_event", "Rfault_ack", "Tack", "Rack",
+            "Rlease_ack", "Tfault_event", "Rfault_ack", "Tack", "Rack", "Tsync", "Rsync",
         ];
         let mut seen = Vec::new();
         for n in 0..=255u8 {
@@ -1601,7 +1679,7 @@ mod tests {
         let mut expected: Vec<u8> = (100..=127).filter(|&n| n != 106).collect();
         expected.extend(130..=135);
         expected.extend(140..=141);
-        expected.extend(142..=143);
+        expected.extend(142..=145);
         assert_eq!(seen.iter().map(|&(n, _)| n).collect::<Vec<_>>(), expected);
         assert_eq!(seen.iter().map(|&(_, name)| name).collect::<Vec<_>>(), names.to_vec());
         for t in [
@@ -1612,6 +1690,7 @@ mod tests {
             Type::Tstream,
             Type::TfaultEvent,
             Type::Tack,
+            Type::Tsync,
         ] {
             assert!(t.is_request());
             assert_eq!(t.reply().map(|r| r.number()), Some(t.number() + 1));
@@ -1624,6 +1703,7 @@ mod tests {
             Type::RleaseAck,
             Type::RfaultAck,
             Type::Rack,
+            Type::Rsync,
         ] {
             assert!(!t.is_request());
             assert_eq!(t.reply(), None);

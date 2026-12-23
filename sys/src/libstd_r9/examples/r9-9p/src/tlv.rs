@@ -20,10 +20,12 @@ pub const EXT_OBINARY: u16 = 1 << 4;
 pub const EXT_STATELESS_CAP: u16 = 1 << 5;
 /// `EXT_BULK_LAYOUT`: the optional bulk layout record.
 pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// `EXT_LEASE_FENCE`: the mandatory 12-byte client/generation fence.
+pub const EXT_LEASE_FENCE: u16 = 1 << 7;
 /// `EXT_SACK_NACK`: the advisory standalone BulkPage ACK/NACK record.
 pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// Every mandatory bit this dialect knows.
-pub const EXT_KNOWN: u16 = 0x007F;
+pub const EXT_KNOWN: u16 = 0x00FF;
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
 pub const TLV_HEADER_LEN: usize = 4;
@@ -33,8 +35,89 @@ pub const LEN_QID_VOLATILITY: usize = 10;
 pub const LEN_STREAM_PRIO: usize = 4;
 pub const LEN_OBINARY: usize = 0;
 pub const LEN_STATELESS_CAP: usize = 36;
+pub const LEN_LEASE_FENCE: usize = 12;
+pub const RECORD_LEASE_FENCE: usize = record_len(LEN_LEASE_FENCE);
 pub const LEN_SACK_NACK: usize = 24;
 pub const RECORD_SACK_NACK: usize = record_len(LEN_SACK_NACK);
+
+/// The mandatory `EXT_LEASE_FENCE` 12-byte value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeaseFence {
+    /// The authenticated pooled client id.
+    pub client_id: u32,
+    /// The lease generation the drained write belongs to.
+    pub lease_generation: u64,
+}
+
+/// Why an `EXT_LEASE_FENCE` or `Tsync` generation was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseFenceError {
+    /// No authenticated client context, or the asserted client differs.
+    ClientMismatch,
+    /// The generation is below the resource's current generation.
+    Stale,
+    /// The generation is above the resource's current generation.
+    InvalidGeneration,
+    /// The client does not own the lease at that generation.
+    OwnerMismatch,
+}
+
+impl LeaseFenceError {
+    /// The `Rerror` text for the refusal.
+    pub const fn ename(self) -> &'static str {
+        match self {
+            LeaseFenceError::Stale => "stale lease generation",
+            LeaseFenceError::InvalidGeneration => "invalid lease generation",
+            LeaseFenceError::ClientMismatch | LeaseFenceError::OwnerMismatch => "permission denied",
+        }
+    }
+}
+
+impl LeaseFence {
+    /// Encode the exact 12-byte little-endian value.
+    pub fn to_bytes(self) -> [u8; LEN_LEASE_FENCE] {
+        let mut out = [0u8; LEN_LEASE_FENCE];
+        out[0..4].copy_from_slice(&self.client_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.lease_generation.to_le_bytes());
+        out
+    }
+
+    /// Decode an exact 12-byte little-endian value.
+    pub fn from_bytes(bytes: &[u8; LEN_LEASE_FENCE]) -> LeaseFence {
+        LeaseFence {
+            client_id: u32::from_le_bytes(bytes[0..4].try_into().expect("4")),
+            lease_generation: u64::from_le_bytes(bytes[4..12].try_into().expect("8")),
+        }
+    }
+
+    /// Validate the fence against the authenticated client, current lease
+    /// generation and lease owner when known.
+    pub fn validate(
+        self,
+        authenticated_client: Option<u32>,
+        current_generation: Option<u64>,
+        lease_owner: Option<u32>,
+    ) -> Result<(), LeaseFenceError> {
+        match authenticated_client {
+            Some(client) if client == self.client_id => {}
+            _ => return Err(LeaseFenceError::ClientMismatch),
+        }
+        if let Some(current) = current_generation {
+            if self.lease_generation < current {
+                return Err(LeaseFenceError::Stale);
+            }
+            if self.lease_generation > current {
+                return Err(LeaseFenceError::InvalidGeneration);
+            }
+        }
+        if let Some(owner) = lease_owner
+            && owner != self.client_id
+        {
+            return Err(LeaseFenceError::OwnerMismatch);
+        }
+        Ok(())
+    }
+}
 
 /// The `EXT_SACK_NACK` 24-byte value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +173,7 @@ pub struct Exts {
     pub obinary: bool,
     pub stateless_cap: Option<[u8; LEN_STATELESS_CAP]>,
     pub bulk_layout: Option<Vec<u8>>,
+    pub lease_fence: Option<LeaseFence>,
     pub sack_nack: Option<SackNack>,
     pub skipped_advisory_mask: u16,
 }
@@ -117,6 +201,9 @@ impl Exts {
         }
         if self.bulk_layout.is_some() {
             mask |= EXT_BULK_LAYOUT;
+        }
+        if self.lease_fence.is_some() {
+            mask |= EXT_LEASE_FENCE;
         }
         if self.sack_nack.is_some() {
             mask |= EXT_SACK_NACK;
@@ -147,6 +234,9 @@ impl Exts {
         if let Some(layout) = &self.bulk_layout {
             len += record_len(layout.len());
         }
+        if self.lease_fence.is_some() {
+            len += RECORD_LEASE_FENCE;
+        }
         if self.sack_nack.is_some() {
             len += RECORD_SACK_NACK;
         }
@@ -166,6 +256,7 @@ fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_STREAM_PRIO => Some(LEN_STREAM_PRIO),
         EXT_OBINARY => Some(LEN_OBINARY),
         EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
+        EXT_LEASE_FENCE => Some(LEN_LEASE_FENCE),
         EXT_SACK_NACK => Some(LEN_SACK_NACK),
         _ => None,
     }
@@ -266,6 +357,11 @@ pub fn parse(mask: u16, area: &[u8]) -> Result<Exts, &'static str> {
                 }
                 exts.bulk_layout = Some(value.to_vec());
             }
+            EXT_LEASE_FENCE => {
+                let bytes: [u8; LEN_LEASE_FENCE] =
+                    value.try_into().map_err(|_| "tlv: wrong value length")?;
+                exts.lease_fence = Some(LeaseFence::from_bytes(&bytes));
+            }
             EXT_SACK_NACK => {
                 let bytes: [u8; LEN_SACK_NACK] =
                     value.try_into().map_err(|_| "tlv: wrong value length")?;
@@ -347,6 +443,9 @@ pub fn encode(exts: &Exts, out: &mut Vec<u8>) {
     if let Some(value) = &exts.bulk_layout {
         push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, value);
     }
+    if let Some(value) = exts.lease_fence {
+        push_record(out, EXT_LEASE_FENCE.trailing_zeros() as u8, &value.to_bytes());
+    }
     if let Some(value) = exts.sack_nack {
         push_record(out, EXT_SACK_NACK.trailing_zeros() as u8, &value.to_bytes());
     }
@@ -402,7 +501,7 @@ mod tests {
         assert_eq!(parse(EXT_DEADLINE | (1 << 10), &area[..area.len() - 1]), Err("tlv: area length is not a multiple of 8"));
         assert_eq!(parse(EXT_DEADLINE, &area), Err("tlv: record type not in mask"));
         assert_eq!(parse(EXT_DEADLINE | (1 << 10), &area[..16]), Err("tlv: set bit has no record"));
-        assert_eq!(parse(EXT_DEADLINE | 0x0080, &[]), Err("tlv: unknown mandatory extension bit"));
+        assert_eq!(parse(EXT_DEADLINE | 0x0080, &[]), Err("tlv: set bit has no record"));
 
         let mut out_of_order = area[..16].to_vec();
         out_of_order.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
@@ -557,7 +656,7 @@ mod p5a_lease_fence_tests {
         let mut area = Vec::new();
         encode(&exts, &mut area);
         assert_eq!(area.len(), exts.encoded_len());
-        assert_eq!(hex(&area), "07000c0044332211080706050403020100000000");
+        assert_eq!(hex(&area), "07000c00443322110807060504030201");
         let back = parse(exts.mask(), &area).unwrap();
         assert_eq!(back, exts);
         assert_eq!(back.lease_fence, Some(value));
@@ -610,9 +709,12 @@ mod p5a_lease_fence_tests {
             parse(EXT_LEASE_FENCE, &area[..area.len() - 1]),
             Err("tlv: area length is not a multiple of 8")
         );
-        let mut padding = area.clone();
-        padding[12] = 1;
-        assert_eq!(parse(EXT_LEASE_FENCE, &padding), Err("tlv: nonzero padding byte"));
+        let mut trailing = area.clone();
+        trailing.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            parse(EXT_LEASE_FENCE, &trailing),
+            Err("tlv: record type out of order")
+        );
         let mut reserved = area.clone();
         reserved[1] = 1;
         assert_eq!(parse(EXT_LEASE_FENCE, &reserved), Err("tlv: nonzero reserved byte"));

@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use crate::ext::{decode_ext_msg, encode_ext_msg, HAS_PAYLOAD};
 use crate::fcall::{
-    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN, FEAT_MULTIPATH,
-    FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid,
-    RAS_EVENT_BODY_LEN, RasAck, RasAckStatus, RasEvent, STREAM_CREDIT, STREAM_DATA, STREAM_FIN,
-    STREAM_OPEN_READ, STREAM_OPEN_WRITE, VERSION, VERSION_EXTENDED, VolatilityClass,
-    is_server_callback_tag,
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN,
+    FEAT_MULTIPATH, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg,
+    NOFID, Qid, RAS_EVENT_BODY_LEN, RasAck, RasAckStatus, RasEvent, STREAM_CREDIT, STREAM_DATA,
+    STREAM_FIN, STREAM_OPEN_READ, STREAM_OPEN_WRITE, VERSION, VERSION_EXTENDED, VolatilityClass,
+    is_server_callback_tag, validate_lease_ack_status,
 };
 use crate::frame::{read_message, write_message};
 use crate::stat::{DMDIR, Stat};
-use crate::tlv::{Exts, QidVolatility};
+use crate::tlv::{Exts, LeaseFence, LeaseFenceError, QidVolatility};
 
 /// A handler's answer: the value, or the words of the refusal — an
 /// `Rerror`'s `ename`.
@@ -461,6 +461,58 @@ pub trait Handler {
         None
     }
 
+    /// The authenticated pooled client id for this session, when known.
+    fn authenticated_client_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// The current lease generation for `fid`, when the handler tracks leases.
+    fn lease_generation(&self, _fid: &Fid<Self::Aux>) -> Option<u64> {
+        None
+    }
+
+    /// The client id owning `fid`'s current lease, when the handler tracks it.
+    fn lease_owner(&self, _fid: &Fid<Self::Aux>) -> Option<u32> {
+        None
+    }
+
+    /// Validate one `EXT_LEASE_FENCE` before a fenced write or stream batch.
+    fn validate_fence(
+        &mut self,
+        fid: &Fid<Self::Aux>,
+        fence: LeaseFence,
+        current_generation: Option<u64>,
+    ) -> Result<(), String> {
+        validate_lease_fence(
+            fence,
+            self.authenticated_client_id(),
+            current_generation,
+            self.lease_owner(fid),
+        )
+        .map_err(str::to_string)
+    }
+
+    /// Validate a `Tsync` lease generation before the sync hook.
+    fn validate_sync_generation(
+        &mut self,
+        fid: &Fid<Self::Aux>,
+        lease_generation: u64,
+        current_generation: Option<u64>,
+    ) -> Result<(), String> {
+        validate_sync_generation(
+            lease_generation,
+            current_generation,
+            self.lease_owner(fid),
+            self.authenticated_client_id(),
+        )
+        .map_err(str::to_string)
+    }
+
+    /// `Tsync`: durably commit `fid` at `lease_generation`.
+    fn sync(&mut self, _fid: &mut Fid<Self::Aux>, _lease_generation: u64) -> Result<()> {
+        Err("sync unsupported".into())
+    }
+
     /// The client acknowledged a `Tlease_revoke`.
     fn lease_acked(&mut self, _qid_path: u64, _lease_gen: u64, _client_status: u8) {}
 
@@ -485,6 +537,44 @@ fn lease_gen_value(map: &mut BTreeMap<u64, u64>, qid_path: u64, class: Volatilit
     } else {
         0
     }
+}
+
+/// Validate one `EXT_LEASE_FENCE` against the authenticated client, current
+/// lease generation, and lease owner when known.
+pub fn validate_lease_fence(
+    fence: LeaseFence,
+    authenticated_client: Option<u32>,
+    current_generation: Option<u64>,
+    lease_owner: Option<u32>,
+) -> Result<(), &'static str> {
+    fence
+        .validate(authenticated_client, current_generation, lease_owner)
+        .map_err(LeaseFenceError::ename)
+}
+
+/// Validate a `Tsync` lease generation against the current generation and
+/// lease owner when the handler tracks them.
+pub fn validate_sync_generation(
+    lease_generation: u64,
+    current_generation: Option<u64>,
+    lease_owner: Option<u32>,
+    authenticated_client: Option<u32>,
+) -> Result<(), &'static str> {
+    if let Some(current) = current_generation {
+        if lease_generation < current {
+            return Err("stale lease generation");
+        }
+        if lease_generation > current {
+            return Err("invalid lease generation");
+        }
+    }
+    if let Some(owner) = lease_owner {
+        match authenticated_client {
+            Some(client) if client == owner => {}
+            _ => return Err("permission denied"),
+        }
+    }
+    Ok(())
 }
 
 fn stream_mark_exts<H: Handler>(msize: usize, handler: &H, fid: &Fid<H::Aux>, exts: &mut Exts) {
@@ -597,6 +687,37 @@ impl<H: Handler> Server<H> {
         self.features
     }
 
+    /// The current lease generation tracked for `qid_path`, when any.
+    pub fn lease_generation(&self, qid_path: u64) -> Option<u64> {
+        self.lease_gens.get(&qid_path).copied()
+    }
+
+    /// Seed the tracked lease generation for `qid_path` (host/test seam).
+    pub fn set_lease_generation(&mut self, qid_path: u64, generation: u64) {
+        self.lease_gens.insert(qid_path, generation);
+    }
+
+    fn fid_lease_generation(&self, handler: &H, fid: &Fid<H::Aux>) -> Option<u64> {
+        if let Some(generation) = handler.lease_generation(fid) {
+            return Some(generation);
+        }
+        if handler.volatility(fid) == VolatilityClass::Leased {
+            self.lease_gens.get(&fid.qid.path).copied()
+        } else {
+            None
+        }
+    }
+
+    fn check_fence(
+        &self,
+        handler: &mut H,
+        fid: &Fid<H::Aux>,
+        fence: LeaseFence,
+    ) -> Result<(), String> {
+        let current = self.fid_lease_generation(handler, fid);
+        handler.validate_fence(fid, fence, current)
+    }
+
     /// Whether negotiated `FEAT_RAS_CALLBACKS` establishes the session-wide
     /// all-kind RAS subscription.
     pub fn ras_subscribed(&self) -> bool {
@@ -658,6 +779,16 @@ impl<H: Handler> Server<H> {
 
     /// Answer one request and return the reply's extension TLVs.
     pub fn handle_extended(&mut self, message: Msg, handler: &mut H) -> (Msg, Exts) {
+        self.handle_extended_with_handle(message, [0u8; 8], handler)
+    }
+
+    /// Answer one request with the extended frame's `FidHandle`.
+    pub fn handle_extended_with_handle(
+        &mut self,
+        message: Msg,
+        fid_handle: [u8; 8],
+        handler: &mut H,
+    ) -> (Msg, Exts) {
         if !message.kind().is_request() {
             return (
                 Msg::Rerror { tag: message.tag(), ename: b"a reply is not a request".to_vec() },
@@ -676,7 +807,7 @@ impl<H: Handler> Server<H> {
                 Exts::default(),
             );
         }
-        self.step_ext(handler, message, &Exts::default())
+        self.step_ext_handle(handler, message, &Exts::default(), fid_handle)
     }
 
     /// Drain queued callbacks from the server and handler.  RAS events are
@@ -807,6 +938,16 @@ impl<H: Handler> Server<H> {
     }
 
     fn step_ext(&mut self, handler: &mut H, message: Msg, request_exts: &Exts) -> (Msg, Exts) {
+        self.step_ext_handle(handler, message, request_exts, [0u8; 8])
+    }
+
+    fn step_ext_handle(
+        &mut self,
+        handler: &mut H,
+        message: Msg,
+        request_exts: &Exts,
+        fid_handle: [u8; 8],
+    ) -> (Msg, Exts) {
         let tag = message.tag();
         let refusal = |ename: &str| (Msg::Rerror { tag, ename: ename.as_bytes().to_vec() }, Exts::default());
         if !self.extended
@@ -822,6 +963,16 @@ impl<H: Handler> Server<H> {
             )
         {
             return refusal("bad fcall type");
+        }
+        if matches!(message, Msg::Tsync { .. })
+            && self.features & FEAT_BURST_FENCED_WRITES == 0
+        {
+            return refusal("tsync/rsync requires FEAT_BURST_FENCED_WRITES");
+        }
+        if request_exts.lease_fence.is_some()
+            && self.features & FEAT_BURST_FENCED_WRITES == 0
+        {
+            return refusal("EXT_LEASE_FENCE requires FEAT_BURST_FENCED_WRITES");
         }
         let revoke = match &message {
             Msg::Twrite { fid, .. }
@@ -1079,6 +1230,14 @@ impl<H: Handler> Server<H> {
                 }
             }
             Msg::Twrite { fid: number, offset, data, .. } => {
+                if let Some(fence) = request_exts.lease_fence {
+                    let Some(fid) = self.fids.get(&number) else {
+                        return refusal("unknown fid");
+                    };
+                    if let Err(words) = self.check_fence(handler, fid, fence) {
+                        return (Msg::Rerror { tag, ename: words.into_bytes() }, Exts::default());
+                    }
+                }
                 let Some(fid) = self.fids.get_mut(&number) else {
                     return refusal("unknown fid");
                 };
@@ -1184,12 +1343,34 @@ impl<H: Handler> Server<H> {
                 }
                 return (reply, exts);
             }
+            Msg::Tsync { lease_generation, .. } => {
+                let Ok(fid_number) = u32::try_from(u64::from_le_bytes(fid_handle)) else {
+                    return refusal("bad fid handle");
+                };
+                let Some(fid) = self.fids.get(&fid_number) else {
+                    return refusal("unknown fid");
+                };
+                let current = self.fid_lease_generation(handler, fid);
+                if let Err(words) =
+                    handler.validate_sync_generation(fid, lease_generation, current)
+                {
+                    return refusal(&words);
+                }
+                let Some(fid) = self.fids.get_mut(&fid_number) else {
+                    return refusal("unknown fid");
+                };
+                match handler.sync(fid, lease_generation) {
+                    Ok(()) => Msg::Rsync { tag },
+                    Err(words) => return refusal(&words),
+                }
+            }
             Msg::TleaseRevoke { .. }
             | Msg::RleaseAck { .. }
             | Msg::TfaultEvent { .. }
             | Msg::RfaultAck { .. }
             | Msg::Tack { .. }
-            | Msg::Rack { .. } => return refusal("bad fcall type"),
+            | Msg::Rack { .. }
+            | Msg::Rsync { .. } => return refusal("bad fcall type"),
             _ => unreachable!("a reply is not a request"),
         };
         if !matches!(reply, Msg::Rerror { .. })
@@ -1318,6 +1499,14 @@ impl<H: Handler> Server<H> {
         let Ok(fid_num) = u32::try_from(handle) else {
             return refusal("bad stream handle");
         };
+        if let Some(fence) = request_exts.lease_fence {
+            let Some(fid) = self.fids.get(&fid_num) else {
+                return refusal("unknown fid");
+            };
+            if let Err(words) = self.check_fence(handler, fid, fence) {
+                return refusal(&words);
+            }
+        }
         let open = flags & (STREAM_OPEN_READ | STREAM_OPEN_WRITE);
         let batch = self
             .msize
@@ -1626,6 +1815,15 @@ where
                 "EXT_SACK_NACK was not negotiated",
             ));
         }
+        if let Some(frame) = &frame
+            && frame.exts.lease_fence.is_some()
+            && server.negotiated_features() & FEAT_BURST_FENCED_WRITES == 0
+        {
+            break Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EXT_LEASE_FENCE was not negotiated",
+            ));
+        }
         if matches!(&message, Msg::Tack { .. } | Msg::Rack { .. }) {
             if let Some(frame) = &frame
                 && (frame.fid_handle != [0u8; 8]
@@ -1643,6 +1841,9 @@ where
         if extended
             && let Msg::RleaseAck { tag, qid_path, lease_gen, client_status, .. } = message
         {
+            if let Err(reason) = validate_lease_ack_status(client_status) {
+                break 'serve Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+            }
             if matches!(
                 server.pending_callbacks.get(&tag),
                 Some(PendingServerCallback::RasEvent { .. })
@@ -1705,7 +1906,9 @@ where
             ));
         }
         let was_extended = server.is_extended();
-        let (reply, reply_exts) = server.step_ext(handler, message, &request_exts);
+        let fid_handle = frame.as_ref().map(|frame| frame.fid_handle).unwrap_or([0u8; 8]);
+        let (reply, reply_exts) =
+            server.step_ext_handle(handler, message, &request_exts, fid_handle);
         let now_extended = server.is_extended();
         if reply_exts.sack_nack.is_some()
             && server.negotiated_features() & FEAT_SACK_NACK == 0
@@ -3612,9 +3815,9 @@ mod tests {
 #[cfg(test)]
 mod p5a_fenced_sync_tests {
     use super::*;
-    use crate::ext::encode_ext_msg;
+    use crate::ext::{decode_ext_msg, encode_ext_frame, encode_ext_msg};
     use crate::fcall::{
-        FEAT_BURST_FENCED_WRITES, LeaseAckStatus, Msg, NOFID, NOTAG, VERSION_EXTENDED,
+        FEAT_BURST_FENCED_WRITES, LeaseAckStatus, Msg, NOFID, NOTAG, TSYNC, VERSION_EXTENDED,
         validate_lease_ack_status,
     };
     use crate::tlv::LeaseFence;
@@ -4112,5 +4315,60 @@ mod p5a_fenced_sync_tests {
         let mut handler = P5A::new(7, 5);
         serve(&mut conn, &mut handler).unwrap();
         assert_eq!(handler.acked, vec![(2, 2, 0)]);
+    }
+
+    #[test]
+    fn tsync_round_trips_through_the_serve_loop_with_the_frame_fid_handle() {
+        let mut input = Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+            feature_mask: FEAT_BURST_FENCED_WRITES,
+        }
+        .to_vec()
+        .unwrap();
+        for msg in [
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"leased".to_vec()] },
+            Msg::Topen { tag: 3, fid: 2, mode: OWRITE },
+        ] {
+            input.extend_from_slice(&encode_ext_msg(&msg, &Exts::default()).unwrap());
+        }
+        input.extend_from_slice(
+            &encode_ext_frame(
+                TSYNC,
+                42,
+                2u64.to_le_bytes(),
+                0,
+                0,
+                &Exts::default(),
+                &5u64.to_le_bytes(),
+            )
+            .unwrap(),
+        );
+        let mut conn = MemConn { inbox: input, at: 0, outbox: Vec::new() };
+        let mut handler = P5A::new(7, 5);
+        serve_with_features(&mut conn, &mut handler, FEAT_BURST_FENCED_WRITES).unwrap();
+        assert_eq!(handler.sync_calls, vec![(2, 5)]);
+
+        let mut rest = conn.outbox.as_slice();
+        let (version, took) = Msg::decode(rest).unwrap();
+        assert!(matches!(version, Msg::RversionFeature { .. }));
+        rest = &rest[took..];
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (reply, frame) = decode_ext_msg(&rest[..size]).unwrap();
+            assert_eq!(frame.tag, reply.tag());
+            replies.push(reply);
+            rest = &rest[size..];
+        }
+        assert_eq!(replies.last(), Some(&Msg::Rsync { tag: 42 }));
     }
 }
