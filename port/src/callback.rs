@@ -95,11 +95,8 @@ impl PendingCallbacks {
         let start = self.next_tag;
         let mut tag = start;
         loop {
-            if !self.entries.contains_key(&tag) {
-                self.entries.insert(
-                    tag,
-                    PendingCallback { tag, kind, qid_path, lease_gen },
-                );
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(tag) {
+                slot.insert(PendingCallback { tag, kind, qid_path, lease_gen });
                 self.next_tag = if tag == CALLBACK_TAG_LAST { CALLBACK_TAG_FIRST } else { tag + 1 };
                 return Ok(tag);
             }
