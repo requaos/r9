@@ -3778,7 +3778,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                 }
                 #[cfg(target_os = "r9")]
                 InputEvent::WinNotice(notice) => {
-                    let _ = (|| -> bool {
+                    let dirty = (|| -> bool {
                         use crate::wctl::{WctlVerb, parse_wctl};
                         match notice {
                             WinDevNotice::GuiChanged { win_id, active } => {
@@ -3866,6 +3866,10 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
                             }
                         }
                     })();
+                    if dirty {
+                        presenter.invalidate_all();
+                        native.v3d.invalidate_all();
+                    }
                 }
                 InputEvent::Screen(reply) => {
                     let _ = reply.send(presenter.screen_image());
