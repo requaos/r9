@@ -326,6 +326,14 @@ impl<'a> InstGui<'a> {
         self.refresh_view();
     }
 
+    /// Refit the wizard to a resized rio window (same minimums as `new`).
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.width = width.max(640);
+        self.height = height.max(480);
+        self.refresh_view();
+        self.ensure_focus_visible();
+    }
+
     /// Edit a field through the shared frontend projection (host/test seam).
     pub fn set_field(&mut self, field: FieldId, value: &str) {
         self.state.set_field_any(self.core, field, value);
@@ -3174,6 +3182,14 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
                 }
             }
             GuiInput::Mouse(packet) => {
+                if packet.resized {
+                    // rio reallocated the window image on a resize or move:
+                    // reattach and refit the scene to the new content size.
+                    if let Some((w, h)) = window.reattach().map_err(|err| err.to_string())? {
+                        view.resize(w, h);
+                    }
+                    continue;
+                }
                 for event in window.handle_mouse(packet) {
                     let action = view.handle_platform_event(&event);
                     if let Some(outcome) = gui_action(&mut view, action)? {

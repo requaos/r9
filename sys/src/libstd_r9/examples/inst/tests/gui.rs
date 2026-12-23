@@ -888,3 +888,16 @@ fn graphical_display_requires_the_window_system_serving_wsys() {
     assert!(!inst::gui::display_available_in(&wsys_only));
     let _ = fs::remove_dir_all(&wsys_only);
 }
+
+#[test]
+fn gui_resize_refits_the_scene_to_the_new_window_size() {
+    let mut core = new_core("resize");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    assert_eq!(view.build_scene().bounds, r9_draw::Rectangle::from_coords(0, 0, 1180, 760));
+    view.resize(900, 600);
+    assert_eq!(view.build_scene().bounds, r9_draw::Rectangle::from_coords(0, 0, 900, 600));
+    assert!(view.painted_text().contains("Welcome"));
+    // The same minimums as InstGui::new apply to tiny resizes.
+    view.resize(100, 100);
+    assert_eq!(view.build_scene().bounds, r9_draw::Rectangle::from_coords(0, 0, 640, 480));
+}
