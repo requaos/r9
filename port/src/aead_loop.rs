@@ -46,6 +46,7 @@ use crate::devmnt::{
     SealedReadDone, SealedTransport, StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
+use crate::features::{FeatureMask, ServerFeaturePolicy};
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
 use crate::pager_bridge::BulkPagePager;
@@ -503,6 +504,7 @@ struct LoopServer {
     session: Option<Session>,
     secret: Key,
     config: TransportConfig,
+    feature_policy: ServerFeaturePolicy,
     table: Arc<FidTable>,
     client_id: u32,
     vfs: LoopVfs,
@@ -517,12 +519,14 @@ impl LoopServer {
         secret: Key,
         reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
     ) -> LoopServer {
+        let config = TransportConfig { msize: MSIZE, datagram_mesh: false, ..TransportConfig::default() };
         LoopServer {
             link,
-            handshake: Some(Handshake::new(Role::Server, TransportConfig::default())),
+            handshake: Some(Handshake::new(Role::Server, config)),
             session: None,
             secret,
-            config: TransportConfig::default(),
+            config,
+            feature_policy: ServerFeaturePolicy::current(),
             table,
             client_id,
             vfs: LoopVfs::new(reads),
@@ -539,7 +543,9 @@ impl LoopServer {
         let typ = frame[4];
         let tag = u16::from_le_bytes([frame[5], frame[6]]);
         if typ == wire::TVERSION {
-            let Msg::Tversion { msize: offer, .. } = msg::decode_body(typ, &frame[7..])? else {
+            let Msg::Tversion { msize: offer, feature_mask, .. } =
+                msg::decode_body(typ, &frame[7..])?
+            else {
                 return Err("aeadloop: malformed Tversion");
             };
             let answer = offer.min(MSIZE);
@@ -547,14 +553,14 @@ impl LoopServer {
             self.streams = StreamEngine::new(answer);
             self.handshake = Some(Handshake::new(Role::Server, self.config));
             self.absorb(frame);
-            let mut body = encoded_body(&Msg::Rversion {
+            let reply_mask = feature_mask
+                .map(|client_offer| self.feature_policy.negotiate(client_offer));
+            let body = encoded_body(&Msg::Rversion {
                 msize: answer,
                 version: chan::VERSION_AEAD.to_vec(),
-            epoch: None,
-            feature_mask: None
-        })?;
-            // Append `epoch[2]` so a reconnecting client can reclaim its handles.
-            body.extend_from_slice(&self.table.epoch().to_le_bytes());
+                epoch: Some(self.table.epoch()),
+                feature_mask: reply_mask,
+            })?;
             let reply = plain_frame(wire::RVERSION, tag, &body);
             self.absorb(&reply);
             self.link.push(false, &reply);
@@ -969,6 +975,11 @@ impl MntIo for LoopMntIo {
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
         Ok(self.link.drain(true, buf) as u64)
     }
+
+    fn poll_idle(&mut self) -> Result<bool> {
+        let node = LockNode::new();
+        Ok(!self.link.s2c.lock(&node).is_empty())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,6 +1051,7 @@ pub(crate) struct ClientSealed {
     raw_r: Lock<Arc<Lock<Box<dyn MntIo>>>>,
     exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
     plain: Lock<VecDeque<u8>>,
+    extensions: Lock<VecDeque<tlv::WireExtensions>>,
     stream_credit: Lock<BTreeMap<u32, u32>>,
     stream_reads: Lock<BTreeMap<u16, PendingStreamRead>>,
     stream_marks: Lock<BTreeMap<u32, u32>>,
@@ -1067,6 +1079,7 @@ impl ClientSealed {
             raw_r: Lock::new("aeadloop-client-raw-r", raw_r),
             exchange: Lock::new("aeadloop-client-exchange", exchange),
             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
+            extensions: Lock::new("aeadloop-client-extensions", VecDeque::new()),
             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
             stream_reads: Lock::new("aeadloop-client-stream-reads", BTreeMap::new()),
             stream_marks: Lock::new("aeadloop-client-marks", BTreeMap::new()),
@@ -1196,6 +1209,17 @@ impl ClientSealed {
                 marks.remove(&fid);
             }
         }
+    }
+
+    fn push_extensions(&self, mask: u16, tlvs: &[u8]) {
+        let extensions = tlv::WireExtensions { mask, tlvs: tlvs.to_vec() };
+        let node = LockNode::new();
+        self.extensions.lock(&node).push_back(extensions);
+    }
+
+    fn take_extensions(&self) -> Option<tlv::WireExtensions> {
+        let node = LockNode::new();
+        self.extensions.lock(&node).pop_front()
     }
 
     fn set_token(&self, fid: u32, token: [u8; 32]) {
@@ -1333,6 +1357,11 @@ impl ClientSealed {
                         Some(false) => return Ok(Reply::Cancelled),
                         Some(true) => read.done.complete(result),
                     }
+                    let tlv_end = chan::HEADER_LEN + usize::from(header.ext_len);
+                    self.push_extensions(
+                        header.ext_mask,
+                        control.get(chan::HEADER_LEN..tlv_end).unwrap_or(&[]),
+                    );
                     return Ok(staged_reply());
                 }
             }
@@ -1374,6 +1403,7 @@ impl ClientSealed {
         })?;
         let Some(verified) = verified else { return Ok(Reply::Cancelled) };
         if stage {
+            self.push_extensions(verified.header().ext_mask, verified.tlvs());
             return Ok(staged_reply());
         }
         let body = verified.body();
@@ -1385,7 +1415,11 @@ impl ClientSealed {
                 return Ok(Reply::Rekey(tag, message));
             }
         }
-        self.absorb_frame(header.typ, tag, header.fid_handle, body).map(Reply::Plain)
+        let extensions_mask = verified.header().ext_mask;
+        let extensions_tlvs = verified.tlvs();
+        let frame = self.absorb_frame(header.typ, tag, header.fid_handle, body)?;
+        self.push_extensions(extensions_mask, extensions_tlvs);
+        Ok(Reply::Plain(frame))
     }
 
     /// Read one sealed frame.  Re-key traffic is returned to the pump; an
@@ -1446,6 +1480,10 @@ impl SealedTransport for ClientSealed {
         {
             let node = LockNode::new();
             self.plain.lock(&node).clear();
+        }
+        {
+            let node = LockNode::new();
+            self.extensions.lock(&node).clear();
         }
         {
             let node = LockNode::new();
@@ -1655,6 +1693,10 @@ impl RekeyPump for ClientSealed {
         );
         Ok(())
     }
+
+    fn take_extensions(&self) -> Option<tlv::WireExtensions> {
+        ClientSealed::take_extensions(self)
+    }
 }
 
 /// The plaintext-to-sealed write half the client `Mnt` sends through.
@@ -1843,6 +1885,22 @@ impl MntIo for SealedReadIo {
     fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
         self.drain_plain(buf, timeout_ms)
     }
+
+    fn take_extensions(&mut self) -> Option<tlv::WireExtensions> {
+        self.sealed.take_extensions()
+    }
+
+    fn poll_idle(&mut self) -> Result<bool> {
+        {
+            let node = LockNode::new();
+            if !self.sealed.plain.lock(&node).is_empty() {
+                return Ok(true);
+            }
+        }
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        inner.poll_idle()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1900,6 +1958,18 @@ fn wrap_sealed(
     raw_w: Box<dyn MntIo>,
     msize: u32,
 ) -> Arc<Mnt> {
+    wrap_sealed_with_features(session, exchange, attach_cap, raw_r, raw_w, msize, 0)
+}
+
+fn wrap_sealed_with_features(
+    session: Session,
+    exchange: Option<Box<dyn FactotumRpcChan>>,
+    attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
+    raw_r: Box<dyn MntIo>,
+    raw_w: Box<dyn MntIo>,
+    msize: u32,
+    features: FeatureMask,
+) -> Arc<Mnt> {
     let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
     let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
     let volatility = Arc::new(Volatility::new());
@@ -1921,7 +1991,7 @@ fn wrap_sealed(
         inner: Arc::clone(&raw_w),
         sealed: Arc::clone(&sealed),
     });
-    Arc::new(Mnt::sealed_session(
+    let mut mnt = Mnt::sealed_session(
         sealed_r,
         sealed_w,
         msize,
@@ -1930,7 +2000,11 @@ fn wrap_sealed(
         Some(volatility),
         Some(sealed.clone()),
         Some(sealed),
-    ))
+    );
+    mnt.set_negotiated_features(features);
+    let mnt = Arc::new(mnt);
+    crate::devmnt::register_idle_mnt(&mnt);
+    mnt
 }
 
 /// gate-only loopback and the two-VM mesh dialer (`port/src/mesh.rs`).
@@ -1945,8 +2019,10 @@ pub(crate) fn finish_mount(
         return Err("aead: an aead negotiation returned a plain session");
     };
     let msize = handoff.msize;
+    let features = handoff.negotiated_features();
+    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
     let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, TransportConfig::default());
+        handoff.into_handshake(Role::Client, config);
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?, wire::RAUTH, msize)?;
     plain_step(
         &mut *raw_w,
@@ -1958,7 +2034,7 @@ pub(crate) fn finish_mount(
     )?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed(session, None, None, raw_r, raw_w, msize))
+    Ok(wrap_sealed_with_features(session, None, None, raw_r, raw_w, msize, features))
 }
 
 /// Finish a live `9P2000.aead` client mount whose session secret comes from
@@ -1977,8 +2053,10 @@ pub(crate) fn finish_mount_noise(
         return Err("aead: an aead negotiation returned a plain session");
     };
     let msize = handoff.msize;
+    let features = handoff.negotiated_features();
+    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
     let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, TransportConfig::default());
+        handoff.into_handshake(Role::Client, config);
     let msg1 = factotum.begin(Role::Client).map_err(|_| "aead: factotum begin refused")?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?, wire::RAUTH, msize)?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &twrite_frame(&msg1)?, wire::RWRITE, msize)?;
@@ -1987,7 +2065,7 @@ pub(crate) fn finish_mount_noise(
     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed(session, Some(factotum), None, raw_r, raw_w, msize))
+    Ok(wrap_sealed_with_features(session, Some(factotum), None, raw_r, raw_w, msize, features))
 }
 
 mod certified;
@@ -2010,8 +2088,9 @@ pub(crate) fn rebind_mount(
     };
     let msize = handoff.msize;
     let epoch = rversion_epoch(&handoff.rversion)?;
+    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
     let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, TransportConfig::default());
+        handoff.into_handshake(Role::Client, config);
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?, wire::RAUTH, msize)?;
     plain_step(
         &mut *raw_w,
@@ -2050,8 +2129,9 @@ pub(crate) fn rebind_mount_noise(
     };
     let msize = handoff.msize;
     let epoch = rversion_epoch(&handoff.rversion)?;
+    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
     let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, TransportConfig::default());
+        handoff.into_handshake(Role::Client, config);
     let msg1 = factotum.begin(Role::Client).map_err(|_| "aead: factotum begin refused")?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?, wire::RAUTH, msize)?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &twrite_frame(&msg1)?, wire::RWRITE, msize)?;
@@ -2074,15 +2154,14 @@ pub(crate) fn rebind_mount_noise(
 
 /// The `epoch[2]` tail of an `Rversion` (0 when a legacy reply omits it).
 fn rversion_epoch(frame: &[u8]) -> Result<u16> {
-    if frame.len() < 13 || frame[4] != wire::RVERSION {
+    if frame.len() < 7 || frame[4] != wire::RVERSION {
         return Err("aead: the rebind reply is not an Rversion");
     }
-    let vlen = u16::from_le_bytes([frame[11], frame[12]]) as usize;
-    let at = 13 + vlen;
-    if frame.len() >= at + 2 {
-        Ok(u16::from_le_bytes([frame[at], frame[at + 1]]))
-    } else {
-        Ok(0)
+    match msg::decode_body(wire::RVERSION, &frame[7..])
+        .map_err(|_| "aead: malformed Rversion")?
+    {
+        Msg::Rversion { epoch, .. } => Ok(epoch.unwrap_or(0)),
+        _ => Err("aead: the rebind reply is not an Rversion"),
     }
 }
 
@@ -2266,6 +2345,37 @@ mod tests {
             let got = read_file(&root, idx);
             assert_eq!(got, expected_file(idx), "file {idx} reads back its exact pattern");
         }
+        drop(root);
+        reset_global();
+    }
+
+    #[test]
+    fn aead_loop_sealed_reply_extensions_reach_the_mnt_boundary() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"));
+        let root = attach_root(b"").expect("the active #M attach returns the root chan");
+        let mnt = root.mnt.clone().expect("the root is a mounted chan");
+        let attach_exts = mnt
+            .take_reply_extensions(1)
+            .expect("the sealed Rattach extensions are preserved");
+        assert_ne!(attach_exts.mask & chan::EXT_CAP_TOKEN, 0);
+        assert_ne!(attach_exts.mask & chan::EXT_QID_VOLATILITY, 0);
+        let parsed = attach_exts.parse().expect("preserved Rattach TLVs parse");
+        assert!(parsed.cap_token.is_some());
+        assert!(parsed.qid_volatility.is_some());
+        assert!(
+            mnt.take_reply_extensions(1).is_none(),
+            "take_reply_extensions retires the recorded entry"
+        );
+        let root_fid = **root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (_, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
+        let walk_exts = mnt
+            .take_reply_extensions(2)
+            .expect("the sealed Rwalk extensions are preserved");
+        let parsed = walk_exts.parse().expect("preserved Rwalk TLVs parse");
+        assert!(parsed.cap_token.is_some());
+        assert!(parsed.qid_volatility.is_some());
         drop(root);
         reset_global();
     }
@@ -2900,6 +3010,120 @@ mod tests {
             0,
             "the unbounded read_some path is never taken"
         );
+    }
+
+    #[test]
+    fn sealed_idle_callback_pump_services_callbacks_in_order() {
+        struct IdleRawR(Arc<std::sync::Mutex<VecDeque<u8>>>);
+        impl MntIo for IdleRawR {
+            fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+                Err("aeadloop: read half")
+            }
+            fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+                self.read_deadline(buf, 0)
+            }
+            fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+                let mut queue = self.0.lock().unwrap();
+                let n = queue.len().min(buf.len());
+                for slot in buf.iter_mut().take(n) {
+                    *slot = queue.pop_front().unwrap();
+                }
+                Ok(n as u64)
+            }
+            fn poll_idle(&mut self) -> Result<bool> {
+                Ok(!self.0.lock().unwrap().is_empty())
+            }
+        }
+        struct CaptureRawW(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+        impl MntIo for CaptureRawW {
+            fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+                self.0.lock().unwrap().push(buf.to_vec());
+                Ok(buf.len() as u64)
+            }
+            fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let config = TransportConfig { msize: MSIZE, datagram_mesh: false, ..TransportConfig::default() };
+        let mut client_hs = Handshake::new(Role::Client, config);
+        let mut server_hs = Handshake::new(Role::Server, config);
+        let tauth = plain_frame(
+            wire::TAUTH,
+            1,
+            &encoded_body(&Msg::Tauth {
+                afid: AFID,
+                uname: b"none".to_vec(),
+                aname: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let rauth = plain_frame(
+            wire::RAUTH,
+            1,
+            &encoded_body(&Msg::Rauth { aqid: Qid { path: 0, vers: 0, typ: 0 } }).unwrap(),
+        );
+        client_hs.absorb_plain(&tauth);
+        server_hs.absorb_plain(&tauth);
+        client_hs.absorb_plain(&rauth);
+        server_hs.absorb_plain(&rauth);
+        let secret = Key::from_bytes([0x5a; 32]);
+        let client_session = client_hs.finish(secret.clone());
+        let mut server_session = server_hs.finish(secret);
+
+        let s2c = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        for (tag, qid_path, lease_gen) in [(0x8000u16, 7u64, 2u64), (0x8001, 8, 3)] {
+            let message = Msg::TleaseRevoke {
+                qid_path,
+                lease_gen,
+                target_mode: 2,
+                num_blocks: 1,
+                block_ranges: alloc::vec![0, 0, 0, 0, 1, 0, 0, 0],
+            };
+            let body = encoded_body(&message).unwrap();
+            let packet = server_session
+                .seal(wire::TLEASE_REVOKE, tag, [0u8; 8], &tlv::Exts::default(), &body, 0)
+                .expect("server seals callback");
+            s2c.lock().unwrap().extend(packet);
+        }
+        let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = wrap_sealed(
+            client_session,
+            None,
+            None,
+            Box::new(IdleRawR(Arc::clone(&s2c))),
+            Box::new(CaptureRawW(Arc::clone(&acks))),
+            MSIZE,
+        );
+        let serviced = crate::devmnt::poll_sessions(0);
+        assert!(serviced >= 2, "the sealed idle pump serviced both callbacks");
+        let frames = acks.lock().unwrap().clone();
+        assert_eq!(frames.len(), 2);
+        let mut expected = [(0x8000u16, 7u64, 2u64), (0x8001, 8, 3)].into_iter();
+        for frame in frames {
+            let mut frame = frame;
+            let verified = server_session
+                .open_lane(
+                    MeshLane::Control,
+                    wire::Unverified::new(&mut frame, MSIZE).expect("ack frames"),
+                    0,
+                    true,
+                )
+                .expect("server opens sealed acknowledgement");
+            let Msg::RleaseAck { qid_path, lease_gen, client_status } =
+                msg::decode_body(verified.header().typ, verified.body()).expect("ack decodes")
+            else {
+                panic!("expected Rlease_ack");
+            };
+            assert_eq!(
+                (verified.header().tag, qid_path, lease_gen, client_status),
+                {
+                    let (tag, qid, generation) = expected.next().expect("two acknowledgements");
+                    (tag, qid, generation, 0)
+                }
+            );
+        }
+        drop(mnt);
     }
 
     #[test]

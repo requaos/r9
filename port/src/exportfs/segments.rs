@@ -168,6 +168,27 @@ mod tests {
     }
 
     #[test]
+    fn auth_accepts_legacy_and_feature_aware_tversion() {
+        let mut rpc = Agent(0);
+        for feature_mask in [None, Some(0x3)] {
+            let mut state = Auth::new(b"ada");
+            let version = packet(
+                wire::TVERSION,
+                u16::MAX,
+                Msg::Tversion {
+                    msize: 1024,
+                    version: crate::chan::VERSION_AEAD.to_vec(),
+                    feature_mask,
+                },
+            );
+            assert!(
+                matches!(state.step(&version, 1024, &mut rpc), Ok(Step::Version)),
+                "segmented auth accepts Tversion tail {feature_mask:?}"
+            );
+        }
+    }
+
+    #[test]
     fn bad_fid_offset_and_early_read_close_the_exchange() {
         let mut rpc = Agent(0);
         for invalid in [

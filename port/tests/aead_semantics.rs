@@ -3,15 +3,20 @@
 //! grace-window sweep (plan 06-09).
 
 use crypto::key::Key;
+use port::callback::CallbackKind;
 use port::chan::msg::{self, Msg};
-use port::chan::tlv::Exts;
+use port::chan::tlv::{self, Exts};
 use crypto::lane::MeshLane;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use port::chan::transport::{Role, Session, TransportConfig};
 use port::chan::wire::{self, Unverified};
 use port::chan::{FID_CURRENT, NOTAG};
-use port::devmnt::{ClientBootstrapDriver, FactotumRpcChan, MntAuthError};
+use port::devmnt::{
+    ClientBootstrapDriver, Dialect, FactotumRpcChan, Mnt, MntAuthError, Negotiated,
+    poll_sessions, register_idle_mnt,
+};
 use ds::tpht::store::BoxedStore;
 use port::devmnt::MntIo;
 use port::exportfs::SessionControl;
@@ -583,6 +588,7 @@ struct FakeLease {
     reads: AtomicUsize,
     writes: AtomicUsize,
     releases: AtomicUsize,
+    acks: AtomicUsize,
     fenced: AtomicBool,
 }
 
@@ -599,6 +605,7 @@ impl LeaseBroker for FakeLease {
         Ok(2)
     }
     fn on_revoke_ack(&self, _qid: u64, _client: u32) -> Result<bool, LeaseError> {
+        self.acks.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
     fn release(&self, _qid: u64, _client: u32) -> Result<(), LeaseError> {
@@ -789,4 +796,357 @@ fn live_writer_revoke_blocks_the_other_session_and_its_ack_grants_the_lease() {
         port::lease::LeaseState::Exclusive,
         "the writer owns the lease"
     );
+}
+
+#[test]
+fn ordered_control_queue_preserves_seal_and_write_order() {
+    let mut server = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (server_session, mut client_session) =
+        plain_exchange(&mut server, &mut factotum, client);
+    let server_session = Arc::new(Lock::new("ordered-control-session", server_session));
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let control = Arc::new(SessionControl::new(
+        Arc::clone(&server_session),
+        Arc::new(Lock::new(
+            "ordered-control-io",
+            Box::new(CaptureIo(Arc::clone(&captured))) as Box<dyn MntIo + Send>,
+        )),
+        test_now,
+    ));
+    const PRODUCERS: usize = 2;
+    const EACH: usize = 16;
+    let mut threads = Vec::new();
+    for producer in 0..PRODUCERS {
+        let control = Arc::clone(&control);
+        threads.push(std::thread::spawn(move || {
+            for i in 0..EACH {
+                let tag = 0x8000u16 + (i * PRODUCERS + producer) as u16;
+                let revoke = Msg::TleaseRevoke {
+                    qid_path: 7,
+                    lease_gen: 1,
+                    target_mode: 2,
+                    num_blocks: 1,
+                    block_ranges: vec![0, 0, 0, 0, 1, 0, 0, 0],
+                };
+                control
+                    .send_callback(CallbackKind::LeaseRevoke, tag, &revoke)
+                    .expect("concurrent callback send");
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().expect("producer thread");
+    }
+    let frames = captured.lock().unwrap().clone();
+    assert_eq!(frames.len(), PRODUCERS * EACH, "every producer wrote once");
+    let mut tags = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        let header = wire::Header::decode(frame[..28].try_into().unwrap());
+        assert_eq!(
+            header.seq, index as u64,
+            "Control seal sequence and write order cannot invert"
+        );
+        tags.push(header.tag);
+        let mut owned = frame.clone();
+        let verified = client_session
+            .open_lane(
+                MeshLane::Control,
+                Unverified::new(&mut owned, 8192).expect("captured Control frame frames"),
+                0,
+                true,
+            )
+            .expect("captured frames open in write order");
+        assert_eq!(verified.header().tag, header.tag);
+        assert!(matches!(
+            msg::decode_body(verified.header().typ, verified.body()).expect("revoke body"),
+            Msg::TleaseRevoke { .. }
+        ));
+    }
+    tags.sort_unstable();
+    let expected: Vec<u16> = (0..(PRODUCERS * EACH) as u16).map(|i| 0x8000 + i).collect();
+    assert_eq!(tags, expected, "every producer's tag reached the wire");
+    let node = LockNode::new();
+    assert_eq!(
+        server_session.lock(&node).pending_callbacks_len(),
+        PRODUCERS * EACH,
+        "each sent callback is recorded for acknowledgement validation"
+    );
+}
+
+#[test]
+fn export_session_validates_rlease_ack_and_ignores_duplicate_or_unknown() {
+    let mut server = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (mut session, mut client_session) = plain_exchange(&mut server, &mut factotum, client);
+    let lease = Arc::new(FakeLease::default());
+    session.set_lease(lease.clone(), 7, test_now);
+    let mut vfs = SimpleVfs::new();
+
+    let revoke = |qid_path, lease_gen| Msg::TleaseRevoke {
+        qid_path,
+        lease_gen,
+        target_mode: 2,
+        num_blocks: 1,
+        block_ranges: vec![0, 0, 0, 0, 1, 0, 0, 0],
+    };
+    let mut send_ack = |session: &mut ExportSession,
+                        client: &mut Session,
+                        tag: u16,
+                        qid_path: u64,
+                        lease_gen: u64,
+                        status: u8| {
+        let mut factotum = MockFactotum;
+        let packet = client
+            .seal(
+                wire::RLEASE_ACK,
+                tag,
+                [0u8; 8],
+                &Exts::default(),
+                &body(&Msg::RleaseAck { qid_path, lease_gen, client_status: status }),
+                0,
+            )
+            .expect("client seals Rlease_ack");
+        let mut packet = packet;
+        let replies = session
+            .handle_packet(&mut packet, &mut vfs, 0, &mut factotum)
+            .expect("server handles Rlease_ack");
+        assert!(replies.is_empty(), "an acknowledgement produces no reply");
+    };
+
+    let tag = 0x8123u16;
+    session
+        .seal_callback_kind(CallbackKind::LeaseRevoke, tag, &revoke(9, 4), 0)
+        .expect("lease revoke callback seals");
+    assert_eq!(session.pending_callbacks_len(), 1);
+    send_ack(&mut session, &mut client_session, tag, 9, 4, 0);
+    assert_eq!(lease.acks.load(Ordering::Relaxed), 1, "a matching ack grants");
+    assert_eq!(session.pending_callbacks_len(), 0);
+    send_ack(&mut session, &mut client_session, tag, 9, 4, 0);
+    assert_eq!(lease.acks.load(Ordering::Relaxed), 1, "a duplicate ack is ignored");
+    send_ack(&mut session, &mut client_session, 0x8124, 9, 4, 0);
+    assert_eq!(lease.acks.load(Ordering::Relaxed), 1, "an unknown tag is ignored");
+
+    let tag2 = 0x8125u16;
+    session
+        .seal_callback_kind(CallbackKind::LeaseRevoke, tag2, &revoke(10, 5), 0)
+        .expect("second lease revoke callback seals");
+    send_ack(&mut session, &mut client_session, tag2, 11, 5, 0);
+    assert_eq!(lease.acks.load(Ordering::Relaxed), 1, "a wrong qid does not grant");
+    send_ack(&mut session, &mut client_session, tag2, 10, 6, 0);
+    assert_eq!(lease.acks.load(Ordering::Relaxed), 1, "a wrong generation does not grant");
+    assert_eq!(session.pending_callbacks_len(), 1, "the pending entry survives mismatches");
+    send_ack(&mut session, &mut client_session, tag2, 10, 5, 0);
+    assert_eq!(lease.acks.load(Ordering::Relaxed), 2, "the matching ack grants");
+    assert_eq!(session.pending_callbacks_len(), 0);
+}
+
+fn semantic_ext_frame(typ: u8, tag: u16, exts: &Exts, body: &[u8]) -> Vec<u8> {
+    let mut tlvs = Vec::new();
+    tlv::encode(exts, &mut tlvs);
+    let size = 28 + tlvs.len() + body.len();
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.push(typ);
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.push(if body.is_empty() { 0 } else { wire::FrameFlags::HAS_PAYLOAD });
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&exts.mask().to_le_bytes());
+    out.extend_from_slice(&(tlvs.len() as u16).to_le_bytes());
+    out.extend_from_slice(&tlvs);
+    out.extend_from_slice(body);
+    out
+}
+
+#[derive(Default)]
+struct IdleState {
+    outq: VecDeque<u8>,
+    extended: bool,
+    acks: Vec<(u16, u64, u64, u8)>,
+    reads: usize,
+    callbacks_on_read: usize,
+}
+
+struct IdleIo(Arc<std::sync::Mutex<IdleState>>);
+
+impl IdleIo {
+    fn push_revoke(state: &mut IdleState, tag: u16, qid_path: u64, lease_gen: u64) {
+        let revoke = Msg::TleaseRevoke {
+            qid_path,
+            lease_gen,
+            target_mode: 2,
+            num_blocks: 1,
+            block_ranges: vec![0, 0, 0, 0, 1, 0, 0, 0],
+        };
+        let frame = semantic_ext_frame(
+            wire::TLEASE_REVOKE,
+            tag,
+            &Exts::default(),
+            &body(&revoke),
+        );
+        state.outq.extend(frame);
+    }
+}
+
+impl MntIo for IdleIo {
+    fn write_msg(&mut self, buf: &[u8]) -> port::Result<u64> {
+        let mut state = self.0.lock().unwrap();
+        if !state.extended {
+            let typ = buf[4];
+            let tag = u16::from_le_bytes([buf[5], buf[6]]);
+            assert_eq!(typ, wire::TVERSION, "classic negotiation starts with Tversion");
+            let Msg::Tversion { msize, version, .. } =
+                msg::decode_body(typ, &buf[7..]).expect("Tversion decodes")
+            else {
+                panic!("expected Tversion");
+            };
+            assert_eq!(version, port::devmnt::VERSION_AEAD_LOCAL);
+            state.extended = true;
+            let mut reply_body = Vec::new();
+            msg::encode_body(
+                &Msg::Rversion {
+                    msize: msize.min(8192),
+                    version: port::devmnt::VERSION_AEAD_LOCAL.to_vec(),
+                    epoch: None,
+                    feature_mask: None,
+                },
+                &mut reply_body,
+            )
+            .unwrap();
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&((7 + reply_body.len()) as u32).to_le_bytes());
+            reply.push(wire::RVERSION);
+            reply.extend_from_slice(&tag.to_le_bytes());
+            reply.extend_from_slice(&reply_body);
+            state.outq.extend(reply);
+            return Ok(buf.len() as u64);
+        }
+        let header = wire::Header::decode(buf[..28].try_into().expect("extended header"));
+        let body = &buf[28..header.size as usize];
+        match header.typ {
+            wire::TREAD => {
+                state.reads += 1;
+                if state.callbacks_on_read > 0 {
+                    state.callbacks_on_read -= 1;
+                    Self::push_revoke(&mut state, 0x8000, 7, 2);
+                    Self::push_revoke(&mut state, 0x8001, 8, 3);
+                }
+                let mut reply_body = Vec::new();
+                msg::encode_body(&Msg::Rread { data: b"ok".to_vec() }, &mut reply_body).unwrap();
+                let frame = semantic_ext_frame(
+                    wire::RREAD,
+                    header.tag,
+                    &Exts::default(),
+                    &reply_body,
+                );
+                state.outq.extend(frame);
+            }
+            wire::RLEASE_ACK => {
+                let Msg::RleaseAck { qid_path, lease_gen, client_status } =
+                    msg::decode_body(header.typ, body).expect("Rlease_ack decodes")
+                else {
+                    panic!("expected Rlease_ack");
+                };
+                state.acks.push((header.tag, qid_path, lease_gen, client_status));
+            }
+            _ => {}
+        }
+        Ok(buf.len() as u64)
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> port::Result<u64> {
+        self.read_deadline(buf, 0)
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> port::Result<u64> {
+        let mut state = self.0.lock().unwrap();
+        let n = state.outq.len().min(buf.len());
+        for slot in buf.iter_mut().take(n) {
+            *slot = state.outq.pop_front().unwrap();
+        }
+        Ok(n as u64)
+    }
+
+    fn poll_idle(&mut self) -> port::Result<bool> {
+        Ok(!self.0.lock().unwrap().outq.is_empty())
+    }
+}
+
+fn idle_local_mnt() -> (Arc<Mnt>, Arc<std::sync::Mutex<IdleState>>) {
+    let state = Arc::new(std::sync::Mutex::new(IdleState::default()));
+    let r = Box::new(IdleIo(Arc::clone(&state)));
+    let w = Box::new(IdleIo(Arc::clone(&state)));
+    let Negotiated::Extended(mnt) =
+        Mnt::negotiate_dialect(r, w, 8192, Dialect::LocalExt).expect("local ext negotiation")
+    else {
+        panic!("expected an extended mount");
+    };
+    let mnt = Arc::new(mnt);
+    assert!(register_idle_mnt(&mnt), "first registration succeeds");
+    assert!(!register_idle_mnt(&mnt), "duplicate registration is deduped");
+    (mnt, state)
+}
+
+#[test]
+fn idle_callback_pump_services_callbacks_in_order_without_rpc() {
+    let (mnt, state) = idle_local_mnt();
+    let exts = Exts { stream_prio: Some(123), ..Exts::default() };
+    {
+        let mut st = state.lock().unwrap();
+        st.outq.extend(semantic_ext_frame(wire::RCLUNK, 0x8002, &exts, &body(&Msg::Rclunk)));
+        IdleIo::push_revoke(&mut st, 0x8000, 7, 2);
+        IdleIo::push_revoke(&mut st, 0x8001, 8, 3);
+    }
+    let serviced = poll_sessions(0);
+    assert!(serviced >= 2, "poll_sessions drove the idle mount (serviced={serviced})");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.acks,
+            vec![(0x8000, 7, 2, 0), (0x8001, 8, 3, 0)],
+            "the idle pump serviced the callbacks in arrival order"
+        );
+    }
+    let deferred = mnt.take_callback_frame().expect("non-lease callback stays queued");
+    assert_eq!(deferred.frame[4], wire::RCLUNK);
+    assert_eq!(u16::from_le_bytes([deferred.frame[5], deferred.frame[6]]), 0x8002);
+    assert_eq!(deferred.extensions.mask, exts.mask());
+    let parsed = deferred.extensions.parse().expect("preserved TLVs parse");
+    assert_eq!(parsed.stream_prio, Some(123));
+    assert!(mnt.take_callback_frame().is_none());
+    assert_eq!(mnt.callback_len(), 0);
+    assert_eq!(mnt.pending_callbacks_len(), 0);
+}
+
+#[test]
+fn concurrent_rpc_and_idle_callbacks_do_not_deadlock_or_reorder() {
+    port::devmnt::set_contention_hook_for_test(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1))
+    });
+    let (mnt, state) = idle_local_mnt();
+    state.lock().unwrap().callbacks_on_read = 1;
+    let rpc_mnt = Arc::clone(&mnt);
+    let rpc = std::thread::spawn(move || rpc_mnt.read(1, 0, 2).expect("concurrent read"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        poll_sessions(0);
+        let acks = state.lock().unwrap().acks.clone();
+        if acks.len() >= 2 && rpc.is_finished() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "idle pump + RPC deadlocked");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let data = rpc.join().expect("RPC thread joins");
+    assert_eq!(data, b"ok");
+    let acks = state.lock().unwrap().acks.clone();
+    assert_eq!(
+        acks,
+        vec![(0x8000, 7, 2, 0), (0x8001, 8, 3, 0)],
+        "callback acknowledgements stay in arrival order under RPC contention"
+    );
+    assert_eq!(state.lock().unwrap().reads, 1);
 }

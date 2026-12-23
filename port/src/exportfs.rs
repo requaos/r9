@@ -30,12 +30,14 @@ use r9_rbac::{
     resolve_child_scope_on_walk,
 };
 
+use crate::callback::{CallbackError, CallbackKind, PendingCallback, PendingCallbacks};
 use crate::chan::msg::{self, Msg};
 use crate::chan::tlv::{self, Exts, QidVolatility};
 use crate::chan::transport::{
     Closed, Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
+use crate::features::{FeatureMask, ServerFeaturePolicy};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
 use crate::mcslock::{Lock, LockNode};
 use crate::chan::wire::{self, Unverified};
@@ -491,6 +493,8 @@ pub struct ServerBootstrapDriver {
     handshake: Handshake,
     epoch: u16,
     msize: u32,
+    feature_policy: ServerFeaturePolicy,
+    negotiated_features: FeatureMask,
     session: Option<Session>,
     server_exchange: Vec<u8>,
 }
@@ -504,9 +508,20 @@ impl ServerBootstrapDriver {
             handshake: Handshake::new(Role::Server, config),
             epoch,
             msize: config.msize,
+            feature_policy: ServerFeaturePolicy::current(),
+            negotiated_features: 0,
             session: None,
             server_exchange: Vec::new(),
         }
+    }
+
+    /// A fresh server driver with an explicit feature policy.
+    pub fn with_feature_policy(
+        epoch: u16,
+        config: TransportConfig,
+        policy: ServerFeaturePolicy,
+    ) -> ServerBootstrapDriver {
+        ServerBootstrapDriver { feature_policy: policy, ..Self::new(epoch, config) }
     }
 
     pub fn certified(epoch: u16, config: TransportConfig) -> Self {
@@ -520,6 +535,16 @@ impl ServerBootstrapDriver {
     /// The epoch this driver answers with.
     pub fn epoch(&self) -> u16 {
         self.epoch
+    }
+
+    /// The feature mask this server negotiated on `Tversion`.
+    pub fn negotiated_features(&self) -> FeatureMask {
+        self.negotiated_features
+    }
+
+    /// Alias for [`Self::negotiated_features`].
+    pub fn feature_mask(&self) -> FeatureMask {
+        self.negotiated_features
     }
 
     /// Handle one cleartext frame, returning the reply and (on the final
@@ -552,7 +577,7 @@ impl ServerBootstrapDriver {
         stage(1);
         match typ {
             wire::TVERSION => {
-                let Msg::Tversion { msize, version, .. } =
+                let Msg::Tversion { msize, version, feature_mask } =
                     msg::decode_body(typ, &frame[7..]).map_err(|_| MntAuthError::Protocol)?
                 else {
                     return Err(MntAuthError::Protocol);
@@ -561,6 +586,7 @@ impl ServerBootstrapDriver {
                     if self.require_certified {
                         return Err(MntAuthError::Protocol);
                     }
+                    self.negotiated_features = 0;
                     let reply = plain_frame(
                         wire::RVERSION,
                         tag,
@@ -573,7 +599,15 @@ impl ServerBootstrapDriver {
                 let answer = msize.min(self.msize);
                 self.msize = answer;
                 self.handshake.limit_msize(answer);
-                let reply = plain_aead_rversion(tag, answer, self.epoch)?;
+                let (negotiated, reply_mask) = match feature_mask {
+                    None => (0, None),
+                    Some(client_offer) => {
+                        let negotiated = self.feature_policy.negotiate(client_offer);
+                        (negotiated, Some(negotiated))
+                    }
+                };
+                self.negotiated_features = negotiated;
+                let reply = plain_aead_rversion(tag, answer, self.epoch, reply_mask)?;
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
                 Ok((reply, None, Some(DialectDecision::NativeAead { negotiated_msize: answer })))
@@ -641,6 +675,8 @@ impl ServerBootstrapDriver {
                         reclaim_crl: Arc::new(NoRevocations),
                         reclaim_epoch: self.epoch,
                         reclaim_handoff_key: [0u8; 32],
+                        negotiated_features: self.negotiated_features,
+                        pending_callbacks: PendingCallbacks::new(64),
                         peer_node: peer,
                         cap_token: cap,
                     })
@@ -679,6 +715,8 @@ pub struct ExportSession {
     reclaim_crl: ReclaimCrl,
     reclaim_epoch: u16,
     reclaim_handoff_key: [u8; 32],
+    negotiated_features: FeatureMask,
+    pending_callbacks: PendingCallbacks,
     peer_node: Option<[u8; 16]>,
     cap_token: [u8; 32],
 }
@@ -687,6 +725,60 @@ impl ExportSession {
     /// The negotiated msize.
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// The feature mask negotiated in the cleartext version exchange.
+    pub fn feature_mask(&self) -> FeatureMask {
+        self.negotiated_features
+    }
+
+    /// Alias for [`Self::feature_mask`].
+    pub fn negotiated_features(&self) -> FeatureMask {
+        self.negotiated_features
+    }
+
+    /// Number of server callbacks awaiting acknowledgement.
+    pub fn pending_callbacks_len(&self) -> usize {
+        self.pending_callbacks.len()
+    }
+
+    /// The kind of the pending callback `tag`, if any.
+    pub fn pending_callback_kind(&self, tag: u16) -> Option<CallbackKind> {
+        self.pending_callbacks.get(tag).map(|entry| entry.kind)
+    }
+
+    /// Validate and retire an acknowledgement for a server callback.
+    pub fn take_callback_ack(
+        &mut self,
+        kind: CallbackKind,
+        tag: u16,
+        qid_path: Option<u64>,
+        lease_gen: Option<u64>,
+    ) -> core::result::Result<PendingCallback, CallbackError> {
+        match kind {
+            CallbackKind::LeaseRevoke => {
+                let (Some(qid_path), Some(lease_gen)) = (qid_path, lease_gen) else {
+                    return Err(CallbackError::IdentityMismatch);
+                };
+                self.pending_callbacks.take_lease_ack(tag, qid_path, lease_gen)
+            }
+            CallbackKind::RasEvent => {
+                if qid_path.is_some() || lease_gen.is_some() {
+                    return Err(CallbackError::IdentityMismatch);
+                }
+                self.pending_callbacks.take_ras_ack(tag)
+            }
+        }
+    }
+
+    /// Convenience: validate and retire a lease revocation acknowledgement.
+    pub fn take_lease_ack(
+        &mut self,
+        tag: u16,
+        qid_path: u64,
+        lease_gen: u64,
+    ) -> core::result::Result<PendingCallback, CallbackError> {
+        self.pending_callbacks.take_lease_ack(tag, qid_path, lease_gen)
     }
 
     /// The sealed transport session (the re-key seam and the host pins).
@@ -716,9 +808,10 @@ impl ExportSession {
         if self.certified.is_some() || other.certified.is_some() {
             return Err("exportfs: v2 requires a fresh authenticated attach");
         }
-        let ExportSession { session, msize, .. } = other;
+        let ExportSession { session, msize, negotiated_features, .. } = other;
         self.session = session;
         self.msize = msize;
+        self.negotiated_features = negotiated_features;
         self.streams.ceiling = msize;
         self.generation = 0;
         Ok(())
@@ -1482,17 +1575,41 @@ impl ExportSession {
     /// Open one sealed request, dispatch it to `vfs`, and seal the reply.
     /// In-band re-key traffic goes to the session's exchange instead; it can
     /// produce several sealed packets, so the return is a list.
-    /// Seal one server-initiated callback (`Tlease_revoke`) on Control.
-    pub(crate) fn seal_callback(
+    /// Seal one server-initiated callback of `kind` on Control and record it
+    /// in the per-session pending table for acknowledgement validation.
+    pub fn seal_callback_kind(
+        &mut self,
+        kind: CallbackKind,
+        tag: u16,
+        message: &Msg,
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let (typ, qid_path, lease_gen) = match (kind, message) {
+            (CallbackKind::LeaseRevoke, Msg::TleaseRevoke { qid_path, lease_gen, .. }) => {
+                (wire::TLEASE_REVOKE, Some(*qid_path), Some(*lease_gen))
+            }
+            (CallbackKind::LeaseRevoke, _) => return Err(MntAuthError::Protocol),
+            (CallbackKind::RasEvent, _) => return Err(MntAuthError::Protocol),
+        };
+        let body = msg_body(message)?;
+        let packet = self
+            .session
+            .seal(typ, tag, [0u8; 8], &Exts::default(), &body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        self.pending_callbacks
+            .insert(tag, kind, qid_path, lease_gen)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(packet)
+    }
+
+    /// Legacy wrapper for lease-revoke callbacks.
+    pub fn seal_callback(
         &mut self,
         tag: u16,
         message: &Msg,
         now: u64,
     ) -> core::result::Result<Vec<u8>, MntAuthError> {
-        let body = msg_body(message)?;
-        self.session
-            .seal(wire::TLEASE_REVOKE, tag, [0u8; 8], &Exts::default(), &body, now)
-            .map_err(|_| MntAuthError::Protocol)
+        self.seal_callback_kind(CallbackKind::LeaseRevoke, tag, message, now)
     }
 
     pub fn handle_packet(
@@ -1546,9 +1663,15 @@ impl ExportSession {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
-        if let Msg::RleaseAck { qid_path, .. } = &message {
-            if let Some(lease) = &self.lease {
-                let _ = lease.on_revoke_ack(*qid_path, self.client_id);
+        if let Msg::RleaseAck { qid_path, lease_gen, client_status } = &message {
+            let valid = self
+                .pending_callbacks
+                .take_lease_ack(tag, *qid_path, *lease_gen)
+                .is_ok();
+            if valid && *client_status == 0 {
+                if let Some(lease) = &self.lease {
+                    let _ = lease.on_revoke_ack(*qid_path, self.client_id);
+                }
             }
             return Ok(Vec::new());
         }
@@ -1879,6 +2002,7 @@ pub(crate) fn dispatch_base(
 pub struct SessionControl {
     session: Arc<Lock<ExportSession>>,
     io_w: Arc<Lock<alloc::boxed::Box<dyn MntIo + Send>>>,
+    queue: Lock<()>,
     now: fn() -> u64,
 }
 
@@ -1889,17 +2013,28 @@ impl SessionControl {
         io_w: Arc<Lock<alloc::boxed::Box<dyn MntIo + Send>>>,
         now: fn() -> u64,
     ) -> SessionControl {
-        SessionControl { session, io_w, now }
+        SessionControl {
+            session,
+            io_w,
+            queue: Lock::new("exportfs-control-queue", ()),
+            now,
+        }
     }
-}
 
-impl LeaseControl for SessionControl {
-    fn send_revoke(&self, tag: u16, message: &Msg) -> core::result::Result<(), LeaseError> {
+    /// Seal and write one server callback under the ordered Control queue.
+    pub fn send_callback(
+        &self,
+        kind: CallbackKind,
+        tag: u16,
+        message: &Msg,
+    ) -> core::result::Result<(), LeaseError> {
+        let queue_node = LockNode::new();
+        let _queue = self.queue.lock(&queue_node);
         let packet = {
             let node = LockNode::new();
             let mut session = self.session.lock(&node);
             session
-                .seal_callback(tag, message, (self.now)())
+                .seal_callback_kind(kind, tag, message, (self.now)())
                 .map_err(|_| LeaseError::Conflict)?
         };
         let node = LockNode::new();
@@ -1909,6 +2044,12 @@ impl LeaseControl for SessionControl {
             return Err(LeaseError::Conflict);
         }
         Ok(())
+    }
+}
+
+impl LeaseControl for SessionControl {
+    fn send_revoke(&self, tag: u16, message: &Msg) -> core::result::Result<(), LeaseError> {
+        self.send_callback(CallbackKind::LeaseRevoke, tag, message)
     }
 }
 
@@ -2116,13 +2257,19 @@ fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `Rversion` with the D-05 `epoch[2]` tail.
-fn plain_aead_rversion(tag: u16, msize: u32, epoch: u16) -> core::result::Result<Vec<u8>, MntAuthError> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&msize.to_le_bytes());
-    body.extend_from_slice(&(crate::chan::VERSION_AEAD.len() as u16).to_le_bytes());
-    body.extend_from_slice(crate::chan::VERSION_AEAD);
-    body.extend_from_slice(&epoch.to_le_bytes());
+/// The `Rversion` with the D-05 `epoch[2]` tail and an optional feature mask.
+fn plain_aead_rversion(
+    tag: u16,
+    msize: u32,
+    epoch: u16,
+    feature_mask: Option<FeatureMask>,
+) -> core::result::Result<Vec<u8>, MntAuthError> {
+    let body = msg_body(&Msg::Rversion {
+        msize,
+        version: crate::chan::VERSION_AEAD.to_vec(),
+        epoch: Some(epoch),
+        feature_mask,
+    })?;
     Ok(plain_frame(wire::RVERSION, tag, &body))
 }
 
@@ -2146,7 +2293,8 @@ pub fn serve_connection(
     now: u64,
 ) -> core::result::Result<(), MntAuthError> {
     let (mut io_r, mut io_w) = listener.accept().ok_or(MntAuthError::Protocol)?;
-    let config = TransportConfig::default();
+    let default = TransportConfig::default();
+    let config = TransportConfig { msize: default.msize, datagram_mesh: false, ..default };
     let mut driver = ServerBootstrapDriver::new(epoch, config);
     let msize = config.msize;
     loop {

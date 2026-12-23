@@ -34,12 +34,14 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crypto::lane::{LaneKeys, MeshLane};
 
+use crate::features::{FeatureMask, FeaturePolicy, FeaturePolicyError};
+use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::fid::VolatilityClass;
 use crate::lease::LeaseCache;
 use crate::pager_bridge::{BulkPagePager, StagedBulk};
@@ -508,7 +510,7 @@ pub(crate) struct MntIoBox(pub(crate) Box<dyn MntIo>);
 /// the wire.
 struct MntSlot {
     tag: u16,
-    reply: Lock<Option<Vec<u8>>>,
+    reply: Lock<Option<AuthenticatedFrame>>,
 }
 
 impl MntSlot {
@@ -518,14 +520,14 @@ impl MntSlot {
     /// Route a framed reply to its owner (reader side).  The whole
     /// reply message lands here; the owner's check_reply re-validates
     /// it end-to-end (untrusted input, same as ever).
-    fn route(&self, msg: Vec<u8>) {
+    fn route(&self, frame: AuthenticatedFrame) {
         let node = LockNode::new();
-        *self.reply.lock(&node) = Some(msg);
+        *self.reply.lock(&node) = Some(frame);
     }
-    /// The routed reply, if any (owner side).  Once only.
+    /// The routed reply frame, if any (owner side).  Once only.
     fn take(&self) -> Option<Vec<u8>> {
         let node = LockNode::new();
-        self.reply.lock(&node).take()
+        self.reply.lock(&node).take().map(|frame| frame.frame)
     }
 }
 
@@ -845,11 +847,12 @@ struct LocalExtReadIo {
     shared: Arc<LocalExtShared>,
     pending: Vec<u8>,
     at: usize,
+    pending_exts: VecDeque<chan_tlv::WireExtensions>,
 }
 
 impl LocalExtReadIo {
     fn new(raw: Box<dyn MntIo>, shared: Arc<LocalExtShared>) -> LocalExtReadIo {
-        LocalExtReadIo { raw, shared, pending: Vec::new(), at: 0 }
+        LocalExtReadIo { raw, shared, pending: Vec::new(), at: 0, pending_exts: VecDeque::new() }
     }
 
     fn read_exact(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize> {
@@ -895,6 +898,10 @@ impl LocalExtReadIo {
             return Err("devmnt: eof mid-message");
         }
         let exts = chan_tlv::parse(header.ext_mask, &rest[..ext_len])?;
+        let wire_exts = chan_tlv::WireExtensions {
+            mask: header.ext_mask,
+            tlvs: rest[..ext_len].to_vec(),
+        };
         let body = &rest[ext_len..];
         wire::FrameFlags::validate(header.flags)?;
         if wire::opcode_name(header.typ).is_none() {
@@ -914,6 +921,7 @@ impl LocalExtReadIo {
         plain.extend_from_slice(body);
         self.pending = plain;
         self.at = 0;
+        self.pending_exts.push_back(wire_exts);
         Ok(true)
     }
 }
@@ -945,6 +953,17 @@ impl MntIo for LocalExtReadIo {
 
     fn close_chan(&mut self) {
         self.raw.close_chan();
+    }
+
+    fn take_extensions(&mut self) -> Option<chan_tlv::WireExtensions> {
+        self.pending_exts.pop_front()
+    }
+
+    fn poll_idle(&mut self) -> Result<bool> {
+        if self.at < self.pending.len() {
+            return Ok(true);
+        }
+        self.raw.poll_idle()
     }
 }
 
@@ -1104,7 +1123,14 @@ pub struct Mnt {
     /// The outstanding-rpc registry (the donor's mnt->queue).
     queue: Lock<VecDeque<Arc<MntSlot>>>,
     /// Server-pushed callbacks (tags 0x8000..=0xFFFE), in arrival order.
-    callbacks: Lock<VecDeque<Vec<u8>>>,
+    callbacks: Lock<VecDeque<AuthenticatedFrame>>,
+    /// Authenticated extensions of ordinary replies, keyed by reply tag.
+    reply_extensions: Lock<BTreeMap<u16, chan_tlv::WireExtensions>>,
+    /// Bounded pending callback correlation table (P0.6).
+    pending_callbacks: Lock<PendingCallbacks>,
+    /// Serializes callback draining so concurrent RPC and idle service cannot
+    /// reorder acknowledgements.
+    callback_pump: Lock<()>,
     /// The negotiated msize (the reply's answer, ≤ the offer) — set once
     /// at negotiation, frozen after (plain shared reads, no guard).
     msize: u32,
@@ -1137,6 +1163,8 @@ pub struct Mnt {
     sealed_handles: Option<Arc<dyn SealedHandles>>,
     /// The sealed adapter's transport view (None for a plain mount).
     sealed_transport: Option<Arc<dyn SealedTransport>>,
+    /// The feature mask negotiated by the version exchange (zero for legacy).
+    features: FeatureMask,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
 }
@@ -1396,7 +1424,7 @@ impl Mnt {
     /// header and the body would let a second reader mis-frame the
     /// stream: the first rework attempt's boot race, eliminated
     /// structurally).
-    fn frame_one(io: &mut MntIoBox, msize: u32, timeout_ms: u64) -> Result<Vec<u8>> {
+    fn frame_one(io: &mut MntIoBox, msize: u32, timeout_ms: u64) -> Result<AuthenticatedFrame> {
         let mut hdr = [0u8; 4];
         let mut got = 0usize;
         while got < 4 {
@@ -1430,17 +1458,27 @@ impl Mnt {
             gotb += n;
         }
         msg.extend_from_slice(&body);
-        Ok(msg)
+        let extensions = io.0.take_extensions().unwrap_or_default();
+        Ok(AuthenticatedFrame { frame: msg, extensions })
     }
 
     /// Queue callbacks separately and deliver ordinary replies to the slot
     /// owning the tag. Return false for an unowned tag. An interrupted
     /// `Tclunk` can leave a late reply on the wire; dropping it lets the
     /// reader keep serving live waiters.
+    #[allow(dead_code)]
     fn route(&self, msg: Vec<u8>, tag: u16) -> bool {
+        self.route_frame(
+            AuthenticatedFrame { frame: msg, extensions: chan_tlv::WireExtensions::default() },
+            tag,
+        )
+    }
+
+    /// Route one framed reply together with its authenticated extensions.
+    fn route_frame(&self, frame: AuthenticatedFrame, tag: u16) -> bool {
         if (0x8000..=0xFFFE).contains(&tag) {
             let node = LockNode::new();
-            self.callbacks.lock(&node).push_back(msg);
+            self.callbacks.lock(&node).push_back(frame);
             return true;
         }
         let node = LockNode::new();
@@ -1449,7 +1487,11 @@ impl Mnt {
             if s.tag == tag {
                 let s = q.remove(i).unwrap();
                 drop(q);
-                s.route(msg);
+                if !frame.extensions.is_empty() {
+                    let node = LockNode::new();
+                    self.reply_extensions.lock(&node).insert(tag, frame.extensions.clone());
+                }
+                s.route(frame);
                 return true;
             }
         }
@@ -1491,9 +1533,9 @@ impl Mnt {
             if let Some(r) = mine.take() {
                 return Ok(r);
             }
-            let msg = Self::frame_one(io, self.msize, deadline)?;
-            let rtag = u16::from_le_bytes(msg[5..7].try_into().unwrap());
-            if !self.route(msg, rtag) {
+            let frame = Self::frame_one(io, self.msize, deadline)?;
+            let rtag = u16::from_le_bytes(frame.frame[5..7].try_into().unwrap());
+            if !self.route_frame(frame, rtag) {
                 // A late reply must not fail an unrelated RPC.
                 println!("devmnt: unexpected reply tag {rtag} (dropped)");
             }
@@ -1575,7 +1617,8 @@ impl Mnt {
             };
             return pump.pump(self.msize, &mut |plain| {
                 let tag = u16::from_le_bytes([plain[5], plain[6]]);
-                if !self.route(plain, tag) {
+                let extensions = pump.take_extensions().unwrap_or_default();
+                if !self.route_frame(AuthenticatedFrame { frame: plain, extensions }, tag) {
                     println!("devmnt: unexpected reply tag {tag} (dropped)");
                 }
             });
@@ -1587,13 +1630,17 @@ impl Mnt {
     /// `Rlease_ack` carrying the callback tag; other callbacks stay queued
     /// for their owner.
     pub fn service_callbacks(&self) -> Result<usize> {
+        let pump_node = LockNode::new();
+        let _pump = self.callback_pump.lock(&pump_node);
         let mut served = 0usize;
         let mut deferred = VecDeque::new();
-        while let Some(frame) = self.take_callback() {
-            if frame.len() < 7 || frame[4] != TLEASE_REVOKE {
-                deferred.push_back(frame);
+        while let Some(callback) = self.take_callback_frame() {
+            if callback.frame.len() < 7 || callback.frame[4] != TLEASE_REVOKE {
+                deferred.push_back(callback);
                 continue;
             }
+            let frame = callback.frame;
+            let tag = u16::from_le_bytes([frame[5], frame[6]]);
             let Ok(Msg::TleaseRevoke {
                 qid_path,
                 lease_gen,
@@ -1604,6 +1651,16 @@ impl Mnt {
             else {
                 continue;
             };
+            {
+                let node = LockNode::new();
+                let mut pending = self.pending_callbacks.lock(&node);
+                if pending
+                    .insert(tag, CallbackKind::LeaseRevoke, Some(qid_path), Some(lease_gen))
+                    .is_err()
+                {
+                    continue;
+                }
+            }
             if let Some(volatility) = &self.volatility {
                 let mut at = 0usize;
                 while at + 8 <= block_ranges.len() {
@@ -1613,11 +1670,20 @@ impl Mnt {
                     at += 8;
                 }
             }
-            let tag = u16::from_le_bytes([frame[5], frame[6]]);
+            let ack_valid = {
+                let node = LockNode::new();
+                let mut pending = self.pending_callbacks.lock(&node);
+                pending.take_lease_ack(tag, qid_path, lease_gen).is_ok()
+            };
+            if !ack_valid {
+                continue;
+            }
             let mut body = Vec::new();
-            pw64(&mut body, qid_path);
-            pw64(&mut body, lease_gen);
-            body.push(0);
+            msg::encode_body(
+                &Msg::RleaseAck { qid_path, lease_gen, client_status: 0 },
+                &mut body,
+            )
+            .map_err(|_| "devmnt: malformed RleaseAck")?;
             self.send_lane(MeshLane::Control, &tmsg(RLEASE_ACK, tag, &body))?;
             served += 1;
         }
@@ -1629,6 +1695,37 @@ impl Mnt {
             }
         }
         Ok(served)
+    }
+
+    /// Pump any frame the transport reports ready without an application
+    /// RPC.  The reader token is entered non-blocking and released before the
+    /// callback service writes its acknowledgements; no lock spans I/O.
+    pub fn poll_idle_callbacks(&self) -> usize {
+        let mut routed = 0usize;
+        if let Some(mut reader) = self.io_r.enter() {
+            loop {
+                if !matches!(reader.0.poll_idle(), Ok(true)) {
+                    break;
+                }
+                let frame = match Self::frame_one(&mut reader, self.msize, 1) {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                };
+                if frame.frame.len() < 7 {
+                    break;
+                }
+                let tag = u16::from_le_bytes([frame.frame[5], frame.frame[6]]);
+                if self.route_frame(frame, tag) {
+                    routed += 1;
+                } else {
+                    println!("devmnt: unexpected idle reply tag {tag} (dropped)");
+                }
+            }
+        }
+        if routed == 0 && self.callback_len() == 0 {
+            return 0;
+        }
+        self.service_callbacks().unwrap_or(0)
     }
 
     /// Queue the slot, send the T-message, and wait for the routed reply
@@ -1806,6 +1903,7 @@ impl Mnt {
         io_r: Box<dyn MntIo>,
         io_w: Box<dyn MntIo>,
         msize: u32,
+        features: FeatureMask,
     ) -> Mnt {
         let volatility = Arc::new(Volatility::new());
         let shared = Arc::new(LocalExtShared::new(Arc::clone(&volatility)));
@@ -1815,6 +1913,7 @@ impl Mnt {
         mnt.extended = true;
         mnt.volatility = Some(volatility);
         mnt.stream_credit = Some(shared);
+        mnt.features = features;
         mnt
     }
 
@@ -1827,6 +1926,9 @@ impl Mnt {
             alloc: Lock::new("mntalloc", MntAlloc { next_fid: 1, next_tag: 1 }),
             queue: Lock::new("mntqueue", VecDeque::new()),
             callbacks: Lock::new("mntcallback", VecDeque::new()),
+            reply_extensions: Lock::new("mnt-reply-exts", BTreeMap::new()),
+            pending_callbacks: Lock::new("mnt-pending-callbacks", PendingCallbacks::new(64)),
+            callback_pump: Lock::new("mnt-callback-pump", ()),
             msize,
             version,
             rekey: None,
@@ -1847,6 +1949,7 @@ impl Mnt {
             volatility: None,
             sealed_handles: None,
             sealed_transport: None,
+            features: 0,
             read_timeout: AtomicU64::new(0),
         }
     }
@@ -1854,6 +1957,20 @@ impl Mnt {
     /// The negotiated msize (a frozen set-once field — no guard).
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// The feature mask negotiated by the version exchange.
+    pub fn feature_mask(&self) -> FeatureMask {
+        self.features
+    }
+
+    /// Alias for [`Self::feature_mask`].
+    pub fn negotiated_features(&self) -> FeatureMask {
+        self.features
+    }
+
+    pub(crate) fn set_negotiated_features(&mut self, features: FeatureMask) {
+        self.features = features;
     }
 
     /// Swap the transport halves under a live session, keeping every fid,
@@ -1928,6 +2045,11 @@ impl Mnt {
 
     /// Pop the oldest server-pushed callback, if any.
     pub fn take_callback(&self) -> Option<Vec<u8>> {
+        self.take_callback_frame().map(|frame| frame.frame)
+    }
+
+    /// Pop the oldest server-pushed callback with its authenticated extensions.
+    pub fn take_callback_frame(&self) -> Option<AuthenticatedFrame> {
         let node = LockNode::new();
         self.callbacks.lock(&node).pop_front()
     }
@@ -1936,6 +2058,24 @@ impl Mnt {
     pub fn callback_len(&self) -> usize {
         let node = LockNode::new();
         self.callbacks.lock(&node).len()
+    }
+
+    /// Take the authenticated extensions recorded for reply `tag`, if any.
+    pub fn take_reply_extensions(&self, tag: u16) -> Option<chan_tlv::WireExtensions> {
+        let node = LockNode::new();
+        self.reply_extensions.lock(&node).remove(&tag)
+    }
+
+    /// The kind of the pending callback `tag`, if any.
+    pub fn pending_callback_kind(&self, tag: u16) -> Option<CallbackKind> {
+        let node = LockNode::new();
+        self.pending_callbacks.lock(&node).get(tag).map(|entry| entry.kind)
+    }
+
+    /// Number of pending callbacks awaiting acknowledgement.
+    pub fn pending_callbacks_len(&self) -> usize {
+        let node = LockNode::new();
+        self.pending_callbacks.lock(&node).len()
     }
 
     /// Build a session over negotiated `9P2000.aead` I/O halves. The
@@ -2023,6 +2163,22 @@ impl Mnt {
         offer: u32,
         want: Dialect,
     ) -> Result<Negotiated> {
+        Self::negotiate_dialect_with_policy(io_r, io_w, offer, want, FeaturePolicy::legacy())
+    }
+
+    /// Negotiate a dialect with an explicit feature policy.
+    ///
+    /// A legacy policy sends the exact legacy `Tversion` (no feature tail);
+    /// a feature-aware policy carries the offered mask and requires the
+    /// server's answer to satisfy every required bit.
+    pub fn negotiate_dialect_with_policy(
+        io_r: Box<dyn MntIo>,
+        io_w: Box<dyn MntIo>,
+        offer: u32,
+        want: Dialect,
+        policy: FeaturePolicy,
+    ) -> Result<Negotiated> {
+        let policy = policy.validate().map_err(feature_policy_error)?;
         let offer = if offer == 0 { DEFAULT_MSIZE } else { offer };
         if !(MSIZE_MIN..=MSIZE_MAX).contains(&offer) {
             return Err("devmnt: nonsense msize in fversion");
@@ -2038,39 +2194,53 @@ impl Mnt {
         // the queue would hold only this rpc).
         let mut io_r = MntIoBox(io_r);
         let mut io_w = MntIoBox(io_w);
+        let feature_tail = if policy.offer != 0 || policy.required != 0 {
+            Some(policy.offer)
+        } else {
+            None
+        };
         let mut body = Vec::new();
-        pw32(&mut body, offer);
-        pwstr(&mut body, offered);
+        msg::encode_body(
+            &Msg::Tversion {
+                msize: offer,
+                version: offered.to_vec(),
+                feature_mask: feature_tail,
+            },
+            &mut body,
+        )
+        .map_err(|_| "devmnt: malformed Tversion")?;
         let tversion = tmsg(TVERSION, NOTAG, &body);
         let w = io_w.0.write_msg(&tversion)? as usize;
         if w != tversion.len() {
             return Err("devmnt: short write on the 9P connection");
         }
-        let rversion = Self::frame_one(&mut io_r, offer, 0)?;
+        let rversion = Self::frame_one(&mut io_r, offer, 0)?.frame;
         Self::check_reply(&rversion, RVERSION, NOTAG)?;
-        let (msize, version) = {
-            let mut cur = RepCur::new(&rversion[7..]);
-            let msize = cur.u32()?;
-            let version = cur.string()?;
-            // Optional `epoch[2]` tail. A missing epoch denotes zero.
-            if cur.remaining() == 2 {
-                let _epoch = cur.u16()?;
-            }
-            cur.done()?;
-            (msize, version)
-        };
+        let (msize, version, _epoch, server_mask) =
+            match msg::decode_body(wire::RVERSION, &rversion[7..]) {
+                Ok(Msg::Rversion {
+                    msize,
+                    version,
+                    epoch,
+                    feature_mask,
+                }) => (msize, version, epoch.unwrap_or(0), feature_mask.unwrap_or(0)),
+                _ => return Err("devmnt: malformed Rversion"),
+            };
         if msize > offer {
             return Err("devmnt: server tried to increase msize in fversion");
         }
         if !(MSIZE_MIN..=MSIZE_MAX).contains(&msize) {
             return Err("devmnt: nonsense msize in fversion");
         }
+        let negotiated = policy.accept(server_mask).map_err(feature_policy_error)?;
         match want {
             Dialect::Plain => {
                 if version != VERSION9P {
                     return Err("devmnt: bad 9P version returned from server");
                 }
-                Ok(Negotiated::Plain(Self::plain_session(io_r, io_w, msize, version)))
+                let mut mnt = Self::plain_session(io_r, io_w, msize, version);
+                mnt.features = negotiated;
+                Ok(Negotiated::Plain(mnt))
             }
             Dialect::Aead => {
                 if version == VERSION9P {
@@ -2090,13 +2260,47 @@ impl Mnt {
             Dialect::LocalExt => {
                 if version == VERSION_AEAD_LOCAL {
                     Ok(Negotiated::Extended(Self::local_ext_session(
-                        io_r.0, io_w.0, msize,
+                        io_r.0, io_w.0, msize, negotiated,
                     )))
                 } else if version == VERSION9P {
-                    Ok(Negotiated::Plain(Self::plain_session(io_r, io_w, msize, version)))
+                    let mut mnt = Self::plain_session(io_r, io_w, msize, version);
+                    mnt.features = negotiated;
+                    Ok(Negotiated::Plain(mnt))
                 } else {
                     Err("devmnt: bad 9P version returned from server")
                 }
+            }
+        }
+    }
+
+    /// Feature-aware negotiation with a single legacy reconnect when the
+    /// server rejects the optional feature tail.  A non-empty required policy
+    /// fails closed instead of silently downgrading.
+    pub fn negotiate_with_legacy_retry<F>(
+        mut open: F,
+        offer: u32,
+        want: Dialect,
+        policy: FeaturePolicy,
+    ) -> Result<Negotiated>
+    where
+        F: FnMut(bool) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)>,
+    {
+        let policy = policy.validate().map_err(feature_policy_error)?;
+        let feature_aware = policy.offer != 0 || policy.required != 0;
+        if !feature_aware {
+            let (io_r, io_w) = open(false)?;
+            return Self::negotiate_dialect_with_policy(io_r, io_w, offer, want, policy);
+        }
+        match open(true).and_then(|(io_r, io_w)| {
+            Self::negotiate_dialect_with_policy(io_r, io_w, offer, want, policy)
+        }) {
+            Ok(negotiated) => Ok(negotiated),
+            Err(err) => {
+                if policy.required != 0 {
+                    return Err(err);
+                }
+                let (io_r, io_w) = open(false)?;
+                Self::negotiate_dialect_with_policy(io_r, io_w, offer, want, FeaturePolicy::legacy())
             }
         }
     }
@@ -2106,6 +2310,52 @@ impl Mnt {
     fn version(&self) -> Vec<u8> {
         self.version.clone()
     }
+}
+
+fn feature_policy_error(error: FeaturePolicyError) -> &'static str {
+    match error {
+        FeaturePolicyError::UnknownRequired(_) => "devmnt: unknown feature bit in policy",
+        FeaturePolicyError::RequiredNotOffered(_) => "devmnt: required feature not offered",
+        FeaturePolicyError::RequiredMissing(_) => "devmnt: required feature missing",
+    }
+}
+
+fn rversion_feature_mask(frame: &[u8]) -> Result<FeatureMask> {
+    if frame.len() < 7 || frame[4] != wire::RVERSION {
+        return Err("devmnt: malformed Rversion");
+    }
+    match msg::decode_body(wire::RVERSION, &frame[7..]) {
+        Ok(Msg::Rversion { feature_mask, .. }) => Ok(feature_mask.unwrap_or(0)),
+        _ => Err("devmnt: malformed Rversion"),
+    }
+}
+
+fn tversion_feature_mask(frame: &[u8]) -> Result<FeatureMask> {
+    if frame.len() < 7 || frame[4] != wire::TVERSION {
+        return Err("devmnt: malformed Tversion");
+    }
+    match msg::decode_body(wire::TVERSION, &frame[7..]) {
+        Ok(Msg::Tversion { feature_mask, .. }) => Ok(feature_mask.unwrap_or(0)),
+        _ => Err("devmnt: malformed Tversion"),
+    }
+}
+
+impl crate::chan::transport::Handoff {
+    /// The negotiated mask: the client offer carried by the exact `Tversion`
+    /// intersected with the server mask in the exact `Rversion`, then closed.
+    pub fn feature_mask(&self) -> FeatureMask {
+        let offer = tversion_feature_mask(&self.tversion).unwrap_or(0);
+        let reply = rversion_feature_mask(&self.rversion).unwrap_or(0);
+        crate::features::negotiate(offer, reply)
+    }
+
+    /// Alias for [`Self::feature_mask`].
+    pub fn negotiated_features(&self) -> FeatureMask {
+        self.feature_mask()
+    }
+}
+
+impl Mnt {
 
     /// Tattach uses a fresh fid and `afid = NOFID`. Returns the fid and root qid.
     pub fn attach(&self, uname: &[u8], aname: &[u8]) -> Result<(u32, Qid)> {
@@ -2834,6 +3084,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     let io_r = ChanIo { chan: chan.dup() };
     let io_w = ChanIo { chan: chan.dup() };
     let mnt = Arc::new(Mnt::negotiate_local(Box::new(io_r), Box::new(io_w), offer)?);
+    register_idle_mnt(&mnt);
     if let Some(pipe) = &chan.pipe {
         crate::devpipe::set_shared_mnt_session(pipe, chan.qid.path, mnt.clone());
     }
@@ -2923,6 +3174,11 @@ pub trait RekeyPump: Send + Sync {    /// True when this session's send counter 
     /// replies read while the exchange is in flight are handed to
     /// `on_plain` (the `Mnt` tag router), never dropped.
     fn pump(&self, msize: u32, on_plain: &mut dyn FnMut(Vec<u8>)) -> Result<()>;
+    /// Authenticated extensions for the most recent plain frame handed to
+    /// `on_plain`, when the adapter carries them.
+    fn take_extensions(&self) -> Option<chan_tlv::WireExtensions> {
+        None
+    }
 }
 
 /// The transport's re-key seam backed by a live factotum RPC.  One
@@ -2976,6 +3232,7 @@ pub struct ClientBootstrapDriver {
     handshake: Handshake,
     epoch: u16,
     msize: u32,
+    feature_mask: FeatureMask,
 }
 
 impl ClientBootstrapDriver {
@@ -2985,19 +3242,25 @@ impl ClientBootstrapDriver {
             handshake: Handshake::new(role, config),
             epoch: 0,
             msize: config.msize,
+            feature_mask: 0,
         }
     }
 
-    /// Absorb one cleartext frame; an `Rversion` also reads `epoch[2]`.
+    /// Absorb one cleartext frame; an `Rversion` reads its exact 0/2/6-byte tail.
     pub fn absorb(&mut self, frame: &[u8]) {
         self.handshake.absorb_plain(frame);
-        if frame.get(4) == Some(&crate::chan::wire::RVERSION) && frame.len() >= 13 {
-            self.msize = u32::from_le_bytes(frame[7..11].try_into().unwrap());
-            self.handshake.limit_msize(self.msize);
-            let vlen = u16::from_le_bytes([frame[11], frame[12]]) as usize;
-            let epoch_at = 13 + vlen;
-            if frame.len() >= epoch_at + 2 {
-                self.epoch = u16::from_le_bytes([frame[epoch_at], frame[epoch_at + 1]]);
+        if frame.get(4) == Some(&crate::chan::wire::RVERSION) && frame.len() >= 7 {
+            if let Ok(Msg::Rversion {
+                msize,
+                epoch,
+                feature_mask,
+                ..
+            }) = msg::decode_body(crate::chan::wire::RVERSION, &frame[7..])
+            {
+                self.msize = msize;
+                self.handshake.limit_msize(msize);
+                self.epoch = epoch.unwrap_or(0);
+                self.feature_mask = feature_mask.unwrap_or(0);
             }
         }
     }
@@ -3012,6 +3275,16 @@ impl ClientBootstrapDriver {
         self.msize
     }
 
+    /// The feature mask the server returned (zero for a legacy `Rversion`).
+    pub fn negotiated_features(&self) -> FeatureMask {
+        self.feature_mask
+    }
+
+    /// Alias for [`Self::negotiated_features`].
+    pub fn feature_mask(&self) -> FeatureMask {
+        self.feature_mask
+    }
+
     /// Finish into a sealed session with the exchange's secret.
     pub fn finish(&mut self, secret: crypto::key::Key) -> Session {
         self.handshake.finish(secret)
@@ -3024,6 +3297,25 @@ impl ClientBootstrapDriver {
 /// allocates nothing and holds no lock across I/O.
 static SESSION_POLLERS: Lock<Vec<fn(u64)>> = Lock::new("mntpoll", Vec::new());
 
+/// Sessions that should be pumped for asynchronous callbacks while the
+/// application is idle.
+static IDLE_CLIENTS: Lock<Vec<Weak<Mnt>>> = Lock::new("mntidle", Vec::new());
+
+/// Register an idle-pumped mount; `false` when it is already registered.
+pub fn register_idle_mnt(mnt: &Arc<Mnt>) -> bool {
+    let node = LockNode::new();
+    let mut list = IDLE_CLIENTS.lock(&node);
+    list.retain(|weak| weak.strong_count() > 0);
+    if list
+        .iter()
+        .any(|weak| weak.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, mnt)))
+    {
+        return false;
+    }
+    list.push(Arc::downgrade(mnt));
+    true
+}
+
 /// Register a session poller; `false` when it is already registered.
 pub fn register_session_poller(poll: fn(u64)) -> bool {
     let node = LockNode::new();
@@ -3035,16 +3327,30 @@ pub fn register_session_poller(poll: fn(u64)) -> bool {
     true
 }
 
-/// Drive every registered session's `poll(now)` and every armed reclaim
-/// window; returns how many pollers ran (swept tables included).
+/// Drive every registered session's `poll(now)`, every armed reclaim window,
+/// and every live idle mount's callback pump; returns the number of pollers
+/// and callbacks serviced (swept tables included).
 pub fn poll_sessions(now_ms: u64) -> usize {
     let reclaimed = crate::fid::poll_reclaims(now_ms);
-    let node = LockNode::new();
-    let list = SESSION_POLLERS.lock(&node);
-    for poll in list.iter() {
+    let polls: Vec<fn(u64)> = {
+        let node = LockNode::new();
+        let list = SESSION_POLLERS.lock(&node);
+        list.clone()
+    };
+    for poll in polls.iter() {
         poll(now_ms);
     }
-    list.len() + reclaimed
+    let clients: Vec<Arc<Mnt>> = {
+        let node = LockNode::new();
+        let mut list = IDLE_CLIENTS.lock(&node);
+        list.retain(|weak| weak.strong_count() > 0);
+        list.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut serviced = 0usize;
+    for mnt in clients {
+        serviced += mnt.poll_idle_callbacks();
+    }
+    polls.len() + reclaimed + serviced
 }
 
 /// sys_mount's attach (donor mntattach via bindmount): attach the session's
@@ -3056,6 +3362,7 @@ pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
 }
 
 pub(crate) fn attach_as(mnt: &Arc<Mnt>, user: &[u8], aname: &[u8]) -> Result<Chan> {
+    register_idle_mnt(mnt);
     let (fid, qid) = mnt.attach(user, aname)?;
     let mut c = Chan::new(DEV_MNT, qid, 0);
     c.mnt = Some(mnt.clone());
@@ -3903,6 +4210,28 @@ mod push_tests {
         assert_eq!(wrote.len(), 1, "exactly one Rlease_ack");
         assert_eq!(wrote[0][4], RLEASE_ACK);
         assert_eq!(u16::from_le_bytes([wrote[0][5], wrote[0][6]]), tag);
+    }
+
+    #[test]
+    fn malformed_lease_revoke_is_dropped_without_a_false_ack() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&order)))),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1000u64.to_le_bytes());
+        body.extend_from_slice(&2u64.to_le_bytes());
+        body.push(2);
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&[0u8; 4]);
+        let tag = 0x8123u16;
+        assert!(mnt.route(tmsg(TLEASE_REVOKE, tag, &body), tag));
+        assert_eq!(mnt.service_callbacks().unwrap(), 0, "malformed callback is skipped");
+        assert!(order.lock().unwrap().is_empty(), "no false Rlease_ack is sent");
+        assert_eq!(mnt.pending_callbacks_len(), 0);
     }
 
     #[test]

@@ -14,8 +14,13 @@ use std::rc::Rc;
 
 use port::Result;
 use port::chan::VERSION_AEAD;
+use port::chan::msg;
 use port::dat::Qid;
 use port::devmnt::{self, Dialect, Mnt, MntIo, Negotiated};
+use port::features::{
+    FeaturePolicy, FEAT_BURST_FENCED_WRITES, FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH,
+    FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+};
 
 // ---------------------------------------------------------------------------
 // Little-endian wire helpers (built test-side, independent of the codec)
@@ -83,6 +88,9 @@ impl<'a> Cur<'a> {
         self.p += n;
         s
     }
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -120,11 +128,22 @@ enum VersionAnswer {
     DualStack,
 }
 
+#[derive(Clone, Copy)]
+enum FeatureAnswer {
+    /// Legacy `Rversion` with no tail.
+    Legacy,
+    /// Feature-aware reply carrying this raw server mask.
+    Mask(u32),
+}
+
 struct Fake {
     outq: VecDeque<u8>,
     /// fid -> node qid path.
     fids: HashMap<u32, u64>,
     version_answer: VersionAnswer,
+    feature_answer: FeatureAnswer,
+    reject_feature_tail: bool,
+    epoch: Option<u16>,
     /// Override the answer's msize (the raised and nonsense cases).
     answer_msize: Option<u32>,
     /// Every T-message received, whole, in order.
@@ -139,6 +158,9 @@ impl Fake {
             outq: VecDeque::new(),
             fids: HashMap::new(),
             version_answer: VersionAnswer::Literal(VERSION_AEAD),
+            feature_answer: FeatureAnswer::Legacy,
+            reject_feature_tail: false,
+            epoch: None,
             answer_msize: None,
             requests: Vec::new(),
             sent: Vec::new(),
@@ -175,6 +197,10 @@ impl Fake {
             TVERSION => {
                 let offer = c.u32();
                 let offered = c.string();
+                let client_mask = if c.remaining() >= 4 { Some(c.u32()) } else { None };
+                if self.reject_feature_tail && client_mask.is_some() {
+                    return self.rerror(tag, b"feature tail rejected");
+                }
                 let answer_msize = self.answer_msize.unwrap_or(offer);
                 let version = match self.version_answer {
                     VersionAnswer::Literal(v) => v.to_vec(),
@@ -185,6 +211,22 @@ impl Fake {
                 let mut body = Vec::new();
                 pu32(&mut body, answer_msize);
                 pstr(&mut body, &version);
+                match (self.feature_answer, client_mask) {
+                    (FeatureAnswer::Mask(mask), Some(_)) => {
+                        pu16(&mut body, self.epoch.unwrap_or(0));
+                        pu32(&mut body, mask);
+                    }
+                    (FeatureAnswer::Mask(_), None) => {
+                        if let Some(epoch) = self.epoch {
+                            pu16(&mut body, epoch);
+                        }
+                    }
+                    (FeatureAnswer::Legacy, _) => {
+                        if let Some(epoch) = self.epoch {
+                            pu16(&mut body, epoch);
+                        }
+                    }
+                }
                 self.finish(RVERSION, tag, &body)
             }
             TATTACH => {
@@ -417,6 +459,236 @@ fn aead_negotiate_msize_rules_hold_on_the_aead_branch() {
     }
 }
 
+#[test]
+fn feature_mask_intersection_and_unknown_bits() {
+    let mut fake = Fake::new();
+    fake.feature_answer = FeatureAnswer::Mask(
+        FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS | FEAT_BURST_FENCED_WRITES | (1 << 31),
+    );
+    fake.epoch = Some(7);
+    let (r, w, fake) = split(fake);
+    let offer = FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS | FEAT_PAGE_MANIFEST;
+    let policy = FeaturePolicy {
+        offer,
+        required: FEAT_RAS_CALLBACKS,
+    };
+    let negotiated = Mnt::negotiate_dialect_with_policy(r, w, 0, Dialect::Aead, policy)
+        .expect("the intersection satisfies the required feature");
+    let Negotiated::Aead(handoff) = negotiated else {
+        panic!("expected an aead handoff");
+    };
+    assert_eq!(
+        handoff.feature_mask(),
+        FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS,
+        "intersection removes unoffered, unsupported and unknown bits"
+    );
+    assert_eq!(handoff.negotiated_features(), handoff.feature_mask());
+
+    let fake = fake.borrow();
+    let Msg::Tversion { feature_mask, .. } = msg::decode_body(TVERSION, &fake.requests[0][7..])
+        .expect("the client Tversion decodes")
+    else {
+        panic!("expected Tversion");
+    };
+    assert_eq!(feature_mask, Some(offer), "the client offered its policy mask");
+    let Msg::Rversion { feature_mask: Some(mask), epoch, .. } =
+        msg::decode_body(RVERSION, &fake.sent[0][7..]).expect("the server Rversion decodes")
+    else {
+        panic!("expected a feature-aware Rversion");
+    };
+    assert_eq!(epoch, Some(7));
+    assert_eq!(mask, FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS | FEAT_BURST_FENCED_WRITES | (1 << 31));
+}
+
+#[test]
+fn feature_dependency_closure_strips_unsatisfied_dependents() {
+    let mut fake = Fake::new();
+    fake.version_answer = VersionAnswer::Literal(devmnt_local_version());
+    fake.feature_answer = FeatureAnswer::Mask(
+        FEAT_SACK_NACK | FEAT_MULTIPATH | FEAT_PAGE_MANIFEST,
+    );
+    let (r, w, _fake) = split(fake);
+    let policy = FeaturePolicy {
+        offer: FEAT_DATAGRAM_WINDOW
+            | FEAT_SACK_NACK
+            | FEAT_MULTIPATH
+            | FEAT_PAGE_MANIFEST,
+        required: FEAT_PAGE_MANIFEST,
+    };
+    let negotiated = Mnt::negotiate_dialect_with_policy(r, w, 0, Dialect::LocalExt, policy)
+        .expect("closure leaves the independent manifest bit");
+    let Negotiated::Extended(mnt) = negotiated else {
+        panic!("expected an extended session");
+    };
+    assert_eq!(
+        mnt.feature_mask(),
+        FEAT_PAGE_MANIFEST,
+        "SACK and MULTIPATH are cleared when the server omitted DATAGRAM_WINDOW"
+    );
+    assert_eq!(mnt.negotiated_features(), FEAT_PAGE_MANIFEST);
+}
+
+fn devmnt_local_version() -> &'static [u8] {
+    port::devmnt::VERSION_AEAD_LOCAL
+}
+
+#[test]
+fn feature_legacy_fallback_reconnects_once_without_tail() {
+    let fakes: Rc<RefCell<Vec<Rc<RefCell<Fake>>>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&fakes);
+    let policy = FeaturePolicy {
+        offer: FEAT_DATAGRAM_WINDOW,
+        required: 0,
+    };
+    let negotiated = Mnt::negotiate_with_legacy_retry(
+        move |include_tail| {
+            let mut fake = Fake::new();
+            fake.version_answer = VersionAnswer::Literal(devmnt_local_version());
+            fake.reject_feature_tail = include_tail;
+            let (r, w, rc) = split(fake);
+            log.borrow_mut().push(rc);
+            Ok((r, w))
+        },
+        0,
+        Dialect::LocalExt,
+        policy,
+    )
+    .expect("the legacy reconnect succeeds without the tail");
+    let Negotiated::Extended(mnt) = negotiated else {
+        panic!("expected an extended session");
+    };
+    assert_eq!(mnt.feature_mask(), 0, "fallback disables all features");
+    let fakes = fakes.borrow();
+    assert_eq!(fakes.len(), 2, "exactly one legacy reconnect");
+    let first = fakes[0].borrow();
+    let Msg::Tversion { feature_mask: Some(mask), .. } =
+        msg::decode_body(TVERSION, &first.requests[0][7..]).expect("first Tversion")
+    else {
+        panic!("first offer carries the feature tail");
+    };
+    assert_eq!(mask, FEAT_DATAGRAM_WINDOW);
+    let second = fakes[1].borrow();
+    let Msg::Tversion { feature_mask, .. } =
+        msg::decode_body(TVERSION, &second.requests[0][7..]).expect("second Tversion")
+    else {
+        panic!("expected Tversion");
+    };
+    assert_eq!(feature_mask, None, "the retry carries no feature tail");
+    let mut legacy_body = Vec::new();
+    pu32(&mut legacy_body, devmnt::DEFAULT_MSIZE);
+    pstr(&mut legacy_body, devmnt_local_version());
+    assert_eq!(
+        second.requests[0],
+        frame(TVERSION, devmnt::NOTAG, &legacy_body),
+        "the retry is byte-for-byte the legacy Tversion"
+    );
+}
+
+#[test]
+fn feature_required_downgrade_is_refused() {
+    // Legacy reply (no mask) to a feature-aware offer with a required bit.
+    let mut fake = Fake::new();
+    fake.version_answer = VersionAnswer::Literal(devmnt_local_version());
+    let (r, w, _fake) = split(fake);
+    let err = match Mnt::negotiate_dialect_with_policy(
+        r,
+        w,
+        0,
+        Dialect::LocalExt,
+        FeaturePolicy {
+            offer: FEAT_DATAGRAM_WINDOW,
+            required: FEAT_DATAGRAM_WINDOW,
+        },
+    ) {
+        Ok(_) => panic!("a legacy reply must not satisfy a required feature"),
+        Err(e) => e,
+    };
+    assert!(err.contains("required"), "the error names the missing requirement: {err}");
+
+    // Even when the legacy reconnect would succeed, a required policy fails
+    // closed and never retries without the tail.
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&calls);
+    let err = match Mnt::negotiate_with_legacy_retry(
+        move |include_tail| {
+            seen.borrow_mut().push(include_tail);
+            let mut fake = Fake::new();
+            fake.version_answer = VersionAnswer::Literal(devmnt_local_version());
+            fake.feature_answer = FeatureAnswer::Mask(FEAT_DATAGRAM_WINDOW);
+            let (r, w, _rc) = split(fake);
+            Ok((r, w))
+        },
+        0,
+        Dialect::LocalExt,
+        FeaturePolicy {
+            offer: FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS,
+            required: FEAT_RAS_CALLBACKS,
+        },
+    ) {
+        Ok(_) => panic!("a server missing a required feature must be refused"),
+        Err(e) => e,
+    };
+    assert!(err.contains("required"), "the refusal names the missing requirement: {err}");
+    assert_eq!(*calls.borrow(), vec![true], "no legacy reconnect is attempted");
+}
+
+#[test]
+fn feature_tails_are_absorbed_into_the_handshake_transcript() {
+    use port::chan::transport::{Handshake, Role, TransportConfig};
+    use port::chan::wire::Unverified;
+
+    let mut fake = Fake::new();
+    fake.feature_answer = FeatureAnswer::Mask(FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS);
+    fake.epoch = Some(0);
+    let (r, w, fake) = split(fake);
+    let policy = FeaturePolicy {
+        offer: FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS,
+        required: FEAT_RAS_CALLBACKS,
+    };
+    let Negotiated::Aead(handoff) =
+        Mnt::negotiate_dialect_with_policy(r, w, 0, Dialect::Aead, policy)
+            .expect("feature-aware aead negotiation")
+    else {
+        panic!("expected handoff");
+    };
+    let expected = FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS;
+    assert_eq!(handoff.feature_mask(), expected);
+    let tversion = handoff.tversion.clone();
+    let rversion = handoff.rversion.clone();
+    let msize = handoff.msize;
+    {
+        let fake = fake.borrow();
+        assert_eq!(tversion, fake.requests[0], "handoff carries the exact feature Tversion");
+        assert_eq!(rversion, fake.sent[0], "handoff carries the exact feature Rversion");
+    }
+    let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
+    let (mut client_hs, _io_r, _io_w) = handoff.into_handshake(Role::Client, config);
+    let mut server_hs = Handshake::new(Role::Server, config);
+    server_hs.absorb_plain(&tversion);
+    server_hs.absorb_plain(&rversion);
+    for frame in handshake_frames().into_iter().skip(2) {
+        client_hs.absorb_plain(&frame);
+        server_hs.absorb_plain(&frame);
+    }
+    let mut client = client_hs.finish(secret());
+    let mut server = server_hs.finish(secret());
+    let attach = Msg::Tattach {
+        fid: 1,
+        afid: NOFID,
+        uname: b"glenda".to_vec(),
+        aname: Vec::new(),
+    };
+    let body = fixture_body(&attach);
+    let mut packet = client
+        .seal(wire::TATTACH, 1, [0u8; 8], &Exts::default(), &body, 0)
+        .expect("client seals after feature handshake");
+    let verified = server
+        .open(Unverified::new(&mut packet, msize).expect("packet frames"), 0)
+        .expect("server opens with the same transcript");
+    assert_eq!(verified.header().typ, wire::TATTACH);
+    assert_eq!(verified.body(), &body);
+}
+
 // ---------------------------------------------------------------------------
 // One whole sealed session, from the real negotiation to teardown (WIRE-05)
 // ---------------------------------------------------------------------------
@@ -425,7 +697,7 @@ use crypto::key::Key;
 use common::aead_link::{
     CLIENT_EXCHANGE, E2E_FILE_BYTES, E2E_FILE_NAME, E2eClient, E2eOpened, E2eServer, SERVER_EXCHANGE,
     Stage, TestExchange, body_of as fixture_body, config_with_rekey, connect_aead,
-    connect_aead_shared, connect_aead_with,
+    connect_aead_shared, connect_aead_with, handshake_frames,
 };
 use port::chan::msg::Msg;
 use port::chan::tlv::Exts;

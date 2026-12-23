@@ -14,6 +14,9 @@ use port::exportfs::{
     DialectDecision, ExportSession, ExportVfs, ServerBootstrapDriver, SimpleVfs,
     verify_active_cap_entry,
 };
+use port::features::{
+    ServerFeaturePolicy, FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH, FEAT_RAS_CALLBACKS,
+};
 
 const SECRET: [u8; 32] = [0x55; 32];
 
@@ -134,6 +137,150 @@ fn exportfs_rversion_epoch_is_absorbed_and_legacy_defaults_to_zero() {
     legacy.absorb(&rversion_frame(4096, None));
     assert_eq!(legacy.epoch(), 0, "an Rversion without epoch[2] is epoch 0");
     assert_eq!(legacy.msize(), 4096);
+}
+
+#[test]
+fn exportfs_feature_policy_negotiates_tails_and_legacy_tail() {
+    let config = TransportConfig::default();
+    let policy = ServerFeaturePolicy {
+        supported: FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS,
+    };
+    let expected = FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS;
+    let mut server = ServerBootstrapDriver::with_feature_policy(7, config, policy);
+    let mut factotum = MockFactotum;
+    let mut client = ClientBootstrapDriver::new(Role::Client, config);
+
+    let tversion = frame(
+        wire::TVERSION,
+        NOTAG,
+        &body(&Msg::Tversion {
+            msize: 8192,
+            version: port::chan::VERSION_AEAD.to_vec(),
+            feature_mask: Some(
+                FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS | FEAT_MULTIPATH | (1 << 31),
+            ),
+        }),
+    );
+    client.absorb(&tversion);
+    let (rversion, _, decision) = server
+        .on_plain_frame(&tversion, &mut factotum)
+        .expect("a feature-aware Tversion gets a feature-aware Rversion");
+    match decision {
+        Some(DialectDecision::NativeAead { negotiated_msize }) => assert_eq!(negotiated_msize, 8192),
+        other => panic!("expected NativeAead, got {other:?}"),
+    }
+    let Msg::Rversion { msize, version, epoch, feature_mask } =
+        msg::decode_body(wire::RVERSION, &rversion[7..]).expect("Rversion decodes")
+    else {
+        panic!("expected Rversion");
+    };
+    assert_eq!(msize, 8192);
+    assert_eq!(version, port::chan::VERSION_AEAD);
+    assert_eq!(epoch, Some(7), "epoch[2] tail is preserved");
+    assert_eq!(
+        feature_mask,
+        Some(expected),
+        "the server intersects and closes the client offer"
+    );
+    assert_eq!(server.negotiated_features(), expected);
+    client.absorb(&rversion);
+    assert_eq!(client.epoch(), 7);
+    assert_eq!(client.negotiated_features(), expected);
+
+    // Finish the handshake so the ExportSession stores the mask too.
+    for frame in [
+        frame(
+            wire::TAUTH,
+            1,
+            &body(&Msg::Tauth { afid: 7, uname: b"glenda".to_vec(), aname: Vec::new() }),
+        ),
+        frame(
+            wire::TWRITE,
+            2,
+            &body(&Msg::Twrite { fid: 7, offset: 0, data: b"client exchange bytes".to_vec() }),
+        ),
+        frame(wire::TREAD, 3, &body(&Msg::Tread { fid: 7, offset: 0, count: 512 })),
+    ] {
+        client.absorb(&frame);
+        let (reply, session, _) = server.on_plain_frame(&frame, &mut factotum).expect("plain step");
+        client.absorb(&reply);
+        if let Some(session) = session {
+            assert_eq!(session.feature_mask(), expected);
+            assert_eq!(session.negotiated_features(), expected);
+        }
+    }
+
+    // A legacy Tversion (no tail) gets the epoch-only reply and zero features.
+    let mut legacy = ServerBootstrapDriver::with_feature_policy(9, config, policy);
+    let legacy_tversion = frame(
+        wire::TVERSION,
+        NOTAG,
+        &body(&Msg::Tversion {
+            msize: 8192,
+            version: port::chan::VERSION_AEAD.to_vec(),
+            feature_mask: None,
+        }),
+    );
+    let (reply, _, _) = legacy
+        .on_plain_frame(&legacy_tversion, &mut factotum)
+        .expect("legacy Tversion answered");
+    let Msg::Rversion { epoch, feature_mask, .. } =
+        msg::decode_body(wire::RVERSION, &reply[7..]).expect("legacy Rversion decodes")
+    else {
+        panic!("expected Rversion");
+    };
+    assert_eq!(epoch, Some(9));
+    assert_eq!(feature_mask, None, "legacy reply carries no mask tail");
+    assert_eq!(legacy.negotiated_features(), 0);
+
+    // The default P0 server policy advertises zero even to a feature offer.
+    let mut p0 = ServerBootstrapDriver::new(1, config);
+    let (reply, _, _) = p0
+        .on_plain_frame(&tversion, &mut factotum)
+        .expect("default policy answers");
+    let Msg::Rversion { epoch, feature_mask, .. } =
+        msg::decode_body(wire::RVERSION, &reply[7..]).expect("P0 Rversion decodes")
+    else {
+        panic!("expected Rversion");
+    };
+    assert_eq!(epoch, Some(1));
+    assert_eq!(feature_mask, Some(0), "feature-aware offer still gets a 6-byte tail");
+    assert_eq!(p0.negotiated_features(), 0);
+}
+
+#[test]
+fn exportfs_client_driver_requires_exact_rversion_tail_lengths() {
+    let config = TransportConfig { msize: 4096, datagram_mesh: false, ..TransportConfig::default() };
+    let mut driver = ClientBootstrapDriver::new(Role::Client, config);
+    let mut body = Vec::new();
+    body.extend_from_slice(&1024u32.to_le_bytes());
+    body.extend_from_slice(&(port::chan::VERSION_AEAD.len() as u16).to_le_bytes());
+    body.extend_from_slice(port::chan::VERSION_AEAD);
+    body.extend_from_slice(&[0u8; 4]);
+    driver.absorb(&frame(wire::RVERSION, NOTAG, &body));
+    assert_eq!(driver.msize(), 4096, "an invalid 4-byte tail is not accepted");
+    assert_eq!(driver.epoch(), 0);
+    assert_eq!(driver.negotiated_features(), 0);
+
+    driver.absorb(&rversion_frame(2048, Some(5)));
+    assert_eq!(driver.msize(), 2048);
+    assert_eq!(driver.epoch(), 5);
+    assert_eq!(driver.negotiated_features(), 0, "epoch-only tail means zero mask");
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&2048u32.to_le_bytes());
+    body.extend_from_slice(&(port::chan::VERSION_AEAD.len() as u16).to_le_bytes());
+    body.extend_from_slice(port::chan::VERSION_AEAD);
+    body.extend_from_slice(&5u16.to_le_bytes());
+    body.extend_from_slice(&(FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS).to_le_bytes());
+    driver.absorb(&frame(wire::RVERSION, NOTAG, &body));
+    assert_eq!(driver.msize(), 2048);
+    assert_eq!(driver.epoch(), 5);
+    assert_eq!(
+        driver.negotiated_features(),
+        FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS,
+        "the exact 6-byte tail exposes the server mask"
+    );
 }
 
 #[test]
