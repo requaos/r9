@@ -53,7 +53,7 @@ in
       description = "Guest memory, as QEMU spells it (R9_MEM).";
     };
     firmware = mkOption {
-      type = types.nullOr (types.enum [ "bios" "uefi" "virt" ]);
+      type = types.nullOr (types.enum [ "bios" "uefi" "virt" "opensbi" ]);
       default = null;
       description = ''
         null: the configuration's boot.loader.firmware. R9_UEFI=1 sets uefi.

@@ -52,6 +52,10 @@ fn hardware_defaults_follow_arch() {
     assert_eq!(explicit.spec.hardware.platform, "virt");
 
     let explicit_x86 = evaluate_ok(r#"system.arch = "amd64";"#, "aarch64");
+    let rv2 = evaluate_ok(r#"system.arch = "riscv64";"#, "x86_64");
+    assert_eq!(rv2.spec.hardware.platform, "orangepi_rv2");
+    assert_eq!(rv2.spec.boot_loader.firmware, "opensbi");
+    assert_eq!(rv2.spec.boot_activation.kernel_profile, "orangepi_rv2");
     assert_eq!(explicit_x86.spec.hardware.platform, "q35");
 }
 

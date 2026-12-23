@@ -3805,9 +3805,7 @@ impl PkgPublishStep {
         let arch = match self.arch {
             Arch::X86_64 => xtask::pkgstore::PkgArch::Amd64,
             Arch::Aarch64 => xtask::pkgstore::PkgArch::Arm64,
-            Arch::Riscv64 => {
-                return Err("pkg-publish: riscv64 has no r9pkgs architecture (amd64 or arm64)".into());
-            }
+            Arch::Riscv64 => xtask::pkgstore::PkgArch::Riscv64,
         };
         let seed = xtask::pkgstore::resolve_signing_seed(self.signing_seed.as_deref())?;
         let report = xtask::pkgstore::publish_index(

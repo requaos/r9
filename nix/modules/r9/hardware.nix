@@ -49,8 +49,8 @@ in
         "orangepi_rv2"
       ];
       default =
-        if config.system.arch == "aarch64" || config.system.arch == "arm64"
-        then "virt"
+        if config.system.arch == "aarch64" || config.system.arch == "arm64" then "virt"
+        else if config.system.arch == "riscv64" then "orangepi_rv2"
         else "q35";
       description = "Target hardware platform model.";
     };

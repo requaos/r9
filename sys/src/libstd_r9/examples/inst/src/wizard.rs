@@ -195,7 +195,14 @@ pub struct HardwareInventory {
 impl Default for HardwareInventory {
     fn default() -> Self {
         Self {
-            arch: if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }.to_owned(),
+            arch: if cfg!(target_arch = "riscv64") {
+                "riscv64"
+            } else if cfg!(target_arch = "aarch64") {
+                "aarch64"
+            } else {
+                "x86_64"
+            }
+            .to_owned(),
             cpu_cores: 1,
             total_ram_mib: 4096,
             has_venus_gpu: false,
@@ -346,7 +353,9 @@ pub fn probe_system_hardware() -> HardwareInventory {
         .into_iter()
         .find_map(|path| fs::read_to_string(path).ok())
         .map(|text| {
-            if text.contains("arm64") || text.contains("aarch64") {
+            if text.contains("riscv64") || text.contains("riscv") {
+                "riscv64".to_owned()
+            } else if text.contains("arm64") || text.contains("aarch64") {
                 "aarch64".to_owned()
             } else {
                 "x86_64".to_owned()
@@ -1228,7 +1237,7 @@ impl WizardCore {
                     inherited: inherited.contains(record.name),
                     required_by,
                     catalog_required_by,
-                    available_on_arch: matches!(arch.as_str(), "x86_64" | "aarch64"),
+                    available_on_arch: matches!(arch.as_str(), "x86_64" | "aarch64" | "riscv64"),
                 }
             })
             .collect()
@@ -2409,6 +2418,7 @@ impl WizardCore {
         let default_platform = match draft_arch {
             Arch::Aarch64 => "virt",
             Arch::X86_64 => "q35",
+            Arch::Riscv64 => "orangepi_rv2",
         };
         let join_ca = self.root_ca_pub_hex.clone();
         let authority_root_ca = if join {
@@ -2450,6 +2460,7 @@ impl WizardCore {
                 firmware: match draft_arch {
                     Arch::Aarch64 => "virt".to_owned(),
                     Arch::X86_64 => "uefi".to_owned(),
+                    Arch::Riscv64 => "opensbi".to_owned(),
                 },
             },
             boot_root: BootRootSpec {
@@ -2670,7 +2681,7 @@ impl WizardCore {
                     vcpus: 4,
                     memory_mib: 4096,
                     kernel: match draft_arch {
-                        Arch::Aarch64 => "/boot/linux/Image".to_owned(),
+                        Arch::Aarch64 | Arch::Riscv64 => "/boot/linux/Image".to_owned(),
                         Arch::X86_64 => "/boot/linux/bzImage".to_owned(),
                     },
                     initramfs: "/boot/linux/initramfs-waybridge.cpio.zst".to_owned(),

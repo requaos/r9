@@ -26,13 +26,13 @@ let
     else "paqfs";
 
   defaultLoaderFirmware =
-    if config.system.arch == "aarch64" || config.system.arch == "arm64"
-    then "virt"
+    if config.system.arch == "aarch64" || config.system.arch == "arm64" then "virt"
+    else if config.system.arch == "riscv64" then "opensbi"
     else "uefi";
 
   defaultKernelProfile =
-    if config.system.arch == "aarch64" || config.system.arch == "arm64"
-    then "virt"
+    if config.system.arch == "aarch64" || config.system.arch == "arm64" then "virt"
+    else if config.system.arch == "riscv64" then "orangepi_rv2"
     else "q35";
 
   isAbsolutePath = path: lib.hasPrefix "/" path;
@@ -104,9 +104,9 @@ in
           description = "Maximum [genNNNN] stanzas retained in plan9.ini.";
         };
         firmware = mkOption {
-          type = types.enum [ "bios" "uefi" "virt" ];
+          type = types.enum [ "bios" "uefi" "virt" "opensbi" ];
           default = defaultLoaderFirmware;
-          description = "Boot firmware target (BIOS, OVMF UEFI on x86_64, or virt on aarch64).";
+          description = "Boot firmware target (BIOS, OVMF UEFI on x86_64, virt on aarch64, or OpenSBI on riscv64).";
         };
       };
 

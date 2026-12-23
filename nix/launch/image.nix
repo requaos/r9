@@ -5,7 +5,7 @@
 #
 #   r9Image.<system> {
 #     configuration,            # path/string to the r9 Nix module (a .nix file)
-#     arch,                     # "aarch64" | "x86_64" (also arm64/amd64/x86-64)
+#     arch,                     # "aarch64" | "x86_64" | "riscv64" (also arm64/amd64/x86-64)
 #     kernelProfile,            # boot.kernelProfile the image is built for
 #     bootstrap ? false,        # true: no gen-0001; first boot installs in guest
 #     installerMode ? null,     # "none" | "full" | "tiny"; null = "full" when
@@ -76,11 +76,19 @@ let
       buildDir = "x86_64";
       xtaskArch = "x86-64";
       archDir = "x86_64";
+    } else if a == "riscv64" then {
+      nixArch = "riscv64";
+      objtype = "riscv64";
+      buildDir = "riscv64";
+      xtaskArch = "riscv64";
+      archDir = "riscv64";
     } else
-      throw "r9Image: unsupported arch '${a}' (want aarch64 or x86_64)";
+      throw "r9Image: unsupported arch '${a}' (want aarch64, x86_64 or riscv64)";
 
   pickBaseManifest = { ai, kernelProfile, baseManifest }:
-    if baseManifest != null then baseManifest
+    if ai.nixArch == "riscv64" then
+      throw "r9Image: riscv64 userland image packaging is pending A3 (serial/paqfs manifest not yet staged)"
+    else if baseManifest != null then baseManifest
     else if lib.hasSuffix "desktop" kernelProfile || kernelProfile == "virtdesktop-debug" then "desktop-base"
     else if ai.objtype == "arm64" then "bootfs"
     else "chain";
@@ -93,6 +101,7 @@ let
     else if profile == "q35" || profile == "q35shell"
       || profile == "q35churnshell" then "kernel-x64"
     else if profile == "q35desktop" then "kernel-q35-desktop-release"
+    else if profile == "orangepi_rv2" then "kernel-orangepi-rv2"
     else null;
 
   # ---- configuration evaluation (Nix side) ---------------------------------

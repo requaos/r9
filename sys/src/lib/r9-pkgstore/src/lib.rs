@@ -61,6 +61,7 @@ impl std::error::Error for PkgStoreError {}
 pub enum PkgArch {
     Amd64,
     Arm64,
+    Riscv64,
 }
 
 impl PkgArch {
@@ -68,6 +69,7 @@ impl PkgArch {
         match self {
             Self::Amd64 => "amd64",
             Self::Arm64 => "arm64",
+            Self::Riscv64 => "riscv64",
         }
     }
 
@@ -75,6 +77,7 @@ impl PkgArch {
         match value {
             "amd64" => Some(Self::Amd64),
             "arm64" => Some(Self::Arm64),
+            "riscv64" => Some(Self::Riscv64),
             _ => None,
         }
     }
@@ -83,6 +86,7 @@ impl PkgArch {
         match arch {
             Arch::X86_64 => Self::Amd64,
             Arch::Aarch64 => Self::Arm64,
+            Arch::Riscv64 => Self::Riscv64,
         }
     }
 }

@@ -104,9 +104,9 @@ fn probe_arch_reads_cputype_and_falls_back_to_the_target() {
     assert_eq!(arch_from_cputype("aarch64"), Some("aarch64"));
     assert_eq!(arch_from_cputype("amd64\n"), Some("x86_64"));
     assert_eq!(arch_from_cputype("x86_64"), Some("x86_64"));
-    assert_eq!(arch_from_cputype("riscv64"), None);
+    assert_eq!(arch_from_cputype("riscv64"), Some("riscv64"));
     let probed = probe_local_arch();
-    assert!(probed == "aarch64" || probed == "x86_64");
+    assert!(probed == "aarch64" || probed == "x86_64" || probed == "riscv64");
 }
 
 #[test]

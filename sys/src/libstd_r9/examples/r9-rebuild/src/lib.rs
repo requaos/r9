@@ -41,7 +41,7 @@ use supervisor::{
 pub const USAGE: &str = "\
 usage: r9-rebuild <command> [options]
 
-  check         [--config <path>] [--arch <x86_64|aarch64>]
+  check         [--config <path>] [--arch <x86_64|aarch64|riscv64>]
   build         [--config <path>] [--root <dir>] [--generations <n>] [--arch <arch>]
   switch        [--config <path>] [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
   install       [--config <path>] [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
@@ -166,13 +166,30 @@ pub enum CliCommand {
 
 /// The host architecture used when `--arch` is omitted.
 pub fn default_arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
+    if cfg!(target_arch = "riscv64") {
+        "riscv64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+}
+
+/// Canonical r9 objtype directory for `arch` (`arm64`, `amd64`, `riscv64`).
+pub const fn objtype_for(arch: r9_nixcfg::schema::Arch) -> &'static str {
+    match arch {
+        r9_nixcfg::schema::Arch::Aarch64 => "arm64",
+        r9_nixcfg::schema::Arch::X86_64 => "amd64",
+        r9_nixcfg::schema::Arch::Riscv64 => "riscv64",
+    }
 }
 
 /// Maps a `#e/cputype` value to the schema's architecture name.
 pub fn arch_from_cputype(cputype: &str) -> Option<&'static str> {
     let value = cputype.trim().to_ascii_lowercase();
-    if value.contains("arm64") || value.contains("aarch64") {
+    if value.contains("riscv64") || value.contains("riscv") {
+        Some("riscv64")
+    } else if value.contains("arm64") || value.contains("aarch64") {
         Some("aarch64")
     } else if value.contains("amd64") || value.contains("x86_64") || value.contains("x86-64") {
         Some("x86_64")
@@ -428,10 +445,7 @@ fn activate_bin_generation(
 ) -> Result<(), String> {
     use std::os::r9::{MountFlags, bind, unmount};
 
-    let objtype = match arch {
-        r9_nixcfg::schema::Arch::Aarch64 => "arm64",
-        r9_nixcfg::schema::Arch::X86_64 => "amd64",
-    };
+    let objtype = objtype_for(arch);
     let bin_target = root.join("bin");
     let gen_bin = |num: u32| {
         root.join("cfg/r9/generations")

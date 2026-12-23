@@ -93,7 +93,7 @@ Total leaf options: **450** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `boot.initrd.profile` | enum ("local" \| "net" \| "install") | "local" | [E_INITRD_MISSING_BOOT] | Selects initrd package profile used by pkgs.lock/initrd.paq build. |
 | `boot.kernelParams` | list of str | [  ] | [E_ARGV_LIMIT_128B] | Manifest kernel= and plan9.ini [gen] kernel parameter lines. |
 | `boot.kernelProfile` | str | aarch64 ? "virt" : "q35" | — | Projected into canonical spec and generation digest. |
-| `boot.loader.firmware` | enum ("bios" \| "uefi" \| "virt") | aarch64 ? "virt" : "uefi" | — | Projected into canonical spec and generation digest. |
+| `boot.loader.firmware` | enum ("bios" \| "uefi" \| "virt" \| "opensbi") | aarch64 ? "virt" : "uefi" | — | Projected into canonical spec and generation digest. |
 | `boot.loader.maxGenerations` | int | 10 | — | Projected into canonical spec and generation digest. |
 | `boot.loader.partition` | str | "/dev/sdC0/9fat" | — | Projected into canonical spec and generation digest. |
 | `boot.nvram.partition` | str | "/dev/sdC0/r9nvram" | — | Manifest nvram= and plan9.ini r9.nvram= keys. |

@@ -71,7 +71,7 @@ const BOOT_INITRD: OptionNode = group(&[
 const BOOT_LOADER: OptionNode = group(&[
     ("partition", leaf(LeafType::Str, DefaultRule::Str("/dev/sdC0/9fat"))),
     ("maxGenerations", leaf(LeafType::Int, DefaultRule::Int(10))),
-    ("firmware", leaf(LeafType::Enum(&["bios", "uefi", "virt"]), DefaultRule::BootLoaderFirmware)),
+    ("firmware", leaf(LeafType::Enum(&["bios", "uefi", "virt", "opensbi"]), DefaultRule::BootLoaderFirmware)),
 ]);
 
 const BOOT_NVRAM: OptionNode = group(&[
@@ -152,6 +152,7 @@ pub struct BootActivationSpec {
 pub(super) fn default_kernel_profile(arch: &str) -> &'static str {
     match super::normalize_arch(arch) {
         Some("aarch64") => "virt",
+        Some("riscv64") => "orangepi_rv2",
         _ => "q35",
     }
 }
@@ -220,6 +221,7 @@ pub(super) fn default_boot_root_method_for(
 pub(super) fn default_loader_firmware(arch: &str) -> &'static str {
     match super::normalize_arch(arch) {
         Some("aarch64") => "virt",
+        Some("riscv64") => "opensbi",
         _ => "uefi",
     }
 }
@@ -493,7 +495,7 @@ mod tests {
         assert_eq!(default_rule(&path(&["boot", "root", "budgetMiB"])), Some(DefaultRule::Int(64)));
         assert_eq!(
             leaf_type(&path(&["boot", "loader", "firmware"])),
-            Some(LeafType::Enum(&["bios", "uefi", "virt"]))
+            Some(LeafType::Enum(&["bios", "uefi", "virt", "opensbi"]))
         );
         assert_eq!(
             default_rule(&path(&["boot", "loader", "firmware"])),
@@ -563,6 +565,7 @@ mod tests {
         assert_eq!(default_loader_firmware("arm64"), "virt");
         assert_eq!(default_loader_firmware("x86_64"), "uefi");
         assert_eq!(default_loader_firmware("amd64"), "uefi");
+        assert_eq!(default_loader_firmware("riscv64"), "opensbi");
     }
 
     #[test]

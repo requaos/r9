@@ -374,6 +374,7 @@ pub fn publish_index(
     let build_arch = match arch {
         PkgArch::Amd64 => Arch::X86_64,
         PkgArch::Arm64 => Arch::Aarch64,
+        PkgArch::Riscv64 => Arch::Riscv64,
     };
     fs::create_dir_all(venti_dir)
         .map_err(|e| format!("pkg-publish: {}: {e}", venti_dir.display()))?;

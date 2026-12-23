@@ -171,7 +171,7 @@ in
       };
 
       arch = mkOption {
-        type = types.enum [ "x86_64" "amd64" "aarch64" "arm64" ];
+        type = types.enum [ "x86_64" "amd64" "aarch64" "arm64" "riscv64" ];
         default = arch;
         description = "Target Plan r9 CPU architecture.";
       };

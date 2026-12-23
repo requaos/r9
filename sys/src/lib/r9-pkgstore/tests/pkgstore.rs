@@ -476,3 +476,16 @@ fn source_packages_require_a_real_tree_root_matching_the_blob() {
         assert_eq!(source.venti_score, score(0x55));
     }
 }
+
+#[test]
+fn riscv64_architecture_name_round_trips_in_pkgstore() {
+    assert_eq!(PkgArch::parse("riscv64"), Some(PkgArch::Riscv64));
+    assert_eq!(PkgArch::Riscv64.as_str(), "riscv64");
+    assert_eq!(PkgArch::from_node_arch(r9_nixcfg::schema::Arch::Riscv64), PkgArch::Riscv64);
+    let index = sample_index(PkgArch::Riscv64);
+    let text = index.encode().expect("encode riscv64 index");
+    assert!(text.starts_with("R9PKG01\narch=riscv64\n"));
+    let parsed = PkgIndex::parse_and_verify(&text, &public_key_from_seed(&SEED))
+        .expect("verify riscv64 index");
+    assert_eq!(parsed, index);
+}

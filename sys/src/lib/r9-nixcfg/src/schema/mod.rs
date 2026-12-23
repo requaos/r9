@@ -278,6 +278,7 @@ pub fn normalize_arch(arch: &str) -> Option<&'static str> {
     match arch {
         "x86_64" | "amd64" => Some("x86_64"),
         "aarch64" | "arm64" => Some("aarch64"),
+        "riscv64" => Some("riscv64"),
         _ => None,
     }
 }
@@ -343,7 +344,7 @@ pub fn default_value(
                 normalize_arch(&arch).ok_or_else(|| NixCfgError::SchemaInvariant {
                     code: "E_INVALID_ARCH",
                     message: format!(
-                        "unsupported system.arch '{arch}' (expected x86_64 or aarch64)"
+                        "unsupported system.arch '{arch}' (expected x86_64, aarch64 or riscv64)"
                     ),
                 })?;
             Ok(NixValue::Str(default_platform(normalized).to_owned()))
@@ -426,11 +427,14 @@ pub fn default_value(
             let arch = resolve_str(fixpoint, budget, &["system", "arch"], &span)?;
             let normalized = normalize_arch(&arch).ok_or_else(|| NixCfgError::SchemaInvariant {
                 code: "E_INVALID_ARCH",
-                message: format!("unsupported system.arch '{arch}' (expected x86_64 or aarch64)"),
+                message: format!("unsupported system.arch '{arch}' (expected x86_64, aarch64 or riscv64)"),
             })?;
             Ok(NixValue::Str(
-                if normalized == "aarch64" { "/boot/linux/Image" } else { "/boot/linux/bzImage" }
-                    .to_owned(),
+                match normalized {
+                    "aarch64" | "riscv64" => "/boot/linux/Image",
+                    _ => "/boot/linux/bzImage",
+                }
+                .to_owned(),
             ))
         }
         DefaultRule::InitrdPackages => {
@@ -743,7 +747,7 @@ mod tests {
         assert_eq!(normalize_arch("amd64"), Some("x86_64"));
         assert_eq!(normalize_arch("aarch64"), Some("aarch64"));
         assert_eq!(normalize_arch("arm64"), Some("aarch64"));
-        assert_eq!(normalize_arch("riscv64"), None);
+        assert_eq!(normalize_arch("riscv64"), Some("riscv64"));
     }
 }
 
@@ -751,6 +755,7 @@ mod tests {
 pub enum Arch {
     X86_64,
     Aarch64,
+    Riscv64,
 }
 
 impl Arch {
@@ -758,6 +763,7 @@ impl Arch {
         match self {
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
         }
     }
 
@@ -765,6 +771,7 @@ impl Arch {
         match value {
             "x86_64" | "amd64" => Some(Self::X86_64),
             "aarch64" | "arm64" => Some(Self::Aarch64),
+            "riscv64" => Some(Self::Riscv64),
             _ => None,
         }
     }
@@ -861,7 +868,7 @@ impl NodeSpec {
             opt_str(&system, "system.arch", "arch")?.unwrap_or_else(|| default_arch.to_owned());
         let arch = Arch::parse(&arch_str).ok_or_else(|| NixCfgError::SchemaInvariant {
             code: "E_INVALID_ARCH",
-            message: format!("unsupported system.arch '{arch_str}' (expected x86_64 or aarch64)"),
+            message: format!("unsupported system.arch '{arch_str}' (expected x86_64, aarch64 or riscv64)"),
         })?;
         let hardware = extract_hardware(top, arch)?;
         let rootfs_score = opt_str(&system, "system.rootfsScore", "rootfsScore")?;
@@ -1071,6 +1078,7 @@ impl NodeSpec {
         let firmware_default = match arch {
             Arch::Aarch64 => "virt",
             Arch::X86_64 => "uefi",
+            Arch::Riscv64 => "opensbi",
         };
         let boot_loader = BootLoaderSpec {
             partition: opt_str(&loader_map, "boot.loader.partition", "partition")?
@@ -1459,7 +1467,7 @@ impl NodeSpec {
 
         let r9sl_map = get_submap(&services, "r9sl")?;
         let kernel_default = match arch {
-            Arch::Aarch64 => "/boot/linux/Image",
+            Arch::Aarch64 | Arch::Riscv64 => "/boot/linux/Image",
             Arch::X86_64 => "/boot/linux/bzImage",
         };
         let shared_mounts = if r9sl_map.contains_key("sharedMounts") {
@@ -3454,7 +3462,7 @@ mod node_spec_tests {
     fn invalid_architecture_is_rejected() {
         let err = spec_err(&[(
             "/cfg/r9/configuration.nix",
-            &valid_authority(r#"system.arch = "riscv64";"#),
+            &valid_authority(r#"system.arch = "mips64";"#),
         )]);
         expect_code(err, "E_INVALID_ARCH");
     }

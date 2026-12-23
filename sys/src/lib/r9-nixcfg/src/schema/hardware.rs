@@ -113,6 +113,7 @@ pub(super) const HARDWARE: OptionNode = group(&[
 pub(super) fn default_platform(arch: &str) -> &'static str {
     match normalize_arch(arch) {
         Some("aarch64") => "virt",
+        Some("riscv64") => "orangepi_rv2",
         _ => "q35",
     }
 }
@@ -741,6 +742,7 @@ mod tests {
         assert_eq!(default_platform("amd64"), "q35");
         assert_eq!(default_platform("aarch64"), "virt");
         assert_eq!(default_platform("arm64"), "virt");
+        assert_eq!(default_platform("riscv64"), "orangepi_rv2");
     }
 
     #[test]
@@ -751,6 +753,7 @@ mod tests {
         assert!(hardware("raspi3b").validate(Arch::Aarch64).is_ok());
         assert!(hardware("raspi4b").validate(Arch::Aarch64).is_ok());
         assert!(hardware("orangepi5pro").validate(Arch::Aarch64).is_ok());
+        assert!(hardware("orangepi_rv2").validate(Arch::Riscv64).is_ok());
         expect_code(hardware("raspi4b").validate(Arch::X86_64), "E_HW_PLATFORM_ARCH");
         expect_code(hardware("q35").validate(Arch::Aarch64), "E_HW_PLATFORM_ARCH");
         expect_code(hardware("orangepi_rv2").validate(Arch::X86_64), "E_HW_PLATFORM_ARCH");

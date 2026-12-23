@@ -403,6 +403,7 @@ pub fn compile_units_with_packages(
             let arch_tag = match spec.arch {
                 Arch::X86_64 => "arch=x86_64",
                 Arch::Aarch64 => "arch=aarch64",
+                Arch::Riscv64 => "arch=riscv64",
             };
             let mode_flag = match spec.services.cpu.migration.mode {
                 r9_nixcfg::schema::MigrationMode::Live => "--live",
@@ -2312,6 +2313,7 @@ pub fn synthesize_plan9_ini(
         let kernel = match entry.arch {
             Arch::X86_64 => "9pc64",
             Arch::Aarch64 => "9virt64",
+            Arch::Riscv64 => "9rv264",
         };
         ini.push_str(&format!("[gen{:04}]\n", entry.gen_num));
         ini.push_str(&format!("bootfile={kernel}\n"));

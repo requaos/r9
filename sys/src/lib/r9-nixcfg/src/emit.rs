@@ -166,6 +166,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     let hardware_platform_default = match spec.arch {
         Arch::Aarch64 => "virt",
         Arch::X86_64 => "q35",
+        Arch::Riscv64 => "orangepi_rv2",
     };
     let hardware_drivers = hardware_driver_enables(&spec.hardware.drivers);
     let has_enabled_driver = hardware_drivers.iter().any(|(_, _, enabled)| *enabled);
@@ -254,6 +255,7 @@ pub fn emit_configuration_nix(spec: &NodeSpec) -> String {
     let firmware_default = match spec.arch {
         Arch::Aarch64 => "virt",
         Arch::X86_64 => "uefi",
+        Arch::Riscv64 => "opensbi",
     };
     if spec.boot_loader.firmware != firmware_default {
         out.push_str(&format!(
@@ -1815,7 +1817,7 @@ fn desktop_extra_custom(desktop: &DesktopRole) -> bool {
 
 fn r9sl_kernel_default(arch: Arch) -> &'static str {
     match arch {
-        Arch::Aarch64 => "/boot/linux/Image",
+        Arch::Aarch64 | Arch::Riscv64 => "/boot/linux/Image",
         Arch::X86_64 => "/boot/linux/bzImage",
     }
 }

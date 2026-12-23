@@ -26,7 +26,7 @@
 //!
 //!   ```text
 //!   # r9-install pkgs.verified v1
-//!   arch=<amd64|arm64>
+//!   arch=<amd64|arm64|riscv64>
 //!   index_blake3=<blake3 of exact pkgs.idx bytes>
 //!   index_pubkey=<64hex>
 //!   package=<layer>\t<name>\t<version>\t<scorehex>\t<tree_root_or_->
@@ -393,6 +393,7 @@ fn closure_node_spec(closure: &PackageClosure) -> Result<NodeSpec, PkgStoreError
     let arch_text = match closure.arch {
         PkgArch::Amd64 => "x86_64",
         PkgArch::Arm64 => "aarch64",
+        PkgArch::Riscv64 => "riscv64",
     };
     let config = r#"
         { ... }:
@@ -968,7 +969,7 @@ fn parse_manifest(text: &str) -> Result<ParsedManifest, String> {
     }
     let arch_text = lines[1]
         .strip_prefix("arch=")
-        .ok_or_else(|| "staged manifest: line 2 must be arch=<amd64|arm64>".to_owned())?;
+        .ok_or_else(|| "staged manifest: line 2 must be arch=<amd64|arm64|riscv64>".to_owned())?;
     let arch = PkgArch::parse(arch_text)
         .ok_or_else(|| format!("staged manifest: unknown arch '{arch_text}'"))?;
     let index_blake3 = lines[2]

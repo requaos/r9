@@ -59,9 +59,13 @@
         }:
         let
           isAarch64 = arch == "aarch64";
-          xtaskArch = if isAarch64 then "aarch64" else "x86-64";
-          targetTriple = if isAarch64 then "aarch64-unknown-none-elf" else "x86_64-unknown-none-elf";
-          product = if isAarch64 then "aarch64" else "x86_64";
+          isRiscv64 = arch == "riscv64";
+          xtaskArch = if isAarch64 then "aarch64" else if isRiscv64 then "riscv64" else "x86-64";
+          targetTriple =
+            if isAarch64 then "aarch64-unknown-none-elf"
+            else if isRiscv64 then "riscv64gc-unknown-none-elf"
+            else "x86_64-unknown-none-elf";
+          product = if isAarch64 then "aarch64" else if isRiscv64 then "riscv64" else "x86_64";
           profile = if release then "release" else "debug";
           featureCsv = nixpkgs.lib.concatStringsSep "," kernelFeatures;
           featureHash = builtins.substring 0 12 (builtins.hashString "sha256" featureCsv);
@@ -80,7 +84,9 @@
           outElf =
             if elfName != null
             then elfName
-            else if isAarch64 then "kernel-aarch64.elf" else "kernel-x64.elf";
+            else if isAarch64 then "kernel-aarch64.elf"
+            else if isRiscv64 then "kernel-riscv64.elf"
+            else "kernel-x64.elf";
         in
         pkgs.stdenv.mkDerivation {
           pname = drvPname;
@@ -592,6 +598,12 @@ EARLY
             pname = "r9-kernel-x64";
             elfName = "kernel-x64.elf";
           };
+          kernel-orangepi-rv2 = mkKernel {
+            arch = "riscv64";
+            config = "orangepi_rv2";
+            pname = "r9-kernel-orangepi-rv2";
+            elfName = "kernel-riscv64.elf";
+          };
           # 2026-11-30: the RELEASE-profile kernel — kernel-x64's build
           # with `--release`, the same store-path contract
           # (kernel-x64.elf).  Until this every kernel the flake built,
@@ -955,6 +967,7 @@ EARLY
         // {
           # The host mkpaqfs and authdomain-gen on all three systems
           # (01-14's R9_AUTHDOMAIN_GEN; the archive builder is built in).
+          inherit kernel-orangepi-rv2;
           r9-mkpaqfs = r9Mkpaqfs;
           mali-csffw = import ./nix/firmware/mali-csffw.nix { inherit pkgs; };
           r9-authdomain-gen = r9AuthdomainGen;

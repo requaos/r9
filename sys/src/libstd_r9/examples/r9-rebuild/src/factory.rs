@@ -47,6 +47,7 @@ pub const PRESERVED_ROOT_PATHS: &[&str] = &[
     "adm/timezone",
     "amd64",
     "arm64",
+    "riscv64",
     "cfg/r9/installer",
     "cfg/r9/generations/gen-0000",
     "lib/install-base",
@@ -207,7 +208,7 @@ pub fn parse_pkgs_verified(text: &str) -> Result<PkgsVerified, String> {
     }
     let arch_text = lines[1]
         .strip_prefix("arch=")
-        .ok_or("pkgs.verified: missing arch=<amd64|arm64>")?;
+        .ok_or("pkgs.verified: missing arch=<amd64|arm64|riscv64>")?;
     let arch = PkgArch::parse(arch_text)
         .ok_or_else(|| format!("pkgs.verified: unknown arch '{arch_text}'"))?;
     let index_blake3 = lines[2]
@@ -788,8 +789,7 @@ pub fn run_factory_reset_with(
     for dir in SEED_ROOT_DIRS {
         storage.create_root_dir(&request.root, dir, 0o755)?;
     }
-    let objtype = verified.spec.arch.as_str();
-    let objdir = if objtype == "aarch64" { "arm64" } else { "amd64" };
+    let objdir = crate::objtype_for(verified.spec.arch);
     storage.create_root_dir(&request.root, &format!("{objdir}/bin"), 0o755)?;
     // Materialize the launch-base scripts from preserved installer assets
     // when they are present (the installer image carries them under

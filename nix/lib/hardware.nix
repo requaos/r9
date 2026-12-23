@@ -64,6 +64,7 @@ let
   normalizeArch = arch:
     if arch == "x86_64" || arch == "amd64" then "x86_64"
     else if arch == "aarch64" || arch == "arm64" then "aarch64"
+    else if arch == "riscv64" then "riscv64"
     else arch;
 
   isEnabled = drivers: def: drivers.${def.subsystem}.${def.driver}.enable;

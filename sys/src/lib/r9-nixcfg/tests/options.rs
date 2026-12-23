@@ -121,7 +121,7 @@ fn rust_and_nix_option_sets_are_identical() {
 #[test]
 fn every_leaf_option_is_projected_into_normalized_spec() {
     let leaves = rust_leaf_options();
-    for arch in ["x86_64", "amd64", "aarch64", "arm64"] {
+    for arch in ["x86_64", "amd64", "aarch64", "arm64", "riscv64"] {
         let value = normalized_json(arch);
         let mut missing = Vec::new();
         for leaf in &leaves {
@@ -141,6 +141,7 @@ fn cross_arch_overrides_resolve_arch_specific_defaults_identically() {
         ("x86_64", "arm64", "aarch64", "virt", "virt", "/boot/linux/Image"),
         ("aarch64", "x86_64", "x86_64", "uefi", "q35", "/boot/linux/bzImage"),
         ("aarch64", "amd64", "x86_64", "uefi", "q35", "/boot/linux/bzImage"),
+        ("x86_64", "riscv64", "riscv64", "opensbi", "orangepi_rv2", "/boot/linux/Image"),
     ];
     for (default_arch, explicit_arch, expected_arch, expected_fw, expected_profile, expected_kernel) in
         cases

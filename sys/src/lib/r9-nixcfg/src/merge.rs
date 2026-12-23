@@ -56,7 +56,7 @@ impl ModuleFixpoint {
             schema::normalize_arch(default_arch).ok_or_else(|| NixCfgError::SchemaInvariant {
                 code: "E_INVALID_ARCH",
                 message: format!(
-                    "unsupported default arch '{default_arch}' (expected x86_64 or aarch64)"
+                    "unsupported default arch '{default_arch}' (expected x86_64, aarch64 or riscv64)"
                 ),
             })?;
         let env = Env::root_module_env(arch);
@@ -1301,7 +1301,7 @@ mod tests {
     fn load_closure_rejects_unknown_default_arch() {
         let loader =
             loader(&[("/cfg/r9/configuration.nix", r#"{ ... }: { system.stateVersion = "v"; }"#)]);
-        let err = ModuleFixpoint::load_closure(&loader, "/cfg/r9/configuration.nix", "riscv64")
+        let err = ModuleFixpoint::load_closure(&loader, "/cfg/r9/configuration.nix", "mips64")
             .expect_err("bad arch");
         assert!(matches!(err, NixCfgError::SchemaInvariant { code: "E_INVALID_ARCH", .. }));
     }

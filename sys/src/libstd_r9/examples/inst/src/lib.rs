@@ -36,7 +36,7 @@ pub const USAGE: &str = "\
 usage: inst [--tui|--gui|--non-interactive] [--dry-run] [--stage-dir <dir>]
             [--root <dir>] [--disk-device <device>] [--fossil-root <device>]
             [--sysname <name>] [--domain <domain>] [--topology 1a|1b|2]
-            [--disk <index>|--diskless] [--arch <x86_64|aarch64>]
+            [--disk <index>|--diskless] [--arch <x86_64|aarch64|riscv64>]
             [--r9-rebuild <path>] [--yes]
             [--factory-reset --confirm-reset ERASE]
             [--package-source-dir <dir>|--package-index-url <url>]

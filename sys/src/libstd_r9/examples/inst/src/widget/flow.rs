@@ -239,10 +239,14 @@ impl PackageEntry {
             description,
             source_tree,
             layer: layer.to_owned(),
-            arches: if arch == "x86_64" || arch == "aarch64" {
+            arches: if arch == "x86_64" || arch == "aarch64" || arch == "riscv64" {
                 vec![arch.to_owned()]
             } else {
-                vec!["x86_64".to_owned(), "aarch64".to_owned()]
+                vec![
+                    "x86_64".to_owned(),
+                    "aarch64".to_owned(),
+                    "riscv64".to_owned(),
+                ]
             },
             bins,
             binary_crate: record.binary_crate.map(str::to_owned),

@@ -65,7 +65,11 @@ let
         ] ++ map wrapVenue venueModules ++ overrideModules;
       }).config;
 
-      archName = if node.spec.arch == "aarch64" then "aarch64" else "x86_64";
+      archName =
+        if node.spec.arch == "aarch64" then "aarch64"
+        else if node.spec.arch == "riscv64" then
+          throw "r9-vm: riscv64/Orange Pi RV2 is bare-metal only; the QEMU launcher does not support it"
+        else "x86_64";
 
       method = c.boot.root.method;
       isFossil = method == "fossil";
