@@ -218,3 +218,56 @@ P2, P4A, and P5A shared `devmnt.rs`, `exportfs.rs`, `aead_loop.rs`, and `chan/{t
 | `9eb0ad2e` | `aead/wave2-docs` | P5A RFC §§4.5.4/6.1.4/6.3.3/6.3.8, Appendix A, HowItWorks | docs |
 | `58a47e30` | `aead/wave2-docs` | Threat model §10 Wave 2 protections and RFC source update | docs |
 | `488d7d1a` | `aead/wave2-docs` | Clarify P2 route seeding scope, P4A retiring-key cleanup, and r9-9p fence validation scope | docs |
+
+## Wave 3 — P5B NVMe burst journal and asynchronous drain (integrated 2026-12-23)
+
+Base: `4b4e3fbb` (Wave 2 docs landed on `aead/integration`; P0/P1/P2/P3/P4A/P4B/P5A complete and verified). Wave 3 integration HEAD: `e5e0aa49` (`aead/integration`).
+
+| Workstream | Branch / worktree | Owner | Exclusive files | Status |
+|---|---|---|---|---|
+| P5B burst journal and asynchronous drain core | `aead/p5b-core` / `/Users/neilskinner/code/r9-wt-aead-p5b-core` | P5B core owner | `port/src/{burst,devmnt,lease,kproc,swap_blk,devsd,aead_loop}.rs`, `drivers/src/storage/nvme.rs`, `port/tests/aead_p5b_burst.rs` | DONE on `aead/integration` (commits `cd84baab` RED pins, `088d3164` implementation, `e5e0aa49` xtask registration; 8/8 P5B gates plus vertical tracer host PASS default + scalar; `FEAT_BURST_FENCED_WRITES` default-disabled/explicit policy; `MNT_BURST_BUFFER` programmatic via `Mnt::set_mount_flags`/`attach_burst_buffer`, not namec mount flags; recovery is privileged API not `#` device; `Tstream` remains synchronous; owner port diff approval/main landing pending; q35 and real hardware `#S`/NVMe power-cut venue evidence outstanding) |
+
+P5B builds additively on P5A's `FEAT_BURST_FENCED_WRITES` wiring (fence TLV, `Tsync`/`Rsync`, lease grants, dirty-close/revoke barriers, sticky errors and RAS kind-5); no new wire opcode/TLV is added by P5B. Existing P5A lease and barrier paths remain intact without an attached burst journal, and legacy/default behavior is unchanged (`IMPLEMENTED_FEATURES = 0`, default mount/server policies zero). The new `port/src/burst.rs` module is `#[forbid(unsafe_code)]`; `#S` exposes FLUSH only and owns no journal semantics; NVMe reuses synchronous `write_fua` (`RW_FUA`) and `flush`.
+
+### Wave 3 gate status (P5B 8/8 + vertical tracer — host PASS, default + scalar)
+
+- [x] `aead_lease_burst_buffer_flushes_before_revoke_ack`
+- [x] `aead_burst_rwrite_waits_for_persistent_local_commit`
+- [x] `aead_burst_stale_generation_never_overwrites_new_owner`
+- [x] `aead_burst_revoke_timeout_quarantines_without_false_ack`
+- [x] `aead_burst_crash_recovers_or_quarantines_every_committed_record`
+- [x] `aead_burst_overlapping_writes_preserve_order`
+- [x] `aead_burst_sync_close_and_ras_surface_sticky_errors`
+- [x] `aead_burst_capacity_and_backpressure_are_bounded`
+- [x] supporting vertical tracer: `aead_burst_vertical_tracer_journal_drain_recovery_stale`
+
+### Wave 3 verification
+
+| Check | Run 1 | Run 2 | Notes |
+|---|---|---|---|
+| `cargo xtask test-9p` | PASS (`/Users/neilskinner/code/r9/target/aead-wave3-test9p-1.log`, 52 legs / 26 default+scalar pairs) | PASS (`/Users/neilskinner/code/r9/target/aead-wave3-test9p-2.log`, clean `r9-wt-aead-wave3-verify` worktree at `e5e0aa49`) | Includes `aead_p5b_burst` 9/9 (eight gates + vertical tracer) in both backends; zero failures |
+| `git diff --check` | PASS | PASS | docs landing on `aead/wave3-docs`; no new unsafe sites/modules in P5B diffs (UNSAFE-AUDIT unchanged; new `burst.rs` forbids unsafe) |
+| q35 boot-to-rio golden | GATE-VENUE/not run | GATE-VENUE/not run | QEMU venue evidence outstanding |
+| real hardware `#S`/NVMe power-cut | GATE-VENUE/not run | GATE-VENUE/not run | Host fault-injecting `SimDisk`/`RamSwapDisk` models pass; hardware flush/FUA ordering and hard power-cut venue outstanding |
+
+**Wave 3 status note.** P5B (Phase 28) is complete on `aead/integration` 2026-12-23 with host gates green and default/legacy behavior unchanged. `FEAT_BURST_FENCED_WRITES` remains default-disabled behind explicit policy (`IMPLEMENTED_FEATURES = 0`); local journaled `Rwrite` completion additionally requires programmatic `MNT_BURST_BUFFER` + attached `BurstBuffer` + valid ExclusiveWrite lease and applies to `Mnt::write` (`Tstream` writes remain synchronous). Owner `port/src` diff approval and `main` landing are pending; q35 boot-to-rio venue evidence and a real hardware `#S`/NVMe power-cut venue run (GATE-VENUE) are outstanding. Honest limits: `MNT_BURST_BUFFER` is not yet wired through `namec` `mount(2)` flags; recovery is a privileged Rust API (`RecoveryInterface`/`Mnt::burst_recovery_interface`), not a `#` device; the `kproc` drain worker entry is spawned through `kproc::spawn_burst_drain_worker` rather than automatically at boot; `#S` exposes FLUSH without journal semantics. P6A/P6C remain planned/next (Wave 4) and are not claimed current; P6B remains future work. Docs: RFC §7.2/§11.5 and Appendix A.1-A.3, `docs/threat-model.md` §11, `HowItWorks.md` Wave 3 subsection.
+
+### Wave 3 integration log
+
+| Commit | Source | Contents | Tests |
+|---|---|---|---|
+| `cd84baab` | `aead/p5b-core` | P5B RED gate pins: burst journal format/commit/recovery, flush/FUA, stale generation, revoke timeout/quarantine/recovery proof, overlapping order, sticky barriers, bounded capacity | RED |
+| `088d3164` | `aead/p5b-core` | P5B implementation: `burst.rs` journal/drain/recovery interface, `swap_blk`/`devsd`/`nvme` flush+FUA, `devmnt` burst local commit/barriers/sticky/quarantine/worker target, `LeaseRecoveryAuthority`, kproc worker, xtask-facing test updates | 8/8 P5B gates + vertical tracer host PASS |
+| `e5e0aa49` | `aead/integration` | xtask registration: `aead_p5b_burst` (52 legs default/scalar) | `aead-wave3-test9p-1.log`, `aead-wave3-test9p-2.log` PASS |
+| `8fd71498` | `aead/wave3-docs` | P5B RFC §7.2/§11.5 + Appendix A.1-A.3, threat model §11, HowItWorks Wave 3 subsection | docs |
+
+## Wave 4 — P6A / P6C (planned / next)
+
+Status: **planned/next; not implemented and not claimed current.** Dependencies on P5B (Phase 28) are satisfied on `aead/integration` at `e5e0aa49`, but no P6A/P6C code, gates, or RFC/status claims have landed. Owner `port/src` diff approval/main landing and venue evidence for Waves 1–3 remain pending before Wave 4 dispatch.
+
+| Workstream | Phase / Requirement | Planned scope | Gates (not yet implemented) | Status |
+|---|---|---|---|---|
+| P6A rank-private checkpoint sharding | Phase 29 / `AEAD-09` | Mount configuration for `(run_id, rank, layer_count)` with domain-separated BLAKE3 layer selection; segment names include run/rank; route creates to the selected layer instead of first eligible `MCREATE`; `Tcompound(Walk -> Create)` then separate `Tstream`/`Twrite`; ordinary file I/O stays on the selected layer; degraded selected layer returns an error rather than silently relocating; explicit non-reconstruction rule (no shared-file merging) | `aead_checkpoint_rank_private_shard_mapping`, `aead_checkpoint_create_then_stream_preserves_compound_contract`, `aead_checkpoint_never_merges_same_name_file_contents`, `aead_checkpoint_degraded_selected_layer_fails_cleanly` | Planned / next — not started |
+| P6C I/O forwarding aggregation | Phase 30 / `AEAD-10` | Upstream `ExportVfs` client adapter with per-principal capability isolation and authenticated upstream sessions; bounded forwarding queues/batching that preserve overlapping-write order; distinct completion tiers; `Tsync` drains proxy queue and completes only after upstream Durable Commit; sticky upstream failures; lease generation fences preventing stale forwarding after ownership change; proxy restart/failure handling | `aead_forwarding_preserves_principal_and_overlap_order`, `aead_forwarding_queue_and_backpressure_are_bounded`, `aead_forwarding_tsync_waits_for_upstream_durable_commit`, `aead_forwarding_stale_generation_is_rejected`, `aead_forwarding_failure_never_returns_false_success` | Planned / next — not started |
+
+P6B (future shared-file reconstruction) remains intentionally unplanned and requires a separately locked manifest specification; it is not part of Wave 4.
