@@ -707,6 +707,15 @@ EOF
             cp -R sys/src/libstd_r9/examples/inst/assets \
               stage/cfg/r9/generations/gen-0000/inst/assets
           fi
+          # The installer wizard's face: the same Hack Nerd Font Mono and
+          # DejaVu Sans Mono fallback the desktop carries, under the paths
+          # r9-font reads when no configured generation names a face.
+          mkdir -p stage/lib/font/ttf
+          cp xtask/fixtures/fonts/nerd/HackNerdFontMono-Regular.ttf \
+            xtask/fixtures/fonts/nerd/DejaVuSansMNerdFontMono-Regular.ttf \
+            stage/lib/font/ttf/
+          chmod 0644 stage/lib/font/ttf/HackNerdFontMono-Regular.ttf \
+            stage/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf
         '';
 
       stageNative = baseNative ++ [ pkgs.python3 ];
@@ -1160,6 +1169,8 @@ PY
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ip/ipconfig
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/rio
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ls
+      test -f stage/lib/font/ttf/HackNerdFontMono-Regular.ttf
+      test -f stage/lib/font/ttf/DejaVuSansMNerdFontMono-Regular.ttf
       test -f stage/cfg/r9/generations/gen-0000/svc/installer.namespace
       test -f stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
       ${pkgs.gnugrep}/bin/grep -q '^startupWindow=command=rc .* label=installer ' \
