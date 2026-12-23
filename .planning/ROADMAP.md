@@ -30,7 +30,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
 - 🚧 **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 in-repo cutover & Phase 18 post-retirement audit complete; Phase 15 `SELF-03`/`SELF-05` complete, native self-hosting `SELF-01/02/04/06` remaining)
 - **v4.1 Datacenter Discovery, Binary Wire Producers, Telescope & Modern Shell** - Phases 19-20 (planned: Phase 19 `SITE-01`, `OBIN-01`, `TELE-01`; Phase 20 `SHL-01`..`SHL-05` modern `rc`, 24-bit/Nerd Font terminal, native `r9-starship`)
-- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (all ten phases — P0, P1, P2, P3, P4A, P4B, P5A, P5B, P6A, P6C — complete on `aead/integration`; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification; owner `port/src` diff approval/main landing and venue evidence remain pending)
+- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (all ten phases — P0, P1, P2, P3, P4A, P4B, P5A, P5B, P6A, P6C — complete on `aead/integration`; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification; owner approved and landed on `main` at `a5643c25` (not pushed); venue evidence remains pending)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 

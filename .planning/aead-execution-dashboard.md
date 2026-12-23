@@ -5,6 +5,8 @@
 **Baseline:** `f2230594` (spec/plan baseline) + `915c1e4a` (P0 shared skeletons)  
 **Owner approvals required:** cumulative `port/src` diff at each phase stop; no push without explicit approval; new unsafe-holding module approval.
 
+**Owner approval / landing:** Owner approved merging the program to `main` on 2026-12-23; `aead/integration` was fast-forwarded into local `main` at `a5643c25` (88 commits ahead of `origin/main`; not pushed). Venue-only gates remain outstanding.
+
 ## P0 — Common protocol foundations
 
 | Task | Status | Worktree / branch | Owner | Files | RED | GREEN | Notes |
