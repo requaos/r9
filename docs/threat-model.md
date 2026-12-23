@@ -401,6 +401,50 @@ fault models rather than real NVMe power cuts.
 
 ---
 
+## 12. Wave 4 resilience protections (2026-12-23, P6A/P6C)
+
+**Status.** Wave 4 lands on branch `aead/integration` (not `main`) and is
+host-tested with the default and scalar crypto backends.  Owner `port/src`
+diff approval and `main` landing are pending.  The q35 boot-to-rio venue
+evidence and the real multi-QEMU/multi-node venue runs are outstanding
+(GATE-VENUE outstanding; host gates use in-process multi-target and
+`ExportSession`/sealed-session fixtures).  P6A adds no wire feature bit,
+opcode, or TLV and is selected only by explicit checkpoint mount policy;
+legacy union behavior is unchanged when no checkpoint configuration is
+attached.  P6C adds no new wire opcode, TLV, or feature bit; it reuses
+negotiated `FEAT_BURST_FENCED_WRITES` and explicit proxy construction over an
+authenticated upstream session.  `IMPLEMENTED_FEATURES` and default policies
+remain zero.  The rows below state what the landed code does; they do not
+extend the scope boundary in section 1 or claim live venue validation.
+
+### 12.1 P6A rank-private checkpoint sharding (Phase 29, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Rank isolation and no cross-layer content merge: a checkpoint mount binds `(run_id, rank, layer_count)` and selects one rank-private target layer with domain-separated BLAKE3 (`r9 9p2000.aead checkpoint layer v1`); segment names include `run-<run_id>-rank-<rank>-`; walk/create stay on the selected layer instead of the first eligible `MCREATE` member; ordinary file I/O stays on that layer, and same-name file contents are never merged, concatenated, or reconstructed.  Directory listings may retain existing union-member merge behavior.  Deterministic sharding is a placement/configuration rule, not a security boundary by itself: it provides no confidentiality, integrity, or anti-collusion guarantee against another rank or mount operator | Confused placement or accidental cross-rank overwrite; rank-output splicing | [SPEC §8, §1, §11.2] [RFC 8.1, 11.6] [PLAN P6A.1-P6A.4] | implemented in integration and host-tested (`aead_checkpoint_rank_private_shard_mapping`, `aead_checkpoint_never_merges_same_name_file_contents`); not a security boundary by itself; not on `main`; real multi-QEMU venue GATE-VENUE outstanding |
+| Degraded selected layer refusal and no silent relocation: an already degraded selected active layer returns a clean error on checkpoint walk and create; a soft-mount deadline on the selected layer marks it degraded and fails closed; the rank's active output is never silently moved to another member even when other layers are healthy.  Invalid config, missing/duplicate/malformed options, target-count mismatch, and unsafe segment names are refused cleanly; legacy non-checkpoint union behavior is unchanged | Failed or degraded target causing silent output relocation; malformed mount policy | [SPEC §8, §11.2] [RFC 8.1] [PLAN P6A.1, P6A.2, P6A.5] | implemented in integration and host-tested (`aead_checkpoint_degraded_selected_layer_fails_cleanly`); not on `main`; real multi-QEMU venue GATE-VENUE outstanding |
+| Single-mutator compound create with preserved leases: creation uses `Tcompound(Walk -> Create)` (one mutator) and returns the created open fid/handle with `EXT_QID_VOLATILITY` lease grant and capability token on extended/sealed sessions; lease acquisition/release is preserved on the compound prefix path, and a compound combining `Tcreate` and `Twrite` is rejected before any side effect; data writes use a separate `Tstream` or `Twrite`.  Honest limits: mount options are parsed in `port::union` and attached via `Pgrp::bind_with_options`/`set_checkpoint_config`; they are not yet wired through architecture `mount(2)` syscall flags; host gates use an in-process multi-target harness; P6B shared-file reconstruction and byte-range manifests do not exist | Mutation-contract confusion (Create+Write in one compound) or lost lease fencing on create path | [SPEC §8, §7.2] [RFC 6.3.1, 8.1] [PLAN P6A.3] | implemented in integration and host-tested (`aead_checkpoint_create_then_stream_preserves_compound_contract`); options not wired through `mount(2)` flags; not on `main`; real multi-QEMU venue GATE-VENUE outstanding |
+
+### 12.2 P6C I/O forwarding aggregation (Phase 30, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Principal/capability isolation and authenticated upstream sessions: each proxy binds one `ForwardIdentity` (`principal_uid`, `peer_node`, `cap_token`, `client_id`) to a negotiated sealed client `Session` with `FEAT_BURST_FENCED_WRITES`; unauthenticated transport/session/peer identities, anonymous principals, zero capabilities, foreign principal/peer/capability bindings, client-id mismatches, and upstreams lacking fenced-write negotiation are refused; named upstream replies must carry the proxy's `EXT_CAP_TOKEN`; foreign lease clients cannot enqueue into another principal's proxy.  Writes carry explicit `EXT_LEASE_FENCE`; `Tsync` uses whole-FID generation and requires matching `Rsync` | Cross-principal or cross-capability forwarding; unauthenticated upstream access; foreign lease injection | [SPEC §8, §7.2] [RFC 8.2, 11.7] [PLAN P6C.1, P6C.5] | implemented in integration and host-tested (`aead_forwarding_preserves_principal_and_overlap_order`); in-process real `ExportSession`/sealed `Session` fixtures only; not on `main`; real two-node forwarding venue GATE-VENUE outstanding |
+| Overlap ordering and bounded queues/backpressure: the proxy queue bounds retained records (default 64), payload bytes (default 256 KiB), revoke barriers (default 16), batch records (default 8), and batch bytes (default 32 KiB), counting forwarded-unconfirmed records until Durable Commit; exhaustion returns clean backpressure before any upstream write; deterministic steps service revoke barriers first and form FIFO same-identity/lease/qid batches; only immediately adjacent exact non-overlapping ranges coalesce, while overlapping writes are never coalesced or reordered | Resource exhaustion by a heavy or malicious writer; write reordering/splicing across overlaps | [SPEC §8, §7.1] [RFC 8.2] [PLAN P6C.2] | implemented in integration and host-tested (`aead_forwarding_queue_and_backpressure_are_bounded`, `aead_forwarding_preserves_principal_and_overlap_order`); not on `main`; real two-node forwarding venue GATE-VENUE outstanding |
+| Durability-tier distinction and no false durable success: queued proxy `Rwrite` means only `TransportAck` (proxy queue acceptance), a forwarded batch means `RemoteWriteCompletion`, the proxy never claims `AuthoritativeCommit`, and `Tsync`/`sync_lease`/`sync_fenced` report `DurableCommit` only after the queue drains and upstream `ExportVfs::sync` succeeds (`Rsync`); upstream write/sync failures are sticky, retain unconfirmed records, surface `Rerror` rather than false success, and block new forwards; only a later successful upstream Durable Commit clears a non-fatal sticky error; failed revoke barriers emit no acknowledgement and stay pending for retry | False durability acknowledgement; silent data loss or retry over a failed upstream | [SPEC §7.1, §8] [RFC 7.1, 8.2, 6.3.8] [PLAN P6C.3, P6C.4] | implemented in integration and host-tested (`aead_forwarding_tsync_waits_for_upstream_durable_commit`, `aead_forwarding_failure_never_returns_false_success`); not on `main`; real two-node forwarding venue GATE-VENUE outstanding |
+| Stale generation rejection, revocation priority, and restart/reconnect sticky uncertainty: `ForwardVfs` validates lease identity/generation against bound/invalidated state and an optional `LeaseBroker` before enqueue/forward/barrier/sync; stale/below-current and mismatched client/generation are rejected and quarantined, never forwarded; revocation quiesces writes and queues drain+sync priority; restart (`export_state`/`restore`) and `reconnect` preserve identity, queue order, lease fences, revocations, invalidations, quarantine, open paths/modes, and sticky state, and retain unconfirmed writes as sticky uncertainty (`forwarding: proxy restarted before durable commit` / `forwarding: upstream reconnect before durable commit`) until an ordered durable replay plus fresh upstream sync succeeds.  Honest limits: host fixtures are in-process real `ExportSession`/sealed `Session` boundaries; no real two-node forwarding venue or on-wire proxy-process crash/restart test (GATE-VENUE outstanding); no P6B reconstruction, metadata multipath, pager prefetch, or fake asynchronous success | Stale old-generation forwarding after ownership change; lost ordering/fence state across restart or reconnect | [SPEC §7.2, §8] [RFC 4.5.4, 8.2, 11.7] [PLAN P6C.5, P6C.6] | implemented in integration and host-tested (`aead_forwarding_stale_generation_is_rejected`, `aead_forwarding_proxy_restart_preserves_identity_and_ordering`, supporting revoke-barrier/tracer pins); not on `main`; real two-node forwarding venue GATE-VENUE outstanding |
+
+Additional honest limits: P6A mount options are programmatic through
+`Pgrp::bind_with_options`/`set_checkpoint_config`, not yet wired through
+`namec` `mount(2)` syscall flags; P6A and P6C host gates are in-process
+multi-target/`ExportSession` fixtures, and no real multi-QEMU checkpoint
+venue or two-node forwarding proxy-process wire-restart venue has been run
+(GATE-VENUE outstanding); P6B shared-file reconstruction remains future work
+requiring a separately approved manifest specification and is not claimed
+implemented.
+
+---
+
 ## Sources
 
 - AC: `docs/plan_r9_architecture_code_compendium_v3_0.md`, the v3.0 architecture compendium
@@ -410,9 +454,10 @@ fault models rather than real NVMe power cuts.
 - IG: `docs/r9_implementation_guide_for_agentic_developers_v3_0.md`, the v3.0 implementation guide
   (2026-11-25).  `[IG 2]` is its realigned roadmap table.
 - RFC: `.planning/rfc-9p2000-aead.md`, the `9P2000.aead` protocol specification, as amended through
-  Phase 4 and the 2026-12-23 Wave 1, Wave 2, and Wave 3 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
+  Phase 4 and the 2026-12-23 Wave 1, Wave 2, Wave 3, and Wave 4 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
   P2 §4.1/§6.3.2, P3 §§4.5.2/6.1.3/6.3.7, P4A §§4.5.3/5.2.1/6.2.2/9.1.1, P4B §9.2.1,
-  P5A §§4.5.4/6.1.4/6.3.3/6.3.8, P5B §7.2/§11.5, Appendix A.1-A.3).  Where its zero-copy paging
+  P5A §§4.5.4/6.1.4/6.3.3/6.3.8, P5B §7.2/§11.5, P6A §8.1/§11.6, P6C §7.1/§8.2/§11.7,
+  Appendix A.1-A.3).  Where its zero-copy paging
   and cryptographic-memory sections differ from the v3.0 documents, the v3.0 documents win.
 - SPEC: `docs/9p2000-aead-improvements-spec.md`, the approved 2026-12-23 `9P2000.aead` resilience
   improvements specification.
