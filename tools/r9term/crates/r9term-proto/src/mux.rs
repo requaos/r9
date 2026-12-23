@@ -57,6 +57,8 @@ pub const EXT_KNOWN: u16 =
 pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
 /// The mandatory zone: an unknown bit here fails closed.
 pub const EXT_MANDATORY_MASK: u16 = 0x00FF;
+/// The advisory zone: unknown bits here are structurally validated and skipped.
+pub const EXT_ADVISORY_MASK: u16 = 0xFF00;
 /// One data page.
 const PAGE_LEN: usize = 4096;
 /// One data page is this many ChaCha20 64-byte blocks.
@@ -161,6 +163,8 @@ pub struct Extensions<'a> {
     /// The binary-open marker.
     pub obinary: bool,
     pub bulk: Option<Layout>,
+    /// The unknown advisory-zone bits whose records were skipped.
+    pub skipped_advisory_mask: u16,
 }
 
 impl Extensions<'_> {
@@ -182,7 +186,7 @@ impl Extensions<'_> {
         if self.bulk.is_some() {
             mask |= EXT_BULK_LAYOUT;
         }
-        mask
+        mask | self.skipped_advisory_mask
     }
 
     /// The fixed 40-byte `EXT_CAP_TOKEN` record.
@@ -359,7 +363,7 @@ fn parse_extensions(mask: u16, area: &[u8]) -> Result<Extensions<'_>, MuxError> 
         let kind = area[pos];
         let reserved = area[pos + 1];
         let len = u16::from_le_bytes([area[pos + 2], area[pos + 3]]) as usize;
-        if kind >= 8 {
+        if kind >= 16 {
             return Err(MuxError::BadExtension);
         }
         let bit = 1u16 << kind;
@@ -409,6 +413,9 @@ fn parse_extensions(mask: u16, area: &[u8]) -> Result<Extensions<'_>, MuxError> 
                     Layout::parse(&area[value_start..value_end])
                         .map_err(|_| MuxError::BadExtension)?,
                 );
+            }
+            _ if bit & EXT_ADVISORY_MASK != 0 => {
+                extensions.skipped_advisory_mask |= bit;
             }
             _ => return Err(MuxError::UnsupportedExtension(kind)),
         }
@@ -1456,12 +1463,13 @@ mod tests {
     fn aead_userland_unknown_advisory_records_skip_cleanly() {
         let mask = EXT_STREAM_PRIO | (1 << 10);
         let mut area = Vec::new();
-        area.reserve(16);
         area.extend_from_slice(&[3, 0, 4, 0, 0x78, 0x56, 0x34, 0x12]);
         area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
         let exts = parse_extensions(mask, &area)
             .expect("an unknown advisory record is skipped after strict framing checks");
         assert_eq!(exts.stream_prio, Some(0x1234_5678));
+        assert_eq!(exts.skipped_advisory_mask, 1 << 10);
+        assert_eq!(exts.mask(), mask);
 
         let mut reserved = area.clone();
         reserved[9] = 1;
