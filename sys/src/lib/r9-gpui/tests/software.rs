@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use r9_draw::{Color, Display, RGBA32, Rectangle};
 use r9_gpui::{
-    AtlasKind, AtlasRect, AtlasTile, MonochromeSprite, Scene, ScenePresenter, ScenePrimitive,
-    SoftwareScenePresenter, SoftwareSurface,
+    AtlasKind, AtlasRect, AtlasTile, MonochromeSprite, R9Platform, Scene, ScenePresenter,
+    ScenePrimitive, SoftwareScenePresenter, SoftwareSurface, WindowOptions,
 };
-use support::MockDraw;
+use support::{MockDraw, MockWsys, test_display};
 
 #[derive(Default)]
 struct Fills(RefCell<Vec<(Rectangle, Color)>>);
@@ -84,4 +84,51 @@ fn software_surface_translates_scene_rects_to_the_window_screen_origin() {
     assert!(packet.len() >= 45, "one draw packet, got {}", packet.len());
     let at = |offset: usize| i32::from_le_bytes(packet[offset..offset + 4].try_into().unwrap());
     assert_eq!((at(13), at(17), at(21), at(25)), (10, 20, 15, 25));
+}
+
+struct Resizable {
+    rect: Rc<RefCell<Rectangle>>,
+    fills: RefCell<Vec<(Rectangle, Color)>>,
+}
+
+impl SoftwareSurface for Resizable {
+    fn fill_rect(&self, rect: Rectangle, color: Color) -> std::io::Result<()> {
+        self.fills.borrow_mut().push((rect, color));
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn reattach(&self) -> std::io::Result<Option<Rectangle>> {
+        Ok(Some(*self.rect.borrow()))
+    }
+}
+
+#[test]
+fn reattach_refits_the_window_to_rios_republished_rect() {
+    let rect = Rc::new(RefCell::new(Rectangle::from_coords(100, 80, 900, 680)));
+    let surface: Rc<dyn SoftwareSurface> =
+        Rc::new(Resizable { rect: Rc::clone(&rect), fills: RefCell::new(Vec::new()) });
+    let platform = R9Platform::with_parts(
+        "test",
+        Rc::new(MockWsys::new()),
+        Rc::clone(&surface),
+        None,
+        test_display(800, 600, 1.0),
+    );
+    let window = platform.open_window(WindowOptions::new("inst", 800, 600)).expect("window");
+    let resize = r9_draw::input::MouseEvent {
+        xy: r9_draw::Point::new(100, 80),
+        buttons: 0,
+        msec: 1,
+        resized: true,
+    };
+    assert!(window.handle_mouse(resize).is_empty(), "a resize record is not a pointer sample");
+    assert_eq!(window.reattach().expect("reattach"), Some((800, 600)));
+    assert_eq!(window.bounds().size, r9_gpui::Size::new(r9_gpui::px(800.0), r9_gpui::px(600.0)));
+    *rect.borrow_mut() = Rectangle::from_coords(20, 30, 520, 430);
+    assert_eq!(window.reattach().expect("reattach"), Some((500, 400)));
+    assert_eq!(window.bounds().size, r9_gpui::Size::new(r9_gpui::px(500.0), r9_gpui::px(400.0)));
 }

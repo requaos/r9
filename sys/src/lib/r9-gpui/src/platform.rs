@@ -12,7 +12,7 @@ use r9_draw::{Display, Rectangle};
 use crate::display::R9Display;
 use crate::geometry::Size;
 use crate::presenter::GpuWindowFactory;
-use crate::software::SoftwareSurface;
+use crate::software::{SharedDisplay, SoftwareSurface};
 use crate::window::R9Window;
 use crate::wsys::{FsWsysBackend, WindowRequest, WsysBackend};
 
@@ -105,7 +105,7 @@ impl R9Platform {
     pub fn connect(label: &str, gpu_factory: Option<Rc<dyn GpuWindowFactory>>) -> io::Result<Self> {
         let display = Display::connect()?;
         let screen = display.screen_rect();
-        let surface: Rc<dyn SoftwareSurface> = Rc::new(display);
+        let surface: Rc<dyn SoftwareSurface> = Rc::new(SharedDisplay::new(display));
         let backend: Rc<dyn WsysBackend> = Rc::new(FsWsysBackend::new());
         let primary = R9Display::from_rect(0, screen);
         Ok(Self::with_parts(label, backend, surface, gpu_factory, primary))

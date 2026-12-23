@@ -12,6 +12,13 @@ use crate::scene::{MonochromeSprite, Scene, ScenePrimitive};
 pub trait SoftwareSurface {
     fn fill_rect(&self, rect: Rectangle, color: Color) -> io::Result<()>;
     fn flush(&self) -> io::Result<()>;
+
+    /// Re-attach after `rio` reallocated the window image (resize or move);
+    /// returns the new window content rect when the surface is a draw
+    /// connection.  Injected surfaces keep their geometry (`None`).
+    fn reattach(&self) -> io::Result<Option<Rectangle>> {
+        Ok(None)
+    }
 }
 
 impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
@@ -32,6 +39,32 @@ impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
 
     fn flush(&self) -> io::Result<()> {
         Display::flush(self)
+    }
+}
+
+/// A shared `Display` the window can re-attach on a `rio` resize or move.
+/// The presenter holds it as `Rc<dyn SoftwareSurface>`; the interior
+/// `RefCell` lets `reattach_winname` take the mutable `Display` it needs.
+pub struct SharedDisplay<T: DrawTransport + 'static>(std::cell::RefCell<Display<T>>);
+
+impl<T: DrawTransport + 'static> SharedDisplay<T> {
+    pub fn new(display: Display<T>) -> Self {
+        Self(std::cell::RefCell::new(display))
+    }
+}
+
+impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
+    fn fill_rect(&self, rect: Rectangle, color: Color) -> io::Result<()> {
+        SoftwareSurface::fill_rect(&*self.0.borrow(), rect, color)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        SoftwareSurface::flush(&*self.0.borrow())
+    }
+
+    fn reattach(&self) -> io::Result<Option<Rectangle>> {
+        let mut display = self.0.borrow_mut();
+        Ok(Some(display.reattach_winname()?))
     }
 }
 

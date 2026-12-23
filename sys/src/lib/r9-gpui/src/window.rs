@@ -10,7 +10,7 @@ use r9_draw::scroll::{DEV_SCROLL, ScrollLines, read_scroll};
 
 use crate::display::R9Display;
 use crate::event::{EventLoop, PlatformEvent};
-use crate::geometry::{Bounds, Pixels, Point, Size};
+use crate::geometry::{Bounds, Pixels, Point, Size, px};
 use crate::presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};
 use crate::scene::Scene;
 use crate::software::{SoftwareScenePresenter, SoftwareSurface};
@@ -172,12 +172,37 @@ impl R9Window {
     }
 
     pub fn handle_mouse(&self, packet: r9_draw::input::MouseEvent) -> Vec<PlatformEvent> {
+        // A `'r'` record is rio's window resize/move notice, not a pointer
+        // sample; the caller reattaches through `reattach`.
+        if packet.resized {
+            return Vec::new();
+        }
         let mut input = self.input.borrow_mut();
         if packet.buttons & 0x18 != 0 {
             let lines = read_scroll(&*self.scroll_file.borrow()).ok().flatten();
             input.set_scroll_lines(lines.unwrap_or(ScrollLines::STANDALONE));
         }
         input.push_mouse(packet)
+    }
+
+    /// Re-attach to rio's republished window image after a resize or move and
+    /// return the new window-local size in logical pixels.
+    pub fn reattach(&self) -> io::Result<Option<(i32, i32)>> {
+        let Some(rect) = self.surface.reattach()? else {
+            return Ok(None);
+        };
+        let scale = self.scale_factor.max(0.25);
+        let width = (rect.dx() as f32 / scale).round().max(1.0);
+        let height = (rect.dy() as f32 / scale).round().max(1.0);
+        let bounds = Bounds::new(Point::new(px(0.0), px(0.0)), Size::new(px(width), px(height)));
+        self.bounds.replace(bounds);
+        self.display.borrow_mut().set_bounds(bounds);
+        let device = self.display.borrow().device_size();
+        self.presenter.borrow_mut().resize(device.width, device.height).map_err(presenter_to_io)?;
+        self.input
+            .borrow_mut()
+            .set_window_rect(Rectangle::from_coords(0, 0, rect.dx(), rect.dy()), scale);
+        Ok(Some((width.round() as i32, height.round() as i32)))
     }
 
     /// Client viewport height in text rows, for `page` wheel steps.

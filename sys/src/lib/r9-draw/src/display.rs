@@ -446,6 +446,19 @@ impl<T: DrawTransport + 'static> Display<T> {
         inner.queue(&packet)?;
         inner.flush_pending()
     }
+
+    /// Re-attach to `/dev/winname` after a `rio` window resize or move
+    /// (`'r'` mouse record): rio reallocates the named image and republishes
+    /// it under the same name.
+    pub fn reattach_winname(&mut self) -> io::Result<Rectangle> {
+        let raw = std::fs::read_to_string("/dev/winname")?;
+        let winname = raw.trim();
+        if winname.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty /dev/winname"));
+        }
+        let current = self.screen.rect;
+        self.attach_named(winname, move || Some(parse_window_file().unwrap_or(current)))
+    }
 }
 
 impl Display<FsDrawTransport> {
@@ -469,17 +482,6 @@ impl Display<FsDrawTransport> {
         let mut display = Self::from_ctl(transport, ctl);
         display.set_draw_files(files);
         Ok(display)
-    }
-
-    /// Re-attach to `/dev/winname` after a `rio` window resize (`'r'` mouse record).
-    pub fn reattach_winname(&mut self) -> io::Result<Rectangle> {
-        let raw = std::fs::read_to_string("/dev/winname")?;
-        let winname = raw.trim();
-        if winname.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty /dev/winname"));
-        }
-        let current = self.screen.rect;
-        self.attach_named(winname, move || Some(parse_window_file().unwrap_or(current)))
     }
 
     /// Compatibility spelling for graphical clients.
