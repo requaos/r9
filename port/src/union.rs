@@ -19,7 +19,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use ds::roaring::RoaringBitmap;
 use ds::tpht::flattened::FlattenedTphtShard;
@@ -28,6 +28,7 @@ use ds::tpht::NoProbe;
 
 use crate::dat::Qid;
 use crate::mcslock::{Lock, LockNode};
+use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::smp::LockRank;
 
 /// The pinned 32-byte route entry.
@@ -37,6 +38,48 @@ pub const MNT_MESH_SOFT: u32 = 0x0020;
 
 const ROUTE_SOFT: u8 = 0x01;
 const ROUTE_DYNAMIC: u8 = 0x02;
+
+/// Deterministic placeholder local node identity for union RAS events.
+pub const UNION_RAS_SOURCE_NODE_ID: [u8; 16] = *b"r9.union.node\0\0\0";
+static UNION_RAS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The stable affected resource id of a union layer (its name hash).
+pub fn layer_ras_id(name: &[u8]) -> u32 {
+    entry_hash(0, name)
+}
+
+/// Pure union-degradation transition tracker (deterministic for tests).
+pub struct UnionRasTracker {
+    source_node_id: [u8; 16],
+    next_seq: u64,
+}
+
+impl UnionRasTracker {
+    /// Build a tracker starting at `next_seq`.
+    pub const fn new(source_node_id: [u8; 16], next_seq: u64) -> UnionRasTracker {
+        UnionRasTracker { source_node_id, next_seq }
+    }
+
+    /// Record a degradation transition; repeats emit nothing.
+    pub fn note_degraded(&mut self, affected_id: u32, transitioned: bool) -> Option<RasEvent> {
+        if !transitioned {
+            return None;
+        }
+        let event = RasEvent {
+            event_kind: RasEventKind::LinkDegraded,
+            severity: RasSeverity::Warning,
+            affected_id,
+            source_node_id: self.source_node_id,
+            event_seq: self.next_seq,
+            timestamp_ns: 0,
+            eta_ns: u64::MAX,
+            pid: u32::MAX,
+            proc_gen: 0,
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        Some(event)
+    }
+}
 
 /// The salted entry hash `(parent_qid_lo as u32) ^ name_hash`.
 pub fn entry_hash(parent_qid: u64, name: &[u8]) -> u32 {
@@ -186,9 +229,17 @@ impl UnionLayer {
         self.degraded.load(Ordering::Acquire)
     }
 
-    /// Mark the peer degraded (a probe exceeded its budget).
+    /// Mark the peer degraded (a probe exceeded its budget), publishing one
+    /// `LinkDegraded` RAS event on the healthy-to-degraded transition only.
     pub fn mark_degraded(&self) {
-        self.degraded.store(true, Ordering::Release);
+        if self.degraded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let seq = UNION_RAS_SEQ.fetch_add(1, Ordering::AcqRel);
+        let mut tracker = UnionRasTracker::new(UNION_RAS_SOURCE_NODE_ID, seq);
+        if let Some(event) = tracker.note_degraded(layer_ras_id(&self.name), true) {
+            let _ = crate::ras::publish_local_event(event);
+        }
     }
 
     /// Keepalive recovery: probe the layer again.

@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::chan::EXT_OBINARY;
+use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
 use crate::mcslock::{Lock, LockNode};
 use crate::migration_wire::{
@@ -931,6 +932,89 @@ pub struct NativeV3dStats {
     pub recover_failed: u32,
 }
 
+/// Deterministic placeholder local node identity for GPU RAS events.
+pub const GPU_RAS_SOURCE_NODE_ID: [u8; 16] = *b"r9.dev.gpu.node\0";
+/// First recoverable GPU fault count that raises a warning event.
+pub const GPU_RAS_WARN_FAULT_COUNT: u32 = 1;
+/// Recoverable GPU fault count that raises a critical event.
+pub const GPU_RAS_CRITICAL_FAULT_COUNT: u32 = 8;
+
+/// Sticky/counter-threshold monitor for native V3D fault counters.
+///
+/// Spec §6.1 has no dedicated GPU kind; recoverable GPU fault counters map
+/// to `CorrectableMemory` (kind 2), with `recover_failed` and the critical
+/// fault threshold raised to `Critical`.  Repeated polls at the same level
+/// emit nothing; a counter reset re-arms the thresholds.
+pub struct GpuFaultRas {
+    source_node_id: [u8; 16],
+    affected_id: u32,
+    warn_threshold: u32,
+    critical_threshold: u32,
+    next_seq: u64,
+    last_faults: u32,
+    last_recover_failed: u32,
+    level: u8,
+}
+
+impl GpuFaultRas {
+    /// Build a monitor for `affected_id` with explicit thresholds.
+    pub const fn new(
+        source_node_id: [u8; 16],
+        affected_id: u32,
+        warn_threshold: u32,
+        critical_threshold: u32,
+    ) -> GpuFaultRas {
+        let critical_threshold =
+            if critical_threshold < warn_threshold { warn_threshold } else { critical_threshold };
+        GpuFaultRas {
+            source_node_id,
+            affected_id,
+            warn_threshold,
+            critical_threshold,
+            next_seq: 1,
+            last_faults: 0,
+            last_recover_failed: 0,
+            level: 0,
+        }
+    }
+
+    /// Observe one stats snapshot; returns a new event only when the
+    /// severity level rises above the previously reported level.
+    pub fn observe(&mut self, stats: &NativeV3dStats) -> Option<RasEvent> {
+        if stats.faults < self.last_faults
+            || stats.recover_failed < self.last_recover_failed
+        {
+            self.level = 0;
+        }
+        self.last_faults = stats.faults;
+        self.last_recover_failed = stats.recover_failed;
+        let desired = if stats.recover_failed > 0 || stats.faults >= self.critical_threshold {
+            2
+        } else if stats.faults >= self.warn_threshold {
+            1
+        } else {
+            0
+        };
+        if desired <= self.level {
+            return None;
+        }
+        self.level = desired;
+        let event = RasEvent {
+            event_kind: RasEventKind::CorrectableMemory,
+            severity: if desired >= 2 { RasSeverity::Critical } else { RasSeverity::Warning },
+            affected_id: self.affected_id,
+            source_node_id: self.source_node_id,
+            event_seq: self.next_seq,
+            timestamp_ns: 0,
+            eta_ns: u64::MAX,
+            pid: u32::MAX,
+            proc_gen: 0,
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        Some(event)
+    }
+}
+
 /// The arch-provided native V3D device behind `#G/v3d`.
 pub trait NativeV3dBackend {
     fn info(&mut self) -> Result<NativeV3dInfo>;
@@ -970,6 +1054,7 @@ struct NativeLive {
     replies: VecDeque<Vec<u8>>,
     last_fence: u64,
     completed_fence: u64,
+    ras_faults: GpuFaultRas,
 }
 
 const NATIVE_BACKEND_BUSY: &str = "devgpu: native V3D device busy waiting for a fence";
@@ -988,6 +1073,12 @@ pub fn publish_native_v3d(backend: alloc::boxed::Box<dyn NativeV3dBackend>) -> R
         replies: VecDeque::new(),
         last_fence: 0,
         completed_fence: 0,
+        ras_faults: GpuFaultRas::new(
+            GPU_RAS_SOURCE_NODE_ID,
+            NODE_V3D_STATS as u32,
+            GPU_RAS_WARN_FAULT_COUNT,
+            GPU_RAS_CRITICAL_FAULT_COUNT,
+        ),
     });
     Ok(())
 }
@@ -1323,6 +1414,9 @@ fn native_read(live: &mut NativeLive, node: u8, buf: &mut [u8]) -> Result<Vec<u8
         }
         NODE_V3D_STATS => {
             let st = backend.stats();
+            if let Some(event) = live.ras_faults.observe(&st) {
+                let _ = crate::ras::publish_local_event(event);
+            }
             Ok(alloc::format!(
                 "attempted {} completed {} failed {} busy_ns {} bin_ns {} render_ns {} resets {} overflows {} faults {} timeouts {} recoveries {} recover_failed {}\n",
                 st.attempted,

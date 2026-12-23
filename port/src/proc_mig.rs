@@ -35,6 +35,7 @@ use ds::roaring::ARRAY_MAX;
 use crate::Result;
 use crate::mcslock::{Lock, LockNode};
 use crate::principal::Principal;
+use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::migration_wire::{
     PSNAP_WIRE_V3,
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
@@ -1045,6 +1046,137 @@ pub fn hooks() -> Option<&'static dyn ProcMigHooks> {
 /// Whether an arch backend registered migration support.
 pub fn is_supported() -> bool {
     hooks().is_some()
+}
+
+// ---------------------------------------------------------------------------
+// RAS task-migration producer (spec §6.1 kind 4)
+// ---------------------------------------------------------------------------
+
+/// Deterministic placeholder local node identity for migration RAS events.
+pub const PROC_MIG_RAS_SOURCE_NODE_ID: [u8; 16] = *b"r9.proc.mig.node";
+
+/// One task-migration lifecycle phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationRasPhase {
+    Begin,
+    Commit,
+    Abort,
+}
+
+impl MigrationRasPhase {
+    const fn severity(self) -> RasSeverity {
+        match self {
+            MigrationRasPhase::Begin | MigrationRasPhase::Commit => RasSeverity::Info,
+            MigrationRasPhase::Abort => RasSeverity::Warning,
+        }
+    }
+}
+
+/// Pure task-migration lifecycle tracker (kind 4).
+///
+/// `begin` opens one `(pid, proc_gen)` migration; `commit` and `abort`
+/// emit only for an open migration and retire it.  The event's `pid` and
+/// `proc_gen` identify the process; `affected_id` repeats the pid as the
+/// affected resource.  Begin/commit are informational, abort is a warning.
+pub struct MigrationRas {
+    source_node_id: [u8; 16],
+    next_seq: u64,
+    active: Vec<(u32, u64)>,
+}
+
+impl MigrationRas {
+    /// Build a tracker starting at sequence 1.
+    pub const fn new(source_node_id: [u8; 16]) -> MigrationRas {
+        MigrationRas { source_node_id, next_seq: 1, active: Vec::new() }
+    }
+
+    fn event(&mut self, phase: MigrationRasPhase, pid: u32, proc_gen: u64) -> RasEvent {
+        let event = RasEvent {
+            event_kind: RasEventKind::TaskMigration,
+            severity: phase.severity(),
+            affected_id: pid,
+            source_node_id: self.source_node_id,
+            event_seq: self.next_seq,
+            timestamp_ns: 0,
+            eta_ns: u64::MAX,
+            pid,
+            proc_gen,
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        event
+    }
+
+    /// Begin a migration for `(pid, proc_gen)`; duplicate begins emit nothing.
+    pub fn begin(&mut self, pid: u32, proc_gen: u64) -> Option<RasEvent> {
+        if pid == u32::MAX || self.active.contains(&(pid, proc_gen)) {
+            return None;
+        }
+        self.active.push((pid, proc_gen));
+        Some(self.event(MigrationRasPhase::Begin, pid, proc_gen))
+    }
+
+    fn retire(&mut self, pid: u32, proc_gen: u64) -> bool {
+        let Some(pos) = self.active.iter().position(|&entry| entry == (pid, proc_gen)) else {
+            return false;
+        };
+        self.active.remove(pos);
+        true
+    }
+
+    /// Commit an open migration; emits only once it was begun.
+    pub fn commit(&mut self, pid: u32, proc_gen: u64) -> Option<RasEvent> {
+        if !self.retire(pid, proc_gen) {
+            return None;
+        }
+        Some(self.event(MigrationRasPhase::Commit, pid, proc_gen))
+    }
+
+    /// Abort an open migration; emits a warning only once it was begun.
+    pub fn abort(&mut self, pid: u32, proc_gen: u64) -> Option<RasEvent> {
+        if !self.retire(pid, proc_gen) {
+            return None;
+        }
+        Some(self.event(MigrationRasPhase::Abort, pid, proc_gen))
+    }
+}
+
+static MIGRATION_RAS: Lock<MigrationRas> =
+    Lock::new("proc-mig-ras", MigrationRas::new(PROC_MIG_RAS_SOURCE_NODE_ID));
+
+fn publish_migration_event(event: Option<RasEvent>) -> Option<RasEvent> {
+    if let Some(event) = event {
+        let _ = crate::ras::publish_local_event(event);
+        Some(event)
+    } else {
+        None
+    }
+}
+
+/// Producer hook: migration began for `(pid, proc_gen)`.
+pub fn migration_ras_begin(pid: u32, proc_gen: u64) -> Option<RasEvent> {
+    let event = {
+        let node = LockNode::new();
+        MIGRATION_RAS.lock(&node).begin(pid, proc_gen)
+    };
+    publish_migration_event(event)
+}
+
+/// Producer hook: migration committed for `(pid, proc_gen)`.
+pub fn migration_ras_commit(pid: u32, proc_gen: u64) -> Option<RasEvent> {
+    let event = {
+        let node = LockNode::new();
+        MIGRATION_RAS.lock(&node).commit(pid, proc_gen)
+    };
+    publish_migration_event(event)
+}
+
+/// Producer hook: migration aborted for `(pid, proc_gen)`.
+pub fn migration_ras_abort(pid: u32, proc_gen: u64) -> Option<RasEvent> {
+    let event = {
+        let node = LockNode::new();
+        MIGRATION_RAS.lock(&node).abort(pid, proc_gen)
+    };
+    publish_migration_event(event)
 }
 
 // ---------------------------------------------------------------------------

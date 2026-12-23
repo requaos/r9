@@ -38,6 +38,7 @@ use crate::ring::{MappedRing, RingError, RingIo};
 use crate::mcslock::{Lock, LockNode};
 use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
+use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::Result;
 
 mod certified;
@@ -464,13 +465,67 @@ static HEALTHY: Lock<RoaringBitmap> = Lock::new("mesh-healthy", RoaringBitmap::n
 static HEALTHY_GEN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// Deterministic placeholder local node identity for mesh RAS events.
+/// A deployment that binds an authenticated local node identity replaces
+/// this via the pure tracker; no local identity API exists in this layer.
+pub const MESH_RAS_SOURCE_NODE_ID: [u8; 16] = *b"r9.mesh.node\0\0\0\0";
+
+/// Pure link-degradation transition tracker (deterministic for tests).
+pub struct LinkRasTracker {
+    source_node_id: [u8; 16],
+    next_seq: u64,
+}
+
+impl LinkRasTracker {
+    /// Build a tracker starting at sequence 1.
+    pub const fn new(source_node_id: [u8; 16]) -> LinkRasTracker {
+        LinkRasTracker { source_node_id, next_seq: 1 }
+    }
+
+    /// Record one health transition: only a changed down transition emits a
+    /// `LinkDegraded` warning; healthy states and repeats emit nothing.
+    pub fn note_transition(&mut self, replica: u32, up: bool, changed: bool) -> Option<RasEvent> {
+        if !changed || up {
+            return None;
+        }
+        let event = RasEvent {
+            event_kind: RasEventKind::LinkDegraded,
+            severity: RasSeverity::Warning,
+            affected_id: replica,
+            source_node_id: self.source_node_id,
+            event_seq: self.next_seq,
+            timestamp_ns: 0,
+            eta_ns: u64::MAX,
+            pid: u32::MAX,
+            proc_gen: 0,
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        Some(event)
+    }
+}
+
+static MESH_RAS: Lock<LinkRasTracker> =
+    Lock::new("mesh-ras", LinkRasTracker::new(MESH_RAS_SOURCE_NODE_ID));
+
 /// Mark a replica up or down; `true` when the state changed.
 pub fn mark_health(replica: u32, up: bool) -> bool {
-    let node = LockNode::new();
-    let mut healthy = HEALTHY.lock(&node);
-    let changed = if up { healthy.insert(replica) } else { healthy.remove(replica) };
-    if changed {
-        HEALTHY_GEN.fetch_add(1, Ordering::AcqRel);
+    let changed = {
+        let node = LockNode::new();
+        let mut healthy = HEALTHY.lock(&node);
+        let changed = if up { healthy.insert(replica) } else { healthy.remove(replica) };
+        if changed {
+            HEALTHY_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    };
+    if changed && !up {
+        let event = {
+            let node = LockNode::new();
+            MESH_RAS.lock(&node).note_transition(replica, up, changed)
+        };
+        if let Some(event) = event {
+            let _ = crate::ras::publish_local_event(event);
+        }
     }
     changed
 }

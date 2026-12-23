@@ -5,6 +5,7 @@
 //! hysteretic fan curve.
 
 use port::Result;
+use port::ras::{RasEvent, RasEventKind, RasSeverity};
 
 pub const RK3588_TSADC_BASE: usize = 0xFEC0_0000;
 pub const RK3588_PWM2_BASE: usize = 0xFD8B_0020;
@@ -411,6 +412,99 @@ impl<M: Mmio32> RkPwm<M> {
 }
 
 // ---------------------------------------------------------------------------
+// Thermal alarm RAS producer (spec §6.1 kind 3)
+// ---------------------------------------------------------------------------
+
+/// Deterministic placeholder local node identity for thermal RAS events.
+pub const THERMAL_RAS_SOURCE_NODE_ID: [u8; 16] = *b"rk3588.tsadc\0\0\0\0";
+
+/// Threshold-crossing monitor for one thermal zone/channel.
+///
+/// Upward crossings emit `ThermalPower` (warning at `warning_mc`, critical at
+/// `critical_mc`); steady or repeated readings at the same level emit nothing.
+/// Recovery uses the supplied hysteresis before a later crossing re-arms.
+pub struct ThermalAlarmMonitor {
+    source_node_id: [u8; 16],
+    affected_id: u32,
+    warning_mc: i32,
+    critical_mc: i32,
+    hysteresis_mc: i32,
+    next_seq: u64,
+    level: u8,
+}
+
+impl ThermalAlarmMonitor {
+    /// Build a monitor for `affected_id` (a channel index or thermal zone).
+    pub const fn new(
+        source_node_id: [u8; 16],
+        affected_id: u32,
+        warning_mc: i32,
+        critical_mc: i32,
+        hysteresis_mc: i32,
+    ) -> ThermalAlarmMonitor {
+        let critical_mc = if critical_mc < warning_mc { warning_mc } else { critical_mc };
+        let hysteresis_mc = if hysteresis_mc < 0 { 0 } else { hysteresis_mc };
+        ThermalAlarmMonitor {
+            source_node_id,
+            affected_id,
+            warning_mc,
+            critical_mc,
+            hysteresis_mc,
+            next_seq: 1,
+            level: 0,
+        }
+    }
+
+    /// The affected resource id.
+    pub const fn affected_id(&self) -> u32 {
+        self.affected_id
+    }
+
+    /// Set the affected resource id (for example a TSADC channel index).
+    pub fn set_affected_id(&mut self, affected_id: u32) {
+        self.affected_id = affected_id;
+    }
+
+    /// Feed one temperature sample in millidegrees Celsius.
+    pub fn observe(&mut self, temp_mc: i32) -> Option<RasEvent> {
+        let level = if temp_mc >= self.critical_mc {
+            2
+        } else if temp_mc >= self.warning_mc {
+            1
+        } else {
+            0
+        };
+        if level > self.level {
+            self.level = level;
+            let event = RasEvent {
+                event_kind: RasEventKind::ThermalPower,
+                severity: if level >= 2 { RasSeverity::Critical } else { RasSeverity::Warning },
+                affected_id: self.affected_id,
+                source_node_id: self.source_node_id,
+                event_seq: self.next_seq,
+                timestamp_ns: 0,
+                eta_ns: u64::MAX,
+                pid: u32::MAX,
+                proc_gen: 0,
+            };
+            self.next_seq = self.next_seq.saturating_add(1);
+            return Some(event);
+        }
+        if self.level == 2
+            && temp_mc <= self.critical_mc.saturating_sub(self.hysteresis_mc)
+        {
+            self.level = if temp_mc >= self.warning_mc { 1 } else { 0 };
+        }
+        if self.level == 1
+            && temp_mc <= self.warning_mc.saturating_sub(self.hysteresis_mc)
+        {
+            self.level = 0;
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Hysteretic fan curve
 // ---------------------------------------------------------------------------
 
@@ -564,12 +658,34 @@ pub struct PwmFan<M: Mmio32> {
     pwm: RkPwm<M>,
     fan: HysteresisFan,
     config: PwmFanConfig,
+    alarm: ThermalAlarmMonitor,
 }
 
 impl<M: Mmio32> PwmFan<M> {
     pub fn new(mmio: M, fan: HysteresisFan, config: PwmFanConfig) -> Result<Self> {
         pwm_period_duty_ticks(config.clk_hz, config.period_ns, 0)?;
-        Ok(Self { pwm: RkPwm::with_version(mmio, config.version), fan, config })
+        let curve = fan.curve();
+        let points = curve.points();
+        let warning_mc = if points.len() > 1 { points[1].temp_mc } else { points[0].temp_mc };
+        let critical_mc = points[points.len() - 1].temp_mc;
+        let alarm = ThermalAlarmMonitor::new(
+            THERMAL_RAS_SOURCE_NODE_ID,
+            0,
+            warning_mc,
+            critical_mc,
+            curve.hysteresis_mc() as i32,
+        );
+        Ok(Self { pwm: RkPwm::with_version(mmio, config.version), fan, config, alarm })
+    }
+
+    /// The thermal alarm monitor fed by `update`.
+    pub fn alarm(&self) -> &ThermalAlarmMonitor {
+        &self.alarm
+    }
+
+    /// Bind the alarm events to a TSADC channel index.
+    pub fn set_ras_channel(&mut self, channel: ThermalChannel) {
+        self.alarm.set_affected_id(channel.index() as u32);
     }
 
     pub fn config(&self) -> PwmFanConfig {
@@ -591,7 +707,11 @@ impl<M: Mmio32> PwmFan<M> {
 
     pub fn update(&mut self, temp_mc: i32) -> Result<u16> {
         let duty_permille = self.fan.update(temp_mc);
+        let alarm = self.alarm.observe(temp_mc);
         self.apply_duty(duty_permille)?;
+        if let Some(event) = alarm {
+            let _ = port::ras::publish_local_event(event);
+        }
         Ok(duty_permille)
     }
 
@@ -601,5 +721,109 @@ impl<M: Mmio32> PwmFan<M> {
 
     pub fn disable(&self) {
         self.pwm.disable();
+    }
+}
+
+
+#[cfg(test)]
+mod ras_tests {
+    use super::*;
+
+    fn event_fields(event: &RasEvent) -> (u16, u8, u32, u64, u32, u64, u64) {
+        (
+            event.event_kind as u16,
+            event.severity as u8,
+            event.affected_id,
+            event.event_seq,
+            event.pid,
+            event.proc_gen,
+            event.eta_ns,
+        )
+    }
+
+    #[test]
+    fn thermal_alarm_threshold_crossings_emit_once_and_rearm_after_hysteresis() {
+        let source = [0x44; 16];
+        let mut monitor = ThermalAlarmMonitor::new(source, ThermalChannel::Gpu.index() as u32, 60_000, 80_000, 5_000);
+        assert_eq!(monitor.affected_id(), ThermalChannel::Gpu.index() as u32);
+        assert!(monitor.observe(25_000).is_none());
+        assert!(monitor.observe(59_999).is_none());
+
+        let warn = monitor.observe(60_000).expect("warning crossing");
+        assert_eq!(warn.event_kind, RasEventKind::ThermalPower);
+        assert_eq!(warn.severity, RasSeverity::Warning);
+        assert_eq!(warn.source_node_id, source);
+        assert_eq!(
+            event_fields(&warn),
+            (3, 1, ThermalChannel::Gpu.index() as u32, 1, u32::MAX, 0, u64::MAX)
+        );
+        assert_eq!(warn.timestamp_ns, 0);
+        assert!(monitor.observe(65_000).is_none(), "repeat warning emits nothing");
+        assert!(monitor.observe(79_999).is_none());
+
+        let critical = monitor.observe(80_000).expect("critical crossing");
+        assert_eq!(critical.severity, RasSeverity::Critical);
+        assert_eq!(critical.event_seq, 2);
+        assert!(monitor.observe(90_000).is_none(), "repeat critical emits nothing");
+        assert!(monitor.observe(76_000).is_none(), "inside hysteresis band stays critical");
+        assert!(monitor.observe(64_000).is_none(), "recovery emits no event");
+        assert!(monitor.observe(55_000).is_none(), "drops below warning - hysteresis");
+        let warn_again = monitor.observe(60_000).expect("re-armed warning crossing");
+        assert_eq!(warn_again.severity, RasSeverity::Warning);
+        assert_eq!(warn_again.event_seq, 3);
+        assert!(monitor.observe(56_000).is_none(), "still inside warning hysteresis");
+        assert!(monitor.observe(54_000).is_none(), "drops below warning - hysteresis");
+        let rearmed = monitor.observe(60_000).expect("warning after full reset");
+        assert_eq!(rearmed.event_seq, 4);
+    }
+
+    #[test]
+    fn thermal_alarm_jump_to_critical_emits_one_critical_event() {
+        let mut monitor = ThermalAlarmMonitor::new([1; 16], 2, 60_000, 80_000, 5_000);
+        let event = monitor.observe(95_000).expect("critical crossing");
+        assert_eq!(event.severity, RasSeverity::Critical);
+        assert_eq!(event.event_seq, 1);
+        assert!(monitor.observe(95_000).is_none());
+        assert!(monitor.observe(85_000).is_none());
+        assert!(monitor.observe(70_000).is_none());
+        assert!(monitor.observe(60_000).is_none(), "critical recovery leaves warning hysteresis");
+    }
+
+    #[test]
+    fn thermal_alarm_ignores_healthy_and_respects_affected_override() {
+        let mut monitor = ThermalAlarmMonitor::new([2; 16], 0, 60_000, 80_000, 5_000);
+        monitor.set_affected_id(9);
+        assert!(monitor.observe(-40_000).is_none());
+        assert!(monitor.observe(10_000).is_none());
+        let event = monitor.observe(60_000).unwrap();
+        assert_eq!(event.affected_id, 9);
+    }
+
+    #[test]
+    fn pwm_fan_update_feeds_the_thermal_alarm_monitor() {
+        let mmio = RkTestMmio;
+        let curve = FanCurve::new(
+            &[
+                FanCurvePoint::new(0, 0),
+                FanCurvePoint::new(50_000, 300),
+                FanCurvePoint::new(70_000, 1000),
+            ],
+            5_000,
+        )
+        .unwrap();
+        let mut fan = PwmFan::new(mmio, HysteresisFan::new(curve), PwmFanConfig::new(100_000_000, 50_000)).unwrap();
+        let _ = fan.update(25_000).unwrap();
+        let _ = fan.update(55_000).unwrap();
+        let _ = fan.update(80_000).unwrap();
+        assert_eq!(fan.fan().index(), 2);
+    }
+
+    struct RkTestMmio;
+
+    impl Mmio32 for RkTestMmio {
+        fn read32(&self, _off: usize) -> u32 {
+            0
+        }
+        fn write32(&self, _off: usize, _val: u32) {}
     }
 }
