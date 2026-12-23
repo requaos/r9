@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use r9_draw::{Color, Display, RGBA32, Rectangle};
 use r9_gpui::{
-    AtlasKind, AtlasRect, AtlasTile, MonochromeSprite, R9Platform, Scene, ScenePresenter,
-    ScenePrimitive, SoftwareScenePresenter, SoftwareSurface, WindowOptions,
+    AtlasKind, AtlasRect, AtlasTile, MonochromeSprite, PlatformEvent, R9Platform, Scene,
+    ScenePresenter, ScenePrimitive, SoftwareScenePresenter, SoftwareSurface, WindowOptions,
 };
 use support::{MockDraw, MockWsys, test_display};
 
@@ -128,7 +128,34 @@ fn reattach_refits_the_window_to_rios_republished_rect() {
     assert!(window.handle_mouse(resize).is_empty(), "a resize record is not a pointer sample");
     assert_eq!(window.reattach().expect("reattach"), Some((800, 600)));
     assert_eq!(window.bounds().size, r9_gpui::Size::new(r9_gpui::px(800.0), r9_gpui::px(600.0)));
+    assert_eq!(window.bounds().origin, r9_gpui::Point::new(r9_gpui::px(100.0), r9_gpui::px(80.0)));
     *rect.borrow_mut() = Rectangle::from_coords(20, 30, 520, 430);
     assert_eq!(window.reattach().expect("reattach"), Some((500, 400)));
     assert_eq!(window.bounds().size, r9_gpui::Size::new(r9_gpui::px(500.0), r9_gpui::px(400.0)));
+    assert_eq!(window.bounds().origin, r9_gpui::Point::new(r9_gpui::px(20.0), r9_gpui::px(30.0)));
+}
+
+#[test]
+fn open_window_keeps_the_screen_origin_for_absolute_mouse_records() {
+    let surface: Rc<dyn SoftwareSurface> = Rc::new(Fills::default());
+    let primary = r9_gpui::R9Display::with_scale(0, Rectangle::from_coords(100, 80, 900, 680), 1.0);
+    let platform = R9Platform::with_parts("test", Rc::new(MockWsys::new()), surface, None, primary);
+    let window = platform.open_window(WindowOptions::new("inst", 300, 200)).expect("window");
+    assert_eq!(window.bounds().origin, r9_gpui::Point::new(r9_gpui::px(100.0), r9_gpui::px(80.0)));
+    assert_eq!(window.bounds().size, r9_gpui::Size::new(r9_gpui::px(300.0), r9_gpui::px(200.0)));
+    let click = r9_draw::input::MouseEvent {
+        xy: r9_draw::Point::new(140, 110),
+        buttons: 1,
+        msec: 2,
+        resized: false,
+    };
+    let events = window.handle_mouse(click);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            PlatformEvent::MouseDown(down)
+                if down.position == r9_gpui::Point::new(r9_gpui::px(40.0), r9_gpui::px(30.0))
+        )),
+        "click at screen (140,110) is window-local (40,30): {events:?}"
+    );
 }

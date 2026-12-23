@@ -146,11 +146,18 @@ impl R9Platform {
         let scale = options.scale_factor.unwrap_or_else(|| self.primary_display.scale_factor());
         let width = options.width.max(1);
         let height = options.height.max(1);
+        // The primary display's origin is the window's content origin in
+        // screen coordinates (rio's /dev/mouse records are screen-absolute).
+        let origin = self.primary_display.bounds().origin;
+        let origin_x = (origin.x.0 * scale).round() as i32;
+        let origin_y = (origin.y.0 * scale).round() as i32;
+        let min_x = options.min_x + origin_x;
+        let min_y = options.min_y + origin_y;
         let rect = Rectangle::from_coords(
-            options.min_x,
-            options.min_y,
-            options.min_x + (width as f32 * scale).round() as i32,
-            options.min_y + (height as f32 * scale).round() as i32,
+            min_x,
+            min_y,
+            min_x + (width as f32 * scale).round() as i32,
+            min_y + (height as f32 * scale).round() as i32,
         );
         let request = WindowRequest::new(options.title.clone(), rect);
         let handle = self.backend.create_window(&request)?;

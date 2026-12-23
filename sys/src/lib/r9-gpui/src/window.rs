@@ -63,8 +63,15 @@ impl R9Window {
         let bounds = display.bounds();
         let device = display.device_size();
         let mut input = EventLoop::new();
-        input.set_geometry(
-            Point::new(bounds.origin.x.0.round() as i32, bounds.origin.y.0.round() as i32),
+        let origin_x = (bounds.origin.x.0 * scale_factor).round() as i32;
+        let origin_y = (bounds.origin.y.0 * scale_factor).round() as i32;
+        input.set_window_rect(
+            Rectangle::from_coords(
+                origin_x,
+                origin_y,
+                origin_x + device.width as i32,
+                origin_y + device.height as i32,
+            ),
             scale_factor,
         );
 
@@ -185,6 +192,12 @@ impl R9Window {
         input.push_mouse(packet)
     }
 
+    /// Ask rio to present this window's frame: a no-argument `move` is a
+    /// geometry no-op whose wctl handler marks the frame dirty.
+    pub fn request_present(&self) {
+        let _ = self.backend.write_wctl(self.id, "move\n");
+    }
+
     /// Re-attach to rio's republished window image after a resize or move and
     /// return the new window-local size in logical pixels.
     pub fn reattach(&self) -> io::Result<Option<(i32, i32)>> {
@@ -194,14 +207,13 @@ impl R9Window {
         let scale = self.scale_factor.max(0.25);
         let width = (rect.dx() as f32 / scale).round().max(1.0);
         let height = (rect.dy() as f32 / scale).round().max(1.0);
-        let bounds = Bounds::new(Point::new(px(0.0), px(0.0)), Size::new(px(width), px(height)));
+        let origin = Point::new(px(rect.min.x as f32 / scale), px(rect.min.y as f32 / scale));
+        let bounds = Bounds::new(origin, Size::new(px(width), px(height)));
         self.bounds.replace(bounds);
         self.display.borrow_mut().set_bounds(bounds);
         let device = self.display.borrow().device_size();
         self.presenter.borrow_mut().resize(device.width, device.height).map_err(presenter_to_io)?;
-        self.input
-            .borrow_mut()
-            .set_window_rect(Rectangle::from_coords(0, 0, rect.dx(), rect.dy()), scale);
+        self.input.borrow_mut().set_window_rect(rect, scale);
         Ok(Some((width.round() as i32, height.round() as i32)))
     }
 

@@ -1,9 +1,10 @@
 //! The automatic `r9-draw` fallback used when `#G` is absent or refuses.
 
+use std::cell::RefCell;
 use std::io;
 
 use r9_draw::display::DrawTransport;
-use r9_draw::{Color, Display, Rectangle};
+use r9_draw::{Color, Display, Image, Point, RGBA32, Rectangle};
 
 use crate::presenter::{PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter};
 use crate::scene::{MonochromeSprite, Scene, ScenePrimitive};
@@ -45,26 +46,57 @@ impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
 /// A shared `Display` the window can re-attach on a `rio` resize or move.
 /// The presenter holds it as `Rc<dyn SoftwareSurface>`; the interior
 /// `RefCell` lets `reattach_winname` take the mutable `Display` it needs.
-pub struct SharedDisplay<T: DrawTransport + 'static>(std::cell::RefCell<Display<T>>);
+/// Primitives render into an offscreen image the size of the window content
+/// and each frame is blitted to the window image once, so rio never presents
+/// a half-drawn frame (the white flash between redraws).
+pub struct SharedDisplay<T: DrawTransport + 'static> {
+    display: RefCell<Display<T>>,
+    buffer: RefCell<Option<(Rectangle, Image)>>,
+}
 
 impl<T: DrawTransport + 'static> SharedDisplay<T> {
     pub fn new(display: Display<T>) -> Self {
-        Self(std::cell::RefCell::new(display))
+        Self { display: RefCell::new(display), buffer: RefCell::new(None) }
     }
 }
 
 impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
     fn fill_rect(&self, rect: Rectangle, color: Color) -> io::Result<()> {
-        SoftwareSurface::fill_rect(&*self.0.borrow(), rect, color)
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let mut display = self.display.borrow_mut();
+        let screen = display.screen_rect();
+        let mut slot = self.buffer.borrow_mut();
+        if slot.as_ref().is_none_or(|(cached, _)| *cached != screen) {
+            *slot = None;
+            let w = screen.dx().max(1);
+            let h = screen.dy().max(1);
+            let img = display.alloc_image(
+                Rectangle::from_coords(0, 0, w, h),
+                RGBA32,
+                false,
+                Color::TRANSPARENT,
+            )?;
+            *slot = Some((screen, img));
+        }
+        let (_, img) = slot.as_mut().expect("buffer allocated above");
+        img.fill_rect(rect, color)
     }
 
     fn flush(&self) -> io::Result<()> {
-        SoftwareSurface::flush(&*self.0.borrow())
+        let display = self.display.borrow();
+        if let Some((screen, img)) = self.buffer.borrow().as_ref() {
+            display.draw_screen(*screen, img, None, Point::new(0, 0))?;
+        }
+        Display::flush(&*display)
     }
 
     fn reattach(&self) -> io::Result<Option<Rectangle>> {
-        let mut display = self.0.borrow_mut();
-        Ok(Some(display.reattach_winname()?))
+        let mut display = self.display.borrow_mut();
+        let rect = display.reattach_winname()?;
+        *self.buffer.borrow_mut() = None;
+        Ok(Some(rect))
     }
 }
 
