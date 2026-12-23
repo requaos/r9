@@ -1162,7 +1162,7 @@ PY
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ls
       test -f stage/cfg/r9/generations/gen-0000/svc/installer.namespace
       test -f stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
-      ${pkgs.gnugrep}/bin/grep -q '^startupWindow=command=inst ' \
+      ${pkgs.gnugrep}/bin/grep -q '^startupWindow=command=rc .* label=installer ' \
         stage/cfg/r9/generations/gen-0000/svc/desktop.cfg
       if ${pkgs.gnugrep}/bin/grep -Ev '^[[:space:]]*#' \
         stage/cfg/r9/generations/gen-0000/svc/installer.namespace \
