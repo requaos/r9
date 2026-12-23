@@ -14,7 +14,8 @@ use rio::desktop::{
 };
 use rio::effects::{px, shadow_extent_rounded};
 use rio::geometry::{
-    WindowGeometry, WindowHit, effective_radius, rounded_contains_pixel, rounded_row_span,
+    WindowGeometry, WindowHit, effective_radius, rect_inside_rounded, rounded_contains_pixel,
+    rounded_row_span,
 };
 use rio::theme::{bevel_highlight, bevel_shadow};
 use rio::wallpaper::FsAssets;
@@ -90,6 +91,8 @@ fn radius_clamping_and_inner_radius_derivation() {
         }
     }
     let outer = Rectangle::from_coords(0, 0, 200, 100);
+    assert!(rect_inside_rounded(outer, 20, Rectangle::from_coords(20, 20, 180, 80)));
+    assert!(!rect_inside_rounded(outer, 20, Rectangle::from_coords(0, 0, 10, 10)));
     let g = WindowGeometry::new(outer, 4, false).with_radius(20);
     assert_eq!(g.outer_radius(), 20);
     assert_eq!(g.inner_radius(), 16);

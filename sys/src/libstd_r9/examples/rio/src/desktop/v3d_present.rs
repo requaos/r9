@@ -26,7 +26,7 @@ use super::{
     style_color_px, subtract, window_cursor,
 };
 use crate::effects::shadow_extent_rounded;
-use crate::geometry::effective_radius;
+use crate::geometry::{effective_radius, rect_inside_rounded};
 use crate::shellfont::ShellFont;
 use crate::theme::{bevel_highlight, bevel_shadow, to_draw_color};
 use crate::window::WinId;
@@ -656,6 +656,8 @@ impl V3dDesktop {
         if let Some(rule) = geom.scroll_rule() {
             scene.push(ScenePrimitive::Quad(Quad::new(rule, to_draw_color(theme.scroll_rule))));
         }
+        let shape = geom.inner();
+        let shape_radius = geom.inner_radius();
         let layout = ConsoleLayout::new(geom.text(), desk.style.cell);
         let text = term.wrapped(&layout);
         let back = layout.clamp_scroll(text.len(), term.scrollback);
@@ -683,7 +685,18 @@ impl V3dDesktop {
                 term.transcript.styled_partial().is_plain()
             };
             if selected.is_none() && plain {
-                self.emit_shell_text(scene, clip, at.x, at.y, &row.text, px_to_color(base_fg), false, font);
+                self.emit_shell_text(
+                    scene,
+                    clip,
+                    at.x,
+                    at.y,
+                    &row.text,
+                    px_to_color(base_fg),
+                    false,
+                    font,
+                    shape,
+                    shape_radius,
+                );
                 continue;
             }
             let underline_y = at.y + (layout.glyph_height - 2).max(0);
@@ -721,16 +734,31 @@ impl V3dDesktop {
                     let paint_bg = is_selected || style.bg.is_some() || style.reverse;
                     if paint_bg {
                         let cell_rect = Rectangle::from_coords(x0, at.y, x1, at.y + layout.pitch);
-                        let mut q = Quad::new(cell_rect, px_to_color(bg));
-                        q.clip = clip;
-                        scene.push(ScenePrimitive::Quad(q));
+                        if rect_inside_rounded(shape, shape_radius, cell_rect) {
+                            let mut q = Quad::new(cell_rect, px_to_color(bg));
+                            q.clip = clip;
+                            scene.push(ScenePrimitive::Quad(q));
+                        }
                     }
-                    self.emit_shell_text(scene, clip, x0, at.y, piece, px_to_color(fg), style.bold, font);
+                    self.emit_shell_text(
+                        scene,
+                        clip,
+                        x0,
+                        at.y,
+                        piece,
+                        px_to_color(fg),
+                        style.bold,
+                        font,
+                        shape,
+                        shape_radius,
+                    );
                     if style.underline {
                         let ul = Rectangle::from_coords(x0, underline_y, x1, underline_y.saturating_add(1));
-                        let mut q = Quad::new(ul, px_to_color(fg));
-                        q.clip = clip;
-                        scene.push(ScenePrimitive::Quad(q));
+                        if rect_inside_rounded(shape, shape_radius, ul) {
+                            let mut q = Quad::new(ul, px_to_color(fg));
+                            q.clip = clip;
+                            scene.push(ScenePrimitive::Quad(q));
+                        }
                     }
                 }
             }
@@ -741,12 +769,15 @@ impl V3dDesktop {
             && back == 0
             && let Some(caret) = layout.caret_rect(&text, back)
         {
-            let mut q = Quad::new(caret, to_draw_color(theme.caret));
-            q.clip = clip;
-            scene.push(ScenePrimitive::Quad(q));
+            if rect_inside_rounded(shape, shape_radius, caret) {
+                let mut q = Quad::new(caret, to_draw_color(theme.caret));
+                q.clip = clip;
+                scene.push(ScenePrimitive::Quad(q));
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_shell_text(
         &mut self,
         scene: &mut Scene,
@@ -757,6 +788,8 @@ impl V3dDesktop {
         color: Color,
         bold: bool,
         font: &mut ShellFont,
+        shape: Rectangle,
+        shape_radius: i32,
     ) {
         let cell_w = font.metrics().width;
         let mut cx = x;
@@ -769,6 +802,10 @@ impl V3dDesktop {
                         cx + tile.rect.width as i32,
                         y + tile.rect.height as i32,
                     );
+                    if !rect_inside_rounded(shape, shape_radius, bounds) {
+                        cx = cx.saturating_add(cell_w);
+                        continue;
+                    }
                     let mut sprite = MonochromeSprite::new(bounds, tile, color);
                     sprite.clip = clip;
                     scene.push(ScenePrimitive::MonochromeSprite(sprite));
@@ -870,7 +907,18 @@ impl V3dDesktop {
             let label: String = item.label.chars().take(max_chars).collect();
             if use_shell_font {
                 let ty = ir.min.y + ((MENU_ITEM_H - metrics.height) / 2).max(1);
-                self.emit_shell_text(scene, mr, at.x, ty, &label, fg, false, font);
+                self.emit_shell_text(
+                    scene,
+                    mr,
+                    at.x,
+                    ty,
+                    &label,
+                    fg,
+                    false,
+                    font,
+                    mr,
+                    outer_radius,
+                );
             } else {
                 let mut cx = at.x;
                 for ch in label.chars() {
@@ -878,9 +926,11 @@ impl V3dDesktop {
                         && let Some(tile) = self.ensure_menu_glyph(ch)
                     {
                         let bounds = Rectangle::from_coords(cx, at.y, cx + 5, at.y + 7);
-                        let mut sprite = MonochromeSprite::new(bounds, tile, fg);
-                        sprite.clip = mr;
-                        scene.push(ScenePrimitive::MonochromeSprite(sprite));
+                        if rect_inside_rounded(mr, outer_radius, bounds) {
+                            let mut sprite = MonochromeSprite::new(bounds, tile, fg);
+                            sprite.clip = mr;
+                            scene.push(ScenePrimitive::MonochromeSprite(sprite));
+                        }
                     }
                     cx += SMALL_CHAR_W;
                 }

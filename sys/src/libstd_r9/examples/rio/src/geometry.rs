@@ -148,6 +148,24 @@ pub fn bevel_is_highlight(rect: Rectangle, radius: i32, x: i32, y: i32) -> bool 
     dt == m || dl == m
 }
 
+/// True when every corner pixel of `rect` lies inside the rounded `shape`
+/// (convex, so the whole rectangle is inside).  Used by renderers whose
+/// primitives only clip to rectangles.
+pub fn rect_inside_rounded(shape: Rectangle, radius: i32, rect: Rectangle) -> bool {
+    if rect.is_empty() {
+        return true;
+    }
+    let corners = [
+        (rect.min.x, rect.min.y),
+        (rect.max.x - 1, rect.min.y),
+        (rect.min.x, rect.max.y - 1),
+        (rect.max.x - 1, rect.max.y - 1),
+    ];
+    corners
+        .into_iter()
+        .all(|(x, y)| rounded_contains_pixel(shape, radius, x, y))
+}
+
 /// Rectangles covering a rounded shape exactly, grouping rows with the same span.
 pub fn rounded_cover_rects(rect: Rectangle, radius: i32) -> Vec<Rectangle> {
     if rect.is_empty() {
