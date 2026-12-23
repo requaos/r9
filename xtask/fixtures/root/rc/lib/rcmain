@@ -89,6 +89,11 @@ fn r9_boot_route {
 # Minimal gen-0000 installer session: no network binds (#I/#l), no normal
 # authenticated desktop login, no remote CPU/export listeners, no configured
 # generation units.  Only the installer binaries, factotum and the wizard run.
+# On a display, rio starts with the gen-0000 desktop.cfg, whose startup window
+# runs `inst` (the r9-gpui wizard) in its window shell; with no display (or rio
+# failing) `inst` runs on /dev/cons and auto-selects the TUI.  rio needs no
+# authentication here: the session is the unauthenticated default hostowner,
+# and its window shell is a plain rc.
 fn r9_installer_session {
 	if(/bin/test -d /cfg/r9/generations/gen-0000/sw/$cputype/bin)
 		/bin/bind -b /cfg/r9/generations/gen-0000/sw/$cputype/bin /bin
@@ -101,6 +106,14 @@ fn r9_installer_session {
 			/bin/ramfs -m /n/dom
 	}
 	path=(/bin /$cputype/bin /rc/bin .)
+	if(/bin/test -x /bin/rio){
+		if(/bin/test -e /dev/draw/new){
+			if(/bin/test -e /cfg/r9/generations/gen-0000/svc/desktop.cfg){
+				/bin/rio -c /cfg/r9/generations/gen-0000/svc/desktop.cfg
+				/bin/echo 'r9-installer: rio exited; falling back to the console installer'
+			}
+		}
+	}
 	if(/bin/test -x /bin/inst)
 		exec /bin/inst
 	/bin/echo 'r9-installer: /bin/inst not found; starting minimal recovery shell'
