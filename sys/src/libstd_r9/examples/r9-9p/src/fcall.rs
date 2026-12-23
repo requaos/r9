@@ -817,7 +817,11 @@ impl Msg {
                 let lease_gen = c.u64()?;
                 let target_mode = c.u8()?;
                 let num_blocks = c.u32()?;
-                let block_ranges = c.take(c.buf.len() - c.p)?.to_vec();
+                let expected = usize::try_from(num_blocks).ok()?.checked_mul(8)?;
+                if c.buf.len().checked_sub(c.p)? != expected {
+                    return None;
+                }
+                let block_ranges = c.take(expected)?.to_vec();
                 Msg::TleaseRevoke {
                     tag,
                     qid_path,
@@ -957,6 +961,10 @@ impl Msg {
                 block_ranges,
                 ..
             } => {
+                let expected = usize::try_from(*num_blocks).ok()?.checked_mul(8)?;
+                if block_ranges.len() != expected {
+                    return None;
+                }
                 put_u64(t, *qid_path)?;
                 put_u64(t, *lease_gen)?;
                 put_u8(t, *target_mode)?;
