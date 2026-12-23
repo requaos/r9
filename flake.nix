@@ -956,6 +956,7 @@ EARLY
           # The host mkpaqfs and authdomain-gen on all three systems
           # (01-14's R9_AUTHDOMAIN_GEN; the archive builder is built in).
           r9-mkpaqfs = r9Mkpaqfs;
+          mali-csffw = import ./nix/firmware/mali-csffw.nix { inherit pkgs; };
           r9-authdomain-gen = r9AuthdomainGen;
           domctl = import ./nix/r9-domctl.nix {
             inherit pkgs toolchain;
