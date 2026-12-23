@@ -1521,3 +1521,70 @@ scheduling. P2 host gates (five pins plus supporting integration/unit pins in
 `aead/integration` with the default and scalar backends; owner `port/src` diff
 approval/main landing is pending and q35 boot-to-rio venue evidence remains
 outstanding.
+
+## 9P2000.aead resilience Wave 2 — P4A pager integrity manifests and recovery (2026-12-23)
+
+P4A (Phase 25) lands on `aead/integration` behind the negotiated
+`FEAT_PAGE_MANIFEST` feature bit. `IMPLEMENTED_FEATURES` remains zero and
+default mount/server policies remain zero, so legacy sessions negotiate no
+manifest and behave unchanged; an explicit policy and an authority that
+implements `PageManifestCapability` are both required. The manifest is the
+typed advisory `EXT_PAGE_MANIFEST` bit 9: a 32-byte header (`version = 1`,
+`flags = 0`, authority id, QID path/version, first page index, entry count
+`1..=8`, reserved `0`, `header_len = 32`) followed by 36-byte entries
+(`valid_len` `1..=4096`, `page_blake3[32]`). Its value length is `32 + 36*N`,
+worst case 320 bytes and a padded 328-byte record; that worst case is included
+in `Exts::encoded_len`, `wire::data_capacity_with`/`data_capacity_with_manifest`,
+and the read capacity of `devmnt`, `exportfs`, and `aead_loop`, with
+manifest-enabled reads capped at eight pages. `r9-9p` mirrors the codec and
+320/328-byte accounting. Unrecognized advisory bits 10..=15 are still skipped
+after framing checks, while bit 9 is structurally validated as a typed record
+and only permitted on `Rread`/`Rstream` when the feature was negotiated.
+
+The digest is `BLAKE3(plaintext[..valid_len] || zeroes[valid_len..4096])`, so a
+short authoritative page hashes its canonical zero suffix. On the export side,
+`ExportVfs::page_manifest_capability()` defaults to `None`; mutable/default
+`SimpleVfs` does not opt in and volatility alone never makes a file
+content-addressed. `canonical_page_manifest` and `validate_response_manifest`
+bind authority id, QID path/version, first page index, entry count, and
+`valid_len` to the object and authenticated response; a transient short read
+whose length disagrees with `authoritative_page_len` receives no manifest and
+is not staged as an authoritative zero suffix. Ingress requires a matching
+`PageManifestExpectation` (authority, QID/version, first page index, requested
+count, aligned file offset, recovery handle) and refuses an unmanifested stage
+when the mount requires a manifest.
+
+`ds/src/aead_pager.rs` carries the digest and recovery metadata in an atomic
+`PageSidecar` published under the same slot sequence word as
+`SealedPageTicket` (`recovery_handle`, `file_offset`, `valid_len`,
+`expected_identity`, `retry_count`). `SessionPageMaterializer` decrypts the
+valid prefix, zeroes the suffix, hashes the complete 4 KiB page, compares the
+32-byte digest in constant time, and only then calls the architecture commit
+routine; mismatch zeroes the scratch page, returns
+`PagerFaultError::MemoryIntegrityMismatch` without committing or mapping, and
+quarantines the ticket/PFN (`QUARANTINED`; unchanged-ticket restage refused).
+Copying ingress (`stage_verified_bulk_with_manifest`) and direct-frame ingress
+(`stage_direct_page` / `receive_page_with_manifest`, wired through `aead_loop`)
+use the same sidecar rules. Clean restage resets `retry_count`; a
+retiring-generation mismatch during the rekey drain quarantines the bad slot,
+clears every other still-sealed slot of that generation with frame release,
+and returns `MemoryIntegrityMismatch` without an in-drain network refetch.
+
+Architecture fault handlers preserve `bulkpage: MemoryIntegrityMismatch` and
+enter `FaultContextGuard`; no network RPC runs in trap context. A mismatch
+queues a bounded recovery job, parks the process, and relies on the pager
+recovery worker (`ensure_recovery_worker` at exec, `kproc` worker) to call an
+installed `PageRefetcher` outside trap context, restage a verified fresh page
+with a reset retry count, and wake the process; retries are bounded at three
+attempts and exhaustion fails closed. `devmnt::refetch_recovery_page` refuses
+trap context, verifies the authoritative length and digest, and rejects short
+replies. Honest limits: the mount-specific `PageRefetcher` registration hook
+is policy integration rather than installed automatically (host tests install
+a provider), architecture recovery fails closed with
+`MemoryIntegrityMismatch` when no provider is installed, and direct-frame
+manifest integration is via the `aead_loop`/`pager_bridge` APIs. Migration,
+sparse-zero, and LZ4 paths are explicitly unchanged and outside P4A scope. P4A
+host gates (seven pins plus the scope pin in
+`port/tests/aead_p4a_pager.rs`) are green on `aead/integration` with the
+default and scalar backends; owner `port/src` diff approval/main landing is
+pending and q35 boot-to-rio venue evidence remains outstanding.
