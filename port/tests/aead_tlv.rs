@@ -250,6 +250,7 @@ fn aead_tlv_all_128_masks_roundtrip() {
             obinary: mask & EXT_OBINARY != 0,
             stateless_cap: (mask & EXT_STATELESS_CAP != 0).then_some(&stateless),
             bulk_layout: (mask & EXT_BULK_LAYOUT != 0).then(|| ds::bulk::Layout::new(4096, &[0]).unwrap()),
+            sack_nack: None,
             skipped_advisory_mask: 0,
         };
         assert_eq!(exts.mask(), mask, "mask() is the OR of the set fields");

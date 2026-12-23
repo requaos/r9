@@ -172,7 +172,7 @@ fn aead_wire_header_encode_refuses_oversize() {
 
 /// The registry written by hand from fcall.h (100 to 127, `Terror` 106
 /// illegal) and RFC section 6.1 (130 to 137), plus P3's re-key pair.
-const REGISTRY: [(u8, &str); 39] = [
+const REGISTRY: [(u8, &str); 41] = [
     (100, "Tversion"),
     (101, "Rversion"),
     (102, "Tauth"),
@@ -212,6 +212,8 @@ const REGISTRY: [(u8, &str); 39] = [
     (139, "Rrekey"),
     (140, "Tfault_event"),
     (141, "Rfault_ack"),
+    (142, "Tack"),
+    (143, "Rack"),
 ];
 
 #[test]
@@ -1314,7 +1316,7 @@ fn aead_wire_messages_rekey_body() {
     assert_eq!(msg::decode_body(wire::TREKEY, &want), Ok(m.clone()));
     assert_eq!(encode(&m), want, "encode writes the 37-byte re-key body");
 
-    for kind in [msg::REKEY_REQUEST, msg::REKEY_MARKER, msg::REKEY_ACK] {
+    for kind in [msg::REKEY_REQUEST, msg::REKEY_MARKER, msg::REKEY_ACK, msg::REKEY_CANCEL] {
         let t = Msg::Trekey {
             kind,
             generation: 7,
@@ -1330,10 +1332,10 @@ fn aead_wire_messages_rekey_body() {
     }
 
     let mut bad = want.clone();
-    bad[0] = 3;
+    bad[0] = 4;
     assert!(
         msg::decode_body(wire::TREKEY, &bad).is_err(),
-        "re-key kind 3 is a decode error"
+        "re-key kind 4 is a decode error"
     );
 }
 
