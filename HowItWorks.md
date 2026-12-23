@@ -1742,7 +1742,8 @@ fault-injecting block-device models); `MNT_BURST_BUFFER` is programmatic via
 `Mnt::set_mount_flags`/`attach_burst_buffer` and not yet wired through `namec`
 `mount(2)` flags; recovery is API-only; the drain worker is spawned through
 `kproc::spawn_burst_drain_worker`; `Tstream` writes remain synchronous; P6A
-checkpoint sharding and P6C I/O forwarding are not implemented. P5B host gates
+checkpoint sharding and P6C I/O forwarding were not part of P5B (they land in
+Wave 4 below). P5B host gates
 (eight pins plus the vertical tracer) are green on `aead/integration` with the
 default and scalar backends (see dashboard/logs); owner `port/src` diff
 approval/main landing is pending and q35 boot-to-rio venue evidence remains

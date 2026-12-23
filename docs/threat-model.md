@@ -376,8 +376,8 @@ and a valid ExclusiveWrite lease; `IMPLEMENTED_FEATURES` and default policies
 remain zero, so legacy peers and default boot behavior are unchanged.
 `MNT_BURST_BUFFER` is not yet wired through `namec` `mount(2)` flags, recovery
 is a privileged Rust API rather than a `#` device, local journaled completion
-applies to `Mnt::write` (`Tstream` remains synchronous), and P6A/P6C are not
-implemented by P5B.  The rows below state what the landed code does; they do
+applies to `Mnt::write` (`Tstream` remains synchronous), and P6A/P6C were not
+implemented by P5B (they land in Wave 4, section 12).  The rows below state what the landed code does; they do
 not extend the scope boundary in section 1 or claim live hardware validation.
 
 ### 11.1 P5B burst journal and asynchronous drain (Phase 28, integration)
