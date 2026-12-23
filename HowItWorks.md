@@ -1327,3 +1327,59 @@ and its tests no longer use bit 9.
 P0 enables no feature bit, new opcode, NACK, pager manifest, RAS event, burst
 journal, checkpoint sharding, or forwarding behavior; each lands only in its
 later program phase.
+
+## 9P2000.aead resilience Wave 1 — P1 reliable BulkPage (2026-12-23)
+
+P1 (Phase 22) lands on `aead/integration` behind the negotiated
+`FEAT_SACK_NACK` feature bit. `IMPLEMENTED_FEATURES` remains zero and the
+default mount/server policies remain zero, so legacy sessions are unchanged and
+reliability is enabled only by explicit policy; `FeaturePolicy::validate`
+accepts the known P1 bits (`FEAT_SACK_NACK` requires `FEAT_DATAGRAM_WINDOW`),
+while datagram transport semantics remain explicit `TransportConfig` choice.
+
+`port/src/chan/reliability.rs` holds the generation-scoped receive ACK tracker
+and bounded send-side retained store keyed by
+`(direction, generation, BulkPage, seq_nonce)`. The 24-byte `EXT_SACK_NACK`
+value is a typed bit-8 advisory record (32-byte padded TLV):
+`cum_ack_seq_le`, `sack_bitmap_le`, `nack_seq_le`. Sentinel-safe `ack_floor`
+and SACK-bit arithmetic, cumulative and selective retirement, monotonic ACK
+processing, and immediate storage release follow the RFC §4.5.1 rules. Before
+sealing a BulkPage frame the sender enforces the 48-frame sequence distance,
+`next_seq >= ack_floor`, and the retained-byte budget (512 KiB default, hard
+ceiling `48 * 32 KiB`; exhaustion is retryable backpressure and consumes no
+sequence number). Retained frames hold the exact sealed inner packet and are
+replayed byte-for-byte; the outer route shim may be fresh. The 32-byte record
+is included in `Exts::encoded_len` and `data_capacity_with`, with the record
+reserved from Rread/Tread/stream capacity when `FEAT_SACK_NACK` is active;
+`r9-9p` and `r9term-proto` mirror the codec, 32-byte accounting, and
+feature-gated tag rules.
+
+`Tack`/`Rack` (142/143) are Metadata frames with `NOTAG`, an all-zero
+`FidHandle`, empty body/`HAS_PAYLOAD = 0`, and exactly one `EXT_SACK_NACK`
+record; a standalone ACK is 76 bytes and is never itself ACKed. Receive ingress
+records every BulkPage frame, including zero-payload frames, when the feature
+is negotiated. A duplicate valid BulkPage frame is re-authenticated and
+refreshes/schedules ACK state without redispatching the body to VFS, stream,
+pager, or application. NACKs are generated only from detailed
+Stage-1-pass/Stage-2-fail outcomes, deduplicated by full identity, suppressed
+for covered sequences, and limited by a 20 ms per-sequence cooldown and a
+16-per-100 ms aggregate allowance with a 128-entry history. Coalesced standalone
+ACKs use a 5 ms default ACK delay (clamped 1–10 ms); reverse BulkPage traffic
+piggybacks ACK state when available; NACK-bearing standalone ACKs emit
+immediately subject to limits. RTT/RTO uses monotonic milliseconds (initial
+100 ms, min 20 ms, max base 800 ms) and truncated exponential backoff capped at
+8x base. `Session::poll_timers`, `MeshPeer::poll_timers`, the sealed client
+`pump_reliability` idle path, and `ExportSession::handle_packet` /
+`poll_reliability` drive timers.
+
+Rekey draining is per BulkPage send direction for both peers: before its own
+`Trekey`/`Rrekey` MARKER an endpoint pauses new BulkPage sends in that direction
+and waits up to 5 s for retained generation-`g` frames to retire. `REKEY_CANCEL
+= 3` is valid in either control direction with candidate generation `g + 1` and
+zero confirm before any cutover, preserving retained generation-`g` data and
+resuming `g`; MARKER/CANCEL crossing, post-cutover cancellation, bad candidate
+state, or inability to stay below the hard sequence ceiling fails closed and
+zeroizes the session. P1 host gates (eleven pins in
+`port/tests/aead_p1_reliability.rs`) are green on `aead/integration` with the
+default and scalar crypto backends; owner `port/src` diff approval/main landing
+is pending and q35 boot-to-rio venue evidence remains outstanding.
