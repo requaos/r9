@@ -323,7 +323,12 @@ feature_mask: None
 
 /// A session built directly from the canonical handshake, without a link.
 pub fn session(role: Role, secret: Key) -> Session {
-    let mut handshake = Handshake::new(role, config());
+    session_with_config(role, secret, config())
+}
+
+/// A session built directly from the canonical handshake with chosen parameters.
+pub fn session_with_config(role: Role, secret: Key, config: TransportConfig) -> Session {
+    let mut handshake = Handshake::new(role, config);
     for frame in handshake_frames() {
         handshake.absorb_plain(&frame);
     }

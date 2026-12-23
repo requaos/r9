@@ -16,7 +16,7 @@ use common::aead_link::{
     AeadLink, ClientEnd, ServerEnd, Stage, TestExchange, CLIENT_EXCHANGE, SERVER_EXCHANGE,
     config_with_msize, config_with_rekey, connect, connect_with, connect_with_kept_config,
     fresh_server, handshake_frames, rauth_frame, seal_bypass, session as fixture_session,
-    tauth_frame, unauthenticated_session,
+    session_with_config, tauth_frame, unauthenticated_session,
 };
 use std::sync::{Arc, Mutex};
 
@@ -25,13 +25,14 @@ use crypto::session::{self, Direction, DirectionKeys, Transcript};
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
 use port::chan::transport::{
-    ExchangeStep, Handshake, REKEY_AFTER_PACKETS, Role, SessionExchange, Superseded,
+    ExchangeStep, Handshake, REKEY_AFTER_PACKETS, Role, SessionExchange, Superseded, TransportConfig,
     config_for_cmdline, is_rekey_traffic, parse_rekey_after,
 };
 use port::chan::wire;
-use port::chan::PAGE_LEN;
+use port::chan::{IngressStage, PAGE_LEN};
 use port::dat::Qid;
 use port::devmnt::MntIo;
+use port::mesh_route::{Endpoint, MeshPeer, MeshRouteError};
 
 /// The fixed 32-byte session secret: bytes 0x00..=0x1f.
 fn secret() -> Key {
@@ -3634,4 +3635,461 @@ fn rekey_boot_switch_parses_exact_tokens() {
         config_for_cmdline("console=ttyS0").rekey_after_packets,
         REKEY_AFTER_PACKETS
     );
+}
+
+// ---------------------------------------------------------------------------
+// P0.4 detailed ingress outcomes and P0.8 explicit transport configuration.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aead_transport_detailed_payload_mac_failure_fail_closed() {
+    use crypto::lane::MeshLane;
+
+    let mut client = fixture_session(Role::Client, secret());
+    let mut server = fixture_session(Role::Server, secret());
+    let mut packet = client
+        .seal(wire::TWRITE, 7, [0u8; 8], &Exts::default(), b"payload", 0)
+        .expect("the client seals a payload-bearing packet");
+    let last = packet.len() - 1;
+    packet[last] ^= 0x80;
+    let msize = server.msize();
+    let reject = match server.open_lane_detailed(
+        MeshLane::Control,
+        wire::Unverified::new(&mut packet, msize).expect("the packet is bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("a flipped Payload MAC must be rejected"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::PayloadMac);
+    assert_eq!(reject.generation, 0);
+    assert_eq!(reject.lane, MeshLane::Control);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(!reject.duplicate);
+    assert!(reject.payload_mac_failed, "Stage 1 passed and Stage 2 failed");
+    assert!(server.is_closed(), "the fail-closed API closes the session");
+    assert!(server.keys_zeroized(), "the fail-closed API zeroizes the keys");
+
+    let mut client = fixture_session(Role::Client, secret());
+    let mut server = fixture_session(Role::Server, secret());
+    let mut packet = client
+        .seal(wire::TWRITE, 8, [0u8; 8], &Exts::default(), b"payload", 0)
+        .expect("the second client seals a payload-bearing packet");
+    let last = packet.len() - 1;
+    packet[last] ^= 0x80;
+    let reject = match server.receive_lane_detailed(&mut packet, 0, MeshLane::Control) {
+        Ok(_) => panic!("a flipped Payload MAC must be rejected"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::PayloadMac);
+    assert_eq!(reject.generation, 0);
+    assert_eq!(reject.lane, MeshLane::Control);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(reject.payload_mac_failed);
+    assert!(server.is_closed());
+    assert!(server.keys_zeroized());
+}
+
+#[test]
+fn aead_transport_detailed_ingress_classifies_stages() {
+    use crypto::lane::MeshLane;
+
+    let keys = gen0_keys(&secret());
+
+    // Header MAC failure: a Header MAC byte alone fails Stage 1.
+    let mut client = fixture_session(Role::Client, secret());
+    let mut packet = client
+        .seal(wire::TCLUNK, 30, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("the client seals a clunk");
+    packet[8] ^= 0x01;
+    let mut server = fixture_session(Role::Server, secret());
+    let msize = server.msize();
+    let reject = match server.open_lane_detailed(
+        MeshLane::Control,
+        wire::Unverified::new(&mut packet, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("an edited FidHandle fails the Header MAC"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::HeaderMac);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(!reject.payload_mac_failed);
+    assert!(!reject.duplicate);
+    assert!(server.is_closed());
+    assert!(server.keys_zeroized());
+
+    // Header rules: an invalid tag is rejected by check_header.
+    let mut packet = seal_bypass(
+        c2s_ctl(&keys),
+        0,
+        wire::TCLUNK,
+        0,
+        0,
+        [0u8; 8],
+        0,
+        &[],
+        &clunk_body(),
+    );
+    let mut server = fixture_session(Role::Server, secret());
+    let msize = server.msize();
+    let reject = match server.open_lane_detailed(
+        MeshLane::Control,
+        wire::Unverified::new(&mut packet, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("tag 0 is invalid"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::Header);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(!reject.payload_mac_failed);
+    assert!(server.is_closed());
+
+    // Replay: a repeated reliable-ordered sequence is a duplicate.
+    let mut client = fixture_session(Role::Client, secret());
+    let mut server = fixture_session(Role::Server, secret());
+    let packet = client
+        .seal(wire::TCLUNK, 31, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("the client seals sequence 0");
+    let mut first = packet.clone();
+    let msize = server.msize();
+    assert!(
+        server
+            .open_lane_detailed(
+                MeshLane::Control,
+                wire::Unverified::new(&mut first, msize).expect("bounded"),
+                0,
+                true,
+            )
+            .is_ok()
+    );
+    let mut second = packet;
+    let reject = match server.open_lane_detailed(
+        MeshLane::Control,
+        wire::Unverified::new(&mut second, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("a repeated sequence is rejected"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::Replay);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(reject.duplicate);
+    assert!(!reject.payload_mac_failed);
+    assert!(server.is_closed());
+    assert!(server.keys_zeroized());
+
+    // Replay: a reliable-ordered gap is not a duplicate.
+    let mut client = fixture_session(Role::Client, secret());
+    let mut server = fixture_session(Role::Server, secret());
+    let _ = client
+        .seal(wire::TCLUNK, 32, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("sequence 0");
+    let mut skipped = client
+        .seal(wire::TCLUNK, 33, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("sequence 1");
+    let msize = server.msize();
+    let reject = match server.open_lane_detailed(
+        MeshLane::Control,
+        wire::Unverified::new(&mut skipped, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("sequence 1 before 0 is a reliable-ordered gap"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::Replay);
+    assert_eq!(reject.sequence, Some(1));
+    assert!(!reject.duplicate);
+    assert!(!reject.payload_mac_failed);
+    assert!(server.is_closed());
+
+    // Extensions: malformed TLV records and unknown mandatory ExtMask bits.
+    for (tag, mask, area) in [
+        (34u16, port::chan::EXT_OBINARY, &[5u8, 0, 0, 0, 0, 0, 0, 0][..]),
+        (35u16, 0x0080u16, &[0u8; 8][..]),
+    ] {
+        let mut packet = seal_bypass(
+            c2s_ctl(&keys),
+            0,
+            wire::TCLUNK,
+            tag,
+            0,
+            [0u8; 8],
+            mask,
+            area,
+            &clunk_body(),
+        );
+        let mut server = fixture_session(Role::Server, secret());
+        let msize = server.msize();
+        let reject = match server.open_lane_detailed(
+            MeshLane::Control,
+            wire::Unverified::new(&mut packet, msize).expect("bounded"),
+            0,
+            true,
+        ) {
+            Ok(_) => panic!("a malformed or unknown mandatory extension is rejected"),
+            Err(reject) => reject,
+        };
+        assert_eq!(reject.stage, IngressStage::Extensions);
+        assert_eq!(reject.sequence, Some(0));
+        assert!(!reject.payload_mac_failed);
+        assert!(server.is_closed());
+    }
+
+    // Layout: PAGE_ALIGNED on a non-eligible opcode disagrees with the layout.
+    let mut packet = seal_bypass(
+        c2s_ctl(&keys),
+        0,
+        wire::TCLUNK,
+        36,
+        1,
+        [0u8; 8],
+        0,
+        &[],
+        &clunk_body(),
+    );
+    let mut server = fixture_session(Role::Server, secret());
+    let msize = server.msize();
+    let reject = match server.open_lane_detailed(
+        MeshLane::Control,
+        wire::Unverified::new(&mut packet, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("PAGE_ALIGNED on Tclunk disagrees with the layout"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::Layout);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(!reject.payload_mac_failed);
+    assert!(server.is_closed());
+
+    // FrameSize via the raw sized wrapper: a slice shorter than its Size field.
+    let mut client = fixture_session(Role::Client, secret());
+    let packet = client
+        .seal(wire::TCLUNK, 37, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("the client seals a packet");
+    let mut short = packet[..packet.len() - 1].to_vec();
+    let mut server = fixture_session(Role::Server, secret());
+    let reject = match server.receive_lane_detailed(&mut short, 0, MeshLane::Control) {
+        Ok(_) => panic!("a slice shorter than its Size field is rejected"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::FrameSize);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(!reject.payload_mac_failed);
+    assert!(server.is_closed());
+    assert!(server.keys_zeroized());
+
+    let mut tiny = vec![0u8; 10];
+    let mut server = fixture_session(Role::Server, secret());
+    let reject = match server.receive_lane_detailed(&mut tiny, 0, MeshLane::Control) {
+        Ok(_) => panic!("a runt packet is rejected"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::FrameSize);
+    assert_eq!(reject.sequence, None);
+    assert!(server.is_closed());
+}
+
+#[test]
+fn aead_transport_lossy_detailed_replay_reports_duplicate_without_closing() {
+    use crypto::lane::MeshLane;
+
+    let config = TransportConfig::datagram(common::aead_link::MSIZE);
+    let mut client = session_with_config(Role::Client, secret(), config);
+    let mut server = session_with_config(Role::Server, secret(), config);
+    let lane = MeshLane::Metadata;
+    let packet = client
+        .seal_lane(lane, wire::TCLUNK, 41, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("the client seals a Metadata datagram");
+    let msize = server.msize();
+    let mut first = packet.clone();
+    assert!(
+        server
+            .open_lane_lossy_detailed(
+                lane,
+                wire::Unverified::new(&mut first, msize).expect("bounded"),
+                0,
+                true,
+            )
+            .is_ok()
+    );
+    let mut second = packet;
+    let reject = match server.open_lane_lossy_detailed(
+        lane,
+        wire::Unverified::new(&mut second, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("a replayed datagram is rejected"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::Replay);
+    assert_eq!(reject.generation, 0);
+    assert_eq!(reject.lane, lane);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(reject.duplicate);
+    assert!(!reject.payload_mac_failed);
+    assert!(!server.is_closed(), "lossy detailed replay does not close the session");
+    assert!(!server.keys_zeroized(), "lossy detailed replay keeps the keys");
+
+    let next = client
+        .seal_lane(lane, wire::TCLUNK, 42, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("the client seals the next datagram");
+    let mut next = next;
+    assert!(
+        server
+            .open_lane_lossy_detailed(
+                lane,
+                wire::Unverified::new(&mut next, msize).expect("bounded"),
+                0,
+                true,
+            )
+            .is_ok(),
+        "the live session still accepts the next sequence"
+    );
+}
+
+#[test]
+fn aead_transport_config_constructors_make_datagram_mode_explicit() {
+    use crypto::lane::MeshLane;
+
+    let explicit = TransportConfig::new(4096, false);
+    assert_eq!(explicit.msize, 4096);
+    assert!(!explicit.datagram_mesh);
+    let legacy = TransportConfig::legacy(4096);
+    assert_eq!(legacy.msize, 4096);
+    assert!(!legacy.datagram_mesh);
+    let datagram = TransportConfig::datagram(4096);
+    assert_eq!(datagram.msize, 4096);
+    assert!(datagram.datagram_mesh);
+
+    let default = TransportConfig::default();
+    assert_eq!(default.msize, common::aead_link::MSIZE);
+    assert!(!default.datagram_mesh, "the default stays ReliableOrdered");
+    assert!(!config_for_cmdline("mesh_rekey_after=8").datagram_mesh);
+    assert_eq!(config_for_cmdline("mesh_rekey_after=8").msize, common::aead_link::MSIZE);
+
+    // Legacy Metadata semantics require the exact next sequence.
+    let mut client = session_with_config(Role::Client, secret(), TransportConfig::legacy(8192));
+    let mut server = session_with_config(Role::Server, secret(), TransportConfig::legacy(8192));
+    let p0 = client
+        .seal_lane(MeshLane::Metadata, wire::TCLUNK, 1, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("legacy packet 0");
+    let p1 = client
+        .seal_lane(MeshLane::Metadata, wire::TCLUNK, 2, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("legacy packet 1");
+    let msize = server.msize();
+    let mut gap = p1;
+    let reject = match server.open_lane_lossy_detailed(
+        MeshLane::Metadata,
+        wire::Unverified::new(&mut gap, msize).expect("bounded"),
+        0,
+        true,
+    ) {
+        Ok(_) => panic!("legacy Metadata refuses a gap"),
+        Err(reject) => reject,
+    };
+    assert_eq!(reject.stage, IngressStage::Replay);
+    assert!(!reject.duplicate);
+    assert!(!server.is_closed());
+    let mut seq0 = p0;
+    assert!(
+        server
+            .open_lane_lossy_detailed(
+                MeshLane::Metadata,
+                wire::Unverified::new(&mut seq0, msize).expect("bounded"),
+                0,
+                true,
+            )
+            .is_ok()
+    );
+
+    // Datagram Metadata semantics accept a reordered frame inside the window.
+    let mut client = session_with_config(Role::Client, secret(), TransportConfig::datagram(8192));
+    let mut server = session_with_config(Role::Server, secret(), TransportConfig::datagram(8192));
+    let p0 = client
+        .seal_lane(MeshLane::Metadata, wire::TCLUNK, 3, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("datagram packet 0");
+    let p1 = client
+        .seal_lane(MeshLane::Metadata, wire::TCLUNK, 4, [0u8; 8], &Exts::default(), &clunk_body(), 0)
+        .expect("datagram packet 1");
+    let msize = server.msize();
+    let mut out_of_order = p1;
+    assert!(
+        server
+            .open_lane_lossy_detailed(
+                MeshLane::Metadata,
+                wire::Unverified::new(&mut out_of_order, msize).expect("bounded"),
+                0,
+                true,
+            )
+            .is_ok(),
+        "datagram semantics accept sequence 1 before 0"
+    );
+    let mut earlier = p0;
+    assert!(
+        server
+            .open_lane_lossy_detailed(
+                MeshLane::Metadata,
+                wire::Unverified::new(&mut earlier, msize).expect("bounded"),
+                0,
+                true,
+            )
+            .is_ok(),
+        "datagram semantics accept the earlier unseen sequence 0"
+    );
+}
+
+#[test]
+fn aead_transport_mesh_route_payload_mac_failure_keeps_detailed_reject() {
+    use crypto::lane::MeshLane;
+
+    let client_node = [0x11u8; 16];
+    let server_node = [0x22u8; 16];
+    let client_ep = Endpoint::new([0xAA; 16], 1000);
+    let server_ep = Endpoint::new([0xBB; 16], 2000);
+    let attempted = Endpoint::new([0xCC; 16], 3000);
+    let mut client = MeshPeer::new(
+        client_node,
+        server_node,
+        client_ep,
+        fixture_session(Role::Client, secret()),
+    );
+    let mut server = MeshPeer::new(
+        server_node,
+        client_node,
+        server_ep,
+        fixture_session(Role::Server, secret()),
+    );
+
+    let mut datagram = client
+        .seal(MeshLane::Control, wire::TWRITE, 7, [0u8; 8], &Exts::default(), b"payload", 0)
+        .expect("the client seals a routed packet");
+    let last = datagram.len() - 1;
+    datagram[last] ^= 0x80;
+    let error = server
+        .receive_detailed(attempted, &mut datagram, 0)
+        .expect_err("a forged Payload MAC must be refused");
+    let reject = match error {
+        MeshRouteError::Ingress(reject) => reject,
+        other => panic!("expected an ingress rejection, got {other:?}"),
+    };
+    assert_eq!(reject.stage, IngressStage::PayloadMac);
+    assert_eq!(reject.generation, 0);
+    assert_eq!(reject.lane, MeshLane::Control);
+    assert_eq!(reject.sequence, Some(0));
+    assert!(!reject.duplicate);
+    assert!(reject.payload_mac_failed);
+    assert_eq!(server.endpoint(), server_ep, "a failed payload MAC never moves the endpoint");
+    assert_eq!(server.path_epoch(), 1, "a failed payload MAC never bumps path_epoch");
+    assert_eq!(server.last_reject(), Some(reject));
+    assert!(!server.is_closed(), "mesh route receive is lossy on ingress failure");
 }

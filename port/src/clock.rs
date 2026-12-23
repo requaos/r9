@@ -93,3 +93,30 @@ impl MonotonicTimer {
         self.elapsed(now_ms) >= delay_ms
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_timers_saturate_and_check_deadlines() {
+        assert_eq!(deadline_after(100, 25), 125);
+        assert_eq!(deadline_after(u64::MAX - 5, 10), u64::MAX);
+        assert_eq!(deadline_after(u64::MAX, u64::MAX), u64::MAX);
+        assert!(!expired(124, 125));
+        assert!(expired(125, 125));
+        assert!(expired(126, 125));
+        assert!(expired(u64::MAX, u64::MAX));
+
+        let mut timer = MonotonicTimer::start(100);
+        assert_eq!(timer.elapsed(175), 75);
+        assert!(timer.elapsed_at_least(175, 75));
+        assert!(!timer.elapsed_at_least(174, 75));
+        assert_eq!(timer.elapsed(50), 0, "a backwards reading saturates to zero");
+        assert_eq!(timer.elapsed(u64::MAX), u64::MAX - 100);
+        timer.reset(500);
+        assert_eq!(timer.elapsed(500), 0);
+        assert_eq!(timer.elapsed(510), 10);
+        assert_eq!(MonotonicTimer::default().elapsed(0), 0);
+    }
+}
