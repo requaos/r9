@@ -18,6 +18,7 @@ use r9_desktop_config::{CodecError, DesktopFile, LaunchMeta, encode};
 use r9_nixcfg::EvaluatedGeneration;
 use r9_nixcfg::schema::{
     Arch, Ipv4Config, NodeSpec, RcSpec, StarshipEntrySpec, StarshipEntryValue, StarshipSpec,
+    UnlockPolicy,
 };
 use r9_pkgstore::{
     PkgIndex, ResolvedGenerationPackages, SourceTree, TreeKind, decode_hex32,
@@ -159,6 +160,7 @@ pub struct Manifest {
     pub nvram: String,
     pub rootfs: Option<String>,
     pub kernel_params: Vec<String>,
+    pub unlock_policy: UnlockPolicy,
     pub digest: String,
     pub units: Vec<UnitSpec>,
 }
@@ -1006,7 +1008,7 @@ pub fn serialize_manifest(compiled: &CompiledGeneration, spec: &NodeSpec) -> Str
         .collect::<Vec<_>>()
         .join("|");
     let mut out = format!(
-        "# version=1 gen={} sysname={} domain={} arch={} nvram={} rootfs={} kernel={} digest={}\n",
+        "# version=1 gen={} sysname={} domain={} arch={} nvram={} rootfs={} kernel={} unlock={} digest={}\n",
         compiled.gen_num,
         escape_field(&spec.sysname),
         escape_field(&spec.domain),
@@ -1014,6 +1016,7 @@ pub fn serialize_manifest(compiled: &CompiledGeneration, spec: &NodeSpec) -> Str
         escape_field(&spec.nvram_partition),
         spec.rootfs_score.as_deref().map(escape_field).unwrap_or_default(),
         kernel,
+        spec.unlock_policy.as_str(),
         escape_field(&compiled.blake3_digest),
     );
     for unit in &compiled.units {
@@ -1087,6 +1090,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, GenerationError> {
         nvram: header.nvram,
         rootfs: header.rootfs,
         kernel_params: header.kernel_params,
+        unlock_policy: header.unlock_policy,
         digest: header.digest,
         units,
     })
@@ -1101,14 +1105,16 @@ struct ManifestHeader {
     nvram: String,
     rootfs: Option<String>,
     kernel_params: Vec<String>,
+    unlock_policy: UnlockPolicy,
     digest: String,
 }
 
 fn parse_manifest_header(rest: &str, line: usize) -> Result<ManifestHeader, GenerationError> {
     let fields = parse_fields(rest, line, "version header")?;
-    expect_exact_fields(
+    expect_fields_with_optional(
         &fields,
         &["version", "gen", "sysname", "domain", "arch", "nvram", "rootfs", "kernel", "digest"],
+        &["unlock"],
         "version header",
     )?;
     let version = parse_u32(&fields, "version", line)?;
@@ -1134,6 +1140,13 @@ fn parse_manifest_header(rest: &str, line: usize) -> Result<ManifestHeader, Gene
             .collect::<Result<Vec<_>, _>>()
             .map_err(|message| GenerationError::Manifest { line, message })?,
     };
+    let unlock_policy = match fields.get("unlock") {
+        None => UnlockPolicy::Passphrase,
+        Some(value) => parse_unlock_policy(value).ok_or_else(|| GenerationError::Manifest {
+            line,
+            message: format!("unknown unlock policy '{value}'"),
+        })?,
+    };
     let digest = fields.get("digest").unwrap().clone();
     validate_hex("digest", &digest, 64)?;
     Ok(ManifestHeader {
@@ -1145,6 +1158,7 @@ fn parse_manifest_header(rest: &str, line: usize) -> Result<ManifestHeader, Gene
         nvram,
         rootfs,
         kernel_params,
+        unlock_policy,
         digest,
     })
 }
@@ -1202,6 +1216,7 @@ fn parse_fields(
                 | "nvram"
                 | "rootfs"
                 | "kernel"
+                | "unlock"
                 | "digest"
                 | "id"
                 | "kind"
@@ -1240,6 +1255,36 @@ fn expect_exact_fields(
         return Err(GenerationError::UnknownManifestField { record, field: unknown });
     }
     Ok(())
+}
+
+fn expect_fields_with_optional(
+    fields: &BTreeMap<String, String>,
+    expected: &[&'static str],
+    optional: &[&'static str],
+    record: &'static str,
+) -> Result<(), GenerationError> {
+    for &field in expected {
+        if !fields.contains_key(field) {
+            return Err(GenerationError::InvalidManifestField { record, field });
+        }
+    }
+    if let Some(unknown) = fields
+        .keys()
+        .find(|field| !expected.contains(&field.as_str()) && !optional.contains(&field.as_str()))
+    {
+        return Err(GenerationError::UnknownManifestField { record, field: unknown.clone() });
+    }
+    Ok(())
+}
+
+fn parse_unlock_policy(value: &str) -> Option<UnlockPolicy> {
+    match value {
+        "passphrase" => Some(UnlockPolicy::Passphrase),
+        "platform-seed" => Some(UnlockPolicy::PlatformSeed),
+        "ephemeral" => Some(UnlockPolicy::Ephemeral),
+        "dual-operator" => Some(UnlockPolicy::DualOperator),
+        _ => None,
+    }
 }
 
 fn parse_u32(
@@ -1362,13 +1407,14 @@ fn plan9_ini_fragment(spec: &NodeSpec) -> String {
         spec.boot_root.method.clone()
     };
     format!(
-        "bootargs={bootargs}\nfossilbudget={}\nmeshscale={}\ndebug={}\nsmp={}\nconsole={}\naeadloopback={}\n",
+        "bootargs={bootargs}\nfossilbudget={}\nmeshscale={}\ndebug={}\nsmp={}\nconsole={}\naeadloopback={}\nr9_unlock={}\n",
         spec.boot_root.budget_mib,
         spec.discover.mesh_scale.as_deref().unwrap_or(""),
         spec.boot_debug.flags.join(","),
         spec.boot_debug.smp,
         spec.boot_debug.console,
         spec.boot_debug.aead_loopback,
+        spec.unlock_policy.as_str(),
     )
 }
 
@@ -2024,6 +2070,86 @@ fn gen_number(gen_id: &str) -> Option<u32> {
     gen_id.strip_prefix("gen-")?.parse().ok()
 }
 
+/// The dedicated factory installer generation, always retained in the
+/// boot menu and never written to `/cfg/r9/current` by normal switch/rollback.
+pub const INSTALLER_GEN_NUM: u32 = 0;
+pub const INSTALLER_GEN_ID: &str = "gen-0000";
+pub const INSTALLER_MENU_LABEL: &str = "Factory installer — erases node on apply";
+/// Marker written only after an install (and refreshed when the configured
+/// current generation changes) to authorize configured boot.
+pub const INSTALL_COMPLETE_REL_PATH: &str = "cfg/r9/install-complete";
+pub const INSTALL_COMPLETE_HEADER: &str = "R9INSTALL01";
+pub const DEFAULT_CONFIG_PATH: &str = "/cfg/r9/configuration.nix";
+pub const BOOT_UNLOCK_PARAM: &str = "r9_unlock=";
+
+/// Validated content of `/cfg/r9/install-complete`:
+///
+/// ```text
+/// R9INSTALL01
+/// gen-0001
+/// <64 lowercase hex BLAKE3 digest of that generation>
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallCompleteMarker {
+    pub generation: String,
+    pub generation_num: u32,
+    pub digest: String,
+}
+
+impl InstallCompleteMarker {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != INSTALL_COMPLETE_HEADER {
+            return None;
+        }
+        let generation = lines.next()?;
+        let generation_num = parse_canonical_generation_id(generation)?;
+        if generation_num == INSTALLER_GEN_NUM {
+            return None;
+        }
+        let digest = lines.next()?;
+        if !is_blake3_hex(digest) || lines.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            generation: format!("gen-{generation_num:04}"),
+            generation_num,
+            digest: digest.to_owned(),
+        })
+    }
+
+    pub fn render(&self) -> String {
+        format!("{INSTALL_COMPLETE_HEADER}\n{}\n{}\n", self.generation, self.digest)
+    }
+}
+
+pub fn parse_install_complete_marker(text: &str) -> Option<InstallCompleteMarker> {
+    InstallCompleteMarker::parse(text)
+}
+
+pub fn format_install_complete_marker(generation_num: u32, digest: &str) -> Option<String> {
+    if generation_num == INSTALLER_GEN_NUM || !is_blake3_hex(digest) {
+        return None;
+    }
+    Some(format!(
+        "{INSTALL_COMPLETE_HEADER}\ngen-{generation_num:04}\n{digest}\n"
+    ))
+}
+
+fn parse_canonical_generation_id(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let rest = trimmed.strip_prefix("gen-")?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = rest.parse().ok()?;
+    (format!("gen-{number:04}") == trimmed).then_some(number)
+}
+
+fn is_blake3_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// One generation's boot-menu projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootEntry {
@@ -2037,46 +2163,148 @@ pub struct BootEntry {
 
 impl BootEntry {
     pub fn from_manifest(manifest: &Manifest) -> Self {
+        let mut kernel_params = manifest.kernel_params.clone();
+        if !kernel_params.iter().any(|param| param.starts_with(BOOT_UNLOCK_PARAM)) {
+            kernel_params.push(format!("{BOOT_UNLOCK_PARAM}{}", manifest.unlock_policy.as_str()));
+        }
         Self {
             gen_num: manifest.gen_num,
             sysname: manifest.sysname.clone(),
             arch: manifest.arch,
             nvram: manifest.nvram.clone(),
             rootfs: manifest.rootfs.clone(),
-            kernel_params: manifest.kernel_params.clone(),
+            kernel_params,
         }
+    }
+
+    pub fn is_installer(&self) -> bool {
+        self.gen_num == INSTALLER_GEN_NUM
+    }
+
+    /// Selected-generation unlock policy carried in the stanza's synthetic
+    /// `r9_unlock=` kernel parameter (legacy manual BootEntry values default
+    /// to passphrase; the factory installer defaults to ephemeral).
+    pub fn unlock_policy(&self) -> UnlockPolicy {
+        if let Some(policy) = self.kernel_params.iter().rev().find_map(|param| {
+            param.strip_prefix(BOOT_UNLOCK_PARAM).and_then(parse_unlock_policy)
+        }) {
+            return policy;
+        }
+        if self.is_installer() { UnlockPolicy::Ephemeral } else { UnlockPolicy::Passphrase }
     }
 }
 
+/// Maps a boot key to the underscore form the kernel and activation read,
+/// accepting legacy dotted `r9.*` spellings.
+pub fn canonical_plan9_key(key: &str) -> Option<&'static str> {
+    match key.trim() {
+        "r9_generation" | "r9.generation" => Some("r9_generation"),
+        "r9_nvram" | "r9.nvram" => Some("r9_nvram"),
+        "r9_rootfs" | "r9.rootfs" => Some("r9_rootfs"),
+        "r9_config" | "r9.config" => Some("r9_config"),
+        "r9_unlock" | "r9.unlock" => Some("r9_unlock"),
+        _ => None,
+    }
+}
+
+/// Rewrites legacy dotted `r9.*` keys to the underscore keys boot reads,
+/// leaving comments, sections and real kernel parameters untouched.
+pub fn normalize_plan9_ini(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let newline = if line.ends_with('\n') { "\n" } else { "" };
+        let body = line.trim_end_matches('\n');
+        let trimmed = body.trim_start();
+        let replacement = if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            None
+        } else {
+            body.split_once('=').and_then(|(key, value)| {
+                canonical_plan9_key(key).map(|canonical| {
+                    let indent = &body[..body.len() - trimmed.len()];
+                    format!("{indent}{canonical}={value}")
+                })
+            })
+        };
+        match replacement {
+            Some(line) => {
+                out.push_str(&line);
+                out.push_str(newline);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// Parses plan9.ini key=value lines, normalizing legacy dotted aliases.
+pub fn parse_plan9_ini_keys(text: &str) -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = canonical_plan9_key(key).unwrap_or(key.trim()).to_owned();
+        keys.insert(key, value.trim().to_owned());
+    }
+    keys
+}
+
 /// Build the `9fat/plan9.ini` rollback menu newest first. Keep the requested
-/// default even outside the limit, or default to the newest entry if absent.
+/// default even outside the limit, always retain gen-0000 (factory
+/// installer), or default to the newest entry if the requested default is
+/// absent.
 pub fn synthesize_plan9_ini(
     entries: &[BootEntry],
     default_gen: u32,
     max_generations: usize,
 ) -> String {
-    let mut selected: Vec<&BootEntry> = entries.iter().collect();
-    selected.sort_by_key(|entry| std::cmp::Reverse(entry.gen_num));
-    selected.truncate(max_generations.max(1));
-    if !selected.iter().any(|entry| entry.gen_num == default_gen)
-        && let Some(default) = entries.iter().find(|entry| entry.gen_num == default_gen)
+    let installer = entries.iter().find(|entry| entry.gen_num == INSTALLER_GEN_NUM);
+    let mut configured: Vec<&BootEntry> =
+        entries.iter().filter(|entry| entry.gen_num != INSTALLER_GEN_NUM).collect();
+    configured.sort_by_key(|entry| std::cmp::Reverse(entry.gen_num));
+    configured.truncate(max_generations.max(1));
+    if !configured.iter().any(|entry| entry.gen_num == default_gen)
+        && let Some(default) = entries
+            .iter()
+            .find(|entry| entry.gen_num == default_gen && entry.gen_num != INSTALLER_GEN_NUM)
     {
-        selected.push(default);
+        configured.push(default);
     }
-    selected.sort_by_key(|entry| std::cmp::Reverse(entry.gen_num));
+    configured.sort_by_key(|entry| std::cmp::Reverse(entry.gen_num));
+    let mut selected = configured;
+    if let Some(entry) = installer {
+        selected.push(entry);
+    }
+    if selected.is_empty() {
+        selected.extend(entries.iter());
+    }
     let default_entry = entries.iter().find(|entry| entry.gen_num == default_gen);
+    let effective_default = default_entry
+        .or_else(|| selected.first().copied())
+        .or_else(|| installer);
 
     let mut ini = String::from("# Generated by r9-rebuild: generation rollback menu\n[menu]\n");
     for entry in &selected {
-        ini.push_str(&format!(
-            "menuitem=gen{:04}, Plan r9 Generation {:04} ({}) [{}]\n",
-            entry.gen_num,
-            entry.gen_num,
-            entry.sysname,
-            entry.arch.as_str(),
-        ));
+        if entry.is_installer() {
+            ini.push_str(&format!(
+                "menuitem=gen{:04}, {INSTALLER_MENU_LABEL}\n",
+                entry.gen_num
+            ));
+        } else {
+            ini.push_str(&format!(
+                "menuitem=gen{:04}, Plan r9 Generation {:04} ({}) [{}]\n",
+                entry.gen_num,
+                entry.gen_num,
+                entry.sysname,
+                entry.arch.as_str(),
+            ));
+        }
     }
-    if let Some(default) = default_entry.or(selected.first().copied()) {
+    if let Some(default) = effective_default {
         ini.push_str(&format!("menudefault=gen{:04},3\n\n", default.gen_num));
     }
 
@@ -2088,14 +2316,31 @@ pub fn synthesize_plan9_ini(
         ini.push_str(&format!("[gen{:04}]\n", entry.gen_num));
         ini.push_str(&format!("bootfile={kernel}\n"));
         ini.push_str(&format!("sysname={}\n", entry.sysname));
-        ini.push_str(&format!("r9.generation=gen-{:04}\n", entry.gen_num));
-        ini.push_str(&format!("r9.nvram={}\n", entry.nvram));
+        ini.push_str(&format!("r9_generation=gen-{:04}\n", entry.gen_num));
+        ini.push_str(&format!("r9_nvram={}\n", entry.nvram));
         if let Some(rootfs) = &entry.rootfs {
-            ini.push_str(&format!("r9.rootfs={rootfs}\n"));
+            ini.push_str(&format!("r9_rootfs={rootfs}\n"));
         }
+        ini.push_str(&format!("r9_config={DEFAULT_CONFIG_PATH}\n"));
+        let mut has_unlock = false;
         for param in &entry.kernel_params {
+            if param.starts_with(BOOT_UNLOCK_PARAM) {
+                has_unlock = true;
+            }
             ini.push_str(&format!("{param}\n"));
         }
+        if !has_unlock {
+            ini.push_str(&format!("{BOOT_UNLOCK_PARAM}{}\n", entry.unlock_policy().as_str()));
+        }
+        let rootfs_alias = entry
+            .rootfs
+            .as_ref()
+            .map(|rootfs| format!(" r9.rootfs={rootfs}"))
+            .unwrap_or_default();
+        ini.push_str(&format!(
+            "# legacy dotted aliases accepted: r9.generation=gen-{:04} r9.nvram={}{} r9.config={DEFAULT_CONFIG_PATH}\n",
+            entry.gen_num, entry.nvram, rootfs_alias
+        ));
         ini.push('\n');
     }
     ini
@@ -2151,6 +2396,120 @@ impl GenerationRoot {
 
     pub fn plan9_ini_path(&self) -> PathBuf {
         self.root.join("n/9fat/plan9.ini")
+    }
+
+    pub fn install_complete_path(&self) -> PathBuf {
+        self.root.join(INSTALL_COMPLETE_REL_PATH)
+    }
+
+    /// Whether the dedicated gen-0000 installer generation is present.
+    pub fn installer_present(&self) -> bool {
+        self.gen_path(INSTALLER_GEN_NUM).is_dir()
+    }
+
+    /// The BLAKE3 digest recorded for `gen_num` (`digest.blake3`, else the
+    /// manifest header digest).
+    pub fn generation_digest(&self, gen_num: u32) -> Option<String> {
+        if let Ok(text) = fs::read_to_string(self.gen_path(gen_num).join("digest.blake3")) {
+            let digest = text.trim().to_owned();
+            if is_blake3_hex(&digest) {
+                return Some(digest);
+            }
+        }
+        self.read_manifest(gen_num)
+            .ok()
+            .map(|manifest| manifest.digest)
+            .filter(|digest| is_blake3_hex(digest))
+    }
+
+    /// Parses and validates `/cfg/r9/install-complete` against the on-disk
+    /// configured generation's digest.  A missing, torn, gen-0000 or
+    /// unbound marker reads as `None`.
+    pub fn read_install_complete(&self) -> Option<InstallCompleteMarker> {
+        let text = fs::read_to_string(self.install_complete_path()).ok()?;
+        let marker = InstallCompleteMarker::parse(&text)?;
+        if marker.generation_num == INSTALLER_GEN_NUM {
+            return None;
+        }
+        let digest = self.generation_digest(marker.generation_num)?;
+        (digest.eq_ignore_ascii_case(&marker.digest)).then_some(marker)
+    }
+
+    /// Writes `/cfg/r9/install-complete` bound to `gen_num`'s digest and
+    /// manifest.  Only a configured generation (gen-0001+) can be marked.
+    pub fn write_install_complete(
+        &self,
+        gen_num: u32,
+    ) -> Result<InstallCompleteMarker, GenerationError> {
+        if gen_num == INSTALLER_GEN_NUM {
+            return Err(GenerationError::UnknownGeneration(format!("gen-{gen_num:04}")));
+        }
+        let manifest = self.read_manifest(gen_num)?;
+        let digest = self.generation_digest(gen_num).ok_or_else(|| {
+            GenerationError::Io(format!("gen-{gen_num:04} has no digest for install-complete"))
+        })?;
+        let marker = InstallCompleteMarker {
+            generation: format!("gen-{gen_num:04}"),
+            generation_num: gen_num,
+            digest: digest.clone(),
+        };
+        if marker.digest != manifest.digest {
+            return Err(GenerationError::Io(format!(
+                "gen-{gen_num:04}: digest.blake3 {digest} does not match manifest {}",
+                manifest.digest
+            )));
+        }
+        rewrite_file(&self.install_complete_path(), marker.render().as_bytes())?;
+        Ok(marker)
+    }
+
+    /// Records a completed install and refreshes the boot-menu default.
+    /// Call after `write_current(gen_num)` on the install path.
+    pub fn mark_install_complete(
+        &self,
+        gen_num: u32,
+        max_generations: usize,
+    ) -> Result<InstallCompleteMarker, GenerationError> {
+        let marker = self.write_install_complete(gen_num)?;
+        self.write_boot_menu(gen_num, max_generations)?;
+        Ok(marker)
+    }
+
+    /// Keeps the marker and rollback menu default synchronized with
+    /// `/cfg/r9/current` after install, switch or rollback.  The orchestrator
+    /// (install/switch/rollback and the resident supervisor's `set_current`)
+    /// must call this after moving `current`.
+    pub fn refresh_boot_menu_for_current(
+        &self,
+        max_generations: usize,
+    ) -> Result<(), GenerationError> {
+        if let Some(current) = self.read_current()
+            && current >= 1
+            && self.read_manifest(current).is_ok()
+        {
+            self.write_install_complete(current)?;
+            return self.write_boot_menu(current, max_generations);
+        }
+        self.refresh_boot_menu(max_generations)
+    }
+
+    /// Rewrites the menu using the validated marker (configured default) or
+    /// gen-0000 (no valid marker) when the installer generation is present.
+    pub fn refresh_boot_menu(&self, max_generations: usize) -> Result<(), GenerationError> {
+        let default_gen = if let Some(marker) = self.read_install_complete() {
+            marker.generation_num
+        } else if self.installer_present() {
+            INSTALLER_GEN_NUM
+        } else if let Some(current) = self.read_current().filter(|number| *number >= 1) {
+            current
+        } else {
+            self.list()
+                .into_iter()
+                .filter(|number| *number >= 1)
+                .max()
+                .ok_or_else(|| GenerationError::UnknownGeneration(INSTALLER_GEN_ID.to_owned()))?
+        };
+        self.write_boot_menu(default_gen, max_generations)
     }
 
     pub fn gen_path(&self, gen_num: u32) -> PathBuf {
@@ -2394,21 +2753,62 @@ impl GenerationRoot {
     }
 
     /// Rewrites `9fat/plan9.ini` from every committed generation's manifest.
+    /// gen-0000 is always retained; with no valid install-complete marker it
+    /// is the default, and after install the validated marker-bound
+    /// configured generation is the default.
     pub fn write_boot_menu(
         &self,
         default_gen: u32,
         max_generations: usize,
     ) -> Result<(), GenerationError> {
-        let entries: Vec<BootEntry> = self
+        let mut entries: Vec<BootEntry> = self
             .list()
             .into_iter()
             .filter_map(|gen_num| self.read_manifest(gen_num).ok())
             .map(|manifest| BootEntry::from_manifest(&manifest))
             .collect();
-        if !entries.iter().any(|entry| entry.gen_num == default_gen) {
+        if self.installer_present() && !entries.iter().any(|entry| entry.is_installer()) {
+            let arch = entries
+                .iter()
+                .max_by_key(|entry| entry.gen_num)
+                .map(|entry| entry.arch)
+                .unwrap_or(Arch::X86_64);
+            entries.push(BootEntry {
+                gen_num: INSTALLER_GEN_NUM,
+                sysname: "installer".to_owned(),
+                arch,
+                nvram: "ram-ephemeral".to_owned(),
+                rootfs: None,
+                kernel_params: vec![format!("{BOOT_UNLOCK_PARAM}ephemeral")],
+            });
+        }
+        if entries.is_empty() {
             return Err(GenerationError::UnknownGeneration(format!("gen-{default_gen:04}")));
         }
-        let ini = synthesize_plan9_ini(&entries, default_gen, max_generations);
+        let installer_present = self.installer_present()
+            || entries.iter().any(|entry| entry.is_installer());
+        let marker = self.read_install_complete();
+        let effective_default = if installer_present {
+            match marker {
+                Some(marker)
+                    if entries.iter().any(|entry| entry.gen_num == marker.generation_num) =>
+                {
+                    marker.generation_num
+                }
+                Some(_) => default_gen,
+                None => INSTALLER_GEN_NUM,
+            }
+        } else if let Some(marker) = marker {
+            marker.generation_num
+        } else {
+            default_gen
+        };
+        if !entries.iter().any(|entry| entry.gen_num == effective_default) {
+            return Err(GenerationError::UnknownGeneration(format!(
+                "gen-{effective_default:04}"
+            )));
+        }
+        let ini = synthesize_plan9_ini(&entries, effective_default, max_generations);
         rewrite_boot_menu(&self.plan9_ini_path(), ini.as_bytes())
     }
 
@@ -2423,6 +2823,7 @@ impl GenerationRoot {
         nums.sort_unstable_by(|a, b| b.cmp(a));
         let mut kept: BTreeSet<u32> = nums.iter().take(retention.max(1)).copied().collect();
         kept.extend(protect.iter().copied());
+        kept.insert(INSTALLER_GEN_NUM);
         let mut removed = Vec::new();
         for gen_num in nums {
             if kept.contains(&gen_num) {
@@ -2447,10 +2848,11 @@ impl GenerationRoot {
                 .list()
                 .into_iter()
                 .rev()
+                .filter(|number| *number != INSTALLER_GEN_NUM)
                 .find(|number| current.is_none_or(|current| *number < current))
                 .ok_or(GenerationError::NoPreviousGeneration)?,
         };
-        if !self.gen_path(target).is_dir() {
+        if target == INSTALLER_GEN_NUM || !self.gen_path(target).is_dir() {
             return Err(GenerationError::UnknownGeneration(format!("gen-{target:04}")));
         }
         if current == Some(target) {

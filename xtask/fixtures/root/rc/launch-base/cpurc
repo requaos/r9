@@ -15,6 +15,10 @@
 #
 # A root with no generation — no /cfg/r9/current — gets no activation.
 
+r9_boot_route
+if(~ $r9_boot_route_kind installer)
+	r9_installer_session
+
 /bin/factotum
 if(/bin/test -e /dev/virtio-ports/cc){
 	/bin/r9-cc /dev/virtio-ports/cc >/sys/log/r9-cc >[2=1] &

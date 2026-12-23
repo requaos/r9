@@ -11,6 +11,11 @@
 # generation gets one from that configuration, by `r9-rebuild install`;
 # then init is exec'd with the words this file was given.
 #
+# Dedicated installer images carry /cfg/r9/generations/gen-0000.  On those
+# images the bootstrap never mutates the node: explicit gen-0000 selection
+# (or no valid /cfg/r9/install-complete marker) enters the minimal installer
+# session in termrc/cpurc, while a valid marker routes a configured boot.
+#
 # The activation is not started here.  init's newns makes a name space
 # of its own and leaves behind everything bound before it, so the
 # activation runs from init's first rc round, /rc/bin/termrc or
@@ -32,13 +37,38 @@ init=/arm64/init
 # A root with no /cfg/r9 is not the launch base's: init, and no word.
 if(! $bin/test -e /cfg/r9) exec $init $*
 
-# A generation is current already: nothing to install.
+# Installer generation present: route without installing or changing data.
+# Marker validation mirrors inst::installer_route and rcmain; a missing,
+# torn or unbound marker leaves the boot to gen-0000.
+installer=/cfg/r9/generations/gen-0000/installer.manifest
+if($bin/test -e $installer){
+	if($bin/test -e /cfg/r9/install-complete){
+		marker=`{$bin/cat /cfg/r9/install-complete}
+		if(~ $#marker 3){
+			if(~ $marker(1) R9INSTALL01){
+				gen=$marker(2)
+				digest=$marker(3)
+				if(~ $gen gen-*){
+					if(! ~ $gen gen-0000){
+						if($bin/test -e /cfg/r9/generations/$gen/digest.blake3){
+							ondisk=`{$bin/cat /cfg/r9/generations/$gen/digest.blake3}
+							if(~ $digest $ondisk) marker_ok=1
+						}
+					}
+				}
+			}
+		}
+	}
+	exec $init $*
+}
+
+# Legacy launch-base behavior for roots without gen-0000: a generation is
+# current already, or the configuration is installed on first boot.
 if($bin/test -e /cfg/r9/current) exec $init $*
 
 config=/cfg/r9/configuration.nix
 if($bin/test -e '#e/r9_config') config=`{$bin/cat '#e/r9_config'}
-
-# No configuration on the root: init, and a shell with no generation.
+if(! ~ $#config 1) config=/cfg/r9/configuration.nix
 if(! $bin/test -e $config) exec $init $*
 
 if(! $bin/r9-rebuild install --config $config --yes)

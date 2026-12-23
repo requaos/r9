@@ -8,6 +8,12 @@
 #     arch,                     # "aarch64" | "x86_64" (also arm64/amd64/x86-64)
 #     kernelProfile,            # boot.kernelProfile the image is built for
 #     bootstrap ? false,        # true: no gen-0001; first boot installs in guest
+#     installerMode ? null,     # "none" | "full" | "tiny"; null = "full" when
+#                               # bootstrap, else "none".  Stages gen-0000 under
+#                               # cfg/r9/generations/gen-0000 (factory installer);
+#                               # configured images get install-complete bound to
+#                               # gen-0001.  "tiny" omits the local package store
+#                               # on bootstrap images (remote acquisition wiring).
 #     baseManifest ? null,      # override; default desktop-base for *desktop
 #                               # kernel profiles, else bootfs (arm64) / chain (amd64)
 #     sizeMiB ? 1024,           # root Fossil image size (MiB)
@@ -366,6 +372,13 @@ let
       arch = args.arch;
       kernelProfile = args.kernelProfile;
       bootstrap = args.bootstrap or false;
+      installerModeRaw =
+        args.installerMode or (if bootstrap then "full" else "none");
+      installerMode =
+        if builtins.elem installerModeRaw [ "none" "full" "tiny" ]
+        then installerModeRaw
+        else throw "r9Image: installerMode must be none, full or tiny (got ${toString installerModeRaw})";
+      installerEnabled = installerMode != "none";
       baseManifest = args.baseManifest or null;
       sizeMiB = args.sizeMiB or 1024;
       budgetMiB = args.budgetMiB or 128;
@@ -377,6 +390,23 @@ let
 
       ai = archInfo arch;
       manifestName = pickBaseManifest { inherit ai kernelProfile baseManifest; };
+
+      # gen-0000 installer binaries are the minimal wizard runtime, not the
+      # configured package closure: inst, factotum, and meshsetup when its
+      # example crate exists (the orchestrator adds it to r9pkgs/profile).
+      installerPrograms =
+        if !installerEnabled then [ ]
+        else lib.filter
+          (prog: builtins.pathExists
+            (root + "/sys/src/libstd_r9/examples/${prog}/Cargo.toml"))
+          [ "inst" "factotum" "meshsetup" ];
+      installerProgramLocks =
+        if !installerEnabled then [ ]
+        else lib.filter (path: builtins.pathExists path)
+          (map (prog: root + "/sys/src/libstd_r9/examples/${prog}/Cargo.lock")
+            installerPrograms);
+      installerDigest =
+        builtins.hashString "sha256" "r9-installer-${ai.nixArch}-${installerMode}";
 
       primaryBundle = collectConfigFiles configuration "cfg/r9/configuration.user.nix";
       configurationPath = primaryBundle.configurationPath;
@@ -476,7 +506,9 @@ let
 
       stageVendorLocks = lockFilesFor (
         [ (root + "/Cargo.lock") ]
-        ++ (if cratesToBuild != [ ] then [ toolchainLockFile ] else [ ])
+        ++ (if cratesToBuild != [ ] || (installerEnabled && installerPrograms != [ ])
+            then [ toolchainLockFile ] else [ ])
+        ++ installerProgramLocks
         ++ map (c: root + "/sys/src/libstd_r9/examples/${c}/Cargo.lock")
           cratesToBuild);
       stageVendor = mkVendor "image-${ai.nixArch}-${manifestName}" stageVendorLocks;
@@ -570,6 +602,88 @@ let
 EOF
         chmod 0644 stage/${s.dest}
       '') configSpecs;
+
+      installerStageCommands =
+        if !installerEnabled then ""
+        else ''
+          # ---- gen-0000: dedicated factory installer generation ----------
+          # Minimal installer namespace: no configured desktop session units,
+          # no CPU/export listeners and no authenticated state.  The wizard
+          # (inst) and r9-rebuild/meshsetup live in the generation's sw tree;
+          # termrc/cpurc bind gen-0000/sw/$cputype/bin in the installer session.
+          mkdir -p stage/cfg/r9/generations/gen-0000/svc \
+            stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin
+          chmod 0755 stage/cfg/r9/generations/gen-0000 \
+            stage/cfg/r9/generations/gen-0000/svc \
+            stage/cfg/r9/generations/gen-0000/sw \
+            stage/cfg/r9/generations/gen-0000/sw/${ai.objtype} \
+            stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin
+          ${lib.concatMapStringsSep "\n" (prog: ''
+            "$XTASK" std --arch ${ai.xtaskArch} --program ${lib.escapeShellArg prog}
+            cp -L "target/std/${ai.archDir}/${prog}.elf" \
+              "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/${prog}"
+            chmod 0755 "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/${prog}"
+          '') installerPrograms}
+          if [ -e elfs/r9-rebuild.elf ]; then
+            cp -L elfs/r9-rebuild.elf \
+              stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
+            chmod 0755 stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
+          else
+            "$XTASK" std --arch ${ai.xtaskArch} --program r9-rebuild
+            cp -L target/std/${ai.archDir}/r9-rebuild.elf \
+              stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
+            chmod 0755 stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
+          fi
+          for prog in rc bind cat echo coreutils; do
+            if [ -e "elfs/$prog.elf" ]; then
+              cp -L "elfs/$prog.elf" \
+                "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/$prog"
+              chmod 0755 "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/$prog"
+            fi
+          done
+          printf '%s\n' \
+            'R9INSTALLER01' \
+            'mode=${installerMode}' \
+            'arch=${ai.nixArch}' \
+            'generation=gen-0000' \
+            'marker=/cfg/r9/install-complete' \
+            > stage/cfg/r9/generations/gen-0000/installer.manifest
+          chmod 0644 stage/cfg/r9/generations/gen-0000/installer.manifest
+          printf '%s\n' \
+            '# version=1 gen=0 sysname=installer domain=glenda.r9 arch=${ai.nixArch} nvram=ram-ephemeral rootfs= kernel= unlock=ephemeral digest=${installerDigest}' \
+            > stage/cfg/r9/generations/gen-0000/service.manifest
+          chmod 0644 stage/cfg/r9/generations/gen-0000/service.manifest
+          printf '%s\n' '${installerDigest}' \
+            > stage/cfg/r9/generations/gen-0000/digest.blake3
+          chmod 0644 stage/cfg/r9/generations/gen-0000/digest.blake3
+          cat > stage/cfg/r9/generations/gen-0000/svc/plan9.ini.frag <<'EOF'
+bootargs=fossil!#S/sdF0/fossil
+fossilbudget=64
+meshscale=
+debug=
+smp=2
+console=uart
+aeadloopback=false
+r9_unlock=ephemeral
+EOF
+          cat > stage/cfg/r9/generations/gen-0000/svc/installer.namespace <<'EOF'
+# Minimal gen-0000 installer namespace: no #I/#l network binds, no
+# authenticated desktop session, no CPU/export listeners.
+bind -c #e /env
+bind #d /fd
+bind #p /proc
+bind -c #s /srv
+bind -a #c /dev
+bind /cfg/r9/generations/gen-0000/sw/$objtype/bin /bin
+EOF
+          chmod 0644 stage/cfg/r9/generations/gen-0000/svc/plan9.ini.frag \
+            stage/cfg/r9/generations/gen-0000/svc/installer.namespace
+          if [ -d sys/src/libstd_r9/examples/inst/assets ]; then
+            mkdir -p stage/cfg/r9/generations/gen-0000/inst
+            cp -R sys/src/libstd_r9/examples/inst/assets \
+              stage/cfg/r9/generations/gen-0000/inst/assets
+          fi
+        '';
 
       stageNative = baseNative ++ [ pkgs.python3 ];
 
@@ -712,6 +826,8 @@ for item in data["extraFiles"]:
     os.chmod(dest, int(item.get("mode", "0644"), 8))
 PY
 
+          ${installerStageCommands}
+
           if [ ${if faultDeleteBlob then "1" else "0"} = "1" ]; then
             rm -f stage/cfg/r9/pkgs-store/*
           fi
@@ -732,6 +848,25 @@ PY
             ${hostTools}/bin/r9-rebuild install \
               --config "$PWD/stage/cfg/r9/configuration.nix" \
               --root "$PWD/stage" --yes --arch ${ai.nixArch}
+          fi
+
+          # A configured image that carries the factory installer generation
+          # boots configured only with an explicit install-complete marker
+          # bound to its current generation.
+          if [ ${if installerEnabled && !bootstrap then "1" else "0"} = "1" ]; then
+            cur=$(${pkgs.coreutils}/bin/cat stage/cfg/r9/current)
+            digest=$(${pkgs.coreutils}/bin/cat "stage/cfg/r9/generations/$cur/digest.blake3")
+            printf 'R9INSTALL01\n%s\n%s\n' "$cur" "$digest" \
+              > stage/cfg/r9/install-complete
+            chmod 0644 stage/cfg/r9/install-complete
+          fi
+
+          # Tiny installer: validation used the local package store, but the
+          # shipped bootstrap image carries no default package set; the guest
+          # fetches the verified remote index/closure after networking.
+          if [ ${if installerMode == "tiny" && bootstrap then "1" else "0"} = "1" ]; then
+            rm -f stage/cfg/r9/pkgs-store/*
+            rm -f stage/cfg/r9/pkgs.idx
           fi
 
           find stage -exec ${pkgs.coreutils}/bin/touch -h \
@@ -782,6 +917,8 @@ PY
             "objtype": ${builtins.toJSON ai.objtype},
             "kernelProfile": ${builtins.toJSON kernelProfile},
             "bootstrap": ${if bootstrap then "true" else "false"},
+            "installerMode": ${builtins.toJSON installerMode},
+            "installerGeneration": ${if installerEnabled then "\"gen-0000\"" else "null"},
             "baseManifest": ${builtins.toJSON manifestName},
             "rootImage": "root.img",
             "indexImage": ${if hasIndex then "\"index.img\"" else "null"},
@@ -798,7 +935,8 @@ PY
         passthru = {
           inherit (ai) nixArch objtype buildDir;
           arch = ai.nixArch;
-          inherit kernelProfile bootstrap closure hasIndex indexDevice;
+          inherit kernelProfile bootstrap closure hasIndex indexDevice installerMode;
+          installerGeneration = if installerEnabled then "gen-0000" else null;
           baseManifest = manifestName;
           rootImage = "root.img";
           indexImage = if hasIndex then "index.img" else null;
@@ -957,6 +1095,89 @@ PY
       touch $out
     '';
 
+  mkInstallerPin = { arch, kernelProfile, mode }:
+    let
+      args = {
+        configuration = singleConfig;
+        inherit arch kernelProfile;
+        bootstrap = true;
+        installerMode = mode;
+      };
+      parts = mkParts args;
+      ai = parts.ai;
+    in
+    pkgs.runCommand "r9-image-pin-installer-${mode}-${ai.nixArch}" {
+      nativeBuildInputs = [
+        pkgs.bash pkgs.coreutils pkgs.gnutar pkgs.gnugrep pkgs.diffutils
+      ];
+    } ''
+      set -euo pipefail
+      mkdir stage
+      ${pkgs.gnutar}/bin/tar -xpf ${parts.stage}/stage.tar -C stage
+      test -f stage/cfg/r9/generations/gen-0000/installer.manifest
+      ${pkgs.gnugrep}/bin/grep -qx 'R9INSTALLER01' \
+        stage/cfg/r9/generations/gen-0000/installer.manifest
+      ${pkgs.gnugrep}/bin/grep -qx 'mode=${mode}' \
+        stage/cfg/r9/generations/gen-0000/installer.manifest
+      test -f stage/cfg/r9/generations/gen-0000/service.manifest
+      ${pkgs.gnugrep}/bin/grep -q 'gen=0 .*nvram=ram-ephemeral .*unlock=ephemeral' \
+        stage/cfg/r9/generations/gen-0000/service.manifest
+      if ${pkgs.gnugrep}/bin/grep -Eq 'UNIT id=(cpusrv|exportfs|rio|beacon)' \
+        stage/cfg/r9/generations/gen-0000/service.manifest; then
+        echo "r9Image installer pin: gen-0000 carries a desktop/remote unit" >&2
+        exit 1
+      fi
+      test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/inst
+      test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
+      test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/factotum
+      test -f stage/cfg/r9/generations/gen-0000/svc/installer.namespace
+      if ${pkgs.gnugrep}/bin/grep -Eq '#(I|l)' \
+        stage/cfg/r9/generations/gen-0000/svc/installer.namespace; then
+        echo "r9Image installer pin: gen-0000 namespace has network binds" >&2
+        exit 1
+      fi
+      test ! -e stage/cfg/r9/current
+      test ! -e stage/cfg/r9/install-complete
+      test ! -e stage/cfg/r9/generations/gen-0001
+      ${pkgs.gnugrep}/bin/grep -q '"installerMode": "${mode}"' ${parts.image}/meta.json
+      ${pkgs.gnugrep}/bin/grep -q '"installerGeneration": "gen-0000"' ${parts.image}/meta.json
+      if [ ${if mode == "tiny" then "1" else "0"} = "1" ]; then
+        test ! -e stage/cfg/r9/pkgs.idx
+        test -z "$(${pkgs.findutils}/bin/find stage/cfg/r9/pkgs-store -type f -print -quit)"
+      fi
+      touch $out
+    '';
+
+  mkConfiguredInstallerPin = { arch, kernelProfile }:
+    let
+      args = {
+        configuration = singleConfig;
+        inherit arch kernelProfile;
+        bootstrap = false;
+        installerMode = "full";
+      };
+      parts = mkParts args;
+      ai = parts.ai;
+    in
+    pkgs.runCommand "r9-image-pin-configured-installer-${ai.nixArch}" {
+      nativeBuildInputs = [
+        pkgs.bash pkgs.coreutils pkgs.gnutar pkgs.gnugrep pkgs.diffutils
+      ];
+    } ''
+      set -euo pipefail
+      mkdir stage
+      ${pkgs.gnutar}/bin/tar -xpf ${parts.stage}/stage.tar -C stage
+      test -f stage/cfg/r9/generations/gen-0000/installer.manifest
+      test -f stage/cfg/r9/generations/gen-0000/service.manifest
+      test -f stage/cfg/r9/generations/gen-0001/service.manifest
+      ${pkgs.gnugrep}/bin/grep -qx gen-0001 stage/cfg/r9/current
+      ${pkgs.gnugrep}/bin/grep -qx 'R9INSTALL01' stage/cfg/r9/install-complete
+      ${pkgs.gnugrep}/bin/grep -qx 'gen-0001' stage/cfg/r9/install-complete
+      test "$(${pkgs.coreutils}/bin/tail -n 1 stage/cfg/r9/install-complete)" = \
+        "$(${pkgs.coreutils}/bin/cat stage/cfg/r9/generations/gen-0001/digest.blake3)"
+      touch $out
+    '';
+
   mkBootstrapPin = { arch, kernelProfile }:
     let
       args = {
@@ -997,6 +1218,12 @@ in
       mkSinglePackagePin { arch = "x86_64"; kernelProfile = "q35"; };
     bootstrapAarch64 =
       mkBootstrapPin { arch = "aarch64"; kernelProfile = "virt"; };
+    installerFullAarch64 =
+      mkInstallerPin { arch = "aarch64"; kernelProfile = "virt"; mode = "full"; };
+    installerTinyX86_64 =
+      mkInstallerPin { arch = "x86_64"; kernelProfile = "q35"; mode = "tiny"; };
+    configuredInstallerAarch64 =
+      mkConfiguredInstallerPin { arch = "aarch64"; kernelProfile = "virt"; };
     desktopBaseTermrcAarch64 =
       mkDesktopTermrcPin { arch = "aarch64"; kernelProfile = "virtdesktop"; };
     # Expected to fail: exercises the build-time closure/blob assertion.

@@ -22,10 +22,98 @@ fn sigexit
 # §2) — or a 120-second timeout, so the generation's binaries are bound
 # before the session execs anything.  The activation's own lines stay on
 # the console as boot-activate prints them.
+# Boot-generation routing (WS-A): gen-0000 is the factory installer.  A
+# configured boot requires the explicit validated /cfg/r9/install-complete
+# marker binding a configured generation to its digest; /cfg/r9/current alone
+# is never trusted.  Explicit gen-0000 selection always enters the wizard.
+fn r9_boot_route {
+	r9_boot_route_kind=legacy
+	r9_boot_selected=()
+	if(/bin/test -e '#e/r9_generation')
+		r9_boot_selected=`{/bin/cat '#e/r9_generation'}
+	if not if(/bin/test -e '#e/r9.generation')
+		r9_boot_selected=`{/bin/cat '#e/r9.generation'}
+	if(/bin/test -e /cfg/r9/generations/gen-0000/installer.manifest){
+		r9_boot_marker_ok=0
+		if(/bin/test -e /cfg/r9/install-complete){
+			r9_boot_marker=`{/bin/cat /cfg/r9/install-complete}
+			if(~ $#r9_boot_marker 3){
+				if(~ $r9_boot_marker(1) R9INSTALL01){
+					r9_boot_marker_gen=$r9_boot_marker(2)
+					r9_boot_marker_digest=$r9_boot_marker(3)
+					if(~ $r9_boot_marker_gen gen-*){
+						if(! ~ $r9_boot_marker_gen gen-0000){
+							if(/bin/test -e /cfg/r9/generations/$r9_boot_marker_gen/digest.blake3){
+								r9_boot_digest=`{/bin/cat /cfg/r9/generations/$r9_boot_marker_gen/digest.blake3}
+								if(~ $r9_boot_marker_digest $r9_boot_digest)
+									r9_boot_marker_ok=1
+							}
+						}
+					}
+				}
+			}
+		}
+		if(~ $r9_boot_selected gen-0000){
+			r9_boot_route_kind=installer
+		}
+		if not {
+			if(~ $r9_boot_marker_ok 1){
+				r9_boot_route_kind=configured
+			}
+			if not {
+				r9_boot_route_kind=installer
+			}
+		}
+	}
+}
+
+# Minimal gen-0000 installer session: no network binds (#I/#l), no normal
+# authenticated desktop login, no remote CPU/export listeners, no configured
+# generation units.  Only the installer binaries, factotum and the wizard run.
+fn r9_installer_session {
+	if(/bin/test -d /cfg/r9/generations/gen-0000/sw/$cputype/bin)
+		/bin/bind -b /cfg/r9/generations/gen-0000/sw/$cputype/bin /bin
+	if(/bin/test -e /dev/draw)
+		/bin/bind '#i' /dev/draw
+	if(/bin/test -x /bin/factotum)
+		/bin/factotum
+	if(/bin/test -x /bin/ramfs){
+		if(/bin/test -d /n/dom)
+			/bin/ramfs -m /n/dom
+	}
+	path=(/bin /$cputype/bin /rc/bin .)
+	if(/bin/test -x /bin/inst)
+		exec /bin/inst
+	/bin/echo 'r9-installer: /bin/inst not found; starting minimal recovery shell'
+	exec /bin/rc -i
+}
+
 fn r9_activate {
+	r9_boot_route
+	if(~ $r9_boot_route_kind installer)
+		r9_installer_session
 	r9_activate_verdict=''
 	if(/bin/test -e /cfg/r9/current){
-		/bin/r9-rebuild boot-activate &
+		r9_activate_gen=()
+		r9_activate_nvram=()
+		if(/bin/test -e '#e/r9_generation')
+			r9_activate_gen=`{/bin/cat '#e/r9_generation'}
+		if not if(/bin/test -e '#e/r9.generation')
+			r9_activate_gen=`{/bin/cat '#e/r9.generation'}
+		if(/bin/test -e '#e/r9_nvram')
+			r9_activate_nvram=`{/bin/cat '#e/r9_nvram'}
+		if not if(/bin/test -e '#e/r9.nvram')
+			r9_activate_nvram=`{/bin/cat '#e/r9.nvram'}
+		if(~ $#r9_activate_gen 1){
+			if(~ $#r9_activate_nvram 1)
+				/bin/r9-rebuild boot-activate --gen $r9_activate_gen --nvram $r9_activate_nvram &
+			if not
+				/bin/r9-rebuild boot-activate --gen $r9_activate_gen &
+		}
+		if not if(~ $#r9_activate_nvram 1)
+			/bin/r9-rebuild boot-activate --nvram $r9_activate_nvram &
+		if not
+			/bin/r9-rebuild boot-activate &
 		r9_activate_pid=$apid
 		r9_activate_now=`{/bin/cat '#c/time'}
 		if(~ $#r9_activate_now 0){
