@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::ext::{decode_ext_msg, encode_ext_msg, HAS_PAYLOAD};
 use crate::fcall::{
-    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid,
-    STREAM_CREDIT, STREAM_DATA, STREAM_FIN, STREAM_OPEN_READ, STREAM_OPEN_WRITE,
-    VERSION, VERSION_EXTENDED, VolatilityClass,
+    EXT_HEADER_LEN, EXT_IO_HDR_SZ, FEAT_DATAGRAM_WINDOW, FEAT_KNOWN, FEAT_MULTIPATH, FEAT_SACK_NACK,
+    FID_CURRENT, HEADER_LEN, IO_HDR_SZ, Msg, NOFID, Qid, STREAM_CREDIT, STREAM_DATA, STREAM_FIN,
+    STREAM_OPEN_READ, STREAM_OPEN_WRITE, VERSION, VERSION_EXTENDED, VolatilityClass,
 };
 use crate::frame::{read_message, write_message};
 use crate::stat::{DMDIR, Stat};
@@ -358,12 +358,37 @@ fn stream_mark_exts<H: Handler>(msize: usize, handler: &H, fid: &Fid<H::Aux>, ex
     }
 }
 
+fn feature_dependency_closure(mut mask: u32) -> u32 {
+    mask &= FEAT_KNOWN;
+    loop {
+        let before = mask;
+        if mask & FEAT_SACK_NACK != 0 && mask & FEAT_DATAGRAM_WINDOW == 0 {
+            mask &= !FEAT_SACK_NACK;
+        }
+        if mask & FEAT_MULTIPATH != 0
+            && mask & (FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+                != (FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK)
+        {
+            mask &= !FEAT_MULTIPATH;
+        }
+        if mask == before {
+            return mask;
+        }
+    }
+}
+
+fn negotiate_features(client_offer: u32, server_supported: u32) -> u32 {
+    feature_dependency_closure(client_offer & server_supported)
+}
+
 /// A synchronous server's state across messages: the fid table and the
 /// negotiated msize, without the socket loop.
 pub struct Server<H: Handler> {
     msize: usize,
     fids: BTreeMap<u32, Fid<H::Aux>>,
     extended: bool,
+    epoch: u16,
+    supported_features: u32,
     streams: BTreeMap<u32, StreamRuntime>,
     lease_gens: BTreeMap<u64, u64>,
     callbacks: VecDeque<Msg>,
@@ -383,6 +408,8 @@ impl<H: Handler> Server<H> {
             msize: 16 * 1024 + IO_HDR_SZ,
             fids: BTreeMap::new(),
             extended: false,
+            epoch: 0,
+            supported_features: 0,
             streams: BTreeMap::new(),
             lease_gens: BTreeMap::new(),
             callbacks: VecDeque::new(),
@@ -397,6 +424,58 @@ impl<H: Handler> Server<H> {
     /// Whether the extended dialect was negotiated on this session.
     pub fn is_extended(&self) -> bool {
         self.extended
+    }
+
+    /// The server epoch carried by a feature-aware `Rversion`.
+    pub fn epoch(&self) -> u16 {
+        self.epoch
+    }
+
+    /// Set the server epoch carried by a feature-aware `Rversion`.
+    pub fn set_epoch(&mut self, epoch: u16) {
+        self.epoch = epoch;
+    }
+
+    /// The feature bits this server advertises; zero in P0.
+    pub fn supported_features(&self) -> u32 {
+        self.supported_features
+    }
+
+    /// Set the advertised feature policy for negotiation tests.
+    pub fn set_supported_features(&mut self, supported: u32) {
+        self.supported_features = supported;
+    }
+
+    fn negotiate_version(
+        &mut self,
+        tag: u16,
+        asked: u32,
+        version: Vec<u8>,
+        feature_mask: Option<u32>,
+    ) -> Msg {
+        let (reply_version, reply_msize) = if version == VERSION_EXTENDED {
+            self.extended = true;
+            self.msize = asked as usize;
+            (VERSION_EXTENDED.to_vec(), asked)
+        } else if version.starts_with(b"9P") {
+            self.extended = false;
+            self.msize = asked as usize;
+            (VERSION.to_vec(), asked)
+        } else {
+            self.extended = false;
+            self.msize = 0;
+            (b"unknown".to_vec(), 0)
+        };
+        match feature_mask {
+            Some(client_mask) => Msg::RversionFeature {
+                tag,
+                msize: reply_msize,
+                version: reply_version,
+                epoch: self.epoch,
+                feature_mask: negotiate_features(client_mask, self.supported_features),
+            },
+            None => Msg::Rversion { tag, msize: reply_msize, version: reply_version },
+        }
     }
 
     /// Answer one request.  A reply type handed in as a request is
@@ -511,19 +590,10 @@ impl<H: Handler> Server<H> {
         }
         let reply = match message {
             Msg::Tversion { msize: asked, version, .. } => {
-                if version == VERSION_EXTENDED {
-                    self.extended = true;
-                    self.msize = asked as usize;
-                    Msg::Rversion { tag, msize: asked, version: VERSION_EXTENDED.to_vec() }
-                } else if version.starts_with(b"9P") {
-                    self.extended = false;
-                    self.msize = asked as usize;
-                    Msg::Rversion { tag, msize: asked, version: VERSION.to_vec() }
-                } else {
-                    self.extended = false;
-                    self.msize = 0;
-                    Msg::Rversion { tag, msize: 0, version: b"unknown".to_vec() }
-                }
+                self.negotiate_version(tag, asked, version, None)
+            }
+            Msg::TversionFeature { msize: asked, version, feature_mask, .. } => {
+                self.negotiate_version(tag, asked, version, Some(feature_mask))
             }
             Msg::Tauth { afid, uname, aname, .. } => {
                 if self.fids.contains_key(&afid) {
@@ -1201,7 +1271,13 @@ where
         let was_extended = server.is_extended();
         let (reply, reply_exts) = server.step_ext(handler, message, &request_exts);
         let now_extended = server.is_extended();
-        let reply_bytes = if now_extended && !was_extended && matches!(reply, Msg::Rversion { .. }) {
+        let reply_bytes = if now_extended
+            && !was_extended
+            && matches!(
+                reply,
+                Msg::Rversion { .. } | Msg::RversionEpoch { .. } | Msg::RversionFeature { .. }
+            )
+        {
             reply.to_vec()
         } else if now_extended {
             encode_ext_msg(&reply, &reply_exts)
@@ -1247,6 +1323,7 @@ where
 mod tests {
     use super::*;
     use crate::NOTAG;
+    use crate::fcall::{FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS};
     use crate::frame::BAD_LENGTH;
     use crate::stat::DMDIR;
 
@@ -1570,6 +1647,146 @@ mod tests {
         let (result, replies, _) = talk(&wire(&[asked]), false);
         assert!(replies.is_empty());
         assert_eq!(result.unwrap_err().to_string(), "a reply the negotiated msize cannot carry");
+    }
+
+    #[test]
+    fn version_feature_tails_are_negotiated_and_legacy_stays_unchanged() {
+        let mut server = Server::<Sample>::new();
+        server.set_supported_features(FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK);
+        server.set_epoch(9);
+        let (reply, _) = server.handle_extended(
+            Msg::Tversion { tag: NOTAG, msize: 8216, version: VERSION.to_vec() },
+            &mut Sample::default(),
+        );
+        assert_eq!(reply, Msg::Rversion { tag: NOTAG, msize: 8216, version: VERSION.to_vec() });
+        assert_eq!(reply.to_vec().unwrap().len(), 19);
+
+        let offer = FEAT_DATAGRAM_WINDOW
+            | FEAT_SACK_NACK
+            | FEAT_MULTIPATH
+            | FEAT_RAS_CALLBACKS
+            | FEAT_PAGE_MANIFEST
+            | (1 << 6)
+            | (1 << 10);
+        let (reply, _) = server.handle_extended(
+            Msg::TversionFeature {
+                tag: 0x1234,
+                msize: 8216,
+                version: VERSION.to_vec(),
+                feature_mask: offer,
+            },
+            &mut Sample::default(),
+        );
+        let expected = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        assert_eq!(
+            reply,
+            Msg::RversionFeature {
+                tag: 0x1234,
+                msize: 8216,
+                version: VERSION.to_vec(),
+                epoch: 9,
+                feature_mask: expected,
+            }
+        );
+        let bytes = reply.to_vec().unwrap();
+        assert_eq!(bytes.len(), 25);
+        assert_eq!(&bytes[19..21], &9u16.to_le_bytes());
+        assert_eq!(&bytes[21..25], &expected.to_le_bytes());
+
+        let asked = Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8216,
+            version: VERSION.to_vec(),
+            feature_mask: FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK,
+        };
+        let (result, replies, _) = talk(&wire(&[asked]), false);
+        result.unwrap();
+        assert_eq!(
+            replies,
+            vec![Msg::RversionFeature {
+                tag: NOTAG,
+                msize: 8216,
+                version: VERSION.to_vec(),
+                epoch: 0,
+                feature_mask: 0,
+            }]
+        );
+
+        let asked = Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+            feature_mask: FEAT_DATAGRAM_WINDOW,
+        };
+        let (result, replies, _) = talk(&wire(&[asked]), false);
+        result.unwrap();
+        assert_eq!(
+            replies,
+            vec![Msg::RversionFeature {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                epoch: 0,
+                feature_mask: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn version_feature_dependency_closure_clears_dependents_without_prerequisites() {
+        let mut server = Server::<Sample>::new();
+        server.set_supported_features(
+            FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK | FEAT_MULTIPATH | FEAT_RAS_CALLBACKS,
+        );
+        let negotiate = |server: &mut Server<Sample>, offer: u32| {
+            let (reply, _) = server.handle_extended(
+                Msg::TversionFeature {
+                    tag: 0x77,
+                    msize: 8192,
+                    version: VERSION.to_vec(),
+                    feature_mask: offer,
+                },
+                &mut Sample::default(),
+            );
+            match reply {
+                Msg::RversionFeature { feature_mask, .. } => feature_mask,
+                other => panic!("expected feature-aware Rversion, got {other:?}"),
+            }
+        };
+        assert_eq!(negotiate(&mut server, FEAT_SACK_NACK | FEAT_MULTIPATH), 0);
+        assert_eq!(
+            negotiate(&mut server, FEAT_MULTIPATH | FEAT_DATAGRAM_WINDOW),
+            FEAT_DATAGRAM_WINDOW
+        );
+        assert_eq!(
+            negotiate(
+                &mut server,
+                FEAT_MULTIPATH
+                    | FEAT_SACK_NACK
+                    | FEAT_DATAGRAM_WINDOW
+                    | FEAT_RAS_CALLBACKS
+            ),
+            FEAT_MULTIPATH | FEAT_SACK_NACK | FEAT_DATAGRAM_WINDOW | FEAT_RAS_CALLBACKS
+        );
+        server.set_supported_features(FEAT_KNOWN | (1 << 6) | (1 << 15));
+        assert_eq!(negotiate(&mut server, 0xFFFF_FFFF), FEAT_KNOWN);
+    }
+
+    #[test]
+    fn a_bad_version_tail_ends_the_conversation() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&8216u32.to_le_bytes());
+        body.extend_from_slice(&(VERSION.len() as u16).to_le_bytes());
+        body.extend_from_slice(VERSION);
+        body.extend_from_slice(&[0u8; 3]);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((HEADER_LEN + body.len()) as u32).to_le_bytes());
+        bytes.push(100);
+        bytes.extend_from_slice(&NOTAG.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        let (result, replies, _) = talk(&bytes, false);
+        assert!(replies.is_empty());
+        assert_eq!(result.unwrap_err().to_string(), "a message that is not one");
     }
 
     #[test]

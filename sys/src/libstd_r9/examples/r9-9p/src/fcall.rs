@@ -31,6 +31,26 @@ pub const VERSION: &[u8] = b"9P2000";
 /// 9P2000.aead envelope layout without MACs or encryption.
 pub const VERSION_EXTENDED: &[u8] = b"9P2000.aead-local";
 
+/// Feature bit: datagram sliding-window Metadata/BulkPage semantics.
+pub const FEAT_DATAGRAM_WINDOW: u32 = 1 << 0;
+/// Feature bit: reliable BulkPage ACK/NACK and retransmission.
+pub const FEAT_SACK_NACK: u32 = 1 << 1;
+/// Feature bit: BulkPage route affinity and same-session failover.
+pub const FEAT_MULTIPATH: u32 = 1 << 2;
+/// Feature bit: `Tfault_event` / `Rfault_ack` subscriptions.
+pub const FEAT_RAS_CALLBACKS: u32 = 1 << 3;
+/// Feature bit: authority-bound per-response page digest manifests.
+pub const FEAT_PAGE_MANIFEST: u32 = 1 << 4;
+/// Feature bit: generation-fenced burst writes and durable `Tsync`.
+pub const FEAT_BURST_FENCED_WRITES: u32 = 1 << 5;
+/// Every defined feature bit; unknown bits are ignored during negotiation.
+pub const FEAT_KNOWN: u32 = FEAT_DATAGRAM_WINDOW
+    | FEAT_SACK_NACK
+    | FEAT_MULTIPATH
+    | FEAT_RAS_CALLBACKS
+    | FEAT_PAGE_MANIFEST
+    | FEAT_BURST_FENCED_WRITES;
+
 /// `MAXWELEM`: the names a walk may ask for, and the qids it may answer.
 pub const MAX_WELEM: usize = 16;
 
@@ -318,7 +338,16 @@ impl Qid {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
     Tversion { tag: u16, msize: u32, version: Vec<u8> },
+    TversionFeature { tag: u16, msize: u32, version: Vec<u8>, feature_mask: u32 },
     Rversion { tag: u16, msize: u32, version: Vec<u8> },
+    RversionEpoch { tag: u16, msize: u32, version: Vec<u8>, epoch: u16 },
+    RversionFeature {
+        tag: u16,
+        msize: u32,
+        version: Vec<u8>,
+        epoch: u16,
+        feature_mask: u32,
+    },
     Tauth { tag: u16, afid: u32, uname: Vec<u8>, aname: Vec<u8> },
     Rauth { tag: u16, aqid: Qid },
     Tattach { tag: u16, fid: u32, afid: u32, uname: Vec<u8>, aname: Vec<u8> },
@@ -504,8 +533,10 @@ impl Msg {
     /// The message's type.
     pub fn kind(&self) -> Type {
         match self {
-            Msg::Tversion { .. } => Type::Tversion,
-            Msg::Rversion { .. } => Type::Rversion,
+            Msg::Tversion { .. } | Msg::TversionFeature { .. } => Type::Tversion,
+            Msg::Rversion { .. } | Msg::RversionEpoch { .. } | Msg::RversionFeature { .. } => {
+                Type::Rversion
+            }
             Msg::Tauth { .. } => Type::Tauth,
             Msg::Rauth { .. } => Type::Rauth,
             Msg::Tattach { .. } => Type::Tattach,
@@ -544,7 +575,10 @@ impl Msg {
     pub fn tag(&self) -> u16 {
         match self {
             Msg::Tversion { tag, .. }
+            | Msg::TversionFeature { tag, .. }
             | Msg::Rversion { tag, .. }
+            | Msg::RversionEpoch { tag, .. }
+            | Msg::RversionFeature { tag, .. }
             | Msg::Tauth { tag, .. }
             | Msg::Rauth { tag, .. }
             | Msg::Tattach { tag, .. }
@@ -583,7 +617,10 @@ impl Msg {
     pub fn set_tag(&mut self, tag: u16) {
         *match self {
             Msg::Tversion { tag, .. }
+            | Msg::TversionFeature { tag, .. }
             | Msg::Rversion { tag, .. }
+            | Msg::RversionEpoch { tag, .. }
+            | Msg::RversionFeature { tag, .. }
             | Msg::Tauth { tag, .. }
             | Msg::Rauth { tag, .. }
             | Msg::Tattach { tag, .. }
@@ -643,13 +680,33 @@ impl Msg {
         let mut c = Cursor { buf: body, p: 0 };
         let kind = Type::from_u8(typ)?;
         let msg = match kind {
-            Type::Tversion | Type::Rversion => {
+            Type::Tversion => {
                 let msize = c.u32()?;
                 let version = c.string()?;
-                if kind == Type::Tversion {
-                    Msg::Tversion { tag, msize, version }
-                } else {
-                    Msg::Rversion { tag, msize, version }
+                match c.buf.len().checked_sub(c.p)? {
+                    0 => Msg::Tversion { tag, msize, version },
+                    4 => {
+                        let feature_mask = c.u32()?;
+                        Msg::TversionFeature { tag, msize, version, feature_mask }
+                    }
+                    _ => return None,
+                }
+            }
+            Type::Rversion => {
+                let msize = c.u32()?;
+                let version = c.string()?;
+                match c.buf.len().checked_sub(c.p)? {
+                    0 => Msg::Rversion { tag, msize, version },
+                    2 => {
+                        let epoch = c.u16()?;
+                        Msg::RversionEpoch { tag, msize, version, epoch }
+                    }
+                    6 => {
+                        let epoch = c.u16()?;
+                        let feature_mask = c.u32()?;
+                        Msg::RversionFeature { tag, msize, version, epoch, feature_mask }
+                    }
+                    _ => return None,
                 }
             }
             Type::Tauth => {
@@ -847,6 +904,22 @@ impl Msg {
             Msg::Tversion { msize, version, .. } | Msg::Rversion { msize, version, .. } => {
                 put_u32(t, *msize)?;
                 put_string(t, version)?;
+            }
+            Msg::RversionEpoch { msize, version, epoch, .. } => {
+                put_u32(t, *msize)?;
+                put_string(t, version)?;
+                put_u16(t, *epoch)?;
+            }
+            Msg::TversionFeature { msize, version, feature_mask, .. } => {
+                put_u32(t, *msize)?;
+                put_string(t, version)?;
+                put_u32(t, *feature_mask)?;
+            }
+            Msg::RversionFeature { msize, version, epoch, feature_mask, .. } => {
+                put_u32(t, *msize)?;
+                put_string(t, version)?;
+                put_u16(t, *epoch)?;
+                put_u32(t, *feature_mask)?;
             }
             Msg::Tauth { afid, uname, aname, .. } => {
                 put_u32(t, *afid)?;
@@ -1048,7 +1121,21 @@ mod tests {
         let q = Qid::new(Qid::QTDIR, 7, 0x0102_0304_0506_0708);
         vec![
             Msg::Tversion { tag: 0xffff, msize: 8216, version: VERSION.to_vec() },
+            Msg::TversionFeature {
+                tag: 0xffff,
+                msize: 8216,
+                version: VERSION.to_vec(),
+                feature_mask: FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK,
+            },
             Msg::Rversion { tag: 0xffff, msize: 8216, version: VERSION.to_vec() },
+            Msg::RversionEpoch { tag: 0xffff, msize: 8216, version: VERSION.to_vec(), epoch: 7 },
+            Msg::RversionFeature {
+                tag: 0xffff,
+                msize: 8216,
+                version: VERSION.to_vec(),
+                epoch: 7,
+                feature_mask: FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK,
+            },
             Msg::Tauth { tag: 1, afid: 999, uname: b"glenda".to_vec(), aname: b"".to_vec() },
             Msg::Rauth { tag: 1, aqid: q },
             Msg::Tattach {
@@ -1178,6 +1265,127 @@ mod tests {
         assert_eq!(hex(&msg.to_vec().unwrap()), "090000006c04000300");
         let msg = Msg::Rwstat { tag: 13 };
         assert_eq!(hex(&msg.to_vec().unwrap()), "070000007f0d00");
+    }
+
+    fn version_frame(typ: u8, msize: u32, version: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&msize.to_le_bytes());
+        body.extend_from_slice(&(version.len() as u16).to_le_bytes());
+        body.extend_from_slice(version);
+        body.extend_from_slice(tail);
+        let mut bytes = Vec::with_capacity(HEADER_LEN + body.len());
+        bytes.extend_from_slice(&((HEADER_LEN + body.len()) as u32).to_le_bytes());
+        bytes.push(typ);
+        bytes.extend_from_slice(&0x1234u16.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    #[test]
+    fn version_optional_tails_encode_and_decode_exactly() {
+        let legacy_t = Msg::Tversion { tag: NOTAG, msize: 8216, version: VERSION.to_vec() };
+        assert_eq!(legacy_t.to_vec().unwrap().len(), 19);
+        assert_eq!(Msg::decode(&legacy_t.to_vec().unwrap()), Some((legacy_t, 19)));
+        let legacy_r = Msg::Rversion { tag: NOTAG, msize: 8216, version: VERSION.to_vec() };
+        assert_eq!(legacy_r.to_vec().unwrap().len(), 19);
+        assert_eq!(Msg::decode(&legacy_r.to_vec().unwrap()), Some((legacy_r, 19)));
+
+        let feature = Msg::TversionFeature {
+            tag: NOTAG,
+            msize: 8216,
+            version: VERSION.to_vec(),
+            feature_mask: 0x1122_3344,
+        };
+        let bytes = feature.to_vec().unwrap();
+        assert_eq!(bytes.len(), 23);
+        assert_eq!(&bytes[19..23], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(Msg::decode(&bytes), Some((feature, 23)));
+        assert_eq!(
+            Msg::decode(&version_frame(
+                Type::Tversion.number(),
+                8216,
+                VERSION,
+                &0x1122_3344u32.to_le_bytes(),
+            )),
+            Some((
+                Msg::TversionFeature {
+                    tag: 0x1234,
+                    msize: 8216,
+                    version: VERSION.to_vec(),
+                    feature_mask: 0x1122_3344,
+                },
+                23,
+            ))
+        );
+
+        let epoch = Msg::RversionEpoch {
+            tag: NOTAG,
+            msize: 8216,
+            version: VERSION.to_vec(),
+            epoch: 0x5566,
+        };
+        let bytes = epoch.to_vec().unwrap();
+        assert_eq!(bytes.len(), 21);
+        assert_eq!(&bytes[19..21], &0x5566u16.to_le_bytes());
+        assert_eq!(Msg::decode(&bytes), Some((epoch, 21)));
+
+        let both = Msg::RversionFeature {
+            tag: NOTAG,
+            msize: 8216,
+            version: VERSION.to_vec(),
+            epoch: 0x5566,
+            feature_mask: 0x1122_3344,
+        };
+        let bytes = both.to_vec().unwrap();
+        assert_eq!(bytes.len(), 25);
+        assert_eq!(&bytes[19..21], &0x5566u16.to_le_bytes());
+        assert_eq!(&bytes[21..25], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(Msg::decode(&bytes), Some((both, 25)));
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&0x5566u16.to_le_bytes());
+        tail.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        assert_eq!(
+            Msg::decode(&version_frame(Type::Rversion.number(), 8216, VERSION, &tail)),
+            Some((
+                Msg::RversionFeature {
+                    tag: 0x1234,
+                    msize: 8216,
+                    version: VERSION.to_vec(),
+                    epoch: 0x5566,
+                    feature_mask: 0x1122_3344,
+                },
+                25,
+            ))
+        );
+
+        let zero = Msg::RversionFeature {
+            tag: NOTAG,
+            msize: 8216,
+            version: VERSION.to_vec(),
+            epoch: 0,
+            feature_mask: 0,
+        };
+        let bytes = zero.to_vec().unwrap();
+        assert_eq!(bytes.len(), 25);
+        assert_eq!(Msg::decode(&bytes), Some((zero, 25)));
+    }
+
+    #[test]
+    fn version_tails_with_bad_or_truncated_lengths_are_rejected() {
+        for tail_len in [1usize, 2, 3, 5, 6, 7, 8] {
+            let bytes = version_frame(Type::Tversion.number(), 8216, VERSION, &vec![0u8; tail_len]);
+            assert!(Msg::decode(&bytes).is_none(), "Tversion tail {tail_len}");
+        }
+        for tail_len in [1usize, 3, 4, 5, 7, 8, 10] {
+            let bytes = version_frame(Type::Rversion.number(), 8216, VERSION, &vec![0u8; tail_len]);
+            assert!(Msg::decode(&bytes).is_none(), "Rversion tail {tail_len}");
+        }
+        let full = version_frame(Type::Tversion.number(), 8216, VERSION, &[1, 2, 3, 4]);
+        assert_eq!(Msg::decode(&full).unwrap().1, full.len());
+        assert!(Msg::decode(&full[..full.len() - 1]).is_none());
+        let epoch = version_frame(Type::Rversion.number(), 8216, VERSION, &[1, 2]);
+        assert_eq!(Msg::decode(&epoch).unwrap().1, epoch.len());
+        assert!(Msg::decode(&epoch[..epoch.len() - 1]).is_none());
     }
 
     #[test]
