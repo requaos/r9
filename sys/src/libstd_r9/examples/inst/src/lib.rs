@@ -8,6 +8,8 @@
 pub mod gui;
 pub mod installer_route;
 pub mod layout_editor;
+pub mod network;
+pub mod remote_pkg;
 pub mod tui;
 pub mod widget;
 pub mod wizard;

@@ -18,9 +18,20 @@ gui = []
 
 [dependencies]
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
+r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
 r9-draw = { path = "../../../lib/r9-draw" }
 crypto = { path = "../../../../../crypto" }
+netmgr = { path = "../netmgr" }
+# The same pure-Rust rustls stack and provider nettools uses for HTTPS.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "=0.1.0-pre.0", default-features = false, features = ["std", "tls12"] }
+rustls-pemfile = { version = "2", default-features = false, features = ["std"] }
+
+# rustls-rustcrypto's provider uses getrandom's sys_rng; upstream has no
+# libstd_r9 backend, so reuse nettools' pure-Rust entropy shim.
+[patch.crates-io]
+getrandom = { path = "../nettools/vendor/getrandom" }
 
 [profile.dev]
 panic = "abort"
