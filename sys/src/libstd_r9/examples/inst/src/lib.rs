@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
 
 //! Plan r9 installer: one pure `WizardCore`, a `/dev/cons` TUI, and the
 //! `r9-gpui` graphical wizard with automatic TUI fallback.  The binary only

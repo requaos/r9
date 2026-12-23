@@ -392,14 +392,16 @@ let
       manifestName = pickBaseManifest { inherit ai kernelProfile baseManifest; };
 
       # gen-0000 installer binaries are the minimal wizard runtime, not the
-      # configured package closure: inst, factotum, and meshsetup when its
-      # example crate exists (the orchestrator adds it to r9pkgs/profile).
+      # configured package closure: inst, factotum, meshsetup, and nettools
+      # (installed also as ipconfig for DHCP/static/SLAAC configuration) when
+      # their example crates exist (the orchestrator adds meshsetup to
+      # r9pkgs/profile).
       installerPrograms =
         if !installerEnabled then [ ]
         else lib.filter
           (prog: builtins.pathExists
             (root + "/sys/src/libstd_r9/examples/${prog}/Cargo.toml"))
-          [ "inst" "factotum" "meshsetup" ];
+          [ "inst" "factotum" "meshsetup" "nettools" ];
       installerProgramLocks =
         if !installerEnabled then [ ]
         else lib.filter (path: builtins.pathExists path)
@@ -625,6 +627,18 @@ EOF
               "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/${prog}"
             chmod 0755 "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/${prog}"
           '') installerPrograms}
+          if [ ! -x "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/nettools" ]; then
+            echo "r9Image installer: gen-0000 networking support (nettools) missing" >&2
+            exit 1
+          fi
+          cp -L "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/nettools" \
+            "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ipconfig"
+          mkdir -p "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ip"
+          cp -L "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/nettools" \
+            "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ip/ipconfig"
+          chmod 0755 \
+            "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ipconfig" \
+            "stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ip/ipconfig"
           if [ -e elfs/r9-rebuild.elf ]; then
             cp -L elfs/r9-rebuild.elf \
               stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
@@ -1135,6 +1149,8 @@ PY
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/inst
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/r9-rebuild
       test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/factotum
+      test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ipconfig
+      test -x stage/cfg/r9/generations/gen-0000/sw/${ai.objtype}/bin/ip/ipconfig
       test -f stage/cfg/r9/generations/gen-0000/svc/installer.namespace
       if ${pkgs.gnugrep}/bin/grep -Eq '#(I|l)' \
         stage/cfg/r9/generations/gen-0000/svc/installer.namespace; then

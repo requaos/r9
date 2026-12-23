@@ -60,15 +60,18 @@ Both packaging modes present the same wizard and provisioning semantics:
 - **Full installer** — carries the default package set locally and can install
   fully offline. No package download is required before apply.
 - **Tiny installer** — carries only the kernel/drivers, minimal GUI/TUI assets,
-  `inst`, `r9-rebuild`, `meshsetup`, networking support and the remote package
-  client. After networking succeeds it fetches the selected package/source
-  closure from a signed `R9PKG01` index (see
+  `inst`, `r9-rebuild`, `meshsetup`, networking support (`nettools`/`ipconfig`)
+  and the remote package client. After networking succeeds it fetches the
+  selected package/source closure from a signed `R9PKG01` index (see
   [networking and remote packages](networking-and-remote-packages.md)).
 
 The tiny image still stages and verifies every selected package, source tree
 and required kernel/initrd asset **before** the destructive phase. A network
 or verification failure is a staging failure that leaves the old node
-untouched.
+untouched. Both full and tiny `gen-0000` images stage `nettools` as
+`/bin/ipconfig` (and `/bin/ip/ipconfig`); the live installer binds `#l`/`#I`
+to `/net` lazily when network configuration begins, without starting remote
+listeners.
 
 ## 2. Nine wizard steps
 

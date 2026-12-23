@@ -19,7 +19,11 @@ Authoritative design:
 > tree checks, `.part` resume, atomic rename, `.r9-install-stage.lock`, free
 > space checks). Staged files are `pkgs.idx`, `pkgs-store/<64hex>` and
 > `pkgs.verified`; the trusted key comes from `system.pkgIndexPubkey` or
-> `--package-pubkey`, never from the untrusted index alone.
+> `--package-pubkey`, never from the untrusted index alone. The gen-0000 image
+> stages `nettools` as `/bin/ipconfig` and `/bin/ip/ipconfig`; `LiveNetwork`
+> lazily binds `#l` and `#I` to `/net` (and brings up loopback) when it first
+> configures interfaces, so the installer starts no network listeners or
+> eager network devices during boot.
 
 ## 1. Per-NIC IPv4 and IPv6
 

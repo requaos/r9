@@ -1175,6 +1175,42 @@ fn source_label(source: &PackageSource) -> String {
 // Live backend: configurable /net, /mnt/factotum and /bin/ipconfig roots
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "r9")]
+fn ensure_live_network_devices(net_root: &Path, ipconfig_bin: &Path) -> Result<(), String> {
+    use std::os::r9::{MountFlags, bind};
+    if net_root != Path::new("/net") {
+        return Ok(());
+    }
+    if net_root.join("ipifc").exists() {
+        return Ok(());
+    }
+    if !net_root.exists() {
+        fs::create_dir_all(net_root)
+            .map_err(|error| format!("create {}: {error}", net_root.display()))?;
+    }
+    if !net_root.join("ether0").exists() {
+        bind(Path::new("#l"), net_root, MountFlags::MAFTER)
+            .map_err(|error| format!("bind #l /net: {error}"))?;
+    }
+    if !net_root.join("ipifc").exists() {
+        bind(Path::new("#I"), net_root, MountFlags::MAFTER)
+            .map_err(|error| format!("bind #I /net: {error}"))?;
+    }
+    let _ = Command::new(ipconfig_bin)
+        .args(["loopback", "/dev/null"])
+        .stdin(Stdio::null())
+        .output();
+    if !net_root.join("ipifc").exists() {
+        return Err("network devices bound but /net/ipifc is missing".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "r9"))]
+fn ensure_live_network_devices(_net_root: &Path, _ipconfig_bin: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 pub struct LiveNetwork {
     net_root: PathBuf,
     factotum_ctl: PathBuf,
@@ -1209,6 +1245,10 @@ impl LiveNetwork {
             children: BTreeMap::new(),
             exits: BTreeMap::new(),
         }
+    }
+
+    fn ensure_devices(&self) -> Result<(), String> {
+        ensure_live_network_devices(&self.net_root, &self.ipconfig_bin)
     }
 
     pub fn with_net_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -1387,17 +1427,20 @@ impl Drop for LiveNetwork {
 
 impl NetworkBackend for LiveNetwork {
     fn list_interfaces(&mut self) -> Result<Vec<InterfaceStatus>, String> {
+        self.ensure_devices()?;
         let mut net = self.net_backend();
         let adapters = net.list_adapters()?;
         Ok(adapters.iter().map(InterfaceStatus::from_adapter).collect())
     }
 
     fn trigger_wifi_scan(&mut self, interface: &str) -> Result<(), String> {
+        self.ensure_devices()?;
         let mut net = self.net_backend();
         net.trigger_scan(interface)
     }
 
     fn scan_wifi(&mut self, interface: &str) -> Result<Vec<WifiNetwork>, String> {
+        self.ensure_devices()?;
         let mut net = self.net_backend();
         net.scan_wifi(interface)
     }
@@ -1409,17 +1452,20 @@ impl NetworkBackend for LiveNetwork {
 
     fn connect_wifi(&mut self, interface: &str, settings: &WifiSettings) -> Result<(), String> {
         settings.validate()?;
+        self.ensure_devices()?;
         let mut net = self.net_backend();
         net.connect_wifi(interface, &settings.ssid, settings.security, settings.password.as_ref())
     }
 
     fn disconnect_wifi(&mut self, interface: &str) -> Result<(), String> {
+        self.ensure_devices()?;
         let mut net = self.net_backend();
         net.disconnect_wifi(interface)
     }
 
     fn start_dhcp_v4(&mut self, interface: &str, ipv6_slaac: bool) -> Result<(), String> {
         validate_interface_name(interface)?;
+        self.ensure_devices()?;
         if !self.net_root.join(interface).exists() {
             return Err(format!("no such interface {interface}"));
         }
@@ -1484,6 +1530,7 @@ impl NetworkBackend for LiveNetwork {
             Some(gateway) => Some(validate_ipv4_addr(gateway, "gateway")?),
             None => None,
         };
+        self.ensure_devices()?;
         let mut args = Vec::new();
         if ipv6_slaac {
             args.push("-6".to_owned());
@@ -1514,6 +1561,7 @@ impl NetworkBackend for LiveNetwork {
 
     fn apply_ipv6_slaac(&mut self, interface: &str) -> Result<(), String> {
         validate_interface_name(interface)?;
+        self.ensure_devices()?;
         let mut args = vec!["-6".to_owned()];
         if self.net_root != Path::new("/net") {
             args.push("-x".to_owned());
@@ -1554,6 +1602,7 @@ impl NetworkBackend for LiveNetwork {
     }
 
     fn check_gateway(&mut self, _interface: &str, gateway: &str) -> Result<(), String> {
+        self.ensure_devices()?;
         let path = self.net_root.join("iproute");
         let text =
             fs::read_to_string(&path).map_err(|e| format!("iproute {}: {e}", path.display()))?;
@@ -1580,6 +1629,7 @@ impl NetworkBackend for LiveNetwork {
         if host.trim().is_empty() {
             return Err("empty DNS probe host".to_owned());
         }
+        self.ensure_devices()?;
         let addresses =
             (host, 0u16).to_socket_addrs().map_err(|e| format!("resolve {host}: {e}"))?;
         if addresses.count() == 0 {

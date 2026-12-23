@@ -408,6 +408,8 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
         "inst",
         "factotum",
         "meshsetup",
+        "nettools",
+        "ip/ipconfig",
         "install-complete",
     ] {
         assert!(image.contains(needle), "image.nix missing {needle}");
