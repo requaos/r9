@@ -2232,3 +2232,75 @@ mod p1_ack_tests {
         assert!(validate_tag(Type::Tattach, NOTAG, 0).is_err());
     }
 }
+
+#[cfg(test)]
+mod p5a_sync_tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn tsync_and_rsync_codecs_pin_exact_wire_bytes_and_tags() {
+        assert_eq!(TSYNC, 144);
+        assert_eq!(RSYNC, 145);
+        assert_eq!(Type::from_u8(TSYNC), Some(Type::Tsync));
+        assert_eq!(Type::from_u8(RSYNC), Some(Type::Rsync));
+        assert_eq!(Type::Tsync.number(), 144);
+        assert_eq!(Type::Rsync.number(), 145);
+        assert_eq!(Type::Tsync.name(), "Tsync");
+        assert_eq!(Type::Rsync.name(), "Rsync");
+        assert!(Type::Tsync.is_request());
+        assert_eq!(Type::Tsync.reply(), Some(Type::Rsync));
+        assert!(!Type::Rsync.is_request());
+        assert_eq!(Type::Rsync.reply(), None);
+
+        let generation = 0x0102_0304_0506_0708u64;
+        let msg = Msg::Tsync { tag: 0x1234, lease_generation: generation };
+        let bytes = msg.to_vec().unwrap();
+        assert_eq!(bytes.len(), HEADER_LEN + 8);
+        assert_eq!(hex(&bytes), "0f0000009034120807060504030201");
+        assert_eq!(Msg::decode(&bytes), Some((msg.clone(), bytes.len())));
+        assert_eq!(
+            Msg::decode_body(TSYNC, 0x1234, &generation.to_le_bytes()),
+            Some(msg.clone())
+        );
+        assert!(Msg::decode_body(TSYNC, 0x1234, &generation.to_le_bytes()[..7]).is_none());
+        let mut long = generation.to_le_bytes().to_vec();
+        long.push(0);
+        assert!(Msg::decode_body(TSYNC, 0x1234, &long).is_none());
+
+        let reply = Msg::Rsync { tag: 0x1234 };
+        let bytes = reply.to_vec().unwrap();
+        assert_eq!(bytes.len(), HEADER_LEN);
+        assert_eq!(hex(&bytes), "07000000913412");
+        assert_eq!(Msg::decode(&bytes), Some((reply.clone(), bytes.len())));
+        assert_eq!(Msg::decode_body(RSYNC, 0x1234, &[]), Some(reply));
+        assert!(Msg::decode_body(RSYNC, 0x1234, &[0]).is_none());
+
+        assert!(validate_tag(Type::Tsync, 0x1234, FEAT_BURST_FENCED_WRITES).is_ok());
+        assert!(validate_tag(Type::Rsync, 0x1234, FEAT_BURST_FENCED_WRITES).is_ok());
+        assert!(validate_tag(Type::Tsync, 0x1234, 0).is_err());
+        assert!(validate_tag(Type::Rsync, 0x1234, 0).is_err());
+        assert!(validate_tag(Type::Tsync, NOTAG, FEAT_BURST_FENCED_WRITES).is_err());
+        assert!(validate_tag(Type::Rsync, NOTAG, FEAT_BURST_FENCED_WRITES).is_err());
+        assert!(!notag_legal_for(Type::Tsync, FEAT_BURST_FENCED_WRITES));
+        assert!(!notag_legal_for(Type::Rsync, FEAT_BURST_FENCED_WRITES));
+        let mut tagged = Msg::Tsync { tag: 1, lease_generation: 2 };
+        tagged.set_tag(0xbeef);
+        assert_eq!(tagged.tag(), 0xbeef);
+        assert_eq!(tagged.kind(), Type::Tsync);
+    }
+
+    #[test]
+    fn lease_ack_status_accepts_only_zero_and_rejects_other_bytes() {
+        assert_eq!(LEASE_ACK_ACCEPTED, 0);
+        assert_eq!(LeaseAckStatus::Accepted.as_u8(), 0);
+        assert_eq!(validate_lease_ack_status(0), Ok(LeaseAckStatus::Accepted));
+        for status in [1u8, 2, 3, 0x80, 0xff] {
+            assert!(validate_lease_ack_status(status).is_err(), "status {status:#x}");
+            assert_eq!(LeaseAckStatus::from_u8(status), None);
+        }
+    }
+}

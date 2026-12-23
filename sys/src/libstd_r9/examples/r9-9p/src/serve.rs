@@ -3608,3 +3608,509 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod p5a_fenced_sync_tests {
+    use super::*;
+    use crate::ext::encode_ext_msg;
+    use crate::fcall::{
+        FEAT_BURST_FENCED_WRITES, LeaseAckStatus, Msg, NOFID, NOTAG, VERSION_EXTENDED,
+        validate_lease_ack_status,
+    };
+    use crate::tlv::LeaseFence;
+    use std::io::{self, Read, Write};
+
+    #[derive(Default)]
+    struct MemConn {
+        inbox: Vec<u8>,
+        at: usize,
+        outbox: Vec<u8>,
+    }
+
+    impl Read for MemConn {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.inbox.len() - self.at);
+            buf[..n].copy_from_slice(&self.inbox[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for MemConn {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.outbox.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct P5A {
+        client: Option<u32>,
+        generation: Option<u64>,
+        owner: Option<u32>,
+        sync_error: Option<String>,
+        sync_calls: Vec<(u32, u64)>,
+        writes: Vec<(i64, Vec<u8>)>,
+        stream_writes: Vec<Vec<u8>>,
+        acked: Vec<(u64, u64, u8)>,
+    }
+
+    impl P5A {
+        fn new(client: u32, generation: u64) -> Self {
+            Self {
+                client: Some(client),
+                generation: Some(generation),
+                owner: Some(client),
+                sync_error: None,
+                sync_calls: Vec::new(),
+                writes: Vec::new(),
+                stream_writes: Vec::new(),
+                acked: Vec::new(),
+            }
+        }
+    }
+
+    impl Handler for P5A {
+        type Aux = ();
+
+        fn attach(&mut self, fid: &mut Fid<()>, _u: &[u8], _a: &[u8]) -> Result<Qid> {
+            fid.qid = Qid::new(Qid::QTDIR, 0, 1);
+            Ok(fid.qid)
+        }
+
+        fn walk1(&mut self, fid: &mut Fid<()>, name: &[u8]) -> Result<Qid> {
+            if name == b"leased" {
+                fid.qid = Qid::new(Qid::QTFILE, 0, 2);
+                Ok(fid.qid)
+            } else {
+                Err("file does not exist".into())
+            }
+        }
+
+        fn read(&mut self, _fid: &mut Fid<()>, _off: i64, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn write(&mut self, _fid: &mut Fid<()>, offset: i64, data: &[u8]) -> Result<u32> {
+            self.writes.push((offset, data.to_vec()));
+            Ok(data.len() as u32)
+        }
+
+        fn volatility(&self, fid: &Fid<()>) -> VolatilityClass {
+            if fid.qid.path == 2 { VolatilityClass::Leased } else { VolatilityClass::Immutable }
+        }
+
+        fn authenticated_client_id(&self) -> Option<u32> {
+            self.client
+        }
+
+        fn lease_generation(&self, fid: &Fid<()>) -> Option<u64> {
+            if fid.qid.path == 2 { self.generation } else { None }
+        }
+
+        fn lease_owner(&self, fid: &Fid<()>) -> Option<u32> {
+            if fid.qid.path == 2 { self.owner } else { None }
+        }
+
+        fn sync(&mut self, fid: &mut Fid<()>, lease_generation: u64) -> Result<()> {
+            self.sync_calls.push((fid.number, lease_generation));
+            match &self.sync_error {
+                Some(words) => Err(words.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn stream_open(
+            &mut self,
+            _fid: &mut Fid<()>,
+            _id: u32,
+            _flags: u16,
+            _off: u64,
+        ) -> Result<u32> {
+            Ok(64)
+        }
+
+        fn stream_write(
+            &mut self,
+            _fid: &mut Fid<()>,
+            _id: u32,
+            _off: u64,
+            data: &[u8],
+            _deadline: Option<u64>,
+        ) -> Result<u32> {
+            self.stream_writes.push(data.to_vec());
+            Ok(data.len() as u32)
+        }
+
+        fn lease_acked(&mut self, qid_path: u64, lease_gen: u64, client_status: u8) {
+            self.acked.push((qid_path, lease_gen, client_status));
+        }
+    }
+
+    struct NoSync;
+
+    impl Handler for NoSync {
+        type Aux = ();
+
+        fn attach(&mut self, fid: &mut Fid<()>, _u: &[u8], _a: &[u8]) -> Result<Qid> {
+            fid.qid = Qid::new(Qid::QTDIR, 0, 1);
+            Ok(fid.qid)
+        }
+
+        fn walk1(&mut self, fid: &mut Fid<()>, name: &[u8]) -> Result<Qid> {
+            if name == b"leased" {
+                fid.qid = Qid::new(Qid::QTFILE, 0, 2);
+                Ok(fid.qid)
+            } else {
+                Err("file does not exist".into())
+            }
+        }
+
+        fn read(&mut self, _fid: &mut Fid<()>, _off: i64, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn write(&mut self, _fid: &mut Fid<()>, _off: i64, data: &[u8]) -> Result<u32> {
+            Ok(data.len() as u32)
+        }
+    }
+
+    fn negotiate(server: &mut Server<P5A>, handler: &mut P5A, mask: u32) -> Msg {
+        server.set_supported_features(mask);
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::TversionFeature {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                feature_mask: mask,
+            },
+            [0u8; 8],
+            handler,
+        );
+        reply
+    }
+
+    fn attach_open_leased(server: &mut Server<P5A>, handler: &mut P5A) {
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            [0u8; 8],
+            handler,
+        );
+        assert!(matches!(reply, Msg::Rattach { .. }), "{reply:?}");
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"leased".to_vec()] },
+            [0u8; 8],
+            handler,
+        );
+        assert!(matches!(reply, Msg::Rwalk { .. }), "{reply:?}");
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Topen { tag: 3, fid: 2, mode: OWRITE },
+            [0u8; 8],
+            handler,
+        );
+        assert!(matches!(reply, Msg::Ropen { .. }), "{reply:?}");
+    }
+
+    fn fence_exts(client_id: u32, lease_generation: u64) -> Exts {
+        Exts {
+            lease_fence: Some(LeaseFence { client_id, lease_generation }),
+            ..Exts::default()
+        }
+    }
+
+    fn rerror(tag: u16, words: &str) -> Msg {
+        Msg::Rerror { tag, ename: words.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn tsync_is_feature_gated_validates_generation_and_propagates_sync_errors() {
+        assert_eq!(validate_lease_ack_status(0), Ok(LeaseAckStatus::Accepted));
+        assert!(validate_lease_ack_status(1).is_err());
+
+        let mut unnegotiated = Server::<P5A>::new();
+        let mut handler = P5A::new(7, 5);
+        let (reply, _) = unnegotiated.handle_extended_with_handle(
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            [0u8; 8],
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        let (reply, _) = unnegotiated.handle_extended_with_handle(
+            Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"leased".to_vec()] },
+            [0u8; 8],
+            &mut handler,
+        );
+        assert!(matches!(reply, Msg::Rwalk { .. }));
+        let handle = 2u64.to_le_bytes();
+        let (reply, _) = unnegotiated.handle_extended_with_handle(
+            Msg::Tsync { tag: 9, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(9, "tsync/rsync requires FEAT_BURST_FENCED_WRITES"));
+        assert!(handler.sync_calls.is_empty());
+
+        let mut server = Server::<P5A>::new();
+        let mut handler = P5A::new(7, 5);
+        let reply = negotiate(&mut server, &mut handler, FEAT_BURST_FENCED_WRITES);
+        assert!(matches!(
+            reply,
+            Msg::RversionFeature { feature_mask, .. } if feature_mask == FEAT_BURST_FENCED_WRITES
+        ));
+        attach_open_leased(&mut server, &mut handler);
+
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 9, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, Msg::Rsync { tag: 9 });
+        assert_eq!(handler.sync_calls, vec![(2, 5)]);
+
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 10, lease_generation: 4 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(10, "stale lease generation"));
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 11, lease_generation: 6 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(11, "invalid lease generation"));
+        handler.owner = Some(8);
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 12, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(12, "permission denied"));
+        handler.owner = Some(7);
+        handler.client = Some(6);
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 13, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(13, "permission denied"));
+        handler.client = None;
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 14, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(14, "permission denied"));
+        assert_eq!(handler.sync_calls, vec![(2, 5)]);
+
+        handler.client = Some(7);
+        handler.sync_error = Some("disk full".into());
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 15, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(15, "disk full"));
+        assert_eq!(handler.sync_calls, vec![(2, 5), (2, 5)]);
+        assert!(server.fids.contains_key(&2), "a failed sync keeps the fid open");
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 16, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, rerror(16, "disk full"), "the failure stays sticky until cleared");
+        handler.sync_error = None;
+        let (reply, _) = server.handle_extended_with_handle(
+            Msg::Tsync { tag: 17, lease_generation: 5 },
+            handle,
+            &mut handler,
+        );
+        assert_eq!(reply, Msg::Rsync { tag: 17 });
+
+        let mut plain = Server::<NoSync>::new();
+        plain.set_supported_features(FEAT_BURST_FENCED_WRITES);
+        let mut no_sync = NoSync;
+        let (reply, _) = plain.handle_extended_with_handle(
+            Msg::TversionFeature {
+                tag: NOTAG,
+                msize: 8192,
+                version: VERSION_EXTENDED.to_vec(),
+                feature_mask: FEAT_BURST_FENCED_WRITES,
+            },
+            [0u8; 8],
+            &mut no_sync,
+        );
+        assert!(matches!(reply, Msg::RversionFeature { .. }));
+        let (reply, _) = plain.handle_extended_with_handle(
+            Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            [0u8; 8],
+            &mut no_sync,
+        );
+        assert!(matches!(reply, Msg::Rattach { .. }));
+        let (reply, _) = plain.handle_extended_with_handle(
+            Msg::Twalk { tag: 2, fid: 1, newfid: 2, wname: vec![b"leased".to_vec()] },
+            [0u8; 8],
+            &mut no_sync,
+        );
+        assert!(matches!(reply, Msg::Rwalk { .. }));
+        let (reply, _) = plain.handle_extended_with_handle(
+            Msg::Tsync { tag: 18, lease_generation: 0 },
+            2u64.to_le_bytes(),
+            &mut no_sync,
+        );
+        assert_eq!(reply, rerror(18, "sync unsupported"));
+    }
+
+    #[test]
+    fn fenced_writes_and_stream_batches_validate_client_generation_and_owner() {
+        let mut server = Server::<P5A>::new();
+        let mut handler = P5A::new(7, 5);
+        let reply = negotiate(&mut server, &mut handler, FEAT_BURST_FENCED_WRITES);
+        assert!(matches!(reply, Msg::RversionFeature { .. }));
+        attach_open_leased(&mut server, &mut handler);
+
+        let write = |server: &mut Server<P5A>, handler: &mut P5A, tag: u16, exts: &Exts| {
+            server
+                .step_ext(
+                    handler,
+                    Msg::Twrite { tag, fid: 2, offset: 0, data: b"abc".to_vec() },
+                    exts,
+                )
+                .0
+        };
+        assert_eq!(
+            write(&mut server, &mut handler, 20, &fence_exts(7, 5)),
+            Msg::Rwrite { tag: 20, count: 3 }
+        );
+        assert_eq!(handler.writes, vec![(0, b"abc".to_vec())]);
+        assert_eq!(
+            write(&mut server, &mut handler, 21, &fence_exts(7, 4)),
+            rerror(21, "stale lease generation")
+        );
+        assert_eq!(
+            write(&mut server, &mut handler, 22, &fence_exts(7, 6)),
+            rerror(22, "invalid lease generation")
+        );
+        assert_eq!(
+            write(&mut server, &mut handler, 23, &fence_exts(8, 5)),
+            rerror(23, "permission denied")
+        );
+        assert_eq!(handler.writes.len(), 1);
+        handler.owner = Some(8);
+        assert_eq!(
+            write(&mut server, &mut handler, 24, &fence_exts(7, 5)),
+            rerror(24, "permission denied")
+        );
+        handler.owner = Some(7);
+        handler.client = None;
+        assert_eq!(
+            write(&mut server, &mut handler, 25, &fence_exts(7, 5)),
+            rerror(25, "permission denied")
+        );
+        assert_eq!(handler.writes.len(), 1);
+
+        let mut unnegotiated = Server::<P5A>::new();
+        let mut plain_handler = P5A::new(7, 5);
+        let reply = negotiate(&mut unnegotiated, &mut plain_handler, 0);
+        assert!(matches!(reply, Msg::RversionFeature { .. }));
+        attach_open_leased(&mut unnegotiated, &mut plain_handler);
+        assert_eq!(
+            write(&mut unnegotiated, &mut plain_handler, 26, &fence_exts(7, 5)),
+            rerror(26, "EXT_LEASE_FENCE requires FEAT_BURST_FENCED_WRITES")
+        );
+        assert!(plain_handler.writes.is_empty());
+
+        let mut server = Server::<P5A>::new();
+        let mut handler = P5A::new(7, 5);
+        let reply = negotiate(&mut server, &mut handler, FEAT_BURST_FENCED_WRITES);
+        assert!(matches!(reply, Msg::RversionFeature { .. }));
+        attach_open_leased(&mut server, &mut handler);
+        let handle = 2u64.to_le_bytes();
+        let (reply, _) = server.step_ext(
+            &mut handler,
+            Msg::Tstream {
+                tag: 30,
+                fid_handle: handle,
+                stream_id: 9,
+                offset: 0,
+                count: 0,
+                flags: STREAM_OPEN_WRITE,
+                data: Vec::new(),
+            },
+            &Exts::default(),
+        );
+        assert!(matches!(reply, Msg::Rstream { .. }), "{reply:?}");
+        let data = Msg::Tstream {
+            tag: 31,
+            fid_handle: handle,
+            stream_id: 9,
+            offset: 0,
+            count: 4,
+            flags: STREAM_OPEN_WRITE | STREAM_DATA,
+            data: b"abcd".to_vec(),
+        };
+        let (reply, _) = server.step_ext(&mut handler, data.clone(), &fence_exts(7, 4));
+        assert_eq!(reply, rerror(31, "stale lease generation"));
+        assert!(handler.stream_writes.is_empty());
+        let (reply, _) = server.step_ext(&mut handler, data, &fence_exts(7, 5));
+        assert!(matches!(reply, Msg::Rstream { .. }), "{reply:?}");
+        assert_eq!(handler.stream_writes, vec![b"abcd".to_vec()]);
+    }
+
+    #[test]
+    fn rlease_ack_status_is_checked_without_breaking_p3_lease_tracking() {
+        let classic = |msg: &Msg| msg.to_vec().unwrap();
+        let version = Msg::Tversion {
+            tag: NOTAG,
+            msize: 8192,
+            version: VERSION_EXTENDED.to_vec(),
+        };
+
+        let mut input = classic(&version);
+        input.extend_from_slice(
+            &encode_ext_msg(
+                &Msg::RleaseAck { tag: 0x8000, qid_path: 2, lease_gen: 2, client_status: 1 },
+                &Exts::default(),
+            )
+            .unwrap(),
+        );
+        let mut conn = MemConn { inbox: input, at: 0, outbox: Vec::new() };
+        let mut handler = P5A::new(7, 5);
+        let err = serve(&mut conn, &mut handler).unwrap_err();
+        assert_eq!(err.to_string(), "lease: invalid client status");
+        assert!(handler.acked.is_empty());
+
+        let mut input = classic(&version);
+        input.extend_from_slice(
+            &encode_ext_msg(
+                &Msg::RleaseAck { tag: 0x8000, qid_path: 2, lease_gen: 2, client_status: 0 },
+                &Exts::default(),
+            )
+            .unwrap(),
+        );
+        let mut conn = MemConn { inbox: input, at: 0, outbox: Vec::new() };
+        let mut handler = P5A::new(7, 5);
+        serve(&mut conn, &mut handler).unwrap();
+        assert_eq!(handler.acked, vec![(2, 2, 0)]);
+    }
+}

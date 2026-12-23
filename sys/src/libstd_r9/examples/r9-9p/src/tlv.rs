@@ -517,3 +517,155 @@ mod tests {
         assert_eq!(exts.encoded_len(), RECORD_SACK_NACK);
     }
 }
+
+#[cfg(test)]
+mod p5a_lease_fence_tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn fence() -> LeaseFence {
+        LeaseFence { client_id: 0x1122_3344, lease_generation: 0x0102_0304_0506_0708 }
+    }
+
+    fn fence_area() -> Vec<u8> {
+        let mut area = Vec::new();
+        encode(&Exts { lease_fence: Some(fence()), ..Exts::default() }, &mut area);
+        area
+    }
+
+    #[test]
+    fn lease_fence_round_trips_as_a_16_byte_record() {
+        assert_eq!(EXT_LEASE_FENCE, 1 << 7);
+        assert_eq!(EXT_KNOWN & EXT_LEASE_FENCE, EXT_LEASE_FENCE);
+        assert_eq!(LEN_LEASE_FENCE, 12);
+        assert_eq!(RECORD_LEASE_FENCE, 16);
+        assert_eq!(record_len(LEN_LEASE_FENCE), 16);
+
+        let value = fence();
+        let raw = value.to_bytes();
+        assert_eq!(raw.len(), 12);
+        assert_eq!(&raw[0..4], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&raw[4..12], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(LeaseFence::from_bytes(&raw), value);
+
+        let exts = Exts { lease_fence: Some(value), ..Exts::default() };
+        assert_eq!(exts.mask(), EXT_LEASE_FENCE);
+        assert_eq!(exts.encoded_len(), RECORD_LEASE_FENCE);
+        let mut area = Vec::new();
+        encode(&exts, &mut area);
+        assert_eq!(area.len(), exts.encoded_len());
+        assert_eq!(hex(&area), "07000c0044332211080706050403020100000000");
+        let back = parse(exts.mask(), &area).unwrap();
+        assert_eq!(back, exts);
+        assert_eq!(back.lease_fence, Some(value));
+    }
+
+    #[test]
+    fn lease_fence_orders_before_sack_nack_and_keeps_unknown_advisory_skipping() {
+        let exts = Exts {
+            deadline: Some(5_000_000),
+            lease_fence: Some(fence()),
+            sack_nack: Some(SackNack { cum_ack_seq: 1, sack_bitmap: 2, nack_seq: 3 }),
+            ..Exts::default()
+        };
+        assert_eq!(
+            exts.encoded_len(),
+            record_len(LEN_DEADLINE) + RECORD_LEASE_FENCE + RECORD_SACK_NACK
+        );
+        let mut area = Vec::new();
+        encode(&exts, &mut area);
+        assert_eq!(area.len(), exts.encoded_len());
+        assert_eq!(area[0], 0);
+        assert_eq!(area[16], 7);
+        assert_eq!(area[32], 8);
+        assert_eq!(parse(exts.mask(), &area).unwrap(), exts);
+
+        area.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = exts.mask() | (1 << 9) | (1 << 10);
+        let parsed = parse(mask, &area).unwrap();
+        assert_eq!(parsed.lease_fence, Some(fence()));
+        assert_eq!(parsed.skipped_advisory_mask, (1 << 9) | (1 << 10));
+        assert_eq!(parsed.mask(), exts.mask());
+        assert_eq!(parsed.encoded_len(), exts.encoded_len());
+    }
+
+    #[test]
+    fn lease_fence_rejects_wrong_length_padding_order_mask_and_truncation() {
+        let area = fence_area();
+        for wrong_len in [0u16, 11, 13, 16] {
+            let mut bad = area.clone();
+            bad[2..4].copy_from_slice(&wrong_len.to_le_bytes());
+            assert_eq!(
+                parse(EXT_LEASE_FENCE, &bad),
+                Err("tlv: wrong value length"),
+                "len {wrong_len}"
+            );
+        }
+        assert_eq!(parse(EXT_LEASE_FENCE, &area[..8]), Err("tlv: record value truncated"));
+        assert_eq!(
+            parse(EXT_LEASE_FENCE, &area[..area.len() - 1]),
+            Err("tlv: area length is not a multiple of 8")
+        );
+        let mut padding = area.clone();
+        padding[12] = 1;
+        assert_eq!(parse(EXT_LEASE_FENCE, &padding), Err("tlv: nonzero padding byte"));
+        let mut reserved = area.clone();
+        reserved[1] = 1;
+        assert_eq!(parse(EXT_LEASE_FENCE, &reserved), Err("tlv: nonzero reserved byte"));
+        assert_eq!(parse(EXT_SACK_NACK, &area), Err("tlv: record type not in mask"));
+        assert_eq!(parse(EXT_LEASE_FENCE, &[]), Err("tlv: set bit has no record"));
+        assert_eq!(
+            parse(EXT_DEADLINE | EXT_LEASE_FENCE, &area),
+            Err("tlv: set bit has no record")
+        );
+
+        let mut out_of_order = Vec::new();
+        push_record(&mut out_of_order, 8, &[0u8; LEN_SACK_NACK]);
+        push_record(&mut out_of_order, 7, &fence().to_bytes());
+        assert_eq!(
+            parse(EXT_LEASE_FENCE | EXT_SACK_NACK, &out_of_order),
+            Err("tlv: record type out of order")
+        );
+        let mut duplicate = area.clone();
+        duplicate.extend_from_slice(&area);
+        assert_eq!(
+            parse(EXT_LEASE_FENCE, &duplicate),
+            Err("tlv: duplicate record type")
+        );
+    }
+
+    #[test]
+    fn lease_fence_validation_rejects_stale_future_and_mismatched_contexts() {
+        let fence = LeaseFence { client_id: 7, lease_generation: 5 };
+        assert_eq!(fence.validate(Some(7), Some(5), Some(7)), Ok(()));
+        assert_eq!(fence.validate(Some(7), None, None), Ok(()));
+
+        let stale = LeaseFence { lease_generation: 4, ..fence };
+        assert_eq!(
+            stale.validate(Some(7), Some(5), Some(7)).unwrap_err().ename(),
+            "stale lease generation"
+        );
+        let future = LeaseFence { lease_generation: 6, ..fence };
+        assert_eq!(
+            future.validate(Some(7), Some(5), Some(7)).unwrap_err().ename(),
+            "invalid lease generation"
+        );
+        let wrong_client = LeaseFence { client_id: 8, ..fence };
+        assert_eq!(
+            wrong_client.validate(Some(7), Some(5), Some(7)).unwrap_err().ename(),
+            "permission denied"
+        );
+        assert_eq!(
+            fence.validate(None, Some(5), Some(7)).unwrap_err().ename(),
+            "permission denied"
+        );
+        assert_eq!(
+            fence.validate(Some(7), Some(5), Some(8)).unwrap_err().ename(),
+            "permission denied"
+        );
+    }
+}
