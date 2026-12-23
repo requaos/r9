@@ -2,6 +2,17 @@
 pub mod rk3588_soc;
 #[cfg(any(test, feature = "drv-rk3588-aux"))]
 pub mod rk3588_aux;
+#[allow(unexpected_cfgs)]
+#[cfg(any(
+    test,
+    feature = "drv-mali",
+    feature = "drv-vop2",
+    feature = "drv-rockchip-hdmi",
+    feature = "drv-rockchip-dp",
+    feature = "drv-lt8711uxd",
+    feature = "drv-rknn"
+))]
+pub mod rk3588_accel;
 #[cfg(any(test, feature = "drv-rk3588-thermal-fan"))]
 pub mod rk3588_thermal_fan;
 #[cfg(any(test, feature = "drv-k1-soc"))]
@@ -16,6 +27,9 @@ mod rk3588_soc_tests;
 
 #[cfg(test)]
 mod rk3588_aux_tests;
+
+#[cfg(test)]
+mod rk3588_accel_tests;
 
 #[cfg(test)]
 mod rk3588_thermal_fan_tests;
