@@ -68,43 +68,71 @@
 | `915c1e4a` | baseline | P0 shared skeleton modules + version-tail fields | `cargo check -p port --tests` GREEN |
 | `07ab2393` | `aead/p0-docs` | P0.11: register resilience program phases 21-30, `AEAD-01`..`AEAD-10`, append-only STATE intake note | `git diff --check` PASS |
 | `4f34715f` | `aead/p0-docs` | P0.10: RFC §6.1.1/§6.3.3/Appendix A.1-A.3, dated threat-model P0 section, HowItWorks P0 subsection | `git diff --check` PASS |
+| `c8b491c5` | `aead/integration` | Wave 1 skeletons: P1/P3 opcodes/TLV/wire placeholders, RAS and NUMA foundations | host check |
+| `b830c778` | `aead/integration` | Wave 1 base: RAS `publish_local_event` skeleton | host check |
+| `e6151f7a` | `aead/integration` | publish Wave 1 dashboard and ownership | docs |
+| `fc887b83` | `aead/p1-userland` | P1 userland RED pins: r9-9p SACK/NACK/Tack/Rack and r9term tag/TLV codecs | RED |
+| `c0abdb58` | `aead/p1-userland` | P1 userland implementation: r9-9p and r9term-proto SACK/NACK and standalone ACK codecs | `aead-wave1-testuser*.log` PASS |
+| `da169c6f` | `aead/p1-userland` | r9term tag-zero sealing fix for peer rejection pin | userland PASS |
+| `f4e580f1` | `aead/p3-producers` | P3 r9-9p `Tfault_event`/`Rfault_ack` opcodes, OBIN open state and binary status codec | userland PASS |
+| `99a5049d` | `aead/p3-producers` | P3 RAS producer hooks: mesh, union, GPU, migration, RK3588 thermal monitor + source tests | source pins |
+| `69eae67c` | `aead/p3-producers` | style: allow userland RAS constants in lib builds | style |
+| `9bab4624` | `aead/p3-core` | P3 RED gate pins: RAS callbacks, ring overflow, ordered Control, OBIN/binary reads | RED |
+| `3e8d91a7` | `aead/p3-core` | P3 implementation: `Tfault_event`/`Rfault_ack`, RAS ring/dedup/idle pump, `devras`, binary `/proc/<pid>/status`, per-open OBIN state | 6/6 P3 gates host PASS |
+| `99d547db` | `aead/p4b` | P4B RED gate tests: NUMA local/remote, free, pin/highwater, superpage, fault placement, single-domain | RED |
+| `9d6bcd73` | `aead/p4b` | P4B implementation: x86_64 SRAT/SLIT + aarch64 DT discovery, domain-aware `palloc`, fault-domain placement | 6/6 P4B gates host PASS |
+| `b22b308e` | `aead/integration` | xtask registration: `aead_ras`, `aead_ras_sources`, `numa_test` (21 legs default/scalar) | test9p harness PASS |
+| `960a9e33` | `aead/p1-core` | P1 RED gate pins: 11 reliability/wire contracts, TLV/wire updates | RED |
+| `a7d7def2` | `aead/p1-core` | P1 implementation: `reliability.rs`, transport retention/ACK/NACK/timers, rekey drain/cancel, standalone ACK ingress | 11/11 P1 gates host PASS |
+| `116c853d` | `aead/integration` | xtask registration: `aead_p1_reliability` (22 legs default/scalar) | `aead-wave1-test9p-1.log` PASS |
 
 ## Wave 1 — P1 / P3 / P4B (dispatched 2026-12-23)
 
-Base: `b830c778` (P0 integrated, Wave 1 skeletons committed).
+Base: `b830c778` (P0 integrated, Wave 1 skeletons committed). Integration HEAD for Wave 1: `116c853d`; Wave 1 RFC/threat-model/HowItWorks and planning status landed on `aead/wave1-docs` (2026-12-23).
 
 | Workstream | Branch / worktree | Owner | Exclusive files | Status |
 |---|---|---|---|---|
-| P1 Reliable BulkPage core | `aead/p1-core` / `/Users/neilskinner/code/r9-wt-aead-p1-core` | P1 core owner | `port/src/chan/{reliability,transport,msg,tlv,wire}.rs`, `chan.rs`, `devmnt.rs`, `exportfs.rs`, `aead_loop.rs`, `mesh_route.rs`, P1 tests | running |
-| P1 userland ACK codecs | `aead/p1-userland` / `/Users/neilskinner/code/r9-wt-aead-p1-userland` | P1 userland owner | r9-9p `fcall/serve/tlv.rs`, r9term-proto `mux.rs` | running |
-| P3 RAS core + binary devices | `aead/p3-core` / `/Users/neilskinner/code/r9-wt-aead-p3-core` | P3 core owner | `port/src/ras.rs`, new `devras.rs`, `devmnt/exportfs/aead_loop/lease/namec/devproc`, P3 opcode additions, P3 tests | running |
-| P3 RAS producers + userland | `aead/p3-producers` / `/Users/neilskinner/code/r9-wt-aead-p3-producers` | P3 producer owner | r9-9p `fcall/serve/tlv.rs`, `devgpu/proc_mig/mesh/union`, `drivers/src/soc/rk3588_thermal_fan.rs`, P3 source tests | running |
-| P4B NUMA allocation | `aead/p4b` / `/Users/neilskinner/code/r9-wt-aead-p4b` | P4B owner | `port/src/{numa,palloc,pager_bridge}.rs`, x86_64/aarch64 ACPI/DT/VM/fault paths, NUMA tests | running |
+| P1 Reliable BulkPage core | `aead/p1-core` / `/Users/neilskinner/code/r9-wt-aead-p1-core` | P1 core owner | `port/src/chan/{reliability,transport,msg,tlv,wire}.rs`, `chan.rs`, `devmnt.rs`, `exportfs.rs`, `aead_loop.rs`, `mesh_route.rs`, P1 tests | DONE on `aead/integration` (commits `960a9e33`, `a7d7def2`, `116c853d`; 11/11 P1 gates host PASS default + scalar; owner port diff approval/main landing pending; q35 venue evidence outstanding) |
+| P1 userland ACK codecs | `aead/p1-userland` / `/Users/neilskinner/code/r9-wt-aead-p1-userland` | P1 userland owner | r9-9p `fcall/serve/tlv.rs`, r9term-proto `mux.rs` | DONE on `aead/integration` (commits `fc887b83`, `c0abdb58`, `da169c6f`; userland tests PASS) |
+| P3 RAS core + binary devices | `aead/p3-core` / `/Users/neilskinner/code/r9-wt-aead-p3-core` | P3 core owner | `port/src/ras.rs`, new `devras.rs`, `devmnt/exportfs/aead_loop/lease/namec/devproc`, P3 opcode additions, P3 tests | DONE on `aead/integration` (commits `9bab4624`, `3e8d91a7`; 6/6 P3 gates host PASS default + scalar; owner port diff approval/main landing pending; q35 venue evidence outstanding) |
+| P3 RAS producers + userland | `aead/p3-producers` / `/Users/neilskinner/code/r9-wt-aead-p3-producers` | P3 producer owner | r9-9p `fcall/serve/tlv.rs`, `devgpu/proc_mig/mesh/union`, `drivers/src/soc/rk3588_thermal_fan.rs`, P3 source tests | DONE on `aead/integration` (commits `f4e580f1`, `99a5049d`, `69eae67c`; source pins PASS; no live hardware validation claim) |
+| P4B NUMA allocation | `aead/p4b` / `/Users/neilskinner/code/r9-wt-aead-p4b` | P4B owner | `port/src/{numa,palloc,pager_bridge}.rs`, x86_64/aarch64 ACPI/DT/VM/fault paths, NUMA tests | DONE on `aead/integration` (commits `99d547db`, `9d6bcd73`; 6/6 P4B gates host PASS default + scalar; no wire feature bit; owner port diff approval/main landing pending; q35 venue evidence outstanding) |
 
-Shared-file rule: P1-core and P3-core both overlap `devmnt/exportfs/aead_loop/chan/{msg,tlv,wire}` in separate worktrees; the orchestrator is the sole integration owner and will merge P1 first, then resolve P3 additively. P3 producers call `port::ras::publish_local_event(event: RasEvent) -> bool`; P3 core replaces the skeleton implementation. P4B has no shared port/src overlap with P1/P3.
+Shared-file rule: P1-core and P3-core both overlap `devmnt/exportfs/aead_loop/chan/{msg,tlv,wire}` in separate worktrees; the orchestrator is the sole integration owner and merged P1 first, then resolved P3 additively. P3 producers call `port::ras::publish_local_event(event: RasEvent) -> bool`; P3 core replaces the skeleton implementation. P4B has no shared port/src overlap with P1/P3.
 
-### Wave 1 gate status
+### Wave 1 gate status (P1 11/11, P3 6/6, P4B 6/6 — all host PASS, default + scalar)
 
-- [ ] P1: `aead_transport_stage1_verified_nack_and_cum_ack`
-- [ ] P1: `aead_transport_retransmit_exact_bytes_and_sequence_floor`
-- [ ] P1: `aead_transport_sack_sentinel_and_retirement_arithmetic`
-- [ ] P1: `aead_transport_standalone_ack_metadata_no_loop`
-- [ ] P1: `aead_transport_duplicate_valid_frame_refreshes_ack_without_redispatch`
-- [ ] P1: `aead_transport_retained_byte_and_sequence_backpressure`
-- [ ] P1: `aead_transport_rekey_drains_client_and_server_bulk_directions`
-- [ ] P1: `aead_transport_rekey_cancel_valid_in_either_direction_before_cutover`
-- [ ] P1: `aead_transport_rekey_marker_cancel_crossing_fails_closed`
-- [ ] P1: `aead_transport_rekey_never_resumes_cutover_generation`
-- [ ] P1: `aead_transport_tlv_overhead_never_exceeds_msize`
-- [ ] P3: `aead_control_proactive_fault_callback_delivers_ras`
-- [ ] P3: `aead_control_ras_ack_correlation_never_mutates_lease`
-- [ ] P3: `aead_control_ras_duplicate_ack_without_reenqueue`
-- [ ] P3: `aead_control_ras_ring_overflow_accounting`
-- [ ] P3: `aead_control_concurrent_producers_preserve_sequence_write_order`
-- [ ] P3: `aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads`
-- [ ] P4B: `numa_local_allocation_and_remote_fallback`
-- [ ] P4B: `numa_free_returns_to_origin_domain`
-- [ ] P4B: `numa_pin_highwater_eviction_and_zeroing_preserved`
-- [ ] P4B: `numa_superpage_never_spans_domains`
-- [ ] P4B: `numa_out_of_place_fault_frame_is_fault_local`
-- [ ] P4B: `numa_single_domain_fallback_is_unchanged`
+- [x] P1: `aead_transport_stage1_verified_nack_and_cum_ack`
+- [x] P1: `aead_transport_retransmit_exact_bytes_and_sequence_floor`
+- [x] P1: `aead_transport_sack_sentinel_and_retirement_arithmetic`
+- [x] P1: `aead_transport_standalone_ack_metadata_no_loop`
+- [x] P1: `aead_transport_duplicate_valid_frame_refreshes_ack_without_redispatch`
+- [x] P1: `aead_transport_retained_byte_and_sequence_backpressure`
+- [x] P1: `aead_transport_rekey_drains_client_and_server_bulk_directions`
+- [x] P1: `aead_transport_rekey_cancel_valid_in_either_direction_before_cutover`
+- [x] P1: `aead_transport_rekey_marker_cancel_crossing_fails_closed`
+- [x] P1: `aead_transport_rekey_never_resumes_cutover_generation`
+- [x] P1: `aead_transport_tlv_overhead_never_exceeds_msize`
+- [x] P3: `aead_control_proactive_fault_callback_delivers_ras`
+- [x] P3: `aead_control_ras_ack_correlation_never_mutates_lease`
+- [x] P3: `aead_control_ras_duplicate_ack_without_reenqueue`
+- [x] P3: `aead_control_ras_ring_overflow_accounting`
+- [x] P3: `aead_control_concurrent_producers_preserve_sequence_write_order`
+- [x] P3: `aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads`
+- [x] P4B: `numa_local_allocation_and_remote_fallback`
+- [x] P4B: `numa_free_returns_to_origin_domain`
+- [x] P4B: `numa_pin_highwater_eviction_and_zeroing_preserved`
+- [x] P4B: `numa_superpage_never_spans_domains`
+- [x] P4B: `numa_out_of_place_fault_frame_is_fault_local`
+- [x] P4B: `numa_single_domain_fallback_is_unchanged`
+
+### Wave 1 verification
+
+| Check | Run 1 | Run 2 | Notes |
+|---|---|---|---|
+| `cargo xtask test-9p` | PASS (`/Users/neilskinner/code/r9/target/aead-wave1-test9p-1.log`, 44 legs / 22 default+scalar pairs) | host verification handoff green | P1/P3/P4B gate targets registered in `xtask/src/test9p.rs` (`aead_p1_reliability`, `aead_ras`, `aead_ras_sources`, `numa_test`) |
+| `cargo xtask test-user` | PASS (`aead-wave1-testuser.log`, `aead-wave1-testuser2.log`) | host verification handoff green | r9-9p/r9term codecs and tests |
+| `git diff --check` | PASS | PASS | docs landing on `aead/wave1-docs`; no new unsafe sites/modules in P1/P3/P4B diffs |
+| q35 boot-to-rio golden | GATE-VENUE/not run | GATE-VENUE/not run | QEMU venue evidence outstanding |
+
+**Wave 1 status note.** P1 (Phase 22), P3 (Phase 24), and P4B (Phase 26) are complete on `aead/integration` 2026-12-23 with host gates green and default/legacy behavior unchanged (P1/P3 feature bits remain default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; P4B has no wire bit). Owner `port/src` diff approval and `main` landing are pending; q35 boot-to-rio venue evidence is outstanding. Docs: RFC §§4.3/4.4/4.5.1/4.5.2/6.1.2/6.1.3/6.3.5/6.3.6/6.3.7/9.2.1 + Appendix A.1-A.3, `docs/threat-model.md` §9, `HowItWorks.md` Wave 1 subsections.
