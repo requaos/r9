@@ -221,6 +221,17 @@ Implemented the architecture naming contract across the requested layers:
 | `nix eval .#packages.aarch64-darwin.kernel-orangepi-rv2.name` | `r9-kernel-orangepi-rv2-wip` (flake evaluation only; not built) |
 | `nix-instantiate` profile eval | `spec.arch = riscv64`, `hardware.platform = orangepi_rv2`, `boot.kernelProfile = orangepi_rv2`, `boot.loader.firmware = opensbi` |
 
+Final repeated verification (two consecutive runs each, logs under
+`target/gates/orangepi-rv2/final-*`):
+
+- `cargo test -p drivers` — passed both runs (656 tests).
+- `cargo test -p riscv64 --bins --target aarch64-apple-darwin` — passed both runs (52 tests).
+- `cargo xtask build --arch riscv64 --config orangepi_rv2` — passed both runs.
+- `cargo xtask build --arch riscv64 --config virt` — passed both runs.
+- QEMU `virt` boot-smoke control (`gates/riscv64/boot-smoke.sh`) — passed both runs with `nvme=absent`.
+- `r9-nixcfg`, `nixcfg-parity` (including `nix flake check --no-build`), `inst` with short TMPDIR, `r9-rebuild --lib` and `--test lb2` — passed both runs.
+- `cargo clippy -p drivers --all-targets`, `-p xtask`, and the RV2 riscv64 kernel clippy leg — exit 0 (no new warnings from RV2/sd code beyond existing baseline warnings).
+
 ## 7. Decision / next step
 
 The host-side A1 platform foundation, A2 read-only SDHCI foundation, and A3
