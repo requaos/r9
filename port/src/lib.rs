@@ -48,6 +48,8 @@ pub mod devether;
 pub mod devdraw;
 #[forbid(unsafe_code)]
 pub mod devgpu;
+#[forbid(unsafe_code)]
+pub mod devnpu;
 #[forbid(unsafe_code)] pub mod devvm;
 #[forbid(unsafe_code)]
 pub mod devip;

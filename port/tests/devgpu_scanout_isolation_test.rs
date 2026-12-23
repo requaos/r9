@@ -95,7 +95,8 @@ fn npu_and_mali_display_publication_preserve_devdraw_scanout_and_hostblit() {
 
     // NPU still refuses every display/drawing endpoint and verb after bind.
     let npu = devgpu::walk(&gpu_root, b"npu").expect("walk npu");
-    for name in [b"draw".as_slice(), b"render", b"present", b"display", b"mode", b"edid", b"damage"] {
+    for name in [b"draw".as_slice(), b"render", b"present", b"display", b"mode", b"edid", b"damage"]
+    {
         assert!(devgpu::walk(&npu, name).is_err());
     }
     let clone = devgpu::open(&devgpu::walk(&npu, b"clone").unwrap(), ORDWR).unwrap();

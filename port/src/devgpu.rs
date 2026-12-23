@@ -24,6 +24,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -32,7 +33,7 @@ use alloc::vec::Vec;
 use crate::Result;
 use crate::chan::EXT_OBINARY;
 use crate::ras::{RasEvent, RasEventKind, RasSeverity};
-use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::dat::{Chan, OMASK, ORDWR, OEXEC, OREAD, OWRITE, Qid};
 use crate::mcslock::{Lock, LockNode};
 use crate::migration_wire::{
     GRES_FLAG_3D_PIPE, GRES_FLAG_BLOB, GRES_FLAG_HOST_VISIBLE, GRES_FLAG_MUTABLE_VRAM,
@@ -63,6 +64,36 @@ pub const NODE_V3D_CTL: u8 = 0x21;
 pub const NODE_V3D_INFO: u8 = 0x22;
 pub const NODE_V3D_FENCE: u8 = 0x23;
 pub const NODE_V3D_STATS: u8 = 0x24;
+
+/// Mali namespace nodes under `/mali`.  The 0x30 range is disjoint from
+/// the Venus (0x00..0x07) and V3D (0x20..0x24) node bytes, so a context id
+/// alone can never alias another device's node.
+pub const NODE_MALI: u8 = 0x30;
+pub const NODE_MALI_CLONE: u8 = 0x31;
+pub const NODE_MALI_DISPLAY: u8 = 0x32;
+pub const NODE_MALI_DISPLAY_MODE: u8 = 0x33;
+pub const NODE_MALI_DISPLAY_EDID: u8 = 0x34;
+pub const NODE_MALI_DISPLAY_PRESENT: u8 = 0x35;
+pub const NODE_MALI_DISPLAY_DAMAGE: u8 = 0x36;
+pub const NODE_MALI_CTXDIR: u8 = 0x37;
+pub const NODE_MALI_CTL: u8 = 0x38;
+pub const NODE_MALI_CMD: u8 = 0x39;
+pub const NODE_MALI_BLOB: u8 = 0x3a;
+pub const NODE_MALI_FENCE: u8 = 0x3b;
+pub const NODE_MALI_STATS: u8 = 0x3c;
+
+/// Compute-only NPU namespace nodes under `/npu`.  There is deliberately no
+/// display, scanout or presentation node in this range.
+pub const NODE_NPU: u8 = 0x50;
+pub const NODE_NPU_CLONE: u8 = 0x51;
+pub const NODE_NPU_CTXDIR: u8 = 0x52;
+pub const NODE_NPU_CTL: u8 = 0x53;
+pub const NODE_NPU_INFO: u8 = 0x54;
+pub const NODE_NPU_MODEL: u8 = 0x55;
+pub const NODE_NPU_TENSOR: u8 = 0x56;
+pub const NODE_NPU_SUBMIT: u8 = 0x57;
+pub const NODE_NPU_FENCE: u8 = 0x58;
+pub const NODE_NPU_STATS: u8 = 0x59;
 
 /// Pack the 24-bit context id above the node byte.
 pub const fn qid_path(ctx_id: u32, node_type: u8) -> u64 {
@@ -1152,7 +1183,7 @@ fn native_open(c: &Chan, mode: u32) -> Result<Chan> {
     Ok(nc)
 }
 
-fn parse_hex_bytes(text: &str) -> Result<Vec<u8>> {
+pub(crate) fn parse_hex_bytes(text: &str) -> Result<Vec<u8>> {
     let bytes = text.as_bytes();
     if bytes.len() % 2 != 0 {
         return Err("devgpu: hex payload has odd length");
@@ -1166,7 +1197,7 @@ fn parse_hex_bytes(text: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn format_hex(bytes: &[u8]) -> String {
+pub(crate) fn format_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2 + 1);
     for &b in bytes {
@@ -1507,6 +1538,911 @@ pub fn native_bo_segment(slot: u32) -> Option<crate::attach::SharedId> {
     let node = LockNode::new();
     let mut guard = LIVE_NATIVE.lock(&node);
     guard.as_mut()?.backend.as_mut()?.bo_segment(slot)
+}
+
+// ---------------------------------------------------------------------------
+// Mali namespace (`#G/mali`) and rendering/display backend seams
+// ---------------------------------------------------------------------------
+
+pub const MAX_MALI_CONTEXTS: usize = 64;
+pub const MAX_MALI_BLOBS_PER_CTX: usize = 128;
+pub const MAX_MALI_BLOB_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_MALI_COMMAND_BYTES: usize = 64 * 1024;
+pub const MAX_MALI_READ_BYTES: usize = 64 * 1024;
+pub const MAX_MALI_REPLIES: usize = 128;
+pub const MALI_BLOB_ALIGN: u64 = 4096;
+const MALI_DISPLAY_MAX_DIM: u32 = 16_384;
+
+const MALI_BACKEND_NOT_BOUND: &str = "devgpu: Mali backend not bound";
+const MALI_DISPLAY_NOT_BOUND: &str = "devgpu: Mali display backend not bound";
+const MALI_NOT_IMPLEMENTED: &str = "devgpu: Mali backend not implemented";
+const MALI_DISPLAY_NOT_IMPLEMENTED: &str = "devgpu: Mali display backend not implemented";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaliInfo {
+    pub gpu_id: u32,
+    pub cores: u32,
+    pub csf_version: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaliStats {
+    pub submitted: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub resets: u32,
+    pub faults: u32,
+    pub drains: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaliRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaliDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaliPresent {
+    pub slot: u32,
+    pub fence: u64,
+}
+
+/// Rendering/compute backend seam for `#G/mali`.  No hardware implementation
+/// lives in the portable core; P2 publishes one once.
+pub trait MaliBackend {
+    fn info(&mut self) -> Result<MaliInfo> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn stats(&mut self) -> MaliStats {
+        MaliStats::default()
+    }
+    fn alloc_blob(&mut self, _ctx_id: u32, _slot: u32, _size: u64) -> Result<()> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn free_blob(&mut self, _ctx_id: u32, _slot: u32) -> Result<()> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn write_blob(&mut self, _ctx_id: u32, _slot: u32, _offset: u64, _data: &[u8]) -> Result<()> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn read_blob(&mut self, _ctx_id: u32, _slot: u32, _offset: u64, _out: &mut [u8]) -> Result<()> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn submit(&mut self, _ctx_id: u32, _fence: u64, _cmd: &[u8]) -> Result<()> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn fence_completed(&mut self, _ctx_id: u32, _fence: u64) -> Result<bool> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    fn wait_fence(&mut self, _ctx_id: u32, _fence: u64) -> Result<()> {
+        Err(MALI_NOT_IMPLEMENTED)
+    }
+    /// Last-close cleanup seam: cancel/drain work before device resources go.
+    fn drain_context(&mut self, _ctx_id: u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Presentation backend seam for `#G/mali/display`.  It is deliberately
+/// separate from the rendering backend so a render context can never touch
+/// presentation state, and it never touches SimpleFB.
+pub trait MaliDisplayBackend {
+    fn mode(&mut self) -> Result<MaliDisplayMode> {
+        Err(MALI_DISPLAY_NOT_IMPLEMENTED)
+    }
+    fn edid(&mut self) -> Result<Vec<u8>> {
+        Err(MALI_DISPLAY_NOT_IMPLEMENTED)
+    }
+    fn present(&mut self, _request: &MaliPresent) -> Result<()> {
+        Err(MALI_DISPLAY_NOT_IMPLEMENTED)
+    }
+    fn damage(&mut self, _rect: MaliRect) -> Result<()> {
+        Err(MALI_DISPLAY_NOT_IMPLEMENTED)
+    }
+}
+
+struct MaliContext {
+    id: u32,
+    refs: usize,
+    owner: crate::devperm::OwnerMeta,
+    blobs: BTreeMap<u32, u64>,
+    pending: Vec<u8>,
+    next_fence: u64,
+    last_fence: u64,
+    completed_fence: u64,
+    blob_replies: VecDeque<Vec<u8>>,
+}
+
+impl MaliContext {
+    fn new(id: u32, owner: crate::devperm::OwnerMeta) -> Self {
+        Self {
+            id,
+            refs: 1,
+            owner,
+            blobs: BTreeMap::new(),
+            pending: Vec::new(),
+            next_fence: 1,
+            last_fence: 0,
+            completed_fence: 0,
+            blob_replies: VecDeque::new(),
+        }
+    }
+}
+
+fn mali_ctx_node(node: u8) -> bool {
+    matches!(
+        node,
+        NODE_MALI_CLONE
+            | NODE_MALI_CTL
+            | NODE_MALI_CMD
+            | NODE_MALI_BLOB
+            | NODE_MALI_FENCE
+            | NODE_MALI_STATS
+    )
+}
+
+fn mali_display_node(node: u8) -> bool {
+    matches!(
+        node,
+        NODE_MALI_DISPLAY_MODE
+            | NODE_MALI_DISPLAY_EDID
+            | NODE_MALI_DISPLAY_PRESENT
+            | NODE_MALI_DISPLAY_DAMAGE
+    )
+}
+
+fn child_chan(c: &Chan, name: &[u8], path: u64, typ: u8) -> Chan {
+    let mut nc = Chan::new(DEV_GPU, Qid { path, vers: 0, typ }, 0);
+    nc.path = c.path.clone();
+    nc.path.push(b'/');
+    nc.path.extend_from_slice(name);
+    nc
+}
+
+fn copy_window_bytes(c: &mut Chan, buf: &mut [u8], eff_offset: u64, bytes: &[u8]) -> Result<u64> {
+    let Ok(start) = usize::try_from(eff_offset) else {
+        return Ok(0);
+    };
+    if start >= bytes.len() {
+        return Ok(0);
+    }
+    let n = core::cmp::min(buf.len(), bytes.len() - start);
+    buf[..n].copy_from_slice(&bytes[start..start + n]);
+    c.offset = eff_offset.saturating_add(n as u64);
+    Ok(n as u64)
+}
+
+fn copy_reply(
+    c: &mut Chan,
+    replies: &mut VecDeque<Vec<u8>>,
+    buf: &mut [u8],
+    eff_offset: u64,
+) -> Result<u64> {
+    let Some(reply) = replies.front() else {
+        return Err("devgpu: no reply pending");
+    };
+    let start = usize::try_from(eff_offset).unwrap_or(usize::MAX);
+    if start >= reply.len() {
+        replies.pop_front();
+        c.offset = 0;
+        return Ok(0);
+    }
+    let n = core::cmp::min(buf.len(), reply.len() - start);
+    buf[..n].copy_from_slice(&reply[start..start + n]);
+    if start + n == reply.len() {
+        replies.pop_front();
+        c.offset = 0;
+    } else {
+        c.offset = eff_offset.saturating_add(n as u64);
+    }
+    Ok(n as u64)
+}
+
+/// The Mali namespace state: per-open owner-checked contexts plus publish-once
+/// rendering and display backend seams.
+pub struct MaliDevice {
+    backend: Option<Box<dyn MaliBackend>>,
+    display: Option<Box<dyn MaliDisplayBackend>>,
+    contexts: BTreeMap<u32, MaliContext>,
+    next_ctx_id: u32,
+}
+
+impl MaliDevice {
+    pub const fn new() -> Self {
+        Self { backend: None, display: None, contexts: BTreeMap::new(), next_ctx_id: 1 }
+    }
+
+    pub fn publish_backend(&mut self, backend: Box<dyn MaliBackend>) -> Result<()> {
+        if self.backend.is_some() {
+            return Err("devgpu: Mali backend published twice");
+        }
+        self.backend = Some(backend);
+        Ok(())
+    }
+
+    pub fn publish_display(&mut self, display: Box<dyn MaliDisplayBackend>) -> Result<()> {
+        if self.display.is_some() {
+            return Err("devgpu: Mali display backend published twice");
+        }
+        self.display = Some(display);
+        Ok(())
+    }
+
+    pub fn bound(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub fn display_bound(&self) -> bool {
+        self.display.is_some()
+    }
+
+    pub fn context_ids(&self) -> Vec<u32> {
+        self.contexts.keys().copied().collect()
+    }
+
+    pub fn context_count(&self) -> usize {
+        self.contexts.len()
+    }
+
+    fn check_ctx(&self, ctx_id: u32, mode: u32) -> Result<&MaliContext> {
+        let ctx = self.contexts.get(&ctx_id).ok_or("devgpu: no such context")?;
+        let caller = crate::devperm::Caller::current();
+        crate::devperm::check_open(&caller, &ctx.owner, mode, false)?;
+        Ok(ctx)
+    }
+
+    fn alloc_context(&mut self, owner: crate::devperm::OwnerMeta) -> Result<u32> {
+        if self.contexts.len() >= MAX_MALI_CONTEXTS {
+            return Err("devgpu: too many Mali contexts");
+        }
+        let id = self.next_ctx_id;
+        if id > 0x00FF_FFFF {
+            return Err("devgpu: Mali context id space exhausted");
+        }
+        self.next_ctx_id += 1;
+        self.contexts.insert(id, MaliContext::new(id, owner));
+        Ok(id)
+    }
+
+    fn listing(&self, node: u8, ctx_id: u32) -> Result<Vec<u8>> {
+        let mut listing = Vec::new();
+        match node {
+            NODE_MALI => {
+                append_stat_record(&mut listing, b"clone", qid_path(0, NODE_MALI_CLONE), QTFILE)?;
+                append_stat_record(
+                    &mut listing,
+                    b"display",
+                    qid_path(0, NODE_MALI_DISPLAY),
+                    QTDIR,
+                )?;
+                for id in self.context_ids() {
+                    append_stat_record(
+                        &mut listing,
+                        &dec_name(id),
+                        qid_path(id, NODE_MALI_CTXDIR),
+                        QTDIR,
+                    )?;
+                }
+            }
+            NODE_MALI_DISPLAY => {
+                for (name, child) in [
+                    (b"mode".as_slice(), NODE_MALI_DISPLAY_MODE),
+                    (b"edid".as_slice(), NODE_MALI_DISPLAY_EDID),
+                    (b"present".as_slice(), NODE_MALI_DISPLAY_PRESENT),
+                    (b"damage".as_slice(), NODE_MALI_DISPLAY_DAMAGE),
+                ] {
+                    append_stat_record(&mut listing, name, qid_path(0, child), QTFILE)?;
+                }
+            }
+            NODE_MALI_CTXDIR => {
+                self.check_ctx(ctx_id, OREAD)?;
+                for (name, child) in [
+                    (b"ctl".as_slice(), NODE_MALI_CTL),
+                    (b"cmd".as_slice(), NODE_MALI_CMD),
+                    (b"blob".as_slice(), NODE_MALI_BLOB),
+                    (b"fence".as_slice(), NODE_MALI_FENCE),
+                    (b"stats".as_slice(), NODE_MALI_STATS),
+                ] {
+                    append_stat_record(&mut listing, name, qid_path(ctx_id, child), QTFILE)?;
+                }
+            }
+            _ => return Err("devgpu: file is not readable"),
+        }
+        Ok(listing)
+    }
+
+    pub fn walk(&self, c: &Chan, name: &[u8]) -> Result<Chan> {
+        if c.qid.typ != QTDIR {
+            return Err("devgpu: not a directory");
+        }
+        if name.is_empty() || name.contains(&b'/') {
+            return Err("devgpu: walk takes a single name component");
+        }
+        let node = qid_node(c.qid.path);
+        let (path, typ) = match node {
+            NODE_MALI => {
+                if name == b"clone" {
+                    (qid_path(0, NODE_MALI_CLONE), QTFILE)
+                } else if name == b"display" {
+                    (qid_path(0, NODE_MALI_DISPLAY), QTDIR)
+                } else {
+                    let Some(ctx_id) = parse_dec_u32(name) else {
+                        return Err("devgpu: no such file");
+                    };
+                    if !self.contexts.contains_key(&ctx_id) {
+                        return Err("devgpu: no such context");
+                    }
+                    self.check_ctx(ctx_id, OREAD)?;
+                    (qid_path(ctx_id, NODE_MALI_CTXDIR), QTDIR)
+                }
+            }
+            NODE_MALI_DISPLAY => {
+                let child = match name {
+                    b"mode" => NODE_MALI_DISPLAY_MODE,
+                    b"edid" => NODE_MALI_DISPLAY_EDID,
+                    b"present" => NODE_MALI_DISPLAY_PRESENT,
+                    b"damage" => NODE_MALI_DISPLAY_DAMAGE,
+                    _ => return Err("devgpu: no such file"),
+                };
+                (qid_path(0, child), QTFILE)
+            }
+            NODE_MALI_CTXDIR => {
+                let ctx_id = qid_ctx(c.qid.path);
+                self.check_ctx(ctx_id, OREAD)?;
+                let child = match name {
+                    b"ctl" => NODE_MALI_CTL,
+                    b"cmd" => NODE_MALI_CMD,
+                    b"blob" => NODE_MALI_BLOB,
+                    b"fence" => NODE_MALI_FENCE,
+                    b"stats" => NODE_MALI_STATS,
+                    _ => return Err("devgpu: no such file"),
+                };
+                (qid_path(ctx_id, child), QTFILE)
+            }
+            _ => return Err("devgpu: not a directory"),
+        };
+        Ok(child_chan(c, name, path, typ))
+    }
+
+    pub fn open(&mut self, c: &Chan, mode: u32) -> Result<Chan> {
+        let node = qid_node(c.qid.path);
+        let access = mode & OMASK;
+        if c.qid.typ == QTDIR {
+            match node {
+                NODE_MALI | NODE_MALI_DISPLAY => {}
+                NODE_MALI_CTXDIR => {
+                    self.check_ctx(qid_ctx(c.qid.path), OREAD)?;
+                }
+                _ => return Err("devgpu: not a directory"),
+            }
+            return if access == OREAD {
+                Ok(c.dup())
+            } else {
+                Err("devgpu: directory is read-only")
+            };
+        }
+        let caller = crate::devperm::Caller::current();
+        if node == NODE_MALI_CLONE {
+            if access != OREAD && access != ORDWR {
+                return Err("devgpu: Mali clone opens OREAD or ORDWR");
+            }
+            crate::devperm::require_capability_when_bound(&caller, "gpu")?;
+            let owner = crate::devperm::OwnerMeta::from_caller(&caller, 0o660);
+            let id = self.alloc_context(owner)?;
+            let mut nc = c.dup();
+            nc.qid = Qid { path: qid_path(id, NODE_MALI_CLONE), vers: 0, typ: QTFILE };
+            nc.mode = mode;
+            return Ok(nc);
+        }
+        if mali_display_node(node) {
+            if access == OEXEC {
+                return Err("devgpu: bad Mali display open mode");
+            }
+            let mut nc = c.dup();
+            nc.mode = mode;
+            return Ok(nc);
+        }
+        if mali_ctx_node(node) {
+            let ctx_id = qid_ctx(c.qid.path);
+            self.check_ctx(ctx_id, mode)?;
+            match node {
+                NODE_MALI_CMD => {
+                    if access != OWRITE && access != ORDWR {
+                        return Err("devgpu: Mali cmd opens OWRITE or ORDWR");
+                    }
+                }
+                NODE_MALI_CTL | NODE_MALI_BLOB | NODE_MALI_FENCE | NODE_MALI_STATS => {
+                    if access != OREAD && access != ORDWR {
+                        return Err("devgpu: Mali file opens OREAD or ORDWR");
+                    }
+                }
+                _ => return Err("devgpu: not a file"),
+            }
+            if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+                ctx.refs += 1;
+            }
+            let mut nc = c.dup();
+            nc.mode = mode;
+            return Ok(nc);
+        }
+        Err("devgpu: not a file")
+    }
+
+    pub fn read(&mut self, c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
+        let node = qid_node(c.qid.path);
+        let ctx_id = qid_ctx(c.qid.path);
+        if c.qid.typ == QTDIR {
+            let listing = self.listing(node, ctx_id)?;
+            let n = read_window(&listing, buf, eff_offset);
+            c.offset = eff_offset.saturating_add(n);
+            return Ok(n);
+        }
+        if node == NODE_MALI_CLONE {
+            self.check_ctx(ctx_id, OREAD)?;
+            return copy_window_bytes(c, buf, eff_offset, &format_text(ctx_id));
+        }
+        if mali_display_node(node) {
+            if self.display.is_none() {
+                return Err(MALI_DISPLAY_NOT_BOUND);
+            }
+            let bytes = match node {
+                NODE_MALI_DISPLAY_MODE => {
+                    let mode = self.display.as_mut().ok_or(MALI_DISPLAY_NOT_BOUND)?.mode()?;
+                    format!("mode {}x{}@{}\n", mode.width, mode.height, mode.refresh_hz)
+                        .into_bytes()
+                }
+                NODE_MALI_DISPLAY_EDID => {
+                    let edid = self.display.as_mut().ok_or(MALI_DISPLAY_NOT_BOUND)?.edid()?;
+                    format_hex(&edid).into_bytes()
+                }
+                _ => return Err("devgpu: file is not readable"),
+            };
+            return copy_window_bytes(c, buf, eff_offset, &bytes);
+        }
+        let bytes = match node {
+            NODE_MALI_CTL => {
+                self.check_ctx(ctx_id, OREAD)?;
+                let ctx = self.contexts.get(&ctx_id).ok_or("devgpu: no such context")?;
+                let mut s = String::new();
+                s.push_str("ctx ");
+                push_dec(&mut s, ctx.id as u64);
+                s.push_str(" blobs ");
+                push_dec(&mut s, ctx.blobs.len() as u64);
+                s.push_str(" last ");
+                push_dec(&mut s, ctx.last_fence);
+                s.push_str(" completed ");
+                push_dec(&mut s, ctx.completed_fence);
+                s.push_str(if self.backend.is_some() { " bound 1" } else { " bound 0" });
+                s.push('\n');
+                s.into_bytes()
+            }
+            NODE_MALI_STATS => {
+                self.check_ctx(ctx_id, OREAD)?;
+                let backend = self.backend.as_mut().ok_or(MALI_BACKEND_NOT_BOUND)?;
+                let st = backend.stats();
+                format!(
+                    "submitted {} completed {} failed {} resets {} faults {} drains {}\n",
+                    st.submitted, st.completed, st.failed, st.resets, st.faults, st.drains
+                )
+                .into_bytes()
+            }
+            NODE_MALI_BLOB => {
+                self.check_ctx(ctx_id, OREAD)?;
+                let ctx = self.contexts.get_mut(&ctx_id).ok_or("devgpu: no such context")?;
+                return copy_reply(c, &mut ctx.blob_replies, buf, eff_offset);
+            }
+            NODE_MALI_FENCE => {
+                self.check_ctx(ctx_id, OREAD)?;
+                let MaliDevice { backend, contexts, .. } = self;
+                let ctx = contexts.get_mut(&ctx_id).ok_or("devgpu: no such context")?;
+                let backend = backend.as_mut().ok_or(MALI_BACKEND_NOT_BOUND)?;
+                while ctx.completed_fence < ctx.last_fence
+                    && backend.fence_completed(ctx_id, ctx.completed_fence + 1)?
+                {
+                    ctx.completed_fence += 1;
+                }
+                format!("{} {}\n", ctx.completed_fence, ctx.last_fence).into_bytes()
+            }
+            _ => return Err("devgpu: file is not readable"),
+        };
+        copy_window_bytes(c, buf, eff_offset, &bytes)
+    }
+
+    pub fn write(&mut self, c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
+        let node = qid_node(c.qid.path);
+        let ctx_id = qid_ctx(c.qid.path);
+        if mali_display_node(node) {
+            if self.display.is_none() {
+                return Err(MALI_DISPLAY_NOT_BOUND);
+            }
+            match node {
+                NODE_MALI_DISPLAY_PRESENT => {
+                    let text = core::str::from_utf8(buf)
+                        .map_err(|_| "devgpu: Mali present request is text")?;
+                    let mut words = text.split_ascii_whitespace();
+                    if words.next() != Some("present") {
+                        return Err("devgpu: Mali present takes a slot and fence");
+                    }
+                    let slot = words
+                        .next()
+                        .and_then(|w| parse_dec_u32(w.as_bytes()))
+                        .ok_or("devgpu: Mali present takes a slot and fence")?;
+                    let fence = words
+                        .next()
+                        .and_then(|w| parse_dec_u64(w.as_bytes()))
+                        .ok_or("devgpu: Mali present takes a slot and fence")?;
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing Mali present argument");
+                    }
+                    self.display
+                        .as_mut()
+                        .ok_or(MALI_DISPLAY_NOT_BOUND)?
+                        .present(&MaliPresent { slot, fence })?;
+                    return Ok(buf.len() as u64);
+                }
+                NODE_MALI_DISPLAY_DAMAGE => {
+                    let text = core::str::from_utf8(buf)
+                        .map_err(|_| "devgpu: Mali damage request is text")?;
+                    let mut words = text.split_ascii_whitespace();
+                    if words.next() != Some("damage") {
+                        return Err("devgpu: Mali damage takes four coordinates");
+                    }
+                    let mut vals = [0u32; 4];
+                    for v in &mut vals {
+                        *v = words
+                            .next()
+                            .and_then(|w| parse_dec_u32(w.as_bytes()))
+                            .ok_or("devgpu: Mali damage takes four coordinates")?;
+                    }
+                    if words.next().is_some() {
+                        return Err("devgpu: trailing Mali damage argument");
+                    }
+                    let rect = MaliRect { x: vals[0], y: vals[1], width: vals[2], height: vals[3] };
+                    if rect.width == 0
+                        || rect.height == 0
+                        || rect.width > MALI_DISPLAY_MAX_DIM
+                        || rect.height > MALI_DISPLAY_MAX_DIM
+                    {
+                        return Err("devgpu: bad Mali damage rectangle");
+                    }
+                    self.display.as_mut().ok_or(MALI_DISPLAY_NOT_BOUND)?.damage(rect)?;
+                    return Ok(buf.len() as u64);
+                }
+                _ => return Err("devgpu: Mali display node is read-only"),
+            }
+        }
+        match node {
+            NODE_MALI_CMD => {
+                self.check_ctx(ctx_id, OWRITE)?;
+                self.backend.as_mut().ok_or(MALI_BACKEND_NOT_BOUND)?;
+                if buf.is_empty() || buf.len() > MAX_MALI_COMMAND_BYTES {
+                    return Err("devgpu: bad Mali command length");
+                }
+                if !buf.len().is_multiple_of(4) {
+                    return Err("devgpu: Mali command is not 4-byte aligned");
+                }
+                let ctx = self.contexts.get_mut(&ctx_id).ok_or("devgpu: no such context")?;
+                if ctx.pending.len() + buf.len() > MAX_MALI_COMMAND_BYTES {
+                    return Err("devgpu: Mali command buffer full");
+                }
+                ctx.pending.extend_from_slice(buf);
+                Ok(buf.len() as u64)
+            }
+            NODE_MALI_CTL => {
+                self.check_ctx(ctx_id, OWRITE)?;
+                let text =
+                    core::str::from_utf8(buf).map_err(|_| "devgpu: Mali ctl is not UTF-8 text")?;
+                for line in text.lines() {
+                    let mut words = line.split_ascii_whitespace();
+                    let Some(verb) = words.next() else { continue };
+                    match verb {
+                        "close" => {
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali close argument");
+                            }
+                        }
+                        "drain" => {
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali drain argument");
+                            }
+                            let backend = self.backend.as_mut().ok_or(MALI_BACKEND_NOT_BOUND)?;
+                            backend.drain_context(ctx_id)?;
+                        }
+                        _ => return Err("devgpu: unknown Mali ctl verb"),
+                    }
+                }
+                Ok(buf.len() as u64)
+            }
+            NODE_MALI_BLOB => {
+                self.check_ctx(ctx_id, OWRITE)?;
+                let text =
+                    core::str::from_utf8(buf).map_err(|_| "devgpu: Mali blob requests are text")?;
+                let MaliDevice { backend, contexts, .. } = self;
+                let ctx = contexts.get_mut(&ctx_id).ok_or("devgpu: no such context")?;
+                let backend = backend.as_mut().ok_or(MALI_BACKEND_NOT_BOUND)?;
+                for line in text.lines() {
+                    let mut words = line.split_ascii_whitespace();
+                    let Some(verb) = words.next() else { continue };
+                    match verb {
+                        "alloc" => {
+                            let slot = words
+                                .next()
+                                .and_then(|w| parse_dec_u32(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob alloc takes a slot and size")?;
+                            let size = words
+                                .next()
+                                .and_then(|w| parse_dec_u64(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob alloc takes a slot and size")?;
+                            if slot == 0 || words.next().is_some() {
+                                return Err("devgpu: Mali blob alloc takes a slot and size");
+                            }
+                            if size == 0 || size > MAX_MALI_BLOB_BYTES {
+                                return Err("devgpu: Mali blob size out of range");
+                            }
+                            let aligned = size
+                                .checked_add(MALI_BLOB_ALIGN - 1)
+                                .ok_or("devgpu: Mali blob size overflow")?
+                                & !(MALI_BLOB_ALIGN - 1);
+                            if aligned > MAX_MALI_BLOB_BYTES {
+                                return Err("devgpu: Mali blob size out of range");
+                            }
+                            if ctx.blobs.contains_key(&slot) {
+                                return Err("devgpu: Mali blob slot in use");
+                            }
+                            if ctx.blobs.len() >= MAX_MALI_BLOBS_PER_CTX {
+                                return Err("devgpu: too many Mali blobs");
+                            }
+                            if ctx.blob_replies.len() >= MAX_MALI_REPLIES {
+                                return Err("devgpu: Mali blob reply queue full");
+                            }
+                            backend.alloc_blob(ctx_id, slot, aligned)?;
+                            ctx.blobs.insert(slot, aligned);
+                            ctx.blob_replies.push_back(format!("{slot} {aligned}\n").into_bytes());
+                        }
+                        "free" => {
+                            let slot = words
+                                .next()
+                                .and_then(|w| parse_dec_u32(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob free takes a slot")?;
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali blob free argument");
+                            }
+                            if !ctx.blobs.contains_key(&slot) {
+                                return Err("devgpu: blob is not owned by this context");
+                            }
+                            backend.free_blob(ctx_id, slot)?;
+                            ctx.blobs.remove(&slot);
+                        }
+                        "write" => {
+                            let slot = words
+                                .next()
+                                .and_then(|w| parse_dec_u32(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob write takes slot, offset and hex")?;
+                            let offset = words
+                                .next()
+                                .and_then(|w| parse_dec_u64(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob write takes slot, offset and hex")?;
+                            let hex = words
+                                .next()
+                                .ok_or("devgpu: Mali blob write takes slot, offset and hex")?;
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali blob write argument");
+                            }
+                            let data = parse_hex_bytes(hex)?;
+                            let Some(&size) = ctx.blobs.get(&slot) else {
+                                return Err("devgpu: blob is not owned by this context");
+                            };
+                            let end = offset
+                                .checked_add(data.len() as u64)
+                                .ok_or("devgpu: the store is outside the blob")?;
+                            if end > size {
+                                return Err("devgpu: the store is outside the blob");
+                            }
+                            backend.write_blob(ctx_id, slot, offset, &data)?;
+                        }
+                        "read" => {
+                            let slot = words
+                                .next()
+                                .and_then(|w| parse_dec_u32(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob read takes slot, offset and length")?;
+                            let offset = words
+                                .next()
+                                .and_then(|w| parse_dec_u64(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob read takes slot, offset and length")?;
+                            let len = words
+                                .next()
+                                .and_then(|w| parse_dec_u64(w.as_bytes()))
+                                .ok_or("devgpu: Mali blob read takes slot, offset and length")?;
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali blob read argument");
+                            }
+                            if len == 0 || len > MAX_MALI_READ_BYTES as u64 {
+                                return Err("devgpu: Mali blob read length out of range");
+                            }
+                            let Some(&size) = ctx.blobs.get(&slot) else {
+                                return Err("devgpu: blob is not owned by this context");
+                            };
+                            let end = offset
+                                .checked_add(len)
+                                .ok_or("devgpu: the store is outside the blob")?;
+                            if end > size {
+                                return Err("devgpu: the store is outside the blob");
+                            }
+                            if ctx.blob_replies.len() >= MAX_MALI_REPLIES {
+                                return Err("devgpu: Mali blob reply queue full");
+                            }
+                            let mut out = alloc::vec![0u8; len as usize];
+                            backend.read_blob(ctx_id, slot, offset, &mut out)?;
+                            ctx.blob_replies.push_back(format_hex(&out).into_bytes());
+                        }
+                        _ => return Err("devgpu: unknown Mali blob verb"),
+                    }
+                }
+                Ok(buf.len() as u64)
+            }
+            NODE_MALI_FENCE => {
+                self.check_ctx(ctx_id, OWRITE)?;
+                let text = core::str::from_utf8(buf)
+                    .map_err(|_| "devgpu: Mali fence requests are text")?;
+                let MaliDevice { backend, contexts, .. } = self;
+                let ctx = contexts.get_mut(&ctx_id).ok_or("devgpu: no such context")?;
+                let backend = backend.as_mut().ok_or(MALI_BACKEND_NOT_BOUND)?;
+                for line in text.lines() {
+                    let mut words = line.split_ascii_whitespace();
+                    let Some(verb) = words.next() else { continue };
+                    match verb {
+                        "emit" => {
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali fence emit argument");
+                            }
+                            let pending = core::mem::take(&mut ctx.pending);
+                            if pending.is_empty() {
+                                return Err("devgpu: no Mali commands queued");
+                            }
+                            let fence = ctx.next_fence;
+                            let next = fence
+                                .checked_add(1)
+                                .ok_or("devgpu: Mali fence id space exhausted")?;
+                            if let Err(e) = backend.submit(ctx_id, fence, &pending) {
+                                ctx.pending = pending;
+                                return Err(e);
+                            }
+                            ctx.next_fence = next;
+                            ctx.last_fence = fence;
+                            if backend.fence_completed(ctx_id, fence)? {
+                                ctx.completed_fence = ctx.completed_fence.max(fence);
+                            }
+                        }
+                        "wait" => {
+                            let target = match words.next() {
+                                Some(w) => parse_dec_u64(w.as_bytes())
+                                    .ok_or("devgpu: bad Mali fence id")?,
+                                None => ctx.last_fence,
+                            };
+                            if words.next().is_some() {
+                                return Err("devgpu: trailing Mali fence wait argument");
+                            }
+                            if target == 0 || target > ctx.last_fence {
+                                return Err("devgpu: fence has not been emitted");
+                            }
+                            backend.wait_fence(ctx_id, target)?;
+                            ctx.completed_fence = ctx.completed_fence.max(target);
+                        }
+                        _ => return Err("devgpu: unknown Mali fence verb"),
+                    }
+                }
+                Ok(buf.len() as u64)
+            }
+            _ => Err("devgpu: file is not writable"),
+        }
+    }
+
+    pub fn close(&mut self, c: &Chan) {
+        let node = qid_node(c.qid.path);
+        if !mali_ctx_node(node) {
+            return;
+        }
+        let ctx_id = qid_ctx(c.qid.path);
+        let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
+            return;
+        };
+        ctx.refs = ctx.refs.saturating_sub(1);
+        if ctx.refs != 0 {
+            return;
+        }
+        let Some(ctx) = self.contexts.remove(&ctx_id) else {
+            return;
+        };
+        if let Some(backend) = self.backend.as_mut() {
+            let backend: &mut dyn MaliBackend = &mut **backend;
+            let _ = backend.drain_context(ctx_id);
+            for &slot in ctx.blobs.keys() {
+                let _ = backend.free_blob(ctx_id, slot);
+            }
+        }
+    }
+
+    pub fn ref_open(&mut self, path: u64) {
+        let node = qid_node(path);
+        if mali_ctx_node(node)
+            && let Some(ctx) = self.contexts.get_mut(&qid_ctx(path))
+        {
+            ctx.refs += 1;
+        }
+    }
+
+    pub fn stat(&self, c: &Chan, sb: &mut [u8]) -> Result<u64> {
+        let node = qid_node(c.qid.path);
+        let dir = c.qid.typ == QTDIR;
+        let name: &[u8] = match node {
+            NODE_MALI => b"mali",
+            NODE_MALI_CLONE => b"clone",
+            NODE_MALI_DISPLAY => b"display",
+            NODE_MALI_DISPLAY_MODE => b"mode",
+            NODE_MALI_DISPLAY_EDID => b"edid",
+            NODE_MALI_DISPLAY_PRESENT => b"present",
+            NODE_MALI_DISPLAY_DAMAGE => b"damage",
+            NODE_MALI_CTXDIR => b".",
+            NODE_MALI_CTL => b"ctl",
+            NODE_MALI_CMD => b"cmd",
+            NODE_MALI_BLOB => b"blob",
+            NODE_MALI_FENCE => b"fence",
+            NODE_MALI_STATS => b"stats",
+            _ => return Err("devgpu: stat of unknown file"),
+        };
+        if mali_ctx_node(node) || node == NODE_MALI_CTXDIR {
+            self.check_ctx(qid_ctx(c.qid.path), OREAD)?;
+        }
+        let mode = if dir { 0x8000_0000 | 0o555 } else { 0o666 };
+        let typ = if dir { QTDIR } else { QTFILE };
+        write_stat_record(sb, name, c.qid.path, typ, mode, c.qid.vers)
+    }
+}
+
+static LIVE_MALI: Lock<MaliDevice> = Lock::new("devmali", MaliDevice::new());
+static DEFERRED_MALI_REFS: crate::fdgrp::RefQueue = crate::fdgrp::RefQueue::new("malirefs");
+
+/// Publish the Mali rendering backend once.
+pub fn publish_mali(backend: alloc::boxed::Box<dyn MaliBackend>) -> Result<()> {
+    let node = LockNode::new();
+    let mut guard = LIVE_MALI.lock(&node);
+    guard.publish_backend(backend)
+}
+
+/// Publish the Mali display backend once.
+pub fn publish_mali_display(display: alloc::boxed::Box<dyn MaliDisplayBackend>) -> Result<()> {
+    let node = LockNode::new();
+    let mut guard = LIVE_MALI.lock(&node);
+    guard.publish_display(display)
+}
+
+/// Whether a Mali rendering backend is published.
+pub fn mali_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_MALI.lock(&node).bound()
+}
+
+/// Whether a Mali display backend is published.
+pub fn mali_display_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_MALI.lock(&node).display_bound()
+}
+
+fn mali_device<R>(f: impl FnOnce(&mut MaliDevice) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = LIVE_MALI.lock(&node);
+    DEFERRED_MALI_REFS.apply(|path| guard.ref_open(path));
+    f(&mut guard)
 }
 
 // ---------------------------------------------------------------------------
@@ -2377,6 +3313,10 @@ impl<B: GpuBackend> GpuDevice<B> {
         self.contexts.len()
     }
 
+    pub fn context_ids(&self) -> Vec<u32> {
+        self.contexts.keys().copied().collect()
+    }
+
     pub fn owned_resources(&self, ctx_id: u32) -> Option<Vec<u32>> {
         self.contexts.get(&ctx_id).map(|c| c.resources.keys().copied().collect())
     }
@@ -2444,6 +3384,10 @@ impl<B: GpuBackend> GpuDevice<B> {
             NODE_ROOT => {
                 if name == b"clone" {
                     (qid_path(0, NODE_CLONE), QTFILE)
+                } else if name == b"mali" {
+                    (qid_path(0, NODE_MALI), QTDIR)
+                } else if name == b"npu" {
+                    (qid_path(0, NODE_NPU), QTDIR)
                 } else {
                     let Some(ctx_id) = parse_dec_u32(name) else {
                         return Err("devgpu: no such file");
@@ -2574,6 +3518,50 @@ impl<B: GpuBackend> GpuDevice<B> {
         let eff_offset = if offset == u64::MAX { c.offset } else { offset };
         let node = qid_node(c.qid.path);
         let ctx_id = qid_ctx(c.qid.path);
+        if c.qid.typ == QTDIR {
+            let listing = match node {
+                NODE_ROOT => {
+                    let mut listing = Vec::new();
+                    append_stat_record(&mut listing, b"mali", qid_path(0, NODE_MALI), QTDIR)?;
+                    append_stat_record(&mut listing, b"npu", qid_path(0, NODE_NPU), QTDIR)?;
+                    append_stat_record(&mut listing, b"clone", qid_path(0, NODE_CLONE), QTFILE)?;
+                    for id in self.context_ids() {
+                        append_stat_record(
+                            &mut listing,
+                            &dec_name(id),
+                            qid_path(id, NODE_CTXDIR),
+                            QTDIR,
+                        )?;
+                    }
+                    listing
+                }
+                NODE_CTXDIR => {
+                    if !self.contexts.contains_key(&ctx_id) {
+                        return Err("devgpu: no such context");
+                    }
+                    let mut listing = Vec::new();
+                    for (name, child) in [
+                        (b"ctl".as_slice(), NODE_CTL),
+                        (b"cmd".as_slice(), NODE_CMD),
+                        (b"blob".as_slice(), NODE_BLOB),
+                        (b"fence".as_slice(), NODE_FENCE),
+                        (b"state.bin".as_slice(), NODE_STATE_BIN),
+                    ] {
+                        append_stat_record(
+                            &mut listing,
+                            name,
+                            qid_path(ctx_id, child),
+                            QTFILE,
+                        )?;
+                    }
+                    listing
+                }
+                _ => return Err("devgpu: file is not readable"),
+            };
+            let n = read_window(&listing, buf, eff_offset);
+            c.offset = eff_offset.saturating_add(n);
+            return Ok(n);
+        }
         let bytes = match node {
             NODE_CLONE => {
                 let Some(_) = self.contexts.get(&ctx_id) else {
@@ -3699,6 +4687,8 @@ impl<B: GpuBackend> GpuDevice<B> {
             NODE_BLOB => b"blob",
             NODE_FENCE => b"fence",
             NODE_STATE_BIN => b"state.bin",
+            NODE_MALI => b"mali",
+            NODE_NPU => b"npu",
             _ => return Err("devgpu: stat of unknown file"),
         };
         let need = 41 + (2 + name.len()) + 3 * (2 + 6);
@@ -3760,7 +4750,7 @@ fn format_text(value: u32) -> Vec<u8> {
     s.into_bytes()
 }
 
-fn push_dec(s: &mut String, mut value: u64) {
+pub(crate) fn push_dec(s: &mut String, mut value: u64) {
     let mut digits = [0u8; 20];
     let mut n = 0;
     loop {
@@ -3777,7 +4767,7 @@ fn push_dec(s: &mut String, mut value: u64) {
     }
 }
 
-fn parse_dec_u32(bytes: &[u8]) -> Option<u32> {
+pub(crate) fn parse_dec_u32(bytes: &[u8]) -> Option<u32> {
     parse_dec_u64(bytes).and_then(|v| u32::try_from(v).ok())
 }
 
@@ -3802,7 +4792,7 @@ fn parse_hex_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
         return None;
     }
@@ -3814,6 +4804,100 @@ fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
         value = value.checked_mul(10)?.checked_add((b - b'0') as u64)?;
     }
     Some(value)
+}
+
+pub(crate) fn write_stat_record(
+    sb: &mut [u8],
+    name: &[u8],
+    path: u64,
+    typ: u8,
+    mode: u32,
+    vers: u32,
+) -> Result<u64> {
+    let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+    if sb.len() < need {
+        return Err("devgpu: stat buffer too small");
+    }
+    let mut w = crate::dat::StatWriter::new(sb);
+    w.u16(0);
+    w.u32(DEV_GPU as u32);
+    w.u8(typ);
+    w.u32(vers);
+    w.u64(path);
+    w.u32(mode);
+    w.u32(0);
+    w.u32(0);
+    w.u64(0);
+    w.string(name);
+    w.string(b"glenda");
+    w.string(b"glenda");
+    w.string(b"glenda");
+    Ok(w.finish())
+}
+
+pub(crate) fn append_stat_record(
+    listing: &mut Vec<u8>,
+    name: &[u8],
+    path: u64,
+    typ: u8,
+) -> Result<()> {
+    let mode = if typ == QTDIR { 0x8000_0000 | 0o555 } else { 0o666 };
+    let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+    let start = listing.len();
+    listing.resize(start + need, 0);
+    write_stat_record(&mut listing[start..], name, path, typ, mode, 0)?;
+    Ok(())
+}
+
+pub(crate) fn read_window(bytes: &[u8], buf: &mut [u8], eff_offset: u64) -> u64 {
+    let Ok(start) = usize::try_from(eff_offset) else {
+        return 0;
+    };
+    if start >= bytes.len() {
+        return 0;
+    }
+    let n = core::cmp::min(buf.len(), bytes.len() - start);
+    buf[..n].copy_from_slice(&bytes[start..start + n]);
+    n as u64
+}
+
+fn dec_name(value: u32) -> Vec<u8> {
+    format!("{value}").into_bytes()
+}
+
+fn is_mali_node(node: u8) -> bool {
+    matches!(
+        node,
+        NODE_MALI
+            | NODE_MALI_CLONE
+            | NODE_MALI_DISPLAY
+            | NODE_MALI_DISPLAY_MODE
+            | NODE_MALI_DISPLAY_EDID
+            | NODE_MALI_DISPLAY_PRESENT
+            | NODE_MALI_DISPLAY_DAMAGE
+            | NODE_MALI_CTXDIR
+            | NODE_MALI_CTL
+            | NODE_MALI_CMD
+            | NODE_MALI_BLOB
+            | NODE_MALI_FENCE
+            | NODE_MALI_STATS
+    )
+}
+
+fn is_npu_node(node: u8) -> bool {
+    matches!(
+        node,
+        NODE_NPU
+            | NODE_NPU_CLONE
+            | NODE_NPU_CTXDIR
+            | NODE_NPU_CTL
+            | NODE_NPU_INFO
+            | NODE_NPU_MODEL
+            | NODE_NPU_TENSOR
+            | NODE_NPU_SUBMIT
+            | NODE_NPU_FENCE
+            | NODE_NPU_STATS
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3900,14 +4984,31 @@ fn live_gpu_bound() -> bool {
     LIVE_GPU.lock(&node).is_some()
 }
 
-/// `#G`'s attach (namec's registry arm).
+fn root_listing() -> Result<Vec<u8>> {
+    let mut listing = Vec::new();
+    append_stat_record(&mut listing, b"mali", qid_path(0, NODE_MALI), QTDIR)?;
+    append_stat_record(&mut listing, b"npu", qid_path(0, NODE_NPU), QTDIR)?;
+    if native_v3d_bound() {
+        append_stat_record(&mut listing, b"v3d", qid_path(0, NODE_V3D), QTDIR)?;
+    }
+    if live_gpu_bound() {
+        let ids = live_device(|device| Ok(device.context_ids()))?;
+        append_stat_record(&mut listing, b"clone", qid_path(0, NODE_CLONE), QTFILE)?;
+        for id in ids {
+            append_stat_record(&mut listing, &dec_name(id), qid_path(id, NODE_CTXDIR), QTDIR)?;
+        }
+    }
+    Ok(listing)
+}
+
+/// `#G`'s attach (namec's registry arm).  The scaffolding root exists even
+/// when no accelerator backend is bound; `clone`/contexts appear only with
+/// the live Venus backend and `v3d` only with the native V3D backend.
 pub fn attach() -> Result<Chan> {
     if live_gpu_bound() {
         live_device(|device| Ok(device.attach()))
-    } else if native_v3d_bound() {
-        Ok(native_root_chan())
     } else {
-        Err("devgpu: no GPU bound (#G)")
+        Ok(native_root_chan())
     }
 }
 
@@ -3917,16 +5018,28 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
     if is_native_node(node) {
         return native_walk(c, name);
     }
-    if node == NODE_ROOT && name == b"v3d" && native_v3d_bound() {
-        let mut nc = Chan::new(
-            DEV_GPU,
-            Qid { path: qid_path(0, NODE_V3D), vers: 0, typ: QTDIR },
-            0,
-        );
-        nc.path = c.path.clone();
-        nc.path.push(b'/');
-        nc.path.extend_from_slice(name);
-        return Ok(nc);
+    if is_mali_node(node) {
+        return mali_device(|device| device.walk(c, name));
+    }
+    if is_npu_node(node) {
+        return crate::devnpu::walk(c, name);
+    }
+    if node == NODE_ROOT {
+        if c.qid.typ != QTDIR {
+            return Err("devgpu: not a directory");
+        }
+        if name.is_empty() || name.contains(&b'/') {
+            return Err("devgpu: walk takes a single name component");
+        }
+        if name == b"mali" {
+            return Ok(child_chan(c, name, qid_path(0, NODE_MALI), QTDIR));
+        }
+        if name == b"npu" {
+            return Ok(child_chan(c, name, qid_path(0, NODE_NPU), QTDIR));
+        }
+        if name == b"v3d" && native_v3d_bound() {
+            return Ok(child_chan(c, name, qid_path(0, NODE_V3D), QTDIR));
+        }
     }
     if !live_gpu_bound() {
         return Err("devgpu: no such file");
@@ -3940,12 +5053,21 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     if is_native_node(node) {
         return native_open(c, mode);
     }
-    if node == NODE_ROOT && !live_gpu_bound() {
+    if is_mali_node(node) {
+        return mali_device(|device| device.open(c, mode));
+    }
+    if is_npu_node(node) {
+        return crate::devnpu::open(c, mode);
+    }
+    if node == NODE_ROOT {
         return if mode & OMASK == OREAD {
             Ok(c.dup())
         } else {
             Err("devgpu: directory is read-only")
         };
+    }
+    if !live_gpu_bound() {
+        return Err("devgpu: no GPU bound (#G)");
     }
     live_device(|device| device.open(c, mode))
 }
@@ -3990,6 +5112,22 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         c.offset = eff_offset.saturating_add(n as u64);
         return Ok(n as u64);
     }
+    if is_mali_node(node) {
+        return mali_device(|device| device.read(c, buf, offset));
+    }
+    if is_npu_node(node) {
+        return crate::devnpu::read(c, buf, offset);
+    }
+    if node == NODE_ROOT {
+        if c.qid.typ != QTDIR {
+            return Err("devgpu: file is not readable");
+        }
+        let eff_offset = if offset == u64::MAX { c.offset } else { offset };
+        let listing = root_listing()?;
+        let n = read_window(&listing, buf, eff_offset);
+        c.offset = eff_offset.saturating_add(n);
+        return Ok(n);
+    }
     let _ = poll_resize();
     live_device(|device| device.read(c, buf, offset))
 }
@@ -4008,14 +5146,37 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         }
         return Ok(buf.len() as u64);
     }
+    if is_mali_node(node) {
+        return mali_device(|device| device.write(c, buf, offset));
+    }
+    if is_npu_node(node) {
+        return crate::devnpu::write(c, buf, offset);
+    }
+    if node == NODE_ROOT {
+        return Err("devgpu: file is not writable");
+    }
     let _ = poll_resize();
     live_device(|device| device.write(c, buf, offset))
 }
 
 /// Close one open reference.
 pub fn close(c: &Chan) {
-    if is_native_node(qid_node(c.qid.path)) || (qid_node(c.qid.path) == NODE_ROOT && !live_gpu_bound())
-    {
+    let node = qid_node(c.qid.path);
+    if is_native_node(node) || node == NODE_ROOT {
+        return;
+    }
+    if is_mali_node(node) {
+        let _ = mali_device(|device| {
+            device.close(c);
+            Ok(())
+        });
+        return;
+    }
+    if is_npu_node(node) {
+        crate::devnpu::close(c);
+        return;
+    }
+    if !live_gpu_bound() {
         return;
     }
     let _ = live_device(|device| {
@@ -4027,7 +5188,16 @@ pub fn close(c: &Chan) {
 /// Bump a context's open count for a dup'd chan or an fd op's hold
 /// (queued: both run under the fd-group spin lock).
 pub fn ref_open(path: u64) {
-    if is_native_node(qid_node(path)) {
+    let node = qid_node(path);
+    if is_native_node(node) {
+        return;
+    }
+    if is_mali_node(node) {
+        DEFERRED_MALI_REFS.push(path);
+        return;
+    }
+    if is_npu_node(node) {
+        crate::devnpu::ref_open(path);
         return;
     }
     DEFERRED_REFS.push(path);
@@ -4036,7 +5206,13 @@ pub fn ref_open(path: u64) {
 /// Stat a node.
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     let node = qid_node(c.qid.path);
-    if is_native_node(node) || (node == NODE_ROOT && !live_gpu_bound()) {
+    if is_mali_node(node) {
+        return mali_device(|device| device.stat(c, sb));
+    }
+    if is_npu_node(node) {
+        return crate::devnpu::stat(c, sb);
+    }
+    if is_native_node(node) || node == NODE_ROOT {
         let dir = c.qid.typ == QTDIR;
         let name: &[u8] = match node {
             NODE_ROOT => b"#G",
@@ -4047,26 +5223,9 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
             NODE_V3D_STATS => b"stats",
             _ => return Err("devgpu: stat of unknown file"),
         };
-        let need = 41 + (2 + name.len()) + 3 * (2 + 6);
-        if sb.len() < need {
-            return Err("devgpu: stat buffer too small");
-        }
         let mode = if dir { 0x8000_0000 | 0o555 } else { 0o666 };
-        let mut w = crate::dat::StatWriter::new(sb);
-        w.u16(0);
-        w.u32(DEV_GPU as u32);
-        w.u8(if dir { QTDIR } else { QTFILE });
-        w.u32(c.qid.vers);
-        w.u64(c.qid.path);
-        w.u32(mode);
-        w.u32(0);
-        w.u32(0);
-        w.u64(0);
-        w.string(name);
-        w.string(b"glenda");
-        w.string(b"glenda");
-        w.string(b"glenda");
-        return Ok(w.finish());
+        let typ = if dir { QTDIR } else { QTFILE };
+        return write_stat_record(sb, name, c.qid.path, typ, mode, c.qid.vers);
     }
     live_device(|device| device.stat(c, sb))
 }

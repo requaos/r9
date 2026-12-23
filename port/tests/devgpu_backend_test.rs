@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, Once};
 
 use port::dat::{Chan, ORDWR, OREAD, OWRITE};
 use port::devgpu::{
-    self, MaliBackend, MaliDisplayBackend, MaliDisplayMode, MaliInfo, MaliPresent, MaliRect,
-    MaliStats, MAX_MALI_BLOB_BYTES,
+    self, MAX_MALI_BLOB_BYTES, MaliBackend, MaliDisplayBackend, MaliDisplayMode, MaliInfo,
+    MaliPresent, MaliRect, MaliStats,
 };
 use port::devnpu::{
     self, MAX_NPU_MODEL_BYTES, MAX_NPU_TENSOR_BYTES, NpuBackend, NpuInfo, NpuJobRequest, NpuStats,
@@ -78,13 +78,7 @@ impl MaliBackend for MockMali {
         Ok(())
     }
 
-    fn write_blob(
-        &mut self,
-        ctx_id: u32,
-        slot: u32,
-        offset: u64,
-        data: &[u8],
-    ) -> port::Result<()> {
+    fn write_blob(&mut self, ctx_id: u32, slot: u32, offset: u64, data: &[u8]) -> port::Result<()> {
         let mut st = self.state.lock().unwrap();
         let blob = st.blobs.get_mut(&(ctx_id, slot)).ok_or("mock mali: no such blob")?;
         let start = offset as usize;
@@ -180,7 +174,11 @@ struct MockNpu {
 
 impl NpuBackend for MockNpu {
     fn info(&mut self) -> port::Result<NpuInfo> {
-        Ok(NpuInfo { cores: 3, max_model_bytes: MAX_NPU_MODEL_BYTES, max_tensor_bytes: MAX_NPU_TENSOR_BYTES })
+        Ok(NpuInfo {
+            cores: 3,
+            max_model_bytes: MAX_NPU_MODEL_BYTES,
+            max_tensor_bytes: MAX_NPU_TENSOR_BYTES,
+        })
     }
 
     fn stats(&mut self) -> NpuStats {
@@ -360,11 +358,13 @@ fn publish_all() -> (Arc<Mutex<MaliState>>, Arc<Mutex<NpuState>>) {
                 contexts_cancelled: 1,
             },
         }));
-        devgpu::publish_mali(Box::new(MockMali { state: Arc::clone(&mali) })).expect("publish mali");
+        devgpu::publish_mali(Box::new(MockMali { state: Arc::clone(&mali) }))
+            .expect("publish mali");
         devgpu::publish_mali_display(Box::new(MockMaliDisplay { state: Arc::clone(&mali) }))
             .expect("publish mali display");
         devnpu::publish_npu(Box::new(MockNpu { state: Arc::clone(&npu) })).expect("publish npu");
-        *PUBLISHED.lock().unwrap() = Some(Published { mali: Arc::clone(&mali), npu: Arc::clone(&npu) });
+        *PUBLISHED.lock().unwrap() =
+            Some(Published { mali: Arc::clone(&mali), npu: Arc::clone(&npu) });
     });
     let guard = PUBLISHED.lock().unwrap();
     let published = guard.as_ref().expect("published");
@@ -432,12 +432,13 @@ fn mali_context_blob_cmd_fence_display_and_close() {
     devgpu_write(&mut blob, b"alloc 3 4096\n");
     assert_eq!(read_text(&mut blob), "3 4096\n");
     devgpu::write(&mut blob, b"alloc 4 0\n", 0).unwrap_err();
-    devgpu::write(&mut blob, format!("alloc 4 {}\n", MAX_MALI_BLOB_BYTES + 1).as_bytes(), 0).unwrap_err();
+    devgpu::write(&mut blob, format!("alloc 4 {}\n", MAX_MALI_BLOB_BYTES + 1).as_bytes(), 0)
+        .unwrap_err();
     devgpu::write(&mut blob, b"alloc 3 4096\n", 0).unwrap_err();
     devgpu::write(&mut blob, b"write 3 0 deadbeef\n", 0).expect("blob write");
     devgpu::write(&mut blob, b"read 3 0 4\n", 0).expect("blob read");
     assert_eq!(read_text(&mut blob), "deadbeef\n");
-    devgpu::write(&mut blob, b"write 3 4094 0000\n", 0).unwrap_err();
+    devgpu::write(&mut blob, b"write 3 4095 0000\n", 0).unwrap_err();
 
     // A second context cannot reach the first context's blob slot.
     let (id_b, clone_b, ctx_b) = open_ctx(&root, b"mali");
@@ -467,14 +468,30 @@ fn mali_context_blob_cmd_fence_display_and_close() {
     assert_eq!(&fence_text[..n], b"1 1\n");
     devgpu::write(&mut fence, b"wait 2\n", 0).unwrap_err();
 
-    let mut mode = open_ctx_node(&devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(), b"mode", OREAD);
+    let mut mode = open_ctx_node(
+        &devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(),
+        b"mode",
+        OREAD,
+    );
     assert_eq!(read_text(&mut mode), "mode 1920x1080@60\n");
-    let mut edid = open_ctx_node(&devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(), b"edid", OREAD);
+    let mut edid = open_ctx_node(
+        &devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(),
+        b"edid",
+        OREAD,
+    );
     assert_eq!(read_text(&mut edid), "00ff1020\n");
-    let mut present = open_ctx_node(&devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(), b"present", OWRITE);
+    let mut present = open_ctx_node(
+        &devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(),
+        b"present",
+        OWRITE,
+    );
     devgpu::write(&mut present, b"present 2 1\n", 0).expect("present");
     devgpu::write(&mut present, b"present nope\n", 0).unwrap_err();
-    let mut damage = open_ctx_node(&devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(), b"damage", OWRITE);
+    let mut damage = open_ctx_node(
+        &devgpu::walk(&devgpu::walk(&root, b"mali").unwrap(), b"display").unwrap(),
+        b"damage",
+        OWRITE,
+    );
     devgpu::write(&mut damage, b"damage 1 2 30 40\n", 0).expect("damage");
     devgpu::write(&mut damage, b"damage 1 2 0 40\n", 0).unwrap_err();
 
@@ -534,6 +551,7 @@ fn npu_models_tensors_jobs_fences_and_cross_context_denial() {
     let root = devgpu::attach().expect("#G attach");
     let (id_a, clone_a, ctx_a) = open_ctx(&root, b"npu");
     let (id_b, clone_b, ctx_b) = open_ctx(&root, b"npu");
+    assert_ne!(id_a, id_b);
 
     let mut info = open_ctx_node(&ctx_a, b"info", OREAD);
     let info_text = read_text(&mut info);
@@ -548,24 +566,16 @@ fn npu_models_tensors_jobs_fences_and_cross_context_denial() {
     let mut model_a = open_ctx_node(&ctx_a, b"model", ORDWR);
     devgpu_write(&mut model_a, b"create 1 4096\n");
     devgpu::write(&mut model_a, b"create 2 0\n", 0).unwrap_err();
-    devgpu::write(
-        &mut model_a,
-        format!("create 2 {}\n", MAX_NPU_MODEL_BYTES + 1).as_bytes(),
-        0,
-    )
-    .unwrap_err();
+    devgpu::write(&mut model_a, format!("create 2 {}\n", MAX_NPU_MODEL_BYTES + 1).as_bytes(), 0)
+        .unwrap_err();
     devgpu_write(&mut model_a, b"load 1 deadbeef\n");
     assert_eq!(read_text(&mut model_a), "model 1 4096 loaded\n");
     devgpu::write(&mut model_a, b"load 9 00\n", 0).unwrap_err();
 
     let mut tensor_a = open_ctx_node(&ctx_a, b"tensor", ORDWR);
     devgpu_write(&mut tensor_a, b"alloc 7 16\n");
-    devgpu::write(
-        &mut tensor_a,
-        format!("alloc 8 {}\n", MAX_NPU_TENSOR_BYTES + 1).as_bytes(),
-        0,
-    )
-    .unwrap_err();
+    devgpu::write(&mut tensor_a, format!("alloc 8 {}\n", MAX_NPU_TENSOR_BYTES + 1).as_bytes(), 0)
+        .unwrap_err();
     devgpu::write(&mut tensor_a, b"alloc 7 16\n", 0).unwrap_err();
     devgpu_write(&mut tensor_a, b"write 7 4 01020304\n");
     devgpu_write(&mut tensor_a, b"read 7 4 4\n");

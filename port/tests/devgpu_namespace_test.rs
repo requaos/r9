@@ -9,12 +9,11 @@ use port::dat::{ORDWR, OREAD, OWRITE, QTDIR};
 use port::devgpu::{
     self, NODE_BLOB, NODE_CLONE, NODE_CMD, NODE_CTL, NODE_CTXDIR, NODE_FENCE, NODE_MALI,
     NODE_MALI_BLOB, NODE_MALI_CLONE, NODE_MALI_CMD, NODE_MALI_CTL, NODE_MALI_CTXDIR,
-    NODE_MALI_DISPLAY, NODE_MALI_DISPLAY_DAMAGE, NODE_MALI_DISPLAY_EDID,
-    NODE_MALI_DISPLAY_MODE, NODE_MALI_DISPLAY_PRESENT, NODE_MALI_FENCE, NODE_MALI_STATS,
-    NODE_NPU, NODE_NPU_CLONE, NODE_NPU_CTL, NODE_NPU_CTXDIR, NODE_NPU_FENCE, NODE_NPU_INFO,
-    NODE_NPU_MODEL, NODE_NPU_STATS, NODE_NPU_SUBMIT, NODE_NPU_TENSOR, NODE_ROOT, NODE_STATE_BIN,
-    NODE_V3D, NODE_V3D_CTL, NODE_V3D_FENCE, NODE_V3D_INFO, NODE_V3D_STATS, qid_ctx, qid_node,
-    qid_path,
+    NODE_MALI_DISPLAY, NODE_MALI_DISPLAY_DAMAGE, NODE_MALI_DISPLAY_EDID, NODE_MALI_DISPLAY_MODE,
+    NODE_MALI_DISPLAY_PRESENT, NODE_MALI_FENCE, NODE_MALI_STATS, NODE_NPU, NODE_NPU_CLONE,
+    NODE_NPU_CTL, NODE_NPU_CTXDIR, NODE_NPU_FENCE, NODE_NPU_INFO, NODE_NPU_MODEL, NODE_NPU_STATS,
+    NODE_NPU_SUBMIT, NODE_NPU_TENSOR, NODE_ROOT, NODE_STATE_BIN, NODE_V3D, NODE_V3D_CTL,
+    NODE_V3D_FENCE, NODE_V3D_INFO, NODE_V3D_STATS, qid_ctx, qid_node, qid_path,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -62,12 +61,15 @@ fn listing_names(bytes: &[u8]) -> Vec<String> {
 
 fn stat_name(chan: &port::dat::Chan) -> String {
     let mut sb = [0u8; 512];
-    let n = devgpu::stat(chan, &mut sb).expect("stat") as usize;
+    let _n = devgpu::stat(chan, &mut sb).expect("stat") as usize;
     let nlen = u16::from_le_bytes([sb[41], sb[42]]) as usize;
     String::from_utf8(sb[43..43 + nlen].to_vec()).expect("utf8 name")
 }
 
-fn open_clone(root: &port::dat::Chan, ns: &[u8]) -> (u32, port::dat::Chan, port::dat::Chan, port::dat::Chan) {
+fn open_clone(
+    root: &port::dat::Chan,
+    ns: &[u8],
+) -> (u32, port::dat::Chan, port::dat::Chan, port::dat::Chan) {
     let dir = devgpu::walk(root, ns).expect("walk namespace");
     assert_eq!(dir.qid.typ, QTDIR);
     let clone = devgpu::walk(&dir, b"clone").expect("walk clone");
@@ -340,7 +342,10 @@ fn npu_walk_rejects_every_forbidden_endpoint() {
         listing_names(&read_all_stream(&mut dir, 6))
     };
     assert!(npu_names.contains(&"clone".to_string()));
-    for name in ["draw", "render", "present", "scanout", "blit", "bind-gpu", "mode", "edid", "damage", "display"] {
+    for name in [
+        "draw", "render", "present", "scanout", "blit", "bind-gpu", "mode", "edid", "damage",
+        "display",
+    ] {
         assert!(!npu_names.contains(&name.to_string()), "{name} listed in npu dir");
     }
     devgpu::close(&clone);
@@ -358,20 +363,8 @@ fn npu_rejects_draw_render_present_requests_not_merely_names() {
     let mut fence = devgpu::open(&devgpu::walk(&ctx, b"fence").unwrap(), ORDWR).unwrap();
 
     let forbidden_verbs = [
-        "draw",
-        "render",
-        "present",
-        "scanout",
-        "blit",
-        "blit",
-        "bind-gpu",
-        "bind_gpu",
-        "mode",
-        "edid",
-        "damage",
-        "display",
-        "DRAW",
-        "Present",
+        "draw", "render", "present", "scanout", "blit", "blit", "bind-gpu", "bind_gpu", "mode",
+        "edid", "damage", "display", "DRAW", "Present",
     ];
     let mut chans = [&mut ctl, &mut model, &mut tensor, &mut submit, &mut fence];
     for chan in &mut chans {
@@ -396,8 +389,17 @@ fn npu_rejects_draw_render_present_requests_not_merely_names() {
     // non-UTF-8 bytes are all refused by every NPU write endpoint.
     let mut virtio_flush = Vec::new();
     virtio_flush.extend_from_slice(&devgpu::VIRTIO_GPU_CMD_RESOURCE_FLUSH.to_le_bytes());
-    virtio_flush.extend_from_slice(&devgpu::ctrl_hdr(devgpu::VIRTIO_GPU_CMD_RESOURCE_FLUSH, 0, 0, 0));
-    virtio_flush.extend_from_slice(&devgpu::encode_resource_flush(0, 1, devgpu::GpuRect::new(0, 0, 16, 16)));
+    virtio_flush.extend_from_slice(&devgpu::ctrl_hdr(
+        devgpu::VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+        0,
+        0,
+        0,
+    ));
+    virtio_flush.extend_from_slice(&devgpu::encode_resource_flush(
+        0,
+        1,
+        devgpu::GpuRect::new(0, 0, 16, 16),
+    ));
     let binary_requests: [Vec<u8>; 5] = [
         vec![b'D', b'R', b'A', b'W', 0x01, 0x00, 0x00, 0x00],
         vec![0u8; 24],
@@ -436,10 +438,14 @@ fn context_open_refs_hold_until_last_close() {
         devgpu::close(&clone);
         // The ctl open still holds the context.
         let ctx_again = devgpu::walk(&dir, id.to_string().as_bytes()).expect("ctx still alive");
-        assert_eq!(qid_node(ctx_again.qid.path), if ns == b"mali" { NODE_MALI_CTXDIR } else { NODE_NPU_CTXDIR });
+        assert_eq!(
+            qid_node(ctx_again.qid.path),
+            if ns == b"mali" { NODE_MALI_CTXDIR } else { NODE_NPU_CTXDIR }
+        );
         let _ = read_text(&mut ctl);
         devgpu::close(&ctl);
-        let err = devgpu::walk(&dir, id.to_string().as_bytes()).err().expect("closed ctx must not walk");
+        let err =
+            devgpu::walk(&dir, id.to_string().as_bytes()).err().expect("closed ctx must not walk");
         assert!(
             err.contains("no such context"),
             "context {id} in {:?} survived last close: {err}",
