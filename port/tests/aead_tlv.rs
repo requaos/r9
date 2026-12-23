@@ -355,8 +355,8 @@ fn qid_record(class: u8) -> Vec<u8> {
 fn aead_tlv_rejects_unknown_bit() {
     assert_eq!(
         tlv::parse(0x0080, &[]).err(),
-        Some("chan: tlv unknown mandatory extension bit"),
-        "bit 7 is an unknown mandatory bit"
+        Some("chan: tlv set bit has no record"),
+        "P5A bit 7 is known mandatory and still requires its 12-byte record"
     );
     assert_eq!(
         tlv::parse(0x8000, &[]).err(),
@@ -365,9 +365,18 @@ fn aead_tlv_rejects_unknown_bit() {
     );
     assert_eq!(
         tlv::parse(EXT_DEADLINE | 0x0080, &DEADLINE_RECORD).err(),
-        Some("chan: tlv unknown mandatory extension bit"),
-        "one unknown mandatory bit rejects the whole mask"
+        Some("chan: tlv set bit has no record"),
+        "a missing mandatory bit 7 record rejects the whole mask"
     );
+    let fence = port::chan::tlv::LeaseFence { client_id: 7, lease_generation: 9 };
+    let mut area = Vec::new();
+    tlv::encode(
+        &Exts { lease_fence: Some(fence), ..Exts::default() },
+        &mut area,
+    );
+    let parsed = tlv::parse(0x0080, &area).expect("typed mandatory bit 7 pane parses");
+    assert_eq!(parsed.lease_fence, Some(fence));
+    assert_eq!(area.len(), 16, "12-byte value plus header pads to 16");
 }
 
 #[test]

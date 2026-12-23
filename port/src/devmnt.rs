@@ -41,12 +41,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crypto::lane::{LaneKeys, MeshLane};
 
 use crate::features::{
-    FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
-    FEAT_SACK_NACK,
+    FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_BURST_FENCED_WRITES,
+    FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
 };
 use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::fid::VolatilityClass;
-use crate::lease::LeaseCache;
+use crate::lease::{self, DirtyRange, LeaseCache, LEASE_MODE_NONE};
 use crate::mesh_route::{Endpoint, RouteInfo};
 use crate::ras::{
     OpenFormat, RAS_RING_DEFAULT_CAPACITY, RasAck, RasAckStatus, RasDedup, RasEvent,
@@ -221,6 +221,11 @@ pub const SERVER_WORDS: &[&str] = &[
     "read only file system",
     "file system read only",
     "bad 9P2000 version",
+    "stale",
+    "invalid lease generation",
+    "lease fence required",
+    "durable sync failed",
+    "exportfs: sync unsupported",
 ];
 
 /// The caller's error for an Rerror's `ename`.
@@ -561,14 +566,56 @@ struct MntAlloc {
     next_tag: u16,
 }
 
+/// Per-fid lease metadata the client tracks from `EXT_QID_VOLATILITY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FidLeaseInfo {
+    /// The server-named volatility class.
+    pub class: VolatilityClass,
+    /// The lease generation observed for the fid.
+    pub lease_generation: u64,
+    /// 0 none, 1 shared read, 2 exclusive write.
+    pub granted_mode: u8,
+    /// Authenticated pooled-client owner when known.
+    pub owner: Option<u32>,
+}
+
+#[derive(Default)]
+struct WriteGate {
+    quiesced: BTreeMap<u64, u32>,
+    pending: BTreeMap<u64, u32>,
+}
+
+/// A quiesced-write guard held across one synchronous write RPC.
+pub struct VolatilityWriteGuard<'a> {
+    vol: &'a Volatility,
+    qid: u64,
+}
+
+impl Drop for VolatilityWriteGuard<'_> {
+    fn drop(&mut self) {
+        let node = LockNode::new();
+        let mut gate = self.vol.gate.lock(&node);
+        if let Some(count) = gate.pending.get_mut(&self.qid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                gate.pending.remove(&self.qid);
+            }
+        }
+    }
+}
+
 /// The client's volatility view: the qid behind each fid, the class the
-/// server named in `EXT_QID_VOLATILITY`, and the page cache those classes
-/// govern.  Shared by the sealed adapter (which records the TLV) and the
-/// plaintext `Mnt` (which consults it before a `Tread`).
+/// server named in `EXT_QID_VOLATILITY`, the lease generation/mode/owner,
+/// the page cache and complete dirty byte ranges those classes govern.
+/// Shared by the sealed/local adapters and the plaintext `Mnt`.
 pub struct Volatility {
     fids: Lock<BTreeMap<u32, u64>>,
-    classes: Lock<BTreeMap<u32, (VolatilityClass, u64)>>,
+    classes: Lock<BTreeMap<u32, FidLeaseInfo>>,
     cache: Lock<LeaseCache>,
+    gate: Lock<WriteGate>,
+    sticky: Lock<BTreeMap<u32, &'static str>>,
+    sync_pending: Lock<BTreeMap<u16, u32>>,
+    client_id: AtomicU32,
     reads: AtomicU64,
 }
 
@@ -579,30 +626,95 @@ impl Volatility {
             fids: Lock::new("mnt-vol-fids", BTreeMap::new()),
             classes: Lock::new("mnt-vol-classes", BTreeMap::new()),
             cache: Lock::new("mnt-vol-cache", LeaseCache::new()),
+            gate: Lock::new("mnt-vol-gate", WriteGate::default()),
+            sticky: Lock::new("mnt-vol-sticky", BTreeMap::new()),
+            sync_pending: Lock::new("mnt-vol-sync", BTreeMap::new()),
+            client_id: AtomicU32::new(0),
             reads: AtomicU64::new(0),
         }
+    }
+
+    /// Bind the authenticated pooled-client id used in `EXT_LEASE_FENCE`.
+    pub fn set_client_id(&self, client_id: u32) {
+        self.client_id.store(client_id, Ordering::Relaxed);
+    }
+
+    /// The bound client id.
+    pub fn client_id(&self) -> u32 {
+        self.client_id.load(Ordering::Relaxed)
     }
 
     /// Remember the qid a fid names.
     pub fn note_fid(&self, fid: u32, qid_path: u64) {
         let node = LockNode::new();
         self.fids.lock(&node).insert(fid, qid_path);
-        let class = self.classes.lock(&node).get(&fid).copied();
-        if let Some((class, lease_gen)) = class {
+        let info = self.classes.lock(&node).get(&fid).copied();
+        if let Some(info) = info {
             let mut cache = self.cache.lock(&node);
-            cache.set_class(qid_path, class, lease_gen);
+            cache.set_class(qid_path, info.class, info.lease_generation);
         }
     }
 
-    /// Record the class the server named for `fid`.
+    /// Record the class/lease generation the server named for `fid`.
     pub fn set_fid_class(&self, fid: u32, class: u8, lease_gen: u64) {
+        self.set_fid_lease(fid, class, lease_gen, LEASE_MODE_NONE);
+    }
+
+    /// Record the full lease grant the server named for `fid`.
+    pub fn set_fid_lease(&self, fid: u32, class: u8, lease_gen: u64, granted_mode: u8) {
         let Ok(class) = VolatilityClass::from_byte(class) else { return };
         let node = LockNode::new();
-        self.classes.lock(&node).insert(fid, (class, lease_gen));
+        let owner = match self.client_id.load(Ordering::Relaxed) {
+            0 => None,
+            id => Some(id),
+        };
+        self.classes.lock(&node).insert(
+            fid,
+            FidLeaseInfo { class, lease_generation: lease_gen, granted_mode, owner },
+        );
         let qid = self.fids.lock(&node).get(&fid).copied();
         if let Some(qid) = qid {
             self.cache.lock(&node).set_class(qid, class, lease_gen);
         }
+    }
+
+    /// The tracked lease metadata for `fid`.
+    pub fn fid_lease(&self, fid: u32) -> Option<FidLeaseInfo> {
+        let node = LockNode::new();
+        let mut info = self.classes.lock(&node).get(&fid).copied()?;
+        if info.owner.is_none() {
+            let id = self.client_id.load(Ordering::Relaxed);
+            if id != 0 {
+                info.owner = Some(id);
+            }
+        }
+        Some(info)
+    }
+
+    /// The tracked lease generation for `fid`.
+    pub fn lease_generation(&self, fid: u32) -> Option<u64> {
+        self.fid_lease(fid).map(|info| info.lease_generation)
+    }
+
+    /// The tracked granted mode for `fid`.
+    pub fn granted_mode(&self, fid: u32) -> Option<u8> {
+        self.fid_lease(fid).map(|info| info.granted_mode)
+    }
+
+    /// The qid path `fid` names.
+    pub fn qid_of(&self, fid: u32) -> Option<u64> {
+        let node = LockNode::new();
+        self.fids.lock(&node).get(&fid).copied()
+    }
+
+    /// The first fid naming `qid_path`.
+    pub fn fid_for_qid(&self, qid_path: u64) -> Option<u32> {
+        let node = LockNode::new();
+        self.fids
+            .lock(&node)
+            .iter()
+            .find(|(_, qid)| **qid == qid_path)
+            .map(|(fid, _)| *fid)
     }
 
     /// A cached read for `fid`, or `None` when the class forbids caching or
@@ -624,8 +736,8 @@ impl Volatility {
         self.cache.lock(&node).store(qid, offset, data);
     }
 
-    /// A write invalidates the written range and marks its leased blocks
-    /// dirty.
+    /// A write invalidates the written pages and marks its complete byte
+    /// range dirty.
     pub fn wrote(&self, fid: u32, offset: u64, len: usize) {
         let node = LockNode::new();
         let Some(qid) = self.fids.lock(&node).get(&fid).copied() else { return };
@@ -633,7 +745,7 @@ impl Volatility {
         let start = offset / 4096;
         let end = (offset.saturating_add(len as u64)).div_ceil(4096);
         cache.invalidate(qid, start as u32, end as u32);
-        cache.mark_dirty(qid, offset);
+        let _ = cache.mark_dirty_range(qid, offset, len as u64);
     }
 
     /// Whether `fid` may use page chunks (volatile qids never stage).
@@ -642,7 +754,7 @@ impl Volatility {
         self.classes
             .lock(&node)
             .get(&fid)
-            .is_none_or(|(class, _)| *class != VolatilityClass::Volatile)
+            .is_none_or(|info| info.class != VolatilityClass::Volatile)
     }
 
     /// A `Tlease_revoke` range: flush the leased pages and return how many
@@ -655,6 +767,143 @@ impl Volatility {
     /// Cached reads served without a network round trip (host pins).
     pub fn cached_reads(&self) -> u64 {
         self.reads.load(Ordering::Relaxed)
+    }
+
+    /// Begin one synchronous write, failing fast while a revoke barrier has
+    /// quiesced this qid.  The returned guard releases the pending count on
+    /// drop.
+    pub fn begin_write(&self, fid: u32) -> Result<Option<VolatilityWriteGuard<'_>>> {
+        let Some(qid) = self.qid_of(fid) else { return Ok(None) };
+        let node = LockNode::new();
+        let mut gate = self.gate.lock(&node);
+        if gate.quiesced.get(&qid).copied().unwrap_or(0) > 0 {
+            return Err("devmnt: write quiesced for revoke");
+        }
+        let count = gate.pending.entry(qid).or_insert(0);
+        *count = count.saturating_add(1);
+        Ok(Some(VolatilityWriteGuard { vol: self, qid }))
+    }
+
+    /// Stop new writes for the fid's qid, wait for already-pending writes to
+    /// finish, then snapshot its complete dirty byte ranges.  No lock is
+    /// held while waiting, so pending writers can complete.
+    pub fn begin_barrier(&self, fid: u32) -> Result<Vec<DirtyRange>> {
+        let Some(qid) = self.qid_of(fid) else { return Ok(Vec::new()) };
+        {
+            let node = LockNode::new();
+            let mut gate = self.gate.lock(&node);
+            let depth = gate.quiesced.entry(qid).or_insert(0);
+            *depth = depth.saturating_add(1);
+        }
+        {
+            let node = LockNode::new();
+            self.cache.lock(&node).quiesce_writes(qid);
+        }
+        loop {
+            let pending = {
+                let node = LockNode::new();
+                self.gate.lock(&node).pending.get(&qid).copied().unwrap_or(0)
+            };
+            if pending == 0 {
+                break;
+            }
+            lease::wait_once();
+        }
+        let node = LockNode::new();
+        Ok(self.cache.lock(&node).dirty_ranges(qid))
+    }
+
+    /// Resume writes after a barrier, clearing dirty ranges only on durable
+    /// success and always dropping cached pages in revoked ranges.
+    pub fn finish_barrier(
+        &self,
+        fid: u32,
+        success: bool,
+        revoke_ranges: &[(u32, u32)],
+    ) {
+        let Some(qid) = self.qid_of(fid) else { return };
+        {
+            let node = LockNode::new();
+            let mut cache = self.cache.lock(&node);
+            if success {
+                cache.clear_dirty(qid);
+            }
+            for (start, end) in revoke_ranges {
+                let _ = cache.invalidate(qid, *start, *end);
+            }
+            let _ = cache.resume_writes(qid);
+        }
+        let node = LockNode::new();
+        let mut gate = self.gate.lock(&node);
+        if let Some(depth) = gate.quiesced.get_mut(&qid) {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                gate.quiesced.remove(&qid);
+            }
+        }
+    }
+
+    /// Complete dirty byte ranges for `fid`.
+    pub fn dirty_ranges(&self, fid: u32) -> Vec<DirtyRange> {
+        let Some(qid) = self.qid_of(fid) else { return Vec::new() };
+        let node = LockNode::new();
+        self.cache.lock(&node).dirty_ranges(qid)
+    }
+
+    /// Whether `fid` has any dirty byte range.
+    pub fn has_dirty(&self, fid: u32) -> bool {
+        !self.dirty_ranges(fid).is_empty()
+    }
+
+    /// Clear dirty ranges for `fid`.
+    pub fn clear_dirty(&self, fid: u32) {
+        let Some(qid) = self.qid_of(fid) else { return };
+        let node = LockNode::new();
+        self.cache.lock(&node).clear_dirty(qid);
+    }
+
+    /// Record a sticky writeback error for `fid`.
+    pub fn set_sticky_writeback_error(&self, fid: u32, error: &'static str) {
+        let node = LockNode::new();
+        self.sticky.lock(&node).insert(fid, error);
+    }
+
+    /// The sticky writeback error for `fid`, if any.
+    pub fn sticky_writeback_error(&self, fid: u32) -> Option<&'static str> {
+        let node = LockNode::new();
+        self.sticky.lock(&node).get(&fid).copied()
+    }
+
+    /// Clear the sticky writeback error after durable commit.
+    pub fn clear_sticky_writeback_error(&self, fid: u32) {
+        let node = LockNode::new();
+        self.sticky.lock(&node).remove(&fid);
+    }
+
+    /// The fence TLV value a burst write for `fid` must carry.
+    pub fn fence_for_fid(&self, fid: u32) -> chan_tlv::LeaseFence {
+        chan_tlv::LeaseFence {
+            client_id: self.client_id(),
+            lease_generation: self.lease_generation(fid).unwrap_or(0),
+        }
+    }
+
+    /// Associate the next `Tsync` tag with its plaintext client fid.
+    pub fn register_sync_fid(&self, tag: u16, fid: u32) {
+        let node = LockNode::new();
+        self.sync_pending.lock(&node).insert(tag, fid);
+    }
+
+    /// Peek the fid associated with a `Tsync` tag.
+    pub fn peek_sync_fid(&self, tag: u16) -> Option<u32> {
+        let node = LockNode::new();
+        self.sync_pending.lock(&node).get(&tag).copied()
+    }
+
+    /// Retire the `Tsync` tag mapping.
+    pub fn take_sync_fid(&self, tag: u16) -> Option<u32> {
+        let node = LockNode::new();
+        self.sync_pending.lock(&node).remove(&tag)
     }
 }
 
@@ -676,6 +925,7 @@ impl ExtPendingNew {
 
 struct LocalExtShared {
     volatility: Arc<Volatility>,
+    features: FeatureMask,
     pending_new: Lock<Vec<(u16, ExtPendingNew)>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
     credits: Lock<BTreeMap<u32, u32>>,
@@ -683,9 +933,10 @@ struct LocalExtShared {
 }
 
 impl LocalExtShared {
-    fn new(volatility: Arc<Volatility>) -> Self {
+    fn new(volatility: Arc<Volatility>, features: FeatureMask) -> Self {
         LocalExtShared {
             volatility,
+            features,
             pending_new: Lock::new("mnt-ext-pending-new", Vec::new()),
             pending_fid: Lock::new("mnt-ext-pending-fid", Vec::new()),
             credits: Lock::new("mnt-ext-credits", BTreeMap::new()),
@@ -759,7 +1010,12 @@ impl LocalExtShared {
                 self.volatility.note_fid(fid, qid.path);
             }
             if let Some(value) = exts.qid_volatility {
-                self.volatility.set_fid_class(fid, value.class, value.lease_gen);
+                self.volatility.set_fid_lease(
+                    fid,
+                    value.class,
+                    value.lease_gen,
+                    value.granted_mode,
+                );
             }
             if matches!(message, Msg::Ropen { .. } | Msg::Rcreate { .. }) {
                 let node = LockNode::new();
@@ -829,17 +1085,32 @@ impl MntIo for LocalExtWriteIo {
         let tag = u16::from_le_bytes([buf[5], buf[6]]);
         let body = &buf[7..];
         let mut handle = [0u8; 8];
+        let mut request_fid: Option<u32> = None;
         if typ == wire::TSTREAM && body.len() >= 8 {
             handle.copy_from_slice(&body[..8]);
+            request_fid = Some(u32::from_le_bytes(body[0..4].try_into().unwrap()));
+        } else if typ == wire::TWRITE && body.len() >= 4 {
+            request_fid = Some(u32::from_le_bytes(body[0..4].try_into().unwrap()));
+        } else if typ == wire::TSYNC {
+            if let Some(fid) = self.shared.volatility.peek_sync_fid(tag) {
+                request_fid = Some(fid);
+                handle.copy_from_slice(&(fid as u64).to_le_bytes());
+            }
         }
         let flags = if body.is_empty() {
             0
         } else {
             wire::FrameFlags::HAS_PAYLOAD
         };
-        let exts = Exts { obinary, ..Exts::default() };
+        let mut exts = Exts { obinary, ..Exts::default() };
+        if self.shared.features & FEAT_BURST_FENCED_WRITES != 0
+            && matches!(typ, wire::TWRITE | wire::TSTREAM)
+            && let Some(fid) = request_fid
+        {
+            exts.lease_fence = Some(self.shared.volatility.fence_for_fid(fid));
+        }
         let mut tlvs = Vec::new();
-        if obinary {
+        if exts.mask() != 0 {
             chan_tlv::encode(&exts, &mut tlvs);
         }
         let header = wire::Header {
@@ -1750,14 +2021,37 @@ impl Mnt {
                     continue;
                 }
             }
-            if let Some(volatility) = &self.volatility {
-                let mut at = 0usize;
-                while at + 8 <= block_ranges.len() {
-                    let start = u32::from_le_bytes(block_ranges[at..at + 4].try_into().unwrap());
-                    let end = u32::from_le_bytes(block_ranges[at + 4..at + 8].try_into().unwrap());
-                    volatility.revoke(qid_path, start, end);
-                    at += 8;
+            let mut ranges = Vec::new();
+            let mut at = 0usize;
+            while at + 8 <= block_ranges.len() {
+                let start = u32::from_le_bytes(block_ranges[at..at + 4].try_into().unwrap());
+                let end = u32::from_le_bytes(block_ranges[at + 4..at + 8].try_into().unwrap());
+                ranges.push((start, end));
+                at += 8;
+            }
+            let fenced = self.features & FEAT_BURST_FENCED_WRITES != 0;
+            let mut barrier_ok = true;
+            if fenced {
+                if let Some(volatility) = &self.volatility {
+                    if let Some(fid) = volatility.fid_for_qid(qid_path) {
+                        if self.sync_barrier(fid, Some(lease_gen), &ranges).is_err() {
+                            barrier_ok = false;
+                        }
+                    } else {
+                        for (start, end) in &ranges {
+                            let _ = volatility.revoke(qid_path, *start, *end);
+                        }
+                    }
                 }
+            } else if let Some(volatility) = &self.volatility {
+                for (start, end) in &ranges {
+                    let _ = volatility.revoke(qid_path, *start, *end);
+                }
+            }
+            if !barrier_ok {
+                let node = LockNode::new();
+                let _ = self.pending_callbacks.lock(&node).remove(tag);
+                continue;
             }
             let ack_valid = {
                 let node = LockNode::new();
@@ -1924,8 +2218,30 @@ impl Mnt {
         allow_rekey: bool,
         request_obinary: bool,
     ) -> Result<Vec<u8>> {
+        self.transact_raw_inner_opts(
+            msg,
+            expect_tag,
+            deadline_ms,
+            allow_rekey,
+            allow_rekey,
+            request_obinary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transact_raw_inner_opts(
+        &self,
+        msg: &[u8],
+        expect_tag: u16,
+        deadline_ms: u64,
+        allow_rekey: bool,
+        allow_callbacks: bool,
+        request_obinary: bool,
+    ) -> Result<Vec<u8>> {
         if allow_rekey {
             self.maybe_rekey()?;
+        }
+        if allow_callbacks {
             self.service_callbacks()?;
         }
         let slot = Arc::new(MntSlot::new(expect_tag));
@@ -2052,6 +2368,27 @@ impl Mnt {
         Ok(reply)
     }
 
+    fn rpc_opts(
+        &self,
+        msg: &[u8],
+        expect_type: u8,
+        expect_tag: u16,
+        allow_rekey: bool,
+        allow_callbacks: bool,
+        request_obinary: bool,
+    ) -> Result<Vec<u8>> {
+        let reply = self.transact_raw_inner_opts(
+            msg,
+            expect_tag,
+            0,
+            allow_rekey,
+            allow_callbacks,
+            request_obinary,
+        )?;
+        Self::check_reply(&reply, expect_type, expect_tag)?;
+        Ok(reply)
+    }
+
     /// The Tversion exchange (donor mntversion): offer `offer` (0 →
     /// DEFAULT_MSIZE), send Tversion(NOTAG, msize, "9P2000"), validate the
     /// Rversion (the server never increases the msize — devmnt.c's "server
@@ -2088,7 +2425,7 @@ impl Mnt {
         features: FeatureMask,
     ) -> Mnt {
         let volatility = Arc::new(Volatility::new());
-        let shared = Arc::new(LocalExtShared::new(Arc::clone(&volatility)));
+        let shared = Arc::new(LocalExtShared::new(Arc::clone(&volatility), features));
         let io_r = MntIoBox(Box::new(LocalExtReadIo::new(io_r, Arc::clone(&shared))));
         let io_w = MntIoBox(Box::new(LocalExtWriteIo::new(io_w, Arc::clone(&shared))));
         let mut mnt = Self::plain_session(io_r, io_w, msize, VERSION_AEAD_LOCAL.to_vec());
@@ -2161,6 +2498,132 @@ impl Mnt {
 
     pub(crate) fn set_negotiated_features(&mut self, features: FeatureMask) {
         self.features = features;
+    }
+
+    /// Bind the authenticated pooled-client id used in `EXT_LEASE_FENCE`.
+    pub fn set_client_id(&self, client_id: u32) {
+        if let Some(volatility) = &self.volatility {
+            volatility.set_client_id(client_id);
+        }
+    }
+
+    /// The bound client id, or zero when unset.
+    pub fn client_id(&self) -> u32 {
+        self.volatility.as_ref().map_or(0, |v| v.client_id())
+    }
+
+    /// Alias for [`Self::set_client_id`].
+    pub fn set_lease_client_id(&self, client_id: u32) {
+        self.set_client_id(client_id);
+    }
+
+    /// The client's tracked lease metadata for `fid`.
+    pub fn fid_lease_info(&self, fid: u32) -> Option<FidLeaseInfo> {
+        self.volatility.as_ref()?.fid_lease(fid)
+    }
+
+    /// Complete dirty byte ranges for `fid`.
+    pub fn dirty_ranges(&self, fid: u32) -> Vec<DirtyRange> {
+        self.volatility.as_ref().map_or_else(Vec::new, |v| v.dirty_ranges(fid))
+    }
+
+    /// The sticky writeback error for `fid`, if any.
+    pub fn sticky_writeback_error(&self, fid: u32) -> Option<&'static str> {
+        self.volatility.as_ref().and_then(|v| v.sticky_writeback_error(fid))
+    }
+
+    /// Perform the drain + whole-FID `Tsync` barrier for `fid`.
+    pub fn sync(&self, fid: u32) -> Result<()> {
+        self.sync_barrier(fid, None, &[])
+    }
+
+    /// Alias for [`Self::sync`].
+    pub fn sync_fid(&self, fid: u32) -> Result<()> {
+        self.sync(fid)
+    }
+
+    fn publish_writeback_failure(&self, affected_id: u32) {
+        let source = {
+            let node = LockNode::new();
+            self.ras_peer.lock(&node).unwrap_or([0u8; 16])
+        };
+        let _ = crate::ras::publish_writeback_error(affected_id, source);
+    }
+
+    fn send_tsync(&self, fid: u32, lease_generation: u64) -> Result<()> {
+        let tag = self.alloc_tag();
+        let mut body = Vec::with_capacity(8);
+        pw64(&mut body, lease_generation);
+        if let Some(volatility) = &self.volatility {
+            volatility.register_sync_fid(tag, fid);
+        }
+        let result = self.rpc_opts(
+            &tmsg(wire::TSYNC, tag, &body),
+            wire::RSYNC,
+            tag,
+            false,
+            false,
+            false,
+        );
+        if let Some(volatility) = &self.volatility {
+            let _ = volatility.take_sync_fid(tag);
+        }
+        let reply = result?;
+        RepCur::new(&reply[7..]).done()?;
+        Ok(())
+    }
+
+    fn sync_barrier(
+        &self,
+        fid: u32,
+        revoke_lease_gen: Option<u64>,
+        revoke_ranges: &[(u32, u32)],
+    ) -> Result<()> {
+        if self.features & FEAT_BURST_FENCED_WRITES == 0 {
+            return Err("devmnt: Tsync requires FEAT_BURST_FENCED_WRITES");
+        }
+        let volatility = self.volatility.as_ref();
+        if let Err(err) = self.maybe_rekey() {
+            if let Some(volatility) = volatility {
+                volatility.set_sticky_writeback_error(fid, err);
+            }
+            self.publish_writeback_failure(
+                volatility.and_then(|v| v.qid_of(fid)).map_or(fid, |qid| qid as u32),
+            );
+            return Err(err);
+        }
+        if let Some(volatility) = volatility {
+            if let Err(err) = volatility.begin_barrier(fid) {
+                return Err(err);
+            }
+        }
+        let generation = volatility
+            .and_then(|v| v.lease_generation(fid))
+            .filter(|generation| *generation != 0)
+            .or(revoke_lease_gen)
+            .unwrap_or(0);
+        let outcome = self.send_tsync(fid, generation);
+        match outcome {
+            Ok(()) => {
+                if let Some(volatility) = volatility {
+                    volatility.clear_dirty(fid);
+                    volatility.clear_sticky_writeback_error(fid);
+                    volatility.finish_barrier(fid, true, revoke_ranges);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(volatility) = volatility {
+                    volatility.set_sticky_writeback_error(fid, err);
+                    volatility.finish_barrier(fid, false, revoke_ranges);
+                    let affected_id = volatility
+                        .qid_of(fid)
+                        .map_or(fid, |qid| qid as u32);
+                    self.publish_writeback_failure(affected_id);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Bind the authenticated peer node id used to validate RAS event sources.
@@ -2778,15 +3241,27 @@ impl Mnt {
         }
     }
 
+    fn fence_reserve(&self, typ: u8) -> u32 {
+        if self.features & FEAT_BURST_FENCED_WRITES != 0
+            && matches!(typ, TWRITE | TSTREAM)
+        {
+            chan_tlv::RECORD_LEASE_FENCE as u32
+        } else {
+            0
+        }
+    }
+
     fn rpc_data_cap(&self) -> usize {
         let cap = rpc_data_cap(self.msize);
         if self.sealed_transport.is_none() {
             return cap;
         }
-        // Reserve the larger of Twrite/Rread plus a possible volatility TLV,
+        // Reserve the larger of Twrite/Rread plus possible volatility/fence TLV
         // and the worst-case manifest overhead on manifest-enabled reads.
         let sack = self.reliability_reserve();
-        let write_cap = wire::data_capacity(self.msize, TWRITE, true).saturating_sub(sack);
+        let write_cap = wire::data_capacity(self.msize, TWRITE, true)
+            .saturating_sub(sack)
+            .saturating_sub(self.fence_reserve(TWRITE));
         let read_cap = wire::data_capacity_with_manifest(
             self.msize,
             RREAD,
@@ -2803,6 +3278,7 @@ impl Mnt {
             && self.features & FEAT_PAGE_MANIFEST != 0;
         wire::data_capacity_with_manifest(self.msize, typ, volatile, manifest)
             .saturating_sub(self.reliability_reserve())
+            .saturating_sub(self.fence_reserve(typ))
     }
 
     fn bulk_budget(&self) -> u32 {
@@ -3018,6 +3494,13 @@ impl Mnt {
         if self.sealed_transport.is_some() && data.len() > self.sealed_capacity(fid, TWRITE) as usize {
             return Err("devmnt: sealed write exceeds msize");
         }
+        self.maybe_rekey()?;
+        self.service_callbacks()?;
+        let guard = if let Some(volatility) = &self.volatility {
+            volatility.begin_write(fid)?
+        } else {
+            None
+        };
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -3025,13 +3508,14 @@ impl Mnt {
         pw32(&mut body, data.len() as u32);
         body.extend_from_slice(data);
         let msg = tmsg(TWRITE, tag, &body);
-        let reply = self.rpc(&msg, RWRITE, tag)?;
+        let reply = self.rpc_opts(&msg, RWRITE, tag, false, false, false)?;
         let mut cur = RepCur::new(&reply[7..]);
         let count = cur.u32()?;
         cur.done()?;
         if let Some(volatility) = &self.volatility {
             volatility.wrote(fid, off, data.len());
         }
+        drop(guard);
         Ok(count.min(data.len() as u32))
     }
 
@@ -3108,7 +3592,15 @@ impl Mnt {
     ) -> Result<(u32, u32)> {
         let (fid, id) = key;
         let (count, window) = self.stream_batch(key, state, TSTREAM, data.len() as u32)?;
-        let (ack, committed) = self.stream_data(fid, id, state.committed, count, &data[..count as usize])?;
+        self.maybe_rekey()?;
+        self.service_callbacks()?;
+        let guard = if let Some(volatility) = &self.volatility {
+            volatility.begin_write(fid)?
+        } else {
+            None
+        };
+        let (ack, committed) =
+            self.stream_data_opts(fid, id, state.committed, count, &data[..count as usize], false)?;
         if !ack.is_empty() || committed <= state.committed || committed - state.committed > count as u64 {
             return Err("devmnt: invalid stream write acknowledgement");
         }
@@ -3118,6 +3610,7 @@ impl Mnt {
         if let Some(volatility) = &self.volatility {
             volatility.wrote(fid, state.committed, accepted as usize);
         }
+        drop(guard);
         Ok((accepted, count))
     }
 
@@ -3243,6 +3736,18 @@ impl Mnt {
         count: u32,
         data: &[u8],
     ) -> Result<(Vec<u8>, u64)> {
+        self.stream_data_opts(fid, stream_id, offset, count, data, true)
+    }
+
+    fn stream_data_opts(
+        &self,
+        fid: u32,
+        stream_id: u32,
+        offset: u64,
+        count: u32,
+        data: &[u8],
+        allow_services: bool,
+    ) -> Result<(Vec<u8>, u64)> {
         if !data.is_empty() && data.len() as u32 != count {
             return Err("devmnt: stream write count does not match the payload");
         }
@@ -3255,7 +3760,11 @@ impl Mnt {
             count,
             data,
         );
-        let reply = self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?;
+        let reply = if allow_services {
+            self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?
+        } else {
+            self.rpc_opts(&tmsg(TSTREAM, tag, &body), RSTREAM, tag, false, false, false)?
+        };
         parse_stream_reply(&reply, stream_id)
     }
 
@@ -3369,9 +3878,20 @@ impl Mnt {
         Ok(())
     }
 
-    /// Tclunk (donor mntclunk): release the fid server-side.
+    /// Tclunk (donor mntclunk): release the fid server-side.  Under
+    /// `FEAT_BURST_FENCED_WRITES` a dirty fid or one carrying a sticky
+    /// writeback error performs drain + successful `Tsync` first; on
+    /// failure no wire `Tclunk` is emitted and the local handle is retained.
     pub fn clunk(&self, fid: u32) -> Result<()> {
         self.finish_auto_streams(fid);
+        if self.features & FEAT_BURST_FENCED_WRITES != 0 {
+            let needs_barrier = self.volatility.as_ref().is_some_and(|volatility| {
+                volatility.has_dirty(fid) || volatility.sticky_writeback_error(fid).is_some()
+            });
+            if needs_barrier {
+                self.sync_barrier(fid, None, &[])?;
+            }
+        }
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -3389,6 +3909,14 @@ impl Mnt {
     /// Tclunk without pumping a due re-key: the sealed exec closes its own
     /// chan before registering the pagers that the cutover must drain.
     pub fn clunk_quiet(&self, fid: u32) -> Result<()> {
+        if self.features & FEAT_BURST_FENCED_WRITES != 0 {
+            let needs_barrier = self.volatility.as_ref().is_some_and(|volatility| {
+                volatility.has_dirty(fid) || volatility.sticky_writeback_error(fid).is_some()
+            });
+            if needs_barrier {
+                self.sync_barrier(fid, None, &[])?;
+            }
+        }
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);

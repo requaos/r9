@@ -34,25 +34,27 @@
 //! - `EXT_OBINARY`: 0 bytes; the record's presence is the marker.
 //! - `EXT_STATELESS_CAP`: 20-byte capability body and 16-byte tag (RFC §5.2).
 //! - `EXT_BULK_LAYOUT`: 8-byte header plus 1..=8 stored lengths (`ds::bulk`).
+//! - `EXT_LEASE_FENCE`: `client_id[4] lease_generation[8]` (12 bytes).
 //!
 //! # The rules (P1)
 //!
 //! Records appear in ascending `type` order, each type at most once, and the
 //! set of record types equals the set bits of `ExtMask` exactly.  `len` is
-//! fixed for types 0..=5 and 8 (8, 32, 10, 4, 0, 36, 24). `reserved` and every
-//! padding byte are zero, and the area is consumed exactly.
+//! fixed for types 0..=5, 7 and 8 (8, 32, 10, 4, 0, 36, 12, 24). `reserved`
+//! and every padding byte are zero, and the area is consumed exactly.
 //!
-//! Unknown mandatory bits (0–7) fail the parse. Unknown advisory records
-//! (9–15) still undergo framing checks before their values are skipped;
-//! bit 8 is the typed `EXT_SACK_NACK` record.
+//! Unknown mandatory bits (0–7) fail the parse; bit 7 is the typed
+//! `EXT_LEASE_FENCE` record (P5A). Unknown advisory records (9–15) still
+//! undergo framing checks before their values are skipped; bit 8 is the typed
+//! `EXT_SACK_NACK` record.
 
 use alloc::vec::Vec;
 use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
-    EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
-    EXT_BULK_LAYOUT, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY, EXT_SACK_NACK, EXT_STATELESS_CAP,
-    EXT_STREAM_PRIO,
+    EXT_ADVISORY_MASK, EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_LEASE_FENCE,
+    EXT_MANDATORY_MASK, EXT_OBINARY, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY, EXT_SACK_NACK,
+    EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -269,6 +271,38 @@ impl SackNack {
     }
 }
 
+/// The locked `EXT_LEASE_FENCE` (bit 7) 12-byte value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeaseFence {
+    /// The authenticated pooled-client context asserted by the sender.
+    pub client_id: u32,
+    /// The lease generation bound to the drained write batch.
+    pub lease_generation: u64,
+}
+
+/// `EXT_LEASE_FENCE` value length in bytes.
+pub const LEN_LEASE_FENCE: usize = 12;
+/// Padded `EXT_LEASE_FENCE` TLV record length (header plus 12-byte value).
+pub const RECORD_LEASE_FENCE: usize = record_len(LEN_LEASE_FENCE);
+
+impl LeaseFence {
+    /// Encode the exact 12-byte little-endian value.
+    pub fn to_bytes(self) -> [u8; LEN_LEASE_FENCE] {
+        let mut out = [0u8; LEN_LEASE_FENCE];
+        out[0..4].copy_from_slice(&self.client_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.lease_generation.to_le_bytes());
+        out
+    }
+
+    /// Decode the exact 12-byte little-endian value.
+    pub fn from_bytes(bytes: &[u8; LEN_LEASE_FENCE]) -> LeaseFence {
+        LeaseFence {
+            client_id: u32::from_le_bytes(bytes[0..4].try_into().expect("4")),
+            lease_generation: u64::from_le_bytes(bytes[4..12].try_into().expect("8")),
+        }
+    }
+}
+
 /// The `EXT_QID_VOLATILITY` value: the volatility class, the lease generation
 /// and the granted mode (D-27).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,6 +360,8 @@ pub struct Exts<'a> {
     pub sack_nack: Option<SackNack>,
     /// `EXT_PAGE_MANIFEST`: the locked P4A page-integrity manifest.
     pub page_manifest: Option<PageManifest>,
+    /// `EXT_LEASE_FENCE`: the typed P5A write-batch generation fence.
+    pub lease_fence: Option<LeaseFence>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
     pub skipped_advisory_mask: u16,
 }
@@ -354,6 +390,9 @@ impl Exts<'_> {
         }
         if self.bulk_layout.is_some() {
             mask |= EXT_BULK_LAYOUT;
+        }
+        if self.lease_fence.is_some() {
+            mask |= EXT_LEASE_FENCE;
         }
         if self.sack_nack.is_some() {
             mask |= EXT_SACK_NACK;
@@ -388,6 +427,9 @@ impl Exts<'_> {
         if let Some(layout) = self.bulk_layout {
             len += record_len(layout.value_len());
         }
+        if self.lease_fence.is_some() {
+            len += RECORD_LEASE_FENCE;
+        }
         if self.sack_nack.is_some() {
             len += RECORD_SACK_NACK;
         }
@@ -412,6 +454,7 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_STREAM_PRIO => Some(LEN_STREAM_PRIO),
         EXT_OBINARY => Some(LEN_OBINARY),
         EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
+        EXT_LEASE_FENCE => Some(LEN_LEASE_FENCE),
         EXT_SACK_NACK => Some(LEN_SACK_NACK),
         _ => None,
     }
@@ -538,6 +581,14 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
             EXT_BULK_LAYOUT => {
                 exts.bulk_layout = Some(Layout::parse(value).map_err(|_| "chan: bad bulk layout")?);
             }
+            EXT_LEASE_FENCE => {
+                if len != LEN_LEASE_FENCE {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: &[u8; LEN_LEASE_FENCE] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                exts.lease_fence = Some(LeaseFence::from_bytes(bytes));
+            }
             EXT_SACK_NACK => {
                 if len != LEN_SACK_NACK {
                     return Err("chan: tlv wrong value length");
@@ -633,6 +684,9 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
         let mut value = [0; 8 + 2 * MAX_CHUNKS];
         let n = layout.write(&mut value).expect("space for the largest bulk layout");
         push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, &value[..n]);
+    }
+    if let Some(lease_fence) = exts.lease_fence {
+        push_record(out, EXT_LEASE_FENCE.trailing_zeros() as u8, &lease_fence.to_bytes());
     }
     if let Some(sack_nack) = exts.sack_nack {
         push_record(out, EXT_SACK_NACK.trailing_zeros() as u8, &sack_nack.to_bytes());

@@ -11,12 +11,15 @@
 //! layout, so the compiler's layout rules never enter the envelope and the
 //! module stays inside `port`'s per-module forbid.
 
-use crate::features::{FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask};
+use crate::features::{
+    FEAT_BURST_FENCED_WRITES, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask,
+};
 
 use super::{
-    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_PAGE_MANIFEST, EXT_SACK_NACK, EXT_STATELESS_CAP,
-    HEADER_LEN, HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG,
-    OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
+    EXT_KNOWN, EXT_LEASE_FENCE, EXT_MANDATORY_MASK, EXT_PAGE_MANIFEST, EXT_SACK_NACK,
+    EXT_STATELESS_CAP, HEADER_LEN, HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN,
+    MIN_PACKET_LEN, NOTAG, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE,
+    OFF_TAG, OFF_TYPE,
     PAYLOAD_MAC_LEN,
 };
 
@@ -131,7 +134,7 @@ pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<
 }
 
 /// Useful bytes remaining after the sealed envelope, padded TLVs and fixed
-/// fields for an explicit extension set (P1.1 capacity accounting).
+/// fields for an explicit extension set (P1.1/P5A.4 capacity accounting).
 pub fn data_capacity_with(msize: u32, typ: u8, exts: &super::tlv::Exts<'_>) -> u32 {
     let Some(prefix) = super::msg::prefix_len(typ) else { return 0 };
     let overhead = packet_len(exts.encoded_len(), prefix, u32::MAX).unwrap_or(u32::MAX);
@@ -161,6 +164,26 @@ pub fn data_capacity_with_manifest(
         overhead = overhead.saturating_add(worst);
     }
     msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
+}
+
+/// Useful bytes remaining for a fenced write frame under `features`.
+pub fn data_capacity_for_features(
+    msize: u32,
+    typ: u8,
+    volatile: bool,
+    features: FeatureMask,
+) -> u32 {
+    let exts = super::tlv::Exts {
+        qid_volatility: volatile.then_some(super::tlv::QidVolatility {
+            class: 0x80, lease_gen: 0, granted_mode: 0,
+        }),
+        lease_fence: (features & FEAT_BURST_FENCED_WRITES != 0
+            && matches!(typ, TWRITE | TSTREAM))
+            .then_some(super::tlv::LeaseFence::default()),
+        stream_prio: (typ == RSTREAM).then_some(0),
+        ..Default::default()
+    };
+    data_capacity_with(msize, typ, &exts)
 }
 
 /// Useful bytes remaining after the sealed envelope, padded TLVs and fixed fields.
@@ -308,6 +331,8 @@ pub fn opcode_name(typ: u8) -> Option<&'static str> {
         RFAULT_ACK => "Rfault_ack",
         TACK => "Tack",
         RACK => "Rack",
+        TSYNC => "Tsync",
+        RSYNC => "Rsync",
         _ => return None,
     })
 }
@@ -459,6 +484,17 @@ pub fn check_header_with_features(
     FrameFlags::validate(header.flags)?;
     if opcode_name(header.typ).is_none() {
         return Err("chan: unknown opcode");
+    }
+    if matches!(header.typ, TSYNC | RSYNC) {
+        if features & FEAT_BURST_FENCED_WRITES == 0 {
+            return Err("chan: Tsync/Rsync requires negotiated FEAT_BURST_FENCED_WRITES");
+        }
+        if !super::is_client_tag(header.tag) {
+            return Err("chan: Tsync/Rsync requires an ordinary client request tag");
+        }
+    }
+    if header.ext_mask & EXT_LEASE_FENCE != 0 && features & FEAT_BURST_FENCED_WRITES == 0 {
+        return Err("chan: EXT_LEASE_FENCE requires negotiated FEAT_BURST_FENCED_WRITES");
     }
     let ack_opcode = matches!(header.typ, TACK | RACK);
     if ack_opcode {

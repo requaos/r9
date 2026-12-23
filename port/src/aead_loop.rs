@@ -48,7 +48,8 @@ use crate::devmnt::{
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
 use crate::features::{
-    FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy,
+    FEAT_BURST_FENCED_WRITES, FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask,
+    ServerFeaturePolicy,
 };
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
@@ -465,6 +466,7 @@ struct Opened {
     tag: u16,
     handle: [u8; 8],
     sparse: bool,
+    lease_fence: Option<tlv::LeaseFence>,
 }
 
 /// The loopback server's `ExportVfs`: the deterministic synthetic tree with
@@ -473,11 +475,12 @@ struct Opened {
 struct LoopVfs {
     overlay: BTreeMap<u64, Vec<u8>>,
     reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
+    syncs: u64,
 }
 
 impl LoopVfs {
     fn new(reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>) -> LoopVfs {
-        LoopVfs { overlay: BTreeMap::new(), reads }
+        LoopVfs { overlay: BTreeMap::new(), reads, syncs: 0 }
     }
 
     fn bytes(&self, path: u64, offset: u64, count: u32) -> Vec<u8> {
@@ -543,6 +546,11 @@ impl ExportVfs for LoopVfs {
         self.overlay.insert(qid.path, bytes);
         Ok(data.len() as u32)
     }
+
+    fn sync(&mut self, _qid: &Qid) -> core::result::Result<(), &'static str> {
+        self.syncs = self.syncs.saturating_add(1);
+        Ok(())
+    }
 }
 
 /// The server end of the loopback: the real `FidTable`, the real `Session`,
@@ -554,6 +562,7 @@ struct LoopServer {
     secret: Key,
     config: TransportConfig,
     feature_policy: ServerFeaturePolicy,
+    negotiated_features: FeatureMask,
     table: Arc<FidTable>,
     client_id: u32,
     vfs: LoopVfs,
@@ -576,6 +585,7 @@ impl LoopServer {
             secret,
             config,
             feature_policy: ServerFeaturePolicy::current(),
+            negotiated_features: 0,
             table,
             client_id,
             vfs: LoopVfs::new(reads),
@@ -604,6 +614,7 @@ impl LoopServer {
             self.absorb(frame);
             let reply_mask = feature_mask
                 .map(|client_offer| self.feature_policy.negotiate(client_offer));
+            self.negotiated_features = reply_mask.unwrap_or(0);
             let body = encoded_body(&Msg::Rversion {
                 msize: answer,
                 version: chan::VERSION_AEAD.to_vec(),
@@ -645,7 +656,9 @@ impl LoopServer {
         self.link.push(false, &reply);
         if typ == wire::TREAD {
             let handshake = self.handshake.as_mut().ok_or("aeadloop: no running handshake")?;
-            self.session = Some(handshake.finish(self.secret.clone()));
+            let mut session = handshake.finish(self.secret.clone());
+            session.set_features(self.negotiated_features);
+            self.session = Some(session);
         }
         Ok(())
     }
@@ -673,11 +686,21 @@ impl LoopServer {
         let mut packet = alloc::vec![0u8; len];
         packet[..4].copy_from_slice(&prefix);
         read_link_exact(&link, false, &mut packet[4..])?;
-        let (typ, tag, handle, sparse, body) = {
+        let (typ, tag, handle, sparse, lease_fence, body) = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             let lane = if packet.len() >= 5 && packet[4] == wire::TSTREAM {
                 MeshLane::BulkPage
-            } else if packet.len() >= 5 && matches!(packet[4], wire::TACK | wire::RACK) {
+            } else if packet.len() >= 5
+                && matches!(
+                    packet[4],
+                    wire::TACK
+                        | wire::RACK
+                        | wire::TSYNC
+                        | wire::RSYNC
+                        | wire::TCOMPOUND
+                        | wire::RCOMPOUND
+                )
+            {
                 MeshLane::Metadata
             } else {
                 MeshLane::Control
@@ -686,11 +709,16 @@ impl LoopServer {
                 .receive_lane(&mut packet, NOW, lane)
                 .map_err(|_| "aeadloop: server receive failed")?;
             let header = *verified.header();
+            let lease_fence = if header.ext_mask != 0 {
+                tlv::parse(header.ext_mask, verified.tlvs()).ok().and_then(|exts| exts.lease_fence)
+            } else {
+                None
+            };
             (header.typ, header.tag, header.fid_handle, header.ext_mask & chan::EXT_BULK_LAYOUT != 0,
-                verified.body().to_vec())
+                lease_fence, verified.body().to_vec())
         };
         let msg = msg::decode_body(typ, &body)?;
-        Ok(Opened { msg, tag, handle, sparse })
+        Ok(Opened { msg, tag, handle, sparse, lease_fence })
     }
 
     fn resolve(&self, handle: &[u8; 8]) -> Result<FidEntry> {
@@ -722,6 +750,15 @@ impl LoopServer {
         }
     }
 
+    fn validate_loop_fence(&self, fence: Option<tlv::LeaseFence>) -> bool {
+        if self.negotiated_features & FEAT_BURST_FENCED_WRITES == 0 {
+            return true;
+        }
+        fence.is_some_and(|fence| {
+            fence.client_id == self.client_id && fence.lease_generation == 1
+        })
+    }
+
     fn serve(&mut self, opened: Opened) -> Result<()> {
         if matches!(opened.msg, Msg::Tack | Msg::Rack) {
             return Ok(());
@@ -735,6 +772,9 @@ impl LoopServer {
             data,
         } = &opened.msg
         {
+            if !data.is_empty() && !self.validate_loop_fence(opened.lease_fence) {
+                return self.rerror(opened.tag);
+            }
             let source = match self.resolve(&opened.handle) {
                 Ok(source) => source,
                 Err(_) => return self.rerror(opened.tag),
@@ -819,13 +859,32 @@ impl LoopServer {
                 }
                 Err(_) => self.rerror(opened.tag),
             },
-            Msg::Twrite { offset, data, .. } => match self.resolve(&opened.handle) {
-                Ok(source) => match self.vfs.write(&qid_for(source.qid_path), offset, &data) {
-                    Ok(count) => self.reply(opened.tag, opened.handle, &Msg::Rwrite { count }),
+            Msg::Twrite { offset, data, .. } => {
+                if !self.validate_loop_fence(opened.lease_fence) {
+                    return self.rerror(opened.tag);
+                }
+                match self.resolve(&opened.handle) {
+                    Ok(source) => match self.vfs.write(&qid_for(source.qid_path), offset, &data) {
+                        Ok(count) => self.reply(opened.tag, opened.handle, &Msg::Rwrite { count }),
+                        Err(_) => self.rerror(opened.tag),
+                    },
                     Err(_) => self.rerror(opened.tag),
-                },
-                Err(_) => self.rerror(opened.tag),
-            },
+                }
+            }
+            Msg::Tsync { lease_generation } => {
+                if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0
+                    && lease_generation != 1
+                {
+                    return self.rerror(opened.tag);
+                }
+                match self.resolve(&opened.handle) {
+                    Ok(source) => match self.vfs.sync(&qid_for(source.qid_path)) {
+                        Ok(()) => self.reply(opened.tag, opened.handle, &Msg::Rsync),
+                        Err(_) => self.rerror(opened.tag),
+                    },
+                    Err(_) => self.rerror(opened.tag),
+                }
+            }
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
                     let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
@@ -981,8 +1040,13 @@ impl LoopServer {
         let typ = msg::opcode(message);
         let packet = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
+            let lane = if matches!(typ, wire::RSYNC | wire::RCOMPOUND) {
+                MeshLane::Metadata
+            } else {
+                MeshLane::Control
+            };
             session
-                .seal(typ, tag, handle, &exts, &body, NOW)
+                .seal_lane(lane, typ, tag, handle, &exts, &body, NOW)
                 .map_err(|_| "aeadloop: server seal failed")?
         };
         self.link.push(false, &packet);
@@ -1317,7 +1381,7 @@ impl ClientSealed {
         if let Some(volatility) = &self.volatility
             && let Some(value) = exts.qid_volatility
         {
-            volatility.set_fid_class(fid, value.class, value.lease_gen);
+            volatility.set_fid_lease(fid, value.class, value.lease_gen, value.granted_mode);
         }
         if let Some(token) = exts.cap_token {
             self.set_token(fid, *token);
@@ -1971,8 +2035,26 @@ impl MntIo for SealedWriteIo {
         let typ = buf[4];
         let tag = u16::from_le_bytes([buf[5], buf[6]]);
         let body = &buf[7..];
-        let fid = if !matches!(typ, wire::TRECLAIM | wire::TFAULT_EVENT | wire::RFAULT_ACK)
-            && body.len() >= 4
+        let features = {
+            let node = LockNode::new();
+            self.sealed.session.lock(&node).features()
+        };
+        let sync_fid = if typ == wire::TSYNC {
+            self.sealed
+                .volatility
+                .as_ref()
+                .and_then(|volatility| volatility.peek_sync_fid(tag))
+        } else {
+            None
+        };
+        let fid = if !matches!(
+            typ,
+            wire::TRECLAIM
+                | wire::TFAULT_EVENT
+                | wire::RFAULT_ACK
+                | wire::TSYNC
+                | wire::RSYNC
+        ) && body.len() >= 4
         {
             Some(u32::from_le_bytes([body[0], body[1], body[2], body[3]]))
         } else {
@@ -1985,7 +2067,10 @@ impl MntIo for SealedWriteIo {
         } else {
             None
         };
-        let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
+        let lookup_fid = fid.or(sync_fid);
+        let handle = lookup_fid
+            .map(|f| self.sealed.handle_for(f))
+            .unwrap_or([0u8; 8]);
         let volatile = matches!(typ, wire::TWRITE | wire::TSTREAM)
             && fid.is_some_and(|f| !self.sealed.page_aligned(f));
         let mut wire_body = body.to_vec();
@@ -1995,6 +2080,21 @@ impl MntIo for SealedWriteIo {
             // the server mirrors it back in the body for its stream engine.
             wire_body[0..8].copy_from_slice(&handle);
         }
+        let lease_fence = if features & FEAT_BURST_FENCED_WRITES != 0
+            && matches!(typ, wire::TWRITE | wire::TSTREAM)
+        {
+            lookup_fid.map(|fid| {
+                self.sealed
+                    .volatility
+                    .as_ref()
+                    .map_or(
+                        tlv::LeaseFence { client_id: 0, lease_generation: 0 },
+                        |volatility| volatility.fence_for_fid(fid),
+                    )
+            })
+        } else {
+            None
+        };
         let exts = crate::chan::tlv::Exts {
             cap_token: if typ == wire::TATTACH { self.sealed.attach_cap.as_deref() } else { None },
             qid_volatility: volatile.then_some(QidVolatility {
@@ -2003,6 +2103,7 @@ impl MntIo for SealedWriteIo {
                 granted_mode: 0,
             }),
             obinary: obinary && matches!(typ, wire::TOPEN | wire::TCREATE),
+            lease_fence,
             ..crate::chan::tlv::Exts::default()
         };
         let packet = {
@@ -2034,7 +2135,16 @@ impl MntIo for SealedWriteIo {
                     });
                 }
             }
-            let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
+            let lane = if typ == wire::TSTREAM {
+                MeshLane::BulkPage
+            } else if matches!(
+                typ,
+                wire::TSYNC | wire::RSYNC | wire::TCOMPOUND | wire::TACK | wire::RACK
+            ) {
+                MeshLane::Metadata
+            } else {
+                MeshLane::Control
+            };
             let routes_enabled = self.sealed.routes_enabled();
             if routes_enabled {
                 let multipath = lane == MeshLane::BulkPage

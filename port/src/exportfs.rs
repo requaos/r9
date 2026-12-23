@@ -39,7 +39,8 @@ use crate::chan::transport::{
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
 use crate::features::{
-    FeatureMask, ServerFeaturePolicy, FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
+    FeatureMask, ServerFeaturePolicy, FEAT_BURST_FENCED_WRITES, FEAT_MULTIPATH,
+    FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
     FEAT_SACK_NACK,
 };
 use crate::ras::{OpenFormat, RasEvent};
@@ -605,19 +606,36 @@ pub trait ExportVfs {
     fn page_manifest_capability(&self) -> Option<&dyn PageManifestCapability> {
         None
     }
+    /// Whole-FID durable commit hook (P5A.5).  Successful `Rsync` is only
+    /// emitted after this returns `Ok`.  The default refuses honestly.
+    fn sync(&mut self, _qid: &Qid) -> core::result::Result<(), &'static str> {
+        Err("exportfs: sync unsupported")
+    }
 }
 
 /// A tiny in-memory tree used by the host pins.
 pub struct SimpleVfs {
     root: Qid,
     entries: BTreeMap<Vec<u8>, (Qid, Vec<u8>)>,
+    volatility: BTreeMap<u64, VolatilityClass>,
     next_path: u64,
+    sync_fail: bool,
+    sync_count: u64,
+    synced_qids: Vec<u64>,
 }
 
 impl SimpleVfs {
     /// An empty root.
     pub fn new() -> SimpleVfs {
-        SimpleVfs { root: Qid { path: 1, vers: 0, typ: 0x80 }, entries: BTreeMap::new(), next_path: 2 }
+        SimpleVfs {
+            root: Qid { path: 1, vers: 0, typ: 0x80 },
+            entries: BTreeMap::new(),
+            volatility: BTreeMap::new(),
+            next_path: 2,
+            sync_fail: false,
+            sync_count: 0,
+            synced_qids: Vec::new(),
+        }
     }
 
     /// Add a file.
@@ -626,6 +644,26 @@ impl SimpleVfs {
         self.next_path += 1;
         self.entries.insert(name.to_vec(), (qid, bytes.to_vec()));
         qid
+    }
+
+    /// Override the volatility class reported for a qid path.
+    pub fn set_volatility(&mut self, qid_path: u64, class: VolatilityClass) {
+        self.volatility.insert(qid_path, class);
+    }
+
+    /// Make the next durable hook fail with `durable sync failed`.
+    pub fn set_sync_failure(&mut self, fail: bool) {
+        self.sync_fail = fail;
+    }
+
+    /// Number of durable hook invocations.
+    pub fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    /// Qid paths passed to the durable hook, in call order.
+    pub fn synced_qids(&self) -> Vec<u64> {
+        self.synced_qids.clone()
     }
 
     fn by_id(&self, id: u64) -> Option<&(Qid, Vec<u8>)> {
@@ -684,6 +722,17 @@ impl ExportVfs for SimpleVfs {
         Ok(())
     }
     fn clunk(&mut self, _qid: &Qid) {}
+    fn volatility(&self, qid: &Qid) -> VolatilityClass {
+        self.volatility.get(&qid.path).copied().unwrap_or(VolatilityClass::Immutable)
+    }
+    fn sync(&mut self, qid: &Qid) -> core::result::Result<(), &'static str> {
+        self.sync_count = self.sync_count.saturating_add(1);
+        self.synced_qids.push(qid.path);
+        if self.sync_fail {
+            return Err("durable sync failed");
+        }
+        Ok(())
+    }
 }
 
 mod segments;
@@ -1180,6 +1229,71 @@ impl ExportSession {
         self.lease = Some(lease);
         self.client_id = client_id;
         self.lease_now = now;
+    }
+
+    /// The authenticated pooled-client id bound to this session.
+    pub fn client_id(&self) -> u32 {
+        self.client_id
+    }
+
+    /// Per-fid `(lease_generation, granted_mode, owner_client_id)`.
+    pub fn fid_lease_info(&self, fid: u32) -> Option<(u64, u8, u32)> {
+        self.fid_meta
+            .get(&fid)
+            .map(|meta| (meta.lease_generation, meta.lease_mode, meta.owner_client_id))
+    }
+
+    fn validate_fence_meta(
+        &self,
+        meta: &FidMeta,
+        fence: crate::chan::tlv::LeaseFence,
+        write: bool,
+    ) -> core::result::Result<(), &'static str> {
+        if fence.client_id != self.client_id || meta.owner_client_id != self.client_id {
+            return Err("permission denied");
+        }
+        let qid_path = meta.qid.path;
+        if let Some(lease) = &self.lease {
+            lease
+                .validate_fence(qid_path, self.client_id, fence.lease_generation, write)
+                .map_err(lease_error_words)?;
+        }
+        let current = self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.lease_generation(qid_path))
+            .or_else(|| self.leases.get(&qid_path).map(|lease| lease.generation))
+            .unwrap_or(meta.lease_generation);
+        if fence.lease_generation < current {
+            return Err("stale");
+        }
+        if fence.lease_generation > current {
+            return Err("invalid lease generation");
+        }
+        if let Some(lease) = self.leases.get(&qid_path) {
+            if let Some(owner) = lease.exclusive {
+                if owner != self.client_id {
+                    return Err("permission denied");
+                }
+            }
+            if write && self.lease.is_some() && meta.lease_mode != crate::lease::LEASE_MODE_WRITE {
+                return Err("permission denied");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_write_fence(
+        &self,
+        fid: u32,
+        exts: &Exts<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        if self.negotiated_features & FEAT_BURST_FENCED_WRITES == 0 {
+            return Ok(());
+        }
+        let fence = exts.lease_fence.ok_or("lease fence required")?;
+        let meta = self.fid_meta.get(&fid).ok_or("bad fid")?;
+        self.validate_fence_meta(meta, fence, true)
     }
 
     /// Attach the hot-swappable `R9RBAC01` policy.
@@ -1706,6 +1820,7 @@ impl ExportSession {
             return Err(MntAuthError::Protocol);
         };
         self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
+        let mut stream_meta: Option<FidMeta> = None;
         let qid = if header_handle == [0; 8] && self.fids.is_empty() && self.rbac.is_none() {
             // The unmounted test seam names the qid directly.
             Qid { path: u64::from_le_bytes(*fid_handle), vers: 0, typ: 0 }
@@ -1731,8 +1846,24 @@ impl ExportSession {
                     return self.stream_error(tag, "permission denied", now);
                 }
             }
-            meta.qid
+            let qid = meta.qid;
+            stream_meta = Some(meta.clone());
+            qid
         };
+        if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0
+            && flags & msg::STREAM_DATA != 0
+            && !data.is_empty()
+        {
+            let Some(meta) = &stream_meta else {
+                return self.stream_error(tag, "lease fence required", now);
+            };
+            let Some(fence) = exts.lease_fence else {
+                return self.stream_error(tag, "lease fence required", now);
+            };
+            if let Err(ename) = self.validate_fence_meta(meta, fence, true) {
+                return self.stream_error(tag, ename, now);
+            }
+        }
         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
         if volatile && exts.bulk_layout.is_some() {
             return Err(MntAuthError::Protocol);
@@ -2264,7 +2395,11 @@ impl ExportSession {
         let typ = packet.get(4).copied();
         let lane = match typ {
             Some(wire::TSTREAM) => MeshLane::BulkPage,
-            Some(wire::TCOMPOUND) | Some(wire::TACK) | Some(wire::RACK) => MeshLane::Metadata,
+            Some(wire::TCOMPOUND)
+            | Some(wire::TACK)
+            | Some(wire::RACK)
+            | Some(wire::TSYNC)
+            | Some(wire::RSYNC) => MeshLane::Metadata,
             _ => MeshLane::Control,
         };
         let features = self.session.features();
@@ -2337,16 +2472,40 @@ impl ExportSession {
             OpenFormat::Ascii
         };
         if let Msg::RleaseAck { qid_path, lease_gen, client_status } = &message {
-            let valid = self
-                .pending_callbacks
-                .take_lease_ack(tag, *qid_path, *lease_gen)
-                .is_ok();
-            if valid && *client_status == 0 {
-                if let Some(lease) = &self.lease {
-                    let _ = lease.on_revoke_ack(*qid_path, self.client_id);
+            if *client_status != crate::lease::LEASE_ACK_ACCEPTED {
+                return Ok(Vec::new());
+            }
+            let matches_pending = self.pending_callbacks.get(tag).is_some_and(|entry| {
+                entry.kind == CallbackKind::LeaseRevoke
+                    && entry.qid_path == Some(*qid_path)
+                    && entry.lease_gen == Some(*lease_gen)
+            });
+            if !matches_pending {
+                return Ok(Vec::new());
+            }
+            let mut accepted = true;
+            if let Some(lease) = &self.lease {
+                match lease.validate_revoke_ack(*qid_path, self.client_id, *lease_gen, *client_status) {
+                    Ok(_) => {
+                        if let Some(current) = lease.lease_generation(*qid_path) {
+                            if let Some(entry) = self.leases.get_mut(qid_path) {
+                                entry.generation = current;
+                            }
+                        }
+                    }
+                    Err(_) => accepted = false,
                 }
             }
+            if accepted {
+                let _ = self.pending_callbacks.take_lease_ack(tag, *qid_path, *lease_gen);
+            }
             return Ok(Vec::new());
+        }
+        if let Msg::Tsync { lease_generation } = &message {
+            if self.negotiated_features & FEAT_BURST_FENCED_WRITES == 0 {
+                return Ok(alloc::vec![self.seal_error(tag, handle, "lease fence required", now)?]);
+            }
+            return Ok(alloc::vec![self.handle_tsync(tag, handle, *lease_generation, vfs, now)?]);
         }
         if let Some(lease) = &self.lease
             && lease.is_client_fenced(self.client_id)
@@ -2354,7 +2513,11 @@ impl ExportSession {
             return Ok(alloc::vec![self.seal_error(tag, handle, "client fenced", now)?]);
         }
         let lease_open = match &message {
-            Msg::Topen { fid, mode } => Some((*fid, *mode)),
+            Msg::Topen { fid, mode } | Msg::Tcreate { fid, mode, .. } => Some((*fid, *mode)),
+            _ => None,
+        };
+        let open_fid = match &message {
+            Msg::Topen { fid, .. } | Msg::Tcreate { fid, .. } => Some(*fid),
             _ => None,
         };
         let new_fid = match &message {
@@ -2451,6 +2614,22 @@ impl ExportSession {
             _ => None,
         };
         let manifest_negotiated = self.session.features() & FEAT_PAGE_MANIFEST != 0;
+        if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0 {
+            if let Msg::Twrite { fid, .. } = &message {
+                let parsed = if ext_mask == 0 {
+                    Ok(Exts::default())
+                } else {
+                    tlv::parse(ext_mask, &tlvs)
+                };
+                let verdict = match parsed {
+                    Ok(exts) => self.validate_write_fence(*fid, &exts),
+                    Err(_) => Err("lease fence required"),
+                };
+                if let Err(ename) = verdict {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                }
+            }
+        }
         let mut message = message;
         if let Msg::Tread { count, .. } = &mut message {
             let mut cap = wire::data_capacity_with_manifest(
@@ -2516,8 +2695,21 @@ impl ExportSession {
                     }
                 }
             } else {
-                match lease.acquire_read(qid.path, self.client_id, now) {
-                    Ok(generation) => generation,
+                match lease.request_read(qid.path, self.client_id, now) {
+                    Ok(grant) => {
+                        if let Some(wait) = grant.wait {
+                            match lease.wait(&wait, &self.lease_now) {
+                                Ok(generation) => generation,
+                                Err(_) => {
+                                    return Ok(alloc::vec![
+                                        self.seal_error(tag, handle, "lease conflict", now)?
+                                    ]);
+                                }
+                            }
+                        } else {
+                            grant.lease_gen
+                        }
+                    }
                     Err(_) => {
                         return Ok(alloc::vec![
                             self.seal_error(tag, handle, "lease conflict", now)?
@@ -2567,10 +2759,33 @@ impl ExportSession {
         };
         let body = msg_body(&reply)?;
         let cap_token = self.cap_token;
-        let mut exts = reply_volatility(&reply, vfs, &cap_token);
+        let reply_fid = match &reply {
+            Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => new_fid,
+            Msg::Ropen { .. } => open_fid,
+            _ => None,
+        };
+        let reply_qid = match &reply {
+            Msg::Rwalk { wqid } => wqid.last().copied(),
+            Msg::Ropen { qid, .. } | Msg::Rcreate { qid, .. } => Some(*qid),
+            Msg::Rattach { qid } => Some(*qid),
+            _ => None,
+        };
+        let lease_info = reply_fid
+            .and_then(|fid| self.fid_meta.get(&fid).map(|meta| (meta, fid)))
+            .filter(|(meta, _)| Some(meta.qid.path) == reply_qid.map(|qid| qid.path))
+            .map(|(meta, _)| (meta.lease_generation, meta.lease_mode))
+            .filter(|(lease_gen, mode)| *lease_gen != 0 || *mode != 0)
+            .or_else(|| {
+                reply_qid.and_then(|qid| {
+                    self.leases.get(&qid.path).map(|lease| (lease.generation, 0))
+                })
+            });
+        let mut exts = reply_volatility(&reply, vfs, &cap_token, lease_info);
         if read_volatile {
             exts.qid_volatility = Some(QidVolatility {
-                class: VolatilityClass::Volatile.as_byte(), lease_gen: 0, granted_mode: 0,
+                class: VolatilityClass::Volatile.as_byte(),
+                lease_gen: lease_info.map_or(0, |info| info.0),
+                granted_mode: lease_info.map_or(0, |info| info.1),
             });
         }
         exts.page_manifest = manifest;
@@ -2598,6 +2813,55 @@ impl ExportSession {
             .seal(wire::RERROR, tag, handle, &Exts::default(), &body, now)
             .map_err(|_| MntAuthError::Protocol)
     }
+
+    fn handle_tsync(
+        &mut self,
+        tag: u16,
+        handle: [u8; 8],
+        lease_generation: u64,
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let Some(parsed) = StatefulHandle::from_wire(&handle).ok() else {
+            return self.seal_error(tag, handle, "bad fid", now);
+        };
+        let Some(fid) = self
+            .fid_meta
+            .iter()
+            .find(|(_, meta)| meta.handle == parsed)
+            .map(|(fid, _)| *fid)
+        else {
+            return self.seal_error(tag, handle, "bad fid", now);
+        };
+        let Some(meta) = self.fid_meta.get(&fid).cloned() else {
+            return self.seal_error(tag, handle, "bad fid", now);
+        };
+        if meta.owner_client_id != self.client_id {
+            return self.seal_error(tag, handle, "permission denied", now);
+        }
+        let fence = crate::chan::tlv::LeaseFence {
+            client_id: self.client_id,
+            lease_generation,
+        };
+        if let Err(ename) = self.validate_fence_meta(&meta, fence, false) {
+            return self.seal_error(tag, handle, ename, now);
+        }
+        match vfs.sync(&meta.qid) {
+            Ok(()) => self
+                .session
+                .seal_lane(
+                    MeshLane::Metadata,
+                    wire::RSYNC,
+                    tag,
+                    handle,
+                    &Exts::default(),
+                    &[],
+                    now,
+                )
+                .map_err(|_| MntAuthError::Protocol),
+            Err(ename) => self.seal_error(tag, handle, ename, now),
+        }
+    }
 }
 
 fn inner_header(inner: &[u8]) -> Option<Header> {
@@ -2611,6 +2875,7 @@ pub(crate) fn reply_volatility<'a>(
     reply: &Msg,
     vfs: &dyn ExportVfs,
     cap_token: &'a [u8; 32],
+    lease: Option<(u64, u8)>,
 ) -> Exts<'a> {
     let qid = match reply {
         Msg::Rwalk { wqid } => wqid.last(),
@@ -2623,14 +2888,24 @@ pub(crate) fn reply_volatility<'a>(
         reply,
         Msg::Rwalk { .. } | Msg::Ropen { .. } | Msg::Rcreate { .. } | Msg::Rattach { .. }
     );
+    let (lease_gen, granted_mode) = lease.unwrap_or((0, 0));
     Exts {
         cap_token: named.then_some(cap_token),
         qid_volatility: qid.map(|qid| QidVolatility {
             class: vfs.volatility(qid).as_byte(),
-            lease_gen: 0,
-            granted_mode: 0,
+            lease_gen,
+            granted_mode,
         }),
         ..Exts::default()
+    }
+}
+
+fn lease_error_words(error: LeaseError) -> &'static str {
+    match error {
+        LeaseError::Stale | LeaseError::NotFound => "stale",
+        LeaseError::Invalid => "invalid lease generation",
+        LeaseError::Permission | LeaseError::Conflict | LeaseError::Fenced => "permission denied",
+        LeaseError::Table(_) => "i/o error",
     }
 }
 

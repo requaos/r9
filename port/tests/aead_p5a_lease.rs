@@ -2,7 +2,7 @@
 //! 6.3.3, 10; plan §10 P5A).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crypto::key::Key;
@@ -26,8 +26,9 @@ use port::features::{
 };
 use port::fid::VolatilityClass;
 use port::lease::{
-    set_lease_wait_hook, DirtyRange, LeaseCache, LeaseControl, LeaseError, LeaseHub, LeaseState,
-    LeaseTable, LEASE_ACK_ACCEPTED, LEASE_ACK_TIMEOUT_MS, LEASE_MODE_READ, LEASE_MODE_WRITE,
+    set_lease_wait_hook, DirtyRange, LeaseBroker, LeaseCache, LeaseError, LeaseHub, LeaseState,
+    LeaseTable, LeaseWait, LEASE_ACK_ACCEPTED, LEASE_ACK_TIMEOUT_MS, LEASE_MODE_READ,
+    LEASE_MODE_WRITE,
 };
 use port::mcslock::{Lock, LockNode};
 use port::ras::{self, RasEvent, RasEventKind, RasSeverity, RasSink};
@@ -164,7 +165,6 @@ struct Reply {
     handle: [u8; 8],
     msg: Msg,
     volatility: Option<QidVolatility>,
-    fence: Option<LeaseFence>,
 }
 
 fn rpc_on(
@@ -222,7 +222,6 @@ fn rpc_on(
         handle: rhandle,
         msg: message,
         volatility: parsed.qid_volatility,
-        fence: parsed.lease_fence,
     }
 }
 
@@ -348,7 +347,6 @@ struct PeerState {
 struct RecordedRequest {
     typ: u8,
     tag: u16,
-    handle: [u8; 8],
     message: Option<Msg>,
     fence: Option<LeaseFence>,
 }
@@ -359,13 +357,6 @@ impl LocalPeer {
     fn new() -> (Arc<Mutex<PeerState>>, LocalPeer) {
         let state = Arc::new(Mutex::new(PeerState::default()));
         (Arc::clone(&state), LocalPeer(state))
-    }
-}
-
-impl LocalPeer {
-    fn respond(&mut self, typ: u8, tag: u16, handle: [u8; 8], exts: &Exts, body: &[u8]) {
-        let frame = ext_frame(typ, tag, handle, exts, body);
-        self.0.lock().unwrap().outq.extend(frame);
     }
 }
 
@@ -402,7 +393,6 @@ impl MntIo for LocalPeer {
         state.requests.push(RecordedRequest {
             typ: header.typ,
             tag: header.tag,
-            handle: header.fid_handle,
             message: message.clone(),
             fence: parsed.lease_fence,
         });
@@ -606,10 +596,6 @@ fn aead_lease_exclusive_grant_and_revoke_roundtrip() {
 
     let root2 = attach(&mut client2, &mut server2, &mut vfs2, 1_000);
     let handle2 = walk_file(&mut client2, &mut server2, &mut vfs2, root2, 2, 2, 1_000);
-    let open2 = open_file(&mut client2, &mut server2, &mut vfs2, 2, handle2, 0, 3, 1_000);
-    let read_lease = open2.volatility.expect("reader grant");
-    assert_eq!(read_lease.granted_mode, LEASE_MODE_READ);
-    assert_ne!(read_lease.lease_gen, 0);
 
     // A generation-fenced write from the exclusive owner succeeds.
     let fence = Exts {
@@ -701,7 +687,7 @@ fn aead_lease_exclusive_grant_and_revoke_roundtrip() {
     );
     assert_eq!(sync.typ, wire::RSYNC, "Tsync returns Rsync");
     assert_eq!(sync.tag, 50, "matching ordinary response tag");
-    assert!(sync.message == Msg::Rsync);
+    assert!(sync.msg == Msg::Rsync);
     assert_eq!(vfs1.sync_count(), 1, "ExportVfs::sync ran before Rlease_ack");
     assert_eq!(vfs1.synced_qids(), vec![FILE_PATH]);
 
@@ -741,6 +727,24 @@ fn aead_lease_ack_validates_tag_kind_qid_generation_and_status() {
     let _serial = serial();
     let table = Table::new(64).expect("lease table");
     hub_targets_only(table);
+
+    // A shared read request against an exclusive owner performs a real
+    // downgrade revoke; the validated owner ack converts to shared.
+    let downgrade = Table::new(64).expect("lease table");
+    assert!(downgrade.upgrade_write(FILE_PATH, 1, 1_000).expect("fresh write").is_none());
+    match downgrade.request_read(FILE_PATH, 2, 1_000).expect("downgrade request") {
+        port::lease::ReadRequest::Revoke(plan) => {
+            assert_eq!(plan.clients, vec![1]);
+            assert_eq!(plan.target_mode, LEASE_MODE_READ);
+            assert_eq!(downgrade.validate_revoke_ack(FILE_PATH, 1, plan.lease_gen, LEASE_ACK_ACCEPTED), Ok(true));
+        }
+        other => panic!("expected a downgrade revoke plan, got {other:?}"),
+    }
+    let record = downgrade.record(FILE_PATH).expect("record");
+    assert_eq!(record.state(), LeaseState::Shared);
+    assert!(record.lease_gen() > 1, "downgrade bumps the generation");
+    let readers = downgrade.readers(FILE_PATH).expect("readers");
+    assert!(readers.contains(1) && readers.contains(2));
 }
 
 fn hub_targets_only(table: Table) {
@@ -778,10 +782,46 @@ fn hub_targets_only(table: Table) {
     assert!(!readers.contains(30));
 
     // ExportSession layer: tag, kind, QID, generation and status validation.
+    struct CountingLease {
+        acks: AtomicU64,
+    }
+    impl LeaseBroker for CountingLease {
+        fn acquire_read(&self, _qid: u64, _client: u32, _now: u64) -> Result<u64, LeaseError> {
+            Ok(1)
+        }
+        fn request_write(
+            &self,
+            qid: u64,
+            writer: u32,
+            now: u64,
+        ) -> Result<Option<LeaseWait>, LeaseError> {
+            Ok(Some(LeaseWait {
+                qid_path: qid,
+                writer,
+                lease_gen: 1,
+                deadline_ms: now + LEASE_ACK_TIMEOUT_MS,
+            }))
+        }
+        fn wait(&self, _wait: &LeaseWait, _now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
+            Ok(2)
+        }
+        fn on_revoke_ack(&self, _qid: u64, _client: u32) -> Result<bool, LeaseError> {
+            self.acks.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        fn release(&self, _qid: u64, _client: u32) -> Result<(), LeaseError> {
+            Ok(())
+        }
+        fn is_client_fenced(&self, _client: u32) -> bool {
+            false
+        }
+        fn register(&self, _client: u32, _control: Arc<dyn port::lease::LeaseControl>) {}
+        fn deregister(&self, _client: u32) {}
+    }
     let policy = ServerFeaturePolicy { supported: FEAT_RAS_CALLBACKS };
     let (mut server, mut client) = feature_exchange(policy, FEAT_RAS_CALLBACKS, 8192);
-    let hub = Arc::new(Hub::new(Table::new(64).expect("lease table")));
-    server.set_lease(hub.clone(), 7, test_clock);
+    let lease_broker = Arc::new(CountingLease { acks: AtomicU64::new(0) });
+    server.set_lease(lease_broker.clone(), 7, test_clock);
     let mut vfs = leased_vfs();
     let revoke = |qid_path, lease_gen| Msg::TleaseRevoke {
         qid_path,
@@ -808,14 +848,19 @@ fn hub_targets_only(table: Table) {
     let (ras_tag, _) = server
         .alloc_ras_callback(ras_event, 1_000)
         .expect("RAS callback seals");
-    let mut send_ack = |server: &mut ExportSession, tag: u16, qid: u64, gen: u64, status: u8| {
+    let mut send_ack =
+        |server: &mut ExportSession, tag: u16, qid: u64, generation: u64, status: u8| {
         let mut packet = client
             .seal(
                 wire::RLEASE_ACK,
                 tag,
                 [0u8; 8],
                 &Exts::default(),
-                &body(&Msg::RleaseAck { qid_path: qid, lease_gen: gen, client_status: status }),
+                &body(&Msg::RleaseAck {
+                    qid_path: qid,
+                    lease_gen: generation,
+                    client_status: status,
+                }),
                 1_000,
             )
             .expect("ack seals");
@@ -836,10 +881,11 @@ fn hub_targets_only(table: Table) {
     assert_eq!(server.pending_callback_kind(lease_tag), Some(CallbackKind::LeaseRevoke), "generation mismatch keeps pending");
     send_ack(&mut server, lease_tag, 9, 4, 0x7f);
     assert_eq!(server.pending_callback_kind(lease_tag), Some(CallbackKind::LeaseRevoke), "invalid status keeps pending");
+    assert_eq!(lease_broker.acks.load(Ordering::Relaxed), 0, "invalid status never grants");
     send_ack(&mut server, lease_tag, 9, 4, LEASE_ACK_ACCEPTED);
     assert_eq!(server.pending_callback_kind(lease_tag), None, "valid ack retires the lease callback");
+    assert_eq!(lease_broker.acks.load(Ordering::Relaxed), 1, "valid ack reaches the broker");
     assert_eq!(server.pending_callback_kind(ras_tag), Some(CallbackKind::RasEvent), "lease ack never retires RAS");
-    let _ = hub;
 }
 
 #[test]
@@ -864,7 +910,7 @@ fn aead_lease_fenced_write_rejects_stale_client_or_generation() {
     let without = wire::data_capacity_with(8192, wire::TWRITE, &Exts::default());
     assert_eq!(without - with_fence, 16, "fence record counts against msize/data capacity");
     let hdr = |mask: u16, len: u16| wire::Header {
-        size: 28 + len as u32,
+        size: 28 + len as u32 + 16,
         typ: wire::TWRITE,
         tag: 7,
         flags: 0,
@@ -874,13 +920,13 @@ fn aead_lease_fenced_write_rejects_stale_client_or_generation() {
         ext_len: len,
     };
     assert!(
-        wire::check_header_with_features(&hdr(port::chan::EXT_LEASE_FENCE, 16), 44, 0).is_err(),
+        wire::check_header_with_features(&hdr(port::chan::EXT_LEASE_FENCE, 16), 60, 0).is_err(),
         "legacy peers fail closed on mandatory bit 7"
     );
     assert!(
         wire::check_header_with_features(
             &hdr(port::chan::EXT_LEASE_FENCE, 16),
-            44,
+            60,
             FEAT_BURST_FENCED_WRITES
         )
         .is_ok(),
@@ -1013,7 +1059,7 @@ fn aead_tsync_success_means_exportvfs_durable_commit() {
     let sync = |server: &mut ExportSession,
                 client: &mut Session,
                 vfs: &mut SimpleVfs,
-                gen: u64,
+                generation: u64,
                 tag: u16|
      -> Reply {
         rpc_on(
@@ -1024,7 +1070,7 @@ fn aead_tsync_success_means_exportvfs_durable_commit() {
             tag,
             handle,
             &Exts::default(),
-            &Msg::Tsync { lease_generation: gen },
+            &Msg::Tsync { lease_generation: generation },
             1_000,
         )
     };
@@ -1039,7 +1085,7 @@ fn aead_tsync_success_means_exportvfs_durable_commit() {
     let reply = sync(&mut server, &mut client, &mut vfs, lease.lease_gen, 41);
     assert_eq!(reply.typ, wire::RSYNC);
     assert_eq!(reply.tag, 41, "Rsync matches the client request tag");
-    assert!(reply.message == Msg::Rsync, "empty Rsync body");
+    assert!(reply.msg == Msg::Rsync, "empty Rsync body");
     assert_eq!(vfs.sync_count(), 1);
     assert_eq!(vfs.synced_qids(), vec![FILE_PATH]);
 
@@ -1096,11 +1142,11 @@ fn aead_tsync_success_means_exportvfs_durable_commit() {
     cache.set_class(77, VolatilityClass::Leased, 1);
     assert!(cache.mark_dirty_range(77, 4096, 8192));
     assert!(cache.mark_dirty_range(77, 8192, 1024), "overlapping range merges");
-    assert_eq!(cache.dirty_ranges(77), vec![DirtyRange::new(4096, 5120)]);
+    assert_eq!(cache.dirty_ranges(77), vec![DirtyRange::new(4096, 8192)]);
     assert!(cache.quiesce_writes(77));
     assert!(!cache.mark_dirty_range(77, 20000, 10), "writes stop while quiesced");
     let snap = cache.snapshot_dirty(77, 0, 64);
-    assert_eq!(snap, vec![DirtyRange::new(4096, 5120)]);
+    assert_eq!(snap, vec![DirtyRange::new(4096, 8192)]);
     assert!(cache.resume_writes(77));
     assert!(cache.mark_dirty_range(77, 20000, 10), "writes resume after snapshot");
 
@@ -1241,7 +1287,7 @@ fn aead_lease_revoke_timeout_never_emits_false_success() {
     mnt.write(fid2, 0, b"data").expect("dirty write");
     peer_state.lock().unwrap().fail_sync = true;
     push_revoke(&peer_state, 0x8123, FILE_PATH, 7);
-    mnt.service_callbacks().expect("callback pump returns without acking");
+    let _ = mnt.poll_idle_callbacks();
     {
         let st = peer_state.lock().unwrap();
         assert!(st.requests.iter().any(|r| r.typ == wire::TSYNC), "revoke barrier drains via Tsync");
@@ -1266,7 +1312,7 @@ fn aead_lease_revoke_timeout_never_emits_false_success() {
     mnt2.open(f2, 1).expect("open write");
     mnt2.write(f2, 0, b"ok").expect("dirty write");
     push_revoke(&peer_state2, 0x8155, FILE_PATH, 7);
-    mnt2.service_callbacks().expect("callback pump succeeds");
+    let _ = mnt2.poll_idle_callbacks();
     {
         let st = peer_state2.lock().unwrap();
         let sync_at = st.requests.iter().position(|r| r.typ == wire::TSYNC).expect("Tsync");

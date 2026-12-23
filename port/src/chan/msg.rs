@@ -219,6 +219,12 @@ pub enum Msg {
     Tack,
     /// P1 standalone BulkPage transport acknowledgement reply (empty body).
     Rack,
+    /// P5A whole-FID durable sync request (`lease_generation_le[8]`).
+    Tsync {
+        lease_generation: u64,
+    },
+    /// P5A durable sync reply (empty body; means Durable Commit).
+    Rsync,
 }
 
 impl PartialEq for Msg {
@@ -501,6 +507,8 @@ impl PartialEq for Msg {
             (Msg::RfaultAck { ack: a }, Msg::RfaultAck { ack: b }) => a == b,
             (Msg::Tack, Msg::Tack) => true,
             (Msg::Rack, Msg::Rack) => true,
+            (Msg::Tsync { lease_generation: a }, Msg::Tsync { lease_generation: b }) => a == b,
+            (Msg::Rsync, Msg::Rsync) => true,
             _ => false,
         }
     }
@@ -614,6 +622,8 @@ pub fn opcode(msg: &Msg) -> u8 {
         Msg::RfaultAck { .. } => wire::RFAULT_ACK,
         Msg::Tack => wire::TACK,
         Msg::Rack => wire::RACK,
+        Msg::Tsync { .. } => wire::TSYNC,
+        Msg::Rsync => wire::RSYNC,
     }
 }
 
@@ -860,6 +870,8 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
         }
         Msg::RfaultAck { ack } => out.extend_from_slice(&ack.encode()),
         Msg::Tack | Msg::Rack => {}
+        Msg::Tsync { lease_generation } => p64(out, *lease_generation),
+        Msg::Rsync => {}
     }
     Ok(())
 }
@@ -1191,6 +1203,8 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
         }
         wire::TACK => Msg::Tack,
         wire::RACK => Msg::Rack,
+        wire::TSYNC => Msg::Tsync { lease_generation: cur.u64()? },
+        wire::RSYNC => Msg::Rsync,
         _ => return Err("chan: unknown opcode"),
     };
     cur.done()?;

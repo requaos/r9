@@ -9,9 +9,10 @@
 use port::chan::msg::{self, Msg};
 use port::chan::wire::{self, Header};
 use port::chan::{
-    EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
-    EXT_STREAM_PRIO, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN, OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE,
-    OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE, PAGE_LEN,
+    EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_LEASE_FENCE, EXT_OBINARY,
+    EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN,
+    OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
+    PAGE_LEN,
 };
 use port::dat::Qid;
 
@@ -172,7 +173,7 @@ fn aead_wire_header_encode_refuses_oversize() {
 
 /// The registry written by hand from fcall.h (100 to 127, `Terror` 106
 /// illegal) and RFC section 6.1 (130 to 137), plus P3's re-key pair.
-const REGISTRY: [(u8, &str); 41] = [
+const REGISTRY: [(u8, &str); 43] = [
     (100, "Tversion"),
     (101, "Rversion"),
     (102, "Tauth"),
@@ -214,6 +215,8 @@ const REGISTRY: [(u8, &str); 41] = [
     (141, "Rfault_ack"),
     (142, "Tack"),
     (143, "Rack"),
+    (144, "Tsync"),
+    (145, "Rsync"),
 ];
 
 #[test]
@@ -229,8 +232,8 @@ fn aead_wire_registry_table_is_pinned() {
     assert_eq!(
         EXT_KNOWN,
         EXT_DEADLINE | EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY
-            | EXT_STATELESS_CAP | EXT_BULK_LAYOUT,
-        "EXT_KNOWN is exactly the OR of the seven mask constants"
+            | EXT_STATELESS_CAP | EXT_BULK_LAYOUT | EXT_LEASE_FENCE,
+        "EXT_KNOWN is exactly the OR of the eight mandatory mask constants"
     );
 }
 
@@ -961,6 +964,8 @@ feature_mask: None
         },
         wire::TACK => Msg::Tack,
         wire::RACK => Msg::Rack,
+        wire::TSYNC => Msg::Tsync { lease_generation: 42 },
+        wire::RSYNC => Msg::Rsync,
         _ => panic!("no sample message for opcode {typ}"),
     }
 }

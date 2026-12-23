@@ -134,4 +134,4 @@ pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// Locked advisory page-manifest record bit (P4A).
 pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
 /// Every mandatory `ExtMask` bit this dialect knows.
-pub const EXT_KNOWN: u16 = 0x007F;
+pub const EXT_KNOWN: u16 = 0x00FF;

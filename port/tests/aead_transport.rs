@@ -3809,10 +3809,10 @@ fn aead_transport_detailed_ingress_classifies_stages() {
     assert!(!reject.payload_mac_failed);
     assert!(server.is_closed());
 
-    // Extensions: malformed TLV records and unknown mandatory ExtMask bits.
+    // Extensions: malformed typed TLV records.
     for (tag, mask, area) in [
         (34u16, port::chan::EXT_OBINARY, &[5u8, 0, 0, 0, 0, 0, 0, 0][..]),
-        (35u16, 0x0080u16, &[0u8; 8][..]),
+        (35u16, port::chan::EXT_DEADLINE, &[0u8; 8][..]),
     ] {
         let mut packet = seal_bypass(
             c2s_ctl(&keys),

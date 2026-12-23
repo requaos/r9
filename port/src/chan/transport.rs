@@ -2391,7 +2391,10 @@ impl Session {
         }
         let lane = if control.get(4) == Some(&wire::RSTREAM) {
             MeshLane::BulkPage
-        } else if matches!(control.get(4), Some(&wire::TACK | &wire::RACK)) {
+        } else if matches!(
+            control.get(4),
+            Some(&wire::TACK | &wire::RACK | &wire::RSYNC | &wire::RCOMPOUND)
+        ) {
             MeshLane::Metadata
         } else {
             MeshLane::Control

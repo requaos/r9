@@ -7,6 +7,7 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mcslock::{Lock, LockNode};
 
@@ -402,6 +403,25 @@ pub fn publish_local_event(event: RasEvent) -> bool {
         }
     }
     accepted
+}
+
+static WRITEBACK_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Publish one non-process-specific sticky writeback error (`kind = 5`,
+/// spec §6.1, §7.4) through the local RAS fanout.
+pub fn publish_writeback_error(affected_id: u32, source_node_id: [u8; 16]) -> bool {
+    let event = RasEvent {
+        event_kind: RasEventKind::WritebackError,
+        severity: RasSeverity::Critical,
+        affected_id,
+        source_node_id,
+        event_seq: WRITEBACK_EVENT_SEQ.fetch_add(1, Ordering::AcqRel),
+        timestamp_ns: 0,
+        eta_ns: u64::MAX,
+        pid: u32::MAX,
+        proc_gen: 0,
+    };
+    publish_local_event(event)
 }
 
 /// Bounded client event ring implementing the locked overflow policy.
