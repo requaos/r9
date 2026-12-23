@@ -3355,6 +3355,17 @@ impl WizardCore {
     /// Factory-reset commit argv: a distinct `factory-reset` subcommand with
     /// its own confirmation flag, never the additive `install --yes` path.
     pub fn factory_reset_argv(&self, rebuild_bin: &str) -> Result<Vec<String>, String> {
+        let disk = self.active_disk().map(|disk| disk.dev_dir.clone());
+        self.factory_reset_argv_for_target(rebuild_bin, "/", disk.as_deref())
+    }
+
+    /// Factory-reset argv for a target root and optional whole-disk device.
+    pub fn factory_reset_argv_for_target(
+        &self,
+        rebuild_bin: &str,
+        root: &str,
+        disk: Option<&str>,
+    ) -> Result<Vec<String>, String> {
         if !self.factory_reset_authorized() {
             return Err(
                 "factory reset requires explicit destructive confirmation (checkbox and ERASE on gen-0000 re-entry)"
@@ -3362,15 +3373,25 @@ impl WizardCore {
             );
         }
         let config_path = self.stage_dir.join("configuration.nix");
-        let argv = vec![
+        let mut argv = vec![
             rebuild_bin.to_owned(),
             "factory-reset".to_owned(),
             "--config".to_owned(),
             config_path.to_string_lossy().into_owned(),
-            "--stage".to_owned(),
+            "--stage-dir".to_owned(),
             self.stage_dir.to_string_lossy().into_owned(),
             "--confirm-reset".to_owned(),
         ];
+        if !root.is_empty() && root != "/" {
+            argv.push("--root".to_owned());
+            argv.push(root.to_owned());
+        }
+        if let Some(disk) = disk.filter(|disk| !disk.is_empty()) {
+            if !self.ephemeral_diskless {
+                argv.push("--disk".to_owned());
+                argv.push(disk.to_owned());
+            }
+        }
         check_argv_len(&argv)?;
         Ok(argv)
     }

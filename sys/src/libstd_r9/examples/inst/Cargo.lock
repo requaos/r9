@@ -38,6 +38,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.3.2",
+ "password-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -60,6 +73,15 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "blake3"
@@ -360,6 +382,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "domctl"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-draw",
+ "r9-rbac",
+ "rnix",
+ "rowan",
+]
+
+[[package]]
 name = "ds"
 version = "0.1.0"
 
@@ -448,6 +481,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "factotum"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "crypto",
+ "ds",
+ "meshsession",
+ "r9-9p",
+ "r9-cmdlib",
+ "r9-identity-store",
+ "r9-identity-transport",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -482,6 +529,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "fossil"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-rbac",
+ "venti",
 ]
 
 [[package]]
@@ -569,6 +626,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "init"
+version = "0.1.0"
+
+[[package]]
 name = "inout"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -582,11 +643,13 @@ name = "inst"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "meshsetup",
  "netmgr",
  "r9-draw",
  "r9-gpui",
  "r9-nixcfg",
  "r9-pkgstore",
+ "r9-rebuild",
  "rustls",
  "rustls-pemfile",
  "rustls-rustcrypto",
@@ -612,6 +675,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "meshsession"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-9p",
+ "r9-identity-transport",
+ "r9term-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "meshsetup"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "domctl",
+ "factotum",
+ "r9term-proto",
+ "zeroize",
 ]
 
 [[package]]
@@ -671,6 +756,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "password-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
+dependencies = [
+ "phc",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -683,6 +777,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
+]
+
+[[package]]
+name = "phc"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
+dependencies = [
+ "base64ct",
+ "ctutils",
 ]
 
 [[package]]
@@ -776,8 +880,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-9p"
+version = "0.1.0"
+
+[[package]]
 name = "r9-cmdlib"
 version = "0.1.0"
+dependencies = [
+ "init",
+]
 
 [[package]]
 name = "r9-desktop-config"
@@ -805,6 +916,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-identity-store"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "r9-rbac",
+]
+
+[[package]]
+name = "r9-identity-transport"
+version = "0.1.0"
+
+[[package]]
 name = "r9-nixcfg"
 version = "0.1.0"
 dependencies = [
@@ -823,8 +946,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-rbac"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+]
+
+[[package]]
+name = "r9-rebuild"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "fossil",
+ "init",
+ "r9-desktop-config",
+ "r9-nixcfg",
+ "r9-pkgstore",
+ "venti",
+ "zeroize",
+]
+
+[[package]]
 name = "r9-venus"
 version = "0.1.0"
+
+[[package]]
+name = "r9term-proto"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-9p",
+ "zeroize",
+]
 
 [[package]]
 name = "rand_core"
@@ -1105,6 +1260,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "structured-zstd"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5541de742174ab5d5309a27acc720e231c4194ebb4a83e3671aaeb8736caad06"
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1174,6 +1335,15 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "venti"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "structured-zstd",
+]
 
 [[package]]
 name = "version_check"

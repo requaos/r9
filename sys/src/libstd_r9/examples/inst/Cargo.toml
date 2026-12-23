@@ -19,6 +19,7 @@ gui = []
 [dependencies]
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
 r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
+meshsetup = { path = "../meshsetup" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
 r9-draw = { path = "../../../lib/r9-draw" }
 crypto = { path = "../../../../../crypto" }
@@ -33,6 +34,9 @@ rustls-pemfile = { version = "2", default-features = false, features = ["std"] }
 # libstd_r9 backend, so reuse nettools' pure-Rust entropy shim.
 [patch.crates-io]
 getrandom = { path = "../nettools/vendor/getrandom" }
+
+[dev-dependencies]
+r9-rebuild = { path = "../r9-rebuild" }
 
 [profile.dev]
 panic = "abort"

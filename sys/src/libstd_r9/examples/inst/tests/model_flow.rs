@@ -467,7 +467,8 @@ fn factory_reset_argv_is_distinct_and_requires_explicit_confirmation() {
     assert!(argv.iter().all(|element| element.len() <= inst::wizard::MAX_SAFE_ARGV_LEN));
     assert!(argv.contains(&"--confirm-reset".to_owned()));
     assert!(!argv.contains(&"--yes".to_owned()));
-    assert!(argv.windows(2).any(|pair| pair == ["--stage", core.stage_dir.to_str().unwrap()]));
+    assert!(argv.windows(2).any(|pair| pair == ["--stage-dir", core.stage_dir.to_str().unwrap()]));
+    assert!(argv.windows(2).any(|pair| pair == ["--disk", "/dev/nvme0n1"]));
 
     // gen-0000 re-entry requires the typed phrase in addition to checkbox.
     let mut reentry = WizardCore::new_reentry(inventory(), "/tmp/r9i-reentry");
