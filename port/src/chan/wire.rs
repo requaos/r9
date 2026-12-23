@@ -221,6 +221,18 @@ pub const RRECLAIM: u8 = 137;
 pub const TREKEY: u8 = 138;
 /// P3 `Rrekey`: the in-band re-key answer.
 pub const RREKEY: u8 = 139;
+/// Locked P3 RAS callback request opcode.
+pub const TFAULT_EVENT: u8 = 140;
+/// Locked P3 RAS callback acknowledgement opcode.
+pub const RFAULT_ACK: u8 = 141;
+/// Locked P1 standalone BulkPage transport acknowledgement request.
+pub const TACK: u8 = 142;
+/// Locked P1 standalone BulkPage transport acknowledgement reply.
+pub const RACK: u8 = 143;
+/// Locked P5A durable-sync request opcode.
+pub const TSYNC: u8 = 144;
+/// Locked P5A durable-sync reply opcode.
+pub const RSYNC: u8 = 145;
 
 /// The canonical name of a registry opcode, or `None` when the value is not
 /// in the dialect's registry (WIRE-06, D-28).

@@ -120,5 +120,11 @@ pub const EXT_OBINARY: u16 = 1 << 4;
 pub const EXT_STATELESS_CAP: u16 = 1 << 5;
 /// Mandatory explicit chunk lengths for opted-in bulk streams.
 pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// Locked mandatory lease-fence record bit (P5A; not recognized until P5A).
+pub const EXT_LEASE_FENCE: u16 = 1 << 7;
+/// Locked advisory BulkPage SACK/NACK record bit (P1).
+pub const EXT_SACK_NACK: u16 = 1 << 8;
+/// Locked advisory page-manifest record bit (P4A).
+pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
 /// Every mandatory `ExtMask` bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x007F;

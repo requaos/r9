@@ -69,6 +69,42 @@ pub const LEN_OBINARY: usize = 0;
 /// `EXT_STATELESS_CAP`'s fixed value length (DIST-13, RFC §5.2).
 pub const LEN_STATELESS_CAP: usize = 36;
 
+/// The locked `EXT_SACK_NACK` (bit 8) 24-byte value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SackNack {
+    /// Highest contiguous acknowledged BulkPage sequence, or `u64::MAX`.
+    pub cum_ack_seq: u64,
+    /// 64-bit selective acknowledgement bitmap relative to `ack_floor`.
+    pub sack_bitmap: u64,
+    /// Asserted missing sequence, or `u64::MAX` when no NACK is asserted.
+    pub nack_seq: u64,
+}
+
+/// `EXT_SACK_NACK` value length in bytes.
+pub const LEN_SACK_NACK: usize = 24;
+/// Padded `EXT_SACK_NACK` TLV record length (header plus 24-byte value).
+pub const RECORD_SACK_NACK: usize = record_len(LEN_SACK_NACK);
+
+impl SackNack {
+    /// Encode the exact 24-byte little-endian value.
+    pub fn to_bytes(self) -> [u8; LEN_SACK_NACK] {
+        let mut out = [0u8; LEN_SACK_NACK];
+        out[0..8].copy_from_slice(&self.cum_ack_seq.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sack_bitmap.to_le_bytes());
+        out[16..24].copy_from_slice(&self.nack_seq.to_le_bytes());
+        out
+    }
+
+    /// Decode the exact 24-byte little-endian value.
+    pub fn from_bytes(bytes: &[u8; LEN_SACK_NACK]) -> SackNack {
+        SackNack {
+            cum_ack_seq: u64::from_le_bytes(bytes[0..8].try_into().expect("8")),
+            sack_bitmap: u64::from_le_bytes(bytes[8..16].try_into().expect("8")),
+            nack_seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+        }
+    }
+}
+
 /// The `EXT_QID_VOLATILITY` value: the volatility class, the lease generation
 /// and the granted mode (D-27).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
