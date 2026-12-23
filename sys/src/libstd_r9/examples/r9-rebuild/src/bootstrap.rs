@@ -1330,6 +1330,13 @@ pub fn install_genesis_requested(spec: &NodeSpec, root: &Path, join_sas: Option<
     if root != Path::new("/") {
         return false;
     }
+    // A ram-ephemeral node has no NVRAM vault to seal into.  The installer's
+    // staged mesh identity already lives under /adm/mesh and is projected into
+    // factotum by meshsetup-activate; running genesis here would try to open
+    // the literal path "ram-ephemeral" and fail the install.
+    if spec.nvram_partition == "ram-ephemeral" {
+        return false;
+    }
     if spec.authority.enable {
         return true;
     }

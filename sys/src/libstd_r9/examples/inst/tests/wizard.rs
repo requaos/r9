@@ -240,3 +240,27 @@ fn sas_pairing_codes_are_short_stable_and_phonetic() {
     assert!(sas.word_code.split('-').all(|word| SAS_WORDS.contains(&word)));
     assert_eq!(sas, compute_sas_fingerprint("acme.r9", &[1u8; 32], &[2u8; 32], &[3u8; 32]));
 }
+
+#[test]
+fn same_card_boot_reuses_the_card_fossil_root_without_a_disk_plan() {
+    let mut core = core("same-card");
+    core.same_card_root_device = Some("#S/sdF0/fossil".to_owned());
+    core.ephemeral_diskless = true;
+    core.regenerate_or_patch_nix();
+    assert!(core.last_validation.is_ok(), "{:?}", core.last_validation);
+    assert!(
+        core.config_nix_buf.contains("boot.root.method = \"fossil\""),
+        "{}",
+        core.config_nix_buf
+    );
+    assert!(
+        core.config_nix_buf.contains("boot.root.device = \"#S/sdF0/fossil\""),
+        "{}",
+        core.config_nix_buf
+    );
+    assert!(core.hardware_nix_buf.contains("boot.nvram.partition = \"ram-ephemeral\""));
+    assert!(core.planned_partitions().is_empty());
+    core.confirm_destructive_reset(true, "ERASE").unwrap();
+    let argv = core.factory_reset_argv_for_target("/bin/r9-rebuild", "/", None).unwrap();
+    assert!(!argv.contains(&"--disk".to_owned()), "{argv:?}");
+}

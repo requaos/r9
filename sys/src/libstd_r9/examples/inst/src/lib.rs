@@ -494,7 +494,23 @@ fn hex_32(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn run_factory_reset_apply(
+/// Refuse to repartition the card the installer booted from.  The boot
+/// device is a partition name (`#S/sdF0/fossil`); the unit is its second
+/// component (`sdF0`).  Any target path naming that unit is the boot card.
+fn same_card_boot_conflict(boot: Option<&str>, disk: Option<&str>) -> Option<String> {
+    let boot = boot?;
+    let disk = disk?;
+    let unit = boot.strip_prefix("#S/").and_then(|rest| rest.split('/').next())?;
+    if !unit.is_empty() && disk.contains(unit) {
+        Some(format!(
+            "same-card install: refusing to repartition boot media {disk} (root is {boot}); MBR/FAT and gen-0000 are preserved in place"
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn run_factory_reset_apply(
     core: &mut WizardCore,
     options: &InstOptions,
     lines: &mut Vec<String>,
@@ -520,13 +536,24 @@ fn run_factory_reset_apply(
             }
             lines.push(format!("warning: network configuration: {error}"));
         }
-        let connectivity = core.check_connectivity(&mut network)?;
-        lines.push(format!("network connectivity: {}", connectivity.summary()));
-        if remote_url.is_some() && !connectivity.package_source_reachable {
-            return Err(
-                "remote package source is unreachable; refusing to erase before packages are verified"
-                    .to_owned(),
-            );
+        let connectivity = match core.check_connectivity(&mut network) {
+            Ok(connectivity) => Some(connectivity),
+            Err(error) if remote_url.is_some() => {
+                return Err(format!("network connectivity check failed: {error}"));
+            }
+            Err(error) => {
+                lines.push(format!("warning: network connectivity: {error}"));
+                None
+            }
+        };
+        if let Some(connectivity) = connectivity {
+            lines.push(format!("network connectivity: {}", connectivity.summary()));
+            if remote_url.is_some() && !connectivity.package_source_reachable {
+                return Err(
+                    "remote package source is unreachable; refusing to erase before packages are verified"
+                        .to_owned(),
+                );
+            }
         }
     }
     let pubkey = options
@@ -583,6 +610,12 @@ fn run_factory_reset_apply(
         .disk_device
         .clone()
         .or_else(|| core.active_disk().map(|disk| disk.dev_dir.clone()));
+    if let Some(error) = same_card_boot_conflict(
+        core.same_card_root_device.as_deref(),
+        disk.as_deref(),
+    ) {
+        return Err(error);
+    }
     let argv = core.factory_reset_argv_for_target(options.rebuild_bin(), &options.root, disk.as_deref())?;
     lines.push(format!("invoking {} factory-reset", options.rebuild_bin()));
     let status = Command::new(&argv[0])
@@ -623,9 +656,28 @@ pub fn run_with(
         }
     } else if options.gui {
         if gui::display_available() {
-            match gui::run_gui(&mut core)? {
+            let mut applied_lines = Vec::new();
+            let mut gui_applied = false;
+            let outcome = gui::run_gui_with_apply(&mut core, |core| {
+                if options.dry_run {
+                    return Ok(());
+                }
+                let mut local = Vec::new();
+                run_factory_reset_apply(core, options, &mut local)?;
+                applied_lines = local;
+                Ok(())
+            })?;
+            match outcome {
                 gui::GuiOutcome::Quit => return Ok(vec!["aborted: installer quit".to_owned()]),
-                gui::GuiOutcome::Committed => {}
+                gui::GuiOutcome::Committed => {
+                    if !options.dry_run {
+                        gui_applied = true;
+                        lines.extend(applied_lines);
+                    }
+                }
+            }
+            if gui_applied {
+                return Ok(lines);
             }
         } else {
             lines.push(gui::GUI_UNAVAILABLE.to_owned());
@@ -700,6 +752,27 @@ pub fn run(raw: &[String]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_card_boot_refuses_to_repartition_the_boot_card() {
+        assert!(same_card_boot_conflict(
+            Some("#S/sdF0/fossil"),
+            Some("/dev/sdF0"),
+        )
+        .is_some());
+        assert!(same_card_boot_conflict(
+            Some("#S/sdF0/fossil"),
+            Some("/dev/sdF0/data"),
+        )
+        .is_some());
+        assert!(same_card_boot_conflict(
+            Some("#S/sdF0/fossil"),
+            Some("/dev/sdC0"),
+        )
+        .is_none());
+        assert!(same_card_boot_conflict(Some("#S/sdF0/fossil"), None).is_none());
+        assert!(same_card_boot_conflict(None, Some("/dev/sdF0")).is_none());
+    }
 
     #[test]
     fn defaults_target_the_documented_stage_dir() {

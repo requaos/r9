@@ -18,8 +18,8 @@ use r9_gpui::scene::{MonochromeSprite, Scene, ScenePrimitive};
 
 pub const GLYPH_W: i32 = 5;
 pub const GLYPH_H: i32 = 7;
-pub const CELL_W: i32 = 6;
-pub const CELL_H: i32 = 10;
+pub const CELL_W: i32 = 8;
+pub const CELL_H: i32 = 14;
 
 pub use crate::secret::SecretString;
 
@@ -146,16 +146,36 @@ impl TextPainter {
         self.atlas.borrow().pending_len()
     }
 
+    /// Advance width of one glyph cell at `scale`.  The cell is sized for
+    /// the configured TTF face (`UiFont::px_for_scale`) rather than the old
+    /// 6x10 bitmap grid, so Hack's glyphs are not clipped or squeezed.
+    pub fn cell_width(scale: i32) -> i32 {
+        match scale.max(1) {
+            1 => CELL_W,
+            2 => 11,
+            s => CELL_W + (s - 1) * 3,
+        }
+    }
+
+    /// Line height of one text row at `scale`.
+    pub fn cell_height(scale: i32) -> i32 {
+        match scale.max(1) {
+            1 => CELL_H,
+            2 => 19,
+            s => CELL_H + (s - 1) * 5,
+        }
+    }
+
     pub fn text_width(text: &str, scale: i32) -> i32 {
-        text.chars().count() as i32 * CELL_W * scale.max(1)
+        text.chars().count() as i32 * Self::cell_width(scale)
     }
 
     pub fn line_height(scale: i32) -> i32 {
-        CELL_H * scale.max(1)
+        Self::cell_height(scale)
     }
 
     pub fn truncate_to_width(text: &str, max_width: i32, scale: i32) -> String {
-        let cell = CELL_W * scale.max(1);
+        let cell = Self::cell_width(scale);
         let max_chars = (max_width / cell).max(0) as usize;
         if text.chars().count() <= max_chars {
             return text.to_owned();
@@ -180,8 +200,8 @@ impl TextPainter {
         scale: i32,
     ) -> i32 {
         let scale = scale.max(1);
-        let cell_w = CELL_W * scale;
-        let cell_h = CELL_H * scale;
+        let cell_w = Self::cell_width(scale);
+        let cell_h = Self::cell_height(scale);
         let mut visible = String::new();
         let mut cx = x;
         for ch in text.chars() {
@@ -280,7 +300,7 @@ impl TextPainter {
     ) {
         let scale = scale.max(1);
         let line_h = Self::line_height(scale) + 2;
-        let max_chars = ((rect.dx() - pad_x * 2) / (CELL_W * scale)).max(1) as usize;
+        let max_chars = ((rect.dx() - pad_x * 2) / Self::cell_width(scale)).max(1) as usize;
         let mut y = rect.min.y;
         for line in wrap_text(text, max_chars) {
             if y + line_h > rect.max.y {
@@ -300,10 +320,10 @@ impl TextPainter {
         }
         let key = GlyphKey::new(self.font_id, ch as u32, scale as u16, AtlasKind::Monochrome);
         if self.font.has_ttf() {
-            let w = (CELL_W * scale) as u32;
-            let h = (CELL_H * scale) as u32;
+            let w = Self::cell_width(scale) as u32;
+            let h = Self::cell_height(scale) as u32;
             let mut coverage = vec![0u8; (w * h) as usize];
-            let px = 9.0 * scale as f32;
+            let px = self.font.px_for_scale(scale);
             let mut buf = [0u8; 4];
             let text = ch.encode_utf8(&mut buf);
             let rendered = self.font.draw_alpha(0, 0, px, text, |x, y, a| {

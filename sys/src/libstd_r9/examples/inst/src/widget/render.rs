@@ -225,7 +225,7 @@ impl<'a> Widgets<'a> {
         error: Option<&str>,
         cursor: Option<usize>,
     ) {
-        let label_w = (label.chars().count() as i32 * CELL_W + 10).min(rect.dx() / 3).max(60);
+        let label_w = (label.chars().count() as i32 * CELL_W + 16).min(rect.dx() / 2).max(60);
         let label_rect =
             Rectangle::from_coords(rect.min.x, rect.min.y, rect.min.x + label_w, rect.max.y);
         self.label_in_rect(label_rect, label, self.theme.muted, 1, 6);

@@ -238,6 +238,10 @@ fn install_genesis_runs_for_authority_and_only_configured_joins_on_live_root() {
         Path::new("/tmp/r9-rebuild-authority-root"),
         None
     ));
+    // A ram-ephemeral node has no vault to seal into; its staged mesh
+    // identity is projected by meshsetup-activate instead.
+    let ephemeral = evaluate(&config_1b("ram-ephemeral"));
+    assert!(!install_genesis_requested(&ephemeral.spec, Path::new("/"), None));
 }
 
 #[test]

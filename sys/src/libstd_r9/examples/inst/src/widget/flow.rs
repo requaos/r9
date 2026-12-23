@@ -453,6 +453,7 @@ pub enum ApplyPhase {
     Idle,
     Validating,
     Staging,
+    Applying,
     Ready,
     Failed(String),
 }
@@ -2307,43 +2308,6 @@ impl FlowState {
                 review.enabled_contributors.join(", ")
             }
         ));
-        out.push(format!(
-            "packages: {} effective ({} explicit, {} inherited); sources: {} ({} explicit)",
-            review.effective_packages.len(),
-            review.explicit_packages.len(),
-            review.inherited_packages.len(),
-            review.effective_source_trees.len(),
-            review.explicit_source_trees.len()
-        ));
-        out.push(format!(
-            "explicit packages: {}",
-            if review.explicit_packages.is_empty() {
-                "(none)".to_owned()
-            } else {
-                review.explicit_packages.join(", ")
-            }
-        ));
-        out.push(format!(
-            "inherited packages: {}",
-            if review.inherited_packages.is_empty() {
-                "(none)".to_owned()
-            } else {
-                review.inherited_packages.join(", ")
-            }
-        ));
-        out.push(format!(
-            "explicit source trees: {}; inherited source trees: {}",
-            if review.explicit_source_trees.is_empty() {
-                "(none)".to_owned()
-            } else {
-                review.explicit_source_trees.join(", ")
-            },
-            if review.inherited_source_trees.is_empty() {
-                "(none)".to_owned()
-            } else {
-                review.inherited_source_trees.join(", ")
-            }
-        ));
         let apps: Vec<String> = self
             .selected_autostart_apps()
             .into_iter()
@@ -2385,6 +2349,43 @@ impl FlowState {
             storage.default_boot_generation
         ));
         out.push(format!("secrets absent from Nix: {}", review.secrets_absent_from_nix));
+        out.push(format!(
+            "packages: {} effective ({} explicit, {} inherited); sources: {} ({} explicit)",
+            review.effective_packages.len(),
+            review.explicit_packages.len(),
+            review.inherited_packages.len(),
+            review.effective_source_trees.len(),
+            review.explicit_source_trees.len()
+        ));
+        out.push(format!(
+            "explicit packages: {}",
+            if review.explicit_packages.is_empty() {
+                "(none)".to_owned()
+            } else {
+                review.explicit_packages.join(", ")
+            }
+        ));
+        out.push(format!(
+            "inherited packages: {}",
+            if review.inherited_packages.is_empty() {
+                "(none)".to_owned()
+            } else {
+                review.inherited_packages.join(", ")
+            }
+        ));
+        out.push(format!(
+            "explicit source trees: {}; inherited source trees: {}",
+            if review.explicit_source_trees.is_empty() {
+                "(none)".to_owned()
+            } else {
+                review.explicit_source_trees.join(", ")
+            },
+            if review.inherited_source_trees.is_empty() {
+                "(none)".to_owned()
+            } else {
+                review.inherited_source_trees.join(", ")
+            }
+        ));
         for warning in core.role_warnings() {
             out.push(format!("warning: {warning}"));
         }

@@ -793,6 +793,16 @@ fn gui_destructive_confirmation_syncs_core_and_staging_requires_explicit_authori
 }
 
 #[test]
+fn gui_paints_the_applying_phase_while_apply_runs() {
+    let mut core = new_core("applying");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Commit);
+    view.set_apply_phase(inst::widget::flow::ApplyPhase::Applying);
+    view.build_scene();
+    assert!(view.painted_text().contains("apply phase: applying"), "{}", view.painted_text());
+}
+
+#[test]
 fn gui_quit_and_browsing_preserve_core_and_never_stage_before_apply() {
     let mut core = new_core("preserve");
     let config_before = core.config_nix_buf.clone();

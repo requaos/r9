@@ -1449,6 +1449,7 @@ fn render<C: ConsoleIo>(
                 ApplyPhase::Idle => out.push_str(" apply phase: idle\n\n"),
                 ApplyPhase::Validating => out.push_str(" apply phase: validating\n\n"),
                 ApplyPhase::Staging => out.push_str(" apply phase: staging\n\n"),
+                ApplyPhase::Applying => out.push_str(" apply phase: applying\n\n"),
                 ApplyPhase::Ready => out.push_str(" apply phase: staged/ready\n\n"),
                 ApplyPhase::Failed(error) => {
                     out.push_str(&format!(" apply phase: FAILED — {error}\n\n"))

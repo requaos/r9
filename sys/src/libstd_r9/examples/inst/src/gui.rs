@@ -485,6 +485,10 @@ impl<'a> InstGui<'a> {
         self.apply_phase = phase;
     }
 
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = Some(status.into());
+    }
+
     /// Report a staging/apply error so the confirmation page paints it.
     pub fn report_apply_error(&mut self, message: impl Into<String>) {
         let message = message.into();
@@ -2693,6 +2697,10 @@ impl<'a> InstGui<'a> {
                     ApplyPhase::Idle => "apply phase: idle".to_owned(),
                     ApplyPhase::Validating => "apply phase: validating".to_owned(),
                     ApplyPhase::Staging => "apply phase: staging".to_owned(),
+                    ApplyPhase::Applying => {
+                        "apply phase: applying — writing packages and root; do not power off"
+                            .to_owned()
+                    }
                     ApplyPhase::Ready => "apply phase: staged/ready".to_owned(),
                     ApplyPhase::Failed(error) => format!("apply phase: FAILED — {error}"),
                 };
@@ -3214,25 +3222,63 @@ enum GuiInput {
     Closed,
 }
 
-fn gui_action(view: &mut InstGui<'_>, action: GuiAction) -> Result<Option<GuiOutcome>, String> {
+fn gui_action(_view: &mut InstGui<'_>, action: GuiAction) -> Result<Option<GuiOutcome>, String> {
     match action {
-        GuiAction::Commit => {
-            // Stage before leaving the wizard so a staging error is
-            // painted on the confirmation page instead of vanishing.
-            if let Err(error) = view.stage_validated_config() {
-                view.report_apply_error(error);
-                Ok(None)
-            } else {
-                Ok(Some(GuiOutcome::Committed))
-            }
-        }
         GuiAction::Quit => Ok(Some(GuiOutcome::Quit)),
-        GuiAction::Changed | GuiAction::None => Ok(None),
+        GuiAction::Commit | GuiAction::Changed | GuiAction::None => Ok(None),
+    }
+}
+
+/// Stage the confirmed configuration, paint an applying status, run the
+/// destructive apply callback while the window stays open, and paint any
+/// error back onto the confirmation page.  Returns `true` when the apply
+/// completed and the wizard may close.
+fn commit_and_apply<F>(
+    view: &mut InstGui<'_>,
+    window: &std::rc::Rc<r9_gpui::R9Window>,
+    apply: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut WizardCore) -> Result<(), String>,
+{
+    // Stage before applying so a validation/staging error is painted on the
+    // confirmation page instead of vanishing with the window.
+    if let Err(error) = view.stage_validated_config() {
+        view.report_apply_error(error);
+        return Ok(false);
+    }
+    view.set_apply_phase(ApplyPhase::Applying);
+    view.set_status("applying factory reset — writing packages and root; do not power off");
+    window.draw(&view.build_scene()).map_err(|err| err.to_string())?;
+    window.request_present();
+    match apply(view.core_mut()) {
+        Ok(()) => {
+            view.set_apply_phase(ApplyPhase::Ready);
+            view.set_status("factory reset applied; rebooting into the new generation");
+            let _ = window.draw(&view.build_scene());
+            window.request_present();
+            Ok(true)
+        }
+        Err(error) => {
+            view.report_apply_error(format!("apply failed: {error}"));
+            let _ = window.draw(&view.build_scene());
+            window.request_present();
+            Ok(false)
+        }
     }
 }
 
 /// Run the graphical wizard, or report that the display is absent.
 pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
+    run_gui_with_apply(core, |_| Ok(()))
+}
+
+/// [`run_gui`] with the destructive apply performed while the window is
+/// still open, so progress and failures are visible in the GUI.
+pub fn run_gui_with_apply<F>(core: &mut WizardCore, mut apply: F) -> Result<GuiOutcome, String>
+where
+    F: FnMut(&mut WizardCore) -> Result<(), String>,
+{
     if !display_available() {
         return Err(GUI_UNAVAILABLE.to_owned());
     }
@@ -3301,6 +3347,12 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
                     if let Some(outcome) = gui_action(&mut view, action)? {
                         return Ok(outcome);
                     }
+                    if action == GuiAction::Commit {
+                        if commit_and_apply(&mut view, &window, &mut apply)? {
+                            return Ok(GuiOutcome::Committed);
+                        }
+                        dirty = true;
+                    }
                 }
             }
             GuiInput::Mouse(packet) => {
@@ -3320,6 +3372,12 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
                     }
                     if let Some(outcome) = gui_action(&mut view, action)? {
                         return Ok(outcome);
+                    }
+                    if action == GuiAction::Commit {
+                        if commit_and_apply(&mut view, &window, &mut apply)? {
+                            return Ok(GuiOutcome::Committed);
+                        }
+                        dirty = true;
                     }
                 }
             }

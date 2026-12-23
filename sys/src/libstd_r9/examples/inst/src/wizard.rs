@@ -401,6 +401,28 @@ pub fn probe_system_hardware() -> HardwareInventory {
     inventory
 }
 
+/// The Fossil root named by the kernel bootargs, e.g.
+/// `bootargs=fossil!#S/sdF0/fossil` -> `Some("#S/sdF0/fossil")`.  The
+/// gen-0000 installer session runs on the card's own Fossil root; a
+/// same-card deploy must preserve that card's MBR/FAT/gen-0000 ranges and
+/// reuse the existing root rather than planning a fresh disk layout.
+fn boot_root_device_from_bootargs(text: &str) -> Option<String> {
+    let text = text.trim();
+    let rest = text.strip_prefix("fossil!")?;
+    let device = rest.split('!').next().unwrap_or(rest).trim();
+    (!device.is_empty()).then(|| device.to_owned())
+}
+
+fn probe_boot_root_device() -> Option<String> {
+    for path in ["#e/bootargs", "/env/bootargs"] {
+        let Ok(text) = fs::read_to_string(path) else { continue };
+        if let Some(device) = boot_root_device_from_bootargs(&text) {
+            return Some(device);
+        }
+    }
+    None
+}
+
 /// Probe `/net/etherN` for live interfaces.  The gen-0000 installer namespace
 /// binds no #l/#I devices, so bind them first; the Wi-Fi interface is named
 /// ether1 and identified by its `media` file, not by a `wl` name.
@@ -611,6 +633,11 @@ pub struct WizardCore {
     pub selected_disk_idx: Option<usize>,
     pub ephemeral_diskless: bool,
     pub fossil_root_device: Option<String>,
+    /// Fossil root device named by the kernel bootargs (`bootargs=fossil!...`),
+    /// when the installer is running from the card's own persistent root.
+    /// Same-card deploy keeps the MBR/FAT/gen-0000 extents in place and
+    /// reuses the card root instead of repartitioning the boot media.
+    pub same_card_root_device: Option<String>,
     pub hardware_nix_buf: String,
     pub config_nix_buf: String,
     pub user_customized_nix: bool,
@@ -657,6 +684,7 @@ impl WizardCore {
             .iter()
             .map(|nic| (nic.name.clone(), nic.mac.clone(), nic.link_up, nic.wireless))
             .collect();
+        let same_card_root_device = probe_boot_root_device();
         let mut core = Self {
             step: WizardStep::Welcome,
             hw,
@@ -674,6 +702,7 @@ impl WizardCore {
             selected_disk_idx: selected,
             ephemeral_diskless: selected.is_none(),
             fossil_root_device: None,
+            same_card_root_device,
             hardware_nix_buf: String::new(),
             config_nix_buf: String::new(),
             user_customized_nix: false,
@@ -2237,6 +2266,8 @@ impl WizardCore {
         let dev_base = self.active_disk().map(|disk| disk.dev_dir.as_str()).unwrap_or("/dev/sdC0");
         let join = self.topology == TopologyChoice::JoinExistingDomain;
         let whole_disk_fossil = self.fossil_root_device.is_some();
+        let same_card = self.same_card_root_device.clone();
+        let same_card_root = same_card.is_some();
         let diskless = self.ephemeral_diskless;
         let enabled = |id: &str| self.enabled_contributors.contains(id);
         let venti = enabled("venti") && !diskless;
@@ -2420,8 +2451,12 @@ impl WizardCore {
                 },
             },
             boot_root: BootRootSpec {
-                method: if fossil || whole_disk_fossil { "fossil".to_owned() } else { "paqfs".to_owned() },
-                device: self.fossil_root_device.clone(),
+                method: if fossil || whole_disk_fossil || same_card_root {
+                    "fossil".to_owned()
+                } else {
+                    "paqfs".to_owned()
+                },
+                device: self.fossil_root_device.clone().or(same_card),
                 index_device: None,
                 budget_mib: 64,
             },
@@ -3647,6 +3682,23 @@ fn desktop_leaves(desktop: &DesktopRole) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootargs_fossil_root_parses_the_device_and_rejects_other_roots() {
+        assert_eq!(
+            boot_root_device_from_bootargs("fossil"),
+            None
+        );
+        assert_eq!(
+            boot_root_device_from_bootargs("fossil!#S/sdF0/fossil"),
+            Some("#S/sdF0/fossil".to_owned())
+        );
+        assert_eq!(
+            boot_root_device_from_bootargs("fossil!#S/sdF0/fossil!#S/sdF0/index"),
+            Some("#S/sdF0/fossil".to_owned())
+        );
+        assert_eq!(boot_root_device_from_bootargs("paqfs"), None);
+    }
 
     #[test]
     fn sas_is_deterministic_and_shaped_as_8_hex_and_4_words() {
