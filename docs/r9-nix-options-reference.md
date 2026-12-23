@@ -2,12 +2,12 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **444** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **450** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
 | `system` | 9 |
-| `hardware` | 37 |
+| `hardware` | 43 |
 | `boot` | 24 |
 | `environment` | 4 |
 | `networking` | 8 |
@@ -32,7 +32,7 @@ Total leaf options: **444** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `system.rootfsScore` | null or str | null | — | Manifest rootfs=, r9.rootfs menu key and rootfs.vac artifact. |
 | `system.stateVersion` | str | required | — | Pinned in canonical spec and generation digest. |
 
-## hardware (37)
+## hardware (43)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -44,9 +44,14 @@ Total leaf options: **444** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `hardware.drivers.bus.dwcPcie.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.bus.usbHid.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.bus.xhci.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.lt8711uxd.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.rockchipDp.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.rockchipHdmi.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.display.simplefb.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.display.v3d.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.display.vc4.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.display.vop2.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.gpu.mali.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.irq.gicv3Its.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.irq.plic.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.media.bcm2711Hevc.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
@@ -59,6 +64,7 @@ Total leaf options: **444** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `hardware.drivers.network.phyBcm54213.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.network.phyYt8531.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.network.yt6801.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
+| `hardware.drivers.npu.rknn.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.serial.uart16550.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.soc.bcm2711Aux.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
 | `hardware.drivers.soc.k1.enable` | bool | false | [E_HW_DRIVER_ARCH], [E_HW_DRIVER_DEP] | Projected into canonical spec and generation digest. |
