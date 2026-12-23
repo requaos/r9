@@ -77,7 +77,9 @@ carries the full procedure/evidence columns.
   Evidence: per-NIC DHCPv4, IPv6 SLAAC/RA, wired+wireless coexistence, route
   precedence, distinct connectivity stages, signed `R9PKG01` verification,
   bad signature/trust/architecture/BLAKE3/source-tree, unreachable source,
-  insufficient space, `.part` resume and manifest verification.
+  insufficient space, `.part` resume and manifest verification. The gen-0000
+  image stages `nettools` as `ipconfig`/`ip/ipconfig`, and the live backend
+  lazily binds `#l`/`#I` to `/net` before configuring interfaces.
 - **A35** — GUI/TUI/catalog/layout host coverage:
   `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test widget --test gui --test tui --test layout_editor`.
   Evidence: shared catalog/reverse index/provenance/cascade warnings, masked
