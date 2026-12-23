@@ -389,6 +389,7 @@ pub struct Server<H: Handler> {
     extended: bool,
     epoch: u16,
     supported_features: u32,
+    negotiated_features: u32,
     streams: BTreeMap<u32, StreamRuntime>,
     lease_gens: BTreeMap<u64, u64>,
     callbacks: VecDeque<Msg>,
@@ -410,6 +411,7 @@ impl<H: Handler> Server<H> {
             extended: false,
             epoch: 0,
             supported_features: 0,
+            negotiated_features: 0,
             streams: BTreeMap::new(),
             lease_gens: BTreeMap::new(),
             callbacks: VecDeque::new(),
@@ -446,6 +448,11 @@ impl<H: Handler> Server<H> {
         self.supported_features = supported;
     }
 
+    /// The feature bits negotiated on this session; zero until negotiated.
+    pub fn negotiated_features(&self) -> u32 {
+        self.negotiated_features
+    }
+
     fn negotiate_version(
         &mut self,
         tag: u16,
@@ -466,13 +473,17 @@ impl<H: Handler> Server<H> {
             self.msize = 0;
             (b"unknown".to_vec(), 0)
         };
+        let negotiated = feature_mask
+            .map(|client_mask| negotiate_features(client_mask, self.supported_features))
+            .unwrap_or(0);
+        self.negotiated_features = negotiated;
         match feature_mask {
-            Some(client_mask) => Msg::RversionFeature {
+            Some(_) => Msg::RversionFeature {
                 tag,
                 msize: reply_msize,
                 version: reply_version,
                 epoch: self.epoch,
-                feature_mask: negotiate_features(client_mask, self.supported_features),
+                feature_mask: negotiated,
             },
             None => Msg::Rversion { tag, msize: reply_msize, version: reply_version },
         }
@@ -492,6 +503,18 @@ impl<H: Handler> Server<H> {
         if !message.kind().is_request() {
             return (
                 Msg::Rerror { tag: message.tag(), ename: b"a reply is not a request".to_vec() },
+                Exts::default(),
+            );
+        }
+        if let Err(reason) = message.validate_tag(self.negotiated_features) {
+            return (
+                Msg::Rerror { tag: message.tag(), ename: reason.as_bytes().to_vec() },
+                Exts::default(),
+            );
+        }
+        if matches!(message, Msg::Tack { .. } | Msg::Rack { .. }) {
+            return (
+                Msg::Rerror { tag: message.tag(), ename: b"bad fcall type".to_vec() },
                 Exts::default(),
             );
         }
@@ -567,7 +590,11 @@ impl<H: Handler> Server<H> {
         if !self.extended
             && matches!(
                 message,
-                Msg::Tcompound { .. } | Msg::Tstream { .. } | Msg::TleaseRevoke { .. }
+                Msg::Tcompound { .. }
+                    | Msg::Tstream { .. }
+                    | Msg::TleaseRevoke { .. }
+                    | Msg::Tack { .. }
+                    | Msg::Rack { .. }
             )
         {
             return refusal("bad fcall type");
@@ -921,7 +948,10 @@ impl<H: Handler> Server<H> {
                 }
                 return (reply, exts);
             }
-            Msg::TleaseRevoke { .. } | Msg::RleaseAck { .. } => return refusal("bad fcall type"),
+            Msg::TleaseRevoke { .. }
+            | Msg::RleaseAck { .. }
+            | Msg::Tack { .. }
+            | Msg::Rack { .. } => return refusal("bad fcall type"),
             _ => unreachable!("a reply is not a request"),
         };
         if !matches!(reply, Msg::Rerror { .. })
@@ -1215,108 +1245,158 @@ impl<H: Handler> Server<H> {
     }
 }
 
-/// `srv()`: answer the conversation on `conn` until end of file.
-pub fn serve<S, H>(conn: &mut S, handler: &mut H) -> io::Result<()>
-where
-    S: Read + Write,
-    H: Handler,
-{
-    let mut server: Server<H> = Server::new();
-    let mut extended = false;
-    let outcome = 'serve: loop {
-        let bytes = match read_message(conn, server.msize()) {
-            Err(e) => break Err(e),
-            Ok(None) => break Ok(()),
-            Ok(Some(bytes)) => bytes,
-        };
-        let (message, request_exts) = if extended {
-            let Some((message, frame)) = decode_ext_msg(&bytes) else {
-                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+impl<H: Handler> Server<H> {
+    /// `srv()`: answer the conversation on `conn` until end of file.
+    pub fn serve<S>(&mut self, conn: &mut S, handler: &mut H) -> io::Result<()>
+    where
+        S: Read + Write,
+    {
+        let mut extended = false;
+        let outcome = 'serve: loop {
+            let bytes = match read_message(conn, self.msize()) {
+                Err(e) => break Err(e),
+                Ok(None) => break Ok(()),
+                Ok(Some(bytes)) => bytes,
             };
-            if frame.flags & HAS_PAYLOAD == 0 && !frame.body.is_empty() {
-                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
+            let (message, frame) = if extended {
+                let Some((message, frame)) = decode_ext_msg(&bytes) else {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a message that is not one",
+                    ));
+                };
+                if frame.flags & HAS_PAYLOAD == 0 && !frame.body.is_empty() {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a message that is not one",
+                    ));
+                }
+                (message, Some(frame))
+            } else {
+                let Some((message, _)) = Msg::decode(&bytes) else {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a message that is not one",
+                    ));
+                };
+                (message, None)
+            };
+            if let Err(reason) = message.validate_tag(self.negotiated_features()) {
+                break Err(io::Error::new(io::ErrorKind::InvalidData, reason));
             }
-            (message, frame.exts)
-        } else {
-            let Some((message, _)) = Msg::decode(&bytes) else {
-                break Err(io::Error::new(io::ErrorKind::InvalidData, "a message that is not one"));
-            };
+            if let Some(frame) = &frame
+                && frame.exts.sack_nack.is_some()
+                && self.negotiated_features() & FEAT_SACK_NACK == 0
+            {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "EXT_SACK_NACK was not negotiated",
+                ));
+            }
+            if matches!(&message, Msg::Tack { .. } | Msg::Rack { .. }) {
+                if let Some(frame) = &frame
+                    && (frame.fid_handle != [0u8; 8]
+                        || frame.flags & HAS_PAYLOAD != 0
+                        || !frame.body.is_empty()
+                        || frame.exts.sack_nack.is_none())
+                {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bad transport ack frame",
+                    ));
+                }
+                continue;
+            }
+            let request_exts = frame.map(|frame| frame.exts).unwrap_or_default();
+            if extended && let Msg::RleaseAck { qid_path, lease_gen, client_status, .. } = message {
+                handler.lease_acked(qid_path, lease_gen, client_status);
+                let callbacks = self.drain_callbacks(handler);
+                for callback in callbacks {
+                    let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                        break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                    };
+                    if let Err(e) = write_message(conn, &bytes) {
+                        break 'serve Err(e);
+                    }
+                }
+                continue;
+            }
             if !message.kind().is_request() {
                 break Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("a reply's type as a request: {}", message.kind()),
                 ));
             }
-            (message, Exts::default())
-        };
-        if extended && let Msg::RleaseAck { qid_path, lease_gen, client_status, .. } = message {
-            handler.lease_acked(qid_path, lease_gen, client_status);
-            let callbacks = server.drain_callbacks(handler);
-            for callback in callbacks {
-                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
-                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
-                };
-                if let Err(e) = write_message(conn, &bytes) {
-                    break 'serve Err(e);
+            let was_extended = self.is_extended();
+            let (reply, reply_exts) = self.step_ext(handler, message, &request_exts);
+            let now_extended = self.is_extended();
+            if reply_exts.sack_nack.is_some()
+                && self.negotiated_features() & FEAT_SACK_NACK == 0
+            {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "EXT_SACK_NACK was not negotiated",
+                ));
+            }
+            let reply_bytes = if now_extended
+                && !was_extended
+                && matches!(
+                    reply,
+                    Msg::Rversion { .. } | Msg::RversionEpoch { .. } | Msg::RversionFeature { .. }
+                )
+            {
+                reply.to_vec()
+            } else if now_extended {
+                encode_ext_msg(&reply, &reply_exts)
+            } else {
+                reply.to_vec()
+            };
+            let Some(bytes) = reply_bytes else {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a reply the wire cannot say",
+                ));
+            };
+            if bytes.len() > self.msize() {
+                break Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a reply the negotiated msize cannot carry",
+                ));
+            }
+            if let Err(e) = write_message(conn, &bytes) {
+                break Err(e);
+            }
+            extended = now_extended;
+            let callbacks = self.drain_callbacks(handler);
+            if extended {
+                for callback in callbacks {
+                    let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
+                        break 'serve Err(io::Error::other("a reply the wire cannot say"));
+                    };
+                    if bytes.len() > self.msize() {
+                        break 'serve Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a reply the negotiated msize cannot carry",
+                        ));
+                    }
+                    if let Err(e) = write_message(conn, &bytes) {
+                        break 'serve Err(e);
+                    }
                 }
             }
-            continue;
-        }
-        if !message.kind().is_request() {
-            break Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("a reply's type as a request: {}", message.kind()),
-            ));
-        }
-        let was_extended = server.is_extended();
-        let (reply, reply_exts) = server.step_ext(handler, message, &request_exts);
-        let now_extended = server.is_extended();
-        let reply_bytes = if now_extended
-            && !was_extended
-            && matches!(
-                reply,
-                Msg::Rversion { .. } | Msg::RversionEpoch { .. } | Msg::RversionFeature { .. }
-            )
-        {
-            reply.to_vec()
-        } else if now_extended {
-            encode_ext_msg(&reply, &reply_exts)
-        } else {
-            reply.to_vec()
         };
-        let Some(bytes) = reply_bytes else {
-            break Err(io::Error::new(io::ErrorKind::InvalidData, "a reply the wire cannot say"));
-        };
-        if bytes.len() > server.msize() {
-            break Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a reply the negotiated msize cannot carry",
-            ));
-        }
-        if let Err(e) = write_message(conn, &bytes) {
-            break Err(e);
-        }
-        extended = now_extended;
-        let callbacks = server.drain_callbacks(handler);
-        if extended {
-            for callback in callbacks {
-                let Some(bytes) = encode_ext_msg(&callback, &Exts::default()) else {
-                    break 'serve Err(io::Error::other("a reply the wire cannot say"));
-                };
-                if bytes.len() > server.msize() {
-                    break 'serve Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "a reply the negotiated msize cannot carry",
-                    ));
-                }
-                if let Err(e) = write_message(conn, &bytes) {
-                    break 'serve Err(e);
-                }
-            }
-        }
-    };
-    server.close(handler);
-    outcome
+        self.close(handler);
+        outcome
+    }
+}
+
+/// `srv()`: answer the conversation on `conn` until end of file.
+pub fn serve<S, H>(conn: &mut S, handler: &mut H) -> io::Result<()>
+where
+    S: Read + Write,
+    H: Handler,
+{
+    Server::new().serve(conn, handler)
 }
 
 #[cfg(test)]

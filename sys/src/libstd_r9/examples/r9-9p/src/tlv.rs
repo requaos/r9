@@ -20,6 +20,8 @@ pub const EXT_OBINARY: u16 = 1 << 4;
 pub const EXT_STATELESS_CAP: u16 = 1 << 5;
 /// `EXT_BULK_LAYOUT`: the optional bulk layout record.
 pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// `EXT_SACK_NACK`: the advisory standalone BulkPage ACK/NACK record.
+pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// Every mandatory bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x007F;
 
@@ -31,6 +33,34 @@ pub const LEN_QID_VOLATILITY: usize = 10;
 pub const LEN_STREAM_PRIO: usize = 4;
 pub const LEN_OBINARY: usize = 0;
 pub const LEN_STATELESS_CAP: usize = 36;
+pub const LEN_SACK_NACK: usize = 24;
+pub const RECORD_SACK_NACK: usize = record_len(LEN_SACK_NACK);
+
+/// The `EXT_SACK_NACK` 24-byte value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SackNack {
+    pub cum_ack_seq: u64,
+    pub sack_bitmap: u64,
+    pub nack_seq: u64,
+}
+
+impl SackNack {
+    pub fn to_bytes(self) -> [u8; LEN_SACK_NACK] {
+        let mut out = [0u8; LEN_SACK_NACK];
+        out[0..8].copy_from_slice(&self.cum_ack_seq.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sack_bitmap.to_le_bytes());
+        out[16..24].copy_from_slice(&self.nack_seq.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; LEN_SACK_NACK]) -> SackNack {
+        SackNack {
+            cum_ack_seq: u64::from_le_bytes(bytes[0..8].try_into().expect("8")),
+            sack_bitmap: u64::from_le_bytes(bytes[8..16].try_into().expect("8")),
+            nack_seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+        }
+    }
+}
 
 /// The `EXT_QID_VOLATILITY` value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +90,7 @@ pub struct Exts {
     pub obinary: bool,
     pub stateless_cap: Option<[u8; LEN_STATELESS_CAP]>,
     pub bulk_layout: Option<Vec<u8>>,
+    pub sack_nack: Option<SackNack>,
     pub skipped_advisory_mask: u16,
 }
 
@@ -87,6 +118,9 @@ impl Exts {
         if self.bulk_layout.is_some() {
             mask |= EXT_BULK_LAYOUT;
         }
+        if self.sack_nack.is_some() {
+            mask |= EXT_SACK_NACK;
+        }
         mask
     }
 
@@ -113,6 +147,9 @@ impl Exts {
         if let Some(layout) = &self.bulk_layout {
             len += record_len(layout.len());
         }
+        if self.sack_nack.is_some() {
+            len += RECORD_SACK_NACK;
+        }
         len
     }
 }
@@ -129,6 +166,7 @@ fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_STREAM_PRIO => Some(LEN_STREAM_PRIO),
         EXT_OBINARY => Some(LEN_OBINARY),
         EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
+        EXT_SACK_NACK => Some(LEN_SACK_NACK),
         _ => None,
     }
 }
@@ -228,6 +266,11 @@ pub fn parse(mask: u16, area: &[u8]) -> Result<Exts, &'static str> {
                 }
                 exts.bulk_layout = Some(value.to_vec());
             }
+            EXT_SACK_NACK => {
+                let bytes: [u8; LEN_SACK_NACK] =
+                    value.try_into().map_err(|_| "tlv: wrong value length")?;
+                exts.sack_nack = Some(SackNack::from_bytes(&bytes));
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -303,6 +346,9 @@ pub fn encode(exts: &Exts, out: &mut Vec<u8>) {
     }
     if let Some(value) = &exts.bulk_layout {
         push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, value);
+    }
+    if let Some(value) = exts.sack_nack {
+        push_record(out, EXT_SACK_NACK.trailing_zeros() as u8, &value.to_bytes());
     }
 }
 
@@ -450,7 +496,11 @@ mod tests {
             Err("tlv: record value truncated")
         );
         assert_eq!(parse(EXT_SACK_NACK, &[]), Err("tlv: set bit has no record"));
-        assert_eq!(parse(EXT_DEADLINE | EXT_SACK_NACK, &area), Err("tlv: record type not in mask"));
+        assert_eq!(parse(EXT_DEADLINE, &area), Err("tlv: record type not in mask"));
+        assert_eq!(
+            parse(EXT_DEADLINE | EXT_SACK_NACK, &area),
+            Err("tlv: set bit has no record")
+        );
     }
 
     #[test]
@@ -463,7 +513,7 @@ mod tests {
         let exts = parse(mask, &area).unwrap();
         assert_eq!(exts.sack_nack, Some(sack_nack()));
         assert_eq!(exts.skipped_advisory_mask, (1 << 9) | (1 << 10));
-        assert_eq!(exts.mask(), mask);
-        assert_eq!(exts.encoded_len(), RECORD_SACK_NACK + 8 + 8);
+        assert_eq!(exts.mask(), EXT_SACK_NACK);
+        assert_eq!(exts.encoded_len(), RECORD_SACK_NACK);
     }
 }

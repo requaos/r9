@@ -43,6 +43,14 @@ pub const MIN_PACKET_LEN: usize = HEADER_LEN + HEADER_MAC_LEN;
 pub const MAX_MSIZE_CEILING: u32 = 16 * 1024 * 1024;
 /// The reserved tag for version, re-key and exchange traffic.
 pub const NOTAG: u16 = 0xFFFF;
+/// Feature bit: datagram sliding-window Metadata/BulkPage semantics.
+pub const FEAT_DATAGRAM_WINDOW: u32 = 1 << 0;
+/// Feature bit: reliable BulkPage ACK/NACK and retransmission.
+pub const FEAT_SACK_NACK: u32 = 1 << 1;
+/// `Tack`: a standalone BulkPage transport acknowledgement request.
+pub const TACK: u8 = 142;
+/// `Rack`: a standalone BulkPage transport acknowledgement reply.
+pub const RACK: u8 = 143;
 /// `EXT_CAP_TOKEN`: the per-session reverse-attach capability.
 pub const EXT_CAP_TOKEN: u16 = 1 << 1;
 /// `EXT_QID_VOLATILITY`: class, lease generation and granted mode.
@@ -51,10 +59,20 @@ pub const EXT_QID_VOLATILITY: u16 = 1 << 2;
 pub const EXT_STREAM_PRIO: u16 = 1 << 3;
 /// `EXT_OBINARY`: the zero-length binary-open marker.
 pub const EXT_OBINARY: u16 = 1 << 4;
+/// `EXT_SACK_NACK`: the advisory standalone BulkPage ACK/NACK record.
+pub const EXT_SACK_NACK: u16 = 1 << 8;
 /// Every extension bit this mux knows.
-pub const EXT_KNOWN: u16 =
-    EXT_CAP_TOKEN | EXT_QID_VOLATILITY | EXT_STREAM_PRIO | EXT_OBINARY | EXT_BULK_LAYOUT;
+pub const EXT_KNOWN: u16 = EXT_CAP_TOKEN
+    | EXT_QID_VOLATILITY
+    | EXT_STREAM_PRIO
+    | EXT_OBINARY
+    | EXT_BULK_LAYOUT
+    | EXT_SACK_NACK;
 pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
+/// The `EXT_SACK_NACK` value length.
+pub const LEN_SACK_NACK: usize = 24;
+/// The padded 32-byte `EXT_SACK_NACK` TLV record length.
+pub const RECORD_SACK_NACK: usize = 32;
 /// The mandatory zone: an unknown bit here fails closed.
 pub const EXT_MANDATORY_MASK: u16 = 0x00FF;
 /// The advisory zone: unknown bits here are structurally validated and skipped.
@@ -151,6 +169,34 @@ impl FrameHeader {
     }
 }
 
+/// The `EXT_SACK_NACK` 24-byte value.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SackNack {
+    pub cum_ack_seq: u64,
+    pub sack_bitmap: u64,
+    pub nack_seq: u64,
+}
+
+impl SackNack {
+    /// Encode the exact 24-byte little-endian value.
+    pub fn to_bytes(self) -> [u8; LEN_SACK_NACK] {
+        let mut out = [0u8; LEN_SACK_NACK];
+        out[0..8].copy_from_slice(&self.cum_ack_seq.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sack_bitmap.to_le_bytes());
+        out[16..24].copy_from_slice(&self.nack_seq.to_le_bytes());
+        out
+    }
+
+    /// Decode the exact 24-byte little-endian value.
+    pub fn from_bytes(bytes: &[u8; LEN_SACK_NACK]) -> SackNack {
+        SackNack {
+            cum_ack_seq: u64::from_le_bytes(bytes[0..8].try_into().expect("8")),
+            sack_bitmap: u64::from_le_bytes(bytes[8..16].try_into().expect("8")),
+            nack_seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+        }
+    }
+}
+
 /// The extension values a packet carries.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Extensions<'a> {
@@ -163,6 +209,8 @@ pub struct Extensions<'a> {
     /// The binary-open marker.
     pub obinary: bool,
     pub bulk: Option<Layout>,
+    /// The typed BulkPage SACK/NACK acknowledgement record.
+    pub sack_nack: Option<SackNack>,
     /// The unknown advisory-zone bits whose records were skipped.
     pub skipped_advisory_mask: u16,
 }
@@ -186,6 +234,9 @@ impl Extensions<'_> {
         if self.bulk.is_some() {
             mask |= EXT_BULK_LAYOUT;
         }
+        if self.sack_nack.is_some() {
+            mask |= EXT_SACK_NACK;
+        }
         mask | self.skipped_advisory_mask
     }
 
@@ -195,6 +246,15 @@ impl Extensions<'_> {
         out[0] = 1;
         out[2..4].copy_from_slice(&(CAP_TOKEN_LEN as u16).to_le_bytes());
         out[4..36].copy_from_slice(token);
+        out
+    }
+
+    /// The fixed 32-byte `EXT_SACK_NACK` record.
+    pub fn encode_sack_nack(value: &SackNack) -> [u8; RECORD_SACK_NACK] {
+        let mut out = [0u8; RECORD_SACK_NACK];
+        out[0] = EXT_SACK_NACK.trailing_zeros() as u8;
+        out[2..4].copy_from_slice(&(LEN_SACK_NACK as u16).to_le_bytes());
+        out[4..4 + LEN_SACK_NACK].copy_from_slice(&value.to_bytes());
         out
     }
 }
@@ -296,11 +356,33 @@ pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> Result<u32, Mu
 }
 
 fn is_known_opcode(typ: u8) -> bool {
-    matches!(typ, 100..=105 | 107..=127 | 130..=139)
+    matches!(typ, 100..=105 | 107..=127 | 130..=139 | TACK | RACK)
 }
 
-fn notag_is_legal(typ: u8) -> bool {
+/// Whether `NOTAG` is legal for `typ` under the negotiated feature mask.
+pub fn notag_legal_for(typ: u8, features: u32) -> bool {
     matches!(typ, 100 | 101 | 102 | 103 | 116 | 117 | 118 | 119 | 130 | 131 | 132 | 133 | 138 | 139)
+        || (matches!(typ, TACK | RACK) && features & FEAT_SACK_NACK != 0)
+}
+
+/// Validate the tag rules for `typ` under the negotiated feature mask.
+pub fn validate_tag(typ: u8, tag: u16, features: u32) -> Result<(), MuxError> {
+    if tag == 0 {
+        return Err(MuxError::InvalidTag);
+    }
+    if matches!(typ, TACK | RACK) {
+        if features & FEAT_SACK_NACK == 0 {
+            return Err(MuxError::InvalidTag);
+        }
+        if tag != NOTAG {
+            return Err(MuxError::InvalidTag);
+        }
+        return Ok(());
+    }
+    if tag == NOTAG && !notag_legal_for(typ, features) {
+        return Err(MuxError::InvalidTag);
+    }
+    Ok(())
 }
 
 fn semantics(lane: MeshLane, datagram: bool) -> TransportSemantics {
@@ -311,16 +393,19 @@ fn semantics(lane: MeshLane, datagram: bool) -> TransportSemantics {
     }
 }
 
-fn check_header(header: &FrameHeader, packet_len: usize) -> Result<(), MuxError> {
+fn check_header(header: &FrameHeader, packet_len: usize, features: u32) -> Result<(), MuxError> {
     FrameFlags::validate(header.flags)?;
     if !is_known_opcode(header.typ) {
         return Err(MuxError::UnknownOpcode(header.typ));
     }
-    if header.tag == 0 {
-        return Err(MuxError::InvalidTag);
-    }
-    if header.tag == NOTAG && !notag_is_legal(header.typ) {
-        return Err(MuxError::InvalidTag);
+    validate_tag(header.typ, header.tag, features)?;
+    if matches!(header.typ, TACK | RACK) {
+        if FrameFlags::has_payload(header.flags) {
+            return Err(MuxError::BadFlags);
+        }
+        if header.fid_handle != [0u8; 8] || header.ext_mask & EXT_SACK_NACK == 0 {
+            return Err(MuxError::BadExtension);
+        }
     }
     let ext_len = header.ext_len as usize;
     if !ext_len.is_multiple_of(8) {
@@ -413,6 +498,15 @@ fn parse_extensions(mask: u16, area: &[u8]) -> Result<Extensions<'_>, MuxError> 
                     Layout::parse(&area[value_start..value_end])
                         .map_err(|_| MuxError::BadExtension)?,
                 );
+            }
+            EXT_SACK_NACK => {
+                if len != LEN_SACK_NACK {
+                    return Err(MuxError::BadExtension);
+                }
+                let bytes: &[u8; LEN_SACK_NACK] = area[value_start..value_end]
+                    .try_into()
+                    .map_err(|_| MuxError::BadExtension)?;
+                extensions.sack_nack = Some(SackNack::from_bytes(bytes));
             }
             _ if bit & EXT_ADVISORY_MASK != 0 => {
                 extensions.skipped_advisory_mask |= bit;
@@ -613,6 +707,7 @@ pub struct SealedAeadMux {
     datagram: bool,
     byte_stream: bool,
     multiplexed: bool,
+    features: u32,
     transcript: [u8; 32],
     closed: bool,
 }
@@ -681,6 +776,7 @@ impl SealedAeadMux {
             datagram,
             byte_stream: false,
             multiplexed: false,
+            features: 0,
             transcript: *transcript,
             closed: false,
         }
@@ -704,6 +800,21 @@ impl SealedAeadMux {
     /// The negotiated plain-frame size.
     pub const fn negotiated_msize(&self) -> u32 {
         self.msize
+    }
+
+    /// The negotiated feature mask; zero until set.
+    pub const fn negotiated_features(&self) -> u32 {
+        self.features
+    }
+
+    /// Set the negotiated feature mask for tag-gated transport messages.
+    pub fn set_negotiated_features(&mut self, features: u32) {
+        self.features = features;
+    }
+
+    /// Alias for [`SealedAeadMux::set_negotiated_features`].
+    pub fn set_features(&mut self, features: u32) {
+        self.features = features;
     }
 
     /// The current generation's transcript hash.
@@ -842,6 +953,20 @@ impl SealedAeadMux {
             self.fail();
             return Err(MuxError::UnknownOpcode(typ));
         }
+        if let Err(error) = validate_tag(typ, tag, self.features) {
+            self.fail();
+            return Err(error);
+        }
+        if matches!(typ, TACK | RACK) {
+            if !body.is_empty() {
+                self.fail();
+                return Err(MuxError::BadFlags);
+            }
+            if fid_handle != [0u8; 8] || ext_mask & EXT_SACK_NACK == 0 {
+                self.fail();
+                return Err(MuxError::BadExtension);
+            }
+        }
         if (ext_mask == 0) != tlv.is_empty()
             || !tlv.len().is_multiple_of(8)
             || ext_mask & !EXT_KNOWN != 0
@@ -962,7 +1087,7 @@ impl SealedAeadMux {
             return Err(MuxError::SizeMismatch);
         }
         let header = FrameHeader::decode((&packet[..HEADER_LEN]).try_into().expect("28"));
-        check_header(&header, size)?;
+        check_header(&header, size, self.features)?;
         let hdr_end = HEADER_LEN + header.ext_len as usize;
         let ct_start = hdr_end + HEADER_MAC_LEN;
         if size < ct_start {
@@ -1798,6 +1923,68 @@ mod tests {
         let mut wire = out[..n].to_vec();
         expect_err(server.open(MeshLane::Metadata, &mut wire), MuxError::InvalidTag);
         assert!(server.is_closed());
+    }
+
+    #[test]
+    fn tack_and_rack_require_zero_handle_empty_body_and_sack_record() {
+        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        let record = Extensions::encode_sack_nack(&sack_nack());
+        let mut out = vec![0u8; 256];
+
+        let (mut client, _) = pair();
+        client.set_negotiated_features(features);
+        assert_eq!(
+            client.seal(
+                MeshLane::Metadata,
+                TACK,
+                NOTAG,
+                [1; 8],
+                EXT_SACK_NACK,
+                &record,
+                &[],
+                &mut out
+            ),
+            Err(MuxError::BadExtension)
+        );
+
+        let (mut client, _) = pair();
+        client.set_negotiated_features(features);
+        assert_eq!(
+            client.seal(
+                MeshLane::Metadata,
+                TACK,
+                NOTAG,
+                [0; 8],
+                EXT_SACK_NACK,
+                &record,
+                &[1],
+                &mut out
+            ),
+            Err(MuxError::BadFlags)
+        );
+
+        let (mut client, _) = pair();
+        client.set_negotiated_features(features);
+        assert_eq!(
+            client.seal(MeshLane::Metadata, RACK, NOTAG, [0; 8], 0, &[], &[], &mut out),
+            Err(MuxError::BadExtension)
+        );
+
+        let (mut client, _) = pair();
+        client.set_negotiated_features(features);
+        assert_eq!(
+            client.seal(
+                MeshLane::Metadata,
+                RACK,
+                NOTAG,
+                [0; 8],
+                EXT_SACK_NACK,
+                &record,
+                &[],
+                &mut out
+            ),
+            Ok(76)
+        );
     }
 
     #[test]

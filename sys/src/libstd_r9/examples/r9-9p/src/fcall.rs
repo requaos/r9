@@ -143,15 +143,21 @@ impl Default for VolatilityClass {
     }
 }
 
+/// `Tack`: a standalone BulkPage transport acknowledgement request.
+pub const TACK: u8 = 142;
+/// `Rack`: a standalone BulkPage transport acknowledgement reply.
+pub const RACK: u8 = 143;
+
 /// The head every message begins with: `size[4] type[1] tag[2]`.
 pub const HEADER_LEN: usize = 4 + 1 + 2;
 
 /// The most bytes a 16-bit length can say: a string's.
 pub const MAX_STRING: usize = 0xffff;
 
-/// The type of a message: `Tversion` (100) to `Rwstat` (127) in the
-/// wire's order, a request on every even number and its reply on the odd
-/// one after it.  The donor's 106, `Terror`, is illegal and is not here.
+/// The type of a message: `Tversion` (100) to `Rwstat` (127), the
+/// extended pairs through `Rlease_ack` (135), and the feature-gated
+/// `Tack` (142) / `Rack` (143) transport pair.  The donor's 106,
+/// `Terror`, is illegal and is not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Type {
     Tversion = 100,
@@ -187,6 +193,8 @@ pub enum Type {
     Rstream,
     TleaseRevoke,
     RleaseAck,
+    Tack = 142,
+    Rack,
 }
 
 impl Type {
@@ -227,6 +235,8 @@ impl Type {
             133 => Type::Rstream,
             134 => Type::TleaseRevoke,
             135 => Type::RleaseAck,
+            TACK => Type::Tack,
+            RACK => Type::Rack,
             _ => return None,
         })
     }
@@ -283,8 +293,56 @@ impl Type {
             Type::Rstream => "Rstream",
             Type::TleaseRevoke => "Tlease_revoke",
             Type::RleaseAck => "Rlease_ack",
+            Type::Tack => "Tack",
+            Type::Rack => "Rack",
         }
     }
+
+    /// Whether `NOTAG` is legal for this type under the negotiated feature mask.
+    pub fn notag_legal_for(self, feature_mask: u32) -> bool {
+        notag_legal_for(self, feature_mask)
+    }
+
+    /// Validate the tag rules for this type under the negotiated feature mask.
+    pub fn validate_tag(self, tag: u16, feature_mask: u32) -> Result<(), &'static str> {
+        validate_tag(self, tag, feature_mask)
+    }
+}
+
+/// Whether `NOTAG` is legal for `kind` under the negotiated feature mask.
+pub fn notag_legal_for(kind: Type, feature_mask: u32) -> bool {
+    matches!(
+        kind,
+        Type::Tversion
+            | Type::Rversion
+            | Type::Tauth
+            | Type::Rauth
+            | Type::Tread
+            | Type::Rread
+            | Type::Twrite
+            | Type::Rwrite
+            | Type::Tcompound
+            | Type::Rcompound
+            | Type::Tstream
+            | Type::Rstream
+    ) || (matches!(kind, Type::Tack | Type::Rack) && feature_mask & FEAT_SACK_NACK != 0)
+}
+
+/// Validate a message's tag against the negotiated feature mask.
+pub fn validate_tag(kind: Type, tag: u16, feature_mask: u32) -> Result<(), &'static str> {
+    if matches!(kind, Type::Tack | Type::Rack) {
+        if feature_mask & FEAT_SACK_NACK == 0 {
+            return Err("tack/rack requires FEAT_SACK_NACK");
+        }
+        if tag != NOTAG {
+            return Err("tack/rack requires NOTAG");
+        }
+        return Ok(());
+    }
+    if tag == NOTAG && !notag_legal_for(kind, feature_mask) {
+        return Err("NOTAG is not legal for this opcode");
+    }
+    Ok(())
 }
 
 impl fmt::Display for Type {
@@ -394,6 +452,8 @@ pub enum Msg {
         block_ranges: Vec<u8>,
     },
     RleaseAck { tag: u16, qid_path: u64, lease_gen: u64, client_status: u8 },
+    Tack { tag: u16 },
+    Rack { tag: u16 },
 }
 
 /// The reader's place in a buffer: what `convM2S` keeps in `p` and `ep`.
@@ -568,7 +628,19 @@ impl Msg {
             Msg::Rstream { .. } => Type::Rstream,
             Msg::TleaseRevoke { .. } => Type::TleaseRevoke,
             Msg::RleaseAck { .. } => Type::RleaseAck,
+            Msg::Tack { .. } => Type::Tack,
+            Msg::Rack { .. } => Type::Rack,
         }
+    }
+
+    /// Whether `NOTAG` is legal for this message under the negotiated features.
+    pub fn notag_legal_for(&self, feature_mask: u32) -> bool {
+        notag_legal_for(self.kind(), feature_mask)
+    }
+
+    /// Validate this message's tag against the negotiated feature mask.
+    pub fn validate_tag(&self, feature_mask: u32) -> Result<(), &'static str> {
+        validate_tag(self.kind(), self.tag(), feature_mask)
     }
 
     /// The message's tag: what ties a reply to its request.
@@ -609,7 +681,9 @@ impl Msg {
             | Msg::Tstream { tag, .. }
             | Msg::Rstream { tag, .. }
             | Msg::TleaseRevoke { tag, .. }
-            | Msg::RleaseAck { tag, .. } => *tag,
+            | Msg::RleaseAck { tag, .. }
+            | Msg::Tack { tag }
+            | Msg::Rack { tag } => *tag,
         }
     }
 
@@ -651,7 +725,9 @@ impl Msg {
             | Msg::Tstream { tag, .. }
             | Msg::Rstream { tag, .. }
             | Msg::TleaseRevoke { tag, .. }
-            | Msg::RleaseAck { tag, .. } => tag,
+            | Msg::RleaseAck { tag, .. }
+            | Msg::Tack { tag }
+            | Msg::Rack { tag } => tag,
         } = tag;
     }
 
@@ -894,6 +970,8 @@ impl Msg {
                 let client_status = c.u8()?;
                 Msg::RleaseAck { tag, qid_path, lease_gen, client_status }
             }
+            Type::Tack => Msg::Tack { tag },
+            Type::Rack => Msg::Rack { tag },
         };
         (c.p == body.len()).then_some(msg)
     }
@@ -936,7 +1014,12 @@ impl Msg {
             Msg::Rattach { qid, .. } => put_qid(t, qid)?,
             Msg::Rerror { ename, .. } => put_string(t, ename)?,
             Msg::Tflush { oldtag, .. } => put_u16(t, *oldtag)?,
-            Msg::Rflush { .. } | Msg::Rclunk { .. } | Msg::Rremove { .. } | Msg::Rwstat { .. } => {}
+            Msg::Rflush { .. }
+            | Msg::Rclunk { .. }
+            | Msg::Rremove { .. }
+            | Msg::Rwstat { .. }
+            | Msg::Tack { .. }
+            | Msg::Rack { .. } => {}
             Msg::Twalk { fid, newfid, wname, .. } => {
                 put_u32(t, *fid)?;
                 put_u32(t, *newfid)?;
@@ -1579,8 +1662,8 @@ mod tests {
         assert!(!notag_legal_for(Type::Tack, FEAT_DATAGRAM_WINDOW));
         assert!(notag_legal_for(Type::Tack, FEAT_SACK_NACK));
         assert!(notag_legal_for(Type::Rack, FEAT_SACK_NACK));
-        assert!(Type::Tack.notag_legal(FEAT_SACK_NACK));
-        assert!(!Msg::Tack { tag: NOTAG }.notag_legal(0));
+        assert!(Type::Tack.notag_legal_for(FEAT_SACK_NACK));
+        assert!(!Msg::Tack { tag: NOTAG }.notag_legal_for(0));
 
         let tack = Msg::Tack { tag: NOTAG };
         assert!(tack.validate_tag(FEAT_SACK_NACK).is_ok());
