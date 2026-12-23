@@ -627,9 +627,20 @@ impl WizardCore {
         system_packages.sort();
         system_packages.dedup();
 
+        let default_platform = match draft_arch {
+            Arch::Aarch64 => "virt",
+            Arch::X86_64 => "q35",
+        };
         NodeSpec {
             state_version: STATE_VERSION.to_owned(),
             arch: draft_arch,
+            hardware: r9_nixcfg::schema::HardwareSpec {
+                platform: default_platform.to_owned(),
+                dtb: None,
+                drivers: r9_nixcfg::schema::HardwareDriversSpec::default(),
+                extra_kernel_features: Vec::new(),
+                kernel_features: Vec::new(),
+            },
             rootfs_score: None,
             auto_upgrade,
             sysname: self.sysname.clone(),
