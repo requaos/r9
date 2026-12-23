@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 pub const SLOT_A_OFFSET: u64 = 0x0000_0000;
 pub const SLOT_B_OFFSET: u64 = 0x0020_0000;
 pub const OPERATOR_SUBVAULT_REL_OFFSET: u64 = 0x0010_0000;
+/// The complete persistent r9nvram region: both A/B slots, the operator
+/// sub-vault, and all trailing ciphertext.  Factory reset zeros every byte.
+pub const NVRAM_REGION_LEN: u64 = 4 * 1024 * 1024;
 pub const HEADER_LEN: usize = 112;
 pub const AAD_LEN: usize = 80;
 pub const MAX_VAULT_PAYLOAD: usize = 65_536;
@@ -931,6 +934,57 @@ pub fn commit_vault_record(
         return Err(error);
     }
     Ok(next_seq)
+}
+
+/// Zeros a byte region of a block store, syncs it, and verifies the
+/// read-back is all zero.  Used for the complete NVRAM erasure before any
+/// factory-reset state is seeded.
+pub fn erase_region(
+    store: &mut dyn BlockStore,
+    offset: u64,
+    len: u64,
+) -> Result<(), VaultError> {
+    const CHUNK: usize = 64 * 1024;
+    let zeros = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    while done < len {
+        let want = usize::try_from((len - done).min(CHUNK as u64))
+            .map_err(|_| VaultError::Io("erase length does not fit usize".to_owned()))?;
+        store.write_at(offset + done, &zeros[..want])?;
+        done += want as u64;
+    }
+    store.sync()?;
+    let mut verify = vec![0u8; CHUNK];
+    let mut checked = 0u64;
+    while checked < len {
+        let want = usize::try_from((len - checked).min(CHUNK as u64))
+            .map_err(|_| VaultError::Io("erase length does not fit usize".to_owned()))?;
+        store.read_at(offset + checked, &mut verify[..want])?;
+        if verify[..want].iter().any(|byte| *byte != 0) {
+            return Err(VaultError::ReadBackMismatch);
+        }
+        checked += want as u64;
+    }
+    Ok(())
+}
+
+/// Erases the entire 4 MiB r9nvram region: primary A/B slots, operator
+/// sub-vault A/B slots, and every trailing ciphertext byte.
+pub fn erase_nvram(store: &mut dyn BlockStore) -> Result<(), VaultError> {
+    erase_region(store, 0, NVRAM_REGION_LEN)
+}
+
+/// Erases the complete r9nvram region of a file or device path.
+pub fn erase_nvram_file(path: &str) -> Result<(), VaultError> {
+    let mut store = FileBlockStore::open(path)?;
+    let len = store.file_len()?;
+    if len < NVRAM_REGION_LEN {
+        return Err(VaultError::InvalidLength {
+            expected: NVRAM_REGION_LEN as usize,
+            found: len as usize,
+        });
+    }
+    erase_nvram(&mut store)
 }
 
 /// `/dev/random`-backed entropy for live sealing.  Tests use

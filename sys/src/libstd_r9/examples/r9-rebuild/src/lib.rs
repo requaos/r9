@@ -17,8 +17,11 @@
 pub mod activation;
 pub mod agent;
 pub mod bootstrap;
+pub mod factory;
 pub mod generation;
 pub mod nvram;
+pub mod partition;
+pub mod storage;
 pub mod supervisor;
 
 use r9_nixcfg::schema::UnlockPolicy;
@@ -42,6 +45,9 @@ usage: r9-rebuild <command> [options]
   build         [--config <path>] [--root <dir>] [--generations <n>] [--arch <arch>]
   switch        [--config <path>] [--root <dir>] [--generations <n>] [--apply] [--arch <arch>]
   install       [--config <path>] [--root <dir>] [--generations <n>] [--yes] [--arch <arch>]
+  factory-reset --stage-dir <dir> [--config <path>] [--root <dir>|--target-root <dir>]
+                [--disk <device>] [--nvram <device>] [--pkg-pubkey <64hex>]
+                [--arch <arch>] --yes [--no-reboot]
   rollback      [--root <dir>] [--to gen-NNNN] [--apply]
   generations   [--root <dir>]
   test          [--config <path>] [--root <dir>] [--generations <n>] [--revert-after <secs>] [--arch <arch>]
@@ -54,10 +60,20 @@ usage: r9-rebuild <command> [options]
                 [--operator] [--policy passphrase|platform-seed|ephemeral|dual-operator]
   nvram-verify  --device <path> --secret-file <path> [--operator]
 
+  factory-reset is the explicit destructive reinstall path, separate from
+  the additive install, switch and rollback commands.  It verifies the
+  complete stage (configuration.nix, hardware.nix, signed pkgs.idx,
+  pkgs.verified, pkgs-store blobs) before any destructive write, erases the
+  entire 4 MiB r9nvram, wipes/formats the target disk (preserving 9fat and
+  the gen-0000 recovery environment), and seeds an uninstalled root with
+  the new configuration but no current generation.  It requires --yes and
+  reboots by default; --no-reboot leaves the reboot to the caller.
+
   --config defaults to /cfg/r9/configuration.nix on check, build, switch,
-  install and test.  build, switch, install and test take --allow-stub-blobs:
-  a host test's allowance to stage a text placeholder for a package blob the
-  store does not hold.  Never on a system.
+  install and test; on factory-reset it defaults to
+  <stage-dir>/configuration.nix.  build, switch, install and test take
+  --allow-stub-blobs: a host test's allowance to stage a text placeholder
+  for a package blob the store does not hold.  Never on a system.
 ";
 
 /// What `test` reads when `--config` is not given.
@@ -92,6 +108,17 @@ pub enum CliCommand {
         yes: bool,
         arch: String,
         stub_blobs: bool,
+    },
+    FactoryReset {
+        stage_dir: String,
+        config: String,
+        root: String,
+        disk: Option<String>,
+        nvram: Option<String>,
+        pkg_pubkey: Option<String>,
+        yes: bool,
+        arch: String,
+        reboot: bool,
     },
     Rollback {
         root: String,
@@ -216,11 +243,21 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
     let mut stub_blobs = false;
     let mut watch = None;
     let mut nvram = None;
+    let mut stage_dir = None;
+    let mut disk = None;
+    let mut pkg_pubkey = None;
+    let mut reboot = true;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--config" => config = Some(args.value("--config")?),
             "--root" => root = args.value("--root")?,
+            "--target-root" => root = args.value("--target-root")?,
+            "--stage-dir" => stage_dir = Some(args.value("--stage-dir")?),
+            "--disk" => disk = Some(args.value("--disk")?),
+            "--pkg-pubkey" => pkg_pubkey = Some(args.value("--pkg-pubkey")?),
+            "--no-reboot" => reboot = false,
+            "--reboot" => reboot = true,
             "--arch" => {
                 let value = args.value("--arch")?;
                 arch = r9_nixcfg::schema::Arch::parse(&value)
@@ -274,6 +311,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
     let (boot_config, boot_generation, boot_nvram) =
         boot_string_defaults(config.clone(), generation.clone(), nvram.clone(), boot_string_value);
     let config_or_default = || boot_config.clone().unwrap_or_else(|| DEFAULT_CONFIG.to_owned());
+    let explicit_config = config.clone();
     let need = |name: &str, value: &Option<String>| {
         value.clone().ok_or_else(|| format!("{name} is required"))
     };
@@ -303,6 +341,28 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
             arch,
             stub_blobs,
         }),
+        "factory-reset" => {
+            let stage = stage_dir.or_else(|| {
+                explicit_config
+                    .as_deref()
+                    .and_then(|path| std::path::Path::new(path).parent())
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.to_string_lossy().into_owned())
+            }).unwrap_or_else(|| "/tmp/inst-stage".to_owned());
+            let config = explicit_config
+                .unwrap_or_else(|| format!("{}/configuration.nix", stage.trim_end_matches('/')));
+            Ok(CliCommand::FactoryReset {
+                stage_dir: stage,
+                config,
+                root,
+                disk,
+                nvram: nvram.clone(),
+                pkg_pubkey,
+                yes,
+                arch,
+                reboot,
+            })
+        }
         "rollback" => Ok(CliCommand::Rollback { root, to, apply }),
         "generations" => Ok(CliCommand::Generations { root }),
         "test" => Ok(CliCommand::Test {
@@ -676,6 +736,31 @@ pub fn run_cli_with(raw: &[String], link: &dyn SupervisorLink) -> Result<Vec<Str
             }
             Ok(lines)
         }
+        CliCommand::FactoryReset {
+            stage_dir,
+            config,
+            root,
+            disk,
+            nvram,
+            pkg_pubkey,
+            yes,
+            arch,
+            reboot,
+        } => {
+            let request = factory::FactoryResetRequest {
+                stage_dir: std::path::PathBuf::from(stage_dir),
+                config: Some(std::path::PathBuf::from(config)),
+                root: std::path::PathBuf::from(root),
+                disk,
+                nvram,
+                pkg_pubkey,
+                arch,
+                yes,
+                reboot,
+            };
+            let report = factory::run_factory_reset(&request)?;
+            Ok(factory::report_lines(&report))
+        }
         CliCommand::Rollback { root, to, apply } => {
             let root = root_for(&root, false);
             let current = root.read_current();
@@ -964,15 +1049,23 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
     )?;
     let root = root_for(&root, false);
     // The boot unsealing runs before the supervisor starts (D-20): the
-    // primary vault's transport keys go into factotum's ctl.
+    // primary vault's transport keys go into factotum's ctl.  The selected
+    // generation supplies its own NVRAM partition and unlock policy unless
+    // the boot string/flag overrode them.
     unsaid(nvram::harden_process_memory().map_err(|e| format!("harden process memory: {e}")))?;
-    if let Some(partition) = nvram.as_deref()
+    let unlock_override = boot_string_value("r9_unlock")
+        .or_else(|| boot_string_value("r9.unlock"))
+        .and_then(|value| factory::parse_unlock_policy_name(&value));
+    let plan = unsaid(factory::boot_activation_plan_with(
+        &root,
+        generation.as_deref(),
+        nvram.as_deref(),
+        unlock_override,
+    ))?;
+    if let Some(partition) = plan.nvram.as_deref()
         && partition != "ram-ephemeral"
     {
-        let policy = evaluate_node_config(&StdFsLoader, DEFAULT_CONFIG, default_arch())
-            .map(|evaluated| evaluated.spec.unlock_policy)
-            .unwrap_or(UnlockPolicy::PlatformSeed);
-        let secret = unsaid(nvram::read_boot_unlock_secret(policy))?;
+        let secret = unsaid(nvram::read_boot_unlock_secret(plan.unlock_policy))?;
         let unlocked = nvram::unlock_nvram_into_factotum(
             partition,
             VaultKind::PrimaryNodeKeys,
@@ -981,7 +1074,8 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
         .map_err(|e| format!("unlock r9nvram {partition}: {e}"));
         let _seq = unsaid(unlocked)?;
     }
-    let (number, gen_id) = unsaid(activation_generation(&root, generation.as_deref()))?;
+    let number = plan.generation;
+    let gen_id = plan.gen_id;
     let hooks = unsaid(root.read_hooks(number).map_err(|error| format!("{gen_id}: {error}")))?;
 
     let mut say = |line: &str| {
@@ -996,6 +1090,7 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
     state.set_clock(0);
     // A stop has said its own last line: nothing follows it, not the exit
     // line a program otherwise prints for its error.
+    let factory_pending = factory::factory_reset_pending(&root);
     if let Err(stopped) = activation::activate(
         &mut state,
         &mut system,
@@ -1005,7 +1100,29 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
         &gen_id,
         &mut say,
     ) {
+        if factory_pending {
+            let _ = factory::record_factory_reset_activation_failure(&root, &gen_id, &stopped);
+        }
         return Err(BootActivateError::Said(stopped));
+    }
+    let mut promoted = false;
+    if factory_pending {
+        match factory::promote_factory_reset_after_activation(&root, &gen_id, &state.status(0)) {
+            Ok(report) => {
+                promoted = report.promoted;
+                if promoted {
+                    say(&format!(
+                        "r9-system: factory-reset promoted {} digest={}",
+                        report.gen_id, report.digest
+                    ));
+                }
+            }
+            Err(error) => {
+                let _ = factory::record_factory_reset_activation_failure(&root, &gen_id, &error);
+                say(&format!("r9-system: FAIL factory-reset-activation: {error}"));
+                return Err(BootActivateError::Said("factory-reset-activation".to_owned()));
+            }
+        }
     }
     // The helper ends with its pipe.  It is not awaited: a unit's `Command`
     // has a waiter thread reading `await(2)` records and passing over any
@@ -1020,6 +1137,11 @@ pub fn boot_activate(raw: &[String]) -> Result<(), BootActivateError> {
     let commands = std::fs::File::from(OwnedFd::from(commands));
     let replies =
         unsaid(commands.try_clone().map_err(|error| format!("dup the control pipe: {error}")))?;
+    if promoted
+        && let Err(error) = factory::request_system_reboot()
+    {
+        say(&format!("r9-sup: factory-reset reboot request failed: {error}"));
+    }
     let served = run_supervisor_event_loop(state, system, commands, replies);
     drop(posting);
     unsaid(served)

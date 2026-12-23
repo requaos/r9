@@ -1,0 +1,34 @@
+#!/bin/rc
+# r9-factory-reset — destructive reinstall from the gen-0000 installer.
+#
+# usage: r9-factory-reset <stage-dir> <target-root> <disk-device> [pkg-pubkey]
+#
+# The stage directory must contain configuration.nix, hardware.nix, signed
+# pkgs.idx, pkgs.verified and pkgs-store/<64hex>.  r9-rebuild validates all of
+# it before erasing anything, wipes the complete NVRAM region, formats the
+# target disk (preserving 9fat boot assets), and seeds the new root with no
+# current generation.  The reboot hands control to r9-bootstrap and live-root
+# genesis; boot-activate promotes the new default only after readiness.
+
+if(! ~ $#* 3 4){
+	echo 'usage: r9-factory-reset <stage-dir> <target-root> <disk-device> [pkg-pubkey]'
+	exit usage
+}
+
+stage=$1
+root=$2
+disk=$3
+pubkey=()
+if(~ $#* 4)
+	pubkey=(--pkg-pubkey $4)
+
+if(! /bin/r9-rebuild factory-reset --stage-dir $stage --root $root --disk $disk $pubkey --yes --no-reboot){
+	echo R9-FACTORY-RESET-FAIL
+	exit fail
+}
+echo R9-FACTORY-RESET-SEEDED
+if(/bin/test -w '#c/reboot'){
+	echo reboot > '#c/reboot'
+} if not {
+	echo R9-FACTORY-RESET-REBOOT-REQUIRED
+}

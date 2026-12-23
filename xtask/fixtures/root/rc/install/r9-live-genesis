@@ -1,0 +1,25 @@
+#!/bin/rc
+# r9-live-genesis — live-root genesis step for a seeded factory-reset root.
+#
+# Boot routing calls this before entering the gen-0000 installer session
+# when /cfg/r9/installer/factory-reset.state is present with phase=seeded.
+# With no /cfg/r9/current, r9-rebuild install (live root "/") creates the
+# first configured generation and performs fresh key genesis; boot-activate
+# later promotes the new default only after activation health checks pass.
+
+state=/cfg/r9/installer/factory-reset.state
+if(! /bin/test -e $state)
+	exit
+phase=()
+for(line in `{/bin/cat $state}){
+	if(~ $line phase=*)
+		phase=`{/bin/echo $line | /bin/sed 's/^phase=//'}
+}
+if(! ~ $phase(1) seeded)
+	exit
+if(! /bin/test -e /cfg/r9/current){
+	if(! /bin/r9-rebuild install --config /cfg/r9/configuration.nix --yes){
+		echo r9-system: FAIL live-genesis
+		exit fail
+	}
+}
