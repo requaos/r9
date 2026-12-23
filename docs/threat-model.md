@@ -323,6 +323,46 @@ extend the scope boundary in section 1 or claim live hardware validation.
 
 ---
 
+## 10. Wave 2 resilience protections (2026-12-23, P2/P4A/P5A)
+
+**Status.** Wave 2 lands on branch `aead/integration` (not `main`) and is
+host-tested with the default and scalar crypto backends.  Owner `port/src`
+diff approval and `main` landing are pending, and q35 boot-to-rio venue
+evidence is outstanding.  P2 (`FEAT_MULTIPATH` requiring
+`FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK`), P4A (`FEAT_PAGE_MANIFEST`), and P5A
+(`FEAT_BURST_FENCED_WRITES`) are implemented behind explicit mount/server
+policy: `IMPLEMENTED_FEATURES` and default policies remain zero, so legacy
+peers and default boot behavior are unchanged.  P4A's mount-specific
+`PageRefetcher` registration remains policy integration; P5A does not
+implement the P5B NVMe burst journal or asynchronous local completion.  The
+rows below state what the landed code does; they do not extend the scope
+boundary in section 1 or claim live hardware validation.
+
+### 10.1 P2 BulkPage multipath (Phase 23, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Route hijack and endpoint movement require full inner authentication: the outer 40-byte `MeshRouteHeader` is an untrusted routing hint checked only for local/peer node ids and payload length; an endpoint is admitted or rebound only after Stage 1 Header MAC and Stage 2 Payload MAC verification plus existing peer/source validation; replayed, malformed, or MAC-failing datagrams never admit or move an endpoint.  Each authenticated `MeshPeer` holds a fixed four-route table shared by client and server adapters, and when full only a `Failed` slot may be rebound; `path_epoch_le` is rekey-only (`generation() as u16`) while local `route_epoch` tracks endpoint movement, health, and failover | On-path network adversary; spoofed route hint or endpoint mover | [SPEC §4] [RFC 4.1] [PLAN P2.1, P2.2] | implemented in integration and host-tested (`only_two_stage_authenticated_source_change_admits_a_route`, `receive_detailed_replay_drops_without_moving_the_endpoint`, `aead_transport_path_epoch_changes_only_on_rekey`, `route_table_is_fixed_capacity_and_health_isolated_from_path_epoch`); not on `main`; q35 venue evidence outstanding |
+| Per-stream ordering, no duplicate delivery, and global replay/byte bounds: BulkPage-only affinity by `stream_id` or RPC tag; new independent work takes healthy routes round-robin while frames within a stream never round-robin; at most one unacknowledged data frame per stream/RPC including failover; timeout/NACK retransmission replays the exact retained sealed inner packet on a healthy alternate route with a fresh outer shim; the P1 global 48-frame, replay-window, and 512 KiB/hard `48 * 32 KiB` bounds govern all routes; bounded route health/RTT/failure counters integrate with soft-mount and mesh replica health.  Metadata/Control and TCP behavior are unchanged; metadata multipath, reliable-ordered TCP multipath, multiple outstanding frames per stream, same-stream reorder buffering, and latency-weighted scheduling are not current | On-path network adversary; replayer; reordering/duplication; resource exhaustion | [SPEC §4, §1] [RFC 4.4, 6.3.2] [PLAN P2.3-P2.7] | implemented in integration and host-tested (`aead_transport_multipath_striping_and_route_failover`, `aead_transport_multipath_one_outstanding_per_stream`, `aead_transport_route_failover_replays_identical_inner_packet`, `aead_transport_multipath_respects_global_replay_and_byte_windows`, `aead_p2_main_integration_multipath_eight_streams`); not on `main`; q35 venue evidence outstanding |
+
+### 10.2 P4A pager integrity manifests and recovery (Phase 25, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Corrupted packet/ciphertext is caught before commit: a manifest-bound page digest (`BLAKE3(plaintext[..valid_len] || zeroes[valid_len..4096])`) is verified after suffix zeroing and before the architecture commit routine; the 32-byte comparison is constant time, the scratch page is zeroed on mismatch, and a mismatch returns `MemoryIntegrityMismatch` with zero commits and no user mapping and quarantines the ticket/PFN; an unchanged quarantined ticket cannot be retried | Physical/memory corruption after ingress; corrupted ciphertext or page bytes | [SPEC §5.2, §5.3] [RFC 4.5.3, 9.1.1] [PLAN P4A.4-P4A.6] | implemented in integration and host-tested (`aead_pager_catches_post_ingress_dram_bit_flip`, `aead_pager_short_tail_digest_covers_canonical_zero_suffix`, `aead_pager_corrupted_ticket_cannot_retry_unchanged`); not on `main`; q35 venue evidence outstanding |
+| Manifest identity binding and transient short-read handling: explicit `PageManifestCapability` opt-in means mutable/default `SimpleVfs` is not content-addressed by volatility alone; authority id, QID path/version, first page index, entry count, and `valid_len` are bound to the authenticated request/handle; only eligible `Rread`/`Rstream` replies carry manifests; a transient short read is not staged as an authoritative zero suffix; the 328-byte worst-case record is included in msize and read-capacity accounting; unknown advisory bits are skipped only after framing checks | Malicious or defective authority/manifest; identity or page-index confusion; zero-suffix inflation; msize bypass | [SPEC §5.1, §5.2] [RFC 4.5.3, 5.2.1, 6.2.2] [PLAN P4A.1-P4A.3] | implemented in integration and host-tested (`aead_pager_manifest_rejects_wrong_identity_index_or_valid_len`, `aead_pager_manifest_overhead_never_exceeds_msize`); not on `main`; q35 venue evidence outstanding |
+| Quarantine and recovery run outside trap context, and retiring-generation mismatch fails closed: no network RPC executes in trap context; recovery uses a bounded queue and bounded retries with park/wake-or-fail; worker refetch validates identity/valid_len/digest and clean restage resets retry count; retiring-generation mismatch quarantines the bad slot, clears remaining retiring-generation slots and sidecars with frame cleanup, and returns `MemoryIntegrityMismatch` with no in-drain refetch; architecture recovery fails closed with `MemoryIntegrityMismatch` when no provider is installed.  Mount-specific `PageRefetcher` registration remains policy integration; direct-frame manifest integration uses `aead_loop`/`pager_bridge` APIs; migration, sparse-zero, and LZ4 remain unchanged and outside scope | Post-ingress corruption; corrupted-ticket replay; rekey drain window; trap-context reentrancy | [SPEC §5.3] [RFC 9.1.1] [PLAN P4A.4-P4A.9] | implemented in integration and host-tested (`aead_pager_worker_refetch_runs_outside_trap_context`, `aead_pager_retiring_generation_mismatch_fails_closed`, `p4a_scope_excludes_sparse_lz4_and_migration`); host tests install a provider; mount-specific registration remains policy integration; not on `main`; q35 venue evidence outstanding |
+
+### 10.3 P5A lease correctness and durable sync (Phase 27, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Stale generation and wrong client are rejected: mandatory `EXT_LEASE_FENCE` bit 7 binds `client_id_le[4]` to the authenticated pooled-client context and fid owner; below-current generations are rejected as stale (`Estale` equivalent), above-current as invalid, mismatched client/owner or non-exclusive writes as permission denied (`Eperm` equivalent), and a missing fence is refused; older peers fail closed on the unknown mandatory bit; `FEAT_BURST_FENCED_WRITES` is default-disabled behind explicit policy | Malicious or stale client; replayed old-generation write; downgrade/nonce misuse | [SPEC §7.2] [RFC 4.5.4, 6.1.1] [PLAN P5A.4] | implemented in integration and host-tested (`aead_lease_fenced_write_rejects_stale_client_or_generation`); not on `main`; q35 venue evidence outstanding |
+| Lease ownership/ACK validation, dirty tracking, and revoke barriers: exclusive-write grants/revocation/downgrade are real and propagate nonzero lease generations and modes through `EXT_QID_VOLATILITY`; `Rlease_ack` validates tag/kind, QID, generation, target, and status; dirty byte ranges are tracked/merged and quiesced during revoke snapshots; the five-second timeout fences only silent clients, bumps the generation, rejects late old-generation writes and late ACKs; the client revoke barrier drains plus `Tsync` before `Rlease_ack` and emits no false success on failure; stale/below/above/mismatch fence rejection is enforced at the server | Malicious or unresponsive client holding leases; stale ACK/replay; lease ownership confusion | [SPEC §6.2, §7.3] [RFC 4.5.4, 6.3.3] [PLAN P5A.1-P5A.3, P5A.7] | implemented in integration and host-tested (`aead_lease_exclusive_grant_and_revoke_roundtrip`, `aead_lease_ack_validates_tag_kind_qid_generation_and_status`, `aead_lease_revoke_timeout_never_emits_false_success`); not on `main`; q35 venue evidence outstanding |
+| False durable acknowledgement is prevented: the four tiers (Transport ACK, Remote Write Completion, Authoritative Commit, Durable Commit) remain distinct; `Rsync` is emitted only after `ExportVfs::sync` succeeds (the default hook honestly refuses); a dirty close or sticky-error close drains plus `Tsync` before `Tclunk`, and a failed barrier emits no wire `Tclunk` while retaining the local handle and dirty/sticky state; failures set a sticky writeback error and publish RAS kind-5 telemetry.  P5A has no persistent local journal and no asynchronous local completion; P5B NVMe burst journal is not current, and synchronous writes remain the legacy/synchronous path | Server/VFS failure; false durability claim; crash/replay ambiguity | [SPEC §7.1, §7.3] [RFC 6.1.4, 6.3.8] [PLAN P5A.5, P5A.6] | implemented in integration and host-tested (`aead_tsync_success_means_exportvfs_durable_commit`, `aead_lease_revoke_timeout_never_emits_false_success`); P5B journal/asynchronous completion not current; failed-close retention is local in-memory handle/dirty state; not on `main`; q35 venue evidence outstanding |
+
+---
+
 ## Sources
 
 - AC: `docs/plan_r9_architecture_code_compendium_v3_0.md`, the v3.0 architecture compendium
@@ -332,8 +372,9 @@ extend the scope boundary in section 1 or claim live hardware validation.
 - IG: `docs/r9_implementation_guide_for_agentic_developers_v3_0.md`, the v3.0 implementation guide
   (2026-11-25).  `[IG 2]` is its realigned roadmap table.
 - RFC: `.planning/rfc-9p2000-aead.md`, the `9P2000.aead` protocol specification, as amended through
-  Phase 4 and the 2026-12-23 Wave 1 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
-  P3 §§4.5.2/6.1.3/6.3.7, P4B §9.2.1, Appendix A.3).  Where its zero-copy paging
+  Phase 4 and the 2026-12-23 Wave 1 and Wave 2 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
+  P2 §4.1/§6.3.2, P3 §§4.5.2/6.1.3/6.3.7, P4A §§4.5.3/5.2.1/6.2.2/9.1.1, P4B §9.2.1,
+  P5A §§4.5.4/6.1.4/6.3.3/6.3.8, Appendix A.1-A.3).  Where its zero-copy paging
   and cryptographic-memory sections differ from the v3.0 documents, the v3.0 documents win.
 - SPEC: `docs/9p2000-aead-improvements-spec.md`, the approved 2026-12-23 `9P2000.aead` resilience
   improvements specification.
