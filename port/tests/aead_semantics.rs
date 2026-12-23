@@ -1090,8 +1090,11 @@ fn idle_local_mnt() -> (Arc<Mnt>, Arc<std::sync::Mutex<IdleState>>) {
     (mnt, state)
 }
 
+static IDLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn idle_callback_pump_services_callbacks_in_order_without_rpc() {
+    let _serial = IDLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mnt, state) = idle_local_mnt();
     let exts = Exts { stream_prio: Some(123), ..Exts::default() };
     {
@@ -1123,6 +1126,7 @@ fn idle_callback_pump_services_callbacks_in_order_without_rpc() {
 
 #[test]
 fn concurrent_rpc_and_idle_callbacks_do_not_deadlock_or_reorder() {
+    let _serial = IDLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     port::devmnt::set_contention_hook_for_test(|| {
         std::thread::sleep(std::time::Duration::from_millis(1))
     });

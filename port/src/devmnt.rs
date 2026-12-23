@@ -3084,6 +3084,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     let io_r = ChanIo { chan: chan.dup() };
     let io_w = ChanIo { chan: chan.dup() };
     let mnt = Arc::new(Mnt::negotiate_local(Box::new(io_r), Box::new(io_w), offer)?);
+    #[cfg(not(test))]
     register_idle_mnt(&mnt);
     if let Some(pipe) = &chan.pipe {
         crate::devpipe::set_shared_mnt_session(pipe, chan.qid.path, mnt.clone());
@@ -3362,6 +3363,7 @@ pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
 }
 
 pub(crate) fn attach_as(mnt: &Arc<Mnt>, user: &[u8], aname: &[u8]) -> Result<Chan> {
+    #[cfg(not(test))]
     register_idle_mnt(mnt);
     let (fid, qid) = mnt.attach(user, aname)?;
     let mut c = Chan::new(DEV_MNT, qid, 0);

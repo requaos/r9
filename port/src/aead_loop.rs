@@ -2003,6 +2003,7 @@ fn wrap_sealed_with_features(
     );
     mnt.set_negotiated_features(features);
     let mnt = Arc::new(mnt);
+    #[cfg(not(test))]
     crate::devmnt::register_idle_mnt(&mnt);
     mnt
 }
@@ -3014,6 +3015,8 @@ mod tests {
 
     #[test]
     fn sealed_idle_callback_pump_services_callbacks_in_order() {
+        let _g = global_guard();
+        reset_global();
         struct IdleRawR(Arc<std::sync::Mutex<VecDeque<u8>>>);
         impl MntIo for IdleRawR {
             fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
@@ -3095,6 +3098,7 @@ mod tests {
             Box::new(CaptureRawW(Arc::clone(&acks))),
             MSIZE,
         );
+        assert!(crate::devmnt::register_idle_mnt(&mnt));
         let serviced = crate::devmnt::poll_sessions(0);
         assert!(serviced >= 2, "the sealed idle pump serviced both callbacks");
         let frames = acks.lock().unwrap().clone();
