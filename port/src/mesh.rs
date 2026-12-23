@@ -34,6 +34,7 @@ use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid
 use crate::devmnt::{ChanIo, FactotumRpcChan, Mnt, MntAuthError, MntIo};
 use crate::exportfs::{ExportSession, ExportVfs, ServerBootstrapDriver, SessionControl};
 use crate::lease::LeaseBroker;
+use crate::mesh_route::RouteHealth;
 use crate::ring::{MappedRing, RingError, RingIo};
 use crate::mcslock::{Lock, LockNode};
 use crate::namec::NamecMode;
@@ -534,6 +535,13 @@ pub fn mark_health(replica: u32, up: bool) -> bool {
 pub fn connection_ring(conn: u32) -> Option<crate::attach::SharedId> {
     let node = LockNode::new();
     CONN_RINGS.lock(&node).iter().find(|(id, _)| *id == conn).map(|(_, ring)| *ring)
+}
+
+/// Integrate a multipath route health transition with the mesh healthy
+/// replica set.  Same-session route failover only updates the local health
+/// view and never triggers a full session renegotiation or reclaim.
+pub fn sync_route_health(replica: u32, health: RouteHealth) -> bool {
+    mark_health(replica, health == RouteHealth::Healthy)
 }
 
 /// The current healthy-replica ids.

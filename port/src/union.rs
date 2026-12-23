@@ -27,6 +27,7 @@ use ds::tpht::store::TphtStore;
 use ds::tpht::NoProbe;
 
 use crate::dat::Qid;
+use crate::mesh_route::RouteHealth;
 use crate::mcslock::{Lock, LockNode};
 use crate::ras::{RasEvent, RasEventKind, RasSeverity};
 use crate::smp::LockRank;
@@ -256,6 +257,33 @@ impl UnionLayer {
     pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
+
+    /// Apply multipath route health to this soft-mount layer: a degraded or
+    /// failed route bypasses the layer and invalidates cached routes, while
+    /// healthy recovery re-enables it.
+    pub fn apply_route_health(&self, health: RouteHealth) -> bool {
+        match health {
+            RouteHealth::Healthy => {
+                let was_degraded = self.is_degraded();
+                self.mark_healthy();
+                if was_degraded {
+                    self.invalidate();
+                }
+                was_degraded
+            }
+            RouteHealth::Degraded | RouteHealth::Failed => {
+                let was_degraded = self.is_degraded();
+                self.mark_degraded();
+                self.invalidate();
+                !was_degraded
+            }
+        }
+    }
+
+    /// The route-health view used by the soft-mount bypass.
+    pub fn route_health(&self) -> RouteHealth {
+        if self.is_degraded() { RouteHealth::Degraded } else { RouteHealth::Healthy }
+    }
 }
 
 /// Why a union resolution failed.
@@ -393,6 +421,18 @@ impl<S: TphtStore<4>> UnionTable<S> {
             layer.mark_degraded();
             layer.invalidate();
         }
+    }
+
+    /// Integrate a multipath route health transition for one union layer
+    /// with the existing soft-mount bypass/deadline behavior.  Returns true
+    /// when the bypass state changed.
+    pub fn apply_route_health(&self, index: usize, health: RouteHealth) -> bool {
+        self.layers.get(index).is_some_and(|layer| layer.apply_route_health(health))
+    }
+
+    /// The soft-mount route-health view for one layer.
+    pub fn layer_route_health(&self, index: usize) -> Option<RouteHealth> {
+        self.layers.get(index).map(UnionLayer::route_health)
     }
 
     /// Whether `(parent, name)` currently has a valid cached route.
