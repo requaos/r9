@@ -300,6 +300,206 @@ fn mesh_key_line(dom: &str, kid: u16, pubkey: &[u8; 32]) -> String {
     format!("key proto=mesh_ca dom={dom} kid={kid} epoch={EPOCH} pub={}", hex(pubkey))
 }
 
+struct StagedMeshIdentity {
+    ca_seed: Zeroizing<[u8; 32]>,
+    ca_pub: [u8; 32],
+    kid: u16,
+    epoch: u16,
+    psk: Zeroizing<[u8; 32]>,
+    server_x25519: Zeroizing<[u8; 32]>,
+    server_ed25519: Zeroizing<[u8; 32]>,
+    server_node: [u8; 16],
+    server_pub: [u8; 32],
+    server_cert_hex: String,
+    server_serial: u32,
+}
+
+fn read_hex32_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let value = hex32(text.trim())
+        .ok_or_else(|| format!("{}: expected 64 hex digits", path.display()))?;
+    Ok(Zeroizing::new(value))
+}
+
+fn staged_mesh_identity(
+    spec: &NodeSpec,
+    paths: &GenesisPaths,
+) -> Result<Option<StagedMeshIdentity>, String> {
+    let dir = paths.resolve(&format!("/adm/mesh/{}", spec.domain));
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let state_path = dir.join("state");
+    let state = fs::read_to_string(&state_path)
+        .map_err(|e| format!("staged mesh state {}: {e}", state_path.display()))?;
+    let mut kind = None;
+    let mut kid = None;
+    let mut epoch = None;
+    for line in state.lines() {
+        match line.split_once('=') {
+            Some(("kind", value)) => kind = Some(value.to_owned()),
+            Some(("kid", value)) => kid = value.parse::<u16>().ok(),
+            Some(("epoch", value)) => epoch = value.parse::<u16>().ok(),
+            _ => {}
+        }
+    }
+    if kind.as_deref() != Some("authority") {
+        return Err(format!(
+            "staged mesh state {} is not an authority identity (kind={kind:?})",
+            dir.display()
+        ));
+    }
+    let kid = kid.ok_or("staged mesh state: missing kid")?;
+    let epoch = epoch.ok_or("staged mesh state: missing epoch")?;
+    let ca_seed = read_hex32_file(&dir.join("ca.key"))?;
+    let ca_pub = *read_hex32_file(&dir.join("ca.pub"))?;
+    if DalekEd25519.pubkey_from_seed(&ca_seed) != ca_pub {
+        return Err("staged mesh state: ca.key does not match ca.pub".to_owned());
+    }
+    let psk = read_hex32_file(&dir.join("dom.psk"))?;
+    let server_x25519 = read_hex32_file(&dir.join("server.x25519"))?;
+    let server_ed25519 = read_hex32_file(&dir.join("server.ed25519"))?;
+    let server_pub = X25519.pubkey_from_secret(&server_x25519);
+    let server_node = node_id_from_pubkey(&server_pub);
+    let cert_path = dir.join("peers").join(format!("{}.cert", hex(&server_node)));
+    let cert_raw = fs::read(&cert_path)
+        .map_err(|e| format!("staged mesh server certificate {}: {e}", cert_path.display()))?;
+    let server_cert = MeshCert::from_bytes(&cert_raw)
+        .map_err(|e| format!("staged mesh server certificate: {e:?}"))?;
+    let authority = InlineAuthorityDir {
+        root_kid: kid,
+        root_ed25519_pub: ca_pub,
+        delegated: None,
+    };
+    server_cert
+        .verify_chain(
+            &DalekEd25519,
+            &RoaringCrl::default(),
+            &authority,
+            &hash_auth_domain(&spec.domain),
+            CertFlags::NODE,
+            epoch,
+            Some(&server_pub),
+        )
+        .map_err(|e| format!("staged mesh server certificate refused: {e:?}"))?;
+    if server_cert.node_id != server_node
+        || server_cert.static_x25519_pub != server_pub
+        || server_cert.cert_flags != CertFlags::NODE
+    {
+        return Err("staged mesh server certificate does not bind the server identity".to_owned());
+    }
+    Ok(Some(StagedMeshIdentity {
+        ca_seed,
+        ca_pub,
+        kid,
+        epoch,
+        psk,
+        server_x25519,
+        server_ed25519,
+        server_node,
+        server_pub,
+        server_cert_hex: hex(&server_cert.to_bytes()),
+        server_serial: server_cert.serial_id(),
+    }))
+}
+
+fn staged_join_identity(
+    spec: &NodeSpec,
+    paths: &GenesisPaths,
+) -> Result<Option<(String, String, u32)>, String> {
+    let dir = paths.resolve(&format!("/adm/mesh/{}", spec.domain));
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let state_path = dir.join("state");
+    let state = fs::read_to_string(&state_path)
+        .map_err(|e| format!("staged mesh state {}: {e}", state_path.display()))?;
+    let mut kind = None;
+    let mut kid = None;
+    let mut epoch = None;
+    for line in state.lines() {
+        match line.split_once('=') {
+            Some(("kind", value)) => kind = Some(value.to_owned()),
+            Some(("kid", value)) => kid = value.parse::<u16>().ok(),
+            Some(("epoch", value)) => epoch = value.parse::<u16>().ok(),
+            _ => {}
+        }
+    }
+    if kind.as_deref() != Some("joined") {
+        return Ok(None);
+    }
+    let kid = kid.ok_or("staged joined mesh state: missing kid")?;
+    let epoch = epoch.ok_or("staged joined mesh state: missing epoch")?;
+    let ca_pub = *read_hex32_file(&dir.join("ca.pub"))?;
+    if let Some(pinned) = spec.join.root_ca_pub.as_deref().and_then(hex32)
+        && pinned != ca_pub
+    {
+        return Err("staged joined mesh CA does not match mesh.join.rootCaPub".to_owned());
+    }
+    let psk = read_hex32_file(&dir.join("dom.psk"))?;
+    let server_x25519 = read_hex32_file(&dir.join("server.x25519"))?;
+    let server_ed25519 = read_hex32_file(&dir.join("server.ed25519"))?;
+    let server_pub = X25519.pubkey_from_secret(&server_x25519);
+    let server_node = node_id_from_pubkey(&server_pub);
+    let cert_path = dir.join("peers").join(format!("{}.cert", hex(&server_node)));
+    let cert_raw = fs::read(&cert_path)
+        .map_err(|e| format!("staged mesh server certificate {}: {e}", cert_path.display()))?;
+    let server_cert = MeshCert::from_bytes(&cert_raw)
+        .map_err(|e| format!("staged mesh server certificate: {e:?}"))?;
+    let authority = InlineAuthorityDir {
+        root_kid: kid,
+        root_ed25519_pub: ca_pub,
+        delegated: None,
+    };
+    server_cert
+        .verify_chain(
+            &DalekEd25519,
+            &RoaringCrl::default(),
+            &authority,
+            &hash_auth_domain(&spec.domain),
+            CertFlags::NODE,
+            epoch,
+            Some(&server_pub),
+        )
+        .map_err(|e| format!("staged joined server certificate refused: {e:?}"))?;
+    let psk_hex = hex(&psk[..]);
+    let lines = format!(
+        "key proto=mesh_ca dom={} kid={kid} epoch={epoch} pub={}\n\
+         key proto=mesh_peer dom={} !psk={psk_hex}\n\
+         key proto=mesh_peer dom={} node={} rs={} !psk={psk_hex}\n\
+         key proto=mesh_id role=server dom={} !priv={} !sign={} cert={}\n",
+        spec.domain,
+        hex(&ca_pub),
+        spec.domain,
+        spec.domain,
+        hex(&server_node[..]),
+        hex(&server_pub),
+        spec.domain,
+        hex(&server_x25519[..]),
+        hex(&server_ed25519[..]),
+        hex(&server_cert.to_bytes()),
+    );
+    Ok(Some((hex(&ca_pub), lines, server_cert.serial_id())))
+}
+
+fn staged_mesh_primary_lines(dom: &str, mesh: &StagedMeshIdentity) -> String {
+    let psk = hex(&mesh.psk[..]);
+    format!(
+        "key proto=mesh_ca dom={dom} kid={} epoch={} pub={}\n\
+         key proto=mesh_peer dom={dom} !psk={psk}\n\
+         key proto=mesh_peer dom={dom} node={} rs={} !psk={psk}\n\
+         key proto=mesh_id role=server dom={dom} !priv={} !sign={} cert={}\n",
+        mesh.kid,
+        mesh.epoch,
+        hex(&mesh.ca_pub),
+        hex(&mesh.server_node[..]),
+        hex(&mesh.server_pub),
+        hex(&mesh.server_x25519[..]),
+        hex(&mesh.server_ed25519[..]),
+        mesh.server_cert_hex,
+    )
+}
+
 fn write_config_scenario_1a(
     spec: &NodeSpec,
     config_path: &str,
@@ -310,11 +510,24 @@ fn write_config_scenario_1a(
     op_params: &KdfParams,
 ) -> Result<GenesisReport, String> {
     let dom = spec.domain.as_str();
-    let mut root_seed = random32(entropy)?;
+    let staged = staged_mesh_identity(spec, paths)?;
+    let mut root_seed = match &staged {
+        Some(mesh) => Zeroizing::new(*mesh.ca_seed),
+        None => random32(entropy)?,
+    };
     let mut sub_seed = random32(entropy)?;
-    let node_seed = choose_seed(inputs.node_x25519_seed, entropy)?;
-    let beacon_seed = choose_seed(inputs.beacon_seed, entropy)?;
-    let psk = random32(entropy)?;
+    let node_seed = match &staged {
+        Some(_) => Zeroizing::new([0u8; 32]),
+        None => choose_seed(inputs.node_x25519_seed, entropy)?,
+    };
+    let beacon_seed = match &staged {
+        Some(_) => Zeroizing::new([0u8; 32]),
+        None => choose_seed(inputs.beacon_seed, entropy)?,
+    };
+    let psk = match &staged {
+        Some(mesh) => Zeroizing::new(*mesh.psk),
+        None => random32(entropy)?,
+    };
 
     let root_pub = DalekEd25519.pubkey_from_seed(&root_seed);
     let sub_pub = DalekEd25519.pubkey_from_seed(&sub_seed);
@@ -361,19 +574,22 @@ fn write_config_scenario_1a(
 
     // Primary vault: root trust anchor, cluster PSK, node key with the
     // presented sub-authority chain.  kid=1's !signpriv is never here.
-    let primary_lines = format!(
-        "{} cert={}\n\
-         key proto=mesh_peer dom={dom} !psk={}\n\
-         key proto=mesh_id dom={dom} role=client !priv={} !sign={} cert={} subca={} subca_pub={}\n",
-        mesh_key_line(dom, ROOT_KID, &root_pub),
-        hex(&root_cert.to_bytes()),
-        hex(&psk[..]),
-        hex(&node_seed[..]),
-        hex(&beacon_seed[..]),
-        hex(&node_cert.to_bytes()),
-        hex(&sub_cert.to_bytes()),
-        hex(&sub_pub),
-    );
+    let primary_lines = match &staged {
+        Some(mesh) => staged_mesh_primary_lines(dom, mesh),
+        None => format!(
+            "{} cert={}\n\
+             key proto=mesh_peer dom={dom} !psk={}\n\
+             key proto=mesh_id dom={dom} role=client !priv={} !sign={} cert={} subca={} subca_pub={}\n",
+            mesh_key_line(dom, ROOT_KID, &root_pub),
+            hex(&root_cert.to_bytes()),
+            hex(&psk[..]),
+            hex(&node_seed[..]),
+            hex(&beacon_seed[..]),
+            hex(&node_cert.to_bytes()),
+            hex(&sub_cert.to_bytes()),
+            hex(&sub_pub),
+        ),
+    };
     let primary_policy = inputs.primary.policy(spec.unlock_policy);
     let primary_seq = seal_into_device(
         &spec.nvram_partition,
@@ -422,8 +638,11 @@ fn write_config_scenario_1a(
         .map_err(|e| format!("{}: {e}", recovery_path.display()))?;
 
     // Start the domain CRL at crl_seq = 1 under kid=1 (before the scrub).
+    // A staged meshsetup authority already carries its signed CRL and users.
     let crl_path = paths.resolve(&format!("/n/dom/{dom}/revoked.roar"));
-    write_initial_crl(&crl_path, &root_seed, dom, ROOT_KID)?;
+    if staged.is_none() {
+        write_initial_crl(&crl_path, &root_seed, dom, ROOT_KID)?;
+    }
 
     // kid=1's !signpriv is now only in the encrypted recovery bundle.
     root_seed.zeroize();
@@ -441,19 +660,45 @@ fn write_config_scenario_1a(
         operator_seq: Some(operator_seq),
         recovery_path: Some(recovery_path.to_string_lossy().into_owned()),
         crl_path: Some(crl_path.to_string_lossy().into_owned()),
-        cert_serial: Some(node_cert.serial_id()),
+        cert_serial: Some(
+            staged.as_ref().map(|mesh| mesh.server_serial).unwrap_or_else(|| node_cert.serial_id()),
+        ),
     })
 }
 
 fn write_config_scenario_1b(
     spec: &NodeSpec,
     config_path: &str,
-    _paths: &GenesisPaths,
+    paths: &GenesisPaths,
     inputs: &GenesisInputs,
     entropy: &mut dyn EntropySource,
     params: &KdfParams,
 ) -> Result<GenesisReport, String> {
     let dom = spec.domain.as_str();
+    if let Some(mesh) = staged_mesh_identity(spec, paths)? {
+        let primary_lines = staged_mesh_primary_lines(dom, &mesh);
+        let primary_policy = inputs.primary.policy(spec.unlock_policy);
+        let primary_seq = seal_into_device(
+            &spec.nvram_partition,
+            VaultKind::PrimaryNodeKeys,
+            primary_policy,
+            inputs.primary.bytes(),
+            primary_lines.as_bytes(),
+            entropy,
+            params,
+        )?;
+        let root_pub_hex = hex(&mesh.ca_pub);
+        patch_root_ca_pub(config_path, &root_pub_hex)?;
+        return Ok(GenesisReport {
+            scenario: "1B",
+            root_ca_pub: root_pub_hex,
+            primary_seq,
+            operator_seq: None,
+            recovery_path: None,
+            crl_path: None,
+            cert_serial: Some(mesh.server_serial),
+        });
+    }
     let root_seed = random32(entropy)?;
     let node_seed = choose_seed(inputs.node_x25519_seed, entropy)?;
     let beacon_seed = choose_seed(inputs.beacon_seed, entropy)?;
@@ -888,6 +1133,27 @@ fn write_config_scenario_join(
     claim: &mut dyn EnrollClaim,
 ) -> Result<GenesisReport, String> {
     let dom = spec.domain.as_str();
+    if let Some((ca_pub_hex, primary_lines, serial)) = staged_join_identity(spec, paths)? {
+        let primary_policy = inputs.primary.policy(spec.unlock_policy);
+        let primary_seq = seal_into_device(
+            &spec.nvram_partition,
+            VaultKind::PrimaryNodeKeys,
+            primary_policy,
+            inputs.primary.bytes(),
+            primary_lines.as_bytes(),
+            entropy,
+            params,
+        )?;
+        return Ok(GenesisReport {
+            scenario: "2",
+            root_ca_pub: ca_pub_hex,
+            primary_seq,
+            operator_seq: None,
+            recovery_path: None,
+            crl_path: None,
+            cert_serial: Some(serial),
+        });
+    }
     let node_seed = choose_seed(inputs.node_x25519_seed, entropy)?;
     let beacon_seed = choose_seed(inputs.beacon_seed, entropy)?;
     let node_pub = X25519.pubkey_from_secret(&node_seed);

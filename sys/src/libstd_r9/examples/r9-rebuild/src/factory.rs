@@ -631,6 +631,81 @@ fn validate_disk_layout_for_stage(
     Ok(layout)
 }
 
+fn staged_mode(path: &Path, default: u32) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            return meta.permissions().mode() & 0o777;
+        }
+    }
+    let _ = path;
+    default
+}
+
+fn copy_staged_tree(
+    storage: &mut dyn FactoryStorage,
+    root: &Path,
+    source: &Path,
+    rel: &str,
+) -> Result<usize, String> {
+    let meta = match fs::symlink_metadata(source) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("stat {}: {error}", source.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("staged mesh path {} is a symlink", source.display()));
+    }
+    if meta.is_dir() {
+        let mode = staged_mode(source, 0o700);
+        if rel != "usr" {
+            storage.create_root_dir(root, rel, mode)?;
+        }
+        let mut copied = 0;
+        let entries = fs::read_dir(source)
+            .map_err(|error| format!("read {}: {error}", source.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read {}: {error}", source.display()))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "." || name == ".." || name.contains('/') {
+                return Err(format!("unsafe staged mesh entry '{name}'"));
+            }
+            let child_rel = format!("{rel}/{name}");
+            copied += copy_staged_tree(storage, root, &entry.path(), &child_rel)?;
+        }
+        Ok(copied)
+    } else if meta.is_file() {
+        let bytes = fs::read(source).map_err(|error| format!("read {}: {error}", source.display()))?;
+        let mode = staged_mode(source, 0o600);
+        storage.write_root_file(root, rel, &bytes, mode)?;
+        Ok(1)
+    } else {
+        Err(format!("staged mesh path {} is not a regular file or directory", source.display()))
+    }
+}
+
+/// Seeds new mesh identity material and the first-user vault staged by
+/// `meshsetup` under the fresh stage directory. Only `adm/mesh` and `usr`
+/// are carried; nothing is read from the old root.
+fn seed_staged_mesh_state(
+    storage: &mut dyn FactoryStorage,
+    root: &Path,
+    stage_dir: &Path,
+) -> Result<usize, String> {
+    let mut copied = 0;
+    for (rel, source) in [
+        ("adm/mesh", stage_dir.join("adm/mesh")),
+        ("usr", stage_dir.join("usr")),
+    ] {
+        if source.exists() {
+            copied += copy_staged_tree(storage, root, &source, rel)?;
+        }
+    }
+    Ok(copied)
+}
+
 /// Runs a complete factory reset against an injected storage backend.
 pub fn run_factory_reset_with(
     storage: &mut dyn FactoryStorage,
@@ -774,6 +849,7 @@ pub fn run_factory_reset_with(
             0o644,
         )?;
     }
+    seed_staged_mesh_state(storage, &request.root, &request.stage_dir)?;
     storage.remove_root_path(&request.root, "cfg/r9/current")?;
     storage.remove_root_path(&request.root, INSTALL_COMPLETE_REL)?;
     let seeded_state = ResetState::new(ResetPhase::Seeded);

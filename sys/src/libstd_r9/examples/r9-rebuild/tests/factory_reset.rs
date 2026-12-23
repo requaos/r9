@@ -1316,3 +1316,73 @@ fn manifest_payload_parser_is_strict_about_header_fields_and_sorted_lines() {
     assert!(parse_pkgs_verified(&bad).is_err());
     let _ = fs::remove_dir_all(fixture.stage.parent().unwrap());
 }
+
+#[test]
+fn factory_reset_seeds_newly_staged_mesh_state_and_vault_but_not_old_identities() {
+    let node = populated_node("seed-mesh", "x86_64");
+    write_root_file(&node.stage, "adm/mesh/glenda.r9/ca.key", b"new staged ca secret");
+    write_root_file(&node.stage, "adm/mesh/glenda.r9/ca.pub", &"ab".repeat(32).into_bytes());
+    write_root_file(&node.stage, "adm/mesh/glenda.r9/dom.psk", b"new staged domain psk");
+    write_root_file(&node.stage, "adm/mesh/glenda.r9/revoked.roar", b"new crl");
+    write_root_file(&node.stage, "usr/glenda/lib/mesh.vault", b"new sealed vault");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in [
+            "adm/mesh/glenda.r9/ca.key",
+            "adm/mesh/glenda.r9/dom.psk",
+            "usr/glenda/lib/mesh.vault",
+        ] {
+            fs::set_permissions(node.stage.join(rel), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let lines = run_cli(&args(&[
+        "factory-reset",
+        "--stage-dir",
+        node.stage.to_str().unwrap(),
+        "--config",
+        node.fixture.config.to_str().unwrap(),
+        "--root",
+        node.root.to_str().unwrap(),
+        "--disk",
+        node.disk.to_str().unwrap(),
+        "--nvram",
+        node.nvram.to_str().unwrap(),
+        "--pkg-pubkey",
+        &pkg_pubkey_hex(),
+        "--yes",
+        "--no-reboot",
+    ]))
+    .unwrap();
+    assert!(lines.iter().any(|line| line.contains("factory-reset seeded")), "{lines:?}");
+    assert_eq!(
+        fs::read(node.root.join("adm/mesh/glenda.r9/ca.key")).unwrap(),
+        b"new staged ca secret"
+    );
+    assert_eq!(
+        fs::read(node.root.join("adm/mesh/glenda.r9/dom.psk")).unwrap(),
+        b"new staged domain psk"
+    );
+    assert_eq!(
+        fs::read(node.root.join("usr/glenda/lib/mesh.vault")).unwrap(),
+        b"new sealed vault"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in [
+            "adm/mesh/glenda.r9/ca.key",
+            "adm/mesh/glenda.r9/dom.psk",
+            "usr/glenda/lib/mesh.vault",
+        ] {
+            let mode = fs::metadata(node.root.join(rel)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{rel}");
+        }
+    }
+    // Old node secrets are not resurrected.
+    assert_ne!(
+        fs::read_to_string(node.root.join("adm/mesh/glenda.r9/dom.psk")).unwrap(),
+        "old domain psk"
+    );
+    let _ = fs::remove_dir_all(&node.dir);
+}

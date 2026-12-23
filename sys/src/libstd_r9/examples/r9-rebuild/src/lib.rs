@@ -253,7 +253,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
             "--config" => config = Some(args.value("--config")?),
             "--root" => root = args.value("--root")?,
             "--target-root" => root = args.value("--target-root")?,
-            "--stage-dir" => stage_dir = Some(args.value("--stage-dir")?),
+            "--stage-dir" | "--stage" => stage_dir = Some(args.value("--stage-dir")?),
             "--disk" => disk = Some(args.value("--disk")?),
             "--pkg-pubkey" => pkg_pubkey = Some(args.value("--pkg-pubkey")?),
             "--no-reboot" => reboot = false,
@@ -298,7 +298,7 @@ pub fn parse_cli(raw: &[String]) -> Result<CliCommand, String> {
                 };
             }
             "--apply" => apply = true,
-            "--yes" => yes = true,
+            "--yes" | "--confirm-reset" => yes = true,
             "--operator" => operator = true,
             "--allow-stub-blobs" => stub_blobs = true,
             other => return Err(format!("unrecognized argument '{other}'\n{USAGE}")),
