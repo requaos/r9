@@ -43,7 +43,7 @@ use ds::tpht::feistel::mix32;
 pub use crate::dat::{MAEAD, MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
 use crate::dat::{Chan, MountEntry, MountLabel};
 use crate::mcslock::{Lock, LockNode};
-use crate::union::UnionResolver;
+use crate::union::{CheckpointMountConfig, UnionResolver};
 use crate::Result;
 
 /// The replay category of a mount table entry.
@@ -128,6 +128,8 @@ struct MountPoint {
     chain: Vec<MountEntry>,
     /// The chain's speculative union coordinator (None for one member).
     union: Option<UnionCache>,
+    /// Rank-private checkpoint mount configuration (None = legacy union).
+    checkpoint: Option<CheckpointMountConfig>,
     /// The mountid of the bind that made the point: the table order.
     created: u64,
 }
@@ -510,6 +512,73 @@ impl Pgrp {
     /// Insert a bind/mount entry while returning any evicted `MREPL` mount channels
     /// on success or the rejected `from` channel on validation failure so callers
     /// can `close_chan` outside the `Pgrp` lock.
+    /// Mount option parsing path: parse checkpoint options (empty = legacy)
+    /// and bind the entry atomically, attaching the validated config to the
+    /// mount point.  Malformed checkpoint options are refused before any
+    /// bind side effect.
+    pub fn bind_with_options(
+        &mut self,
+        from: Chan,
+        target: &Chan,
+        flag: u32,
+        options: &[u8],
+    ) -> core::result::Result<(u64, Vec<Chan>), (&'static str, Chan)> {
+        let config = match crate::union::parse_checkpoint_mount_options(options) {
+            Ok(config) => config,
+            Err(_) => return Err(("mount: bad checkpoint mount options", from)),
+        };
+        let (id, evicted) = self.bind_reclaim(from, target, flag)?;
+        if let Some(config) = config {
+            if let Some(i) = self.find(target) {
+                if let Some(mp) = self.points.get_mut(i) {
+                    mp.checkpoint = Some(config);
+                }
+            }
+        }
+        Ok((id, evicted))
+    }
+
+    /// Attach or clear the rank-private checkpoint mount configuration on an
+    /// existing mount point.  Invalid configuration is refused cleanly.
+    pub fn set_checkpoint_config(
+        &mut self,
+        target: &Chan,
+        config: Option<CheckpointMountConfig>,
+    ) -> Result<()> {
+        if let Some(config) = config {
+            config.validate().map_err(|_| "mount: invalid checkpoint configuration")?;
+        }
+        let Some(i) = self.find(target) else {
+            return Err("mount: not a mount point");
+        };
+        let Some(mp) = self.points.get_mut(i) else {
+            return Err("mount: not a mount point");
+        };
+        mp.checkpoint = config;
+        Ok(())
+    }
+
+    /// The checkpoint mount configuration at `c`, if any.
+    pub fn checkpoint_config(&self, c: &Chan) -> Option<CheckpointMountConfig> {
+        self.point(c).and_then(|mp| mp.checkpoint)
+    }
+
+    /// Atomic snapshot of a mount point's chain, optional union route cache
+    /// and optional checkpoint configuration.  Used by the checkpoint-aware
+    /// namec walk/create paths without adding a new lock scope.
+    pub fn checkpoint_snapshot(
+        &self,
+        c: &Chan,
+    ) -> Option<(Vec<MountEntry>, Option<UnionCache>, Option<CheckpointMountConfig>)> {
+        let point = self.point(c)?;
+        let chain = point
+            .chain
+            .iter()
+            .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid, label: None })
+            .collect();
+        Some((chain, point.union.clone(), point.checkpoint))
+    }
+
     pub fn bind_reclaim(
         &mut self,
         from: Chan,
@@ -559,8 +628,13 @@ impl Pgrp {
                         // directory is NOT carried (a replaced point shadows
                         // everything, including the dir it was bound over).
                         let created = mp.created;
-                        let replaced =
-                            MountPoint { from: target.dup(), chain: alloc::vec![entry], union: None, created };
+                        let replaced = MountPoint {
+                            from: target.dup(),
+                            chain: alloc::vec![entry],
+                            union: None,
+                            checkpoint: None,
+                            created,
+                        };
                         let old = core::mem::replace(mp, replaced);
                         evicted.push(old.from);
                         evicted.extend(old.chain.into_iter().map(|e| e.to));
@@ -580,7 +654,13 @@ impl Pgrp {
                     MBEFORE => alloc::vec![entry, underlying()],
                     _ => alloc::vec![underlying(), entry],
                 };
-                self.insert_point(MountPoint { from: target.dup(), chain, union: None, created: id })
+                self.insert_point(MountPoint {
+                    from: target.dup(),
+                    chain,
+                    union: None,
+                    checkpoint: None,
+                    created: id,
+                })
             }
         };
         self.track_union(touched);
@@ -665,6 +745,7 @@ impl Pgrp {
             // The child starts without the route cache; the next bind
             // rebuilds it, and the sequential walk is the fallback.
             union: None,
+            checkpoint: mp.checkpoint,
             created: mp.created,
         });
         debug_assert!(copied, "mount table: a fresh copy is sized to the source");

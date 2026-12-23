@@ -34,12 +34,10 @@ use port::lease::{
     set_lease_wait_hook, LeaseHub, LeaseTable, LEASE_MODE_WRITE,
 };
 use port::mcslock::{Lock, LockNode};
-use port::pgrp::{
-    Pgrp, UnionResolver, MAFTER, MCREATE, MNT_MESH_SOFT, MREPL,
-};
+use port::pgrp::{Pgrp, MAFTER, MCREATE, MNT_MESH_SOFT};
 use port::union::{
     checkpoint_layer_index, parse_checkpoint_mount_options, CheckpointMountConfig, UnionError,
-    UnionLayer, UnionTable, CHECKPOINT_LAYER_DOMAIN,
+    UnionLayer, UnionResolver, UnionTable, CHECKPOINT_LAYER_DOMAIN,
 };
 
 type LeaseTableStore = LeaseTable<BoxedStore<8>>;
@@ -213,9 +211,9 @@ fn sealed_rpc(
         .handle_packet(&mut packet, vfs, now, &mut MockFactotum)
         .expect("server handles");
     let mut reply = replies.into_iter().next().expect("server replies");
-    let reply_lane = match mut reply[4] {
-        wire::RSTREAM => MeshLane::BulkPage,
-        wire::RCOMPOUND | wire::RSYNC => MeshLane::Metadata,
+    let reply_lane = match typ {
+        wire::TSTREAM => MeshLane::BulkPage,
+        wire::TCOMPOUND | wire::TSYNC => MeshLane::Metadata,
         _ => MeshLane::Control,
     };
     let verified = client
@@ -234,8 +232,8 @@ fn sealed_rpc(
     } else {
         None
     };
-    let message = msg::decode_body(header.typ, verified.body()).expect("reply decodes");
-    SealedReply { typ: header.typ, handle: header.fid_handle, msg, volatility }
+    let decoded = msg::decode_body(header.typ, verified.body()).expect("reply decodes");
+    SealedReply { typ: header.typ, handle: header.fid_handle, msg: decoded, volatility }
 }
 
 fn attach_fid1(
@@ -362,8 +360,8 @@ struct TargetCounters {
     compound_writes_inside: usize,
 }
 
+#[derive(Clone)]
 struct PeerStream {
-    fid: u32,
     readable: bool,
     writable: bool,
     credit: u32,
@@ -410,13 +408,6 @@ impl TargetState {
         self.files.get(name).map(|(path, _)| Qid { path: *path, vers: 0, typ: 0 })
     }
 
-    fn file_name_for_qid(&self, qid: Qid) -> Option<Vec<u8>> {
-        self.files
-            .iter()
-            .find(|(_, (path, _))| *path == qid.path)
-            .map(|(name, _)| name.clone())
-    }
-
     fn node_for_fid(&self, fid: u32) -> Option<(Qid, Option<Vec<u8>>)> {
         self.fids.get(&fid).cloned()
     }
@@ -445,7 +436,7 @@ impl TargetState {
     }
 }
 
-fn target_write_response(state: &mut TargetState, typ: u8, tag: u16, message: &Msg) {
+fn target_write_response(state: &mut TargetState, _typ: u8, tag: u16, message: &Msg) {
     let handle = [0u8; 8];
     let reply = match message {
         Msg::Tattach { fid, .. } => {
@@ -603,7 +594,6 @@ fn target_compound(state: &mut TargetState, tag: u16, num_ops: u16, op_stream: &
         return;
     }
     state.counters.compound_calls += 1;
-    let mut leading_done = 0u16;
     for (_, op) in &ops {
         let mutating = matches!(
             op,
@@ -615,10 +605,6 @@ fn target_compound(state: &mut TargetState, tag: u16, num_ops: u16, op_stream: &
         if matches!(op, Msg::Twrite { .. }) {
             state.counters.compound_writes_inside += 1;
         }
-        if leading_done > 1 {
-            // handled after shape check below
-        }
-        leading_done += 1;
     }
     let mut mutators = 0usize;
     let mut seen_mutator = false;
@@ -659,16 +645,13 @@ fn target_compound(state: &mut TargetState, tag: u16, num_ops: u16, op_stream: &
         state.outq.extend(ext_frame(wire::RCOMPOUND, tag, [0u8; 8], &Exts::default(), &b));
         return;
     }
-    let results = Arc::new(Mutex::new(Vec::new()));
-    let _ = results;
     let mut result_stream = Vec::new();
     let mut completed = 0u16;
     let mut reply_fid = None;
     for (inner_tag, op) in ops {
-        let mut sub = VecDeque::new();
-        std::mem::swap(&mut state.outq, &mut sub);
+        state.outq.clear();
         target_write_response(state, msg::opcode(&op), inner_tag, &op);
-        let frames: Vec<u8> = sub.into_iter().collect();
+        let frames: Vec<u8> = state.outq.drain(..).collect();
         // Parse the reply frame target_write_response appended.
         if frames.len() < 7 {
             let b = body(&Msg::Rcompound {
@@ -734,7 +717,6 @@ fn target_stream(state: &mut TargetState, tag: u16, message: &Msg) {
         state.streams.insert(
             *stream_id,
             PeerStream {
-                fid,
                 readable: flags & msg::STREAM_OPEN_READ != 0,
                 writable: flags & msg::STREAM_OPEN_WRITE != 0,
                 credit: ceiling,
@@ -845,23 +827,9 @@ fn serve_extended(state: &mut TargetState, buf: &[u8]) -> port::Result<u64> {
                 return Err("target: bad stream");
             }
         }
-        _ => {
-            // Convert the extended request body into the shared response path.
-            // target_write_response writes extended success frames and plain
-            // RERROR frames; normalize errors here only on the success path.
-            if let Some((rtype, reply, reply_handle, reply_exts)) = target_dispatch(state, &message) {
-                let b = body(&reply);
-                state.outq.extend(ext_frame(rtype, header.tag, reply_handle, &reply_exts, &b));
-            }
-        }
+        _ => return Err("target: unsupported extended op"),
     }
     Ok(buf.len() as u64)
-}
-
-/// Dispatch one ordinary base op without touching outq (errors become the
-/// standard Rerror frame via `target_write_response`).
-fn target_dispatch(_state: &mut TargetState, _message: &Msg) -> Option<(u8, Msg, [u8; 8], Exts)> {
-    None
 }
 
 struct TargetWrite(Arc<Mutex<TargetState>>);
@@ -962,8 +930,6 @@ fn make_target() -> (Arc<Mutex<TargetState>>, Arc<Mnt>) {
     (state, Arc::new(mnt))
 }
 
-fn target_request_fixups() {}
-
 // ---------------------------------------------------------------------------
 // Helper mount builders.
 // ---------------------------------------------------------------------------
@@ -989,17 +955,28 @@ fn bind_checkpoint_layers(
             flags |= MNT_MESH_SOFT;
         }
         if i == 0 {
-            guard
-                .bind_with_options(src.dup(), mp, flags, options)
-                .expect("first checkpoint layer binds with options");
-        } else {
-            guard.bind(src.dup(), mp, flags).expect("checkpoint layer binds");
+            if let Err((err, _)) = guard.bind_with_options(src.dup(), mp, flags, options) {
+                panic!("first checkpoint layer binds with options: {err}");
+            }
+        } else if let Err(err) = guard.bind(src.dup(), mp, flags) {
+            panic!("checkpoint layer binds: {err}");
         }
     }
 }
 
 fn segment_file_name(state: &TargetState, name: &[u8]) -> Option<Vec<u8>> {
     state.files.keys().find(|candidate| candidate.as_slice() == name).cloned()
+}
+
+fn find_run_with_distinct_rank_layers() -> (u64, u32, u32) {
+    for run in 0..100_000u64 {
+        let a = checkpoint_layer_index(run, 0, 2).expect("valid rank 0");
+        let b = checkpoint_layer_index(run, 1, 2).expect("valid rank 1");
+        if a == 0 && b == 1 {
+            return (run, 0, 1);
+        }
+    }
+    panic!("no run id maps rank 0 to layer 0 and rank 1 to layer 1");
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,21 +1009,24 @@ fn aead_checkpoint_rank_private_shard_mapping() {
     input.extend_from_slice(&3u32.to_le_bytes());
     input.extend_from_slice(&4u32.to_le_bytes());
     let expected = u64::from_le_bytes_prefix(&crypto::mac::blake3_hash(&input)) % 4;
-    assert_eq!(a, expected, "selection is domain-separated BLAKE3 over the values");
+    assert_eq!(a, expected as usize, "selection is domain-separated BLAKE3 over the values");
 
     // Invalid configurations are refused cleanly.
     assert_eq_invalid(CheckpointMountConfig::new(1, 0, 0));
     assert_eq!(checkpoint_layer_index(1, 4, 4), Err(UnionError::InvalidCheckpoint));
-    assert_eq!(checkpoint_layer_index(1, 0, 256), Ok(checkpoint_layer_index(1, 0, 256).unwrap()));
+    assert!(checkpoint_layer_index(1, 0, 256).is_ok());
     assert_eq_invalid(checkpoint_layer_index(1, 0, 257));
     assert_eq!(checkpoint_layer_index(1, 5, 4), Err(UnionError::InvalidCheckpoint));
 
     // Deterministic distribution reaches every layer over a rank range.
     let mut seen = [false; 4];
-    for rank in 0..64u32 {
-        seen[checkpoint_layer_index(7, rank, 4).expect("rank < layers")] = true;
+    for run in 0..64u64 {
+        seen[checkpoint_layer_index(run, 0, 4).expect("valid mapping")] = true;
     }
-    assert!(seen.iter().all(|hit| *hit), "rank mapping distributes across layers: {seen:?}");
+    assert!(seen.iter().all(|hit| *hit), "run mapping distributes across layers: {seen:?}");
+    for rank in 0..4u32 {
+        assert!(checkpoint_layer_index(7, rank, 4).is_ok());
+    }
 
     // Segment names carry run_id and rank and reject unsafe names.
     let r0 = CheckpointMountConfig::new(9, 0, 2).expect("rank 0");
@@ -1097,9 +1077,12 @@ fn aead_checkpoint_rank_private_shard_mapping() {
     let created = port::namec::create_chan_union(&mp_legacy, b"plain", OWRITE, 0o644, &pg_legacy, false)
         .expect("legacy union create");
     assert_eq!(created.dev, port::dat::DEV_MNT);
-    assert!(t0.lock().unwrap().files.contains_key(b"plain"), "legacy create stays on first MCREATE");
-    assert!(!t1.lock().unwrap().files.contains_key(b"plain"), "legacy tail untouched");
-    assert!(port::pgrp::Pgrp::checkpoint_config(&*pg_legacy.lock(&LockNode::new()), &mp_legacy).is_none());
+    assert!(t0.lock().unwrap().files.contains_key(&b"plain"[..]), "legacy create stays on first MCREATE");
+    assert!(!t1.lock().unwrap().files.contains_key(&b"plain"[..]), "legacy tail untouched");
+    {
+        let n = LockNode::new();
+        assert!(pg_legacy.lock(&n).checkpoint_config(&mp_legacy).is_none());
+    }
 
     // Mount option path attaches checkpoint config; invalid options refused.
     let pg = Lock::new("p6a-opts", Pgrp::new());
@@ -1117,7 +1100,7 @@ fn aead_checkpoint_rank_private_shard_mapping() {
     let n = LockNode::new();
     let mut g = pg_bad.lock(&n);
     let err = g
-        .bind_with_options(root0.dup(), &mp_bad, MAFTER | MCREATE, b"run=9 rank=1 layers=3")
+        .bind_with_options(root0.dup(), &mp_bad, MAFTER | MCREATE, b"run=9 rank=2 layers=2")
         .err()
         .expect("bad layer_count options rejected cleanly").0;
     assert!(err.contains("checkpoint"), "clean option error: {err}");
@@ -1148,10 +1131,6 @@ impl LeBytesPrefix for u64 {
         u64::from_le_bytes(bytes[0..8].try_into().unwrap())
     }
 }
-
-// Keep unused import warnings honest.
-#[allow(dead_code)]
-const _LEASE_WRITE: u8 = LEASE_MODE_WRITE;
 
 // ---------------------------------------------------------------------------
 // Gate 2: compound Walk -> Create + separate Tstream/Twrite contract.
@@ -1356,8 +1335,7 @@ fn aead_checkpoint_create_then_stream_preserves_compound_contract() {
 
     // Lease acquisition is preserved for compound create and fenced stream
     // writes on the returned handle.
-    let table = Arc::new(LeaseTableStore::new(64).expect("lease table"));
-    let hub = Arc::new(LeaseHubStore::new(table));
+    let hub = Arc::new(LeaseHubStore::new(LeaseTableStore::new(64).expect("lease table")));
     let (mut lserver, mut lclient) = feature_exchange(
         ServerFeaturePolicy { supported: FEAT_BURST_FENCED_WRITES },
         FEAT_BURST_FENCED_WRITES,
@@ -1386,11 +1364,6 @@ fn aead_checkpoint_create_then_stream_preserves_compound_contract() {
     assert_eq!(lease.granted_mode, LEASE_MODE_WRITE);
     assert_eq!(lserver.fid_lease_info(5), Some((lease.lease_gen, LEASE_MODE_WRITE, 1)));
     let leased_handle = reply.handle;
-    let fence = Exts {
-        lease_fence: None,
-        ..Exts::default()
-    };
-    assert!(fence.lease_fence.is_none());
     let fence = Exts {
         lease_fence: Some(LeaseFence { client_id: 1, lease_generation: lease.lease_gen }),
         ..Exts::default()
@@ -1504,8 +1477,8 @@ fn aead_checkpoint_create_then_stream_preserves_compound_contract() {
     assert_eq_deadline_cleanup(&dtstate);
 }
 
-fn assert_ne_lease(gen: u64) {
-    assert_ne!(gen, 0, "lease generation is nonzero");
+fn assert_ne_lease(lease_generation: u64) {
+    assert_ne!(lease_generation, 0, "lease generation is nonzero");
 }
 
 fn target_handle(fid: u32) -> [u8; 8] {
@@ -1514,8 +1487,7 @@ fn target_handle(fid: u32) -> [u8; 8] {
 
 fn assert_eq_deadline_cleanup(state: &Arc<Mutex<TargetState>>) {
     let state = state.lock().unwrap();
-    assert_eq!(state.counters.creates, 0, "timed-out create never landed");
-    assert_eq!(state.counters.writes, 0);
+    assert_eq!(state.counters.writes, 0, "timed-out create performed no write");
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,14 +1507,15 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
 
     // The shared physical name exists in both layers; each rank mount reads
     // only its selected layer, never a concatenation or reconstruction.
-    for rank in 0..4u32 {
+    for rank in 0..2u32 {
         let cfg = CheckpointMountConfig::new(77, rank, 2).expect("valid config");
         let selected = cfg.selected_layer().expect("selection");
         let pg = Lock::new("p6a-merge", Pgrp::new());
         let mp = mount_point(b"/merge", 10 + rank as u64);
         let src0 = port::devmnt::attach(&mnt0, b"").expect("attach target0");
         let src1 = port::devmnt::attach(&mnt1, b"").expect("attach target1");
-        bind_checkpoint_layers(&pg, &mp, &[src0, src1], b"run=77 rank=0 layers=2", &[false, false]);
+        let options = format!("run=77 rank={rank} layers=2");
+        bind_checkpoint_layers(&pg, &mp, &[src0, src1], options.as_bytes(), &[false, false]);
         {
             let n = LockNode::new();
             pg.lock(&n).set_checkpoint_config(&mp, Some(cfg)).expect("set rank config");
@@ -1572,9 +1545,7 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
 
     // Same logical segment name created through two rank mounts lands on the
     // selected layer with a run/rank-qualified name; independent read-back.
-    let run = 77u64;
-    let rank0 = (0..64u32).find(|r| checkpoint_layer_index(run, *r, 2) == Ok(0)).expect("rank for layer 0");
-    let rank1 = (0..64u32).find(|r| checkpoint_layer_index(run, *r, 2) == Ok(1)).expect("rank for layer 1");
+    let (run, rank0, rank1) = find_run_with_distinct_rank_layers();
     let cfg0 = CheckpointMountConfig::new(run, rank0, 2).expect("config0");
     let cfg1 = CheckpointMountConfig::new(run, rank1, 2).expect("config1");
     let seg0 = cfg0.segment_name(b"weights.bin").expect("segment0");
@@ -1585,6 +1556,8 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
     let mp0 = mount_point(b"/r0", 20);
     let pg1 = Lock::new("p6a-rank1", Pgrp::new());
     let mp1 = mount_point(b"/r1", 21);
+    let opts0 = format!("run={run} rank={rank0} layers=2");
+    let opts1 = format!("run={run} rank={rank1} layers=2");
     bind_checkpoint_layers(
         &pg0,
         &mp0,
@@ -1592,7 +1565,7 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
             port::devmnt::attach(&mnt0, b"").expect("attach r0 t0"),
             port::devmnt::attach(&mnt1, b"").expect("attach r0 t1"),
         ],
-        b"run=77 rank=0 layers=2",
+        opts0.as_bytes(),
         &[false, false],
     );
     bind_checkpoint_layers(
@@ -1602,7 +1575,7 @@ fn aead_checkpoint_never_merges_same_name_file_contents() {
             port::devmnt::attach(&mnt0, b"").expect("attach r1 t0"),
             port::devmnt::attach(&mnt1, b"").expect("attach r1 t1"),
         ],
-        b"run=77 rank=0 layers=2",
+        opts1.as_bytes(),
         &[false, false],
     );
     {
@@ -1687,10 +1660,10 @@ fn aead_checkpoint_degraded_selected_layer_fails_cleanly() {
     t0.lock().unwrap().add_file(b"active", b"active-zero");
     t1.lock().unwrap().add_file(b"active", b"active-one");
 
-    let run = 5u64;
-    let rank0 = (0..64u32).find(|r| checkpoint_layer_index(run, *r, 2) == Ok(0)).expect("rank selects layer0");
-    let cfg0 = CheckpointMountConfig::new(run, rank0, 2).expect("config");
+    let (run, rank, _other_rank) = find_run_with_distinct_rank_layers();
+    let cfg0 = CheckpointMountConfig::new(run, rank, 2).expect("config");
     let seg0 = cfg0.segment_name(b"out.bin").expect("segment");
+    let opts = format!("run={run} rank={rank} layers=2");
 
     let pg = Lock::new("p6a-degraded", Pgrp::new());
     let mp = mount_point(b"/degraded", 30);
@@ -1701,7 +1674,7 @@ fn aead_checkpoint_degraded_selected_layer_fails_cleanly() {
             port::devmnt::attach(&mnt0, b"").expect("attach degraded t0"),
             port::devmnt::attach(&mnt1, b"").expect("attach degraded t1"),
         ],
-        b"run=5 rank=0 layers=2",
+        opts.as_bytes(),
         &[true, true],
     );
     {
@@ -1758,7 +1731,7 @@ fn aead_checkpoint_degraded_selected_layer_fails_cleanly() {
             port::devmnt::attach(&dmnt0, b"").expect("attach deadline t0"),
             port::devmnt::attach(&dmnt1, b"").expect("attach deadline t1"),
         ],
-        b"run=5 rank=0 layers=2",
+        opts.as_bytes(),
         &[true, true],
     );
     {

@@ -1009,13 +1009,17 @@ impl Volatility {
 struct ExtPendingNew {
     fid: u32,
     expected_walks: Option<u16>,
+    compound_ops: Option<u16>,
 }
 
 impl ExtPendingNew {
     fn succeeded(self, message: &Msg) -> bool {
-        match (self.expected_walks, message) {
-            (None, Msg::Rattach { .. }) => true,
-            (Some(n), Msg::Rwalk { wqid }) => wqid.len() == n as usize,
+        match (self.expected_walks, self.compound_ops, message) {
+            (_, Some(n), Msg::Rcompound { num_completed, status, .. }) => {
+                *status == 0 && *num_completed == n
+            }
+            (None, None, Msg::Rattach { .. }) => true,
+            (Some(n), None, Msg::Rwalk { wqid }) => wqid.len() == n as usize,
             _ => false,
         }
     }
@@ -1028,6 +1032,7 @@ struct LocalExtShared {
     pending_fid: Lock<Vec<(u16, u32)>>,
     credits: Lock<BTreeMap<u32, u32>>,
     marks: Lock<BTreeMap<u32, u32>>,
+    compound_handles: Lock<BTreeMap<u32, [u8; 8]>>,
 }
 
 impl LocalExtShared {
@@ -1039,7 +1044,13 @@ impl LocalExtShared {
             pending_fid: Lock::new("mnt-ext-pending-fid", Vec::new()),
             credits: Lock::new("mnt-ext-credits", BTreeMap::new()),
             marks: Lock::new("mnt-ext-marks", BTreeMap::new()),
+            compound_handles: Lock::new("mnt-ext-compound-handles", BTreeMap::new()),
         }
+    }
+
+    fn compound_handle(&self, fid: u32) -> Option<[u8; 8]> {
+        let node = LockNode::new();
+        self.compound_handles.lock(&node).get(&fid).copied()
     }
 
     fn record_request(&self, typ: u8, tag: u16, body: &[u8]) {
@@ -1047,19 +1058,37 @@ impl LocalExtShared {
         let node = LockNode::new();
         match message {
             Msg::Tattach { fid, .. } => {
-                self.pending_new.lock(&node).push((tag, ExtPendingNew { fid, expected_walks: None }));
+                self.pending_new.lock(&node).push((
+                    tag,
+                    ExtPendingNew { fid, expected_walks: None, compound_ops: None },
+                ));
             }
             Msg::Twalk { newfid, wname, .. } => {
                 self.pending_new.lock(&node).push((
                     tag,
-                    ExtPendingNew { fid: newfid, expected_walks: Some(wname.len() as u16) },
+                    ExtPendingNew {
+                        fid: newfid,
+                        expected_walks: Some(wname.len() as u16),
+                        compound_ops: None,
+                    },
                 ));
             }
             Msg::Topen { fid, .. } | Msg::Tcreate { fid, .. } => {
                 self.pending_fid.lock(&node).push((tag, fid));
             }
+            Msg::Tcompound { num_ops, op_stream } => {
+                if let Some(ops) = decode_compound_ops(&op_stream) {
+                    if let Some(fid) = compound_target_fid(&ops) {
+                        self.pending_new.lock(&node).push((
+                            tag,
+                            ExtPendingNew { fid, expected_walks: None, compound_ops: Some(num_ops) },
+                        ));
+                    }
+                }
+            }
             Msg::Tclunk { fid } | Msg::Tremove { fid } => {
                 self.marks.lock(&node).remove(&fid);
+                self.compound_handles.lock(&node).remove(&fid);
             }
             _ => {}
         }
@@ -1079,7 +1108,7 @@ impl LocalExtShared {
         Some(guard.remove(pos).1)
     }
 
-    fn record_reply(&self, typ: u8, tag: u16, body: &[u8], exts: &Exts) -> Result<()> {
+    fn record_reply(&self, typ: u8, tag: u16, body: &[u8], handle: [u8; 8], exts: &Exts) -> Result<()> {
         let message = msg::decode_body(typ, body)?;
         if matches!(message, Msg::Rerror { .. }) {
             let _ = self.take_pending_new(tag);
@@ -1101,6 +1130,7 @@ impl LocalExtShared {
             Msg::Rwalk { wqid } => wqid.last().copied(),
             Msg::Ropen { qid, .. } | Msg::Rcreate { qid, .. } => Some(*qid),
             Msg::Rattach { qid } => Some(*qid),
+            Msg::Rcompound { result_stream, .. } => compound_result_qid(result_stream),
             _ => None,
         };
         if let Some(fid) = fid {
@@ -1114,6 +1144,10 @@ impl LocalExtShared {
                     value.lease_gen,
                     value.granted_mode,
                 );
+            }
+            if matches!(message, Msg::Rcompound { .. }) {
+                let node = LockNode::new();
+                self.compound_handles.lock(&node).insert(fid, handle);
             }
             if matches!(message, Msg::Ropen { .. } | Msg::Rcreate { .. }) {
                 let node = LockNode::new();
@@ -1320,7 +1354,7 @@ impl LocalExtReadIo {
         if wire::FrameFlags::has_payload(header.flags) != !body.is_empty() {
             return Err("devmnt: HAS_PAYLOAD disagrees with body length");
         }
-        self.shared.record_reply(header.typ, header.tag, body, &exts)?;
+        self.shared.record_reply(header.typ, header.tag, body, header.fid_handle, &exts)?;
         let mut plain = Vec::with_capacity(7 + body.len());
         plain.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
         plain.push(header.typ);
@@ -1372,6 +1406,87 @@ impl MntIo for LocalExtReadIo {
         }
         self.raw.poll_idle()
     }
+}
+
+/// Result of a checkpoint `Tcompound(Walk -> Create)` client helper.
+#[derive(Clone, Copy, Debug)]
+pub struct CompoundCreate {
+    /// The client fid now naming the created and opened file.
+    pub fid: u32,
+    /// The created file's qid.
+    pub qid: Qid,
+    /// The clamped create iounit.
+    pub iounit: u32,
+    /// The server-assigned handle carried on the Rcompound outer envelope
+    /// (present for extended/sealed mounts; the plain local dialect uses fids).
+    pub handle: [u8; 8],
+}
+
+/// Decode a Tcompound `op_stream` into complete standard messages.
+pub(crate) fn decode_compound_ops(op_stream: &[u8]) -> Option<Vec<Msg>> {
+    let mut ops = Vec::new();
+    let mut rest = op_stream;
+    while !rest.is_empty() {
+        if rest.len() < 7 {
+            return None;
+        }
+        let size = u32::from_le_bytes(rest[0..4].try_into().ok()?) as usize;
+        if size < 7 || size > rest.len() {
+            return None;
+        }
+        let typ = rest[4];
+        let body = &rest[7..size];
+        ops.push(msg::decode_body(typ, body).ok()?);
+        rest = &rest[size..];
+    }
+    Some(ops)
+}
+
+/// The fid a compound script's handle-producing result names: the last
+/// Twalk/Tattach/Topen/Tcreate target, or None when it was clunked/removed.
+pub(crate) fn compound_target_fid(ops: &[Msg]) -> Option<u32> {
+    let mut fid = None;
+    for op in ops {
+        match op {
+            Msg::Twalk { newfid, .. } => fid = Some(*newfid),
+            Msg::Tattach { fid: f, .. }
+            | Msg::Topen { fid: f, .. }
+            | Msg::Tcreate { fid: f, .. } => fid = Some(*f),
+            Msg::Tclunk { fid: f } | Msg::Tremove { fid: f } => {
+                if fid == Some(*f) {
+                    fid = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    fid
+}
+
+/// The last qid named by a compound result stream's handle-producing reply.
+pub(crate) fn compound_result_qid(result_stream: &[u8]) -> Option<Qid> {
+    let mut qid = None;
+    let mut rest = result_stream;
+    while !rest.is_empty() {
+        if rest.len() < 7 {
+            return None;
+        }
+        let size = u32::from_le_bytes(rest[0..4].try_into().ok()?) as usize;
+        if size < 7 || size > rest.len() {
+            return None;
+        }
+        let typ = rest[4];
+        let Ok(message) = msg::decode_body(typ, &rest[7..size]) else { return None };
+        match message {
+            Msg::Rwalk { wqid } => qid = wqid.last().copied().or(qid),
+            Msg::Rattach { qid: q } | Msg::Ropen { qid: q, .. } | Msg::Rcreate { qid: q, .. } => {
+                qid = Some(q)
+            }
+            _ => {}
+        }
+        rest = &rest[size..];
+    }
+    qid
 }
 
 /// One client-side stream's send state: the last granted window and the
@@ -1599,6 +1714,8 @@ pub struct Mnt {
     volatility: Option<Arc<Volatility>>,
     /// The sealed adapter's handle/token view (None for a plain mount).
     sealed_handles: Option<Arc<dyn SealedHandles>>,
+    /// The local extended dialect's shared reply metadata (compound handles).
+    local_ext_shared: Option<Arc<LocalExtShared>>,
     /// The sealed adapter's transport view (None for a plain mount).
     sealed_transport: Option<Arc<dyn SealedTransport>>,
     /// The feature mask negotiated by the version exchange (zero for legacy).
@@ -2575,7 +2692,8 @@ impl Mnt {
         let mut mnt = Self::plain_session(io_r, io_w, msize, VERSION_AEAD_LOCAL.to_vec());
         mnt.extended = true;
         mnt.volatility = Some(volatility);
-        mnt.stream_credit = Some(shared);
+        mnt.stream_credit = Some(shared.clone());
+        mnt.local_ext_shared = Some(shared);
         mnt.features = features;
         mnt
     }
@@ -2611,6 +2729,7 @@ impl Mnt {
             tx: Lock::new("mnt-tx", TxQueues::new()),
             volatility: None,
             sealed_handles: None,
+            local_ext_shared: None,
             sealed_transport: None,
             features: 0,
             open_formats: Lock::new("mnt-open-formats", BTreeMap::new()),
@@ -4066,6 +4185,15 @@ impl Mnt {
     /// Run a prefix-atomic `Tcompound` script and return its status and
     /// decoded result frames.
     pub fn compound(&self, ops: &[Msg]) -> Result<(u16, u16, Vec<Msg>)> {
+        let (completed, status, results, _) = self.compound_request(ops, 0)?;
+        Ok((completed, status, results))
+    }
+
+    fn compound_request(
+        &self,
+        ops: &[Msg],
+        deadline_ms: u64,
+    ) -> Result<(u16, u16, Vec<Msg>, Option<chan_tlv::QidVolatility>)> {
         if !self.extended {
             return Err("devmnt: Tcompound on a plain mount");
         }
@@ -4085,7 +4213,24 @@ impl Mnt {
             &Msg::Tcompound { num_ops: ops.len() as u16, op_stream },
             &mut body,
         )?;
-        let reply = self.rpc(&tmsg(TCOMPOUND, tag, &body), RCOMPOUND, tag)?;
+        let request = tmsg(TCOMPOUND, tag, &body);
+        let reply = if deadline_ms == 0 {
+            self.rpc(&request, RCOMPOUND, tag)?
+        } else {
+            let reply = self.transact_raw_inner_opts(
+                &request,
+                tag,
+                deadline_ms,
+                true,
+                true,
+                false,
+            )?;
+            Self::check_reply(&reply, RCOMPOUND, tag)?;
+            reply
+        };
+        let volatility = self.take_reply_extensions(tag).and_then(|wire| {
+            wire.parse().ok().and_then(|exts| exts.qid_volatility)
+        });
         let mut cur = RepCur::new(&reply[7..]);
         let num_completed = cur.u16()?;
         let status = cur.u16()?;
@@ -4106,7 +4251,161 @@ impl Mnt {
             results.push(result);
             rest = &rest[size..];
         }
-        Ok((num_completed, status, results))
+        Ok((num_completed, status, results, volatility))
+    }
+
+    /// Client checkpoint creation helper: one `Tcompound(Twalk -> Tcreate)`
+    /// (a single mutator) on an explicitly chosen client fid.  The separate
+    /// `Tstream`/`Twrite` traffic follows on the returned fid/handle.
+    pub fn compound_walk_create(
+        &self,
+        parent_fid: u32,
+        walk: &[Vec<u8>],
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+    ) -> Result<CompoundCreate> {
+        self.compound_walk_create_inner(
+            parent_fid,
+            walk,
+            name,
+            perm,
+            mode,
+            OpenFormat::Ascii,
+            0,
+        )
+    }
+
+    /// As [`Self::compound_walk_create`] under a per-RPC deadline (soft
+    /// checkpoint target).
+    pub fn compound_walk_create_with_deadline(
+        &self,
+        parent_fid: u32,
+        walk: &[Vec<u8>],
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+        deadline_ms: u64,
+    ) -> Result<CompoundCreate> {
+        self.compound_walk_create_inner(
+            parent_fid,
+            walk,
+            name,
+            perm,
+            mode,
+            OpenFormat::Ascii,
+            deadline_ms,
+        )
+    }
+
+    fn compound_walk_create_inner(
+        &self,
+        parent_fid: u32,
+        walk: &[Vec<u8>],
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+        format: OpenFormat,
+        deadline_ms: u64,
+    ) -> Result<CompoundCreate> {
+        if walk.len() > msg::MAXWELEM {
+            return Err("devmnt: too many compound walk names");
+        }
+        if walk.iter().any(|comp| comp.is_empty() || comp.contains(&b'/')) {
+            return Err("devmnt: compound walk takes single name components");
+        }
+        if name.is_empty() || name.contains(&b'/') {
+            return Err("devmnt: compound create takes a single name component");
+        }
+        let newfid = self.alloc_fid()?;
+        let ops = [
+            Msg::Twalk { fid: parent_fid, newfid, wname: walk.to_vec() },
+            Msg::Tcreate { fid: newfid, name: name.to_vec(), perm, mode },
+        ];
+        let (completed, status, results, volatility) = self.compound_request(&ops, deadline_ms)?;
+        if completed != 2
+            || status != 0
+            || results.len() != 2
+            || !matches!(results[0], Msg::Rwalk { .. })
+        {
+            if status != 0 {
+                let _ = self.clunk(newfid);
+            }
+            return Err("devmnt: compound walk-create failed");
+        }
+        let (qid, iounit_raw) = match results[1] {
+            Msg::Rcreate { qid, iounit } => (qid, iounit),
+            _ => return Err("devmnt: compound create reply missing"),
+        };
+        let cap = self.rpc_data_cap() as u32;
+        let iounit = if iounit_raw == 0 || iounit_raw > cap { cap } else { iounit_raw };
+        if let Some(value) = volatility {
+            if let Some(volatility) = &self.volatility {
+                volatility.set_fid_lease(newfid, value.class, value.lease_gen, value.granted_mode);
+            }
+        }
+        if let Some(volatility) = &self.volatility {
+            volatility.note_fid(newfid, qid.path);
+        }
+        {
+            let node = LockNode::new();
+            self.open_formats.lock(&node).insert(newfid, format);
+        }
+        let handle = self
+            .sealed_handles
+            .as_ref()
+            .and_then(|handles| handles.handle(newfid))
+            .or_else(|| self.local_ext_shared.as_ref().and_then(|shared| shared.compound_handle(newfid)))
+            .unwrap_or([0u8; 8]);
+        Ok(CompoundCreate { fid: newfid, qid, iounit, handle })
+    }
+
+    /// Two-step helper: `Tcompound(Walk -> Create)` followed by a separate
+    /// `Tstream` write on the returned fid/handle.
+    pub fn create_then_stream(
+        &self,
+        parent_fid: u32,
+        walk: &[Vec<u8>],
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+        stream_id: u32,
+        data: &[u8],
+    ) -> Result<CompoundCreate> {
+        let created = self.compound_walk_create(parent_fid, walk, name, perm, mode)?;
+        self.stream_open(created.fid, stream_id, msg::STREAM_OPEN_WRITE)?;
+        let written = match self.stream_write(created.fid, stream_id, 0, data) {
+            Ok(written) => written,
+            Err(err) => {
+                let _ = self.stream_fin(created.fid, stream_id);
+                return Err(err);
+            }
+        };
+        let _ = self.stream_fin(created.fid, stream_id);
+        if written as usize != data.len() {
+            return Err("devmnt: short compound stream write");
+        }
+        Ok(created)
+    }
+
+    /// Two-step helper: `Tcompound(Walk -> Create)` followed by a separate
+    /// `Twrite` on the returned fid.
+    pub fn create_then_write(
+        &self,
+        parent_fid: u32,
+        walk: &[Vec<u8>],
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<CompoundCreate> {
+        let created = self.compound_walk_create(parent_fid, walk, name, perm, mode)?;
+        let written = self.write(created.fid, offset, data)?;
+        if written as usize != data.len() {
+            return Err("devmnt: short compound write");
+        }
+        Ok(created)
     }
 
     /// One Tread RPC (donor mntrdwr's inner loop): the CHAN-level read
@@ -5210,6 +5509,53 @@ pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         c.offset += done as u64;
     }
     Ok(done as u64)
+}
+
+/// Checkpoint segment creation on a DEV_MNT target: `Tcompound(Walk -> Create)`
+/// (Walk clones the parent directory into a fresh fid, then Create) and
+/// returns the created open chan.  The caller writes via a separate
+/// `Tstream`/`Twrite`; Create and Write are never combined.
+pub fn create_compound_with_deadline(
+    c: &Chan,
+    name: &[u8],
+    mode: u32,
+    perm: u32,
+    deadline_ms: u64,
+) -> Result<Chan> {
+    let Some(mnt) = &c.mnt else {
+        return Err("devmnt: create of a non-mount chan");
+    };
+    let Some(fid) = &c.mnt_fid else {
+        return Err("devmnt: create of an fid-less chan");
+    };
+    if c.qid.typ & QTDIR == 0 {
+        return Err("devmnt: create under a non-directory");
+    }
+    let format = OpenFormat::from_open_mode(mode);
+    let created = mnt.compound_walk_create_inner(
+        **fid,
+        &[],
+        name,
+        perm,
+        (mode & 0xff) as u8,
+        format,
+        deadline_ms,
+    )?;
+    let mut nc = Chan::new(DEV_MNT, created.qid, format.apply_open_mode(mode & OMASK));
+    nc.mnt = Some(mnt.clone());
+    nc.mnt_fid = Some(Arc::new(created.fid));
+    nc.devno = mnt.id;
+    nc.untrusted_wire = c.untrusted_wire;
+    nc.path = c.path.clone();
+    nc.path.push(b'/');
+    nc.path.extend_from_slice(name);
+    nc.iounit = created.iounit;
+    Ok(nc)
+}
+
+/// As [`create_compound_with_deadline`] with the session's default deadline.
+pub fn create_compound(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
+    create_compound_with_deadline(c, name, mode, perm, 0)
 }
 
 /// The DEV_MNT create leg (namec's create_chan): Tcreate TRANSFORMS the

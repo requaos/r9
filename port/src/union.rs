@@ -18,6 +18,7 @@
 //! `#[forbid(unsafe_code)]`: the route shard is the safe `TphtStore` seam.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -39,6 +40,165 @@ pub const MNT_MESH_SOFT: u32 = 0x0020;
 
 const ROUTE_SOFT: u8 = 0x01;
 const ROUTE_DYNAMIC: u8 = 0x02;
+
+/// Domain label for rank-private checkpoint layer selection (spec §8).
+pub const CHECKPOINT_LAYER_DOMAIN: &[u8] = b"r9 9p2000.aead checkpoint layer v1";
+
+/// The largest layer_count accepted by the rank-private sharding config
+/// (union route entries carry a one-byte layer index).
+pub const MAX_CHECKPOINT_LAYERS: u32 = 256;
+
+/// Rank-private checkpoint mount configuration: `(run_id, rank, layer_count)`.
+///
+/// This is sharding metadata only: it selects one rank-private target layer
+/// and never claims shared-file reconstruction (P6B requires a separate
+/// byte-range manifest specification).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointMountConfig {
+    pub run_id: u64,
+    pub rank: u32,
+    pub layer_count: u32,
+}
+
+impl CheckpointMountConfig {
+    /// Construct and validate a checkpoint mount config.
+    pub fn new(run_id: u64, rank: u32, layer_count: u32) -> Result<CheckpointMountConfig, UnionError> {
+        let config = CheckpointMountConfig { run_id, rank, layer_count };
+        config.validate().map(|()| config)
+    }
+
+    /// Refuse zero/oversized layer_count and rank >= layer_count.
+    pub fn validate(&self) -> Result<(), UnionError> {
+        if self.layer_count == 0
+            || self.layer_count > MAX_CHECKPOINT_LAYERS
+            || self.rank >= self.layer_count
+        {
+            return Err(UnionError::InvalidCheckpoint);
+        }
+        Ok(())
+    }
+
+    /// The selected layer index in `0..layer_count`, domain-separated BLAKE3.
+    pub fn selected_layer(&self) -> Result<usize, UnionError> {
+        checkpoint_layer_index(self.run_id, self.rank, self.layer_count)
+    }
+
+    /// Parsed checkpoint mount options; empty options mean legacy mode.
+    pub fn parse(options: &[u8]) -> Result<Option<CheckpointMountConfig>, UnionError> {
+        parse_checkpoint_mount_options(options)
+    }
+
+    /// Include run_id and rank in the physical segment name so independent
+    /// rank layers never rely on same-name file merging.
+    pub fn segment_name(&self, logical: &[u8]) -> Result<Vec<u8>, UnionError> {
+        checkpoint_segment_name(self, logical)
+    }
+}
+
+/// Select the rank-private layer index using BLAKE3 over an explicit domain
+/// label and fixed-width little-endian `(run_id, rank, layer_count)` values.
+pub fn checkpoint_layer_index(
+    run_id: u64,
+    rank: u32,
+    layer_count: u32,
+) -> Result<usize, UnionError> {
+    let config = CheckpointMountConfig { run_id, rank, layer_count };
+    config.validate()?;
+    let mut input = Vec::with_capacity(CHECKPOINT_LAYER_DOMAIN.len() + 1 + 16);
+    input.extend_from_slice(CHECKPOINT_LAYER_DOMAIN);
+    input.push(0);
+    input.extend_from_slice(&run_id.to_le_bytes());
+    input.extend_from_slice(&rank.to_le_bytes());
+    input.extend_from_slice(&layer_count.to_le_bytes());
+    let digest = crypto::mac::blake3_hash(&input);
+    let value = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    Ok((value % layer_count as u64) as usize)
+}
+
+/// Validate that the mount declares exactly `target_count` rank-private
+/// target layers and return the selected target index.
+pub fn select_checkpoint_target(
+    config: &CheckpointMountConfig,
+    target_count: usize,
+) -> Result<usize, UnionError> {
+    config.validate()?;
+    if target_count == 0 || config.layer_count as usize != target_count {
+        return Err(UnionError::InvalidCheckpoint);
+    }
+    config.selected_layer()
+}
+
+/// Build the run/rank-qualified segment name for a rank-private checkpoint
+/// file.  The logical name must be one safe 9P name component.
+pub fn checkpoint_segment_name(
+    config: &CheckpointMountConfig,
+    logical: &[u8],
+) -> Result<Vec<u8>, UnionError> {
+    config.validate()?;
+    if logical.is_empty() || logical.contains(&b'/') || logical.contains(&0) {
+        return Err(UnionError::InvalidCheckpoint);
+    }
+    let prefix = format!("run-{}-rank-{}-", config.run_id, config.rank);
+    let mut name = Vec::with_capacity(prefix.len() + logical.len());
+    name.extend_from_slice(prefix.as_bytes());
+    name.extend_from_slice(logical);
+    Ok(name)
+}
+
+/// Parse checkpoint mount options.  Empty (or whitespace-only) input means a
+/// legacy mount (`Ok(None)`).  Accepted words: optional `checkpoint` marker,
+/// then `run=<u64>`/`run_id=<u64>`, `rank=<u32>`, `layers=<u32>`/`layer_count=<u32>`.
+pub fn parse_checkpoint_mount_options(
+    options: &[u8],
+) -> Result<Option<CheckpointMountConfig>, UnionError> {
+    let text = core::str::from_utf8(options).map_err(|_| UnionError::InvalidCheckpoint)?;
+    let mut saw_word = false;
+    let mut run_id = None;
+    let mut rank = None;
+    let mut layer_count = None;
+    for word in text.split_whitespace() {
+        if !saw_word && word == "checkpoint" {
+            saw_word = true;
+            continue;
+        }
+        saw_word = true;
+        let (key, value) = word.split_once('=').ok_or(UnionError::InvalidCheckpoint)?;
+        if value.is_empty() {
+            return Err(UnionError::InvalidCheckpoint);
+        }
+        match key {
+            "run" | "run_id" => {
+                if run_id.is_some() {
+                    return Err(UnionError::InvalidCheckpoint);
+                }
+                run_id = Some(value.parse::<u64>().map_err(|_| UnionError::InvalidCheckpoint)?);
+            }
+            "rank" => {
+                if rank.is_some() {
+                    return Err(UnionError::InvalidCheckpoint);
+                }
+                rank = Some(value.parse::<u32>().map_err(|_| UnionError::InvalidCheckpoint)?);
+            }
+            "layers" | "layer_count" => {
+                if layer_count.is_some() {
+                    return Err(UnionError::InvalidCheckpoint);
+                }
+                layer_count =
+                    Some(value.parse::<u32>().map_err(|_| UnionError::InvalidCheckpoint)?);
+            }
+            _ => return Err(UnionError::InvalidCheckpoint),
+        }
+    }
+    if !saw_word {
+        return Ok(None);
+    }
+    let (Some(run_id), Some(rank), Some(layer_count)) = (run_id, rank, layer_count) else {
+        return Err(UnionError::InvalidCheckpoint);
+    };
+    CheckpointMountConfig::new(run_id, rank, layer_count).map(Some)
+}
 
 /// Deterministic placeholder local node identity for union RAS events.
 pub const UNION_RAS_SOURCE_NODE_ID: [u8; 16] = *b"r9.union.node\0\0\0";
@@ -295,6 +455,10 @@ pub enum UnionError {
     TimedOut,
     /// The route table could not store the winner.
     NoMemory,
+    /// Invalid checkpoint mount configuration or segment name.
+    InvalidCheckpoint,
+    /// The selected checkpoint layer is degraded; never relocate output.
+    DegradedSelectedLayer,
 }
 
 /// One layer's answer, in the order the dispatcher completed it.
@@ -340,6 +504,15 @@ pub trait UnionResolver: Send + Sync {
     /// Mark `layer` degraded and invalidate its cached routes, so a stale
     /// route pointing at a silent soft peer misses on the next walk.
     fn mark_degraded_and_invalidate(&self, layer: usize);
+
+    /// Whether the layer is currently marked degraded (checkpoint active
+    /// layer selection must fail closed rather than fail over).
+    fn is_layer_degraded(&self, _layer: usize) -> bool {
+        false
+    }
+
+    /// Clear a soft-mount degradation mark (keepalive recovery).
+    fn mark_layer_healthy(&self, _layer: usize) {}
 }
 
 impl<S: TphtStore<4>> UnionResolver for UnionTable<S> {
@@ -355,6 +528,14 @@ impl<S: TphtStore<4>> UnionResolver for UnionTable<S> {
 
     fn mark_degraded_and_invalidate(&self, layer: usize) {
         UnionTable::mark_degraded_and_invalidate(self, layer);
+    }
+
+    fn is_layer_degraded(&self, layer: usize) -> bool {
+        UnionTable::is_degraded(self, layer)
+    }
+
+    fn mark_layer_healthy(&self, layer: usize) {
+        UnionTable::mark_healthy(self, layer);
     }
 }
 

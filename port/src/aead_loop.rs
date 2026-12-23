@@ -1123,13 +1123,18 @@ struct PendingNewFid {
     fid: u32,
     /// `None` for `Tattach`; `Some(nwname)` for `Twalk`.
     expected_walks: Option<u16>,
+    /// `Some(num_ops)` for a handle-producing `Tcompound` reply.
+    compound_ops: Option<u16>,
 }
 
 impl PendingNewFid {
     fn succeeded(self, message: &Msg) -> bool {
-        match (self.expected_walks, message) {
-            (None, Msg::Rattach { .. }) => true,
-            (Some(nwname), Msg::Rwalk { wqid }) => wqid.len() == nwname as usize,
+        match (self.expected_walks, self.compound_ops, message) {
+            (_, Some(num_ops), Msg::Rcompound { num_completed, status, .. }) => {
+                *status == 0 && *num_completed == num_ops
+            }
+            (None, None, Msg::Rattach { .. }) => true,
+            (Some(nwname), None, Msg::Rwalk { wqid }) => wqid.len() == nwname as usize,
             _ => false,
         }
     }
@@ -1370,6 +1375,9 @@ impl ClientSealed {
             Msg::Ropen { qid, .. } => Some(*qid),
             Msg::Rcreate { qid, .. } => Some(*qid),
             Msg::Rattach { qid } => Some(*qid),
+            Msg::Rcompound { result_stream, .. } => {
+                crate::devmnt::compound_result_qid(result_stream)
+            }
             _ => None,
         };
         if let Some(volatility) = &self.volatility
@@ -2054,6 +2062,7 @@ impl MntIo for SealedWriteIo {
                 | wire::RFAULT_ACK
                 | wire::TSYNC
                 | wire::RSYNC
+                | wire::TCOMPOUND
         ) && body.len() >= 4
         {
             Some(u32::from_le_bytes([body[0], body[1], body[2], body[3]]))
@@ -2064,6 +2073,15 @@ impl MntIo for SealedWriteIo {
             let newfid = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
             let nwname = u16::from_le_bytes([body[8], body[9]]);
             Some((newfid, nwname))
+        } else {
+            None
+        };
+        let compound_target = if typ == wire::TCOMPOUND {
+            msg::decode_body(typ, body).ok().and_then(|message| {
+                let Msg::Tcompound { num_ops, op_stream } = message else { return None };
+                let ops = crate::devmnt::decode_compound_ops(&op_stream)?;
+                crate::devmnt::compound_target_fid(&ops).map(|fid| (fid, num_ops))
+            })
         } else {
             None
         };
@@ -2187,13 +2205,27 @@ impl MntIo for SealedWriteIo {
         };
         if typ == wire::TATTACH {
             if let Some(fid) = fid {
-                self.sealed
-                    .record_pending(tag, PendingNewFid { fid, expected_walks: None });
+                self.sealed.record_pending(
+                    tag,
+                    PendingNewFid { fid, expected_walks: None, compound_ops: None },
+                );
             }
         }
         if let Some((newfid, nwname)) = walk_target {
-            self.sealed
-                .record_pending(tag, PendingNewFid { fid: newfid, expected_walks: Some(nwname) });
+            self.sealed.record_pending(
+                tag,
+                PendingNewFid {
+                    fid: newfid,
+                    expected_walks: Some(nwname),
+                    compound_ops: None,
+                },
+            );
+        }
+        if let Some((fid, num_ops)) = compound_target {
+            self.sealed.record_pending(
+                tag,
+                PendingNewFid { fid, expected_walks: None, compound_ops: Some(num_ops) },
+            );
         }
         if (typ == wire::TOPEN || typ == wire::TCREATE)
             && let Some(fid) = fid

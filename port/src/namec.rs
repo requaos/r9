@@ -48,7 +48,7 @@ use crate::errstr::{Words, namelenerror};
 use crate::devras::DEV_RAS;
 use crate::mcslock::{BusyCell, Lock, LockNode};
 use crate::pgrp::Pgrp;
-use crate::union::{ProbeAnswer, UnionError, UnionProbe};
+use crate::union::{CheckpointMountConfig, ProbeAnswer, UnionError, UnionProbe};
 
 /// Plan 9 Qid type byte (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -267,6 +267,72 @@ fn is_timeout_err(err: &Words) -> bool {
         || bytes == b"devmnt: read deadline expired"
         || bytes.windows(9).any(|w| w == b"timed out")
         || bytes.windows(16).any(|w| w == b"deadline expired")
+}
+
+/// Map the checkpoint mount configuration onto the chain's rank-private
+/// target layers (MCREATE members in a union; the sole member for a
+/// single-member mount) and return the selected chain index.  Refuses a
+/// layer_count mismatch, an absent target layer, or a degraded selected
+/// layer instead of relocating the rank's output.
+fn checkpoint_chain_index(
+    chain: &[MountEntry],
+    config: &CheckpointMountConfig,
+    cache: Option<&crate::pgrp::UnionCache>,
+) -> core::result::Result<usize, &'static str> {
+    config.validate().map_err(|_| "checkpoint: invalid layer configuration")?;
+    let is_union = chain.len() > 1;
+    let mut targets = Vec::new();
+    for (index, entry) in chain.iter().enumerate() {
+        if !is_union || entry.mflag & crate::dat::MCREATE != 0 {
+            targets.push(index);
+        }
+    }
+    if targets.is_empty() {
+        return Err("checkpoint: no rank-private target layer");
+    }
+    let selected = crate::union::select_checkpoint_target(config, targets.len())
+        .map_err(|_| "checkpoint: layer count does not match targets")?;
+    let index = targets[selected];
+    if cache.is_some_and(|cache| cache.is_layer_degraded(index)) {
+        return Err("checkpoint: selected layer degraded");
+    }
+    Ok(index)
+}
+
+/// Walk one component on the checkpoint mount's selected rank-private target
+/// layer.  Soft layers get the bounded probe deadline; a timeout marks the
+/// selected layer degraded through the union coordinator and fails closed
+/// (never falls through to another member).
+fn checkpoint_walk_layer(
+    c: &Chan,
+    chain: &[MountEntry],
+    config: &CheckpointMountConfig,
+    cache: Option<&crate::pgrp::UnionCache>,
+    name: &[u8],
+) -> core::result::Result<Chan, Words> {
+    let index = checkpoint_chain_index(chain, config, cache).map_err(Words::from)?;
+    let Some(member) = chain.get(index) else {
+        return Err(Words::from("checkpoint: selected layer is gone"));
+    };
+    legacy_gate(&member.to).map_err(|_| Words::from("permission denied: RFNOLEGACY"))?;
+    let mut base = member.to.op_clone();
+    base.path = c.path.clone();
+    let soft = member.mflag & MNT_MESH_SOFT != 0;
+    let walked = if soft {
+        dev_walk_with_deadline(&base, name, SOFT_PROBE_DEADLINE_MS)
+    } else {
+        dev_walk(&base, name)
+    };
+    match walked {
+        Ok(nc) => Ok(nc),
+        Err(err) if soft && is_timeout_err(&err) => {
+            if let Some(cache) = cache {
+                cache.mark_degraded_and_invalidate(index);
+            }
+            Err(Words::from("checkpoint: selected layer degraded"))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Both architectures' PREAD(50) and each union member use this dispatch.
@@ -704,14 +770,16 @@ fn namec_walk(
         if c.qid.typ & QTDIR == 0 {
             return Err(prefix_err(path, prev_end, Words::from("not a directory")));
         }
-        let (chain, union_cache) = if nomount {
-            (None, None)
+        let (chain, union_cache, checkpoint) = if nomount {
+            (None, None, None)
         } else {
             let node = LockNode::new();
             let guard = pg.lock(&node);
-            match guard.union_snapshot(c) {
-                Some((entries, cache)) => (Some(ChainSnap(entries)), Some(cache)),
-                None => (guard.chain_snapshot(c).map(ChainSnap), None),
+            match guard.checkpoint_snapshot(c) {
+                Some((entries, cache, checkpoint)) => {
+                    (Some(ChainSnap(entries)), cache, checkpoint)
+                }
+                None => (None, None, None),
             }
         };
         // "." is the devwalk Accept arm (9k dev.c devwalk:
@@ -751,7 +819,9 @@ fn namec_walk(
             continue;
         }
         if let Some(chain) = chain {
-            let walked = if let Some(cache) = &union_cache {
+            let walked = if let Some(config) = checkpoint {
+                checkpoint_walk_layer(c, chain.as_slice(), &config, union_cache.as_ref(), comp)
+            } else if let Some(cache) = &union_cache {
                 union_walk(c, comp, chain.as_slice(), cache)
             } else {
                 let mut walked = None;
@@ -1054,14 +1124,19 @@ pub fn walk_one_union(
     if nomount {
         return dev_walk(c, name);
     }
-    let (chain, union_cache) = {
+    let (chain, union_cache, checkpoint) = {
         let node = LockNode::new();
         let guard = pg.lock(&node);
-        match guard.union_snapshot(c) {
-            Some((entries, cache)) => (Some(ChainSnap(entries)), Some(cache)),
-            None => (guard.chain_snapshot(c).map(ChainSnap), None),
+        match guard.checkpoint_snapshot(c) {
+            Some((entries, cache, checkpoint)) => {
+                (Some(ChainSnap(entries)), cache, checkpoint)
+            }
+            None => (None, None, None),
         }
     };
+    if let (Some(chain), Some(config)) = (&chain, &checkpoint) {
+        return checkpoint_walk_layer(c, chain.as_slice(), config, union_cache.as_ref(), name);
+    }
     if let (Some(chain), Some(cache)) = (&chain, &union_cache) {
         return union_walk(c, name, chain.as_slice(), cache);
     }
@@ -1273,15 +1348,66 @@ pub fn create_chan_union(
     if nomount {
         return create_chan(c, name, mode, perm);
     }
-    let chain = {
+    let (chain, union_cache, checkpoint) = {
         let node = LockNode::new();
         let guard = pg.lock(&node);
-        guard.chain_snapshot(c).map(ChainSnap)
+        match guard.checkpoint_snapshot(c) {
+            Some((entries, cache, checkpoint)) => {
+                (Some(ChainSnap(entries)), cache, checkpoint)
+            }
+            None => (None, None, None),
+        }
     };
     let Some(chain) = chain else {
         return create_chan(c, name, mode, perm);
     };
     let entries = chain.as_slice();
+    if let Some(config) = checkpoint {
+        let index = checkpoint_chain_index(entries, &config, union_cache.as_ref())?;
+        let Some(entry) = entries.get(index) else {
+            return Err("checkpoint: selected layer is gone");
+        };
+        if legacy_refused(&entry.to) {
+            return Err("create: permission denied: RFNOLEGACY");
+        }
+        // Segment names include run_id and rank so independent rank layers
+        // never rely on same-name file merging.
+        let segment = config
+            .segment_name(name)
+            .map_err(|_| "checkpoint: invalid segment name")?;
+        let mut base = entry.to.op_clone();
+        base.path = c.path.clone();
+        let soft = entry.mflag & MNT_MESH_SOFT != 0;
+        let mut created = match base.dev {
+            DEV_MNT => {
+                let result = if soft {
+                    crate::devmnt::create_compound_with_deadline(
+                        &base,
+                        &segment,
+                        mode,
+                        perm,
+                        SOFT_PROBE_DEADLINE_MS,
+                    )
+                } else {
+                    crate::devmnt::create_compound(&base, &segment, mode, perm)
+                };
+                match result {
+                    Ok(created) => created,
+                    Err(err) if soft && is_timeout_err(&Words::from(err)) => {
+                        if let Some(cache) = &union_cache {
+                            cache.mark_degraded_and_invalidate(index);
+                        }
+                        return Err("checkpoint: selected layer degraded");
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            DEV_ENV | DEV_SRV => create_chan(&base, &segment, mode, perm)?,
+            _ => return Err("namec: device has no create"),
+        };
+        created.copen = true;
+        return Ok(created);
+    }
     let is_union = entries.len() > 1;
     let mut saw_mcreate = false;
     let mut refused = false;

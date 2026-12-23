@@ -184,6 +184,15 @@ fn resolve_principal_ctx(policy: &DecodedPolicy, uid: u32) -> Option<ResolvedPri
 /// Bound compound operations and interpret them iteratively on the kernel stack.
 pub const MAX_COMPOUND_OPS: usize = 16;
 
+/// Internal result of a prefix-atomic compound script, including the fid
+/// whose handle-producing reply (if any) rides the Rcompound outer handle.
+struct CompoundOutcome {
+    num_completed: u16,
+    status: u16,
+    result_stream: Vec<u8>,
+    reply_fid: Option<u32>,
+}
+
 /// A plain (single-fid) `Treclaim`: `handle[8] epoch[2] token[32]`.
 pub const PLAIN_RECLAIM_LEN: usize = 42;
 
@@ -1270,6 +1279,39 @@ impl ExportSession {
             .map(|meta| (meta.lease_generation, meta.lease_mode, meta.owner_client_id))
     }
 
+    /// Acquire the lease grant for one durable `Topen`/`Tcreate` (both the
+    /// ordinary request path and the compound prefix path use this so lease
+    /// acquisition is preserved for `Tcompound(Walk -> Create)`).
+    fn acquire_open_lease(
+        &mut self,
+        fid: u32,
+        mode: u8,
+        now: u64,
+    ) -> core::result::Result<Option<(u32, u64, ReclaimLeaseMode, u64)>, &'static str> {
+        let Some(lease) = self.lease.clone() else { return Ok(None) };
+        let Some(qid) = self.fids.get(&fid).copied() else { return Ok(None) };
+        let write = open_perms(mode).contains(PermMask::WRITE);
+        let generation = if write {
+            match lease.request_write(qid.path, self.client_id, now) {
+                Ok(Some(wait)) => lease.wait(&wait, &self.lease_now).map_err(|_| "lease conflict")?,
+                Ok(None) => lease
+                    .acquire_read(qid.path, self.client_id, now)
+                    .unwrap_or_else(|_| self.lease_generation(qid.path).unwrap_or(0)),
+                Err(_) => return Err("lease conflict"),
+            }
+        } else {
+            match lease.request_read(qid.path, self.client_id, now) {
+                Ok(grant) => match grant.wait {
+                    Some(wait) => lease.wait(&wait, &self.lease_now).map_err(|_| "lease conflict")?,
+                    None => grant.lease_gen,
+                },
+                Err(_) => return Err("lease conflict"),
+            }
+        };
+        let lease_mode = if write { ReclaimLeaseMode::ExclusiveWrite } else { ReclaimLeaseMode::SharedRead };
+        Ok(Some((fid, qid.path, lease_mode, generation)))
+    }
+
     fn validate_fence_meta(
         &self,
         meta: &FidMeta,
@@ -1978,34 +2020,52 @@ impl ExportSession {
         op_stream: &[u8],
         vfs: &mut dyn ExportVfs,
     ) -> (u16, u16, Vec<u8>) {
+        let outcome = self.handle_compound_at(num_ops, op_stream, vfs, 0);
+        (outcome.num_completed, outcome.status, outcome.result_stream)
+    }
+
+    fn handle_compound_at(
+        &mut self,
+        num_ops: u16,
+        op_stream: &[u8],
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+    ) -> CompoundOutcome {
+        let fail = |completed: u16, status: u16, results: Vec<u8>| CompoundOutcome {
+            num_completed: completed,
+            status,
+            result_stream: results,
+            reply_fid: None,
+        };
         if num_ops as usize > MAX_COMPOUND_OPS {
-            return (0, COMPOUND_EINVAL, Vec::new());
+            return fail(0, COMPOUND_EINVAL, Vec::new());
         }
         let mut ops = Vec::new();
         let mut rest = op_stream;
         while !rest.is_empty() {
             if rest.len() < 7 {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return fail(0, COMPOUND_EINVAL, Vec::new());
             }
             let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
             if size < 7 || size > rest.len() {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return fail(0, COMPOUND_EINVAL, Vec::new());
             }
             let typ = rest[4];
             let tag = u16::from_le_bytes([rest[5], rest[6]]);
             let body = &rest[7..size];
             let Ok(message) = msg::decode_body(typ, body) else {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return fail(0, COMPOUND_EINVAL, Vec::new());
             };
             ops.push((tag, message));
             rest = &rest[size..];
         }
         if ops.len() != num_ops as usize {
-            return (0, COMPOUND_EINVAL, Vec::new());
+            return fail(0, COMPOUND_EINVAL, Vec::new());
         }
         // Prefix-atomic shape: (Twalk|Tstat)*, at most one mutator, then
         // (Tread|Tclunk) on FID_CURRENT.  The whole script is rejected before
-        // any side effect when the shape is wrong.
+        // any side effect when the shape is wrong.  Create+Write in one
+        // compound is two mutators and is refused here.
         let mut seen_mutator = false;
         let mut trailing = false;
         for (_, message) in &ops {
@@ -2024,37 +2084,50 @@ impl ExportSession {
                     if *fid == crate::chan::FID_CURRENT
             );
             if !is_prefix && !is_mutator && !is_trailing {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return fail(0, COMPOUND_EINVAL, Vec::new());
             }
             if is_trailing {
                 trailing = true;
                 continue;
             }
             if trailing {
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return fail(0, COMPOUND_EINVAL, Vec::new());
             }
             if is_mutator {
                 if seen_mutator {
-                    return (0, COMPOUND_EINVAL, Vec::new());
+                    return fail(0, COMPOUND_EINVAL, Vec::new());
                 }
                 seen_mutator = true;
             } else if seen_mutator {
                 // A prefix op after the mutator breaks the prefix shape.
-                return (0, COMPOUND_EINVAL, Vec::new());
+                return fail(0, COMPOUND_EINVAL, Vec::new());
             }
         }
-        self.fids.remove(&crate::chan::FID_CURRENT);
-        self.fid_meta.remove(&crate::chan::FID_CURRENT);
-        self.open_formats.remove(&crate::chan::FID_CURRENT);
+        self.clunk_current(vfs);
         let mut results = Vec::new();
         let mut completed = 0u16;
+        let mut reply_fid: Option<u32> = None;
         for (tag, message) in ops.into_iter() {
             let action = match self.rbac_action(&message) {
                 Ok(action) => action,
                 Err(_) => {
                     self.clunk_current(vfs);
-                    return (completed, COMPOUND_EIO, results);
+                    return fail(completed, COMPOUND_EIO, results);
                 }
+            };
+            let lease_open = match &message {
+                Msg::Topen { fid, mode } | Msg::Tcreate { fid, mode, .. } => Some((*fid, *mode)),
+                _ => None,
+            };
+            let lease_clunk = match &message {
+                Msg::Tclunk { fid } | Msg::Tremove { fid } => self.fids.get(fid).copied().map(|qid| {
+                    let owner = self
+                        .fid_meta
+                        .get(fid)
+                        .map_or(self.client_id, |meta| meta.owner_client_id);
+                    (qid, owner)
+                }),
+                _ => None,
             };
             let clunk_fid = match &message {
                 Msg::Tclunk { fid } => Some(*fid),
@@ -2067,6 +2140,14 @@ impl ExportSession {
                 | Msg::Tread { fid, .. }
                 | Msg::Twrite { fid, .. } => Some(*fid),
                 Msg::Twalk { newfid, .. } => Some(*newfid),
+                _ => None,
+            };
+            let handle_producing = matches!(
+                message,
+                Msg::Twalk { .. } | Msg::Tattach { .. } | Msg::Topen { .. } | Msg::Tcreate { .. }
+            );
+            let removes_fid = match &message {
+                Msg::Tclunk { fid } | Msg::Tremove { fid } => Some(*fid),
                 _ => None,
             };
             match dispatch_base_format(
@@ -2082,14 +2163,39 @@ impl ExportSession {
                     if let Some(fid) = sync_target {
                         self.sync_fid(fid, vfs);
                     }
+                    if let Some((fid, mode)) = lease_open {
+                        match self.acquire_open_lease(fid, mode, now) {
+                            Ok(Some((fid, qid_path, lease_mode, generation))) => {
+                                self.record_lease(fid, qid_path, lease_mode, generation, self.client_id);
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                self.clunk_current(vfs);
+                                return fail(completed, COMPOUND_EIO, results);
+                            }
+                        }
+                    }
+                    if let (Some(lease), Some((qid, owner))) = (&self.lease, lease_clunk) {
+                        let _ = lease.release(qid.path, owner);
+                    }
                     if let Some(fid) = clunk_fid {
                         self.retire_fid(fid);
+                    }
+                    if handle_producing {
+                        if let Some(fid) = sync_target {
+                            reply_fid = Some(fid);
+                        }
+                    }
+                    if let Some(fid) = removes_fid {
+                        if reply_fid == Some(fid) {
+                            reply_fid = None;
+                        }
                     }
                     let body = match msg_body(&reply) {
                         Ok(body) => body,
                         Err(_) => {
                             self.clunk_current(vfs);
-                            return (completed, COMPOUND_EIO, results);
+                            return fail(completed, COMPOUND_EIO, results);
                         }
                     };
                     results.extend_from_slice(&plain_frame(rtype, tag, &body));
@@ -2101,15 +2207,27 @@ impl ExportSession {
                         "no such file" | "bad fid" => COMPOUND_ENOENT,
                         _ => COMPOUND_EIO,
                     };
-                    return (completed, status, results);
+                    return fail(completed, status, results);
                 }
             }
         }
-        (completed, COMPOUND_OK, results)
+        CompoundOutcome {
+            num_completed: completed,
+            status: COMPOUND_OK,
+            result_stream: results,
+            reply_fid,
+        }
     }
 
     fn clunk_current(&mut self, vfs: &mut dyn ExportVfs) {
         if let Some(qid) = self.fids.remove(&crate::chan::FID_CURRENT) {
+            let owner = self
+                .fid_meta
+                .get(&crate::chan::FID_CURRENT)
+                .map_or(self.client_id, |meta| meta.owner_client_id);
+            if let Some(lease) = &self.lease {
+                let _ = lease.release(qid.path, owner);
+            }
             vfs.clunk(&qid);
         }
         self.open_formats.remove(&crate::chan::FID_CURRENT);
@@ -2587,13 +2705,30 @@ impl ExportSession {
             _ => false,
         };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
-            let (num_completed, status, result_stream) =
-                self.handle_compound(*num_ops, op_stream, vfs);
-            let reply = Msg::Rcompound { num_completed, status, result_stream };
+            let outcome = self.handle_compound_at(*num_ops, op_stream, vfs, now);
+            let reply = Msg::Rcompound {
+                num_completed: outcome.num_completed,
+                status: outcome.status,
+                result_stream: outcome.result_stream,
+            };
             let body = msg_body(&reply)?;
+            let cap_token = self.cap_token;
+            let mut exts = Exts::default();
+            let mut reply_handle = handle;
+            if let Some(fid) = outcome.reply_fid {
+                if let Some(meta) = self.fid_meta.get(&fid) {
+                    reply_handle = meta.handle.to_wire();
+                    exts.cap_token = Some(&cap_token);
+                    exts.qid_volatility = Some(QidVolatility {
+                        class: vfs.volatility(&meta.qid).as_byte(),
+                        lease_gen: meta.lease_generation,
+                        granted_mode: meta.lease_mode,
+                    });
+                }
+            }
             let frame = self
                 .session
-                .seal_lane(MeshLane::Metadata, wire::RCOMPOUND, tag, handle, &Exts::default(), &body, now)
+                .seal_lane(MeshLane::Metadata, wire::RCOMPOUND, tag, reply_handle, &exts, &body, now)
                 .map_err(|_| MntAuthError::Protocol)?;
             return Ok(alloc::vec![frame]);
         }
@@ -2710,61 +2845,14 @@ impl ExportSession {
                 return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
             }
         };
-        let pending_lease = if let Some(lease) = self.lease.clone()
-            && let Some((fid, mode)) = lease_open
-            && let Some(qid) = self.fids.get(&fid).copied()
-        {
-            let write = open_perms(mode).contains(PermMask::WRITE);
-            let generation = if write {
-                match lease.request_write(qid.path, self.client_id, now) {
-                    Ok(Some(wait)) => match lease.wait(&wait, &self.lease_now) {
-                        Ok(generation) => generation,
-                        Err(_) => {
-                            return Ok(alloc::vec![
-                                self.seal_error(tag, handle, "lease conflict", now)?
-                            ]);
-                        }
-                    },
-                    Ok(None) => lease
-                        .acquire_read(qid.path, self.client_id, now)
-                        .unwrap_or_else(|_| self.lease_generation(qid.path).unwrap_or(0)),
-                    Err(_) => {
-                        return Ok(alloc::vec![
-                            self.seal_error(tag, handle, "lease conflict", now)?
-                        ]);
-                    }
+        let pending_lease = match lease_open {
+            Some((fid, mode)) => match self.acquire_open_lease(fid, mode, now) {
+                Ok(lease) => lease,
+                Err(_) => {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, "lease conflict", now)?]);
                 }
-            } else {
-                match lease.request_read(qid.path, self.client_id, now) {
-                    Ok(grant) => {
-                        if let Some(wait) = grant.wait {
-                            match lease.wait(&wait, &self.lease_now) {
-                                Ok(generation) => generation,
-                                Err(_) => {
-                                    return Ok(alloc::vec![
-                                        self.seal_error(tag, handle, "lease conflict", now)?
-                                    ]);
-                                }
-                            }
-                        } else {
-                            grant.lease_gen
-                        }
-                    }
-                    Err(_) => {
-                        return Ok(alloc::vec![
-                            self.seal_error(tag, handle, "lease conflict", now)?
-                        ]);
-                    }
-                }
-            };
-            let lease_mode = if write {
-                ReclaimLeaseMode::ExclusiveWrite
-            } else {
-                ReclaimLeaseMode::SharedRead
-            };
-            Some((fid, qid.path, lease_mode, generation))
-        } else {
-            None
+            },
+            None => None,
         };
         self.apply_fid_action(action);
         if let Some(fid) = sync_target {
