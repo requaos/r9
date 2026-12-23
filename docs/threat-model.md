@@ -363,6 +363,44 @@ boundary in section 1 or claim live hardware validation.
 
 ---
 
+## 11. Wave 3 resilience protections (2026-12-23, P5B)
+
+**Status.** Wave 3 lands on branch `aead/integration` (not `main`) and is
+host-tested with the default and scalar crypto backends.  Owner `port/src`
+diff approval and `main` landing are pending; q35 boot-to-rio venue evidence
+is outstanding, and no real hardware `#S`/NVMe power-cut venue run has been
+performed (GATE-VENUE outstanding; host gates use fault-injecting block-device
+models).  P5B reuses negotiated `FEAT_BURST_FENCED_WRITES` and requires the
+programmatic `MNT_BURST_BUFFER` mount policy plus an attached `BurstBuffer`
+and a valid ExclusiveWrite lease; `IMPLEMENTED_FEATURES` and default policies
+remain zero, so legacy peers and default boot behavior are unchanged.
+`MNT_BURST_BUFFER` is not yet wired through `namec` `mount(2)` flags, recovery
+is a privileged Rust API rather than a `#` device, local journaled completion
+applies to `Mnt::write` (`Tstream` remains synchronous), and P6A/P6C are not
+implemented by P5B.  The rows below state what the landed code does; they do
+not extend the scope boundary in section 1 or claim live hardware validation.
+
+### 11.1 P5B burst journal and asynchronous drain (Phase 28, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Local journal commit is not remote durability: under `MNT_BURST_BUFFER` and a valid Leased ExclusiveWrite lease, a synthetic local `Rwrite` success means only that the body flush plus FUA commit marker completed in the persistent local block journal; the four tiers (Transport ACK, Remote Write Completion, Authoritative Commit, Durable Commit) remain distinct. Draining records plus `Tsync`/`Rsync` is required for remote Durable Commit, and reclamation occurs only for the contiguous durable prefix after the new recovery watermark is persisted; a flush/FUA failure returns no local success and marks no dirty range | Server/VFS failure; false durability claim; crash ambiguity | [SPEC §7.1, §7.4] [RFC 6.3.8, 7.2] [PLAN P5B.1-P5B.4] | implemented in integration and host-tested (`aead_burst_rwrite_waits_for_persistent_local_commit`); not on `main`; hardware `#S`/NVMe power-cut venue outstanding (fault-injecting host models only) |
+| Stale generation never overwrites a newer owner: every journal record carries `client_id` + lease generation; drain sends the record's recorded fence (not the live fid's newer generation), in ascending sequence order preserving overlapping writes; batches never mix identities or qids; `stale`/`stale generation`/`invalid lease generation`/`permission denied`/`client fenced` fence errors quarantine the qid/generation and invalidate the local lease instead of retrying; a read-only shared lease or invalidated lease cannot take the burst path | Malicious or stale client; replayed old-generation drain; lease downgrade/ownership confusion | [SPEC §7.2, §7.4] [RFC 4.5.4, 7.2] [PLAN P5B.4, P5B.5, P5B.7] | implemented in integration and host-tested (`aead_burst_stale_generation_never_overwrites_new_owner`, `aead_burst_overlapping_writes_preserve_order`); not on `main`; hardware venue outstanding |
+| Revocation priority and no false ACK: revocation barriers use a bounded priority queue serviced before ordinary drain batches; a revoke barrier drains pending records then completes `Tsync`/`Rsync` before `Rlease_ack` status 0; failure or revoke timeout emits no success `Rlease_ack`, sets the sticky writeback error, publishes RAS kind-5 telemetry, quarantines undrained ranges, and invalidates the local lease while the server's five-second timeout fences the stale generation | Malicious or unresponsive client holding leases; false revoke success; stale write after fencing | [SPEC §7.3, §7.4] [RFC 6.3.3, 7.2] [PLAN P5B.4, P5B.5, P5B.7] | implemented in integration and host-tested (`aead_lease_burst_buffer_flushes_before_revoke_ack`, `aead_burst_revoke_timeout_quarantines_without_false_ack`); not on `main`; hardware venue outstanding |
+| Bounded crash recovery and quarantine: `BurstBuffer::open` validates both alternating superblocks and every record slot; uncommitted marker-zero records are ignored/counted, torn/corrupt records and invalid metadata are rejected/counted, and every valid committed record above the persisted watermark is recovered in sequence order and drained idempotently; partial/torn records are never accepted as committed; valid committed records are never silently abandoned; reclamation requires remote Durable Commit and a persisted FUA watermark; quarantine retains undrained ranges rather than discarding them | Crash/power loss; torn or corrupted journal records; replay ambiguity; stale replay over a newer writer | [SPEC §7.4] [RFC 7.2, 11.5] [PLAN P5B.1, P5B.3, P5B.8] | implemented in integration and host-tested (`aead_burst_crash_recovers_or_quarantines_every_committed_record`, `aead_burst_vertical_tracer_journal_drain_recovery_stale`); not on `main`; hardware `#S`/NVMe power-cut venue outstanding |
+| Privileged quarantine disclosure and proof-gated replay: quarantined ranges expose sequence, qid path, client id, lease generation, offset/length, and error only via a privileged `RecoveryInterface` (`Mnt::burst_recovery_interface`) governed by a `RecoveryAuthority`; `replay` requires caller privilege, matching authority id and exact recorded range identity, `observed_generation == lease_generation`, and `prove_current` confirmation (the `LeaseRecoveryAuthority` adapter additionally requires the lease broker's current generation and fenced-write validation for the same client/generation); denied, malformed, or stale proofs leave the range quarantined (`Permission`/`InvalidProof`/`NoAuthority`); recovery is API-only, not a `#` device | Unprivileged local process; forged or stale replay proof; overwrite of a newer writer | [SPEC §7.4] [RFC 7.2, 11.5] [PLAN P5B.7] | implemented in integration and host-tested (`aead_burst_revoke_timeout_quarantines_without_false_ack`); `LeaseRecoveryAuthority` adapter wired in `lease.rs`; not on `main`; hardware venue outstanding |
+| Sticky errors and no wire `Tclunk` on failed dirty close: drain write/short-reply/`Tsync` failure sets a sticky writeback error on the fid, publishes RAS kind-5 (`WritebackError`) telemetry, and retains journal contents; under `FEAT_BURST_FENCED_WRITES`, a dirty close, sticky-error close, or close with pending/quarantined journal runs the drain + `Tsync` barrier before `Tclunk`; barrier failure emits no wire `Tclunk` and retains the local handle, dirty/sticky state, and journal; a clean close emits `Tclunk` after the barrier | Server/VFS failure; false close or durability success; lost write on close | [SPEC §7.3, §7.4] [RFC 6.3.8, 7.2] [PLAN P5B.6] | implemented in integration and host-tested (`aead_burst_sync_close_and_ras_surface_sticky_errors`); not on `main`; hardware venue outstanding |
+| Bounded capacity and application backpressure: journal capacity is bounded by configured record/byte limits and physical slots; overload returns `burst journal full` before any media write; drain batches are bounded (default 8 records / 32 KiB) and never mix identities/qids; the revoke priority queue is bounded (default 16, returning `Full`); quarantine disclosure is bounded by journal capacity; no silent data drop or unbounded queue growth under load | Resource exhaustion by a malicious or heavy writer; unreclaimed queue growth | [SPEC §7.4] [RFC 7.2, 11.5] [PLAN P5B.3, P5B.5] | implemented in integration and host-tested (`aead_burst_capacity_and_backpressure_are_bounded`); not on `main`; hardware venue outstanding |
+
+Additional honest limits: the `kproc` drain worker entry is spawned through
+`kproc::spawn_burst_drain_worker` (it is not started automatically at boot in
+this landing); `MNT_BURST_BUFFER` is programmatic via
+`Mnt::set_mount_flags`/`attach_burst_buffer`; `#S` exposes FLUSH only and
+owns no journal semantics; host tests exercise `SimDisk`/`RamSwapDisk`
+fault models rather than real NVMe power cuts.
+
+---
+
 ## Sources
 
 - AC: `docs/plan_r9_architecture_code_compendium_v3_0.md`, the v3.0 architecture compendium
@@ -372,9 +410,9 @@ boundary in section 1 or claim live hardware validation.
 - IG: `docs/r9_implementation_guide_for_agentic_developers_v3_0.md`, the v3.0 implementation guide
   (2026-11-25).  `[IG 2]` is its realigned roadmap table.
 - RFC: `.planning/rfc-9p2000-aead.md`, the `9P2000.aead` protocol specification, as amended through
-  Phase 4 and the 2026-12-23 Wave 1 and Wave 2 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
+  Phase 4 and the 2026-12-23 Wave 1, Wave 2, and Wave 3 landings (P0 §6.1.1/§6.3.3, P1 §§4.3-4.5.1/6.1.2/6.3.5-6.3.6,
   P2 §4.1/§6.3.2, P3 §§4.5.2/6.1.3/6.3.7, P4A §§4.5.3/5.2.1/6.2.2/9.1.1, P4B §9.2.1,
-  P5A §§4.5.4/6.1.4/6.3.3/6.3.8, Appendix A.1-A.3).  Where its zero-copy paging
+  P5A §§4.5.4/6.1.4/6.3.3/6.3.8, P5B §7.2/§11.5, Appendix A.1-A.3).  Where its zero-copy paging
   and cryptographic-memory sections differ from the v3.0 documents, the v3.0 documents win.
 - SPEC: `docs/9p2000-aead-improvements-spec.md`, the approved 2026-12-23 `9P2000.aead` resilience
   improvements specification.

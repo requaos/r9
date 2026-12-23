@@ -1658,3 +1658,92 @@ in-memory handle/dirty state, not a persistent journal. P5A host gates (five
 pins in `port/tests/aead_p5a_lease.rs`) are green on `aead/integration` with
 the default and scalar backends; owner `port/src` diff approval/main landing
 is pending and q35 boot-to-rio venue evidence remains outstanding.
+
+## 9P2000.aead resilience Wave 3 — P5B NVMe burst journal and asynchronous drain (2026-12-23)
+
+P5B (Phase 28) lands on `aead/integration` behind the negotiated
+`FEAT_BURST_FENCED_WRITES` feature bit plus an explicit programmatic mount
+policy: `MNT_BURST_BUFFER` (`0x0080`, set with `Mnt::set_mount_flags`) and an
+attached `BurstBuffer` via `Mnt::attach_burst_buffer` /
+`enable_burst_buffer`. `IMPLEMENTED_FEATURES` and default policies stay zero;
+without the feature, flag, attached journal, and a valid Leased ExclusiveWrite
+lease (correct bound `client_id`, nonzero generation), writes stay on the
+legacy/synchronous path. The bit is not yet parsed from `namec` `mount(2)`
+flags.
+
+`port/src/burst.rs` (new, `#![forbid(unsafe_code)]`) implements the versioned
+persistent block journal over a safe `BurstBlockDev`. Blocks 0 and 1 hold
+alternating checksummed superblocks (`R9BSUP01`, version 1) with monotonic
+`super_seq` and the persisted recovery watermark. Data slots are two 4 KiB
+blocks (8 KiB); each record (`R9BREC01`, version 1) has a 128-byte header with
+sequence number, `client_id` + lease generation, qid path, byte offset/length,
+32-byte BLAKE3 payload checksum, and an atomic commit marker, followed by up
+to 8064 payload bytes. Append writes the uncommitted body, calls explicit
+device `flush`, then writes the committed marker with `fua = true`; local
+success is returned only after both succeed. `SwapBlockDev::flush` and
+`write_block_fua` propagate durability to devices: `#S` now issues
+virtio-blk `VIRTIO_BLK_T_FLUSH` and implements FUA as write-then-flush (and
+still owns no journal/commit/watermark semantics), while the synchronous NVMe
+driver exposes `NvmeController::write_fua` using `RW_FUA` alongside its
+existing `flush`. Devices lacking flush support return `Unsupported`.
+
+Under burst mode, `Mnt::write` checks the local lease (Leased + ExclusiveWrite
++ bound owner + nonzero generation, rejecting invalidated leases) and journals
+application data, returning local `Rwrite` success only after persistent local
+commit. That success means journal-committed local success, not remote
+completion or Durable Commit; the four tiers (Transport ACK, Remote Write
+Completion, Authoritative Commit, Durable Commit) remain distinct. In this
+landing the local-journal path covers `Mnt::write` (`Twrite`); `Tstream`
+writes remain synchronous. The journal preserves overlapping-write order by
+sequence, drains in bounded batches (default 8 records / 32 KiB) that never
+mix client/generation identity or qid path, sends each record with its recorded
+fence, and bounds capacity by configured record/byte limits and physical slots;
+overload returns `burst journal full` backpressure before any media write.
+Revocation barriers enter a bounded priority queue (default 16) serviced ahead
+of ordinary batches. `kproc::spawn_burst_drain_worker` creates the
+"burst-drain" worker (`port::burst::burst_drain_worker_entry`), which steps
+registered drain targets; ordinary RPCs and the callback pump do not wait on
+it.
+
+`BurstBuffer::open` scans both superblocks and every slot after a crash:
+valid checksummed committed records above the persisted watermark with the
+right slot are recovered in sequence order for idempotent drain; uncommitted
+marker-zero records are ignored/counted, torn/corrupt records and invalid
+metadata are rejected/counted, and records at or below the watermark are
+skipped. Valid committed records are never silently abandoned, and replay
+never happens over a newer writer. Drain writes plus `Tsync`/`Rsync` establish
+remote Durable Commit; only the contiguous durable prefix is marked durable,
+with the new watermark persisted via FUA before entries/slots are reclaimed.
+Drain/Tsync failures set a sticky writeback error on the fid, publish RAS
+kind-5 telemetry, and retain journal contents. A dirty close, sticky-error
+close, or fid with pending/quarantined journal records runs the drain + `Tsync`
+barrier before `Tclunk`; on barrier failure no wire `Tclunk` is emitted and
+the local handle, dirty/sticky state, and journal are retained. A revoke
+barrier drains plus completes `Tsync` before emitting `Rlease_ack` status 0;
+on failure or timeout it never emits a success ACK, quarantines undrained
+ranges, invalidates the local lease, sets sticky error, and publishes RAS
+kind-5, leaving the server timeout to fence the stale generation. Offline lease
+loss likewise quarantines undrained ranges.
+
+Quarantined ranges expose sequence, qid path, client id, lease generation,
+offset/length, and error only through the privileged `RecoveryInterface`
+(`Mnt::burst_recovery_interface`) with a `RecoveryAuthority`; `replay`
+requires caller privilege, matching authority id and exact recorded range
+identity, `observed_generation == lease_generation`, and `prove_current` (the
+`LeaseRecoveryAuthority` adapter also requires the lease broker's current
+generation and `validate_fence` to accept the same client/generation).
+Otherwise replay is refused with `Permission`, `InvalidProof`, or
+`NoAuthority` and the range stays quarantined. The recovery interface is a
+privileged API, not a `#` device.
+
+Honest limits: no real hardware `#S`/NVMe power-cut venue run has been done
+(GATE-VENUE outstanding; host gates in `port/tests/aead_p5b_burst.rs` use
+fault-injecting block-device models); `MNT_BURST_BUFFER` is programmatic via
+`Mnt::set_mount_flags`/`attach_burst_buffer` and not yet wired through `namec`
+`mount(2)` flags; recovery is API-only; the drain worker is spawned through
+`kproc::spawn_burst_drain_worker`; `Tstream` writes remain synchronous; P6A
+checkpoint sharding and P6C I/O forwarding are not implemented. P5B host gates
+(eight pins plus the vertical tracer) are green on `aead/integration` with the
+default and scalar backends (see dashboard/logs); owner `port/src` diff
+approval/main landing is pending and q35 boot-to-rio venue evidence remains
+outstanding.
