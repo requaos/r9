@@ -30,7 +30,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
 - 🚧 **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 in-repo cutover & Phase 18 post-retirement audit complete; Phase 15 `SELF-03`/`SELF-05` complete, native self-hosting `SELF-01/02/04/06` remaining)
 - **v4.1 Datacenter Discovery, Binary Wire Producers, Telescope & Modern Shell** - Phases 19-20 (planned: Phase 19 `SITE-01`, `OBIN-01`, `TELE-01`; Phase 20 `SHL-01`..`SHL-05` modern `rc`, 24-bit/Nerd Font terminal, native `r9-starship`)
-- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (Phase 21 P0 foundations in progress at execution intake; Phases 22-30 planned; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification)
+- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (Phase 21 P0 complete on `aead/integration`; Phases 22-30 planned/in progress; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -516,7 +516,7 @@ Plans:
 - [x] `20-03` (Wave 3) — Standalone `#![forbid(unsafe_code)]` `examples/r9-starship` crate: standard `starship.toml` parser, presets/palettes/24-bit styles, core + `r9_mesh`/`r9_generation` modules, CLI & `/srv/starship` daemon (`SHL-04`)
 - [x] `20-04` (Wave 4) — `r9pkgs` (`r9-starship`, `r9-nerd-fonts`), `r9-nixcfg` + `nix/modules/r9/` (`programs.rc`, `programs.starship`), `r9-rebuild` (`svc/rc.cfg`, `svc/starship.toml`, `svc/starship.rc`), `nixcfg-parity` & live `aarch64` desktop gate (`SHL-05`)
 
-### v4.2 9P2000.aead Resilience Program (Phase 21 In Progress; Phases 22-30 Planned)
+### v4.2 9P2000.aead Resilience Program (Phase 21 Complete on aead/integration; Phases 22-30 Planned/In Progress)
 
 **Milestone Goal:** Deliver the locked 9P2000.aead resilience program in phases P0-P6C: common protocol foundations, reliable datagram BulkPage, BulkPage multipath, RAS callbacks and binary producers, pager integrity manifests, NUMA-local allocation, lease correctness and durable sync, NVMe burst journal and asynchronous drain, rank-private checkpoint sharding, and I/O forwarding aggregation, without weakening legacy transport or the q35 boot-to-rio golden invariant.
 
@@ -526,7 +526,7 @@ Plans:
 
 | Local label | GSD phase | Phase title | Requirement | Status |
 |-------------|-----------|-------------|-------------|--------|
-| P0 | 21 | Common Protocol Foundations | AEAD-01 | In progress (P0.11 execution intake done; P0.10 docs/RFC/threat model done; P0 gates open; feature bits zero) |
+| P0 | 21 | Common Protocol Foundations | AEAD-01 | Complete on `aead/integration` 2026-12-23 (P0.1-P0.11 integrated; P0 gates green twice; feature bits remain zero; owner diff approval/main landing pending) |
 | P1 | 22 | Reliable Datagram BulkPage | AEAD-02 | Planned |
 | P2 | 23 | BulkPage Multipath Scheduling and Failover | AEAD-03 | Planned |
 | P3 | 24 | RAS Callbacks and Binary Producers | AEAD-04 | Planned |
@@ -538,7 +538,7 @@ Plans:
 | P6C | 30 | I/O Forwarding Aggregation | AEAD-10 | Planned |
 | P6B | — (future) | Future Shared-File Reconstruction | — (future) | Future work; requires a separately locked manifest specification |
 
-- [ ] **Phase 21: P0 - Common Protocol Foundations** - exact wire documentation, feature-tail negotiation, detailed ingress outcomes, extension preservation, asynchronous callback infrastructure, and monotonic timer/config primitives; feature bits remain zero/disabled (`AEAD-01`; P0 in progress, P0.10 and P0.11 done 2026-12-23)
+- [x] **Phase 21: P0 - Common Protocol Foundations** - exact wire documentation, feature-tail negotiation, detailed ingress outcomes, extension preservation, asynchronous callback infrastructure, and monotonic timer/config primitives; feature bits remain zero/disabled (`AEAD-01`; P0 complete on `aead/integration` 2026-12-23, P0 gates green twice, owner diff approval/main landing pending)
 - [ ] **Phase 22: P1 - Reliable Datagram BulkPage** - authenticated cumulative/selective ACKs, Stage-1-verified NACKs, exact-byte retransmission, bounded memory, standalone ACKs, backoff, and safe rekey draining (`AEAD-02`)
 - [ ] **Phase 23: P2 - BulkPage Multipath Scheduling and Failover** - four-route table per authenticated `MeshPeer`, per-stream/RPC affinity, one outstanding frame per stream, and exact-inner-packet failover (`AEAD-03`)
 - [ ] **Phase 24: P3 - RAS Callbacks and Binary Producers** - typed `Tfault_event`/`Rfault_ack` callbacks over Control, bounded client event ring, `/dev/ras` devices, and `EXT_OBINARY` producer paths (`AEAD-04`)
@@ -775,7 +775,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 18. Post-Retirement Codebase Audit, Dead-Code Pruning and Comment Cleanup | v4.0 | 6/6 | Complete (all 5 waves `18-01`..`18-05` merged `ad074146..79513238`, 116 non-merge commits; `UNSAFE-AUDIT.md`/`HowItWorks.md`/`README.md`/`WINDOWS.md` & `graphify-out/` synced; `#28` & `#29` fixed in `8c748a77`/`38c8720b`; `#27` tracked in `WINDOWS.md`; `18-SUMMARY.md`) | 2026-12-15 |
 | 19. Datacenter Discovery, `EXT_OBINARY` Producers and `telescope` Indexing | v4.1 | 0/TBD | Planned (`SITE-01`, `OBIN-01`, `TELE-01` promoted from v2 on 2026-12-15) | - |
 | 20. Modern `rc` Shell, True-Color / Nerd Font Terminal and Native `starship.toml` Prompt Engine | v4.1 | 4/4 | Complete on `main` (`SHL-01`..`SHL-05`; `tools/nixcfg-parity` 100% PASS, `cargo xtask check`/`test-user` PASS, `audit_licenses.py` 512/512 PASS, `retire-check --strict` 5/5 PASS, `nix run .#boot-r9-smoke` PASS) | 2026-12-19 |
-| 21. P0 - Common Protocol Foundations | v4.2 | P0.10, P0.11 done / P0 in progress | In progress at execution intake 2026-12-23 (`AEAD-01`; P0.11 registration done, P0.10 docs/RFC/threat model done; feature bits zero; P0 gates open) | - |
+| 21. P0 - Common Protocol Foundations | v4.2 | P0.1-P0.11 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-01`; 20 commits; P0 gates and full `cargo xtask test` green twice from clean worktrees; feature bits remain zero/disabled; owner diff approval/main landing pending) | 2026-12-23 (integration) |
 | 22. P1 - Reliable Datagram BulkPage | v4.2 | 0/TBD | Planned (`AEAD-02`) | - |
 | 23. P2 - BulkPage Multipath Scheduling and Failover | v4.2 | 0/TBD | Planned (`AEAD-03`) | - |
 | 24. P3 - RAS Callbacks and Binary Producers | v4.2 | 0/TBD | Planned (`AEAD-04`) | - |

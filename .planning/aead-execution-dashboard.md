@@ -21,7 +21,7 @@
 | P0.10 Threat model, RFC status matrix, docs | DONE (`4f34715f`) | `aead/p0-docs` | docs owner | `docs/threat-model.md`, `.planning/rfc-9p2000-aead.md`, `HowItWorks.md` | - | - | P0 RFC landing only: §6.1.1 version tails/registry, §6.3.3 checked range validation, Appendix A.1/A.2/A.3; dated threat-model P0 section; HowItWorks P0 subsection; feature bits remain zero/disabled |
 | P0.11 Roadmap/requirements/state registration | DONE (`07ab2393`) | `aead/p0-docs` | docs owner | `.planning/{ROADMAP,REQUIREMENTS,STATE}.md` | - | - | no reuse of completed phase numbers; new v4.2 phases 21-30 + AEAD-01..AEAD-10 + append-only STATE note |
 
-**Execution intake mapping (P0.11, 2026-12-23):** local labels map to new GSD phases P0 -> 21, P1 -> 22, P2 -> 23, P3 -> 24, P4A -> 25, P4B -> 26, P5A -> 27, P5B -> 28, P6A -> 29, P6C -> 30; P6B is future work requiring a separately locked manifest specification (no phase/requirement ID yet). Requirement IDs `AEAD-01`..`AEAD-10` are registered in `.planning/REQUIREMENTS.md` with traceability rows, and all phase gate names from the implementation plan are listed under Phases 21-30 in `.planning/ROADMAP.md`. Phase 21 (P0) is in progress; all other new phases are Planned.
+**Execution intake mapping (P0.11, 2026-12-23):** local labels map to new GSD phases P0 -> 21, P1 -> 22, P2 -> 23, P3 -> 24, P4A -> 25, P4B -> 26, P5A -> 27, P5B -> 28, P6A -> 29, P6C -> 30; P6B is future work requiring a separately locked manifest specification (no phase/requirement ID yet). Requirement IDs `AEAD-01`..`AEAD-10` are registered in `.planning/REQUIREMENTS.md` with traceability rows, and all phase gate names from the implementation plan are listed under Phases 21-30 in `.planning/ROADMAP.md`. Phase 21 (P0) is complete on `aead/integration`; all other new phases are Planned or in progress.
 | P0 RED gate pins | DONE | `aead/p0-red`, `aead/p0-userland` | RED + userland | `port/tests/aead_p0_resilience.rs`, r9term/r9-9p tests | `5a566ff9`, `40607241` | `ac73b27f` | all six gate names plus supporting pins |
 | P0 xtask registration | DONE | `aead/integration` | integration owner | `xtask/src/test9p.rs` | - | `f170b229` | registered `aead_p0_resilience`; 36 legs including scalar twins |
 
@@ -40,7 +40,7 @@
 |---|---|---|---|
 | `cargo xtask check` | PASS (`/Users/neilskinner/code/r9/target/aead-p0-check.log`) | - | `CHECK_EXIT:0` |
 | `cargo xtask clippy` | PASS (`/Users/neilskinner/code/r9/target/aead-p0-clippy.log`) | - | `CLIPPY_EXIT:0` |
-| `cargo xtask test` | pending full run | - | host pieces verified; full suite queued |
+| `cargo xtask test` | PASS (`aead-p0-fulltest3.log`, clean worktree at `c8357d6b`) | - | 1st full run caught docs-only `locked` wording in threat-model; fixed by `b26ad50f`/`c8357d6b`; re-run PASS |
 | `cargo xtask test-9p` | PASS (`aead-p0-test9p-run1.log`, 36 legs) | PASS clean worktree `/Users/neilskinner/code/r9-wt-aead-p0-verify` at `ac73b27f` | default + scalar |
 | `cargo xtask test-user` | PASS (`aead-p0-testuser.log`) | PASS clean worktree at `ac73b27f` | userland/r9term |
 | `git diff --check` | PASS | PASS | - |
