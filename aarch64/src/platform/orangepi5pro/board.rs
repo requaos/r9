@@ -1184,14 +1184,18 @@ static LIVE_USB_HID: IrqSpinLock<Option<LiveUsbHid>> =
 
 #[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn poll_usb_hid() {
+    let mut live = {
+        let node = LockNode::new();
+        LIVE_USB_HID.lock(&node).take()
+    };
+    let Some(mut live) = live.take() else { return };
     let mut mouse_samples: Vec<MouseSample> = Vec::new();
+    let (w, h) = port::devdraw::live_screen_size();
+    live.host.set_screen(w, h);
+    live.host.poll(&mut mouse_samples);
     {
         let node = LockNode::new();
-        let mut guard = LIVE_USB_HID.lock(&node);
-        let Some(live) = guard.as_mut() else { return };
-        let (w, h) = port::devdraw::live_screen_size();
-        live.host.set_screen(w, h);
-        live.host.poll(&mut mouse_samples);
+        *LIVE_USB_HID.lock(&node) = Some(live);
     }
     for s in mouse_samples {
         port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);

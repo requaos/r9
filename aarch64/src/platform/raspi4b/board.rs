@@ -2598,16 +2598,20 @@ pub fn start_usb_hotplug_kproc() {}
 
 #[cfg(any(test, feature = "drv-usb-hid"))]
 pub fn poll_usb_hid() {
-    let mut mouse_samples: Vec<MouseSample> = Vec::new();
-    let hotplug = {
+    let mut live = {
         let node = LockNode::new();
-        let mut guard = LIVE_USB_HID.lock(&node);
-        let Some(live) = guard.as_mut() else { return };
-        let (w, h) = port::devdraw::live_screen_size();
-        live.host.set_screen(w, h);
-        live.host.poll(&mut mouse_samples);
-        live.host.hotplug_pending()
+        LIVE_USB_HID.lock(&node).take()
     };
+    let Some(mut live) = live.take() else { return };
+    let mut mouse_samples: Vec<MouseSample> = Vec::new();
+    let (w, h) = port::devdraw::live_screen_size();
+    live.host.set_screen(w, h);
+    live.host.poll(&mut mouse_samples);
+    let hotplug = live.host.hotplug_pending();
+    {
+        let node = LockNode::new();
+        *LIVE_USB_HID.lock(&node) = Some(live);
+    }
     for s in mouse_samples {
         port::devdraw::push_mouse(s.x, s.y, s.buttons, s.mods);
     }
