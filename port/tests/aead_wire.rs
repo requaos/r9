@@ -910,7 +910,7 @@ feature_mask: None
             lease_gen: 2,
             target_mode: 0x01,
             num_blocks: 1,
-            block_ranges: vec![1, 0],
+            block_ranges: vec![1, 0, 0, 0, 2, 0, 0, 0],
         },
         wire::RLEASE_ACK => Msg::RleaseAck {
             qid_path: 1,
@@ -1074,9 +1074,12 @@ fn aead_wire_messages_new_pairs_roundtrip() {
             b,
         ));
     }
-    // TleaseRevoke 134
+    // TleaseRevoke 134: two 8-byte start/end ranges.
     {
-        let block_ranges = vec![0x01, 0x00, 0x02, 0x00];
+        let block_ranges = vec![
+            0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
+            0x00, 0x00,
+        ];
         let mut b = Vec::new();
         pu64(&mut b, 0x0102_0304_0506_0708);
         pu64(&mut b, 0x1112_1314_1516_1718);
@@ -1189,6 +1192,89 @@ fn aead_wire_messages_new_pairs_roundtrip() {
             "decode_body inverts encode_body for {typ}"
         );
     }
+}
+
+#[test]
+fn aead_lease_callback_wire_exact_lengths() {
+    // Tlease_revoke: qid[8] lease_gen[8] target_mode[1] num_blocks[4] ranges[8*N].
+    let mut valid = Vec::new();
+    pu64(&mut valid, 0x0102_0304_0506_0708);
+    pu64(&mut valid, 0x1112_1314_1516_1718);
+    pu8(&mut valid, 2);
+    pu32(&mut valid, 1);
+    pu32(&mut valid, 0);
+    pu32(&mut valid, 7);
+    assert_eq!(valid.len(), 29, "one block range is eight bytes after the 21-byte prefix");
+    let msg = Msg::TleaseRevoke {
+        qid_path: 0x0102_0304_0506_0708,
+        lease_gen: 0x1112_1314_1516_1718,
+        target_mode: 2,
+        num_blocks: 1,
+        block_ranges: vec![0, 0, 0, 0, 7, 0, 0, 0],
+    };
+    assert_eq!(encode(&msg), valid);
+    assert_eq!(msg::decode_body(wire::TLEASE_REVOKE, &valid), Ok(msg.clone()));
+
+    // Mismatched num_blocks * 8 is refused by both codecs.
+    for ranges in [vec![0u8; 4], vec![0u8; 7], vec![0u8; 9], vec![0u8; 16]] {
+        let bad = Msg::TleaseRevoke {
+            qid_path: 7,
+            lease_gen: 1,
+            target_mode: 2,
+            num_blocks: 1,
+            block_ranges: ranges.clone(),
+        };
+        assert!(
+            msg::encode_body(&bad, &mut Vec::new()).is_err(),
+            "encode rejects {} range bytes for num_blocks=1",
+            ranges.len()
+        );
+        let mut body = Vec::new();
+        pu64(&mut body, 7);
+        pu64(&mut body, 1);
+        pu8(&mut body, 2);
+        pu32(&mut body, 1);
+        body.extend_from_slice(&ranges);
+        assert!(
+            msg::decode_body(wire::TLEASE_REVOKE, &body).is_err(),
+            "decode rejects {} range bytes for num_blocks=1",
+            ranges.len()
+        );
+    }
+    let mut overflow = Vec::new();
+    pu64(&mut overflow, 7);
+    pu64(&mut overflow, 1);
+    pu8(&mut overflow, 2);
+    pu32(&mut overflow, u32::MAX);
+    overflow.extend_from_slice(&[0u8; 8]);
+    assert!(
+        msg::decode_body(wire::TLEASE_REVOKE, &overflow).is_err(),
+        "checked num_blocks * 8 rejects the oversized count"
+    );
+
+    // Rlease_ack: qid[8] lease_gen[8] client_status[1] exact 17 bytes.
+    let mut ack = Vec::new();
+    pu64(&mut ack, 0x0102_0304_0506_0708);
+    pu64(&mut ack, 0x1112_1314_1516_1718);
+    pu8(&mut ack, 0);
+    assert_eq!(ack.len(), 17);
+    let ack_msg = Msg::RleaseAck {
+        qid_path: 0x0102_0304_0506_0708,
+        lease_gen: 0x1112_1314_1516_1718,
+        client_status: 0,
+    };
+    assert_eq!(encode(&ack_msg), ack);
+    assert_eq!(msg::decode_body(wire::RLEASE_ACK, &ack), Ok(ack_msg));
+    assert!(
+        msg::decode_body(wire::RLEASE_ACK, &ack[..16]).is_err(),
+        "a truncated Rlease_ack is refused"
+    );
+    let mut trailing = ack.clone();
+    trailing.push(0);
+    assert!(
+        msg::decode_body(wire::RLEASE_ACK, &trailing).is_err(),
+        "a trailing Rlease_ack byte is refused"
+    );
 }
 
 #[test]

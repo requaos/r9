@@ -101,6 +101,43 @@ fn writer_upgrade_revokes_exactly_the_other_readers() {
 }
 
 #[test]
+fn lease_revoke_plan_encodes_exact_body_and_rejects_mismatch() {
+    let table = Table::new(64).expect("the lease table builds");
+    table.acquire_read(7, 20, 1_000).expect("reader");
+    let plan = table
+        .upgrade_write(7, 10, 1_000)
+        .expect("upgrade works")
+        .expect("a revoke plan");
+    let message = plan.message();
+    let mut body = Vec::new();
+    msg::encode_body(&message, &mut body).expect("valid revoke encodes");
+    assert_eq!(body.len(), 29, "qid[8] gen[8] mode[1] num[4] range[8]");
+    assert_eq!(msg::decode_body(port::chan::wire::TLEASE_REVOKE, &body), Ok(message));
+
+    let bad = Msg::TleaseRevoke {
+        qid_path: 7,
+        lease_gen: 1,
+        target_mode: 2,
+        num_blocks: 2,
+        block_ranges: vec![0u8; 4],
+    };
+    assert!(
+        msg::encode_body(&bad, &mut Vec::new()).is_err(),
+        "num_blocks=2 with four range bytes is refused"
+    );
+    let mut body = Vec::new();
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.extend_from_slice(&1u64.to_le_bytes());
+    body.push(2);
+    body.extend_from_slice(&2u32.to_le_bytes());
+    body.extend_from_slice(&[0u8; 4]);
+    assert!(
+        msg::decode_body(port::chan::wire::TLEASE_REVOKE, &body).is_err(),
+        "the decoder rejects num_blocks=2 with four range bytes"
+    );
+}
+
+#[test]
 fn lease_timeout_fences_only_the_unresponsive_client() {
     let table = Table::new(64).expect("the lease table builds");
     for client in [1u32, 2, 3] {
