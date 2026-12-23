@@ -1,6 +1,9 @@
 use crate::driver_registry::{
-    FdtDriver, PciDevice, PciDriver, PciId, PciMatch, ProbePriority, nodrv_excludes,
-    probe_fdt_table, probe_fdt_table_cmdline, probe_pci_table, probe_pci_table_cmdline,
+    ACCELERATORS, AcceleratorCapabilities as Caps, AcceleratorKind, FdtDriver, PciDevice,
+    PciDriver, PciId, PciMatch, ProbePriority, accelerator_available, accelerator_by_kind,
+    accelerator_by_name, accelerator_feature_compiled, available_accelerators, capabilities_of,
+    nodrv_excludes, probe_fdt_table, probe_fdt_table_cmdline, probe_pci_table,
+    probe_pci_table_cmdline,
 };
 use port::fdt::{DeviceTree, Node};
 
@@ -615,4 +618,180 @@ fn pci_nodrv_excludes_drivers_once_and_leaves_others_enabled() {
     assert_eq!(calls, ["a:1000", "b:1000", "a:1001", "b:1001"]);
     assert_eq!(summary.matched, 4);
     assert_eq!(summary.excluded, 0);
+}
+
+#[test]
+fn accelerator_registry_lists_all_kinds_with_expected_capabilities() {
+    let display_output = Caps::DISPLAY | Caps::PRESENT;
+    let display_controller = display_output | Caps::DMA | Caps::FENCE;
+    let expected = [
+        (AcceleratorKind::Mali, "mali", "drv-mali", Caps::MALI),
+        (AcceleratorKind::Vop2, "vop2", "drv-vop2", display_controller),
+        (AcceleratorKind::NativeHdmi, "rockchip-hdmi", "drv-rockchip-hdmi", display_output),
+        (AcceleratorKind::SecondaryDp, "rockchip-dp", "drv-rockchip-dp", display_output),
+        (AcceleratorKind::Lt8711uxd, "lt8711uxd", "drv-lt8711uxd", display_output),
+        (AcceleratorKind::Rknn, "rknn", "drv-rknn", Caps::NPU),
+    ];
+    assert_eq!(ACCELERATORS.len(), expected.len());
+    assert_eq!(ACCELERATORS.len(), AcceleratorKind::ALL.len());
+    for (kind, name, feature, capabilities) in expected {
+        let descriptor = accelerator_by_kind(kind).expect("kind lookup");
+        assert_eq!(descriptor.kind, kind);
+        assert_eq!(descriptor.name, name);
+        assert_eq!(descriptor.feature, feature);
+        assert_eq!(descriptor.capabilities, capabilities);
+        assert_eq!(capabilities_of(kind), capabilities);
+        assert_eq!(accelerator_by_name(name).map(|found| found.kind), Some(kind));
+    }
+    let kinds: Vec<_> = ACCELERATORS.iter().map(|descriptor| descriptor.kind).collect();
+    assert_eq!(kinds, AcceleratorKind::ALL.to_vec());
+    assert!(accelerator_by_name("").is_none());
+    assert!(accelerator_by_name("v3d").is_none());
+}
+
+#[test]
+fn accelerator_capability_bitset_has_distinct_const_bits() {
+    let all_bits = [
+        Caps::RENDER,
+        Caps::COMPUTE,
+        Caps::DMA,
+        Caps::FENCE,
+        Caps::TEXTURE,
+        Caps::DISPLAY,
+        Caps::PRESENT,
+        Caps::MODEL,
+        Caps::TENSOR,
+    ];
+    for (index, bit) in all_bits.iter().enumerate() {
+        assert!(bit.bits().is_power_of_two(), "bit {index} is not a single bit");
+        for other in &all_bits[index + 1..] {
+            assert_eq!(bit.intersection(*other), Caps::NONE);
+            assert!(!bit.intersects(*other));
+        }
+    }
+    let expected_mali = Caps::RENDER
+        | Caps::COMPUTE
+        | Caps::DMA
+        | Caps::FENCE
+        | Caps::TEXTURE
+        | Caps::DISPLAY
+        | Caps::PRESENT;
+    assert_eq!(Caps::MALI, expected_mali);
+    assert_eq!(Caps::MALI.bits().count_ones(), 7);
+    let expected_npu =
+        Caps::COMPUTE | Caps::DMA | Caps::MODEL | Caps::TENSOR | Caps::FENCE;
+    assert_eq!(Caps::NPU, expected_npu);
+    assert_eq!(Caps::NPU.bits().count_ones(), 5);
+    assert_eq!(Caps::MALI.intersection(Caps::NPU), Caps::COMPUTE | Caps::DMA | Caps::FENCE);
+    assert!(Caps::NONE.is_empty());
+    assert!(Caps::MALI.contains(Caps::RENDER | Caps::DISPLAY));
+    assert!(!Caps::NPU.contains(Caps::DISPLAY));
+    assert_eq!(Caps::MALI.union(Caps::NONE), Caps::MALI);
+}
+
+#[test]
+fn rknn_and_npu_capabilities_exclude_graphics_and_display() {
+    let forbidden = Caps::RENDER | Caps::DISPLAY | Caps::PRESENT | Caps::TEXTURE;
+    let expected_npu =
+        Caps::COMPUTE | Caps::DMA | Caps::MODEL | Caps::TENSOR | Caps::FENCE;
+    assert_eq!(Caps::NPU, expected_npu);
+    assert_eq!(Caps::NPU.intersection(forbidden), Caps::NONE);
+
+    let rknn = accelerator_by_kind(AcceleratorKind::Rknn).expect("rknn descriptor");
+    assert_eq!(rknn.name, "rknn");
+    assert_eq!(rknn.feature, "drv-rknn");
+    assert_eq!(rknn.capabilities, expected_npu);
+    assert_eq!(rknn.capabilities.intersection(forbidden), Caps::NONE);
+    assert!(!rknn.capabilities.intersects(forbidden));
+    for capability in [Caps::RENDER, Caps::DISPLAY, Caps::PRESENT, Caps::TEXTURE] {
+        assert!(!rknn.capabilities.contains(capability));
+    }
+    assert!(rknn.capabilities.contains(Caps::COMPUTE | Caps::MODEL | Caps::TENSOR));
+
+    for descriptor in ACCELERATORS {
+        let is_npu = descriptor.kind == AcceleratorKind::Rknn
+            || !descriptor.capabilities.intersection(Caps::MODEL | Caps::TENSOR).is_empty();
+        if is_npu {
+            assert!(
+                !descriptor.capabilities.intersects(forbidden),
+                "{} exposes graphics or display capability",
+                descriptor.name
+            );
+        }
+    }
+}
+
+#[test]
+fn all_accelerators_are_disabled_by_default() {
+    assert!(ACCELERATORS.iter().all(|descriptor| !descriptor.enabled_by_default));
+    assert!(!accelerator_feature_compiled("drv-unknown"));
+    assert!(!accelerator_feature_compiled("drv-mali "));
+}
+
+#[test]
+fn accelerator_availability_matches_each_locked_cargo_feature() {
+    let expected = [
+        (AcceleratorKind::Mali, "drv-mali", cfg!(feature = "drv-mali")),
+        (AcceleratorKind::Vop2, "drv-vop2", cfg!(feature = "drv-vop2")),
+        (
+            AcceleratorKind::NativeHdmi,
+            "drv-rockchip-hdmi",
+            cfg!(feature = "drv-rockchip-hdmi"),
+        ),
+        (
+            AcceleratorKind::SecondaryDp,
+            "drv-rockchip-dp",
+            cfg!(feature = "drv-rockchip-dp"),
+        ),
+        (
+            AcceleratorKind::Lt8711uxd,
+            "drv-lt8711uxd",
+            cfg!(feature = "drv-lt8711uxd"),
+        ),
+        (AcceleratorKind::Rknn, "drv-rknn", cfg!(feature = "drv-rknn")),
+    ];
+    let mut enabled_kinds = Vec::new();
+    for (kind, feature, enabled) in expected {
+        let descriptor = accelerator_by_kind(kind).expect("descriptor");
+        assert_eq!(descriptor.feature, feature);
+        assert_eq!(accelerator_feature_compiled(feature), enabled, "{feature}");
+        assert_eq!(descriptor.available(), enabled, "{feature}");
+        assert_eq!(accelerator_available(kind), enabled, "{feature}");
+        if enabled {
+            enabled_kinds.push(kind);
+        }
+    }
+    let listed: Vec<_> = available_accelerators().map(|descriptor| descriptor.kind).collect();
+    assert_eq!(listed, enabled_kinds);
+    for descriptor in ACCELERATORS {
+        assert!(
+            expected.iter().any(|(_, feature, _)| descriptor.feature == *feature),
+            "unexpected feature {}",
+            descriptor.feature
+        );
+    }
+    for (_, feature, _) in expected {
+        assert_eq!(
+            ACCELERATORS.iter().filter(|descriptor| descriptor.feature == feature).count(),
+            1,
+            "{feature}"
+        );
+    }
+}
+
+#[cfg(not(any(
+    feature = "drv-mali",
+    feature = "drv-vop2",
+    feature = "drv-rockchip-hdmi",
+    feature = "drv-rockchip-dp",
+    feature = "drv-lt8711uxd",
+    feature = "drv-rknn"
+)))]
+#[test]
+fn accelerators_report_unavailable_when_new_features_are_off() {
+    assert_eq!(available_accelerators().count(), 0);
+    for kind in AcceleratorKind::ALL {
+        assert!(!accelerator_available(kind), "{kind:?}");
+        assert!(!accelerator_by_kind(kind).expect("descriptor").available(), "{kind:?}");
+    }
 }

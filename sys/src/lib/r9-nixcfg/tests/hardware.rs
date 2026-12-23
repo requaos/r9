@@ -66,7 +66,7 @@ fn hardware_canonical_json_contains_all_defaults() {
     assert_eq!(hardware["extraKernelFeatures"], serde_json::json!([]));
     assert_eq!(hardware["kernelFeatures"], serde_json::json!([]));
     let drivers = hardware["drivers"].as_object().expect("drivers object");
-    assert_eq!(drivers.len(), 10);
+    assert_eq!(drivers.len(), 12);
     let expected_counts = [
         ("virt", 1),
         ("bus", 6),
@@ -75,7 +75,9 @@ fn hardware_canonical_json_contains_all_defaults() {
         ("serial", 1),
         ("irq", 2),
         ("soc", 6),
-        ("display", 3),
+        ("gpu", 1),
+        ("display", 7),
+        ("npu", 1),
         ("media", 2),
         ("audio", 2),
     ];
@@ -249,6 +251,59 @@ fn q35_and_orangepi5pro_are_valid_on_their_arches() {
 }
 
 #[test]
+fn orange_pi_accelerator_drivers_default_off_and_project_independently() {
+    let defaults = evaluate_ok(r#"hardware.platform = "orangepi5pro";"#, "aarch64");
+    assert!(!defaults.spec.hardware.drivers.gpu.mali);
+    assert!(!defaults.spec.hardware.drivers.display.vop2);
+    assert!(!defaults.spec.hardware.drivers.display.rockchip_hdmi);
+    assert!(!defaults.spec.hardware.drivers.display.rockchip_dp);
+    assert!(!defaults.spec.hardware.drivers.display.lt8711uxd);
+    assert!(!defaults.spec.hardware.drivers.npu.rknn);
+    assert!(defaults.spec.hardware.kernel_features.is_empty());
+
+    let cases = [
+        ("hardware.drivers.gpu.mali.enable = true;", "drv-mali"),
+        ("hardware.drivers.display.vop2.enable = true;", "drv-vop2"),
+        ("hardware.drivers.display.rockchipHdmi.enable = true;", "drv-rockchip-hdmi"),
+        ("hardware.drivers.display.rockchipDp.enable = true;", "drv-rockchip-dp"),
+        ("hardware.drivers.display.lt8711uxd.enable = true;", "drv-lt8711uxd"),
+        ("hardware.drivers.npu.rknn.enable = true;", "drv-rknn"),
+    ];
+    for (body, feature) in cases {
+        let evaluated = evaluate_ok(body, "aarch64");
+        assert_eq!(
+            evaluated.spec.hardware.kernel_features,
+            vec![feature.to_owned()],
+            "{body}"
+        );
+        expect_code(
+            evaluate(body, "x86_64").expect_err("x86_64 must reject aarch64 accelerators"),
+            "E_HW_DRIVER_ARCH",
+        );
+    }
+
+    let all_body = cases.iter().map(|(body, _)| *body).collect::<Vec<_>>().join("\n");
+    let all = evaluate_ok(&all_body, "aarch64");
+    assert!(all.spec.hardware.drivers.gpu.mali);
+    assert!(all.spec.hardware.drivers.display.vop2);
+    assert!(all.spec.hardware.drivers.display.rockchip_hdmi);
+    assert!(all.spec.hardware.drivers.display.rockchip_dp);
+    assert!(all.spec.hardware.drivers.display.lt8711uxd);
+    assert!(all.spec.hardware.drivers.npu.rknn);
+    assert_eq!(
+        all.spec.hardware.kernel_features,
+        vec![
+            "drv-lt8711uxd".to_owned(),
+            "drv-mali".to_owned(),
+            "drv-rknn".to_owned(),
+            "drv-rockchip-dp".to_owned(),
+            "drv-rockchip-hdmi".to_owned(),
+            "drv-vop2".to_owned(),
+        ]
+    );
+}
+
+#[test]
 fn platform_arch_mismatch_is_rejected() {
     expect_code(
         evaluate(r#"hardware.platform = "raspi4b";"#, "x86_64").expect_err("must fail"),
@@ -396,6 +451,59 @@ fn emitter_round_trips_nondefault_hardware() {
         assert_eq!(original.spec.hardware, reparsed.spec.hardware);
         assert_eq!(original.spec.to_canonical_json(), reparsed.spec.to_canonical_json());
     }
+}
+
+#[test]
+fn emitter_round_trips_accelerator_drivers() {
+    let body = r#"
+        hardware = {
+          platform = "orangepi5pro";
+          drivers = {
+            gpu.mali.enable = true;
+            display = {
+              simplefb.enable = true;
+              vop2.enable = true;
+              rockchipHdmi.enable = true;
+              rockchipDp.enable = true;
+              lt8711uxd.enable = true;
+            };
+            npu.rknn.enable = true;
+          };
+        };
+    "#;
+    let original = evaluate_ok(body, "aarch64");
+    assert_eq!(
+        original.spec.hardware.kernel_features,
+        vec![
+            "drv-lt8711uxd".to_owned(),
+            "drv-mali".to_owned(),
+            "drv-rknn".to_owned(),
+            "drv-rockchip-dp".to_owned(),
+            "drv-rockchip-hdmi".to_owned(),
+            "drv-simplefb".to_owned(),
+            "drv-vop2".to_owned(),
+        ]
+    );
+    let emitted = emit_configuration_nix(&original.spec);
+    for line in [
+        "      gpu.mali.enable = true;\n",
+        "      display.simplefb.enable = true;\n",
+        "      display.vop2.enable = true;\n",
+        "      display.rockchipHdmi.enable = true;\n",
+        "      display.rockchipDp.enable = true;\n",
+        "      display.lt8711uxd.enable = true;\n",
+        "      npu.rknn.enable = true;\n",
+    ] {
+        assert!(emitted.contains(line), "missing {line:?} in:\n{emitted}");
+    }
+
+    let mut loader = MemoryLoader::new();
+    loader.insert("/cfg/r9/hardware.nix", "{ ... }: { }");
+    loader.insert("/cfg/r9/configuration.nix", &emitted);
+    let reparsed = evaluate_node_config(&loader, "/cfg/r9/configuration.nix", "aarch64")
+        .expect("reparse");
+    assert_eq!(original.spec.hardware, reparsed.spec.hardware);
+    assert_eq!(original.spec.to_canonical_json(), reparsed.spec.to_canonical_json());
 }
 
 #[test]

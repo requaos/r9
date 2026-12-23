@@ -607,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn option_tree_covers_37_hardware_leaves() {
+    fn option_tree_covers_43_hardware_leaves() {
         fn walk(
             prefix: &mut Vec<String>,
             node: &'static OptionNode,
@@ -626,7 +626,7 @@ mod tests {
         }
         let mut all = Vec::new();
         walk(&mut Vec::new(), &HARDWARE, &mut all);
-        assert_eq!(all.len(), 37);
+        assert_eq!(all.len(), 43);
         assert!(all.iter().any(|(path, kind, default)| {
             path == "platform"
                 && *kind
@@ -648,9 +648,22 @@ mod tests {
                 && *kind == LeafType::ListOfStr
                 && *default == DefaultRule::List(&[])
         }));
+        for accelerator in [
+            "drivers.gpu.mali.enable",
+            "drivers.display.vop2.enable",
+            "drivers.display.rockchipHdmi.enable",
+            "drivers.display.rockchipDp.enable",
+            "drivers.display.lt8711uxd.enable",
+            "drivers.npu.rknn.enable",
+        ] {
+            assert!(
+                all.iter().any(|(path, _, _)| path == accelerator),
+                "missing accelerator leaf {accelerator}"
+            );
+        }
         let enables: Vec<_> =
             all.iter().filter(|(path, _, _)| path.ends_with(".enable")).collect();
-        assert_eq!(enables.len(), 34);
+        assert_eq!(enables.len(), 40);
         assert!(enables.iter().all(|(_, kind, default)| {
             *kind == LeafType::Bool && *default == DefaultRule::Bool(false)
         }));
@@ -788,6 +801,12 @@ mod tests {
         "drv-simplefb",
         "drv-vc4-display",
         "drv-v3d",
+        "drv-vop2",
+        "drv-rockchip-hdmi",
+        "drv-rockchip-dp",
+        "drv-lt8711uxd",
+        "drv-mali",
+        "drv-rknn",
         "drv-bcm2711-hevc",
         "drv-bcm2711-unicam",
         "drv-es8388",
@@ -837,14 +856,70 @@ mod tests {
 
     #[test]
     fn default_driver_metadata_matches_feature_table() {
-        assert_eq!(DRIVER_DEFS.len(), 34);
+        assert_eq!(DRIVER_DEFS.len(), 40);
         for def in DRIVER_DEFS {
             assert!(DRIVER_DEFS_FOR_TEST.contains(&def.feature), "{}", def.feature);
         }
         let mut features: Vec<_> = DRIVER_DEFS.iter().map(|def| def.feature).collect();
         features.sort();
         features.dedup();
-        assert_eq!(features.len(), 34);
+        assert_eq!(features.len(), 40);
+    }
+
+    #[test]
+    fn accelerator_drivers_default_off_require_aarch64_and_project_features() {
+        let drivers = HardwareDriversSpec::default();
+        assert!(!drivers.gpu.mali);
+        assert!(!drivers.display.vop2);
+        assert!(!drivers.display.rockchip_hdmi);
+        assert!(!drivers.display.rockchip_dp);
+        assert!(!drivers.display.lt8711uxd);
+        assert!(!drivers.npu.rknn);
+        for key in [
+            "gpu.mali",
+            "display.vop2",
+            "display.rockchipHdmi",
+            "display.rockchipDp",
+            "display.lt8711uxd",
+            "npu.rknn",
+        ] {
+            assert!(!drivers.is_enabled(key), "{key}");
+        }
+
+        let mut enabled = HardwareDriversSpec::default();
+        enabled.gpu.mali = true;
+        enabled.display.vop2 = true;
+        enabled.display.rockchip_hdmi = true;
+        enabled.display.rockchip_dp = true;
+        enabled.display.lt8711uxd = true;
+        enabled.npu.rknn = true;
+        assert!(enabled.is_enabled("gpu.mali"));
+        assert!(enabled.is_enabled("display.vop2"));
+        assert!(enabled.is_enabled("display.rockchipHdmi"));
+        assert!(enabled.is_enabled("display.rockchipDp"));
+        assert!(enabled.is_enabled("display.lt8711uxd"));
+        assert!(enabled.is_enabled("npu.rknn"));
+        assert_eq!(
+            compute_kernel_features(&enabled, &[]),
+            vec![
+                "drv-lt8711uxd".to_owned(),
+                "drv-mali".to_owned(),
+                "drv-rknn".to_owned(),
+                "drv-rockchip-dp".to_owned(),
+                "drv-rockchip-hdmi".to_owned(),
+                "drv-vop2".to_owned(),
+            ]
+        );
+
+        let hw = HardwareSpec {
+            platform: "orangepi5pro".to_owned(),
+            dtb: None,
+            drivers: enabled,
+            extra_kernel_features: Vec::new(),
+            kernel_features: Vec::new(),
+        };
+        assert!(hw.validate(Arch::Aarch64).is_ok());
+        expect_code(hw.validate(Arch::X86_64), "E_HW_DRIVER_ARCH");
     }
 
     #[test]
@@ -873,6 +948,12 @@ mod tests {
         assert_eq!(json["drivers"]["bus"]["xhci"]["enable"], false);
         assert_eq!(json["drivers"]["network"]["dwmac4"]["enable"], true);
         assert_eq!(json["drivers"]["serial"]["uart16550"]["enable"], false);
+        assert_eq!(json["drivers"]["gpu"]["mali"]["enable"], false);
+        assert_eq!(json["drivers"]["display"]["vop2"]["enable"], false);
+        assert_eq!(json["drivers"]["display"]["rockchipHdmi"]["enable"], false);
+        assert_eq!(json["drivers"]["display"]["rockchipDp"]["enable"], false);
+        assert_eq!(json["drivers"]["display"]["lt8711uxd"]["enable"], false);
+        assert_eq!(json["drivers"]["npu"]["rknn"]["enable"], false);
         assert_eq!(json["drivers"]["audio"]["bcm2711Audio"]["enable"], false);
     }
 }
