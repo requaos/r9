@@ -68,8 +68,12 @@ if($bin/test -e $installer){
 		phase=()
 		failed=0
 		for(line in `{$bin/cat $state}){
-			if(~ $line phase=seeded) phase=seeded
-			if(~ $line last_error=*) failed=1
+			if(~ $line 'phase=seeded'){
+				phase=seeded
+			}
+			if(~ $line 'last_error=*'){
+				failed=1
+			}
 		}
 		if(~ $phase seeded){
 			if(~ $failed 0){

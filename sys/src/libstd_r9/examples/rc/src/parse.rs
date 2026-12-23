@@ -1204,6 +1204,19 @@ mod tests {
         String::from_utf8(error(script).text(None, false)).expect("ascii")
     }
 
+    #[test]
+    fn boot_fixture_scripts_parse() {
+        let scripts: [&[u8]; 4] = [
+            include_bytes!("../../../../../../xtask/fixtures/root/rc/lib/rcmain"),
+            include_bytes!("../../../../../../xtask/fixtures/root/build/aarch64/r9-bootstrap"),
+            include_bytes!("../../../../../../xtask/fixtures/root/build/x86_64/r9-bootstrap"),
+            include_bytes!("../../../../../../xtask/fixtures/root/rc/install/r9-live-genesis"),
+        ];
+        for script in scripts {
+            lines(script);
+        }
+    }
+
     /// A sink that records `reserve` and reads the bodies in `fill`.
     #[derive(Clone, Default)]
     struct Record {

@@ -57,8 +57,12 @@ fn r9_boot_route {
 		r9_boot_factory_error=0
 		if(/bin/test -e /cfg/r9/installer/factory-reset.state){
 			for(line in `{/bin/cat /cfg/r9/installer/factory-reset.state}){
-				if(~ $line phase=seeded) r9_boot_factory_seeded=1
-				if(~ $line last_error=*) r9_boot_factory_error=1
+				if(~ $line 'phase=seeded'){
+					r9_boot_factory_seeded=1
+				}
+				if(~ $line 'last_error=*'){
+					r9_boot_factory_error=1
+				}
 			}
 		}
 		if(~ $r9_boot_selected gen-0000){
@@ -120,15 +124,21 @@ fn r9_activate {
 		if not if(/bin/test -e '#e/r9.nvram')
 			r9_activate_nvram=`{/bin/cat '#e/r9.nvram'}
 		if(~ $#r9_activate_gen 1){
-			if(~ $#r9_activate_nvram 1)
+			if(~ $#r9_activate_nvram 1){
 				/bin/r9-rebuild boot-activate --gen $r9_activate_gen --nvram $r9_activate_nvram &
-			if not
+			}
+			if not {
 				/bin/r9-rebuild boot-activate --gen $r9_activate_gen &
+			}
 		}
-		if not if(~ $#r9_activate_nvram 1)
-			/bin/r9-rebuild boot-activate --nvram $r9_activate_nvram &
-		if not
-			/bin/r9-rebuild boot-activate &
+		if not {
+			if(~ $#r9_activate_nvram 1){
+				/bin/r9-rebuild boot-activate --nvram $r9_activate_nvram &
+			}
+			if not {
+				/bin/r9-rebuild boot-activate &
+			}
+		}
 		r9_activate_pid=$apid
 		r9_activate_now=`{/bin/cat '#c/time'}
 		if(~ $#r9_activate_now 0){

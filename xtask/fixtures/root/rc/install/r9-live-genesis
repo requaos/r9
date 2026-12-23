@@ -13,8 +13,12 @@ if(! /bin/test -e $state)
 phase=()
 failed=0
 for(line in `{/bin/cat $state}){
-	if(~ $line phase=seeded) phase=seeded
-	if(~ $line last_error=*) failed=1
+	if(~ $line 'phase=seeded'){
+		phase=seeded
+	}
+	if(~ $line 'last_error=*'){
+		failed=1
+	}
 }
 if(! ~ $phase seeded)
 	exit
