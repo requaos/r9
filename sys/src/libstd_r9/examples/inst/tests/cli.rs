@@ -166,8 +166,19 @@ fn gui_view_renders_steps_topology_sas_and_nix_preview() {
     assert!(view.sas_badge_text().contains('-'));
     assert_eq_four_words(view.sas_word_text());
     assert!(!view.nix_preview().is_empty());
+    assert_eq!(view.page(), inst::widget::flow::Page::Welcome);
     let scene = view.build_scene();
     assert!(scene.len() > 20);
+    let sprites = scene
+        .primitives()
+        .iter()
+        .filter(|primitive| {
+            matches!(primitive, r9_gpui::scene::ScenePrimitive::MonochromeSprite(_))
+        })
+        .count();
+    assert!(sprites > 20, "GUI must paint real text sprites, got {sprites}");
+    assert!(view.painted_text().contains("Welcome"));
+    assert!(view.painted_text().contains("No mutation"));
 
     let key = |name: &str| r9_gpui::KeyDownEvent {
         keystroke: r9_gpui::Keystroke::new(name),
@@ -254,4 +265,30 @@ fn root_flag_is_forwarded_to_r9_rebuild_install() {
     );
 
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn gui_quit_before_apply_preserves_core_and_does_not_stage_files() {
+    let mut core = inst::build_core(&InstOptions::default(), inventory()).unwrap();
+    let before_config = core.config_nix_buf.clone();
+    let before_hardware = core.hardware_nix_buf.clone();
+    let before_sysname = core.sysname.clone();
+    let before_domain = core.domain.clone();
+    let stage = core.stage_dir.clone();
+    let mut view = inst::gui::InstGui::new(&mut core, 1180, 760);
+    let _ = view.build_scene();
+    let key = r9_gpui::KeyDownEvent {
+        keystroke: r9_gpui::Keystroke::new("escape"),
+        text: None,
+        is_held: false,
+    };
+    assert_eq!(view.handle_key(&key), inst::gui::GuiAction::Quit);
+    assert_eq!(view.core().config_nix_buf, before_config);
+    assert_eq!(view.core().hardware_nix_buf, before_hardware);
+    assert_eq!(view.core().sysname, before_sysname);
+    assert_eq!(view.core().domain, before_domain);
+    drop(view);
+    assert_eq!(core.config_nix_buf, before_config);
+    assert_eq!(core.hardware_nix_buf, before_hardware);
+    assert!(!stage.exists(), "quit before apply must not write stage files");
 }

@@ -2,20 +2,33 @@
 
 //! `r9-gpui` graphical installer frontend.
 //!
-//! The view is a pure projection of [`WizardCore`]: the step sidebar,
-//! topology cards, the eight-hex SAS badge and the live `.nix` preview all
-//! become `r9-gpui` scene batches.  `run_gui` falls back to the `/dev/cons`
-//! TUI when neither `#G` nor `/dev/draw` is present.
+//! Every page is a pure projection of [`FlowState`] and [`WizardCore`].
+//! Text is painted with real glyph sprites through [`TextPainter`] and
+//! [`GlyphAtlas`]; widgets, hit-testing, keyboard focus and pointer
+//! translation live in the shared `widget` module so the `/dev/cons` TUI and
+//! host tests drive the same state machine.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use r9_draw::{Color, Rectangle};
-use r9_gpui::event::{EventLoop, PlatformEvent};
+use r9_gpui::event::{EventLoop, PlatformEvent, ScrollDelta};
 use r9_gpui::scene::{Quad, Scene, ScenePrimitive};
 use r9_gpui::{
-    KeyDownEvent, PresentedFrame, PresenterError, R9Platform, ScenePresenter, WindowOptions,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PresentedFrame,
+    PresenterError, WindowOptions,
 };
 
+use crate::widget::editor::{
+    EditorCanvasView, EditorKey, PositionsEditor, PositionsEditorFactory,
+    UnavailablePositionsEditor,
+};
+use crate::widget::flow::{
+    ApplyPhase, CascadeOutcome, FieldId, FlowState, NetworkProbe, NetworkSnapshot, PackageSource,
+    Page, StubNetworkProbe, WifiNetwork, welcome_lines,
+};
+use crate::widget::render::{DEFAULT_THEME, Theme, Widgets};
+use crate::widget::text::{CELL_H, CELL_W, TextPainter};
 use crate::wizard::{
     SasFingerprint, TopologyChoice, WizardCore, WizardStep, compute_sas_fingerprint,
 };
@@ -26,8 +39,10 @@ pub const GUI_UNAVAILABLE: &str =
 
 const SIDEBAR_W: i32 = 230;
 const HEADER_H: i32 = 52;
-const STEP_H: i32 = 46;
-const CARD_H: i32 = 120;
+const FOOTER_H: i32 = 44;
+const CONTENT_PAD: i32 = 14;
+const LIST_HEADER_H: i32 = 18;
+const LIST_ROW_H: i32 = 20;
 const BG: Color = Color(0xF8FA_FCFF);
 const SIDEBAR_BG: Color = Color(0xE2E8_F0FF);
 const TEXT: Color = Color(0x0F17_2AFF);
@@ -38,6 +53,7 @@ const CARD_BG: Color = Color(0xFFFF_FFFF);
 const CARD_SELECTED: Color = Color(0xCCFB_F1FF);
 const OK: Color = Color(0x15_803DFF);
 const WARN: Color = Color(0xB453_09FF);
+const ERROR_BG: Color = Color(0xFEE2_E2FF);
 
 /// Whether this namespace can open a graphical window.
 pub fn display_available() -> bool {
@@ -55,7 +71,7 @@ pub enum GuiOutcome {
     Quit,
 }
 
-/// What one key did.
+/// What one key or pointer action did.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum GuiAction {
     /// The scene changed.
@@ -68,52 +84,289 @@ pub enum GuiAction {
     Quit,
 }
 
+/// A focusable control on the current page or footer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Control {
+    Field(FieldId),
+    Checkbox(CheckboxId),
+    Choice(ChoiceId),
+    Button(ButtonId),
+    List(ListId),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CheckboxId {
+    NicDhcp4,
+    NicIpv6,
+    NicStatic,
+    EphemeralDiskless,
+    DestructiveAck,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChoiceId {
+    Topology,
+    EnrollmentMethod,
+    UnlockPolicy,
+    WifiSecurity,
+    PackageSource,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ButtonId {
+    Back,
+    Next,
+    Quit,
+    WifiScan,
+    CheckConnectivity,
+    Positions,
+    ResetDesktop,
+    Apply,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ListId {
+    Nics,
+    Wifi,
+    Services,
+    Packages,
+    AutoStart,
+    Desktop,
+    Rio,
+    StorageDisks,
+}
+
+/// A hit-tested region in the graphical view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    Step(usize),
+    Control(Control),
+    ListRow(ListId, usize),
+    DialogContinue,
+    DialogCancel,
+    EditorSave,
+    EditorCancel,
+    EditorCanvas,
+}
+
+/// The explicit authorization produced by the confirmation page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitAuthorization {
+    pub factory_reset: bool,
+    pub destructive: bool,
+    pub reentry: bool,
+    pub checkbox: bool,
+    pub phrase: Option<String>,
+}
+
+struct LayoutControl {
+    control: Control,
+    rect: Rectangle,
+}
+
+struct ListLayout {
+    id: ListId,
+    rect: Rectangle,
+    rows: Vec<(usize, Rectangle)>,
+}
+
+struct DialogLayout {
+    panel: Rectangle,
+    continue_rect: Rectangle,
+    cancel_rect: Rectangle,
+}
+
+struct EditorLayout {
+    panel: Rectangle,
+    canvas: Rectangle,
+    save_rect: Rectangle,
+    cancel_rect: Rectangle,
+}
+
+struct GuiLayout {
+    header: Rectangle,
+    sidebar: Rectangle,
+    content: Rectangle,
+    footer: Rectangle,
+    status_rect: Option<Rectangle>,
+    steps: Vec<Rectangle>,
+    controls: Vec<LayoutControl>,
+    lists: Vec<ListLayout>,
+    preview_panel: Option<Rectangle>,
+    dialog: Option<DialogLayout>,
+    editor: Option<EditorLayout>,
+}
+
+impl GuiLayout {
+    fn control_rect(&self, control: &Control) -> Option<Rectangle> {
+        self.controls.iter().find(|entry| &entry.control == control).map(|entry| entry.rect)
+    }
+}
+
 /// The testable graphical view over a `WizardCore`.
 pub struct InstGui<'a> {
     core: &'a mut WizardCore,
+    state: FlowState,
     step_index: usize,
+    focus: usize,
     cursor: usize,
+    field_cursor: usize,
+    desktop_cursor: usize,
+    page_scroll: i32,
+    preview_scroll: usize,
     width: i32,
     height: i32,
     sas: SasFingerprint,
     preview: Vec<String>,
+    hardware_preview: Vec<String>,
     status: Option<String>,
+    dialog_continue_focus: bool,
+    editor: RefCell<Option<Box<dyn PositionsEditor>>>,
+    positions_factory: Option<PositionsEditorFactory>,
+    network_probe: RefCell<Box<dyn NetworkProbe>>,
+    painter: TextPainter,
+    authorization: Option<CommitAuthorization>,
+    apply_phase: ApplyPhase,
+    editor_drag: bool,
 }
 
 impl<'a> InstGui<'a> {
     /// Build the view over `core`.
     pub fn new(core: &'a mut WizardCore, width: i32, height: i32) -> Self {
+        Self::with_reentry(core, width, height, false)
+    }
+
+    /// Build the view with an explicit re-entry flag (typed ERASE required).
+    pub fn with_reentry(core: &'a mut WizardCore, width: i32, height: i32, reentry: bool) -> Self {
+        let state = FlowState::new(core);
+        let page = Page::from_core_step(core.step);
         let mut view = Self {
             core,
-            step_index: 0,
+            state,
+            step_index: page.index(),
+            focus: 0,
             cursor: 0,
+            field_cursor: 0,
+            desktop_cursor: 0,
+            page_scroll: 0,
+            preview_scroll: 0,
             width: width.max(640),
             height: height.max(480),
             sas: SasFingerprint { hex_code: String::new(), word_code: String::new() },
             preview: Vec::new(),
+            hardware_preview: Vec::new(),
             status: None,
+            dialog_continue_focus: true,
+            editor: RefCell::new(None),
+            positions_factory: None,
+            network_probe: RefCell::new(Box::new(StubNetworkProbe::default())),
+            painter: TextPainter::new(),
+            authorization: None,
+            apply_phase: ApplyPhase::Idle,
+            editor_drag: false,
         };
-        view.step_index =
-            WizardStep::ALL.iter().position(|step| *step == view.core.step).unwrap_or(0);
-        view.refresh();
+        view.state.reentry = reentry;
+        view.state.revalidate_fields();
+        view.refresh_view();
+        view.ensure_focus_visible();
         view
     }
 
-    fn refresh(&mut self) {
-        self.sas = sas_for(self.core);
-        self.preview = self.core.config_nix_buf.lines().take(28).map(str::to_owned).collect();
-        self.cursor = match self.core.step {
-            WizardStep::Topology => self.topology_index(),
-            WizardStep::Storage => self.core.selected_disk_idx.unwrap_or(0),
-            _ => 0,
-        };
+    pub fn set_reentry(&mut self, reentry: bool) {
+        self.state.reentry = reentry;
+        self.state.revalidate_fields();
+        self.refresh_view();
     }
 
-    fn topology_index(&self) -> usize {
-        match self.core.topology {
-            TopologyChoice::CompanySeedDa => 0,
-            TopologyChoice::StandaloneFullNode => 1,
-            TopologyChoice::JoinExistingDomain => 2,
+    pub fn set_network_probe(&mut self, probe: Box<dyn NetworkProbe>) {
+        *self.network_probe.borrow_mut() = probe;
+    }
+
+    pub fn set_positions_factory(&mut self, factory: PositionsEditorFactory) {
+        self.positions_factory = Some(factory);
+    }
+
+    pub fn set_wifi_networks(&mut self, networks: Vec<WifiNetwork>) {
+        self.state.wifi_networks = networks;
+        self.state.wifi_scan_status =
+            format!("{} network(s) found", self.state.wifi_networks.len());
+    }
+
+    /// Synchronize frontend state through the current `WizardCore` adapter.
+    pub fn sync_state(&mut self) {
+        self.state.sync_core(self.core);
+        self.refresh_view();
+    }
+
+    /// Test/host seam: move the active list cursor.
+    pub fn set_cursor(&mut self, row: usize) {
+        let list = self.focused_control().and_then(|control| match control {
+            Control::List(list) => Some(list),
+            _ => None,
+        });
+        if let Some(list) = list {
+            let count = self.list_row_count(list);
+            self.cursor = row.min(count.saturating_sub(1));
+            self.ensure_focus_visible();
+        }
+    }
+
+    /// Test/host seam: focus a control by identity.
+    pub fn focus_control(&mut self, control: &Control) -> bool {
+        if let Some(index) = self.controls_index(control) {
+            self.focus = index;
+            if let Control::Field(field) = control {
+                self.field_cursor = self.state.field_char_len(*field);
+            }
+            if let Control::List(list) = control {
+                self.cursor = self.cursor.min(self.list_row_count(*list).saturating_sub(1));
+            }
+            self.ensure_focus_visible();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Test/host seam: current rectangle for a hit target.
+    pub fn hit_rect(&self, target: &HitTarget) -> Option<Rectangle> {
+        let layout = self.compute_layout();
+        match target {
+            HitTarget::Step(index) => layout.steps.get(*index).copied(),
+            HitTarget::Control(control) => layout.control_rect(control),
+            HitTarget::ListRow(list_id, row) => {
+                layout.lists.iter().find(|list| list.id == *list_id).and_then(|list| {
+                    list.rows.iter().find(|(candidate, _)| candidate == row).map(|(_, rect)| *rect)
+                })
+            }
+            HitTarget::DialogContinue => layout.dialog.as_ref().map(|dialog| dialog.continue_rect),
+            HitTarget::DialogCancel => layout.dialog.as_ref().map(|dialog| dialog.cancel_rect),
+            HitTarget::EditorSave => layout.editor.as_ref().map(|editor| editor.save_rect),
+            HitTarget::EditorCancel => layout.editor.as_ref().map(|editor| editor.cancel_rect),
+            HitTarget::EditorCanvas => layout.editor.as_ref().map(|editor| editor.canvas),
+        }
+    }
+
+    pub fn state(&self) -> &FlowState {
+        &self.state
+    }
+
+    pub fn core(&self) -> &WizardCore {
+        self.core
+    }
+
+    pub fn state_mut(&mut self) -> &mut FlowState {
+        &mut self.state
+    }
+
+    fn refresh_view(&mut self) {
+        self.sas = self.state.sas();
+        self.preview = self.core.config_nix_buf.lines().map(str::to_owned).collect();
+        self.hardware_preview = self.core.hardware_nix_buf.lines().map(str::to_owned).collect();
+        if let Some(control) = self.focused_control()
+            && let Control::Field(field) = control
+        {
+            self.field_cursor = self.field_cursor.min(self.state.field_char_len(field));
         }
     }
 
@@ -127,14 +380,24 @@ impl<'a> InstGui<'a> {
         &self.sas.word_code
     }
 
-    /// The current `.nix` preview lines.
+    /// The current `.nix` preview lines (full configuration.nix).
     pub fn nix_preview(&self) -> &[String] {
         &self.preview
     }
 
-    /// The active step.
+    /// The current `hardware.nix` preview lines.
+    pub fn hardware_preview(&self) -> &[String] {
+        &self.hardware_preview
+    }
+
+    /// The active flow page (nine steps).
+    pub fn page(&self) -> Page {
+        Page::ALL[self.step_index.min(Page::ALL.len() - 1)]
+    }
+
+    /// The compatibility six-step view of the active page.
     pub fn step(&self) -> WizardStep {
-        WizardStep::ALL[self.step_index.min(WizardStep::ALL.len() - 1)]
+        self.page().to_core_step()
     }
 
     /// The selected list row.
@@ -147,367 +410,2571 @@ impl<'a> InstGui<'a> {
         self.status.as_deref()
     }
 
+    /// The explicit authorization produced when the confirmation succeeds.
+    pub fn commit_authorization(&self) -> Option<&CommitAuthorization> {
+        self.authorization.as_ref()
+    }
+
+    pub fn apply_phase(&self) -> &ApplyPhase {
+        &self.apply_phase
+    }
+
+    pub fn set_apply_phase(&mut self, phase: ApplyPhase) {
+        self.apply_phase = phase;
+    }
+
+    /// Report a staging/apply error so the confirmation page paints it.
+    pub fn report_apply_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.apply_phase = ApplyPhase::Failed(message.clone());
+        self.status = Some(message);
+    }
+
+    /// All visible text painted by the most recent `build_scene`.
+    pub fn painted_text(&self) -> String {
+        self.painter.visible_text()
+    }
+
+    /// Number of glyph tiles queued in the atlas by the last scene build.
+    pub fn painter_atlas_tiles(&self) -> usize {
+        self.painter.atlas_pending()
+    }
+
+    /// Host-test seam: validate and stage the generated files after the
+    /// explicit confirmation already produced `GuiAction::Commit`.
+    pub fn stage_validated_config(&mut self) -> Result<String, String> {
+        self.apply_phase = ApplyPhase::Staging;
+        match self.core.write_stage_files() {
+            Ok(generation) => {
+                self.apply_phase = ApplyPhase::Ready;
+                self.status = Some(format!(
+                    "staged configuration.nix and hardware.nix ({}…)",
+                    &generation.generation_blake3[..16.min(generation.generation_blake3.len())]
+                ));
+                self.refresh_view();
+                Ok(generation.generation_blake3)
+            }
+            Err(error) => {
+                self.report_apply_error(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub fn editor_active(&self) -> bool {
+        self.editor.borrow().is_some()
+    }
+
+    pub fn pending_dialog_message(&self) -> Option<&str> {
+        self.state.dialog.as_ref().map(|dialog| dialog.message.as_str())
+    }
+
+    pub fn dialog_focus_continue(&self) -> bool {
+        self.dialog_continue_focus
+    }
+
+    pub fn focused_control(&self) -> Option<Control> {
+        let controls = self.all_controls();
+        controls.get(self.focus).cloned()
+    }
+
+    fn all_controls(&self) -> Vec<Control> {
+        let mut controls = self.page_controls();
+        controls.extend(self.footer_controls());
+        controls
+    }
+
+    fn footer_controls(&self) -> Vec<Control> {
+        let page = self.page();
+        let mut controls = Vec::new();
+        if page.index() > 0 {
+            controls.push(Control::Button(ButtonId::Back));
+        }
+        if page != Page::Commit {
+            controls.push(Control::Button(ButtonId::Next));
+        }
+        controls.push(Control::Button(ButtonId::Quit));
+        controls
+    }
+
+    fn page_controls(&self) -> Vec<Control> {
+        match self.page() {
+            Page::Welcome => Vec::new(),
+            Page::Identity => {
+                let mut controls = vec![
+                    Control::Field(FieldId::Sysname),
+                    Control::Field(FieldId::Domain),
+                    Control::Choice(ChoiceId::Topology),
+                ];
+                if self.state.topology == TopologyChoice::JoinExistingDomain {
+                    controls.push(Control::Field(FieldId::Endpoint));
+                    controls.push(Control::Choice(ChoiceId::EnrollmentMethod));
+                    if self.state.join_method == r9_nixcfg::schema::EnrollmentMethod::OfflineBundle
+                    {
+                        controls.push(Control::Field(FieldId::BundlePath));
+                    }
+                }
+                controls.push(Control::Choice(ChoiceId::UnlockPolicy));
+                controls
+            }
+            Page::UserNetwork => vec![
+                Control::Field(FieldId::Username),
+                Control::Field(FieldId::Password),
+                Control::Field(FieldId::PasswordConfirm),
+                Control::Field(FieldId::Uid),
+                Control::List(ListId::Nics),
+                Control::Checkbox(CheckboxId::NicDhcp4),
+                Control::Checkbox(CheckboxId::NicIpv6),
+                Control::Checkbox(CheckboxId::NicStatic),
+                Control::Field(FieldId::StaticAddress),
+                Control::Field(FieldId::StaticGateway),
+                Control::Field(FieldId::StaticDns),
+                Control::List(ListId::Wifi),
+                Control::Button(ButtonId::WifiScan),
+                Control::Field(FieldId::WifiSsid),
+                Control::Choice(ChoiceId::WifiSecurity),
+                Control::Field(FieldId::WifiPassword),
+                Control::Button(ButtonId::CheckConnectivity),
+            ],
+            Page::Desktop => {
+                vec![Control::List(ListId::Desktop), Control::List(ListId::Rio)]
+            }
+            Page::Services => vec![Control::List(ListId::Services)],
+            Page::Packages => {
+                let mut controls = vec![Control::Choice(ChoiceId::PackageSource)];
+                if self.state.package_source == PackageSource::Remote {
+                    controls.push(Control::Field(FieldId::RemoteIndex));
+                }
+                controls.push(Control::List(ListId::Packages));
+                controls
+            }
+            Page::AutoStart => {
+                vec![Control::List(ListId::AutoStart), Control::Button(ButtonId::Positions)]
+            }
+            Page::Review => {
+                let mut controls = Vec::new();
+                if !self.core.hw.disks.is_empty() {
+                    controls.push(Control::List(ListId::StorageDisks));
+                }
+                controls.push(Control::Checkbox(CheckboxId::EphemeralDiskless));
+                controls.push(Control::Button(ButtonId::ResetDesktop));
+                controls
+            }
+            Page::Commit => {
+                let mut controls = vec![Control::Checkbox(CheckboxId::DestructiveAck)];
+                if self.state.reentry {
+                    controls.push(Control::Field(FieldId::ErasePhrase));
+                }
+                controls.push(Control::Button(ButtonId::Apply));
+                controls
+            }
+        }
+    }
+
+    fn control_height(&self, control: &Control) -> i32 {
+        match control {
+            Control::Field(_) => 30,
+            Control::Checkbox(_) => 24,
+            Control::Choice(_) => 28,
+            Control::Button(_) => 30,
+            Control::List(list) => {
+                let count = self.list_row_count(*list);
+                let visible = count.min(self.max_rows_for_list(*list)).max(1);
+                LIST_HEADER_H + visible as i32 * LIST_ROW_H + 6
+            }
+        }
+    }
+
+    fn max_rows_for_list(&self, list: ListId) -> usize {
+        match list {
+            ListId::Nics => 4,
+            ListId::Wifi => 4,
+            ListId::Desktop => 7,
+            ListId::Rio => 4,
+            ListId::StorageDisks => 3,
+            _ => 8,
+        }
+    }
+
+    fn list_row_count(&self, list: ListId) -> usize {
+        match list {
+            ListId::Nics => self.state.nics.len(),
+            ListId::Wifi => self.state.wifi_networks.len(),
+            ListId::Services => self.state.catalog.services.len(),
+            ListId::Packages => self.state.catalog.packages.len(),
+            ListId::AutoStart => self.state.catalog.autostart_apps().len(),
+            ListId::Desktop => self.state.desktop_controls().len(),
+            ListId::Rio => 4,
+            ListId::StorageDisks => self.core.hw.disks.len(),
+        }
+    }
+
+    fn list_window(&self, list: ListId, count: usize) -> (usize, usize) {
+        let max_rows = self.max_rows_for_list(list);
+        let visible = count.min(max_rows);
+        if visible == 0 {
+            return (0, 0);
+        }
+        let focused = self.focused_control() == Some(Control::List(list));
+        let cursor = if focused { self.cursor.min(count.saturating_sub(1)) } else { 0 };
+        let start = if cursor >= visible { cursor + 1 - visible } else { 0 };
+        (start, (start + visible).min(count))
+    }
+
+    fn button_label(&self, button: ButtonId, _control: &Control) -> String {
+        let page = self.page();
+        match button {
+            ButtonId::Back => "Back".to_owned(),
+            ButtonId::Next => match page {
+                Page::Welcome => "Begin setup".to_owned(),
+                Page::Review => "Continue to apply".to_owned(),
+                _ => "Next".to_owned(),
+            },
+            ButtonId::Quit => "Quit".to_owned(),
+            ButtonId::WifiScan => "Scan Wi-Fi".to_owned(),
+            ButtonId::CheckConnectivity => "Check connectivity".to_owned(),
+            ButtonId::Positions => "Positions…".to_owned(),
+            ButtonId::ResetDesktop => "Reset desktop to defaults".to_owned(),
+            ButtonId::Apply => {
+                if self.state.reentry {
+                    "Apply factory reset (erase)".to_owned()
+                } else {
+                    "Apply factory reset".to_owned()
+                }
+            }
+        }
+    }
+
+    fn checkbox_label(&self, checkbox: CheckboxId) -> String {
+        match checkbox {
+            CheckboxId::NicDhcp4 => format!(
+                "DHCPv4 enabled on {}",
+                self.state
+                    .active_nic()
+                    .map(|nic| nic.name.as_str())
+                    .unwrap_or("(no NIC)")
+            ),
+            CheckboxId::NicIpv6 => format!(
+                "IPv6 SLAAC/RA enabled on {}",
+                self.state
+                    .active_nic()
+                    .map(|nic| nic.name.as_str())
+                    .unwrap_or("(no NIC)")
+            ),
+            CheckboxId::NicStatic => format!(
+                "Use static IPv4 on {} (currently {})",
+                self.state
+                    .active_nic()
+                    .map(|nic| nic.name.as_str())
+                    .unwrap_or("(no NIC)"),
+                if self.state.active_nic().is_some_and(|nic| nic.static_mode) {
+                    "static"
+                } else {
+                    "dhcpv4"
+                }
+            ),
+            CheckboxId::EphemeralDiskless => {
+                format!(
+                    "ram-ephemeral diskless mode ({})",
+                    if self.core.ephemeral_diskless { "enabled" } else { "disabled" }
+                )
+            }
+            CheckboxId::DestructiveAck => {
+                "I understand this is a factory reset: prior users, credentials, configurations and data will be erased"
+                    .to_owned()
+            }
+        }
+    }
+
+    fn choice_label(&self, choice: ChoiceId) -> (String, String) {
+        match choice {
+            ChoiceId::Topology => (
+                "domain topology".to_owned(),
+                format!(
+                    "{} — {}",
+                    FlowState::topology_label(self.state.topology),
+                    self.state.topology.as_str()
+                ),
+            ),
+            ChoiceId::EnrollmentMethod => {
+                ("enrollment method".to_owned(), self.state.join_method.as_str().to_owned())
+            }
+            ChoiceId::UnlockPolicy => {
+                ("unlock policy".to_owned(), self.state.unlock_policy.as_str().to_owned())
+            }
+            ChoiceId::WifiSecurity => {
+                ("Wi-Fi security".to_owned(), self.state.wifi_security.as_str().to_owned())
+            }
+            ChoiceId::PackageSource => {
+                ("package source".to_owned(), self.state.package_source.as_str().to_owned())
+            }
+        }
+    }
+
+    fn list_title(&self, list: ListId) -> &'static str {
+        match list {
+            ListId::Nics => "network interfaces (wired/wireless; link/address status)",
+            ListId::Wifi => "Wi-Fi networks (Scan, then select SSID)",
+            ListId::Services => {
+                "service catalog (Space/Enter toggles; descriptions + architecture)"
+            }
+            ListId::Packages => "r9pkgs packages & source trees (provenance + required-by)",
+            ListId::AutoStart => "auto-start programs (selecting adds required package)",
+            ListId::Desktop => "services.desktop schema controls (Space toggles/cycles/edits)",
+            ListId::Rio => "rio desktop behavior",
+            ListId::StorageDisks => "target storage & partitions",
+        }
+    }
+
+    fn list_row_parts(&self, list: ListId, row: usize) -> (String, String, Option<bool>) {
+        match list {
+            ListId::Nics => {
+                let Some(nic) = self.state.nics.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                let kind = if nic.wireless { "wireless" } else { "wired" };
+                let link = if nic.link_up { "link up" } else { "no link" };
+                let mode = if nic.static_mode { "static" } else { "dhcpv4" };
+                let ipv6 = if nic.ipv6_slaac { "ipv6 slaac/ra" } else { "ipv6 off" };
+                (
+                    format!("{} [{}] {} {}", nic.name, kind, link, nic.mac),
+                    format!("{} / {} / {}", mode, ipv6, nic.address),
+                    None,
+                )
+            }
+            ListId::Wifi => {
+                let Some(net) = self.state.wifi_networks.get(row) else {
+                    return (
+                        "(no networks found; press Scan Wi-Fi)".to_owned(),
+                        String::new(),
+                        None,
+                    );
+                };
+                (
+                    format!("{}  [{}]  signal {}", net.ssid, net.security.as_str(), net.signal),
+                    String::new(),
+                    None,
+                )
+            }
+            ListId::Services => {
+                let rows = self.state.selection.service_rows(&self.state.catalog);
+                let Some(service) = rows.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                (
+                    format!(
+                        "{}  [{}]  arch {}",
+                        service.name,
+                        if service.selected { "selected" } else { "off" },
+                        service.arches
+                    ),
+                    format!("{} — requires {}", service.description, service.required_summary),
+                    Some(service.selected),
+                )
+            }
+            ListId::Packages => {
+                let rows = self.state.selection.package_rows(&self.state.catalog);
+                let Some(package) = rows.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                let provenance =
+                    package.provenance.map(|provenance| provenance.label()).unwrap_or("unselected");
+                let required = if package.required_by.is_empty() {
+                    "-".to_owned()
+                } else {
+                    package.required_by.join(", ")
+                };
+                (
+                    format!("{}  [{}]  required by: {}", package.id, provenance, required),
+                    format!(
+                        "{}{}",
+                        if package.source_tree { "source tree — " } else { "" },
+                        package.description
+                    ),
+                    Some(package.selected),
+                )
+            }
+            ListId::AutoStart => {
+                let apps = self.state.catalog.autostart_apps();
+                let Some(app) = apps.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                (
+                    format!(
+                        "{}  [{}]  command {}",
+                        app.name,
+                        if self.state.autostart_selected.contains(&app.id) {
+                            "auto-start"
+                        } else {
+                            "off"
+                        },
+                        app.command
+                    ),
+                    format!("{} — requires package {}", app.description, app.package),
+                    Some(self.state.autostart_selected.contains(&app.id)),
+                )
+            }
+            ListId::Desktop => {
+                let controls = self.state.desktop_controls();
+                let Some(control) = controls.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                let editing =
+                    self.state.desktop_edit.as_ref().filter(|edit| edit.path == control.path);
+                let value = editing
+                    .map(|edit| format!("{}_", edit.text))
+                    .unwrap_or_else(|| control.value.clone());
+                (
+                    format!(
+                        "{} = {}{}",
+                        control.label,
+                        value,
+                        if control.changed { "  [changed]" } else { "" }
+                    ),
+                    format!("services.desktop.{}", control.path),
+                    None,
+                )
+            }
+            ListId::Rio => {
+                let rows = self.state.rio_controls();
+                let Some(row) = rows.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                (
+                    format!(
+                        "{} = {}{}",
+                        row.label,
+                        row.value,
+                        if row.changed { "  [changed]" } else { "" }
+                    ),
+                    format!("services.desktop.{}", row.id),
+                    None,
+                )
+            }
+            ListId::StorageDisks => {
+                let Some(disk) = self.core.hw.disks.get(row) else {
+                    return (String::new(), String::new(), None);
+                };
+                let selected =
+                    self.core.selected_disk_idx == Some(row) && !self.core.ephemeral_diskless;
+                (
+                    format!(
+                        "{} — {} ({} GiB){}",
+                        disk.dev_dir,
+                        disk.model,
+                        disk.total_bytes / crate::wizard::GIB,
+                        if selected { "  [selected]" } else { "" }
+                    ),
+                    format!("sector {}", disk.sector_size),
+                    None,
+                )
+            }
+        }
+    }
+
+    fn compute_layout(&self) -> GuiLayout {
+        self.compute_layout_with_scroll(self.page_scroll)
+    }
+
+    fn compute_layout_with_scroll(&self, scroll: i32) -> GuiLayout {
+        let header = Rectangle::from_coords(0, 0, self.width, HEADER_H);
+        let sidebar =
+            Rectangle::from_coords(0, HEADER_H, SIDEBAR_W, (self.height - FOOTER_H).max(HEADER_H));
+        let footer = Rectangle::from_coords(
+            0,
+            (self.height - FOOTER_H).max(HEADER_H),
+            self.width,
+            self.height,
+        );
+        let content = Rectangle::from_coords(
+            SIDEBAR_W + CONTENT_PAD,
+            HEADER_H + 10,
+            self.width - CONTENT_PAD,
+            footer.min.y - 8,
+        );
+        let mut steps = Vec::new();
+        let step_h = 42;
+        for index in 0..Page::ALL.len() {
+            let y = HEADER_H + 12 + index as i32 * step_h;
+            steps.push(Rectangle::from_coords(10, y, SIDEBAR_W - 10, y + step_h - 6));
+        }
+        let page = self.page();
+        let page_controls = self.page_controls();
+        let footer_controls = self.footer_controls();
+        let mut controls = Vec::new();
+        let mut lists = Vec::new();
+        let mut preview_panel = None;
+        let review = page == Page::Review;
+        let column_dx = if review { (content.dx() * 42 / 100).max(280) } else { content.dx() };
+        let mut y = if page == Page::Commit {
+            content.min.y + 132 - scroll
+        } else {
+            content.min.y - scroll
+        };
+        for control in page_controls {
+            let height = self.control_height(&control);
+            let rect =
+                Rectangle::from_coords(content.min.x, y, content.min.x + column_dx, y + height);
+            if let Control::List(list) = &control {
+                let count = self.list_row_count(*list);
+                let (start, end) = self.list_window(*list, count);
+                let mut rows = Vec::new();
+                let row_area_y = rect.min.y + LIST_HEADER_H;
+                for (slot, row) in (start..end).enumerate() {
+                    let ry = row_area_y + slot as i32 * LIST_ROW_H;
+                    rows.push((
+                        row,
+                        Rectangle::from_coords(
+                            rect.min.x + 4,
+                            ry,
+                            rect.max.x - 4,
+                            ry + LIST_ROW_H - 2,
+                        ),
+                    ));
+                }
+                lists.push(ListLayout { id: *list, rect, rows });
+            }
+            controls.push(LayoutControl { control, rect });
+            y += height + 4;
+        }
+        if review {
+            let px = content.min.x + column_dx + 10;
+            preview_panel =
+                Some(Rectangle::from_coords(px, content.min.y, content.max.x, content.max.y));
+        }
+        // Footer buttons are right aligned; keep the same order as all_controls.
+        let mut right = footer.max.x - 14;
+        let mut footer_rects = Vec::new();
+        for control in footer_controls.iter().rev() {
+            let label = match control {
+                Control::Button(button) => self.button_label(*button, control),
+                _ => String::new(),
+            };
+            let width = (TextPainter::text_width(&label, 1) + 24).clamp(86, 220);
+            let rect =
+                Rectangle::from_coords(right - width, footer.min.y + 8, right, footer.max.y - 8);
+            footer_rects.push((control.clone(), rect));
+            right -= width + 10;
+        }
+        footer_rects.reverse();
+        for (control, rect) in footer_rects {
+            controls.push(LayoutControl { control, rect });
+        }
+        let status_rect = if self.status.is_some()
+            || (matches!(page, Page::Identity | Page::UserNetwork | Page::Commit)
+                && self.state.first_field_error().is_some())
+        {
+            Some(Rectangle::from_coords(
+                SIDEBAR_W + CONTENT_PAD,
+                footer.min.y + 4,
+                (right - 6).max(SIDEBAR_W + CONTENT_PAD + 60),
+                footer.max.y - 4,
+            ))
+        } else {
+            None
+        };
+        let dialog = if self.state.dialog.is_some() {
+            let panel = Rectangle::from_coords(
+                (self.width - 640) / 2,
+                (self.height - 240) / 2,
+                (self.width + 640) / 2,
+                (self.height + 240) / 2,
+            );
+            Some(DialogLayout {
+                panel,
+                continue_rect: Rectangle::from_coords(
+                    panel.min.x + 360,
+                    panel.max.y - 46,
+                    panel.min.x + 470,
+                    panel.max.y - 16,
+                ),
+                cancel_rect: Rectangle::from_coords(
+                    panel.min.x + 486,
+                    panel.max.y - 46,
+                    panel.min.x + 596,
+                    panel.max.y - 16,
+                ),
+            })
+        } else {
+            None
+        };
+        let editor = if self.editor.borrow().is_some() {
+            let panel = Rectangle::from_coords(36, 58, self.width - 36, self.height - 36);
+            let canvas = Rectangle::from_coords(
+                panel.min.x + 16,
+                panel.min.y + 40,
+                panel.min.x + (panel.dx() * 68 / 100),
+                panel.max.y - 58,
+            );
+            Some(EditorLayout {
+                panel,
+                canvas,
+                save_rect: Rectangle::from_coords(
+                    panel.max.x - 220,
+                    panel.max.y - 46,
+                    panel.max.x - 116,
+                    panel.max.y - 16,
+                ),
+                cancel_rect: Rectangle::from_coords(
+                    panel.max.x - 104,
+                    panel.max.y - 46,
+                    panel.max.x - 16,
+                    panel.max.y - 16,
+                ),
+            })
+        } else {
+            None
+        };
+        GuiLayout {
+            header,
+            sidebar,
+            content,
+            footer,
+            status_rect,
+            steps,
+            controls,
+            lists,
+            preview_panel,
+            dialog,
+            editor,
+        }
+    }
+
+    fn ensure_focus_visible(&mut self) {
+        if self.height <= 0 {
+            return;
+        }
+        let layout = self.compute_layout_with_scroll(0);
+        let Some(control) = self.focused_control() else { return };
+        let Some(rect) = layout.control_rect(&control) else { return };
+        let view_top = layout.content.min.y;
+        let view_bottom = layout.content.max.y;
+        let max_bottom = layout
+            .controls
+            .iter()
+            .filter(|entry| {
+                !matches!(
+                    entry.control,
+                    Control::Button(ButtonId::Back | ButtonId::Next | ButtonId::Quit)
+                )
+            })
+            .map(|entry| entry.rect.max.y)
+            .max()
+            .unwrap_or(view_bottom);
+        let max_scroll = (max_bottom - view_bottom).max(0);
+        if rect.min.y - self.page_scroll < view_top {
+            self.page_scroll = (rect.min.y - view_top).max(0);
+        } else if rect.max.y - self.page_scroll > view_bottom {
+            self.page_scroll = rect.max.y - view_bottom;
+        }
+        self.page_scroll = self.page_scroll.clamp(0, max_scroll.max(0));
+    }
+
+    fn controls_index(&self, control: &Control) -> Option<usize> {
+        self.all_controls().iter().position(|candidate| candidate == control)
+    }
+
+    fn navigate_to_page(&mut self, page: Page) -> GuiAction {
+        let changed = page != self.page();
+        self.step_index = page.index();
+        self.focus = 0;
+        self.cursor = 0;
+        self.page_scroll = 0;
+        self.field_cursor = 0;
+        self.desktop_cursor = 0;
+        if page != Page::Welcome {
+            self.core.step = page.to_core_step();
+        }
+        if let Some(Control::Field(field)) = self.all_controls().first() {
+            self.field_cursor = self.state.field_char_len(*field);
+        }
+        self.ensure_focus_visible();
+        self.refresh_view();
+        if changed { GuiAction::Changed } else { GuiAction::None }
+    }
+
+    fn move_page(&mut self, delta: isize) -> GuiAction {
+        let index = self.page().index() as isize;
+        let next = (index + delta).clamp(0, Page::ALL.len() as isize - 1) as usize;
+        self.navigate_to_page(Page::ALL[next])
+    }
+
+    fn move_focus(&mut self, delta: isize) -> GuiAction {
+        let controls = self.all_controls();
+        if controls.is_empty() {
+            return GuiAction::None;
+        }
+        let count = controls.len() as isize;
+        self.focus = (self.focus as isize + delta).rem_euclid(count) as usize;
+        if let Some(Control::Field(field)) = controls.get(self.focus) {
+            self.field_cursor = self.state.field_char_len(*field);
+        }
+        if let Some(Control::List(list)) = controls.get(self.focus) {
+            self.cursor = self.cursor.min(self.list_row_count(*list).saturating_sub(1));
+        }
+        self.ensure_focus_visible();
+        GuiAction::Changed
+    }
+
+    fn activate_focused(&mut self) -> GuiAction {
+        let Some(control) = self.focused_control() else {
+            return GuiAction::None;
+        };
+        self.activate_control(control)
+    }
+
+    fn activate_control(&mut self, control: Control) -> GuiAction {
+        match control {
+            Control::Field(field) => {
+                if let Some(error) = self.state.field_error(field).map(str::to_owned) {
+                    self.status = Some(format!("{}: {error}", field.label()));
+                    return GuiAction::Changed;
+                }
+                self.sync_field_core(field);
+                self.status = None;
+                GuiAction::Changed
+            }
+            Control::Checkbox(checkbox) => self.toggle_checkbox(checkbox),
+            Control::Choice(choice) => self.cycle_choice(choice, 1),
+            Control::Button(button) => self.activate_button(button),
+            Control::List(list) => self.activate_list_row(list, self.cursor),
+        }
+    }
+
+    fn sync_field_core(&mut self, field: FieldId) {
+        if matches!(field, FieldId::Sysname | FieldId::Domain | FieldId::Endpoint) {
+            self.state.sync_core(self.core);
+            self.reset_preview_scroll();
+            self.refresh_view();
+        }
+    }
+
+    fn reset_preview_scroll(&mut self) {
+        self.preview_scroll = 0;
+    }
+
+    fn toggle_checkbox(&mut self, checkbox: CheckboxId) -> GuiAction {
+        match checkbox {
+            CheckboxId::NicDhcp4 => {
+                if let Some(nic) = self.state.active_nic_mut() {
+                    nic.dhcp_v4 = !nic.dhcp_v4;
+                }
+            }
+            CheckboxId::NicIpv6 => {
+                if let Some(nic) = self.state.active_nic_mut() {
+                    nic.ipv6_slaac = !nic.ipv6_slaac;
+                }
+            }
+            CheckboxId::NicStatic => {
+                if let Some(nic) = self.state.active_nic_mut() {
+                    nic.static_mode = !nic.static_mode;
+                }
+                self.state.revalidate_fields();
+                self.status = self.state.first_field_error();
+            }
+            CheckboxId::EphemeralDiskless => {
+                self.core.ephemeral_diskless = !self.core.ephemeral_diskless;
+                self.core.regenerate_or_patch_nix();
+                self.state.sync_core(self.core);
+                self.refresh_view();
+            }
+            CheckboxId::DestructiveAck => {
+                self.state.confirm_checkbox = !self.state.confirm_checkbox;
+                self.status = Some(if self.state.confirm_checkbox {
+                    "destructive authorization checked".to_owned()
+                } else {
+                    "destructive authorization unchecked".to_owned()
+                });
+            }
+        }
+        GuiAction::Changed
+    }
+
+    fn cycle_choice(&mut self, choice: ChoiceId, delta: i32) -> GuiAction {
+        let _ = delta;
+        match choice {
+            ChoiceId::Topology => {
+                self.state.cycle_topology(self.core);
+                self.refresh_view();
+                self.ensure_focus_visible();
+                self.status = Some(format!("topology: {}", self.state.topology.as_str()));
+            }
+            ChoiceId::EnrollmentMethod => {
+                self.state.join_method = self.state.cycle_join_method();
+                self.state.revalidate_fields();
+                self.state.sync_core(self.core);
+                self.refresh_view();
+            }
+            ChoiceId::UnlockPolicy => {
+                self.state.unlock_policy = self.state.cycle_unlock_policy();
+                self.state.sync_core(self.core);
+                self.refresh_view();
+            }
+            ChoiceId::WifiSecurity => {
+                self.state.wifi_security = self.state.wifi_security.cycle();
+                self.state.revalidate_fields();
+            }
+            ChoiceId::PackageSource => {
+                self.state.package_source = self.state.package_source.cycle();
+                self.state.revalidate_fields();
+                self.state.package_fetch_status = match self.state.package_source {
+                    PackageSource::Local => "local catalog ready".to_owned(),
+                    PackageSource::Remote => {
+                        "remote signed index: waiting for networking/staging".to_owned()
+                    }
+                };
+            }
+        }
+        GuiAction::Changed
+    }
+
+    fn activate_button(&mut self, button: ButtonId) -> GuiAction {
+        match button {
+            ButtonId::Back => self.move_page(-1),
+            ButtonId::Next => self.move_page(1),
+            ButtonId::Quit => GuiAction::Quit,
+            ButtonId::WifiScan => {
+                let networks = self.network_probe.borrow_mut().scan_wifi();
+                self.state.wifi_networks = networks;
+                self.state.selected_wifi = None;
+                self.state.wifi_scan_status =
+                    format!("{} Wi-Fi network(s) found", self.state.wifi_networks.len());
+                self.status = Some(self.state.wifi_scan_status.clone());
+                GuiAction::Changed
+            }
+            ButtonId::CheckConnectivity => {
+                let snapshot = NetworkSnapshot {
+                    nics: self.state.nics.clone(),
+                    wifi_ssid: self.state.wifi_ssid.clone(),
+                    wifi_security: self.state.wifi_security.clone(),
+                    remote_index: self.state.remote_index.clone(),
+                };
+                self.state.connectivity =
+                    self.network_probe.borrow_mut().check_connectivity(&snapshot);
+                self.status = Some(self.state.check_connectivity_status_text());
+                GuiAction::Changed
+            }
+            ButtonId::Positions => {
+                let apps = self.state.editor_apps();
+                let windows = self.state.startup_windows.clone();
+                let editor: Box<dyn PositionsEditor> = match &self.positions_factory {
+                    Some(factory) => factory(apps, windows),
+                    None => Box::new(UnavailablePositionsEditor::new(apps, windows)),
+                };
+                *self.editor.borrow_mut() = Some(editor);
+                self.editor_drag = false;
+                self.status = Some(
+                    "Positions editor: move/resize dummy windows, change workspace/z-order, Save or cancel"
+                        .to_owned(),
+                );
+                GuiAction::Changed
+            }
+            ButtonId::ResetDesktop => {
+                self.state.reset_desktop(self.core);
+                self.refresh_view();
+                self.status = Some("desktop settings reset to defaults".to_owned());
+                GuiAction::Changed
+            }
+            ButtonId::Apply => self.attempt_commit(),
+        }
+    }
+
+    fn attempt_commit(&mut self) -> GuiAction {
+        if let Err(error) = self.state.can_commit() {
+            self.status = Some(format!("blocked: {error}"));
+            self.apply_phase = ApplyPhase::Failed(error);
+            return GuiAction::None;
+        }
+        match &self.core.last_validation {
+            Ok(_) => {}
+            Err(error) => {
+                self.status = Some(format!("validation failed: {error}"));
+                self.apply_phase = ApplyPhase::Failed(error.clone());
+                return GuiAction::None;
+            }
+        }
+        self.authorization = Some(CommitAuthorization {
+            factory_reset: true,
+            destructive: true,
+            reentry: self.state.reentry,
+            checkbox: self.state.confirm_checkbox,
+            phrase: if self.state.reentry { Some(self.state.erase_phrase.clone()) } else { None },
+        });
+        self.apply_phase = ApplyPhase::Validating;
+        self.status = Some(if self.state.reentry {
+            "factory-reset authorization confirmed (checkbox + ERASE)".to_owned()
+        } else {
+            "factory-reset authorization confirmed (checkbox)".to_owned()
+        });
+        GuiAction::Commit
+    }
+
+    fn activate_list_row(&mut self, list: ListId, row: usize) -> GuiAction {
+        let count = self.list_row_count(list);
+        if count == 0 {
+            return GuiAction::None;
+        }
+        let row = row.min(count - 1);
+        self.cursor = row;
+        match list {
+            ListId::Nics => {
+                self.state.selected_nic = row;
+                self.state.revalidate_fields();
+                self.field_cursor = 0;
+                if let Some(nic) = self.state.active_nic() {
+                    self.status = Some(format!("selected interface {}", nic.name));
+                }
+            }
+            ListId::Wifi => {
+                if let Some(network) = self.state.wifi_networks.get(row).cloned() {
+                    self.state.selected_wifi = Some(row);
+                    self.state.wifi_ssid = network.ssid.clone();
+                    self.state.wifi_security = network.security.clone();
+                    self.state.revalidate_fields();
+                    self.status = Some(format!("selected Wi-Fi {}", network.ssid));
+                }
+            }
+            ListId::Services => {
+                let services = self.state.catalog.services.clone();
+                if let Some(service) = services.get(row) {
+                    let was_on = self.state.selection.is_service_enabled(&service.id);
+                    self.state.toggle_service(&service.id);
+                    self.state.sync_core(self.core);
+                    if service.id == "desktop" && was_on {
+                        self.sync_after_desktop();
+                    }
+                    self.refresh_view();
+                    self.status = Some(format!(
+                        "service {} {}",
+                        service.id,
+                        if was_on { "disabled" } else { "enabled" }
+                    ));
+                }
+            }
+            ListId::Packages => {
+                let packages = self.state.catalog.packages.clone();
+                if let Some(package) = packages.get(row) {
+                    let package_id = package.id.clone();
+                    let outcome = self.state.request_package_toggle(&package_id);
+                    self.handle_cascade_outcome(outcome, "package");
+                }
+            }
+            ListId::AutoStart => {
+                let apps = self.state.catalog.autostart_apps();
+                if let Some(app) = apps.get(row) {
+                    let app_id = app.id.clone();
+                    let name = app.name.clone();
+                    self.state.toggle_autostart_app(&app_id);
+                    self.state.sync_core(self.core);
+                    self.refresh_view();
+                    self.status = Some(format!("auto-start {} toggled", name));
+                }
+            }
+            ListId::Desktop => {
+                self.desktop_cursor = row;
+                if self.state.desktop_edit.is_some() {
+                    self.field_cursor = self
+                        .state
+                        .desktop_edit
+                        .as_ref()
+                        .map(|edit| edit.text.chars().count())
+                        .unwrap_or(0);
+                    return GuiAction::Changed;
+                }
+                let result = self.state.activate_desktop_control(row, Some(self.core));
+                match result {
+                    Ok(()) => {
+                        if let Some(edit) = self.state.desktop_edit.clone() {
+                            self.field_cursor = edit.text.chars().count();
+                            self.status = Some(format!("editing services.desktop.{}", edit.path));
+                        } else {
+                            self.status = Some("desktop setting updated".to_owned());
+                        }
+                    }
+                    Err(error) => self.status = Some(format!("services.desktop: {error}")),
+                }
+                self.refresh_view();
+            }
+            ListId::Rio => {
+                let result = self.state.activate_rio_control(row, Some(self.core));
+                match result {
+                    Ok(()) => self.status = Some("rio desktop behavior updated".to_owned()),
+                    Err(error) => self.status = Some(format!("services.desktop: {error}")),
+                }
+                self.refresh_view();
+            }
+            ListId::StorageDisks => {
+                self.core.selected_disk_idx = Some(row);
+                self.core.ephemeral_diskless = false;
+                self.state.sync_core(self.core);
+                self.refresh_view();
+                self.status = Some(format!(
+                    "selected disk {}",
+                    self.core.hw.disks.get(row).map(|disk| disk.dev_dir.as_str()).unwrap_or("?")
+                ));
+            }
+        }
+        GuiAction::Changed
+    }
+
+    fn sync_after_desktop(&mut self) {
+        // Turning desktop off clears auto-start entries and desktop windows.
+        self.state.sync_autostart_windows();
+        self.state.sync_core(self.core);
+    }
+
+    fn handle_cascade_outcome(&mut self, outcome: Option<CascadeOutcome>, noun: &str) {
+        if self.state.dialog.is_some() {
+            self.dialog_continue_focus = true;
+            self.status = Some("dependency warning: confirm cascade".to_owned());
+            return;
+        }
+        if let Some(outcome) = outcome {
+            if !outcome.removed_services.is_empty() || !outcome.removed_autostart.is_empty() {
+                self.state.sync_autostart_windows();
+                self.state.sync_core(self.core);
+                self.refresh_view();
+                self.status = Some(format!(
+                    "deselected {noun} {} and cascaded services:{} autostart:{}",
+                    outcome.package_id,
+                    if outcome.removed_services.is_empty() {
+                        " none".to_owned()
+                    } else {
+                        format!(" {}", outcome.removed_services.join(", "))
+                    },
+                    if outcome.removed_autostart.is_empty() {
+                        " none".to_owned()
+                    } else {
+                        format!(" {}", outcome.removed_autostart.join(", "))
+                    }
+                ));
+            } else {
+                self.state.sync_core(self.core);
+                self.refresh_view();
+                self.status = Some(format!("{noun} {} updated", outcome.package_id));
+            }
+        } else if self.state.dialog.is_some() {
+            self.dialog_continue_focus = true;
+        }
+    }
+
+    fn dialog_activate(&mut self, cont: bool) -> GuiAction {
+        let outcome = self.state.confirm_dialog(cont);
+        if cont {
+            self.handle_cascade_outcome(outcome, "package");
+        } else {
+            self.status = Some("dependency warning cancelled".to_owned());
+        }
+        GuiAction::Changed
+    }
+
+    fn editor_save(&mut self) -> GuiAction {
+        let result = {
+            let editor = self.editor.borrow();
+            let Some(editor) = editor.as_ref() else { return GuiAction::None };
+            match editor.validate() {
+                Ok(()) => Ok(editor.startup_windows()),
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Ok(windows) => match self.state.save_positions_windows(windows) {
+                Ok(()) => {
+                    *self.editor.borrow_mut() = None;
+                    self.editor_drag = false;
+                    self.state.sync_core(self.core);
+                    self.refresh_view();
+                    self.status = Some(format!(
+                        "positions saved: {} startupWindows entry(ies)",
+                        self.state.startup_windows.len()
+                    ));
+                    GuiAction::Changed
+                }
+                Err(error) => {
+                    self.status = Some(format!("positions invalid: {error}"));
+                    self.edit_phase_failed(error);
+                    GuiAction::Changed
+                }
+            },
+            Err(error) => {
+                self.status = Some(format!("positions invalid: {error}"));
+                self.edit_phase_failed(error);
+                GuiAction::Changed
+            }
+        }
+    }
+
+    fn edit_phase_failed(&mut self, error: String) {
+        self.state.apply_notice = Some(error);
+    }
+
+    fn editor_cancel(&mut self) -> GuiAction {
+        *self.editor.borrow_mut() = None;
+        self.editor_drag = false;
+        self.status = Some("positions cancelled; layout unchanged".to_owned());
+        GuiAction::Changed
+    }
+
+    fn editor_key_for(&self, key: &str, shift: bool) -> Option<EditorKey> {
+        let _ = shift;
+        match key {
+            "tab" => Some(EditorKey::Tab),
+            "backtab" => Some(EditorKey::BackTab),
+            "left" => Some(EditorKey::Left),
+            "right" => Some(EditorKey::Right),
+            "up" => Some(EditorKey::Up),
+            "down" => Some(EditorKey::Down),
+            "r" => Some(EditorKey::ToggleResizeMode),
+            "g" => Some(EditorKey::ToggleGridSnap),
+            "home" => Some(EditorKey::Raise),
+            "end" => Some(EditorKey::Lower),
+            "z" => Some(EditorKey::CycleZOrder),
+            "]" | "pageup" => Some(EditorKey::WorkspaceNext),
+            "[" | "pagedown" => Some(EditorKey::WorkspacePrev),
+            "delete" | "backspace" => Some(EditorKey::Delete),
+            _ => None,
+        }
+    }
+
+    fn handle_editor_key(&mut self, event: &KeyDownEvent) -> GuiAction {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            return self.editor_cancel();
+        }
+        if key == "s" || (key == "enter" && event.keystroke.modifiers.control) {
+            return self.editor_save();
+        }
+        let Some(editor_key) = self.editor_key_for(key, event.keystroke.modifiers.shift) else {
+            return GuiAction::None;
+        };
+        let result = {
+            let mut editor = self.editor.borrow_mut();
+            let Some(editor) = editor.as_mut() else { return GuiAction::None };
+            editor.handle_key(editor_key)
+        };
+        if !result.warnings.is_empty() {
+            self.status = Some(result.warnings.join("; "));
+        }
+        if result.changed {
+            GuiAction::Changed
+        } else if !result.warnings.is_empty() {
+            GuiAction::Changed
+        } else {
+            GuiAction::None
+        }
+    }
+
+    fn handle_desktop_edit_key(&mut self, event: &KeyDownEvent) -> GuiAction {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.state.cancel_desktop_edit();
+            self.status = Some("desktop edit cancelled".to_owned());
+            return GuiAction::Changed;
+        }
+        if key == "enter" {
+            match self.state.commit_desktop_edit() {
+                Ok(()) => {
+                    self.state.sync_core(self.core);
+                    self.refresh_view();
+                    self.status = Some("desktop setting updated".to_owned());
+                }
+                Err(error) => {
+                    self.status = Some(format!("services.desktop: {error}"));
+                }
+            }
+            return GuiAction::Changed;
+        }
+        if key == "backspace" {
+            let Some(edit) = self.state.desktop_edit.clone() else { return GuiAction::None };
+            let mut chars: Vec<char> = edit.text.chars().collect();
+            let at = self.field_cursor.min(chars.len());
+            if at > 0 {
+                chars.remove(at - 1);
+                self.field_cursor = at - 1;
+            }
+            let text: String = chars.into_iter().collect();
+            match self.state.update_desktop_edit_text(&text) {
+                Ok(()) => {
+                    self.state.sync_core(self.core);
+                    self.status = Some("desktop setting updated".to_owned());
+                }
+                Err(error) => self.status = Some(format!("services.desktop: {error}")),
+            }
+            self.refresh_view();
+            return GuiAction::Changed;
+        }
+        if key == "delete" {
+            let Some(edit) = self.state.desktop_edit.clone() else { return GuiAction::None };
+            let mut chars: Vec<char> = edit.text.chars().collect();
+            let at = self.field_cursor.min(chars.len());
+            if at < chars.len() {
+                chars.remove(at);
+            }
+            let text: String = chars.into_iter().collect();
+            match self.state.update_desktop_edit_text(&text) {
+                Ok(()) => {
+                    self.state.sync_core(self.core);
+                    self.status = Some("desktop setting updated".to_owned());
+                }
+                Err(error) => self.status = Some(format!("services.desktop: {error}")),
+            }
+            self.refresh_view();
+            return GuiAction::Changed;
+        }
+        if key == "left" {
+            self.field_cursor = self.field_cursor.saturating_sub(1);
+            return GuiAction::Changed;
+        }
+        if key == "right" {
+            let Some(edit) = self.state.desktop_edit.clone() else { return GuiAction::None };
+            self.field_cursor = (self.field_cursor + 1).min(edit.text.chars().count());
+            return GuiAction::Changed;
+        }
+        if key == "home" {
+            self.field_cursor = 0;
+            return GuiAction::Changed;
+        }
+        if key == "end" {
+            let Some(edit) = self.state.desktop_edit.clone() else { return GuiAction::None };
+            self.field_cursor = edit.text.chars().count();
+            return GuiAction::Changed;
+        }
+        if let Some(text) = key_text(event) {
+            let Some(edit) = self.state.desktop_edit.clone() else { return GuiAction::None };
+            let mut chars: Vec<char> = edit.text.chars().collect();
+            let at = self.field_cursor.min(chars.len());
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                chars.insert(at, ch);
+            }
+            self.field_cursor = (at + text.chars().count()).min(chars.len());
+            let new_text: String = chars.into_iter().collect();
+            match self.state.update_desktop_edit_text(&new_text) {
+                Ok(()) => {
+                    self.state.sync_core(self.core);
+                    self.status = Some("desktop setting updated".to_owned());
+                }
+                Err(error) => self.status = Some(format!("services.desktop: {error}")),
+            }
+            self.refresh_view();
+            return GuiAction::Changed;
+        }
+        GuiAction::None
+    }
+
     /// Feed one key.
     pub fn handle_key(&mut self, event: &KeyDownEvent) -> GuiAction {
         let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control;
+        if self.editor.borrow().is_some() {
+            return self.handle_editor_key(event);
+        }
+        if self.state.dialog.is_some() {
+            match key {
+                "left" | "right" | "tab" | "backtab" => {
+                    self.dialog_continue_focus = !self.dialog_continue_focus;
+                    GuiAction::Changed
+                }
+                "y" => self.dialog_activate(true),
+                "n" | "escape" => self.dialog_activate(false),
+                "enter" | "space" => self.dialog_activate(self.dialog_continue_focus),
+                "q" if ctrl => GuiAction::Quit,
+                _ => GuiAction::None,
+            }
+        } else if self.state.desktop_edit.is_some() && self.page() == Page::Desktop {
+            self.handle_desktop_edit_key(event)
+        } else if ctrl && key == "q" {
+            GuiAction::Quit
+        } else if key == "escape" {
+            GuiAction::Quit
+        } else if key == "pageup" || (ctrl && key == "backtab") {
+            self.move_page(-1)
+        } else if key == "pagedown" || (ctrl && key == "tab") {
+            self.move_page(1)
+        } else if key == "tab" {
+            self.move_focus(1)
+        } else if key == "backtab" {
+            self.move_focus(-1)
+        } else {
+            let focused = self.focused_control();
+            match focused.clone() {
+                Some(Control::Field(field)) => self.handle_field_key(field, event),
+                Some(Control::List(list)) => self.handle_list_key(list, event),
+                Some(Control::Choice(choice)) => self.handle_choice_key(choice, event),
+                Some(Control::Checkbox(checkbox)) => match key {
+                    "up" => self.move_focus(-1),
+                    "down" => self.move_focus(1),
+                    "space" | "enter" => self.toggle_checkbox(checkbox),
+                    "left" => self.move_page(-1),
+                    "right" => self.move_page(1),
+                    "q" => GuiAction::Quit,
+                    _ => GuiAction::None,
+                },
+                Some(Control::Button(button)) => match key {
+                    "up" => self.move_focus(-1),
+                    "down" => self.move_focus(1),
+                    "space" | "enter" => self.activate_button(button),
+                    "left" => self.move_page(-1),
+                    "right" => self.move_page(1),
+                    "q" => GuiAction::Quit,
+                    _ => GuiAction::None,
+                },
+                None => match key {
+                    "space" | "enter" => self.activate_focused(),
+                    "q" => GuiAction::Quit,
+                    "up" => self.move_focus(-1),
+                    "down" => self.move_focus(1),
+                    "right" => self.move_page(1),
+                    "left" => self.move_page(-1),
+                    _ => GuiAction::None,
+                },
+            }
+        }
+    }
+
+    fn handle_field_key(&mut self, field: FieldId, event: &KeyDownEvent) -> GuiAction {
+        let key = event.keystroke.key.as_str();
         match key {
-            "up" | "home" => {
-                self.cursor = self.cursor.saturating_sub(1);
+            "up" => return self.move_focus(-1),
+            "down" => return self.move_focus(1),
+            "left" => {
+                self.field_cursor = self.field_cursor.saturating_sub(1);
+                return GuiAction::Changed;
+            }
+            "right" => {
+                self.field_cursor = (self.field_cursor + 1).min(self.state.field_char_len(field));
+                return GuiAction::Changed;
+            }
+            "home" => {
+                self.field_cursor = 0;
+                return GuiAction::Changed;
+            }
+            "end" => {
+                self.field_cursor = self.state.field_char_len(field);
+                return GuiAction::Changed;
+            }
+            "backspace" => {
+                self.field_cursor = self.state.backspace_field(field, self.field_cursor);
+                if let Some(error) = self.state.field_error(field).map(str::to_owned) {
+                    self.status = Some(format!("{}: {error}", field.label()));
+                } else {
+                    self.status = None;
+                }
+                self.sync_field_core(field);
+                return GuiAction::Changed;
+            }
+            "delete" => {
+                self.field_cursor = self.state.delete_field(field, self.field_cursor);
+                if let Some(error) = self.state.field_error(field).map(str::to_owned) {
+                    self.status = Some(format!("{}: {error}", field.label()));
+                } else {
+                    self.status = None;
+                }
+                self.sync_field_core(field);
+                return GuiAction::Changed;
+            }
+            "enter" => return self.activate_control(Control::Field(field)),
+            "space" => {
+                self.field_cursor = self.state.insert_field_char(field, self.field_cursor, ' ');
+                self.after_field_edit(field);
+                return GuiAction::Changed;
+            }
+            _ => {}
+        }
+        if let Some(text) = key_text(event) {
+            if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
+                for ch in text.chars() {
+                    self.field_cursor = self.state.insert_field_char(field, self.field_cursor, ch);
+                }
+                self.after_field_edit(field);
+                return GuiAction::Changed;
+            }
+        }
+        if key == "q" && event.keystroke.modifiers.shift {
+            return GuiAction::Quit;
+        }
+        GuiAction::None
+    }
+
+    fn after_field_edit(&mut self, field: FieldId) {
+        if let Some(error) = self.state.field_error(field).map(str::to_owned) {
+            self.status = Some(format!("{}: {error}", field.label()));
+        } else {
+            self.status = None;
+        }
+        self.sync_field_core(field);
+    }
+
+    fn handle_list_key(&mut self, list: ListId, event: &KeyDownEvent) -> GuiAction {
+        let key = event.keystroke.key.as_str();
+        let count = self.list_row_count(list);
+        match key {
+            "up" => {
+                self.cursor = self.cursor.saturating_sub(1).min(count.saturating_sub(1));
+                self.ensure_focus_visible();
                 GuiAction::Changed
             }
-            "down" | "end" => {
-                self.cursor = self.cursor.saturating_add(1);
+            "down" => {
+                if count > 0 {
+                    self.cursor = (self.cursor + 1).min(count - 1);
+                }
+                self.ensure_focus_visible();
                 GuiAction::Changed
             }
-            "tab" | "right" => self.move_step(1),
-            "backtab" | "left" => self.move_step(-1),
-            "escape" | "q" => GuiAction::Quit,
-            "space" | "enter" => self.activate(),
+            "home" => {
+                self.cursor = 0;
+                GuiAction::Changed
+            }
+            "end" => {
+                self.cursor = count.saturating_sub(1);
+                GuiAction::Changed
+            }
+            "space" | "enter" => self.activate_list_row(list, self.cursor),
+            "left" if list == ListId::Desktop || list == ListId::Rio => {
+                if list == ListId::Desktop {
+                    if let Err(error) =
+                        self.state.adjust_desktop_control(self.cursor, -1, Some(self.core))
+                    {
+                        self.status = Some(format!("services.desktop: {error}"));
+                    } else {
+                        self.refresh_view();
+                    }
+                }
+                GuiAction::Changed
+            }
+            "right" if list == ListId::Desktop || list == ListId::Rio => {
+                if list == ListId::Desktop {
+                    if let Err(error) =
+                        self.state.adjust_desktop_control(self.cursor, 1, Some(self.core))
+                    {
+                        self.status = Some(format!("services.desktop: {error}"));
+                    } else {
+                        self.refresh_view();
+                    }
+                }
+                GuiAction::Changed
+            }
+            "right" => self.move_page(1),
+            "left" => self.move_page(-1),
+            "q" => GuiAction::Quit,
             _ => GuiAction::None,
         }
     }
 
-    fn move_step(&mut self, delta: isize) -> GuiAction {
-        let count = WizardStep::ALL.len() as isize;
-        let next = (self.step_index as isize + delta).rem_euclid(count) as usize;
-        self.step_index = next;
-        self.core.step = WizardStep::ALL[next];
-        self.refresh();
-        GuiAction::Changed
-    }
-
-    fn activate(&mut self) -> GuiAction {
-        match self.core.step {
-            WizardStep::Topology => {
-                let choice = match self.cursor % 3 {
-                    0 => TopologyChoice::CompanySeedDa,
-                    1 => TopologyChoice::StandaloneFullNode,
-                    _ => TopologyChoice::JoinExistingDomain,
-                };
-                self.core.apply_topology_preset(choice);
-                self.refresh();
-                GuiAction::Changed
-            }
-            WizardStep::Identity => {
-                self.cursor = (self.cursor + 1) % 4;
-                GuiAction::Changed
-            }
-            WizardStep::Roles => {
-                let enabled = match self.cursor % 8 {
-                    0 => &mut self.core.roles.venti,
-                    1 => &mut self.core.roles.fossil,
-                    2 => &mut self.core.roles.cpu,
-                    3 => &mut self.core.roles.gpu,
-                    4 => &mut self.core.roles.desktop,
-                    5 => &mut self.core.roles.audio_export,
-                    6 => &mut self.core.roles.r9sl,
-                    _ => &mut self.core.roles.dmz_enroll,
-                };
-                *enabled = !*enabled;
-                self.core.user_customized_nix = false;
-                self.core.regenerate_or_patch_nix();
-                self.refresh();
-                GuiAction::Changed
-            }
-            WizardStep::Storage => {
-                if !self.core.hw.disks.is_empty() {
-                    self.core.selected_disk_idx = Some(self.cursor % self.core.hw.disks.len());
-                    self.core.ephemeral_diskless = false;
-                    self.core.user_customized_nix = false;
-                    self.core.regenerate_or_patch_nix();
-                    self.refresh();
-                }
-                GuiAction::Changed
-            }
-            WizardStep::Review => {
-                self.step_index = 5;
-                self.core.step = WizardStep::Commit;
-                self.refresh();
-                GuiAction::Changed
-            }
-            WizardStep::Commit => {
-                if self.core.last_validation.is_ok() {
-                    GuiAction::Commit
-                } else {
-                    self.status = self.core.last_validation.clone().err();
-                    GuiAction::None
-                }
-            }
+    fn handle_choice_key(&mut self, choice: ChoiceId, event: &KeyDownEvent) -> GuiAction {
+        let key = event.keystroke.key.as_str();
+        match key {
+            "up" => self.move_focus(-1),
+            "down" => self.move_focus(1),
+            "space" | "enter" | "right" => self.cycle_choice(choice, 1),
+            "left" => self.move_page(-1),
+            "q" => GuiAction::Quit,
+            _ => GuiAction::None,
         }
     }
 
     /// Build the scene.
     pub fn build_scene(&self) -> Scene {
+        self.painter.begin_frame();
         let mut scene = Scene::new(Rectangle::from_coords(0, 0, self.width, self.height));
-        push(&mut scene, Rectangle::from_coords(0, 0, self.width, self.height), BG);
-        push(&mut scene, Rectangle::from_coords(0, 0, SIDEBAR_W, self.height), SIDEBAR_BG);
-        push(&mut scene, Rectangle::from_coords(0, 0, self.width, HEADER_H), Color::WHITE);
-
-        for (index, step) in WizardStep::ALL.iter().enumerate() {
-            let y = HEADER_H + 18 + index as i32 * STEP_H;
-            let rect = Rectangle::from_coords(12, y, SIDEBAR_W - 12, y + STEP_H - 8);
-            let selected = index == self.step_index;
-            let quad = Quad::new(rect, if selected { CARD_SELECTED } else { SIDEBAR_BG })
-                .with_border(if selected { ACCENT } else { BORDER }, [1.0; 4])
-                .with_radius([6.0; 4]);
-            scene.push(ScenePrimitive::Quad(quad));
-            push(&mut scene, Rectangle::from_coords(20, y + 10, 148, y + 14), TEXT);
-            push(&mut scene, Rectangle::from_coords(20, y + 19, 120, y + 22), MUTED);
-            if selected {
-                push(&mut scene, Rectangle::from_coords(8, y + 4, 11, rect.max.y - 4), ACCENT);
-            }
-            let _ = step;
-        }
-
-        push(&mut scene, Rectangle::from_coords(SIDEBAR_W + 22, 14, SIDEBAR_W + 420, 18), TEXT);
-        push(&mut scene, Rectangle::from_coords(SIDEBAR_W + 22, 25, SIDEBAR_W + 300, 28), MUTED);
-        let badge = Rectangle::from_coords(self.width - 248, 10, self.width - 18, 42);
-        scene.push(ScenePrimitive::Quad(
-            Quad::new(badge, ACCENT)
-                .with_border(Color(0x0B5F_59FF), [1.0; 4])
-                .with_radius([6.0; 4]),
-        ));
-        let digits = self.sas.hex_code.chars().filter(|ch| ch.is_ascii_hexdigit()).count();
-        for digit in 0..digits.min(8) {
-            let x = badge.min.x + 10 + digit as i32 * 18;
-            push(
-                &mut scene,
-                Rectangle::from_coords(x, badge.min.y + 12, x + 10, badge.min.y + 23),
-                Color::WHITE,
+        let layout = self.compute_layout();
+        let theme = DEFAULT_THEME;
+        {
+            let mut w = Widgets::new(&mut scene, &self.painter, theme);
+            w.fill(Rectangle::from_coords(0, 0, self.width, self.height), BG);
+            w.fill(layout.sidebar, SIDEBAR_BG);
+            w.header(
+                Rectangle::from_coords(0, 0, layout.header.max.x - 270, HEADER_H),
+                &format!("Plan r9 installer — {}", self.page().title()),
+                "First-boot wizard • apply is destructive only after confirmation at step 9",
             );
-        }
-
-        let content_x = SIDEBAR_W + 22;
-        match self.core.step {
-            WizardStep::Topology => {
-                for (index, choice) in [
-                    TopologyChoice::CompanySeedDa,
-                    TopologyChoice::StandaloneFullNode,
-                    TopologyChoice::JoinExistingDomain,
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let x = content_x + index as i32 * 250;
-                    let rect =
-                        Rectangle::from_coords(x, HEADER_H + 20, x + 230, HEADER_H + 20 + CARD_H);
-                    let selected = *choice == self.core.topology;
-                    scene.push(ScenePrimitive::Quad(
-                        Quad::new(rect, if selected { CARD_SELECTED } else { CARD_BG })
-                            .with_border(if selected { ACCENT } else { BORDER }, [2.0; 4])
-                            .with_radius([8.0; 4]),
-                    ));
-                    push(
-                        &mut scene,
+            let badge = Rectangle::from_coords(self.width - 260, 6, self.width - 14, HEADER_H - 6);
+            w.badge(badge, &format!("SAS {}  {}", self.sas.hex_code, self.sas.word_code), true);
+            // Sidebar nine steps with real labels.
+            for (index, step) in Page::ALL.iter().enumerate() {
+                let rect = layout.steps[index];
+                let selected = index == self.step_index;
+                let quad = Quad::new(rect, if selected { CARD_SELECTED } else { SIDEBAR_BG })
+                    .with_border(if selected { ACCENT } else { BORDER }, [1.0; 4])
+                    .with_radius([6.0; 4]);
+                w.scene().push(ScenePrimitive::Quad(quad));
+                if selected {
+                    w.fill(
                         Rectangle::from_coords(
-                            rect.min.x + 14,
-                            rect.min.y + 16,
-                            rect.max.x - 14,
-                            rect.min.y + 21,
+                            rect.min.x - 2,
+                            rect.min.y + 4,
+                            rect.min.x + 1,
+                            rect.max.y - 4,
+                        ),
+                        ACCENT,
+                    );
+                }
+                w.label_in_rect(
+                    Rectangle::from_coords(
+                        rect.min.x + 8,
+                        rect.min.y,
+                        rect.max.x - 4,
+                        rect.min.y + 18,
+                    ),
+                    &format!("{}. {}", index + 1, step.short_title()),
+                    if selected { ACCENT } else { TEXT },
+                    1,
+                    0,
+                );
+                let hint = match step {
+                    Page::Welcome => "no mutation",
+                    Page::Identity => "domain topology",
+                    Page::UserNetwork => "user + NIC/Wi-Fi",
+                    Page::Desktop => "theme/fonts/effects",
+                    Page::Services => "catalog multi-select",
+                    Page::Packages => "provenance/deps",
+                    Page::AutoStart => "apps + Positions",
+                    Page::Review => "exact Nix + storage",
+                    Page::Commit => "ERASE confirm",
+                };
+                w.label_in_rect(
+                    Rectangle::from_coords(
+                        rect.min.x + 16,
+                        rect.min.y + 17,
+                        rect.max.x - 4,
+                        rect.max.y - 1,
+                    ),
+                    hint,
+                    MUTED,
+                    1,
+                    0,
+                );
+            }
+            // Footer baseline and status bar.
+            w.fill(layout.footer, Color(0xF1F5_F9FF));
+            w.fill(
+                Rectangle::from_coords(0, layout.footer.min.y, self.width, layout.footer.min.y + 1),
+                BORDER,
+            );
+            if let Some(status_rect) = layout.status_rect {
+                let status = self
+                    .status
+                    .clone()
+                    .or_else(|| {
+                        matches!(self.page(), Page::Identity | Page::UserNetwork | Page::Commit)
+                            .then(|| self.state.first_field_error())
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                let is_error = self.status.as_deref().is_some_and(|value| {
+                    value.contains("blocked")
+                        || value.contains("failed")
+                        || value.contains("invalid")
+                        || value.contains("required")
+                        || value.contains("error")
+                        || value.starts_with("validation")
+                }) || self.state.first_field_error().is_some();
+                w.fill(status_rect, if is_error { ERROR_BG } else { Color(0xE6FF_FAFF) });
+                w.label_in_rect(status_rect, &status, if is_error { WARN } else { TEXT }, 1, 8);
+            }
+            // Controls.
+            for entry in &layout.controls {
+                self.paint_control(&mut w, entry, &layout);
+            }
+            // Page-specific decorations and panels.
+            self.paint_page(&mut w, &layout);
+            // Lists.
+            for list in &layout.lists {
+                self.paint_list(&mut w, list);
+            }
+            // Dialog.
+            if let (Some(dialog), Some(dialog_layout)) = (&self.state.dialog, &layout.dialog) {
+                w.fill(Rectangle::from_coords(0, 0, self.width, self.height), Color(0x0F17_2A99));
+                w.panel(dialog_layout.panel, CARD_BG, WARN, [8.0; 4]);
+                let title_rect = Rectangle::from_coords(
+                    dialog_layout.panel.min.x + 18,
+                    dialog_layout.panel.min.y + 12,
+                    dialog_layout.panel.max.x - 18,
+                    dialog_layout.panel.min.y + 36,
+                );
+                w.label_in_rect(title_rect, "Dependency warning", WARN, 2, 0);
+                let message_rect = Rectangle::from_coords(
+                    dialog_layout.panel.min.x + 18,
+                    dialog_layout.panel.min.y + 44,
+                    dialog_layout.panel.max.x - 18,
+                    dialog_layout.panel.max.y - 58,
+                );
+                w.wrapped(message_rect, &dialog.message, TEXT, 1, 0);
+                w.button(
+                    dialog_layout.continue_rect,
+                    "Continue",
+                    self.dialog_continue_focus,
+                    true,
+                    true,
+                );
+                w.button(
+                    dialog_layout.cancel_rect,
+                    "Cancel",
+                    !self.dialog_continue_focus,
+                    true,
+                    false,
+                );
+            }
+            // Positions editor modal.
+            if let Some(editor_layout) = &layout.editor {
+                if let Some(editor) = self.editor.borrow().as_ref() {
+                    let canvas = editor.canvas();
+                    w.fill(
+                        Rectangle::from_coords(0, 0, self.width, self.height),
+                        Color(0x0F17_2A99),
+                    );
+                    w.panel(editor_layout.panel, CARD_BG, ACCENT, [8.0; 4]);
+                    let title_rect = Rectangle::from_coords(
+                        editor_layout.panel.min.x + 16,
+                        editor_layout.panel.min.y + 10,
+                        editor_layout.panel.max.x - 16,
+                        editor_layout.panel.min.y + 34,
+                    );
+                    w.label_in_rect(
+                        title_rect,
+                        &format!(
+                            "{} — {} ({}, {}, grid {})",
+                            editor.title(),
+                            canvas.resolution,
+                            canvas.geometry_mode,
+                            canvas.interaction_mode,
+                            if canvas.grid_snap { "on" } else { "off" }
                         ),
                         TEXT,
+                        2,
+                        0,
                     );
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(
-                            rect.min.x + 14,
-                            rect.min.y + 34,
-                            rect.max.x - 40,
-                            rect.min.y + 38,
-                        ),
-                        MUTED,
+                    w.panel(editor_layout.canvas, Color(0x0B12_20FF), BORDER, [4.0; 4]);
+                    self.paint_editor_canvas(&mut w, editor_layout.canvas, &canvas);
+                    let help_rect = Rectangle::from_coords(
+                        editor_layout.canvas.max.x + 12,
+                        editor_layout.canvas.min.y,
+                        editor_layout.panel.max.x - 16,
+                        editor_layout.canvas.max.y,
                     );
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(
-                            rect.min.x + 14,
-                            rect.min.y + 44,
-                            rect.max.x - 80,
-                            rect.min.y + 47,
-                        ),
-                        MUTED,
-                    );
-                    if selected {
-                        push(
-                            &mut scene,
+                    let help = "Move dummy windows; resize mode [r]; grid [g]; focus [Tab]; workspace [ ] / [ [ ]; z-order [z], raise [Home], lower [End]; delete [Delete]; Save [s], Cancel [Esc]. Mouse drag/resize updates the same pure layout model.";
+                    w.wrapped(help_rect, help, MUTED, 1, 0);
+                    if let Some(notice) = &canvas.notice {
+                        w.wrapped(
                             Rectangle::from_coords(
-                                rect.min.x + 14,
-                                rect.max.y - 20,
-                                rect.min.x + 64,
-                                rect.max.y - 14,
+                                help_rect.min.x,
+                                help_rect.min.y + 110,
+                                help_rect.max.x,
+                                help_rect.max.y,
                             ),
-                            ACCENT,
+                            notice,
+                            WARN,
+                            1,
+                            0,
                         );
                     }
+                    w.button(editor_layout.save_rect, "Save", true, canvas.notice.is_none(), false);
+                    w.button(editor_layout.cancel_rect, "Cancel", false, true, false);
                 }
             }
-            WizardStep::Identity => {
-                for row in 0..4 {
-                    let y = HEADER_H + 28 + row * 34;
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x, y, content_x + 540, y + 26),
-                        CARD_BG,
-                    );
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x + 10, y + 10, content_x + 400, y + 14),
-                        TEXT,
-                    );
-                }
-                push(
-                    &mut scene,
-                    Rectangle::from_coords(
-                        content_x,
-                        HEADER_H + 180,
-                        content_x + 300,
-                        HEADER_H + 184,
-                    ),
-                    ACCENT,
-                );
-            }
-            WizardStep::Roles => {
-                for row in 0..8usize {
-                    let y = HEADER_H + 22 + row as i32 * 30;
-                    let enabled = [
-                        self.core.roles.venti,
-                        self.core.roles.fossil,
-                        self.core.roles.cpu,
-                        self.core.roles.gpu,
-                        self.core.roles.desktop,
-                        self.core.roles.audio_export,
-                        self.core.roles.r9sl,
-                        self.core.roles.dmz_enroll,
-                    ][row];
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x, y, content_x + 12, y + 12),
-                        if enabled { OK } else { BORDER },
-                    );
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x + 22, y + 4, content_x + 300, y + 8),
-                        TEXT,
-                    );
-                }
-                for (index, warning) in self.core.role_warnings().iter().enumerate() {
-                    let width = (warning.chars().count() * 6).clamp(40, 600) as i32;
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(
-                            content_x,
-                            HEADER_H + 270 + index as i32 * 16,
-                            content_x + width,
-                            HEADER_H + 273 + index as i32 * 16,
-                        ),
-                        WARN,
-                    );
-                }
-            }
-            WizardStep::Storage => {
-                for (index, disk) in self.core.hw.disks.iter().enumerate() {
-                    let y = HEADER_H + 24 + index as i32 * 34;
-                    let selected =
-                        self.core.selected_disk_idx == Some(index) && !self.core.ephemeral_diskless;
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x, y, content_x + 600, y + 28),
-                        if selected { CARD_SELECTED } else { CARD_BG },
-                    );
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x + 10, y + 11, content_x + 430, y + 15),
-                        if selected { ACCENT } else { TEXT },
-                    );
-                    let _ = disk;
-                }
-                for (index, partition) in self.core.planned_partitions().iter().enumerate() {
-                    let y = HEADER_H + 220 + index as i32 * 16;
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(content_x, y, content_x + 500, y + 3),
-                        MUTED,
-                    );
-                    let _ = partition;
-                }
-            }
-            WizardStep::Review | WizardStep::Commit => {
-                let validation = match &self.core.last_validation {
-                    Ok(_) => OK,
-                    Err(_) => WARN,
-                };
-                push(
-                    &mut scene,
-                    Rectangle::from_coords(
-                        content_x,
-                        HEADER_H + 14,
-                        content_x + 260,
-                        HEADER_H + 18,
-                    ),
-                    validation,
-                );
-                let panel = Rectangle::from_coords(
-                    content_x,
-                    HEADER_H + 34,
-                    self.width - 18,
-                    self.height - 18,
-                );
-                push(&mut scene, panel, CARD_BG);
-                for (index, line) in self.preview.iter().enumerate() {
-                    let y = panel.min.y + 10 + index as i32 * 15;
-                    if y + 3 > panel.max.y - 4 {
-                        break;
-                    }
-                    let width = (line.chars().count() * 6)
-                        .min((panel.dx() - 24).max(0) as usize)
-                        .max(20) as i32;
-                    push(
-                        &mut scene,
-                        Rectangle::from_coords(
-                            panel.min.x + 10,
-                            y,
-                            panel.min.x + 10 + width,
-                            y + 3,
-                        ),
-                        MUTED,
-                    );
-                }
-            }
-        }
-
-        if let Some(status) = &self.status {
-            push(
-                &mut scene,
-                Rectangle::from_coords(
-                    SIDEBAR_W + 22,
-                    self.height - 34,
-                    self.width - 18,
-                    self.height - 10,
-                ),
-                Color(0xFEE2_E2FF),
-            );
-            let width = (status.chars().count() * 6).clamp(40, 700) as i32;
-            push(
-                &mut scene,
-                Rectangle::from_coords(
-                    SIDEBAR_W + 30,
-                    self.height - 24,
-                    SIDEBAR_W + 30 + width,
-                    self.height - 20,
-                ),
-                WARN,
-            );
         }
         scene
+    }
+
+    fn paint_control(&self, w: &mut Widgets<'_>, entry: &LayoutControl, layout: &GuiLayout) {
+        let focused = self.focused_control().as_ref() == Some(&entry.control);
+        match &entry.control {
+            Control::Field(field) => {
+                let focused_now = focused;
+                let cursor = if focused_now { Some(self.field_cursor) } else { None };
+                let error = self.state.field_error(*field);
+                let visible = self.state.field_visible(*field);
+                if *field == FieldId::ErasePhrase && self.state.reentry {
+                    w.text_field(
+                        entry.rect,
+                        "type ERASE",
+                        &visible,
+                        focused_now,
+                        false,
+                        error,
+                        cursor,
+                    );
+                } else {
+                    w.text_field(
+                        entry.rect,
+                        field.label(),
+                        &visible,
+                        focused_now,
+                        field.is_secret(),
+                        error,
+                        cursor,
+                    );
+                }
+            }
+            Control::Checkbox(checkbox) => {
+                w.checkbox(
+                    entry.rect,
+                    self.checkbox_checked_real(*checkbox),
+                    &self.checkbox_label(*checkbox),
+                    focused,
+                    true,
+                );
+            }
+            Control::Choice(choice) => {
+                let (label, value) = self.choice_label(*choice);
+                w.panel(
+                    entry.rect,
+                    if focused { theme_focus(DEFAULT_THEME) } else { CARD_BG },
+                    if focused { ACCENT } else { BORDER },
+                    [4.0; 4],
+                );
+                let label_rect = Rectangle::from_coords(
+                    entry.rect.min.x + 8,
+                    entry.rect.min.y,
+                    entry.rect.min.x + 170,
+                    entry.rect.max.y,
+                );
+                w.label_in_rect(label_rect, &label, MUTED, 1, 0);
+                let value_rect = Rectangle::from_coords(
+                    label_rect.max.x + 4,
+                    entry.rect.min.y,
+                    entry.rect.max.x - 8,
+                    entry.rect.max.y,
+                );
+                w.label_in_rect(value_rect, &format!("{value}  (Space/←→ to change)"), TEXT, 1, 0);
+            }
+            Control::Button(button) => {
+                let label = self.button_label(*button, &entry.control);
+                w.button(
+                    entry.rect,
+                    &label,
+                    focused,
+                    true,
+                    matches!(button, ButtonId::Apply | ButtonId::Quit),
+                );
+            }
+            Control::List(_) => {}
+        }
+        let _ = layout;
+    }
+
+    fn checkbox_checked_real(&self, checkbox: CheckboxId) -> bool {
+        match checkbox {
+            CheckboxId::NicDhcp4 => self.state.active_nic().is_some_and(|nic| nic.dhcp_v4),
+            CheckboxId::NicIpv6 => self.state.active_nic().is_some_and(|nic| nic.ipv6_slaac),
+            CheckboxId::NicStatic => self.state.active_nic().is_some_and(|nic| nic.static_mode),
+            CheckboxId::EphemeralDiskless => self.core.ephemeral_diskless,
+            CheckboxId::DestructiveAck => self.state.confirm_checkbox,
+        }
+    }
+
+    fn paint_list(&self, w: &mut Widgets<'_>, list: &ListLayout) {
+        let focused = self.focused_control() == Some(Control::List(list.id));
+        let header_rect = Rectangle::from_coords(
+            list.rect.min.x,
+            list.rect.min.y,
+            list.rect.max.x,
+            list.rect.min.y + LIST_HEADER_H,
+        );
+        w.label_in_rect(
+            header_rect,
+            self.list_title(list.id),
+            if focused { ACCENT } else { MUTED },
+            1,
+            2,
+        );
+        if list.rows.is_empty() {
+            let row_rect = Rectangle::from_coords(
+                list.rect.min.x + 4,
+                list.rect.min.y + LIST_HEADER_H,
+                list.rect.max.x - 4,
+                list.rect.min.y + LIST_HEADER_H + LIST_ROW_H - 2,
+            );
+            let placeholder = match list.id {
+                ListId::Nics => "(no network interfaces probed)",
+                ListId::Wifi => "(no Wi-Fi networks; press Scan Wi-Fi)",
+                _ => "(empty)",
+            };
+            w.panel(row_rect, CARD_BG, BORDER, [3.0; 4]);
+            w.label_in_rect(row_rect, placeholder, MUTED, 1, 6);
+        }
+        for (row, rect) in &list.rows {
+            let (primary, secondary, checked) = self.list_row_parts(list.id, *row);
+            let selected =
+                focused && *row == self.cursor.min(self.list_row_count(list.id).saturating_sub(1));
+            let editing = list.id == ListId::Desktop
+                && self.state.desktop_edit.as_ref().is_some_and(|edit| {
+                    let controls = self.state.desktop_controls();
+                    controls.get(*row).is_some_and(|control| control.path == edit.path)
+                });
+            if editing && let Some(edit) = &self.state.desktop_edit {
+                let display = format!(
+                    "{} = {}_ [editing services.desktop.{}]",
+                    self.state
+                        .desktop_controls()
+                        .get(*row)
+                        .map(|control| control.label.clone())
+                        .unwrap_or_default(),
+                    edit.text,
+                    edit.path
+                );
+                w.list_row(*rect, &display, "", true, true, None);
+            } else {
+                w.list_row(*rect, &primary, &secondary, selected, selected, checked);
+            }
+        }
+    }
+
+    fn paint_page(&self, w: &mut Widgets<'_>, layout: &GuiLayout) {
+        let content = layout.content;
+        match self.page() {
+            Page::Welcome => {
+                let panel = Rectangle::from_coords(
+                    content.min.x,
+                    content.min.y,
+                    content.max.x,
+                    content.max.y,
+                );
+                w.panel(panel, CARD_BG, BORDER, [8.0; 4]);
+                let mut y = panel.min.y + 18;
+                w.label_in_rect(
+                    Rectangle::from_coords(panel.min.x + 18, y, panel.max.x - 18, y + 28),
+                    "Plan r9 first-boot provisioning",
+                    TEXT,
+                    2,
+                    0,
+                );
+                y += 40;
+                for line in welcome_lines(self.state.reentry) {
+                    let rect = Rectangle::from_coords(
+                        panel.min.x + 18,
+                        y,
+                        panel.max.x - 18,
+                        panel.max.y - 18,
+                    );
+                    w.wrapped(
+                        rect,
+                        &line,
+                        if line.starts_with("RE-ENTRY") { WARN } else { TEXT },
+                        1,
+                        0,
+                    );
+                    let chars_per_line = ((rect.dx() / CELL_W).max(1)) as usize;
+                    let line_count =
+                        crate::widget::text::wrap_text(&line, chars_per_line).len().max(1);
+                    y += line_count as i32 * (CELL_H + 2) + 8;
+                }
+                if self.state.reentry {
+                    let warn_rect = Rectangle::from_coords(
+                        panel.min.x + 18,
+                        panel.max.y - 70,
+                        panel.max.x - 18,
+                        panel.max.y - 16,
+                    );
+                    w.panel(warn_rect, ERROR_BG, WARN, [4.0; 4]);
+                    w.label_in_rect(
+                        warn_rect,
+                        "Re-entry on gen-0000: all prior users, credentials, configurations and data will be erased on apply.",
+                        WARN,
+                        1,
+                        8,
+                    );
+                }
+            }
+            Page::Identity => {
+                let hint_rect = Rectangle::from_coords(
+                    content.min.x,
+                    content.max.y - 66,
+                    content.max.x,
+                    content.max.y,
+                );
+                w.panel(hint_rect, CARD_BG, BORDER, [4.0; 4]);
+                let hint = if self.state.reentry {
+                    "Reinstall warning: applying erases prior users, credentials, configurations and data; type ERASE at step 9. Join imports an authority-issued endpoint/bundle instead of creating a CA."
+                } else {
+                    "Joining imports an authority-issued endpoint/bundle/URI instead of creating a new CA; create topologies generate fresh keys locally."
+                };
+                w.wrapped(
+                    Rectangle::from_coords(
+                        hint_rect.min.x + 8,
+                        hint_rect.min.y + 6,
+                        hint_rect.max.x - 8,
+                        hint_rect.max.y - 4,
+                    ),
+                    hint,
+                    if self.state.reentry { WARN } else { MUTED },
+                    1,
+                    0,
+                );
+            }
+            Page::UserNetwork => {
+                let summary = self.state.check_connectivity_status_text();
+                let rect = Rectangle::from_coords(
+                    content.min.x,
+                    content.max.y - 18,
+                    content.max.x,
+                    content.max.y,
+                );
+                w.fill(rect, Color(0xF1F5_F9FF));
+                w.label_in_rect(rect, &format!("connectivity: {summary}"), MUTED, 1, 4);
+            }
+            Page::Desktop => {
+                let changes = self.state.changed_desktop_leaves();
+                let rect = Rectangle::from_coords(
+                    content.min.x,
+                    content.max.y - 18,
+                    content.max.x,
+                    content.max.y,
+                );
+                w.label_in_rect(
+                    rect,
+                    &format!(
+                        "schema leaves changed from defaults: {}{}",
+                        changes.len(),
+                        if changes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " — {}",
+                                changes
+                                    .iter()
+                                    .map(|change| format!("{}={}", change.path, change.new_value))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }
+                    ),
+                    MUTED,
+                    1,
+                    2,
+                );
+                if let Some(error) = &self.state.desktop_edit_error {
+                    let err_rect = Rectangle::from_coords(
+                        content.min.x,
+                        content.max.y - 36,
+                        content.max.x,
+                        content.max.y - 18,
+                    );
+                    w.label_in_rect(err_rect, &format!("services.desktop: {error}"), WARN, 1, 2);
+                }
+            }
+            Page::Services => {
+                let warnings = self.core.role_warnings();
+                if !warnings.is_empty() {
+                    let rect = Rectangle::from_coords(
+                        content.min.x,
+                        content.max.y - 18,
+                        content.max.x,
+                        content.max.y,
+                    );
+                    w.label_in_rect(
+                        rect,
+                        &format!("warnings: {}", warnings.join("; ")),
+                        WARN,
+                        1,
+                        2,
+                    );
+                }
+                let mesh = self.state.selection.is_service_enabled("cpusrv").then_some(format!(
+                    "cpusrv selected: guided mesh provisioning uses domain {} with {} topology",
+                    self.state.domain,
+                    self.state.topology.as_str()
+                ));
+                if let Some(mesh) = mesh {
+                    let rect = Rectangle::from_coords(
+                        content.min.x,
+                        content.max.y - 36,
+                        content.max.x,
+                        content.max.y - 18,
+                    );
+                    w.label_in_rect(rect, &mesh, MUTED, 1, 2);
+                }
+            }
+            Page::Packages => {
+                let rect = Rectangle::from_coords(
+                    content.min.x,
+                    content.max.y - 24,
+                    content.max.x,
+                    content.max.y,
+                );
+                let fetch = format!(
+                    "package source: {} — {}",
+                    self.state.package_source.as_str(),
+                    self.state.package_fetch_status
+                );
+                w.label_in_rect(rect, &fetch, MUTED, 1, 2);
+            }
+            Page::AutoStart => {
+                let apps = self.state.selected_autostart_apps();
+                let rect = Rectangle::from_coords(
+                    content.min.x,
+                    content.max.y - 52,
+                    content.max.x,
+                    content.max.y,
+                );
+                let windows = self
+                    .state
+                    .startup_windows
+                    .iter()
+                    .map(|window| {
+                        format!(
+                            "{} workspace {} ({} entries total)",
+                            window.label.clone().unwrap_or_else(|| window.command.clone()),
+                            window.workspace,
+                            self.state.startup_windows.len()
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let text = if apps.is_empty() {
+                    "No auto-start apps selected. Positions opens the injected mock-rio editor seam."
+                        .to_owned()
+                } else {
+                    format!(
+                        "startupWindows: {}",
+                        if windows.is_empty() { "none".to_owned() } else { windows.join(", ") }
+                    )
+                };
+                w.label_in_rect(rect, &text, MUTED, 1, 2);
+            }
+            Page::Review => {
+                let summary = self.state.summary_lines(self.core);
+                let left_controls_bottom = layout
+                    .controls
+                    .iter()
+                    .filter(|entry| {
+                        entry.rect.min.x == content.min.x
+                            && !matches!(
+                                entry.control,
+                                Control::Button(ButtonId::Back | ButtonId::Next | ButtonId::Quit)
+                            )
+                    })
+                    .map(|entry| entry.rect.max.y)
+                    .max()
+                    .unwrap_or(content.min.y);
+                let summary_panel = Rectangle::from_coords(
+                    content.min.x,
+                    left_controls_bottom + 6,
+                    content.min.x + (content.dx() * 42 / 100).max(280),
+                    content.max.y,
+                );
+                w.panel(summary_panel, CARD_BG, BORDER, [4.0; 4]);
+                let mut y = summary_panel.min.y + 6;
+                let chars_per_line = ((summary_panel.dx() - 18) / CELL_W).max(16) as usize;
+                for line in summary {
+                    let color = if line.starts_with("warning") { WARN } else { TEXT };
+                    for wrapped in crate::widget::text::wrap_text(&line, chars_per_line) {
+                        if y + CELL_H > summary_panel.max.y - 4 {
+                            break;
+                        }
+                        let row = Rectangle::from_coords(
+                            summary_panel.min.x + 8,
+                            y,
+                            summary_panel.max.x - 4,
+                            y + CELL_H,
+                        );
+                        w.label_in_rect(row, &wrapped, color, 1, 0);
+                        y += CELL_H + 1;
+                    }
+                    y += 1;
+                }
+                if let Some(preview) = layout.preview_panel {
+                    let half = (preview.dy() - 8) / 2;
+                    let config_panel = Rectangle::from_coords(
+                        preview.min.x,
+                        preview.min.y,
+                        preview.max.x,
+                        preview.min.y + half,
+                    );
+                    let hardware_panel = Rectangle::from_coords(
+                        preview.min.x,
+                        preview.max.y - half,
+                        preview.max.x,
+                        preview.max.y,
+                    );
+                    self.paint_preview_panel(
+                        w,
+                        config_panel,
+                        "configuration.nix (exact, no secrets)",
+                        &self.preview,
+                    );
+                    self.paint_preview_panel(
+                        w,
+                        hardware_panel,
+                        "hardware.nix (exact)",
+                        &self.hardware_preview,
+                    );
+                }
+            }
+            Page::Commit => {
+                let warning_rect = Rectangle::from_coords(
+                    content.min.x,
+                    content.min.y,
+                    content.max.x,
+                    content.min.y + 42,
+                );
+                w.panel(warning_rect, ERROR_BG, WARN, [4.0; 4]);
+                w.wrapped(
+                    Rectangle::from_coords(warning_rect.min.x + 8, warning_rect.min.y + 4, warning_rect.max.x - 8, warning_rect.max.y - 4),
+                    "DESTRUCTIVE APPLY: validation/staging run first; then the entire NVRAM, old generations/configs, CA/server/user keys, PSKs, vaults, Wi-Fi credentials, CRLs, tickets, user data and service state are erased. gen-0000 recovery is preserved.",
+                    WARN,
+                    1,
+                    0,
+                );
+                let mut y = content.min.y + 50;
+                let validation = match &self.core.last_validation {
+                    Ok(digest) => {
+                        format!("validation: GREEN (digest {})", &digest[..24.min(digest.len())])
+                    }
+                    Err(error) => format!("validation: BLOCKED — {error}"),
+                };
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                w.label_in_rect(
+                    row,
+                    &validation,
+                    if self.core.last_validation.is_ok() { OK } else { WARN },
+                    1,
+                    2,
+                );
+                y += CELL_H + 4;
+                let deps = match self.state.validate_dependencies() {
+                    Ok(()) => "dependencies: GREEN".to_owned(),
+                    Err(error) => format!("dependencies: BLOCKED — {error}"),
+                };
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                w.label_in_rect(
+                    row,
+                    &deps,
+                    if self.state.validate_dependencies().is_ok() { OK } else { WARN },
+                    1,
+                    2,
+                );
+                y += CELL_H + 4;
+                let phase = match &self.apply_phase {
+                    ApplyPhase::Idle => "apply phase: idle".to_owned(),
+                    ApplyPhase::Validating => "apply phase: validating".to_owned(),
+                    ApplyPhase::Staging => "apply phase: staging".to_owned(),
+                    ApplyPhase::Ready => "apply phase: staged/ready".to_owned(),
+                    ApplyPhase::Failed(error) => format!("apply phase: FAILED — {error}"),
+                };
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                w.label_in_rect(
+                    row,
+                    &phase,
+                    if matches!(self.apply_phase, ApplyPhase::Failed(_)) { WARN } else { MUTED },
+                    1,
+                    2,
+                );
+                y += CELL_H + 4;
+                let auth_line = if self.state.reentry {
+                    "authorization: checkbox + typed ERASE (factory-reset authorization, not --yes)"
+                } else {
+                    "authorization: destructive checkbox required (factory-reset authorization, not --yes)"
+                };
+                let row = Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H);
+                w.label_in_rect(row, auth_line, MUTED, 1, 2);
+                y += CELL_H + 4;
+                if let Some(error) = self.status.clone().or_else(|| self.state.first_field_error())
+                {
+                    let error_rect =
+                        Rectangle::from_coords(content.min.x, y, content.max.x, y + CELL_H * 3);
+                    w.wrapped(error_rect, &format!("status: {error}"), WARN, 1, 2);
+                }
+            }
+        }
+    }
+
+    fn paint_preview_panel(
+        &self,
+        w: &mut Widgets<'_>,
+        rect: Rectangle,
+        title: &str,
+        lines: &[String],
+    ) {
+        w.panel(rect, CARD_BG, BORDER, [4.0; 4]);
+        w.fill(
+            Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, rect.min.y + 18),
+            Color(0xF1F5_F9FF),
+        );
+        w.label_in_rect(
+            Rectangle::from_coords(rect.min.x + 4, rect.min.y, rect.max.x - 4, rect.min.y + 18),
+            title,
+            ACCENT,
+            1,
+            0,
+        );
+        let visible_lines = ((rect.dy() - 24) / (CELL_H + 1)).max(1) as usize;
+        let scroll = self.preview_scroll.min(lines.len().saturating_sub(visible_lines));
+        for (row, line) in lines.iter().skip(scroll).take(visible_lines).enumerate() {
+            let y = rect.min.y + 22 + row as i32 * (CELL_H + 1);
+            let line_rect = Rectangle::from_coords(rect.min.x + 4, y, rect.max.x - 4, y + CELL_H);
+            w.label_in_rect(line_rect, line, TEXT, 1, 0);
+        }
+        if lines.len() > visible_lines {
+            let hint = Rectangle::from_coords(
+                rect.min.x + 4,
+                rect.max.y - 12,
+                rect.max.x - 4,
+                rect.max.y - 1,
+            );
+            w.label_in_rect(
+                hint,
+                &format!(
+                    "lines {}-{}/{} (wheel/Page scroll)",
+                    scroll + 1,
+                    (scroll + visible_lines).min(lines.len()),
+                    lines.len()
+                ),
+                MUTED,
+                1,
+                0,
+            );
+        }
+    }
+
+    fn paint_editor_canvas(&self, w: &mut Widgets<'_>, rect: Rectangle, canvas: &EditorCanvasView) {
+        let cw = canvas.width.max(1) as f32;
+        let ch = canvas.height.max(1) as f32;
+        let scale = (rect.dx() as f32 / cw).min(rect.dy() as f32 / ch);
+        let draw_w = (cw * scale) as i32;
+        let draw_h = (ch * scale) as i32;
+        let origin_x = rect.min.x + ((rect.dx() - draw_w) / 2).max(0);
+        let origin_y = rect.min.y + ((rect.dy() - draw_h) / 2).max(0);
+        let canvas_rect =
+            Rectangle::from_coords(origin_x, origin_y, origin_x + draw_w, origin_y + draw_h);
+        w.panel(canvas_rect, Color(0x1620_35FF), ACCENT, [2.0; 4]);
+        for window in &canvas.windows {
+            let x0 = origin_x + (window.x as f32 * scale) as i32;
+            let y0 = origin_y + (window.y as f32 * scale) as i32;
+            let ww = (window.width as f32 * scale).max(8.0) as i32;
+            let wh = (window.height as f32 * scale).max(8.0) as i32;
+            let wr = Rectangle::from_coords(
+                x0,
+                y0,
+                (x0 + ww).min(canvas_rect.max.x),
+                (y0 + wh).min(canvas_rect.max.y),
+            );
+            let bg = if window.focused { Color(0x0F76_6EFF) } else { Color(0x2434_4EFF) };
+            w.panel(wr, bg, if window.focused { OK } else { BORDER }, [2.0; 4]);
+            let label = format!("{}  ws{}", window.label, window.workspace);
+            w.label_in_rect(
+                Rectangle::from_coords(wr.min.x + 2, wr.min.y + 2, wr.max.x - 2, wr.max.y - 2),
+                &label,
+                Color::WHITE,
+                1,
+                0,
+            );
+        }
+        if canvas.windows.is_empty() {
+            w.label_in_rect(
+                canvas_rect,
+                "(no dummy windows; select auto-start apps first)",
+                MUTED,
+                1,
+                8,
+            );
+        }
     }
 
     /// Present the scene through a testable seam.
     pub fn present(
         &self,
-        presenter: &mut dyn ScenePresenter,
+        presenter: &mut dyn r9_gpui::ScenePresenter,
     ) -> Result<PresentedFrame, PresenterError> {
         presenter.resize(self.width as u32, self.height as u32)?;
         presenter.render(&self.build_scene())
+    }
+
+    /// Pure hit-testing over the current layout.
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<HitTarget> {
+        let layout = self.compute_layout();
+        if let Some(editor) = &layout.editor {
+            if editor.save_rect.contains_point(x, y) {
+                return Some(HitTarget::EditorSave);
+            }
+            if editor.cancel_rect.contains_point(x, y) {
+                return Some(HitTarget::EditorCancel);
+            }
+            if editor.canvas.contains_point(x, y) {
+                return Some(HitTarget::EditorCanvas);
+            }
+            return None;
+        }
+        if let Some(dialog) = &layout.dialog {
+            if dialog.continue_rect.contains_point(x, y) {
+                return Some(HitTarget::DialogContinue);
+            }
+            if dialog.cancel_rect.contains_point(x, y) {
+                return Some(HitTarget::DialogCancel);
+            }
+            return None;
+        }
+        for (index, rect) in layout.steps.iter().enumerate() {
+            if rect.contains_point(x, y) {
+                return Some(HitTarget::Step(index));
+            }
+        }
+        for list in &layout.lists {
+            for (row, rect) in &list.rows {
+                if rect.contains_point(x, y) {
+                    return Some(HitTarget::ListRow(list.id, *row));
+                }
+            }
+        }
+        for entry in &layout.controls {
+            if entry.rect.contains_point(x, y) {
+                return Some(HitTarget::Control(entry.control.clone()));
+            }
+        }
+        None
+    }
+
+    /// Click at window-local coordinates.
+    pub fn handle_click(&mut self, x: i32, y: i32) -> GuiAction {
+        let target = self.hit_test(x, y);
+        match target {
+            Some(HitTarget::Step(index)) => {
+                let page = Page::ALL[index.min(Page::ALL.len() - 1)];
+                self.navigate_to_page(page)
+            }
+            Some(HitTarget::DialogContinue) => self.dialog_activate(true),
+            Some(HitTarget::DialogCancel) => self.dialog_activate(false),
+            Some(HitTarget::EditorSave) => self.editor_save(),
+            Some(HitTarget::EditorCancel) => self.editor_cancel(),
+            Some(HitTarget::EditorCanvas) => {
+                let Some((cx, cy)) = self.editor_canvas_coords(x, y) else {
+                    return GuiAction::None;
+                };
+                let result = {
+                    let mut editor = self.editor.borrow_mut();
+                    let Some(editor) = editor.as_mut() else { return GuiAction::None };
+                    let down = editor.pointer_down(cx, cy);
+                    let up = editor.pointer_up(cx, cy);
+                    (down, up)
+                };
+                if !result.0.warnings.is_empty() || !result.1.warnings.is_empty() {
+                    let mut warnings = result.0.warnings;
+                    warnings.extend(result.1.warnings);
+                    self.status = Some(warnings.join("; "));
+                }
+                if result.0.changed || result.1.changed {
+                    GuiAction::Changed
+                } else {
+                    GuiAction::None
+                }
+            }
+            Some(HitTarget::ListRow(list, row)) => {
+                if let Some(focus) = self.controls_index(&Control::List(list)) {
+                    self.focus = focus;
+                }
+                self.activate_list_row(list, row)
+            }
+            Some(HitTarget::Control(control)) => {
+                if let Some(focus) = self.controls_index(&control) {
+                    self.focus = focus;
+                }
+                match &control {
+                    Control::Field(field) => {
+                        self.field_cursor = self.state.field_char_len(*field);
+                        self.ensure_focus_visible();
+                        GuiAction::Changed
+                    }
+                    Control::List(list) => {
+                        self.cursor = self.cursor.min(self.list_row_count(*list).saturating_sub(1));
+                        self.ensure_focus_visible();
+                        GuiAction::Changed
+                    }
+                    _ => self.activate_control(control),
+                }
+            }
+            None => GuiAction::None,
+        }
+    }
+
+    fn editor_canvas_coords(&self, x: i32, y: i32) -> Option<(i64, i64)> {
+        let layout = self.compute_layout();
+        let editor_layout = layout.editor.as_ref()?;
+        let editor = self.editor.borrow();
+        let editor = editor.as_ref()?;
+        let canvas = editor.canvas();
+        let rect = editor_layout.canvas;
+        let scale = (rect.dx() as f32 / canvas.width.max(1) as f32)
+            .min(rect.dy() as f32 / canvas.height.max(1) as f32);
+        let draw_w = (canvas.width.max(1) as f32 * scale) as i32;
+        let draw_h = (canvas.height.max(1) as f32 * scale) as i32;
+        let ox = rect.min.x + ((rect.dx() - draw_w) / 2).max(0);
+        let oy = rect.min.y + ((rect.dy() - draw_h) / 2).max(0);
+        let cx = ((x - ox) as f32 / scale) as i64;
+        let cy = ((y - oy) as f32 / scale) as i64;
+        Some((cx.clamp(0, canvas.width), cy.clamp(0, canvas.height)))
+    }
+
+    pub fn handle_mouse_down(&mut self, event: &MouseDownEvent) -> GuiAction {
+        if event.button != MouseButton::Left {
+            return GuiAction::None;
+        }
+        let x = event.position.x.0.round() as i32;
+        let y = event.position.y.0.round() as i32;
+        if let Some(HitTarget::EditorCanvas) = self.hit_test(x, y) {
+            if let Some((cx, cy)) = self.editor_canvas_coords(x, y) {
+                self.editor_drag = true;
+                let result = {
+                    let mut editor = self.editor.borrow_mut();
+                    editor.as_mut().map(|editor| editor.pointer_down(cx, cy))
+                };
+                if let Some(result) = result {
+                    if !result.warnings.is_empty() {
+                        self.status = Some(result.warnings.join("; "));
+                    }
+                    return if result.changed { GuiAction::Changed } else { GuiAction::None };
+                }
+            }
+            return GuiAction::None;
+        }
+        self.handle_click(x, y)
+    }
+
+    pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent) -> GuiAction {
+        if !self.editor_drag {
+            return GuiAction::None;
+        }
+        let x = event.position.x.0.round() as i32;
+        let y = event.position.y.0.round() as i32;
+        let Some((cx, cy)) = self.editor_canvas_coords(x, y) else {
+            return GuiAction::None;
+        };
+        let result = {
+            let mut editor = self.editor.borrow_mut();
+            editor.as_mut().map(|editor| editor.pointer_move(cx, cy))
+        };
+        if let Some(result) = result {
+            if !result.warnings.is_empty() {
+                self.status = Some(result.warnings.join("; "));
+            }
+            return if result.changed { GuiAction::Changed } else { GuiAction::None };
+        }
+        GuiAction::None
+    }
+
+    pub fn handle_mouse_up(&mut self, event: &MouseUpEvent) -> GuiAction {
+        if !self.editor_drag {
+            return GuiAction::None;
+        }
+        self.editor_drag = false;
+        let x = event.position.x.0.round() as i32;
+        let y = event.position.y.0.round() as i32;
+        let Some((cx, cy)) = self.editor_canvas_coords(x, y) else {
+            return GuiAction::None;
+        };
+        let result = {
+            let mut editor = self.editor.borrow_mut();
+            editor.as_mut().map(|editor| editor.pointer_up(cx, cy))
+        };
+        if let Some(result) = result {
+            return if result.changed { GuiAction::Changed } else { GuiAction::None };
+        }
+        GuiAction::None
+    }
+
+    pub fn handle_scroll(&mut self, lines: f32) -> GuiAction {
+        let delta = lines.round() as i32;
+        if self.page() == Page::Review {
+            let max = self.preview.len().max(self.hardware_preview.len()).saturating_sub(1);
+            let next = (self.preview_scroll as i32 - delta).clamp(0, max as i32) as usize;
+            if next != self.preview_scroll {
+                self.preview_scroll = next;
+                return GuiAction::Changed;
+            }
+            return GuiAction::None;
+        }
+        let next = (self.page_scroll - delta * 18).max(0);
+        if next != self.page_scroll {
+            self.page_scroll = next;
+            let layout0 = self.compute_layout_with_scroll(0);
+            let max_bottom = layout0
+                .controls
+                .iter()
+                .map(|entry| entry.rect.max.y)
+                .max()
+                .unwrap_or(layout0.content.max.y);
+            let max_scroll = (max_bottom - layout0.content.max.y).max(0);
+            self.page_scroll = self.page_scroll.min(max_scroll);
+            GuiAction::Changed
+        } else {
+            GuiAction::None
+        }
+    }
+
+    /// Feed one translated platform event (keyboard, pointer, wheel).
+    pub fn handle_platform_event(&mut self, event: &PlatformEvent) -> GuiAction {
+        match event {
+            PlatformEvent::KeyDown(key) => self.handle_key(key),
+            PlatformEvent::MouseDown(mouse) => self.handle_mouse_down(mouse),
+            PlatformEvent::MouseMove(mouse) => self.handle_mouse_move(mouse),
+            PlatformEvent::MouseUp(mouse) => self.handle_mouse_up(mouse),
+            PlatformEvent::ScrollWheel(wheel) => {
+                let lines = match wheel.delta {
+                    ScrollDelta::Lines { y, .. } => y,
+                    ScrollDelta::Pixels { y, .. } => y / 12.0,
+                };
+                self.handle_scroll(lines)
+            }
+            _ => GuiAction::None,
+        }
+    }
+
+    /// Convenience for host tests: translate a raw 49-byte mouse packet
+    /// through `r9-gpui`'s `EventLoop` and dispatch every resulting event.
+    pub fn handle_mouse_packet(
+        &mut self,
+        input: &mut EventLoop,
+        packet: r9_draw::input::MouseEvent,
+    ) -> Vec<GuiAction> {
+        input.push_mouse(packet).iter().map(|event| self.handle_platform_event(event)).collect()
+    }
+}
+
+fn key_text(event: &KeyDownEvent) -> Option<String> {
+    if let Some(text) = &event.text {
+        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if !filtered.is_empty() {
+            return Some(filtered);
+        }
+    }
+    if let Some(text) = &event.keystroke.key_char {
+        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if !filtered.is_empty() {
+            return Some(filtered);
+        }
+    }
+    let key = event.keystroke.key.as_str();
+    if key == "space" {
+        return Some(" ".to_owned());
+    }
+    if key.chars().count() == 1 {
+        let ch = key.chars().next().unwrap();
+        if !ch.is_control() {
+            return Some(if event.keystroke.modifiers.shift {
+                ch.to_ascii_uppercase().to_string()
+            } else {
+                ch.to_string()
+            });
+        }
+    }
+    None
+}
+
+fn theme_focus(theme: Theme) -> Color {
+    theme.focus_bg
+}
+
+fn rectangle_contains(rect: Rectangle, x: i32, y: i32) -> bool {
+    x >= rect.min.x && x < rect.max.x && y >= rect.min.y && y < rect.max.y
+}
+
+trait RectContainsPoint {
+    fn contains_point(&self, x: i32, y: i32) -> bool;
+}
+
+impl RectContainsPoint for Rectangle {
+    fn contains_point(&self, x: i32, y: i32) -> bool {
+        rectangle_contains(*self, x, y)
     }
 }
 
@@ -554,12 +3021,6 @@ fn r9_gpui_hash(parts: &[u8], domain: &[u8]) -> [u8; 32] {
     out
 }
 
-fn push(scene: &mut Scene, rect: Rectangle, color: Color) {
-    if !rect.is_empty() {
-        scene.push(ScenePrimitive::Quad(Quad::new(rect, color)));
-    }
-}
-
 /// Run the graphical wizard, or report that the display is absent.
 pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
     if !display_available() {
@@ -578,10 +3039,20 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
         let key = keyboard.read_key().map_err(|err| format!("read /dev/cons: {err}"))?;
         if let PlatformEvent::KeyDown(event) = input.push_key(key) {
             match view.handle_key(&event) {
-                GuiAction::Commit => return Ok(GuiOutcome::Committed),
+                GuiAction::Commit => {
+                    // Stage before leaving the wizard so a staging error is
+                    // painted on the confirmation page instead of vanishing.
+                    if let Err(error) = view.stage_validated_config() {
+                        view.report_apply_error(error);
+                        continue;
+                    }
+                    return Ok(GuiOutcome::Committed);
+                }
                 GuiAction::Quit => return Ok(GuiOutcome::Quit),
                 GuiAction::Changed | GuiAction::None => {}
             }
         }
     }
 }
+
+use r9_gpui::R9Platform;

@@ -9,6 +9,7 @@ pub mod gui;
 pub mod installer_route;
 pub mod layout_editor;
 pub mod tui;
+pub mod widget;
 pub mod wizard;
 
 use std::process::Command;
