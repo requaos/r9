@@ -17,7 +17,7 @@ use r9term_proto::qr_enroll::{QrEnrollmentInvite, parse_qr_uri, verify_offline_i
 use zeroize::Zeroizing;
 
 use crate::fsutil::{
-    PUBLIC_MODE, SECRET_DIR_MODE, ensure_dir, hex_encode, parse_hex32, read_bytes, read_hex32,
+    PUBLIC_MODE, SECRET_DIR_MODE, SECRET_MODE, ensure_dir, hex_encode, parse_hex32, read_bytes, read_hex32,
     read_text, write_atomic, write_hex32_secret_new, write_if_changed, write_secret_new,
 };
 use crate::state::{
@@ -255,6 +255,57 @@ fn seal_user_vault(
             .map_err(|e| format!("seal user vault: {e}"))?;
     write_secret_new(&path, &sealed)?;
     Ok(path)
+}
+
+/// Add sealed factotum key lines (for example Wi-Fi credentials) to an
+/// existing user's vault without changing its passphrase or mesh identity.
+pub fn append_user_vault_secrets(
+    root: &Path,
+    user: &str,
+    password: &[u8],
+    lines: &[String],
+    random: &mut dyn RandomSource,
+) -> Result<(), String> {
+    validate_name(user)?;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    if password.is_empty() {
+        return Err("vault passphrase must not be empty".to_string());
+    }
+    let path = vault_path(root, user);
+    let raw = read_bytes(&path)?;
+    let kdf = factotum::vault::vault_params(&raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let plaintext = factotum::vault::open(password, &raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = zeroize::Zeroizing::new(
+        String::from_utf8(plaintext.bytes().to_vec())
+            .map_err(|_| format!("{}: vault plaintext is not UTF-8", path.display()))?,
+    );
+    for line in lines {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("key ")
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+            || trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        {
+            return Err("vault secret line must be one key ctl line".to_string());
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(trimmed);
+        text.push('\n');
+    }
+    let mut salt = [0u8; 16];
+    random.fill(&mut salt)?;
+    let mut nonce = [0u8; 12];
+    random.fill(&mut nonce)?;
+    let sealed = factotum::vault::seal(password, text.as_bytes(), kdf, salt, nonce)
+        .map_err(|e| format!("seal user vault: {e}"))?;
+    write_atomic(&path, &sealed, SECRET_MODE)?;
+    Ok(())
 }
 
 fn check_vault_file(path: &Path) -> Result<(), String> {

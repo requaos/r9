@@ -24,7 +24,8 @@ pub use crate::fsutil::{Ctl, FileCtl};
 pub use crate::net::{DetectedEndpoint, FsView, NicChoice, RootFs, detect_endpoint};
 pub use crate::provision::{
     CreateParams, CreateReport, Invitation, InviteParams, JoinParams, JoinReport,
-    OfflineInviteMaterial, create_domain, invite_client, join_domain, parse_offline_invite,
+    OfflineInviteMaterial, append_user_vault_secrets, create_domain, invite_client, join_domain,
+    parse_offline_invite,
 };
 pub use crate::runtime::{
     ActivateReport, CtlProjectionReport, ProjectionReport, ShowReport, VerifyReport, activate,

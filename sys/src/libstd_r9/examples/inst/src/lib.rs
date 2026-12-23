@@ -10,6 +10,7 @@ pub mod gui;
 pub mod installer_route;
 pub mod layout_editor;
 pub mod model;
+pub mod net_bridge;
 pub mod network;
 pub mod remote_pkg;
 pub mod secret;
@@ -24,7 +25,7 @@ use std::process::Command;
 use r9_nixcfg::schema::EnrollmentMethod;
 use r9_nixcfg::{NixValue, patch_nix_attr_lossless};
 
-use model::PackageSource;
+use model::{NetworkIntegration, PackageSource};
 use wizard::{
     DEFAULT_STAGE_DIR, HardwareInventory, TopologyChoice, WizardCore, probe_system_hardware,
 };
@@ -486,6 +487,28 @@ fn run_factory_reset_apply(
     }
     let staged = core.validate_and_stage()?;
     let evaluated = core.validate_layer2_nixcfg()?;
+    let remote_url = options.package_index_url.clone().or_else(|| match &core.package_source.source {
+        PackageSource::RemoteSignedIndex { endpoint } => Some(endpoint.clone()),
+        PackageSource::LocalCatalog => None,
+    });
+    let mut network = net_bridge::LiveNetworkIntegration::new();
+    network.package_source_url = remote_url.clone();
+    if !core.network.nics.is_empty() {
+        if let Err(error) = core.apply_network(&mut network) {
+            if remote_url.is_some() {
+                return Err(format!("network configuration failed: {error}"));
+            }
+            lines.push(format!("warning: network configuration: {error}"));
+        }
+        let connectivity = core.check_connectivity(&mut network)?;
+        lines.push(format!("network connectivity: {}", connectivity.summary()));
+        if remote_url.is_some() && !connectivity.package_source_reachable {
+            return Err(
+                "remote package source is unreachable; refusing to erase before packages are verified"
+                    .to_owned(),
+            );
+        }
+    }
     let pubkey = options
         .package_pubkey
         .clone()
@@ -528,6 +551,7 @@ fn run_factory_reset_apply(
     ));
 
     stage_mesh_identity(core, options, lines)?;
+    network.seal_secrets(&core.network, &core.secrets, &core.stage_dir)?;
     if !core.secrets_absent_from_nix() {
         return Err("a secret value appears in the staged Nix configuration".to_owned());
     }
@@ -552,6 +576,16 @@ fn run_factory_reset_apply(
     Ok(())
 }
 
+fn run_live_tui(
+    core: &mut WizardCore,
+    console: &mut tui::FileConsole,
+) -> Result<tui::TuiOutcome, String> {
+    let mut options = tui::TuiOptions::default().with_reentry(core.is_reentry());
+    options.network_integration =
+        Some(Box::new(net_bridge::LiveNetworkIntegration::new()));
+    tui::run_tui_with_options(core, console, options)
+}
+
 /// Runs the installer with an explicit inventory (host tests use this).
 pub fn run_with(
     options: &InstOptions,
@@ -563,7 +597,7 @@ pub fn run_with(
     if options.tui {
         let _raw = tui::enter_raw_console();
         let mut console = tui::FileConsole::open()?;
-        match tui::run_tui(&mut core, &mut console)? {
+        match run_live_tui(&mut core, &mut console)? {
             tui::TuiOutcome::Quit => return Ok(vec!["aborted: installer quit".to_owned()]),
             tui::TuiOutcome::Committed => {}
         }
@@ -577,7 +611,7 @@ pub fn run_with(
             lines.push(gui::GUI_UNAVAILABLE.to_owned());
             let _raw = tui::enter_raw_console();
             let mut console = tui::FileConsole::open()?;
-            match tui::run_tui(&mut core, &mut console)? {
+            match run_live_tui(&mut core, &mut console)? {
                 tui::TuiOutcome::Quit => return Ok(vec!["aborted: installer quit".to_owned()]),
                 tui::TuiOutcome::Committed => {}
             }

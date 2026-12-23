@@ -233,7 +233,8 @@ pub struct InstGui<'a> {
 impl<'a> InstGui<'a> {
     /// Build the view over `core`.
     pub fn new(core: &'a mut WizardCore, width: i32, height: i32) -> Self {
-        Self::with_reentry(core, width, height, false)
+        let reentry = core.is_reentry();
+        Self::with_reentry(core, width, height, reentry)
     }
 
     /// Build the view with an explicit re-entry flag (typed ERASE required).
@@ -3089,6 +3090,7 @@ pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
         r9_draw::input::Keyboardctl::open().map_err(|err| format!("open /dev/cons: {err}"))?;
     let mut input = EventLoop::new();
     let mut view = InstGui::new(core, 1180, 760);
+    view.set_network_integration(Box::new(crate::net_bridge::LiveNetworkIntegration::new()));
     loop {
         window.draw(&view.build_scene()).map_err(|err| err.to_string())?;
         let key = keyboard.read_key().map_err(|err| format!("read /dev/cons: {err}"))?;
