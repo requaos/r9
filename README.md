@@ -1,155 +1,486 @@
 # r9
 
-**Plan 9 from Bell Labs, reimagined in Rust.**
-
 <p align="center">
-  <img src="docs/img/plan-r.svg" alt="A TOP SECRET dispatch sheet bearing a large boxed letter R: Plan R authenticated, proceed with r9" width="520">
+  <img src="docs/img/r9_cockpit_headliner.jpg" alt="Cockpit operators reviewing a binder labeled PLAN R9" width="960">
 </p>
 
-r9 combines an SMP kernel, a native Rust userland and an authenticated `9P2000.aead` network protocol. It keeps Plan 9's per-process namespaces, file-oriented devices and `rfork`. The [Rust standard library port](sys/src/libstd_r9/README.md) lets programs use `std` and run as static ELF64 binaries on r9.
+**Plan 9 from Bell Labs, reimagined in Rust.**
 
-> **Harvey is retired and archived read-only (Phase 16).** Harvey provided the original 64-bit reference and bootstrap userland. Builds now use this checkout. [The bootstrap inventory](sys/bootstrap/README.md) records the six Plan 9 compiler tools, headers, runtime archives and fixtures carried from the final pin, `c697666`.
+r9 is a bootable, network-oriented operating system with an SMP kernel, a native Rust userland, and the authenticated `9P2000.aead` protocol. It runs on QEMU and on Raspberry Pi 4B hardware. Plan 9's per-process namespaces, file-oriented devices, `rfork`, and 9P protocol remain central; Rust programs can also use the [native standard-library port](sys/src/libstd_r9/README.md) and run as static ELF64 binaries.
 
-## Releases
+Harvey is retired and archived read-only. Its remaining bootstrap inventory is carried in this checkout and documented in [sys/bootstrap/README.md](sys/bootstrap/README.md). **r9 is not self-hosting yet.** The current toolchain and image builds run from this repository on `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`.
 
-Each pushed tag runs the [release workflow](.github/workflows/release.yml). It boots both release ISOs in QEMU and publishes them alongside the Android APK, Apple silicon DMG, Linux x86-64 `.tgz` and `SHA256SUMS` on [GitHub Releases](https://github.com/requaos/r9/releases). See [release builds and signing](docs/releases.md) for the machine profiles and packaging details.
+## Boot in QEMU
 
-Run the native r9term client from this checkout on the matching host:
-
-```sh
-nix run .#r9term-aarch64-darwin
-nix run .#r9term-x86_64-linux
-```
-
-## Quick start
-
-From the checkout root, use Nix with flakes enabled. The [flake](flake.nix) defines development shells for `aarch64-darwin`, `aarch64-linux` and `x86_64-linux`, with the pinned Rust nightly, `rust-src`, LLVM tools, QEMU and device-tree tools.
+Install the [development requirements](#development-requirements), then run these commands from the checkout root. Nix builds the required kernel, initrd, firmware, and guest assets automatically.
 
 ```sh
+# Enter the pinned development shell
 nix develop
+
+# ARM64 virt: boot, shell, namespaces, and process lifecycle
 nix run .#boot-r9-smoke
-```
 
-The smoke test boots an ARM64 `virt` guest, runs commands in `rc`, creates and reaps 640 processes, then checks that `init` restarts the shell. Look for `smoke-r9: ALL STAGES PASS`. The default serial log is `target/gates/smoke-r9/smoke-r9.log`. To force software emulation, run `R9_ACCEL=tcg nix run .#boot-r9-smoke`.
+# Force software emulation instead of the host accelerator
+R9_ACCEL=tcg nix run .#boot-r9-smoke
 
-Raspberry Pi 4B first-boot provisioning, factory-reset warnings, networking/remote packages and guided `meshsetup`/`r9term` enrollment are documented in the [first-boot installer guide](docs/installer/README.md).
-
-For the declarative desktop on either architecture (`aarch64` or `x86_64-linux`), run:
-
-```sh
+# Boot the declarative desktop on the current host architecture
 nix run .#boot-r9-desktop
+
+# Boot the ARM64 installer medium
+nix run .#boot-r9-installer
 ```
 
-`boot-r9-desktop` aliases the `r9-vm` launcher (`nix run .#r9-vm -- gates/nix/desktop-a64.nix` on `aarch64`, `gates/nix/desktop-x64.nix` on `x86_64-linux`). Both architectures share [gates/nix/desktop.nix](gates/nix/desktop.nix) over a Fossil root built by `r9Image` (`virtdesktop` / `q35desktop` release kernels), with store-delivered desktop programs, fonts and wallpapers, supervised daemons, and session-owned `rio` providing per-window `/dev` files including `/dev/winname`. Pass `--set venue.display=cocoa,gl=off --set venue.gpuXres=1280 --set venue.gpuYres=800` (or `R9_XRES`/`R9_YRES`) for interactive overrides.
-
-### Build and test
-
-Run these from the development shell. The kernel and program builds are cross-builds; the architecture-specific unit tests use the **host** architecture.
+On an `x86_64-linux` host, the x86_64 `q35` guests are also available:
 
 ```sh
+# x86_64 q35 smoke boot
+nix run .#boot-r9-smoke-x64
+
+# x86_64 installer medium
+nix run .#boot-r9-installer-x64
+
+# Native std and SMP/reclaim checks
+nix run .#boot-r9-std-x64
+nix run .#boot-r9-smp-stress-x64
+nix run .#boot-r9-mem-pressure-x64
+```
+
+A successful ARM64 smoke run ends with `smoke-r9: ALL STAGES PASS`; its default serial log is `target/gates/smoke-r9/smoke-r9.log`. See [x64 gate venues](docs/r9-x64-gate-venues.md) for KVM/TCG and CI guidance, and [tag releases](docs/releases.md) for downloadable-image boot commands.
+
+## Build an installer and write a bootable USB drive
+
+On `x86_64-linux`, compose the installer medium from the release kernel, installer initrd, and the shared BIOS/EFI ISO builder:
+
+```sh
+# Resolve the three build products
+KERNEL=$(nix build --no-link --print-out-paths .#kernel-x64-release)/kernel-x64.elf
+INITRD=$(nix build --no-link --print-out-paths .#initrd-install-x64)/install.paq
+ISO_BUILDER=$(nix build --no-link --print-out-paths .#iso-builder)/bin/r9-iso-builder
+
+# Produce target/installer-x64/boot.iso with BIOS and EFI entries
+mkdir -p target/installer-x64
+"$ISO_BUILDER" "$KERNEL" "$PWD/target/installer-x64" \
+  --efi "$INITRD" bootfs.paq
+```
+
+Test the image in QEMU:
+
+```sh
+qemu-system-x86_64 -M q35 -cpu qemu64 -m 1024 -smp 2 -accel tcg \
+  -cdrom target/installer-x64/boot.iso -nic none -nographic
+```
+
+Then write it to a raw USB device. **This destroys the selected device. Confirm the device name with `lsblk` before running `dd`; do not select the host disk.**
+
+```sh
+sudo dd if=target/installer-x64/boot.iso of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+Replace `/dev/sdX` with the whole USB device, not a partition such as `/dev/sdX1`.
+
+## Build PAQ/IMG files and physically boot Raspberry Pi 4B
+
+The SD-card builder compiles the kernel into `kernel8.img`, stages VideoCore firmware and the Pi 4B DTB, optionally bundles `bootfs.paq` and an installer `root.img`, and writes a complete MBR/FAT32 SD image.
+
+### Full offline installer SD image
+
+```sh
+nix run .#mk-rpi4-sdcard -- \
+  --config raspi4b --installer full --fetch-firmware \
+  --output target/r9-rpi4-full.img
+```
+
+The full installer carries its package set locally. The build also produces the installer package's `root.img` in the Nix store and bundles it as the card's Fossil root.
+
+### Tiny network installer SD image
+
+```sh
+nix run .#mk-rpi4-sdcard -- \
+  --config raspi4b --installer tiny --fetch-firmware \
+  --output target/r9-rpi4-tiny.img
+```
+
+The tiny installer downloads and verifies selected packages from a signed `R9PKG01` source after networking is configured.
+
+### Shell image with an explicit PAQ initrd
+
+Build `bootfs.paq` separately, then include it in the SD image:
+
+```sh
+cargo xtask image --arch aarch64 --image bootfs
+
+nix run .#mk-rpi4-sdcard -- \
+  --config raspi4bshell \
+  --initrd target/images/aarch64/bootfs.paq \
+  --fetch-firmware \
+  --output target/r9-rpi4-shell.img
+```
+
+`--fetch-firmware` downloads `start4.elf`, `fixup4.dat`, the Pi 4B DTB, and available BCM43455 Wi-Fi blobs. If Wi-Fi blobs are unavailable, the image still boots with Ethernet only. Use `--firmware-dir` or `--wifi-firmware-dir` to supply them explicitly.
+
+### Flash the SD card
+
+The builder can smart-flash directly by adding `--flash /dev/diskN` on macOS or `--flash /dev/sdX`/`--flash /dev/mmcblkN` on Linux. It refuses known host-root devices. Alternatively, flash the image produced above manually.
+
+macOS:
+
+```sh
+diskutil unmountDisk /dev/diskN
+sudo dd if=target/r9-rpi4-full.img of=/dev/rdiskN bs=4m status=progress
+```
+
+Linux:
+
+```sh
+sudo dd if=target/r9-rpi4-full.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+**These operations erase the selected SD card or raw device. Verify the device carefully.** Insert the card, connect a 3.3 V serial adapter to GPIO 14 (TX), GPIO 15 (RX), and GND at **115200 8N1**, then power on the Pi. The [installer and provisioning guide](docs/installer/README.md) covers the wizard, recovery generation, networking, and mesh enrollment.
+
+## Foundational technologies
+
+r9 preserves Plan 9's useful system boundaries rather than reproducing its implementation language or build system:
+
+- **Namespaces and channels.** Each process receives a configurable view of file-oriented resources. Devices and remote filesystems are accessed through the same operations.
+- **9P and mount clients.** `devmnt` carries requests to local or remote servers. Compound and stream operations reduce round trips and support larger transfers.
+- **`rfork` and process semantics.** Namespace, file-table, and memory-sharing choices follow Plan 9's process model rather than POSIX emulation.
+- **PAQFS, Fossil, and Venti.** PAQFS provides compact boot archives, Fossil provides the mutable filesystem, and Venti stores content addressed by BLAKE3 scores.
+- **Rust and native `std`.** The kernel uses `no_std`; user programs can use the native `std` overlay and static ELF64 binaries.
+- **Reproducible Nix builds.** The flake pins the Rust toolchain, QEMU, firmware tools, image builders, and development shells.
+
+A typical file operation crosses the same namespace and protocol boundaries whether the resource is local or remote:
+
+```mermaid
+sequenceDiagram
+    participant P as Process
+    participant N as Namespace
+    participant M as Mount client
+    participant S as File server
+    P->>N: walk / open / read
+    N->>M: channel operation
+    M->>S: 9P request
+    S-->>M: 9P reply
+    M-->>P: handle, bytes, or pages
+    Note over P,S: The process sees files; transport and storage stay behind the namespace
+```
+
+PAQFS supplies the early boot filesystem without requiring a writable disk. Configured systems can then move onto a persistent Fossil/Venti root through `r9-bootstrap` and `r9-rebuild`.
+
+## Novel technologies
+
+### Authenticated, lane-separated 9P2000.aead
+
+A `Noise_IKpsk2` exchange establishes a session whose keys are separated by direction, lane, and generation. Control, Metadata, and BulkPage traffic have independent sequence spaces. A 16-byte keyed-BLAKE3 Header MAC is checked before payload allocation; a 32-byte Payload MAC is checked before a body is accepted. Page chunks use independent ChaCha20 counters, allowing sealed BulkPage pages to be staged and decrypted on demand.
+
+```mermaid
+sequenceDiagram
+    participant U as Process
+    participant M as devmnt
+    participant S as exportfs
+    participant F as Fault handler
+    U->>M: execute a mounted file
+    M->>S: Noise_IKpsk2 + Tversion
+    Note over M,S: Derive direction/lane/generation keys
+    M->>S: Twalk / Topen on Metadata
+    S-->>M: Handle and volatility metadata
+    M->>S: Tread / Tstream on BulkPage
+    Note over S: Verify Header MAC, then Payload MAC
+    S-->>M: Sealed page chunks
+    Note over M: Authenticate before publishing a SealedPageTicket
+    M->>M: Stage ciphertext and ticket
+    U->>F: First access faults the page
+    F->>M: Request materialization
+    M->>F: Decrypt at counter 1 + 64*i and commit
+    F-->>U: Mapped plaintext page
+```
+
+The implementation is split across [crypto lanes](crypto/src/lane.rs), [channel transport](port/src/chan/transport.rs), the [mount client](port/src/devmnt.rs), the [sealed pager](ds/src/aead_pager.rs), and the [ARM64](aarch64/src/aead_fault.rs) and [x86_64](x86_64/src/aead_fault.rs) fault handlers. The normative protocol is in [.planning/rfc-9p2000-aead.md](.planning/rfc-9p2000-aead.md).
+
+### TPHT: succinct concurrent hash tables
+
+TPHT uses Feistel mixing and quotienting to keep the common lookup path short. A bucket has a 64-byte home header with 16 slots; tiny pointers refer into a flat value arena, and overflow moves to chained banks.
+
+```mermaid
+flowchart LR
+    K["Full key"] --> F["Feistel mix + quotient"]
+    F --> H["64-byte home header"]
+    H --> S["16 home slots"]
+    S -->|tiny pointer| A["Flat value arena"]
+    S -->|spill| O["Chained overflow banks"]
+```
+
+The implementation and sizing rules are in [ds/src/tpht](ds/src/tpht/). The page cache and other concurrent caches use the frame-backed storage variants.
+
+### Generational slabs and FID handles
+
+The FID table uses sharded, flat arrays of 64-byte seqlock slots. Readers validate the generation and take a consistent snapshot without taking the shard's writer lock. An 8-byte `StatefulHandle` identifies the slot, generation, shard, flags, and epoch.
+
+```mermaid
+flowchart TB
+    H["8-byte StatefulHandle"] --> F["slot_idx:u16 | gen:u16 | shard_id:u8 | flags:u8 | epoch:u16"]
+    F --> S["64-byte slab slot"]
+    S --> W["8-byte seqlock state"]
+    S --> P["56-byte FidEntry payload"]
+    W --> B["WRITING | OCCUPIED | generation:16 bits | sequence:46 bits"]
+```
+
+See [ds/src/slab.rs](ds/src/slab.rs) and [port/src/fid.rs](port/src/fid.rs). A clunk scrubs the payload and advances the generation, so a stale handle fails validation instead of aliasing a reused FID.
+
+### Roaring bitmaps
+
+The hand-written Roaring implementation splits a `u32` value into a high-16-bit chunk key and a low-16-bit container value. Containers change representation as density changes: sorted arrays up to 4,096 values, 8 KiB bitmap containers, or run-length pairs.
+
+```mermaid
+flowchart LR
+    V["u32 value"] --> K["high 16 bits: chunk key"]
+    V --> L["low 16 bits: container value"]
+    K --> C["Chunk container"]
+    L --> C
+    C --> A["Array: at most 4096 values"]
+    C --> B["Bitmap: 8192 bytes"]
+    C --> R["Run: start/length pairs"]
+```
+
+Roaring sets track physical-page pools, slab allocation state, leaseholder sets, and other sparse integer sets. See [ds/src/roaring.rs](ds/src/roaring.rs) and [port/src/palloc.rs](port/src/palloc.rs).
+
+### Other current work
+
+- **Lease coherence and union mounts.** Inline reader sets spill to Roaring sets; revocation fences unresponsive clients without dropping the pooled connection. Union lookup caches routes and handles degraded peers.
+- **Live migration.** Process state, dirty pages, and sealed frames move between nodes with architecture-specific recovery paths.
+- **Identity and federation.** MeshCerts, `domctl`, RBAC policies, and Roads federation provide authenticated peers and scoped permissions.
+- **Declarative systems.** `r9-nixcfg`, `r9-rebuild`, `r9pkgs`, and the installer describe generations, services, packages, and desktop layouts.
+- **Desktop and terminal.** Native `rio`, V3D/VirtIO graphics, and `r9term` provide local and remote interactive environments.
+
+See [HowItWorks.md](HowItWorks.md) for the implementation tour and [UNSAFE-AUDIT.md](UNSAFE-AUDIT.md) for the low-level safety boundary.
+
+## Development requirements
+
+Supported development hosts are `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`. Nix supplies the pinned `nightly-2026-01-30` Rust toolchain, `rust-src`, Clippy, LLVM tools, QEMU, device-tree tools, archive/image utilities, and gate dependencies. A separate system Rust installation is not required.
+
+Install Nix with the [Determinate Nix Installer](https://determinate.systems/install):
+
+```sh
+curl -fsSL https://install.determinate.systems/nix | sh -s -- install
+```
+
+References:
+
+- [Determinate documentation](https://docs.determinate.systems/)
+- [Determinate Nix installation guide](https://determinate.systems/install)
+- [Determinate Nix Installer source and platform notes](https://github.com/DeterminateSystems/nix-installer)
+
+Enable `nix-command` and `flakes` if your installation does not enable them already:
+
+```sh
+nix --extra-experimental-features 'nix-command flakes' flake show
+```
+
+The x86_64 ISO/USB builder is available on `x86_64-linux`. The Raspberry Pi image builder is available on all three development hosts. Some x86_64 QEMU apps are exposed only on `x86_64-linux`; ARM64 guests can be emulated on the other hosts.
+
+## Begin development and build locally
+
+```sh
+git clone https://github.com/requaos/r9.git
+cd r9
+nix develop
+
+# Build kernels and native programs
 cargo xtask build --arch aarch64 --config virtshell
 cargo xtask build --arch x86-64 --config q35cpu
 cargo xtask std --arch aarch64 --program rhello
 cargo xtask std --arch x86-64 --program rhello
 
+# Run the main host checks
 cargo xtask check
 cargo xtask clippy
 cargo xtask test
-```
 
-`cargo xtask test` runs `port`, `crypto`, `ds`, `venti`, `fossil`, `xtask`, the matching architecture tests, the 9P tests and selected userland cores. It repeats some tests with different configurations. Use `cargo xtask test-9p` or `cargo xtask test-user` for a focused run. [Standalone permission suites](tools/perm-suites/README.md) have their own Cargo workspace.
+# Focused protocol and userland suites
+cargo xtask test-9p
+cargo xtask test-user
 
-### QEMU checks
-
-Choose an app with `nix run .#<app>` from the checkout root. The [project status](#project-status) section lists the checks run during the latest audit.
-
-| Guest | App | What it exercises |
-|---|---|---|
-| ARM64 `virt` | `boot-r9-smoke` | Boot, shell, namespace and process lifecycle |
-| ARM64 `virt` | `boot-r9-std-a64`, `boot-r9-std-suite-a64` | Native `std` programs and the upstream test suite |
-| ARM64 `virt` | `boot-r9-mesh-discovery-a64` | Signed service discovery between guests |
-| ARM64 `virt` | `boot-r9-mesh-two-vm-stream-a64`, `boot-r9-mesh-two-vm-stream-rekey-a64` | Remote execution over a QEMU stream link, with an optional re-key during the run |
-| x86_64 `q35` | `boot-r9-smoke-x64`, `boot-r9-std-x64`, `boot-r9-std-suite-x64` | Boot and native `std` on an `x86_64-linux` host |
-| x86_64 `q35` | `boot-r9-smp-stress-x64`, `boot-r9-mem-pressure-x64` | Scheduler stress and page reclaim on an `x86_64-linux` host |
-
-For where to run the x86_64 composed gates (KVM, TCG, CI, or an amd64 container on macOS) and their known failures, see [x64 composed gates: venues](docs/r9-x64-gate-venues.md).
-
-Identity is mesh-only: `boot-r9-auth-x64` checks domctl-issued MeshCerts, factotum's noise_ik and a sealed 9P2000.aead mount between two `x86_64` guests, and `boot-r9-cpu-session-x64` (pending the cpusrv `cpu -h` client) replaces the retired drawterm session gate. `cargo xtask gate --full` runs the moved gate apps in sequence. [r9term](tools/r9term/) is the project's own terminal client. The `riscv64` port remains a [workspace member](Cargo.toml) outside the kernel gates.
-
-## How it works
-
-### From a program to a remote page
-
-A process can execute a file on a mounted server. The mount client stages sealed pages over the bulk lane. On the first fault, the architecture-specific handler decrypts the page locally without a network round trip.
-
-```mermaid
-flowchart LR
-    A["exec on a mounted file"] --> B["devmnt"]
-    B --> C["9P2000.aead session"]
-    C --> D["Control: flush, revoke, re-key"]
-    C --> E["Metadata: walk, open, stat"]
-    C --> F["BulkPage: sealed image pages"]
-    F --> G["Local sealed-page staging"]
-    G --> H["First fault: decrypt and map"]
-```
-
-- **Transport.** A `Noise_IKpsk2` session derives [separate keys for three lanes](crypto/src/lane.rs) in each direction. The [mount client](port/src/devmnt.rs) matches replies by tag. The [sealed pager](ds/src/aead_pager.rs) feeds the [ARM64](aarch64/src/aead_fault.rs) and [x86_64](x86_64/src/aead_fault.rs) fault handlers.
-- **File handles.** A sharded [fid table](port/src/fid.rs) uses a [generational slab](ds/src/slab.rs). Readers check the slot generation and retry if a writer changed the sequence while they copied it.
-- **Lease coherence.** A [lease record](port/src/lease.rs) keeps up to four reader IDs inline and spills larger sets to a Roaring bitmap. A writer revokes the other readers' leases. A missed acknowledgement fences the silent client without dropping the shared connection.
-- **Union mounts.** The [lookup coordinator](port/src/union.rs) skips static layers whose filters rule out a name, always probes dynamic layers and caches the winning route. Priority wins; completion order breaks ties.
-
-### Memory and storage
-
-[Roaring bitmaps](ds/src/roaring.rs) track physical page pools. The [page cache](port/src/pagecache.rs) uses [frame-backed](port/src/framestore.rs) hash tables with [64-byte home headers and overflow storage](ds/src/tpht/). Clean image pages can be dropped and read again. A written data page leaves the image cache; the [pager](port/src/pageout.rs) can reclaim private pages through [compressed swap](port/src/swap.rs). `#c/sysstat` reports per-CPU activity and `#c/swap` reports memory counters.
-
-[Fossil](fossil/) provides a mutable filesystem and [Venti](venti/) stores content addressed by BLAKE3 scores. The [permission suites](tools/perm-suites/README.md) exercise file sharing, leases, federation, mail and chat in process. The [minimega cluster topology](tools/perm-suites/cluster_topology.mm) describes a separate deployment. The 300 TiB Venti scale check is manual-only.
-
-### Identity and permissions
-
-The [isolated session guide](docs/certified-sessions.md) covers opt-in certified mounts, wide identities, persistent rio logins, and live two-guest ARM64 migration. Ordinary sessions still use raw transfers; sparse and LZ4 modes require explicit selection.
-
-`MeshCert` identifies a peer. [Role-based access control](docs/r9-rbac-stacked-acl-spec.md) determines what that peer can do. `domctl rbac` compiles a signed `R9RBAC01` policy. Roles can inherit grants, narrow access and impose non-overridable denies. A provider ceiling limits the permissions a federated identity can receive.
-
-[Roads](docs/r9-roads-federated-identity-spec.md) lets domains share an identity issuer while retaining local policy. The [server](sys/src/libstd_r9/examples/roadssrv/) supports threshold signing with FROST. The federation suite exercises a two-of-three ceremony, mapped user IDs and revocation.
-
-For implementation details, see [How it works](HowItWorks.md), the [unsafe code audit](UNSAFE-AUDIT.md) and the [9P2000.aead specification](.planning/rfc-9p2000-aead.md).
-
-## Project status
-
-**Phase 18: post-retirement audit.** The [audit plan](.planning/phases/18-post-retirement-audit-dead-code-and-comment-cleanup/18-PLAN-INDEX.md) covers correctness fixes, dead-code removal, comments and documentation. Wave 3 merged at `4b82766c`. All six Wave 4 reviews finished at `34ec05da`, with comment-only changes across 431 files.
-
-At that checkpoint on **Darwin arm64**, `cargo xtask check`, `cargo xtask clippy` and `cargo xtask test` passed (3,187 passes across runs, 6 ignored). The ARM64 QEMU smoke test passed. The x86_64 host tests did not run there. The [live issue ledger](.planning/WINDOWS.md) distinguishes earlier verification from this checkpoint.
-
-| Work | What landed and where to find the evidence |
-|---|---|
-| Kernel and runtime (Phases 1–5, 7–9, 17) | Cross-build harness, SMP, stack-safe notes, paging, swap and native ELF64. See the [per-CPU accounting report](.planning/phases/08-smp-scale-out-and-deferred-verification/08-SMP14-REPORT.md), [x86_64 scale-out review](.planning/phases/08-smp-scale-out-and-deferred-verification/08-X8664-REVIEW.md) and [upstream `std` results](sys/src/libstd_r9/upstream/RESULTS.md). Matching the suite's expected counts includes known failures and ignored tests. |
-| Mesh (Phase 6) | [Signed discovery](.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-13-SUMMARY.md) passed on ARM64 HVF and TCG. [BulkPage remote execution](.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-14-SUMMARY.md) staged 45 pages and faulted on demand in the ARM64 two-guest test. `migd` also stages sealed pages. |
-| Devices and userland (Phases 10–12) | Phase 12 completed the [image manifest](xtask/manifests/) swaps at `5ec783d0`. The boot chain, `rc`, base commands and desktop programs are built from [Rust sources](sys/src/libstd_r9/examples/). |
-| Storage and graphics (Phases 13–14) | Fossil and Venti servers, permission suites, VirtIO GPU, drawing and input. The native ARM64 `rio` desktop gained per-window devices at `ad074146`. The 2D desktop is separate from the [Venus graphics library](sys/src/lib/r9-venus/). |
-| Toolchain and retirement (Phases 15–16) | [APEX](vendor/apex/) and [stage-0 tooling](tools/r9-toolchain/STAGE0-SELFHOST.md) support cross-building. **r9 is not self-hosting yet.** Phase 16 removed the external Harvey flake input and build dependency; the [retirement checks](tools/retire-check/README.md) cover the remaining bootstrap boundary. |
-| Desktop customization | The [operator guide](docs/r9-desktop-customization.md) covers `services.desktop` themes, wallpaper, effects, shell font, mouse bindings, scrolling and live reload. |
-| Related work | [Desktop and Android terminal](tools/r9term/), [two-VM migration harness](gates/mig/README.md) using `#P/cc`, [network audio](docs/r9-network-audio.md) and [virtualization](docs/r9-virtual-machines-and-linux-subsystem.md). |
-
-## Developer reference
-
-Run `cargo xtask help` or `cargo xtask <command> --help` for flags. Image assembly resolves tree-relative inputs under `sys/bootstrap` and builds [r9-mkpaqfs](tools/r9-mkpaqfs/) on demand. Use `--mkpaqfs <path>` to override the archive writer.
-
-```sh
-# Assemble the ARM64 boot filesystem without starting QEMU
-cargo xtask image --arch aarch64 --image bootfs
-
-# Check both bootstrap trap-frame headers and the generated rfork flags
+# Additional local validation
 cargo xtask ureg-check
 cargo xtask rfork-header --check
-
-# Lint the kernel configurations used by the composed images
-cargo xtask clippy --arch aarch64 --config virtshell
-cargo xtask clippy --arch x86-64 --config q35cpu
-
-# Additional checks outside the regular host suite
-cargo xtask miri --seeds 16
-cargo test --manifest-path tools/perm-suites/Cargo.toml
-cargo run --manifest-path tools/retire-check/Cargo.toml -- --root . --strict
+nix flake check --no-build
 ```
 
-The Miri command exercises `ds/src/tpht` with a reduced seed count (default: 64). The [retirement checker](tools/retire-check/) exits nonzero in strict mode if any of `RETIRE-01` through `RETIRE-05` remains open.
+Use `cargo xtask help` or `cargo xtask <command> --help` for the complete command interface. Image assembly resolves inputs under `sys/bootstrap` and builds [r9-mkpaqfs](tools/r9-mkpaqfs/) on demand; `--mkpaqfs <path>` overrides the archive writer.
+
+Useful references while developing:
+
+- [HowItWorks.md](HowItWorks.md)
+- [9P2000.aead RFC](.planning/rfc-9p2000-aead.md)
+- [Installer guide](docs/installer/README.md)
+- [Release builds](docs/releases.md)
+- [UNSAFE-AUDIT.md](UNSAFE-AUDIT.md)
+- [Native std results](sys/src/libstd_r9/upstream/RESULTS.md)
+
+## Flake app and package matrix
+
+The following matrix is generated from `nix eval` against this checkout. Run an app with `nix run .#<app>` and build a package with `nix build .#<package>`.
+
+#### `aarch64-darwin`
+
+36 apps and 21 packages. Development shells: `default`, `release-iso`. Checks: `venus-oracle`.
+
+| Nix apps | Nix packages |
+|---|---|
+| `boot-r9` | `domctl` |
+| `boot-r9-bootstrap` | `initrd-fossil-a64` |
+| `boot-r9-cpu` | `initrd-fossil-x64` |
+| `boot-r9-desktop` | `initrd-install-a64` |
+| `boot-r9-desktop-a64` | `initrd-install-x64` |
+| `boot-r9-fossil-root` | `kernel-virt` |
+| `boot-r9-installer` | `kernel-virt-cpu` |
+| `boot-r9-mem-pressure` | `kernel-virt-desktop-debug` |
+| `boot-r9-mesh-discovery-a64` | `kernel-virt-desktop-release` |
+| `boot-r9-mesh-three-vm-vde-a64` | `kernel-virt-release` |
+| `boot-r9-mesh-three-vm-vde-star-a64` | `mk-rpi4-sdcard` |
+| `boot-r9-mesh-two-vm-a64` | `mk-rpi4-sdcard-darwin` |
+| `boot-r9-mesh-two-vm-stream-a64` | `qemu-virgl` |
+| `boot-r9-mesh-two-vm-stream-crl-a64` | `r9-authdomain-gen` |
+| `boot-r9-mesh-two-vm-stream-rekey-a64` | `r9-mkpaqfs` |
+| `boot-r9-mesh-two-vm-vmnet-a64` | `r9-vm` |
+| `boot-r9-net-smoke` | `r9term` |
+| `boot-r9-r9pkgs-switch` | `r9term-aarch64-darwin` |
+| `boot-r9-sd` | `rpi4b-installer-full` |
+| `boot-r9-smoke` | `rpi4b-installer-tiny` |
+| `boot-r9-smoke-release` | `venus-oracle` |
+| `boot-r9-smp-stress` |  |
+| `boot-r9-std-a64` |  |
+| `boot-r9-std-suite-a64` |  |
+| `boot-r9-swap` |  |
+| `boot-r9-swap-tier2` |  |
+| `boot-r9-tier1` |  |
+| `boot-virt` |  |
+| `build` |  |
+| `default` |  |
+| `gfx05-a64` |  |
+| `mk-rpi4-sdcard` |  |
+| `mk-rpi4-sdcard-darwin` |  |
+| `r9-vm` |  |
+| `r9term` |  |
+| `r9term-aarch64-darwin` |  |
+
+#### `aarch64-linux`
+
+36 apps and 24 packages. Development shells: `default`, `release-iso`. Checks: `venus-oracle`.
+
+| Nix apps | Nix packages |
+|---|---|
+| `boot-r9` | `domctl` |
+| `boot-r9-bootstrap` | `initrd-fossil-a64` |
+| `boot-r9-cpu` | `initrd-fossil-x64` |
+| `boot-r9-desktop` | `initrd-install-a64` |
+| `boot-r9-desktop-a64` | `initrd-install-x64` |
+| `boot-r9-fossil-root` | `kernel-q35-desktop-release` |
+| `boot-r9-installer` | `kernel-virt` |
+| `boot-r9-mem-pressure` | `kernel-virt-cpu` |
+| `boot-r9-mesh-discovery-a64` | `kernel-virt-desktop-debug` |
+| `boot-r9-mesh-three-vm-vde-a64` | `kernel-virt-desktop-release` |
+| `boot-r9-mesh-three-vm-vde-star-a64` | `kernel-virt-release` |
+| `boot-r9-mesh-two-vm-a64` | `kernel-x64` |
+| `boot-r9-mesh-two-vm-stream-a64` | `kernel-x64-release` |
+| `boot-r9-mesh-two-vm-stream-crl-a64` | `mk-rpi4-sdcard` |
+| `boot-r9-mesh-two-vm-stream-rekey-a64` | `mk-rpi4-sdcard-linux` |
+| `boot-r9-net-smoke` | `netdev-args` |
+| `boot-r9-r9pkgs-switch` | `r9-authdomain-gen` |
+| `boot-r9-sd` | `r9-mkpaqfs` |
+| `boot-r9-smoke` | `r9-vm` |
+| `boot-r9-smoke-release` | `r9term` |
+| `boot-r9-smp-stress` | `r9term-aarch64-linux` |
+| `boot-r9-std-a64` | `rpi4b-installer-full` |
+| `boot-r9-std-suite-a64` | `rpi4b-installer-tiny` |
+| `boot-r9-swap` | `venus-oracle` |
+| `boot-r9-swap-tier2` |  |
+| `boot-r9-tier1` |  |
+| `boot-virt` |  |
+| `build` |  |
+| `default` |  |
+| `gfx05-a64` |  |
+| `mk-rpi4-sdcard` |  |
+| `mk-rpi4-sdcard-linux` |  |
+| `net-doctor` |  |
+| `r9-vm` |  |
+| `r9term` |  |
+| `r9term-aarch64-linux` |  |
+
+#### `x86_64-linux`
+
+71 apps and 26 packages. Development shells: `default`, `release-iso`. Checks: `venus-oracle`.
+
+| Nix apps | Nix packages |
+|---|---|
+| `boot-r9` | `boot-iso` |
+| `boot-r9-auth-x64` | `domctl` |
+| `boot-r9-bootstrap` | `initrd-fossil-a64` |
+| `boot-r9-bootstrap-x64` | `initrd-fossil-x64` |
+| `boot-r9-churn-x64` | `initrd-install-a64` |
+| `boot-r9-cpu` | `initrd-install-x64` |
+| `boot-r9-cpu-session-x64` | `iso-builder` |
+| `boot-r9-desktop` | `kernel-q35-desktop-release` |
+| `boot-r9-desktop-a64` | `kernel-virt` |
+| `boot-r9-desktop-x64` | `kernel-virt-cpu` |
+| `boot-r9-fossil-root` | `kernel-virt-desktop-debug` |
+| `boot-r9-fossil-root-uefi-x64` | `kernel-virt-desktop-release` |
+| `boot-r9-fossil-root-x64` | `kernel-virt-release` |
+| `boot-r9-installer` | `kernel-x64` |
+| `boot-r9-installer-x64` | `kernel-x64-release` |
+| `boot-r9-large-memory-x64` | `mk-rpi4-sdcard` |
+| `boot-r9-legacy-9p-x64` | `mk-rpi4-sdcard-linux` |
+| `boot-r9-mem-pressure` | `netdev-args` |
+| `boot-r9-mem-pressure-x64` | `r9-authdomain-gen` |
+| `boot-r9-mesh-discovery-a64` | `r9-mkpaqfs` |
+| `boot-r9-mesh-discovery-x64` | `r9-vm` |
+| `boot-r9-mesh-three-vm-vde-a64` | `r9term` |
+| `boot-r9-mesh-three-vm-vde-star-a64` | `r9term-x86_64-linux` |
+| `boot-r9-mesh-two-vm-a64` | `rpi4b-installer-full` |
+| `boot-r9-mesh-two-vm-stream-a64` | `rpi4b-installer-tiny` |
+| `boot-r9-mesh-two-vm-stream-crl-a64` | `venus-oracle` |
+| `boot-r9-mesh-two-vm-stream-rekey-a64` |  |
+| `boot-r9-mesh-two-vm-x64` |  |
+| `boot-r9-net-smoke` |  |
+| `boot-r9-net-smoke-heap-growth-x64` |  |
+| `boot-r9-net-smoke-high-bar-x64` |  |
+| `boot-r9-net-smoke-high-frames-x64` |  |
+| `boot-r9-net-smoke-iommu-x64` |  |
+| `boot-r9-net-smoke-uefi-x64` |  |
+| `boot-r9-net-smoke-x64` |  |
+| `boot-r9-net-soak-x64` |  |
+| `boot-r9-r9pkgs-switch` |  |
+| `boot-r9-r9pkgs-switch-x64` |  |
+| `boot-r9-sd` |  |
+| `boot-r9-sd-high-frames-x64` |  |
+| `boot-r9-sd-x64` |  |
+| `boot-r9-services-x64` |  |
+| `boot-r9-smoke` |  |
+| `boot-r9-smoke-release` |  |
+| `boot-r9-smoke-x64` |  |
+| `boot-r9-smoke-x64-release` |  |
+| `boot-r9-smp-stress` |  |
+| `boot-r9-smp-stress-x64` |  |
+| `boot-r9-std-a64` |  |
+| `boot-r9-std-suite-a64` |  |
+| `boot-r9-std-suite-x64` |  |
+| `boot-r9-std-x64` |  |
+| `boot-r9-stress-x64` |  |
+| `boot-r9-swap` |  |
+| `boot-r9-swap-tier2` |  |
+| `boot-r9-swap-tier2-x64` |  |
+| `boot-r9-swap-x64` |  |
+| `boot-r9-tier1` |  |
+| `boot-r9-tier1-x64` |  |
+| `boot-r9-venti-scale-x64` |  |
+| `boot-r9-x64` |  |
+| `boot-virt` |  |
+| `build` |  |
+| `default` |  |
+| `gfx05-a64` |  |
+| `mk-rpi4-sdcard` |  |
+| `mk-rpi4-sdcard-linux` |  |
+| `net-doctor` |  |
+| `r9-vm` |  |
+| `r9term` |  |
+| `r9term-x86_64-linux` |  |
