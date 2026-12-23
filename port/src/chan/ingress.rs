@@ -7,6 +7,20 @@
 
 use crypto::lane::MeshLane;
 
+use super::wire;
+
+/// The header sequence number when a bounded size prefix and full header are
+/// available; `None` when the packet is too short or its Size is invalid.
+pub(crate) fn attempted_sequence(buf: &[u8], msize: u32) -> Option<u64> {
+    if buf.len() < super::HEADER_LEN {
+        return None;
+    }
+    let prefix: [u8; 4] = buf[..4].try_into().ok()?;
+    wire::frame_size(&prefix, msize).ok()?;
+    let header: &[u8; super::HEADER_LEN] = buf[..super::HEADER_LEN].try_into().ok()?;
+    Some(wire::Header::decode(header).seq)
+}
+
 /// Where in the two-stage ingress a packet was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngressStage {

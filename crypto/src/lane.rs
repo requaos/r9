@@ -333,6 +333,18 @@ impl ReplayWindow {
         let delta = self.highest_seq - seq;
         delta < 64 && ((self.bitmap >> delta) & 1) != 0
     }
+
+    /// Whether a refused sequence was already seen rather than skipped.
+    pub const fn is_duplicate(&self, seq: u64, mode: TransportSemantics) -> bool {
+        match mode {
+            TransportSemantics::ReliableOrdered => {
+                let expected =
+                    if self.initialized { self.highest_seq.saturating_add(1) } else { 0 };
+                seq < expected || self.contains(seq)
+            }
+            TransportSemantics::DatagramSlidingWindow => self.contains(seq),
+        }
+    }
 }
 
 #[cfg(test)]

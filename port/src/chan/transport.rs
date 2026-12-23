@@ -50,11 +50,13 @@ use ds::bulk::Layout;
 use crate::dat::Qid;
 use crate::mcslock::{Lock, LockNode};
 
+use super::ingress::{self, IngressReject, IngressStage};
 use super::msg;
 use super::tlv::{self, Exts};
 use super::wire::{self, Header, Unverified, Verified, check_header, frame_size, packet_len};
 use super::{
-    AFID_REKEY, HEADER_LEN, HEADER_MAC_LEN, MIN_PACKET_LEN, PAGE_LEN, PAYLOAD_MAC_LEN,
+    AFID_REKEY, EXT_KNOWN, EXT_MANDATORY_MASK, HEADER_LEN, HEADER_MAC_LEN, MIN_PACKET_LEN,
+    PAGE_LEN, PAYLOAD_MAC_LEN,
 };
 
 mod sparse;
@@ -393,10 +395,13 @@ fn rekey_after_default() -> u64 {
     if value == 0 { REKEY_AFTER_PACKETS } else { value }
 }
 
+/// The default negotiated message unit.
+pub const DEFAULT_MSIZE: u32 = 8192;
+
 /// The transport config a boot command line asks for (the host-testable
 /// twin of [`set_rekey_after_from_cmdline`]).
 pub fn config_for_cmdline(cmdline: &str) -> TransportConfig {
-    let mut config = TransportConfig::default();
+    let mut config = TransportConfig::legacy(DEFAULT_MSIZE);
     if let Some(value) = parse_rekey_after(cmdline) {
         config.rekey_after_packets = value;
     }
@@ -420,10 +425,31 @@ pub struct TransportConfig {
     pub datagram_mesh: bool,
 }
 
+impl TransportConfig {
+    /// Explicit session parameters at `msize` with datagram semantics named.
+    pub fn new(msize: u32, datagram_mesh: bool) -> TransportConfig {
+        TransportConfig {
+            msize,
+            datagram_mesh,
+            ..TransportConfig::default()
+        }
+    }
+
+    /// Reliable-ordered session parameters at `msize`.
+    pub fn legacy(msize: u32) -> TransportConfig {
+        TransportConfig::new(msize, false)
+    }
+
+    /// Datagram-window Metadata/BulkPage session parameters at `msize`.
+    pub fn datagram(msize: u32) -> TransportConfig {
+        TransportConfig::new(msize, true)
+    }
+}
+
 impl Default for TransportConfig {
     fn default() -> TransportConfig {
         TransportConfig {
-            msize: 8192,
+            msize: DEFAULT_MSIZE,
             rekey_after_packets: rekey_after_default(),
             rekey_ack_timeout_ms: REKEY_ACK_TIMEOUT_MS,
             datagram_mesh: false,
@@ -539,7 +565,10 @@ impl SendHalf {
         if state.closed {
             return Err(Closed);
         }
-        if state.deadline.is_some_and(|deadline| now >= deadline) {
+        if state
+            .deadline
+            .is_some_and(|deadline| crate::clock::expired(now, deadline))
+        {
             state.fail();
             return Err(Closed);
         }
@@ -678,7 +707,8 @@ impl SendHalf {
 
     /// Whether `now` has reached the stored acknowledgement deadline (F4).
     fn deadline_passed(&self, now: u64) -> bool {
-        self.deadline().is_some_and(|deadline| now >= deadline)
+        self.deadline()
+            .is_some_and(|deadline| crate::clock::expired(now, deadline))
     }
 
     /// Set the send counter, for the hidden host counter-limit constructor only.
@@ -1120,18 +1150,42 @@ impl Session {
         now: u64,
         decrypt_inline: bool,
     ) -> core::result::Result<Verified<'a>, Closed> {
+        self.open_lane_detailed(lane, packet, now, decrypt_inline)
+            .map_err(|_| Closed)
+    }
+
+    /// Open one packet on `lane` with a detailed rejection outcome.
+    ///
+    /// Identical verification and fail-closed semantics to [`Self::open_lane`]:
+    /// every error zeroizes and closes the session.
+    pub fn open_lane_detailed<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: Unverified<'a>,
+        now: u64,
+        decrypt_inline: bool,
+    ) -> core::result::Result<Verified<'a>, IngressReject> {
+        let generation = self.recv_generation();
         if !self.authenticated {
-            return Err(Closed);
+            return Err(self.precheck_reject(lane, packet, generation));
         }
         if self.send.is_closed() {
+            let reject = self.precheck_reject(lane, packet, generation);
             self.fail();
-            return Err(Closed);
+            return Err(reject);
         }
         if self.send.deadline_passed(now) {
+            let reject = self.precheck_reject(lane, packet, generation);
             self.fail();
-            return Err(Closed);
+            return Err(reject);
         }
-        self.open_checked(lane, packet, decrypt_inline).inspect_err(|_| self.fail())
+        match self.open_checked_detailed(lane, packet, decrypt_inline, generation) {
+            Ok(verified) => Ok(verified),
+            Err(reject) => {
+                self.fail();
+                Err(reject)
+            }
+        }
     }
 
     /// The datagram-mesh ingress: identical Stage-1/Stage-2 verification to
@@ -1145,50 +1199,133 @@ impl Session {
         now: u64,
         decrypt_inline: bool,
     ) -> core::result::Result<Verified<'a>, Closed> {
-        if !self.authenticated || self.send.is_closed() {
-            return Err(Closed);
-        }
-        if self.send.deadline_passed(now) {
-            return Err(Closed);
-        }
-        self.open_checked(lane, packet, decrypt_inline)
+        self.open_lane_lossy_detailed(lane, packet, now, decrypt_inline)
+            .map_err(|_| Closed)
     }
 
-    fn open_checked<'a>(
-        &mut self, lane: MeshLane, packet: Unverified<'a>, decrypt_inline: bool,
-    ) -> core::result::Result<Verified<'a>, Closed> {
+    /// The datagram-mesh ingress with a detailed rejection outcome.
+    ///
+    /// Identical non-teardown semantics to [`Self::open_lane_lossy`]: a
+    /// rejected datagram leaves the session and its keys intact.
+    pub fn open_lane_lossy_detailed<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: Unverified<'a>,
+        now: u64,
+        decrypt_inline: bool,
+    ) -> core::result::Result<Verified<'a>, IngressReject> {
+        let generation = self.recv_generation();
+        if !self.authenticated || self.send.is_closed() {
+            return Err(self.precheck_reject(lane, packet, generation));
+        }
+        if self.send.deadline_passed(now) {
+            return Err(self.precheck_reject(lane, packet, generation));
+        }
+        self.open_checked_detailed(lane, packet, decrypt_inline, generation)
+    }
+
+    fn precheck_reject(
+        &self,
+        lane: MeshLane,
+        packet: Unverified<'_>,
+        generation: u32,
+    ) -> IngressReject {
         let buf = packet.take();
-        let (header, ct_start, body_end, layout) = self.stage1_header_inner(lane, buf, buf.len(), false)?;
+        let sequence = ingress::attempted_sequence(buf, self.config.msize);
+        ingress_reject(IngressStage::Header, generation, lane, sequence)
+    }
+
+    fn open_checked_detailed<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: Unverified<'a>,
+        decrypt_inline: bool,
+        generation: u32,
+    ) -> core::result::Result<Verified<'a>, IngressReject> {
+        let buf = packet.take();
+        let (header, ct_start, body_end, layout) =
+            self.stage1_header_detailed(lane, buf, buf.len(), generation)?;
         let mut expanded = None;
         let flags = header.flags;
         let seq = header.seq;
         if wire::FrameFlags::has_payload(flags) {
-            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(&buf[body_end..body_end + PAYLOAD_MAC_LEN])
-            else {
-                return Err(Closed);
+            let Some(tag_bytes) = buf.get(body_end..body_end + PAYLOAD_MAC_LEN) else {
+                return Err(ingress_reject(
+                    IngressStage::FrameSize,
+                    generation,
+                    lane,
+                    Some(seq),
+                ));
             };
-            if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
-                return Err(Closed);
+            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(tag_bytes) else {
+                return Err(ingress_reject(
+                    IngressStage::FrameSize,
+                    generation,
+                    lane,
+                    Some(seq),
+                ));
+            };
+            if self.recv_keys[lane as usize]
+                .verify_payload_mac(&buf[..body_end], &tag)
+                .is_err()
+            {
+                return Err(IngressReject::new(IngressStage::PayloadMac, generation, lane)
+                    .with_sequence(seq)
+                    .payload_mac());
             }
             let keys = &self.recv_keys[lane as usize];
             let body = &mut buf[ct_start..body_end];
             if let Some(layout) = layout {
                 if !decrypt_inline {
-                    return Err(Closed);
+                    return Err(ingress_reject(
+                        IngressStage::Decrypt,
+                        generation,
+                        lane,
+                        Some(seq),
+                    ));
                 }
-                expanded = Some(sparse::open(keys, &header, layout, body).map_err(|_| Closed)?);
-            } else if decrypt_inline {
-                crypt_body(keys, seq, header.typ, body).map_err(|_| Closed)?;
+                match sparse::open(keys, &header, layout, body) {
+                    Ok(bytes) => expanded = Some(bytes),
+                    Err(_) => {
+                        return Err(ingress_reject(
+                            IngressStage::Decrypt,
+                            generation,
+                            lane,
+                            Some(seq),
+                        ));
+                    }
+                }
+            } else if decrypt_inline && crypt_body(keys, seq, header.typ, body).is_err() {
+                return Err(ingress_reject(
+                    IngressStage::Decrypt,
+                    generation,
+                    lane,
+                    Some(seq),
+                ));
             }
         }
         let deferred = lane == MeshLane::BulkPage && !decrypt_inline;
-        let verified = Verified::new_verified(header, buf, deferred, expanded).map_err(|_| Closed)?;
-        if matches!(header.typ, wire::TSTREAM | wire::RSTREAM) && header.ext_mask & super::EXT_CAP_TOKEN != 0 {
+        let verified = match Verified::new_verified(header, buf, deferred, expanded) {
+            Ok(verified) => verified,
+            Err(_) => {
+                return Err(ingress_reject(
+                    IngressStage::Body,
+                    generation,
+                    lane,
+                    Some(seq),
+                ));
+            }
+        };
+        if matches!(header.typ, wire::TSTREAM | wire::RSTREAM)
+            && header.ext_mask & super::EXT_CAP_TOKEN != 0
+        {
             self.disable_lz4_bulk();
         }
         self.recv_window[lane as usize].commit(seq);
         Ok(verified)
     }
+
+
 
     /// Bound the prefix, check header rules and probe replay state, then
     /// verify the Header MAC before parsing TLVs or allocating payload space.
@@ -1292,79 +1429,111 @@ impl Session {
         size: usize,
         fatal: bool,
     ) -> core::result::Result<(Header, usize, usize, Option<Layout>), Closed> {
-        if buf.len() < MIN_PACKET_LEN || buf.len() > size {
-            if fatal {
-                self.fail();
+        let generation = self.recv_generation();
+        match self.stage1_header_detailed(lane, buf, size, generation) {
+            Ok(staged) => Ok(staged),
+            Err(_) => {
+                if fatal {
+                    self.fail();
+                }
+                Err(Closed)
             }
-            return Err(Closed);
+        }
+    }
+
+    fn stage1_header_detailed(
+        &self,
+        lane: MeshLane,
+        buf: &[u8],
+        size: usize,
+        generation: u32,
+    ) -> core::result::Result<(Header, usize, usize, Option<Layout>), IngressReject> {
+        let early_sequence = |stage| {
+            let sequence = ingress::attempted_sequence(buf, self.config.msize);
+            ingress_reject(stage, generation, lane, sequence)
+        };
+        if buf.len() < MIN_PACKET_LEN || buf.len() > size {
+            return Err(early_sequence(IngressStage::FrameSize));
         }
         let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(early_sequence(IngressStage::Header));
         };
         let header = Header::decode(header_bytes);
+        let seq = Some(header.seq);
         let ext_len = header.ext_len as usize;
         let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(ingress_reject(IngressStage::Header, generation, lane, seq));
         };
         let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(ingress_reject(IngressStage::Header, generation, lane, seq));
         };
-        if buf.len() < ct_start || header.size as usize != size {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+        if buf.len() < ct_start {
+            return Err(ingress_reject(IngressStage::Header, generation, lane, seq));
         }
+        if header.size as usize != size {
+            return Err(ingress_reject(IngressStage::FrameSize, generation, lane, seq));
+        }
+        let unknown_mandatory = header.ext_mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0;
         if check_header(&header, size).is_err() {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            let stage = if unknown_mandatory {
+                IngressStage::Extensions
+            } else {
+                IngressStage::Header
+            };
+            return Err(ingress_reject(stage, generation, lane, seq));
         }
-        if self.recv_window[lane as usize]
-            .check(header.seq, self.semantics[lane as usize])
-            .is_err()
-        {
-            if fatal {
-                self.fail();
+        let mode = self.semantics[lane as usize];
+        let window = &self.recv_window[lane as usize];
+        if let Err(error) = window.check(header.seq, mode) {
+            let mut reject = ingress_reject(IngressStage::Replay, generation, lane, seq);
+            let duplicate = match error {
+                lane::ReplayError::ReplayOrOutOfOrder(_) => {
+                    window.is_duplicate(header.seq, mode)
+                }
+                lane::ReplayError::SequenceExhausted => false,
+            };
+            if duplicate {
+                reject = reject.duplicate();
             }
-            return Err(Closed);
+            return Err(reject);
         }
         let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&buf[hdr_end..ct_start]) else {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(ingress_reject(
+                IngressStage::HeaderMac,
+                generation,
+                lane,
+                seq,
+            ));
         };
         if self.recv_keys[lane as usize]
             .verify_header_mac(&buf[..hdr_end], &header_mac)
             .is_err()
         {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(ingress_reject(
+                IngressStage::HeaderMac,
+                generation,
+                lane,
+                seq,
+            ));
         }
         let Some(tlv_area) = buf.get(HEADER_LEN..hdr_end) else {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(ingress_reject(
+                IngressStage::Extensions,
+                generation,
+                lane,
+                seq,
+            ));
         };
-        let Ok(extensions) = tlv::parse(header.ext_mask, tlv_area) else {
-            if fatal {
-                self.fail();
+        let extensions = match tlv::parse(header.ext_mask, tlv_area) {
+            Ok(extensions) => extensions,
+            Err(_) => {
+                return Err(ingress_reject(
+                    IngressStage::Extensions,
+                    generation,
+                    lane,
+                    seq,
+                ));
             }
-            return Err(Closed);
         };
         let has_payload = wire::FrameFlags::has_payload(header.flags);
         let Some(body_end) = (if has_payload {
@@ -1372,16 +1541,17 @@ impl Session {
         } else {
             Some(ct_start)
         }) else {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+            return Err(ingress_reject(IngressStage::Header, generation, lane, seq));
         };
-        if body_end < ct_start || !self.layout_matches(lane, &header, body_end - ct_start, &extensions) {
-            if fatal {
-                self.fail();
-            }
-            return Err(Closed);
+        if body_end < ct_start
+            || !self.layout_matches(lane, &header, body_end - ct_start, &extensions)
+        {
+            return Err(ingress_reject(
+                IngressStage::Layout,
+                generation,
+                lane,
+                seq,
+            ));
         }
         Ok((header, ct_start, body_end, extensions.bulk_layout))
     }
@@ -1517,14 +1687,36 @@ impl Session {
         now: u64,
         lane: MeshLane,
     ) -> core::result::Result<Verified<'a>, Closed> {
+        self.receive_lane_detailed(packet, now, lane)
+            .map_err(|_| Closed)
+    }
+
+    /// Open one sized raw packet on `lane` with a detailed rejection outcome.
+    ///
+    /// Identical fail-closed semantics to [`Self::receive_lane`]: a framing
+    /// error or any later rejection zeroizes and closes the session.
+    pub fn receive_lane_detailed<'a>(
+        &mut self,
+        packet: &'a mut [u8],
+        now: u64,
+        lane: MeshLane,
+    ) -> core::result::Result<Verified<'a>, IngressReject> {
+        let generation = self.recv_generation();
+        let sequence = ingress::attempted_sequence(packet, self.config.msize);
         if !self.authenticated {
-            return Err(Closed);
+            return Err(ingress_reject(IngressStage::Header, generation, lane, sequence));
         }
         match Unverified::new(packet, self.config.msize) {
-            Ok(unverified) => self.open_lane(lane, unverified, now, true),
+            Ok(unverified) => self.open_lane_detailed(lane, unverified, now, true),
             Err(_) => {
+                let reject = ingress_reject(
+                    IngressStage::FrameSize,
+                    generation,
+                    lane,
+                    sequence,
+                );
                 self.fail();
-                Err(Closed)
+                Err(reject)
             }
         }
     }
@@ -1876,7 +2068,7 @@ impl Session {
             return Err(Closed);
         }
         let (typ, tag) = self.control_type_tag();
-        let deadline = now.saturating_add(self.config.rekey_ack_timeout_ms);
+        let deadline = crate::clock::deadline_after(now, self.config.rekey_ack_timeout_ms);
         let packet = self.send.marker_and_switch(typ, tag, &body, new_keys, deadline)?;
         packets.push(packet);
         self.rekey.own_marker_sent = true;
@@ -2276,6 +2468,19 @@ impl Session {
             return Err(Closed);
         }
         Ok(())
+    }
+}
+
+fn ingress_reject(
+    stage: IngressStage,
+    generation: u32,
+    lane: MeshLane,
+    sequence: Option<u64>,
+) -> IngressReject {
+    let reject = IngressReject::new(stage, generation, lane);
+    match sequence {
+        Some(sequence) => reject.with_sequence(sequence),
+        None => reject,
     }
 }
 

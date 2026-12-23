@@ -15,11 +15,21 @@ use alloc::vec::Vec;
 
 use crypto::lane::MeshLane;
 
+use crate::chan::ingress::{IngressReject, IngressStage};
 use crate::chan::transport::Session;
 use crate::chan::tlv::Exts;
 use crate::chan::MESH_ROUTE_HDR_LEN;
 use crate::chan::wire::{MeshRouteHeader, Unverified};
 use crate::Result;
+
+/// Why a mesh datagram was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshRouteError {
+    /// The outer route shim or datagram framing was invalid.
+    Route(&'static str),
+    /// The sealed inner packet failed transport ingress at a detailed stage.
+    Ingress(IngressReject),
+}
 
 /// One peer's UDP endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +55,7 @@ pub struct MeshPeer {
     path_epoch: u16,
     session: Session,
     msize: u32,
+    last_reject: Option<IngressReject>,
 }
 
 impl MeshPeer {
@@ -56,7 +67,15 @@ impl MeshPeer {
         session: Session,
     ) -> MeshPeer {
         let msize = session.msize();
-        MeshPeer { local_node, peer_node, endpoint, path_epoch: 1, session, msize }
+        MeshPeer {
+            local_node,
+            peer_node,
+            endpoint,
+            path_epoch: 1,
+            session,
+            msize,
+            last_reject: None,
+        }
     }
 
     /// The current endpoint.
@@ -69,31 +88,76 @@ impl MeshPeer {
         self.path_epoch
     }
 
+    /// Whether the peer's session has closed.
+    pub fn is_closed(&self) -> bool {
+        self.session.is_closed()
+    }
+
+    /// The most recent inner-packet ingress rejection observed by this peer.
+    pub fn last_reject(&self) -> Option<IngressReject> {
+        self.last_reject
+    }
+
     /// Open one inbound datagram: parse/validate the route shim, then run
     /// the session's Stage-1 Header MAC and Stage-2 Payload MAC.  On a
     /// successful authenticated source change, adopt the endpoint and bump
     /// `path_epoch`.
     pub fn receive(&mut self, src: Endpoint, datagram: &mut [u8], now: u64) -> Result<Vec<u8>> {
+        self.receive_detailed(src, datagram, now).map_err(|error| match error {
+            MeshRouteError::Route(message) => message,
+            MeshRouteError::Ingress(_) => "mesh_route: sealed payload failed authentication",
+        })
+    }
+
+    /// [`Self::receive`] with the structured ingress rejection preserved.
+    ///
+    /// A failed authentication never moves the endpoint or bumps `path_epoch`,
+    /// and the rejected inner packet is reported through the session's lossy
+    /// detailed ingress without tearing the session down.
+    pub fn receive_detailed(
+        &mut self,
+        src: Endpoint,
+        datagram: &mut [u8],
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MeshRouteError> {
         if datagram.len() < MESH_ROUTE_HDR_LEN {
-            return Err("mesh_route: truncated datagram");
+            return Err(MeshRouteError::Route("mesh_route: truncated datagram"));
         }
-        let route = MeshRouteHeader::from_bytes(datagram)?;
+        let route = MeshRouteHeader::from_bytes(datagram).map_err(MeshRouteError::Route)?;
         if route.dst_node != self.local_node {
-            return Err("mesh_route: not this node's datagram");
+            return Err(MeshRouteError::Route("mesh_route: not this node's datagram"));
         }
         if route.src_node != self.peer_node {
-            return Err("mesh_route: not this peer's datagram");
+            return Err(MeshRouteError::Route("mesh_route: not this peer's datagram"));
         }
         let payload_len = u32::from_le_bytes(route.payload_len_le) as usize;
         if MESH_ROUTE_HDR_LEN.checked_add(payload_len) != Some(datagram.len()) {
-            return Err("mesh_route: route length disagrees with the datagram");
+            return Err(MeshRouteError::Route(
+                "mesh_route: route length disagrees with the datagram",
+            ));
         }
-        let lane = MeshLane::from_u8(route.lane).ok_or("mesh_route: bad lane")?;
-        let packet = Unverified::new(&mut datagram[MESH_ROUTE_HDR_LEN..], self.msize)?;
-        let verified = self
+        let lane = MeshLane::from_u8(route.lane)
+            .ok_or(MeshRouteError::Route("mesh_route: bad lane"))?;
+        let inner = &mut datagram[MESH_ROUTE_HDR_LEN..];
+        let sequence = crate::chan::ingress::attempted_sequence(inner, self.msize);
+        let packet = match Unverified::new(inner, self.msize) {
+            Ok(packet) => packet,
+            Err(_) => {
+                let reject = ingress_reject(lane, sequence, self.session.recv_generation());
+                self.last_reject = Some(reject);
+                return Err(MeshRouteError::Ingress(reject));
+            }
+        };
+        let verified = match self
             .session
-            .open_lane_lossy(lane, packet, now, true)
-            .map_err(|_| "mesh_route: sealed payload failed authentication")?;
+            .open_lane_lossy_detailed(lane, packet, now, true)
+        {
+            Ok(verified) => verified,
+            Err(reject) => {
+                self.last_reject = Some(reject);
+                return Err(MeshRouteError::Ingress(reject));
+            }
+        };
         let body = verified.body().to_vec();
         if src != self.endpoint {
             self.endpoint = src;
@@ -131,6 +195,14 @@ impl MeshPeer {
         out.extend_from_slice(&route.to_bytes());
         out.extend_from_slice(&sealed);
         Ok(out)
+    }
+}
+
+fn ingress_reject(lane: MeshLane, sequence: Option<u64>, generation: u32) -> IngressReject {
+    let reject = IngressReject::new(IngressStage::FrameSize, generation, lane);
+    match sequence {
+        Some(sequence) => reject.with_sequence(sequence),
+        None => reject,
     }
 }
 
@@ -209,6 +281,39 @@ mod tests {
         assert!(server.receive(endpoint(5, 9999), &mut payload_forged, 0).is_err());
         assert_eq!(server.endpoint(), endpoint(3, 9999), "a failed payload MAC never moves the peer");
         assert_eq!(server.path_epoch(), 3);
+    }
 
+    #[test]
+    fn receive_detailed_replay_drops_without_moving_the_endpoint() {
+        let (client_session, server_session) = pair();
+        let client_node = [0x11; 16];
+        let server_node = [0x22; 16];
+        let mut client = MeshPeer::new(client_node, server_node, endpoint(1, 9999), client_session);
+        let mut server = MeshPeer::new(server_node, client_node, endpoint(2, 564), server_session);
+
+        let sealed = client
+            .seal(MeshLane::Control, wire::TVERSION, 1, [0; 8], &Exts::default(), b"one", 0)
+            .expect("seal");
+        let mut first = sealed.clone();
+        assert_eq!(server.receive(endpoint(1, 9999), &mut first, 0).expect("open"), b"one");
+        let endpoint_before = server.endpoint();
+        let epoch_before = server.path_epoch();
+
+        let mut replay = sealed;
+        let error = server
+            .receive_detailed(endpoint(5, 9999), &mut replay, 0)
+            .expect_err("a replayed datagram is dropped");
+        let reject = match error {
+            MeshRouteError::Ingress(reject) => reject,
+            other => panic!("expected an ingress rejection, got {other:?}"),
+        };
+        assert_eq!(reject.stage, IngressStage::Replay);
+        assert_eq!(reject.sequence, Some(0));
+        assert!(reject.duplicate);
+        assert!(!reject.payload_mac_failed);
+        assert_eq!(server.endpoint(), endpoint_before, "a replay never moves the peer");
+        assert_eq!(server.path_epoch(), epoch_before);
+        assert_eq!(server.last_reject(), Some(reject));
+        assert!(!server.is_closed(), "a replayed datagram does not tear the session down");
     }
 }
