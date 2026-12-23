@@ -85,6 +85,14 @@ carries the full procedure/evidence columns.
   Evidence: shared catalog/reverse index/provenance/cascade warnings, masked
   secrets, real glyph sprites, desktop review/reset, nine steps, mouse/keyboard,
   pure mock-rio layout normalized geometry/multi-resolution/schema validation.
+- **Image build evidence** — `nix build --cores 6 --no-link --print-out-paths
+  .#packages.aarch64-darwin.rpi4b-installer-full` succeeded:
+  `/nix/store/cgd69w9cg9mvvphysiq8j3srpms3479a-r9-image-arm64-desktop-base-0`
+  (1 GiB `root.img`; `meta.json`: `installerMode=full`,
+  `installerGeneration=gen-0000`, `bootstrap=true`). Inspecting the staged
+  root confirmed `gen-0000/sw/arm64/bin/{inst,factotum,meshsetup,r9-rebuild,nettools,ipconfig,ip/ipconfig}`,
+  `installer.manifest` `pkg_pubkey=...`, `pkgs.idx` + 44 `pkgs-store` blobs,
+  and no `current`, `install-complete`, or `gen-0001`.
 - **Composed QEMU partial evidence** — `R9_ACCEL=tcg nix run .#boot-r9-installer`
   stage 1 passed in 98 s: the paqfs install medium booted, `r9-install-root`
   ran `inst --non-interactive --yes` against a blank virtio-blk Fossil disk,
