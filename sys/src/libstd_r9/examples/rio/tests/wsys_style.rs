@@ -3,12 +3,12 @@
 
 use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ScrollStep};
 use r9_draw::color::Color;
-use r9_draw::geom::Rectangle;
+use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::parse_mouse_packet;
 use rio::WsysFs;
 use rio::geometry::WindowGeometry;
 use rio::gpui_compositor::GpuiCompositor;
-use rio::theme::{Theme, to_draw_color};
+use rio::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use rio::window::{MIN_WIN_H, MIN_WIN_W, TITLEBAR_PX, WinId, WindowManager};
 use rio::wsys::{CaptureTransport, Compositor};
 
@@ -271,4 +271,34 @@ fn a_styled_wsys_filesystem_starts_with_the_resolved_geometry() {
     let w = fs.wm.window(1).unwrap();
     assert_eq!(w.content_rect().min.x, w.rect.min.x + 9);
     assert_eq!(queued(&fs.wm, 1), 0);
+}
+
+
+#[test]
+fn rounded_theme_clips_corners_and_emits_bevel_colours() {
+    let mut wm = manager();
+    let mut style = resolved(Preset::Dark, 4);
+    style.window_corner_radius = 12;
+    style.window_bevel = true;
+    wm.apply_style(&style);
+    let t = Theme::from_resolved(&style);
+    let drawn = fills(&compose(Some(t), &mut wm));
+    let desktop = to_draw_color(t.desktop);
+    let focused = wm.focused().unwrap();
+    let rect = wm.window(focused).unwrap().rect;
+    // The transparent rounded corner is not covered by any non-desktop fill.
+    for (x, y) in [(rect.min.x, rect.min.y), (rect.max.x - 1, rect.min.y)] {
+        assert!(
+            !drawn.iter().any(|(r, c)| *c != desktop && r.contains(Point::new(x, y))),
+            "corner {x},{y} must stay transparent"
+        );
+    }
+    let base = t.border(true);
+    assert!(drawn.iter().any(|(_, c)| *c == to_draw_color(bevel_highlight(base))));
+    assert!(drawn.iter().any(|(_, c)| *c == to_draw_color(bevel_shadow(base))));
+    // The body is still painted inside the rounded inner shape.
+    let g = WindowGeometry::new(rect, 4, true).with_radius(12);
+    let body = g.content();
+    let (cx, cy) = (body.min.x + body.dx() / 2, body.min.y + body.dy() / 2);
+    assert!(drawn.iter().any(|(r, c)| *c == to_draw_color(t.window_background(true)) && r.contains(Point::new(cx, cy))));
 }

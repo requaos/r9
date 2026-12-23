@@ -42,9 +42,12 @@ use crate::config::{
 };
 use crate::console_layout::{ConsoleLayout, VisualRow, WrappedText};
 use crate::effects::{
-    Backdrop, BodyLayer, BodySource, Canvas, Compositor, Layer, px, scale_alpha, window_extent,
+    Backdrop, Bevel, BodyLayer, BodySource, Canvas, Compositor, Layer, px, scale_alpha,
+    window_extent_rounded,
 };
-use crate::geometry::{WindowGeometry, WindowHit};
+use crate::geometry::{
+    MENU_BORDER, MENU_WIDTH, MenuLayout, WindowGeometry, WindowHit, rounded_cover_rects,
+};
 use crate::plumb::PlumbPort;
 use crate::pointer::{CancelReason, LogicalSample, PhysicalSample, PointerMapper, Wheel};
 use crate::scroll::{
@@ -53,13 +56,12 @@ use crate::scroll::{
 };
 use crate::shell_edit::{EDIT_MENU, EditItem, ShellAction, ShellEditor, ShellText};
 use crate::shellfont::{CellMetrics, FontDiagnostic, ShellFont};
-use crate::theme::{CLASSIC_BORDER_WIDTH, Theme};
+use crate::theme::{CLASSIC_BORDER_WIDTH, Theme, bevel_highlight, bevel_shadow};
 use crate::wallpaper::{self, AssetSource, FsAssets, PreparedWallpaper, WallpaperCache};
 use crate::windev::{WinCursor, WinDevNotice, WinDevRegistry, WinDevShared, serve_windows};
 use crate::window::{MIN_WIN_H, MIN_WIN_W, WinId, WindowManager};
 
 const SMALL_CHAR_W: i32 = 6;
-const MENU_W: i32 = 124;
 const MENU_ITEM_H: i32 = 22;
 const CURSOR_W: i32 = 12;
 const CURSOR_H: i32 = 16;
@@ -942,6 +944,7 @@ impl DesktopStyle {
     /// Native windows have no titlebar.
     pub fn geometry(&self, outer: Rectangle) -> WindowGeometry {
         WindowGeometry::new(outer, self.theme.border_width, false)
+            .with_radius(self.theme.window_corner_radius)
     }
 
     pub fn console(&self, outer: Rectangle) -> ConsoleLayout {
@@ -1146,21 +1149,30 @@ pub struct ContextMenu {
     pub button: i32,
     /// The console an editing menu acts on.
     pub target: Option<WinId>,
+    pub item_gap: u32,
+    pub item_inset: u32,
+    pub corner_radius: u32,
+    pub item_corner_radius: u32,
 }
 
 impl ContextMenu {
+    pub fn layout(&self) -> MenuLayout {
+        MenuLayout::new(
+            self.origin,
+            self.items.len(),
+            self.item_gap,
+            self.item_inset,
+            self.corner_radius,
+            self.item_corner_radius,
+        )
+    }
+
     pub fn rect(&self) -> Rectangle {
-        let h = (self.items.len() as i32 * MENU_ITEM_H + 4).max(MENU_ITEM_H + 4);
-        Rectangle::from_coords(self.origin.x, self.origin.y, self.origin.x + MENU_W, self.origin.y + h)
+        self.layout().outer()
     }
 
     fn hit_index(&self, pt: Point) -> Option<usize> {
-        let r = self.rect();
-        if !r.contains(pt) {
-            return None;
-        }
-        let row = (pt.y - (r.min.y + 2)) / MENU_ITEM_H;
-        if row >= 0 && (row as usize) < self.items.len() { Some(row as usize) } else { None }
+        self.layout().hit(pt)
     }
 }
 
@@ -1297,7 +1309,10 @@ impl WindowedDesktop {
     /// One window's geometry under its own border width (no titlebar natively).
     pub fn geometry(&self, id: WinId) -> Option<WindowGeometry> {
         let win = self.wm.window(id)?;
-        Some(WindowGeometry::new(win.rect, win.border_width(), false))
+        Some(
+            WindowGeometry::new(win.rect, win.border_width(), false)
+                .with_radius(win.corner_radius()),
+        )
     }
 
     /// Clamp every console's scrollback after a reflow.
@@ -1794,6 +1809,7 @@ impl WindowedDesktop {
         if down != 0
             && let Some(id) = self.wm.hit_test(pt)
             && let Some(g) = self.geometry(id)
+            && g.hit(pt) != WindowHit::Outside
         {
             let rect = g.outer();
             let hit = g.hit(pt);
@@ -1945,10 +1961,29 @@ impl WindowedDesktop {
 
     fn place_menu(&mut self, pt: Point, items: Vec<MenuItem>, button: i32, target: Option<WinId>) {
         let screen = self.wm.screen();
-        let h = items.len() as i32 * MENU_ITEM_H + 4;
-        let x = pt.x.clamp(screen.min.x, (screen.max.x - MENU_W).max(screen.min.x));
+        let theme = &self.style.theme;
+        let layout = MenuLayout::new(
+            pt,
+            items.len(),
+            theme.menu_item_gap,
+            theme.menu_item_inset,
+            theme.menu_corner_radius,
+            theme.menu_item_corner_radius,
+        );
+        let h = layout.height();
+        let x = pt.x.clamp(screen.min.x, (screen.max.x - MENU_WIDTH).max(screen.min.x));
         let y = pt.y.clamp(screen.min.y, (screen.max.y - h).max(screen.min.y));
-        self.menu = Some(ContextMenu { origin: Point::new(x, y), items, hovered: None, button, target });
+        self.menu = Some(ContextMenu {
+            origin: Point::new(x, y),
+            items,
+            hovered: None,
+            button,
+            target,
+            item_gap: theme.menu_item_gap,
+            item_inset: theme.menu_item_inset,
+            corner_radius: theme.menu_corner_radius,
+            item_corner_radius: theme.menu_item_corner_radius,
+        });
     }
 
     fn open_menu_at(&mut self, pt: Point) {
@@ -2056,9 +2091,18 @@ fn frame_strips(r: Rectangle, t: i32) -> Vec<Rectangle> {
 
 /// Each GUI window's publication rect minus every window (with its shadow), sweep and menu above it.
 pub fn gui_pieces(desk: &WindowedDesktop) -> Vec<(WinId, Rectangle)> {
+    let shadow = desk.style.resolved.shadow.as_ref();
     let mut covers: Vec<Rectangle> = Vec::new();
     if let Some(menu) = &desk.menu {
-        covers.push(window_extent(menu.rect(), desk.style.resolved.shadow.as_ref()));
+        if shadow.is_some() {
+            covers.push(window_extent_rounded(
+                menu.rect(),
+                shadow,
+                desk.style.theme.menu_corner_radius,
+            ));
+        } else {
+            covers.extend(rounded_cover_rects(menu.rect(), menu.layout().outer_radius()));
+        }
     }
     if let Some(sweep) = desk.sweep_frame() {
         covers.extend(frame_strips(sweep, 2));
@@ -2075,7 +2119,16 @@ pub fn gui_pieces(desk: &WindowedDesktop) -> Vec<(WinId, Rectangle)> {
             }
             out.extend(pieces.into_iter().rev().map(|p| (id, p)));
         }
-        covers.push(window_extent(win.rect, desk.style.resolved.shadow.as_ref()));
+        if shadow.is_some() {
+            covers.push(window_extent_rounded(
+                win.rect,
+                shadow,
+                desk.style.theme.window_corner_radius,
+            ));
+        } else {
+            let radius = desk.geometry(id).map_or(0, |g| g.outer_radius());
+            covers.extend(rounded_cover_rects(win.rect, radius));
+        }
     }
     out.reverse();
     out
@@ -2265,7 +2318,7 @@ fn body_painter<'a>(
         }
         let Some(term) = term.filter(|t| !t.gui_active) else { return };
         let sb = g.scroll();
-        cv.fill(sb, px(theme.scroll_bg));
+        cv.fill_rounded(sb, theme.scrollbar_track_corner_radius as i32, px(theme.scroll_bg));
         if let Some(rule) = g.scroll_rule() {
             cv.fill(rule, px(theme.scroll_rule));
         }
@@ -2273,7 +2326,11 @@ fn body_painter<'a>(
         let text = term.wrapped(&layout);
         let back = layout.clamp_scroll(text.len(), term.scrollback);
         if let Some(thumb) = layout.thumb(sb, text.len(), back) {
-            cv.fill(thumb, px(theme.scroll_thumb));
+            cv.fill_rounded(
+                thumb,
+                theme.scrollbar_thumb_corner_radius as i32,
+                px(theme.scroll_thumb),
+            );
         }
         let selection = term.shell.selection(term).filter(|s| !s.is_empty());
         let base_fg = px(theme.window_fg);
@@ -2368,20 +2425,35 @@ fn body_painter<'a>(
 
 fn menu_painter<'a>(theme: &'a Theme, menu: &'a ContextMenu) -> Painter<'a> {
     Box::new(move |cv| {
-        let mr = menu.rect();
-        cv.fill(mr, px(theme.menu_bg));
-        cv.frame(mr, 2, px(theme.menu_border));
-        let max_chars = ((mr.dx() - 16) / SMALL_CHAR_W).max(1) as usize;
+        let layout = menu.layout();
+        let mr = layout.outer();
+        let outer_radius = layout.outer_radius();
+        let inner = mr.inset(MENU_BORDER);
+        let inner_radius = (outer_radius - MENU_BORDER).max(0);
+        cv.set_clip_shape(mr, outer_radius);
+        cv.fill_rounded(mr, outer_radius, px(theme.menu_border));
+        cv.fill_rounded(inner, inner_radius, px(theme.menu_bg));
         for (idx, item) in menu.items.iter().enumerate() {
-            let iy = mr.min.y + 2 + idx as i32 * MENU_ITEM_H;
+            let ir = layout.item_rect(idx);
+            let radius = layout.item_radius(idx);
             let hovered = menu.hovered == Some(idx);
-            if hovered {
-                let row = Rectangle::from_coords(mr.min.x + 2, iy, mr.max.x - 2, iy + MENU_ITEM_H);
-                cv.fill(row, px(theme.menu_hover));
+            let face = if hovered { theme.menu_hover } else { theme.menu_item_bg };
+            if theme.menu_item_bevel {
+                cv.fill_beveled_rounded(
+                    ir,
+                    radius,
+                    theme.menu_item_bevel_thickness as i32,
+                    px(face),
+                    px(bevel_highlight(face)),
+                    px(bevel_shadow(face)),
+                );
+            } else if hovered || face != theme.menu_bg {
+                cv.fill_rounded(ir, radius, px(face));
             }
             let fg = if hovered { theme.menu_hover_text } else { theme.menu_text };
+            let (at, max_chars) = layout.text(idx, SMALL_CHAR_W);
             let label: String = item.label.chars().take(max_chars).collect();
-            cv.text(mr.min.x + 8, iy + 7, &label, 1, px(fg));
+            cv.text(at.x, at.y, &label, 1, px(fg));
         }
     })
 }
@@ -2625,13 +2697,39 @@ impl<S: AssetSource> SceneRenderer<S> {
         }
         for (g, focused, paint) in &mut bodies {
             if let Some(spec) = style.resolved.shadow.clone() {
-                compositor.paint_layer(frame, clip, Layer::Shadow { window: g.outer(), spec });
+                compositor.paint_layer(
+                    frame,
+                    clip,
+                    Layer::Shadow {
+                        window: g.outer(),
+                        spec,
+                        corner_radius: style.theme.window_corner_radius,
+                    },
+                );
             }
-            let color = px(theme.border(*focused));
-            compositor.paint_layer(frame, clip, Layer::Border { outer: g.outer(), inner: g.inner(), color });
+            let base = theme.border(*focused);
+            let color = px(base);
+            let bevel = style.theme.window_bevel.then(|| Bevel {
+                highlight: px(bevel_highlight(base)),
+                shadow: px(bevel_shadow(base)),
+                thickness: 1,
+            });
+            compositor.paint_layer(
+                frame,
+                clip,
+                Layer::Border {
+                    outer: g.outer(),
+                    inner: g.inner(),
+                    color,
+                    outer_radius: g.outer_radius(),
+                    inner_radius: g.inner_radius(),
+                    bevel,
+                },
+            );
             let body = BodyLayer {
                 rect: g.inner(),
                 opacity: style.opacity(*focused),
+                corner_radius: g.inner_radius(),
                 source: BodySource::Paint(paint.as_mut()),
             };
             compositor.paint_layer(frame, clip, Layer::Body(body));
@@ -2648,7 +2746,11 @@ impl<S: AssetSource> SceneRenderer<S> {
                 compositor.paint_layer(
                     frame,
                     clip,
-                    Layer::Shadow { window: mr, spec: spec.clone() },
+                    Layer::Shadow {
+                        window: mr,
+                        spec: spec.clone(),
+                        corner_radius: style.theme.menu_corner_radius,
+                    },
                 );
             }
             let mut paint = menu_painter(theme, menu);
@@ -2687,6 +2789,18 @@ pub trait Surface {
     fn has_gui(&self, win: WinId) -> bool;
     fn upload(&mut self, src: &Image, rect: Rectangle, blend: bool) -> io::Result<()>;
     fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()>;
+    /// Draw a GUI image clipped to `shape` (a rounded inner window shape).
+    fn gui_clipped(
+        &mut self,
+        win: WinId,
+        rect: Rectangle,
+        opacity: u8,
+        shape: Rectangle,
+        radius: i32,
+    ) -> io::Result<()> {
+        let _ = (shape, radius);
+        self.gui(win, rect, opacity)
+    }
     fn show(&mut self, rect: Rectangle) -> io::Result<()>;
     fn pointer(&mut self, at: Point, image: &Image) -> io::Result<()>;
     fn flush(&mut self) -> io::Result<()>;
@@ -2760,11 +2874,25 @@ impl Surface for SoftSurface {
     }
 
     fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()> {
+        self.gui_clipped(win, rect, opacity, Rectangle::default(), 0)
+    }
+
+    fn gui_clipped(
+        &mut self,
+        win: WinId,
+        rect: Rectangle,
+        opacity: u8,
+        shape: Rectangle,
+        radius: i32,
+    ) -> io::Result<()> {
         self.log.push(SurfaceOp::Gui { win, rect, opacity });
         let Some((at, img)) = self.gui.get(&win) else { return Ok(()) };
         let Some(r) = rect.intersect(*at) else { return Ok(()) };
         let iw = img.width as usize;
         over_rect(&mut self.retained, r, |x, y| {
+            if radius > 0 && !crate::geometry::rounded_contains_pixel(shape, radius, x, y) {
+                return None;
+            }
             let (u, v) = ((x - at.min.x) as usize, (y - at.min.y) as usize);
             let mut c = *img.pixels.get(v * iw + u)?;
             c.a = scale_alpha(c.a, opacity);
@@ -2943,7 +3071,9 @@ impl SceneSnapshot {
             return None;
         }
         let shadow = new.style.resolved.shadow.as_ref();
-        let ext = |r: Rectangle| window_extent(r, shadow);
+        let win_radius = new.style.theme.window_corner_radius;
+        let menu_radius = new.style.theme.menu_corner_radius;
+        let ext = |r: Rectangle| window_extent_rounded(r, shadow, win_radius);
         let mut out = Vec::new();
         for o in &self.windows {
             match new.windows.iter().find(|n| n.id == o.id) {
@@ -2973,7 +3103,7 @@ impl SceneSnapshot {
                 self.menu
                     .iter()
                     .chain(&new.menu)
-                    .map(|menu| ext(menu.rect())),
+                    .map(|menu| window_extent_rounded(menu.rect(), shadow, menu_radius)),
             );
         }
         if self.sweep != new.sweep {
@@ -3173,7 +3303,10 @@ impl Presenter {
             };
             if let Some(g) = publish.intersect(r).filter(|_| opacity > 0) {
                 self.counters.gui_draws += 1;
-                surface.gui(id, g, opacity)?;
+                let (shape, radius) = desk
+                    .geometry(id)
+                    .map_or((g, 0), |geom| (geom.inner(), geom.inner_radius()));
+                surface.gui_clipped(id, g, opacity, shape, radius)?;
             }
             let end = holes.get(k + 1).map_or(ids.len(), |&(next, _)| cut(next));
             let slice =
@@ -4326,6 +4459,31 @@ fn premultiplied_wire(image: &Image, rect: Rectangle) -> Option<(Rectangle, Vec<
     Some((r, wire))
 }
 
+fn draw_gui_spans(
+    retained: &mut r9_draw::Image,
+    r: Rectangle,
+    img: &r9_draw::Image,
+    mask: Option<&r9_draw::Image>,
+    shape: Rectangle,
+    radius: i32,
+) -> io::Result<()> {
+    if radius <= 0 {
+        return retained.draw(r, img, mask, r.min);
+    }
+    for y in r.min.y..r.max.y {
+        let Some((sx0, sx1)) = crate::geometry::rounded_row_span(shape, radius, y) else {
+            continue;
+        };
+        let x0 = r.min.x.max(sx0);
+        let x1 = r.max.x.min(sx1);
+        if x0 < x1 {
+            let span = Rectangle::from_coords(x0, y, x1, y + 1);
+            retained.draw(span, img, mask, span.min)?;
+        }
+    }
+    Ok(())
+}
+
 impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
     fn has_gui(&self, win: WinId) -> bool {
         self.gui.contains_key(&win)
@@ -4344,13 +4502,23 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
     }
 
     fn gui(&mut self, win: WinId, rect: Rectangle, opacity: u8) -> io::Result<()> {
+        self.gui_clipped(win, rect, opacity, Rectangle::default(), 0)
+    }
+
+    fn gui_clipped(
+        &mut self,
+        win: WinId,
+        rect: Rectangle,
+        opacity: u8,
+        shape: Rectangle,
+        radius: i32,
+    ) -> io::Result<()> {
         let Some(&img) = self.gui.get(&win) else { return Ok(()) };
         let Some(r) = rect.intersect(img.rect()) else { return Ok(()) };
         let DeviceSurface { retained, masks, .. } = &mut *self.dev;
         if opacity >= 100 {
-            return retained.draw(r, img, None, r.min);
+            return draw_gui_spans(retained, r, img, None, shape, radius);
         }
-        // Replicated 1×1 alpha mask: SoverD at the body opacity.
         let mask = match masks.entry(opacity) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
@@ -4359,7 +4527,7 @@ impl<T: DrawTransport + 'static> Surface for DrawTarget<'_, T> {
                 e.insert(self.display.alloc_image(unit, RGBA32, true, Color(a * 0x0101_0101))?)
             }
         };
-        retained.draw(r, img, Some(mask), r.min)
+        draw_gui_spans(retained, r, img, Some(mask), shape, radius)
     }
 
     fn show(&mut self, rect: Rectangle) -> io::Result<()> {

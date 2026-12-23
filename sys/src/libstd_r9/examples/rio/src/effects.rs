@@ -10,6 +10,8 @@ use guitools::pixel::{Image, Rgba as Px};
 use r9_desktop_config::{Rgba, ShadowSpec};
 use r9_draw::geom::{Point, Rectangle};
 
+use crate::geometry::{bevel_is_highlight, effective_radius, rounded_contains_pixel, rounded_row_span};
+
 /// Contract colour as a raster pixel.
 pub const fn px(c: Rgba) -> Px {
     Px::rgba(c.r, c.g, c.b, c.a)
@@ -82,6 +84,7 @@ pub struct Canvas<'a> {
     img: &'a mut Image,
     origin: Point,
     clip: Rectangle,
+    shape_clip: Option<(Rectangle, i32)>,
     counters: &'a mut Counters,
     glyphs: &'a mut Glyphs,
 }
@@ -95,11 +98,31 @@ impl<'a> Canvas<'a> {
         glyphs: &'a mut Glyphs,
     ) -> Self {
         let clip = clip.intersect(image_bounds(img, origin)).unwrap_or(EMPTY);
-        Self { img, origin, clip, counters, glyphs }
+        Self { img, origin, clip, shape_clip: None, counters, glyphs }
     }
 
     pub fn clip(&self) -> Rectangle {
         self.clip
+    }
+
+    /// Restrict every subsequent pixel operation to a rounded shape.
+    pub fn set_clip_shape(&mut self, rect: Rectangle, radius: i32) {
+        self.shape_clip = (radius > 0).then_some((rect, radius));
+    }
+
+    #[inline]
+    fn in_shape(&self, x: i32, y: i32) -> bool {
+        match self.shape_clip {
+            Some((rect, radius)) => rounded_contains_pixel(rect, radius, x, y),
+            None => true,
+        }
+    }
+
+    fn shape_span(&self, y: i32) -> Option<(i32, i32)> {
+        match self.shape_clip {
+            Some((rect, radius)) => rounded_row_span(rect, radius, y),
+            None => None,
+        }
     }
 
     #[inline]
@@ -121,9 +144,30 @@ impl<'a> Canvas<'a> {
 
     /// One pixel, clipped.
     pub fn put(&mut self, x: i32, y: i32, c: Px) {
-        if self.clip.contains(Point::new(x, y)) {
+        if self.clip.contains(Point::new(x, y)) && self.in_shape(x, y) {
             let i = self.index(x, y);
             self.put_px(i, c);
+        }
+    }
+
+    fn fill_span(&mut self, y: i32, x0: i32, x1: i32, c: Px) {
+        if c.a == 0 || x0 >= x1 {
+            return;
+        }
+        let x0 = x0.max(self.clip.min.x);
+        let x1 = x1.min(self.clip.max.x);
+        if x0 >= x1 {
+            return;
+        }
+        let i0 = self.index(x0, y);
+        let row = &mut self.img.pixels[i0..i0 + (x1 - x0) as usize];
+        if c.a == 255 {
+            row.fill(c);
+        } else {
+            for p in row.iter_mut() {
+                *p = p.over(c);
+            }
+            self.counters.blends += (x1 - x0) as u64;
         }
     }
 
@@ -133,15 +177,167 @@ impl<'a> Canvas<'a> {
         }
         let Some(r) = r.intersect(self.clip) else { return };
         for y in r.min.y..r.max.y {
-            let i0 = self.index(r.min.x, y);
-            let row = &mut self.img.pixels[i0..i0 + r.dx() as usize];
-            if c.a == 255 {
-                row.fill(c);
-            } else {
-                for p in row.iter_mut() {
-                    *p = p.over(c);
+            let (mut x0, mut x1) = (r.min.x, r.max.x);
+            if let Some((sx0, sx1)) = self.shape_span(y) {
+                x0 = x0.max(sx0);
+                x1 = x1.min(sx1);
+            }
+            self.fill_span(y, x0, x1, c);
+        }
+    }
+
+    /// A rounded rectangle fill; radius 0 is the exact classic fill.
+    pub fn fill_rounded(&mut self, rect: Rectangle, radius: i32, c: Px) {
+        if radius <= 0 {
+            self.fill(rect, c);
+            return;
+        }
+        if c.a == 0 || rect.is_empty() {
+            return;
+        }
+        let Some(area) = rect.intersect(self.clip) else { return };
+        let radius = effective_radius(rect, radius as u32);
+        for y in area.min.y..area.max.y {
+            let Some((sx0, sx1)) = rounded_row_span(rect, radius, y) else { continue };
+            let mut x0 = area.min.x.max(sx0);
+            let mut x1 = area.max.x.min(sx1);
+            if let Some((cx0, cx1)) = self.shape_span(y) {
+                x0 = x0.max(cx0);
+                x1 = x1.min(cx1);
+            }
+            self.fill_span(y, x0, x1, c);
+        }
+    }
+
+    /// The rounded ring `outer` minus `inner`; radius 0 matches [`Canvas::border`].
+    pub fn border_rounded(
+        &mut self,
+        outer: Rectangle,
+        outer_radius: i32,
+        inner: Rectangle,
+        inner_radius: i32,
+        c: Px,
+    ) {
+        if outer_radius <= 0 && inner_radius <= 0 {
+            self.border(outer, inner, c);
+            return;
+        }
+        if c.a == 0 || outer.is_empty() {
+            return;
+        }
+        let Some(area) = outer.intersect(self.clip) else { return };
+        let inner = inner.intersect(outer);
+        for y in area.min.y..area.max.y {
+            let Some((ox0, ox1)) = rounded_row_span(outer, outer_radius, y) else { continue };
+            let (mut x0, mut x1) = (area.min.x.max(ox0), area.max.x.min(ox1));
+            if let Some((sx0, sx1)) = self.shape_span(y) {
+                x0 = x0.max(sx0);
+                x1 = x1.min(sx1);
+            }
+            if x0 >= x1 {
+                continue;
+            }
+            let hole = inner.and_then(|ir| rounded_row_span(ir, inner_radius, y));
+            match hole {
+                Some((hx0, hx1)) if hx0 < x1 && hx1 > x0 => {
+                    self.fill_span(y, x0, hx0.min(x1), c);
+                    self.fill_span(y, hx1.max(x0), x1, c);
                 }
-                self.counters.blends += r.dx() as u64;
+                _ => self.fill_span(y, x0, x1, c),
+            }
+        }
+    }
+
+    /// A window border with an optional bevel: the outer bevel ring takes
+    /// highlight/shadow and the rest of the band takes `base`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn border_beveled(
+        &mut self,
+        outer: Rectangle,
+        outer_radius: i32,
+        inner: Rectangle,
+        inner_radius: i32,
+        thickness: i32,
+        base: Px,
+        highlight: Px,
+        shadow: Px,
+    ) {
+        if thickness <= 0 {
+            self.border_rounded(outer, outer_radius, inner, inner_radius, base);
+            return;
+        }
+        if outer.is_empty() {
+            return;
+        }
+        let Some(area) = outer.intersect(self.clip) else { return };
+        let inner = inner.intersect(outer);
+        let inset = outer.inset(thickness);
+        let inset_radius = (outer_radius - thickness).max(0);
+        for y in area.min.y..area.max.y {
+            let Some((ox0, ox1)) = rounded_row_span(outer, outer_radius, y) else { continue };
+            let (mut x0, mut x1) = (area.min.x.max(ox0), area.max.x.min(ox1));
+            if let Some((sx0, sx1)) = self.shape_span(y) {
+                x0 = x0.max(sx0);
+                x1 = x1.min(sx1);
+            }
+            if x0 >= x1 {
+                continue;
+            }
+            let hole = inner.and_then(|ir| rounded_row_span(ir, inner_radius, y));
+            for x in x0..x1 {
+                if hole.is_some_and(|(a, b)| x >= a && x < b) {
+                    continue;
+                }
+                let in_ring = inset.is_empty()
+                    || !rounded_contains_pixel(inset, inset_radius, x, y);
+                let c = if in_ring {
+                    if bevel_is_highlight(outer, outer_radius, x, y) { highlight } else { shadow }
+                } else {
+                    base
+                };
+                if self.clip.contains(Point::new(x, y)) && self.in_shape(x, y) {
+                    let i = self.index(x, y);
+                    self.put_px(i, c);
+                }
+            }
+        }
+    }
+
+    /// A raised rounded item face: `face` with a `thickness` bevel ring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_beveled_rounded(
+        &mut self,
+        rect: Rectangle,
+        radius: i32,
+        thickness: i32,
+        face: Px,
+        highlight: Px,
+        shadow: Px,
+    ) {
+        self.fill_rounded(rect, radius, face);
+        if thickness <= 0 || rect.is_empty() {
+            return;
+        }
+        let Some(area) = rect.intersect(self.clip) else { return };
+        let radius = effective_radius(rect, radius.max(0) as u32);
+        let inset = rect.inset(thickness);
+        let inset_radius = (radius - thickness).max(0);
+        for y in area.min.y..area.max.y {
+            let Some((ox0, ox1)) = rounded_row_span(rect, radius, y) else { continue };
+            let (mut x0, mut x1) = (area.min.x.max(ox0), area.max.x.min(ox1));
+            if let Some((sx0, sx1)) = self.shape_span(y) {
+                x0 = x0.max(sx0);
+                x1 = x1.min(sx1);
+            }
+            for x in x0..x1 {
+                if !inset.is_empty() && rounded_contains_pixel(inset, inset_radius, x, y) {
+                    continue;
+                }
+                let c = if bevel_is_highlight(rect, radius, x, y) { highlight } else { shadow };
+                if self.clip.contains(Point::new(x, y)) && self.in_shape(x, y) {
+                    let i = self.index(x, y);
+                    self.put_px(i, c);
+                }
             }
         }
     }
@@ -181,9 +377,17 @@ impl<'a> Canvas<'a> {
         let Some(r) = image_bounds(src, at).intersect(self.clip) else { return };
         let sw = src.width as usize;
         for y in r.min.y..r.max.y {
-            let s0 = (y - at.y) as usize * sw + (r.min.x - at.x) as usize;
-            let d0 = self.index(r.min.x, y);
-            for k in 0..r.dx() as usize {
+            let (mut x0, mut x1) = (r.min.x, r.max.x);
+            if let Some((sx0, sx1)) = self.shape_span(y) {
+                x0 = x0.max(sx0);
+                x1 = x1.min(sx1);
+            }
+            if x0 >= x1 {
+                continue;
+            }
+            let s0 = (y - at.y) as usize * sw + (x0 - at.x) as usize;
+            let d0 = self.index(x0, y);
+            for k in 0..(x1 - x0) as usize {
                 let mut c = src.pixels[s0 + k];
                 if percent < 100 {
                     c.a = scale_alpha(c.a, percent);
@@ -217,13 +421,15 @@ impl<'a> Canvas<'a> {
 
 /// Window footprint plus shadow geometry, ready to paint or invalidate.
 struct ShadowGeom {
-    key: (u32, u32, u32, u32),
+    key: (u32, u32, u32, u32, u32),
     mw: usize,
     mh: usize,
     origin: Point,
+    grow: i32,
+    corner: u32,
 }
 
-fn shadow_geom(window: Rectangle, s: &ShadowSpec) -> Option<ShadowGeom> {
+fn shadow_geom(window: Rectangle, s: &ShadowSpec, corner_radius: u32) -> Option<ShadowGeom> {
     if s.color.a == 0 || window.is_empty() {
         return None;
     }
@@ -237,17 +443,28 @@ fn shadow_geom(window: Rectangle, s: &ShadowSpec) -> Option<ShadowGeom> {
     if !(fits(ox) && fits(oy) && fits(ox + mw) && fits(oy + mh)) {
         return None;
     }
+    let corner = effective_radius(window, corner_radius) as u32;
     Some(ShadowGeom {
-        key: (w as u32, h as u32, s.spread, s.radius),
+        key: (w as u32, h as u32, s.spread, s.radius, corner),
         mw: mw as usize,
         mh: mh as usize,
         origin: Point::new(ox as i32, oy as i32),
+        grow: grow as i32,
+        corner,
     })
 }
 
 /// Screen extent a shadow can touch, or `None` when it paints nothing.
 pub fn shadow_extent(window: Rectangle, s: &ShadowSpec) -> Option<Rectangle> {
-    let g = shadow_geom(window, s)?;
+    shadow_extent_rounded(window, s, 0)
+}
+
+pub fn shadow_extent_rounded(
+    window: Rectangle,
+    s: &ShadowSpec,
+    corner_radius: u32,
+) -> Option<Rectangle> {
+    let g = shadow_geom(window, s, corner_radius)?;
     Some(Rectangle::from_coords(
         g.origin.x,
         g.origin.y,
@@ -258,7 +475,15 @@ pub fn shadow_extent(window: Rectangle, s: &ShadowSpec) -> Option<Rectangle> {
 
 /// A window's footprint unioned with its shadow extent.
 pub fn window_extent(window: Rectangle, shadow: Option<&ShadowSpec>) -> Rectangle {
-    match shadow.and_then(|s| shadow_extent(window, s)) {
+    window_extent_rounded(window, shadow, 0)
+}
+
+pub fn window_extent_rounded(
+    window: Rectangle,
+    shadow: Option<&ShadowSpec>,
+    corner_radius: u32,
+) -> Rectangle {
+    match shadow.and_then(|s| shadow_extent_rounded(window, s, corner_radius)) {
         Some(e) => window.union(e),
         None => window,
     }
@@ -305,7 +530,55 @@ fn row_profile(n: usize, r: usize) -> Vec<u8> {
     out
 }
 
+fn build_mask_rounded(g: &ShadowGeom, r: usize) -> Vec<u8> {
+    let (mw, mh) = (g.mw, g.mh);
+    let mut mask = vec![0u8; mw * mh];
+    let spread = g.grow - r as i32;
+    let shape = Rectangle::from_coords(
+        spread,
+        spread,
+        (mw as i32 - spread).max(spread),
+        (mh as i32 - spread).max(spread),
+    );
+    let corner = effective_radius(shape, g.corner.saturating_add(spread.max(0) as u32));
+    for y in 0..mh as i32 {
+        if let Some((x0, x1)) = rounded_row_span(shape, corner, y) {
+            let row = y as usize * mw;
+            for x in x0..x1 {
+                mask[row + x as usize] = 255;
+            }
+        }
+    }
+    if r == 0 {
+        return mask;
+    }
+    let mut tmp = vec![0u8; mw * mh];
+    let mut row = vec![0u8; mw];
+    let mut out = vec![0u8; mw];
+    for y in 0..mh {
+        let base = y * mw;
+        row.copy_from_slice(&mask[base..base + mw]);
+        box_pass(&row, &mut out, r);
+        tmp[base..base + mw].copy_from_slice(&out);
+    }
+    let mut col = vec![0u8; mh];
+    let mut col_out = vec![0u8; mh];
+    for x in 0..mw {
+        for y in 0..mh {
+            col[y] = tmp[y * mw + x];
+        }
+        box_pass(&col, &mut col_out, r);
+        for y in 0..mh {
+            mask[y * mw + x] = col_out[y];
+        }
+    }
+    mask
+}
+
 fn build_mask(g: &ShadowGeom, r: usize) -> Vec<u8> {
+    if g.corner > 0 {
+        return build_mask_rounded(g, r);
+    }
     let (mw, mh) = (g.mw, g.mh);
     let mut mask = vec![0u8; mw * mh];
     let profile = row_profile(mw, r);
@@ -327,7 +600,7 @@ fn build_mask(g: &ShadowGeom, r: usize) -> Vec<u8> {
 }
 
 struct CacheEntry {
-    key: (u32, u32, u32, u32),
+    key: (u32, u32, u32, u32, u32),
     mask: Vec<u8>,
     last: u64,
 }
@@ -393,15 +666,26 @@ impl ShadowCache {
 
     /// Paint the shadow of `window` (offset applied, own footprint knocked out).
     pub fn paint(&mut self, cv: &mut Canvas<'_>, window: Rectangle, s: &ShadowSpec) {
-        let Some(g) = shadow_geom(window, s) else { return };
+        self.paint_rounded(cv, window, s, 0);
+    }
+
+    pub fn paint_rounded(
+        &mut self,
+        cv: &mut Canvas<'_>,
+        window: Rectangle,
+        s: &ShadowSpec,
+        corner_radius: u32,
+    ) {
+        let Some(g) = shadow_geom(window, s, corner_radius) else { return };
         let ext = Rectangle::from_coords(g.origin.x, g.origin.y, g.origin.x + g.mw as i32, g.origin.y + g.mh as i32);
         let Some(area) = ext.intersect(cv.clip) else { return };
         let r = s.radius as usize;
         let color = px(s.color);
         let ca = s.color.a as u32;
+        let effective_corner = g.corner as i32;
         let emit = |cv: &mut Canvas<'_>, y: i32, cov: &dyn Fn(usize) -> u8| {
             for x in area.min.x..area.max.x {
-                if window.contains(Point::new(x, y)) {
+                if rounded_contains_pixel(window, effective_corner, x, y) {
                     continue;
                 }
                 let a = (cov((x - g.origin.x) as usize) as u32 * ca + 127) / 255;
@@ -456,7 +740,15 @@ pub enum BodySource<'a> {
 pub struct BodyLayer<'a> {
     pub rect: Rectangle,
     pub opacity: u8,
+    pub corner_radius: i32,
     pub source: BodySource<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bevel {
+    pub highlight: Px,
+    pub shadow: Px,
+    pub thickness: i32,
 }
 
 /// Everything one visible window contributes, back to front.
@@ -464,6 +756,9 @@ pub struct WindowLayers<'a> {
     pub outer: Rectangle,
     pub inner: Rectangle,
     pub border: Px,
+    /// Outer corner radius (configured, clamped by the layer).
+    pub corner_radius: u32,
+    pub bevel: Option<Bevel>,
     /// Titlebar strip inside the border area, painted over the border.
     pub title: Option<(Rectangle, Px)>,
     pub shadow: Option<ShadowSpec>,
@@ -473,8 +768,15 @@ pub struct WindowLayers<'a> {
 /// One ordered display-list operation.
 pub enum Layer<'a> {
     Backdrop(Backdrop<'a>),
-    Shadow { window: Rectangle, spec: ShadowSpec },
-    Border { outer: Rectangle, inner: Rectangle, color: Px },
+    Shadow { window: Rectangle, spec: ShadowSpec, corner_radius: u32 },
+    Border {
+        outer: Rectangle,
+        inner: Rectangle,
+        color: Px,
+        outer_radius: i32,
+        inner_radius: i32,
+        bevel: Option<Bevel>,
+    },
     Fill { rect: Rectangle, color: Px },
     Body(BodyLayer<'a>),
     Frame { rect: Rectangle, thickness: i32, color: Px },
@@ -519,9 +821,22 @@ impl<'a> DisplayList<'a> {
         out.push(Layer::Backdrop(self.backdrop));
         for w in self.windows {
             if let Some(spec) = w.shadow {
-                out.push(Layer::Shadow { window: w.outer, spec });
+                out.push(Layer::Shadow {
+                    window: w.outer,
+                    spec,
+                    corner_radius: w.corner_radius,
+                });
             }
-            out.push(Layer::Border { outer: w.outer, inner: w.inner, color: w.border });
+            let outer_radius = effective_radius(w.outer, w.corner_radius);
+            let inner_radius = (outer_radius - (w.outer.min.y - w.inner.min.y).max(0)).max(0);
+            out.push(Layer::Border {
+                outer: w.outer,
+                inner: w.inner,
+                color: w.border,
+                outer_radius,
+                inner_radius,
+                bevel: w.bevel,
+            });
             if let Some((rect, color)) = w.title {
                 out.push(Layer::Fill { rect, color });
             }
@@ -608,8 +923,22 @@ impl Compositor {
                     cv.img.pixels[d0..d0 + r.dx() as usize].copy_from_slice(&src.pixels[s0..s0 + r.dx() as usize]);
                 }
             }
-            Layer::Shadow { window, spec } => self.shadows.paint(&mut cv, window, &spec),
-            Layer::Border { outer, inner, color } => cv.border(outer, inner, color),
+            Layer::Shadow { window, spec, corner_radius } => {
+                self.shadows.paint_rounded(&mut cv, window, &spec, corner_radius)
+            }
+            Layer::Border { outer, inner, color, outer_radius, inner_radius, bevel } => match bevel {
+                Some(b) => cv.border_beveled(
+                    outer,
+                    outer_radius,
+                    inner,
+                    inner_radius,
+                    b.thickness,
+                    color,
+                    b.highlight,
+                    b.shadow,
+                ),
+                None => cv.border_rounded(outer, outer_radius, inner, inner_radius, color),
+            },
             Layer::Fill { rect, color } => cv.fill(rect, color),
             Layer::Frame { rect, thickness, color } => cv.frame(rect, thickness, color),
             Layer::Overlay { rect, paint } => {
@@ -626,6 +955,7 @@ impl Compositor {
                 if p == 100 {
                     cv.counters.direct_bodies += 1;
                     cv.clip = area;
+                    cv.set_clip_shape(body.rect, body.corner_radius);
                     match body.source {
                         BodySource::Tile(t) => cv.blit(t, body.rect.min),
                         BodySource::Paint(f) => f(&mut cv),
@@ -645,6 +975,7 @@ impl Compositor {
                 s.height = area.dy() as u32;
                 {
                     let mut layer = Canvas::new(s, area.min, area, cv.counters, cv.glyphs);
+                    layer.set_clip_shape(body.rect, body.corner_radius);
                     match body.source {
                         BodySource::Tile(t) => layer.blit(t, body.rect.min),
                         BodySource::Paint(f) => f(&mut layer),

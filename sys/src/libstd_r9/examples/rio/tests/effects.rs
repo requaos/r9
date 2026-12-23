@@ -153,9 +153,16 @@ fn render_wins(c: &mut Compositor, base: &Image, wins: &[RefWin]) -> Image {
             outer: w.outer,
             inner: w.inner,
             border: w.border,
+            corner_radius: 0,
+            bevel: None,
             title: None,
             shadow: w.shadow.clone(),
-            body: BodyLayer { rect: w.inner, opacity: w.opacity, source: BodySource::Paint(p) },
+            body: BodyLayer {
+                rect: w.inner,
+                opacity: w.opacity,
+                corner_radius: 0,
+                source: BodySource::Paint(p),
+            },
         });
     }
     c.render(&mut frame, list);
@@ -272,9 +279,16 @@ fn oracle_wallpaper_shadow_translucent_bodies_menu_pointer() {
             outer: w.outer,
             inner: w.inner,
             border: w.border,
+            corner_radius: 0,
+            bevel: None,
             title: None,
             shadow: w.shadow.clone(),
-            body: BodyLayer { rect: w.inner, opacity: w.opacity, source: BodySource::Paint(p) },
+            body: BodyLayer {
+                rect: w.inner,
+                opacity: w.opacity,
+                corner_radius: 0,
+                source: BodySource::Paint(p),
+            },
         });
     }
     c.render(&mut frame, list);
@@ -339,9 +353,11 @@ fn opaque_fast_path_has_zero_blends_and_zero_scratch() {
         outer: r(3, 3, 15, 11),
         inner: r(4, 4, 14, 10),
         border: Px::BLACK,
+            corner_radius: 0,
+            bevel: None,
         title: Some((r(4, 3, 14, 4), Px::new(200, 0, 0))),
         shadow: None,
-        body: BodyLayer { rect: r(4, 4, 14, 10), opacity: 100, source: BodySource::Tile(&tile) },
+        body: BodyLayer { rect: r(4, 4, 14, 10), opacity: 100, corner_radius: 0, source: BodySource::Tile(&tile) },
     });
     c.render(&mut frame, list);
     assert_eq!(c.counters.blends, 0);
@@ -364,9 +380,11 @@ fn translucent_tile_body_matches_reference() {
         outer: r(3, 3, 13, 13),
         inner: r(3, 3, 13, 13),
         border: Px::BLACK,
+            corner_radius: 0,
+            bevel: None,
         title: None,
         shadow: None,
-        body: BodyLayer { rect: r(3, 3, 13, 13), opacity: 60, source: BodySource::Tile(&tile) },
+        body: BodyLayer { rect: r(3, 3, 13, 13), opacity: 60, corner_radius: 0, source: BodySource::Tile(&tile) },
     });
     c.render(&mut frame, list);
     let wins = [RefWin {
@@ -579,9 +597,11 @@ fn damage_clip_renders_only_inside() {
         outer: wins[0].outer,
         inner: wins[0].inner,
         border: wins[0].border,
+            corner_radius: 0,
+            bevel: None,
         title: None,
         shadow: wins[0].shadow.clone(),
-        body: BodyLayer { rect: wins[0].inner, opacity: 50, source: BodySource::Paint(&mut p) },
+        body: BodyLayer { rect: wins[0].inner, opacity: 50, corner_radius: 0, source: BodySource::Paint(&mut p) },
     });
     let clip = r(10, 10, 24, 24);
     c.render_clipped(&mut frame, clip, list);

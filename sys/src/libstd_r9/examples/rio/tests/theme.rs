@@ -16,6 +16,16 @@ fn resolved(palette: Palette, border_width: u32) -> ResolvedDesktop {
     ResolvedDesktop {
         palette,
         border_width,
+        window_corner_radius: 0,
+        window_bevel: false,
+        menu_corner_radius: 0,
+        menu_item_corner_radius: 0,
+        menu_item_gap: 0,
+        menu_item_inset: 0,
+        menu_item_bevel: false,
+        menu_item_bevel_thickness: 1,
+        scrollbar_track_corner_radius: 0,
+        scrollbar_thumb_corner_radius: 0,
         shadow: None,
         opacity_focused: 100,
         opacity_unfocused: 100,
@@ -186,6 +196,7 @@ fn every_role_reaches_its_field_from_a_custom_palette() {
     assert_eq!(t.scroll_thumb, g(ColorRole::ScrollThumb));
     assert_eq!(t.scroll_rule, g(ColorRole::ScrollRule));
     assert_eq!(t.menu_bg, g(ColorRole::MenuBg));
+    assert_eq!(t.menu_item_bg, g(ColorRole::MenuItemBg));
     assert_eq!(t.menu_border, g(ColorRole::MenuBorder));
     assert_eq!(t.menu_hover, g(ColorRole::MenuHover));
     assert_eq!(t.menu_text, g(ColorRole::MenuText));

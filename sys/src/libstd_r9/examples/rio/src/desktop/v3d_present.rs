@@ -25,9 +25,10 @@ use super::{
     SceneSnapshot, StyledRow, WindowGeometry, WindowedDesktop, row_style_runs, scale_alpha,
     style_color_px, subtract, window_cursor,
 };
-use crate::effects::shadow_extent;
+use crate::effects::shadow_extent_rounded;
+use crate::geometry::effective_radius;
 use crate::shellfont::ShellFont;
-use crate::theme::to_draw_color;
+use crate::theme::{bevel_highlight, bevel_shadow, to_draw_color};
 use crate::window::WinId;
 
 const MENU_FONT_ID: u32 = 0xFFFF_0001;
@@ -462,8 +463,11 @@ impl V3dDesktop {
                     continue;
                 }
                 let protect = self.gui_protected_keys(&snap, Some(w.id));
+                let (shape, radius) = desk
+                    .geometry(w.id)
+                    .map_or((publish, 0), |g| (g.inner(), g.inner_radius()));
                 if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
-                    self.upload_gui_window(w.id, publish, &rgba, &protect);
+                    self.upload_gui_window(w.id, publish, &rgba, &protect, shape, radius);
                 }
                 continue;
             }
@@ -476,13 +480,16 @@ impl V3dDesktop {
                 continue;
             }
             let hits = merge_gui_damage(hits);
+            let (shape, radius) = desk
+                .geometry(w.id)
+                .map_or((publish, 0), |g| (g.inner(), g.inner_radius()));
             if hits.iter().any(|hit| *hit == publish) {
                 let protect = self.gui_protected_keys(&snap, Some(w.id));
                 if let Some(rgba) = self.read_gui_full(w.id, publish, gui) {
-                    self.upload_gui_window(w.id, publish, &rgba, &protect);
+                    self.upload_gui_window(w.id, publish, &rgba, &protect, shape, radius);
                 }
             } else {
-                self.update_gui_damage(w.id, &hits, gui);
+                self.update_gui_damage(w.id, &hits, gui, shape, radius);
             }
         }
 
@@ -499,16 +506,37 @@ impl V3dDesktop {
             let focused = w.focused;
             let opacity = desk.style.opacity(focused);
 
+            let outer_radius = geom.outer_radius();
+            let inner_radius = geom.inner_radius();
             if let Some(spec) = desk.style.resolved.shadow.as_ref()
-                && let Some(shadow) = make_shadow(geom.outer(), spec)
+                && let Some(shadow) =
+                    make_shadow(geom.outer(), spec, theme.window_corner_radius)
             {
                 scene.push(ScenePrimitive::Shadow(shadow));
             }
 
             if geom.has_border() {
-                let border_color = to_draw_color(theme.border(focused));
-                for strip in geom.border_strips().into_iter().filter(|r| !r.is_empty()) {
-                    scene.push(ScenePrimitive::Quad(Quad::new(strip, border_color)));
+                let base = theme.border(focused);
+                let border_color = to_draw_color(base);
+                if outer_radius > 0 || theme.window_bevel {
+                    let radii = [outer_radius as f32; 4];
+                    scene.push(ScenePrimitive::Quad(
+                        Quad::new(geom.outer(), border_color).with_radius(radii),
+                    ));
+                    if theme.window_bevel {
+                        emit_bevel_strips(
+                            &mut scene,
+                            geom.outer(),
+                            radii,
+                            1,
+                            to_draw_color(bevel_highlight(base)),
+                            to_draw_color(bevel_shadow(base)),
+                        );
+                    }
+                } else {
+                    for strip in geom.border_strips().into_iter().filter(|r| !r.is_empty()) {
+                        scene.push(ScenePrimitive::Quad(Quad::new(strip, border_color)));
+                    }
                 }
             }
 
@@ -517,6 +545,13 @@ impl V3dDesktop {
                 a: scale_alpha(bg_rgba.a, opacity),
                 ..bg_rgba
             });
+            let body_quad = |rect: Rectangle| {
+                let mut q = Quad::new(rect, bg_color);
+                if inner_radius > 0 {
+                    q = q.with_radius([inner_radius as f32; 4]);
+                }
+                q
+            };
 
             if w.live_gui {
                 if let Some(publish) = geom.publish() {
@@ -537,14 +572,14 @@ impl V3dDesktop {
                             scene.push(ScenePrimitive::PolychromeSprite(sprite));
                         }
                     } else {
-                        scene.push(ScenePrimitive::Quad(Quad::new(publish, bg_color)));
+                        scene.push(ScenePrimitive::Quad(body_quad(publish)));
                     }
                 } else if !geom.inner().is_empty() {
-                    scene.push(ScenePrimitive::Quad(Quad::new(geom.inner(), bg_color)));
+                    scene.push(ScenePrimitive::Quad(body_quad(geom.inner())));
                 }
             } else {
                 if !geom.inner().is_empty() {
-                    scene.push(ScenePrimitive::Quad(Quad::new(geom.inner(), bg_color)));
+                    scene.push(ScenePrimitive::Quad(body_quad(geom.inner())));
                 }
                 if let Some(term) = desk.terms.get(&w.id).filter(|t| !t.gui_active) {
                     let mut font = renderer.font_mut();
@@ -613,7 +648,10 @@ impl V3dDesktop {
         let theme = &desk.style.theme;
         let sb = geom.scroll();
         if !sb.is_empty() {
-            scene.push(ScenePrimitive::Quad(Quad::new(sb, to_draw_color(theme.scroll_bg))));
+            scene.push(ScenePrimitive::Quad(
+                Quad::new(sb, to_draw_color(theme.scroll_bg))
+                    .with_radius([theme.scrollbar_track_corner_radius as f32; 4]),
+            ));
         }
         if let Some(rule) = geom.scroll_rule() {
             scene.push(ScenePrimitive::Quad(Quad::new(rule, to_draw_color(theme.scroll_rule))));
@@ -622,7 +660,10 @@ impl V3dDesktop {
         let text = term.wrapped(&layout);
         let back = layout.clamp_scroll(text.len(), term.scrollback);
         if let Some(thumb) = layout.thumb(sb, text.len(), back) {
-            scene.push(ScenePrimitive::Quad(Quad::new(thumb, to_draw_color(theme.scroll_thumb))));
+            scene.push(ScenePrimitive::Quad(
+                Quad::new(thumb, to_draw_color(theme.scroll_thumb))
+                    .with_radius([theme.scrollbar_thumb_corner_radius as f32; 4]),
+            ));
         }
 
         let clip = geom.text();
@@ -780,37 +821,63 @@ impl V3dDesktop {
         shadow: Option<&ShadowSpec>,
         font: &mut ShellFont,
     ) {
-        let mr = menu.rect();
+        let layout = menu.layout();
+        let mr = layout.outer();
+        let outer_radius = layout.outer_radius();
         if let Some(spec) = shadow
-            && let Some(shadow) = make_shadow(mr, spec)
+            && let Some(shadow) = make_shadow(mr, spec, theme.menu_corner_radius)
         {
             scene.push(ScenePrimitive::Shadow(shadow));
         }
-        scene.push(ScenePrimitive::Quad(Quad::new(mr, to_draw_color(theme.menu_bg))));
-        emit_frame_outline(scene, mr, 2, to_draw_color(theme.menu_border));
+        let outer_radii = [outer_radius as f32; 4];
+        scene.push(ScenePrimitive::Quad(
+            Quad::new(mr, to_draw_color(theme.menu_border)).with_radius(outer_radii),
+        ));
+        let inner = mr.inset(super::MENU_BORDER);
+        let inner_radius = (outer_radius - super::MENU_BORDER).max(0) as f32;
+        scene.push(ScenePrimitive::Quad(
+            Quad::new(inner, to_draw_color(theme.menu_bg))
+                .with_radius([inner_radius; 4]),
+        ));
         let metrics = font.metrics();
         let use_shell_font = !font.is_builtin() && metrics.height <= MENU_ITEM_H;
         let step_w = if use_shell_font { metrics.width.max(1) } else { SMALL_CHAR_W };
-        let max_chars = ((mr.dx() - 16) / step_w).max(1) as usize;
         for (idx, item) in menu.items.iter().enumerate() {
-            let iy = mr.min.y + 2 + idx as i32 * MENU_ITEM_H;
+            let ir = layout.item_rect(idx);
+            let radius = layout.item_radius(idx);
             let hovered = menu.hovered == Some(idx);
-            if hovered {
-                let row = Rectangle::from_coords(mr.min.x + 2, iy, mr.max.x - 2, iy + MENU_ITEM_H);
-                scene.push(ScenePrimitive::Quad(Quad::new(row, to_draw_color(theme.menu_hover))));
+            let face = if hovered { theme.menu_hover } else { theme.menu_item_bg };
+            let radii = [radius as f32; 4];
+            if theme.menu_item_bevel {
+                scene.push(ScenePrimitive::Quad(
+                    Quad::new(ir, to_draw_color(face)).with_radius(radii),
+                ));
+                emit_bevel_strips(
+                    scene,
+                    ir,
+                    radii,
+                    theme.menu_item_bevel_thickness as i32,
+                    to_draw_color(bevel_highlight(face)),
+                    to_draw_color(bevel_shadow(face)),
+                );
+            } else if hovered || face != theme.menu_bg {
+                scene.push(ScenePrimitive::Quad(
+                    Quad::new(ir, to_draw_color(face)).with_radius(radii),
+                ));
             }
             let fg = to_draw_color(if hovered { theme.menu_hover_text } else { theme.menu_text });
+            let (at, max_chars) = layout.text(idx, step_w);
             let label: String = item.label.chars().take(max_chars).collect();
             if use_shell_font {
-                let ty = iy + ((MENU_ITEM_H - metrics.height) / 2).max(1);
-                self.emit_shell_text(scene, mr, mr.min.x + 8, ty, &label, fg, false, font);
+                let ty = ir.min.y + ((MENU_ITEM_H - metrics.height) / 2).max(1);
+                self.emit_shell_text(scene, mr, at.x, ty, &label, fg, false, font);
             } else {
-                let mut cx = mr.min.x + 8;
+                let mut cx = at.x;
                 for ch in label.chars() {
                     if ch != ' '
                         && let Some(tile) = self.ensure_menu_glyph(ch)
                     {
-                        let bounds = Rectangle::from_coords(cx, iy + 7, cx + 5, iy + 14);
+                        let bounds = Rectangle::from_coords(cx, at.y, cx + 5, at.y + 7);
                         let mut sprite = MonochromeSprite::new(bounds, tile, fg);
                         sprite.clip = mr;
                         scene.push(ScenePrimitive::MonochromeSprite(sprite));
@@ -914,6 +981,8 @@ impl V3dDesktop {
         win_id: WinId,
         hits: &[Rectangle],
         gui: &dyn GuiPixels,
+        shape: Rectangle,
+        radius: i32,
     ) {
         let Some(cached) = self.gui_cache.get(&win_id) else { return };
         let tiles = cached.tiles.clone();
@@ -923,12 +992,13 @@ impl V3dDesktop {
                 if inter.is_empty() {
                     continue;
                 }
-                let Some(rgba) = gui.read_rgba(win_id, inter) else { continue };
+                let Some(mut rgba) = gui.read_rgba(win_id, inter) else { continue };
                 let width = inter.dx() as u32;
                 let height = inter.dy() as u32;
                 if rgba.len() != (width as usize * height as usize * 4) {
                     continue;
                 }
+                mask_gui_shape(&mut rgba, inter, shape, radius);
                 let lx = (inter.min.x - tile_rect.min.x) as u32;
                 let ly = (inter.min.y - tile_rect.min.y) as u32;
                 if self
@@ -989,12 +1059,17 @@ impl V3dDesktop {
         rect: Rectangle,
         rgba: &[u8],
         protect: &[GlyphKey],
+        shape: Rectangle,
+        radius: i32,
     ) -> bool {
         let w = rect.dx().max(0) as u32;
         let h = rect.dy().max(0) as u32;
         if w == 0 || h == 0 || rgba.len() != (w as usize * h as usize * 4) {
             return false;
         }
+        let mut masked = rgba.to_vec();
+        mask_gui_shape(&mut masked, rect, shape, radius);
+        let rgba = masked.as_slice();
         // Fast path: same geometry -> overwrite existing tiles in-place.
         if let Some(cached) = self.gui_cache.get(&win_id)
             && cached.rect == rect
@@ -1611,6 +1686,30 @@ fn merge_gui_damage(mut rects: Vec<Rectangle>) -> Vec<Rectangle> {
     out
 }
 
+fn mask_gui_shape(rgba: &mut [u8], rect: Rectangle, shape: Rectangle, radius: i32) {
+    if radius <= 0 {
+        return;
+    }
+    let w = rect.dx().max(0) as usize;
+    let h = rect.dy().max(0) as usize;
+    if rgba.len() != w * h * 4 {
+        return;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            if !crate::geometry::rounded_contains_pixel(
+                shape,
+                radius,
+                rect.min.x + x as i32,
+                rect.min.y + y as i32,
+            ) {
+                let i = (y * w + x) * 4;
+                rgba[i + 3] = 0;
+            }
+        }
+    }
+}
+
 fn extract_subrect(rgba: &[u8], full_w: u32, full_rect: Rectangle, sub: Rectangle) -> Vec<u8> {
     let tw = (sub.dx() as usize) * 4;
     let th = sub.dy() as usize;
@@ -1644,8 +1743,60 @@ fn emit_frame_outline(scene: &mut Scene, rect: Rectangle, thickness: i32, color:
     }
 }
 
-fn make_shadow(window: Rectangle, spec: &ShadowSpec) -> Option<Shadow> {
-    let clip = shadow_extent(window, spec)?;
+fn emit_bevel_strips(
+    scene: &mut Scene,
+    rect: Rectangle,
+    radii: [f32; 4],
+    thickness: i32,
+    highlight: Color,
+    shadow: Color,
+) {
+    let t = thickness.max(1);
+    let strips = [
+        (
+            Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, (rect.min.y + t).min(rect.max.y)),
+            highlight,
+        ),
+        (
+            Rectangle::from_coords(
+                rect.min.x,
+                (rect.min.y + t).min(rect.max.y),
+                (rect.min.x + t).min(rect.max.x),
+                (rect.max.y - t).max(rect.min.y),
+            ),
+            highlight,
+        ),
+        (
+            Rectangle::from_coords(
+                rect.min.x,
+                (rect.max.y - t).max(rect.min.y),
+                rect.max.x,
+                rect.max.y,
+            ),
+            shadow,
+        ),
+        (
+            Rectangle::from_coords(
+                (rect.max.x - t).max(rect.min.x),
+                (rect.min.y + t).min(rect.max.y),
+                rect.max.x,
+                (rect.max.y - t).max(rect.min.y),
+            ),
+            shadow,
+        ),
+    ];
+    for (clip, color) in strips {
+        if clip.is_empty() {
+            continue;
+        }
+        let mut q = Quad::new(rect, color).with_radius(radii);
+        q.clip = clip;
+        scene.push(ScenePrimitive::Quad(q));
+    }
+}
+
+fn make_shadow(window: Rectangle, spec: &ShadowSpec, corner_radius: u32) -> Option<Shadow> {
+    let clip = shadow_extent_rounded(window, spec, corner_radius)?;
     let spread = i32::try_from(spec.spread).ok()?;
     let bounds = Rectangle::from_coords(
         window.min.x.checked_sub(spread)?.checked_add(spec.offset_x)?,
@@ -1655,6 +1806,7 @@ fn make_shadow(window: Rectangle, spec: &ShadowSpec) -> Option<Shadow> {
     );
     let mut shadow = Shadow::new(bounds, to_draw_color(spec.color), spec.radius as f32);
     shadow.clip = clip;
+    shadow.corner_radius = effective_radius(window, corner_radius) as f32;
     Some(shadow)
 }
 
@@ -2594,6 +2746,102 @@ mod tests {
         );
         assert_eq!(d_cached.scene_rebuilds - rebuilds_before, 0, "no scene rebuilds during pointer-only moves");
         assert_eq!(d_rebuilt.scene_rebuilds - rebuilds_before, u64::from(moves as u32));
+    }
+
+    #[test]
+    fn v3d_rounded_theme_emits_rounded_window_menu_scrollbar_and_bevel_primitives() {
+        let screen = Rectangle::from_coords(0, 0, 800, 600);
+        let mut raw = r9_desktop_config::RawDesktopSettings {
+            theme_preset: "dark".into(),
+            theme_border_width: 4,
+            theme_window_corner_radius: 12,
+            theme_window_bevel_enable: true,
+            theme_menu_corner_radius: 14,
+            theme_menu_item_corner_radius: 11,
+            theme_menu_item_gap: 4,
+            theme_menu_item_inset: 5,
+            theme_menu_item_bevel_enable: true,
+            theme_menu_item_bevel_thickness: 2,
+            theme_scrollbar_track_corner_radius: 6,
+            theme_scrollbar_thumb_corner_radius: 6,
+            shadow_enable: true,
+            shadow_offset_x: 0,
+            shadow_offset_y: 4,
+            shadow_radius: 8,
+            shadow_opacity: 40,
+            ..Default::default()
+        };
+        raw.theme_colors.insert(r9_desktop_config::ColorRole::FocusBorder, "#FF2040".into());
+        raw.theme_colors.insert(r9_desktop_config::ColorRole::MenuItemBg, "#303D47".into());
+        let resolved = r9_desktop_config::resolve(&r9_desktop_config::validate(&raw).unwrap());
+        let PreparedStyle { style, font, .. } = super::super::prepare_style_with(
+            &resolved,
+            &r9_draw::fontfile::StdFontSource,
+            &FsAssets,
+            Some((800, 600)),
+        );
+        let (mut desk, win) = WindowedDesktop::for_launch(screen, style, &LaunchPlan::default());
+        let id = win.unwrap();
+        desk.apply_shell_output(id, "hello rounded v3d\n");
+        let mut renderer = SceneRenderer::new(FsAssets, font, &desk.style.theme);
+        let mut gui = MockGui::new();
+        desk.handle_mouse(r9_draw::input::MouseEvent {
+            xy: Point::new(700, 500),
+            buttons: r9_draw::input::BUTTON_3,
+            msec: 1,
+            resized: false,
+        });
+        let state = Rc::new(RefCell::new(MockV3dState::new()));
+        let mut v3d = V3dDesktop::from_device(Box::new(MockV3d(state)), 800, 600).unwrap();
+        assert!(v3d.present(&mut renderer, &desk, &gui, Point::new(20, 20)).unwrap().is_some());
+        let scene = v3d.base_scene.as_ref().expect("base scene");
+        let theme = desk.style.theme;
+        let geom = desk.geometry(id).unwrap();
+        let outer_radii = [geom.outer_radius() as f32; 4];
+        let border = quads_with(scene, geom.outer());
+        assert!(border.iter().any(|q| q.corner_radii == outer_radii
+            && q.background == to_draw_color(theme.border(true))));
+        let base = theme.border(true);
+        assert!(border.iter().any(|q| q.clip != q.bounds
+            && q.background == to_draw_color(bevel_highlight(base))));
+        assert!(border.iter().any(|q| q.clip != q.bounds
+            && q.background == to_draw_color(bevel_shadow(base))));
+        let inner_radii = [geom.inner_radius() as f32; 4];
+        assert!(quads_with(scene, geom.inner()).iter().any(|q| q.corner_radii == inner_radii));
+        assert!(scene.primitives().iter().any(|p| matches!(p,
+            ScenePrimitive::Shadow(s) if s.corner_radius == geom.outer_radius() as f32)));
+        assert!(quads_with(scene, geom.scroll())
+            .iter()
+            .any(|q| q.corner_radii == [6.0; 4]));
+
+        let menu = desk.menu.as_ref().expect("menu open");
+        let layout = menu.layout();
+        let menu_outer = quads_with(scene, layout.outer());
+        assert!(menu_outer.iter().any(|q| q.corner_radii == [14.0; 4]
+            && q.background == to_draw_color(theme.menu_border)));
+        let item0 = layout.item_rect(0);
+        let item_quads = quads_with(scene, item0);
+        assert!(item_quads.iter().any(|q| q.corner_radii == [11.0; 4]
+            && q.background == to_draw_color(theme.menu_item_bg)));
+        assert!(item_quads.iter().any(|q| q.clip != q.bounds
+            && q.background == to_draw_color(bevel_highlight(theme.menu_item_bg))));
+        assert!(item_quads.iter().any(|q| q.clip != q.bounds
+            && q.background == to_draw_color(bevel_shadow(theme.menu_item_bg))));
+        // The menu shadow follows the menu's rounded shape too.
+        assert!(scene.primitives().iter().any(|p| matches!(p,
+            ScenePrimitive::Shadow(s) if s.corner_radius == layout.outer_radius() as f32)));
+        let _ = &mut gui;
+    }
+
+    fn quads_with(scene: &Scene, bounds: Rectangle) -> Vec<&Quad> {
+        scene
+            .primitives()
+            .iter()
+            .filter_map(|p| match p {
+                ScenePrimitive::Quad(q) if q.bounds == bounds => Some(q),
+                _ => None,
+            })
+            .collect()
     }
 
 }

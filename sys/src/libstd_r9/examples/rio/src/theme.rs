@@ -20,6 +20,7 @@ pub struct Theme {
     pub scroll_thumb: Rgba,
     pub scroll_rule: Rgba,
     pub menu_bg: Rgba,
+    pub menu_item_bg: Rgba,
     pub menu_border: Rgba,
     pub menu_hover: Rgba,
     pub menu_text: Rgba,
@@ -39,6 +40,16 @@ pub struct Theme {
     pub vdbar_text: Rgba,
     pub vdbar_badge: Rgba,
     pub border_width: u32,
+    pub window_corner_radius: u32,
+    pub window_bevel: bool,
+    pub menu_corner_radius: u32,
+    pub menu_item_corner_radius: u32,
+    pub menu_item_gap: u32,
+    pub menu_item_inset: u32,
+    pub menu_item_bevel: bool,
+    pub menu_item_bevel_thickness: u32,
+    pub scrollbar_track_corner_radius: u32,
+    pub scrollbar_thumb_corner_radius: u32,
 }
 
 
@@ -47,7 +58,18 @@ pub const CLASSIC_BORDER_WIDTH: u32 = 4;
 
 impl Theme {
     pub fn from_resolved(resolved: &ResolvedDesktop) -> Self {
-        Self::from_palette(&resolved.palette, resolved.border_width)
+        let mut theme = Self::from_palette(&resolved.palette, resolved.border_width);
+        theme.window_corner_radius = resolved.window_corner_radius;
+        theme.window_bevel = resolved.window_bevel;
+        theme.menu_corner_radius = resolved.menu_corner_radius;
+        theme.menu_item_corner_radius = resolved.menu_item_corner_radius;
+        theme.menu_item_gap = resolved.menu_item_gap;
+        theme.menu_item_inset = resolved.menu_item_inset;
+        theme.menu_item_bevel = resolved.menu_item_bevel;
+        theme.menu_item_bevel_thickness = resolved.menu_item_bevel_thickness;
+        theme.scrollbar_track_corner_radius = resolved.scrollbar_track_corner_radius;
+        theme.scrollbar_thumb_corner_radius = resolved.scrollbar_thumb_corner_radius;
+        theme
     }
 
     pub fn from_palette(p: &Palette, border_width: u32) -> Self {
@@ -64,6 +86,7 @@ impl Theme {
             scroll_thumb: p.get(R::ScrollThumb),
             scroll_rule: p.get(R::ScrollRule),
             menu_bg: p.get(R::MenuBg),
+            menu_item_bg: p.get(R::MenuItemBg),
             menu_border: p.get(R::MenuBorder),
             menu_hover: p.get(R::MenuHover),
             menu_text: p.get(R::MenuText),
@@ -83,6 +106,16 @@ impl Theme {
             vdbar_text: p.get(R::VdbarText),
             vdbar_badge: p.get(R::VdbarBadge),
             border_width,
+            window_corner_radius: 0,
+            window_bevel: false,
+            menu_corner_radius: 0,
+            menu_item_corner_radius: 0,
+            menu_item_gap: 0,
+            menu_item_inset: 0,
+            menu_item_bevel: false,
+            menu_item_bevel_thickness: 1,
+            scrollbar_track_corner_radius: 0,
+            scrollbar_thumb_corner_radius: 0,
         }
     }
 
@@ -110,6 +143,7 @@ impl Theme {
             R::ScrollThumb => self.scroll_thumb,
             R::ScrollRule => self.scroll_rule,
             R::MenuBg => self.menu_bg,
+            R::MenuItemBg => self.menu_item_bg,
             R::MenuBorder => self.menu_border,
             R::MenuHover => self.menu_hover,
             R::MenuText => self.menu_text,
@@ -177,4 +211,23 @@ pub const fn paint_bgra(c: Rgba) -> [u8; 4] {
 /// Software raster pixel, straight alpha.
 pub const fn to_pixel(c: Rgba) -> Px {
     crate::effects::px(c)
+}
+
+
+const fn mix_highlight(v: u8) -> u8 {
+    ((v as u32 * 65 + 255 * 35 + 50) / 100) as u8
+}
+
+const fn mix_shadow(v: u8) -> u8 {
+    ((v as u32 * 65 + 50) / 100) as u8
+}
+
+/// 35% toward white, rounded half up, alpha preserved.
+pub const fn bevel_highlight(c: Rgba) -> Rgba {
+    Rgba { r: mix_highlight(c.r), g: mix_highlight(c.g), b: mix_highlight(c.b), a: c.a }
+}
+
+/// 35% toward black, rounded half up, alpha preserved.
+pub const fn bevel_shadow(c: Rgba) -> Rgba {
+    Rgba { r: mix_shadow(c.r), g: mix_shadow(c.g), b: mix_shadow(c.b), a: c.a }
 }

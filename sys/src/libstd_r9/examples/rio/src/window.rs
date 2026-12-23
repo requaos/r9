@@ -150,10 +150,18 @@ pub struct Window {
     /// Set when the compositor must redraw it.
     pub dirty: bool,
     border_width: u32,
+    corner_radius: u32,
 }
 
 impl Window {
-    fn new(id: WinId, label: String, rect: Rectangle, vdesk_id: u32, border_width: u32) -> Self {
+    fn new(
+        id: WinId,
+        label: String,
+        rect: Rectangle,
+        vdesk_id: u32,
+        border_width: u32,
+        corner_radius: u32,
+    ) -> Self {
         Self {
             id,
             label,
@@ -174,6 +182,7 @@ impl Window {
             focusable: true,
             dirty: true,
             border_width,
+            corner_radius,
         }
     }
 
@@ -182,9 +191,14 @@ impl Window {
         self.border_width
     }
 
-    /// The window's geometry under its manager's border width.
+    /// The outer corner radius the manager laid this window out with.
+    pub fn corner_radius(&self) -> u32 {
+        self.corner_radius
+    }
+
+    /// The window's geometry under its manager's border width and radius.
     pub fn geometry(&self) -> WindowGeometry {
-        WindowGeometry::new(self.rect, self.border_width, true)
+        WindowGeometry::new(self.rect, self.border_width, true).with_radius(self.corner_radius)
     }
 
     /// The title bar rectangle.
@@ -256,6 +270,7 @@ pub struct WindowManager {
     mouse_delivery: MouseDelivery,
     scroll_step: ScrollStep,
     border_width: u32,
+    corner_radius: u32,
     pub vdesk: VdeskManager,
 }
 
@@ -273,6 +288,7 @@ impl WindowManager {
             mouse_delivery: MouseDelivery::Wsys,
             scroll_step: ScrollStep::Lines(1),
             border_width: BORDER_PX as u32,
+            corner_radius: 0,
             vdesk: VdeskManager::new(screen.dx().max(1) as u32, screen.dy().max(1) as u32),
         }
     }
@@ -307,6 +323,28 @@ impl WindowManager {
     /// The border width every window is laid out with.
     pub fn border_width(&self) -> u32 {
         self.border_width
+    }
+
+    /// The outer corner radius every window is laid out with.
+    pub fn corner_radius(&self) -> u32 {
+        self.corner_radius
+    }
+
+    /// Re-lay every window under `corner_radius`, keeping focus, Z-order and ids.
+    pub fn set_corner_radius(&mut self, corner_radius: u32) -> Vec<WinId> {
+        self.corner_radius = corner_radius;
+        let ids: Vec<WinId> = self.windows.keys().copied().collect();
+        let mut changed = Vec::new();
+        for id in ids {
+            if let Some(window) = self.windows.get_mut(&id)
+                && window.corner_radius != corner_radius
+            {
+                window.corner_radius = corner_radius;
+                window.dirty = true;
+                changed.push(id);
+            }
+        }
+        changed
     }
 
     /// The smallest outer size a window may take under the border width.
@@ -351,6 +389,7 @@ impl WindowManager {
     /// Apply a resolved style once: border width, scroll step and damage.
     pub fn apply_style(&mut self, resolved: &ResolvedDesktop) -> Vec<WinId> {
         self.scroll_step = resolved.input.lines_per_step;
+        self.set_corner_radius(resolved.window_corner_radius);
         let changed = self.set_border_width(resolved.border_width);
         self.damage_all();
         changed
@@ -423,8 +462,17 @@ impl WindowManager {
         let fallback = self.cascade_rect(id);
         let rect = self.clamp_outer(crate::wctl::parse_rect_flags(spec).unwrap_or(fallback));
         let vdesk_id = self.vdesk.attach_new_window(id);
-        self.windows
-            .insert(id, Window::new(id, label.to_owned(), rect, vdesk_id, self.border_width));
+        self.windows.insert(
+            id,
+            Window::new(
+                id,
+                label.to_owned(),
+                rect,
+                vdesk_id,
+                self.border_width,
+                self.corner_radius,
+            ),
+        );
         self.focus_and_raise(id);
         id
     }
@@ -570,12 +618,12 @@ impl WindowManager {
         ordered
     }
 
-    /// The topmost visible window at a point.
+    /// The topmost visible window at a point (rounded corners excluded).
     pub fn hit_test(&self, point: Point) -> Option<WinId> {
         self.visible_windows()
             .into_iter()
             .rev()
-            .find(|id| self.windows.get(id).is_some_and(|w| w.rect.contains(point)))
+            .find(|id| self.windows.get(id).is_some_and(|w| w.geometry().outer_contains(point)))
     }
 
     /// Move a window to another local desktop.
@@ -662,7 +710,7 @@ mod tests {
 
     #[test]
     fn tiny_and_zero_windows_keep_content_rect_inside_outer_rect() {
-        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0, 4);
+        let win = Window::new(1, String::new(), Rectangle::from_coords(0, 0, 10, 10), 0, 4, 0);
         let cr = win.content_rect();
         assert!(cr.min.x >= win.rect.min.x);
         assert!(cr.max.x <= win.rect.max.x);
@@ -676,7 +724,7 @@ mod tests {
         assert!(tb.min.y >= win.rect.min.y);
         assert!(tb.max.y <= win.rect.max.y);
 
-        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0, 4);
+        let win_zero = Window::new(2, String::new(), Rectangle::from_coords(0, 0, 0, 0), 0, 4, 0);
         let cr_zero = win_zero.content_rect();
         assert_eq!(cr_zero.dx(), 0);
         assert_eq!(cr_zero.dy(), 0);

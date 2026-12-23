@@ -796,6 +796,6 @@ fn modern_examples_match_fixtures_on_every_architecture() {
     );
     // The encoded bytes are pure deterministic text, independent of host layout.
     assert_eq!(decode(MODERN).unwrap().settings.theme.window_corner_radius, 10);
-    assert_eq!(decode(MODERN_3D).unwrap().settings.theme.window_bevel, true);
+    assert!(decode(MODERN_3D).unwrap().settings.theme.window_bevel);
     assert_eq!(decode(MODERN_3D).unwrap().settings.theme.menu_item_bevel_thickness, 2);
 }

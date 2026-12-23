@@ -123,8 +123,18 @@ Paths are relative to `services.desktop`. Integer ranges are inclusive. A path w
 | `background.fit` | str | `"cover"` | `cover` `fill` `contain` `fit` `stretch` `center` `tile` | `FIT` |
 | `background.color` | ?str | `null` | colour; replaces the `desktop` role | `COLOR` |
 | `theme.preset` | str | `"plan9-classic"` | `plan9-classic` `dark` `light` | `PRESET` |
-| `theme.colors.<role>` | ?str | `null` (29 roles, §4) | colour | `COLOR` |
+| `theme.colors.<role>` | ?str | `null` (30 roles, §4) | colour | `COLOR` |
 | `theme.borderWidth` | int | `4` | 0…16 px | `BORDER` |
+| `theme.window.cornerRadius` | int | `0` | 0…256 px | `RADIUS` |
+| `theme.window.bevel.enable` | bool | `false` | requires `borderWidth` ≥ 2 | `BORDER` |
+| `theme.menu.cornerRadius` | int | `0` | 0…64 px | `RADIUS` |
+| `theme.menu.itemCornerRadius` | int | `0` | 0…32 px | `RADIUS` |
+| `theme.menu.itemGap` | int | `0` | 0…16 px | `MENU_LAYOUT` |
+| `theme.menu.itemInset` | int | `0` | 0…16 px | `MENU_LAYOUT` |
+| `theme.menu.itemBevel.enable` | bool | `false` | | — |
+| `theme.menu.itemBevel.thickness` | int | `1` | 1…8 px | `BEVEL` |
+| `theme.scrollbar.trackCornerRadius` | int | `0` | 0…32 px | `RADIUS` |
+| `theme.scrollbar.thumbCornerRadius` | int | `0` | 0…32 px | `RADIUS` |
 | `effects.dropShadow.enable` | bool | `false` | | — |
 | `effects.dropShadow.offsetX` / `offsetY` | int | `4` / `6` | −128…128 px | `SHADOW` |
 | `effects.dropShadow.radius` / `spread` | int | `8` / `0` | 0…64 / 0…32 px | `SHADOW` |
@@ -153,7 +163,7 @@ Codes are shown without the `E_DESKTOP_` prefix.
 
 ## 4. Palette roles and presets
 
-Precedence: preset → each non-null `theme.colors.<role>` → `background.color` (`desktop` role only). A translucent `desktop` is flattened over the preset's opaque desktop colour. `=` marks an inheriting role: a null `windowBgUnfocused` follows the *resolved* `windowBg`, and a null `cursor` follows the resolved `windowFg`. Overriding the parent therefore carries through to the child. Other roles keep their alpha. `cursor` is the insertion caret. The mouse pointer uses `pointerFill`/`pointerOutline`.
+Precedence: preset → each non-null `theme.colors.<role>` → `background.color` (`desktop` role only). A translucent `desktop` is flattened over the preset's opaque desktop colour. `=` marks an inheriting role: a null `windowBgUnfocused` follows the *resolved* `windowBg`, a null `cursor` follows the resolved `windowFg`, and a null `menuItemBg` follows the resolved `menuBg`. Overriding the parent therefore carries through to the child unless the child is also set. Other roles keep their alpha. `cursor` is the insertion caret. The mouse pointer uses `pointerFill`/`pointerOutline`.
 
 | Roles | `plan9-classic` | `dark` | `light` |
 |---|---|---|---|
@@ -161,7 +171,7 @@ Precedence: preset → each non-null `theme.colors.<role>` → `background.color
 | `windowBg`, `windowBgUnfocused`, `windowFg`, `cursor` | FFFFFF = 000000 = | 22262D = E8EDF2 = | FFFFFF = 18222B = |
 | `focusBorder`, `idleBorder` | 55AAAA 9EEEEE | 65C5BB 495563 | 287E89 A8C6CD |
 | `scrollBg`, `scrollThumb`, `scrollRule` | CCCCCC 777777 888888 | 333B45 8297AB 566578 | DCE4E9 718795 9EAFBA |
-| `menuBg`, `menuBorder`, `menuHover`, `menuText`, `menuHoverText` | EAFFEA 448844 448844 000000 FFFFFF | 273139 65C5BB 28665F E8EDF2 FFFFFF | F4FAF7 357666 357666 18222B FFFFFF |
+| `menuBg`, `menuItemBg`, `menuBorder`, `menuHover`, `menuText`, `menuHoverText` | EAFFEA EAFFEA 448844 448844 000000 FFFFFF | 273139 273139 65C5BB 28665F E8EDF2 FFFFFF | F4FAF7 F4FAF7 357666 357666 18222B FFFFFF |
 | `sweep`, `selectionBg`, `selectionFg` | DC3030 9EEEEE 000000 | FF796C 365E75 FFFFFF | BD3232 BAE4EC 18222B |
 | `pointerFill`, `pointerOutline` | FFFFFF 000000 | FFFFFF 101317 | FFFFFF 18222B |
 | `titleBg`, `titleFocused`, `titleIdle`, `gpuPlaceholder` | D6D6D6 0F766E 64748B 2A2A2A | 303943 65C5BB 9AACBD 181B20 | E6EEF2 287E89 586F7D DDE4EA |
@@ -313,3 +323,55 @@ Config source selection: `rio -c PATH` > `R9_RIO_CONFIG` > `/cfg/r9/current` > b
 * **B2 details.** Unpublishing cuts child links only when no other alias publishes the same image. The existing shared `pending_flush` race and the `refresh` offset bug in devdraw are not fixed by B2.
 * **Rounding.** `guitools` `Rgba::over` truncates rather than rounds, so blended pixels can differ by one unit from an exact rounded result.
 * **Milestone gates.** The tracker has not yet recorded live evidence or performance-gate results (§7 of the design). Treat live behaviour on hardware as unverified until it does.
+
+
+## 13. Appearance geometry, bevels and compatibility
+
+The default configuration is classic Plan 9: every corner radius is `0`, both
+bevels are off, menu items have no gap or inset, and every renderer produces the
+same pixels as before.  The new options are additive; existing border and
+colour names are unchanged.
+
+* **Radius clamping.** Every requested radius is clamped to
+  `min(radius, floor(width / 2), floor(height / 2))` at layout time.  Window
+  `innerRadius = max(effectiveOuterRadius - borderWidth, 0)` and the body/client
+  presentation is clipped to that inner rounded shape.  A borderless window
+  with a nonzero radius still clips its body.  The client publication rectangle
+  is still the existing inner rectangle.
+* **Window bevel.** `theme.window.bevel.enable = true` derives a one-pixel
+  highlight 35 % toward white (rounded half up) and a one-pixel shadow 35 %
+  toward black from the focused or idle border colour, preserving alpha.  The
+  highlight follows the top/left outer edge and arcs; the shadow follows the
+  bottom/right edge and arcs; the remaining border thickness keeps the base
+  colour.  It requires `borderWidth >= 2` (`E_DESKTOP_BORDER` at
+  `theme.borderWidth`).
+* **Menus.** `menu.cornerRadius` rounds the outer menu; `menu.itemCornerRadius`
+  rounds each item independently.  `menu.itemGap` adds vertical space between
+  item paint/hit rectangles (never clickable row area), and `menu.itemInset`
+  insets item rectangles from the menu's inner sides.  A pill is
+  `itemCornerRadius >= floor(itemHeight / 2)` (11 px for the current 22 px
+  row).  `colors.menuItemBg` is the normal item face; it inherits the resolved
+  `menuBg` when null.  Hovered items use `menuHover`.  With
+  `menu.itemBevel.enable`, each item derives its highlight/shadow from its
+  current normal or hover face and uses `menu.itemBevel.thickness` pixels per
+  edge.
+* **Scrollbars.** `scrollbar.trackCornerRadius` rounds the track and
+  `scrollbar.thumbCornerRadius` rounds the thumb; the one-pixel rule stays
+  square and thumb geometry, scrolling, wheel routing and hit regions are
+  unchanged.
+* **Shadows, occlusion and damage.** Rounded window/menu drop shadows follow
+  the rounded outer shape; rounded windows do not grab, focus or raise from
+  their transparent outer corners, and rounded occlusion/damage covers only the
+  painted shapes.  Style changes repaint old and new extents live without
+  restarting `rio` or losing windows, focus, shells or Z-order.
+* **Wire compatibility.** The ten new scalars are optional `desktop.cfg` keys
+  and are omitted when equal to their classic default (`0`, `false`, or item
+  bevel thickness `1`); `theme.colors.menuItemBg` is omitted when null.
+  Classic `desktop.cfg` files remain byte-identical and older readers can
+  consume a newly generated classic configuration.
+* **Examples.** [`docs/examples/desktop-modern.nix`](examples/desktop-modern.nix)
+  (sleek dark, thin flat borders, rounded windows/menu, square items, rounded
+  scrollbar, soft shadow) and
+  [`docs/examples/desktop-modern-3d.nix`](examples/desktop-modern-3d.nix)
+  (beveled window borders, rounded menu, separated pill items with a 2 px
+  bevel).  They are complete configurations, not new palette presets.

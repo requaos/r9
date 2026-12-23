@@ -9,7 +9,8 @@ use r9_draw::color::{Channel, Color, RGB24};
 use r9_draw::display::{Display, DrawTransport};
 use r9_draw::geom::Rectangle;
 
-use crate::theme::{Theme, to_draw_color};
+use crate::geometry::{bevel_is_highlight, rounded_row_span};
+use crate::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use crate::vdesk::VdeskEffect;
 use crate::window::{
     BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, Window, WindowManager,
@@ -691,6 +692,100 @@ impl DrawTransport for CaptureTransport {
     }
 }
 
+/// Fill `target` clipped to a rounded `shape` (same pixel-centre rule as the software compositor).
+fn fill_clipped_rounded<T: DrawTransport + 'static>(
+    display: &Display<T>,
+    target: Rectangle,
+    shape: Rectangle,
+    radius: i32,
+    color: r9_desktop_config::Rgba,
+) -> std::io::Result<()> {
+    if target.is_empty() {
+        return Ok(());
+    }
+    let c = to_draw_color(color);
+    if radius <= 0 {
+        return display.fill_screen(target, c);
+    }
+    let mut run: Option<(i32, i32, i32)> = None;
+    for y in target.min.y..target.max.y {
+        let span = rounded_row_span(shape, radius, y)
+            .map(|(a, b)| (a.max(target.min.x), b.min(target.max.x)))
+            .filter(|(a, b)| a < b);
+        if matches!(run, Some((x0, x1, _)) if Some((x0, x1)) == span) {
+            continue;
+        }
+        if let Some((x0, x1, y0)) = run.take() {
+            display.fill_screen(Rectangle::from_coords(x0, y0, x1, y), c)?;
+        }
+        run = span.map(|(a, b)| (a, b, y));
+    }
+    if let Some((x0, x1, y0)) = run {
+        display.fill_screen(Rectangle::from_coords(x0, y0, x1, target.max.y), c)?;
+    }
+    Ok(())
+}
+
+/// Paint a rounded border band, optionally with a one-pixel bevel ring.
+fn fill_border<T: DrawTransport + 'static>(
+    display: &Display<T>,
+    outer: Rectangle,
+    outer_radius: i32,
+    inner: Rectangle,
+    inner_radius: i32,
+    base: r9_desktop_config::Rgba,
+    bevel: Option<(r9_desktop_config::Rgba, r9_desktop_config::Rgba)>,
+) -> std::io::Result<()> {
+    let inner = inner.intersect(outer);
+    let inset = outer.inset(1);
+    let inset_radius = (outer_radius - 1).max(0);
+    for y in outer.min.y..outer.max.y {
+        let Some((ox0, ox1)) = rounded_row_span(outer, outer_radius, y) else { continue };
+        let hole = inner.and_then(|ir| rounded_row_span(ir, inner_radius, y));
+        let mut run: Option<(i32, i32, r9_desktop_config::Rgba)> = None;
+        for x in ox0..ox1 {
+            if hole.is_some_and(|(a, b)| x >= a && x < b) {
+                if let Some((x0, x1, c)) = run.take() {
+                    display.fill_screen(
+                        Rectangle::from_coords(x0, y, x1, y + 1),
+                        to_draw_color(c),
+                    )?;
+                }
+                continue;
+            }
+            let c = match bevel {
+                Some((hi, sh)) => {
+                    let in_ring = inset.is_empty()
+                        || !crate::geometry::rounded_contains_pixel(inset, inset_radius, x, y);
+                    if in_ring {
+                        if bevel_is_highlight(outer, outer_radius, x, y) { hi } else { sh }
+                    } else {
+                        base
+                    }
+                }
+                None => base,
+            };
+            match run {
+                Some((x0, x1, rc)) if rc == c && x1 == x => {
+                    run = Some((x0, x + 1, c));
+                }
+                Some((x0, x1, rc)) => {
+                    display.fill_screen(
+                        Rectangle::from_coords(x0, y, x1, y + 1),
+                        to_draw_color(rc),
+                    )?;
+                    run = Some((x, x + 1, c));
+                }
+                None => run = Some((x, x + 1, c)),
+            }
+        }
+        if let Some((x0, x1, c)) = run {
+            display.fill_screen(Rectangle::from_coords(x0, y, x1, y + 1), to_draw_color(c))?;
+        }
+    }
+    Ok(())
+}
+
 /// What a compositor pass drew.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompositorStats {
@@ -772,17 +867,40 @@ impl<T: DrawTransport + 'static> Compositor<T> {
         let fill = |r: Rectangle, c| {
             if r.is_empty() { Ok(()) } else { self.display.fill_screen(r, to_draw_color(c)) }
         };
-        if g.has_border() {
-            for strip in g.border_strips() {
-                fill(strip, t.border(window.current))?;
-            }
-        }
-        if let Some(title) = g.titlebar() {
-            fill(title, t.title_bg)?;
-        }
+        let radius = g.outer_radius();
+        let inner_radius = g.inner_radius();
         let body =
             if window.has_gpu() { t.gpu_placeholder } else { t.window_background(window.current) };
-        fill(g.content(), body)
+        if radius == 0 && !t.window_bevel {
+            if g.has_border() {
+                for strip in g.border_strips() {
+                    fill(strip, t.border(window.current))?;
+                }
+            }
+            if let Some(title) = g.titlebar() {
+                fill(title, t.title_bg)?;
+            }
+            return fill(g.content(), body);
+        }
+        if g.has_border() {
+            let base = t.border(window.current);
+            let bevel = t
+                .window_bevel
+                .then_some((bevel_highlight(base), bevel_shadow(base)));
+            fill_border(
+                &self.display,
+                g.outer(),
+                radius,
+                g.inner(),
+                inner_radius,
+                base,
+                bevel,
+            )?;
+        }
+        if let Some(title) = g.titlebar() {
+            fill_clipped_rounded(&self.display, title, g.inner(), inner_radius, t.title_bg)?;
+        }
+        fill_clipped_rounded(&self.display, g.content(), g.inner(), inner_radius, body)
     }
 
     /// The display, for callers that want to draw more.

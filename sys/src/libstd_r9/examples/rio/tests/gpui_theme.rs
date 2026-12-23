@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use r9_desktop_config::{Palette, Preset, Rgba, ShadowSpec};
+use r9_desktop_config::{Palette, Preset, ResolvedDesktop, Rgba, ShadowSpec};
 use r9_draw::{Color, Point, Rectangle};
 use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile};
 use r9_gpui::presenter::PresenterCapabilities;
@@ -14,7 +14,7 @@ use r9_gpui::{
 use rio::effects::{scale_alpha, shadow_extent};
 use rio::geometry::WindowGeometry;
 use rio::gpui_compositor::{GpuiCompositor, GpuiDiagnostic, GpuiFrame, GpuiStyle};
-use rio::theme::{Theme, to_draw_color};
+use rio::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use rio::window::{DESKTOP_COLOR, WindowManager};
 
 const CAPS_ALL: PresenterCapabilities = PresenterCapabilities::ALL;
@@ -432,4 +432,59 @@ fn opaque_bodies_keep_a_single_shadow_on_an_alpha_backend() {
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].1.clip, shadow_extent(rect, &spec).unwrap());
     }
+}
+
+
+#[test]
+fn rounded_theme_emits_rounded_border_body_bevel_and_shadow() {
+    let mut wm = manager();
+    let mut resolved = ResolvedDesktop {
+        palette: Palette::preset(Preset::Dark),
+        border_width: 4,
+        window_corner_radius: 12,
+        window_bevel: true,
+        shadow: Some(shadow_spec()),
+        ..ResolvedDesktop::default()
+    };
+    resolved.palette = Palette::preset(Preset::Dark);
+    wm.apply_style(&resolved);
+    let t = Theme::from_resolved(&resolved);
+    let comp = GpuiCompositor::with_style(wm.screen(), GpuiStyle::from_resolved(&resolved), CAPS_ALL);
+    let frame = comp.build_frame(&wm);
+    let focused = wm.focused().unwrap();
+    let win = wm.window(focused).unwrap();
+    let g = WindowGeometry::new(win.rect, 4, true).with_radius(12);
+    let outer = quads(&frame)
+        .into_iter()
+        .rev()
+        .find(|q| q.bounds == g.outer() && q.clip == q.bounds)
+        .expect("outer rounded border quad");
+    assert_eq!(outer.corner_radii, [12.0; 4]);
+    assert_eq!(outer.background, c(t.border(true)));
+    let base = t.border(true);
+    let bevels: Vec<&Quad> = quads(&frame)
+        .into_iter()
+        .filter(|q| q.bounds == g.outer() && q.clip != q.bounds)
+        .collect();
+    assert!(bevels.iter().any(|q| q.background == c(bevel_highlight(base))), "{bevels:?}");
+    assert!(bevels.iter().any(|q| q.background == c(bevel_shadow(base))), "{bevels:?}");
+    let title = quad_at(&frame, g.titlebar().unwrap()).expect("rounded title");
+    let r = g.inner_radius() as f32;
+    assert_eq!(title.corner_radii, [r, r, 0.0, 0.0]);
+    let content = quad_at(&frame, g.content()).expect("rounded content");
+    assert_eq!(content.corner_radii, [0.0, 0.0, r, r]);
+    let shadows: Vec<&Shadow> = frame
+        .scene
+        .primitives()
+        .iter()
+        .filter_map(|p| if let ScenePrimitive::Shadow(s) = p { Some(s) } else { None })
+        .collect();
+    assert!(shadows.iter().any(|s| s.corner_radius == 12.0), "{shadows:?}");
+    // Classic radius 0 keeps the exact four border strips and square content.
+    let classic = theme(Preset::Dark, 4);
+    let wm2 = manager();
+    let frame2 = GpuiCompositor::with_style(wm2.screen(), style(classic), CAPS_NONE).build_frame(&wm2);
+    let g2 = WindowGeometry::new(wm2.window(wm2.focused().unwrap()).unwrap().rect, 4, true);
+    assert_eq!(quad_at(&frame2, g2.content()).unwrap().corner_radii, [0.0; 4]);
+    assert_eq!(quads(&frame2).into_iter().filter(|q| q.bounds == g2.border_strips()[0]).count(), 1);
 }

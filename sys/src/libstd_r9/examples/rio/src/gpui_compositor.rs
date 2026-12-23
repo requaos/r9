@@ -21,9 +21,9 @@ use r9_gpui::presenter::PresenterCapabilities;
 use r9_gpui::scene::{PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{PresentedFrame, PresenterError, ScenePresenter};
 
-use crate::effects::{scale_alpha, shadow_extent};
+use crate::effects::{scale_alpha, shadow_extent_rounded};
 use crate::geometry::WindowGeometry;
-use crate::theme::{Theme, to_draw_color};
+use crate::theme::{Theme, bevel_highlight, bevel_shadow, to_draw_color};
 use crate::vdesk::VdeskManager;
 use crate::window::{
     BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, WindowManager,
@@ -383,7 +383,10 @@ impl GpuiCompositor {
         for id in wm.visible_windows() {
             let Some(window) = wm.window(id) else { continue };
             let focused = window.current;
-            let geom = WindowGeometry::new(window.rect, t.border_width, true);
+            let geom =
+                WindowGeometry::new(window.rect, t.border_width, true).with_radius(t.window_corner_radius);
+            let outer_radius = geom.outer_radius();
+            let inner_radius = geom.inner_radius();
             let title = geom.titlebar().filter(|r| !r.is_empty());
             let content = geom.content();
             let opacity = style.opacity(focused);
@@ -395,7 +398,7 @@ impl GpuiCompositor {
                 || (title.is_some() && see_through(title_bg))
                 || (!window.has_gpu() && !content.is_empty() && see_through(body));
             if let Some(spec) = style.shadow.as_ref().filter(|_| caps.shadows)
-                && let Some(shadow) = gpui_shadow(window.rect, spec)
+                && let Some(shadow) = gpui_shadow(window.rect, spec, t.window_corner_radius)
             {
                 if translucent {
                     for part in knock_out(shadow, window.rect) {
@@ -405,21 +408,53 @@ impl GpuiCompositor {
                     out.scene.push(ScenePrimitive::Shadow(shadow));
                 }
             }
+            let rounded = outer_radius > 0 || t.window_bevel;
             if geom.has_border() {
-                for strip in geom.border_strips().into_iter().filter(|r| !r.is_empty()) {
-                    out.quad(Quad::new(strip, border));
+                if rounded {
+                    let radii = [outer_radius as f32; 4];
+                    out.quad(Quad::new(geom.outer(), border).with_radius(radii));
+                    if t.window_bevel {
+                        let base = t.border(focused);
+                        emit_bevel_quads(
+                            out,
+                            geom.outer(),
+                            radii,
+                            1,
+                            paint.color(bevel_highlight(base)),
+                            paint.color(bevel_shadow(base)),
+                        );
+                    }
+                } else {
+                    for strip in geom.border_strips().into_iter().filter(|r| !r.is_empty()) {
+                        out.quad(Quad::new(strip, border));
+                    }
                 }
             }
             if let Some(title) = title {
-                out.quad(Quad::new(title, title_bg));
+                if inner_radius > 0 {
+                    out.quad(
+                        Quad::new(title, title_bg)
+                            .with_radius([inner_radius as f32, inner_radius as f32, 0.0, 0.0]),
+                    );
+                } else {
+                    out.quad(Quad::new(title, title_bg));
+                }
             }
+            let body_quad = |rect: Rectangle, color: Color| {
+                if inner_radius > 0 {
+                    Quad::new(rect, color)
+                        .with_radius([0.0, 0.0, inner_radius as f32, inner_radius as f32])
+                } else {
+                    Quad::new(rect, color)
+                }
+            };
             if window.has_gpu() {
                 out.stats.gpu_surfaces += 1;
                 if opacity < 100 {
                     out.diagnose(GpuiDiagnostic::ExternalSurfaceOpaque(id));
                 }
                 if !content.is_empty() {
-                    out.quad(Quad::new(content, paint.opaque(t.gpu_placeholder)));
+                    out.quad(body_quad(content, paint.opaque(t.gpu_placeholder)));
                 }
                 out.gpu_surfaces.push(GpuSurface {
                     window_id: id,
@@ -429,7 +464,7 @@ impl GpuiCompositor {
                     height: window.gpu_height,
                 });
             } else if !content.is_empty() {
-                out.quad(Quad::new(content, body));
+                out.quad(body_quad(content, body));
             }
             if let Some(title) = title {
                 let label = Rectangle::from_coords(
@@ -527,8 +562,60 @@ impl GpuiCompositor {
 }
 
 /// The spread, offset shadow shape, clipped to its blur extent.
-fn gpui_shadow(window: Rectangle, spec: &ShadowSpec) -> Option<Shadow> {
-    let clip = shadow_extent(window, spec)?;
+fn emit_bevel_quads(
+    out: &mut FrameBuilder,
+    rect: Rectangle,
+    radii: [f32; 4],
+    thickness: i32,
+    highlight: Color,
+    shadow: Color,
+) {
+    let t = thickness.max(1);
+    let strips = [
+        (
+            Rectangle::from_coords(rect.min.x, rect.min.y, rect.max.x, (rect.min.y + t).min(rect.max.y)),
+            highlight,
+        ),
+        (
+            Rectangle::from_coords(
+                rect.min.x,
+                (rect.min.y + t).min(rect.max.y),
+                (rect.min.x + t).min(rect.max.x),
+                (rect.max.y - t).max(rect.min.y),
+            ),
+            highlight,
+        ),
+        (
+            Rectangle::from_coords(
+                rect.min.x,
+                (rect.max.y - t).max(rect.min.y),
+                rect.max.x,
+                rect.max.y,
+            ),
+            shadow,
+        ),
+        (
+            Rectangle::from_coords(
+                (rect.max.x - t).max(rect.min.x),
+                (rect.min.y + t).min(rect.max.y),
+                rect.max.x,
+                (rect.max.y - t).max(rect.min.y),
+            ),
+            shadow,
+        ),
+    ];
+    for (clip, color) in strips {
+        if clip.is_empty() {
+            continue;
+        }
+        let mut q = Quad::new(rect, color).with_radius(radii);
+        q.clip = clip;
+        out.quad(q);
+    }
+}
+
+fn gpui_shadow(window: Rectangle, spec: &ShadowSpec, corner_radius: u32) -> Option<Shadow> {
+    let clip = shadow_extent_rounded(window, spec, corner_radius)?;
     let spread = i32::try_from(spec.spread).ok()?;
     let bounds = Rectangle::from_coords(
         window.min.x.checked_sub(spread)?.checked_add(spec.offset_x)?,
@@ -538,6 +625,7 @@ fn gpui_shadow(window: Rectangle, spec: &ShadowSpec) -> Option<Shadow> {
     );
     let mut shadow = Shadow::new(bounds, to_draw_color(spec.color), spec.radius as f32);
     shadow.clip = clip;
+    shadow.corner_radius = crate::geometry::effective_radius(window, corner_radius) as f32;
     Some(shadow)
 }
 
