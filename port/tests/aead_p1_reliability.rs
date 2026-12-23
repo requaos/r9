@@ -1156,3 +1156,18 @@ fn aead_transport_tlv_overhead_never_exceeds_msize() {
     body.clear();
     let _ = HEADER_LEN + HEADER_MAC_LEN + PAYLOAD_MAC_LEN;
 }
+
+#[test]
+fn nack_pending_and_history_state_stays_bounded() {
+    let tracker = ReceiveTracker::new();
+    let mut limiter = NackLimiter::new();
+    let direction = crypto::session::Direction::ClientToServer;
+    for round in 0..400u64 {
+        let seq = round % 200;
+        let identity = TransportIdentity::bulk(direction, 0, seq).unwrap();
+        // Advance time past both the per-sequence cooldown and rate window.
+        let _ = limiter.note_failure(&tracker, identity, round * 1000);
+    }
+    assert!(limiter.history_len() <= port::chan::reliability::NACK_HISTORY_MAX);
+    assert!(limiter.pending_len() <= port::chan::reliability::NACK_HISTORY_MAX);
+}

@@ -401,12 +401,30 @@ impl NackLimiter {
             }
         }
         self.pending.insert(identity, now_ms);
+        while self.pending.len() > NACK_HISTORY_MAX {
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(identity, stamp)| (**stamp, **identity))
+                .map(|(identity, _)| *identity);
+            match oldest {
+                Some(key) => {
+                    self.pending.remove(&key);
+                }
+                None => break,
+            }
+        }
         true
     }
 
     /// Number of bounded history entries.
     pub fn history_len(&self) -> usize {
         self.history.len()
+    }
+
+    /// Number of bounded pending NACK entries.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     /// Peek the pending NACK sequence for a scope.
