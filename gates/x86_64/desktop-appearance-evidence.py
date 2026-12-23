@@ -6,6 +6,8 @@
       scanout's (XOFF, YOFF, SCALE).
   diff-outside GRAB_A GRAB_B XOFF YOFF SCALE GX0 GY0 GX1 GY1
       differing pixels outside the guest rectangle [GX0,GX1)x[GY0,GY1).
+  has-color GRAB XOFF YOFF SCALE GX0 GY0 GX1 GY1 HEX [TOL]
+      count of grab pixels in the guest rectangle within TOL per channel.
 """
 import sys
 
@@ -76,14 +78,41 @@ def diff_outside(a, b, xoff, yoff, scale, gx0, gy0, gx1, gy1):
     print(n)
 
 
+def has_color(path, xoff, yoff, scale, gx0, gy0, gx1, gy1, hexcolor, tol):
+    w, h, px = read_ppm(path)
+    hx = hexcolor.lstrip("#")
+    if len(hx) != 6:
+        fail(f"bad colour {hexcolor!r}")
+    tr, tg, tb = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+    rx0 = max(0, xoff + gx0 * scale)
+    ry0 = max(0, yoff + gy0 * scale)
+    rx1 = min(w, xoff + gx1 * scale)
+    ry1 = min(h, yoff + gy1 * scale)
+    n = 0
+    for y in range(ry0, ry1):
+        base = y * w * 3
+        for x in range(rx0, rx1):
+            i = base + x * 3
+            if (
+                abs(px[i] - tr) <= tol
+                and abs(px[i + 1] - tg) <= tol
+                and abs(px[i + 2] - tb) <= tol
+            ):
+                n += 1
+    print(n)
+
+
 def main(argv):
     if len(argv) < 2:
-        fail("usage: pixel-hex GRAB XOFF YOFF SCALE GX GY | diff-outside A B XOFF YOFF SCALE GX0 GY0 GX1 GY1")
+        fail("usage: pixel-hex GRAB XOFF YOFF SCALE GX GY | diff-outside A B XOFF YOFF SCALE GX0 GY0 GX1 GY1 | has-color GRAB XOFF YOFF SCALE GX0 GY0 GX1 GY1 HEX [TOL]")
     cmd = argv[1]
     if cmd == "pixel-hex":
         pixel_hex(argv[2], *map(int, argv[3:8]))
     elif cmd == "diff-outside":
         diff_outside(argv[2], argv[3], *map(int, argv[4:11]))
+    elif cmd == "has-color":
+        tol = int(argv[11]) if len(argv) > 11 else 2
+        has_color(argv[2], *map(int, argv[3:10]), argv[10], tol)
     else:
         fail(f"unknown command {cmd}")
 
