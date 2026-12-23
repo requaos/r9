@@ -208,6 +208,23 @@ fn alloc_slot(ctl: &mut crate::dat::Chan, size: &str) -> (u32, u32) {
 }
 
 #[test]
+fn native_v3d_root_also_exposes_mali_and_npu_namespaces() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    publish();
+    let root = devgpu::attach().expect("#G attach");
+    let v3d = devgpu::walk(&root, b"v3d").expect("walk v3d");
+    assert_eq!(devgpu::qid_node(v3d.qid.path), devgpu::NODE_V3D);
+    let mali = devgpu::walk(&root, b"mali").expect("walk mali");
+    assert_eq!(devgpu::qid_node(mali.qid.path), devgpu::NODE_MALI);
+    let npu = devgpu::walk(&root, b"npu").expect("walk npu");
+    assert_eq!(devgpu::qid_node(npu.qid.path), devgpu::NODE_NPU);
+    let mut sb = [0u8; 512];
+    assert!(devgpu::stat(&root, &mut sb).is_ok());
+    assert!(devgpu::stat(&mali, &mut sb).is_ok());
+    assert!(devgpu::stat(&npu, &mut sb).is_ok());
+}
+
+#[test]
 fn native_v3d_namespace_alloc_write_submit_fence_flip() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = publish();
