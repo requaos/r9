@@ -40,10 +40,15 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crypto::lane::{LaneKeys, MeshLane};
 
-use crate::features::{FeatureMask, FeaturePolicy, FeaturePolicyError};
+use crate::features::{FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_RAS_CALLBACKS};
 use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::fid::VolatilityClass;
 use crate::lease::LeaseCache;
+use crate::ras::{
+    OpenFormat, RAS_RING_DEFAULT_CAPACITY, RasAck, RasAckStatus, RasDedup, RasEvent,
+    RasEventRing, RasIngest, validate_source_node,
+};
+use core::sync::atomic::AtomicU16;
 use crate::pager_bridge::{BulkPagePager, StagedBulk};
 
 use crate::Result;
@@ -97,6 +102,8 @@ const TLEASE_REVOKE: u8 = 134;
 const TRECLAIM: u8 = 136;
 const RLEASE_ACK: u8 = 135;
 const RRECLAIM: u8 = 137;
+const TFAULT_EVENT: u8 = 140;
+const RFAULT_ACK: u8 = 141;
 
 /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
 pub const NOTAG: u16 = 0xFFFF;
@@ -394,6 +401,12 @@ impl<'a> RepCur<'a> {
 pub trait MntIo {
     /// Attempt one complete message. The caller treats a short count as an error.
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64>;
+    /// Write one message with the open-time OBIN request marker.  Transports
+    /// that carry authenticated extensions override this; plain transports
+    /// ignore the marker and remain legacy-compatible.
+    fn write_msg_ext(&mut self, buf: &[u8], _obinary: bool) -> Result<u64> {
+        self.write_msg(buf)
+    }
     /// Read available bytes (blocks on empty); 0 = EOF (the peer hung up).
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64>;
     /// Read one chunk under a millisecond deadline (`0` = none).  The
@@ -791,6 +804,10 @@ impl LocalExtWriteIo {
 
 impl MntIo for LocalExtWriteIo {
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+        self.write_msg_ext(buf, false)
+    }
+
+    fn write_msg_ext(&mut self, buf: &[u8], obinary: bool) -> Result<u64> {
         if buf.len() < 7 {
             return Err("devmnt: malformed request frame");
         }
@@ -810,20 +827,26 @@ impl MntIo for LocalExtWriteIo {
         } else {
             wire::FrameFlags::HAS_PAYLOAD
         };
+        let exts = Exts { obinary, ..Exts::default() };
+        let mut tlvs = Vec::new();
+        if obinary {
+            chan_tlv::encode(&exts, &mut tlvs);
+        }
         let header = wire::Header {
-            size: (HEADER_LEN + body.len()) as u32,
+            size: (HEADER_LEN + tlvs.len() + body.len()) as u32,
             typ,
             tag,
             flags,
             fid_handle: handle,
             seq: 0,
-            ext_mask: 0,
-            ext_len: 0,
+            ext_mask: exts.mask(),
+            ext_len: tlvs.len() as u16,
         };
         let mut frame = Vec::with_capacity(header.size as usize);
         let mut hdr = [0u8; HEADER_LEN];
         header.encode(&mut hdr);
         frame.extend_from_slice(&hdr);
+        frame.extend_from_slice(&tlvs);
         frame.extend_from_slice(body);
         let written = self.raw.write_msg(&frame)?;
         if written as usize != frame.len() {
@@ -1165,19 +1188,31 @@ pub struct Mnt {
     sealed_transport: Option<Arc<dyn SealedTransport>>,
     /// The feature mask negotiated by the version exchange (zero for legacy).
     features: FeatureMask,
+    /// Per-open OBIN format latch keyed by client fid.
+    open_formats: Lock<BTreeMap<u32, OpenFormat>>,
+    /// Bounded client RAS ring (shared with `/dev/ras/events` when installed).
+    ras_ring: Arc<Lock<RasEventRing>>,
+    /// Dedup state for `(subscription_epoch, source_node_id, event_seq)`.
+    ras_dedup: Lock<RasDedup>,
+    /// Subscription epoch used in deduplication (Rversion epoch).
+    ras_epoch: AtomicU16,
+    /// Authenticated server/peer node identity for source validation.
+    ras_peer: Lock<Option<[u8; 16]>>,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
 }
 
 struct TxEntry {
     msg: Vec<u8>,
+    obinary: bool,
     outcome: Lock<Option<Result<()>>>,
 }
 
 impl TxEntry {
-    fn new(msg: Vec<u8>) -> TxEntry {
+    fn new(msg: Vec<u8>, obinary: bool) -> TxEntry {
         TxEntry {
             msg,
+            obinary,
             outcome: Lock::new("mnttx-entry", None),
         }
     }
@@ -1348,14 +1383,18 @@ impl Mnt {
     /// Serialize complete frames through the write token so concurrent
     /// senders cannot interleave bytes on a streaming transport.
     fn send(&self, msg: &[u8]) -> Result<()> {
-        self.send_lane(lane_of(msg[4]), msg)
+        self.send_lane_ext(lane_of(msg[4]), msg, false)
     }
 
     /// Queue one whole T-message on `lane` and let the O(1) scheduler pick
     /// the drain order. Control can precede a queued BulkPage frame;
     /// an in-progress frame is never preempted.
     fn send_lane(&self, lane: MeshLane, msg: &[u8]) -> Result<()> {
-        let entry = Arc::new(TxEntry::new(msg.to_vec()));
+        self.send_lane_ext(lane, msg, false)
+    }
+
+    fn send_lane_ext(&self, lane: MeshLane, msg: &[u8], obinary: bool) -> Result<()> {
+        let entry = Arc::new(TxEntry::new(msg.to_vec(), obinary));
         {
             let node = LockNode::new();
             let mut tx = self.tx.lock(&node);
@@ -1403,7 +1442,7 @@ impl Mnt {
                 entry
             };
             let Some(entry) = entry else { continue };
-            let res = match io.0.write_msg(&entry.msg) {
+            let res = match io.0.write_msg_ext(&entry.msg, entry.obinary) {
                 Ok(w) if w as usize == entry.msg.len() => Ok(()),
                 Ok(_) => Err("devmnt: short write on the 9P connection"),
                 Err(e) => Err(e),
@@ -1635,7 +1674,16 @@ impl Mnt {
         let mut served = 0usize;
         let mut deferred = VecDeque::new();
         while let Some(callback) = self.take_callback_frame() {
-            if callback.frame.len() < 7 || callback.frame[4] != TLEASE_REVOKE {
+            if callback.frame.len() < 7 {
+                deferred.push_back(callback);
+                continue;
+            }
+            if callback.frame[4] == TFAULT_EVENT {
+                self.handle_ras_callback(callback)?;
+                served += 1;
+                continue;
+            }
+            if callback.frame[4] != TLEASE_REVOKE {
                 deferred.push_back(callback);
                 continue;
             }
@@ -1695,6 +1743,66 @@ impl Mnt {
             }
         }
         Ok(served)
+    }
+
+    /// Validate and ingest one server-pushed `Tfault_event`, then acknowledge
+    /// it on Control with `Rfault_ack` carrying the same callback tag.
+    fn handle_ras_callback(&self, callback: AuthenticatedFrame) -> Result<()> {
+        let frame = callback.frame;
+        if self.features & FEAT_RAS_CALLBACKS == 0 {
+            // Feature-gated: legacy sessions ignore the callback entirely.
+            return Ok(());
+        }
+        let tag = u16::from_le_bytes([frame[5], frame[6]]);
+        if !crate::chan::is_server_callback_tag(tag) {
+            return Ok(());
+        }
+        let has_extensions = !callback.extensions.is_empty();
+        let ack = match RasEvent::decode(&frame[7..]) {
+            Ok(event) if !has_extensions => {
+                let peer = {
+                    let node = LockNode::new();
+                    *self.ras_peer.lock(&node)
+                };
+                if validate_source_node(&event, peer).is_err() {
+                    RasAck { event_seq: event.event_seq, status: RasAckStatus::Invalid }
+                } else {
+                    let epoch = self.ras_epoch.load(Ordering::Relaxed);
+                    let ingest = {
+                        let node = LockNode::new();
+                        let mut dedup = self.ras_dedup.lock(&node);
+                        dedup.classify(epoch, event.source_node_id, event.event_seq)
+                    };
+                    match ingest {
+                        RasIngest::Duplicate => {
+                            RasAck { event_seq: event.event_seq, status: RasAckStatus::Accepted }
+                        }
+                        RasIngest::Stale => {
+                            RasAck { event_seq: event.event_seq, status: RasAckStatus::Stale }
+                        }
+                        RasIngest::New => {
+                            let node = LockNode::new();
+                            self.ras_ring.lock(&node).push(event);
+                            RasAck { event_seq: event.event_seq, status: RasAckStatus::Accepted }
+                        }
+                    }
+                }
+            }
+            Ok(event) => RasAck { event_seq: event.event_seq, status: RasAckStatus::Invalid },
+            Err(_) => {
+                let seq = if frame.len() >= 7 + 32 {
+                    u64::from_le_bytes(frame[7 + 24..7 + 32].try_into().expect("8"))
+                } else {
+                    0
+                };
+                RasAck { event_seq: seq, status: RasAckStatus::Invalid }
+            }
+        };
+        let mut body = Vec::new();
+        msg::encode_body(&Msg::RfaultAck { ack }, &mut body)
+            .map_err(|_| "devmnt: malformed RfaultAck")?;
+        self.send_lane(MeshLane::Control, &tmsg(RFAULT_ACK, tag, &body))?;
+        Ok(())
     }
 
     /// Pump any frame the transport reports ready without an application
@@ -1760,6 +1868,17 @@ impl Mnt {
         deadline_ms: u64,
         allow_rekey: bool,
     ) -> Result<Vec<u8>> {
+        self.transact_raw_inner_ext(msg, expect_tag, deadline_ms, allow_rekey, false)
+    }
+
+    fn transact_raw_inner_ext(
+        &self,
+        msg: &[u8],
+        expect_tag: u16,
+        deadline_ms: u64,
+        allow_rekey: bool,
+        request_obinary: bool,
+    ) -> Result<Vec<u8>> {
         if allow_rekey {
             self.maybe_rekey()?;
             self.service_callbacks()?;
@@ -1769,7 +1888,12 @@ impl Mnt {
             let node = LockNode::new();
             self.queue.lock(&node).push_back(slot.clone());
         }
-        if let Err(e) = self.send(msg) {
+        let send = if request_obinary {
+            self.send_lane_ext(lane_of(msg[4]), msg, true)
+        } else {
+            self.send(msg)
+        };
+        if let Err(e) = send {
             self.dequeue(&slot);
             return Err(e);
         }
@@ -1870,6 +1994,19 @@ impl Mnt {
         Ok(reply)
     }
 
+    fn rpc_ext(
+        &self,
+        msg: &[u8],
+        expect_type: u8,
+        expect_tag: u16,
+        request_obinary: bool,
+    ) -> Result<Vec<u8>> {
+        let reply =
+            self.transact_raw_inner_ext(msg, expect_tag, 0, true, request_obinary)?;
+        Self::check_reply(&reply, expect_type, expect_tag)?;
+        Ok(reply)
+    }
+
     /// The Tversion exchange (donor mntversion): offer `offer` (0 →
     /// DEFAULT_MSIZE), send Tversion(NOTAG, msize, "9P2000"), validate the
     /// Rversion (the server never increases the msize — devmnt.c's "server
@@ -1950,6 +2087,14 @@ impl Mnt {
             sealed_handles: None,
             sealed_transport: None,
             features: 0,
+            open_formats: Lock::new("mnt-open-formats", BTreeMap::new()),
+            ras_ring: Arc::new(Lock::new(
+                "mnt-ras-ring",
+                RasEventRing::new(RAS_RING_DEFAULT_CAPACITY),
+            )),
+            ras_dedup: Lock::new("mnt-ras-dedup", RasDedup::new()),
+            ras_epoch: AtomicU16::new(0),
+            ras_peer: Lock::new("mnt-ras-peer", None),
             read_timeout: AtomicU64::new(0),
         }
     }
@@ -1971,6 +2116,65 @@ impl Mnt {
 
     pub(crate) fn set_negotiated_features(&mut self, features: FeatureMask) {
         self.features = features;
+    }
+
+    /// Bind the authenticated peer node id used to validate RAS event sources.
+    pub fn set_ras_peer_node(&self, peer: Option<[u8; 16]>) {
+        let node = LockNode::new();
+        *self.ras_peer.lock(&node) = peer;
+    }
+
+    /// The bound authenticated peer node id, if any.
+    pub fn ras_peer_node(&self) -> Option<[u8; 16]> {
+        let node = LockNode::new();
+        *self.ras_peer.lock(&node)
+    }
+
+    /// Set the RAS subscription epoch used in client deduplication.
+    pub fn set_ras_subscription_epoch(&self, epoch: u16) {
+        self.ras_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    /// The RAS subscription epoch used in client deduplication.
+    pub fn ras_subscription_epoch(&self) -> u16 {
+        self.ras_epoch.load(Ordering::Relaxed)
+    }
+
+    /// The session's bounded RAS event ring (shareable with `/dev/ras`).
+    pub fn ras_ring(&self) -> Arc<Lock<RasEventRing>> {
+        Arc::clone(&self.ras_ring)
+    }
+
+    /// Snapshot the client RAS ring in arrival order.
+    pub fn ras_events_snapshot(&self) -> Vec<RasEvent> {
+        let node = LockNode::new();
+        self.ras_ring.lock(&node).snapshot()
+    }
+
+    /// Drain the client RAS ring in arrival order.
+    pub fn ras_drain_events(&self) -> Vec<RasEvent> {
+        let node = LockNode::new();
+        self.ras_ring.lock(&node).drain_all()
+    }
+
+    /// The persistent client RAS overflow count.
+    pub fn ras_overflow_count(&self) -> u64 {
+        let node = LockNode::new();
+        self.ras_ring.lock(&node).overflow_count()
+    }
+
+    /// Number of events currently queued in the client RAS ring.
+    pub fn ras_ring_len(&self) -> usize {
+        let node = LockNode::new();
+        self.ras_ring.lock(&node).len()
+    }
+
+    /// Replace the ring capacity (open-subscription setup / test seam).
+    pub fn set_ras_ring_capacity(&self, capacity: usize) {
+        let node = LockNode::new();
+        *self.ras_ring.lock(&node) = RasEventRing::new(capacity);
+        let dedup_node = LockNode::new();
+        self.ras_dedup.lock(&dedup_node).clear();
     }
 
     /// Swap the transport halves under a live session, keeping every fid,
@@ -2216,7 +2420,7 @@ impl Mnt {
         }
         let rversion = Self::frame_one(&mut io_r, offer, 0)?.frame;
         Self::check_reply(&rversion, RVERSION, NOTAG)?;
-        let (msize, version, _epoch, server_mask) =
+        let (msize, version, epoch, server_mask) =
             match msg::decode_body(wire::RVERSION, &rversion[7..]) {
                 Ok(Msg::Rversion {
                     msize,
@@ -2240,6 +2444,7 @@ impl Mnt {
                 }
                 let mut mnt = Self::plain_session(io_r, io_w, msize, version);
                 mnt.features = negotiated;
+                mnt.set_ras_subscription_epoch(epoch);
                 Ok(Negotiated::Plain(mnt))
             }
             Dialect::Aead => {
@@ -2259,12 +2464,13 @@ impl Mnt {
             }
             Dialect::LocalExt => {
                 if version == VERSION_AEAD_LOCAL {
-                    Ok(Negotiated::Extended(Self::local_ext_session(
-                        io_r.0, io_w.0, msize, negotiated,
-                    )))
+                    let mnt = Self::local_ext_session(io_r.0, io_w.0, msize, negotiated);
+                    mnt.set_ras_subscription_epoch(epoch);
+                    Ok(Negotiated::Extended(mnt))
                 } else if version == VERSION9P {
                     let mut mnt = Self::plain_session(io_r, io_w, msize, version);
                     mnt.features = negotiated;
+                    mnt.set_ras_subscription_epoch(epoch);
                     Ok(Negotiated::Plain(mnt))
                 } else {
                     Err("devmnt: bad 9P version returned from server")
@@ -2445,12 +2651,23 @@ impl Mnt {
     /// era never sends).  Returns (the opened qid, the iounit after the
     /// donor's clamp).
     pub fn open(&self, fid: u32, mode: u8) -> Result<(Qid, u32)> {
+        self.open_with_format(fid, mode, OpenFormat::Ascii)
+    }
+
+    /// Topen with the open-time OBIN format marker.  The format is latched
+    /// for this fid and is not renegotiated by later reads.
+    pub fn open_with_format(
+        &self,
+        fid: u32,
+        mode: u8,
+        format: OpenFormat,
+    ) -> Result<(Qid, u32)> {
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
         body.push(mode);
         let msg = tmsg(TOPEN, tag, &body);
-        let reply = self.rpc(&msg, ROPEN, tag)?;
+        let reply = self.rpc_ext(&msg, ROPEN, tag, format.is_binary())?;
         let mut cur = RepCur::new(&reply[7..]);
         let qid = cur.qid()?;
         let iounit = cur.u32()?;
@@ -2462,7 +2679,15 @@ impl Mnt {
         if let Some(volatility) = &self.volatility {
             volatility.note_fid(fid, qid.path);
         }
+        let node = LockNode::new();
+        self.open_formats.lock(&node).insert(fid, format);
         Ok((qid, iounit))
+    }
+
+    /// The open-time OBIN format latched for `fid` (ASCII default).
+    pub fn open_format(&self, fid: u32) -> OpenFormat {
+        let node = LockNode::new();
+        self.open_formats.lock(&node).get(&fid).copied().unwrap_or_default()
     }
 
     fn rpc_data_cap(&self) -> usize {
@@ -2897,6 +3122,18 @@ impl Mnt {
     /// `Tcreate` carries the full 32-bit permission word (including DMDIR)
     /// and an 8-bit mode (including OTRUNC and ORCLOSE).
     pub fn create(&self, fid: u32, name: &[u8], perm: u32, mode: u8) -> Result<(Qid, u32)> {
+        self.create_with_format(fid, name, perm, mode, OpenFormat::Ascii)
+    }
+
+    /// Tcreate with the open-time OBIN format marker.
+    pub fn create_with_format(
+        &self,
+        fid: u32,
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+        format: OpenFormat,
+    ) -> Result<(Qid, u32)> {
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -2904,7 +3141,7 @@ impl Mnt {
         pw32(&mut body, perm);
         body.push(mode);
         let msg = tmsg(TCREATE, tag, &body);
-        let reply = self.rpc(&msg, RCREATE, tag)?;
+        let reply = self.rpc_ext(&msg, RCREATE, tag, format.is_binary())?;
         let mut cur = RepCur::new(&reply[7..]);
         let qid = cur.qid()?;
         let iounit = cur.u32()?;
@@ -2912,6 +3149,8 @@ impl Mnt {
         // Apply the same single-RPC `iounit` limit as `Topen`.
         let cap = self.rpc_data_cap() as u32;
         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
+        let node = LockNode::new();
+        self.open_formats.lock(&node).insert(fid, format);
         Ok((qid, iounit))
     }
 
@@ -2969,6 +3208,8 @@ impl Mnt {
         let msg = tmsg(TREMOVE, tag, &body);
         let reply = self.rpc(&msg, RREMOVE, tag)?;
         RepCur::new(&reply[7..]).done()?;
+        let node = LockNode::new();
+        self.open_formats.lock(&node).remove(&fid);
         Ok(())
     }
 
@@ -2997,6 +3238,8 @@ impl Mnt {
         let msg = tmsg(TCLUNK, tag, &body);
         let reply = self.rpc(&msg, RCLUNK, tag)?;
         RepCur::new(&reply[7..]).done()?;
+        let node = LockNode::new();
+        self.open_formats.lock(&node).remove(&fid);
         if let Some(handles) = &self.sealed_handles {
             handles.forget(fid);
         }
@@ -3013,6 +3256,8 @@ impl Mnt {
         let reply = self.transact_raw_quiet(&msg, tag)?;
         Self::check_reply(&reply, RCLUNK, tag)?;
         RepCur::new(&reply[7..]).done()?;
+        let node = LockNode::new();
+        self.open_formats.lock(&node).remove(&fid);
         if let Some(handles) = &self.sealed_handles {
             handles.forget(fid);
         }
@@ -3443,8 +3688,12 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     if c.qid.typ & QTDIR != 0 && access != OREAD {
         return Err("devmnt: directory opens OREAD only");
     }
-    let (qid, iounit) = mnt.open(**fid, (mode & 0xff) as u8)?;
-    let mut nc = Chan::new(DEV_MNT, qid, access);
+    let format = OpenFormat::from_open_mode(mode);
+    if format.is_binary() && c.qid.typ & QTDIR != 0 {
+        return Err("devmnt: binary format applies to files only");
+    }
+    let (qid, iounit) = mnt.open_with_format(**fid, (mode & 0xff) as u8, format)?;
+    let mut nc = Chan::new(DEV_MNT, qid, format.apply_open_mode(access));
     nc.mnt = Some(mnt.clone());
     nc.mnt_fid = c.mnt_fid.clone();
     nc.devno = mnt.id;
@@ -3539,7 +3788,9 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
     // and the parent's fid (the Arc the walked chan shares) stays a
     // directory fid (the donor mntcreate's clone-then-create shape).
     let newfid = mnt.clone_fid(**fid)?;
-    let (qid, iounit) = match mnt.create(newfid, name, perm, (mode & 0xff) as u8) {
+    let format = OpenFormat::from_open_mode(mode);
+    let (qid, iounit) =
+        match mnt.create_with_format(newfid, name, perm, (mode & 0xff) as u8, format) {
         Ok(v) => v,
         Err(msg) => {
             // The clone never became a file — clunk it best-effort so a
@@ -3551,7 +3802,7 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perm: u32) -> Result<Chan> {
             return Err(msg);
         }
     };
-    let mut nc = Chan::new(DEV_MNT, qid, mode & OMASK);
+    let mut nc = Chan::new(DEV_MNT, qid, format.apply_open_mode(mode & OMASK));
     nc.mnt = Some(mnt.clone());
     nc.mnt_fid = Some(Arc::new(newfid));
     nc.devno = mnt.id;

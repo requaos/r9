@@ -60,10 +60,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::duplicated_attributes)]
 
+use alloc::vec::Vec;
+
 use crate::Result;
-use crate::dat::{Chan, DEV_PROC, OREAD, OWRITE, Qid};
+use crate::dat::{Chan, DEV_PROC, OMASK, OREAD, OWRITE, Qid};
 use crate::mcslock::{Lock, LockNode};
 use crate::proc_mig;
+use crate::ras::{OpenFormat, is_obinary_mode};
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -377,33 +380,38 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// note group on the chan, so later writes reach the group even after
 /// the process itself has gone (the donor's `c->pgrpid.vers`).
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    let access = mode & OMASK;
+    let format = OpenFormat::from_open_mode(mode);
     if c.qid.path == MIGCLONE_QID_PATH {
-        if mode != OREAD {
+        if access != OREAD || format.is_binary() {
             return Err("devproc: migclone opens OREAD only");
         }
         let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
         let target = hooks.create_mig_container()?;
         let path =
             MIGCLONE_OPEN_BASE.checked_add(target).ok_or("devproc: migclone pid overflow")?;
-        let mut nc = Chan::new(c.dev, Qid { path, vers: 0, typ: QTFILE }, mode);
+        let mut nc = Chan::new(c.dev, Qid { path, vers: 0, typ: QTFILE }, access);
         nc.path = c.path.clone();
         return Ok(nc);
     }
     let mut noteid = 0;
     if c.qid.typ == QTDIR {
-        if mode != OREAD {
+        if access != OREAD || format.is_binary() {
             return Err("devproc: directories open OREAD only");
         }
     } else {
         let slot = c.qid.path % SLOTS;
         let ok = match slot {
-            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_NS => mode == OREAD,
-            SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG | SLOT_AEAD_STAGE => mode == OWRITE,
-            SLOT_SNAP | SLOT_MEM | SLOT_SEGMENTS => matches!(mode, OREAD | OWRITE),
+            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_NS => access == OREAD,
+            SLOT_NOTE | SLOT_CTL | SLOT_NOTEPG | SLOT_AEAD_STAGE => access == OWRITE,
+            SLOT_SNAP | SLOT_MEM | SLOT_SEGMENTS => matches!(access, OREAD | OWRITE),
             _ => false,
         };
         if !ok {
             return Err("devproc: bad per-process file mode");
+        }
+        if format.is_binary() && slot != SLOT_STATUS {
+            return Err("devproc: binary format is only supported for status");
         }
         if slot == SLOT_NOTEPG {
             let pid = c.qid.path / SLOTS;
@@ -412,7 +420,12 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
             noteid = (hooks.noteid)(pid)?;
         }
     }
-    let mut nc = Chan::new(c.dev, c.qid, mode);
+    let stored_mode = if c.qid.typ != QTDIR && c.qid.path % SLOTS == SLOT_STATUS {
+        format.apply_open_mode(access)
+    } else {
+        access
+    };
+    let mut nc = Chan::new(c.dev, c.qid, stored_mode);
     nc.path = c.path.clone();
     nc.noteid = noteid;
     Ok(nc)
@@ -449,6 +462,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         return Err("devproc: stat of unknown file");
     };
     let length = match slot {
+        SLOT_STATUS if is_obinary_mode(c.mode) => PROC_STATUS_BINARY_LEN as u64,
         SLOT_STATUS => Served::Status.length(pid)?,
         SLOT_ARGS => Served::Args.length(pid)?,
         SLOT_DIRTY | SLOT_SNAP | SLOT_MEM | SLOT_AEAD_STAGE | SLOT_SEGMENTS => {
@@ -529,6 +543,122 @@ impl PartSink for At<'_> {
         self.buf[self.filled..self.filled + n].copy_from_slice(&rest[..n]);
         self.filled += n;
     }
+}
+
+/// Versioned binary `/proc/<pid>/status` record (OBIN-01, P3).
+pub const PROC_STATUS_BINARY_MAGIC: [u8; 8] = *b"R9PSTAT1";
+/// Supported binary status codec version.
+pub const PROC_STATUS_BINARY_VERSION: u16 = 1;
+/// Fixed binary status record length.
+pub const PROC_STATUS_BINARY_LEN: usize = 256;
+
+const STATUS_HEADER_LEN: usize = 16;
+const STATUS_NAME_CAP: usize = 64;
+const STATUS_USER_CAP: usize = 32;
+const STATUS_STATE_CAP: usize = 32;
+const STATUS_NAME_OFF: usize = 40;
+const STATUS_USER_OFF: usize = STATUS_NAME_OFF + STATUS_NAME_CAP;
+const STATUS_STATE_OFF: usize = STATUS_USER_OFF + STATUS_USER_CAP;
+
+/// Decoded versioned binary `/proc/<pid>/status` record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcStatusBinary {
+    /// Process id.
+    pub pid: u64,
+    /// Process name.
+    pub name: Vec<u8>,
+    /// Owner.
+    pub user: Vec<u8>,
+    /// State string.
+    pub state: Vec<u8>,
+    /// Base priority.
+    pub basepri: u32,
+    /// Current priority.
+    pub pri: u32,
+}
+
+fn encode_status_binary(pid: u64, info: &ProcInfo<'_>) -> Result<Vec<u8>> {
+    let state = info.state.as_bytes();
+    if info.name.len() > STATUS_NAME_CAP
+        || info.user.len() > STATUS_USER_CAP
+        || state.len() > STATUS_STATE_CAP
+    {
+        return Err("devproc: binary status field too long");
+    }
+    let mut out = alloc::vec![0u8; PROC_STATUS_BINARY_LEN];
+    out[..8].copy_from_slice(&PROC_STATUS_BINARY_MAGIC);
+    out[8..10].copy_from_slice(&PROC_STATUS_BINARY_VERSION.to_le_bytes());
+    out[10..12].copy_from_slice(&(STATUS_HEADER_LEN as u16).to_le_bytes());
+    out[12..16].copy_from_slice(&(PROC_STATUS_BINARY_LEN as u32).to_le_bytes());
+    out[16..24].copy_from_slice(&pid.to_le_bytes());
+    out[24..28].copy_from_slice(&info.pri.to_le_bytes());
+    out[28..32].copy_from_slice(&info.pri.to_le_bytes());
+    out[32..34].copy_from_slice(&(info.name.len() as u16).to_le_bytes());
+    out[34..36].copy_from_slice(&(info.user.len() as u16).to_le_bytes());
+    out[36..38].copy_from_slice(&(state.len() as u16).to_le_bytes());
+    out[STATUS_NAME_OFF..STATUS_NAME_OFF + info.name.len()].copy_from_slice(info.name);
+    out[STATUS_USER_OFF..STATUS_USER_OFF + info.user.len()].copy_from_slice(info.user);
+    out[STATUS_STATE_OFF..STATUS_STATE_OFF + state.len()].copy_from_slice(state);
+    Ok(out)
+}
+
+/// Decode and bounds-check a versioned binary `/proc/<pid>/status` record.
+pub fn decode_status_binary(blob: &[u8]) -> Result<ProcStatusBinary> {
+    if blob.len() != PROC_STATUS_BINARY_LEN {
+        return Err("devproc: binary status record has the wrong length");
+    }
+    if blob[..8] != PROC_STATUS_BINARY_MAGIC {
+        return Err("devproc: binary status magic mismatch");
+    }
+    let version = u16::from_le_bytes([blob[8], blob[9]]);
+    if version != PROC_STATUS_BINARY_VERSION {
+        return Err("devproc: unsupported binary status version");
+    }
+    let header_len = u16::from_le_bytes([blob[10], blob[11]]) as usize;
+    let record_len = u32::from_le_bytes(blob[12..16].try_into().expect("4")) as usize;
+    if header_len != STATUS_HEADER_LEN || record_len != PROC_STATUS_BINARY_LEN {
+        return Err("devproc: malformed binary status header lengths");
+    }
+    let pid = u64::from_le_bytes(blob[16..24].try_into().expect("8"));
+    let basepri = u32::from_le_bytes(blob[24..28].try_into().expect("4"));
+    let pri = u32::from_le_bytes(blob[28..32].try_into().expect("4"));
+    let name_len = u16::from_le_bytes([blob[32], blob[33]]) as usize;
+    let user_len = u16::from_le_bytes([blob[34], blob[35]]) as usize;
+    let state_len = u16::from_le_bytes([blob[36], blob[37]]) as usize;
+    if name_len > STATUS_NAME_CAP || user_len > STATUS_USER_CAP || state_len > STATUS_STATE_CAP {
+        return Err("devproc: binary status field length out of bounds");
+    }
+    Ok(ProcStatusBinary {
+        pid,
+        name: blob[STATUS_NAME_OFF..STATUS_NAME_OFF + name_len].to_vec(),
+        user: blob[STATUS_USER_OFF..STATUS_USER_OFF + user_len].to_vec(),
+        state: blob[STATUS_STATE_OFF..STATUS_STATE_OFF + state_len].to_vec(),
+        basepri,
+        pri,
+    })
+}
+
+fn status_binary_blob(pid: u64) -> Result<Vec<u8>> {
+    let mut result: Option<Result<Vec<u8>>> = None;
+    with_info(pid, &mut |info| {
+        result = Some(encode_status_binary(pid, &info));
+    })?;
+    result.unwrap_or(Err("devproc: no such process"))
+}
+
+fn read_status_binary(pid: u64, buf: &mut [u8], off: u64) -> Result<u64> {
+    if off % PROC_STATUS_BINARY_LEN as u64 != 0 {
+        return Err("devproc: binary status offset is not 256-byte aligned");
+    }
+    if off >= PROC_STATUS_BINARY_LEN as u64 {
+        return Ok(0);
+    }
+    if buf.len() < PROC_STATUS_BINARY_LEN {
+        return Err("devproc: binary status read is truncated");
+    }
+    let blob = status_binary_blob(pid)?;
+    buf[..PROC_STATUS_BINARY_LEN].copy_from_slice(&blob);
+    Ok(PROC_STATUS_BINARY_LEN as u64)
 }
 
 /// The status line's parts in order (the stat's length and the read
@@ -692,6 +822,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         serve_at(&listing, buf, off)
     } else {
         match c.qid.path % SLOTS {
+            SLOT_STATUS if is_obinary_mode(c.mode) => {
+                read_status_binary(c.qid.path / SLOTS, buf, off)?
+            }
             SLOT_STATUS => Served::Status.read_at(c.qid.path / SLOTS, buf, off)?,
             SLOT_ARGS => Served::Args.read_at(c.qid.path / SLOTS, buf, off)?,
             SLOT_DIRTY => {

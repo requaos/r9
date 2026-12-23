@@ -278,6 +278,8 @@ pub fn opcode_name(typ: u8) -> Option<&'static str> {
         RRECLAIM => "Rreclaim",
         TREKEY => "Trekey",
         RREKEY => "Rrekey",
+        TFAULT_EVENT => "Tfault_event",
+        RFAULT_ACK => "Rfault_ack",
         _ => return None,
     })
 }
@@ -431,6 +433,14 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
         )
     {
         return Err("chan: NOTAG on an opcode outside version/re-key exchange space");
+    }
+    if matches!(header.typ, TFAULT_EVENT | RFAULT_ACK) {
+        if !super::is_server_callback_tag(header.tag) {
+            return Err("chan: RAS callback tag outside the server callback range");
+        }
+        if header.fid_handle != [0u8; 8] {
+            return Err("chan: RAS callback requires an all-zero FidHandle");
+        }
     }
     // The mandatory zone fails closed on an unknown bit; the advisory zone may
     // carry records this receiver does not know (RFC §4.5).

@@ -45,6 +45,7 @@ use crate::dat::{
     DEV_VM, MNT_MESH_SOFT, MountEntry,
 };
 use crate::errstr::{Words, namelenerror};
+use crate::devras::DEV_RAS;
 use crate::mcslock::{BusyCell, Lock, LockNode};
 use crate::pgrp::Pgrp;
 use crate::union::{ProbeAnswer, UnionError, UnionProbe};
@@ -134,6 +135,8 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         'c' => Ok(crate::devcons::attach()),
         'e' => crate::devenv::attach(spec),
         'p' => Ok(crate::devproc::attach()),
+        // '#r' — devras (/dev/ras/events and /dev/ras/overflow; P3).
+        'r' => Ok(crate::devras::attach()),
         // A FRESH pipe pair per attach (9k's pipeattach) — the
         // sys_pipe handler's entry point.
         '|' => Ok(crate::devpipe::attach()),
@@ -219,6 +222,7 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
             .map_err(Words::from),
         DEV_CONS => crate::devcons::walk(c, comp).map_err(Words::from),
         DEV_PROC => crate::devproc::walk(c, comp).map_err(Words::from),
+        DEV_RAS => crate::devras::walk(c, comp).map_err(Words::from),
         DEV_ENV => crate::devenv::walk(c, comp).map_err(Words::from),
         DEV_PIPE => crate::devpipe::walk(c, comp).map_err(Words::from),
         DEV_DUP => crate::devdup::walk(c, comp).map_err(Words::from),
@@ -286,6 +290,7 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         },
         DEV_CONS => crate::devcons::read(c, buf, offset),
         DEV_PROC => crate::devproc::read(c, buf, offset),
+        DEV_RAS => crate::devras::read(c, buf, offset),
         DEV_ENV => crate::devenv::read(c, buf, offset),
         DEV_PIPE => crate::devpipe::read(c, buf, offset),
         DEV_DUP => crate::devdup::read(c, buf, offset),
@@ -330,6 +335,7 @@ pub fn dev_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         DEV_CONS => crate::devcons::write(c, buf),
         DEV_ROOT => Err("devroot: read-only filesystem"),
         DEV_PROC => crate::devproc::write(c, buf),
+        DEV_RAS => Err("devras: read-only filesystem"),
         DEV_ENV => crate::devenv::write(c, buf, offset),
         DEV_PIPE => crate::devpipe::write(c, buf, offset),
         DEV_DUP => Err("devdup: not writable (open #d/N to reach the fd)"),
@@ -1100,7 +1106,10 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
             crate::devroot::root().ok_or("namec: devroot not mounted")?.open(c, access)?
         }
         DEV_CONS => crate::devcons::open(c, access)?,
-        DEV_PROC => crate::devproc::open(c, access)?,
+        // devproc/devras get the full mode so the open-time OBIN latch
+        // reaches the per-open format state (ASCII remains the default).
+        DEV_PROC => crate::devproc::open(c, mode)?,
+        DEV_RAS => crate::devras::open(c, mode)?,
         DEV_ENV => crate::devenv::open(c, mode)?,
         DEV_PIPE => crate::devpipe::open(c, access)?,
         DEV_DUP => crate::devdup::open(c, access)?,
@@ -1209,6 +1218,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_ROOT => crate::devroot::root().ok_or("namec: devroot not mounted")?.stat(c, sb),
         DEV_CONS => crate::devcons::stat(c, sb),
         DEV_PROC => crate::devproc::stat(c, sb),
+        DEV_RAS => crate::devras::stat(c, sb),
         DEV_ENV => crate::devenv::stat(c, sb),
         DEV_PIPE => crate::devpipe::stat(c, sb),
         DEV_DUP => crate::devdup::stat(c, sb),

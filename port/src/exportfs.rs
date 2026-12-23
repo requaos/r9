@@ -31,13 +31,15 @@ use r9_rbac::{
 };
 
 use crate::callback::{CallbackError, CallbackKind, PendingCallback, PendingCallbacks};
+use crate::callback_pump::OrderedControlQueue;
 use crate::chan::msg::{self, Msg};
 use crate::chan::tlv::{self, Exts, QidVolatility};
 use crate::chan::transport::{
     Closed, Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
-use crate::features::{FeatureMask, ServerFeaturePolicy};
+use crate::features::{FeatureMask, ServerFeaturePolicy, FEAT_RAS_CALLBACKS};
+use crate::ras::{OpenFormat, RasEvent};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
 use crate::mcslock::{Lock, LockNode};
 use crate::chan::wire::{self, Unverified};
@@ -384,8 +386,27 @@ pub trait ExportVfs {
     fn root_qid(&self) -> Qid;
     /// Walk one component from `from` (the fid's current qid).
     fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str>;
+    /// Latch the per-open format at open time (`EXT_OBINARY`, OBIN-01).
+    fn open(
+        &mut self,
+        _qid: &Qid,
+        _mode: u8,
+        _format: OpenFormat,
+    ) -> core::result::Result<(), &'static str> {
+        Ok(())
+    }
     /// Read `count` bytes at `offset`.
     fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str>;
+    /// Read using the per-open format latched by `open` (ASCII by default).
+    fn read_with_format(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        count: u32,
+        _format: OpenFormat,
+    ) -> core::result::Result<Vec<u8>, &'static str> {
+        self.read(qid, offset, count)
+    }
     /// Write `data` at `offset`, returning the byte count.
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str>;
     /// Create `name` under `from`.  The default refuses.
@@ -676,6 +697,7 @@ impl ServerBootstrapDriver {
                         reclaim_epoch: self.epoch,
                         reclaim_handoff_key: [0u8; 32],
                         negotiated_features: self.negotiated_features,
+                        open_formats: BTreeMap::new(),
                         pending_callbacks: PendingCallbacks::new(64),
                         peer_node: peer,
                         cap_token: cap,
@@ -716,6 +738,8 @@ pub struct ExportSession {
     reclaim_epoch: u16,
     reclaim_handoff_key: [u8; 32],
     negotiated_features: FeatureMask,
+    /// Per-open format latched at `Topen`/`Tcreate` (never renegotiated per read).
+    open_formats: BTreeMap<u32, OpenFormat>,
     pending_callbacks: PendingCallbacks,
     peer_node: Option<[u8; 16]>,
     cap_token: [u8; 32],
@@ -737,9 +761,24 @@ impl ExportSession {
         self.negotiated_features
     }
 
+    /// Whether this session negotiated the RAS callback subscription.
+    pub fn ras_subscribed(&self) -> bool {
+        self.negotiated_features & FEAT_RAS_CALLBACKS != 0
+    }
+
+    /// The per-open OBIN format latched for `fid` (ASCII default).
+    pub fn open_format(&self, fid: u32) -> OpenFormat {
+        self.open_formats.get(&fid).copied().unwrap_or_default()
+    }
+
     /// Number of server callbacks awaiting acknowledgement.
     pub fn pending_callbacks_len(&self) -> usize {
         self.pending_callbacks.len()
+    }
+
+    /// Whether `tag` currently has a pending callback of any kind.
+    pub fn callback_tag_pending(&self, tag: u16) -> bool {
+        self.pending_callbacks.contains(tag)
     }
 
     /// The kind of the pending callback `tag`, if any.
@@ -1201,6 +1240,7 @@ impl ExportSession {
     }
 
     fn retire_fid(&mut self, fid: u32) {
+        self.open_formats.remove(&fid);
         let Some(meta) = self.fid_meta.remove(&fid) else { return };
         let key = (meta.handle.shard_id, meta.handle.slot_idx);
         let next = if meta.handle.r#gen == u16::MAX { 1 } else { meta.handle.r#gen + 1 };
@@ -1510,6 +1550,7 @@ impl ExportSession {
         }
         self.fids.remove(&crate::chan::FID_CURRENT);
         self.fid_meta.remove(&crate::chan::FID_CURRENT);
+        self.open_formats.remove(&crate::chan::FID_CURRENT);
         let mut results = Vec::new();
         let mut completed = 0u16;
         for (tag, message) in ops.into_iter() {
@@ -1533,7 +1574,14 @@ impl ExportSession {
                 Msg::Twalk { newfid, .. } => Some(*newfid),
                 _ => None,
             };
-            match dispatch_base(message, &mut self.fids, vfs, self.msize) {
+            match dispatch_base_format(
+                message,
+                &mut self.fids,
+                &mut self.open_formats,
+                vfs,
+                self.msize,
+                OpenFormat::Ascii,
+            ) {
                 Ok((rtype, reply)) => {
                     self.apply_fid_action(action);
                     if let Some(fid) = sync_target {
@@ -1569,6 +1617,7 @@ impl ExportSession {
         if let Some(qid) = self.fids.remove(&crate::chan::FID_CURRENT) {
             vfs.clunk(&qid);
         }
+        self.open_formats.remove(&crate::chan::FID_CURRENT);
         self.retire_fid(crate::chan::FID_CURRENT);
     }
 
@@ -1577,6 +1626,43 @@ impl ExportSession {
     /// produce several sealed packets, so the return is a list.
     /// Seal one server-initiated callback of `kind` on Control and record it
     /// in the per-session pending table for acknowledgement validation.
+    fn callback_kind_fields(
+        &self,
+        kind: CallbackKind,
+        tag: u16,
+        message: &Msg,
+    ) -> core::result::Result<(u8, Option<u64>, Option<u64>), MntAuthError> {
+        match (kind, message) {
+            (CallbackKind::LeaseRevoke, Msg::TleaseRevoke { qid_path, lease_gen, .. }) => {
+                Ok((wire::TLEASE_REVOKE, Some(*qid_path), Some(*lease_gen)))
+            }
+            (CallbackKind::LeaseRevoke, _) => Err(MntAuthError::Protocol),
+            (CallbackKind::RasEvent, Msg::TfaultEvent { event }) => {
+                if self.negotiated_features & FEAT_RAS_CALLBACKS == 0
+                    || !crate::chan::is_server_callback_tag(tag)
+                {
+                    return Err(MntAuthError::Protocol);
+                }
+                event.validate().map_err(|_| MntAuthError::Protocol)?;
+                Ok((wire::TFAULT_EVENT, None, None))
+            }
+            (CallbackKind::RasEvent, _) => Err(MntAuthError::Protocol),
+        }
+    }
+
+    fn seal_callback_packet(
+        &mut self,
+        typ: u8,
+        tag: u16,
+        message: &Msg,
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let body = msg_body(message)?;
+        self.session
+            .seal(typ, tag, [0u8; 8], &Exts::default(), &body, now)
+            .map_err(|_| MntAuthError::Protocol)
+    }
+
     pub fn seal_callback_kind(
         &mut self,
         kind: CallbackKind,
@@ -1584,22 +1670,82 @@ impl ExportSession {
         message: &Msg,
         now: u64,
     ) -> core::result::Result<Vec<u8>, MntAuthError> {
-        let (typ, qid_path, lease_gen) = match (kind, message) {
-            (CallbackKind::LeaseRevoke, Msg::TleaseRevoke { qid_path, lease_gen, .. }) => {
-                (wire::TLEASE_REVOKE, Some(*qid_path), Some(*lease_gen))
-            }
-            (CallbackKind::LeaseRevoke, _) => return Err(MntAuthError::Protocol),
-            (CallbackKind::RasEvent, _) => return Err(MntAuthError::Protocol),
-        };
-        let body = msg_body(message)?;
-        let packet = self
-            .session
-            .seal(typ, tag, [0u8; 8], &Exts::default(), &body, now)
-            .map_err(|_| MntAuthError::Protocol)?;
+        if self.pending_callbacks.contains(tag) {
+            return Err(MntAuthError::Protocol);
+        }
+        let (typ, qid_path, lease_gen) = self.callback_kind_fields(kind, tag, message)?;
+        let packet = self.seal_callback_packet(typ, tag, message, now)?;
         self.pending_callbacks
             .insert(tag, kind, qid_path, lease_gen)
             .map_err(|_| MntAuthError::Protocol)?;
         Ok(packet)
+    }
+
+    /// Seal a callback using `tag` when free, otherwise allocate a fresh
+    /// per-session tag so LeaseRevoke and RasEvent never collide.  Returns
+    /// the tag actually placed in the frame.
+    pub fn seal_callback_auto_tag(
+        &mut self,
+        kind: CallbackKind,
+        tag: u16,
+        message: &Msg,
+        now: u64,
+    ) -> core::result::Result<(u16, Vec<u8>), MntAuthError> {
+        let (typ, qid_path, lease_gen) = self.callback_kind_fields(kind, tag, message)?;
+        if self.pending_callbacks.contains(tag) {
+            let fresh = self
+                .pending_callbacks
+                .alloc(kind, qid_path, lease_gen)
+                .map_err(|_| MntAuthError::Protocol)?;
+            let packet = match self.seal_callback_packet(typ, fresh, message, now) {
+                Ok(packet) => packet,
+                Err(err) => {
+                    self.pending_callbacks.remove(fresh);
+                    return Err(err);
+                }
+            };
+            return Ok((fresh, packet));
+        }
+        let packet = self.seal_callback_packet(typ, tag, message, now)?;
+        self.pending_callbacks
+            .insert(tag, kind, qid_path, lease_gen)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok((tag, packet))
+    }
+
+    /// Allocate a per-session callback tag and seal one `Tfault_event`
+    /// subscriber callback on Control.  Returns `(tag, sealed_packet)`.
+    pub fn alloc_ras_callback(
+        &mut self,
+        event: RasEvent,
+        now: u64,
+    ) -> core::result::Result<(u16, Vec<u8>), MntAuthError> {
+        if self.negotiated_features & FEAT_RAS_CALLBACKS == 0 {
+            return Err(MntAuthError::Protocol);
+        }
+        event.validate().map_err(|_| MntAuthError::Protocol)?;
+        let tag = self
+            .pending_callbacks
+            .alloc(CallbackKind::RasEvent, None, None)
+            .map_err(|_| MntAuthError::Protocol)?;
+        let body = match msg_body(&Msg::TfaultEvent { event }) {
+            Ok(body) => body,
+            Err(_) => {
+                self.pending_callbacks.remove(tag);
+                return Err(MntAuthError::Protocol);
+            }
+        };
+        let packet = match self
+            .session
+            .seal(wire::TFAULT_EVENT, tag, [0u8; 8], &Exts::default(), &body, now)
+        {
+            Ok(packet) => packet,
+            Err(_) => {
+                self.pending_callbacks.remove(tag);
+                return Err(MntAuthError::Protocol);
+            }
+        };
+        Ok((tag, packet))
     }
 
     /// Legacy wrapper for lease-revoke callbacks.
@@ -1610,6 +1756,41 @@ impl ExportSession {
         now: u64,
     ) -> core::result::Result<Vec<u8>, MntAuthError> {
         self.seal_callback_kind(CallbackKind::LeaseRevoke, tag, message, now)
+    }
+
+    fn handle_ras_callback(
+        &mut self,
+        typ: u8,
+        tag: u16,
+        handle: [u8; 8],
+        ext_mask: u16,
+        tlvs: &[u8],
+        body: &[u8],
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        if self.negotiated_features & FEAT_RAS_CALLBACKS == 0 {
+            return Err(MntAuthError::Protocol);
+        }
+        if !crate::chan::is_server_callback_tag(tag) || handle != [0u8; 8] {
+            return Err(MntAuthError::Protocol);
+        }
+        if ext_mask != 0 || !tlvs.is_empty() {
+            return Err(MntAuthError::Protocol);
+        }
+        match typ {
+            wire::RFAULT_ACK => {
+                let Msg::RfaultAck { ack: _ } =
+                    msg::decode_body(typ, body).map_err(|_| MntAuthError::Protocol)?
+                else {
+                    return Err(MntAuthError::Protocol);
+                };
+                // Matched by callback tag and kind; lease entries are untouched.
+                let _ = self.pending_callbacks.take_ras_ack(tag);
+                Ok(Vec::new())
+            }
+            // Tfault_event is server-to-client; a client never sends it here.
+            wire::TFAULT_EVENT => Err(MntAuthError::Protocol),
+            _ => Err(MntAuthError::Protocol),
+        }
     }
 
     pub fn handle_packet(
@@ -1648,6 +1829,9 @@ impl ExportSession {
                 return Err(MntAuthError::Protocol);
             }
         }
+        if matches!(typ, wire::TFAULT_EVENT | wire::RFAULT_ACK) {
+            return self.handle_ras_callback(typ, tag, handle, ext_mask, &tlvs, body);
+        }
         if typ == wire::TRECLAIM && body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC {
             let flags = u16::from_le_bytes([body[10], body[11]]);
             if flags & RECLAIM_FLAG_LIVE_SWAP != 0 {
@@ -1662,6 +1846,16 @@ impl ExportSession {
         let message = match msg::decode_body(typ, body) {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
+        };
+        let request_format = if matches!(message, Msg::Topen { .. } | Msg::Tcreate { .. }) {
+            if ext_mask == 0 {
+                OpenFormat::Ascii
+            } else {
+                let exts = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
+                OpenFormat::from_obinary(exts.obinary)
+            }
+        } else {
+            OpenFormat::Ascii
         };
         if let Msg::RleaseAck { qid_path, lease_gen, client_status } = &message {
             let valid = self
@@ -1775,7 +1969,14 @@ impl ExportSession {
         if let Msg::Tread { count, .. } = &mut message {
             *count = (*count).min(wire::data_capacity(self.msize, wire::RREAD, read_volatile));
         }
-        let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
+        let (reply_type, reply) = match dispatch_base_format(
+            message,
+            &mut self.fids,
+            &mut self.open_formats,
+            vfs,
+            self.msize,
+            request_format,
+        ) {
             Ok(pair) => pair,
             Err(ename) => {
                 // Per 9P2000 remove(5), Tremove clunks the fid even when removing
@@ -1925,10 +2126,23 @@ pub(crate) fn dispatch_base(
     vfs: &mut dyn ExportVfs,
     msize: u32,
 ) -> core::result::Result<(u8, Msg), &'static str> {
+    let mut formats = BTreeMap::new();
+    dispatch_base_format(message, fids, &mut formats, vfs, msize, OpenFormat::Ascii)
+}
+
+pub(crate) fn dispatch_base_format(
+    message: Msg,
+    fids: &mut BTreeMap<u32, Qid>,
+    formats: &mut BTreeMap<u32, OpenFormat>,
+    vfs: &mut dyn ExportVfs,
+    msize: u32,
+    open_format: OpenFormat,
+) -> core::result::Result<(u8, Msg), &'static str> {
     let pair = match message {
             Msg::Tattach { fid, .. } => {
                 let qid = vfs.root_qid();
                 fids.insert(fid, qid);
+                formats.remove(&fid);
                 (wire::RATTACH, Msg::Rattach { qid })
             }
             Msg::Twalk { fid, newfid, wname } => {
@@ -1944,10 +2158,13 @@ pub(crate) fn dispatch_base(
                     }
                 }
                 fids.insert(newfid, from);
+                formats.remove(&newfid);
                 (wire::RWALK, Msg::Rwalk { wqid: qids })
             }
-            Msg::Topen { fid, .. } => {
+            Msg::Topen { fid, mode } => {
                 let qid = fids.get(&fid).copied().unwrap_or(vfs.root_qid());
+                vfs.open(&qid, mode, open_format)?;
+                formats.insert(fid, open_format);
                 (wire::ROPEN, Msg::Ropen { qid, iounit: msize })
             }
             Msg::Tcreate { fid, name, mode, .. } => {
@@ -1955,7 +2172,9 @@ pub(crate) fn dispatch_base(
                     return Err("bad fid");
                 };
                 let qid = vfs.create(&from, &name, mode)?;
+                vfs.open(&qid, mode, open_format)?;
                 fids.insert(fid, qid);
+                formats.insert(fid, open_format);
                 (wire::RCREATE, Msg::Rcreate { qid, iounit: msize })
             }
             Msg::Tread { fid, offset, count } => {
@@ -1963,7 +2182,8 @@ pub(crate) fn dispatch_base(
                     return Err("bad fid");
                 };
                 let want = count.min(msize);
-                let data = vfs.read(&qid, offset, want)?;
+                let format = formats.get(&fid).copied().unwrap_or_default();
+                let data = vfs.read_with_format(&qid, offset, want, format)?;
                 if data.len() > want as usize {
                     return Err("read exceeds requested count");
                 }
@@ -1977,12 +2197,14 @@ pub(crate) fn dispatch_base(
                 (wire::RWRITE, Msg::Rwrite { count })
             }
             Msg::Tclunk { fid } => {
+                formats.remove(&fid);
                 if let Some(qid) = fids.remove(&fid) {
                     vfs.clunk(&qid);
                 }
                 (wire::RCLUNK, Msg::Rclunk)
             }
             Msg::Tremove { fid } => {
+                formats.remove(&fid);
                 let Some(qid) = fids.remove(&fid) else {
                     return Err("bad fid");
                 };
@@ -1999,11 +2221,51 @@ pub(crate) fn dispatch_base(
 /// connection's writer half.  The mesh worker shares the session and writer
 /// with the hub, so a revoke from another worker can reach this client
 /// without touching the pooled session.
-pub struct SessionControl {
+struct SessionControlInner {
     session: Arc<Lock<ExportSession>>,
     io_w: Arc<Lock<alloc::boxed::Box<dyn MntIo + Send>>>,
-    queue: Lock<()>,
+    queue: OrderedControlQueue,
     now: fn() -> u64,
+}
+
+impl SessionControlInner {
+    fn write_packet(&self, packet: &[u8]) -> core::result::Result<(), LeaseError> {
+        let node = LockNode::new();
+        let mut io = self.io_w.lock(&node);
+        let written = io.write_msg(packet).map_err(|_| LeaseError::Conflict)? as usize;
+        if written != packet.len() {
+            return Err(LeaseError::Conflict);
+        }
+        Ok(())
+    }
+
+    fn send_ras_event(&self, event: RasEvent) -> core::result::Result<u16, LeaseError> {
+        self.queue.run(|| {
+            let (tag, packet) = {
+                let node = LockNode::new();
+                let mut session = self.session.lock(&node);
+                session
+                    .alloc_ras_callback(event, (self.now)())
+                    .map_err(|_| LeaseError::Conflict)?
+            };
+            self.write_packet(&packet)?;
+            Ok(tag)
+        })
+    }
+}
+
+impl crate::ras::RasSink for SessionControlInner {
+    fn deliver_ras_event(&self, event: RasEvent) -> bool {
+        self.send_ras_event(event).is_ok()
+    }
+}
+
+/// A pooled connection's Control callback sink: lease revocations and P3
+/// RAS events share one ordered seal/write queue.  The mesh worker shares
+/// the session and writer with the hub, so a revoke or proactive event from
+/// another worker can reach this client without touching the pooled session.
+pub struct SessionControl {
+    inner: Arc<SessionControlInner>,
 }
 
 impl SessionControl {
@@ -2013,12 +2275,21 @@ impl SessionControl {
         io_w: Arc<Lock<alloc::boxed::Box<dyn MntIo + Send>>>,
         now: fn() -> u64,
     ) -> SessionControl {
-        SessionControl {
+        let inner = Arc::new(SessionControlInner {
             session,
             io_w,
-            queue: Lock::new("exportfs-control-queue", ()),
+            queue: OrderedControlQueue::new("exportfs-control-queue"),
             now,
+        });
+        let subscribed = {
+            let node = LockNode::new();
+            inner.session.lock(&node).ras_subscribed()
+        };
+        if subscribed {
+            let sink: Arc<dyn crate::ras::RasSink> = Arc::clone(&inner) as _;
+            crate::ras::register_ras_sink(sink);
         }
+        SessionControl { inner }
     }
 
     /// Seal and write one server callback under the ordered Control queue.
@@ -2028,22 +2299,22 @@ impl SessionControl {
         tag: u16,
         message: &Msg,
     ) -> core::result::Result<(), LeaseError> {
-        let queue_node = LockNode::new();
-        let _queue = self.queue.lock(&queue_node);
-        let packet = {
-            let node = LockNode::new();
-            let mut session = self.session.lock(&node);
-            session
-                .seal_callback_kind(kind, tag, message, (self.now)())
-                .map_err(|_| LeaseError::Conflict)?
-        };
-        let node = LockNode::new();
-        let mut io = self.io_w.lock(&node);
-        let written = io.write_msg(&packet).map_err(|_| LeaseError::Conflict)? as usize;
-        if written != packet.len() {
-            return Err(LeaseError::Conflict);
-        }
-        Ok(())
+        self.inner.queue.run(|| {
+            let (_tag, packet) = {
+                let node = LockNode::new();
+                let mut session = self.inner.session.lock(&node);
+                session
+                    .seal_callback_auto_tag(kind, tag, message, (self.inner.now)())
+                    .map_err(|_| LeaseError::Conflict)?
+            };
+            self.inner.write_packet(&packet)
+        })
+    }
+
+    /// Allocate a per-session callback tag and seal+write one proactive
+    /// `Tfault_event` under the same ordered Control queue as lease revokes.
+    pub fn send_ras_event(&self, event: RasEvent) -> core::result::Result<u16, LeaseError> {
+        self.inner.send_ras_event(event)
     }
 }
 

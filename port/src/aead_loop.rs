@@ -1707,13 +1707,19 @@ pub(crate) struct SealedWriteIo {
 
 impl MntIo for SealedWriteIo {
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+        self.write_msg_ext(buf, false)
+    }
+
+    fn write_msg_ext(&mut self, buf: &[u8], obinary: bool) -> Result<u64> {
         if buf.len() < 7 {
             return Err("aeadloop: runt client frame");
         }
         let typ = buf[4];
         let tag = u16::from_le_bytes([buf[5], buf[6]]);
         let body = &buf[7..];
-        let fid = if typ != wire::TRECLAIM && body.len() >= 4 {
+        let fid = if !matches!(typ, wire::TRECLAIM | wire::TFAULT_EVENT | wire::RFAULT_ACK)
+            && body.len() >= 4
+        {
             Some(u32::from_le_bytes([body[0], body[1], body[2], body[3]]))
         } else {
             None
@@ -1742,6 +1748,7 @@ impl MntIo for SealedWriteIo {
                 lease_gen: 0,
                 granted_mode: 0,
             }),
+            obinary: obinary && matches!(typ, wire::TOPEN | wire::TCREATE),
             ..crate::chan::tlv::Exts::default()
         };
         let packet = {
@@ -2021,6 +2028,7 @@ pub(crate) fn finish_mount(
     };
     let msize = handoff.msize;
     let features = handoff.negotiated_features();
+    let epoch = rversion_epoch(&handoff.rversion)?;
     let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
     let (mut handshake, mut raw_r, mut raw_w) =
         handoff.into_handshake(Role::Client, config);
@@ -2035,7 +2043,9 @@ pub(crate) fn finish_mount(
     )?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?, wire::RREAD, msize)?;
     let session = handshake.finish(secret);
-    Ok(wrap_sealed_with_features(session, None, None, raw_r, raw_w, msize, features))
+    let mnt = wrap_sealed_with_features(session, None, None, raw_r, raw_w, msize, features);
+    mnt.set_ras_subscription_epoch(epoch);
+    Ok(mnt)
 }
 
 /// Finish a live `9P2000.aead` client mount whose session secret comes from
@@ -2055,6 +2065,7 @@ pub(crate) fn finish_mount_noise(
     };
     let msize = handoff.msize;
     let features = handoff.negotiated_features();
+    let epoch = rversion_epoch(&handoff.rversion)?;
     let config = TransportConfig { msize, datagram_mesh: false, ..TransportConfig::default() };
     let (mut handshake, mut raw_r, mut raw_w) =
         handoff.into_handshake(Role::Client, config);
@@ -2065,8 +2076,12 @@ pub(crate) fn finish_mount_noise(
     let msg2 = rread_data(&rread)?;
     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
+    let peer = factotum.peer_node();
     let session = handshake.finish(secret);
-    Ok(wrap_sealed_with_features(session, Some(factotum), None, raw_r, raw_w, msize, features))
+    let mnt = wrap_sealed_with_features(session, Some(factotum), None, raw_r, raw_w, msize, features);
+    mnt.set_ras_peer_node(peer);
+    mnt.set_ras_subscription_epoch(epoch);
+    Ok(mnt)
 }
 
 mod certified;

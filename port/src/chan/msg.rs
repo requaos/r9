@@ -203,6 +203,16 @@ pub enum Msg {
         generation: u32,
         confirm: [u8; 32],
     },
+
+    // ---- P3 RAS callbacks (opcodes 140/141; spec §6) ---------------------
+    /// Server-initiated `Tfault_event` callback (60-byte body).
+    TfaultEvent {
+        event: crate::ras::RasEvent,
+    },
+    /// Client `Rfault_ack` callback acknowledgement (9-byte body).
+    RfaultAck {
+        ack: crate::ras::RasAck,
+    },
 }
 
 impl PartialEq for Msg {
@@ -481,6 +491,8 @@ impl PartialEq for Msg {
                     confirm: bc,
                 },
             ) => ak == bk && ag == bg && ac == bc,
+            (Msg::TfaultEvent { event: a }, Msg::TfaultEvent { event: b }) => a == b,
+            (Msg::RfaultAck { ack: a }, Msg::RfaultAck { ack: b }) => a == b,
             _ => false,
         }
     }
@@ -579,6 +591,8 @@ pub fn opcode(msg: &Msg) -> u8 {
         Msg::Rreclaim { .. } => wire::RRECLAIM,
         Msg::Trekey { .. } => wire::TREKEY,
         Msg::Rrekey { .. } => wire::RREKEY,
+        Msg::TfaultEvent { .. } => wire::TFAULT_EVENT,
+        Msg::RfaultAck { .. } => wire::RFAULT_ACK,
     }
 }
 
@@ -819,6 +833,11 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             generation,
             confirm,
         } => encode_rekey(out, *kind, *generation, confirm)?,
+        Msg::TfaultEvent { event } => {
+            event.validate().map_err(|_| "chan: invalid Tfault_event body")?;
+            out.extend_from_slice(&event.encode());
+        }
+        Msg::RfaultAck { ack } => out.extend_from_slice(&ack.encode()),
     }
     Ok(())
 }
@@ -1139,6 +1158,14 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
                 generation: cur.u32()?,
                 confirm: cur.array()?,
             }
+        }
+        wire::TFAULT_EVENT => {
+            let bytes = cur.bytes(crate::ras::RAS_EVENT_BODY_LEN)?;
+            Msg::TfaultEvent { event: crate::ras::RasEvent::decode(bytes)? }
+        }
+        wire::RFAULT_ACK => {
+            let bytes = cur.bytes(crate::ras::RFAULT_ACK_BODY_LEN)?;
+            Msg::RfaultAck { ack: crate::ras::RasAck::decode(bytes)? }
         }
         _ => return Err("chan: unknown opcode"),
     };

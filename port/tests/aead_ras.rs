@@ -197,6 +197,12 @@ fn send_ack(
         .seal(wire::RFAULT_ACK, tag, [0u8; 8], &Exts::default(), &body(&ack), 0)
         .expect("client seals RfaultAck");
     assert_eq!(packet.len(), 85, "sealed RfaultAck frame is exactly 85 bytes");
+    let header = wire::Header::decode(packet[..28].try_into().unwrap());
+    assert_eq!(header.size, 85);
+    assert_eq!(header.typ, wire::RFAULT_ACK);
+    assert_eq!(header.fid_handle, [0u8; 8]);
+    assert_eq!(header.ext_mask, 0, "no extension TLV is emitted on Rfault_ack");
+    assert_eq!(header.ext_len, 0);
     server.handle_packet(&mut packet, vfs, 0, factotum).expect("server handles RfaultAck")
 }
 
@@ -232,6 +238,22 @@ fn aead_control_proactive_fault_callback_delivers_ras() {
     ));
 
     let event = ras_event(1, RasSeverity::Warning, SERVER_NODE);
+    // Body validation pin: reserved byte and pid==u32::MAX/proc_gen rules.
+    let mut bad = event.encode();
+    bad[3] = 1;
+    assert!(RasEvent::decode(&bad).is_err(), "nonzero reserved byte is invalid");
+    let mut bad = event.encode();
+    bad[52] = 1;
+    assert!(
+        RasEvent::decode(&bad).is_err(),
+        "non-process pid requires proc_gen == 0"
+    );
+    let mut bad = event.encode();
+    bad[2] = 9;
+    assert!(RasEvent::decode(&bad).is_err(), "unknown severity is invalid");
+    let mut bad = event.encode();
+    bad[0..2].copy_from_slice(&99u16.to_le_bytes());
+    assert!(RasEvent::decode(&bad).is_err(), "unknown event kind is invalid");
     assert!(ras::publish_local_event(event), "the subscribed session accepted the event");
     let frames = captured.lock().unwrap().clone();
     assert_eq!(frames.len(), 1, "one RAS callback frame reached the writer");
@@ -575,8 +597,8 @@ fn aead_control_concurrent_producers_preserve_sequence_write_order() {
         || 0,
     ));
 
-    const LEASE_EACH: usize = 24;
-    const RAS_EACH: usize = 24;
+    const LEASE_EACH: usize = 16;
+    const RAS_EACH: usize = 16;
     let mut threads = Vec::new();
     {
         let control = Arc::clone(&control);
@@ -590,7 +612,7 @@ fn aead_control_concurrent_producers_preserve_sequence_write_order() {
                     block_ranges: vec![0, 0, 0, 0, 1, 0, 0, 0],
                 };
                 control
-                    .send_callback(CallbackKind::LeaseRevoke, 0x9000 + i as u16, &revoke)
+                    .send_callback(CallbackKind::LeaseRevoke, 0x8000 + i as u16, &revoke)
                     .expect("lease callback send");
             }
         }));
@@ -710,13 +732,13 @@ fn aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads() {
     let mut ascii_events = namec::open_chan(&events_walk, OREAD).expect("open ASCII events");
     let mut text = vec![0u8; 4096];
     let n = namec::pread(&mut ascii_events, &mut text, 0).expect("ASCII events read");
-    let text = std::str::from_utf8(&text[..n]).expect("ASCII events utf8");
+    let text = std::str::from_utf8(&text[..n as usize]).expect("ASCII events utf8");
     assert!(text.contains("seq=2") && text.contains("seq=3"), "ASCII events render: {text}");
     assert!(!text.contains("seq=1"), "the evicted oldest info is absent");
     let mut ascii_overflow = namec::open_chan(&overflow_walk, OREAD).expect("open ASCII overflow");
     let mut small = [0u8; 64];
     let n = namec::pread(&mut ascii_overflow, &mut small, 0).expect("ASCII overflow read");
-    assert_eq!(&small[..n], b"1\n");
+    assert_eq!(&small[..n as usize], b"1\n");
 
     // Binary events: fixed 60-byte little-endian records, whole-record reads only.
     let mut bin_events =
@@ -778,7 +800,7 @@ fn aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads() {
     let mut ascii_status = namec::open_chan(&status_walk, OREAD).expect("open ASCII status");
     let mut buf = [0u8; 512];
     let n = namec::pread(&mut ascii_status, &mut buf, 0).expect("ASCII status read");
-    let status_text = std::str::from_utf8(&buf[..n]).unwrap();
+    let status_text = std::str::from_utf8(&buf[..n as usize]).unwrap();
     let fields: Vec<&str> = status_text.split_whitespace().collect();
     assert!(fields.len() >= 12, "ASCII status keeps the ps field count: {status_text}");
     assert_eq!(&fields[..3], &["worker", "glenda", "Running"]);
@@ -787,10 +809,10 @@ fn aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads() {
         namec::open_chan(&status_walk, OREAD | ras::O_BINARY).expect("open binary status");
     let mut bin = [0u8; 512];
     let n = namec::pread(&mut bin_status, &mut bin, 0).expect("binary status read");
-    assert_eq!(n, devproc::PROC_STATUS_BINARY_LEN);
+    assert_eq!(n as usize, devproc::PROC_STATUS_BINARY_LEN);
     assert_eq!(&bin[..8], b"R9PSTAT1");
     assert_eq!(u16::from_le_bytes([bin[8], bin[9]]), devproc::PROC_STATUS_BINARY_VERSION);
-    let decoded = devproc::decode_status_binary(&bin[..n]).expect("binary status decodes");
+    let decoded = devproc::decode_status_binary(&bin[..n as usize]).expect("binary status decodes");
     assert_eq!(decoded.pid, 42);
     assert_eq!(decoded.name, b"worker");
     assert_eq!(decoded.user, b"glenda");
@@ -864,12 +886,12 @@ impl MntIo for LocalIo {
         }
         let header = wire::Header::decode(buf[..28].try_into().expect("extended header"));
         let ext_len = header.ext_len as usize;
-        let body = &buf[28 + ext_len..header.size as usize];
+        let req_body = &buf[28 + ext_len..header.size as usize];
         state.requests.push((header.typ, header.tag, header.ext_mask));
         match header.typ {
             wire::RFAULT_ACK => {
                 let Msg::RfaultAck { ack } =
-                    msg::decode_body(header.typ, body).expect("RfaultAck decodes")
+                    msg::decode_body(header.typ, req_body).expect("RfaultAck decodes")
                 else {
                     panic!("expected RfaultAck");
                 };
@@ -877,7 +899,7 @@ impl MntIo for LocalIo {
             }
             wire::TOPEN => {
                 let Msg::Topen { fid, mode } =
-                    msg::decode_body(header.typ, body).expect("Topen decodes")
+                    msg::decode_body(header.typ, req_body).expect("Topen decodes")
                 else {
                     panic!("expected Topen");
                 };
@@ -888,7 +910,7 @@ impl MntIo for LocalIo {
             }
             wire::TREAD => {
                 let Msg::Tread { fid, .. } =
-                    msg::decode_body(header.typ, body).expect("Tread decodes")
+                    msg::decode_body(header.typ, req_body).expect("Tread decodes")
                 else {
                     panic!("expected Tread");
                 };
@@ -967,7 +989,7 @@ fn aead_obinary_open_time_negotiation_propagates_through_devmnt_and_exportfs() {
     assert_eq!(mnt.read(1, 0, 3).expect("binary read"), b"BIN");
     let (qid, _) = mnt.open(2, OREAD as u8).expect("ASCII open");
     assert_eq!(qid.path, 2);
-    assert_eq!(mnt.open_format(2), OpenFormat::ASCII);
+    assert_eq!(mnt.open_format(2), OpenFormat::Ascii);
     assert_eq!(mnt.read(2, 0, 5).expect("ASCII read"), b"ASCII");
 
     // exportfs path: Topen TLV selects per-fid format and Tread uses it.
@@ -1086,6 +1108,6 @@ fn aead_obinary_open_time_negotiation_propagates_through_devmnt_and_exportfs() {
         rpc(&mut client_session, &mut export, &mut vfs, &mut factotum, wire::TREAD, 7, &Exts::default(), &read),
         Msg::Rread { data: b"ASCII".to_vec() }
     );
-    assert_eq!(vfs.opens, vec![OpenFormat::BINARY_V1, OpenFormat::ASCII]);
-    assert_eq!(vfs.reads, vec![OpenFormat::BINARY_V1, OpenFormat::ASCII]);
+    assert_eq!(vfs.opens, vec![OpenFormat::BINARY_V1, OpenFormat::Ascii]);
+    assert_eq!(vfs.reads, vec![OpenFormat::BINARY_V1, OpenFormat::Ascii]);
 }

@@ -173,6 +173,7 @@ fn device_name(dev: usize) -> &'static [u8] {
         DEV_AUDIO => b"#A",
         DEV_VIRTIO_PORT => b"#P",
         DEV_VM => b"#V",
+        crate::devras::DEV_RAS => b"#r",
         _ => b"#?",
     }
 }
@@ -187,6 +188,7 @@ fn is_single_instance_device(dev: usize) -> bool {
         dev,
         DEV_CONS
             | DEV_PROC
+            | crate::devras::DEV_RAS
             | DEV_ENV
             | DEV_ETHER
             | DEV_IP

@@ -172,7 +172,7 @@ fn aead_wire_header_encode_refuses_oversize() {
 
 /// The registry written by hand from fcall.h (100 to 127, `Terror` 106
 /// illegal) and RFC section 6.1 (130 to 137), plus P3's re-key pair.
-const REGISTRY: [(u8, &str); 37] = [
+const REGISTRY: [(u8, &str); 39] = [
     (100, "Tversion"),
     (101, "Rversion"),
     (102, "Tauth"),
@@ -937,6 +937,25 @@ feature_mask: None
             kind: msg::REKEY_ACK,
             generation: 42,
             confirm: [0x22; 32],
+        },
+        wire::TFAULT_EVENT => Msg::TfaultEvent {
+            event: port::ras::RasEvent {
+                event_kind: port::ras::RasEventKind::ThermalPower,
+                severity: port::ras::RasSeverity::Warning,
+                affected_id: 7,
+                source_node_id: [0x33; 16],
+                event_seq: 9,
+                timestamp_ns: 11,
+                eta_ns: u64::MAX,
+                pid: u32::MAX,
+                proc_gen: 0,
+            },
+        },
+        wire::RFAULT_ACK => Msg::RfaultAck {
+            ack: port::ras::RasAck {
+                event_seq: 9,
+                status: port::ras::RasAckStatus::Accepted,
+            },
         },
         _ => panic!("no sample message for opcode {typ}"),
     }

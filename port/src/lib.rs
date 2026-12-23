@@ -65,6 +65,8 @@ pub mod devpipe;
 #[forbid(unsafe_code)]
 pub mod devproc;
 #[forbid(unsafe_code)]
+pub mod devras;
+#[forbid(unsafe_code)]
 pub mod proc_mig;
 #[forbid(unsafe_code)] pub mod principal;
 #[forbid(unsafe_code)]
