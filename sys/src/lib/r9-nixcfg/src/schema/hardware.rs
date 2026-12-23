@@ -55,11 +55,19 @@ const SOC_DRIVERS: OptionNode = group(&[
     ("bcm2711Aux", DRIVER_ENABLE),
 ]);
 
+const GPU_DRIVERS: OptionNode = group(&[("mali", DRIVER_ENABLE)]);
+
 const DISPLAY_DRIVERS: OptionNode = group(&[
     ("simplefb", DRIVER_ENABLE),
     ("vc4", DRIVER_ENABLE),
     ("v3d", DRIVER_ENABLE),
+    ("vop2", DRIVER_ENABLE),
+    ("rockchipHdmi", DRIVER_ENABLE),
+    ("rockchipDp", DRIVER_ENABLE),
+    ("lt8711uxd", DRIVER_ENABLE),
 ]);
+
+const NPU_DRIVERS: OptionNode = group(&[("rknn", DRIVER_ENABLE)]);
 
 const MEDIA_DRIVERS: OptionNode =
     group(&[("bcm2711Hevc", DRIVER_ENABLE), ("bcm2711Unicam", DRIVER_ENABLE)]);
@@ -75,7 +83,9 @@ const HARDWARE_DRIVERS: OptionNode = group(&[
     ("serial", SERIAL_DRIVERS),
     ("irq", IRQ_DRIVERS),
     ("soc", SOC_DRIVERS),
+    ("gpu", GPU_DRIVERS),
     ("display", DISPLAY_DRIVERS),
+    ("npu", NPU_DRIVERS),
     ("media", MEDIA_DRIVERS),
     ("audio", AUDIO_DRIVERS),
 ]);
@@ -149,9 +159,27 @@ const DRIVER_DEFS: &[DriverDef] = &[
     DriverDef { key: "soc.k1", feature: "drv-k1-soc", required_arch: Some("riscv64") },
     DriverDef { key: "soc.k1Aux", feature: "drv-k1-aux", required_arch: Some("riscv64") },
     DriverDef { key: "soc.bcm2711Aux", feature: "drv-bcm2711-aux", required_arch: Some("aarch64") },
+    DriverDef { key: "gpu.mali", feature: "drv-mali", required_arch: Some("aarch64") },
     DriverDef { key: "display.simplefb", feature: "drv-simplefb", required_arch: None },
     DriverDef { key: "display.vc4", feature: "drv-vc4-display", required_arch: Some("aarch64") },
     DriverDef { key: "display.v3d", feature: "drv-v3d", required_arch: Some("aarch64") },
+    DriverDef { key: "display.vop2", feature: "drv-vop2", required_arch: Some("aarch64") },
+    DriverDef {
+        key: "display.rockchipHdmi",
+        feature: "drv-rockchip-hdmi",
+        required_arch: Some("aarch64"),
+    },
+    DriverDef {
+        key: "display.rockchipDp",
+        feature: "drv-rockchip-dp",
+        required_arch: Some("aarch64"),
+    },
+    DriverDef {
+        key: "display.lt8711uxd",
+        feature: "drv-lt8711uxd",
+        required_arch: Some("aarch64"),
+    },
+    DriverDef { key: "npu.rknn", feature: "drv-rknn", required_arch: Some("aarch64") },
     DriverDef { key: "media.bcm2711Hevc", feature: "drv-bcm2711-hevc", required_arch: Some("aarch64") },
     DriverDef {
         key: "media.bcm2711Unicam",
@@ -218,10 +246,24 @@ pub struct SocDriversSpec {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuDriversSpec {
+    pub mali: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayDriversSpec {
     pub simplefb: bool,
     pub vc4: bool,
     pub v3d: bool,
+    pub vop2: bool,
+    pub rockchip_hdmi: bool,
+    pub rockchip_dp: bool,
+    pub lt8711uxd: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NpuDriversSpec {
+    pub rknn: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -245,7 +287,9 @@ pub struct HardwareDriversSpec {
     pub serial: SerialDriversSpec,
     pub irq: IrqDriversSpec,
     pub soc: SocDriversSpec,
+    pub gpu: GpuDriversSpec,
     pub display: DisplayDriversSpec,
+    pub npu: NpuDriversSpec,
     pub media: MediaDriversSpec,
     pub audio: AudioDriversSpec,
 }
@@ -280,9 +324,15 @@ impl HardwareDriversSpec {
             "soc.k1" => self.soc.k1,
             "soc.k1Aux" => self.soc.k1_aux,
             "soc.bcm2711Aux" => self.soc.bcm2711_aux,
+            "gpu.mali" => self.gpu.mali,
             "display.simplefb" => self.display.simplefb,
             "display.vc4" => self.display.vc4,
             "display.v3d" => self.display.v3d,
+            "display.vop2" => self.display.vop2,
+            "display.rockchipHdmi" => self.display.rockchip_hdmi,
+            "display.rockchipDp" => self.display.rockchip_dp,
+            "display.lt8711uxd" => self.display.lt8711uxd,
+            "npu.rknn" => self.npu.rknn,
             "media.bcm2711Hevc" => self.media.bcm2711_hevc,
             "media.bcm2711Unicam" => self.media.bcm2711_unicam,
             "audio.es8388" => self.audio.es8388,
@@ -436,7 +486,9 @@ pub(super) fn extract_hardware(
     let serial = get_submap(&drivers_map, "serial")?;
     let irq = get_submap(&drivers_map, "irq")?;
     let soc = get_submap(&drivers_map, "soc")?;
+    let gpu = get_submap(&drivers_map, "gpu")?;
     let display = get_submap(&drivers_map, "display")?;
+    let npu = get_submap(&drivers_map, "npu")?;
     let media = get_submap(&drivers_map, "media")?;
     let audio = get_submap(&drivers_map, "audio")?;
 
@@ -480,11 +532,17 @@ pub(super) fn extract_hardware(
             k1_aux: driver_enabled(&soc, "soc", "k1Aux")?,
             bcm2711_aux: driver_enabled(&soc, "soc", "bcm2711Aux")?,
         },
+        gpu: GpuDriversSpec { mali: driver_enabled(&gpu, "gpu", "mali")? },
         display: DisplayDriversSpec {
             simplefb: driver_enabled(&display, "display", "simplefb")?,
             vc4: driver_enabled(&display, "display", "vc4")?,
             v3d: driver_enabled(&display, "display", "v3d")?,
+            vop2: driver_enabled(&display, "display", "vop2")?,
+            rockchip_hdmi: driver_enabled(&display, "display", "rockchipHdmi")?,
+            rockchip_dp: driver_enabled(&display, "display", "rockchipDp")?,
+            lt8711uxd: driver_enabled(&display, "display", "lt8711uxd")?,
         },
+        npu: NpuDriversSpec { rknn: driver_enabled(&npu, "npu", "rknn")? },
         media: MediaDriversSpec {
             bcm2711_hevc: driver_enabled(&media, "media", "bcm2711Hevc")?,
             bcm2711_unicam: driver_enabled(&media, "media", "bcm2711Unicam")?,
@@ -553,7 +611,13 @@ pub(super) fn hardware_json(hardware: &HardwareSpec) -> String {
         ("simplefb", enable(drivers.display.simplefb)),
         ("vc4", enable(drivers.display.vc4)),
         ("v3d", enable(drivers.display.v3d)),
+        ("vop2", enable(drivers.display.vop2)),
+        ("rockchipHdmi", enable(drivers.display.rockchip_hdmi)),
+        ("rockchipDp", enable(drivers.display.rockchip_dp)),
+        ("lt8711uxd", enable(drivers.display.lt8711uxd)),
     ]);
+    let gpu_json = json_object(vec![("mali", enable(drivers.gpu.mali))]);
+    let npu_json = json_object(vec![("rknn", enable(drivers.npu.rknn))]);
     let media_json = json_object(vec![
         ("bcm2711Hevc", enable(drivers.media.bcm2711_hevc)),
         ("bcm2711Unicam", enable(drivers.media.bcm2711_unicam)),
@@ -571,7 +635,9 @@ pub(super) fn hardware_json(hardware: &HardwareSpec) -> String {
         ("serial", serial_json),
         ("irq", irq_json),
         ("soc", soc_json),
+        ("gpu", gpu_json),
         ("display", display_json),
+        ("npu", npu_json),
         ("media", media_json),
         ("audio", audio_json),
     ]);
@@ -911,7 +977,7 @@ mod tests {
             ]
         );
 
-        let hw = HardwareSpec {
+        let mut hw = HardwareSpec {
             platform: "orangepi5pro".to_owned(),
             dtb: None,
             drivers: enabled,
@@ -919,6 +985,7 @@ mod tests {
             kernel_features: Vec::new(),
         };
         assert!(hw.validate(Arch::Aarch64).is_ok());
+        hw.platform = "virt".to_owned();
         expect_code(hw.validate(Arch::X86_64), "E_HW_DRIVER_ARCH");
     }
 

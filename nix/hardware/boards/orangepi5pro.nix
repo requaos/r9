@@ -21,7 +21,15 @@
       xhci.enable = lib.mkDefault true;
       usbHid.enable = lib.mkDefault true;
     };
-    display.simplefb.enable = lib.mkDefault true;
+    gpu.mali.enable = lib.mkDefault false;
+    display = {
+      simplefb.enable = lib.mkDefault true;
+      vop2.enable = lib.mkDefault false;
+      rockchipHdmi.enable = lib.mkDefault false;
+      rockchipDp.enable = lib.mkDefault false;
+      lt8711uxd.enable = lib.mkDefault false;
+    };
+    npu.rknn.enable = lib.mkDefault false;
     audio.es8388.enable = lib.mkDefault true;
   };
 }

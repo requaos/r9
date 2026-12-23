@@ -109,10 +109,20 @@ in
         k1Aux.enable = mkEnableOption "SpacemiT K1 auxiliary drivers";
         bcm2711Aux.enable = mkEnableOption "BCM2711 auxiliary drivers";
       };
+      gpu = {
+        mali.enable = mkEnableOption "Mali-G610 GPU driver";
+      };
       display = {
         simplefb.enable = mkEnableOption "simple framebuffer driver";
         vc4.enable = mkEnableOption "VC4 display driver";
         v3d.enable = mkEnableOption "V3D GPU driver";
+        vop2.enable = mkEnableOption "Rockchip VOP2 display controller driver";
+        rockchipHdmi.enable = mkEnableOption "Rockchip native HDMI QP/HDPTX driver";
+        rockchipDp.enable = mkEnableOption "Rockchip DP TX display driver";
+        lt8711uxd.enable = mkEnableOption "Lontium LT8711UXD bridge driver";
+      };
+      npu = {
+        rknn.enable = mkEnableOption "RKNN compute-only NPU driver";
       };
       media = {
         bcm2711Hevc.enable = mkEnableOption "BCM2711 HEVC media driver";

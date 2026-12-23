@@ -320,10 +320,20 @@ in
                     k1Aux = { enable = config.hardware.drivers.soc.k1Aux.enable; };
                     bcm2711Aux = { enable = config.hardware.drivers.soc.bcm2711Aux.enable; };
                   };
+                  gpu = {
+                    mali = { enable = config.hardware.drivers.gpu.mali.enable; };
+                  };
                   display = {
                     simplefb = { enable = config.hardware.drivers.display.simplefb.enable; };
                     vc4 = { enable = config.hardware.drivers.display.vc4.enable; };
                     v3d = { enable = config.hardware.drivers.display.v3d.enable; };
+                    vop2 = { enable = config.hardware.drivers.display.vop2.enable; };
+                    rockchipHdmi = { enable = config.hardware.drivers.display.rockchipHdmi.enable; };
+                    rockchipDp = { enable = config.hardware.drivers.display.rockchipDp.enable; };
+                    lt8711uxd = { enable = config.hardware.drivers.display.lt8711uxd.enable; };
+                  };
+                  npu = {
+                    rknn = { enable = config.hardware.drivers.npu.rknn.enable; };
                   };
                   media = {
                     bcm2711Hevc = { enable = config.hardware.drivers.media.bcm2711Hevc.enable; };

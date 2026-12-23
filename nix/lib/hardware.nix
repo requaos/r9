@@ -31,9 +31,15 @@ let
     { subsystem = "soc"; driver = "k1"; feature = "drv-k1-soc"; requiredArch = "riscv64"; }
     { subsystem = "soc"; driver = "k1Aux"; feature = "drv-k1-aux"; requiredArch = "riscv64"; }
     { subsystem = "soc"; driver = "bcm2711Aux"; feature = "drv-bcm2711-aux"; requiredArch = "aarch64"; }
+    { subsystem = "gpu"; driver = "mali"; feature = "drv-mali"; requiredArch = "aarch64"; }
     { subsystem = "display"; driver = "simplefb"; feature = "drv-simplefb"; requiredArch = null; }
     { subsystem = "display"; driver = "vc4"; feature = "drv-vc4-display"; requiredArch = "aarch64"; }
     { subsystem = "display"; driver = "v3d"; feature = "drv-v3d"; requiredArch = "aarch64"; }
+    { subsystem = "display"; driver = "vop2"; feature = "drv-vop2"; requiredArch = "aarch64"; }
+    { subsystem = "display"; driver = "rockchipHdmi"; feature = "drv-rockchip-hdmi"; requiredArch = "aarch64"; }
+    { subsystem = "display"; driver = "rockchipDp"; feature = "drv-rockchip-dp"; requiredArch = "aarch64"; }
+    { subsystem = "display"; driver = "lt8711uxd"; feature = "drv-lt8711uxd"; requiredArch = "aarch64"; }
+    { subsystem = "npu"; driver = "rknn"; feature = "drv-rknn"; requiredArch = "aarch64"; }
     { subsystem = "media"; driver = "bcm2711Hevc"; feature = "drv-bcm2711-hevc"; requiredArch = "aarch64"; }
     { subsystem = "media"; driver = "bcm2711Unicam"; feature = "drv-bcm2711-unicam"; requiredArch = "aarch64"; }
     { subsystem = "audio"; driver = "es8388"; feature = "drv-es8388"; requiredArch = null; }
