@@ -539,6 +539,27 @@ pub enum SealError {
     Backpressure,
 }
 
+/// Why a packet emitted by `poll_timers_detailed` was generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerPacketKind {
+    /// A retained BulkPage frame passed its retransmission deadline.
+    TimeoutRetransmit,
+    /// A NACK named a retained BulkPage frame for immediate retransmission.
+    NackRetransmit,
+    /// A coalesced standalone Metadata ACK/NACK.
+    StandaloneAck,
+}
+
+/// One inner packet emitted by the P1 reliability timers, tagged with its
+/// reason so route-aware adapters can distinguish timeouts from NACKs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerPacket {
+    /// Why the packet was generated.
+    pub kind: TimerPacketKind,
+    /// The exact inner packet bytes.
+    pub packet: Vec<u8>,
+}
+
 /// The mutable sending side one direction owns: the direction's keys and the
 /// next sequence number (D-21).
 struct SendState {
@@ -1660,6 +1681,16 @@ impl Session {
     /// Metadata.  Returned packets are the exact inner packets to write (the
     /// outer route shim may be added by the caller).
     pub fn poll_timers(&mut self, now: u64) -> core::result::Result<Vec<Vec<u8>>, Closed> {
+        Ok(self
+            .poll_timers_detailed(now)?
+            .into_iter()
+            .map(|timer| timer.packet)
+            .collect())
+    }
+
+    /// [`Self::poll_timers`] with each emitted packet tagged by its reason so
+    /// route health/failover can treat a timeout differently from a NACK.
+    pub fn poll_timers_detailed(&mut self, now: u64) -> core::result::Result<Vec<TimerPacket>, Closed> {
         if !self.authenticated {
             return Err(Closed);
         }
@@ -1671,19 +1702,25 @@ impl Session {
             self.fail();
             return Err(Closed);
         }
-        let mut packets = core::mem::take(&mut self.pending_retransmits);
+        let mut packets: Vec<TimerPacket> = core::mem::take(&mut self.pending_retransmits)
+            .into_iter()
+            .map(|packet| TimerPacket { kind: TimerPacketKind::NackRetransmit, packet })
+            .collect();
         if self.config.features & FEAT_SACK_NACK == 0 {
             return Ok(packets);
         }
         let mut due = self.send.take_due_retransmissions(now);
-        packets.append(&mut due);
+        packets.extend(
+            due.drain(..)
+                .map(|packet| TimerPacket { kind: TimerPacketKind::TimeoutRetransmit, packet }),
+        );
         let direction = self.recv_direction();
         let generation = self.recv_generation();
         loop {
             let due = self.recv_reliable.due_standalone(direction, generation, now);
             let Some((ack, _nack)) = due else { break };
             let packet = self.seal_standalone_ack(ack)?;
-            packets.push(packet);
+            packets.push(TimerPacket { kind: TimerPacketKind::StandaloneAck, packet });
         }
         Ok(packets)
     }

@@ -1,10 +1,11 @@
 //! Reliable BulkPage ACK/NACK state, exact-byte retention, and timer math
 //! (locked specification §3; implementation plan P1.2–P1.8).
 //!
-//! Every keyed identity is `(session implicit, direction, generation,
-//! MeshLane::BulkPage, seq_nonce)`.  `stream_id` never appears here: transport
-//! acknowledgement is distinct from stream cursor accounting, replay windows
-//! and VFS commit state.
+//! Every transport identity is `(session implicit, direction, generation,
+//! MeshLane::BulkPage, seq_nonce)`.  Multipath adds a bounded per-stream/RPC
+//! one-outstanding tracker (`StreamOutstanding`), but transport acknowledgement
+//! remains distinct from stream cursor accounting, replay windows and VFS
+//! commit state.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -28,6 +29,8 @@ pub const NACK_HISTORY_MAX: usize = 128;
 pub const NACK_RATE_LIMIT_COUNT: u32 = 16;
 /// Aggregate NACK rate-limit window.
 pub const NACK_RATE_LIMIT_WINDOW_MS: u64 = 100;
+/// Maximum distinct stream/RPC affinity keys with one outstanding frame.
+pub const STREAM_OUTSTANDING_MAX: usize = 256;
 
 /// Reliability state-machine failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +45,10 @@ pub enum ReliabilityError {
     RetainedByteLimit,
     /// The configured retained-byte budget exceeds the hard ceiling.
     InvalidRetentionLimit,
+    /// The stream/RPC already has one unacknowledged data frame.
+    StreamBusy,
+    /// The bounded stream/RPC outstanding table is full.
+    StreamTableFull,
 }
 
 /// Full transport identity of one BulkPage frame.
@@ -503,6 +510,128 @@ impl RttEstimator {
     /// Current base RTO used for retransmission deadlines.
     pub const fn base_rto_ms(&self) -> u64 {
         self.base_rto_ms
+    }
+
+    /// Smoothed RTT sample, if one has been observed.
+    pub const fn srtt_ms(&self) -> Option<u64> {
+        self.srtt_ms
+    }
+
+    /// Smoothed RTT variance in milliseconds.
+    pub const fn rttvar_ms(&self) -> u64 {
+        self.rttvar_ms
+    }
+}
+
+/// One unacknowledged BulkPage data frame per stream/RPC (spec §4).
+///
+/// The tracker is bounded (`STREAM_OUTSTANDING_MAX` entries), keyed by an
+/// opaque caller affinity key (stream id or RPC tag) and maps that key to
+/// the transport sequence of its single outstanding frame.  Additional frames
+/// for the same key are refused with [`ReliabilityError::StreamBusy`] until
+/// the sequence retires by ACK or is reconciled away.
+#[derive(Clone, Debug)]
+pub struct StreamOutstanding {
+    by_key: BTreeMap<u64, u64>,
+    by_seq: BTreeMap<u64, u64>,
+    max_keys: usize,
+}
+
+impl Default for StreamOutstanding {
+    fn default() -> StreamOutstanding {
+        StreamOutstanding::new()
+    }
+}
+
+impl StreamOutstanding {
+    /// An empty tracker bounded to [`STREAM_OUTSTANDING_MAX`] keys.
+    pub fn new() -> StreamOutstanding {
+        StreamOutstanding {
+            by_key: BTreeMap::new(),
+            by_seq: BTreeMap::new(),
+            max_keys: STREAM_OUTSTANDING_MAX,
+        }
+    }
+
+    /// An empty tracker with an explicit bounded key limit.
+    pub fn with_limit(max_keys: usize) -> StreamOutstanding {
+        StreamOutstanding {
+            by_key: BTreeMap::new(),
+            by_seq: BTreeMap::new(),
+            max_keys: max_keys.min(STREAM_OUTSTANDING_MAX),
+        }
+    }
+
+    /// Admit `seq` as the single outstanding frame for `key`.
+    pub fn admit(&mut self, key: u64, seq: u64) -> Result<(), ReliabilityError> {
+        if self.by_key.contains_key(&key) {
+            return Err(ReliabilityError::StreamBusy);
+        }
+        if self.by_key.len() >= self.max_keys {
+            return Err(ReliabilityError::StreamTableFull);
+        }
+        self.by_key.insert(key, seq);
+        self.by_seq.insert(seq, key);
+        Ok(())
+    }
+
+    /// The outstanding sequence for `key`, if any.
+    pub fn outstanding(&self, key: u64) -> Option<u64> {
+        self.by_key.get(&key).copied()
+    }
+
+    /// Whether `key` currently has an unacknowledged frame.
+    pub fn is_busy(&self, key: u64) -> bool {
+        self.by_key.contains_key(&key)
+    }
+
+    /// Retire `seq` if it is the outstanding frame for `key`.
+    pub fn retire(&mut self, key: u64, seq: u64) -> bool {
+        if self.by_key.get(&key) != Some(&seq) {
+            return false;
+        }
+        self.by_key.remove(&key);
+        self.by_seq.remove(&seq);
+        true
+    }
+
+    /// Retire any key waiting on `seq` (used after ACK retirement).
+    pub fn retire_seq(&mut self, seq: u64) -> Option<u64> {
+        let key = self.by_seq.remove(&seq)?;
+        if self.by_key.get(&key) == Some(&seq) {
+            self.by_key.remove(&key);
+        }
+        Some(key)
+    }
+
+    /// Retire every outstanding sequence not present in `retained`.
+    pub fn retain_seqs(&mut self, retained: &[u64]) -> usize {
+        let retired: Vec<u64> = self
+            .by_seq
+            .keys()
+            .filter(|seq| !retained.contains(seq))
+            .copied()
+            .collect();
+        for seq in &retired {
+            let _ = self.retire_seq(*seq);
+        }
+        retired.len()
+    }
+
+    /// Number of keys with an outstanding frame.
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// Whether no key is outstanding.
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    /// Drop every outstanding entry.
+    pub fn clear(&mut self) {
+        self.by_key.clear();
+        self.by_seq.clear();
     }
 }
 

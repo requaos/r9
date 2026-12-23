@@ -4089,7 +4089,12 @@ fn aead_transport_mesh_route_payload_mac_failure_keeps_detailed_reject() {
     assert!(!reject.duplicate);
     assert!(reject.payload_mac_failed);
     assert_eq!(server.endpoint(), server_ep, "a failed payload MAC never moves the endpoint");
-    assert_eq!(server.path_epoch(), 1, "a failed payload MAC never bumps path_epoch");
+    assert_eq!(
+        server.path_epoch(),
+        server.session().generation() as u16,
+        "path_epoch is the truncated rekey generation and never moves on ingress failure"
+    );
+    assert_eq!(server.path_epoch(), 0, "initial rekey generation is zero");
     assert_eq!(server.last_reject(), Some(reject));
     assert!(!server.is_closed(), "mesh route receive is lossy on ingress failure");
 }
