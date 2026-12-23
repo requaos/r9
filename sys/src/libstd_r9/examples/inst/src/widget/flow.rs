@@ -2690,4 +2690,3 @@ pub fn summary_paragraph_for_page(page: Page) -> &'static str {
 pub fn ascii_wrap(text: &str, max_chars: usize) -> Vec<String> {
     super::text::wrap_text(text, max_chars)
 }
-
