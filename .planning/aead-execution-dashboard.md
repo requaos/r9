@@ -18,8 +18,10 @@
 | P0.7 Async idle callback pump | TODO | `aead/p0-callbacks` | callback owner | `port/src/{devmnt.rs,aead_loop.rs,kproc.rs}`, arch tick hooks | - | - | no deadlock; ordered concurrent producers |
 | P0.8 Monotonic timer + explicit datagram config | TODO | `aead/p0-transport` | transport owner | `port/src/{clock.rs,chan/transport.rs,devmnt.rs,exportfs.rs}`, arch timer hooks | - | - | idle server driving; explicit datagram mode |
 | P0.9 r9term advisory skip + userland regressions | TODO | `aead/p0-userland` | userland owner | `tools/r9term/crates/r9term-proto/src/mux.rs`, r9-9p `tlv.rs`, `port/tests/aead_tlv.rs` | - | - | keep r9-9p skip behavior; stop using bit 9 |
-| P0.10 Threat model, RFC status matrix, docs | TODO | `aead/p0-docs` | docs owner | `docs/threat-model.md`, `.planning/rfc-9p2000-aead.md`, `HowItWorks.md` | - | - | P0 RFC landing only |
-| P0.11 Roadmap/requirements/state registration | TODO | `aead/p0-docs` | docs owner | `.planning/{ROADMAP,REQUIREMENTS,STATE}.md` | - | - | no reuse of completed phase numbers |
+| P0.10 Threat model, RFC status matrix, docs | DONE (`4f34715f`) | `aead/p0-docs` | docs owner | `docs/threat-model.md`, `.planning/rfc-9p2000-aead.md`, `HowItWorks.md` | - | - | P0 RFC landing only: §6.1.1 version tails/registry, §6.3.3 checked range validation, Appendix A.1/A.2/A.3; dated threat-model P0 section; HowItWorks P0 subsection; feature bits remain zero/disabled |
+| P0.11 Roadmap/requirements/state registration | DONE (`07ab2393`) | `aead/p0-docs` | docs owner | `.planning/{ROADMAP,REQUIREMENTS,STATE}.md` | - | - | no reuse of completed phase numbers; new v4.2 phases 21-30 + AEAD-01..AEAD-10 + append-only STATE note |
+
+**Execution intake mapping (P0.11, 2026-12-23):** local labels map to new GSD phases P0 -> 21, P1 -> 22, P2 -> 23, P3 -> 24, P4A -> 25, P4B -> 26, P5A -> 27, P5B -> 28, P6A -> 29, P6C -> 30; P6B is future work requiring a separately locked manifest specification (no phase/requirement ID yet). Requirement IDs `AEAD-01`..`AEAD-10` are registered in `.planning/REQUIREMENTS.md` with traceability rows, and all phase gate names from the implementation plan are listed under Phases 21-30 in `.planning/ROADMAP.md`. Phase 21 (P0) is in progress; all other new phases are Planned.
 | P0 RED gate pins | TODO | `aead/p0-red` | RED-test owner | new `port/tests/aead_p0_resilience.rs` + userland tests | - | - | all P0 gate names |
 | P0 xtask registration | TODO | `aead/p0-integration` | integration owner | `xtask/src/test9p.rs` | - | - | register new test target + count tests |
 
@@ -64,3 +66,5 @@
 |---|---|---|---|
 | `f2230594` | baseline | spec/plan/RFC wire alignment baseline | - |
 | `915c1e4a` | baseline | P0 shared skeleton modules + version-tail fields | `cargo check -p port --tests` GREEN |
+| `07ab2393` | `aead/p0-docs` | P0.11: register resilience program phases 21-30, `AEAD-01`..`AEAD-10`, append-only STATE intake note | `git diff --check` PASS |
+| `4f34715f` | `aead/p0-docs` | P0.10: RFC §6.1.1/§6.3.3/Appendix A.1-A.3, dated threat-model P0 section, HowItWorks P0 subsection | `git diff --check` PASS |
