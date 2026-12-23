@@ -23,9 +23,42 @@ use super::qpu::{
 };
 
 const ATLAS_DIM: u32 = 1024;
+const ATLAS_TILE_MAX: u32 = 128;
+const ATLAS_PAD: u32 = 2;
+
+/// Smallest power-of-two atlas dimension (at least 1024) whose polychrome
+/// plane can hold every 128px GUI tile of a `width` x `height` window with
+/// the atlas's two-pixel tile padding.  A 1280x720 screen stays at 1024;
+/// 1920x1080 needs 2048 so the full-screen GUI is not marked oversized.
+fn atlas_dim_for(width: u32, height: u32) -> u32 {
+    let width = width.max(1);
+    let height = height.max(1);
+    let mut total = 0u64;
+    let mut y = 0u32;
+    while y < height {
+        let th = (height - y).min(ATLAS_TILE_MAX);
+        let mut x = 0u32;
+        while x < width {
+            let tw = (width - x).min(ATLAS_TILE_MAX);
+            total = total.saturating_add(u64::from(tw + ATLAS_PAD) * u64::from(th + ATLAS_PAD));
+            x = x.saturating_add(ATLAS_TILE_MAX);
+        }
+        y = y.saturating_add(ATLAS_TILE_MAX);
+    }
+    let mut dim = ATLAS_DIM;
+    while u64::from(dim) * u64::from(dim) < total && dim < 4096 {
+        dim *= 2;
+    }
+    dim
+}
+
+#[cfg(test)]
 const ATLAS_BPP_POLY: u32 = 4;
+#[cfg(test)]
 const ATLAS_BPP_MONO: u32 = 1;
+#[cfg(test)]
 const ATLAS_MONO_BYTES: u32 = ATLAS_DIM * ATLAS_DIM * ATLAS_BPP_MONO;
+#[cfg(test)]
 const ATLAS_POLY_BYTES: u32 = ATLAS_DIM * ATLAS_DIM * ATLAS_BPP_POLY;
 
 const CODE_OFF_CS: u32 = 0;
@@ -294,6 +327,7 @@ struct FrameBuilder {
     sampler_va: u32,
     mono_tex_va: u32,
     poly_tex_va: u32,
+    atlas_dim: u32,
     draws: Vec<BclDraw>,
 }
 
@@ -308,6 +342,7 @@ impl FrameBuilder {
         poly_tex_va: u32,
         mono_base: u32,
         poly_base: u32,
+        atlas_dim: u32,
     ) -> Self {
         let mut data = vec![0u8; DATA_HEADER_BYTES as usize];
         let sampler_va = data_va + OFF_SAMPLER_STATE;
@@ -315,8 +350,8 @@ impl FrameBuilder {
         data[OFF_SAMPLER_STATE as usize..OFF_SAMPLER_STATE as usize + 24].copy_from_slice(&sampler);
         let mono = texture_shader_state(
             mono_base,
-            ATLAS_DIM as u16,
-            ATLAS_DIM as u16,
+            atlas_dim as u16,
+            atlas_dim as u16,
             1,
             cl::TEXTURE_DATA_FORMAT_R8,
             2,
@@ -335,8 +370,8 @@ impl FrameBuilder {
         data[OFF_MONO_TEX_STATE as usize..OFF_MONO_TEX_STATE as usize + 24].copy_from_slice(&mono);
         let poly = texture_shader_state(
             poly_base,
-            ATLAS_DIM as u16,
-            ATLAS_DIM as u16,
+            atlas_dim as u16,
+            atlas_dim as u16,
             1,
             cl::TEXTURE_DATA_FORMAT_RGBA8,
             2,
@@ -362,6 +397,7 @@ impl FrameBuilder {
             sampler_va,
             mono_tex_va,
             poly_tex_va,
+            atlas_dim,
             draws: Vec::new(),
         }
     }
@@ -567,7 +603,7 @@ impl FrameBuilder {
         let bounds = points_bounds(points);
         let w = ((bounds.max.x - bounds.min.x) as f32).max(1.0);
         let h = ((bounds.max.y - bounds.min.y) as f32).max(1.0);
-        let dim = ATLAS_DIM as f32;
+        let dim = self.atlas_dim as f32;
         let u_scale = (tile.width.max(1) as f32 / dim) / w;
         let v_scale = (tile.height.max(1) as f32 / dim) / h;
         let u_offset = tile.x as f32 / dim - bounds.min.x as f32 * u_scale;
@@ -764,6 +800,7 @@ pub struct V3dPresenter {
     width: u32,
     height: u32,
     atlas: GlyphAtlas,
+    atlas_dim: u32,
     code_bo: V3dBo,
     data_bo: V3dBo,
     bcl_bo: V3dBo,
@@ -810,8 +847,15 @@ impl V3dPresenter {
             tile_alloc_size(info.width, info.height),
             64,
         )?;
-        let mono_bo = alloc_cleanup(&device, &mut allocated, ATLAS_MONO_BYTES, 64)?;
-        let poly_bo = alloc_cleanup(&device, &mut allocated, ATLAS_POLY_BYTES, 64)?;
+        let atlas_dim = atlas_dim_for(info.width, info.height);
+        let mono_bytes = atlas_dim
+            .checked_mul(atlas_dim)
+            .ok_or_else(|| frame_error("v3d: mono atlas size overflow"))?;
+        let poly_bytes = mono_bytes
+            .checked_mul(4)
+            .ok_or_else(|| frame_error("v3d: poly atlas size overflow"))?;
+        let mono_bo = alloc_cleanup(&device, &mut allocated, mono_bytes, 64)?;
+        let poly_bo = alloc_cleanup(&device, &mut allocated, poly_bytes, 64)?;
         let mut stats = V3dPresenterStats::default();
         stats.bo_allocations = allocated.len() as u64;
         stats.atlas_bo_allocations = 2;
@@ -820,7 +864,8 @@ impl V3dPresenter {
             info,
             width,
             height,
-            atlas: GlyphAtlas::with_size(1, 2, ATLAS_DIM, ATLAS_DIM),
+            atlas: GlyphAtlas::with_size(1, 2, atlas_dim, atlas_dim),
+            atlas_dim,
             code_bo,
             data_bo,
             bcl_bo,
@@ -920,7 +965,7 @@ impl V3dPresenter {
                 &upload.bytes,
                 rect,
                 bpp as u32,
-                ATLAS_DIM,
+                self.atlas_dim,
                 bo.size,
                 |offset, buf| device.read_bo(&bo, offset, buf),
             )?;
@@ -978,6 +1023,7 @@ impl V3dPresenter {
                 data_va + OFF_POLY_TEX_STATE,
                 mono_bo,
                 poly_bo,
+                self.atlas_dim,
             );
             self.emit_scene(&mut fb, scene)?;
             if fb.data.len() > self.data_bo.size as usize {
@@ -1037,8 +1083,8 @@ impl V3dPresenter {
         let poly_base = self.poly_bo.gpu_va;
         let mono = texture_shader_state(
             mono_base,
-            ATLAS_DIM as u16,
-            ATLAS_DIM as u16,
+            self.atlas_dim as u16,
+            self.atlas_dim as u16,
             1,
             cl::TEXTURE_DATA_FORMAT_R8,
             2,
@@ -1058,8 +1104,8 @@ impl V3dPresenter {
             .copy_from_slice(&mono);
         let poly = texture_shader_state(
             poly_base,
-            ATLAS_DIM as u16,
-            ATLAS_DIM as u16,
+            self.atlas_dim as u16,
+            self.atlas_dim as u16,
             1,
             cl::TEXTURE_DATA_FORMAT_RGBA8,
             2,

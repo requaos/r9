@@ -1004,6 +1004,24 @@ fn v3d_presenter_preallocates_atlases_and_survives_fragmentation() {
 }
 
 #[test]
+fn v3d_presenter_sizes_atlas_for_1080p_full_screen() {
+    let state = Rc::new(RefCell::new(MockState::default()));
+    let info = V3dDeviceInfo {
+        width: 1920,
+        height: 1080,
+        pitch: 1920 * 4,
+        front_gpu_va: 0x2000_0000,
+        back_gpu_va: Some(0x2020_0000),
+    };
+    let device = MockDevice { state: Rc::clone(&state), info };
+    let mut presenter = V3dPresenter::new(Box::new(device), 1920, 1080).expect("presenter");
+    assert_eq!(presenter.atlas_mut().dimensions(AtlasKind::Polychrome), (2048, 2048));
+    let observed = state.borrow();
+    assert!(observed.sizes.values().any(|&size| size == 2048 * 2048));
+    assert!(observed.sizes.values().any(|&size| size == 4 * 2048 * 2048));
+}
+
+#[test]
 fn v3d_presenter_init_fails_when_polychrome_atlas_allocation_fails() {
     let (device, state) = MockDevice::new();
     state.borrow_mut().fail_alloc_at_least = Some(4 * 1024 * 1024);

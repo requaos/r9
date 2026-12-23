@@ -4,11 +4,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use r9_draw::{Color, Display, RGBA32, Rectangle};
+use r9_gpui::software::SharedDisplay;
 use r9_gpui::{
     AtlasKind, AtlasRect, AtlasTile, MonochromeSprite, PlatformEvent, R9Platform, Scene,
     ScenePresenter, ScenePrimitive, SoftwareScenePresenter, SoftwareSurface, WindowOptions,
 };
-use support::{MockDraw, MockWsys, test_display};
+use support::{MockDraw, MockWsys, display_with_draw, test_display};
 
 #[derive(Default)]
 struct Fills(RefCell<Vec<(Rectangle, Color)>>);
@@ -157,5 +158,32 @@ fn open_window_keeps_the_screen_origin_for_absolute_mouse_records() {
                 if down.position == r9_gpui::Point::new(r9_gpui::px(40.0), r9_gpui::px(30.0))
         )),
         "click at screen (140,110) is window-local (40,30): {events:?}"
+    );
+}
+
+#[test]
+fn shared_display_uploads_only_the_changed_tiles_after_the_first_frame() {
+    let draw = MockDraw::new();
+    let display = display_with_draw(draw.clone(), 128, 64);
+    let surface = SharedDisplay::new(display);
+    let full = Rectangle::from_coords(0, 0, 128, 64);
+    surface.fill_rect(full, Color::BLACK).expect("fill");
+    surface.flush().expect("first flush");
+    let first = draw.bytes().len();
+    // Same frame again: only the one-byte flush verb is written.
+    surface.fill_rect(full, Color::BLACK).expect("fill");
+    surface.flush().expect("idle flush");
+    let idle = draw.bytes().len();
+    assert!(idle - first <= 1, "idle frame wrote {} bytes", idle - first);
+    // A small change uploads a small region, not the whole 128x64 window.
+    surface.fill_rect(Rectangle::from_coords(10, 10, 22, 22), Color::RED).expect("patch");
+    surface.flush().expect("patch flush");
+    let patched = draw.bytes().len();
+    assert!(patched > idle, "patch wrote nothing");
+    assert!(
+        patched - idle < first / 2,
+        "patch wrote {} of first-frame {} bytes",
+        patched - idle,
+        first
     );
 }

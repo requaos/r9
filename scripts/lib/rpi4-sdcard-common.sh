@@ -274,6 +274,10 @@ arm_64bit=1
 enable_uart=1
 uart_2ndstage=1
 enable_gic=1
+hdmi_group=1
+hdmi_mode=16
+hdmi_force_hotplug=1
+gpu_mem=128
 kernel=kernel8.img
 kernel_address=0x80000
 ${initramfs_line}

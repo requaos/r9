@@ -20,6 +20,21 @@ pub trait SoftwareSurface {
     fn reattach(&self) -> io::Result<Option<Rectangle>> {
         Ok(None)
     }
+
+    /// Optional fast path for a monochrome glyph mask: blend each lit pixel
+    /// with its coverage as alpha.  Surfaces without a local framebuffer
+    /// return `None` and the presenter falls back to horizontal fill runs.
+    fn blend_mask(
+        &self,
+        _bounds: Rectangle,
+        _clip: Rectangle,
+        _color: Color,
+        _mask: &[u8],
+        _mask_w: usize,
+        _mask_h: usize,
+    ) -> Option<io::Result<()>> {
+        None
+    }
 }
 
 impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
@@ -46,12 +61,127 @@ impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
 /// A shared `Display` the window can re-attach on a `rio` resize or move.
 /// The presenter holds it as `Rc<dyn SoftwareSurface>`; the interior
 /// `RefCell` lets `reattach_winname` take the mutable `Display` it needs.
-/// Primitives render into an offscreen image the size of the window content
-/// and each frame is blitted to the window image once, so rio never presents
-/// a half-drawn frame (the white flash between redraws).
+/// Primitives render into a CPU RGBA buffer the size of the window content;
+/// each frame uploads and blits only the dirty 64px tile rows, so rio never
+/// presents a half-drawn frame (the white flash between redraws) and a
+/// small widget update does not read back or upload the whole window.
 pub struct SharedDisplay<T: DrawTransport + 'static> {
     display: RefCell<Display<T>>,
-    buffer: RefCell<Option<(Rectangle, Image)>>,
+    buffer: RefCell<Option<SharedBuffer>>,
+}
+
+struct SharedBuffer {
+    screen: Rectangle,
+    pixels: Vec<u8>,
+    previous: Vec<u8>,
+    image: Image,
+}
+
+impl SharedBuffer {
+    fn new<T: DrawTransport + 'static>(
+        display: &mut Display<T>,
+        screen: Rectangle,
+    ) -> io::Result<Self> {
+        let w = screen.dx().max(1);
+        let h = screen.dy().max(1);
+        let image = display.alloc_image(
+            Rectangle::from_coords(0, 0, w, h),
+            RGBA32,
+            false,
+            Color::TRANSPARENT,
+        )?;
+        let len = (w as usize) * (h as usize) * 4;
+        Ok(Self { screen, pixels: vec![0u8; len], previous: vec![0u8; len], image })
+    }
+
+    fn fill_rect(&mut self, rect: Rectangle, color: Color) {
+        let w = self.screen.dx().max(1);
+        let h = self.screen.dy().max(1);
+        let Some(r) = rect.intersect(Rectangle::from_coords(0, 0, w, h)) else { return };
+        if r.is_empty() || color.a() == 0 {
+            return;
+        }
+        let (sr, sg, sb, sa) = (color.r(), color.g(), color.b(), color.a());
+        let stride = w as usize * 4;
+        for y in r.min.y..r.max.y {
+            let row = y as usize * stride;
+            for x in r.min.x..r.max.x {
+                let off = row + x as usize * 4;
+                if sa == 255 {
+                    self.pixels[off] = sr;
+                    self.pixels[off + 1] = sg;
+                    self.pixels[off + 2] = sb;
+                    self.pixels[off + 3] = 255;
+                } else {
+                    let a = u32::from(sa);
+                    let inv = 255 - a;
+                    let blend = |s: u8, d: u8| -> u8 {
+                        ((u32::from(s) * a + u32::from(d) * inv + 127) / 255) as u8
+                    };
+                    self.pixels[off] = blend(sr, self.pixels[off]);
+                    self.pixels[off + 1] = blend(sg, self.pixels[off + 1]);
+                    self.pixels[off + 2] = blend(sb, self.pixels[off + 2]);
+                    self.pixels[off + 3] = 255;
+                }
+            }
+        }
+    }
+
+    /// Dirty tile rows between this frame and the last uploaded frame.
+    /// One rectangle per dirty 64px tile row keeps a small widget update to
+    /// a few `load`/`draw` packets instead of the whole window.
+    fn dirty_rects(&self) -> Vec<Rectangle> {
+        const TILE: usize = 64;
+        let w = self.screen.dx().max(1) as usize;
+        let h = self.screen.dy().max(1) as usize;
+        let mut out = Vec::new();
+        let mut ty = 0;
+        while ty < h {
+            let y1 = (ty + TILE).min(h);
+            let mut min_tx = None;
+            let mut max_tx = 0;
+            let mut tx = 0;
+            while tx < w {
+                let x1 = (tx + TILE).min(w);
+                let mut dirty = false;
+                'tile: for y in ty..y1 {
+                    let row = y * w * 4;
+                    for x in tx..x1 {
+                        let off = row + x * 4;
+                        if self.pixels[off..off + 4] != self.previous[off..off + 4] {
+                            dirty = true;
+                            break 'tile;
+                        }
+                    }
+                }
+                if dirty {
+                    if min_tx.is_none() {
+                        min_tx = Some(tx);
+                    }
+                    max_tx = tx;
+                }
+                tx = x1;
+            }
+            if let Some(min_tx) = min_tx {
+                let x1 = (max_tx + TILE).min(w);
+                out.push(Rectangle::from_coords(min_tx as i32, ty as i32, x1 as i32, y1 as i32));
+            }
+            ty = y1;
+        }
+        out
+    }
+
+    fn subrect(&self, r: Rectangle) -> Vec<u8> {
+        let w = self.screen.dx().max(1) as usize;
+        let rw = r.dx() as usize;
+        let rh = r.dy() as usize;
+        let mut out = vec![0u8; rw * rh * 4];
+        for y in 0..rh {
+            let src = ((r.min.y as usize + y) * w + r.min.x as usize) * 4;
+            out[y * rw * 4..(y + 1) * rw * 4].copy_from_slice(&self.pixels[src..src + rw * 4]);
+        }
+        out
+    }
 }
 
 impl<T: DrawTransport + 'static> SharedDisplay<T> {
@@ -68,28 +198,97 @@ impl<T: DrawTransport + 'static> SoftwareSurface for SharedDisplay<T> {
         let mut display = self.display.borrow_mut();
         let screen = display.screen_rect();
         let mut slot = self.buffer.borrow_mut();
-        if slot.as_ref().is_none_or(|(cached, _)| *cached != screen) {
-            *slot = None;
-            let w = screen.dx().max(1);
-            let h = screen.dy().max(1);
-            let img = display.alloc_image(
-                Rectangle::from_coords(0, 0, w, h),
-                RGBA32,
-                false,
-                Color::TRANSPARENT,
-            )?;
-            *slot = Some((screen, img));
+        if slot.as_ref().is_none_or(|cached| cached.screen != screen) {
+            *slot = Some(SharedBuffer::new(&mut display, screen)?);
         }
-        let (_, img) = slot.as_mut().expect("buffer allocated above");
-        img.fill_rect(rect, color)
+        slot.as_mut().expect("buffer allocated above").fill_rect(rect, color);
+        Ok(())
     }
 
     fn flush(&self) -> io::Result<()> {
         let display = self.display.borrow();
-        if let Some((screen, img)) = self.buffer.borrow().as_ref() {
-            display.draw_screen(*screen, img, None, Point::new(0, 0))?;
+        let mut slot = self.buffer.borrow_mut();
+        let Some(buf) = slot.as_mut() else {
+            return Display::flush(&*display);
+        };
+        let origin = buf.screen.min;
+        let dirty = buf.dirty_rects();
+        for r in dirty {
+            let sub = buf.subrect(r);
+            buf.image.load_rgba(r, &sub)?;
+            let dst = Rectangle::from_coords(
+                r.min.x + origin.x,
+                r.min.y + origin.y,
+                r.max.x + origin.x,
+                r.max.y + origin.y,
+            );
+            display.draw_screen(dst, &buf.image, None, Point::new(r.min.x, r.min.y))?;
         }
+        buf.previous.copy_from_slice(&buf.pixels);
         Display::flush(&*display)
+    }
+
+    fn blend_mask(
+        &self,
+        bounds: Rectangle,
+        clip: Rectangle,
+        color: Color,
+        mask: &[u8],
+        mask_w: usize,
+        mask_h: usize,
+    ) -> Option<io::Result<()>> {
+        if mask_w == 0 || mask_h == 0 || mask.len() < mask_w * mask_h {
+            return None;
+        }
+        let Some(clip) = bounds.intersect(clip) else {
+            return Some(Ok(()));
+        };
+        let mut display = self.display.borrow_mut();
+        let screen = display.screen_rect();
+        let mut slot = self.buffer.borrow_mut();
+        if slot.as_ref().is_none_or(|cached| cached.screen != screen) {
+            match SharedBuffer::new(&mut display, screen) {
+                Ok(buf) => *slot = Some(buf),
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        let Some(buf) = slot.as_mut() else { return Some(Ok(())) };
+        let w = buf.screen.dx().max(1);
+        let h = buf.screen.dy().max(1);
+        let Some(clip) = clip.intersect(Rectangle::from_coords(0, 0, w, h)) else {
+            return Some(Ok(()));
+        };
+        let x_off = (clip.min.x - bounds.min.x).max(0) as usize;
+        let y_off = (clip.min.y - bounds.min.y).max(0) as usize;
+        let cols = (clip.dx().min((mask_w.saturating_sub(x_off)) as i32)).max(0) as usize;
+        let rows = (clip.dy().min((mask_h.saturating_sub(y_off)) as i32)).max(0) as usize;
+        let (sr, sg, sb, ca) = (color.r(), color.g(), color.b(), u32::from(color.a()));
+        let stride = w as usize * 4;
+        for row in 0..rows {
+            let mask_row = (row + y_off) * mask_w;
+            for col in 0..cols {
+                let coverage = mask[mask_row + col + x_off];
+                if coverage == 0 {
+                    continue;
+                }
+                let a = (ca * u32::from(coverage) + 127) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let x = clip.min.x + col as i32;
+                let y = clip.min.y + row as i32;
+                let off = y as usize * stride + x as usize * 4;
+                let inv = 255 - a;
+                let blend = |s: u8, d: u8| -> u8 {
+                    ((u32::from(s) * a + u32::from(d) * inv + 127) / 255) as u8
+                };
+                buf.pixels[off] = blend(sr, buf.pixels[off]);
+                buf.pixels[off + 1] = blend(sg, buf.pixels[off + 1]);
+                buf.pixels[off + 2] = blend(sb, buf.pixels[off + 2]);
+                buf.pixels[off + 3] = 255;
+            }
+        }
+        Some(Ok(()))
     }
 
     fn reattach(&self) -> io::Result<Option<Rectangle>> {
@@ -189,6 +388,11 @@ fn draw_mono_mask(surface: &dyn SoftwareSurface, sprite: &MonochromeSprite) -> i
     let mask_h = sprite.tile.rect.height as usize;
     if mask_w == 0 || mask_h == 0 || sprite.mask.len() < mask_w * mask_h {
         return surface.fill_rect(sprite.bounds, sprite.color);
+    }
+    if let Some(result) =
+        surface.blend_mask(sprite.bounds, sprite.clip, sprite.color, &sprite.mask, mask_w, mask_h)
+    {
+        return result;
     }
     let Some(clip) = sprite.bounds.intersect(sprite.clip) else {
         return Ok(());

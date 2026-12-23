@@ -215,9 +215,9 @@ const EMMC2_FALLBACK_BASE: u64 = 0xFE34_0000;
 ))]
 const EMMC1_FALLBACK_BASE: u64 = 0xFE30_0000;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-const FB_DEFAULT_W: u32 = 1280;
+const FB_DEFAULT_W: u32 = 1920;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
-const FB_DEFAULT_H: u32 = 720;
+const FB_DEFAULT_H: u32 = 1080;
 #[cfg(any(test, feature = "drv-bcm2711-aux"))]
 const FB_DEFAULT_DEPTH: u32 = 32;
 
