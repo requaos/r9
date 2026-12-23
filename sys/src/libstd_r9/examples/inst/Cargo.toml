@@ -22,6 +22,7 @@ r9-pkgstore = { path = "../../../lib/r9-pkgstore" }
 r9-gpui = { path = "../../../lib/r9-gpui" }
 r9-draw = { path = "../../../lib/r9-draw" }
 crypto = { path = "../../../../../crypto" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 netmgr = { path = "../netmgr" }
 # The same pure-Rust rustls stack and provider nettools uses for HTTPS.
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12"] }

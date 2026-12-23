@@ -567,6 +567,7 @@ pub fn rebuild_effect(path: &str) -> &'static str {
         "hardware.extraKernelFeatures" => "Appended to kernelFeatures for kernel config build.",
         "system.rootfsScore" => "Manifest rootfs=, r9.rootfs menu key and rootfs.vac artifact.",
         "system.pkgIndex" => "Signed R9PKG01 index consumed by generation package resolution.",
+        "system.pkgIndexPubkey" => "Trusted Ed25519 package index public key for R9PKG01 verification.",
         "system.autoUpgrade.enable" => {
             "Emits r9-cfg-agent daemon watching /n/dom/<domain>/nodes/<sysname>.nix."
         }

@@ -181,6 +181,13 @@ in
         description = "Signed R9PKG01 package index path, local or /n/dom/<dom>/pkgs/<arch>.idx.";
       };
 
+      pkgIndexPubkey = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "3a92b10c44e87d12f009a8b7c6d5e4f312233445566778899aabbccddeeff001";
+        description = "Optional trusted Ed25519 package index public key (64 hex characters).";
+      };
+
       autoUpgrade = {
         enable = mkEnableOption "QTLEASED centralized fleet pull watcher";
         allowReboot = mkOption {
@@ -330,6 +337,7 @@ in
                 arch = normalizedArch;
                 rootfsScore = config.system.rootfsScore;
                 pkgIndex = config.system.pkgIndex;
+                pkgIndexPubkey = config.system.pkgIndexPubkey;
                 autoUpgrade = {
                   enable = config.system.autoUpgrade.enable;
                   allowReboot = config.system.autoUpgrade.allowReboot;
@@ -413,6 +421,7 @@ in
               };
 
               pkgIndex = config.system.pkgIndex;
+              pkgIndexPubkey = config.system.pkgIndexPubkey;
 
               authority = authoritySpec;
               join = joinSpec;

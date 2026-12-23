@@ -330,6 +330,10 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("r9-rebuild"),
     sys_pkg!("beacon"),
     sys_pkg!("discover"),
+    pkg("domd", None, SYSTEM_LAYERS, &["/<objtype>/bin/domd"], &[]),
+    pkg("dmz-web", None, SYSTEM_LAYERS, &["/<objtype>/bin/dmz-web"], &[]),
+    pkg("dmz-enroll", None, SYSTEM_LAYERS, &["/<objtype>/bin/dmz-enroll"], &[]),
+    pkg("dmz-edge", None, SYSTEM_LAYERS, &["/<objtype>/bin/dmz-edge"], &[]),
     sys_pkg!("domctl"),
     sys_pkg!("enroll"),
     sys_pkg!("enrollsrv"),
@@ -514,6 +518,1091 @@ pub fn toolchain_system_packages(
     packages
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContributorKind {
+    Mesh,
+    Service,
+    Program,
+    AutoStart,
+    Option,
+}
+
+/// How a contributor's default enable state is derived by the wizard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultBehavior {
+    /// Off unless explicitly selected.
+    Explicit,
+    /// On unless explicitly deselected (schema default true).
+    DefaultOn,
+    /// Follows another contributor when the user has not explicitly chosen.
+    Follows(&'static str),
+    /// Set by the wizard topology preset.
+    TopologyPreset,
+    /// Set by the wizard hardware preset.
+    HardwarePreset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConditionalSourceTree {
+    pub tree: &'static str,
+    /// Contributor that must also be enabled for this tree to be required.
+    pub requires: &'static str,
+}
+
+/// One authoritative catalog record for a service, program, mesh feature,
+/// auto-start app, or package-shaping option.  Both the installer model and
+/// `role_system_packages`/`RoleAutoWire` consume these records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContributorRecord {
+    pub id: &'static str,
+    pub nix_option: &'static str,
+    pub kind: ContributorKind,
+    pub display_name: &'static str,
+    pub description: &'static str,
+    pub arches: &'static [&'static str],
+    pub hardware: &'static [&'static str],
+    pub required_packages: &'static [&'static str],
+    pub optional_packages: &'static [&'static str],
+    pub required_source_trees: &'static [&'static str],
+    pub conditional_source_trees: &'static [ConditionalSourceTree],
+    pub conflicts: &'static [&'static str],
+    pub requires: &'static [&'static str],
+    pub default: DefaultBehavior,
+    pub selectable: bool,
+    pub topology: &'static [&'static str],
+    pub unit_binaries: &'static [&'static str],
+    pub startup_commands: &'static [&'static str],
+    pub launch_assets: &'static [&'static str],
+    pub initrd_packages: &'static [&'static str],
+}
+
+pub const ALL_ARCHES: &[&str] = &["x86_64", "aarch64"];
+
+pub const CONTRIBUTORS: &[ContributorRecord] = &[
+    ContributorRecord {
+        id: "mesh-authority",
+        nix_option: "mesh.authority.enable",
+        kind: ContributorKind::Mesh,
+        display_name: "Mesh domain authority",
+        description: "Hosts the domain CA/CRL and node identities for a created domain.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["domd", "exportfs", "beacon"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &["mesh-join"],
+        requires: &[],
+        default: DefaultBehavior::TopologyPreset,
+        selectable: false,
+        topology: &["company-seed", "standalone"],
+        unit_binaries: &["/bin/domd", "/bin/exportfs", "/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "mesh-join",
+        nix_option: "mesh.join.enable",
+        kind: ContributorKind::Mesh,
+        display_name: "Join existing domain",
+        description: "Joins an authority-issued domain; no local CA is generated.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &[],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &["mesh-authority"],
+        requires: &[],
+        default: DefaultBehavior::TopologyPreset,
+        selectable: false,
+        topology: &["join-existing"],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "mesh-discover",
+        nix_option: "mesh.discover.enable",
+        kind: ContributorKind::Mesh,
+        display_name: "Mesh discovery",
+        description: "Runs the mesh discovery daemon and optional domain auto-mount.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["discover"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::DefaultOn,
+        selectable: true,
+        topology: &["company-seed", "standalone", "join-existing"],
+        unit_binaries: &["/bin/discover"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "venti",
+        nix_option: "services.venti.enable",
+        kind: ContributorKind::Service,
+        display_name: "Venti",
+        description: "Immutable BLAKE3 content-addressed archive store.",
+        arches: ALL_ARCHES,
+        hardware: &["disk"],
+        required_packages: &["ventisrv", "beacon"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::TopologyPreset,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/ventisrv", "/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "fossil",
+        nix_option: "services.fossil.enable",
+        kind: ContributorKind::Service,
+        display_name: "Fossil",
+        description: "Snapshot file server rooted on a local or mesh Venti.",
+        arches: ALL_ARCHES,
+        hardware: &["disk"],
+        required_packages: &["fossilsrv", "beacon"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::TopologyPreset,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/fossilsrv", "/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &["fossilsrv"],
+    },
+    ContributorRecord {
+        id: "cpu",
+        nix_option: "services.cpu.enable",
+        kind: ContributorKind::Service,
+        display_name: "CPU server",
+        description: "Exportfs compute worker with remote CPU sessions.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["cpusrv", "exportfs", "beacon"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::TopologyPreset,
+        selectable: true,
+        topology: &["company-seed", "standalone", "join-existing"],
+        unit_binaries: &["/bin/cpusrv", "/bin/exportfs", "/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "cpu-migration",
+        nix_option: "services.cpu.migration.enable",
+        kind: ContributorKind::Service,
+        display_name: "CPU live migration",
+        description: "migd/migctl live migration; independently selectable from CPU.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["migd", "migctl"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::DefaultOn,
+        selectable: true,
+        topology: &["company-seed", "standalone", "join-existing"],
+        unit_binaries: &["/bin/migd", "/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "gpu",
+        nix_option: "services.gpu.enable",
+        kind: ContributorKind::Service,
+        display_name: "GPU compute",
+        description: "Venus GPU sharing advertised through the gpu beacon.",
+        arches: ALL_ARCHES,
+        hardware: &["gpu"],
+        required_packages: &["beacon"],
+        optional_packages: &["r9-infer"],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::HardwarePreset,
+        selectable: true,
+        topology: &["standalone", "join-existing"],
+        unit_binaries: &["/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "gpu-infer",
+        nix_option: "services.gpu.inferDaemon.enable",
+        kind: ContributorKind::Service,
+        display_name: "GPU inference daemon",
+        description: "Runs r9-infer sharing the GPU compute socket.",
+        arches: ALL_ARCHES,
+        hardware: &["gpu"],
+        required_packages: &["r9-infer"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["gpu"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone", "join-existing"],
+        unit_binaries: &["/bin/r9-infer"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop",
+        nix_option: "services.desktop.enable",
+        kind: ContributorKind::Service,
+        display_name: "Desktop",
+        description: "Rio desktop session with fonts, plumber, webfs and base apps.",
+        arches: ALL_ARCHES,
+        hardware: &["gpu-or-draw"],
+        required_packages: DESKTOP_SYSTEM_PACKAGES,
+        optional_packages: &["r9-nerd-fonts", "r9-wallpapers"],
+        required_source_trees: DESKTOP_SOURCE_TREES,
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::HardwarePreset,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/rio"],
+        startup_commands: &[],
+        launch_assets: &["/lib/font", "/lib/font/ttf", "/lib/wallpaper"],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop-font-ttf",
+        nix_option: "services.desktop.shell.font.source",
+        kind: ContributorKind::Option,
+        display_name: "TTF font support",
+        description: "TTF shell font selected; inherits the Nerd Font tree when desktop is on.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &[],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[ConditionalSourceTree {
+            tree: NERD_FONT_SOURCE_TREE,
+            requires: "desktop",
+        }],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: false,
+        topology: &[],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &["/lib/font/ttf"],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop-wallpaper",
+        nix_option: "services.desktop.background.image",
+        kind: ContributorKind::Option,
+        display_name: "Wallpaper assets",
+        description: "Wallpaper under /lib/wallpaper requires the r9-wallpapers tree.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &[],
+        optional_packages: &[],
+        required_source_trees: &["r9-wallpapers"],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["desktop"],
+        default: DefaultBehavior::Explicit,
+        selectable: false,
+        topology: &[],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &["/lib/wallpaper"],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop-plumber",
+        nix_option: "services.desktop.plumber.enable",
+        kind: ContributorKind::Service,
+        display_name: "Plumber",
+        description: "Rio plumbing rule server and plumb client.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["plumber", "plumb"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["desktop"],
+        default: DefaultBehavior::Follows("desktop"),
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/plumber"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop-bar",
+        nix_option: "services.desktop.bar.enable",
+        kind: ContributorKind::Service,
+        display_name: "Desktop bar",
+        description: "Top/bottom desktop bar with date and system stats.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["bar"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["desktop"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/bar"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop-fbcons",
+        nix_option: "services.desktop.fbcons.enable",
+        kind: ContributorKind::Service,
+        display_name: "Framebuffer console",
+        description: "Fbcons console window service.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["fbcons"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["desktop"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/fbcons"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "desktop-export-rio",
+        nix_option: "services.desktop.exportRemoteRio",
+        kind: ContributorKind::Service,
+        display_name: "Export remote rio",
+        description: "Advertise and export the rio desktop over the mesh.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["beacon"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["desktop"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "audio",
+        nix_option: "services.audio.enable",
+        kind: ContributorKind::Service,
+        display_name: "Audio",
+        description: "Audio server; defaults on with desktop.",
+        arches: ALL_ARCHES,
+        hardware: &["audio"],
+        required_packages: &[],
+        optional_packages: &["audiomux"],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Follows("desktop"),
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "audio-mux",
+        nix_option: "services.audio.mux.enable",
+        kind: ContributorKind::Service,
+        display_name: "Audio mux",
+        description: "Audiomux mixer daemon; defaults on with audio.",
+        arches: ALL_ARCHES,
+        hardware: &["audio"],
+        required_packages: &["audiomux"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Follows("audio"),
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/audiomux"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "audio-export",
+        nix_option: "services.audio.exportSink",
+        kind: ContributorKind::Service,
+        display_name: "Audio export sink",
+        description: "Advertise the audio sink beacon for remote playback.",
+        arches: ALL_ARCHES,
+        hardware: &["audio"],
+        required_packages: &["beacon"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["audio"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/beacon"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "webfs",
+        nix_option: "services.webfs.enable",
+        kind: ContributorKind::Service,
+        display_name: "WebFS",
+        description: "HTTP/HTTPS filesystem; defaults on with desktop.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["webfs"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Follows("desktop"),
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/webfs"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "upas",
+        nix_option: "services.upas.enable",
+        kind: ContributorKind::Service,
+        display_name: "UPAS mail",
+        description: "Mail delivery tools and IMAP/SMTP server.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["upas", "upas-tools"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/upas"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "upas-imap",
+        nix_option: "services.upas.imap.enable",
+        kind: ContributorKind::Service,
+        display_name: "UPAS IMAP",
+        description: "IMAP listener sharing the upas binary.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &[],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["upas"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/upas"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "r9sl",
+        nix_option: "services.r9sl.enable",
+        kind: ContributorKind::Service,
+        display_name: "r9sl microVM",
+        description: "Waybridge microVM runtime requiring /dev/vm (#V).",
+        arches: ALL_ARCHES,
+        hardware: &["vmm"],
+        required_packages: &["r9sl"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone", "join-existing"],
+        unit_binaries: &["/bin/r9sl"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "dmz-web",
+        nix_option: "services.dmz.web.enable",
+        kind: ContributorKind::Service,
+        display_name: "DMZ web",
+        description: "DMZ web front-end role.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["dmz-web"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &["mesh-join"],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["company-seed"],
+        unit_binaries: &["/bin/dmz-web"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "dmz-enroll",
+        nix_option: "services.dmz.enroll.enable",
+        kind: ContributorKind::Service,
+        display_name: "DMZ enrollment",
+        description: "Subordinate onboarding authority; requires attenuated groups.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["dmz-enroll"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &["mesh-join"],
+        requires: &["mesh-authority"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["company-seed"],
+        unit_binaries: &["/bin/dmz-enroll"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "dmz-edge",
+        nix_option: "services.dmz.edge.enable",
+        kind: ContributorKind::Service,
+        display_name: "DMZ edge",
+        description: "DMZ edge proxy role.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["dmz-edge"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &["mesh-join"],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["company-seed"],
+        unit_binaries: &["/bin/dmz-edge"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "roads",
+        nix_option: "services.roads.enable",
+        kind: ContributorKind::Service,
+        display_name: "Roads issuer",
+        description: "OIDC-style issuer service; needs an issuer URL.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["roadssrv"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone", "company-seed"],
+        unit_binaries: &["/bin/roadssrv"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "enrollsrv",
+        nix_option: "services.enrollsrv.enable",
+        kind: ContributorKind::Service,
+        display_name: "Enrollment server",
+        description: "Serves online/offline enrollment tickets; follows DMZ enroll.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["enrollsrv"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Follows("dmz-enroll"),
+        selectable: true,
+        topology: &["company-seed"],
+        unit_binaries: &["/bin/enrollsrv"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "crlsync",
+        nix_option: "services.crlsync.enable",
+        kind: ContributorKind::Service,
+        display_name: "CRL sync",
+        description: "Pulls revoked certificates; defaults on for joined nodes.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["crlsync"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Follows("mesh-join"),
+        selectable: true,
+        topology: &["join-existing"],
+        unit_binaries: &["/bin/crlsync"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "chat",
+        nix_option: "services.chat.enable",
+        kind: ContributorKind::Service,
+        display_name: "Chat",
+        description: "Chat service.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["chat-rs"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &["/bin/chat-rs"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "cc-agent-always",
+        nix_option: "services.ccAgent.enable",
+        kind: ContributorKind::Option,
+        display_name: "Claude Code agent always",
+        description: "Run the r9-cc agent continuously (services.ccAgent.enable = \"always\").",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["r9-cc"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone", "company-seed", "join-existing"],
+        unit_binaries: &["/bin/r9-cc"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "auto-upgrade",
+        nix_option: "system.autoUpgrade.enable",
+        kind: ContributorKind::Service,
+        display_name: "Auto upgrade",
+        description: "Fleet pull agent watching the node configuration; defaults on join.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["r9-rebuild"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Follows("mesh-join"),
+        selectable: true,
+        topology: &["join-existing"],
+        unit_binaries: &["/bin/r9-rebuild"],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "programs-git",
+        nix_option: "programs.git.enable",
+        kind: ContributorKind::Program,
+        display_name: "Git",
+        description: "r9-git and git config generation.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["r9-git"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::DefaultOn,
+        selectable: true,
+        topology: &["company-seed", "standalone", "join-existing"],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "programs-starship",
+        nix_option: "programs.starship.enable",
+        kind: ContributorKind::Program,
+        display_name: "Starship prompt",
+        description: "Starship prompt daemon and config; needs Nerd Fonts with desktop.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["r9-starship"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[ConditionalSourceTree {
+            tree: NERD_FONT_SOURCE_TREE,
+            requires: "desktop",
+        }],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["company-seed", "standalone", "join-existing"],
+        unit_binaries: &["/bin/starship"],
+        startup_commands: &[],
+        launch_assets: &["/lib/font/ttf"],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "programs-gfx05",
+        nix_option: "programs.gfx05.enable",
+        kind: ContributorKind::Program,
+        display_name: "GFX-05",
+        description: "GFX-05 graphics program.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &["gfx05"],
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    ContributorRecord {
+        id: "programs-toolchain",
+        nix_option: "programs.toolchain.enable",
+        kind: ContributorKind::Program,
+        display_name: "Self-hosting toolchain",
+        description: "Rust/Clang toolchain packages selected by backend and clang flag.",
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages: &[],
+        optional_packages: &[
+            "rustc",
+            "rustc-llvm",
+            "rust-lld",
+            "r9-build",
+            "clang",
+            "cargo",
+            "apex-sysroot",
+        ],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &[],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone", "company-seed", "join-existing"],
+        unit_binaries: &[],
+        startup_commands: &[],
+        launch_assets: &[],
+        initrd_packages: &[],
+    },
+    auto_start_contributor("app.acme", "Acme", &["acme"], &["acme"], "Acme text editor."),
+    auto_start_contributor("app.sam", "Sam", &["sam"], &["sam"], "Sam editor and samterm."),
+    auto_start_contributor("app.stats", "Stats", &["stats"], &["stats"], "System statistics window."),
+    auto_start_contributor("app.clock", "Clock", &["clock"], &["clock"], "Analog clock window."),
+    auto_start_contributor("app.faces", "Faces", &["faces"], &["faces"], "Faces mailbox notifier."),
+    auto_start_contributor("app.winwatch", "Winwatch", &["winwatch"], &["winwatch"], "Window list."),
+    auto_start_contributor("app.colors", "Colors", &["colors"], &["colors"], "Color palette viewer."),
+    auto_start_contributor("app.vwhois", "Whois", &["vwhois"], &["vwhois"], "Whois lookup window."),
+    auto_start_contributor("app.netmgr", "Netmgr", &["netmgr"], &["netmgr"], "Network manager window."),
+    auto_start_contributor("app.paint", "Paint", &["paint"], &["paint"], "Paint canvas."),
+];
+
+const fn auto_start_contributor(
+    id: &'static str,
+    display_name: &'static str,
+    startup_commands: &'static [&'static str],
+    required_packages: &'static [&'static str],
+    description: &'static str,
+) -> ContributorRecord {
+    ContributorRecord {
+        id,
+        nix_option: "services.desktop.startupWindows",
+        kind: ContributorKind::AutoStart,
+        display_name,
+        description,
+        arches: ALL_ARCHES,
+        hardware: &[],
+        required_packages,
+        optional_packages: &[],
+        required_source_trees: &[],
+        conditional_source_trees: &[],
+        conflicts: &[],
+        requires: &["desktop"],
+        default: DefaultBehavior::Explicit,
+        selectable: true,
+        topology: &["standalone"],
+        unit_binaries: &[],
+        startup_commands,
+        launch_assets: &[],
+        initrd_packages: &[],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoStartAppRecord {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub command: &'static str,
+    pub package: &'static str,
+    pub description: &'static str,
+}
+
+pub const AUTO_START_APPS: &[AutoStartAppRecord] = &[
+    AutoStartAppRecord {
+        id: "app.acme",
+        display_name: "Acme",
+        command: "acme",
+        package: "acme",
+        description: "Acme text editor.",
+    },
+    AutoStartAppRecord {
+        id: "app.sam",
+        display_name: "Sam",
+        command: "sam",
+        package: "sam",
+        description: "Sam editor and samterm.",
+    },
+    AutoStartAppRecord {
+        id: "app.stats",
+        display_name: "Stats",
+        command: "stats",
+        package: "stats",
+        description: "System statistics window.",
+    },
+    AutoStartAppRecord {
+        id: "app.clock",
+        display_name: "Clock",
+        command: "clock",
+        package: "clock",
+        description: "Analog clock window.",
+    },
+    AutoStartAppRecord {
+        id: "app.faces",
+        display_name: "Faces",
+        command: "faces",
+        package: "faces",
+        description: "Faces mailbox notifier.",
+    },
+    AutoStartAppRecord {
+        id: "app.winwatch",
+        display_name: "Winwatch",
+        command: "winwatch",
+        package: "winwatch",
+        description: "Window list.",
+    },
+    AutoStartAppRecord {
+        id: "app.colors",
+        display_name: "Colors",
+        command: "colors",
+        package: "colors",
+        description: "Color palette viewer.",
+    },
+    AutoStartAppRecord {
+        id: "app.vwhois",
+        display_name: "Whois",
+        command: "vwhois",
+        package: "vwhois",
+        description: "Whois lookup window.",
+    },
+    AutoStartAppRecord {
+        id: "app.netmgr",
+        display_name: "Netmgr",
+        command: "netmgr",
+        package: "netmgr",
+        description: "Network manager window.",
+    },
+    AutoStartAppRecord {
+        id: "app.paint",
+        display_name: "Paint",
+        command: "paint",
+        package: "paint",
+        description: "Paint canvas.",
+    },
+];
+
+pub fn lookup_contributor(id: &str) -> Option<&'static ContributorRecord> {
+    if let Some(record) = CONTRIBUTORS.iter().find(|record| record.id == id) {
+        return Some(record);
+    }
+    let option_alias = id.strip_suffix(".enable").unwrap_or(id);
+    CONTRIBUTORS.iter().find(|record| {
+        record.nix_option == id
+            || record.nix_option.strip_suffix(".enable").unwrap_or(record.nix_option) == option_alias
+    })
+}
+
+pub fn lookup_auto_start_app(id: &str) -> Option<&'static AutoStartAppRecord> {
+    AUTO_START_APPS
+        .iter()
+        .find(|record| record.id == id || record.command == id)
+}
+
+pub fn contributors_requiring_package(package: &str) -> Vec<&'static ContributorRecord> {
+    CONTRIBUTORS
+        .iter()
+        .filter(|record| record.required_packages.contains(&package))
+        .collect()
+}
+
+pub fn contributors_requiring_source_tree(tree: &str) -> Vec<&'static ContributorRecord> {
+    CONTRIBUTORS
+        .iter()
+        .filter(|record| {
+            record.required_source_trees.contains(&tree)
+                || record.conditional_source_trees.iter().any(|cond| cond.tree == tree)
+        })
+        .collect()
+}
+
+pub fn contributors_requiring_binary(bin: &str) -> Vec<&'static ContributorRecord> {
+    CONTRIBUTORS.iter().filter(|record| record.unit_binaries.contains(&bin)).collect()
+}
+
+pub fn normalized_bin(bin: &str) -> String {
+    let mut value = bin.replace("/<objtype>", "").replace("<objtype>", "");
+    if !value.starts_with('/') {
+        value.insert(0, '/');
+    }
+    value
+}
+
+pub fn package_for_bin(bin: &str) -> Option<&'static PackageRecord> {
+    let wanted = normalized_bin(bin);
+    CATALOG.iter().find(|record| {
+        record.bins.iter().any(|candidate| normalized_bin(candidate) == wanted)
+    })
+}
+
+/// Closure of packages and source trees for a set of enabled contributor IDs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContributorClosure {
+    pub packages: Vec<String>,
+    pub source_trees: Vec<String>,
+    pub initrd_packages: Vec<String>,
+    pub unit_binaries: Vec<String>,
+}
+
+pub fn contributor_closure(enabled: &[&str]) -> ContributorClosure {
+    let mut packages = Vec::new();
+    let mut source_trees = Vec::new();
+    let mut initrd_packages = Vec::new();
+    let mut unit_binaries = Vec::new();
+    let enabled_lookup = |id: &str| enabled.contains(&id);
+    for record in CONTRIBUTORS {
+        if !enabled_lookup(record.id) {
+            continue;
+        }
+        packages.extend(record.required_packages.iter().map(|name| (*name).to_owned()));
+        source_trees.extend(record.required_source_trees.iter().map(|name| (*name).to_owned()));
+        initrd_packages.extend(record.initrd_packages.iter().map(|name| (*name).to_owned()));
+        unit_binaries.extend(record.unit_binaries.iter().map(|path| (*path).to_owned()));
+        for cond in record.conditional_source_trees {
+            if enabled_lookup(cond.requires) {
+                source_trees.push(cond.tree.to_owned());
+            }
+        }
+    }
+    fn dedup_sorted(values: &mut Vec<String>) {
+        values.sort();
+        values.dedup();
+    }
+    dedup_sorted(&mut packages);
+    dedup_sorted(&mut source_trees);
+    dedup_sorted(&mut initrd_packages);
+    dedup_sorted(&mut unit_binaries);
+    ContributorClosure { packages, source_trees, initrd_packages, unit_binaries }
+}
+
 /// Configuration flags that auto-wire role daemons into
 /// `environment.systemPackages`, mirrored by `role_system_packages` in
 /// `nix/pkgs/r9pkgs.nix`.
@@ -521,11 +1610,13 @@ pub fn toolchain_system_packages(
 pub struct RoleAutoWire {
     pub cpu: bool,
     pub cpu_migration: bool,
+    pub gpu: bool,
     pub gpu_infer: bool,
     pub venti: bool,
     pub fossil: bool,
     pub desktop: bool,
     pub desktop_plumber: bool,
+    pub desktop_export_rio: bool,
     pub roads: bool,
     pub enrollsrv: bool,
     pub crlsync: bool,
@@ -533,92 +1624,74 @@ pub struct RoleAutoWire {
     pub upas: bool,
     pub desktop_bar: bool,
     pub desktop_fbcons: bool,
+    pub audio_export_sink: bool,
     pub audio_mux: bool,
     pub chat: bool,
     pub r9sl: bool,
     pub cc_agent_always: bool,
     pub auto_upgrade: bool,
+    pub discover: bool,
+    pub mesh_authority: bool,
+    pub dmz_web: bool,
+    pub dmz_enroll: bool,
+    pub dmz_edge: bool,
     pub git: bool,
     pub starship: bool,
     pub gfx05: bool,
     pub user_packages: Vec<String>,
 }
 
+impl RoleAutoWire {
+    pub fn enabled_contributors(&self) -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        let mut push = |flag: bool, id: &'static str| {
+            if flag {
+                ids.push(id);
+            }
+        };
+        push(self.mesh_authority, "mesh-authority");
+        push(self.discover, "mesh-discover");
+        push(self.venti, "venti");
+        push(self.fossil, "fossil");
+        push(self.cpu, "cpu");
+        push(self.cpu_migration, "cpu-migration");
+        push(self.gpu, "gpu");
+        push(self.gpu_infer, "gpu-infer");
+        push(self.desktop, "desktop");
+        push(self.desktop_plumber, "desktop-plumber");
+        push(self.desktop_bar, "desktop-bar");
+        push(self.desktop_fbcons, "desktop-fbcons");
+        push(self.desktop_export_rio, "desktop-export-rio");
+        push(self.audio_mux || self.audio_export_sink, "audio");
+        push(self.audio_mux, "audio-mux");
+        push(self.audio_export_sink, "audio-export");
+        push(self.webfs, "webfs");
+        push(self.upas, "upas");
+        push(self.r9sl, "r9sl");
+        push(self.dmz_web, "dmz-web");
+        push(self.dmz_enroll, "dmz-enroll");
+        push(self.dmz_edge, "dmz-edge");
+        push(self.roads, "roads");
+        push(self.enrollsrv, "enrollsrv");
+        push(self.crlsync, "crlsync");
+        push(self.chat, "chat");
+        push(self.cc_agent_always, "cc-agent-always");
+        push(self.auto_upgrade, "auto-upgrade");
+        push(self.git, "programs-git");
+        push(self.starship, "programs-starship");
+        push(self.gfx05, "programs-gfx05");
+        ids
+    }
+}
+
 pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
-    let mut packages: Vec<String> = Vec::new();
-    fn add(packages: &mut Vec<String>, name: &str) {
-        packages.push(name.to_owned());
-    }
-    if selection.cpu {
-        add(&mut packages, "cpusrv");
-        add(&mut packages, "exportfs");
-        add(&mut packages, "beacon");
-    }
-    if selection.cpu_migration {
-        add(&mut packages, "migd");
-        add(&mut packages, "migctl");
-    }
-    if selection.gpu_infer {
-        add(&mut packages, "r9-infer");
-    }
-    if selection.venti {
-        add(&mut packages, "ventisrv");
-    }
-    if selection.fossil {
-        add(&mut packages, "fossilsrv");
-    }
-    if selection.desktop {
-        packages.extend(DESKTOP_SYSTEM_PACKAGES.iter().map(|name| (*name).to_owned()));
-    }
-    if selection.desktop_plumber {
-        add(&mut packages, "plumber");
-        add(&mut packages, "plumb");
-    }
-    if selection.roads {
-        add(&mut packages, "roadssrv");
-    }
-    if selection.enrollsrv {
-        add(&mut packages, "enrollsrv");
-    }
-    if selection.crlsync {
-        add(&mut packages, "crlsync");
-    }
-    if selection.webfs {
-        add(&mut packages, "webfs");
-    }
-    if selection.upas {
-        add(&mut packages, "upas");
-        add(&mut packages, "upas-tools");
-    }
-    if selection.desktop_bar {
-        add(&mut packages, "bar");
-    }
-    if selection.desktop_fbcons {
-        add(&mut packages, "fbcons");
-    }
-    if selection.audio_mux {
-        add(&mut packages, "audiomux");
-    }
-    if selection.chat {
-        add(&mut packages, "chat-rs");
-    }
-    if selection.r9sl {
-        add(&mut packages, "r9sl");
-    }
-    if selection.cc_agent_always {
-        add(&mut packages, "r9-cc");
-    }
-    if selection.auto_upgrade {
-        add(&mut packages, "r9-rebuild");
-    }
-    if selection.git {
-        add(&mut packages, "r9-git");
-    }
-    if selection.starship {
-        add(&mut packages, "r9-starship");
-    }
-    if selection.gfx05 {
-        add(&mut packages, "gfx05");
+    let enabled = selection.enabled_contributors();
+    let mut packages = Vec::new();
+    for record in CONTRIBUTORS {
+        if !enabled.contains(&record.id) {
+            continue;
+        }
+        packages.extend(record.required_packages.iter().map(|name| (*name).to_owned()));
     }
     for name in &selection.user_packages {
         if has_package(name) {
@@ -631,12 +1704,34 @@ pub fn role_system_packages(selection: &RoleAutoWire) -> Vec<String> {
 /// Source/asset bundles auto-wired into `environment.sourceTrees`, mirrored
 /// by `role_source_trees` in `nix/pkgs/r9pkgs.nix`.
 pub fn role_source_trees(desktop: bool, ttf_font: bool, starship: bool) -> Vec<String> {
-    let mut trees = Vec::new();
+    let mut enabled = Vec::new();
     if desktop {
-        trees.extend(DESKTOP_SOURCE_TREES.iter().map(|name| (*name).to_owned()));
-        if ttf_font || starship {
-            trees.push(NERD_FONT_SOURCE_TREE.to_owned());
-        }
+        enabled.push("desktop");
+    }
+    if ttf_font {
+        enabled.push("desktop-font-ttf");
+    }
+    if starship {
+        enabled.push("programs-starship");
+    }
+    contributor_closure(&enabled).source_trees
+}
+
+/// Source trees required by desktop appearance/assets beyond the fixed
+/// `r9-fonts` tree: `r9-wallpapers` for `/lib/wallpaper/...` backgrounds and
+/// the conditional Nerd Font tree for TTF fonts or Starship on desktop.
+pub fn desktop_launch_source_trees(
+    desktop: bool,
+    ttf_font: bool,
+    starship: bool,
+    background_image: Option<&str>,
+) -> Vec<String> {
+    let mut trees = role_source_trees(desktop, ttf_font, starship);
+    if desktop
+        && background_image.is_some_and(|path| path.starts_with("/lib/wallpaper/"))
+        && !trees.iter().any(|tree| tree == "r9-wallpapers")
+    {
+        trees.push("r9-wallpapers".to_owned());
     }
     trees
 }

@@ -5,11 +5,14 @@
 //! synthesizes validated `.nix` files and delegates every system mutation to
 //! `r9-rebuild`.
 
+pub mod catalog;
 pub mod gui;
 pub mod installer_route;
 pub mod layout_editor;
+pub mod model;
 pub mod network;
 pub mod remote_pkg;
+pub mod secret;
 pub mod tui;
 pub mod widget;
 pub mod wizard;

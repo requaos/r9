@@ -139,7 +139,10 @@ fn module_argument_pkgs_supports_with_selection() {
     );
     assert_eq!(
         spec.environment.system_packages,
-        vec!["bar", "migctl", "migd", "paint", "r9-git", "stats", "vwhois", "webfs"]
+        vec![
+            "bar", "beacon", "discover", "domd", "exportfs", "migctl", "migd", "paint", "r9-git",
+            "stats", "vwhois", "webfs"
+        ]
     );
     // The module argument is also bound when supplied by the fixture header.
     let mut loader = MemoryLoader::new();
@@ -158,7 +161,7 @@ fn module_argument_pkgs_supports_with_selection() {
     let evaluated = evaluate_node_config(&loader, ENTRY, "x86_64").expect("config");
     assert_eq!(
         evaluated.spec.environment.system_packages,
-        vec!["bar", "migctl", "migd", "r9-git", "stats"]
+        vec!["bar", "beacon", "discover", "domd", "exportfs", "migctl", "migd", "r9-git", "stats"]
     );
 }
 
@@ -297,6 +300,65 @@ fn emitter_round_trips_package_layers() {
         .spec;
     assert_eq!(original, reparsed);
     assert_eq!(original.to_canonical_json(), reparsed.to_canonical_json());
+}
+
+#[test]
+fn pkg_index_pubkey_projects_emits_and_changes_digest() {
+    let pubkey = "3a92b10c44e87d12f009a8b7c6d5e4f312233445566778899aabbccddeeff001";
+    let base = eval("").unwrap();
+    assert!(base.spec.pkg_index_pubkey.is_none());
+    let with_key = eval(&format!(r#"system.pkgIndexPubkey = "{pubkey}";"#)).unwrap();
+    assert_eq!(with_key.spec.pkg_index_pubkey.as_deref(), Some(pubkey));
+    assert_ne!(base.generation_blake3, with_key.generation_blake3);
+    assert!(
+        with_key
+            .spec
+            .to_canonical_json()
+            .contains(&format!(r#""pkgIndexPubkey":"{pubkey}""#))
+    );
+    let emitted = emit_configuration_nix(&with_key.spec);
+    assert!(emitted.contains(&format!("system.pkgIndexPubkey = \"{pubkey}\";")));
+    let mut loader = MemoryLoader::new();
+    loader.insert("/cfg/r9/hardware.nix", "{ ... }: { }");
+    loader.insert(ENTRY, &emitted);
+    let reparsed = evaluate_node_config(&loader, ENTRY, "x86_64")
+        .unwrap_or_else(|err| panic!("emitted config failed: {err}\n{emitted}"))
+        .spec;
+    assert_eq!(reparsed.pkg_index_pubkey.as_deref(), Some(pubkey));
+}
+
+#[test]
+fn role_auto_wire_reconciled_relationships_close_discovery_dmz_and_beacons() {
+    let selection = pkgs::RoleAutoWire {
+        discover: true,
+        mesh_authority: true,
+        gpu: true,
+        desktop: true,
+        desktop_export_rio: true,
+        audio_export_sink: true,
+        audio_mux: true,
+        dmz_web: true,
+        dmz_enroll: true,
+        dmz_edge: true,
+        ..pkgs::RoleAutoWire::default()
+    };
+    let packages = pkgs::role_system_packages(&selection);
+    for name in ["discover", "domd", "exportfs", "beacon", "dmz-web", "dmz-enroll", "dmz-edge", "audiomux"] {
+        assert!(packages.iter().any(|item| item == name), "missing {name}");
+    }
+    assert!(!packages.iter().any(|item| item == "r9-infer"));
+    let catalog = r9_nixcfg::pkgs::CATALOG;
+    assert!(catalog.iter().any(|record| record.name == "domd"));
+    assert!(catalog.iter().any(|record| record.name == "dmz-web"));
+    let beacon = r9_nixcfg::pkgs::contributors_requiring_package("beacon");
+    let ids: Vec<&str> = beacon.iter().map(|record| record.id).collect();
+    for id in ["mesh-authority", "venti", "fossil", "cpu", "gpu", "desktop-export-rio", "audio-export"] {
+        assert!(ids.contains(&id), "beacon missing {id}");
+    }
+    let nerd = r9_nixcfg::pkgs::contributors_requiring_source_tree("r9-nerd-fonts");
+    let nerd_ids: Vec<&str> = nerd.iter().map(|record| record.id).collect();
+    assert!(nerd_ids.contains(&"desktop-font-ttf"));
+    assert!(nerd_ids.contains(&"programs-starship"));
 }
 
 #[test]

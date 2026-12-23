@@ -189,6 +189,7 @@ const SYSTEM: OptionNode = group(&[
     ("arch", leaf(LeafType::Enum(&["x86_64", "amd64", "aarch64", "arm64"]), DefaultRule::Arch)),
     ("rootfsScore", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("pkgIndex", leaf(LeafType::NullOrStr, DefaultRule::Null)),
+    ("pkgIndexPubkey", leaf(LeafType::NullOrStr, DefaultRule::Null)),
     ("activationScripts", leaf(LeafType::AttrsOfStr, DefaultRule::EmptyAttrs)),
     ("activationContinueOnError", leaf(LeafType::ListOfStr, DefaultRule::List(&[]))),
     ("autoUpgrade", SYSTEM_AUTO_UPGRADE),
@@ -464,6 +465,7 @@ pub fn default_value(
                     &["services", "cpu", "migration", "enable"],
                     &span,
                 )?,
+                gpu: gpu_enable,
                 gpu_infer: gpu_enable && gpu_infer_daemon,
                 venti: resolve_bool(fixpoint, budget, &["services", "venti", "enable"], &span)?,
                 fossil: resolve_bool(fixpoint, budget, &["services", "fossil", "enable"], &span)?,
@@ -472,6 +474,12 @@ pub fn default_value(
                     fixpoint,
                     budget,
                     &["services", "desktop", "plumber", "enable"],
+                    &span,
+                )?,
+                desktop_export_rio: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["services", "desktop", "exportRemoteRio"],
                     &span,
                 )?,
                 roads: resolve_bool(fixpoint, budget, &["services", "roads", "enable"], &span)?,
@@ -496,6 +504,12 @@ pub fn default_value(
                     &["services", "desktop", "fbcons", "enable"],
                     &span,
                 )?,
+                audio_export_sink: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["services", "audio", "exportSink"],
+                    &span,
+                )?,
                 audio_mux: resolve_bool(
                     fixpoint,
                     budget,
@@ -509,6 +523,31 @@ pub fn default_value(
                     fixpoint,
                     budget,
                     &["system", "autoUpgrade", "enable"],
+                    &span,
+                )?,
+                discover: resolve_bool(fixpoint, budget, &["mesh", "discover", "enable"], &span)?,
+                mesh_authority: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["mesh", "authority", "enable"],
+                    &span,
+                )?,
+                dmz_web: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["services", "dmz", "web", "enable"],
+                    &span,
+                )?,
+                dmz_enroll: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["services", "dmz", "enroll", "enable"],
+                    &span,
+                )?,
+                dmz_edge: resolve_bool(
+                    fixpoint,
+                    budget,
+                    &["services", "dmz", "edge", "enable"],
                     &span,
                 )?,
                 git: resolve_bool(fixpoint, budget, &["programs", "git", "enable"], &span)?,
@@ -786,6 +825,7 @@ pub struct NodeSpec {
     pub ntp_enable: bool,
     pub ntp_servers: Vec<String>,
     pub pkg_index: Option<String>,
+    pub pkg_index_pubkey: Option<String>,
     pub authority: AuthoritySpec,
     pub join: JoinSpec,
     pub discover: DiscoverSpec,
@@ -826,6 +866,8 @@ impl NodeSpec {
         let hardware = extract_hardware(top, arch)?;
         let rootfs_score = opt_str(&system, "system.rootfsScore", "rootfsScore")?;
         let pkg_index = opt_str(&system, "system.pkgIndex", "pkgIndex")?;
+        let pkg_index_pubkey =
+            opt_str(&system, "system.pkgIndexPubkey", "pkgIndexPubkey")?;
         let auto_upgrade_map = get_submap(&system, "autoUpgrade")?;
         let auto_upgrade =
             opt_bool(&auto_upgrade_map, "system.autoUpgrade.enable", "enable")?.unwrap_or(false);
@@ -1635,11 +1677,13 @@ impl NodeSpec {
         let selection = crate::pkgs::RoleAutoWire {
             cpu: cpu.enable,
             cpu_migration: cpu.migration_enable,
+            gpu: gpu.enable,
             gpu_infer: gpu.enable && gpu.infer_daemon,
             venti: venti.enable,
             fossil: fossil.enable,
             desktop: desktop.enable,
             desktop_plumber: desktop.plumber.enable,
+            desktop_export_rio: desktop.export_remote_rio,
             roads: identity.roads.enable,
             enrollsrv: identity.enrollsrv.enable,
             crlsync: identity.crlsync.enable,
@@ -1647,11 +1691,17 @@ impl NodeSpec {
             upas: upas.enable,
             desktop_bar: desktop.bar.enable,
             desktop_fbcons: desktop.fbcons.enable,
+            audio_export_sink: audio.export_sink,
             audio_mux: audio.mux.enable,
             chat: chat.enable,
             r9sl: r9sl.enable,
             cc_agent_always: cc_agent == "always",
             auto_upgrade,
+            discover: discover.enable,
+            mesh_authority: authority_enable,
+            dmz_web: dmz.web_enable,
+            dmz_enroll: dmz.enroll_enable,
+            dmz_edge: dmz.edge_enable,
             git: git.enable,
             starship: starship.enable,
             gfx05: gfx05.enable,
@@ -1711,6 +1761,7 @@ impl NodeSpec {
             ntp_enable,
             ntp_servers,
             pkg_index,
+            pkg_index_pubkey,
             authority: AuthoritySpec {
                 enable: authority_enable,
                 mode,
@@ -2091,6 +2142,7 @@ impl NodeSpec {
                 ]),
             ),
             ("pkgIndex", json_opt_str(&self.pkg_index)),
+            ("pkgIndexPubkey", json_opt_str(&self.pkg_index_pubkey)),
             ("rootfsScore", json_opt_str(&self.rootfs_score)),
             ("stateVersion", json_str(&self.state_version)),
         ]);
@@ -2560,6 +2612,7 @@ impl NodeSpec {
             ("networking", networking_json),
             ("nvramPartition", json_str(&self.nvram_partition)),
             ("pkgIndex", json_opt_str(&self.pkg_index)),
+            ("pkgIndexPubkey", json_opt_str(&self.pkg_index_pubkey)),
             ("programs", programs_json),
             ("requireNoLegacy", self.require_no_legacy.to_string()),
             ("rootfsScore", json_opt_str(&self.rootfs_score)),

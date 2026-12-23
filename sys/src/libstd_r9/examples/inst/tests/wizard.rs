@@ -59,7 +59,8 @@ fn standalone_preset_synthesizes_a_valid_pair_of_modules() {
     assert!(core.hardware_nix_buf.contains("boot.disks.devices.\"/dev/nvme0n1\""));
     assert!(core.hardware_nix_buf.contains("\"9fat\" = {"));
     assert!(core.hardware_nix_buf.contains("networking.interfaces"));
-    assert_eq!(core.step, WizardStep::Topology);
+    assert_eq!(core.step, WizardStep::Welcome);
+    assert_eq!(WizardStep::ALL.len(), 9);
 }
 
 #[test]

@@ -2,11 +2,11 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **432** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **433** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
-| `system` | 8 |
+| `system` | 9 |
 | `hardware` | 37 |
 | `boot` | 24 |
 | `environment` | 4 |
@@ -18,7 +18,7 @@ Total leaf options: **432** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `programs` | 141 |
 | `users` | 2 |
 
-## system (8)
+## system (9)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,6 +28,7 @@ Total leaf options: **432** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `system.autoUpgrade.allowReboot` | bool | false | — | Projected into canonical spec and generation digest. |
 | `system.autoUpgrade.enable` | bool | false | — | Emits r9-cfg-agent daemon watching /n/dom/<domain>/nodes/<sysname>.nix. |
 | `system.pkgIndex` | null or str | null | — | Signed R9PKG01 index consumed by generation package resolution. |
+| `system.pkgIndexPubkey` | null or str | null | — | Trusted Ed25519 package index public key for R9PKG01 verification. |
 | `system.rootfsScore` | null or str | null | — | Manifest rootfs=, r9.rootfs menu key and rootfs.vac artifact. |
 | `system.stateVersion` | str | required | — | Pinned in canonical spec and generation digest. |
 
