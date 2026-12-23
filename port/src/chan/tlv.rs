@@ -39,18 +39,19 @@
 //!
 //! Records appear in ascending `type` order, each type at most once, and the
 //! set of record types equals the set bits of `ExtMask` exactly.  `len` is
-//! fixed for types 0..=5 (8, 32, 10, 4, 0, 36). `reserved` and every
+//! fixed for types 0..=5 and 8 (8, 32, 10, 4, 0, 36, 24). `reserved` and every
 //! padding byte are zero, and the area is consumed exactly.
 //!
 //! Unknown mandatory bits (0–7) fail the parse. Unknown advisory records
-//! (8–15) still undergo framing checks before their values are skipped.
+//! (9–15) still undergo framing checks before their values are skipped;
+//! bit 8 is the typed `EXT_SACK_NACK` record.
 
 use alloc::vec::Vec;
 use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
     EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
-    EXT_BULK_LAYOUT, EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+    EXT_BULK_LAYOUT, EXT_QID_VOLATILITY, EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -158,6 +159,8 @@ pub struct Exts<'a> {
     pub stateless_cap: Option<&'a [u8; LEN_STATELESS_CAP]>,
     /// Derived by the transport from logical data on send.
     pub bulk_layout: Option<Layout>,
+    /// `EXT_SACK_NACK`: the typed P1 BulkPage acknowledgement record.
+    pub sack_nack: Option<SackNack>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
     pub skipped_advisory_mask: u16,
 }
@@ -187,6 +190,9 @@ impl Exts<'_> {
         if self.bulk_layout.is_some() {
             mask |= EXT_BULK_LAYOUT;
         }
+        if self.sack_nack.is_some() {
+            mask |= EXT_SACK_NACK;
+        }
         mask
     }
 
@@ -214,6 +220,9 @@ impl Exts<'_> {
         if let Some(layout) = self.bulk_layout {
             len += record_len(layout.value_len());
         }
+        if self.sack_nack.is_some() {
+            len += RECORD_SACK_NACK;
+        }
         len
     }
 }
@@ -232,6 +241,7 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
         EXT_STREAM_PRIO => Some(LEN_STREAM_PRIO),
         EXT_OBINARY => Some(LEN_OBINARY),
         EXT_STATELESS_CAP => Some(LEN_STATELESS_CAP),
+        EXT_SACK_NACK => Some(LEN_SACK_NACK),
         _ => None,
     }
 }
@@ -352,6 +362,14 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
             EXT_BULK_LAYOUT => {
                 exts.bulk_layout = Some(Layout::parse(value).map_err(|_| "chan: bad bulk layout")?);
             }
+            EXT_SACK_NACK => {
+                if len != LEN_SACK_NACK {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: &[u8; LEN_SACK_NACK] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                exts.sack_nack = Some(SackNack::from_bytes(bytes));
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -436,6 +454,9 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
         let mut value = [0; 8 + 2 * MAX_CHUNKS];
         let n = layout.write(&mut value).expect("space for the largest bulk layout");
         push_record(out, EXT_BULK_LAYOUT.trailing_zeros() as u8, &value[..n]);
+    }
+    if let Some(sack_nack) = exts.sack_nack {
+        push_record(out, EXT_SACK_NACK.trailing_zeros() as u8, &sack_nack.to_bytes());
     }
 }
 

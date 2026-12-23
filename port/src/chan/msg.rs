@@ -35,6 +35,8 @@ pub const REKEY_REQUEST: u8 = 0;
 pub const REKEY_MARKER: u8 = 1;
 /// Re-key acknowledgement kind (P3).
 pub const REKEY_ACK: u8 = 2;
+/// Re-key cancellation kind (P1.9): candidate `generation_le = g+1`, zero confirm.
+pub const REKEY_CANCEL: u8 = 3;
 
 /// `Tstream`/`Rstream` stream flags (RFC §6.3.2).
 pub const STREAM_OPEN_READ: u16 = 0x01;
@@ -213,6 +215,10 @@ pub enum Msg {
     RfaultAck {
         ack: crate::ras::RasAck,
     },
+    /// P1 standalone BulkPage transport acknowledgement request (empty body).
+    Tack,
+    /// P1 standalone BulkPage transport acknowledgement reply (empty body).
+    Rack,
 }
 
 impl PartialEq for Msg {
@@ -493,6 +499,8 @@ impl PartialEq for Msg {
             ) => ak == bk && ag == bg && ac == bc,
             (Msg::TfaultEvent { event: a }, Msg::TfaultEvent { event: b }) => a == b,
             (Msg::RfaultAck { ack: a }, Msg::RfaultAck { ack: b }) => a == b,
+            (Msg::Tack, Msg::Tack) => true,
+            (Msg::Rack, Msg::Rack) => true,
             _ => false,
         }
     }
@@ -593,6 +601,8 @@ pub fn opcode(msg: &Msg) -> u8 {
         Msg::Rrekey { .. } => wire::RREKEY,
         Msg::TfaultEvent { .. } => wire::TFAULT_EVENT,
         Msg::RfaultAck { .. } => wire::RFAULT_ACK,
+        Msg::Tack => wire::TACK,
+        Msg::Rack => wire::RACK,
     }
 }
 
@@ -838,6 +848,7 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             out.extend_from_slice(&event.encode());
         }
         Msg::RfaultAck { ack } => out.extend_from_slice(&ack.encode()),
+        Msg::Tack | Msg::Rack => {}
     }
     Ok(())
 }
@@ -861,7 +872,7 @@ fn encode_rekey(
     generation: u32,
     confirm: &[u8; 32],
 ) -> crate::Result<()> {
-    if kind > REKEY_ACK {
+    if kind > REKEY_CANCEL {
         return Err("chan: unknown re-key kind");
     }
     out.push(kind);
@@ -1139,7 +1150,7 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
         },
         wire::TREKEY => {
             let kind = cur.u8()?;
-            if kind > REKEY_ACK {
+            if kind > REKEY_CANCEL {
                 return Err("chan: unknown re-key kind");
             }
             Msg::Trekey {
@@ -1150,7 +1161,7 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
         }
         wire::RREKEY => {
             let kind = cur.u8()?;
-            if kind > REKEY_ACK {
+            if kind > REKEY_CANCEL {
                 return Err("chan: unknown re-key kind");
             }
             Msg::Rrekey {
@@ -1167,6 +1178,8 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
             let bytes = cur.bytes(crate::ras::RFAULT_ACK_BODY_LEN)?;
             Msg::RfaultAck { ack: crate::ras::RasAck::decode(bytes)? }
         }
+        wire::TACK => Msg::Tack,
+        wire::RACK => Msg::Rack,
         _ => return Err("chan: unknown opcode"),
     };
     cur.done()?;

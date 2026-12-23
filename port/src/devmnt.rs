@@ -40,7 +40,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crypto::lane::{LaneKeys, MeshLane};
 
-use crate::features::{FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_RAS_CALLBACKS};
+use crate::features::{
+    FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+};
 use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::fid::VolatilityClass;
 use crate::lease::LeaseCache;
@@ -1125,6 +1127,11 @@ pub trait SealedTransport: Send + Sync {
     fn cancel_sealed_read(&self, _tag: u16) {}
     /// The mount id and current receive generation/keys for a new pager.
     fn bulkpage_mount(&self) -> Option<(u16, u32, [LaneKeys; MeshLane::COUNT])>;
+    /// Drive P1 ACK/NACK/retransmit timers from an idle poll; returns packets
+    /// emitted/written.
+    fn pump_reliability(&self, _now: u64) -> usize {
+        0
+    }
 }
 
 /// A 9P client session (the donor's `Mnt`): one connection's
@@ -1810,6 +1817,10 @@ impl Mnt {
     /// callback service writes its acknowledgements; no lock spans I/O.
     pub fn poll_idle_callbacks(&self) -> usize {
         let mut routed = 0usize;
+        let mut timer_packets = 0usize;
+        if let Some(transport) = &self.sealed_transport {
+            timer_packets = transport.pump_reliability(crate::clock::now_ms());
+        }
         if let Some(mut reader) = self.io_r.enter() {
             loop {
                 if !matches!(reader.0.poll_idle(), Ok(true)) {
@@ -1831,9 +1842,9 @@ impl Mnt {
             }
         }
         if routed == 0 && self.callback_len() == 0 {
-            return 0;
+            return timer_packets;
         }
-        self.service_callbacks().unwrap_or(0)
+        self.service_callbacks().unwrap_or(0) + timer_packets
     }
 
     /// Queue the slot, send the T-message, and wait for the routed reply
@@ -2690,18 +2701,30 @@ impl Mnt {
         self.open_formats.lock(&node).get(&fid).copied().unwrap_or_default()
     }
 
+    fn reliability_reserve(&self) -> u32 {
+        if self.features & FEAT_SACK_NACK != 0 {
+            chan_tlv::RECORD_SACK_NACK as u32
+        } else {
+            0
+        }
+    }
+
     fn rpc_data_cap(&self) -> usize {
         let cap = rpc_data_cap(self.msize);
         if self.sealed_transport.is_none() {
             return cap;
         }
         // Reserve the larger of Twrite/Rread plus a possible volatility TLV.
-        cap.min(wire::data_capacity(self.msize, TWRITE, true) as usize)
+        cap.min(
+            (wire::data_capacity(self.msize, TWRITE, true)
+                .saturating_sub(self.reliability_reserve())) as usize,
+        )
     }
 
     fn sealed_capacity(&self, fid: u32, typ: u8) -> u32 {
         let volatile = self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid));
         wire::data_capacity(self.msize, typ, volatile)
+            .saturating_sub(self.reliability_reserve())
     }
 
     fn bulk_budget(&self) -> u32 {
@@ -3533,7 +3556,9 @@ impl ClientBootstrapDriver {
 
     /// Finish into a sealed session with the exchange's secret.
     pub fn finish(&mut self, secret: crypto::key::Key) -> Session {
-        self.handshake.finish(secret)
+        let mut session = self.handshake.finish(secret);
+        session.set_features(self.feature_mask);
+        session
     }
 }
 

@@ -100,6 +100,23 @@ pub struct AeadLink {
     pub reflect: bool,
     /// Withhold the re-key acknowledgement (plan 04-08).
     pub withhold_rekey_ack: bool,
+    /// XOR a ciphertext byte after Stage-1-covered header/TLVs on outgoing
+    /// payload frames (models Stage-1-pass / Stage-2-fail corruption).
+    pub flip_payload_ciphertext: bool,
+    /// Drop this many upcoming sealed packets (loss).
+    pub drop_next_packets: usize,
+    /// Duplicate this many upcoming sealed packets.
+    pub duplicate_next_packets: usize,
+    /// Reorder this many upcoming sealed packets with the following one.
+    pub reorder_next_packets: usize,
+    /// Hold this many upcoming standalone Tack/Rack packets for delayed ACKs.
+    pub delay_next_acks: usize,
+    /// Reordered packets held back for the next non-held packet.
+    pub held_c2s: Option<Vec<u8>>,
+    pub held_s2c: Option<Vec<u8>>,
+    /// Delayed standalone ACKs, held until released.
+    pub delayed_acks_c2s: Vec<Vec<u8>>,
+    pub delayed_acks_s2c: Vec<Vec<u8>>,
     /// The fake clock, in milliseconds (D-23: the transport never reads a clock).
     pub now: u64,
     /// Bodies the server end (and any other end) decoded.
@@ -123,6 +140,15 @@ impl AeadLink {
             replay_last: false,
             reflect: false,
             withhold_rekey_ack: false,
+            flip_payload_ciphertext: false,
+            drop_next_packets: 0,
+            duplicate_next_packets: 0,
+            reorder_next_packets: 0,
+            delay_next_acks: 0,
+            held_c2s: None,
+            held_s2c: None,
+            delayed_acks_c2s: Vec::new(),
+            delayed_acks_s2c: Vec::new(),
             now: 0,
             decode_count: Rc::new(RefCell::new(0)),
             plain_wire: Vec::new(),
@@ -133,6 +159,26 @@ impl AeadLink {
     /// Advance the fake clock.
     pub fn advance(&mut self, ms: u64) {
         self.now += ms;
+    }
+
+    /// Release reordered packets held for the next packet (persistent hole).
+    pub fn release_reordered(&mut self) {
+        if let Some(packet) = self.held_c2s.take() {
+            self.c2s.extend(packet);
+        }
+        if let Some(packet) = self.held_s2c.take() {
+            self.s2c.extend(packet);
+        }
+    }
+
+    /// Release standalone ACKs held by `delay_next_acks`.
+    pub fn release_delayed_acks(&mut self) {
+        for packet in self.delayed_acks_c2s.drain(..) {
+            self.c2s.extend(packet);
+        }
+        for packet in self.delayed_acks_s2c.drain(..) {
+            self.s2c.extend(packet);
+        }
     }
 
     /// How many bodies have decoded.
@@ -152,12 +198,119 @@ impl Default for AeadLink {
             replay_last: false,
             reflect: false,
             withhold_rekey_ack: false,
+            flip_payload_ciphertext: false,
+            drop_next_packets: 0,
+            duplicate_next_packets: 0,
+            reorder_next_packets: 0,
+            delay_next_acks: 0,
+            held_c2s: None,
+            held_s2c: None,
+            delayed_acks_c2s: Vec::new(),
+            delayed_acks_s2c: Vec::new(),
             now: 0,
             decode_count: Rc::new(RefCell::new(0)),
             plain_wire: Vec::new(),
             wire_log: Vec::new(),
         }
     }
+}
+
+/// Apply the link's loss/duplication/reordering/ACK-delay knobs and enqueue a
+/// sealed packet in its direction queue.
+fn enqueue_sealed(link: &mut AeadLink, from_client: bool, mut packet: Vec<u8>) {
+    if let Some(offset) = link.flip_byte {
+        if offset < packet.len() {
+            packet[offset] ^= 0xFF;
+        }
+    }
+    let direction = if from_client { Direction::ClientToServer } else { Direction::ServerToClient };
+    let is_ack = matches!(link_packet_type(&packet), Some(wire::TACK | wire::RACK));
+    if link.flip_payload_ciphertext && link_packet_type(&packet).is_some() {
+        let flags = packet.get(7).copied().unwrap_or(0);
+        if flags & wire::FrameFlags::HAS_PAYLOAD != 0 && packet.len() >= 4 {
+            let ext_len = u16::from_le_bytes([packet[26], packet[27]]) as usize;
+            let offset = HEADER_LEN + ext_len + HEADER_MAC_LEN;
+            if offset < packet.len() {
+                let mut packet = packet;
+                packet[offset] ^= 0x5A;
+                link.wire_log.push((direction, packet.clone()));
+                if link.drop_next_packets > 0 {
+                    link.drop_next_packets -= 1;
+                    return;
+                }
+                let duplicate = if link.duplicate_next_packets > 0 {
+                    link.duplicate_next_packets -= 1;
+                    true
+                } else {
+                    false
+                };
+                enqueue_final(link, from_client, packet.clone());
+                if duplicate {
+                    enqueue_final(link, from_client, packet);
+                }
+                return;
+            }
+        }
+    }
+    link.wire_log.push((direction, packet.clone()));
+    if is_ack && link.delay_next_acks > 0 {
+        link.delay_next_acks -= 1;
+        if from_client {
+            link.delayed_acks_c2s.push(packet);
+        } else {
+            link.delayed_acks_s2c.push(packet);
+        }
+        return;
+    }
+    if link.drop_next_packets > 0 {
+        link.drop_next_packets -= 1;
+        return;
+    }
+    let duplicate = if link.duplicate_next_packets > 0 {
+        link.duplicate_next_packets -= 1;
+        true
+    } else {
+        false
+    };
+    if link.reorder_next_packets > 0 {
+        let held = if from_client { &mut link.held_c2s } else { &mut link.held_s2c };
+        if held.is_none() {
+            link.reorder_next_packets -= 1;
+            *held = Some(packet);
+            return;
+        }
+    }
+    let held = if from_client { link.held_c2s.take() } else { link.held_s2c.take() };
+    enqueue_final(link, from_client, packet.clone());
+    if duplicate {
+        enqueue_final(link, from_client, packet);
+    }
+    if let Some(held) = held {
+        enqueue_final(link, from_client, held);
+    }
+}
+
+fn link_packet_type(packet: &[u8]) -> Option<u8> {
+    if packet.len() <= 4 {
+        return None;
+    }
+    Some(packet[4])
+}
+
+fn enqueue_final(link: &mut AeadLink, from_client: bool, packet: Vec<u8>) {
+    let reflect = link.reflect;
+    let replay = link.replay_last;
+    let queue = if from_client {
+        if reflect { &mut link.s2c } else { &mut link.c2s }
+    } else if reflect {
+        &mut link.c2s
+    } else {
+        &mut link.s2c
+    };
+    if replay {
+        queue.extend(packet.iter().copied());
+    }
+    queue.extend(packet);
 }
 
 /// The seam for tests: a fixed list of secrets, one per exchange.
@@ -559,29 +712,10 @@ impl ClientEnd {
         body: &[u8],
     ) -> core::result::Result<(), Closed> {
         let now = self.link.borrow().now;
-        let mut packet = self
+        let packet = self
             .session
             .seal(typ, tag, fid_handle, exts, body, now)?;
-        let mut link = self.link.borrow_mut();
-        if let Some(offset) = link.flip_byte {
-            if offset < packet.len() {
-                packet[offset] ^= 0xFF;
-            }
-        }
-        link.wire_log.push((Direction::ClientToServer, packet.clone()));
-        // A tap that duplicates the packet: the same sealed bytes go on the
-        // wire twice, which a strict receiver must refuse the second time
-        // (plan 04-16, WIRE-11).
-        if link.replay_last {
-            link.c2s.extend(packet.iter().copied());
-        }
-        // A tap that reflects the packet back to its sender, which holds the
-        // other direction's keys and so fails the MAC (plan 04-16, WIRE-11).
-        if link.reflect {
-            link.s2c.extend(packet);
-        } else {
-            link.c2s.extend(packet);
-        }
+        enqueue_sealed(&mut self.link.borrow_mut(), true, packet);
         Ok(())
     }
 
@@ -658,24 +792,10 @@ impl ServerEnd {
         body: &[u8],
     ) -> core::result::Result<(), Closed> {
         let now = self.link.borrow().now;
-        let mut packet = self
+        let packet = self
             .session
             .seal(typ, tag, fid_handle, exts, body, now)?;
-        let mut link = self.link.borrow_mut();
-        if let Some(offset) = link.flip_byte {
-            if offset < packet.len() {
-                packet[offset] ^= 0xFF;
-            }
-        }
-        link.wire_log.push((Direction::ServerToClient, packet.clone()));
-        if link.replay_last {
-            link.s2c.extend(packet.iter().copied());
-        }
-        if link.reflect {
-            link.c2s.extend(packet);
-        } else {
-            link.s2c.extend(packet);
-        }
+        enqueue_sealed(&mut self.link.borrow_mut(), false, packet);
         Ok(())
     }
 

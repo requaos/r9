@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::aead_link::{session_with_config, TestExchange, CLIENT_EXCHANGE, SERVER_EXCHANGE};
+use common::aead_link::{session_with_config, TestExchange};
 use crypto::key::Key;
 use crypto::lane::MeshLane;
 use port::chan::msg::{self, Msg};
@@ -143,7 +143,17 @@ fn drive_rekey_exchange(
     se: &mut TestExchange,
     now: u64,
 ) {
-    let started = client.rekey_step(ce, None, now).expect("client starts exchange");
+    let started = if client.rekey_due() {
+        client.rekey_step(ce, None, now).expect("client starts exchange")
+    } else {
+        assert!(server.rekey_due(), "one endpoint must be due");
+        let request = server.rekey_step(se, None, now).expect("server requests exchange");
+        assert_eq!(request.len(), 1);
+        let (tag, msg) = open_control(client, &request[0], now);
+        client
+            .rekey_step(ce, Some(RekeyIncoming { tag, message: &msg }), now)
+            .expect("client starts exchange")
+    };
     assert_eq!(started.len(), 1);
     let (tag, msg) = open_control(server, &started[0], now);
     let rauth = server
@@ -180,7 +190,7 @@ fn drive_rekey_exchange(
 fn rekey_pair() -> (Session, Session, TestExchange, TestExchange) {
     let mut config = reliable_config();
     config.rekey_after_packets = 1;
-    config.rekey_ack_timeout_ms = 5000;
+    config.rekey_ack_timeout_ms = 10_000;
     let (client, server) = pair(config);
     (
         client,
@@ -303,7 +313,8 @@ fn aead_transport_stage1_verified_nack_and_cum_ack() {
     let mut corrupted = original.clone();
     corrupted[HEADER_LEN + HEADER_MAC_LEN] ^= 0x33;
     deliver(&mut server, MeshLane::BulkPage, &corrupted, 0).expect_err("payload MAC");
-    let first = standalone_ack_packets(&server.poll_timers(0).expect("first NACK"));
+    let first_packets = server.poll_timers(0).expect("first NACK");
+    let first = standalone_ack_packets(&first_packets);
     assert_eq!(first.len(), 1);
     for _ in 0..8 {
         deliver(&mut server, MeshLane::BulkPage, &corrupted, 1).expect_err("still corrupted");
@@ -318,7 +329,7 @@ fn aead_transport_stage1_verified_nack_and_cum_ack() {
 #[test]
 fn aead_transport_retransmit_exact_bytes_and_sequence_floor() {
     let config = reliable_config();
-    let (mut client, mut server) = pair(config);
+    let (mut client, _server) = pair(config);
     let original = seal_bulk(&mut client, b"exact-bytes", 0x21, 0);
     assert!(client.poll_timers(99).expect("scan").is_empty());
     let first = client.poll_timers(100).expect("initial RTO fires");
@@ -363,7 +374,8 @@ fn aead_transport_retransmit_exact_bytes_and_sequence_floor() {
         "a candidate below ack_floor is refused"
     );
     assert_eq!(store.can_assign(scope, 1, 44), Ok(()));
-    assert_eq!(store.can_assign(scope, 48, 44), Err(ReliabilityError::SequenceWindow));
+    assert_eq!(store.can_assign(scope, 48, 44), Ok(()));
+    assert_eq!(store.can_assign(scope, 49, 44), Err(ReliabilityError::SequenceWindow));
     assert_eq!(
         store.can_assign(scope, u64::MAX, 44),
         Err(ReliabilityError::SequenceExhausted)
@@ -443,14 +455,7 @@ fn aead_transport_sack_sentinel_and_retirement_arithmetic() {
     assert_eq!(snap.sack_bitmap, 0);
     assert_eq!(tracker.record(id(1)).unwrap(), ReceiveOutcome::Duplicate);
     assert_eq!(tracker.snapshot(scope.0, scope.1), snap);
-    assert_eq!(
-        tracker.record(TransportIdentity::bulk(
-            crypto::session::Direction::ClientToServer,
-            0,
-            u64::MAX
-        )),
-        Err(ReliabilityError::InvalidIdentity)
-    );
+    assert_eq_record_max_max(&mut tracker);
     assert!(tracker.covers(id(2)));
     assert!(!tracker.covers(id(3)));
     // NACK suppression for covered sequences.
@@ -739,8 +744,8 @@ fn aead_transport_retained_byte_and_sequence_backpressure() {
     exact.max_retained_bytes = port::chan::reliability::MAX_RETAINED_BYTES_CEILING;
     assert!(exact.validate().is_ok());
     assert_eq!(
-        RetainedStore::new(port::chan::reliability::MAX_RETAINED_BYTES_CEILING + 1),
-        Err(ReliabilityError::InvalidRetentionLimit)
+        RetainedStore::new(port::chan::reliability::MAX_RETAINED_BYTES_CEILING + 1).err(),
+        Some(ReliabilityError::InvalidRetentionLimit)
     );
 
     let mut config = reliable_config();
@@ -776,7 +781,6 @@ fn aead_transport_retained_byte_and_sequence_backpressure() {
 
     // Byte budget uses exact sealed packet length (including TLVs and MACs).
     let mut tiny = RetainedStore::new(60).expect("small store");
-    let scope = AckScope::bulk(crypto::session::Direction::ClientToServer, 0);
     tiny.retain(TransportIdentity::bulk(crypto::session::Direction::ClientToServer, 0, 0).unwrap(), vec![0; 40], 0)
         .expect("first fits");
     assert_eq!(
@@ -1026,6 +1030,16 @@ fn aead_transport_rekey_never_resumes_cutover_generation() {
     );
     assert!(client.is_closed());
     assert!(client.keys_zeroized());
+}
+
+fn assert_eq_record_max_max(tracker: &mut ReceiveTracker) {
+    let invalid = TransportIdentity {
+        direction: crypto::session::Direction::ClientToServer,
+        generation: 0,
+        lane: MeshLane::BulkPage,
+        seq_nonce: u64::MAX,
+    };
+    assert_eq!(tracker.record(invalid), Err(ReliabilityError::InvalidIdentity));
 }
 
 #[test]

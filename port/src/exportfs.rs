@@ -38,7 +38,9 @@ use crate::chan::transport::{
     Closed, Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
-use crate::features::{FeatureMask, ServerFeaturePolicy, FEAT_RAS_CALLBACKS};
+use crate::features::{
+    FeatureMask, ServerFeaturePolicy, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+};
 use crate::ras::{OpenFormat, RasEvent};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
 use crate::mcslock::{Lock, LockNode};
@@ -675,7 +677,9 @@ impl ServerBootstrapDriver {
                 let peer = factotum.peer_node();
                 let cap = factotum.cap_token().unwrap_or([0u8; 32]);
                 stage(9);
-                self.session = Some(self.handshake.finish(secret));
+                let mut finished = self.handshake.finish(secret);
+                finished.set_features(self.negotiated_features);
+                self.session = Some(finished);
                 let mut session = self.session.take().map(|session| {
                     alloc::boxed::Box::new(ExportSession {
                         session,
@@ -683,7 +687,11 @@ impl ServerBootstrapDriver {
                         fids: BTreeMap::new(),
                         fid_meta: BTreeMap::new(),
                         fid_generations: BTreeMap::new(),
-                        streams: StreamEngine::new(self.msize),
+                        streams: StreamEngine::new(if self.negotiated_features & FEAT_SACK_NACK != 0 {
+                            self.msize.saturating_sub(tlv::RECORD_SACK_NACK as u32)
+                        } else {
+                            self.msize
+                        }),
                         generation: 0,
                         lease: None,
                         client_id: 0,
@@ -847,7 +855,8 @@ impl ExportSession {
         if self.certified.is_some() || other.certified.is_some() {
             return Err("exportfs: v2 requires a fresh authenticated attach");
         }
-        let ExportSession { session, msize, negotiated_features, .. } = other;
+        let ExportSession { mut session, msize, negotiated_features, .. } = other;
+        session.set_features(negotiated_features);
         self.session = session;
         self.msize = msize;
         self.negotiated_features = negotiated_features;
@@ -1800,17 +1809,48 @@ impl ExportSession {
         now: u64,
         factotum: &mut dyn FactotumRpcChan,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let mut replies = self.handle_packet_inner(packet, vfs, now, factotum)?;
+        if self.session.features() & FEAT_SACK_NACK != 0 {
+            let mut extra = self
+                .session
+                .poll_timers(now)
+                .map_err(|_| MntAuthError::Protocol)?;
+            replies.append(&mut extra);
+        }
+        Ok(replies)
+    }
+
+    /// Drive reliability timers while the connection is otherwise idle.
+    pub fn poll_reliability(&mut self, now: u64) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        self.session.poll_timers(now).map_err(|_| MntAuthError::Protocol)
+    }
+
+    fn handle_packet_inner(
+        &mut self,
+        packet: &mut [u8],
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+        factotum: &mut dyn FactotumRpcChan,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let typ = packet.get(4).copied();
         let lane = match typ {
             Some(wire::TSTREAM) => MeshLane::BulkPage,
-            Some(wire::TCOMPOUND) => MeshLane::Metadata,
+            Some(wire::TCOMPOUND) | Some(wire::TACK) | Some(wire::RACK) => MeshLane::Metadata,
             _ => MeshLane::Control,
         };
+        let features = self.session.features();
         let verified = {
             let unverified = Unverified::new(packet, self.msize).map_err(|_| MntAuthError::Protocol)?;
-            self.session
-                .open_lane(lane, unverified, now, true)
-                .map_err(|_| MntAuthError::Protocol)?
+            if features & FEAT_SACK_NACK != 0 && lane == MeshLane::BulkPage {
+                match self.session.open_lane_lossy_detailed(lane, unverified, now, true) {
+                    Ok(verified) => verified,
+                    Err(_) => return Ok(Vec::new()),
+                }
+            } else {
+                self.session
+                    .open_lane(lane, unverified, now, true)
+                    .map_err(|_| MntAuthError::Protocol)?
+            }
         };
         let typ = verified.header().typ;
         let tag = verified.header().tag;
@@ -1818,6 +1858,13 @@ impl ExportSession {
         let ext_mask = verified.header().ext_mask;
         let tlvs = verified.tlvs().to_vec();
         let body = verified.body();
+        if matches!(typ, wire::TACK | wire::RACK) {
+            let message = msg::decode_body(typ, body).map_err(|_| MntAuthError::Protocol)?;
+            if !matches!(message, Msg::Tack | Msg::Rack) {
+                return Err(MntAuthError::Protocol);
+            }
+            return Ok(Vec::new());
+        }
         if let Some(scope) = &self.certified {
             if typ == wire::TRECLAIM || !scope.authority.current(&scope.binding) {
                 return Err(MntAuthError::Protocol);
@@ -1967,7 +2014,11 @@ impl ExportSession {
         };
         let mut message = message;
         if let Msg::Tread { count, .. } = &mut message {
-            *count = (*count).min(wire::data_capacity(self.msize, wire::RREAD, read_volatile));
+            let mut cap = wire::data_capacity(self.msize, wire::RREAD, read_volatile);
+            if self.session.features() & FEAT_SACK_NACK != 0 {
+                cap = cap.saturating_sub(tlv::RECORD_SACK_NACK as u32);
+            }
+            *count = (*count).min(cap);
         }
         let (reply_type, reply) = match dispatch_base_format(
             message,

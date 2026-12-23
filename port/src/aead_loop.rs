@@ -46,7 +46,7 @@ use crate::devmnt::{
     SealedReadDone, SealedTransport, StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
-use crate::features::{FeatureMask, ServerFeaturePolicy};
+use crate::features::{FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy};
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
 use crate::pager_bridge::BulkPagePager;
@@ -628,6 +628,8 @@ impl LoopServer {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             let lane = if packet.len() >= 5 && packet[4] == wire::TSTREAM {
                 MeshLane::BulkPage
+            } else if packet.len() >= 5 && matches!(packet[4], wire::TACK | wire::RACK) {
+                MeshLane::Metadata
             } else {
                 MeshLane::Control
             };
@@ -638,7 +640,8 @@ impl LoopServer {
             (header.typ, header.tag, header.fid_handle, header.ext_mask & chan::EXT_BULK_LAYOUT != 0,
                 verified.body().to_vec())
         };
-        Ok(Opened { msg: msg::decode_body(typ, &body)?, tag, handle, sparse })
+        let msg = msg::decode_body(typ, &body)?;
+        Ok(Opened { msg, tag, handle, sparse })
     }
 
     fn resolve(&self, handle: &[u8; 8]) -> Result<FidEntry> {
@@ -671,6 +674,9 @@ impl LoopServer {
     }
 
     fn serve(&mut self, opened: Opened) -> Result<()> {
+        if matches!(opened.msg, Msg::Tack | Msg::Rack) {
+            return Ok(());
+        }
         if let Msg::Tstream {
             fid_handle,
             stream_id,
@@ -774,7 +780,14 @@ impl LoopServer {
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
                     let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
-                    let cap = wire::data_capacity(self.config.msize, wire::RREAD, volatile);
+                    let sack = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.features() & FEAT_SACK_NACK != 0);
+                    let mut cap = wire::data_capacity(self.config.msize, wire::RREAD, volatile);
+                    if sack {
+                        cap = cap.saturating_sub(tlv::RECORD_SACK_NACK as u32);
+                    }
                     let data = self
                         .vfs
                         .read(&qid_for(source.qid_path), offset, count.min(cap))
@@ -1306,7 +1319,8 @@ impl ClientSealed {
             .map_err(|_| "aeadloop: bad sealed reply length")?;
         read_exact_deadline(io, &mut fixed[4..chan::HEADER_LEN], timeout)?;
         let raw = wire::Header::decode(fixed[..chan::HEADER_LEN].try_into().unwrap());
-        wire::check_header(&raw, size)?;
+        let features = rx.with(|session| session.features());
+        wire::check_header_with_features(&raw, size, features)?;
         let mut extended;
         let control = if raw.ext_len == 0 {
             &mut fixed[..]
@@ -1374,8 +1388,16 @@ impl ClientSealed {
         read_exact_deadline(io, &mut packet[control.len()..], timeout)?;
         let verified = rx.with(|session| {
             let packet = wire::Unverified::new(&mut packet, session.msize())?;
-            let verified = session.open_lane(lane, packet, NOW, !stage)
-                .map_err(|_| "aeadloop: client receive failed")?;
+            let features = session.features();
+            let verified = if features & FEAT_SACK_NACK != 0 && lane == MeshLane::BulkPage {
+                match session.open_lane_lossy_detailed(lane, packet, NOW, !stage) {
+                    Ok(verified) => verified,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                session.open_lane(lane, packet, NOW, !stage)
+                    .map_err(|_| "aeadloop: client receive failed")?
+            };
             if session.sparse_bulk_enabled() && matches!(header.typ, wire::RSTREAM | wire::RERROR) {
                 let read = self.stream_reads.lock(&LockNode::new()).remove(&tag);
                 if header.ext_mask & chan::EXT_BULK_LAYOUT != 0 {
@@ -1407,6 +1429,13 @@ impl ClientSealed {
             return Ok(staged_reply());
         }
         let body = verified.body();
+        if matches!(header.typ, wire::TACK | wire::RACK) {
+            let message = msg::decode_body(header.typ, body)?;
+            if !matches!(message, Msg::Tack | Msg::Rack) {
+                return Err("aeadloop: malformed standalone ACK body");
+            }
+            return Ok(Reply::Cancelled);
+        }
         self.record_credit(header.typ, body, header.ext_mask, verified.tlvs());
         self.record_meta(header.typ, tag, body, header.ext_mask, verified.tlvs());
         if matches!(rx, ReplySession::Pump(_)) {
@@ -1560,6 +1589,37 @@ impl SealedTransport for ClientSealed {
             session.recv_generation(),
             session.recv_keys_snapshot(),
         ))
+    }
+
+    fn pump_reliability(&self, now: u64) -> usize {
+        let packets = {
+            let node = LockNode::new();
+            let mut session = self.session.lock(&node);
+            if session.features() & FEAT_SACK_NACK == 0 {
+                return 0;
+            }
+            match session.poll_timers(now) {
+                Ok(packets) => packets,
+                Err(_) => return 0,
+            }
+        };
+        if packets.is_empty() {
+            return 0;
+        }
+        let node = LockNode::new();
+        let raw_w = {
+            let guard = self.raw_w.lock(&node);
+            Arc::clone(&*guard)
+        };
+        let write_node = LockNode::new();
+        let mut writer = raw_w.lock(&write_node);
+        let mut written = 0usize;
+        for packet in &packets {
+            if matches!(writer.write_msg(packet), Ok(n) if n as usize == packet.len()) {
+                written += 1;
+            }
+        }
+        written
     }
 }
 
@@ -1969,7 +2029,7 @@ fn wrap_sealed(
 }
 
 fn wrap_sealed_with_features(
-    session: Session,
+    mut session: Session,
     exchange: Option<Box<dyn FactotumRpcChan>>,
     attach_cap: Option<zeroize::Zeroizing<[u8; 32]>>,
     raw_r: Box<dyn MntIo>,
@@ -1977,6 +2037,7 @@ fn wrap_sealed_with_features(
     msize: u32,
     features: FeatureMask,
 ) -> Arc<Mnt> {
+    session.set_features(features);
     let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
     let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
     let volatility = Arc::new(Volatility::new());

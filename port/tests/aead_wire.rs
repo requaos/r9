@@ -959,6 +959,8 @@ feature_mask: None
                 status: port::ras::RasAckStatus::Accepted,
             },
         },
+        wire::TACK => Msg::Tack,
+        wire::RACK => Msg::Rack,
         _ => panic!("no sample message for opcode {typ}"),
     }
 }

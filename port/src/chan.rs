@@ -22,15 +22,22 @@
 
 pub mod ingress;
 pub mod msg;
+pub mod reliability;
 pub mod tlv;
 pub mod transport;
 pub mod wire;
 
 pub use ingress::{IngressReject, IngressStage};
+pub use reliability::{
+    AckApply, AckScope, DEFAULT_MAX_RETAINED_BYTES, MAX_RETAINED_BYTES_CEILING, NackLimiter,
+    ReceiveOutcome, ReceiveTracker, ReliableReceiver, ReliabilityError, RetainedStore,
+    RttEstimator, TransportIdentity, WINDOW_MAX_UNACKED, ack_floor, sack_nack_is_canonical,
+    sack_seq_for_bit, sanitize_sack_bitmap,
+};
 
 pub use transport::{
-    Closed, ExchangeStep, Handshake, REKEY_ACK_TIMEOUT_MS, REKEY_AFTER_PACKETS, Role, SendHalf,
-    Session, SessionExchange, TransportConfig, open_packet, seal_packet,
+    Closed, ExchangeStep, Handshake, REKEY_ACK_TIMEOUT_MS, REKEY_AFTER_PACKETS, Role, SealError,
+    SendHalf, Session, SessionExchange, TransportConfig, open_packet, seal_packet,
 };
 
 /// The fixed envelope header length (D-06).

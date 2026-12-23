@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use crypto::lane::MeshLane;
 
 use crate::chan::ingress::{IngressReject, IngressStage};
-use crate::chan::transport::Session;
+use crate::chan::transport::{Closed, Session};
 use crate::chan::tlv::Exts;
 use crate::chan::MESH_ROUTE_HDR_LEN;
 use crate::chan::wire::{MeshRouteHeader, Unverified};
@@ -164,6 +164,33 @@ impl MeshPeer {
             self.path_epoch = self.path_epoch.wrapping_add(1).max(1);
         }
         Ok(body)
+    }
+
+    /// Drive P1 reliability timers and wrap each returned exact inner packet
+    /// in a fresh outer route shim (the outer shim is not retained).
+    pub fn poll_timers(&mut self, now: u64) -> core::result::Result<Vec<Vec<u8>>, Closed> {
+        let inner = self.session.poll_timers(now)?;
+        let mut out = Vec::with_capacity(inner.len());
+        for sealed in inner {
+            let mut datagram = Vec::with_capacity(MESH_ROUTE_HDR_LEN + sealed.len());
+            let route = MeshRouteHeader {
+                dst_node: self.peer_node,
+                src_node: self.local_node,
+                payload_len_le: (sealed.len() as u32).to_le_bytes(),
+                path_epoch_le: self.path_epoch.to_le_bytes(),
+                lane: match sealed.get(4) {
+                    Some(&crate::chan::wire::TACK | &crate::chan::wire::RACK) => {
+                        MeshLane::Metadata as u8
+                    }
+                    _ => MeshLane::BulkPage as u8,
+                },
+                hop_limit: 64,
+            };
+            datagram.extend_from_slice(&route.to_bytes());
+            datagram.extend_from_slice(&sealed);
+            out.push(datagram);
+        }
+        Ok(out)
     }
 
     /// Seal one outgoing message and prepend the route shim with the

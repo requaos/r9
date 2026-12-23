@@ -11,8 +11,10 @@
 //! layout, so the compiler's layout rules never enter the envelope and the
 //! module stays inside `port`'s per-module forbid.
 
+use crate::features::{FEAT_SACK_NACK, FeatureMask};
+
 use super::{
-    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_STATELESS_CAP, HEADER_LEN,
+    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_SACK_NACK, EXT_STATELESS_CAP, HEADER_LEN,
     HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG, OFF_EXTLEN,
     OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
     PAYLOAD_MAC_LEN,
@@ -128,9 +130,19 @@ pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<
     Ok(size)
 }
 
+/// Useful bytes remaining after the sealed envelope, padded TLVs and fixed
+/// fields for an explicit extension set (P1.1 capacity accounting).
+pub fn data_capacity_with(msize: u32, typ: u8, exts: &super::tlv::Exts<'_>) -> u32 {
+    let Some(prefix) = super::msg::prefix_len(typ) else { return 0 };
+    let overhead = packet_len(exts.encoded_len(), prefix, u32::MAX).unwrap_or(u32::MAX);
+    msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
+}
+
 /// Useful bytes remaining after the sealed envelope, padded TLVs and fixed fields.
 pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
-    let Some(prefix) = super::msg::prefix_len(typ) else { return 0 };
+    if super::msg::prefix_len(typ).is_none() {
+        return 0;
+    }
     let exts = super::tlv::Exts {
         qid_volatility: volatile.then_some(super::tlv::QidVolatility {
             class: 0x80, lease_gen: 0, granted_mode: 0,
@@ -138,8 +150,7 @@ pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
         stream_prio: (typ == RSTREAM).then_some(0),
         ..Default::default()
     };
-    let overhead = packet_len(exts.encoded_len(), prefix, u32::MAX).unwrap_or(u32::MAX);
-    msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
+    data_capacity_with(msize, typ, &exts)
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +291,8 @@ pub fn opcode_name(typ: u8) -> Option<&'static str> {
         RREKEY => "Rrekey",
         TFAULT_EVENT => "Tfault_event",
         RFAULT_ACK => "Rfault_ack",
+        TACK => "Tack",
+        RACK => "Rack",
         _ => return None,
     })
 }
@@ -330,6 +343,12 @@ impl<'a> Unverified<'a> {
     ///
     /// The public API exposes only the bounded length.
     pub(crate) fn take(self) -> &'a mut [u8] {
+        self.packet
+    }
+
+    /// Borrow the bounded bytes without consuming them (crate-private peek
+    /// for authentication of duplicate datagrams).
+    pub(crate) fn as_slice(&self) -> &[u8] {
         self.packet
     }
 }
@@ -403,12 +422,48 @@ impl<'a> Verified<'a> {
     }
 }
 
-/// Check structural rules, including room for the TLVs and required MACs.
-/// This check neither verifies the MACs nor parses extension values.
+/// Check structural rules, including room for the TLVs and required MACs,
+/// against the legacy (zero-feature) policy.  Tack/Rack are feature-gated and
+/// therefore refused here; use [`check_header_with_features`] with the
+/// negotiated mask on a feature-aware session.
 pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
+    check_header_with_features(header, packet_len, 0)
+}
+
+/// Check structural rules with the negotiated feature mask.
+///
+/// This check neither verifies the MACs nor parses extension values.  Tack
+/// and Rack are accepted only when `FEAT_SACK_NACK` was negotiated, and must
+/// carry an empty body, `HAS_PAYLOAD = 0`, an all-zero FidHandle, `NOTAG` and
+/// exactly one `EXT_SACK_NACK` record.
+pub fn check_header_with_features(
+    header: &Header,
+    packet_len: usize,
+    features: FeatureMask,
+) -> crate::Result<()> {
     FrameFlags::validate(header.flags)?;
     if opcode_name(header.typ).is_none() {
         return Err("chan: unknown opcode");
+    }
+    let ack_opcode = matches!(header.typ, TACK | RACK);
+    if ack_opcode {
+        if features & FEAT_SACK_NACK == 0 {
+            return Err("chan: Tack/Rack requires negotiated FEAT_SACK_NACK");
+        }
+        if header.tag != NOTAG {
+            return Err("chan: Tack/Rack requires NOTAG");
+        }
+        if header.fid_handle != [0u8; 8] {
+            return Err("chan: Tack/Rack requires an all-zero FidHandle");
+        }
+        if FrameFlags::has_payload(header.flags) {
+            return Err("chan: Tack/Rack has no payload");
+        }
+        if header.ext_mask != EXT_SACK_NACK
+            || header.ext_len as usize != super::tlv::RECORD_SACK_NACK
+        {
+            return Err("chan: Tack/Rack requires exactly EXT_SACK_NACK");
+        }
     }
     if header.tag == 0 {
         return Err("chan: tag 0 is not a valid correlation identifier");
@@ -431,6 +486,7 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
                 | TCOMPOUND
                 | RCOMPOUND
         )
+        && !(ack_opcode && features & FEAT_SACK_NACK != 0)
     {
         return Err("chan: NOTAG on an opcode outside version/re-key exchange space");
     }
