@@ -268,7 +268,7 @@ fn aead_wire_header_rules_after_verification() {
         "a deadline TLV of its padded 16 bytes is accepted"
     );
     assert!(
-        wire::check_header(&h(118, 0, 1 << 9, 8, [9; 8]), 52).is_ok(),
+        wire::check_header(&h(118, 0, 1 << 10, 8, [9; 8]), 52).is_ok(),
         "an unknown advisory bit is not a structural error"
     );
     assert!(

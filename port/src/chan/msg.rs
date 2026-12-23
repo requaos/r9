@@ -548,6 +548,17 @@ pub fn page_aligned(typ: u8, body: &[u8], exts: &crate::chan::tlv::Exts<'_>) -> 
     eligible(typ, body.len(), exts)
 }
 
+/// Whether a response is a candidate for an `EXT_PAGE_MANIFEST` record:
+/// a non-empty, page-aligned `Rread`/`Rstream` reply covering at most the
+/// eight entries a single manifest can describe.
+pub fn page_manifest_eligible(typ: u8, offset: u64, count: u32, data_len: usize) -> bool {
+    matches!(typ, wire::RREAD | wire::RSTREAM)
+        && offset.is_multiple_of(PAGE_LEN as u64)
+        && data_len > 0
+        && data_len <= count as usize
+        && data_len.div_ceil(PAGE_LEN) <= 8
+}
+
 fn eligible(typ: u8, len: usize, exts: &crate::chan::tlv::Exts<'_>) -> bool {
     exts.qid_volatility.is_none_or(|value| value.class != 0x80)
         && prefix_len(typ).is_some_and(|prefix| prefix < len)

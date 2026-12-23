@@ -11,12 +11,12 @@
 //! layout, so the compiler's layout rules never enter the envelope and the
 //! module stays inside `port`'s per-module forbid.
 
-use crate::features::{FEAT_SACK_NACK, FeatureMask};
+use crate::features::{FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask};
 
 use super::{
-    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_SACK_NACK, EXT_STATELESS_CAP, HEADER_LEN,
-    HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG, OFF_EXTLEN,
-    OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
+    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_PAGE_MANIFEST, EXT_SACK_NACK, EXT_STATELESS_CAP,
+    HEADER_LEN, HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG,
+    OFF_EXTLEN, OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
     PAYLOAD_MAC_LEN,
 };
 
@@ -138,11 +138,16 @@ pub fn data_capacity_with(msize: u32, typ: u8, exts: &super::tlv::Exts<'_>) -> u
     msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
 }
 
-/// Useful bytes remaining after the sealed envelope, padded TLVs and fixed fields.
-pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
-    if super::msg::prefix_len(typ).is_none() {
-        return 0;
-    }
+/// Useful bytes remaining after the sealed envelope, padded TLVs and fixed
+/// fields, reserving the worst-case `EXT_PAGE_MANIFEST` record when the
+/// feature is negotiated.
+pub fn data_capacity_with_manifest(
+    msize: u32,
+    typ: u8,
+    volatile: bool,
+    page_manifest: bool,
+) -> u32 {
+    let Some(prefix) = super::msg::prefix_len(typ) else { return 0 };
     let exts = super::tlv::Exts {
         qid_volatility: volatile.then_some(super::tlv::QidVolatility {
             class: 0x80, lease_gen: 0, granted_mode: 0,
@@ -150,7 +155,17 @@ pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
         stream_prio: (typ == RSTREAM).then_some(0),
         ..Default::default()
     };
-    data_capacity_with(msize, typ, &exts)
+    let mut overhead = packet_len(exts.encoded_len(), prefix, u32::MAX).unwrap_or(u32::MAX);
+    if page_manifest {
+        let worst = u32::try_from(super::tlv::RECORD_PAGE_MANIFEST_WORST).unwrap_or(u32::MAX);
+        overhead = overhead.saturating_add(worst);
+    }
+    msize.min(MAX_MSIZE_CEILING).saturating_sub(overhead)
+}
+
+/// Useful bytes remaining after the sealed envelope, padded TLVs and fixed fields.
+pub(crate) fn data_capacity(msize: u32, typ: u8, volatile: bool) -> u32 {
+    data_capacity_with_manifest(msize, typ, volatile, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +544,14 @@ pub fn check_header_with_features(
     // is never zero.
     if header.ext_mask & EXT_STATELESS_CAP != 0 && header.fid_handle != [0u8; 8] {
         return Err("chan: capability bit with a nonzero header handle");
+    }
+    if header.ext_mask & EXT_PAGE_MANIFEST != 0 {
+        if features & FEAT_PAGE_MANIFEST == 0 {
+            return Err("chan: EXT_PAGE_MANIFEST requires negotiated FEAT_PAGE_MANIFEST");
+        }
+        if !matches!(header.typ, RREAD | RSTREAM) {
+            return Err("chan: EXT_PAGE_MANIFEST only rides Rread/Rstream");
+        }
     }
     Ok(())
 }

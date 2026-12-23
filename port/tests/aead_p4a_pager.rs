@@ -9,6 +9,7 @@ use std::thread;
 
 use crypto::key::Key;
 use crypto::lane::MeshLane;
+use crypto::session::Direction;
 use ds::aead_pager::{
     AeadBackingTable, FaultResolution, PagerFaultError, SealedPageTicket, PAGE_SIZE,
 };
@@ -17,19 +18,22 @@ use port::chan::tlv::{
     Exts, PageManifest, PageManifestEntry, LEN_PAGE_MANIFEST_MAX, RECORD_PAGE_MANIFEST_WORST,
 };
 use port::chan::transport::{
-    Handshake, Role, Session, TransportConfig,
+    ExchangeStep, Handshake, RekeyIncoming, Role, Session, SessionExchange, Superseded,
+    TransportConfig,
 };
 use port::chan::wire::{self, Unverified};
 use port::chan::{EXT_PAGE_MANIFEST, NOTAG};
 use port::dat::Qid;
 use port::devmnt::{
-    ClientBootstrapDriver, FactotumRpcChan, MntAuthError,
+    ClientBootstrapDriver, FactotumRpcChan, MntAuthError, on_peer_rekey_marker,
 };
 use port::exportfs::{
     DialectDecision, ExportSession, ExportVfs, PageManifestCapability, ServerBootstrapDriver,
     SimpleVfs, canonical_page_digest, validate_response_manifest,
 };
-use port::features::{ServerFeaturePolicy, FEAT_PAGE_MANIFEST};
+use port::features::{
+    FeatureMask, IMPLEMENTED_FEATURES, ServerFeaturePolicy, FEAT_PAGE_MANIFEST,
+};
 use port::pager_bridge::{
     ArchFaultCommit, BulkPagePager, BulkPageSegment, FaultContextGuard, IngressFrameSink,
     MAX_PAGER_RETRIES, PageManifestExpectation, PageRefetcher, PageSidecar, RecoveryCoordinator,
@@ -46,11 +50,7 @@ const AUTH: u32 = 0x4142_4344;
 const QID_PATH: u64 = 0x0102_0304_0506_0708;
 const QID_VERS: u32 = 5;
 const RECOVERY_HANDLE: [u8; 8] = *b"recov123";
-const SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct TestArch {
     frames: Mutex<Vec<[u8; PAGE_SIZE]>>,
@@ -72,11 +72,19 @@ impl TestArch {
     }
 
     fn frame(&self, pfn: u32) -> [u8; PAGE_SIZE] {
-        self.frames.lock().unwrap()[pfn as usize]
+        let mut frames = self.frames.lock().unwrap();
+        if pfn as usize >= frames.len() {
+            frames.resize(pfn as usize + 1, [0u8; PAGE_SIZE]);
+        }
+        frames[pfn as usize]
     }
 
     fn set_frame(&self, pfn: u32, page: &[u8; PAGE_SIZE]) {
-        self.frames.lock().unwrap()[pfn as usize] = *page;
+        let mut frames = self.frames.lock().unwrap();
+        if pfn as usize >= frames.len() {
+            frames.resize(pfn as usize + 1, [0u8; PAGE_SIZE]);
+        }
+        frames[pfn as usize] = *page;
     }
 
     fn writes(&self) -> usize {
@@ -139,9 +147,14 @@ fn encoded(message: &Msg) -> Vec<u8> {
 }
 
 fn raw_sessions(msize: u32) -> (Session, Session) {
+    raw_sessions_with(msize, FEAT_PAGE_MANIFEST, 64)
+}
+
+fn raw_sessions_with(msize: u32, features: FeatureMask, rekey_after: u64) -> (Session, Session) {
     let config = TransportConfig {
         msize,
-        features: FEAT_PAGE_MANIFEST,
+        features,
+        rekey_after_packets: rekey_after,
         ..TransportConfig::default()
     };
     let mut hs_s = Handshake::new(Role::Server, config);
@@ -228,7 +241,7 @@ fn recovery_metadata(valid_len: u32, file_offset: u64, page_index: u64) -> ds::a
 
 #[test]
 fn aead_pager_catches_post_ingress_dram_bit_flip() {
-    let _guard = serial();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
     // Copying `stage_verified_bulk` path, both in-place and out-of-place,
     // full and short pages.
@@ -348,7 +361,7 @@ fn aead_pager_catches_post_ingress_dram_bit_flip() {
             let resolved = if in_place {
                 backing.resolve_page_fault_in_place(0, 0, &materializer)
             } else {
-                backing.resolve_page_fault(1, 0, dst, &materializer)
+                backing.resolve_page_fault(0, 0, dst, &materializer)
             };
             assert_eq!(resolved, Err(PagerFaultError::MemoryIntegrityMismatch));
             assert_eq!(arch.writes(), 0, "direct ingress corrupted page never commits");
@@ -395,12 +408,12 @@ fn aead_pager_catches_post_ingress_dram_bit_flip() {
         let b_f = Arc::clone(&backing);
         let bar_f = Arc::clone(&barrier);
         let keys = client.recv_keys_snapshot();
-        let gen = client.generation();
+        let generation = client.generation();
         let arch_ptr = Arc::clone(&arch);
         let faulter = thread::spawn(move || {
             let mat = SessionPageMaterializer {
                 mount_id: MOUNT_ID,
-                key_gen: gen,
+                key_gen: generation,
                 keys: &keys,
                 arch: &*arch_ptr,
             };
@@ -427,6 +440,35 @@ fn aead_pager_catches_post_ingress_dram_bit_flip() {
             assert_eq!(arch.frame(plain_pfn), want, "only clean plaintext can ever be committed");
         }
     }
+
+    // Legacy/unmanifested staging still follows the ordinary authenticated
+    // path (feature disabled/default policy unchanged).
+    let (mut s0, mut c0) = raw_sessions_with(128 * 1024, 0, 64);
+    let legacy_data = page_pattern(9, PAGE_SIZE);
+    let mut legacy_pkt = seal_rread(&mut s0, None, &legacy_data, 105);
+    let legacy_arch = TestArch::new(64);
+    let legacy_backing = AeadBackingTable::<2>::new();
+    let legacy_verified = c0
+        .open_lane(
+            MeshLane::BulkPage,
+            Unverified::new(&mut legacy_pkt, 128 * 1024).unwrap(),
+            0,
+            false,
+        )
+        .expect("verify legacy");
+    let legacy_ct = legacy_verified.body().to_vec();
+    stage_verified_bulk(
+        &c0,
+        MOUNT_ID,
+        &legacy_verified,
+        &legacy_ct,
+        &[0],
+        0,
+        &*legacy_arch,
+        &legacy_backing,
+    )
+    .expect("legacy stage without manifest");
+    assert_eq!(legacy_backing.sidecar(0), Some(PageSidecar::default()));
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +477,7 @@ fn aead_pager_catches_post_ingress_dram_bit_flip() {
 
 #[test]
 fn aead_pager_manifest_rejects_wrong_identity_index_or_valid_len() {
-    let _guard = serial();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut server, mut client) = raw_sessions(128 * 1024);
     let data = page_pattern(11, PAGE_SIZE);
     let manifest = manifest_for_data(AUTH, QID_PATH, QID_VERS, 0, &data);
@@ -473,7 +515,10 @@ fn aead_pager_manifest_rejects_wrong_identity_index_or_valid_len() {
     let mut v = value.clone();
     v.push(0);
     assert!(tlv::parse(EXT_PAGE_MANIFEST, &wrap(&v)).is_err());
-    let mut padded = good.clone();
+    let two = manifest_for_data(AUTH, QID_PATH, QID_VERS, 0, &[0u8; 2 * PAGE_SIZE]);
+    let two_good = wrap(&two.encode_value().expect("two-entry value"));
+    assert!(tlv::parse(EXT_PAGE_MANIFEST, &two_good).is_ok());
+    let mut padded = two_good.clone();
     let last = padded.len() - 1;
     padded[last] = 1;
     assert!(tlv::parse(EXT_PAGE_MANIFEST, &padded).is_err());
@@ -565,7 +610,7 @@ fn aead_pager_manifest_rejects_wrong_identity_index_or_valid_len() {
 
 #[test]
 fn aead_pager_short_tail_digest_covers_canonical_zero_suffix() {
-    let _guard = serial();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut server, mut client) = raw_sessions(128 * 1024);
     let data = page_pattern(17, 41);
 
@@ -770,7 +815,7 @@ fn record_wake(pid: u64) {
 
 #[test]
 fn aead_pager_worker_refetch_runs_outside_trap_context() {
-    let _guard = serial();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     WOKEN_PID.store(0, Ordering::SeqCst);
 
     let (mut server, mut client) = raw_sessions(128 * 1024);
@@ -790,7 +835,7 @@ fn aead_pager_worker_refetch_runs_outside_trap_context() {
             generation,
             keys.clone(),
             Arc::clone(&arch),
-            true,
+            false,
         )
         .with_manifest_expectation(exp),
     );
@@ -928,7 +973,7 @@ fn aead_pager_worker_refetch_runs_outside_trap_context() {
 
 #[test]
 fn aead_pager_corrupted_ticket_cannot_retry_unchanged() {
-    let _guard = serial();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut server, mut client) = raw_sessions(128 * 1024);
     let data = page_pattern(29, PAGE_SIZE);
     let manifest = manifest_for_data(AUTH, QID_PATH, QID_VERS, 0, &data);
@@ -1043,8 +1088,8 @@ fn aead_pager_corrupted_ticket_cannot_retry_unchanged() {
 
 #[test]
 fn aead_pager_retiring_generation_mismatch_fails_closed() {
-    let _guard = serial();
-    let (mut server, mut client) = raw_sessions(128 * 1024);
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut server, mut client) = raw_sessions_with(128 * 1024, FEAT_PAGE_MANIFEST, 8);
     let data0 = page_pattern(31, PAGE_SIZE);
     let data1 = page_pattern(33, PAGE_SIZE);
     let m0 = manifest_for_data(AUTH, QID_PATH, QID_VERS, 0, &data0);
@@ -1066,6 +1111,10 @@ fn aead_pager_retiring_generation_mismatch_fails_closed() {
         &client, MOUNT_ID, &verified, &ct, &[0], 0, &*arch, &backing, &exp0,
     )
     .expect("stage gen0 page");
+    let corrupt_pfn = backing.sealed_ticket(0).unwrap().cipher_pfn;
+    let mut corrupt = arch.frame(corrupt_pfn);
+    corrupt[0] ^= 0x40;
+    arch.set_frame(corrupt_pfn, &corrupt);
 
     let exp1 = expectation_for(&m1, PAGE_SIZE as u32, PAGE_SIZE as u64);
     let mut packet = seal_rread(&mut server, Some(m1), &data1, 151);
@@ -1082,10 +1131,7 @@ fn aead_pager_retiring_generation_mismatch_fails_closed() {
         &client, MOUNT_ID, &verified, &ct, &[1], 1, &*arch, &backing, &exp1,
     )
     .expect("stage gen0 page 2");
-    let corrupt_pfn = backing.sealed_ticket(1).unwrap().cipher_pfn;
-    let mut corrupt = arch.frame(corrupt_pfn);
-    corrupt[0] ^= 0x40;
-    arch.set_frame(corrupt_pfn, &corrupt);
+    let clean_pfn = backing.sealed_ticket(1).unwrap().cipher_pfn;
 
     let mut gen1_ticket = backing.sealed_ticket(0).unwrap();
     gen1_ticket.key_gen = 1;
@@ -1097,25 +1143,170 @@ fn aead_pager_retiring_generation_mismatch_fails_closed() {
     assert!(backing.stage_verified_ciphertext_with_sidecar(2, gen1_ticket, gen1_sidecar));
 
     let keys = client.recv_keys_snapshot();
-    let materializer = SessionPageMaterializer {
-        mount_id: MOUNT_ID,
-        key_gen: 0,
-        keys: &keys,
-        arch: &*arch,
-    };
-    let mut released = Vec::new();
-    let result = backing.materialize_retiring_generation_release(
-        MOUNT_ID,
-        0,
-        &materializer,
-        |pfn| released.push(pfn),
+    let generation = client.generation();
+    let pager: Arc<dyn BulkPagePager> = Arc::new(
+        SealedSegmentPager::new(
+            MOUNT_ID,
+            0x70_0000,
+            0,
+            Arc::clone(&backing),
+            generation,
+            keys,
+            Arc::clone(&arch),
+            true,
+        )
+        .with_manifest_expectation(exp0),
     );
-    assert_eq!(result, Err(PagerFaultError::MemoryIntegrityMismatch));
+    const PID: u64 = 7776;
+    assert!(register_segment(BulkPageSegment {
+        pid: PID,
+        va_start: 0x70_0000,
+        va_end: 0x70_0000 + 4 * PAGE_SIZE,
+        pager,
+        mount_id: MOUNT_ID,
+    }));
+
+    // Install a refetch provider that must never run during retiring drain.
+    let refetcher = Arc::new(CountingRefetcher(AtomicUsize::new(0)));
+    install_page_refetcher(refetcher.clone());
+
+    // Cross the client's 8-packet rekey threshold.
+    for i in 0..8u16 {
+        let mut packet = client
+            .seal(
+                wire::TCLUNK,
+                100 + i,
+                [0u8; 8],
+                &Exts::default(),
+                &encoded(&Msg::Tclunk { fid: 100 + i as u32 }),
+                0,
+            )
+            .expect("client Tclunk");
+        let _ = server.receive(&mut packet, 0).expect("server receives Tclunk");
+    }
+    assert!(client.rekey_due(), "eight client packets make a re-key due");
+    let mut ce = TestExchangeSimple::new(vec![Key::from_bytes([0x22; 32])], b"next-client");
+    let mut se = TestExchangeSimple::new(vec![Key::from_bytes([0x22; 32])], b"next-server");
+    drive_session_exchange(&mut client, &mut server, &mut ce, &mut se);
+    let marker = server.rekey_step(&mut se, None, 0).expect("server marker");
+    assert_eq!(marker.len(), 1);
+    let mut marker_pkt = marker.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut marker_pkt, 0)
+        .map(|verified| msg::decode_body(verified.header().typ, verified.body()).unwrap())
+        .expect("client opens marker");
+    assert!(matches!(msg, Msg::Rrekey { kind: msg::REKEY_MARKER, .. }));
+
+    let result = on_peer_rekey_marker(
+        &mut client,
+        MOUNT_ID,
+        &mut ce,
+        RekeyIncoming { tag: NOTAG, message: &msg },
+        0,
+    );
+    assert!(result.is_err(), "drain mismatch fails closed");
+    assert_eq!(
+        client.superseded_keys(Direction::ServerToClient),
+        Superseded::Zeroized,
+        "retiring generation keys are scrubbed after drain failure"
+    );
     assert_eq!(backing.sealed_count(MOUNT_ID, 0), 0, "no retiring slot stays sealed");
-    assert!(backing.is_quarantined(1), "mismatched retiring slot quarantined");
+    assert!(backing.is_quarantined(0), "mismatched retiring slot quarantined");
     assert_eq!(backing.sealed_count(MOUNT_ID, 1), 1, "next generation untouched");
-    assert_eq!(released, vec![0], "clean retiring slot released to cleanup");
+    assert_eq!(arch.freed(), 1, "clean retiring slot released to cleanup");
+    assert_ne!(clean_pfn, corrupt_pfn);
     assert_eq!(arch.writes(), 0, "corrupted retiring page never commits");
+    assert_eq!(refetcher.0.load(Ordering::SeqCst), 0, "no in-drain network refetch");
+    assert_eq!(port::pager_bridge::global_recovery().queue_len(), 0);
+    clear_page_refetcher();
+    assert_eq!(unregister_process(PID), 1);
+}
+
+struct CountingRefetcher(AtomicUsize);
+impl PageRefetcher for CountingRefetcher {
+    fn refetch_page(&self, _job: &RecoveryJob) -> Result<RestagedPage, &'static str> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("unexpected refetch")
+    }
+}
+
+struct TestExchangeSimple {
+    payload: Vec<u8>,
+    secret: Key,
+}
+impl TestExchangeSimple {
+    fn new(secrets: Vec<Key>, reply: &[u8]) -> Self {
+        Self {
+            payload: reply.to_vec(),
+            secret: secrets.into_iter().next().expect("one test secret"),
+        }
+    }
+}
+impl SessionExchange for TestExchangeSimple {
+    fn step(&mut self, _incoming: &[u8], out: &mut Vec<u8>) -> port::Result<ExchangeStep> {
+        out.extend_from_slice(&self.payload);
+        Ok(ExchangeStep::Done(self.secret.clone()))
+    }
+}
+
+fn drive_session_exchange(
+    client: &mut Session,
+    server: &mut Session,
+    ce: &mut dyn SessionExchange,
+    se: &mut dyn SessionExchange,
+) {
+    let started = client.rekey_step(ce, None, 0).expect("client starts");
+    assert_eq!(started.len(), 1);
+    let mut packet = started.into_iter().next().unwrap();
+    let msg = server
+        .receive(&mut packet, 0)
+        .map(|v| msg::decode_body(v.header().typ, v.body()).unwrap())
+        .expect("server opens Tauth");
+    assert!(matches!(msg, Msg::Tauth { .. }));
+    let rauth = server
+        .rekey_step(se, Some(RekeyIncoming { tag: NOTAG, message: &msg }), 0)
+        .expect("Rauth");
+    let mut packet = rauth.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, 0)
+        .map(|v| msg::decode_body(v.header().typ, v.body()).unwrap())
+        .expect("client opens Rauth");
+    let twrite = client
+        .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), 0)
+        .expect("Twrite");
+    let mut packet = twrite.into_iter().next().unwrap();
+    let msg = server
+        .receive(&mut packet, 0)
+        .map(|v| msg::decode_body(v.header().typ, v.body()).unwrap())
+        .expect("server opens Twrite");
+    let rwrite = server
+        .rekey_step(se, Some(RekeyIncoming { tag: NOTAG, message: &msg }), 0)
+        .expect("Rwrite");
+    let mut packet = rwrite.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, 0)
+        .map(|v| msg::decode_body(v.header().typ, v.body()).unwrap())
+        .expect("client opens Rwrite");
+    let tread = client
+        .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), 0)
+        .expect("Tread");
+    let mut packet = tread.into_iter().next().unwrap();
+    let msg = server
+        .receive(&mut packet, 0)
+        .map(|v| msg::decode_body(v.header().typ, v.body()).unwrap())
+        .expect("server opens Tread");
+    let rread = server
+        .rekey_step(se, Some(RekeyIncoming { tag: NOTAG, message: &msg }), 0)
+        .expect("Rread");
+    let mut packet = rread.into_iter().next().unwrap();
+    let msg = client
+        .receive(&mut packet, 0)
+        .map(|v| msg::decode_body(v.header().typ, v.body()).unwrap())
+        .expect("client opens Rread");
+    let done = client
+        .rekey_step(ce, Some(RekeyIncoming { tag: NOTAG, message: &msg }), 0)
+        .expect("derive gen1");
+    assert!(done.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,7 +1315,7 @@ fn aead_pager_retiring_generation_mismatch_fails_closed() {
 
 #[test]
 fn aead_pager_manifest_overhead_never_exceeds_msize() {
-    let _guard = serial();
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(LEN_PAGE_MANIFEST_MAX, 320);
     assert_eq!(RECORD_PAGE_MANIFEST_WORST, 328);
     for n in 1..=8usize {
@@ -1146,7 +1337,7 @@ fn aead_pager_manifest_overhead_never_exceeds_msize() {
         assert!(cap < msize, "manifest overhead is always reserved");
         assert_eq!(
             cap,
-            msize - (wire::HEADER_LEN + RECORD_PAGE_MANIFEST_WORST + 16 + 4 + 32) as u32
+            msize - (port::chan::HEADER_LEN + RECORD_PAGE_MANIFEST_WORST + 16 + 4 + 32) as u32
         );
         assert!(wire::packet_len(
             RECORD_PAGE_MANIFEST_WORST,
@@ -1163,7 +1354,7 @@ fn aead_pager_manifest_overhead_never_exceeds_msize() {
     }
 
     // Server negotiated manifest reserves overhead so the sealed reply fits msize.
-    let msize = 32768u32;
+    let msize = 40960u32;
     let (mut server, mut client) = exportfs_sessions_manifest(msize);
     let mut vfs = ManifestVfs::new(AUTH);
     let data: Vec<u8> = (0..9 * PAGE_SIZE).map(|i| (i % 251) as u8).collect();
@@ -1199,9 +1390,105 @@ fn aead_pager_manifest_overhead_never_exceeds_msize() {
     assert!(!manifest.entries().is_empty() && manifest.entries().len() <= 8);
     assert_eq!(manifest.entries().len(), reply_data.len().div_ceil(PAGE_SIZE));
     let tlv_len = (4 + manifest.value_len()).next_multiple_of(8);
-    let overhead = wire::HEADER_LEN + tlv_len + 16 + 4 + 32;
+    let overhead = port::chan::HEADER_LEN + tlv_len + 16 + 4 + 32;
     assert!(overhead + reply_data.len() <= msize as usize);
     assert_eq!(ServerFeaturePolicy::current().supported & FEAT_PAGE_MANIFEST, 0);
+    assert_eq!(IMPLEMENTED_FEATURES & FEAT_PAGE_MANIFEST, 0, "manifest is explicit-policy only");
+    assert!(
+        SimpleVfs::new().page_manifest_capability().is_none(),
+        "mutable/default SimpleVfs does not opt into page manifests"
+    );
+
+    // Rstream replies are manifest-eligible too (unmounted seam names the
+    // qid directly in the stream handle).
+    let (mut ss, mut sc) = exportfs_sessions_manifest(128 * 1024);
+    let mut stream_vfs = ManifestVfs::new(AUTH);
+    let sq = stream_vfs.add_file(b"streamed", &data);
+    let (typ, msg_reply, stream_manifest) =
+        exportfs_stream_read_manifest(&mut sc, &mut ss, &mut stream_vfs, sq);
+    assert_eq!(typ, wire::RSTREAM);
+    assert!(matches!(msg_reply, Msg::Rstream { data, .. } if data.len() == PAGE_SIZE));
+    let stream_manifest = stream_manifest.expect("Rstream manifest emitted");
+    assert_eq!(stream_manifest.entries().len(), 1);
+    assert_eq!(stream_manifest.entries()[0].valid_len, PAGE_SIZE as u32);
+    assert_eq!(
+        stream_manifest.entries()[0].page_blake3,
+        canonical_page_digest(&data[..PAGE_SIZE])
+    );
+}
+
+fn exportfs_stream_read_manifest(
+    client: &mut Session,
+    server: &mut ExportSession,
+    vfs: &mut dyn ExportVfs,
+    qid: Qid,
+) -> (u8, Msg, Option<PageManifest>) {
+    let handle = qid.path.to_le_bytes();
+    let mut last = None;
+    for (tag, flags, offset, count) in [
+        (10u16, msg::STREAM_OPEN_READ, 0u64, 0u32),
+        (11u16, msg::STREAM_DATA, 0u64, PAGE_SIZE as u32),
+    ] {
+        let request = Msg::Tstream {
+            fid_handle: handle,
+            stream_id: 9,
+            flags,
+            offset,
+            count,
+            data: Vec::new(),
+        };
+        let msize = client.msize();
+        let mut packet = client
+            .seal_lane(
+                MeshLane::BulkPage,
+                wire::TSTREAM,
+                tag,
+                [0u8; 8],
+                &Exts::default(),
+                &encoded(&request),
+                0,
+            )
+            .expect("seal Tstream");
+        let mut factotum = ExportFactotum;
+        let mut reply = server
+            .handle_packet(&mut packet, vfs, 0, &mut factotum)
+            .expect("handle Tstream")
+            .into_iter()
+            .next()
+            .expect("stream reply");
+        let verified = client
+            .open_lane(
+                MeshLane::BulkPage,
+                Unverified::new(&mut reply, msize).expect("stream reply frame"),
+                0,
+                true,
+            )
+            .expect("open stream reply");
+        let typ = verified.header().typ;
+        let manifest = if verified.header().ext_mask & EXT_PAGE_MANIFEST != 0 {
+            tlv::parse(verified.header().ext_mask, verified.tlvs())
+                .expect("stream reply tlvs")
+                .page_manifest
+        } else {
+            None
+        };
+        let message =
+            msg::decode_body(typ, verified.body()).expect("stream reply decodes");
+        if tag == 11 {
+            last = Some((typ, message, manifest));
+        }
+    }
+    last.expect("stream data reply")
+}
+
+#[test]
+fn p4a_scope_excludes_sparse_lz4_and_migration() {
+    // P4A.9: migration and sparse/LZ4 paths are unchanged and outside the
+    // manifest gate scope; the feature stays off under default policy.
+    assert_eq!(ServerFeaturePolicy::current().supported & FEAT_PAGE_MANIFEST, 0);
+    assert_eq!(IMPLEMENTED_FEATURES & FEAT_PAGE_MANIFEST, 0);
+    assert!(port::pager_bridge::pager_fault_reason(PagerFaultError::MemoryIntegrityMismatch)
+        .contains("MemoryIntegrityMismatch"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,7 +1581,7 @@ fn exportfs_call_manifest(
         .next()
         .expect("reply");
     let lane = if reply.get(4) == Some(&wire::RREAD)
-        && reply.get(7).is_some_and(wire::FrameFlags::is_page_aligned)
+        && reply.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
     {
         MeshLane::BulkPage
     } else {
@@ -1334,7 +1621,7 @@ fn exportfs_read_manifest(
         .next()
         .expect("reply");
     let lane = if reply.get(4) == Some(&wire::RREAD)
-        && reply.get(7).is_some_and(wire::FrameFlags::is_page_aligned)
+        && reply.get(7).copied().is_some_and(wire::FrameFlags::is_page_aligned)
     {
         MeshLane::BulkPage
     } else {

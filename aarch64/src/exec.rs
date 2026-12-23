@@ -424,6 +424,9 @@ pub(crate) fn register_sealed_pages(
         });
     }
     println!("mesh: bulkpage exec staged mount={} pages={}", mount_id, pages.len());
+    if let Err(msg) = port::pager_bridge::ensure_recovery_worker() {
+        println!("mesh: pager recovery worker deferred: {msg}");
+    }
     if let Some(mnt) = mnt
         && let Err(msg) = mnt.pump_rekey()
     {

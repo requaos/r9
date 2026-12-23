@@ -47,7 +47,9 @@ use crate::devmnt::{
     SealedReadDone, SealedTransport, StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
-use crate::features::{FEAT_MULTIPATH, FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy};
+use crate::features::{
+    FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy,
+};
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
 use crate::mesh_route::{AffinityKey, Endpoint, RouteInfo, RouteTable};
@@ -827,13 +829,19 @@ impl LoopServer {
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
                     let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
-                    let sack = self
+                    let features = self
                         .session
                         .as_ref()
-                        .is_some_and(|session| session.features() & FEAT_SACK_NACK != 0);
-                    let mut cap = wire::data_capacity(self.config.msize, wire::RREAD, volatile);
+                        .map_or(0, |session| session.features());
+                    let sack = features & FEAT_SACK_NACK != 0;
+                    let manifest = features & FEAT_PAGE_MANIFEST != 0;
+                    let mut cap =
+                        wire::data_capacity_with_manifest(self.config.msize, wire::RREAD, volatile, manifest);
                     if sack {
                         cap = cap.saturating_sub(tlv::RECORD_SACK_NACK as u32);
+                    }
+                    if manifest {
+                        cap = cap.min((8 * PAGE_LEN) as u32);
                     }
                     let data = self
                         .vfs
@@ -1450,8 +1458,25 @@ impl ClientSealed {
             }
             // Only a single page has a private receive slot; larger batches use stage_bulk.
             if read.done.requested_bytes() == PAGE_LEN && io.supports_readv() {
+                let direct_manifest = if header.ext_mask & chan::EXT_PAGE_MANIFEST != 0 {
+                    if rx.with(|s| s.features()) & FEAT_PAGE_MANIFEST == 0 {
+                        return Err("aeadloop: page manifest without negotiated feature");
+                    }
+                    let tlv_end = chan::HEADER_LEN + usize::from(header.ext_len);
+                    let exts = chan::tlv::parse(
+                        header.ext_mask,
+                        control.get(chan::HEADER_LEN..tlv_end).unwrap_or(&[]),
+                    )
+                    .map_err(|_| "aeadloop: bad sealed page manifest")?;
+                    Some(exts.page_manifest.ok_or("aeadloop: missing sealed page manifest")?)
+                } else {
+                    None
+                };
                 let mut claimed = None;
-                let result = read.pager.receive_page(read.first, &mut |frame| {
+                let result = read.pager.receive_page_with_manifest(
+                    read.first,
+                    direct_manifest.as_ref(),
+                    &mut |frame| {
                     let mut count = [0; 4];
                     let mut trailer = [0; chan::PAYLOAD_MAC_LEN];
                     let data = &mut frame[..len];
@@ -1465,7 +1490,8 @@ impl ClientSealed {
                         }
                         Ok(page)
                     })
-                });
+                },
+                );
                 if let Some(result) = result {
                     match claimed {
                         None => return Err(result.err().unwrap_or("aeadloop: incomplete page ingress")),

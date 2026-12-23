@@ -21,18 +21,66 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crypto::lane::{LaneKeys, MeshLane};
-use ds::aead_pager::{
-    PagerFaultError, SealedFrameMaterializer, SealedPageTicket, PAGE_SIZE,
+use ds::aead_pager::{SealedFrameMaterializer, SealedPageTicket, PAGE_SIZE};
+pub use ds::aead_pager::{
+    AeadBackingTable, FaultResolution, MAX_PAGER_RETRIES, PagerFaultError, PageIdentity,
+    PageRecoveryMetadata, PageSidecar,
 };
-pub use ds::aead_pager::{AeadBackingTable, FaultResolution};
 
 use crate::chan::msg;
+use crate::chan::tlv::{self, PageManifest};
 use crate::chan::transport::{Session, VerifiedPage};
 use crate::chan::wire::{self, FrameFlags, Verified};
+use crate::chan::EXT_PAGE_MANIFEST;
+use crate::features::{FEAT_PAGE_MANIFEST, FeatureMask};
 use crate::mcslock::Lock;
 pub use crate::numa::DomainHint;
+
+/// The canonical error text carrying `MemoryIntegrityMismatch` through the
+/// architecture fault handlers.
+pub const MEMORY_INTEGRITY_MISMATCH: &str = "bulkpage: MemoryIntegrityMismatch";
+
+/// The request-bound manifest expectation validated on ingress.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PageManifestExpectation {
+    /// Authority that must have produced the manifest.
+    pub authority_id: u32,
+    /// Object qid path bound to the authenticated request/handle.
+    pub qid_path: u64,
+    /// Object qid version bound to the authenticated request/handle.
+    pub qid_vers: u32,
+    /// First logical page index (from the request's file offset).
+    pub first_page_index: u64,
+    /// The requested byte count (bounds the response length).
+    pub requested_count: u32,
+    /// Mount/channel recovery handle used by a worker refetch.
+    pub recovery_handle: [u8; 8],
+    /// Aligned file offset of the first page.
+    pub file_offset: u64,
+    /// When true an unmanifested page must not be lazily staged.
+    pub require_manifest: bool,
+}
+
+/// The digest and recovery metadata of one page slot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PageRecoveryInfo {
+    /// Recovery coordinates for a clean refetch.
+    pub metadata: PageRecoveryMetadata,
+    /// The expected canonical page digest, when present.
+    pub digest: Option<[u8; 32]>,
+}
+
+/// A clean refetched sealed page returned by a worker-context provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestagedPage {
+    /// The fresh authenticated sealed-ticket coordinates.
+    pub ticket: SealedPageTicket,
+    /// The verified digest and recovery sidecar.
+    pub sidecar: PageSidecar,
+}
 
 /// The largest parameter block of a page-aligned data body (one ChaCha20
 /// block, `msg::MAX_PARAMS_LEN`).
@@ -209,6 +257,139 @@ impl StagedBulk {
     }
 }
 
+fn parsed_manifest(session: &Session, verified: &Verified<'_>) -> crate::Result<Option<PageManifest>> {
+    let header = verified.header();
+    if header.ext_mask & EXT_PAGE_MANIFEST == 0 {
+        return Ok(None);
+    }
+    if session.features() & FEAT_PAGE_MANIFEST == 0 {
+        return Err("pager_bridge: manifest without negotiated FEAT_PAGE_MANIFEST");
+    }
+    let exts = tlv::parse(header.ext_mask, verified.tlvs())?;
+    Ok(Some(exts.page_manifest.ok_or("pager_bridge: missing page manifest value")?))
+}
+
+fn validate_manifest_for_data(
+    manifest: &PageManifest,
+    exp: &PageManifestExpectation,
+    data: &[u8],
+) -> crate::Result<()> {
+    if exp.file_offset % PAGE_SIZE as u64 != 0
+        || exp.first_page_index != exp.file_offset / PAGE_SIZE as u64
+    {
+        return Err("pager_bridge: manifest file offset/page index mismatch");
+    }
+    if manifest.authority_id != exp.authority_id
+        || manifest.qid_path != exp.qid_path
+        || manifest.qid_vers != exp.qid_vers
+        || manifest.first_page_index != exp.first_page_index
+    {
+        return Err("pager_bridge: manifest identity mismatch");
+    }
+    if data.is_empty() || data.len() > exp.requested_count as usize {
+        return Err("pager_bridge: manifest response outside requested count");
+    }
+    let pages = data.len().div_ceil(PAGE_SIZE);
+    if !(1..=8).contains(&pages) || manifest.entries().len() != pages {
+        return Err("pager_bridge: manifest page count mismatch");
+    }
+    if manifest.first_page_index.checked_add(pages as u64).is_none() {
+        return Err("pager_bridge: manifest page index overflow");
+    }
+    for (i, entry) in manifest.entries().iter().enumerate() {
+        let start = i * PAGE_SIZE;
+        let end = (start + PAGE_SIZE).min(data.len());
+        let chunk = &data[start..end];
+        if entry.valid_len as usize != chunk.len()
+            || entry.valid_len == 0
+            || entry.valid_len > PAGE_SIZE as u32
+        {
+            return Err("pager_bridge: manifest valid_len mismatch");
+        }
+    }
+    Ok(())
+}
+
+fn page_sidecar_for(
+    manifest: &PageManifest,
+    exp: &PageManifestExpectation,
+    page_idx: usize,
+) -> PageSidecar {
+    let entry = manifest.entries()[page_idx];
+    PageSidecar {
+        digest: Some(entry.page_blake3),
+        recovery: Some(PageRecoveryMetadata {
+            recovery_handle: exp.recovery_handle,
+            file_offset: exp.file_offset + (page_idx as u64) * PAGE_SIZE as u64,
+            valid_len: entry.valid_len,
+            expected_identity: PageIdentity {
+                authority_id: exp.authority_id,
+                qid_path: exp.qid_path,
+                qid_vers: exp.qid_vers,
+                page_index: exp.first_page_index + page_idx as u64,
+            },
+            retry_count: 0,
+        }),
+    }
+}
+
+fn direct_page_sidecar(
+    ticket: &SealedPageTicket,
+    manifest: Option<&PageManifest>,
+    exp: Option<&PageManifestExpectation>,
+    features: Option<FeatureMask>,
+) -> crate::Result<PageSidecar> {
+    match manifest {
+        Some(manifest) => {
+            if features.is_some_and(|f| f & FEAT_PAGE_MANIFEST == 0) {
+                return Err("pager_bridge: manifest without negotiated FEAT_PAGE_MANIFEST");
+            }
+            let exp = exp.ok_or("pager_bridge: manifest requires authenticated request binding")?;
+            if exp.file_offset % PAGE_SIZE as u64 != 0
+                || exp.first_page_index != exp.file_offset / PAGE_SIZE as u64
+            {
+                return Err("pager_bridge: manifest file offset/page index mismatch");
+            }
+            if manifest.authority_id != exp.authority_id
+                || manifest.qid_path != exp.qid_path
+                || manifest.qid_vers != exp.qid_vers
+                || manifest.first_page_index != exp.first_page_index
+            {
+                return Err("pager_bridge: manifest identity mismatch");
+            }
+            if manifest.entries().len() != 1
+                || manifest.entries()[0].valid_len != u32::from(ticket.valid_len)
+                || ticket.valid_len == 0
+                || usize::from(ticket.valid_len) > PAGE_SIZE
+            {
+                return Err("pager_bridge: direct page manifest valid_len/index mismatch");
+            }
+            Ok(page_sidecar_for(manifest, exp, 0))
+        }
+        None => {
+            if exp.is_some_and(|e| e.require_manifest) {
+                return Err("pager_bridge: manifest required for this mount");
+            }
+            Ok(PageSidecar::default())
+        }
+    }
+}
+
+/// Stage one directly received page (`Session::open_page` result) with the
+/// manifest sidecar applied consistently to direct-frame ingress.
+pub fn stage_direct_page<const PAGES: usize>(
+    backing: &AeadBackingTable<PAGES>,
+    vpage_idx: usize,
+    ticket: SealedPageTicket,
+    manifest: Option<&PageManifest>,
+    expectation: Option<&PageManifestExpectation>,
+) -> crate::Result<Option<u32>> {
+    let sidecar = direct_page_sidecar(&ticket, manifest, expectation, None)?;
+    backing
+        .stage_before_mapping_with_sidecar(vpage_idx, ticket, sidecar)
+        .map_err(|_| "pager_bridge: direct backing slot unavailable")
+}
+
 /// Stage a verified page-aligned `BulkPage` packet without decrypting its
 /// 4 KiB pages (RFC 9200 §9.1 steps 2 and 3).
 ///
@@ -227,6 +408,57 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
     sink: &S,
     backing: &AeadBackingTable<PAGES>,
 ) -> crate::Result<StagedBulk> {
+    stage_verified_bulk_bound(
+        session,
+        mount_id,
+        verified,
+        ciphertext,
+        frame_pfns,
+        base_vpage_idx,
+        sink,
+        backing,
+        None,
+    )
+}
+
+/// [`stage_verified_bulk`] with the authenticated request's manifest binding.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_verified_bulk_with_manifest<const PAGES: usize, S: IngressFrameSink>(
+    session: &Session,
+    mount_id: u16,
+    verified: &Verified<'_>,
+    ciphertext: &[u8],
+    frame_pfns: &[u32],
+    base_vpage_idx: usize,
+    sink: &S,
+    backing: &AeadBackingTable<PAGES>,
+    expectation: &PageManifestExpectation,
+) -> crate::Result<StagedBulk> {
+    stage_verified_bulk_bound(
+        session,
+        mount_id,
+        verified,
+        ciphertext,
+        frame_pfns,
+        base_vpage_idx,
+        sink,
+        backing,
+        Some(expectation),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_verified_bulk_bound<const PAGES: usize, S: IngressFrameSink>(
+    session: &Session,
+    mount_id: u16,
+    verified: &Verified<'_>,
+    ciphertext: &[u8],
+    frame_pfns: &[u32],
+    base_vpage_idx: usize,
+    sink: &S,
+    backing: &AeadBackingTable<PAGES>,
+    expectation: Option<&PageManifestExpectation>,
+) -> crate::Result<StagedBulk> {
     let staged = StagedBulk::inspect(session, verified, ciphertext)?;
     stage_verified_bulk_counted(
         session,
@@ -238,6 +470,7 @@ pub fn stage_verified_bulk<const PAGES: usize, S: IngressFrameSink>(
         base_vpage_idx,
         sink,
         backing,
+        expectation,
         |_| {},
     )
     .map_err(|(err, _)| err)
@@ -254,6 +487,7 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
     base_vpage_idx: usize,
     sink: &S,
     backing: &AeadBackingTable<PAGES>,
+    expectation: Option<&PageManifestExpectation>,
     release: impl Fn(u32),
 ) -> core::result::Result<StagedBulk, (&'static str, usize)> {
     let header = verified.header();
@@ -269,6 +503,16 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
     }
 
     let data = &verified.body()[staged.param_len..][..mapped_len];
+    let manifest = parsed_manifest(session, verified).map_err(|e| (e, 0))?;
+    if manifest.is_some() && expectation.is_none() {
+        return Err(("pager_bridge: manifest requires authenticated request binding", 0));
+    }
+    if manifest.is_none() && expectation.is_some_and(|e| e.require_manifest) {
+        return Err(("pager_bridge: manifest required for this mount", 0));
+    }
+    if let (Some(manifest), Some(exp)) = (manifest.as_ref(), expectation) {
+        validate_manifest_for_data(manifest, exp, data).map_err(|e| (e, 0))?;
+    }
     let generation = session.recv_generation();
     for (idx, (chunk, &pfn)) in data.chunks(PAGE_SIZE).zip(frame_pfns).enumerate() {
         let Ok(pkt_page_idx) = u32::try_from(idx) else {
@@ -296,7 +540,13 @@ fn stage_verified_bulk_counted<const PAGES: usize, S: IngressFrameSink>(
         if ticket.checked_chacha_block_counter().is_none() {
             return Err(("pager_bridge: packet page counter overflow", idx));
         }
-        match backing.stage_before_mapping(base_vpage_idx + idx, ticket) {
+        let sidecar = match (manifest.as_ref(), expectation) {
+            (Some(manifest), Some(exp)) if idx < manifest.entries().len() => {
+                page_sidecar_for(manifest, exp, idx)
+            }
+            _ => PageSidecar::default(),
+        };
+        match backing.stage_before_mapping_with_sidecar(base_vpage_idx + idx, ticket, sidecar) {
             Ok(Some(old)) if old != pfn => release(old),
             Ok(_) => {}
             Err(_) => return Err(("pager_bridge: backing slot unavailable", idx)),
@@ -317,10 +567,28 @@ pub struct SessionPageMaterializer<'a, A: ArchFaultCommit> {
     pub arch: &'a A,
 }
 
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for i in 0..32 {
+        acc |= a[i] ^ b[i];
+    }
+    acc == 0
+}
+
 impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_, A> {
     fn materialize_page(
         &self,
         ticket: &SealedPageTicket,
+        dst_pfn: u32,
+        hot_cache_line: usize,
+    ) -> Result<(), PagerFaultError> {
+        self.materialize_page_with_sidecar(ticket, &PageSidecar::default(), dst_pfn, hot_cache_line)
+    }
+
+    fn materialize_page_with_sidecar(
+        &self,
+        ticket: &SealedPageTicket,
+        sidecar: &PageSidecar,
         dst_pfn: u32,
         hot_cache_line: usize,
     ) -> Result<(), PagerFaultError> {
@@ -345,6 +613,14 @@ impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_,
             .keystream(ticket.packet_seq, counter, &mut page[..valid])
             .map_err(|_| PagerFaultError::FrameAllocFailed)?;
         page[valid..].fill(0);
+        if let Some(expected) = sidecar.digest {
+            let actual = crypto::mac::blake3_hash(&page);
+            if !constant_time_eq_32(&actual, &expected) {
+                use zeroize::Zeroize;
+                page.zeroize();
+                return Err(PagerFaultError::MemoryIntegrityMismatch);
+            }
+        }
         // Out-of-place materialization writes into the fault path's frame
         // (allocated with the consumer-domain hint); in-place materialization
         // targets the ticket's staging cipher frame and has no fault-local
@@ -352,7 +628,8 @@ impl<A: ArchFaultCommit> SealedFrameMaterializer for SessionPageMaterializer<'_,
         let out_of_place = dst_pfn != ticket.cipher_pfn;
         let hint = if out_of_place { self.arch.fault_domain_hint() } else { DomainHint::NONE };
         self.arch.commit_plaintext_frame(dst_pfn, &page, hot_cache_line.min(63), hint, out_of_place);
-        page.fill(0);
+        use zeroize::Zeroize;
+        page.zeroize();
         Ok(())
     }
 }
@@ -409,6 +686,38 @@ pub trait BulkPagePager: Send + Sync {
     /// Note that `fault_va`'s materialized frame is now owned by a user
     /// mapping, so process teardown must not free it twice.
     fn note_mapped(&self, _fault_va: usize) {}
+
+    /// Direct-frame ingress with the authenticated response manifest.
+    fn receive_page_with_manifest(
+        &self,
+        first_vpage: usize,
+        manifest: Option<&PageManifest>,
+        fill: &mut PageReceiver<'_>,
+    ) -> Option<crate::Result<StagedBulk>> {
+        if manifest.is_some() {
+            return Some(Err("pager_bridge: direct manifest ingress unsupported"));
+        }
+        self.receive_page(first_vpage, fill)
+    }
+
+    /// The integrity/recovery metadata of the page covering `fault_va`.
+    fn recovery_info(&self, _fault_va: usize) -> Option<PageRecoveryInfo> {
+        None
+    }
+
+    /// Replace a quarantined slot with a clean worker-refetched page.
+    fn restage_recovered(
+        &self,
+        _fault_va: usize,
+        _page: RestagedPage,
+    ) -> core::result::Result<(), &'static str> {
+        Err("pager_bridge: recovery restage unsupported")
+    }
+
+    /// Update the bounded retry count in the page's recovery sidecar.
+    fn update_retry_count(&self, _fault_va: usize, _retry_count: u32) -> bool {
+        false
+    }
 }
 
 /// A `BulkPageSegment` pager over an [`AeadBackingTable`](AeadBackingTable).
@@ -426,6 +735,10 @@ pub struct SealedSegmentPager<const PAGES: usize, A: ArchFaultCommit> {
     /// domain via the fault path's `DomainHint`.
     in_place: bool,
     image_len: Option<usize>,
+    /// Request-bound manifest expectation, when this pager is manifest-enabled.
+    manifest_expectation: Lock<Option<PageManifestExpectation>>,
+    /// Quarantined frames awaiting explicit cleanup (never reused in place).
+    quarantined_pfns: Lock<Vec<u32>>,
     /// Pages whose materialized frame a user mapping now owns.
     mapped: Vec<core::sync::atomic::AtomicBool>,
 }
@@ -452,8 +765,48 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
             arch,
             in_place,
             image_len: None,
+            manifest_expectation: Lock::new("pager_bridge.manifest_expectation", None),
+            quarantined_pfns: Lock::new("pager_bridge.quarantined", Vec::new()),
             mapped: (0..PAGES).map(|_| core::sync::atomic::AtomicBool::new(false)).collect(),
         }
+    }
+
+    /// Bind this pager to an authenticated request's manifest expectation.
+    pub fn with_manifest_expectation(mut self, expectation: PageManifestExpectation) -> Self {
+        self.manifest_expectation =
+            Lock::new("pager_bridge.manifest_expectation", Some(expectation));
+        self
+    }
+
+    /// Set or clear the manifest expectation at runtime.
+    pub fn set_manifest_expectation(&self, expectation: Option<PageManifestExpectation>) {
+        let node = crate::mcslock::LockNode::new();
+        *self.manifest_expectation.lock(&node) = expectation;
+    }
+
+    /// Quarantined frames retained for explicit cleanup.
+    pub fn quarantined_pfns(&self) -> Vec<u32> {
+        let node = crate::mcslock::LockNode::new();
+        self.quarantined_pfns.lock(&node).clone()
+    }
+
+    /// How many mismatched frames are quarantined.
+    pub fn quarantined_count(&self) -> usize {
+        let node = crate::mcslock::LockNode::new();
+        self.quarantined_pfns.lock(&node).len()
+    }
+
+    fn vpage_for_fault(&self, fault_va: usize) -> Option<usize> {
+        if fault_va < self.va_start {
+            return None;
+        }
+        let seg_bytes = PAGES.checked_mul(PAGE_SIZE)?;
+        let va_end = self.va_start.checked_add(seg_bytes)?;
+        if fault_va >= va_end {
+            return None;
+        }
+        let page_off = (fault_va - self.va_start) / PAGE_SIZE;
+        self.base_vpage_idx.checked_add(page_off)
     }
 
     /// The backing table (the ingress path stages into it).
@@ -472,13 +825,18 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
         Ok(())
     }
 
-    fn receive_one(&self, vpage: usize, fill: &mut PageReceiver<'_>) -> crate::Result<StagedBulk> {
+    fn receive_one(
+        &self,
+        vpage: usize,
+        manifest: Option<&PageManifest>,
+        fill: &mut PageReceiver<'_>,
+    ) -> crate::Result<StagedBulk> {
         self.check_range(vpage, 1)?;
         let pfn = self.arch.alloc_cipher_frame().ok_or("pager_bridge: no frame for a sealed exec page")?;
         let mut frame = PrivateFrame { arch: &*self.arch, pfn };
         let page = self.arch.receive_private(&mut frame, fill)?;
         let valid = self.image_len.unwrap_or(page.count as usize);
-        if valid > page.count as usize {
+        if valid > page.count as usize || !(1..=PAGE_SIZE).contains(&valid) {
             return Err("pager_bridge: missing required image bytes");
         }
         let ticket = SealedPageTicket {
@@ -491,12 +849,17 @@ impl<const PAGES: usize, A: ArchFaultCommit> SealedSegmentPager<PAGES, A> {
             valid_len: valid as u16,
             cipher_pfn: pfn,
         };
+        let expectation = {
+            let node = crate::mcslock::LockNode::new();
+            *self.manifest_expectation.lock(&node)
+        };
+        let sidecar = direct_page_sidecar(&ticket, manifest, expectation.as_ref(), None)?;
         let node = crate::mcslock::LockNode::new();
         let keys = self.keys.lock(&node);
         if keys.as_ref().is_none_or(|(_, generation)| *generation != page.generation) {
             return Err("pager_bridge: receive generation changed");
         }
-        let old = self.backing.stage_before_mapping(vpage, ticket)
+        let old = self.backing.stage_before_mapping_with_sidecar(vpage, ticket, sidecar)
             .map_err(|_| "pager_bridge: backing slot unavailable")?;
         core::mem::forget(frame);
         drop(keys);
@@ -527,7 +890,18 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
     fn receive_page(
         &self, first_vpage: usize, fill: &mut PageReceiver<'_>,
     ) -> Option<crate::Result<StagedBulk>> {
-        self.arch.supports_ingress().then(|| self.receive_one(first_vpage, fill))
+        self.arch.supports_ingress().then(|| self.receive_one(first_vpage, None, fill))
+    }
+
+    fn receive_page_with_manifest(
+        &self,
+        first_vpage: usize,
+        manifest: Option<&PageManifest>,
+        fill: &mut PageReceiver<'_>,
+    ) -> Option<crate::Result<StagedBulk>> {
+        self.arch
+            .supports_ingress()
+            .then(|| self.receive_one(first_vpage, manifest, fill))
     }
 
     fn resolve(&self, fault_va: usize, dst_pfn: u32) -> Result<FaultResolution, PagerFaultError> {
@@ -569,7 +943,76 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
             keys,
             arch: &*self.arch,
         };
-        self.backing.materialize_retiring_generation(self.mount_id, generation, &materializer)
+        let arch = &self.arch;
+        self.backing.materialize_retiring_generation_release(
+            self.mount_id,
+            generation,
+            &materializer,
+            |pfn| arch.free_cipher_frame(pfn),
+        )
+    }
+
+    fn recovery_info(&self, fault_va: usize) -> Option<PageRecoveryInfo> {
+        let vpage = self.vpage_for_fault(fault_va)?;
+        let sidecar = self.backing.sidecar(vpage)?;
+        Some(PageRecoveryInfo { metadata: sidecar.recovery?, digest: sidecar.digest })
+    }
+
+    fn restage_recovered(
+        &self,
+        fault_va: usize,
+        page: RestagedPage,
+    ) -> core::result::Result<(), &'static str> {
+        let vpage = self.vpage_for_fault(fault_va).ok_or("pager_bridge: restage outside segment")?;
+        let prior = self
+            .backing
+            .sidecar(vpage)
+            .and_then(|s| s.recovery)
+            .ok_or("pager_bridge: restage without recovery metadata")?;
+        let new_recovery = page
+            .sidecar
+            .recovery
+            .ok_or("pager_bridge: restaged page missing recovery sidecar")?;
+        if page.sidecar.digest.is_none() {
+            return Err("pager_bridge: restaged page missing digest");
+        }
+        if new_recovery.expected_identity != prior.expected_identity
+            || new_recovery.valid_len != prior.valid_len
+            || page.ticket.valid_len as u32 != new_recovery.valid_len
+        {
+            return Err("pager_bridge: restaged page identity/valid_len mismatch");
+        }
+        if let Some(quarantined) = self.backing.quarantined_ticket(vpage)
+            && quarantined == page.ticket
+        {
+            return Err("pager_bridge: unchanged quarantined ticket rejected");
+        }
+        let was_quarantined = self.backing.is_quarantined(vpage);
+        let quarantined_pfn = self.backing.quarantined_pfn(vpage);
+        let mut sidecar = page.sidecar;
+        if let Some(recovery) = &mut sidecar.recovery {
+            recovery.retry_count = 0;
+        }
+        let old = self
+            .backing
+            .restage_clean_with_sidecar(vpage, page.ticket, sidecar)
+            .map_err(|_| "pager_bridge: restage slot unavailable")?;
+        if let Some(old) = old
+            && old != page.ticket.cipher_pfn
+        {
+            if was_quarantined && quarantined_pfn == Some(old) {
+                let node = crate::mcslock::LockNode::new();
+                self.quarantined_pfns.lock(&node).push(old);
+            } else {
+                self.arch.free_cipher_frame(old);
+            }
+        }
+        Ok(())
+    }
+
+    fn update_retry_count(&self, fault_va: usize, retry_count: u32) -> bool {
+        let Some(vpage) = self.vpage_for_fault(fault_va) else { return false };
+        self.backing.set_retry_count(vpage, retry_count)
     }
 
     fn install_keys(&self, generation: u32, keys: [LaneKeys; MeshLane::COUNT]) {
@@ -607,6 +1050,10 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
             };
             pfns.push(pfn);
         }
+        let expectation = {
+            let node = crate::mcslock::LockNode::new();
+            *self.manifest_expectation.lock(&node)
+        };
         match stage_verified_bulk_counted::<PAGES, A>(
             session,
             self.mount_id,
@@ -617,6 +1064,7 @@ impl<const PAGES: usize, A: ArchFaultCommit + IngressFrameSink> BulkPagePager
             first_vpage,
             &*self.arch,
             &self.backing,
+            expectation.as_ref(),
             |old| self.arch.free_cipher_frame(old),
         ) {
             Ok(staged) => Ok(staged),
@@ -849,6 +1297,297 @@ pub fn selftest<A: ArchFaultCommit>(
     Ok((materialized, drained))
 }
 
+// ---------------------------------------------------------------------------
+// P4A: fault-context tracking, bounded worker refetch, and park/wake plumbing
+// ---------------------------------------------------------------------------
+
+static TRAP_CONTEXT_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks the current CPU/thread as executing in fault/trap context.  No
+/// network refetch or other blocking RPC may run while it is held.
+pub struct FaultContextGuard(());
+
+impl FaultContextGuard {
+    /// Enter fault context.
+    pub fn enter() -> FaultContextGuard {
+        TRAP_CONTEXT_DEPTH.fetch_add(1, AtomicOrdering::SeqCst);
+        FaultContextGuard(())
+    }
+}
+
+impl Drop for FaultContextGuard {
+    fn drop(&mut self) {
+        TRAP_CONTEXT_DEPTH.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
+/// True while the current execution context is a fault/trap handler.
+pub fn in_trap_context() -> bool {
+    TRAP_CONTEXT_DEPTH.load(AtomicOrdering::SeqCst) != 0
+}
+
+/// Map a pager fault to the stable error text the architecture fault
+/// handlers preserve.  `MemoryIntegrityMismatch` keeps its specific name.
+pub fn pager_fault_reason(err: PagerFaultError) -> &'static str {
+    match err {
+        PagerFaultError::MemoryIntegrityMismatch => MEMORY_INTEGRITY_MISMATCH,
+        PagerFaultError::UnmappedSlot => "bulkpage: no sealed frame backs the page",
+        PagerFaultError::ContendedRetry => "bulkpage: another CPU is decrypting the page",
+        PagerFaultError::SessionClosedOrGenerationScrubbed => {
+            "bulkpage: the session closed or the generation was scrubbed"
+        }
+        PagerFaultError::FrameAllocFailed => "bulkpage: the sealed frame could not be materialized",
+    }
+}
+
+/// One queued fault-time refetch request.
+pub struct RecoveryJob {
+    /// The faulting process to wake (or fail) after recovery.
+    pub pid: u64,
+    /// The faulting virtual address inside the installed segment.
+    pub fault_va: usize,
+    /// Recovery metadata bound to the quarantined ticket.
+    pub metadata: PageRecoveryMetadata,
+    /// The expected canonical digest of the page.
+    pub digest: Option<[u8; 32]>,
+    /// The pager owning the quarantined slot.
+    pub pager: Arc<dyn BulkPagePager>,
+}
+
+/// A worker-context provider that performs the actual authoritative refetch.
+/// It must never be called from trap context.
+pub trait PageRefetcher: Send + Sync {
+    /// Refetch the page described by `job` outside trap context and return a
+    /// fresh sealed ticket/sidecar for a clean restage.
+    fn refetch_page(&self, job: &RecoveryJob) -> core::result::Result<RestagedPage, &'static str>;
+}
+
+/// What the trap handler should do after a mismatch.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryDisposition {
+    /// Enqueued for an outside-trap worker; park the process until woken.
+    Park,
+    /// Fail closed with the preserved reason (no worker / retry exhausted).
+    Failed(&'static str),
+}
+
+/// The result of one worker recovery step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryOutcome {
+    /// Clean restage succeeded and the faulting process was woken.
+    Recovered {
+        /// The woken process id.
+        pid: u64,
+    },
+    /// Refetch failed; bounded retry remains scheduled.
+    RetryScheduled {
+        /// The faulting process id.
+        pid: u64,
+        /// Retry count now recorded in the sidecar.
+        retries: u32,
+    },
+    /// Bounded retries exhausted; the process must fail closed.
+    Exhausted {
+        /// The faulting process id.
+        pid: u64,
+    },
+    /// Recovery was refused or failed closed.
+    Failed(&'static str),
+    /// Restage succeeded but waking the parked process failed.
+    WakeFailed {
+        /// The process that could not be woken.
+        pid: u64,
+    },
+}
+
+const MAX_RECOVERY_QUEUE: usize = 64;
+
+/// The bounded per-CPU/global refetch queue.
+pub struct RecoveryCoordinator {
+    queue: Lock<Vec<RecoveryJob>>,
+    wake_hook: Lock<Option<fn(u64)>>,
+}
+
+impl Default for RecoveryCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecoveryCoordinator {
+    /// An empty coordinator.
+    pub const fn new() -> RecoveryCoordinator {
+        RecoveryCoordinator {
+            queue: Lock::new("pager_bridge.recovery_queue", Vec::new()),
+            wake_hook: Lock::new("pager_bridge.recovery_wake", None),
+        }
+    }
+
+    /// Install a wake hook (the kernel uses `kproc::wake` when unset).
+    pub fn set_wake_hook(&self, hook: Option<fn(u64)>) {
+        let node = crate::mcslock::LockNode::new();
+        *self.wake_hook.lock(&node) = hook;
+    }
+
+    /// Number of queued recovery jobs.
+    pub fn queue_len(&self) -> usize {
+        let node = crate::mcslock::LockNode::new();
+        self.queue.lock(&node).len()
+    }
+
+    /// Queue a mismatch recovery from trap context.  Performs no network RPC.
+    pub fn request_fault_recovery(
+        &self,
+        pid: u64,
+        fault_va: usize,
+        pager: Arc<dyn BulkPagePager>,
+    ) -> RecoveryDisposition {
+        let Some(info) = pager.recovery_info(fault_va) else {
+            return RecoveryDisposition::Failed(MEMORY_INTEGRITY_MISMATCH);
+        };
+        if info.metadata.valid_len == 0 || info.metadata.valid_len as usize > PAGE_SIZE {
+            return RecoveryDisposition::Failed(MEMORY_INTEGRITY_MISMATCH);
+        }
+        if info.metadata.retry_count >= MAX_PAGER_RETRIES {
+            return RecoveryDisposition::Failed(MEMORY_INTEGRITY_MISMATCH);
+        }
+        let retry_count = info.metadata.retry_count.saturating_add(1);
+        if !pager.update_retry_count(fault_va, retry_count) {
+            return RecoveryDisposition::Failed(MEMORY_INTEGRITY_MISMATCH);
+        }
+        let mut metadata = info.metadata;
+        metadata.retry_count = retry_count;
+        let job = RecoveryJob { pid, fault_va, metadata, digest: info.digest, pager };
+        let node = crate::mcslock::LockNode::new();
+        let mut queue = self.queue.lock(&node);
+        if queue.len() >= MAX_RECOVERY_QUEUE {
+            return RecoveryDisposition::Failed(MEMORY_INTEGRITY_MISMATCH);
+        }
+        queue.push(job);
+        RecoveryDisposition::Park
+    }
+
+    fn wake(&self, pid: u64) -> bool {
+        let hook = {
+            let node = crate::mcslock::LockNode::new();
+            *self.wake_hook.lock(&node)
+        };
+        if let Some(hook) = hook {
+            hook(pid);
+            return true;
+        }
+        crate::kproc::wake(&[pid]).is_ok()
+    }
+
+    /// Process one queued job outside trap context using `provider`.
+    pub fn run_next<P: PageRefetcher + ?Sized>(&self, provider: &P) -> Option<RecoveryOutcome> {
+        let job = {
+            let node = crate::mcslock::LockNode::new();
+            let mut queue = self.queue.lock(&node);
+            if queue.is_empty() {
+                return None;
+            }
+            queue.remove(0)
+        };
+        if in_trap_context() {
+            return Some(RecoveryOutcome::Failed("pager_bridge: refetch in trap context"));
+        }
+        match provider.refetch_page(&job) {
+            Ok(restaged) => match job.pager.restage_recovered(job.fault_va, restaged) {
+                Ok(()) => {
+                    if self.wake(job.pid) {
+                        Some(RecoveryOutcome::Recovered { pid: job.pid })
+                    } else {
+                        Some(RecoveryOutcome::WakeFailed { pid: job.pid })
+                    }
+                }
+                Err(err) => Some(RecoveryOutcome::Failed(err)),
+            },
+            Err(_) => {
+                if job.metadata.retry_count < MAX_PAGER_RETRIES {
+                    let retries = job.metadata.retry_count.saturating_add(1);
+                    let mut next = job;
+                    next.metadata.retry_count = retries;
+                    if !next.pager.update_retry_count(next.fault_va, retries) {
+                        return Some(RecoveryOutcome::Failed(MEMORY_INTEGRITY_MISMATCH));
+                    }
+                    let pid = next.pid;
+                    let node = crate::mcslock::LockNode::new();
+                    self.queue.lock(&node).push(next);
+                    Some(RecoveryOutcome::RetryScheduled { pid, retries })
+                } else {
+                    Some(RecoveryOutcome::Exhausted { pid: job.pid })
+                }
+            }
+        }
+    }
+}
+
+static GLOBAL_RECOVERY: RecoveryCoordinator = RecoveryCoordinator::new();
+
+/// The boot-wide recovery coordinator used by architecture fault handlers.
+pub fn global_recovery() -> &'static RecoveryCoordinator {
+    &GLOBAL_RECOVERY
+}
+
+static REFETCHER: Lock<Option<Arc<dyn PageRefetcher>>> = Lock::new("pager_bridge.refetcher", None);
+
+/// Install the worker's authoritative refetch provider.
+pub fn install_page_refetcher(provider: Arc<dyn PageRefetcher>) {
+    let node = crate::mcslock::LockNode::new();
+    *REFETCHER.lock(&node) = Some(provider);
+}
+
+/// Clear the installed refetch provider (tests/teardown).
+pub fn clear_page_refetcher() {
+    let node = crate::mcslock::LockNode::new();
+    *REFETCHER.lock(&node) = None;
+}
+
+/// Whether an authoritative refetch provider is installed for the worker.
+pub fn recovery_available() -> bool {
+    let node = crate::mcslock::LockNode::new();
+    REFETCHER.lock(&node).is_some()
+}
+
+static WORKER_SPAWNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Ensure the kernel pager-recovery worker exists.  Safe to call on exec and
+/// only spawns once; returns an error before kproc hooks are registered.
+pub fn ensure_recovery_worker() -> core::result::Result<(), &'static str> {
+    if WORKER_SPAWNED.load(AtomicOrdering::Acquire) {
+        return Ok(());
+    }
+    if WORKER_SPAWNED.swap(true, AtomicOrdering::AcqRel) {
+        return Ok(());
+    }
+    match crate::kproc::spawn_pager_recovery_worker() {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            WORKER_SPAWNED.store(false, AtomicOrdering::Release);
+            Err(err)
+        }
+    }
+}
+
+/// Kernel worker entry: drains recovery jobs outside trap context, sleeping
+/// one tick while idle.  Never returns.
+pub fn pager_recovery_worker_entry() -> ! {
+    loop {
+        let provider = {
+            let node = crate::mcslock::LockNode::new();
+            REFETCHER.lock(&node).clone()
+        };
+        if let Some(provider) = provider
+            && global_recovery().run_next(&*provider).is_some()
+        {
+            continue;
+        }
+        let _ = crate::kproc::sleep_ms(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,6 +1616,151 @@ mod tests {
             let node = crate::mcslock::LockNode::new();
             self.frames.lock(&node)[dst_pfn as usize] = *plain_4k;
         }
+    }
+
+    #[test]
+    fn direct_ingress_publishes_manifest_sidecar_with_the_ticket() {
+        struct DirectArch {
+            frames: Lock<Vec<[u8; PAGE_SIZE]>>,
+            next: core::sync::atomic::AtomicU32,
+        }
+        impl ArchFaultCommit for DirectArch {
+            fn read_cipher_frame(&self, pfn: u32, out: &mut [u8; PAGE_SIZE]) {
+                let node = crate::mcslock::LockNode::new();
+                *out = self.frames.lock(&node)[pfn as usize];
+            }
+            fn write_cipher_frame(&self, pfn: u32, page: &[u8; PAGE_SIZE]) {
+                let node = crate::mcslock::LockNode::new();
+                self.frames.lock(&node)[pfn as usize] = *page;
+            }
+            fn commit_dual_path_and_scrub(&self, pfn: u32, page: &[u8; PAGE_SIZE], _hot: usize) {
+                <Self as ArchFaultCommit>::write_cipher_frame(self, pfn, page);
+            }
+            fn alloc_cipher_frame(&self) -> Option<u32> {
+                Some(self.next.fetch_add(1, core::sync::atomic::Ordering::SeqCst))
+            }
+            fn supports_ingress(&self) -> bool {
+                true
+            }
+            fn receive_private(
+                &self,
+                frame: &mut PrivateFrame<'_, Self>,
+                fill: &mut PageReceiver<'_>,
+            ) -> crate::Result<VerifiedPage> {
+                let mut storage = [0u8; PAGE_SIZE];
+                let page = fill(&mut storage)?;
+                <Self as ArchFaultCommit>::write_cipher_frame(self, frame.pfn(), &storage);
+                Ok(page)
+            }
+        }
+        impl IngressFrameSink for DirectArch {
+            fn write_cipher_frame(&self, pfn: u32, page: &[u8; PAGE_SIZE]) {
+                <Self as ArchFaultCommit>::write_cipher_frame(self, pfn, page);
+            }
+        }
+        use crypto::key::Key;
+        let keys = crypto::lane::derive_lanes(&Key::from_bytes([0x31; 32]), &[0u8; 32], 0)
+            .s2c
+            .clone();
+        let arch = Arc::new(DirectArch {
+            frames: Lock::new("direct.test.frames", alloc::vec![[0u8; PAGE_SIZE]; 4]),
+            next: core::sync::atomic::AtomicU32::new(0),
+        });
+        let backing = Arc::new(AeadBackingTable::<2>::new());
+        let digest = [0x77u8; 32];
+        let manifest = PageManifest::from_entries(
+            9,
+            0x1234,
+            3,
+            0,
+            &[tlv::PageManifestEntry { valid_len: PAGE_SIZE as u32, page_blake3: digest }],
+        )
+        .unwrap();
+        let exp = PageManifestExpectation {
+            authority_id: 9,
+            qid_path: 0x1234,
+            qid_vers: 3,
+            first_page_index: 0,
+            requested_count: PAGE_SIZE as u32,
+            recovery_handle: *b"direct42",
+            file_offset: 0,
+            require_manifest: true,
+        };
+        let pager = SealedSegmentPager::new(
+            7,
+            0x20_0000,
+            0,
+            Arc::clone(&backing),
+            0,
+            keys,
+            Arc::clone(&arch),
+            true,
+        )
+        .with_manifest_expectation(exp);
+        let mut fill = |frame: &mut [u8; PAGE_SIZE]| {
+            frame.fill(0x5a);
+            Ok(VerifiedPage {
+                header: wire::Header {
+                    size: 0,
+                    typ: wire::RREAD,
+                    tag: 1,
+                    flags: FrameFlags::PAGE_ALIGNED | FrameFlags::HAS_PAYLOAD,
+                    fid_handle: [0u8; 8],
+                    seq: 5,
+                    ext_mask: EXT_PAGE_MANIFEST,
+                    ext_len: 0,
+                },
+                generation: 0,
+                count: PAGE_SIZE as u32,
+            })
+        };
+        let staged = pager
+            .receive_page_with_manifest(0, Some(&manifest), &mut fill)
+            .expect("direct ingress supported")
+            .expect("direct page stages");
+        assert_eq!(staged.pages, 1);
+        let sidecar = backing.sidecar(0).expect("sidecar published");
+        assert_eq!(sidecar.digest, Some(digest));
+        let recovery = sidecar.recovery.unwrap();
+        assert_eq!(recovery.recovery_handle, *b"direct42");
+        assert_eq!(recovery.valid_len, PAGE_SIZE as u32);
+        assert_eq!(recovery.expected_identity.authority_id, 9);
+        assert_eq!(recovery.expected_identity.qid_path, 0x1234);
+        assert_eq!(recovery.expected_identity.qid_vers, 3);
+        assert_eq!(recovery.expected_identity.page_index, 0);
+        assert_eq!(recovery.retry_count, 0);
+        // A wrong manifest identity is rejected and the ticket is not staged.
+        let mut bad = manifest;
+        bad.authority_id = 10;
+        let mut fill2 = |frame: &mut [u8; PAGE_SIZE]| {
+            frame.fill(0);
+            Ok(VerifiedPage {
+                header: wire::Header {
+                    size: 0,
+                    typ: wire::RREAD,
+                    tag: 1,
+                    flags: FrameFlags::PAGE_ALIGNED | FrameFlags::HAS_PAYLOAD,
+                    fid_handle: [0u8; 8],
+                    seq: 6,
+                    ext_mask: EXT_PAGE_MANIFEST,
+                    ext_len: 0,
+                },
+                generation: 0,
+                count: PAGE_SIZE as u32,
+            })
+        };
+        assert!(
+            pager
+                .receive_page_with_manifest(1, Some(&bad), &mut fill2)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(backing.sidecar(1), None);
+        // Aborting the connection clears ticket and sidecar together.
+        let mut released = Vec::new();
+        assert_eq!(backing.abort_and_drain_all(|pfn| released.push(pfn)), 1);
+        assert_eq!(released, vec![0]);
+        assert_eq!(backing.sidecar(0), None);
     }
 
     #[test]

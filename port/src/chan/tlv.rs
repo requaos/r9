@@ -51,7 +51,8 @@ use ds::bulk::{Layout, MAX_CHUNKS};
 
 use super::{
     EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
-    EXT_BULK_LAYOUT, EXT_QID_VOLATILITY, EXT_SACK_NACK, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+    EXT_BULK_LAYOUT, EXT_PAGE_MANIFEST, EXT_QID_VOLATILITY, EXT_SACK_NACK, EXT_STATELESS_CAP,
+    EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -85,6 +86,168 @@ pub struct SackNack {
 pub const LEN_SACK_NACK: usize = 24;
 /// Padded `EXT_SACK_NACK` TLV record length (header plus 24-byte value).
 pub const RECORD_SACK_NACK: usize = record_len(LEN_SACK_NACK);
+
+/// `EXT_PAGE_MANIFEST` fixed header length.
+pub const LEN_PAGE_MANIFEST_HEADER: usize = 32;
+/// `EXT_PAGE_MANIFEST` entry length (`valid_len[4] page_blake3[32]`).
+pub const LEN_PAGE_MANIFEST_ENTRY: usize = 36;
+/// Maximum page-manifest entries per advisory record.
+pub const MAX_PAGE_MANIFEST_ENTRIES: usize = 8;
+/// Maximum `EXT_PAGE_MANIFEST` value length (`32 + 36 * 8`).
+pub const LEN_PAGE_MANIFEST_MAX: usize = LEN_PAGE_MANIFEST_HEADER + LEN_PAGE_MANIFEST_ENTRY * MAX_PAGE_MANIFEST_ENTRIES;
+/// Minimum `EXT_PAGE_MANIFEST` value length (`32 + 36 * 1`).
+pub const LEN_PAGE_MANIFEST_MIN: usize = LEN_PAGE_MANIFEST_HEADER + LEN_PAGE_MANIFEST_ENTRY;
+/// Worst-case padded `EXT_PAGE_MANIFEST` TLV record length (328 bytes).
+pub const RECORD_PAGE_MANIFEST_WORST: usize = record_len(LEN_PAGE_MANIFEST_MAX);
+
+/// One page-manifest entry: authoritative valid prefix and canonical digest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageManifestEntry {
+    /// Authoritative valid prefix length (`1..=4096`).
+    pub valid_len: u32,
+    /// `BLAKE3(plaintext[..valid_len] || zeroes[valid_len..4096])`.
+    pub page_blake3: [u8; 32],
+}
+
+/// The locked advisory `EXT_PAGE_MANIFEST` (bit 9) value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageManifest {
+    /// Authority that authenticated the manifest.
+    pub authority_id: u32,
+    /// Object qid path.
+    pub qid_path: u64,
+    /// Object qid version.
+    pub qid_vers: u32,
+    /// First logical page index covered by [`Self::entries`].
+    pub first_page_index: u64,
+    /// Contiguous entries; only `entries[..count]` are meaningful.
+    pub entries: [PageManifestEntry; MAX_PAGE_MANIFEST_ENTRIES],
+    /// Number of entries (`1..=8` when valid).
+    pub count: u8,
+}
+
+impl PageManifest {
+    /// Build a manifest from 1..=8 contiguous entries.
+    pub fn from_entries(
+        authority_id: u32,
+        qid_path: u64,
+        qid_vers: u32,
+        first_page_index: u64,
+        entries: &[PageManifestEntry],
+    ) -> Option<PageManifest> {
+        if !(1..=MAX_PAGE_MANIFEST_ENTRIES).contains(&entries.len()) {
+            return None;
+        }
+        first_page_index.checked_add(entries.len() as u64)?;
+        let mut out = PageManifest {
+            authority_id,
+            qid_path,
+            qid_vers,
+            first_page_index,
+            entries: [PageManifestEntry::default(); MAX_PAGE_MANIFEST_ENTRIES],
+            count: entries.len() as u8,
+        };
+        for (slot, entry) in out.entries.iter_mut().zip(entries) {
+            if !(1..=crate::chan::PAGE_LEN as u32).contains(&entry.valid_len) {
+                return None;
+            }
+            *slot = *entry;
+        }
+        Some(out)
+    }
+
+    /// The active entries (`1..=8` for a valid manifest).
+    pub fn entries(&self) -> &[PageManifestEntry] {
+        let count = (self.count as usize).min(MAX_PAGE_MANIFEST_ENTRIES);
+        &self.entries[..count]
+    }
+
+    /// The unpadded value length (`32 + 36 * count`).
+    pub fn value_len(&self) -> usize {
+        LEN_PAGE_MANIFEST_HEADER + LEN_PAGE_MANIFEST_ENTRY * self.entries().len()
+    }
+
+    /// Encode the exact little-endian value, or `None` for an invalid manifest.
+    pub fn encode_value(&self) -> Option<Vec<u8>> {
+        let count = self.count as usize;
+        if !(1..=MAX_PAGE_MANIFEST_ENTRIES).contains(&count) {
+            return None;
+        }
+        if self.first_page_index.checked_add(count as u64).is_none() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(LEN_PAGE_MANIFEST_HEADER + LEN_PAGE_MANIFEST_ENTRY * count);
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&self.authority_id.to_le_bytes());
+        out.extend_from_slice(&self.qid_path.to_le_bytes());
+        out.extend_from_slice(&self.qid_vers.to_le_bytes());
+        out.extend_from_slice(&self.first_page_index.to_le_bytes());
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(LEN_PAGE_MANIFEST_HEADER as u16).to_le_bytes());
+        for entry in &self.entries[..count] {
+            if !(1..=crate::chan::PAGE_LEN as u32).contains(&entry.valid_len) {
+                return None;
+            }
+            out.extend_from_slice(&entry.valid_len.to_le_bytes());
+            out.extend_from_slice(&entry.page_blake3);
+        }
+        Some(out)
+    }
+
+    /// Strictly decode and validate a manifest value.
+    pub fn from_value(value: &[u8]) -> crate::Result<PageManifest> {
+        if value.len() < LEN_PAGE_MANIFEST_MIN || value.len() > LEN_PAGE_MANIFEST_MAX {
+            return Err("chan: tlv page manifest wrong value length");
+        }
+        if value[0] != 1 {
+            return Err("chan: tlv page manifest unsupported version");
+        }
+        if value[1] != 0 {
+            return Err("chan: tlv page manifest nonzero flags");
+        }
+        let authority_id = u32::from_le_bytes(value[2..6].try_into().expect("4"));
+        let qid_path = u64::from_le_bytes(value[6..14].try_into().expect("8"));
+        let qid_vers = u32::from_le_bytes(value[14..18].try_into().expect("4"));
+        let first_page_index = u64::from_le_bytes(value[18..26].try_into().expect("8"));
+        let count = u16::from_le_bytes(value[26..28].try_into().expect("2")) as usize;
+        if !(1..=MAX_PAGE_MANIFEST_ENTRIES).contains(&count) {
+            return Err("chan: tlv page manifest entry count out of range");
+        }
+        if value.len() != LEN_PAGE_MANIFEST_HEADER + LEN_PAGE_MANIFEST_ENTRY * count {
+            return Err("chan: tlv page manifest length disagrees with entry count");
+        }
+        if u16::from_le_bytes(value[28..30].try_into().expect("2")) != 0 {
+            return Err("chan: tlv page manifest nonzero reserved field");
+        }
+        if u16::from_le_bytes(value[30..32].try_into().expect("2")) != LEN_PAGE_MANIFEST_HEADER as u16 {
+            return Err("chan: tlv page manifest wrong header_len");
+        }
+        if first_page_index.checked_add(count as u64).is_none() {
+            return Err("chan: tlv page manifest page index overflow");
+        }
+        let mut entries = [PageManifestEntry::default(); MAX_PAGE_MANIFEST_ENTRIES];
+        for (i, slot) in entries.iter_mut().take(count).enumerate() {
+            let at = LEN_PAGE_MANIFEST_HEADER + i * LEN_PAGE_MANIFEST_ENTRY;
+            let valid_len = u32::from_le_bytes(value[at..at + 4].try_into().expect("4"));
+            if !(1..=crate::chan::PAGE_LEN as u32).contains(&valid_len) {
+                return Err("chan: tlv page manifest valid_len out of range");
+            }
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&value[at + 4..at + 36]);
+            *slot = PageManifestEntry { valid_len, page_blake3: digest };
+        }
+        Ok(PageManifest {
+            authority_id,
+            qid_path,
+            qid_vers,
+            first_page_index,
+            entries,
+            count: count as u8,
+        })
+    }
+}
 
 impl SackNack {
     /// Encode the exact 24-byte little-endian value.
@@ -161,6 +324,8 @@ pub struct Exts<'a> {
     pub bulk_layout: Option<Layout>,
     /// `EXT_SACK_NACK`: the typed P1 BulkPage acknowledgement record.
     pub sack_nack: Option<SackNack>,
+    /// `EXT_PAGE_MANIFEST`: the locked P4A page-integrity manifest.
+    pub page_manifest: Option<PageManifest>,
     /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
     pub skipped_advisory_mask: u16,
 }
@@ -193,6 +358,9 @@ impl Exts<'_> {
         if self.sack_nack.is_some() {
             mask |= EXT_SACK_NACK;
         }
+        if self.page_manifest.is_some() {
+            mask |= EXT_PAGE_MANIFEST;
+        }
         mask
     }
 
@@ -222,6 +390,9 @@ impl Exts<'_> {
         }
         if self.sack_nack.is_some() {
             len += RECORD_SACK_NACK;
+        }
+        if let Some(manifest) = self.page_manifest {
+            len += record_len(manifest.value_len());
         }
         len
     }
@@ -287,6 +458,11 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
         }
         if fixed_value_len(rec_bit).is_some_and(|expected| len != expected) {
             return Err("chan: tlv wrong value length");
+        }
+        if rec_bit == EXT_PAGE_MANIFEST
+            && !(LEN_PAGE_MANIFEST_MIN..=LEN_PAGE_MANIFEST_MAX).contains(&len)
+        {
+            return Err("chan: tlv page manifest wrong value length");
         }
         let padded = record_len(len);
         let Some(rec_end) = pos.checked_add(padded) else {
@@ -369,6 +545,9 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
                 let bytes: &[u8; LEN_SACK_NACK] =
                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
                 exts.sack_nack = Some(SackNack::from_bytes(bytes));
+            }
+            EXT_PAGE_MANIFEST => {
+                exts.page_manifest = Some(PageManifest::from_value(value)?);
             }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
@@ -457,6 +636,11 @@ pub fn encode(exts: &Exts<'_>, out: &mut Vec<u8>) {
     }
     if let Some(sack_nack) = exts.sack_nack {
         push_record(out, EXT_SACK_NACK.trailing_zeros() as u8, &sack_nack.to_bytes());
+    }
+    if let Some(manifest) = exts.page_manifest
+        && let Some(value) = manifest.encode_value()
+    {
+        push_record(out, EXT_PAGE_MANIFEST.trailing_zeros() as u8, &value);
     }
 }
 

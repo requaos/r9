@@ -458,12 +458,20 @@ fn page_in_bulkpage(
     let hint = crate::pagealloc::fault_domain_hint();
     let allocated = crate::swap_arch::alloc_phys_page_for_fault_in_domain(proc, page_va, hint)?;
     let dst_pfn = (allocated / PAGE_SIZE_4K as u64) as u32;
-    let plain_pfn = match pager.resolve(fault_va, dst_pfn) {
+    let resolved = {
+        let _trap = port::pager_bridge::FaultContextGuard::enter();
+        pager.resolve(fault_va, dst_pfn)
+    };
+    let plain_pfn = match resolved {
         Ok(port::pager_bridge::FaultResolution::Materialized { plain_pfn })
         | Ok(port::pager_bridge::FaultResolution::AlreadyResident { plain_pfn }) => plain_pfn,
-        Err(_) => {
+        Err(port::pager_bridge::PagerFaultError::MemoryIntegrityMismatch) => {
             free_phys_page(allocated);
-            return Err("bulkpage: the sealed frame could not be materialized");
+            return park_for_recovery(proc.pid, fault_va, pager);
+        }
+        Err(err) => {
+            free_phys_page(allocated);
+            return Err(port::pager_bridge::pager_fault_reason(err));
         }
     };
     let pa = u64::from(plain_pfn) * PAGE_SIZE_4K as u64;
@@ -485,6 +493,28 @@ fn page_in_bulkpage(
         println!("fault: bulkpage page-in va={page_va:#x} pfn={plain_pfn} gen-materialized");
     }
     Ok(())
+}
+
+/// Queue a bounded recovery refetch outside trap context and park the
+/// faulting process; returning `Ok(())` lets the iretq tail retry the fault.
+fn park_for_recovery(
+    pid: u64,
+    fault_va: usize,
+    pager: alloc::sync::Arc<dyn port::pager_bridge::BulkPagePager>,
+) -> Result<(), &'static str> {
+    if !port::pager_bridge::recovery_available() {
+        return Err(port::pager_bridge::MEMORY_INTEGRITY_MISMATCH);
+    }
+    port::smp::prepare_block();
+    match port::pager_bridge::global_recovery().request_fault_recovery(pid, fault_va, pager) {
+        port::pager_bridge::RecoveryDisposition::Park => {
+            if port::kproc::block_here().is_err() {
+                return Err(port::pager_bridge::MEMORY_INTEGRITY_MISMATCH);
+            }
+            Ok(())
+        }
+        port::pager_bridge::RecoveryDisposition::Failed(reason) => Err(reason),
+    }
 }
 
 /// Zero + fill one page through the KZERO alias with what the table says

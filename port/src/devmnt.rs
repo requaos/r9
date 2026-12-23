@@ -41,7 +41,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crypto::lane::{LaneKeys, MeshLane};
 
 use crate::features::{
-    FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+    FeatureMask, FeaturePolicy, FeaturePolicyError, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
+    FEAT_SACK_NACK,
 };
 use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::fid::VolatilityClass;
@@ -2782,16 +2783,25 @@ impl Mnt {
         if self.sealed_transport.is_none() {
             return cap;
         }
-        // Reserve the larger of Twrite/Rread plus a possible volatility TLV.
-        cap.min(
-            (wire::data_capacity(self.msize, TWRITE, true)
-                .saturating_sub(self.reliability_reserve())) as usize,
+        // Reserve the larger of Twrite/Rread plus a possible volatility TLV,
+        // and the worst-case manifest overhead on manifest-enabled reads.
+        let sack = self.reliability_reserve();
+        let write_cap = wire::data_capacity(self.msize, TWRITE, true).saturating_sub(sack);
+        let read_cap = wire::data_capacity_with_manifest(
+            self.msize,
+            RREAD,
+            true,
+            self.features & FEAT_PAGE_MANIFEST != 0,
         )
+        .saturating_sub(sack);
+        cap.min(write_cap.min(read_cap) as usize)
     }
 
     fn sealed_capacity(&self, fid: u32, typ: u8) -> u32 {
         let volatile = self.volatility.as_ref().is_some_and(|v| !v.page_aligned(fid));
-        wire::data_capacity(self.msize, typ, volatile)
+        let manifest = matches!(typ, wire::RREAD | wire::RSTREAM)
+            && self.features & FEAT_PAGE_MANIFEST != 0;
+        wire::data_capacity_with_manifest(self.msize, typ, volatile, manifest)
             .saturating_sub(self.reliability_reserve())
     }
 
@@ -2922,6 +2932,45 @@ impl Mnt {
     /// One Tread RPC that neither consults the lease cache nor pumps a due
     /// re-key: the sealed exec ingress stages a whole image under one
     /// generation and lets the registration-time pump cut over.
+    /// P4A worker-context refetch helper: read the recovery page over the
+    /// authenticated mount and validate its canonical digest.  Refuses to run
+    /// in trap context (no network RPC) and fails closed on transient short
+    /// reads or digest mismatch.
+    pub fn refetch_recovery_page(
+        &self,
+        fid: u32,
+        info: &crate::pager_bridge::PageRecoveryInfo,
+    ) -> Result<[u8; crate::chan::PAGE_LEN]> {
+        if crate::pager_bridge::in_trap_context() {
+            return Err("devmnt: recovery refetch must not run in trap context");
+        }
+        let valid = info.metadata.valid_len as usize;
+        if !(1..=crate::chan::PAGE_LEN).contains(&valid) {
+            return Err("devmnt: recovery valid_len out of range");
+        }
+        if info.metadata.retry_count > crate::pager_bridge::MAX_PAGER_RETRIES {
+            return Err("devmnt: recovery retry bound exhausted");
+        }
+        let data = self.read_quiet(fid, info.metadata.file_offset, valid as u32)?;
+        if data.len() != valid {
+            return Err("devmnt: recovery refetch returned a short page");
+        }
+        let mut page = [0u8; crate::chan::PAGE_LEN];
+        page[..valid].copy_from_slice(&data);
+        if let Some(expected) = info.digest {
+            let actual = crypto::mac::blake3_hash(&page);
+            let mut acc = 0u8;
+            for i in 0..32 {
+                acc |= actual[i] ^ expected[i];
+            }
+            if acc != 0 {
+                page.fill(0);
+                return Err("devmnt: recovery refetch digest mismatch");
+            }
+        }
+        Ok(page)
+    }
+
     pub fn read_quiet(&self, fid: u32, off: u64, count: u32) -> Result<Vec<u8>> {
         self.read_uncached(fid, off, count, false)
     }

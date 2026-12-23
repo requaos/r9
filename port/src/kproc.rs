@@ -79,6 +79,13 @@ pub fn kproc_create(name: &str, entry: fn() -> !) -> Result<u64, &'static str> {
     (h.create)(name, entry)
 }
 
+/// Spawn the P4A pager-recovery worker (outside trap context).  The worker
+/// drains bounded refetch jobs from [`crate::pager_bridge::global_recovery`]
+/// and parks/wakes faulting processes through the same block/wake hooks.
+pub fn spawn_pager_recovery_worker() -> Result<u64, &'static str> {
+    kproc_create("pager-recovery", crate::pager_bridge::pager_recovery_worker_entry)
+}
+
 /// PID of the calling process (user or kernel).
 pub fn current_pid() -> Result<u64, &'static str> {
     let h = require_hooks()?;

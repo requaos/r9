@@ -33,13 +33,14 @@ use r9_rbac::{
 use crate::callback::{CallbackError, CallbackKind, PendingCallback, PendingCallbacks};
 use crate::callback_pump::OrderedControlQueue;
 use crate::chan::msg::{self, Msg};
-use crate::chan::tlv::{self, Exts, QidVolatility};
+use crate::chan::tlv::{self, Exts, PageManifest, PageManifestEntry, QidVolatility};
 use crate::chan::transport::{
     Closed, Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
 use crate::features::{
-    FeatureMask, ServerFeaturePolicy, FEAT_MULTIPATH, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+    FeatureMask, ServerFeaturePolicy, FEAT_MULTIPATH, FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS,
+    FEAT_SACK_NACK,
 };
 use crate::ras::{OpenFormat, RasEvent};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
@@ -305,7 +306,8 @@ impl StreamEngine {
         offset.checked_add(*count as u64).ok_or("stream offset overflow")?;
         let volatile = vfs.volatility(&stream.qid) == VolatilityClass::Volatile;
         let batch = wire::data_capacity(self.ceiling, wire::RSTREAM, volatile)
-            .min(crate::devmnt::BULK_BATCH_BYTES);
+            .min(crate::devmnt::BULK_BATCH_BYTES)
+            .min((8 * crate::chan::PAGE_LEN) as u32);
         let (data, accepted) = if !data.is_empty() {
             if !stream.writable {
                 return Err("stream is not open for writing");
@@ -386,6 +388,174 @@ impl StreamParamBlock {
     }
 }
 
+/// The canonical committed-page digest: `BLAKE3` over the valid prefix
+/// followed by zeroes to the full 4 KiB page.
+pub fn canonical_page_digest(data: &[u8]) -> [u8; 32] {
+    let mut page = [0u8; crate::chan::PAGE_LEN];
+    let n = data.len().min(page.len());
+    page[..n].copy_from_slice(&data[..n]);
+    let digest = crypto::mac::blake3_hash(&page);
+    page.fill(0);
+    digest
+}
+
+/// Explicit opt-in capability for an export authority that can produce
+/// authoritative per-page digests.  `SimpleVfs` and mutable/default exports
+/// do not implement this, so volatility alone never establishes content
+/// addressing.
+pub trait PageManifestCapability {
+    /// Stable authority identifier bound into every manifest.
+    fn manifest_authority_id(&self) -> u32;
+    /// Authoritative valid length (`1..=4096`) of logical page `page_index`
+    /// of `qid`, or `None` when this authority cannot digest that page.
+    fn authoritative_page_len(&self, qid: &Qid, page_index: u64) -> Option<u32>;
+
+    /// Produce the manifest for an eligible response.  The default validates
+    /// the request/response shape and canonicalizes the digests; an authority
+    /// may override, and the export session re-validates every field.
+    fn page_manifest(
+        &self,
+        qid: &Qid,
+        offset: u64,
+        requested_count: u32,
+        data: &[u8],
+    ) -> Option<PageManifest> {
+        canonical_page_manifest(self, qid, offset, requested_count, data).ok().flatten()
+    }
+}
+
+/// Compute the canonical manifest for a response, or `None` when the
+/// response is not manifest-eligible (unaligned, empty, too many pages,
+/// transient short read, or no authoritative page length).
+pub fn canonical_page_manifest<C: PageManifestCapability + ?Sized>(
+    cap: &C,
+    qid: &Qid,
+    offset: u64,
+    requested_count: u32,
+    data: &[u8],
+) -> core::result::Result<Option<PageManifest>, &'static str> {
+    if !msg::page_manifest_eligible(crate::chan::wire::RREAD, offset, requested_count, data.len()) {
+        return Ok(None);
+    }
+    let pages = data.len().div_ceil(crate::chan::PAGE_LEN);
+    if !(1..=8).contains(&pages) {
+        return Ok(None);
+    }
+    let first_page_index = offset / crate::chan::PAGE_LEN as u64;
+    if first_page_index.checked_add(pages as u64).is_none() {
+        return Err("exportfs: page index overflow");
+    }
+    let mut entries = [PageManifestEntry::default(); 8];
+    for (i, entry) in entries.iter_mut().enumerate().take(pages) {
+        let start = i * crate::chan::PAGE_LEN;
+        let end = (start + crate::chan::PAGE_LEN).min(data.len());
+        let chunk = &data[start..end];
+        let page_index = first_page_index + i as u64;
+        let Some(authoritative) = cap.authoritative_page_len(qid, page_index) else {
+            return Ok(None);
+        };
+        if authoritative == 0 || authoritative > crate::chan::PAGE_LEN as u32 {
+            return Err("exportfs: authoritative page length out of range");
+        }
+        if authoritative as usize != chunk.len() {
+            // A short response is eligible only when its valid_len is the
+            // authoritative object-page length; transient short reads are not.
+            return Ok(None);
+        }
+        *entry = PageManifestEntry {
+            valid_len: authoritative,
+            page_blake3: canonical_page_digest(chunk),
+        };
+    }
+    let manifest = PageManifest::from_entries(
+        cap.manifest_authority_id(),
+        qid.path,
+        qid.vers,
+        first_page_index,
+        &entries[..pages],
+    )
+    .ok_or("exportfs: invalid page manifest")?;
+    Ok(Some(manifest))
+}
+
+/// Validate a generated or received manifest against the capability, object
+/// identity, request coordinates and response bytes.
+pub fn validate_response_manifest<C: PageManifestCapability + ?Sized>(
+    manifest: &PageManifest,
+    cap: &C,
+    qid: &Qid,
+    offset: u64,
+    requested_count: u32,
+    data: &[u8],
+) -> core::result::Result<(), &'static str> {
+    if !msg::page_manifest_eligible(crate::chan::wire::RREAD, offset, requested_count, data.len()) {
+        return Err("exportfs: manifest on ineligible response");
+    }
+    let pages = data.len().div_ceil(crate::chan::PAGE_LEN);
+    if !(1..=8).contains(&pages) {
+        return Err("exportfs: manifest page count out of range");
+    }
+    if manifest.authority_id != cap.manifest_authority_id() {
+        return Err("exportfs: manifest authority mismatch");
+    }
+    if manifest.qid_path != qid.path || manifest.qid_vers != qid.vers {
+        return Err("exportfs: manifest qid mismatch");
+    }
+    let first_page_index = offset / crate::chan::PAGE_LEN as u64;
+    if manifest.first_page_index != first_page_index {
+        return Err("exportfs: manifest page index mismatch");
+    }
+    if manifest.entries().len() != pages {
+        return Err("exportfs: manifest entry count mismatch");
+    }
+    if manifest.first_page_index.checked_add(pages as u64).is_none() {
+        return Err("exportfs: manifest page index overflow");
+    }
+    for (i, entry) in manifest.entries().iter().enumerate() {
+        let start = i * crate::chan::PAGE_LEN;
+        let end = (start + crate::chan::PAGE_LEN).min(data.len());
+        let chunk = &data[start..end];
+        if entry.valid_len == 0 || entry.valid_len > crate::chan::PAGE_LEN as u32 {
+            return Err("exportfs: manifest valid_len out of range");
+        }
+        if entry.valid_len as usize != chunk.len() {
+            return Err("exportfs: manifest valid_len mismatch");
+        }
+        let Some(authoritative) = cap.authoritative_page_len(qid, first_page_index + i as u64)
+        else {
+            return Err("exportfs: manifest page not authoritative");
+        };
+        if authoritative != entry.valid_len {
+            return Err("exportfs: manifest valid_len not authoritative");
+        }
+        if canonical_page_digest(chunk) != entry.page_blake3 {
+            return Err("exportfs: manifest digest mismatch");
+        }
+    }
+    Ok(())
+}
+
+fn response_manifest(
+    vfs: &dyn ExportVfs,
+    features: FeatureMask,
+    qid: &Qid,
+    offset: u64,
+    requested_count: u32,
+    data: &[u8],
+) -> core::result::Result<Option<PageManifest>, &'static str> {
+    if features & FEAT_PAGE_MANIFEST == 0 {
+        return Ok(None);
+    }
+    let Some(cap) = vfs.page_manifest_capability() else {
+        return Ok(None);
+    };
+    let Some(manifest) = cap.page_manifest(qid, offset, requested_count, data) else {
+        return Ok(None);
+    };
+    validate_response_manifest(&manifest, cap, qid, offset, requested_count, data)?;
+    Ok(Some(manifest))
+}
+
 /// The file operations an export session serves.
 pub trait ExportVfs {
     /// The tree's root qid.
@@ -429,6 +599,11 @@ pub trait ExportVfs {
     /// the default is immutable; a mutable export overrides it.
     fn volatility(&self, _qid: &Qid) -> VolatilityClass {
         VolatilityClass::Immutable
+    }
+    /// Optional explicit page-manifest capability.  `None` is the default so
+    /// mutable/legacy exports never become content-addressed by volatility.
+    fn page_manifest_capability(&self) -> Option<&dyn PageManifestCapability> {
+        None
     }
 }
 
@@ -691,11 +866,21 @@ impl ServerBootstrapDriver {
                         fids: BTreeMap::new(),
                         fid_meta: BTreeMap::new(),
                         fid_generations: BTreeMap::new(),
-                        streams: StreamEngine::new(if self.negotiated_features & FEAT_SACK_NACK != 0 {
-                            self.msize.saturating_sub(tlv::RECORD_SACK_NACK as u32)
-                        } else {
+                        streams: StreamEngine::new(
                             self.msize
-                        }),
+                                .saturating_sub(if self.negotiated_features & FEAT_SACK_NACK != 0 {
+                                    tlv::RECORD_SACK_NACK as u32
+                                } else {
+                                    0
+                                })
+                                .saturating_sub(
+                                    if self.negotiated_features & FEAT_PAGE_MANIFEST != 0 {
+                                        tlv::RECORD_PAGE_MANIFEST_WORST as u32
+                                    } else {
+                                        0
+                                    },
+                                ),
+                        ),
                         generation: 0,
                         lease: None,
                         client_id: 0,
@@ -1517,7 +1702,7 @@ impl ExportSession {
         vfs: &mut dyn ExportVfs,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        let Msg::Tstream { fid_handle, stream_id, flags, data, .. } = message else {
+        let Msg::Tstream { fid_handle, stream_id, flags, offset, count, data, .. } = message else {
             return Err(MntAuthError::Protocol);
         };
         self.check_certified(message).map_err(|_| MntAuthError::Protocol)?;
@@ -1553,7 +1738,27 @@ impl ExportSession {
             return Err(MntAuthError::Protocol);
         }
         match self.streams.serve(message, qid, vfs) {
-            Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
+            Ok(reply) => {
+                let manifest = if *flags & msg::STREAM_DATA != 0
+                    && data.is_empty()
+                    && !reply.data.is_empty()
+                {
+                    match response_manifest(
+                        vfs,
+                        self.session.features(),
+                        &qid,
+                        *offset,
+                        *count,
+                        &reply.data,
+                    ) {
+                        Ok(manifest) => manifest,
+                        Err(_) => return self.stream_error(tag, "invalid page manifest", now),
+                    }
+                } else {
+                    None
+                };
+                self.stream_reply(tag, *stream_id, reply, volatile, manifest, now)
+            }
             Err(ename) => self.stream_error(tag, ename, now),
         }
     }
@@ -1564,6 +1769,7 @@ impl ExportSession {
         stream_id: u32,
         reply: StreamReply,
         volatile: bool,
+        manifest: Option<PageManifest>,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let credit = reply.credit;
@@ -1580,6 +1786,7 @@ impl ExportSession {
                 lease_gen: 0,
                 granted_mode: 0,
             }),
+            page_manifest: manifest,
             ..Exts::default()
         };
         let frame = self
@@ -2237,11 +2444,26 @@ impl ExportSession {
             Ok(action) => action,
             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
+        let read_ctx = match &message {
+            Msg::Tread { fid, offset, count } => {
+                self.fids.get(fid).copied().map(|qid| (qid, *offset, *count))
+            }
+            _ => None,
+        };
+        let manifest_negotiated = self.session.features() & FEAT_PAGE_MANIFEST != 0;
         let mut message = message;
         if let Msg::Tread { count, .. } = &mut message {
-            let mut cap = wire::data_capacity(self.msize, wire::RREAD, read_volatile);
+            let mut cap = wire::data_capacity_with_manifest(
+                self.msize,
+                wire::RREAD,
+                read_volatile,
+                manifest_negotiated,
+            );
             if self.session.features() & FEAT_SACK_NACK != 0 {
                 cap = cap.saturating_sub(tlv::RECORD_SACK_NACK as u32);
+            }
+            if manifest_negotiated {
+                cap = cap.min((8 * crate::chan::PAGE_LEN) as u32);
             }
             *count = (*count).min(cap);
         }
@@ -2329,6 +2551,20 @@ impl ExportSession {
             && !read_volatile
             && reply_type == wire::RREAD
             && matches!(&reply, Msg::Rread { data } if !data.is_empty());
+        let manifest = if bulk_reply
+            && let (Some((qid, offset, count)), Msg::Rread { data }) = (read_ctx, &reply)
+        {
+            match response_manifest(vfs, self.session.features(), &qid, offset, count, data) {
+                Ok(manifest) => manifest,
+                Err(_) => {
+                    return Ok(alloc::vec![
+                        self.seal_error(tag, handle, "invalid page manifest", now)?
+                    ]);
+                }
+            }
+        } else {
+            None
+        };
         let body = msg_body(&reply)?;
         let cap_token = self.cap_token;
         let mut exts = reply_volatility(&reply, vfs, &cap_token);
@@ -2337,6 +2573,7 @@ impl ExportSession {
                 class: VolatilityClass::Volatile.as_byte(), lease_gen: 0, granted_mode: 0,
             });
         }
+        exts.page_manifest = manifest;
         let reply_handle = match &reply {
             Msg::Rattach { .. } | Msg::Rwalk { .. } | Msg::Rcreate { .. } => {
                 new_fid.map(|fid| self.peek_handle(fid).to_wire()).unwrap_or(handle)
