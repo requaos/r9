@@ -478,6 +478,17 @@ pub fn validation_codes(path: &str) -> Vec<&'static str> {
         "services.desktop.background.color" => add_code(&mut codes, "E_DESKTOP_COLOR"),
         "services.desktop.theme.preset" => add_code(&mut codes, "E_DESKTOP_PRESET"),
         "services.desktop.theme.borderWidth" => add_code(&mut codes, "E_DESKTOP_BORDER"),
+        "services.desktop.theme.window.bevel.enable" => add_code(&mut codes, "E_DESKTOP_BORDER"),
+        "services.desktop.theme.window.cornerRadius"
+        | "services.desktop.theme.menu.cornerRadius"
+        | "services.desktop.theme.menu.itemCornerRadius"
+        | "services.desktop.theme.scrollbar.trackCornerRadius"
+        | "services.desktop.theme.scrollbar.thumbCornerRadius" => {
+            add_code(&mut codes, "E_DESKTOP_RADIUS")
+        }
+        "services.desktop.theme.menu.itemGap"
+        | "services.desktop.theme.menu.itemInset" => add_code(&mut codes, "E_DESKTOP_MENU_LAYOUT"),
+        "services.desktop.theme.menu.itemBevel.thickness" => add_code(&mut codes, "E_DESKTOP_BEVEL"),
         "services.desktop.effects.dropShadow.offsetX"
         | "services.desktop.effects.dropShadow.offsetY"
         | "services.desktop.effects.dropShadow.radius"

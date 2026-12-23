@@ -9,7 +9,7 @@ const TABLE: &str = "\
 | `windowBg`, `windowBgUnfocused`, `windowFg`, `cursor` | FFFFFF = 000000 = | 22262D = E8EDF2 = | FFFFFF = 18222B = |
 | `focusBorder`, `idleBorder` | 55AAAA 9EEEEE | 65C5BB 495563 | 287E89 A8C6CD |
 | `scrollBg`, `scrollThumb`, `scrollRule` | CCCCCC 777777 888888 | 333B45 8297AB 566578 | DCE4E9 718795 9EAFBA |
-| `menuBg`, `menuBorder`, `menuHover`, `menuText`, `menuHoverText` | EAFFEA 448844 448844 000000 FFFFFF | 273139 65C5BB 28665F E8EDF2 FFFFFF | F4FAF7 357666 357666 18222B FFFFFF |
+| `menuBg`, `menuItemBg`, `menuBorder`, `menuHover`, `menuText`, `menuHoverText` | EAFFEA EAFFEA 448844 448844 000000 FFFFFF | 273139 273139 65C5BB 28665F E8EDF2 FFFFFF | F4FAF7 F4FAF7 357666 357666 18222B FFFFFF |
 | `sweep`, `selectionBg`, `selectionFg` | DC3030 9EEEEE 000000 | FF796C 365E75 FFFFFF | BD3232 BAE4EC 18222B |
 | `pointerFill`, `pointerOutline` | FFFFFF 000000 | FFFFFF 101317 | FFFFFF 18222B |
 | `titleBg`, `titleFocused`, `titleIdle`, `gpuPlaceholder` | D6D6D6 0F766E 64748B 2A2A2A | 303943 65C5BB 9AACBD 181B20 | E6EEF2 287E89 586F7D DDE4EA |
@@ -66,6 +66,16 @@ fn default_resolved_is_classic() {
     let d = ResolvedDesktop::default();
     assert_eq!(d.palette, Palette::preset(Preset::Plan9Classic));
     assert_eq!(d.border_width, 4);
+    assert_eq!(d.window_corner_radius, 0);
+    assert!(!d.window_bevel);
+    assert_eq!(d.menu_corner_radius, 0);
+    assert_eq!(d.menu_item_corner_radius, 0);
+    assert_eq!(d.menu_item_gap, 0);
+    assert_eq!(d.menu_item_inset, 0);
+    assert!(!d.menu_item_bevel);
+    assert_eq!(d.menu_item_bevel_thickness, 1);
+    assert_eq!(d.scrollbar_track_corner_radius, 0);
+    assert_eq!(d.scrollbar_thumb_corner_radius, 0);
     assert_eq!(d.shadow, None);
     assert_eq!((d.opacity_focused, d.opacity_unfocused), (100, 100));
     assert_eq!(d.wallpaper, None);
@@ -277,4 +287,51 @@ fn ttf_font_and_true_color_resolve() {
     );
     assert!(!d.true_color);
     assert!(resolved_with(|r| r.true_color = true).true_color);
+}
+
+
+#[test]
+fn menu_item_bg_inherits_resolved_menu_bg_and_overrides_independently() {
+    for (preset, name) in [(Preset::Plan9Classic, "plan9-classic"), (Preset::Dark, "dark"), (Preset::Light, "light")] {
+        let p = Palette::preset(preset);
+        assert_eq!(p.get(ColorRole::MenuItemBg), p.get(ColorRole::MenuBg), "{name}");
+        let d = resolved_with(|r| {
+            r.theme_preset = name.into();
+            r.theme_colors.insert(ColorRole::MenuBg, "#112233".into());
+        });
+        assert_eq!(d.palette.get(ColorRole::MenuItemBg), Rgba::from_rgb24(0x112233), "{name}");
+        let d = resolved_with(|r| {
+            r.theme_preset = name.into();
+            r.theme_colors.insert(ColorRole::MenuBg, "#112233".into());
+            r.theme_colors.insert(ColorRole::MenuItemBg, "#445566".into());
+        });
+        assert_eq!(d.palette.get(ColorRole::MenuItemBg), Rgba::from_rgb24(0x445566), "{name}");
+    }
+}
+
+#[test]
+fn appearance_geometry_resolves_verbatim() {
+    let d = resolved_with(|r| {
+        r.theme_window_corner_radius = 12;
+        r.theme_window_bevel_enable = true;
+        r.theme_border_width = 4;
+        r.theme_menu_corner_radius = 14;
+        r.theme_menu_item_corner_radius = 11;
+        r.theme_menu_item_gap = 4;
+        r.theme_menu_item_inset = 5;
+        r.theme_menu_item_bevel_enable = true;
+        r.theme_menu_item_bevel_thickness = 2;
+        r.theme_scrollbar_track_corner_radius = 6;
+        r.theme_scrollbar_thumb_corner_radius = 6;
+    });
+    assert_eq!(d.window_corner_radius, 12);
+    assert!(d.window_bevel);
+    assert_eq!(d.menu_corner_radius, 14);
+    assert_eq!(d.menu_item_corner_radius, 11);
+    assert_eq!(d.menu_item_gap, 4);
+    assert_eq!(d.menu_item_inset, 5);
+    assert!(d.menu_item_bevel);
+    assert_eq!(d.menu_item_bevel_thickness, 2);
+    assert_eq!(d.scrollbar_track_corner_radius, 6);
+    assert_eq!(d.scrollbar_thumb_corner_radius, 6);
 }

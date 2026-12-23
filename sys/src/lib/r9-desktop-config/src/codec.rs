@@ -85,7 +85,7 @@ impl std::error::Error for CodecError {}
 
 /// Dotted wire keys of the fixed scalar leaves, bytewise sorted, and whether
 /// each may be omitted (null, or the 2026-12-17 optional key at its default).
-const FIXED_KEYS: [(&str, bool); 30] = [
+const FIXED_KEYS: [(&str, bool); 40] = [
     ("background.color", true),
     ("background.fit", false),
     ("background.image", true),
@@ -115,7 +115,17 @@ const FIXED_KEYS: [(&str, bool); 30] = [
     ("shell.font.weight", false),
     ("shell.trueColor", true),
     ("theme.borderWidth", false),
+    ("theme.menu.cornerRadius", true),
+    ("theme.menu.itemBevel.enable", true),
+    ("theme.menu.itemBevel.thickness", true),
+    ("theme.menu.itemCornerRadius", true),
+    ("theme.menu.itemGap", true),
+    ("theme.menu.itemInset", true),
     ("theme.preset", false),
+    ("theme.scrollbar.thumbCornerRadius", true),
+    ("theme.scrollbar.trackCornerRadius", true),
+    ("theme.window.bevel.enable", true),
+    ("theme.window.cornerRadius", true),
 ];
 
 /// `theme.colors.<key>` in `ColorRole::ALL` order.
@@ -131,6 +141,7 @@ const COLOR_KEYS: [&str; ColorRole::COUNT] = [
     "theme.colors.scrollThumb",
     "theme.colors.scrollRule",
     "theme.colors.menuBg",
+    "theme.colors.menuItemBg",
     "theme.colors.menuBorder",
     "theme.colors.menuHover",
     "theme.colors.menuText",
@@ -288,6 +299,36 @@ fn scalars(r: &RawDesktopSettings, settings: &DesktopSettings) -> Vec<(&'static 
     }
     if !settings.shell.true_color {
         out.push(("shell.trueColor", Bool(false)));
+    }
+    if r.theme_window_corner_radius != 0 {
+        out.push(("theme.window.cornerRadius", Int(r.theme_window_corner_radius)));
+    }
+    if r.theme_window_bevel_enable {
+        out.push(("theme.window.bevel.enable", Bool(true)));
+    }
+    if r.theme_menu_corner_radius != 0 {
+        out.push(("theme.menu.cornerRadius", Int(r.theme_menu_corner_radius)));
+    }
+    if r.theme_menu_item_corner_radius != 0 {
+        out.push(("theme.menu.itemCornerRadius", Int(r.theme_menu_item_corner_radius)));
+    }
+    if r.theme_menu_item_gap != 0 {
+        out.push(("theme.menu.itemGap", Int(r.theme_menu_item_gap)));
+    }
+    if r.theme_menu_item_inset != 0 {
+        out.push(("theme.menu.itemInset", Int(r.theme_menu_item_inset)));
+    }
+    if r.theme_menu_item_bevel_enable {
+        out.push(("theme.menu.itemBevel.enable", Bool(true)));
+    }
+    if r.theme_menu_item_bevel_thickness != 1 {
+        out.push(("theme.menu.itemBevel.thickness", Int(r.theme_menu_item_bevel_thickness)));
+    }
+    if r.theme_scrollbar_track_corner_radius != 0 {
+        out.push(("theme.scrollbar.trackCornerRadius", Int(r.theme_scrollbar_track_corner_radius)));
+    }
+    if r.theme_scrollbar_thumb_corner_radius != 0 {
+        out.push(("theme.scrollbar.thumbCornerRadius", Int(r.theme_scrollbar_thumb_corner_radius)));
     }
     out.extend([
         ("background.fit", Str(r.background_fit.clone())),
@@ -496,6 +537,16 @@ fn apply(
         "shell.font.source" => r.font_source = string()?,
         "shell.font.weight" => r.font_weight = string()?,
         "theme.borderWidth" => r.theme_border_width = int()?,
+        "theme.window.cornerRadius" => r.theme_window_corner_radius = int()?,
+        "theme.window.bevel.enable" => r.theme_window_bevel_enable = boolean()?,
+        "theme.menu.cornerRadius" => r.theme_menu_corner_radius = int()?,
+        "theme.menu.itemCornerRadius" => r.theme_menu_item_corner_radius = int()?,
+        "theme.menu.itemGap" => r.theme_menu_item_gap = int()?,
+        "theme.menu.itemInset" => r.theme_menu_item_inset = int()?,
+        "theme.menu.itemBevel.enable" => r.theme_menu_item_bevel_enable = boolean()?,
+        "theme.menu.itemBevel.thickness" => r.theme_menu_item_bevel_thickness = int()?,
+        "theme.scrollbar.trackCornerRadius" => r.theme_scrollbar_track_corner_radius = int()?,
+        "theme.scrollbar.thumbCornerRadius" => r.theme_scrollbar_thumb_corner_radius = int()?,
         "theme.preset" => r.theme_preset = string()?,
         color => {
             let i = COLOR_KEYS

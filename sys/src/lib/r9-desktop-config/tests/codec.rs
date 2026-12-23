@@ -6,6 +6,8 @@ use r9_desktop_config::{
 const CLASSIC: &[u8] = include_bytes!("../fixtures/classic-default.cfg");
 const EXAMPLE: &[u8] = include_bytes!("../fixtures/example-dark.cfg");
 const LEGACY: &[u8] = include_bytes!("../fixtures/legacy.cfg");
+const MODERN: &[u8] = include_bytes!("../fixtures/example-modern.cfg");
+const MODERN_3D: &[u8] = include_bytes!("../fixtures/example-modern-3d.cfg");
 
 fn launch() -> LaunchMeta {
     LaunchMeta {
@@ -68,6 +70,16 @@ fn every_key_raw() -> RawDesktopSettings {
         background_color: Some("#abcdef80".into()),
         theme_preset: "light".into(),
         theme_border_width: 16,
+        theme_window_corner_radius: 256,
+        theme_window_bevel_enable: true,
+        theme_menu_corner_radius: 64,
+        theme_menu_item_corner_radius: 32,
+        theme_menu_item_gap: 16,
+        theme_menu_item_inset: 16,
+        theme_menu_item_bevel_enable: true,
+        theme_menu_item_bevel_thickness: 8,
+        theme_scrollbar_track_corner_radius: 32,
+        theme_scrollbar_thumb_corner_radius: 32,
         shadow_enable: true,
         shadow_offset_x: -128,
         shadow_offset_y: 128,
@@ -177,24 +189,34 @@ fn every_key_non_default() {
     let bytes = roundtrip(&f);
     let s = String::from_utf8(bytes).unwrap();
     let lines: Vec<&str> = s.lines().collect();
-    assert_eq!(lines.len(), 1 + 2 + 3 + 30 + 29 + 112 + 2);
+    assert_eq!(lines.len(), 1 + 2 + 3 + 40 + 30 + 112 + 2);
     assert!(s.contains("\ninput.scroll.linesPerStep=9223372036854775807\n"));
     assert!(s.contains("\neffects.dropShadow.offsetX=-128\n"));
     assert!(s.contains("\nworkspaces=4294967295\n"));
     assert!(s.contains("\ninput.scroll.wheel.enable=false\n"));
     assert!(s.contains("\nshell.trueColor=false\n"));
+    assert!(s.contains("\ntheme.window.cornerRadius=256\n"));
+    assert!(s.contains("\ntheme.window.bevel.enable=true\n"));
+    assert!(s.contains("\ntheme.menu.cornerRadius=64\n"));
+    assert!(s.contains("\ntheme.menu.itemCornerRadius=32\n"));
+    assert!(s.contains("\ntheme.menu.itemGap=16\n"));
+    assert!(s.contains("\ntheme.menu.itemInset=16\n"));
+    assert!(s.contains("\ntheme.menu.itemBevel.enable=true\n"));
+    assert!(s.contains("\ntheme.menu.itemBevel.thickness=8\n"));
+    assert!(s.contains("\ntheme.scrollbar.trackCornerRadius=32\n"));
+    assert!(s.contains("\ntheme.scrollbar.thumbCornerRadius=32\n"));
     assert!(s.contains("\nautolaunch=\n"));
     assert!(s.contains("\nautolaunch=a=b\n"));
-    let keys: Vec<&str> = lines[6..6 + 59].iter().map(|l| l.split_once('=').unwrap().0).collect();
+    let keys: Vec<&str> = lines[6..6 + 70].iter().map(|l| l.split_once('=').unwrap().0).collect();
     let mut sorted = keys.clone();
     sorted.sort();
     assert_eq!(keys, sorted);
     assert!(keys.contains(&"shell.trueColor"));
     assert!(
-        lines[65..65 + 112].iter().all(|l| l.starts_with("input.mouse.bindings="))
+        lines[76..76 + 112].iter().all(|l| l.starts_with("input.mouse.bindings="))
     );
     assert_eq!(
-        &lines[177..],
+        &lines[188..],
         [
             "shell.font.fallbackPaths=/lib/font/fallback-a.ttf",
             "shell.font.fallbackPaths=/lib/font/fallback-b.otf"
@@ -576,4 +598,204 @@ fn errors_display() {
     for e in [CodecError::TooLarge, CodecError::MissingKey("vdbar"), CodecError::LegacyCustomized] {
         assert!(!e.to_string().is_empty());
     }
+}
+
+
+#[test]
+fn appearance_keys_are_optional_and_omitted_at_defaults() {
+    let classic = decode(CLASSIC).unwrap();
+    assert_eq_appearance_defaults(&classic.settings);
+    let text = String::from_utf8(encode(&classic).unwrap()).unwrap();
+    assert!(!text.contains("theme.window"));
+    assert!(!text.contains("theme.menu"));
+    assert!(!text.contains("theme.scrollbar"));
+    assert!(!text.contains("menuItemBg"));
+
+    let raw = RawDesktopSettings {
+        theme_window_corner_radius: 10,
+        theme_border_width: 4,
+        theme_window_bevel_enable: true,
+        theme_menu_corner_radius: 12,
+        theme_menu_item_corner_radius: 11,
+        theme_menu_item_gap: 4,
+        theme_menu_item_inset: 5,
+        theme_menu_item_bevel_enable: true,
+        theme_menu_item_bevel_thickness: 2,
+        theme_scrollbar_track_corner_radius: 5,
+        theme_scrollbar_thumb_corner_radius: 6,
+        ..Default::default()
+    };
+    let mut raw = raw;
+    raw.theme_colors.insert(ColorRole::MenuItemBg, "#273139".into());
+    let f = file(validate(&raw).unwrap());
+    let bytes = roundtrip(&f);
+    let s = String::from_utf8(bytes.clone()).unwrap();
+    assert!(s.contains("\ntheme.window.cornerRadius=10\n"));
+    assert!(s.contains("\ntheme.window.bevel.enable=true\n"));
+    assert!(s.contains("\ntheme.menu.cornerRadius=12\n"));
+    assert!(s.contains("\ntheme.menu.itemCornerRadius=11\n"));
+    assert!(s.contains("\ntheme.menu.itemGap=4\n"));
+    assert!(s.contains("\ntheme.menu.itemInset=5\n"));
+    assert!(s.contains("\ntheme.menu.itemBevel.enable=true\n"));
+    assert!(s.contains("\ntheme.menu.itemBevel.thickness=2\n"));
+    assert!(s.contains("\ntheme.scrollbar.trackCornerRadius=5\n"));
+    assert!(s.contains("\ntheme.scrollbar.thumbCornerRadius=6\n"));
+    assert!(s.contains("\ntheme.colors.menuItemBg=#273139\n"));
+
+    // Explicit defaults decode to the default settings and re-encode as omission.
+    let explicit = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\ntheme.window.cornerRadius=0\ntheme.window.bevel.enable=false\ntheme.menu.cornerRadius=0\ntheme.menu.itemCornerRadius=0\ntheme.menu.itemGap=0\ntheme.menu.itemInset=0\ntheme.menu.itemBevel.enable=false\ntheme.menu.itemBevel.thickness=1\ntheme.scrollbar.trackCornerRadius=0\ntheme.scrollbar.thumbCornerRadius=0\ntheme.colors.menuItemBg=#EAFFEA\n",
+    );
+    let decoded = decode(&explicit).unwrap();
+    assert_eq!(decoded.settings.to_raw().theme_window_corner_radius, 0);
+    assert!(!decoded.settings.theme.window_bevel);
+    assert_eq!(decoded.settings.theme.menu_item_bevel_thickness, 1);
+    assert_eq!(decoded.settings.theme.colors.get(&ColorRole::MenuItemBg).unwrap().raw, "#EAFFEA");
+    // menuItemBg is an explicit non-null override, so it stays; default scalars omit.
+    let re = String::from_utf8(encode(&decoded).unwrap()).unwrap();
+    assert!(re.contains("theme.colors.menuItemBg=#EAFFEA"));
+    assert!(!re.contains("theme.window"));
+    assert!(!re.contains("theme.menu."));
+    assert!(!re.contains("theme.scrollbar"));
+}
+
+fn assert_eq_appearance_defaults(s: &DesktopSettings) {
+    assert_eq!(s.theme.window_corner_radius, 0);
+    assert!(!s.theme.window_bevel);
+    assert_eq!(s.theme.menu_corner_radius, 0);
+    assert_eq!(s.theme.menu_item_corner_radius, 0);
+    assert_eq!(s.theme.menu_item_gap, 0);
+    assert_eq!(s.theme.menu_item_inset, 0);
+    assert!(!s.theme.menu_item_bevel);
+    assert_eq!(s.theme.menu_item_bevel_thickness, 1);
+    assert_eq!(s.theme.scrollbar_track_corner_radius, 0);
+    assert_eq!(s.theme.scrollbar_thumb_corner_radius, 0);
+}
+
+#[test]
+fn appearance_key_errors() {
+    let k = |s: &str| s.to_string();
+    let twice = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\ntheme.menu.itemGap=2\ntheme.menu.itemGap=2\n",
+    );
+    assert_eq!(
+        decode(&twice),
+        Err(CodecError::DuplicateKey { line: 31, key: k("theme.menu.itemGap") })
+    );
+    let bad = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\ntheme.window.bevel.width=true\n",
+    );
+    assert_eq!(
+        decode(&bad),
+        Err(CodecError::UnknownKey { line: 30, key: k("theme.window.bevel.width") })
+    );
+    let bad_value = classic_with(
+        "theme.preset=plan9-classic\n",
+        "theme.preset=plan9-classic\ntheme.menu.cornerRadius=wide\n",
+    );
+    assert_eq!(
+        decode(&bad_value),
+        Err(CodecError::BadValue { line: 30, key: k("theme.menu.cornerRadius") })
+    );
+    let invalid = classic_with(
+        "theme.borderWidth=4",
+        "theme.borderWidth=1\ntheme.window.bevel.enable=true",
+    );
+    match decode(&invalid) {
+        Err(CodecError::Invalid(e)) => {
+            assert_eq!((e.code, e.path.as_str()), (ErrorCode::Border, "theme.borderWidth"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+
+fn modern_flat_raw() -> RawDesktopSettings {
+    let mut r = RawDesktopSettings {
+        theme_preset: "dark".into(),
+        theme_border_width: 2,
+        theme_window_corner_radius: 10,
+        theme_menu_corner_radius: 12,
+        theme_menu_item_gap: 2,
+        theme_menu_item_inset: 3,
+        theme_scrollbar_track_corner_radius: 5,
+        theme_scrollbar_thumb_corner_radius: 5,
+        shadow_enable: true,
+        shadow_offset_x: 0,
+        shadow_offset_y: 5,
+        shadow_radius: 12,
+        shadow_opacity: 30,
+        ..Default::default()
+    };
+    for (role, value) in [
+        (ColorRole::FocusBorder, "#65C5BB"),
+        (ColorRole::IdleBorder, "#495563"),
+        (ColorRole::MenuBg, "#1B232B"),
+        (ColorRole::MenuBorder, "#3D515B"),
+        (ColorRole::MenuItemBg, "#273139"),
+        (ColorRole::MenuHover, "#28665F"),
+        (ColorRole::MenuText, "#E8EDF2"),
+        (ColorRole::MenuHoverText, "#FFFFFF"),
+        (ColorRole::ScrollBg, "#273139"),
+        (ColorRole::ScrollThumb, "#8297AB"),
+        (ColorRole::ScrollRule, "#566578"),
+    ] {
+        r.theme_colors.insert(role, value.into());
+    }
+    r
+}
+
+fn modern_3d_raw() -> RawDesktopSettings {
+    let mut r = RawDesktopSettings {
+        theme_preset: "dark".into(),
+        theme_border_width: 4,
+        theme_window_corner_radius: 12,
+        theme_window_bevel_enable: true,
+        theme_menu_corner_radius: 14,
+        theme_menu_item_corner_radius: 11,
+        theme_menu_item_gap: 4,
+        theme_menu_item_inset: 5,
+        theme_menu_item_bevel_enable: true,
+        theme_menu_item_bevel_thickness: 2,
+        theme_scrollbar_track_corner_radius: 6,
+        theme_scrollbar_thumb_corner_radius: 6,
+        ..Default::default()
+    };
+    for (role, value) in [
+        (ColorRole::FocusBorder, "#65C5BB"),
+        (ColorRole::IdleBorder, "#495563"),
+        (ColorRole::MenuBg, "#182129"),
+        (ColorRole::MenuBorder, "#65C5BB"),
+        (ColorRole::MenuItemBg, "#303D47"),
+        (ColorRole::MenuHover, "#34766E"),
+        (ColorRole::MenuText, "#E8EDF2"),
+        (ColorRole::MenuHoverText, "#FFFFFF"),
+        (ColorRole::ScrollBg, "#273139"),
+        (ColorRole::ScrollThumb, "#8297AB"),
+        (ColorRole::ScrollRule, "#566578"),
+    ] {
+        r.theme_colors.insert(role, value.into());
+    }
+    r
+}
+
+#[test]
+fn modern_examples_match_fixtures_on_every_architecture() {
+    let flat = validate(&modern_flat_raw()).unwrap();
+    assert_eq!(
+        String::from_utf8(roundtrip(&file(flat))).unwrap(),
+        String::from_utf8(MODERN.to_vec()).unwrap()
+    );
+    let three_d = validate(&modern_3d_raw()).unwrap();
+    assert_eq!(
+        String::from_utf8(roundtrip(&file(three_d))).unwrap(),
+        String::from_utf8(MODERN_3D.to_vec()).unwrap()
+    );
+    // The encoded bytes are pure deterministic text, independent of host layout.
+    assert_eq!(decode(MODERN).unwrap().settings.theme.window_corner_radius, 10);
+    assert_eq!(decode(MODERN_3D).unwrap().settings.theme.window_bevel, true);
+    assert_eq!(decode(MODERN_3D).unwrap().settings.theme.menu_item_bevel_thickness, 2);
 }

@@ -48,6 +48,9 @@ let
     "valid-toolchain-pkgs-select.nix"
     "valid-service-enable-coverage.nix"
     "valid-desktop-ttf-font.nix"
+    "valid-desktop-modern.nix"
+    "valid-desktop-modern-3d.nix"
+    "valid-desktop-appearance-all.nix"
     "valid-programs-rc-starship.nix"
     "valid-starship-desktop.nix"
     "valid-gfx05.nix"
@@ -95,6 +98,25 @@ let
     "invalid-desktop-role-color-nonhex.nix" = "E_DESKTOP_COLOR";
     "invalid-desktop-border-17.nix" = "E_DESKTOP_BORDER";
     "invalid-desktop-border-negative.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-window-radius-257.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-window-radius-negative.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-menu-radius-65.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-menu-radius-negative.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-item-radius-33.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-item-gap-17.nix" = "E_DESKTOP_MENU_LAYOUT";
+    "invalid-desktop-item-gap-negative.nix" = "E_DESKTOP_MENU_LAYOUT";
+    "invalid-desktop-item-inset-17.nix" = "E_DESKTOP_MENU_LAYOUT";
+    "invalid-desktop-item-inset-negative.nix" = "E_DESKTOP_MENU_LAYOUT";
+    "invalid-desktop-item-bevel-thickness-0.nix" = "E_DESKTOP_BEVEL";
+    "invalid-desktop-item-bevel-thickness-9.nix" = "E_DESKTOP_BEVEL";
+    "invalid-desktop-track-radius-33.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-thumb-radius-33.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-window-bevel-border-0.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-window-bevel-border-1.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-menu-item-bg-color.nix" = "E_DESKTOP_COLOR";
+    "invalid-desktop-first-appearance-shadow.nix" = "E_DESKTOP_RADIUS";
+    "invalid-desktop-first-bevel-border.nix" = "E_DESKTOP_BORDER";
+    "invalid-desktop-first-window-menu-radius.nix" = "E_DESKTOP_RADIUS";
     "invalid-desktop-shadow-offset-129.nix" = "E_DESKTOP_SHADOW";
     "invalid-desktop-shadow-offset-y-129.nix" = "E_DESKTOP_SHADOW";
     "invalid-desktop-shadow-radius-65.nix" = "E_DESKTOP_SHADOW";
@@ -225,6 +247,16 @@ let
     "isolated/unknown-theme-key-false-mkif.nix"
     "isolated/unknown-color-role-false-mkif.nix"
     "isolated/unknown-theme-key-false-ancestor-mkif.nix"
+    "isolated/type-window-radius-string.nix"
+    "isolated/type-window-bevel-string.nix"
+    "isolated/type-menu-radius-string.nix"
+    "isolated/type-menu-gap-string.nix"
+    "isolated/type-item-bevel-thickness-string.nix"
+    "isolated/type-scrollbar-radius-string.nix"
+    "isolated/unknown-window-key.nix"
+    "isolated/unknown-menu-key.nix"
+    "isolated/unknown-item-bevel-key.nix"
+    "isolated/unknown-scrollbar-key.nix"
   ];
 
   fleetNodes = import ./fixtures/fleet-acme;

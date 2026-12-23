@@ -14,7 +14,7 @@ use r9_nixcfg::{
 
 const ENTRY: &str = "/cfg/r9/configuration.nix";
 
-const SORTED_ROLES: [&str; 29] = [
+const SORTED_ROLES: [&str; 30] = [
     "cursor",
     "desktop",
     "focusBorder",
@@ -24,6 +24,7 @@ const SORTED_ROLES: [&str; 29] = [
     "menuBorder",
     "menuHover",
     "menuHoverText",
+    "menuItemBg",
     "menuText",
     "pointerFill",
     "pointerOutline",
@@ -183,7 +184,7 @@ fn default_desktop_canonical_json_golden() {
             r##""localWorkspaces":4,"##,
             r##""plumber":{{"enable":false,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
             r##""shell":{{"font":{{"antialias":false,"fallbackPaths":[],"family":"mono","lineSpacing":2,"padding":6,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}},"trueColor":true}},"##,
-            r##""theme":{{"borderWidth":4,"colors":{},"preset":"plan9-classic"}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
+            r##""theme":{{"borderWidth":4,"colors":{},"menu":{{"cornerRadius":0,"itemBevel":{{"enable":false,"thickness":1}},"itemCornerRadius":0,"itemGap":0,"itemInset":0}},"preset":"plan9-classic","scrollbar":{{"thumbCornerRadius":0,"trackCornerRadius":0}},"window":{{"bevel":{{"enable":false}},"cornerRadius":0}}}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
         ),
         colors_json(&[])
     );
@@ -203,7 +204,7 @@ fn design_example_canonical_json_golden() {
             r##""localWorkspaces":4,"##,
             r##""plumber":{{"enable":true,"enableR9Enroll":true,"extraRules":[],"rulesFiles":["/sys/lib/plumb/basic"]}},"##,
             r##""shell":{{"font":{{"antialias":false,"fallbackPaths":[],"family":"mono","lineSpacing":3,"padding":8,"path":null,"scale":2,"size":0,"source":"builtin","weight":"normal"}},"trueColor":true}},"##,
-            r##""theme":{{"borderWidth":3,"colors":{},"preset":"dark"}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
+            r##""theme":{{"borderWidth":3,"colors":{},"menu":{{"cornerRadius":0,"itemBevel":{{"enable":false,"thickness":1}},"itemCornerRadius":0,"itemGap":0,"itemInset":0}},"preset":"dark","scrollbar":{{"thumbCornerRadius":0,"trackCornerRadius":0}},"window":{{"bevel":{{"enable":false}},"cornerRadius":0}}}},"vdbarEnable":true,"windowManager":"rio-gpui"}}"##
         ),
         colors_json(&[
             ("cursor", "#FFCA68"),
@@ -219,7 +220,11 @@ fn every_leaf_is_projected() {
     let r = raw(r##"
   services.desktop = {
     background = { image = "/lib/wall/a.png"; fit = "tile"; color = "#11223344"; };
-    theme = { preset = "light"; borderWidth = 0; colors.sweep = "#abcdef"; };
+    theme = { preset = "light"; borderWidth = 2; colors.sweep = "#abcdef";
+              window = { cornerRadius = 20; bevel.enable = true; };
+              menu = { cornerRadius = 18; itemCornerRadius = 16; itemGap = 8; itemInset = 7;
+                       itemBevel = { enable = true; thickness = 3; }; };
+              scrollbar = { trackCornerRadius = 9; thumbCornerRadius = 11; }; };
     effects.dropShadow = { enable = true; offsetX = -128; offsetY = 128; radius = 64; spread = 32;
                            color = "#ffffff"; opacity = 0; };
     effects.windowOpacity = { focused = 0; unfocused = 1; };
@@ -233,7 +238,17 @@ fn every_leaf_is_projected() {
     assert_eq!(r.background_fit, "tile");
     assert_eq!(r.background_color.as_deref(), Some("#11223344"));
     assert_eq!(r.theme_preset, "light");
-    assert_eq!(r.theme_border_width, 0);
+    assert_eq!(r.theme_border_width, 2);
+    assert_eq!(r.theme_window_corner_radius, 20);
+    assert!(r.theme_window_bevel_enable);
+    assert_eq!(r.theme_menu_corner_radius, 18);
+    assert_eq!(r.theme_menu_item_corner_radius, 16);
+    assert_eq!(r.theme_menu_item_gap, 8);
+    assert_eq!(r.theme_menu_item_inset, 7);
+    assert!(r.theme_menu_item_bevel_enable);
+    assert_eq!(r.theme_menu_item_bevel_thickness, 3);
+    assert_eq!(r.theme_scrollbar_track_corner_radius, 9);
+    assert_eq!(r.theme_scrollbar_thumb_corner_radius, 11);
     assert_eq!(r.theme_colors.get(&ColorRole::Sweep).map(String::as_str), Some("#abcdef"));
     assert_eq!(r.theme_colors.len(), 1);
     assert!(r.shadow_enable);
@@ -281,7 +296,7 @@ fn presets_colour_overrides_and_aliases_keep_raw_spellings() {
     }
     body.push_str("  };");
     let node = spec(&body);
-    assert_eq!(node.services.desktop.settings.theme.colors.len(), 29);
+    assert_eq!(node.services.desktop.settings.theme.colors.len(), 30);
     assert!(desktop_json(&node).contains(r##""cursor":"#aAbBcC04""##));
     assert_eq!(node.services.desktop.settings.theme.preset, Preset::Plan9Classic);
 }

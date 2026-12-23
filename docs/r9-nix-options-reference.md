@@ -2,7 +2,7 @@
 
 Generated mechanically from `OPTION_ROOT` in `sys/src/lib/r9-nixcfg/src/schema/` and the option declarations in `nix/modules/r9-node-options.nix` and `nix/modules/r9/*.nix`.
 
-Total leaf options: **433** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
+Total leaf options: **444** (Nix declared == Rust `OPTION_ROOT` == projected into `normalizedSpec`).
 
 | Domain | Leaf options |
 | :--- | ---: |
@@ -14,7 +14,7 @@ Total leaf options: **433** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `time` | 3 |
 | `mesh` | 22 |
 | `security` | 10 |
-| `services` | 173 |
+| `services` | 184 |
 | `programs` | 141 |
 | `users` | 2 |
 
@@ -175,7 +175,7 @@ Total leaf options: **433** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `security.rbac.policyPath` | null or str | null | [E_RBAC_POLICY_REQUIRED], [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 | `security.rbac.trustKeyPath` | null or str | null | [E_INLINE_SECRET_FORBIDDEN] | Projected into canonical spec/digest; security policy input. |
 
-## services (173)
+## services (184)
 
 | Option path | Type | Default | Validation `[E_*]` | r9-rebuild effect |
 | :--- | :--- | :--- | :--- | :--- |
@@ -264,6 +264,7 @@ Total leaf options: **433** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.desktop.theme.colors.menuBorder` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.menuHover` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.menuHoverText` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.colors.menuItemBg` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.menuText` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.pointerFill` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.pointerOutline` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
@@ -284,7 +285,17 @@ Total leaf options: **433** (Nix declared == Rust `OPTION_ROOT` == projected int
 | `services.desktop.theme.colors.windowBg` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.windowBgUnfocused` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.colors.windowFg` | null or str | null | [E_DESKTOP_COLOR] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.menu.cornerRadius` | int | 0 | [E_DESKTOP_RADIUS] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.menu.itemBevel.enable` | bool | false | — | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.menu.itemBevel.thickness` | int | 1 | [E_DESKTOP_BEVEL] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.menu.itemCornerRadius` | int | 0 | [E_DESKTOP_RADIUS] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.menu.itemGap` | int | 0 | [E_DESKTOP_MENU_LAYOUT] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.menu.itemInset` | int | 0 | [E_DESKTOP_MENU_LAYOUT] | Projected into canonical spec and generation digest. |
 | `services.desktop.theme.preset` | str | "plan9-classic" | [E_DESKTOP_PRESET] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.scrollbar.thumbCornerRadius` | int | 0 | [E_DESKTOP_RADIUS] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.scrollbar.trackCornerRadius` | int | 0 | [E_DESKTOP_RADIUS] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.window.bevel.enable` | bool | false | [E_DESKTOP_BORDER] | Projected into canonical spec and generation digest. |
+| `services.desktop.theme.window.cornerRadius` | int | 0 | [E_DESKTOP_RADIUS] | Projected into canonical spec and generation digest. |
 | `services.desktop.vdbar.enable` | bool | true | — | Encoded as vdbar flag in svc/desktop.cfg. |
 | `services.desktop.vdbar.localWorkspaces` | int | 4 | — | Encoded as workspaces in svc/desktop.cfg. |
 | `services.desktop.windowManager` | enum ("rio-gpui") | "rio-gpui" | — | Projected into canonical spec and desktop.cfg source. |

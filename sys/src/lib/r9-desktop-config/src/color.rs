@@ -91,6 +91,7 @@ roles! {
     ScrollThumb => "scrollThumb",
     ScrollRule => "scrollRule",
     MenuBg => "menuBg",
+    MenuItemBg => "menuItemBg",
     MenuBorder => "menuBorder",
     MenuHover => "menuHover",
     MenuText => "menuText",
@@ -112,5 +113,5 @@ roles! {
 }
 
 impl ColorRole {
-    pub const COUNT: usize = 29;
+    pub const COUNT: usize = 30;
 }

@@ -17,6 +17,12 @@
     theme = {
       preset = "plan9-classic";
       borderWidth = 4;
+      window = { cornerRadius = 0; bevel.enable = false; };
+      menu = {
+        cornerRadius = 0; itemCornerRadius = 0; itemGap = 0; itemInset = 0;
+        itemBevel = { enable = false; thickness = 1; };
+      };
+      scrollbar = { trackCornerRadius = 0; thumbCornerRadius = 0; };
       colors = {
         desktop = null;
         windowBg = null;
@@ -29,6 +35,7 @@
         scrollThumb = null;
         scrollRule = null;
         menuBg = null;
+        menuItemBg = null;
         menuBorder = null;
         menuHover = null;
         menuText = null;

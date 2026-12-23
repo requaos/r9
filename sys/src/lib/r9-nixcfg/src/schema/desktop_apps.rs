@@ -61,6 +61,7 @@ const DESKTOP_THEME_COLORS: OptionNode = group(&[
     ("scrollThumb", NULL_STR),
     ("scrollRule", NULL_STR),
     ("menuBg", NULL_STR),
+    ("menuItemBg", NULL_STR),
     ("menuBorder", NULL_STR),
     ("menuHover", NULL_STR),
     ("menuText", NULL_STR),
@@ -81,10 +82,32 @@ const DESKTOP_THEME_COLORS: OptionNode = group(&[
     ("vdbarBadge", NULL_STR),
 ]);
 
+const DESKTOP_THEME_WINDOW_BEVEL: OptionNode = group(&[("enable", bool_leaf(false))]);
+
+const DESKTOP_THEME_WINDOW: OptionNode =
+    group(&[("cornerRadius", int(0)), ("bevel", DESKTOP_THEME_WINDOW_BEVEL)]);
+
+const DESKTOP_THEME_MENU_ITEM_BEVEL: OptionNode =
+    group(&[("enable", bool_leaf(false)), ("thickness", int(1))]);
+
+const DESKTOP_THEME_MENU: OptionNode = group(&[
+    ("cornerRadius", int(0)),
+    ("itemCornerRadius", int(0)),
+    ("itemGap", int(0)),
+    ("itemInset", int(0)),
+    ("itemBevel", DESKTOP_THEME_MENU_ITEM_BEVEL),
+]);
+
+const DESKTOP_THEME_SCROLLBAR: OptionNode =
+    group(&[("trackCornerRadius", int(0)), ("thumbCornerRadius", int(0))]);
+
 const DESKTOP_THEME: OptionNode = group(&[
     ("preset", str_leaf("plan9-classic")),
     ("colors", DESKTOP_THEME_COLORS),
     ("borderWidth", int(4)),
+    ("window", DESKTOP_THEME_WINDOW),
+    ("menu", DESKTOP_THEME_MENU),
+    ("scrollbar", DESKTOP_THEME_SCROLLBAR),
 ]);
 
 const DESKTOP_DROP_SHADOW: OptionNode = group(&[
@@ -354,6 +377,28 @@ pub fn desktop_customization_leaves(raw: &RawDesktopSettings) -> Vec<(String, Ni
     }
     leaves.extend([
         ("theme.borderWidth".to_owned(), int(raw.theme_border_width)),
+        ("theme.window.cornerRadius".to_owned(), int(raw.theme_window_corner_radius)),
+        ("theme.window.bevel.enable".to_owned(), NixValue::Bool(raw.theme_window_bevel_enable)),
+        ("theme.menu.cornerRadius".to_owned(), int(raw.theme_menu_corner_radius)),
+        ("theme.menu.itemCornerRadius".to_owned(), int(raw.theme_menu_item_corner_radius)),
+        ("theme.menu.itemGap".to_owned(), int(raw.theme_menu_item_gap)),
+        ("theme.menu.itemInset".to_owned(), int(raw.theme_menu_item_inset)),
+        (
+            "theme.menu.itemBevel.enable".to_owned(),
+            NixValue::Bool(raw.theme_menu_item_bevel_enable),
+        ),
+        (
+            "theme.menu.itemBevel.thickness".to_owned(),
+            int(raw.theme_menu_item_bevel_thickness),
+        ),
+        (
+            "theme.scrollbar.trackCornerRadius".to_owned(),
+            int(raw.theme_scrollbar_track_corner_radius),
+        ),
+        (
+            "theme.scrollbar.thumbCornerRadius".to_owned(),
+            int(raw.theme_scrollbar_thumb_corner_radius),
+        ),
         ("effects.dropShadow.enable".to_owned(), NixValue::Bool(raw.shadow_enable)),
         ("effects.dropShadow.offsetX".to_owned(), int(raw.shadow_offset_x)),
         ("effects.dropShadow.offsetY".to_owned(), int(raw.shadow_offset_y)),
@@ -846,6 +891,33 @@ pub fn project_desktop_settings(
         theme_preset: d.string("theme.preset", &def.theme_preset)?,
         theme_colors,
         theme_border_width: d.int("theme.borderWidth", def.theme_border_width)?,
+        theme_window_corner_radius: d.int(
+            "theme.window.cornerRadius",
+            def.theme_window_corner_radius,
+        )?,
+        theme_window_bevel_enable: d
+            .boolean("theme.window.bevel.enable", def.theme_window_bevel_enable)?,
+        theme_menu_corner_radius: d.int("theme.menu.cornerRadius", def.theme_menu_corner_radius)?,
+        theme_menu_item_corner_radius: d.int(
+            "theme.menu.itemCornerRadius",
+            def.theme_menu_item_corner_radius,
+        )?,
+        theme_menu_item_gap: d.int("theme.menu.itemGap", def.theme_menu_item_gap)?,
+        theme_menu_item_inset: d.int("theme.menu.itemInset", def.theme_menu_item_inset)?,
+        theme_menu_item_bevel_enable: d
+            .boolean("theme.menu.itemBevel.enable", def.theme_menu_item_bevel_enable)?,
+        theme_menu_item_bevel_thickness: d.int(
+            "theme.menu.itemBevel.thickness",
+            def.theme_menu_item_bevel_thickness,
+        )?,
+        theme_scrollbar_track_corner_radius: d.int(
+            "theme.scrollbar.trackCornerRadius",
+            def.theme_scrollbar_track_corner_radius,
+        )?,
+        theme_scrollbar_thumb_corner_radius: d.int(
+            "theme.scrollbar.thumbCornerRadius",
+            def.theme_scrollbar_thumb_corner_radius,
+        )?,
         shadow_enable: d.boolean("effects.dropShadow.enable", def.shadow_enable)?,
         shadow_offset_x: d.int("effects.dropShadow.offsetX", def.shadow_offset_x)?,
         shadow_offset_y: d.int("effects.dropShadow.offsetY", def.shadow_offset_y)?,

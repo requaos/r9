@@ -30,6 +30,7 @@ impl Palette {
         for (child, parent) in [
             (ColorRole::WindowBgUnfocused, ColorRole::WindowBg),
             (ColorRole::Cursor, ColorRole::WindowFg),
+            (ColorRole::MenuItemBg, ColorRole::MenuBg),
         ] {
             if !overridden.contains(&child) {
                 self.0[child as usize] = self.get(parent);
@@ -107,6 +108,16 @@ pub struct ResolvedDesktop {
     /// composited over the preset desktop colour).
     pub palette: Palette,
     pub border_width: u32,
+    pub window_corner_radius: u32,
+    pub window_bevel: bool,
+    pub menu_corner_radius: u32,
+    pub menu_item_corner_radius: u32,
+    pub menu_item_gap: u32,
+    pub menu_item_inset: u32,
+    pub menu_item_bevel: bool,
+    pub menu_item_bevel_thickness: u32,
+    pub scrollbar_track_corner_radius: u32,
+    pub scrollbar_thumb_corner_radius: u32,
     /// `None` when disabled or the final alpha is zero.
     pub shadow: Option<ShadowSpec>,
     pub opacity_focused: u8,
@@ -184,6 +195,16 @@ pub fn resolve(settings: &DesktopSettings) -> ResolvedDesktop {
     ResolvedDesktop {
         palette,
         border_width: settings.theme.border_width,
+        window_corner_radius: settings.theme.window_corner_radius,
+        window_bevel: settings.theme.window_bevel,
+        menu_corner_radius: settings.theme.menu_corner_radius,
+        menu_item_corner_radius: settings.theme.menu_item_corner_radius,
+        menu_item_gap: settings.theme.menu_item_gap,
+        menu_item_inset: settings.theme.menu_item_inset,
+        menu_item_bevel: settings.theme.menu_item_bevel,
+        menu_item_bevel_thickness: settings.theme.menu_item_bevel_thickness,
+        scrollbar_track_corner_radius: settings.theme.scrollbar_track_corner_radius,
+        scrollbar_thumb_corner_radius: settings.theme.scrollbar_thumb_corner_radius,
         shadow,
         opacity_focused: settings.effects.opacity_focused,
         opacity_unfocused: settings.effects.opacity_unfocused,
@@ -208,16 +229,19 @@ pub fn resolve(settings: &DesktopSettings) -> ResolvedDesktop {
 // Design §2 palette in `ColorRole::ALL` order; `=` roles are filled by `inherit`.
 const CLASSIC: [u32; ColorRole::COUNT] = [
     0x777777, 0xFFFFFF, 0, 0x000000, 0, 0x55AAAA, 0x9EEEEE, 0xCCCCCC, 0x777777, 0x888888, 0xEAFFEA,
-    0x448844, 0x448844, 0x000000, 0xFFFFFF, 0xDC3030, 0x9EEEEE, 0x000000, 0xFFFFFF, 0x000000,
-    0xD6D6D6, 0x0F766E, 0x64748B, 0x2A2A2A, 0x1F2938, 0x2E7D32, 0x3B4A5F, 0xFFFFFF, 0x0B1220,
+    0xEAFFEA, 0x448844, 0x448844, 0x000000, 0xFFFFFF, 0xDC3030, 0x9EEEEE, 0x000000, 0xFFFFFF,
+    0x000000, 0xD6D6D6, 0x0F766E, 0x64748B, 0x2A2A2A, 0x1F2938, 0x2E7D32, 0x3B4A5F, 0xFFFFFF,
+    0x0B1220,
 ];
 const DARK: [u32; ColorRole::COUNT] = [
     0x181B20, 0x22262D, 0, 0xE8EDF2, 0, 0x65C5BB, 0x495563, 0x333B45, 0x8297AB, 0x566578, 0x273139,
-    0x65C5BB, 0x28665F, 0xE8EDF2, 0xFFFFFF, 0xFF796C, 0x365E75, 0xFFFFFF, 0xFFFFFF, 0x101317,
-    0x303943, 0x65C5BB, 0x9AACBD, 0x181B20, 0x11161B, 0x28665F, 0x394655, 0xE8EDF2, 0x070B10,
+    0x273139, 0x65C5BB, 0x28665F, 0xE8EDF2, 0xFFFFFF, 0xFF796C, 0x365E75, 0xFFFFFF, 0xFFFFFF,
+    0x101317, 0x303943, 0x65C5BB, 0x9AACBD, 0x181B20, 0x11161B, 0x28665F, 0x394655, 0xE8EDF2,
+    0x070B10,
 ];
 const LIGHT: [u32; ColorRole::COUNT] = [
     0xDDE4EA, 0xFFFFFF, 0, 0x18222B, 0, 0x287E89, 0xA8C6CD, 0xDCE4E9, 0x718795, 0x9EAFBA, 0xF4FAF7,
-    0x357666, 0x357666, 0x18222B, 0xFFFFFF, 0xBD3232, 0xBAE4EC, 0x18222B, 0xFFFFFF, 0x18222B,
-    0xE6EEF2, 0x287E89, 0x586F7D, 0xDDE4EA, 0xD2E0E7, 0x92D5CC, 0xBACAD5, 0x18222B, 0x357666,
+    0xF4FAF7, 0x357666, 0x357666, 0x18222B, 0xFFFFFF, 0xBD3232, 0xBAE4EC, 0x18222B, 0xFFFFFF,
+    0x18222B, 0xE6EEF2, 0x287E89, 0x586F7D, 0xDDE4EA, 0xD2E0E7, 0x92D5CC, 0xBACAD5, 0x18222B,
+    0x357666,
 ];

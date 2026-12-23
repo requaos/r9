@@ -1,4 +1,4 @@
-# All 29 colour roles overridden: RGB and RGBA, mixed case, alpha last.
+# All 30 colour roles overridden: RGB and RGBA, mixed case, alpha last.
 { ... }:
 {
   networking = {
@@ -27,6 +27,7 @@
       scrollThumb = "#47aE0B";
       scrollRule = "#8e38D9fF";
       menuBg = "#d4c3a7";
+      menuItemBg = "#2F4A55CC";
       menuBorder = "#1b4e7500";
       menuHover = "#61d943";
       menuText = "#A86411fF";

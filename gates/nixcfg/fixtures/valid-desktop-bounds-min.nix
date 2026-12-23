@@ -14,6 +14,12 @@
   services.desktop = {
     enable = true;
     theme.borderWidth = 0;
+    theme.window = { cornerRadius = 0; bevel.enable = false; };
+    theme.menu = {
+      cornerRadius = 0; itemCornerRadius = 0; itemGap = 0; itemInset = 0;
+      itemBevel = { enable = false; thickness = 1; };
+    };
+    theme.scrollbar = { trackCornerRadius = 0; thumbCornerRadius = 0; };
     effects.dropShadow = { enable = true; offsetX = -128; offsetY = -128; radius = 0; spread = 0; opacity = 0; };
     effects.windowOpacity = { focused = 0; unfocused = 0; };
     shell.font = { scale = 1; size = 0; lineSpacing = 0; padding = 0; };

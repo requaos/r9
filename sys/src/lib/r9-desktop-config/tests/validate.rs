@@ -21,6 +21,33 @@ fn head() -> Vec<Breaker> {
 fn tail() -> Vec<Breaker> {
     vec![
         (|r| r.theme_border_width = 17, C::Border, "theme.borderWidth", ""),
+        (|r| r.theme_window_corner_radius = 257, C::Radius, "theme.window.cornerRadius", ""),
+        (|r| r.theme_menu_corner_radius = 65, C::Radius, "theme.menu.cornerRadius", ""),
+        (|r| r.theme_menu_item_corner_radius = 33, C::Radius, "theme.menu.itemCornerRadius", ""),
+        (|r| r.theme_menu_item_gap = 17, C::MenuLayout, "theme.menu.itemGap", ""),
+        (|r| r.theme_menu_item_inset = 17, C::MenuLayout, "theme.menu.itemInset", ""),
+        (|r| r.theme_menu_item_bevel_thickness = 9, C::Bevel, "theme.menu.itemBevel.thickness", ""),
+        (
+            |r| r.theme_scrollbar_track_corner_radius = 33,
+            C::Radius,
+            "theme.scrollbar.trackCornerRadius",
+            "",
+        ),
+        (
+            |r| r.theme_scrollbar_thumb_corner_radius = 33,
+            C::Radius,
+            "theme.scrollbar.thumbCornerRadius",
+            "",
+        ),
+        (
+            |r| {
+                r.theme_window_bevel_enable = true;
+                r.theme_border_width = 1;
+            },
+            C::Border,
+            "theme.borderWidth",
+            "",
+        ),
         (|r| r.shadow_offset_x = 129, C::Shadow, "effects.dropShadow.offsetX", ""),
         (|r| r.shadow_offset_y = -129, C::Shadow, "effects.dropShadow.offsetY", ""),
         (|r| r.shadow_radius = 65, C::Shadow, "effects.dropShadow.radius", ""),
@@ -159,6 +186,16 @@ fn defaults_are_valid_and_match_design() {
     assert_eq!(s.background.fit, Fit::Cover);
     assert_eq!(s.theme.preset, Preset::Plan9Classic);
     assert_eq!(s.theme.border_width, 4);
+    assert_eq!(s.theme.window_corner_radius, 0);
+    assert!(!s.theme.window_bevel);
+    assert_eq!(s.theme.menu_corner_radius, 0);
+    assert_eq!(s.theme.menu_item_corner_radius, 0);
+    assert_eq!(s.theme.menu_item_gap, 0);
+    assert_eq!(s.theme.menu_item_inset, 0);
+    assert!(!s.theme.menu_item_bevel);
+    assert_eq!(s.theme.menu_item_bevel_thickness, 1);
+    assert_eq!(s.theme.scrollbar_track_corner_radius, 0);
+    assert_eq!(s.theme.scrollbar_thumb_corner_radius, 0);
     assert!(!s.effects.drop_shadow.enable);
     assert_eq!((s.effects.drop_shadow.offset_x, s.effects.drop_shadow.offset_y), (4, 6));
     assert_eq!((s.effects.drop_shadow.radius, s.effects.drop_shadow.spread), (8, 0));
@@ -194,7 +231,7 @@ fn every_error_code_with_its_path() {
         );
         codes.insert(code.as_str());
     }
-    assert_eq!(codes.len(), 14);
+    assert_eq!(codes.len(), 17);
 }
 
 #[test]
@@ -289,6 +326,14 @@ fn range_boundaries() {
     type Set = fn(&mut RawDesktopSettings, i64);
     let cases: &[(Set, i64, i64)] = &[
         (|r, v| r.theme_border_width = v, 0, 16),
+        (|r, v| r.theme_window_corner_radius = v, 0, 256),
+        (|r, v| r.theme_menu_corner_radius = v, 0, 64),
+        (|r, v| r.theme_menu_item_corner_radius = v, 0, 32),
+        (|r, v| r.theme_menu_item_gap = v, 0, 16),
+        (|r, v| r.theme_menu_item_inset = v, 0, 16),
+        (|r, v| r.theme_menu_item_bevel_thickness = v, 1, 8),
+        (|r, v| r.theme_scrollbar_track_corner_radius = v, 0, 32),
+        (|r, v| r.theme_scrollbar_thumb_corner_radius = v, 0, 32),
         (|r, v| r.shadow_offset_x = v, -128, 128),
         (|r, v| r.shadow_offset_y = v, -128, 128),
         (|r, v| r.shadow_radius = v, 0, 64),
@@ -455,5 +500,60 @@ fn bindings_validate_into_settings() {
     let s = validate(&raw).unwrap();
     assert_eq!(s.mouse.bindings.len(), 2);
     assert_eq!(s.mouse.bindings[1].raw, "left+right=middle");
+    assert_eq!(s.to_raw(), raw);
+}
+
+
+#[test]
+fn window_bevel_requires_two_pixel_border() {
+    for width in [0, 1] {
+        let raw = RawDesktopSettings {
+            theme_border_width: width,
+            theme_window_bevel_enable: true,
+            ..Default::default()
+        };
+        let err = validate(&raw).unwrap_err();
+        assert_eq!((err.code, err.path.as_str()), (C::Border, "theme.borderWidth"));
+        assert!(err.detail.contains("two pixels"), "{}", err.detail);
+    }
+    let raw = RawDesktopSettings {
+        theme_border_width: 2,
+        theme_window_bevel_enable: true,
+        ..Default::default()
+    };
+    let s = validate(&raw).unwrap();
+    assert!(s.theme.window_bevel);
+    assert_eq!(s.theme.border_width, 2);
+    let raw = RawDesktopSettings { theme_border_width: 1, ..Default::default() };
+    assert!(!validate(&raw).unwrap().theme.window_bevel);
+}
+
+#[test]
+fn appearance_geometry_roundtrips_raw_values() {
+    let raw = RawDesktopSettings {
+        theme_window_corner_radius: 10,
+        theme_window_bevel_enable: true,
+        theme_border_width: 4,
+        theme_menu_corner_radius: 12,
+        theme_menu_item_corner_radius: 11,
+        theme_menu_item_gap: 4,
+        theme_menu_item_inset: 5,
+        theme_menu_item_bevel_enable: true,
+        theme_menu_item_bevel_thickness: 2,
+        theme_scrollbar_track_corner_radius: 5,
+        theme_scrollbar_thumb_corner_radius: 6,
+        ..Default::default()
+    };
+    let s = validate(&raw).unwrap();
+    assert_eq!(s.theme.window_corner_radius, 10);
+    assert!(s.theme.window_bevel);
+    assert_eq!(s.theme.menu_corner_radius, 12);
+    assert_eq!(s.theme.menu_item_corner_radius, 11);
+    assert_eq!(s.theme.menu_item_gap, 4);
+    assert_eq!(s.theme.menu_item_inset, 5);
+    assert!(s.theme.menu_item_bevel);
+    assert_eq!(s.theme.menu_item_bevel_thickness, 2);
+    assert_eq!(s.theme.scrollbar_track_corner_radius, 5);
+    assert_eq!(s.theme.scrollbar_thumb_corner_radius, 6);
     assert_eq!(s.to_raw(), raw);
 }

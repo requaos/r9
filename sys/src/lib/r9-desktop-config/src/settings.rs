@@ -24,6 +24,16 @@ pub struct RawDesktopSettings {
     /// Only non-null overrides; key = `ColorRole::key()`.
     pub theme_colors: BTreeMap<ColorRole, String>,
     pub theme_border_width: i64,
+    pub theme_window_corner_radius: i64,
+    pub theme_window_bevel_enable: bool,
+    pub theme_menu_corner_radius: i64,
+    pub theme_menu_item_corner_radius: i64,
+    pub theme_menu_item_gap: i64,
+    pub theme_menu_item_inset: i64,
+    pub theme_menu_item_bevel_enable: bool,
+    pub theme_menu_item_bevel_thickness: i64,
+    pub theme_scrollbar_track_corner_radius: i64,
+    pub theme_scrollbar_thumb_corner_radius: i64,
     pub shadow_enable: bool,
     pub shadow_offset_x: i64,
     pub shadow_offset_y: i64,
@@ -64,6 +74,16 @@ impl Default for RawDesktopSettings {
             theme_preset: "plan9-classic".into(),
             theme_colors: BTreeMap::new(),
             theme_border_width: 4,
+            theme_window_corner_radius: 0,
+            theme_window_bevel_enable: false,
+            theme_menu_corner_radius: 0,
+            theme_menu_item_corner_radius: 0,
+            theme_menu_item_gap: 0,
+            theme_menu_item_inset: 0,
+            theme_menu_item_bevel_enable: false,
+            theme_menu_item_bevel_thickness: 1,
+            theme_scrollbar_track_corner_radius: 0,
+            theme_scrollbar_thumb_corner_radius: 0,
             shadow_enable: false,
             shadow_offset_x: 4,
             shadow_offset_y: 6,
@@ -207,6 +227,16 @@ pub struct Theme {
     pub preset: Preset,
     pub colors: BTreeMap<ColorRole, ColorValue>,
     pub border_width: u32,
+    pub window_corner_radius: u32,
+    pub window_bevel: bool,
+    pub menu_corner_radius: u32,
+    pub menu_item_corner_radius: u32,
+    pub menu_item_gap: u32,
+    pub menu_item_inset: u32,
+    pub menu_item_bevel: bool,
+    pub menu_item_bevel_thickness: u32,
+    pub scrollbar_track_corner_radius: u32,
+    pub scrollbar_thumb_corner_radius: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +324,16 @@ impl DesktopSettings {
             theme_preset: theme.preset.as_str().into(),
             theme_colors: theme.colors.iter().map(|(role, c)| (*role, c.raw.clone())).collect(),
             theme_border_width: theme.border_width.into(),
+            theme_window_corner_radius: theme.window_corner_radius.into(),
+            theme_window_bevel_enable: theme.window_bevel,
+            theme_menu_corner_radius: theme.menu_corner_radius.into(),
+            theme_menu_item_corner_radius: theme.menu_item_corner_radius.into(),
+            theme_menu_item_gap: theme.menu_item_gap.into(),
+            theme_menu_item_inset: theme.menu_item_inset.into(),
+            theme_menu_item_bevel_enable: theme.menu_item_bevel,
+            theme_menu_item_bevel_thickness: theme.menu_item_bevel_thickness.into(),
+            theme_scrollbar_track_corner_radius: theme.scrollbar_track_corner_radius.into(),
+            theme_scrollbar_thumb_corner_radius: theme.scrollbar_thumb_corner_radius.into(),
             shadow_enable: shadow.enable,
             shadow_offset_x: shadow.offset_x.into(),
             shadow_offset_y: shadow.offset_y.into(),
@@ -436,6 +476,52 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
         colors.insert(*role, color(value, &format!("theme.colors.{}", role.key()))?);
     }
     let border_width = unsigned(raw.theme_border_width, 16, E::Border, "theme.borderWidth")?;
+    let window_corner_radius = unsigned(
+        raw.theme_window_corner_radius,
+        256,
+        E::Radius,
+        "theme.window.cornerRadius",
+    )?;
+    let window_bevel = raw.theme_window_bevel_enable;
+    let menu_corner_radius =
+        unsigned(raw.theme_menu_corner_radius, 64, E::Radius, "theme.menu.cornerRadius")?;
+    let menu_item_corner_radius = unsigned(
+        raw.theme_menu_item_corner_radius,
+        32,
+        E::Radius,
+        "theme.menu.itemCornerRadius",
+    )?;
+    let menu_item_gap =
+        unsigned(raw.theme_menu_item_gap, 16, E::MenuLayout, "theme.menu.itemGap")?;
+    let menu_item_inset =
+        unsigned(raw.theme_menu_item_inset, 16, E::MenuLayout, "theme.menu.itemInset")?;
+    let menu_item_bevel_thickness = ranged(
+        raw.theme_menu_item_bevel_thickness,
+        1,
+        8,
+        E::Bevel,
+        "theme.menu.itemBevel.thickness",
+    )? as u32;
+    let menu_item_bevel = raw.theme_menu_item_bevel_enable;
+    let scrollbar_track_corner_radius = unsigned(
+        raw.theme_scrollbar_track_corner_radius,
+        32,
+        E::Radius,
+        "theme.scrollbar.trackCornerRadius",
+    )?;
+    let scrollbar_thumb_corner_radius = unsigned(
+        raw.theme_scrollbar_thumb_corner_radius,
+        32,
+        E::Radius,
+        "theme.scrollbar.thumbCornerRadius",
+    )?;
+    if window_bevel && border_width < 2 {
+        return Err(fail(
+            E::Border,
+            "theme.borderWidth",
+            "a window bevel needs at least two pixels of border width".into(),
+        ));
+    }
     let offset_x =
         ranged(raw.shadow_offset_x, -128, 128, E::Shadow, "effects.dropShadow.offsetX")? as i32;
     let offset_y =
@@ -565,7 +651,21 @@ pub fn validate(raw: &RawDesktopSettings) -> Result<DesktopSettings, DesktopErro
 
     Ok(DesktopSettings {
         background: Background { image: raw.background_image.clone(), fit, color: bg_color },
-        theme: Theme { preset, colors, border_width },
+        theme: Theme {
+            preset,
+            colors,
+            border_width,
+            window_corner_radius,
+            window_bevel,
+            menu_corner_radius,
+            menu_item_corner_radius,
+            menu_item_gap,
+            menu_item_inset,
+            menu_item_bevel,
+            menu_item_bevel_thickness,
+            scrollbar_track_corner_radius,
+            scrollbar_thumb_corner_radius,
+        },
         effects: Effects {
             drop_shadow: DropShadow {
                 enable: raw.shadow_enable,

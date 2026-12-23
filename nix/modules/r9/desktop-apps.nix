@@ -15,7 +15,7 @@ let
 
   desktopColorRoles = [
     "desktop" "windowBg" "windowBgUnfocused" "windowFg" "cursor" "focusBorder" "idleBorder"
-    "scrollBg" "scrollThumb" "scrollRule" "menuBg" "menuBorder" "menuHover" "menuText"
+    "scrollBg" "scrollThumb" "scrollRule" "menuBg" "menuItemBg" "menuBorder" "menuHover" "menuText"
     "menuHoverText" "sweep" "selectionBg" "selectionFg" "pointerFill" "pointerOutline"
     "titleBg" "titleFocused" "titleIdle" "gpuPlaceholder" "vdbarBg" "vdbarActive" "vdbarTab"
     "vdbarText" "vdbarBadge"
@@ -137,6 +137,25 @@ let
       desktopColorRoles
     ++ [
       (check "E_DESKTOP_BORDER" "theme.borderWidth" (inRange 0 16 d.theme.borderWidth) "must be 0..16")
+      (check "E_DESKTOP_RADIUS" "theme.window.cornerRadius" (inRange 0 256 d.theme.window.cornerRadius)
+        "must be 0..256")
+      (check "E_DESKTOP_RADIUS" "theme.menu.cornerRadius" (inRange 0 64 d.theme.menu.cornerRadius)
+        "must be 0..64")
+      (check "E_DESKTOP_RADIUS" "theme.menu.itemCornerRadius"
+        (inRange 0 32 d.theme.menu.itemCornerRadius) "must be 0..32")
+      (check "E_DESKTOP_MENU_LAYOUT" "theme.menu.itemGap" (inRange 0 16 d.theme.menu.itemGap)
+        "must be 0..16")
+      (check "E_DESKTOP_MENU_LAYOUT" "theme.menu.itemInset" (inRange 0 16 d.theme.menu.itemInset)
+        "must be 0..16")
+      (check "E_DESKTOP_BEVEL" "theme.menu.itemBevel.thickness"
+        (inRange 1 8 d.theme.menu.itemBevel.thickness) "must be 1..8")
+      (check "E_DESKTOP_RADIUS" "theme.scrollbar.trackCornerRadius"
+        (inRange 0 32 d.theme.scrollbar.trackCornerRadius) "must be 0..32")
+      (check "E_DESKTOP_RADIUS" "theme.scrollbar.thumbCornerRadius"
+        (inRange 0 32 d.theme.scrollbar.thumbCornerRadius) "must be 0..32")
+      (check "E_DESKTOP_BORDER" "theme.borderWidth"
+        (!d.theme.window.bevel.enable || inRange 2 16 d.theme.borderWidth)
+        "a window bevel needs at least two pixels of border width")
       (check "E_DESKTOP_SHADOW" "effects.dropShadow.offsetX" (inRange (-128) 128 shadow.offsetX) "must be -128..128")
       (check "E_DESKTOP_SHADOW" "effects.dropShadow.offsetY" (inRange (-128) 128 shadow.offsetY) "must be -128..128")
       (check "E_DESKTOP_SHADOW" "effects.dropShadow.radius" (inRange 0 64 shadow.radius) "must be 0..64")
@@ -377,6 +396,24 @@ in
           preset = strOption "plan9-classic";
           colors = lib.genAttrs desktopColorRoles (_: nullOrStrOption);
           borderWidth = intOption 4;
+          window = {
+            cornerRadius = intOption 0;
+            bevel.enable = boolOption false;
+          };
+          menu = {
+            cornerRadius = intOption 0;
+            itemCornerRadius = intOption 0;
+            itemGap = intOption 0;
+            itemInset = intOption 0;
+            itemBevel = {
+              enable = boolOption false;
+              thickness = intOption 1;
+            };
+          };
+          scrollbar = {
+            trackCornerRadius = intOption 0;
+            thumbCornerRadius = intOption 0;
+          };
         };
         effects = {
           dropShadow = {

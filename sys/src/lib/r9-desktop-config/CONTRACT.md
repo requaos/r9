@@ -31,6 +31,15 @@ unsigned conversion. `<path>` is the `DesktopError.path` string.
 | 4 | `theme.preset` | ∈ {plan9-classic, dark, light} | `PRESET` |
 | 5 | `theme.colors.<role>` | each non-null role in `ColorRole::ALL` order: colour | `COLOR` |
 | 6 | `theme.borderWidth` | 0…16 | `BORDER` |
+| 6a | `theme.window.cornerRadius` | 0…256 | `RADIUS` |
+| 6b | `theme.menu.cornerRadius` | 0…64 | `RADIUS` |
+| 6c | `theme.menu.itemCornerRadius` | 0…32 | `RADIUS` |
+| 6d | `theme.menu.itemGap` | 0…16 | `MENU_LAYOUT` |
+| 6e | `theme.menu.itemInset` | 0…16 | `MENU_LAYOUT` |
+| 6f | `theme.menu.itemBevel.thickness` | 1…8 | `BEVEL` |
+| 6g | `theme.scrollbar.trackCornerRadius` | 0…32 | `RADIUS` |
+| 6h | `theme.scrollbar.thumbCornerRadius` | 0…32 | `RADIUS` |
+| 6i | `theme.borderWidth` | when `theme.window.bevel.enable = true`, `borderWidth >= 2` | `BORDER` |
 | 7 | `effects.dropShadow.offsetX`, then `.offsetY` | −128…128 | `SHADOW` |
 | 8 | `effects.dropShadow.radius`, then `.spread` | 0…64, 0…32 | `SHADOW` |
 | 9 | `effects.dropShadow.color` | colour | `COLOR` |
@@ -109,9 +118,13 @@ Encoding (byte-exact; fixtures in `fixtures/`):
   `input.scroll.{followsPointer,invert,linesPerStep}`, `input.scroll.wheel.enable`
   (optional, see the amendment),
   `shell.font.{antialias,family,lineSpacing,padding,path,scale,size,source,weight}`,
-  `theme.borderWidth`, `theme.colors.<role>`, `theme.preset`. Null leaves
+  `theme.borderWidth`, `theme.colors.<role>`, `theme.menu.{cornerRadius,itemBevel.enable,itemBevel.thickness,itemCornerRadius,itemGap,itemInset}`,
+  `theme.preset`, `theme.scrollbar.{thumbCornerRadius,trackCornerRadius}`,
+  `theme.window.{bevel.enable,cornerRadius}`. Null leaves
   (`background.image`, `background.color`, `shell.font.path`, unset colours)
-  are omitted; an empty list emits no lines.
+  are omitted; an empty list emits no lines. New appearance scalars (amendment
+  2026-12-23) are also omitted at their classic defaults; `theme.colors.menuItemBg`
+  is omitted when null.
 * Booleans `true`/`false`; integers base-10 with optional `-`, no `+`, no
   leading zeros, no `-0`; `linesPerStep` is the integer or the literal `page`.
 * String values (including `autolaunch`, bindings and colours) keep the raw
@@ -230,3 +243,43 @@ decodes; an empty `startupWindows` list emits no lines. Full contract:
   validation; failure is `CodecError::Invalid(DesktopError)`.  Encode
   re-validates settings then startup windows (`Invalid`); a legacy encode
   with non-empty startup windows is `LegacyCustomized`.
+
+
+## Amendment 2026-12-23: rio appearance geometry and bevels (owner-approved)
+
+`version` stays `1`. Every existing fixture remains byte-identical and decodes.
+Full option contract, types and semantics: `docs/r9-desktop-customization.md`
+§3 and §13.
+
+* New options under `services.desktop.theme`:
+  `window.cornerRadius` (0…256, default 0), `window.bevel.enable` (bool,
+  default false), `menu.cornerRadius` (0…64, default 0),
+  `menu.itemCornerRadius` (0…32, default 0), `menu.itemGap` (0…16, default
+  0), `menu.itemInset` (0…16, default 0), `menu.itemBevel.enable` (bool,
+  default false), `menu.itemBevel.thickness` (1…8, default 1),
+  `scrollbar.trackCornerRadius` (0…32, default 0),
+  `scrollbar.thumbCornerRadius` (0…32, default 0), and
+  `colors.menuItemBg` (null or colour, default null).
+* Raw fields: `RawDesktopSettings::{theme_window_corner_radius,
+  theme_window_bevel_enable, theme_menu_corner_radius,
+  theme_menu_item_corner_radius, theme_menu_item_gap, theme_menu_item_inset,
+  theme_menu_item_bevel_enable, theme_menu_item_bevel_thickness,
+  theme_scrollbar_track_corner_radius, theme_scrollbar_thumb_corner_radius}`;
+  validated `Theme::{window_corner_radius, window_bevel, menu_corner_radius,
+  menu_item_corner_radius, menu_item_gap, menu_item_inset, menu_item_bevel,
+  menu_item_bevel_thickness, scrollbar_track_corner_radius,
+  scrollbar_thumb_corner_radius}`; resolved `ResolvedDesktop` carries the same
+  ten values. `menuItemBg` is the 30th `ColorRole`, inserted after `menuBg`.
+* Validation adds rows 6a…6i in the table order above. `E_DESKTOP_RADIUS`,
+  `E_DESKTOP_MENU_LAYOUT` and `E_DESKTOP_BEVEL` are new codes;
+  `window.bevel.enable = true` with `borderWidth < 2` reports `E_DESKTOP_BORDER`
+  at `theme.borderWidth`.
+* Resolution: each preset table gives `menuItemBg` the same value as `menuBg`.
+  A null `menuItemBg` inherits the *resolved* `menuBg` (so overriding `menuBg`
+  propagates unless `menuItemBg` is also set).
+* Wire: the ten new scalars are optional and omitted when equal to their
+  classic default (`0`, `false`, or thickness `1`); `theme.colors.menuItemBg`
+  is optional and omitted when null. An explicit default value decodes to the
+  default and re-encodes as omission. A repeated key is `DuplicateKey`, a
+  malformed value is `BadValue`, an unknown key is `UnknownKey`; headerless
+  legacy files reject all new keys as `UnknownKey`.
