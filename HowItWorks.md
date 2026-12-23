@@ -1476,3 +1476,48 @@ high-water/zeroing/eviction, superpage boundary, fault placement, and
 single-domain fallback) are green on `aead/integration` with the default and
 scalar backends; owner `port/src` diff approval/main landing is pending and
 q35 boot-to-rio venue evidence remains outstanding.
+
+## 9P2000.aead resilience Wave 2 — P2 BulkPage multipath (2026-12-23)
+
+P2 (Phase 23) lands on `aead/integration` behind the negotiated
+`FEAT_MULTIPATH` feature bit (requiring `FEAT_DATAGRAM_WINDOW` and
+`FEAT_SACK_NACK`). `IMPLEMENTED_FEATURES` remains zero and default mount/server
+policies remain zero, so legacy sessions and default boot behavior are
+unchanged; an explicit policy selects multipath, and only the BulkPage lane
+changes. Metadata and Control frames keep their primary-route behavior, and
+direct TCP/loopback paths without a route table are unaffected.
+
+`port/src/mesh_route.rs` replaces the single peer endpoint with a fixed
+`RouteTable` of at most four authenticated endpoints (`MAX_ROUTES = 4`) shared
+by the client (`devmnt`/`aead_loop`) and server (`exportfs`) adapters. The
+outer `MeshRouteHeader` is validated only as an untrusted hint (local/peer node
+ids and payload length); an endpoint is admitted or rebound only after the
+enclosed frame passes both inner MAC stages and existing peer/source
+validation. Failed or replayed datagrams never admit or move an endpoint; a
+full table may rebind only a `Failed` slot. `MeshRouteHeader.path_epoch_le` is
+derived solely from the session rekey generation (`generation() as u16`);
+route insertion, health transitions, failover, and endpoint movement bump the
+separate local `route_epoch` and never `path_epoch_le`.
+
+Scheduling keys affinity by `stream_id` for `Tstream`/`Rstream` or by RPC tag
+otherwise (`AffinityKey`), bounded at 256 records. New independent streams/RPCs
+acquire healthy routes round-robin; an existing healthy affinity stays put; a
+degraded or failed affinity fails over to a healthy alternate. Frames within a
+stream are never round-robined. `StreamOutstanding` (in
+`port/src/chan/reliability.rs`) enforces at most one unacknowledged data frame
+per stream/RPC, including failover, refusing a second frame with `StreamBusy`
+before sequence assignment or sealing. Timeout/NACK retransmissions replay the
+exact retained sealed inner packet on a healthy alternate route with a fresh
+outer shim, while the global P1 sequence-distance, retained-byte, and replay
+windows still govern every route. Per-route health (`Healthy`/`Degraded`/
+`Failed`, one failure degrades and three fail), bounded RTT/base-RTO estimates
+(60 s sample cap), send/receive/retransmit/failure counters, and health
+transitions integrate with union soft-mount bypass and mesh replica health
+without triggering session renegotiation or reclaim. There is deliberately no
+metadata multipath, no reliable-ordered TCP multipath, no multiple outstanding
+frames per stream, no same-stream reorder buffer, and no latency-weighted
+scheduling. P2 host gates (five pins plus supporting integration/unit pins in
+`port/tests/aead_p2_multipath.rs` and `mesh_route.rs`) are green on
+`aead/integration` with the default and scalar backends; owner `port/src` diff
+approval/main landing is pending and q35 boot-to-rio venue evidence remains
+outstanding.
