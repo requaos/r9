@@ -9,6 +9,7 @@ use r9term_desktop::cli::{self, Invocation, Options};
 use r9term_desktop::demo::Demo;
 use r9term_desktop::host::{DesktopEvent, DesktopHost};
 use r9term_desktop::keys::{KeyCode, Modifiers, MouseModifiers, PointerButton, translate_key};
+use r9term_desktop::profile::ProfileStore;
 use r9term_desktop::session::{SessionConfig, SessionHandle};
 use r9term_desktop::surface::DesktopSurface;
 use winit::application::ApplicationHandler;
@@ -32,7 +33,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let options = match invocation {
+    let result = match invocation {
         Invocation::Help => {
             println!("{}", cli::usage(basename(&program)));
             return ExitCode::SUCCESS;
@@ -41,9 +42,10 @@ fn main() -> ExitCode {
             println!("r9term-desktop {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Invocation::Run(options) => options,
+        Invocation::Run(options) => run(options),
+        Invocation::Enroll(options) => run_enroll(options),
     };
-    match run(options) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("r9term-desktop: {error}");
@@ -52,15 +54,52 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_enroll(options: cli::EnrollOptions) -> Result<(), String> {
+    let store = ProfileStore::from_env().map_err(|error| error.to_string())?;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    let profile =
+        r9term_desktop::enroll::enroll_interactive(&options, &store, &mut input, &mut output)
+            .map_err(|error| error.to_string())?;
+    drop(input);
+    drop(output);
+    if options.no_connect {
+        return Ok(());
+    }
+    let config = SessionConfig::from_enrolled_profile(&profile.name, &store)
+        .map_err(|error| error.message().to_string())?;
+    let run_options = Options {
+        host: config.host.clone(),
+        port: config.port,
+        user: config.uname.clone(),
+        domain: config.domain.clone(),
+        enrolled_profile: Some(profile.name.clone()),
+        width: options.width,
+        height: options.height,
+        ..Options::default()
+    };
+    run(run_options)
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn run(options: Options) -> Result<(), String> {
+fn run(mut options: Options) -> Result<(), String> {
     let session_config = if options.demo {
         None
     } else {
-        Some(SessionConfig::from_options(&options).map_err(|error| error.message().to_string())?)
+        let config =
+            SessionConfig::from_options(&options).map_err(|error| error.message().to_string())?;
+        if matches!(config.login, r9term_desktop::session::Login::Enrolled(_)) {
+            options.host = config.host.clone();
+            options.port = config.port;
+            options.user = config.uname.clone();
+            options.domain = config.domain.clone();
+        }
+        Some(config)
     };
 
     let event_loop = EventLoop::<DesktopEvent>::with_user_event()

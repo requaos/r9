@@ -45,6 +45,44 @@ tools/r9term/target/release/r9term-desktop \
 then serves the generation-1 reverse `/mnt/term` session from a background
 thread.  The local `/dev/draw` interpreter feeds the wgpu blit pipeline.
 
+## Guided offline enrollment
+
+Enroll a desktop client with the existing `R9QR1` offline bundle:
+
+```sh
+r9term-desktop enroll --name my-mac
+```
+
+The client generates its own X25519 static secret locally and prints only its
+public key.  Give that key to `meshsetup` on the Pi, then paste the
+`r9enroll://v1/...` URI (or a path to a file containing it) and confirm the
+six-digit SAS.  Use `--uri-file <path>` and `--sas <six digits>` for
+non-interactive scripts; camera input is not required.  After saving, the
+default flow connects with the enrolled identity.  `--no-connect` stops after
+saving (useful for provisioning and tests).
+
+Reconnect later without rotating the client key:
+
+```sh
+r9term-desktop connect --name my-mac
+# or: r9term-desktop --enrolled-profile my-mac
+```
+
+Profiles live under the platform config directory (`$XDG_CONFIG_HOME/r9term-desktop`
+on Linux, `~/Library/Application Support/r9term-desktop` on macOS), overridable
+with `R9TERM_CONFIG_DIR`:
+
+```text
+<config>/profiles/<name>/client.key    # 0600, client X25519 static secret only
+<config>/profiles/<name>/enrollment    # 0600, certs, PSK, endpoint, trust anchor
+```
+
+Directories are `0700`; files are written atomically and kept `0600`.  The
+client private key is never placed in the QR/URI, logged, or passed on the
+command line.  `Debug` output and errors redact the client secret and PSK.
+Pinned (`--psk`/`--server-pub`) and certified (`--profile-v2`) modes are
+unchanged.
+
 ## Desktop input
 
 | Desktop | Plan 9 |
