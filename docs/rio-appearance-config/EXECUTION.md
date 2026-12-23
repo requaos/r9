@@ -185,11 +185,13 @@ state (window list, focus, outer rect, scroll file, rio PIDs, shell PID).
 4. **Venue scanout-start flake.** On one run-2 attempt the boot log's initial
    scanout line was 640x480 instead of 1024x768 (the pixel probes and
    calibration still passed at 1024x768); the clean rerun recorded 1024x768.
-   This is the existing GTK/virtio-gpu scanout-start flake.
+   This is the existing GTK/virtio-gpu scanout-start flake. To leave two
+   strictly consecutive passing runs after that intervening failed attempt,
+   Run 3 was executed immediately after Run 2 and passed cleanly.
 
 ### Commands and results
 
-Both runs were executed with:
+All runs were executed with:
 
 ```sh
 R9_GATE_OUT=<evidence dir> nix run .#r9-vm -- \
@@ -223,6 +225,16 @@ R9_GATE_OUT=<evidence dir> nix run .#r9-vm -- \
   `diff_classic_flat=3136559`, `diff_flat_pills=718045`,
   `diff_pills_rollback=3098084`, `diff_classic_rollback_outside_shell=0`,
   `scroll_unchanged=1`, and the identical rio PID set.
+- **Run 3** (`target/gates/rio-appearance/2026-12-23-run3`): `RIO-APPEARANCE-PASS`,
+  boot wall clock 523s, run immediately after Run 2 (the two consecutive
+  passing runs). Same pixel/state/diff results:
+  `diff_classic_flat=3136559`, `diff_flat_pills=718045`,
+  `diff_pills_rollback=3098084`, `diff_classic_rollback_outside_shell=0`,
+  `scroll_unchanged=1`; every state compare `same` (seat `1`, shell `79`,
+  focus `current`, outer rect `85 77 767 537`, window list `1 2`, scroll `1`,
+  rio PID set `8 75 76 77 78 80 81 82 88 90 91 97 98`, a different but stable
+  set within the run because the preceding docs commit changed the flake
+  source hash and rebuilt the kernel/initrd).
 
 Grabs and state/meta files are under each run's `run/appearance/` directory
 (`classic.ppm`, `flat*.ppm`, `pills*.ppm`, `rollback.ppm`, `meta.txt`,
