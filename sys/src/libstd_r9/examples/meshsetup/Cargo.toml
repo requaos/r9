@@ -1,0 +1,27 @@
+[package]
+name = "meshsetup"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Guided mesh domain and user provisioning for r9 nodes"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run via `cargo xtask test-user`; the r9 ELF64 binary
+# builds via `cargo xtask std --arch <arch> --program meshsetup`.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+domctl = { path = "../domctl" }
+factotum = { path = "../factotum" }
+r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
+zeroize = { version = "1", features = ["alloc"] }
+
+[dev-dependencies]
+r9-rbac = { path = "../../../lib/r9-rbac" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
