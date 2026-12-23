@@ -1176,7 +1176,10 @@ fn source_label(source: &PackageSource) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "r9")]
-fn ensure_live_network_devices(net_root: &Path, ipconfig_bin: &Path) -> Result<(), String> {
+pub(crate) fn ensure_live_network_devices(
+    net_root: &Path,
+    ipconfig_bin: &Path,
+) -> Result<(), String> {
     use std::os::r9::{MountFlags, bind};
     if net_root != Path::new("/net") {
         return Ok(());

@@ -25,6 +25,7 @@ fn inventory() -> inst::wizard::HardwareInventory {
             name: "ether0".to_owned(),
             mac: "52:54:00:12:34:56".to_owned(),
             link_up: true,
+            wireless: false,
         }],
     }
 }

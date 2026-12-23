@@ -156,6 +156,8 @@ pub enum HitTarget {
     EditorSave,
     EditorCancel,
     EditorCanvas,
+    ScrollbarTrack,
+    ScrollbarThumb,
 }
 
 /// The explicit authorization produced by the confirmation page.
@@ -192,6 +194,11 @@ struct EditorLayout {
     cancel_rect: Rectangle,
 }
 
+struct ScrollbarLayout {
+    track: Rectangle,
+    thumb: Rectangle,
+}
+
 struct GuiLayout {
     header: Rectangle,
     sidebar: Rectangle,
@@ -200,10 +207,13 @@ struct GuiLayout {
     status_rect: Option<Rectangle>,
     steps: Vec<Rectangle>,
     controls: Vec<LayoutControl>,
+    page_control_count: usize,
     lists: Vec<ListLayout>,
     preview_panel: Option<Rectangle>,
     dialog: Option<DialogLayout>,
     editor: Option<EditorLayout>,
+    scrollbar: Option<ScrollbarLayout>,
+    max_scroll: i32,
 }
 
 impl GuiLayout {
@@ -237,6 +247,8 @@ pub struct InstGui<'a> {
     authorization: Option<CommitAuthorization>,
     apply_phase: ApplyPhase,
     editor_drag: bool,
+    scroll_drag: bool,
+    scroll_drag_grab: i32,
 }
 
 impl<'a> InstGui<'a> {
@@ -282,6 +294,8 @@ impl<'a> InstGui<'a> {
             authorization: None,
             apply_phase: ApplyPhase::Idle,
             editor_drag: false,
+            scroll_drag: false,
+            scroll_drag_grab: 0,
         };
         view.refresh_view();
         view.ensure_focus_visible();
@@ -386,6 +400,8 @@ impl<'a> InstGui<'a> {
             HitTarget::EditorSave => layout.editor.as_ref().map(|editor| editor.save_rect),
             HitTarget::EditorCancel => layout.editor.as_ref().map(|editor| editor.cancel_rect),
             HitTarget::EditorCanvas => layout.editor.as_ref().map(|editor| editor.canvas),
+            HitTarget::ScrollbarTrack => layout.scrollbar.as_ref().map(|bar| bar.track),
+            HitTarget::ScrollbarThumb => layout.scrollbar.as_ref().map(|bar| bar.thumb),
         }
     }
 
@@ -967,12 +983,18 @@ impl<'a> InstGui<'a> {
         }
         let page = self.page();
         let page_controls = self.page_controls();
+        let page_count = page_controls.len();
         let footer_controls = self.footer_controls();
         let mut controls = Vec::new();
         let mut lists = Vec::new();
         let mut preview_panel = None;
         let review = page == Page::Review;
-        let column_dx = if review { (content.dx() * 42 / 100).max(280) } else { content.dx() };
+        let column_right = content.max.x - 14;
+        let column_dx = if review {
+            ((column_right - content.min.x) * 42 / 100).max(280)
+        } else {
+            (column_right - content.min.x).max(1)
+        };
         let mut y = if page == Page::Commit {
             content.min.y + 132 - scroll
         } else {
@@ -1004,10 +1026,38 @@ impl<'a> InstGui<'a> {
             controls.push(LayoutControl { control, rect });
             y += height + 4;
         }
+        let max_bottom = controls[..page_count]
+            .iter()
+            .map(|entry| entry.rect.max.y + scroll)
+            .max()
+            .unwrap_or(content.max.y);
+        let max_scroll = (max_bottom + 8 - content.max.y).max(0);
+        let scrollbar = if max_scroll > 0 && content.dy() > 0 {
+            let track = Rectangle::from_coords(
+                content.max.x - 10,
+                content.min.y,
+                content.max.x - 2,
+                content.max.y,
+            );
+            let view_h = i64::from(content.dy());
+            let total_h = i64::from(content.dy() + max_scroll);
+            let thumb_h = ((i64::from(track.dy()) * view_h) / total_h)
+                .clamp(24, i64::from(track.dy())) as i32;
+            let travel = (track.dy() - thumb_h).max(0);
+            let clamped = scroll.clamp(0, max_scroll);
+            let thumb_y = track.min.y
+                + ((i64::from(travel) * i64::from(clamped)) / i64::from(max_scroll)) as i32;
+            Some(ScrollbarLayout {
+                track,
+                thumb: Rectangle::from_coords(track.min.x, thumb_y, track.max.x, thumb_y + thumb_h),
+            })
+        } else {
+            None
+        };
         if review {
             let px = content.min.x + column_dx + 10;
             preview_panel =
-                Some(Rectangle::from_coords(px, content.min.y, content.max.x, content.max.y));
+                Some(Rectangle::from_coords(px, content.min.y, column_right, content.max.y));
         }
         // Footer buttons are right aligned; keep the same order as all_controls.
         let mut right = footer.max.x - 14;
@@ -1100,10 +1150,13 @@ impl<'a> InstGui<'a> {
             status_rect,
             steps,
             controls,
+            page_control_count: page_count,
             lists,
             preview_panel,
             dialog,
             editor,
+            scrollbar,
+            max_scroll,
         }
     }
 
@@ -1116,25 +1169,24 @@ impl<'a> InstGui<'a> {
         let Some(rect) = layout.control_rect(&control) else { return };
         let view_top = layout.content.min.y;
         let view_bottom = layout.content.max.y;
-        let max_bottom = layout
-            .controls
-            .iter()
-            .filter(|entry| {
-                !matches!(
-                    entry.control,
-                    Control::Button(ButtonId::Back | ButtonId::Next | ButtonId::Quit)
-                )
-            })
-            .map(|entry| entry.rect.max.y)
-            .max()
-            .unwrap_or(view_bottom);
-        let max_scroll = (max_bottom - view_bottom).max(0);
+        let max_scroll = layout.max_scroll;
         if rect.min.y - self.page_scroll < view_top {
             self.page_scroll = (rect.min.y - view_top).max(0);
         } else if rect.max.y - self.page_scroll > view_bottom {
             self.page_scroll = rect.max.y - view_bottom;
         }
         self.page_scroll = self.page_scroll.clamp(0, max_scroll.max(0));
+    }
+
+    fn set_page_scroll(&mut self, scroll: i32) -> GuiAction {
+        let max_scroll = self.compute_layout_with_scroll(0).max_scroll;
+        let next = scroll.clamp(0, max_scroll.max(0));
+        if next != self.page_scroll {
+            self.page_scroll = next;
+            GuiAction::Changed
+        } else {
+            GuiAction::None
+        }
     }
 
     fn controls_index(&self, control: &Control) -> Option<usize> {
@@ -1757,6 +1809,9 @@ impl<'a> InstGui<'a> {
             self.handle_desktop_edit_key(event)
         } else if (ctrl && key == "q") || key == "escape" {
             GuiAction::Quit
+        } else if event.keystroke.modifiers.alt && (key == "up" || key == "down") {
+            let delta = if key == "up" { -60 } else { 60 };
+            self.set_page_scroll(self.page_scroll + delta)
         } else if key == "pageup" || (ctrl && key == "backtab") {
             self.move_page(-1)
         } else if key == "pagedown" || (ctrl && key == "tab") {
@@ -2047,15 +2102,23 @@ impl<'a> InstGui<'a> {
                 w.fill(status_rect, if is_error { ERROR_BG } else { Color(0xE6FF_FAFF) });
                 w.label_in_rect(status_rect, &status, if is_error { WARN } else { TEXT }, 1, 8);
             }
-            // Controls.
-            for entry in &layout.controls {
+            // Page controls, decorations and lists are clipped to the
+            // scrollable content viewport; footer buttons stay outside it.
+            w.set_clip(Some(layout.content));
+            for entry in &layout.controls[..layout.page_control_count] {
                 self.paint_control(&mut w, entry, &layout);
             }
-            // Page-specific decorations and panels.
             self.paint_page(&mut w, &layout);
-            // Lists.
             for list in &layout.lists {
                 self.paint_list(&mut w, list);
+            }
+            w.set_clip(None);
+            for entry in &layout.controls[layout.page_control_count..] {
+                self.paint_control(&mut w, entry, &layout);
+            }
+            if let Some(bar) = &layout.scrollbar {
+                w.fill(bar.track, Color(0xDDE3_EBFF));
+                w.fill(bar.thumb, ACCENT);
             }
             // Dialog.
             if let (Some(dialog), Some(dialog_layout)) = (&self.state.dialog, &layout.dialog) {
@@ -2778,19 +2841,35 @@ impl<'a> InstGui<'a> {
             }
             return None;
         }
+        if let Some(bar) = &layout.scrollbar {
+            if bar.thumb.contains_point(x, y) {
+                return Some(HitTarget::ScrollbarThumb);
+            }
+            if bar.track.contains_point(x, y) {
+                return Some(HitTarget::ScrollbarTrack);
+            }
+        }
         for (index, rect) in layout.steps.iter().enumerate() {
             if rect.contains_point(x, y) {
                 return Some(HitTarget::Step(index));
             }
         }
-        for list in &layout.lists {
-            for (row, rect) in &list.rows {
-                if rect.contains_point(x, y) {
-                    return Some(HitTarget::ListRow(list.id, *row));
+        let in_content = layout.content.contains_point(x, y);
+        if in_content {
+            for list in &layout.lists {
+                for (row, rect) in &list.rows {
+                    if rect.contains_point(x, y) {
+                        return Some(HitTarget::ListRow(list.id, *row));
+                    }
+                }
+            }
+            for entry in &layout.controls[..layout.page_control_count] {
+                if entry.rect.contains_point(x, y) {
+                    return Some(HitTarget::Control(entry.control.clone()));
                 }
             }
         }
-        for entry in &layout.controls {
+        for entry in &layout.controls[layout.page_control_count..] {
             if entry.rect.contains_point(x, y) {
                 return Some(HitTarget::Control(entry.control.clone()));
             }
@@ -2810,6 +2889,8 @@ impl<'a> InstGui<'a> {
             Some(HitTarget::DialogCancel) => self.dialog_activate(false),
             Some(HitTarget::EditorSave) => self.editor_save(),
             Some(HitTarget::EditorCancel) => self.editor_cancel(),
+            Some(HitTarget::ScrollbarThumb) => self.scrollbar_start_drag(y),
+            Some(HitTarget::ScrollbarTrack) => self.scrollbar_track_page(y),
             Some(HitTarget::EditorCanvas) => {
                 let Some((cx, cy)) = self.editor_canvas_coords(x, y) else {
                     return GuiAction::None;
@@ -2878,6 +2959,38 @@ impl<'a> InstGui<'a> {
         Some((cx.clamp(0, canvas.width), cy.clamp(0, canvas.height)))
     }
 
+    fn scrollbar_start_drag(&mut self, y: i32) -> GuiAction {
+        let layout = self.compute_layout();
+        let Some(bar) = layout.scrollbar else { return GuiAction::None };
+        self.scroll_drag = true;
+        self.scroll_drag_grab = (y - bar.thumb.min.y).clamp(0, bar.thumb.dy().max(1));
+        GuiAction::None
+    }
+
+    fn scrollbar_track_page(&mut self, y: i32) -> GuiAction {
+        let layout = self.compute_layout();
+        let Some(bar) = layout.scrollbar else { return GuiAction::None };
+        let page = layout.content.dy().max(1);
+        let direction = if y < bar.thumb.min.y { -1 } else { 1 };
+        self.set_page_scroll(self.page_scroll + direction * page)
+    }
+
+    fn drag_scrollbar(&mut self, y: i32) -> GuiAction {
+        let layout = self.compute_layout();
+        let Some(bar) = layout.scrollbar else { return GuiAction::None };
+        let track = bar.track;
+        let thumb_h = bar.thumb.dy();
+        let travel = (track.dy() - thumb_h).max(0);
+        let thumb_y = (y - self.scroll_drag_grab).clamp(track.min.y, track.max.y - thumb_h);
+        let scroll = if travel > 0 {
+            ((i64::from(thumb_y - track.min.y) * i64::from(layout.max_scroll)) / i64::from(travel))
+                as i32
+        } else {
+            0
+        };
+        self.set_page_scroll(scroll)
+    }
+
     pub fn handle_mouse_down(&mut self, event: &MouseDownEvent) -> GuiAction {
         if event.button != MouseButton::Left {
             return GuiAction::None;
@@ -2904,6 +3017,10 @@ impl<'a> InstGui<'a> {
     }
 
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent) -> GuiAction {
+        if self.scroll_drag {
+            let y = event.position.y.0.round() as i32;
+            return self.drag_scrollbar(y);
+        }
         if !self.editor_drag {
             return GuiAction::None;
         }
@@ -2926,6 +3043,10 @@ impl<'a> InstGui<'a> {
     }
 
     pub fn handle_mouse_up(&mut self, event: &MouseUpEvent) -> GuiAction {
+        if self.scroll_drag {
+            self.scroll_drag = false;
+            return GuiAction::None;
+        }
         if !self.editor_drag {
             return GuiAction::None;
         }
@@ -2957,21 +3078,7 @@ impl<'a> InstGui<'a> {
             return GuiAction::None;
         }
         let next = (self.page_scroll - delta * 18).max(0);
-        if next != self.page_scroll {
-            self.page_scroll = next;
-            let layout0 = self.compute_layout_with_scroll(0);
-            let max_bottom = layout0
-                .controls
-                .iter()
-                .map(|entry| entry.rect.max.y)
-                .max()
-                .unwrap_or(layout0.content.max.y);
-            let max_scroll = (max_bottom - layout0.content.max.y).max(0);
-            self.page_scroll = self.page_scroll.min(max_scroll);
-            GuiAction::Changed
-        } else {
-            GuiAction::None
-        }
+        self.set_page_scroll(next)
     }
 
     /// Feed one translated platform event (keyboard, pointer, wheel).

@@ -254,10 +254,10 @@ pub struct NetworkState {
 }
 
 impl NetworkState {
-    pub fn from_probed(nics: &[(String, String, bool)]) -> Self {
+    pub fn from_probed(nics: &[(String, String, bool, bool)]) -> Self {
         let mut state = Self::default();
-        for (name, mac, link_up) in nics {
-            let kind = if name.starts_with("wl") || name.contains("wifi") {
+        for (name, mac, link_up, wireless) in nics {
+            let kind = if *wireless || name.starts_with("wl") || name.contains("wifi") {
                 LinkKind::Wireless
             } else {
                 LinkKind::Wired

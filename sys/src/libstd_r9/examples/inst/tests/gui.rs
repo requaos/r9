@@ -18,8 +18,9 @@ use inst::wizard::{
 };
 use r9_draw::Point;
 use r9_draw::input::{BUTTON_1, MouseEvent};
-use r9_gpui::event::EventLoop;
-use r9_gpui::{KeyDownEvent, Keystroke};
+use r9_gpui::event::{EventLoop, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+use r9_gpui::keymap::Modifiers;
+use r9_gpui::{KeyDownEvent, Keystroke, MouseButton};
 use r9_nixcfg::r9_desktop_config::{GeometryValue, StartupWindow};
 
 fn inventory() -> HardwareInventory {
@@ -42,11 +43,13 @@ fn inventory() -> HardwareInventory {
                 name: "ether0".to_owned(),
                 mac: "52:54:00:12:34:56".to_owned(),
                 link_up: true,
+                wireless: false,
             },
             ProbedNic {
                 name: "wlan0".to_owned(),
                 mac: "52:54:00:aa:bb:cc".to_owned(),
                 link_up: true,
+                wireless: true,
             },
         ],
     }
@@ -900,4 +903,75 @@ fn gui_resize_refits_the_scene_to_the_new_window_size() {
     // The same minimums as InstGui::new apply to tiny resizes.
     view.resize(100, 100);
     assert_eq!(view.build_scene().bounds, r9_draw::Rectangle::from_coords(0, 0, 640, 480));
+}
+
+#[test]
+fn gui_long_pages_have_a_scrollbar_that_scrolls_hidden_controls_into_view() {
+    let mut core = new_core("scrollbar");
+    let mut view = InstGui::new(&mut core, 900, 520);
+    navigate(&mut view, Page::UserNetwork);
+    let thumb = view.hit_rect(&HitTarget::ScrollbarThumb).expect("scrollbar thumb");
+    let track = view.hit_rect(&HitTarget::ScrollbarTrack).expect("scrollbar track");
+    assert!(track.dy() > thumb.dy());
+    let connectivity = Control::Button(ButtonId::CheckConnectivity);
+    let before = view.hit_rect(&HitTarget::Control(connectivity.clone())).unwrap();
+    assert!(
+        before.min.y > track.max.y,
+        "the connectivity button starts below the viewport: {before:?} vs {track:?}"
+    );
+
+    // Clicking the track below the thumb pages the hidden controls into view.
+    let track_x = (track.min.x + track.max.x) / 2;
+    for _ in 0..4 {
+        let _ = view.handle_click(track_x, track.max.y - 2);
+    }
+    let after = view.hit_rect(&HitTarget::Control(connectivity.clone())).unwrap();
+    assert!(
+        after.min.y < track.max.y && after.max.y > track.min.y,
+        "the connectivity button scrolls into view: {after:?} vs {track:?}"
+    );
+
+    // Dragging the thumb back to the top restores the top of the page.
+    let thumb_now = view.hit_rect(&HitTarget::ScrollbarThumb).unwrap();
+    let start = r9_gpui::Point::new(
+        r9_gpui::px(((thumb_now.min.x + thumb_now.max.x) / 2) as f32),
+        r9_gpui::px(((thumb_now.min.y + thumb_now.max.y) / 2) as f32),
+    );
+    let down = MouseDownEvent {
+        button: MouseButton::Left,
+        position: start,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: true,
+    };
+    let _ = view.handle_mouse_down(&down);
+    let top = r9_gpui::Point::new(r9_gpui::px(track_x as f32), r9_gpui::px(track.min.y as f32));
+    let mv = MouseMoveEvent {
+        position: top,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    };
+    assert_eq!(view.handle_mouse_move(&mv), GuiAction::Changed);
+    let up = MouseUpEvent {
+        button: MouseButton::Left,
+        position: top,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    let _ = view.handle_mouse_up(&up);
+    let restored = view.hit_rect(&HitTarget::Control(connectivity)).unwrap();
+    assert!(restored.min.y > track.max.y, "dragging to the top restores scroll: {restored:?}");
+
+    // Alt+Down scrolls the page without changing wizard steps.
+    let alt_down = KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers { alt: true, ..Modifiers::default() },
+            key: "down".to_owned(),
+            key_char: None,
+        },
+        text: None,
+        is_held: false,
+    };
+    assert_eq!(view.handle_key(&alt_down), GuiAction::Changed);
+    assert_eq!(view.page(), Page::UserNetwork);
 }

@@ -30,6 +30,7 @@ fn inventory() -> HardwareInventory {
             name: "ether0".to_owned(),
             mac: "52:54:00:12:34:56".to_owned(),
             link_up: true,
+            wireless: false,
         }],
     }
 }
@@ -516,6 +517,7 @@ fn network_state_tracks_wired_wireless_precedence_and_keeps_secrets_out_of_nix()
         name: "wlan0".to_owned(),
         mac: "52:54:00:aa:bb:cc".to_owned(),
         link_up: true,
+        wireless: true,
     });
     let mut core = WizardCore::new(
         hw,

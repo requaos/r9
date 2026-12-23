@@ -228,20 +228,51 @@ impl TextPainter {
         scale: i32,
         pad_x: i32,
     ) -> i32 {
+        self.draw_in_rect_clipped(scene, rect, rect, text, color, scale, pad_x)
+    }
+
+    /// Draw text laid out in `rect` but painted only inside `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_in_rect_clipped(
+        &self,
+        scene: &mut Scene,
+        rect: Rectangle,
+        clip: Rectangle,
+        text: &str,
+        color: Color,
+        scale: i32,
+        pad_x: i32,
+    ) -> i32 {
         let scale = scale.max(1);
         if rect.is_empty() {
             return rect.min.x;
         }
+        let Some(clip) = rect.intersect(clip) else { return rect.min.x };
         let text = Self::truncate_to_width(text, rect.dx() - pad_x * 2, scale);
         let line_h = Self::line_height(scale);
         let y = rect.min.y + ((rect.dy() - line_h) / 2).max(0);
-        self.draw_text(scene, rect, rect.min.x + pad_x, y, &text, color, scale)
+        self.draw_text(scene, clip, rect.min.x + pad_x, y, &text, color, scale)
     }
 
     pub fn draw_wrapped(
         &self,
         scene: &mut Scene,
         rect: Rectangle,
+        text: &str,
+        color: Color,
+        scale: i32,
+        pad_x: i32,
+    ) {
+        self.draw_wrapped_clipped(scene, rect, rect, text, color, scale, pad_x)
+    }
+
+    /// Wrap text in `rect` but paint only inside `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_wrapped_clipped(
+        &self,
+        scene: &mut Scene,
+        rect: Rectangle,
+        clip: Rectangle,
         text: &str,
         color: Color,
         scale: i32,
@@ -256,7 +287,9 @@ impl TextPainter {
                 break;
             }
             let row = Rectangle::from_coords(rect.min.x, y, rect.max.x, y + line_h);
-            self.draw_text(scene, row, rect.min.x + pad_x, y, &line, color, scale);
+            if let Some(visible) = row.intersect(clip) {
+                self.draw_text(scene, visible, rect.min.x + pad_x, y, &line, color, scale);
+            }
             y += line_h;
         }
     }

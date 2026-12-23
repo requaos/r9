@@ -37,6 +37,7 @@ fn inventory() -> HardwareInventory {
             name: "ether0".to_owned(),
             mac: "52:54:00:12:34:56".to_owned(),
             link_up: true,
+            wireless: false,
         }],
     }
 }
@@ -600,6 +601,7 @@ fn network_integration_hook_scans_wifi_checks_connectivity_and_seals_secrets() {
         name: "wlan0".to_owned(),
         mac: "52:54:00:aa:bb:cc".to_owned(),
         link_up: true,
+        wireless: true,
     });
     let mut core = WizardCore::new(hw, temp_stage("nethook"));
     core.set_first_user_password("pw-user-secret", "pw-user-secret").unwrap();
@@ -659,4 +661,19 @@ fn package_source_choice_is_modeled_and_local_is_default() {
     core.set_package_source_local();
     assert!(matches!(core.package_source.source, PackageSource::LocalCatalog));
     assert!(core.package_source.pubkey_hex.is_none());
+}
+
+#[test]
+fn probed_ether1_with_wireless_media_is_a_wireless_nic() {
+    let mut hw = inventory();
+    hw.nics.push(ProbedNic {
+        name: "ether1".to_owned(),
+        mac: "52:54:00:aa:bb:cc".to_owned(),
+        link_up: true,
+        wireless: true,
+    });
+    let core = WizardCore::new(hw, temp_stage("ether1-wifi"));
+    let nic = core.enumerate_nics().iter().find(|nic| nic.name == "ether1").unwrap();
+    assert_eq!(nic.kind, LinkKind::Wireless);
+    assert!(nic.wifi.is_some());
 }

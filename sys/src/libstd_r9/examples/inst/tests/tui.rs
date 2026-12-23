@@ -134,11 +134,13 @@ fn inventory() -> HardwareInventory {
                 name: "ether0".to_owned(),
                 mac: "52:54:00:12:34:56".to_owned(),
                 link_up: true,
+                wireless: false,
             },
             ProbedNic {
                 name: "wlan0".to_owned(),
                 mac: "52:54:00:aa:bb:cc".to_owned(),
                 link_up: true,
+                wireless: true,
             },
         ],
         ..HardwareInventory::default()
