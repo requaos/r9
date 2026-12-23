@@ -194,6 +194,7 @@ let
     "domctl"
     "enroll"
     "enrollsrv"
+    "meshsetup"
     "roadssrv"
     "crlsync"
     "upas"

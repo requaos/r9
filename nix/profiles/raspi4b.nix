@@ -144,6 +144,7 @@
       "init"
       "ipconfig"
       "ls"
+      "meshsetup"
       "mount"
       "netmgr"
       "nettools"
