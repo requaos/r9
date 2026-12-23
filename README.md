@@ -32,6 +32,8 @@ nix run .#boot-r9-smoke
 
 The smoke test boots an ARM64 `virt` guest, runs commands in `rc`, creates and reaps 640 processes, then checks that `init` restarts the shell. Look for `smoke-r9: ALL STAGES PASS`. The default serial log is `target/gates/smoke-r9/smoke-r9.log`. To force software emulation, run `R9_ACCEL=tcg nix run .#boot-r9-smoke`.
 
+Raspberry Pi 4B first-boot provisioning, factory-reset warnings, networking/remote packages and guided `meshsetup`/`r9term` enrollment are documented in the [first-boot installer guide](docs/installer/README.md).
+
 For the declarative desktop on either architecture (`aarch64` or `x86_64-linux`), run:
 
 ```sh
