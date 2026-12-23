@@ -1,5 +1,3 @@
-#![allow(unexpected_cfgs)]
-
 #[cfg(any(test, feature = "drv-rk3588-soc"))]
 pub mod rk3588_soc;
 #[cfg(any(test, feature = "drv-rk3588-aux"))]
