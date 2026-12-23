@@ -1383,3 +1383,56 @@ zeroizes the session. P1 host gates (eleven pins in
 `port/tests/aead_p1_reliability.rs`) are green on `aead/integration` with the
 default and scalar crypto backends; owner `port/src` diff approval/main landing
 is pending and q35 boot-to-rio venue evidence remains outstanding.
+
+## 9P2000.aead resilience Wave 1 — P3 RAS callbacks and binary producers (2026-12-23)
+
+P3 (Phase 24) lands on `aead/integration` behind the negotiated
+`FEAT_RAS_CALLBACKS` feature bit. `IMPLEMENTED_FEATURES` and default policies
+remain zero, so legacy sessions exchange no RAS opcodes or TLVs; an explicit
+mount/server policy selects the session-wide all-kind subscription. The
+structured header check enforces the server callback tag range
+`0x8000..=0xFFFE` and an all-zero `FidHandle`; emission and dispatch are gated
+on the negotiated feature.
+
+`Tfault_event` (140) and `Rfault_ack` (141) travel on Control with exact
+60-byte event and 9-byte acknowledgement bodies and no extension TLVs; the
+sealed frames are 136 and 85 bytes respectively. `port/src/ras.rs` decodes and
+validates kind 1–5, severity 0–3, reserved byte 0, `pid == u32::MAX =>
+proc_gen == 0`, and source-node identity against the bound authenticated peer.
+Event dedup is per `(Rversion subscription epoch, source_node_id, event_seq)`
+with a per-source high-water mark and bounded recent set: a duplicate is
+acknowledged `Accepted` without re-enqueueing, an older unseen sequence is
+`Stale`, and invalid/malformed input is `Invalid`. The client ring is bounded
+(default 64) and applies the oldest-info/warning discard policy with a
+persistent overflow counter; duplicate events do not consume capacity.
+`port/src/devmnt.rs` services pushed callbacks from the asynchronous idle pump
+(`poll_idle_callbacks` via `poll_sessions`) and writes `Rfault_ack` on Control.
+Server callbacks are sealed and written under the `OrderedControlQueue` shared
+with lease revocations, with per-session callback tags and pending-kind
+correlation; RAS acknowledgements match only `RasEvent` tags and never touch
+lease-broker state, while duplicate/unknown RAS acknowledgements are ignored
+without error.
+
+`EXT_OBINARY` is latched per open through `devmnt` and `exportfs` (`OpenFormat`
+on `Topen`/`Tcreate`, cleared on clunk/remove/retire; later reads use the latched
+format), with `namec` passing the open-mode latch (`O_BINARY`) to the devices.
+`port/src/devras.rs` provides `#r` (`/dev/ras`) `events` and `overflow`: ASCII
+is the default, binary `events` returns fixed 60-byte records and rejects
+unaligned offsets or partial (non-multiple-of-60) reads, and binary `overflow`
+returns one persistent 8-byte little-endian count and rejects unaligned or
+short reads. `port/src/devproc.rs` adds the versioned fixed 256-byte
+`R9PSTAT1` v1 binary `/proc/<pid>/status` record with bounds-checked field
+lengths, 256-byte-aligned whole-record reads, and an unchanged ASCII default.
+`r9-9p` carries the matching opcode/RAS codecs, per-open format state, and
+versioned binary status codec. The P3 producer layer wires
+`publish_local_event` hooks for mesh link-degradation transitions, union layer
+degradation, GPU fault-counter thresholds, task-migration lifecycle hooks
+(callable hooks tested directly; no live migration-engine call site yet), and
+the RK3588 thermal alarm monitor fed by `PwmFan::update`, using deterministic
+placeholder node ids where no authenticated local identity is bound. These are
+host-tested hooks rather than a claim of live hardware validation; kind-5
+writeback-error production remains later work. P3 host gates (six pins in
+`port/tests/aead_ras.rs`, plus source pins in `port/tests/aead_ras_sources.rs`)
+are green on `aead/integration` with the default and scalar backends; owner
+`port/src` diff approval/main landing is pending and q35 venue evidence remains
+outstanding.
