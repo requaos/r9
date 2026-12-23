@@ -39,16 +39,18 @@ use crate::chan::transport::{
     Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::chan::tlv::QidVolatility;
-use crate::chan::{self, tlv, wire, PAGE_LEN};
+use crate::chan::wire::MeshRouteHeader;
+use crate::chan::{self, tlv, wire, MESH_ROUTE_HDR_LEN, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
 use crate::devmnt::{
     Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, SealedHandles,
     SealedReadDone, SealedTransport, StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
-use crate::features::{FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy};
+use crate::features::{FEAT_MULTIPATH, FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy};
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
+use crate::mesh_route::{AffinityKey, Endpoint, RouteInfo, RouteTable};
 use crate::pager_bridge::BulkPagePager;
 use crate::smp::LockRank;
 use crate::Result;
@@ -274,6 +276,51 @@ fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u
         got += n;
     }
     Ok(())
+}
+
+fn inner_header(inner: &[u8]) -> Option<wire::Header> {
+    let bytes: &[u8; chan::HEADER_LEN] = inner.get(..chan::HEADER_LEN)?.try_into().ok()?;
+    Some(wire::Header::decode(bytes))
+}
+
+const MAX_ROUTED_DATAGRAM_LEN: usize = 1024 * 1024;
+
+/// A read-only MntIo view over one already-read routed inner datagram.
+struct RewindIo<'a> {
+    prefix: VecDeque<u8>,
+    inner: &'a mut dyn MntIo,
+}
+
+impl MntIo for RewindIo<'_> {
+    fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+        Err("aeadloop: routed rewind write")
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
+        if !self.prefix.is_empty() {
+            let n = self.prefix.len().min(buf.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = self.prefix.pop_front().unwrap_or(0);
+            }
+            return Ok(n as u64);
+        }
+        self.inner.read_some(buf)
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+        if !self.prefix.is_empty() {
+            return self.read_some(buf);
+        }
+        self.inner.read_deadline(buf, timeout_ms)
+    }
+
+    fn source_endpoint(&self) -> Option<Endpoint> {
+        self.inner.source_endpoint()
+    }
+
+    fn close_chan(&mut self) {
+        self.inner.close_chan();
+    }
 }
 
 fn readv_exact(io: &mut dyn MntIo, mut bufs: &mut [&mut [u8]], timeout_ms: u64) -> Result<()> {
@@ -1072,6 +1119,7 @@ pub(crate) struct ClientSealed {
     pending_fid: Lock<Vec<(u16, u32)>>,
     tokens: Lock<Vec<(u32, [u8; 32])>>,
     sealed_reads: Lock<Vec<PendingPage>>,
+    routes: Lock<Option<RouteTable>>,
     me: Lock<Weak<ClientSealed>>,
 }
 
@@ -1100,8 +1148,61 @@ impl ClientSealed {
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
             tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
             sealed_reads: Lock::new("aeadloop-client-sealed-reads", Vec::new()),
+            routes: Lock::new("aeadloop-client-routes", None),
             me: Lock::new("aeadloop-client-me", Weak::new()),
         }
+    }
+
+    fn enable_multipath_routes(
+        &self,
+        local_node: [u8; 16],
+        peer_node: [u8; 16],
+        endpoints: &[Endpoint],
+    ) -> bool {
+        let table = RouteTable::new(local_node, peer_node, endpoints);
+        let active = table.route_count() > 0;
+        let node = LockNode::new();
+        let mut routes = self.routes.lock(&node);
+        if active {
+            *routes = Some(table);
+        }
+        active
+    }
+
+    fn routes_enabled(&self) -> bool {
+        let node = LockNode::new();
+        self.routes.lock(&node).is_some()
+    }
+
+    fn note_inbound(&self, src: Endpoint, now: u64) {
+        let retained = {
+            let node = LockNode::new();
+            self.session.lock(&node).retained_seqs()
+        };
+        let node = LockNode::new();
+        let mut routes = self.routes.lock(&node);
+        if let Some(table) = routes.as_mut() {
+            let _ = table.admit_authenticated(src, now);
+            table.reconcile_retired(&retained, now);
+        }
+    }
+
+    fn route_infos(&self) -> Vec<RouteInfo> {
+        let node = LockNode::new();
+        self.routes
+            .lock(&node)
+            .as_ref()
+            .map(RouteTable::routes)
+            .unwrap_or_default()
+    }
+
+    fn route_epoch(&self) -> u16 {
+        let node = LockNode::new();
+        self.routes
+            .lock(&node)
+            .as_ref()
+            .map(RouteTable::route_epoch)
+            .unwrap_or(0)
     }
 
     fn page_aligned(&self, fid: u32) -> bool {
@@ -1598,9 +1699,55 @@ impl SealedTransport for ClientSealed {
             if session.features() & FEAT_SACK_NACK == 0 {
                 return 0;
             }
-            match session.poll_timers(now) {
-                Ok(packets) => packets,
-                Err(_) => return 0,
+            let route_node = LockNode::new();
+            let mut routes = self.routes.lock(&route_node);
+            if let Some(table) = routes.as_mut() {
+                let multipath = session.features() & FEAT_MULTIPATH != 0;
+                let timers = match session.poll_timers_detailed(now) {
+                    Ok(timers) => timers,
+                    Err(_) => return 0,
+                };
+                let retained = session.retained_seqs();
+                let path_epoch = session.generation() as u16;
+                let mut routed = Vec::with_capacity(timers.len());
+                for timer in timers {
+                    let inner = timer.packet;
+                    match timer.kind {
+                        crate::chan::transport::TimerPacketKind::StandaloneAck => {
+                            let Some(primary) = table.primary_route() else { return 0 };
+                            if let Some(datagram) =
+                                table.wrap(primary, MeshLane::Metadata, path_epoch, &inner)
+                            {
+                                routed.push(datagram);
+                            }
+                        }
+                        crate::chan::transport::TimerPacketKind::TimeoutRetransmit
+                        | crate::chan::transport::TimerPacketKind::NackRetransmit => {
+                            let Some(header) = inner_header(&inner) else { return 0 };
+                            let timeout = timer.kind
+                                == crate::chan::transport::TimerPacketKind::TimeoutRetransmit;
+                            let route_id = if multipath {
+                                table
+                                    .retransmit_route(header.seq, timeout, &retained, now)
+                                    .or_else(|| table.primary_route())
+                            } else {
+                                table.primary_route()
+                            };
+                            let Some(route_id) = route_id else { return 0 };
+                            if let Some(datagram) =
+                                table.wrap(route_id, MeshLane::BulkPage, path_epoch, &inner)
+                            {
+                                routed.push(datagram);
+                            }
+                        }
+                    }
+                }
+                routed
+            } else {
+                match session.poll_timers(now) {
+                    Ok(packets) => packets,
+                    Err(_) => return 0,
+                }
             }
         };
         if packets.is_empty() {
@@ -1620,6 +1767,27 @@ impl SealedTransport for ClientSealed {
             }
         }
         written
+    }
+
+    fn enable_multipath_routes(
+        &self,
+        local_node: [u8; 16],
+        peer_node: [u8; 16],
+        endpoints: &[Endpoint],
+    ) -> bool {
+        ClientSealed::enable_multipath_routes(self, local_node, peer_node, endpoints)
+    }
+
+    fn multipath_enabled(&self) -> bool {
+        self.routes_enabled()
+    }
+
+    fn route_infos(&self) -> Vec<RouteInfo> {
+        ClientSealed::route_infos(self)
+    }
+
+    fn route_epoch(&self) -> u16 {
+        ClientSealed::route_epoch(self)
     }
 }
 
@@ -1841,9 +2009,41 @@ impl MntIo for SealedWriteIo {
                 }
             }
             let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
-            session
-                .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
-                .map_err(|_| "aeadloop: client seal failed")?
+            let routes_enabled = self.sealed.routes_enabled();
+            if routes_enabled {
+                let multipath = lane == MeshLane::BulkPage
+                    && session.features() & FEAT_MULTIPATH != 0;
+                let route_node = LockNode::new();
+                let mut routes = self.sealed.routes.lock(&route_node);
+                let table = routes.as_mut().ok_or("aeadloop: multipath disabled")?;
+                if multipath {
+                    let key = AffinityKey::for_frame(typ, tag, &wire_body);
+                    let retained = session.retained_seqs();
+                    let route_id = table
+                        .prepare_send(key, &retained, NOW)
+                        .map_err(|_| "aeadloop: stream has an unacknowledged frame")?;
+                    let inner = session
+                        .try_seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+                        .map_err(|_| "aeadloop: client seal failed")?;
+                    let header = inner_header(&inner).ok_or("aeadloop: short sealed frame")?;
+                    table.record_sealed(key, header.seq, route_id, NOW);
+                    table
+                        .wrap(route_id, lane, session.generation() as u16, &inner)
+                        .ok_or("aeadloop: route wrap failed")?
+                } else {
+                    let route_id = table.primary_route().ok_or("aeadloop: no primary route")?;
+                    let inner = session
+                        .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+                        .map_err(|_| "aeadloop: client seal failed")?;
+                    table
+                        .wrap(route_id, lane, session.generation() as u16, &inner)
+                        .ok_or("aeadloop: route wrap failed")?
+                }
+            } else {
+                session
+                    .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
+                    .map_err(|_| "aeadloop: client seal failed")?
+            }
         };
         if typ == wire::TATTACH {
             if let Some(fid) = fid {
@@ -1907,6 +2107,41 @@ impl SealedReadIo {
     fn pull_one_deadline(&mut self, timeout_ms: u64) -> Result<()> {
         let node = LockNode::new();
         let mut inner = self.inner.lock(&node);
+        if self.sealed.routes_enabled() {
+            let src = inner
+                .source_endpoint()
+                .ok_or("aeadloop: routed reply missing source endpoint")?;
+            let mut outer = [0u8; MESH_ROUTE_HDR_LEN];
+            read_exact_deadline(&mut **inner, &mut outer, timeout_ms)?;
+            let header = MeshRouteHeader::from_bytes(&outer)
+                .map_err(|_| "aeadloop: malformed route header")?;
+            let payload_len = u32::from_le_bytes(header.payload_len_le) as usize;
+            if payload_len > MAX_ROUTED_DATAGRAM_LEN {
+                return Err("aeadloop: routed datagram too large");
+            }
+            let mut inner_bytes = alloc::vec![0u8; payload_len];
+            read_exact_deadline(&mut **inner, &mut inner_bytes, timeout_ms)?;
+            let mut full = outer.to_vec();
+            full.extend_from_slice(&inner_bytes);
+            {
+                let route_node = LockNode::new();
+                let routes = self.sealed.routes.lock(&route_node);
+                let table = routes.as_ref().ok_or("aeadloop: multipath disabled")?;
+                let _ = table
+                    .validate_header(&full)
+                    .map_err(|_| "aeadloop: invalid route header")?;
+            }
+            let mut rewound = RewindIo {
+                prefix: VecDeque::from(inner_bytes),
+                inner: &mut **inner,
+            };
+            let rx = ReplySession::Reader(&self.sealed.session);
+            if let Reply::Plain(frame) = self.sealed.read_reply(&mut rewound, rx, timeout_ms)? {
+                self.sealed.note_inbound(src, NOW);
+                self.sealed.plain.lock(&LockNode::new()).extend(frame);
+            }
+            return Ok(());
+        }
         let rx = ReplySession::Reader(&self.sealed.session);
         if let Reply::Plain(frame) = self.sealed.read_reply(&mut **inner, rx, timeout_ms)? {
             self.sealed.plain.lock(&LockNode::new()).extend(frame);

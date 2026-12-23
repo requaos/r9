@@ -31,8 +31,16 @@ use port::chan::tlv::{self, Exts};
 use port::chan::wire;
 use port::chan::{HEADER_LEN, HEADER_MAC_LEN, PAYLOAD_MAC_LEN, VERSION_AEAD};
 use port::dat::Qid;
-use port::devmnt::{Dialect, Mnt, MntIo, Negotiated};
-use port::fid::{FidEntry, FidHandle, FidTable, StatefulHandle};
+use port::devmnt::{
+    ClientBootstrapDriver, Dialect, FactotumRpcChan, Mnt, MntAuthError, MntIo, Negotiated,
+};
+use port::exportfs::{
+    DialectDecision, ExportSession, ExportVfs, ServerBootstrapDriver,
+};
+use port::features::{
+    FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH, FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy,
+};
+use port::fid::{FidEntry, FidHandle, FidTable, StatefulHandle, VolatilityClass};
 
 /// The client's opaque exchange bytes for the default handshake.
 pub const CLIENT_EXCHANGE: &[u8] = b"client exchange bytes";
@@ -1629,4 +1637,254 @@ fn connect_aead_over(
 
     let session = handshake.finish(secret);
     (E2eClient::new(session, Rc::clone(&link)), server, link)
+}
+
+
+// ---------------------------------------------------------------------------
+// P2 multipath concurrent client-process / exportfs fixtures
+// ---------------------------------------------------------------------------
+
+/// The feature mask P2 multipath fixtures negotiate.
+pub const P2_MULTIPATH_FEATURES: FeatureMask =
+    FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK | FEAT_MULTIPATH;
+
+/// A datagram transport config with all P2 multipath features enabled.
+pub fn multipath_config(msize: u32) -> TransportConfig {
+    let mut config = TransportConfig::datagram(msize);
+    config.features = P2_MULTIPATH_FEATURES;
+    config
+}
+
+/// A deterministic factotum seam shared by the P2 exportfs fixtures.
+pub struct P2Factotum {
+    secret: Key,
+    exchange: Vec<u8>,
+}
+
+impl P2Factotum {
+    /// Build a factotum answering the fixed exchange bytes with `secret`.
+    pub fn new(secret: Key) -> P2Factotum {
+        P2Factotum { secret, exchange: SERVER_EXCHANGE.to_vec() }
+    }
+}
+
+impl FactotumRpcChan for P2Factotum {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(self.exchange.clone())
+    }
+
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        Ok(self.secret.clone())
+    }
+}
+
+/// A recording in-memory exportfs tree used by the concurrent fixtures.
+pub struct MemoryVfs {
+    root: Qid,
+    files: Vec<(Vec<u8>, Qid)>,
+    contents: std::collections::BTreeMap<u64, Vec<u8>>,
+    writes: Vec<(u64, u64, usize)>,
+    next_path: u64,
+}
+
+impl MemoryVfs {
+    /// An empty root directory.
+    pub fn new() -> MemoryVfs {
+        MemoryVfs {
+            root: Qid { path: 1, vers: 0, typ: 0x80 },
+            files: Vec::new(),
+            contents: std::collections::BTreeMap::new(),
+            writes: Vec::new(),
+            next_path: 2,
+        }
+    }
+
+    /// Add an empty file and return its qid path.
+    pub fn add_file(&mut self, name: &[u8]) -> u64 {
+        let path = self.next_path;
+        self.next_path += 1;
+        self.files.push((name.to_vec(), Qid { path, vers: 0, typ: 0 }));
+        self.contents.insert(path, Vec::new());
+        path
+    }
+
+    /// File bytes for `path`.
+    pub fn bytes(&self, path: u64) -> &[u8] {
+        self.contents.get(&path).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Recorded write calls `(qid_path, offset, length)`.
+    pub fn writes(&self) -> &[(u64, u64, usize)] {
+        &self.writes
+    }
+}
+
+impl Default for MemoryVfs {
+    fn default() -> Self {
+        MemoryVfs::new()
+    }
+}
+
+impl ExportVfs for MemoryVfs {
+    fn root_qid(&self) -> Qid {
+        self.root
+    }
+
+    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
+        if from.path != self.root.path {
+            return Err("no such file");
+        }
+        self.files
+            .iter()
+            .find(|(candidate, _)| candidate.as_slice() == name)
+            .map(|(_, qid)| *qid)
+            .ok_or("no such file")
+    }
+
+    fn read(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        count: u32,
+    ) -> core::result::Result<Vec<u8>, &'static str> {
+        let bytes = self.contents.get(&qid.path).ok_or("no such file")?;
+        let start = (offset as usize).min(bytes.len());
+        let end = (start + count as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    fn write(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        data: &[u8],
+    ) -> core::result::Result<u32, &'static str> {
+        let bytes = self.contents.get_mut(&qid.path).ok_or("no such file")?;
+        let start = offset as usize;
+        let end = start + data.len();
+        if end > bytes.len() {
+            bytes.resize(end, 0);
+        }
+        bytes[start..end].copy_from_slice(data);
+        self.writes.push((qid.path, offset, data.len()));
+        Ok(data.len() as u32)
+    }
+
+    fn clunk(&mut self, _qid: &Qid) {}
+
+    fn volatility(&self, _qid: &Qid) -> VolatilityClass {
+        VolatilityClass::Immutable
+    }
+}
+
+fn p2_plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+    plain_frame(typ, tag, body)
+}
+
+/// One independently negotiated sealed client/exportfs pair with P2 features
+/// (a fixture for concurrent exportfs traffic).
+pub struct P2ExportfsConnection {
+    /// Client session (features already installed).
+    pub client: Session,
+    /// Server exportfs session.
+    pub server: ExportSession,
+    /// Server factotum seam.
+    pub factotum: P2Factotum,
+    /// Recording server VFS.
+    pub vfs: MemoryVfs,
+}
+
+/// Negotiate a real sealed P2 client/exportfs connection pair over the
+/// canonical host handshake (no TCP, no new prefetch subsystem).
+pub fn connect_exportfs_p2(config: TransportConfig) -> P2ExportfsConnection {
+    let mut server = ServerBootstrapDriver::with_feature_policy(
+        1,
+        config,
+        ServerFeaturePolicy { supported: P2_MULTIPATH_FEATURES },
+    );
+    let mut factotum = P2Factotum::new(Key::from_bytes([0x55; 32]));
+    let mut client = ClientBootstrapDriver::new(Role::Client, config);
+    let tversion = p2_plain_frame(
+        wire::TVERSION,
+        0,
+        &body_of(&Msg::Tversion {
+            msize: config.msize,
+            version: VERSION_AEAD.to_vec(),
+            feature_mask: Some(P2_MULTIPATH_FEATURES),
+        }),
+    );
+    client.absorb(&tversion);
+    let (rversion, _, decision) =
+        server.on_plain_frame(&tversion, &mut factotum).expect("Tversion");
+    assert!(matches!(decision, Some(DialectDecision::NativeAead { .. })));
+    client.absorb(&rversion);
+    let tauth = plain_frame(
+        wire::TAUTH,
+        1,
+        &body_of(&Msg::Tauth { afid: AFID, uname: b"glenda".to_vec(), aname: Vec::new() }),
+    );
+    client.absorb(&tauth);
+    let (rauth, _, _) = server.on_plain_frame(&tauth, &mut factotum).expect("Rauth");
+    client.absorb(&rauth);
+    let twrite = plain_frame(
+        wire::TWRITE,
+        2,
+        &body_of(&Msg::Twrite {
+            fid: AFID,
+            offset: 0,
+            data: CLIENT_EXCHANGE.to_vec(),
+        }),
+    );
+    client.absorb(&twrite);
+    let (rwrite, _, _) = server.on_plain_frame(&twrite, &mut factotum).expect("Rwrite");
+    client.absorb(&rwrite);
+    let tread = plain_frame(
+        wire::TREAD,
+        3,
+        &body_of(&Msg::Tread { fid: AFID, offset: 0, count: 65536 }),
+    );
+    client.absorb(&tread);
+    let (rread, session, _) = server.on_plain_frame(&tread, &mut factotum).expect("Rread");
+    client.absorb(&rread);
+    let server_session = *session.expect("final Tread finishes the server session");
+    let mut client_session = client.finish(Key::from_bytes([0x55; 32]));
+    client_session.set_features(P2_MULTIPATH_FEATURES);
+    P2ExportfsConnection {
+        client: client_session,
+        server: server_session,
+        factotum,
+        vfs: MemoryVfs::new(),
+    }
+}
+
+/// N independent sealed connections for concurrent exportfs fixtures.
+pub struct P2ConcurrentExportfs {
+    /// One connection per independent client process.
+    pub connections: Vec<P2ExportfsConnection>,
+}
+
+impl P2ConcurrentExportfs {
+    /// Build `count` independent client/exportfs connection pairs.
+    pub fn new(count: usize, config: TransportConfig) -> P2ConcurrentExportfs {
+        P2ConcurrentExportfs {
+            connections: (0..count).map(|_| connect_exportfs_p2(config)).collect(),
+        }
+    }
+}
+
+/// Run `job` in `count` concurrent client-process threads (each thread owns
+/// its own independent session/fixture state; no shared prefetch).
+pub fn run_concurrent_client_processes<T: Send>(
+    count: usize,
+    job: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..count)
+            .map(|index| {
+                let job = &job;
+                scope.spawn(move || job(index))
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().expect("client worker")).collect()
+    })
 }

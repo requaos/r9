@@ -39,15 +39,19 @@ use crate::chan::transport::{
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
 use crate::features::{
-    FeatureMask, ServerFeaturePolicy, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
+    FeatureMask, ServerFeaturePolicy, FEAT_MULTIPATH, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
 };
 use crate::ras::{OpenFormat, RasEvent};
 use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
 use crate::mcslock::{Lock, LockNode};
-use crate::chan::wire::{self, Unverified};
+use crate::chan::wire::{self, Header, Unverified};
+use crate::chan::{HEADER_LEN, MESH_ROUTE_HDR_LEN};
 use crate::dat::Qid;
 use crate::fid::{StatefulHandle, VolatilityClass};
 use crate::migration_wire::{R9_TRECLAIM_MAGIC, RECLAIM_FLAG_LIVE_SWAP};
+use crate::mesh_route::{
+    AffinityKey, Endpoint, RouteId, RouteInfo, RouteTable, RoutedDatagram,
+};
 use crate::reclaim_batch::{
     FidSnapshot, LeaseMode as ReclaimLeaseMode, ReclaimCallerCtx, ReclaimStore,
     process_live_swap_batch,
@@ -709,6 +713,8 @@ impl ServerBootstrapDriver {
                         pending_callbacks: PendingCallbacks::new(64),
                         peer_node: peer,
                         cap_token: cap,
+                        multipath: None,
+                        bulk_routes: BTreeMap::new(),
                     })
                 });
                 if self.require_certified {
@@ -751,6 +757,8 @@ pub struct ExportSession {
     pending_callbacks: PendingCallbacks,
     peer_node: Option<[u8; 16]>,
     cap_token: [u8; 32],
+    multipath: Option<RouteTable>,
+    bulk_routes: BTreeMap<u64, RouteId>,
 }
 
 impl ExportSession {
@@ -831,6 +839,122 @@ impl ExportSession {
     /// The sealed transport session (the re-key seam and the host pins).
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// Enable BulkPage multipath route tracking on this server session with
+    /// a fixed four-route table of authenticated peer endpoints.
+    pub fn enable_multipath_routes(
+        &mut self,
+        local_node: [u8; 16],
+        peer_node: [u8; 16],
+        endpoints: &[Endpoint],
+    ) -> bool {
+        let table = RouteTable::new(local_node, peer_node, endpoints);
+        let active = table.route_count() > 0;
+        if active {
+            self.multipath = Some(table);
+            self.bulk_routes.clear();
+        }
+        active
+    }
+
+    /// Whether a route table is configured for this server session.
+    pub fn multipath_enabled(&self) -> bool {
+        self.multipath.is_some()
+    }
+
+    /// Snapshots of the server session's routes.
+    pub fn route_infos(&self) -> Vec<RouteInfo> {
+        self.multipath.as_ref().map(RouteTable::routes).unwrap_or_default()
+    }
+
+    /// The server session's local route/health/failover epoch.
+    pub fn route_epoch(&self) -> u16 {
+        self.multipath.as_ref().map(RouteTable::route_epoch).unwrap_or(0)
+    }
+
+    fn path_epoch(&self) -> u16 {
+        self.session.generation() as u16
+    }
+
+    fn note_inbound_route(&mut self, src: Endpoint, now: u64) {
+        let retained = self.session.retained_seqs();
+        if let Some(table) = self.multipath.as_mut() {
+            let _ = table.admit_authenticated(src, now);
+            table.reconcile_retired(&retained, now);
+        }
+    }
+
+    /// Route-aware server seal for all outbound replies.  Non-multipath and
+    /// non-BulkPage frames keep the existing session behavior; BulkPage
+    /// frames use stream/RPC affinity and the one-outstanding rule.
+    #[allow(clippy::too_many_arguments)]
+    fn seal_lane_outbound(
+        &mut self,
+        lane: MeshLane,
+        typ: u8,
+        tag: u16,
+        fid_handle: [u8; 8],
+        exts: &Exts<'_>,
+        body: &[u8],
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let multipath = self.multipath.is_some()
+            && self.session.features() & FEAT_MULTIPATH != 0
+            && lane == MeshLane::BulkPage;
+        if !multipath {
+            return self
+                .session
+                .seal_lane(lane, typ, tag, fid_handle, exts, body, now)
+                .map_err(|_| MntAuthError::Protocol);
+        }
+        let key = AffinityKey::for_frame(typ, tag, body);
+        let retained = self.session.retained_seqs();
+        let route_id = {
+            let table = self.multipath.as_mut().ok_or(MntAuthError::Protocol)?;
+            table
+                .prepare_send(key, &retained, now)
+                .map_err(|_| MntAuthError::Protocol)?
+        };
+        let inner = self
+            .session
+            .try_seal_lane(lane, typ, tag, fid_handle, exts, body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        let Some(header) = inner_header(&inner) else {
+            return Err(MntAuthError::Protocol);
+        };
+        if let Some(table) = self.multipath.as_mut() {
+            table.record_sealed(key, header.seq, route_id, now);
+        }
+        self.bulk_routes.insert(header.seq, route_id);
+        Ok(inner)
+    }
+
+    fn route_reply(&mut self, inner: Vec<u8>) -> core::result::Result<RoutedDatagram, MntAuthError> {
+        let header = inner_header(&inner).ok_or(MntAuthError::Protocol)?;
+        let path_epoch = self.path_epoch();
+        let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
+        let primary = table.primary_route().ok_or(MntAuthError::Protocol)?;
+        let bulk = matches!(header.typ, wire::RSTREAM)
+            || (self.bulk_routes.contains_key(&header.seq)
+                && matches!(header.typ, wire::RREAD | wire::RERROR));
+        let (route_id, lane) = if bulk {
+            let rid = self
+                .bulk_routes
+                .remove(&header.seq)
+                .or_else(|| table.sent_route(header.seq))
+                .unwrap_or(primary);
+            (rid, MeshLane::BulkPage)
+        } else if matches!(header.typ, wire::TACK | wire::RACK) {
+            (primary, MeshLane::Metadata)
+        } else {
+            (primary, MeshLane::Control)
+        };
+        let endpoint = table.endpoint_of(route_id).ok_or(MntAuthError::Protocol)?;
+        let datagram = table
+            .wrap(route_id, lane, path_epoch, &inner)
+            .ok_or(MntAuthError::Protocol)?;
+        Ok(RoutedDatagram { route_id, endpoint, datagram })
     }
 
     /// Bind the authenticated peer identity and its capability token.
@@ -1459,9 +1583,7 @@ impl ExportSession {
             ..Exts::default()
         };
         let frame = self
-            .session
-            .seal_lane(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, now)
-            .map_err(|_| MntAuthError::Protocol)?;
+            .seal_lane_outbound(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, now)?;
         Ok(alloc::vec![frame])
     }
 
@@ -1473,9 +1595,7 @@ impl ExportSession {
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let body = msg_body(&Msg::Rerror { ename: ename.as_bytes().to_vec() })?;
         let frame = self
-            .session
-            .seal_lane(MeshLane::BulkPage, wire::RERROR, tag, [0u8; 8], &Exts::default(), &body, now)
-            .map_err(|_| MntAuthError::Protocol)?;
+            .seal_lane_outbound(MeshLane::BulkPage, wire::RERROR, tag, [0u8; 8], &Exts::default(), &body, now)?;
         Ok(alloc::vec![frame])
     }
 
@@ -1820,6 +1940,97 @@ impl ExportSession {
         Ok(replies)
     }
 
+    /// Handle one routed datagram: validate the untrusted outer route shim,
+    /// authenticate the inner packet, admit/rebind the source endpoint only
+    /// after full authentication, dispatch, and wrap replies on the selected
+    /// affinity route with a fresh outer shim.
+    pub fn handle_routed_packet(
+        &mut self,
+        src: Endpoint,
+        datagram: &mut [u8],
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+        factotum: &mut dyn FactotumRpcChan,
+    ) -> core::result::Result<Vec<RoutedDatagram>, MntAuthError> {
+        {
+            let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
+            let _ = table
+                .validate_header(datagram)
+                .map_err(|_| MntAuthError::Protocol)?;
+        }
+        let inner = &mut datagram[MESH_ROUTE_HDR_LEN..];
+        let replies = self.handle_packet_inner_routed(inner, vfs, now, factotum, Some(src))?;
+        let mut out = Vec::with_capacity(replies.len());
+        for reply in replies {
+            out.push(self.route_reply(reply)?);
+        }
+        if self.session.features() & FEAT_SACK_NACK != 0 {
+            let mut extra = self.poll_routed_reliability(now)?;
+            out.append(&mut extra);
+        }
+        Ok(out)
+    }
+
+    /// Drive route-aware reliability timers: BulkPage retransmissions are
+    /// rebound to a healthy alternate route with fresh outer shims, while
+    /// standalone Metadata ACKs stay on the primary route.
+    pub fn poll_routed_reliability(
+        &mut self,
+        now: u64,
+    ) -> core::result::Result<Vec<RoutedDatagram>, MntAuthError> {
+        if self.multipath.is_none() {
+            let _ = self.session.poll_timers(now).map_err(|_| MntAuthError::Protocol)?;
+            return Ok(Vec::new());
+        }
+        let timers = self
+            .session
+            .poll_timers_detailed(now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        let retained = self.session.retained_seqs();
+        let path_epoch = self.path_epoch();
+        let multipath_features = self.session.features() & FEAT_MULTIPATH != 0;
+        let mut out = Vec::new();
+        for timer in timers {
+            let inner = timer.packet;
+            let header = inner_header(&inner).ok_or(MntAuthError::Protocol)?;
+            match timer.kind {
+                crate::chan::transport::TimerPacketKind::StandaloneAck => {
+                    let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
+                    let route_id = table.primary_route().ok_or(MntAuthError::Protocol)?;
+                    let endpoint = table.endpoint_of(route_id).ok_or(MntAuthError::Protocol)?;
+                    let datagram = table
+                        .wrap(route_id, MeshLane::Metadata, path_epoch, &inner)
+                        .ok_or(MntAuthError::Protocol)?;
+                    out.push(RoutedDatagram { route_id, endpoint, datagram });
+                }
+                crate::chan::transport::TimerPacketKind::TimeoutRetransmit
+                | crate::chan::transport::TimerPacketKind::NackRetransmit => {
+                    let timeout = timer.kind
+                        == crate::chan::transport::TimerPacketKind::TimeoutRetransmit;
+                    let route_id = {
+                        let table = self.multipath.as_mut().ok_or(MntAuthError::Protocol)?;
+                        if multipath_features {
+                            match table.retransmit_route(header.seq, timeout, &retained, now) {
+                                Some(route_id) => route_id,
+                                None => table.primary_route().ok_or(MntAuthError::Protocol)?,
+                            }
+                        } else {
+                            table.primary_route().ok_or(MntAuthError::Protocol)?
+                        }
+                    };
+                    self.bulk_routes.remove(&header.seq);
+                    let table = self.multipath.as_ref().ok_or(MntAuthError::Protocol)?;
+                    let endpoint = table.endpoint_of(route_id).ok_or(MntAuthError::Protocol)?;
+                    let datagram = table
+                        .wrap(route_id, MeshLane::BulkPage, path_epoch, &inner)
+                        .ok_or(MntAuthError::Protocol)?;
+                    out.push(RoutedDatagram { route_id, endpoint, datagram });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Drive reliability timers while the connection is otherwise idle.
     pub fn poll_reliability(&mut self, now: u64) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         self.session.poll_timers(now).map_err(|_| MntAuthError::Protocol)
@@ -1831,6 +2042,17 @@ impl ExportSession {
         vfs: &mut dyn ExportVfs,
         now: u64,
         factotum: &mut dyn FactotumRpcChan,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        self.handle_packet_inner_routed(packet, vfs, now, factotum, None)
+    }
+
+    fn handle_packet_inner_routed(
+        &mut self,
+        packet: &mut [u8],
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+        factotum: &mut dyn FactotumRpcChan,
+        routed_src: Option<Endpoint>,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let typ = packet.get(4).copied();
         let lane = match typ {
@@ -1852,6 +2074,9 @@ impl ExportSession {
                     .map_err(|_| MntAuthError::Protocol)?
             }
         };
+        if let Some(src) = routed_src {
+            self.note_inbound_route(src, now);
+        }
         let typ = verified.header().typ;
         let tag = verified.header().tag;
         let handle = verified.header().fid_handle;
@@ -2120,9 +2345,7 @@ impl ExportSession {
         };
         let lane = if bulk_reply { MeshLane::BulkPage } else { MeshLane::Control };
         let frame = self
-            .session
-            .seal_lane(lane, reply_type, tag, reply_handle, &exts, &body, now)
-            .map_err(|_| MntAuthError::Protocol)?;
+            .seal_lane_outbound(lane, reply_type, tag, reply_handle, &exts, &body, now)?;
         Ok(alloc::vec![frame])
     }
 
@@ -2138,6 +2361,11 @@ impl ExportSession {
             .seal(wire::RERROR, tag, handle, &Exts::default(), &body, now)
             .map_err(|_| MntAuthError::Protocol)
     }
+}
+
+fn inner_header(inner: &[u8]) -> Option<Header> {
+    let bytes: &[u8; HEADER_LEN] = inner.get(..HEADER_LEN)?.try_into().ok()?;
+    Some(Header::decode(bytes))
 }
 
 /// The `EXT_QID_VOLATILITY` record an R-message carries, when it names a

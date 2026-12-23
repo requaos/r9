@@ -14,18 +14,11 @@ use port::chan::msg::{self, Msg};
 use port::chan::transport::{RekeyIncoming, Role, Session, TransportConfig};
 use port::chan::tlv::Exts;
 use port::chan::wire::{self, MeshRouteHeader};
-use port::chan::{HEADER_LEN, IngressStage, MESH_ROUTE_HDR_LEN};
-use port::dat::Qid;
-use port::devmnt::{
-    ClientBootstrapDriver, FactotumRpcChan, MntAuthError,
-};
-use port::exportfs::{
-    DialectDecision, ExportSession, ExportVfs, ServerBootstrapDriver,
-};
+use port::chan::{IngressStage, MESH_ROUTE_HDR_LEN};
+use port::exportfs::ExportSession;
 use port::features::{
-    FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH, FEAT_SACK_NACK, FeatureMask, ServerFeaturePolicy,
+    FEAT_DATAGRAM_WINDOW, FEAT_MULTIPATH, FEAT_SACK_NACK, FeatureMask,
 };
-use port::fid::VolatilityClass;
 use port::mesh_route::{
     AffinityKey, Endpoint, MeshPeer, MeshRouteError, RouteHealth, RouteId, RouteSealError,
     RouteTable, MAX_ROUTES, ROUTE_RTT_MAX_SAMPLE_MS,
@@ -87,8 +80,17 @@ fn tstream_data(body: &[u8]) -> &[u8] {
 }
 
 fn page_body(stream_id: u32, page: u64, data: &[u8]) -> Vec<u8> {
+    page_body_with_handle([0u8; 8], stream_id, page, data)
+}
+
+fn page_body_with_handle(
+    fid_handle: [u8; 8],
+    stream_id: u32,
+    page: u64,
+    data: &[u8],
+) -> Vec<u8> {
     encode(&Msg::Tstream {
-        fid_handle: [0u8; 8],
+        fid_handle,
         stream_id,
         flags: msg::STREAM_DATA,
         offset: page * PAGE_LEN as u64,
@@ -112,10 +114,6 @@ fn page_pattern(stream: usize, page: usize) -> Vec<u8> {
     (0..PAGE_LEN)
         .map(|i| ((stream * 37 + page * 11 + i) & 0xff) as u8)
         .collect()
-}
-
-fn header_of(packet: &[u8]) -> wire::Header {
-    wire::Header::decode(packet[..HEADER_LEN].try_into().expect("header bytes"))
 }
 
 fn outer_of(datagram: &[u8]) -> MeshRouteHeader {
@@ -179,11 +177,24 @@ impl Sim {
             .expect("server authenticates the client datagram");
         assert_eq!(accepted_route, Some(route_id), "server route id matches the wire route");
         self.now += 6;
+        let ack_src_route = if self
+            .client
+            .route_info(0)
+            .is_some_and(|route| route.health != RouteHealth::Healthy)
+            && self
+                .client
+                .route_info(1)
+                .is_some_and(|route| route.health == RouteHealth::Healthy)
+        {
+            1
+        } else {
+            0
+        };
         for routed in self.server.poll_routed_timers(self.now).expect("server timers") {
             assert_eq!(routed.route_id, 0, "metadata ACKs stay on the primary route");
             let mut ack = routed.datagram;
             self.client
-                .receive_routed_detailed(self.server_eps[0], &mut ack, self.now)
+                .receive_routed_detailed(self.server_eps[ack_src_route], &mut ack, self.now)
                 .expect("client accepts the standalone ACK");
         }
         self.now += 1;
@@ -209,8 +220,11 @@ fn aead_transport_multipath_vertical_tracer_two_streams() {
     assert_eq!(sim.client.outstanding_for(AffinityKey::Stream(10)), Some(0));
     assert_eq!(sim.client.outstanding_for(AffinityKey::Stream(11)), Some(1));
 
-    // Route 0 is dropped: the stream-10 frame times out and rebinds to route 1
-    // without re-sealing its inner bytes.
+    // The stream-11 route-1 frame completes normally; route 0 is dropped and
+    // stream 10's frame times out and rebinds to route 1 without re-sealing
+    // its inner bytes.
+    let body11 = sim.deliver_and_ack(r1, second);
+    assert_eq!(tstream_stream_id(&body11), 11);
     sim.now += 100;
     let retransmits = sim.client.poll_routed_timers(sim.now).expect("client timers");
     assert_eq!(retransmits.len(), 1);
@@ -221,8 +235,6 @@ fn aead_transport_multipath_vertical_tracer_two_streams() {
 
     let body10 = sim.deliver_and_ack(failover.route_id, failover.datagram.clone());
     assert_eq!(tstream_stream_id(&body10), 10);
-    let body11 = sim.deliver_and_ack(r1, second);
-    assert_eq!(tstream_stream_id(&body11), 11);
 
     // The second page of each stream keeps per-stream ordering and affinity.
     let next10 = sim.seal_stream(10, 3, 1, &page_pattern(0, 1));
@@ -409,7 +421,7 @@ fn aead_transport_route_failover_replays_identical_inner_packet() {
 #[test]
 fn aead_transport_path_epoch_changes_only_on_rekey() {
     let mut config = multipath_config(MSIZE);
-    config.rekey_after_packets = 1000;
+    config.rekey_after_packets = 1;
     let mut sim = Sim::new(config);
     assert_eq!(sim.client.path_epoch(), sim.client.session().generation() as u16);
     assert_eq!(sim.client.path_epoch(), 0);
@@ -444,21 +456,27 @@ fn aead_transport_path_epoch_changes_only_on_rekey() {
     sim.fault_route(0);
     sim.now += 100;
     let retransmits = sim.client.poll_routed_timers(sim.now).expect("timers");
-    if let Some(routed) = retransmits.first() {
-        assert_eq!(outer_of(&routed.datagram).path_epoch_le, 0u16.to_le_bytes());
-    }
+    assert!(!retransmits.is_empty());
+    let routed = &retransmits[0];
+    assert_eq!(outer_of(&routed.datagram).path_epoch_le, 0u16.to_le_bytes());
     assert_eq!(sim.client.path_epoch(), path0);
     assert!(sim.client.route_epoch() > route_epoch0);
+    let route = routed.route_id;
+    let datagram = routed.datagram.clone();
+    let _ = sim.deliver_and_ack(route, datagram);
+    assert_eq!(sim.client.session().retained_len(), 0);
 
     // Drive a real in-band re-key through both sessions; generation changes
     // 0 -> 1 and that alone moves path_epoch / path_epoch_le.
     let ce = &mut TestExchange::new(vec![second_secret()]);
     let se = &mut TestExchange::new(vec![second_secret()]);
-    drive_rekey_exchange(sim.client.session_mut(), sim.server.session_mut(), ce, se, 0);
+    let now = sim.now;
+    drive_rekey_exchange(sim.client.session_mut(), sim.server.session_mut(), ce, se, now);
     assert_eq!(sim.client.session().generation(), 1);
     assert_eq!(sim.server.session().generation(), 1);
     assert_eq!(sim.client.path_epoch(), 1);
     assert_eq!(sim.server.path_epoch(), 1);
+    drive_markers(sim.client.session_mut(), sim.server.session_mut(), ce, se, now + 1);
     let dg = sim
         .client
         .try_seal_lane(
@@ -553,7 +571,8 @@ fn aead_transport_multipath_respects_global_replay_and_byte_windows() {
     let server_eps = [endpoint(2, 1, 5001), endpoint(2, 2, 5002)];
     let mut client =
         MeshPeer::with_routes(client_node, server_node, &server_eps, client_session);
-    let server = MeshPeer::with_routes(server_node, client_node, &client_eps, server_session);
+    let mut server =
+        MeshPeer::with_routes(server_node, client_node, &client_eps, server_session);
     for stream_id in 0..2u32 {
         let body = page_body(stream_id, 0, &page_pattern(stream_id as usize, 0));
         let dg = client
@@ -664,168 +683,144 @@ fn drive_rekey_exchange(
     assert!(done.is_empty());
 }
 
+fn drive_markers(
+    client: &mut Session,
+    server: &mut Session,
+    ce: &mut TestExchange,
+    se: &mut TestExchange,
+    now: u64,
+) {
+    let mut marker = Vec::new();
+    for _ in 0..4 {
+        let packets = client.rekey_step(ce, None, now).expect("client marker step");
+        if !packets.is_empty() {
+            marker = packets;
+            break;
+        }
+    }
+    assert_eq!(marker.len(), 1, "client emits its generation marker");
+    let (tag, msg) = open_control(server, &marker[0], now);
+    let ack = server
+        .rekey_step(se, Some(RekeyIncoming { tag, message: &msg }), now)
+        .expect("server accepts client marker");
+    assert_eq!(ack.len(), 1);
+    let (tag, msg) = open_control(client, &ack[0], now);
+    let more = client
+        .rekey_step(ce, Some(RekeyIncoming { tag, message: &msg }), now)
+        .expect("client accepts marker ack");
+    assert!(more.is_empty());
+    let mut marker = Vec::new();
+    for _ in 0..4 {
+        let packets = server.rekey_step(se, None, now).expect("server marker step");
+        if !packets.is_empty() {
+            marker = packets;
+            break;
+        }
+    }
+    assert_eq!(marker.len(), 1, "server emits its generation marker");
+    let (tag, msg) = open_control(client, &marker[0], now);
+    let ack = client
+        .rekey_step(ce, Some(RekeyIncoming { tag, message: &msg }), now)
+        .expect("client accepts server marker");
+    assert_eq!(ack.len(), 1);
+    let (tag, msg) = open_control(server, &ack[0], now);
+    let more = server
+        .rekey_step(se, Some(RekeyIncoming { tag, message: &msg }), now)
+        .expect("server accepts server marker ack");
+    assert!(more.is_empty());
+}
+
 // ---------------------------------------------------------------------------
-// P2 main integration fixture: real exportfs Session + recording VFS
+// P2 main integration gate + P2.7 concurrent fixtures
 // ---------------------------------------------------------------------------
 
-const SECRET: [u8; 32] = [0x55; 32];
-
-struct MockFactotum;
-
-impl FactotumRpcChan for MockFactotum {
-    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
-        Ok(b"server exchange bytes".to_vec())
-    }
-    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
-        Ok(Key::from_bytes(SECRET))
-    }
+#[test]
+fn aead_p2_route_health_updates_mesh_replica_health_without_reclaim() {
+    let replica = 99u32;
+    assert!(port::mesh::sync_route_health(replica, RouteHealth::Healthy));
+    assert!(port::mesh::healthy_contains(replica));
+    assert!(port::mesh::sync_route_health(replica, RouteHealth::Degraded));
+    assert!(!port::mesh::healthy_contains(replica));
+    assert!(!port::mesh::sync_route_health(replica, RouteHealth::Failed));
+    assert!(!port::mesh::healthy_contains(replica));
+    assert!(port::mesh::sync_route_health(replica, RouteHealth::Healthy));
+    assert!(port::mesh::healthy_contains(replica));
 }
 
-struct RecordingVfs {
-    root: Qid,
-    files: BTreeMap<Vec<u8>, Qid>,
-    contents: BTreeMap<u64, Vec<u8>>,
-    writes: Vec<(u64, u64, usize)>,
-    next_path: u64,
-}
+#[test]
+fn aead_p2_concurrent_client_and_exportfs_fixtures() {
+    use common::aead_link::{
+        connect_exportfs_p2, multipath_config as fixture_config,
+        run_concurrent_client_processes, P2ConcurrentExportfs,
+    };
 
-impl RecordingVfs {
-    fn new() -> Self {
-        RecordingVfs {
-            root: Qid { path: 1, vers: 0, typ: 0x80 },
-            files: BTreeMap::new(),
-            contents: BTreeMap::new(),
-            writes: Vec::new(),
-            next_path: 2,
-        }
+    // Multiple independent exportfs connections can be constructed up front.
+    let pool = P2ConcurrentExportfs::new(2, fixture_config(MSIZE));
+    assert_eq!(pool.connections.len(), 2);
+
+    // Each concurrent client process owns an independent session and drives
+    // real independent Tstream traffic through a real exportfs server.
+    let results = run_concurrent_client_processes(4, |idx| {
+        let mut conn = connect_exportfs_p2(fixture_config(MSIZE));
+        let path = conn.vfs.add_file(format!("c{idx}").as_bytes());
+        let stream_id = idx as u32 + 1;
+        let open = open_body(path.to_le_bytes(), stream_id);
+        let mut open_packet = conn
+            .client
+            .seal_lane(
+                MeshLane::BulkPage,
+                wire::TSTREAM,
+                (idx * 10 + 1) as u16,
+                [0u8; 8],
+                &Exts::default(),
+                &open,
+                0,
+            )
+            .expect("open seals");
+        let _ = conn
+            .server
+            .handle_packet(&mut open_packet, &mut conn.vfs, 0, &mut conn.factotum)
+            .expect("server handles open");
+        let data = page_pattern(idx, 0);
+        let body = page_body_with_handle(path.to_le_bytes(), stream_id, 0, &data);
+        let mut data_packet = conn
+            .client
+            .seal_lane(
+                MeshLane::BulkPage,
+                wire::TSTREAM,
+                (idx * 10 + 2) as u16,
+                [0u8; 8],
+                &Exts::default(),
+                &body,
+                0,
+            )
+            .expect("data seals");
+        let _ = conn
+            .server
+            .handle_packet(&mut data_packet, &mut conn.vfs, 0, &mut conn.factotum)
+            .expect("server handles data");
+        assert_eq!(conn.vfs.bytes(path), data.as_slice());
+        assert_eq!(conn.vfs.writes().len(), 1);
+        (idx, path, conn.vfs.bytes(path).len())
+    });
+    assert_eq!(results.len(), 4);
+    for (idx, path, len) in results {
+        assert_eq!(len, PAGE_LEN);
+        assert!(path >= 2);
+        assert!(idx < 4);
     }
-
-    fn add_file(&mut self, name: &[u8]) -> u64 {
-        let path = self.next_path;
-        self.next_path += 1;
-        self.files.insert(name.to_vec(), Qid { path, vers: 0, typ: 0 });
-        self.contents.insert(path, Vec::new());
-        path
-    }
-
-    fn bytes(&self, path: u64) -> &[u8] {
-        self.contents.get(&path).map(Vec::as_slice).unwrap_or(&[])
-    }
-}
-
-impl ExportVfs for RecordingVfs {
-    fn root_qid(&self) -> Qid {
-        self.root
-    }
-
-    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
-        if from.path != self.root.path {
-            return Err("no such file");
-        }
-        self.files.get(name).copied().ok_or("no such file")
-    }
-
-    fn read(
-        &mut self,
-        qid: &Qid,
-        offset: u64,
-        count: u32,
-    ) -> core::result::Result<Vec<u8>, &'static str> {
-        let bytes = self.contents.get(&qid.path).ok_or("no such file")?;
-        let start = (offset as usize).min(bytes.len());
-        let end = (start + count as usize).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
-    }
-
-    fn write(
-        &mut self,
-        qid: &Qid,
-        offset: u64,
-        data: &[u8],
-    ) -> core::result::Result<u32, &'static str> {
-        let bytes = self.contents.get_mut(&qid.path).ok_or("no such file")?;
-        let start = offset as usize;
-        let end = start + data.len();
-        if end > bytes.len() {
-            bytes.resize(end, 0);
-        }
-        bytes[start..end].copy_from_slice(data);
-        self.writes.push((qid.path, offset, data.len()));
-        Ok(data.len() as u32)
-    }
-
-    fn clunk(&mut self, _qid: &Qid) {}
-    fn volatility(&self, _qid: &Qid) -> VolatilityClass {
-        VolatilityClass::Immutable
-    }
-}
-
-fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + body.len());
-    out.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
-    out.push(typ);
-    out.extend_from_slice(&tag.to_le_bytes());
-    out.extend_from_slice(body);
-    out
-}
-
-fn connect_exportfs(config: TransportConfig) -> (Session, ExportSession) {
-    let mut server = ServerBootstrapDriver::with_feature_policy(
-        1,
-        config,
-        ServerFeaturePolicy { supported: MP_FEATURES },
-    );
-    let mut factotum = MockFactotum;
-    let mut client = ClientBootstrapDriver::new(Role::Client, config);
-    let tversion = plain_frame(
-        wire::TVERSION,
-        0,
-        &encode(&Msg::Tversion {
-            msize: MSIZE,
-            version: port::chan::VERSION_AEAD.to_vec(),
-            feature_mask: Some(MP_FEATURES),
-        }),
-    );
-    client.absorb(&tversion);
-    let (rversion, _, decision) = server.on_plain_frame(&tversion, &mut factotum).expect("Tversion");
-    assert!(matches!(decision, Some(DialectDecision::NativeAead { .. })));
-    client.absorb(&rversion);
-    let tauth = plain_frame(
-        wire::TAUTH,
-        1,
-        &encode(&Msg::Tauth { afid: 7, uname: b"glenda".to_vec(), aname: Vec::new() }),
-    );
-    client.absorb(&tauth);
-    let (rauth, _, _) = server.on_plain_frame(&tauth, &mut factotum).expect("Rauth");
-    client.absorb(&rauth);
-    let twrite = plain_frame(
-        wire::TWRITE,
-        2,
-        &encode(&Msg::Twrite { fid: 7, offset: 0, data: b"client exchange bytes".to_vec() }),
-    );
-    client.absorb(&twrite);
-    let (rwrite, _, _) = server.on_plain_frame(&twrite, &mut factotum).expect("Rwrite");
-    client.absorb(&rwrite);
-    let tread = plain_frame(
-        wire::TREAD,
-        3,
-        &encode(&Msg::Tread { fid: 7, offset: 0, count: 512 }),
-    );
-    client.absorb(&tread);
-    let (rread, session, _) = server.on_plain_frame(&tread, &mut factotum).expect("Rread");
-    client.absorb(&rread);
-    let session = *session.expect("final Tread finishes the server session");
-    let mut client_session = client.finish(Key::from_bytes(SECRET));
-    client_session.set_features(MP_FEATURES);
-    assert_eq!(session.feature_mask() & MP_FEATURES, MP_FEATURES);
-    assert_eq!(client_session.features() & MP_FEATURES, MP_FEATURES);
-    (client_session, session)
 }
 
 #[test]
 fn aead_p2_main_integration_multipath_eight_streams() {
+    use common::aead_link::connect_exportfs_p2;
     let config = multipath_config(MSIZE);
-    let (client_session, mut server_session) = connect_exportfs(config);
+    let common::aead_link::P2ExportfsConnection {
+        client: client_session,
+        server: mut server_session,
+        mut factotum,
+        mut vfs,
+    } = connect_exportfs_p2(config);
     let client_node = [0x11; 16];
     let server_node = [0x22; 16];
     let client_eps = [endpoint(1, 1, 4001), endpoint(1, 2, 4002)];
@@ -833,8 +828,6 @@ fn aead_p2_main_integration_multipath_eight_streams() {
     let mut client =
         MeshPeer::with_routes(client_node, server_node, &server_eps, client_session);
     assert!(server_session.enable_multipath_routes(server_node, client_node, &client_eps));
-    let mut factotum = MockFactotum;
-    let mut vfs = RecordingVfs::new();
     let file_paths: Vec<u64> = (0..8)
         .map(|i| vfs.add_file(format!("stream{i}").as_bytes()))
         .collect();
@@ -921,7 +914,12 @@ fn aead_p2_main_integration_multipath_eight_streams() {
         }
         for (idx, stream_id) in (1..=8u32).enumerate() {
             let data = page_pattern(idx, page as usize);
-            let body = page_body(stream_id, page, &data);
+            let body = page_body_with_handle(
+                file_paths[idx].to_le_bytes(),
+                stream_id,
+                page,
+                &data,
+            );
             let tag = (((page * 100 + stream_id as u64) & 0x7fff) as u16) + 1;
             let mut dg = client
                 .try_seal_lane(
@@ -1008,10 +1006,11 @@ fn aead_p2_main_integration_multipath_eight_streams() {
         let expected: Vec<u8> = (0..8).flat_map(|p| page_pattern(idx, p)).collect();
         assert_eq!(vfs.bytes(file_paths[idx]), expected.as_slice());
     }
-    assert_eq!(vfs.writes.len(), 64, "each page written to the VFS exactly once");
+    assert_eq!(vfs.writes().len(), 64, "each page written to the VFS exactly once");
+    let writes = vfs.writes().to_vec();
     for path in &file_paths {
         let mut offsets: Vec<u64> =
-            vfs.writes.iter().filter(|(p, _, _)| p == path).map(|(_, o, _)| *o).collect();
+            writes.iter().filter(|(p, _, _)| p == path).map(|(_, o, _)| *o).collect();
         offsets.sort_unstable();
         assert_eq!(offsets, (0..8).map(|p| p * PAGE_LEN as u64).collect::<Vec<_>>());
     }

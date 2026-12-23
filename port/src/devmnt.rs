@@ -46,6 +46,7 @@ use crate::features::{
 use crate::callback::{CallbackKind, PendingCallbacks};
 use crate::fid::VolatilityClass;
 use crate::lease::LeaseCache;
+use crate::mesh_route::{Endpoint, RouteInfo};
 use crate::ras::{
     OpenFormat, RAS_RING_DEFAULT_CAPACITY, RasAck, RasAckStatus, RasDedup, RasEvent,
     RasEventRing, RasIngest, validate_source_node,
@@ -450,6 +451,12 @@ pub trait MntIo {
     /// no work.
     fn poll_idle(&mut self) -> Result<bool> {
         Ok(false)
+    }
+
+    /// The source endpoint of the next routed datagram this read half will
+    /// produce (multipath transports only; plain/TCP returns `None`).
+    fn source_endpoint(&self) -> Option<Endpoint> {
+        None
     }
 }
 
@@ -1130,6 +1137,32 @@ pub trait SealedTransport: Send + Sync {
     /// Drive P1 ACK/NACK/retransmit timers from an idle poll; returns packets
     /// emitted/written.
     fn pump_reliability(&self, _now: u64) -> usize {
+        0
+    }
+
+    /// Enable BulkPage multipath with a fixed four-route table of peer
+    /// endpoints.  Plain/TCP adapters keep the default `false`.
+    fn enable_multipath_routes(
+        &self,
+        _local_node: [u8; 16],
+        _peer_node: [u8; 16],
+        _endpoints: &[Endpoint],
+    ) -> bool {
+        false
+    }
+
+    /// Whether BulkPage multipath route tracking is configured.
+    fn multipath_enabled(&self) -> bool {
+        false
+    }
+
+    /// Snapshots of the adapter's routes (empty when multipath is off).
+    fn route_infos(&self) -> Vec<RouteInfo> {
+        Vec::new()
+    }
+
+    /// The adapter's local route/health/failover epoch.
+    fn route_epoch(&self) -> u16 {
         0
     }
 }
@@ -2327,6 +2360,41 @@ impl Mnt {
     /// The sealed adapter's transport view (None for a plain mount).
     pub fn sealed_transport(&self) -> Option<Arc<dyn SealedTransport>> {
         self.sealed_transport.clone()
+    }
+
+    /// Enable BulkPage multipath route tracking on a sealed mount.
+    pub fn enable_multipath_routes(
+        &self,
+        local_node: [u8; 16],
+        peer_node: [u8; 16],
+        endpoints: &[Endpoint],
+    ) -> bool {
+        self.sealed_transport
+            .as_ref()
+            .is_some_and(|transport| transport.enable_multipath_routes(local_node, peer_node, endpoints))
+    }
+
+    /// Whether BulkPage multipath route tracking is configured.
+    pub fn multipath_enabled(&self) -> bool {
+        self.sealed_transport
+            .as_ref()
+            .is_some_and(|transport| transport.multipath_enabled())
+    }
+
+    /// Route health/statistics snapshots for a multipath mount.
+    pub fn route_infos(&self) -> Vec<RouteInfo> {
+        self.sealed_transport
+            .as_ref()
+            .map(|transport| transport.route_infos())
+            .unwrap_or_default()
+    }
+
+    /// Local route/health/failover epoch for a multipath mount.
+    pub fn route_epoch(&self) -> u16 {
+        self.sealed_transport
+            .as_ref()
+            .map(|transport| transport.route_epoch())
+            .unwrap_or(0)
     }
 
     /// Replay `Treclaim` for every active handle at `target_epoch`; a plain
