@@ -6,7 +6,7 @@ use r9_draw::display::DrawTransport;
 use r9_draw::{Color, Display, Rectangle};
 
 use crate::presenter::{PresentedFrame, PresenterCapabilities, PresenterError, ScenePresenter};
-use crate::scene::{Scene, ScenePrimitive};
+use crate::scene::{MonochromeSprite, Scene, ScenePrimitive};
 
 /// The tiny `/dev/draw` surface the CPU presenter needs.
 pub trait SoftwareSurface {
@@ -16,7 +16,18 @@ pub trait SoftwareSurface {
 
 impl<T: DrawTransport + 'static> SoftwareSurface for Display<T> {
     fn fill_rect(&self, rect: Rectangle, color: Color) -> io::Result<()> {
-        self.fill_screen(rect, color)
+        // Scene coordinates are window-local; the attached named screen is
+        // positioned at its content rect in the draw server's coordinates.
+        let origin = self.screen_rect().min;
+        self.fill_screen(
+            Rectangle::from_coords(
+                rect.min.x + origin.x,
+                rect.min.y + origin.y,
+                rect.max.x + origin.x,
+                rect.max.y + origin.y,
+            ),
+            color,
+        )
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -64,7 +75,11 @@ impl ScenePresenter for SoftwareScenePresenter {
                 }
                 ScenePrimitive::MonochromeSprite(sprite) => {
                     if !sprite.bounds.is_empty() {
-                        self.surface.fill_rect(sprite.bounds, sprite.color)?;
+                        if sprite.mask.is_empty() {
+                            self.surface.fill_rect(sprite.bounds, sprite.color)?;
+                        } else {
+                            draw_mono_mask(self.surface.as_ref(), sprite)?;
+                        }
                     }
                 }
                 ScenePrimitive::PolychromeSprite(sprite) => {
@@ -100,6 +115,47 @@ impl ScenePresenter for SoftwareScenePresenter {
     fn capabilities(&self) -> PresenterCapabilities {
         PresenterCapabilities::NONE
     }
+}
+
+/// Draw a glyph mask as one fill per horizontal run of lit pixels, clipped to
+/// the sprite's bounds and clip rect.
+fn draw_mono_mask(surface: &dyn SoftwareSurface, sprite: &MonochromeSprite) -> io::Result<()> {
+    let mask_w = sprite.tile.rect.width as usize;
+    let mask_h = sprite.tile.rect.height as usize;
+    if mask_w == 0 || mask_h == 0 || sprite.mask.len() < mask_w * mask_h {
+        return surface.fill_rect(sprite.bounds, sprite.color);
+    }
+    let Some(clip) = sprite.bounds.intersect(sprite.clip) else {
+        return Ok(());
+    };
+    let x_off = (clip.min.x - sprite.bounds.min.x).max(0) as usize;
+    let y_off = (clip.min.y - sprite.bounds.min.y).max(0) as usize;
+    let cols = (clip.dx().min((mask_w - x_off.min(mask_w)) as i32)).max(0) as usize;
+    let rows = (clip.dy().min((mask_h - y_off.min(mask_h)) as i32)).max(0) as usize;
+    for row in 0..rows {
+        let mask_row = (row + y_off) * mask_w;
+        let mut col = 0;
+        while col < cols {
+            if sprite.mask[mask_row + col + x_off] == 0 {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < cols && sprite.mask[mask_row + col + x_off] != 0 {
+                col += 1;
+            }
+            surface.fill_rect(
+                Rectangle::from_coords(
+                    clip.min.x + start as i32,
+                    clip.min.y + row as i32,
+                    clip.min.x + col as i32,
+                    clip.min.y + row as i32 + 1,
+                ),
+                sprite.color,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn fill_border(

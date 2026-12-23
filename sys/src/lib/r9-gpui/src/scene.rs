@@ -69,11 +69,20 @@ pub struct MonochromeSprite {
     pub clip: Rectangle,
     pub tile: AtlasTile,
     pub color: Color,
+    /// 8-bit coverage for the software presenter (`tile.rect.width *
+    /// tile.rect.height` bytes, 0 or 255); empty when only the GPU atlas
+    /// carries the pixels.
+    pub mask: Vec<u8>,
 }
 
 impl MonochromeSprite {
     pub fn new(bounds: Rectangle, tile: AtlasTile, color: Color) -> Self {
-        Self { bounds, clip: bounds, tile, color }
+        Self { bounds, clip: bounds, tile, color, mask: Vec::new() }
+    }
+
+    pub fn with_mask(mut self, mask: Vec<u8>) -> Self {
+        self.mask = mask;
+        self
     }
 }
 
