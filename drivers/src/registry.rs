@@ -267,3 +267,196 @@ pub fn probe_pci_table_cmdline<Ctx, Dev: PciId>(
     }
     summary
 }
+
+/// Hardware accelerator identity in the capability registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AcceleratorKind {
+    Mali,
+    Vop2,
+    NativeHdmi,
+    SecondaryDp,
+    Lt8711uxd,
+    Rknn,
+}
+
+impl AcceleratorKind {
+    pub const ALL: [Self; 6] =
+        [Self::Mali, Self::Vop2, Self::NativeHdmi, Self::SecondaryDp, Self::Lt8711uxd, Self::Rknn];
+}
+
+/// Capability bits carried by accelerator descriptors.
+///
+/// Mali owns the graphics/display domain (`RENDER | COMPUTE | DMA | FENCE |
+/// TEXTURE | DISPLAY | PRESENT`); the NPU owns the compute-only domain
+/// (`COMPUTE | DMA | MODEL | TENSOR | FENCE`) and must never carry graphics or
+/// display bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcceleratorCapabilities(u32);
+
+impl AcceleratorCapabilities {
+    pub const NONE: Self = Self(0);
+    pub const RENDER: Self = Self(1 << 0);
+    pub const COMPUTE: Self = Self(1 << 1);
+    pub const DMA: Self = Self(1 << 2);
+    pub const FENCE: Self = Self(1 << 3);
+    pub const TEXTURE: Self = Self(1 << 4);
+    pub const DISPLAY: Self = Self(1 << 5);
+    pub const PRESENT: Self = Self(1 << 6);
+    pub const MODEL: Self = Self(1 << 7);
+    pub const TENSOR: Self = Self(1 << 8);
+
+    pub const MALI: Self = Self(
+        Self::RENDER.0
+            | Self::COMPUTE.0
+            | Self::DMA.0
+            | Self::FENCE.0
+            | Self::TEXTURE.0
+            | Self::DISPLAY.0
+            | Self::PRESENT.0,
+    );
+    pub const NPU: Self =
+        Self(Self::COMPUTE.0 | Self::DMA.0 | Self::MODEL.0 | Self::TENSOR.0 | Self::FENCE.0);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+impl core::ops::BitOr for AcceleratorCapabilities {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl core::ops::BitAnd for AcceleratorCapabilities {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.intersection(rhs)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceleratorDescriptor {
+    pub kind: AcceleratorKind,
+    /// Stable lookup name for the accelerator.
+    pub name: &'static str,
+    /// Cargo feature that compiles the accelerator driver into the build.
+    pub feature: &'static str,
+    pub capabilities: AcceleratorCapabilities,
+    pub enabled_by_default: bool,
+}
+
+impl AcceleratorDescriptor {
+    /// Compile-time availability driven by the descriptor's Cargo feature.
+    pub fn available(&self) -> bool {
+        accelerator_feature_compiled(self.feature)
+    }
+}
+
+const DISPLAY_OUTPUT: AcceleratorCapabilities =
+    AcceleratorCapabilities::DISPLAY.union(AcceleratorCapabilities::PRESENT);
+const DISPLAY_CONTROLLER: AcceleratorCapabilities =
+    DISPLAY_OUTPUT.union(AcceleratorCapabilities::DMA).union(AcceleratorCapabilities::FENCE);
+
+pub const ACCELERATORS: &[AcceleratorDescriptor] = &[
+    AcceleratorDescriptor {
+        kind: AcceleratorKind::Mali,
+        name: "mali",
+        feature: "drv-mali",
+        capabilities: AcceleratorCapabilities::MALI,
+        enabled_by_default: false,
+    },
+    AcceleratorDescriptor {
+        kind: AcceleratorKind::Vop2,
+        name: "vop2",
+        feature: "drv-vop2",
+        capabilities: DISPLAY_CONTROLLER,
+        enabled_by_default: false,
+    },
+    AcceleratorDescriptor {
+        kind: AcceleratorKind::NativeHdmi,
+        name: "rockchip-hdmi",
+        feature: "drv-rockchip-hdmi",
+        capabilities: DISPLAY_OUTPUT,
+        enabled_by_default: false,
+    },
+    AcceleratorDescriptor {
+        kind: AcceleratorKind::SecondaryDp,
+        name: "rockchip-dp",
+        feature: "drv-rockchip-dp",
+        capabilities: DISPLAY_OUTPUT,
+        enabled_by_default: false,
+    },
+    AcceleratorDescriptor {
+        kind: AcceleratorKind::Lt8711uxd,
+        name: "lt8711uxd",
+        feature: "drv-lt8711uxd",
+        capabilities: DISPLAY_OUTPUT,
+        enabled_by_default: false,
+    },
+    AcceleratorDescriptor {
+        kind: AcceleratorKind::Rknn,
+        name: "rknn",
+        feature: "drv-rknn",
+        capabilities: AcceleratorCapabilities::NPU,
+        enabled_by_default: false,
+    },
+];
+
+/// True when `feature` is one of the locked accelerator flags and was compiled
+/// into this build.
+pub fn accelerator_feature_compiled(feature: &str) -> bool {
+    match feature {
+        "drv-mali" => cfg!(feature = "drv-mali"),
+        "drv-vop2" => cfg!(feature = "drv-vop2"),
+        "drv-rockchip-hdmi" => cfg!(feature = "drv-rockchip-hdmi"),
+        "drv-rockchip-dp" => cfg!(feature = "drv-rockchip-dp"),
+        "drv-lt8711uxd" => cfg!(feature = "drv-lt8711uxd"),
+        "drv-rknn" => cfg!(feature = "drv-rknn"),
+        _ => false,
+    }
+}
+
+pub fn accelerator_by_kind(kind: AcceleratorKind) -> Option<&'static AcceleratorDescriptor> {
+    ACCELERATORS.iter().find(|descriptor| descriptor.kind == kind)
+}
+
+pub fn accelerator_by_name(name: &str) -> Option<&'static AcceleratorDescriptor> {
+    ACCELERATORS.iter().find(|descriptor| descriptor.name == name)
+}
+
+pub fn capabilities_of(kind: AcceleratorKind) -> AcceleratorCapabilities {
+    accelerator_by_kind(kind)
+        .map_or(AcceleratorCapabilities::NONE, |descriptor| descriptor.capabilities)
+}
+
+pub fn accelerator_available(kind: AcceleratorKind) -> bool {
+    accelerator_by_kind(kind).is_some_and(AcceleratorDescriptor::available)
+}
+
+pub fn available_accelerators() -> impl Iterator<Item = &'static AcceleratorDescriptor> {
+    ACCELERATORS.iter().filter(|descriptor| descriptor.available())
+}

@@ -678,8 +678,7 @@ fn accelerator_capability_bitset_has_distinct_const_bits() {
         | Caps::PRESENT;
     assert_eq!(Caps::MALI, expected_mali);
     assert_eq!(Caps::MALI.bits().count_ones(), 7);
-    let expected_npu =
-        Caps::COMPUTE | Caps::DMA | Caps::MODEL | Caps::TENSOR | Caps::FENCE;
+    let expected_npu = Caps::COMPUTE | Caps::DMA | Caps::MODEL | Caps::TENSOR | Caps::FENCE;
     assert_eq!(Caps::NPU, expected_npu);
     assert_eq!(Caps::NPU.bits().count_ones(), 5);
     assert_eq!(Caps::MALI.intersection(Caps::NPU), Caps::COMPUTE | Caps::DMA | Caps::FENCE);
@@ -692,8 +691,7 @@ fn accelerator_capability_bitset_has_distinct_const_bits() {
 #[test]
 fn rknn_and_npu_capabilities_exclude_graphics_and_display() {
     let forbidden = Caps::RENDER | Caps::DISPLAY | Caps::PRESENT | Caps::TEXTURE;
-    let expected_npu =
-        Caps::COMPUTE | Caps::DMA | Caps::MODEL | Caps::TENSOR | Caps::FENCE;
+    let expected_npu = Caps::COMPUTE | Caps::DMA | Caps::MODEL | Caps::TENSOR | Caps::FENCE;
     assert_eq!(Caps::NPU, expected_npu);
     assert_eq!(Caps::NPU.intersection(forbidden), Caps::NONE);
 
@@ -733,21 +731,9 @@ fn accelerator_availability_matches_each_locked_cargo_feature() {
     let expected = [
         (AcceleratorKind::Mali, "drv-mali", cfg!(feature = "drv-mali")),
         (AcceleratorKind::Vop2, "drv-vop2", cfg!(feature = "drv-vop2")),
-        (
-            AcceleratorKind::NativeHdmi,
-            "drv-rockchip-hdmi",
-            cfg!(feature = "drv-rockchip-hdmi"),
-        ),
-        (
-            AcceleratorKind::SecondaryDp,
-            "drv-rockchip-dp",
-            cfg!(feature = "drv-rockchip-dp"),
-        ),
-        (
-            AcceleratorKind::Lt8711uxd,
-            "drv-lt8711uxd",
-            cfg!(feature = "drv-lt8711uxd"),
-        ),
+        (AcceleratorKind::NativeHdmi, "drv-rockchip-hdmi", cfg!(feature = "drv-rockchip-hdmi")),
+        (AcceleratorKind::SecondaryDp, "drv-rockchip-dp", cfg!(feature = "drv-rockchip-dp")),
+        (AcceleratorKind::Lt8711uxd, "drv-lt8711uxd", cfg!(feature = "drv-lt8711uxd")),
         (AcceleratorKind::Rknn, "drv-rknn", cfg!(feature = "drv-rknn")),
     ];
     let mut enabled_kinds = Vec::new();
