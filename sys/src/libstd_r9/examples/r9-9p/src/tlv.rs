@@ -24,6 +24,8 @@ pub const EXT_BULK_LAYOUT: u16 = 1 << 6;
 pub const EXT_LEASE_FENCE: u16 = 1 << 7;
 /// `EXT_SACK_NACK`: the advisory standalone BulkPage ACK/NACK record.
 pub const EXT_SACK_NACK: u16 = 1 << 8;
+/// `EXT_PAGE_MANIFEST`: the advisory page-integrity manifest record.
+pub const EXT_PAGE_MANIFEST: u16 = 1 << 9;
 /// Every mandatory bit this dialect knows.
 pub const EXT_KNOWN: u16 = 0x00FF;
 
@@ -39,6 +41,15 @@ pub const LEN_LEASE_FENCE: usize = 12;
 pub const RECORD_LEASE_FENCE: usize = record_len(LEN_LEASE_FENCE);
 pub const LEN_SACK_NACK: usize = 24;
 pub const RECORD_SACK_NACK: usize = record_len(LEN_SACK_NACK);
+pub const PAGE_MANIFEST_VERSION: u8 = 1;
+pub const PAGE_MANIFEST_HEADER_LEN: usize = 32;
+pub const PAGE_MANIFEST_ENTRY_LEN: usize = 36;
+pub const PAGE_MANIFEST_MAX_ENTRIES: usize = 8;
+pub const PAGE_BLAKE3_LEN: usize = 32;
+pub const PAGE_MANIFEST_MAX_VALID_LEN: u32 = 4096;
+pub const PAGE_MANIFEST_MAX_VALUE_LEN: usize =
+    PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * PAGE_MANIFEST_MAX_ENTRIES;
+pub const RECORD_PAGE_MANIFEST_MAX: usize = record_len(PAGE_MANIFEST_MAX_VALUE_LEN);
 
 /// The mandatory `EXT_LEASE_FENCE` 12-byte value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,6 +138,145 @@ pub struct SackNack {
     pub nack_seq: u64,
 }
 
+/// One `EXT_PAGE_MANIFEST` page digest entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageManifestEntry {
+    pub valid_len: u32,
+    pub page_blake3: [u8; PAGE_BLAKE3_LEN],
+}
+
+impl PageManifestEntry {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=PAGE_MANIFEST_MAX_VALID_LEN).contains(&self.valid_len) {
+            return Err("tlv: bad page manifest valid_len");
+        }
+        Ok(())
+    }
+}
+
+/// The decoded `EXT_PAGE_MANIFEST` value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageManifest {
+    pub authority_id: u32,
+    pub qid_path: u64,
+    pub qid_vers: u32,
+    pub first_page_index: u64,
+    pub page_count: u16,
+    pub entries: [PageManifestEntry; PAGE_MANIFEST_MAX_ENTRIES],
+}
+
+impl PageManifest {
+    pub fn new(
+        authority_id: u32,
+        qid_path: u64,
+        qid_vers: u32,
+        first_page_index: u64,
+        entries: &[PageManifestEntry],
+    ) -> Result<PageManifest, &'static str> {
+        if entries.is_empty() || entries.len() > PAGE_MANIFEST_MAX_ENTRIES {
+            return Err("tlv: bad page manifest page_count");
+        }
+        let mut slots = [PageManifestEntry::default(); PAGE_MANIFEST_MAX_ENTRIES];
+        for (slot, entry) in slots.iter_mut().zip(entries) {
+            entry.validate()?;
+            *slot = *entry;
+        }
+        Ok(PageManifest {
+            authority_id,
+            qid_path,
+            qid_vers,
+            first_page_index,
+            page_count: entries.len() as u16,
+            entries: slots,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let n = self.page_count as usize;
+        if self.page_count == 0 || n > PAGE_MANIFEST_MAX_ENTRIES {
+            return Err("tlv: bad page manifest page_count");
+        }
+        for entry in &self.entries[..n] {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        self.validate()?;
+        let n = self.page_count as usize;
+        let mut out =
+            Vec::with_capacity(PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * n);
+        out.push(PAGE_MANIFEST_VERSION);
+        out.push(0);
+        out.extend_from_slice(&self.authority_id.to_le_bytes());
+        out.extend_from_slice(&self.qid_path.to_le_bytes());
+        out.extend_from_slice(&self.qid_vers.to_le_bytes());
+        out.extend_from_slice(&self.first_page_index.to_le_bytes());
+        out.extend_from_slice(&self.page_count.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(PAGE_MANIFEST_HEADER_LEN as u16).to_le_bytes());
+        for entry in &self.entries[..n] {
+            out.extend_from_slice(&entry.valid_len.to_le_bytes());
+            out.extend_from_slice(&entry.page_blake3);
+        }
+        Ok(out)
+    }
+
+    pub fn from_bytes(value: &[u8]) -> Result<PageManifest, &'static str> {
+        if value.len() < PAGE_MANIFEST_HEADER_LEN {
+            return Err("tlv: wrong value length");
+        }
+        let extra = value.len() - PAGE_MANIFEST_HEADER_LEN;
+        if extra % PAGE_MANIFEST_ENTRY_LEN != 0 {
+            return Err("tlv: wrong value length");
+        }
+        let n = extra / PAGE_MANIFEST_ENTRY_LEN;
+        if n == 0 || n > PAGE_MANIFEST_MAX_ENTRIES {
+            return Err("tlv: wrong value length");
+        }
+        if value[0] != PAGE_MANIFEST_VERSION {
+            return Err("tlv: bad page manifest version");
+        }
+        if value[1] != 0 {
+            return Err("tlv: bad page manifest flags");
+        }
+        let authority_id = u32::from_le_bytes(value[2..6].try_into().expect("4"));
+        let qid_path = u64::from_le_bytes(value[6..14].try_into().expect("8"));
+        let qid_vers = u32::from_le_bytes(value[14..18].try_into().expect("4"));
+        let first_page_index = u64::from_le_bytes(value[18..26].try_into().expect("8"));
+        let page_count = u16::from_le_bytes(value[26..28].try_into().expect("2"));
+        let reserved = u16::from_le_bytes(value[28..30].try_into().expect("2"));
+        let header_len = u16::from_le_bytes(value[30..32].try_into().expect("2"));
+        if page_count as usize != n {
+            return Err("tlv: bad page manifest page_count");
+        }
+        if reserved != 0 {
+            return Err("tlv: bad page manifest reserved");
+        }
+        if header_len as usize != PAGE_MANIFEST_HEADER_LEN {
+            return Err("tlv: bad page manifest header_len");
+        }
+        let mut manifest = PageManifest {
+            authority_id,
+            qid_path,
+            qid_vers,
+            first_page_index,
+            page_count,
+            entries: [PageManifestEntry::default(); PAGE_MANIFEST_MAX_ENTRIES],
+        };
+        for (i, slot) in manifest.entries[..n].iter_mut().enumerate() {
+            let at = PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * i;
+            let valid_len = u32::from_le_bytes(value[at..at + 4].try_into().expect("4"));
+            let mut page_blake3 = [0u8; PAGE_BLAKE3_LEN];
+            page_blake3.copy_from_slice(&value[at + 4..at + PAGE_MANIFEST_ENTRY_LEN]);
+            *slot = PageManifestEntry { valid_len, page_blake3 };
+            slot.validate()?;
+        }
+        Ok(manifest)
+    }
+}
+
 impl SackNack {
     pub fn to_bytes(self) -> [u8; LEN_SACK_NACK] {
         let mut out = [0u8; LEN_SACK_NACK];
@@ -175,6 +325,7 @@ pub struct Exts {
     pub bulk_layout: Option<Vec<u8>>,
     pub lease_fence: Option<LeaseFence>,
     pub sack_nack: Option<SackNack>,
+    pub page_manifest: Option<PageManifest>,
     pub skipped_advisory_mask: u16,
 }
 
@@ -208,6 +359,9 @@ impl Exts {
         if self.sack_nack.is_some() {
             mask |= EXT_SACK_NACK;
         }
+        if self.page_manifest.is_some() {
+            mask |= EXT_PAGE_MANIFEST;
+        }
         mask
     }
 
@@ -239,6 +393,11 @@ impl Exts {
         }
         if self.sack_nack.is_some() {
             len += RECORD_SACK_NACK;
+        }
+        if let Some(manifest) = &self.page_manifest {
+            let value_len =
+                PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * manifest.page_count as usize;
+            len += record_len(value_len);
         }
         len
     }
@@ -367,6 +526,9 @@ pub fn parse(mask: u16, area: &[u8]) -> Result<Exts, &'static str> {
                     value.try_into().map_err(|_| "tlv: wrong value length")?;
                 exts.sack_nack = Some(SackNack::from_bytes(&bytes));
             }
+            EXT_PAGE_MANIFEST => {
+                exts.page_manifest = Some(PageManifest::from_bytes(value)?);
+            }
             _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
                 exts.skipped_advisory_mask |= rec_bit;
             }
@@ -449,6 +611,10 @@ pub fn encode(exts: &Exts, out: &mut Vec<u8>) {
     if let Some(value) = exts.sack_nack {
         push_record(out, EXT_SACK_NACK.trailing_zeros() as u8, &value.to_bytes());
     }
+    if let Some(value) = &exts.page_manifest {
+        let bytes = value.to_bytes().expect("page manifest validates");
+        push_record(out, EXT_PAGE_MANIFEST.trailing_zeros() as u8, &bytes);
+    }
 }
 
 fn push_record(out: &mut Vec<u8>, type_index: u8, value: &[u8]) {
@@ -465,7 +631,7 @@ pub fn stream_prio_parts(value: u32) -> (u8, u32) {
 }
 
 /// The worst-case extension area reserved for one reply.
-pub const EXT_HEADER_RESERVE: usize = EXT_HEADER_LEN + 32;
+pub const EXT_HEADER_RESERVE: usize = EXT_HEADER_LEN + RECORD_PAGE_MANIFEST_MAX;
 
 #[cfg(test)]
 mod tests {
@@ -730,15 +896,12 @@ mod tests {
     fn page_manifest_rejects_bad_header_length_and_entry_lengths() {
         let entries = manifest_entries(1);
         let value = raw_manifest(0x1122_3344, 7, 9, 11, &entries);
-        for len in [0u16, 31, 32, 67, 69, 68 + 36 * 2] {
-            let mut bad = raw_manifest(0x1122_3344, 7, 9, 11, &entries);
-            if len == 0 || len == 31 || len == 32 || len == 67 || len == 69 {
-                bad.truncate(len as usize);
+        for len in [0usize, 31, 32, 67, 69] {
+            let mut bad = value.clone();
+            if len > bad.len() {
+                bad.resize(len, 0);
             } else {
-                let mut more = entries.clone();
-                more.push(entries[0]);
-                bad = raw_manifest(0x1122_3344, 7, 9, 11, &more);
-                bad[26..28].copy_from_slice(&1u16.to_le_bytes());
+                bad.truncate(len);
             }
             assert_eq!(
                 parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad)),
@@ -746,6 +909,14 @@ mod tests {
                 "value len {len}"
             );
         }
+        let mut two = entries.clone();
+        two.push(entries[0]);
+        let mut bad_two = raw_manifest(0x1122_3344, 7, 9, 11, &two);
+        bad_two[26..28].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad_two)),
+            Err("tlv: bad page manifest page_count")
+        );
 
         let mut nine = manifest_entries(8);
         nine.push(entries[0]);
@@ -761,10 +932,10 @@ mod tests {
             (0, 2, "tlv: bad page manifest version"),
             (1, 1, "tlv: bad page manifest flags"),
             (26, 2, "tlv: bad page manifest page_count"),
-            (27, 0, "tlv: bad page manifest page_count"),
+            (27, 1, "tlv: bad page manifest page_count"),
             (28, 1, "tlv: bad page manifest reserved"),
             (30, 31, "tlv: bad page manifest header_len"),
-            (31, 0, "tlv: bad page manifest header_len"),
+            (31, 1, "tlv: bad page manifest header_len"),
         ];
         for (offset, byte, expected) in cases {
             let mut bad = value.clone();
@@ -815,7 +986,7 @@ mod tests {
         reserved[1] = 1;
         assert_eq!(parse(EXT_PAGE_MANIFEST, &reserved), Err("tlv: nonzero reserved byte"));
         assert_eq!(
-            parse(EXT_PAGE_MANIFEST, &record[..TLV_HEADER_LEN]),
+            parse(EXT_PAGE_MANIFEST, &record[..8]),
             Err("tlv: record value truncated")
         );
         assert_eq!(parse(EXT_PAGE_MANIFEST, &[]), Err("tlv: set bit has no record"));
