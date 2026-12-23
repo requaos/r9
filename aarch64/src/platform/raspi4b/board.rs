@@ -2883,6 +2883,15 @@ const PCI_DRIVERS: &[PciDriver<BoardCtx, PciDevice>] = &[
     },
 ];
 
+/// Reset the board through the BCM2711 PM watchdog (`#c/reboot`).
+#[cfg(any(test, feature = "drv-bcm2711-aux"))]
+pub fn reboot() -> Result<()> {
+    let pm = map_block("pm-reboot", 0xFE10_0000, 0x1000)?;
+    let mmio = RegBlockMmio::new(&pm);
+    super::drivers::pm_watchdog(&mmio).pm_reboot();
+    Ok(())
+}
+
 /// Probe and register all live Raspberry Pi 4B devices (pre-IRQ-unmask).
 pub fn init_devices(dt: &DeviceTree) {
     let cmdline = chosen_bootargs(dt);

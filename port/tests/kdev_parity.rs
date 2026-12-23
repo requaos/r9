@@ -395,7 +395,8 @@ fn devcons_parity_time_hostowner_user_pid_swap() {
             "sysname",
             "mnt",
             "principal",
-            "platformseed"
+            "platformseed",
+            "reboot"
         ],
         "#c's file table"
     );

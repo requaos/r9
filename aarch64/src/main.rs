@@ -1082,6 +1082,8 @@ pub(crate) fn exec_prologue_with_bootargs(
         ns: proc::proc_ns,
     });
     port::devcons::set_pid_hook(proc::current_pid);
+    #[cfg(platform = "raspi4b")]
+    port::devcons::set_reboot_hook(platform::board::reboot);
     // Register dirty tracking, freeze/thaw and snapshot hooks for `#p`.
     proc_mig::register();
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);

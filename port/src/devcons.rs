@@ -66,6 +66,10 @@ const QID_PRINCIPAL: u64 = 15;
 /// The 32-byte hardware platform seed (`/dev/platformseed`): a read-only
 /// file, stable for the life of the boot, fed by the arch entropy hook.
 pub(crate) const QID_PLATFORMSEED: u64 = 16;
+/// Write-only reboot request (`#c/reboot`), the target of `reboot(8)` and
+/// `r9-rebuild`'s post-factory-reset reboot.  The arch registers the actual
+/// reset hook before the first exec.
+pub(crate) const QID_REBOOT: u64 = 17;
 
 /// attach: the devcons root chan (one console tree this era — the attach
 /// spec is empty, the devroot attach precedent).
@@ -98,7 +102,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
 
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it. Dynamic lengths are computed at read/stat time.
-const FILES: [(&[u8], u64, u32); 16] = [
+const FILES: [(&[u8], u64, u32); 17] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o666),
@@ -115,6 +119,7 @@ const FILES: [(&[u8], u64, u32); 16] = [
     (b"mnt", QID_MNT, 0o555),
     (b"principal", QID_PRINCIPAL, 0o444),
     (b"platformseed", QID_PLATFORMSEED, 0o444),
+    (b"reboot", QID_REBOOT, 0o664),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -145,6 +150,19 @@ pub fn set_rename_user_hook(hook: RenameUserHook) {
     let node = LockNode::new();
     let mut guard = RENAME_USER_HOOK.lock(&node);
     assert!(guard.is_none(), "devcons: rename hook registered twice");
+    *guard = Some(hook);
+}
+
+/// The arch-side reset hook for `#c/reboot`.
+pub type RebootHook = fn() -> crate::Result<()>;
+
+static REBOOT_HOOK: Lock<Option<RebootHook>> = Lock::new("consreboot", None);
+
+/// Register the arch-side reboot hook.  A second registration is a boot bug.
+pub fn set_reboot_hook(hook: RebootHook) {
+    let node = LockNode::new();
+    let mut guard = REBOOT_HOOK.lock(&node);
+    assert!(guard.is_none(), "devcons: reboot hook registered twice");
     *guard = Some(hook);
 }
 
@@ -1075,6 +1093,7 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
             buf[..n].copy_from_slice(&avail[..n]);
             n as u64
         }
+        QID_REBOOT => return Err("devcons: reboot is write-only"),
         _ => return Err("devcons: read of unknown file"),
     };
     if offset == u64::MAX {
@@ -1214,6 +1233,20 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             let mut stored = SYSNAME.lock(&node);
             stored.clear();
             stored.extend_from_slice(&buf[..end]);
+            Ok(buf.len() as u64)
+        }
+        QID_REBOOT => {
+            if !iseve()? {
+                return Err("devcons: reboot requires the hostowner");
+            }
+            let hook = {
+                let node = LockNode::new();
+                *REBOOT_HOOK.lock(&node)
+            };
+            let Some(hook) = hook else {
+                return Err("devcons: reboot not supported on this platform");
+            };
+            hook()?;
             Ok(buf.len() as u64)
         }
         _ => Err("devcons: write of a directory"),
@@ -3067,6 +3100,30 @@ pub(crate) mod tests {
         }));
     }
 
+    #[test]
+    fn reboot_write_invokes_the_arch_hook_for_the_hostowner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() -> crate::Result<()> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        static ONCE: Once = Once::new();
+        let _guard = seam_guard();
+        install_user_hooks_once();
+        ONCE.call_once(|| super::set_reboot_hook(hook));
+        set_stub_user(b"glenda");
+        let root = root_chan();
+        let chan = super::walk(&root, b"reboot").expect("#c/reboot exists");
+        let mut writer = super::open(&chan, crate::dat::OWRITE).expect("OWRITE on #c/reboot");
+        let before = CALLS.load(Ordering::SeqCst);
+        assert_eq!(super::write(&mut writer, b"reboot").expect("reboot write"), 6);
+        assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);
+        set_stub_user(b"norbert");
+        let err = super::write(&mut writer, b"reboot").expect_err("non-hostowner refused");
+        assert!(err.contains("hostowner"), "{err}");
+        set_stub_user(b"glenda");
+    }
 }
 
 #[cfg(test)]
