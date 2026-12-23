@@ -1159,7 +1159,7 @@ fn serve_with(
         // heap so the deep serve/read path does not exhaust the kstack.
         let mut driver = alloc::boxed::Box::new(ServerBootstrapDriver::new(
             0,
-            crate::chan::transport::TransportConfig::default(),
+            crate::chan::transport::TransportConfig::legacy(crate::devmnt::DEFAULT_MSIZE),
         ));
         let mut vfs = RootVfs::new()?;
         let msize = crate::devmnt::DEFAULT_MSIZE;

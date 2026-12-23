@@ -16,7 +16,7 @@ pub(crate) fn finish_certified(
         return Err("mesh: invalid certified version");
     }
     let (mut handshake, mut r, mut w) =
-        handoff.into_handshake(Role::Client, TransportConfig::default());
+        handoff.into_handshake(Role::Client, TransportConfig::legacy(msize));
     let (pending, first) = agent.client(profile).map_err(|_| "mesh: protected client refused")?;
     let mut tag = 0u16;
     let mut step = |typ: u8, msg: Msg| {

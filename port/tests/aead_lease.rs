@@ -335,3 +335,18 @@ fn volatile_bodies_travel_unpadded_and_immutable_2m_runs_promote() {
     cache.store(2, 0, &[0u8; 4096]);
     assert!(cache.promotion_candidate(2).is_none(), "a volatile qid never promotes");
 }
+
+#[test]
+fn pending_revoke_plans_receive_distinct_callback_tags() {
+    let table = Table::new(64).expect("the lease table builds");
+    for qid in [7u64, 8] {
+        table.acquire_read(qid, 10, 1_000).expect("writer read");
+        table.acquire_read(qid, 20, 1_000).expect("sharer read");
+    }
+    let first = table.upgrade_write(7, 10, 1_000).expect("first upgrade").expect("revoke");
+    let second = table.upgrade_write(8, 10, 1_000).expect("second upgrade").expect("revoke");
+    assert_ne!(first.tag, second.tag, "each outstanding revoke gets a distinct callback tag");
+    for tag in [first.tag, second.tag] {
+        assert!((0x8000..=0xFFFE).contains(&tag));
+    }
+}

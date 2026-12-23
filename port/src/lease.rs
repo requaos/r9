@@ -856,9 +856,9 @@ impl<S: TphtStore<8>> Inner<S> {
     }
 
     fn alloc_tag(&mut self) -> u16 {
-        let tag = CALLBACK_TAG_FIRST | (self.next_tag & 0x7FFE);
-        self.next_tag = self.next_tag.wrapping_add(1) & 0x7FFE;
-        tag
+        let offset = self.next_tag & 0x7FFF;
+        self.next_tag = if offset >= CALLBACK_TAG_LAST - CALLBACK_TAG_FIRST { 0 } else { offset + 1 };
+        CALLBACK_TAG_FIRST + offset
     }
 }
 
