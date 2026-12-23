@@ -184,7 +184,24 @@ Evidence (host/QEMU only):
   reports `PCIe ECAM ok nvme=absent`, so no NVMe device was exercised here.
   Physical RV2 NVMe evidence remains pending A4.
 
-## 4. Blockers
+## 4. Revision drift during execution
+
+While Phase A0 was running, `origin/main` advanced from `0478475b` to
+`99fe1fd7`:
+
+- `48770653` `raspi4b: 1080p default and V3D atlas for full-screen GUI`
+- `ff3e10e5` `inst: readable TTF cells, in-GUI apply, and same-card deploy`
+  — touches `inst/src/{gui,lib,wizard}.rs`, `inst/src/widget/flow.rs`,
+  `r9-rebuild/src/bootstrap.rs`, and `r9-rebuild/tests/installer_routing.rs`
+- `99fe1fd7` `devcons: add #c/reboot and the raspi4b PM reset hook`
+
+The branch was based on `0478475b` during A0 and was rebased onto
+`99fe1fd7` for landing. The `ff3e10e5` same-card deploy work overlaps
+Phase B1 and the `installer_routing.rs` test touched there may clear the
+pre-existing failure recorded above; B1 must be re-grounded against the
+landed tip before starting.
+
+## 5. Blockers
 
 - **A0 hardware evidence (steps 3–4):** physical RV2 + 3.3 V UART at 115200 8N1
   are not attached to this host. Reproduction: `ls /dev/ttyUSB* /dev/ttyACM*
