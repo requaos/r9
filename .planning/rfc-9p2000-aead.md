@@ -291,7 +291,9 @@ The sender MUST bound each batch by the remaining request, advertised credit and
 
 #### **6.3.3 Tlease\_revoke / Rlease\_ack (134 / 135\)**
 
-Server-initiated callback emitted on Control with a server callback tag (0x8000..=0xFFFE), carrying qid\_path\[8\], lease\_gen\[8\], target\_mode\[1\], and affected 4 KB block ranges. Clients purge/flush matching blocks and reply with Rlease\_ack.
+Server-initiated callback emitted on Control with a server callback tag (0x8000..=0xFFFE). Its body is qid\_path\[8\], lease\_gen\[8\], target\_mode\[1\], num\_blocks\_le\[4\], followed by the remaining block-range bytes. Producers encode each affected 4 KB range as start\_le\[4\] followed by end\_le\[4\]. The current decoder takes all remaining bytes as block ranges; strict checked(num\_blocks \* 8) length validation is scheduled for P0 in `docs/9p2000-aead-improvements-implementation-plan.md`. Clients purge/flush matching blocks and reply with Rlease\_ack.
+
+Rlease\_ack carries qid\_path\[8\], lease\_gen\[8\], and client\_status\[1\]. Current producers emit status 0. Generation and status validation is scheduled for P5A in the implementation plan.
 
 > * **Per-Client Pooled Fencing:** If Rlease\_ack does not arrive within LEASE\_ACK\_TIMEOUT (default: 5 seconds), the server bumps the resource's lease\_generation and fences **only the unresponsive client\_id's lease table state**—preserving the shared node-to-node transport connection for all other pooled users and processes.
 
@@ -398,6 +400,8 @@ port/src/legacy\_9p.rs mediates cleartext connections negotiating "9P2000", "9P2
 > * **Phase 4 (2026-11-24/25, D-06..D-28, P1..P9):** Settled 28-byte little-endian envelope offsets; replaced per-FID HKDF with connection/direction HKDF \+ BLAKE3 transcript chaining; isolated EXT\_QID\_VOLATILITY from Qid.qtype (D-27); defined Trekey/Rrekey (138/139) and NOTAG (0xFFFF) in-band re-keying; established 1 \+ 64 \\cdot \\text{page\\\_idx} ChaCha20 block counters.  
 > * **Phase 5 (2026-11-25, CORR-03, D-07..D-13):** Replaced TPHT TinyPtr StatefulHandle with server-assigned 8-byte generational slab handles (ds/src/slab.rs \+ port/src/fid.rs, \#\!\[forbid(unsafe\_code)\], gen wrapping 65535 \-\> 1).  
 > * **Mesh & factotum Consolidation (2026-12-06):** Added MeshRouteHeader and 3-lane HKDF separation (Control, Metadata, BulkPage) with 64-packet datagram replay window; added 16-byte pre-allocation Header MAC ("r9 hdr mac") and FrameFlags conditional 4 KB alignment; disambiguated AFID\_REKEY (0xFFFFFFFD), FID\_CURRENT (0xFFFFFFFE), NOFID (0xFFFFFFFF), and server callback tags (0x8000..=0xFFFE); widened StatelessCap to 36 bytes (128-bit tag \+ authority\_id); converted EXT\_DEADLINE to relative nanosecond hop budgets; split ExtMask into mandatory (0..=7) and skippable advisory (8..=15) zones; settled D-16 on Noise\_IKpsk2\_25519\_ChaChaBLAKE3\_BLAKE3 via libstd\_r9 factotum; added aarch64 memory/SIMD parity profile alongside x86\_64.
+
+> * **Wire Documentation Alignment (2026-12-23):** Documented the existing Tlease\_revoke num\_blocks/range encoding and Rlease\_ack client\_status field. This records the implemented wire fields and does not introduce a new opcode or feature; strict range validation and generation/status handling remain assigned to their implementing phases.
 
 ### **A.2 Normative Verification Gate Pins**
 
