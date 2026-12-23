@@ -2892,4 +2892,238 @@ mod tests {
         assert!(credit > 0);
     }
 
+    use crate::ext::encode_ext_frame;
+    use crate::tlv::{EXT_SACK_NACK, SackNack};
+
+    const SACK_NACK_RECORD_HEX: &str =
+        "0800180008070605040302011817161514131211ffffffffffffffff00000000";
+    const STANDALONE_ACK_HEADER_HEX: &str = "3c0000008effff000000000000000000000000000000000000012000";
+
+    fn ack_exts() -> Exts {
+        Exts {
+            sack_nack: Some(SackNack {
+                cum_ack_seq: 0x0102_0304_0506_0708,
+                sack_bitmap: 0x1112_1314_1516_1718,
+                nack_seq: u64::MAX,
+            }),
+            ..Exts::default()
+        }
+    }
+
+    fn feature_greeting(offer: u32, msize: u32) -> Vec<u8> {
+        classic(&Msg::TversionFeature {
+            tag: NOTAG,
+            msize,
+            version: VERSION_EXTENDED.to_vec(),
+            feature_mask: offer,
+        })
+    }
+
+    fn serve_ack_stream(
+        input: Vec<u8>,
+        supported: u32,
+    ) -> (io::Result<()>, Vec<u8>, u32) {
+        let mut conn = Duplex { inbox: input, at: 0, outbox: Vec::new() };
+        let mut server = Server::<ExtSample>::new();
+        server.set_supported_features(supported);
+        let mut handler = ExtSample::new();
+        let result = server.serve(&mut conn, &mut handler);
+        (result, conn.outbox, server.negotiated_features())
+    }
+
+    #[test]
+    fn standalone_ack_envelope_is_exact_without_sealing() {
+        let exts = ack_exts();
+        assert_eq!(exts.encoded_len(), 32);
+        let frame = ext(&Msg::Tack { tag: NOTAG }, &exts);
+        assert_eq!(frame.len(), 60, "28-byte header + 32-byte record; the sealed frame adds a 16-byte MAC");
+        assert_eq!(hex(&frame[..28]), STANDALONE_ACK_HEADER_HEX);
+        assert_eq!(hex(&frame[28..]), SACK_NACK_RECORD_HEX);
+        let (msg, ext_frame) = decode_ext_msg(&frame).unwrap();
+        assert_eq!(msg, Msg::Tack { tag: NOTAG });
+        assert_eq!(ext_frame.typ, 142);
+        assert_eq!(ext_frame.tag, NOTAG);
+        assert_eq!(ext_frame.flags, 0);
+        assert_eq!(ext_frame.fid_handle, [0; 8]);
+        assert_eq!(ext_frame.ext_mask, EXT_SACK_NACK);
+        assert_eq!(ext_frame.ext_len, 32);
+        assert_eq!(ext_frame.exts, exts);
+        assert!(ext_frame.body.is_empty());
+    }
+
+    #[test]
+    fn extended_tack_and_rack_are_consumed_before_rpc_demux() {
+        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        let mut input = Vec::new();
+        input.extend_from_slice(&feature_greeting(features, 8192));
+        let exts = ack_exts();
+        input.extend_from_slice(&ext(&Msg::Tack { tag: NOTAG }, &exts));
+        input.extend_from_slice(&ext(&Msg::Rack { tag: NOTAG }, &exts));
+        input.extend_from_slice(&ext(
+            &Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            &Exts::default(),
+        ));
+        let (result, outbox, negotiated) = serve_ack_stream(input, features);
+        result.unwrap();
+        assert_eq!(negotiated, features);
+
+        let mut rest = outbox.as_slice();
+        let (rv, took) = Msg::decode(rest).unwrap();
+        match rv {
+            Msg::RversionFeature { feature_mask, .. } => assert_eq!(feature_mask, features),
+            other => panic!("expected RversionFeature, got {other:?}"),
+        }
+        rest = &rest[took..];
+        let mut replies = Vec::new();
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (msg, frame) = decode_ext_msg(&rest[..size]).unwrap();
+            assert!(!matches!(msg, Msg::Tack { .. } | Msg::Rack { .. }));
+            assert_eq!(frame.ext_mask & EXT_SACK_NACK, 0);
+            assert!(frame.exts.sack_nack.is_none());
+            replies.push(msg);
+            rest = &rest[size..];
+        }
+        assert_eq!(replies.len(), 1, "Tack/Rack must never be acknowledged");
+        assert!(matches!(replies[0], Msg::Rattach { tag: 1, .. }));
+    }
+
+    #[test]
+    fn legacy_peers_never_receive_tack_rack_or_sack_extensions() {
+        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        let mut input = Vec::new();
+        input.extend_from_slice(&feature_greeting(0, 8192));
+        input.extend_from_slice(&ext(
+            &Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            &Exts::default(),
+        ));
+        let (result, outbox, negotiated) = serve_ack_stream(input, features);
+        result.unwrap();
+        assert_eq!(negotiated, 0);
+
+        let mut rest = outbox.as_slice();
+        let (rv, took) = Msg::decode(rest).unwrap();
+        match rv {
+            Msg::RversionFeature { feature_mask, .. } => assert_eq!(feature_mask, 0),
+            other => panic!("expected RversionFeature, got {other:?}"),
+        }
+        rest = &rest[took..];
+        while !rest.is_empty() {
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (msg, frame) = decode_ext_msg(&rest[..size]).unwrap();
+            assert!(!matches!(msg, Msg::Tack { .. } | Msg::Rack { .. }));
+            assert_eq!(frame.ext_mask & EXT_SACK_NACK, 0);
+            assert!(frame.exts.sack_nack.is_none());
+            rest = &rest[size..];
+        }
+
+        // A legacy peer that tries to send EXT_SACK_NACK is refused.
+        let mut input = feature_greeting(0, 8192);
+        input.extend_from_slice(&ext(
+            &Msg::Tattach {
+                tag: 1,
+                fid: 1,
+                afid: NOFID,
+                uname: b"glenda".to_vec(),
+                aname: b"".to_vec(),
+            },
+            &ack_exts(),
+        ));
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "EXT_SACK_NACK was not negotiated");
+
+        // A legacy peer that tries to send Tack is refused before demux.
+        let mut input = feature_greeting(0, 8192);
+        input.extend_from_slice(&ext(&Msg::Tack { tag: NOTAG }, &ack_exts()));
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "tack/rack requires FEAT_SACK_NACK");
+    }
+
+    #[test]
+    fn malformed_tack_and_rack_frames_are_rejected() {
+        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+
+        let mut input = feature_greeting(features, 8192);
+        input.extend_from_slice(&ext(&Msg::Tack { tag: 7 }, &ack_exts()));
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "tack/rack requires NOTAG");
+
+        let mut input = feature_greeting(features, 8192);
+        input.extend_from_slice(&ext(&Msg::Rack { tag: 7 }, &ack_exts()));
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "tack/rack requires NOTAG");
+
+        let mut input = feature_greeting(features, 8192);
+        input.extend_from_slice(
+            &encode_ext_frame(142, NOTAG, [1; 8], 0, 0, &ack_exts(), &[]).unwrap(),
+        );
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "bad transport ack frame");
+
+        let mut input = feature_greeting(features, 8192);
+        input.extend_from_slice(&ext(&Msg::Tack { tag: NOTAG }, &Exts::default()));
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "bad transport ack frame");
+
+        let mut input = feature_greeting(features, 8192);
+        input.extend_from_slice(&encode_ext_frame(142, NOTAG, [0; 8], 0, 0, &ack_exts(), &[1]).unwrap());
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "a message that is not one");
+
+        let mut input = feature_greeting(features, 8192);
+        let mut frame = ext(&Msg::Tack { tag: NOTAG }, &ack_exts());
+        frame[7] |= HAS_PAYLOAD;
+        input.extend_from_slice(&frame);
+        let (result, _, _) = serve_ack_stream(input, features);
+        assert_eq!(result.unwrap_err().to_string(), "a message that is not one");
+    }
+
+    #[test]
+    fn server_direct_handling_gates_tack_and_rack() {
+        let mut server = Server::<Sample>::new();
+        assert_eq!(server.supported_features(), 0);
+        assert_eq!(server.negotiated_features(), 0);
+
+        // Direct RPC handling never dispatches or acknowledges Tack/Rack.
+        let (reply, exts) = server.handle_extended(Msg::Tack { tag: NOTAG }, &mut Sample::default());
+        assert_eq!(
+            reply,
+            Msg::Rerror { tag: NOTAG, ename: b"tack/rack requires FEAT_SACK_NACK".to_vec() }
+        );
+        assert_eq!(exts, Exts::default());
+
+        server.set_supported_features(FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK);
+        let offer = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        let (reply, _) = server.handle_extended(
+            Msg::TversionFeature {
+                tag: NOTAG,
+                msize: 8216,
+                version: VERSION.to_vec(),
+                feature_mask: offer,
+            },
+            &mut Sample::default(),
+        );
+        assert!(matches!(reply, Msg::RversionFeature { feature_mask, .. } if feature_mask == offer));
+        assert_eq!(server.negotiated_features(), offer);
+
+        let (reply, exts) = server.handle_extended(Msg::Tack { tag: NOTAG }, &mut Sample::default());
+        assert_eq!(
+            reply,
+            Msg::Rerror { tag: NOTAG, ename: b"bad fcall type".to_vec() }
+        );
+        assert_eq!(exts, Exts::default());
+    }
+
 }

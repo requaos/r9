@@ -1689,6 +1689,156 @@ mod tests {
         assert_eq!(frame.header.ext_mask, EXT_CAP_TOKEN);
     }
 
+    fn sack_nack() -> SackNack {
+        SackNack {
+            cum_ack_seq: 0x0102_0304_0506_0708,
+            sack_bitmap: 0x1112_1314_1516_1718,
+            nack_seq: u64::MAX,
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    const SACK_NACK_RECORD_HEX: &str =
+        "0800180008070605040302011817161514131211ffffffffffffffff00000000";
+
+    #[test]
+    fn sack_nack_extension_round_trips_and_skips_later_advisory_bits() {
+        let value = sack_nack();
+        let record = Extensions::encode_sack_nack(&value);
+        assert_eq!(record.len(), RECORD_SACK_NACK);
+        assert_eq!(LEN_SACK_NACK, 24);
+        assert_eq!(RECORD_SACK_NACK, 32);
+        assert_eq!(hex(&record), SACK_NACK_RECORD_HEX);
+        assert_eq!(SackNack::from_bytes(&value.to_bytes()), value);
+
+        let mut area = record.to_vec();
+        area.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = EXT_SACK_NACK | (1 << 9) | (1 << 10);
+        let exts = parse_extensions(mask, &area).unwrap();
+        assert_eq!(exts.sack_nack, Some(value));
+        assert_eq!(exts.skipped_advisory_mask, (1 << 9) | (1 << 10));
+        assert_eq!(exts.mask(), mask);
+    }
+
+    #[test]
+    fn sack_nack_extension_rejects_wrong_lengths_truncation_and_nonzero_padding() {
+        let record = Extensions::encode_sack_nack(&sack_nack());
+        for wrong_len in [0u16, 23, 25, 32] {
+            let mut bad = record;
+            bad[2..4].copy_from_slice(&wrong_len.to_le_bytes());
+            if wrong_len != 24 {
+                assert_eq!(
+                    parse_extensions(EXT_SACK_NACK, &bad),
+                    Err(MuxError::BadExtension),
+                    "len {wrong_len}"
+                );
+            }
+        }
+        assert_eq!(parse_extensions(EXT_SACK_NACK, &record[..24]), Err(MuxError::BadExtension));
+        assert_eq!(parse_extensions(EXT_SACK_NACK, &record[..31]), Err(MuxError::BadExtension));
+        let mut padding = record;
+        padding[31] = 1;
+        assert_eq!(parse_extensions(EXT_SACK_NACK, &padding), Err(MuxError::BadExtension));
+        let mut reserved = record;
+        reserved[1] = 1;
+        assert_eq!(parse_extensions(EXT_SACK_NACK, &reserved), Err(MuxError::BadExtension));
+        assert_eq!(parse_extensions(EXT_SACK_NACK, &[]), Err(MuxError::BadExtension));
+    }
+
+    #[test]
+    fn tack_and_rack_tags_require_the_negotiated_sack_feature() {
+        assert!(validate_tag(TACK, NOTAG, FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK).is_ok());
+        assert!(validate_tag(RACK, NOTAG, FEAT_SACK_NACK).is_ok());
+        assert_eq!(validate_tag(TACK, NOTAG, 0), Err(MuxError::InvalidTag));
+        assert_eq!(
+            validate_tag(TACK, NOTAG, FEAT_DATAGRAM_WINDOW),
+            Err(MuxError::InvalidTag)
+        );
+        assert_eq!(
+            validate_tag(RACK, NOTAG, FEAT_DATAGRAM_WINDOW),
+            Err(MuxError::InvalidTag)
+        );
+        assert_eq!(validate_tag(TACK, 7, FEAT_SACK_NACK), Err(MuxError::InvalidTag));
+        assert_eq!(validate_tag(142, NOTAG, FEAT_SACK_NACK), Ok(()));
+        assert_eq!(validate_tag(143, NOTAG, FEAT_SACK_NACK), Ok(()));
+        assert_eq!(validate_tag(116, NOTAG, 0), Ok(()));
+        assert_eq!(validate_tag(104, NOTAG, 0), Err(MuxError::InvalidTag));
+        assert_eq!(validate_tag(116, 0, 0), Err(MuxError::InvalidTag));
+
+        let record = Extensions::encode_sack_nack(&sack_nack());
+        let (mut client, mut server) = pair();
+        let mut rejected = vec![0u8; 256];
+        assert_eq!(
+            client.seal(
+                MeshLane::Metadata,
+                TACK,
+                NOTAG,
+                [0; 8],
+                EXT_SACK_NACK,
+                &record,
+                &[],
+                &mut rejected
+            ),
+            Err(MuxError::InvalidTag)
+        );
+        assert!(client.is_closed());
+
+        let (mut client, mut _server) = pair();
+        client.set_negotiated_features(FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK);
+        let mut out = vec![0u8; 256];
+        let n = client
+            .seal(MeshLane::Metadata, TACK, NOTAG, [0; 8], EXT_SACK_NACK, &record, &[], &mut out)
+            .unwrap();
+        assert_eq!(n, 76);
+        // A peer that did not negotiate the feature refuses the same frame.
+        let mut wire = out[..n].to_vec();
+        expect_err(server.open(MeshLane::Metadata, &mut wire), MuxError::InvalidTag);
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn standalone_ack_is_a_byte_exact_76_byte_metadata_record() {
+        let value = sack_nack();
+        let record = Extensions::encode_sack_nack(&value);
+        let (mut client, mut server) = pair();
+        let features = FEAT_DATAGRAM_WINDOW | FEAT_SACK_NACK;
+        client.set_negotiated_features(features);
+        server.set_negotiated_features(features);
+        let mut out = vec![0u8; 128];
+        let n = client
+            .seal(MeshLane::Metadata, TACK, NOTAG, [0; 8], EXT_SACK_NACK, &record, &[], &mut out)
+            .unwrap();
+        assert_eq!(n, 76);
+        assert_eq!(
+            packet_len(RECORD_SACK_NACK, 0, 76),
+            Ok(76)
+        );
+        assert_eq!(packet_len(RECORD_SACK_NACK, 0, 75), Err(MuxError::PacketTooLarge));
+        out.truncate(n);
+        assert_eq!(
+            hex(&out[..HEADER_LEN]),
+            "4c0000008effff000000000000000000000000000000000000012000"
+        );
+        assert_eq!(&out[HEADER_LEN..HEADER_LEN + 32], &record);
+        let keys = lane::derive_lanes(&Key::from_bytes(SECRET), &TRANSCRIPT, 0);
+        let mac = keys.c2s[MeshLane::Metadata as usize].header_mac(&out[..60]);
+        assert_eq!(&out[60..76], &mac);
+        let mut wire = out.clone();
+        let frame = server.open(MeshLane::Metadata, &mut wire).unwrap();
+        assert_eq!(frame.header.typ, TACK);
+        assert_eq!(frame.header.tag, NOTAG);
+        assert_eq!(frame.header.flags, 0);
+        assert_eq!(frame.header.fid_handle, [0; 8]);
+        assert_eq!(frame.header.ext_mask, EXT_SACK_NACK);
+        assert_eq!(frame.header.ext_len, 32);
+        assert_eq!(frame.extensions.sack_nack, Some(value));
+        assert!(frame.body.is_empty());
+    }
+
     #[test]
     fn a_second_short_read_is_not_treated_as_eof() {
         struct Chunked {

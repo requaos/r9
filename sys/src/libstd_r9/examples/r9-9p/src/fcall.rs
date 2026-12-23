@@ -1207,6 +1207,8 @@ mod tests {
                 lease_gen: 2,
                 client_status: 0,
             },
+            Msg::Tack { tag: NOTAG },
+            Msg::Rack { tag: NOTAG },
         ]
     }
 
@@ -1217,7 +1219,7 @@ mod tests {
             "Rflush", "Twalk", "Rwalk", "Topen", "Ropen", "Tcreate", "Rcreate", "Tread", "Rread",
             "Twrite", "Rwrite", "Tclunk", "Rclunk", "Tremove", "Rremove", "Tstat", "Rstat",
             "Twstat", "Rwstat", "Tcompound", "Rcompound", "Tstream", "Rstream", "Tlease_revoke",
-            "Rlease_ack",
+            "Rlease_ack", "Tack", "Rack",
         ];
         let mut seen = Vec::new();
         for n in 0..=255u8 {
@@ -1231,17 +1233,32 @@ mod tests {
         }
         let mut expected: Vec<u8> = (100..=127).filter(|&n| n != 106).collect();
         expected.extend(130..=135);
+        expected.extend(142..=143);
         assert_eq!(seen.iter().map(|&(n, _)| n).collect::<Vec<_>>(), expected);
         assert_eq!(seen.iter().map(|&(_, name)| name).collect::<Vec<_>>(), names.to_vec());
         for t in [Type::Tversion, Type::Tattach, Type::Twstat, Type::Tcompound, Type::Tstream] {
             assert!(t.is_request());
             assert_eq!(t.reply().map(|r| r.number()), Some(t.number() + 1));
         }
-        for t in [Type::Rerror, Type::Rwstat, Type::Rcompound, Type::Rstream, Type::RleaseAck] {
+        for t in [
+            Type::Rerror,
+            Type::Rwstat,
+            Type::Rcompound,
+            Type::Rstream,
+            Type::RleaseAck,
+            Type::Rack,
+        ] {
             assert!(!t.is_request());
             assert_eq!(t.reply(), None);
         }
         assert_eq!(Type::Tversion.to_string(), "Tversion");
+        assert_eq!(Type::Tack.number(), 142);
+        assert!(Type::Tack.is_request());
+        assert_eq!(Type::Tack.reply(), Some(Type::Rack));
+        assert_eq!(Type::Tack.name(), "Tack");
+        assert_eq!(Type::Rack.number(), 143);
+        assert_eq!(Type::Rack.name(), "Rack");
+        assert_eq!(Type::Rack.to_string(), "Rack");
     }
 
     #[test]
@@ -1526,6 +1543,70 @@ mod tests {
         assert!(Qid::new(Qid::QTDIR | Qid::QTAPPEND, 0, 0).is_dir());
         assert!(!Qid::new(Qid::QTAPPEND, 0, 0).is_dir());
     }
+    #[test]
+    fn tack_and_rack_are_empty_bodies_and_pin_the_wire_bytes() {
+        let tack = Msg::Tack { tag: NOTAG };
+        assert_eq!(hex(&tack.to_vec().unwrap()), "070000008effff");
+        assert_eq!(tack.encoded_size(), Some(7));
+        assert_eq!(tack.encode_body_vec(), Some(Vec::new()));
+        assert_eq!(Msg::decode(&tack.to_vec().unwrap()), Some((tack.clone(), 7)));
+
+        let rack = Msg::Rack { tag: NOTAG };
+        assert_eq!(hex(&rack.to_vec().unwrap()), "070000008fffff");
+        assert_eq!(rack.encoded_size(), Some(7));
+        assert_eq!(rack.encode_body_vec(), Some(Vec::new()));
+        assert_eq!(Msg::decode(&rack.to_vec().unwrap()), Some((rack.clone(), 7)));
+
+        let mut trailing = tack.to_vec().unwrap();
+        trailing.push(0);
+        trailing[..4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(Msg::decode(&trailing).is_none());
+        assert!(Msg::decode_body(Type::Tack.number(), NOTAG, &[0]).is_none());
+        assert!(Msg::decode_body(Type::Rack.number(), NOTAG, &[0]).is_none());
+    }
+
+    #[test]
+    fn notag_rules_are_feature_gated_for_tack_and_rack_only() {
+        assert!(notag_legal_for(Type::Tversion, 0));
+        assert!(notag_legal_for(Type::Rversion, 0));
+        assert!(notag_legal_for(Type::Tread, 0));
+        assert!(notag_legal_for(Type::Tcompound, 0));
+        assert!(notag_legal_for(Type::Tstream, 0));
+        assert!(!notag_legal_for(Type::Tattach, 0));
+        assert!(!notag_legal_for(Type::TleaseRevoke, 0));
+        assert!(!notag_legal_for(Type::Tack, 0));
+        assert!(!notag_legal_for(Type::Rack, 0));
+        assert!(!notag_legal_for(Type::Tack, FEAT_DATAGRAM_WINDOW));
+        assert!(notag_legal_for(Type::Tack, FEAT_SACK_NACK));
+        assert!(notag_legal_for(Type::Rack, FEAT_SACK_NACK));
+        assert!(Type::Tack.notag_legal(FEAT_SACK_NACK));
+        assert!(!Msg::Tack { tag: NOTAG }.notag_legal(0));
+
+        let tack = Msg::Tack { tag: NOTAG };
+        assert!(tack.validate_tag(FEAT_SACK_NACK).is_ok());
+        assert!(tack.validate_tag(0).is_err());
+        assert!(tack.validate_tag(FEAT_DATAGRAM_WINDOW).is_err());
+        assert!(Msg::Rack { tag: NOTAG }.validate_tag(FEAT_SACK_NACK).is_ok());
+        assert!(Msg::Rack { tag: NOTAG }.validate_tag(0).is_err());
+
+        // Standalone decode still parses the tag; semantic validation refuses misuse.
+        let non_notag = Msg::Tack { tag: 7 };
+        let bytes = non_notag.to_vec().unwrap();
+        assert_eq!(Msg::decode(&bytes), Some((non_notag, 7)));
+        assert!(Msg::Tack { tag: 7 }.validate_tag(FEAT_SACK_NACK).is_err());
+
+        let version = Msg::Tversion { tag: NOTAG, msize: 8216, version: VERSION.to_vec() };
+        assert!(version.validate_tag(0).is_ok());
+        let attach = Msg::Tattach {
+            tag: NOTAG,
+            fid: 0,
+            afid: NOFID,
+            uname: b"glenda".to_vec(),
+            aname: Vec::new(),
+        };
+        assert!(attach.validate_tag(0).is_err());
+    }
+
     #[test]
     fn extended_messages_pin_the_oracle_wire_bytes() {
         let msg = Msg::Tstream {

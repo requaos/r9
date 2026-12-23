@@ -366,4 +366,104 @@ mod tests {
             Err("tlv: record type out of order")
         );
     }
+
+    fn sack_nack() -> SackNack {
+        SackNack {
+            cum_ack_seq: 0x0102_0304_0506_0708,
+            sack_bitmap: 0x1112_1314_1516_1718,
+            nack_seq: u64::MAX,
+        }
+    }
+
+    const SACK_NACK_RECORD_HEX: &str =
+        "0800180008070605040302011817161514131211ffffffffffffffff00000000";
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sack_nack_round_trips_as_a_32_byte_record() {
+        let value = sack_nack();
+        let raw = value.to_bytes();
+        assert_eq!(raw.len(), LEN_SACK_NACK);
+        assert_eq!(LEN_SACK_NACK, 24);
+        assert_eq!(RECORD_SACK_NACK, 32);
+        assert_eq!(record_len(LEN_SACK_NACK), 32);
+        assert_eq!(SackNack::from_bytes(&raw), value);
+
+        let exts = Exts { sack_nack: Some(value), ..Exts::default() };
+        assert_eq!(exts.mask(), EXT_SACK_NACK);
+        assert_eq!(exts.encoded_len(), RECORD_SACK_NACK);
+        let mut area = Vec::new();
+        encode(&exts, &mut area);
+        assert_eq!(area.len(), exts.encoded_len());
+        assert_eq!(hex(&area), SACK_NACK_RECORD_HEX);
+        let back = parse(exts.mask(), &area).unwrap();
+        assert_eq!(back, exts);
+        assert_eq!(back.sack_nack, Some(value));
+
+        let both = Exts {
+            deadline: Some(5_000_000),
+            sack_nack: Some(value),
+            ..Exts::default()
+        };
+        assert_eq!(both.encoded_len(), record_len(LEN_DEADLINE) + RECORD_SACK_NACK);
+        let mut area = Vec::new();
+        encode(&both, &mut area);
+        assert_eq!(area.len(), both.encoded_len());
+        assert_eq!(parse(both.mask(), &area).unwrap(), both);
+    }
+
+    #[test]
+    fn sack_nack_rejects_wrong_lengths_truncation_and_nonzero_padding() {
+        let area = {
+            let mut area = Vec::new();
+            encode(&Exts { sack_nack: Some(sack_nack()), ..Exts::default() }, &mut area);
+            area
+        };
+        for wrong_len in [0u16, 23, 25, 32] {
+            let mut bad = area.clone();
+            bad[2..4].copy_from_slice(&wrong_len.to_le_bytes());
+            if wrong_len != 24 {
+                assert_eq!(
+                    parse(EXT_SACK_NACK, &bad),
+                    Err("tlv: wrong value length"),
+                    "len {wrong_len}"
+                );
+            }
+        }
+
+        assert_eq!(parse(EXT_SACK_NACK, &area[..24]), Err("tlv: record value truncated"));
+        assert_eq!(
+            parse(EXT_SACK_NACK, &area[..area.len() - 1]),
+            Err("tlv: area length is not a multiple of 8")
+        );
+        let mut padding = area.clone();
+        padding[31] = 1;
+        assert_eq!(parse(EXT_SACK_NACK, &padding), Err("tlv: nonzero padding byte"));
+        let mut reserved = area.clone();
+        reserved[1] = 1;
+        assert_eq!(parse(EXT_SACK_NACK, &reserved), Err("tlv: nonzero reserved byte"));
+        assert_eq!(
+            parse(EXT_SACK_NACK, &area[..16]),
+            Err("tlv: record value truncated")
+        );
+        assert_eq!(parse(EXT_SACK_NACK, &[]), Err("tlv: set bit has no record"));
+        assert_eq!(parse(EXT_DEADLINE | EXT_SACK_NACK, &area), Err("tlv: record type not in mask"));
+    }
+
+    #[test]
+    fn sack_nack_is_typed_while_later_advisory_bits_still_skip() {
+        let mut area = Vec::new();
+        encode(&Exts { sack_nack: Some(sack_nack()), ..Exts::default() }, &mut area);
+        area.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
+        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = EXT_SACK_NACK | (1 << 9) | (1 << 10);
+        let exts = parse(mask, &area).unwrap();
+        assert_eq!(exts.sack_nack, Some(sack_nack()));
+        assert_eq!(exts.skipped_advisory_mask, (1 << 9) | (1 << 10));
+        assert_eq!(exts.mask(), mask);
+        assert_eq!(exts.encoded_len(), RECORD_SACK_NACK + 8 + 8);
+    }
 }
