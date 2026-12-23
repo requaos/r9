@@ -25,6 +25,8 @@ wgpu = { workspace = true }
 
 [dev-dependencies]
 r9term-android-ffi = { path = "../r9term-android-ffi" }
+cpusrv = { path = "../../../../sys/src/libstd_r9/examples/cpusrv" }
+factotum = { path = "../../../../sys/src/libstd_r9/examples/factotum" }
 
 [[bin]]
 name = "r9term-desktop"
