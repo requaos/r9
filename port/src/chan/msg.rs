@@ -777,6 +777,7 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             num_blocks,
             block_ranges,
         } => {
+            lease_ranges_len(*num_blocks, block_ranges.len())?;
             p64(out, *qid_path);
             p64(out, *lease_gen);
             out.push(*target_mode);
@@ -818,6 +819,18 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             generation,
             confirm,
         } => encode_rekey(out, *kind, *generation, confirm)?,
+    }
+    Ok(())
+}
+
+/// `Tlease_revoke` carries exactly `num_blocks` eight-byte ranges.
+fn lease_ranges_len(num_blocks: u32, len: usize) -> crate::Result<()> {
+    let expected = usize::try_from(num_blocks)
+        .ok()
+        .and_then(|n| n.checked_mul(8))
+        .ok_or("chan: TleaseRevoke block count overflows")?;
+    if len != expected {
+        return Err("chan: TleaseRevoke block_ranges length mismatch");
     }
     Ok(())
 }
@@ -1077,13 +1090,20 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
             chunk_seq: cur.u64()?,
             data: take_data(&mut cur)?,
         },
-        wire::TLEASE_REVOKE => Msg::TleaseRevoke {
-            qid_path: cur.u64()?,
-            lease_gen: cur.u64()?,
-            target_mode: cur.u8()?,
-            num_blocks: cur.u32()?,
-            block_ranges: cur.rest(),
-        },
+        wire::TLEASE_REVOKE => {
+            let qid_path = cur.u64()?;
+            let lease_gen = cur.u64()?;
+            let target_mode = cur.u8()?;
+            let num_blocks = cur.u32()?;
+            lease_ranges_len(num_blocks, cur.remaining())?;
+            Msg::TleaseRevoke {
+                qid_path,
+                lease_gen,
+                target_mode,
+                num_blocks,
+                block_ranges: cur.rest(),
+            }
+        }
         wire::RLEASE_ACK => Msg::RleaseAck {
             qid_path: cur.u64()?,
             lease_gen: cur.u64()?,
