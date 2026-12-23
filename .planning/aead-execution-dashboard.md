@@ -261,13 +261,61 @@ P5B builds additively on P5A's `FEAT_BURST_FENCED_WRITES` wiring (fence TLV, `Ts
 | `e5e0aa49` | `aead/integration` | xtask registration: `aead_p5b_burst` (52 legs default/scalar) | `aead-wave3-test9p-1.log`, `aead-wave3-test9p-2.log` PASS |
 | `8fd71498` | `aead/wave3-docs` | P5B RFC §7.2/§11.5 + Appendix A.1-A.3, threat model §11, HowItWorks Wave 3 subsection | docs |
 
-## Wave 4 — P6A / P6C (planned / next)
+## Wave 4 — P6A / P6C (integrated 2026-12-23)
 
-Status: **planned/next; not implemented and not claimed current.** Dependencies on P5B (Phase 28) are satisfied on `aead/integration` at `e5e0aa49`, but no P6A/P6C code, gates, or RFC/status claims have landed. Owner `port/src` diff approval/main landing and venue evidence for Waves 1–3 remain pending before Wave 4 dispatch.
+Base: `cf60622d` (Wave 3 docs landed; P0–P5B complete and verified). Wave 4 integration HEAD: `c3d838a8` (`aead/integration`).
 
-| Workstream | Phase / Requirement | Planned scope | Gates (not yet implemented) | Status |
+| Workstream | Branch / worktree | Owner | Exclusive files | Status |
 |---|---|---|---|---|
-| P6A rank-private checkpoint sharding | Phase 29 / `AEAD-09` | Mount configuration for `(run_id, rank, layer_count)` with domain-separated BLAKE3 layer selection; segment names include run/rank; route creates to the selected layer instead of first eligible `MCREATE`; `Tcompound(Walk -> Create)` then separate `Tstream`/`Twrite`; ordinary file I/O stays on the selected layer; degraded selected layer returns an error rather than silently relocating; explicit non-reconstruction rule (no shared-file merging) | `aead_checkpoint_rank_private_shard_mapping`, `aead_checkpoint_create_then_stream_preserves_compound_contract`, `aead_checkpoint_never_merges_same_name_file_contents`, `aead_checkpoint_degraded_selected_layer_fails_cleanly` | Planned / next — not started |
-| P6C I/O forwarding aggregation | Phase 30 / `AEAD-10` | Upstream `ExportVfs` client adapter with per-principal capability isolation and authenticated upstream sessions; bounded forwarding queues/batching that preserve overlapping-write order; distinct completion tiers; `Tsync` drains proxy queue and completes only after upstream Durable Commit; sticky upstream failures; lease generation fences preventing stale forwarding after ownership change; proxy restart/failure handling | `aead_forwarding_preserves_principal_and_overlap_order`, `aead_forwarding_queue_and_backpressure_are_bounded`, `aead_forwarding_tsync_waits_for_upstream_durable_commit`, `aead_forwarding_stale_generation_is_rejected`, `aead_forwarding_failure_never_returns_false_success` | Planned / next — not started |
+| P6A rank-private checkpoint sharding | `aead/p6a` / `/Users/neilskinner/code/r9-wt-aead-p6a` | P6A owner | `port/src/{union,namec,pgrp,devmnt,exportfs,aead_loop}.rs`, `port/tests/aead_p6a_sharding.rs` | DONE on `aead/integration` (commits `5f748399` RED pins, `50e2f638` implementation, `c3d838a8` xtask registration; 4/4 P6A gates host PASS default + scalar; no wire feature bit/opcode/TLV; mount options programmatic via `Pgrp::bind_with_options`/`set_checkpoint_config`, not `mount(2)` flags; in-process multi-target harness only; owner port diff approval/main landing pending; q35/multi-QEMU venue GATE-VENUE outstanding) |
+| P6C I/O forwarding aggregation | `aead/p6c` / `/Users/neilskinner/code/r9-wt-aead-p6c` | P6C owner | `port/src/{forward,exportfs,chan/transport,lib}.rs`, `port/tests/aead_p6c_forward.rs` | DONE on `aead/integration` (commits `9746c32e` RED pins, `c56a607c` implementation, `c3d838a8` xtask registration; 5/5 P6C gates plus supporting tracer/revoke-barrier/restart pins host PASS default + scalar; reuses negotiated `FEAT_BURST_FENCED_WRITES` default-disabled/explicit proxy; no new wire feature/opcode/TLV; in-process real `ExportSession`/sealed `Session` fixtures only; owner port diff approval/main landing pending; two-node forwarding venue GATE-VENUE outstanding) |
 
-P6B (future shared-file reconstruction) remains intentionally unplanned and requires a separately locked manifest specification; it is not part of Wave 4.
+P6A adds no wire feature bit, opcode, or TLV and is selected only by explicit checkpoint mount policy; unconfigured mounts keep legacy first-eligible-`MCREATE` union behavior and no segment renaming. P6C adds `port/src/forward.rs` (`#[forbid(unsafe_code)]`) and additive `ExportVfs::{on_lease_fence, sync_fenced}` hooks; it adds no new wire feature/opcode/TLV and requires explicit proxy construction over an authenticated upstream session with negotiated `FEAT_BURST_FENCED_WRITES`. P6B (future shared-file reconstruction) remains intentionally unplanned and requires a separately locked manifest specification; it is not claimed implemented and is not part of Wave 4.
+
+### Wave 4 gate status (P6A 4/4, P6C 5/5 + supporting pins — host PASS, default + scalar)
+
+- [x] P6A: `aead_checkpoint_rank_private_shard_mapping`
+- [x] P6A: `aead_checkpoint_create_then_stream_preserves_compound_contract`
+- [x] P6A: `aead_checkpoint_never_merges_same_name_file_contents`
+- [x] P6A: `aead_checkpoint_degraded_selected_layer_fails_cleanly`
+- [x] P6C: `aead_forwarding_preserves_principal_and_overlap_order`
+- [x] P6C: `aead_forwarding_queue_and_backpressure_are_bounded`
+- [x] P6C: `aead_forwarding_tsync_waits_for_upstream_durable_commit`
+- [x] P6C: `aead_forwarding_stale_generation_is_rejected`
+- [x] P6C: `aead_forwarding_failure_never_returns_false_success`
+- [x] P6C supporting: `aead_forwarding_vertical_tracer_write_tsync_upstream_durable_commit`
+- [x] P6C supporting: `aead_forwarding_revoke_barrier_drains_and_syncs_before_ack`
+- [x] P6C supporting: `aead_forwarding_proxy_restart_preserves_identity_and_ordering`
+
+### Wave 4 verification
+
+| Check | Run 1 | Run 2 | Notes |
+|---|---|---|---|
+| `aead_p6a_sharding` (default + scalar) | PASS (`/Users/neilskinner/code/r9/target/aead-wave4-docs-p6-tests.log`) | PASS (`/Users/neilskinner/code/r9/target/aead-wave4-docs-p6-tests-run2.log`) | `port/tests/aead_p6a_sharding.rs` 4/4 gates in default and scalar backends (two runs) |
+| `aead_p6c_forward` (default + scalar) | PASS (`/Users/neilskinner/code/r9/target/aead-wave4-docs-p6-tests.log`) | PASS (`/Users/neilskinner/code/r9/target/aead-wave4-docs-p6-tests-run2.log`) | `port/tests/aead_p6c_forward.rs` 8/8 (five gates + vertical tracer/revoke-barrier/restart pins) in default and scalar backends (two runs) |
+| P6A/P6C xtask registration | PASS (`c3d838a8`) | - | `aead_p6a_sharding`, `aead_p6c_forward` registered in `xtask/src/test9p.rs` (56 legs total with default/scalar twins); `cargo xtask gate --full` wiring unchanged / no new gate target required |
+| full clean-worktree `cargo xtask test-9p` | final-verify/owner handoff | - | P6A/P6C targets registered and targeted host gate runs green; full-suite clean-worktree pass remains final verification/owner handoff |
+| `git diff --check` | PASS | PASS | docs landing on `aead/wave4-docs`; no new unsafe sites/modules in P6A/P6C diffs (UNSAFE-AUDIT unchanged; new `forward.rs` forbids unsafe) |
+| q35 boot-to-rio golden | GATE-VENUE/not run | GATE-VENUE/not run | QEMU venue evidence outstanding |
+| real multi-QEMU checkpoint venue (P6A) | GATE-VENUE/not run | GATE-VENUE/not run | In-process multi-target host harness passes; venue outstanding |
+| real two-node forwarding + proxy-process wire restart (P6C) | GATE-VENUE/not run | GATE-VENUE/not run | In-process real `ExportSession`/sealed `Session` host fixtures pass; venue outstanding |
+
+**Wave 4 status note.** P6A (Phase 29) and P6C (Phase 30) are complete on `aead/integration` 2026-12-23 with host gates green and default/legacy behavior unchanged (`IMPLEMENTED_FEATURES = 0`, default policies zero; P6A mount policy programmatic; P6C reuses `FEAT_BURST_FENCED_WRITES` behind explicit proxy construction). Honest limits: P6A mount options are not yet wired through architecture `mount(2)` syscall flags and use an in-process multi-target harness; P6C host gates use in-process real `ExportSession`/sealed `Session` fixtures and there is no real two-node forwarding or on-wire proxy-process crash/restart test (GATE-VENUE outstanding); P6C adds no P6B shared-file reconstruction, metadata multipath, pager prefetch, or fake asynchronous success. Owner `port/src` diff approval and `main` landing are pending; all venue gate evidence remains outstanding. Docs: RFC §7.1/§8.1/§8.2/§11.6/§11.7 and Appendix A.1-A.3, `docs/threat-model.md` §12, `HowItWorks.md` Wave 4 subsections, `UNSAFE-AUDIT.md` unchanged.
+
+### Wave 4 integration log
+
+| Commit | Source | Contents | Tests |
+|---|---|---|---|
+| `9746c32e` | `aead/p6c` | P6C RED gate pins: principal/capability isolation, overlap order/coalescing, bounded queues, Tsync durability, stale generation/fence, sticky failures, revoke barrier, restart/reconnect | RED |
+| `c56a607c` | `aead/p6c` | P6C implementation: `forward.rs` upstream `ExportVfs` adapter + bounded aggregation proxy, `ExportVfs::{on_lease_fence, sync_fenced}` hooks, authenticated identity accessors | 5/5 P6C gates + supporting pins host PASS |
+| `5f748399` | `aead/p6a` | P6A RED gate pins: rank-private mapping, compound create-then-stream contract, no same-name content merge, degraded selected layer refusal | RED |
+| `50e2f638` | `aead/p6a` | P6A implementation: `CheckpointMountConfig` validation/options parser + BLAKE3 selection, run/rank segment names, `namec` selected-layer walk/create, `Pgrp` option/config plumbing, compound walk-create/lease handling, degraded layer refusal | 4/4 P6A gates host PASS |
+| `c3d838a8` | `aead/integration` | xtask registration: `aead_p6a_sharding`, `aead_p6c_forward` (56 legs default/scalar) | host verification |
+| docs landing | `aead/wave4-docs` | P6A/P6C RFC §7.1/§8.1/§8.2/§11.6/§11.7 + Appendix A.1-A.3, threat model §12 Wave 4, HowItWorks Wave 4 subsections, planning status/STATE final record | docs |
+
+## Program completion summary (2026-12-23)
+
+- **Completed on `aead/integration` (not `main`):** all program phases P0–P6C — Phase 21 (P0 Common Protocol Foundations, `AEAD-01`), Phase 22 (P1 Reliable Datagram BulkPage, `AEAD-02`), Phase 23 (P2 BulkPage Multipath Scheduling and Failover, `AEAD-03`), Phase 24 (P3 RAS Callbacks and Binary Producers, `AEAD-04`), Phase 25 (P4A Pager Integrity Manifests and Recovery, `AEAD-05`), Phase 26 (P4B NUMA-Local Allocation, `AEAD-06`), Phase 27 (P5A Lease Correctness and Durable Sync, `AEAD-07`), Phase 28 (P5B NVMe Burst Journal and Asynchronous Drain, `AEAD-08`), Phase 29 (P6A Rank-Private Checkpoint Sharding, `AEAD-09`), and Phase 30 (P6C I/O Forwarding Aggregation, `AEAD-10`). Host gates for every phase are green with default + scalar crypto backends; legacy/default behavior remains unchanged (`IMPLEMENTED_FEATURES = 0`, default mount/server policies zero).
+- **Explicitly future:** P6B shared-file reconstruction is not implemented and has no GSD phase or requirement ID. It requires a separately locked manifest specification covering logical-to-physical byte-range mapping, manifest versioning/authority/crash consistency/snapshot semantics, concurrent rank publication, read assembly/short reads/holes/degraded shards, lease/generation and burst-buffer interaction, and partial-publication recovery. Roaring name filters and deterministic union hashing are not substitutes.
+- **Owner and venue-only outstanding items:** owner `port/src` cumulative diff approval and `main` landing (not pushed); q35 boot-to-rio golden gate venue evidence for the program (GATE-VENUE); P4B firmware-topology venue evidence beyond synthetic ACPI/DT fixtures; P5B real hardware `#S`/NVMe power-cut venue run (host fault-injecting models only; GATE-VENUE); P6A real multi-QEMU checkpoint venue (in-process multi-target harness only; GATE-VENUE); P6C real two-node forwarding and on-wire proxy-process crash/restart venue (in-process real `ExportSession`/sealed `Session` fixtures only; GATE-VENUE).
+- **Policy/integration limits carried forward (not new venue gates):** P6A checkpoint options are programmatic via `Pgrp::bind_with_options`/`set_checkpoint_config` and not yet wired through architecture `mount(2)` syscall flags; P5B `MNT_BURST_BUFFER` is programmatic (`Mnt::set_mount_flags`/`attach_burst_buffer`) and recovery is API-only; P4A mount-specific `PageRefetcher` registration remains policy integration; P6C adds no metadata multipath, asynchronous pager prefetch, or P6B reconstruction, and claims no `AuthoritativeCommit`.
