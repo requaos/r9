@@ -55,6 +55,33 @@ carries the full procedure/evidence columns.
   `gates/installer/validate-fixtures.sh`. Evidence: required docs, scripts,
   checklist and negative-matrix fixture structure valid.
 
+- **A32** — Factory-reset staging and reset primitives:
+  `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test factory_flow`
+  and `cargo test --manifest-path sys/src/libstd_r9/examples/r9-rebuild/Cargo.toml --test factory_reset`.
+  Evidence: `r9-rebuild` accepts the stage produced by `inst` and seeds its
+  config/packages/staged mesh identity/vault; bad package signatures never
+  invoke the destructive command; full NVRAM erase, old-passphrase rejection,
+  real partition/Fossil/Venti formatting, power-loss checkpoints and staged
+  mesh/live-genesis identity agreement pass.
+- **A33** — Mesh and enrolled desktop login:
+  `cargo test --manifest-path sys/src/libstd_r9/examples/meshsetup/Cargo.toml`,
+  `cargo test --manifest-path tools/r9term/Cargo.toml -p r9term-desktop -p r9term-proto`
+  and `cargo test --manifest-path sys/src/libstd_r9/examples/cpusrv/Cargo.toml e2e::`.
+  Evidence: idempotent create/invite/activate/verify/join, restrictive modes,
+  secret redaction, enrolled handshake presents stored cert/static secret,
+  pinned and `profile-v2` unchanged; real cpusrv e2e handshake suite passes.
+- **A34** — Networking and remote package negatives:
+  `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test network --test remote_pkg`.
+  Evidence: per-NIC DHCPv4, IPv6 SLAAC/RA, wired+wireless coexistence, route
+  precedence, distinct connectivity stages, signed `R9PKG01` verification,
+  bad signature/trust/architecture/BLAKE3/source-tree, unreachable source,
+  insufficient space, `.part` resume and manifest verification.
+- **A35** — GUI/TUI/catalog/layout host coverage:
+  `TMPDIR=/tmp cargo test --manifest-path sys/src/libstd_r9/examples/inst/Cargo.toml --test widget --test gui --test tui --test layout_editor`.
+  Evidence: shared catalog/reverse index/provenance/cascade warnings, masked
+  secrets, real glyph sprites, desktop review/reset, nine steps, mouse/keyboard,
+  pure mock-rio layout normalized geometry/multi-resolution/schema validation.
+
 ### First-boot routing (`first-boot`)
 
 - **A06** Composed — pristine image boots `gen-0000` automatically; serial

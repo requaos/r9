@@ -85,7 +85,7 @@ fn build_config(state: &NetworkState) -> Result<NetworkConfig, String> {
                 }
             }
         }
-        config.set_ipv6_link_local(&nic.name, nic.ipv6_link_local)?;
+        config.set_ipv6_link_local(&nic.name, nic.ipv6_link_local && nic.ipv6_slaac)?;
         if let Some(wifi) = &nic.wifi
             && !wifi.ssid.trim().is_empty()
         {
@@ -98,6 +98,7 @@ fn build_config(state: &NetworkState) -> Result<NetworkConfig, String> {
             config.set_wifi(&nic.name, settings)?;
         }
     }
+    config.ipv6_slaac = state.nics.iter().any(|nic| nic.ipv6_slaac);
     if !state.nameservers.is_empty() {
         config.set_nameservers(state.nameservers.clone())?;
     }

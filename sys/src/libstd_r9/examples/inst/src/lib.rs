@@ -188,9 +188,23 @@ pub fn parse_args(raw: &[String]) -> Result<InstOptions, String> {
 fn read_installer_manifest_pkg_pubkey(root: &str) -> Option<String> {
     let base = Path::new(root);
     let path = base.join("cfg/r9/generations/gen-0000/installer.manifest");
-    let text = fs::read_to_string(path).ok()?;
-    text.lines().find_map(|line| {
-        line.strip_prefix("pkg_pubkey=").map(|value| value.trim().to_owned()).filter(|v| !v.is_empty())
+    if let Ok(text) = fs::read_to_string(path)
+        && let Some(value) = text.lines().find_map(|line| {
+            line.strip_prefix("pkg_pubkey=")
+                .map(|value| value.trim().to_owned())
+                .filter(|value| value.len() == 64)
+        })
+    {
+        return Some(value);
+    }
+    let config = fs::read_to_string(base.join("cfg/r9/configuration.nix")).ok()?;
+    config.lines().find_map(|line| {
+        if !line.contains("pkgIndexPubkey") {
+            return None;
+        }
+        line.split('"')
+            .find(|part| part.len() == 64 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_owned)
     })
 }
 
@@ -256,10 +270,10 @@ pub fn build_core(
     }
     if let Some(pubkey) = &options.package_pubkey {
         core.set_package_index_pubkey(Some(pubkey))?;
-    } else if core.package_source.pubkey_hex.is_none() {
-        if let Some(pubkey) = read_installer_manifest_pkg_pubkey(&options.root) {
-            core.set_package_index_pubkey(Some(&pubkey))?;
-        }
+    } else if core.package_source.pubkey_hex.is_none()
+        && let Some(pubkey) = read_installer_manifest_pkg_pubkey(&options.root)
+    {
+        core.set_package_index_pubkey(Some(&pubkey))?;
     }
     if let Some(url) = &options.package_index_url {
         let pubkey = core.package_source.pubkey_hex.clone();

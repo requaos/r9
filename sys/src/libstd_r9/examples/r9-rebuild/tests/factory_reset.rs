@@ -1001,7 +1001,6 @@ fn activation_failure_leaves_gen_0000_recovery_and_success_promotes_last() {
     assert_eq!(state.phase, ResetPhase::Seeded);
     assert!(state.last_error.as_deref().unwrap().contains("unit failed"));
     assert!(factory_recovery_required(&node.root));
-    assert!(!node.root.join("cfg/r9/generations/gen-0000").exists() || true);
 
     // Retry activation with a healthy status promotes: menu default first,
     // then the validated install-complete marker.
