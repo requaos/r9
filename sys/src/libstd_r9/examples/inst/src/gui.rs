@@ -55,11 +55,20 @@ const OK: Color = Color(0x15_803DFF);
 const WARN: Color = Color(0xB453_09FF);
 const ERROR_BG: Color = Color(0xFEE2_E2FF);
 
-/// Whether this namespace can open a graphical window.
+/// Whether this namespace can open a graphical window: a draw surface
+/// and a window system serving `/dev/wsys`.  The gen-0000 installer
+/// session has `#i` bound at `/dev/draw` but no rio, so `/dev/wsys` is
+/// the discriminator; without it the wizard falls back to the TUI.
 pub fn display_available() -> bool {
-    Path::new("/dev/gpu/clone").exists()
-        || Path::new("/dev/draw/new").exists()
-        || Path::new("/dev/draw").exists()
+    display_available_in(Path::new("/dev"))
+}
+
+/// [`display_available`] against a device directory (host tests use a
+/// temporary root).
+pub fn display_available_in(dev: &Path) -> bool {
+    let draw = dev.join("draw");
+    let has_draw = dev.join("gpu/clone").exists() || draw.join("new").exists() || draw.exists();
+    has_draw && dev.join("wsys").exists()
 }
 
 /// What the graphical wizard decided.
@@ -3077,37 +3086,102 @@ fn r9_gpui_hash(parts: &[u8], domain: &[u8]) -> [u8; 32] {
     out
 }
 
+enum GuiInput {
+    Key(r9_draw::input::KeyEvent),
+    Mouse(r9_draw::input::MouseEvent),
+    Closed,
+}
+
+fn gui_action(view: &mut InstGui<'_>, action: GuiAction) -> Result<Option<GuiOutcome>, String> {
+    match action {
+        GuiAction::Commit => {
+            // Stage before leaving the wizard so a staging error is
+            // painted on the confirmation page instead of vanishing.
+            if let Err(error) = view.stage_validated_config() {
+                view.report_apply_error(error);
+                Ok(None)
+            } else {
+                Ok(Some(GuiOutcome::Committed))
+            }
+        }
+        GuiAction::Quit => Ok(Some(GuiOutcome::Quit)),
+        GuiAction::Changed | GuiAction::None => Ok(None),
+    }
+}
+
 /// Run the graphical wizard, or report that the display is absent.
 pub fn run_gui(core: &mut WizardCore) -> Result<GuiOutcome, String> {
     if !display_available() {
         return Err(GUI_UNAVAILABLE.to_owned());
     }
     let platform = R9Platform::new("r9-inst").map_err(|err| format!("#G init failed: {err}"))?;
+    // The wizard fills its rio window: Display::connect attached /dev/winname,
+    // so primary_display() is the window's inner screen, not the framebuffer.
+    let bounds = platform.primary_display().bounds();
+    let width = (bounds.size.width.0.round() as i32).max(320);
+    let height = (bounds.size.height.0.round() as i32).max(240);
     let window = platform
-        .open_window(WindowOptions::new("Plan r9 installer", 1180, 760))
+        .open_window(WindowOptions::new("Plan r9 installer", width as u32, height as u32))
         .map_err(|err| format!("open installer window: {err}"))?;
-    let mut keyboard =
-        r9_draw::input::Keyboardctl::open().map_err(|err| format!("open /dev/cons: {err}"))?;
+    let cons = std::fs::File::open("/dev/cons").map_err(|err| format!("open /dev/cons: {err}"))?;
+    let _raw = crate::tui::enter_raw_console();
+    let (tx, rx) = std::sync::mpsc::channel::<GuiInput>();
+    let key_tx = tx.clone();
+    std::thread::Builder::new()
+        .name("inst-keys".into())
+        .spawn(move || {
+            let mut keyboard = r9_draw::input::Keyboardctl::with_transport(cons);
+            loop {
+                match keyboard.read_key() {
+                    Ok(key) => {
+                        if key_tx.send(GuiInput::Key(key)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = key_tx.send(GuiInput::Closed);
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|err| format!("spawn keyboard reader: {err}"))?;
+    if let Ok(mouse_file) = std::fs::File::open("/dev/mouse") {
+        let mouse_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("inst-mouse".into()).spawn(move || {
+            let mut mouse = r9_draw::input::Mousectl::with_transport(mouse_file);
+            while let Ok(packet) = mouse.read() {
+                if mouse_tx.send(GuiInput::Mouse(packet)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
     let mut input = EventLoop::new();
-    let mut view = InstGui::new(core, 1180, 760);
+    let mut view = InstGui::new(core, width, height);
     view.set_network_integration(Box::new(crate::net_bridge::LiveNetworkIntegration::new()));
     loop {
         window.draw(&view.build_scene()).map_err(|err| err.to_string())?;
-        let key = keyboard.read_key().map_err(|err| format!("read /dev/cons: {err}"))?;
-        if let PlatformEvent::KeyDown(event) = input.push_key(key) {
-            match view.handle_key(&event) {
-                GuiAction::Commit => {
-                    // Stage before leaving the wizard so a staging error is
-                    // painted on the confirmation page instead of vanishing.
-                    if let Err(error) = view.stage_validated_config() {
-                        view.report_apply_error(error);
-                        continue;
+        let event = rx.recv().map_err(|_| "input closed".to_owned())?;
+        match event {
+            GuiInput::Key(key) => {
+                if let PlatformEvent::KeyDown(event) = input.push_key(key) {
+                    let action = view.handle_key(&event);
+                    if let Some(outcome) = gui_action(&mut view, action)? {
+                        return Ok(outcome);
                     }
-                    return Ok(GuiOutcome::Committed);
                 }
-                GuiAction::Quit => return Ok(GuiOutcome::Quit),
-                GuiAction::Changed | GuiAction::None => {}
             }
+            GuiInput::Mouse(packet) => {
+                for event in window.handle_mouse(packet) {
+                    let action = view.handle_platform_event(&event);
+                    if let Some(outcome) = gui_action(&mut view, action)? {
+                        return Ok(outcome);
+                    }
+                }
+            }
+            GuiInput::Closed => return Err("read /dev/cons: closed".to_owned()),
         }
     }
 }

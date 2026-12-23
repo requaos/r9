@@ -860,3 +860,31 @@ fn gui_package_source_remote_fields_update_core_package_source_state() {
     assert_eq!(view.core().package_source.source, PackageSource::LocalCatalog);
     assert_eq!(view.state().package_source_label(), "local catalog/cache");
 }
+
+#[test]
+fn graphical_display_requires_the_window_system_serving_wsys() {
+    // The gen-0000 installer session on raspi4b has #i bound at /dev/draw
+    // but no rio serving /dev/wsys: draw alone must not select the GUI.
+    let draw_only = stage("display-draw-only");
+    fs::create_dir_all(draw_only.join("draw")).unwrap();
+    assert!(!inst::gui::display_available_in(&draw_only));
+
+    fs::create_dir_all(draw_only.join("wsys")).unwrap();
+    assert!(inst::gui::display_available_in(&draw_only));
+    let _ = fs::remove_dir_all(&draw_only);
+
+    // A #G clone factory alone still needs the window system.
+    let gpu_only = stage("display-gpu-only");
+    fs::create_dir_all(gpu_only.join("gpu")).unwrap();
+    fs::write(gpu_only.join("gpu/clone"), b"").unwrap();
+    assert!(!inst::gui::display_available_in(&gpu_only));
+    fs::create_dir_all(gpu_only.join("wsys")).unwrap();
+    assert!(inst::gui::display_available_in(&gpu_only));
+    let _ = fs::remove_dir_all(&gpu_only);
+
+    // /dev/wsys alone, with no draw surface, is not a display either.
+    let wsys_only = stage("display-wsys-only");
+    fs::create_dir_all(wsys_only.join("wsys")).unwrap();
+    assert!(!inst::gui::display_available_in(&wsys_only));
+    let _ = fs::remove_dir_all(&wsys_only);
+}
