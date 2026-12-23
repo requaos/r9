@@ -143,6 +143,24 @@ fn base_entries(
             "",
         ),
         PkgRecord::new(
+            "discover",
+            "0.1.0",
+            arch,
+            score(0xbb),
+            "system",
+            vec!["/<objtype>/bin/discover".to_owned()],
+            "",
+        ),
+        PkgRecord::new(
+            "domd",
+            "0.1.0",
+            arch,
+            score(0xcc),
+            "system",
+            vec!["/<objtype>/bin/domd".to_owned()],
+            "",
+        ),
+        PkgRecord::new(
             "migd",
             migd_version,
             arch,
@@ -235,7 +253,7 @@ fn store_blob(root: &Path, record: &PkgRecord, bytes: &[u8]) {
 fn store_binary_blobs(root: &Path) {
     let store = root.join("cfg/r9/pkgs-store");
     fs::create_dir_all(&store).unwrap();
-    for tag in [0x11u8, 0x22, 0x33, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa] {
+    for tag in [0x11u8, 0x22, 0x33, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc] {
         fs::write(store.join(encode_hex(&score(tag))), [tag; 64]).unwrap();
     }
 }
@@ -425,7 +443,7 @@ fn package_upgrade_changes_only_upgraded_daemon_and_rollback_restores_v1() {
         .unwrap();
         assert!(
             listed.iter().any(|line| line.contains("gen-0002")
-                && line.contains("packages=8")
+                && line.contains("packages=10")
                 && line.contains(&format!("arch={arch_name}"))
                 && line.contains("initrd=")),
             "{listed:?}"
@@ -461,7 +479,7 @@ fn local_pkgs_idx_is_used_and_tampering_fails_closed() {
         write_index(&root, pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
         let gens = GenerationRoot::new(&root).with_stub_blobs();
         let compiled = gens.write_generation(&evaluated, false, 10).expect("local index");
-        assert_eq!(compiled.package_count, 8);
+        assert_eq!(compiled.package_count, 10);
         assert!(gens.gen_path(1).join("pkgs.lock").is_file());
 
         let idx_path = root.join("cfg/r9/pkgs.idx");
@@ -485,7 +503,7 @@ fn a_missing_package_blob_is_an_error_naming_score_package_and_bin() {
         write_index(&root, pkg_arch, "0.1.0", score(0x11), "1.0.0", score(0x22));
         let store = root.join("cfg/r9/pkgs-store");
         fs::create_dir_all(&store).unwrap();
-        for tag in [0x22u8, 0x33, 0x66, 0x77, 0x88, 0x99, 0xaa] {
+        for tag in [0x22u8, 0x33, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc] {
             fs::write(store.join(encode_hex(&score(tag))), [tag; 64]).unwrap();
         }
         let evaluated = evaluate(arch_name);
@@ -548,8 +566,8 @@ fn source_trees_are_realized_into_every_generation_and_bound_for_both_arches() {
         let evaluated = evaluate_with_sources(arch_name, &names);
         let gens = GenerationRoot::new(&root);
         let compiled = gens.write_generation(&evaluated, false, 10).expect("source trees realize");
-        assert_eq!(compiled.package_count, 14, "8 system/initrd + 6 source packages");
-        assert_eq!(gens.info()[0].package_count, 14);
+        assert_eq!(compiled.package_count, 16, "10 system/initrd + 6 source packages");
+        assert_eq!(gens.info()[0].package_count, 16);
 
         let gen_dir = gens.gen_path(1);
         let lock = fs::read_to_string(gen_dir.join("pkgs.lock")).unwrap();
@@ -673,8 +691,8 @@ fn the_same_package_in_initrd_and_system_is_realized_once_for_both_arches() {
         let compiled = gens
             .write_generation(&evaluated, false, 10)
             .expect("duplicate initrd/system bins realize once");
-        assert_eq!(compiled.package_count, 9, "8 base packages plus bind once");
-        assert_eq!(gens.info()[0].package_count, 9);
+        assert_eq!(compiled.package_count, 11, "10 base packages plus bind once");
+        assert_eq!(gens.info()[0].package_count, 11);
         let gen_dir = gens.gen_path(1);
         assert_eq!(
             fs::read(gen_dir.join(format!("sw/{objtype}/bin/bind"))).unwrap(),
@@ -686,11 +704,11 @@ fn the_same_package_in_initrd_and_system_is_realized_once_for_both_arches() {
             1,
             "{lock}"
         );
-        assert_eq!(lock.lines().filter(|line| !line.trim().is_empty()).count(), 9);
+        assert_eq!(lock.lines().filter(|line| !line.trim().is_empty()).count(), 11);
         let manifest = fs::read_to_string(gen_dir.join("pkg-manifest.txt")).unwrap();
         assert_eq_occurrences(&manifest, "\tbind\t0.1.0\t", 2);
         let gc = fs::read_to_string(gen_dir.join("gc-roots.scores")).unwrap();
-        assert_eq!(gc.lines().count(), 9, "{gc}");
+        assert_eq!(gc.lines().count(), 11, "{gc}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -764,7 +782,7 @@ fn a_nested_source_tree_binds_its_own_root_and_score_change_rolls_back() {
         let evaluated = evaluate_with_sources(arch_name, &["r9-nerd-fonts"]);
         let gens = GenerationRoot::new(&root);
         let compiled = gens.write_generation(&evaluated, false, 10).expect("gen1");
-        assert_eq!(compiled.package_count, 9);
+        assert_eq!(compiled.package_count, 11);
         let gen1 = gens.gen_path(1);
         assert_eq!(
             fs::read(gen1.join("lib/font/ttf/tiny-fallback.ttf")).unwrap(),

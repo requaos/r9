@@ -122,25 +122,30 @@ impl Page {
         Self::ALL[index.saturating_sub(1)]
     }
 
-    /// Map the current core's six-step enum into the new flow.  Wave 2
-    /// replaces this with `WizardStep` directly.
+    /// Map the core's nine-step enum into the frontend page.
     pub fn from_core_step(step: CoreStep) -> Self {
         match step {
-            CoreStep::Topology => Page::Welcome,
+            CoreStep::Welcome => Page::Welcome,
             CoreStep::Identity => Page::Identity,
-            CoreStep::Roles => Page::Services,
-            CoreStep::Storage => Page::Review,
+            CoreStep::UserNetwork => Page::UserNetwork,
+            CoreStep::Desktop => Page::Desktop,
+            CoreStep::Services => Page::Services,
+            CoreStep::Packages => Page::Packages,
+            CoreStep::AutoStart => Page::AutoStart,
             CoreStep::Review => Page::Review,
             CoreStep::Commit => Page::Commit,
         }
     }
 
-    /// Representative six-step value for the temporary adapter.
     pub fn to_core_step(self) -> CoreStep {
         match self {
-            Page::Welcome => CoreStep::Topology,
-            Page::Identity | Page::UserNetwork => CoreStep::Identity,
-            Page::Desktop | Page::Services | Page::Packages | Page::AutoStart => CoreStep::Roles,
+            Page::Welcome => CoreStep::Welcome,
+            Page::Identity => CoreStep::Identity,
+            Page::UserNetwork => CoreStep::UserNetwork,
+            Page::Desktop => CoreStep::Desktop,
+            Page::Services => CoreStep::Services,
+            Page::Packages => CoreStep::Packages,
+            Page::AutoStart => CoreStep::AutoStart,
             Page::Review => CoreStep::Review,
             Page::Commit => CoreStep::Commit,
         }

@@ -180,17 +180,21 @@ fn node_spec(arch: &str) -> NodeSpec {
         {{ ... }}:
         {{
           networking = {{ sysname = "stage01"; domain = "acme.r9"; }};
-          mesh.authority = {{
+          mesh.join = {{
             enable = true;
-            mode = "standalone";
             rootCaPub = "{pubkey}";
+            enrollmentMethod = "offline-bundle";
+            bundleFile = "/tmp/approved.r9join";
           }};
+          mesh.discover.enable = false;
           boot.initrd.packages = [ "boot" ];
           environment.systemPackages = [ "migd" ];
           environment.sourceTrees = [ "r9-fonts" ];
           programs.git.enable = false;
           services.cpu.enable = false;
           services.cpu.migration.enable = false;
+          services.crlsync.enable = false;
+          system.autoUpgrade.enable = false;
           services.desktop.enable = false;
           system.stateVersion = "2026.12";
         }}
