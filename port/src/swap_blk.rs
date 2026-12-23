@@ -116,6 +116,21 @@ pub trait SwapBlockDev: Send + Sync {
     fn read_block(&self, slot: u64, buf: &mut [u8]) -> Result<(), SwapBlkError>;
     /// Write one 4 KiB block, or a contiguous run of them.
     fn write_block(&self, slot: u64, buf: &[u8]) -> Result<(), SwapBlkError>;
+    /// Explicit device cache flush / durability barrier.  Implementations
+    /// that cannot provide one return [`SwapBlkError::Unsupported`]; callers
+    /// that require persistence (the P5B burst journal) must not treat an
+    /// unsupported flush as durable.
+    fn flush(&self) -> Result<(), SwapBlkError> {
+        Err(SwapBlkError::Unsupported)
+    }
+    /// Write with FUA semantics: the caller requires the write to be durable
+    /// when this returns `Ok`.  The default is write-then-flush; a device
+    /// with a native FUA command overrides it.  This is a block primitive,
+    /// not a journal guarantee: `#S` still owns no burst journal semantics.
+    fn write_block_fua(&self, slot: u64, buf: &[u8]) -> Result<(), SwapBlkError> {
+        self.write_block(slot, buf)?;
+        self.flush()
+    }
     /// Discard (TRIM) one 4 KiB block.
     fn discard_block(&self, slot: u64) -> Result<(), SwapBlkError>;
 }
@@ -670,6 +685,8 @@ pub struct RamSwapDisk {
     discarded: Lock<Vec<u32>>,
     reads: AtomicU64,
     writes: AtomicU64,
+    flushes: AtomicU64,
+    fua_writes: AtomicU64,
 }
 
 impl RamSwapDisk {
@@ -681,6 +698,8 @@ impl RamSwapDisk {
             discarded: Lock::new("ram_swap_discards", Vec::new()),
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+            fua_writes: AtomicU64::new(0),
         })
     }
 
@@ -734,6 +753,16 @@ impl RamSwapDisk {
     pub fn writes(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
     }
+
+    /// Explicit flushes served.
+    pub fn flushes(&self) -> u64 {
+        self.flushes.load(Ordering::Relaxed)
+    }
+
+    /// FUA writes served.
+    pub fn fua_writes(&self) -> u64 {
+        self.fua_writes.load(Ordering::Relaxed)
+    }
 }
 
 impl SwapBlockDev for RamSwapDisk {
@@ -780,6 +809,17 @@ impl SwapBlockDev for RamSwapDisk {
             blocks[start + i].copy_from_slice(&buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]);
         }
         self.writes.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), SwapBlkError> {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write_block_fua(&self, slot: u64, buf: &[u8]) -> Result<(), SwapBlkError> {
+        self.write_block(slot, buf)?;
+        self.fua_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

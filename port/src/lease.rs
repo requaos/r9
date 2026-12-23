@@ -1356,6 +1356,53 @@ impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
     }
 }
 
+/// P5B recovery-authority adapter over the shared lease broker.  A proof is
+/// accepted only when the broker still names that exact generation and the
+/// fenced-write validation succeeds for the same client (never over a newer
+/// owner and never for a fenced/revoked generation).
+pub struct LeaseRecoveryAuthority {
+    broker: Arc<dyn LeaseBroker>,
+    authority_id: u32,
+    privileged_uid: u32,
+}
+
+impl LeaseRecoveryAuthority {
+    /// Build an authority proving generation ownership through `broker`.
+    pub fn new(
+        broker: Arc<dyn LeaseBroker>,
+        authority_id: u32,
+        privileged_uid: u32,
+    ) -> LeaseRecoveryAuthority {
+        LeaseRecoveryAuthority { broker, authority_id, privileged_uid }
+    }
+}
+
+impl crate::burst::RecoveryAuthority for LeaseRecoveryAuthority {
+    fn authority_id(&self) -> u32 {
+        self.authority_id
+    }
+
+    fn is_privileged(&self, caller: &crate::burst::RecoveryCaller) -> bool {
+        caller.uid == self.privileged_uid
+    }
+
+    fn prove_current(&self, proof: &crate::burst::ReplayProof) -> bool {
+        if proof.observed_generation != proof.lease_generation {
+            return false;
+        }
+        self.broker.lease_generation(proof.qid_path) == Some(proof.lease_generation)
+            && self
+                .broker
+                .validate_fence(
+                    proof.qid_path,
+                    proof.client_id,
+                    proof.lease_generation,
+                    true,
+                )
+                .is_ok()
+    }
+}
+
 /// A pacing hook for [`LeaseHub::wait`]: the kernel parks one tick; host
 /// tests install a yield/sleep so the waiting thread does not spin hot.
 static LEASE_WAIT_HOOK: Lock<Option<fn()>> = Lock::new("lease-wait", None);

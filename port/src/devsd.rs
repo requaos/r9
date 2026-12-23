@@ -956,6 +956,43 @@ impl SwapBlockDev for DevsdSwapDev {
         }
     }
 
+    fn flush(&self) -> core::result::Result<(), SwapBlkError> {
+        // #S exposes a FLUSH primitive only; it owns no journal/commit
+        // semantics.  The burst journal lives in port::burst and requires
+        // this explicit barrier.
+        acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
+        let result = request(
+            self.ops,
+            self.unit,
+            BlkReq { typ: VIRTIO_BLK_T_FLUSH, sector: 0 },
+            SdData::None,
+        );
+        release(self.unit);
+        result.map_err(|_| SwapBlkError::Io)
+    }
+
+    fn write_block_fua(&self, slot: u64, buf: &[u8]) -> core::result::Result<(), SwapBlkError> {
+        let off = self.byte_offset(slot, buf.len())?;
+        if let Err(err) = acquire(self.unit) {
+            crate::println!("swap: #S fua write acquire slot={slot} failed: {err}");
+            return Err(SwapBlkError::Io);
+        }
+        let result = write_chunks(self.ops, self.unit, self.start, self.end, buf, off)
+            .and_then(|n| {
+                if n != buf.len() {
+                    return Err("short fua write");
+                }
+                request(
+                    self.ops,
+                    self.unit,
+                    BlkReq { typ: VIRTIO_BLK_T_FLUSH, sector: 0 },
+                    SdData::None,
+                )
+            });
+        release(self.unit);
+        result.map_err(|_| SwapBlkError::Io)
+    }
+
     fn discard_block(&self, slot: u64) -> core::result::Result<(), SwapBlkError> {
         if slot >= self.blocks {
             return Err(SwapBlkError::BadSlot);

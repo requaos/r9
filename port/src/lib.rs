@@ -165,6 +165,9 @@ pub mod tpht {
 pub mod framestore;
 
 #[forbid(unsafe_code)]
+pub mod burst;
+
+#[forbid(unsafe_code)]
 pub mod lease;
 
 #[forbid(unsafe_code)]

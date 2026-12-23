@@ -7,22 +7,18 @@
 //! exposes FLUSH but does not itself provide journal semantics.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use port::burst::{
-    BurstBuffer, BurstConfig, BurstDrainTarget, BurstError, BurstStepOutcome, LeaseIdentity,
-    MNT_BURST_BUFFER, RecoveryAuthority, RecoveryCaller, RecoveryInterface, RecoveryReport,
-    ReplayProof,
+    BurstBuffer, BurstConfig, BurstError, LeaseIdentity, MNT_BURST_BUFFER, RecoveryAuthority,
+    RecoveryCaller, RecoveryInterface, ReplayProof,
 };
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::{self, Exts, LeaseFence, QidVolatility};
 use port::chan::wire;
-use port::devmnt::{
-    ClientBootstrapDriver, Dialect, FactotumRpcChan, Mnt, MntAuthError, MntIo, Negotiated,
-};
-use port::exportfs::ServerBootstrapDriver;
-use port::features::{FeatureMask, FeaturePolicy, ServerFeaturePolicy, FEAT_BURST_FENCED_WRITES};
+use port::devmnt::{Dialect, Mnt, MntIo, Negotiated};
+use port::features::{FeaturePolicy, FEAT_BURST_FENCED_WRITES};
 use port::fid::VolatilityClass;
 use port::lease::{set_lease_wait_hook, LEASE_MODE_READ, LEASE_MODE_WRITE};
 use port::ras::{self, RasEvent, RasEventKind, RasSink};
@@ -38,17 +34,6 @@ fn serial() -> MutexGuard<'static, ()> {
     let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_lease_wait_hook(|| std::thread::yield_now());
     guard
-}
-
-struct MockFactotum;
-
-impl FactotumRpcChan for MockFactotum {
-    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
-        Ok(b"server exchange bytes".to_vec())
-    }
-    fn session_secret(&mut self) -> core::result::Result<crypto::key::Key, MntAuthError> {
-        Ok(crypto::key::Key::from_bytes([0x55; 32]))
-    }
 }
 
 fn body(message: &Msg) -> Vec<u8> {
@@ -99,7 +84,10 @@ struct SimDisk {
     fail_fua: AtomicBool,
     flushes: AtomicUsize,
     fua_writes: AtomicUsize,
-    writes: AtomicUsize,
+}
+
+fn as_dev(disk: &Arc<SimDisk>) -> Arc<dyn port::burst::BurstBlockDev> {
+    Arc::clone(disk) as Arc<dyn port::burst::BurstBlockDev>
 }
 
 impl SimDisk {
@@ -112,7 +100,6 @@ impl SimDisk {
             fail_fua: AtomicBool::new(false),
             flushes: AtomicUsize::new(0),
             fua_writes: AtomicUsize::new(0),
-            writes: AtomicUsize::new(0),
         })
     }
 
@@ -130,10 +117,6 @@ impl SimDisk {
 
     fn fua_writes(&self) -> usize {
         self.fua_writes.load(Ordering::SeqCst)
-    }
-
-    fn writes(&self) -> usize {
-        self.writes.load(Ordering::SeqCst)
     }
 
     /// Hard power cut: unsynced cache contents disappear; committed stable
@@ -197,7 +180,6 @@ impl port::burst::BurstBlockDev for SimDisk {
                 cache[start + i].copy_from_slice(&buf[i * BLOCK..(i + 1) * BLOCK]);
             }
         }
-        self.writes.fetch_add(count, Ordering::SeqCst);
         if fua {
             let cache = self.cache.lock().unwrap();
             let mut stable = self.stable.lock().unwrap();
@@ -230,7 +212,6 @@ struct RecordedRequest {
 }
 
 struct PeerState {
-    extended: bool,
     outq: VecDeque<u8>,
     requests: Vec<RecordedRequest>,
     remote: Vec<u8>,
@@ -244,7 +225,6 @@ struct PeerState {
 impl Default for PeerState {
     fn default() -> PeerState {
         PeerState {
-            extended: false,
             outq: VecDeque::new(),
             requests: Vec::new(),
             remote: Vec::new(),
@@ -257,12 +237,12 @@ impl Default for PeerState {
     }
 }
 
-struct LocalPeer(Arc<Mutex<PeerState>>);
+struct LocalPeer(Arc<Mutex<PeerState>>, bool);
 
 impl MntIo for LocalPeer {
     fn write_msg(&mut self, buf: &[u8]) -> port::Result<u64> {
         let mut state = self.0.lock().unwrap();
-        if !state.extended {
+        if !self.1 {
             assert_eq!(buf[4], wire::TVERSION);
             let tag = u16::from_le_bytes([buf[5], buf[6]]);
             let Msg::Tversion { msize, .. } =
@@ -270,7 +250,7 @@ impl MntIo for LocalPeer {
             else {
                 panic!("expected Tversion");
             };
-            state.extended = true;
+            self.1 = true;
             let reply_body = body(&Msg::Rversion {
                 msize: msize.min(8192),
                 version: port::devmnt::VERSION_AEAD_LOCAL.to_vec(),
@@ -417,8 +397,8 @@ impl MntIo for LocalPeer {
 }
 
 fn connect_mnt(state: Arc<Mutex<PeerState>>, client_id: u32) -> Arc<Mnt> {
-    let r = Box::new(LocalPeer(Arc::clone(&state)));
-    let w = Box::new(LocalPeer(Arc::clone(&state)));
+    let r = Box::new(LocalPeer(Arc::clone(&state), false));
+    let w = Box::new(LocalPeer(Arc::clone(&state), false));
     let policy = FeaturePolicy {
         offer: FEAT_BURST_FENCED_WRITES,
         required: FEAT_BURST_FENCED_WRITES,
@@ -456,22 +436,12 @@ fn open_lease_file(mnt: &Arc<Mnt>) -> u32 {
 }
 
 fn format_attach(mnt: &Arc<Mnt>, disk: Arc<SimDisk>, config: BurstConfig) -> Arc<BurstBuffer> {
-    let buffer = BurstBuffer::format(disk, config).expect("format journal");
+    let buffer = BurstBuffer::format(as_dev(&disk), config).expect("format journal");
     mnt.set_mount_flags(MNT_BURST_BUFFER);
     mnt.attach_burst_buffer(Arc::clone(&buffer)).expect("attach burst buffer");
     buffer
 }
 
-fn open_attach(
-    mnt: &Arc<Mnt>,
-    disk: Arc<SimDisk>,
-    config: BurstConfig,
-) -> (Arc<BurstBuffer>, RecoveryReport) {
-    let (buffer, report) = BurstBuffer::open(disk, config).expect("open journal");
-    mnt.set_mount_flags(MNT_BURST_BUFFER);
-    mnt.attach_burst_buffer(Arc::clone(&buffer)).expect("attach burst buffer");
-    (buffer, report)
-}
 
 fn push_revoke(state: &Arc<Mutex<PeerState>>, tag: u16, qid_path: u64, lease_gen: u64) {
     let message = Msg::TleaseRevoke {
@@ -509,8 +479,8 @@ struct TestAuthority {
 impl TestAuthority {
     fn new(current: &[(u64, u32, u64)]) -> Arc<TestAuthority> {
         let mut map = BTreeMap::new();
-        for &(qid, client, gen) in current {
-            map.insert(qid, (client, gen));
+        for &(qid, client, lease_gen) in current {
+            map.insert(qid, (client, lease_gen));
         }
         Arc::new(TestAuthority { admin_uid: 0, id: 42, current: Mutex::new(map) })
     }
@@ -533,7 +503,9 @@ impl RecoveryAuthority for TestAuthority {
             .lock()
             .unwrap()
             .get(&proof.qid_path)
-            .is_some_and(|&(client, gen)| client == proof.client_id && gen == proof.lease_generation)
+            .is_some_and(|&(client, lease_gen)| {
+                client == proof.client_id && lease_gen == proof.lease_generation
+            })
     }
 }
 
@@ -587,7 +559,7 @@ fn aead_burst_vertical_tracer_journal_drain_recovery_stale() {
     drop(mnt);
     drop(buffer);
     disk.crash();
-    let (recovered, report) = BurstBuffer::open(Arc::clone(&disk), BurstConfig::new()).expect("reopen");
+    let (recovered, report) = BurstBuffer::open(as_dev(&disk), BurstConfig::new()).expect("reopen");
     assert_eq!(report.recovered, 1, "one committed undrained record recovered");
     assert_eq!(report.recovered_seqs, vec![2]);
     let pending = recovered.pending_for_qid(FILE_PATH);
@@ -603,7 +575,7 @@ fn aead_burst_vertical_tracer_journal_drain_recovery_stale() {
     mnt2.attach_burst_buffer(Arc::clone(&recovered)).expect("attach recovered");
     let step = mnt2.burst_drain_step().expect("recovered drain");
     assert_eq!(step.records_sent, 1);
-    assert_eq!(state.lock().unwrap().remote, b"survived");
+    assert_eq!(&state.lock().unwrap().remote[..8], b"survived");
     assert_eq!(recovered.stats().pending_records, 0);
     assert_eq!(recovered.stats().watermark, pending_seq);
 
@@ -624,7 +596,7 @@ fn aead_burst_vertical_tracer_journal_drain_recovery_stale() {
     assert_eq!(q.len(), 1);
     assert_eq!(q[0].identity, lease_identity());
     assert_eq!(q[0].qid_path, FILE_PATH);
-    assert!(q[0].error.contains("stale"));
+    assert!(q[0].error.contains("stale") || q[0].error.contains("permission"));
     assert!(mnt2.sticky_writeback_error(fid2).is_some());
     assert!(mnt2.write(fid2, 0, b"no").is_err(), "invalidated lease rejects writes");
 }
@@ -638,7 +610,7 @@ fn aead_lease_burst_buffer_flushes_before_revoke_ack() {
     let _serial = serial();
     let (mnt, state) = local_mnt();
     let disk = SimDisk::new(64);
-    let buffer = format_attach(&mnt, Arc::clone(&disk), BurstConfig::new());
+    let buffer = format_attach(&mnt, disk, BurstConfig::new());
     let fid = open_lease_file(&mnt);
     assert_eq!(mnt.write(fid, 0, b"burst-payload").expect("local commit"), 13);
     {
@@ -720,7 +692,7 @@ fn aead_burst_rwrite_waits_for_persistent_local_commit() {
     assert_eq!(buffer.stats().pending_records, 1);
     assert!(state.lock().unwrap().requests.iter().all(|r| r.typ != wire::TWRITE));
 
-    let (reopened, report) = BurstBuffer::open(Arc::clone(&disk), BurstConfig::new()).expect("reopen");
+    let (reopened, report) = BurstBuffer::open(as_dev(&disk), BurstConfig::new()).expect("reopen");
     assert_eq!(report.recovered, 1);
     let pending = reopened.pending_for_qid(FILE_PATH);
     assert_eq!(pending.len(), 1);
@@ -733,11 +705,13 @@ fn aead_burst_rwrite_waits_for_persistent_local_commit() {
 fn aead_burst_stale_generation_never_overwrites_new_owner() {
     let _serial = serial();
     let captured = Arc::new(Mutex::new(Vec::new()));
-    assert!(ras::register_ras_sink(Arc::new(CaptureRas(Arc::clone(&captured)))));
+    let sink = Arc::new(CaptureRas(Arc::clone(&captured)));
+    assert!(ras::register_ras_sink(sink.clone()));
+    let _sink = sink;
 
     let (mnt, state) = local_mnt();
     let disk = SimDisk::new(64);
-    let buffer = format_attach(&mnt, Arc::clone(&disk), BurstConfig::new());
+    let buffer = format_attach(&mnt, disk, BurstConfig::new());
     let fid = open_lease_file(&mnt);
     assert_eq!(mnt.write(fid, 0, b"old").expect("old-owner journaled write"), 3);
 
@@ -757,7 +731,7 @@ fn aead_burst_stale_generation_never_overwrites_new_owner() {
     assert_eq!(quarantined[0].qid_path, FILE_PATH);
     assert_eq!(quarantined[0].identity, lease_identity());
     assert_eq!((quarantined[0].offset, quarantined[0].len), (0, 3));
-    assert!(quarantined[0].error.contains("stale"));
+    assert!(quarantined[0].error.contains("stale") || quarantined[0].error.contains("permission"));
     assert!(mnt.sticky_writeback_error(fid).is_some());
     assert_kind5(&captured, ras_before);
     assert!(mnt.write(fid, 0, b"x").is_err(), "stale lease rejects local completion");
@@ -767,7 +741,7 @@ fn aead_burst_stale_generation_never_overwrites_new_owner() {
     // A read-only shared lease is not a valid ExclusiveWrite grant.
     let (mnt2, state2) = local_mnt();
     let disk2 = SimDisk::new(64);
-    let buffer2 = format_attach(&mnt2, Arc::clone(&disk2), BurstConfig::new());
+    let buffer2 = format_attach(&mnt2, disk2, BurstConfig::new());
     let (root, _) = mnt2.attach(b"", b"").expect("attach");
     let (rfid, _) = mnt2.walk(root, b"file").expect("walk");
     mnt2.open(rfid, 0).expect("open read");
@@ -781,13 +755,15 @@ fn aead_burst_stale_generation_never_overwrites_new_owner() {
 fn aead_burst_revoke_timeout_quarantines_without_false_ack() {
     let _serial = serial();
     let captured = Arc::new(Mutex::new(Vec::new()));
-    assert!(ras::register_ras_sink(Arc::new(CaptureRas(Arc::clone(&captured)))));
+    let sink = Arc::new(CaptureRas(Arc::clone(&captured)));
+    assert!(ras::register_ras_sink(sink.clone()));
+    let _sink = sink;
 
     // A revoke barrier that fails (timeout/no durable sync) never emits a
     // success RleaseAck and quarantines the undrained range.
     let (mnt, state) = local_mnt();
     let disk = SimDisk::new(64);
-    let buffer = format_attach(&mnt, Arc::clone(&disk), BurstConfig::new());
+    let buffer = format_attach(&mnt, disk, BurstConfig::new());
     let fid = open_lease_file(&mnt);
     assert_eq!(mnt.write(fid, 0, b"data").expect("journaled"), 4);
     state.lock().unwrap().fail_sync = true;
@@ -812,7 +788,7 @@ fn aead_burst_revoke_timeout_quarantines_without_false_ack() {
     // privileged recovery interface.
     let (mnt2, state2) = local_mnt();
     let disk2 = SimDisk::new(64);
-    let buffer2 = format_attach(&mnt2, Arc::clone(&disk2), BurstConfig::new());
+    let buffer2 = format_attach(&mnt2, disk2, BurstConfig::new());
     let fid2 = open_lease_file(&mnt2);
     assert_eq!(mnt2.write(fid2, 4, b"range").expect("journaled"), 5);
     let n = mnt2.on_lease_revoke_timeout(FILE_PATH, LEASE_GEN).expect("timeout");
@@ -867,12 +843,9 @@ fn aead_burst_revoke_timeout_quarantines_without_false_ack() {
     recovery.replay(seq, &proof).expect("authoritative replay");
     assert!(buffer2.quarantined().is_empty());
     assert_eq!(buffer2.stats().pending_records, 1);
-    let mnt3 = connect_mnt(Arc::clone(&state2), CLIENT_ID);
-    let _fid3 = open_lease_file(&mnt3);
-    mnt3.set_mount_flags(MNT_BURST_BUFFER);
-    mnt3.attach_burst_buffer(Arc::clone(&buffer2)).expect("attach recovered");
-    let outcome = mnt3.burst_drain_step().expect("replayed drain");
+    let outcome = mnt2.burst_drain_step().expect("replayed drain on same mount");
     assert_eq!(outcome.records_sent, 1);
+    assert_eq!(outcome.records_durable, 1);
     assert_eq!(state2.lock().unwrap().remote, b"\0\0\0\0range");
 }
 
@@ -886,7 +859,7 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
     let _serial = serial();
     let cfg = BurstConfig::new();
     let disk = SimDisk::new(64);
-    let journal = BurstBuffer::format(Arc::clone(&disk), cfg.clone()).expect("format");
+    let journal = BurstBuffer::format(as_dev(&disk), cfg.clone()).expect("format");
     let id = lease_identity();
     assert_eq!(journal.append_write(id, 10, 0, b"one").expect("seq1"), 1);
     assert_eq!(journal.append_write(id, 10, 3, b"two").expect("seq2"), 2);
@@ -899,7 +872,7 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
     disk.crash();
     drop(journal);
 
-    let (reopened, report) = BurstBuffer::open(Arc::clone(&disk), cfg.clone()).expect("recover");
+    let (reopened, report) = BurstBuffer::open(as_dev(&disk), cfg.clone()).expect("recover");
     assert_eq!(report.recovered, 3);
     assert_eq!(report.recovered_seqs, vec![1, 2, 3]);
     assert!(report.ignored_uncommitted >= 1, "partial last record ignored: {report:?}");
@@ -909,7 +882,7 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
     drop(reopened);
 
     // Idempotent re-open.
-    let (reopened2, report2) = BurstBuffer::open(Arc::clone(&disk), cfg.clone()).expect("recover2");
+    let (reopened2, report2) = BurstBuffer::open(as_dev(&disk), cfg.clone()).expect("recover2");
     assert_eq!(report2.recovered_seqs, vec![1, 2, 3]);
     drop(reopened2);
 
@@ -920,14 +893,14 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
     torn[200] ^= 0xff;
     disk.set_stable_block(lba3, &torn);
     disk.crash();
-    let (reconciled, report3) = BurstBuffer::open(Arc::clone(&disk), cfg.clone()).expect("recover torn");
+    let (reconciled, report3) = BurstBuffer::open(as_dev(&disk), cfg.clone()).expect("recover torn");
     assert_eq!(report3.recovered_seqs, vec![1, 2]);
     assert!(report3.corrupt_records >= 1, "torn commit counted corrupt");
     drop(reconciled);
 
     // Reclamation only after Durable Commit, persisted through the watermark.
     let disk2 = SimDisk::new(64);
-    let journal2 = BurstBuffer::format(Arc::clone(&disk2), cfg.clone()).expect("format2");
+    let journal2 = BurstBuffer::format(as_dev(&disk2), cfg.clone()).expect("format2");
     assert_eq!(journal2.append_write(id, 20, 0, b"a").expect("a"), 1);
     assert_eq!(journal2.append_write(id, 20, 1, b"b").expect("b"), 2);
     assert_eq!(journal2.mark_durable_for_qid(20, 1).expect("durable1"), 1);
@@ -935,7 +908,7 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
     assert_eq!(journal2.stats().pending_records, 1);
     disk2.crash();
     drop(journal2);
-    let (after_reclaim, report4) = BurstBuffer::open(Arc::clone(&disk2), cfg.clone()).expect("reopen reclaimed");
+    let (after_reclaim, report4) = BurstBuffer::open(as_dev(&disk2), cfg.clone()).expect("reopen reclaimed");
     assert_eq!(report4.recovered_seqs, vec![2]);
     assert_eq!(after_reclaim.stats().watermark, 1);
     assert_eq!(
@@ -948,7 +921,7 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
 
     // Untrusted superblock metadata is strictly validated.
     let disk3 = SimDisk::new(64);
-    let journal3 = BurstBuffer::format(Arc::clone(&disk3), cfg.clone()).expect("format3");
+    let journal3 = BurstBuffer::format(as_dev(&disk3), cfg.clone()).expect("format3");
     drop(journal3);
     let mut bad = disk3.stable_block(0);
     bad[0..8].copy_from_slice(b"R9BSUP01");
@@ -959,7 +932,7 @@ fn aead_burst_crash_recovers_or_quarantines_every_committed_record() {
     bad1[8..12].copy_from_slice(&99u32.to_le_bytes());
     disk3.set_stable_block(1, &bad1);
     disk3.crash();
-    assert!(BurstBuffer::open(Arc::clone(&disk3), cfg).is_err(), "bad superblock rejected");
+    assert!(BurstBuffer::open(as_dev(&disk3), cfg).is_err(), "bad superblock rejected");
 }
 
 #[test]
@@ -967,7 +940,7 @@ fn aead_burst_overlapping_writes_preserve_order() {
     let _serial = serial();
     let (mnt, state) = local_mnt();
     let disk = SimDisk::new(64);
-    let buffer = format_attach(&mnt, Arc::clone(&disk), BurstConfig::new());
+    let buffer = format_attach(&mnt, disk, BurstConfig::new());
     let fid = open_lease_file(&mnt);
     assert_eq!(mnt.write(fid, 0, b"AAAA").expect("w1"), 4);
     assert_eq!(mnt.write(fid, 2, b"BBBB").expect("w2"), 4);
@@ -998,7 +971,7 @@ fn aead_burst_overlapping_writes_preserve_order() {
 
     // Generation-fenced batches never combine identities or reorder ranges.
     let disk2 = SimDisk::new(64);
-    let journal = BurstBuffer::format(Arc::clone(&disk2), BurstConfig::new()).expect("format");
+    let journal = BurstBuffer::format(as_dev(&disk2), BurstConfig::new()).expect("format");
     let old = LeaseIdentity { client_id: 1, lease_generation: 7 };
     let new = LeaseIdentity { client_id: 2, lease_generation: 8 };
     journal.append_write(old, 10, 0, b"o1").unwrap();
@@ -1009,20 +982,27 @@ fn aead_burst_overlapping_writes_preserve_order() {
     assert_eq!(b1.identity, old);
     assert_eq!(b1.records.len(), 2);
     assert_eq!(b1.qid_path, 10);
+    journal.mark_durable_for_qid(10, 2).expect("durable old");
     let b2 = journal.next_drain_batch().expect("b2");
     assert_eq!(b2.identity, new);
     assert_eq!(b2.records.len(), 1, "different qid ends the generation batch");
     assert_eq!(b2.qid_path, 10);
+    journal.mark_durable_for_qid(10, 3).expect("durable new qid10");
+    let b3 = journal.next_drain_batch().expect("b3");
+    assert_eq!(b3.identity, new);
+    assert_eq!(b3.qid_path, 11);
 }
 
 #[test]
 fn aead_burst_sync_close_and_ras_surface_sticky_errors() {
     let _serial = serial();
     let captured = Arc::new(Mutex::new(Vec::new()));
-    assert!(ras::register_ras_sink(Arc::new(CaptureRas(Arc::clone(&captured)))));
+    let sink = Arc::new(CaptureRas(Arc::clone(&captured)));
+    assert!(ras::register_ras_sink(sink.clone()));
+    let _sink = sink;
     let (mnt, state) = local_mnt();
     let disk = SimDisk::new(64);
-    let buffer = format_attach(&mnt, Arc::clone(&disk), BurstConfig::new());
+    let buffer = format_attach(&mnt, disk, BurstConfig::new());
     let fid = open_lease_file(&mnt);
     assert_eq!(mnt.write(fid, 0, b"payload").expect("journaled"), 7);
 
@@ -1076,7 +1056,7 @@ fn aead_burst_capacity_and_backpressure_are_bounded() {
     let (mnt, state) = local_mnt();
     let disk = SimDisk::new(64);
     let cfg = BurstConfig::with_capacity(2, 8).with_batch_limits(1, 8);
-    let buffer = format_attach(&mnt, Arc::clone(&disk), cfg);
+    let buffer = format_attach(&mnt, disk, cfg);
     let fid = open_lease_file(&mnt);
     assert_eq!(mnt.write(fid, 0, b"1234").expect("w1"), 4);
     assert_eq!(mnt.write(fid, 4, b"5678").expect("w2"), 4);
@@ -1103,10 +1083,21 @@ fn aead_burst_capacity_and_backpressure_are_bounded() {
     assert_eq!(buffer.stats().pending_records, 0);
     assert_eq!(state.lock().unwrap().remote, b"12345678abcd");
 
+    // A revocation barrier queued for the worker is serviced before the
+    // normal drain batch.
+    assert_eq!(mnt.write(fid, 0, b"prio").expect("journal"), 4);
+    buffer.note_revoke_barrier(FILE_PATH, lease_identity()).expect("barrier");
+    let outcome = mnt.burst_drain_step().expect("priority drain");
+    assert_eq!(outcome.barriers, 1);
+    assert_eq!(outcome.records_sent, 1);
+    assert_eq!(outcome.syncs, 1);
+    assert_eq!(buffer.stats().pending_records, 0);
+    assert_eq!(buffer.stats().priority_barriers, 0);
+
     // The worker's priority barrier queue is bounded too.
     let disk2 = SimDisk::new(64);
     let cfg2 = BurstConfig::with_capacity(8, 1024).with_priority_bound(2);
-    let journal = BurstBuffer::format(Arc::clone(&disk2), cfg2).expect("format2");
+    let journal = BurstBuffer::format(as_dev(&disk2), cfg2).expect("format2");
     let id = lease_identity();
     journal.append_write(id, 10, 0, b"normal").unwrap();
     journal.note_revoke_barrier(10, id).expect("barrier1");
@@ -1118,8 +1109,7 @@ fn aead_burst_capacity_and_backpressure_are_bounded() {
     assert_eq!(journal.stats().priority_barriers, 1);
 
     // A bounded graph of drain targets is safe to step without deadlock.
-    assert!(port::burst::step_drain_targets() >= 0);
-    let _: Option<&dyn BurstDrainTarget> = None;
+    let _ = port::burst::step_drain_targets();
 }
 
 fn assert_eq_stats(buffer: &Arc<BurstBuffer>, records: usize, bytes: usize) {

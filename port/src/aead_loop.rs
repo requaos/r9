@@ -2089,7 +2089,11 @@ impl MntIo for SealedWriteIo {
                     .as_ref()
                     .map_or(
                         tlv::LeaseFence { client_id: 0, lease_generation: 0 },
-                        |volatility| volatility.fence_for_fid(fid),
+                        |volatility| {
+                            volatility
+                                .take_pending_fence(tag)
+                                .unwrap_or_else(|| volatility.fence_for_fid(fid))
+                        },
                     )
             })
         } else {

@@ -826,6 +826,23 @@ impl<R: NvmeRegs, D: NvmeDma> NvmeController<R, D> {
     }
 
     pub fn write(&mut self, nsid: u32, slba: u64, nlb: u32, data: &[u8]) -> Result<()> {
+        self.write_with_control(nsid, slba, nlb, data, 0)
+    }
+
+    /// Write with explicit FUA semantics: completion means the controller
+    /// persisted the data (no separate FLUSH command required).
+    pub fn write_fua(&mut self, nsid: u32, slba: u64, nlb: u32, data: &[u8]) -> Result<()> {
+        self.write_with_control(nsid, slba, nlb, data, RW_FUA)
+    }
+
+    fn write_with_control(
+        &mut self,
+        nsid: u32,
+        slba: u64,
+        nlb: u32,
+        data: &[u8],
+        control: u16,
+    ) -> Result<()> {
         let bytes = self.transfer_bytes(nlb)?;
         if data.len() != bytes {
             return Err("nvme: write length does not match NLB");
@@ -834,8 +851,15 @@ impl<R: NvmeRegs, D: NvmeDma> NvmeController<R, D> {
         self.dma.write_bytes(data_phys, 0, data);
         let prp = build_prp(&self.dma, data_phys, bytes, self.page_size)?;
         self.dma.sync_for_device(data_phys, bytes);
-        let sqe =
-            build_rw_sqe(NVM_OP_WRITE, 0, nsid, slba, nlb, prp, RwOptions::default())?;
+        let sqe = build_rw_sqe(
+            NVM_OP_WRITE,
+            0,
+            nsid,
+            slba,
+            nlb,
+            prp,
+            RwOptions { control, ..RwOptions::default() },
+        )?;
         self.submit_io(sqe)?;
         Ok(())
     }

@@ -86,6 +86,13 @@ pub fn spawn_pager_recovery_worker() -> Result<u64, &'static str> {
     kproc_create("pager-recovery", crate::pager_bridge::pager_recovery_worker_entry)
 }
 
+/// Spawn the P5B asynchronous burst-journal drain worker.  It steps registered
+/// mounts through [`crate::burst::step_drain_targets`]; ordinary RPCs and the
+/// callback pump never wait on it.
+pub fn spawn_burst_drain_worker() -> Result<u64, &'static str> {
+    kproc_create("burst-drain", crate::burst::burst_drain_worker_entry)
+}
+
 /// PID of the calling process (user or kernel).
 pub fn current_pid() -> Result<u64, &'static str> {
     let h = require_hooks()?;

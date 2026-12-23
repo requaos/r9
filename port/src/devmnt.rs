@@ -45,8 +45,14 @@ use crate::features::{
     FEAT_PAGE_MANIFEST, FEAT_RAS_CALLBACKS, FEAT_SACK_NACK,
 };
 use crate::callback::{CallbackKind, PendingCallbacks};
+use crate::burst::{
+    BurstBuffer, BurstConfig, BurstDrainTarget, BurstError, BurstStepOutcome, DrainBatch,
+    JournalRecord, LeaseIdentity, PriorityBarrier, RecoveryAuthority, RecoveryCaller,
+    RecoveryInterface,
+};
+pub use crate::burst::MNT_BURST_BUFFER;
 use crate::fid::VolatilityClass;
-use crate::lease::{self, DirtyRange, LeaseCache, LEASE_MODE_NONE};
+use crate::lease::{self, DirtyRange, LeaseCache, LEASE_MODE_NONE, LEASE_MODE_WRITE};
 use crate::mesh_route::{Endpoint, RouteInfo};
 use crate::ras::{
     OpenFormat, RAS_RING_DEFAULT_CAPACITY, RasAck, RasAckStatus, RasDedup, RasEvent,
@@ -615,6 +621,8 @@ pub struct Volatility {
     gate: Lock<WriteGate>,
     sticky: Lock<BTreeMap<u32, &'static str>>,
     sync_pending: Lock<BTreeMap<u16, u32>>,
+    invalidated: Lock<BTreeMap<u64, (u64, &'static str)>>,
+    pending_fences: Lock<BTreeMap<u16, chan_tlv::LeaseFence>>,
     client_id: AtomicU32,
     reads: AtomicU64,
 }
@@ -629,6 +637,8 @@ impl Volatility {
             gate: Lock::new("mnt-vol-gate", WriteGate::default()),
             sticky: Lock::new("mnt-vol-sticky", BTreeMap::new()),
             sync_pending: Lock::new("mnt-vol-sync", BTreeMap::new()),
+            invalidated: Lock::new("mnt-vol-invalidated", BTreeMap::new()),
+            pending_fences: Lock::new("mnt-vol-pending-fences", BTreeMap::new()),
             client_id: AtomicU32::new(0),
             reads: AtomicU64::new(0),
         }
@@ -675,6 +685,14 @@ impl Volatility {
         let qid = self.fids.lock(&node).get(&fid).copied();
         if let Some(qid) = qid {
             self.cache.lock(&node).set_class(qid, class, lease_gen);
+            let inv_node = LockNode::new();
+            let mut invalidated = self.invalidated.lock(&inv_node);
+            if invalidated
+                .get(&qid)
+                .is_some_and(|(old_gen, _)| lease_gen > *old_gen)
+            {
+                invalidated.remove(&qid);
+            }
         }
     }
 
@@ -886,6 +904,86 @@ impl Volatility {
             client_id: self.client_id(),
             lease_generation: self.lease_generation(fid).unwrap_or(0),
         }
+    }
+
+    /// Register an explicit fence for the next `Twrite`/`Tstream` carrying
+    /// `tag` (used by drain records so a stale record never inherits a newer
+    /// generation from the live fid).
+    pub fn set_pending_fence(&self, tag: u16, fence: chan_tlv::LeaseFence) {
+        let node = LockNode::new();
+        self.pending_fences.lock(&node).insert(tag, fence);
+    }
+
+    /// Consume the explicit fence for `tag`, if registered.
+    pub fn take_pending_fence(&self, tag: u16) -> Option<chan_tlv::LeaseFence> {
+        let node = LockNode::new();
+        self.pending_fences.lock(&node).remove(&tag)
+    }
+
+    /// Drop a stale explicit fence registration after an RPC.
+    pub fn clear_pending_fence(&self, tag: u16) {
+        let node = LockNode::new();
+        self.pending_fences.lock(&node).remove(&tag);
+    }
+
+    /// Invalidate the lease generation for `qid_path` (revoke timeout /
+    /// offline loss).  New local burst writes are rejected until a strictly
+    /// newer grant is recorded.
+    pub fn invalidate_lease(&self, qid_path: u64, reason: &'static str) {
+        let lease_gen = {
+            let node = LockNode::new();
+            let fids = self.fids.lock(&node);
+            let classes_node = LockNode::new();
+            let classes = self.classes.lock(&classes_node);
+            classes
+                .iter()
+                .filter_map(|(fid, info)| {
+                    if fids.get(fid) == Some(&qid_path) {
+                        Some(info.lease_generation)
+                    } else {
+                        None
+                    }
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let node = LockNode::new();
+        self.invalidated.lock(&node).insert(qid_path, (lease_gen, reason));
+    }
+
+    /// Why `qid_path`'s lease was invalidated, if it was.
+    pub fn invalidated_reason(&self, qid_path: u64) -> Option<&'static str> {
+        let node = LockNode::new();
+        self.invalidated.lock(&node).get(&qid_path).map(|(_, reason)| *reason)
+    }
+
+    /// The first fid naming `qid_path` whose lease generation matches `gen`
+    /// (falls back to any fid naming the qid).
+    pub fn fid_for_qid_generation(
+        &self,
+        qid_path: u64,
+        client_id: u32,
+        generation: u64,
+    ) -> Option<u32> {
+        let node = LockNode::new();
+        let fids = self.fids.lock(&node);
+        let classes_node = LockNode::new();
+        let classes = self.classes.lock(&classes_node);
+        let mut fallback = None;
+        for (fid, qid) in fids.iter() {
+            if *qid != qid_path {
+                continue;
+            }
+            fallback.get_or_insert(*fid);
+            if let Some(info) = classes.get(fid)
+                && info.lease_generation == generation
+                && info.granted_mode == LEASE_MODE_WRITE
+                && info.owner.is_none_or(|owner| owner == client_id)
+            {
+                return Some(*fid);
+            }
+        }
+        fallback
     }
 
     /// Associate the next `Tsync` tag with its plaintext client fid.
@@ -1107,7 +1205,12 @@ impl MntIo for LocalExtWriteIo {
             && matches!(typ, wire::TWRITE | wire::TSTREAM)
             && let Some(fid) = request_fid
         {
-            exts.lease_fence = Some(self.shared.volatility.fence_for_fid(fid));
+            let fence = self
+                .shared
+                .volatility
+                .take_pending_fence(tag)
+                .unwrap_or_else(|| self.shared.volatility.fence_for_fid(fid));
+            exts.lease_fence = Some(fence);
         }
         let mut tlvs = Vec::new();
         if exts.mask() != 0 {
@@ -1512,6 +1615,12 @@ pub struct Mnt {
     ras_peer: Lock<Option<[u8; 16]>>,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
+    /// Mount policy bits (including [`MNT_BURST_BUFFER`]).
+    mount_flags: AtomicU32,
+    /// The attached persistent burst journal (None = synchronous path).
+    burst: Lock<Option<Arc<BurstBuffer>>>,
+    /// Strong drain-target handle kept alive while this mount has a journal.
+    burst_target: Lock<Option<Arc<dyn BurstDrainTarget>>>,
 }
 
 struct TxEntry {
@@ -1581,6 +1690,21 @@ impl Drop for Mnt {
         }
         if let Some(mut g) = self.io_w.enter() {
             g.0.close_chan();
+        }
+    }
+}
+
+struct MntDrainTarget(Weak<Mnt>);
+
+impl BurstDrainTarget for MntDrainTarget {
+    fn burst_has_work(&self) -> bool {
+        self.0.upgrade().is_some_and(|mnt| mnt.burst_has_work())
+    }
+
+    fn burst_drain_step(&self) -> Result<BurstStepOutcome> {
+        match self.0.upgrade() {
+            Some(mnt) => mnt.burst_drain_step(),
+            None => Err("devmnt: burst drain target is gone"),
         }
     }
 }
@@ -2034,12 +2158,32 @@ impl Mnt {
             if fenced {
                 if let Some(volatility) = &self.volatility {
                     if let Some(fid) = volatility.fid_for_qid(qid_path) {
+                        if let Some(buffer) = self.burst_buffer() {
+                            let identity = LeaseIdentity {
+                                client_id: self.client_id(),
+                                lease_generation: lease_gen,
+                            };
+                            let _ = buffer.note_revoke_barrier(qid_path, identity);
+                        }
                         if self.sync_barrier(fid, Some(lease_gen), &ranges).is_err() {
                             barrier_ok = false;
                         }
                     } else {
                         for (start, end) in &ranges {
                             let _ = volatility.revoke(qid_path, *start, *end);
+                        }
+                        if let Some(buffer) = self.burst_buffer() {
+                            let pending = buffer.pending_for_qid(qid_path);
+                            let quarantined = buffer
+                                .quarantined()
+                                .iter()
+                                .any(|entry| entry.qid_path == qid_path);
+                            if !pending.is_empty() || quarantined {
+                                let _ = buffer.quarantine_qid(qid_path, "revoke timeout");
+                                volatility.invalidate_lease(qid_path, "revoke timeout");
+                                buffer.clear_priority_barrier(qid_path, lease_gen);
+                                barrier_ok = false;
+                            }
                         }
                     }
                 }
@@ -2478,6 +2622,9 @@ impl Mnt {
             ras_epoch: AtomicU16::new(0),
             ras_peer: Lock::new("mnt-ras-peer", None),
             read_timeout: AtomicU64::new(0),
+            mount_flags: AtomicU32::new(0),
+            burst: Lock::new("mnt-burst", None),
+            burst_target: Lock::new("mnt-burst-target", None),
         }
     }
 
@@ -2542,12 +2689,546 @@ impl Mnt {
         self.sync(fid)
     }
 
+    /// Enable the burst-buffer mount policy bit.
+    pub fn set_mount_flags(&self, flags: u32) {
+        self.mount_flags.store(flags, Ordering::Relaxed);
+    }
+
+    /// The current mount policy bits.
+    pub fn mount_flags(&self) -> u32 {
+        self.mount_flags.load(Ordering::Relaxed)
+    }
+
+    /// Attach an already opened/formatted persistent burst journal and start
+    /// using the local-commit `Rwrite` path.  Requires
+    /// `FEAT_BURST_FENCED_WRITES` and the client volatility view.
+    pub fn attach_burst_buffer(self: &Arc<Self>, buffer: Arc<BurstBuffer>) -> Result<()> {
+        if self.features & FEAT_BURST_FENCED_WRITES == 0 {
+            return Err("devmnt: burst buffer requires FEAT_BURST_FENCED_WRITES");
+        }
+        if self.volatility.is_none() {
+            return Err("devmnt: burst buffer requires the lease view");
+        }
+        self.mount_flags.fetch_or(MNT_BURST_BUFFER, Ordering::Relaxed);
+        {
+            let node = LockNode::new();
+            *self.burst.lock(&node) = Some(buffer);
+        }
+        let target: Arc<dyn BurstDrainTarget> = Arc::new(MntDrainTarget(Arc::downgrade(self)));
+        {
+            let node = LockNode::new();
+            *self.burst_target.lock(&node) = Some(target);
+        }
+        let target = {
+            let node = LockNode::new();
+            self.burst_target.lock(&node).clone()
+        };
+        if let Some(target) = target {
+            crate::burst::register_drain_target(&target);
+        }
+        Ok(())
+    }
+
+    /// Convenience: open the journal, formatting it when blank, then attach.
+    pub fn enable_burst_buffer(
+        self: &Arc<Self>,
+        device: Arc<dyn crate::burst::BurstBlockDev>,
+        config: BurstConfig,
+    ) -> Result<()> {
+        let buffer = match BurstBuffer::open(Arc::clone(&device), config) {
+            Ok((buffer, _)) => buffer,
+            Err(BurstError::NotFormatted) => {
+                BurstBuffer::format(device, config).map_err(BurstError::words)?
+            }
+            Err(err) => return Err(err.words()),
+        };
+        self.attach_burst_buffer(buffer)
+    }
+
+    /// The attached burst journal, if any.
+    pub fn burst_buffer(&self) -> Option<Arc<BurstBuffer>> {
+        let node = LockNode::new();
+        self.burst.lock(&node).clone()
+    }
+
+    /// Whether the burst-buffer path is active for writes.
+    pub fn burst_enabled(&self) -> bool {
+        self.mount_flags.load(Ordering::Relaxed) & MNT_BURST_BUFFER != 0
+            && self.burst_buffer().is_some()
+    }
+
+    /// Build a privileged recovery interface over this mount's journal.
+    pub fn burst_recovery_interface(
+        &self,
+        authority: Arc<dyn RecoveryAuthority>,
+        caller: RecoveryCaller,
+    ) -> Result<RecoveryInterface> {
+        let buffer = self.burst_buffer().ok_or("devmnt: burst buffer not attached")?;
+        Ok(RecoveryInterface::new(buffer, authority, caller))
+    }
+
+    fn burst_has_work(&self) -> bool {
+        self.burst_enabled()
+            && self.burst_buffer().is_some_and(|buffer| {
+                let stats = buffer.stats();
+                stats.pending_records > 0 || stats.priority_barriers > 0
+            })
+    }
+
+    fn burst_has_pending_for_fid(&self, fid: u32) -> bool {
+        let (Some(buffer), Some(volatility)) = (self.burst_buffer(), &self.volatility) else {
+            return false;
+        };
+        let Some(qid) = volatility.qid_of(fid) else { return false };
+        !buffer.pending_for_qid(qid).is_empty()
+            || buffer.quarantined().iter().any(|entry| entry.qid_path == qid)
+    }
+
     fn publish_writeback_failure(&self, affected_id: u32) {
         let source = {
             let node = LockNode::new();
             self.ras_peer.lock(&node).unwrap_or([0u8; 16])
         };
         let _ = crate::ras::publish_writeback_error(affected_id, source);
+    }
+
+    fn burst_lease_error(
+        &self,
+        fid: u32,
+        _qid: u64,
+        identity: LeaseIdentity,
+        expected_generation: u64,
+    ) -> Option<&'static str> {
+        // Local lease invalidation still blocks application writes in
+        // Mnt::write.  Drain/recovery records are checked against the
+        // recorded generation below and by the server's explicit fence; an
+        // admin-authorized replay must be able to try the authoritative
+        // generation without changing its recorded fence.
+        let Some(volatility) = self.volatility.as_ref() else {
+            return Some("lease fence required");
+        };
+        let client_id = self.client_id();
+        if client_id == 0 || identity.client_id != client_id {
+            return Some("permission denied");
+        }
+        let Some(info) = volatility.fid_lease(fid) else {
+            return Some("lease fence required");
+        };
+        if info.class != VolatilityClass::Leased || info.granted_mode != LEASE_MODE_WRITE {
+            return Some("lease fence required");
+        }
+        if info.owner != Some(client_id) {
+            return Some("permission denied");
+        }
+        if identity.lease_generation != expected_generation
+            || info.lease_generation != expected_generation
+        {
+            let newest = info.lease_generation.max(expected_generation);
+            return Some(if identity.lease_generation < newest {
+                "stale generation"
+            } else {
+                "lease lost"
+            });
+        }
+        None
+    }
+
+    fn is_burst_fence_error(err: &'static str) -> bool {
+        err == "stale"
+            || err == "stale generation"
+            || err == "invalid lease generation"
+            || err == "permission denied"
+            || err == "client fenced"
+    }
+
+    fn burst_record_remote_failure(
+        &self,
+        buffer: &Arc<BurstBuffer>,
+        fid: u32,
+        batch: &DrainBatch,
+        err: &'static str,
+    ) -> Result<Option<BurstStepOutcome>> {
+        let Some(volatility) = self.volatility.as_ref() else {
+            return Err("devmnt: burst requires the lease view");
+        };
+        if Self::is_burst_fence_error(err) {
+            let reason = if err == "stale" || err == "stale generation" || err == "invalid lease generation" {
+                "stale generation"
+            } else {
+                "permission denied"
+            };
+            let count = buffer
+                .quarantine_generation(batch.qid_path, batch.identity.lease_generation, reason)
+                .map_err(BurstError::words)?;
+            volatility.invalidate_lease(batch.qid_path, reason);
+            volatility.set_sticky_writeback_error(fid, reason);
+            self.publish_writeback_failure(batch.qid_path as u32);
+            let mut outcome = BurstStepOutcome::default();
+            outcome.records_quarantined = count;
+            return Ok(Some(outcome));
+        }
+        volatility.set_sticky_writeback_error(fid, err);
+        self.publish_writeback_failure(batch.qid_path as u32);
+        Err(err)
+    }
+
+    fn burst_send_batch_records(
+        &self,
+        buffer: &Arc<BurstBuffer>,
+        fid: u32,
+        batch: &DrainBatch,
+        outcome: &mut BurstStepOutcome,
+    ) -> Result<bool> {
+        let Some(volatility) = self.volatility.as_ref() else {
+            return Err("devmnt: burst requires the lease view");
+        };
+        for record in &batch.records {
+            if let Some(reason) = self.burst_lease_error(
+                fid,
+                batch.qid_path,
+                record.identity,
+                batch.identity.lease_generation,
+            ) {
+                let count = buffer
+                    .quarantine_generation(
+                        batch.qid_path,
+                        record.identity.lease_generation,
+                        reason,
+                    )
+                    .map_err(BurstError::words)?;
+                outcome.records_quarantined += count;
+                if reason == "stale generation" || reason == "permission denied" {
+                    volatility.invalidate_lease(batch.qid_path, reason);
+                }
+                volatility.set_sticky_writeback_error(fid, reason);
+                self.publish_writeback_failure(batch.qid_path as u32);
+                return Ok(false);
+            }
+            match self.burst_remote_write(fid, record, record.identity) {
+                Ok(()) => outcome.records_sent += 1,
+                Err(err) => {
+                    if let Some(failed) =
+                        self.burst_record_remote_failure(buffer, fid, batch, err)?
+                    {
+                        outcome.records_quarantined += failed.records_quarantined;
+                        outcome.syncs += failed.syncs;
+                        return Ok(false);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn burst_remote_write(
+        &self,
+        fid: u32,
+        record: &JournalRecord,
+        identity: LeaseIdentity,
+    ) -> Result<()> {
+        if record.data.len() > self.rpc_data_cap() {
+            return Err("devmnt: burst drain exceeds msize");
+        }
+        let tag = self.alloc_tag();
+        let mut body = Vec::new();
+        pw32(&mut body, fid);
+        pw64(&mut body, record.offset);
+        pw32(&mut body, record.data.len() as u32);
+        body.extend_from_slice(&record.data);
+        let msg = tmsg(TWRITE, tag, &body);
+        if let Some(volatility) = &self.volatility {
+            volatility.set_pending_fence(
+                tag,
+                chan_tlv::LeaseFence {
+                    client_id: identity.client_id,
+                    lease_generation: identity.lease_generation,
+                },
+            );
+        }
+        let result = self.rpc_opts(&msg, RWRITE, tag, false, false, false);
+        if let Some(volatility) = &self.volatility {
+            volatility.clear_pending_fence(tag);
+        }
+        let reply = result?;
+        let mut cur = RepCur::new(&reply[7..]);
+        let count = cur.u32()?;
+        cur.done()?;
+        if count as usize != record.data.len() {
+            return Err("devmnt: burst drain short write");
+        }
+        Ok(())
+    }
+
+    fn burst_drain_batch(
+        &self,
+        buffer: &Arc<BurstBuffer>,
+        batch: &DrainBatch,
+    ) -> Result<BurstStepOutcome> {
+        let Some(volatility) = self.volatility.as_ref() else {
+            return Err("devmnt: burst requires the lease view");
+        };
+        let Some(fid) = volatility
+            .fid_for_qid_generation(
+                batch.qid_path,
+                batch.identity.client_id,
+                batch.identity.lease_generation,
+            )
+            .or_else(|| volatility.fid_for_qid(batch.qid_path))
+        else {
+            let count = buffer
+                .quarantine_generation(
+                    batch.qid_path,
+                    batch.identity.lease_generation,
+                    "offline lease loss",
+                )
+                .map_err(BurstError::words)?;
+            self.publish_writeback_failure(batch.qid_path as u32);
+            let mut outcome = BurstStepOutcome::default();
+            outcome.records_quarantined = count;
+            return Ok(outcome);
+        };
+        if let Some(reason) = self.burst_lease_error(
+            fid,
+            batch.qid_path,
+            batch.identity,
+            batch.identity.lease_generation,
+        ) {
+            let count = buffer
+                .quarantine_generation(batch.qid_path, batch.identity.lease_generation, reason)
+                .map_err(BurstError::words)?;
+            if reason == "stale generation" || reason == "permission denied" {
+                volatility.invalidate_lease(batch.qid_path, reason);
+            }
+            volatility.set_sticky_writeback_error(fid, reason);
+            self.publish_writeback_failure(batch.qid_path as u32);
+            let mut outcome = BurstStepOutcome::default();
+            outcome.records_quarantined = count;
+            return Ok(outcome);
+        }
+        let mut outcome = BurstStepOutcome::default();
+        if !self.burst_send_batch_records(buffer, fid, batch, &mut outcome)? {
+            return Ok(outcome);
+        }
+        let last_seq = batch.records.last().map_or(0, |record| record.seq);
+        match self.send_tsync(fid, batch.identity.lease_generation) {
+            Ok(()) => {
+                let reclaimed = buffer
+                    .mark_durable_for_qid(batch.qid_path, last_seq)
+                    .map_err(BurstError::words)?;
+                outcome.records_durable += reclaimed;
+                outcome.syncs += 1;
+                Ok(outcome)
+            }
+            Err(err) => {
+                volatility.set_sticky_writeback_error(fid, err);
+                self.publish_writeback_failure(batch.qid_path as u32);
+                Err(err)
+            }
+        }
+    }
+
+    fn burst_run_priority_barrier(
+        &self,
+        buffer: &Arc<BurstBuffer>,
+        barrier: PriorityBarrier,
+    ) -> Result<BurstStepOutcome> {
+        let Some(volatility) = self.volatility.as_ref() else {
+            return Err("devmnt: burst requires the lease view");
+        };
+        let mut outcome = BurstStepOutcome::default();
+        outcome.barriers = 1;
+        let Some(fid) = volatility
+            .fid_for_qid_generation(
+                barrier.qid_path,
+                barrier.identity.client_id,
+                barrier.identity.lease_generation,
+            )
+            .or_else(|| volatility.fid_for_qid(barrier.qid_path))
+        else {
+            let count = buffer
+                .quarantine_generation(
+                    barrier.qid_path,
+                    barrier.identity.lease_generation,
+                    "offline lease loss",
+                )
+                .map_err(BurstError::words)?;
+            outcome.records_quarantined += count;
+            self.publish_writeback_failure(barrier.qid_path as u32);
+            return Ok(outcome);
+        };
+        let records = buffer.pending_for_qid(barrier.qid_path);
+        let mut last_seq = 0u64;
+        for record in &records {
+            if record.identity.lease_generation != barrier.identity.lease_generation {
+                continue;
+            }
+            if let Some(reason) = self.burst_lease_error(
+                fid,
+                barrier.qid_path,
+                record.identity,
+                barrier.identity.lease_generation,
+            ) {
+                let count = buffer
+                    .quarantine_generation(
+                        barrier.qid_path,
+                        record.identity.lease_generation,
+                        reason,
+                    )
+                    .map_err(BurstError::words)?;
+                outcome.records_quarantined += count;
+                volatility.set_sticky_writeback_error(fid, reason);
+                self.publish_writeback_failure(barrier.qid_path as u32);
+                return Ok(outcome);
+            }
+            match self.burst_remote_write(fid, record, record.identity) {
+                Ok(()) => {
+                    outcome.records_sent += 1;
+                    last_seq = last_seq.max(record.seq);
+                }
+                Err(err) => {
+                    let batch = DrainBatch {
+                        identity: barrier.identity,
+                        qid_path: barrier.qid_path,
+                        records: records.clone(),
+                    };
+                    if let Some(failed) =
+                        self.burst_record_remote_failure(buffer, fid, &batch, err)?
+                    {
+                        outcome.records_quarantined += failed.records_quarantined;
+                        outcome.syncs += failed.syncs;
+                        return Ok(outcome);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        match self.send_tsync(fid, barrier.identity.lease_generation) {
+            Ok(()) => {
+                if last_seq > 0 {
+                    let reclaimed = buffer
+                        .mark_durable_for_qid(barrier.qid_path, last_seq)
+                        .map_err(BurstError::words)?;
+                    outcome.records_durable += reclaimed;
+                }
+                outcome.syncs += 1;
+                Ok(outcome)
+            }
+            Err(err) => {
+                volatility.set_sticky_writeback_error(fid, err);
+                self.publish_writeback_failure(barrier.qid_path as u32);
+                Err(err)
+            }
+        }
+    }
+
+    /// Deterministically perform one bounded drain step: a revocation barrier
+    /// first, otherwise the next generation-fenced batch.  Remote durable
+    /// commit is required before journal reclamation.
+    pub fn burst_drain_step(&self) -> Result<BurstStepOutcome> {
+        let Some(buffer) = self.burst_buffer() else {
+            return Ok(BurstStepOutcome { idle: true, ..BurstStepOutcome::default() });
+        };
+        if !self.burst_enabled() {
+            return Ok(BurstStepOutcome { idle: true, ..BurstStepOutcome::default() });
+        }
+        if let Some(barrier) = buffer.pop_priority_barrier() {
+            return self.burst_run_priority_barrier(&buffer, barrier);
+        }
+        let Some(batch) = buffer.next_drain_batch() else {
+            return Ok(BurstStepOutcome { idle: true, ..BurstStepOutcome::default() });
+        };
+        self.burst_drain_batch(&buffer, &batch)
+    }
+
+    fn burst_drain_for_barrier(
+        &self,
+        buffer: &Arc<BurstBuffer>,
+        fid: u32,
+        qid: u64,
+        generation: u64,
+    ) -> Result<()> {
+        let Some(volatility) = self.volatility.as_ref() else {
+            return Err("devmnt: burst requires the lease view");
+        };
+        let records = buffer.pending_for_qid(qid);
+        for record in &records {
+            if let Some(reason) =
+                self.burst_lease_error(fid, qid, record.identity, generation)
+            {
+                buffer
+                    .quarantine_generation(qid, record.identity.lease_generation, reason)
+                    .map_err(BurstError::words)?;
+                if reason == "stale generation" || reason == "permission denied" {
+                    volatility.invalidate_lease(qid, reason);
+                }
+                volatility.set_sticky_writeback_error(fid, reason);
+                self.publish_writeback_failure(qid as u32);
+                return Err(reason);
+            }
+            match self.burst_remote_write(fid, record, record.identity) {
+                Ok(()) => {}
+                Err(err) => {
+                    let batch = DrainBatch {
+                        identity: record.identity,
+                        qid_path: qid,
+                        records: records.clone(),
+                    };
+                    if let Some(_failed) =
+                        self.burst_record_remote_failure(buffer, fid, &batch, err)?
+                    {
+                        return Err(if Self::is_burst_fence_error(err) {
+                            "stale generation"
+                        } else {
+                            err
+                        });
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn quarantine_and_invalidate(
+        &self,
+        qid_path: u64,
+        lease_generation: u64,
+        reason: &'static str,
+    ) -> Result<usize> {
+        let volatility = self.volatility.as_ref().ok_or("devmnt: burst requires the lease view")?;
+        volatility.invalidate_lease(qid_path, reason);
+        if let Some(fid) = volatility.fid_for_qid(qid_path) {
+            volatility.set_sticky_writeback_error(fid, reason);
+        }
+        self.publish_writeback_failure(qid_path as u32);
+        if let Some(buffer) = self.burst_buffer() {
+            if lease_generation != 0 {
+                buffer.clear_priority_barrier(qid_path, lease_generation);
+            }
+            buffer.quarantine_qid(qid_path, reason).map_err(BurstError::words)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Revoke timeout / offline lease loss: invalidate the local generation,
+    /// quarantine every undrained range and never emit a false acknowledgement.
+    pub fn on_lease_revoke_timeout(
+        &self,
+        qid_path: u64,
+        lease_generation: u64,
+    ) -> Result<usize> {
+        self.quarantine_and_invalidate(qid_path, lease_generation, "revoke timeout")
+    }
+
+    /// Offline lease loss: quarantine undrained ranges for recovery.
+    pub fn quarantine_lease_loss(
+        &self,
+        qid_path: u64,
+        reason: &'static str,
+    ) -> Result<usize> {
+        self.quarantine_and_invalidate(qid_path, 0, reason)
     }
 
     fn send_tsync(&self, fid: u32, lease_generation: u64) -> Result<()> {
@@ -2597,31 +3278,76 @@ impl Mnt {
                 return Err(err);
             }
         }
+        let qid_opt = volatility.and_then(|v| v.qid_of(fid));
         let generation = volatility
             .and_then(|v| v.lease_generation(fid))
             .filter(|generation| *generation != 0)
             .or(revoke_lease_gen)
             .unwrap_or(0);
-        let outcome = self.send_tsync(fid, generation);
+        let burst = self.burst_buffer();
+        if let (Some(buffer), Some(qid)) = (&burst, qid_opt)
+            && buffer.quarantined().iter().any(|entry| entry.qid_path == qid)
+        {
+            if let Some(volatility) = volatility {
+                volatility.set_sticky_writeback_error(fid, "burst recovery: quarantined");
+                volatility.finish_barrier(fid, false, revoke_ranges);
+            }
+            self.publish_writeback_failure(qid as u32);
+            return Err("burst recovery: quarantined");
+        }
+        let drain_result = match (&burst, qid_opt) {
+            (Some(buffer), Some(qid)) if volatility.is_some() => {
+                self.burst_drain_for_barrier(buffer, fid, qid, generation)
+            }
+            _ => Ok(()),
+        };
+        let outcome = match drain_result {
+            Ok(()) => self.send_tsync(fid, generation),
+            Err(err) => Err(err),
+        };
         match outcome {
             Ok(()) => {
+                if let (Some(buffer), Some(qid)) = (&burst, qid_opt) {
+                    let max_seq = buffer
+                        .pending_for_qid(qid)
+                        .iter()
+                        .map(|record| record.seq)
+                        .max()
+                        .unwrap_or(0);
+                    if max_seq > 0 {
+                        buffer
+                            .mark_durable_for_qid(qid, max_seq)
+                            .map_err(BurstError::words)?;
+                    }
+                }
                 if let Some(volatility) = volatility {
                     volatility.clear_dirty(fid);
                     volatility.clear_sticky_writeback_error(fid);
                     volatility.finish_barrier(fid, true, revoke_ranges);
                 }
+                if revoke_lease_gen.is_some()
+                    && let (Some(buffer), Some(qid)) = (&burst, qid_opt)
+                {
+                    buffer.clear_priority_barrier(qid, generation);
+                }
                 Ok(())
             }
             Err(err) => {
+                let reason = if revoke_lease_gen.is_some() { "revoke timeout" } else { err };
                 if let Some(volatility) = volatility {
-                    volatility.set_sticky_writeback_error(fid, err);
+                    volatility.set_sticky_writeback_error(fid, reason);
                     volatility.finish_barrier(fid, false, revoke_ranges);
-                    let affected_id = volatility
-                        .qid_of(fid)
-                        .map_or(fid, |qid| qid as u32);
+                    let affected_id = qid_opt.map_or(fid, |qid| qid as u32);
                     self.publish_writeback_failure(affected_id);
+                    if revoke_lease_gen.is_some()
+                        && let (Some(buffer), Some(qid)) = (&burst, qid_opt)
+                    {
+                        let _ = buffer.quarantine_qid(qid, "revoke timeout");
+                        volatility.invalidate_lease(qid, "revoke timeout");
+                        buffer.clear_priority_barrier(qid, generation);
+                    }
                 }
-                Err(err)
+                Err(reason)
             }
         }
     }
@@ -3501,6 +4227,51 @@ impl Mnt {
         } else {
             None
         };
+        if self.burst_enabled() {
+            let volatility = self.volatility.as_ref().ok_or("devmnt: burst requires the lease view")?;
+            let qid = volatility.qid_of(fid).ok_or("bad fid")?;
+            if let Some(reason) = volatility.invalidated_reason(qid) {
+                return Err(reason);
+            }
+            let info = volatility.fid_lease(fid).ok_or("lease fence required")?;
+            if info.class != VolatilityClass::Leased
+                || info.granted_mode != LEASE_MODE_WRITE
+            {
+                return Err("lease fence required");
+            }
+            let client_id = self.client_id();
+            if client_id == 0 || info.owner != Some(client_id) {
+                return Err("permission denied");
+            }
+            if info.lease_generation == 0 {
+                return Err("stale");
+            }
+            if data.is_empty() {
+                drop(guard);
+                return Ok(0);
+            }
+            let max_record = crate::burst::MAX_RECORD_PAYLOAD.min(
+                if self.sealed_transport.is_some() {
+                    self.sealed_capacity(fid, TWRITE) as usize
+                } else {
+                    self.rpc_data_cap()
+                },
+            );
+            if data.len() > max_record {
+                return Err("devmnt: burst write exceeds msize");
+            }
+            let buffer = self.burst_buffer().ok_or("devmnt: burst buffer unavailable")?;
+            let identity = LeaseIdentity {
+                client_id,
+                lease_generation: info.lease_generation,
+            };
+            buffer
+                .append_write(identity, qid, off, data)
+                .map_err(BurstError::words)?;
+            volatility.wrote(fid, off, data.len());
+            drop(guard);
+            return Ok(data.len() as u32);
+        }
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -3887,7 +4658,7 @@ impl Mnt {
         if self.features & FEAT_BURST_FENCED_WRITES != 0 {
             let needs_barrier = self.volatility.as_ref().is_some_and(|volatility| {
                 volatility.has_dirty(fid) || volatility.sticky_writeback_error(fid).is_some()
-            });
+            }) || self.burst_has_pending_for_fid(fid);
             if needs_barrier {
                 self.sync_barrier(fid, None, &[])?;
             }
@@ -3912,7 +4683,7 @@ impl Mnt {
         if self.features & FEAT_BURST_FENCED_WRITES != 0 {
             let needs_barrier = self.volatility.as_ref().is_some_and(|volatility| {
                 volatility.has_dirty(fid) || volatility.sticky_writeback_error(fid).is_some()
-            });
+            }) || self.burst_has_pending_for_fid(fid);
             if needs_barrier {
                 self.sync_barrier(fid, None, &[])?;
             }
