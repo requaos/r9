@@ -296,7 +296,7 @@ implemented until P3.
 - RFC: `.planning/rfc-9p2000-aead.md`, the `9P2000.aead` protocol specification, as amended through
   Phase 4 and the 2026-12-23 P0 landing (§6.1.1, §6.3.3, Appendix A.3).  Where its zero-copy paging
   and cryptographic-memory sections differ from the v3.0 documents, the v3.0 documents win.
-- SPEC: `docs/9p2000-aead-improvements-spec.md`, the locked 2026-12-23 `9P2000.aead` resilience
+- SPEC: `docs/9p2000-aead-improvements-spec.md`, the approved 2026-12-23 `9P2000.aead` resilience
   improvements specification.
 - PLAN: `docs/9p2000-aead-improvements-implementation-plan.md`, the 2026-12-23 detailed
   implementation plan for the resilience program.
