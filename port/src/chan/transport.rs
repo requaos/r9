@@ -1494,6 +1494,11 @@ impl Session {
         self.config.features
     }
 
+    /// Whether both `Tauth` and `Rauth` were absorbed by this session.
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
     /// Install the negotiated feature mask (from `Tversion`/`Rversion` or
     /// handshake policy).  Default remains zero for legacy sessions.
     pub fn set_features(&mut self, features: FeatureMask) {

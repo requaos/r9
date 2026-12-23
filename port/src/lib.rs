@@ -168,6 +168,9 @@ pub mod framestore;
 pub mod burst;
 
 #[forbid(unsafe_code)]
+pub mod forward;
+
+#[forbid(unsafe_code)]
 pub mod lease;
 
 #[forbid(unsafe_code)]

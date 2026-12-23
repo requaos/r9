@@ -611,6 +611,18 @@ pub trait ExportVfs {
     fn sync(&mut self, _qid: &Qid) -> core::result::Result<(), &'static str> {
         Err("exportfs: sync unsupported")
     }
+    /// P6C forwarding hook: a validated `EXT_LEASE_FENCE` was supplied for a
+    /// write/stream operation on `qid`.  The default preserves legacy VFSes.
+    fn on_lease_fence(&mut self, _qid: &Qid, _fence: crate::chan::tlv::LeaseFence) {}
+    /// P6C forwarding hook: whole-FID durable commit with the request's
+    /// explicit lease generation.  Existing VFSes fall through to [`Self::sync`].
+    fn sync_fenced(
+        &mut self,
+        qid: &Qid,
+        _lease_generation: u64,
+    ) -> core::result::Result<(), &'static str> {
+        self.sync(qid)
+    }
 }
 
 /// A tiny in-memory tree used by the host pins.
@@ -1234,6 +1246,21 @@ impl ExportSession {
     /// The authenticated pooled-client id bound to this session.
     pub fn client_id(&self) -> u32 {
         self.client_id
+    }
+
+    /// The authenticated principal bound to this session.
+    pub fn principal_uid(&self) -> u32 {
+        self.principal_uid
+    }
+
+    /// The capability token bound to this session.
+    pub fn cap_token(&self) -> [u8; 32] {
+        self.cap_token
+    }
+
+    /// Whether the sealed transport absorbed both `Tauth` and `Rauth`.
+    pub fn is_transport_authenticated(&self) -> bool {
+        self.session.is_authenticated()
     }
 
     /// Per-fid `(lease_generation, granted_mode, owner_client_id)`.
@@ -1863,6 +1890,7 @@ impl ExportSession {
             if let Err(ename) = self.validate_fence_meta(meta, fence, true) {
                 return self.stream_error(tag, ename, now);
             }
+            vfs.on_lease_fence(&qid, fence);
         }
         let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
         if volatile && exts.bulk_layout.is_some() {
@@ -2616,17 +2644,29 @@ impl ExportSession {
         let manifest_negotiated = self.session.features() & FEAT_PAGE_MANIFEST != 0;
         if self.negotiated_features & FEAT_BURST_FENCED_WRITES != 0 {
             if let Msg::Twrite { fid, .. } = &message {
+                let fid = *fid;
                 let parsed = if ext_mask == 0 {
                     Ok(Exts::default())
                 } else {
                     tlv::parse(ext_mask, &tlvs)
                 };
-                let verdict = match parsed {
-                    Ok(exts) => self.validate_write_fence(*fid, &exts),
-                    Err(_) => Err("lease fence required"),
+                let fence = match parsed {
+                    Ok(exts) => match self.validate_write_fence(fid, &exts) {
+                        Ok(()) => exts.lease_fence,
+                        Err(ename) => {
+                            return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                        }
+                    },
+                    Err(_) => {
+                        return Ok(alloc::vec![
+                            self.seal_error(tag, handle, "lease fence required", now)?
+                        ]);
+                    }
                 };
-                if let Err(ename) = verdict {
-                    return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]);
+                if let Some(fence) = fence
+                    && let Some(qid) = self.fids.get(&fid).copied()
+                {
+                    vfs.on_lease_fence(&qid, fence);
                 }
             }
         }
@@ -2846,7 +2886,7 @@ impl ExportSession {
         if let Err(ename) = self.validate_fence_meta(&meta, fence, false) {
             return self.seal_error(tag, handle, ename, now);
         }
-        match vfs.sync(&meta.qid) {
+        match vfs.sync_fenced(&meta.qid, lease_generation) {
             Ok(()) => self
                 .session
                 .seal_lane(
