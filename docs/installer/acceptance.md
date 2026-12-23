@@ -85,6 +85,15 @@ carries the full procedure/evidence columns.
   Evidence: shared catalog/reverse index/provenance/cascade warnings, masked
   secrets, real glyph sprites, desktop review/reset, nine steps, mouse/keyboard,
   pure mock-rio layout normalized geometry/multi-resolution/schema validation.
+- **Composed QEMU partial evidence** — `R9_ACCEL=tcg nix run .#boot-r9-installer`
+  stage 1 passed in 98 s: the paqfs install medium booted, `r9-install-root`
+  ran `inst --non-interactive --yes` against a blank virtio-blk Fossil disk,
+  `r9-rebuild install` produced `gen-0001` digest
+  `45796fbf7fdb195d2aa07d4242b775a9335d10409abdef95ee35771c2699832b`,
+  `/n/target/cfg/r9/current` was `gen-0001`, and `BOOT1-INSTALL-OK` was
+  captured (`target/gates/installer-r9/installer-r9-boot1.log`). Stage 2
+  (target boot through `boot-fossil.paq`) was not completed in the final
+  session; full-`gen-0000`/tiny guest rows below remain `pending-integration`.
 
 ### First-boot routing (`first-boot`)
 
