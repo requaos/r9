@@ -42,7 +42,7 @@ pub use usb::dwc2;
 #[cfg(any(test, feature = "drv-nvme"))]
 pub use storage::nvme;
 #[cfg(any(test, feature = "drv-sdhci"))]
-pub use storage::sdhci;
+pub use storage::{sd_card, sdhci};
 #[cfg(any(test, feature = "drv-dw-mshc"))]
 pub use storage::dw_mshc;
 #[cfg(any(test, feature = "drv-dwmac4"))]

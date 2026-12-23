@@ -188,6 +188,14 @@ pub fn plic_info(dt: &DeviceTree) -> Option<PlicInfo> {
     Some(PlicInfo { base, size, ndev, harts })
 }
 
+pub const fn requires_low_2g_dma() -> bool {
+    false
+}
+
+pub const fn mmio_probe_addr() -> u64 {
+    0x1000_0000
+}
+
 pub fn uart_irq(dt: &DeviceTree) -> u32 {
     let Some(node) = dt.find_compatible("ns16550a").next() else { return 10 };
     let Some(prop) = dt.property(&node, "interrupts") else { return 10 };

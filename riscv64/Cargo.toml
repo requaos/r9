@@ -71,6 +71,7 @@ all-drivers = ["drivers/all-drivers", "drv-virtio", "drv-dwc-pcie", "drv-bcm2711
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(platform, values("nezha"))',
     'cfg(platform, values("virt"))',
+    'cfg(platform, values("orangepi_rv2"))',
 ] }
 
 [lints.clippy]

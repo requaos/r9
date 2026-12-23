@@ -1,0 +1,15 @@
+[build]
+target = "lib/riscv64-unknown-none-elf.json"
+buildflags = [
+    "-Z", "build-std=core,alloc"
+]
+
+[link]
+arch = 'riscv'
+script = 'riscv64/lib/kernel.ld'
+load-address = '0x80200000'
+
+[config]
+dev = ["sd"]
+features = ["board-orangepi-rv2"]
+platform = "orangepi_rv2"

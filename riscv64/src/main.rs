@@ -27,6 +27,7 @@ mod syscall;
 mod timer;
 #[allow(dead_code)]
 mod trap;
+#[allow(dead_code)]
 mod uart16550;
 #[allow(dead_code)]
 mod vm;
@@ -78,6 +79,8 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         #[cfg(not(test))]
         sbi::shutdown();
     }
+    #[cfg(platform = "orangepi_rv2")]
+    platform::devices_init(&dt);
 
     println!();
     println!("r9 from the Internet");
@@ -140,8 +143,16 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         excluded.push(r);
     }
     let mem_ranges = platform::board::memory_ranges(&dt);
-    let window = dma::select_window(&mem_ranges, &excluded, dma::DEFAULT_POOL_PAGES);
-    #[cfg_attr(not(all(feature = "drv-dwc-pcie", feature = "drv-nvme")), allow(unused_mut))]
+    let window = dma::select_window_for_policy(
+        &mem_ranges,
+        &excluded,
+        dma::DEFAULT_POOL_PAGES,
+        platform::board::requires_low_2g_dma(),
+    );
+    #[cfg_attr(
+        not(all(feature = "drv-dwc-pcie", feature = "drv-nvme", not(platform = "orangepi_rv2"))),
+        allow(unused_mut)
+    )]
     let (mut dma_pool, dma_ok) = match window {
         Some(w) => match dma::DmaPool::from_window(w) {
             Ok(pool) => (pool, true),
@@ -158,6 +169,11 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
     );
     if !dma_ok {
         println!("riscv64: DMA pool self-check FAILED");
+        if platform::board::requires_low_2g_dma() {
+            println!("riscv64: low-2GiB DMA pool is mandatory on this platform");
+            #[cfg(not(test))]
+            sbi::shutdown();
+        }
     }
 
     // Timer self-check exercises stvec/SIE/interrupt return end-to-end.
@@ -265,8 +281,8 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
         println!("riscv64: HSM SMP self-check FAILED");
     }
 
-    // PCIe ECAM discovery + drivers::nvme bind/verify on QEMU virt.
-    #[cfg(all(feature = "drv-dwc-pcie", feature = "drv-nvme"))]
+    // PCIe ECAM discovery + read-only drivers::nvme bind/probe on QEMU virt.
+    #[cfg(all(feature = "drv-dwc-pcie", feature = "drv-nvme", not(platform = "orangepi_rv2")))]
     {
         match platform::pci::probe_nvme(&dt) {
             Ok(Some((probe, _caps))) => {
@@ -348,7 +364,7 @@ fn vmm_self_check(svpbmt_hw: bool) -> bool {
     let mem = vm::HeapMemory;
     let text = kernel.translate(&mem, main9 as *const () as usize as u64);
     let text_ok = text.is_some_and(|t| t.flags.x && !t.flags.w && t.flags.pbmt == vm::Pbmt::Pma);
-    let mmio = kernel.translate(&mem, 0x1000_0000);
+    let mmio = kernel.translate(&mem, platform::board::mmio_probe_addr());
     let want = if svpbmt_hw { vm::Pbmt::Io } else { vm::Pbmt::Pma };
     let mmio_ok = mmio.is_some_and(|t| t.flags.pbmt == want && !t.flags.x && t.flags.r);
     let ram = kernel.translate(&mem, 0x8000_1000);

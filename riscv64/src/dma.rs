@@ -83,6 +83,22 @@ pub fn select_window(
     fallback
 }
 
+/// Pick a pool window, rejecting an above-2-GiB fallback when the platform's
+/// device buses require low-2-GiB DMA (SpacemiT K1 `storage-bus`/PCIe rules).
+pub fn select_window_for_policy(
+    ranges: &[(u64, u64)],
+    excluded: &[(u64, u64)],
+    pages: usize,
+    require_low_2g: bool,
+) -> Option<PoolWindow> {
+    let window = select_window(ranges, excluded, pages)?;
+    if require_low_2g && !window.low_2g {
+        None
+    } else {
+        Some(window)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DmaPool {
     base: u64,
@@ -304,4 +320,16 @@ mod tests {
         assert_eq!(d, a);
         let _ = (b, c);
     }
+    #[test]
+    fn policy_rejects_above_2g_when_required() {
+        let high_only = [(0x1_0000_0000u64, 0x1_8000_0000u64)];
+        assert!(select_window_for_policy(&high_only, &[], 1024, true).is_none());
+        assert!(select_window_for_policy(&high_only, &[], 1024, false).is_some());
+        let split = [(0u64, 0x8000_0000u64), (0x1_0000_0000, 0x1_8000_0000)];
+        let excluded = [(0u64, 0x0200_0000u64)];
+        let w = select_window_for_policy(&split, &excluded, 1024, true).unwrap();
+        assert!(w.low_2g);
+        assert!(w.base < LOW_2G_LIMIT);
+    }
+
 }

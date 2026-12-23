@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use port::fdt::DeviceTree;
 
-use crate::platform::virt::board;
+use crate::platform::board;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerMode {
