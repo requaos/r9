@@ -1152,12 +1152,12 @@ mod p5a_lease_fence_tests {
         assert_eq!(area[32], 8);
         assert_eq!(parse(exts.mask(), &area).unwrap(), exts);
 
-        area.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
-        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
-        let mask = exts.mask() | (1 << 9) | (1 << 10);
+        area.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        area.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = exts.mask() | (1 << 10) | (1 << 11);
         let parsed = parse(mask, &area).unwrap();
         assert_eq!(parsed.lease_fence, Some(fence()));
-        assert_eq!(parsed.skipped_advisory_mask, (1 << 9) | (1 << 10));
+        assert_eq!(parsed.skipped_advisory_mask, (1 << 10) | (1 << 11));
         assert_eq!(parsed.mask(), exts.mask());
         assert_eq!(parsed.encoded_len(), exts.encoded_len());
     }
