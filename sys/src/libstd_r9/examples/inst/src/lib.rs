@@ -396,6 +396,11 @@ fn stage_mesh_identity(
             } else {
                 read_hex32("psk")?
             };
+            let client_x25519 = if root.join("client.x25519").is_file() {
+                Some(read_hex32("client.x25519")?)
+            } else {
+                None
+            };
             let password = core
                 .secrets
                 .user_password()
@@ -413,7 +418,7 @@ fn stage_mesh_identity(
                 server_ed25519,
                 server_cert,
                 client_cert: Some(material.user_cert),
-                client_x25519: None,
+                client_x25519,
                 endpoint: options
                     .mesh_endpoint
                     .clone()

@@ -108,7 +108,11 @@ Join flow:
 - imports an offline enrollment bundle/URI or completes the existing ticket
   flow;
 - never generates a new CA for a joined node;
-- verifies SAS and granted groups before enabling dependent services.
+- verifies SAS and granted groups before enabling dependent services;
+- when `--join-material-dir` supplies the authority-issued material, an
+  optional `client.x25519` matching the offline bundle's user certificate
+  lets `join_domain` seal the first-user vault (and later Wi-Fi entries)
+  without generating a local CA.
 
 ### Step 3 — First user and networking
 
