@@ -23,6 +23,9 @@ pub const PORT_TESTS: &[&str] = &[
     "mnt_ring_test",
     "aead_pager_test",
     "aead_p0_resilience",
+    "aead_ras",
+    "aead_ras_sources",
+    "numa_test",
 ];
 
 /// The `crypto` test targets the step runs, one `--test NAME` per entry.
@@ -244,7 +247,7 @@ mod tests {
     fn test9p_command_specs_name_every_listed_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 36, "eighteen legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 42, "twenty-one legs, each with a scalar twin: {specs:?}");
 
         // Crypto library filters precede integration tests; each scalar run
         // immediately follows its default counterpart.
@@ -276,11 +279,11 @@ mod tests {
     fn test9p_runs_one_leg_per_listed_port_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 36, "eighteen legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 42, "twenty-one legs, each with a scalar twin: {specs:?}");
 
         // The default legs are every other spec, starting at the first.
         let defaults: Vec<&CommandSpec> = specs.iter().step_by(2).collect();
-        assert_eq!(defaults.len(), 18, "one leg per listed file, plus the six crypto pins");
+        assert_eq!(defaults.len(), 21, "one leg per listed file, plus the six crypto pins");
 
         assert_eq!(defaults[0].args, ["test", "--package", "crypto", "--lib", "session"]);
         assert_eq!(defaults[1].args, ["test", "--package", "crypto", "--lib", "noise_ik"]);
@@ -322,9 +325,12 @@ mod tests {
                 "union_test",
                 "mnt_ring_test",
                 "aead_pager_test",
-                "aead_p0_resilience"
+                "aead_p0_resilience",
+                "aead_ras",
+                "aead_ras_sources",
+                "numa_test"
             ][..],
-            "the step runs exactly the twelve wire pin files"
+            "the step runs exactly the fifteen wire pin files"
         );
 
         let cargo = Path::new("/usr/bin/cargo");
@@ -349,7 +355,7 @@ mod tests {
         let specs = command_specs(cargo);
         assert!(!specs.is_empty(), "the step has legs to run");
         assert_eq!(specs.len() % 2, 0, "legs come in default/twin pairs: {specs:?}");
-        assert_eq!(specs.len() / 2, 18, "eighteen default/twin pairs: {specs:?}");
+        assert_eq!(specs.len() / 2, 21, "twenty-one default/twin pairs: {specs:?}");
 
         for pair in specs.chunks(2) {
             let default = &pair[0];
@@ -497,7 +503,7 @@ mod tests {
     fn test9p_uses_the_program_it_is_given() {
         let cargo = PathBuf::from("/nix/store/abc-cargo/bin/cargo");
         let specs = command_specs(&cargo);
-        assert_eq!(specs.len(), 36, "checks all thirty-six specs: {specs:?}");
+        assert_eq!(specs.len(), 42, "checks all forty-two specs: {specs:?}");
         for spec in specs {
             assert_eq!(spec.program, cargo, "every spec runs the cargo it is given");
         }
