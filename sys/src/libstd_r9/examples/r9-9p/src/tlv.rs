@@ -50,6 +50,10 @@ pub const PAGE_MANIFEST_MAX_VALID_LEN: u32 = 4096;
 pub const PAGE_MANIFEST_MAX_VALUE_LEN: usize =
     PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * PAGE_MANIFEST_MAX_ENTRIES;
 pub const RECORD_PAGE_MANIFEST_MAX: usize = record_len(PAGE_MANIFEST_MAX_VALUE_LEN);
+/// The maximum `EXT_PAGE_MANIFEST` value length (32-byte header plus 8 entries).
+pub const LEN_PAGE_MANIFEST_MAX: usize = PAGE_MANIFEST_MAX_VALUE_LEN;
+/// The worst-case padded `EXT_PAGE_MANIFEST` record length.
+pub const RECORD_PAGE_MANIFEST_WORST: usize = RECORD_PAGE_MANIFEST_MAX;
 
 /// The mandatory `EXT_LEASE_FENCE` 12-byte value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,6 +177,16 @@ impl PageManifest {
         first_page_index: u64,
         entries: &[PageManifestEntry],
     ) -> Result<PageManifest, &'static str> {
+        PageManifest::from_entries(authority_id, qid_path, qid_vers, first_page_index, entries)
+    }
+
+    pub fn from_entries(
+        authority_id: u32,
+        qid_path: u64,
+        qid_vers: u32,
+        first_page_index: u64,
+        entries: &[PageManifestEntry],
+    ) -> Result<PageManifest, &'static str> {
         if entries.is_empty() || entries.len() > PAGE_MANIFEST_MAX_ENTRIES {
             return Err("tlv: bad page manifest page_count");
         }
@@ -189,6 +203,15 @@ impl PageManifest {
             page_count: entries.len() as u16,
             entries: slots,
         })
+    }
+
+    pub fn entries(&self) -> &[PageManifestEntry] {
+        let n = (self.page_count as usize).min(PAGE_MANIFEST_MAX_ENTRIES);
+        &self.entries[..n]
+    }
+
+    pub fn value_len(&self) -> usize {
+        PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * self.page_count as usize
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -221,6 +244,10 @@ impl PageManifest {
             out.extend_from_slice(&entry.page_blake3);
         }
         Ok(out)
+    }
+
+    pub fn encode_value(&self) -> Result<Vec<u8>, &'static str> {
+        self.to_bytes()
     }
 
     pub fn from_bytes(value: &[u8]) -> Result<PageManifest, &'static str> {
