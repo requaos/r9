@@ -80,7 +80,7 @@ let
           throw "r9-vm: ${file} has an inline node module; the image builder needs a node module file (node = ./<name>.nix) when venue.rootImage is null"
         else if !(supply ? r9Image) then
           throw "r9-vm: the flake carries no r9Image output for ${supply.hostSystem}"
-        else supply.r9Image {
+        else supply.r9Image ({
           configuration = nodeSpec.path;
           arch = archName;
           kernelProfile = c.boot.kernelProfile;
@@ -91,7 +91,9 @@ let
           indexMiB = v.imageIndexMiB;
           extraConfigs = v.extraConfigs;
           extraFiles = v.extraFiles;
-        };
+        } // lib.optionalAttrs (v.installerMode != null) {
+          installerMode = v.installerMode;
+        });
       imageRoot = if imageNeeded then "${imageDrv.outPath}/root.img" else null;
       imageIndex =
         if imageNeeded && indexDevice != null

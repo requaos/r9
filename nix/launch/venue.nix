@@ -232,6 +232,15 @@ in
         lets r9Image choose by architecture and kernel profile.
       '';
     };
+    installerMode = mkOption {
+      type = types.nullOr (types.enum [ "none" "full" "tiny" ]);
+      default = null;
+      description = ''
+        Factory installer packaging mode for r9Image: full (offline package
+        set), tiny (network-only, remote signed R9PKG01 fetch), or none.
+        null leaves r9Image's default (full for imageBootstrap images).
+      '';
+    };
     imageSizeMiB = mkOption {
       type = types.ints.positive;
       default = 1024;
