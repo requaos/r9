@@ -176,8 +176,9 @@ impl TextPainter {
                 visible.push(ch);
                 continue;
             }
-            if ch != ' ' && ch != '\n'
-                && let Some(tile) = self.glyph_tile(ch, scale)
+            if ch != ' '
+                && ch != '\n'
+                && let Some((tile, mask)) = self.glyph_tile(ch, scale)
             {
                 let bounds = Rectangle::from_coords(
                     cx,
@@ -186,7 +187,7 @@ impl TextPainter {
                     (y + GLYPH_H * scale).min(clip.max.y),
                 );
                 if !bounds.is_empty() {
-                    let mut sprite = MonochromeSprite::new(bounds, tile, color);
+                    let mut sprite = MonochromeSprite::new(bounds, tile, color).with_mask(mask);
                     sprite.clip = clip;
                     scene.push(ScenePrimitive::MonochromeSprite(sprite));
                 }
@@ -243,12 +244,8 @@ impl TextPainter {
         }
     }
 
-    fn glyph_tile(&self, ch: char, scale: i32) -> Option<AtlasTile> {
+    fn glyph_tile(&self, ch: char, scale: i32) -> Option<(AtlasTile, Vec<u8>)> {
         let key = GlyphKey::new(self.font_id, ch as u32, scale as u16, AtlasKind::Monochrome);
-        let mut atlas = self.atlas.borrow_mut();
-        if let Some(tile) = atlas.tile(&key) {
-            return Some(tile);
-        }
         let rows = glyph_rows(ch);
         let w = (GLYPH_W as u32) * scale as u32;
         let h = (GLYPH_H as u32) * scale as u32;
@@ -268,12 +265,16 @@ impl TextPainter {
                 }
             }
         }
+        let mut atlas = self.atlas.borrow_mut();
+        if let Some(tile) = atlas.tile(&key) {
+            return Some((tile, coverage));
+        }
         let inserted = atlas.insert(key, w, h, &coverage);
         match inserted {
-            Ok(tile) => Some(tile),
+            Ok(tile) => Some((tile, coverage)),
             Err(AtlasError::Exhausted) => {
                 atlas.clear_plane(AtlasKind::Monochrome);
-                atlas.insert(key, w, h, &coverage).ok()
+                atlas.insert(key, w, h, &coverage).ok().map(|tile| (tile, coverage))
             }
             Err(_) => None,
         }
@@ -462,12 +463,19 @@ mod tests {
         painter.begin_frame();
         let clip = r9_draw::Rectangle::from_coords(0, 0, 200, 40);
         painter.draw_text(&mut scene, clip, 2, 2, "Aa1", Color::WHITE, 1);
-        let sprites = scene
+        let sprites: Vec<_> = scene
             .primitives()
             .iter()
-            .filter(|primitive| matches!(primitive, ScenePrimitive::MonochromeSprite(_)))
-            .count();
-        assert_eq!(sprites, 3);
+            .filter_map(|primitive| match primitive {
+                ScenePrimitive::MonochromeSprite(sprite) => Some(sprite),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sprites.len(), 3);
+        for sprite in &sprites {
+            assert_eq!(sprite.mask.len(), (GLYPH_W * GLYPH_H) as usize);
+            assert!(sprite.mask.iter().any(|&byte| byte != 0), "blank glyph mask");
+        }
         assert!(scene.primitives().iter().all(|p| !matches!(p, ScenePrimitive::Quad(_))));
         assert!(painter.visible_text().contains("Aa1"));
         assert!(painter.atlas_pending() > 0);
