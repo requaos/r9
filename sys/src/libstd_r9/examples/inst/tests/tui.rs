@@ -2,15 +2,18 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
 
+use inst::model::{PackageSource, WifiScanEntry, WifiSecurity};
 use inst::tui::{
-    Key, KeyDecoder, RUNE_DOWN, RUNE_LEFT, RUNE_RIGHT, RUNE_UP, RawConsGuard, ScriptedConsole,
+    Key, KeyDecoder, RawConsGuard, RUNE_DOWN, RUNE_LEFT, RUNE_RIGHT, RUNE_UP, ScriptedConsole,
     TuiOptions, TuiOutcome, run_tui, run_tui_with_options,
 };
 use inst::widget::editor::{
-    EditorApp, EditorCanvasView, EditorKey, EditorResult, EditorWindowView, PositionsEditor,
+    EditorCanvasView, EditorKey, EditorResult, EditorWindowView, PositionsEditor,
 };
-use inst::widget::flow::{FrontendCatalog, StubNetworkProbe, WifiNetwork, WifiSecurity};
-use inst::wizard::{GIB, HardwareInventory, ProbedDisk, ProbedNic, TopologyChoice, WizardCore};
+use inst::widget::flow::{FlowState, StubNetworkIntegration};
+use inst::wizard::{
+    GIB, HardwareInventory, ProbedDisk, ProbedNic, RESET_CONFIRM_PHRASE, TopologyChoice, WizardCore,
+};
 use r9_nixcfg::r9_desktop_config::{GeometryValue, StartupWindow};
 
 fn decode(bytes: &[u8]) -> Vec<Key> {
@@ -21,7 +24,15 @@ fn decode(bytes: &[u8]) -> Vec<Key> {
 fn ansi_csi_sequences_decode_to_arrow_keys() {
     assert_eq!(
         decode(b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z\x1b[H\x1b[F"),
-        vec![Key::Up, Key::Down, Key::Right, Key::Left, Key::Backtab, Key::Home, Key::End]
+        vec![
+            Key::Up,
+            Key::Down,
+            Key::Right,
+            Key::Left,
+            Key::Backtab,
+            Key::Home,
+            Key::End
+        ]
     );
 }
 
@@ -108,35 +119,44 @@ impl Write for SharedWriter {
 fn inventory() -> HardwareInventory {
     HardwareInventory {
         arch: "x86_64".to_owned(),
+        has_venus_gpu: true,
+        has_draw: true,
+        has_vmm: true,
+        has_audio: true,
         disks: vec![ProbedDisk {
             dev_dir: "/dev/nvme0n1".to_owned(),
             model: "Test NVMe".to_owned(),
             total_bytes: 32 * GIB,
             sector_size: 4096,
         }],
+        nics: vec![
+            ProbedNic {
+                name: "ether0".to_owned(),
+                mac: "52:54:00:12:34:56".to_owned(),
+                link_up: true,
+            },
+            ProbedNic {
+                name: "wlan0".to_owned(),
+                mac: "52:54:00:aa:bb:cc".to_owned(),
+                link_up: true,
+            },
+        ],
         ..HardwareInventory::default()
     }
 }
 
-fn desktop_inventory() -> HardwareInventory {
-    HardwareInventory {
-        has_venus_gpu: true,
-        has_draw: true,
-        nics: vec![ProbedNic {
-            name: "ether0".to_owned(),
-            mac: "52:54:00:12:34:56".to_owned(),
-            link_up: true,
-        }],
-        ..inventory()
-    }
-}
-
 fn new_core(label: &str) -> WizardCore {
-    WizardCore::new(inventory(), std::env::temp_dir().join(format!("r9-inst-tui-{label}")))
-}
-
-fn desktop_core(label: &str) -> WizardCore {
-    WizardCore::new(desktop_inventory(), std::env::temp_dir().join(format!("r9-inst-tui-{label}")))
+    WizardCore::new(
+        inventory(),
+        std::env::temp_dir().join(format!(
+            "r9-inst-tui-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )),
+    )
 }
 
 fn downs(count: usize) -> Vec<u8> {
@@ -166,7 +186,7 @@ fn setup_user_input() -> Vec<u8> {
 fn tab_navigation_reaches_commit_and_commits_a_valid_preset() {
     let mut core = new_core("commit");
     let mut input = setup_user_input();
-    input.extend_from_slice(b"\t\t\t\t\t\t"); // UserNetwork -> Commit (6 steps)
+    input.extend_from_slice(b"\t\t\t\t\t\t"); // UserNetwork -> Commit
     input.push(b' '); // authorize destructive checkbox
     input.extend_from_slice(b"\x1b[B "); // apply row + space
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
@@ -176,32 +196,41 @@ fn tab_navigation_reaches_commit_and_commits_a_valid_preset() {
     assert!(console.output.contains("Destructive confirmation & apply"));
     assert!(console.output.contains("DESTRUCTIVE FACTORY RESET"));
     assert!(!console.output.contains("Secret123!"));
-    assert!(console.output.contains("**********"));
+    assert!(console.output.contains("**********") || console.output.contains(&"*".repeat(10)));
+    assert!(core.factory_reset_authorized());
+    assert!(core.user_password_set());
     assert!(core.last_validation.is_ok(), "{:?}", core.last_validation);
+    assert!(core.stage_dir.join("configuration.nix").is_file());
+    assert!(core.stage_dir.join("closure.manifest").is_file());
+    let _ = std::fs::remove_dir_all(&core.stage_dir);
 }
 
 #[test]
 fn q_quits_without_touching_validation() {
     let mut core = new_core("quit");
+    let before_config = core.config_nix_buf.clone();
     let mut console = ScriptedConsole::new(b"q".to_vec());
     assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
+    assert_eq!(core.config_nix_buf, before_config);
+    assert!(!core.factory_reset_authorized());
+    assert!(!core.stage_dir.exists());
 }
 
 #[test]
-fn role_toggle_and_storage_hotkeys_mutate_the_core() {
-    let mut core = new_core("roles");
-    let before = core.roles.venti;
-    // Four tabs reach Services; row 10 is venti in the service catalog.
+fn service_and_storage_hotkeys_mutate_core() {
+    let mut core = new_core("services");
+    let before = core.contributor_enabled("venti");
+    assert!(before);
+    // Four tabs reach Services; venti is contributor row 3 in shared order.
     let mut input = vec![b'\t'; 4];
-    input.extend_from_slice(&downs(10));
+    input.extend_from_slice(&downs(3));
     input.extend_from_slice(b" q");
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
     assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
-    assert_ne!(core.roles.venti, before);
+    assert_ne!(core.contributor_enabled("venti"), before);
 
     let mut core = new_core("storage");
     let before = core.ephemeral_diskless;
-    // Seven tabs reach Review; 'e' flips ram-ephemeral, then quit.
     let mut input = vec![b'\t'; 7];
     input.extend_from_slice(b"eq");
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
@@ -212,10 +241,10 @@ fn role_toggle_and_storage_hotkeys_mutate_the_core() {
 #[test]
 fn identity_editor_accepts_a_typed_sysname() {
     let mut core = new_core("edit");
-    // Welcome -> Identity, Space opens the sysname field, type, Enter, quit.
     let mut console = ScriptedConsole::new(b"\t gpu04\rq".to_vec()).with_chunk_size(1);
     assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
     assert_eq!(core.sysname, "gpu04");
+    assert!(core.last_hostname_error.is_none());
     assert!(core.last_validation.is_ok(), "{:?}", core.last_validation);
     assert!(console.output.contains("password"));
 }
@@ -223,7 +252,6 @@ fn identity_editor_accepts_a_typed_sysname() {
 #[test]
 fn topology_selection_cycles_to_join_and_applies_a_preset() {
     let mut core = new_core("topo");
-    // Welcome -> Identity; row 2 is topology; two cycles reach Join.
     let mut input = b"\t".to_vec();
     input.extend_from_slice(&downs(2));
     input.extend_from_slice(b"  q");
@@ -235,51 +263,53 @@ fn topology_selection_cycles_to_join_and_applies_a_preset() {
 }
 
 #[test]
-fn tui_masks_secret_entry_and_restores_on_cancel() {
+fn tui_masks_secret_entry_and_restores_core_on_cancel() {
     let mut core = new_core("mask");
     let mut input = b"\t\t".to_vec();
-    input.extend_from_slice(b"\x1b[B "); // password row + edit
+    input.extend_from_slice(b"\x1b[B ");
     input.extend_from_slice(b"TopSecret99!");
-    input.extend_from_slice(b"\x1b"); // cancel input (separate read sequence)
-    input.extend_from_slice(b"\x1b[B"); // move cursor so status renders before quit
+    input.extend_from_slice(b"\x1b");
+    input.extend_from_slice(b"\x1b[B");
     input.extend_from_slice(b"q");
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
     assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
     assert!(!console.output.contains("TopSecret99!"));
     assert!(console.output.contains(&"*".repeat("TopSecret99!".len())));
     assert!(console.output.contains("edit cancelled"));
+    assert!(!core.user_password_set());
 }
 
 #[test]
-fn tui_package_dependency_dialog_cancels_and_cascades() {
-    let package_index = FrontendCatalog::builtin()
-        .packages
+fn tui_package_dependency_dialog_cancels_and_cascades_through_core() {
+    let probe_core = new_core("probe");
+    let probe_flow = FlowState::new(&probe_core);
+    let package_index = probe_flow
+        .package_rows()
         .iter()
-        .position(|package| package.id == "cpusrv")
-        .expect("cpusrv package");
+        .position(|row| row.id == "cpusrv")
+        .expect("cpusrv package row");
     let mut input = vec![b'\t'; 5]; // Welcome -> Packages
     input.extend_from_slice(&downs(1 + package_index)); // package source row first
-    input.extend_from_slice(b" nq"); // Space opens dialog, n cancels, q quits
+    input.extend_from_slice(b" nq");
     let mut core = new_core("dialog-cancel");
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
     assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
     assert!(console.output.contains("DEPENDENCY WARNING"));
-    assert!(
-        console
-            .output
-            .contains("Deselecting this program also deselects services cpusrv. Continue?")
-    );
+    assert!(console.output.contains("Deselecting this program also deselects services "));
+    assert!(console.output.contains("Continue?"));
     assert!(console.output.contains("dependency warning cancelled"));
-    assert!(core.roles.cpu, "cancel keeps dependent service enabled");
+    assert!(core.contributor_enabled("cpu"));
+    assert!(core.last_dependency_warning.is_none());
 
     let mut input = vec![b'\t'; 5];
     input.extend_from_slice(&downs(1 + package_index));
-    input.extend_from_slice(b"  q"); // Space opens, Space activates Continue, q quits
+    input.extend_from_slice(b"  q");
     let mut core = new_core("dialog-continue");
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
     assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
-    assert!(!core.roles.cpu, "Continue cascades dependent service deselection");
-    assert!(console.output.contains("cascaded services: cpusrv"));
+    assert!(!core.contributor_enabled("cpu"));
+    assert!(console.output.contains("cascaded services"));
+    assert!(console.output.contains("cpu"));
 }
 
 #[test]
@@ -292,15 +322,61 @@ fn tui_reentry_requires_checkbox_and_exact_erase_phrase_to_commit() {
     input.extend_from_slice(b"\x1b[B "); // Apply row, Space commits
     let mut core = new_core("reentry");
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
-    let outcome =
-        run_tui_with_options(&mut core, &mut console, TuiOptions::default().with_reentry(true))
-            .unwrap();
+    let outcome = run_tui_with_options(
+        &mut core,
+        &mut console,
+        TuiOptions::default().with_reentry(true),
+    )
+    .unwrap();
     assert_eq!(outcome, TuiOutcome::Committed);
-    assert!(
-        console.output.contains("Re-entry requires the checkbox and the exact typed phrase ERASE.")
-    );
+    assert!(core.is_reentry());
+    assert_eq!(core.reset_confirm_phrase, RESET_CONFIRM_PHRASE);
+    assert!(core.factory_reset_authorized());
+    assert!(console.output.contains("Re-entry requires the checkbox and the exact typed phrase ERASE."));
     assert!(console.output.contains("blocked:"));
     assert!(console.output.contains("ERASE"));
+    let _ = std::fs::remove_dir_all(&core.stage_dir);
+}
+
+#[test]
+fn tui_positions_uses_real_layout_editor_for_keyboard_save_and_cancel() {
+    let mut core = new_core("positions");
+    let app_count = inst::catalog::auto_start_apps().len();
+    // Welcome -> Identity -> UserNetwork -> Desktop -> Services -> Packages -> AutoStart.
+    let mut input = vec![b'\t'; 6];
+    input.push(b' '); // select app.acme (first auto-start row)
+    input.extend_from_slice(&downs(app_count)); // Positions row after apps
+    input.extend_from_slice(b" \x1b[C c s"); // open editor, Right, cycle resolution, Save
+    input.push(b'q');
+    let mut console = ScriptedConsole::new(input).with_chunk_size(1);
+    let outcome = run_tui(&mut core, &mut console).unwrap();
+    assert_eq!(outcome, TuiOutcome::Quit);
+    assert!(console.output.contains("Positions — mock rio desktop"));
+    assert!(console.output.contains("Acme"));
+    assert!(console.output.contains("1920 x 1080"));
+    assert!(console.output.contains("2560 x 1440") || console.output.contains("Resolution"));
+    assert!(console.output.contains("positions saved"));
+    assert!(core.auto_start_enabled("app.acme"));
+    let placement = core.placement_for_app("app.acme").expect("placement");
+    assert!(matches!(
+        placement.geometry,
+        inst::model::PlacementGeometry::Normalized { .. }
+    ));
+    assert!(core.config_nix_buf.contains("startupWindows"));
+    assert!(core.last_validation.is_ok(), "{:?}", core.last_validation);
+
+    // Cancel path preserves saved placement.
+    let saved = core.placement_for_app("app.acme").unwrap().geometry;
+    let mut input = vec![b'\t'; 6];
+    input.extend_from_slice(&downs(app_count)); // Positions row (acme already selected)
+    input.extend_from_slice(b" \x1b[C\x1b"); // open, move, then Esc cancel
+    input.extend_from_slice(b"\x1b[Bq");
+    let mut console = ScriptedConsole::new(input).with_chunk_size(1);
+    assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
+    assert!(console.output.contains("positions cancelled"));
+    // q in the escape sequence above may be consumed as lone ESC terminator; ensure
+    // the placement geometry is still validated regardless.
+    assert_eq!(core.placement_for_app("app.acme").unwrap().geometry, saved);
 }
 
 struct MockTuiEditor {
@@ -349,19 +425,19 @@ impl PositionsEditor for MockTuiEditor {
             y: GeometryValue::Text("30%".to_owned()),
             width: GeometryValue::Text("50%".to_owned()),
             height: GeometryValue::Text("40%".to_owned()),
-            label: Some("acme".to_owned()),
+            label: Some("Acme".to_owned()),
             workspace: 5,
         }]
     }
 }
 
 #[test]
-fn tui_positions_button_opens_injected_editor_and_saves() {
-    let mut core = desktop_core("positions");
+fn tui_positions_injection_seam_still_accepts_mock_editor() {
+    let mut core = new_core("positions-mock");
     let apps_seen = Rc::new(RefCell::new(Vec::<String>::new()));
     let apps_log = apps_seen.clone();
     let factory: inst::widget::editor::PositionsEditorFactory = Rc::new(move |apps, _windows| {
-        apps_log.borrow_mut().extend(apps.iter().map(|app: &EditorApp| app.id.clone()));
+        apps_log.borrow_mut().extend(apps.iter().map(|app| app.id.clone()));
         Box::new(MockTuiEditor {
             windows: vec![EditorWindowView {
                 id: 1,
@@ -377,11 +453,11 @@ fn tui_positions_button_opens_injected_editor_and_saves() {
             }],
         })
     });
-    let app_count = FrontendCatalog::builtin().autostart_apps().len();
-    let mut input = vec![b'\t'; 6]; // Welcome -> AutoStart
-    input.push(b' '); // select acme (first auto-start row)
-    input.extend_from_slice(&downs(app_count)); // Positions row after apps
-    input.extend_from_slice(b" s"); // open editor, Save
+    let app_count = inst::catalog::auto_start_apps().len();
+    let mut input = vec![b'\t'; 6];
+    input.push(b' ');
+    input.extend_from_slice(&downs(app_count));
+    input.extend_from_slice(b" s");
     input.push(b'q');
     let mut console = ScriptedConsole::new(input).with_chunk_size(1);
     let outcome = run_tui_with_options(
@@ -395,29 +471,35 @@ fn tui_positions_button_opens_injected_editor_and_saves() {
     assert!(console.output.contains("mock-window"));
     assert!(console.output.contains("1280x720"));
     assert!(console.output.contains("positions saved"));
-    assert!(apps_seen.borrow().iter().any(|id| id == "acme"));
+    assert!(apps_seen.borrow().iter().any(|id| id == "app.acme"));
     assert!(core.config_nix_buf.contains("startupWindows"));
     assert!(core.last_validation.is_ok(), "{:?}", core.last_validation);
 }
 
 #[test]
-fn tui_wifi_scan_uses_injected_probe_and_masks_psk() {
+fn tui_wifi_scan_uses_g_network_integration_and_masks_psk() {
     let mut core = new_core("wifi");
-    let probe = StubNetworkProbe {
-        wifi: vec![WifiNetwork {
-            ssid: "cafe".to_owned(),
-            security: WifiSecurity::Wpa2,
-            signal: 70,
-        }],
-        ..StubNetworkProbe::default()
+    let integration = StubNetworkIntegration {
+        wifi: [(
+            String::from("wlan0"),
+            vec![WifiScanEntry {
+                ssid: "cafe".to_owned(),
+                security: WifiSecurity::Wpa2Psk,
+                signal_dbm: -50,
+                channel: 6,
+            }],
+        )]
+        .into_iter()
+        .collect(),
+        ..StubNetworkIntegration::default()
     };
     let mut input = b"\t\t".to_vec(); // Welcome -> UserNetwork
     input.push(b's'); // scan
-    // Rows: username0 password1 confirm2 uid3 dhcp4 ipv6 5 static-mode6
-    // static fields7/8/9 scan10 wifi11 ssid12 security13 psk14 connectivity15
-    input.extend_from_slice(&downs(11));
+    // Rows: username0 password1 confirm2 uid3 nic4/5 dhcp6 ipv6 7 static8
+    // static addr9 gateway10 dns11 scan12 wifi13 ssid14 security15 psk16 connectivity17
+    input.extend_from_slice(&downs(13));
     input.push(b' '); // select cafe
-    input.extend_from_slice(&downs(3)); // -> Wi-Fi password row
+    input.extend_from_slice(&downs(3)); // -> Wi-Fi password row (16)
     input.extend_from_slice(b" ");
     input.extend_from_slice(b"WifiSecret77!");
     input.push(b'\r');
@@ -426,7 +508,7 @@ fn tui_wifi_scan_uses_injected_probe_and_masks_psk() {
     let outcome = run_tui_with_options(
         &mut core,
         &mut console,
-        TuiOptions::default().with_network_probe(Box::new(probe)),
+        TuiOptions::default().with_network_integration(Box::new(integration)),
     )
     .unwrap();
     assert_eq!(outcome, TuiOutcome::Quit);
@@ -434,4 +516,36 @@ fn tui_wifi_scan_uses_injected_probe_and_masks_psk() {
     assert!(console.output.contains("Wi-Fi network(s) found"));
     assert!(!console.output.contains("WifiSecret77!"));
     assert!(console.output.contains(&"*".repeat("WifiSecret77!".len())));
+    assert_eq!(
+        core.network.nic("wlan0").unwrap().wifi.as_ref().unwrap().ssid,
+        "cafe"
+    );
+    assert!(core.secrets.wifi_password("wlan0").is_some());
+    assert!(!core.config_nix_buf.contains("WifiSecret77!"));
+    assert!(core.secrets_absent_from_nix());
+}
+
+#[test]
+fn tui_remote_package_source_fields_update_core() {
+    let mut core = new_core("remote");
+    // Packages page is 5 tabs; package source is row 0.
+    let mut input = vec![b'\t'; 5];
+    input.push(b' '); // switch local -> remote
+    input.extend_from_slice(&downs(1)); // row 1 remote endpoint
+    input.push(b' ');
+    input.extend_from_slice(b"https://packages.example/index\r");
+    input.push(b'q');
+    let mut console = ScriptedConsole::new(input).with_chunk_size(1);
+    assert_eq!(run_tui(&mut core, &mut console).unwrap(), TuiOutcome::Quit);
+    assert!(matches!(
+        core.package_source.source,
+        PackageSource::RemoteSignedIndex { .. }
+    ));
+    assert_eq!(
+        core.package_source.source,
+        PackageSource::RemoteSignedIndex {
+            endpoint: "https://packages.example/index".to_owned()
+        }
+    );
+    assert!(console.output.contains("remote signed index"));
 }

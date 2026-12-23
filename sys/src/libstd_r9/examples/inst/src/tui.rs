@@ -12,12 +12,13 @@ use std::io::{Read, Write};
 
 use r9_nixcfg::r9_desktop_config::{RawDesktopSettings, StartupWindow};
 
+use crate::model::NetworkIntegration;
 use crate::widget::editor::{
-    EditorKey, PositionsEditor, PositionsEditorFactory, UnavailablePositionsEditor,
+    default_positions_factory, EditorKey, PositionsEditor, PositionsEditorFactory,
 };
 use crate::widget::flow::{
-    ApplyPhase, CascadeOutcome, DesktopControlKind, FieldBackup, FieldId, FlowState, NetworkProbe,
-    NetworkSnapshot, PackageSource, Page, StubNetworkProbe, welcome_lines,
+    ApplyPhase, CascadeOutcome, DesktopControlKind, FieldBackup, FieldId, FlowState, Page,
+    StubNetworkIntegration, welcome_lines,
 };
 use crate::wizard::{GIB, TopologyChoice, WizardCore};
 
@@ -236,16 +237,11 @@ pub enum TuiOutcome {
 }
 
 /// Injectable seams for the TUI fallback.
+#[derive(Default)]
 pub struct TuiOptions {
     pub reentry: bool,
     pub positions_factory: Option<PositionsEditorFactory>,
-    pub network_probe: Option<Box<dyn NetworkProbe>>,
-}
-
-impl Default for TuiOptions {
-    fn default() -> Self {
-        Self { reentry: false, positions_factory: None, network_probe: None }
-    }
+    pub network_integration: Option<Box<dyn NetworkIntegration>>,
 }
 
 impl TuiOptions {
@@ -259,8 +255,8 @@ impl TuiOptions {
         self
     }
 
-    pub fn with_network_probe(mut self, probe: Box<dyn NetworkProbe>) -> Self {
-        self.network_probe = Some(probe);
+    pub fn with_network_integration(mut self, integration: Box<dyn NetworkIntegration>) -> Self {
+        self.network_integration = Some(integration);
         self
     }
 }
@@ -313,7 +309,7 @@ enum InputTarget {
 
 enum InputOriginal {
     Field(FieldBackup),
-    Desktop(RawDesktopSettings),
+    Desktop(Box<RawDesktopSettings>),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -459,11 +455,12 @@ fn rows_for(core: &WizardCore, state: &FlowState, page: Page) -> Vec<Row> {
             for (index, network) in state.wifi_networks.iter().enumerate() {
                 rows.push(Row {
                     label: format!(
-                        "{} Wi-Fi {} [{}] signal {}",
+                        "{} Wi-Fi {} [{}] signal {} dBm ch {}",
                         if state.selected_wifi == Some(index) { "(*)" } else { "( )" },
                         network.ssid,
                         network.security.as_str(),
-                        network.signal
+                        network.signal_dbm,
+                        network.channel
                     ),
                     action: RowAction::SelectWifi(index),
                 });
@@ -532,14 +529,19 @@ fn rows_for(core: &WizardCore, state: &FlowState, page: Page) -> Vec<Row> {
             }
         }
         Page::Services => {
-            for (index, service) in state.selection.service_rows(&state.catalog).iter().enumerate()
-            {
+            for (index, service) in state.service_rows().iter().enumerate() {
                 rows.push(Row {
                     label: format!(
-                        "{} {}  arch {} — {} — requires {}",
+                        "{} {} ({})  arch {}{} — {} — requires {}",
                         checkbox(service.selected),
                         service.name,
+                        service.id,
                         service.arches,
+                        if service.hardware.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" hw {}", service.hardware)
+                        },
                         service.description,
                         service.required_summary
                     ),
@@ -551,18 +553,25 @@ fn rows_for(core: &WizardCore, state: &FlowState, page: Page) -> Vec<Row> {
             rows.push(Row {
                 label: format!(
                     "package source : (*) {}  ([Space] cycles)",
-                    state.package_source.as_str()
+                    state.package_source_label()
                 ),
                 action: RowAction::PackageSource,
             });
-            if state.package_source == PackageSource::Remote {
+            if state.package_source_is_remote() {
                 rows.push(Row {
-                    label: field_line(state, FieldId::RemoteIndex, "remote index"),
+                    label: field_line(state, FieldId::RemoteIndex, "remote endpoint"),
                     action: RowAction::Field(FieldId::RemoteIndex),
                 });
+                rows.push(Row {
+                    label: field_line(state, FieldId::RemoteIndexPath, "pkgIndex path"),
+                    action: RowAction::Field(FieldId::RemoteIndexPath),
+                });
+                rows.push(Row {
+                    label: field_line(state, FieldId::RemotePubkey, "index pubkey"),
+                    action: RowAction::Field(FieldId::RemotePubkey),
+                });
             }
-            for (index, package) in state.selection.package_rows(&state.catalog).iter().enumerate()
-            {
+            for (index, package) in state.package_rows().iter().enumerate() {
                 let provenance =
                     package.provenance.map(|provenance| provenance.label()).unwrap_or("unselected");
                 let required = if package.required_by.is_empty() {
@@ -589,9 +598,10 @@ fn rows_for(core: &WizardCore, state: &FlowState, page: Page) -> Vec<Row> {
             for (index, app) in apps.iter().enumerate() {
                 rows.push(Row {
                     label: format!(
-                        "{} {}  command {}  — {} — requires package {}",
+                        "{} {} ({})  command {}  — {} — requires package {}",
                         checkbox(state.autostart_selected.contains(&app.id)),
                         app.name,
+                        app.id,
                         app.command,
                         app.description,
                         app.package
@@ -685,6 +695,8 @@ fn editor_key_for(key: Key) -> Option<EditorKey> {
         Key::Char(']') => Some(EditorKey::WorkspaceNext),
         Key::Char('[') => Some(EditorKey::WorkspacePrev),
         Key::Char('d') | Key::Backspace => Some(EditorKey::Delete),
+        Key::Char('c') => Some(EditorKey::CycleResolution),
+        Key::Char('m') => Some(EditorKey::ToggleGeometryMode),
         _ => None,
     }
 }
@@ -701,11 +713,13 @@ pub fn run_tui_with_options<C: ConsoleIo>(
     options: TuiOptions,
 ) -> Result<TuiOutcome, String> {
     let mut decoder = KeyDecoder::new();
+    if options.reentry && !core.is_reentry() {
+        core.mark_reentry();
+    }
     let mut state = FlowState::new(core);
-    state.reentry = options.reentry;
-    state.revalidate_fields();
-    let mut probe: Box<dyn NetworkProbe> =
-        options.network_probe.unwrap_or_else(|| Box::new(StubNetworkProbe::default()));
+    let mut integration: Box<dyn NetworkIntegration> = options
+        .network_integration
+        .unwrap_or_else(|| Box::new(StubNetworkIntegration::default()));
     let mut page = Page::from_core_step(core.step);
     let mut cursor = 0usize;
     let mut input: Option<InputState> = None;
@@ -752,24 +766,33 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                     }
                     Key::Char('s') => {
                         let result = match editor_box.validate() {
-                            Ok(()) => Ok(editor_box.startup_windows()),
+                            Ok(()) => match editor_box.startup_placements() {
+                                Ok(Some(placements)) => Ok((Some(placements), editor_box.startup_windows())),
+                                Ok(None) => Ok((None, editor_box.startup_windows())),
+                                Err(error) => Err(error),
+                            },
                             Err(error) => Err(error),
                         };
                         match result {
-                            Ok(windows) => match state.save_positions_windows(windows) {
-                                Ok(()) => {
-                                    state.sync_core(core);
-                                    status = Some(format!(
-                                        "positions saved: {} startupWindows entry(ies)",
-                                        state.startup_windows.len()
-                                    ));
-                                    editor = None;
+                            Ok((placements, windows)) => {
+                                let saved = match placements {
+                                    Some(placements) => state.save_positions_placements(core, placements),
+                                    None => state.save_positions_windows(core, windows),
+                                };
+                                match saved {
+                                    Ok(()) => {
+                                        status = Some(format!(
+                                            "positions saved: {} startupWindows entry(ies)",
+                                            state.startup_windows.len()
+                                        ));
+                                        editor = None;
+                                    }
+                                    Err(error) => {
+                                        status = Some(format!("positions invalid: {error}"));
+                                        apply_phase = ApplyPhase::Failed(error);
+                                    }
                                 }
-                                Err(error) => {
-                                    status = Some(format!("positions invalid: {error}"));
-                                    apply_phase = ApplyPhase::Failed(error);
-                                }
-                            },
+                            }
                             Err(error) => {
                                 status = Some(format!("positions invalid: {error}"));
                                 apply_phase = ApplyPhase::Failed(error);
@@ -801,19 +824,22 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                             DialogFocus::Cancel => DialogFocus::Continue,
                         };
                     }
-                    Key::Char('y') => {
-                        let outcome = state.confirm_dialog(true);
-                        apply_cascade(&mut state, core, outcome, &mut status);
-                    }
+                    Key::Char('y') => match state.confirm_dialog(core, true) {
+                        Ok(outcome) => apply_cascade(&mut state, core, outcome, &mut status),
+                        Err(error) => status = Some(format!("dependency cascade: {error}")),
+                    },
                     Key::Char('n') | Key::Esc => {
-                        state.confirm_dialog(false);
+                        let _ = state.confirm_dialog(core, false);
                         status = Some("dependency warning cancelled".to_owned());
                     }
                     Key::Enter | Key::Space => {
                         let cont = dialog_focus == DialogFocus::Continue;
-                        let outcome = state.confirm_dialog(cont);
+                        let result = state.confirm_dialog(core, cont);
                         if cont {
-                            apply_cascade(&mut state, core, outcome, &mut status);
+                            match result {
+                                Ok(outcome) => apply_cascade(&mut state, core, outcome, &mut status),
+                                Err(error) => status = Some(format!("dependency cascade: {error}")),
+                            }
                         } else {
                             status = Some("dependency warning cancelled".to_owned());
                         }
@@ -829,11 +855,11 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                         match &input_state.original {
                             InputOriginal::Field(backup) => {
                                 if let InputTarget::Field(field) = input_state.target {
-                                    state.restore_field(field, backup.clone());
+                                    state.restore_field(core, field, backup.clone());
                                 }
                             }
                             InputOriginal::Desktop(raw) => {
-                                state.restore_desktop_raw(raw.clone());
+                                state.restore_desktop_raw(core, raw.as_ref().clone());
                             }
                         }
                         input = None;
@@ -844,19 +870,12 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                             if let Some(error) = state.field_error(*field) {
                                 status = Some(format!("{}: {error}", field.label()));
                             } else {
-                                if matches!(
-                                    field,
-                                    FieldId::Sysname | FieldId::Domain | FieldId::Endpoint
-                                ) {
-                                    state.sync_core(core);
-                                }
                                 status = None;
                                 input = None;
                             }
                         }
-                        InputTarget::Desktop(_) => match state.commit_desktop_edit() {
+                        InputTarget::Desktop(_) => match state.commit_desktop_edit(core) {
                             Ok(()) => {
-                                state.sync_core(core);
                                 status = Some("desktop setting updated".to_owned());
                                 input = None;
                             }
@@ -868,13 +887,8 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                     Key::Backspace => match &input_state.target {
                         InputTarget::Field(field) => {
                             let field = *field;
-                            input_state.cursor = state.backspace_field(field, input_state.cursor);
-                            if matches!(
-                                field,
-                                FieldId::Sysname | FieldId::Domain | FieldId::Endpoint
-                            ) {
-                                state.sync_core(core);
-                            }
+                            input_state.cursor =
+                                state.backspace_field(core, field, input_state.cursor);
                         }
                         InputTarget::Desktop(path) => {
                             let path = path.clone();
@@ -888,8 +902,8 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                                     input_state.cursor = at - 1;
                                 }
                                 let text: String = chars.into_iter().collect();
-                                match state.update_desktop_edit_text(&text) {
-                                    Ok(()) => state.sync_core(core),
+                                match state.update_desktop_edit_text(core, &text) {
+                                    Ok(()) => {}
                                     Err(error) => {
                                         status = Some(format!("services.desktop: {error}"))
                                     }
@@ -960,8 +974,9 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                 Key::End => cursor = rows.len().saturating_sub(1),
                 Key::Char('e') if page == Page::Review => {
                     core.ephemeral_diskless = !core.ephemeral_diskless;
+                    core.user_customized_nix = false;
                     core.regenerate_or_patch_nix();
-                    state.sync_core(core);
+                    state.refresh_from_core(core);
                     status = Some(format!(
                         "ram-ephemeral diskless mode {}",
                         if core.ephemeral_diskless { "enabled" } else { "disabled" }
@@ -972,21 +987,16 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                     status = Some("desktop settings reset to defaults".to_owned());
                 }
                 Key::Char('s') if page == Page::UserNetwork => {
-                    state.wifi_networks = probe.scan_wifi();
-                    state.selected_wifi = None;
-                    state.wifi_scan_status =
-                        format!("{} Wi-Fi network(s) found", state.wifi_networks.len());
-                    status = Some(state.wifi_scan_status.clone());
+                    match state.scan_wifi(core, integration.as_mut()) {
+                        Ok(message) => status = Some(message),
+                        Err(error) => status = Some(format!("Wi-Fi scan failed: {error}")),
+                    }
                 }
                 Key::Char('c') if page == Page::UserNetwork => {
-                    let snapshot = NetworkSnapshot {
-                        nics: state.nics.clone(),
-                        wifi_ssid: state.wifi_ssid.clone(),
-                        wifi_security: state.wifi_security.clone(),
-                        remote_index: state.remote_index.clone(),
-                    };
-                    state.connectivity = probe.check_connectivity(&snapshot);
-                    status = Some(state.check_connectivity_status_text());
+                    match state.check_connectivity(core, integration.as_mut()) {
+                        Ok(message) => status = Some(message),
+                        Err(error) => status = Some(format!("connectivity: {error}")),
+                    }
                 }
                 Key::Char('u') if page == Page::Review => {
                     preview_scroll = preview_scroll.saturating_sub(8)
@@ -1016,7 +1026,7 @@ pub fn run_tui_with_options<C: ConsoleIo>(
                         &mut input,
                         &mut editor,
                         options.positions_factory.as_ref(),
-                        &mut probe,
+                        &mut integration,
                         &mut status,
                         &mut apply_phase,
                         row.action,
@@ -1044,10 +1054,7 @@ fn insert_input_char(
     match &input_state.target {
         InputTarget::Field(field) => {
             let field = *field;
-            input_state.cursor = state.insert_field_char(field, input_state.cursor, ch);
-            if matches!(field, FieldId::Sysname | FieldId::Domain | FieldId::Endpoint) {
-                state.sync_core(core);
-            }
+            input_state.cursor = state.insert_field_char(core, field, input_state.cursor, ch);
             *status = state.field_error(field).map(|error| format!("{}: {error}", field.label()));
         }
         InputTarget::Desktop(path) => {
@@ -1060,11 +1067,8 @@ fn insert_input_char(
                 chars.insert(at, ch);
                 input_state.cursor = at + 1;
                 let text: String = chars.into_iter().collect();
-                match state.update_desktop_edit_text(&text) {
-                    Ok(()) => {
-                        state.sync_core(core);
-                        *status = None;
-                    }
+                match state.update_desktop_edit_text(core, &text) {
+                    Ok(()) => *status = None,
                     Err(error) => *status = Some(format!("services.desktop: {error}")),
                 }
             }
@@ -1078,10 +1082,9 @@ fn apply_cascade(
     outcome: Option<CascadeOutcome>,
     status: &mut Option<String>,
 ) {
+    state.refresh_from_core(core);
     if let Some(outcome) = outcome {
         if !outcome.removed_services.is_empty() || !outcome.removed_autostart.is_empty() {
-            state.sync_autostart_windows();
-            state.sync_core(core);
             *status = Some(format!(
                 "deselected package {} and cascaded services:{} auto-start:{}",
                 outcome.package_id,
@@ -1097,7 +1100,6 @@ fn apply_cascade(
                 }
             ));
         } else {
-            state.sync_core(core);
             *status = Some(format!("package {} updated", outcome.package_id));
         }
     } else if state.dialog.is_some() {
@@ -1107,13 +1109,14 @@ fn apply_cascade(
 
 fn open_field_input(
     state: &mut FlowState,
+    core: &mut WizardCore,
     field: FieldId,
     input: &mut Option<InputState>,
     status: &mut Option<String>,
 ) {
     let original = state.field_value_for_backup(field);
-    state.set_field_any(field, "");
-    state.revalidate_fields();
+    state.set_field_any(core, field, "");
+    state.revalidate_fields(core);
     *input = Some(InputState {
         target: InputTarget::Field(field),
         cursor: 0,
@@ -1129,84 +1132,65 @@ fn activate_row(
     input: &mut Option<InputState>,
     editor: &mut Option<Box<dyn PositionsEditor>>,
     factory: Option<&PositionsEditorFactory>,
-    probe: &mut Box<dyn NetworkProbe>,
+    integration: &mut Box<dyn NetworkIntegration>,
     status: &mut Option<String>,
     apply_phase: &mut ApplyPhase,
     action: RowAction,
 ) -> Result<Option<TuiOutcome>, String> {
     match action {
-        RowAction::Field(field) => open_field_input(state, field, input, status),
+        RowAction::Field(field) => open_field_input(state, core, field, input, status),
         RowAction::CycleTopology => {
             state.cycle_topology(core);
             *status = Some(format!("topology: {}", state.topology.as_str()));
         }
         RowAction::CycleJoinMethod => {
-            state.join_method = state.cycle_join_method();
-            state.revalidate_fields();
-            state.sync_core(core);
+            state.cycle_join_method(core);
         }
         RowAction::CycleUnlock => {
-            state.unlock_policy = state.cycle_unlock_policy();
-            state.sync_core(core);
+            state.cycle_unlock_policy(core);
         }
         RowAction::SelectNic(index) => {
-            state.selected_nic = index;
-            state.revalidate_fields();
+            state.select_nic(index);
+            state.revalidate_fields(core);
             *status = Some(format!(
                 "selected interface {}",
                 state.active_nic().map(|nic| nic.name.as_str()).unwrap_or("?")
             ));
         }
         RowAction::ToggleDhcp => {
-            if let Some(nic) = state.active_nic_mut() {
-                nic.dhcp_v4 = !nic.dhcp_v4;
-            }
+            state.toggle_nic_dhcp(core, state.selected_nic);
         }
         RowAction::ToggleIpv6 => {
-            if let Some(nic) = state.active_nic_mut() {
-                nic.ipv6_slaac = !nic.ipv6_slaac;
-            }
+            state.toggle_nic_ipv6(core, state.selected_nic);
         }
         RowAction::ToggleStatic => {
-            if let Some(nic) = state.active_nic_mut() {
-                nic.static_mode = !nic.static_mode;
-            }
-            state.revalidate_fields();
+            state.toggle_nic_static(core, state.selected_nic);
             *status =
                 state.first_field_error().or_else(|| Some("static IPv4 mode toggled".to_owned()));
         }
-        RowAction::WifiScan => {
-            state.wifi_networks = probe.scan_wifi();
-            state.selected_wifi = None;
-            state.wifi_scan_status =
-                format!("{} Wi-Fi network(s) found", state.wifi_networks.len());
-            *status = Some(state.wifi_scan_status.clone());
-        }
-        RowAction::SelectWifi(index) => {
-            if let Some(network) = state.wifi_networks.get(index).cloned() {
-                state.selected_wifi = Some(index);
-                state.wifi_ssid = network.ssid.clone();
-                state.wifi_security = network.security.clone();
-                state.revalidate_fields();
-                *status = Some(format!("selected Wi-Fi {}", network.ssid));
+        RowAction::WifiScan => match state.scan_wifi(core, integration.as_mut()) {
+            Ok(message) => *status = Some(message),
+            Err(error) => *status = Some(format!("Wi-Fi scan failed: {error}")),
+        },
+        RowAction::SelectWifi(index) => match state.select_wifi(core, index) {
+            Ok(()) => {
+                if let Some(network) = state.wifi_networks.get(index) {
+                    *status = Some(format!("selected Wi-Fi {}", network.ssid));
+                }
             }
-        }
+            Err(error) => *status = Some(format!("Wi-Fi: {error}")),
+        },
         RowAction::CycleWifiSecurity => {
-            state.wifi_security = state.wifi_security.cycle();
-            state.revalidate_fields();
+            state.cycle_wifi_security(core);
         }
         RowAction::CheckConnectivity => {
-            let snapshot = NetworkSnapshot {
-                nics: state.nics.clone(),
-                wifi_ssid: state.wifi_ssid.clone(),
-                wifi_security: state.wifi_security.clone(),
-                remote_index: state.remote_index.clone(),
-            };
-            state.connectivity = probe.check_connectivity(&snapshot);
-            *status = Some(state.check_connectivity_status_text());
+            match state.check_connectivity(core, integration.as_mut()) {
+                Ok(message) => *status = Some(message),
+                Err(error) => *status = Some(format!("connectivity: {error}")),
+            }
         }
         RowAction::DesktopControl(index) => {
-            let result = state.activate_desktop_control(index, Some(core));
+            let result = state.activate_desktop_control(core, index);
             match result {
                 Ok(()) => {
                     if let Some(edit) = state.desktop_edit.clone() {
@@ -1214,7 +1198,7 @@ fn activate_row(
                         input.replace(InputState {
                             target: InputTarget::Desktop(edit.path),
                             cursor: edit.text.chars().count(),
-                            original: InputOriginal::Desktop(original),
+                            original: InputOriginal::Desktop(Box::new(original)),
                         });
                         *status =
                             Some("desktop setting editing (Enter saves, Esc cancels)".to_owned());
@@ -1226,42 +1210,41 @@ fn activate_row(
             }
         }
         RowAction::RioControl(index) => {
-            if let Err(error) = state.activate_rio_control(index, Some(core)) {
+            if let Err(error) = state.activate_rio_control(core, index) {
                 *status = Some(format!("services.desktop: {error}"));
             } else {
                 *status = Some("rio desktop behavior updated".to_owned());
             }
         }
         RowAction::Service(index) => {
-            let services = state.catalog.services.clone();
+            let services = state.service_rows().to_vec();
             if let Some(service) = services.get(index) {
-                let was_on = state.selection.is_service_enabled(&service.id);
-                state.toggle_service(&service.id);
-                state.sync_core(core);
-                *status = Some(format!(
-                    "service {} {}",
-                    service.id,
-                    if was_on { "disabled" } else { "enabled" }
-                ));
+                let id = service.id.clone();
+                let was_on = state.service_enabled(&id);
+                match state.toggle_service(core, &id) {
+                    Ok(()) => {
+                        *status = Some(format!(
+                            "service {} {}",
+                            id,
+                            if was_on { "disabled" } else { "enabled" }
+                        ));
+                    }
+                    Err(error) => *status = Some(format!("service {id}: {error}")),
+                }
             }
         }
-        RowAction::PackageSource => {
-            state.package_source = state.package_source.cycle();
-            state.revalidate_fields();
-            state.package_fetch_status = match state.package_source {
-                PackageSource::Local => "local catalog ready".to_owned(),
-                PackageSource::Remote => {
-                    "remote signed index: waiting for networking/staging".to_owned()
-                }
-            };
-            *status = Some(format!("package source: {}", state.package_source.as_str()));
-        }
+        RowAction::PackageSource => match state.cycle_package_source(core) {
+            Ok(()) => *status = Some(format!("package source: {}", state.package_source_label())),
+            Err(error) => *status = Some(format!("package source: {error}")),
+        },
         RowAction::Package(index) => {
-            let packages = state.catalog.packages.clone();
+            let packages = state.package_rows().to_vec();
             if let Some(package) = packages.get(index) {
                 let package_id = package.id.clone();
-                let outcome = state.request_package_toggle(&package_id);
-                apply_cascade(state, core, outcome, status);
+                match state.request_package_toggle(core, &package_id) {
+                    Ok(outcome) => apply_cascade(state, core, outcome, status),
+                    Err(error) => *status = Some(format!("package {package_id}: {error}")),
+                }
             }
         }
         RowAction::Autostart(index) => {
@@ -1269,9 +1252,10 @@ fn activate_row(
             if let Some(app) = apps.get(index) {
                 let app_id = app.id.clone();
                 let name = app.name.clone();
-                state.toggle_autostart_app(&app_id);
-                state.sync_core(core);
-                *status = Some(format!("auto-start {} toggled", name));
+                match state.toggle_autostart_app(core, &app_id) {
+                    Ok(()) => *status = Some(format!("auto-start {} toggled", name)),
+                    Err(error) => *status = Some(format!("auto-start {name}: {error}")),
+                }
             }
         }
         RowAction::Positions => {
@@ -1279,10 +1263,10 @@ fn activate_row(
             let windows = state.startup_windows.clone();
             *editor = Some(match factory {
                 Some(factory) => factory(apps, windows),
-                None => Box::new(UnavailablePositionsEditor::new(apps, windows)),
+                None => default_positions_factory()(apps, windows),
             });
             *status = Some(
-                "Positions editor open: arrows move/resize, Tab focus, r resize, g grid, [ ] workspace, z z-order, s Save, Esc Cancel"
+                "Positions editor open: arrows move/resize, Tab focus, r resize, g grid, [ ] workspace, z z-order, c resolution, m pixel/normalized, s Save, Esc Cancel"
                     .to_owned(),
             );
             *apply_phase = ApplyPhase::Idle;
@@ -1290,7 +1274,9 @@ fn activate_row(
         RowAction::Disk(index) => {
             core.selected_disk_idx = Some(index);
             core.ephemeral_diskless = false;
-            state.sync_core(core);
+            core.user_customized_nix = false;
+            core.regenerate_or_patch_nix();
+            state.refresh_from_core(core);
             *status = Some(format!(
                 "selected disk {}",
                 core.hw.disks.get(index).map(|disk| disk.dev_dir.as_str()).unwrap_or("?")
@@ -1298,8 +1284,9 @@ fn activate_row(
         }
         RowAction::ToggleEphemeral => {
             core.ephemeral_diskless = !core.ephemeral_diskless;
+            core.user_customized_nix = false;
             core.regenerate_or_patch_nix();
-            state.sync_core(core);
+            state.refresh_from_core(core);
             *status = Some(format!(
                 "ram-ephemeral diskless mode {}",
                 if core.ephemeral_diskless { "enabled" } else { "disabled" }
@@ -1311,10 +1298,9 @@ fn activate_row(
         }
         RowAction::Continue => {
             *status = Some("continue to destructive confirmation".to_owned());
-            // Page transition is handled by caller layout; return signal via none.
         }
         RowAction::ConfirmAck => {
-            state.confirm_checkbox = !state.confirm_checkbox;
+            state.toggle_reset_ack(core);
             *status = Some(if state.confirm_checkbox {
                 "destructive authorization checked".to_owned()
             } else {
@@ -1322,23 +1308,18 @@ fn activate_row(
             });
         }
         RowAction::Apply => {
-            if let Err(error) = state.can_commit() {
+            if let Err(error) = state.prepare_commit(core) {
                 *status = Some(format!("blocked: {error}"));
                 *apply_phase = ApplyPhase::Failed(error);
                 return Ok(None);
             }
-            if let Err(error) = &core.last_validation {
-                *status = Some(format!("validation failed: {error}"));
-                *apply_phase = ApplyPhase::Failed(error.clone());
-                return Ok(None);
-            }
-            *apply_phase = ApplyPhase::Validating;
-            return match core.write_stage_files() {
-                Ok(generation) => {
+            *apply_phase = ApplyPhase::Staging;
+            return match core.validate_and_stage() {
+                Ok(staged) => {
                     *apply_phase = ApplyPhase::Ready;
                     *status = Some(format!(
                         "staged configuration.nix and hardware.nix ({}…)",
-                        &generation.generation_blake3[..16.min(generation.generation_blake3.len())]
+                        &staged.digest[..16.min(staged.digest.len())]
                     ));
                     Ok(Some(TuiOutcome::Committed))
                 }
@@ -1419,7 +1400,7 @@ fn render<C: ConsoleIo>(
 
     match page {
         Page::Welcome => {
-            for line in welcome_lines(state.reentry) {
+            for line in welcome_lines(core) {
                 out.push_str(&format!(" {line}\n\n"));
             }
             out.push_str(" No mutation occurs on this page.\n");
@@ -1460,7 +1441,7 @@ fn render<C: ConsoleIo>(
                 )),
                 Err(error) => out.push_str(&format!(" validation: BLOCKED — {error}\n")),
             }
-            match state.validate_dependencies() {
+            match state.validate_dependencies(core) {
                 Ok(()) => out.push_str(" dependencies: GREEN\n"),
                 Err(error) => out.push_str(&format!(" dependencies: BLOCKED — {error}\n")),
             }

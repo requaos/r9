@@ -9,12 +9,13 @@ pub mod render;
 pub mod text;
 
 pub use editor::{
-    EditorApp, EditorCanvasView, EditorKey, EditorResult, EditorWindowView, PositionsEditor,
-    PositionsEditorFactory, UnavailablePositionsEditor,
+    default_positions_factory, EditorApp, EditorCanvasView, EditorKey, EditorResult,
+    EditorWindowView, LayoutPositionsEditor, PositionsEditor, PositionsEditorFactory,
 };
 pub use flow::{
-    ApplyPhase, FieldBackup, FieldId, FlowState, FrontendCatalog, PackageProvenance,
-    PackageSelection, Page, Page as WizardPage, WizardStep,
+    ApplyPhase, ConnectivityStatus, FieldBackup, FieldId, FlowState, FrontendCatalog,
+    PackageProvenance, Page, Page as WizardPage, StubNetworkIntegration, WifiScanEntry,
+    WifiSecurity, WizardStep,
 };
 pub use render::{DEFAULT_THEME, Theme, Widgets};
-pub use text::{SecretString, TextPainter, wrap_text};
+pub use text::{SecretString, SecretUiExt, TextPainter, wrap_text};

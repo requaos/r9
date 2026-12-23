@@ -19,13 +19,13 @@ use r9_gpui::{
     PresenterError, WindowOptions,
 };
 
+use crate::model::NetworkIntegration;
 use crate::widget::editor::{
-    EditorCanvasView, EditorKey, PositionsEditor, PositionsEditorFactory,
-    UnavailablePositionsEditor,
+    default_positions_factory, EditorCanvasView, EditorKey, PositionsEditor, PositionsEditorFactory,
 };
 use crate::widget::flow::{
-    ApplyPhase, CascadeOutcome, FieldId, FlowState, NetworkProbe, NetworkSnapshot, PackageSource,
-    Page, StubNetworkProbe, WifiNetwork, welcome_lines,
+    ApplyPhase, CascadeOutcome, FieldId, FlowState, Page, StubNetworkIntegration, WifiScanEntry,
+    welcome_lines,
 };
 use crate::widget::render::{DEFAULT_THEME, Theme, Widgets};
 use crate::widget::text::{CELL_H, CELL_W, TextPainter};
@@ -223,7 +223,7 @@ pub struct InstGui<'a> {
     dialog_continue_focus: bool,
     editor: RefCell<Option<Box<dyn PositionsEditor>>>,
     positions_factory: Option<PositionsEditorFactory>,
-    network_probe: RefCell<Box<dyn NetworkProbe>>,
+    network_integration: RefCell<Box<dyn NetworkIntegration>>,
     painter: TextPainter,
     authorization: Option<CommitAuthorization>,
     apply_phase: ApplyPhase,
@@ -238,6 +238,14 @@ impl<'a> InstGui<'a> {
 
     /// Build the view with an explicit re-entry flag (typed ERASE required).
     pub fn with_reentry(core: &'a mut WizardCore, width: i32, height: i32, reentry: bool) -> Self {
+        if reentry && !core.is_reentry() {
+            core.mark_reentry();
+        } else if !reentry && core.is_reentry() {
+            core.reentry = false;
+            core.set_reset_acknowledged(false);
+            core.set_reset_phrase("");
+            core.regenerate_or_patch_nix();
+        }
         let state = FlowState::new(core);
         let page = Page::from_core_step(core.step);
         let mut view = Self {
@@ -259,42 +267,58 @@ impl<'a> InstGui<'a> {
             dialog_continue_focus: true,
             editor: RefCell::new(None),
             positions_factory: None,
-            network_probe: RefCell::new(Box::new(StubNetworkProbe::default())),
+            network_integration: RefCell::new(Box::new(StubNetworkIntegration::default())),
             painter: TextPainter::new(),
             authorization: None,
             apply_phase: ApplyPhase::Idle,
             editor_drag: false,
         };
-        view.state.reentry = reentry;
-        view.state.revalidate_fields();
         view.refresh_view();
         view.ensure_focus_visible();
         view
     }
 
     pub fn set_reentry(&mut self, reentry: bool) {
-        self.state.reentry = reentry;
-        self.state.revalidate_fields();
+        if reentry && !self.core.is_reentry() {
+            self.core.mark_reentry();
+        } else if !reentry {
+            self.core.reentry = false;
+            self.core.set_reset_acknowledged(false);
+            self.core.set_reset_phrase("");
+            self.core.regenerate_or_patch_nix();
+        }
+        self.state.password = Default::default();
+        self.state.password_confirm = Default::default();
+        self.state.refresh_from_core(self.core);
         self.refresh_view();
     }
 
-    pub fn set_network_probe(&mut self, probe: Box<dyn NetworkProbe>) {
-        *self.network_probe.borrow_mut() = probe;
+    pub fn set_network_integration(&mut self, integration: Box<dyn NetworkIntegration>) {
+        *self.network_integration.borrow_mut() = integration;
     }
 
     pub fn set_positions_factory(&mut self, factory: PositionsEditorFactory) {
         self.positions_factory = Some(factory);
     }
 
-    pub fn set_wifi_networks(&mut self, networks: Vec<WifiNetwork>) {
-        self.state.wifi_networks = networks;
-        self.state.wifi_scan_status =
-            format!("{} network(s) found", self.state.wifi_networks.len());
+    pub fn set_wifi_networks(&mut self, networks: Vec<WifiScanEntry>) {
+        if let Some(interface) = self.state.wireless_nic_name() {
+            let _ = self.core.set_wifi_scan_results(&interface, networks);
+            self.state.wifi_scan_status =
+                format!("{} network(s) found", self.state.wifi_networks.len());
+            self.state.refresh_from_core(self.core);
+        }
     }
 
-    /// Synchronize frontend state through the current `WizardCore` adapter.
+    /// Rebuild the projection from the authoritative core (also a test/host seam).
     pub fn sync_state(&mut self) {
-        self.state.sync_core(self.core);
+        self.state.refresh_from_core(self.core);
+        self.refresh_view();
+    }
+
+    /// Edit a field through the shared frontend projection (host/test seam).
+    pub fn set_field(&mut self, field: FieldId, value: &str) {
+        self.state.set_field_any(self.core, field, value);
         self.refresh_view();
     }
 
@@ -355,12 +379,16 @@ impl<'a> InstGui<'a> {
         self.core
     }
 
+    pub fn core_mut(&mut self) -> &mut WizardCore {
+        self.core
+    }
+
     pub fn state_mut(&mut self) -> &mut FlowState {
         &mut self.state
     }
 
     fn refresh_view(&mut self) {
-        self.sas = self.state.sas();
+        self.sas = self.state.sas(self.core);
         self.preview = self.core.config_nix_buf.lines().map(str::to_owned).collect();
         self.hardware_preview = self.core.hardware_nix_buf.lines().map(str::to_owned).collect();
         if let Some(control) = self.focused_control()
@@ -444,15 +472,16 @@ impl<'a> InstGui<'a> {
     /// explicit confirmation already produced `GuiAction::Commit`.
     pub fn stage_validated_config(&mut self) -> Result<String, String> {
         self.apply_phase = ApplyPhase::Staging;
-        match self.core.write_stage_files() {
-            Ok(generation) => {
+        match self.core.validate_and_stage() {
+            Ok(staged) => {
                 self.apply_phase = ApplyPhase::Ready;
                 self.status = Some(format!(
                     "staged configuration.nix and hardware.nix ({}…)",
-                    &generation.generation_blake3[..16.min(generation.generation_blake3.len())]
+                    &staged.digest[..16.min(staged.digest.len())]
                 ));
+                self.state.refresh_from_core(self.core);
                 self.refresh_view();
-                Ok(generation.generation_blake3)
+                Ok(staged.digest)
             }
             Err(error) => {
                 self.report_apply_error(error.clone());
@@ -542,8 +571,10 @@ impl<'a> InstGui<'a> {
             Page::Services => vec![Control::List(ListId::Services)],
             Page::Packages => {
                 let mut controls = vec![Control::Choice(ChoiceId::PackageSource)];
-                if self.state.package_source == PackageSource::Remote {
+                if self.state.package_source_is_remote() {
                     controls.push(Control::Field(FieldId::RemoteIndex));
+                    controls.push(Control::Field(FieldId::RemoteIndexPath));
+                    controls.push(Control::Field(FieldId::RemotePubkey));
                 }
                 controls.push(Control::List(ListId::Packages));
                 controls
@@ -600,8 +631,8 @@ impl<'a> InstGui<'a> {
         match list {
             ListId::Nics => self.state.nics.len(),
             ListId::Wifi => self.state.wifi_networks.len(),
-            ListId::Services => self.state.catalog.services.len(),
-            ListId::Packages => self.state.catalog.packages.len(),
+            ListId::Services => self.state.service_rows().len(),
+            ListId::Packages => self.state.package_rows().len(),
             ListId::AutoStart => self.state.catalog.autostart_apps().len(),
             ListId::Desktop => self.state.desktop_controls().len(),
             ListId::Rio => 4,
@@ -705,9 +736,10 @@ impl<'a> InstGui<'a> {
             ChoiceId::WifiSecurity => {
                 ("Wi-Fi security".to_owned(), self.state.wifi_security.as_str().to_owned())
             }
-            ChoiceId::PackageSource => {
-                ("package source".to_owned(), self.state.package_source.as_str().to_owned())
-            }
+            ChoiceId::PackageSource => (
+                "package source".to_owned(),
+                self.state.package_source_label().to_owned(),
+            ),
         }
     }
 
@@ -751,29 +783,45 @@ impl<'a> InstGui<'a> {
                     );
                 };
                 (
-                    format!("{}  [{}]  signal {}", net.ssid, net.security.as_str(), net.signal),
+                    format!(
+                        "{}  [{}]  signal {} dBm  ch {}",
+                        net.ssid,
+                        net.security.as_str(),
+                        net.signal_dbm,
+                        net.channel
+                    ),
                     String::new(),
                     None,
                 )
             }
             ListId::Services => {
-                let rows = self.state.selection.service_rows(&self.state.catalog);
+                let rows = self.state.service_rows();
                 let Some(service) = rows.get(row) else {
                     return (String::new(), String::new(), None);
                 };
                 (
                     format!(
-                        "{}  [{}]  arch {}",
+                        "{} ({})  [{}]  arch {}{}",
                         service.name,
-                        if service.selected { "selected" } else { "off" },
-                        service.arches
+                        service.id,
+                        if service.selected {
+                            if service.supported { "selected" } else { "unsupported" }
+                        } else {
+                            "off"
+                        },
+                        service.arches,
+                        if service.hardware.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  hw {}", service.hardware)
+                        }
                     ),
                     format!("{} — requires {}", service.description, service.required_summary),
                     Some(service.selected),
                 )
             }
             ListId::Packages => {
-                let rows = self.state.selection.package_rows(&self.state.catalog);
+                let rows = self.state.package_rows();
                 let Some(package) = rows.get(row) else {
                     return (String::new(), String::new(), None);
                 };
@@ -801,8 +849,9 @@ impl<'a> InstGui<'a> {
                 };
                 (
                     format!(
-                        "{}  [{}]  command {}",
+                        "{} ({})  [{}]  command {}",
                         app.name,
+                        app.id,
                         if self.state.autostart_selected.contains(&app.id) {
                             "auto-start"
                         } else {
@@ -1130,7 +1179,9 @@ impl<'a> InstGui<'a> {
                     self.status = Some(format!("{}: {error}", field.label()));
                     return GuiAction::Changed;
                 }
-                self.sync_field_core(field);
+                self.state.revalidate_fields(self.core);
+                self.reset_preview_scroll();
+                self.refresh_view();
                 self.status = None;
                 GuiAction::Changed
             }
@@ -1141,14 +1192,6 @@ impl<'a> InstGui<'a> {
         }
     }
 
-    fn sync_field_core(&mut self, field: FieldId) {
-        if matches!(field, FieldId::Sysname | FieldId::Domain | FieldId::Endpoint) {
-            self.state.sync_core(self.core);
-            self.reset_preview_scroll();
-            self.refresh_view();
-        }
-    }
-
     fn reset_preview_scroll(&mut self) {
         self.preview_scroll = 0;
     }
@@ -1156,30 +1199,27 @@ impl<'a> InstGui<'a> {
     fn toggle_checkbox(&mut self, checkbox: CheckboxId) -> GuiAction {
         match checkbox {
             CheckboxId::NicDhcp4 => {
-                if let Some(nic) = self.state.active_nic_mut() {
-                    nic.dhcp_v4 = !nic.dhcp_v4;
-                }
+                let index = self.state.selected_nic;
+                self.state.toggle_nic_dhcp(self.core, index);
             }
             CheckboxId::NicIpv6 => {
-                if let Some(nic) = self.state.active_nic_mut() {
-                    nic.ipv6_slaac = !nic.ipv6_slaac;
-                }
+                let index = self.state.selected_nic;
+                self.state.toggle_nic_ipv6(self.core, index);
             }
             CheckboxId::NicStatic => {
-                if let Some(nic) = self.state.active_nic_mut() {
-                    nic.static_mode = !nic.static_mode;
-                }
-                self.state.revalidate_fields();
+                let index = self.state.selected_nic;
+                self.state.toggle_nic_static(self.core, index);
                 self.status = self.state.first_field_error();
             }
             CheckboxId::EphemeralDiskless => {
                 self.core.ephemeral_diskless = !self.core.ephemeral_diskless;
+                self.core.user_customized_nix = false;
                 self.core.regenerate_or_patch_nix();
-                self.state.sync_core(self.core);
+                self.state.refresh_from_core(self.core);
                 self.refresh_view();
             }
             CheckboxId::DestructiveAck => {
-                self.state.confirm_checkbox = !self.state.confirm_checkbox;
+                self.state.toggle_reset_ack(self.core);
                 self.status = Some(if self.state.confirm_checkbox {
                     "destructive authorization checked".to_owned()
                 } else {
@@ -1200,29 +1240,23 @@ impl<'a> InstGui<'a> {
                 self.status = Some(format!("topology: {}", self.state.topology.as_str()));
             }
             ChoiceId::EnrollmentMethod => {
-                self.state.join_method = self.state.cycle_join_method();
-                self.state.revalidate_fields();
-                self.state.sync_core(self.core);
+                self.state.cycle_join_method(self.core);
                 self.refresh_view();
             }
             ChoiceId::UnlockPolicy => {
-                self.state.unlock_policy = self.state.cycle_unlock_policy();
-                self.state.sync_core(self.core);
+                self.state.cycle_unlock_policy(self.core);
                 self.refresh_view();
             }
             ChoiceId::WifiSecurity => {
-                self.state.wifi_security = self.state.wifi_security.cycle();
-                self.state.revalidate_fields();
+                self.state.cycle_wifi_security(self.core);
+                self.refresh_view();
             }
             ChoiceId::PackageSource => {
-                self.state.package_source = self.state.package_source.cycle();
-                self.state.revalidate_fields();
-                self.state.package_fetch_status = match self.state.package_source {
-                    PackageSource::Local => "local catalog ready".to_owned(),
-                    PackageSource::Remote => {
-                        "remote signed index: waiting for networking/staging".to_owned()
-                    }
-                };
+                match self.state.cycle_package_source(self.core) {
+                    Ok(()) => self.status = None,
+                    Err(error) => self.status = Some(format!("package source: {error}")),
+                }
+                self.refresh_view();
             }
         }
         GuiAction::Changed
@@ -1234,24 +1268,30 @@ impl<'a> InstGui<'a> {
             ButtonId::Next => self.move_page(1),
             ButtonId::Quit => GuiAction::Quit,
             ButtonId::WifiScan => {
-                let networks = self.network_probe.borrow_mut().scan_wifi();
-                self.state.wifi_networks = networks;
-                self.state.selected_wifi = None;
-                self.state.wifi_scan_status =
-                    format!("{} Wi-Fi network(s) found", self.state.wifi_networks.len());
-                self.status = Some(self.state.wifi_scan_status.clone());
+                let result = {
+                    let mut integration = self.network_integration.borrow_mut();
+                    self.state.scan_wifi(self.core, integration.as_mut())
+                };
+                match result {
+                    Ok(message) => self.status = Some(message),
+                    Err(error) => {
+                        self.state.wifi_scan_status = format!("scan failed: {error}");
+                        self.status = Some(self.state.wifi_scan_status.clone());
+                    }
+                }
+                self.refresh_view();
                 GuiAction::Changed
             }
             ButtonId::CheckConnectivity => {
-                let snapshot = NetworkSnapshot {
-                    nics: self.state.nics.clone(),
-                    wifi_ssid: self.state.wifi_ssid.clone(),
-                    wifi_security: self.state.wifi_security.clone(),
-                    remote_index: self.state.remote_index.clone(),
+                let result = {
+                    let mut integration = self.network_integration.borrow_mut();
+                    self.state.check_connectivity(self.core, integration.as_mut())
                 };
-                self.state.connectivity =
-                    self.network_probe.borrow_mut().check_connectivity(&snapshot);
-                self.status = Some(self.state.check_connectivity_status_text());
+                match result {
+                    Ok(message) => self.status = Some(message),
+                    Err(error) => self.status = Some(format!("connectivity: {error}")),
+                }
+                self.refresh_view();
                 GuiAction::Changed
             }
             ButtonId::Positions => {
@@ -1259,12 +1299,12 @@ impl<'a> InstGui<'a> {
                 let windows = self.state.startup_windows.clone();
                 let editor: Box<dyn PositionsEditor> = match &self.positions_factory {
                     Some(factory) => factory(apps, windows),
-                    None => Box::new(UnavailablePositionsEditor::new(apps, windows)),
+                    None => default_positions_factory()(apps, windows),
                 };
                 *self.editor.borrow_mut() = Some(editor);
                 self.editor_drag = false;
                 self.status = Some(
-                    "Positions editor: move/resize dummy windows, change workspace/z-order, Save or cancel"
+                    "Positions editor: move/resize dummy windows, change workspace/z-order/resolution, Save or cancel"
                         .to_owned(),
                 );
                 GuiAction::Changed
@@ -1280,32 +1320,34 @@ impl<'a> InstGui<'a> {
     }
 
     fn attempt_commit(&mut self) -> GuiAction {
-        if let Err(error) = self.state.can_commit() {
+        if let Err(error) = self.state.prepare_commit(self.core) {
             self.status = Some(format!("blocked: {error}"));
             self.apply_phase = ApplyPhase::Failed(error);
             return GuiAction::None;
         }
-        match &self.core.last_validation {
-            Ok(_) => {}
-            Err(error) => {
-                self.status = Some(format!("validation failed: {error}"));
-                self.apply_phase = ApplyPhase::Failed(error.clone());
-                return GuiAction::None;
-            }
+        if !self.core.factory_reset_authorized() {
+            self.status = Some("blocked: factory-reset authorization is not satisfied".to_owned());
+            self.apply_phase = ApplyPhase::Failed("factory-reset authorization missing".to_owned());
+            return GuiAction::None;
         }
         self.authorization = Some(CommitAuthorization {
-            factory_reset: true,
+            factory_reset: self.core.factory_reset_authorized(),
             destructive: true,
-            reentry: self.state.reentry,
-            checkbox: self.state.confirm_checkbox,
-            phrase: if self.state.reentry { Some(self.state.erase_phrase.clone()) } else { None },
+            reentry: self.core.is_reentry(),
+            checkbox: self.core.reset_ack_checkbox,
+            phrase: if self.core.reset_phrase_required() {
+                Some(self.core.reset_confirm_phrase.clone())
+            } else {
+                None
+            },
         });
         self.apply_phase = ApplyPhase::Validating;
-        self.status = Some(if self.state.reentry {
+        self.status = Some(if self.core.reset_phrase_required() {
             "factory-reset authorization confirmed (checkbox + ERASE)".to_owned()
         } else {
             "factory-reset authorization confirmed (checkbox)".to_owned()
         });
+        self.refresh_view();
         GuiAction::Commit
     }
 
@@ -1318,45 +1360,51 @@ impl<'a> InstGui<'a> {
         self.cursor = row;
         match list {
             ListId::Nics => {
-                self.state.selected_nic = row;
-                self.state.revalidate_fields();
+                self.state.select_nic(row);
+                self.state.revalidate_fields(self.core);
                 self.field_cursor = 0;
                 if let Some(nic) = self.state.active_nic() {
                     self.status = Some(format!("selected interface {}", nic.name));
                 }
             }
             ListId::Wifi => {
-                if let Some(network) = self.state.wifi_networks.get(row).cloned() {
-                    self.state.selected_wifi = Some(row);
-                    self.state.wifi_ssid = network.ssid.clone();
-                    self.state.wifi_security = network.security.clone();
-                    self.state.revalidate_fields();
-                    self.status = Some(format!("selected Wi-Fi {}", network.ssid));
+                match self.state.select_wifi(self.core, row) {
+                    Ok(()) => {
+                        if let Some(network) = self.state.wifi_networks.get(row) {
+                            self.status = Some(format!("selected Wi-Fi {}", network.ssid));
+                        }
+                    }
+                    Err(error) => self.status = Some(format!("Wi-Fi: {error}")),
                 }
+                self.refresh_view();
             }
             ListId::Services => {
-                let services = self.state.catalog.services.clone();
+                let services = self.state.service_rows().to_vec();
                 if let Some(service) = services.get(row) {
-                    let was_on = self.state.selection.is_service_enabled(&service.id);
-                    self.state.toggle_service(&service.id);
-                    self.state.sync_core(self.core);
-                    if service.id == "desktop" && was_on {
-                        self.sync_after_desktop();
+                    let id = service.id.clone();
+                    let was_on = self.state.service_enabled(&id);
+                    match self.state.toggle_service(self.core, &id) {
+                        Ok(()) => {
+                            self.refresh_view();
+                            self.status = Some(format!(
+                                "service {} {}",
+                                id,
+                                if was_on { "disabled" } else { "enabled" }
+                            ));
+                        }
+                        Err(error) => self.status = Some(format!("service {id}: {error}")),
                     }
-                    self.refresh_view();
-                    self.status = Some(format!(
-                        "service {} {}",
-                        service.id,
-                        if was_on { "disabled" } else { "enabled" }
-                    ));
                 }
             }
             ListId::Packages => {
-                let packages = self.state.catalog.packages.clone();
+                let packages = self.state.package_rows().to_vec();
                 if let Some(package) = packages.get(row) {
                     let package_id = package.id.clone();
-                    let outcome = self.state.request_package_toggle(&package_id);
-                    self.handle_cascade_outcome(outcome, "package");
+                    match self.state.request_package_toggle(self.core, &package_id) {
+                        Ok(outcome) => self.handle_cascade_outcome(outcome, "package"),
+                        Err(error) => self.status = Some(format!("package {package_id}: {error}")),
+                    }
+                    self.refresh_view();
                 }
             }
             ListId::AutoStart => {
@@ -1364,10 +1412,13 @@ impl<'a> InstGui<'a> {
                 if let Some(app) = apps.get(row) {
                     let app_id = app.id.clone();
                     let name = app.name.clone();
-                    self.state.toggle_autostart_app(&app_id);
-                    self.state.sync_core(self.core);
-                    self.refresh_view();
-                    self.status = Some(format!("auto-start {} toggled", name));
+                    match self.state.toggle_autostart_app(self.core, &app_id) {
+                        Ok(()) => {
+                            self.refresh_view();
+                            self.status = Some(format!("auto-start {} toggled", name));
+                        }
+                        Err(error) => self.status = Some(format!("auto-start {name}: {error}")),
+                    }
                 }
             }
             ListId::Desktop => {
@@ -1381,7 +1432,7 @@ impl<'a> InstGui<'a> {
                         .unwrap_or(0);
                     return GuiAction::Changed;
                 }
-                let result = self.state.activate_desktop_control(row, Some(self.core));
+                let result = self.state.activate_desktop_control(self.core, row);
                 match result {
                     Ok(()) => {
                         if let Some(edit) = self.state.desktop_edit.clone() {
@@ -1396,7 +1447,7 @@ impl<'a> InstGui<'a> {
                 self.refresh_view();
             }
             ListId::Rio => {
-                let result = self.state.activate_rio_control(row, Some(self.core));
+                let result = self.state.activate_rio_control(self.core, row);
                 match result {
                     Ok(()) => self.status = Some("rio desktop behavior updated".to_owned()),
                     Err(error) => self.status = Some(format!("services.desktop: {error}")),
@@ -1406,7 +1457,9 @@ impl<'a> InstGui<'a> {
             ListId::StorageDisks => {
                 self.core.selected_disk_idx = Some(row);
                 self.core.ephemeral_diskless = false;
-                self.state.sync_core(self.core);
+                self.core.user_customized_nix = false;
+                self.core.regenerate_or_patch_nix();
+                self.state.refresh_from_core(self.core);
                 self.refresh_view();
                 self.status = Some(format!(
                     "selected disk {}",
@@ -1417,13 +1470,9 @@ impl<'a> InstGui<'a> {
         GuiAction::Changed
     }
 
-    fn sync_after_desktop(&mut self) {
-        // Turning desktop off clears auto-start entries and desktop windows.
-        self.state.sync_autostart_windows();
-        self.state.sync_core(self.core);
-    }
-
     fn handle_cascade_outcome(&mut self, outcome: Option<CascadeOutcome>, noun: &str) {
+        self.state.refresh_from_core(self.core);
+        self.refresh_view();
         if self.state.dialog.is_some() {
             self.dialog_continue_focus = true;
             self.status = Some("dependency warning: confirm cascade".to_owned());
@@ -1431,9 +1480,6 @@ impl<'a> InstGui<'a> {
         }
         if let Some(outcome) = outcome {
             if !outcome.removed_services.is_empty() || !outcome.removed_autostart.is_empty() {
-                self.state.sync_autostart_windows();
-                self.state.sync_core(self.core);
-                self.refresh_view();
                 self.status = Some(format!(
                     "deselected {noun} {} and cascaded services:{} autostart:{}",
                     outcome.package_id,
@@ -1449,22 +1495,23 @@ impl<'a> InstGui<'a> {
                     }
                 ));
             } else {
-                self.state.sync_core(self.core);
-                self.refresh_view();
                 self.status = Some(format!("{noun} {} updated", outcome.package_id));
             }
-        } else if self.state.dialog.is_some() {
-            self.dialog_continue_focus = true;
         }
     }
 
     fn dialog_activate(&mut self, cont: bool) -> GuiAction {
-        let outcome = self.state.confirm_dialog(cont);
-        if cont {
-            self.handle_cascade_outcome(outcome, "package");
-        } else {
-            self.status = Some("dependency warning cancelled".to_owned());
+        match self.state.confirm_dialog(self.core, cont) {
+            Ok(outcome) => {
+                if cont {
+                    self.handle_cascade_outcome(outcome, "package");
+                } else {
+                    self.status = Some("dependency warning cancelled".to_owned());
+                }
+            }
+            Err(error) => self.status = Some(format!("dependency cascade: {error}")),
         }
+        self.refresh_view();
         GuiAction::Changed
     }
 
@@ -1473,29 +1520,38 @@ impl<'a> InstGui<'a> {
             let editor = self.editor.borrow();
             let Some(editor) = editor.as_ref() else { return GuiAction::None };
             match editor.validate() {
-                Ok(()) => Ok(editor.startup_windows()),
+                Ok(()) => match editor.startup_placements() {
+                    Ok(Some(placements)) => Ok((Some(placements), editor.startup_windows())),
+                    Ok(None) => Ok((None, editor.startup_windows())),
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             }
         };
         match result {
-            Ok(windows) => match self.state.save_positions_windows(windows) {
-                Ok(()) => {
-                    *self.editor.borrow_mut() = None;
-                    self.editor_drag = false;
-                    self.state.sync_core(self.core);
-                    self.refresh_view();
-                    self.status = Some(format!(
-                        "positions saved: {} startupWindows entry(ies)",
-                        self.state.startup_windows.len()
-                    ));
-                    GuiAction::Changed
+            Ok((placements, windows)) => {
+                let save = match placements {
+                    Some(placements) => self.state.save_positions_placements(self.core, placements),
+                    None => self.state.save_positions_windows(self.core, windows),
+                };
+                match save {
+                    Ok(()) => {
+                        *self.editor.borrow_mut() = None;
+                        self.editor_drag = false;
+                        self.refresh_view();
+                        self.status = Some(format!(
+                            "positions saved: {} startupWindows entry(ies)",
+                            self.state.startup_windows.len()
+                        ));
+                        GuiAction::Changed
+                    }
+                    Err(error) => {
+                        self.status = Some(format!("positions invalid: {error}"));
+                        self.edit_phase_failed(error);
+                        GuiAction::Changed
+                    }
                 }
-                Err(error) => {
-                    self.status = Some(format!("positions invalid: {error}"));
-                    self.edit_phase_failed(error);
-                    GuiAction::Changed
-                }
-            },
+            }
             Err(error) => {
                 self.status = Some(format!("positions invalid: {error}"));
                 self.edit_phase_failed(error);
@@ -1532,6 +1588,8 @@ impl<'a> InstGui<'a> {
             "]" | "pageup" => Some(EditorKey::WorkspaceNext),
             "[" | "pagedown" => Some(EditorKey::WorkspacePrev),
             "delete" | "backspace" => Some(EditorKey::Delete),
+            "c" => Some(EditorKey::CycleResolution),
+            "m" => Some(EditorKey::ToggleGeometryMode),
             _ => None,
         }
     }
@@ -1555,9 +1613,7 @@ impl<'a> InstGui<'a> {
         if !result.warnings.is_empty() {
             self.status = Some(result.warnings.join("; "));
         }
-        if result.changed {
-            GuiAction::Changed
-        } else if !result.warnings.is_empty() {
+        if result.changed || !result.warnings.is_empty() {
             GuiAction::Changed
         } else {
             GuiAction::None
@@ -1572,9 +1628,8 @@ impl<'a> InstGui<'a> {
             return GuiAction::Changed;
         }
         if key == "enter" {
-            match self.state.commit_desktop_edit() {
+            match self.state.commit_desktop_edit(self.core) {
                 Ok(()) => {
-                    self.state.sync_core(self.core);
                     self.refresh_view();
                     self.status = Some("desktop setting updated".to_owned());
                 }
@@ -1593,9 +1648,8 @@ impl<'a> InstGui<'a> {
                 self.field_cursor = at - 1;
             }
             let text: String = chars.into_iter().collect();
-            match self.state.update_desktop_edit_text(&text) {
+            match self.state.update_desktop_edit_text(self.core, &text) {
                 Ok(()) => {
-                    self.state.sync_core(self.core);
                     self.status = Some("desktop setting updated".to_owned());
                 }
                 Err(error) => self.status = Some(format!("services.desktop: {error}")),
@@ -1611,9 +1665,8 @@ impl<'a> InstGui<'a> {
                 chars.remove(at);
             }
             let text: String = chars.into_iter().collect();
-            match self.state.update_desktop_edit_text(&text) {
+            match self.state.update_desktop_edit_text(self.core, &text) {
                 Ok(()) => {
-                    self.state.sync_core(self.core);
                     self.status = Some("desktop setting updated".to_owned());
                 }
                 Err(error) => self.status = Some(format!("services.desktop: {error}")),
@@ -1651,9 +1704,8 @@ impl<'a> InstGui<'a> {
             }
             self.field_cursor = (at + text.chars().count()).min(chars.len());
             let new_text: String = chars.into_iter().collect();
-            match self.state.update_desktop_edit_text(&new_text) {
+            match self.state.update_desktop_edit_text(self.core, &new_text) {
                 Ok(()) => {
-                    self.state.sync_core(self.core);
                     self.status = Some("desktop setting updated".to_owned());
                 }
                 Err(error) => self.status = Some(format!("services.desktop: {error}")),
@@ -1685,9 +1737,7 @@ impl<'a> InstGui<'a> {
             }
         } else if self.state.desktop_edit.is_some() && self.page() == Page::Desktop {
             self.handle_desktop_edit_key(event)
-        } else if ctrl && key == "q" {
-            GuiAction::Quit
-        } else if key == "escape" {
+        } else if (ctrl && key == "q") || key == "escape" {
             GuiAction::Quit
         } else if key == "pageup" || (ctrl && key == "backtab") {
             self.move_page(-1)
@@ -1756,41 +1806,43 @@ impl<'a> InstGui<'a> {
                 return GuiAction::Changed;
             }
             "backspace" => {
-                self.field_cursor = self.state.backspace_field(field, self.field_cursor);
+                self.field_cursor = self.state.backspace_field(self.core, field, self.field_cursor);
                 if let Some(error) = self.state.field_error(field).map(str::to_owned) {
                     self.status = Some(format!("{}: {error}", field.label()));
                 } else {
                     self.status = None;
                 }
-                self.sync_field_core(field);
+                self.refresh_view();
                 return GuiAction::Changed;
             }
             "delete" => {
-                self.field_cursor = self.state.delete_field(field, self.field_cursor);
+                self.field_cursor = self.state.delete_field(self.core, field, self.field_cursor);
                 if let Some(error) = self.state.field_error(field).map(str::to_owned) {
                     self.status = Some(format!("{}: {error}", field.label()));
                 } else {
                     self.status = None;
                 }
-                self.sync_field_core(field);
+                self.refresh_view();
                 return GuiAction::Changed;
             }
             "enter" => return self.activate_control(Control::Field(field)),
             "space" => {
-                self.field_cursor = self.state.insert_field_char(field, self.field_cursor, ' ');
+                self.field_cursor = self.state.insert_field_char(self.core, field, self.field_cursor, ' ');
                 self.after_field_edit(field);
                 return GuiAction::Changed;
             }
             _ => {}
         }
-        if let Some(text) = key_text(event) {
-            if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
-                for ch in text.chars() {
-                    self.field_cursor = self.state.insert_field_char(field, self.field_cursor, ch);
-                }
-                self.after_field_edit(field);
-                return GuiAction::Changed;
+        if let Some(text) = key_text(event)
+            && !text.is_empty()
+            && text.chars().all(|ch| !ch.is_control())
+        {
+            for ch in text.chars() {
+                self.field_cursor =
+                    self.state.insert_field_char(self.core, field, self.field_cursor, ch);
             }
+            self.after_field_edit(field);
+            return GuiAction::Changed;
         }
         if key == "q" && event.keystroke.modifiers.shift {
             return GuiAction::Quit;
@@ -1804,7 +1856,10 @@ impl<'a> InstGui<'a> {
         } else {
             self.status = None;
         }
-        self.sync_field_core(field);
+        if matches!(field, FieldId::Sysname | FieldId::Domain | FieldId::Endpoint) {
+            self.reset_preview_scroll();
+        }
+        self.refresh_view();
     }
 
     fn handle_list_key(&mut self, list: ListId, event: &KeyDownEvent) -> GuiAction {
@@ -1835,7 +1890,7 @@ impl<'a> InstGui<'a> {
             "left" if list == ListId::Desktop || list == ListId::Rio => {
                 if list == ListId::Desktop {
                     if let Err(error) =
-                        self.state.adjust_desktop_control(self.cursor, -1, Some(self.core))
+                        self.state.adjust_desktop_control(self.core, self.cursor, -1)
                     {
                         self.status = Some(format!("services.desktop: {error}"));
                     } else {
@@ -1847,7 +1902,7 @@ impl<'a> InstGui<'a> {
             "right" if list == ListId::Desktop || list == ListId::Rio => {
                 if list == ListId::Desktop {
                     if let Err(error) =
-                        self.state.adjust_desktop_control(self.cursor, 1, Some(self.core))
+                        self.state.adjust_desktop_control(self.core, self.cursor, 1)
                     {
                         self.status = Some(format!("services.desktop: {error}"));
                     } else {
@@ -2018,8 +2073,9 @@ impl<'a> InstGui<'a> {
                 );
             }
             // Positions editor modal.
-            if let Some(editor_layout) = &layout.editor {
-                if let Some(editor) = self.editor.borrow().as_ref() {
+            if let Some(editor_layout) = &layout.editor
+                && let Some(editor) = self.editor.borrow().as_ref()
+            {
                     let canvas = editor.canvas();
                     w.fill(
                         Rectangle::from_coords(0, 0, self.width, self.height),
@@ -2054,7 +2110,7 @@ impl<'a> InstGui<'a> {
                         editor_layout.panel.max.x - 16,
                         editor_layout.canvas.max.y,
                     );
-                    let help = "Move dummy windows; resize mode [r]; grid [g]; focus [Tab]; workspace [ ] / [ [ ]; z-order [z], raise [Home], lower [End]; delete [Delete]; Save [s], Cancel [Esc]. Mouse drag/resize updates the same pure layout model.";
+                    let help = "Move dummy windows; resize mode [r]; grid [g]; focus [Tab]; workspace [ / ]; z-order [z], raise [Home], lower [End]; delete [Delete]; Save [s], Cancel [Esc]. Mouse drag/resize updates the same pure layout model.";
                     w.wrapped(help_rect, help, MUTED, 1, 0);
                     if let Some(notice) = &canvas.notice {
                         w.wrapped(
@@ -2072,7 +2128,6 @@ impl<'a> InstGui<'a> {
                     }
                     w.button(editor_layout.save_rect, "Save", true, canvas.notice.is_none(), false);
                     w.button(editor_layout.cancel_rect, "Cancel", false, true, false);
-                }
             }
         }
         scene
@@ -2242,7 +2297,7 @@ impl<'a> InstGui<'a> {
                     0,
                 );
                 y += 40;
-                for line in welcome_lines(self.state.reentry) {
+                for line in welcome_lines(self.core) {
                     let rect = Rectangle::from_coords(
                         panel.min.x + 18,
                         y,
@@ -2372,7 +2427,7 @@ impl<'a> InstGui<'a> {
                         2,
                     );
                 }
-                let mesh = self.state.selection.is_service_enabled("cpusrv").then_some(format!(
+                let mesh = self.state.service_enabled("cpu").then_some(format!(
                     "cpusrv selected: guided mesh provisioning uses domain {} with {} topology",
                     self.state.domain,
                     self.state.topology.as_str()
@@ -2396,7 +2451,7 @@ impl<'a> InstGui<'a> {
                 );
                 let fetch = format!(
                     "package source: {} — {}",
-                    self.state.package_source.as_str(),
+                    self.state.package_source_label(),
                     self.state.package_fetch_status
                 );
                 w.label_in_rect(rect, &fetch, MUTED, 1, 2);
@@ -2533,7 +2588,7 @@ impl<'a> InstGui<'a> {
                     2,
                 );
                 y += CELL_H + 4;
-                let deps = match self.state.validate_dependencies() {
+                let deps = match self.state.validate_dependencies(self.core) {
                     Ok(()) => "dependencies: GREEN".to_owned(),
                     Err(error) => format!("dependencies: BLOCKED — {error}"),
                 };
@@ -2541,7 +2596,7 @@ impl<'a> InstGui<'a> {
                 w.label_in_rect(
                     row,
                     &deps,
-                    if self.state.validate_dependencies().is_ok() { OK } else { WARN },
+                    if self.state.validate_dependencies(self.core).is_ok() { OK } else { WARN },
                     1,
                     2,
                 );

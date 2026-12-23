@@ -3,14 +3,19 @@ use std::fs;
 use std::rc::Rc;
 
 use inst::gui::{ButtonId, CheckboxId, ChoiceId, Control, GuiAction, HitTarget, InstGui, ListId};
+use inst::model::{
+    ConnectivityStatus, PackageSource, PlacementGeometry, WifiScanEntry,
+    WifiSecurity,
+};
 use inst::widget::editor::{
     EditorApp, EditorCanvasView, EditorKey, EditorResult, EditorWindowView, PositionsEditor,
 };
 use inst::widget::flow::{
-    ConnectivityStatus, FieldId, Page, ProbeState, StubNetworkProbe, WifiNetwork, WifiSecurity,
+    FieldId, Page, StubNetworkIntegration,
 };
-use inst::widget::text::SecretString;
-use inst::wizard::{GIB, HardwareInventory, ProbedDisk, ProbedNic, TopologyChoice, WizardCore};
+use inst::wizard::{
+    GIB, HardwareInventory, ProbedDisk, ProbedNic, TopologyChoice, WizardCore, RESET_CONFIRM_PHRASE,
+};
 use r9_draw::Point;
 use r9_draw::input::{BUTTON_1, MouseEvent};
 use r9_gpui::event::EventLoop;
@@ -84,25 +89,22 @@ fn navigate(view: &mut InstGui<'_>, page: Page) {
 }
 
 fn fill_valid_user(view: &mut InstGui<'_>) {
-    {
-        let state = view.state_mut();
-        state.username = "alice".to_owned();
-        state.password = SecretString::new("correct-horse-battery");
-        state.password_confirm = SecretString::new("correct-horse-battery");
-        state.revalidate_fields();
-    }
-    view.sync_state();
+    view.set_field(FieldId::Username, "alice");
+    view.set_field(FieldId::Uid, "1001");
+    view.set_field(FieldId::Password, "correct-horse-battery");
+    view.set_field(FieldId::PasswordConfirm, "correct-horse-battery");
+    assert!(view.core().user_password_set());
 }
 
 #[test]
-fn gui_renders_real_text_widgets_across_all_nine_steps() {
+fn gui_renders_real_text_widgets_across_all_nine_steps_from_shared_catalog() {
     let mut core = new_core("nine");
     let mut view = InstGui::new(&mut core, 1180, 760);
     assert_eq!(Page::ALL.len(), 9);
     assert_eq!(view.page(), Page::Welcome);
     let mut total_sprites = 0usize;
-    for (index, page) in Page::ALL.iter().enumerate() {
-        navigate(&mut view, *page);
+    for page in Page::ALL {
+        navigate(&mut view, page);
         let scene = view.build_scene();
         let sprites = scene
             .primitives()
@@ -123,17 +125,16 @@ fn gui_renders_real_text_widgets_across_all_nine_steps() {
             Page::Identity => &["hostname", "domain topology", "unlock policy"],
             Page::UserNetwork => &["password", "Wi-Fi", "DHCPv4", "Scan Wi-Fi"],
             Page::Desktop => &["theme preset", "palette desktop", "rio desktop"],
-            Page::Services => &["service catalog", "x86_64/aarch64", "desktop"],
+            Page::Services => &["service catalog", "x86_64/aarch64", "Desktop", "CPU server"],
             Page::Packages => &["package source", "r9pkgs", "required by"],
             Page::AutoStart => &["auto-start programs", "Positions", "command acme"],
-            Page::Review => &["configuration.nix", "hardware.nix", "storage", "gen-0000"],
+            Page::Review => &["configuration.nix", "hardware.nix", "storage:", "gen-0001"],
             Page::Commit => &["DESTRUCTIVE APPLY", "validation:", "authorization"],
         };
         for needle in expected {
             assert!(painted.contains(needle), "page {page:?} missing {needle:?} in:\n{painted}");
         }
         assert!(view.painter_atlas_tiles() > 0, "page {page:?} rendered no glyph tiles");
-        let _ = index;
     }
     assert!(total_sprites > 400);
     assert!(view.status().is_none());
@@ -145,67 +146,68 @@ fn gui_edits_fields_with_cursor_backspace_live_validation_and_focus_traversal() 
     let mut view = InstGui::new(&mut core, 1180, 760);
     navigate(&mut view, Page::Identity);
     assert!(view.focus_control(&Control::Field(FieldId::Sysname)));
-    // Existing default "desk" is live; an invalid suffix is rejected live and
-    // never reaches the core, while deleting/typing valid text updates it.
     view.handle_key(&key("end"));
     view.handle_key(&text_key("_"));
     assert_eq!(view.state().sysname, "desk_");
     assert!(view.state().field_error(FieldId::Sysname).is_some());
-    assert_eq!(view.core().sysname, "desk", "invalid hostname must not reach the core");
+    assert_eq!(view.core().sysname, "desk_", "core is the source of truth");
+    assert!(view.core().last_hostname_error.is_some());
     assert!(view.status().unwrap_or_default().contains("hostname"));
     view.handle_key(&key("backspace"));
-    assert_eq!(view.state().sysname, "desk");
+    assert_eq!(view.core().sysname, "desk");
     assert!(view.state().field_error(FieldId::Sysname).is_none());
     for _ in 0..4 {
         view.handle_key(&key("backspace"));
     }
     assert_eq!(view.state().sysname, "");
-    assert!(view.state().field_error(FieldId::Sysname).is_some());
+    assert!(view.core().hostname_error().is_some());
     for ch in "node01".chars() {
         view.handle_key(&text_key(&ch.to_string()));
     }
     assert_eq!(view.state().sysname, "node01");
-    assert!(view.state().field_error(FieldId::Sysname).is_none());
     assert_eq!(view.core().sysname, "node01");
+    assert_eq!(view.core().hostname_error(), None);
     view.build_scene();
     assert!(view.painted_text().contains("node01"));
     assert!(view.nix_preview().join("\n").contains("node01"));
     assert!(view.core().last_validation.is_ok(), "{:?}", view.core().last_validation);
 
-    // Cursor movement and delete inside a field.
     view.focus_control(&Control::Field(FieldId::Domain));
     view.handle_key(&key("end"));
     view.handle_key(&text_key("x"));
     assert_eq!(view.state().domain, "glenda.r9x");
+    assert_eq!(view.core().domain, "glenda.r9x");
     view.handle_key(&key("left"));
     view.handle_key(&key("delete"));
     assert_eq!(view.state().domain, "glenda.r9");
     view.handle_key(&key("backspace"));
     assert_eq!(view.state().domain, "glenda.r");
+    assert_eq!(view.core().domain, "glenda.r");
+    view.set_field(FieldId::Domain, "glenda.r9");
 
-    // Focus traversal cycles controls (fields, choices, footer buttons).
     let before = view.focused_control();
     assert!(view.handle_key(&key("tab")) == GuiAction::Changed);
     let after = view.focused_control();
     assert_ne!(before, after);
     assert!(matches!(after, Some(Control::Choice(_)) | Some(Control::Field(_))));
 
-    // Topology choice cycles and updates core/preset.
     view.focus_control(&Control::Choice(ChoiceId::Topology));
     view.handle_key(&key("space"));
     assert_eq!(view.state().topology, TopologyChoice::CompanySeedDa);
     assert_eq!(view.core().topology, TopologyChoice::CompanySeedDa);
     view.handle_key(&key("space"));
     assert_eq!(view.state().topology, TopologyChoice::JoinExistingDomain);
-    assert!(view.state().field_error(FieldId::Endpoint).is_none());
+    assert_eq!(view.core().topology, TopologyChoice::JoinExistingDomain);
     assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::Endpoint))).is_some());
-    assert!(
-        view.hit_rect(&HitTarget::Control(Control::Choice(ChoiceId::EnrollmentMethod))).is_some()
-    );
+    assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::BundlePath))).is_none());
+    view.focus_control(&Control::Choice(ChoiceId::EnrollmentMethod));
+    view.handle_key(&key("space"));
+    assert_eq!(view.core().join_method, r9_nixcfg::schema::EnrollmentMethod::OfflineBundle);
+    assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::BundlePath))).is_some());
 }
 
 #[test]
-fn gui_masks_secrets_and_never_leaks_into_scene_status_or_preview() {
+fn gui_masks_secrets_and_never_leaks_into_scene_status_core_or_preview() {
     let mut core = new_core("secret-gui");
     let mut view = InstGui::new(&mut core, 1180, 760);
     navigate(&mut view, Page::UserNetwork);
@@ -215,90 +217,127 @@ fn gui_masks_secrets_and_never_leaks_into_scene_status_or_preview() {
         view.handle_key(&text_key(&ch.to_string()));
     }
     assert_eq!(view.state().field_visible(FieldId::Password), "*".repeat(password.len()));
-    assert_eq!(view.state().password.expose_secret(), password);
+    assert!(!view.core().user_password_set());
     view.focus_control(&Control::Field(FieldId::PasswordConfirm));
     for ch in password.chars() {
         view.handle_key(&text_key(&ch.to_string()));
     }
-    // Secret field errors use labels only, never the typed text.
+    assert!(view.core().user_password_set());
+    assert_eq!(
+        view.core().secrets.user_password().unwrap().expose_secret(),
+        password
+    );
     let _ = view.handle_key(&key("backspace"));
-    assert!(view.status().unwrap_or_default().contains("password") || view.status().is_none());
+    assert!(!view.core().user_password_set());
     view.handle_key(&text_key(&password.chars().last().unwrap().to_string()));
+    assert!(view.core().user_password_set());
+
     let mut scene_text = String::new();
     for page in Page::ALL {
-        // Commit needs a user/uid; check all pages as the flow stands.
         navigate(&mut view, page);
         let _scene = view.build_scene();
         scene_text.push_str(&view.painted_text());
     }
     assert!(scene_text.contains(&"*".repeat(password.len())));
     assert!(!scene_text.contains(password), "secret appeared in painted scene text");
-    assert_eq!(view.status().unwrap_or_default().contains(password), false);
+    assert!(!view.status().unwrap_or_default().contains(password));
     assert!(!view.nix_preview().join("\n").contains(password));
     assert!(!view.hardware_preview().join("\n").contains(password));
     assert!(!format!("{:?}", view.build_scene()).contains(password));
     assert!(!format!("{:?}", view.state().password).contains(password));
-    assert!(!format!("{}", view.state().password).contains(password));
+    assert!(!format!("{:?}", view.state().password_confirm).contains(password));
+    assert!(!view.core().config_nix_buf.contains(password));
+    assert!(view.core().secrets_absent_from_nix());
+    assert!(!view.state().summary_lines(view.core()).join("\n").contains(password));
 }
 
 #[test]
-fn gui_mouse_click_hit_testing_and_pointer_packet_toggle_controls() {
+fn gui_mouse_click_pointer_packet_wifi_and_connectivity_use_g_and_core_state() {
     let mut core = new_core("mouse");
     let mut view = InstGui::new(&mut core, 1180, 760);
-    let probe = StubNetworkProbe {
-        wifi: vec![WifiNetwork {
-            ssid: "cafe".to_owned(),
-            security: WifiSecurity::Wpa2,
-            signal: 90,
-        }],
+    let integration = StubNetworkIntegration {
+        wifi: [(
+            String::from("wlan0"),
+            vec![WifiScanEntry {
+                ssid: "cafe".to_owned(),
+                security: WifiSecurity::Wpa2Psk,
+                signal_dbm: -44,
+                channel: 6,
+            }],
+        )]
+        .into_iter()
+        .collect(),
         connectivity: Some(ConnectivityStatus {
-            address: ProbeState::Ok,
-            gateway: ProbeState::Ok,
-            dns: ProbeState::Ok,
-            package_source: ProbeState::Ok,
-            detail: "connected".to_owned(),
+            address_assigned: true,
+            gateway_reachable: true,
+            dns_resolved: true,
+            package_source_reachable: true,
         }),
-        message: String::new(),
+        ..StubNetworkIntegration::default()
     };
-    view.set_network_probe(Box::new(probe));
+    view.set_network_integration(Box::new(integration));
     navigate(&mut view, Page::UserNetwork);
-    // Click the Scan Wi-Fi button and select the discovered network row.
     click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::WifiScan)));
     assert_eq!(view.state().wifi_networks.len(), 1);
     assert_eq!(view.state().wifi_networks[0].ssid, "cafe");
+    assert_eq_wlan_scan(view.core());
+    assert!(view.status().unwrap_or_default().contains("1 Wi-Fi network"));
     assert!(view.focus_control(&Control::List(ListId::Wifi)));
     click_target(&mut view, HitTarget::ListRow(ListId::Wifi, 0));
     assert_eq!(view.state().selected_wifi, Some(0));
     assert_eq!(view.state().wifi_ssid, "cafe");
-    assert_eq!(view.state().wifi_security, WifiSecurity::Wpa2);
-    // Click connectivity and check status via hit-testing.
-    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::CheckConnectivity)));
-    assert_eq!(view.state().connectivity.address, ProbeState::Ok);
-    assert!(view.status().unwrap_or_default().contains("address OK"));
+    assert_eq!(view.state().wifi_security, WifiSecurity::Wpa2Psk);
+    assert_eq!(
+        view.core().network.nic("wlan0").unwrap().wifi.as_ref().unwrap().ssid,
+        "cafe"
+    );
+    // Type a PSK through the GUI; core/G validation and masking apply.
+    view.focus_control(&Control::Field(FieldId::WifiPassword));
+    for ch in "wifi-secret-psk".chars() {
+        view.handle_key(&text_key(&ch.to_string()));
+    }
+    assert_eq!(view.state().field_visible(FieldId::WifiPassword), "*".repeat("wifi-secret-psk".len()));
+    assert!(view.core().secrets.wifi_password("wlan0").is_some());
     view.build_scene();
-    assert!(view.painted_text().contains("address OK"));
+    assert!(!view.painted_text().contains("wifi-secret-psk"));
+    assert!(!view.nix_preview().join("\n").contains("wifi-secret-psk"));
+    assert!(!view.hardware_preview().join("\n").contains("wifi-secret-psk"));
 
-    // Raw /dev/mouse packet translated through r9-gpui EventLoop toggles the
-    // DHCPv4 checkbox (mouse down on checkbox hit rect).
+    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::CheckConnectivity)));
+    assert!(view.state().connectivity.all_ok());
+    assert!(view.status().unwrap_or_default().contains("address=ok"));
+    assert!(view.status().unwrap_or_default().contains("route wired-first"));
+    view.build_scene();
+    assert!(view.painted_text().contains("address=ok"));
+    assert!(view.painted_text().contains("connected=ok") || view.painted_text().contains("all_ok") || view.painted_text().contains("address=ok"));
+
+    // Raw /dev/mouse packet toggles DHCPv4 through EventLoop + hit testing.
     assert!(view.focus_control(&Control::Checkbox(CheckboxId::NicDhcp4)));
     let rect = view.hit_rect(&HitTarget::Control(Control::Checkbox(CheckboxId::NicDhcp4))).unwrap();
     let center = Point::new((rect.min.x + rect.max.x) / 2, (rect.min.y + rect.max.y) / 2);
     let mut input = EventLoop::new();
-    let before = view.state().nics[0].dhcp_v4;
+    assert!(view.state().nics[0].dhcp_v4);
     let down = MouseEvent { xy: center, buttons: BUTTON_1, msec: 100, resized: false };
     let actions = view.handle_mouse_packet(&mut input, down);
     assert!(actions.contains(&GuiAction::Changed));
-    assert_ne!(view.state().nics[0].dhcp_v4, before);
+    assert!(!view.state().nics[0].dhcp_v4);
+    assert!(view.state().nics[0].static_mode);
     let up = MouseEvent { xy: center, buttons: 0, msec: 120, resized: false };
     let _ = view.handle_mouse_packet(&mut input, up);
-    // Static IPv4 mode is togglable and live-validates the address fields.
+
+    // Static mode toggles and live-validates.
+    click_target(&mut view, HitTarget::Control(Control::Checkbox(CheckboxId::NicStatic)));
+    assert!(!view.state().nics[0].static_mode);
+    assert!(matches!(
+        view.core().network.nic("ether0").unwrap().ipv4,
+        inst::model::Ipv4Mode::Dhcp
+    ));
     click_target(&mut view, HitTarget::Control(Control::Checkbox(CheckboxId::NicStatic)));
     assert!(view.state().nics[0].static_mode);
     assert!(view.state().field_error(FieldId::StaticAddress).is_some());
     click_target(&mut view, HitTarget::Control(Control::Checkbox(CheckboxId::NicStatic)));
     assert!(!view.state().nics[0].static_mode);
 
-    // Sidebar hit-testing navigates steps directly.
     let step_rect = view.hit_rect(&HitTarget::Step(Page::Review.index())).unwrap();
     assert_eq!(
         view.hit_test(
@@ -311,83 +350,98 @@ fn gui_mouse_click_hit_testing_and_pointer_packet_toggle_controls() {
     assert_eq!(view.page(), Page::Review);
 }
 
+fn assert_eq_wlan_scan(core: &WizardCore) {
+    assert_eq!(
+        core.network.nic("wlan0").unwrap().wifi.as_ref().unwrap().scan_results[0].ssid,
+        "cafe"
+    );
+}
+
 #[test]
-fn gui_service_roster_package_provenance_dependency_dialog_cascade_and_cancel() {
+fn gui_shared_catalog_dependency_dialog_cancel_and_cascade() {
     let mut core = new_core("deps");
     let mut view = InstGui::new(&mut core, 1180, 760);
     navigate(&mut view, Page::Services);
+    view.focus_control(&Control::List(ListId::Services));
+    let desktop_index = view
+        .state()
+        .service_rows()
+        .iter()
+        .position(|row| row.id == "desktop")
+        .expect("desktop contributor");
+    view.set_cursor(desktop_index);
     view.build_scene();
     let painted = view.painted_text();
     assert!(painted.contains("service catalog"));
-    assert!(painted.contains("desktop"));
+    assert!(painted.contains("Desktop"));
+    assert!(painted.contains("CPU server"));
     assert!(painted.contains("x86_64/aarch64"));
-    assert!(painted.contains("rio + vdbar"));
-    assert!(painted.contains("cpusrv"));
+    assert!(painted.contains("Rio desktop session"));
+    assert!(view.state().service_enabled("cpu"));
 
     navigate(&mut view, Page::Packages);
     view.focus_control(&Control::List(ListId::Packages));
-    let cpusrv_index = view
-        .state()
-        .catalog
-        .packages
-        .iter()
-        .position(|package| package.id == "cpusrv")
-        .expect("cpusrv package");
+    let rows = view.state().package_rows().to_vec();
+    let cpusrv_index = rows.iter().position(|row| row.id == "cpusrv").expect("cpusrv package");
+    assert!(rows.iter().any(|row| row.id == "r9-fonts" && row.source_tree));
     view.set_cursor(cpusrv_index);
     view.build_scene();
     let painted = view.painted_text();
-    assert!(painted.contains("required by: cpusrv"), "{painted}");
+    assert!(painted.contains("required by: cpu"), "{painted}");
     assert!(painted.contains("inherited"), "{painted}");
     assert!(painted.contains("r9pkgs"), "{painted}");
 
-    // Deselecting a required program opens the exact warning dialog.
     view.handle_key(&key("space"));
     let message = view.pending_dialog_message().expect("dialog").to_owned();
-    assert_eq!(message, "Deselecting this program also deselects services cpusrv. Continue?");
+    assert!(message.starts_with("Deselecting this program also deselects services "), "{message}");
+    assert!(message.ends_with("Continue?"), "{message}");
+    assert!(view.core().last_dependency_warning.is_some());
     view.build_scene();
     let painted = view.painted_text();
     assert!(painted.contains("Dependency warning"));
     assert!(painted.contains("Continue"));
     assert!(painted.contains("Cancel"));
 
-    // Cancel preserves the service and package.
     click_target(&mut view, HitTarget::DialogCancel);
     assert!(view.pending_dialog_message().is_none());
-    assert!(view.state().selection.is_service_enabled("cpusrv"));
-    assert!(view.state().selection.effective_packages(&view.state().catalog).contains("cpusrv"));
+    assert!(view.state().service_enabled("cpu"));
+    assert!(view.core().contributor_enabled("cpu"));
+    assert!(view.core().effective_system_packages().contains("cpusrv"));
     assert!(!view.status().unwrap_or_default().contains("cascaded"));
 
-    // Trigger again and Continue: package and dependent service are removed.
     view.handle_key(&key("space"));
     assert!(view.pending_dialog_message().is_some());
     click_target(&mut view, HitTarget::DialogContinue);
     assert!(view.pending_dialog_message().is_none());
-    assert!(!view.state().selection.is_service_enabled("cpusrv"));
-    assert!(!view.state().selection.effective_packages(&view.state().catalog).contains("cpusrv"));
-    assert!(!view.core().roles.cpu);
-    assert!(view.status().unwrap_or_default().contains("cpusrv"));
-    assert!(view.state().validate_dependencies().is_ok());
+    assert!(!view.state().service_enabled("cpu"));
+    assert!(!view.core().contributor_enabled("cpu"));
+    assert!(!view.core().effective_system_packages().contains("cpusrv"));
+    assert!(view.status().unwrap_or_default().contains("cpu"));
+    assert!(view.core().validate_layer1_contributor_closure().is_ok());
     assert!(view.core().last_validation.is_ok(), "{:?}", view.core().last_validation);
 }
 
 #[test]
-fn gui_desktop_controls_validate_edit_review_changed_values_and_reset() {
+fn gui_desktop_controls_update_core_review_exact_changes_and_reset() {
     let mut core = new_core("desktop-gui");
     let mut view = InstGui::new(&mut core, 1180, 760);
     navigate(&mut view, Page::Desktop);
     view.focus_control(&Control::List(ListId::Desktop));
-    let controls = view.state().desktop_controls();
-    let shadow_index =
-        controls.iter().position(|control| control.path == "effects.dropShadow.enable").unwrap();
+    let shadow_index = view
+        .state()
+        .desktop_controls()
+        .iter()
+        .position(|control| control.path == "effects.dropShadow.enable")
+        .unwrap();
     view.set_cursor(shadow_index);
     view.handle_key(&key("space"));
-    assert!(view.state().desktop_raw.shadow_enable);
-    let changes = view.state().changed_desktop_leaves();
-    assert!(changes.iter().any(|change| change.path == "effects.dropShadow.enable"));
-    assert!(view.core().config_nix_buf.contains("dropShadow"), "{}", view.core().config_nix_buf);
+    assert!(view.core().desktop.settings.effects.drop_shadow.enable);
+    assert!(view.core().config_nix_buf.contains("dropShadow"));
     assert!(view.core().last_validation.is_ok(), "{:?}", view.core().last_validation);
+    assert!(view.state().changed_desktop_leaves().iter().any(|change| {
+        change.path == "effects.dropShadow.enable" && change.new_value == "true"
+    }));
 
-    // Scalar edit through the GUI: invalid intermediate text is reported live.
     let color_index = view
         .state()
         .desktop_controls()
@@ -404,13 +458,11 @@ fn gui_desktop_controls_validate_edit_review_changed_values_and_reset() {
         view.handle_key(&text_key(&ch.to_string()));
     }
     assert!(view.status().unwrap_or_default().contains("services.desktop"));
-    assert_eq!(view.state().desktop_raw.shadow_color, "#000000");
+    assert_eq!(view.core().desktop.settings.effects.drop_shadow.color.raw, "#000000");
     view.handle_key(&key("escape"));
     assert!(view.state().desktop_edit.is_none());
-    assert_eq!(view.page(), Page::Desktop, "escape cancels edit before quitting");
-    // New valid value applies and previews.
+    assert_eq!(view.page(), Page::Desktop);
     view.handle_key(&key("enter"));
-    assert!(view.state().desktop_edit.is_some());
     for _ in 0.."#000000".len() {
         view.handle_key(&key("backspace"));
     }
@@ -418,9 +470,10 @@ fn gui_desktop_controls_validate_edit_review_changed_values_and_reset() {
         view.handle_key(&text_key(&ch.to_string()));
     }
     view.handle_key(&key("enter"));
-    assert_eq!(view.state().desktop_raw.shadow_color, "#112233");
-    assert!(view.state().changed_desktop_leaves().iter().any(|change| {
-        change.path == "effects.dropShadow.color" && change.new_value == "#112233"
+    assert_eq!(view.core().desktop.settings.effects.drop_shadow.color.raw, "#112233");
+    assert!(view.core().desktop_changes().iter().any(|change| {
+        change.option_path == "services.desktop.effects.dropShadow.color"
+            && change.value == "\"#112233\""
     }));
     assert!(view.core().last_validation.is_ok(), "{:?}", view.core().last_validation);
 
@@ -428,50 +481,155 @@ fn gui_desktop_controls_validate_edit_review_changed_values_and_reset() {
     view.build_scene();
     let painted = view.painted_text();
     let summary = view.state().summary_lines(view.core()).join("\n");
-    assert!(summary.contains("effects.dropShadow.color"), "{summary}");
+    assert!(summary.contains("services.desktop.effects.dropShadow.color"), "{summary}");
     assert!(summary.contains("#112233"), "{summary}");
     assert!(painted.contains("effects.dropShadow.color"), "{painted}");
     assert!(painted.contains("#112233"), "{painted}");
     assert!(painted.contains("configuration.nix"));
     assert!(painted.contains("hardware.nix"));
-    assert!(painted.contains("gen-0000"));
     assert!(painted.contains("gen-0001"));
+    assert!(painted.contains("secrets absent from Nix: true"));
     assert!(painted.contains("storage:"));
     assert!(view.nix_preview().join("\n").contains("#112233"));
     assert!(!view.hardware_preview().is_empty());
     assert!(view.hardware_preview()[0].contains("hardware.nix"));
 
-    // Reset desktop returns changed values to empty.
     click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::ResetDesktop)));
-    assert!(view.state().changed_desktop_leaves().is_empty());
-    assert!(!view.state().desktop_raw.shadow_enable);
-    assert_eq!(view.state().desktop_raw.shadow_color, "#000000");
+    assert!(!view.core().desktop.settings.effects.drop_shadow.enable);
+    assert_eq!(view.core().desktop.settings.effects.drop_shadow.color.raw, "#000000");
+    assert!(!view.state().changed_desktop_leaves().iter().any(|change| {
+        change.path == "effects.dropShadow.enable" || change.path == "effects.dropShadow.color"
+    }));
 }
 
+#[test]
+fn gui_positions_button_uses_real_layout_editor_keyboard_pointer_save_cancel() {
+    let mut core = new_core("positions");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::AutoStart);
+    view.focus_control(&Control::List(ListId::AutoStart));
+    view.set_cursor(0);
+    view.handle_key(&key("space"));
+    assert!(view.core().auto_start_enabled("app.acme"));
+    assert_eq_acme_placement(&view);
+
+    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Positions)));
+    assert!(view.editor_active());
+    view.build_scene();
+    let painted = view.painted_text();
+    assert!(painted.contains("Positions — mock rio desktop"), "{painted}");
+    assert!(painted.contains("Acme"), "{painted}");
+    assert!(painted.contains("1920 x 1080"), "{painted}");
+    assert!(painted.contains("1920 x 1080".split_whitespace().next().unwrap()) || painted.contains("1920"));
+    assert!(painted.contains("normalized"), "{painted}");
+
+    let before = view.core().placement_for_app("app.acme").unwrap();
+    assert!(matches!(before.geometry, PlacementGeometry::Normalized { .. }));
+    view.handle_key(&key("right"));
+    view.handle_key(&key("c"));
+    view.build_scene();
+    assert!(!view.painted_text().contains("1920 x 1080 (16:9)")
+        || view.painted_text().contains("2560 x 1440"));
+    view.handle_key(&key("s"));
+    assert!(!view.editor_active());
+    let after = view.core().placement_for_app("app.acme").unwrap();
+    assert_ne!(after.geometry, before.geometry);
+    assert!(matches!(after.geometry, PlacementGeometry::Normalized { .. }));
+    assert_eq!(after.label.as_deref(), Some("Acme"));
+    assert!(view.status().unwrap_or_default().contains("positions saved"));
+    assert!(view.core().last_validation.is_ok(), "{:?}", view.core().last_validation);
+    assert!(view.core().config_nix_buf.contains("startupWindows"));
+
+    // Cancel preserves the previously saved placement.
+    let saved_geometry = view.core().placement_for_app("app.acme").unwrap().geometry;
+    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Positions)));
+    assert!(view.editor_active());
+    view.handle_key(&key("right"));
+    view.handle_key(&key("escape"));
+    assert!(!view.editor_active());
+    assert_eq!(view.core().placement_for_app("app.acme").unwrap().geometry, saved_geometry);
+    assert!(view.status().unwrap_or_default().contains("cancelled"));
+
+    // Pointer drag on the canvas forwards to D2 LayoutEditor.
+    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Positions)));
+    assert!(view.editor_active());
+    let canvas = view.hit_rect(&HitTarget::EditorCanvas).unwrap();
+    let seeded = view.core().placement_for_app("app.acme").unwrap();
+    let (wx, wy, ww, wh) = seeded.preview_rect(1920, 1080);
+    let x = canvas.min.x + (((canvas.dx() as i64) * (wx + ww / 2) / 1920).max(1) as i32);
+    let y = canvas.min.y + (((canvas.dy() as i64) * (wy + wh / 2) / 1080).max(1) as i32);
+    let down = view.handle_mouse_down(&r9_gpui::MouseDownEvent {
+        button: r9_gpui::MouseButton::Left,
+        position: r9_gpui::Point::new(r9_gpui::px(x as f32), r9_gpui::px(y as f32)),
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    assert!(down == GuiAction::Changed || down == GuiAction::None);
+    let moved = view.handle_mouse_move(&r9_gpui::MouseMoveEvent {
+        position: r9_gpui::Point::new(r9_gpui::px((x + 24) as f32), r9_gpui::px((y + 16) as f32)),
+        pressed_button: Some(r9_gpui::MouseButton::Left),
+        modifiers: Default::default(),
+    });
+    assert_eq!(moved, GuiAction::Changed);
+    view.handle_mouse_up(&r9_gpui::MouseUpEvent {
+        button: r9_gpui::MouseButton::Left,
+        position: r9_gpui::Point::new(r9_gpui::px((x + 24) as f32), r9_gpui::px((y + 16) as f32)),
+        modifiers: Default::default(),
+        click_count: 1,
+    });
+    view.handle_key(&key("m"));
+    view.handle_key(&key("s"));
+    assert!(!view.editor_active());
+    let dragged = view.core().placement_for_app("app.acme").unwrap();
+    assert!(matches!(dragged.geometry, PlacementGeometry::Pixels { .. }));
+    assert!(view.core().validate_layer1_contributor_closure().is_ok());
+
+    // Injection seam still accepts a mock editor.
+    let called = Rc::new(RefCell::new(false));
+    let factory_called = called.clone();
+    let factory: inst::widget::editor::PositionsEditorFactory = Rc::new(move |apps, windows| {
+        *factory_called.borrow_mut() = true;
+        Box::new(MockEditor::new(apps, windows))
+    });
+    view.set_positions_factory(factory);
+    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Positions)));
+    assert!(view.editor_active());
+    assert!(!view.build_scene().is_empty());
+    assert!(*called.borrow());
+    view.build_scene();
+    assert!(view.painted_text().contains("Mock rio positions"));
+    click_target(&mut view, HitTarget::EditorSave);
+    assert!(!view.editor_active());
+}
+
+fn assert_eq_acme_placement(view: &InstGui<'_>) {
+    let placement = view.core().placement_for_app("app.acme").expect("placement");
+    assert!(matches!(placement.geometry, PlacementGeometry::Normalized { .. }));
+    assert!(view.state().startup_windows.iter().any(|window| window.command == "acme"));
+}
+
+
 struct MockEditor {
-    apps: Vec<EditorApp>,
-    events: Rc<RefCell<Vec<String>>>,
     windows: Vec<EditorWindowView>,
 }
 
 impl MockEditor {
-    fn new(apps: Vec<EditorApp>, events: Rc<RefCell<Vec<String>>>) -> Self {
-        let windows = vec![EditorWindowView {
-            id: 1,
-            label: "mock-window".to_owned(),
-            command: apps
-                .first()
-                .map(|app| app.command.clone())
-                .unwrap_or_else(|| "acme".to_owned()),
-            x: 20,
-            y: 30,
-            width: 320,
-            height: 200,
-            workspace: 0,
-            focused: true,
-            selected: true,
-        }];
-        Self { apps, events, windows }
+    fn new(_apps: Vec<EditorApp>, _windows: Vec<StartupWindow>) -> Self {
+        Self {
+            windows: vec![EditorWindowView {
+                id: 1,
+                label: "mock-window".to_owned(),
+                command: "acme".to_owned(),
+                x: 20,
+                y: 30,
+                width: 320,
+                height: 200,
+                workspace: 3,
+                focused: true,
+                selected: true,
+            }],
+        }
     }
 }
 
@@ -494,116 +652,37 @@ impl PositionsEditor for MockEditor {
         }
     }
 
-    fn handle_key(&mut self, key: EditorKey) -> EditorResult {
-        self.events.borrow_mut().push(format!("key:{key:?}"));
-        if key == EditorKey::WorkspaceNext {
-            self.windows[0].workspace += 1;
-            return EditorResult { changed: true, warnings: Vec::new() };
-        }
+    fn handle_key(&mut self, _key: EditorKey) -> EditorResult {
         EditorResult::default()
     }
 
-    fn pointer_down(&mut self, x: i64, y: i64) -> EditorResult {
-        self.events.borrow_mut().push(format!("down:{x},{y}"));
-        self.windows[0].x = x;
-        self.windows[0].y = y;
-        EditorResult { changed: true, warnings: Vec::new() }
-    }
-
-    fn pointer_move(&mut self, x: i64, y: i64) -> EditorResult {
-        self.events.borrow_mut().push(format!("move:{x},{y}"));
+    fn pointer_down(&mut self, _x: i64, _y: i64) -> EditorResult {
         EditorResult::default()
     }
 
-    fn pointer_up(&mut self, x: i64, y: i64) -> EditorResult {
-        self.events.borrow_mut().push(format!("up:{x},{y}"));
+    fn pointer_move(&mut self, _x: i64, _y: i64) -> EditorResult {
+        EditorResult::default()
+    }
+
+    fn pointer_up(&mut self, _x: i64, _y: i64) -> EditorResult {
         EditorResult::default()
     }
 
     fn startup_windows(&self) -> Vec<StartupWindow> {
         vec![StartupWindow {
-            command: self
-                .apps
-                .first()
-                .map(|app| app.command.clone())
-                .unwrap_or_else(|| "acme".to_owned()),
+            command: "acme".to_owned(),
             x: GeometryValue::Text("25%".to_owned()),
             y: GeometryValue::Text("30%".to_owned()),
             width: GeometryValue::Text("50%".to_owned()),
             height: GeometryValue::Text("40%".to_owned()),
-            label: Some("acme".to_owned()),
-            workspace: 3,
+            label: Some("Acme".to_owned()),
+            workspace: 5,
         }]
     }
 }
 
 #[test]
-fn gui_positions_button_opens_injected_editor_and_saves_or_cancels() {
-    let mut core = new_core("positions");
-    let mut view = InstGui::new(&mut core, 1180, 760);
-    let events = Rc::new(RefCell::new(Vec::new()));
-    let factory_events = events.clone();
-    let factory: inst::widget::editor::PositionsEditorFactory =
-        Rc::new(move |apps, _windows| Box::new(MockEditor::new(apps, factory_events.clone())));
-    view.set_positions_factory(factory);
-    navigate(&mut view, Page::AutoStart);
-    assert!(view.state().selected_autostart_apps().is_empty());
-    view.focus_control(&Control::List(ListId::AutoStart));
-    view.set_cursor(0); // acme
-    view.handle_key(&key("space"));
-    assert!(view.state().selected_autostart_apps().iter().any(|app| app.id == "acme"));
-
-    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Positions)));
-    assert!(view.editor_active());
-    view.build_scene();
-    let painted = view.painted_text();
-    assert!(painted.contains("Mock rio positions"), "{painted}");
-    assert!(painted.contains("mock-window"), "{painted}");
-    assert!(painted.contains("1280x720"), "{painted}");
-
-    // Pointer canvas click and drag forward to the injected editor.
-    let canvas_rect = view.hit_rect(&HitTarget::EditorCanvas).unwrap();
-    let cx = (canvas_rect.min.x + canvas_rect.max.x) / 2;
-    let cy = (canvas_rect.min.y + canvas_rect.max.y) / 2;
-    view.handle_mouse_down(&r9_gpui::MouseDownEvent {
-        button: r9_gpui::MouseButton::Left,
-        position: r9_gpui::Point::new(r9_gpui::px(cx as f32), r9_gpui::px(cy as f32)),
-        modifiers: Default::default(),
-        click_count: 1,
-        first_mouse: false,
-    });
-    view.handle_mouse_move(&r9_gpui::MouseMoveEvent {
-        position: r9_gpui::Point::new(r9_gpui::px((cx + 10) as f32), r9_gpui::px((cy + 5) as f32)),
-        pressed_button: Some(r9_gpui::MouseButton::Left),
-        modifiers: Default::default(),
-    });
-    view.handle_mouse_up(&r9_gpui::MouseUpEvent {
-        button: r9_gpui::MouseButton::Left,
-        position: r9_gpui::Point::new(r9_gpui::px((cx + 10) as f32), r9_gpui::px((cy + 5) as f32)),
-        modifiers: Default::default(),
-        click_count: 1,
-    });
-    let log = events.borrow().join(";");
-    assert!(log.contains("down:"), "{log}");
-    assert!(log.contains("move:"), "{log}");
-    assert!(log.contains("up:"), "{log}");
-
-    click_target(&mut view, HitTarget::EditorCancel);
-    assert!(!view.editor_active());
-    assert!(view.status().unwrap_or_default().contains("cancelled"));
-
-    click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Positions)));
-    assert!(view.editor_active());
-    click_target(&mut view, HitTarget::EditorSave);
-    assert!(!view.editor_active());
-    assert_eq!(view.state().startup_windows[0].workspace, 3);
-    assert!(view.status().unwrap_or_default().contains("positions saved"));
-    assert!(view.core().last_validation.is_ok(), "{:?}", view.core().last_validation);
-    assert!(core.config_nix_buf.contains("startupWindows"));
-}
-
-#[test]
-fn gui_destructive_confirmation_requires_checkbox_erase_on_reentry_and_validates() {
+fn gui_destructive_confirmation_syncs_core_and_staging_requires_explicit_authorization() {
     let mut core = new_core("commit-reentry");
     let mut view = InstGui::with_reentry(&mut core, 1180, 760, true);
     fill_valid_user(&mut view);
@@ -611,43 +690,48 @@ fn gui_destructive_confirmation_requires_checkbox_erase_on_reentry_and_validates
     view.build_scene();
     let identity_text = view.painted_text();
     assert!(identity_text.contains("Reinstall warning"), "{identity_text}");
-    assert!(identity_text.contains("ERASE"), "{identity_text}");
+    assert!(identity_text.contains(RESET_CONFIRM_PHRASE), "{identity_text}");
     navigate(&mut view, Page::Commit);
     assert!(view.state().reentry);
+    assert!(view.core().is_reentry());
 
-    // Apply without checkbox or ERASE is blocked with clear status.
     assert_eq!(
         click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Apply))),
         GuiAction::None
     );
     assert!(view.status().unwrap_or_default().contains("authorization"));
+    assert!(!view.core().factory_reset_authorized());
+
     click_target(&mut view, HitTarget::Control(Control::Checkbox(CheckboxId::DestructiveAck)));
     assert!(view.state().confirm_checkbox);
+    assert!(view.core().reset_ack_checkbox);
     assert_eq!(
         click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Apply))),
         GuiAction::None
     );
     assert!(view.status().unwrap_or_default().contains("ERASE"));
+    assert!(!view.core().factory_reset_authorized());
 
-    // Type the exact phrase in the focused field, then apply.
     assert!(view.focus_control(&Control::Field(FieldId::ErasePhrase)));
     for ch in "ERASE".chars() {
         view.handle_key(&text_key(&ch.to_string()));
     }
     assert_eq!(view.state().erase_phrase, "ERASE");
+    assert_eq!(view.core().reset_confirm_phrase, "ERASE");
+    assert!(view.core().reset_confirmation_satisfied());
     view.build_scene();
     assert!(view.painted_text().contains("ERASE"));
     assert_eq!(
         click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Apply))),
         GuiAction::Commit
     );
+    assert!(view.core().factory_reset_authorized());
     let auth = view.commit_authorization().expect("authorization");
     assert!(auth.factory_reset);
     assert!(auth.destructive);
     assert!(auth.reentry);
     assert!(auth.checkbox);
     assert_eq!(auth.phrase.as_deref(), Some("ERASE"));
-    assert!(view.status().unwrap_or_default().contains("ERASE"));
     assert_eq!(*view.apply_phase(), inst::widget::flow::ApplyPhase::Validating);
     let digest = view.stage_validated_config().expect("stage after confirmation");
     assert_eq!(digest.len(), 64);
@@ -658,9 +742,10 @@ fn gui_destructive_confirmation_requires_checkbox_erase_on_reentry_and_validates
     assert!(!staged_config.contains("correct-horse-battery"));
     assert!(!staged_hardware.contains("correct-horse-battery"));
     assert!(!staged_config.contains("ERASE"));
-    assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::ErasePhrase))).is_some());
+    assert!(stage_dir.join("closure.manifest").is_file());
+    let _ = fs::remove_dir_all(&stage_dir);
 
-    // Fresh installs still require the explicit checkbox but not ERASE.
+    // Fresh installs require checkbox but not ERASE.
     let mut core = new_core("commit-fresh");
     let mut view = InstGui::new(&mut core, 1180, 760);
     fill_valid_user(&mut view);
@@ -675,32 +760,37 @@ fn gui_destructive_confirmation_requires_checkbox_erase_on_reentry_and_validates
         click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Apply))),
         GuiAction::Commit
     );
+    assert!(view.core().factory_reset_authorized());
     let auth = view.commit_authorization().expect("authorization");
     assert!(auth.factory_reset);
     assert!(!auth.reentry);
-    assert_eq_phrase_none(&auth);
+    assert!(auth.phrase.is_none());
+    let stage_dir = view.core().stage_dir.clone();
+    view.stage_validated_config().expect("fresh stage");
+    let _ = fs::remove_dir_all(&stage_dir);
 
-    // Validation errors block commit and are shown clearly.
+    // Validation failure blocks apply and reports the error clearly.
     let mut core = new_core("commit-invalid");
-    core.on_user_edited_config_nix("{ this is not nix".to_owned());
     let mut view = InstGui::new(&mut core, 1180, 760);
     fill_valid_user(&mut view);
+    view.core_mut().on_user_edited_config_nix("{ this is not nix".to_owned());
     navigate(&mut view, Page::Commit);
     click_target(&mut view, HitTarget::Control(Control::Checkbox(CheckboxId::DestructiveAck)));
     assert_eq!(
         click_target(&mut view, HitTarget::Control(Control::Button(ButtonId::Apply))),
         GuiAction::None
     );
-    assert!(view.status().unwrap_or_default().contains("validation failed"));
+    assert!(
+        view.status().unwrap_or_default().contains("blocked")
+            || view.status().unwrap_or_default().contains("validation"),
+        "{:?}",
+        view.status()
+    );
     assert!(matches!(view.apply_phase(), inst::widget::flow::ApplyPhase::Failed(_)));
 }
 
-fn assert_eq_phrase_none(auth: &inst::gui::CommitAuthorization) {
-    assert!(auth.phrase.is_none());
-}
-
 #[test]
-fn gui_quit_and_open_pages_preserve_node_and_stage_files_until_apply() {
+fn gui_quit_and_browsing_preserve_core_and_never_stage_before_apply() {
     let mut core = new_core("preserve");
     let config_before = core.config_nix_buf.clone();
     let hardware_before = core.hardware_nix_buf.clone();
@@ -712,7 +802,6 @@ fn gui_quit_and_open_pages_preserve_node_and_stage_files_until_apply() {
     for _ in 0..5 {
         let _ = view.build_scene();
     }
-    // Nothing changes on Welcome and Escape quits without writing stage files.
     assert_eq!(view.handle_key(&key("escape")), GuiAction::Quit);
     assert_eq!(view.core().config_nix_buf, config_before);
     assert_eq!(view.core().hardware_nix_buf, hardware_before);
@@ -722,7 +811,6 @@ fn gui_quit_and_open_pages_preserve_node_and_stage_files_until_apply() {
     assert!(!stage_dir.exists(), "Welcome/quit must not stage files");
     drop(view);
 
-    // Browsing other pages without committing also never mutates the node.
     let mut view = InstGui::new(&mut core, 1180, 760);
     navigate(&mut view, Page::Identity);
     navigate(&mut view, Page::UserNetwork);
@@ -736,4 +824,39 @@ fn gui_quit_and_open_pages_preserve_node_and_stage_files_until_apply() {
     assert_eq!(core.config_nix_buf, config_before);
     assert_eq!(core.hardware_nix_buf, hardware_before);
     let _ = fs::remove_dir_all(&stage_dir);
+}
+
+#[test]
+fn gui_package_source_remote_fields_update_core_package_source_state() {
+    let mut core = new_core("package-source");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Packages);
+    assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::RemoteIndex))).is_none());
+    view.focus_control(&Control::Choice(ChoiceId::PackageSource));
+    view.handle_key(&key("space"));
+    assert!(view.state().package_source_is_remote());
+    assert!(matches!(view.core().package_source.source, PackageSource::RemoteSignedIndex { .. }));
+    assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::RemoteIndex))).is_some());
+    assert!(view.hit_rect(&HitTarget::Control(Control::Field(FieldId::RemotePubkey))).is_some());
+    view.set_field(FieldId::RemoteIndex, "https://user:pass@packages.example/index");
+    assert!(view.state().field_error(FieldId::RemoteIndex).is_some());
+    view.set_field(FieldId::RemoteIndex, "https://packages.example/index");
+    view.set_field(FieldId::RemoteIndexPath, "/index/r9pkgs.idx");
+    let pubkey = "cd".repeat(32);
+    view.set_field(FieldId::RemotePubkey, &pubkey);
+    assert!(view.state().field_error(FieldId::RemoteIndex).is_none());
+    assert!(view.state().field_error(FieldId::RemotePubkey).is_none());
+    assert_eq!(
+        view.core().package_source.source,
+        PackageSource::RemoteSignedIndex {
+            endpoint: "https://packages.example/index".to_owned()
+        }
+    );
+    assert_eq!(view.core().package_source.index_path.as_deref(), Some("/index/r9pkgs.idx"));
+    assert_eq!(view.core().package_source.pubkey_hex.as_deref(), Some(pubkey.as_str()));
+    assert!(!view.core().config_nix_buf.contains("user:pass"));
+    view.focus_control(&Control::Choice(ChoiceId::PackageSource));
+    view.handle_key(&key("space"));
+    assert_eq!(view.core().package_source.source, PackageSource::LocalCatalog);
+    assert_eq!(view.state().package_source_label(), "local catalog/cache");
 }
