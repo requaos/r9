@@ -606,14 +606,286 @@ mod tests {
     fn sack_nack_is_typed_while_later_advisory_bits_still_skip() {
         let mut area = Vec::new();
         encode(&Exts { sack_nack: Some(sack_nack()), ..Exts::default() }, &mut area);
-        area.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
-        area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
-        let mask = EXT_SACK_NACK | (1 << 9) | (1 << 10);
+        area.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        area.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = EXT_SACK_NACK | (1 << 10) | (1 << 11);
         let exts = parse(mask, &area).unwrap();
         assert_eq!(exts.sack_nack, Some(sack_nack()));
-        assert_eq!(exts.skipped_advisory_mask, (1 << 9) | (1 << 10));
+        assert_eq!(exts.skipped_advisory_mask, (1 << 10) | (1 << 11));
         assert_eq!(exts.mask(), EXT_SACK_NACK);
         assert_eq!(exts.encoded_len(), RECORD_SACK_NACK);
+    }
+
+    const VALID_LENS: [u32; 8] = [4096, 1, 17, 2048, 4095, 2, 777, 4096];
+
+    fn manifest_digest(i: usize) -> [u8; 32] {
+        std::array::from_fn(|j| (i as u8).wrapping_mul(31).wrapping_add(j as u8))
+    }
+
+    fn manifest_entries(n: usize) -> Vec<PageManifestEntry> {
+        (0..n)
+            .map(|i| PageManifestEntry {
+                valid_len: VALID_LENS[i],
+                page_blake3: manifest_digest(i),
+            })
+            .collect()
+    }
+
+    fn raw_manifest(
+        authority_id: u32,
+        qid_path: u64,
+        qid_vers: u32,
+        first_page_index: u64,
+        entries: &[PageManifestEntry],
+    ) -> Vec<u8> {
+        let mut value = Vec::with_capacity(PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * entries.len());
+        value.push(1);
+        value.push(0);
+        value.extend_from_slice(&authority_id.to_le_bytes());
+        value.extend_from_slice(&qid_path.to_le_bytes());
+        value.extend_from_slice(&qid_vers.to_le_bytes());
+        value.extend_from_slice(&first_page_index.to_le_bytes());
+        value.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        value.extend_from_slice(&0u16.to_le_bytes());
+        value.extend_from_slice(&32u16.to_le_bytes());
+        for entry in entries {
+            value.extend_from_slice(&entry.valid_len.to_le_bytes());
+            value.extend_from_slice(&entry.page_blake3);
+        }
+        value
+    }
+
+    fn raw_record(type_index: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![type_index, 0, (value.len() & 0xff) as u8, (value.len() >> 8) as u8];
+        out.extend_from_slice(value);
+        out.resize((TLV_HEADER_LEN + value.len()).next_multiple_of(8), 0);
+        out
+    }
+
+    fn manifest_fixture(n: usize) -> (PageManifest, Vec<u8>) {
+        let entries = manifest_entries(n);
+        let authority_id = 0x1122_3344;
+        let qid_path = 0x0102_0304_0506_0708;
+        let qid_vers = 0x5566_7788;
+        let first_page_index = 0x1020_3040_5060_7080;
+        let manifest =
+            PageManifest::new(authority_id, qid_path, qid_vers, first_page_index, &entries).unwrap();
+        let value = raw_manifest(authority_id, qid_path, qid_vers, first_page_index, &entries);
+        (manifest, raw_record(EXT_PAGE_MANIFEST.trailing_zeros() as u8, &value))
+    }
+
+    #[test]
+    fn page_manifest_round_trips_for_one_and_eight_entries() {
+        for n in [1usize, 8] {
+            let (manifest, record) = manifest_fixture(n);
+            assert_eq!(manifest.page_count, n as u16);
+            assert_eq!(manifest.authority_id, 0x1122_3344);
+            assert_eq!(manifest.qid_path, 0x0102_0304_0506_0708);
+            assert_eq!(manifest.qid_vers, 0x5566_7788);
+            assert_eq!(manifest.first_page_index, 0x1020_3040_5060_7080);
+            for (i, entry) in manifest.entries[..n].iter().enumerate() {
+                assert_eq!(entry.valid_len, VALID_LENS[i]);
+                assert_eq!(entry.page_blake3, manifest_digest(i));
+            }
+            assert_eq!(manifest.to_bytes().unwrap(), raw_manifest(0x1122_3344, 0x0102_0304_0506_0708, 0x5566_7788, 0x1020_3040_5060_7080, &manifest_entries(n)));
+
+            let value_len = PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * n;
+            let expected_len = (TLV_HEADER_LEN + value_len).next_multiple_of(8);
+            assert_eq!(record.len(), expected_len);
+            let exts = Exts { page_manifest: Some(manifest), ..Exts::default() };
+            assert_eq!(exts.mask(), EXT_PAGE_MANIFEST);
+            assert_eq!(exts.encoded_len(), expected_len);
+            let mut area = Vec::new();
+            encode(&exts, &mut area);
+            assert_eq!(area, record);
+            let back = parse(EXT_PAGE_MANIFEST, &area).unwrap();
+            assert_eq!(back, exts);
+            assert_eq!(back.page_manifest.unwrap(), manifest);
+        }
+        assert_eq!(manifest_fixture(1).1.len(), 72);
+        assert_eq!(manifest_fixture(8).1.len(), 328);
+        assert_eq!(RECORD_PAGE_MANIFEST_MAX, 328);
+
+        let deadline_record = {
+            let mut area = Vec::new();
+            encode(&Exts { deadline: Some(5_000_000), ..Exts::default() }, &mut area);
+            area
+        };
+        let (manifest, manifest_record) = manifest_fixture(8);
+        let mut area = Vec::new();
+        encode(
+            &Exts {
+                deadline: Some(5_000_000),
+                page_manifest: Some(manifest),
+                ..Exts::default()
+            },
+            &mut area,
+        );
+        assert_eq!(&area[..deadline_record.len()], &deadline_record[..]);
+        assert_eq!(&area[deadline_record.len()..], &manifest_record[..]);
+        assert_eq!(area.len(), record_len(LEN_DEADLINE) + RECORD_PAGE_MANIFEST_MAX);
+    }
+
+    #[test]
+    fn page_manifest_rejects_bad_header_length_and_entry_lengths() {
+        let entries = manifest_entries(1);
+        let value = raw_manifest(0x1122_3344, 7, 9, 11, &entries);
+        for len in [0u16, 31, 32, 67, 69, 68 + 36 * 2] {
+            let mut bad = raw_manifest(0x1122_3344, 7, 9, 11, &entries);
+            if len == 0 || len == 31 || len == 32 || len == 67 || len == 69 {
+                bad.truncate(len as usize);
+            } else {
+                let mut more = entries.clone();
+                more.push(entries[0]);
+                bad = raw_manifest(0x1122_3344, 7, 9, 11, &more);
+                bad[26..28].copy_from_slice(&1u16.to_le_bytes());
+            }
+            assert_eq!(
+                parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad)),
+                Err("tlv: wrong value length"),
+                "value len {len}"
+            );
+        }
+
+        let mut nine = manifest_entries(8);
+        nine.push(entries[0]);
+        let bad_nine = raw_manifest(0x1122_3344, 7, 9, 11, &nine);
+        assert_eq!(bad_nine.len(), PAGE_MANIFEST_HEADER_LEN + PAGE_MANIFEST_ENTRY_LEN * 9);
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad_nine)),
+            Err("tlv: wrong value length")
+        );
+
+        let cases: [(usize, u8, &str); 8] = [
+            (0, 0, "tlv: bad page manifest version"),
+            (0, 2, "tlv: bad page manifest version"),
+            (1, 1, "tlv: bad page manifest flags"),
+            (26, 2, "tlv: bad page manifest page_count"),
+            (27, 0, "tlv: bad page manifest page_count"),
+            (28, 1, "tlv: bad page manifest reserved"),
+            (30, 31, "tlv: bad page manifest header_len"),
+            (31, 0, "tlv: bad page manifest header_len"),
+        ];
+        for (offset, byte, expected) in cases {
+            let mut bad = value.clone();
+            bad[offset] = byte;
+            assert_eq!(
+                parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad)),
+                Err(expected),
+                "offset {offset} = {byte}"
+            );
+        }
+        let mut bad_count = value.clone();
+        bad_count[26..28].copy_from_slice(&9u16.to_le_bytes());
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad_count)),
+            Err("tlv: bad page manifest page_count")
+        );
+        for valid_len in [0u32, 4097, u32::MAX] {
+            let mut bad = value.clone();
+            bad[32..36].copy_from_slice(&valid_len.to_le_bytes());
+            assert_eq!(
+                parse(EXT_PAGE_MANIFEST, &raw_record(9, &bad)),
+                Err("tlv: bad page manifest valid_len"),
+                "valid_len {valid_len}"
+            );
+        }
+        for good_len in [1u32, 4096] {
+            let mut good = value.clone();
+            good[32..36].copy_from_slice(&good_len.to_le_bytes());
+            assert!(parse(EXT_PAGE_MANIFEST, &raw_record(9, &good)).is_ok());
+        }
+    }
+
+    #[test]
+    fn page_manifest_rejects_truncation_padding_and_order() {
+        let (manifest, record) = manifest_fixture(8);
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &record[..320]),
+            Err("tlv: record value truncated")
+        );
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &record[..record.len() - 1]),
+            Err("tlv: area length is not a multiple of 8")
+        );
+        let mut padding = record.clone();
+        *padding.last_mut().unwrap() = 1;
+        assert_eq!(parse(EXT_PAGE_MANIFEST, &padding), Err("tlv: nonzero padding byte"));
+        let mut reserved = record.clone();
+        reserved[1] = 1;
+        assert_eq!(parse(EXT_PAGE_MANIFEST, &reserved), Err("tlv: nonzero reserved byte"));
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &record[..TLV_HEADER_LEN]),
+            Err("tlv: record value truncated")
+        );
+        assert_eq!(parse(EXT_PAGE_MANIFEST, &[]), Err("tlv: set bit has no record"));
+        assert_eq!(
+            parse(EXT_SACK_NACK, &record),
+            Err("tlv: record type not in mask")
+        );
+
+        let mut duplicate = record.clone();
+        duplicate.extend_from_slice(&record);
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST, &duplicate),
+            Err("tlv: duplicate record type")
+        );
+
+        let mut out_of_order = record.clone();
+        out_of_order.extend_from_slice(&{
+            let mut area = Vec::new();
+            encode(&Exts { deadline: Some(5_000_000), ..Exts::default() }, &mut area);
+            area
+        });
+        assert_eq!(
+            parse(EXT_PAGE_MANIFEST | EXT_DEADLINE, &out_of_order),
+            Err("tlv: record type out of order")
+        );
+
+        let mut with_unknown = record.clone();
+        with_unknown.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+        with_unknown.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+        let mask = EXT_PAGE_MANIFEST | (1 << 10) | (1 << 11);
+        let exts = parse(mask, &with_unknown).unwrap();
+        assert_eq!(exts.page_manifest, Some(manifest));
+        assert_eq!(exts.skipped_advisory_mask, (1 << 10) | (1 << 11));
+        assert_eq!(exts.mask(), EXT_PAGE_MANIFEST);
+        assert_eq!(exts.encoded_len(), 328);
+    }
+
+    #[test]
+    fn page_manifest_encode_validates_and_worst_case_is_328_bytes() {
+        assert_eq!(PAGE_MANIFEST_MAX_VALUE_LEN, 320);
+        assert_eq!(RECORD_PAGE_MANIFEST_MAX, 328);
+        assert_eq!(record_len(PAGE_MANIFEST_MAX_VALUE_LEN), 328);
+        assert!(EXT_HEADER_RESERVE >= EXT_HEADER_LEN + RECORD_PAGE_MANIFEST_MAX);
+
+        let entries = manifest_entries(1);
+        assert!(PageManifest::new(1, 2, 3, 4, &[]).is_err());
+        let mut nine = manifest_entries(8);
+        nine.push(entries[0]);
+        assert!(PageManifest::new(1, 2, 3, 4, &nine).is_err());
+        let mut invalid_entry = entries.clone();
+        invalid_entry[0].valid_len = 0;
+        assert!(PageManifest::new(1, 2, 3, 4, &invalid_entry).is_err());
+        invalid_entry[0].valid_len = 4097;
+        assert!(PageManifest::new(1, 2, 3, 4, &invalid_entry).is_err());
+
+        let mut manifest = PageManifest::new(1, 2, 3, 4, &entries).unwrap();
+        manifest.page_count = 0;
+        assert!(manifest.to_bytes().is_err());
+        manifest.page_count = 9;
+        assert!(manifest.to_bytes().is_err());
+        manifest.page_count = 1;
+        manifest.entries[0].valid_len = 0;
+        assert!(manifest.to_bytes().is_err());
+        manifest.entries[0].valid_len = 4097;
+        assert!(manifest.to_bytes().is_err());
+
+        let (full, record) = manifest_fixture(8);
+        assert_eq!(record.len(), 328);
+        let exts = Exts { page_manifest: Some(full), ..Exts::default() };
+        assert_eq!(exts.encoded_len(), 328);
     }
 }
 
