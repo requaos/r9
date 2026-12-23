@@ -12,6 +12,7 @@ use crypto::cert::{
 };
 use crypto::mac::{Blake3, blake3_keyed};
 use crypto::noise_ik::node_id_from_pubkey;
+use zeroize::Zeroizing;
 
 /// The URI scheme prefix.
 pub const R9_QR_URI_PREFIX: &str = "r9enroll://v1/";
@@ -29,7 +30,8 @@ pub const BUNDLE_FLAG_HAS_PSK: u8 = 0x02;
 pub const PSK_WRAP_LABEL: &[u8] = b"r9 enroll psk";
 
 /// A parsed scan.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum QrEnrollmentInvite {
     /// Mode A: the phone claims a certificate from `enroll_endpoint`.
     OnlineTicket {
@@ -55,6 +57,55 @@ pub enum QrEnrollmentInvite {
         /// The domain PSK, when the authority put it in the QR.
         domain_psk: Option<[u8; 32]>,
     },
+}
+
+impl core::fmt::Debug for QrEnrollmentInvite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OnlineTicket {
+                domain,
+                ca_kid,
+                ca_ed25519_pub,
+                edge_node_id,
+                edge_x25519_pub,
+                one_time_token: _,
+                edge_dial,
+                enroll_endpoint,
+                sas_digits,
+            } => f
+                .debug_struct("OnlineTicket")
+                .field("domain", domain)
+                .field("ca_kid", ca_kid)
+                .field("ca_ed25519_pub", ca_ed25519_pub)
+                .field("edge_node_id", edge_node_id)
+                .field("edge_x25519_pub", edge_x25519_pub)
+                .field("one_time_token", &"<redacted>")
+                .field("edge_dial", edge_dial)
+                .field("enroll_endpoint", enroll_endpoint)
+                .field("sas_digits", sas_digits)
+                .finish(),
+            Self::OfflineBundle {
+                domain,
+                ca_kid,
+                ca_ed25519_pub,
+                user_cert,
+                edge_cert,
+                edge_dial,
+                sas_digits,
+                domain_psk,
+            } => f
+                .debug_struct("OfflineBundle")
+                .field("domain", domain)
+                .field("ca_kid", ca_kid)
+                .field("ca_ed25519_pub", ca_ed25519_pub)
+                .field("user_cert", user_cert)
+                .field("edge_cert", edge_cert)
+                .field("edge_dial", edge_dial)
+                .field("sas_digits", sas_digits)
+                .field("domain_psk", &domain_psk.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 impl QrEnrollmentInvite {
@@ -131,7 +182,7 @@ impl From<CertError> for QrError {
 /// Parse `r9enroll://v1/<base64url_nopad(R9QR1)>`.
 pub fn parse_qr_uri(uri: &str) -> Result<QrEnrollmentInvite, QrError> {
     let encoded = uri.trim().strip_prefix(R9_QR_URI_PREFIX).ok_or(QrError::BadUriScheme)?;
-    let raw = decode_base64url_nopad(encoded)?;
+    let raw = Zeroizing::new(decode_base64url_nopad(encoded)?);
     if raw.len() < 6 || raw[0..5] != R9_QR_MAGIC {
         return Err(QrError::BadMagic);
     }
@@ -142,23 +193,23 @@ pub fn parse_qr_uri(uri: &str) -> Result<QrEnrollmentInvite, QrError> {
     let ca_kid = u16::from_le_bytes([raw[6], raw[7]]);
     let mut ca_ed25519_pub = [0u8; 32];
     ca_ed25519_pub.copy_from_slice(&raw[8..40]);
-    let (domain, cursor) = read_lp_str(&raw, 40)?;
-    let sas_digits = compute_six_digit_sas(&raw);
+    let (domain, cursor) = read_lp_str(&raw[..], 40)?;
+    let sas_digits = compute_six_digit_sas(&raw[..]);
 
     match kind {
         QR_KIND_TICKET => {
             let mut cursor = cursor;
             let mut edge_node_id = [0u8; 16];
-            edge_node_id.copy_from_slice(take(&raw, &mut cursor, 16)?);
+            edge_node_id.copy_from_slice(take(&raw[..], &mut cursor, 16)?);
             let mut edge_x25519_pub = [0u8; 32];
-            edge_x25519_pub.copy_from_slice(take(&raw, &mut cursor, 32)?);
+            edge_x25519_pub.copy_from_slice(take(&raw[..], &mut cursor, 32)?);
             if node_id_from_pubkey(&edge_x25519_pub) != edge_node_id {
                 return Err(QrError::EdgeNodeIdMismatch);
             }
             let mut one_time_token = [0u8; 32];
-            one_time_token.copy_from_slice(take(&raw, &mut cursor, 32)?);
-            let (edge_dial, next) = read_lp_str(&raw, cursor)?;
-            let (enroll_endpoint, end) = read_lp_str(&raw, next)?;
+            one_time_token.copy_from_slice(take(&raw[..], &mut cursor, 32)?);
+            let (edge_dial, next) = read_lp_str(&raw[..], cursor)?;
+            let (enroll_endpoint, end) = read_lp_str(&raw[..], next)?;
             if end != raw.len() {
                 return Err(QrError::BadLength);
             }
@@ -177,10 +228,10 @@ pub fn parse_qr_uri(uri: &str) -> Result<QrEnrollmentInvite, QrError> {
         QR_KIND_OFFLINE_BUNDLE => {
             let mut cursor = cursor;
             let mut user_cert = [0u8; MESH_CERT_LEN];
-            user_cert.copy_from_slice(take(&raw, &mut cursor, MESH_CERT_LEN)?);
+            user_cert.copy_from_slice(take(&raw[..], &mut cursor, MESH_CERT_LEN)?);
             let mut edge_cert = [0u8; MESH_CERT_LEN];
-            edge_cert.copy_from_slice(take(&raw, &mut cursor, MESH_CERT_LEN)?);
-            let (edge_dial, end) = read_lp_str(&raw, cursor)?;
+            edge_cert.copy_from_slice(take(&raw[..], &mut cursor, MESH_CERT_LEN)?);
+            let (edge_dial, end) = read_lp_str(&raw[..], cursor)?;
             let domain_psk = match raw.len() - end {
                 0 => None,
                 32 => {
@@ -775,6 +826,44 @@ mod tests {
         assert_eq!(parse_qr_uri(&bad), Err(QrError::UnsupportedKind));
         let short = format!("{R9_QR_URI_PREFIX}{}", b64(&raw[..20]));
         assert_eq!(parse_qr_uri(&short), Err(QrError::Truncated), "no out-of-bounds read");
+    }
+
+    #[test]
+    fn debug_redacts_enrollment_secrets() {
+        let token = [0xA5; 32];
+        let ticket = parse_qr_uri(&ticket_uri(&token, &x25519(0x31))).unwrap();
+        let debug = format!("{ticket:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("165, 165"));
+
+        let edge = mint(&ROOT_SEED, 1, 8, 0, CertFlags::NODE, 0, x25519(0x42), None);
+        let user = mint(
+            &ROOT_SEED,
+            1,
+            7,
+            1001,
+            CertFlags::NODE | CertFlags::USER,
+            0x05,
+            x25519(0x41),
+            None,
+        );
+        let psk = [0x41; 32];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&R9_QR_MAGIC);
+        raw.push(QR_KIND_OFFLINE_BUNDLE);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&root_pub());
+        push_str(&mut raw, DOMAIN);
+        raw.extend_from_slice(&user.to_bytes());
+        raw.extend_from_slice(&edge.to_bytes());
+        push_str(&mut raw, "tcp!10.9.0.1!17010");
+        raw.extend_from_slice(&psk);
+        let uri = format!("{R9_QR_URI_PREFIX}{}", b64(&raw));
+        let invite = parse_qr_uri(&uri).expect("parse");
+        assert!(matches!(invite, QrEnrollmentInvite::OfflineBundle { domain_psk: Some(_), .. }));
+        let debug = format!("{invite:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("65, 65"));
     }
 
     #[test]
