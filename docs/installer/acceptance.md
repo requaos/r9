@@ -86,13 +86,18 @@ carries the full procedure/evidence columns.
   secrets, real glyph sprites, desktop review/reset, nine steps, mouse/keyboard,
   pure mock-rio layout normalized geometry/multi-resolution/schema validation.
 - **Image build evidence** — `nix build --cores 6 --no-link --print-out-paths
-  .#packages.aarch64-darwin.rpi4b-installer-full` succeeded:
+  .#packages.aarch64-darwin.rpi4b-installer-full` and the same command for
+  `rpi4b-installer-tiny` succeeded:
   `/nix/store/cgd69w9cg9mvvphysiq8j3srpms3479a-r9-image-arm64-desktop-base-0`
-  (1 GiB `root.img`; `meta.json`: `installerMode=full`,
-  `installerGeneration=gen-0000`, `bootstrap=true`). Inspecting the staged
-  root confirmed `gen-0000/sw/arm64/bin/{inst,factotum,meshsetup,r9-rebuild,nettools,ipconfig,ip/ipconfig}`,
-  `installer.manifest` `pkg_pubkey=...`, `pkgs.idx` + 44 `pkgs-store` blobs,
-  and no `current`, `install-complete`, or `gen-0001`.
+  (`installerMode=full`) and
+  `/nix/store/768jyjlxqfa06l811xl9hdjmymfvnimm-r9-image-arm64-desktop-base-0`
+  (`installerMode=tiny`), both 1 GiB `root.img`, `installerGeneration=gen-0000`,
+  `bootstrap=true`, same publisher key. Inspecting the staged roots confirmed
+  both carry `gen-0000/sw/arm64/bin/{inst,factotum,meshsetup,r9-rebuild,nettools,ipconfig,ip/ipconfig}`,
+  `installer.manifest` `pkg_pubkey=...`, and no `current`, `install-complete`,
+  or `gen-0001`. Full carries `pkgs.idx` + 44 `pkgs-store` blobs; tiny carries
+  neither (`mode=tiny`, zero store files), so it must fetch the verified
+  remote closure after networking succeeds.
 - **Composed QEMU partial evidence** — `R9_ACCEL=tcg nix run .#boot-r9-installer`
   stage 1 passed in 98 s: the paqfs install medium booted, `r9-install-root`
   ran `inst --non-interactive --yes` against a blank virtio-blk Fossil disk,

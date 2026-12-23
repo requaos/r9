@@ -23,12 +23,16 @@ Companion guides in this directory:
 - [Acceptance checklist and negative matrix](acceptance.md) — host, composed
   and bare-metal checks, including the hardware-pending Pi evidence.
 
-> **Status.** The host implementation and composed Python/host seams for the
+> **Status.** The host implementation and composed host seams for the
 > installer, factory reset, shared catalog, layout editor, enrolled `r9term`
 > login, `meshsetup`, networking and remote package staging are integrated and
-> covered by host tests. Raspberry Pi 4B QEMU/bare-metal evidence remains
-> **hardware-pending**; see [acceptance.md](acceptance.md). The semantics below
-> follow the approved plans and the implementation's exact flags are used.
+> covered by host tests. Both aarch64 `rpi4b-installer-full` and
+> `rpi4b-installer-tiny` image derivations build and their staged `gen-0000`
+> roots were inspected; the `boot-r9-installer` QEMU stage 1 install-medium
+> path passed. Full-image guest acceptance, QEMU stage 2, and Raspberry Pi 4B
+> bare-metal evidence remain **pending**; see [acceptance.md](acceptance.md).
+> The semantics below follow the approved plans and the implementation's exact
+> flags are used.
 
 ## 1. Boot model: `gen-0000` vs configured generations
 
