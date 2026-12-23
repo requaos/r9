@@ -1491,9 +1491,10 @@ direct TCP/loopback paths without a route table are unaffected.
 `RouteTable` of at most four authenticated endpoints (`MAX_ROUTES = 4`) shared
 by the client (`devmnt`/`aead_loop`) and server (`exportfs`) adapters. The
 outer `MeshRouteHeader` is validated only as an untrusted hint (local/peer node
-ids and payload length); an endpoint is admitted or rebound only after the
-enclosed frame passes both inner MAC stages and existing peer/source
-validation. Failed or replayed datagrams never admit or move an endpoint; a
+ids and payload length); configured/control-plane seed endpoints come from the
+route-table API, while a newly observed data-plane endpoint is admitted or
+rebound only after the enclosed frame passes both inner MAC stages and existing
+peer/source validation. Failed or replayed datagrams never admit or move an endpoint; a
 full table may rebind only a `Failed` slot. `MeshRouteHeader.path_epoch_le` is
 derived solely from the session rekey generation (`generation() as u16`);
 route insertion, health transitions, failover, and endpoint movement bump the
@@ -1568,7 +1569,9 @@ Copying ingress (`stage_verified_bulk_with_manifest`) and direct-frame ingress
 use the same sidecar rules. Clean restage resets `retry_count`; a
 retiring-generation mismatch during the rekey drain quarantines the bad slot,
 clears every other still-sealed slot of that generation with frame release,
-and returns `MemoryIntegrityMismatch` without an in-drain network refetch.
+fails the session closed with retiring-generation key scrub, and returns
+`MemoryIntegrityMismatch` without an in-drain network refetch or recovery
+queue entry.
 
 Architecture fault handlers preserve `bulkpage: MemoryIntegrityMismatch` and
 enter `FaultContextGuard`; no network RPC runs in trap context. A mismatch
