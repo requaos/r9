@@ -6,9 +6,54 @@
 //! existing SMP test hooks; all deadline arithmetic here is saturating and
 //! never reads a wall clock.
 
+/// Default ACK-delay timer (spec §3.4).
+pub const ACK_DELAY_MS: u64 = 5;
+/// Minimum configurable ACK-delay timer (spec §3.4).
+pub const ACK_DELAY_MIN_MS: u64 = 1;
+/// Maximum configurable ACK-delay timer (spec §3.4).
+pub const ACK_DELAY_MAX_MS: u64 = 10;
+/// Initial retransmission timeout (spec §3.4).
+pub const INITIAL_RTO_MS: u64 = 100;
+/// Minimum retransmission timeout (spec §3.4).
+pub const MIN_RTO_MS: u64 = 20;
+/// Maximum base retransmission timeout (spec §3.4).
+pub const MAX_BASE_RTO_MS: u64 = 800;
+/// Retransmission backoff ceiling as a multiple of the base RTO (spec §3.4).
+pub const BACKOFF_CEILING_FACTOR: u64 = 8;
+/// Per-sequence NACK cooldown (spec §3.4).
+pub const NACK_COOLDOWN_MS: u64 = 20;
+/// Rekey drain timeout (spec §3.4/§3.7).
+pub const REKEY_DRAIN_TIMEOUT_MS: u64 = 5_000;
+
 /// The current monotonic time in milliseconds.
 pub fn now_ms() -> u64 {
     crate::smp::ticks()
+}
+
+/// Clamp a configured ACK delay to the spec range `1..=10` ms.
+pub const fn clamp_ack_delay_ms(ms: u64) -> u64 {
+    if ms < ACK_DELAY_MIN_MS {
+        ACK_DELAY_MIN_MS
+    } else if ms > ACK_DELAY_MAX_MS {
+        ACK_DELAY_MAX_MS
+    } else {
+        ms
+    }
+}
+
+/// Truncated exponential RTO backoff for `attempt` (0 = base), capped at
+/// [`BACKOFF_CEILING_FACTOR`] times `base_rto_ms`.  All arithmetic saturates.
+pub const fn rto_backoff_ms(base_rto_ms: u64, attempt: u32) -> u64 {
+    let ceiling = base_rto_ms.saturating_mul(BACKOFF_CEILING_FACTOR);
+    if attempt >= 64 {
+        return ceiling;
+    }
+    let delay = base_rto_ms.saturating_mul(1u64 << attempt);
+    if delay > ceiling {
+        ceiling
+    } else {
+        delay
+    }
 }
 
 /// `now + delay_ms`, saturating at `u64::MAX`.

@@ -20,6 +20,8 @@ pub mod bitmapalloc;
 #[forbid(unsafe_code)]
 pub mod callback;
 #[forbid(unsafe_code)]
+pub mod callback_pump;
+#[forbid(unsafe_code)]
 pub mod chan;
 #[forbid(unsafe_code)]
 pub mod clock;

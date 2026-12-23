@@ -67,6 +67,21 @@ impl PendingCallbacks {
         self.entries.is_empty()
     }
 
+    /// The maximum number of simultaneous pending callbacks.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Whether `tag` currently has a pending callback.
+    pub fn contains(&self, tag: u16) -> bool {
+        self.entries.contains_key(&tag)
+    }
+
+    /// Iterate over the pending entries in tag order.
+    pub fn iter(&self) -> impl Iterator<Item = PendingCallback> + '_ {
+        self.entries.values().copied()
+    }
+
     /// Allocate a fresh tag for `kind`.
     pub fn alloc(
         &mut self,
