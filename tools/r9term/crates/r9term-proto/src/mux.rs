@@ -953,11 +953,11 @@ impl SealedAeadMux {
             self.fail();
             return Err(MuxError::UnknownOpcode(typ));
         }
-        if let Err(error) = validate_tag(typ, tag, self.features) {
-            self.fail();
-            return Err(error);
-        }
         if matches!(typ, TACK | RACK) {
+            if let Err(error) = validate_tag(typ, tag, self.features) {
+                self.fail();
+                return Err(error);
+            }
             if !body.is_empty() {
                 self.fail();
                 return Err(MuxError::BadFlags);
