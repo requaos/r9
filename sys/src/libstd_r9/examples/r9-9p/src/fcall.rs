@@ -128,8 +128,10 @@ pub const SERVER_CALLBACK_TAG_FIRST: u16 = 0x8000;
 /// The last server callback tag.
 pub const SERVER_CALLBACK_TAG_LAST: u16 = 0xFFFE;
 /// `pid == u32::MAX` means a non-process-specific event.
+#[allow(dead_code)]
 pub const RAS_NO_PID: u32 = u32::MAX;
 /// `eta_ns == u64::MAX` means the estimate is absent.
+#[allow(dead_code)]
 pub const RAS_ETA_ABSENT: u64 = u64::MAX;
 
 /// Whether `tag` is a server callback tag (`0x8000..=0xFFFE`).
