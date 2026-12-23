@@ -284,23 +284,23 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
                     Ok(Some(rep)) => {
                         if rep.namespace_present {
                             println!(
-                                "riscv64: NVMe {} model=\"{}\" serial=\"{}\" fw=\"{}\" nsze={} block={} verify={} dma={:#x} low2g={}",
-                                ok(rep.verify),
+                                "riscv64: NVMe read-only probe {} model=\"{}\" serial=\"{}\" fw=\"{}\" nsze={} block={} read_ok={} dma={:#x} low2g={}",
+                                ok(rep.read_ok),
                                 rep.model,
                                 rep.serial,
                                 rep.firmware,
                                 rep.nsze,
                                 rep.block_size,
-                                ok(rep.verify),
+                                ok(rep.read_ok),
                                 rep.dma_base,
                                 if rep.low_2g { "yes" } else { "no" }
                             );
-                            if !rep.verify {
-                                println!("riscv64: NVMe verify FAILED");
+                            if !rep.read_ok {
+                                println!("riscv64: NVMe read-only probe FAILED");
                             }
                         } else {
                             println!(
-                                "riscv64: NVMe ok model=\"{}\" serial=\"{}\" fw=\"{}\" namespace=absent dma={:#x} low2g={}",
+                                "riscv64: NVMe read-only probe ok model=\"{}\" serial=\"{}\" fw=\"{}\" namespace=absent dma={:#x} low2g={}",
                                 rep.model,
                                 rep.serial,
                                 rep.firmware,

@@ -1,7 +1,5 @@
 //! QEMU virt NVMe glue: MMIO registers, low-2 GiB/LowDMA pool DMA seams
-//! with Zicbom sync, and a full drivers::nvme bind + write/read verification.
-
-use alloc::vec;
+//! with Zicbom sync, and a full drivers::nvme bind + read-only LBA-0 probe.
 
 use port::Result;
 use port::fdt::DeviceTree;
@@ -146,14 +144,14 @@ pub struct NvmeReport {
     pub nsze: u64,
     pub block_size: u32,
     pub namespace_present: bool,
-    pub verify: bool,
+    pub read_ok: bool,
     pub dma_base: u64,
     pub low_2g: bool,
 }
 
 /// Probe ECAM for an NVMe endpoint, allocate its DMA buffers from the
-/// pool, bring the controller up and verify a write/flush/read round-trip
-/// when a namespace is attached.
+/// pool, bring the controller up and perform a read-only LBA-0 probe when a
+/// namespace is attached. This never writes or flushes the medium.
 pub fn probe_and_bind(
     dt: &DeviceTree,
     pool: &mut DmaPool,
@@ -178,25 +176,17 @@ pub fn probe_and_bind(
     ctrl.create_io_cq()?;
     ctrl.create_io_sq()?;
 
-    let mut verify = false;
+    let namespace_present = ns.as_ref().is_some_and(|ns| ns.nsze > 0);
+    let mut read_ok = false;
     if let Some(ns) = &ns {
         let bs = ns.block_size as usize;
         if bs == 0 || bs > drivers::nvme::DATA_BUFFER_SIZE {
             return Err("nvme: unsupported block size");
         }
-        let mut pattern = vec![0u8; bs];
-        for (i, b) in pattern.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(13).wrapping_add(0x5a);
+        if namespace_present {
+            ctrl.probe_read_lba0(1)?;
+            read_ok = true;
         }
-        ctrl.write(1, 0, 1, &pattern)?;
-        ctrl.flush(1)?;
-        let data_phys = ctrl.dma().data_phys();
-        let zeros = vec![0u8; bs];
-        ctrl.dma().write_bytes(data_phys, 0, &zeros);
-        ctrl.read(1, 0, 1)?;
-        let mut out = vec![0u8; bs];
-        ctrl.dma().read_bytes(data_phys, 0, &mut out);
-        verify = out == pattern;
     }
 
     Ok(Some(NvmeReport {
@@ -212,8 +202,8 @@ pub fn probe_and_bind(
         firmware: ci.firmware,
         nsze: ns.as_ref().map_or(0, |n| n.nsze),
         block_size: ns.as_ref().map_or(0, |n| n.block_size),
-        namespace_present: ns.is_some(),
-        verify,
+        namespace_present,
+        read_ok,
         dma_base: base,
         low_2g: pool.low_2g(),
     }))

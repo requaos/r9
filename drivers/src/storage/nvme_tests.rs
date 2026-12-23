@@ -768,6 +768,26 @@ fn read_write_sqe_encoding() {
 }
 
 #[test]
+fn read_only_probe_submits_only_a_read() {
+    let (mut ctrl, sh) = boot();
+    sh.borrow_mut().ops.clear();
+    ctrl.probe_read_lba0(1).expect("read-only probe");
+    let s = sh.borrow();
+    let sqe = s.sqe_at(IO_SQ_PHYS, 0);
+    assert_eq!(sqe.opcode(), NVM_OP_READ);
+    assert_eq!(sqe.nsid, 1);
+    assert_eq!(sqe.cdw10, 0, "probe must read LBA 0");
+    assert_eq!(sqe.cdw11, 0);
+    assert_eq!(sqe.cdw12, 0, "probe must read one block");
+    let doorbells = s
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::RegWrite32(off, _) if *off == REG_DOORBELL_BASE + 8))
+        .count();
+    assert_eq!(doorbells, 1, "probe must submit exactly one I/O command");
+}
+
+#[test]
 fn rw_control_and_dsmgmt_fields() {
     let prp = PrpPair { prp1: 0xaaaa_0000, prp2: 0xbbbb_0000 };
     let sqe = build_rw_sqe(

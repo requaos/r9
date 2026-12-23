@@ -825,6 +825,17 @@ impl<R: NvmeRegs, D: NvmeDma> NvmeController<R, D> {
         Ok(())
     }
 
+    /// Read-only media probe: read LBA 0 of `nsid` into the DMA data buffer.
+    /// This never submits WRITE, FLUSH, or DSM; bring-up probes use it so an
+    /// attached disk is never modified before the installer owns it.
+    pub fn probe_read_lba0(&mut self, nsid: u32) -> Result<()> {
+        let bytes = self.transfer_bytes(1)?;
+        let data_phys = self.dma.data_phys();
+        let zeros = alloc::vec![0u8; bytes];
+        self.dma.write_bytes(data_phys, 0, &zeros);
+        self.read(nsid, 0, 1)
+    }
+
     pub fn write(&mut self, nsid: u32, slba: u64, nlb: u32, data: &[u8]) -> Result<()> {
         self.write_with_control(nsid, slba, nlb, data, 0)
     }

@@ -6,7 +6,9 @@
   hardware.platform = lib.mkDefault "orangepi_rv2";
   hardware.drivers = {
     storage = {
-      nvme.enable = lib.mkDefault true;
+      # NVMe stays disabled for initial RV2 bring-up: enable only after the
+      # read-only probe and K1 PCIe/NVMe support are validated (plan A4).
+      nvme.enable = lib.mkDefault false;
       sdhci.enable = lib.mkDefault true;
     };
     network = {
