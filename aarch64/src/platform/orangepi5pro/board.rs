@@ -2187,7 +2187,6 @@ const PCI_DRIVERS: &[PciDriver<(), PciDevice>] = &[
 ];
 
 /// Probe and register all live Orange Pi 5 Pro devices (pre-IRQ-unmask).
-#[allow(unexpected_cfgs)]
 pub fn init_devices(dt: &DeviceTree) {
     let cmdline = chosen_bootargs(dt);
     let mut ctx = ();
