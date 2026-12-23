@@ -419,6 +419,32 @@ pub trait MntIo {
     /// never see the session end).  Default no-op (the host fakes own
     /// nothing).
     fn close_chan(&mut self) {}
+
+    /// Take the authenticated extension area belonging to the next framed
+    /// message this read half produces.  Adaptors that flatten a sealed or
+    /// extended envelope into plain 9P preserve it here instead of dropping
+    /// it; plain transports return `None`.
+    fn take_extensions(&mut self) -> Option<crate::chan::tlv::WireExtensions> {
+        None
+    }
+
+    /// Non-blocking idle callback pump hook.  A transport that can observe
+    /// a queued frame without blocking overrides this; the default reports
+    /// no work.
+    fn poll_idle(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// One plain 9P frame paired with the authenticated extensions that arrived
+/// with it.  Used by the callback and RPC demux boundaries so adapters never
+/// flatten away the authenticated TLV area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedFrame {
+    /// The reconstructed plain 9P frame (`size[4] type[1] tag[2] body`).
+    pub frame: Vec<u8>,
+    /// The exact authenticated extension area, empty on legacy peers.
+    pub extensions: crate::chan::tlv::WireExtensions,
 }
 
 /// Kernel transport over a pipe end, DEVSSL data chan or DEV_IP stream.

@@ -61,7 +61,7 @@ fn new_session() -> (ExportSession, Session) {
     let tversion = frame(
         wire::TVERSION,
         NOTAG,
-        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec(), feature_mask: None }),
     );
     client.absorb(&tversion);
     let (rversion, _, decision) = server.on_plain_frame(&tversion, &mut factotum).unwrap();

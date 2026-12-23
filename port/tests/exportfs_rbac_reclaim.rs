@@ -52,11 +52,11 @@ mod certified {
     #[test]
     fn certified_bootstrap_never_delegates_or_accepts_an_unbound_exchange() {
         let mut driver = ServerBootstrapDriver::certified(9, TransportConfig::default());
-        let legacy = frame(wire::TVERSION, NOTAG, &body(&Msg::Tversion {msize:8192, version:b"9P2000".to_vec()}));
+        let legacy = frame(wire::TVERSION, NOTAG, &body(&Msg::Tversion {msize:8192, version:b"9P2000".to_vec(), feature_mask: None }));
         assert!(driver.on_plain_frame(&legacy, &mut MockFactotum).is_err());
         let mut driver = ServerBootstrapDriver::certified(9, TransportConfig::default());
         for (opcode,tag,msg) in [
-            (wire::TVERSION, NOTAG, Msg::Tversion {msize:8192, version:port::chan::VERSION_AEAD.to_vec()}),
+            (wire::TVERSION, NOTAG, Msg::Tversion {msize:8192, version:port::chan::VERSION_AEAD.to_vec(), feature_mask: None }),
             (wire::TAUTH,1,Msg::Tauth{afid:7,uname:b"ada".to_vec(),aname:Vec::new()}),
             (wire::TWRITE,2,Msg::Twrite{fid:7,offset:0,data:b"exchange".to_vec()}),
         ] {
@@ -172,7 +172,7 @@ fn plain_exchange(
     let tversion = frame(
         wire::TVERSION,
         NOTAG,
-        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec(), feature_mask: None }),
     );
     client.absorb(&tversion);
     let (rversion, _, decision) =

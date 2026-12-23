@@ -81,6 +81,28 @@ pub struct QidVolatility {
     pub granted_mode: u8,
 }
 
+/// The exact authenticated extension area of one frame, preserved across
+/// sealed/local adapters that otherwise reconstruct a plain 9P frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireExtensions {
+    /// The authenticated `ExtMask`.
+    pub mask: u16,
+    /// The exact authenticated TLV bytes, already padding-checked.
+    pub tlvs: alloc::vec::Vec<u8>,
+}
+
+impl WireExtensions {
+    /// True when no extension is present.
+    pub fn is_empty(&self) -> bool {
+        self.mask == 0 && self.tlvs.is_empty()
+    }
+
+    /// Parse the preserved area with the normal strict TLV parser.
+    pub fn parse(&self) -> crate::Result<Exts<'_>> {
+        parse(self.mask, &self.tlvs)
+    }
+}
+
 /// The extension values a packet carries, borrowed from the parsed TLV area.
 ///
 /// Both the 32-byte token and the 36-byte capability borrow the input area.

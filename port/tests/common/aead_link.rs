@@ -264,7 +264,8 @@ pub fn handshake_frames() -> Vec<Vec<u8>> {
         &body_of(&Msg::Tversion {
             msize: MSIZE,
             version: VERSION_AEAD.to_vec(),
-        }),
+feature_mask: None
+}),
     );
     let rversion = plain_frame(
         wire::RVERSION,
@@ -272,6 +273,8 @@ pub fn handshake_frames() -> Vec<Vec<u8>> {
         &body_of(&Msg::Rversion {
             msize: MSIZE,
             version: VERSION_AEAD.to_vec(),
+            epoch: None,
+            feature_mask: None
         }),
     );
     let twrite = plain_frame(
@@ -355,7 +358,9 @@ fn alter_rversion(link: &Rc<RefCell<AeadLink>>, mut frame: Vec<u8>) -> Vec<u8> {
             &body_of(&Msg::Rversion {
                 msize,
                 version: version.clone(),
-            }),
+            epoch: None,
+            feature_mask: None
+        }),
         );
     }
     frame
@@ -411,7 +416,8 @@ pub fn connect_with_kept_config<C: SessionExchange, S: SessionExchange>(
         &body_of(&Msg::Tversion {
             msize: MSIZE,
             version: VERSION_AEAD.to_vec(),
-        }),
+feature_mask: None
+}),
     );
     absorb(&link, &mut client, &mut server, &tversion, Direction::ClientToServer);
 
@@ -423,6 +429,8 @@ pub fn connect_with_kept_config<C: SessionExchange, S: SessionExchange>(
         &body_of(&Msg::Rversion {
             msize: MSIZE,
             version: VERSION_AEAD.to_vec(),
+            epoch: None,
+            feature_mask: None
         }),
     );
     server.absorb_plain(&rversion);
@@ -1009,7 +1017,9 @@ impl E2eServer {
                 &body_of(&Msg::Rversion {
                     msize: answer,
                     version: VERSION_AEAD.to_vec(),
-                }),
+            epoch: None,
+            feature_mask: None
+        }),
             );
             self.absorb(&reply);
             self.link.borrow_mut().s2c.extend(reply.iter().copied());

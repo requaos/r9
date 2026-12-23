@@ -381,7 +381,7 @@ fn base_cases() -> Vec<(u8, Msg, Vec<u8>)> {
         let mut b = Vec::new();
         pu32(&mut b, 8192);
         pstr(&mut b, &version);
-        cases.push((wire::TVERSION, Msg::Tversion { msize: 8192, version }, b));
+        cases.push((wire::TVERSION, Msg::Tversion { msize: 8192, version, feature_mask: None }, b));
     }
     // Rversion 101
     {
@@ -389,7 +389,7 @@ fn base_cases() -> Vec<(u8, Msg, Vec<u8>)> {
         let mut b = Vec::new();
         pu32(&mut b, 4096);
         pstr(&mut b, &version);
-        cases.push((wire::RVERSION, Msg::Rversion { msize: 4096, version }, b));
+        cases.push((wire::RVERSION, Msg::Rversion { msize: 4096, version, epoch: None, feature_mask: None }, b));
     }
     // Tauth 102
     {
@@ -657,7 +657,8 @@ fn aead_wire_messages_strings_are_raw_bytes() {
     let m = Msg::Tversion {
         msize: 1024,
         version: raw.clone(),
-    };
+feature_mask: None
+};
     let mut want = Vec::new();
     pu32(&mut want, 1024);
     pstr(&mut want, &raw);
@@ -668,19 +669,22 @@ fn aead_wire_messages_strings_are_raw_bytes() {
     let m = Msg::Tversion {
         msize: 1,
         version: Vec::new(),
-    };
+feature_mask: None
+};
     assert_eq!(round_trip(&m), m, "an empty string round-trips");
 
     // 65535 bytes is the encoder's limit; 65536 is refused.
     let m = Msg::Tversion {
         msize: 1,
         version: vec![b'a'; 65535],
-    };
+feature_mask: None
+};
     assert_eq!(round_trip(&m), m, "a 65535-byte string round-trips");
     let too = Msg::Tversion {
         msize: 1,
         version: vec![b'a'; 65536],
-    };
+feature_mask: None
+};
     let mut out = Vec::new();
     assert!(
         msg::encode_body(&too, &mut out).is_err(),
@@ -801,10 +805,13 @@ fn sample_message(typ: u8) -> Msg {
         wire::TVERSION => Msg::Tversion {
             msize: 8192,
             version: b"9P2000.aead".to_vec(),
-        },
+feature_mask: None
+},
         wire::RVERSION => Msg::Rversion {
             msize: 8192,
             version: b"9P2000.aead".to_vec(),
+            epoch: None,
+            feature_mask: None
         },
         wire::TAUTH => Msg::Tauth {
             afid: 2,

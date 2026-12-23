@@ -35,7 +35,7 @@ fn untrusted_large_tread_clamps_to_msize_without_panicking_egress_bounce() {
     let tversion = request(
         wire::TVERSION,
         NOTAG,
-        &Msg::Tversion { msize: 4096, version: b"9P2000".to_vec() },
+        &Msg::Tversion { msize: 4096, version: b"9P2000".to_vec(), feature_mask: None },
     );
     let rversion = session.handle_frame(&tversion, &mut vfs).expect("Tversion");
     assert_eq!(rversion[4], wire::RVERSION);
@@ -79,7 +79,7 @@ fn tversion_rejects_tiny_msize_caps_large_max_msize_and_resets_fids() {
     let tiny = request(
         wire::TVERSION,
         NOTAG,
-        &Msg::Tversion { msize: 4, version: b"9P2000".to_vec() },
+        &Msg::Tversion { msize: 4, version: b"9P2000".to_vec(), feature_mask: None },
     );
     let reply = session.handle_frame(&tiny, &mut vfs).expect("tiny Tversion answered");
     assert_eq!(reply[4], wire::RERROR, "tiny msize must be refused");
@@ -89,7 +89,7 @@ fn tversion_rejects_tiny_msize_caps_large_max_msize_and_resets_fids() {
     let huge = request(
         wire::TVERSION,
         NOTAG,
-        &Msg::Tversion { msize: 65536, version: b"9P2000".to_vec() },
+        &Msg::Tversion { msize: 65536, version: b"9P2000".to_vec(), feature_mask: None },
     );
     let reply = session.handle_frame(&huge, &mut vfs).expect("huge Tversion answered");
     assert_eq!(reply[4], wire::RVERSION);
@@ -106,7 +106,7 @@ fn tversion_rejects_tiny_msize_caps_large_max_msize_and_resets_fids() {
     let reversion = request(
         wire::TVERSION,
         NOTAG,
-        &Msg::Tversion { msize: 8192, version: b"9P2000".to_vec() },
+        &Msg::Tversion { msize: 8192, version: b"9P2000".to_vec(), feature_mask: None },
     );
     assert_eq!(session.handle_frame(&reversion, &mut vfs).expect("re-Tversion")[4], wire::RVERSION);
 

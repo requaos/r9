@@ -267,7 +267,7 @@ impl LegacySession {
     ) -> core::result::Result<Vec<u8>, &'static str> {
         let body = self.ingress.as_slice(size)[7..].to_vec();
         if typ == wire::TVERSION {
-            let Msg::Tversion { msize, version } =
+            let Msg::Tversion { msize, version, .. } =
                 msg::decode_body(typ, &body).map_err(|_| "legacy: bad Tversion")?
             else {
                 return Err("legacy: bad Tversion");

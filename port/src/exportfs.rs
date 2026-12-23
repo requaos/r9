@@ -552,7 +552,7 @@ impl ServerBootstrapDriver {
         stage(1);
         match typ {
             wire::TVERSION => {
-                let Msg::Tversion { msize, version } =
+                let Msg::Tversion { msize, version, .. } =
                     msg::decode_body(typ, &frame[7..]).map_err(|_| MntAuthError::Protocol)?
                 else {
                     return Err(MntAuthError::Protocol);
@@ -564,7 +564,7 @@ impl ServerBootstrapDriver {
                     let reply = plain_frame(
                         wire::RVERSION,
                         tag,
-                        &msg_body(&Msg::Rversion { msize: self.msize, version: b"9P2000".to_vec() })?,
+                        &msg_body(&Msg::Rversion { msize: self.msize, version: b"9P2000".to_vec(), epoch: None, feature_mask: None })?,
                     );
                     self.handshake.absorb_plain(frame);
                     self.handshake.absorb_plain(&reply);

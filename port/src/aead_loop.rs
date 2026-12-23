@@ -550,7 +550,9 @@ impl LoopServer {
             let mut body = encoded_body(&Msg::Rversion {
                 msize: answer,
                 version: chan::VERSION_AEAD.to_vec(),
-            })?;
+            epoch: None,
+            feature_mask: None
+        })?;
             // Append `epoch[2]` so a reconnecting client can reclaim its handles.
             body.extend_from_slice(&self.table.epoch().to_le_bytes());
             let reply = plain_frame(wire::RVERSION, tag, &body);
@@ -2564,7 +2566,7 @@ mod tests {
     impl MntIo for PlainVersionIo {
         fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
             if buf.get(4) == Some(&wire::TVERSION) {
-                let body = encoded_body(&Msg::Rversion { msize: 8192, version: b"9P2000".to_vec() })?;
+                let body = encoded_body(&Msg::Rversion { msize: 8192, version: b"9P2000".to_vec(), epoch: None, feature_mask: None })?;
                 let reply = plain_frame(wire::RVERSION, chan::NOTAG, &body);
                 let node = LockNode::new();
                 self.rx.lock(&node).extend(reply.iter().copied());
@@ -2929,6 +2931,8 @@ mod tests {
         let mut rver_body = encoded_body(&Msg::Rversion {
             msize: 8192,
             version: chan::VERSION_AEAD.to_vec(),
+            epoch: None,
+            feature_mask: None
         })
         .unwrap();
         rver_body.extend_from_slice(&1u16.to_le_bytes());

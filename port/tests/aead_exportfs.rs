@@ -62,7 +62,7 @@ fn plain_exchange(
     let tversion = frame(
         wire::TVERSION,
         NOTAG,
-        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec(), feature_mask: None }),
     );
     client.absorb(&tversion);
     let (rversion, _, decision) = server
@@ -275,7 +275,7 @@ fn exportfs_noise_exchange_generates_the_session_secret() {
     let tversion = frame(
         wire::TVERSION,
         NOTAG,
-        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec(), feature_mask: None }),
     );
     let _ = feed(&mut server, &mut client_hs, &mut server_f, tversion);
     let tauth = frame(

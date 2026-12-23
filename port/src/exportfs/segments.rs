@@ -42,7 +42,7 @@ impl Auth {
             return Err(Protocol);
         }
         let (typ, response) = match (phase, request) {
-            (Phase::Version, Msg::Tversion { version, msize })
+            (Phase::Version, Msg::Tversion { version, msize, .. })
                 if version == crate::chan::VERSION_AEAD && msize >= 256 =>
             {
                 self.phase = Phase::Auth;
@@ -115,7 +115,7 @@ mod tests {
         let version = packet(
             wire::TVERSION,
             u16::MAX,
-            Msg::Tversion { msize: 1024, version: crate::chan::VERSION_AEAD.to_vec() },
+            Msg::Tversion { msize: 1024, version: crate::chan::VERSION_AEAD.to_vec(), feature_mask: None },
         );
         assert!(matches!(state.step(&version, 1024, rpc), Ok(Step::Version)));
         let auth =

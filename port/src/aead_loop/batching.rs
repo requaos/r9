@@ -130,7 +130,7 @@ fn mount_with_codec(
     let config = TransportConfig { msize, rekey_after_packets, ..TransportConfig::default() };
     let mut server = ServerBootstrapDriver::new(1, config);
     let mut client = ClientBootstrapDriver::new(Role::Client, config);
-    let version = Msg::Tversion { msize, version: chan::VERSION_AEAD.to_vec() };
+    let version = Msg::Tversion { msize, version: chan::VERSION_AEAD.to_vec(), feature_mask: None };
     let mut session = None;
     for frame in [
         plain_frame(wire::TVERSION, chan::NOTAG, &encoded_body(&version).unwrap()),

@@ -52,10 +52,13 @@ pub enum Msg {
     Tversion {
         msize: u32,
         version: Vec<u8>,
+        feature_mask: Option<u32>,
     },
     Rversion {
         msize: u32,
         version: Vec<u8>,
+        epoch: Option<u16>,
+        feature_mask: Option<u32>,
     },
     Tauth {
         afid: u32,
@@ -209,22 +212,28 @@ impl PartialEq for Msg {
                 Msg::Tversion {
                     msize: am,
                     version: av,
+                    feature_mask: af,
                 },
                 Msg::Tversion {
                     msize: bm,
                     version: bv,
+                    feature_mask: bf,
                 },
-            ) => am == bm && av == bv,
+            ) => am == bm && av == bv && af == bf,
             (
                 Msg::Rversion {
                     msize: am,
                     version: av,
+                    epoch: ae,
+                    feature_mask: af,
                 },
                 Msg::Rversion {
                     msize: bm,
                     version: bv,
+                    epoch: be,
+                    feature_mask: bf,
                 },
-            ) => am == bm && av == bv,
+            ) => am == bm && av == bv && ae == be && af == bf,
             (
                 Msg::Tauth {
                     afid: aa,
@@ -603,13 +612,24 @@ fn pqid(out: &mut Vec<u8>, q: &Qid) {
 /// Append one message body to `out` (no `size[4] type tag[2]`).
 pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
     match msg {
-        Msg::Tversion { msize, version } => {
+        Msg::Tversion { msize, version, feature_mask } => {
             p32(out, *msize);
             pstr(out, version)?;
+            if let Some(mask) = feature_mask {
+                p32(out, *mask);
+            }
         }
-        Msg::Rversion { msize, version } => {
+        Msg::Rversion { msize, version, epoch, feature_mask } => {
             p32(out, *msize);
             pstr(out, version)?;
+            if let Some(epoch) = epoch {
+                p16(out, *epoch);
+            } else if feature_mask.is_some() {
+                return Err("chan: Rversion feature mask requires epoch tail");
+            }
+            if let Some(mask) = feature_mask {
+                p32(out, *mask);
+            }
         }
         Msg::Tauth { afid, uname, aname } => {
             p32(out, *afid);
@@ -847,6 +867,10 @@ impl<'a> Cur<'a> {
         Ok(s)
     }
 
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
+
     fn u8(&mut self) -> crate::Result<u8> {
         let s = self.bytes(1)?;
         Ok(s[0])
@@ -910,14 +934,30 @@ fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
 pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
     let mut cur = Cur::new(body);
     let msg = match typ {
-        wire::TVERSION => Msg::Tversion {
-            msize: cur.u32()?,
-            version: cur.string()?,
-        },
-        wire::RVERSION => Msg::Rversion {
-            msize: cur.u32()?,
-            version: cur.string()?,
-        },
+        wire::TVERSION => {
+            let msize = cur.u32()?;
+            let version = cur.string()?;
+            let feature_mask = match cur.remaining() {
+                0 => None,
+                4 => Some(cur.u32()?),
+                _ => return Err("chan: Tversion has an invalid optional tail"),
+            };
+            Msg::Tversion { msize, version, feature_mask }
+        }
+        wire::RVERSION => {
+            let msize = cur.u32()?;
+            let version = cur.string()?;
+            let (epoch, feature_mask) = match cur.remaining() {
+                0 => (None, None),
+                2 => (Some(cur.u16()?), None),
+                6 => {
+                    let epoch = cur.u16()?;
+                    (Some(epoch), Some(cur.u32()?))
+                }
+                _ => return Err("chan: Rversion has an invalid optional tail"),
+            };
+            Msg::Rversion { msize, version, epoch, feature_mask }
+        }
         wire::TAUTH => Msg::Tauth {
             afid: cur.u32()?,
             uname: cur.string()?,

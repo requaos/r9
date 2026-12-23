@@ -18,9 +18,15 @@ pub mod attach;
 #[forbid(unsafe_code)]
 pub mod bitmapalloc;
 #[forbid(unsafe_code)]
+pub mod callback;
+#[forbid(unsafe_code)]
 pub mod chan;
 #[forbid(unsafe_code)]
+pub mod clock;
+#[forbid(unsafe_code)]
 pub mod console;
+#[forbid(unsafe_code)]
+pub mod features;
 #[forbid(unsafe_code)]
 pub mod dat;
 #[forbid(unsafe_code)]

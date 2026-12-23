@@ -64,7 +64,7 @@ impl State {
             let tag = u16::from_le_bytes([frame[5], frame[6]]);
             self.requests.push((typ, tag));
             let message = msg::decode_body(typ, &frame[7..])?;
-            let Msg::Tversion { msize, version } = message else {
+            let Msg::Tversion { msize, version, .. } = message else {
                 return Err("test: expected Tversion");
             };
             let answer_msize = msize.min(8192);
@@ -75,7 +75,7 @@ impl State {
                 b"9P2000".to_vec()
             };
             let mut body = Vec::new();
-            msg::encode_body(&Msg::Rversion { msize: answer_msize, version: answer_version }, &mut body)?;
+            msg::encode_body(&Msg::Rversion { msize: answer_msize, version: answer_version, epoch: None, feature_mask: None }, &mut body)?;
             self.push(classic_frame(wire::RVERSION, tag, &body));
             return Ok(());
         }

@@ -20,10 +20,13 @@
 //! [`tlv`] and [`msg`] encode extensions and message bodies respectively;
 //! [`crate::fid`] interprets the handle and stateless capability.
 
+pub mod ingress;
 pub mod msg;
 pub mod tlv;
 pub mod transport;
 pub mod wire;
+
+pub use ingress::{IngressReject, IngressStage};
 
 pub use transport::{
     Closed, ExchangeStep, Handshake, REKEY_ACK_TIMEOUT_MS, REKEY_AFTER_PACKETS, Role, SendHalf,

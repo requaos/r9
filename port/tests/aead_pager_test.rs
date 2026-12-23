@@ -462,7 +462,7 @@ fn exportfs_sessions() -> (ExportSession, Session) {
     let tversion = framed(
         wire::TVERSION,
         NOTAG,
-        &encoded(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+        &encoded(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec(), feature_mask: None }),
     );
     client.absorb(&tversion);
     let (rversion, _, decision) = server
