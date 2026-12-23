@@ -1747,3 +1747,143 @@ checkpoint sharding and P6C I/O forwarding are not implemented. P5B host gates
 default and scalar backends (see dashboard/logs); owner `port/src` diff
 approval/main landing is pending and q35 boot-to-rio venue evidence remains
 outstanding.
+
+## 9P2000.aead resilience Wave 4 — P6A rank-private checkpoint sharding (2026-12-23)
+
+P6A (Phase 29) lands on `aead/integration` as an explicit mount-policy mode
+with no wire feature bit, opcode, or TLV. `IMPLEMENTED_FEATURES` and default
+policies remain zero; mounts without checkpoint options keep the legacy union
+behavior (create on the first eligible `MCREATE` member, no segment renaming).
+
+`port/src/union.rs` adds `CheckpointMountConfig { run_id: u64, rank: u32,
+layer_count: u32 }`, validation (`0 < layer_count <= MAX_CHECKPOINT_LAYERS
+(256)`, `rank < layer_count`), and an option parser: empty or whitespace-only
+options mean legacy (`None`); checkpoint options accept an optional leading
+`checkpoint` word followed by exactly one `run`/`run_id`, `rank`, and
+`layers`/`layer_count` (decimal). Missing, duplicate, unknown, malformed, or
+out-of-range words are refused cleanly. Options attach through
+`Pgrp::bind_with_options` and `Pgrp::set_checkpoint_config`, and
+`checkpoint_snapshot` exposes the chain, union cache, and config atomically;
+`deep_copy` preserves the config. The option path is programmatic: it is not
+yet wired through architecture `mount(2)` syscall flags.
+
+Layer selection is deterministic BLAKE3 over the domain label
+`r9 9p2000.aead checkpoint layer v1`, a zero separator byte, and fixed-width
+little-endian `run_id`, `rank`, and `layer_count`, reduced modulo
+`layer_count`. The selected target must be one of the chain's rank-private
+targets (`MCREATE` members in a union, or the sole member of a single-member
+mount), and the target count must equal `layer_count`; a mismatch is refused.
+Segment names are prefixed `run-<run_id>-rank-<rank>-` so independent rank
+layers never need same-name file merging; empty names and names containing
+`/` or NUL are refused.
+
+Checkpoint `namec` walk and create resolve only the selected rank layer:
+walk uses that member (with the bounded soft-layer probe deadline when
+`MNT_MESH_SOFT` is set), and create routes to it instead of the first eligible
+`MCREATE` member. Directory listings keep existing union listing behavior and
+may merge existing union members; ordinary file I/O stays on the selected
+layer, and same-name file contents are never merged, concatenated, or
+reconstructed. There is no P6B shared-file reconstruction or byte-range
+manifest in this landing.
+
+Creation uses one `Tcompound(Walk -> Create)` (walk/clone followed by a single
+`Tcreate` mutator) and returns the created open fid plus, on extended/sealed
+sessions, the created handle, `EXT_QID_VOLATILITY` lease grant, and capability
+token on `Rcompound`. `exportfs` preserves compound lease acquisition and
+release (including failure cleanup and clunk release), and rejects a compound
+containing both `Tcreate` and `Twrite` as two mutators (`COMPOUND_EINVAL`)
+before any side effect. `devmnt` adds `compound_walk_create`,
+`create_then_stream`, and `create_then_write` helpers over the same contract;
+file data is written only by a separate `Tstream` or `Twrite` on the returned
+fid/handle.
+
+A selected active layer already marked degraded returns a clean error
+(`checkpoint: selected layer degraded`) on checkpoint walk and create; a
+soft-mount deadline on the selected layer marks it degraded and also fails
+closed. The rank's active output is never silently relocated to another
+member, even when other layers are healthy. Host gates
+(`port/tests/aead_p6a_sharding.rs`, four pins) are green on `aead/integration`
+with the default and scalar backends. Honest limits: the mount options are
+not yet wired through architecture `mount(2)` syscall flags; host tests use
+an in-process multi-target harness; a real multi-QEMU venue run (GATE-VENUE)
+is outstanding; owner `port/src` diff approval and `main` landing are pending.
+P6B shared-file reconstruction remains future work.
+
+## 9P2000.aead resilience Wave 4 — P6C I/O forwarding aggregation (2026-12-23)
+
+P6C (Phase 30) lands on `aead/integration` as a new `port/src/forward.rs`
+(`#[forbid(unsafe_code)]`) plus additive default hooks on `ExportVfs`
+(`on_lease_fence`, `sync_fenced`). It adds no wire opcode, TLV, or feature
+bit; it reuses negotiated `FEAT_BURST_FENCED_WRITES` (with `IMPLEMENTED_FEATURES`
+and default policies still zero) and requires explicit proxy construction over
+an authenticated upstream session. `exportfs` invokes `on_lease_fence` after a
+validated fenced `Twrite` or non-empty `Tstream` data and calls `sync_fenced`
+for `Tsync`; existing VFS implementations fall through to `sync`.
+
+`UpstreamExportClient` drives a real sealed client `Session` against an
+upstream `ExportSession` over an `UpstreamLink` boundary. Construction binds
+one authenticated `ForwardIdentity` (`principal_uid`, `peer_node`,
+`cap_token`, `client_id`) and refuses unauthenticated transport/session/peer
+identities, anonymous principals, zero capability tokens, foreign
+principal/peer/capability bindings, mismatched pooled client ids, and
+upstream sessions without negotiated `FEAT_BURST_FENCED_WRITES`. Named
+upstream replies (`Rattach`/`Rwalk`/`Ropen`/`Rcreate`) must carry the proxy's
+`EXT_CAP_TOKEN`; mismatches are refused. Writes carry explicit
+`EXT_LEASE_FENCE`; `Tsync` carries the whole-FID generation and accepts only
+`Rsync`; upstream fence errors map to stable proxy errors. `ForwardVfs` is
+built only for an exact identity match with its upstream adapter and owns its
+own queue; a foreign lease client or capability cannot enqueue into another
+principal's proxy.
+
+`ForwardQueue` bounds retained records (default 64), retained payload bytes
+(default 256 KiB), revoke barriers (default 16), batch records (default 8),
+and batch bytes (default 32 KiB); forwarded-unconfirmed records stay counted
+until Durable Commit. Exhaustion returns clean backpressure (`forwarding:
+queue full` / `forwarding: revoke queue full`) before any upstream write, and
+writes quiesced by a revoke barrier return `forwarding: write quiesced for
+revoke`. `ForwardVfs::step` is the deterministic worker step: it services a
+pending revoke barrier first, otherwise forms the next FIFO batch of
+same-identity, same-lease, same-qid records in queue order. Only immediately
+adjacent exact non-overlapping ranges within the upstream fenced-write payload
+limit coalesce; overlapping writes never coalesce and are never reordered; a
+single oversized record forms its own batch for progress.
+
+The four durability tiers stay distinct: a queued proxy `Rwrite` is
+`TransportAck` (proxy queue acceptance) only; a successful forwarded batch is
+`RemoteWriteCompletion`; the proxy never claims `AuthoritativeCommit`; and
+`Tsync`/`sync_lease`/`sync_fenced` are `DurableCommit` only after the queue
+drains and upstream `ExportVfs::sync` succeeds (`Rsync`). Upstream write,
+short-write, or sync failures set a sticky error, retain unconfirmed records,
+return `Rerror` instead of false success, and block new forwards; only a later
+successful upstream Durable Commit clears a non-fatal sticky error. Fatal
+fence failures (stale/invalid generation, permission/fenced, missing fence)
+are sticky-fatal and quarantine matching qid/lease records. A failed revoke
+barrier emits no acknowledgement and stays pending for retry; a successful
+barrier drains matching records, completes `Tsync`/`Rsync`, reclaims matching
+forwarded records, and marks the generation revoked.
+
+`ForwardVfs` validates lease identity/generation against its bound/invalidated
+state and an optional `LeaseBroker` before enqueue, forward, barrier, or sync;
+stale/below-current and mismatched client/generation are rejected and never
+forwarded upstream. `note_revoke` quiesces writes for the revoked qid/lease and
+queues the drain+sync priority barrier; `invalidate_lease` quarantines queued
+records and marks the generation invalidated. `export_state`/`restore`
+preserve authenticated identity, queue order, lease fences, revocations,
+invalidated generations, quarantine, open paths/modes, and sticky state across
+an in-process proxy restart; surviving unconfirmed records without an explicit
+sticky error become `forwarding: proxy restarted before durable commit`.
+`reconnect` accepts only a fresh authenticated upstream adapter for the same
+identity, reattaches known paths/open modes with qid checks, resets forwarded
+flags for in-order replay, and records `forwarding: upstream reconnect before
+durable commit` until a fresh upstream Durable Commit succeeds. Replayed
+records keep their original lease fence and never bypass revocation.
+
+Host gates (`port/tests/aead_p6c_forward.rs`, five pins plus supporting
+vertical tracer, revoke-barrier, and restart/reconnect pins) drive the real
+sealed `Session` and `ExportSession` boundaries in-process and are green on
+`aead/integration` with the default and scalar backends. Honest limits: there
+is no real two-node forwarding venue, no on-wire proxy-process crash/restart
+test (the restart/reconnect pins are in-process), and GATE-VENUE is
+outstanding; P6C adds no P6B shared-file reconstruction, no metadata multipath,
+no asynchronous pager prefetch, and no fake asynchronous success. Owner
+`port/src` diff approval and `main` landing are pending.
