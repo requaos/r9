@@ -68,3 +68,43 @@
 | `915c1e4a` | baseline | P0 shared skeleton modules + version-tail fields | `cargo check -p port --tests` GREEN |
 | `07ab2393` | `aead/p0-docs` | P0.11: register resilience program phases 21-30, `AEAD-01`..`AEAD-10`, append-only STATE intake note | `git diff --check` PASS |
 | `4f34715f` | `aead/p0-docs` | P0.10: RFC §6.1.1/§6.3.3/Appendix A.1-A.3, dated threat-model P0 section, HowItWorks P0 subsection | `git diff --check` PASS |
+
+## Wave 1 — P1 / P3 / P4B (dispatched 2026-12-23)
+
+Base: `b830c778` (P0 integrated, Wave 1 skeletons committed).
+
+| Workstream | Branch / worktree | Owner | Exclusive files | Status |
+|---|---|---|---|---|
+| P1 Reliable BulkPage core | `aead/p1-core` / `/Users/neilskinner/code/r9-wt-aead-p1-core` | P1 core owner | `port/src/chan/{reliability,transport,msg,tlv,wire}.rs`, `chan.rs`, `devmnt.rs`, `exportfs.rs`, `aead_loop.rs`, `mesh_route.rs`, P1 tests | running |
+| P1 userland ACK codecs | `aead/p1-userland` / `/Users/neilskinner/code/r9-wt-aead-p1-userland` | P1 userland owner | r9-9p `fcall/serve/tlv.rs`, r9term-proto `mux.rs` | running |
+| P3 RAS core + binary devices | `aead/p3-core` / `/Users/neilskinner/code/r9-wt-aead-p3-core` | P3 core owner | `port/src/ras.rs`, new `devras.rs`, `devmnt/exportfs/aead_loop/lease/namec/devproc`, P3 opcode additions, P3 tests | running |
+| P3 RAS producers + userland | `aead/p3-producers` / `/Users/neilskinner/code/r9-wt-aead-p3-producers` | P3 producer owner | r9-9p `fcall/serve/tlv.rs`, `devgpu/proc_mig/mesh/union`, `drivers/src/soc/rk3588_thermal_fan.rs`, P3 source tests | running |
+| P4B NUMA allocation | `aead/p4b` / `/Users/neilskinner/code/r9-wt-aead-p4b` | P4B owner | `port/src/{numa,palloc,pager_bridge}.rs`, x86_64/aarch64 ACPI/DT/VM/fault paths, NUMA tests | running |
+
+Shared-file rule: P1-core and P3-core both overlap `devmnt/exportfs/aead_loop/chan/{msg,tlv,wire}` in separate worktrees; the orchestrator is the sole integration owner and will merge P1 first, then resolve P3 additively. P3 producers call `port::ras::publish_local_event(event: RasEvent) -> bool`; P3 core replaces the skeleton implementation. P4B has no shared port/src overlap with P1/P3.
+
+### Wave 1 gate status
+
+- [ ] P1: `aead_transport_stage1_verified_nack_and_cum_ack`
+- [ ] P1: `aead_transport_retransmit_exact_bytes_and_sequence_floor`
+- [ ] P1: `aead_transport_sack_sentinel_and_retirement_arithmetic`
+- [ ] P1: `aead_transport_standalone_ack_metadata_no_loop`
+- [ ] P1: `aead_transport_duplicate_valid_frame_refreshes_ack_without_redispatch`
+- [ ] P1: `aead_transport_retained_byte_and_sequence_backpressure`
+- [ ] P1: `aead_transport_rekey_drains_client_and_server_bulk_directions`
+- [ ] P1: `aead_transport_rekey_cancel_valid_in_either_direction_before_cutover`
+- [ ] P1: `aead_transport_rekey_marker_cancel_crossing_fails_closed`
+- [ ] P1: `aead_transport_rekey_never_resumes_cutover_generation`
+- [ ] P1: `aead_transport_tlv_overhead_never_exceeds_msize`
+- [ ] P3: `aead_control_proactive_fault_callback_delivers_ras`
+- [ ] P3: `aead_control_ras_ack_correlation_never_mutates_lease`
+- [ ] P3: `aead_control_ras_duplicate_ack_without_reenqueue`
+- [ ] P3: `aead_control_ras_ring_overflow_accounting`
+- [ ] P3: `aead_control_concurrent_producers_preserve_sequence_write_order`
+- [ ] P3: `aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads`
+- [ ] P4B: `numa_local_allocation_and_remote_fallback`
+- [ ] P4B: `numa_free_returns_to_origin_domain`
+- [ ] P4B: `numa_pin_highwater_eviction_and_zeroing_preserved`
+- [ ] P4B: `numa_superpage_never_spans_domains`
+- [ ] P4B: `numa_out_of_place_fault_frame_is_fault_local`
+- [ ] P4B: `numa_single_domain_fallback_is_unchanged`
