@@ -285,6 +285,44 @@ implemented until P3.
 
 ---
 
+## 9. Wave 1 resilience protections (2026-12-23, P1/P3/P4B)
+
+**Status.** Wave 1 lands on branch `aead/integration` (not `main`) and is
+host-tested with the default and scalar crypto backends.  Owner `port/src`
+diff approval and `main` landing are pending, and q35 boot-to-rio venue
+evidence is outstanding.  P1 (`FEAT_SACK_NACK` requiring
+`FEAT_DATAGRAM_WINDOW`) and P3 (`FEAT_RAS_CALLBACKS`) are implemented behind
+explicit mount/server policy: `IMPLEMENTED_FEATURES` and default policies remain
+zero, so legacy peers and default boot behavior are unchanged.  P4B has no wire
+feature bit.  The rows below state what the landed code does; they do not
+extend the scope boundary in section 1 or claim live hardware validation.
+
+### 9.1 P1 reliable BulkPage (Phase 22, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| Reliable retransmission replays the exact retained sealed inner packet (`AeadHeader`, TLVs, Header MAC, ciphertext, Payload MAC) verbatim, so retransmission cannot reuse a `(cipher_key, nonce)` pair with changed plaintext or refreshed TLVs; only the outer route shim may be fresh | On-path network adversary | [SPEC §3.4] [RFC 4.5.1, 6.3.6] [PLAN P1.3, P1.4] | implemented in integration and host-tested (`aead_transport_retransmit_exact_bytes_and_sequence_floor`); not on `main`; q35 venue evidence outstanding |
+| Bounded memory and sequence/replay resistance: admission enforces `ack_floor`, the 48-frame sequence distance, and the per-direction retained-byte ceiling (512 KiB default, hard `48 * 32 KiB`), returning backpressure before sealing; the lane `ReplayWindow` still governs acceptance; transport ACK means only authenticated receive acceptance and never advances a VFS commit cursor or durable state | On-path network adversary; resource exhaustion | [SPEC §3.1, §3.3] [RFC 4.4, 4.5.1] [PLAN P1.2, P1.3] | implemented in integration and host-tested (`aead_transport_retained_byte_and_sequence_backpressure`, `aead_transport_sack_sentinel_and_retirement_arithmetic`); not on `main`; q35 venue evidence outstanding |
+| NACK generation is limited to off-path forgery: a NACK is emitted only after Stage 1 Header MAC verification passes and Stage 2 Payload MAC verification fails; an on-path replay-with-corruption can still provoke NACKs, bounded by full-identity dedup, covered-sequence suppression, 20 ms per-sequence cooldown, 16-per-100 ms aggregate rate limiting, a 128-entry history, and tolerance of standalone ACK loss; duplicate valid frames refresh ACK state without redispatch | On-path network adversary (replay-with-corruption); off-path forger | [SPEC §3.5, §11.2] [RFC 4.4, 6.3.6] [PLAN P1.5, P1.6] | implemented in integration and host-tested (`aead_transport_stage1_verified_nack_and_cum_ack`, `aead_transport_duplicate_valid_frame_refreshes_ack_without_redispatch`); not spoof-proof; not on `main`; q35 venue evidence outstanding |
+| Rekey drain and cancellation fail closed: each endpoint pauses its own BulkPage send direction and drains retained generation-`g` frames before its MARKER; session-wide `REKEY_CANCEL = 3` (candidate `g + 1`, zero confirm) is honoured only before any direction cuts over and below hard sequence ceilings, preserving unacknowledged generation-`g` data; MARKER/CANCEL crossing, post-cutover cancellation, invalid candidate/confirm/state, or inability to resume fails closed and zeroizes the session | On-path network adversary; desynchronization or premature key switch | [SPEC §3.7] [RFC 6.3.5] [PLAN P1.9] | implemented in integration and host-tested (`aead_transport_rekey_drains_client_and_server_bulk_directions`, `aead_transport_rekey_cancel_valid_in_either_direction_before_cutover`, `aead_transport_rekey_marker_cancel_crossing_fails_closed`, `aead_transport_rekey_never_resumes_cutover_generation`); not on `main`; q35 venue evidence outstanding |
+
+### 9.2 P3 RAS callbacks and binary producers (Phase 24, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| RAS callback spoof and validation resistance: `Tfault_event`/`Rfault_ack` are gated on negotiated `FEAT_RAS_CALLBACKS`, travel on Control with server callback tags `0x8000..=0xFFFE`, an all-zero `FidHandle`, exact 60-byte event and 9-byte ACK bodies, and no TLVs; kind/severity/reserved and `pid == u32::MAX => proc_gen == 0` rules are checked; `source_node_id` must match the bound authenticated peer, and an unbound peer rejects events; malformed input is acknowledged `Invalid` without enqueueing | On-path network adversary; spoofing peer or malformed callback sender | [SPEC §6.1] [RFC 6.1.3, 6.3.7] [PLAN P3.1, P3.2] | implemented in integration and host-tested (`aead_control_proactive_fault_callback_delivers_ras`); not on `main`; q35 venue evidence outstanding |
+| Deduplication, bounded ring overflow, ordered delivery, and lease isolation: events deduplicate by `(subscription_epoch, source_node_id, event_seq)`; a duplicate is ACKed `Accepted` without re-enqueueing; older unseen sequences are `Stale`; the bounded ring discards the oldest info/warning or incoming info/warning (or oldest event for critical when full) and increments a persistent overflow counter; one ordered Control queue and tag/kind correlation prevent producer sequence/write inversion; RAS ACKs never touch lease-broker state; the asynchronous idle callback pump delivers without another RPC | Malicious or unresponsive client; replayer; event-flood resource pressure | [SPEC §6.1, §6.2] [RFC 6.3.7] [PLAN P3.2, P3.3, P3.7] | implemented in integration and host-tested (`aead_control_ras_duplicate_ack_without_reenqueue`, `aead_control_ras_ring_overflow_accounting`, `aead_control_ras_ack_correlation_never_mutates_lease`, `aead_control_concurrent_producers_preserve_sequence_write_order`); not on `main`; q35 venue evidence outstanding |
+| Malformed or truncated OBIN reads fail cleanly: `EXT_OBINARY` is latched per open; versioned bounds-checked binary `/proc/<pid>/status` and binary `/dev/ras/events` (60-byte records) and `/dev/ras/overflow` (8-byte count) reject unaligned offsets, partial/truncated reads, bad magic/version/lengths, and invalid field bounds; ASCII defaults are unchanged; current producer hooks (mesh/union/GPU/migration/RK3588 thermal) publish through `publish_local_event` with placeholder node ids where no authenticated local identity is bound | Malicious local process; malformed device input | [SPEC §6.2] [RFC 4.5.2] [PLAN P3.4, P3.5, P3.6] | implemented in integration and host-tested (`aead_obinary_ras_and_proc_reject_unaligned_or_truncated_reads`, `aead_ras_sources`); hooks are host-tested, not a claim of live hardware sources; general Phase 19 `OBIN-01` producers are not claimed current; not on `main`; q35 venue evidence outstanding |
+
+### 9.3 P4B NUMA-local allocation (Phase 26, integration)
+
+| Protection, as landed | Attacker addressed | Source | Status |
+|------------|--------------------|--------|--------|
+| NUMA placement is a local optimization, not a security boundary: it adds no isolation, encryption, or attestation guarantee and does not alter the hardware MMU boundary or authenticated transport; absent, malformed, or empty firmware topology falls back to domain 0 and single-domain behavior/correctness are unchanged; local shortage falls back to remote memory before eviction or artificial OOM | None (design boundary; not an isolation mechanism) | [SPEC §9] [RFC 9.2.1] [PLAN P4B.1-P4B.3, P4B.6] | implemented in integration and host-tested (`numa_local_allocation_and_remote_fallback`, `numa_single_domain_fallback_is_unchanged`); firmware topology tested with synthetic ACPI/DT fixtures; not on `main`; q35 venue evidence outstanding |
+| Fault-local placement is scoped to out-of-place materialization only: in-place pages stay at their staging cipher-frame placement with `DomainHint::NONE` and are excluded from the guarantee; 2 MiB superpages never span domains; free-to-origin-domain, high-water refill, zeroing, pin exclusion, and eviction are preserved; no NIC-DMA or device-aware placement was added | None (correctness and side-channel hygiene, not a new boundary) | [SPEC §9] [RFC 9.2.1] [PLAN P4B.4, P4B.5] | implemented in integration and host-tested (`numa_out_of_place_fault_frame_is_fault_local`, `numa_superpage_never_spans_domains`, `numa_pin_highwater_eviction_and_zeroing_preserved`, `numa_free_returns_to_origin_domain`); NIC-DMA placement remains future work; not on `main`; q35 venue evidence outstanding |
+
+---
+
 ## Sources
 
 - AC: `docs/plan_r9_architecture_code_compendium_v3_0.md`, the v3.0 architecture compendium
