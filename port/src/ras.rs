@@ -200,6 +200,14 @@ impl RasAck {
 /// One fixed 60-byte userland event record.
 pub type RasEventRecord = [u8; RAS_EVENT_BODY_LEN];
 
+/// Producer hook: publish one local RAS event to the active subscription
+/// fanout.  Returns true when at least one subscribed session accepted it.
+/// P3 replaces this fail-closed P0 skeleton with the real ordered Control
+/// producer queue; sources compile against this signature.
+pub fn publish_local_event(_event: RasEvent) -> bool {
+    false
+}
+
 /// Bounded client event ring implementing the locked overflow policy.
 pub struct RasEventRing {
     capacity: usize,
