@@ -30,7 +30,7 @@ Structure note: the standard granularity band (4-6 phases) would compress this, 
 - 🚧 **v3.4 Storage and Graphics** - Phases 13-14 (storage engine & 2D GPU complete; minimega `PERM-01..05`, manual 300 TiB gate, & Venus 3D `GFX-05` remaining)
 - 🚧 **v4.0 Self-Hosting and Harvey Retirement** - Phases 15-16, 18 (Phase 16 in-repo cutover & Phase 18 post-retirement audit complete; Phase 15 `SELF-03`/`SELF-05` complete, native self-hosting `SELF-01/02/04/06` remaining)
 - **v4.1 Datacenter Discovery, Binary Wire Producers, Telescope & Modern Shell** - Phases 19-20 (planned: Phase 19 `SITE-01`, `OBIN-01`, `TELE-01`; Phase 20 `SHL-01`..`SHL-05` modern `rc`, 24-bit/Nerd Font terminal, native `r9-starship`)
-- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (Phases 21, 22, 24, 26 — P0, P1, P3, P4B — complete on `aead/integration`; Phases 23, 25, 27-30 planned/in progress; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification)
+- **v4.2 9P2000.aead Resilience Program** - Phases 21-30 (Phases 21-27 — P0, P1, P2, P3, P4A, P4B, P5A — complete on `aead/integration`; Phases 28-30 planned/in progress; `AEAD-01`..`AEAD-10`; P6B shared-file reconstruction is future work awaiting a separately locked manifest specification)
 
 Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
@@ -516,23 +516,23 @@ Plans:
 - [x] `20-03` (Wave 3) — Standalone `#![forbid(unsafe_code)]` `examples/r9-starship` crate: standard `starship.toml` parser, presets/palettes/24-bit styles, core + `r9_mesh`/`r9_generation` modules, CLI & `/srv/starship` daemon (`SHL-04`)
 - [x] `20-04` (Wave 4) — `r9pkgs` (`r9-starship`, `r9-nerd-fonts`), `r9-nixcfg` + `nix/modules/r9/` (`programs.rc`, `programs.starship`), `r9-rebuild` (`svc/rc.cfg`, `svc/starship.toml`, `svc/starship.rc`), `nixcfg-parity` & live `aarch64` desktop gate (`SHL-05`)
 
-### v4.2 9P2000.aead Resilience Program (Phases 21, 22, 24, 26 Complete on aead/integration; Phases 23, 25, 27-30 Planned/In Progress)
+### v4.2 9P2000.aead Resilience Program (Phases 21-27 Complete on aead/integration; Phases 28-30 Planned/In Progress)
 
 **Milestone Goal:** Deliver the locked 9P2000.aead resilience program in phases P0-P6C: common protocol foundations, reliable datagram BulkPage, BulkPage multipath, RAS callbacks and binary producers, pager integrity manifests, NUMA-local allocation, lease correctness and durable sync, NVMe burst journal and asynchronous drain, rank-private checkpoint sharding, and I/O forwarding aggregation, without weakening legacy transport or the q35 boot-to-rio golden invariant.
 
 **Documents:** locked specification [`docs/9p2000-aead-improvements-spec.md`](../docs/9p2000-aead-improvements-spec.md); detailed plan [`docs/9p2000-aead-improvements-implementation-plan.md`](../docs/9p2000-aead-improvements-implementation-plan.md); live status [`.planning/aead-execution-dashboard.md`](aead-execution-dashboard.md).
 
-**Execution intake (P0.11, 2026-12-23):** These are new sequential GSD phase numbers 21-30 appended after completed Phases 1-20; no completed phase number is reused and existing execution state is unchanged. Local program labels map to GSD phases as follows. All feature masks default to zero; P0 advertised no feature bit until its implementing phase landed, and the P1/P3 feature bits that have now landed remain default-disabled behind explicit mount/server policy (`IMPLEMENTED_FEATURES = 0`); P4B has no wire feature bit. **P6B (shared-file reconstruction) is future work requiring a separately locked manifest specification; it has no GSD phase number or requirement ID yet.**
+**Execution intake (P0.11, 2026-12-23):** These are new sequential GSD phase numbers 21-30 appended after completed Phases 1-20; no completed phase number is reused and existing execution state is unchanged. Local program labels map to GSD phases as follows. All feature masks default to zero; P0 advertised no feature bit until its implementing phase landed, and the P1/P3/P2/P4A/P5A feature bits that have now landed remain default-disabled behind explicit mount/server policy (`IMPLEMENTED_FEATURES = 0`); P4B has no wire feature bit. **P6B (shared-file reconstruction) is future work requiring a separately locked manifest specification; it has no GSD phase number or requirement ID yet.**
 
 | Local label | GSD phase | Phase title | Requirement | Status |
 |-------------|-----------|-------------|-------------|--------|
 | P0 | 21 | Common Protocol Foundations | AEAD-01 | Complete on `aead/integration` 2026-12-23 (P0.1-P0.11 integrated; P0 gates green twice; feature bits remain zero; owner diff approval/main landing pending) |
 | P1 | 22 | Reliable Datagram BulkPage | AEAD-02 | Complete on `aead/integration` 2026-12-23 (P1.1-P1.10 integrated, commits `fc887b83`..`116c853d`; 11/11 P1 gates green on host with default + scalar backends; feature bits implemented but default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; owner diff approval/main landing pending; q35 venue evidence outstanding) |
-| P2 | 23 | BulkPage Multipath Scheduling and Failover | AEAD-03 | Planned |
+| P2 | 23 | BulkPage Multipath Scheduling and Failover | AEAD-03 | Complete on `aead/integration` 2026-12-23 (P2.1-P2.7 integrated, commits `478198ac`..`c4286256` plus `2c664f1c` registration; 5/5 P2 gates plus integration/unit pins green on host with default + scalar backends; `FEAT_MULTIPATH` implemented but default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; owner diff approval/main landing pending; q35 venue evidence outstanding) |
 | P3 | 24 | RAS Callbacks and Binary Producers | AEAD-04 | Complete on `aead/integration` 2026-12-23 (P3.1-P3.7 integrated, commits `f4e580f1`..`3e8d91a7` plus `b22b308e` registration; 6/6 P3 gates green on host with default + scalar backends; RAS feature bit implemented but default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; owner diff approval/main landing pending; q35 venue evidence outstanding) |
-| P4A | 25 | Pager Integrity Manifests and Recovery | AEAD-05 | Planned |
+| P4A | 25 | Pager Integrity Manifests and Recovery | AEAD-05 | Complete on `aead/integration` 2026-12-23 (P4A.1-P4A.9 integrated, commits `a48b6644`, `ec6b7d7d`..`73b5ee5d` incl. `bdf3f20f`, plus `2c664f1c` registration; 7/7 P4A gates plus scope pin green on host with default + scalar backends; `FEAT_PAGE_MANIFEST` implemented but default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; mount-specific `PageRefetcher` registration remains policy integration; owner diff approval/main landing pending; q35 venue evidence outstanding) |
 | P4B | 26 | NUMA-Local Allocation | AEAD-06 | Complete on `aead/integration` 2026-12-23 (P4B.1-P4B.6 integrated, commits `99d547db`..`9d6bcd73` plus `b22b308e` registration; 6/6 P4B gates green on host with default + scalar backends; local optimization, no wire feature bit; owner diff approval/main landing pending; q35 venue evidence outstanding) |
-| P5A | 27 | Lease Correctness and Durable Sync | AEAD-07 | Planned |
+| P5A | 27 | Lease Correctness and Durable Sync | AEAD-07 | Complete on `aead/integration` 2026-12-23 (P5A.1-P5A.7 integrated, commits `ce347b5d`..`609768d4` incl. `3eb78d00`/`b8fa51d6`, plus `2c664f1c` registration; 5/5 P5A gates green on host with default + scalar backends; `FEAT_BURST_FENCED_WRITES` implemented but default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; P5B NVMe burst journal not implemented; owner diff approval/main landing pending; q35 venue evidence outstanding) |
 | P5B | 28 | NVMe Burst Journal and Asynchronous Drain | AEAD-08 | Planned |
 | P6A | 29 | Rank-Private Checkpoint Sharding | AEAD-09 | Planned |
 | P6C | 30 | I/O Forwarding Aggregation | AEAD-10 | Planned |
@@ -540,11 +540,11 @@ Plans:
 
 - [x] **Phase 21: P0 - Common Protocol Foundations** - exact wire documentation, feature-tail negotiation, detailed ingress outcomes, extension preservation, asynchronous callback infrastructure, and monotonic timer/config primitives; feature bits remain zero/disabled (`AEAD-01`; P0 complete on `aead/integration` 2026-12-23, P0 gates green twice, owner diff approval/main landing pending)
 - [x] **Phase 22: P1 - Reliable Datagram BulkPage** - authenticated cumulative/selective ACKs, Stage-1-verified NACKs, exact-byte retransmission, bounded memory, standalone ACKs, backoff, and safe rekey draining (`AEAD-02`; complete on `aead/integration` 2026-12-23, 11/11 P1 gates green on host, feature bits default-disabled, owner diff approval/main landing pending, q35 venue evidence outstanding)
-- [ ] **Phase 23: P2 - BulkPage Multipath Scheduling and Failover** - four-route table per authenticated `MeshPeer`, per-stream/RPC affinity, one outstanding frame per stream, and exact-inner-packet failover (`AEAD-03`)
+- [x] **Phase 23: P2 - BulkPage Multipath Scheduling and Failover** - four-route table per authenticated `MeshPeer`, per-stream/RPC affinity, one outstanding frame per stream, and exact-inner-packet failover (`AEAD-03`; complete on `aead/integration` 2026-12-23, 5/5 P2 gates plus integration/unit pins green on host, feature bit default-disabled, owner diff approval/main landing pending, q35 venue evidence outstanding)
 - [x] **Phase 24: P3 - RAS Callbacks and Binary Producers** - typed `Tfault_event`/`Rfault_ack` callbacks over Control, bounded client event ring, `/dev/ras` devices, and `EXT_OBINARY` producer paths (`AEAD-04`; complete on `aead/integration` 2026-12-23, 6/6 P3 gates green on host, feature bit default-disabled, owner diff approval/main landing pending, q35 venue evidence outstanding)
-- [ ] **Phase 25: P4A - Pager Integrity Manifests and Recovery** - authority-bound `EXT_PAGE_MANIFEST` digests, ticket sidecars, commit-time verification, quarantine, and out-of-trap refetch (`AEAD-05`)
+- [x] **Phase 25: P4A - Pager Integrity Manifests and Recovery** - authority-bound `EXT_PAGE_MANIFEST` digests, ticket sidecars, commit-time verification, quarantine, and out-of-trap refetch (`AEAD-05`; complete on `aead/integration` 2026-12-23, 7/7 P4A gates plus scope pin green on host, feature bit default-disabled, owner diff approval/main landing pending, q35 venue evidence outstanding)
 - [x] **Phase 26: P4B - NUMA-Local Allocation** - firmware-derived memory domains, domain-aware `port::palloc` pools, local-first allocation with remote fallback, and superpage domain boundaries (`AEAD-06`; complete on `aead/integration` 2026-12-23, 6/6 P4B gates green on host, no wire feature bit, owner diff approval/main landing pending, q35 venue evidence outstanding)
-- [ ] **Phase 27: P5A - Lease Correctness and Durable Sync** - propagated lease generations, exclusive-owner revocation, complete dirty tracking, `EXT_LEASE_FENCE`, and `Tsync`/`Rsync` four-tier durability (`AEAD-07`)
+- [x] **Phase 27: P5A - Lease Correctness and Durable Sync** - propagated lease generations, exclusive-owner revocation, complete dirty tracking, `EXT_LEASE_FENCE`, and `Tsync`/`Rsync` four-tier durability (`AEAD-07`; complete on `aead/integration` 2026-12-23, 5/5 P5A gates green on host, feature bit default-disabled, P5B journal not implemented, owner diff approval/main landing pending, q35 venue evidence outstanding)
 - [ ] **Phase 28: P5B - NVMe Burst Journal and Asynchronous Drain** - persistent block-journal format, flush/FUA propagation, journal-committed synthetic `Rwrite`, bounded drain worker, sticky errors, and recovery/quarantine (`AEAD-08`)
 - [ ] **Phase 29: P6A - Rank-Private Checkpoint Sharding** - deterministic rank/layer selection with domain-separated BLAKE3, compound create-then-stream mutation, and explicit non-reconstruction rule (`AEAD-09`)
 - [ ] **Phase 30: P6C - I/O Forwarding Aggregation** - upstream `ExportVfs` proxy with per-principal isolation, bounded forwarding queues, ordering, durability tiers, and generation fences (`AEAD-10`)
@@ -600,7 +600,7 @@ Plans:
 - `aead_transport_route_failover_replays_identical_inner_packet`
 - `aead_transport_path_epoch_changes_only_on_rekey`
 - `aead_transport_multipath_respects_global_replay_and_byte_windows`
-**Plans**: Planned (not yet decomposed; see implementation plan §6).
+**Plans**: Complete on `aead/integration` 2026-12-23: P2.1-P2.7 integrated (`478198ac`, `234c4aa7`, `dbad09d6`, `c4286256`, `2c664f1c`); 5/5 P2 gates plus integration/unit pins green on host with default + scalar crypto backends; `FEAT_MULTIPATH` implemented but default-disabled behind explicit mount/server policy (`IMPLEMENTED_FEATURES = 0`); owner `port/src` diff approval/main landing pending; q35 venue evidence outstanding.
 
 #### Phase 24: P3 - RAS Callbacks and Binary Producers
 **Goal**: Deliver proactive, typed RAS events over Control without touching lease state, and expose bounded binary telemetry through the Phase 19 `OBIN-01` architecture.
@@ -632,7 +632,7 @@ Plans:
 - `aead_pager_corrupted_ticket_cannot_retry_unchanged`
 - `aead_pager_retiring_generation_mismatch_fails_closed`
 - `aead_pager_manifest_overhead_never_exceeds_msize`
-**Plans**: Planned (not yet decomposed; see implementation plan §8).
+**Plans**: Complete on `aead/integration` 2026-12-23: P4A.1-P4A.9 integrated (`a48b6644`, `ec6b7d7d`, `7b023f97`, `bdf3f20f`, `e954bf35`, `73b5ee5d`, `2c664f1c`); 7/7 P4A gates plus scope pin green on host with default + scalar crypto backends; `FEAT_PAGE_MANIFEST` implemented but default-disabled behind explicit mount/server policy (`IMPLEMENTED_FEATURES = 0`); mount-specific `PageRefetcher` registration remains policy integration and architecture recovery fails closed with `MemoryIntegrityMismatch` when no provider is installed; owner `port/src` diff approval/main landing pending; q35 venue evidence outstanding.
 
 #### Phase 26: P4B - NUMA-Local Allocation
 **Goal**: Add firmware-derived memory domains and local-first consumer-frame allocation without changing correctness or claiming locality for in-place pages.
@@ -663,7 +663,7 @@ Plans:
 - `aead_lease_fenced_write_rejects_stale_client_or_generation`
 - `aead_tsync_success_means_exportvfs_durable_commit`
 - `aead_lease_revoke_timeout_never_emits_false_success`
-**Plans**: Planned (not yet decomposed; see implementation plan §10).
+**Plans**: Complete on `aead/integration` 2026-12-23: P5A.1-P5A.7 integrated (`ce347b5d`, `da90bd06`, `b8fa51d6`, `3eb78d00`, `609768d4`, `2c664f1c`); 5/5 P5A gates green on host with default + scalar crypto backends; `FEAT_BURST_FENCED_WRITES` implemented but default-disabled behind explicit mount/server policy (`IMPLEMENTED_FEATURES = 0`); synchronous writes remain legacy/synchronous and the P5B NVMe burst journal/asynchronous local completion is not implemented; owner `port/src` diff approval/main landing pending; q35 venue evidence outstanding.
 
 #### Phase 28: P5B - NVMe Burst Journal and Asynchronous Drain
 **Goal**: Complete eligible writes after persistent local journal commit, drain asynchronously, and preserve coherence, recovery, and durability under revocation and crashes.
@@ -776,11 +776,11 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 20. Modern `rc` Shell, True-Color / Nerd Font Terminal and Native `starship.toml` Prompt Engine | v4.1 | 4/4 | Complete on `main` (`SHL-01`..`SHL-05`; `tools/nixcfg-parity` 100% PASS, `cargo xtask check`/`test-user` PASS, `audit_licenses.py` 512/512 PASS, `retire-check --strict` 5/5 PASS, `nix run .#boot-r9-smoke` PASS) | 2026-12-19 |
 | 21. P0 - Common Protocol Foundations | v4.2 | P0.1-P0.11 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-01`; 20 commits; P0 gates and full `cargo xtask test` green twice from clean worktrees; feature bits remain zero/disabled; owner diff approval/main landing pending) | 2026-12-23 (integration) |
 | 22. P1 - Reliable Datagram BulkPage | v4.2 | P1.1-P1.10 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-02`; commits `fc887b83`..`116c853d`; 11/11 P1 gates green on host default + scalar; feature bits default-disabled behind explicit policy; owner diff approval/main landing pending; q35 venue evidence outstanding) | 2026-12-23 (integration) |
-| 23. P2 - BulkPage Multipath Scheduling and Failover | v4.2 | 0/TBD | Planned (`AEAD-03`) | - |
+| 23. P2 - BulkPage Multipath Scheduling and Failover | v4.2 | P2.1-P2.7 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-03`; commits `478198ac`..`c4286256` plus `2c664f1c`; 5/5 P2 gates plus integration/unit pins green on host default + scalar; `FEAT_MULTIPATH` default-disabled behind explicit policy; owner diff approval/main landing pending; q35 venue evidence outstanding) | 2026-12-23 (integration) |
 | 24. P3 - RAS Callbacks and Binary Producers | v4.2 | P3.1-P3.7 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-04`; commits `f4e580f1`..`3e8d91a7` plus `b22b308e`; 6/6 P3 gates green on host default + scalar; RAS feature bit default-disabled behind explicit policy; owner diff approval/main landing pending; q35 venue evidence outstanding) | 2026-12-23 (integration) |
-| 25. P4A - Pager Integrity Manifests and Recovery | v4.2 | 0/TBD | Planned (`AEAD-05`) | - |
+| 25. P4A - Pager Integrity Manifests and Recovery | v4.2 | P4A.1-P4A.9 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-05`; commits `a48b6644`, `ec6b7d7d`..`73b5ee5d`, `bdf3f20f`, `2c664f1c`; 7/7 P4A gates plus scope pin green on host default + scalar; `FEAT_PAGE_MANIFEST` default-disabled behind explicit policy; mount-specific `PageRefetcher` registration remains policy integration; owner diff approval/main landing pending; q35 venue evidence outstanding) | 2026-12-23 (integration) |
 | 26. P4B - NUMA-Local Allocation | v4.2 | P4B.1-P4B.6 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-06`; commits `99d547db`..`9d6bcd73` plus `b22b308e`; 6/6 P4B gates green on host default + scalar; local optimization, no wire feature bit; owner diff approval/main landing pending; q35 venue evidence outstanding) | 2026-12-23 (integration) |
-| 27. P5A - Lease Correctness and Durable Sync | v4.2 | 0/TBD | Planned (`AEAD-07`) | - |
+| 27. P5A - Lease Correctness and Durable Sync | v4.2 | P5A.1-P5A.7 complete | Complete on `aead/integration` 2026-12-23 (`AEAD-07`; commits `ce347b5d`..`609768d4` incl. `3eb78d00`/`b8fa51d6`, plus `2c664f1c`; 5/5 P5A gates green on host default + scalar; `FEAT_BURST_FENCED_WRITES` default-disabled behind explicit policy; P5B journal/asynchronous completion not implemented; owner diff approval/main landing pending; q35 venue evidence outstanding) | 2026-12-23 (integration) |
 | 28. P5B - NVMe Burst Journal and Asynchronous Drain | v4.2 | 0/TBD | Planned (`AEAD-08`) | - |
 | 29. P6A - Rank-Private Checkpoint Sharding | v4.2 | 0/TBD | Planned (`AEAD-09`) | - |
 | 30. P6C - I/O Forwarding Aggregation | v4.2 | 0/TBD | Planned (`AEAD-10`) | - |

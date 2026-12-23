@@ -146,36 +146,75 @@ Shared-file rule: P1-core and P3-core both overlap `devmnt/exportfs/aead_loop/ch
 **Wave 1 status note.** P1 (Phase 22), P3 (Phase 24), and P4B (Phase 26) are complete on `aead/integration` 2026-12-23 with host gates green and default/legacy behavior unchanged (P1/P3 feature bits remain default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`; P4B has no wire bit). Owner `port/src` diff approval and `main` landing are pending; q35 boot-to-rio venue evidence is outstanding. Docs: RFC §§4.3/4.4/4.5.1/4.5.2/6.1.2/6.1.3/6.3.5/6.3.6/6.3.7/9.2.1 + Appendix A.1-A.3, `docs/threat-model.md` §9, `HowItWorks.md` Wave 1 subsections.
 
 
-## Wave 2 — P2 / P4A / P5A (dispatched 2026-12-23)
+## Wave 2 — P2 / P4A / P5A (integrated 2026-12-23)
 
-Base: `40c7c9ca` (Wave 1 integrated, P1/P3 gates green twice; P0/P1/P3/P4B docs landed).
+Base: `40c7c9ca` (Wave 1 integrated, P1/P3 gates green twice; P0/P1/P3/P4B docs landed). Wave 2 integration HEAD: `2c664f1c` (`aead/integration`).
 
 | Workstream | Branch / worktree | Owner | Exclusive files | Status |
 |---|---|---|---|---|---|
-| P2 BulkPage multipath | `aead/p2-core` / `/Users/neilskinner/code/r9-wt-aead-p2-core` | P2 owner | `mesh_route.rs`, `chan/reliability.rs`, `devmnt/exportfs/aead_loop/union/mesh` route integration, `aead_p2_multipath.rs` | running |
-| P4A pager integrity core | `aead/p4a-core` / `/Users/neilskinner/code/r9-wt-aead-p4a-core` | P4A core owner | `ds/src/aead_pager.rs`, `pager_bridge.rs`, `chan/{tlv,wire,msg}.rs`, `devmnt/exportfs/aead_loop/segments`, `kproc`, x86_64/aarch64 fault/exec, `aead_p4a_pager.rs` | running |
-| P4A userland manifest codec | `aead/p4a-userland` / `/Users/neilskinner/code/r9-wt-aead-p4a-userland` | P4A userland owner | r9-9p `tlv.rs`, `port/tests/aead_tlv.rs` | running |
-| P5A lease fencing/durable sync core | `aead/p5a-core` / `/Users/neilskinner/code/r9-wt-aead-p5a-core` | P5A core owner | `lease.rs`, `devmnt/exportfs/aead_loop`, `chan/{msg,wire,tlv}.rs`, `ras.rs` hook, `aead_p5a_lease.rs` | running |
-| P5A userland fence/Tsync codecs | `aead/p5a-userland` / `/Users/neilskinner/code/r9-wt-aead-p5a-userland` | P5A userland owner | r9-9p `fcall/serve/tlv.rs` | running |
+| P2 BulkPage multipath | `aead/p2-core` / `/Users/neilskinner/code/r9-wt-aead-p2-core` | P2 owner | `mesh_route.rs`, `chan/reliability.rs`, `devmnt/exportfs/aead_loop/union/mesh` route integration, `aead_p2_multipath.rs` | DONE on `aead/integration` (commits `478198ac`, `234c4aa7`, `dbad09d6`, `c4286256`, `2c664f1c`; 5/5 P2 gates plus integration/unit pins host PASS default + scalar; `FEAT_MULTIPATH` default-disabled/explicit policy; owner port diff approval/main landing pending; q35 venue evidence outstanding) |
+| P4A pager integrity core | `aead/p4a-core` / `/Users/neilskinner/code/r9-wt-aead-p4a-core` | P4A core owner | `ds/src/aead_pager.rs`, `pager_bridge.rs`, `chan/{tlv,wire,msg}.rs`, `devmnt/exportfs/aead_loop/segments`, `kproc`, x86_64/aarch64 fault/exec, `aead_p4a_pager.rs` | DONE on `aead/integration` (commits `a48b6644`, `e954bf35`, `73b5ee5d`, `2c664f1c`; 7/7 P4A gates plus scope pin host PASS default + scalar; `FEAT_PAGE_MANIFEST` default-disabled/explicit policy; mount-specific `PageRefetcher` registration remains policy integration, arch recovery fails closed with `MemoryIntegrityMismatch` when no provider is installed; owner port diff approval/main landing pending; q35 venue evidence outstanding) |
+| P4A userland manifest codec | `aead/p4a-userland` / `/Users/neilskinner/code/r9-wt-aead-p4a-userland` | P4A userland owner | r9-9p `tlv.rs`, `port/tests/aead_tlv.rs` | DONE on `aead/integration` (commits `ec6b7d7d`, `7b023f97`, `bdf3f20f`, `a48b6644`; codec/msize parity PASS) |
+| P5A lease fencing/durable sync core | `aead/p5a-core` / `/Users/neilskinner/code/r9-wt-aead-p5a-core` | P5A core owner | `lease.rs`, `devmnt/exportfs/aead_loop`, `chan/{msg,wire,tlv}.rs`, `ras.rs` hook, `aead_p5a_lease.rs` | DONE on `aead/integration` (commits `3eb78d00`, `609768d4`, `b8fa51d6`, `2c664f1c`; 5/5 P5A gates host PASS default + scalar; `FEAT_BURST_FENCED_WRITES` default-disabled/explicit policy; P5B NVMe burst journal/asynchronous completion not implemented; owner port diff approval/main landing pending; q35 venue evidence outstanding) |
+| P5A userland fence/Tsync codecs | `aead/p5a-userland` / `/Users/neilskinner/code/r9-wt-aead-p5a-userland` | P5A userland owner | r9-9p `fcall/serve/tlv.rs` | DONE on `aead/integration` (commits `ce347b5d`, `da90bd06`, `b8fa51d6`; codec/validation hooks PASS) |
 
-P2, P4A, and P5A share `devmnt.rs`, `exportfs.rs`, `aead_loop.rs`, and `chan/{tlv,wire}.rs` only in separate worktrees; the orchestrator is sole integration owner and will merge P4A then P5A then P2 (or dependency order) with additive resolution. P4B work is already integrated and will continue verification in parallel.
+P2, P4A, and P5A shared `devmnt.rs`, `exportfs.rs`, `aead_loop.rs`, and `chan/{tlv,wire}.rs` only in separate worktrees; the orchestrator merged them additively as sole integration owner. P2/P4A/P5A integration commits landed on `aead/integration` through `2c664f1c`; P4B remains integrated and verified in parallel.
 
-### Wave 2 gate status
+### Wave 2 gate status (P2 5/5 + integration pins, P4A 7/7 + scope pin, P5A 5/5 — all host PASS, default + scalar)
 
-- [ ] P2: `aead_transport_multipath_striping_and_route_failover`
-- [ ] P2: `aead_transport_multipath_one_outstanding_per_stream`
-- [ ] P2: `aead_transport_route_failover_replays_identical_inner_packet`
-- [ ] P2: `aead_transport_path_epoch_changes_only_on_rekey`
-- [ ] P2: `aead_transport_multipath_respects_global_replay_and_byte_windows`
-- [ ] P4A: `aead_pager_catches_post_ingress_dram_bit_flip`
-- [ ] P4A: `aead_pager_manifest_rejects_wrong_identity_index_or_valid_len`
-- [ ] P4A: `aead_pager_short_tail_digest_covers_canonical_zero_suffix`
-- [ ] P4A: `aead_pager_worker_refetch_runs_outside_trap_context`
-- [ ] P4A: `aead_pager_corrupted_ticket_cannot_retry_unchanged`
-- [ ] P4A: `aead_pager_retiring_generation_mismatch_fails_closed`
-- [ ] P4A: `aead_pager_manifest_overhead_never_exceeds_msize`
-- [ ] P5A: `aead_lease_exclusive_grant_and_revoke_roundtrip`
-- [ ] P5A: `aead_lease_ack_validates_tag_kind_qid_generation_and_status`
-- [ ] P5A: `aead_lease_fenced_write_rejects_stale_client_or_generation`
-- [ ] P5A: `aead_tsync_success_means_exportvfs_durable_commit`
-- [ ] P5A: `aead_lease_revoke_timeout_never_emits_false_success`
+- [x] P2: `aead_transport_multipath_striping_and_route_failover`
+- [x] P2: `aead_transport_multipath_one_outstanding_per_stream`
+- [x] P2: `aead_transport_route_failover_replays_identical_inner_packet`
+- [x] P2: `aead_transport_path_epoch_changes_only_on_rekey`
+- [x] P2: `aead_transport_multipath_respects_global_replay_and_byte_windows`
+- [x] P2 support/integration: `aead_p2_main_integration_multipath_eight_streams`, `aead_p2_concurrent_client_and_exportfs_fixtures`, `aead_p2_route_health_updates_mesh_replica_health_without_reclaim`, `aead_transport_multipath_vertical_tracer_two_streams`
+- [x] P4A: `aead_pager_catches_post_ingress_dram_bit_flip`
+- [x] P4A: `aead_pager_manifest_rejects_wrong_identity_index_or_valid_len`
+- [x] P4A: `aead_pager_short_tail_digest_covers_canonical_zero_suffix`
+- [x] P4A: `aead_pager_worker_refetch_runs_outside_trap_context`
+- [x] P4A: `aead_pager_corrupted_ticket_cannot_retry_unchanged`
+- [x] P4A: `aead_pager_retiring_generation_mismatch_fails_closed`
+- [x] P4A: `aead_pager_manifest_overhead_never_exceeds_msize`
+- [x] P4A scope: `p4a_scope_excludes_sparse_lz4_and_migration`
+- [x] P5A: `aead_lease_exclusive_grant_and_revoke_roundtrip`
+- [x] P5A: `aead_lease_ack_validates_tag_kind_qid_generation_and_status`
+- [x] P5A: `aead_lease_fenced_write_rejects_stale_client_or_generation`
+- [x] P5A: `aead_tsync_success_means_exportvfs_durable_commit`
+- [x] P5A: `aead_lease_revoke_timeout_never_emits_false_success`
+
+### Wave 2 verification
+
+| Check | Run 1 | Run 2 | Notes |
+|---|---|---|---|
+| `cargo xtask test-9p` | PASS (`/Users/neilskinner/code/r9/target/aead-wave2-test9p-1.log`, 50 legs / 25 default+scalar pairs) | PASS (`/Users/neilskinner/code/r9/target/aead-wave2-test9p-2.log`, clean `r9-wt-aead-wave2-verify` worktree at `2c664f1c`) | Includes `aead_p2_multipath` 9/9, `aead_p4a_pager` 8/8, `aead_p5a_lease` 5/5 in both backends; zero failures |
+| `cargo xtask test-user` | PASS (`/Users/neilskinner/code/r9/target/aead-wave2-testuser-1.log`, clean `r9-wt-aead-wave2-verify` worktree at `2c664f1c`) | PASS (`/Users/neilskinner/code/r9/target/aead-wave2-testuser-2.log`, same worktree) | r9-9p/r9term codecs and tests; zero failures |
+| `git diff --check` | PASS | PASS | docs landing on `aead/wave2-docs`; no new unsafe sites/modules in Wave2 diffs (UNSAFE-AUDIT unchanged) |
+| q35 boot-to-rio golden | GATE-VENUE/not run | GATE-VENUE/not run | QEMU venue evidence outstanding |
+
+**Wave 2 status note.** P2 (Phase 23), P4A (Phase 25), and P5A (Phase 27) are complete on `aead/integration` 2026-12-23 with host gates green and default/legacy behavior unchanged (P2/P4A/P5A feature bits remain default-disabled behind explicit policy, `IMPLEMENTED_FEATURES = 0`). Owner `port/src` diff approval and `main` landing are pending; q35 boot-to-rio venue evidence is outstanding. Honest limits: P4A mount-specific `PageRefetcher` registration remains policy integration and architecture recovery fails closed with `MemoryIntegrityMismatch` when no provider is installed (direct-frame integration via `aead_loop`/`pager_bridge` APIs); P5A has no persistent journal/asynchronous local completion (P5B remains Phase 28 work), synchronous writes remain legacy/synchronous, and failed-close retention is local in-memory handle/dirty state. P5B/P6A/P6C remain planned and P6B remains future work. Docs: RFC §§4.1/4.5.3/4.5.4/5.2.1/6.1.4/6.2.2/6.3.2/6.3.3/6.3.8/9.1.1 + Appendix A.1-A.3, `docs/threat-model.md` §10, `HowItWorks.md` Wave 2 subsections.
+
+### Wave 2 integration log
+
+| Commit | Source | Contents | Tests |
+|---|---|---|---|
+| `ce347b5d` | `aead/p5a-userland` | P5A userland RED pins: r9-9p Tsync/Rsync and lease fence codecs | RED |
+| `da90bd06` | `aead/p5a-userland` | P5A userland implementation: Tsync/Rsync, fence TLV, validation hooks | userland PASS |
+| `ec6b7d7d` | `aead/p4a-userland` | P4A userland RED pins: r9-9p page-manifest TLV codec | RED |
+| `7b023f97` | `aead/p4a-userland` | P4A userland implementation: page-manifest TLV and 328-byte accounting | userland PASS |
+| `bdf3f20f` | `aead/p4a-userland` | P4A userland helper API alignment | userland PASS |
+| `a48b6644` | `aead/p4a-userland` | P4A port TLV and advisory-skip pins (bit 9 typed, bits 10/11 skipped) | `aead_tlv` PASS |
+| `478198ac` | `aead/p2-core` | P2 RED BulkPage multipath gate pins and route fixtures | RED |
+| `234c4aa7` | `aead/p2-core` | P2 four-route mesh table, rekey-only `path_epoch_le`, local `route_epoch` | P2 pins |
+| `dbad09d6` | `aead/p2-core` | P2 route health integration with soft-mount/union/mesh replica state | P2 pins |
+| `c4286256` | `aead/p2-core` | P2 route-aware BulkPage adapters, one-outstanding tracking, failover fixtures | 5/5 P2 gates host PASS |
+| `e954bf35` | `aead/p4a-core` | P4A RED pager integrity/recovery gate pins | RED |
+| `73b5ee5d` | `aead/p4a-core` | P4A implementation: manifests, sidecars, digest verification, quarantine, out-of-trap recovery, retiring-gen fail-closed | 7/7 P4A gates + scope pin host PASS |
+| `b8fa51d6` | `aead/p5a-core` | r9-9p unassigned advisory-bit fence ordering pin | userland PASS |
+| `3eb78d00` | `aead/p5a-core` | P5A RED lease correctness and durable sync gate pins | RED |
+| `609768d4` | `aead/p5a-core` | P5A implementation: lease grant/revoke/downgrade, fence TLV, Tsync/ExportVfs::sync, dirty/close/revoke barriers, sticky/RAS kind-5 | 5/5 P5A gates host PASS |
+| `2c664f1c` | `aead/integration` | xtask registration: `aead_p2_multipath`, `aead_p4a_pager`, `aead_p5a_lease` (50 legs default/scalar) | host verification |
+| `e17e0fd5` | `aead/wave2-docs` | P2 RFC §4.1/§6.3.2, Appendix A, HowItWorks | docs |
+| `cd4b0110` | `aead/wave2-docs` | P4A RFC §§4.5.3/5.2.1/6.2.2/9.1.1, Appendix A, HowItWorks | docs |
+| `9eb0ad2e` | `aead/wave2-docs` | P5A RFC §§4.5.4/6.1.4/6.3.3/6.3.8, Appendix A, HowItWorks | docs |
+| `58a47e30` | `aead/wave2-docs` | Threat model §10 Wave 2 protections and RFC source update | docs |
+| `488d7d1a` | `aead/wave2-docs` | Clarify P2 route seeding scope, P4A retiring-key cleanup, and r9-9p fence validation scope | docs |
