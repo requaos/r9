@@ -13,9 +13,36 @@ use port::chan::tlv::{
     LEN_STATELESS_CAP, LEN_STREAM_PRIO, TLV_HEADER_LEN,
 };
 use port::chan::{
-    EXT_CAP_TOKEN, EXT_DEADLINE, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
-    EXT_BULK_LAYOUT, EXT_STREAM_PRIO,
+    EXT_BULK_LAYOUT, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_OBINARY, EXT_PAGE_MANIFEST,
+    EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
+
+// The userland r9-9p TLV codec mirrors the port extension rules; reuse it to
+// pin the bit-9 manifest layout while the port core parser lands.
+#[allow(dead_code)]
+mod fcall {
+    pub const EXT_HEADER_LEN: usize = 28;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct VolatilityClass(u8);
+
+    impl VolatilityClass {
+        pub fn from_byte(byte: u8) -> Option<VolatilityClass> {
+            match byte {
+                0x20 | 0x40 | 0x80 => Some(VolatilityClass(byte)),
+                _ => None,
+            }
+        }
+
+        pub fn as_byte(self) -> u8 {
+            self.0
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../sys/src/libstd_r9/examples/r9-9p/src/tlv.rs"]
+mod r9_tlv;
 
 // ---------------------------------------------------------------------------
 // A counting global allocator: per-thread, so parallel tests cannot pollute
@@ -250,8 +277,7 @@ fn aead_tlv_all_128_masks_roundtrip() {
             obinary: mask & EXT_OBINARY != 0,
             stateless_cap: (mask & EXT_STATELESS_CAP != 0).then_some(&stateless),
             bulk_layout: (mask & EXT_BULK_LAYOUT != 0).then(|| ds::bulk::Layout::new(4096, &[0]).unwrap()),
-            sack_nack: None,
-            skipped_advisory_mask: 0,
+            ..Exts::default()
         };
         assert_eq!(exts.mask(), mask, "mask() is the OR of the set fields");
 
@@ -500,8 +526,8 @@ const _: [usize; 6] = [
 
 // --- Plan 06-03 (DIST-13): the advisory ExtMask zone -----------------------
 
-/// An unknown advisory-zone record (bit 10) is skipped cleanly after its
-/// header, order, reserved and padding checks; the known records still parse.
+/// An unknown advisory-zone record (bits 10 and 11) is skipped cleanly after
+/// its header, order, reserved and padding checks; the known records still parse.
 #[test]
 fn aead_tlv_advisory_zone_record_is_skipped() {
     let mut area = Vec::new();
@@ -509,12 +535,371 @@ fn aead_tlv_advisory_zone_record_is_skipped() {
     area.extend_from_slice(&[0, 0, 8, 0]);
     area.extend_from_slice(&5_000_000u64.to_le_bytes());
     area.extend_from_slice(&[0, 0, 0, 0]);
-    // An unknown advisory record, bit 10: type 10, reserved 0, len 4, value 0xA5.
+    // Unknown advisory records, bits 10 and 11 (bit 9 is the typed manifest).
     area.extend_from_slice(&[10, 0, 4, 0, 0xA5, 0x5A, 0x00, 0x00]);
+    area.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
 
-    let exts = tlv::parse(EXT_DEADLINE | (1 << 10), &area)
+    let exts = tlv::parse(EXT_DEADLINE | (1 << 10) | (1 << 11), &area)
         .expect("an unknown advisory record must be skipped, not refused");
     assert_eq!(exts.deadline, Some(5_000_000), "the known deadline still parses");
+    assert_eq!(
+        exts.skipped_advisory_mask,
+        (1 << 10) | (1 << 11),
+        "only the unassigned advisory bits are reported skipped"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4A.1: EXT_PAGE_MANIFEST bit 9 (spec §2.3, §5.2).
+// ---------------------------------------------------------------------------
+
+const MANIFEST_HEADER_LEN: usize = 32;
+const MANIFEST_ENTRY_LEN: usize = 36;
+const MANIFEST_MAX_ENTRIES: usize = 8;
+const MANIFEST_MAX_VALUE_LEN: usize = MANIFEST_HEADER_LEN + MANIFEST_ENTRY_LEN * MANIFEST_MAX_ENTRIES;
+const MANIFEST_RECORD_WORST: usize = (TLV_HEADER_LEN + MANIFEST_MAX_VALUE_LEN).next_multiple_of(8);
+const MANIFEST_VALID_LENS: [u32; 8] = [4096, 1, 17, 2048, 4095, 2, 777, 4096];
+
+fn manifest_digest(i: usize) -> [u8; 32] {
+    std::array::from_fn(|j| (i as u8).wrapping_mul(31).wrapping_add(j as u8))
+}
+
+fn manifest_entries(n: usize) -> Vec<(u32, [u8; 32])> {
+    (0..n).map(|i| (MANIFEST_VALID_LENS[i], manifest_digest(i))).collect()
+}
+
+fn manifest_value(
+    authority_id: u32,
+    qid_path: u64,
+    qid_vers: u32,
+    first_page_index: u64,
+    entries: &[(u32, [u8; 32])],
+) -> Vec<u8> {
+    let mut value = Vec::with_capacity(MANIFEST_HEADER_LEN + MANIFEST_ENTRY_LEN * entries.len());
+    value.push(1);
+    value.push(0);
+    value.extend_from_slice(&authority_id.to_le_bytes());
+    value.extend_from_slice(&qid_path.to_le_bytes());
+    value.extend_from_slice(&qid_vers.to_le_bytes());
+    value.extend_from_slice(&first_page_index.to_le_bytes());
+    value.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    value.extend_from_slice(&0u16.to_le_bytes());
+    value.extend_from_slice(&32u16.to_le_bytes());
+    for (valid_len, digest) in entries {
+        value.extend_from_slice(&valid_len.to_le_bytes());
+        value.extend_from_slice(digest);
+    }
+    value
+}
+
+fn manifest_model(entries: &[(u32, [u8; 32])]) -> Vec<r9_tlv::PageManifestEntry> {
+    entries
+        .iter()
+        .map(|&(valid_len, page_blake3)| r9_tlv::PageManifestEntry { valid_len, page_blake3 })
+        .collect()
+}
+
+fn manifest_fixture(n: usize) -> (r9_tlv::PageManifest, Vec<u8>) {
+    let entries = manifest_entries(n);
+    let manifest = r9_tlv::PageManifest::from_entries(
+        0x1122_3344,
+        0x0102_0304_0506_0708,
+        0x5566_7788,
+        0x1020_3040_5060_7080,
+        &manifest_model(&entries),
+    )
+    .expect("valid manifest");
+    let value = manifest_value(
+        0x1122_3344,
+        0x0102_0304_0506_0708,
+        0x5566_7788,
+        0x1020_3040_5060_7080,
+        &entries,
+    );
+    (manifest, build_record(9, &value))
+}
+
+fn parse_r9_manifest_value(value: &[u8]) -> Result<r9_tlv::Exts, &'static str> {
+    r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &build_record(9, value))
+}
+
+#[test]
+fn aead_tlv_page_manifest_roundtrips_for_one_and_eight_entries() {
+    for n in [1usize, 8] {
+        let (manifest, record) = manifest_fixture(n);
+        assert_eq!(manifest.page_count, n as u16);
+        assert_eq!(manifest.authority_id, 0x1122_3344);
+        assert_eq!(manifest.qid_path, 0x0102_0304_0506_0708);
+        assert_eq!(manifest.qid_vers, 0x5566_7788);
+        assert_eq!(manifest.first_page_index, 0x1020_3040_5060_7080);
+        assert_eq!(manifest.entries().len(), n);
+        for (i, entry) in manifest.entries().iter().enumerate() {
+            assert_eq!(entry.valid_len, MANIFEST_VALID_LENS[i]);
+            assert_eq!(entry.page_blake3, manifest_digest(i));
+        }
+        let entries = manifest_entries(n);
+        let value =
+            manifest_value(0x1122_3344, 0x0102_0304_0506_0708, 0x5566_7788, 0x1020_3040_5060_7080, &entries);
+        assert_eq!(manifest.value_len(), MANIFEST_HEADER_LEN + MANIFEST_ENTRY_LEN * n);
+        assert_eq!(manifest.encode_value().unwrap(), value);
+        assert_eq!(record, build_record(9, &value));
+
+        let expected_len = (TLV_HEADER_LEN + value.len()).next_multiple_of(8);
+        let exts = r9_tlv::Exts { page_manifest: Some(manifest), ..r9_tlv::Exts::default() };
+        assert_eq!(exts.mask(), r9_tlv::EXT_PAGE_MANIFEST);
+        assert_eq!(exts.encoded_len(), expected_len);
+        let mut area = Vec::new();
+        r9_tlv::encode(&exts, &mut area);
+        assert_eq!(area, record);
+        let back = r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &area).unwrap();
+        assert_eq!(back, exts);
+        assert_eq!(back.page_manifest, Some(manifest));
+        // A structurally valid bit-9 record is accepted by the port parser too.
+        assert!(tlv::parse(EXT_PAGE_MANIFEST, &record).is_ok());
+    }
+    assert_eq!(manifest_fixture(1).1.len(), 72, "N=1 record is 72 bytes");
+    assert_eq!(manifest_fixture(8).1.len(), 328, "N=8 record is 328 bytes");
+    assert_eq!(r9_tlv::LEN_PAGE_MANIFEST_MAX, 320);
+    assert_eq!(r9_tlv::RECORD_PAGE_MANIFEST_WORST, 328);
+    assert_eq!(MANIFEST_RECORD_WORST, 328);
+}
+
+#[test]
+fn aead_tlv_page_manifest_preserves_identity_and_indices() {
+    let entries = manifest_entries(2);
+    let identity = (0xa1b2_c3d4u32, 0x1122_3344_5566_7788u64, 0x99aa_bbccu32, 0x0011_2233_4455_6677u64);
+    let value = manifest_value(identity.0, identity.1, identity.2, identity.3, &entries);
+    let parsed = parse_r9_manifest_value(&value).unwrap();
+    let manifest = parsed.page_manifest.unwrap();
+    assert_eq!(manifest.authority_id, identity.0);
+    assert_eq!(manifest.qid_path, identity.1);
+    assert_eq!(manifest.qid_vers, identity.2);
+    assert_eq!(manifest.first_page_index, identity.3);
+    assert_eq!(manifest.page_count, 2);
+    assert_eq!(manifest.entries(), manifest_model(&entries).as_slice());
+
+    for (offset, old, new) in [
+        (2usize, value[2], value[2] ^ 0x01),
+        (6, value[6], value[6] ^ 0x01),
+        (14, value[14], value[14] ^ 0x01),
+        (18, value[18], value[18] ^ 0x01),
+        (68, value[68], 2),
+        (72, value[72], value[72] ^ 0x01),
+        (36, value[36], value[36] ^ 0x01),
+    ] {
+        let mut mutated = value.clone();
+        mutated[offset] = new;
+        assert_ne!(mutated[offset], old);
+        let changed = parse_r9_manifest_value(&mutated).unwrap().page_manifest.unwrap();
+        assert_ne!(changed, manifest, "byte {offset} belongs to a preserved field");
+    }
+}
+
+#[test]
+fn aead_tlv_page_manifest_rejects_bad_header_lengths_and_entries() {
+    let entries = manifest_entries(1);
+    let value = manifest_value(0x1122_3344, 7, 9, 11, &entries);
+    for len in [0usize, 31, 32, 67, 69] {
+        let mut bad = value.clone();
+        if len > bad.len() {
+            bad.resize(len, 0);
+        } else {
+            bad.truncate(len);
+        }
+        assert_eq!(
+            parse_r9_manifest_value(&bad),
+            Err("tlv: wrong value length"),
+            "value len {len}"
+        );
+    }
+    let mut nine = entries.clone();
+    for i in 0..8 {
+        nine.push((100 + i as u32, manifest_digest(i)));
+    }
+    assert_eq!(
+        parse_r9_manifest_value(&manifest_value(0x1122_3344, 7, 9, 11, &nine)),
+        Err("tlv: wrong value length")
+    );
+    let mut two = entries.clone();
+    two.push(entries[0]);
+    let mut mismatch = manifest_value(0x1122_3344, 7, 9, 11, &two);
+    mismatch[26..28].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        parse_r9_manifest_value(&mismatch),
+        Err("tlv: bad page manifest page_count")
+    );
+
+    for (offset, byte, expected) in [
+        (0usize, 0u8, "tlv: bad page manifest version"),
+        (0, 2, "tlv: bad page manifest version"),
+        (1, 1, "tlv: bad page manifest flags"),
+        (26, 2, "tlv: bad page manifest page_count"),
+        (27, 1, "tlv: bad page manifest page_count"),
+        (28, 1, "tlv: bad page manifest reserved"),
+        (30, 31, "tlv: bad page manifest header_len"),
+        (31, 1, "tlv: bad page manifest header_len"),
+    ] {
+        let mut bad = value.clone();
+        bad[offset] = byte;
+        assert_eq!(parse_r9_manifest_value(&bad), Err(expected), "offset {offset} = {byte}");
+    }
+    for valid_len in [0u32, 4097, u32::MAX] {
+        let mut bad = value.clone();
+        bad[32..36].copy_from_slice(&valid_len.to_le_bytes());
+        assert_eq!(
+            parse_r9_manifest_value(&bad),
+            Err("tlv: bad page manifest valid_len"),
+            "valid_len {valid_len}"
+        );
+    }
+    for valid_len in [1u32, 4096] {
+        let mut good = value.clone();
+        good[32..36].copy_from_slice(&valid_len.to_le_bytes());
+        assert!(parse_r9_manifest_value(&good).is_ok(), "valid_len {valid_len} accepted");
+    }
+    assert!(r9_tlv::PageManifest::from_entries(1, 2, 3, 4, &[]).is_err());
+    let mut invalid = manifest_model(&entries);
+    invalid[0].valid_len = 0;
+    assert!(r9_tlv::PageManifest::from_entries(1, 2, 3, 4, &invalid).is_err());
+    invalid[0].valid_len = 4097;
+    assert!(r9_tlv::PageManifest::from_entries(1, 2, 3, 4, &invalid).is_err());
+    let mut manifest = manifest_fixture(1).0;
+    manifest.page_count = 9;
+    assert!(manifest.to_bytes().is_err());
+    manifest.page_count = 1;
+    manifest.entries[0].valid_len = 0;
+    assert!(manifest.to_bytes().is_err());
+}
+
+#[test]
+fn aead_tlv_page_manifest_rejects_truncation_padding_and_order() {
+    let (manifest, record) = manifest_fixture(8);
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &record[..320]),
+        Err("tlv: record value truncated")
+    );
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &record[..record.len() - 1]),
+        Err("tlv: area length is not a multiple of 8")
+    );
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &record[..8]),
+        Err("tlv: record value truncated")
+    );
+    let mut padding = record.clone();
+    *padding.last_mut().unwrap() = 1;
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &padding),
+        Err("tlv: nonzero padding byte")
+    );
+    let mut reserved = record.clone();
+    reserved[1] = 1;
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &reserved),
+        Err("tlv: nonzero reserved byte")
+    );
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &[]),
+        Err("tlv: set bit has no record")
+    );
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_SACK_NACK, &record),
+        Err("tlv: record type not in mask")
+    );
+    let mut duplicate = record.clone();
+    duplicate.extend_from_slice(&record);
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &duplicate),
+        Err("tlv: duplicate record type")
+    );
+    let deadline = build_record(0, &5_000_000u64.to_le_bytes());
+    let mut out_of_order = record.clone();
+    out_of_order.extend_from_slice(&deadline);
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST | r9_tlv::EXT_DEADLINE, &out_of_order),
+        Err("tlv: record type out of order")
+    );
+    assert_eq!(
+        r9_tlv::parse(r9_tlv::EXT_PAGE_MANIFEST, &record).unwrap().page_manifest,
+        Some(manifest)
+    );
+
+    // The port parser still applies the shared framing checks to bit 9.
+    assert!(tlv::parse(EXT_PAGE_MANIFEST, &record).is_ok());
+    assert_eq!(
+        tlv::parse(EXT_PAGE_MANIFEST, &padding).err(),
+        Some("chan: tlv nonzero padding byte")
+    );
+    assert_eq!(
+        tlv::parse(EXT_PAGE_MANIFEST, &reserved).err(),
+        Some("chan: tlv nonzero reserved byte")
+    );
+    assert_eq!(
+        tlv::parse(EXT_PAGE_MANIFEST, &record[..320]).err(),
+        Some("chan: tlv record value truncated")
+    );
+    assert_eq!(
+        tlv::parse(EXT_PAGE_MANIFEST, &[]).err(),
+        Some("chan: tlv set bit has no record")
+    );
+    assert_eq!(
+        tlv::parse(EXT_PAGE_MANIFEST, &duplicate).err(),
+        Some("chan: tlv duplicate record type")
+    );
+    assert_eq!(
+        tlv::parse(EXT_PAGE_MANIFEST | EXT_DEADLINE, &out_of_order).err(),
+        Some("chan: tlv record type out of order")
+    );
+    assert_eq!(
+        tlv::parse(EXT_DEADLINE, &record).err(),
+        Some("chan: tlv record type not in mask")
+    );
+}
+
+#[test]
+fn aead_tlv_page_manifest_advisory_and_worst_case_accounting() {
+    let (manifest, manifest_record) = manifest_fixture(8);
+    let mut area = Vec::new();
+    let exts = r9_tlv::Exts {
+        deadline: Some(5_000_000),
+        sack_nack: Some(r9_tlv::SackNack::default()),
+        page_manifest: Some(manifest),
+        ..r9_tlv::Exts::default()
+    };
+    r9_tlv::encode(&exts, &mut area);
+    assert_eq!(&area[16..16 + 32], &build_record(8, &r9_tlv::SackNack::default().to_bytes())[..]);
+    assert_eq!(&area[48..], &manifest_record[..]);
+    area.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+    area.extend_from_slice(&[11, 0, 4, 0, 0xA5, 0x5A, 0, 0]);
+    let mask = r9_tlv::EXT_DEADLINE
+        | r9_tlv::EXT_SACK_NACK
+        | r9_tlv::EXT_PAGE_MANIFEST
+        | (1 << 10)
+        | (1 << 11);
+    let back = r9_tlv::parse(mask, &area).unwrap();
+    assert_eq!(back.deadline, Some(5_000_000));
+    assert_eq!(back.sack_nack, Some(r9_tlv::SackNack::default()));
+    assert_eq!(back.page_manifest, Some(manifest));
+    assert_eq!(back.skipped_advisory_mask, (1 << 10) | (1 << 11));
+    assert_eq!(
+        back.mask(),
+        r9_tlv::EXT_DEADLINE | r9_tlv::EXT_SACK_NACK | r9_tlv::EXT_PAGE_MANIFEST
+    );
+    assert_eq!(back.encoded_len(), 16 + 32 + 328);
+
+    let exts = r9_tlv::Exts { page_manifest: Some(manifest), ..r9_tlv::Exts::default() };
+    assert_eq!(exts.encoded_len(), 328);
+    let msize = 8192u32;
+    let body_len = 4096usize;
+    let tlv_len = exts.encoded_len();
+    let expected = port::chan::HEADER_LEN
+        + tlv_len
+        + port::chan::HEADER_MAC_LEN
+        + body_len
+        + port::chan::PAYLOAD_MAC_LEN;
+    assert_eq!(port::chan::wire::packet_len(tlv_len, body_len, msize).unwrap(), expected as u32);
+    assert!(port::chan::wire::packet_len(tlv_len, body_len, (expected - 1) as u32).is_err());
+    assert!(MANIFEST_RECORD_WORST <= msize as usize);
 }
 
 /// A deadline of zero is already expired: the relative-budget contract says
