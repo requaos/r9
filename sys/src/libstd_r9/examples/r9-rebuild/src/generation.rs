@@ -2628,18 +2628,19 @@ impl GenerationRoot {
             return Ok(None);
         };
         let pubkey_hex = spec
-            .authority
-            .root_ca_pub
+            .pkg_index_pubkey
             .as_deref()
+            .or(spec.authority.root_ca_pub.as_deref())
             .or(spec.join.root_ca_pub.as_deref())
             .ok_or_else(|| {
                 GenerationError::PackageStore(
-                    "package index requires mesh.authority.rootCaPub or mesh.join.rootCaPub"
+                    "package index requires system.pkgIndexPubkey, mesh.authority.rootCaPub or mesh.join.rootCaPub"
                         .to_owned(),
                 )
             })?;
-        let pubkey = decode_hex32(pubkey_hex)
-            .map_err(|e| GenerationError::PackageStore(format!("root CA public key: {e}")))?;
+        let pubkey = decode_hex32(pubkey_hex).map_err(|e| {
+            GenerationError::PackageStore(format!("package index public key: {e}"))
+        })?;
         let text = fs::read_to_string(&index_path).map_err(|e| {
             GenerationError::PackageStore(format!("{}: {e}", index_path.display()))
         })?;

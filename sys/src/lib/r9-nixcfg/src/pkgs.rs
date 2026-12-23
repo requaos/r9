@@ -337,6 +337,7 @@ pub const CATALOG: &[PackageRecord] = &[
     sys_pkg!("domctl"),
     sys_pkg!("enroll"),
     sys_pkg!("enrollsrv"),
+    sys_pkg!("meshsetup"),
     sys_pkg!("roadssrv"),
     sys_pkg!("crlsync"),
     sys_pkg!("upas"),

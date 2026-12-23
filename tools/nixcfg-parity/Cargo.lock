@@ -251,6 +251,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fossil"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "r9-rbac",
+ "venti",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -391,14 +401,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-rbac"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+]
+
+[[package]]
 name = "r9-rebuild"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "fossil",
  "init",
  "r9-desktop-config",
  "r9-nixcfg",
  "r9-pkgstore",
+ "venti",
  "zeroize",
 ]
 
@@ -528,6 +548,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 
 [[package]]
+name = "structured-zstd"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5541de742174ab5d5309a27acc720e231c4194ebb4a83e3671aaeb8736caad06"
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -572,6 +598,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "venti"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "ds",
+ "structured-zstd",
+]
 
 [[package]]
 name = "version_check"

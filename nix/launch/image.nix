@@ -596,6 +596,7 @@ let
 {
   imports = [ ./${baseNameOf s.userRel} ];
   mesh.join.rootCaPub = lib.mkForce "$PUB";
+  system.pkgIndexPubkey = lib.mkForce "$PUB";
   system.arch = lib.mkForce "${ai.nixArch}";
   boot.kernelProfile = lib.mkForce "${kernelProfile}";
 }

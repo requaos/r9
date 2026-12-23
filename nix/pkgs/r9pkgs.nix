@@ -192,6 +192,7 @@ let
     "beacon"
     "discover"
     "domctl"
+    "domd"
     "enroll"
     "enrollsrv"
     "meshsetup"
@@ -218,6 +219,9 @@ let
     "netmgr"
     "vwhois"
     "webfs"
+    "dmz-web"
+    "dmz-enroll"
+    "dmz-edge"
   ];
 
   toolchainPackages = [
@@ -288,7 +292,15 @@ let
     initrdNames;
 
   systemPackages = map
-    (name: mkPkg {
+    (name:
+      if builtins.elem name [ "domd" "dmz-web" "dmz-enroll" "dmz-edge" ]
+      then mkPkg {
+        inherit name;
+        binary_crate = null;
+        allowed_layers = [ "system" ];
+        bins = [ "/<objtype>/bin/${name}" ];
+      }
+      else mkPkg {
       inherit name;
       allowed_layers = [ "system" ];
       bins =
@@ -307,7 +319,7 @@ let
         else if name == "r9-git" then [ "/<objtype>/bin/r9-git" "/bin/git" ]
         else if name == "r9-starship" then [ "/<objtype>/bin/r9-starship" "/bin/starship" ]
         else binFor name;
-    })
+      })
     systemNames;
 
   systemAliasPackages = [
@@ -467,11 +479,13 @@ let
   role_system_packages =
     { cpuEnable ? false
     , cpuMigrationEnable ? false
+    , gpuEnable ? false
     , gpuInferEnable ? false
     , ventiEnable ? false
     , fossilEnable ? false
     , desktopEnable ? false
     , desktopPlumberEnable ? false
+    , desktopExportRioEnable ? false
     , roadsEnable ? false
     , enrollsrvEnable ? false
     , crlsyncEnable ? false
@@ -480,32 +494,46 @@ let
     , desktopBarEnable ? false
     , desktopFbconsEnable ? false
     , audioMuxEnable ? false
+    , audioExportSinkEnable ? false
     , chatEnable ? false
     , r9slEnable ? false
     , ccAgentAlways ? false
     , autoUpgradeEnable ? false
+    , meshAuthorityEnable ? false
+    , discoverEnable ? false
+    , dmzWebEnable ? false
+    , dmzEnrollEnable ? false
+    , dmzEdgeEnable ? false
     , gitEnable ? false
     , starshipEnable ? false
     , gfx05Enable ? false
     , userPackages ? [ ]
     }:
-    (if cpuEnable then [ "cpusrv" "exportfs" "beacon" ] else [ ])
+    (if meshAuthorityEnable then [ "domd" "exportfs" "beacon" ] else [ ])
+    ++ (if discoverEnable then [ "discover" ] else [ ])
+    ++ (if ventiEnable then [ "ventisrv" "beacon" ] else [ ])
+    ++ (if fossilEnable then [ "fossilsrv" "beacon" ] else [ ])
+    ++ (if cpuEnable then [ "cpusrv" "exportfs" "beacon" ] else [ ])
     ++ (if cpuMigrationEnable then [ "migd" "migctl" ] else [ ])
+    ++ (if gpuEnable then [ "beacon" ] else [ ])
     ++ (if gpuInferEnable then [ "r9-infer" ] else [ ])
-    ++ (if ventiEnable then [ "ventisrv" ] else [ ])
-    ++ (if fossilEnable then [ "fossilsrv" ] else [ ])
     ++ (if desktopEnable then desktop_system_packages else [ ])
     ++ (if desktopPlumberEnable then [ "plumber" "plumb" ] else [ ])
+    ++ (if desktopBarEnable then [ "bar" ] else [ ])
+    ++ (if desktopFbconsEnable then [ "fbcons" ] else [ ])
+    ++ (if desktopExportRioEnable then [ "beacon" ] else [ ])
+    ++ (if audioMuxEnable then [ "audiomux" ] else [ ])
+    ++ (if audioExportSinkEnable then [ "beacon" ] else [ ])
+    ++ (if webfsEnable then [ "webfs" ] else [ ])
+    ++ (if upasEnable then [ "upas" "upas-tools" ] else [ ])
+    ++ (if r9slEnable then [ "r9sl" ] else [ ])
+    ++ (if dmzWebEnable then [ "dmz-web" ] else [ ])
+    ++ (if dmzEnrollEnable then [ "dmz-enroll" ] else [ ])
+    ++ (if dmzEdgeEnable then [ "dmz-edge" ] else [ ])
     ++ (if roadsEnable then [ "roadssrv" ] else [ ])
     ++ (if enrollsrvEnable then [ "enrollsrv" ] else [ ])
     ++ (if crlsyncEnable then [ "crlsync" ] else [ ])
-    ++ (if webfsEnable then [ "webfs" ] else [ ])
-    ++ (if upasEnable then [ "upas" "upas-tools" ] else [ ])
-    ++ (if desktopBarEnable then [ "bar" ] else [ ])
-    ++ (if desktopFbconsEnable then [ "fbcons" ] else [ ])
-    ++ (if audioMuxEnable then [ "audiomux" ] else [ ])
     ++ (if chatEnable then [ "chat-rs" ] else [ ])
-    ++ (if r9slEnable then [ "r9sl" ] else [ ])
     ++ (if ccAgentAlways then [ "r9-cc" ] else [ ])
     ++ (if autoUpgradeEnable then [ "r9-rebuild" ] else [ ])
     ++ (if gitEnable then [ "r9-git" ] else [ ])

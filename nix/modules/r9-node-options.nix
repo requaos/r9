@@ -18,11 +18,13 @@ let
   roleSystemPackages = r9pkgs.role_system_packages {
     cpuEnable = config.services.cpu.enable;
     cpuMigrationEnable = config.services.cpu.migration.enable;
+    gpuEnable = config.services.gpu.enable;
     gpuInferEnable = config.services.gpu.enable && config.services.gpu.inferDaemon.enable;
     ventiEnable = config.services.venti.enable;
     fossilEnable = config.services.fossil.enable;
     desktopEnable = config.services.desktop.enable;
     desktopPlumberEnable = config.services.desktop.plumber.enable;
+    desktopExportRioEnable = config.services.desktop.exportRemoteRio;
     roadsEnable = config.services.roads.enable;
     enrollsrvEnable = config.services.enrollsrv.enable;
     crlsyncEnable = config.services.crlsync.enable;
@@ -31,10 +33,16 @@ let
     desktopBarEnable = config.services.desktop.bar.enable;
     desktopFbconsEnable = config.services.desktop.fbcons.enable;
     audioMuxEnable = config.services.audio.mux.enable;
+    audioExportSinkEnable = config.services.audio.exportSink;
     chatEnable = config.services.chat.enable;
     r9slEnable = config.services.r9sl.enable;
     ccAgentAlways = config.services.ccAgent.enable == "always";
     autoUpgradeEnable = config.system.autoUpgrade.enable;
+    meshAuthorityEnable = config.mesh.authority.enable;
+    discoverEnable = config.mesh.discover.enable;
+    dmzWebEnable = config.services.dmz.web.enable;
+    dmzEnrollEnable = config.services.dmz.enroll.enable;
+    dmzEdgeEnable = config.services.dmz.edge.enable;
     gitEnable = config.programs.git.enable;
     starshipEnable = config.programs.starship.enable;
     gfx05Enable = config.programs.gfx05.enable;
