@@ -1658,3 +1658,78 @@ fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
     assert_eq!(ev.released, Some(h));
     assert_eq!(target.front_content().expect("content").tag, 43);
 }
+
+// P0 RED contract test.
+// Classification: HOST MOCK (PresentQueue + MockFlipTarget + MockGpuFence).
+// Not a device-packet oracle.
+// PHYSICAL HARDWARE GATE PENDING: Orange Pi 5 Pro display presentation path.
+//
+// P0 baseline: FrameSubmission and FlipTarget still carry partial damage rects
+// and PresentQueue forwards them unchanged to the display target. P2 must make
+// FrameSubmission/FlipTarget full-frame operations (or force the full screen
+// internally, never consuming partial rectangles). This test pins the target
+// contract: every scheduled CPU or GPU frame presents complete full-screen
+// damage. Existing partial-damage tests (e.g. the rio-like composition test's
+// exact target.last_damage() assertion) intentionally encode the old partial
+// behavior and conflict with this contract until P2 updates them.
+#[test]
+fn p0_red_full_frame_present_target_damage_contract() {
+    let owner = ctx(1);
+    let mode = small_mode();
+    let mut present = PresentQueue::new(owner, mode, Buffering::Double).expect("present");
+    let mem = memory();
+    let mut target = MockFlipTarget::new(mode, mem.clone());
+    let mut source = MockGpuFence::new();
+    let bounds = full_rect(mode);
+    let left = Rect::from_coords(0, 0, 32, 32);
+    let right = Rect::from_coords(32, 0, 64, 32);
+    let mut observed: Vec<(&'static str, Vec<Rect>)> = Vec::new();
+
+    // CPU-ready frame carrying only left-half scheduling damage.
+    let h_cpu = present.acquire_buffer().expect("acquire cpu");
+    set_tag(&mem, h_cpu, 1);
+    assert_eq!(
+        present
+            .submit_frame(cpu_frame(h_cpu, vec![left]), 1_000)
+            .expect("submit cpu partial"),
+        SubmitOutcome::Ready
+    );
+    let report = present.pump(&mut source, &mut target, 1_001).expect("pump cpu");
+    assert_eq!(report.flips_queued, 1);
+    observed.push(("cpu", target.last_damage()));
+    let ev = present.handle_vblank(&mut target, 16_666_667).expect("vblank cpu").expect("event");
+    assert!(ev.flipped);
+
+    // GPU-ready frame carrying only right-half scheduling damage.
+    let h_gpu = present.acquire_buffer().expect("acquire gpu");
+    set_tag(&mem, h_gpu, 2);
+    let fence = FenceId(10);
+    assert_eq!(
+        present
+            .submit_frame(
+                FrameSubmission {
+                    buffer: h_gpu,
+                    damage: vec![right],
+                    gpu_fence: Some(fence),
+                    out_fence: Some(FenceId(20)),
+                },
+                20_000_000
+            )
+            .expect("submit gpu partial"),
+        SubmitOutcome::PendingGpu
+    );
+    let report = present.pump(&mut source, &mut target, 20_000_001).expect("pump pending");
+    assert_eq!(report.flips_queued, 0);
+    source.complete(fence);
+    let report = present.pump(&mut source, &mut target, 20_000_002).expect("pump gpu");
+    assert_eq!(report.flips_queued, 1);
+    observed.push(("gpu", target.last_damage()));
+    let ev = present.handle_vblank(&mut target, 33_333_333).expect("vblank gpu").expect("event");
+    assert!(ev.flipped);
+
+    assert_eq!(
+        observed,
+        vec![("cpu", vec![bounds]), ("gpu", vec![bounds])],
+        "P2 full-frame contract: target must receive complete full-screen damage, not partial rects"
+    );
+}
