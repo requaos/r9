@@ -56,20 +56,20 @@ P0 specifics:
 
 ## Host-side verification log
 
-Documentation workstream results are filled in for this branch. Code
-workstream rows are placeholders until their owning worktree/integration lead
-runs them; no unrun test is marked passing.
+P0 workstreams are integrated on `main` (registry `bbc4f9cf`, firmware
+`cfd43c96`, FDT `b8460b28`, namespace `9946e630`, docs `74ec8e59`), with
+integration cleanup `87ea8206`, `035436b0`, `235155ad`.
 
 | ID | Scope | Command / check | Result | Date | Notes |
 |---|---|---|---|---|---|
 | P0-DOCS-1 | Documentation/audit workstream | `git diff --check` | PASS | 2026-12-23 | `feat/opi-p0-docs`; no Rust code or tests changed in this workstream |
-| P0-REG-1 | Registry and feature flags | `cargo test -p drivers`; `r9-nixcfg` hardware tests; feature-independence builds | Pending integration | — | Owning worktree `feat/opi-p0-registry`; record commit IDs and two clean passes when run |
-| P0-FW-1 | Firmware packaging | Pinned SHA-256 check, EULA presence, no `libmali`/`librknnrt` check | Pending integration | — | Owning worktree `feat/opi-p0-firmware` |
-| P0-FDT-1 | FDT accelerator inventory | `drivers` `rk3588_accel` tests; read-only/no-MMIO proof | Pending integration | — | Owning worktree `feat/opi-p0-fdt` |
-| P0-NS-1 | Namespace and NPU isolation | `port` namespace/isolation tests; constructed forbidden NPU request tests | Pending integration | — | Owning worktree `feat/opi-p0-namespace`; requires owner `port/src` diff approval before landing |
-| P0-HOST-1 | Full P0 host gate | `cargo xtask check`, `clippy`, `test`, `test-9p`, `test-user`; standalone `drivers`, `port`, `r9-gpui`, `r9-infer` tests | Pending integration | — | Must run twice from clean worktrees after P0 integration |
-| P0-BUILD-1 | Orange Pi build matrix | Each accelerator flag independently on; all-off; ELF absence check | Pending integration | — | All-off must keep SimpleFB and omit unwanted accelerator drivers |
-| P0-AUDIT-1 | Unsafe audit | Measured unsafe inventory for landed P0 code | Pending integration | — | Expected zero new `drivers/` or `port/` unsafe sites; `UNSAFE-AUDIT.md` untouched in docs workstream |
+| P0-REG-1 | Registry and feature flags | `cargo test -p drivers`; `r9-nixcfg` hardware tests; feature-independence builds | PASS | 2026-12-23 | `drivers`: 665 passed; `r9-nixcfg`: 168 lib + 13 hardware + 6 options passed; `drivers`/`aarch64` checks passed for `drv-mali`, `drv-vop2`, `drv-rockchip-hdmi`, `drv-rockchip-dp`, `drv-lt8711uxd`, `drv-rknn` individually and all-off; Nix normalizedSpec default-off verified |
+| P0-FW-1 | Firmware packaging | Pinned SHA-256 check, EULA presence, no `libmali`/`librknnrt` check | PASS | 2026-12-23 | `firmware/mali/check.sh` passed; `sha256sum -c` OK for 282624-byte CSF `a27847ea11f8efb3136340c3ba8aab413ae25145eeb4a7f64ff5edd829a2405b`; EULA `ebedc86d1767186a66dcb59ce8dcb97c5fd9ac10de2adaacad226714e4712f6d`; `nix build .#packages.aarch64-darwin.mali-csffw` verified both installed hashes; no proprietary userspace added |
+| P0-FDT-1 | FDT accelerator inventory | `drivers` `rk3588_accel` tests; read-only/no-MMIO proof | PASS | 2026-12-23 | 9 `rk3588_accel` tests passed twice; pure `#![forbid(unsafe_code)]` parse, no MMIO/clock/reset/power writes; feature-on Orange Pi check passed |
+| P0-NS-1 | Namespace and NPU isolation | `port` namespace/isolation tests; constructed forbidden NPU request tests | PASS | 2026-12-23 | Owner approved `port/src` diff 2026-12-23; namespace 7, backend 4 (`--features test-support`), scanout isolation 1 tests passed; full `port` suite twice green (663 unit passed, 2 ignored) |
+| P0-HOST-1 | Full P0 host gate | `drivers` + `port` tests twice from clean worktrees; `r9-nixcfg` checks | PASS (P0 subset) | 2026-12-23 | Clean detached worktrees at `9946e630`: two `cargo test -p drivers -p port` passes, both green; integration tree `drivers` 665 passed, `port` 663 passed/2 ignored plus all integration suites; full `cargo xtask` gate tracked separately below |
+| P0-BUILD-1 | Orange Pi build matrix | Each accelerator flag independently on; all-off; ELF absence check | PASS | 2026-12-23 | `cargo xtask build --arch aarch64 --config orangepi5pro` passed all-off (`4739eda9…`) and each of `drv-mali`/`drv-vop2`/`drv-rockchip-hdmi`/`drv-rockchip-dp`/`drv-lt8711uxd`/`drv-rknn`; all-off ELF `rk3588_accel` symbols 0, each enabled ELF 12, SimpleFB symbols present (12) in every build |
+| P0-AUDIT-1 | Unsafe audit | Source inspection of landed P0 code | PASS (no new sites) | 2026-12-23 | No new `unsafe` sites in P0 `drivers/` or `port/` code; `port/src/devnpu.rs` is `#![forbid(unsafe_code)]`; `UNSAFE-AUDIT.md` left unchanged pending tree-wide remeasurement |
 | P0-PHYS-1 | Physical Orange Pi 5 Pro | Full physical evidence set | Pending physical | — | No hardware run recorded; host mocks do not satisfy this entry |
 
 ## Physical Orange Pi 5 Pro evidence
