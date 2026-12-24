@@ -35,6 +35,7 @@ pub use notify_r9 as notify;
 
 pub use atlas::{
     AtlasError, AtlasKind, AtlasRect, AtlasStats, AtlasTile, AtlasUpload, GlyphAtlas, GlyphKey,
+    SharedGlyphAtlas,
 };
 pub use composition::{
     ComposedFrame, CompositionLayer, CompositionModel, CompositionStats, CompositionTracker,
@@ -66,7 +67,9 @@ pub use mali::presenter::{
     MaliStats, MaliSubmit, MaliWaitMode, MaliWindowFactory, mali_available,
 };
 pub use platform::{ClipboardItem, GpuStatus, Platform, R9Platform, WindowOptions};
-pub use presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};
+pub use presenter::{
+    GpuWindowFactory, Presentation, PresentedFrame, PresenterError, ScenePresenter,
+};
 pub use scene::{
     DrawCall, MonochromeSprite, PolychromeSprite, PrimitiveKind, Quad, Scene, SceneBatcher,
     SceneError, ScenePipelines, ScenePrimitive, Shadow, Underline, VenusFrame,

@@ -6,6 +6,13 @@
 //! [`MaliNamespaceIo`] implementation; on r9 the real files live in
 //! [`StdMaliIo`]. Blobs are accessed through the namespace's `blob` text
 //! protocol (`alloc`/`free`/`write`/`read` with hex data).
+//!
+//! Production Mali display remains fail-closed: opening requires a readable
+//! `display/mode` line plus a present node, and construction requires a bound
+//! render context. Because no production `MaliDisplayBackend` is published
+//! yet, the live namespace rejects `display/mode`, so [`NamespaceMaliDevice::open`]
+//! and the window factory return unavailable instead of pretending to present.
+//! Mock I/O in tests is protocol-contract evidence only, never hardware proof.
 
 use std::collections::HashMap;
 use std::io;

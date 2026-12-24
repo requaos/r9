@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use r9_draw::{Color, Point, Rectangle};
-use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile, GlyphKey};
+use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile, GlyphAtlas, GlyphKey};
 use r9_gpui::composition::{
     CompositionLayer, CompositionModel, CompositionTracker, CursorImage, DamagePolicy,
     FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainSlotState, SweepOverlay,
@@ -13,7 +13,8 @@ use r9_gpui::composition::{
 };
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{
-    MaliPresenter, MaliPresenterConfig, MaliSubmit, MaliWaitMode, PresenterError, ScenePresenter,
+    MaliPresenter, MaliPresenterConfig, MaliSubmit, MaliWaitMode, Presentation, PresenterError,
+    ScenePresenter,
 };
 
 use mali_support::MockMaliDevice;
@@ -394,6 +395,14 @@ struct RecordingMali {
     state: Rc<RefCell<RecordingState>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MaliEvent {
+    WriteBo(u32),
+    Submit(u64),
+    Wait(u64),
+    Flip(u32, u64),
+}
+
 #[derive(Default)]
 struct RecordingState {
     fail_submit: bool,
@@ -406,6 +415,7 @@ struct RecordingState {
     submits: Vec<MaliSubmit>,
     flips: Vec<(u32, u64)>,
     resets: u32,
+    events: Vec<MaliEvent>,
 }
 
 impl r9_gpui::MaliDevice for RecordingMali {
@@ -428,10 +438,11 @@ impl r9_gpui::MaliDevice for RecordingMali {
 
     fn write_bo(
         &mut self,
-        _bo: &r9_gpui::MaliBo,
+        bo: &r9_gpui::MaliBo,
         _offset: u32,
         _data: &[u8],
     ) -> Result<(), PresenterError> {
+        self.state.borrow_mut().events.push(MaliEvent::WriteBo(bo.id));
         Ok(())
     }
 
@@ -458,18 +469,22 @@ impl r9_gpui::MaliDevice for RecordingMali {
         let fence = st.next_fence;
         st.busy.push((submit.target.id, fence));
         st.submits.push(submit.clone());
+        st.events.push(MaliEvent::Submit(fence));
         Ok(fence)
     }
 
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError> {
         let mut st = self.state.borrow_mut();
         st.waited.push(fence);
+        st.events.push(MaliEvent::Wait(fence));
         st.busy.retain(|(_, pending)| *pending > fence);
         Ok(())
     }
 
     fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError> {
-        self.state.borrow_mut().flips.push((slot, fence));
+        let mut st = self.state.borrow_mut();
+        st.flips.push((slot, fence));
+        st.events.push(MaliEvent::Flip(slot, fence));
         Ok(())
     }
 
@@ -499,7 +514,10 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
     let mut targets = Vec::new();
     for i in 0..6 {
         let frame = presenter.render(&scene).expect("frame");
-        let id = frame.gpu_res_id.expect("gpu target");
+        let Presentation::MaliSlot { slot: id, fence } = frame.presentation else {
+            panic!("expected MaliSlot presentation, got {:?}", frame.presentation);
+        };
+        assert_eq!(fence, i + 1);
         targets.push(id);
         assert_eq!(frame.fence, Some(i + 1));
     }
@@ -517,7 +535,7 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
     // Every render paints and flips the complete target exactly once.
     drop(st);
     let frame = presenter.render(&scene).expect("full frame");
-    assert_eq!(frame.gpu_res_id, Some(targets[0]));
+    assert_eq!(frame.presentation, Presentation::MaliSlot { slot: targets[0], fence: 7 });
     assert_eq!((frame.width, frame.height), (320, 240));
     let st = state.borrow();
     assert_eq!(st.submits.len(), 7);
@@ -528,6 +546,81 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
     assert_eq!(stats.render_calls, 7);
     assert_eq!(stats.frames_rendered, 7);
     assert_eq!(stats.flips, 7);
+}
+
+#[test]
+fn mali_deferred_shared_atlas_update_waits_in_flight_frames_before_atlas_writes() {
+    let state = Rc::new(RefCell::new(RecordingState::default()));
+    let device = RecordingMali { state: Rc::clone(&state) };
+    let atlas = GlyphAtlas::shared_with_size(1, 2, 1024, 1024);
+    let mut presenter = MaliPresenter::with_shared_atlas_and_config(
+        Box::new(device),
+        320,
+        240,
+        MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+        atlas.clone(),
+    )
+    .expect("deferred shared-atlas presenter");
+    let empty_scene = Scene::new(SCREEN);
+    let frame0 = presenter.render(&empty_scene).expect("frame 0");
+    let Presentation::MaliSlot { slot: slot0, fence: fence0 } = frame0.presentation else {
+        panic!("expected MaliSlot, got {:?}", frame0.presentation);
+    };
+    assert_eq!(fence0, 1);
+    assert!(state.borrow().waited.is_empty(), "deferred frame 0 remains in flight");
+
+    let tile = atlas
+        .borrow_mut()
+        .insert(GlyphKey::new(1, 65, 16, AtlasKind::Monochrome), 4, 4, &[0xAA; 16])
+        .expect("shared atlas tile");
+    let mut scene = Scene::new(SCREEN);
+    scene.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+        Rectangle::from_coords(4, 4, 8, 8),
+        tile,
+        Color::WHITE,
+    )));
+    state.borrow_mut().events.clear();
+    let frame1 = presenter.render(&scene).expect("frame 1 with shared-atlas upload");
+    let Presentation::MaliSlot { slot: slot1, fence: fence1 } = frame1.presentation else {
+        panic!("expected MaliSlot, got {:?}", frame1.presentation);
+    };
+    assert_eq!(fence1, 2);
+    assert_eq!(slot1, slot0 + 1, "target rotation is preserved");
+    {
+        let st = state.borrow();
+        let wait_pos = st
+            .events
+            .iter()
+            .position(|event| *event == MaliEvent::Wait(1))
+            .unwrap_or_else(|| panic!("earlier frame fence was not waited: {:?}", st.events));
+        let write_pos = st
+            .events
+            .iter()
+            .position(|event| matches!(event, MaliEvent::WriteBo(_)))
+            .unwrap_or_else(|| panic!("atlas BO was not written: {:?}", st.events));
+        assert!(
+            wait_pos < write_pos,
+            "wait_fence for the in-flight frame must precede the shared-atlas write_bo: {:?}",
+            st.events
+        );
+        assert!(
+            st.events[write_pos..]
+                .iter()
+                .all(|event| !matches!(event, MaliEvent::Wait(_))),
+            "atlas writes must not be followed by an extra wait before submit: {:?}",
+            st.events
+        );
+        assert_eq!(st.waited, vec![1]);
+        assert_eq!(st.submits.len(), 2);
+    }
+    assert_eq!(presenter.stats().fences_waited, 1);
+    assert_eq!(frame1.atlas_uploads, 1);
+
+    // The waited target's pending fence was cleared; later frames keep the
+    // same round-robin schedule without repeating the wait.
+    let frame2 = presenter.render(&empty_scene).expect("frame 2");
+    assert_eq!(frame2.presentation, Presentation::MaliSlot { slot: slot0 + 2, fence: 3 });
+    assert_eq!(state.borrow().waited, vec![1]);
 }
 
 #[test]
@@ -703,7 +796,7 @@ fn mali_presenter_default_single_buffer_keeps_synchronous_contract() {
     assert_eq!(presenter.target_resources(), vec![2]);
     let scene = Scene::new(Rectangle::from_coords(0, 0, 1280, 720));
     let frame = presenter.render(&scene).expect("frame");
-    assert_eq!(frame.gpu_res_id, Some(2));
+    assert_eq!(frame.presentation, Presentation::MaliSlot { slot: 2, fence: 1 });
     assert_eq!(frame.fence, Some(1));
     let st = state.borrow();
     assert_eq!(st.waited, vec![1]);

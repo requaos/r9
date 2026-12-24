@@ -11,7 +11,9 @@ use r9_draw::scroll::{DEV_SCROLL, ScrollLines, read_scroll};
 use crate::display::R9Display;
 use crate::event::{EventLoop, PlatformEvent};
 use crate::geometry::{Bounds, Pixels, Point, Size, px};
-use crate::presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};
+use crate::presenter::{
+    GpuWindowFactory, Presentation, PresentedFrame, PresenterError, ScenePresenter,
+};
 use crate::scene::Scene;
 use crate::software::{SoftwareScenePresenter, SoftwareSurface};
 use crate::wsys::{WsysBackend, bind_gpu_command, resize_command};
@@ -289,7 +291,9 @@ impl R9Window {
     }
 
     fn present_frame(&self, frame: &PresentedFrame) -> Result<(), PresenterError> {
-        if let Some(gpu_res_id) = frame.gpu_res_id {
+        // Only the Venus #G path publishes a Venus resource id. Native Mali/V3D
+        // presenters have already flipped their own target; software has none.
+        if let Presentation::VenusResource(gpu_res_id) = frame.presentation {
             self.present_venus(gpu_res_id, frame.width, frame.height, None)?;
         }
         self.last_frame.replace(Some(frame.clone()));

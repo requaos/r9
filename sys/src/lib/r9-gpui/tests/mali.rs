@@ -13,8 +13,8 @@ use r9_gpui::scene::{
 };
 use r9_gpui::{
     GpuWindowFactory, MaliBo, MaliDevice, MaliDeviceInfo, MaliPresenter, MaliPresenterStats,
-    MaliStats, MaliTextureFormat, MaliWindowFactory, PresenterError, R9Platform, ScenePresenter,
-    WindowOptions, WindowRenderPath, mali_available,
+    MaliStats, MaliTextureFormat, MaliWindowFactory, Presentation, PresenterError, R9Platform,
+    ScenePresenter, WindowOptions, WindowRenderPath, mali_available,
 };
 
 use mali_support::{JobCmd, MockMaliDevice, MockMaliState, decode_job, test_scene};
@@ -110,7 +110,7 @@ fn mali_presenter_renders_textured_scene_with_shadows_and_blending() {
     let frame = presenter.render(&scene).expect("frame 0");
     assert!(!frame.software);
     assert!(frame.uses_gpu());
-    assert_eq!(frame.gpu_res_id, Some(2));
+    assert_eq!(frame.presentation, Presentation::MaliSlot { slot: 2, fence: 1 });
     assert_eq!(frame.width, 1280);
     assert_eq!(frame.height, 720);
     assert_eq!(frame.fence, Some(1));
@@ -609,7 +609,7 @@ fn mali_presenter_multiple_frames_fences_and_optional_present() {
     for fence in 1..=3 {
         let frame = presenter.render(&scene).expect("frame");
         assert_eq!(frame.fence, Some(fence));
-        assert_eq!(frame.gpu_res_id, Some(2));
+        assert_eq!(frame.presentation, Presentation::MaliSlot { slot: 2, fence });
         assert!(frame.uses_gpu());
     }
     {

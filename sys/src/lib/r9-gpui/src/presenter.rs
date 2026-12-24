@@ -7,10 +7,29 @@ use r9_venus::{FenceId, GpuResId};
 
 use crate::scene::{Scene, SceneError};
 
+/// Backend-tagged presentation identity for one rendered frame.
+///
+/// Only `VenusResource` identifiers belong to the Venus `/dev/wsys`
+/// `bind-gpu` namespace; native Mali slots and V3D GPU VAs are flipped by
+/// their own presenters and must never be published as Venus ids.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Presentation {
+    VenusResource(GpuResId),
+    MaliSlot { slot: u32, fence: FenceId },
+    V3dTarget { target: u32, fence: FenceId },
+    SoftwareFrame { width: u32, height: u32 },
+}
+
+impl Presentation {
+    pub fn uses_gpu(self) -> bool {
+        !matches!(self, Self::SoftwareFrame { .. })
+    }
+}
+
 /// What one frame produced.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PresentedFrame {
-    pub gpu_res_id: Option<GpuResId>,
+    pub presentation: Presentation,
     pub width: u32,
     pub height: u32,
     pub fence: Option<FenceId>,
@@ -22,7 +41,7 @@ pub struct PresentedFrame {
 
 impl PresentedFrame {
     pub fn uses_gpu(&self) -> bool {
-        self.gpu_res_id.is_some()
+        self.presentation.uses_gpu()
     }
 }
 

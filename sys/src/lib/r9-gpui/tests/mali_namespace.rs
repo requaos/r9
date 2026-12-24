@@ -13,7 +13,7 @@ use r9_gpui::mali::pipeline::{
 use r9_gpui::scene::{MonochromeSprite, PolychromeSprite, Quad, Scene, ScenePrimitive, Shadow};
 use r9_gpui::{
     MaliBo, MaliDevice, MaliNamespaceIo, MaliPresenter, MaliStats, MaliSubmit, NamespaceMaliDevice,
-    PresenterError, ScenePresenter,
+    Presentation, PresenterError, ScenePresenter,
 };
 
 use mali_support::{JobCmd, decode_job};
@@ -558,6 +558,11 @@ fn namespace_mali_device_rejects_bad_protocol_and_unavailable_device() {
     state.borrow_mut().fail_ctl_read = true;
     assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::NoGpu)));
 
+    // Unpublished production MaliDisplayBackend leaves display/mode absent, so
+    // the namespace factory stays explicitly fail-closed (NoGpu -> software).
+    let (io, _) = MockMaliIo::new("", CTL_BOUND);
+    assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::NoGpu)));
+
     let (io, _) = MockMaliIo::new("mode 0x480@60\n", CTL_BOUND);
     assert!(matches!(NamespaceMaliDevice::with_io(io).err(), Some(PresenterError::Io(_))));
     let (io, _) = MockMaliIo::new("nonsense\n", CTL_BOUND);
@@ -664,7 +669,7 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
     assert!(frame0.uses_gpu());
     assert_eq!(frame0.fence, Some(1));
     assert_eq!(frame0.atlas_uploads, 2);
-    assert_eq!(frame0.gpu_res_id, Some(2));
+    assert_eq!(frame0.presentation, Presentation::MaliSlot { slot: 2, fence: 1 });
     {
         let st = state.borrow();
         assert_eq!(st.submits.len(), 1);
@@ -732,7 +737,7 @@ fn namespace_mali_device_drives_presenter_end_to_end() {
     let frame2 = presenter.render(&scene).expect("frame 2");
     assert_eq!((frame2.width, frame2.height), (640, 480));
     assert_eq!(frame2.fence, Some(3));
-    assert_eq!(frame2.gpu_res_id, Some(5));
+    assert_eq!(frame2.presentation, Presentation::MaliSlot { slot: 5, fence: 3 });
     {
         let st = state.borrow();
         let words: Vec<u32> = st.submits[2]
