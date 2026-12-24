@@ -3,11 +3,11 @@
 //! `DC CIVAC` over the CTR_EL0 data-cache line size, then `DSB ISH` so
 //! the clean/invalidate is complete before the frame is reused.
 
-#[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+#[cfg(any(dev_exec, dev_gpu, platform = "raspi4b", platform = "orangepi5pro"))]
 use core::arch::asm;
 
 /// Clean and invalidate the cache lines covering `[addr, addr + len)`.
-#[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+#[cfg(any(dev_exec, dev_gpu, platform = "raspi4b", platform = "orangepi5pro"))]
 pub fn clean_invalidate_range(addr: usize, len: usize) {
     if len == 0 {
         return;

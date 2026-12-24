@@ -127,6 +127,10 @@ pub trait FrameMemory {
     fn write_row(&mut self, phys: u64, offset: usize, bytes: &[u8]) -> Result<()>;
     fn write32(&mut self, phys: u64, offset: usize, value: u32) -> Result<()>;
     fn read32(&mut self, phys: u64, offset: usize) -> Result<u32>;
+    /// Flush CPU writes to a scanout buffer before the display engine reads it.
+    fn sync_for_device(&mut self, _phys: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,6 +539,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             None,
             mem,
         )?;
+        mem.sync_for_device(front.phys)?;
 
         self.platform.enable_power()?;
         self.platform.enable_clocks()?;
@@ -643,6 +648,7 @@ impl<M: Vop2Mmio, P: Vop2Platform> Vop2Display<M, P> {
             old_cursor_rect,
             mem,
         )?;
+        mem.sync_for_device(target_phys)?;
         self.buffer_cursor_rect[target_slot] = cursor_rect;
         self.mmio
             .write32(CLUSTER0_BASE + CLUSTER_WIN_YRGB_MST, target_phys as u32);

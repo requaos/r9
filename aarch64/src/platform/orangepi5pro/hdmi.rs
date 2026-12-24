@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use port::devdraw::{Framebuffer2D, Rect};
 use port::fdt::{DeviceTree, Node};
 use port::mcslock::{IrqSpinLock, LockNode};
-use port::mem::VirtRange;
+use port::mem::{PhysAddr, VirtRange};
 use port::smp::LockRank;
 use port::Result;
 
@@ -26,7 +26,9 @@ use drivers::vop2::{
     BufferConfig, FrameMemory, Vop2Display, Vop2Mmio, Vop2Platform,
 };
 
-use super::drivers::{BLOCK_2M, Mmio, alloc_contig_dma, map_block};
+use super::drivers::{Mmio, map_block};
+use super::mem::DMA_LOW_LIMIT;
+use crate::pagealloc::{allocate_contiguous_below, deallocate_contiguous};
 
 #[cfg(not(test))]
 use port::println;
@@ -85,7 +87,12 @@ struct OpiFrameMemory {
     back: Mmio,
     front_phys: u64,
     back_phys: u64,
+    front_pa: PhysAddr,
+    back_pa: PhysAddr,
+    front_frames: usize,
+    back_frames: usize,
     len: usize,
+    live: bool,
 }
 
 impl OpiFrameMemory {
@@ -102,6 +109,30 @@ impl OpiFrameMemory {
             return Err("orangepi5pro-hdmi: frame memory access out of range/unaligned");
         }
         Ok(range)
+    }
+
+    fn base_va(&self, phys: u64) -> Result<usize> {
+        if phys == self.front_phys {
+            Ok(self.front.range().start())
+        } else if phys == self.back_phys {
+            Ok(self.back.range().start())
+        } else {
+            Err("orangepi5pro-hdmi: unknown scanout buffer")
+        }
+    }
+
+    fn release(&mut self) {
+        if self.live {
+            deallocate_contiguous(self.back_pa, self.back_frames);
+            deallocate_contiguous(self.front_pa, self.front_frames);
+            self.live = false;
+        }
+    }
+}
+
+impl Drop for OpiFrameMemory {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -124,6 +155,12 @@ impl FrameMemory for OpiFrameMemory {
     fn read32(&mut self, phys: u64, offset: usize) -> Result<u32> {
         let target = self.resolve(phys, offset, 4)?;
         Ok(target.read32(offset))
+    }
+
+    fn sync_for_device(&mut self, phys: u64) -> Result<()> {
+        let va = self.base_va(phys)?;
+        crate::cache::clean_invalidate_range(va, self.len);
+        Ok(())
     }
 }
 
@@ -292,6 +329,7 @@ fn find_hdptx_phy(dt: &DeviceTree<'_>) -> Option<Node> {
 fn allocate_scanout_buffers(
     mode: &Mode,
 ) -> Result<(BufferConfig, BufferConfig, OpiFrameMemory)> {
+    let _ = drivers::vop2::timing_registers(mode)?;
     let stride = u32::from(mode.hactive)
         .checked_mul(4)
         .ok_or("orangepi5pro-hdmi: stride overflow")?;
@@ -302,21 +340,35 @@ fn allocate_scanout_buffers(
         .checked_add(4095)
         .map(|v| v & !4095)
         .ok_or("orangepi5pro-hdmi: frame size overflow")?;
-    if len == 0 || len > BLOCK_2M {
-        return Err("orangepi5pro-hdmi: contiguous scanout double buffer exceeds the single 2 MiB DMA block; no general BO allocator yet");
+    if len == 0 || u64::try_from(len).map_or(true, |len| len > DMA_LOW_LIMIT) {
+        return Err("orangepi5pro-hdmi: scanout frame exceeds the below-DMA-limit window");
     }
-    let front = alloc_contig_dma("hdmi-front", len)?;
-    let back = alloc_contig_dma("hdmi-back", len)?;
+    let (front_pa, front_frames) = allocate_contiguous_below(len, 4096, DMA_LOW_LIMIT)
+        .ok_or("orangepi5pro-hdmi: cannot allocate contiguous front scanout buffer below the DMA limit")?;
+    let (back_pa, back_frames) = match allocate_contiguous_below(len, 4096, DMA_LOW_LIMIT) {
+        Some(alloc) => alloc,
+        None => {
+            deallocate_contiguous(front_pa, front_frames);
+            return Err("orangepi5pro-hdmi: cannot allocate contiguous back scanout buffer below the DMA limit");
+        }
+    };
+    let front_va = crate::param::KZERO + front_pa.addr() as usize;
+    let back_va = crate::param::KZERO + back_pa.addr() as usize;
     let mem = OpiFrameMemory {
-        front: Mmio::new(VirtRange::with_len(front.base_va, len)),
-        back: Mmio::new(VirtRange::with_len(back.base_va, len)),
-        front_phys: front.base_pa,
-        back_phys: back.base_pa,
+        front: Mmio::new(VirtRange::with_len(front_va, len)),
+        back: Mmio::new(VirtRange::with_len(back_va, len)),
+        front_phys: front_pa.addr(),
+        back_phys: back_pa.addr(),
+        front_pa,
+        back_pa,
+        front_frames,
+        back_frames,
         len,
+        live: true,
     };
     Ok((
-        BufferConfig::new(front.base_pa, stride),
-        BufferConfig::new(back.base_pa, stride),
+        BufferConfig::new(front_pa.addr(), stride),
+        BufferConfig::new(back_pa.addr(), stride),
         mem,
     ))
 }

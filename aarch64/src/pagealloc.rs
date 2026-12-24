@@ -402,7 +402,7 @@ pub fn allocate_contiguous(bytes: usize, align: usize) -> Option<(PhysAddr, usiz
         // SAFETY: map_kernel_alias maps this exclusively owned frame r/w at
         // KZERO+PA; the write covers exactly that 4 KiB page.
         unsafe { core::ptr::write_bytes(alias, 0, PAGE_SIZE_4K) };
-        #[cfg(any(dev_exec, dev_gpu, platform = "raspi4b"))]
+        #[cfg(any(dev_exec, dev_gpu, platform = "raspi4b", platform = "orangepi5pro"))]
         crate::cache::clean_invalidate_range(alias as usize, PAGE_SIZE_4K);
     }
     ALLOCATED_FRAMES.fetch_add(frames, Ordering::Relaxed);
@@ -415,6 +415,31 @@ pub fn deallocate_contiguous(first: PhysAddr, frames: usize) {
         let pa = PhysAddr::new(first.addr() + i * FRAME_SIZE as u64);
         let _ = deallocate_physpage(pa);
     }
+}
+
+/// Bounded physically-contiguous allocation whose entire range lies below
+/// `limit` (DMA-visible window). Any run above the limit is freed and retried
+/// up to a fixed bound; failure is clean and leaves no frames held.
+#[allow(dead_code)]
+pub fn allocate_contiguous_below(
+    bytes: usize,
+    align: usize,
+    limit: u64,
+) -> Option<(PhysAddr, usize)> {
+    const MAX_ATTEMPTS: usize = 8;
+    if bytes == 0 || limit == 0 {
+        return None;
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        let (base, frames) = allocate_contiguous(bytes, align)?;
+        let bytes = (frames as u64).checked_mul(FRAME_SIZE as u64);
+        let end = bytes.and_then(|len| base.addr().checked_add(len));
+        if end.is_some_and(|end| end <= limit) {
+            return Some((base, frames));
+        }
+        deallocate_contiguous(base, frames);
+    }
+    None
 }
 
 /// Allocate one 2 MiB-aligned, zeroed block of 512 frames.
