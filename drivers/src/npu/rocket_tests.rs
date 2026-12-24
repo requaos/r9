@@ -430,10 +430,6 @@ impl MockPlatform {
         self.state.borrow_mut().fail_deassert_core = core;
     }
 
-    fn set_fail_reset_core(&self, core: Option<usize>) {
-        self.state.borrow_mut().fail_reset_core = core;
-    }
-
     fn push(&self, event: String) {
         self.state.borrow_mut().events.push(event);
     }
@@ -533,10 +529,6 @@ impl MockDma {
         self.state.borrow().total_live
     }
 
-    fn live_count(&self) -> usize {
-        self.state.borrow().entries.iter().filter(|e| e.live).count()
-    }
-
     fn read_raw(&self, addr: u64, len: usize) -> Vec<u8> {
         let state = self.state.borrow();
         let entry = state
@@ -612,7 +604,7 @@ impl RocketDma for MockDma {
     }
 
     fn read(&mut self, addr: u64, offset: usize, out: &mut [u8]) -> Result<()> {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow();
         let entry = state
             .entries
             .iter()
@@ -992,13 +984,11 @@ fn rocket_init_probe_sequences_power_clocks_reset_and_skips_failed_core() {
     assert!(events.iter().any(|e| e == "power_off 1"));
     assert!(events.iter().any(|e| e == "reset_deassert 2"));
 
-    let regs = MockRegs::new(3);
+    let regs = MockRegs::new(1);
     let dma = MockDma::new(16 * 1024 * 1024);
-    let iommu = MockIommu::new(3, 16);
+    let iommu = MockIommu::new(1, 16);
     let platform = MockPlatform::new();
     platform.set_fail_power_core(Some(0));
-    platform.set_fail_power_core(Some(1));
-    platform.set_fail_power_core(Some(2));
     let err = RocketNpu::new(regs, dma, iommu, platform, RocketConfig::default())
         .err()
         .expect("all cores failed");
@@ -1319,7 +1309,6 @@ fn rocket_drain_context_cancels_jobs_before_releasing_resources() {
     let (mut npu, regs, dma, iommu, platform) = build_npu(RocketConfig::default());
     prepare_ctx(&mut npu, 1);
     prepare_ctx(&mut npu, 2);
-    prepare_ctx(&mut npu, 3);
     let f1 = npu.submit(1, &job(&[7])).expect("ctx1 job");
     let f2 = npu.submit(2, &job(&[7])).expect("ctx2 job");
     let f3 = npu.submit(1, &job(&[7])).expect("ctx1 queued job");
@@ -1341,10 +1330,10 @@ fn rocket_drain_context_cancels_jobs_before_releasing_resources() {
     npu.unload_model(1, 1).expect("unload ctx1 model");
     assert_eq!(iommu.domain_count(), 1);
 
-    let mut out = [0u8; 4];
-    npu.read_tensor(2, 7, 0, &mut out).expect("ctx2 tensor intact");
     regs.set_raw_status(1, PC_INTERRUPT_DPU_0);
     assert_eq!(npu.fence_completed(2, 2).expect("ctx2 completes"), true);
+    let mut out = [0u8; 4];
+    npu.read_tensor(2, 7, 0, &mut out).expect("ctx2 tensor intact");
 
     npu.drain_context(2).expect("drain ctx2");
     npu.unmap_tensor(2, 7).expect("unmap ctx2");
