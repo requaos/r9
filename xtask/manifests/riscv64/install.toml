@@ -1,0 +1,215 @@
+# Minimal riscv64 serial/paqfs installer medium: the initrd root carrying the
+# installer and the minimal base OS for an RV2 serial bring-up.
+schema = 1
+arch = "riscv64"
+image = "install"
+
+[[dir]]
+path = "/adm"
+
+[[dir]]
+path = "/adm/timezone"
+
+[[file]]
+path = "/adm/timezone/local"
+source = "workspace"
+from = "xtask/fixtures/root/adm/timezone/local"
+mode = "0644"
+
+[[file]]
+path = "/adm/users"
+source = "workspace"
+from = "xtask/fixtures/root/adm/users"
+mode = "0644"
+
+[[dir]]
+path = "/bin"
+
+[[dir]]
+path = "/cfg"
+
+[[dir]]
+path = "/cfg/r9"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/env"
+
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/lib"
+
+[[file]]
+path = "/lib/namespace"
+source = "workspace"
+from = "xtask/fixtures/root/build/aarch64/root-tree/lib/namespace"
+mode = "0644"
+
+[[dir]]
+path = "/lib/install-base"
+
+[[dir]]
+path = "/lib/install-base/rc"
+
+[[dir]]
+path = "/lib/install-base/rc/bin"
+
+[[file]]
+path = "/lib/install-base/rc/bin/cpurc"
+source = "workspace"
+from = "xtask/fixtures/root/rc/launch-base/cpurc"
+mode = "0755"
+
+[[file]]
+path = "/lib/install-base/rc/bin/r9-bootstrap"
+source = "workspace"
+from = "xtask/fixtures/root/build/riscv64/r9-bootstrap"
+mode = "0755"
+
+[[file]]
+path = "/lib/install-base/rc/bin/termrc"
+source = "workspace"
+from = "xtask/fixtures/root/rc/launch-base/termrc"
+mode = "0755"
+
+[[dir]]
+path = "/mnt"
+
+[[dir]]
+path = "/n"
+
+[[dir]]
+path = "/n/target"
+
+[[dir]]
+path = "/proc"
+
+[[dir]]
+path = "/rc"
+
+[[dir]]
+path = "/rc/bin"
+
+[[file]]
+path = "/rc/bin/cpurc"
+source = "workspace"
+from = "xtask/fixtures/root/rc/install/cpurc"
+mode = "0755"
+
+[[file]]
+path = "/rc/bin/r9-install-root"
+source = "workspace"
+from = "xtask/fixtures/root/rc/install/r9-install-root"
+mode = "0755"
+
+[[file]]
+path = "/rc/bin/termrc"
+source = "workspace"
+from = "xtask/fixtures/root/rc/install/termrc"
+mode = "0755"
+
+[[dir]]
+path = "/rc/lib"
+
+[[file]]
+path = "/rc/lib/rcmain"
+source = "workspace"
+from = "xtask/fixtures/root/rc/lib/rcmain"
+mode = "0644"
+
+[[dir]]
+path = "/riscv64"
+
+[[dir]]
+path = "/riscv64/bin"
+
+[[file]]
+path = "/riscv64/init"
+source = "rust"
+from = "target/std/riscv64/init.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/bind"
+source = "rust"
+from = "target/std/riscv64/bind.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/cat"
+source = "rust"
+from = "target/std/riscv64/cat.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/factotum"
+source = "rust"
+from = "target/std/riscv64/factotum.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/inst"
+source = "rust"
+from = "target/std/riscv64/inst.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/ls"
+source = "rust"
+from = "target/std/riscv64/ls.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/mount"
+source = "rust"
+from = "target/std/riscv64/mount.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/r9-rebuild"
+source = "rust"
+from = "target/std/riscv64/r9-rebuild.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/ramfs"
+source = "rust"
+from = "target/std/riscv64/ramfs.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/rc"
+source = "rust"
+from = "target/std/riscv64/rc.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/coreutils"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[dir]]
+path = "/root"
+
+[[dir]]
+path = "/srv"
+
+[[dir]]
+path = "/sys"
+
+[[dir]]
+path = "/sys/log"
+
+[[dir]]
+path = "/tmp"
+
+[[dir]]
+path = "/usr"
+
+[[dir]]
+path = "/usr/glenda"

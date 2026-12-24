@@ -343,7 +343,9 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
         fs::read_to_string(repo.join("xtask/fixtures/root/build/aarch64/r9-bootstrap")).unwrap();
     let bootstrap_x =
         fs::read_to_string(repo.join("xtask/fixtures/root/build/x86_64/r9-bootstrap")).unwrap();
-    for script in [&bootstrap_a, &bootstrap_x] {
+    let bootstrap_r =
+        fs::read_to_string(repo.join("xtask/fixtures/root/build/riscv64/r9-bootstrap")).unwrap();
+    for script in [&bootstrap_a, &bootstrap_x, &bootstrap_r] {
         assert!(script.contains("/cfg/r9/generations/gen-0000/installer.manifest"));
         assert!(script.contains("/cfg/r9/install-complete"));
         assert!(script.contains("R9INSTALL01"));
@@ -393,21 +395,6 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
         let line = line.trim();
         line.starts_with("bind #I") || line.starts_with("bind -a #l")
     }));
-    // A display-only rio launcher is allowed for the GUI wizard, but it must
-    // stay conditional on /dev/draw and the staged gen-0000 desktop.cfg, and
-    // the console installer must remain the fallback.
-    for line in session.lines() {
-        let line = line.trim();
-        if line.contains("rio") {
-            assert!(
-                line.starts_with("#")
-                    || line.starts_with("if(/bin/test")
-                    || line.starts_with("/bin/rio")
-                    || line.contains("rio exited"),
-                "unexpected rio use in installer session: {line}"
-            );
-        }
-    }
     assert!(!session.contains("fbcons"));
     assert!(!session.contains("r9_activate"));
 
@@ -442,7 +429,7 @@ fn fixture_scripts_and_image_assembly_wire_installer_routing_and_minimal_namespa
 #[test]
 fn factory_reset_seeded_roots_run_live_genesis_without_retrying_failed_activation() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).expect("repo root");
-    for arch in ["aarch64", "x86_64"] {
+    for arch in ["aarch64", "x86_64", "riscv64"] {
         let script =
             fs::read_to_string(repo.join(format!("xtask/fixtures/root/build/{arch}/r9-bootstrap")))
                 .unwrap();

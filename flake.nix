@@ -880,6 +880,41 @@ EARLY
             xtaskArch = "aarch64";
             archDir = "aarch64";
           };
+          initrd-install-rv64 = pkgs.stdenv.mkDerivation {
+            pname = "r9-initrd-install-rv64";
+            version = self.shortRev or "wip";
+            src = installSource;
+            nativeBuildInputs = [ toolchain ];
+            dontFixup = true;
+            buildPhase = ''
+              runHook preBuild
+              set -euo pipefail
+              export CARGO_NET_OFFLINE=true
+              mkdir -p .cargo
+              cat > .cargo/config.toml <<EOF
+              [source.crates-io]
+              replace-with = "vendored-sources"
+
+              [source.vendored-sources]
+              directory = "${installVendor}"
+              EOF
+              _r9_objcopy=""
+              for _r9_c in ${toolchain}/lib/rustlib/*/bin/llvm-objcopy; do
+                if [ -e "$_r9_c" ]; then _r9_objcopy="$_r9_c"; break; fi
+              done
+              export OBJCOPY="$_r9_objcopy"
+              cargo build --release --locked --package xtask --bin xtask
+              "$PWD/target/release/xtask" image --arch riscv64 --image install \
+                --mkpaqfs ${r9Mkpaqfs}/bin/mkpaqfs
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp target/images/riscv64/install.paq "$out/install.paq"
+              runHook postInstall
+            '';
+          };
           # LB-3 (2026-12-19): the launch base's initrd as a store object —
           # the three-file boot-fossil (boot, fossilsrv, paqfs: no init, no
           # rc; the OS comes from the Fossil root), which the switch and
