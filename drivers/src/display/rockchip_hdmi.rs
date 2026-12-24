@@ -771,6 +771,17 @@ fn validate_preflight(
     })
 }
 
+/// Validate HPD, EDID mode support and TMDS clock before touching hardware;
+/// PHY lock is checked separately once the HDPTX PHY is running.
+pub fn validate_link_preflight(
+    mode: &Mode,
+    edid: &Edid,
+    hpd_stable: bool,
+    bpc: u8,
+) -> Result<LinkValidation> {
+    validate_preflight(mode, edid, hpd_stable, bpc)
+}
+
 pub fn validate_link(
     mode: &Mode,
     edid: &Edid,

@@ -414,15 +414,28 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
     let edid = hdmi.read_edid()?;
     let mode = edid::select_initial_mode(&edid)
         .ok_or("orangepi5pro-hdmi: EDID has no supported initial mode")?;
+    let _preflight = drivers::rockchip_hdmi::validate_link_preflight(
+        &mode,
+        &edid,
+        hdmi.stable_hpd(),
+        8,
+    )?;
     let (front, back, mut mem) = allocate_scanout_buffers(&mode)?;
     let platform = OpiVop2Platform { vop_grf, vo1_grf };
     let mut vop = Vop2Display::new(vop_mmio, platform);
     let blank = Framebuffer2D::new(mode.hactive as u32, mode.vactive as u32, 0x0000_00FF);
     vop.enable(mode, front, back, &blank, &mut mem, now_ns())?;
     let mut phy = HdptxPhy::new(phy_mmio, phy_grf, OpiHdptxPlatform);
-    let validated = {
+    let bring_up = {
         let mut link = OpiHdmiLink { vop: &mut vop };
-        hdmi.bring_up(&mode, &edid, 8, &mut phy, &mut link)?
+        hdmi.bring_up(&mode, &edid, 8, &mut phy, &mut link)
+    };
+    let validated = match bring_up {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = vop.disable();
+            return Err(e);
+        }
     };
     println!(
         "orangepi5pro: native hdmi link active {}x{}@{} tmds={} scrambler={}",

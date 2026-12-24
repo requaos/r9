@@ -613,6 +613,8 @@ fn link_validation_checks_tmds_clock_hpd_edid_mode_and_phy_lock() {
     assert_eq!(ok.tmds_char_rate_hz, 148_500_000);
     assert_eq!(ok.bpc, 8);
     assert!(!ok.scrambler_required);
+    assert_eq!(validate_link_preflight(&Mode::MODE_1080P60, &edid, true, 8), Ok(ok));
+    assert!(validate_link_preflight(&Mode::MODE_1080P60, &edid, false, 8).is_err());
 
     let k4 = validate_link(&Mode::MODE_4K60, &edid, true, true, 8).unwrap();
     assert_eq!(k4.tmds_char_rate_hz, 594_000_000);
