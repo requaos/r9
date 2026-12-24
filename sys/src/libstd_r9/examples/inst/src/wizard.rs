@@ -1014,7 +1014,9 @@ impl WizardCore {
                         self.enabled_contributors.insert(record.id.to_owned());
                     }
                     pkgs::DefaultBehavior::Follows(parent) => {
-                        if self.enabled_contributors.contains(parent) {
+                        if self.enabled_contributors.contains(parent)
+                            && self.contributor_supported(record)
+                        {
                             self.enabled_contributors.insert(record.id.to_owned());
                         } else {
                             self.enabled_contributors.remove(record.id);

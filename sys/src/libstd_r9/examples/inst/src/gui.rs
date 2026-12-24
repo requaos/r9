@@ -9,6 +9,7 @@
 //! host tests drive the same state machine.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use r9_draw::{Color, Rectangle};
@@ -133,7 +134,7 @@ pub enum ButtonId {
     Apply,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ListId {
     Nics,
     Wifi,
@@ -158,6 +159,8 @@ pub enum HitTarget {
     EditorCanvas,
     ScrollbarTrack,
     ScrollbarThumb,
+    ListScrollbarTrack(ListId),
+    ListScrollbarThumb(ListId),
 }
 
 /// The explicit authorization produced by the confirmation page.
@@ -179,6 +182,8 @@ struct ListLayout {
     id: ListId,
     rect: Rectangle,
     rows: Vec<(usize, Rectangle)>,
+    scrollbar: Option<ScrollbarLayout>,
+    max_scroll: usize,
 }
 
 struct DialogLayout {
@@ -194,6 +199,7 @@ struct EditorLayout {
     cancel_rect: Rectangle,
 }
 
+#[derive(Copy, Clone)]
 struct ScrollbarLayout {
     track: Rectangle,
     thumb: Rectangle,
@@ -249,6 +255,8 @@ pub struct InstGui<'a> {
     editor_drag: bool,
     scroll_drag: bool,
     scroll_drag_grab: i32,
+    list_scroll: BTreeMap<ListId, usize>,
+    list_scroll_drag: Option<(ListId, i32)>,
 }
 
 impl<'a> InstGui<'a> {
@@ -296,6 +304,8 @@ impl<'a> InstGui<'a> {
             editor_drag: false,
             scroll_drag: false,
             scroll_drag_grab: 0,
+            list_scroll: BTreeMap::new(),
+            list_scroll_drag: None,
         };
         view.refresh_view();
         view.ensure_focus_visible();
@@ -363,6 +373,7 @@ impl<'a> InstGui<'a> {
         if let Some(list) = list {
             let count = self.list_row_count(list);
             self.cursor = row.min(count.saturating_sub(1));
+            self.ensure_list_cursor_visible(list);
             self.ensure_focus_visible();
         }
     }
@@ -376,6 +387,7 @@ impl<'a> InstGui<'a> {
             }
             if let Control::List(list) = control {
                 self.cursor = self.cursor.min(self.list_row_count(*list).saturating_sub(1));
+                self.ensure_list_cursor_visible(*list);
             }
             self.ensure_focus_visible();
             true
@@ -402,6 +414,18 @@ impl<'a> InstGui<'a> {
             HitTarget::EditorCanvas => layout.editor.as_ref().map(|editor| editor.canvas),
             HitTarget::ScrollbarTrack => layout.scrollbar.as_ref().map(|bar| bar.track),
             HitTarget::ScrollbarThumb => layout.scrollbar.as_ref().map(|bar| bar.thumb),
+            HitTarget::ListScrollbarTrack(list) => layout
+                .lists
+                .iter()
+                .find(|entry| entry.id == *list)
+                .and_then(|entry| entry.scrollbar.as_ref())
+                .map(|bar| bar.track),
+            HitTarget::ListScrollbarThumb(list) => layout
+                .lists
+                .iter()
+                .find(|entry| entry.id == *list)
+                .and_then(|entry| entry.scrollbar.as_ref())
+                .map(|bar| bar.thumb),
         }
     }
 
@@ -661,6 +685,17 @@ impl<'a> InstGui<'a> {
             ListId::Desktop => 7,
             ListId::Rio => 4,
             ListId::StorageDisks => 3,
+            ListId::Packages => {
+                let content_h = (self.height - HEADER_H - FOOTER_H - 18).max(0);
+                let fixed: i32 = self
+                    .page_controls()
+                    .into_iter()
+                    .filter(|control| !matches!(control, Control::List(_)))
+                    .map(|control| self.control_height(&control) + 4)
+                    .sum();
+                let avail = content_h - fixed - LIST_HEADER_H - 6 - 8;
+                ((avail / LIST_ROW_H).max(1) as usize).min(64)
+            }
             _ => 8,
         }
     }
@@ -684,10 +719,28 @@ impl<'a> InstGui<'a> {
         if visible == 0 {
             return (0, 0);
         }
-        let focused = self.focused_control() == Some(Control::List(list));
-        let cursor = if focused { self.cursor.min(count.saturating_sub(1)) } else { 0 };
-        let start = if cursor >= visible { cursor + 1 - visible } else { 0 };
+        let max_start = count.saturating_sub(visible);
+        let start = self.list_scroll.get(&list).copied().unwrap_or(0).min(max_start);
         (start, (start + visible).min(count))
+    }
+
+    fn ensure_list_cursor_visible(&mut self, list: ListId) {
+        let count = self.list_row_count(list);
+        let visible = count.min(self.max_rows_for_list(list));
+        if visible == 0 {
+            return;
+        }
+        let max_start = count.saturating_sub(visible);
+        let mut start = self.list_scroll.get(&list).copied().unwrap_or(0).min(max_start);
+        if self.focused_control() == Some(Control::List(list)) {
+            let cursor = self.cursor.min(count.saturating_sub(1));
+            if cursor < start {
+                start = cursor;
+            } else if cursor >= start + visible {
+                start = cursor + 1 - visible;
+            }
+        }
+        self.list_scroll.insert(list, start.min(max_start));
     }
 
     fn button_label(&self, button: ButtonId, _control: &Control) -> String {
@@ -1011,6 +1064,36 @@ impl<'a> InstGui<'a> {
             if let Control::List(list) = &control {
                 let count = self.list_row_count(*list);
                 let (start, end) = self.list_window(*list, count);
+                let visible = end.saturating_sub(start);
+                let max_scroll = count.saturating_sub(visible);
+                let scrollbar = if max_scroll > 0 && visible > 0 {
+                    let track = Rectangle::from_coords(
+                        rect.max.x - 10,
+                        rect.min.y + LIST_HEADER_H,
+                        rect.max.x - 2,
+                        rect.max.y - 3,
+                    );
+                    let view_h = visible.max(1) as i64;
+                    let total_h = count.max(1) as i64;
+                    let thumb_h = ((i64::from(track.dy()) * view_h) / total_h)
+                        .clamp(24, i64::from(track.dy().max(1))) as i32;
+                    let travel = (track.dy() - thumb_h).max(0);
+                    let thumb_y = track.min.y
+                        + ((i64::from(travel) * start.min(max_scroll) as i64)
+                            / max_scroll.max(1) as i64) as i32;
+                    Some(ScrollbarLayout {
+                        track,
+                        thumb: Rectangle::from_coords(
+                            track.min.x,
+                            thumb_y,
+                            track.max.x,
+                            thumb_y + thumb_h,
+                        ),
+                    })
+                } else {
+                    None
+                };
+                let row_right = if scrollbar.is_some() { rect.max.x - 14 } else { rect.max.x - 4 };
                 let mut rows = Vec::new();
                 let row_area_y = rect.min.y + LIST_HEADER_H;
                 for (slot, row) in (start..end).enumerate() {
@@ -1020,12 +1103,12 @@ impl<'a> InstGui<'a> {
                         Rectangle::from_coords(
                             rect.min.x + 4,
                             ry,
-                            rect.max.x - 4,
+                            row_right,
                             ry + LIST_ROW_H - 2,
                         ),
                     ));
                 }
-                lists.push(ListLayout { id: *list, rect, rows });
+                lists.push(ListLayout { id: *list, rect, rows, scrollbar, max_scroll });
             }
             controls.push(LayoutControl { control, rect });
             y += height + 4;
@@ -1205,6 +1288,8 @@ impl<'a> InstGui<'a> {
         self.page_scroll = 0;
         self.field_cursor = 0;
         self.desktop_cursor = 0;
+        self.list_scroll.clear();
+        self.list_scroll_drag = None;
         if page != Page::Welcome {
             self.core.step = page.to_core_step();
         }
@@ -1952,6 +2037,7 @@ impl<'a> InstGui<'a> {
         match key {
             "up" => {
                 self.cursor = self.cursor.saturating_sub(1).min(count.saturating_sub(1));
+                self.ensure_list_cursor_visible(list);
                 self.ensure_focus_visible();
                 GuiAction::Changed
             }
@@ -1959,15 +2045,18 @@ impl<'a> InstGui<'a> {
                 if count > 0 {
                     self.cursor = (self.cursor + 1).min(count - 1);
                 }
+                self.ensure_list_cursor_visible(list);
                 self.ensure_focus_visible();
                 GuiAction::Changed
             }
             "home" => {
                 self.cursor = 0;
+                self.ensure_list_cursor_visible(list);
                 GuiAction::Changed
             }
             "end" => {
                 self.cursor = count.saturating_sub(1);
+                self.ensure_list_cursor_visible(list);
                 GuiAction::Changed
             }
             "space" | "enter" => self.activate_list_row(list, self.cursor),
@@ -2366,6 +2455,10 @@ impl<'a> InstGui<'a> {
             } else {
                 w.list_row(*rect, &primary, &secondary, selected, selected, checked);
             }
+        }
+        if let Some(bar) = &list.scrollbar {
+            w.fill(bar.track, Color(0xDDE3_EBFF));
+            w.fill(bar.thumb, ACCENT);
         }
     }
 
@@ -2872,6 +2965,14 @@ impl<'a> InstGui<'a> {
         let in_content = layout.content.contains_point(x, y);
         if in_content {
             for list in &layout.lists {
+                if let Some(bar) = &list.scrollbar {
+                    if bar.thumb.contains_point(x, y) {
+                        return Some(HitTarget::ListScrollbarThumb(list.id));
+                    }
+                    if bar.track.contains_point(x, y) {
+                        return Some(HitTarget::ListScrollbarTrack(list.id));
+                    }
+                }
                 for (row, rect) in &list.rows {
                     if rect.contains_point(x, y) {
                         return Some(HitTarget::ListRow(list.id, *row));
@@ -2906,6 +3007,8 @@ impl<'a> InstGui<'a> {
             Some(HitTarget::EditorCancel) => self.editor_cancel(),
             Some(HitTarget::ScrollbarThumb) => self.scrollbar_start_drag(y),
             Some(HitTarget::ScrollbarTrack) => self.scrollbar_track_page(y),
+            Some(HitTarget::ListScrollbarThumb(list)) => self.list_scrollbar_start_drag(list, y),
+            Some(HitTarget::ListScrollbarTrack(list)) => self.list_scrollbar_track_page(list, y),
             Some(HitTarget::EditorCanvas) => {
                 let Some((cx, cy)) = self.editor_canvas_coords(x, y) else {
                     return GuiAction::None;
@@ -2932,6 +3035,8 @@ impl<'a> InstGui<'a> {
                 if let Some(focus) = self.controls_index(&Control::List(list)) {
                     self.focus = focus;
                 }
+                self.cursor = row;
+                self.ensure_list_cursor_visible(list);
                 self.activate_list_row(list, row)
             }
             Some(HitTarget::Control(control)) => {
@@ -3006,6 +3111,62 @@ impl<'a> InstGui<'a> {
         self.set_page_scroll(scroll)
     }
 
+    fn list_scrollbar_start_drag(&mut self, list: ListId, y: i32) -> GuiAction {
+        let layout = self.compute_layout();
+        let Some(entry) = layout.lists.iter().find(|entry| entry.id == list) else {
+            return GuiAction::None;
+        };
+        let Some(bar) = entry.scrollbar else { return GuiAction::None };
+        self.list_scroll_drag =
+            Some((list, (y - bar.thumb.min.y).clamp(0, bar.thumb.dy().max(1))));
+        GuiAction::None
+    }
+
+    fn list_scrollbar_track_page(&mut self, list: ListId, y: i32) -> GuiAction {
+        let layout = self.compute_layout();
+        let Some(entry) = layout.lists.iter().find(|entry| entry.id == list) else {
+            return GuiAction::None;
+        };
+        let Some(bar) = entry.scrollbar else { return GuiAction::None };
+        let page = entry.rows.len().max(1) as i32;
+        let direction = if y < bar.thumb.min.y { -1 } else { 1 };
+        let current = self.list_scroll.get(&list).copied().unwrap_or(0).min(entry.max_scroll);
+        let next = (current as i32 + direction * page)
+            .clamp(0, entry.max_scroll.min(i32::MAX as usize) as i32)
+            as usize;
+        if next != current {
+            self.list_scroll.insert(list, next);
+            GuiAction::Changed
+        } else {
+            GuiAction::None
+        }
+    }
+
+    fn drag_list_scrollbar(&mut self, list: ListId, grab: i32, y: i32) -> GuiAction {
+        let layout = self.compute_layout();
+        let Some(entry) = layout.lists.iter().find(|entry| entry.id == list) else {
+            return GuiAction::None;
+        };
+        let Some(bar) = entry.scrollbar else { return GuiAction::None };
+        let track = bar.track;
+        let thumb_h = bar.thumb.dy();
+        let travel = (track.dy() - thumb_h).max(0);
+        let thumb_y = (y - grab).clamp(track.min.y, track.max.y - thumb_h);
+        let scroll = if travel > 0 {
+            ((i64::from(thumb_y - track.min.y) * entry.max_scroll as i64)
+                / i64::from(travel)) as usize
+        } else {
+            0
+        };
+        let current = self.list_scroll.get(&list).copied().unwrap_or(0);
+        if scroll != current {
+            self.list_scroll.insert(list, scroll.min(entry.max_scroll));
+            GuiAction::Changed
+        } else {
+            GuiAction::None
+        }
+    }
+
     pub fn handle_mouse_down(&mut self, event: &MouseDownEvent) -> GuiAction {
         if event.button != MouseButton::Left {
             return GuiAction::None;
@@ -3032,6 +3193,10 @@ impl<'a> InstGui<'a> {
     }
 
     pub fn handle_mouse_move(&mut self, event: &MouseMoveEvent) -> GuiAction {
+        if let Some((list, grab)) = self.list_scroll_drag {
+            let y = event.position.y.0.round() as i32;
+            return self.drag_list_scrollbar(list, grab, y);
+        }
         if self.scroll_drag {
             let y = event.position.y.0.round() as i32;
             return self.drag_scrollbar(y);
@@ -3058,6 +3223,9 @@ impl<'a> InstGui<'a> {
     }
 
     pub fn handle_mouse_up(&mut self, event: &MouseUpEvent) -> GuiAction {
+        if self.list_scroll_drag.take().is_some() {
+            return GuiAction::None;
+        }
         if self.scroll_drag {
             self.scroll_drag = false;
             return GuiAction::None;
@@ -3081,6 +3249,26 @@ impl<'a> InstGui<'a> {
         GuiAction::None
     }
 
+    fn scroll_list_by(&mut self, list: ListId, delta: i32) -> Option<GuiAction> {
+        let count = self.list_row_count(list);
+        let visible = count.min(self.max_rows_for_list(list));
+        if visible == 0 {
+            return None;
+        }
+        let max_start = count.saturating_sub(visible);
+        if max_start == 0 {
+            return None;
+        }
+        let current = self.list_scroll.get(&list).copied().unwrap_or(0).min(max_start);
+        let next = (current as i32 - delta).clamp(0, max_start as i32) as usize;
+        if next != current {
+            self.list_scroll.insert(list, next);
+            Some(GuiAction::Changed)
+        } else {
+            Some(GuiAction::None)
+        }
+    }
+
     pub fn handle_scroll(&mut self, lines: f32) -> GuiAction {
         let delta = lines.round() as i32;
         if self.page() == Page::Review {
@@ -3092,8 +3280,29 @@ impl<'a> InstGui<'a> {
             }
             return GuiAction::None;
         }
+        if let Some(Control::List(list)) = self.focused_control()
+            && let Some(action) = self.scroll_list_by(list, delta)
+        {
+            return action;
+        }
         let next = (self.page_scroll - delta * 18).max(0);
         self.set_page_scroll(next)
+    }
+
+    pub fn handle_scroll_at(&mut self, lines: f32, x: i32, y: i32) -> GuiAction {
+        let delta = lines.round() as i32;
+        let hovered = self
+            .compute_layout()
+            .lists
+            .iter()
+            .find(|entry| entry.max_scroll > 0 && entry.rect.contains_point(x, y))
+            .map(|entry| entry.id);
+        if let Some(list) = hovered
+            && let Some(action) = self.scroll_list_by(list, delta)
+        {
+            return action;
+        }
+        self.handle_scroll(lines)
     }
 
     /// Feed one translated platform event (keyboard, pointer, wheel).
@@ -3108,7 +3317,9 @@ impl<'a> InstGui<'a> {
                     ScrollDelta::Lines { y, .. } => y,
                     ScrollDelta::Pixels { y, .. } => y / 12.0,
                 };
-                self.handle_scroll(lines)
+                let x = wheel.position.x.0.round() as i32;
+                let y = wheel.position.y.0.round() as i32;
+                self.handle_scroll_at(lines, x, y)
             }
             _ => GuiAction::None,
         }

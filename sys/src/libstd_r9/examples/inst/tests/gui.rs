@@ -875,6 +875,56 @@ fn gui_package_source_remote_fields_update_core_package_source_state() {
 }
 
 #[test]
+fn packages_list_fills_the_window_and_wheel_scrolls_with_a_list_scrollbar() {
+    let mut core = new_core("package-list-scroll");
+    let mut view = InstGui::new(&mut core, 1180, 760);
+    navigate(&mut view, Page::Packages);
+    let rows = view.state().package_rows().to_vec();
+    let coreutils = rows.iter().position(|row| row.id == "coreutils").expect("coreutils");
+    assert!(rows.iter().any(|row| row.id == "games"));
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Packages, coreutils)).is_some());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Packages, 0)).is_some());
+    let thumb = view
+        .hit_rect(&HitTarget::ListScrollbarThumb(ListId::Packages))
+        .expect("list scrollbar thumb");
+    let track = view
+        .hit_rect(&HitTarget::ListScrollbarTrack(ListId::Packages))
+        .expect("list scrollbar track");
+    let list = view
+        .hit_rect(&HitTarget::Control(Control::List(ListId::Packages)))
+        .expect("packages list");
+    assert!(thumb.max.y - thumb.min.y >= 24);
+    assert!(track.min.y <= thumb.min.y && thumb.max.y <= track.max.y);
+
+    let x = (list.min.x + list.max.x) / 2;
+    let y = (list.min.y + list.max.y) / 2;
+    assert_eq!(view.handle_scroll_at(-10.0, x, y), GuiAction::Changed);
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Packages, 0)).is_none());
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Packages, 10)).is_some());
+
+    // Dragging the list thumb back to the top restores the first rows.
+    let thumb = view.hit_rect(&HitTarget::ListScrollbarThumb(ListId::Packages)).unwrap();
+    let track = view.hit_rect(&HitTarget::ListScrollbarTrack(ListId::Packages)).unwrap();
+    let drag_x = (thumb.min.x + thumb.max.x) / 2;
+    let drag_y = (thumb.min.y + thumb.max.y) / 2;
+    let _ = view.handle_click(drag_x, drag_y);
+    let top_y = track.min.y;
+    let top = r9_gpui::Point::new(r9_gpui::px(drag_x as f32), r9_gpui::px(top_y as f32));
+    let _ = view.handle_mouse_move(&MouseMoveEvent {
+        position: top,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    let _ = view.handle_mouse_up(&MouseUpEvent {
+        button: MouseButton::Left,
+        position: top,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    });
+    assert!(view.hit_rect(&HitTarget::ListRow(ListId::Packages, 0)).is_some());
+}
+
+#[test]
 fn graphical_display_requires_the_window_system_serving_wsys() {
     // The gen-0000 installer session on raspi4b has #i bound at /dev/draw
     // but no rio serving /dev/wsys: draw alone must not select the GUI.
