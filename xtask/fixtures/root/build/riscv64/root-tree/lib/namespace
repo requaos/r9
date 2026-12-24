@@ -1,0 +1,9 @@
+# /lib/namespace for the riscv64 paqfs installer medium: the initrd tree is
+# the root server, so the bin binds name the staged riscv64 bin directory.
+bind #c /dev
+bind #d /fd
+bind -c #e /env
+bind #p /proc
+bind -c #s /srv
+bind /riscv64/bin /bin
+bind -a /rc/bin /bin

@@ -36,3 +36,12 @@ path = "/init"
 source = "rust"
 from = "target/std/riscv64/rhello.elf"
 mode = "0755"
+
+[[dir]]
+path = "/env"
+
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/srv"

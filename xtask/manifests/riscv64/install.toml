@@ -46,7 +46,7 @@ path = "/lib"
 [[file]]
 path = "/lib/namespace"
 source = "workspace"
-from = "xtask/fixtures/root/build/aarch64/root-tree/lib/namespace"
+from = "xtask/fixtures/root/build/riscv64/root-tree/lib/namespace"
 mode = "0644"
 
 [[dir]]

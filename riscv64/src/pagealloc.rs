@@ -6,6 +6,7 @@
 //! DMA pool.  Allocation descends from the top of RAM and returned frames
 //! go on a free list.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use port::mcslock::Lock;
@@ -22,6 +23,8 @@ struct FramePool {
     /// Lower edge of the current interval's unconsumed span.
     cursor: u64,
     free: Vec<u64>,
+    /// Shared-frame holder counts above the implicit first holder.
+    shared: BTreeMap<u64, u32>,
 }
 
 impl FramePool {
@@ -57,7 +60,7 @@ impl FramePool {
         intervals.sort_unstable();
         let current = intervals.len().checked_sub(1);
         let cursor = current.map_or(0, |i| intervals[i].1);
-        FramePool { intervals, current, cursor, free: Vec::new() }
+        FramePool { intervals, current, cursor, free: Vec::new(), shared: BTreeMap::new() }
     }
 
     fn alloc(&mut self) -> Option<u64> {
@@ -77,10 +80,29 @@ impl FramePool {
         None
     }
 
-    fn free(&mut self, pa: u64) {
-        if pa != 0 && pa & (PAGE_SIZE - 1) == 0 {
-            self.free.push(pa);
+    fn retain(&mut self, pa: u64) {
+        if let Some(count) = self.shared.get_mut(&pa) {
+            *count = count.saturating_add(1);
+        } else {
+            self.shared.insert(pa, 2);
         }
+    }
+
+    fn free(&mut self, pa: u64) {
+        if pa == 0 || pa & (PAGE_SIZE - 1) != 0 {
+            return;
+        }
+        if let Some(count) = self.shared.get_mut(&pa) {
+            if *count > 1 {
+                *count -= 1;
+                if *count == 1 {
+                    self.shared.remove(&pa);
+                }
+                return;
+            }
+            self.shared.remove(&pa);
+        }
+        self.free.push(pa);
     }
 }
 
@@ -89,6 +111,7 @@ static POOL: Lock<FramePool> = Lock::new("frame_pool", FramePool {
     current: None,
     cursor: 0,
     free: Vec::new(),
+    shared: BTreeMap::new(),
 });
 
 pub fn init(ranges: &[(u64, u64)], excluded: &[(u64, u64)]) {
@@ -104,6 +127,14 @@ pub fn alloc_frame() -> Result<u64> {
     };
     zero_frame(pa);
     Ok(pa)
+}
+
+pub fn retain_frame(pa: u64) {
+    if pa == 0 {
+        return;
+    }
+    let node = port::mcslock::LockNode::new();
+    POOL.lock(&node).retain(pa);
 }
 
 pub fn free_frame(pa: u64) {

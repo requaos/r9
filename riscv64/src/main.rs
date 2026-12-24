@@ -437,8 +437,12 @@ fn boot_userland(dt: &port::fdt::DeviceTree, start: u64, end: u64) -> ! {
             arg_store.push(tok.to_vec());
         }
     }
-    let mut all_args: Vec<Vec<u8>> = Vec::with_capacity(arg_store.len() + 1);
+    let mut all_args: Vec<Vec<u8>> = Vec::with_capacity(arg_store.len() + 2);
     all_args.push(path.to_vec());
+    if arg_store.is_empty() && path == b"/riscv64/init" {
+        // The RV2 bring-up venue is a serial terminal console.
+        all_args.push(b"-t".to_vec());
+    }
     all_args.extend(arg_store);
     println!("riscv64: userland args={}", all_args.len());
     let argv_vec: Vec<&[u8]> = all_args.iter().map(|a| a.as_slice()).collect();

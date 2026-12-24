@@ -134,6 +134,29 @@ impl UserSpace {
         }
     }
 
+    pub fn clone_space_shared(&self, private_tos: bool) -> Result<UserSpace> {
+        let mut out = UserSpace::new()?;
+        for m in &self.mappings {
+            if private_tos && m.kind == SegKind::Tos {
+                let pa = out.map_new_page(m.va, m.flags, m.kind)?;
+                for off in 0..vm::PAGE_SIZE {
+                    let byte = dma::read_u8(m.pa + off as u64);
+                    dma::write_u8(pa + off as u64, byte);
+                }
+            } else {
+                pagealloc::retain_frame(m.pa);
+                let mut mem = HeapMemory;
+                let mut pt = Sv39::from_root(out.root);
+                if let Err(err) = pt.map(&mut mem, m.va, m.pa, PageSize::Page4K, m.flags) {
+                    pagealloc::free_frame(m.pa);
+                    return Err(err);
+                }
+                out.mappings.push(UserMapping { va: m.va, pa: m.pa, flags: m.flags, kind: m.kind });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn clone_space(&self) -> Result<UserSpace> {
         let mut out = UserSpace::new()?;
         for m in &self.mappings {
@@ -312,6 +335,8 @@ pub struct Proc {
     pub errstr: [u8; ERRMAX],
     pub note_queue: VecDeque<Note>,
     pub notify_handler: Option<u64>,
+    pub notified: bool,
+    pub note_saved: Option<TrapFrame>,
     pub noteid: u64,
     pub user: Vec<u8>,
     pub argv: Vec<u8>,
@@ -633,6 +658,8 @@ fn make_proc(
         errstr: [0; ERRMAX],
         note_queue: VecDeque::new(),
         notify_handler: None,
+        notified: false,
+        note_saved: None,
         noteid: NEXT_NOTEID.fetch_add(1, Ordering::Relaxed),
         user: b"glenda".to_vec(),
         argv: Vec::new(),
@@ -725,6 +752,34 @@ pub fn spawn_user(
     Ok(pid)
 }
 
+fn bind_default_namespaces(proc: &mut Proc) {
+    use port::namec::{NamecMode, namec};
+    use port::pgrp::MREPL;
+    for (src, tgt) in [
+        (&b"#p"[..], &b"/proc"[..]),
+        (&b"#c"[..], &b"/dev"[..]),
+        (&b"#e"[..], &b"/env"[..]),
+        (&b"#d"[..], &b"/fd"[..]),
+        (&b"#s"[..], &b"/srv"[..]),
+    ] {
+        let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
+            return;
+        };
+        let Ok(from) = namec(src, slash, dot, &proc.pgrp, NamecMode::BindSource) else {
+            continue;
+        };
+        let Ok(to) = namec(tgt, slash, dot, &proc.pgrp, NamecMode::MountTarget) else {
+            port::namec::close_chan(&from);
+            continue;
+        };
+        let node = LockNode::new();
+        let mut pg = proc.pgrp.lock(&node);
+        let _ = pg.bind_reclaim(from, &to, MREPL);
+        drop(pg);
+        port::namec::close_chan(&to);
+    }
+}
+
 pub fn install_root_namespace(proc: &mut Proc, slash: Chan, dot: Chan, env_group: Arc<Lock<EnvGroup>>) {
     proc.slash = Some(slash);
     proc.dot = Some(dot);
@@ -753,6 +808,7 @@ pub fn spawn_init(elf: &[u8], argv: &[&[u8]]) -> Result<u64> {
     if let Some(p) = table.procs.get_mut(0) {
         if let (Some(slash), Some(dot)) = (slash, dot) {
             install_root_namespace(p, slash, dot, env);
+            bind_default_namespaces(p);
         }
     }
     Ok(pid)
@@ -960,6 +1016,64 @@ fn parse_exit_status(msg: &[u8]) -> i64 {
     trimmed.parse::<i64>().unwrap_or(0)
 }
 
+/// Deliver a pending queued note at the syscall/return boundary.  A
+/// process without a handler exits with the note's message; with one,
+/// the handler runs on a small frame below the interrupted user SP and
+/// NOTED(NCONT) restores the saved frame.
+pub fn deliver_notes(frame: &mut TrapFrame) -> bool {
+    let Some(mut proc) = current() else { return false };
+    if proc.killed {
+        proc.killed = false;
+        drop(proc);
+        // SAFETY: cur is the stable current proc, not borrowed elsewhere.
+        exit_current(frame, b"sys: killed");
+    }
+    if proc.notify_handler.is_none() {
+        let Some(note) = proc.note_queue.pop_front() else { return false };
+        let msg = note.msg[..note.len].to_vec();
+        drop(proc);
+        // SAFETY: as above.
+        exit_current(frame, &msg);
+    }
+    if proc.notified {
+        return false;
+    }
+    let Some(note) = proc.note_queue.pop_front() else { return false };
+    let handler = proc.notify_handler.unwrap();
+    let in_text = handler & 3 == 0
+        && proc.segments.as_ref().is_some_and(|s| s.image.is_exec(handler as usize));
+    if !in_text {
+        drop(proc);
+        // SAFETY: as above.
+        exit_current(frame, b"bad note handler");
+    }
+    let old_sp = frame.sp();
+    let Some(new_sp) = old_sp.checked_sub(256).map(|v| v & !0xf) else {
+        drop(proc);
+        // SAFETY: as above.
+        exit_current(frame, b"bad note stack");
+    };
+    let note_va = new_sp;
+    let len = note.len;
+    let mut bytes = [0u8; ERRMAX];
+    bytes[..len].copy_from_slice(&note.msg[..len]);
+    if crate::usermem::UserSliceMut::new(&mut proc, note_va, ERRMAX as u64).is_err() {
+        drop(proc);
+        // SAFETY: as above.
+        exit_current(frame, b"bad note stack");
+    }
+    let _ = crate::usermem::UserSliceMut::new(&mut proc, note_va, ERRMAX as u64)
+        .map(|mut w| w.as_slice_mut().copy_from_slice(&bytes));
+    let saved = *frame;
+    proc.note_saved = Some(saved);
+    proc.notified = true;
+    drop(proc);
+    frame.set_a0(note_va);
+    frame.set_sp(new_sp);
+    frame.set_pc(handler);
+    true
+}
+
 pub fn exit_current(frame: &mut TrapFrame, msg: &[u8]) -> ! {
     let Some(cur) = current_ptr() else {
         crate::trap::park_forever()
@@ -981,6 +1095,8 @@ pub fn exit_current(frame: &mut TrapFrame, msg: &[u8]) -> ! {
         p.free_user_mappings();
         p.wait_records.clear();
         p.note_queue.clear();
+        p.notified = false;
+        p.note_saved = None;
         p.state = ProcState::Zombie;
         p.exit_status = parse_exit_status(msg);
     }
@@ -1157,13 +1273,19 @@ pub fn sys_rfork(frame: &mut TrapFrame) -> i64 {
         }
         return 0;
     }
-    if plan.share_memory || plan.share_stack {
-        if let Some(mut c) = current() {
-            c.set_errstr("rfork: RFMEM sharing not implemented");
-        }
-        return -1;
-    }
     let Some(cur) = current_ptr() else { return -1 };
+    let child_sp = if plan.share_stack {
+        let sp = frame.syscall_arg(1);
+        if sp == 0 || sp >= vm::USTOP + vm::USTKSIZE || sp % 16 != 0 {
+            if let Some(mut c) = current() {
+                c.set_errstr("rfork: bad stack pointer");
+            }
+            return -1;
+        }
+        Some(sp)
+    } else {
+        None
+    };
     // Save parent FPU state before copying.
     unsafe {
         let p = &mut *cur;
@@ -1208,9 +1330,16 @@ pub fn sys_rfork(frame: &mut TrapFrame) -> i64 {
     };
     // SAFETY: cur names the stable Box-resident current Proc, read under
     // the syscall's IRQ-masked context.
-    let child_space = match unsafe { (*cur).space.clone_space() } {
-        Ok(s) => s,
-        Err(_) => return -1,
+    let child_space = if plan.share_memory {
+        match unsafe { (*cur).space.clone_space_shared(true) } {
+            Ok(s) => s,
+            Err(_) => return -1,
+        }
+    } else {
+        match unsafe { (*cur).space.clone_space() } {
+            Ok(s) => s,
+            Err(_) => return -1,
+        }
     };
     // SAFETY: as above.
     let child_segments = unsafe { (*cur).segments.clone() };
@@ -1256,6 +1385,9 @@ pub fn sys_rfork(frame: &mut TrapFrame) -> i64 {
     };
     let mut child_frame = *frame;
     child_frame.set_a0(0);
+    if let Some(sp) = child_sp {
+        child_frame.set_sp(sp);
+    }
     child_frame.sepc = frame.sepc.wrapping_add(4);
     child_frame.sstatus = fpu::prepare_frame_for_resume(child_frame.sstatus, parent_rvv.is_some());
     let child_pid = match alloc_pid() {

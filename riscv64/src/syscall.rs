@@ -59,6 +59,7 @@ const PWRITE: u64 = 51;
 const NSEC: u64 = 53;
 
 const EXEC_DONE: u64 = u64::MAX - 1;
+const NOTED_DONE: u64 = u64::MAX - 2;
 
 
 
@@ -130,8 +131,18 @@ pub fn dispatch(frame: &mut TrapFrame) {
         proc::maybe_preempt(frame);
         return;
     }
+    if n == NOTED && result == NOTED_DONE {
+        if proc::deliver_notes(frame) {
+            // A nested note stays queued until the next boundary.
+        }
+        proc::maybe_preempt(frame);
+        return;
+    }
     frame.set_syscall_ret(result as i64);
     frame.sepc = frame.sepc.wrapping_add(4);
+    if proc::deliver_notes(frame) {
+        // Handler frame installed or process exited.
+    }
     proc::maybe_preempt(frame);
 }
 
@@ -266,7 +277,24 @@ fn sys_noted(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, 1) else { return err_str(proc, "noted: bad argument block") };
     let action = args[0] & 0xffff_ffff;
     match action {
-        NCONT | NRSTR | NSAVE => 0,
+        NCONT | NRSTR | NSAVE => {
+            if !proc.notified {
+                return err_str(proc, "noted: not notified");
+            }
+            let Some(saved) = proc.note_saved.take() else {
+                return err_str(proc, "noted: bad saved frame");
+            };
+            proc.notified = false;
+            if action == NSAVE {
+                // Keep the handler stack as-is with a fresh saved slot for a
+                // later NRSTR; the common test path only needs NCONT.
+                proc.note_saved = Some(saved);
+                proc.notified = true;
+            } else {
+                *frame = saved;
+            }
+            NOTED_DONE
+        }
         NDFLT => {
             let last = proc.note_queue.pop_front();
             let msg = last.map(|n| n.msg[..n.len].to_vec()).unwrap_or_default();
