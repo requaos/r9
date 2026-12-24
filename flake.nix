@@ -1021,8 +1021,8 @@ EARLY
           # Host installer for the board-only SmolLM3 Q8_0 GGUF.  The package
           # carries only the installer and JSON manifest, never the model.
           r9-install-smollm3 = pkgs.writeShellScriptBin "r9-install-smollm3" ''
-            export R9_MODEL_MANIFEST="${./nix/models/smollm3-q8_0.manifest.json}"
-            export PATH="${pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.curl pkgs.gnused ]}:''${PATH:-/usr/bin:/bin}"
+            export R9_MODEL_MANIFEST="''${R9_MODEL_MANIFEST:-${./nix/models/smollm3-q8_0.manifest.json}}"
+            export PATH="''${PATH:-/usr/bin:/bin}:${pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.curl pkgs.gnused ]}"
             exec ${pkgs.bash}/bin/bash "${./nix/models/install-smollm3.sh}" "$@"
           '';
           domctl = import ./nix/r9-domctl.nix {
