@@ -1,0 +1,13 @@
+{
+  "schema": "r9.model-artifact.v1",
+  "name": "SmolLM3-3B-GGUF",
+  "file": "SmolLM3-Q8_0.gguf",
+  "repository": "https://huggingface.co/ggml-org/SmolLM3-3B-GGUF",
+  "revision": "4965cb60b150737b68a0408c36aeefb65078f894",
+  "url": "https://huggingface.co/ggml-org/SmolLM3-3B-GGUF/resolve/4965cb60b150737b68a0408c36aeefb65078f894/SmolLM3-Q8_0.gguf",
+  "size_bytes": 3275574624,
+  "sha256": "8aa8cc74656137174a1988d993b00828e65a86fd68773412b632a75aa1373248",
+  "license": "Apache-2.0",
+  "canonical_path": "/var/lib/r9-infer/models/SmolLM3-Q8_0.gguf",
+  "distribution": "board-only"
+}
