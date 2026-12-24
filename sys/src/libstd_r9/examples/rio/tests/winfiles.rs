@@ -284,7 +284,8 @@ fn a_windows_cursor_is_drawn_at_its_offset_while_the_pointer_is_over_it() {
     use r9_draw::fontfile::StdFontSource;
     use r9_draw::geom::Point;
     use rio::desktop::{
-        GuiMode, Presenter, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop, prepare_style,
+        FullScenePresenter, GuiMode, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
+        prepare_style,
     };
     use rio::wallpaper::FsAssets;
 
@@ -293,7 +294,7 @@ fn a_windows_cursor_is_drawn_at_its_offset_while_the_pointer_is_over_it() {
     let (mut desk, id) = WindowedDesktop::with_style(screen, prepared.style);
     let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &desk.style.theme);
     let mut surface = SoftSurface::new(screen);
-    let mut presenter = Presenter::new(GuiMode::Composite);
+    let mut presenter = FullScenePresenter::new(GuiMode::Composite);
     let inside = desk.wm.window(id).unwrap().rect.min + Point::new(40, 40);
 
     let mut bytes = vec![0u8; CURSOR_BYTES];

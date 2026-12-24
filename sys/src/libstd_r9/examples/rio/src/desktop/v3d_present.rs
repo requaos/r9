@@ -235,15 +235,6 @@ pub(super) enum V3dPresentOutcome {
 pub(super) trait DesktopScenePresenter: ScenePresenter {
     fn atlas_mut(&mut self) -> &mut GlyphAtlas;
     fn presenter_size(&self) -> (u32, u32);
-
-    fn render_damaged(
-        &mut self,
-        scene: &Scene,
-        damage: &[Rectangle],
-    ) -> Result<PresentedFrame, PresenterError> {
-        let _ = damage;
-        self.render(scene)
-    }
 }
 
 impl DesktopScenePresenter for V3dPresenter {
@@ -265,14 +256,6 @@ impl DesktopScenePresenter for MaliPresenter {
     fn presenter_size(&self) -> (u32, u32) {
         let info = self.device_info();
         (info.width, info.height)
-    }
-
-    fn render_damaged(
-        &mut self,
-        scene: &Scene,
-        damage: &[Rectangle],
-    ) -> Result<PresentedFrame, PresenterError> {
-        MaliPresenter::render_damaged(self, scene, damage)
     }
 }
 
@@ -479,29 +462,6 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             .cursor
             .as_ref()
             .is_none_or(|(old, image)| *old != origin || image.pixels != pointer.pixels);
-        let mut cursor_damage = Vec::new();
-        if moved {
-            if let Some((old, image)) = &self.cursor {
-                let rect = Rectangle::from_coords(
-                    old.x,
-                    old.y,
-                    old.x + image.width as i32,
-                    old.y + image.height as i32,
-                );
-                if let Some(clipped) = rect.canonical().intersect(screen) {
-                    cursor_damage.push(clipped);
-                }
-            }
-            let rect = Rectangle::from_coords(
-                origin.x,
-                origin.y,
-                origin.x + pointer.width as i32,
-                origin.y + pointer.height as i32,
-            );
-            if let Some(clipped) = rect.canonical().intersect(screen) {
-                cursor_damage.push(clipped);
-            }
-        }
 
         if damaged_rects.is_empty() && !moved && !full {
             self.snapshot = Some(snap);
@@ -521,7 +481,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
             {
                 let mut scene = base.clone();
                 self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
-                let presented = self.presenter.render_damaged(&scene, &cursor_damage)?;
+                // Pointer-only updates still render and flip the complete target.
+                let presented = self.presenter.render(&scene)?;
                 self.frames += 1;
                 self.pointer_only_frames += 1;
                 self.last_size = Some((presented.width, presented.height));
@@ -769,8 +730,8 @@ impl<P: DesktopScenePresenter> V3dDesktop<P> {
         // Pointer cursor on top.
         self.append_pointer(&mut scene, screen, origin, &pointer, cursor_tile);
 
-        let display_damage: Vec<Rectangle> = damaged_rects.iter().chain(&cursor_damage).copied().collect();
-        let presented = self.presenter.render_damaged(&scene, &display_damage)?;
+        // Damage only scheduled this frame; always render the complete target.
+        let presented = self.presenter.render(&scene)?;
         self.frames += 1;
         self.last_size = Some((presented.width, presented.height));
         self.cursor = Some((origin, pointer));
@@ -3619,7 +3580,6 @@ mod tests {
         submits: u32,
         flips: u32,
         reset_calls: u32,
-        damage: Vec<Rectangle>,
         fail_alloc: bool,
         fail_submit: bool,
         fail_submit_remaining: u32,
@@ -3704,11 +3664,6 @@ mod tests {
             Ok(())
         }
 
-        fn present_damage(&mut self, rect: Rectangle) -> Result<(), PresenterError> {
-            self.0.borrow_mut().damage.push(rect);
-            Ok(())
-        }
-
         fn reset(&mut self) -> Result<(), PresenterError> {
             let mut st = self.0.borrow_mut();
             st.reset_calls += 1;
@@ -3747,12 +3702,6 @@ mod tests {
         assert_eq!(first, V3dPresentOutcome::Hardware);
         assert_eq!(state.borrow().submits, 1);
         assert_eq!(state.borrow().flips, 1);
-        assert!(
-            state.borrow().damage.contains(&Rectangle::from_coords(0, 0, 800, 600)),
-            "first frame reports full-screen damage: {:?}",
-            state.borrow().damage
-        );
-        state.borrow_mut().damage.clear();
         let d = mali.diagnostics();
         assert_eq!(d.hardware_frames, 1);
         assert_eq!(d.software_frames, 0);
@@ -3764,6 +3713,7 @@ mod tests {
             .expect("idle");
         assert_eq!(idle, V3dPresentOutcome::Hardware);
         assert_eq!(state.borrow().submits, 1);
+        assert_eq!(state.borrow().flips, 1);
         assert_eq!(mali.diagnostics().hardware_frames, 1);
 
         // Cursor move renders another hardware frame.
@@ -3772,16 +3722,8 @@ mod tests {
             .expect("moved");
         assert_eq!(moved, V3dPresentOutcome::Hardware);
         assert_eq!(state.borrow().submits, 2);
+        assert_eq!(state.borrow().flips, 2);
         assert_eq!(mali.diagnostics().hardware_frames, 2);
-        let damage = state.borrow().damage.clone();
-        assert!(
-            damage.iter().any(|r| r.intersect(Rectangle::from_coords(40, 40, 52, 56)).is_some()),
-            "old cursor rect damaged: {damage:?}"
-        );
-        assert!(
-            damage.iter().any(|r| r.intersect(Rectangle::from_coords(70, 60, 82, 76)).is_some()),
-            "new cursor rect damaged: {damage:?}"
-        );
         assert!(!state.borrow().bos.is_empty());
     }
 

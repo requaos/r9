@@ -17,7 +17,8 @@ use r9_draw::input::MouseEvent;
 use r9_draw::wire;
 use r9term_draw::devdraw_srv::DevDrawServer;
 use rio::desktop::{
-    DeviceSurface, DrawTarget, GuiMode, Presenter, SceneRenderer, SoftSurface, WindowedDesktop, prepare_style,
+    DeviceSurface, DrawTarget, FullScenePresenter, GuiMode, SceneRenderer, SoftSurface,
+    WindowedDesktop, prepare_style,
 };
 use rio::effects::px;
 use rio::wallpaper::FsAssets;
@@ -71,7 +72,7 @@ struct Live {
     desk: WindowedDesktop,
     renderer: SceneRenderer<FsAssets>,
     surface: SoftSurface,
-    presenter: Presenter,
+    presenter: FullScenePresenter,
     resolved: ResolvedDesktop,
 }
 
@@ -84,7 +85,7 @@ impl Live {
             desk,
             renderer,
             surface: SoftSurface::new(SCREEN),
-            presenter: Presenter::new(GuiMode::Composite),
+            presenter: FullScenePresenter::new(GuiMode::Composite),
             resolved,
         };
         (live, startup)
@@ -114,7 +115,7 @@ impl Live {
         }
         let font = prepare_style(&self.resolved, &StdFontSource).font;
         let mut renderer = SceneRenderer::new(FsAssets, font, &self.desk.style.theme);
-        Presenter::new(GuiMode::Composite).present(&mut oracle, &mut renderer, &self.desk, FAR).unwrap();
+        FullScenePresenter::new(GuiMode::Composite).present(&mut oracle, &mut renderer, &self.desk, FAR).unwrap();
         oracle
     }
 
@@ -281,7 +282,7 @@ struct Device {
     server: DevDrawServer,
     device: DeviceSurface,
     renderer: SceneRenderer<FsAssets>,
-    presenter: Presenter,
+    presenter: FullScenePresenter,
     gui: BTreeMap<WinId, r9_draw::Image>,
 }
 
@@ -294,7 +295,7 @@ impl Device {
         let device = DeviceSurface::new(&mut display, SCREEN).unwrap();
         let font = prepare_style(&live.resolved, &StdFontSource).font;
         let renderer = SceneRenderer::new(FsAssets, font, &live.desk.style.theme);
-        Device { display, wire, server, device, renderer, presenter: Presenter::new(GuiMode::Composite), gui: BTreeMap::new() }
+        Device { display, wire, server, device, renderer, presenter: FullScenePresenter::new(GuiMode::Composite), gui: BTreeMap::new() }
     }
 
     /// Mirror the software surface's GUI images (reallocated on a size change, as rio does).

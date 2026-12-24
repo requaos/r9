@@ -10,7 +10,8 @@ use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::{BUTTON_1, BUTTON_3, MouseEvent};
 use r9_gpui::theme::{bevel_highlight, bevel_shadow};
 use rio::desktop::{
-    DesktopStyle, DragMode, Presenter, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
+    DesktopStyle, DragMode, FullScenePresenter, SceneRenderer, SoftSurface, SurfaceOp,
+    WindowedDesktop,
     prepare_style,
 };
 use rio::effects::{px, shadow_extent_rounded};
@@ -511,7 +512,7 @@ fn presenter_damage_reaches_old_and_new_rounded_extents_on_style_switch() {
     let classic_prep = prepare_style(&ResolvedDesktop::default(), &StdFontSource);
     let mut renderer = SceneRenderer::new(FsAssets, classic_prep.font, &desk.style.theme);
     let mut surface = SoftSurface::new(screen);
-    let mut presenter = Presenter::new(rio::desktop::GuiMode::Composite);
+    let mut presenter = FullScenePresenter::new(rio::desktop::GuiMode::Composite);
     let far = Point::new(630, 470);
     presenter.present(&mut surface, &mut renderer, &desk, far).unwrap();
     assert!(surface.log.iter().any(|op| matches!(op, SurfaceOp::Upload { rect, .. } if *rect == screen)));
