@@ -75,13 +75,19 @@ struct MockDev {
 }
 
 #[derive(Clone)]
-struct MockMmio(Rc<RefCell<MockState>>);
+struct MockMmio {
+    st: Rc<RefCell<MockState>>,
+}
 
 #[derive(Clone)]
-struct MockMem(Rc<RefCell<MockState>>);
+struct MockMem {
+    st: Rc<RefCell<MockState>>,
+}
 
 #[derive(Clone)]
-struct MockPlatform(Rc<RefCell<MockState>>);
+struct MockPlatform {
+    st: Rc<RefCell<MockState>>,
+}
 
 impl MockState {
     fn new() -> Self {
@@ -218,7 +224,7 @@ impl MockState {
         const ADDR: u64 = 0x0000_ffff_ffff_f000;
         let mut table = root;
         for level in 0..3usize {
-            let shift = 48 - 12 - 9 * (3 - level);
+            let shift = 12 + 9 * (3 - level) as u32;
             let idx = ((va >> shift) & 0x1ff) as usize;
             let pte = self.read_u64_mem(table + (idx as u64) * 8);
             if pte == 0 {
@@ -324,27 +330,27 @@ impl MockState {
         }
         // Acknowledge host->FW requests by mirroring input req/doorbell bits.
         if !self.ack_stuck {
-            let glb_req = self.read_u32_mem(self.glb_in_pa + CSF_GLB_INPUT_REQ);
-            let glb_db = self.read_u32_mem(self.glb_in_pa + CSF_GLB_INPUT_DOORBELL_REQ);
-            self.write_u32_mem(self.glb_out_pa + CSF_GLB_OUTPUT_ACK, glb_req);
-            self.write_u32_mem(self.glb_out_pa + CSF_GLB_OUTPUT_DOORBELL_ACK, glb_db);
+            let glb_req = self.read_u32_mem(self.glb_in_pa + (CSF_GLB_INPUT_REQ as u64));
+            let glb_db = self.read_u32_mem(self.glb_in_pa + (CSF_GLB_INPUT_DOORBELL_REQ as u64));
+            self.write_u32_mem(self.glb_out_pa + (CSF_GLB_OUTPUT_ACK as u64), glb_req);
+            self.write_u32_mem(self.glb_out_pa + (CSF_GLB_OUTPUT_DOORBELL_ACK as u64), glb_db);
         }
         for csg in 0..self.csg_in_pa.len() {
             let in_pa = self.csg_in_pa[csg];
             let out_pa = self.csg_out_pa[csg];
             if !self.ack_stuck {
-                let req = self.read_u32_mem(in_pa + CSF_CSG_INPUT_REQ);
-                let db = self.read_u32_mem(in_pa + CSF_CSG_INPUT_DOORBELL_REQ);
-                self.write_u32_mem(out_pa + CSF_CSG_OUTPUT_ACK, req);
-                self.write_u32_mem(out_pa + CSF_CSG_OUTPUT_DOORBELL_ACK, db);
+                let req = self.read_u32_mem(in_pa + (CSF_CSG_INPUT_REQ as u64));
+                let db = self.read_u32_mem(in_pa + (CSF_CSG_INPUT_DOORBELL_REQ as u64));
+                self.write_u32_mem(out_pa + (CSF_CSG_OUTPUT_ACK as u64), req);
+                self.write_u32_mem(out_pa + (CSF_CSG_OUTPUT_DOORBELL_ACK as u64), db);
             }
             if !self.cs_in_pa.is_empty() && !self.cs_out_pa.is_empty() {
                 for cs in 0..self.cs_in_pa[csg].len() {
                     let cin = self.cs_in_pa[csg][cs];
                     let cout = self.cs_out_pa[csg][cs];
                     if !self.ack_stuck {
-                        let req = self.read_u32_mem(cin + CS_INPUT_REQ);
-                        self.write_u32_mem(cout + CS_OUTPUT_ACK, req & CS_REQ_MASK);
+                        let req = self.read_u32_mem(cin + (CS_INPUT_REQ as u64));
+                        self.write_u32_mem(cout + (CS_OUTPUT_ACK as u64), req & CS_REQ_MASK);
                     }
                 }
             }
@@ -357,13 +363,12 @@ impl MockState {
             return;
         }
         let cin = self.cs_in_pa[csg_id][0];
-        let cout = self.cs_out_pa[csg_id][0];
         let csg_in = self.csg_in_pa[csg_id];
         let csg_out = self.csg_out_pa[csg_id];
-        let ring_base = self.read_u64_mem(cin + CS_INPUT_RINGBUF_BASE);
-        let ring_size = self.read_u32_mem(cin + CS_INPUT_RINGBUF_SIZE) as u64;
-        let iface_in_va = self.read_u64_mem(cin + CS_INPUT_RINGBUF_INPUT);
-        let iface_out_va = self.read_u64_mem(cin + CS_INPUT_RINGBUF_OUTPUT);
+        let ring_base = self.read_u64_mem(cin + (CS_INPUT_RINGBUF_BASE as u64));
+        let ring_size = self.read_u32_mem(cin + (CS_INPUT_RINGBUF_SIZE as u64)) as u64;
+        let iface_in_va = self.read_u64_mem(cin + (CS_INPUT_RINGBUF_INPUT as u64));
+        let iface_out_va = self.read_u64_mem(cin + (CS_INPUT_RINGBUF_OUTPUT as u64));
         let mcu_root = self.reg64(MMU_AS_CONTROL_BASE + AS_TRANSTAB);
         let Some(iface_in_pa) = self.translate(mcu_root, iface_in_va) else {
             return;
@@ -371,26 +376,26 @@ impl MockState {
         let Some(iface_out_pa) = self.translate(mcu_root, iface_out_va) else {
             return;
         };
-        let insert = self.read_u64_mem(iface_in_pa + RINGBUF_INPUT_INSERT);
-        let extract = self.read_u64_mem(iface_out_pa + RINGBUF_OUTPUT_EXTRACT);
+        let insert = self.read_u64_mem(iface_in_pa + (RINGBUF_INPUT_INSERT as u64));
+        let extract = self.read_u64_mem(iface_out_pa + (RINGBUF_OUTPUT_EXTRACT as u64));
         if insert <= extract {
             return;
         }
-        let as_id = self.read_u32_mem(csg_in + CSF_CSG_INPUT_CONFIG) as usize;
+        let as_id = self.read_u32_mem(csg_in + (CSF_CSG_INPUT_CONFIG as u64)) as usize;
         let ctx_root = self.reg64(MMU_AS_CONTROL_BASE + as_id * MMU_AS_STRIDE + AS_TRANSTAB);
         if self.consume_without_complete {
-            self.write_u64_mem(iface_out_pa + RINGBUF_OUTPUT_EXTRACT, insert);
+            self.write_u64_mem(iface_out_pa + (RINGBUF_OUTPUT_EXTRACT as u64), insert);
             let raw = self.reg32(JOB_INT_RAWSTAT) | (1 << csg_id);
             self.set_reg32(JOB_INT_RAWSTAT, raw);
             return;
         }
         if !self.complete_jobs {
             if self.raise_progress_timeout {
-                let req = self.read_u32_mem(csg_in + CSF_CSG_INPUT_REQ);
-                let ack = self.read_u32_mem(csg_out + CSF_CSG_OUTPUT_ACK);
+                let req = self.read_u32_mem(csg_in + (CSF_CSG_INPUT_REQ as u64));
+                let ack = self.read_u32_mem(csg_out + (CSF_CSG_OUTPUT_ACK as u64));
                 let bit = CSG_PROGRESS_TIMER_EVENT;
                 let new_ack = if req & bit != 0 { ack & !bit } else { ack | bit };
-                self.write_u32_mem(csg_out + CSF_CSG_OUTPUT_ACK, new_ack);
+                self.write_u32_mem(csg_out + (CSF_CSG_OUTPUT_ACK as u64), new_ack);
                 let raw = self.reg32(JOB_INT_RAWSTAT) | (1 << csg_id);
                 self.set_reg32(JOB_INT_RAWSTAT, raw);
             }
@@ -432,7 +437,7 @@ impl MockState {
             off += 8;
             count += 1;
         }
-        self.write_u64_mem(iface_out_pa + RINGBUF_OUTPUT_EXTRACT, insert);
+        self.write_u64_mem(iface_out_pa + (RINGBUF_OUTPUT_EXTRACT as u64), insert);
         self.executed_jobs += 1;
         let raw = self.reg32(JOB_INT_RAWSTAT) | (1 << csg_id);
         self.set_reg32(JOB_INT_RAWSTAT, raw);
@@ -636,9 +641,9 @@ impl Harness {
     fn new() -> Self {
         let state = Rc::new(RefCell::new(MockState::new()));
         Self {
-            mmio: MockMmio(Rc::clone(&state)),
-            dma: MockMem(Rc::clone(&state)),
-            platform: MockPlatform(Rc::clone(&state)),
+            mmio: MockMmio { st: Rc::clone(&state) },
+            dma: MockMem { st: Rc::clone(&state) },
+            platform: MockPlatform { st: Rc::clone(&state) },
             dev: MockDev { st: Rc::clone(&state) },
         }
     }
@@ -668,7 +673,7 @@ fn build_csf_firmware() -> Vec<u8> {
     body.extend_from_slice(&code_offset.to_le_bytes());
     body.extend_from_slice(&(code_offset + code_len).to_le_bytes());
     body.extend_from_slice(b"code");
-    body.resize(24 + code_entry_size as usize, 0);
+    body.resize(code_entry_size as usize, 0);
 
     let shared_va = CSF_MCU_SHARED_REGION_START;
     let shared_len = 0x10000u32;
@@ -704,7 +709,7 @@ fn make_csf(h: &Harness) -> MaliCsf<MockMmio, MockMem, MockPlatform> {
     MaliCsf::new(h.mmio.clone(), h.dma.clone(), h.platform.clone())
 }
 
-fn boot(h: &Harness, csf: &mut MaliCsf<MockMmio, MockMem, MockPlatform>) {
+fn boot(_h: &Harness, csf: &mut MaliCsf<MockMmio, MockMem, MockPlatform>) {
     let fw = build_csf_firmware();
     let digest = sha256(&fw);
     csf.boot_with_digest(&fw, &digest).expect("boot");
@@ -753,19 +758,18 @@ fn boot_handshake_programs_platform_mmu_and_interfaces() {
         assert!(st.mmio_writes.iter().any(|&(o, v)| o == MMU_AS_CONTROL_BASE + AS_COMMAND && v == AS_COMMAND_UPDATE));
         assert!(st.mmio_writes.iter().any(|&(o, v)| o == CSF_DOORBELL_BASE && v == 1));
         assert!(st.mmio_writes.iter().any(|&(o, v)| o == MMU_INT_MASK && v & 1 != 0));
-        let core_mask_lo = st.read_u32_mem(st.glb_in_pa + CSF_GLB_INPUT_CORE_EN_MASK);
-        let core_mask_hi = st.read_u32_mem(st.glb_in_pa + CSF_GLB_INPUT_CORE_EN_MASK + 4);
+        let core_mask_lo = st.read_u32_mem(st.glb_in_pa + (CSF_GLB_INPUT_CORE_EN_MASK as u64));
+        let core_mask_hi = st.read_u32_mem(st.glb_in_pa + (CSF_GLB_INPUT_CORE_EN_MASK as u64) + 4);
         assert_eq!(core_mask_lo as u64 | ((core_mask_hi as u64) << 32), 0b1111);
-        let ack_mask = st.read_u32_mem(st.glb_in_pa + CSF_GLB_INPUT_ACK_IRQ_MASK);
+        let ack_mask = st.read_u32_mem(st.glb_in_pa + (CSF_GLB_INPUT_ACK_IRQ_MASK as u64));
         assert!(ack_mask & GLB_CFG_ALLOC_EN != 0);
         assert!(ack_mask & GLB_IDLE_EN != 0);
         assert!(ack_mask & GLB_STATE_MASK != 0);
         assert!(st.dma_sync_device > 0);
         assert!(st.page_table_syncs > 0);
     }
-    let backend: &mut dyn MaliBackend = &mut csf;
-    assert_eq!(backend.info().unwrap(), MaliInfo { gpu_id: 0xa867, cores: 4, csf_version: 2 });
-    assert_eq!(backend.stats(), MaliStats::default());
+    assert_eq!(csf.info().unwrap(), MaliInfo { gpu_id: 0xa867, cores: 4, csf_version: 2 });
+    assert_eq!(csf.stats(), MaliStats::default());
 }
 
 #[test]
@@ -805,14 +809,14 @@ fn csf_register_and_interface_layout_matches_panthor() {
     assert_eq!(RINGBUF_INPUT_INSERT, 0x0);
     assert_eq!(RINGBUF_INPUT_EXTRACT, 0x8);
     assert_eq!(RINGBUF_OUTPUT_EXTRACT, 0x0);
-    assert_eq!(CS_FEATURES_WORK_REGS(MOCK_CS_FEATURES), 32);
-    assert_eq!(CS_FEATURES_SCOREBOARDS(MOCK_CS_FEATURES), 8);
-    assert_eq!(CS_CONFIG_PRIORITY(3), 3);
-    assert_eq!(CS_CONFIG_DOORBELL(1), 0x100);
-    assert_eq!(CSG_EP_REQ_COMPUTE(4), 4);
-    assert_eq!(CSG_EP_REQ_FRAGMENT(4), 0x400);
-    assert_eq!(CSG_EP_REQ_TILER(1), 0x1_0000);
-    assert_eq!(CSG_EP_REQ_PRIORITY(2), 0x2000_0000);
+    assert_eq!(cs_features_work_regs(MOCK_CS_FEATURES), 32);
+    assert_eq!(cs_features_scoreboards(MOCK_CS_FEATURES), 8);
+    assert_eq!(cs_config_priority(3), 3);
+    assert_eq!(cs_config_doorbell(1), 0x100);
+    assert_eq!(csg_ep_req_compute(4), 4);
+    assert_eq!(csg_ep_req_fragment(4), 0x400);
+    assert_eq!(csg_ep_req_tiler(1), 0x1_0000);
+    assert_eq!(csg_ep_req_priority(2), 0x2000_0000);
     assert_eq!(csf_doorbell(0), 0x80000);
     assert_eq!(csf_doorbell(1), 0x90000);
     assert_eq!(mmu_int_as_fault(2), 1 << 2);
@@ -827,7 +831,7 @@ fn ring_job_encoding_matches_valhall_v10_cs_isa() {
     assert_eq!(JOB_RING_INSTRS, 16);
     assert_eq!(words[0], cs_move32(val_reg, 0x77));
     assert_eq!(words[1], cs_flush_cache2(3, 3, 2, 0, val_reg, 0));
-    assert_eq!(words[1] & 0xff, 0x233);
+    assert_eq!(words[1] & 0xfff, 0x233);
     assert_eq!(words[2], cs_move48(addr_reg, 0x1234_5600));
     assert_eq!(words[3], cs_move32(val_reg, 0x200));
     assert_eq!(words[4], cs_wait(1, false));
@@ -853,41 +857,40 @@ fn backend_blob_ownership_bounds_and_drain() {
     let h = Harness::new();
     let mut csf = make_csf(&h);
     boot(&h, &mut csf);
-    let backend: &mut dyn MaliBackend = &mut csf;
-    backend.alloc_blob(1, 3, 8192).unwrap();
-    backend.write_blob(1, 3, 0, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+    csf.alloc_blob(1, 3, 8192).unwrap();
+    csf.write_blob(1, 3, 0, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
     let mut out = [0u8; 4];
-    backend.read_blob(1, 3, 0, &mut out).unwrap();
+    csf.read_blob(1, 3, 0, &mut out).unwrap();
     assert_eq!(out, [0xde, 0xad, 0xbe, 0xef]);
-    assert_eq!(backend.alloc_blob(1, 3, 4096).unwrap_err(), ERR_BLOB_SLOT);
-    assert_eq!(backend.alloc_blob(1, 0, 0).unwrap_err(), ERR_BLOB_SLOT);
-    assert_eq!(backend.alloc_blob(1, 4, 0).unwrap_err(), ERR_BLOB_SIZE);
-    assert_eq!(backend.alloc_blob(1, 4, 100).unwrap_err(), ERR_BLOB_SIZE);
-    assert_eq!(backend.alloc_blob(1, 4, MAX_BLOB_BYTES + 4096).unwrap_err(), ERR_BLOB_SIZE);
-    assert_eq!(backend.write_blob(1, 3, 8190, &[0; 4]).unwrap_err(), ERR_BLOB_SIZE);
-    assert_eq!(backend.read_blob(1, 3, u64::MAX, &mut out).unwrap_err(), ERR_BLOB_SIZE);
+    assert_eq!(csf.alloc_blob(1, 3, 4096).unwrap_err(), ERR_BLOB_SLOT);
+    assert_eq!(csf.alloc_blob(1, 0, 0).unwrap_err(), ERR_BLOB_SLOT);
+    assert_eq!(csf.alloc_blob(1, 4, 0).unwrap_err(), ERR_BLOB_SIZE);
+    assert_eq!(csf.alloc_blob(1, 4, 100).unwrap_err(), ERR_BLOB_SIZE);
+    assert_eq!(csf.alloc_blob(1, 4, MAX_BLOB_BYTES + 4096).unwrap_err(), ERR_BLOB_SIZE);
+    assert_eq!(csf.write_blob(1, 3, 8190, &[0; 4]).unwrap_err(), ERR_BLOB_SIZE);
+    assert_eq!(csf.read_blob(1, 3, u64::MAX, &mut out).unwrap_err(), ERR_BLOB_SIZE);
 
     // A second context cannot touch context 1's slots.
-    backend.alloc_blob(2, 3, 4096).unwrap();
-    backend.write_blob(2, 3, 0, &[1, 2]).unwrap();
-    assert_eq!(backend.read_blob(3, 3, 0, &mut out).unwrap_err(), ERR_NO_BLOB);
-    assert_eq!(backend.free_blob(3, 3).unwrap_err(), ERR_NO_BLOB);
-    backend.free_blob(2, 3).unwrap();
-    backend.free_blob(1, 3).unwrap();
-    assert_eq!(backend.read_blob(1, 3, 0, &mut out).unwrap_err(), ERR_NO_BLOB);
+    csf.alloc_blob(2, 3, 4096).unwrap();
+    csf.write_blob(2, 3, 0, &[1, 2]).unwrap();
+    assert_eq!(csf.read_blob(3, 3, 0, &mut out).unwrap_err(), ERR_NO_BLOB);
+    assert_eq!(csf.free_blob(3, 3).unwrap_err(), ERR_NO_BLOB);
+    csf.free_blob(2, 3).unwrap();
+    csf.free_blob(1, 3).unwrap();
+    assert_eq!(csf.read_blob(1, 3, 0, &mut out).unwrap_err(), ERR_NO_BLOB);
 
     // Drain marks context drained, preserves blobs for close-time free_blob.
-    backend.alloc_blob(4, 1, 4096).unwrap();
-    backend.write_blob(4, 1, 0, b"abcd").unwrap();
-    backend.drain_context(4).unwrap();
-    assert_eq!(backend.alloc_blob(4, 2, 4096).unwrap_err(), ERR_CTX_DRAINED);
+    csf.alloc_blob(4, 1, 4096).unwrap();
+    csf.write_blob(4, 1, 0, b"abcd").unwrap();
+    csf.drain_context(4).unwrap();
+    assert_eq!(csf.alloc_blob(4, 2, 4096).unwrap_err(), ERR_CTX_DRAINED);
     let mut buf = [0u8; 4];
-    backend.read_blob(4, 1, 0, &mut buf).unwrap();
+    csf.read_blob(4, 1, 0, &mut buf).unwrap();
     assert_eq!(&buf, b"abcd");
-    backend.free_blob(4, 1).unwrap();
-    assert_eq!(backend.read_blob(4, 1, 0, &mut buf).unwrap_err(), ERR_NO_BLOB);
-    backend.drain_context(4).unwrap();
-    assert_eq!(backend.stats_snapshot().drains, 1);
+    csf.free_blob(4, 1).unwrap();
+    assert_eq!(csf.read_blob(4, 1, 0, &mut buf).unwrap_err(), ERR_NO_BLOB);
+    csf.drain_context(4).unwrap();
+    assert_eq!(csf.stats_snapshot().drains, 1);
 }
 
 #[test]
@@ -895,28 +898,27 @@ fn ring_submission_doorbell_timeline_and_fence_completion() {
     let h = Harness::new();
     let mut csf = make_csf(&h);
     boot(&h, &mut csf);
-    let backend: &mut dyn MaliBackend = &mut csf;
-    backend.submit(1, 1, &[0x11, 0, 0, 0]).unwrap();
-    assert_eq!(backend.stats().submitted, 1);
+    csf.submit(1, 1, &[0x11, 0, 0, 0]).unwrap();
+    assert_eq!(csf.stats().submitted, 1);
     assert_eq!(h.dev.st.borrow().last_doorbell, Some(1));
     assert_eq!(h.dev.st.borrow().executed_jobs, 1);
-    assert!(backend.fence_completed(1, 1).unwrap());
-    assert_eq!(backend.stats().completed, 1);
-    backend.wait_fence(1, 1).unwrap();
+    assert!(csf.fence_completed(1, 1).unwrap());
+    assert_eq!(csf.stats().completed, 1);
+    csf.wait_fence(1, 1).unwrap();
 
     // Completion IRQ path clears status and retires the fence.
-    backend.submit(1, 2, &[0x22, 0, 0, 0]).unwrap();
+    csf.submit(1, 2, &[0x22, 0, 0, 0]).unwrap();
     let raw_before = h.dev.st.borrow().reg32(JOB_INT_RAWSTAT);
     assert!(raw_before & 1 != 0);
     let handled = csf.handle_job_irq().unwrap();
     assert!(handled & 1 != 0);
     assert_eq!(h.dev.st.borrow().reg32(JOB_INT_RAWSTAT) & 1, 0);
-    assert!(backend.fence_completed(1, 2).unwrap());
-    assert_eq!(backend.stats().completed, 2);
+    assert!(csf.fence_completed(1, 2).unwrap());
+    assert_eq!(csf.stats().completed, 2);
     // Reading an unsubmitted fence is still cleanly false.
-    assert!(!backend.fence_completed(1, 99).unwrap());
-    assert_eq!(backend.wait_fence(1, 99).unwrap_err(), ERR_FENCE_NOT_EMITTED);
-    assert_eq!(backend.wait_fence(1, 0).unwrap_err(), ERR_FENCE_INVALID);
+    assert!(!csf.fence_completed(1, 99).unwrap());
+    assert_eq!(csf.wait_fence(1, 99).unwrap_err(), ERR_FENCE_NOT_EMITTED);
+    assert_eq!(csf.wait_fence(1, 0).unwrap_err(), ERR_FENCE_INVALID);
 }
 
 #[test]
@@ -924,59 +926,56 @@ fn fence_ordering_bounds_ring_full_and_timeout_reset() {
     let h = Harness::new();
     let mut csf = make_csf(&h);
     boot(&h, &mut csf);
-    let backend: &mut dyn MaliBackend = &mut csf;
-    assert_eq!(backend.submit(1, 1, &[]).unwrap_err(), ERR_CMD_SIZE);
-    assert_eq!(backend.submit(1, 1, &[1, 2, 3]).unwrap_err(), ERR_CMD_SIZE);
-    assert_eq!(backend.submit(0, 1, &[0; 4]).unwrap_err(), ERR_CTX_ID);
-    backend.submit(1, 2, &[0; 4]).unwrap();
-    assert_eq!(backend.submit(1, 1, &[0; 4]).unwrap_err(), ERR_FENCE_ORDER);
+    assert_eq!(csf.submit(1, 1, &[]).unwrap_err(), ERR_CMD_SIZE);
+    assert_eq!(csf.submit(1, 1, &[1, 2, 3]).unwrap_err(), ERR_CMD_SIZE);
+    assert_eq!(csf.submit(0, 1, &[0; 4]).unwrap_err(), ERR_CTX_ID);
+    h.dev.st.borrow_mut().complete_jobs = false;
+    csf.submit(1, 2, &[0; 4]).unwrap();
+    assert_eq!(csf.submit(1, 1, &[0; 4]).unwrap_err(), ERR_FENCE_ORDER);
 
     // Ring full: 4096-byte ring holds 32 jobs of 128 bytes when firmware stalls.
-    h.dev.st.borrow_mut().complete_jobs = false;
     let mut fence = 3u64;
     for _ in 0..31 {
-        backend.submit(1, fence, &[0; 4]).unwrap();
+        csf.submit(1, fence, &[0; 4]).unwrap();
         fence += 1;
     }
-    assert_eq!(backend.submit(1, fence, &[0; 4]).unwrap_err(), ERR_RING_FULL);
+    assert_eq!(csf.submit(1, fence, &[0; 4]).unwrap_err(), ERR_RING_FULL);
 
     // Pending-fence bound: fresh device where firmware consumes the ring but
     // does not update the timeline sync object.
     let h2 = Harness::new();
     let mut csf2 = make_csf(&h2);
     boot(&h2, &mut csf2);
-    let b2: &mut dyn MaliBackend = &mut csf2;
     h2.dev.st.borrow_mut().complete_jobs = false;
     h2.dev.st.borrow_mut().consume_without_complete = true;
     let mut fence = 1u64;
     for _ in 0..MAX_PENDING_JOBS {
-        b2.submit(1, fence, &[0; 4]).unwrap();
+        csf2.submit(1, fence, &[0; 4]).unwrap();
         csf2.handle_job_irq().unwrap();
         fence += 1;
     }
-    assert_eq!(b2.submit(1, fence, &[0; 4]).unwrap_err(), ERR_FENCE_LIMIT);
+    assert_eq!(csf2.submit(1, fence, &[0; 4]).unwrap_err(), ERR_FENCE_LIMIT);
 
     // Timeout: firmware stops completing jobs; wait_fence reports timeout.
     let h3 = Harness::new();
     let mut csf3 = make_csf(&h3);
     boot(&h3, &mut csf3);
-    let b3: &mut dyn MaliBackend = &mut csf3;
     h3.dev.st.borrow_mut().complete_jobs = false;
-    b3.submit(1, 1, &[0; 4]).unwrap();
-    assert_eq!(b3.wait_fence(1, 1).unwrap_err(), ERR_FENCE_TIMEOUT);
-    assert!(!b3.fence_completed(1, 1).unwrap());
-    b3.reset_device(ResetReason::Timeout).unwrap();
-    let s = b3.stats();
+    csf3.submit(1, 1, &[0; 4]).unwrap();
+    assert_eq!(csf3.wait_fence(1, 1).unwrap_err(), ERR_FENCE_TIMEOUT);
+    assert!(!csf3.fence_completed(1, 1).unwrap());
+    csf3.reset_device(ResetReason::Timeout).unwrap();
+    let s = csf3.stats();
     assert_eq!(s.resets, 1);
     assert_eq!(s.failed, 1);
-    assert!(b3.context_needs_recreate(1));
-    assert_eq!(b3.submit(1, 2, &[0; 4]).unwrap_err(), ERR_CTX_RECREATE);
-    b3.recreate_context(1).unwrap();
-    assert!(!b3.context_needs_recreate(1));
+    assert!(csf3.context_needs_recreate(1));
+    assert_eq!(csf3.submit(1, 2, &[0; 4]).unwrap_err(), ERR_CTX_RECREATE);
+    csf3.recreate_context(1).unwrap();
+    assert!(!csf3.context_needs_recreate(1));
     h3.dev.st.borrow_mut().complete_jobs = true;
-    b3.submit(1, 2, &[0; 4]).unwrap();
-    b3.wait_fence(1, 2).unwrap();
-    assert_eq!(b3.stats().completed, 1);
+    csf3.submit(1, 2, &[0; 4]).unwrap();
+    csf3.wait_fence(1, 2).unwrap();
+    assert_eq!(csf3.stats().completed, 1);
 }
 
 #[test]
@@ -984,43 +983,45 @@ fn cs_fault_mmu_fault_reset_and_context_recreate_preserve_blobs() {
     let h = Harness::new();
     let mut csf = make_csf(&h);
     boot(&h, &mut csf);
-    let backend: &mut dyn MaliBackend = &mut csf;
-    backend.alloc_blob(1, 1, 4096).unwrap();
-    backend.write_blob(1, 1, 0, b"blob-data").unwrap();
-    backend.submit(1, 1, &[0x11, 0, 0, 0]).unwrap();
+    csf.alloc_blob(1, 1, 4096).unwrap();
+    csf.write_blob(1, 1, 0, b"blob-data").unwrap();
+    csf.submit(1, 1, &[0x11, 0, 0, 0]).unwrap();
     let csg0 = 0usize;
     {
         let mut st = h.dev.st.borrow_mut();
         let cs_out = st.cs_out_pa[csg0][0];
-        st.write_u32_mem(cs_out + CSF_CS_OUTPUT_FAULT, 0x10);
+        st.write_u32_mem(cs_out + (CSF_CS_OUTPUT_FAULT as u64), 0x10);
         let csg_out = st.csg_out_pa[csg0];
-        let req = st.read_u32_mem(csg_out + CSF_CSG_OUTPUT_CS_IRQ_REQ) | 1;
-        st.write_u32_mem(csg_out + CSF_CSG_OUTPUT_CS_IRQ_REQ, req);
+        let req = st.read_u32_mem(csg_out + (CSF_CSG_OUTPUT_CS_IRQ_REQ as u64)) | 1;
+        st.write_u32_mem(csg_out + (CSF_CSG_OUTPUT_CS_IRQ_REQ as u64), req);
         let raw = st.reg32(JOB_INT_RAWSTAT) | 1;
         st.set_reg32(JOB_INT_RAWSTAT, raw);
     }
     let handled = csf.handle_job_irq().unwrap();
     assert!(handled & 1 != 0);
-    let s = backend.stats();
+    let s = csf.stats();
     assert_eq!(s.faults, 1);
     assert_eq!(s.failed, 1);
-    assert!(backend.context_needs_recreate(1));
-    assert_eq!(backend.wait_fence(1, 1).unwrap_err(), ERR_CTX_FAULTED);
-    assert_eq!(backend.submit(1, 2, &[0; 4]).unwrap_err(), ERR_CTX_RECREATE);
-    backend.reset_device(ResetReason::Fault).unwrap();
-    assert_eq!(backend.stats().resets, 1);
-    backend.recreate_context(1).unwrap();
+    assert!(csf.context_needs_recreate(1));
+    assert_eq!(csf.wait_fence(1, 1).unwrap_err(), ERR_CTX_FAULTED);
+    assert_eq!(csf.submit(1, 2, &[0; 4]).unwrap_err(), ERR_CTX_RECREATE);
+    csf.reset_device(ResetReason::Fault).unwrap();
+    assert_eq!(csf.stats().resets, 1);
+    csf.recreate_context(1).unwrap();
     let mut blob = [0u8; 9];
-    backend.read_blob(1, 1, 0, &mut blob).unwrap();
+    csf.read_blob(1, 1, 0, &mut blob).unwrap();
     assert_eq!(&blob, b"blob-data");
-    backend.submit(1, 2, &[0; 4]).unwrap();
-    backend.wait_fence(1, 2).unwrap();
-    assert_eq!(backend.stats().completed, 1);
+    csf.submit(1, 2, &[0; 4]).unwrap();
+    csf.wait_fence(1, 2).unwrap();
+    assert_eq!(csf.stats().completed, 1);
 
     // MMU fault on the context's address space.
     let as_id = {
         let st = h.dev.st.borrow();
-        (1..4u32).find(|&as| st.reg32(MMU_AS_CONTROL_BASE + as as usize * MMU_AS_STRIDE + AS_TRANSTAB) != 0)
+        (1..4u32)
+            .find(|&as_id| {
+                st.reg32(MMU_AS_CONTROL_BASE + as_id as usize * MMU_AS_STRIDE + AS_TRANSTAB) != 0
+            })
             .expect("context AS enabled")
     };
     {
@@ -1033,9 +1034,9 @@ fn cs_fault_mmu_fault_reset_and_context_recreate_preserve_blobs() {
     }
     let handled = csf.handle_mmu_irq().unwrap();
     assert_eq!(handled, 1 << as_id);
-    assert_eq!(backend.stats().faults, 2);
-    assert!(backend.context_needs_recreate(1));
-    assert_eq!(backend.wait_fence(1, 2).unwrap_err(), ERR_CTX_FAULTED);
+    assert_eq!(csf.stats().faults, 2);
+    assert!(csf.context_needs_recreate(1));
+    assert_eq!(csf.wait_fence(1, 2).unwrap_err(), ERR_CTX_FAULTED);
 }
 
 #[test]
@@ -1053,21 +1054,46 @@ fn progress_timer_event_marks_context_faulted() {
     let h = Harness::new();
     let mut csf = make_csf(&h);
     boot(&h, &mut csf);
-    let backend: &mut dyn MaliBackend = &mut csf;
     h.dev.st.borrow_mut().complete_jobs = false;
     h.dev.st.borrow_mut().raise_progress_timeout = true;
-    backend.submit(1, 1, &[0; 4]).unwrap();
+    csf.submit(1, 1, &[0; 4]).unwrap();
     let handled = csf.handle_job_irq().unwrap();
     assert!(handled & 1 != 0);
-    assert_eq!(backend.stats().faults, 1);
-    assert_eq!(backend.stats().failed, 1);
-    assert!(backend.context_needs_recreate(1));
-    assert_eq!(backend.wait_fence(1, 1).unwrap_err(), ERR_CTX_FAULTED);
-    backend.reset_device(ResetReason::Fault).unwrap();
-    assert_eq!(backend.stats().resets, 1);
-    backend.recreate_context(1).unwrap();
+    assert_eq!(csf.stats().faults, 1);
+    assert_eq!(csf.stats().failed, 1);
+    assert!(csf.context_needs_recreate(1));
+    assert_eq!(csf.wait_fence(1, 1).unwrap_err(), ERR_CTX_FAULTED);
+    csf.reset_device(ResetReason::Fault).unwrap();
+    assert_eq!(csf.stats().resets, 1);
+    csf.recreate_context(1).unwrap();
     h.dev.st.borrow_mut().raise_progress_timeout = false;
     h.dev.st.borrow_mut().complete_jobs = true;
-    backend.submit(1, 2, &[0; 4]).unwrap();
-    backend.wait_fence(1, 2).unwrap();
+    csf.submit(1, 2, &[0; 4]).unwrap();
+    csf.wait_fence(1, 2).unwrap();
+}
+
+
+#[test]
+fn mali_backend_trait_object_publishes_core() {
+    let h = Harness::new();
+    let mut csf = make_csf(&h);
+    boot(&h, &mut csf);
+    let backend: &mut dyn MaliBackend = &mut csf;
+    backend.alloc_blob(11, 1, 4096).unwrap();
+    backend.write_blob(11, 1, 0, &[7, 8, 9]).unwrap();
+    let mut out = [0u8; 3];
+    backend.read_blob(11, 1, 0, &mut out).unwrap();
+    assert_eq!(out, [7, 8, 9]);
+    backend.submit(11, 1, &[1, 0, 0, 0]).unwrap();
+    backend.wait_fence(11, 1).unwrap();
+    backend.drain_context(11).unwrap();
+    backend.free_blob(11, 1).unwrap();
+    assert_eq_publish(backend.info().unwrap(), backend.stats());
+}
+
+fn assert_eq_publish(info: MaliInfo, stats: MaliStats) {
+    assert_eq!(info.gpu_id, 0xa867);
+    assert_eq!(stats.submitted, 1);
+    assert_eq!(stats.completed, 1);
+    assert_eq!(stats.drains, 1);
 }
