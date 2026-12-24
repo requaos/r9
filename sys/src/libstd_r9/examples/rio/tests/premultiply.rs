@@ -16,7 +16,8 @@ use r9_draw::geom::{Point, Rectangle};
 use r9_draw::wire;
 use r9term_draw::devdraw_srv::DevDrawServer;
 use rio::desktop::{
-    DeviceSurface, DrawTarget, GuiMode, Presenter, SceneRenderer, SoftSurface, WindowedDesktop, premultiply,
+    DeviceSurface, DrawTarget, FullScenePresenter, GuiMode, SceneRenderer, SoftSurface,
+    WindowedDesktop, premultiply,
     prepare_style,
 };
 use rio::wallpaper::FsAssets;
@@ -190,7 +191,7 @@ fn example_frame_on_memdraw_matches_the_software_composite() {
     let mut soft = SoftSurface::new(SCREEN);
     soft.set_gui(gui, publish, client.clone());
     let mut renderer = SceneRenderer::new(FsAssets, prepare_style(&desk.style.resolved, &StdFontSource).font, &theme);
-    Presenter::new(GuiMode::Composite).present(&mut soft, &mut renderer, &desk, at).unwrap();
+    FullScenePresenter::new(GuiMode::Composite).present(&mut soft, &mut renderer, &desk, at).unwrap();
 
     let (mut display, wire, mut server) = oracle_display(SCREEN);
     let mut device = DeviceSurface::new(&mut display, SCREEN).unwrap();
@@ -198,7 +199,7 @@ fn example_frame_on_memdraw_matches_the_software_composite() {
     img.load_rgba(publish, &client.wire_rgba()).unwrap();
     let mut renderer = SceneRenderer::new(FsAssets, prepare_style(&desk.style.resolved, &StdFontSource).font, &theme);
     let mut target = DrawTarget::new(&mut device, &mut display, BTreeMap::from([(gui, &img)]));
-    Presenter::new(GuiMode::Composite).present(&mut target, &mut renderer, &desk, at).unwrap();
+    FullScenePresenter::new(GuiMode::Composite).present(&mut target, &mut renderer, &desk, at).unwrap();
     replay(&wire, &mut server);
 
     let got = read_back(&server, SCREEN_ID);

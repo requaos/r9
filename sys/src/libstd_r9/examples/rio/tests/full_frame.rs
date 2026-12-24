@@ -1,4 +1,4 @@
-//! P0 full-frame oracle harness and legacy-presenter RED contract for rio desktop state.
+//! Full-frame oracle harness and production `FullScenePresenter` contract for rio desktop state.
 //!
 //! Test classification:
 //! - host mock: all scenarios and contract checks below use the in-memory `SoftSurface`;
@@ -16,7 +16,8 @@ use r9_draw::geom::{Point, Rectangle};
 use r9_draw::input::MouseEvent;
 use r9_gpui::{Scene, SoftwareSurface as GpuiSurface, WindowRenderPath};
 use rio::desktop::{
-    GuiMode, Presenter, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop, prepare_style,
+    FullScenePresenter, GuiMode, SceneRenderer, SoftSurface, SurfaceOp, WindowedDesktop,
+    prepare_style,
 };
 use rio::gpui_compositor::{RioPresenterState, RioScenePresenter};
 use rio::wallpaper::FsAssets;
@@ -83,7 +84,7 @@ struct OracleLive {
     desk: WindowedDesktop,
     renderer: SceneRenderer<FsAssets>,
     surface: SoftSurface,
-    presenter: Presenter,
+    presenter: FullScenePresenter,
     resolved: ResolvedDesktop,
     screen: Rectangle,
 }
@@ -97,7 +98,7 @@ impl OracleLive {
             desk,
             renderer,
             surface: SoftSurface::new(SCREEN),
-            presenter: Presenter::new(GuiMode::Composite),
+            presenter: FullScenePresenter::new(GuiMode::Composite),
             resolved,
             screen: SCREEN,
         };
@@ -133,7 +134,7 @@ impl OracleLive {
         }
         let prepared = prepare_style(&self.resolved, &StdFontSource);
         let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &self.desk.style.theme);
-        Presenter::new(GuiMode::Composite)
+        FullScenePresenter::new(GuiMode::Composite)
             .present(&mut oracle, &mut renderer, &self.desk, at)
             .unwrap();
         oracle
@@ -343,10 +344,10 @@ fn alternating_disjoint_updates_match_full_frame_oracle() {
     live.step("disjoint idle", FAR);
 }
 
-// ---- P0 RED contract: production legacy Presenter partial presentation ----
+// ---- P2 full-scene contract: production FullScenePresenter presentation ----
 // Classification: host mock (Surface op log); physical-hardware gate pending.
-// P2 adapter: drive the production `FullScenePresenter` / `Native.present` path
-// here instead of the legacy `Presenter`, keeping the same full-scene assertions.
+// These are the P0 RED contracts adapted to the production `FullScenePresenter`
+// wired into `Native.present`.
 
 const CONTRACT_SCREEN: Rectangle = Rectangle::from_coords(0, 0, 640, 480);
 
@@ -354,7 +355,7 @@ struct ContractRig {
     desk: WindowedDesktop,
     renderer: SceneRenderer<FsAssets>,
     surface: SoftSurface,
-    presenter: Presenter,
+    presenter: FullScenePresenter,
 }
 
 impl ContractRig {
@@ -368,7 +369,7 @@ impl ContractRig {
             desk,
             renderer,
             surface: SoftSurface::new(CONTRACT_SCREEN),
-            presenter: Presenter::new(GuiMode::Composite),
+            presenter: FullScenePresenter::new(GuiMode::Composite),
         };
         (rig, startup)
     }
@@ -486,20 +487,29 @@ fn p0_red_contract_pointer_only_move_is_one_full_upload_and_one_full_show() {
 fn p0_red_contract_idle_frame_does_zero_upload_show_or_flip() {
     let (mut rig, _startup) = ContractRig::new();
     rig.present(FAR);
+    let perf = rig.presenter.perf(&rig.renderer);
+    assert_eq!(perf.partial_uploads, 0, "full-scene presenter never uploads partial rects");
+    assert!(perf.full_uploads >= 1);
+    let image = rig.presenter.screen_image();
+    assert!(
+        image.starts_with(b"   x8r8g8b8           0           0         640         480 "),
+        "screen_image keeps the Qscreen header contract"
+    );
+    assert_eq!(image.len(), 60 + 640 * 480 * 4);
     rig.surface.log.clear();
 
     rig.present(FAR);
     assert_idle_frame(&rig.surface.log, "idle frame");
 }
 
-// ---- P0 wiring identity contract (host mock; physical-hardware gate pending) ----
-// Production wiring observed at baseline e35be7fe, with no backend-priority helper:
-// - desktop.rs `serve` constructs the legacy `Presenter::new(composite.mode())` (~3844);
-// - `Native::present` tries V3D (~4206), then Mali (~4220), then the legacy
-//   damage-driven `Presenter::present` (~4238), matching V3D -> Mali -> CPU /dev/draw;
-// - `RioScenePresenter` has no production call site (test-only in this checkout).
-// This pure contract pins the test-only presenter's fallback/full-repaint semantics
-// until P2 wires `FullScenePresenter` / `Native.present`.
+// ---- P2 production wiring and semantics contract (host mock; physical-hardware gate pending) ----
+// P2 wiring:
+// - desktop.rs `serve` constructs `FullScenePresenter::new(composite.mode())`;
+// - `Native::present` tries V3D, then Mali, then `FullScenePresenter::present`
+//   over DrawTarget/DeviceSurface, matching V3D -> Mali -> CPU /dev/draw;
+// - the legacy damage-driven presenter is retained only as `LegacyPresenter`
+//   reference code and is never selected by production.
+// `RioScenePresenter` keeps the same full-scene scheduling gate in gpui_compositor.
 
 struct SinkSurface;
 

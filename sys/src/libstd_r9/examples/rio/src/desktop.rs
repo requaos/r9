@@ -3156,9 +3156,205 @@ fn merge_damage(rects: Vec<Rectangle>, screen: Rectangle) -> Vec<Rectangle> {
     out
 }
 
-/// Damage-driven presentation: software slices and named GUI images in Z order
-/// onto a retained frame, shown per damaged rect, with the pointer drawn last.
-pub struct Presenter {
+/// Production full-scene presenter.
+///
+/// Snapshot changes and explicit invalidations only decide whether a frame is
+/// due.  Every scheduled frame reconstructs the complete scene, uploads the
+/// complete screen base once, draws each live GUI publication at its complete
+/// publish rect, presents any complete overlay layer above GUI windows, flips
+/// the complete screen once and draws the pointer on top.  Idle frames emit no
+/// surface operations.
+pub struct FullScenePresenter {
+    mode: GuiMode,
+    base: Image,
+    layer: Image,
+    /// Scheduling hints only; never used to clip painting or uploads.
+    damage: Vec<Rectangle>,
+    full: bool,
+    snapshot: Option<SceneSnapshot>,
+    /// Where the pointer was drawn, and what.
+    cursor: Option<(Point, Image)>,
+    counters: PerfCounters,
+}
+
+impl FullScenePresenter {
+    pub fn new(mode: GuiMode) -> Self {
+        Self {
+            mode,
+            base: Image::new(1, 1),
+            layer: Image::new(1, 1),
+            damage: Vec::new(),
+            full: true,
+            snapshot: None,
+            cursor: None,
+            counters: PerfCounters::default(),
+        }
+    }
+
+    pub fn mode(&self) -> GuiMode {
+        self.mode
+    }
+
+    /// Schedule a frame next time; the rect is a scheduling hint, never a paint clip.
+    pub fn invalidate(&mut self, rect: Rectangle) {
+        self.damage.push(rect);
+    }
+
+    /// Force a complete repaint next frame (resize, fallback or scene change).
+    pub fn invalidate_all(&mut self) {
+        self.full = true;
+    }
+
+    /// Renderer and presenter counters together.
+    pub fn perf<S: AssetSource>(&self, renderer: &SceneRenderer<S>) -> PerfCounters {
+        let c = &self.counters;
+        PerfCounters {
+            frames: c.frames,
+            full_uploads: c.full_uploads,
+            partial_uploads: c.partial_uploads,
+            upload_pixels: c.upload_pixels,
+            gui_draws: c.gui_draws,
+            cursor_moves: c.cursor_moves,
+            ..renderer.perf()
+        }
+    }
+
+    /// Bring the screen up to date with `desk` and the pointer at `at`.
+    pub fn present<S: AssetSource>(
+        &mut self,
+        surface: &mut dyn Surface,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        at: Point,
+    ) -> io::Result<()> {
+        let screen = desk.wm.screen();
+        let (w, h) = screen_size(screen);
+        if self.base.width != w || self.base.height != h {
+            self.base = Image::new(w, h);
+            self.layer = Image::filled(w, h, Px::TRANSPARENT);
+            self.full = true;
+        }
+        let snap = SceneSnapshot::of(desk, renderer.backdrop_serial(), &|id| surface.has_gui(id));
+        let changed = match &self.snapshot {
+            Some(old) if !self.full => old.damage(&snap),
+            _ => None,
+        };
+        let explicit = !self.damage.is_empty();
+        self.damage.clear();
+        let scene_due = self.full
+            || explicit
+            || changed.as_ref().is_none_or(|rects| !rects.is_empty());
+        self.full = false;
+        let (origin, pointer) = match window_cursor(desk, at) {
+            Some(found) => found,
+            None => (at, renderer.pointer(&desk.style.theme).clone()),
+        };
+        let moved = self
+            .cursor
+            .as_ref()
+            .is_none_or(|(old, image)| *old != origin || image.pixels != pointer.pixels);
+        if !scene_due && !moved {
+            self.snapshot = Some(snap);
+            return Ok(());
+        }
+        if scene_due {
+            self.counters.frames += 1;
+        } else {
+            self.counters.cursor_moves += 1;
+        }
+        self.paint_full(surface, renderer, desk, &snap, screen)?;
+        surface.show(screen)?;
+        surface.pointer(origin, &pointer)?;
+        self.cursor = Some((origin, pointer));
+        self.snapshot = Some(snap);
+        surface.flush()
+    }
+
+    /// `/dev/screen`: the composed frame (rio's scene, without the pointer) as an
+    /// uncompressed image(6) file in `x8r8g8b8`, Harvey's `Qscreen` layout.
+    pub fn screen_image(&self) -> Vec<u8> {
+        screen_image_bytes(&self.base)
+    }
+
+    fn upload_full(
+        &mut self,
+        surface: &mut dyn Surface,
+        which: bool,
+        screen: Rectangle,
+        blend: bool,
+    ) -> io::Result<()> {
+        self.counters.full_uploads += 1;
+        self.counters.upload_pixels += area(screen);
+        surface.upload(if which { &self.layer } else { &self.base }, screen, blend)
+    }
+
+    /// Reconstruct and upload one complete frame: base slice below the first
+    /// live GUI window, every GUI image at its complete publish rect, complete
+    /// full-screen layers for windows and overlays above it.
+    fn paint_full<S: AssetSource>(
+        &mut self,
+        surface: &mut dyn Surface,
+        renderer: &mut SceneRenderer<S>,
+        desk: &WindowedDesktop,
+        snap: &SceneSnapshot,
+        screen: Rectangle,
+    ) -> io::Result<()> {
+        let ids: Vec<WinId> = snap.windows.iter().map(|w| w.id).collect();
+        let holes: Vec<(WinId, Rectangle)> = snap
+            .windows
+            .iter()
+            .filter(|w| w.live_gui)
+            .filter_map(|w| Some((w.id, desk.geometry(w.id)?.publish()?)))
+            .collect();
+        let cut = |id: WinId| ids.iter().position(|&w| w == id).map_or(ids.len(), |i| i + 1);
+        let first = holes.first().map_or(ids.len(), |&(id, _)| cut(id));
+        let slice = Slice {
+            windows: &ids[..first],
+            backdrop: true,
+            overlays: holes.is_empty(),
+            holes: &holes,
+        };
+        renderer.paint_range(&mut self.base, desk, screen, slice);
+        self.upload_full(surface, false, screen, false)?;
+        for (k, &(id, publish)) in holes.iter().enumerate() {
+            let focused = snap.windows.iter().any(|w| w.id == id && w.focused);
+            let opacity = match self.mode {
+                GuiMode::Composite => desk.style.opacity(focused),
+                GuiMode::Legacy => 100,
+            };
+            if opacity > 0 {
+                self.counters.gui_draws += 1;
+                let (shape, radius) = desk
+                    .geometry(id)
+                    .map_or((publish, 0), |geom| (geom.inner(), geom.inner_radius()));
+                surface.gui_clipped(id, publish, opacity, shape, radius)?;
+            }
+            let end = holes.get(k + 1).map_or(ids.len(), |&(next, _)| cut(next));
+            let slice = Slice {
+                windows: &ids[cut(id)..end],
+                backdrop: false,
+                overlays: k + 1 == holes.len(),
+                holes: &holes,
+            };
+            if slice.windows.is_empty() && !slice.overlays {
+                continue;
+            }
+            clear_rect(&mut self.layer, screen);
+            renderer.paint_range(&mut self.layer, desk, screen, slice);
+            if self.layer.pixels.iter().any(|p| p.a != 0) {
+                self.upload_full(surface, true, screen, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Legacy damage-driven reference presenter; not used by production.
+///
+/// Kept only as explicitly labeled reference code: it paints software slices
+/// and named GUI images in Z order onto a retained frame, shows each damaged
+/// rect and then draws the pointer. Production uses [`FullScenePresenter`].
+pub struct LegacyPresenter {
     mode: GuiMode,
     base: Image,
     layer: Image,
@@ -3170,7 +3366,7 @@ pub struct Presenter {
     counters: PerfCounters,
 }
 
-impl Presenter {
+impl LegacyPresenter {
     pub fn new(mode: GuiMode) -> Self {
         Self {
             mode,
@@ -3279,13 +3475,7 @@ impl Presenter {
     /// `/dev/screen`: the composed frame (rio's scene, without the pointer) as an
     /// uncompressed image(6) file in `x8r8g8b8`, Harvey's `Qscreen` layout.
     pub fn screen_image(&self) -> Vec<u8> {
-        let (w, h) = (self.base.width, self.base.height);
-        let mut out = format!("{:>11} {:>11} {:>11} {:>11} {:>11} ", "x8r8g8b8", 0, 0, w, h).into_bytes();
-        out.reserve(self.base.pixels.len() * 4);
-        for p in &self.base.pixels {
-            out.extend_from_slice(&[p.b, p.g, p.r, 0xff]);
-        }
-        out
+        screen_image_bytes(&self.base)
     }
 
     fn upload(&mut self, surface: &mut dyn Surface, which: bool, rect: Rectangle, blend: bool) -> io::Result<()> {
@@ -3345,6 +3535,16 @@ impl Presenter {
         }
         Ok(())
     }
+}
+
+fn screen_image_bytes(base: &Image) -> Vec<u8> {
+    let (w, h) = (base.width, base.height);
+    let mut out = format!("{:>11} {:>11} {:>11} {:>11} {:>11} ", "x8r8g8b8", 0, 0, w, h).into_bytes();
+    out.reserve(base.pixels.len() * 4);
+    for p in &base.pixels {
+        out.extend_from_slice(&[p.b, p.g, p.r, 0xff]);
+    }
+    out
 }
 
 fn clear_rect(img: &mut Image, r: Rectangle) {
@@ -3841,7 +4041,7 @@ fn serve(selection: Selection, mut seat: Option<session_view::Seat>) -> io::Resu
         v3d,
         mali,
     };
-    let mut presenter = Presenter::new(composite.mode());
+    let mut presenter = FullScenePresenter::new(composite.mode());
     let stats = std::env::var_os("R9_RIO_STATS").is_some_and(|v| v == "1");
     let mut last_perf = PerfCounters::default();
     let mut last_v3d_state_line: Option<String> = None;
@@ -4194,7 +4394,7 @@ impl Native {
     fn present<S: AssetSource>(
         &mut self,
         device: &mut DeviceSurface,
-        presenter: &mut Presenter,
+        presenter: &mut FullScenePresenter,
         renderer: &mut SceneRenderer<S>,
         desktop: &WindowedDesktop,
         at: Point,

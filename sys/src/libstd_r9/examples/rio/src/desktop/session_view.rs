@@ -73,7 +73,7 @@ impl Seat {
         &mut self,
         display: &mut Display<FsDrawTransport>,
         dev: &mut DeviceSurface,
-        presenter: &mut Presenter,
+        presenter: &mut FullScenePresenter,
         desktop: &mut WindowedDesktop,
         batch: &mut Vec<InputEvent>,
         at: u64,

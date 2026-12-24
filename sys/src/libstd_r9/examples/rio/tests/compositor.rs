@@ -16,7 +16,7 @@ use r9_draw::input::MouseEvent;
 use r9_draw::wire::{DrawCtl, encode_damage_rect};
 use r9_draw::RGBA32;
 use rio::desktop::{
-    Composite, GuiMode, PerfCounters, Presenter, SceneRenderer, SoftSurface, SurfaceOp,
+    Composite, FullScenePresenter, GuiMode, PerfCounters, SceneRenderer, SoftSurface, SurfaceOp,
     WindowedDesktop, prepare_style, prepare_style_with, start_composite,
 };
 use rio::effects::{px, scale_alpha};
@@ -34,7 +34,7 @@ struct Mixed {
     desk: WindowedDesktop,
     renderer: SceneRenderer<FsAssets>,
     surface: SoftSurface,
-    presenter: Presenter,
+    presenter: FullScenePresenter,
     gui: WinId,
     shell: WinId,
 }
@@ -52,7 +52,7 @@ fn mixed(resolved: ResolvedDesktop, mode: GuiMode, shell_rect: Rectangle, gui_fi
     let publish = desk.geometry(gui).unwrap().publish().unwrap();
     let fill = gui_fill.unwrap_or_else(|| px(desk.style.theme.window_background(false)));
     surface.set_gui(gui, publish, Image::filled(publish.dx() as u32, publish.dy() as u32, fill));
-    Mixed { desk, renderer, surface, presenter: Presenter::new(mode), gui, shell }
+    Mixed { desk, renderer, surface, presenter: FullScenePresenter::new(mode), gui, shell }
 }
 
 impl Mixed {
@@ -99,7 +99,14 @@ fn lower_gui_never_paints_over_a_higher_shell_or_menu() {
     assert!(menu.intersect(publish).is_some());
     m.surface.log.clear();
     m.present(FAR);
-    assert!(!m.surface.log.iter().any(|o| matches!(o, SurfaceOp::Upload { rect, .. } if *rect == SCREEN)), "menu is partial damage");
+    assert!(
+        m.surface.log.iter().any(|o| matches!(o, SurfaceOp::Upload { rect, .. } if *rect == SCREEN)),
+        "menu change schedules a complete full-screen upload"
+    );
+    assert!(
+        m.surface.log.iter().any(|o| matches!(o, SurfaceOp::Show(rect) if *rect == SCREEN)),
+        "menu change flips the complete screen once"
+    );
     for y in menu.min.y..menu.max.y {
         for x in menu.min.x..menu.max.x {
             assert_ne!(m.at(x, y), MAGENTA, "menu pixel {x},{y}");
@@ -263,18 +270,34 @@ fn damage_is_polled_at_most_once_per_frame_and_only_with_gui_windows() {
 }
 
 #[test]
-fn b2_damage_redraws_only_the_damaged_slice_in_z_order() {
+fn b2_damage_schedules_a_complete_frame_in_z_order() {
     let mut m = mixed(ResolvedDesktop::default(), GuiMode::Composite, Rectangle::from_coords(200, 120, 460, 300), Some(MAGENTA));
     m.present(FAR);
     let base = m.perf();
     m.surface.log.clear();
     let damage = Rectangle::from_coords(180, 100, 240, 160);
+    let publish = m.desk.geometry(m.gui).unwrap().publish().unwrap();
     m.presenter.invalidate(damage);
     m.present(FAR);
     let d = m.perf().since(&base);
-    assert_eq!((d.full_uploads, d.gui_draws), (0, 1));
+    assert_eq!((d.partial_uploads, d.gui_draws), (0, 1));
+    assert_eq!(d.full_uploads, 2, "base upload plus complete overlay layer for the higher shell");
+    assert!(d.upload_pixels >= (SCREEN.dx() * SCREEN.dy()) as u64, "{d:?}");
+    let uploads: Vec<(Rectangle, bool)> = m
+        .surface
+        .log
+        .iter()
+        .filter_map(|o| match o {
+            SurfaceOp::Upload { rect, blend } => Some((*rect, *blend)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uploads[0], (SCREEN, false), "complete base upload first");
+    assert!(uploads.iter().all(|(rect, _)| *rect == SCREEN), "{uploads:?}");
+    assert!(uploads[1..].iter().all(|(_, blend)| *blend), "{uploads:?}");
     assert!(m.surface.log.iter().all(|o| match o {
-        SurfaceOp::Upload { rect, .. } | SurfaceOp::Gui { rect, .. } | SurfaceOp::Show(rect) => damage.intersect(*rect) == Some(*rect),
+        SurfaceOp::Upload { rect, .. } | SurfaceOp::Show(rect) => *rect == SCREEN,
+        SurfaceOp::Gui { rect, .. } => *rect == publish,
         SurfaceOp::Pointer(_) => true,
     }));
     let upper = m.desk.wm.window(m.shell).unwrap().rect;
@@ -328,12 +351,12 @@ fn identical_frames_do_no_decode_rescale_or_shadow_work() {
 }
 
 #[test]
-fn classic_opaque_path_and_cursor_moves_stay_cheap() {
+fn classic_opaque_path_and_cursor_moves_present_complete_frames() {
     let prepared = prepare_style(&ResolvedDesktop::default(), &StdFontSource);
     let (desk, _) = WindowedDesktop::with_style(SCREEN, prepared.style);
     let mut renderer = SceneRenderer::new(FsAssets, prepared.font, &desk.style.theme);
     let mut surface = SoftSurface::new(SCREEN);
-    let mut presenter = Presenter::new(GuiMode::Composite);
+    let mut presenter = FullScenePresenter::new(GuiMode::Composite);
     presenter.present(&mut surface, &mut renderer, &desk, FAR).unwrap();
     let first = presenter.perf(&renderer);
     assert_eq!((first.full_uploads, first.scratch_allocs, first.blends), (1, 0, 0));
@@ -343,34 +366,57 @@ fn classic_opaque_path_and_cursor_moves_stay_cheap() {
     }
     let d = presenter.perf(&renderer).since(&first);
     eprintln!("classic 200 forced frames: {d:?}");
-    assert_eq!((d.scratch_allocs, d.blends, d.shadow_builds), (0, 0, 0));
+    assert_eq!((d.partial_uploads, d.scratch_allocs, d.blends, d.shadow_builds), (0, 0, 0, 0));
 
     let before = presenter.perf(&renderer);
     surface.log.clear();
     presenter.present(&mut surface, &mut renderer, &desk, Point::new(100, 100)).unwrap();
     let d = presenter.perf(&renderer).since(&before);
     eprintln!("cursor-only move: {d:?}");
-    assert_eq!((d.full_uploads, d.partial_uploads, d.cursor_moves), (0, 0, 1));
-    assert!(matches!(surface.log.as_slice(), [SurfaceOp::Show(_), SurfaceOp::Pointer(p)] if *p == Point::new(100, 100)));
+    assert_eq!((d.full_uploads, d.partial_uploads, d.cursor_moves), (1, 0, 1));
+    assert!(
+        matches!(
+            surface.log.as_slice(),
+            [
+                SurfaceOp::Upload { rect: SCREEN, blend: false },
+                SurfaceOp::Show(SCREEN),
+                SurfaceOp::Pointer(p)
+            ] if *p == Point::new(100, 100)
+        ),
+        "pointer-only move presents one complete frame: {:?}",
+        surface.log
+    );
     // The pointer is on screen but never in the retained frame.
     assert_ne!(surface.screen.pixels[100 * 480 + 100], surface.retained.pixels[100 * 480 + 100]);
 }
 
 #[test]
-fn moving_a_window_uploads_only_the_old_and_new_extents() {
+fn moving_a_window_repaints_the_complete_frame() {
     let mut m = mixed(ResolvedDesktop::default(), GuiMode::Composite, Rectangle::from_coords(200, 120, 300, 200), Some(MAGENTA));
     m.present(FAR);
     let before = m.perf();
+    m.surface.log.clear();
     m.desk.wm.set_geometry(m.shell, Rectangle::from_coords(210, 130, 310, 210));
     m.present(FAR);
     let d = m.perf().since(&before);
-    assert_eq!(d.full_uploads, 0);
-    assert!(d.partial_uploads > 0);
-    assert!(d.upload_pixels < 480 * 320 / 4, "{d:?}");
+    assert_eq!(d.partial_uploads, 0);
+    assert!(d.full_uploads >= 1);
+    assert!(
+        m.surface.log.iter().all(|o| match o {
+            SurfaceOp::Upload { rect, .. } | SurfaceOp::Show(rect) => *rect == SCREEN,
+            SurfaceOp::Gui { .. } | SurfaceOp::Pointer(_) => true,
+        }),
+        "complete-frame ops only: {:?}",
+        m.surface.log
+    );
+    assert!(
+        m.surface.log.iter().filter(|o| matches!(o, SurfaceOp::Show(_))).count() == 1,
+        "one complete flip per scheduled frame"
+    );
     let mut oracle = SoftSurface::new(SCREEN);
     oracle.set_gui(m.gui, m.desk.geometry(m.gui).unwrap().publish().unwrap(), m.surface.gui_image(m.gui).unwrap().clone());
-    Presenter::new(GuiMode::Composite).present(&mut oracle, &mut m.renderer, &m.desk, FAR).unwrap();
-    assert!(oracle.retained.pixels == m.surface.retained.pixels, "damage redraw equals a full redraw");
+    FullScenePresenter::new(GuiMode::Composite).present(&mut oracle, &mut m.renderer, &m.desk, FAR).unwrap();
+    assert!(oracle.retained.pixels == m.surface.retained.pixels, "scheduled frame equals a full redraw");
 }
 
 #[derive(Clone, Default)]
@@ -445,7 +491,7 @@ fn raising_a_shell_above_a_gui_window_repaints_its_whole_extent() {
     let mut surface = SoftSurface::new(screen);
     let publish = desk.geometry(reader).unwrap().publish().unwrap();
     surface.set_gui(reader, publish, Image::filled(publish.dx() as u32, publish.dy() as u32, Px::TRANSPARENT));
-    let mut presenter = Presenter::new(GuiMode::Composite);
+    let mut presenter = FullScenePresenter::new(GuiMode::Composite);
     let far = Point::new(1010, 5);
     presenter.present(&mut surface, &mut renderer, &desk, far).unwrap();
 
@@ -456,7 +502,7 @@ fn raising_a_shell_above_a_gui_window_repaints_its_whole_extent() {
 
     let mut oracle = SoftSurface::new(screen);
     oracle.set_gui(reader, publish, surface.gui_image(reader).unwrap().clone());
-    Presenter::new(GuiMode::Composite).present(&mut oracle, &mut renderer, &desk, far).unwrap();
+    FullScenePresenter::new(GuiMode::Composite).present(&mut oracle, &mut renderer, &desk, far).unwrap();
     let w = screen.dx() as usize;
     let bad: Vec<usize> = (0..surface.retained.pixels.len())
         .filter(|&i| !near(surface.retained.pixels[i], oracle.retained.pixels[i]))

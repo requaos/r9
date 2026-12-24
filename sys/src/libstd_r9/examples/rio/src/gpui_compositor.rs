@@ -829,7 +829,9 @@ pub struct RioPresenterStats {
 }
 
 /// Presents composed rio scenes through Mali when available and falls back to
-/// a CPU-rendered presenter on init, resize, render or reset failure.
+/// a CPU-rendered presenter on init, resize, render or reset failure. Every
+/// presented frame renders the complete composed scene; damage is only a
+/// scheduling gate and fallback/resize always force a full repaint.
 pub struct RioScenePresenter {
     surface: Rc<dyn SoftwareSurface>,
     presenter: Box<dyn ScenePresenter>,
@@ -919,9 +921,10 @@ impl RioScenePresenter {
         }
     }
 
-    /// Switch to the CPU presenter, forcing a full repaint on the next frame.
+    /// Switch to the CPU presenter, forcing a complete repaint on the next frame.
     pub fn fallback(&mut self, reason: impl Into<String>) -> bool {
         if !self.presenter.uses_gpu() {
+            self.full_repaint_pending = true;
             return false;
         }
         self.stats.fallbacks += 1;
@@ -984,8 +987,10 @@ impl RioScenePresenter {
         }
     }
 
-    /// Render only when `damage` is non-empty or a fallback/resize full
-    /// repaint is pending. Returns `None` for idle frames.
+    /// Scheduling gate only: `damage` decides whether a frame is due; it is
+    /// never used to paint or upload part of the scene. Any scheduled frame
+    /// renders and presents the complete scene, and idle frames return `None`.
+    /// Fallback and resize force a full repaint on the next scheduled frame.
     pub fn render_damaged(
         &mut self,
         scene: &Scene,
@@ -997,7 +1002,9 @@ impl RioScenePresenter {
         self.render(scene).map(Some)
     }
 
-    /// Update a composition tracker and present only dirty frames.
+    /// Update a composition tracker and present only dirty frames. Tracker
+    /// damage is a scheduling gate; every presented frame is the complete
+    /// composed scene. Fallback and resize force a full repaint.
     pub fn render_model(
         &mut self,
         model: &CompositionModel,

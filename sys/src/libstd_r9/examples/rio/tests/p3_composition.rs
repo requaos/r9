@@ -363,7 +363,6 @@ struct MockMaliState {
     busy: Vec<(u32, u64)>,
     submits: u32,
     flips: u32,
-    damage: Vec<Rectangle>,
     fail_alloc: bool,
     fail_submit: bool,
     fail_info: bool,
@@ -435,11 +434,6 @@ impl MaliDevice for MockMaliDevice {
 
     fn flip(&mut self, _slot: u32, _fence: u64) -> Result<(), PresenterError> {
         self.state.borrow_mut().flips += 1;
-        Ok(())
-    }
-
-    fn present_damage(&mut self, rect: Rectangle) -> Result<(), PresenterError> {
-        self.state.borrow_mut().damage.push(rect);
         Ok(())
     }
 }
@@ -628,7 +622,13 @@ fn rio_mali_presenter_resize_failure_falls_back_and_repaints_full() {
         presenter.render_model(&model, &mut tracker).expect("resize repaint").expect("frame");
     assert!(frame.software);
     assert_eq!(presenter.stats().full_repaints, 1);
-    assert_eq!(surface.snapshot(), render_full(&model.compose().scene, 320, 240));
+    assert_eq!((frame.width, frame.height), (240, 180));
+    // The failed resize falls back to a full repaint at the requested size.
+    let want = Rc::new(TestSurface::new(320, 240));
+    SoftwareScenePresenter::new(want.clone() as Rc<dyn SoftwareSurface>, 240, 180)
+        .render(&model.compose().scene)
+        .expect("resized software oracle");
+    assert_eq!(surface.snapshot(), want.snapshot());
 }
 
 #[test]
@@ -719,10 +719,8 @@ fn rio_sustained_layered_composition_is_bounded_and_matches_a_full_redraw() {
             composed.scene.primitives().len()
         );
         assert_eq!(composed.scene, comp.build_layered_frame(&wm, &overlay).frame.scene);
-        let frame = presenter
-            .render_damaged(&composed.scene, &damage)
-            .expect("render")
-            .expect("damaged frame");
+        // Damage only decides scheduling; the scheduled frame renders the complete scene.
+        let frame = presenter.render(&composed.scene).expect("full render");
         assert!(frame.software);
         frames += 1;
         primitives += composed.scene.primitives().len();
