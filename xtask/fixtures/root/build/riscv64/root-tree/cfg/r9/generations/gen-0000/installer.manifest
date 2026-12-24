@@ -1,0 +1,6 @@
+R9INSTALLER01
+mode=full
+arch=riscv64
+generation=gen-0000
+marker=/cfg/r9/install-complete
+pkg_pubkey=0000000000000000000000000000000000000000000000000000000000000000

@@ -32,6 +32,24 @@ path = "/cfg"
 path = "/cfg/r9"
 
 [[dir]]
+path = "/cfg/r9/generations"
+
+[[dir]]
+path = "/cfg/r9/generations/gen-0000"
+
+[[file]]
+path = "/cfg/r9/generations/gen-0000/digest.blake3"
+source = "workspace"
+from = "xtask/fixtures/root/build/riscv64/root-tree/cfg/r9/generations/gen-0000/digest.blake3"
+mode = "0644"
+
+[[file]]
+path = "/cfg/r9/generations/gen-0000/installer.manifest"
+source = "workspace"
+from = "xtask/fixtures/root/build/riscv64/root-tree/cfg/r9/generations/gen-0000/installer.manifest"
+mode = "0644"
+
+[[dir]]
 path = "/dev"
 
 [[dir]]
@@ -97,7 +115,7 @@ path = "/rc/bin"
 [[file]]
 path = "/rc/bin/cpurc"
 source = "workspace"
-from = "xtask/fixtures/root/rc/install/cpurc"
+from = "xtask/fixtures/root/rc/launch-base/cpurc"
 mode = "0755"
 
 [[file]]
@@ -109,7 +127,7 @@ mode = "0755"
 [[file]]
 path = "/rc/bin/termrc"
 source = "workspace"
-from = "xtask/fixtures/root/rc/install/termrc"
+from = "xtask/fixtures/root/rc/launch-base/termrc"
 mode = "0755"
 
 [[dir]]
@@ -189,6 +207,12 @@ mode = "0755"
 
 [[file]]
 path = "/riscv64/bin/coreutils"
+source = "rust"
+from = "target/std/riscv64/coreutils.elf"
+mode = "0755"
+
+[[file]]
+path = "/riscv64/bin/test"
 source = "rust"
 from = "target/std/riscv64/coreutils.elf"
 mode = "0755"
