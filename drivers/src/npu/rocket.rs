@@ -83,8 +83,7 @@ pub const ROCKET_EXTRA_CORE_BIT: u32 = 0x1000_0000;
 
 // Job descriptor limits from rocket_job.c.
 pub const ROCKET_REGCMD_ALIGN: u64 = 16;
-pub const ROCKET_MAX_REGCMDS: u32 =
-    (PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT_MASK + 1) * 2;
+pub const ROCKET_MAX_REGCMDS: u32 = (PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT_MASK + 1) * 2;
 pub const ROCKET_JOB_TIMEOUT_MS: u64 = 500;
 pub const ROCKET_RESET_DELAY_US: u32 = 10;
 pub const ROCKET_PAGE_SIZE: usize = 4096;
@@ -356,11 +355,8 @@ fn vendor_cores(node: &AccelNode) -> Result<Vec<RocketCoreInventory>> {
     if windows.len() != RK3588_MAX_NPU_CORES {
         return Err("rocket: vendor rknpu node does not describe three cores");
     }
-    let irqs: Vec<u32> = node
-        .interrupts
-        .iter()
-        .filter_map(|spec| spec.decoded.map(|d| d.irq))
-        .collect();
+    let irqs: Vec<u32> =
+        node.interrupts.iter().filter_map(|spec| spec.decoded.map(|d| d.irq)).collect();
     let mut cores = Vec::new();
     for (index, base) in windows.into_iter().enumerate() {
         let irq = if irqs.len() >= RK3588_MAX_NPU_CORES {
@@ -593,12 +589,9 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         let mut cores = Vec::with_capacity(core_count);
         for core in 0..core_count {
             match init_core(&regs, &mut platform, core) {
-                Ok(version) => cores.push(CoreState {
-                    live: true,
-                    broken: false,
-                    version,
-                    in_flight: None,
-                }),
+                Ok(version) => {
+                    cores.push(CoreState { live: true, broken: false, version, in_flight: None })
+                }
                 Err(_) => cores.push(CoreState {
                     live: false,
                     broken: false,
@@ -706,10 +699,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
                 continue;
             }
             let raw = self.regs.read32(core, RocketBlock::Pc, PC_INTERRUPT_RAW_STATUS);
-            if raw
-                & (PC_INTERRUPT_DPU
-                    | PC_INTERRUPT_DMA_READ_ERROR
-                    | PC_INTERRUPT_DMA_WRITE_ERROR)
+            if raw & (PC_INTERRUPT_DPU | PC_INTERRUPT_DMA_READ_ERROR | PC_INTERRUPT_DMA_WRITE_ERROR)
                 != 0
             {
                 let _ = self.handle_irq(core);
@@ -763,14 +753,8 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         else {
             return;
         };
-        let pointer = ROCKET_S_POINTER_JOB_START
-            | ROCKET_EXTRA_CORE_BIT.wrapping_mul(core as u32);
-        self.regs.write32(
-            core,
-            RocketBlock::Pc,
-            PC_BASE_ADDRESS,
-            PC_BASE_ADDRESS_PC_SEL,
-        );
+        let pointer = ROCKET_S_POINTER_JOB_START | ROCKET_EXTRA_CORE_BIT.wrapping_mul(core as u32);
+        self.regs.write32(core, RocketBlock::Pc, PC_BASE_ADDRESS, PC_BASE_ADDRESS_PC_SEL);
         self.regs.write32(core, RocketBlock::Cna, CNA_S_POINTER, pointer);
         self.regs.write32(core, RocketBlock::Core, CORE_S_POINTER, pointer);
         self.regs.write32(core, RocketBlock::Pc, PC_BASE_ADDRESS, task.regcmd as u32);
@@ -781,25 +765,19 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         self.regs.write32(core, RocketBlock::Pc, PC_INTERRUPT_CLEAR, PC_INTERRUPT_DPU);
         self.regs.write32(core, RocketBlock::Pc, PC_TASK_CON, PC_TASK_CON_JOB_START);
         self.regs.write32(core, RocketBlock::Pc, PC_TASK_DMA_BASE_ADDR, 0);
-        self.regs.write32(
-            core,
-            RocketBlock::Pc,
-            PC_OPERATION_ENABLE,
-            PC_OPERATION_ENABLE_OP_EN,
-        );
+        self.regs.write32(core, RocketBlock::Pc, PC_OPERATION_ENABLE, PC_OPERATION_ENABLE_OP_EN);
     }
 
     fn dispatch(&mut self) {
         loop {
-            let Some(core) = self.cores.iter().position(|state| {
-                state.live && !state.broken && state.in_flight.is_none()
-            }) else {
+            let Some(core) = self
+                .cores
+                .iter()
+                .position(|state| state.live && !state.broken && state.in_flight.is_none())
+            else {
                 break;
             };
-            let Some(index) = self
-                .queue
-                .iter()
-                .position(|job| !self.context_in_flight(job.ctx_id))
+            let Some(index) = self.queue.iter().position(|job| !self.context_in_flight(job.ctx_id))
             else {
                 break;
             };
@@ -866,9 +844,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
                 .cores
                 .iter()
                 .filter(|core| {
-                    core.in_flight
-                        .as_ref()
-                        .is_some_and(|in_flight| in_flight.job.ctx_id == ctx_id)
+                    core.in_flight.as_ref().is_some_and(|in_flight| in_flight.job.ctx_id == ctx_id)
                 })
                 .count();
         if ctx_jobs >= self.config.max_jobs_per_context {
@@ -929,9 +905,10 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
     }
 
     fn maybe_retire_context(&mut self, ctx_id: u32) {
-        let retire = self.contexts.get(&ctx_id).is_some_and(|ctx| {
-            ctx.draining && ctx.models.is_empty() && ctx.tensors.is_empty()
-        });
+        let retire = self
+            .contexts
+            .get(&ctx_id)
+            .is_some_and(|ctx| ctx.draining && ctx.models.is_empty() && ctx.tensors.is_empty());
         if !retire {
             return;
         }
@@ -1005,10 +982,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
             if ctx.draining {
                 return Err("rocket: context is draining");
             }
-            let model = ctx
-                .models
-                .get(&model_id)
-                .ok_or("rocket: model is not owned by context")?;
+            let model = ctx.models.get(&model_id).ok_or("rocket: model is not owned by context")?;
             (model.pa, model.dma_len, model.size, model.iova)
         };
         if data.len() as u64 > size {
@@ -1036,10 +1010,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
         self.dma.write(pa, 0, data)?;
         self.dma.sync_for_device(pa, data.len());
         let ctx = self.contexts.get_mut(&ctx_id).ok_or("rocket: no such context")?;
-        let model = ctx
-            .models
-            .get_mut(&model_id)
-            .ok_or("rocket: model is not owned by context")?;
+        let model = ctx.models.get_mut(&model_id).ok_or("rocket: model is not owned by context")?;
         model.loaded_len = data.len();
         model.tasks = tasks;
         Ok(())
@@ -1082,9 +1053,11 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
             if ctx.tensors.contains_key(&tensor_id) {
                 return Err("rocket: tensor already exists");
             }
-            if ctx.tensor_bytes.checked_add(bytes).is_none_or(|total| {
-                total > self.config.max_context_tensor_bytes
-            }) {
+            if ctx
+                .tensor_bytes
+                .checked_add(bytes)
+                .is_none_or(|total| total > self.config.max_context_tensor_bytes)
+            {
                 return Err("rocket: NPU tensor memory limit exceeded");
             }
         }
@@ -1139,18 +1112,15 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
     ) -> Result<()> {
         let (pa, size) = {
             let ctx = self.contexts.get(&ctx_id).ok_or("rocket: tensor is not owned by context")?;
-            let tensor = ctx
-                .tensors
-                .get(&tensor_id)
-                .ok_or("rocket: tensor is not owned by context")?;
+            let tensor =
+                ctx.tensors.get(&tensor_id).ok_or("rocket: tensor is not owned by context")?;
             if self.tensor_in_use(ctx_id, tensor_id) {
                 return Err("rocket: tensor is in use by a job");
             }
             (tensor.pa, tensor.size)
         };
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or("rocket: tensor write outside tensor")?;
+        let end =
+            offset.checked_add(data.len() as u64).ok_or("rocket: tensor write outside tensor")?;
         if end > size {
             return Err("rocket: tensor write outside tensor");
         }
@@ -1171,18 +1141,15 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
     ) -> Result<()> {
         let (pa, size) = {
             let ctx = self.contexts.get(&ctx_id).ok_or("rocket: tensor is not owned by context")?;
-            let tensor = ctx
-                .tensors
-                .get(&tensor_id)
-                .ok_or("rocket: tensor is not owned by context")?;
+            let tensor =
+                ctx.tensors.get(&tensor_id).ok_or("rocket: tensor is not owned by context")?;
             if self.tensor_in_use(ctx_id, tensor_id) {
                 return Err("rocket: tensor is in use by a job");
             }
             (tensor.pa, tensor.size)
         };
-        let end = offset
-            .checked_add(out.len() as u64)
-            .ok_or("rocket: tensor read outside tensor")?;
+        let end =
+            offset.checked_add(out.len() as u64).ok_or("rocket: tensor read outside tensor")?;
         if end > size {
             return Err("rocket: tensor read outside tensor");
         }
@@ -1200,10 +1167,8 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
             if ctx.draining {
                 return Err("rocket: context is draining");
             }
-            let tensor = ctx
-                .tensors
-                .get(&tensor_id)
-                .ok_or("rocket: tensor is not owned by context")?;
+            let tensor =
+                ctx.tensors.get(&tensor_id).ok_or("rocket: tensor is not owned by context")?;
             if tensor.iova.is_some() {
                 return Err("rocket: tensor is mapped");
             }
@@ -1224,10 +1189,8 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
     fn unmap_tensor_inner(&mut self, ctx_id: u32, tensor_id: u32) -> Result<()> {
         let (domain, iova, dma_len) = {
             let ctx = self.contexts.get(&ctx_id).ok_or("rocket: tensor is not owned by context")?;
-            let tensor = ctx
-                .tensors
-                .get(&tensor_id)
-                .ok_or("rocket: tensor is not owned by context")?;
+            let tensor =
+                ctx.tensors.get(&tensor_id).ok_or("rocket: tensor is not owned by context")?;
             let Some(iova) = tensor.iova else {
                 return Err("rocket: tensor is not mapped");
             };
@@ -1253,20 +1216,16 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
             if job.tensors.len() > self.config.max_job_tensors {
                 return Err("rocket: too many job tensors");
             }
-            let model = ctx
-                .models
-                .get(&job.model_id)
-                .ok_or("rocket: model is not owned by context")?;
+            let model =
+                ctx.models.get(&job.model_id).ok_or("rocket: model is not owned by context")?;
             if model.loaded_len == 0 || model.tasks.is_empty() {
                 return Err("rocket: model is not loaded");
             }
             let mut desc_tensors = Vec::with_capacity(job.tensors.len());
             let mut syncs = Vec::with_capacity(job.tensors.len());
             for &tensor_id in &job.tensors {
-                let tensor = ctx
-                    .tensors
-                    .get(&tensor_id)
-                    .ok_or("rocket: tensor is not owned by context")?;
+                let tensor =
+                    ctx.tensors.get(&tensor_id).ok_or("rocket: tensor is not owned by context")?;
                 let Some(iova) = tensor.iova else {
                     return Err("rocket: tensor is not mapped");
                 };
@@ -1281,12 +1240,7 @@ impl<R: RocketRegs, D: RocketDma, I: RocketIommu, P: RocketPlatform> RocketNpu<R
             self.dma.sync_for_device(pa, len);
         }
         self.dma.sync_for_device(model_pa, model_len);
-        self.enqueue(
-            ctx_id,
-            tasks,
-            Some(job.model_id),
-            job.tensors.clone(),
-        )
+        self.enqueue(ctx_id, tasks, Some(job.model_id), job.tensors.clone())
     }
 
     fn fence_completed_inner(&mut self, ctx_id: u32, fence: u64) -> Result<bool> {

@@ -2,10 +2,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use port::Result;
 use port::dat::{Chan, ORDWR, OREAD};
 use port::devnpu::{NpuBackend, NpuInfo, NpuJobRequest};
 use port::fdt::{DeviceTree, FDT_HEADER_SIZE};
-use port::Result;
 
 use super::rocket::*;
 
@@ -354,13 +354,7 @@ impl MockRegs {
     }
 
     fn writes_for_core(&self, core: usize) -> Vec<(RocketBlock, usize, u32)> {
-        self.state
-            .borrow()
-            .writes
-            .iter()
-            .filter(|w| w.0 == core)
-            .map(|w| (w.1, w.2, w.3))
-            .collect()
+        self.state.borrow().writes.iter().filter(|w| w.0 == core).map(|w| (w.1, w.2, w.3)).collect()
     }
 
     fn raw_status(&self, core: usize) -> u32 {
@@ -798,20 +792,13 @@ fn build_npu(
     let dma = MockDma::new(16 * 1024 * 1024);
     let iommu = MockIommu::new(3, 16);
     let platform = MockPlatform::new();
-    let npu = RocketNpu::new(
-        regs.clone(),
-        dma.clone(),
-        iommu.clone(),
-        platform.clone(),
-        config,
-    )
-    .expect("rocket npu init");
+    let npu = RocketNpu::new(regs.clone(), dma.clone(), iommu.clone(), platform.clone(), config)
+        .expect("rocket npu init");
     (npu, regs, dma, iommu, platform)
 }
 
 const SMALL_MODEL: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
 fn job(tensors: &[u32]) -> NpuJobRequest {
@@ -942,12 +929,8 @@ fn rocket_registers_and_job_descriptor_match_mainline_rocket() {
     let desc = RocketJobDesc { tasks: vec![good], tensors: vec![0x1000] };
     desc.validate(64, 32).expect("valid desc");
     assert!(RocketJobDesc { tasks: Vec::new(), tensors: Vec::new() }.validate(64, 32).is_err());
-    assert!(
-        RocketJobDesc { tasks: vec![good; 65], tensors: Vec::new() }.validate(64, 32).is_err()
-    );
-    assert!(
-        RocketJobDesc { tasks: vec![good], tensors: vec![0; 33] }.validate(64, 32).is_err()
-    );
+    assert!(RocketJobDesc { tasks: vec![good; 65], tensors: Vec::new() }.validate(64, 32).is_err());
+    assert!(RocketJobDesc { tasks: vec![good], tensors: vec![0; 33] }.validate(64, 32).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,10 +984,7 @@ fn rocket_model_tensor_submit_completion_and_readback() {
     let max_model_bytes = config.max_model_bytes;
     let max_tensor_bytes = config.max_tensor_bytes;
     let (mut npu, regs, dma, iommu, platform) = build_npu(config);
-    assert_eq!(
-        npu.info().unwrap(),
-        NpuInfo { cores: 3, max_model_bytes, max_tensor_bytes }
-    );
+    assert_eq!(npu.info().unwrap(), NpuInfo { cores: 3, max_model_bytes, max_tensor_bytes });
     npu.create_model(1, 1, 64).expect("create model");
     npu.load_model(1, 1, &SMALL_MODEL).expect("load model");
     npu.alloc_tensor(1, 7, 16).expect("alloc tensor");
@@ -1219,10 +1199,7 @@ fn rocket_bounded_ownership_memory_contexts_and_in_use_checks() {
     assert!(npu.load_model(2, 1, &SMALL_MODEL).is_err());
     assert!(npu.unload_model(2, 1).is_err());
 
-    assert_eq!(
-        npu.submit(1, &job(&[10])).unwrap_err(),
-        "rocket: tensor is not mapped"
-    );
+    assert_eq!(npu.submit(1, &job(&[10])).unwrap_err(), "rocket: tensor is not mapped");
     npu.map_tensor(1, 10).expect("map");
     assert_eq!(npu.map_tensor(1, 10).unwrap_err(), "rocket: tensor is mapped");
     assert_eq!(npu.free_tensor(1, 10).unwrap_err(), "rocket: tensor is mapped");
@@ -1348,10 +1325,7 @@ fn rocket_compute_only_has_no_display_surface_or_capability() {
     let sources = [
         ("mod.rs", include_str!("mod.rs")),
         ("rocket.rs", include_str!("rocket.rs")),
-        (
-            "orangepi5pro/npu.rs",
-            include_str!("../../../aarch64/src/platform/orangepi5pro/npu.rs"),
-        ),
+        ("orangepi5pro/npu.rs", include_str!("../../../aarch64/src/platform/orangepi5pro/npu.rs")),
     ];
     const FORBIDDEN: &[&str] = &[
         "fn draw(",

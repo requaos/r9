@@ -53,9 +53,7 @@ impl OpiRocketRegs {
     fn map(inventory: &RocketInventory) -> Result<Self> {
         let mut cores = Vec::with_capacity(inventory.cores.len());
         for (index, core) in inventory.cores.iter().enumerate() {
-            let ids = BLOCK_IDS
-                .get(index)
-                .ok_or("orangepi5pro: npu: too many cores to map")?;
+            let ids = BLOCK_IDS.get(index).ok_or("orangepi5pro: npu: too many cores to map")?;
             let pc = map_block(ids[0], core.pc_base, core.pc_len)?;
             let cna = map_block(ids[1], core.cna_base, core.cna_len)?;
             let mmio_core = map_block(ids[2], core.core_base, core.core_len)?;
@@ -453,7 +451,8 @@ impl RocketIommu for OpiRocketIommu {
     fn unmap(&mut self, domain: u32, iova: u64, len: usize) -> Result<()> {
         let entry =
             self.domains.get_mut(&domain).ok_or("orangepi5pro: npu: unknown IOMMU domain")?;
-        let Some(index) = entry.mappings.iter().position(|&(start, size)| start == iova && size == len)
+        let Some(index) =
+            entry.mappings.iter().position(|&(start, size)| start == iova && size == len)
         else {
             return Err("orangepi5pro: npu: unmap unknown mapping");
         };
