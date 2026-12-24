@@ -12,6 +12,8 @@ use std::io;
 #[cfg(target_os = "r9")]
 use std::path::{Path, PathBuf};
 
+use r9_draw::Rectangle;
+
 use crate::presenter::PresenterError;
 
 use super::pipeline::{MALI_JOB_HEADER_WORDS, MALI_JOB_MAGIC};
@@ -39,6 +41,10 @@ pub trait MaliNamespaceIo {
     fn read_fence(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn read_stats(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn write_present(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Optional `display/damage` protocol; mocks without damage ignore it.
+    fn write_damage(&mut self, _data: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The real r9 file-backed `#G/mali` I/O.
@@ -54,6 +60,7 @@ pub struct StdMaliIo {
     mode_text: Vec<u8>,
     ctl_text: Vec<u8>,
     present: std::fs::File,
+    damage: Option<std::fs::File>,
 }
 
 #[cfg(target_os = "r9")]
@@ -112,6 +119,7 @@ impl StdMaliIo {
         let mode_text =
             read_text_from(OpenOptions::new().read(true).open(display.join("mode"))?, MODE_MAX)?;
         let present = OpenOptions::new().write(true).open(display.join("present"))?;
+        let damage = OpenOptions::new().write(true).open(display.join("damage")).ok();
         let ctl_text =
             read_text_from(OpenOptions::new().read(true).open(ctx.join("ctl"))?, CTL_MAX)?;
         Ok(Self {
@@ -125,6 +133,7 @@ impl StdMaliIo {
             mode_text,
             ctl_text,
             present,
+            damage,
         })
     }
 }
@@ -188,6 +197,14 @@ impl MaliNamespaceIo for StdMaliIo {
     fn write_present(&mut self, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
         self.present.write_all(data)
+    }
+
+    fn write_damage(&mut self, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        match &mut self.damage {
+            Some(file) => file.write_all(data),
+            None => Ok(()),
+        }
     }
 }
 
@@ -604,6 +621,23 @@ impl<I: MaliNamespaceIo> MaliDevice for NamespaceMaliDevice<I> {
     fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError> {
         self.io
             .write_present(format!("present {slot} {fence}\n").as_bytes())
+            .map_err(PresenterError::Io)
+    }
+
+    fn present_damage(&mut self, rect: Rectangle) -> Result<(), PresenterError> {
+        let rect = rect.canonical();
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let x = rect.min.x.max(0) as u32;
+        let y = rect.min.y.max(0) as u32;
+        let width = rect.dx().max(0) as u32;
+        let height = rect.dy().max(0) as u32;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.io
+            .write_damage(format!("damage {x} {y} {width} {height}\n").as_bytes())
             .map_err(PresenterError::Io)
     }
 

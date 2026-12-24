@@ -109,6 +109,11 @@ impl MaliPresenterStats {
 /// Whether the presenter waits for a frame fence before flipping (the
 /// default single-buffer contract) or defers the wait until the target
 /// buffer is reused so multiple targets can pipeline.
+///
+/// The P3 driver release-fence contract (display signalling a slot free after
+/// scanout) is not exposed by [`MaliDevice`] yet; deferred mode enforces the
+/// conservative GPU-fence-before-reuse rule and the rio composition seam
+/// models full display release ownership in [`crate::composition::FrameSwapchain`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MaliWaitMode {
     WaitBeforeFlip,
@@ -150,12 +155,14 @@ pub trait MaliDevice {
     fn wait_fence(&mut self, fence: u64) -> Result<(), PresenterError>;
     fn flip(&mut self, slot: u32, fence: u64) -> Result<(), PresenterError>;
 
-    /// Report a dirty scanout rectangle to the display backend.
+    /// Report a dirty scanout rectangle to the display backend
+    /// (`#G/mali/display/damage` on the namespace transport).
     fn present_damage(&mut self, _rect: Rectangle) -> Result<(), PresenterError> {
         Ok(())
     }
 
-    /// Reset the render context after a GPU fault (P3 recovery seam).
+    /// Reset the render context after a GPU fault (P3 recovery seam). The
+    /// default is unsupported so callers still fall back to software.
     fn reset(&mut self) -> Result<(), PresenterError> {
         Err(io_error("mali: reset unsupported"))
     }

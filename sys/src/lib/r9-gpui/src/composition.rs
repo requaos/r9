@@ -336,7 +336,7 @@ impl SoftwareCursor {
         screen: Rectangle,
         overlay: Option<Rectangle>,
     ) -> Option<CursorPlacement> {
-        if !self.visible || !(self.alpha > 0.0) || !self.image.is_valid() {
+        if !self.visible || self.alpha <= 0.0 || self.alpha.is_nan() || !self.image.is_valid() {
             return None;
         }
         let bounds = self.rect().canonical();
@@ -758,10 +758,10 @@ pub fn compose_model(model: &CompositionModel) -> ComposedFrame {
             };
             let mut pieces = Vec::new();
             for visible in &visible_screen {
-                if let Some(piece) = effective.intersect(*visible) {
-                    if !piece.is_empty() {
-                        pieces.push(piece);
-                    }
+                if let Some(piece) = effective.intersect(*visible)
+                    && !piece.is_empty()
+                {
+                    pieces.push(piece);
                 }
             }
             if pieces.is_empty() {
@@ -805,15 +805,15 @@ pub fn compose_model(model: &CompositionModel) -> ComposedFrame {
     }
 
     let cursor = model.cursor.as_ref().and_then(|c| c.placement(screen, model.cursor_overlay));
-    if let Some(placement) = &cursor {
-        if let Some(tile) = placement.tile {
-            for clip in &placement.clips {
-                let mut sprite = PolychromeSprite::new(placement.bounds, tile);
-                sprite.clip = *clip;
-                sprite.opacity = placement.alpha;
-                scene.push(ScenePrimitive::PolychromeSprite(sprite));
-                stats.cursor_primitives += 1;
-            }
+    if let Some(placement) = &cursor
+        && let Some(tile) = placement.tile
+    {
+        for clip in &placement.clips {
+            let mut sprite = PolychromeSprite::new(placement.bounds, tile);
+            sprite.clip = *clip;
+            sprite.opacity = placement.alpha;
+            scene.push(ScenePrimitive::PolychromeSprite(sprite));
+            stats.cursor_primitives += 1;
         }
     }
 
@@ -1058,15 +1058,15 @@ impl CompositionTracker {
         }
 
         if old.cursor_overlay != new.cursor_overlay {
-            if let Some(overlay) = old.cursor_overlay {
-                if let Some(r) = overlay.intersect(old.screen) {
-                    self.pending.invalidate(r);
-                }
+            if let Some(overlay) = old.cursor_overlay
+                && let Some(r) = overlay.intersect(old.screen)
+            {
+                self.pending.invalidate(r);
             }
-            if let Some(overlay) = new.cursor_overlay {
-                if let Some(r) = overlay.intersect(new.screen) {
-                    self.pending.invalidate(r);
-                }
+            if let Some(overlay) = new.cursor_overlay
+                && let Some(r) = overlay.intersect(new.screen)
+            {
+                self.pending.invalidate(r);
             }
         }
 

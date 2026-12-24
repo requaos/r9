@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use r9_draw::{Color, Point, Rectangle};
-use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile};
+use r9_gpui::atlas::{AtlasKind, AtlasRect, AtlasTile, GlyphKey};
 use r9_gpui::composition::{
     CompositionLayer, CompositionModel, CompositionTracker, CursorImage, DamagePolicy,
     FrameSwapchain, SoftwareCursor, SwapchainError, SwapchainSlotState, SweepOverlay,
@@ -547,6 +547,173 @@ fn mali_presenter_triple_buffer_waits_fence_before_reusing_target() {
 }
 
 #[test]
+fn sustained_mali_textured_composition_bounds_damage_and_draws() {
+    let state = Rc::new(RefCell::new(RecordingState::default()));
+    let device = RecordingMali { state: Rc::clone(&state) };
+    let mut presenter = MaliPresenter::new_with_config(
+        Box::new(device),
+        320,
+        240,
+        MaliPresenterConfig { target_count: 3, wait_mode: MaliWaitMode::Deferred },
+    )
+    .expect("triple-buffered presenter");
+    let mono_key = GlyphKey::new(1, 65, 16, AtlasKind::Monochrome);
+    let poly_key = GlyphKey::new(2, 66, 16, AtlasKind::Polychrome);
+    let mono = presenter.atlas_mut().insert(mono_key, 8, 8, &[0xAA; 64]).expect("mono tile");
+    let poly = presenter.atlas_mut().insert(poly_key, 8, 8, &[0xCC; 8 * 8 * 4]).expect("poly tile");
+    let cursor = SoftwareCursor::new(
+        CursorImage::solid(4, 4, [255, 255, 255, 255]),
+        Point::new(30, 30),
+        SCREEN,
+    )
+    .with_tile(Some(tile(AtlasKind::Polychrome, 24, 24, 4, 4)));
+
+    let mut model = CompositionModel::new(SCREEN);
+    let mut base = CompositionLayer::new(0, SCREEN).with_revision(1);
+    base.push(quad(SCREEN, Color::BLACK));
+    model.push_layer(base);
+    let mut bounds = Rectangle::from_coords(20, 20, 160, 130);
+    let mut revision = 1u64;
+    model.push_layer({
+        let mut win = CompositionLayer::new(1, bounds).with_opaque(false).with_revision(revision);
+        win.push_shadow(Shadow::new(
+            Rectangle::from_coords(
+                bounds.min.x - 4,
+                bounds.min.y - 4,
+                bounds.max.x + 4,
+                bounds.max.y + 4,
+            ),
+            Color::rgba(0, 0, 0, 100),
+            3.0,
+        ));
+        win.push(ScenePrimitive::PolychromeSprite(PolychromeSprite::new(bounds, poly)));
+        win.push(ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+            Rectangle::from_coords(
+                bounds.min.x + 8,
+                bounds.min.y + 8,
+                bounds.min.x + 40,
+                bounds.min.y + 32,
+            ),
+            mono,
+            Color::WHITE,
+        )));
+        win
+    });
+    model.push_layer(layer(2, Rectangle::from_coords(140, 80, 220, 160), Color::BLUE));
+    let mut tracker = CompositionTracker::with_default_policy(SCREEN);
+    let mut frames = 0usize;
+    let mut max_damage_rects = 0usize;
+    let mut max_draw_calls = 0usize;
+    let mut atlas_updates = 0usize;
+    for frame_idx in 0..120i32 {
+        let step = frame_idx % 10;
+        if step == 0 {
+            let dx = (frame_idx / 10 % 4) * 10;
+            bounds = Rectangle::from_coords(20 + dx, 20, 160 + dx, 130);
+            revision += 1;
+            if let Some(win) = model.layers.get_mut(1) {
+                win.bounds = bounds;
+                win.clip = bounds;
+                win.revision = revision;
+                win.primitives = vec![
+                    ScenePrimitive::PolychromeSprite(PolychromeSprite::new(bounds, poly)),
+                    ScenePrimitive::MonochromeSprite(MonochromeSprite::new(
+                        Rectangle::from_coords(
+                            bounds.min.x + 8,
+                            bounds.min.y + 8,
+                            bounds.min.x + 40,
+                            bounds.min.y + 32,
+                        ),
+                        mono,
+                        Color::WHITE,
+                    )),
+                ];
+            }
+        }
+        if step == 2 {
+            bounds = Rectangle::from_coords(
+                bounds.min.x,
+                bounds.min.y,
+                bounds.min.x + 110,
+                bounds.min.y + 90,
+            );
+            revision += 1;
+            if let Some(win) = model.layers.get_mut(1) {
+                win.bounds = bounds;
+                win.clip = bounds;
+                win.revision = revision;
+                win.primitives =
+                    vec![ScenePrimitive::PolychromeSprite(PolychromeSprite::new(bounds, poly))];
+            }
+        }
+        if step == 4 {
+            model.sweep = Some(SweepOverlay::new(
+                Rectangle::from_coords(30 + frame_idx % 40, 30, 170, 130),
+                2,
+                Color::GREEN,
+            ));
+        }
+        if step == 6 {
+            model.sweep = None;
+        }
+        if step == 7 {
+            model.cursor = Some(
+                cursor.clone().with_position(Point::new(30 + frame_idx % 80, 30 + frame_idx % 50)),
+            );
+        }
+        if step == 8 {
+            let patch = [(frame_idx & 0xFF) as u8, 0x11, 0x22, 0xFF];
+            presenter.atlas_mut().update_region(poly_key, 0, 0, 1, 1, &patch).expect("atlas patch");
+            atlas_updates += 1;
+            tracker.invalidate(Rectangle::from_coords(
+                bounds.min.x,
+                bounds.min.y,
+                bounds.min.x + 20,
+                bounds.min.y + 20,
+            ));
+            if let Some(win) = model.layers.get_mut(1) {
+                win.revision += 1;
+                revision = win.revision;
+            }
+        }
+        if step == 9
+            && let Some(win) = model.layers.get_mut(1)
+        {
+            win.revision += 1;
+            revision = win.revision;
+        }
+        let damage = tracker.update(&model);
+        let _ = revision;
+        if damage.is_empty() {
+            continue;
+        }
+        max_damage_rects = max_damage_rects.max(damage.len());
+        assert!(
+            damage.len() <= DamagePolicy::default().max_rects || damage == vec![SCREEN],
+            "{damage:?}"
+        );
+        let composed = model.compose();
+        let frame =
+            presenter.render_damaged(&composed.scene, &damage).expect("mali textured frame");
+        assert!(!frame.software);
+        max_draw_calls = max_draw_calls.max(frame.draw_calls);
+        assert!(frame.draw_calls <= 24, "draw calls bounded: {}", frame.draw_calls);
+        frames += 1;
+    }
+    assert!(frames > 45 && frames < 120, "idle frames skipped: {frames}");
+    let stats = presenter.stats();
+    assert_eq!(stats.frames_rendered, frames as u64);
+    assert!(stats.atlas_uploads >= 2 + atlas_updates as u64);
+    assert_eq!(stats.damage_rects, tracker.stats().total_damage_rects);
+    assert_eq!(state.borrow().submits.len(), frames);
+    assert_eq!(state.borrow().flips.len(), frames);
+    assert!(max_damage_rects <= DamagePolicy::default().max_rects);
+    assert!(max_draw_calls <= 24);
+    assert_eq!(tracker.stats().updates, 120);
+    assert_eq!(tracker.stats().damaged_frames, frames as u64);
+}
+
+#[test]
 fn mali_presenter_default_single_buffer_keeps_synchronous_contract() {
     let (device, state) = MockMaliDevice::new();
     let mut presenter = MaliPresenter::new(Box::new(device), 1280, 720).expect("presenter");
@@ -753,20 +920,20 @@ fn sustained_textured_composition_is_bounded_and_matches_fresh_composes() {
     for frame_idx in 0..120u64 {
         // Move and resize windows, toggle occlusion, sweep preview and cursor.
         let step = frame_idx % 12;
-        if step == 0 {
-            if let Some(win) = model.layers.get_mut(1) {
-                let x = 80 + (frame_idx as i32 % 40);
-                win.bounds = Rectangle::from_coords(x, 60, x + 150, 180);
-                win.revision += 1;
-                win.primitives = vec![quad(win.bounds, Color::BLUE)];
-            }
+        if step == 0
+            && let Some(win) = model.layers.get_mut(1)
+        {
+            let x = 80 + (frame_idx as i32 % 40);
+            win.bounds = Rectangle::from_coords(x, 60, x + 150, 180);
+            win.revision += 1;
+            win.primitives = vec![quad(win.bounds, Color::BLUE)];
         }
-        if step == 3 {
-            if let Some(win) = model.layers.first_mut() {
-                win.bounds = Rectangle::from_coords(10, 10, 90, 70);
-                win.clip = win.bounds;
-                win.revision += 1;
-            }
+        if step == 3
+            && let Some(win) = model.layers.first_mut()
+        {
+            win.bounds = Rectangle::from_coords(10, 10, 90, 70);
+            win.clip = win.bounds;
+            win.revision += 1;
         }
         if step == 5 {
             model.sweep = Some(SweepOverlay::new(
