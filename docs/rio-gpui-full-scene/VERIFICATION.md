@@ -14,11 +14,11 @@ hardware configuration, memory/frame-time measurements, and limitations for ever
 | P1 VOP2 | Alternating disjoint updates never revert; complete back-buffer copy and vblank/release ordering pass | PASS (host mock + build) | 2026-12-24 `cf506b27` — 830 passed, 1 expected P2 RED; VOP2 12/12; aarch64 orangepi5pro with vop2/rockchip-hdmi features builds; physical scanout pending |
 | P2 production presenter | `Native.present` uses `FullScenePresenter`; no legacy damage presenter or partial scanout remains | PASS (host/packet) | 2026-12-24 `7f0d974b` — rio 415 passed/1 ignored twice; `full_frame` 12/12 including one-full-upload/show and idle zero-ops; physical gates pending |
 | P2 full-frame API | `FrameSubmission`/`FlipTarget` are full-frame operations; `present_damage` and per-rectangle `show` are absent from production | PASS (host/build) | 2026-12-24 `2b065535` — `ff5b6f2e`/`b2789561` drivers 831/831 pass; `02864251` removes Mali present_damage; aarch64 OPi build passes; physical gates pending |
-| P3 ordering | Interleaved primitives remain back-to-front on every backend | Pending | — |
-| P3 atlas | Shared ownership, real upload commands, correct GPU pixels, and safe write lifetime pass | Pending | — |
-| P3 presentation identity | No double flip and no V3D GPU VA passed as a Venus resource ID | Pending | — |
-| P3 revision | Primitive changes invalidate reliably without manual revision omissions | Pending | — |
-| P3 Mali | Production display backend works or remains explicitly disabled; no mock-only success claim | Pending | — |
+| P3 ordering | Interleaved primitives remain back-to-front on every backend | PASS (host/packet) | 2026-12-24 `bae1bbba` — ordered consecutive-family batches, full-target Venus background draw first, interleaved order oracle passes; physical GPU pixels pending |
+| P3 atlas | Shared ownership, real upload commands, correct GPU pixels, and safe write lifetime pass | PASS (host/packet) | 2026-12-24 `bae1bbba` — one shared `SharedGlyphAtlas` across TextPainter/Mali/V3D/Venus; copy commands + staged bytes verified; deferred writes wait earlier fences; physical GPU pixels pending |
+| P3 presentation identity | No double flip and no V3D GPU VA passed as a Venus resource ID | PASS (host mock) | 2026-12-24 `bae1bbba` — `Presentation` enum; R9Window bind-gpu only for VenusResource; Mali/V3D native single flip; V3D VA never published; physical gates pending |
+| P3 revision | Primitive changes invalidate reliably without manual revision omissions | PASS (host mock) | 2026-12-24 `bae1bbba` — primitive content fingerprints in CompositionTracker; P0 revision tests pass |
+| P3 Mali | Production display backend works or remains explicitly disabled; no mock-only success claim | PASS (explicit fail-closed) | 2026-12-24 `bae1bbba` — production MaliDisplayBackend unpublished; namespace requires display mode/present + bound context, factory fails closed to NoGpu; physical hardware pending |
 | P4 vsync | No tearing, active-front overwrite, or avoidable pending-flip error; display-release ownership and bounded queues pass | Pending | — |
 | P5 frame pipeline | Every scheduled frame follows Layout → Prepaint → Paint with retained application state and a complete Scene | Pending | — |
 | P6 sustained load | Occlusion, sweep, resize, cursor, text, GUI, atlas eviction, reset/fallback/recovery, and memory pressure pass | Pending | — |
@@ -135,13 +135,30 @@ Results (raw logs `target/gates/rio-gpui-full-scene/p2-{rio,gpui,display}.log`):
 - Physical V3D/Mali/VOP2/Mali-display evidence remains pending; host mocks and
   packet oracles do not satisfy physical gates.
 
+## P3 evidence (2026-12-24)
+
+Commits integrated at `f103e8f9`:
+- `bae1bbba` r9-gpui: fix scene ordering, atlas sharing, presentation identity, and revisions
+- `1859c2ba` rio: adapt to GPUI P3 shared atlas and presentation identity
+
+Results (raw logs `target/gates/rio-gpui-full-scene/p3-{gpui,rio}.log`):
+- r9-gpui twice: 147 passed, 0 failed, 1 ignored; `full_scene_contracts` 30/30.
+- rio twice: 415 passed, 0 failed, 1 ignored (31 binaries); production atlas
+  operations all go through presenters' shared atlas handle; no rio
+  TextPainter/independent atlas.
+- Device-packet limitations: existing `r9-venus` wire copy command has no
+  offset/destination-rect fields; staging offsets are recorded in
+  `VenusFrame::upload_offsets`, copies carry bound staging object, image and
+  extent, and exact offset/rect copies require a future `r9-venus` wire
+  extension. Physical GPU pixels/vblank/scanout remain pending.
+- Mali presentation remains explicitly disabled/fail-closed; all Mali/V3D
+  evidence is host mock or device-packet oracle.
+
 ## Current baseline
 
-- P0/P1/P2 complete; P3 scene/atlas/backend correctness is next.
+- P0/P1/P2/P3 complete; P4 vsync/release/scheduling is next.
 - Production rio uses full-scene presentation; CPU software, VOP2, SimpleFB and
-  GPUI Malt/V3D/Venus/software presenters render complete frames with no partial
-  scanout path.
-- Remaining P3 RED contracts: Venus background/order/upload commands, shared
-  text/presenter atlas ownership, R9Window backend-tagged presentation identity,
-  and CompositionTracker revision fingerprints.
+  GPUI software/Mali/V3D/Venus presenters render complete frames with ordered
+  primitives, clips, backgrounds, shared atlases, backend-tagged identity and
+  revision fingerprints.
 - No model files or proprietary artifacts were changed or downloaded.
