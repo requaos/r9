@@ -1,14 +1,14 @@
 //! Native HDMI / VOP2 platform glue for the Orange Pi 5 Pro (RK3588S).
 //!
-//! Gated on both `drv-vop2` and `drv-rockchip-hdmi`.  Probe is fail-closed:
-//! the portable VOP2/HDMI cores are host-tested, but the RK3588 CRU/PLL,
-//! reset, PMU power-domain and HDPTX PHY reset sequencing is not implemented
-//! yet, so `enable_platform_power_clocks` returns an explicit error before
-//! touching any display MMIO or replacing the SimpleFB `#i` hook.
+//! Gated on both `drv-vop2` and `drv-rockchip-hdmi`.  Every bring-up step is
+//! fail-closed: FDT resources are validated first, then CRU/PMU/reset and
+//! scanout allocation must succeed before any hardware enable; any error
+//! rolls back owned clocks/power/buffers and leaves the SimpleFB `#i` hook
+//! untouched.
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use port::devdraw::{Framebuffer2D, Rect};
 use port::fdt::{DeviceTree, Node};
@@ -18,6 +18,7 @@ use port::smp::LockRank;
 use port::Result;
 
 use drivers::edid::{self, Mode};
+use drivers::rk3588_display_clk as dispclk;
 use drivers::rockchip_hdmi::{
     HdmiLink, HdmiMmio, HdmiQp, HdptxPhy, HdptxPlatform, HdptxReset,
 };
@@ -45,11 +46,171 @@ const HDPTXPHY0_BASE: u64 = 0xFED6_0000;
 
 const REF_CLK_HZ: u32 = 24_000_000;
 const IRQ_PRIO: u8 = 0xA0;
+const POLL_LIMIT: usize = 1000;
+const POLL_DELAY_US: u32 = 10;
 
 static LIVE: IrqSpinLock<Option<LiveHdmi>> =
     IrqSpinLock::new("orangepi5pro-hdmi", LockRank::DevMid, None);
 static VOP2_INTID: AtomicU32 = AtomicU32::new(0);
 static HDMI_HPD_INTID: AtomicU32 = AtomicU32::new(0);
+static OWNED_CLOCKS: AtomicU64 = AtomicU64::new(0);
+static OWNED_POWER: AtomicU32 = AtomicU32::new(0);
+
+fn opi_delay_us(us: u32) {
+    crate::io::delay(us.saturating_mul(1500));
+}
+
+#[derive(Clone)]
+struct OpiDisplayClocks {
+    cru: Mmio,
+    pmu: Mmio,
+}
+
+impl OpiDisplayClocks {
+    fn new(cru: Mmio, pmu: Mmio) -> Self {
+        Self { cru, pmu }
+    }
+
+    fn controller(&self) -> dispclk::Rk3588DisplayClk<'_, Mmio, Mmio> {
+        dispclk::Rk3588DisplayClk::new(&self.cru, &self.pmu)
+            .with_delay(opi_delay_us, POLL_LIMIT, POLL_DELAY_US)
+    }
+
+    fn rollback_clocks(&self, controller: &dispclk::Rk3588DisplayClk<'_, Mmio, Mmio>, mask: u64) {
+        for (index, &id) in dispclk::DISPLAY_CLOCKS.iter().enumerate().rev() {
+            if mask & (1u64 << index) != 0 {
+                let _ = controller.clock_disable(id);
+            }
+        }
+    }
+
+    fn rollback_power(&self, controller: &dispclk::Rk3588DisplayClk<'_, Mmio, Mmio>, mask: u32) {
+        for (index, &id) in dispclk::DISPLAY_POWER_DOMAINS.iter().enumerate().rev() {
+            if mask & (1u32 << index) != 0 {
+                let _ = controller.power_domain_off(id);
+            }
+        }
+    }
+
+    fn display_power_on(&self) -> Result<()> {
+        if dispclk::DISPLAY_POWER_DOMAINS.len() > 32 {
+            return Err("orangepi5pro: too many display power domains");
+        }
+        let controller = self.controller();
+        let mut newly_on = 0u32;
+        for (index, &id) in dispclk::DISPLAY_POWER_DOMAINS.iter().enumerate() {
+            match controller.power_domain_is_on(id) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    if let Err(err) = controller.power_domain_on(id) {
+                        self.rollback_power(&controller, newly_on);
+                        return Err(err);
+                    }
+                    newly_on |= 1u32 << index;
+                }
+                Err(err) => {
+                    self.rollback_power(&controller, newly_on);
+                    return Err(err);
+                }
+            }
+        }
+        OWNED_POWER.fetch_or(newly_on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn display_power_off(&self) -> Result<()> {
+        let mask = OWNED_POWER.swap(0, Ordering::Relaxed);
+        if mask == 0 {
+            return Ok(());
+        }
+        let controller = self.controller();
+        let mut first_err = None;
+        for (index, &id) in dispclk::DISPLAY_POWER_DOMAINS.iter().enumerate().rev() {
+            if mask & (1u32 << index) != 0
+                && let Err(err) = controller.power_domain_off(id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn display_clocks_on(&self) -> Result<()> {
+        if dispclk::DISPLAY_CLOCKS.len() > 64 {
+            return Err("orangepi5pro: too many display clocks");
+        }
+        let controller = self.controller();
+        let mut newly_enabled = 0u64;
+        for (index, &id) in dispclk::DISPLAY_CLOCKS.iter().enumerate() {
+            match controller.clock_is_enabled(id) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    if let Err(err) = controller.clock_enable(id) {
+                        self.rollback_clocks(&controller, newly_enabled);
+                        return Err(err);
+                    }
+                    newly_enabled |= 1u64 << index;
+                }
+                Err(err) => {
+                    self.rollback_clocks(&controller, newly_enabled);
+                    return Err(err);
+                }
+            }
+        }
+        OWNED_CLOCKS.fetch_or(newly_enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn display_clocks_off(&self) -> Result<()> {
+        let mask = OWNED_CLOCKS.swap(0, Ordering::Relaxed);
+        if mask == 0 {
+            return Ok(());
+        }
+        let controller = self.controller();
+        let mut first_err = None;
+        for (index, &id) in dispclk::DISPLAY_CLOCKS.iter().enumerate().rev() {
+            if mask & (1u64 << index) != 0
+                && let Err(err) = controller.clock_disable(id)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn reset_hdmi0(&self) -> Result<()> {
+        let controller = self.controller();
+        let resets = [dispclk::SRST_HDMITX0_REF, dispclk::SRST_HDMIHDP0];
+        for &id in &resets {
+            controller.reset_assert(id)?;
+        }
+        opi_delay_us(10);
+        for &id in &resets {
+            controller.reset_deassert(id)?;
+        }
+        Ok(())
+    }
+
+    fn reset_assert(&self, id: u32) -> Result<()> {
+        self.controller().reset_assert(id)
+    }
+
+    fn reset_deassert(&self, id: u32) -> Result<()> {
+        self.controller().reset_deassert(id)
+    }
+
+    fn set_dclk_khz(&self, khz: u32) -> Result<()> {
+        self.controller().set_dclk_khz(khz)
+    }
+}
 
 fn wm16(mask: u32, val: u32) -> u32 {
     (val & mask & 0xffff) | ((mask & 0xffff) << 16)
@@ -165,25 +326,35 @@ impl FrameMemory for OpiFrameMemory {
 }
 
 struct OpiVop2Platform {
+    clocks: OpiDisplayClocks,
     vop_grf: Mmio,
     vo1_grf: Mmio,
 }
 
 impl Vop2Platform for OpiVop2Platform {
     fn enable_power(&mut self) -> Result<()> {
-        Err("orangepi5pro: RK3588 PMU display power-domain enable not implemented")
+        self.clocks.display_power_on()
     }
 
     fn enable_clocks(&mut self) -> Result<()> {
-        Err("orangepi5pro: RK3588 VOP2/HDMI CRU clock enable not implemented")
+        self.clocks.display_clocks_on()
     }
 
-    fn set_dclk(&mut self, _khz: u32) -> Result<()> {
-        Err("orangepi5pro: RK3588 DCLK_VOP0/PLL_HDMIPHY0 programming not implemented")
+    fn set_dclk(&mut self, khz: u32) -> Result<()> {
+        self.clocks.set_dclk_khz(khz)
     }
 
     fn reset(&mut self) -> Result<()> {
-        Err("orangepi5pro: RK3588 VOP2 reset sequencing not implemented")
+        let controller = self.clocks.controller();
+        let resets = [dispclk::SRST_A_VOP, dispclk::SRST_H_VOP, dispclk::SRST_D_VOP0];
+        for &id in &resets {
+            controller.reset_assert(id)?;
+        }
+        opi_delay_us(10);
+        for &id in &resets {
+            controller.reset_deassert(id)?;
+        }
+        Ok(())
     }
 
     fn set_hdmi0_sync_polarity(&mut self, hsync_pos: bool, vsync_pos: bool) -> Result<()> {
@@ -195,22 +366,35 @@ impl Vop2Platform for OpiVop2Platform {
         Ok(())
     }
 
-    fn disable_clocks(&mut self) {}
+    fn disable_clocks(&mut self) {
+        let _ = self.clocks.display_clocks_off();
+    }
 }
 
-struct OpiHdptxPlatform;
+struct OpiHdptxPlatform {
+    clocks: OpiDisplayClocks,
+}
 
 impl HdptxPlatform for OpiHdptxPlatform {
-    fn reset_assert(&mut self, _reset: HdptxReset) -> Result<()> {
-        Err("orangepi5pro: RK3588 HDPTX reset control not implemented")
+    fn reset_assert(&mut self, reset: HdptxReset) -> Result<()> {
+        self.clocks.reset_assert(hdptx_reset_id(reset))
     }
 
-    fn reset_deassert(&mut self, _reset: HdptxReset) -> Result<()> {
-        Err("orangepi5pro: RK3588 HDPTX reset control not implemented")
+    fn reset_deassert(&mut self, reset: HdptxReset) -> Result<()> {
+        self.clocks.reset_deassert(hdptx_reset_id(reset))
     }
 
     fn delay_us(&mut self, us: u32) {
-        crate::io::delay(us.saturating_mul(1500));
+        opi_delay_us(us);
+    }
+}
+
+fn hdptx_reset_id(reset: HdptxReset) -> u32 {
+    match reset {
+        HdptxReset::Apb => dispclk::SRST_P_HDPTX0,
+        HdptxReset::Init => dispclk::SRST_HDPTX0_INIT,
+        HdptxReset::Cmn => dispclk::SRST_HDPTX0_CMN,
+        HdptxReset::Lane => dispclk::SRST_HDPTX0_LANE,
     }
 }
 
@@ -290,7 +474,9 @@ pub fn handle_irq(intid: u32) {
             Err(e) => println!("orangepi5pro: hdmi vblank error: {e}"),
         }
     } else if intid == live.hpd_irq {
-        let _ = live.hdmi.unmask_hpd();
+        // Mirror dw_hdmi_qp-rockchip hardirq/thread: mask while reading the
+        // HPD level, update debounce state, then re-arm/clear the GRF IRQ.
+        let _ = live.hdmi.mask_hpd();
         let raw = live.hdmi.read_hpd();
         if let Some(connected) = live.hdmi.update_hotplug(raw, now) {
             println!(
@@ -298,6 +484,7 @@ pub fn handle_irq(intid: u32) {
                 if connected { "connected" } else { "disconnected" }
             );
         }
+        let _ = live.hdmi.unmask_hpd();
     }
 }
 
@@ -373,31 +560,15 @@ fn allocate_scanout_buffers(
     ))
 }
 
-/// Explicit fail-closed gate: the RK3588 CRU/PLL, reset and PMU sequencing
-/// needed before any display register may be touched is not implemented yet.
-fn ensure_platform_power_clocks() -> Result<()> {
-    Err("orangepi5pro: RK3588 CRU/PLL, reset and PMU display power sequencing not implemented; preserving simplefb")
-}
-
 fn probe(dt: &DeviceTree<'_>) -> Result<()> {
     let inv = inventory(dt);
     let vop_node = inv
         .vop2()
-        .filter(|node| !node.is_disabled())
-        .ok_or("orangepi5pro-hdmi: no enabled rockchip,rk3588-vop node")?;
+        .ok_or("orangepi5pro-hdmi: no rockchip,rk3588-vop node")?;
     let hdmi_node = inv
         .hdmi()
-        .filter(|node| !node.is_disabled())
-        .ok_or("orangepi5pro-hdmi: no enabled rockchip,rk3588-dw-hdmi-qp node")?;
-    if vop_node.clocks.is_empty()
-        || vop_node.resets.is_empty()
-        || vop_node.power_domains.is_empty()
-        || hdmi_node.clocks.is_empty()
-        || hdmi_node.resets.is_empty()
-        || hdmi_node.power_domains.is_empty()
-    {
-        return Err("orangepi5pro-hdmi: vop2/hdmi FDT clock/reset/power resources incomplete");
-    }
+        .ok_or("orangepi5pro-hdmi: no rockchip,rk3588-dw-hdmi-qp node")?;
+    dispclk::validate_display_fdt(vop_node, hdmi_node)?;
     let vop_reg = *vop_node
         .regs
         .first()
@@ -410,6 +581,7 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
     let hpd_irq = interrupt_intid(hdmi_node, Some("hpd"))?;
     let phy_node = find_hdptx_phy(dt)
         .ok_or("orangepi5pro-hdmi: no rockchip,rk3588-hdptx-phy node")?;
+    dispclk::validate_hdptx_phy_node(dt, &phy_node)?;
     let phy_reg = dt
         .property_reg_iter(phy_node)
         .next()
@@ -420,10 +592,10 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
         vop_node.path, hdmi_node.path, phy_reg.addr, vop_irq, hpd_irq
     );
 
-    ensure_platform_power_clocks()?;
-
-    // The following path is the intended bring-up once CRU/PMU/reset and a
-    // contiguous scanout allocator exist.  It is compiled and type-checked.
+    // Map everything before powering/clocking so a mapping failure cannot
+    // leave the display hardware partially enabled.
+    let cru = map_block("cru", dispclk::CRU_BASE, dispclk::CRU_SIZE)?;
+    let pmu = map_block("pmu-display", dispclk::PMU_BASE, dispclk::PMU_SIZE)?;
     let vop_mmio = map_block(
         "vop2",
         vop_reg.addr,
@@ -443,83 +615,120 @@ fn probe(dt: &DeviceTree<'_>) -> Result<()> {
         phy_reg.len.unwrap_or(0x2000) as usize,
     )?;
     let phy_grf = map_block("hdptxphy0-grf", HDPTXPHY0_GRF_BASE, HDPTXPHY0_GRF_SIZE)?;
+    let clocks = OpiDisplayClocks::new(cru, pmu);
 
-    let mut hdmi = HdmiQp::new(hdmi_mmio, sys_grf, vo1_grf.clone(), 0, REF_CLK_HZ)?;
-    hdmi.init()?;
-    hdmi.io_init()?;
+    clocks.display_power_on()?;
+    if let Err(e) = clocks.display_clocks_on() {
+        let _ = clocks.display_power_off();
+        return Err(e);
+    }
+    if let Err(e) = clocks.reset_hdmi0() {
+        let _ = clocks.display_clocks_off();
+        let _ = clocks.display_power_off();
+        return Err(e);
+    }
 
-    let mut t = now_ns();
-    let mut raw = hdmi.read_hpd();
-    hdmi.update_hotplug(raw, t);
-    for _ in 0..20 {
-        if hdmi.stable_hpd() {
-            break;
-        }
-        crate::io::delay(1500 * 10_000);
-        t = t.saturating_add(10_000_000);
-        raw = hdmi.read_hpd();
+    let mut published_mode: Option<(u32, u32)> = None;
+    let bring_up = (|| -> Result<()> {
+        let mut hdmi = HdmiQp::new(hdmi_mmio, sys_grf, vo1_grf.clone(), 0, REF_CLK_HZ)?;
+        hdmi.init()?;
+        hdmi.io_init()?;
+
+        let mut t = now_ns();
+        let mut raw = hdmi.read_hpd();
         hdmi.update_hotplug(raw, t);
-    }
-    if !hdmi.stable_hpd() {
-        return Err("orangepi5pro-hdmi: no stable HPD sink present");
-    }
-    let edid = hdmi.read_edid()?;
-    let mode = edid::select_initial_mode(&edid)
-        .ok_or("orangepi5pro-hdmi: EDID has no supported initial mode")?;
-    let _preflight = drivers::rockchip_hdmi::validate_link_preflight(
-        &mode,
-        &edid,
-        hdmi.stable_hpd(),
-        8,
-    )?;
-    let (front, back, mut mem) = allocate_scanout_buffers(&mode)?;
-    let platform = OpiVop2Platform { vop_grf, vo1_grf };
-    let mut vop = Vop2Display::new(vop_mmio, platform);
-    let blank = Framebuffer2D::new(mode.hactive as u32, mode.vactive as u32, 0x0000_00FF);
-    vop.enable(mode, front, back, &blank, &mut mem, now_ns())?;
-    let mut phy = HdptxPhy::new(phy_mmio, phy_grf, OpiHdptxPlatform);
-    let bring_up = {
-        let mut link = OpiHdmiLink { vop: &mut vop };
-        hdmi.bring_up(&mode, &edid, 8, &mut phy, &mut link)
-    };
-    let validated = match bring_up {
-        Ok(v) => v,
-        Err(e) => {
+        for _ in 0..20 {
+            if hdmi.stable_hpd() {
+                break;
+            }
+            opi_delay_us(10_000);
+            t = t.saturating_add(10_000_000);
+            raw = hdmi.read_hpd();
+            hdmi.update_hotplug(raw, t);
+        }
+        if !hdmi.stable_hpd() {
+            return Err("orangepi5pro-hdmi: no stable HPD sink present");
+        }
+        let edid = hdmi.read_edid()?;
+        let mode = edid::select_initial_mode(&edid)
+            .ok_or("orangepi5pro-hdmi: EDID has no supported initial mode")?;
+        let _preflight = drivers::rockchip_hdmi::validate_link_preflight(
+            &mode,
+            &edid,
+            hdmi.stable_hpd(),
+            8,
+        )?;
+        let (front, back, mut mem) = allocate_scanout_buffers(&mode)?;
+        let platform = OpiVop2Platform {
+            clocks: clocks.clone(),
+            vop_grf,
+            vo1_grf,
+        };
+        let mut vop = Vop2Display::new(vop_mmio, platform);
+        let blank = Framebuffer2D::new(mode.hactive as u32, mode.vactive as u32, 0x0000_00FF);
+        vop.enable(mode, front, back, &blank, &mut mem, now_ns())?;
+        let mut phy = HdptxPhy::new(
+            phy_mmio,
+            phy_grf,
+            OpiHdptxPlatform { clocks: clocks.clone() },
+        );
+        let brought_up = {
+            let mut link = OpiHdmiLink { vop: &mut vop };
+            hdmi.bring_up(&mode, &edid, 8, &mut phy, &mut link)
+        };
+        let validated = match brought_up {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = vop.disable();
+                return Err(e);
+            }
+        };
+        if let Err(e) = hdmi.unmask_hpd() {
             let _ = vop.disable();
             return Err(e);
         }
-    };
-    println!(
-        "orangepi5pro: native hdmi link active {}x{}@{} tmds={} scrambler={}",
-        mode.hactive,
-        mode.vactive,
-        mode.refresh_hz(),
-        validated.tmds_char_rate_hz,
-        validated.scrambler_required
-    );
+        println!(
+            "orangepi5pro: native hdmi link active {}x{}@{} tmds={} scrambler={}",
+            mode.hactive,
+            mode.vactive,
+            mode.refresh_hz(),
+            validated.tmds_char_rate_hz,
+            validated.scrambler_required
+        );
+        {
+            let node = LockNode::new();
+            let mut guard = LIVE.lock(&node);
+            *guard = Some(LiveHdmi {
+                vop,
+                hdmi,
+                phy,
+                mem,
+                front,
+                back,
+                next_fence: 1,
+                vop_irq,
+                hpd_irq,
+            });
+        }
+        VOP2_INTID.store(vop_irq, Ordering::Relaxed);
+        HDMI_HPD_INTID.store(hpd_irq, Ordering::Relaxed);
+        published_mode = Some((u32::from(mode.hactive), u32::from(mode.vactive)));
+        Ok(())
+    })();
 
-    VOP2_INTID.store(vop_irq, Ordering::Relaxed);
-    HDMI_HPD_INTID.store(hpd_irq, Ordering::Relaxed);
-    {
-        let node = LockNode::new();
-        let mut guard = LIVE.lock(&node);
-        *guard = Some(LiveHdmi {
-            vop,
-            hdmi,
-            phy,
-            mem,
-            front,
-            back,
-            next_fence: 1,
-            vop_irq,
-            hpd_irq,
-        });
+    if let Err(e) = bring_up {
+        let _ = clocks.display_clocks_off();
+        let _ = clocks.display_power_off();
+        return Err(e);
     }
+
     super::gic::enable(vop_irq, IRQ_PRIO);
     super::gic::enable(hpd_irq, IRQ_PRIO);
     // Only after the complete native stack is active do we replace SimpleFB.
     port::devdraw::set_scanout_hook(native_scanout);
-    port::devdraw::publish_screen(mode.hactive as u32, mode.vactive as u32, None);
+    if let Some((width, height)) = published_mode {
+        port::devdraw::publish_screen(width, height, None);
+    }
     Ok(())
 }
 

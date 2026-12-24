@@ -475,6 +475,16 @@ impl drivers::rk3588_soc::Mmio32 for Mmio {
     }
 }
 
+#[cfg(any(feature = "drv-vop2", feature = "drv-rockchip-hdmi"))]
+impl drivers::rk3588_display_clk::RegMmio for Mmio {
+    fn read32(&self, off: usize) -> u32 {
+        Mmio::read32(self, off)
+    }
+    fn write32(&self, off: usize, val: u32) {
+        Mmio::write32(self, off, val)
+    }
+}
+
 #[cfg(any(test, feature = "drv-rk3588-aux"))]
 impl drivers::rk3588_aux::Mmio32 for Mmio {
     fn read32(&self, off: usize) -> u32 {
