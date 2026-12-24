@@ -1996,3 +1996,56 @@ verifies the pinned size/SHA-256, writes a metadata sidecar, and atomically
 renames the model to `/var/lib/r9-infer/models/SmolLM3-Q8_0.gguf`. Evidence is
 in `docs/orangepi5pro-native-llm/VERIFICATION.md`; physical Orange Pi validation
 remains pending.
+
+## rio + GPUI full-scene rendering (2026-12-24)
+
+rio and `r9-gpui` now present complete frames: retained application state ->
+Layout (complete geometry, stacking, clips, hitboxes) -> Prepaint (complete
+back-to-front `Scene`, text shaping through one shared `GlyphAtlas`, shared
+atlas upload bookkeeping, clip intersection) -> Paint (full-target clear,
+ordered render, submission, and complete flip at the backend contract).
+Damage/`CompositionTracker`/`DamagePolicy` are scheduling and diagnostics only;
+idle frames skip rendering and presentation.
+
+- **Production wiring:** `rio::desktop::serve`/`Native::present` select
+  V3D -> Mali -> CPU `/dev/draw`; the CPU path uses `FullScenePresenter` and the
+  legacy damage presenter is reference-only (`LegacyPresenter`). `R9Window`
+  publishes `bind-gpu` only for `Presentation::VenusResource`; native Mali/V3D
+  flips happen once without a second `wsys` presentation.
+- **CPU/VOP2:** software frames clear `Scene.background`, apply every primitive
+  clip, preserve order, and upload/display the complete frame every scheduled
+  frame (`SharedDisplay` has no dirty-tile upload). VOP2 copies the complete
+  framebuffer into the selected back buffer on every flip (dirty hints ignored;
+  per-buffer damage history removed), coalesces pending flips into the latest
+  complete frame, and keeps vblank atomic flip/out-fence/release ordering.
+  SimpleFB and the portable present queue copy/present complete frames.
+- **Scene/atlas/backends:** `SceneBatcher` preserves back-to-front order with
+  ordered consecutive-family batches, emits a full-target background draw first
+  and real copy commands for pending atlas uploads. `TextPainter` and every
+  presenter share a `SharedGlyphAtlas`; Mali deferred/V3D/Venus wait earlier
+  frame fences before overwriting atlas storage; `MaliPresenter` waits
+  display-release fences before target reuse/BO free and integrates
+  `FrameSwapchain`; V3D rejects single-buffered scanout overwrite fail-closed.
+  Venus wire's copy command currently lacks offsets/destination rect; staging
+  offsets are recorded in `VenusFrame::upload_offsets` and exact offset copies
+  await a future `r9-venus` extension.
+- **Scheduling/release:** rio uses bounded `FrameScheduler` requests
+  (depth 1, state-change driven; `FRAME_MS = 16` is only the GUI damage-poll
+  interval), and `PresentQueue`/VOP2 coalesce/await pending flips with bounded
+  queue depth and release-fence ownership.
+- **Mali display:** production `MaliDisplayBackend` is not published. Orange Pi
+  platform glue logs `MALI_DISPLAY_FAIL_CLOSED_REASON` and never publishes a
+  display backend; namespace `wait_display_release` and display-mode open fail
+  closed, so Mali falls back to software rather than claiming mock hardware
+  success.
+- **Explicit phases:** `r9-gpui::frame` (`FrameLayout`, `Prepaint`,
+  `PrepaintFrame`, `Paint`, `FramePipeline` with observable phase log/tickets and
+  hitboxes) is used by rio's `GpuiCompositor`/`RioScenePresenter`; rio's
+  `frame_phases::PhaseGate` enforces the same ordering in `FullScenePresenter`,
+  `V3dDesktop`/`MaliDesktop`, and records phase counts/logs.
+- **Evidence:** host mocks, software framebuffers, decoded Mali jobs, V3D
+  BCL/RCL and Venus command/staging packet oracles are recorded in
+  `docs/rio-gpui-full-scene/VERIFICATION.md`. Physical V3D/Venus/Mali pixel and
+  VOP2/HDMI vblank/scanout release evidence remains pending; host metrics are
+  debug-build mock/CPU timings, not hardware refresh claims. No new unsafe code
+  sites were added by this work.

@@ -9,9 +9,9 @@ commits in dependency order and removes its checkout immediately afterward.
 | Workstream | Phase | Worktree / branch | Owned files | Status |
 |---|---|---|---|---|
 | Main integration | all | `/Users/neilskinner/code/r9` (`main`) | `docs/rio-gpui-full-scene/*`, `HowItWorks.md`, `UNSAFE-AUDIT.md`, merges, owner stops, final verification | active planning |
-| rio/CPU | P0/P1/P2/P5 | `/Users/neilskinner/code/r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | P0-P4 integrated (`c5e6bb5e`, `7f0d974b`, `1859c2ba`, `d7012d6c`) |
-| GPUI/backends | P0/P3/P5 | `/Users/neilskinner/code/r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | P0-P5 integrated (`d753487f`, `7d486134`, `02864251`, `bae1bbba`, `be812dac`, `e3ac38ca`) |
-| Display/vsync | P0/P1/P4 | `/Users/neilskinner/code/r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | P0-P4 integrated (`6bd04f86`, `cf506b27`, `ff5b6f2e`, `b2789561`, `abdec64f`, `03b077c3`) |
+| rio/CPU | P0/P1/P2/P5 | `r9-wt-rio-full-scene` (`feat/rio-full-scene`) | `sys/src/libstd_r9/examples/rio/src/desktop.rs`, `desktop/v3d_present.rs`, `gpui_compositor.rs`, and rio tests | P0-P6 integrated; worktree removed |
+| GPUI/backends | P0/P3/P5 | `r9-wt-gpui-full-scene` (`feat/gpui-full-scene`) | `sys/src/lib/r9-gpui/src/*` and tests | P0-P6 integrated; worktree removed |
+| Display/vsync | P0/P1/P4 | `r9-wt-display-full-scene` (`feat/display-full-scene`) | `drivers/src/display/*`, `aarch64/src/platform/orangepi5pro/*`, `port/src/devgpu.rs`, `port/src/devdraw.rs`, related tests | P0-P4 integrated; worktree removed |
 
 Create workstreams only when dispatched. Reuse them for dependent phases and
 remove each immediately after integration. Do not create per-task or per-test worktrees.
@@ -121,5 +121,13 @@ or scheduling defects.
   rio `d7012d6c`): Mali display-release ownership and `FrameSwapchain`
   integration, V3D single-buffer fail-closed, bounded `FrameScheduler` and
   `PresentQueue`, VOP2 full-frame API, state-change scheduling in rio.
-- P5 GPUI pipeline integrated (`e3ac38ca`); rio P5 integration next.
-- No model files or proprietary artifacts were changed or downloaded.
+- P5 integrated at `d33cbf0a` (GPUI `e3ac38ca`, rio `2f18f045`): explicit
+  Layout -> Prepaint -> Paint API in r9-gpui and production rio presenters
+  (FullScenePresenter, V3dDesktop/MaliDesktop, GpuiCompositor/RioScenePresenter)
+  with phase gates, hitboxes, retained state, complete Scene emission.
+- P6 integrated at `1725710a` (GPUI `b9413460`, rio `5c4dfec1`); host
+  performance/memory evidence recorded. Final standard checks pass twice
+  (`20397e80` updated the stale boot timing gate). All three implementation
+  worktrees removed; physical hardware gates remain pending.
+- No model files or proprietary artifacts were changed or downloaded; no
+  `port/src` files were changed.

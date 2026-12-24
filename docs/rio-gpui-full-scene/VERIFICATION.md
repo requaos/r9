@@ -20,10 +20,10 @@ hardware configuration, memory/frame-time measurements, and limitations for ever
 | P3 revision | Primitive changes invalidate reliably without manual revision omissions | PASS (host mock) | 2026-12-24 `bae1bbba` — primitive content fingerprints in CompositionTracker; P0 revision tests pass |
 | P3 Mali | Production display backend works or remains explicitly disabled; no mock-only success claim | PASS (explicit fail-closed) | 2026-12-24 `bae1bbba` — production MaliDisplayBackend unpublished; namespace requires display mode/present + bound context, factory fails closed to NoGpu; physical hardware pending |
 | P4 vsync | No tearing, active-front overwrite, or avoidable pending-flip error; display-release ownership and bounded queues pass | PASS (host mock/build) | 2026-12-24 `f544d051` — r9-gpui 153 passed; drivers 834 passed; rio 419 passed; Mali display-release waits + swapchain slots, V3D single-buffer guard, bounded scheduler/present queue, state-change scheduling; physical vblank/release pending |
-| P5 frame pipeline | Every scheduled frame follows Layout → Prepaint → Paint with retained application state and a complete Scene | PARTIAL (GPUI done; rio integration pending) | 2026-12-24 `e3ac38ca` — explicit `FrameLayout`/`Prepaint`/`Paint` pipeline, 8 host tests (161 passed); rio P5 next |
-| P6 sustained load | Occlusion, sweep, resize, cursor, text, GUI, atlas eviction, reset/fallback/recovery, and memory pressure pass | Pending | — |
-| P6 performance | p50/p95/p99 frame times and memory are recorded; no unverified 120 FPS claim | Pending | — |
-| Evidence hygiene | Affected tests pass twice; completed worktrees are removed; no duplicate assets remain | Pending | — |
+| P5 frame pipeline | Every scheduled frame follows Layout → Prepaint → Paint with retained application state and a complete Scene | PASS (host/software) | 2026-12-24 `d33cbf0a` — GPUI `e3ac38ca` pipeline + 8 tests; rio `2f18f045` phase gate in FullScenePresenter, V3D/Mali desktop, GpuiCompositor/RioScenePresenter; rio 428 passed, full_frame 14/14, phase tests 3/3; physical hardware pending |
+| P6 sustained load | Occlusion, sweep, resize, cursor, text, GUI, atlas eviction, reset/fallback/recovery, and memory pressure pass | PASS (host mock/oracle) | 2026-12-24 `1725710a` — r9-gpui 166 passed (300-frame software/Mali, 60-frame V3D, 2000 evict cycles); rio 431 passed (120-frame software/V3D/Mali, 50/52 oracle samples); physical hardware pending |
+| P6 performance | p50/p95/p99 frame times and memory are recorded; no unverified 120 FPS claim | PASS (host measurements; physical pending) | 2026-12-24 `b37c2f67`/`1725710a` — logs `target/gates/rio-gpui-full-scene/p6-{gpui,rio}-metrics.log`; debug-build host metrics only, no 120 FPS claim |
+| Evidence hygiene | Affected tests pass twice; completed worktrees are removed; no duplicate assets remain | PASS (host checks) | 2026-12-24 `20397e80` — all standard affected checks pass twice (logs `final-*`); three worktrees removed; 72 unrelated worktrees untouched; no model/test assets added |
 
 ## Standard affected checks
 
@@ -64,18 +64,18 @@ with each phase and summarize the final result here.
 
 | Field | Value |
 |---|---|
-| Board / backend | Pending |
-| r9 commit | Pending |
+| Board / backend | Pending — no physical Orange Pi 5 Pro/V3D/VOP2/HDMI/Mali/Venus run performed |
+| r9 commit | Pending — no physical run recorded |
 | Kernel config and features | Pending |
 | Display mode / refresh | Pending |
 | GPU/NPU clock and firmware state | Pending |
-| Test command | Pending |
-| Result | Pending |
-| Peak memory | Pending |
-| p50/p95/p99 frame times | Pending |
-| Tearing / stale pixels / clipping errors | Pending |
-| Pending flips / release errors | Pending |
-| Raw log | Pending |
+| Test command | Pending (host checks only: `cargo test` r9-gpui/rio/drivers/port, `cargo xtask ...`) |
+| Result | Pending physical; host mock/packet rows above pass |
+| Peak memory | Pending physical; host logical peaks recorded above |
+| p50/p95/p99 frame times | Pending physical; host debug metrics recorded above |
+| Tearing / stale pixels / clipping errors | Pending physical; host oracle checks pass |
+| Pending flips / release errors | Pending physical; host ownership checks pass |
+| Raw log | Pending physical; host logs under `target/gates/rio-gpui-full-scene/` |
 
 ## P0 baseline evidence (2026-12-24)
 
@@ -176,11 +176,102 @@ Results (logs `target/gates/rio-gpui-full-scene/p4-{gpui,display,rio}.log`):
   and SimpleFB full-frame paths), and non-OPi display dirty paths
   (raspi4b/virt/q35) remain outside this workstream's scope.
 
-## Current baseline
+## P5 evidence (2026-12-24)
 
-- P0-P4 complete; P5 GPUI explicit pipeline landed, rio P5 integration next.
-- Production rio uses full-scene presentation and state-change scheduling;
-  CPU software, VOP2, SimpleFB and GPUI presenters render complete frames with
-  ordered primitives, clips, backgrounds, shared atlases, backend-tagged
-  identity, revision fingerprints, release ownership and bounded queues.
+Commits integrated at `d33cbf0a`:
+- `e3ac38ca` r9-gpui: explicit Layout/Prepaint/Paint frame pipeline
+- `2f18f045` rio: run explicit layout prepaint paint phases in production presenters
+
+Results (logs `target/gates/rio-gpui-full-scene/p5-{gpui,rio}.log`):
+- r9-gpui twice: 161 passed, 0 failed, 1 ignored; 8 frame-pipeline tests cover
+  complete layout geometry/stacking/clips, hitboxes, shared TextPainter/atlas
+  text updates, complete scene paint, idle skip, phase ordering, depth-1
+  scheduling.
+- rio twice: 428 passed, 0 failed, 1 ignored; `full_frame` 14/14,
+  `frame_phases` 3/3, V3D/Mali desktop phase-order/idle/pointer-only tests pass.
+  Production `FullScenePresenter`, `V3dDesktop`/`MaliDesktop` and
+  `GpuiCompositor`/`RioScenePresenter` run explicit Layout -> Prepaint -> Paint
+  phases; `LegacyPresenter` remains reference-only.
+- No Taffy/CSS or unsafe code added; physical V3D/Mali/VOP2 hardware evidence
+  remains pending.
+
+## P6 evidence (2026-12-24)
+
+GPUI commit `b9413460` (integrated `b37c2f67`): sustained 300-frame software and
+Mali mock runs, 60-frame V3D mock run, atlas eviction/memory pressure and
+recovery/fallback/reset tests; 166 passed, 0 failed, 1 ignored twice. It fixed
+stale TextPainter atlas cache after eviction, software polychrome opacity, and
+software shared-atlas upload draining. Host metrics
+(`target/gates/rio-gpui-full-scene/p6-gpui-metrics.log`):
+
+- `P6_METRICS backend=mali_mock samples=300 p50_us=55.7 p95_us=73.9 p99_us=124.5 peak_logical_bytes=10677250 peak_bo_bytes=5433600 peak_pending_uploads=22 peak_pending_upload_bytes=1683 peak_scene_primitives=65 peak_job_words=1665`
+- `P6_METRICS backend=software_framebuffer samples=300 p50_us=1592.7 p95_us=2249.1 p99_us=2513.5 peak_logical_bytes=144898 peak_bo_bytes=0 peak_pending_uploads=22 peak_pending_upload_bytes=1683 peak_scene_primitives=65`
+
+These are debug-build host mock/CPU timings, not hardware refresh/FPS claims.
+
+Rio commit `5c4dfec1` (integrated `1725710a`): sustained 120-frame software,
+Mali mock, and V3D mock runs with textured/overlapping windows, occlusion,
+menu/sweep/resize/cursor/text/GUI updates/exits, atlas bounds, idle checks,
+fallback/recovery/reset; 51/51 lib tests (2 P6 metrics tests) and P6 test binary
+pass; full rio suite 431 passed, 0 failed, 1 ignored twice. It fixed stale GUI
+atlas tile reclamation after client exit/removal, stale cached GUI tiles after
+non-drag geometry changes, missing settled drag-refresh scheduling, and
+needs_refresh clearing on in-place updates. Rio metrics
+(`target/gates/rio-gpui-full-scene/p6-rio-metrics.log` and test runs):
+
+- `RIO_P6_METRICS backend=software_full_scene samples=120 p50_us=621.0 p95_us=1582.8 p99_us=1755.5 peak_logical_bytes=3145788 peak_pending_uploads=0 peak_scene_primitives=4 peak_pending_upload_bytes=0 idle_frames=10 oracle_samples=52 resize_frames=2 gui_updates=9`
+- `RIO_P6_METRICS backend=mali_mock samples=120 p50_us=24.0 p95_us=141.9 p99_us=152.2 peak_logical_bytes=14355392 peak_pending_uploads=31 peak_scene_primitives=480 peak_pending_upload_bytes=179136 peak_bo_bytes=8933376 peak_atlas_tiles=53 idle_checks=10 oracle_samples=50 resize_frames=2 full_refresh_checks=6 discard_checks=2`
+- `RIO_P6_METRICS backend=v3d_mock samples=120 p50_us=206.5 p95_us=591.5 p99_us=628.6 peak_logical_bytes=12131264 peak_pending_uploads=31 peak_scene_primitives=480 peak_pending_upload_bytes=179136 peak_bo_bytes=6709248 peak_atlas_tiles=53 idle_checks=10 oracle_samples=50 resize_frames=2 full_refresh_checks=6 discard_checks=2`
+
+Repeated metric capture on the integration tree gave software/Mali/V3D p50
+621/24/202 µs, p95 1583/142/575 µs, p99 1756/152/626 µs (host variance only).
+All values are debug-build host mock/CPU timings, not physical hardware or
+refresh-rate claims.
+
+## P6 physical evidence status
+
+The physical evidence template above remains **pending** for every row: no
+physical Orange Pi 5 Pro, V3D, VOP2/HDMI, Mali, or Venus hardware run was
+performed in this environment. Host mocks and device-packet oracles do not
+satisfy physical acceptance. Known non-OPi partial scanout paths remain in
+`aarch64/src/platform/raspi4b/board.rs` and virtio-gpu `scanout_flush_rect`
+(`aarch64/src/platform/virt/pci.rs`, `x86_64/src/platform/q35/pci.rs`); `port/src`
+was intentionally not edited pending owner approval, and its devdraw dirty hint
+is ignored by the full-frame OPi VOP2/SimpleFB paths.
+
 - No model files or proprietary artifacts were changed or downloaded.
+
+## Final verification (2026-12-24)
+
+All standard affected checks were run twice on the integration tree. First
+`cargo xtask test` passes exposed a stale `xtask/tests/boot_startup.rs` literal
+(`render_damaged`); commit `20397e80` updated it to the phased V3D Paint call
+`self.presenter.render(&prepaint.scene)?;`, and both subsequent runs passed.
+
+| Command | Run 1 | Run 2 |
+|---|---|---|
+| `cargo test --manifest-path sys/src/lib/r9-gpui/Cargo.toml` | PASS 166/0/1 ignored | PASS 166/0/1 ignored |
+| `cargo test --manifest-path sys/src/libstd_r9/examples/rio/Cargo.toml` | PASS 431/0/1 ignored | PASS 431/0/1 ignored |
+| `cargo test -p drivers` | PASS 834/0 | PASS 834/0 |
+| `cargo test -p port` | PASS 1368 passed/0 failed/4 ignored | PASS same |
+| `cargo xtask check` | PASS (exit 0) | PASS (exit 0) |
+| `cargo xtask clippy` | PASS (exit 0; existing warnings) | PASS (exit 0) |
+| `cargo xtask test` | PASS (exit 0 after `20397e80`) | PASS (exit 0) |
+| `cargo xtask test-9p` | PASS (exit 0; 8 pin tests) | PASS (exit 0) |
+| `cargo xtask test-user` | PASS (exit 0; 20 core tests) | PASS (exit 0) |
+| `cargo xtask build --arch aarch64 --config orangepi5pro` | PASS (exit 0) | PASS (exit 0) |
+| `git diff --check` | PASS | PASS |
+
+Hygiene: all three implementation worktrees (`r9-wt-rio-full-scene`,
+`r9-wt-gpui-full-scene`, `r9-wt-display-full-scene`) were clean and their
+commits reachable from their branches and `main`, then removed with
+`git worktree remove`; 72 unrelated pre-existing worktrees were untouched. No
+duplicate assets/model files were added; raw final logs are under
+`target/gates/rio-gpui-full-scene/final-*.log`.
+
+Limitations: all acceptance evidence is host mock, software framebuffer, or
+device-packet oracle except the aarch64 cross-build; physical V3D, Mali, Venus
+and Orange Pi VOP2/HDMI pixel/scanout/vblank/release gates remain pending.
+Mali production display remains explicitly fail-closed. No `port/src` files
+were changed (no owner approval stop required), and `port/src/devdraw.rs`'s
+dirty hint is ignored by full-frame VOP2/SimpleFB paths.

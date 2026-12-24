@@ -2529,3 +2529,13 @@ integration:
   `F:136,187,358,480`, `I:121,125`, `A:76`.
 - `sys/src/libstd_r9/tests/stdsuite/process.rs:488,505,527,561,588`
   (existing test `fork` blocks, lines refreshed).
+
+## rio + GPUI full-scene rendering delta (2026-12-24)
+
+The rio + GPUI full-scene program adds **zero** new unsafe sites. All new
+`r9-gpui`/rio code is safe Rust (`r9-gpui` remains `#![forbid(unsafe_code)]`);
+the edits in `drivers/src/display/*` (VOP2/present/SimpleFB), `aarch64/src/platform/orangepi5pro/*`
+(HDMI/Mali/board scanout glue), and existing `port`-owned surfaces are safe-code
+changes to existing audited paths. `port/src/devgpu.rs` and `port/src/devdraw.rs`
+were not modified. Full-scene claims, host mocks, packet oracles, and pending
+physical gates are recorded in `docs/rio-gpui-full-scene/VERIFICATION.md`.
