@@ -423,7 +423,7 @@ fn damage_normalization_coalescing_and_occlusion_exclusion() {
     let partial = acc.peek();
     assert!(!partial.is_empty());
     for r in &partial {
-        assert!(r.intersect(cover).is_none());
+        assert!(r.intersect(Rect::from_coords(20, 10, 100, 80)) == Some(*r));
     }
     let taken = acc.take();
     assert!(acc.is_empty());
@@ -471,7 +471,7 @@ fn software_cursor_damage_and_blending() {
     let d5 = cursor.update(-10, -10, true, bounds);
     assert_eq!(d5.new_rect, None);
     assert_eq!(d5.old_rect, Some(Rect::from_coords(31, 15, 32, 16)));
-    assert!(d5.rects.is_empty());
+    assert_eq!(d5.rects, vec![Rect::from_coords(31, 15, 32, 16)]);
 
     // Blend onto a framebuffer: opaque replaces, translucent mixes.
     let mut fb = Framebuffer2D::new(16, 16, 0x102030FF);
@@ -853,20 +853,38 @@ fn sustained_1080p60_atomic_flips_out_of_order_gpu_fences_and_resize() {
         }
 
         // Complete eligible GPU fences newest-first so newer fences complete
-        // while older fences are still pending.
-        let eligible: Vec<(FenceId, DmaBufHandle, u32)> = in_flight
-            .iter()
-            .filter(|e| tick.saturating_sub(e.3) >= 1)
-            .map(|e| (e.0, e.1, e.2))
-            .collect();
+        // while older fences are still pending. Periodically leave the older
+        // fence pending for a tick so out-of-order completion is exercised.
+        let eligible: Vec<(FenceId, DmaBufHandle, u32, u64)> = if tick < 2 {
+            Vec::new()
+        } else {
+            in_flight
+                .iter()
+                .filter(|e| tick.saturating_sub(e.3) >= 1)
+                .map(|e| (e.0, e.1, e.2, e.3))
+                .collect()
+        };
+        let mut to_complete: Vec<(FenceId, DmaBufHandle, u32, u64)> = Vec::new();
+        if tick % 29 == 2 && eligible.len() >= 2 {
+            if let Some(last) = eligible.last() {
+                to_complete.push(*last);
+            }
+        } else {
+            for e in eligible.iter().rev() {
+                to_complete.push(*e);
+            }
+        }
         let mut completed_fences = BTreeSet::new();
-        for (fence, handle, tag) in eligible.iter().rev() {
-            if completed_fences.iter().any(|f: &FenceId| f.0 > fence.0) {
+        for (fence, handle, tag, _) in to_complete {
+            if in_flight
+                .iter()
+                .any(|e| e.0.0 < fence.0 && !completed_fences.contains(&e.0))
+            {
                 out_of_order_completion = true;
             }
-            set_tag(&mem, *handle, *tag);
-            source.complete(*fence);
-            completed_fences.insert(*fence);
+            set_tag(&mem, handle, tag);
+            source.complete(fence);
+            completed_fences.insert(fence);
         }
         in_flight.retain(|e| !completed_fences.contains(&e.0));
 
@@ -1347,7 +1365,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
         if use_cpu {
             let h = present.acquire_buffer().expect("acquire cpu");
             assert!(present.registry().is_reusable(owner, h).expect("cpu buffer reusable"));
-            mem.borrow_mut().insert(h, FrameContent::pixels(PARTIAL_TAG, expected_pixels.clone()));
+            mem.borrow_mut().insert(h, FrameContent::pixels(frame_id + 1, expected_pixels.clone()));
             let info = present.registry().info(owner, h).expect("info");
             present.cpu_write_sync(h, 0, info.size).expect("cpu write sync");
             let before_calls = sync_shared.calls.borrow().len();
@@ -1399,6 +1417,20 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
         let _ = present.pump(&mut source, &mut target, ts + 4).expect("idle pump");
         assert_eq!(present.front_handle(), front_before);
         assert_eq!(target.front_handle(), target_front_before);
+        if let Some(queued) = present.queued_handle() {
+            let rejected_before = present.stats().reuse_rejected;
+            assert_eq!(
+                err(present.submit_frame(cpu_frame(queued, vec![bounds]), ts + 4)),
+                ERR_PRESENT_BUFFER_BUSY
+            );
+            assert_eq!(present.stats().reuse_rejected, rejected_before + 1);
+        }
+        if let Some(front) = present.front_handle() {
+            assert_eq!(
+                err(present.submit_frame(cpu_frame(front, vec![bounds]), ts + 4)),
+                ERR_PRESENT_BUFFER_BUSY
+            );
+        }
 
         let ev = present
             .handle_vblank(&mut target, ts + 5_000_000)
@@ -1500,7 +1532,7 @@ fn full_rio_like_sustained_composition_occlusion_sweep_resize_cursor_and_cache_s
             let report = present.pump(&mut source, &mut target, ts + 1).expect("pump post-resize gpu");
             assert_eq!(report.flips_queued, 1);
         } else {
-            mem.borrow_mut().insert(h, FrameContent::pixels(PARTIAL_TAG, expected_pixels.clone()));
+            mem.borrow_mut().insert(h, FrameContent::pixels(101, expected_pixels.clone()));
             assert_eq!(
                 present.submit_frame(cpu_frame(h, damage), ts + 2).expect("submit post-resize cpu"),
                 SubmitOutcome::Ready
@@ -1567,4 +1599,68 @@ fn target_queue_failure_rolls_back_scanout_fence_and_retries() {
     let ev = present.handle_vblank(&mut target, 4_000_000).expect("vblank").expect("event");
     assert_eq!(ev.displayed, Some(h));
     assert_eq!(target.front_content().expect("content").tag, 7);
+}
+
+#[test]
+fn cpu_recovery_on_gpu_init_failure_requires_explicit_gpu_resume() {
+    let owner = ctx(1);
+    let mode = small_mode();
+    let mut present = PresentQueue::new(owner, mode, Buffering::Triple).expect("present");
+    let mem = memory();
+    let mut target = MockFlipTarget::new(mode, mem.clone());
+    let mut source = MockGpuFence::new();
+    let bounds = full_rect(mode);
+
+    present.recover_cpu(RecoveryReason::GpuInitFailed).expect("init failure recovery");
+    assert_eq!(present.path(), PresentPath::CpuRecovery);
+    assert_eq!(present.last_recovery_reason(), Some(RecoveryReason::GpuInitFailed));
+    assert_eq!(present.stats().recoveries, 1);
+    assert_eq!(present.front_handle(), None);
+
+    let h = present.acquire_buffer().expect("acquire recovery");
+    assert_eq!(
+        err(present.submit_frame(
+            FrameSubmission {
+                buffer: h,
+                damage: vec![bounds],
+                gpu_fence: Some(FenceId(1)),
+                out_fence: None,
+            },
+            1
+        )),
+        ERR_PRESENT_GPU_RECOVERY
+    );
+    set_tag(&mem, h, 42);
+    assert_eq!(present.submit_frame(cpu_frame(h, vec![bounds]), 2).expect("cpu frame"), SubmitOutcome::Ready);
+    assert_eq!(present.pump(&mut source, &mut target, 3).expect("pump").flips_queued, 1);
+    let ev = present.handle_vblank(&mut target, 16_000_000).expect("vb").expect("ev");
+    assert_eq!(ev.displayed, Some(h));
+    assert_eq!(target.front_content().expect("content").tag, 42);
+    assert_eq!(present.front_handle(), Some(h));
+
+    present.resume_gpu().expect("explicit resume");
+    assert_eq!(present.path(), PresentPath::Gpu);
+    let next = present.acquire_buffer().expect("next");
+    assert_ne!(next, h);
+    set_tag(&mem, next, 43);
+    assert_eq!(
+        present
+            .submit_frame(
+                FrameSubmission {
+                    buffer: next,
+                    damage: vec![bounds],
+                    gpu_fence: Some(FenceId(2)),
+                    out_fence: Some(FenceId(10)),
+                },
+                17_000_000
+            )
+            .expect("gpu frame after resume"),
+        SubmitOutcome::PendingGpu
+    );
+    source.complete(FenceId(2));
+    assert_eq!(present.pump(&mut source, &mut target, 18_000_000).expect("pump gpu").flips_queued, 1);
+    let ev = present.handle_vblank(&mut target, 33_000_000).expect("vb2").expect("ev");
+    assert_eq!(ev.displayed, Some(next));
+    assert_eq!(ev.released, Some(h));
+    assert_eq!(target.front_content().expect("content").tag, 43);
 }

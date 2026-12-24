@@ -6,6 +6,12 @@
 //! another device.  Only linear XRGB8888 is accepted; AFBC/tiled modifiers are
 //! rejected until producer and VOP2 plane modifier parity is proven on
 //! hardware.
+//!
+//! Hardware-pending: host tests prove ownership, mapping isolation, fence
+//! ordering and cache-sync accounting only.  Binding tokens to real Panthor BO
+//! handles, VOP2 YRGB master register addresses, firmware-verified AFBC
+//! modifiers and physical cache maintenance remains integration/platform work
+//! on an Orange Pi 5 Pro.
 
 #![forbid(unsafe_code)]
 
@@ -524,7 +530,7 @@ impl DmaBufRegistry {
         handle: DmaBufHandle,
         access: MappingAccess,
     ) -> Result<MappingToken> {
-        let dev = self.check_device(ctx, device)?;
+        self.check_device(ctx, device)?;
         let (len, stride) = {
             let entry = self.entries.get(&handle.id).ok_or(ERR_DMABUF_STALE)?;
             if entry.handle.generation != handle.generation {
@@ -551,7 +557,6 @@ impl DmaBufRegistry {
             dev.next_addr = end;
             addr
         };
-        let _ = dev;
         if self.next_mapping_seq == u64::MAX {
             return Err(ERR_DMABUF_LIMIT);
         }
