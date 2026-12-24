@@ -470,9 +470,10 @@ pub fn build_framebuffer_request_virtual(
     b.push_tag(TAG_SET_PHYS_SIZE, 8, 8, &[width, height])?;
     b.push_tag(TAG_SET_VIRT_SIZE, 8, 8, &[virt_width, virt_height])?;
     b.push_tag(TAG_SET_DEPTH, 4, 4, &[depth])?;
-    b.push_tag(TAG_SET_PIXEL_ORDER, 4, 4, &[PIXEL_ORDER_RGB])?;
     b.push_tag(TAG_SET_VIRTUAL_OFFSET, 8, 8, &[0, 0])?;
-    b.push_tag(TAG_ALLOCATE_BUFFER, 8, 8, &[FRAMEBUFFER_ALIGNMENT, 0])?;
+    // Circle sends a 4-byte request (alignment = 0) with an 8-byte response
+    // (base address, size); this is the firmware's GPU-allocation ABI.
+    b.push_tag(TAG_ALLOCATE_BUFFER, 8, 4, &[0, 0])?;
     b.push_tag(TAG_GET_PITCH, 4, 0, &[0])?;
     b.finish()
 }
@@ -481,7 +482,6 @@ pub fn parse_framebuffer_response(buf: &[u32]) -> Result<FbInfo> {
     let mut phys_size = None;
     let mut virt_size_seen = false;
     let mut depth = None;
-    let mut pixel_order_seen = false;
     let mut alloc = None;
     let mut pitch = None;
 
@@ -498,10 +498,6 @@ pub fn parse_framebuffer_response(buf: &[u32]) -> Result<FbInfo> {
             TAG_SET_DEPTH => {
                 require_tag(&tag, 4)?;
                 depth = Some(tag.payload[0]);
-            }
-            TAG_SET_PIXEL_ORDER => {
-                require_tag(&tag, 4)?;
-                pixel_order_seen = true;
             }
             TAG_ALLOCATE_BUFFER => {
                 require_tag(&tag, 8)?;
@@ -521,9 +517,6 @@ pub fn parse_framebuffer_response(buf: &[u32]) -> Result<FbInfo> {
         return Err("bcm2711 mbox: missing virt size tag");
     }
     let depth = depth.ok_or("bcm2711 mbox: missing depth tag")?;
-    if !pixel_order_seen {
-        return Err("bcm2711 mbox: missing pixel order tag");
-    }
     let (base, size) = alloc.ok_or("bcm2711 mbox: missing allocate buffer tag")?;
     let pitch = pitch.ok_or("bcm2711 mbox: missing pitch tag")?;
     Ok(FbInfo { phys_addr: base & ARM_PHYS_MASK, size, pitch, width, height, depth })

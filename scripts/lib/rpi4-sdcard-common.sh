@@ -275,13 +275,15 @@ enable_uart=1
 uart_2ndstage=1
 enable_gic=1
 # The legacy firmware framebuffer is sized from config.txt on the boot
-# partition, not by the kernel's mailbox request alone.  Pin HDMI to
-# 1080p60 and the framebuffer to the same 1920x1080 (with room for the
-# kernel's double-height virtual buffer).
+# partition, not by the kernel's mailbox request alone.  Pin both HDMI
+# ports to 1080p60 and the framebuffer to 1920x1080; ignore EDID because
+# some monitors/KVMs do not expose it.
 hdmi_group=1
 hdmi_mode=16
-hdmi_force_hotplug=1
-hdmi_force_mode=1
+hdmi_ignore_edid=0xa5000080
+hdmi_group:1=1
+hdmi_mode:1=16
+hdmi_ignore_edid:1=0xa5000080
 disable_overscan=1
 framebuffer_width=1920
 framebuffer_height=1080
@@ -290,6 +292,7 @@ framebuffer_ignore_alpha=1
 max_framebuffer_width=1920
 max_framebuffer_height=2160
 gpu_mem=128
+disable_splash=1
 kernel=kernel8.img
 kernel_address=0x80000
 ${initramfs_line}
