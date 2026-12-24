@@ -9,14 +9,14 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use port::Result;
 
 use super::dp::*;
-use super::edid::{self, Edid, Mode};
+use super::edid::{self, Mode};
 
 // ---------------------------------------------------------------------------
 // Minimal EDID builder shared with the LT8711UXD bridge tests.
@@ -430,6 +430,9 @@ impl MockMmio {
                 match addr {
                     DPCD_LINK_BW_SET if !data.is_empty() => {
                         sink.last_link_rate_khz = rate_from_bw_code(data[0]);
+                        if data.len() >= 2 {
+                            sink.last_lanes = data[1] & 0x0F;
+                        }
                     }
                     DPCD_LANE_COUNT_SET if !data.is_empty() => {
                         sink.last_lanes = data[0] & 0x0F;
@@ -437,7 +440,8 @@ impl MockMmio {
                     DPCD_TRAINING_PATTERN_SET if !data.is_empty() => {
                         sink.last_pattern = data[0] & 0x0F;
                         sink.last_scramble_disable = data[0] & 0x20 != 0;
-                        sink.pattern_history.push(sink.last_pattern);
+                        let pattern = sink.last_pattern;
+                        sink.pattern_history.push(pattern);
                     }
                     DPCD_TRAINING_LANE0_SET => {
                         sink.lane_set_history.push(data.clone());
@@ -472,11 +476,11 @@ impl MockMmio {
             }
         };
         if deferred {
-            self.aux_complete(AUX_I2C_REPLY_DEFER << 4, &[]);
+            self.aux_complete(u32::from(AUX_I2C_REPLY_DEFER) << 4, &[]);
             return;
         }
         if self.shared.sink.borrow().aux_i2c_nack {
-            self.aux_complete(AUX_I2C_REPLY_NACK << 4, &[]);
+            self.aux_complete(u32::from(AUX_I2C_REPLY_NACK) << 4, &[]);
             return;
         }
         if is_read {
@@ -501,7 +505,7 @@ impl MockMmio {
                     let status = ((size as u32 + 1) & 0x1F) << 19;
                     self.aux_complete(status, &data);
                 }
-                None => self.aux_complete(AUX_I2C_REPLY_NACK << 4, &[]),
+                None => self.aux_complete(u32::from(AUX_I2C_REPLY_NACK) << 4, &[]),
             }
         } else {
             let data = self.aux_data(size);
@@ -554,11 +558,11 @@ impl MockMmio {
             return;
         }
         if defer {
-            self.aux_complete(AUX_REPLY_DEFER << 4, &[]);
+            self.aux_complete(u32::from(AUX_REPLY_DEFER) << 4, &[]);
             return;
         }
         if nack {
-            self.aux_complete(AUX_REPLY_NACK << 4, &[]);
+            self.aux_complete(u32::from(AUX_REPLY_NACK) << 4, &[]);
             return;
         }
         if request & 0x8 != 0 {
@@ -990,9 +994,9 @@ impl DpFixture {
     }
 }
 
-fn expect_err<T: core::fmt::Debug>(res: Result<T>, needle: &str) -> String {
+fn expect_err<T>(res: Result<T>, needle: &str) -> String {
     match res {
-        Ok(v) => panic!("expected error containing {needle:?}, got Ok({v:?})"),
+        Ok(_) => panic!("expected error containing {needle:?}, got Ok(..)"),
         Err(e) => {
             assert!(
                 e.contains(needle),
@@ -1130,7 +1134,7 @@ fn usbdp_combo_phy_helpers_match_mainline_tables() {
 #[test]
 fn aux_native_dpcd_read_write_and_command_encoding() {
     let mut fx = DpFixture::with_modes(&[Mode::MODE_1080P60]);
-    let mut payload = [0x11u8, 0x22, 0x33, 0x44];
+    let payload = [0x11u8, 0x22, 0x33, 0x44];
     fx.dp.dpcd_write(0x0100, &payload).unwrap();
     assert_eq!(fx.dpcd(0x0100), 0x11);
     assert_eq!(fx.dpcd(0x0103), 0x44);
@@ -1239,7 +1243,7 @@ fn dpcd_caps_parse_and_malformed_dpcd_rejected() {
     assert!(caps.ssc);
 
     let mut tps4 = default_dpcd();
-    tps4[3] = 0x81;
+    tps4[3] = 0xC1;
     let caps4 = LinkCaps::parse(&tps4).unwrap();
     assert!(caps4.tps4_supported);
     assert!(caps4.fast_training);
@@ -1592,13 +1596,14 @@ fn link_training_failure_enters_safe_mode_and_reprobe_recovers() {
         0
     );
     let tried: Vec<u32> = fx.phy_configures().iter().map(|c| c.0).collect();
+    // RBR (2 lanes) cannot carry 1080p60 RGB888, so mainline-style
+    // downgrade stops before configuring an unusable rate.
     assert_eq!(
         tried,
         vec![
             LINK_RATE_HBR3_KHZ,
             LINK_RATE_HBR2_KHZ,
-            LINK_RATE_HBR_KHZ,
-            LINK_RATE_RBR_KHZ
+            LINK_RATE_HBR_KHZ
         ]
     );
 
@@ -1956,12 +1961,12 @@ fn display_recovery_is_independent_of_gpu_reset_state() {
     assert_eq!(gpu.epoch, 0);
 
     // GPU reset/resume must not disturb an active display link.
-    let gen = fx.dp.edid_generation();
+    let generation = fx.dp.edid_generation();
     let mode = fx.dp.active_mode().copied();
     gpu.trigger();
     assert_eq!(fx.dp.state(), DpState::Active);
     assert_eq!(fx.dp.active_mode(), mode.as_ref());
-    assert_eq!(fx.dp.edid_generation(), gen);
+    assert_eq!(fx.dp.edid_generation(), generation);
     gpu.complete();
     assert_eq!(fx.dp.state(), DpState::Active);
 
