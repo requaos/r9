@@ -2325,18 +2325,23 @@ impl<'a> InstGui<'a> {
             let mut w = Widgets::new(&mut scene, &self.painter, theme);
             w.fill(Rectangle::from_coords(0, 0, self.width, self.height), theme.bg);
             w.fill(layout.sidebar, theme.sidebar_bg);
+            let badge_text = format!("SAS {}  {}", self.sas.hex_code, self.sas.word_code);
+            let badge_width = (self.painter.text_width(&badge_text, 1) + 16)
+                .max(180)
+                .min((self.width - 28).max(1));
+            let badge_right = self.width - 14;
+            let badge = Rectangle::from_coords(
+                badge_right - badge_width,
+                6,
+                badge_right,
+                layout.header.max.y - 6,
+            );
             w.header(
-                Rectangle::from_coords(0, 0, layout.header.max.x - 270, layout.header.max.y),
+                Rectangle::from_coords(0, 0, (badge.min.x - 10).max(0), layout.header.max.y),
                 &format!("Plan r9 installer — {}", self.page().title()),
                 "First-boot wizard • apply is destructive only after confirmation at step 9",
             );
-            let badge = Rectangle::from_coords(
-                self.width - 260,
-                6,
-                self.width - 14,
-                layout.header.max.y - 6,
-            );
-            w.badge(badge, &format!("SAS {}  {}", self.sas.hex_code, self.sas.word_code), true);
+            w.badge(badge, &badge_text, true);
             // Sidebar nine steps with real labels.
             let cell_h = self.cell_h();
             for (index, step) in Page::ALL.iter().enumerate() {
