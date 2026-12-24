@@ -618,7 +618,7 @@ fn enable_rejects_invalid_timing_buffers_and_platform_failures() {
     let (platform, _) = MockPlatform::new();
     let mmio = MockMmio::new();
     let mut disp = Vop2Display::new(mmio, platform);
-    assert!(disp.queue_flip(FRONT_PA, &fb, None, &mut mem, Some(1), 0).is_err());
+    assert!(disp.queue_flip(FRONT_PA, &fb, &mut mem, Some(1), 0).is_err());
     assert!(disp.handle_vblank(1_000_000).is_err());
     assert!(disp.disable().is_err());
 }
@@ -656,7 +656,7 @@ fn repeated_1080p60_flips_no_tearing_monotonic_and_no_reuse_before_release() {
         fb.fill_rect(rect, rgba);
         let fence = 100 + i;
         let ts = 16_666_667u64 * u64::from(i + 1);
-        disp.queue_flip(back, &fb, Some(rect), &mut mem, Some(fence), ts)
+        disp.queue_flip(back, &fb, &mut mem, Some(fence), ts)
             .expect("queue flip");
         // Tearing check: logical front must not switch until vblank.
         assert_eq!(disp.front_phys(), Some(front), "front switched before vblank");
@@ -667,9 +667,9 @@ fn repeated_1080p60_flips_no_tearing_monotonic_and_no_reuse_before_release() {
         assert_ne!(disp.last_signaled_fence(), Some(fence), "out fence before vblank");
         // Pending target coalesces the latest complete frame; active front is
         // still rejected while scanned out.
-        disp.queue_flip(back, &fb, Some(rect), &mut mem, Some(fence), ts)
+        disp.queue_flip(back, &fb, &mut mem, Some(fence), ts)
             .expect("pending target coalesces latest complete frame");
-        assert!(disp.queue_flip(front, &fb, Some(rect), &mut mem, Some(999), ts).is_err());
+        assert!(disp.queue_flip(front, &fb, &mut mem, Some(999), ts).is_err());
         assert_eq!(disp.pending_phys(), Some(back));
         assert_eq!(
             mem.raw_pixel(back, stride, 100, 50),
@@ -728,7 +728,7 @@ fn assert_eq_free(disp: &Vop2Display<MockMmio, MockPlatform>, phys: u64) {
 }
 
 #[test]
-fn dirty_rect_clipping_stride_and_pixel_format() {
+fn full_frame_clipping_stride_and_pixel_format() {
     // Destination 64x32 with 16-pixel stride padding; source 80x60.
     let stride = (64 + 16) * 4;
     let (mut disp, _mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
@@ -736,8 +736,8 @@ fn dirty_rect_clipping_stride_and_pixel_format() {
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 0, 0), 0x0010_2030);
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 63, 31), 0x0010_2030);
 
-    // Back buffer is still zero. Queue a smaller source framebuffer with a
-    // dirty rect extending outside both source and destination.
+    // Back buffer is still zero. Queue a smaller source framebuffer; every
+    // flip copies the complete frame clipped to the active mode.
     let base = xrgb(0x102030FF);
     let mut fb = Framebuffer2D::new(80, 60, 0x102030FF);
     let inside = Rect::from_coords(10, 5, 70, 40); // clipped to x<64, y<32
@@ -745,9 +745,9 @@ fn dirty_rect_clipping_stride_and_pixel_format() {
     // A pixel outside the clipped destination (x=66) is written to the source
     // but must not reach the 64-wide scanout buffer.
     fb.fill_rect(Rect::from_coords(66, 5, 80, 40), 0xDEADBEFF);
-    disp.queue_flip(BACK_PA, &fb, Some(Rect::from_coords(8, 3, 70, 40)), &mut mem, Some(7), 0)
+    disp.queue_flip(BACK_PA, &fb, &mut mem, Some(7), 0)
         .unwrap();
-    // Dirty hint ignored: the complete clipped 64x32 source frame is copied.
+    // The complete clipped 64x32 source frame is copied, not just one region.
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 0, 0), base);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 9, 4), base);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), xrgb(0xA1B2C3FF));
@@ -764,11 +764,11 @@ fn dirty_rect_clipping_stride_and_pixel_format() {
     assert_eq!(mem.byte(BACK_PA, off + 2), 0xA1);
     assert_eq!(mem.byte(BACK_PA, off + 3), 0x00);
 
-    // Complete the flip, then a None dirty flip copies the full frame.
+    // Complete the flip, then flip again with the same full-frame copy.
     _mmio.trigger_vblank();
     disp.handle_vblank(10).unwrap().unwrap();
     let next = FRONT_PA;
-    disp.queue_flip(next, &fb, None, &mut mem, Some(8), 20).unwrap();
+    disp.queue_flip(next, &fb, &mut mem, Some(8), 20).unwrap();
     assert_eq!(mem.raw_pixel(next, stride, 0, 0), base);
     assert_eq!(mem.raw_pixel(next, stride, 64 - 1, 31), xrgb(0xA1B2C3FF));
     assert_eq!(mem.raw_pixel(next, stride, 63, 0), base);
@@ -814,11 +814,10 @@ fn software_cursor_compositing_move_blend_and_hide() {
     };
     // Cursor images are composited on the CPU on the next flip.
     disp.set_cursor(image.clone(), 10, 5, true).expect("cursor");
-    // Add a small unrelated dirty rect; cursor damage must be copied from fb
-    // into the back buffer even though the dirty rect doesn't cover it.
+    // Cursor compositing must cover the complete frame on every flip.
     let fb = Framebuffer2D::new(64, 32, 0x102030FF);
     // Current front doesn't yet have cursor; flip into back with cursor set.
-    disp.queue_flip(BACK_PA, &fb, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(1), 100)
+    disp.queue_flip(BACK_PA, &fb, &mut mem, Some(1), 100)
         .unwrap();
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), 0x00FF_0000);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 11, 5), base);
@@ -832,7 +831,7 @@ fn software_cursor_compositing_move_blend_and_hide() {
     // Move the cursor: the old buffer's cursor pixels are restored from fb and
     // the new cursor position is composited into the new back buffer.
     disp.set_cursor(image.clone(), 20, 10, true).unwrap();
-    disp.queue_flip(FRONT_PA, &fb, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(2), 200)
+    disp.queue_flip(FRONT_PA, &fb, &mut mem, Some(2), 200)
         .unwrap();
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 10, 5), base, "old cursor restored");
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 11, 6), base, "old blended pixel restored");
@@ -843,7 +842,7 @@ fn software_cursor_compositing_move_blend_and_hide() {
 
     // Hide: full-frame copy restores every pixel previously covered by a cursor.
     disp.hide_cursor();
-    disp.queue_flip(BACK_PA, &fb, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(3), 300)
+    disp.queue_flip(BACK_PA, &fb, &mut mem, Some(3), 300)
         .unwrap();
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 10, 5), base);
     assert_eq!(mem.raw_pixel(BACK_PA, stride, 20, 10), base);
@@ -853,7 +852,7 @@ fn software_cursor_compositing_move_blend_and_hide() {
 
     // Cursor clipped at the right/bottom edge only touches in-bounds pixels.
     disp.set_cursor(image, 63, 31, true).unwrap();
-    disp.queue_flip(FRONT_PA, &fb, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(4), 400)
+    disp.queue_flip(FRONT_PA, &fb, &mut mem, Some(4), 400)
         .unwrap();
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 63, 31), 0x00FF_0000);
     assert_eq!(mem.raw_pixel(FRONT_PA, stride, 62, 30), base);
@@ -869,7 +868,7 @@ fn flip_timeout_cancels_pending_preserves_front_and_allows_reuse() {
     let (mut disp, mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
     let fb = Framebuffer2D::new(64, 32, 0x010203FF);
     let ts0 = 1_000u64;
-    disp.queue_flip(BACK_PA, &fb, None, &mut mem, Some(42), ts0).unwrap();
+    disp.queue_flip(BACK_PA, &fb, &mut mem, Some(42), ts0).unwrap();
     assert!(disp.is_pending());
     assert_eq!(mmio.reg(YRGB_MST), BACK_PA as u32);
     disp.poll_flip_timeout(ts0 + FLIP_TIMEOUT_NS - 1).expect("not yet timed out");
@@ -882,7 +881,7 @@ fn flip_timeout_cancels_pending_preserves_front_and_allows_reuse() {
     assert_eq!(mmio.reg(YRGB_MST), FRONT_PA as u32, "plane restored to front buffer");
     assert!(!disp.is_buffer_busy(BACK_PA));
     // Target buffer can be queued again after a timeout.
-    disp.queue_flip(BACK_PA, &fb, None, &mut mem, Some(43), ts0 + FLIP_TIMEOUT_NS).unwrap();
+    disp.queue_flip(BACK_PA, &fb, &mut mem, Some(43), ts0 + FLIP_TIMEOUT_NS).unwrap();
     assert!(disp.is_pending());
     mmio.trigger_vblank();
     let event = disp.handle_vblank(ts0 + FLIP_TIMEOUT_NS + 10).unwrap().unwrap();
@@ -894,7 +893,7 @@ fn flip_timeout_cancels_pending_preserves_front_and_allows_reuse() {
     disp.disable().expect("disable");
     assert!(!disp.is_enabled());
     assert_eq!(mmio.last_write(REG_VP_INT_EN), Some(VOP_IRQ_FS_FIELD << 16));
-    assert!(disp.queue_flip(FRONT_PA, &fb, None, &mut mem, Some(44), 0).is_err());
+    assert!(disp.queue_flip(FRONT_PA, &fb, &mut mem, Some(44), 0).is_err());
     assert!(disp.handle_vblank(9_999_999).is_err());
 }
 
@@ -921,22 +920,22 @@ fn p0_red_vop2_alternating_disjoint_damage_requires_full_frame_copy() {
     let mut front = FRONT_PA;
     let mut back = BACK_PA;
     let mut seq = 0u32;
-    for (frame, dirty, rect, color) in [
-        (1u32, left, left, 0xFF0000FFu32),
-        (2, right, right, 0x0000FFFF),
-        (3, left, left, 0xC00040FF),
-        (4, right, right, 0x0080FFFF),
+    for (frame, rect, color) in [
+        (1u32, left, 0xFF0000FFu32),
+        (2, right, 0x0000FFFF),
+        (3, left, 0xC00040FF),
+        (4, right, 0x0080FFFF),
     ] {
         oracle.fill_rect(rect, color);
         let fence = 100 + frame;
         let ts = 16_666_667u64 * u64::from(frame);
-        if let Err(e) = disp.queue_flip(back, &oracle, Some(dirty), &mut mem, Some(fence), ts) {
+        if let Err(e) = disp.queue_flip(back, &oracle, &mut mem, Some(fence), ts) {
             violations.push(format!("frame {frame}: queue_flip({back:#x}) failed: {e}"));
             break;
         }
         if let Some(mismatch) = full_frame_mismatch(&mem, back, stride, &oracle) {
             violations.push(format!(
-                "frame {frame}: back buffer after queue_flip (dirty={dirty:?}): {mismatch}"
+                "frame {frame}: back buffer after queue_flip: {mismatch}"
             ));
         }
         let expected_front = front;
@@ -977,12 +976,12 @@ fn pending_flip_coalesce_updates_deadline_fence_and_leaves_front_untouched() {
     first.fill_rect(Rect::from_coords(0, 0, 16, 16), 0x0000FFFF);
     let mut latest = first.clone();
     latest.fill_rect(Rect::from_coords(24, 8, 56, 28), 0x00FF00FF);
-    // Dirty hints are ignored on both the initial queue and the coalesce.
+    // Both the initial queue and the coalesce copy complete frames.
     let ts0 = 1_000u64;
-    disp.queue_flip(BACK_PA, &first, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(1), ts0)
+    disp.queue_flip(BACK_PA, &first, &mut mem, Some(1), ts0)
         .unwrap();
     let ts1 = ts0 + FLIP_TIMEOUT_NS / 2;
-    disp.queue_flip(BACK_PA, &latest, Some(Rect::from_coords(0, 0, 1, 1)), &mut mem, Some(2), ts1)
+    disp.queue_flip(BACK_PA, &latest, &mut mem, Some(2), ts1)
         .expect("coalesce latest complete frame into pending target");
     assert_eq!(disp.front_phys(), Some(FRONT_PA));
     assert_eq!(disp.pending_phys(), Some(BACK_PA));
@@ -1024,7 +1023,7 @@ fn p0_red_vop2_queue_flip_while_pending_coalesces_or_awaits_latest_frame() {
     frame_b.fill_rect(Rect::from_coords(8, 8, 24, 24), 0x00AA00FF);
 
     let ts1 = 16_666_667u64;
-    disp.queue_flip(BACK_PA, &frame_a, None, &mut mem, Some(1), ts1)
+    disp.queue_flip(BACK_PA, &frame_a, &mut mem, Some(1), ts1)
         .expect("first complete frame queues");
     assert_eq!(disp.front_phys(), Some(FRONT_PA), "front not switched before vblank");
     assert_eq!(disp.pending_phys(), Some(BACK_PA), "first frame pending on back");
@@ -1036,7 +1035,7 @@ fn p0_red_vop2_queue_flip_while_pending_coalesces_or_awaits_latest_frame() {
 
     // Second complete frame arrives before the first vblank.
     let ts2 = 33_333_333u64;
-    let second = disp.queue_flip(BACK_PA, &frame_b, None, &mut mem, Some(2), ts2);
+    let second = disp.queue_flip(BACK_PA, &frame_b, &mut mem, Some(2), ts2);
     assert!(
         second.is_ok(),
         "queue_flip while pending must queue/await the latest complete frame, got: {second:?}"
@@ -1121,7 +1120,7 @@ fn baseline_vop2_display_release_ownership_and_fence_timing() {
 
     // No pending flip: targeting the active front buffer is rejected without
     // touching its pixels.
-    let active_front = disp.queue_flip(FRONT_PA, &next, None, &mut mem, Some(99), 0);
+    let active_front = disp.queue_flip(FRONT_PA, &next, &mut mem, Some(99), 0);
     assert!(active_front.is_err(), "active front must not be targeted before release");
     assert_eq!(disp.front_phys(), Some(FRONT_PA));
     assert_eq!(disp.pending_phys(), None);
@@ -1133,7 +1132,7 @@ fn baseline_vop2_display_release_ownership_and_fence_timing() {
         "rejected active-front target leaves front untouched",
     );
 
-    disp.queue_flip(BACK_PA, &next, None, &mut mem, Some(7), 1_000)
+    disp.queue_flip(BACK_PA, &next, &mut mem, Some(7), 1_000)
         .expect("queue complete frame");
     assert_eq!(disp.front_phys(), Some(FRONT_PA), "front switches only at vblank");
     assert_eq!(disp.pending_phys(), Some(BACK_PA), "pending target is back");
@@ -1159,7 +1158,7 @@ fn baseline_vop2_display_release_ownership_and_fence_timing() {
     // The released buffer can now be reused as the next pending target.
     let mut third = next.clone();
     third.fill_rect(Rect::from_coords(0, 0, 8, 8), 0xABCDEFFF);
-    disp.queue_flip(FRONT_PA, &third, None, &mut mem, Some(8), 20_000_000)
+    disp.queue_flip(FRONT_PA, &third, &mut mem, Some(8), 20_000_000)
         .expect("reuse released front");
     assert_eq!(disp.pending_phys(), Some(FRONT_PA));
     assert_ne!(disp.pending_phys(), disp.front_phys(), "pending target is not front");
@@ -1169,4 +1168,76 @@ fn baseline_vop2_display_release_ownership_and_fence_timing() {
     assert_eq!(event.displayed_phys, FRONT_PA);
     assert_eq!(event.released_phys, Some(BACK_PA));
     assert_eq!(event.out_fence, Some(8));
+}
+
+// P4 contract: sustained input-rate complete-frame submissions while a flip is
+// pending always coalesce into the non-front back buffer (never surfacing
+// "flip already pending"), protect the active front, and signal the latest
+// out fence and release strictly at vblank in order.
+#[test]
+fn sustained_pending_flip_coalescing_preserves_front_and_release_ordering() {
+    let stride = 64 * 4;
+    let (mut disp, mmio, _shared, mut mem, _mode) = enable_small(64, 32, stride);
+    let initial = Framebuffer2D::new(64, 32, 0x102030FF);
+    assert_full_frame(&mem, FRONT_PA, stride, &initial, "initial front");
+    let mut oracle = initial.clone();
+    let mut shown = initial.clone();
+    let mut front = FRONT_PA;
+    let mut back = BACK_PA;
+    let mut last_seq = 0u32;
+    let mut last_signaled: Option<u32> = None;
+    let mut ts = 0u64;
+
+    for frame in 1..=24u32 {
+        let mut frame_fence = 0u32;
+        for sub in 0..4u32 {
+            let r = ((frame * 11 + sub * 7) % 56) as u32;
+            let g = ((frame * 5 + sub * 3) % 48) as u32;
+            let b = ((frame * 3 + sub * 13) % 64) as u32;
+            let color = (r << 24) | (g << 16) | (b << 8) | 0xFF;
+            let rect = Rect::from_coords(
+                (frame as i32 * 7 + sub as i32 * 5) % 56,
+                (frame as i32 * 5 + sub as i32 * 3) % 28,
+                64,
+                32,
+            );
+            oracle.fill_rect(rect, color);
+            let fence = frame * 10 + sub;
+            frame_fence = fence;
+            ts += 1_000_000;
+            disp.queue_flip(back, &oracle, &mut mem, Some(fence), ts)
+                .unwrap_or_else(|e| panic!("frame {frame}/{sub}: pending flip error: {e}"));
+            assert_eq!(disp.front_phys(), Some(front), "front must not switch before vblank");
+            assert_eq!(disp.pending_phys(), Some(back));
+            assert_ne!(disp.front_phys(), disp.pending_phys());
+            assert!(disp.is_buffer_busy(front));
+            assert!(disp.is_buffer_busy(back));
+            assert_eq!(disp.last_signaled_fence(), last_signaled);
+            assert_full_frame(&mem, front, stride, &shown, "active front protected while pending");
+            assert_full_frame(&mem, back, stride, &oracle, "pending back holds latest complete frame");
+            let rejected = disp.queue_flip(front, &oracle, &mut mem, Some(999_999), ts).unwrap_err();
+            assert!(rejected.contains("front"), "active front rejection reason: {rejected}");
+        }
+        mmio.trigger_vblank();
+        let event = disp.handle_vblank(ts + 500_000).expect("vblank").expect("vblank event");
+        assert_eq!(event.sequence, last_seq + 1);
+        last_seq = event.sequence;
+        assert_eq!(event.displayed_phys, back);
+        assert_eq!(event.released_phys, Some(front));
+        assert_eq!(event.out_fence, Some(frame_fence));
+        assert!(frame_fence > last_signaled.unwrap_or(0), "out fences signal in order");
+        last_signaled = event.out_fence;
+        assert_eq!(disp.last_signaled_fence(), last_signaled);
+        assert_eq!(disp.front_phys(), Some(back));
+        assert_eq!(disp.pending_phys(), None);
+        assert!(!disp.is_pending());
+        let old_front = front;
+        front = back;
+        back = if back == FRONT_PA { BACK_PA } else { FRONT_PA };
+        assert!(!disp.is_buffer_busy(old_front), "released buffer free after vblank");
+        assert!(disp.is_buffer_busy(front), "displayed front busy");
+        assert_full_frame(&mem, front, stride, &oracle, "latest complete frame displayed");
+        shown = oracle.clone();
+    }
+    assert_eq!(disp.vblank_count(), last_seq);
 }
